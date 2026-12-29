@@ -11,6 +11,7 @@
 #include "screens/settings/LlmConfigSection.h"
 #include "services/llm/LlmService.h"
 #include "services/llm/ModelCatalog.h"
+#include "services/llm/ProviderCatalog.h"
 #include "storage/repositories/LlmConfigRepository.h"
 #include "storage/repositories/LlmProfileRepository.h"
 #include "storage/repositories/SettingsRepository.h"
@@ -30,6 +31,16 @@ constexpr const char* TAG_PROVIDERS = "LlmConfigSection";
 // Global Max Tokens ceiling for providers that publish a higher cap. Fincept's
 // own API ceiling is lower (ModelCatalog::kFinceptMaxOutputTokens).
 constexpr int kLlmProvidersTokensMax = 32000;
+
+bool provider_has_key(const QString& provider) {
+    const auto rows = fincept::LlmConfigRepository::instance().list_providers();
+    if (rows.is_err())
+        return false;
+    for (const auto& p : rows.value())
+        if (p.provider.compare(provider, Qt::CaseInsensitive) == 0)
+            return !p.api_key.isEmpty();
+    return false;
+}
 } // namespace
 
 #include <QFormLayout>
@@ -43,6 +54,7 @@ constexpr int kLlmProvidersTokensMax = 32000;
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include <initializer_list>
 #include <memory>
 
 namespace fincept::screens {
@@ -106,50 +118,7 @@ QWidget* LlmConfigSection::build_provider_list_panel() {
                             "border-radius:3px;padding:5px 10px;font-weight:600;}"
                             "QPushButton:hover{background:" +
                             QString(ui::colors::BG_RAISED()) + ";}");
-    connect(add_btn_, &QPushButton::clicked, this, [this]() {
-        // Show input dialog to pick provider — display formatted names in
-        // alphabetical order, then map the choice back to its provider id.
-        QStringList choices;
-        QHash<QString, QString> display_to_id;
-        for (const auto& id : providers_sorted()) {
-            const QString disp = provider_display_name(id);
-            choices << disp;
-            display_to_id.insert(disp, id);
-        }
-        bool ok;
-        QString chosen =
-            QInputDialog::getItem(this, tr("Add Provider"), tr("Select provider:"), choices, 0, false, &ok);
-        if (!ok || chosen.isEmpty())
-            return;
-        QString provider = display_to_id.value(chosen, chosen);
-
-        // Check if already exists
-        auto existing = LlmConfigRepository::instance().list_providers();
-        if (existing.is_ok()) {
-            for (const auto& p : existing.value()) {
-                if (p.provider.toLower() == provider.toLower()) {
-                    show_status(tr("Provider already configured"), true);
-                    return;
-                }
-            }
-        }
-
-        // Create new empty config
-        LlmConfig cfg;
-        cfg.provider = provider.toLower();
-        cfg.model = "";
-        cfg.is_active = false;
-        LlmConfigRepository::instance().save_provider(cfg);
-        load_providers();
-
-        // Select newly added provider
-        for (int i = 0; i < provider_list_->count(); ++i) {
-            if (provider_list_->item(i)->data(Qt::UserRole).toString() == cfg.provider) {
-                provider_list_->setCurrentRow(i);
-                break;
-            }
-        }
-    });
+    connect(add_btn_, &QPushButton::clicked, this, &LlmConfigSection::add_provider);
 
     delete_btn_ = new QPushButton(tr("Remove"));
     delete_btn_->setProperty("fincept_agent_risk", "account"); // agents: removes a provider and its stored API key
@@ -171,6 +140,112 @@ QWidget* LlmConfigSection::build_provider_list_panel() {
     vl->addLayout(btn_row);
 
     return panel;
+}
+
+void LlmConfigSection::add_provider() {
+    // Formatted names, alphabetical, mapped back to the provider's id. Last: one of the user's own.
+    QStringList choices;
+    QHash<QString, QString> display_to_id;
+    for (const auto& id : providers_sorted()) {
+        const QString disp = provider_display_name(id);
+        choices << disp;
+        display_to_id.insert(disp, id);
+    }
+    const QString own = tr("Another one (OpenAI-compatible)…");
+    choices << own;
+    bool ok = false;
+    const QString chosen =
+        QInputDialog::getItem(this, tr("Add Provider"), tr("Select provider:"), choices, 0, false, &ok);
+    if (!ok || chosen.isEmpty())
+        return;
+    QString provider = display_to_id.value(chosen);
+    if (chosen == own) {
+        const QString name =
+            QInputDialog::getText(this, tr("Add Provider"), tr("A name for it:"), QLineEdit::Normal, {}, &ok);
+        if (!ok || name.trimmed().isEmpty())
+            return;
+        provider = ai_chat::ProviderCatalog::custom_id(name);
+        if (provider.isEmpty()) {
+            show_status(tr("'%1' is already a provider of the terminal. Choose another name.").arg(name.trimmed()),
+                        true);
+            return;
+        }
+    }
+
+    const auto select = [this](const QString& id) {
+        for (int i = 0; i < provider_list_->count(); ++i)
+            if (provider_list_->item(i)->data(Qt::UserRole).toString().compare(id, Qt::CaseInsensitive) == 0) {
+                provider_list_->setCurrentRow(i);
+                return true;
+            }
+        return false;
+    };
+    if (select(provider)) {
+        show_status(tr("Provider already configured"), true);
+        return;
+    }
+    LlmConfig cfg;
+    cfg.provider = provider;
+    if (const auto r = LlmConfigRepository::instance().save_provider(cfg); r.is_err()) {
+        show_status(tr("Failed to save: ") + QString::fromStdString(r.error()), true);
+        return;
+    }
+    load_providers();
+    select(provider);
+}
+
+QString LlmConfigSection::base_url_example(const QString& provider) {
+    if (provider.toLower() == QLatin1String("azure"))
+        return QStringLiteral("https://YOUR-RESOURCE.openai.azure.com");
+    if (ai_chat::ProviderCatalog::is_custom(provider))
+        return QStringLiteral("https://api.example.com/v1");
+    return tr("Optional — leave empty for default");
+}
+
+QString LlmConfigSection::provider_hint(const QString& provider) {
+    using ai_chat::ProviderCatalog;
+    const QString p = provider.toLower();
+    if (p == QLatin1String("azure"))
+        return tr("Enter the address of your resource. The model is the name of your deployment.");
+    if (p == QLatin1String("bedrock"))
+        return tr("A key belongs to one AWS region: write yours in place of us-east-1.");
+    if (ProviderCatalog::is_custom(p))
+        return tr(
+            "Any service or server that speaks the OpenAI chat format. The key may stay empty if it asks for none.");
+    if (const QString china = ProviderCatalog::china_base_url(p); !china.isEmpty())
+        return tr("With a key from the provider's platform in China, use %1").arg(china);
+    return {};
+}
+
+QString LlmConfigSection::base_url_problem(const QString& provider, const QString& base_url) {
+    if (base_url.isEmpty())
+        return ai_chat::ProviderCatalog::is_openai_compatible(provider) &&
+                       ai_chat::ProviderCatalog::chat_endpoint(provider, {}, QStringLiteral("x")).isEmpty()
+                   ? tr("Base URL is required for %1").arg(provider_display_name(provider))
+                   : QString();
+    // The base URL feeds straight into the request endpoint — reject typos here
+    // rather than as an opaque connection error on the first chat message.
+    const QUrl u(base_url, QUrl::StrictMode);
+    const QString scheme = u.scheme().toLower();
+    if (!u.isValid() || u.host().isEmpty() || (scheme != QLatin1String("http") && scheme != QLatin1String("https")))
+        return tr("Base URL must be a full http:// or https:// address");
+    return {};
+}
+
+void LlmConfigSection::show_provider_access(const QString& provider) {
+    using ai_chat::ProviderCatalog;
+    const QString page = ProviderCatalog::key_page(provider);
+    api_key_edit_->setPlaceholderText(
+        ProviderCatalog::requires_api_key(provider) ? tr("Paste your key") : tr("Only if your server asks for one"));
+    key_link_lbl_->setText(
+        QStringLiteral("<a href=\"%1\" style=\"color:%2;\">%3</a>")
+            .arg(page.toHtmlEscaped(), QString(ui::colors::AMBER()), tr("Get a key").toHtmlEscaped()));
+    key_link_lbl_->setToolTip(page);
+    key_link_lbl_->setVisible(!page.isEmpty());
+    base_url_edit_->setPlaceholderText(base_url_example(provider));
+    const QString hint = provider_hint(provider);
+    provider_hint_lbl_->setText(hint);
+    provider_hint_lbl_->setVisible(!hint.isEmpty());
 }
 
 QWidget* LlmConfigSection::build_form_panel() {
@@ -233,10 +308,14 @@ QWidget* LlmConfigSection::build_form_panel() {
     api_key_field_lbl_ = new QLabel(tr("API Key"));
     lbl_style(api_key_field_lbl_);
     api_key_edit_ = new QLineEdit;
-    api_key_edit_->setPlaceholderText("sk-...");
     api_key_edit_->setEchoMode(QLineEdit::Password);
     field_style(api_key_edit_);
-    form->addRow(api_key_field_lbl_, api_key_edit_);
+    key_link_lbl_ = new QLabel;
+    key_link_lbl_->setOpenExternalLinks(true);
+    auto* key_row = new QHBoxLayout;
+    key_row->addWidget(api_key_edit_, 1);
+    key_row->addWidget(key_link_lbl_);
+    form->addRow(api_key_field_lbl_, key_row);
 
     model_field_lbl_ = new QLabel(tr("Model"));
     lbl_style(model_field_lbl_);
@@ -289,9 +368,14 @@ QWidget* LlmConfigSection::build_form_panel() {
     base_url_field_lbl_ = new QLabel(tr("Base URL"));
     lbl_style(base_url_field_lbl_);
     base_url_edit_ = new QLineEdit;
-    base_url_edit_->setPlaceholderText(tr("Optional — leave empty for default"));
     field_style(base_url_edit_);
     form->addRow(base_url_field_lbl_, base_url_edit_);
+    provider_hint_lbl_ = new QLabel;
+    lbl_style(provider_hint_lbl_);
+    provider_hint_lbl_->setWordWrap(true);
+    provider_hint_lbl_->setTextInteractionFlags(Qt::TextSelectableByMouse); // it can name an address to copy
+    provider_hint_lbl_->hide();
+    form->addRow(QString(), provider_hint_lbl_);
 
     // Tools toggle
     tools_check_ = new QCheckBox(tr("Enable MCP Tools (navigation, market data, portfolio, etc.)"));
@@ -548,6 +632,7 @@ void LlmConfigSection::load_providers() {
     }
 
     delete_btn_->setEnabled(false);
+    add_custom_profile_providers();
 
     // Selection precedence: prior selection (preserves UX across Save reloads)
     // > active provider (so first load lands on what the user is actually using)
@@ -571,118 +656,51 @@ void LlmConfigSection::load_providers() {
 void LlmConfigSection::populate_form(const QString& provider) {
     provider_edit_->setText(provider);
 
-    bool is_fincept = (provider.toLower() == "fincept");
-    bool is_ollama = (provider.toLower() == "ollama");
-
-    // Populate model combo with fallback suggestions (empty for ollama — see fallback_models).
+    // Starter models; empty for a server of the user's own, whose list is fetched below.
     model_combo_->blockSignals(true);
     model_combo_->clear();
     model_combo_->addItems(fallback_models(provider));
     model_combo_->blockSignals(false);
 
-    // Auto-fill base URL for known providers
-    QString def_url = default_base_url(provider);
-
-    auto result = LlmConfigRepository::instance().list_providers();
-    if (result.is_err())
-        return;
-
-    for (const auto& p : result.value()) {
-        if (p.provider.toLower() == provider.toLower()) {
-            // Set model — try to select in combo, or set as editable text
-            if (!p.model.isEmpty()) {
-                int idx = model_combo_->findText(p.model);
-                if (idx >= 0)
-                    model_combo_->setCurrentIndex(idx);
-                else
-                    model_combo_->setCurrentText(p.model);
+    LlmConfig saved;
+    if (const auto result = LlmConfigRepository::instance().list_providers(); result.is_ok())
+        for (const auto& p : result.value())
+            if (p.provider.toLower() == provider.toLower()) {
+                saved = p;
+                break;
             }
-            base_url_edit_->setText(p.base_url.isEmpty() ? def_url : p.base_url);
+    tools_check_->setChecked(saved.tools_enabled);
+    tools_check_->setVisible(true);
 
-            // Tools toggle — always visible
-            tools_check_->setChecked(p.tools_enabled);
-            tools_check_->setVisible(true);
-
-            if (is_fincept) {
-                api_key_edit_->clear();
-                const QString stored = fincept::auth::AuthManager::instance().fincept_api_key();
-                if (!stored.isEmpty()) {
-                    // Show only the trailing 4 characters. The previous preview
-                    // printed the first 8, which for a prefixed key format gives
-                    // away a meaningful slice of the secret in a field that is
-                    // always visible (placeholders ignore Password echo mode).
-                    api_key_edit_->setPlaceholderText(
-                        tr("Linked to your Fincept account: ••••%1").arg(stored.right(4)));
-                } else {
-                    api_key_edit_->setPlaceholderText(tr("Login to your Fincept account to enable"));
-                }
-                api_key_edit_->setEnabled(false);
-                // Fincept is a managed service — hide model/base_url/fetch
-                model_combo_->setVisible(false);
-                fetch_btn_->setVisible(false);
-                base_url_edit_->setVisible(false);
-            } else if (is_ollama) {
-                // Local provider — no API key needed. Mark the field clearly so users
-                // don't think it's broken or required.
-                api_key_edit_->clear();
-                api_key_edit_->setEnabled(false);
-                api_key_edit_->setPlaceholderText(tr("Not required — local provider"));
-                model_combo_->setVisible(true);
-                model_combo_->setEnabled(true);
-                fetch_btn_->setVisible(true);
-                fetch_btn_->setEnabled(true);
-                base_url_edit_->setVisible(true);
-                base_url_edit_->setEnabled(true);
-                // Auto-fetch installed models from the local Ollama server so the
-                // combo only shows what the user actually has, not hardcoded guesses.
-                QTimer::singleShot(0, this, [this]() { on_fetch_models(); });
-            } else {
-                api_key_edit_->setText(p.api_key);
-                api_key_edit_->setEnabled(true);
-                api_key_edit_->setPlaceholderText("sk-...");
-                model_combo_->setVisible(true);
-                model_combo_->setEnabled(true);
-                fetch_btn_->setVisible(true);
-                fetch_btn_->setEnabled(true);
-                base_url_edit_->setVisible(true);
-                base_url_edit_->setEnabled(true);
-            }
-            return;
-        }
-    }
-
-    // New provider — clear form
-    api_key_edit_->clear();
-    api_key_edit_->setEnabled(!is_fincept && !is_ollama);
+    // Fincept is a managed service — hide model/base_url/fetch
+    const bool is_fincept = provider.toLower() == "fincept";
+    for (QWidget* w : std::initializer_list<QWidget*>{model_combo_, fetch_btn_, base_url_edit_})
+        w->setVisible(!is_fincept);
+    api_key_edit_->setEnabled(!is_fincept);
     if (is_fincept) {
+        key_link_lbl_->hide();
+        provider_hint_lbl_->hide();
+        api_key_edit_->clear();
         const QString stored = fincept::auth::AuthManager::instance().fincept_api_key();
-        if (!stored.isEmpty())
-            api_key_edit_->setPlaceholderText(tr("Linked to your Fincept account: ••••%1").arg(stored.right(4)));
-        else
-            api_key_edit_->setPlaceholderText(tr("Login to your Fincept account to enable"));
-        model_combo_->setVisible(false);
-        fetch_btn_->setVisible(false);
-        base_url_edit_->setVisible(false);
-    } else if (is_ollama) {
-        api_key_edit_->setPlaceholderText(tr("Not required — local provider"));
-        model_combo_->setVisible(true);
-        model_combo_->setEnabled(true);
-        fetch_btn_->setVisible(true);
-        fetch_btn_->setEnabled(true);
-        base_url_edit_->setVisible(true);
-        base_url_edit_->setEnabled(true);
-        base_url_edit_->setText(def_url);
-        QTimer::singleShot(0, this, [this]() { on_fetch_models(); });
-    } else {
-        api_key_edit_->setPlaceholderText("sk-...");
-        model_combo_->setVisible(true);
-        model_combo_->setEnabled(true);
-        fetch_btn_->setVisible(true);
-        fetch_btn_->setEnabled(true);
-        base_url_edit_->setVisible(true);
-        base_url_edit_->setEnabled(true);
-        base_url_edit_->setText(def_url);
+        // Show only the trailing 4 characters. The previous preview
+        // printed the first 8, which for a prefixed key format gives
+        // away a meaningful slice of the secret in a field that is
+        // always visible (placeholders ignore Password echo mode).
+        api_key_edit_->setPlaceholderText(stored.isEmpty()
+                                              ? tr("Login to your Fincept account to enable")
+                                              : tr("Linked to your Fincept account: ••••%1").arg(stored.right(4)));
+        return;
     }
+
+    if (!saved.model.isEmpty())
+        model_combo_->setCurrentText(saved.model);
+    base_url_edit_->setText(saved.base_url.isEmpty() ? default_base_url(provider) : saved.base_url);
+    api_key_edit_->setText(saved.api_key);
+    show_provider_access(provider);
+    fetch_btn_->setEnabled(true);
+    // The combo shows what is installed on the user's own server, not guesses.
+    if (ai_chat::ProviderCatalog::is_local(provider))
+        QTimer::singleShot(0, this, [this]() { on_fetch_models(); });
 }
 
 // ============================================================================
@@ -725,21 +743,23 @@ void LlmConfigSection::on_save_provider() {
     }
 
     // Basic validation
-    if (!is_fincept && provider != "ollama" && cfg.api_key.isEmpty()) {
-        show_status(tr("API key is required for %1").arg(provider), true);
+    if (cfg.api_key.isEmpty() && ai_chat::ProviderCatalog::requires_api_key(provider)) {
+        show_status(tr("API key is required for %1").arg(provider_display_name(provider)), true);
         return;
     }
     if (!is_fincept && cfg.model.isEmpty()) {
         show_status(tr("Model name is required"), true);
         return;
     }
-    // The base URL feeds straight into the request endpoint — reject typos here
-    // rather than as an opaque connection error on the first chat message.
-    if (!cfg.base_url.isEmpty()) {
-        const QUrl u(cfg.base_url, QUrl::StrictMode);
-        const QString scheme = u.scheme().toLower();
-        if (!u.isValid() || u.host().isEmpty() || (scheme != QLatin1String("http") && scheme != QLatin1String("https"))) {
-            show_status(tr("Base URL must be a full http:// or https:// address"), true);
+    if (const QString problem = base_url_problem(provider, cfg.base_url); !problem.isEmpty()) {
+        show_status(problem, true);
+        return;
+    }
+
+    // An optional key the user took out again: saving without one alone would keep the stored one.
+    if (cfg.api_key.isEmpty() && !is_fincept && provider_has_key(provider)) {
+        if (const auto r = LlmConfigRepository::instance().clear_provider_key(provider); r.is_err()) {
+            show_status(tr("Failed to save: ") + QString::fromStdString(r.error()), true);
             return;
         }
     }
@@ -771,8 +791,19 @@ void LlmConfigSection::on_save_provider() {
         return;
     }
 
-    show_status(tr("Saved and set as active provider"), false);
+    // A default profile goes before the active provider in AI Chat and for the agents.
+    const auto yielded = LlmProfileRepository::instance().yield_to_active_provider();
+    if (yielded.is_err()) {
+        show_status(tr("Failed to activate: ") + QString::fromStdString(yielded.error()), true);
+        return;
+    }
+    show_status(
+        yielded.value().isEmpty()
+            ? tr("Saved and set as active provider")
+            : tr("Saved and set as active provider. The profile '%1' is no longer the default.").arg(yielded.value()),
+        false);
     load_providers();
+    load_profiles();
     ai_chat::LlmService::instance().reload_config();
     emit config_changed();
 
@@ -837,34 +868,38 @@ void LlmConfigSection::on_test_connection() {
         return;
     }
 
-    if (provider != "ollama") {
-        if (api_key_edit_->text().trimmed().isEmpty()) {
-            show_status(tr("API key required for test"), true);
-            return;
-        }
+    const QString key = api_key_edit_->text().trimmed();
+    const QString base_url = base_url_edit_->text().trimmed();
+    const QString model = model_combo_->currentText().trimmed();
+    if (key.isEmpty() && ai_chat::ProviderCatalog::requires_api_key(provider)) {
+        show_status(tr("API key required for test"), true);
+        return;
+    }
+    if (const QString problem = base_url_problem(provider, base_url); !problem.isEmpty()) {
+        show_status(problem, true);
+        return;
+    }
+    if (model.isEmpty()) {
+        show_status(tr("Model name is required"), true);
+        return;
     }
 
     show_status(tr("Testing connection..."), false);
     test_btn_->setEnabled(false);
-
-    // Real test: fetch models list — if it succeeds, the connection works.
-    // on_models_fetched will populate the combo; we just re-enable the button here.
-    // Use a one-shot connection for the test status feedback.
+    // The model has to answer: several providers list their models without looking at the key.
     auto conn = std::make_shared<QMetaObject::Connection>();
-    *conn = connect(&ai_chat::LlmService::instance(), &ai_chat::LlmService::models_fetched, this,
-                    [this, provider, conn](const QString& p, const QStringList& models, const QString& err) {
-                        if (p.toLower() != provider.toLower())
+    *conn = connect(&ai_chat::LlmService::instance(), &ai_chat::LlmService::connection_tested, this,
+                    [this, provider, model, conn](const QString& p, const QString& m, const QString& err) {
+                        if (p != provider || m != model)
                             return;
+                        disconnect(*conn);
                         test_btn_->setEnabled(true);
                         if (err.isEmpty())
-                            show_status(tr("Connected — %1 models available").arg(models.size()), false);
+                            show_status(tr("Connected — %1 answered").arg(model), false);
                         else
                             show_status(tr("Connection failed: ") + err, true);
-                        disconnect(*conn);
                     });
-
-    ai_chat::LlmService::instance().fetch_models(provider, api_key_edit_->text().trimmed(),
-                                                 base_url_edit_->text().trimmed());
+    ai_chat::LlmService::instance().test_connection(provider, key, base_url, model);
 }
 
 void LlmConfigSection::on_fetch_models() {
@@ -879,11 +914,13 @@ void LlmConfigSection::on_fetch_models() {
         return;
     }
 
-    if (provider != "ollama") {
-        if (api_key_edit_->text().trimmed().isEmpty()) {
-            show_status(tr("Enter API key first, then fetch models"), true);
-            return;
-        }
+    if (api_key_edit_->text().trimmed().isEmpty() && ai_chat::ProviderCatalog::requires_api_key(provider)) {
+        show_status(tr("Enter API key first, then fetch models"), true);
+        return;
+    }
+    if (const QString problem = base_url_problem(provider, base_url_edit_->text().trimmed()); !problem.isEmpty()) {
+        show_status(problem, true);
+        return;
     }
 
     show_status(tr("Fetching models..."), false);
@@ -928,7 +965,7 @@ void LlmConfigSection::on_models_fetched(const QString& provider, const QStringL
     else if (model_combo_->count() > 0)
         model_combo_->setCurrentIndex(0);
 
-    show_status(tr("%1 models loaded for %2").arg(models.size()).arg(provider), false);
+    show_status(tr("%1 models loaded for %2").arg(models.size()).arg(provider_display_name(provider)), false);
     LOG_DEBUG(TAG_PROVIDERS, QString("Fetched %1 models for %2").arg(models.size()).arg(provider));
 }
 

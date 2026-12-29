@@ -5,9 +5,9 @@
 //   * ResultModel: a model over the rows as they arrived (no per-cell items, no row cap). Cell text is
 //     formatted on first paint of a row (ui::formatting, the user's number locale) and kept, with the
 //     row's alignment / sign flags; colours come from the live theme tokens in data(), so an
-//     appearance change needs no walk over the cells. Numbers in change-like columns (涨跌幅, change,
-//     %, 净流入, …) carry an explicit sign and the POSITIVE / NEGATIVE token; every other cell is
-//     plain text. Sorting is by value — the clicked column's keys are read once per row
+//     appearance change needs no walk over the cells. Only the columns ResultColumns.h knows as moves
+//     (涨跌幅, 同比, 净流入, …) carry an explicit sign and the POSITIVE / NEGATIVE token: a debt ratio or
+//     a margin is no gain. Sorting is by value — the clicked column's keys are read once per row
 //     (result_detail::column_sort_keys) and an index vector is sorted on them: numbers numerically,
 //     then text, missing values last — and section -1 restores the source order.
 //   * Helpers both screens share: the "needs an input" text of the scripts' structured answer, the
@@ -19,6 +19,7 @@
 //
 // Header-only and without Q_OBJECT (the model adds no signals), so it needs no build-list entry.
 
+#include "screens/asia_markets/ResultColumns.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
 
@@ -188,40 +189,6 @@ inline int result_max_age_s(const QString& source, const QString& endpoint) {
 
 namespace result_detail {
 
-inline bool header_has(const QString& header, std::initializer_list<const char*> needles) {
-    const QString h = header.toLower();
-    for (const char* n : needles)
-        if (h.contains(QString::fromUtf8(n)))
-            return true;
-    return false;
-}
-
-/// Columns whose numbers are codes, counters or dates: printed without grouping ("2024", "600519").
-inline bool plain_column(const QString& header) {
-    return header_has(header, {"代码", "序号", "编号", "年", "日期", "时间", "期", "code", "symbol", "year", "date",
-                               "time", "rank", "排名", "id"});
-}
-
-/// Columns whose sign is a direction (a change, a net flow): explicit "+" and the gain / loss colour.
-inline bool direction_column(const QString& header) {
-    return header_has(header, {"涨跌", "涨幅", "跌幅", "增减", "变动", "变化", "净流入", "净额", "净买", "同比", "环比",
-                               "change", "chg", "pct", "%", "diff", "yoy", "mom"});
-}
-
-/// The number in a cell: a JSON number, or a string that is one ("12.5" — several akshare frames
-/// carry prices as text). False for anything else.
-inline bool cell_number(const QJsonValue& v, double* out) {
-    if (v.isDouble()) {
-        *out = v.toDouble();
-        return true;
-    }
-    if (!v.isString())
-        return false;
-    bool ok = false;
-    *out = v.toString().trimmed().toDouble(&ok);
-    return ok;
-}
-
 /// Decimals to show for `v`: as many as it has, up to four (trailing zeros dropped).
 inline int decimals_of(double v) {
     const double a = std::abs(v);
@@ -312,8 +279,10 @@ class ResultModel : public QAbstractTableModel {
         plain_.resize(columns_.size());
         direction_.resize(columns_.size());
         for (int c = 0; c < columns_.size(); ++c) {
-            plain_[c] = result_detail::plain_column(columns_[c]);
-            direction_[c] = !plain_[c] && result_detail::direction_column(columns_[c]);
+            const ColumnKind kind = column_kind(columns_[c]);
+            plain_[c] = kind == ColumnKind::Label;
+            direction_[c] =
+                kind == ColumnKind::Move || (kind == ColumnKind::MoveIfSigned && has_negative(rows_, columns_[c]));
         }
         order_.resize(rows_.size());
         std::iota(order_.begin(), order_.end(), 0);
@@ -337,6 +306,9 @@ class ResultModel : public QAbstractTableModel {
             return text_[src].value(column);
         return cell_text(rows_[src].value(columns_[column]), column);
     }
+
+    /// The row that shows row `source` of the result in the present sort order; -1 = none.
+    int row_of_source(int source) const { return static_cast<int>(order_.indexOf(source)); }
 
     int rowCount(const QModelIndex& parent = QModelIndex()) const override {
         return parent.isValid() ? 0 : static_cast<int>(rows_.size());
@@ -445,7 +417,7 @@ class ResultModel : public QAbstractTableModel {
 
     quint8 cell_flags(const QJsonValue& v, int col) const {
         double d = 0;
-        const bool number = result_detail::cell_number(v, &d);
+        const bool number = cell_number(v, &d);
         quint8 f = 0;
         if (v.isDouble() || (!plain_[col] && number))
             f |= kCellNumeric;

@@ -33,7 +33,9 @@ import json
 import requests
 import traceback
 import xml.etree.ElementTree as ET
-from typing import Dict, Any, List, Optional
+
+import fincept_connector as fc
+from typing import Dict, Any, List, Optional, Tuple
 from datetime import datetime, date, timedelta, timezone
 
 
@@ -121,7 +123,7 @@ class TCMBWrapper:
                 if not txt or txt.strip() == "":
                     return None
                 try:
-                    return round(float(txt.replace(",", ".")), 6) / unit
+                    return round(float(txt.replace(",", ".")) / unit, 8)
                 except ValueError:
                     return None
 
@@ -194,11 +196,41 @@ class TCMBWrapper:
                 "url":        f"{BASE_URL}/today.xml",
                 "timestamp":  int(datetime.now(timezone.utc).timestamp()),
             }
-        except requests.exceptions.HTTPError as e:
+        except requests.exceptions.RequestException as e:
             sc = e.response.status_code if e.response is not None else None
-            return TCMBError("today", str(e), sc).to_dict()
+            return TCMBError("today", fc.request_error("The Turkish central bank", e), sc).to_dict()
         except Exception as e:
             return TCMBError("today", str(e)).to_dict()
+
+    def _bulletins(self, start: date, end: date) -> Tuple[List[Dict[str, Any]], List[Tuple[date, Exception]]]:
+        """The bulletins from start to end, and the days that failed for another reason than having none
+        (the server answers 404 on holidays and for the days to come)."""
+        found: List[Dict[str, Any]] = []
+        failed: List[Tuple[date, Exception]] = []
+        d = start
+        while d <= end:
+            if d.weekday() < 5:   # Mon–Fri only
+                try:
+                    found.append(self._parse_bulletin(self._fetch(self._date_url(d))))
+                except requests.exceptions.HTTPError as e:
+                    if e.response is None or e.response.status_code != 404:
+                        failed.append((d, e))
+                except (requests.exceptions.RequestException, ET.ParseError) as e:
+                    failed.append((d, e))
+            d += timedelta(days=1)
+        return found, failed
+
+    @staticmethod
+    def _failures(failed: List[Tuple[date, Exception]]) -> List[str]:
+        return [f"{d.isoformat()}: {fc.request_error('The Turkish central bank', e)}" for d, e in failed]
+
+    def _no_bulletin(self, endpoint: str, start: date, end: date,
+                     failed: List[Tuple[date, Exception]]) -> Dict[str, Any]:
+        if failed:
+            return TCMBError(endpoint, fc.request_error("The Turkish central bank", failed[0][1])).to_dict()
+        return {**TCMBError(endpoint, f"The Turkish central bank published no bulletin from {start.isoformat()} to "
+                                      f"{end.isoformat()} (weekends, holidays or days to come).").to_dict(),
+                "code": "no_data"}
 
     def get_date(self, rate_date: str, max_lookback: int = 7) -> Dict[str, Any]:
         """Exchange rates for a specific date (YYYY-MM-DD).
@@ -225,12 +257,14 @@ class TCMBWrapper:
             except requests.exceptions.HTTPError as e:
                 sc = e.response.status_code if e.response is not None else None
                 if first_error is None:
-                    first_error = TCMBError(f"date/{rate_date}", str(e), sc).to_dict()
+                    first_error = TCMBError(f"date/{rate_date}",
+                                            fc.request_error("The Turkish central bank", e), sc).to_dict()
                 d -= timedelta(days=1)
                 continue
             except Exception as e:
                 if first_error is None:
-                    first_error = TCMBError(f"date/{rate_date}", str(e)).to_dict()
+                    first_error = TCMBError(f"date/{rate_date}",
+                                            fc.request_error("The Turkish central bank", e)).to_dict()
                 d -= timedelta(days=1)
                 continue
             result = {
@@ -260,24 +294,18 @@ class TCMBWrapper:
             start = datetime.strptime(start_date, "%Y-%m-%d").date()
             end   = datetime.strptime(end_date, "%Y-%m-%d").date() if end_date else date.today()
 
+            bulletins, failed = self._bulletins(start, end)
+            if not bulletins:
+                return self._no_bulletin("range", start, end, failed)
             rows: List[Dict[str, Any]] = []
-            errors: List[str] = []
-            d = start
-            while d <= end:
-                if d.weekday() < 5:   # Mon–Fri only
-                    try:
-                        content  = self._fetch(self._date_url(d))
-                        bulletin = self._parse_bulletin(content)
-                        row = {"date": bulletin["date"]}
-                        for code, data in bulletin["rates"].items():
-                            if currencies is None or code in currencies:
-                                buy = data.get("forex_buying")
-                                if buy is not None:
-                                    row[code] = buy
-                        rows.append(row)
-                    except Exception:
-                        pass   # holiday / no data for this day
-                d += timedelta(days=1)
+            for bulletin in bulletins:
+                row = {"date": bulletin["date"]}
+                for code, data in bulletin["rates"].items():
+                    if currencies is None or code in currencies:
+                        buy = data.get("forex_buying")
+                        if buy is not None:
+                            row[code] = buy
+                rows.append(row)
 
             return {
                 "success":    True,
@@ -286,6 +314,7 @@ class TCMBWrapper:
                 "currencies": currencies or "all",
                 "data":       rows,
                 "count":      len(rows),
+                "errors":     self._failures(failed),
                 "note":       "TRY per 1 unit (forex buying rate)",
                 "source":     "Central Bank of the Republic of Turkey",
                 "timestamp":  int(datetime.now(timezone.utc).timestamp()),
@@ -304,29 +333,27 @@ class TCMBWrapper:
         if start_date is None:
             start_date = (date.today() - timedelta(days=30)).isoformat()
         try:
-            result = self.get_range(start_date, end_date, [currency])
-            # Enrich each row with both buy and sell
             start  = datetime.strptime(start_date, "%Y-%m-%d").date()
             end_d  = datetime.strptime(end_date, "%Y-%m-%d").date() if end_date else date.today()
+            bulletins, failed = self._bulletins(start, end_d)
+            if not bulletins:
+                return self._no_bulletin(f"currency/{currency}", start, end_d, failed)
             rows: List[Dict[str, Any]] = []
-            d = start
-            while d <= end_d:
-                if d.weekday() < 5:
-                    try:
-                        content  = self._fetch(self._date_url(d))
-                        bulletin = self._parse_bulletin(content)
-                        cdata    = bulletin["rates"].get(currency, {})
-                        if cdata.get("forex_buying") is not None:
-                            rows.append({
-                                "date":              bulletin["date"],
-                                "forex_buying":      cdata.get("forex_buying"),
-                                "forex_selling":     cdata.get("forex_selling"),
-                                "banknote_buying":   cdata.get("banknote_buying"),
-                                "banknote_selling":  cdata.get("banknote_selling"),
-                            })
-                    except Exception:
-                        pass
-                d += timedelta(days=1)
+            for bulletin in bulletins:
+                cdata = bulletin["rates"].get(currency, {})
+                if cdata.get("forex_buying") is not None:
+                    rows.append({
+                        "date":              bulletin["date"],
+                        "forex_buying":      cdata.get("forex_buying"),
+                        "forex_selling":     cdata.get("forex_selling"),
+                        "banknote_buying":   cdata.get("banknote_buying"),
+                        "banknote_selling":  cdata.get("banknote_selling"),
+                    })
+            if not rows:
+                listed = ", ".join(sorted(bulletins[-1]["rates"]))
+                return {**TCMBError(f"currency/{currency}", f"The Turkish central bank's bulletins have no rate for "
+                                                            f"'{currency}'. They list {listed}.").to_dict(),
+                        "code": "bad_args"}
 
             return {
                 "success":    True,
@@ -335,6 +362,7 @@ class TCMBWrapper:
                 "end_date":   end_d.isoformat(),
                 "data":       rows,
                 "count":      len(rows),
+                "errors":     self._failures(failed),
                 "note":       f"TRY per 1 {currency}",
                 "source":     "Central Bank of the Republic of Turkey",
                 "timestamp":  int(datetime.now(timezone.utc).timestamp()),

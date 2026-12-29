@@ -1,8 +1,8 @@
 // src/app/DockScreenRouter_PanelOps.cpp
 //
 // Panel-level operations: cycle_focused_panel, duplicate_panel,
-// show_tab_context_menu, tile_2x2, adopt_panel_instance,
-// move_panel_to_frame, tear_off_to_new_frame.
+// show_tab_context_menu, tile_2x2, move_panel_to_frame,
+// tear_off_to_new_frame.
 //
 // Part of the partial-class split of DockScreenRouter.cpp.
 
@@ -239,28 +239,11 @@ QByteArray DockScreenRouter::save_state_without_closed() {
 }
 
 void DockScreenRouter::cycle_focused_panel(bool forward) {
-    if (!manager_)
-        return;
-    // Build an ordered list of currently-visible dock widgets — we cycle
-    // through those, not the entire registration catalogue.
-    QList<ads::CDockWidget*> visible;
-    visible.reserve(dock_widgets_.size());
-    for (auto it = dock_widgets_.cbegin(); it != dock_widgets_.cend(); ++it) {
-        ads::CDockWidget* dw = it.value();
-        if (dw && !dw->isClosed())
-            visible.append(dw);
-    }
+    const QList<ads::CDockWidget*> visible = open_panels();
     if (visible.size() < 2)
         return;
 
-    // Find the currently-focused dock widget. ADS exposes focusedDockWidget()
-    // but it may be null if the focused QWidget isn't inside any dock —
-    // fall back to the dock containing current_id_.
-    ads::CDockWidget* current = manager_->focusedDockWidget();
-    if (!current)
-        current = dock_widgets_.value(current_id_, nullptr);
-
-    int idx = visible.indexOf(current);
+    qsizetype idx = visible.indexOf(dock_widgets_.value(panel_in_use(), nullptr));
     if (idx < 0)
         idx = 0;
     else
@@ -272,8 +255,7 @@ void DockScreenRouter::cycle_focused_panel(bool forward) {
     // The screen itself, not the dock widget's content host around it.
     if (auto* w = screens_.value(next->objectName(), next->widget()))
         w->setFocus(Qt::ShortcutFocusReason);
-    current_id_ = next->objectName();
-    emit screen_changed(current_id_);
+    set_current_panel(next->objectName());
 }
 
 namespace dock_router_panel_ops_detail {
@@ -347,7 +329,8 @@ ads::CDockWidget* DockScreenRouter::duplicate_panel(const QString& id) {
     // Place the duplicate next to the original as a tabbed sibling so the
     // user sees it immediately without manually docking. Placed BEFORE the
     // screen is built, so the built screen is never moved (see navigate()).
-    auto* src_dw = dock_widgets_.value(base, nullptr);
+    // The original is the panel asked for, which can be a duplicate itself.
+    auto* src_dw = dock_widgets_.value(id, nullptr);
     {
         const bool prev_suppress = suppress_visibility_materialize_;
         suppress_visibility_materialize_ = true;
@@ -362,18 +345,16 @@ ads::CDockWidget* DockScreenRouter::duplicate_panel(const QString& id) {
     materialize_screen(dup_id);
 
     // Copy IStatefulScreen state from source → duplicate so the user doesn't
-    // re-type the ticker etc. Source is the inner screen widget, not the
-    // group-badge container — screens_ always stores the inner widget.
-    auto* src_screen = screens_.value(base, nullptr);
-    auto* dup_screen = screens_.value(dup_id, nullptr);
-    if (src_screen && dup_screen) {
-        auto* src_stateful = dynamic_cast<screens::IStatefulScreen*>(src_screen);
-        auto* dup_stateful = dynamic_cast<screens::IStatefulScreen*>(dup_screen);
-        if (src_stateful && dup_stateful)
-            dup_stateful->restore_state(src_stateful->save_state());
-    }
+    // re-type the ticker etc. (not the unfinished work: that stays where it is).
+    // Source is the inner screen widget, not the group-badge container —
+    // screens_ always stores the inner widget.
+    auto* src_stateful = dynamic_cast<screens::IStatefulScreen*>(screens_.value(id, nullptr));
+    if (src_stateful && src_stateful->state_is_current())
+        show_contents(
+            dup_id, {layout::panel_contents::to_json(src_stateful->save_state()), src_stateful->state_version(), true});
+    set_current_panel(dup_id);
 
-    LOG_INFO("DockRouter", QString("Duplicated '%1' → '%2'").arg(base, dup_id));
+    LOG_INFO("DockRouter", QString("Duplicated '%1' → '%2'").arg(id, dup_id));
     return dw;
 }
 
@@ -396,11 +377,11 @@ void DockScreenRouter::show_tab_context_menu(const QString& id, const QPoint& gl
     // Rename — reuses the inline editor code path. Simpler to pop a modal
     // prompt here; the inline editor requires the label's geometry which is
     // awkward to invoke from a menu click.
-    auto* act_rename = menu.addAction("Rename Tab…");
+    auto* act_rename = menu.addAction(tr("Rename Tab…"));
     connect(act_rename, &QAction::triggered, this, [this, id, dw]() {
         bool ok = false;
-        const QString name =
-            QInputDialog::getText(nullptr, "Rename Tab", "New name:", QLineEdit::Normal, dw->windowTitle(), &ok);
+        const QString name = QInputDialog::getText(qobject_cast<QWidget*>(parent()), tr("Rename Tab"), tr("New name:"),
+                                                   QLineEdit::Normal, dw->windowTitle(), &ok);
         if (ok && !name.trimmed().isEmpty()) {
             dw->setWindowTitle(name.trimmed());
             save_tab_title(id, name.trimmed());
@@ -411,7 +392,7 @@ void DockScreenRouter::show_tab_context_menu(const QString& id, const QPoint& gl
     // from here reliably without re-running the factory lookup, so we flag the
     // item as enabled and let duplicate_panel no-op with a log warning on
     // unsupported screens.
-    auto* act_dup = menu.addAction("Duplicate Panel");
+    auto* act_dup = menu.addAction(tr("Duplicate Panel"));
     connect(act_dup, &QAction::triggered, this, [this, id]() { duplicate_panel(id); });
     if (dock_router_panel_ops_detail::drp_is_single_instance_screen(id)) {
         act_dup->setEnabled(false);
@@ -423,29 +404,23 @@ void DockScreenRouter::show_tab_context_menu(const QString& id, const QPoint& gl
 
     menu.addSeparator();
 
-    // Float or re-dock. ADS's setFloating() has no matching setDocked(); to
-    // re-dock a floating widget we close its view and re-open it, which
-    // causes ADS to re-attach it to the main container.
-    const bool floating = dw->isFloating();
-    auto* act_float = menu.addAction(floating ? "Re-dock Panel" : "Float Panel");
-    connect(act_float, &QAction::triggered, this, [this, dw, floating]() {
-        if (floating) {
-            dw->toggleView(false);
-            dw->toggleView(true);
-            if (manager_ && manager_->dockAreaCount() == 0)
-                manager_->addDockWidget(ads::CenterDockWidgetArea, dw);
-        } else {
-            dw->setFloating();
-        }
-    });
-
-    // Always-on-top — only meaningful when the dock is a top-level floating
-    // window. For docked tabs, the flag lives on the WindowFrame; we don't
-    // expose it here to avoid confusion.
-    if (floating) {
+    // Panels do not float any more (tearing one off into a window of its own took
+    // the place of that), but a layout of an older version can still hold one that
+    // does: it can be put back, or kept in front.
+    if (dw->isInFloatingContainer()) {
+        auto* act_dock = menu.addAction(tr("Re-dock Panel"));
+        connect(act_dock, &QAction::triggered, this, [this, dw]() {
+            const bool prev_suppress = suppress_visibility_materialize_;
+            suppress_visibility_materialize_ = true;
+            retile_grid(dw); // into the next grid slot, as an opened panel
+            suppress_visibility_materialize_ = prev_suppress;
+            dw->raise();
+            materialize_screen(dw->objectName());
+            apply_ads_theme();
+        });
         if (auto* fc = dw->floatingDockContainer()) {
             const bool on = fc->windowFlags().testFlag(Qt::WindowStaysOnTopHint);
-            auto* act_top = menu.addAction("Always on Top");
+            auto* act_top = menu.addAction(tr("Always on Top"));
             act_top->setCheckable(true);
             act_top->setChecked(on);
             connect(act_top, &QAction::triggered, this, [fc, on]() {
@@ -458,33 +433,23 @@ void DockScreenRouter::show_tab_context_menu(const QString& id, const QPoint& gl
                 fc->show();
             });
         }
+        menu.addSeparator();
     }
-
-    menu.addSeparator();
 
     // Link to Group (Phase 1) — only for screens implementing IGroupLinked.
     // The inner screen is in screens_[id]; the container wrapping happens at
     // dw->widget(), so cast from the stored screen to test the interface.
     if (auto* screen = screens_.value(id, nullptr)) {
         if (auto* linked = dynamic_cast<IGroupLinked*>(screen)) {
-            auto* group_menu = menu.addMenu("Link to Group");
+            auto* group_menu = menu.addMenu(tr("Link to Group"));
             group_menu->setStyleSheet(menu.styleSheet());
             const SymbolGroup current = linked->group();
             auto& registry = SymbolGroupRegistry::instance();
 
-            auto* unlink = group_menu->addAction("(None)");
+            auto* unlink = group_menu->addAction(tr("(None)"));
             unlink->setCheckable(true);
             unlink->setChecked(current == SymbolGroup::None);
-            connect(unlink, &QAction::triggered, this, [this, id]() {
-                if (auto* s = screens_.value(id, nullptr)) {
-                    if (auto* l = dynamic_cast<IGroupLinked*>(s))
-                        l->set_group(SymbolGroup::None);
-                }
-                dock_router_link_defaults::mark_user_configured_links();
-                QPointer<ui::GroupBadge> badge = group_badges_.value(id);
-                if (badge)
-                    badge->set_group_silent(SymbolGroup::None);
-            });
+            connect(unlink, &QAction::triggered, this, [this, id]() { link_panel(id, SymbolGroup::None); });
             group_menu->addSeparator();
 
             // Only enabled slots are selectable; disabled ones are surfaced
@@ -493,27 +458,12 @@ void DockScreenRouter::show_tab_context_menu(const QString& id, const QPoint& gl
                 const bool en = registry.enabled(g);
                 QString label = QStringLiteral("%1  (%2)").arg(registry.name(g)).arg(symbol_group_letter(g));
                 if (!en)
-                    label += QStringLiteral("  — disabled");
+                    label = tr("%1 — disabled").arg(label);
                 auto* a = group_menu->addAction(label);
                 a->setCheckable(true);
                 a->setChecked(g == current);
                 a->setEnabled(en);
-                connect(a, &QAction::triggered, this, [this, id, g]() {
-                    auto* s = screens_.value(id, nullptr);
-                    auto* l = s ? dynamic_cast<IGroupLinked*>(s) : nullptr;
-                    if (!l)
-                        return;
-                    l->set_group(g);
-                    dock_router_link_defaults::mark_user_configured_links();
-                    QPointer<ui::GroupBadge> badge = group_badges_.value(id);
-                    if (badge)
-                        badge->set_group_silent(g);
-                    // Seed the newly-linked group with the screen's current
-                    // symbol (if any) so the other group panels follow it.
-                    const SymbolRef own = l->current_symbol();
-                    if (own.is_valid())
-                        SymbolContext::instance().set_group_symbol(g, own, dynamic_cast<QObject*>(l));
-                });
+                connect(a, &QAction::triggered, this, [this, id, g]() { link_panel(id, g); });
             }
         }
     }
@@ -522,11 +472,11 @@ void DockScreenRouter::show_tab_context_menu(const QString& id, const QPoint& gl
 
     // Phase 5: tear off into a new WindowFrame. Always offered; a refusal is
     // shown to the user (a cancelled monitor picker is not an error).
-    auto* act_tear_off = menu.addAction("Tear off into new window");
+    auto* act_tear_off = menu.addAction(tr("Tear off into new window"));
     connect(act_tear_off, &QAction::triggered, this, [this, id]() {
         QString error;
         if (!tear_off_to_new_frame(id, &error) && !error.isEmpty())
-            QMessageBox::warning(qobject_cast<QWidget*>(parent()), "Tear Off Panel", error);
+            QMessageBox::warning(qobject_cast<QWidget*>(parent()), tr("Tear Off Panel"), error);
     });
 
     // Phase 5: move to another open WindowFrame. Submenu lists every
@@ -541,7 +491,7 @@ void DockScreenRouter::show_tab_context_menu(const QString& id, const QPoint& gl
             if (f && f != this_frame)
                 ++peers;
         if (peers > 0) {
-            auto* move_menu = menu.addMenu("Move to window");
+            auto* move_menu = menu.addMenu(tr("Move to window"));
             move_menu->setStyleSheet(menu.styleSheet());
             int display_num = 1;
             for (auto* f : frames) {
@@ -551,14 +501,14 @@ void DockScreenRouter::show_tab_context_menu(const QString& id, const QPoint& gl
                     ++display_num;
                     continue;
                 }
-                const QString label = QString("Window %1").arg(display_num);
+                const QString label = tr("Window %1").arg(display_num);
                 auto* a = move_menu->addAction(label);
-                connect(a, &QAction::triggered, this, [this, id, f]() {
-                    if (!f || !f->dock_router())
+                connect(a, &QAction::triggered, this, [this, id, target = QPointer<WindowFrame>(f)]() {
+                    if (!target || !target->dock_router())
                         return;
                     QString error;
-                    if (!move_panel_to_frame(id, f->dock_router(), &error) && !error.isEmpty())
-                        QMessageBox::warning(qobject_cast<QWidget*>(parent()), "Move Panel", error);
+                    if (!move_panel_to_frame(id, target->dock_router(), &error) && !error.isEmpty())
+                        QMessageBox::warning(qobject_cast<QWidget*>(parent()), tr("Move Panel"), error);
                 });
                 ++display_num;
             }
@@ -569,11 +519,11 @@ void DockScreenRouter::show_tab_context_menu(const QString& id, const QPoint& gl
 
     // Copy tab title to clipboard — small but handy for sharing a panel id
     // over chat / for scripting.
-    auto* act_copy = menu.addAction("Copy Tab Title");
+    auto* act_copy = menu.addAction(tr("Copy Tab Title"));
     connect(act_copy, &QAction::triggered, this, [dw]() { QApplication::clipboard()->setText(dw->windowTitle()); });
 
     // Close tab.
-    auto* act_close = menu.addAction("Close Tab");
+    auto* act_close = menu.addAction(tr("Close Tab"));
     connect(act_close, &QAction::triggered, this, [dw]() { dw->toggleView(false); });
 
     menu.exec(global_pos);
@@ -681,26 +631,6 @@ void DockScreenRouter::retile_grid(ads::CDockWidget* newest) {
 
 // ── Phase 5: tear-off + cross-frame move ────────────────────────────────────
 
-void DockScreenRouter::adopt_panel_instance(const QString& id, PanelInstanceId instance_id) {
-    if (id.isEmpty() || instance_id.is_null())
-        return;
-
-    instance_ids_.insert(id, instance_id);
-
-    // Update the existing PanelHandle so PanelRegistry::find_by_frame
-    // returns the right results for this frame's owning WindowFrame.
-    if (auto* handle = PanelRegistry::instance().find(instance_id)) {
-        WindowId frame_id;
-        if (auto* frame = qobject_cast<WindowFrame*>(parent()))
-            frame_id = frame->frame_uuid();
-        handle->set_frame_id(frame_id);
-        // dock_widget pointer will be repointed when create_dock_widget
-        // runs in this router and assigns the freshly-created widget.
-        handle->set_dock_widget(nullptr);
-        handle->set_state(PanelHandle::State::Spawning);
-    }
-}
-
 bool DockScreenRouter::move_panel_to_frame(const QString& id, DockScreenRouter* target, QString* error) {
     auto fail = [error](const QString& message) {
         if (error)
@@ -712,16 +642,16 @@ bool DockScreenRouter::move_panel_to_frame(const QString& id, DockScreenRouter* 
                                     .arg(id)
                                     .arg(target == nullptr)
                                     .arg(target == this));
-        return fail(target ? QString() : QString("That window is no longer open."));
+        return fail(target ? QString() : tr("That window is no longer open."));
     }
     auto* dw = dock_widgets_.value(id, nullptr);
     if (!dw) {
         LOG_WARN("DockRouter", QString("Panel move failed, no dock widget screen=%1").arg(id));
-        return fail(QString("That panel is no longer open."));
+        return fail(tr("That panel is no longer open."));
     }
     if (is_busy(id) || target->is_busy(id)) {
         LOG_DEBUG("DockRouter", QString("Panel move refused, the panel is still opening screen=%1").arg(id));
-        return fail(QString("'%1' is still opening. Try again in a moment.").arg(dw->windowTitle()));
+        return fail(tr("'%1' is still opening. Try again in a moment.").arg(dw->windowTitle()));
     }
     const QString title = dw->windowTitle();
     // Only a panel that is OPEN in the target blocks the move. The target
@@ -731,13 +661,26 @@ bool DockScreenRouter::move_panel_to_frame(const QString& id, DockScreenRouter* 
     ads::CDockWidget* target_dw = target->dock_widgets_.value(id, nullptr);
     if (target_dw && !target_dw->isClosed()) {
         LOG_WARN("DockRouter", QString("Panel move refused, already open in the target window screen=%1").arg(id));
-        return fail(QString("'%1' is already open in that window.").arg(title));
+        return fail(tr("'%1' is already open in that window.").arg(title));
     }
     if ((!factories_.contains(id) && !screens_.contains(id)) ||
         (!factories_.contains(id) && !target->factories_.contains(id) && !target->screens_.contains(id))) {
         // No way to build the screen on the target.
         LOG_WARN("DockRouter", QString("Panel move failed, no factory for the target window screen=%1").arg(id));
-        return fail(QString("'%1' cannot be moved to another window.").arg(title));
+        return fail(tr("'%1' cannot be moved to another window.").arg(title));
+    }
+
+    // A tab never opened since a layout was restored has its contents still to come: its
+    // screen takes them in here, so that it has them to give.
+    if (!screens_.contains(id))
+        materialize_now(id);
+
+    // The new screen starts while this one still exists. What only one of them can
+    // have changes hands here; if that fails, the panel stays with all it holds.
+    if (auto* stateful = dynamic_cast<screens::IStatefulScreen*>(screens_.value(id, nullptr));
+        stateful && !stateful->hand_over()) {
+        LOG_WARN("DockRouter", QString("Panel move refused, the screen could not hand over screen=%1").arg(id));
+        return fail(tr("'%1' is busy, or its unsaved changes could not be stored. Try again in a moment.").arg(title));
     }
 
     LOG_DEBUG("DockRouter", QString("Moving panel '%1' to another frame").arg(id));
@@ -753,11 +696,20 @@ bool DockScreenRouter::move_panel_to_frame(const QString& id, DockScreenRouter* 
     if (!target_dw)
         target_dw = target->create_dock_widget(id);
     const PanelInstanceId target_uuid = target->instance_ids_.value(id);
+    // The panel that arrives brings its own contents and symbol link; none a layout
+    // left in the target window for a panel of this id.
+    const SymbolGroup group = link_group(id);
+    target->waiting_contents_.remove(id);
+    target->pending_link_groups_.remove(id);
+    if (target_had_screen)
+        target->set_panel_group(id, group);
+    else if (group != SymbolGroup::None)
+        target->pending_link_groups_.insert(id, group);
 
     // 2. Flush the panel's state and write it SYNCHRONOUSLY under the
     //    target's instance id, so the restore in step 4 reads this row.
     auto* screen = screens_.value(id, nullptr);
-    if (auto* stateful = dynamic_cast<screens::IStatefulScreen*>(screen)) {
+    if (auto* stateful = dynamic_cast<screens::IStatefulScreen*>(screen); stateful && stateful->state_is_current()) {
         stateful->flush_pending_state();
         if (!target_uuid.is_null())
             ScreenStateManager::instance().save_now_by_uuid_sync(stateful, target_uuid.to_string());
@@ -809,42 +761,29 @@ bool DockScreenRouter::tear_off_to_new_frame(const QString& id, QString* error) 
     if (!dw) {
         LOG_WARN("DockRouter", QString("Panel tear-off failed, no such panel screen=%1").arg(id));
         if (error)
-            *error = QString("That panel is no longer open.");
+            *error = tr("That panel is no longer open.");
         return false;
     }
     if (!factories_.contains(id) && !screens_.contains(id)) {
         LOG_WARN("DockRouter", QString("Panel tear-off failed, no factory screen=%1").arg(id));
         if (error)
-            *error = QString("'%1' cannot be moved to another window.").arg(dw->windowTitle());
+            *error = tr("'%1' cannot be moved to another window.").arg(dw->windowTitle());
         return false;
     }
 
     // Spawn a new frame on the next monitor. Reuses WindowCycler's smart
     // placement so tear-offs land somewhere sensible (decision 5.6).
-    const auto frames_before = WindowRegistry::instance().frames();
-    WindowCycler::instance().new_window_on_next_monitor();
-
-    // Find the freshly-created frame. WindowCycler::new_window_on_next_monitor
-    // doesn't return a pointer, so diff the registry against the snapshot taken
-    // above. The monitor picker can be cancelled, in which case no frame is
-    // created — blindly taking the last registered frame would then move the
-    // panel into some other, unrelated window.
-    WindowFrame* new_frame = nullptr;
-    for (WindowFrame* f : WindowRegistry::instance().frames()) {
-        if (f && !frames_before.contains(f))
-            new_frame = f; // frames() is sorted by window_id; keep the highest new one
-    }
+    WindowFrame* new_frame = WindowCycler::instance().new_window_on_next_monitor(/*empty=*/true);
     if (!new_frame) {
-        LOG_DEBUG("DockRouter", QString("tear_off_to_new_frame('%1'): no new window was created (cancelled?)").arg(id));
+        LOG_DEBUG("DockRouter", QString("tear_off_to_new_frame('%1'): no monitor was picked").arg(id));
         return false;
     }
-    if (!new_frame->dock_router()) {
-        LOG_ERROR("DockRouter", QString("Panel tear-off failed, the new window has no router screen=%1").arg(id));
-        if (error)
-            *error = QString("Could not set up the new window.");
-        return false;
-    }
+    if (move_panel_to_frame(id, new_frame->dock_router(), error))
+        return true;
 
-    return move_panel_to_frame(id, new_frame->dock_router(), error);
+    // The panel stays where it is: take away the window that was meant for it.
+    new_frame->hide();
+    new_frame->deleteLater();
+    return false;
 }
 } // namespace fincept

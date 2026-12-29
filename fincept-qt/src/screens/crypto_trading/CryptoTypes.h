@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace fincept::screens::crypto {
 
@@ -132,6 +133,7 @@ struct TradeEntry {
 struct MarketInfoData {
     QString symbol; // the market these figures are for (prices / OI value in its quote asset)
     double funding_rate = 0.0;
+    double funding_hours = std::numeric_limits<double>::quiet_NaN(); // between two payments; NaN = not reported
     double mark_price = 0.0;
     double index_price = 0.0;
     double open_interest = 0.0;

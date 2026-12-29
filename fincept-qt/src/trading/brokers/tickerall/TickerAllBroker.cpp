@@ -1,801 +1,574 @@
-#include "trading/brokers/tickerall/TickerAllBroker.h"
-#include "trading/brokers/tickerall/TickerAllSymbols.h"
-#include "trading/brokers/BrokerHttp.h"
-#include "trading/brokers/BrokerModifyFields.h"
+// TickerAllBroker — MetaTrader 5 through TickerAll (https://tickerall.com/docs), which holds the
+// connection to the broker on its servers.
+//
+// BrokerCredentials: api_key is the user's key at TickerAll, access_token TickerAll's id of the
+// account, user_id the MetaTrader login. additional_data is JSON {"server", "platform": "mt5",
+// "account_type": "demo" | "live", "demo": whether the trading server calls it one}.
 
-#include <QDate>
+#include "trading/brokers/tickerall/TickerAllBroker.h"
+
+#include "trading/brokers/AnswerMemory.h"
+#include "trading/brokers/BrokerClientOrderId.h"
+#include "trading/brokers/BrokerHttp.h"
+
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QTimeZone>
+#include <QThread>
+#include <QUrl>
 #include <QUrlQuery>
+#include <QUuid>
 
 #include <algorithm>
-#include <cmath>
 
 namespace fincept::trading {
+namespace {
 
-// Named inner namespace, not an anonymous one: with unity builds ON for every
-// release/CI preset (CLAUDE.md), ~20 .cpp files are concatenated into one TU and
-// their anonymous namespaces merge — two files defining a file-scope `now_ts`
-// would then be a hard redefinition error that only appears on CI.
-namespace tickerall_detail {
+const QString kTlaApi = QStringLiteral("https://api.tickerall.com/v1");
+constexpr qint64 kTlaDayMs = 86'400'000;
 
-inline int64_t now_ts() {
-    return QDateTime::currentSecsSinceEpoch();
+QString tla_tr(const char* text) {
+    return QCoreApplication::translate("TickerAllBroker", text);
 }
 
-// Parse a flexible date string (ISO / yyyy-MM-dd / yyyy-MM-dd HH:mm) into UTC.
-// Returns an invalid QDateTime when none of the forms match.
-inline QDateTime parse_dt(const QString& s) {
-    if (s.isEmpty())
-        return {};
-    QDateTime dt = QDateTime::fromString(s, Qt::ISODate);
-    if (!dt.isValid()) {
-        const QDate d = QDate::fromString(s, QStringLiteral("yyyy-MM-dd"));
-        if (d.isValid())
-            dt = QDateTime(d, QTime(0, 0), QTimeZone::utc());
+QString tla_text(const QJsonObject& row, const char* key) {
+    return row.value(QLatin1String(key)).toVariant().toString(); // tickets come as text or as numbers
+}
+
+double tla_number(const QJsonObject& row, const char* key) {
+    return row.value(QLatin1String(key)).toDouble(); // null where the broker has no figure
+}
+
+QDateTime tla_moment(const QString& text) {
+    return QDateTime::fromString(text, Qt::ISODateWithMs);
+}
+
+QString tla_iso(const QDateTime& time) {
+    return time.isValid() ? time.toUTC().toString(Qt::ISODateWithMs) : QString();
+}
+
+QMap<QString, QString> tla_headers(const QString& api_key) {
+    return {{"Authorization", "Bearer " + api_key}, {"Accept", "application/json"}};
+}
+
+QString tla_url(const BrokerCredentials& creds) {
+    return kTlaApi + "/accounts/" + creds.access_token;
+}
+
+QString tla_not_connected() {
+    return QStringLiteral("[TOKEN_EXPIRED] ") +
+           tla_tr("TickerAll is not connected to your broker any more: sign in again with your MetaTrader password.");
+}
+
+QString tla_error(const BrokerHttpResponse& resp) {
+    // {"error": {"code", "message"}}; the candles also say {"error": "invalid_range", "message"}
+    const QJsonObject error = resp.json.value("error").toObject();
+    const QString code = tla_text(error, "code");
+    const QString text = tla_text(error.isEmpty() ? resp.json : error, "message");
+    if (code == QLatin1String("BROKER_ACCOUNT_NOT_HOT"))
+        return tla_not_connected();
+    if (resp.status_code == 401 && code != QLatin1String("BROKER_AUTH_FAILED"))
+        return QStringLiteral("[TOKEN_EXPIRED] ") + tla_tr("TickerAll does not accept the API key: check it at "
+                                                           "tickerall.com.");
+    return !text.isEmpty()         ? text
+           : !resp.error.isEmpty() ? resp.error
+                                   : tla_tr("TickerAll's answer could not be read.");
+}
+
+AnswerMemory& tla_memory() {
+    static AnswerMemory memory;
+    return memory;
+}
+
+// The answer to GET <account>`what`, from memory when it is younger than `keep_ms`.
+ApiResponse<QJsonObject> tla_read(const BrokerCredentials& creds, const QString& what, qint64 keep_ms) {
+    auto& memory = tla_memory();
+    if (const auto known = memory.recall(creds.access_token, what, keep_ms))
+        return {true, known->object()};
+    const int sent = memory.orders_sent(creds.access_token);
+    const auto resp = BrokerHttp::instance().get(tla_url(creds) + what, tla_headers(creds.api_key));
+    if (!resp.success)
+        return {false, std::nullopt, tla_error(resp)};
+    memory.keep(creds.access_token, what, QJsonDocument(resp.json), sent);
+    return {true, resp.json};
+}
+
+// The money, the positions and the resting orders come in one answer.
+ApiResponse<QJsonObject> tla_account(const BrokerCredentials& creds) {
+    auto& memory = tla_memory();
+    const QString what = QStringLiteral("account");
+    if (const auto known = memory.recall(creds.access_token, what, 2'000))
+        return {true, known->object()};
+    for (int tries = 0;; ++tries) {
+        const int sent = memory.orders_sent(creds.access_token);
+        const auto resp = BrokerHttp::instance().get(tla_url(creds), tla_headers(creds.api_key));
+        if (!resp.success)
+            return {false, std::nullopt, tla_error(resp)};
+        if (resp.json.value("status") == QLatin1String("online") && resp.json.value("positions").isArray() &&
+            resp.json.value("account").isObject()) {
+            memory.keep(creds.access_token, what, QJsonDocument(resp.json), sent, true);
+            return {true, resp.json};
+        }
+        if (!resp.json.value("hot").toBool())
+            return {false, std::nullopt, tla_not_connected()};
+        if (tries >= 2) // connected, but this answer came without the figures: the next one may have them
+            return {false, std::nullopt, tla_tr("TickerAll could not read the account at the moment.")};
+        QThread::msleep(400);
     }
-    if (!dt.isValid()) {
-        dt = QDateTime::fromString(s, QStringLiteral("yyyy-MM-dd HH:mm"));
-        if (dt.isValid())
-            dt.setTimeZone(QTimeZone::utc());
+}
+
+// "deals" or "orders" since `start`, newest first.
+ApiResponse<QJsonArray> tla_history(const BrokerCredentials& creds, const QString& what, const QDateTime& start) {
+    auto& memory = tla_memory();
+    if (const auto known = memory.recall_past(creds.access_token, what))
+        return {true, known->array()};
+    const int sent = memory.orders_sent(creds.access_token);
+    QJsonArray rows;
+    QString cursor;
+    do {
+        QUrlQuery query{{"from", tla_iso(start)}, {"limit", "5000"}, {"waitMs", "2000"}};
+        if (!cursor.isEmpty())
+            query.addQueryItem("cursor", QString::fromLatin1(QUrl::toPercentEncoding(cursor)));
+        const auto resp = BrokerHttp::instance().get(
+            tla_url(creds) + '/' + what + "-history?" + query.toString(QUrl::FullyEncoded), tla_headers(creds.api_key));
+        if (!resp.success || !resp.json.value(what).isArray())
+            return {false, std::nullopt, tla_error(resp)};
+        for (const QJsonValue& row : resp.json.value(what).toArray())
+            rows.append(row);
+        // On a fresh connection the history may still be on its way: used, but not remembered.
+        if (resp.json.value("coverage") == QLatin1String("partial"))
+            return {true, rows};
+        cursor = resp.json.value("hasMore").toBool() ? tla_text(resp.json, "nextCursor") : QString();
+    } while (!cursor.isEmpty());
+    memory.keep(creds.access_token, what, QJsonDocument(rows), sent);
+    return {true, rows};
+}
+
+// ── Trades ──────────────────────────────────────────────────────────────────
+
+struct TlaTraded {
+    bool done = false;
+    bool unknown = false; // it may have been done
+    QJsonObject json{};
+    QString error{};
+};
+
+// Sends one trade request, never twice: TickerAll does not remember the ones that ended without an
+// answer, so that the same request with the same key would be a second order.
+TlaTraded tla_trade(const BrokerCredentials& creds, const QString& method, const QString& path, const QJsonObject& form,
+                    const QString& key = QUuid::createUuid().toString(QUuid::Id128)) {
+    auto headers = tla_headers(creds.api_key);
+    headers["Idempotency-Key"] = key;
+    const QByteArray body = form.isEmpty() && method != QLatin1String("POST")
+                                ? QByteArray()
+                                : QJsonDocument(form).toJson(QJsonDocument::Compact);
+    const auto resp = BrokerHttp::instance().send(
+        method, tla_url(creds) + path, body, body.isEmpty() ? QString() : QStringLiteral("application/json"), headers);
+    tla_memory().order_sent(creds.access_token);
+    if (resp.success)
+        return {true, false, resp.json, {}};
+    const QString outcome = tla_text(resp.json.value("error").toObject(), "outcome");
+    const bool unknown = outcome == QLatin1String("unknown") ||
+                         (outcome.isEmpty() && (resp.status_code == 0 || resp.status_code >= 500));
+    QString error = tla_error(resp);
+    if (unknown)
+        error += ' ' + tla_tr("It may have been done, outcome unknown: look at your orders and positions before you "
+                              "try again.");
+    return {false, unknown, resp.json, error};
+}
+
+OrderPlaceResponse tla_changed(const TlaTraded& sent, const QString& id) {
+    return {sent.done, sent.done ? id : QString(), sent.error};
+}
+
+BrokerOrderInfo tla_open_order(const QJsonObject& row) {
+    const QString kind = tla_text(row, "orderType");
+    BrokerOrderInfo order;
+    order.order_id = tla_text(row, "ticket");
+    order.symbol = tla_text(row, "symbol");
+    order.side = tla_text(row, "side").toLower();
+    if (kind == QLatin1String("LIMIT")) {
+        order.price = tla_number(row, "price");
+    } else {
+        order.stop_price = tla_number(row, "price");
+        order.price = tla_number(row, "limitPrice");
     }
-    return dt.isValid() ? dt.toUTC() : QDateTime();
+    order.order_type = QString::fromLatin1(order_type_str(kind == QLatin1String("LIMIT")  ? OrderType::Limit
+                                                          : kind == QLatin1String("STOP") ? OrderType::StopLoss
+                                                                                          : OrderType::StopLossLimit));
+    order.trigger_price = order.stop_price;
+    order.quantity = tla_number(row, "volume");
+    order.status = order.stop_price > 0 ? "trigger_pending" : "open";
+    order.timestamp = tla_iso(tla_moment(tla_text(row, "setTime")));
+    return order;
 }
 
-// Ticket identity is a string in PendingOrder but a number in PlaceOrderResult,
-// so read either shape rather than trusting one.
-inline QString ticket_str(const QJsonValue& v) {
-    if (v.isString())
-        return v.toString();
-    if (v.isDouble())
-        return QString::number(static_cast<qint64>(v.toDouble()));
-    return {};
+BrokerOrderInfo tla_past_order(const QJsonObject& row) {
+    static const QHash<QString, QString> kStates{{"FILLED", "filled"},
+                                                 {"PARTIAL", "filled"},
+                                                 {"CANCELED", "cancelled"},
+                                                 {"REJECTED", "rejected"},
+                                                 {"EXPIRED", "expired"}};
+    BrokerOrderInfo order;
+    order.order_id = tla_text(row, "orderTicket");
+    order.symbol = tla_text(row, "symbol");
+    order.side = tla_text(row, "side").toLower();
+    order.quantity = tla_number(row, "volume");
+    order.status = kStates.value(tla_text(row, "state"), QStringLiteral("cancelled"));
+    if (const QString ticket = tla_text(row, "positionId"); ticket.toLongLong() > 0)
+        order.product_type = '#' + ticket;
+    // With fills, its volume and price are what was filled and at what price.
+    if (tla_number(row, "dealCount") > 0) {
+        order.filled_qty = order.quantity;
+        order.avg_price = tla_number(row, "price");
+    } else {
+        order.price = tla_number(row, "price");
+    }
+    order.timestamp = tla_iso(tla_moment(tla_text(row, "time")));
+    return order;
 }
 
-} // namespace tickerall_detail
+// ── Prices ──────────────────────────────────────────────────────────────────
 
-using tickerall_detail::now_ts;
-using tickerall_detail::parse_dt;
-using tickerall_detail::ticket_str;
-QStringList TickerAllBroker::cached_symbols_for(const QString& account_id) const {
-    QMutexLocker lock(&symbol_mutex_);
-    return symbol_cache_.value(account_id);
+QString tla_timeframe(int minutes) {
+    static const QHash<int, QString> kNames{{1, "M1"},   {5, "M5"},    {15, "M15"},   {30, "M30"},   {60, "H1"},
+                                            {240, "H4"}, {1440, "D1"}, {10080, "W1"}, {43200, "MN1"}};
+    return kNames.value(minutes);
 }
 
-QString TickerAllBroker::resolve_symbol(const QString& account_id, const QString& symbol) const {
-    return tickerall::normalize_symbol(symbol, cached_symbols_for(account_id));
+ApiResponse<QVector<BrokerCandle>> tla_bars(const BrokerCredentials& creds, const QString& symbol,
+                                            const QString& timeframe, const QDateTime& from, const QDateTime& to) {
+    const QUrlQuery query{{"symbol", QString::fromLatin1(QUrl::toPercentEncoding(symbol))},
+                          {"timeframe", timeframe},
+                          {"from", tla_iso(from)},
+                          {"to", tla_iso(to)}};
+    const auto resp = BrokerHttp::instance().get(tla_url(creds) + "/candles?" + query.toString(QUrl::FullyEncoded),
+                                                 tla_headers(creds.api_key));
+    if (!resp.success || !resp.json.value("candles").isArray())
+        return {false, std::nullopt, tla_error(resp)};
+    QVector<BrokerCandle> bars;
+    for (const QJsonValue& value : resp.json.value("candles").toArray()) {
+        const QJsonObject row = value.toObject();
+        const double volume = tla_number(row, "volume");
+        bars.append({qint64(tla_number(row, "timestamp")) * 1000, tla_number(row, "open"), tla_number(row, "high"),
+                     tla_number(row, "low"), tla_number(row, "close"),
+                     volume > 0 ? volume : tla_number(row, "tickVolume")});
+    }
+    std::sort(bars.begin(), bars.end(),
+              [](const BrokerCandle& a, const BrokerCandle& b) { return a.timestamp < b.timestamp; });
+    return {true, bars};
 }
 
-QString TickerAllBroker::cached_account_currency(const QString& account_id) const {
-    QMutexLocker lock(&snapshot_mutex_);
-    const auto it = snapshot_cache_.constFind(account_id);
-    if (it == snapshot_cache_.constEnd())
-        return {};
-    return it->payload.value("account").toObject().value("currency").toString();
-}
-// ── Auth headers ─────────────────────────────────────────────────────────────
+} // namespace
 
 QMap<QString, QString> TickerAllBroker::auth_headers(const BrokerCredentials& creds) const {
-    return {
-        {"Authorization", QStringLiteral("Bearer %1").arg(creds.api_key)},
-        {"Content-Type", "application/json"},
-        {"Accept", "application/json"},
-    };
+    return tla_headers(creds.api_key);
 }
 
-// ── Error helpers ────────────────────────────────────────────────────────────
+// ── Signing in ──────────────────────────────────────────────────────────────
 
-QString TickerAllBroker::checked_error(const BrokerHttpResponse& resp, const QString& fallback) {
-    // The [TOKEN_EXPIRED] marker is the contract IBroker::validate_session
-    // classifies on (BrokerInterface.h). Without it the account reads "Connected"
-    // forever while every request 401s and the user is never prompted to reconnect.
-    if (resp.status_code == 401)
-        return QStringLiteral("[TOKEN_EXPIRED] TickerAll API key is invalid or expired. "
-                              "Check your key at tickerall.com.");
-    if (resp.status_code == 403)
-        return QStringLiteral("TickerAll: plan limit reached or resource reserved. "
-                              "Live accounts require a paid plan.");
-    if (resp.status_code == 404)
-        return QStringLiteral("TickerAll account or ticket not found. The MT5 session may have ended — reconnect.");
-    if (resp.status_code == 400 || resp.status_code == 422)
-        return QStringLiteral("TickerAll: invalid request. Check symbol, volume and price.");
-    if (resp.status_code == 429)
-        return QStringLiteral("TickerAll rate limit reached. Please wait and retry.");
-    if (resp.status_code == 503)
-        return QStringLiteral("TickerAll is momentarily unreachable. Safe to retry.");
-
-    // TickerAll error envelope: {"error":{"code":…,"message":…}} or a flat message.
-    if (!resp.json.isEmpty()) {
-        const QJsonObject err = resp.json.value("error").toObject();
-        const QString nested = err.value("message").toString();
-        if (!nested.isEmpty())
-            return nested;
-        const QString msg = resp.json.value("message").toString();
-        if (!msg.isEmpty())
-            return msg;
-        const QString flat = resp.json.value("error").toString();
-        if (!flat.isEmpty())
-            return flat;
-    }
-    if (!resp.error.isEmpty())
-        return resp.error;
-    return fallback;
-}
-
-// ── Mapping helpers ──────────────────────────────────────────────────────────
-
-// TickerAll's order type union is 'market' | 'limit' | 'stop'. It has no
-// stop-limit, so StopLossLimit degrades to a stop order triggered at the same
-// price — the closest behaviour the venue actually offers.
-QString TickerAllBroker::order_type_for(OrderType type) {
-    switch (type) {
-        case OrderType::Market:
-            return QStringLiteral("market");
-        case OrderType::Limit:
-            return QStringLiteral("limit");
-        case OrderType::StopLoss:
-        case OrderType::StopLossLimit:
-            return QStringLiteral("stop");
-    }
-    return QStringLiteral("market");
-}
-
-// Timeframe union: M1 | M5 | M15 | M30 | H1 | H4 | D1 | W1 | MN1.
-QString TickerAllBroker::map_timeframe(const QString& resolution) {
-    const QString r = resolution.trimmed();
-    if (r == "1" || r.compare("1m", Qt::CaseInsensitive) == 0 || r.compare("M1", Qt::CaseSensitive) == 0)
-        return QStringLiteral("M1");
-    if (r == "5" || r.compare("5m", Qt::CaseInsensitive) == 0)
-        return QStringLiteral("M5");
-    if (r == "15" || r.compare("15m", Qt::CaseInsensitive) == 0)
-        return QStringLiteral("M15");
-    if (r == "30" || r.compare("30m", Qt::CaseInsensitive) == 0)
-        return QStringLiteral("M30");
-    if (r == "60" || r.compare("1h", Qt::CaseInsensitive) == 0)
-        return QStringLiteral("H1");
-    // 2h/3h/4h/8h all fold to H4 — the coarsest intraday bar TickerAll serves.
-    if (r == "120" || r == "180" || r == "240" || r == "480" || r.compare("2h", Qt::CaseInsensitive) == 0 ||
-        r.compare("3h", Qt::CaseInsensitive) == 0 || r.compare("4h", Qt::CaseInsensitive) == 0 ||
-        r.compare("8h", Qt::CaseInsensitive) == 0)
-        return QStringLiteral("H4");
-    if (r == "D" || r.compare("1d", Qt::CaseInsensitive) == 0)
-        return QStringLiteral("D1");
-    if (r == "W" || r.compare("1w", Qt::CaseInsensitive) == 0)
-        return QStringLiteral("W1");
-    if (r == "M" || r.compare("1mn", Qt::CaseInsensitive) == 0 || r.compare("1M", Qt::CaseSensitive) == 0)
-        return QStringLiteral("MN1");
-    return QStringLiteral("H1");
-}
-
-// ── Account snapshot (funds + positions + live prices in one call) ───────────
-
-ApiResponse<QJsonObject> TickerAllBroker::account_snapshot(const BrokerCredentials& creds, int max_age_s) {
-    const QString account_id = creds.access_token;
-    if (account_id.isEmpty())
-        return {false, std::nullopt, "[TOKEN_EXPIRED] No TickerAll session. Connect the MT5 account first."};
-
-    if (max_age_s > 0) {
-        QMutexLocker lock(&snapshot_mutex_);
-        const auto it = snapshot_cache_.constFind(account_id);
-        if (it != snapshot_cache_.constEnd() && now_ts() - it->fetched_at < max_age_s)
-            return {true, it->payload, ""};
-    }
-
-    const QString url = QStringLiteral("%1/v1/accounts/%2").arg(base_url(), account_id);
-    auto resp = BrokerHttp::instance().get(url, auth_headers(creds));
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Failed to fetch account snapshot.")};
-
-    // An account that is provisioned but not currently logged in answers
-    // status:"offline" with no `account` block. Surface that as a real error
-    // instead of reporting a zero balance as though it were the truth.
-    const QString status = resp.json.value("status").toString();
-    if (status == QLatin1String("offline"))
-        return {false, std::nullopt,
-                QStringLiteral("MT5 account is offline on TickerAll. Reconnect it to resume trading.")};
-
-    {
-        QMutexLocker lock(&snapshot_mutex_);
-        snapshot_cache_[account_id] = Snapshot{resp.json, now_ts()};
-    }
-    return {true, resp.json, ""};
-}
-
-// ── Authentication (TickerAll session start) ─────────────────────────────────
-
-TokenExchangeResponse TickerAllBroker::exchange_token(const QString& api_key, const QString& /*api_secret*/,
+// `auth_code` is JSON {"login", "password", "server"}. The password goes to TickerAll, which signs
+// in to the broker with it, and is not kept here.
+TokenExchangeResponse TickerAllBroker::exchange_token(const QString& api_key, const QString&,
                                                       const QString& auth_code) {
-    TokenExchangeResponse result;
-
-    const auto payload = QJsonDocument::fromJson(auth_code.toUtf8()).object();
-    const QString login = payload.value("login").toString();
-    const QString password = payload.value("password").toString();
-    const QString server = payload.value("server").toString();
-    const QString account_type = payload.value("account_type").toString(QStringLiteral("demo"));
-
-    if (api_key.isEmpty()) {
-        result.error = "TickerAll API key is required.";
-        return result;
-    }
-    if (login.isEmpty() || password.isEmpty() || server.isEmpty()) {
-        result.error = "MT5 login, password, and server name are required.";
-        return result;
-    }
-
-    const QMap<QString, QString> headers = {
-        {"Authorization", QStringLiteral("Bearer %1").arg(api_key)},
-        {"Content-Type", "application/json"},
-        {"Accept", "application/json"},
+    const QJsonObject given = QJsonDocument::fromJson(auth_code.toUtf8()).object();
+    const QString login = tla_text(given, "login").trimmed();
+    const QString password = tla_text(given, "password");
+    const QString server = tla_text(given, "server").trimmed();
+    const qint64 account = login.toLongLong();
+    if (api_key.trimmed().isEmpty() || login.isEmpty() || password.isEmpty() || server.isEmpty())
+        return {.success = false,
+                .error = tla_tr("Signing in needs your TickerAll API key and the login, password and server of your "
+                                "MetaTrader 5 account.")};
+    if (account <= 0)
+        return {.success = false, .error = tla_tr("The MetaTrader login is a number.")};
+    BrokerCredentials creds;
+    creds.api_key = api_key.trimmed();
+    const auto failed = [](QString error) {
+        return TokenExchangeResponse{.success = false, .error = error.remove(QStringLiteral("[TOKEN_EXPIRED] "))};
     };
-
-    QJsonObject body;
-    body["broker"] = QStringLiteral("mt5");
-    body["server"] = server;
-    body["password"] = password;
-    // `account` is number|string upstream. MT5 logins are numeric, so send a
-    // number when it parses cleanly and fall back to the raw string otherwise.
-    bool numeric = false;
-    const qlonglong login_num = login.toLongLong(&numeric);
-    if (numeric)
-        body["account"] = login_num;
-    else
-        body["account"] = login;
-
-    const QString url = QStringLiteral("%1/v1/sessions").arg(base_url());
-    auto resp = BrokerHttp::instance().post_json(url, body, headers);
-    if (!resp.success) {
-        result.error = checked_error(resp, "Failed to start the TickerAll MT5 session.");
-        return result;
-    }
-
-    const QString account_id = resp.json.value("accountId").toString();
-    if (account_id.isEmpty()) {
-        result.error = "TickerAll did not return an accountId.";
-        return result;
-    }
-
-    // Verify the session actually reached the broker before we report success —
-    // a started session that never logs in would otherwise look connected.
-    const QString verify_url = QStringLiteral("%1/v1/accounts/%2").arg(base_url(), account_id);
-    auto verify = BrokerHttp::instance().get(verify_url, headers);
-    if (!verify.success) {
-        result.error = checked_error(verify, "MT5 session started but verification failed.");
-        return result;
-    }
-    if (verify.json.value("status").toString() == QLatin1String("offline")) {
-        result.error = "MT5 session started but the broker connection is offline. Check server name and password.";
-        return result;
-    }
-
-    // Trust the server's own demo/live classification over the user's dropdown.
-    const bool is_demo = resp.json.value("isDemo").toBool(account_type == QLatin1String("demo"));
-
-    result.success = true;
-    result.access_token = account_id;
-    result.user_id = login;
-    result.additional_data = QString::fromUtf8(QJsonDocument(QJsonObject{
-                                                                 {"server", server},
-                                                                 {"platform", "mt5"},
-                                                                 {"account_type", is_demo ? "demo" : "live"},
-                                                             })
-                                                   .toJson(QJsonDocument::Compact));
-    return result;
+    const QJsonObject form{{"broker", "mt5"}, {"server", server}, {"account", account}, {"password", password}};
+    BrokerHttpResponse resp;
+    for (int tries = 0; tries < 4 && resp.status_code == 0; ++tries) // connecting may take longer than we wait
+        resp = BrokerHttp::instance().post_json(kTlaApi + "/sessions", form, tla_headers(creds.api_key));
+    creds.access_token = tla_text(resp.json, "accountId");
+    if (!resp.success || creds.access_token.isEmpty())
+        return failed(tla_error(resp));
+    const auto info = tla_account(creds);
+    if (!info.data)
+        return failed(info.error);
+    const bool demo = info.data->value("isDemo").toBool(resp.json.value("isDemo").toBool());
+    const QJsonObject extra{
+        {"server", server}, {"platform", "mt5"}, {"account_type", demo ? "demo" : "live"}, {"demo", demo}};
+    return {.success = true,
+            .access_token = creds.access_token,
+            .user_id = login,
+            .additional_data = QString::fromUtf8(QJsonDocument(extra).toJson(QJsonDocument::Compact))};
 }
 
-// ── Order placement ──────────────────────────────────────────────────────────
+// ── What the account holds ──────────────────────────────────────────────────
 
-OrderPlaceResponse TickerAllBroker::place_order(const BrokerCredentials& creds, const UnifiedOrder& order) {
-    OrderPlaceResponse result;
-
-    const QString account_id = creds.access_token;
-    if (account_id.isEmpty()) {
-        result.error = "[TOKEN_EXPIRED] No TickerAll session. Connect the MT5 account first.";
-        return result;
+ApiResponse<QVector<metatrader::Position>> TickerAllBroker::read_positions(const BrokerCredentials& creds) {
+    const auto account = tla_account(creds);
+    if (!account.data)
+        return {false, std::nullopt, account.error};
+    const double unit = money_unit(creds);
+    QVector<metatrader::Position> positions;
+    for (const QJsonValue& value : account.data->value("positions").toArray()) {
+        const QJsonObject row = value.toObject();
+        positions.append({tla_text(row, "ticket"), tla_text(row, "symbol"),
+                          tla_text(row, "side") == QLatin1String("BUY") ? OrderSide::Buy : OrderSide::Sell,
+                          tla_number(row, "volume"), tla_number(row, "entryPrice"), tla_number(row, "currentPrice"),
+                          tla_number(row, "stopLoss"), tla_number(row, "takeProfit"), tla_number(row, "profit") * unit,
+                          tla_number(row, "swap") * unit, tla_moment(tla_text(row, "openTime"))});
     }
-
-    const QString url = QStringLiteral("%1/v1/accounts/%2/orders").arg(base_url(), account_id);
-
-    QJsonObject body;
-    body["type"] = order_type_for(order.order_type);
-    body["symbol"] = resolve_symbol(account_id, order.symbol);
-    body["side"] = (order.side == OrderSide::Buy) ? QStringLiteral("BUY") : QStringLiteral("SELL");
-    body["volume"] = order.quantity;
-
-    // `price` is the trigger level for limit/stop; a market order must not carry one.
-    if (order.order_type != OrderType::Market && order.price > 0)
-        body["price"] = order.price;
-    if (order.stop_loss > 0)
-        body["stopLoss"] = order.stop_loss;
-    if (order.take_profit > 0)
-        body["takeProfit"] = order.take_profit;
-
-    auto headers = auth_headers(creds);
-    // TickerAll deduplicates state-changing calls on Idempotency-Key. UnifiedOrder
-    // mints client_order_id ONCE per order intent (UnifiedTrading::place_order), so
-    // a resubmit after BrokerHttp's 8 s client-side timeout is rejected as a
-    // duplicate instead of opening a second live position.
-    if (!order.client_order_id.isEmpty())
-        headers.insert(QStringLiteral("Idempotency-Key"), order.client_order_id);
-
-    auto resp = BrokerHttp::instance().post_json(url, body, headers);
-    if (!resp.success) {
-        result.error = checked_error(resp, "Failed to place order.");
-        return result;
-    }
-
-    const QString ticket = ticket_str(resp.json.value("ticket"));
-    if (ticket.isEmpty()) {
-        result.error = QStringLiteral("MT5 accepted the request but returned no ticket.");
-        return result;
-    }
-
-    result.success = true;
-    result.order_id = ticket;
-
-    // A fill changes balance and positions; drop the snapshot so the next
-    // portfolio read reflects it rather than serving a stale cached one.
-    {
-        QMutexLocker lock(&snapshot_mutex_);
-        snapshot_cache_.remove(account_id);
-    }
-    return result;
+    return {true, positions};
 }
 
-// ── Order modification (pending orders) ──────────────────────────────────────
-
-ApiResponse<QJsonObject> TickerAllBroker::modify_order(const BrokerCredentials& creds, const QString& order_id,
-                                                       const QJsonObject& mods) {
-    const QString account_id = creds.access_token;
-    if (account_id.isEmpty())
-        return {false, std::nullopt, "[TOKEN_EXPIRED] No TickerAll session. Connect the MT5 account first."};
-
-    const QString url =
-        QStringLiteral("%1/v1/accounts/%2/orders/%3").arg(base_url(), account_id, order_id);
-
-    // Read through modify_fields so every caller spelling of a concept is
-    // accepted — a missed spelling silently transmits 0 (BrokerModifyFields.h).
-    QJsonObject body;
-    if (modify_fields::has_any(mods, modify_fields::kPrice))
-        body["price"] = modify_fields::number(mods, modify_fields::kPrice);
-    if (modify_fields::has_any(mods, modify_fields::kTrigger))
-        body["stopLoss"] = modify_fields::number(mods, modify_fields::kTrigger);
-    if (mods.contains(QStringLiteral("take_profit")))
-        body["takeProfit"] = mods.value(QStringLiteral("take_profit")).toVariant().toDouble();
-    else if (mods.contains(QStringLiteral("takeProfit")))
-        body["takeProfit"] = mods.value(QStringLiteral("takeProfit")).toVariant().toDouble();
-
-    if (body.isEmpty())
-        return {false, std::nullopt, "Nothing to modify — supply price, stop loss or take profit."};
-
-    auto resp = BrokerHttp::instance().patch_json(url, body, auth_headers(creds));
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Failed to modify order.")};
-
-    return {true, resp.json, ""};
+ApiResponse<QVector<metatrader::Deal>> TickerAllBroker::read_deals(const BrokerCredentials& creds) {
+    const auto rows = tla_history(creds, QStringLiteral("deals"), history_start());
+    if (!rows.data)
+        return {false, std::nullopt, rows.error};
+    const double unit = money_unit(creds);
+    QVector<metatrader::Deal> deals;
+    for (const QJsonValue& value : *rows.data) {
+        const QJsonObject row = value.toObject();
+        metatrader::Deal deal;
+        deal.ticket = tla_text(row, "positionId");
+        deal.closes = tla_text(row, "entry") != QLatin1String("IN");
+        deal.result = (tla_number(row, "profit") + tla_number(row, "swap") + tla_number(row, "commission")) * unit;
+        deal.fill.fill_id = tla_text(row, "ticket");
+        if (!deal.closes) // a position has the number of the order that opened it
+            deal.fill.order_id = deal.ticket;
+        deal.fill.symbol = tla_text(row, "symbol");
+        deal.fill.exchange = exchange_of(creds, deal.fill.symbol);
+        deal.fill.product_type = '#' + deal.ticket;
+        deal.fill.side = tla_text(row, "side") == QLatin1String("BUY") ? OrderSide::Buy : OrderSide::Sell;
+        deal.fill.quantity = tla_number(row, "volume");
+        deal.fill.price = tla_number(row, "price");
+        deal.fill.timestamp = tla_iso(tla_moment(tla_text(row, "time")));
+        deals.append(deal);
+    }
+    return {true, deals};
 }
-
-// ── Order cancellation (pending orders) ──────────────────────────────────────
-
-ApiResponse<QJsonObject> TickerAllBroker::cancel_order(const BrokerCredentials& creds, const QString& order_id) {
-    const QString account_id = creds.access_token;
-    if (account_id.isEmpty())
-        return {false, std::nullopt, "[TOKEN_EXPIRED] No TickerAll session. Connect the MT5 account first."};
-
-    const QString url =
-        QStringLiteral("%1/v1/accounts/%2/orders/%3").arg(base_url(), account_id, order_id);
-
-    auto resp = BrokerHttp::instance().del(url, auth_headers(creds));
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Failed to cancel order.")};
-
-    return {true, resp.json, ""};
-}
-
-// ── Pending orders ───────────────────────────────────────────────────────────
 
 ApiResponse<QVector<BrokerOrderInfo>> TickerAllBroker::get_orders(const BrokerCredentials& creds) {
-    const QString account_id = creds.access_token;
-    if (account_id.isEmpty())
-        return {false, std::nullopt, "[TOKEN_EXPIRED] No TickerAll session. Connect the MT5 account first."};
-
-    // waitMs=0: this is a poller, so don't let the server block waiting for a
-    // just-warmed connection's snapshot to settle.
-    const QString url =
-        QStringLiteral("%1/v1/accounts/%2/orders/pending?waitMs=0").arg(base_url(), account_id);
-
-    auto resp = BrokerHttp::instance().get(url, auth_headers(creds));
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Failed to fetch pending orders.")};
-
-    const auto arr = resp.json.value("orders").toArray();
-
+    const auto account = tla_account(creds);
+    if (!account.data)
+        return {false, std::nullopt, account.error};
+    if (!account.data->value("orders").isArray() || account.data->value("ordersTruncated").toBool())
+        return {false, std::nullopt, tla_tr("TickerAll did not send all of the orders.")};
+    const auto past = tla_history(creds, QStringLiteral("orders"), history_start());
+    if (!past.data)
+        return {false, std::nullopt, past.error};
     QVector<BrokerOrderInfo> orders;
-    orders.reserve(arr.size());
-    const QString account_ccy = cached_account_currency(account_id);
-
-    for (const auto& item : arr) {
-        const auto o = item.toObject();
-        BrokerOrderInfo info;
-        info.order_id = ticket_str(o.value("ticket"));
-        info.symbol = o.value("symbol").toString();
-        info.exchange = tickerall::infer_exchange(info.symbol, account_ccy);
-        info.side = (o.value("side").toString().compare("BUY", Qt::CaseInsensitive) == 0) ? "buy" : "sell";
-
-        const QString ot = o.value("orderType").toString().toUpper();
-        if (ot == QLatin1String("LIMIT"))
-            info.order_type = "limit";
-        else if (ot == QLatin1String("STOP_LIMIT"))
-            info.order_type = "stop_limit";
-        else if (ot == QLatin1String("STOP"))
-            info.order_type = "stop";
-        else
-            info.order_type = "market";
-
-        info.product_type = QStringLiteral("MARGIN");
-        info.quantity = o.value("volume").toDouble();
-        // `price` is the trigger level; `limitPrice` (nullable) is the limit leg
-        // of a stop-limit. Report the limit leg as price when present.
-        const QJsonValue limit_px = o.value("limitPrice");
-        info.price = (limit_px.isDouble()) ? limit_px.toDouble() : o.value("price").toDouble();
-        info.trigger_price = o.value("price").toDouble();
-        info.stop_price = o.value("stopLoss").toDouble();
-        info.filled_qty = 0;
-        info.avg_price = 0;
-        // Everything this endpoint returns is by definition still working.
-        info.status = "open";
-        info.timestamp = o.value("setTime").toString();
-
-        orders.append(info);
+    for (const QJsonValue& row : account.data->value("orders").toArray())
+        orders.append(tla_open_order(row.toObject()));
+    for (const QJsonValue& row : *past.data) {
+        const BrokerOrderInfo order = tla_past_order(row.toObject());
+        const QDateTime done = tla_moment(order.timestamp);
+        if (!done.isValid() || done >= session(creds, order.symbol).start)
+            orders.append(order);
     }
-
-    return {true, orders, ""};
+    for (BrokerOrderInfo& order : orders)
+        order.exchange = exchange_of(creds, order.symbol);
+    return {true, orders};
 }
-
-// ── Trade book (closed round-trips) ──────────────────────────────────────────
-
-ApiResponse<QJsonObject> TickerAllBroker::get_trade_book(const BrokerCredentials& creds) {
-    const QString account_id = creds.access_token;
-    if (account_id.isEmpty())
-        return {false, std::nullopt, "[TOKEN_EXPIRED] No TickerAll session. Connect the MT5 account first."};
-
-    const auto now = QDateTime::currentDateTimeUtc();
-    const auto start = now.addDays(-30);
-
-    QUrlQuery q;
-    q.addQueryItem(QStringLiteral("from"), start.toString(Qt::ISODate));
-    q.addQueryItem(QStringLiteral("to"), now.toString(Qt::ISODate));
-    q.addQueryItem(QStringLiteral("limit"), QStringLiteral("500"));
-    q.addQueryItem(QStringLiteral("waitMs"), QStringLiteral("0"));
-
-    const QString url = QStringLiteral("%1/v1/accounts/%2/history?%3").arg(base_url(), account_id, q.toString());
-
-    auto resp = BrokerHttp::instance().get(url, auth_headers(creds));
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Failed to fetch trade history.")};
-
-    return {true, resp.json, ""};
-}
-
-// ── Positions ────────────────────────────────────────────────────────────────
-
-ApiResponse<QVector<BrokerPosition>> TickerAllBroker::get_positions(const BrokerCredentials& creds) {
-    auto snap = account_snapshot(creds, /*max_age_s=*/2);
-    if (!snap.success)
-        return {false, std::nullopt, snap.error};
-
-    const auto arr = snap.data->value("positions").toArray();
-
-    QVector<BrokerPosition> positions;
-    positions.reserve(arr.size());
-    const QString account_ccy = snap.data->value("account").toObject().value("currency").toString();
-
-    for (const auto& item : arr) {
-        const auto p = item.toObject();
-        BrokerPosition pos;
-        pos.symbol = p.value("symbol").toString();
-        pos.exchange = tickerall::infer_exchange(pos.symbol, account_ccy);
-        pos.product_type = QStringLiteral("MARGIN");
-        pos.side = (p.value("side").toString().compare("BUY", Qt::CaseInsensitive) == 0) ? "long" : "short";
-        pos.quantity = p.value("volume").toDouble();
-        pos.avg_price = p.value("entryPrice").toDouble();
-        pos.ltp = p.value("currentPrice").toDouble();
-        pos.pnl = p.value("profit").toDouble();
-
-        if (pos.avg_price > 0 && pos.quantity != 0) {
-            const double invested = std::abs(pos.avg_price * pos.quantity);
-            pos.pnl_pct = (invested != 0) ? (pos.pnl / invested) * 100.0 : 0.0;
-        }
-
-        positions.append(pos);
-    }
-
-    return {true, positions, ""};
-}
-
-// ── Holdings (MT5 has no separate holdings concept — mirror positions) ───────
-
-ApiResponse<QVector<BrokerHolding>> TickerAllBroker::get_holdings(const BrokerCredentials& creds) {
-    auto pos_result = get_positions(creds);
-    if (!pos_result.success)
-        return {false, std::nullopt, pos_result.error};
-
-    QVector<BrokerHolding> holdings;
-    holdings.reserve(pos_result.data->size());
-
-    for (const auto& p : *pos_result.data) {
-        BrokerHolding h;
-        h.symbol = p.symbol;
-        h.exchange = p.exchange;
-        h.quantity = p.quantity;
-        h.avg_price = p.avg_price;
-        h.ltp = p.ltp;
-        h.pnl = p.pnl;
-        h.pnl_pct = p.pnl_pct;
-        // invested/current ignore contract (lot) size: quantity is lots (e.g. 0.10),
-        // not units, so price*lots is off by contractSize. The position payload
-        // carries no contract size, and `profit` from the API is authoritative for
-        // P&L, so these two are display-only approximations — same caveat as
-        // MetaApiBroker::get_holdings.
-        h.invested_value = p.avg_price * p.quantity;
-        h.current_value = p.ltp * p.quantity;
-        holdings.append(h);
-    }
-
-    return {true, holdings, ""};
-}
-
-// ── Funds / account information ──────────────────────────────────────────────
 
 ApiResponse<BrokerFunds> TickerAllBroker::get_funds(const BrokerCredentials& creds) {
-    auto snap = account_snapshot(creds, /*max_age_s=*/2);
-    if (!snap.success)
-        return {false, std::nullopt, snap.error};
-
-    const QJsonObject acct = snap.data->value("account").toObject();
-    if (acct.isEmpty())
-        return {false, std::nullopt, "TickerAll returned no account block — the MT5 session may still be warming up."};
-
+    const auto account = tla_account(creds);
+    if (!account.data)
+        return {false, std::nullopt, account.error};
+    const QJsonObject info = account.data->value("account").toObject();
+    if (!info.value("equity").isDouble())
+        return {false, std::nullopt, tla_tr("TickerAll could not read the account at the moment.")};
+    const double unit = money_unit(creds);
     BrokerFunds funds;
-    funds.total_balance = acct.value("balance").toDouble();
-    funds.available_balance = acct.value("freeMargin").toDouble();
-    funds.used_margin = acct.value("margin").toDouble();
-    funds.collateral = 0;
-
-    funds.raw_data = acct;
-    funds.raw_data["equity"] = acct.value("equity").toDouble();
-    funds.raw_data["leverage"] = acct.value("leverage").toInt();
-    // marginLevel is null when no margin is in use — normalise to 0.
-    funds.raw_data["marginLevel"] = acct.value("marginLevel").toDouble(0.0);
-    funds.raw_data["currency"] = acct.value("currency").toString();
-
-    return {true, funds, ""};
+    funds.total_balance = tla_number(info, "equity") * unit;
+    funds.available_balance = tla_number(info, "freeMargin") * unit;
+    funds.used_margin = tla_number(info, "margin") * unit;
+    funds.raw_data = info;
+    funds.raw_data["currency"] = account_currency(creds);
+    return {true, funds};
 }
 
-// ── Quotes ───────────────────────────────────────────────────────────────────
+QString TickerAllBroker::own_currency(const BrokerCredentials& creds) {
+    auto& memory = tla_memory();
+    const QString what = QStringLiteral("account"); // it does not change while an account exists
+    const auto known = memory.recall(creds.access_token, what, kTlaDayMs);
+    const QJsonObject account = known ? known->object() : tla_account(creds).data.value_or(QJsonObject());
+    return tla_text(account.value("account").toObject(), "currency");
+}
+
+// ── Symbols ─────────────────────────────────────────────────────────────────
+
+QStringList TickerAllBroker::read_symbols(const BrokerCredentials& creds) {
+    QStringList symbols;
+    const auto read = tla_read(creds, QStringLiteral("/symbols"), kTlaDayMs);
+    for (const QJsonValue& symbol : read.data.value_or(QJsonObject()).value("symbols").toArray())
+        symbols.append(symbol.toString());
+    return symbols;
+}
+
+ApiResponse<metatrader::Rules> TickerAllBroker::read_rules(const BrokerCredentials& creds, const QString& symbol) {
+    const auto read =
+        tla_read(creds, "/symbols/" + QString::fromLatin1(QUrl::toPercentEncoding(symbol)) + "/spec", kTlaDayMs);
+    if (!read.data)
+        return {false, std::nullopt, unknown_symbol(creds, symbol, read.error)};
+    const QJsonObject row = read.data->value("spec").toObject();
+    metatrader::Rules rules;
+    rules.least = tla_number(row, "volumeMin");
+    rules.most = tla_number(row, "volumeMax");
+    rules.step = tla_number(row, "volumeStep");
+    rules.tick = tla_number(row, "tickSize");
+    rules.contract = tla_number(row, "contractSize");
+    rules.base = tla_text(row, "baseCurrency");
+    rules.earns = tla_text(row, "profitCurrency");
+    if (metatrader::same_size(tla_number(row, "point"), rules.tick)) // it is said to be that of a point
+        rules.tick_worth = tla_number(row, "tickValueAccount") * money_unit(creds);
+    const QJsonArray ends = row.value("allowedTimeTypes").toArray(); // null = not known
+    rules.day_orders = ends.isEmpty() || ends.contains(QJsonValue("DAY"));
+    return {true, rules};
+}
+
+std::optional<metatrader::Days> TickerAllBroker::read_days(const BrokerCredentials& creds, const QString& symbol) {
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    const auto bars = tla_bars(creds, symbol, QStringLiteral("D1"), now.addDays(-12), now); // over any holidays
+    if (!bars.data || bars.data->isEmpty())
+        return std::nullopt;
+    const qsizetype last = bars.data->size() - 1;
+    return metatrader::Days{bars.data->at(last), last > 0 ? bars.data->at(last - 1) : BrokerCandle()};
+}
+
+// ── Orders ──────────────────────────────────────────────────────────────────
+
+OrderPlaceResponse TickerAllBroker::send_order(const BrokerCredentials& creds, const UnifiedOrder& order) {
+    const QString reference = client_order_ref_for(order, 26);
+    QJsonObject form{{"symbol", order.symbol},
+                     {"side", order.side == OrderSide::Buy ? "BUY" : "SELL"},
+                     {"volume", order.quantity},
+                     {"comment", reference}};
+    if (order.order_type == OrderType::Market) {
+        form["type"] = "market";
+    } else {
+        const bool stop = order.order_type == OrderType::StopLoss;
+        const bool gtc = order.validity.trimmed().compare(QLatin1String("GTC"), Qt::CaseInsensitive) == 0;
+        form["type"] = stop ? "stop" : "limit";
+        form["price"] = stop ? order.stop_price : order.price;
+        form["timeType"] = gtc ? "GTC" : "DAY";
+    }
+    if (order.stop_loss > 0)
+        form["stopLoss"] = order.stop_loss;
+    if (order.take_profit > 0)
+        form["takeProfit"] = order.take_profit;
+    const TlaTraded sent = tla_trade(creds, QStringLiteral("POST"), QStringLiteral("/orders"), form, reference);
+    if (sent.done)
+        return {true, tla_text(sent.json, "ticket")};
+    if (sent.unknown) {
+        const QJsonObject account = tla_account(creds).data.value_or(QJsonObject());
+        for (const char* list : {"orders", "positions"}) {
+            for (const QJsonValue& row : account.value(QLatin1String(list)).toArray()) {
+                if (tla_text(row.toObject(), "comment") == reference)
+                    return {true, tla_text(row.toObject(), "ticket")};
+            }
+        }
+    }
+    return {false, {}, sent.error};
+}
+
+OrderPlaceResponse TickerAllBroker::move_order(const BrokerCredentials& creds, const BrokerOrderInfo& order,
+                                               double price) {
+    return tla_changed(tla_trade(creds, QStringLiteral("PATCH"), "/orders/" + order.order_id, {{"price", price}}),
+                       order.order_id);
+}
+
+ApiResponse<QJsonObject> TickerAllBroker::cancel_order(const BrokerCredentials& creds, const QString& order_id) {
+    const TlaTraded sent = tla_trade(creds, QStringLiteral("DELETE"), "/orders/" + order_id, {});
+    if (!sent.done)
+        return {false, std::nullopt, sent.error};
+    return {true, sent.json};
+}
+
+ApiResponse<CancelAllResult> TickerAllBroker::cancel_all_orders(const BrokerCredentials& creds) {
+    const TlaTraded sent = tla_trade(creds, QStringLiteral("POST"), QStringLiteral("/orders/cancel-all"), {});
+    if (!sent.done || !sent.json.value("results").isArray())
+        return {false, std::nullopt, sent.done ? tla_tr("TickerAll's answer could not be read.") : sent.error};
+    CancelAllResult result;
+    for (const QJsonValue& value : sent.json.value("results").toArray()) { // each order on its own
+        const QJsonObject row = value.toObject();
+        ++result.total_attempted;
+        if (row.value("status") == QLatin1String("ok"))
+            result.canceled_order_ids.append(tla_text(row, "ticket"));
+        else
+            result.failed.append({tla_text(row, "ticket"), tla_text(row, "reason")});
+    }
+    return {true, result};
+}
+
+OrderPlaceResponse TickerAllBroker::close_ticket(const BrokerCredentials& creds, const metatrader::Position& position,
+                                                 double lots) {
+    const bool all = metatrader::same_size(lots, position.lots);
+    return tla_changed(tla_trade(creds, QStringLiteral("DELETE"), "/positions/" + position.ticket,
+                                 all ? QJsonObject() : QJsonObject{{"volume", lots}}),
+                       position.ticket);
+}
+
+QString TickerAllBroker::set_levels(const BrokerCredentials& creds, const metatrader::Position& position, double stop,
+                                    double target) {
+    return tla_trade(creds, QStringLiteral("PATCH"), "/positions/" + position.ticket,
+                     {{"stopLoss", stop}, {"takeProfit", target}})
+        .error;
+}
+
+// ── Market data ─────────────────────────────────────────────────────────────
 
 ApiResponse<QVector<BrokerQuote>> TickerAllBroker::get_quotes(const BrokerCredentials& creds,
                                                               const QVector<QString>& symbols) {
-    const QString account_id = creds.access_token;
-    if (account_id.isEmpty())
-        return {false, std::nullopt, "[TOKEN_EXPIRED] No TickerAll session. Connect the MT5 account first."};
-
-    // TickerAll serves live ticks over WebSocket only — there is no REST quote
-    // endpoint — but get_quotes() is a synchronous IBroker call. Two REST sources
-    // cover it without a socket:
-    //   1. the account snapshot, whose open positions carry a live currentPrice
-    //      (free: one call, already cached, and exact for everything we hold);
-    //   2. for anything not held, one M1 candle, whose `bid` and `spread` fields
-    //      give a true bid/ask pair rather than a synthetic mid.
-    // A future WS-backed tick cache (IBroker::ws_adapter_name) would supersede
-    // step 2 and drop the per-symbol call entirely.
-    QHash<QString, QJsonObject> live_positions;
-    auto snap = account_snapshot(creds, /*max_age_s=*/2);
-    if (snap.success) {
-        for (const auto& item : snap.data->value("positions").toArray()) {
-            const auto p = item.toObject();
-            const double px = p.value("currentPrice").toDouble();
-            if (px > 0)
-                live_positions.insert(p.value("symbol").toString(), p);
-        }
+    constexpr qsizetype kBatch = 50;
+    QHash<QString, QJsonObject> prices;
+    QStringList natives;
+    for (const QString& symbol : symbols)
+        natives.append(native_symbol(creds, symbol));
+    natives.removeDuplicates();
+    for (qsizetype at = 0; at < natives.size(); at += kBatch) {
+        QStringList names;
+        for (const QString& native : natives.mid(at, kBatch))
+            names.append(QString::fromLatin1(QUrl::toPercentEncoding(native)));
+        const auto resp = BrokerHttp::instance().get(tla_url(creds) + "/quotes?symbols=" + names.join(','),
+                                                     tla_headers(creds.api_key));
+        if (!resp.success || !resp.json.value("quotes").isArray())
+            return {false, std::nullopt, tla_error(resp)};
+        for (const QJsonValue& row : resp.json.value("quotes").toArray())
+            prices.insert(tla_text(row.toObject(), "symbol"), row.toObject());
     }
-
+    const QDateTime now = QDateTime::currentDateTimeUtc();
     QVector<BrokerQuote> quotes;
-    quotes.reserve(symbols.size());
-
-    for (const auto& sym : symbols) {
-        BrokerQuote q;
-        q.symbol = sym;
-
-        const QString broker_sym = resolve_symbol(account_id, sym);
-        auto held = live_positions.constFind(broker_sym);
-        if (held == live_positions.constEnd() && broker_sym != sym)
-            held = live_positions.constFind(sym);
-        if (held != live_positions.constEnd()) {
-            const double px = held->value("currentPrice").toDouble();
-            q.ltp = px;
-            q.close = px;
-            // A position quotes at its own close side; no bid/ask split is exposed.
-            q.bid = px;
-            q.ask = px;
-            const auto dt = QDateTime::fromString(held->value("lastUpdate").toString(), Qt::ISODate);
-            q.timestamp = dt.isValid() ? dt.toSecsSinceEpoch() : now_ts();
-            quotes.append(q);
+    for (const QString& symbol : symbols) {
+        const QString native = native_symbol(creds, symbol);
+        const auto price = prices.constFind(native);
+        if (price == prices.cend())
+            continue; // not a symbol of this broker
+        BrokerQuote quote =
+            metatrader::quote(tla_number(*price, "bid"), tla_number(*price, "ask"), now, days(creds, native));
+        if (quote.ltp <= 0)
             continue;
-        }
-
-        QUrlQuery cq;
-        cq.addQueryItem(QStringLiteral("symbol"), broker_sym);
-        cq.addQueryItem(QStringLiteral("count"), QStringLiteral("1"));
-        cq.addQueryItem(QStringLiteral("timeframe"), QStringLiteral("M1"));
-        const QString url =
-            QStringLiteral("%1/v1/accounts/%2/candles?%3").arg(base_url(), account_id, cq.toString());
-
-        auto resp = BrokerHttp::instance().get(url, auth_headers(creds));
-        if (!resp.success)
-            continue; // one bad symbol must not fail the whole batch
-
-        const auto arr = resp.json.value("candles").toArray();
-        if (arr.isEmpty())
-            continue;
-
-        const auto c = arr.last().toObject();
-        const double close = c.value("close").toDouble();
-        // `bid` mirrors close; `spread` is (ask - bid) in price units, 0 when no
-        // ask tick landed in the bar — in which case ask degrades to bid.
-        const double bid = c.value("bid").toDouble(close);
-        const double spread = c.value("spread").toDouble(0.0);
-
-        q.ltp = close;
-        q.open = c.value("open").toDouble();
-        q.high = c.value("high").toDouble();
-        q.low = c.value("low").toDouble();
-        q.close = close;
-        q.bid = bid;
-        q.ask = (spread > 0.0) ? bid + spread : bid;
-        q.volume = c.value("tickVolume").toDouble(0.0);
-        if (q.open > 0) {
-            q.change = close - q.open;
-            q.change_pct = (q.change / q.open) * 100.0;
-        }
-        // Candle.timestamp is the bar OPEN time in Unix SECONDS; BrokerQuote's
-        // contract is seconds too, so it passes through unscaled.
-        q.timestamp = static_cast<int64_t>(c.value("timestamp").toDouble(static_cast<double>(now_ts())));
-
-        quotes.append(q);
+        quote.symbol = symbol;
+        quote.exchange = exchange_of(creds, native);
+        quotes.append(quote);
     }
-
-    return {true, quotes, ""};
+    return {true, quotes};
 }
-
-// ── Historical candles ───────────────────────────────────────────────────────
 
 ApiResponse<QVector<BrokerCandle>> TickerAllBroker::get_history(const BrokerCredentials& creds, const QString& symbol,
                                                                 const QString& resolution, const QString& from_date,
                                                                 const QString& to_date) {
-    const QString account_id = creds.access_token;
-    if (account_id.isEmpty())
-        return {false, std::nullopt, "[TOKEN_EXPIRED] No TickerAll session. Connect the MT5 account first."};
-
-    const QString tf = map_timeframe(resolution);
-
-    QUrlQuery q;
-    q.addQueryItem(QStringLiteral("symbol"), resolve_symbol(account_id, symbol));
-    q.addQueryItem(QStringLiteral("timeframe"), tf);
-
-    // The endpoint takes exactly one of: hours, count, or a from+to pair. Prefer
-    // the explicit range when both bounds parse; otherwise fall back to a 24 h
-    // look-back so a caller that passes nothing still gets a usable series.
-    const QDateTime from_dt = parse_dt(from_date);
-    const QDateTime to_dt = parse_dt(to_date);
-    const bool ranged = from_dt.isValid() && to_dt.isValid() && from_dt < to_dt;
-
-    if (ranged) {
-        q.addQueryItem(QStringLiteral("from"), from_dt.toString(Qt::ISODate));
-        q.addQueryItem(QStringLiteral("to"), to_dt.toString(Qt::ISODate));
-    } else if (from_dt.isValid()) {
-        const qint64 hours = std::max<qint64>(1, from_dt.secsTo(QDateTime::currentDateTimeUtc()) / 3600);
-        q.addQueryItem(QStringLiteral("hours"), QString::number(hours));
-    } else {
-        q.addQueryItem(QStringLiteral("hours"), QStringLiteral("24"));
-    }
-
-    const QString url = QStringLiteral("%1/v1/accounts/%2/candles?%3").arg(base_url(), account_id, q.toString());
-
-    auto resp = BrokerHttp::instance().get(url, auth_headers(creds));
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Failed to fetch candles.")};
-
-    const auto arr = resp.json.value("candles").toArray();
-
-    QVector<BrokerCandle> candles;
-    candles.reserve(arr.size());
-
-    for (const auto& item : arr) {
-        const auto c = item.toObject();
-        BrokerCandle candle;
-        // Candle.timestamp is the bar OPEN time in Unix SECONDS; BrokerCandle's
-        // contract is MILLISECONDS (see AlpacaBroker/SaxoBankBroker), so scale.
-        candle.timestamp = static_cast<int64_t>(c.value("timestamp").toDouble()) * 1000LL;
-        candle.open = c.value("open").toDouble();
-        candle.high = c.value("high").toDouble();
-        candle.low = c.value("low").toDouble();
-        candle.close = c.value("close").toDouble();
-        candle.volume = c.value("tickVolume").toDouble(0.0);
-        candles.append(candle);
-    }
-
-    // The API documents "oldest first", but sort anyway: chart code assumes
-    // ascending order and a silently reversed series draws a mirrored chart.
-    std::sort(candles.begin(), candles.end(),
-              [](const BrokerCandle& a, const BrokerCandle& b) { return a.timestamp < b.timestamp; });
-    candles.erase(std::unique(candles.begin(), candles.end(),
-                              [](const BrokerCandle& a, const BrokerCandle& b) { return a.timestamp == b.timestamp; }),
-                  candles.end());
-
-    return {true, candles, ""};
+    const int minutes = bar_minutes(resolution);
+    const QString timeframe = tla_timeframe(minutes);
+    if (timeframe.isEmpty())
+        return {false, std::nullopt, tla_tr("MetaTrader 5 has no bars of %1 here.").arg(resolution)};
+    const auto [from, to] = metatrader::range(from_date, to_date, minutes);
+    return tla_bars(creds, native_symbol(creds, symbol), timeframe, from, to);
 }
 
-// ── Symbol list (cached for an hour) ─────────────────────────────────────────
-
-QStringList TickerAllBroker::fetch_symbols(const BrokerCredentials& creds) {
-    const QString account_id = creds.access_token;
-    if (account_id.isEmpty())
-        return {};
-
-    {
-        QMutexLocker lock(&symbol_mutex_);
-        if (symbol_cache_.contains(account_id)) {
-            const int64_t cached_at = symbol_cache_time_.value(account_id, 0);
-            if (now_ts() - cached_at < 3600)
-                return symbol_cache_.value(account_id);
-        }
-    }
-
-    const QString url = QStringLiteral("%1/v1/accounts/%2/symbols").arg(base_url(), account_id);
-    auto resp = BrokerHttp::instance().get(url, auth_headers(creds));
-    if (!resp.success)
-        return {};
-
-    QStringList symbols;
-    for (const auto& item : resp.json.value("symbols").toArray())
-        symbols.append(item.toString());
-
-    {
-        QMutexLocker lock(&symbol_mutex_);
-        symbol_cache_[account_id] = symbols;
-        symbol_cache_time_[account_id] = now_ts();
-    }
-
-    return symbols;
-}
-std::optional<AccountMarketScope> TickerAllBroker::fetch_account_market_scope(const BrokerCredentials& creds) {
-    const QString account_id = creds.access_token;
-    if (account_id.isEmpty())
-        return std::nullopt;
-
-    QString currency = cached_account_currency(account_id);
-    if (currency.isEmpty()) {
-        auto snap = account_snapshot(creds, /*max_age_s=*/2);
-        if (snap.success)
-            currency = snap.data->value("account").toObject().value("currency").toString();
-    }
-
-    const QStringList symbols = fetch_symbols(creds);
-    if (currency.isEmpty() && symbols.isEmpty())
-        return std::nullopt;
-
-    AccountMarketScope scope;
-    scope.currency = currency;
-    scope.exchanges = tickerall::derive_account_exchanges(currency, symbols, profile().exchanges);
-    scope.has_catalog = !symbols.isEmpty();
-    scope.symbols_upper.reserve(symbols.size());
-    for (const QString& sym : symbols) {
-        const QString up = sym.trimmed().toUpper();
-        if (!up.isEmpty())
-            scope.symbols_upper.insert(up);
-    }
-    return scope;
-}
 } // namespace fincept::trading

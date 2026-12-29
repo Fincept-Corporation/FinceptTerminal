@@ -14,7 +14,7 @@ BASE_URL = "https://www.govtrack.us/api/v2"
 SERVICE = "GovTrack"
 
 session = fc.http_session()
-session.headers.update({"User-Agent": "Mozilla/5.0 (FinceptTerminal; +https://fincept.in)",
+session.headers.update({"User-Agent": "Mozilla/5.0 (FinceptTerminal; +https://finceptterminal.ai)",
                         "Accept": "application/json"})
 
 

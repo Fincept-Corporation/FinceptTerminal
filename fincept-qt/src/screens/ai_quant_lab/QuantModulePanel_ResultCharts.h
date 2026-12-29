@@ -298,6 +298,7 @@ inline ui::TimeSeriesChart* qc_series_chart(const QcChartSpec& s, QWidget* paren
 /// A small caption line above a table or a chart without its own title.
 inline QLabel* qc_caption(const QString& text) {
     auto* l = new QLabel(text);
+    l->setProperty("quantCaption", true); // the note of the table below it, in a report
     l->setWordWrap(true);
     l->setStyleSheet(QString("color:%1; font-size:" + fincept::ui::fonts::px(-4) +
                              "px; font-weight:700; padding:4px 0 0 2px; background:transparent;")

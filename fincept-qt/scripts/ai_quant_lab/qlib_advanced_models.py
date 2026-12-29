@@ -335,6 +335,8 @@ class AdvancedModelsManager:
         data.update({'seq_length': seq_length, 'train_sequences': len(train_rows), 'test_sequences': len(test_rows),
                      'purged_rows': info['purged_rows'], 'features': names})
         mse_ratio = holdout['mse'] / baseline['mse'] if baseline['mse'] else None
+        from qlib_evaluation import beats_by_more_than_chance
+        test = beats_by_more_than_chance((y_test - base_pred) ** 2 - (y_test - pred) ** 2, info['horizon'])
         return {
             'success': True,
             'model_id': model_id,
@@ -350,12 +352,14 @@ class AdvancedModelsManager:
             'holdout_metrics': holdout,
             'baseline': baseline,
             'mse_vs_baseline': mse_ratio,
-            'beats_baseline': bool(mse_ratio is not None and mse_ratio < 1.0),
+            'beats_baseline': test['better'],
+            'baseline_test': test,
             'holdout': {'dates': dates, 'actual': y_test.tolist(), 'predicted': pred.tolist()},
             'data': data,
             'message': f'{model_type.upper()} trained {epochs} epoch(s) on {info["ticker"]}; '
                        f'hold-out MSE {"below" if mse_ratio is not None and mse_ratio < 1 else "not below"} '
-                       f'the mean-return baseline',
+                       f'the mean-return baseline'
+                       f'{"" if test["better"] or mse_ratio is None or mse_ratio >= 1 else ", but not by more than chance"}',
         }
 
     def get_model_info(self, model_id: str) -> Dict[str, Any]:
@@ -421,4 +425,6 @@ def main():
 
 
 if __name__ == '__main__':
+    if sys.argv[2:3] == ["--stdin"]:  # the terminal's way: a Windows command line ends at 32,767 characters
+        sys.argv[2] = sys.stdin.read()
     main()

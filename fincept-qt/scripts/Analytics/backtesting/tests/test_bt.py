@@ -21,7 +21,7 @@ import reference as ref  # noqa: E402
 from base.base_provider import json_response  # noqa: E402
 from base.contract import validate_envelope  # noqa: E402
 from base.price_store import PriceStore  # noqa: E402
-from helpers import FakeYahoo, yahoo_layout  # noqa: E402
+from helpers import FakeYahoo, flat_bars_per_window, yahoo_layout  # noqa: E402
 
 import bt_engine as E  # noqa: E402
 import bt_provider as BP  # noqa: E402
@@ -343,6 +343,25 @@ def test_tt7_walk_forward_optimises_each_window_and_choices():
     o = call('optimize', req('equal_weight', {}, symbols=ETF5, start='2020-01-01', holdoutFraction=0.3,
                              paramRanges={'rebalancePeriod': ['weekly', 'monthly', 'quarterly']}))['data']
     assert o['iterations'] == 3 and 'holdout' in o
+
+
+@pytest.mark.parametrize('fill', ['next_open', 'next_close', 'same_close'])
+@pytest.mark.parametrize('strategy', ['equal_weight', 'inv_vol'])          # warm-up 0 and 20 bars
+def test_walk_forward_windows_start_invested(fill, strategy):
+    d = call('walk_forward', req(strategy, {}, symbols=['SPY', 'QQQ'], start='2020-01-01', fillTiming=fill,
+                                 paramRanges={'rebalancePeriod': ['yearly']}, wfSplits=4, wfTrainRatio=0.6))['data']
+    flat = flat_bars_per_window(d)
+    assert len(flat) == 4 and max(flat) <= 3, flat
+
+
+def test_capital_below_one_share_is_explained():
+    """No trades because one share costs more than the capital: the result used to say only that the strategy made
+    no trades."""
+    d = call('run_backtest', req(initialCapital=100))['data']
+    w = {x['code']: x['message'] for x in d['warnings']}
+    assert not d['trades'] and 'ZERO_TRADES' in w and 'whole shares' in w['WHOLE_UNITS'] and 'SPY' in w['WHOLE_UNITS']
+    rich = call('run_backtest', req())['data']
+    assert rich['trades'] and 'WHOLE_UNITS' not in {x['code'] for x in rich['warnings']}
 
 
 # ── T-T8: slippage itemised on rebalances; per-share commission with a minimum ─

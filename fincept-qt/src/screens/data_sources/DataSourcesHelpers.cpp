@@ -2,7 +2,9 @@
 
 #include "screens/data_sources/DataSourcesHelpers.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "screens/data_sources/ConnectorRegistry.h"
+#include "services/data_sources/SourceError.h"
 #include "ui/theme/Theme.h"
 
 namespace fincept::screens::datasources {
@@ -74,6 +76,20 @@ QString connector_transport(const ConnectorConfig& cfg) {
 
 QString persistence_type(const ConnectorConfig& cfg) {
     return cfg.category == Category::Streaming ? "websocket" : "rest_api";
+}
+
+QString error_code_text(const QString& code) {
+    namespace dsrc = fincept::services::datasources;
+    return dsrc::SourceError::make(dsrc::error_code_from_name(code), QString()).title();
+}
+
+QString category_id_text(const QString& id) {
+    for (const Category c : {Category::Database, Category::Api, Category::File, Category::Streaming, Category::Cloud,
+                             Category::TimeSeries, Category::MarketData, Category::SearchAnalytics,
+                             Category::DataWarehouse, Category::AlternativeData, Category::OpenBanking})
+        if (id == category_str(c))
+            return i18n::catalog_text(category_label(c));
+    return id;
 }
 
 QString field_type_label(FieldType type) {

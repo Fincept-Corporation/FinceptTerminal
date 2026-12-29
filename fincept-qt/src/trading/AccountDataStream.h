@@ -1,29 +1,38 @@
 #pragma once
-// AccountDataStream — per-account data streaming service.
-// Each active broker account gets one instance. Owns:
-//   - WebSocket connection (if broker supports it: AngelOne, Zerodha)
-//   - Polling timers (quote, portfolio, watchlist)
-//   - Cached data snapshots (positions, holdings, orders, funds, quotes)
-// Signals are emitted on the main thread for UI consumption.
+// AccountDataStream — everything one broker account sends us.
+//
+//   prices      the broker's live feed (BrokerWebSocketBase) where there is one, and REST for what
+//               it leaves out or while it is down (QuotePollPlan.h)
+//   portfolio   positions, holdings, orders, funds: when asked, when the broker announces an order
+//               update, and every few minutes anyway
+//   on demand   chart history, order book, trades, auctions, calendar, clock
+//
+// Consumers name symbols as they like ("RELIANCE", "NFO:NIFTY28MAR2422000CE", the broker's own
+// spelling); each gets its prices under exactly the string it asked with.
+//
+// Main thread only. Broker calls run on worker threads and answer here.
 
 #include "trading/BrokerAccount.h"
 #include "trading/MarketDataRequests.h"
+#include "trading/QuotePollPlan.h"
 #include "trading/TradingTypes.h"
+#include "trading/instruments/InstrumentTypes.h"
 
 #include <QElapsedTimer>
 #include <QHash>
 #include <QMap>
-#include <QMutex>
 #include <QObject>
 #include <QPair>
-#include <QPointer>
+#include <QSet>
 #include <QString>
 #include <QTimer>
 #include <QVector>
 
-#include <atomic>
+#include <optional>
 
 namespace fincept::trading {
+
+class BrokerWebSocketBase;
 
 class AccountDataStream : public QObject {
     Q_OBJECT
@@ -35,143 +44,159 @@ class AccountDataStream : public QObject {
     QString broker_id() const { return broker_id_; }
 
     // --- Lifecycle ---
-    void start();  // Load credentials, open WS / start timers
-    void stop();   // Close WS, stop timers
-    void pause();  // Stop timers (screen hidden), keep WS alive
-    void resume(); // Restart timers (screen shown)
+    void start();
+    void stop();
+    /// The trading screen is hidden (shown again): what only the screen asked for is no longer
+    /// polled. The live feed, the portfolio and every other consumer carry on.
+    void pause();
+    void resume();
     bool is_running() const { return running_; }
 
-    // Force an immediate one-shot refresh of positions / holdings / orders /
-    // funds, bypassing the ADS_PORTFOLIO_POLL_MS (5-min) poll cadence. Called on
-    // UI transitions where the stream is already running so start()/resume()
-    // won't re-fetch on their own — screen reopen, account switch, paper↔live
-    // toggle. Without it the blotter shows stale (or, after a context clear,
-    // blank) data until the next poll. Each underlying fetch self-guards on
-    // credentials, so this is a no-op for an unconfigured account.
+    /// The broker's live feed is signed in and connected. False for a broker without one, whose
+    /// prices are polled instead.
+    bool live_feed_connected() const;
+    /// Why the live feed is down, in the broker's words; empty when it is up or there is none.
+    QString live_feed_problem() const { return feed_problem_; }
+
+    /// Fetch positions, holdings, orders and funds now.
     void refresh_portfolio_now();
+    /// Fetch one of them: "positions" | "holdings" | "orders" | "balance". False for another
+    /// name, or when the account cannot be asked (not signed in).
+    bool refresh_channel(const QString& channel);
 
-    // Pull ONE channel now: "positions" | "holdings" | "orders" | "balance" |
-    // "quote". Serves a forced DataHub refresh (DataStreamManager::refresh) without
-    // refetching the other three portfolio channels. No-op when the stream is
-    // stopped or the channel name is unknown; "quote" is skipped while the live
-    // WebSocket is delivering ticks.
-    void refresh_channel(const QString& channel);
-
-    // Carry a previous incarnation's subscriptions — per-consumer symbol sets,
-    // active-feed sets and the selected symbol — onto this (freshly started)
-    // stream. DataStreamManager::restart_stream() destroys and recreates a stream
-    // on every credential change, and the subscriptions live ONLY on the stream
-    // object, so without this every consumer's symbols silently vanished and the
-    // WebSocket re-subscribed to nothing. A chart request `previous` had not
-    // answered yet is re-issued here (the stopped stream drops its late answer).
+    /// Take over what `previous` was asked for: its consumers' symbols, the selected symbol and a
+    /// chart request it had not answered. DataStreamManager::restart_stream() replaces a stream
+    /// whenever the account's login changes, and its consumers do not ask again.
     void adopt_subscriptions(const AccountDataStream& previous);
 
-    // --- Symbol management (multi-consumer) ---
-    // Each consumer ("equity:watchlist", "algo:<deploymentId>", …) owns an
-    // independent symbol set. The WS/poll universe is the UNION across all
-    // consumers plus selected_symbol_; a symbol is unsubscribed only when its
-    // LAST consumer drops it. Replaces this consumer's set (empty == release).
-    void subscribe_symbols(const QString& consumer_id, const QStringList& symbols);
+    // --- Prices ---
+    /// Consumers that belong to the trading screen (see pause()).
+    static constexpr const char* kScreenConsumer = "equity:watchlist";
+
+    /// `consumer_id` ("equity:watchlist", "algo:<id>", …) wants prices for exactly `symbols` from
+    /// now on; an empty list releases them. `exchanges` says which listing a bare name means
+    /// ("RELIANCE" → "BSE"); a prefix in the name wins over it. Without either, the account's own
+    /// position or holding decides, then NSE before BSE.
+    void subscribe_symbols(const QString& consumer_id, const QStringList& symbols,
+                           const QHash<QString, QString>& exchanges = {});
     void unsubscribe_consumer(const QString& consumer_id);
-    // Mark `symbols` as "active feed" for `consumer_id`: on brokers WITHOUT a
-    // live WebSocket these get a fast (3s) REST poll instead of the 5-min
-    // watchlist cadence, so algo deployments get timely ticks. No effect on WS
-    // brokers (ticks already arrive live). Empty == release.
+    /// These of `consumer_id`'s symbols must be no more than seconds old even without a live feed
+    /// (algos, paper stops). An empty list ends that.
     void set_active_feed(const QString& consumer_id, const QStringList& symbols);
+    /// The symbol on screen: first in line for prices, and the one whose order book is streamed.
     void set_selected_symbol(const QString& symbol, const QString& exchange);
     QString selected_symbol() const { return selected_symbol_; }
 
-    // --- On-demand fetches (for chart, orderbook, time & sales) ---
-    // Chart history, "latest request wins": every call is honoured (a call made
-    // while one is in flight is queued, the newest replacing any older queued one,
-    // and issued when the in-flight one answers), and only the answer for the
-    // NEWEST request is emitted — candles_fetched + candles_for_symbol on success,
-    // candles_failed on failure. Answers for a symbol/timeframe the caller has since
-    // moved off are dropped. Main thread only.
+    /// The last price seen for `symbol`, in any spelling. ltp 0 = none yet.
+    BrokerQuote cached_quote(const QString& symbol) const;
+
+    // --- On demand ---
+    // Chart history, "latest request wins": every call is honoured (a call made while one is in
+    // flight is queued, the newest replacing any older queued one), and only the answer for the
+    // NEWEST request is emitted: candles_for_symbol or candles_failed.
     void fetch_candles(const QString& symbol, const QString& timeframe);
-    // Depth / tape for `symbol`: orderbook_fetched + orderbook_for_symbol (resp.
-    // time_sales_fetched + time_sales_for_symbol) on success, orderbook_failed
-    // (resp. time_sales_failed) when nothing could be fetched.
+    // orderbook_for_symbol, or orderbook_failed. Only what the broker quotes: levels it does not
+    // give are not made up.
     void fetch_orderbook(const QString& symbol);
     void fetch_time_sales(const QString& symbol);
-    void fetch_latest_trade(const QString& symbol);
     void fetch_calendar();
     void fetch_clock();
-    // Opening/closing auction prints for `symbol` (brokers that implement
-    // get_historical_auctions_single, e.g. Alpaca; silent no-op elsewhere) →
-    // auctions_fetched. And the trade-condition code table → condition_codes_fetched.
+    // Brokers that have them (Alpaca); silent for the others.
     void fetch_auctions(const QString& symbol);
     void fetch_condition_codes();
 
-    // --- Cached data access (main thread only) ---
-    QVector<BrokerPosition> cached_positions() const;
-    QVector<BrokerHolding> cached_holdings() const;
-    QVector<BrokerOrderInfo> cached_orders() const;
-    BrokerFunds cached_funds() const;
-    BrokerQuote cached_quote(const QString& symbol) const;
+    // --- Last known portfolio ---
+    QVector<BrokerPosition> cached_positions() const { return positions_; }
+    QVector<BrokerHolding> cached_holdings() const { return holdings_; }
+    QVector<BrokerOrderInfo> cached_orders() const { return orders_; }
+    BrokerFunds cached_funds() const { return funds_; }
 
   signals:
+    /// A price for `symbol`, a string some consumer asked with (`quote.symbol` is the same one).
+    /// ltp > 0; timestamp in epoch ms; close = the previous session's close, 0 = not known, and
+    /// change / change_pct are 0 then too.
     void quote_updated(const QString& account_id, const QString& symbol, const BrokerQuote& quote);
-    void watchlist_updated(const QString& account_id, const QVector<BrokerQuote>& quotes);
+    /// No price can be had for `symbol`; `reason` is user-readable.
+    void quote_failed(const QString& account_id, const QString& symbol, const QString& reason);
+    void live_feed_changed(const QString& account_id, bool connected);
+
     void positions_updated(const QString& account_id, const QVector<BrokerPosition>& positions);
     void holdings_updated(const QString& account_id, const QVector<BrokerHolding>& holdings);
     void orders_updated(const QString& account_id, const QVector<BrokerOrderInfo>& orders);
     void funds_updated(const QString& account_id, const BrokerFunds& funds);
-    void candles_fetched(const QString& account_id, const QVector<BrokerCandle>& candles);
-    void orderbook_fetched(const QString& account_id, const QVector<QPair<double, double>>& bids,
-                           const QVector<QPair<double, double>>& asks, double spread, double spread_pct,
-                           const QVector<int>& bid_orders, const QVector<int>& ask_orders);
-    void time_sales_fetched(const QString& account_id, const QVector<BrokerTrade>& trades);
-    void latest_trade_fetched(const QString& account_id, const BrokerTrade& trade);
-    void calendar_fetched(const QString& account_id, const QVector<MarketCalendarDay>& days);
-    void clock_fetched(const QString& account_id, const MarketClock& clock);
-    void connection_state_changed(const QString& account_id, ConnectionState state);
+    /// A fetch of `channel` (see refresh_channel) failed; the cached value stands.
+    void channel_failed(const QString& account_id, const QString& channel, const QString& reason);
     void token_expired(const QString& account_id);
 
-    // Symbol-tagged twins of orderbook_fetched / latest_trade_fetched /
-    // time_sales_fetched. The legacy signals carry no symbol, so a slow response (or
-    // a late depth push) for the PREVIOUS symbol was indistinguishable from the
-    // current one and got painted under it. Each of these is emitted immediately
-    // after its legacy counterpart, with the symbol the data is for. New consumers
-    // should connect here and drop payloads whose symbol is no longer selected.
+    // Answers of the on-demand calls, tagged with the symbol (and timeframe) they are for: drop
+    // the ones that are no longer selected.
+    void candles_for_symbol(const QString& account_id, const QString& symbol, const QString& timeframe,
+                            const QVector<BrokerCandle>& candles);
+    void candles_failed(const QString& account_id, const QString& symbol, const QString& timeframe,
+                        const QString& reason);
     void orderbook_for_symbol(const QString& account_id, const QString& symbol,
                               const QVector<QPair<double, double>>& bids, const QVector<QPair<double, double>>& asks,
                               double spread, double spread_pct, const QVector<int>& bid_orders,
                               const QVector<int>& ask_orders);
-    void time_sales_for_symbol(const QString& account_id, const QString& symbol, const QVector<BrokerTrade>& trades);
-    void latest_trade_for_symbol(const QString& account_id, const QString& symbol, const BrokerTrade& trade);
-
-    // Symbol + timeframe-tagged twin of candles_fetched, emitted right after it, for
-    // the newest fetch_candles() request only. `symbol` / `timeframe` are exactly
-    // the strings that request passed, so a consumer compares them with its own
-    // selection and drops anything else.
-    void candles_for_symbol(const QString& account_id, const QString& symbol, const QString& timeframe,
-                            const QVector<BrokerCandle>& candles);
-    // The newest fetch_candles() request failed (the broker refused it, returned no
-    // bars, the session expired, ...). `reason` is user-readable: the broker's own
-    // error text, an expired session spelled out, or "no price history".
-    void candles_failed(const QString& account_id, const QString& symbol, const QString& timeframe,
-                        const QString& reason);
-    // fetch_orderbook() / fetch_time_sales() for `symbol` produced nothing; same
-    // `reason` rules as candles_failed.
     void orderbook_failed(const QString& account_id, const QString& symbol, const QString& reason);
+    void time_sales_for_symbol(const QString& account_id, const QString& symbol, const QVector<BrokerTrade>& trades);
     void time_sales_failed(const QString& account_id, const QString& symbol, const QString& reason);
-    // Results of fetch_auctions() / fetch_condition_codes(). `codes` maps
-    // condition code → description (EquityBottomPanel::set_condition_codes shape).
+    /// One live trade of the selected symbol (feeds that stream them: Alpaca).
+    void latest_trade_for_symbol(const QString& account_id, const QString& symbol, const BrokerTrade& trade);
+    void calendar_fetched(const QString& account_id, const QVector<MarketCalendarDay>& days);
+    void clock_fetched(const QString& account_id, const MarketClock& clock);
     void auctions_fetched(const QString& account_id, const QString& symbol, const QVector<BrokerAuction>& auctions);
+    /// Condition code → description (EquityBottomPanel::set_condition_codes).
     void condition_codes_fetched(const QString& account_id, const QMap<QString, QString>& codes);
 
   private:
-    // --- Token expiry check ---
-    bool is_token_expired() const;
-
-    // Inspect a broker error string for the "[TOKEN_EXPIRED]" prefix that all
-    // brokers use to signal an expired/invalid session. When detected, marks
-    // the account ConnectionState::TokenExpired via AccountManager and emits
-    // token_expired(). Safe to call from any thread — marshals to the main
-    // thread before touching AccountManager / emitting signals. No-op if the
-    // error does not indicate token expiry. Returns true if expiry was handled.
+    // --- Asking the broker ---
+    /// `work(broker, creds)` on a worker thread, then `done(result)` here, unless the stream was
+    /// stopped meanwhile. False (and nothing happens) when there is no login to ask with.
+    template <typename Work, typename Done>
+    bool ask_broker(Work work, Done done);
+    const BrokerCredentials& credentials();
+    /// Handles an expired login ("[TOKEN_EXPIRED] …"); false for any other error.
     bool check_token_expiry(const QString& error);
+    /// The broker answered: the login works.
+    void note_session_ok();
+
+    // --- Portfolio ---
+    template <typename T, typename Work>
+    bool fetch_channel(const char* channel, T AccountDataStream::*cache,
+                       void (AccountDataStream::*updated)(const QString&, const T&), Work work);
+    void on_portfolio_timer();
+    /// What can be traded: the broker's instrument list, the markets of this account.
+    void refresh_names();
+
+    // --- Symbols and prices ---
+    struct Asked {
+        QString symbol;                    // as a consumer spells it
+        std::optional<Instrument> listing; // what it means; none = the broker does not know it
+        bool fast = false;                 // must be seconds old
+        bool polled = true;                // someone is looking
+    };
+    bool names_ready() const;
+    QString exchange_meant(const QString& symbol) const;
+    std::optional<Instrument> listing_for(const QString& symbol) const;
+    /// What to call `symbol` in a REST request.
+    QString request_name(const QString& symbol) const;
+    void schedule_sync();
+    void sync_symbols();
+    void poll_quotes();
+    void on_quotes_refused(const QString& error);
+    void deliver(const QStringList& spellings, BrokerQuote quote, bool from_feed, qint64 asked_ms);
+    qint64 day_start_ms(const QString& exchange, qint64 now_ms);
+
+    // --- Live feed ---
+    void open_feed();
+    void close_feed();
+    void on_feed_tick(const BrokerQuote& quote);
+    void on_feed_error(const QString& error);
+
+    // --- Order book ---
+    void publish_book(const QString& symbol, const MarketDepth& depth);
+    void poll_book();
 
     // --- Chart history (see fetch_candles) ---
     void issue_candles(const LatestRequestGate::Ticket& ticket);
@@ -180,80 +205,63 @@ class AccountDataStream : public QObject {
     void on_candle_gate_timer();
     void arm_candle_gate_timer();
 
-    // --- Async fetch methods (all follow P8: QPointer + QtConcurrent + QueuedConnection) ---
-    void async_fetch_quote();
-    void async_fetch_positions();
-    void async_fetch_holdings();
-    void async_fetch_orders();
-    void async_fetch_funds();
-    void async_fetch_watchlist_quotes();
-
-    // Union (deduped) of every consumer's symbols. The WS/poll universe.
-    QStringList subscribed_symbols() const;
-    // Union (deduped) of active-feed symbols across consumers.
-    QStringList active_feed_symbol_union() const;
-    void async_fetch_active_feed_quotes();
-    void on_active_feed_timer();
-
-    // --- Timer callbacks ---
-    void on_quote_timer();
-    void on_portfolio_timer();
-    void on_watchlist_timer();
-
-    // --- WebSocket ---
-    void ws_init();
-    void ws_teardown();
-    bool ws_active() const;
-    bool ws_connected() const; // connected+authenticated, regardless of tick count
-    void ws_resubscribe();
-    // Wire the common BrokerWebSocketBase signals (tick/depth/connect/error) into
-    // this stream. Used by all Phase 2 adapters that share BrokerWebSocketBase.
-    void wire_base_ws(class BrokerWebSocketBase* ws);
-
-    // --- State ---
     QString account_id_;
     QString broker_id_;
+    QString broker_name_;
+    BrokerCredentials creds_;
     bool running_ = false;
+    bool visible_ = true;
 
-    // WebSocket — polymorphic, null for brokers without WS
-    QObject* ws_ = nullptr;
-    // Latches once the streaming socket is refused with a permission verdict
-    // (e.g. Kite 403 — API key has no active Connect/market-data subscription)
-    // so the failure is surfaced to the user exactly once, not on every retry.
-    // Reset when the socket reconnects.
-    bool ws_permission_denied_ = false;
+    BrokerWebSocketBase* feed_ = nullptr; // null: the broker has none, or its login is missing
+    QString feed_problem_;
 
-    // Polling timers
-    QTimer* quote_timer_ = nullptr;
-    QTimer* portfolio_timer_ = nullptr;
-    QTimer* watchlist_timer_ = nullptr;
-    QTimer* active_feed_timer_ = nullptr; // 3s fast poll for algo/active-feed symbols
-
-    // Subscriptions
+    // Who asked for what
+    QHash<QString /*consumer*/, QStringList> consumer_symbols_;
+    QHash<QString /*consumer*/, QHash<QString /*symbol*/, QString /*exchange*/>> consumer_exchanges_;
+    QHash<QString /*consumer*/, QStringList> active_feed_symbols_;
     QString selected_symbol_;
     QString selected_exchange_;
-    // Consumer-keyed subscriptions (replaces the old single watchlist set).
-    QHash<QString /*consumer_id*/, QStringList /*symbols*/> consumer_symbols_;
-    // Subset of consumer symbols that need fast polling on non-WS brokers.
-    QHash<QString /*consumer_id*/, QStringList /*symbols*/> active_feed_symbols_;
+    // … and what that means, rebuilt by sync_symbols()
+    QVector<Asked> asked_;
+    QHash<QString /*"NSE:RELIANCE"*/, QStringList> spellings_;
+    QSet<QString> unknown_; // told to the consumer already
+    QTimer sync_timer_;
 
-    // Cached data (main thread only — no mutex needed since all updates are via QueuedConnection)
+    // Prices
+    struct Priced {
+        BrokerQuote quote;
+        qint64 received_ms = 0;
+        qint64 fed_ms = 0; // last time the live feed delivered it
+    };
+    QHash<QString, Priced> quotes_; // by the consumer's spelling
+    QHash<QString, qint64> day_start_ms_;
+    QuotePollPlan plan_;
+    QTimer quote_timer_;
+    bool quotes_busy_ = false;
+    int quotes_refused_ = 0;
+    bool market_was_open_ = false;
+
+    // Order book of the selected symbol
+    enum class Book { Unknown, Feed, Rest, QuoteOnly }; // where its levels come from
+    Book book_ = Book::Unknown;
+    bool book_busy_ = false;
+
+    // Portfolio
     QVector<BrokerPosition> positions_;
     QVector<BrokerHolding> holdings_;
     QVector<BrokerOrderInfo> orders_;
     BrokerFunds funds_;
-    QHash<QString, BrokerQuote> quote_cache_;
+    QHash<QString, bool> busy_channels_; // being fetched → asked for again meanwhile
+    QTimer portfolio_timer_;
+    QTimer order_update_timer_;
+    qint64 portfolio_ms_ = 0;
+    qint64 names_ms_ = 0;
 
-    // Chart history: latest-request-wins gate + its clock (main thread only). The
-    // timer wakes a request queued behind one that went silent (gate abandonment).
+    // Chart history: latest-request-wins gate and its clock. The timer wakes a request queued
+    // behind one that went silent.
     LatestRequestGate candle_gate_;
     QElapsedTimer request_clock_;
-    QTimer* candle_gate_timer_ = nullptr;
-
-    // Fetch guards
-    std::atomic<bool> quote_fetching_{false};
-    std::atomic<bool> portfolio_fetching_{false};
-    std::atomic<int> ws_tick_count_{0};
+    QTimer candle_gate_timer_;
 };
 
 } // namespace fincept::trading

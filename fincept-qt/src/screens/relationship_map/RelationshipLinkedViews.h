@@ -1,7 +1,7 @@
 // src/screens/relationship_map/RelationshipLinkedViews.h
 // Relationship Map — the linked views under the graph: a compact tab strip of dense tables and
-// small charts over the same data the graph draws (OWNERSHIP, HOLDERS, FUNDS / HOLDINGS,
-// INSIDERS, MANAGEMENT, PEERS, CORRELATION, SUBSIDIARIES, SUPPLY CHAIN). Every row carries the
+// small charts over the same data the graph draws (OWNERSHIP, HOLDERS, FUNDS / HOLDINGS, BUYING &
+// SELLING, INSIDERS, MANAGEMENT, PEERS, CORRELATION, SUBSIDIARIES, SUPPLY CHAIN). Every row carries the
 // graph's node id (node_id() / RelGraphModel), so a row picked here is the node picked on the
 // graph and back. Each tab honours its section's state (loading skeleton, failure page with
 // RETRY, designed no-data page; a not-applicable section has no tab).
@@ -39,6 +39,7 @@ namespace fincept::relmap {
 
 class RelInsiderActivityChart;
 class RelPeerBulletChart;
+class RelationshipFlowView;
 
 class RelationshipLinkedViews : public QWidget {
     Q_OBJECT
@@ -50,7 +51,7 @@ class RelationshipLinkedViews : public QWidget {
     /// Highlight and scroll to the row of `node_id` in the tab that lists it (switching to that tab
     /// only when `switch_tab`); no signal emitted. "" clears.
     void set_selected(const QString& node_id, bool switch_tab = false);
-    /// Deep links: "ownership", "holders", "funds", "insiders", "management", "peers", "correlation",
+    /// Deep links: "ownership", "holders", "funds", "flows", "insiders", "management", "peers", "correlation",
     /// "subsidiaries", "holdings", "supply_chain". False for an unknown key or a tab not shown for
     /// this instrument.
     bool open_view(const QString& key);
@@ -77,6 +78,7 @@ class RelationshipLinkedViews : public QWidget {
         kPageSubsidiaries,
         kPageHoldings,
         kPageSupplyChain,
+        kPageFlows,
         kPageCount
     };
     enum class PageMode { Content, Loading, Failed, NoData };
@@ -110,6 +112,7 @@ class RelationshipLinkedViews : public QWidget {
     int add_table(int page, QTableView* view, QAbstractTableModel* model);
     void build_ownership();
     void build_holder_page(int page, QLabel** caption, int* table);
+    void build_flows();
     void build_insiders();
     void build_management();
     void build_peers();
@@ -122,6 +125,7 @@ class RelationshipLinkedViews : public QWidget {
     // Filling.
     void fill_ownership();
     void fill_holders(int page, int table, bool funds);
+    void fill_flows();
     void fill_insiders();
     void fill_management();
     void fill_peers();
@@ -176,6 +180,7 @@ class RelationshipLinkedViews : public QWidget {
     QLabel* insider_summary_ = nullptr;
     QLabel* activity_caption_ = nullptr;
     RelInsiderActivityChart* activity_ = nullptr;
+    RelationshipFlowView* flows_ = nullptr;
     QLabel* mgmt_caption_ = nullptr;
     QLabel* peers_caption_ = nullptr;
     RelPeerBulletChart* bullets_ = nullptr;

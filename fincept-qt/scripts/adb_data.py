@@ -238,6 +238,8 @@ def _parse_sdmx_data(sdmx_data: Dict[str, Any]) -> List[Dict[str, Any]]:
         # Extract time periods from structure
         time_periods = []
         series_dims = []
+        series_attrs = []
+        observation_attrs = []
         if structures:
             struct = structures[0]
             obs_dims = struct.get('dimensions', {}).get('observation', [])
@@ -246,6 +248,23 @@ def _parse_sdmx_data(sdmx_data: Dict[str, Any]) -> List[Dict[str, Any]]:
                     time_periods = [v.get('value') or v.get('id') for v in od.get('values', [])]
                     break
             series_dims = struct.get('dimensions', {}).get('series', [])
+            series_attrs = struct.get('attributes', {}).get('series', [])
+            observation_attrs = struct.get('attributes', {}).get('observation', [])
+
+        def _named(descriptors: List[Dict[str, Any]], indexes: Any, attribute: str) -> str:
+            """The words behind an attribute: the answer holds positions in the structure's lists."""
+            for descriptor, index in zip(descriptors, indexes or []):
+                if descriptor.get('id') == attribute:
+                    values = descriptor.get('values', [])
+                    if isinstance(index, int) and 0 <= index < len(values):
+                        return str(values[index].get('name') or values[index].get('id') or '')
+            return ''
+
+        def _unit(indexes: Any) -> str:
+            """What one unit of the value is: "Indian Rupee, billions", "percent"."""
+            unit = _named(series_attrs, indexes, 'UNIT')
+            scale = _named(series_attrs, indexes, 'UNIT_MULT')
+            return ', '.join(part for part in (unit, '' if scale == 'Units' else scale.lower()) if part)
 
         def _series_labels(series_key: str) -> Dict[str, Any]:
             """Resolve a positional series key ("0.2.0") to indicator / economy ids and names."""
@@ -263,6 +282,7 @@ def _parse_sdmx_data(sdmx_data: Dict[str, Any]) -> List[Dict[str, Any]]:
                     labels['indicator_name'] = val.get('name')
                 elif dim_id == 'ECONOMY_CODE':
                     labels['economy'] = val.get('id')
+                    labels['economy_name'] = val.get('name')
             return labels
 
         # Parse datasets
@@ -272,13 +292,16 @@ def _parse_sdmx_data(sdmx_data: Dict[str, Any]) -> List[Dict[str, Any]]:
             for series_key, series_data in series_dict.items():
                 observations = series_data.get('observations', {})
                 series_labels = _series_labels(series_key)
+                unit = _unit(series_data.get('attributes'))
 
                 # Parse each observation
                 for obs_idx, obs_value in observations.items():
                     if obs_value and len(obs_value) > 0:
                         # Get time period from index
                         idx = int(obs_idx)
-                        time_period = time_periods[idx] if idx < len(time_periods) else str(2000 + idx)
+                        if idx >= len(time_periods):
+                            continue  # no date for this figure
+                        time_period = time_periods[idx]
 
                         # First element is the value
                         value = obs_value[0] if isinstance(obs_value, list) else obs_value
@@ -294,9 +317,14 @@ def _parse_sdmx_data(sdmx_data: Dict[str, Any]) -> List[Dict[str, Any]]:
                                 "time_period": time_period,
                                 "date": time_period,
                                 "value": numeric_value,
+                                "unit": unit,
                                 "series_key": series_key
                             }
                             data_point.update(series_labels)
+                            status = _named(observation_attrs, obs_value[1:], 'OBS_STATUS') \
+                                if isinstance(obs_value, list) else ''
+                            if status and status != 'Normal value':
+                                data_point["status"] = status
                             parsed_data.append(data_point)
 
         # Sort by time period

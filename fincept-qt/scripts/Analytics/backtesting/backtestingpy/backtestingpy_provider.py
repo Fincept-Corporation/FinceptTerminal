@@ -46,8 +46,8 @@ def _library_check():
     try:
         import btp_executor as X
     except ImportError as e:
-        return error_envelope(f'The backtesting.py library is not installed ({e}). Install the "backtesting" package '
-                              f'in the backtesting Python environment.', 'MISSING_PACKAGE')
+        return error_envelope(f'The Python library "backtesting" is not installed ({e}). Install it from Settings → '
+                              f'Python Env → INSTALL ALL LIBRARIES.', 'MISSING_PACKAGE')
     why = X.library_ok()
     if why:
         return error_envelope(f'Unsupported backtesting.py version: {why}.', 'MISSING_PACKAGE')
@@ -72,7 +72,8 @@ def get_strategies(_args):
     for r in rows:
         r['supported'] = True
         r['runnable'] = have
-        r['reason'] = None if have else 'needs the backtesting package (backtesting.py), which is not installed'
+        r['reason'] = None if have else ('needs the Python library "backtesting", which is not installed (Settings → '
+                                         'Python Env → INSTALL ALL LIBRARIES)')
     return {'success': True, 'data': rows, 'provider': 'backtestingpy', 'total': len(rows),
             'supported': len(rows), 'runnable_here': len(rows) if have else 0}
 

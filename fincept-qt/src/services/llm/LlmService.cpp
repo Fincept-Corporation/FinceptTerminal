@@ -1,20 +1,25 @@
 // Multi-provider LLM API client. Sync paths block on QEventLoop and must run on a worker thread.
 
-#include "services/llm/LlmToolActivity.h"
 #include "services/llm/LlmService.h"
 
 #include "auth/AuthManager.h"
 #include "core/config/AppConfig.h"
+#include "core/config/Brand.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "datahub/DataHub.h"
 #include "datahub/TopicPolicy.h"
 #include "mcp/GeminiSchema.h"
 #include "mcp/McpProvider.h"
 #include "mcp/McpService.h"
 #include "services/llm/LlmContentExtractors.h"
+#include "services/llm/LlmCostLedger.h"
 #include "services/llm/LlmErrors.h"
+#include "services/llm/LlmHistoryBudget.h"
 #include "services/llm/LlmRequestPolicy.h"
+#include "services/llm/LlmToolActivity.h"
 #include "services/llm/ModelCatalog.h"
+#include "services/llm/ModelListParse.h"
 #include "services/llm/ModelRouter.h"
 #include "services/llm/ProviderCatalog.h"
 #include "storage/repositories/LlmConfigRepository.h"
@@ -38,6 +43,7 @@
 #include <QThread>
 #include <QThreadPool>
 #include <QTimer>
+#include <QUrl>
 #include <QUuid>
 #include <QVariant>
 #include <QtConcurrent/QtConcurrent>
@@ -64,56 +70,132 @@ static void llm_svc_log_request_finished(const LlmResponse& resp, const QString&
                            {"tokens_in", resp.prompt_tokens},
                            {"tokens_out", resp.completion_tokens},
                            {"result", resp.success ? "ok" : (resp.cancelled ? "cancelled" : "error")}};
+    if (resp.cost_usd >= 0)
+        fields.append(LogField("cost_usd", resp.cost_usd));
     if (!resp.success && !resp.cancelled)
         fields.append(LogField("error", resp.error));
     LOG_INFO(kLlmSvcTag, logf("LLM request finished", fields));
 }
 
-// The whole conversation is re-posted with every request, and nothing bounded it:
-// a long AI Chat session eventually exceeded the model's context window and every
-// further message failed with a context-length 400 until the user opened a new
-// session. Drop the OLDEST turns once the transcript passes a character budget
-// (~4 chars/token, so the 200k default is ~50k tokens — under a 128k window with
-// room for the system prompt, tool schemas and the reply). Leading system
-// messages are never dropped, the newest turn is always kept, and the kept
-// transcript is made to open on a user turn because Anthropic and Gemini reject
-// an assistant-first array. `llm/history_max_chars` overrides; 0 disables.
-static std::vector<ConversationMessage> llm_svc_trim_history(const std::vector<ConversationMessage>& history) {
-    const qsizetype budget = std::max(0, AppConfig::instance().get("llm/history_max_chars", QVariant(200000)).toInt());
-    if (budget == 0 || history.empty())
-        return history;
-
-    std::size_t first_turn = 0;
-    qsizetype system_chars = 0;
-    while (first_turn < history.size() && history[first_turn].role == QLatin1String("system")) {
-        system_chars += history[first_turn].content.size();
-        ++first_turn;
+static std::vector<HistoryTurnSize> llm_svc_measure_turns(const std::vector<ConversationMessage>& history,
+                                                          qsizetype (*measure)(const ConversationMessage&)) {
+    std::vector<HistoryTurnSize> out;
+    out.reserve(history.size());
+    for (const ConversationMessage& m : history) {
+        HistoryTurnSize t;
+        t.role = m.role == QLatin1String("system")      ? HistoryTurnSize::Role::System
+                 : m.role == QLatin1String("assistant") ? HistoryTurnSize::Role::Assistant
+                                                        : HistoryTurnSize::Role::User;
+        t.size = measure(m);
+        out.push_back(t);
     }
-    qsizetype total = system_chars;
-    for (std::size_t i = first_turn; i < history.size(); ++i)
-        total += history[i].content.size();
-    if (total <= budget)
-        return history;
-
-    std::size_t keep_from = history.size();
-    qsizetype used = system_chars;
-    while (keep_from > first_turn) {
-        const qsizetype sz = history[keep_from - 1].content.size();
-        if (keep_from < history.size() && used + sz > budget)
-            break;
-        used += sz;
-        --keep_from;
-    }
-    while (keep_from < history.size() && history[keep_from].role == QLatin1String("assistant"))
-        ++keep_from;
-
-    LOG_WARN(kLlmSvcTag, QString("Conversation history is %1 chars (budget %2) — dropping the %3 oldest message(s)")
-                             .arg(total)
-                             .arg(budget)
-                             .arg(keep_from - first_turn));
-    std::vector<ConversationMessage> out(history.begin(), history.begin() + static_cast<std::ptrdiff_t>(first_turn));
-    out.insert(out.end(), history.begin() + static_cast<std::ptrdiff_t>(keep_from), history.end());
     return out;
+}
+
+// The whole conversation is re-posted with every request, so a long AI Chat session would
+// eventually exceed the model's context window and every further message would fail. The
+// OLDEST turns are dropped once the transcript passes a character budget (~4 chars/token, so
+// the 200k default is ~50k tokens — under a 128k window with room for the system prompt, tool
+// schemas and the reply); `llm/history_max_chars` overrides, 0 disables. A local model often
+// has far less room than that, and Ollama cuts what does not fit without a word, so its real
+// context decides there.
+LlmService::HistoryToSend LlmService::history_to_send(const QString& user_message,
+                                                      const std::vector<ConversationMessage>& history) const {
+    std::size_t first_turn = 0; // leading system messages are always sent
+    while (first_turn < history.size() && history[first_turn].role == QLatin1String("system"))
+        ++first_turn;
+
+    std::size_t keep_from = first_turn;
+    const qsizetype max_chars =
+        std::max(0, AppConfig::instance().get("llm/history_max_chars", QVariant(200000)).toInt());
+    if (max_chars > 0)
+        // The text of PDFs has a budget of its own (resolve_media): the chat is about them.
+        keep_from = history_keep_from(
+            llm_svc_measure_turns(
+                history, [](const ConversationMessage& m) -> qsizetype { return m.content.size() - m.attached; }),
+            max_chars,
+            /*keep_newest=*/true);
+
+    HistoryToSend out;
+    if (provider_ == QLatin1String("ollama")) {
+        qsizetype fixed = approx_tokens(system_prompt_) + approx_tokens(user_message);
+        const bool tools_on = detail::effective_tools_enabled(tools_enabled_);
+        if (tools_on)
+            fixed += approx_tokens(QString::fromUtf8(QJsonDocument(mcp::McpService::instance().format_tools_for_openai(
+                                                                       detail::apply_request_policy(tool_filter_)))
+                                                         .toJson(QJsonDocument::Compact)));
+        if (const int context = ollama_context_tokens(); context > 0) {
+            ModelFacts known;
+            known.context_window = context;
+            ModelCatalog::learn(provider_, {{model_, known}});
+            const ContextFit fit = fit_history_to_context(
+                llm_svc_measure_turns(history, [](const ConversationMessage& m) { return approx_tokens(m.content); }),
+                fixed, context, max_tokens_);
+            keep_from = std::max(keep_from, fit.keep_from);
+            if (!fit.request_fits) {
+                out.context_notice = context_too_small_notice(context, fit.needed, tools_on);
+                LOG_WARN(kLlmSvcTag, logf("Request is larger than the local model's context",
+                                          {{"model", model_},
+                                           {"context_tokens", context},
+                                           {"request_tokens", static_cast<qint64>(fit.needed)}}));
+            }
+        }
+    }
+
+    out.dropped = static_cast<int>(keep_from - first_turn);
+    if (out.dropped == 0) {
+        out.turns = history;
+        return out;
+    }
+    LOG_WARN(kLlmSvcTag, logf("Conversation too long for the model, oldest messages not sent",
+                              {{"provider", provider_}, {"model", model_}, {"dropped", out.dropped}}));
+    out.turns.assign(history.begin(), history.begin() + static_cast<std::ptrdiff_t>(first_turn));
+    out.turns.insert(out.turns.end(), history.begin() + static_cast<std::ptrdiff_t>(keep_from), history.end());
+    return out;
+}
+
+void LlmService::note_history(LlmResponse& resp, const HistoryToSend& sent, const QString& media_notice) {
+    // The Fincept path drops more on its own, to fit its server's limit, and has counted that.
+    resp.history_dropped += sent.dropped;
+    QStringList notices{resp.without_tools ? without_tools_notice() : QString(), media_notice,
+                        sent.context_notice.isEmpty() ? history_dropped_notice(resp.history_dropped)
+                                                      : sent.context_notice};
+    notices.removeAll(QString());
+    resp.history_notice = notices.join(QLatin1Char(' '));
+}
+
+int LlmService::ollama_context_tokens() const {
+    const QString root = ollama_root(base_url_);
+    const QMap<QString, QString> headers = get_headers();
+    HttpResult running = blocking_get(root + QStringLiteral("/api/ps"), headers, 2000);
+    if (!running.success)
+        return 0;
+    int context = parse_ollama_context(running.body, model_);
+    if (context > 0)
+        return context;
+
+    // The context is only known once the model is loaded. A generate request without a prompt
+    // loads it, which the chat request would have to wait for anyway. Not again for a model
+    // that is loaded and still not reported (one Ollama runs in its cloud).
+    static QMutex unreported_mutex;
+    static QSet<QString> unreported;
+    const QString key = root + QLatin1Char('\n') + model_;
+    {
+        QMutexLocker lock(&unreported_mutex);
+        if (unreported.contains(key))
+            return 0;
+    }
+    const QByteArray load = QJsonDocument(QJsonObject{{"model", model_}}).toJson(QJsonDocument::Compact);
+    if (!eventloop_request("POST", root + QStringLiteral("/api/generate"), load, headers, 120000).success)
+        return 0;
+    running = blocking_get(root + QStringLiteral("/api/ps"), headers, 2000);
+    if (running.success)
+        context = parse_ollama_context(running.body, model_);
+    if (context == 0) {
+        QMutexLocker lock(&unreported_mutex);
+        unreported.insert(key);
+    }
+    return context;
 }
 
 // Executor for chat_streaming() requests. A turn can hold its thread for minutes
@@ -293,7 +375,7 @@ void LlmService::ensure_config() const {
 
     provider_ = model_ = api_key_ = base_url_ = system_prompt_ = {};
     temperature_ = 0.7;
-    // 0 means "no user override → ModelCatalog::output_cap()". The v15 migration reset legacy 2000 defaults.
+    // 0 means "no user override → ModelCatalog::reply_limit()". The v15 migration reset legacy 2000 defaults.
     max_tokens_ = 0;
     tools_enabled_ = true;
 
@@ -347,7 +429,8 @@ void LlmService::ensure_config() const {
 
     // Default system prompt — primes the model to use the terminal's tools instead of
     // declining tool-feasible requests. Kept short: it is re-sent on every tool round.
-    if (system_prompt_.trimmed().isEmpty()) {
+    default_system_prompt_ = system_prompt_.trimmed().isEmpty();
+    if (default_system_prompt_) {
         system_prompt_ =
             "You are Fincept AI, the assistant inside Fincept Terminal, a professional financial terminal. "
             "You work the terminal the way the user does, through tools: ui_overview (what is open — call it "
@@ -391,6 +474,9 @@ LlmService::ConfigSnapshot LlmService::snapshot_config_locked() const {
     s.base_url = base_url_;
     s.model = model_;
     s.system_prompt = system_prompt_;
+    if (default_system_prompt_) // read now: the user may have changed their region since the prompt was built
+        if (const QString home = core::market::home_market_note(); !home.isEmpty())
+            s.system_prompt += QStringLiteral("\n- ") + home;
     s.temperature = temperature_;
     s.max_tokens = max_tokens_;
     s.max_tool_rounds = max_tool_rounds_;
@@ -501,6 +587,10 @@ LlmService::ConfigSnapshot LlmService::snapshot_for(const ModelChoice& choice, c
             // No profile: the active provider row — already in the snapshot.
             break;
     }
+    // The workflow's Tool Picker, for one, reads text from upstream nodes and only names a tool:
+    // the next node runs it, under the workflow's own checks.
+    if (!feature_uses_tools(feature))
+        s.tools_enabled = false;
     return s;
 }
 
@@ -515,6 +605,29 @@ void LlmService::stamp_route(LlmResponse& resp, const ModelChoice& choice, const
                                                       choice.effort);
     resp.fallback_notice = fallback_notice;
     resp.billing_note = ModelRouter::billing_note(choice);
+}
+
+void LlmService::enter_cost(LlmResponse& resp, const ModelChoice& choice, const ConfigSnapshot& cfg) {
+    // Fincept's models cost credits, a model on this computer nothing: no dollars to count.
+    if (choice.is_fincept() || ModelPrices::is_local(cfg.provider))
+        return;
+    AnswerCost cost;
+    if (choice.is_harness()) {
+        cost.usd = resp.cost_usd;
+        if (cost.usd < 0 && !resp.success && !resp.harness_output_started)
+            return; // it never ran
+    } else {
+        if (resp.requests.isEmpty() && !resp.success)
+            return; // refused before a model ran
+        cost = answer_cost(model_prices(), cfg.provider, cfg.model, cfg.base_url, resp.requests,
+                           QDateTime::currentDateTimeUtc());
+        resp.cost_usd = cost.usd;
+        resp.cost_partial = cost.partial;
+    }
+    // The ledger is the GUI thread's; this runs before the answer reaches its chat.
+    QMetaObject::invokeMethod(
+        qApp, [chat = detail::t_chat_session_id, cost]() { LlmCostLedger::instance().add(chat, cost); },
+        Qt::QueuedConnection);
 }
 
 // ============================================================================
@@ -559,6 +672,14 @@ int LlmService::active_max_tokens() const {
     return max_tokens_;
 }
 
+int LlmService::reply_limit_for(const ModelChoice& choice) {
+    if (choice.is_harness())
+        return 0;
+    const ConfigSnapshot s = snapshot_for(choice, QString::fromLatin1(kFeatureAiChat));
+    const int sent = ModelCatalog::reply_limit(s.provider, s.model, s.max_tokens, /*streamed=*/true);
+    return sent > 0 ? sent : ModelCatalog::output_cap(s.provider, s.model);
+}
+
 int LlmService::active_max_tool_rounds() const {
     QMutexLocker lock(&mutex_);
     ensure_config();
@@ -586,6 +707,27 @@ ResolvedLlmProfile LlmService::resolve_profile(const QString& context_type, cons
     return LlmProfileRepository::instance().resolve_for_context(context_type, context_id);
 }
 
+ResolvedLlmProfile LlmService::agent_model() const {
+    ResolvedLlmProfile p = resolve_profile(QStringLiteral("agent"));
+    if (p.provider.isEmpty()) {
+        // No profile and no active row: the row this service settled on (the first one, else Fincept).
+        QMutexLocker lock(&mutex_);
+        ensure_config();
+        p.provider = provider_;
+        p.model_id = model_;
+        p.api_key = api_key_;
+        p.base_url = base_url_;
+        p.temperature = temperature_;
+        p.max_tokens = max_tokens_;
+    }
+    if (p.provider.compare(QLatin1String("fincept"), Qt::CaseInsensitive) == 0) {
+        // The signed-in account's key, as in ensure_config(): the stored one may be from an old login.
+        if (const QString key = fincept_credentials().api_key; !key.isEmpty())
+            p.api_key = key;
+    }
+    return p;
+}
+
 // static
 QJsonObject LlmService::profile_to_json(const ResolvedLlmProfile& p) {
     // Only fields the Python model constructor accepts. profile_id / profile_name are internal metadata —
@@ -594,7 +736,9 @@ QJsonObject LlmService::profile_to_json(const ResolvedLlmProfile& p) {
     obj["provider"] = p.provider;
     obj["model_id"] = p.model_id;
     obj["api_key"] = p.api_key;
-    obj["base_url"] = p.base_url;
+    // An empty address means the provider's own. The agent side does not know every one of them,
+    // and an OpenAI-compatible client without an address sends the request, key included, to OpenAI.
+    obj["base_url"] = ProviderCatalog::sdk_base_url(p.provider, p.base_url);
     obj["temperature"] = p.temperature;
     // A profile may hold up to 128000; the Fincept API 422s anything above its
     // ceiling, so a Fincept-backed agent gets the clamped value. Other
@@ -611,21 +755,31 @@ QJsonObject LlmService::profile_to_json(const ResolvedLlmProfile& p) {
     return obj;
 }
 
-int LlmService::resolved_max_tokens() const {
+int LlmService::resolved_max_tokens(bool streamed) const {
     // Called with mutex_ held.
-    constexpr int kFallback = 8192;
-    const int catalog_cap = ModelCatalog::output_cap(provider_, model_);
+    return ModelCatalog::reply_limit(provider_, model_, max_tokens_, streamed);
+}
 
-    // <=0 = unset; clamp user values to the model's published cap to avoid a 400.
-    if (max_tokens_ > 0) {
-        if (catalog_cap > 0 && max_tokens_ > catalog_cap)
-            return catalog_cap;
-        return max_tokens_;
+void LlmService::learn_output_cap() const {
+    if (provider_ != QLatin1String("anthropic") || max_tokens_ > 0 || ModelCatalog::output_cap(provider_, model_) > 0)
+        return;
+    static QMutex asked_mutex;
+    static QSet<QString> asked; // model ids, whatever the answer was
+    {
+        QMutexLocker lock(&asked_mutex);
+        if (asked.contains(model_))
+            return;
+        asked.insert(model_);
     }
-
-    if (catalog_cap > 0)
-        return catalog_cap;
-    return kFallback;
+    // GET /v1/models/{id}: the list URL without its page size, plus the id.
+    const QString list_url = ProviderCatalog::models_endpoint(provider_, base_url_).section(QLatin1Char('?'), 0, 0);
+    if (list_url.isEmpty())
+        return;
+    const HttpResult r =
+        blocking_get(list_url + QLatin1Char('/') + QString::fromLatin1(QUrl::toPercentEncoding(model_)),
+                     get_models_headers(provider_, api_key_), 5000);
+    if (r.success)
+        ModelCatalog::learn(provider_, parse_model_facts(provider_, r.body));
 }
 
 QString LlmService::get_endpoint_url() const {
@@ -664,31 +818,22 @@ QMap<QString, QString> LlmService::get_headers() const {
     QMap<QString, QString> h;
     const QString& p = provider_;
 
+    if (const auto [name, value] = ProviderCatalog::auth_header(p, api_key_); !name.isEmpty())
+        h[QString::fromLatin1(name)] = QString::fromUtf8(value);
     if (p == "anthropic") {
-        if (!api_key_.isEmpty())
-            h["x-api-key"] = api_key_;
         h["anthropic-version"] = "2023-06-01";
-    } else if (p == "gemini" || p == "google") {
-        if (!api_key_.isEmpty())
-            h["x-goog-api-key"] = api_key_;
     } else if (p == "fincept") {
-        if (!api_key_.isEmpty())
-            h["X-API-Key"] = api_key_;
         // session_token only lives in AuthManager. This runs on request threads,
         // so it is read through the copy made on AuthManager's thread (never
         // session() itself, which that thread may be clearing right now).
         const QString session_token = fincept_credentials().session_token;
         if (!session_token.isEmpty())
             h["X-Session-Token"] = session_token;
-        h["User-Agent"] = "FinceptTerminal/4.0"; // Cloudflare requires it.
-    } else {
-        if (!api_key_.isEmpty())
-            h["Authorization"] = "Bearer " + api_key_;
-        if (p == "openrouter") {
-            // Attribution for the openrouter.ai/rankings leaderboard.
-            h["HTTP-Referer"] = "https://finceptterminal.ai";
-            h["X-Title"] = "Fincept Terminal";
-        }
+        h["User-Agent"] = brand::user_agent(); // Cloudflare requires it.
+    } else if (p == "openrouter") {
+        // Attribution for the openrouter.ai/rankings leaderboard.
+        h["HTTP-Referer"] = "https://finceptterminal.ai";
+        h["X-Title"] = "Fincept Terminal";
     }
     return h;
 }
@@ -714,8 +859,12 @@ LlmResponse LlmService::do_request(const QString& user_message, const std::vecto
 
     auto hdr = get_headers();
     QJsonObject req_body;
+    // What this request may run. Offering no tools is not enough: a reply can still name one.
+    const ToolScope scope = detail::request_tool_scope(tools_enabled_, tool_filter_);
+    bool written_by_model = true; // resp.content; raw tool output shown in its place is not
 
     if (provider_ == "anthropic") {
+        learn_output_cap();
         req_body = build_anthropic_request(user_message, history, false);
     } else if (provider_ == "gemini" || provider_ == "google") {
         req_body = build_gemini_request(user_message, history);
@@ -736,6 +885,8 @@ LlmResponse LlmService::do_request(const QString& user_message, const std::vecto
 
     if (!http.success) {
         resp.error = http.error;
+        if (http.given_up)
+            detail::note_given_up(resp);
         if (http.cancelled)
             LOG_DEBUG(kLlmSvcTag, logf("Chat request cancelled", {{"provider", provider_}, {"model", model_}}));
         else
@@ -754,6 +905,10 @@ LlmResponse LlmService::do_request(const QString& user_message, const std::vecto
         return resp;
     }
     QJsonObject rj = doc.object();
+    // `resp` carries the tokens and the end of the turn from here on: each further round adds
+    // its own, and a turn that fails later still reports what it used.
+    parse_usage(resp, rj, provider_);
+    detail::note_reply_end(resp, rj, req_body);
 
     if (provider_ == "anthropic") {
         QJsonArray content = rj["content"].toArray();
@@ -764,13 +919,7 @@ LlmResponse LlmService::do_request(const QString& user_message, const std::vecto
             LOG_DEBUG(kLlmSvcTag, "Anthropic requested tool_use");
 
             // Build follow-up messages: original + assistant turn + tool results
-            QJsonArray loop_msgs;
-            if (!system_prompt_.isEmpty()) {
-            } // Anthropic puts system at top level, not in messages.
-            for (const auto& h : history)
-                if (h.role != "system")
-                    loop_msgs.append(QJsonObject{{"role", h.role}, {"content", h.content}});
-            loop_msgs.append(QJsonObject{{"role", "user"}, {"content", user_message}});
+            QJsonArray loop_msgs = req_body["messages"].toArray();
             loop_msgs.append(QJsonObject{{"role", "assistant"}, {"content", content}});
 
             QJsonArray tool_results;
@@ -788,11 +937,11 @@ LlmResponse LlmService::do_request(const QString& user_message, const std::vecto
                 QJsonObject input = block["input"].toObject();
 
                 LOG_DEBUG(kLlmSvcTag, "Executing Anthropic tool: " + tool_name);
-                const QString bare = mcp::McpProvider::parse_openai_function_name(tool_name).second;
+                const QString bare = detail::tool_display_name(tool_name);
                 detail::emit_tool_progress(bare, input);
                 QElapsedTimer tool_timer;
                 tool_timer.start();
-                auto tr = mcp::McpService::instance().execute_openai_function(tool_name, input);
+                auto tr = detail::execute_tool_call(tool_name, input, scope);
                 emit_tool_done(bare, input, tr, tool_timer.elapsed());
                 tool_results.append(
                     QJsonObject{{"type", "tool_result"},
@@ -823,6 +972,7 @@ LlmResponse LlmService::do_request(const QString& user_message, const std::vecto
                 fu["model"] = model_;
                 fu["messages"] = loop_msgs;
                 fu["max_tokens"] = resolved_max_tokens();
+                apply_temperature(fu);
                 if (!system_prompt_.isEmpty())
                     fu["system"] = system_prompt_;
                 if (!ant_tools.isEmpty())
@@ -831,6 +981,8 @@ LlmResponse LlmService::do_request(const QString& user_message, const std::vecto
                 auto fu_http = blocking_post(url, fu, hdr);
                 if (!fu_http.success) {
                     resp.error = "Anthropic tool follow-up failed: " + fu_http.error;
+                    if (fu_http.given_up)
+                        detail::note_given_up(resp);
                     return resp;
                 }
                 auto fu_doc = QJsonDocument::fromJson(fu_http.body);
@@ -839,10 +991,17 @@ LlmResponse LlmService::do_request(const QString& user_message, const std::vecto
                     return resp;
                 }
                 const QJsonObject frj = fu_doc.object();
+                {
+                    LlmResponse round_usage;
+                    parse_usage(round_usage, frj, provider_);
+                    detail::add_usage(resp, round_usage);
+                }
+                detail::note_reply_end(resp, frj, fu);
                 const QJsonArray fcontent = frj["content"].toArray();
 
                 if (frj["stop_reason"].toString() != "tool_use") {
-                    resp.content = extract_anthropic_content_text(fcontent); // final answer
+                    resp.content =
+                        extract_anthropic_content_text(fcontent, !reply_is_partial(resp.ended)); // final answer
                     break;
                 }
 
@@ -860,14 +1019,14 @@ LlmResponse LlmService::do_request(const QString& user_message, const std::vecto
                     c.call_id = block["id"].toString();
                     c.wire_name = block["name"].toString();
                     c.args = block["input"].toObject();
-                    c.display = mcp::McpProvider::parse_openai_function_name(c.wire_name).second;
+                    c.display = detail::tool_display_name(c.wire_name);
                     LOG_DEBUG(kLlmSvcTag, QString("Anthropic tool loop r%1: %2").arg(round).arg(c.wire_name));
                     detail::emit_tool_progress(c.display, c.args);
                     calls.push_back(std::move(c));
                 }
                 QElapsedTimer batch_timer;
                 batch_timer.start();
-                const auto results = detail::execute_tool_calls(calls);
+                const auto results = detail::execute_tool_calls(calls, scope);
                 {
                     const qint64 ms = batch_timer.elapsed();
                     for (std::size_t k = 0; k < calls.size(); ++k)
@@ -885,14 +1044,14 @@ LlmResponse LlmService::do_request(const QString& user_message, const std::vecto
                 }
                 loop_msgs.append(QJsonObject{{"role", "user"}, {"content", more_results}});
             }
-            if (resp.content.isEmpty() && resp.error.isEmpty()) {
+            if (resp.content.isEmpty() && resp.error.isEmpty() && resp.ended == ReplyEnd::ToolCalls) {
                 // Name the budget that ran out. "exceeded maximum rounds" was
                 // wrong the moment a second budget existed, and it told the user
                 // nothing actionable either way.
                 resp.error = "Anthropic tool loop ended without an answer — " + ant_budget.exhaustion_note();
             }
         } else {
-            resp.content = extract_anthropic_content_text(content);
+            resp.content = extract_anthropic_content_text(content, !reply_is_partial(resp.ended));
         }
 
     } else if (provider_ == "gemini" || provider_ == "google") {
@@ -920,16 +1079,7 @@ LlmResponse LlmService::do_request(const QString& user_message, const std::vecto
                 detail::ToolLoopBudget gem_budget(kMaxRounds);
 
                 // Constant conversation prefix: prior history + the user turn.
-                QJsonArray fu_contents;
-                for (const auto& m : history) {
-                    if (m.role == "system")
-                        continue;
-                    const QString role = (m.role == "assistant") ? "model" : "user";
-                    fu_contents.append(
-                        QJsonObject{{"role", role}, {"parts", QJsonArray{QJsonObject{{"text", m.content}}}}});
-                }
-                fu_contents.append(
-                    QJsonObject{{"role", "user"}, {"parts", QJsonArray{QJsonObject{{"text", user_message}}}}});
+                QJsonArray fu_contents = req_body["contents"].toArray();
 
                 // model_parts = the model turn whose functionCalls we execute this
                 // round; seeded with the initial response's parts.
@@ -962,14 +1112,14 @@ LlmResponse LlmService::do_request(const QString& user_message, const std::vecto
                         c.args = mcp::restore_gemini_call_args(
                             mcp::McpService::instance().input_schema_for_function(c.wire_name),
                             fc["args"].toObject());
-                        c.display = mcp::McpProvider::parse_openai_function_name(c.wire_name).second;
+                        c.display = detail::tool_display_name(c.wire_name);
                         LOG_DEBUG(kLlmSvcTag, QString("Gemini tool loop r%1: %2").arg(round).arg(c.wire_name));
                         detail::emit_tool_progress(c.display, c.args);
                         calls.push_back(std::move(c));
                     }
                     QElapsedTimer batch_timer;
                     batch_timer.start();
-                    const auto results = detail::execute_tool_calls(calls);
+                    const auto results = detail::execute_tool_calls(calls, scope);
                     {
                         const qint64 ms = batch_timer.elapsed();
                         for (std::size_t k = 0; k < calls.size(); ++k)
@@ -1000,9 +1150,8 @@ LlmResponse LlmService::do_request(const QString& user_message, const std::vecto
 
                     QJsonObject fu_body;
                     fu_body["contents"] = fu_contents;
-                    QJsonObject gen_cfg;
-                    gen_cfg["maxOutputTokens"] = resolved_max_tokens();
-                    fu_body["generationConfig"] = gen_cfg;
+                    apply_gemini_token_limit(fu_body);
+                    apply_temperature(fu_body);
                     if (!system_prompt_.isEmpty())
                         fu_body["systemInstruction"] =
                             QJsonObject{{"parts", QJsonArray{QJsonObject{{"text", system_prompt_}}}}};
@@ -1013,6 +1162,8 @@ LlmResponse LlmService::do_request(const QString& user_message, const std::vecto
                     auto fu = blocking_post(url, fu_body, hdr);
                     if (!fu.success) {
                         resp.error = "Gemini tool follow-up failed: " + fu.error;
+                        if (fu.given_up)
+                            detail::note_given_up(resp);
                         return resp;
                     }
                     auto fu_doc = QJsonDocument::fromJson(fu.body);
@@ -1020,7 +1171,14 @@ LlmResponse LlmService::do_request(const QString& user_message, const std::vecto
                         resp.error = "Gemini tool follow-up parse error";
                         return resp;
                     }
-                    const QJsonArray fu_cands = fu_doc.object()["candidates"].toArray();
+                    const QJsonObject fu_rj = fu_doc.object();
+                    {
+                        LlmResponse round_usage;
+                        parse_usage(round_usage, fu_rj, provider_);
+                        detail::add_usage(resp, round_usage);
+                    }
+                    detail::note_reply_end(resp, fu_rj, fu_body);
+                    const QJsonArray fu_cands = fu_rj["candidates"].toArray();
                     const QJsonArray resp_parts = fu_cands.isEmpty()
                                                       ? QJsonArray{}
                                                       : fu_cands[0].toObject()["content"].toObject()["parts"].toArray();
@@ -1033,23 +1191,27 @@ LlmResponse LlmService::do_request(const QString& user_message, const std::vecto
                         }
                     }
                     if (!more_calls) {
-                        resp.content = extract_gemini_parts_text(resp_parts); // final answer
+                        resp.content =
+                            extract_gemini_parts_text(resp_parts, !reply_is_partial(resp.ended)); // final answer
                         break;
                     }
                     model_parts = resp_parts; // next round executes these
                 }
 
                 if (resp.content.isEmpty()) {
-                    // Loop exhausted without a text turn — render the last round's
-                    // function responses as readable text so the chat isn't blank.
+                    // No text turn (budget spent, or an empty last reply) — render the last
+                    // round's function responses as readable text so the chat isn't blank.
                     // This is raw tool output, NOT an answer: label it as such, say
                     // why the loop stopped, and mark any payload that gets clipped.
                     // A silently-truncated JSON blob presented as a reply is the
                     // worst of both — neither the user nor a model reading the
                     // transcript later can tell it is partial (§M4).
                     constexpr int kFallbackPayloadChars = 4000;
-                    QString fallback = "*(the tool loop ended before the model produced an answer — " +
-                                       gem_budget.exhaustion_note() + ". Raw output from the last round below.)*\n";
+                    const QString why = gem_budget.exhausted()
+                                            ? gem_budget.exhaustion_note() + QLatin1Char('.')
+                                            : empty_reply_error(resp.ended, resp.stop_reason, resp.output_limit);
+                    QString fallback = "*(the tool loop ended before the model produced an answer — " + why +
+                                       " Raw output from the last round below.)*\n";
                     for (const auto& pv : last_response_parts) {
                         const QJsonObject fr = pv.toObject()["functionResponse"].toObject();
                         const QString fn_name = fr["name"].toString();
@@ -1066,9 +1228,11 @@ LlmResponse LlmService::do_request(const QString& user_message, const std::vecto
                         fallback += "\n**Tool: " + short_name + "**\n" + payload + "\n";
                     }
                     resp.content = fallback;
+                    written_by_model = false;
+                    resp.ended = ReplyEnd::Unknown; // this text is not a cut-off reply; it says why itself
                 }
             } else {
-                resp.content = extract_gemini_parts_text(parts);
+                resp.content = extract_gemini_parts_text(parts, !reply_is_partial(resp.ended));
             }
         }
 
@@ -1095,13 +1259,8 @@ LlmResponse LlmService::do_request(const QString& user_message, const std::vecto
             if (!tcs.isEmpty()) {
                 LOG_DEBUG(kLlmSvcTag, QString("LLM requested %1 tool calls").arg(tcs.size()));
 
-                QJsonArray loop_msgs;
-                if (!system_prompt_.isEmpty())
-                    loop_msgs.append(QJsonObject{{"role", "system"}, {"content", system_prompt_}});
-                for (const auto& h : history)
-                    loop_msgs.append(QJsonObject{{"role", h.role}, {"content", h.content}});
-                loop_msgs.append(QJsonObject{{"role", "user"}, {"content", user_message}});
-                loop_msgs.append(msg); // assistant turn with tool_calls
+                QJsonArray loop_msgs = req_body["messages"].toArray();
+                loop_msgs.append(repaired_tool_call_turn(msg)); // assistant turn with tool_calls
 
                 for (const auto& tc_val : tcs) {
                     if (detail::cancel_requested()) {
@@ -1112,44 +1271,37 @@ LlmResponse LlmService::do_request(const QString& user_message, const std::vecto
                     QJsonObject tc = tc_val.toObject();
                     QString call_id = tc["id"].toString();
                     QString fn_name = tc["function"].toObject()["name"].toString();
-                    QJsonObject fn_args =
-                        QJsonDocument::fromJson(tc["function"].toObject()["arguments"].toString("{}").toUtf8())
-                            .object();
+                    QJsonObject fn_args;
+                    const bool args_ok = parse_tool_arguments(tc["function"].toObject()["arguments"], fn_args);
 
                     LOG_DEBUG(kLlmSvcTag,
                               logf("LLM tool call started",
                                    {{"tool", fn_name},
                                     {"round", 0},
                                     {"args_bytes", QJsonDocument(fn_args).toJson(QJsonDocument::Compact).size()}}));
-                    const QString bare = mcp::McpProvider::parse_openai_function_name(fn_name).second;
+                    const QString bare = detail::tool_display_name(fn_name);
                     // The Anthropic and Gemini first rounds and every later OpenAI round announce
                     // their tool calls on the progress channel; this one did not, so the chat's
                     // Tools card only started at round 2 and the opening step was invisible.
                     detail::emit_tool_progress(bare, fn_args);
                     QElapsedTimer tool_timer;
                     tool_timer.start();
-                    auto tr = mcp::McpService::instance().execute_openai_function(fn_name, fn_args);
+                    auto tr = args_ok ? detail::execute_tool_call(fn_name, fn_args, scope)
+                                      : mcp::ToolResult::fail(broken_arguments_refusal(fn_name));
                     emit_tool_done(bare, fn_args, tr, tool_timer.elapsed()); // logs "LLM tool call finished"
                     loop_msgs.append(QJsonObject{{"role", "tool"},
                                                  {"tool_call_id", call_id},
                                                  {"content", detail::encode_tool_result_for_llm(bare, tr)}});
                 }
 
-                resp = do_tool_loop(loop_msgs, url, hdr);
-                // do_tool_loop sums the follow-up rounds; add round 1 instead of
-                // overwriting the total with it.
-                {
-                    LlmResponse r1;
-                    parse_usage(r1, rj, provider_);
-                    resp.prompt_tokens += r1.prompt_tokens;
-                    resp.completion_tokens += r1.completion_tokens;
-                    resp.total_tokens += r1.total_tokens;
-                }
-                return resp;
+                // do_tool_loop sums the follow-up rounds; add round 1 to them.
+                LlmResponse looped = do_tool_loop(loop_msgs, url, hdr);
+                detail::add_usage(looped, resp);
+                return looped;
 
             } else {
                 // Helper handles reasoning models, content-as-parts arrays, and refusal messages.
-                resp.content = strip_think_blocks(extract_openai_message_text(msg));
+                resp.content = strip_think_blocks(extract_openai_message_text(msg, !reply_is_partial(resp.ended)));
             }
         }
     }
@@ -1159,18 +1311,16 @@ LlmResponse LlmService::do_request(const QString& user_message, const std::vecto
     // structured tool_calls field. Instead they emit tool invocations as
     // XML or custom markup in the text response. Detect these patterns and
     // execute the tools, then ask the LLM to summarize the results.
-    if (!resp.content.isEmpty()) {
+    if (written_by_model && !resp.content.isEmpty()) {
         LOG_DEBUG(kLlmSvcTag, logf("Checking response for text-based tool calls", {{"chars", resp.content.size()}}));
         auto text_tool_result = try_extract_and_execute_text_tool_calls(resp.content, user_message, url, hdr);
         if (text_tool_result.has_value()) {
-            resp = text_tool_result.value();
-            if (resp.success || resp.cancelled)
-                return resp;
+            detail::add_usage(*text_tool_result, resp);
+            return text_tool_result.value();
         }
     }
 
-    parse_usage(resp, rj, provider_);
-    resp.success = true;
+    detail::close_reply(resp);
     return resp;
 }
 
@@ -1208,9 +1358,13 @@ LlmResponse LlmService::do_streaming_request(const QString& user_message,
     }
 
     auto hdr = get_headers();
+    if (provider_ == "anthropic")
+        learn_output_cap();
     // Anthropic streaming handles tools out-of-band so it goes through a different request shape.
     QJsonObject req_body = (provider_ == "anthropic") ? build_anthropic_request(user_message, history, true)
                                                       : build_openai_request(user_message, history, true, true);
+    // With tools off, tool markup in the answer is just text (quoted from an article, say).
+    const bool tools_on = detail::effective_tools_enabled(tools_enabled_);
 
     // The thread's long-lived QNAM (keep-alive TLS reuse across turns and tool
     // rounds); the reply is deleteLater'd and DeferredDelete is drained before
@@ -1242,7 +1396,13 @@ LlmResponse LlmService::do_streaming_request(const QString& user_message,
     bool saw_finish = false;      // the model reported a terminal finish_reason / message_stop
     bool timed_out = false;       // idle watchdog fired
     QString stream_error;         // {"error": …} event delivered inside a 200 stream
-    int anthropic_input_tokens = 0; // Anthropic reports these in message_start, not in the final usage event
+    QString stop_reason;          // why the provider ended the reply (closing event)
+    // Anthropic tells what the prompt used in message_start, and not again in the closing event.
+    QJsonObject anthropic_start_usage;
+    // What a stream that is given up is known to have used.
+    const auto used_so_far = [&anthropic_start_usage, this]() {
+        return read_token_use(QJsonObject{{"usage", anthropic_start_usage}}, provider_);
+    };
 
     // <think>…</think> reasoning filter. Reasoning models (MiniMax M2.7,
     // DeepSeek-R1 derivatives, …) stream their chain-of-thought inline in
@@ -1320,6 +1480,11 @@ LlmResponse LlmService::do_streaming_request(const QString& user_message,
         done = true;
         loop.quit();
     });
+    // A PDF can take minutes to send over a slow line: the wait for the reply starts after that.
+    QObject::connect(reply, &QNetworkReply::uploadProgress, &loop, [&timeout](qint64 sent, qint64) {
+        if (sent > 0)
+            timeout.start(kStreamIdleTimeoutMs);
+    });
     QObject::connect(reply, &QNetworkReply::readyRead, &loop, [&]() {
         timeout.start(kStreamIdleTimeoutMs);
         partial_line += reply->readAll();
@@ -1364,6 +1529,10 @@ LlmResponse LlmService::do_streaming_request(const QString& user_message,
                     QJsonObject uobj = usage_doc.object();
                     if (uobj.contains("usage") && uobj["usage"].isObject())
                         final_usage_obj = uobj["usage"].toObject();
+                    else if (uobj["x_groq"].toObject()["usage"].isObject()) // Groq's own place for it
+                        final_usage_obj = uobj["x_groq"].toObject()["usage"].toObject();
+                    if (const QString reason = reply_stop_reason(uobj); !reason.isEmpty())
+                        stop_reason = reason;
                     // A provider can fail AFTER the 200 has gone out (OpenRouter and
                     // Anthropic both do: {"error":{...}} / {"type":"error",...} as a
                     // data event). Nothing read it, so the turn "succeeded" with
@@ -1381,8 +1550,7 @@ LlmResponse LlmService::do_streaming_request(const QString& user_message,
                     if (uobj["type"].toString() == QLatin1String("message_stop"))
                         saw_finish = true;
                     if (uobj["type"].toString() == QLatin1String("message_start"))
-                        anthropic_input_tokens =
-                            uobj["message"].toObject()["usage"].toObject()["input_tokens"].toInt();
+                        anthropic_start_usage = uobj["message"].toObject()["usage"].toObject();
                     const QJsonArray fin_choices = uobj["choices"].toArray();
                     if (!fin_choices.isEmpty()) {
                         const QString fr = fin_choices[0].toObject()["finish_reason"].toString();
@@ -1460,7 +1628,7 @@ LlmResponse LlmService::do_streaming_request(const QString& user_message,
                 // Some providers stream tool calls as XML/text markup — detect, suppress output, fall back to
                 // do_request. Patterns covered: <tool_call>, </tool_call>, <minimax:tool_call>, <invoke name=,
                 // ```tool_call code fences, and bare `minimax:tool_call ... /minimax:tool_call`.
-                if (!tool_call_detected) {
+                if (tools_on && !tool_call_detected) {
                     static const QRegularExpression rx_text_tool(
                         QStringLiteral("<\\s*/?\\s*(?:\\w+\\s*:\\s*)?tool_call\\b"
                                        "|<\\s*invoke\\s+name="
@@ -1517,6 +1685,8 @@ LlmResponse LlmService::do_streaming_request(const QString& user_message,
         reply->abort();
         drain_nam();
         resp.content = strip_think_blocks(accumulated);
+        detail::note_given_up(resp, used_so_far()); // billed although stopped
+        resp.prompt_tokens = resp.total_tokens = int(resp.requests.last().prompt);
         resp.cancelled = true;
         resp.error = QStringLiteral("Request cancelled");
         on_chunk("", true);
@@ -1535,6 +1705,11 @@ LlmResponse LlmService::do_streaming_request(const QString& user_message,
         // during the multi-second tool execution phase instead of a blank wait.
         detail::ProgressEmitterGuard pg([on_chunk](const QString& s) { on_chunk(s, false); });
         auto tool_resp = do_request(user_message, history);
+        // The stream given up above was billed too. Anthropic has told what its prompt used by
+        // then; the other providers only report a stream's tokens at its end.
+        detail::note_given_up(tool_resp, used_so_far());
+        tool_resp.prompt_tokens += int(tool_resp.requests.last().prompt);
+        tool_resp.total_tokens += int(tool_resp.requests.last().prompt);
         if (tool_resp.success && !tool_resp.content.isEmpty())
             on_chunk(QStringLiteral("\n") + tool_resp.content, false);
         on_chunk("", true);
@@ -1587,20 +1762,26 @@ LlmResponse LlmService::do_streaming_request(const QString& user_message,
             // the Thinking channel and never added here). Strip any inline <think>…
             // </think> blocks so the persisted/replayed content is the answer alone.
             resp.content = strip_think_blocks(accumulated);
-            resp.success = true;
+            resp.stop_reason = stop_reason;
+            resp.ended = classify_stop_reason(stop_reason);
+            resp.output_limit = detail::sent_output_limit(req_body);
+            detail::close_reply(resp);
             // The closing Anthropic usage event carries output_tokens only; the prompt side
             // arrived in message_start. Without it the token counter showed output alone.
-            if (provider_ == "anthropic" && anthropic_input_tokens > 0 && !final_usage_obj.contains("input_tokens"))
-                final_usage_obj["input_tokens"] = anthropic_input_tokens;
-            if (!final_usage_obj.isEmpty()) {
-                QJsonObject wrap{{"usage", final_usage_obj}};
-                parse_usage(resp, wrap, provider_);
-            }
+            if (provider_ == "anthropic" && !final_usage_obj.contains("input_tokens"))
+                for (const char* key : {"input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"})
+                    final_usage_obj[QLatin1String(key)] = anthropic_start_usage[QLatin1String(key)];
+            parse_usage(resp, QJsonObject{{"usage", final_usage_obj}}, provider_);
         }
     } else {
         const QString server_msg = parse_server_error_message(non_sse_body + partial_line + reply->readAll());
         resp.error = server_msg.isEmpty() ? QString("HTTP %1").arg(status) : QString("HTTP %1: %2").arg(status).arg(server_msg);
     }
+
+    // A reply that broke off after it had begun was billed as far as it came.
+    if (!resp.error.isEmpty() && resp.requests.isEmpty() &&
+        (!accumulated.isEmpty() || !anthropic_start_usage.isEmpty()))
+        detail::note_given_up(resp, used_so_far());
 
     // On the timeout path we fall straight out of `loop.exec()` with the reply
     // still streaming, and drain_nam() makes the delete synchronous — tearing
@@ -1621,6 +1802,11 @@ LlmResponse LlmService::do_streaming_request(const QString& user_message,
 
 LlmResponse LlmService::chat(const QString& user_message, const std::vector<ConversationMessage>& history,
                              bool use_tools, const ChatRoute& route) {
+    return chat(user_message, history, use_tools ? ToolPolicy::All : ToolPolicy::None, route);
+}
+
+LlmResponse LlmService::chat(const QString& user_message, const std::vector<ConversationMessage>& history,
+                             ToolPolicy policy, const ChatRoute& route) {
     // The feature's route (ModelRouter). Each attempt runs on a private
     // instance holding its own config snapshot (see "Request concurrency" in
     // the header), so it runs concurrently with every other request and a
@@ -1639,8 +1825,7 @@ LlmResponse LlmService::chat(const QString& user_message, const std::vector<Conv
         return LlmResponse{.content = {}, .error = QStringLiteral("Request cancelled"), .cancelled = true};
 
     // thread_local guard avoids racing with concurrent chat_streaming calls from the floating bubble.
-    detail::ToolPolicyGuard guard(use_tools ? ToolPolicy::All : ToolPolicy::None);
-    const std::vector<ConversationMessage> trimmed = llm_svc_trim_history(history);
+    detail::ToolPolicyGuard guard(policy);
     QString notice;
     int idx = 0;
     LlmResponse resp;
@@ -1650,7 +1835,11 @@ LlmResponse LlmService::chat(const QString& user_message, const std::vector<Conv
         cfg = snapshot_for(chain[idx], feature);
         LlmService request;
         request.adopt_config_snapshot(cfg);
-        resp = request.do_request(user_message, trimmed);
+        const PreparedChat chat = request.prepare_media(user_message, history, chain[idx].label);
+        const detail::GivenMarkupGuard given(chat.user_message, chat.history);
+        const HistoryToSend sent = request.history_to_send(chat.user_message, chat.history);
+        resp = request.answer(chat.user_message, sent.turns, {});
+        note_history(resp, sent, chat.notice);
         if (!resp.success && chain[idx].is_harness() && notice.isEmpty() && !detail::cancel_requested()) {
             const FallbackDecision d = ModelRouter::decide_fallback(
                 chain, idx, resp.harness_failure, resp.harness_output_started, resp.cancelled,
@@ -1675,8 +1864,74 @@ LlmResponse LlmService::chat(const QString& user_message, const std::vector<Conv
         resp.error = QStringLiteral("Request cancelled");
     }
     stamp_route(resp, chain[idx], cfg, notice);
+    enter_cost(resp, chain[idx], cfg);
     llm_svc_log_request_finished(resp, feature, false, request_clock.elapsed());
     return resp;
+}
+
+LlmResponse LlmService::answer(const QString& user_message, const std::vector<ConversationMessage>& history,
+                               const StreamCallback& on_chunk) {
+    const auto ask = [&]() {
+        return on_chunk ? do_streaming_request(user_message, history, on_chunk) : do_request(user_message, history);
+    };
+    // Claude, Gemini and Fincept models all take tools; a harness brings its own.
+    if (!detail::effective_tools_enabled(tools_enabled_) || !ProviderCatalog::is_openai_compatible(provider_))
+        return ask();
+
+    // Models that refused, until the terminal is closed: they are not asked with tools every time.
+    static QMutex refused_mutex;
+    static QSet<QString> refused;
+    const QString model_here = QStringList{provider_, base_url_, model_}.join(QLatin1Char('\n'));
+    const auto is_known = [&]() {
+        QMutexLocker lock(&refused_mutex);
+        return refused.contains(model_here);
+    };
+    if (!is_known()) {
+        LlmResponse resp = ask();
+        if (resp.success || resp.cancelled || !says_no_tools(resp.error))
+            return resp;
+        LOG_WARN(kLlmSvcTag, logf("The model takes no tools, asking again without them",
+                                  {{"provider", provider_}, {"model", model_}, {"error", resp.error}}));
+        QMutexLocker lock(&refused_mutex);
+        refused.insert(model_here);
+    }
+    const QString note =
+        QStringLiteral("\n\nIn this conversation you have no tools. Answer from what you know and from "
+                       "what the user gives you, and say so when a question needs live data.");
+    if (!system_prompt_.endsWith(note))
+        system_prompt_ += note;
+    const detail::ToolPolicyGuard no_tools(ToolPolicy::None);
+    LlmResponse resp = ask();
+    resp.without_tools = true;
+    return resp;
+}
+
+void LlmService::test_connection(const QString& provider, const QString& api_key, const QString& base_url,
+                                 const QString& model) {
+    ConfigSnapshot cfg;
+    cfg.provider = provider.toLower();
+    cfg.api_key = api_key;
+    cfg.base_url = base_url;
+    cfg.model = model;
+    cfg.max_tokens = 2000; // room for a model that thinks first; it also ends the wait after two minutes
+    cfg.tools_enabled = false;
+    QPointer<LlmService> self = this;
+    (void)QtConcurrent::run(&llm_svc_request_pool(), [self, cfg]() {
+        LlmService request;
+        request.adopt_config_snapshot(cfg);
+        const LlmResponse r = request.do_request(QStringLiteral("Reply with the word OK."), {});
+        // A reply that was cut off proves as much as a whole one.
+        const QString error = r.success || !r.stop_reason.isEmpty() ? QString() : r.error;
+        if (!self)
+            return;
+        QMetaObject::invokeMethod(
+            self,
+            [self, cfg, error]() {
+                if (self)
+                    emit self->connection_tested(cfg.provider, cfg.model, error);
+            },
+            Qt::QueuedConnection);
+    });
 }
 
 void detail::notify_ui_operating() {
@@ -1872,7 +2127,6 @@ void LlmService::chat_streaming(const QString& user_message, const std::vector<C
                     *emitted_output = true;
                 guarded_chunk(chunk, false);
             };
-            const std::vector<ConversationMessage> trimmed_history = llm_svc_trim_history(history_copy);
             QString notice;
             int idx = 0;
             LlmResponse resp;
@@ -1881,15 +2135,22 @@ void LlmService::chat_streaming(const QString& user_message, const std::vector<C
                 cfg = self->snapshot_for(chain[idx], feature);
                 LlmService request;
                 request.adopt_config_snapshot(cfg);
-                resp = request.do_streaming_request(user_message, trimmed_history, tracked_chunk);
+                const PreparedChat chat = request.prepare_media(user_message, history_copy, chain[idx].label);
+                const detail::GivenMarkupGuard given(chat.user_message, chat.history);
+                const HistoryToSend sent = request.history_to_send(chat.user_message, chat.history);
+                resp = request.answer(chat.user_message, sent.turns, tracked_chunk);
                 // (Fincept already resubmits once inside fincept_async_request; a harness falls back instead.)
                 if (!resp.success && resp.retryable && !*emitted_output && cfg.provider != QLatin1String("fincept") &&
                     !chain[idx].is_harness() && !detail::cancel_requested()) {
                     LOG_WARN(kLlmSvcTag, logf("LLM stream failed before any output, retrying once",
                                               {{"provider", cfg.provider}, {"model", cfg.model}, {"error", resp.error}}));
-                    if (detail::cancellable_sleep(2000))
-                        resp = request.do_streaming_request(user_message, trimmed_history, tracked_chunk);
+                    if (detail::cancellable_sleep(2000)) {
+                        const QList<TokenUse> first = resp.requests;
+                        resp = request.answer(chat.user_message, sent.turns, tracked_chunk);
+                        resp.requests = first + resp.requests;
+                    }
                 }
+                note_history(resp, sent, chat.notice);
                 if (!resp.success && chain[idx].is_harness() && notice.isEmpty() && !detail::cancel_requested()) {
                     const FallbackDecision d = ModelRouter::decide_fallback(
                         chain, idx, resp.harness_failure, resp.harness_output_started || *emitted_output,
@@ -1923,6 +2184,7 @@ void LlmService::chat_streaming(const QString& user_message, const std::vector<C
                 resp.error = QStringLiteral("Request cancelled");
             }
             stamp_route(resp, chain[idx], cfg, notice);
+            enter_cost(resp, chain[idx], cfg);
             llm_svc_log_request_finished(resp, feature, true, request_clock.elapsed());
             finish(resp);
         });

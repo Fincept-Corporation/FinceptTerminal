@@ -16,7 +16,7 @@ session = requests.Session()
 adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=3)
 session.mount('https://', adapter)
 session.mount('http://', adapter)
-session.headers.update({"Accept": "application/json", "User-Agent": "FinceptTerminal/4.5 (+https://fincept.in)"})
+session.headers.update({"Accept": "application/json", "User-Agent": "FinceptTerminal/4.5 (+https://finceptterminal.ai)"})
 
 SCENARIOS = ["ssp126", "ssp245", "ssp370", "ssp585"]
 RCP_TO_SSP = {"rcp26": "ssp126", "rcp45": "ssp245", "rcp60": "ssp370", "rcp85": "ssp585"}

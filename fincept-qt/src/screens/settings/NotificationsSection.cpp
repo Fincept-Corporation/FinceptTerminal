@@ -2,6 +2,8 @@
 
 #include "screens/settings/NotificationsSection.h"
 
+#include "core/i18n/CatalogTexts.h"
+#include "core/i18n/MessageTexts.h"
 #include "core/logging/Logger.h"
 #include "screens/settings/SettingsRowHelpers.h"
 #include "screens/settings/SettingsStyles.h"
@@ -28,18 +30,17 @@
 #include <QVBoxLayout>
 #include <QVector>
 
+#include <utility>
+
 namespace fincept::screens {
 
 namespace {
 
-/// Dynamic-property guards set by reload() when a settings *read* failed.
-/// `kNotifProviderReadFailedProp` lives on each provider's body_frame (the only
-/// handle save_provider_fields() has); `kNotifTriggersReadFailedProp` lives on
-/// the section itself and covers the eight alert-trigger booleans. While set,
-/// the corresponding save path refuses to write — the widgets hold defaults,
-/// not the user's values, and set() is an INSERT OR REPLACE.
+/// Dynamic-property guard set by reload() when a settings *read* failed. It lives on
+/// each provider's body_frame (the only handle save_provider_fields() has). While set,
+/// saving refuses to write — the widgets hold defaults, not the user's values, and
+/// set() is an INSERT OR REPLACE.
 constexpr const char* kNotifProviderReadFailedProp = "fincept_notif_provider_read_failed";
-constexpr const char* kNotifTriggersReadFailedProp = "fincept_notif_triggers_read_failed";
 /// QStringList on body_frame: fields whose stored secret is damaged (SecretRead
 /// Corrupt — it can never be read). Such a provider saves only once each of them
 /// was entered again; an empty box never erases the stored row.
@@ -75,71 +76,109 @@ const QVector<ProviderDef>& provider_defs() {
         {"telegram",
          "Telegram",
          "✈",
-         {{"bot_token", "Bot Token", "Enter bot token from @BotFather", true},
-          {"chat_id", "Chat ID", "e.g. 123456789"}}},
-        {"discord", "Discord", "", {{"webhook_url", "Webhook URL", "https://discord.com/api/webhooks/..."}}},
+         {{"bot_token", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "Bot Token"),
+           "Enter bot token from @BotFather", true},
+          {"chat_id", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "Chat ID"), "e.g. 123456789"}}},
+        {"discord",
+         "Discord",
+         "",
+         {{"webhook_url", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "Webhook URL"),
+           "https://discord.com/api/webhooks/..."}}},
         {"slack",
          "Slack",
          "",
-         {{"webhook_url", "Webhook URL", "https://hooks.slack.com/services/..."},
-          {"channel", "Channel", "#alerts (optional)"}}},
+         {{"webhook_url", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "Webhook URL"),
+           "https://hooks.slack.com/services/..."},
+          {"channel", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "Channel"), "#alerts (optional)"}}},
         {"email",
          "Email",
          "",
-         {{"smtp_host", "SMTP Host", "smtp.gmail.com"},
-          {"smtp_port", "Port", "587 (STARTTLS) or 465 (SSL)"},
-          {"smtp_user", "Username", "you@gmail.com"},
-          {"smtp_pass", "Password", "App password", true},
-          {"to_addr", "To Address", "recipient@example.com"},
-          {"from_addr", "From Address", "you@gmail.com (optional)"}}},
+         {{"smtp_host", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "SMTP Host"), "smtp.gmail.com"},
+          {"smtp_port", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "Port"),
+           "587 (STARTTLS) or 465 (SSL)"},
+          {"smtp_user", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "Username"), "you@gmail.com"},
+          {"smtp_pass", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "Password"), "App password", true},
+          {"to_addr", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "To Address"),
+           "recipient@example.com"},
+          {"from_addr", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "From Address"),
+           "you@gmail.com (optional)"}}},
         {"whatsapp",
          "WhatsApp",
          "",
-         {{"account_sid", "Account SID", "Twilio Account SID"},
-          {"auth_token", "Auth Token", "Twilio Auth Token", true},
-          {"from_number", "From Number", "+14155238886"},
-          {"to_number", "To Number", "+1XXXXXXXXXX"}}},
+         {{"account_sid", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "Account SID"),
+           "Twilio Account SID"},
+          {"auth_token", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "Auth Token"), "Twilio Auth Token",
+           true},
+          {"from_number", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "From Number"), "+14155238886"},
+          {"to_number", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "To Number"), "+1XXXXXXXXXX"}}},
         {"pushover",
          "Pushover",
          "",
-         {{"api_token", "API Token", "Your Pushover app token", true},
-          {"user_key", "User Key", "Your Pushover user key", true}}},
+         {{"api_token", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "API Token"),
+           "Your Pushover app token", true},
+          {"user_key", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "User Key"),
+           "Your Pushover user key", true}}},
         {"ntfy",
          "ntfy",
          "",
-         {{"server_url", "Server URL", "https://ntfy.sh (leave empty for default)"},
-          {"topic", "Topic", "your-topic-name"},
-          {"token", "Auth Token", "Optional auth token", true}}},
+         {{"server_url", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "Server URL"),
+           "https://ntfy.sh (leave empty for default)"},
+          {"topic", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "Topic"), "your-topic-name"},
+          {"token", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "Auth Token"), "Optional auth token",
+           true}}},
         {"pushbullet",
          "Pushbullet",
          "",
-         {{"api_key", "API Key", "Your Pushbullet API key", true},
-          {"channel_tag", "Channel Tag", "Optional channel tag"}}},
+         {{"api_key", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "API Key"), "Your Pushbullet API key",
+           true},
+          {"channel_tag", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "Channel Tag"),
+           "Optional channel tag"}}},
         {"gotify",
          "Gotify",
          "",
-         {{"server_url", "Server URL", "https://your-gotify-server.com"},
-          {"app_token", "App Token", "Application token", true}}},
+         {{"server_url", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "Server URL"),
+           "https://your-gotify-server.com"},
+          {"app_token", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "App Token"), "Application token",
+           true}}},
         {"mattermost",
          "Mattermost",
          "",
-         {{"webhook_url", "Webhook URL", "https://your-mattermost.com/hooks/..."},
-          {"channel", "Channel", "#town-square (optional)"},
-          {"username", "Username", "Fincept (optional)"}}},
-        {"teams", "MS Teams", "", {{"webhook_url", "Webhook URL", "https://outlook.office.com/webhook/..."}}},
+         {{"webhook_url", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "Webhook URL"),
+           "https://your-mattermost.com/hooks/..."},
+          {"channel", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "Channel"),
+           "#town-square (optional)"},
+          {"username", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "Username"), "Fincept (optional)"}}},
+        {"teams",
+         "MS Teams",
+         "",
+         {{"webhook_url", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "Webhook URL"),
+           "https://outlook.office.com/webhook/..."}}},
         {"webhook",
          "Webhook",
          "",
-         {{"url", "URL", "https://your-endpoint.com/notify"}, {"method", "Method", "POST or PUT (default POST)"}}},
-        {"pagerduty", "PagerDuty", "", {{"routing_key", "Routing Key", "32-character integration key", true}}},
-        {"opsgenie", "Opsgenie", "", {{"api_key", "API Key", "Your Opsgenie API key", true}}},
+         {{"url", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "URL"),
+           "https://your-endpoint.com/notify"},
+          {"method", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "Method"),
+           "POST or PUT (default POST)"}}},
+        {"pagerduty",
+         "PagerDuty",
+         "",
+         {{"routing_key", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "Routing Key"),
+           "32-character integration key", true}}},
+        {"opsgenie",
+         "Opsgenie",
+         "",
+         {{"api_key", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "API Key"), "Your Opsgenie API key",
+           true}}},
         {"sms",
          "SMS (Twilio)",
          "",
-         {{"account_sid", "Account SID", "Twilio Account SID"},
-          {"auth_token", "Auth Token", "Twilio Auth Token", true},
-          {"from_number", "From Number", "+15005550006"},
-          {"to_number", "To Number", "+1XXXXXXXXXX"}}},
+         {{"account_sid", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "Account SID"),
+           "Twilio Account SID"},
+          {"auth_token", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "Auth Token"), "Twilio Auth Token",
+           true},
+          {"from_number", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "From Number"), "+15005550006"},
+          {"to_number", QT_TRANSLATE_NOOP("fincept::screens::NotificationsSection", "To Number"), "+1XXXXXXXXXX"}}},
     };
     return defs;
 }
@@ -232,6 +271,26 @@ QString notif_validate_field(const QString& field_key, const QString& value) {
     return {};
 }
 
+QString notif_inapp_desc() {
+    return NotificationsSection::tr("Show alerts as pop-ups, also while another program is in front, and count the "
+                                    "unread ones in the status bar.");
+}
+
+QString notif_price_desc() {
+    return NotificationsSection::tr("Notify when a price alert goes off, a watch in Algo Trading finds a match, a "
+                                    "watched screen changes, or a calendar reminder is due.");
+}
+
+QString notif_monitors_desc() {
+    return NotificationsSection::tr("Notify when a news monitor or a saved news alert of yours finds something, also "
+                                    "while no News tab is open.");
+}
+
+QString notif_news_desc() {
+    return NotificationsSection::tr("Breaking news, flashes and bursts of news you did not ask for. Found only while a "
+                                    "News tab is showing.");
+}
+
 } // namespace
 
 NotificationsSection::NotificationsSection(QWidget* parent) : QWidget(parent) {
@@ -240,7 +299,10 @@ NotificationsSection::NotificationsSection(QWidget* parent) : QWidget(parent) {
 
 void NotificationsSection::showEvent(QShowEvent* e) {
     QWidget::showEvent(e);
-    reload();
+    // Not when the window only comes back from being minimised (to copy a token from the
+    // browser, say): reading the stored settings again would drop what was typed so far.
+    if (!e->spontaneous())
+        reload();
 }
 
 void NotificationsSection::build_ui() {
@@ -291,16 +353,18 @@ void NotificationsSection::build_ui() {
         hl->setContentsMargins(10, 0, 10, 0);
         hl->setSpacing(8);
 
-        auto* arrow_lbl = new QLabel("▶");
-        arrow_lbl->setStyleSheet(QString("color: %1; background: transparent;").arg(ui::colors::TEXT_SECONDARY()));
-        hl->addWidget(arrow_lbl);
+        pw.arrow = new QLabel("▶");
+        pw.arrow->setStyleSheet(QString("color: %1; background: transparent;").arg(ui::colors::TEXT_SECONDARY()));
+        hl->addWidget(pw.arrow);
 
         auto* icon_lbl = new QLabel(def.icon.isEmpty() ? def.name.toUpper() : def.icon + "  " + def.name.toUpper());
         icon_lbl->setStyleSheet(
             QString("color: %1; font-weight: bold; background: transparent;").arg(ui::colors::TEXT_PRIMARY()));
         hl->addWidget(icon_lbl, 1);
 
-        pw.enabled = new QCheckBox;
+        pw.enabled = new QCheckBox(tr("On"));
+        pw.enabled->setAccessibleName(tr("%1: send notifications here").arg(def.name));
+        pw.enabled->setToolTip(tr("Send notifications to %1").arg(def.name));
         pw.enabled->setStyleSheet(check_ss());
         hl->addWidget(pw.enabled);
 
@@ -318,11 +382,11 @@ void NotificationsSection::build_ui() {
 
         for (const auto& fd : def.fields) {
             auto* field = new QLineEdit;
-            // Placeholders are concrete config examples (URLs, host names, phone
-            // numbers) — left untranslated. Field labels are UI text.
-            field->setPlaceholderText(fd.placeholder);
+            // Most placeholders are config examples (URLs, host names, phone
+            // numbers) without a translation; the ones in words have one.
+            field->setPlaceholderText(i18n::catalog_text(fd.placeholder));
             field->setStyleSheet(input_ss());
-            field->setAccessibleName(QString("%1 — %2").arg(def.name, fd.label));
+            field->setAccessibleName(QString("%1 — %2").arg(def.name, tr(fd.label.toUtf8().constData())));
             if (fd.is_password) {
                 field->setEchoMode(QLineEdit::Password);
                 // Bot tokens / SMTP passwords / Twilio auth tokens must not be
@@ -382,18 +446,16 @@ void NotificationsSection::build_ui() {
         pw.body_frame->hide(); // collapsed by default
 
         // Expand/collapse on header click — overlay invisible button (QWidget has no clicked signal)
-        auto* head_btn = new QPushButton(head);
-        head_btn->setGeometry(0, 0, 9999, 36);
-        head_btn->setFlat(true);
-        head_btn->setStyleSheet("QPushButton { background: transparent; border: none; }");
-        head_btn->raise();
+        pw.head_btn = new QPushButton(head);
+        pw.head_btn->setGeometry(0, 0, 9999, 36);
+        pw.head_btn->setFlat(true);
+        pw.head_btn->setStyleSheet("QPushButton { background: transparent; border: none; }");
+        pw.head_btn->setAccessibleName(tr("%1 settings").arg(def.name));
+        pw.head_btn->raise();
+        pw.enabled->raise(); // stays clickable: the button above covers the rest of the header
 
-        connect(head_btn, &QPushButton::clicked, this, [card, pw, arrow_lbl]() mutable {
-            const bool expanded = pw.body_frame->isVisible();
-            pw.body_frame->setVisible(!expanded);
-            arrow_lbl->setText(expanded ? "▶" : "▼");
-            Q_UNUSED(card);
-        });
+        connect(pw.head_btn, &QPushButton::clicked, this, [pw]() { set_card_expanded(pw, pw.body_frame->isHidden()); });
+        connect(pw.enabled, &QCheckBox::clicked, this, [this, pid]() { on_provider_switched(pid); });
 
         // Test Send wiring
         connect(pw.test_btn, &QPushButton::clicked, this, [this, pid, pw]() mutable {
@@ -425,20 +487,26 @@ void NotificationsSection::build_ui() {
             }
 
             QPointer<QLabel> status_ptr = pw.status_lbl;
-            NotificationService::instance().send_to(pid, req, [status_ptr, secrets](bool ok, const QString& err) {
-                if (!status_ptr)
-                    return;
-                if (ok) {
-                    status_ptr->setText(tr("✓ Sent successfully"));
-                    status_ptr->setStyleSheet(QString("color:%1;background:transparent;").arg(ui::colors::POSITIVE()));
-                } else {
-                    QString shown = err;
-                    for (const QString& secret : secrets)
-                        shown.replace(secret, QStringLiteral("••••"));
-                    status_ptr->setText("✗ " + shown.left(60));
-                    status_ptr->setStyleSheet(QString("color:%1;background:transparent;").arg(ui::colors::NEGATIVE()));
-                }
-            });
+            QPointer<QCheckBox> on_ptr = pw.enabled;
+            NotificationService::instance().send_to(
+                pid, req, [status_ptr, on_ptr, secrets](bool ok, const QString& err) {
+                    if (!status_ptr)
+                        return;
+                    if (!ok) {
+                        QString shown = i18n::message_text(err);
+                        for (const QString& secret : secrets)
+                            shown.replace(secret, QStringLiteral("••••"));
+                        notif_set_status(status_ptr, tr("✗ %1").arg(shown), ui::colors::DANGER());
+                    } else if (on_ptr && !on_ptr->isChecked()) {
+                        // The test goes out either way; real notifications skip a channel that is off.
+                        notif_set_status(status_ptr,
+                                         tr("The test was sent, but this channel is off: your alerts are not sent "
+                                            "here. Tick On to use it."),
+                                         ui::colors::WARNING());
+                    } else {
+                        notif_set_status(status_ptr, tr("✓ Sent successfully"), ui::colors::SUCCESS());
+                    }
+                });
         });
 
         provider_widgets_[def.id] = pw;
@@ -464,16 +532,24 @@ void NotificationsSection::build_ui() {
     trigger_orders_ = new QCheckBox;
     trigger_orders_->setStyleSheet(check_ss());
 
-    auto* row_inapp =
-        make_row(tr("In-App Alerts (toast + bell)"), trigger_inapp_, tr("Show slide-in toasts and update bell badge."));
+    auto* row_inapp = make_row(tr("In-App Alerts (pop-up and bell)"), trigger_inapp_, notif_inapp_desc());
     capture_row_labels(row_inapp, &row_inapp_lbl_, &row_inapp_desc_);
     vl->addWidget(row_inapp);
-    auto* row_price =
-        make_row(tr("Price Alerts"), trigger_price_, tr("Notify when price alert thresholds are crossed."));
+    auto* row_price = make_row(tr("Price Alerts"), trigger_price_, notif_price_desc());
     capture_row_labels(row_price, &row_price_lbl_, &row_price_desc_);
     vl->addWidget(row_price);
-    auto* row_news =
-        make_row(tr("News Alerts"), trigger_news_, tr("Enable news notifications (configure which types below)."));
+    auto* row_orders =
+        make_row(tr("Order Fill Alerts"), trigger_orders_, tr("Notify when orders are filled or rejected."));
+    capture_row_labels(row_orders, &row_orders_lbl_, &row_orders_desc_);
+    vl->addWidget(row_orders);
+
+    news_monitors_ = new QCheckBox;
+    news_monitors_->setStyleSheet(check_ss());
+    auto* row_monitors = make_row(tr("News Monitors and Saved Alerts"), news_monitors_, notif_monitors_desc());
+    capture_row_labels(row_monitors, &row_monitors_lbl_, &row_monitors_desc_);
+    vl->addWidget(row_monitors);
+
+    auto* row_news = make_row(tr("Headlines the Terminal Picks"), trigger_news_, notif_news_desc());
     capture_row_labels(row_news, &row_news_lbl_, &row_news_desc_);
     vl->addWidget(row_news);
 
@@ -489,8 +565,6 @@ void NotificationsSection::build_ui() {
 
     news_breaking_ = new QCheckBox;
     news_breaking_->setStyleSheet(check_ss());
-    news_monitors_ = new QCheckBox;
-    news_monitors_->setStyleSheet(check_ss());
     news_deviations_ = new QCheckBox;
     news_deviations_->setStyleSheet(check_ss());
     news_flash_ = new QCheckBox;
@@ -500,10 +574,6 @@ void NotificationsSection::build_ui() {
         make_row(tr("Breaking News"), news_breaking_, tr("Notify on FLASH/BREAKING/URGENT priority clusters."));
     capture_row_labels(row_breaking, &row_breaking_lbl_, &row_breaking_desc_);
     sub_vl->addWidget(row_breaking);
-    auto* row_monitors = make_row(tr("Monitor Keyword Matches"), news_monitors_,
-                                  tr("Notify when a news monitor watch list gets new matches."));
-    capture_row_labels(row_monitors, &row_monitors_lbl_, &row_monitors_desc_);
-    sub_vl->addWidget(row_monitors);
     auto* row_deviations = make_row(tr("Category Volume Spikes"), news_deviations_,
                                     tr("Notify when a category has abnormally high article volume (z-score ≥ 3)."));
     capture_row_labels(row_deviations, &row_deviations_lbl_, &row_deviations_desc_);
@@ -518,10 +588,25 @@ void NotificationsSection::build_ui() {
 
     connect(trigger_news_, &QCheckBox::toggled, this, [this](bool on) { news_subopts_frame_->setVisible(on); });
 
-    auto* row_orders =
-        make_row(tr("Order Fill Alerts"), trigger_orders_, tr("Notify when orders are filled or rejected."));
-    capture_row_labels(row_orders, &row_orders_lbl_, &row_orders_desc_);
-    vl->addWidget(row_orders);
+    const struct {
+        QCheckBox* box;
+        const char* key;
+    } switches[] = {
+        {trigger_inapp_, "notifications.inapp"},
+        {trigger_price_, "notifications.price_alerts"},
+        {trigger_orders_, "notifications.order_fills"},
+        {news_monitors_, "notifications.news_monitors"},
+        {trigger_news_, "notifications.news_alerts"},
+        {news_breaking_, "notifications.news_breaking"},
+        {news_deviations_, "notifications.news_deviations"},
+        {news_flash_, "notifications.news_flash"},
+    };
+    for (const auto& s : switches) {
+        connect(s.box, &QCheckBox::clicked, this, [this, box = s.box, key = QString::fromLatin1(s.key)]() {
+            save_switch(box, key, QStringLiteral("notifications"));
+        });
+    }
+    name_switches();
 
     vl->addSpacing(16);
 
@@ -532,24 +617,6 @@ void NotificationsSection::build_ui() {
     save_btn_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     save_btn_->setStyleSheet(btn_primary_ss());
     connect(save_btn_, &QPushButton::clicked, this, [this]() {
-        auto& repo = SettingsRepository::instance();
-        auto b = [](bool v) { return v ? "1" : "0"; };
-        if (property(kNotifTriggersReadFailedProp).toBool()) {
-            LOG_WARN("Settings", logf("Alert triggers not saved: the stored triggers could not be read, so the "
-                                      "checkboxes show defaults",
-                                      {{"section", "notifications.triggers"},
-                                       {"error", "read failed at load (logged then)"}}));
-        } else {
-            repo.set("notifications.inapp", b(trigger_inapp_->isChecked()), "notifications");
-            repo.set("notifications.price_alerts", b(trigger_price_->isChecked()), "notifications");
-            repo.set("notifications.news_alerts", b(trigger_news_->isChecked()), "notifications");
-            repo.set("notifications.order_fills", b(trigger_orders_->isChecked()), "notifications");
-            repo.set("notifications.news_breaking", b(news_breaking_->isChecked()), "notifications");
-            repo.set("notifications.news_monitors", b(news_monitors_->isChecked()), "notifications");
-            repo.set("notifications.news_deviations", b(news_deviations_->isChecked()), "notifications");
-            repo.set("notifications.news_flash", b(news_flash_->isChecked()), "notifications");
-        }
-
         QStringList errors;
         for (const auto& def : provider_defs()) {
             QString err;
@@ -586,18 +653,13 @@ void NotificationsSection::reload() {
         return;
 
     auto& repo = SettingsRepository::instance();
-    // A read error is not "unset". Every value loaded here is written straight
-    // back by the Save handler (and, for provider fields, by Test Send), so any
-    // failed read must disarm the corresponding save path instead of letting a
-    // default masquerade as the stored value.
-    bool triggers_read_failed = false;
+    // Showing a default for a switch that could not be read overwrites nothing: a switch is
+    // stored only when the user clicks it, and only that one.
     auto get_bool = [&](const QString& key, bool def) -> bool {
         auto r = repo.get(key);
         if (r.is_err()) {
-            LOG_ERROR("Settings", QString("settings read failed for '%1' — showing the default, saving of the alert "
-                                          "triggers is disabled: %2")
+            LOG_ERROR("Settings", QString("settings read failed for '%1' — showing the default: %2")
                                       .arg(key, QString::fromStdString(r.error())));
-            triggers_read_failed = true;
             return def;
         }
         return !r.value().isEmpty() ? (r.value() == "1") : def;
@@ -624,8 +686,6 @@ void NotificationsSection::reload() {
         news_flash_->setChecked(get_bool("notifications.news_flash", true));
     if (news_subopts_frame_)
         news_subopts_frame_->setVisible(news_on);
-
-    setProperty(kNotifTriggersReadFailedProp, triggers_read_failed);
 
     for (const auto& def : provider_defs())
         reload_provider(def.id);
@@ -758,17 +818,17 @@ void NotificationsSection::retranslateUi() {
 
     // Trigger rows.
     if (row_inapp_lbl_)
-        row_inapp_lbl_->setText(tr("In-App Alerts (toast + bell)"));
+        row_inapp_lbl_->setText(tr("In-App Alerts (pop-up and bell)"));
     if (row_inapp_desc_)
-        row_inapp_desc_->setText(tr("Show slide-in toasts and update bell badge."));
+        row_inapp_desc_->setText(notif_inapp_desc());
     if (row_price_lbl_)
         row_price_lbl_->setText(tr("Price Alerts"));
     if (row_price_desc_)
-        row_price_desc_->setText(tr("Notify when price alert thresholds are crossed."));
+        row_price_desc_->setText(notif_price_desc());
     if (row_news_lbl_)
-        row_news_lbl_->setText(tr("News Alerts"));
+        row_news_lbl_->setText(tr("Headlines the Terminal Picks"));
     if (row_news_desc_)
-        row_news_desc_->setText(tr("Enable news notifications (configure which types below)."));
+        row_news_desc_->setText(notif_news_desc());
     if (row_orders_lbl_)
         row_orders_lbl_->setText(tr("Order Fill Alerts"));
     if (row_orders_desc_)
@@ -780,9 +840,9 @@ void NotificationsSection::retranslateUi() {
     if (row_breaking_desc_)
         row_breaking_desc_->setText(tr("Notify on FLASH/BREAKING/URGENT priority clusters."));
     if (row_monitors_lbl_)
-        row_monitors_lbl_->setText(tr("Monitor Keyword Matches"));
+        row_monitors_lbl_->setText(tr("News Monitors and Saved Alerts"));
     if (row_monitors_desc_)
-        row_monitors_desc_->setText(tr("Notify when a news monitor watch list gets new matches."));
+        row_monitors_desc_->setText(notif_monitors_desc());
     if (row_deviations_lbl_)
         row_deviations_lbl_->setText(tr("Category Volume Spikes"));
     if (row_deviations_desc_)
@@ -793,12 +853,21 @@ void NotificationsSection::retranslateUi() {
         row_flash_desc_->setText(
             tr("Notify on individual articles that are both FLASH priority and high market impact."));
 
+    name_switches();
+
     // Per-provider: Test Send button + field row labels (provider names + icons
-    // are brand data, left as-is; placeholders are config examples, left as-is).
+    // are brand data, left as-is) and placeholders.
     for (const auto& def : provider_defs()) {
         if (!provider_widgets_.contains(def.id))
             continue;
         const auto& pw = provider_widgets_[def.id];
+        if (pw.enabled) {
+            pw.enabled->setText(tr("On"));
+            pw.enabled->setAccessibleName(tr("%1: send notifications here").arg(def.name));
+            pw.enabled->setToolTip(tr("Send notifications to %1").arg(def.name));
+        }
+        if (pw.head_btn)
+            pw.head_btn->setAccessibleName(tr("%1 settings").arg(def.name));
         if (pw.test_btn)
             pw.test_btn->setText(tr("Test Send"));
         if (pw.retry_btn)
@@ -806,7 +875,62 @@ void NotificationsSection::retranslateUi() {
         for (const auto& fd : def.fields) {
             if (auto* lbl = pw.field_labels.value(fd.key, nullptr))
                 lbl->setText(tr(fd.label.toUtf8().constData()));
+            if (auto* edit = pw.fields.value(fd.key, nullptr))
+                edit->setPlaceholderText(i18n::catalog_text(fd.placeholder));
         }
+    }
+}
+
+void NotificationsSection::name_switches() {
+    const std::pair<QCheckBox*, QLabel*> named[] = {
+        {trigger_inapp_, row_inapp_lbl_},        {trigger_price_, row_price_lbl_}, {trigger_orders_, row_orders_lbl_},
+        {news_monitors_, row_monitors_lbl_},     {trigger_news_, row_news_lbl_},   {news_breaking_, row_breaking_lbl_},
+        {news_deviations_, row_deviations_lbl_}, {news_flash_, row_flash_lbl_},
+    };
+    for (const auto& [box, label] : named) {
+        if (box && label)
+            box->setAccessibleName(label->text());
+    }
+}
+
+void NotificationsSection::set_card_expanded(const ProviderWidgets& pw, bool expanded) {
+    pw.body_frame->setVisible(expanded);
+    pw.arrow->setText(expanded ? QStringLiteral("▼") : QStringLiteral("▶"));
+}
+
+bool NotificationsSection::save_switch(QCheckBox* box, const QString& key, const QString& category) {
+    const auto saved = SettingsRepository::instance().set(key, box->isChecked() ? "1" : "0", category);
+    if (saved.is_ok())
+        return true;
+    LOG_ERROR("Settings", logf("Notification switch could not be saved",
+                               {{"key", key}, {"error", QString::fromStdString(saved.error())}}));
+    box->setChecked(!box->isChecked());
+    QMessageBox::warning(this, tr("Notification Settings"),
+                         tr("The change could not be saved, so the switch is back where it was:\n\n%1")
+                             .arg(QString::fromStdString(saved.error())));
+    return false;
+}
+
+void NotificationsSection::on_provider_switched(const QString& provider_id) {
+    const ProviderWidgets pw = provider_widgets_.value(provider_id);
+    const QString category = QStringLiteral("notif_") + provider_id;
+    if (!save_switch(pw.enabled, category + QStringLiteral(".enabled"), category))
+        return;
+    auto* provider = notifications::NotificationService::instance().provider(provider_id);
+    if (!provider)
+        return;
+    provider->load_config();
+    LOG_INFO("Settings",
+             logf("Notification channel switched", {{"provider", provider_id}, {"on", provider->is_enabled()}}));
+    if (pw.body_frame->property(kNotifProviderReadFailedProp).toBool())
+        return; // the status line says what is wrong with it
+    if (provider->is_enabled() && !provider->is_configured()) {
+        notif_set_status(pw.status_lbl,
+                         tr("On, but nothing can be sent yet: fill in the fields above and press Test Send."),
+                         ui::colors::WARNING());
+        set_card_expanded(pw, true);
+    } else {
+        notif_set_status(pw.status_lbl, QString(), ui::colors::TEXT_SECONDARY());
     }
 }
 

@@ -17,7 +17,7 @@ QString normalize_market_state(const QString& raw);
 /// One quote row of a yfinance_data.py reply (batch_all "quotes", batch_quotes,
 /// quote). Keys an older script omits leave their field absent; the original
 /// eight fields read a missing / null value as 0, as they always did. `name`
-/// falls back to the symbol.
+/// falls back to the symbol. "served_from": "stale" sets QuoteData::stale.
 QuoteData quote_from_reply_row(const QJsonObject& row);
 
 /// The quote cache's JSON shape (CacheManager "market:<SYM>") and back. Absent

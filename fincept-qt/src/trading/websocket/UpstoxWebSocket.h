@@ -21,10 +21,9 @@
 //        (mode=ltpc) or a fullFeed.marketFF (mode=full) with OHLC, volume,
 //        avg/atp, OI and a 5-level bid/ask depth ladder.
 //
-// Subscriptions are keyed by Upstox instrument key strings ("SEGMENT|TOKEN").
-// The token-based subscribe(QVector<qint64>) override resolves each token to an
-// instrument key via InstrumentService (matching UpstoxBroker's mapping); the
-// native subscribe(QStringList) takes instrument keys directly.
+// A listing's feed key is its Upstox instrument key ("NSE_EQ|INE002A01018"), kept in
+// Instrument::broker_token. instrument_token is only a hash of that key: a key rebuilt
+// from it is not an instrument, and a feed asked for that way never sends a tick.
 //
 // Protobuf parsing is hand-rolled (no protobuf library is linked into the
 // project) — see the anonymous-namespace ProtoReader in the .cpp. Field numbers
@@ -32,11 +31,9 @@
 
 #include "trading/websocket/BrokerWebSocketBase.h"
 
-#include <QHash>
-#include <QSet>
 #include <QString>
 #include <QStringList>
-#include <QVector>
+#include <QTimer>
 
 namespace fincept {
 
@@ -55,22 +52,9 @@ class UpstoxWebSocket : public BrokerWebSocketBase {
     void close() override;
     bool is_connected() const override;
 
-    /// Native subscribe — instrument keys are "SEGMENT|TOKEN" strings
-    /// (e.g. "NSE_EQ|INE002A01018"). `full` mode also yields OHLC + depth;
-    /// `ltpc` mode yields only last-traded-price + close. Deduplicates.
-    void subscribe(const QStringList& instrument_keys, const QString& mode = QStringLiteral("full"));
-
-    /// Token-based subscribe (BrokerWebSocketBase contract). Tokens are mapped
-    /// to instrument keys via InstrumentService; subscribes in "full" mode.
-    void subscribe(const QVector<qint64>& tokens) override;
-
-    /// Unsubscribe everything currently subscribed.
-    void unsubscribe() override;
-
-    /// Remove a specific set of instrument keys.
-    void unsubscribe(const QStringList& instrument_keys);
-
   protected:
+    QString feed_key(const fincept::trading::Instrument& inst) const override { return inst.broker_token; }
+    void send_feed_request(const QStringList& feed_keys, bool subscribe) override;
     void on_data_stall() override;
 
   private slots:
@@ -80,30 +64,26 @@ class UpstoxWebSocket : public BrokerWebSocketBase {
     void on_disconnected();
 
   private:
-    // Resolve the dynamic WS URL via the REST authorize endpoint (blocking —
-    // call on a worker thread). Returns empty on failure.
-    QString fetch_ws_url() const;
-
-    // Wire senders. method is "sub" / "unsub". The JSON payload is sent as a
-    // binary frame (Upstox requirement).
-    void send_subscription(const QStringList& instrument_keys, const QString& method, const QString& mode);
-    void resubscribe_all();
+    // Answer of the REST authorize endpoint: the wss:// address, or why there is none.
+    struct FeedAddress {
+        QString url;
+        QString error;
+    };
+    // Blocking — worker thread only.
+    static FeedAddress fetch_feed_address(const QString& access_token);
+    // The address opens once, so a dropped feed needs a new one.
+    void schedule_reopen();
 
     // Protobuf FeedResponse → tick/depth signals.
     void parse_feed_response(const QByteArray& data);
-    // Map an Upstox instrument key ("SEGMENT|TOKEN") to a display symbol +
-    // canonical exchange via InstrumentService (falls back to the key itself).
-    void enrich_symbol(const QString& instrument_key, QString& symbol, QString& exchange) const;
 
     QString access_token_;
-    QString ws_url_;
 
     WebSocketClient* ws_ = nullptr;
-    bool connecting_ = false;
-
-    // instrument_key → requested mode ("ltpc" | "full"). Drives replay on
-    // reconnect and groups bulk subscribe messages by mode.
-    QHash<QString, QString> subscriptions_;
+    bool wanted_ = false;     // open() was called, close() was not
+    bool connecting_ = false; // an authorize request is under way
+    QTimer reopen_timer_;
+    int reopen_attempts_ = 0; // since the feed last sent something
 
     static constexpr const char* kAuthEndpoint = "https://api.upstox.com/v3/feed/market-data-feed/authorize";
     static constexpr int kSubscribeBatch = 100; // instrument keys per sub frame

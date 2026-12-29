@@ -4,6 +4,7 @@
 #include "storage/repositories/SettingsRepository.h"
 #include "storage/secure/SecureStorage.h"
 
+#include <QCoreApplication>
 #include <QSet>
 
 namespace fincept::notifications {
@@ -34,6 +35,17 @@ class BaseProvider : public INotificationProvider {
     bool enabled_{false};
 
     QString category() const { return QString("notif_%1").arg(provider_id()); }
+
+    /// The answer of a send() that lacks its credentials. A stored one that could not be
+    /// read just now is worth another attempt; one that was never entered is not.
+    DeliveryOutcome not_configured() const {
+        DeliveryOutcome o;
+        o.temporary = has_unreadable_secret();
+        o.reason = o.temporary
+                       ? QCoreApplication::translate("NotificationDelivery", "The stored credential could not be read")
+                       : QCoreApplication::translate("NotificationDelivery", "Not configured");
+        return o;
+    }
 
     static bool get_bool(SettingsRepository& r, const QString& key, bool def) {
         auto res = r.get(key);

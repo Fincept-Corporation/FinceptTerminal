@@ -13,6 +13,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QTimeZone>
 
 namespace fincept::trading {
 namespace {
@@ -25,11 +26,12 @@ QByteArray download_upstox(const BrokerCredentials&) {
     return decompress::gunzip(gz);
 }
 
-// Upstox segment → canonical exchange. Empty result = drop the row (e.g. NSE_COM).
+// Upstox segment → canonical exchange. Empty for one this build does not know.
 QString seg_to_exchange(const QString& seg) {
     static const QHash<QString, QString> m = {
-        {"NSE_EQ", "NSE"}, {"NSE_FO", "NFO"}, {"NCD_FO", "CDS"}, {"NSE_INDEX", "NSE_INDEX"}, {"BSE_INDEX", "BSE_INDEX"},
-        {"BSE_EQ", "BSE"}, {"BSE_FO", "BFO"}, {"BCD_FO", "BCD"}, {"MCX_FO", "MCX"},
+        {"NSE_EQ", "NSE"},          {"NSE_FO", "NFO"}, {"NCD_FO", "CDS"},          {"NSE_COM", "NCO"},
+        {"NSE_INDEX", "NSE_INDEX"}, {"BSE_EQ", "BSE"}, {"BSE_INDEX", "BSE_INDEX"}, {"BSE_FO", "BFO"},
+        {"BCD_FO", "BCD"},          {"MCX_FO", "MCX"},
     };
     return m.value(seg.trimmed().toUpper(), QString());
 }
@@ -49,60 +51,43 @@ QVector<Instrument> parse_upstox(const QByteArray& json) {
     const QJsonArray arr = doc.array();
     out.reserve(arr.size());
     for (const QJsonValue& v : arr) {
-        if (!v.isObject())
-            continue;
         const QJsonObject o = v.toObject();
-
-        const QString seg = o.value("segment").toString();
-        const QString exch = seg_to_exchange(seg);
-        if (exch.isEmpty())
-            continue; // unsupported segment (commodities spot etc.)
-
-        const QString key = o.value("instrument_key").toString();
-        if (key.isEmpty())
-            continue;
-
-        const QString it_raw = o.value("instrument_type").toString().toUpper();
-        InstrumentType t;
-        if (seg.endsWith("_INDEX", Qt::CaseInsensitive) || it_raw == "INDEX")
-            t = InstrumentType::INDEX;
-        else if (it_raw == "FUT")
-            t = InstrumentType::FUT;
-        else if (it_raw == "CE")
-            t = InstrumentType::CE;
-        else if (it_raw == "PE")
-            t = InstrumentType::PE;
-        else
-            t = InstrumentType::EQ;
+        const auto text = [&o](const char* key) { return o.value(QLatin1String(key)).toString().trimmed(); };
 
         Instrument inst;
         inst.broker_id = "upstox";
-        inst.broker_token = key;
-        inst.instrument_token = norm::stable_token(key);
-        inst.exchange_token = static_cast<qint64>(o.value("exchange_token").toString().toLongLong());
-        inst.brsymbol = o.value("trading_symbol").toString().trimmed();
-        inst.name = o.value("name").toString().trimmed().toUpper();
-        inst.brexchange = seg.trimmed().toUpper();
-        inst.instrument_type = t;
-        inst.exchange = norm::normalise_exchange(exch, t);
-        inst.strike = o.value("strike_price").toDouble();
+        inst.brexchange = text("segment").toUpper();
+        inst.broker_token = text("instrument_key");
+        const QString exch = seg_to_exchange(inst.brexchange);
+        const QString type = text("instrument_type").toUpper();
+        if (exch.isEmpty() || inst.broker_token.isEmpty() || type == "COM") // COM: spot rates
+            continue;
+        inst.instrument_token = norm::stable_token(inst.broker_token);
+        inst.exchange_token = text("exchange_token").toLongLong();
+        inst.brsymbol = text("trading_symbol");
+        inst.name = text("name").toUpper();
         inst.lot_size = qMax(1, o.value("lot_size").toInt());
-        const double tick = o.value("tick_size").toDouble();
+        inst.freeze_quantity = static_cast<int>(o.value("freeze_quantity").toDouble());
+        const double tick = o.value("tick_size").toDouble() / 100.0; // paise
         inst.tick_size = tick > 0.0 ? tick : 0.05;
 
-        QString exp_nd;
-        const qint64 exp_ms = static_cast<qint64>(o.value("expiry").toDouble());
-        if (exp_ms > 0) {
-            const QDate d = QDateTime::fromMSecsSinceEpoch(exp_ms, QTimeZone::UTC).date();
-            exp_nd = norm::expiry_to_nodash(d.toString("yyyy-MM-dd"));
-            inst.expiry = norm::nodash_to_display(exp_nd);
+        if (type == "INDEX") {
+            inst.instrument_type = InstrumentType::INDEX;
+            norm::complete(inst, exch, {}, inst.name);
+        } else if (inst.brexchange.endsWith("_EQ")) {
+            norm::complete_cash(inst, exch, inst.brsymbol, type); // the type is the series or BSE group
+        } else {
+            inst.instrument_type = norm::contract_type(type);
+            if (inst.instrument_type != InstrumentType::FUT)
+                inst.strike = o.value("strike_price").toDouble();
+            // `name` is the company ("360 ONE WAM LIMITED"), or "GOLD" for a GOLDM contract.
+            inst.name = text("underlying_symbol").toUpper();
+            // The end of the expiry day in India, still the same day in UTC.
+            const auto expiry_ms = static_cast<qint64>(o.value("expiry").toDouble());
+            norm::complete(inst, exch, QDateTime::fromMSecsSinceEpoch(expiry_ms, QTimeZone::UTC).date());
         }
-
-        const QString fallback = (t == InstrumentType::EQ) ? inst.brsymbol : inst.name;
-        inst.symbol = norm::synthesize_symbol(inst.name, t, exp_nd, inst.strike, fallback);
-        if (inst.symbol.isEmpty())
-            continue;
-        out.append(inst);
+        if (!inst.symbol.isEmpty())
+            out.append(inst);
     }
 
     LOG_DEBUG("UpstoxSource", QString("Parsed %1 Upstox instruments").arg(out.size()));

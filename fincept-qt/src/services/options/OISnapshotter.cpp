@@ -1,9 +1,12 @@
 #include "services/options/OISnapshotter.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/MarketSessions.h"
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
 #include "datahub/TopicPolicy.h"
+#include "services/options/OptionChainService.h"
+#include "services/options/OptionExpiry.h"
 #include "storage/repositories/OISnapshotsRepository.h"
 
 #include <QDateTime>
@@ -11,6 +14,7 @@
 #include <QVector>
 
 #include <algorithm>
+#include <utility>
 
 namespace fincept::services::options {
 
@@ -19,6 +23,7 @@ namespace {
 constexpr int kFlushIntervalMs = 60'000;             // 60s — minute-aligned writes
 constexpr int kHousekeepingIntervalMs = 60 * 60'000; // hourly
 constexpr int kRetentionDays = 7;
+constexpr qint64 kUnchangedStoreSecs = 5LL * 60; // a contract that does not move is stored this often
 constexpr int kHistoryRequestsPerSec = 10; // SQLite reads — generous
 
 const QString kHistoryPrefix = QStringLiteral("oi:history:");
@@ -26,6 +31,12 @@ const QString kHistoryPrefix = QStringLiteral("oi:history:");
 qint64 floor_to_minute_secs(qint64 ms) {
     qint64 secs = ms / 1000;
     return (secs / 60) * 60;
+}
+
+/// From 15:25 IST on the figures are the session's closing ones, which the next session's
+/// open-interest change is measured from (previous_close_span): always stored.
+bool oisnap_is_closing_minute(qint64 ts_minute) {
+    return (ts_minute + 5LL * 3600 + 30LL * 60) % 86400 >= (15LL * 60 + 25) * 60;
 }
 
 } // namespace
@@ -95,10 +106,8 @@ void OISnapshotter::refresh(const QStringList& topics) {
             hub.publish_error(topic, "malformed topic");
             continue;
         }
-        const int days = days_for_window(window);
         const qint64 now_secs = QDateTime::currentSecsSinceEpoch();
-        const qint64 since = now_secs - qint64(days) * 86400;
-        auto r = OISnapshotsRepository::instance().get_window(token, since, now_secs);
+        auto r = OISnapshotsRepository::instance().get_window(token, window_start(broker, window, now_secs), now_secs);
         if (r.is_err()) {
             LOG_WARN("OISnapshotter",
                      QString("get_window failed for %1: %2").arg(topic).arg(QString::fromStdString(r.error())));
@@ -146,28 +155,30 @@ void OISnapshotter::flush_to_disk() {
     if (last_tick_.isEmpty())
         return;
 
-    // Group dirty entries by token so each token's row goes through one
-    // upsert. The repository takes a per-token batch; in our case it's a
-    // 1-element batch each, but the API generalises naturally to back-fill.
-    int flushed = 0;
-    auto& repo = OISnapshotsRepository::instance();
-    for (auto it = last_tick_.begin(); it != last_tick_.end(); ++it) {
-        LastTick& lt = it.value();
-        if (!lt.dirty)
-            continue;
-        QVector<OISample> batch;
-        batch.append(lt.sample);
-        auto r = repo.upsert_batch(it.key(), batch);
-        if (r.is_err()) {
-            LOG_WARN("OISnapshotter",
-                     QString("upsert failed for token %1: %2").arg(it.key()).arg(QString::fromStdString(r.error())));
-            continue;
-        }
-        lt.dirty = false;
-        ++flushed;
+    QVector<QPair<qint64, OISample>> batch;
+    for (auto it = last_tick_.cbegin(); it != last_tick_.cend(); ++it) {
+        const OISample& s = it->sample;
+        const OISample& old = it->stored;
+        const bool unchanged = s.oi == old.oi && s.ltp == old.ltp && s.vol == old.vol;
+        if (it->dirty &&
+            (!unchanged || s.ts_minute - old.ts_minute >= kUnchangedStoreSecs || oisnap_is_closing_minute(s.ts_minute)))
+            batch.append({it.key(), s});
     }
-    if (flushed > 0)
-        LOG_DEBUG("OISnapshotter", QString("Flushed %1 token snapshots to oi_snapshots").arg(flushed));
+    if (batch.isEmpty())
+        return;
+    // One transaction for the whole minute: this runs on the UI thread.
+    if (auto r = OISnapshotsRepository::instance().upsert_batch(batch); r.is_err()) {
+        LOG_WARN("OISnapshotter", QString("Snapshots of %1 contracts not written, trying again in a minute: %2")
+                                      .arg(batch.size())
+                                      .arg(QString::fromStdString(r.error())));
+        return;
+    }
+    for (const auto& [token, sample] : std::as_const(batch)) {
+        LastTick& lt = last_tick_[token];
+        lt.stored = sample;
+        lt.dirty = false;
+    }
+    LOG_DEBUG("OISnapshotter", QString("Flushed %1 token snapshots to oi_snapshots").arg(batch.size()));
 }
 
 void OISnapshotter::run_housekeeping() {
@@ -197,14 +208,18 @@ bool OISnapshotter::parse_history_topic(const QString& topic, QString& broker, q
     return ok && !broker.isEmpty() && !window.isEmpty();
 }
 
-int OISnapshotter::days_for_window(const QString& window) {
-    if (window == QLatin1String("1d"))
-        return 1;
+qint64 OISnapshotter::window_start(const QString& broker, const QString& window, qint64 now_secs) {
     if (window == QLatin1String("5d"))
-        return 5;
+        return now_secs - 5LL * 86400;
     if (window == QLatin1String("7d"))
-        return 7;
-    return 1;
+        return now_secs - 7LL * 86400;
+    const ExpiryVenue venue = OptionChainService::expiry_venue(broker);
+    const auto* calendar =
+        core::market::venue_by_code(venue == ExpiryVenue::US ? QStringLiteral("NYSE") : QStringLiteral("NSE"));
+    const QDateTime open =
+        option_session_start(QDateTime::fromSecsSinceEpoch(now_secs, QTimeZone::UTC), venue,
+                             [calendar](QDate d) { return calendar && core::market::is_trading_day(*calendar, d); });
+    return open.isValid() ? open.toSecsSinceEpoch() : now_secs - 86400;
 }
 
 } // namespace fincept::services::options

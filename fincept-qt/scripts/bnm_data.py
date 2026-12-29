@@ -12,14 +12,17 @@ Accept header required: application/vnd.BNM.API.v1+json
 
 Endpoints:
   GET /exchange-rate                    — All currency rates (current session)
-    ?session=0900|1200|1130             — Rate session (0900=morning, 1200=noon, 1130=closing)
+    ?session=0900|1130|1200|1700        — Rate session: interbank market rates at 09:00, 12:00 and
+                                          17:00; 1130 is the banks' best counter rates, seven
+                                          currencies without a middle rate
   GET /exchange-rate/{currency}         — Single currency rate
-    ?session=0900|1200|1130
-  GET /interest-rate                    — Base rate, BLR, OPR, KLIBOR
+    ?session=0900|1130|1200|1700
+  GET /interest-rate                    — Average interbank interest rates by tenor
   GET /base-rate                        — Base rate and BLR
   GET /kijang-emas                      — Gold coin (Kijang Emas) prices
   GET /interbank-swap                   — Interbank FX swap
   GET /opr                             — OPR (overnight policy rate) latest
+  GET /opr/year/{year}                  — OPR decisions of a year
 
 Exchange rates expressed as MYR per foreign currency unit.
 Some currencies use unit=100 (AED, HKD, IDR, INR, JPY, KHR, KRW, MMK,
@@ -38,6 +41,8 @@ import ssl
 import requests
 import requests.adapters
 import traceback
+
+import fincept_connector as fc
 from typing import Dict, Any, List, Optional
 from datetime import datetime, date, timedelta, timezone
 
@@ -46,8 +51,12 @@ BASE_URL        = "https://api.bnm.gov.my/public"
 ACCEPT_HEADER   = "application/vnd.BNM.API.v1+json"
 DEFAULT_TIMEOUT = 30
 
-# Sessions: morning fixing, noon, 1130 closing
-SESSIONS = ["0900", "1200", "1130"]
+SESSION_NAMES = {
+    "0900": "interbank rates at 09:00", "1130": "banks' best counter rates at 11:30",
+    "1200": "interbank rates at 12:00", "1700": "interbank rates at 17:00",
+}
+SESSIONS        = list(SESSION_NAMES)
+DEFAULT_SESSION = "1700"  # all currencies with their middle rate; until then, the previous day's
 
 MAJOR_CURRENCIES = ["USD", "EUR", "GBP", "JPY", "CHF", "AUD", "CAD",
                     "SGD", "CNY", "HKD", "INR", "NZD"]
@@ -119,7 +128,7 @@ class BNMWrapper:
 
     Exchange rates are MYR (Malaysian Ringgit) per 1 unit of foreign currency.
     Currencies with unit=100 are normalised by the wrapper.
-    Three rate sessions per day: 0900 (morning fix), 1200 (noon), 1130 (closing).
+    Four rate sessions per day, see SESSION_NAMES.
     """
 
     def __init__(self):
@@ -166,7 +175,25 @@ class BNMWrapper:
     # Public methods
     # ------------------------------------------------------------------
 
-    def get_exchange_rates(self, session: str = "1130") -> Dict[str, Any]:
+    @staticmethod
+    def _note(session: str, currency: str = "") -> str:
+        note = f"MYR per 1 {currency or 'unit of foreign currency'}"
+        if session in SESSION_NAMES:
+            note += f", {SESSION_NAMES[session]}"
+        if session == "1130":
+            note += " (no middle rate is published: average of buying and selling)"
+        return note
+
+    @staticmethod
+    def _middle(rate: Dict[str, Any]) -> Optional[float]:
+        """The published middle rate, else the average of the buying and selling rates."""
+        if rate["middle"] is not None:
+            return rate["middle"]
+        if rate["buying"] is None or rate["selling"] is None:
+            return None
+        return round((rate["buying"] + rate["selling"]) / 2, 6)
+
+    def get_exchange_rates(self, session: str = DEFAULT_SESSION) -> Dict[str, Any]:
         """All currency rates vs MYR for the specified daily session."""
         session = session.strip()
         try:
@@ -177,7 +204,7 @@ class BNMWrapper:
             # Build simple flat dict: {USD: middle_rate, ...}
             flat: Dict[str, Optional[float]] = {}
             for p in parsed:
-                flat[p["currency"]] = p["middle"] or p["buying"]
+                flat[p["currency"]] = self._middle(p)
             return {
                 "success":    True,
                 "session":    session,
@@ -186,19 +213,20 @@ class BNMWrapper:
                 "rates":      flat,
                 "full_data":  parsed,
                 "count":      len(parsed),
-                "note":       "MYR per 1 unit of foreign currency (normalised from unit=100 where applicable)",
+                "note":       self._note(session),
+                "series_names": {"rate": "MYR per 1 unit"},
                 "source":     "Bank Negara Malaysia",
                 "url":        f"{BASE_URL}/exchange-rate",
                 "meta":       meta,
                 "timestamp":  int(datetime.now(timezone.utc).timestamp()),
             }
-        except requests.exceptions.HTTPError as e:
+        except requests.exceptions.RequestException as e:
             sc = e.response.status_code if e.response is not None else None
-            return BNMError("exchange-rate", str(e), sc).to_dict()
+            return BNMError("exchange-rate", fc.request_error("Bank Negara Malaysia", e), sc).to_dict()
         except Exception as e:
             return BNMError("exchange-rate", str(e)).to_dict()
 
-    def get_currency(self, currency: str, session: str = "1130") -> Dict[str, Any]:
+    def get_currency(self, currency: str, session: str = DEFAULT_SESSION) -> Dict[str, Any]:
         """Current rate for a single currency vs MYR."""
         currency = currency.upper()
         try:
@@ -210,19 +238,19 @@ class BNMWrapper:
                 "success":   True,
                 "session":   session,
                 "data":      parsed,
-                "note":      f"MYR per 1 {currency}",
+                "note":      self._note(session, currency),
                 "source":    "Bank Negara Malaysia",
                 "meta":      meta,
                 "timestamp": int(datetime.now(timezone.utc).timestamp()),
             }
-        except requests.exceptions.HTTPError as e:
+        except requests.exceptions.RequestException as e:
             sc = e.response.status_code if e.response is not None else None
-            return BNMError(f"exchange-rate/{currency}", str(e), sc).to_dict()
+            return BNMError(f"exchange-rate/{currency}", fc.request_error("Bank Negara Malaysia", e), sc).to_dict()
         except Exception as e:
             return BNMError(f"exchange-rate/{currency}", str(e)).to_dict()
 
     def get_all_sessions(self, currency: str = "USD") -> Dict[str, Any]:
-        """Fetch a currency rate across all three daily sessions."""
+        """Fetch a currency rate across all daily sessions."""
         currency = currency.upper()
         results: Dict[str, Any] = {}
         rows: List[Dict[str, Any]] = []  # one row per session that answered, like every other command's "data"
@@ -230,7 +258,7 @@ class BNMWrapper:
             r = self.get_currency(currency, sess)
             if r.get("success"):
                 results[sess] = r.get("data", {})
-                rows.append({"session": sess, **results[sess]})
+                rows.append({"session": sess, "description": SESSION_NAMES[sess], **results[sess]})
             else:
                 results[sess] = {"error": r.get("error", "failed")}
         if not rows:
@@ -241,13 +269,13 @@ class BNMWrapper:
             "currency":  currency,
             "data":      rows,
             "sessions":  results,
-            "note":      "MYR per 1 unit; sessions: 0900=morning fix, 1200=noon, 1130=closing",
+            "note":      f"MYR per 1 {currency}; the 11:30 counter rates have no middle rate",
             "source":    "Bank Negara Malaysia",
             "timestamp": int(datetime.now(timezone.utc).timestamp()),
         }
 
     def get_interest_rates(self) -> Dict[str, Any]:
-        """Base rate, BLR, OPR, and KLIBOR rates."""
+        """Average interbank interest rates by tenor, overnight to one year."""
         try:
             data = self._get("interest-rate")
             return {
@@ -257,9 +285,9 @@ class BNMWrapper:
                 "url":       f"{BASE_URL}/interest-rate",
                 "timestamp": int(datetime.now(timezone.utc).timestamp()),
             }
-        except requests.exceptions.HTTPError as e:
+        except requests.exceptions.RequestException as e:
             sc = e.response.status_code if e.response is not None else None
-            return BNMError("interest-rate", str(e), sc).to_dict()
+            return BNMError("interest-rate", fc.request_error("Bank Negara Malaysia", e), sc).to_dict()
         except Exception as e:
             return BNMError("interest-rate", str(e)).to_dict()
 
@@ -274,14 +302,49 @@ class BNMWrapper:
                 "url":       f"{BASE_URL}/base-rate",
                 "timestamp": int(datetime.now(timezone.utc).timestamp()),
             }
-        except requests.exceptions.HTTPError as e:
+        except requests.exceptions.RequestException as e:
             sc = e.response.status_code if e.response is not None else None
-            return BNMError("base-rate", str(e), sc).to_dict()
+            if sc == 404:
+                return {**BNMError("base-rate", "Bank Negara Malaysia's public API has no base-rate records. "
+                                                "The 'opr' command has the policy rate.", sc).to_dict(),
+                        "code": "no_data"}
+            return BNMError("base-rate", fc.request_error("Bank Negara Malaysia", e), sc).to_dict()
         except Exception as e:
             return BNMError("base-rate", str(e)).to_dict()
 
+    def get_opr_history(self, years: int = 10) -> Dict[str, Any]:
+        """Overnight Policy Rate (OPR) decisions of the last calendar years, oldest first."""
+        rows: List[Dict[str, Any]] = []
+        this_year = date.today().year
+        try:
+            for year in range(this_year - max(1, years) + 1, this_year + 1):
+                try:
+                    found = self._get(f"opr/year/{year}").get("data") or []
+                except requests.exceptions.HTTPError as e:
+                    if e.response is None or e.response.status_code != 404:
+                        raise
+                    continue  # no decision that year (yet)
+                rows.extend(found if isinstance(found, list) else [found])
+        except requests.exceptions.RequestException as e:
+            sc = e.response.status_code if e.response is not None else None
+            return BNMError("opr", fc.request_error("Bank Negara Malaysia", e), sc).to_dict()
+        rows.sort(key=lambda r: str(r.get("date", "")))
+        return {
+            "success":      True,
+            "data":         rows,
+            "count":        len(rows),
+            "unit":         "%",
+            "frequency":    "per decision",
+            "series_names": {"new_opr_level": "Overnight policy rate",
+                             "change_in_opr": "Change in percentage points"},
+            "note":         "One row per decision; the rate stays until the next one",
+            "source":       "Bank Negara Malaysia",
+            "url":          f"{BASE_URL}/opr",
+            "timestamp":    int(datetime.now(timezone.utc).timestamp()),
+        }
+
     def get_opr(self) -> Dict[str, Any]:
-        """Overnight Policy Rate (OPR) — Malaysia's key policy rate."""
+        """The latest Overnight Policy Rate (OPR) decision."""
         try:
             data = self._get("opr")
             return {
@@ -292,9 +355,9 @@ class BNMWrapper:
                 "url":       f"{BASE_URL}/opr",
                 "timestamp": int(datetime.now(timezone.utc).timestamp()),
             }
-        except requests.exceptions.HTTPError as e:
+        except requests.exceptions.RequestException as e:
             sc = e.response.status_code if e.response is not None else None
-            return BNMError("opr", str(e), sc).to_dict()
+            return BNMError("opr", fc.request_error("Bank Negara Malaysia", e), sc).to_dict()
         except Exception as e:
             return BNMError("opr", str(e)).to_dict()
 
@@ -310,13 +373,13 @@ class BNMWrapper:
                 "url":       f"{BASE_URL}/kijang-emas",
                 "timestamp": int(datetime.now(timezone.utc).timestamp()),
             }
-        except requests.exceptions.HTTPError as e:
+        except requests.exceptions.RequestException as e:
             sc = e.response.status_code if e.response is not None else None
-            return BNMError("kijang-emas", str(e), sc).to_dict()
+            return BNMError("kijang-emas", fc.request_error("Bank Negara Malaysia", e), sc).to_dict()
         except Exception as e:
             return BNMError("kijang-emas", str(e)).to_dict()
 
-    def get_major_currencies(self, session: str = "1130") -> Dict[str, Any]:
+    def get_major_currencies(self, session: str = DEFAULT_SESSION) -> Dict[str, Any]:
         """Major currencies vs MYR."""
         result = self.get_exchange_rates(session)
         if not result.get("success"):
@@ -330,12 +393,13 @@ class BNMWrapper:
             "currencies": MAJOR_CURRENCIES,
             "data":       _per_currency(major, result.get("date", "")),
             "rates":      major,
-            "note":       "MYR per 1 unit of foreign currency",
+            "note":       self._note(session),
+            "series_names": {"rate": "MYR per 1 unit"},
             "source":     "Bank Negara Malaysia",
             "timestamp":  int(datetime.now(timezone.utc).timestamp()),
         }
 
-    def get_asean_currencies(self, session: str = "1130") -> Dict[str, Any]:
+    def get_asean_currencies(self, session: str = DEFAULT_SESSION) -> Dict[str, Any]:
         """ASEAN & Asia-Pacific currencies vs MYR."""
         result = self.get_exchange_rates(session)
         if not result.get("success"):
@@ -349,7 +413,8 @@ class BNMWrapper:
             "currencies": ASEAN_CURRENCIES,
             "data":       _per_currency(asean, result.get("date", "")),
             "rates":      asean,
-            "note":       "MYR per 1 unit of foreign currency",
+            "note":       self._note(session),
+            "series_names": {"rate": "MYR per 1 unit"},
             "source":     "Bank Negara Malaysia",
             "timestamp":  int(datetime.now(timezone.utc).timestamp()),
         }
@@ -359,8 +424,13 @@ class BNMWrapper:
         fx   = self.get_major_currencies()
         opr  = self.get_opr()
         gold = self.get_kijang_emas()
+        errors = [f"{name}: {part.get('error')}" for name, part in
+                  (("Exchange rates", fx), ("OPR", opr), ("Kijang Emas", gold)) if not part.get("success")]
+        if len(errors) == 3:
+            return fx
         return {
             "success":   True,
+            "errors":    errors,
             "date":      fx.get("date", ""),
             "data": {
                 "exchange_rates": fx.get("rates", {}),  # the {CODE: rate} map next to OPR and gold
@@ -396,14 +466,14 @@ class BNMWrapper:
 # ---------------------------------------------------------------------------
 
 COMMANDS = {
-    "fx":        "[session=1130]               — All exchange rates vs MYR",
-    "currency":  "<CCY> [session=1130]          — Single currency vs MYR",
-    "sessions":  "<CCY>                         — Currency across all 3 daily sessions",
-    "major":     "[session=1130]               — Major currencies vs MYR",
-    "asean":     "[session=1130]               — ASEAN/APAC currencies vs MYR",
-    "opr":       "                             — Overnight Policy Rate history",
+    "fx":        "[session=1700]               — All exchange rates vs MYR",
+    "currency":  "<CCY> [session=1700]          — Single currency vs MYR",
+    "sessions":  "<CCY>                         — Currency across all 4 daily sessions",
+    "major":     "[session=1700]               — Major currencies vs MYR",
+    "asean":     "[session=1700]               — ASEAN/APAC currencies vs MYR",
+    "opr":       "[years=10]                   — Overnight Policy Rate decisions",
     "base_rate": "                             — Base rate and BLR",
-    "interest":  "                             — Interest rates (BR, BLR, OPR, KLIBOR)",
+    "interest":  "                             — Average interbank interest rates by tenor",
     "gold":      "                             — Kijang Emas gold coin prices",
     "overview":  "                             — Snapshot: FX + OPR + gold",
     "available": "                             — List available currencies",
@@ -428,23 +498,23 @@ def main() -> None:
 
     try:
         if cmd in ("fx", "exchange_rates"):
-            result = wrapper.get_exchange_rates(_a(2, "1130"))
+            result = wrapper.get_exchange_rates(_a(2, DEFAULT_SESSION))
         elif cmd == "currency":
             if len(sys.argv) < 3:
                 result = {"error": "currency requires <CCY>"}
             else:
-                result = wrapper.get_currency(sys.argv[2], _a(3, "1130"))
+                result = wrapper.get_currency(sys.argv[2], _a(3, DEFAULT_SESSION))
         elif cmd == "sessions":
             if len(sys.argv) < 3:
                 result = {"error": "sessions requires <CCY>"}
             else:
                 result = wrapper.get_all_sessions(sys.argv[2])
         elif cmd == "major":
-            result = wrapper.get_major_currencies(_a(2, "1130"))
+            result = wrapper.get_major_currencies(_a(2, DEFAULT_SESSION))
         elif cmd == "asean":
-            result = wrapper.get_asean_currencies(_a(2, "1130"))
+            result = wrapper.get_asean_currencies(_a(2, DEFAULT_SESSION))
         elif cmd == "opr":
-            result = wrapper.get_opr()
+            result = wrapper.get_opr_history(int(_a(2) or 10))
         elif cmd in ("base_rate", "base"):
             result = wrapper.get_base_rate()
         elif cmd in ("interest", "interest_rates"):

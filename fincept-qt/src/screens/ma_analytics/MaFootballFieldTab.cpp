@@ -2,13 +2,14 @@
 // user's own latest runs of this module — DCF, Trading Comps, Precedent Txns, LBO Sensitivity — plus the loaded
 // company's 52-week range and an optional range typed here, on one axis with the current price and the offer.
 // Methods not run yet are listed; a range that cannot be put in the chosen basis is left out with the reason.
-#include "screens/ma_analytics/MAModulePanel.h"
-
 #include "core/logging/Logger.h"
+#include "screens/ma_analytics/MAModulePanel.h"
 #include "screens/ma_analytics/MaFootballField.h"
 #include "screens/ma_analytics/MaFootballFieldMath.h"
 #include "screens/ma_analytics/MaResultFormat.h"
+#include "services/markets/FxRateService.h"
 #include "storage/cache/CacheManager.h"
+#include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/AutoLoadPane.h"
 #include "ui/widgets/ResultView.h"
@@ -120,43 +121,63 @@ QJsonObject MAModulePanel::football_field_payload() const {
 
     QJsonArray methods, not_run, left_out;
     QVector<ma_ff::Range> rows;
+    auto skip = [&](const QString& method, const QString& reason) {
+        left_out.append(QJsonObject{{QStringLiteral("method"), method}, {QStringLiteral("reason"), reason}});
+    };
     auto take = [&](ma_ff::Range r, const QString& as_of) {
-        if (!r.valid()) {
-            left_out.append(QJsonObject{{QStringLiteral("method"), r.label}, {QStringLiteral("reason"), r.note}});
-            return;
-        }
-        if (!ma_ff::to_basis(&r, basis, bridge)) {
-            left_out.append(QJsonObject{{QStringLiteral("method"), r.label}, {QStringLiteral("reason"), r.note}});
+        if (!r.valid() || !ma_ff::to_basis(&r, basis, bridge)) {
+            skip(r.label, r.note);
             return;
         }
         rows << r;
         methods.append(ma_fft_row(r, as_of));
     };
+    // One axis, one currency: the display currency, which the inputs and the chart's figures are in. A run made in
+    // another one is left out until it is repeated.
+    const QString ccy = ui::formatting::display_currency();
+    auto in_other_currency = [&](const QJsonObject& run, const QString& method) {
+        const QString own =
+            run.value(QStringLiteral("currency")).toString(run.value(QStringLiteral("_currency")).toString());
+        if (own.isEmpty() || own.compare(ccy, Qt::CaseInsensitive) == 0)
+            return false;
+        skip(method, tr("the last run is in %1, not in %2: run it again").arg(own, ccy));
+        return true;
+    };
+    auto take_multiples = [&](const QJsonObject& run, const QString& key, const QString& method) {
+        const QVector<ma_ff::Range> ranges = ma_ff::multiple_ranges(run, key, method);
+        if (ranges.isEmpty())
+            skip(method, tr("the last run gave no value for the target"));
+        for (const ma_ff::Range& r : ranges)
+            take(r, run.value(QStringLiteral("_as_of")).toString());
+    };
 
     const QJsonObject dcf = last_run(QStringLiteral("dcf"));
     if (dcf.isEmpty())
         not_run.append(tr("DCF"));
-    else
+    else if (!in_other_currency(dcf, tr("DCF")))
         take(ma_ff::dcf_range(dcf, basis), dcf.value(QStringLiteral("_as_of")).toString());
 
     const QJsonObject comps = last_run(QStringLiteral("trading_comps"));
+    const QJsonObject comps_values =
+        comps.value(QStringLiteral("target_valuation")).toObject().value(QStringLiteral("valuations")).toObject();
     if (comps.isEmpty())
         not_run.append(tr("Trading Comps"));
-    else
-        for (const ma_ff::Range& r : ma_ff::multiple_ranges(comps, QStringLiteral("comps"), tr("Trading comps")))
-            take(r, comps.value(QStringLiteral("_as_of")).toString());
+    else if (!comps_values.isEmpty() && !comps.contains(QStringLiteral("currency")))
+        // Runs of earlier versions valued the target in the currency of its accounts, without saying which.
+        skip(tr("Trading comps"), tr("the last run does not say its currency: run it again"));
+    else if (!in_other_currency(comps, tr("Trading comps")))
+        take_multiples(comps, QStringLiteral("comps"), tr("Trading comps"));
 
     const QJsonObject prec = last_run(QStringLiteral("precedent_txns"));
     if (prec.isEmpty())
         not_run.append(tr("Precedent Txns"));
-    else
-        for (const ma_ff::Range& r : ma_ff::multiple_ranges(prec, QStringLiteral("precedents"), tr("Precedents")))
-            take(r, prec.value(QStringLiteral("_as_of")).toString());
+    else if (!in_other_currency(prec, tr("Precedents")))
+        take_multiples(prec, QStringLiteral("precedents"), tr("Precedents"));
 
     const QJsonObject lbo = last_run(QStringLiteral("lbo_sensitivity"));
     if (lbo.isEmpty()) {
         not_run.append(tr("LBO Sensitivity"));
-    } else {
+    } else if (!in_other_currency(lbo, tr("LBO Sensitivity"))) {
         const QDoubleSpinBox* irr_lo = double_inputs_.value(QStringLiteral("ff_irr_low"), nullptr);
         const QDoubleSpinBox* irr_hi = double_inputs_.value(QStringLiteral("ff_irr_high"), nullptr);
         const double ebitda = ma_fft_input(double_inputs_, "lbof_ebitda");
@@ -172,14 +193,19 @@ QJsonObject MAModulePanel::football_field_payload() const {
             snap = services::CompanySnapshot::from_json(QJsonDocument::fromJson(cached.toString().toUtf8()).object());
     }
     if (snap.ok && std::isfinite(snap.week52_low) && std::isfinite(snap.week52_high)) {
+        // Loaded in the display currency of that moment, which may have changed since.
+        const auto one = services::fx::convert_for_display(1.0, snap.currency.isEmpty() ? ccy : snap.currency);
         ma_ff::Range r;
         r.key = QStringLiteral("week52");
         r.label = tr("52-week trading range");
-        r.low = snap.week52_low;
-        r.high = snap.week52_high;
+        r.low = snap.week52_low * one.amount;
+        r.high = snap.week52_high * one.amount;
         r.basis_ev = false;
         r.note = snap.caption();
-        take(r, snap.as_of.toString(Qt::ISODate));
+        if (one.ok())
+            take(r, snap.as_of.toString(Qt::ISODate));
+        else
+            skip(r.label, tr("no exchange rate for %1 yet").arg(snap.currency));
     }
 
     const double man_lo = ma_fft_input(double_inputs_, "ff_manual_low");

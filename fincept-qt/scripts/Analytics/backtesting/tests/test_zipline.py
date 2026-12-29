@@ -21,7 +21,7 @@ import reference as ref  # noqa: E402
 from base.base_provider import json_response  # noqa: E402
 from base.contract import validate_envelope  # noqa: E402
 from base.price_store import PriceStore  # noqa: E402
-from helpers import FakeYahoo, yahoo_layout  # noqa: E402
+from helpers import FakeYahoo, flat_bars_per_window, yahoo_layout  # noqa: E402
 
 import zipline_provider as P  # noqa: E402
 import zl_api as A  # noqa: E402
@@ -508,6 +508,19 @@ def test_tz10_walk_forward_optimised_and_covers_60_percent():
     wa = call('walk_forward', req('dual_momentum', {}, symbols=ETF5, start='2016-01-01', wfSplits=2,
                                   paramRanges={'rebalancePeriod': ['monthly', 'quarterly']}))['data']
     assert {w['bestParams']['rebalancePeriod'] for w in wa['windows']} <= {'monthly', 'quarterly'}
+
+
+def test_walk_forward_windows_of_an_allocation_start_invested():
+    """same_close trades a decision on its own bar: carried to the bar before the window it never traded, so the
+    window stayed in cash. It now holds the same bars as next_close (one fill bar apart)."""
+    flat = {}
+    for fill in ('next_close', 'same_close'):
+        d = call('walk_forward', req('dual_momentum', {'topN': 5, 'absolutePeriod': 20, 'relativePeriod': 20},
+                                     symbols=ETF5, start='2020-01-01', fillTiming=fill, wfSplits=4, wfTrainRatio=0.6,
+                                     paramRanges={'rebalancePeriod': ['yearly']}))['data']
+        flat[fill] = flat_bars_per_window(d)
+    assert len(flat['same_close']) == 4
+    assert all(abs(x - y) <= 1 for x, y in zip(flat['same_close'], flat['next_close'])), flat
 
 
 # ── identity, capabilities ────────────────────────────────────────────────────

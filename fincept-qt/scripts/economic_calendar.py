@@ -10,9 +10,10 @@ Usage:
     python economic_calendar.py day [date]      (the same, in the connectors' <command> [args] form)
         date: Forex Factory day format ("nov9.2026") or ISO ("2026-11-09"); default: today.
         The day and the times are this computer's local time zone.
+    python economic_calendar.py week            every event of the export: the current week
 
 Output (JSON on stdout; {"error": ...} on failure):
-    {"date", "url", "events_count",
+    {"date", "url" (both of `day` only), "events_count",
      "events": [{"time", "currency", "impact", "impact_label", "event", "forecast", "previous",
                  "datetime"}],
      "week_start", "week_end", "timezone", "source", "note"}
@@ -98,7 +99,8 @@ def utc_offset_label(dt: datetime) -> str:
     return f"UTC{sign}{abs(minutes) // 60:02d}:{abs(minutes) % 60:02d}"
 
 
-def calendar_for_day(day: date) -> dict:
+def calendar_events(day: date = None) -> dict:
+    """The events of `day`, or of the whole export without one."""
     feed, feed_age = load_feed()
     if not isinstance(feed, list):
         raise ValueError("Unexpected Forex Factory feed format")
@@ -110,7 +112,7 @@ def calendar_for_day(day: date) -> dict:
         # e.g. "2026-11-09T08:30:00-05:00" (US Eastern) -> this computer's local time
         local = datetime.fromisoformat(item["date"]).astimezone()
         local_days.append(local.date())
-        if local.date() != day:
+        if day is not None and local.date() != day:
             continue
         label = str(item.get("impact") or "")
         events.append({
@@ -126,13 +128,16 @@ def calendar_for_day(day: date) -> dict:
     if not local_days:
         raise ValueError("The Forex Factory weekly feed is empty")
     week_start, week_end = min(local_days), max(local_days)
-    if not week_start <= day <= week_end:
+    if day is not None and not week_start <= day <= week_end:
         raise ValueError(f"Forex Factory's public calendar feed covers this week only "
                          f"({week_start.isoformat()} to {week_end.isoformat()})")
     events.sort(key=lambda e: e["datetime"])
-    return {
+    of_day = {} if day is None else {
         "date": day.isoformat(),
         "url": f"{CALENDAR_URL}?day={MONTHS[day.month - 1]}{day.day}.{day.year}",
+    }
+    return {
+        **of_day,
         "events_count": len(events),
         "events": events,
         "week_start": week_start.isoformat(),
@@ -148,11 +153,14 @@ def main(argv) -> dict:
     # Two spellings: "economic_calendar.py [date]" (the Economics panel) and the data-connector
     # form "economic_calendar.py day [date]" (<command> [args], the Data Sources catalogue).
     args = list(argv[1:])
+    week = args[:1] == ["week"]
     if args and args[0] == "day":
         args = args[1:]
     try:
+        if week:
+            return calendar_events()
         day = parse_day(args[0]) if args and args[0].strip() else date.today()
-        return calendar_for_day(day)
+        return calendar_events(day)
     except requests.exceptions.RequestException as e:
         return {"error": f"Forex Factory calendar feed unavailable: {str(e)[:300]}"}
     except (ValueError, KeyError, TypeError) as e:

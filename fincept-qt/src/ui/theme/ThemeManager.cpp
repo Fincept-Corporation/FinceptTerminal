@@ -487,11 +487,32 @@ void ThemeManager::restore_direction_palette_once() {
         key = r.value();
     }
     direction_restored_ = true;
-    direction_ = direction_palette_from_key(key);
+    direction_auto_ = !available_direction_palettes().contains(key.trimmed(), Qt::CaseInsensitive);
+    direction_ = direction_auto_ ? market_direction_ : direction_palette_from_key(key);
+}
+
+void ThemeManager::set_market_direction(DirectionPalette palette) {
+    market_direction_ = palette;
+    if (direction_restored_ && direction_auto_)
+        apply_direction(palette);
+}
+
+void ThemeManager::set_direction_automatic(bool persist) {
+    direction_restored_ = true;
+    direction_auto_ = true;
+    if (persist) {
+        const auto r = SettingsRepository::instance().set(QString::fromLatin1(kDirectionPaletteSettingKey),
+                                                          QStringLiteral("Auto"), QStringLiteral("appearance"));
+        if (r.is_err())
+            LOG_WARN("ThemeManager",
+                     QString("could not save the direction palette: %1").arg(QString::fromStdString(r.error())));
+    }
+    apply_direction(market_direction_);
 }
 
 void ThemeManager::set_direction_palette(DirectionPalette palette, bool persist) {
     direction_restored_ = true; // an explicit choice wins over the stored one
+    direction_auto_ = false;
     if (persist) {
         const auto r = SettingsRepository::instance().set(QString::fromLatin1(kDirectionPaletteSettingKey),
                                                           direction_palette_key(palette), QStringLiteral("appearance"));
@@ -499,6 +520,10 @@ void ThemeManager::set_direction_palette(DirectionPalette palette, bool persist)
             LOG_WARN("ThemeManager", QString("could not save the direction palette: %1")
                                          .arg(QString::fromStdString(r.error())));
     }
+    apply_direction(palette);
+}
+
+void ThemeManager::apply_direction(DirectionPalette palette) {
     if (palette == direction_)
         return;
 

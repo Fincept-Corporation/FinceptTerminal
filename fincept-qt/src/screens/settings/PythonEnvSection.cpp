@@ -2,9 +2,12 @@
 #include "screens/settings/PythonEnvSection.h"
 
 #include "core/logging/Logger.h"
+#include "core/privacy/LogRedact.h"
 #include "python/PythonSetupManager.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/EmptyState.h"
+#include "ui/widgets/HealthFix.h"
 #include "ui/widgets/LoadingSkeleton.h"
 
 #include <QCheckBox>
@@ -18,6 +21,7 @@
 #include <QMessageBox>
 #include <QShowEvent>
 #include <QStackedWidget>
+#include <QStyle>
 #include <QVBoxLayout>
 
 namespace fincept::screens {
@@ -82,6 +86,26 @@ static QString progress_ss() {
         .arg(ui::colors::BG_RAISED(), ui::colors::BORDER_DIM(), ui::colors::AMBER());
 }
 
+/// The reason uv gives: it stands after its progress lines, under "error:" or a "×".
+static QString uv_reason(const QByteArray& output) {
+    const QStringList lines = QString::fromUtf8(output).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    for (qsizetype i = 0; i < lines.size(); ++i) {
+        const QString line = lines[i].trimmed();
+        if (line.startsWith(QLatin1String("error:")) || line.startsWith(QChar(0x00D7)))
+            return lines.mid(i).join(QLatin1Char('\n')).trimmed();
+    }
+    return lines.isEmpty() ? QString() : lines.last().trimmed();
+}
+
+/// The library card's one stylesheet goes by object name.
+static void set_card_role(QWidget* w, const QString& name) {
+    if (w->objectName() == name)
+        return;
+    w->setObjectName(name);
+    w->style()->unpolish(w);
+    w->style()->polish(w);
+}
+
 // ── Constructor ───────────────────────────────────────────────────────────────
 
 PythonEnvSection::PythonEnvSection(QWidget* parent) : QWidget(parent) {
@@ -100,6 +124,13 @@ PythonEnvSection::PythonEnvSection(QWidget* parent) : QWidget(parent) {
     refresh_theme();
     connect(&ui::ThemeManager::instance(), &ui::ThemeManager::theme_changed, this,
             [this](const ui::ThemeTokens&) { refresh_theme(); });
+}
+
+PythonEnvSection::~PythonEnvSection() {
+    // A process that still runs is ended by its own destructor and reports that: to a page
+    // whose members are gone already.
+    list_proc_->disconnect(this);
+    action_proc_->disconnect(this);
 }
 
 // ── build_ui ──────────────────────────────────────────────────────────────────
@@ -184,6 +215,7 @@ void PythonEnvSection::build_ui() {
     thl->addWidget(install_missing_btn_);
 
     upgrade_all_btn_ = new QPushButton(tr("Upgrade All"), this);
+    upgrade_all_btn_->setProperty("fincept_agent_risk", "code"); // agents: upgrades Python packages on this computer
     upgrade_all_btn_->setStyleSheet(btn_secondary_ss());
     upgrade_all_btn_->setCursor(Qt::PointingHandCursor);
     thl->addWidget(upgrade_all_btn_);
@@ -257,11 +289,13 @@ void PythonEnvSection::build_ui() {
     batch_action_btn_->setStyleSheet(btn_primary_ss());
     batch_action_btn_->setCursor(Qt::PointingHandCursor);
     bhl->addWidget(batch_action_btn_);
-    bhl->addStretch();
 
     status_lbl_ = new QLabel(this);
     status_lbl_->setStyleSheet(label_ss());
-    bhl->addWidget(status_lbl_);
+    status_lbl_->setTextFormat(Qt::PlainText); // quotes error messages
+    status_lbl_->setWordWrap(true);
+    status_lbl_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    bhl->addWidget(status_lbl_, 1);
 
     root->addWidget(bottom);
     root->addSpacing(8);
@@ -286,11 +320,16 @@ void PythonEnvSection::build_ui() {
     // The banner above warns that upgrades can break the terminal, but the bulk
     // actions used to run on a single click with no confirmation.
     auto confirm_upgrade = [this](int package_count) {
+        // The terminal records which versions it installed with the full set only.
+        const QString way_back = python::PythonSetupManager::instance().is_full_requested()
+                                     ? tr("The way back is REINSTALL ALL above: it installs every library anew, in the "
+                                          "versions recorded at the terminal's last own installation or update.")
+                                     : tr("This page cannot take an upgrade back.");
         return QMessageBox::warning(this, tr("Upgrade Packages"),
                                     tr("Upgrade %1 package(s) to the newest versions their requirement specs "
                                        "allow?\n\nIncompatible versions can make analytics scripts crash or "
-                                       "return wrong results, and this panel cannot roll them back.")
-                                        .arg(package_count),
+                                       "return wrong results. %2")
+                                        .arg(QString::number(package_count), way_back),
                                     QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) == QMessageBox::Yes;
     };
 
@@ -373,7 +412,10 @@ QWidget* PythonEnvSection::build_library_card() {
                 "QLabel#pyLibTitle{color:%3;font-weight:700;letter-spacing:0.5px;background:transparent;border:none;}"
                 "QLabel#pyLibKey{color:%11;font-weight:700;letter-spacing:0.5px;background:transparent;border:none;}"
                 "QLabel#pyLibVal{color:%5;background:transparent;border:none;}"
-                "QLabel#pyLibHint{color:%4;font-size:" + fincept::ui::fonts::px(-3) + "px;background:transparent;border:none;}"
+                "QLabel#pyLibBad{color:%13;background:transparent;border:none;}"
+                "QLabel#pyLibHint{color:%4;font-size:" +
+                fincept::ui::fonts::px(-3) +
+                "px;background:transparent;border:none;}"
                 "QProgressBar#pyLibBar{background:%6;border:1px solid %2;}"
                 "QProgressBar#pyLibBar::chunk{background:%3;}"
                 "QPushButton#pyLibPrimary{background:%3;color:%12;border:none;font-weight:700;padding:0 14px;"
@@ -386,7 +428,8 @@ QWidget* PythonEnvSection::build_library_card() {
             .arg(ui::colors::BG_SURFACE(), ui::colors::BORDER_DIM(), ui::colors::AMBER(), ui::colors::TEXT_TERTIARY(),
                  ui::colors::TEXT_PRIMARY(), ui::colors::BG_BASE(), ui::colors::AMBER_DIM(),
                  ui::colors::BORDER_BRIGHT(), ui::colors::BG_HOVER())
-            .arg(ui::colors::BG_RAISED(), ui::colors::TEXT_SECONDARY(), ui::colors::TEXT_ON_ACCENT()));
+            .arg(ui::colors::BG_RAISED(), ui::colors::TEXT_SECONDARY(), ui::colors::TEXT_ON_ACCENT(),
+                 ui::colors::NEGATIVE()));
 
     auto* v = new QVBoxLayout(card);
     v->setContentsMargins(12, 10, 12, 10);
@@ -409,12 +452,18 @@ QWidget* PythonEnvSection::build_library_card() {
     lib_core_val_ = make("pyLibVal");
     lib_full_key_ = make("pyLibKey");
     lib_full_val_ = make("pyLibVal");
+    lib_state_key_ = make("pyLibKey");
+    lib_state_val_ = make("pyLibVal");
     lib_core_val_->setWordWrap(true);
     lib_full_val_->setWordWrap(true);
+    lib_state_val_->setWordWrap(true);
+    lib_state_val_->setTextFormat(Qt::PlainText); // quotes error messages
     grid->addWidget(lib_core_key_, 0, 0, Qt::AlignTop);
     grid->addWidget(lib_core_val_, 0, 1);
     grid->addWidget(lib_full_key_, 1, 0, Qt::AlignTop);
     grid->addWidget(lib_full_val_, 1, 1);
+    grid->addWidget(lib_state_key_, 2, 0, Qt::AlignTop);
+    grid->addWidget(lib_state_val_, 2, 1);
     grid->setColumnStretch(1, 1);
     v->addLayout(grid);
 
@@ -442,11 +491,32 @@ QWidget* PythonEnvSection::build_library_card() {
     actions->addWidget(lib_hint_lbl_, 1);
     v->addLayout(actions);
 
+    auto* care = new QHBoxLayout;
+    care->setContentsMargins(0, 0, 0, 0);
+    care->setSpacing(8);
+    const auto make_care_button = [card, care]() {
+        auto* b = new QPushButton(card);
+        b->setObjectName(QStringLiteral("pyLibSecondary"));
+        b->setProperty("fincept_agent_risk", "code"); // agents: replaces Python packages on this computer
+        b->setCursor(Qt::PointingHandCursor);
+        care->addWidget(b);
+        return b;
+    };
+    lib_repair_btn_ = make_care_button();
+    lib_reinstall_btn_ = make_care_button();
+    lib_repair_hint_lbl_ = make("pyLibHint");
+    lib_repair_hint_lbl_->setWordWrap(true);
+    care->addWidget(lib_repair_hint_lbl_, 1);
+    v->addLayout(care);
+
     // Static texts (retranslateUi() re-applies them); refresh_library_card() owns the rest.
     lib_title_lbl_->setText(tr("PYTHON LIBRARIES"));
     lib_core_key_->setText(tr("ESSENTIALS"));
     lib_full_key_->setText(tr("FULL SET"));
+    lib_state_key_->setText(tr("CONDITION"));
     lib_setup_btn_->setText(tr("SET UP PYTHON"));
+    lib_repair_btn_->setText(tr("REPAIR"));
+    lib_reinstall_btn_->setText(tr("REINSTALL ALL"));
 
     connect(lib_setup_btn_, &QPushButton::clicked, this, [this]() {
         auto& setup = python::PythonSetupManager::instance();
@@ -457,6 +527,8 @@ QWidget* PythonEnvSection::build_library_card() {
     });
     connect(lib_full_btn_, &QPushButton::clicked, this,
             [this]() { offer_full_install(tr("Adds AI agents, machine learning, quant and backtesting libraries.")); });
+    connect(lib_repair_btn_, &QPushButton::clicked, this, [this]() { ui::repair_python_environment(this); });
+    connect(lib_reinstall_btn_, &QPushButton::clicked, this, &PythonEnvSection::offer_reinstall);
 
     // Signal-driven only — no timers (P3). Progress ticks are coalesced by the manager.
     auto& setup = python::PythonSetupManager::instance();
@@ -465,9 +537,13 @@ QWidget* PythonEnvSection::build_library_card() {
     connect(&setup, &python::PythonSetupManager::running_changed, this, [this](bool) { refresh_library_card(true); });
     connect(&setup, &python::PythonSetupManager::setup_complete, this, [this](bool, const QString&) {
         refresh_library_card(true);
-        // Show what the run installed (never underneath a running install/upgrade).
-        if (isVisible() && action_proc_->state() == QProcess::NotRunning)
-            load_packages();
+        list_again(); // show what the run installed
+        check_if_unknown();
+    });
+    connect(&setup, &python::PythonSetupManager::health_changed, this, [this]() { refresh_library_card(true); });
+    connect(&setup, &python::PythonSetupManager::repair_finished, this, [this](bool, const QString&) {
+        refresh_library_card(true);
+        list_again();
     });
     return card;
 }
@@ -486,10 +562,21 @@ void PythonEnvSection::refresh_library_card(bool recheck) {
     const bool core_ready = lib_status_.core_ready || setup.is_core_ready();
     const bool full_ready = lib_status_.full_ready || setup.is_full_installed();
 
-    if (core_ready)
+    using Health = python::EnvironmentHealth::State;
+    const python::EnvironmentHealth health = setup.health();
+    const bool repairing = setup.is_repairing();
+    // Known damage stays known while it is looked at again.
+    const bool damaged = health.state == Health::Damaged || !health.problem.isEmpty();
+    const bool installed = lib_status_.venv_numpy1_created || lib_status_.venv_numpy2_created || damaged || repairing;
+
+    if (core_ready && !damaged && !repairing)
         lib_core_val_->setText(tr("Ready — market data, quotes, charts and technicals"));
+    else if (core_ready)
+        lib_core_val_->setText(tr("Installed — market data, quotes, charts and technicals"));
     else if (running)
         lib_core_val_->setText(tr("Installing… %1%").arg(snap.overall_percent));
+    else if (damaged || repairing)
+        lib_core_val_->setText(tr("Not usable now — market data needs it"));
     else
         lib_core_val_->setText(tr("Not installed — market data needs it (about a minute to set up)"));
 
@@ -498,25 +585,62 @@ void PythonEnvSection::refresh_library_card(bool recheck) {
     else if (full_run)
         lib_full_val_->setText(
             tr("Installing in the background… %1% — keep using the terminal").arg(snap.overall_percent));
+    else if (repairing && lib_status_.full_requested)
+        lib_full_val_->setText(tr("Comes back with the repair"));
     else if (full_failed)
         lib_full_val_->setText(tr("Install did not finish — retry; packages already downloaded are reused"));
     else
         lib_full_val_->setText(
             tr("Not installed (optional) — AI agents, machine learning, quant and backtesting libraries"));
 
+    QString condition;
+    if (repairing)
+        condition = running ? tr("Being repaired… %1%").arg(snap.overall_percent)
+                            : tr("Being repaired — looking at the installed libraries…");
+    else if (health.state == Health::Damaged)
+        condition = tr("Damaged: %1").arg(health.problem);
+    else if (health.state == Health::Checking)
+        condition = tr("Checking the installed libraries… Installing and upgrading can go on afterwards.");
+    else if (health.state == Health::Works)
+        condition = tr("Works — last checked: %1").arg(ui::formatting::when(health.checked_at));
+    else
+        condition = running ? tr("Checked when the installation is done") : tr("Not checked yet");
+    lib_state_val_->setText(condition);
+    set_card_role(lib_state_val_, !repairing && health.state == Health::Damaged ? QStringLiteral("pyLibBad")
+                                                                                : QStringLiteral("pyLibVal"));
+    lib_state_key_->setVisible(installed);
+    lib_state_val_->setVisible(installed);
+
     lib_bar_->setVisible(running);
     lib_bar_->setValue(snap.overall_percent);
 
     lib_setup_btn_->setVisible(!core_ready);
-    lib_setup_btn_->setEnabled(!running);
+    lib_setup_btn_->setEnabled(!running && !repairing);
     lib_full_btn_->setVisible(!full_ready);
-    lib_full_btn_->setEnabled(!full_run);
+    lib_full_btn_->setEnabled(!full_run && !repairing);
     lib_full_btn_->setText(full_run      ? tr("INSTALLING…")
                            : full_failed ? tr("RETRY INSTALL")
                                          : tr("INSTALL ALL LIBRARIES"));
-    lib_hint_lbl_->setText(full_ready ? tr("Every Python feature is available.")
-                                      : tr("Installs in the background (several GB) — keep working; progress shows "
-                                           "in the status bar."));
+    set_card_role(lib_full_btn_, damaged ? QStringLiteral("pyLibSecondary") : QStringLiteral("pyLibPrimary"));
+    if (!full_ready)
+        lib_hint_lbl_->setText(tr("Installs in the background (several GB) — keep working; progress shows "
+                                  "in the status bar."));
+    else
+        lib_hint_lbl_->setText(damaged || repairing ? QString() : tr("Every Python feature is available."));
+
+    const bool can_repair = !running && !repairing && !acting_;
+    lib_repair_btn_->setVisible(installed);
+    lib_repair_btn_->setEnabled(can_repair);
+    set_card_role(lib_repair_btn_, damaged ? QStringLiteral("pyLibPrimary") : QStringLiteral("pyLibSecondary"));
+    lib_reinstall_btn_->setVisible(installed);
+    lib_reinstall_btn_->setEnabled(can_repair);
+    lib_repair_hint_lbl_->setVisible(installed);
+    lib_repair_hint_lbl_->setText(
+        repairing ? tr("Prices, charts and analytics pause until it is done.")
+        : damaged ? tr("REPAIR renews what is damaged, in the versions it had, and leaves the rest alone.")
+                  : tr("REPAIR looks for damage and renews only that. REINSTALL ALL renews everything."));
+
+    refresh_actions();
 }
 
 void PythonEnvSection::offer_full_install(const QString& reason) {
@@ -533,13 +657,70 @@ void PythonEnvSection::offer_full_install(const QString& reason) {
     refresh_library_card(true);
 }
 
+void PythonEnvSection::offer_reinstall() {
+    using python::RepairStart;
+    auto& setup = python::PythonSetupManager::instance();
+    const QString title = tr("Reinstall all Python libraries");
+    // Cancel is the default: once it has begun it cannot be stopped half-way.
+    const auto agreed = [this, title](const QString& text, const QString& info, const QString& yes) {
+        QMessageBox box(QMessageBox::Warning, title, text, QMessageBox::NoButton, this);
+        box.setInformativeText(info);
+        const auto* go = box.addButton(yes, QMessageBox::AcceptRole);
+        box.setDefaultButton(box.addButton(QMessageBox::Cancel));
+        box.exec();
+        return box.clickedButton() == go;
+    };
+    const QString versions =
+        setup.is_full_requested()
+            ? tr("Every library is replaced, also those that work. They come back in the versions recorded at the "
+                 "terminal's last own installation or update; upgrades made here since then are taken back.")
+            : tr("Every library is replaced, also those that work, by the newest versions the terminal's own list "
+                 "allows.");
+    if (!agreed(tr("Install all Python libraries anew?"),
+                versions + QLatin1Char(' ') +
+                    tr("Packages the terminal does not use are not installed again.\n\nWith the full library set this "
+                       "takes a good while, and what is no longer in the download cache is downloaded again. Prices, "
+                       "charts and analytics pause meanwhile. The bottom bar shows the progress."),
+                tr("Reinstall All")))
+        return;
+
+    RepairStart start = setup.repair({.rebuild_all = true});
+    if (start == RepairStart::ProgramsRunning) {
+        if (!agreed(
+                tr("Stop these programs first?"),
+                tr("They run from the environment that is to be replaced:\n%1\nWhat they have not finished is lost.")
+                    .arg(setup.running_programs().join(QLatin1Char('\n'))),
+                tr("Stop Them and Reinstall")))
+            return;
+        start = setup.repair({.stop_programs = true, .rebuild_all = true});
+    }
+    refresh_library_card(true);
+    if (start == RepairStart::Started) {
+        LOG_INFO("PythonEnv", "User started a reinstallation of the Python environments");
+        return; // the manager tells how it ended
+    }
+    // Something changed while the questions were open.
+    QMessageBox::information(this, title,
+                             start == RepairStart::NothingInstalled
+                                 ? tr("There is nothing to reinstall: Python is not set up.")
+                                 : tr("The Python environment is being installed or repaired already."));
+}
+
+void PythonEnvSection::check_if_unknown() {
+    auto& setup = python::PythonSetupManager::instance();
+    if (isVisible() && !acting_ && lib_status_.core_ready &&
+        setup.health().state == python::EnvironmentHealth::State::NotChecked)
+        setup.check_health();
+}
+
 // ── showEvent ─────────────────────────────────────────────────────────────────
 
 void PythonEnvSection::showEvent(QShowEvent* e) {
     QWidget::showEvent(e);
     refresh_library_card(true);
-    if (all_packages_.isEmpty())
-        load_packages();
+    if (all_packages_.isEmpty() || list_outdated_)
+        list_again();
+    check_if_unknown();
 }
 
 void PythonEnvSection::reload() {
@@ -588,6 +769,17 @@ void PythonEnvSection::load_packages() {
         pkg_stack_->setCurrentWidget(pkg_state_);
         return;
     }
+    if (PythonSetupManager::instance().is_repairing()) {
+        // The listing runs the interpreter: it would hold the folder that is to be moved away.
+        list_outdated_ = true;
+        show_status(outcome_, !action_error_.isEmpty());
+        pkg_state_->set_glyph(QStringLiteral("…"), ui::EmptyState::Tone::Info);
+        pkg_state_->set_title(tr("The Python environment is being repaired"));
+        pkg_state_->set_message(tr("Its packages are listed here when that is done."));
+        pkg_state_->set_primary_action({});
+        pkg_stack_->setCurrentWidget(pkg_state_);
+        return;
+    }
 
     // A refresh clicked while a listing is still running would clear the data
     // and re-arm list_proc_ underneath it (the old run's `finished` is
@@ -595,6 +787,7 @@ void PythonEnvSection::load_packages() {
     if (list_proc_->state() != QProcess::NotRunning)
         return;
 
+    list_outdated_ = false;
     all_packages_.clear();
     installed_v1_.clear();
     installed_v2_.clear();
@@ -602,12 +795,20 @@ void PythonEnvSection::load_packages() {
     show_status(tr("Loading..."));
     pkg_stack_->setCurrentWidget(pkg_skeleton_);
 
-    parse_requirements("requirements-numpy1.txt", "venv-numpy1", "Trading");
-    parse_requirements("requirements-numpy2.txt", "venv-numpy2", "Analytics");
+    parse_requirements("requirements-numpy1.txt", "venv-numpy1", tr("Trading"));
+    parse_requirements("requirements-numpy2.txt", "venv-numpy2", tr("Analytics"));
 
     LOG_DEBUG("PythonEnv", QString("Parsed %1 packages from requirements files").arg(all_packages_.size()));
 
     start_list_venv("venv-numpy1");
+    refresh_actions();
+}
+
+void PythonEnvSection::list_again() {
+    if (isVisible() && !acting_) // an install or upgrade lists by itself when it is done
+        load_packages();
+    else
+        list_outdated_ = true;
 }
 
 // ── start_list_venv ───────────────────────────────────────────────────────────
@@ -761,7 +962,13 @@ void PythonEnvSection::merge_and_populate_table() {
 
     pkg_table_->setUpdatesEnabled(true);
 
-    show_status(tr("%1 packages — %2 missing").arg(total).arg(missing), missing > 0);
+    QString summary = tr("%1 packages — %2 missing").arg(total).arg(missing);
+    if (!outcome_.isEmpty())
+        summary.prepend(outcome_ + QStringLiteral("  ·  "));
+    show_status(summary, missing > 0 || !action_error_.isEmpty());
+    status_lbl_->setToolTip(action_error_);
+    outcome_.clear();
+    action_error_.clear();
     if (all_packages_.isEmpty()) {
         // No requirements files in this installation: say so instead of a bare grid.
         pkg_state_->set_glyph(QStringLiteral("∅"), ui::EmptyState::Tone::Info);
@@ -777,6 +984,7 @@ void PythonEnvSection::merge_and_populate_table() {
     LOG_INFO("PythonEnv", QString("Table populated: %1 total, %2 missing").arg(total).arg(missing));
 
     apply_filter();
+    refresh_actions(); // the rows have new buttons
 }
 
 // ── Theme ─────────────────────────────────────────────────────────────────────
@@ -905,7 +1113,9 @@ void PythonEnvSection::start_action(const QList<ActionBatch>& batches) {
     }
 
     action_queue_ = batches;
-    set_actions_enabled(false);
+    acting_ = true;
+    action_error_.clear();
+    refresh_library_card(false); // no repair meanwhile either
     install_bar_->setValue(0);
     install_bar_->setVisible(true);
     install_log_->setVisible(true);
@@ -921,7 +1131,14 @@ void PythonEnvSection::run_next_batch() {
     auto& mgr = PythonSetupManager::instance();
 
     if (action_queue_.isEmpty()) {
-        on_action_finished(0);
+        on_action_finished();
+        return;
+    }
+    if (mgr.is_repairing()) { // started elsewhere meanwhile: it replaces these very folders
+        action_queue_.clear();
+        if (action_error_.isEmpty())
+            action_error_ = tr("A repair of the Python environment has begun.");
+        on_action_finished();
         return;
     }
 
@@ -949,12 +1166,17 @@ void PythonEnvSection::run_next_batch() {
     });
 
     connect(action_proc_, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
-            [this](int exit_code, QProcess::ExitStatus) {
+            [this](int exit_code, QProcess::ExitStatus ended) {
                 action_stdout_buf_.clear();
+                if (action_error_.isEmpty() && (ended != QProcess::NormalExit || exit_code != 0)) {
+                    action_error_ = uv_reason(action_proc_->readAllStandardError());
+                    if (action_error_.isEmpty())
+                        action_error_ = tr("uv ended with code %1").arg(exit_code);
+                }
                 if (!action_queue_.isEmpty()) {
                     run_next_batch();
                 } else {
-                    on_action_finished(exit_code);
+                    on_action_finished();
                 }
             });
 
@@ -965,8 +1187,9 @@ void PythonEnvSection::run_next_batch() {
             return;
         LOG_ERROR("PythonEnv", logf("uv pip install could not start", {{"error", action_proc_->errorString()}}));
         action_queue_.clear();
-        QMetaObject::invokeMethod(
-            this, [this]() { on_action_finished(-1); }, Qt::QueuedConnection);
+        if (action_error_.isEmpty())
+            action_error_ = action_proc_->errorString();
+        QMetaObject::invokeMethod(this, [this]() { on_action_finished(); }, Qt::QueuedConnection);
     });
 
     LOG_INFO("PythonEnv", QString("uv pip install: venv=%1  upgrade=%2  packages=%3")
@@ -983,20 +1206,26 @@ void PythonEnvSection::run_next_batch() {
 
 // ── on_action_finished ────────────────────────────────────────────────────────
 
-void PythonEnvSection::on_action_finished(int exit_code) {
+void PythonEnvSection::on_action_finished() {
     install_bar_->setVisible(false);
     install_log_->setVisible(false);
-    set_actions_enabled(true);
+    acting_ = false;
 
-    if (exit_code == 0) {
-        show_status(tr("Install complete — refreshing..."));
+    if (action_error_.isEmpty()) {
+        outcome_ = tr("Installation finished");
         LOG_INFO("PythonEnv", "Install/upgrade finished successfully");
     } else {
-        show_status(tr("Install finished with errors (exit %1)").arg(exit_code), true);
-        LOG_WARN("PythonEnv", QString("Install finished with exit code %1").arg(exit_code));
+        QString reason = action_error_.simplified();
+        if (reason.size() > 240)
+            reason = reason.left(240) + QStringLiteral("…");
+        outcome_ = tr("Not everything was installed: %1").arg(reason);
+        LOG_WARN("PythonEnv", "Install/upgrade failed: " + privacy::redact_text(action_error_).left(600));
     }
 
     load_packages();
+    // A version that does not fit shows when the libraries are loaded, not here.
+    python::PythonSetupManager::instance().check_health();
+    refresh_library_card(true);
 }
 
 // ── apply_filter ──────────────────────────────────────────────────────────────
@@ -1024,10 +1253,16 @@ void PythonEnvSection::apply_filter() {
     }
 }
 
-// ── set_actions_enabled ───────────────────────────────────────────────────────
+// ── refresh_actions ───────────────────────────────────────────────────────────
 
-void PythonEnvSection::set_actions_enabled(bool enabled) {
-    refresh_btn_->setEnabled(enabled);
+void PythonEnvSection::refresh_actions() {
+    const auto& setup = python::PythonSetupManager::instance();
+    const bool idle = !acting_ && !setup.is_repairing();
+    refresh_btn_->setEnabled(idle);
+    // Until they are listed all packages count as missing, and a check that meets a package while
+    // it is being replaced would call it damaged.
+    const bool enabled = idle && list_proc_->state() == QProcess::NotRunning &&
+                         setup.health().state != python::EnvironmentHealth::State::Checking;
     install_missing_btn_->setEnabled(enabled);
     upgrade_all_btn_->setEnabled(enabled);
     batch_action_btn_->setEnabled(enabled);
@@ -1077,7 +1312,10 @@ void PythonEnvSection::retranslateUi() {
         lib_title_lbl_->setText(tr("PYTHON LIBRARIES"));
         lib_core_key_->setText(tr("ESSENTIALS"));
         lib_full_key_->setText(tr("FULL SET"));
+        lib_state_key_->setText(tr("CONDITION"));
         lib_setup_btn_->setText(tr("SET UP PYTHON"));
+        lib_repair_btn_->setText(tr("REPAIR"));
+        lib_reinstall_btn_->setText(tr("REINSTALL ALL"));
         refresh_library_card(false);
     }
 

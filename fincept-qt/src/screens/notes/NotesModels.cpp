@@ -2,6 +2,8 @@
 #include "screens/notes/NotesModels.h"
 
 #include "screens/notes/NotesEditor.h"
+#include "ui/formatting/DateFormat.h"
+#include "ui/formatting/FormatWidgets.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
 
@@ -19,17 +21,20 @@ namespace {
 constexpr qint64 kFlashMs = 1000;
 
 QString ntm_date(qint64 ms) {
+    namespace fmt = fincept::ui::formatting;
     if (ms <= 0)
         return {};
-    const QDateTime t = QDateTime::fromMSecsSinceEpoch(ms).toLocalTime();
-    return t.date() == QDate::currentDate() ? t.toString(QStringLiteral("HH:mm"))
-                                            : t.toString(QStringLiteral("yyyy-MM-dd"));
+    const QDateTime t = QDateTime::fromMSecsSinceEpoch(ms);
+    return fmt::to_display_zone(t).date() == fmt::to_display_zone(QDateTime::currentDateTimeUtc()).date()
+               ? fmt::time(t)
+               : fmt::date(t, fmt::DateStyle::Short);
 }
 
 } // namespace
 
 NotesTableModel::NotesTableModel(QObject* parent) : QAbstractTableModel(parent) {
     clock_.start();
+    fincept::ui::formatting::refresh_model_on_format_change(this);
 }
 
 int NotesTableModel::rowCount(const QModelIndex& parent) const {

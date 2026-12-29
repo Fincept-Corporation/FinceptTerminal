@@ -1,4 +1,4 @@
-# Analytics
+# Python financial analytics: DCF, M&A, backtesting, portfolio, options
 
 Python analytics behind several terminal screens, plus calculators that only AI
 agents run (through the MCP `python` tool, which lists every script with an

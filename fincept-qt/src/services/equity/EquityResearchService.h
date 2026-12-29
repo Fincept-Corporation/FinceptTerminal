@@ -72,8 +72,13 @@ class EquityResearchService : public QObject {
     /// Per-data loaders. Each fires exactly one Python call and emits the
     /// matching *_loaded signal. Cache-aware: re-emits immediately on hit.
     void load_quote_only(const QString& symbol);
-    void load_info_only(const QString& symbol);
-    void load_historical_only(const QString& symbol, const QString& period = "1y");
+    /// A price that came another way (a connected broker's stream): every listener hears it as
+    /// quote_loaded, like a polled one.
+    void offer_quote(const QuoteData& quote);
+    /// `force` drops the hour-old copy first: the profile then comes at the current price.
+    void load_info_only(const QString& symbol, bool force = false);
+    /// `force` drops the 15-minute copy of the bars first (a user-pressed REFRESH).
+    void load_historical_only(const QString& symbol, const QString& period = "1y", bool force = false);
 
     void fetch_financials(const QString& symbol);
     /// `force` drops the cached indicator frame and its candles first (a user-pressed REFRESH).
@@ -131,7 +136,10 @@ class EquityResearchService : public QObject {
     void historical_loaded(QString symbol, QString period, QVector<fincept::services::equity::Candle> candles);
     void financials_loaded(fincept::services::equity::FinancialsData data);
     void technicals_loaded(fincept::services::equity::TechnicalsData data);
-    void peers_loaded(QVector<fincept::services::equity::PeerData> peers);
+    /// `requested` is the list that was asked for (the company first, as passed to fetch_peers):
+    /// Peers, Financials, Valuation and the report builder each ask for their own, and every
+    /// answer reaches all of them.
+    void peers_loaded(QVector<fincept::services::equity::PeerData> peers, QStringList requested);
     void suggested_peers_loaded(QString symbol, QStringList peers);
     /// `provider` is the one the request asked for — the News tab (provider picker) and the
     /// Sentiment blend (Auto) both fetch the same symbol, and each must ignore the other's
@@ -161,7 +169,7 @@ class EquityResearchService : public QObject {
 
     // Candle source: cache → region-matched connected broker → yfinance
     // fallback. done(ok, hist_json_or_error) is invoked on the main thread; on failure the
-    // string is the reason. Cached under the same "equity:candles:<symbol>:<period>" key as
+    // string is the reason. Cached under the same "equity:prices:<symbol>:<period>" key as
     // load_historical_only().
     void ensure_candles(const QString& symbol, const QString& period, std::function<void(bool, const QString&)> done);
 

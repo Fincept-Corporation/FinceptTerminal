@@ -1,6 +1,7 @@
 #include "services/workflow/nodes/TriggerNodes.h"
 
 #include "python/PythonRunner.h"
+#include "services/workflow/ExchangeClock.h"
 #include "services/workflow/NodeRegistry.h"
 #include "storage/repositories/NewsArticleRepository.h"
 
@@ -170,42 +171,6 @@ bool trig_parse_cron(QString expr, TrigCronExpr& out, QString& err) {
     return true;
 }
 
-/// Trading session of an exchange in its own local time. Exchange holidays are NOT modelled.
-struct TrigMarketSession {
-    QByteArray tz_id;      // IANA id
-    int fallback_utc_offset_min = 0; // standard-time offset, used only when the tz database is unavailable
-    int open_min = 0;      // regular session, minutes after local midnight
-    int close_min = 0;
-    int pre_open_min = 0;  // start of the pre-market / pre-open window (ends at open_min)
-    int lunch_start_min = -1; // optional midday break (TSE)
-    int lunch_end_min = -1;
-};
-
-TrigMarketSession trig_session_for(const QString& exchange) {
-    if (exchange == QLatin1String("LSE"))
-        return {"Europe/London", 0, 8 * 60, 16 * 60 + 30, 7 * 60 + 50, -1, -1};
-    if (exchange == QLatin1String("TSE"))
-        return {"Asia/Tokyo", 9 * 60, 9 * 60, 15 * 60 + 30, 8 * 60, 11 * 60 + 30, 12 * 60 + 30};
-    if (exchange == QLatin1String("NSE"))
-        return {"Asia/Kolkata", 5 * 60 + 30, 9 * 60 + 15, 15 * 60 + 30, 9 * 60, -1, -1};
-    // NYSE / NASDAQ
-    return {"America/New_York", -5 * 60, 9 * 60 + 30, 16 * 60, 4 * 60, -1, -1};
-}
-
-/// "regular", "pre_market" or "closed" for `local` (a time already in the exchange's zone).
-QString trig_session_state(const TrigMarketSession& s, const QDateTime& local) {
-    const int dow = local.date().dayOfWeek();
-    if (dow == 6 || dow == 7)
-        return QStringLiteral("closed");
-    const int m = local.time().hour() * 60 + local.time().minute();
-    const bool in_lunch = s.lunch_start_min >= 0 && m >= s.lunch_start_min && m < s.lunch_end_min;
-    if (m >= s.open_min && m < s.close_min && !in_lunch)
-        return QStringLiteral("regular");
-    if (m >= s.pre_open_min && m < s.open_min)
-        return QStringLiteral("pre_market");
-    return QStringLiteral("closed");
-}
-
 } // namespace trigger_nodes_detail
 
 // accent_color: node-category identity colours, written for the dark theme;
@@ -307,10 +272,19 @@ void register_trigger_nodes(NodeRegistry& registry) {
         .parameters =
             {
                 // circuit_breaker / earnings_release were offered but have no data source here.
-                {"event_type", "Event", "select", "volatility_spike", {"volatility_spike", "market_open", "market_close"},
+                {"event_type",
+                 "Event",
+                 "select",
+                 "volatility_spike",
+                 {"volatility_spike", "market_open", "market_close"},
                  ""},
-                {"threshold", "VIX Threshold", "number", 25.0, {}, "Volatility spike: fires when the VIX is at or above"},
-                {"exchange", "Exchange", "select", "NYSE", {"NYSE", "NASDAQ", "LSE", "TSE", "NSE"},
+                {"threshold",
+                 "VIX Threshold",
+                 "number",
+                 25.0,
+                 {},
+                 "Volatility spike: fires when the VIX is at or above"},
+                {"exchange", "Exchange", "select", "NYSE", exchange_clock::options(),
                  "Market open / close: exchange to check"},
             },
         .execute =
@@ -324,29 +298,24 @@ void register_trigger_nodes(NodeRegistry& registry) {
 
                 if (event == QLatin1String("market_open") || event == QLatin1String("market_close")) {
                     const QString exchange = params.value("exchange").toString(QStringLiteral("NYSE"));
-                    const TrigMarketSession session = trig_session_for(exchange);
-                    QTimeZone tz(session.tz_id);
-                    bool tz_fallback = false;
-                    if (!tz.isValid()) {
-                        tz = QTimeZone(session.fallback_utc_offset_min * 60);
-                        tz_fallback = true;
+                    const exchange_clock::Reading now = exchange_clock::read(exchange, QDateTime::currentDateTimeUtc());
+                    if (!now.known) {
+                        cb(false, {}, QString("Exchange '%1' has no trading calendar in this build").arg(exchange));
+                        return;
                     }
-                    const QDateTime now_local = QDateTime::currentDateTimeUtc().toTimeZone(tz);
-                    const QString state = trig_session_state(session, now_local);
-                    const bool open = state == QLatin1String("regular");
+                    const bool open = now.state == QLatin1String("regular");
                     const bool fire = (event == QLatin1String("market_open")) ? open : !open;
 
                     QJsonObject out;
                     out["event_type"] = event;
                     out["exchange"] = exchange;
-                    out["timezone"] = QString::fromLatin1(session.tz_id);
-                    out["local_time"] = now_local.toString(QStringLiteral("yyyy-MM-dd HH:mm"));
-                    out["session"] = state;
-                    out["holidays_checked"] = false;
+                    out["timezone"] = now.time_zone;
+                    out["local_time"] = now.local_time;
+                    out["session"] = now.state;
+                    out["holidays_checked"] = now.holidays_checked;
+                    if (!now.holiday.isEmpty())
+                        out["holiday"] = now.holiday;
                     out["triggered"] = fire;
-                    if (tz_fallback)
-                        out["timezone_note"] = QStringLiteral("Time-zone database unavailable - standard-time offset "
-                                                              "used, daylight saving not applied");
                     if (!fire) {
                         out["_skipped"] = true;
                         out["reason"] = QString("%1 is %2 at %3 local time")
@@ -537,7 +506,11 @@ void register_trigger_nodes(NodeRegistry& registry) {
                             matches.append(QJsonObject{
                                 {"headline", a.headline},
                                 {"source", a.source},
-                                {"published", QDateTime::fromSecsSinceEpoch(a.sort_ts, QTimeZone::UTC).toString(Qt::ISODate)},
+                                // null: the feed gives no publication time (sort_ts is when it was first seen)
+                                {"published", a.undated
+                                                  ? QJsonValue()
+                                                  : QJsonValue(QDateTime::fromSecsSinceEpoch(a.sort_ts, QTimeZone::UTC)
+                                                                   .toString(Qt::ISODate))},
                                 {"link", a.link},
                                 {"keywords", hit},
                             });
@@ -619,7 +592,7 @@ void register_trigger_nodes(NodeRegistry& registry) {
         .parameters =
             {
                 {"cron", "Cron Expression", "string", "*/15 * * * *", {}, "minute hour day month weekday"},
-                {"exchange", "Exchange", "select", "NYSE", {"NYSE", "NASDAQ", "LSE", "TSE", "NSE"}, ""},
+                {"exchange", "Exchange", "select", "NYSE", exchange_clock::options(), ""},
                 {"include_premarket", "Include Pre-Market", "boolean", false, {}, ""},
             },
         .execute =
@@ -629,7 +602,7 @@ void register_trigger_nodes(NodeRegistry& registry) {
                 // This used to report triggered=true on every run, whatever the time or the cron
                 // expression. There is no scheduler, so a run is a "check now": the trigger fires only
                 // when the expression is due in the current minute (evaluated in the exchange's local
-                // time) AND the exchange is in session. Exchange holidays are not modelled.
+                // time) AND the exchange is in session (its calendar knows lunch breaks and holidays).
                 const QString cron_text = params.value("cron").toString(QStringLiteral("*/15 * * * *")).trimmed();
                 const QString exchange = params.value("exchange").toString(QStringLiteral("NYSE"));
                 const bool include_pre = params.value("include_premarket").toBool(false);
@@ -641,48 +614,35 @@ void register_trigger_nodes(NodeRegistry& registry) {
                     return;
                 }
 
-                const TrigMarketSession session = trig_session_for(exchange);
-                QTimeZone tz(session.tz_id);
-                bool tz_fallback = false;
-                if (!tz.isValid()) {
-                    // No tz database (seen on some Windows installs): use the standard-time offset.
-                    tz = QTimeZone(session.fallback_utc_offset_min * 60);
-                    tz_fallback = true;
+                const QDateTime now_utc = QDateTime::currentDateTimeUtc();
+                const exchange_clock::Reading now = exchange_clock::read(exchange, now_utc);
+                if (!now.known) {
+                    cb(false, {}, QString("Exchange '%1' has no trading calendar in this build").arg(exchange));
+                    return;
                 }
-                const QDateTime now_local = QDateTime::currentDateTimeUtc().toTimeZone(tz);
-
-                const bool due = cron.matches(now_local);
-                const QString state = trig_session_state(session, now_local);
+                const bool due = cron.matches(now_utc.toTimeZone(QTimeZone(now.time_zone.toLatin1())));
                 const bool in_session =
-                    state == QLatin1String("regular") || (include_pre && state == QLatin1String("pre_market"));
+                    now.state == QLatin1String("regular") || (include_pre && now.state == QLatin1String("pre_market"));
                 const bool fire = due && in_session;
 
                 // Next minute (within 8 days) at which the expression is due during an allowed session.
-                QString next_fire;
-                QDateTime probe = now_local.addSecs(60 - now_local.time().second());
-                for (int i = 0; i < 8 * 24 * 60; ++i, probe = probe.addSecs(60)) {
-                    const QString st = trig_session_state(session, probe);
-                    const bool open = st == QLatin1String("regular") ||
-                                      (include_pre && st == QLatin1String("pre_market"));
-                    if (open && cron.matches(probe)) {
-                        next_fire = probe.toString(QStringLiteral("yyyy-MM-dd HH:mm"));
-                        break;
-                    }
-                }
+                const QDateTime next = exchange_clock::next_open_minute(
+                    exchange, now_utc, include_pre, 8, [&cron](const QDateTime& local) { return cron.matches(local); });
+                const QString next_fire =
+                    next.isValid() ? next.toString(QStringLiteral("yyyy-MM-dd HH:mm")) : QString();
 
                 QJsonObject out;
                 out["cron"] = cron_text;
                 out["exchange"] = exchange;
-                out["timezone"] = QString::fromLatin1(session.tz_id);
-                out["local_time"] = now_local.toString(QStringLiteral("yyyy-MM-dd HH:mm"));
-                out["session"] = state;
+                out["timezone"] = now.time_zone;
+                out["local_time"] = now.local_time;
+                out["session"] = now.state;
+                if (!now.holiday.isEmpty())
+                    out["holiday"] = now.holiday;
                 out["due"] = due;
                 out["triggered"] = fire;
                 out["next_fire_local"] = next_fire.isEmpty() ? QJsonValue() : QJsonValue(next_fire);
-                out["holidays_checked"] = false;
-                if (tz_fallback)
-                    out["timezone_note"] = QStringLiteral("Time-zone database unavailable - standard-time offset "
-                                                          "used, daylight saving not applied");
+                out["holidays_checked"] = now.holidays_checked;
                 if (!fire) {
                     out["_skipped"] = true;
                     if (!due)
@@ -692,9 +652,10 @@ void register_trigger_nodes(NodeRegistry& registry) {
                                                                      : next_fire);
                     else
                         out["reason"] = QString("%1 is %2 at %3 local time")
-                                            .arg(exchange, state == QLatin1String("pre_market")
-                                                               ? QStringLiteral("in pre-market (not included)")
-                                                               : QStringLiteral("closed"),
+                                            .arg(exchange,
+                                                 now.state == QLatin1String("pre_market")
+                                                     ? QStringLiteral("in pre-market (not included)")
+                                                     : QStringLiteral("closed"),
                                                  out["local_time"].toString());
                 }
                 cb(true, out, {});

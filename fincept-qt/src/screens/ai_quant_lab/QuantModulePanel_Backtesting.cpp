@@ -5,10 +5,13 @@
 // from QuantModulePanel.cpp to keep that file maintainable.
 #include "core/events/EventBus.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "screens/ai_quant_lab/QuantModulePanel.h"
 #include "screens/ai_quant_lab/QuantModulePanel_Common.h"
 #include "screens/ai_quant_lab/QuantModulePanel_GsHelpers.h"
+#include "screens/ai_quant_lab/QuantModulePanel_ResultCharts.h"
 #include "screens/ai_quant_lab/QuantModulePanel_Styles.h"
+#include "screens/ai_quant_lab/QuantResultLogic.h"
 #include "services/ai_quant_lab/AIQuantLabService.h"
 #include "services/backtesting/BacktestingService.h"
 #include "services/file_manager/FileManagerService.h"
@@ -86,9 +89,10 @@ QWidget* QuantModulePanel::build_backtesting_panel() {
     vl->addWidget(build_input_row(tr("Strategy"), strat, w));
 
     auto* instruments = new QLineEdit(w);
-    instruments->setPlaceholderText(tr("Yahoo symbols, comma-separated (e.g. AAPL,MSFT,GOOG,AMZN)"));
+    instruments->setPlaceholderText(tr("Yahoo symbols, comma-separated (e.g. %1)")
+                                        .arg(core::market::home_symbol_list(QStringLiteral("AAPL,MSFT,GOOG,AMZN"))));
     // A complete default universe (the field used to be empty, so even a click failed).
-    instruments->setText(QStringLiteral("AAPL,MSFT,GOOG,AMZN,META,NVDA,JPM,XOM"));
+    instruments->setText(core::market::home_symbol_list(QStringLiteral("AAPL,MSFT,GOOG,AMZN,META,NVDA,JPM,XOM")));
     instruments->setStyleSheet(input_ss());
     text_inputs_["bt_instruments"] = instruments;
     vl->addWidget(build_input_row(tr("Instruments"), instruments, w));
@@ -155,7 +159,8 @@ QWidget* QuantModulePanel::build_backtesting_panel() {
     auto* benchmark = new QLineEdit(w);
     // The backtest prices come from Yahoo Finance, so the benchmark must be a Yahoo symbol. The
     // old placeholder ("SH000300", a Qlib/CSI 300 id) resolved to nothing and produced a flat line.
-    benchmark->setPlaceholderText(tr("SPY (Yahoo Finance symbol; blank = SPY)"));
+    benchmark->setPlaceholderText(
+        tr("%1 (Yahoo Finance symbol; blank = %1)").arg(core::market::home_benchmark_symbol()));
     benchmark->setStyleSheet(input_ss());
     text_inputs_["bt_benchmark"] = benchmark;
     vl->addWidget(build_input_row(tr("Benchmark"), benchmark, w));
@@ -164,7 +169,8 @@ QWidget* QuantModulePanel::build_backtesting_panel() {
     set_action(run, [this]() {
         const QJsonArray tickers = parse_csv_strings(text_inputs_["bt_instruments"]->text());
         if (tickers.isEmpty()) {
-            display_error(tr("Enter at least one instrument, e.g. AAPL,MSFT,GOOG."));
+            display_error(tr("Enter at least one instrument, e.g. %1.")
+                              .arg(core::market::home_symbol_list(QStringLiteral("AAPL,MSFT,GOOG"))));
             return;
         }
         const QDate start = date_inputs_["bt_start"]->date();
@@ -201,7 +207,8 @@ QWidget* QuantModulePanel::build_backtesting_panel() {
         params["dataset_config"] = dataset;
         QJsonObject portfolio;
         portfolio["initial_capital"] = double_inputs_["bt_capital"]->value();
-        portfolio["benchmark"] = text_inputs_["bt_benchmark"]->text().trimmed();
+        const QString bench = text_inputs_["bt_benchmark"]->text().trimmed();
+        portfolio["benchmark"] = bench.isEmpty() ? core::market::home_benchmark_symbol() : bench;
         // One cost figure in the panel; the script splits it into commission + slippage.
         portfolio["commission_bps"] = double_inputs_["bt_cost_bps"]->value() / 2.0;
         portfolio["slippage_bps"] = double_inputs_["bt_cost_bps"]->value() / 2.0;
@@ -382,6 +389,7 @@ void QuantModulePanel::display_backtest_result(const QJsonObject& payload) {
         const auto& k = kpis[i];
         auto* card = new QWidget;
         card->setObjectName("btKpiCard");
+        card->setProperty("quantCard", QStringList{k.label, k.value, k.sub});
         card->setStyleSheet(QString("#btKpiCard { background:%1; border:1px solid %2; border-radius:4px; }")
                                 .arg(bg_surface, border_dim));
 
@@ -413,6 +421,8 @@ void QuantModulePanel::display_backtest_result(const QJsonObject& payload) {
     }
 
     results_layout_->addWidget(cards_w);
+    if (const QString note = quant_logic::scaled_up_note(t_days); !note.isEmpty())
+        results_layout_->addWidget(quant_charts::qc_caption(note));
 
     // ── 3. Equity curve chart ─────────────────────────────────────────────
     if (!curve.isEmpty()) {

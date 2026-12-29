@@ -47,9 +47,27 @@ QString treasury_date_text(const QDate& d) {
     return QLocale().toString(d, QStringLiteral("d MMM yyyy"));
 }
 
-QString treasury_pct(const QJsonValue& v) {
+QString treasury_coupon(const QJsonValue& v) {
     // Rates arrive as fractions (0.04125 == 4.125 %); 0 / missing = no coupon (bills) or not published.
     return v.isDouble() && v.toDouble() > 0 ? fmt::fraction_pct(v.toDouble(), 3, false) : fmt::placeholder();
+}
+
+QString treasury_rate(const QJsonValue& v) {
+    // What an auction ended at can be zero or below: the real yield of TIPS was negative for years.
+    return v.isDouble() ? fmt::fraction_pct(v.toDouble(), 3, false) : fmt::placeholder();
+}
+
+/// What the high rate of an auction is: the four are not comparable with each other.
+QString treasury_basis_text(const QString& basis) {
+    if (basis == QLatin1String("discount"))
+        return GovDataTreasuryPanel::tr("Discount rate");
+    if (basis == QLatin1String("yield"))
+        return GovDataTreasuryPanel::tr("Yield");
+    if (basis == QLatin1String("real"))
+        return GovDataTreasuryPanel::tr("Real yield");
+    if (basis == QLatin1String("margin"))
+        return GovDataTreasuryPanel::tr("Discount margin");
+    return fmt::placeholder();
 }
 
 QString treasury_num(const QJsonValue& v, int decimals = 3) {
@@ -142,9 +160,6 @@ void GovDataTreasuryPanel::build_pane(QWidget* parent) {
             return s.isEmpty() ? fmt::placeholder() : s;
         };
     };
-    const auto pct = [](const char* key) {
-        return [k = QString::fromLatin1(key)](const QJsonObject& r) { return treasury_pct(r.value(k)); };
-    };
     const auto num = [](const char* key) {
         return [k = QString::fromLatin1(key)](const QJsonObject& r) { return treasury_num(r.value(k)); };
     };
@@ -155,7 +170,7 @@ void GovDataTreasuryPanel::build_pane(QWidget* parent) {
     prices_model_->set_columns({
         {.text = field("cusip")},
         {.text = field("type"), .ink = Ink::Accent},
-        {.text = pct("rate"), .align = right},
+        {.text = [](const QJsonObject& r) { return treasury_coupon(r.value(QStringLiteral("rate"))); }, .align = right},
         {.text = field_or_dash("maturity")},
         {.text = num("bid"), .align = right},
         {.text = num("offer"), .align = right},
@@ -166,27 +181,30 @@ void GovDataTreasuryPanel::build_pane(QWidget* parent) {
     prices_table_->viewport()->setCursor(Qt::ArrowCursor); // rows open nothing
     content_stack_->addWidget(prices_table_);
 
-    // Auctions table: CUSIP | TYPE | TERM | AUCTION DATE | HIGH RATE | HIGH PRICE | BID/COVER | OFFERING
+    // Auctions table: CUSIP | TYPE | TERM | AUCTION DATE | HIGH RATE | RATE BASIS | HIGH PRICE | BID/COVER | OFFERING
     auctions_model_ = gov::make_model(kGovDataTreasuryColor, this);
     auctions_model_->set_columns({
         {.text = field("cusip")},
         {.text = field("type"), .ink = Ink::Accent},
         {.text = field("term")},
         {.text = field_or_dash("date")},
-        {.text = pct("rate"), .align = right},
+        {.text = [](const QJsonObject& r) { return treasury_rate(r.value(QStringLiteral("rate"))); }, .align = right},
+        {.text = [](const QJsonObject& r) { return treasury_basis_text(r.value(QStringLiteral("basis")).toString()); }},
         {.text = num("price"), .align = right},
-        {.text = [](const QJsonObject& r) {
-             const QJsonValue btc = r.value(QStringLiteral("btc"));
-             return btc.isDouble() ? fmt::ratio(btc.toDouble()) : fmt::placeholder();
-         },
+        {.text =
+             [](const QJsonObject& r) {
+                 const QJsonValue btc = r.value(QStringLiteral("btc"));
+                 return btc.isDouble() ? fmt::ratio(btc.toDouble()) : fmt::placeholder();
+             },
          .align = right},
         // Offering amounts are US dollars (the currency of every Treasury security).
-        {.text = [](const QJsonObject& r) {
-             const QJsonValue offering = r.value(QStringLiteral("offering"));
-             return offering.isDouble() && offering.toDouble() > 0
-                        ? fmt::money(offering.toDouble(), QStringLiteral("USD"), fmt::Compact::FromSettings)
-                        : fmt::placeholder();
-         },
+        {.text =
+             [](const QJsonObject& r) {
+                 const QJsonValue offering = r.value(QStringLiteral("offering"));
+                 return offering.isDouble() && offering.toDouble() > 0
+                            ? fmt::money(offering.toDouble(), QStringLiteral("USD"), fmt::Compact::FromSettings)
+                            : fmt::placeholder();
+             },
          .align = right},
     });
     auctions_table_ = gov::make_table_view(content_stack_, auctions_model_);
@@ -213,7 +231,7 @@ void GovDataTreasuryPanel::build_pane(QWidget* parent) {
     breakdown_hdr_lbl_->setObjectName("govSectionHdr");
     svl->addWidget(breakdown_hdr_lbl_);
     type_breakdown_table_ = new QTableWidget(summary_page_);
-    type_breakdown_table_->setColumnCount(2);
+    type_breakdown_table_->setColumnCount(6);
     type_breakdown_table_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     configure_table(type_breakdown_table_);
     type_breakdown_table_->viewport()->setCursor(Qt::ArrowCursor);
@@ -388,9 +406,10 @@ void GovDataTreasuryPanel::retranslateUi() {
             {tr("CUSIP"), tr("TYPE"), tr("COUPON"), tr("MATURITY"), tr("BID"), tr("OFFER"), tr("EOD PRICE")});
     if (auctions_model_)
         auctions_model_->set_headers({tr("CUSIP"), tr("TYPE"), tr("TERM"), tr("AUCTION DATE"), tr("HIGH RATE"),
-                                      tr("HIGH PRICE"), tr("BID/COVER"), tr("OFFERING")});
+                                      tr("RATE BASIS"), tr("HIGH PRICE"), tr("BID/COVER"), tr("OFFERING")});
     if (type_breakdown_table_)
-        type_breakdown_table_->setHorizontalHeaderLabels({tr("TYPE"), tr("COUNT")});
+        type_breakdown_table_->setHorizontalHeaderLabels(
+            {tr("TYPE"), tr("COUNT"), tr("MIN COUPON"), tr("MAX COUPON"), tr("AVG COUPON"), tr("AVG PRICE")});
 
     if (tile_total_) {
         tile_total_->set_label(tr("TOTAL SECURITIES"));
@@ -400,9 +419,10 @@ void GovDataTreasuryPanel::retranslateUi() {
         tile_min_price_->set_label(tr("MIN PRICE"));
         tile_max_price_->set_label(tr("MAX PRICE"));
         tile_avg_price_->set_label(tr("AVG PRICE"));
-        // FedInvest's RATE column is the coupon, not a yield; bills (no coupon) are excluded.
-        const QString yield_sub = tr("coupon, excl. bills");
-        const QString price_sub = tr("per 100 face value");
+        // FedInvest's RATE column is the coupon, not a yield. Notes and bonds only: bills pay none, the coupon
+        // of TIPS is a real rate and that of FRNs floats (the table below has each type on its own).
+        const QString yield_sub = tr("notes and bonds, fixed coupon");
+        const QString price_sub = tr("notes and bonds, per 100 face value");
         tile_min_rate_->set_sub_label(yield_sub);
         tile_max_rate_->set_sub_label(yield_sub);
         tile_avg_rate_->set_sub_label(yield_sub);
@@ -507,8 +527,10 @@ void GovDataTreasuryPanel::request(quint64 run, const QString& key) {
         case Auctions: {
             command = QStringLiteral("treasury_auctions");
             const QString type = parts.value(3);
-            args << resolve_start(parts.value(1)).toString(Qt::ISODate) << resolve_end(parts.value(2)).toString(Qt::ISODate)
-                 << (type == QLatin1String("all") ? QString() : type) << QStringLiteral("50") << QStringLiteral("1");
+            // Without a page size the script answers with every auction of the range.
+            args << resolve_start(parts.value(1)).toString(Qt::ISODate)
+                 << resolve_end(parts.value(2)).toString(Qt::ISODate)
+                 << (type == QLatin1String("all") ? QString() : type);
             break;
         }
         case Summary:
@@ -604,18 +626,37 @@ QJsonObject GovDataTreasuryPanel::shape(Endpoint ep, const QJsonObject& data, co
                 if (!adate.isEmpty())
                     break;
             }
-            // Bills auction on a discount rate; notes/bonds on a yield. All arrive as fractions.
-            rows.append(QJsonObject{
-                {"cusip", gov::text(r.value("cusip"))},
-                {"type", gov::text(r.value("securityType"))},
-                {"term", gov::text(r.value("securityTerm"))},
-                {"date", adate},
-                {"rate", treasury_double(r, {"highDiscountRate", "highRate", "highYield", "highInvestmentRate"})},
-                {"price", treasury_double(r, {"highPrice"})},
-                {"btc", treasury_double(r, {"bidToCoverRatio"})},
-                {"offering", treasury_double(r, {"offeringAmount"})}});
+            // "securityType" files TIPS and FRNs under notes; "type" names them.
+            QString type = gov::text(r.value("type"));
+            if (type.isEmpty())
+                type = gov::text(r.value("securityType"));
+            // Bills are auctioned on a discount rate, notes and bonds on a yield, TIPS on a real yield,
+            // floating rate notes on a discount margin. All arrive as fractions.
+            QJsonValue rate = treasury_double(r, {"highRate", "highDiscountRate"});
+            QString basis = QStringLiteral("discount");
+            if (rate.isNull()) {
+                rate = treasury_double(r, {"highYield"});
+                basis = type == QLatin1String("TIPS") ? QStringLiteral("real") : QStringLiteral("yield");
+            }
+            if (rate.isNull()) {
+                rate = treasury_double(r, {"highDiscountMargin"});
+                basis = rate.isNull() ? QString() : QStringLiteral("margin"); // empty: no result yet
+            }
+            rows.append(QJsonObject{{"cusip", gov::text(r.value("cusip"))},
+                                    {"type", type},
+                                    {"term", gov::text(r.value("securityTerm"))},
+                                    {"date", adate},
+                                    {"rate", rate},
+                                    {"basis", basis},
+                                    {"price", treasury_double(r, {"highPrice"})},
+                                    {"btc", treasury_double(r, {"bidToCoverRatio"})},
+                                    {"offering", treasury_double(r, {"offeringAmount"})}});
         }
-        payload = QJsonObject{{"kind", "auctions"}, {"rows", rows}, {"start", start_iso}, {"end", end_iso}};
+        payload = QJsonObject{{"kind", "auctions"},
+                              {"rows", rows},
+                              {"start", start_iso},
+                              {"end", end_iso},
+                              {"truncated", data.value("truncated").toBool()}};
     } else {
         payload = data;
         payload.insert("kind", "summary");
@@ -645,7 +686,8 @@ void GovDataTreasuryPanel::render(const QJsonValue& payload) {
     } else if (kind == QLatin1String("auctions")) {
         populate_auctions(rows);
         content_stack_->setCurrentWidget(auctions_table_);
-        info_label_->setText(tr("%1 auctions · %2 – %3")
+        info_label_->setText((p.value("truncated").toBool() ? tr("Newest %1 auctions · %2 – %3, more in this range")
+                                                            : tr("%1 auctions · %2 – %3"))
                                  .arg(fmt::quantity(rows.size()),
                                       treasury_date_text(QDate::fromString(p.value("start").toString(), Qt::ISODate)),
                                       treasury_date_text(QDate::fromString(p.value("end").toString(), Qt::ISODate))));
@@ -692,11 +734,11 @@ void GovDataTreasuryPanel::populate_auctions(const QJsonArray& rows) {
 void GovDataTreasuryPanel::populate_summary(const QJsonObject& json) {
     tile_total_->set_value(fmt::quantity(gov::integer(json.value("total_securities"), 0)));
 
-    // Coupon rates of coupon-bearing securities (bills carry none and are left out by the script).
+    // Coupons of the notes and bonds, as are the prices below.
     const QJsonObject yield = json.value("yield_summary").toObject();
-    tile_min_rate_->set_value(treasury_pct(yield.value("min_rate")));
-    tile_max_rate_->set_value(treasury_pct(yield.value("max_rate")));
-    tile_avg_rate_->set_value(treasury_pct(yield.value("avg_rate")));
+    tile_min_rate_->set_value(treasury_coupon(yield.value("min_rate")));
+    tile_max_rate_->set_value(treasury_coupon(yield.value("max_rate")));
+    tile_avg_rate_->set_value(treasury_coupon(yield.value("avg_rate")));
 
     // EOD price, else the offer / bid quote; absent when FedInvest published no quotes.
     const QJsonObject price = json.value("price_summary").toObject();
@@ -706,16 +748,30 @@ void GovDataTreasuryPanel::populate_summary(const QJsonObject& json) {
 
     const QColor accent = colors::legible_color(QColor(kGovDataTreasuryColor));
     const QJsonObject types = json.value("security_types").toObject();
+    const QJsonObject by_type = json.value("by_type").toObject();
     {
         gov::TableFill fill(type_breakdown_table_, int(types.size()));
         int row = 0;
         for (auto it = types.begin(); it != types.end(); ++it, ++row) {
-            auto* name_item = new QTableWidgetItem(it.key());
+            // A TIPS coupon is paid on top of inflation, an FRN's is the current one.
+            QString name = it.key();
+            if (name.contains(QLatin1String("TIPS"), Qt::CaseInsensitive))
+                name = tr("%1 (real coupon)").arg(name);
+            else if (name.contains(QLatin1String("FRN"), Qt::CaseInsensitive))
+                name = tr("%1 (current rate)").arg(name);
+            auto* name_item = new QTableWidgetItem(name);
             name_item->setForeground(accent);
             type_breakdown_table_->setItem(row, 0, name_item);
-            auto* count_item = new QTableWidgetItem(fmt::quantity(gov::integer(it.value(), 0)));
-            count_item->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-            type_breakdown_table_->setItem(row, 1, count_item);
+            const QJsonObject figures = by_type.value(it.key()).toObject();
+            const QStringList cells{
+                fmt::quantity(gov::integer(it.value(), 0)), treasury_coupon(figures.value("min_rate")),
+                treasury_coupon(figures.value("max_rate")), treasury_coupon(figures.value("avg_rate")),
+                treasury_num(figures.value("avg_price"), 2)};
+            for (int c = 0; c < cells.size(); ++c) {
+                auto* item = new QTableWidgetItem(cells[c]);
+                item->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+                type_breakdown_table_->setItem(row, c + 1, item);
+            }
         }
     }
     LOG_DEBUG("GovTreasury", "Summary loaded");

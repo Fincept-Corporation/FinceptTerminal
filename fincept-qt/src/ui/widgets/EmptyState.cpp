@@ -2,6 +2,7 @@
 
 #include "ui/widgets/EmptyState.h"
 
+#include "core/i18n/MessageTexts.h"
 #include "core/logging/LogRedact.h"
 #include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
@@ -616,8 +617,9 @@ void EmptyState::set_glyph(const QString& glyph, Tone tone) {
     refit();
 }
 
-void EmptyState::set_title(const QString& title) {
+void EmptyState::set_title(const QString& given) {
     setter_used();
+    const QString title = i18n::message_text(given);
     if (title_->text() != title)
         title_->setText(title);
     refit();
@@ -627,8 +629,9 @@ QString EmptyState::title() const {
     return title_->text();
 }
 
-void EmptyState::set_message(const QString& text) {
+void EmptyState::set_message(const QString& given) {
     setter_used();
+    const QString text = i18n::message_text(given); // services and scripts write English
     if (message_->text() != text)
         message_->setText(text);
     refit();
@@ -797,8 +800,9 @@ int EmptyState::suggestion_count() const {
     return suggestions_shown_;
 }
 
-void EmptyState::set_note(const QString& text, Tone tone) {
+void EmptyState::set_note(const QString& given, Tone tone) {
     setter_used();
+    const QString text = i18n::message_text(given);
     const QString key = tone_key(tone);
     if (note_->text() != text)
         note_->setText(text);

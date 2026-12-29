@@ -75,6 +75,21 @@ class MARegression:
             p_values=p_values[1:]
         )
 
+    @staticmethod
+    def _prediction_margin_95(X, y, result, x_new) -> float:
+        """Half the width of the 95 % range for one new company.
+
+        1.96 standard deviations of the residuals would forget that a handful of comparables also leaves the line
+        itself uncertain: with six of them that range held the true value in 43 % of cases.
+        """
+        from scipy import stats
+        dof = len(y) - X.shape[1] - 1  # at least 1: linear_regression() refuses fewer observations
+        residuals = y - (result.intercept + X @ result.coefficients)
+        design = np.column_stack([np.ones(len(y)), X])
+        point = np.concatenate([[1.0], x_new])
+        leverage = float(point @ np.linalg.inv(design.T @ design) @ point)
+        return float(stats.t.ppf(0.975, dof) * np.sqrt(residuals @ residuals / dof * (1.0 + leverage)))
+
     def multiple_regression_valuation(self, comp_data: List[Dict[str, float]],
                                      subject_metrics: Dict[str, float]) -> Dict[str, Any]:
         """
@@ -94,14 +109,13 @@ class MARegression:
         subject_features = np.array([subject_metrics[feature] for feature in feature_names])
         predicted_value = result.intercept + np.dot(result.coefficients, subject_features)
 
-        residual_std = np.std(y - (result.intercept + X @ result.coefficients))
-        prediction_interval_95 = 1.96 * residual_std
+        margin = self._prediction_margin_95(X, y, result, subject_features)
 
         return {
             'predicted_value': float(predicted_value),
             'prediction_interval': {
-                'lower': float(predicted_value - prediction_interval_95),
-                'upper': float(predicted_value + prediction_interval_95)
+                'lower': float(predicted_value - margin),
+                'upper': float(predicted_value + margin)
             },
             'regression_statistics': {
                 'r_squared': result.r_squared,
@@ -206,13 +220,13 @@ class MARegression:
         predicted_synergy_pct = result.intercept + np.dot(result.coefficients, current_features)
 
         residual_std = np.std(y - (result.intercept + X @ result.coefficients))
-        confidence_interval = 1.96 * residual_std
+        margin = self._prediction_margin_95(X, y, result, current_features)
 
         return {
             'predicted_synergy_pct': float(predicted_synergy_pct),
             'confidence_interval_95': {
-                'lower': float(predicted_synergy_pct - confidence_interval),
-                'upper': float(predicted_synergy_pct + confidence_interval)
+                'lower': float(predicted_synergy_pct - margin),
+                'upper': float(predicted_synergy_pct + margin)
             },
             'model_quality': {
                 'r_squared': result.r_squared,

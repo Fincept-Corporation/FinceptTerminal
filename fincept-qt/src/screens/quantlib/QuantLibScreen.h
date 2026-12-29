@@ -1,8 +1,10 @@
 #pragma once
 
+#include "core/symbol/SymbolRef.h"
 #include "screens/common/ISectionLinked.h"
 #include "screens/common/IStatefulScreen.h"
 #include "services/quantlib/QuantLibAccess.h"
+#include "services/quantlib/QuantLibMarketFields.h"
 
 #include <QComboBox>
 #include <QDateTime>
@@ -16,6 +18,10 @@
 #include <QTimer>
 #include <QTreeWidget>
 #include <QWidget>
+
+namespace fincept::ui {
+class SymbolSearchBox;
+}
 
 namespace fincept::screens {
 
@@ -146,6 +152,19 @@ class QuantLibScreen : public QWidget, public IStatefulScreen, public fincept::s
     void update_exec_button();
     void flash_status(const QString& text);
 
+    // ── Market values in the request (QuantLibScreen_Market.cpp) ──
+    QWidget* create_market_row();
+    void retranslate_market_row();
+    /// Shown for the endpoints that price a single asset.
+    void update_market_row();
+    QVector<services::MarketField> market_fields_of(const QString& endpoint) const;
+    /// The symbol looked at last in the terminal, until the user picks one here.
+    void follow_symbol(const fincept::SymbolRef& ref);
+    /// Reads the symbol's price, volatility and interest rate for the endpoint on show. Not `by_user`: only in
+    /// place of the example's values.
+    void fill_from_market(bool by_user);
+    void on_market_inputs(const QString& endpoint, const services::MarketInputs& in, bool by_user);
+
     // Endpoint example bodies (the parameter form's defaults)
     static const QHash<QString, QString>& endpoint_examples();
 
@@ -164,6 +183,8 @@ class QuantLibScreen : public QWidget, public IStatefulScreen, public fincept::s
     /// persisted with the screen state so inputs survive restarts.
     QHash<QString, QJsonObject> last_bodies_;
     QStringList body_order_;
+    /// The fields of those bodies that came from the market.
+    QHash<QString, QHash<QString, services::MarketMark>> last_marks_;
     /// Endpoints the server answered 403 for this session, whatever the local
     /// tier table says (the server is authoritative).
     QSet<QString> pro_overrides_;
@@ -178,6 +199,13 @@ class QuantLibScreen : public QWidget, public IStatefulScreen, public fincept::s
     qint64 auto_paused_until_ms_ = 0; ///< no default runs until then (after a service / network error)
     QString view_endpoint_;       ///< endpoint the results pane's default view was built for
     QString plan_key_;            ///< signed-in / paid state the default views were built for
+
+    QString market_symbol_;          ///< market-data key ("AAPL", "EURUSD=X")
+    bool market_symbol_own_ = false; ///< picked here: the terminal's symbol is not followed any more
+    QString market_filled_;          ///< endpoint and symbol the form was filled for
+    QString market_pending_;         ///< endpoint whose values are being read
+    quint64 market_seq_ = 0;
+    bool run_when_filled_ = false; ///< its default run waits for them
 
     // Header
     QLabel* header_title_ = nullptr;
@@ -197,6 +225,11 @@ class QuantLibScreen : public QWidget, public IStatefulScreen, public fincept::s
     QComboBox* endpoint_combo_ = nullptr;
     QLabel* access_label_ = nullptr;
     QLabel* params_title_ = nullptr;
+    QWidget* market_row_ = nullptr;
+    QLabel* market_title_ = nullptr;
+    ui::SymbolSearchBox* market_box_ = nullptr;
+    QPushButton* market_btn_ = nullptr;
+    QLabel* market_note_ = nullptr;
     QuantLibParamForm* param_form_ = nullptr;
     QPushButton* exec_btn_ = nullptr;
 

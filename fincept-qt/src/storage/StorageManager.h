@@ -1,12 +1,14 @@
 #pragma once
 #include "core/result/Result.h"
+#include "storage/Retention.h"
 
+#include <QFuture>
 #include <QObject>
 #include <QString>
 #include <QStringList>
 #include <QVariantList>
 #include <QVector>
-#include <QFuture>
+
 #include <atomic>
 
 class QTimer;
@@ -59,6 +61,10 @@ class StorageManager : public QObject {
     /// Clears all QSettings (window geometry, perspectives, UI state).
     Result<void> clear_qsettings();
 
+    /// Deletes what else holds the user's data: every backup in the data folder, the user's own
+    /// too, and what crashes have left. Only for "delete everything".
+    Result<void> clear_copies();
+
     // ── Retention ────────────────────────────────────────────────────────────
     //
     // Several tables were append-only with no reader and no retention, so they
@@ -70,8 +76,9 @@ class StorageManager : public QObject {
     /// is independent and a failure in one is logged, not propagated (this runs
     /// unattended on a timer — one missing table must not stop the rest).
     ///
-    /// Policies: workflow_audit_log > 90 days, sync_outbox with attempts > 20
-    /// (dead-lettered), expired unified_cache.
+    /// Policies: sync_outbox with attempts > 20 (dead-lettered) and expired unified_cache
+    /// every time; the records in storage/Retention.h every few hours, after which free
+    /// pages go back to the file system.
     Result<void> prune_all();
 
     /// Dispatch `prune_all()` onto a worker thread. Never call `prune_all()`
@@ -112,6 +119,10 @@ class StorageManager : public QObject {
     std::atomic<bool> prune_running_{false};
     /// Held so aboutToQuit can join the sweep before the DBs are closed.
     QFuture<void> prune_future_;
+    std::atomic<bool> stop_pruning_{false}; ///< the application closes: finish the step at hand
+    // The sweep's own thread only.
+    Retention retention_;
+    qint64 retention_due_ms_ = 0;
 };
 
 } // namespace fincept

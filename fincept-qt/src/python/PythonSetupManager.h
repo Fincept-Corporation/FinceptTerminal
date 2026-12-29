@@ -25,8 +25,12 @@
 //
 // A lane failure never discards the other lane; markers are written per lane,
 // only after an install from exactly that requirements content succeeded.
+//
+// REPAIR (repair(), PythonSetupManager_Repair.cpp): checks the installed environments, sets a
+// damaged one aside, installs it anew through the same lanes and checks again.
 #pragma once
 
+#include <QDateTime>
 #include <QHash>
 #include <QList>
 #include <QMutex>
@@ -123,6 +127,37 @@ struct SetupProgress {
     int overall = 0;
 };
 
+/// What running the installed environments showed. check_status() only reads what the
+/// installer recorded, which stays as it is when files are damaged later: by an antivirus,
+/// a crash in the middle of a write, a package upgrade that does not fit.
+struct EnvironmentHealth {
+    enum class State {
+        NotChecked, // nothing known beyond check_status()
+        Checking,
+        Works,
+        Damaged,
+    };
+    State state = State::NotChecked;
+    QString problem;      // Damaged: which environment and what is wrong with it, for the user
+    QDateTime checked_at; // when the last check ended; invalid before the first
+};
+
+struct RepairOptions {
+    bool stop_programs = false; // the user agreed to stop what running_programs() names
+    bool rebuild_all = false;   // renew environments that work too: takes back package upgrades since the last install
+};
+
+enum class RepairStart {
+    Started,          // repair_finished() will tell how it ended
+    ProgramsRunning,  // nothing done: ask whether running_programs() may be stopped, then stop_programs
+    Busy,             // an install or a repair is going
+    NothingInstalled, // nothing to repair: run_setup()
+};
+
+namespace envrepair {
+struct Inspection;
+}
+
 class PythonSetupManager : public QObject {
     Q_OBJECT
   public:
@@ -198,6 +233,31 @@ class PythonSetupManager : public QObject {
     /// index mirrors are kept), CPU torch on Linux. Thread-safe.
     QProcessEnvironment uv_environment() const;
 
+    // ── Health and repair ────────────────────────────────────────────────────
+
+    /// What the last check found. Thread-safe.
+    EnvironmentHealth health() const;
+    /// Check the installed environments in the background: start each interpreter, import the
+    /// essentials, compare every package with its own file list. Takes seconds, with the full
+    /// library set on a slow disk up to a minute, and changes nothing. health_changed() tells.
+    /// Ignored while a check, an install or a repair is going; an install that starts ends it
+    /// and has it done again afterwards. Any thread.
+    void check_health();
+
+    /// Renew what is damaged and leave the rest alone: check, set the damaged environments
+    /// aside, install them anew at the versions they had (from the download cache if it can),
+    /// check again. When the install fails the old environment is put back. Returns at once;
+    /// the install reports like every run (progress_changed(), running_changed(), snapshot()),
+    /// the end through repair_finished(). GUI thread.
+    RepairStart repair(const RepairOptions& options = {});
+    bool is_repairing() const { return repairing_.load(); }
+    /// The terminal's Python programs that run from the environments now, by script name.
+    /// Without the market data service, which pauses and comes back by itself. GUI thread.
+    QStringList running_programs() const;
+    /// A repair is looking at the environments or moving them: start nothing from them now, it
+    /// can go on shortly. Thread-safe.
+    bool holds_programs() const { return holds_programs_.load(); }
+
     /// Locate a bundled requirements file (resources/ beside the exe, macOS
     /// Contents/Resources, FHS share/fincept-terminal/resources, dev tree). Cached; thread-safe.
     QString find_requirements_file(const QString& filename) const;
@@ -218,6 +278,10 @@ class PythonSetupManager : public QObject {
     void running_changed(bool running);
     /// A feature needs a library from the full set, which is not installed (see note_missing_module()).
     void libraries_missing(const QString& module, const QString& script);
+    /// health() changed.
+    void health_changed();
+    /// A repair has ended. `message` tells the user what was done, or why it did not work.
+    void repair_finished(bool success, const QString& message);
 
   private:
     explicit PythonSetupManager(QObject* parent = nullptr);
@@ -240,6 +304,7 @@ class PythonSetupManager : public QObject {
     void runtime_install_python();
     void runtime_done();
     void runtime_failed(const QString& error);
+    void start_lanes();
 
     // ── Package lanes (0 = trading / venv-numpy1, 1 = analytics / venv-numpy2) ─
     void lane_start(int lane);
@@ -260,6 +325,23 @@ class PythonSetupManager : public QObject {
     void maybe_finish_run();
     void finish_run(bool success, const QString& error);
 
+    // ── Health and repair (PythonSetupManager_Repair.cpp) ────────────────────
+    struct Repair;
+    void start_check();
+    void stop_check();
+    void on_checked(const envrepair::Inspection& found);
+    void continue_repair(const envrepair::Inspection& found);
+    /// Stops the programs that run from `dirs` (or waits for them), then sets `dirs` aside.
+    void free_and_replace(const QStringList& dirs, const QStringList& damaged_packages);
+    void replace(const QStringList& dirs, const QStringList& damaged_packages);
+    void on_set_aside(const QStringList& dirs, const QHash<QString, QString>& moved,
+                      const QStringList& damaged_packages);
+    void repair_run_ended(bool success, const QString& error);
+    void end_repair(bool success, const QString& message, bool tell = true);
+    /// Delete the folders a repair has set aside, in the background.
+    void tidy_up();
+    void remember_full_request();
+
     // ── Child processes ──────────────────────────────────────────────────────
     QProcess* start_step(const QString& program, const QStringList& args, const StepOptions& opts, LineFn on_line,
                          DoneFn on_done);
@@ -267,9 +349,9 @@ class PythonSetupManager : public QObject {
     bool retry_with_native_tls(const StepResult& r);
     /// True while the run identified by `generation` is current and not cancelled/finished.
     bool alive(quint64 generation) const;
-    /// Runs `fn` once the system-proxy probe has finished (or timed out).
+    /// Runs `fn` once it is known which proxy to use.
     void when_network_ready(std::function<void()> fn);
-    void detect_system_proxy();
+    void await_proxy();
     void network_ready();
 
     // ── Progress ─────────────────────────────────────────────────────────────
@@ -291,15 +373,14 @@ class PythonSetupManager : public QObject {
     static constexpr const char* kPythonVersion = "3.11.9";
     static constexpr const char* kUvVersion = "0.7.12";
 
-    // guards the caches, snapshot_, stage_fraction_, stage_weights_, system_proxy_
-    // and the missing-module bookkeeping
+    // guards the caches, snapshot_, stage_fraction_, stage_weights_ and the
+    // missing-module bookkeeping
     mutable QMutex mutex_;
     mutable QHash<QString, QString> req_path_cache_;
     mutable QHash<QString, QString> req_hash_cache_;
     SetupSnapshot snapshot_;
     std::array<double, kSetupStageCount> stage_fraction_{}; // real milestones only — drives overall %
     std::array<double, kSetupStageCount> stage_weights_{};  // the running scope's kSetupWeights*
-    QString system_proxy_;
     QString last_missing_module_;
     QSet<QString> reported_modules_;
 
@@ -316,6 +397,9 @@ class PythonSetupManager : public QObject {
     // root; if that fails it is retried once online.
     std::atomic<bool> repair_offline_done_{false};
 
+    std::atomic<bool> repairing_{false};
+    std::atomic<bool> holds_programs_{false};
+
     std::unique_ptr<Run> run_;
     quint64 generation_ = 0;
     bool pending_full_ = false; // a Full request is waiting for the current Essentials run to end
@@ -324,6 +408,16 @@ class PythonSetupManager : public QObject {
     QNetworkAccessManager* nam_ = nullptr;
     QPointer<QNetworkReply> download_reply_;
     QList<QPointer<QProcess>> live_procs_;
+
+    EnvironmentHealth health_;                      // under mutex_
+    EnvironmentHealth::State known_health_{};       // under mutex_: health_.state before the check going on
+    std::shared_ptr<Repair> repair_;                // the repair going on
+    std::shared_ptr<std::atomic<bool>> check_stop_; // the check going on; raised to end it
+    bool check_asked_ = false;                      // an install ended a check, which is made up for afterwards
+    std::shared_ptr<std::atomic<bool>> tidy_stop_;  // tidy_up() at work
+    QStringList uncached_packages_;                 // the next run fetches these anew instead of from the cache
+    QString damage_told_;                           // the problem the user has been told about
+    bool setup_asked_ = false;                      // run_setup() was called while a repair held the environments
 };
 
 } // namespace fincept::python

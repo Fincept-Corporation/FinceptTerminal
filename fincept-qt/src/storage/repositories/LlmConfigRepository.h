@@ -16,7 +16,7 @@ struct LlmConfig {
 
 struct LlmGlobalSettings {
     double temperature = 0.7;
-    int max_tokens = 4096;
+    int max_tokens = 0; // 0 = no limit set: the model's own applies
     QString system_prompt;
     int max_tool_rounds = 40;
 };
@@ -41,7 +41,10 @@ class LlmConfigRepository : public BaseRepository<LlmConfig> {
     // Provider configs
     Result<QVector<LlmConfig>> list_providers();
     Result<LlmConfig> get_active_provider();
+    /// Without a key in `c`, the stored one stays: it may only have been unreadable.
     Result<void> save_provider(const LlmConfig& c);
+    /// Forget the provider's key; the user emptied the field that showed it.
+    Result<void> clear_provider_key(const QString& provider);
     Result<void> set_active(const QString& provider);
     Result<void> delete_provider(const QString& provider);
 

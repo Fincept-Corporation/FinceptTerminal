@@ -14,19 +14,36 @@ class CollarMechanism:
     def __init__(self, announcement_price: float,
                  target_shares: float,
                  base_exchange_ratio: float):
+        if not (announcement_price > 0 and base_exchange_ratio > 0):
+            raise ValueError("The acquirer's price at announcement and the exchange ratio have to be above zero")
         self.announcement_price = announcement_price
         self.target_shares = target_shares
         self.base_exchange_ratio = base_exchange_ratio
+
+    def _ratio_at(self, price: float, floor_price: Optional[float], cap_price: Optional[float]):
+        """(exchange ratio, active edge or None) when the deal closes at the acquirer price `price`.
+
+        Inside the collar the agreed ratio applies. Outside it the ratio moves, so that a target share stays
+        worth what it is at the floor or at the cap: at an edge both rules give the same ratio.
+        """
+        if floor_price and price < floor_price:
+            return self.base_exchange_ratio * floor_price / price, "floor_active"
+        if cap_price and price > cap_price:
+            return self.base_exchange_ratio * cap_price / price, "cap_active"
+        return self.base_exchange_ratio, None
 
     def fixed_collar(self, floor_price: float,
                     cap_price: float,
                     price_scenarios: Optional[List[float]] = None) -> Dict[str, Any]:
         """
-        Fixed collar: Exchange ratio adjusts to maintain value within price band
+        Fixed collar: fixed exchange ratio inside the price band, fixed value outside it
 
         If acquirer price falls below floor: ratio increases (more shares)
         If acquirer price rises above cap: ratio decreases (fewer shares)
         """
+
+        if not 0 <= floor_price < cap_price:
+            raise ValueError("The price floor has to be below the price cap")
 
         if price_scenarios is None:
             price_scenarios = np.linspace(
@@ -36,21 +53,10 @@ class CollarMechanism:
             ).tolist()
 
         scenarios = []
-        base_value = self.base_exchange_ratio * self.announcement_price
 
         for price in price_scenarios:
-            if price < floor_price:
-                effective_ratio = base_value / floor_price
-                value_per_share = floor_price
-                protection_type = "floor_active"
-            elif price > cap_price:
-                effective_ratio = base_value / cap_price
-                value_per_share = cap_price
-                protection_type = "cap_active"
-            else:
-                effective_ratio = self.base_exchange_ratio
-                value_per_share = price
-                protection_type = "within_collar"
+            effective_ratio, edge = self._ratio_at(price, floor_price, cap_price)
+            protection_type = edge or "within_collar"
 
             actual_value = effective_ratio * price
 
@@ -87,7 +93,7 @@ class CollarMechanism:
                        max_exchange_ratio: float,
                        price_scenarios: Optional[List[float]] = None) -> Dict[str, Any]:
         """
-        Floating collar: Exchange ratio bounded, value floats with stock price
+        Floating collar: the ratio moves to keep the agreed value, within bounds
 
         Min ratio: Floor on shares received (downside protection for target)
         Max ratio: Cap on shares issued (dilution protection for acquirer)
@@ -101,16 +107,16 @@ class CollarMechanism:
             ).tolist()
 
         scenarios = []
+        base_value = self.base_exchange_ratio * self.announcement_price
 
         for price in price_scenarios:
-            if self.base_exchange_ratio < min_exchange_ratio:
-                effective_ratio = min_exchange_ratio
+            wanted_ratio = base_value / price
+            effective_ratio = min(max(wanted_ratio, min_exchange_ratio), max_exchange_ratio)
+            if wanted_ratio < min_exchange_ratio:
                 protection_type = "floor_active"
-            elif self.base_exchange_ratio > max_exchange_ratio:
-                effective_ratio = max_exchange_ratio
+            elif wanted_ratio > max_exchange_ratio:
                 protection_type = "cap_active"
             else:
-                effective_ratio = self.base_exchange_ratio
                 protection_type = "within_collar"
 
             value_per_share = effective_ratio * price
@@ -159,19 +165,10 @@ class CollarMechanism:
             ).tolist()
 
         scenarios = []
-        base_value = self.base_exchange_ratio * self.announcement_price
 
         for price in price_scenarios:
-            protection_type = "no_protection"
-
-            if floor_price and price < floor_price:
-                effective_ratio = base_value / floor_price
-                protection_type = "floor_active"
-            elif cap_price and price > cap_price:
-                effective_ratio = base_value / cap_price
-                protection_type = "cap_active"
-            else:
-                effective_ratio = self.base_exchange_ratio
+            effective_ratio, edge = self._ratio_at(price, floor_price, cap_price)
+            protection_type = edge or "no_protection"
 
             value_per_share = effective_ratio * price
             total_deal_value = value_per_share * self.target_shares
@@ -421,13 +418,15 @@ def main():
                 floor_price=floor_price,
                 cap_price=cap_price
             )
+            analysis['notes'] = ["Between the floor and the cap the exchange ratio is fixed. Outside, the ratio moves "
+                                 "and a target share stays worth what it is at the floor or at the cap."]
             if not shares_given:
                 for sc in analysis.get('scenarios', []):
                     sc.pop('total_deal_value', None)
                     sc.pop('total_shares_issued', None)
                     sc.pop('shares_issued', None)
                 analysis['missing_inputs'] = ['target_shares']
-                analysis['notes'] = ["Total deal value and shares issued need the target's shares outstanding."]
+                analysis['notes'].append("Total deal value and shares issued need the target's shares outstanding.")
 
             result = {"success": True, "data": analysis}
             print(json.dumps(result))

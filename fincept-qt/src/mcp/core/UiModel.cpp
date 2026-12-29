@@ -46,6 +46,7 @@
 #include <QPushButton>
 #include <QRadioButton>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QScrollBar>
 #include <QSpinBox>
 #include <QSplitter>
@@ -83,6 +84,20 @@ QString short_text(const QString& s, int max_chars) {
     return common::clip(plain_text(s), max_chars);
 }
 
+/// The hidden root being read (WalkOptions::behind); null at any other time.
+QWidget*& read_behind() {
+    static QWidget* root = nullptr;
+    return root;
+}
+
+/// Does a person see `w` — or would, with the panel being read in front?
+bool shown(const QWidget* w) {
+    if (w->isVisible())
+        return true;
+    const QWidget* root = read_behind();
+    return root && root->isAncestorOf(w) && w->isVisibleTo(root);
+}
+
 bool is_heading_label(const QLabel* l) {
     const QString on = l->objectName().toLower();
     if (on.contains(QLatin1String("title")) || on.contains(QLatin1String("heading")) ||
@@ -113,7 +128,7 @@ QLayout* containing_layout(QLayout* root, QWidget* w) {
 
 QLabel* short_label(QWidget* w) {
     auto* l = qobject_cast<QLabel*>(w);
-    if (!l || !l->isVisible())
+    if (!l || !shown(l))
         return nullptr;
     const QString t = plain_text(l->text()).trimmed();
     if (t.isEmpty() || t.size() > 48)
@@ -128,7 +143,7 @@ QLabel* label_for(QWidget* w) {
     if (!parent)
         return nullptr;
     for (QObject* o : parent->children()) {
-        if (auto* l = qobject_cast<QLabel*>(o); l && l->buddy() == w && l->isVisible())
+        if (auto* l = qobject_cast<QLabel*>(o); l && l->buddy() == w && shown(l))
             return l;
     }
     QLayout* layout = containing_layout(parent->layout(), w);
@@ -136,7 +151,7 @@ QLabel* label_for(QWidget* w) {
         return nullptr;
     if (auto* form = qobject_cast<QFormLayout*>(layout)) {
         if (auto* l = qobject_cast<QLabel*>(form->labelForField(w)))
-            return l->isVisible() ? l : nullptr;
+            return shown(l) ? l : nullptr;
         return nullptr;
     }
     if (auto* grid = qobject_cast<QGridLayout*>(layout)) {
@@ -211,7 +226,7 @@ bool value_like(const QString& s) {
 int shown_text_labels(const QWidget* container) {
     int n = 0;
     for (const QLabel* l : container->findChildren<QLabel*>(Qt::FindDirectChildrenOnly)) {
-        if (l->isVisible() && !plain_text(l->text()).trimmed().isEmpty() && ++n > 2)
+        if (shown(l) && !plain_text(l->text()).trimmed().isEmpty() && ++n > 2)
             break;
     }
     return n;
@@ -223,7 +238,7 @@ int shown_text_labels(QLayout* layout) {
     for (int i = 0; layout && i < layout->count(); ++i) {
         QLayoutItem* item = layout->itemAt(i);
         auto* l = item ? qobject_cast<QLabel*>(item->widget()) : nullptr;
-        if (l && l->isVisible() && !plain_text(l->text()).trimmed().isEmpty() && ++n > 2)
+        if (l && shown(l) && !plain_text(l->text()).trimmed().isEmpty() && ++n > 2)
             break;
     }
     return n;
@@ -244,7 +259,7 @@ bool lone_label_pair(QWidget* a, QWidget* b) {
 /// The first short visible label in `w` (or `w` itself) that holds a letter —
 /// a section header's title ("GLOBAL INDICES"), not a count or an icon.
 QLabel* first_title_in(QWidget* w) {
-    if (!w || !w->isVisible() || qobject_cast<QAbstractItemView*>(w) || qobject_cast<QAbstractButton*>(w))
+    if (!w || !shown(w) || qobject_cast<QAbstractItemView*>(w) || qobject_cast<QAbstractButton*>(w))
         return nullptr;
     auto usable = [](QLabel* l) -> bool {
         if (!short_label(l))
@@ -905,7 +920,7 @@ std::optional<Node> describe_widget(QWidget* w, Detail detail) {
         if (n.name.isEmpty()) {
             QStringList texts;
             for (QLabel* l : w->findChildren<QLabel*>()) {
-                if (!l->isVisible())
+                if (!shown(l))
                     continue;
                 const QString t = plain_text(l->text()).simplified();
                 if (!t.isEmpty())
@@ -1013,7 +1028,7 @@ void push_cell_controls(QAbstractItemView* view, int depth, WalkCtx& ctx) {
 }
 
 void walk(QWidget* w, int depth, WalkCtx& ctx) {
-    if (ctx.truncated || !w || !w->isVisible() || is_hidden_from_agents(w) || skipped_class(w) ||
+    if (ctx.truncated || !w || !shown(w) || is_hidden_from_agents(w) || skipped_class(w) ||
         ctx.opt->exclude.contains(w) || out_of_time(ctx))
         return;
 
@@ -1155,6 +1170,8 @@ QList<Node> collect_nodes(QWidget* root, const WalkOptions& opt, bool* truncated
     ctx.cap = opt.query.isEmpty() ? std::max(1, opt.max_nodes) : kMaxQueryWalk;
     ctx.clock.start();
     ctx.scope = location_scope(root);
+    read_behind() = opt.behind ? root : nullptr;
+    const auto front_again = qScopeGuard([]() { read_behind() = nullptr; });
     if (root) {
         const int d = std::max(0, opt.base_depth);
         if (qobject_cast<QMenu*>(root) || is_leaf_control(root)) {
@@ -1218,8 +1235,8 @@ QList<Node> collect_nodes(QWidget* root, const WalkOptions& opt, bool* truncated
                 int scanned = 0;
                 for_each_view_row(view, 0, [&](int r, const QModelIndex& first) {
                     // Bounded in rows AND in time across every table of the scope.
-                    if (++scanned > kMaxRowScan ||
-                        ((scanned & 255) == 0 && scan_clock.elapsed() > kQueryScanBudgetMs)) {
+                    ++scanned;
+                    if (scanned > kMaxRowScan || ((scanned & 255) == 0 && scan_clock.elapsed() > kQueryScanBudgetMs)) {
                         n.scan_capped = true;
                         return false;
                     }

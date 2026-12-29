@@ -1,20 +1,22 @@
 #include "screens/fno/BuilderSubTab.h"
 
+#include "core/i18n/MessageTexts.h"
 #include "core/logging/Logger.h"
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
 #include "screens/fno/BuilderAnalyticsRibbon.h"
 #include "screens/fno/FnoFormat.h"
 #include "screens/fno/LegEditorTable.h"
-#include "screens/fno/OrderConfirmDialog.h"
 #include "screens/fno/PayoffStripWidget.h"
+#include "screens/fno/StrategyOrderFlow.h"
 #include "screens/fno/TemplateToolbar.h"
+#include "services/options/ChainMath.h"
 #include "services/options/OptionChainService.h"
+#include "services/options/OptionExpiry.h"
 #include "services/options/StrategyAnalytics.h"
+#include "services/options/StrategyOrders.h"
 #include "services/options/StrategyTemplates.h"
 #include "storage/repositories/StrategiesRepository.h"
-#include "trading/AccountManager.h"
-#include "trading/OrderSourceCapture.h"
 #include "trading/UnifiedTrading.h"
 #include "trading/instruments/InstrumentService.h"
 #include "ui/formatting/FormatWidgets.h"
@@ -35,35 +37,25 @@
 #include <QShowEvent>
 #include <QSpinBox>
 #include <QStackedWidget>
+#include <QTimeZone>
 #include <QToolButton>
 #include <QVBoxLayout>
 
+#include <algorithm>
 #include <cmath>
-#include <exception>
 
 namespace fincept::screens::fno {
 
 namespace {
 
-/// ATM implied vol (decimal) for a chain snapshot, averaging the CE/PE pair on
-/// the ATM row. Returns 0 when the Greeks worker hasn't solved the row yet.
-///
-/// PayoffComputeOptions::fallback_iv defaults to a hard-coded 0.20 — leaving it
-/// there prices every leg that has no captured IV, *and* the whole probability-
-/// of-profit integral, at 20% vol regardless of the underlying. That is wildly
-/// wrong for BANKNIFTY (typically 2×) and equally wrong the other way for a
-/// low-vol index. Seed it from the live chain instead.
-double atm_iv_of(const fincept::services::options::OptionChain& chain) {
-    for (const auto& row : chain.rows) {
-        if (!row.is_atm)
-            continue;
-        if (row.ce_iv > 0 && row.pe_iv > 0)
-            return 0.5 * (row.ce_iv + row.pe_iv);
-        if (row.ce_iv > 0)
-            return row.ce_iv;
-        return row.pe_iv;
-    }
-    return 0.0;
+/// Live premium of a leg's own contract; 0 when the chain on screen does not carry it, or
+/// has no price for it.
+double fnobuilder_live_premium(const fincept::services::options::OptionChain& chain,
+                               const fincept::services::options::StrategyLeg& leg) {
+    const auto* row = fincept::services::options::chain_math::leg_row(chain, leg);
+    if (!row)
+        return 0.0;
+    return leg.type == fincept::trading::InstrumentType::CE ? row->ce_quote.ltp : row->pe_quote.ltp;
 }
 
 /// Fill in any leg whose lot size the chain didn't carry (Fyers' options-chain
@@ -84,7 +76,7 @@ void backfill_lot_sizes(QVector<fincept::services::options::StrategyLeg>& legs,
     auto& insts = fincept::trading::InstrumentService::instance();
     int shared_lot = 0;
     const auto siblings =
-        insts.find_options_for_underlying(chain.broker_id, chain.underlying, chain.expiry, QStringLiteral("NFO"));
+        insts.find_options_for_underlying(chain.broker_id, chain.underlying, chain.expiry, chain.exchange);
     for (const auto& in : siblings) {
         if (in.lot_size > 0) {
             shared_lot = in.lot_size;
@@ -95,12 +87,16 @@ void backfill_lot_sizes(QVector<fincept::services::options::StrategyLeg>& legs,
         if (leg.lot_size > 0)
             continue;
         if (!leg.symbol.isEmpty()) {
-            if (auto inst = insts.find(leg.symbol, QStringLiteral("NFO"), chain.broker_id); inst && inst->lot_size > 0) {
+            if (auto inst = insts.resolve(leg.symbol, chain.broker_id); inst && inst->lot_size > 0) {
                 leg.lot_size = inst->lot_size;
                 continue;
             }
         }
-        if (shared_lot > 0)
+        // A saved leg may belong to another underlying, with another lot size.
+        const bool on_chain = leg.symbol.isEmpty() ||
+                              (fincept::services::options::same_expiry(leg.expiry, chain.expiry) &&
+                               fincept::services::options::chain_math::symbol_names(leg.symbol, chain.underlying));
+        if (shared_lot > 0 && on_chain)
             leg.lot_size = shared_lot;
     }
 }
@@ -146,6 +142,7 @@ using fincept::services::options::Strategy;
 using fincept::services::options::StrategyAnalytics;
 using fincept::services::options::StrategyInstantiationOptions;
 using fincept::services::options::StrategyLeg;
+using fincept::services::options::StrategyOrderLeg;
 using fincept::services::options::analytics::PayoffComputeOptions;
 using namespace fincept::ui;
 
@@ -172,14 +169,22 @@ BuilderSubTab::BuilderSubTab(QWidget* parent) : QWidget(parent) {
         // row used to be a strike-0 scratch leg with no way to edit its strike, so it
         // distorted the payoff and could never be completed. Strike and Type are now
         // editable in the table. A lot size the chain can't supply stays 0 - never
-        // defaulted to 1, which would have dispatched ONE UNIT for "1 lot"; the
-        // pre-flight check in on_trade_clicked() refuses such a row.
+        // defaulted to 1, which would have dispatched ONE UNIT for "1 lot"; order_legs()
+        // refuses such a row.
         legs_view_->leg_model()->append_blank_leg();
     });
     connect(legs_view_->leg_model(), &LegEditorModel::legs_changed, this, &BuilderSubTab::on_legs_changed);
     connect(save_btn_, &QPushButton::clicked, this, &BuilderSubTab::on_save_clicked);
     connect(load_btn_, &QToolButton::clicked, this, &BuilderSubTab::on_load_clicked);
-    connect(trade_btn_, &QPushButton::clicked, this, &BuilderSubTab::on_trade_clicked);
+    connect(trade_btn_, &QPushButton::clicked, this, &BuilderSubTab::trade_all);
+    orders_ = new StrategyOrderFlow(this);
+    connect(orders_, &StrategyOrderFlow::busy_changed, this, [this]() { update_trade_button_state(); });
+    connect(orders_, &StrategyOrderFlow::margin_known, this,
+            [this](const fincept::services::options::StrategyMargin& margin) {
+                using Basis = fincept::services::options::StrategyMargin::Basis;
+                if (margin.basis != Basis::None)
+                    ribbon_->set_margin(margin.required, /*estimated*/ margin.basis == Basis::SumOfLegs);
+            });
 
     connect(&OptionChainService::instance(), &OptionChainService::chain_published, this,
             [this](const OptionChain& chain) {
@@ -319,7 +324,7 @@ void BuilderSubTab::setup_ui() {
     foot_lay->addWidget(pe_oi_label_);
     foot_lay->addSpacing(16);
 
-    trade_btn_ = new QPushButton(tr("TRADE ALL (PAPER)"), footer);
+    trade_btn_ = new QPushButton(tr("TRADE ALL"), footer);
     trade_btn_->setObjectName("fnoTradeBtn");
     trade_btn_->setProperty("fincept_agent_risk", "order");
     trade_btn_->setEnabled(false);
@@ -332,7 +337,7 @@ void BuilderSubTab::setup_ui() {
     save_btn_->setAccessibleName(tr("Save strategy"));
     load_btn_->setAccessibleName(tr("Load or delete a saved strategy"));
     days_to_target_spin_->setAccessibleName(tr("Days to target date"));
-    trade_btn_->setAccessibleName(tr("Trade all active legs as paper orders"));
+    trade_btn_->setAccessibleName(tr("Trade all active legs, on paper or live"));
     setTabOrder(toolbar_, legs_view_);
     setTabOrder(legs_view_, save_btn_);
     setTabOrder(save_btn_, load_btn_);
@@ -462,9 +467,26 @@ void BuilderSubTab::update_body() {
 }
 
 double BuilderSubTab::rate_for_chain() const {
+    if (last_chain_.rate > 0)
+        return last_chain_.rate;
     // The free delayed chain is a US chain: price it on the US curve, as Databento's.
     const QString b = last_chain_.broker_id;
     return OptionChainService::instance().risk_free_rate_for(fno_is_us_source(b) ? QStringLiteral("databento") : b);
+}
+
+PayoffComputeOptions BuilderSubTab::payoff_options() const {
+    PayoffComputeOptions opts;
+    opts.current_spot = last_chain_.spot;
+    opts.days_to_target = days_to_target_spin_ ? days_to_target_spin_->value() : 0;
+    opts.risk_free_rate = rate_for_chain();
+    opts.carry = last_chain_.carry;
+    opts.fallback_iv = fincept::services::options::chain_math::atm_iv(last_chain_);
+    opts.venue = fno_expiry_venue(last_chain_.broker_id);
+    // From the moment the quotes are from: in the evening the chain still holds the closing
+    // prices, and "today's curve" has to pass through them.
+    if (last_chain_.timestamp_ms > 0)
+        opts.now = QDateTime::fromMSecsSinceEpoch(last_chain_.timestamp_ms, QTimeZone::UTC);
+    return opts;
 }
 
 void BuilderSubTab::showEvent(QShowEvent* e) {
@@ -518,7 +540,7 @@ void BuilderSubTab::retranslateUi() {
         pe_key_->setText(tr("PE OI"));
     // Re-applies the TRADE button text + its enabled/tooltip state.
     if (trade_btn_)
-        trade_btn_->setText(tr("TRADE ALL (PAPER)"));
+        trade_btn_->setText(tr("TRADE ALL"));
     update_trade_button_state();
 }
 
@@ -545,7 +567,8 @@ void BuilderSubTab::on_template_chosen(const QString& template_id, const Strateg
     }
     auto r = fincept::services::options::instantiate(*tpl, last_chain_, options);
     if (r.is_err()) {
-        QMessageBox::warning(this, tr("Could not build strategy"), QString::fromStdString(r.error()));
+        QMessageBox::warning(this, tr("Could not build strategy"),
+                             i18n::message_text(QString::fromStdString(r.error())));
         return;
     }
     auto legs = r.value().legs;
@@ -560,6 +583,7 @@ void BuilderSubTab::on_template_chosen(const QString& template_id, const Strateg
 void BuilderSubTab::on_legs_changed() {
     if (!applying_default_)
         default_legs_ = false; // the user's strategy now
+    ribbon_->clear_margin();   // it was for the legs before
     refresh_analytics();
 }
 
@@ -589,20 +613,13 @@ void BuilderSubTab::refresh_analytics() {
         update_trade_button_state();
         return;
     }
-    Strategy s = current_strategy();
+    namespace an = fincept::services::options::analytics;
+    const Strategy s = current_strategy();
+    const PayoffComputeOptions opts = payoff_options();
+    const StrategyAnalytics a = an::compute_all(s, last_chain_, opts);
+    const auto curve = an::compute_payoff(an::with_chain_ivs(s, last_chain_), opts);
 
-    PayoffComputeOptions opts;
-    opts.current_spot = last_chain_.spot;
-    opts.days_to_target = days_to_target_spin_ ? days_to_target_spin_->value() : 0;
-    opts.risk_free_rate = rate_for_chain();
-    if (const double atm_iv = atm_iv_of(last_chain_); atm_iv > 0)
-        opts.fallback_iv = atm_iv;
-
-    auto curve = fincept::services::options::analytics::compute_payoff(s, opts);
-    auto bes = fincept::services::options::analytics::compute_breakevens(curve);
-    auto a = fincept::services::options::analytics::compute_all(s, last_chain_, opts);
-
-    chart_->set_payoff(curve, last_chain_.spot, bes);
+    chart_->set_payoff(curve, last_chain_.spot, a.breakevens);
     ribbon_->update_from(s, a);
     update_trade_button_state();
 }
@@ -613,235 +630,149 @@ void BuilderSubTab::update_trade_button_state() {
     for (const auto& l : legs)
         if (l.is_active && l.lots != 0)
             ++active;
-    const bool delayed = last_chain_.broker_id == fno_free_source();
-    const bool ok = active > 0 && !last_chain_.rows.isEmpty() && !delayed;
+    const bool analysis_only = fno_is_us_source(last_chain_.broker_id);
+    const bool ok = active > 0 && !last_chain_.rows.isEmpty() && !analysis_only && !orders_->busy();
     trade_btn_->setEnabled(ok);
-    trade_btn_->setToolTip(delayed ? tr("Delayed US quotes (Cboe) are for analysis — paper or live orders need a "
-                                        "broker's chain (Equity Trading > Accounts).")
-                           : ok    ? tr("Place all active legs as paper orders.")
-                                   : tr("Build a strategy first — Trade All needs at least one active leg."));
-}
-
-namespace {
-// Resolve the trading account for the chain's broker so Builder strategy trades
-// land in the SAME paper portfolio as the chain's right-click Buy/Sell (one
-// unified F&O blotter), rather than a disconnected standalone "F&O Paper"
-// portfolio. Prefer an active account, else the first configured one. Mirrors
-// ChainSubTab::find_account_for_broker.
-QString find_account_for_broker(const QString& broker_id) {
-    auto accounts = fincept::trading::AccountManager::instance().list_accounts(broker_id);
-    for (const auto& acct : accounts)
-        if (acct.is_active)
-            return acct.account_id;
-    return accounts.isEmpty() ? QString{} : accounts[0].account_id;
-}
-
-// Contract identity for a PAPER order, mirroring ChainSubTab::on_order_requested so a
-// Builder basket and a right-click Buy/Sell on the same strike land on ONE position.
-// The paper layer keys positions by the BARE broker symbol (no "NSE:"/"NFO:" exchange
-// prefix, no -CE/-PE segment suffix): that is the key the live quote feed publishes
-// under, so a prefixed symbol never marks to market and never nets with the chain's
-// positions. Fyers chain legs carry the native "NSE:..." spelling, which is what
-// leg.symbol held here before.
-struct FnoBuilderPaperContract {
-    QString symbol;
-    QString exchange;
-};
-
-FnoBuilderPaperContract fno_builder_paper_contract(const QString& broker_id, const QString& leg_symbol) {
-    FnoBuilderPaperContract pc{leg_symbol, QStringLiteral("NFO")};
-    if (auto inst = fincept::trading::InstrumentService::instance().find(leg_symbol, QStringLiteral("NFO"), broker_id)) {
-        if (!inst->brsymbol.isEmpty())
-            pc.symbol = inst->brsymbol;
-        if (!inst->brexchange.isEmpty())
-            pc.exchange = inst->brexchange;
+    trade_btn_->setToolTip(analysis_only ? tr("US option chains are for analysis here — paper or live orders need a "
+                                              "broker's chain (Equity Trading > Accounts).")
+                           : orders_->busy() ? tr("A strategy is on its way. Its result comes first.")
+                           : ok ? tr("Trade all active legs in one go. The account, on paper or live, is chosen "
+                                     "in the next step.")
+                                : tr("Build a strategy first — Trade All needs at least one active leg."));
+    if (const QString text = basket_text(); text != told_basket_) {
+        told_basket_ = text;
+        emit basket_changed(text);
     }
-    if (const int c = pc.symbol.indexOf(QLatin1Char(':')); c >= 0)
-        pc.symbol = pc.symbol.mid(c + 1);
-    for (const auto& suf :
-         {QStringLiteral("-CE"), QStringLiteral("-PE"), QStringLiteral("-FUT"), QStringLiteral("-EQ")}) {
-        if (pc.symbol.endsWith(suf)) {
-            pc.symbol.chop(int(suf.size()));
-            break;
-        }
-    }
-    return pc;
 }
-} // namespace
 
-void BuilderSubTab::on_trade_clicked() {
-    using namespace fincept::trading;
-    const auto& legs = legs_view_->leg_model()->legs();
-    if (legs.isEmpty() || last_chain_.rows.isEmpty() || last_chain_.broker_id == fno_free_source())
-        return; // nothing to trade, or delayed quotes (never an order source)
-    Strategy s = current_strategy();
-
-    // ── Pre-flight contract validation (money-loss guard) ────────────────────
-    // A leg reaches the basket from three places: the chain's left-click (fully
-    // resolved), a template instantiation, and TemplateToolbar's "+ ADD LEG"
-    // (a blank leg with lot_size = 1 and no symbol). Submitting the blank one
-    // sends quantity = |lots| × 1 — a ONE UNIT order where the user asked for
-    // one lot — and an empty symbol the broker will either reject or, worse,
-    // mis-route. Refuse the whole basket instead of silently placing part of it.
+QString BuilderSubTab::order_legs(const QVector<StrategyLeg>& legs, QVector<StrategyOrderLeg>& orders) const {
+    namespace opt = fincept::services::options;
+    orders.clear();
     QStringList invalid;
-    int placeable = 0;
+    int number = 0;
     for (const auto& leg : legs) {
         if (!leg.is_active || leg.lots == 0)
             continue;
-        ++placeable;
-        const QString label = leg.symbol.isEmpty()
-                                  ? tr("row %1 (%2)")
-                                        .arg(placeable)
-                                        .arg(fincept::services::options::format_strike(leg.strike))
-                                  : leg.symbol;
-        if (leg.symbol.isEmpty())
+        ++number;
+        const QString label =
+            leg.symbol.isEmpty() ? tr("row %1 (%2)").arg(number).arg(opt::format_strike(leg.strike)) : leg.symbol;
+        const auto* row = opt::chain_math::leg_row(last_chain_, leg);
+        StrategyOrderLeg o;
+        o.contract = opt::order_contract(last_chain_.broker_id, leg.symbol, last_chain_.exchange);
+        o.buy = leg.lots > 0;
+        o.lots = std::abs(leg.lots);
+        o.lot_size = o.contract.lot_size > 0 ? o.contract.lot_size : leg.lot_size;
+        if (leg.symbol.isEmpty()) {
             invalid.append(tr("%1 — no contract symbol").arg(label));
-        else if (leg.lot_size <= 0)
+            continue;
+        }
+        if (o.lot_size <= 0) {
+            // Never a lot size of 1 instead: one unit would go out for one lot.
             invalid.append(tr("%1 — lot size not resolved").arg(label));
-        else if (leg.type != fincept::trading::InstrumentType::CE &&
-                 leg.type != fincept::trading::InstrumentType::PE && leg.type != fincept::trading::InstrumentType::FUT)
-            invalid.append(tr("%1 — instrument type not set").arg(label));
+            continue;
+        }
+        if (!row) {
+            invalid.append(
+                tr("%1 — not in the chain on screen (%2 %3)").arg(label, last_chain_.underlying, last_chain_.expiry));
+            continue;
+        }
+        const auto& quote = leg.type == fincept::trading::InstrumentType::CE ? row->ce_quote : row->pe_quote;
+        if (!(quote.ltp > 0)) {
+            invalid.append(tr("%1 — no live premium").arg(label));
+            continue;
+        }
+        o.last = quote.ltp;
+        o.bid = quote.bid;
+        o.ask = quote.ask;
+        o.token = leg.instrument_token;
+        o.most = fincept::trading::UnifiedTrading::largest_order(o.contract.symbol, o.contract.exchange);
+        orders.append(o);
     }
-    if (placeable == 0) {
+    return invalid.join(QLatin1Char('\n'));
+}
+
+void BuilderSubTab::trade_all() {
+    if (orders_->busy() || last_chain_.rows.isEmpty() || fno_is_us_source(last_chain_.broker_id))
+        return; // under way, nothing to trade, or a chain that is no order source
+    Strategy s = current_strategy();
+    StrategyTicket ticket;
+    if (const QString invalid = order_legs(s.legs, ticket.legs); !invalid.isEmpty()) {
+        QMessageBox::warning(
+            this, tr("Cannot trade this strategy"),
+            tr("These legs cannot be traded as they are:\n\n%1\n\n"
+               "Orders are priced by the live chain, so each leg has to be a contract of the chain on the Chain tab. "
+               "Legs added by clicking a premium there (or from a template) carry the contract and its lot size.")
+                .arg(invalid));
+        return;
+    }
+    if (ticket.legs.isEmpty()) {
         QMessageBox::information(this, tr("Nothing to trade"),
                                  tr("Switch on at least one leg with a non-zero lot count."));
         return;
     }
-    if (!invalid.isEmpty()) {
-        QMessageBox::warning(
-            this, tr("Cannot trade this strategy"),
-            tr("These legs are not fully resolved, so the order quantity would be wrong:\n\n%1\n\n"
-               "Add legs by clicking a premium in the Chain tab (or use a template) so the contract "
-               "symbol and lot size come from the live chain.")
-                .arg(invalid.join("\n")));
-        return;
+
+    // What the confirmation promises is at the premiums of now, too: a leg's entry price is the user's own,
+    // typed in or from the day a saved strategy was built.
+    const auto active = [](const StrategyLeg& leg) { return leg.is_active && leg.lots != 0; };
+    int next = 0;
+    for (auto& leg : s.legs) {
+        if (!active(leg))
+            continue;
+        leg.entry_price = ticket.legs[next].last;
+        leg.lot_size = ticket.legs[next].lot_size;
+        ++next;
     }
+    const StrategyAnalytics a = fincept::services::options::analytics::compute_all(s, last_chain_, payoff_options());
+    ticket.name = QStringLiteral("%1 %2 %3").arg(s.name, s.underlying, s.expiry).trimmed();
+    ticket.broker_id = last_chain_.broker_id;
+    ticket.currency = fno_chain_ccy(last_chain_.broker_id);
+    ticket.subtitle =
+        tr("%1 at %2")
+            .arg(s.underlying, last_chain_.spot > 0 ? fincept::ui::formatting::price_with_symbol(
+                                                          last_chain_.spot, fno_price_fmt(ticket.currency))
+                                                    : fincept::ui::formatting::placeholder());
+    ticket.switched_off = int(std::count_if(
+        s.legs.cbegin(), s.legs.cend(), [&active](const StrategyLeg& leg) { return leg.lots != 0 && !active(leg); }));
+    ticket.max_profit = a.max_profit;
+    ticket.max_loss = a.max_loss;
+    if (last_chain_.timestamp_ms > 0)
+        ticket.prices_at = QDateTime::fromMSecsSinceEpoch(last_chain_.timestamp_ms);
+    ticket.reprice = [self = QPointer<BuilderSubTab>(this), legs = s.legs](QVector<StrategyOrderLeg>& orders) {
+        if (!self)
+            return tr("The F&O screen was closed.");
+        const QString invalid = self->order_legs(legs, orders);
+        return invalid.isEmpty() ? QString() : tr("The chain on screen has changed:\n\n%1").arg(invalid);
+    };
+    orders_->trade(ticket);
+}
 
-    fincept::services::options::analytics::PayoffComputeOptions opts;
-    opts.current_spot = last_chain_.spot;
-    opts.risk_free_rate = rate_for_chain();
-    if (const double atm_iv = atm_iv_of(last_chain_); atm_iv > 0)
-        opts.fallback_iv = atm_iv;
-    auto a = fincept::services::options::analytics::compute_all(s, last_chain_, opts);
-
-    // Double-submit guard: the dispatch loop below is synchronous, but the
-    // confirm dialog spins a nested event loop and the button stays live under
-    // it on some styles. Disable for the whole ticket lifetime.
-    if (trade_btn_)
-        trade_btn_->setEnabled(false);
-    struct ReenableGuard {
-        QPushButton* btn;
-        BuilderSubTab* owner;
-        ~ReenableGuard() {
-            if (btn && owner)
-                owner->update_trade_button_state();
-        }
-    } reenable{trade_btn_, this};
-
-    OrderConfirmDialog dlg(s, last_chain_, a.premium_paid, a.max_profit, a.max_loss, this);
-    if (dlg.exec() != QDialog::Accepted)
-        return;
-
-    if (auto m = dlg.basket_margin(); m.has_value()) {
-        const double val = m->final_margin > 0 ? m->final_margin : m->initial_margin;
-        ribbon_->set_margin(val, /*estimated*/ false);
-    }
-
-    // Route every leg through the account-aware UnifiedTrading path (identical to
-    // the chain's right-click Buy/Sell). For paper this fills market orders
-    // immediately at the current premium, tags the position with its product
-    // (NRML), stores the bare symbol so it marks to market, and keeps every F&O
-    // paper position in ONE account portfolio so square-off and the shared
-    // blotter can see them. Previously each leg was a raw "limit" order that was
-    // never filled and lived in a separate portfolio nothing else could reach.
-    const QString broker = last_chain_.broker_id;
-    const QString account_id = find_account_for_broker(broker);
-    if (account_id.isEmpty()) {
-        QMessageBox::warning(this, tr("Trade Strategy"),
-                             tr("No connected %1 account. Connect one in Equity Trading to paper-trade this strategy.")
-                                 .arg(broker.isEmpty() ? tr("trading") : broker));
-        return;
-    }
-
-    // SAFETY (money-loss guard): this action is paper-only — the button, tooltip,
-    // confirm dialog and toast all say "paper", and it fills every leg as a
-    // market order at the current premium. UnifiedTrading::place_order routes by
-    // the account's real trading_mode, so if the resolved account is LIVE this
-    // would fire real broker orders while the entire UI claims "paper". Refuse
-    // instead. (Live F&O trading is done per-leg from the option chain's
-    // right-click Buy/Sell, which maps the broker-native symbol, confirms LIVE
-    // explicitly, and places off the UI thread.)
-    const BrokerAccount acct = AccountManager::instance().get_account(account_id);
-    if (acct.trading_mode == QStringLiteral("live")) {
-        QMessageBox::warning(
-            this, tr("Paper trade only"),
-            tr("The %1 account is in LIVE mode.\n\n“Trade All (Paper)” only places simulated paper orders — it will "
-               "not place live orders. To trade this strategy live, place each leg from the option chain "
-               "(right-click a strike → Buy / Sell), which confirms each live order individually.")
-                .arg(acct.display_name.isEmpty() ? broker : acct.display_name));
-        return;
-    }
-
-    // Who placed the strategy, captured once after the confirmation (GUI thread): the
-    // agent's while an agent pressed TRADE ALL, else "basket" (a multi-leg strategy).
-    const QString order_source = fincept::trading::capture_order_source(QStringLiteral("basket"));
-    int placed = 0;
-    int failed = 0;
-    QStringList failures;
-    for (const auto& leg : legs) {
+QString BuilderSubTab::basket_text() const {
+    if (default_legs_ || last_chain_.rows.isEmpty())
+        return {};
+    int count = 0;
+    double premium = 0;
+    bool priced = true;
+    for (const auto& leg : legs_view_->leg_model()->legs()) {
         if (!leg.is_active || leg.lots == 0)
             continue;
-        UnifiedOrder order;
-        order.source = order_source;
-        const auto contract = fno_builder_paper_contract(broker, leg.symbol);
-        order.symbol = contract.symbol;
-        order.exchange = contract.exchange;
-        order.side = leg.lots > 0 ? OrderSide::Buy : OrderSide::Sell;
-        order.order_type = OrderType::Market; // paper: execute the strategy at current premiums
-        order.quantity = std::abs(double(leg.lots) * double(leg.lot_size));
-        order.price = leg.entry_price;            // current leg premium → paper fill price
-        order.product_type = ProductType::Margin; // NRML (positional) for F&O
-        order.validity = QStringLiteral("DAY");
-        LOG_AUDIT("Orders", "Order submitted",
-                  {{"venue", broker},
-                   {"account", fincept::log_mask(account_id)},
-                   {"mode", "paper"},
-                   {"symbol", order.symbol},
-                   {"side", leg.lots > 0 ? "buy" : "sell"},
-                   {"type", "market"},
-                   {"qty", order.quantity},
-                   {"price", order.price},
-                   {"screen", "fno_builder"},
-                   {"source", order.source}});
-        auto resp = UnifiedTrading::instance().place_order(account_id, order);
-        if (resp.success)
-            LOG_AUDIT("Orders", "Order accepted",
-                      {{"venue", broker}, {"mode", "paper"}, {"symbol", order.symbol}, {"order_id", resp.order_id},
-                       {"screen", "fno_builder"}, {"source", order.source}});
-        else
-            LOG_AUDIT("Orders", "Order rejected",
-                      {{"venue", broker}, {"mode", "paper"}, {"symbol", order.symbol}, {"reason", resp.message},
-                       {"screen", "fno_builder"}, {"source", order.source}});
-        if (resp.success) {
-            ++placed;
-        } else {
-            ++failed;
-            failures.append(QString("%1: %2").arg(leg.symbol, resp.message));
-        }
+        ++count;
+        const double last = fnobuilder_live_premium(last_chain_, leg);
+        priced = priced && last > 0 && leg.lot_size > 0;
+        premium += last * leg.lots * leg.lot_size;
     }
+    if (count == 0)
+        return {};
+    const QString legs = tr("%n leg(s)", "", count);
+    const QString amount = fno_money(std::abs(premium), fno_chain_ccy(last_chain_.broker_id));
+    if (!priced)
+        return tr("%1, not all of them in this chain").arg(legs);
+    return premium >= 0 ? tr("%1, %2 to pay").arg(legs, amount) : tr("%1, %2 to receive").arg(legs, amount);
+}
 
-    QString msg;
-    if (failed == 0) {
-        msg = tr("Placed %1 paper orders for %2 (%3).").arg(placed).arg(s.underlying, s.expiry);
-    } else {
-        msg = tr("Placed %1 of %2 paper orders. %3 failed:\n%4")
-                  .arg(placed)
-                  .arg(placed + failed)
-                  .arg(failed)
-                  .arg(failures.join("\n"));
-    }
-    LOG_INFO("FnoBuilder", msg.split('\n').first());
-    QMessageBox::information(this, tr("Paper orders dispatched"), msg);
+void BuilderSubTab::clear_legs() {
+    legs_view_->leg_model()->set_legs({});
+    loaded_strategy_id_ = 0;
+    loaded_strategy_name_.clear();
 }
 
 void BuilderSubTab::on_save_clicked() {
@@ -936,10 +867,9 @@ void BuilderSubTab::on_load_clicked() {
                 refresh_analytics();
                 LOG_DEBUG("FnoBuilder", QString("Loaded strategy '%1' (id=%2)").arg(name_for_msg).arg(id));
 
-                // Live LTP / Greeks / spot / payoff bounds come from the chain the Chain
-                // tab is showing, matched to legs by strike. A strategy saved for another
-                // underlying or expiry therefore renders confident-looking numbers that
-                // belong to a different instrument — say so instead of staying silent.
+                // Live premiums, Greeks and the spot come from the chain the Chain tab is
+                // showing. For a strategy of another underlying or expiry they stay empty:
+                // say why, and where to find them.
                 const QString saved_under = r.value().strategy.underlying;
                 QString saved_exp;
                 for (const auto& l : loaded_legs)
@@ -949,17 +879,17 @@ void BuilderSubTab::on_load_clicked() {
                     }
                 const bool under_differs =
                     !saved_under.isEmpty() && !last_chain_.underlying.isEmpty() && saved_under != last_chain_.underlying;
-                const bool exp_differs =
-                    !saved_exp.isEmpty() && !last_chain_.expiry.isEmpty() && saved_exp != last_chain_.expiry;
+                const bool exp_differs = !saved_exp.isEmpty() && !last_chain_.expiry.isEmpty() &&
+                                         !fincept::services::options::same_expiry(saved_exp, last_chain_.expiry);
                 if (under_differs || exp_differs) {
                     QMessageBox::warning(
                         this, tr("Strategy is for a different chain"),
                         tr("'%1' was saved for %2 %3, but the Chain tab is showing %4 %5.\n\n"
-                           "Live premiums, Greeks, spot and the payoff range come from the chain on screen, so "
-                           "they will not match these legs. Open the matching underlying and expiry in the Chain "
-                           "tab to see correct figures.")
+                           "The payoff at expiry is right, but live premiums, Greeks, P&L and the probability of "
+                           "profit stay empty until the matching underlying and expiry are open on the Chain tab.")
                             .arg(name_for_msg, saved_under.isEmpty() ? tr("?") : saved_under,
-                                 saved_exp.isEmpty() ? tr("?") : saved_exp, last_chain_.underlying, last_chain_.expiry));
+                                 saved_exp.isEmpty() ? tr("?") : saved_exp, last_chain_.underlying,
+                                 last_chain_.expiry));
                 }
             });
         }

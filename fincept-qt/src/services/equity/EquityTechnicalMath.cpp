@@ -3,11 +3,13 @@
 
 #include <QDate>
 #include <QDateTime>
+#include <QHash>
 #include <QTimeZone>
 
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <numeric>
 
 namespace fincept::services::equity::tmath {
 
@@ -144,7 +146,7 @@ qint64 daily_utc_midnight(qint64 epoch_secs) {
     // Exchange-local midnights lie between UTC−10 and UTC+13 of the trading date's UTC
     // midnight; +13 h lands every one of them inside the right UTC day.
     constexpr qint64 kDay = 86400;
-    const qint64 shifted = epoch_secs + 13 * 3600;
+    const qint64 shifted = epoch_secs + 13LL * 3600;
     return (shifted >= 0 ? shifted / kDay : (shifted - kDay + 1) / kDay) * kDay;
 }
 
@@ -670,6 +672,102 @@ double return_since(const Bars& b, qint64 from_secs) {
     if (i < 0 || !(b.close[i] > 0.0))
         return kNaN;
     return b.close.last() / b.close[i] - 1.0;
+}
+
+double return_between(const Bars& b, qint64 from_secs, qint64 to_secs) {
+    constexpr qint64 kWeek = 7LL * 86400;
+    const auto close_at = [&b](qint64 t) {
+        const auto it = std::upper_bound(b.time.cbegin(), b.time.cend(), t);
+        const int i = static_cast<int>(it - b.time.cbegin()) - 1;
+        if (i < 0 || !(b.close[i] > 0.0))
+            return kNaN;
+        const bool closed_day = i + 1 < b.size() && t - b.time[i] < kWeek;
+        return b.time[i] == t || closed_day ? b.close[i] : kNaN;
+    };
+    return close_at(to_secs) / close_at(from_secs) - 1.0;
+}
+
+EventMove move_around(const Bars& daily, const QDate& day, int before, int after) {
+    EventMove out;
+    if (!day.isValid())
+        return out;
+    const qint64 t = QDateTime(day, QTime(0, 0), QTimeZone::UTC).toSecsSinceEpoch();
+    const auto it = std::lower_bound(daily.time.cbegin(), daily.time.cend(), t);
+    const int at = static_cast<int>(it - daily.time.cbegin());
+    const int a = at - before, b = at + after;
+    if (a < 0 || at >= daily.size() || b >= daily.size() || !(daily.close[a] > 0.0))
+        return out;
+    out.from = daily.time[a];
+    out.to = daily.time[b];
+    out.move = daily.close[b] / daily.close[a] - 1.0;
+    return out;
+}
+
+StrengthLine relative_strength(const Bars& b, const Bars& bench, qint64 from_secs) {
+    QHash<qint64, double> bench_close;
+    for (int i = 0; i < bench.size(); ++i)
+        bench_close.insert(bench.time[i] / 86400, bench.close[i]);
+    StrengthLine out;
+    double first = kNaN;
+    for (int i = 0; i < b.size(); ++i) {
+        const auto it = bench_close.constFind(b.time[i] / 86400);
+        if (b.time[i] < from_secs || it == bench_close.constEnd() || !(it.value() > 0.0) || !(b.close[i] > 0.0))
+            continue;
+        const double ratio = b.close[i] / it.value();
+        if (!fin(first))
+            first = ratio;
+        out.time.append(b.time[i]);
+        out.value.append(ratio / first * 100.0);
+    }
+    return out;
+}
+
+Seasonality seasonality(const Bars& daily, int max_years) {
+    Seasonality out;
+    if (daily.size() < 2)
+        return out;
+    const auto month_of = [&daily](int i) {
+        const QDate d = QDateTime::fromSecsSinceEpoch(daily.time[i], QTimeZone::UTC).date();
+        return d.year() * 12 + d.month() - 1;
+    };
+    // The last close of every month that is over.
+    QVector<int> month;
+    QVector<double> close;
+    for (int i = 0; i + 1 < daily.size(); ++i)
+        if (month_of(i) != month_of(i + 1)) {
+            month.append(month_of(i));
+            close.append(daily.close[i]);
+        }
+    if (month.size() < 2)
+        return out;
+    const int oldest = month.last() - max_years * 12 + 1;
+    QVector<QVector<double>> changes(12);
+    for (int i = 1; i < month.size(); ++i) {
+        // A gap in the history has no change of one month.
+        if (month[i] < oldest || month[i] != month[i - 1] + 1 || !(close[i - 1] > 0.0))
+            continue;
+        changes[month[i] % 12].append(close[i] / close[i - 1] - 1.0);
+        out.last_year = month[i] / 12;
+        if (out.first_year == 0)
+            out.first_year = out.last_year;
+    }
+    if (out.first_year == 0)
+        return out;
+    for (QVector<double>& of : changes) {
+        MonthSeason m;
+        m.years = static_cast<int>(of.size());
+        if (m.years > 0) {
+            std::sort(of.begin(), of.end());
+            const int mid = m.years / 2;
+            m.median = m.years % 2 == 1 ? of[mid] : (of[mid - 1] + of[mid]) / 2.0;
+            m.worst = of.first();
+            m.best = of.last();
+            m.mean = std::accumulate(of.cbegin(), of.cend(), 0.0) / m.years;
+            m.up = static_cast<int>(std::count_if(of.cbegin(), of.cend(), [](double v) { return v > 0.0; }));
+        }
+        out.months.append(m);
+    }
+    return out;
 }
 
 double realized_vol(const Bars& b, int window, double periods_per_year) {

@@ -14,7 +14,7 @@ static const QStringList SORT_KEYS = {"volume", "liquidity", "startDate"};
 
 PolymarketCommandBar::PolymarketCommandBar(QWidget* parent) : QWidget(parent) {
     setObjectName("polyCommandBar");
-    setFixedHeight(48);
+    setFixedHeight(36);
     build_ui();
     apply_accent();
     rebuild_view_pills();
@@ -306,7 +306,7 @@ void PolymarketCommandBar::rebuild_view_pills() {
         auto* btn = new QPushButton(name);
         btn->setObjectName("polyViewBtn");
         btn->setCursor(Qt::PointingHandCursor);
-        btn->setFixedHeight(48); // full bar height for flush underline
+        btn->setFixedHeight(36); // full bar height for flush underline
         btn->setProperty("active", name == active_view_);
         connect(btn, &QPushButton::clicked, this, [this, name]() { emit view_changed(name); });
         layout->addWidget(btn);

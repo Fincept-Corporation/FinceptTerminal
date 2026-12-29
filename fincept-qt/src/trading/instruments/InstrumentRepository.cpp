@@ -4,6 +4,9 @@
 #include "trading/instruments/InstrumentSearchSql.h"
 
 #include <QSqlQuery>
+#include <QThread>
+
+#include <algorithm>
 
 namespace fincept::trading {
 
@@ -30,6 +33,7 @@ Instrument InstrumentRepository::map_row(QSqlQuery& q) {
     i.tick_size = q.value(11).toDouble();
     i.broker_id = q.value(12).toString();
     i.broker_token = q.value(13).toString();
+    i.freeze_quantity = q.value(14).toInt();
     return i;
 }
 
@@ -40,127 +44,95 @@ Instrument InstrumentRepository::map_row_static(QSqlQuery& q) {
 // ── Write ─────────────────────────────────────────────────────────────────────
 
 fincept::Result<void> InstrumentRepository::replace_all(const QString& broker_id,
-                                                        const QVector<Instrument>& instruments) {
-    auto r = db().begin_transaction();
-    if (r.is_err())
-        return r;
+                                                        const std::vector<Instrument>& instruments) {
+    // In slices with a pause between them. As one transaction this holds the write lock for
+    // several seconds, and a write from the UI thread would freeze the terminal, then fail.
+    constexpr std::size_t kSlice = 5000;
+    constexpr unsigned long kPauseMs = 20;
 
-    // Clear existing rows for this broker
-    auto rc = exec_write("DELETE FROM instruments WHERE broker_id = ?", {broker_id});
-    if (rc.is_err()) {
-        db().rollback();
-        return rc;
+    qint64 last_old_id = 0;
+    int old_rows = 0;
+    {
+        auto r = db().execute("SELECT MAX(id), COUNT(*) FROM instruments WHERE broker_id = ?", {broker_id});
+        if (r.is_err())
+            return fincept::Result<void>::err(r.error());
+        if (r.value().next()) {
+            last_old_id = r.value().value(0).toLongLong();
+            old_rows = r.value().value(1).toInt();
+        }
     }
-
-    // Bulk insert — one prepared statement, many binds
-    const QString sql = "INSERT OR IGNORE INTO instruments "
-                        "(instrument_token, exchange_token, symbol, brsymbol, name, exchange, brexchange, "
-                        " expiry, strike, lot_size, instrument_type, tick_size, broker_id, broker_token) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
     // A default-constructed QString is *null*, and QtSql binds a null QString as
     // SQL NULL. Every text column here is NOT NULL, so a null bind (e.g. an unset
-    // broker_token, which numeric-token brokers like Fyers never populate) makes
-    // INSERT OR IGNORE silently drop the row — the whole catalog vanishes while the
-    // transaction still "succeeds". Coalesce nulls to "" so the row persists.
+    // broker_token, which numeric-token brokers never populate) would drop the row.
     auto nn = [](const QString& s) { return s.isNull() ? QStringLiteral("") : s; };
 
-    // One prepare, N binds. The previous loop called exec_write() per instrument,
-    // and exec_write() → Database::execute() re-prepares the statement every
-    // call — a broker master contract is ~100k rows, so an import paid 100k
-    // sqlite3_prepare_v2 compilations of this one identical INSERT.
-    // execute_many() opens no transaction of its own, so it runs inside the
-    // begin_transaction() above and the whole import is still a single commit.
-    QVector<QVariantList> rows;
-    rows.reserve(instruments.size());
-    for (const auto& inst : instruments) {
-        rows.append(QVariantList{
-            inst.instrument_token,
-            inst.exchange_token,
-            nn(inst.symbol),
-            nn(inst.brsymbol),
-            nn(inst.name),
-            nn(inst.exchange),
-            nn(inst.brexchange),
-            nn(inst.expiry),
-            inst.strike,
-            inst.lot_size,
-            QString(instrument_type_str(inst.instrument_type)),
-            inst.tick_size,
-            broker_id,
-            nn(inst.broker_token),
-        });
+    // A contract that is in both lists takes the place of its old row. The date is the real one
+    // only at the very end: until then last_updated() must not call the list a current one.
+    const QString sql = "INSERT OR REPLACE INTO instruments "
+                        "(instrument_token, exchange_token, symbol, brsymbol, name, exchange, brexchange, "
+                        " expiry, strike, lot_size, instrument_type, tick_size, broker_id, broker_token, "
+                        " freeze_quantity, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '2000-01-01 00:00:00')";
+    for (std::size_t at = 0; at < instruments.size(); at += kSlice) {
+        QVector<QVariantList> rows;
+        const std::size_t end = std::min(at + kSlice, instruments.size());
+        rows.reserve(static_cast<qsizetype>(end - at));
+        for (std::size_t i = at; i < end; ++i) {
+            const Instrument& inst = instruments[i];
+            rows.append(QVariantList{
+                inst.instrument_token,
+                inst.exchange_token,
+                nn(inst.symbol),
+                nn(inst.brsymbol),
+                nn(inst.name),
+                nn(inst.exchange),
+                nn(inst.brexchange),
+                nn(inst.expiry),
+                inst.strike,
+                inst.lot_size,
+                QString(instrument_type_str(inst.instrument_type)),
+                inst.tick_size,
+                broker_id,
+                nn(inst.broker_token),
+                inst.freeze_quantity,
+            });
+        }
+        auto r = db().begin_transaction();
+        if (r.is_err())
+            return r;
+        if (r = db().execute_many(sql, rows); r.is_err()) {
+            db().rollback();
+            return r;
+        }
+        if (r = db().commit(); r.is_err()) {
+            db().rollback();
+            return r;
+        }
+        QThread::msleep(kPauseMs);
     }
 
-    auto ri = db().execute_many(sql, rows);
-    if (ri.is_err()) {
-        LOG_ERROR("InstrumentRepo", QString("replace_all bulk insert failed for %1: %2")
-                                        .arg(broker_id, QString::fromStdString(ri.error())));
-        db().rollback();
-        return ri;
+    for (std::size_t done = 0; done < static_cast<std::size_t>(old_rows); done += kSlice) {
+        auto r = exec_write("DELETE FROM instruments WHERE id IN "
+                            "(SELECT id FROM instruments WHERE broker_id = ? AND id <= ? LIMIT ?)",
+                            {broker_id, last_old_id, static_cast<int>(kSlice)});
+        if (r.is_err())
+            return r;
+        QThread::msleep(kPauseMs);
     }
 
-    auto rc2 = db().commit();
-    if (rc2.is_err()) {
-        db().rollback();
-        return rc2;
-    }
-
-    // Verify the write actually persisted on the same connection. INSERT OR IGNORE
-    // returns success even when every row is dropped, so a "successful" commit can
-    // still leave the table empty. Surface that loudly — but do NOT fail the
-    // refresh: the caller still builds the in-memory cache from `instruments`,
-    // which is what powers symbol search and resolution this session.
-    const int persisted = count(broker_id);
-    if (persisted == 0 && !instruments.isEmpty()) {
-        LOG_ERROR("InstrumentRepo", QString("replace_all persisted 0 rows for %1 despite %2 parsed instruments — "
-                                            "commit succeeded but nothing landed on disk (in-memory cache still used)")
-                                        .arg(broker_id)
-                                        .arg(instruments.size()));
-    } else {
-        LOG_INFO("InstrumentRepo", QString("Replaced %1 instruments for %2 (verified %3 rows persisted)")
-                                       .arg(instruments.size())
-                                       .arg(broker_id)
-                                       .arg(persisted));
-    }
+    auto r = exec_write("UPDATE instruments SET updated_at = datetime('now') "
+                        "WHERE id = (SELECT MAX(id) FROM instruments WHERE broker_id = ?)",
+                        {broker_id});
+    if (r.is_err())
+        return r;
+    LOG_INFO("InstrumentRepo", logf("Instrument list stored", {{"broker", broker_id},
+                                                               {"parsed", static_cast<qint64>(instruments.size())},
+                                                               {"stored", count(broker_id)}}));
     return fincept::Result<void>::ok();
 }
 
-fincept::Result<void> InstrumentRepository::clear(const QString& broker_id) {
-    return exec_write("DELETE FROM instruments WHERE broker_id = ?", {broker_id});
-}
-
 // ── Read ──────────────────────────────────────────────────────────────────────
-
-std::optional<Instrument> InstrumentRepository::find(const QString& symbol, const QString& exchange,
-                                                     const QString& broker_id) const {
-    return query_optional("SELECT instrument_token, exchange_token, symbol, brsymbol, name, exchange, brexchange, "
-                          "expiry, strike, lot_size, instrument_type, tick_size, broker_id, broker_token "
-                          "FROM instruments WHERE symbol = ? AND exchange = ? AND broker_id = ? LIMIT 1",
-                          {symbol, exchange, broker_id}, map_row);
-}
-
-std::optional<Instrument> InstrumentRepository::find_by_token(qint64 instrument_token, const QString& broker_id) const {
-    return query_optional("SELECT instrument_token, exchange_token, symbol, brsymbol, name, exchange, brexchange, "
-                          "expiry, strike, lot_size, instrument_type, tick_size, broker_id, broker_token "
-                          "FROM instruments WHERE instrument_token = ? AND broker_id = ? LIMIT 1",
-                          {instrument_token, broker_id}, map_row);
-}
-
-std::optional<Instrument> InstrumentRepository::find_by_brsymbol(const QString& brsymbol, const QString& brexchange,
-                                                                 const QString& broker_id) const {
-    return query_optional("SELECT instrument_token, exchange_token, symbol, brsymbol, name, exchange, brexchange, "
-                          "expiry, strike, lot_size, instrument_type, tick_size, broker_id, broker_token "
-                          "FROM instruments WHERE brsymbol = ? AND brexchange = ? AND broker_id = ? LIMIT 1",
-                          {brsymbol, brexchange, broker_id}, map_row);
-}
-
-QVector<Instrument> InstrumentRepository::search(const QString& query, const QString& exchange,
-                                                 const QString& broker_id, int limit) const {
-    // One broker is search_all() over a one-element list: same match rules, same
-    // order (the "active broker first" term is constant for a single broker).
-    return search_all(query, exchange, QStringList{broker_id}, limit);
-}
 
 QVector<Instrument> InstrumentRepository::search_all(const QString& query, const QString& exchange,
                                                      const QStringList& broker_ids, int limit) const {
@@ -172,7 +144,7 @@ QVector<Instrument> InstrumentRepository::search_all(const QString& query, const
     const QString exch = exchange.trimmed().toUpper();
 
     QString sql = "SELECT instrument_token, exchange_token, symbol, brsymbol, name, exchange, brexchange, "
-                  "expiry, strike, lot_size, instrument_type, tick_size, broker_id, broker_token "
+                  "expiry, strike, lot_size, instrument_type, tick_size, broker_id, broker_token, freeze_quantity "
                   "FROM instruments "
                   "WHERE (exchange = ? OR ? = '') ";
     QVariantList params = {exch, exch};
@@ -239,7 +211,7 @@ QVector<Instrument> InstrumentRepository::search_all(const QString& query, const
 QVector<Instrument> InstrumentRepository::list(const QString& exchange, const QString& broker_id,
                                                InstrumentType type) const {
     QString sql = "SELECT instrument_token, exchange_token, symbol, brsymbol, name, exchange, brexchange, "
-                  "expiry, strike, lot_size, instrument_type, tick_size, broker_id, broker_token "
+                  "expiry, strike, lot_size, instrument_type, tick_size, broker_id, broker_token, freeze_quantity "
                   "FROM instruments WHERE exchange = ? AND broker_id = ?";
     QVariantList params = {exchange, broker_id};
     if (type != InstrumentType::UNKNOWN) {

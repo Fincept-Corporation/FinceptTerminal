@@ -1,1190 +1,1001 @@
-// Fyers Broker — Qt-adapted port
+// FyersBroker — Fyers' API v3, https://fyers.in/api-docs/v3
+//
+// BrokerCredentials: api_key = the App ID ("ABCXYZ-200"), api_secret = the secret of the app, access_token =
+// the session until half past six in the morning, additional_data = JSON {token_expires_at}.
 
 #include "trading/brokers/fyers/FyersBroker.h"
 
 #include "core/logging/Logger.h"
+#include "trading/brokers/BrokerClientOrderId.h"
 #include "trading/brokers/BrokerHttp.h"
-#include "trading/brokers/BrokerModifyFields.h"
+#include "trading/brokers/BrokerListing.h"
 #include "trading/brokers/BrokerTokenUtil.h"
+#include "trading/brokers/LostAnswer.h"
+#include "trading/brokers/MarketProtection.h"
+#include "trading/brokers/OptionChainSlice.h"
+#include "trading/brokers/angelone/BrokerBars.h"
+#include "trading/brokers/fyers/FyersPace.h"
+#include "trading/instruments/InstrumentNormalize.h"
 
 #include <QCryptographicHash>
-#include <QDateTime>
+#include <QDeadlineTimer>
 #include <QJsonArray>
-#include <QSet>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMap>
+#include <QMutex>
+#include <QMutexLocker>
+#include <QThread>
 #include <QUrl>
 #include <QUrlQuery>
 
 #include <algorithm>
 
 namespace fincept::trading {
+namespace {
 
-static int64_t now_ts() {
-    return QDateTime::currentSecsSinceEpoch();
+constexpr const char* kFyersTag = "FyersBroker";
+const QString kFyersId = QStringLiteral("fyers");
+const QString kFyersName = QStringLiteral("Fyers");
+const QString kFyersProfile = QStringLiteral("/api/v3/profile");
+const QString kFyersOrders = QStringLiteral("/api/v3/orders/sync");
+const QString kFyersTriggers = QStringLiteral("/api/v3/gtt/orders/sync");
+constexpr int kFyersUnconfirmed = 201; // the exchange has not answered yet
+constexpr qsizetype kFyersQuotesPerCall = 50;
+constexpr int kFyersStrikesPerSide = 50;
+constexpr qsizetype kFyersOrdersPerMargin = 50;
+
+QString fyers_text(const QJsonObject& row, const char* key) {
+    return row.value(QLatin1String(key)).toVariant().toString().trimmed();
 }
 
-// Fyers requires symbols in EXCHANGE:SYMBOL-SEGMENT format (e.g. NSE:RELIANCE-EQ).
-// Plain symbols from the UI (e.g. "RELIANCE") are normalized to NSE equity by default.
-static QString to_fyers_sym(const QString& sym) {
-    if (sym.contains(':'))
-        return sym;
-    return QStringLiteral("NSE:") + sym + QStringLiteral("-EQ");
+double fyers_num(const QJsonObject& row, const char* key) {
+    return fyers_text(row, key).toDouble(); // text in some answers
 }
 
-// Strip Fyers format back to plain symbol: NSE:RELIANCE-EQ → RELIANCE.
-// F&O contracts come back with "-CE"/"-PE"/"-FUT"; strip those too so a position
-// symbol matches the bare HSM symbol the WS feed publishes (e.g.
-// "NIFTY09JUN26C22650"), keeping option positions marked-to-market live. We strip
-// only known segment suffixes — NOT everything after the first '-', since names
-// like "BAJAJ-AUTO-EQ" legitimately contain hyphens.
-static QString from_fyers_sym(const QString& fyers_sym) {
-    QString s = fyers_sym;
-    const int colon = s.indexOf(':');
-    if (colon >= 0)
-        s = s.mid(colon + 1);
-    static const QStringList kSuffixes = {QStringLiteral("-EQ"), QStringLiteral("-CE"), QStringLiteral("-PE"),
-                                          QStringLiteral("-FUT")};
-    for (const auto& suf : kSuffixes) {
-        if (s.endsWith(suf)) {
-            s.chop(int(suf.size()));
+int fyers_int(const QJsonObject& row, const char* key) {
+    return qRound(fyers_num(row, key));
+}
+
+QString fyers_encoded(const QString& text) {
+    return QString::fromLatin1(QUrl::toPercentEncoding(text));
+}
+
+// {"s": "error", "code": -50, "message": …}
+bool fyers_too_fast(const BrokerHttpResponse& resp) {
+    const int code = fyers_int(resp.json, "code");
+    return resp.status_code == 429 || code == -429 || code == -360;
+}
+
+bool fyers_session_over(const BrokerHttpResponse& resp) {
+    const int code = fyers_int(resp.json, "code");
+    return resp.status_code == 401 || code == -8 || (code >= -17 && code <= -15);
+}
+
+QString fyers_reason(const BrokerHttpResponse& resp) {
+    if (fyers_too_fast(resp))
+        return kFyersName + ": too many requests at once. Try again in a minute.";
+    const QString text = fyers_text(resp.json, "message");
+    if (text.contains(QLatin1String("not allowed from this app")) || text.contains(QLatin1String("whitelisted IP")))
+        return "Fyers takes orders only from an app made for trading (its App ID ends in 200) and from the internet "
+               "address registered for it at myapi.fyers.in/dashboard. It says: " +
+               text;
+    const int code = fyers_int(resp.json, "code");
+    if (!text.isEmpty())
+        return code < 0 ? text + QStringLiteral(" (%1)").arg(code) : text;
+    return resp.error.isEmpty() ? kFyersName + " gave no readable answer: outcome unknown." : resp.error;
+}
+
+// The questions about prices that went out for one app.
+struct FyersAccount {
+    FyersPace pace;
+    QString plan_of; // the session its plan was looked up in
+};
+
+struct FyersAccounts {
+    QMutex mutex;
+    QHash<QString, FyersAccount> by_app;
+};
+
+FyersAccounts& fyers_accounts() {
+    static FyersAccounts accounts;
+    return accounts;
+}
+
+bool fyers_is_contract(const Instrument& listing) {
+    return listing.instrument_type == InstrumentType::FUT || listing.instrument_type == InstrumentType::CE ||
+           listing.instrument_type == InstrumentType::PE;
+}
+
+QString fyers_ticker(const Instrument& listing) {
+    return listing.brexchange + ':' + listing.brsymbol;
+}
+
+// Our name of the exchange, by the first four digits of an instrument's number.
+QString fyers_segment_name(const QString& number) {
+    static const QHash<QString, QString> kSegments{{"1010", "NSE"}, {"1011", "NFO"}, {"1012", "CDS"}, {"1020", "NCO"},
+                                                   {"1120", "MCX"}, {"1210", "BSE"}, {"1211", "BFO"}, {"1212", "BCD"}};
+    return kSegments.value(number.left(4));
+}
+
+// Whose row of one of its books it is, by our name.
+ListingName fyers_name(const QJsonObject& row) {
+    QString number;
+    for (const char* key : {"fyToken", "fytoken", "fy_token"}) {
+        if (number.isEmpty())
+            number = fyers_text(row, key);
+    }
+    const QString ticker = fyers_text(row, "symbol"); // "NSE:SBIN-EQ"
+    const QString exchange = fyers_segment_name(number);
+    QString symbol = ticker.section(':', 1);
+    if (symbol.endsWith(QLatin1String("-EQ")))
+        symbol.chop(3);
+    return app_name(symbol, exchange.isEmpty() ? ticker.section(':', 0, 0) : exchange, kFyersId, number.toLongLong());
+}
+
+// Empty for a kind of order that Fyers does not take.
+QString fyers_product(ProductType product) {
+    return product == ProductType::Intraday   ? QStringLiteral("INTRADAY")
+           : product == ProductType::Delivery ? QStringLiteral("CNC")
+           : product == ProductType::Margin   ? QStringLiteral("MARGIN")
+           : product == ProductType::MTF      ? QStringLiteral("MTF")
+                                              : QString();
+}
+
+QString fyers_product_name(const QString& word) {
+    return word == QLatin1String("INTRADAY") ? QStringLiteral("MIS")
+           : word == QLatin1String("MARGIN") ? QStringLiteral("NRML")
+                                             : word;
+}
+
+// Why Fyers trades no such thing; empty when it does. Commodities and currencies go by the lot, as its list
+// has them.
+QString fyers_trade_problem(const Instrument& listing, ProductType product) {
+    if (listing.instrument_type == InstrumentType::INDEX)
+        return listing.symbol + QStringLiteral(" is an index. Trade its futures or options.");
+    if (fyers_product(product).isEmpty())
+        return QStringLiteral("Fyers has ended cover and bracket orders. Give an ordinary order a stop-loss and a "
+                              "target instead.");
+    if (fyers_is_contract(listing) && (product == ProductType::Delivery || product == ProductType::MTF))
+        return QStringLiteral("Derivatives are traded as Intraday (MIS) or Margin (NRML).");
+    if (!fyers_is_contract(listing) && product == ProductType::Margin)
+        return QStringLiteral(
+            "Margin (NRML) is for futures and options. Shares are Delivery (CNC), MTF or Intraday (MIS).");
+    return {};
+}
+
+double fyers_price(const Instrument& listing, double price) {
+    return tick_price_text(price, listing.tick_size).toDouble();
+}
+
+// The type and the prices of an order. Fyers itself puts the limit on a market order that the exchanges want.
+QJsonObject fyers_terms(const Instrument& listing, OrderType type, double price, double stop_price) {
+    const bool stop = type == OrderType::StopLoss || type == OrderType::StopLossLimit;
+    const bool limit = type == OrderType::Limit || type == OrderType::StopLossLimit;
+    return {{"type", stop ? (limit ? 4 : 3) : (limit ? 1 : 2)},
+            {"limitPrice", limit ? fyers_price(listing, price) : 0.0},
+            {"stopPrice", stop ? fyers_price(listing, stop_price) : 0.0}};
+}
+
+QString fyers_order_state(const QJsonObject& order) {
+    const int status = fyers_int(order, "status"), type = fyers_int(order, "type");
+    switch (status) {
+        case 1:
+            return QStringLiteral("cancelled");
+        case 2:
+            return QStringLiteral("filled");
+        case 5:
+            return QStringLiteral("rejected");
+        case 7:
+            return QStringLiteral("expired");
+        default: // 4 on its way to the exchange, 6 there
             break;
-        }
     }
-    return s;
+    if (fyers_num(order, "filledQty") > 0)
+        return QStringLiteral("partial");
+    if (type == 3 || type == 4) // it does not say when a stop-limit order has gone off
+        return QStringLiteral("trigger_pending");
+    return status == 6 ? QStringLiteral("open") : QStringLiteral("pending");
 }
 
-// Extract exchange string from Fyers symbol or int code
-static QString exchange_of(const QString& fyers_sym, int code = -1) {
-    const int colon = fyers_sym.indexOf(':');
-    if (colon >= 0)
-        return fyers_sym.left(colon);
-    switch (code) {
-        case 10:
-        case 11:
-        case 12:
-            return QStringLiteral("NSE");
-        case 20:
-        case 21:
-        case 22:
-            return QStringLiteral("BSE");
-        case 30:
-            return QStringLiteral("MCX");
-        default:
-            return {};
+QString fyers_iso_time(const QString& text) {
+    return ist_iso_time(text, QStringLiteral("dd-MMM-yyyy HH:mm:ss"));
+}
+
+BrokerPosition fyers_position(const QJsonObject& o) {
+    const ListingName name = fyers_name(o);
+    const double held = fyers_num(o, "netQty");
+    BrokerPosition p;
+    p.symbol = name.symbol;
+    p.exchange = name.exchange;
+    p.product_type = fyers_product_name(fyers_text(o, "productType"));
+    p.quantity = held;
+    p.side = held > 0 ? "LONG" : held < 0 ? "SHORT" : "";
+    p.ltp = fyers_num(o, "ltp");
+    p.pnl = fyers_num(o, "pl");
+    if (held != 0) { // "netAvg" has what was booked already taken out of the price
+        p.avg_price = fyers_num(o, held > 0 ? "buyAvg" : "sellAvg");
+        if (!(p.avg_price > 0))
+            p.avg_price = fyers_num(o, "netAvg");
+        if (p.ltp > 0 && p.avg_price > 0)
+            p.pnl_pct = (p.ltp - p.avg_price) / p.avg_price * (held > 0 ? 100.0 : -100.0);
     }
+    // It gives this for commodities. Of a currency contract it would have to be the lot.
+    const bool currency = p.exchange == QLatin1String("CDS") || p.exchange == QLatin1String("BCD");
+    const double worth = fyers_num(o, "qtyMulti_com");
+    if (worth > 1 || !currency)
+        p.multiplier = worth;
+    if (fyers_text(o, "crossCurrency") == QLatin1String("Y"))
+        p.multiplier *= fyers_num(o, "rbiRefRate");
+    // All of it is of today when nothing came in from yesterday.
+    const bool all_today = fyers_num(o, "cfBuyQty") == 0 && fyers_num(o, "cfSellQty") == 0 &&
+                           fyers_num(o, "dayBuyQty") == fyers_num(o, "buyQty") &&
+                           fyers_num(o, "daySellQty") == fyers_num(o, "sellQty");
+    if (all_today)
+        p.day_pnl = p.pnl;
+    return p;
 }
 
-// Tag Fyers auth errors so AccountDataStream can detect token expiry.
-// Fyers returns HTTP 401/403 or JSON code -16 for invalid/expired tokens.
-static QString fyers_check_auth(const BrokerHttpResponse& resp, const QString& msg) {
-    if (resp.status_code == 401 || resp.status_code == 403)
-        return QStringLiteral("[TOKEN_EXPIRED] ") + msg;
-    const int code = resp.json.value("code").toInt(0);
-    if (code == -16 || code == -17)
-        return QStringLiteral("[TOKEN_EXPIRED] ") + msg;
-    return msg;
+QVector<DepthLevel> fyers_levels(const QJsonObject& price, const char* side) {
+    QVector<DepthLevel> levels;
+    const QJsonArray list = price.value(QLatin1String(side)).toArray();
+    for (const QJsonValue& row : list) {
+        const QJsonObject o = row.toObject();
+        if (const double at = fyers_num(o, "price"); at > 0)
+            levels.append({at, fyers_int(o, "volume"), fyers_int(o, "ord")});
+    }
+    return levels;
 }
 
-// ============================================================================
-// Auth
-// ============================================================================
+BrokerQuote fyers_price_quote(const QJsonObject& o) {
+    BrokerQuote quote; // "tt" is the day, not the time of the price
+    quote.ltp = fyers_num(o, "lp");
+    quote.open = fyers_num(o, "open_price");
+    quote.high = fyers_num(o, "high_price");
+    quote.low = fyers_num(o, "low_price");
+    quote.close = fyers_num(o, "prev_close_price");
+    quote.volume = fyers_num(o, "volume");
+    quote.bid = fyers_num(o, "bid");
+    quote.ask = fyers_num(o, "ask");
+    return quote;
+}
+
+TokenExchangeResponse fyers_no_session(const QString& why) {
+    LOG_ERROR(kFyersTag, logf("Broker sign-in failed", {{"broker", kFyersId}, {"error", why}}));
+    return {.success = false, .error = why};
+}
+
+} // namespace
 
 QString FyersBroker::fyers_login_url(const QString& client_id, const QString& redirect_uri) {
-    QUrl url(QStringLiteral("https://api-t1.fyers.in/api/v3/generate-authcode"));
-    QUrlQuery q;
-    q.addQueryItem("client_id", client_id);
-    q.addQueryItem("redirect_uri", redirect_uri);
-    q.addQueryItem("response_type", "code");
-    q.addQueryItem("state", QString::number(QDateTime::currentMSecsSinceEpoch()));
-    url.setQuery(q);
-    return url.toString();
+    return QStringLiteral("https://api-t1.fyers.in/api/v3/generate-authcode?client_id=%1&redirect_uri=%2"
+                          "&response_type=code&state=%3")
+        .arg(fyers_encoded(client_id), fyers_encoded(redirect_uri),
+             QString::number(QDateTime::currentMSecsSinceEpoch()));
 }
 
 QMap<QString, QString> FyersBroker::auth_headers(const BrokerCredentials& creds) const {
-    return {{"Authorization", creds.api_key + ":" + creds.access_token},
-            {"Content-Type", "application/json"},
-            {"Accept", "application/json"},
-            {"version", "3"}};
+    return {
+        {"Authorization", creds.api_key + ':' + creds.access_token}, {"Accept", "application/json"}, {"version", "3"}};
 }
+
+bool FyersBroker::wait_for_prices(const BrokerCredentials& creds) const {
+    constexpr qint64 kPatienceMs = 20'000;
+    FyersAccounts& accounts = fyers_accounts();
+    const qint64 now = QDeadlineTimer::current().deadline(); // runs on when the clock is set
+    QMutexLocker lock(&accounts.mutex);
+    std::optional<qint64> turn = accounts.by_app[creds.api_key].pace.take_turn(now, kPatienceMs);
+    if (!turn && accounts.by_app[creds.api_key].plan_of != creds.access_token) {
+        // Now it matters whether the account has the paid plan, with ten times as many a minute.
+        accounts.by_app[creds.api_key].plan_of = creds.access_token;
+        lock.unlock();
+        const auto profile = ask(creds, "GET", kFyersProfile);
+        lock.relock();
+        if (profile.success && profile.data && profile.data->value("data").toObject().value("is_prime").toBool()) {
+            FyersPace& pace = accounts.by_app[creds.api_key].pace;
+            pace.set_allowance(10, 500);
+            turn = pace.take_turn(now, kPatienceMs);
+        }
+    }
+    lock.unlock();
+    if (!turn)
+        return false;
+    if (*turn > now)
+        QThread::msleep(static_cast<unsigned long>(*turn - now));
+    return true;
+}
+
+ApiResponse<QJsonObject> FyersBroker::ask(const BrokerCredentials& creds, const char* method, const QString& path,
+                                          const QJsonObject& body) const {
+    const bool prices = path.startsWith(QLatin1String("/data/"));
+    if (prices && !wait_for_prices(creds))
+        return {false, std::nullopt, "Fyers answers only so many questions about prices. Try again in a minute."};
+    const BrokerHttpResponse resp = BrokerHttp::instance().send(
+        QLatin1String(method), QLatin1String(base_url()) + path,
+        body.isEmpty() ? QByteArray() : QJsonDocument(body).toJson(QJsonDocument::Compact),
+        body.isEmpty() ? QString() : QStringLiteral("application/json"), auth_headers(creds));
+    const QString state = fyers_text(resp.json, "s");
+    if (resp.success && (state == QLatin1String("ok") || state == QLatin1String("no_data")))
+        return {true, resp.json};
+    if (prices && fyers_too_fast(resp)) {
+        QMutexLocker lock(&fyers_accounts().mutex);
+        fyers_accounts().by_app[creds.api_key].pace.turned_away(QDeadlineTimer::current().deadline());
+    }
+    const QString reason = fyers_reason(resp);
+    return {false, std::nullopt, fyers_session_over(resp) ? "[TOKEN_EXPIRED] " + reason : http_failure(resp, reason)};
+}
+
+ApiResponse<QJsonArray> FyersBroker::rows(const BrokerCredentials& creds, const QString& path, const char* list) const {
+    const auto answer = ask(creds, "GET", path);
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
+    return {true, answer.data->value(QLatin1String(list)).toArray()};
+}
+
+// ── Session ─────────────────────────────────────────────────────────────────
 
 TokenExchangeResponse FyersBroker::exchange_token(const QString& api_key, const QString& api_secret,
                                                   const QString& auth_code) {
-    QByteArray input = (api_key + ":" + api_secret).toUtf8();
-    QString hash = QCryptographicHash::hash(input, QCryptographicHash::Sha256).toHex();
-
-    QJsonObject payload{{"grant_type", "authorization_code"}, {"appIdHash", hash}, {"code", auth_code}};
-
-    auto resp = BrokerHttp::instance().post_json(QString(base_url()) + "/api/v3/validate-authcode", payload);
-
-    TokenExchangeResponse result;
-    if (!resp.success) {
-        result.error = resp.error;
-        return result;
-    }
-
-    if (resp.json.value("s").toString() == "ok") {
-        result.success = true;
-        result.access_token = resp.json.value("access_token").toString();
-        result.refresh_token = resp.json.value("refresh_token").toString();
-        result.user_id = resp.json.value("user_id").toString();
-        // Fyers access tokens lapse at the daily login reset; the live sweep
-        // re-validates and silent-refreshes (15-day refresh token) as needed.
-        result.additional_data = with_token_expiry(result.additional_data, next_ist_flush_epoch(6, 0));
-    } else {
-        result.error = resp.json.value("message").toString("Token exchange failed");
-    }
-    return result;
+    const QString app = api_key.trimmed(), secret = api_secret.trimmed(), typed = auth_code.trimmed();
+    if (app.isEmpty() || secret.isEmpty() || typed.isEmpty())
+        return fyers_no_session(QStringLiteral("Enter the App ID and the secret of your Fyers app, sign in at Fyers in "
+                                               "a browser and paste the address it ends at."));
+    // "http://127.0.0.1:5011/?s=ok&code=200&auth_code=eyJ0…&state=…"
+    const QString found =
+        QUrlQuery(typed.section('?', -1)).queryItemValue(QStringLiteral("auth_code"), QUrl::FullyDecoded);
+    const QByteArray key = QCryptographicHash::hash((app + ':' + secret).toUtf8(), QCryptographicHash::Sha256).toHex();
+    const QJsonObject body{{"grant_type", "authorization_code"},
+                           {"appIdHash", QString::fromLatin1(key)},
+                           {"code", found.isEmpty() ? typed : found}};
+    const BrokerHttpResponse resp =
+        BrokerHttp::instance().send("POST", QLatin1String(base_url()) + QStringLiteral("/api/v3/validate-authcode"),
+                                    QJsonDocument(body).toJson(QJsonDocument::Compact),
+                                    QStringLiteral("application/json"), {{"Accept", "application/json"}});
+    const QString token = fyers_text(resp.json, "access_token");
+    if (token.isEmpty())
+        return fyers_no_session(fyers_reason(resp));
+    // Whose session it is, the answer does not say.
+    BrokerCredentials creds;
+    creds.api_key = app;
+    creds.access_token = token;
+    const auto profile = ask(creds, "GET", kFyersProfile);
+    const QJsonObject user = profile.data.value_or(QJsonObject()).value("data").toObject();
+    LOG_INFO(kFyersTag, logf("Broker sign-in succeeded", {{"broker", kFyersId}}));
+    return {.success = true,
+            .access_token = token,
+            .user_id = fyers_text(user, "fy_id"),
+            .additional_data = with_token_expiry({}, next_ist_flush_epoch(6, 30))};
 }
 
-// Silent refresh using the 15-day refresh token. Fyers additionally requires the
-// account's trading PIN, which must be present in additional_data["pin"].
-TokenExchangeResponse FyersBroker::refresh_session(const BrokerCredentials& creds) {
-    TokenExchangeResponse result;
-    const auto extra = QJsonDocument::fromJson(creds.additional_data.toUtf8()).object();
-    const QString pin = extra.value("pin").toString();
-    if (creds.refresh_token.isEmpty() || pin.isEmpty()) {
-        result.error = "Fyers silent refresh requires a stored refresh token and trading PIN";
-        return result; // no HTTP — let the caller mark the session expired
-    }
-
-    const QByteArray input = (creds.api_key + ":" + creds.api_secret).toUtf8();
-    const QString hash = QCryptographicHash::hash(input, QCryptographicHash::Sha256).toHex();
-    QJsonObject payload{
-        {"grant_type", "refresh_token"},
-        {"appIdHash", hash},
-        {"refresh_token", creds.refresh_token},
-        {"pin", pin},
-    };
-    auto resp = BrokerHttp::instance().post_json(QString(base_url()) + "/api/v3/validate-refresh-token", payload);
-    if (!resp.success || resp.json.value("s").toString() != "ok") {
-        result.error = fyers_check_auth(resp, resp.json.value("message").toString("Refresh failed"));
-        return result;
-    }
-
-    result.success = true;
-    result.access_token = resp.json.value("access_token").toString();
-    result.refresh_token = creds.refresh_token; // unchanged — valid for 15 days
-    result.user_id = creds.user_id;
-    result.additional_data = with_token_expiry(creds.additional_data, next_ist_flush_epoch(6, 0));
-    LOG_INFO("Fyers", "Silent token refresh OK");
-    return result;
+SessionCheck FyersBroker::validate_session(const BrokerCredentials& creds) {
+    const auto profile = ask(creds, "GET", kFyersProfile);
+    if (profile.success)
+        return {SessionCheck::Status::Valid, 0, {}};
+    return {profile.error.startsWith(QLatin1String("[TOKEN_EXPIRED]")) ? SessionCheck::Status::Expired
+                                                                       : SessionCheck::Status::Inconclusive,
+            0, profile.error};
 }
 
-// ============================================================================
-// Order Type Mappings
-// ============================================================================
-
-const BrokerEnumMap<int>& FyersBroker::fyers_int_map() {
-    static const auto m = [] {
-        BrokerEnumMap<int> x;
-        x.set(OrderType::Limit, 1);
-        x.set(OrderType::Market, 2);
-        x.set(OrderType::StopLoss, 3);
-        x.set(OrderType::StopLossLimit, 4);
-        x.set(OrderSide::Buy, 1);
-        x.set(OrderSide::Sell, -1);
-        return x;
-    }();
-    return m;
-}
-
-const BrokerEnumMap<QString>& FyersBroker::fyers_str_map() {
-    static const auto m = [] {
-        BrokerEnumMap<QString> x;
-        x.set(ProductType::Intraday, "INTRADAY");
-        x.set(ProductType::Delivery, "CNC");
-        x.set(ProductType::Margin, "MARGIN");
-        x.set(ProductType::MTF, "MTF");
-        x.set(ProductType::CoverOrder, "CO");
-        x.set(ProductType::BracketOrder, "BO");
-        return x;
-    }();
-    return m;
-}
-
-// ============================================================================
-// Place Order
-// ============================================================================
+// ── Orders ──────────────────────────────────────────────────────────────────
 
 OrderPlaceResponse FyersBroker::place_order(const BrokerCredentials& creds, const UnifiedOrder& order) {
-    QJsonObject payload{{"symbol", to_fyers_sym(order.symbol)},
-                        {"qty", static_cast<int>(order.quantity)},
-                        {"type", fyers_int_map().order_type_or(order.order_type, 2)},
-                        {"side", fyers_int_map().side_or(order.side, 1)},
-                        {"productType", fyers_str_map().product_or(order.product_type, "INTRADAY")},
-                        {"validity", order.validity},
-                        // AMO flag, as place_multi_order already sends it (offlineOrder = after-market order).
-                        {"offlineOrder", order.amo}};
+    const auto listing = broker_listing(order.symbol, order.exchange, kFyersId);
+    if (!listing)
+        return {false, {}, no_listing_reason(order.symbol, order.exchange, kFyersId, kFyersName)};
+    if (const QString problem = fyers_trade_problem(*listing, order.product_type); !problem.isEmpty())
+        return {false, {}, problem};
+    const QString validity = order.validity.isEmpty() ? QStringLiteral("DAY") : order.validity.toUpper();
+    if (validity != QLatin1String("DAY") && validity != QLatin1String("IOC"))
+        return {false, {}, "Fyers takes DAY and IOC orders, not " + validity + '.'};
+    if (order.amo)
+        return {false,
+                {},
+                "Fyers takes no orders for the next session from other programs. Send it while the market is "
+                "open, or place it in Fyers' own app."};
+    const bool stop = order.order_type == OrderType::StopLoss || order.order_type == OrderType::StopLossLimit;
+    if (stop && !(order.stop_price > 0))
+        return {false, {}, "A stop order needs its trigger price."};
 
-    if (order.order_type == OrderType::Limit || order.order_type == OrderType::StopLossLimit)
-        payload["limitPrice"] = order.price;
-    if (order.order_type == OrderType::StopLoss || order.order_type == OrderType::StopLossLimit)
-        payload["stopPrice"] = order.stop_price;
-    if (order.stop_loss > 0)
-        payload["stopLoss"] = order.stop_loss;
-    if (order.take_profit > 0)
-        payload["takeProfit"] = order.take_profit;
-
-    auto resp =
-        BrokerHttp::instance().post_json(QString(base_url()) + "/api/v3/orders/sync", payload, auth_headers(creds));
-
-    OrderPlaceResponse result;
-    if (!resp.success) {
-        result.error = resp.error;
-        return result;
+    const QString reference = client_order_ref_for(order);
+    QJsonObject body = fyers_terms(*listing, order.order_type, order.price, order.stop_price);
+    body["symbol"] = fyers_ticker(*listing);
+    body["side"] = order.side == OrderSide::Buy ? 1 : -1;
+    body["qty"] = qRound64(order.quantity);
+    body["productType"] = fyers_product(order.product_type);
+    body["validity"] = validity;
+    body["disclosedQty"] = 0;
+    body["offlineOrder"] = false;
+    body["isSliceOrder"] = false; // UnifiedTrading has done that
+    body["orderTag"] = reference;
+    const auto answer = ask(creds, "POST", kFyersOrders, body);
+    const QJsonObject said = answer.data.value_or(QJsonObject());
+    QString order_id = fyers_text(said, "id");
+    bool confirmed = !order_id.isEmpty() && fyers_int(said, "code") != kFyersUnconfirmed;
+    // No clear answer says nothing about the order: look whether it is there.
+    if (!confirmed && (answer.success || answer_lost(answer.error))) {
+        const auto found = rows(creds, "/api/v3/orders?order_tag=1:" + reference, "orderBook");
+        if (const QJsonArray orders = found.data.value_or(QJsonArray()); !orders.isEmpty()) {
+            order_id = fyers_text(orders.first().toObject(), "id");
+            confirmed = true;
+        }
     }
-
-    if (resp.json.value("s").toString() == "ok") {
-        result.success = true;
-        result.order_id = resp.json.value("id").toString();
-    } else {
-        result.error = resp.json.value("message").toString("Order placement failed");
-    }
-    return result;
+    if (order_id.isEmpty())
+        return {false,
+                {},
+                answer.success ? "Fyers gave no number for the order: outcome unknown. Look in the order book."
+                               : answer.error};
+    return {true,
+            order_id,
+            {},
+            confirmed ? QString() : "The exchange has not confirmed the order yet. Look in the order book."};
 }
 
-// ============================================================================
-// Modify / Cancel
-// ============================================================================
-
-ApiResponse<QJsonObject> FyersBroker::modify_order(const BrokerCredentials& creds, const QString& order_id,
-                                                   const QJsonObject& modifications) {
-    // PATCH /orders/sync takes Fyers-native fields: id, type (1 limit / 2 market / 3 stop /
-    // 4 stop-limit), qty, limitPrice, stopPrice. The terminal's modify callers send
-    // {quantity, price} plus the order's type as TEXT ("LIMIT"), none of which Fyers reads — the
-    // old pass-through left the request with nothing to modify. Translate to the native fields;
-    // a caller that already supplies native numeric fields keeps them untouched.
-    int64_t ts = now_ts();
-    QJsonObject payload;
-    payload["id"] = order_id;
-    for (const char* k : {"type", "qty", "limitPrice", "stopPrice"}) {
-        const QJsonValue v = modifications.value(QLatin1String(k));
-        if (v.isDouble())
-            payload[QLatin1String(k)] = v;
+OrderPlaceResponse FyersBroker::change_order(const BrokerCredentials& creds, const OrderChange& change) {
+    const QString id = change.now.order_id;
+    const auto refuse = [&id](const QString& why) { return OrderPlaceResponse{false, id, why}; };
+    const auto listing = broker_listing(change.now.symbol, change.now.exchange, kFyersId);
+    if (!listing)
+        return refuse(no_listing_reason(change.now.symbol, change.now.exchange, kFyersId, kFyersName));
+    QJsonObject body = fyers_terms(*listing, change.type, change.price, change.stop_price);
+    body["id"] = id;
+    if (change.quantity != change.now.quantity) {
+        // Fyers does not say whether it takes the new quantity for the whole order or for what is left of it.
+        const auto now = rows(creds, "/api/v3/orders?id=" + id, "orderBook");
+        if (!now.success)
+            return refuse(now.error);
+        if (fyers_num(now.data->at(0).toObject(), "filledQty") > 0)
+            return refuse(QStringLiteral("Part of the order has filled. Its price can be changed here, its quantity "
+                                         "cannot: cancel the rest and place a new order."));
+        body["qty"] = qRound64(change.quantity);
     }
-    if (!payload.contains("type")) {
-        QString t = modify_fields::text(modifications, modify_fields::kOrderType).trimmed().toUpper();
-        t.remove('_').remove(' ').remove('-');
-        int ftype = 0;
-        if (t == "LIMIT" || t == "1")
-            ftype = 1;
-        else if (t == "MARKET" || t == "2")
-            ftype = 2;
-        else if (t == "STOP" || t == "STOPMARKET" || t == "STOPLOSSMARKET" || t == "SLM" || t == "3")
-            ftype = 3;
-        else if (t == "STOPLIMIT" || t == "STOPLOSSLIMIT" || t == "SL" || t == "4")
-            ftype = 4;
-        if (ftype > 0)
-            payload["type"] = ftype;
-    }
-    const int ftype = payload.value("type").toInt(0);
-    if (!payload.contains("qty") && modify_fields::has_any(modifications, modify_fields::kQuantity))
-        payload["qty"] = static_cast<int>(modify_fields::number(modifications, modify_fields::kQuantity));
-    if (!payload.contains("limitPrice") && ftype != 2 && modify_fields::has_any(modifications, modify_fields::kPrice))
-        payload["limitPrice"] = modify_fields::number(modifications, modify_fields::kPrice);
-    if (!payload.contains("stopPrice") && (ftype == 3 || ftype == 4) &&
-        modify_fields::has_any(modifications, modify_fields::kTrigger))
-        payload["stopPrice"] = modify_fields::number(modifications, modify_fields::kTrigger);
-    if (payload.size() <= 1)
-        return {false, std::nullopt, "Nothing to modify — supply a quantity or price", ts};
-
-    auto resp =
-        BrokerHttp::instance().patch_json(QString(base_url()) + "/api/v3/orders/sync", payload, auth_headers(creds));
-    ts = now_ts();
-    if (!resp.success)
-        return {false, std::nullopt, resp.error, ts};
-    if (resp.json.value("s").toString() == "ok")
-        return {true, resp.json, "", ts};
-    return {false, std::nullopt, resp.json.value("message").toString("Modify failed"), ts};
+    const auto answer = ask(creds, "PATCH", kFyersOrders, body);
+    if (!answer.success)
+        return refuse(answer.error);
+    const bool confirmed = fyers_int(*answer.data, "code") != kFyersUnconfirmed;
+    return {
+        true, id, {}, confirmed ? QString() : "The exchange has not confirmed the change yet. Look in the order book."};
 }
 
 ApiResponse<QJsonObject> FyersBroker::cancel_order(const BrokerCredentials& creds, const QString& order_id) {
-    QJsonObject payload{{"id", order_id}};
-    auto resp = BrokerHttp::instance().del(QString(base_url()) + "/api/v3/orders/sync", auth_headers(creds), payload);
-    int64_t ts = now_ts();
-    if (!resp.success)
-        return {false, std::nullopt, resp.error, ts};
-    if (resp.json.value("s").toString() == "ok")
-        return {true, resp.json, "", ts};
-    return {false, std::nullopt, resp.json.value("message").toString("Cancel failed"), ts};
+    const auto answer = ask(creds, "DELETE", kFyersOrders, {{"id", order_id}});
+    if (!answer.success)
+        return {false, std::nullopt, answer.error};
+    if (fyers_int(*answer.data, "code") == kFyersUnconfirmed) {
+        const auto now = rows(creds, "/api/v3/orders?id=" + order_id, "orderBook");
+        if (fyers_order_state(now.data.value_or(QJsonArray()).at(0).toObject()) != QLatin1String("cancelled"))
+            return {false, std::nullopt,
+                    "The exchange has not confirmed the cancellation yet: outcome unknown. Look in the order book."};
+    }
+    return {true, *answer.data};
 }
-
-// ============================================================================
-// Orders / Trades / Positions / Holdings / Funds / Quotes / History
-// ============================================================================
 
 ApiResponse<QVector<BrokerOrderInfo>> FyersBroker::get_orders(const BrokerCredentials& creds) {
-    auto resp = BrokerHttp::instance().get(QString(base_url()) + "/api/v3/orders", auth_headers(creds));
-    int64_t ts = now_ts();
-    if (!resp.success)
-        return {false, std::nullopt, fyers_check_auth(resp, resp.error), ts};
-    if (resp.json.value("s").toString() != "ok")
-        return {false, std::nullopt, fyers_check_auth(resp, resp.json.value("message").toString("Failed")), ts};
-
+    static const QHash<int, OrderType> kTypes{
+        {1, OrderType::Limit}, {2, OrderType::Market}, {3, OrderType::StopLoss}, {4, OrderType::StopLossLimit}};
+    const auto book = rows(creds, "/api/v3/orders", "orderBook");
+    if (!book.success)
+        return {false, std::nullopt, book.error};
     QVector<BrokerOrderInfo> orders;
-    auto arr = resp.json.value("orderBook").toArray();
-    for (const auto& v : arr) {
-        auto o = v.toObject();
+    for (const QJsonValue& row : *book.data) {
+        const QJsonObject o = row.toObject();
+        const ListingName name = fyers_name(o);
+        const auto type = kTypes.constFind(fyers_int(o, "type"));
         BrokerOrderInfo info;
-        info.order_id = o.value("id").toString();
-        const QString raw_order_sym = o.value("symbol").toString();
-        info.symbol = from_fyers_sym(raw_order_sym);
-        info.exchange = exchange_of(raw_order_sym, o.value("exchange").toInt(-1));
-        info.side = o.value("side").toInt() == 1 ? "buy" : "sell";
-        // Fyers v3 order type enum: 1=Limit, 2=Market, 3=StopMarket, 4=StopLimit
-        static const QMap<int, QString> type_map = {{1, "LIMIT"}, {2, "MARKET"}, {3, "STOP"}, {4, "STOPLIMIT"}};
-        info.order_type = type_map.value(o.value("type").toInt(), QString::number(o.value("type").toInt()));
-        info.product_type = o.value("productType").toString();
-        info.quantity = o.value("qty").toDouble();
-        info.price = o.value("limitPrice").toDouble();
-        info.trigger_price = o.value("stopPrice").toDouble();
-        info.filled_qty = o.value("filledQty").toDouble();
-        info.avg_price = o.value("tradedPrice").toDouble();
-        // Fyers v3 order status enum: 1=Cancelled, 2=Traded/Filled, 3=Reserved,
-        // 4=Transit, 5=Rejected, 6=Pending/Open, 7=Expired
-        static const QMap<int, QString> status_map = {{1, "cancelled"}, {2, "complete"}, {3, "reserved"},
-                                                      {4, "transit"},   {5, "rejected"}, {6, "open"},
-                                                      {7, "expired"}};
-        info.status = status_map.value(o.value("status").toInt(), QString::number(o.value("status").toInt()));
-        info.message = o.value("message").toString();
+        info.order_id = fyers_text(o, "id");
+        info.exchange_order_id = fyers_text(o, "exchOrdId");
+        info.symbol = name.symbol;
+        info.exchange = name.exchange;
+        info.side = order_side_str(fyers_num(o, "side") < 0 ? OrderSide::Sell : OrderSide::Buy);
+        info.order_type = type == kTypes.cend() ? fyers_text(o, "type") : QLatin1String(order_type_str(*type));
+        info.product_type = fyers_product_name(fyers_text(o, "productType"));
+        info.quantity = fyers_num(o, "qty");
+        info.price = fyers_num(o, "limitPrice");
+        info.trigger_price = info.stop_price = fyers_num(o, "stopPrice");
+        info.filled_qty = fyers_num(o, "filledQty");
+        info.avg_price = fyers_num(o, "tradedPrice");
+        info.status = fyers_order_state(o);
+        info.timestamp = fyers_iso_time(fyers_text(o, "orderDateTime"));
+        info.message = fyers_text(o, "message");
         orders.append(info);
     }
-    return {true, orders, "", ts};
+    return {true, orders};
 }
 
-ApiResponse<QJsonObject> FyersBroker::get_trade_book(const BrokerCredentials& creds) {
-    auto resp = BrokerHttp::instance().get(QString(base_url()) + "/api/v3/tradebook", auth_headers(creds));
-    int64_t ts = now_ts();
-    if (!resp.success)
-        return {false, std::nullopt, resp.error, ts};
-    if (resp.json.value("s").toString() == "ok")
-        return {true, resp.json, "", ts};
-    return {false, std::nullopt, resp.json.value("message").toString("Failed"), ts};
+ApiResponse<QVector<BrokerFill>> FyersBroker::get_fills(const BrokerCredentials& creds) {
+    const auto book = rows(creds, "/api/v3/tradebook", "tradeBook");
+    if (!book.success)
+        return {false, std::nullopt, book.error};
+    QVector<BrokerFill> fills;
+    for (const QJsonValue& row : *book.data) {
+        const QJsonObject o = row.toObject();
+        const ListingName name = fyers_name(o);
+        BrokerFill fill;
+        fill.fill_id = fyers_text(o, "tradeNumber");
+        fill.order_id = fyers_text(o, "orderNumber");
+        fill.symbol = name.symbol;
+        fill.exchange = name.exchange;
+        fill.product_type = fyers_product_name(fyers_text(o, "productType"));
+        fill.side = fyers_num(o, "side") < 0 ? OrderSide::Sell : OrderSide::Buy;
+        fill.quantity = fyers_num(o, "tradedQty");
+        fill.price = fyers_num(o, "tradePrice");
+        fill.timestamp = fyers_iso_time(fyers_text(o, "orderDateTime")); // of the trade
+        fills.append(fill);
+    }
+    return {true, fills};
 }
+
+// ── Portfolio ───────────────────────────────────────────────────────────────
 
 ApiResponse<QVector<BrokerPosition>> FyersBroker::get_positions(const BrokerCredentials& creds) {
-    auto resp = BrokerHttp::instance().get(QString(base_url()) + "/api/v3/positions", auth_headers(creds));
-    int64_t ts = now_ts();
-    if (!resp.success)
-        return {false, std::nullopt, fyers_check_auth(resp, resp.error), ts};
-    if (resp.json.value("s").toString() != "ok")
-        return {false, std::nullopt, fyers_check_auth(resp, resp.json.value("message").toString("Failed")), ts};
-
+    const auto list = rows(creds, "/api/v3/positions", "netPositions");
+    if (!list.success)
+        return {false, std::nullopt, list.error};
     QVector<BrokerPosition> positions;
-    auto arr = resp.json.value("netPositions").toArray();
-    for (const auto& v : arr) {
-        auto p = v.toObject();
-        BrokerPosition pos;
-        const QString raw_pos_sym = p.value("symbol").toString();
-        pos.symbol = from_fyers_sym(raw_pos_sym);
-        pos.exchange = exchange_of(raw_pos_sym, p.value("exchange").toInt(-1));
-        {
-            // [posdiag] one-shot per symbol — verify position symbol matches the
-            // WS quote symbol so option positions mark-to-market live.
-            static QSet<QString> s_seen_pos;
-            if (!s_seen_pos.contains(raw_pos_sym)) {
-                s_seen_pos.insert(raw_pos_sym);
-                LOG_DEBUG(
-                    "FyersBroker",
-                    QString("[posdiag] raw='%1' → norm='%2' exch='%3'").arg(raw_pos_sym, pos.symbol, pos.exchange));
-            }
-        }
-        pos.product_type = p.value("productType").toString();
-        pos.quantity = p.value("netQty").toDouble();
-        pos.avg_price = p.value("netAvg").toDouble();
-        pos.ltp = p.value("ltp").toDouble();
-        pos.pnl = p.value("pl").toDouble();
-        pos.pnl_pct = (pos.avg_price > 0.0) ? ((pos.ltp - pos.avg_price) / pos.avg_price) * 100.0 : 0.0;
-        pos.side = pos.quantity >= 0 ? "buy" : "sell";
-        positions.append(pos);
+    for (const QJsonValue& row : *list.data) {
+        const QJsonObject o = row.toObject();
+        if (fyers_num(o, "netQty") != 0 || fyers_num(o, "buyQty") > 0 || fyers_num(o, "sellQty") > 0)
+            positions.append(fyers_position(o));
     }
-    return {true, positions, "", ts};
+    return {true, positions};
 }
 
 ApiResponse<QVector<BrokerHolding>> FyersBroker::get_holdings(const BrokerCredentials& creds) {
-    auto resp = BrokerHttp::instance().get(QString(base_url()) + "/api/v3/holdings", auth_headers(creds));
-    int64_t ts = now_ts();
-    if (!resp.success)
-        return {false, std::nullopt, fyers_check_auth(resp, resp.error), ts};
-    if (resp.json.value("s").toString() != "ok")
-        return {false, std::nullopt, fyers_check_auth(resp, resp.json.value("message").toString("Failed")), ts};
-
-    QVector<BrokerHolding> holdings;
-    auto arr = resp.json.value("holdings").toArray();
-    for (const auto& v : arr) {
-        auto h = v.toObject();
-        BrokerHolding hold;
-        const QString raw_hold_sym = h.value("symbol").toString();
-        hold.symbol = from_fyers_sym(raw_hold_sym);
-        hold.exchange = exchange_of(raw_hold_sym, h.value("exchange").toInt(-1));
-        hold.quantity = h.value("quantity").toDouble();
-        hold.avg_price = h.value("costPrice").toDouble();
-        hold.ltp = h.value("ltp").toDouble();
-        hold.invested_value = hold.quantity * hold.avg_price;
-        hold.current_value = hold.quantity * hold.ltp;
-        hold.pnl = hold.current_value - hold.invested_value;
-        hold.pnl_pct = hold.invested_value > 0 ? (hold.pnl / hold.invested_value) * 100 : 0;
-        holdings.append(hold);
+    const auto list = rows(creds, "/api/v3/holdings", "holdings");
+    if (!list.success)
+        return {false, std::nullopt, list.error};
+    QMap<QString, BrokerHolding> owned; // shares bought yesterday ("T1") can have a row of their own
+    for (const QJsonValue& row : *list.data) {
+        const QJsonObject o = row.toObject();
+        // What was there when the day began (Holdings: "quantity"). Sold ones are taken off only in
+        // "remainingQuantity".
+        double quantity = fyers_num(o, "quantity");
+        if (!(quantity > 0))
+            quantity = fyers_num(o, "qty_t1");
+        if (!(quantity > 0))
+            continue;
+        const ListingName name = fyers_name(o);
+        BrokerHolding& h = owned[name.exchange + ':' + name.symbol];
+        h.symbol = name.symbol;
+        h.exchange = name.exchange;
+        h.quantity += quantity;
+        h.invested_value += quantity * fyers_num(o, "costPrice");
+        h.ltp = fyers_num(o, "ltp");
     }
-    return {true, holdings, "", ts};
+    QVector<BrokerHolding> holdings;
+    for (BrokerHolding h : std::as_const(owned)) {
+        h.avg_price = h.invested_value / h.quantity;
+        h.current_value = h.quantity * h.ltp;
+        if (h.ltp > 0 && h.invested_value > 0) {
+            h.pnl = h.current_value - h.invested_value;
+            h.pnl_pct = h.pnl / h.invested_value * 100.0;
+        }
+        holdings.append(h);
+    }
+    return {true, holdings};
 }
 
 ApiResponse<BrokerFunds> FyersBroker::get_funds(const BrokerCredentials& creds) {
-    auto resp = BrokerHttp::instance().get(QString(base_url()) + "/api/v3/funds", auth_headers(creds));
-    int64_t ts = now_ts();
-    if (!resp.success)
-        return {false, std::nullopt, fyers_check_auth(resp, resp.error), ts};
-    if (resp.json.value("s").toString() != "ok")
-        return {false, std::nullopt, fyers_check_auth(resp, resp.json.value("message").toString("Failed")), ts};
-
+    const auto answer = ask(creds, "GET", "/api/v3/funds");
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
+    QHash<int, double> sums; // by the number of the line
+    const QJsonArray lines = answer.data->value("fund_limit").toArray();
+    for (const QJsonValue& line : lines) {
+        const QJsonObject o = line.toObject();
+        sums.insert(fyers_int(o, "id"), fyers_num(o, "equityAmount") + fyers_num(o, "commodityAmount"));
+    }
+    if (!sums.contains(10))
+        return {false, std::nullopt, "Fyers gave no funds."};
     BrokerFunds funds;
-    auto fl = resp.json.value("fund_limit").toArray();
-    // Fyers v3 fund_limit ids (stable; titles vary by tier/segment):
-    //   1=Total Balance, 2=Utilized Amount, 3=Realized P&L, 4=Limit at start of day,
-    //   5=Receivables, 6=Fund Transfer, 7=Adhoc Limit, 8=Notional Cash,
-    //   9=Available Balance, 10=Clear Balance
-    for (const auto& v : fl) {
-        auto item = v.toObject();
-        const int id = item.value("id").toInt(-1);
-        const double equity = item.value("equityAmount").toDouble();
-        const double commodity = item.value("commodityAmount").toDouble();
-        const double total = equity + commodity;
-        switch (id) {
-            case 1:
-                funds.total_balance = total;
-                break;
-            case 2:
-                funds.used_margin = total;
-                break;
-            case 9:
-            case 10:
-                funds.available_balance = total;
-                break;
+    funds.total_balance = sums.value(1);
+    funds.used_margin = sums.value(2);
+    funds.collateral = sums.value(5);
+    funds.available_balance = sums.value(10);
+    funds.raw_data = *answer.data;
+    return {true, funds};
+}
+
+// ── Prices ──────────────────────────────────────────────────────────────────
+
+ApiResponse<QHash<QString, QJsonObject>> FyersBroker::live_prices(const BrokerCredentials& creds,
+                                                                  const QStringList& tickers) const {
+    QHash<QString, QJsonObject> found;
+    for (qsizetype i = 0; i < tickers.size(); i += kFyersQuotesPerCall) {
+        const auto list =
+            rows(creds, "/data/quotes?symbols=" + fyers_encoded(tickers.mid(i, kFyersQuotesPerCall).join(',')), "d");
+        if (!list.success && found.isEmpty())
+            return {false, std::nullopt, list.error};
+        if (!list.success) // what has come is still right
+            break;
+        for (const QJsonValue& row : *list.data) {
+            const QJsonObject o = row.toObject(); // one it does not know has "s": "error"
+            if (fyers_text(o, "s") == QLatin1String("ok"))
+                found.insert(fyers_text(o, "n"), o.value("v").toObject());
         }
     }
-    funds.raw_data = resp.json;
-    return {true, funds, "", ts};
+    return {true, found};
 }
 
 ApiResponse<QVector<BrokerQuote>> FyersBroker::get_quotes(const BrokerCredentials& creds,
                                                           const QVector<QString>& symbols) {
-    // Fyers limits quote requests — batch in chunks of 50 to avoid URL length issues
-    static constexpr int kBatchSize = 50;
-    int64_t ts = now_ts();
-    LOG_DEBUG("FyersBroker", QString("get_quotes: %1 symbols requested").arg(symbols.size()));
-
-    QVector<BrokerQuote> all_quotes;
-    for (int batch_start = 0; batch_start < symbols.size(); batch_start += kBatchSize) {
-        int batch_end = qMin(batch_start + kBatchSize, symbols.size());
-        // Reverse map: Fyers wire symbol → original caller symbol. Callers
-        // (OptionChainService, equity screens) pass symbols in their own format
-        // (e.g. "NSE:BANKNIFTY..." for F&O, "RELIANCE" for equity). We must
-        // return q.symbol in the same format so lookups match.
-        QHash<QString, QString> fyers_to_orig;
-        QString syms;
-        for (int i = batch_start; i < batch_end; ++i) {
-            if (i > batch_start)
-                syms += ",";
-            const QString fyers_sym = to_fyers_sym(symbols[i]);
-            // Percent-encode each symbol (':' kept): a '&' in "NSE:M&M-EQ" would otherwise end the
-            // `symbols` parameter. The reverse map stays keyed by the raw wire symbol.
-            syms += QString::fromUtf8(QUrl::toPercentEncoding(fyers_sym, QByteArray(":")));
-            fyers_to_orig.insert(fyers_sym, symbols[i]);
-        }
-        auto resp =
-            BrokerHttp::instance().get(QString(base_url()) + "/data/quotes?symbols=" + syms, auth_headers(creds));
-        if (!resp.success)
-            return {false, std::nullopt, fyers_check_auth(resp, resp.error), ts};
-        if (resp.json.value("s").toString() != "ok")
-            return {false, std::nullopt, fyers_check_auth(resp, resp.json.value("message").toString("Failed")), ts};
-
-        auto d_arr = resp.json.value("d").toArray();
-        for (const auto& val : d_arr) {
-            auto item = val.toObject();
-            if (item.value("s").toString() != "ok") {
-                auto v = item.value("v").toObject();
-                // Per symbol and poll: one line per symbol every 5 minutes.
-                LOG_WARN_RL("FyersBroker", item.value("n").toString(), 300000,
-                            logf("Quote unavailable for symbol", {{"symbol", item.value("n").toString()},
-                                                                  {"error", v.value("errmsg").toString()}}));
-                continue;
-            }
-            auto v = item.value("v").toObject();
-            BrokerQuote q;
-            const QString raw_sym = v.value("symbol").toString();
-            q.symbol = fyers_to_orig.value(raw_sym, from_fyers_sym(raw_sym));
-            q.ltp = v.value("lp").toDouble();
-            q.open = v.value("open_price").toDouble();
-            q.high = v.value("high_price").toDouble();
-            q.low = v.value("low_price").toDouble();
-            q.close = v.value("prev_close_price").toDouble();
-            q.volume = v.value("volume").toDouble();
-            q.change = v.value("ch").toDouble();
-            q.change_pct = v.value("chp").toDouble();
-            q.bid = v.value("bid").toDouble();
-            q.ask = v.value("ask").toDouble();
-            q.timestamp = v.value("tt").toVariant().toLongLong() * 1000;
-            q.oi = v.value("oi").toVariant().toLongLong();
-            q.oi_change_pct = v.value("oichp").toDouble();
-            all_quotes.append(q);
-        }
-    } // end batch loop
-    LOG_DEBUG("FyersBroker",
-              QString("get_quotes: returning %1 quotes (requested %2)").arg(all_quotes.size()).arg(symbols.size()));
-    return {true, all_quotes, "", ts};
-}
-
-ApiResponse<QVector<BrokerCandle>> FyersBroker::get_history(const BrokerCredentials& creds, const QString& symbol,
-                                                            const QString& resolution, const QString& from_date,
-                                                            const QString& to_date) {
-    // Map chart timeframes to Fyers resolution codes
-    static const QHash<QString, QString> tf_map = {
-        {"1m", "1"}, {"5m", "5"}, {"15m", "15"}, {"30m", "30"}, {"1h", "60"}, {"1d", "D"}, {"1w", "1W"},
-    };
-    const QString fyers_res = tf_map.value(resolution, resolution);
-
-    // Fyers date_format=1 expects dates without time: "yyyy-MM-dd"
-    const QString from = from_date.left(10);
-    const QString to = to_date.left(10);
-
-    int64_t ts = now_ts();
-
-    // Fyers /data/history caps the date window per request. Daily/weekly/monthly
-    // resolutions allow up to 366 days; all intraday minute resolutions allow up
-    // to 100 days. Determine the cap from the resolved Fyers resolution code.
-    static const QSet<QString> daily_res = {"D", "1W", "1M"};
-    const int cap_days = daily_res.contains(fyers_res) ? 366 : 100;
-
-    const QString fyers_sym = to_fyers_sym(symbol);
-
-    // Fetch + parse a single window. Returns true on a successful response and
-    // appends parsed candles to `out`; on failure sets `err` and returns false.
-    auto fetch_window = [&](const QString& range_from, const QString& range_to, QVector<BrokerCandle>& out,
-                            QString& err) -> bool {
-        const QString url =
-            QString("%1/data/history?symbol=%2&resolution=%3&date_format=1&range_from=%4&range_to=%5&cont_flag=1")
-                .arg(base_url(), QString::fromUtf8(QUrl::toPercentEncoding(fyers_sym, QByteArray(":"))), fyers_res,
-                     range_from, range_to);
-
-        auto resp = BrokerHttp::instance().get(url, auth_headers(creds));
-        if (!resp.success) {
-            err = fyers_check_auth(resp, resp.error);
-            return false;
-        }
-        if (resp.json.value("s").toString() != "ok") {
-            err = fyers_check_auth(resp, resp.json.value("message").toString("Failed"));
-            return false;
-        }
-
-        const auto arr = resp.json.value("candles").toArray();
-        for (const auto& v : arr) {
-            auto c = v.toArray();
-            if (c.size() < 6)
-                continue;
-            BrokerCandle candle;
-            // Fyers returns epoch in seconds; internal convention is milliseconds.
-            candle.timestamp = c[0].toVariant().toLongLong() * 1000;
-            candle.open = c[1].toDouble();
-            candle.high = c[2].toDouble();
-            candle.low = c[3].toDouble();
-            candle.close = c[4].toDouble();
-            candle.volume = c[5].toDouble();
-            out.append(candle);
-        }
-        return true;
-    };
-
-    const QDate from_d = QDate::fromString(from, "yyyy-MM-dd");
-    const QDate to_d = QDate::fromString(to, "yyyy-MM-dd");
-
-    // If parsing fails or the range fits in one window, preserve the original
-    // single-request behavior.
-    if (!from_d.isValid() || !to_d.isValid() || from_d.daysTo(to_d) <= cap_days) {
-        QVector<BrokerCandle> candles;
-        QString err;
-        if (!fetch_window(from, to, candles, err))
-            return {false, std::nullopt, err, ts};
-        return {true, candles, "", ts};
-    }
-
-    // Range exceeds the cap: chunk into consecutive <=cap-day sub-windows.
-    QVector<BrokerCandle> candles;
-    QDate win_from = from_d;
-    constexpr int kMaxIterations = 60;
-    int iterations = 0;
-    bool first_window = true;
-    while (win_from <= to_d && iterations < kMaxIterations) {
-        ++iterations;
-        QDate win_to = win_from.addDays(cap_days);
-        if (win_to > to_d)
-            win_to = to_d;
-
-        QString err;
-        if (!fetch_window(win_from.toString("yyyy-MM-dd"), win_to.toString("yyyy-MM-dd"), candles, err)) {
-            // First-window failure surfaces the error as before. A later failure
-            // after we already collected data returns the partial result.
-            if (first_window)
-                return {false, std::nullopt, err, ts};
-            LOG_WARN("FyersBroker", logf("History window fetch failed, returning partial data",
-                                         {{"symbol", symbol}, {"count", candles.size()}, {"error", err}}));
-            break;
-        }
-        first_window = false;
-        win_from = win_to.addDays(1);
-    }
-
-    // Sort ascending by timestamp and dedupe consecutive duplicate timestamps
-    // (overlapping window boundaries / repeated bars).
-    std::sort(candles.begin(), candles.end(),
-              [](const BrokerCandle& a, const BrokerCandle& b) { return a.timestamp < b.timestamp; });
-    candles.erase(std::unique(candles.begin(), candles.end(),
-                              [](const BrokerCandle& a, const BrokerCandle& b) { return a.timestamp == b.timestamp; }),
-                  candles.end());
-
-    return {true, candles, "", ts};
-}
-
-// ============================================================================
-// Market Depth — GET /data/depth?symbol=...&ohlcv_flag=1
-// Returns 5-level bid/ask depth. Mapped into BrokerQuote objects so
-// AccountDataStream::fetch_orderbook() can aggregate them via its L2 path.
-// Note: Fyers uses "bids" (plural) for buy side, "ask" (singular) for sell side.
-// ============================================================================
-
-ApiResponse<QVector<BrokerQuote>> FyersBroker::get_historical_quotes_single(const BrokerCredentials& creds,
-                                                                            const QString& symbol,
-                                                                            const QString& /*start*/,
-                                                                            const QString& /*end*/, int /*limit*/) {
-
-    const QString url =
-        QString("%1/data/depth?symbol=%2&ohlcv_flag=1")
-            .arg(base_url(), QString::fromUtf8(QUrl::toPercentEncoding(to_fyers_sym(symbol), QByteArray(":"))));
-    auto resp = BrokerHttp::instance().get(url, auth_headers(creds));
-    int64_t ts = now_ts();
-    if (!resp.success)
-        return {false, std::nullopt, fyers_check_auth(resp, resp.error), ts};
-    if (resp.json.value("s").toString() != "ok")
-        return {false, std::nullopt, fyers_check_auth(resp, resp.json.value("message").toString("Failed")), ts};
-
-    // d is a map keyed by symbol: { "NSE:SBIN-EQ": { bids: [...], ask: [...], ... } }
-    const auto d = resp.json.value("d").toObject();
-    if (d.isEmpty())
-        return {false, std::nullopt, "Empty depth response", ts};
-
-    const auto sym_data = d.begin()->toObject();
-    const auto bids_arr = sym_data.value("bids").toArray();
-    const auto asks_arr = sym_data.value("ask").toArray();
-
-    const QString norm_sym = from_fyers_sym(d.begin().key());
-    LOG_DEBUG("FyersBroker",
-              QString("depth: %1 bids, %2 asks for %3").arg(bids_arr.size()).arg(asks_arr.size()).arg(norm_sym));
-
+    const QVector<QuoteTarget> targets = quote_targets(symbols, kFyersId);
+    QStringList tickers;
+    for (const QuoteTarget& target : targets)
+        tickers << fyers_ticker(target.listing);
+    tickers.removeDuplicates();
+    const auto prices = live_prices(creds, tickers);
+    if (!prices.success || !prices.data)
+        return {false, std::nullopt, prices.error};
     QVector<BrokerQuote> quotes;
-    for (const auto& v : bids_arr) {
-        auto lvl = v.toObject();
-        BrokerQuote q;
-        q.symbol = norm_sym;
-        q.bid = lvl.value("price").toDouble();
-        q.bid_size = lvl.value("volume").toDouble();
-        q.oi = lvl.value("ord").toInt();
-        quotes.append(q);
+    for (const QuoteTarget& target : targets) {
+        const BrokerQuote quote = fyers_price_quote(prices.data->value(fyers_ticker(target.listing)));
+        if (quote.ltp > 0)
+            quotes.append(target.named(quote));
     }
-    for (const auto& v : asks_arr) {
-        auto lvl = v.toObject();
-        BrokerQuote q;
-        q.symbol = norm_sym;
-        q.ask = lvl.value("price").toDouble();
-        q.ask_size = lvl.value("volume").toDouble();
-        q.oi = lvl.value("ord").toInt();
-        quotes.append(q);
-    }
-    return {true, quotes, "", ts};
+    return {true, quotes};
 }
-
-// ============================================================================
-// Market Clock — GET /api/v3/marketStatus
-// Response: {s:"ok", marketStatus:[{exchange, segment, status, msg}, ...]}
-// We surface a coarse boolean is_open (true if ANY segment is open) and let
-// callers inspect raw via subsequent queries if they need per-segment detail.
-// ============================================================================
-
-ApiResponse<MarketClock> FyersBroker::get_clock(const BrokerCredentials& creds) {
-    auto resp = BrokerHttp::instance().get(QString(base_url()) + "/api/v3/marketStatus", auth_headers(creds));
-    int64_t ts = now_ts();
-    if (!resp.success)
-        return {false, std::nullopt, resp.error, ts};
-    if (resp.json.value("s").toString() != "ok")
-        return {false, std::nullopt, resp.json.value("message").toString("marketStatus failed"), ts};
-    MarketClock clk;
-    clk.timestamp = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
-    const auto arr = resp.json.value("marketStatus").toArray();
-    for (const auto& v : arr) {
-        const QString status = v.toObject().value("status").toString().toUpper();
-        if (status == "OPEN" || status == "MARKET_OPEN") {
-            clk.is_open = true;
-            break;
-        }
-    }
-    return {true, clk, "", ts};
-}
-
-// ============================================================================
-// GTT — /api/v3/gtt/orders[/sync]
-// Fyers GTT body shape:
-//   { side, productType, symbol, qty, type, limitPrice, stopPrice,
-//     orderInfo: { leg1: { price, qty }, leg2: { ... } } }
-// type values: 1=Single, 2=OCO (two-leg). Triggers and limits map to leg1/leg2
-// for OCO; Single uses the top-level fields.
-// ============================================================================
-
-namespace {
-
-// Local product-string mapping that doesn't depend on the private static.
-static QString fyers_product_str(ProductType p) {
-    switch (p) {
-        case ProductType::Intraday:
-            return "INTRADAY";
-        case ProductType::Delivery:
-            return "CNC";
-        case ProductType::Margin:
-            return "MARGIN";
-        case ProductType::MTF:
-            return "MTF";
-        case ProductType::CoverOrder:
-            return "CO";
-        case ProductType::BracketOrder:
-            return "BO";
-    }
-    return "INTRADAY";
-}
-
-QJsonObject fyers_gtt_body(const GttOrder& g) {
-    QJsonObject body;
-    body["symbol"] = to_fyers_sym(g.symbol);
-    body["productType"] = fyers_product_str(g.triggers.isEmpty() ? ProductType::Delivery : g.triggers.first().product);
-    body["side"] = (g.triggers.isEmpty() || g.triggers.first().side == OrderSide::Buy) ? 1 : -1;
-    body["type"] = (g.type == GttOrderType::OCO) ? 2 : 1;
-    if (g.triggers.isEmpty())
-        return body;
-    body["qty"] = static_cast<int>(g.triggers.first().quantity);
-
-    if (g.type == GttOrderType::OCO && g.triggers.size() > 1) {
-        QJsonObject leg1{{"price", g.triggers[0].trigger_price}, {"qty", static_cast<int>(g.triggers[0].quantity)}};
-        QJsonObject leg2{{"price", g.triggers[1].trigger_price}, {"qty", static_cast<int>(g.triggers[1].quantity)}};
-        QJsonObject info;
-        info["leg1"] = leg1;
-        info["leg2"] = leg2;
-        body["orderInfo"] = info;
-    } else {
-        body["stopPrice"] = g.triggers[0].trigger_price;
-        body["limitPrice"] = g.triggers[0].limit_price;
-    }
-    return body;
-}
-
-GttOrder fyers_parse_gtt(const QJsonObject& o) {
-    GttOrder g;
-    g.gtt_id = o.value("id").toString();
-    if (g.gtt_id.isEmpty())
-        g.gtt_id = QString::number(o.value("id").toInt());
-    const QString raw_gtt_sym = o.value("symbol").toString();
-    g.symbol = from_fyers_sym(raw_gtt_sym);
-    g.exchange = exchange_of(raw_gtt_sym);
-    g.status = o.value("status").toString().toLower();
-    g.created_at = o.value("createdAt").toString();
-    g.updated_at = o.value("updatedAt").toString();
-    g.type = o.value("type").toInt() == 2 ? GttOrderType::OCO : GttOrderType::Single;
-    g.last_price = o.value("lastPrice").toDouble();
-
-    const int side = o.value("side").toInt();
-    const auto side_enum = side == 1 ? OrderSide::Buy : OrderSide::Sell;
-    const auto info = o.value("orderInfo").toObject();
-    if (g.type == GttOrderType::OCO && info.contains("leg1")) {
-        const auto l1 = info.value("leg1").toObject();
-        const auto l2 = info.value("leg2").toObject();
-        GttTrigger t0;
-        t0.trigger_price = l1.value("price").toDouble();
-        t0.quantity = l1.value("qty").toDouble();
-        t0.side = side_enum;
-        g.triggers.append(t0);
-        GttTrigger t1;
-        t1.trigger_price = l2.value("price").toDouble();
-        t1.quantity = l2.value("qty").toDouble();
-        t1.side = side_enum;
-        g.triggers.append(t1);
-    } else {
-        GttTrigger t0;
-        t0.trigger_price = o.value("stopPrice").toDouble();
-        t0.limit_price = o.value("limitPrice").toDouble();
-        t0.quantity = o.value("qty").toDouble();
-        t0.side = side_enum;
-        g.triggers.append(t0);
-    }
-    return g;
-}
-
-} // anonymous namespace
-
-GttPlaceResponse FyersBroker::gtt_place(const BrokerCredentials& creds, const GttOrder& order) {
-    QJsonObject body = fyers_gtt_body(order);
-    auto resp =
-        BrokerHttp::instance().post_json(QString(base_url()) + "/api/v3/gtt/orders/sync", body, auth_headers(creds));
-    GttPlaceResponse out;
-    if (!resp.success) {
-        out.error = resp.error;
-        return out;
-    }
-    if (resp.json.value("s").toString() != "ok") {
-        out.error = resp.json.value("message").toString("GTT place failed");
-        return out;
-    }
-    out.success = true;
-    out.gtt_id = resp.json.value("id").toString();
-    if (out.gtt_id.isEmpty())
-        out.gtt_id = QString::number(resp.json.value("id").toInt());
-    return out;
-}
-
-ApiResponse<GttOrder> FyersBroker::gtt_get(const BrokerCredentials& creds, const QString& gtt_id) {
-    auto resp =
-        BrokerHttp::instance().get(QString(base_url()) + "/api/v3/gtt/orders?id=" + gtt_id, auth_headers(creds));
-    int64_t ts = now_ts();
-    if (!resp.success)
-        return {false, std::nullopt, resp.error, ts};
-    if (resp.json.value("s").toString() != "ok")
-        return {false, std::nullopt, resp.json.value("message").toString("GTT get failed"), ts};
-    // Endpoint returns an array even for a single id; pick the matching entry.
-    for (const auto& v : resp.json.value("orderBook").toArray()) {
-        auto o = v.toObject();
-        if (o.value("id").toString() == gtt_id || QString::number(o.value("id").toInt()) == gtt_id)
-            return {true, fyers_parse_gtt(o), "", ts};
-    }
-    return {false, std::nullopt, "GTT id not found", ts};
-}
-
-ApiResponse<QVector<GttOrder>> FyersBroker::gtt_list(const BrokerCredentials& creds) {
-    auto resp = BrokerHttp::instance().get(QString(base_url()) + "/api/v3/gtt/orders", auth_headers(creds));
-    int64_t ts = now_ts();
-    if (!resp.success)
-        return {false, std::nullopt, resp.error, ts};
-    if (resp.json.value("s").toString() != "ok")
-        return {false, std::nullopt, resp.json.value("message").toString("GTT list failed"), ts};
-    QVector<GttOrder> out;
-    for (const auto& v : resp.json.value("orderBook").toArray())
-        out.append(fyers_parse_gtt(v.toObject()));
-    return {true, out, "", ts};
-}
-
-ApiResponse<GttOrder> FyersBroker::gtt_modify(const BrokerCredentials& creds, const QString& gtt_id,
-                                              const GttOrder& updated) {
-    QJsonObject body = fyers_gtt_body(updated);
-    body["id"] = gtt_id;
-    auto resp =
-        BrokerHttp::instance().patch_json(QString(base_url()) + "/api/v3/gtt/orders/sync", body, auth_headers(creds));
-    int64_t ts = now_ts();
-    if (!resp.success)
-        return {false, std::nullopt, resp.error, ts};
-    if (resp.json.value("s").toString() != "ok")
-        return {false, std::nullopt, resp.json.value("message").toString("GTT modify failed"), ts};
-    // Re-fetch to get the modified state.
-    return gtt_get(creds, gtt_id);
-}
-
-ApiResponse<QJsonObject> FyersBroker::gtt_cancel(const BrokerCredentials& creds, const QString& gtt_id) {
-    QJsonObject body{{"id", gtt_id}};
-    auto resp = BrokerHttp::instance().del(QString(base_url()) + "/api/v3/gtt/orders/sync", auth_headers(creds), body);
-    int64_t ts = now_ts();
-    if (!resp.success)
-        return {false, std::nullopt, resp.error, ts};
-    if (resp.json.value("s").toString() != "ok")
-        return {false, std::nullopt, resp.json.value("message").toString("GTT cancel failed"), ts};
-    return {true, resp.json, "", ts};
-}
-
-// ============================================================================
-// Multi-Order — POST /api/v3/multi-order/sync
-// Body: array of order objects (same shape as single place_order). Up to 10 legs.
-// ============================================================================
-
-ApiResponse<QJsonObject> FyersBroker::place_multi_order(const BrokerCredentials& creds,
-                                                        const QVector<UnifiedOrder>& orders) {
-    int64_t ts = now_ts();
-    if (orders.isEmpty())
-        return {false, std::nullopt, "place_multi_order: empty order list", ts};
-    if (orders.size() > 10)
-        return {false, std::nullopt, "place_multi_order: max 10 legs per batch", ts};
-
-    QJsonArray payload;
-    for (const auto& order : orders) {
-        QJsonObject leg{{"symbol", to_fyers_sym(order.symbol)},
-                        {"qty", static_cast<int>(order.quantity)},
-                        {"type", fyers_int_map().order_type_or(order.order_type, 2)},
-                        {"side", fyers_int_map().side_or(order.side, 1)},
-                        {"productType", fyers_str_map().product_or(order.product_type, "INTRADAY")},
-                        {"validity", order.validity},
-                        {"offlineOrder", order.amo}};
-        if (order.order_type == OrderType::Limit || order.order_type == OrderType::StopLossLimit)
-            leg["limitPrice"] = order.price;
-        if (order.order_type == OrderType::StopLoss || order.order_type == OrderType::StopLossLimit)
-            leg["stopPrice"] = order.stop_price;
-        payload.append(leg);
-    }
-    auto resp = BrokerHttp::instance().post_json_array(QString(base_url()) + "/api/v3/multi-order/sync", payload,
-                                                       auth_headers(creds));
-    if (!resp.success)
-        return {false, std::nullopt, resp.error, ts};
-    if (resp.json.value("s").toString() != "ok")
-        return {false, std::nullopt, resp.json.value("message").toString("multi-order failed"), ts};
-    return {true, resp.json, "", ts};
-}
-
-// ============================================================================
-// Multi-Quote — POST /data-rest/v2/quotes/
-// Body: {"symbols": "NSE:SBIN-EQ,NSE:TCS-EQ"} (comma-separated, max 50)
-// Response: {s:"ok", d:[{s:"ok", n:"NSE:SBIN-EQ", v:{lp, open_price, ...}}, ...]}
-// ============================================================================
-
-ApiResponse<QVector<BrokerQuote>> FyersBroker::get_multi_quotes(const BrokerCredentials& creds,
-                                                                const QVector<QPair<QString, QString>>& symbols) {
-
-    static constexpr int kBatchSize = 50;
-    int64_t ts = now_ts();
-    QVector<BrokerQuote> all_quotes;
-
-    for (int batch_start = 0; batch_start < symbols.size(); batch_start += kBatchSize) {
-        int batch_end = qMin(batch_start + kBatchSize, symbols.size());
-
-        // Build comma-separated Fyers symbol list and reverse map.
-        // If exchange is provided and symbol lacks ':', prepend exchange so
-        // to_fyers_sym sees a fully qualified "EXCH:SYMBOL" and passes it through.
-        // Plain symbols without exchange default to NSE:-EQ via to_fyers_sym.
-        QHash<QString, QPair<QString, QString>> fyers_to_orig;
-        QStringList sym_list;
-        for (int i = batch_start; i < batch_end; ++i) {
-            const auto& [sym, exch] = symbols[i];
-            QString input = sym;
-            if (!sym.contains(':') && !exch.isEmpty()) {
-                // Fyers EQ symbols use -EQ suffix; F&O already have segment in name
-                input = exch + ":" + sym;
-                if (!sym.contains('-'))
-                    input += "-EQ";
-            }
-            const QString fyers_sym = to_fyers_sym(input);
-            sym_list.append(fyers_sym);
-            fyers_to_orig.insert(fyers_sym, symbols[i]);
-        }
-
-        QJsonObject payload;
-        payload["symbols"] = sym_list.join(",");
-
-        auto resp = BrokerHttp::instance().post_json(QString(base_url()) + "/data-rest/v2/quotes/", payload,
-                                                     auth_headers(creds));
-
-        if (!resp.success)
-            return {false, std::nullopt, fyers_check_auth(resp, resp.error), ts};
-        if (resp.json.value("s").toString() != "ok")
-            return {false, std::nullopt, fyers_check_auth(resp, resp.json.value("message").toString("Failed")), ts};
-
-        auto d_arr = resp.json.value("d").toArray();
-        for (const auto& val : d_arr) {
-            auto item = val.toObject();
-            if (item.value("s").toString() != "ok")
-                continue;
-            auto v = item.value("v").toObject();
-            BrokerQuote q;
-            const QString raw_sym = v.value("symbol").toString();
-            if (fyers_to_orig.contains(raw_sym)) {
-                const auto& orig = fyers_to_orig.value(raw_sym);
-                q.symbol = orig.first;
-            } else {
-                q.symbol = from_fyers_sym(raw_sym);
-            }
-            q.ltp = v.value("lp").toDouble();
-            q.open = v.value("open_price").toDouble();
-            q.high = v.value("high_price").toDouble();
-            q.low = v.value("low_price").toDouble();
-            q.close = v.value("prev_close_price").toDouble();
-            q.volume = v.value("volume").toDouble();
-            q.change = v.value("ch").toDouble();
-            q.change_pct = v.value("chp").toDouble();
-            q.bid = v.value("bid").toDouble();
-            q.ask = v.value("ask").toDouble();
-            q.timestamp = v.value("tt").toVariant().toLongLong() * 1000;
-            q.oi = v.value("oi").toVariant().toLongLong();
-            q.oi_change_pct = v.value("oichp").toDouble();
-            all_quotes.append(q);
-        }
-    }
-
-    return {true, all_quotes, "", ts};
-}
-
-// ============================================================================
-// Market Depth — GET /data/depth?symbol=...&ohlcv_flag=1
-// Returns 5-level bid/ask depth. Reuses the same endpoint as
-// get_historical_quotes_single but maps into MarketDepth struct.
-// ============================================================================
 
 ApiResponse<MarketDepth> FyersBroker::get_market_depth(const BrokerCredentials& creds, const QString& symbol,
                                                        const QString& exchange) {
-
-    Q_UNUSED(exchange);
-    const QString url =
-        QString("%1/data/depth?symbol=%2&ohlcv_flag=1")
-            .arg(base_url(), QString::fromUtf8(QUrl::toPercentEncoding(to_fyers_sym(symbol), QByteArray(":"))));
-    auto resp = BrokerHttp::instance().get(url, auth_headers(creds));
-    int64_t ts = now_ts();
-
-    if (!resp.success)
-        return {false, std::nullopt, fyers_check_auth(resp, resp.error), ts};
-    if (resp.json.value("s").toString() != "ok")
-        return {false, std::nullopt, fyers_check_auth(resp, resp.json.value("message").toString("Failed")), ts};
-
-    // d is a map keyed by symbol: { "NSE:SBIN-EQ": { bids: [...], ask: [...], ... } }
-    const auto d = resp.json.value("d").toObject();
-    if (d.isEmpty())
-        return {false, std::nullopt, "Empty depth response", ts};
-
-    const auto sym_data = d.begin()->toObject();
-
-    MarketDepth md;
-    md.symbol = symbol;
-    md.exchange = exchange.isEmpty() ? exchange_of(d.begin().key()) : exchange;
-    md.ltp = sym_data.value("ltp").toDouble();
-    md.volume = sym_data.value("volume").toDouble();
-    md.oi = sym_data.value("oi").toDouble();
-
-    const auto bids_arr = sym_data.value("bids").toArray();
-    for (const auto& v : bids_arr) {
-        auto lvl = v.toObject();
-        DepthLevel dl;
-        dl.price = lvl.value("price").toDouble();
-        dl.quantity = lvl.value("volume").toInt();
-        dl.orders = lvl.value("ord").toInt();
-        md.bids.append(dl);
-    }
-
-    // Fyers uses "ask" (singular) for sell side
-    const auto asks_arr = sym_data.value("ask").toArray();
-    for (const auto& v : asks_arr) {
-        auto lvl = v.toObject();
-        DepthLevel dl;
-        dl.price = lvl.value("price").toDouble();
-        dl.quantity = lvl.value("volume").toInt();
-        dl.orders = lvl.value("ord").toInt();
-        md.asks.append(dl);
-    }
-
-    return {true, md, "", ts};
-}
-
-// ============================================================================
-// Pre-trade margin calculator — POST /api/v3/multiorder/margin  (native)
-// Mirrors OpenAlgo broker/fyers/api/margin_api.py + mapping/margin_data.py.
-// Payload: {"data":[{symbol, qty, side, type, productType, limitPrice,
-//                    stopLoss, stopPrice, takeProfit}]}
-// Response: {"s":"ok","data":{margin_avail, margin_total, margin_new_order}}
-// Fyers returns total margin only (no SPAN/Exposure breakdown).
-// ============================================================================
-ApiResponse<OrderMargin> FyersBroker::get_order_margins(const BrokerCredentials& creds, const UnifiedOrder& order) {
-    int64_t ts = now_ts();
-
-    QJsonObject leg{{"symbol", to_fyers_sym(order.symbol)},
-                    {"qty", static_cast<int>(order.quantity)},
-                    {"side", fyers_int_map().side_or(order.side, 1)},
-                    {"type", fyers_int_map().order_type_or(order.order_type, 2)},
-                    {"productType", fyers_str_map().product_or(order.product_type, "INTRADAY")},
-                    {"limitPrice", order.price},
-                    {"stopLoss", 0.0},
-                    {"stopPrice", order.stop_price},
-                    {"takeProfit", 0.0}};
-
-    QJsonObject payload{{"data", QJsonArray{leg}}};
-
-    auto resp = BrokerHttp::instance().post_json(QString(base_url()) + "/api/v3/multiorder/margin", payload,
-                                                 auth_headers(creds));
-    if (!resp.success)
-        return {false, std::nullopt, fyers_check_auth(resp, "Network error"), ts};
-    if (resp.json.value("s").toString() != "ok")
-        return {false, std::nullopt,
-                fyers_check_auth(resp, resp.json.value("message").toString("Margin calculation failed")), ts};
-
-    const auto data = resp.json.value("data").toObject();
-
-    OrderMargin m;
-    m.symbol = order.symbol;
-    m.exchange = order.exchange;
-    m.side = order.side == OrderSide::Buy ? "BUY" : "SELL";
-    m.quantity = order.quantity;
-    m.price = order.price;
-    // margin_new_order = total margin including existing positions (best total estimate).
-    m.total = data.value("margin_new_order").toDouble();
-    if (m.total <= 0.0)
-        m.total = data.value("margin_total").toDouble();
-    m.cash = m.total; // no SPAN/Exposure breakdown from Fyers
-
-    const double notional = order.price * order.quantity;
-    if (m.total > 0.0 && notional > 0.0)
-        m.leverage = notional / m.total;
-    return {true, m, "", ts};
+    const auto listing = broker_listing(symbol, exchange, kFyersId);
+    if (!listing)
+        return {false, std::nullopt, no_listing_reason(symbol, exchange, kFyersId, kFyersName)};
+    const QString ticker = fyers_ticker(*listing);
+    const auto answer = ask(creds, "GET", "/data/depth?symbol=" + fyers_encoded(ticker) + "&ohlcv_flag=1");
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
+    const QJsonObject price = answer.data->value("d").toObject().value(ticker).toObject();
+    if (price.isEmpty())
+        return {false, std::nullopt, "Fyers has no prices of " + listing->symbol + " now."};
+    MarketDepth depth;
+    depth.symbol = listing->symbol;
+    depth.exchange = listing->exchange;
+    depth.bids = fyers_levels(price, "bids");
+    depth.asks = fyers_levels(price, "ask");
+    depth.ltp = fyers_num(price, "ltp");
+    depth.volume = fyers_num(price, "v");
+    depth.oi = fyers_num(price, "oi");
+    return {true, depth};
 }
 
 ApiResponse<QVector<OptionChainEntry>> FyersBroker::get_option_chain(const BrokerCredentials& creds,
                                                                      const QString& underlying, const QString& exchange,
                                                                      const QString& expiry, int strike_count) {
-    QString sym = underlying;
-    if (!sym.contains(':')) {
-        const QString ex = exchange.isEmpty() ? QStringLiteral("NSE") : exchange;
-        sym = ex + ":" + underlying + "-INDEX";
+    const QString home = exchange == QLatin1String("BFO")                         ? QStringLiteral("BSE")
+                         : exchange.isEmpty() || exchange == QLatin1String("NFO") ? QStringLiteral("NSE")
+                                                                                  : exchange;
+    if (!home.startsWith(QLatin1String("NSE")) && !home.startsWith(QLatin1String("BSE")))
+        return {false, std::nullopt, "Fyers has option chains of indices and shares only."};
+    const auto listing = broker_listing(underlying, home, kFyersId);
+    if (!listing)
+        return {false, std::nullopt, no_listing_reason(underlying, {}, kFyersId, kFyersName)};
+    if (fyers_is_contract(*listing))
+        return {false, std::nullopt, listing->symbol + " is a contract. Name what it is on."};
+    const int per_side =
+        strike_count > 0 ? std::clamp((strike_count + 1) / 2, 1, kFyersStrikesPerSide) : kFyersStrikesPerSide;
+    const QString path = QStringLiteral("/data/options-chain-v3?symbol=%1&strikecount=%2")
+                             .arg(fyers_encoded(fyers_ticker(*listing)), QString::number(per_side));
+    auto answer = ask(creds, "GET", path);
+    // It takes an expiry only by the stamp it gives it itself. Without one, the answer is about the next.
+    if (const QDate day = norm::expiry_date(expiry); answer.success && day.isValid()) {
+        const QJsonArray days = answer.data->value("data").toObject().value("expiryData").toArray();
+        const auto wanted = std::find_if(days.begin(), days.end(), [&day](const QJsonValue& row) {
+            return fyers_text(row.toObject(), "date") == day.toString(QStringLiteral("dd-MM-yyyy"));
+        });
+        if (wanted == days.end())
+            return {false, std::nullopt,
+                    "Fyers has no options on " + listing->symbol + " that expire on " + day.toString(Qt::ISODate) +
+                        '.'};
+        if (wanted != days.begin())
+            answer = ask(creds, "GET", path + "&timestamp=" + fyers_text(wanted->toObject(), "expiry"));
     }
-    const int count = strike_count > 0 ? strike_count : 10;
-    QString url = QString("https://api-t1.fyers.in/data/options-chain-v3?symbol=%1&strikecount=%2")
-                      .arg(QString::fromUtf8(QUrl::toPercentEncoding(sym)))
-                      .arg(count);
-    if (!expiry.isEmpty())
-        url += "&timestamp=" + QString::fromUtf8(QUrl::toPercentEncoding(expiry));
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
 
-    auto resp = BrokerHttp::instance().get(url, auth_headers(creds));
-    if (!resp.success || resp.json.value("s").toString() != "ok")
-        return {false, std::nullopt,
-                resp.error.isEmpty() ? resp.json.value("message").toString("Fyers option chain request failed")
-                                     : resp.error};
-
-    const QJsonArray chain = resp.json.value("data").toObject().value("optionsChain").toArray();
-    QMap<double, OptionChainEntry> by_strike;
-    for (const auto& v : chain) {
-        const QJsonObject o = v.toObject();
-        const double strike = o.value("strike_price").toDouble();
-        const QString opt_type = o.value("option_type").toString().toUpper();
-        if (strike <= 0 || (opt_type != "CE" && opt_type != "PE"))
+    const auto put = [](const QJsonObject& leg, QString& symbol, BrokerQuote& quote) {
+        const QString number = fyers_text(leg, "fyToken");
+        const auto contract =
+            InstrumentService::instance().find_by_token(number.toLongLong(), fyers_segment_name(number), kFyersId);
+        symbol = contract ? contract->symbol : QString();
+        quote.ltp = fyers_num(leg, "ltp");
+        quote.close = quote.ltp > 0 ? quote.ltp - fyers_num(leg, "ltpch") : 0.0;
+        quote.volume = fyers_num(leg, "volume");
+        quote.oi = qRound64(fyers_num(leg, "oi"));
+        quote.oi_change_pct = fyers_num(leg, "oichp");
+        quote.bid = fyers_num(leg, "bid");
+        quote.ask = fyers_num(leg, "ask");
+        if (contract)
+            quote = QuoteTarget{symbol, *contract}.named(quote);
+    };
+    QMap<double, OptionChainEntry> entries;
+    double spot = 0.0;
+    const QJsonArray legs = answer.data->value("data").toObject().value("optionsChain").toArray();
+    for (const QJsonValue& row : legs) {
+        const QJsonObject o = row.toObject();
+        const QString type = fyers_text(o, "option_type");
+        const double strike = fyers_num(o, "strike_price");
+        if (type.isEmpty()) { // what the options are on
+            spot = fyers_num(o, "ltp");
             continue;
-        auto& entry = by_strike[strike];
-        entry.strike_price = strike;
-
-        BrokerQuote q;
-        q.symbol = o.value("symbol").toString();
-        q.ltp = o.value("ltp").toDouble();
-        q.volume = o.value("volume").toDouble();
-        q.oi = static_cast<qint64>(o.value("oi").toDouble());
-        q.oi_change_pct = o.value("oichp").toDouble();
-        q.bid = o.value("bid").toDouble();
-        q.ask = o.value("ask").toDouble();
-        q.change = o.value("ltpch").toDouble();
-        q.change_pct = o.value("ltpchp").toDouble();
-
-        if (opt_type == "CE") {
-            entry.ce_symbol = q.symbol;
-            entry.ce_quote = q;
-        } else {
-            entry.pe_symbol = q.symbol;
-            entry.pe_quote = q;
         }
+        if (!(strike > 0))
+            continue;
+        OptionChainEntry& entry = entries[strike];
+        entry.strike_price = strike;
+        if (type == QLatin1String("CE"))
+            put(o, entry.ce_symbol, entry.ce_quote);
+        else
+            put(o, entry.pe_symbol, entry.pe_quote);
     }
+    if (entries.isEmpty())
+        return {false, std::nullopt, "Fyers has no options on " + listing->symbol + '.'};
+    return {true, slice_around_atm(entries.values(), strike_count, spot)};
+}
 
-    QVector<OptionChainEntry> out;
-    out.reserve(by_strike.size());
-    for (auto it = by_strike.cbegin(); it != by_strike.cend(); ++it)
-        out.append(it.value());
-    return {true, out, ""};
+ApiResponse<QVector<BrokerCandle>> FyersBroker::get_history(const BrokerCredentials& creds, const QString& symbol,
+                                                            const QString& resolution, const QString& from_date,
+                                                            const QString& to_date) {
+    // A hundred days of minutes at a time, and a year of days
+    static const QHash<QString, int> kDaysPerRequest{{"1", 99},  {"2", 99},   {"3", 99},   {"5", 99},
+                                                     {"10", 99}, {"15", 99},  {"20", 99},  {"30", 99},
+                                                     {"60", 99}, {"120", 99}, {"240", 99}, {"D", 365}};
+    const auto listing = broker_listing(symbol, {}, kFyersId);
+    if (!listing)
+        return {false, std::nullopt, no_listing_reason(symbol, {}, kFyersId, kFyersName)};
+    const QString ticker = fyers_encoded(fyers_ticker(*listing));
+    const QString extra = fyers_is_contract(*listing) ? QStringLiteral("&oi_flag=1") : QString();
+    const auto fetch = [&](const QString& size, const QDateTime& from, const QDateTime& to,
+                           QVector<BrokerCandle>& bars) -> QString {
+        const bool days = size == QLatin1String("D");
+        const auto list =
+            rows(creds,
+                 QStringLiteral("/data/history?symbol=%1&resolution=%2&date_format=0&range_from=%3&range_to=%4%5")
+                     .arg(ticker, days ? QStringLiteral("1D") : size, QString::number(from.toSecsSinceEpoch()),
+                          QString::number(to.toSecsSinceEpoch()), extra),
+                 "candles");
+        if (!list.success)
+            return list.error;
+        for (const QJsonValue& row : *list.data) { // [seconds, open, high, low, close, volume, open interest]
+            const QJsonArray c = row.toArray();
+            QDateTime time = QDateTime::fromSecsSinceEpoch(qRound64(c.at(0).toDouble()), ist_zone());
+            if (days) // it has them begin at half past five, midnight in London
+                time.setTime(QTime(0, 0));
+            BrokerCandle bar;
+            bar.timestamp = time.toMSecsSinceEpoch();
+            bar.open = c.at(1).toDouble();
+            bar.high = c.at(2).toDouble();
+            bar.low = c.at(3).toDouble();
+            bar.close = c.at(4).toDouble();
+            bar.volume = c.at(5).toDouble();
+            bar.oi = c.at(6).toDouble();
+            bars.append(bar);
+        }
+        return {};
+    };
+    return fetch_bars({kFyersName, resolution, from_date, to_date, listing->exchange}, kDaysPerRequest, fetch);
+}
+
+ApiResponse<MarketClock> FyersBroker::get_clock(const BrokerCredentials& creds) {
+    const auto list = rows(creds, "/data/marketStatus", "marketStatus");
+    if (!list.success || !list.data)
+        return {false, std::nullopt, list.error};
+    MarketClock clock;
+    clock.timestamp = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+    clock.is_open = std::any_of(list.data->begin(), list.data->end(), [](const QJsonValue& row) {
+        const QJsonObject o = row.toObject();
+        return fyers_int(o, "exchange") == 10 && fyers_int(o, "segment") == 10 &&
+               fyers_text(o, "market_type") == QLatin1String("NORMAL") &&
+               fyers_text(o, "status") == QLatin1String("OPEN");
+    });
+    return {true, clock};
+}
+
+// ── Margin calculator ───────────────────────────────────────────────────────
+
+ApiResponse<BasketMargin> FyersBroker::get_basket_margins(const BrokerCredentials& creds,
+                                                          const QVector<UnifiedOrder>& orders) {
+    if (orders.size() > kFyersOrdersPerMargin)
+        return {false, std::nullopt,
+                QStringLiteral("Fyers works out the margin of %1 orders at most.").arg(kFyersOrdersPerMargin)};
+    QJsonArray legs;
+    for (const UnifiedOrder& order : orders) {
+        const auto listing = broker_listing(order.symbol, order.exchange, kFyersId);
+        const QString problem = listing ? fyers_trade_problem(*listing, order.product_type)
+                                        : no_listing_reason(order.symbol, order.exchange, kFyersId, kFyersName);
+        if (!problem.isEmpty())
+            return {false, std::nullopt, problem};
+        QJsonObject leg = fyers_terms(*listing, order.order_type, order.price, order.stop_price);
+        leg["symbol"] = fyers_ticker(*listing);
+        leg["side"] = order.side == OrderSide::Buy ? 1 : -1;
+        leg["qty"] = qRound64(order.quantity);
+        leg["productType"] = fyers_product(order.product_type);
+        leg["stopLoss"] = 0.0;
+        leg["takeProfit"] = 0.0;
+        legs.append(leg);
+    }
+    const auto answer = ask(creds, "POST", "/api/v3/multiorder/margin", {{"data", legs}});
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
+    // "margin_new_order" would have in it what is in use already.
+    const QJsonObject data = answer.data->value("data").toObject();
+    if (!data.contains("margin_total"))
+        return {false, std::nullopt, "Fyers gave no margin."};
+    BasketMargin basket;
+    basket.initial_margin = basket.final_margin = fyers_num(data, "margin_total");
+    return {true, basket};
+}
+
+ApiResponse<OrderMargin> FyersBroker::get_order_margins(const BrokerCredentials& creds, const UnifiedOrder& order) {
+    const auto basket = get_basket_margins(creds, {order});
+    if (!basket.success || !basket.data)
+        return {false, std::nullopt, basket.error};
+    OrderMargin margin;
+    margin.symbol = order.symbol;
+    margin.exchange = order.exchange;
+    margin.side = order.side == OrderSide::Buy ? "BUY" : "SELL";
+    margin.quantity = order.quantity;
+    margin.price = order.price;
+    margin.total = basket.data->final_margin;
+    if (margin.total > 0)
+        margin.leverage = order.price * order.quantity / margin.total;
+    return {true, margin};
+}
+
+// ── Trigger orders ──────────────────────────────────────────────────────────
+
+static bool fyers_trades_at_market(const GttTrigger& leg) {
+    return leg.order_type == OrderType::Market || !(leg.limit_price > 0);
+}
+
+static QString fyers_trigger_problem(const GttOrder& order, const Instrument& listing) {
+    const bool pair = order.type == GttOrderType::OCO;
+    if (order.triggers.size() != (pair ? 2 : 1))
+        return QStringLiteral("A trigger order has one trigger, or a stop and a target.");
+    const GttTrigger& first = order.triggers.first();
+    for (const GttTrigger& leg : order.triggers) {
+        if (leg.product == ProductType::Intraday)
+            return QStringLiteral("Fyers has no trigger orders for intraday positions (MIS).");
+        if (const QString problem = fyers_trade_problem(listing, leg.product); !problem.isEmpty())
+            return problem;
+        if (!(leg.trigger_price > 0))
+            return QStringLiteral("A trigger order needs its trigger price.");
+        if (fyers_trades_at_market(leg) && listing.exchange == QLatin1String("BFO"))
+            return QStringLiteral("On contracts of the BSE, Fyers takes trigger orders only with a limit price.");
+        if (leg.side != first.side || leg.product != first.product)
+            return QStringLiteral("Both legs of a pair have to be on the same side and for the same product.");
+    }
+    if (pair && first.trigger_price == order.triggers.last().trigger_price)
+        return QStringLiteral("The stop and the target need different trigger prices.");
+    return {};
+}
+
+// "leg1", and of a pair "leg2": the first one lies above the last price, the second below it.
+static QJsonObject fyers_legs(const GttOrder& order, const Instrument& listing) {
+    QVector<GttTrigger> triggers = order.triggers;
+    std::sort(triggers.begin(), triggers.end(),
+              [](const GttTrigger& a, const GttTrigger& b) { return a.trigger_price > b.trigger_price; });
+    QJsonObject legs;
+    for (qsizetype i = 0; i < triggers.size(); ++i) {
+        const GttTrigger& leg = triggers.at(i);
+        const bool market = fyers_trades_at_market(leg);
+        legs.insert(QStringLiteral("leg%1").arg(i + 1),
+                    QJsonObject{{"type", market ? 2 : 1},
+                                {"price", market ? 0.0 : fyers_price(listing, leg.limit_price)},
+                                {"triggerPrice", fyers_price(listing, leg.trigger_price)},
+                                {"qty", qRound64(leg.quantity)}});
+    }
+    return legs;
+}
+
+static GttOrder fyers_trigger_order(const QJsonObject& row) {
+    static const QHash<int, QString> kStates{
+        {1, "cancelled"}, {2, "triggered"}, {5, "rejected"}, {7, "expired"}}; // 4 on its way, 6 waiting
+    const ListingName name = fyers_name(row);
+    GttOrder order;
+    order.gtt_id = fyers_text(row, "id");
+    order.symbol = name.symbol;
+    order.exchange = name.exchange;
+    order.last_price = fyers_num(row, "ltp");
+    order.status = kStates.value(fyers_int(row, "ord_status"), QStringLiteral("active"));
+    order.created_at = fyers_iso_time(fyers_text(row, "create_time"));
+    GttTrigger leg;
+    leg.side = fyers_num(row, "tran_side") < 0 ? OrderSide::Sell : OrderSide::Buy;
+    leg.product = product_from_broker_str(fyers_product_name(fyers_text(row, "product_type")));
+    const auto add = [&](const char* trigger, const char* limit, const char* quantity, const char* type) {
+        leg.trigger_price = fyers_num(row, trigger);
+        leg.limit_price = fyers_num(row, limit);
+        leg.quantity = fyers_num(row, quantity);
+        leg.order_type = fyers_int(row, type) == 2 ? OrderType::Market : OrderType::Limit;
+        order.triggers.append(leg);
+    };
+    add("price_trigger", "price_limit", "qty", "ord_type");
+    if (fyers_int(row, "gtt_oco_ind") == 2) {
+        order.type = GttOrderType::OCO;
+        add("price2_trigger", "price2_limit", "qty2", "ord_type2");
+        // The stop first: of a sale the lower trigger, of a purchase the higher one
+        const bool sale = leg.side == OrderSide::Sell;
+        std::sort(order.triggers.begin(), order.triggers.end(), [sale](const GttTrigger& a, const GttTrigger& b) {
+            return sale ? a.trigger_price < b.trigger_price : a.trigger_price > b.trigger_price;
+        });
+    }
+    return order;
+}
+
+GttPlaceResponse FyersBroker::gtt_place(const BrokerCredentials& creds, const GttOrder& order) {
+    const auto listing = broker_listing(order.symbol, order.exchange, kFyersId);
+    if (!listing)
+        return {false, {}, no_listing_reason(order.symbol, order.exchange, kFyersId, kFyersName)};
+    if (const QString problem = fyers_trigger_problem(order, *listing); !problem.isEmpty())
+        return {false, {}, problem};
+    const auto answer = ask(creds, "POST", kFyersTriggers,
+                            {{"symbol", fyers_ticker(*listing)},
+                             {"side", order.triggers.first().side == OrderSide::Buy ? 1 : -1},
+                             {"productType", fyers_product(order.triggers.first().product)},
+                             {"orderInfo", fyers_legs(order, *listing)}});
+    if (!answer.success)
+        return {false, {}, answer.error};
+    const QString id = fyers_text(*answer.data, "id");
+    if (id.isEmpty())
+        return {false, {}, "Fyers gave no number for the trigger order: outcome unknown. Look in its app."};
+    return {true, id, {}};
+}
+
+ApiResponse<QVector<GttOrder>> FyersBroker::gtt_list(const BrokerCredentials& creds) {
+    const auto list = rows(creds, "/api/v3/gtt/orders", "orderBook");
+    if (!list.success)
+        return {false, std::nullopt, list.error};
+    QVector<GttOrder> orders;
+    for (const QJsonValue& row : *list.data)
+        orders.append(fyers_trigger_order(row.toObject()));
+    return {true, orders};
+}
+
+ApiResponse<GttOrder> FyersBroker::gtt_get(const BrokerCredentials& creds, const QString& gtt_id) {
+    const auto list = gtt_list(creds);
+    if (!list.success)
+        return {false, std::nullopt, list.error};
+    for (const GttOrder& order : *list.data) {
+        if (order.gtt_id == gtt_id)
+            return {true, order};
+    }
+    return {false, std::nullopt, "Fyers has no trigger order " + gtt_id + '.'};
+}
+
+ApiResponse<GttOrder> FyersBroker::gtt_modify(const BrokerCredentials& creds, const QString& gtt_id,
+                                              const GttOrder& updated) {
+    const auto listing = broker_listing(updated.symbol, updated.exchange, kFyersId);
+    if (!listing)
+        return {false, std::nullopt, no_listing_reason(updated.symbol, updated.exchange, kFyersId, kFyersName)};
+    if (const QString problem = fyers_trigger_problem(updated, *listing); !problem.isEmpty())
+        return {false, std::nullopt, problem};
+    const auto now = gtt_get(creds, gtt_id);
+    if (!now.success || !now.data)
+        return {false, std::nullopt, now.error};
+    if (now.data->status != QLatin1String("active"))
+        return {false, std::nullopt, "The trigger order " + gtt_id + " does not wait any more."};
+    const GttTrigger& was = now.data->triggers.first();
+    const GttTrigger& leg = updated.triggers.first();
+    if (now.data->symbol != listing->symbol || now.data->exchange != listing->exchange ||
+        now.data->type != updated.type || was.side != leg.side || was.product != leg.product)
+        return {false, std::nullopt,
+                "Fyers changes the prices and the quantity of a trigger order, nothing else. Cancel it and place a new "
+                "one."};
+    const auto answer =
+        ask(creds, "PATCH", kFyersTriggers, {{"id", gtt_id}, {"orderInfo", fyers_legs(updated, *listing)}});
+    if (!answer.success)
+        return {false, std::nullopt, answer.error};
+    const QString id = fyers_text(*answer.data, "id");
+    GttOrder order = updated;
+    order.gtt_id = id.isEmpty() ? gtt_id : id;
+    order.status = QStringLiteral("active");
+    return {true, order};
+}
+
+ApiResponse<QJsonObject> FyersBroker::gtt_cancel(const BrokerCredentials& creds, const QString& gtt_id) {
+    const auto answer = ask(creds, "DELETE", kFyersTriggers, {{"id", gtt_id}});
+    if (!answer.success)
+        return {false, std::nullopt, answer.error};
+    return {true, *answer.data};
 }
 
 } // namespace fincept::trading

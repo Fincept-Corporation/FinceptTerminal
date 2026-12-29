@@ -42,7 +42,7 @@ from corporateFinance.deal_database.database_schema import MADatabase
 
 # The declared requester. Unchanged: this is the contact every scan has always sent.
 _EDGAR_HEADERS = {
-    "User-Agent": "Fincept Terminal support@fincept.in",   # SEC requires a valid UA
+    "User-Agent": "Fincept Terminal support@finceptterminal.ai",   # SEC requires a valid UA
     "Accept": "application/json",
 }
 

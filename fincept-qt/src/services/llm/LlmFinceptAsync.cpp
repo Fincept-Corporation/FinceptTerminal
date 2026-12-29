@@ -46,11 +46,12 @@
 
 #include "core/config/AppConfig.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "mcp/McpProvider.h"
-#include "mcp/McpService.h"
 #include "mcp/ResultStore.h"
 #include "services/llm/LlmContentExtractors.h"
 #include "services/llm/LlmErrors.h"
+#include "services/llm/LlmHistoryBudget.h"
 #include "services/llm/LlmRequestPolicy.h"
 #include "services/llm/LlmService.h"
 #include "services/llm/LlmToolActivity.h"
@@ -60,9 +61,9 @@
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QList>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QList>
 #include <QRegularExpression>
 #include <QSet>
 #include <QString>
@@ -134,15 +135,6 @@ constexpr int kSubmitRateLimitBackoffMs = 1500;
 // abandoned. Without a cap a dead connection burned the whole 120 s poll budget
 // before saying anything.
 constexpr int kMaxConsecutivePollFailures = 8;
-
-// Sum one successful round's usage into the turn total. Every round of the
-// loop re-sends the whole prompt and is billed for it; returning only the last
-// round's usage made a ten-round turn look ten times cheaper than it was.
-void fincept_add_usage(LlmResponse& total, const LlmResponse& round) {
-    total.prompt_tokens += round.prompt_tokens;
-    total.completion_tokens += round.completion_tokens;
-    total.total_tokens += round.total_tokens > 0 ? round.total_tokens : round.prompt_tokens + round.completion_tokens;
-}
 } // namespace
 
 // Build a compact tool catalog string for injection into the system prompt.
@@ -150,8 +142,7 @@ void fincept_add_usage(LlmResponse& total, const LlmResponse& round) {
 // text-based tool invocations that extract_text_tool_calls can detect. The
 // internal catalogue is ten core tools, so every tool is listed inline with its
 // parameters (external servers' tools follow, capped).
-static QString build_tool_catalog_for_prompt(const mcp::ToolFilter& filter) {
-    auto all_tools = mcp::McpService::instance().get_all_tools(filter);
+static QString build_tool_catalog_for_prompt(const std::vector<mcp::UnifiedTool>& all_tools) {
     if (all_tools.empty())
         return {};
 
@@ -190,6 +181,8 @@ static QString build_tool_catalog_for_prompt(const mcp::ToolFilter& filter) {
                "screen (optionally on a symbol), ui_snapshot lists a panel's controls with refs, ui_act works "
                "them, ui_read reads tables and texts in full, ui_wait waits for data to load. The server "
                "prefix (fincept-terminal__) is optional.\n\n";
+    if (const QString home = core::market::home_market_note(); !home.isEmpty())
+        catalog += home + QStringLiteral("\n\n");
     catalog += "Available tools:\n";
     int count = 0;
     for (const auto& tool : all_tools) {
@@ -616,8 +609,34 @@ LlmResponse LlmService::fincept_submit_poll(const QString& prompt, QJsonArray* o
             }
         }
 
+        // GET /research/llm/status returns {status, data: {response, usage, ...}}:
+        // usage sits beside response in data_obj. The nested shape is kept as a
+        // fallback, matching the response lookup above.
+        QJsonObject usage = data_obj["usage"].toObject();
+        if (usage.isEmpty())
+            usage = inner["usage"].toObject();
+        if (!usage.isEmpty()) {
+            resp.prompt_tokens = usage["input_tokens"].toInt();
+            resp.completion_tokens = usage["output_tokens"].toInt();
+            resp.total_tokens = usage["total_tokens"].toInt();
+        }
+
+        // Why the reply ended, when the server passes it on. When it does not, a reply that
+        // used every token it was allowed was cut off.
+        for (const QJsonObject& scope : {inner, data_obj, pj}) {
+            resp.stop_reason = reply_stop_reason(scope);
+            if (resp.stop_reason.isEmpty())
+                resp.stop_reason = scope["finish_reason"].toString();
+            if (!resp.stop_reason.isEmpty())
+                break;
+        }
+        resp.output_limit = detail::sent_output_limit(submit_body);
+        resp.ended = classify_stop_reason(resp.stop_reason);
+        if (resp.stop_reason.isEmpty() && resp.output_limit > 0 && resp.completion_tokens >= resp.output_limit)
+            resp.ended = ReplyEnd::OutputLimit;
+
         if (response.isEmpty() && (!out_tool_calls || out_tool_calls->isEmpty())) {
-            resp.error = QStringLiteral("The Fincept AI service returned an empty answer. Please try again.");
+            resp.error = empty_reply_error(resp.ended, resp.stop_reason, resp.output_limit);
             LOG_WARN(kLlmFinceptTag, "Fincept async task completed with empty response field");
             return resp;
         }
@@ -633,18 +652,6 @@ LlmResponse LlmService::fincept_submit_poll(const QString& prompt, QJsonArray* o
                 thinking = data_obj["thinking"].toString();
             fincept_emit_thinking(thinking);
         }
-
-        // GET /research/llm/status returns {status, data: {response, usage, ...}}:
-        // usage sits beside response in data_obj. The nested shape is kept as a
-        // fallback, matching the response lookup above.
-        QJsonObject usage = data_obj["usage"].toObject();
-        if (usage.isEmpty())
-            usage = inner["usage"].toObject();
-        if (!usage.isEmpty()) {
-            resp.prompt_tokens = usage["input_tokens"].toInt();
-            resp.completion_tokens = usage["output_tokens"].toInt();
-            resp.total_tokens = usage["total_tokens"].toInt();
-        }
         return resp;
     }
 
@@ -656,8 +663,9 @@ LlmResponse LlmService::fincept_submit_poll(const QString& prompt, QJsonArray* o
 
 LlmResponse LlmService::fincept_async_request(const QString& user_message,
                                               const std::vector<ConversationMessage>& history) {
-    const bool tools_on = detail::effective_tools_enabled(tools_enabled_);
-    const mcp::ToolFilter filter = detail::apply_request_policy(tool_filter_);
+    // The tools described in the prompt, and the only ones a reply may run.
+    const ToolScope scope = detail::request_tool_scope(tools_enabled_, tool_filter_);
+    const bool tools_on = scope.enabled;
 
     // ── Prompt parts, kept separate so each can be trimmed independently ──
     // Priority when the 50 000-char cap bites, least valuable dropped first:
@@ -669,7 +677,7 @@ LlmResponse LlmService::fincept_async_request(const QString& user_message,
     if (!system_prompt_.isEmpty())
         head += system_prompt_ + "\n\n";
     if (tools_on) {
-        const QString tool_catalog = build_tool_catalog_for_prompt(filter);
+        const QString tool_catalog = build_tool_catalog_for_prompt(scope.offered);
         if (!tool_catalog.isEmpty())
             head += tool_catalog + "\n";
     }
@@ -689,7 +697,7 @@ LlmResponse LlmService::fincept_async_request(const QString& user_message,
     // copy inside the transcript on every iteration.
     QStringList round_blocks;
     bool rounds_elided = false;
-    bool history_dropped = false;
+    int history_dropped = 0; // messages
 
     static const QString kRoundsElidedNote =
         QStringLiteral("\n\n[Earlier tool rounds were dropped to fit the context. Their results are no longer "
@@ -743,16 +751,14 @@ LlmResponse LlmService::fincept_async_request(const QString& user_message,
         // Whatever is left goes to prior conversation, oldest dropped first.
         while (total_size(history_blocks) > remaining && !history_blocks.isEmpty()) {
             history_blocks.removeFirst();
-            if (!history_dropped) {
-                history_dropped = true;
+            if (++history_dropped == 1)
                 LOG_WARN(kLlmFinceptTag, "Fincept: prompt at the server cap — dropping oldest conversation turns");
-            }
             remaining = avail - total_size(round_blocks) - (rounds_elided ? kRoundsElidedNote.size() : 0) -
                         kHistoryElidedNote.size();
         }
 
         QString out = head;
-        if (history_dropped)
+        if (history_dropped > 0)
             out += kHistoryElidedNote;
         out += history_blocks.join(QString());
         out += ask;
@@ -808,12 +814,14 @@ LlmResponse LlmService::fincept_async_request(const QString& user_message,
     int intent_nudges = 0;
     constexpr int kMaxIntentNudges = 3;
 
-    // Token usage summed over every successful round (see fincept_add_usage).
+    // Token usage summed over every round, and reported however the turn ends: each one
+    // re-sends the whole prompt and is billed for it.
     LlmResponse usage;
-    const auto with_turn_usage = [&usage](LlmResponse r) {
+    const auto with_turn_usage = [&usage, &history_dropped](LlmResponse r) {
         r.prompt_tokens = usage.prompt_tokens;
         r.completion_tokens = usage.completion_tokens;
         r.total_tokens = usage.total_tokens;
+        r.history_dropped = history_dropped;
         return r;
     };
     // Success of each memoised call, so a served-from-cache repeat reports the
@@ -833,7 +841,7 @@ LlmResponse LlmService::fincept_async_request(const QString& user_message,
             resp = LlmResponse{};
             resp.cancelled = true;
             resp.error = "Request cancelled";
-            return resp;
+            return with_turn_usage(resp);
         }
         if (round > 0 && tool_deadline_ms > 0 && turn_clock.elapsed() >= tool_deadline_ms) {
             LOG_WARN(kLlmFinceptTag, QString("Fincept: tool phase hit the %1 s time budget after %2 round(s) — "
@@ -859,36 +867,55 @@ LlmResponse LlmService::fincept_async_request(const QString& user_message,
                                           {{"provider", "fincept"}, {"round", round}, {"error", resp.error}}));
             resp = fincept_submit_poll(prompt, &structured_calls);
         }
+        detail::add_usage(usage, resp);
         if (!resp.success)
-            return resp;
-        fincept_add_usage(usage, resp);
-
-        if (!tools_on)
             return with_turn_usage(resp);
 
+        if (!tools_on) {
+            detail::close_reply(resp);
+            return with_turn_usage(resp);
+        }
+
         // ── Collect this round's tool calls ──
-        std::vector<TextToolCall> calls;
+        std::vector<detail::PendingToolCall> calls;
+        const auto add_call = [&calls](const QString& name, const QJsonObject& args, const QString& refusal) {
+            detail::PendingToolCall c;
+            c.wire_name = name;
+            c.display = detail::tool_display_name(name);
+            c.args = args;
+            c.refusal = refusal;
+            calls.push_back(std::move(c));
+        };
         for (const auto& tc_val : structured_calls) {
             const QJsonObject tc = tc_val.toObject();
             const QJsonObject fn = tc["function"].toObject();
             const QString name = fn["name"].toString();
             if (name.isEmpty())
                 continue;
-            QJsonValue raw_args = fn["arguments"];
-            QJsonObject args = raw_args.isObject()
-                                   ? raw_args.toObject()
-                                   : QJsonDocument::fromJson(raw_args.toString("{}").toUtf8()).object();
-            calls.push_back({name, args});
+            QJsonObject args;
+            const bool args_ok = parse_tool_arguments(fn["arguments"], args);
+            add_call(name, args, args_ok ? QString() : broken_arguments_refusal(name));
         }
-        if (calls.empty())
-            calls = extract_text_tool_calls(resp.content);
+        // Tool markup the reply only repeats from a text it was given (a pasted article, a page
+        // a script fetched) is a quotation: part of the answer, never a call.
+        bool only_quotes_markup = false;
+        if (calls.empty()) {
+            QStringList unnamed_blocks;
+            std::vector<TextToolCall> in_text = extract_text_tool_calls(resp.content, &unnamed_blocks);
+            const bool has_blocks = !in_text.empty() || !unnamed_blocks.isEmpty();
+            detail::t_given_markup.drop_quoted(in_text, &unnamed_blocks);
+            only_quotes_markup = has_blocks && in_text.empty() && unnamed_blocks.isEmpty();
+            for (const TextToolCall& tc : in_text)
+                add_call(tc.name, tc.args, tc.args_broken ? broken_arguments_refusal(tc.name) : QString());
+        }
 
         if (calls.empty()) {
             // Markup we recognised but could not parse. Returning it verbatim
             // dumps raw <tool_call> JSON into the chat bubble dressed up as an
             // answer — the exact failure this loop exists to prevent. Show the
             // model its own malformed output and ask for one clean block.
-            if (has_text_tool_markup(resp.content) && ++malformed_rounds <= kMaxMalformedRounds) {
+            const bool malformed_markup = !only_quotes_markup && has_text_tool_markup(resp.content);
+            if (malformed_markup && ++malformed_rounds <= kMaxMalformedRounds) {
                 LOG_WARN(kLlmFinceptTag, QString("Fincept: round %1 emitted unparsable tool markup (attempt %2/%3) — "
                                                  "asking the model to re-issue it")
                                              .arg(round)
@@ -904,7 +931,7 @@ LlmResponse LlmService::fincept_async_request(const QString& user_message,
 
             // Retries exhausted and the markup is still unparsable. Scrub it —
             // half a JSON blob is noise to the user either way.
-            if (has_text_tool_markup(resp.content)) {
+            if (malformed_markup) {
                 LOG_WARN(kLlmFinceptTag, "Fincept: giving up on unparsable tool markup — stripping it from the answer");
                 static const QRegularExpression rx_block("<\\s*(?:\\w+\\s*:\\s*)?tool_call\\s*>[\\s\\S]*?(?:<\\s*/"
                                                          "\\s*(?:\\w+\\s*:\\s*)?tool_call\\s*>|$)",
@@ -913,7 +940,7 @@ LlmResponse LlmService::fincept_async_request(const QString& user_message,
                 if (resp.content.isEmpty()) {
                     resp.success = false;
                     resp.error = QStringLiteral("The model kept emitting malformed tool calls. Please try again.");
-                    return resp;
+                    return with_turn_usage(resp);
                 }
             }
 
@@ -963,7 +990,9 @@ LlmResponse LlmService::fincept_async_request(const QString& user_message,
                                          .arg(resp.content.length())
                                          .arg(real_failures)
                                          .arg(real_calls));
-            fincept_stream_answer(resp.content);
+            detail::close_reply(resp);
+            if (resp.success)
+                fincept_stream_answer(resp.content);
             return with_turn_usage(resp);
         }
 
@@ -981,10 +1010,14 @@ LlmResponse LlmService::fincept_async_request(const QString& user_message,
         QString block = "\n\nAssistant: " + resp.content.trimmed() + "\n\nTool results:\n";
         int fresh_calls = 0;
         for (const auto& tc : calls) {
-            const int sep = tc.name.indexOf(QStringLiteral("__"));
-            QString display = (sep >= 0) ? tc.name.mid(sep + 2) : tc.name;
-            display.replace(QStringLiteral("-dot-"), QStringLiteral("."));
-
+            // Stop pressed while an earlier call of this round ran: run no more of them.
+            if (detail::cancel_requested()) {
+                resp = LlmResponse{};
+                resp.cancelled = true;
+                resp.error = "Request cancelled";
+                return with_turn_usage(resp);
+            }
+            const QString& display = tc.display;
             const QString args_json =
                 QString::fromUtf8(QJsonDocument(tc.args).toJson(QJsonDocument::Compact));
             const QString cache_key = display + QLatin1Char('|') + args_json;
@@ -1021,7 +1054,8 @@ LlmResponse LlmService::fincept_async_request(const QString& user_message,
 
             QElapsedTimer call_clock;
             call_clock.start();
-            auto tr = mcp::McpService::instance().execute_openai_function(tc.name, tc.args);
+            auto tr = tc.refusal.isEmpty() ? detail::execute_tool_call(tc.wire_name, tc.args, scope)
+                                           : mcp::ToolResult::fail(tc.refusal);
             emit_tool_done(display, tc.args, tr, call_clock.elapsed()); // logs "LLM tool call finished"
             const QString rendered = fincept_render_tool_result(tr);
             if (cacheable) {
@@ -1067,19 +1101,12 @@ LlmResponse LlmService::fincept_async_request(const QString& user_message,
                                       {{"provider", "fincept"}, {"error", final_turn.error}}));
         final_turn = fincept_submit_poll(final_prompt, nullptr);
     }
-    if (final_turn.success && !final_turn.content.isEmpty()) {
-        fincept_add_usage(usage, final_turn);
+    detail::add_usage(usage, final_turn);
+    // Nothing usable (failed, stopped, or empty) goes back as the error it is.
+    detail::close_reply(final_turn);
+    if (final_turn.success)
         fincept_stream_answer(final_turn.content);
-        return with_turn_usage(final_turn);
-    }
-    if (final_turn.cancelled)
-        return final_turn; // Stop pressed during the close-out — keep the cancelled flag
-
-    // Nothing usable — surface the failure instead of leaking tool markup.
-    LlmResponse err;
-    err.error = final_turn.error.isEmpty() ? QStringLiteral("Fincept LLM stopped without producing an answer.")
-                                           : final_turn.error;
-    return err;
+    return with_turn_usage(final_turn);
 }
 
 } // namespace fincept::ai_chat

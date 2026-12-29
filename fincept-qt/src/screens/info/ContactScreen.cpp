@@ -1,5 +1,6 @@
 #include "screens/info/ContactScreen.h"
 
+#include "core/config/Brand.h"
 #include "core/events/EventBus.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/EnterprisePromo.h"
@@ -78,6 +79,7 @@ static QWidget* make_contact_card(const QString& title, const QString& value, co
         QString("color: %1; font-size: " + fincept::ui::fonts::px(-3) + "px; background: transparent; %2").arg(colors::TEXT_TERTIARY(), MF()));
     d->setWordWrap(true);
     vl->addWidget(d);
+    vl->addStretch(); // beside a taller card the texts stay together at the top
 
     return card;
 }
@@ -176,6 +178,8 @@ QWidget* ContactScreen::build_page() {
         auto* grid = new QGridLayout(body);
         grid->setContentsMargins(14, 12, 14, 12);
         grid->setSpacing(10);
+        grid->setColumnStretch(0, 1);
+        grid->setColumnStretch(1, 1);
 
         // Brand/contact values (email, handles, company name) are shown verbatim
         // — not translated.
@@ -186,22 +190,31 @@ QWidget* ContactScreen::build_page() {
         // none of which are documented anywhere in this project. Publishing
         // unreachable contact details on a contact page is worse than
         // publishing none.
+        grid->addWidget(make_contact_card(tr("EMAIL SUPPORT"), brand::kSupportEmail, tr("Primary support channel"),
+                                          brand::support_mailto()),
+                        0, 0);
+        grid->addWidget(make_contact_card(tr("COMMUNITY"), "discord.gg/ae87a8ygbN", tr("Discussion and peer help"),
+                                          QStringLiteral("https://discord.gg/ae87a8ygbN")),
+                        0, 1);
         grid->addWidget(
-            make_contact_card(tr("EMAIL SUPPORT"), "support@fincept.in", tr("Primary support channel")), 0, 0);
-        grid->addWidget(make_contact_card(tr("COMMUNITY"), "discord.gg/ae87a8ygbN", tr("Discussion and peer help")), 0,
-                        1);
-        grid->addWidget(make_contact_card(tr("ISSUE TRACKER"), "github.com/Fincept-Corporation/FinceptTerminal",
-                                          tr("Bug reports and feature requests")),
-                        1, 0);
+            make_contact_card(tr("ISSUE TRACKER"), "github.com/Fincept-Corporation/FinceptTerminal",
+                              tr("Bug reports and feature requests"),
+                              QStringLiteral("https://github.com/Fincept-Corporation/FinceptTerminal/issues")),
+            1, 0);
         grid->addWidget(make_contact_card(tr("IN-APP TICKETS"), tr("Support tab"),
                                           tr("Open a tracked ticket from inside the terminal")),
                         1, 1);
-        grid->addWidget(make_contact_card(tr("ENTERPRISE — CUSTOM REQUIREMENTS"), tr("Discuss custom requirements ↗"),
-                                          tr("Fincept Terminal Enterprise — the private edition for funds, family "
-                                             "offices and research desks. Separate product, separate account. "
-                                             "For partnerships write to support@fincept.in."),
+        grid->addWidget(make_contact_card(tr("WEBSITE"), brand::kWebsiteName,
+                                          tr("Editions, plans and the manual of the private edition"),
+                                          enterprise::url_with_ref(brand::kWebsiteUrl, QStringLiteral("contact"))),
+                        2, 0);
+        grid->addWidget(make_contact_card(tr("FINCEPT TERMINAL ENTERPRISE"), tr("Discuss custom requirements ↗"),
+                                          enterprise::pitch_line() + QLatin1Char(' ') +
+                                              tr("It has its own account and its own support. For partnerships "
+                                                 "write to %1.")
+                                                  .arg(brand::kSupportEmail),
                                           enterprise::meeting_url()),
-                        2, 0, 1, 2);
+                        2, 1);
 
         pvl->addWidget(body);
         vl->addWidget(panel);
@@ -239,7 +252,7 @@ QWidget* ContactScreen::build_page() {
         auto* email_btn = make_action(tr("Send Email"));
         email_btn->setAccessibleName(tr("Send an email to support"));
         connect(email_btn, &QPushButton::clicked, this,
-                []() { QDesktopServices::openUrl(QUrl("mailto:support@fincept.in")); });
+                []() { QDesktopServices::openUrl(QUrl(brand::support_mailto())); });
         hl->addWidget(email_btn);
 
         auto* discord_btn = make_action(tr("Join Discord"));
@@ -296,7 +309,7 @@ QWidget* ContactScreen::build_page() {
         };
         const Issue issues[] = {
             {tr("Cannot log in or forgot password"),
-             tr("Use the Forgot Password option on the login screen, or contact support@fincept.in")},
+             tr("Use the Forgot Password option on the login screen, or contact %1").arg(brand::kSupportEmail)},
             {tr("Python setup fails or times out"),
              tr("Ensure you have a stable internet connection. Retry setup or check firewall settings.")},
             {tr("Data not loading or showing stale"),

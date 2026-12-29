@@ -16,11 +16,12 @@
 //   reflection   {step_index, decision:{decision, reason, …}}
 //   replanned    {plan, reason}              question {step_index, question, reason}
 //   paused       {at_step}                   cancelled {at_step}
-//   budget_stop  {at_step, breach, budget}   done {final, steps_completed}
+//   budget_stop  {at_step, breach, budget}   done {final, steps_completed, budget}
 //   error        {error}                     control_ack {signal} (from pause_task / cancel_task)
 //   skill_saved / skill_skipped / reusability_score (informational)
-// budget = {tokens_used, max_tokens, cost_used, max_cost_usd, wall_s, max_wall_s,
-// steps_used, max_steps} — counted per Python process (a resume starts at 0).
+// budget = {tokens_used, max_tokens, cost_used, cost_known, max_cost_usd, wall_s, max_wall_s,
+// steps_used, max_steps} — counted per Python process (a resume starts at 0). cost_known false:
+// a call had no known price, cost_used holds only the others.
 
 #include "services/agent_tasks/TaskRunTypes.h"
 
@@ -115,6 +116,20 @@ inline LocalStepResult local_agent_step_result(const QJsonObject& result) {
                                                                "The step failed.")
                                  : error;
     return r;
+}
+
+/// The dollars of a budget snapshot against their cap. Calls without a known price are in no
+/// dollar figure: what is left is a lower bound, or nothing.
+inline QString local_agent_cost_text(const QJsonObject& budget) {
+    const auto tr = [](const char* s) {
+        return QCoreApplication::translate("fincept::agent_tasks::LocalAgenticExecutor", s);
+    };
+    const double used = budget.value(QStringLiteral("cost_used")).toDouble();
+    const QString used_text = QString::number(used, 'f', 2);
+    const QString cap_text = QString::number(budget.value(QStringLiteral("max_cost_usd")).toDouble(), 'f', 2);
+    if (budget.value(QStringLiteral("cost_known")).toBool(true))
+        return QStringLiteral("$%1/$%2").arg(used_text, cap_text);
+    return used > 0.0 ? tr("at least $%1/$%2").arg(used_text, cap_text) : tr("cost not known");
 }
 
 /// Plain-language reason of a budget_stop {breach, budget}.

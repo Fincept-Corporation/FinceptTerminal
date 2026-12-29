@@ -11,6 +11,8 @@
 #include "services/coding_agents/CodingAgentService.h"
 #include "services/harness/HarnessRegistry.h"
 #include "services/harness/IHarnessAdapter.h"
+#include "ui/formatting/DateFormat.h"
+#include "ui/formatting/FormatWidgets.h"
 #include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
 
@@ -136,7 +138,9 @@ using namespace agent_connect_detail;
 // Activity model
 // ═════════════════════════════════════════════════════════════════════════════
 
-McpActivityModel::McpActivityModel(QObject* parent) : QAbstractTableModel(parent) {}
+McpActivityModel::McpActivityModel(QObject* parent) : QAbstractTableModel(parent) {
+    ui::formatting::refresh_model_on_format_change(this); // the TIME column
+}
 
 int McpActivityModel::rowCount(const QModelIndex& parent) const {
     return parent.isValid() ? 0 : static_cast<int>(rows_.size());
@@ -173,7 +177,7 @@ QVariant McpActivityModel::data(const QModelIndex& index, int role) const {
     if (role == Qt::DisplayRole) {
         switch (col) {
             case ColTime:
-                return r.at.toLocalTime().toString(QStringLiteral("HH:mm:ss"));
+                return ui::formatting::when(r.at, true);
             case ColClient:
                 return r.client.isEmpty() ? tr("unknown") : r.client;
             case ColTool:
@@ -195,7 +199,7 @@ QVariant McpActivityModel::data(const QModelIndex& index, int role) const {
         return QColor(ui::colors::TEXT_SECONDARY());
     if (role == Qt::ToolTipRole) {
         if (col == ColTime)
-            return r.at.toLocalTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+            return ui::formatting::date_time(r.at, ui::formatting::DateStyle::Medium, true);
         if (col == ColOutcome)
             return r.summary;
     }
@@ -833,10 +837,11 @@ void AgentConnectSection::retranslate() {
         mcp_title_->setText(tr("TERMINAL MCP SERVER"));
     }
     {
-        QString intro = tr("Let your own agents — the harnesses above, VS Code, Claude Desktop or any MCP client — work in "
-                           "this terminal. They operate it the way you do — open screens, read tables, charts and news, "
-                           "work the controls — and run the bundled Python analytics, through ten tools. Orders, money "
-                           "moves, spends and deletes ask you first unless you turn on auto mode.");
+        QString intro =
+            tr("Let your own agents — the harnesses above, VS Code, Claude Desktop or any MCP client — work in "
+               "this terminal. They operate it the way you do — open screens, read tables, charts and news, "
+               "work the controls — and run the bundled Python analytics. Orders, money moves, spends and "
+               "deletes ask you first unless you turn on auto mode.");
         if (process::host::in_flatpak())
             intro += QLatin1Char(' ') + tr("Coding agents run on your system, outside the Flatpak sandbox.");
         intro_->setText(intro);
@@ -1142,7 +1147,7 @@ void AgentConnectSection::refresh_clients() {
         lines << tr("%1 — %2 call(s), last seen %3%4")
                      .arg(c.name)
                      .arg(c.calls)
-                     .arg(c.last_seen.toLocalTime().toString(QStringLiteral("HH:mm:ss")))
+                     .arg(ui::formatting::when(c.last_seen, true))
                      .arg(c.user_agent.isEmpty() ? QString() : QStringLiteral(" · ") + c.user_agent.left(60));
         if (lines.size() >= 12)
             break;

@@ -142,11 +142,11 @@ void HDXDataPanel::build_ui() {
 
     // Header with view tabs
     auto* header = new QWidget(this);
-    header->setMinimumHeight(48);
+    header->setMinimumHeight(30);
     header->setStyleSheet(
         QString("background:%1; border-bottom:1px solid %2;").arg(ui::colors::BG_RAISED(), ui::colors::BORDER_DIM()));
     auto* hhl = new QHBoxLayout(header);
-    hhl->setContentsMargins(16, 0, 16, 0);
+    hhl->setContentsMargins(16, 3, 16, 3);
     hhl->setSpacing(8);
 
     title_lbl_ = new QLabel(tr("HDX HUMANITARIAN DATA"), header);
@@ -320,11 +320,11 @@ void HDXDataPanel::build_ui() {
 
     // Explorer filter bar
     explorer_bar_ = new QWidget(this);
-    explorer_bar_->setMinimumHeight(44);
+    explorer_bar_->setMinimumHeight(30);
     explorer_bar_->setStyleSheet(
         QString("background:%1; border-top:1px solid %2;").arg(ui::colors::BG_RAISED(), ui::colors::BORDER_DIM()));
     auto* ehl = new QHBoxLayout(explorer_bar_);
-    ehl->setContentsMargins(16, 0, 16, 0);
+    ehl->setContentsMargins(16, 3, 16, 3);
     ehl->setSpacing(8);
 
     auto combo_style = QString("QComboBox { background:%1; color:%2; border:1px solid %3;"

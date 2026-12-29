@@ -20,9 +20,9 @@ void WebhookProvider::save_fields(SettingsRepository& r, const QString& cat) {
     r.set(cat + ".method", method_, cat);
 }
 
-void WebhookProvider::send(const NotificationRequest& req, std::function<void(bool, QString)> cb) {
+void WebhookProvider::send(const NotificationRequest& req, DeliveryCallback cb) {
     if (!is_configured()) {
-        cb(false, "Not configured");
+        cb(not_configured());
         return;
     }
 
@@ -42,6 +42,9 @@ void WebhookProvider::send(const NotificationRequest& req, std::function<void(bo
                                                          : DeliveryRequest::Verb::PostJson;
     request.url = url_;
     request.json = body;
+    // The same for a repeated request, so the endpoint can ignore one it already handled.
+    // A header, not a field: an endpoint may reject a body with a field it does not know.
+    request.headers.insert("X-Fincept-Notification-Id", req.dedup_key.toUtf8());
     send_delivery(request, std::move(cb));
 }
 

@@ -1,5 +1,6 @@
 #include "ui/charts/layers/VwapLayer.h"
 
+#include "ui/charts/ChartDrawings.h"
 #include "ui/charts/ChartIndicators.h"
 #include "ui/theme/Theme.h"
 
@@ -7,6 +8,7 @@
 #include <QGraphicsScene>
 #include <QLineSeries>
 
+#include <algorithm>
 #include <cmath>
 
 namespace fincept::ui {
@@ -40,13 +42,14 @@ void VwapLayer::refresh_theme_colors() {
 
 void VwapLayer::compute(const QVector<CandleData>& candles) {
     QVector<double> highs, lows, closes, volumes;
-    QVector<int64_t> timestamps;
+    QVector<int64_t> timestamps, opened;
     const int n = candles.size();
     highs.reserve(n);
     lows.reserve(n);
     closes.reserve(n);
     volumes.reserve(n);
     timestamps.reserve(n);
+    opened.reserve(n);
 
     for (const auto& c : candles) {
         highs.append(c.high);
@@ -54,13 +57,27 @@ void VwapLayer::compute(const QVector<CandleData>& candles) {
         closes.append(c.close);
         volumes.append(c.volume);
         timestamps.append(c.timestamp);
+        opened.append(c.opened());
     }
 
-    const auto vwap_vals = indicators::vwap(highs, lows, closes, volumes);
+    constexpr int64_t kDayMs = int64_t(chart_drawings::kDaySecs) * 1000;
+    int64_t bar_ms = kDayMs; // the shortest step: gaps at night and at weekends are longer
+    for (int i = 1; i < n; ++i) {
+        if (opened[i] > opened[i - 1])
+            bar_ms = std::min(bar_ms, opened[i] - opened[i - 1]);
+    }
+    QVector<int> sessions;
+    if (bar_ms < kDayMs) {
+        sessions.reserve(n);
+        chart_drawings::SessionNumbers numbers(int(bar_ms / 1000), venue_);
+        for (const int64_t t : opened)
+            sessions.append(numbers.of(t).value_or(int(t / kDayMs)));
+    }
+
+    const auto [vwap_vals, dev] = indicators::vwap(highs, lows, closes, volumes, sessions);
     update_series_data(timestamps, vwap_vals);
 
     if (show_bands_) {
-        const auto dev = indicators::vwap_std_dev(highs, lows, closes, volumes, vwap_vals);
         update_band(upper_1_, timestamps, vwap_vals, dev, 1.0);
         update_band(lower_1_, timestamps, vwap_vals, dev, -1.0);
         update_band(upper_2_, timestamps, vwap_vals, dev, 2.0);

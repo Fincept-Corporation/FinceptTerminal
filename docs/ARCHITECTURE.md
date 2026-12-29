@@ -1,8 +1,8 @@
-# Fincept Terminal — Architecture
+# Fincept Terminal architecture: C++20, Qt6 and embedded Python
 
 **Status:** Living document. Reflects the codebase as of 2026-05 and the target state we are converging on.
 **Audience:** Contributors (C++ and Python), maintainers, and AI assistants modifying the codebase.
-**Companion docs:** [`REFACTOR_PLAN.md`](REFACTOR_PLAN.md) (phased execution), [`../fincept-qt/DATAHUB_ARCHITECTURE.md`](../fincept-qt/DATAHUB_ARCHITECTURE.md) (data plane spec).
+**Companion doc:** [DataHub topic registry](../fincept-qt/docs/DATAHUB_TOPICS.md).
 
 > **How to read this doc.** Sections marked **(current)** describe the codebase today. Sections marked **(target)** describe the shape we're moving toward. Where they diverge, the refactor plan owns the delta.
 
@@ -129,8 +129,6 @@ A new feature lives entirely inside one context, or is explicitly cross-cutting 
 fincept-qt/
 ├── CMakeLists.txt                  # Monolithic build (target: per-module CMakes)
 ├── CMakePresets.json
-├── DATAHUB_ARCHITECTURE.md         # Spec for the data plane
-├── DATAHUB_PHASES.md
 ├── cmake/                          # Toolchain helpers
 ├── packaging/                      # Per-OS installer scripts
 ├── resources/                      # Icons, fonts, translations
@@ -145,9 +143,9 @@ fincept-qt/
     ├── python/                     # PythonRunner (subprocess bridge)
     ├── datahub/                    # DataHub pub/sub data plane
     ├── mcp/                        # Model Context Protocol bridge + tool registry
-    ├── trading/                    # BrokerInterface, 16 brokers, exchanges, matching
+    ├── trading/                    # BrokerInterface, 23 brokers, exchanges, matching
     ├── services/                   # ~50 bounded-context services
-    └── screens/                    # 54 screens (Presentation)
+    └── screens/                    # 53 screens (Presentation)
 ```
 
 ### 5.1 Subsystem map
@@ -212,7 +210,7 @@ fincept-qt/
 - `DataHub` — in-process pub/sub. Topic format `domain:subdomain:id[:modifier]`.
 - `Producer` — service-side interface (patterns, refresh, rate limit, on-idle).
 - `TopicPolicy` — TTL, min interval, push-only flag.
-- See [`DATAHUB_ARCHITECTURE.md`](../fincept-qt/DATAHUB_ARCHITECTURE.md) for the contract.
+- See the [DataHub topic registry](../fincept-qt/docs/DATAHUB_TOPICS.md) for all topics.
 
 #### `mcp/`
 - `McpService` — unified tool surface for AI chat, agents, node editor.
@@ -242,7 +240,7 @@ fincept-qt/
 Caveats today: ~13 shallow data-services are thin Python-script wrappers; ~5 reach directly into `SettingsRepository::instance()` rather than via injected access. These are tagged in the refactor plan.
 
 #### `screens/`
-54 screens. The contract is:
+53 screens. The contract is:
 
 > A screen is a `QWidget` subclass that renders state and accepts user input. It does not call `HttpClient` directly, does not own caches, and does not contain business logic (deduplication, deviation detection, risk calculation, etc.).
 
@@ -407,7 +405,7 @@ These are the surfaces external contributors and AI assistants should treat as s
 
 | Contract | Where | Notes |
 |---|---|---|
-| DataHub topic format | `datahub/DataHub.h` + `DATAHUB_ARCHITECTURE.md` | Topic strings are versioned by their contents (e.g. `:1d` vs `:1m`). |
+| DataHub topic format | `datahub/DataHub.h` + `fincept-qt/docs/DATAHUB_TOPICS.md` | Topic strings are versioned by their contents (e.g. `:1d` vs `:1m`). |
 | `Producer` interface | `datahub/Producer.h` | New data sources implement this. |
 | `IBroker` (`BrokerInterface.h`) | `trading/BrokerInterface.h` | Target: deepen into `BrokerAdapter` base. |
 | `BrokerEnumMap<T>` (typed wire-value tables) | `trading/adapter/BrokerEnumMap.h` | Replaces per-broker `<broker>_order_type/side/product` switches with a data table. First adopted by Zerodha; other brokers migrate broker-by-broker. |
@@ -450,7 +448,7 @@ These are the surfaces external contributors and AI assistants should treat as s
 
 ## 10. Known weaknesses (and their owners)
 
-These are the deltas between current and target state. Each has a phase in [`REFACTOR_PLAN.md`](REFACTOR_PLAN.md):
+These are the deltas between current and target state. The last column is the planned phase:
 
 | Weakness | Impact | Phase |
 |---|---|---|
@@ -483,7 +481,7 @@ These are the deltas between current and target state. Each has a phase in [`REF
 
 ### Updates
 
-- `UpdateService` polls `updates.json` from `fincept.in`; offers in-app updater (Windows/macOS).
+- `UpdateService` polls `updates.json` from the latest GitHub release; offers in-app updater (Windows/macOS).
 - Linux builds rely on system Qt packages and are not auto-updated.
 
 ### Telemetry
@@ -497,9 +495,8 @@ These are the deltas between current and target state. Each has a phase in [`REF
 
 - **Issues:** https://github.com/Fincept-Corporation/FinceptTerminal/issues
 - **Contributing:** see `CONTRIBUTING.md`, `CPP_CONTRIBUTOR_GUIDE.md`, `PYTHON_CONTRIBUTOR_GUIDE.md`.
-- **Architecture decisions:** add an ADR under `docs/adr/` when reversing or refining a section here.
 - **Discord:** https://discord.gg/ae87a8ygbN
-- **Email:** support@fincept.in
+- **Email:** support@finceptterminal.ai
 
 ---
 

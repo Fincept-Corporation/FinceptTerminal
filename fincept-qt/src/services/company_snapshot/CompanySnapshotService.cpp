@@ -1,9 +1,11 @@
 #include "services/company_snapshot/CompanySnapshotService.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/InstrumentCurrency.h"
 #include "python/PythonRunner.h"
 #include "services/equity/EquityResearchModels.h"
 #include "services/equity/EquityResearchService.h"
+#include "services/equity/IncomeReadings.h"
 #include "services/equity/SecFilingsService.h"
 #include "storage/cache/CacheManager.h"
 
@@ -81,6 +83,12 @@ double snap_item(const QJsonObject& col, std::initializer_list<const char*> name
     return CompanySnapshot::kNaN;
 }
 
+/// "14:02" today, "12 Nov 2026 14:02" otherwise.
+QString snap_when(const QDateTime& at) {
+    const bool today = at.date() == QDate::currentDate();
+    return QLocale().toString(at, today ? QStringLiteral("HH:mm") : QStringLiteral("d MMM yyyy HH:mm"));
+}
+
 void snap_set(CompanySnapshot& s, double CompanySnapshot::*member, const char* key, double v, const QString& src) {
     if (!std::isfinite(v))
         return;
@@ -143,11 +151,10 @@ QString CompanySnapshot::caption() const {
         parts << source;
     if (!ltm_label.isEmpty())
         parts << ltm_label;
-    if (as_of.isValid()) {
-        const bool today = as_of.date() == QDate::currentDate();
-        parts << QCoreApplication::translate("CompanySnapshot", "as of %1")
-                     .arg(QLocale().toString(as_of, today ? QStringLiteral("HH:mm") : QStringLiteral("d MMM yyyy HH:mm")));
-    }
+    if (price_time.isValid())
+        parts << QCoreApplication::translate("CompanySnapshot", "price of %1").arg(snap_when(price_time));
+    if (as_of.isValid())
+        parts << QCoreApplication::translate("CompanySnapshot", "as of %1").arg(snap_when(as_of));
     return parts.join(QStringLiteral(" · "));
 }
 
@@ -167,6 +174,8 @@ QJsonObject CompanySnapshot::to_json() const {
     }
     o.insert(QStringLiteral("ltm_label"), ltm_label);
     o.insert(QStringLiteral("as_of"), double(as_of.toMSecsSinceEpoch()));
+    if (price_time.isValid())
+        o.insert(QStringLiteral("price_time"), double(price_time.toSecsSinceEpoch()));
     o.insert(QStringLiteral("source"), source);
     QJsonObject fs;
     for (auto it = field_source.constBegin(); it != field_source.constEnd(); ++it)
@@ -195,6 +204,8 @@ CompanySnapshot CompanySnapshot::from_json(const QJsonObject& o) {
     }
     s.ltm_label = o.value(QStringLiteral("ltm_label")).toString();
     s.as_of = QDateTime::fromMSecsSinceEpoch(qint64(o.value(QStringLiteral("as_of")).toDouble()));
+    if (o.contains(QStringLiteral("price_time")))
+        s.price_time = QDateTime::fromSecsSinceEpoch(qint64(o.value(QStringLiteral("price_time")).toDouble()));
     s.source = o.value(QStringLiteral("source")).toString();
     const QJsonObject fs = o.value(QStringLiteral("field_source")).toObject();
     for (auto it = fs.constBegin(); it != fs.constEnd(); ++it)
@@ -350,6 +361,8 @@ void CompanySnapshotService::connect_equity_once() {
         s.sector = info.sector == QLatin1String("N/A") ? QString() : info.sector;
         s.industry = info.industry == QLatin1String("N/A") ? QString() : info.industry;
         snap_set(s, &CompanySnapshot::price, CompanySnapshot::kPrice, snap_pos(info.current_price), y);
+        if (info.price_time > 0)
+            s.price_time = QDateTime::fromSecsSinceEpoch(info.price_time);
         snap_set(s, &CompanySnapshot::week52_low, CompanySnapshot::kWeek52Low, snap_pos(info.week52_low), y);
         snap_set(s, &CompanySnapshot::week52_high, CompanySnapshot::kWeek52High, snap_pos(info.week52_high), y);
         snap_set(s, &CompanySnapshot::shares_outstanding, CompanySnapshot::kShares, snap_pos(info.shares_outstanding), y);
@@ -370,10 +383,6 @@ void CompanySnapshotService::connect_equity_once() {
         }
         snap_set(s, &CompanySnapshot::book_value_per_share, CompanySnapshot::kBookValue, snap_pos(info.book_value), y);
         snap_set(s, &CompanySnapshot::price_to_book, CompanySnapshot::kPriceToBook, snap_pos(info.price_to_book), y);
-        if (!s.financial_currency.isEmpty() && !s.currency.isEmpty() &&
-            s.financial_currency.compare(s.currency, Qt::CaseInsensitive) != 0)
-            s.notes << tr("The statements are in %1 while the price is in %2: compare per-share figures with care.")
-                           .arg(s.financial_currency, s.currency);
         it->info_done = true;
         maybe_continue(symbol);
     });
@@ -383,41 +392,9 @@ void CompanySnapshotService::connect_equity_once() {
         auto it = jobs_.find(symbol);
         if (it == jobs_.end() || it->financials_done)
             return;
-        CompanySnapshot& s = it->snap;
-        // Trailing twelve months when Yahoo has the column, else the latest fiscal year.
-        QJsonObject inc;
-        QJsonObject cf;
-        if (!fd.ttm_income.isEmpty()) {
-            inc = fd.ttm_income.first().second;
-            s.ltm_label = tr("TTM to %1").arg(fd.ttm_income.first().first.left(10));
-            if (!fd.ttm_cash_flow.isEmpty())
-                cf = fd.ttm_cash_flow.first().second;
-        } else if (!fd.income_statement.isEmpty()) {
-            inc = fd.income_statement.first().second;
-            s.ltm_label = tr("FY ending %1").arg(fd.income_statement.first().first.left(10));
-            if (!fd.cash_flow.isEmpty())
-                cf = fd.cash_flow.first().second;
-        }
-        const QString y = QStringLiteral("yahoo");
-        snap_set(s, &CompanySnapshot::revenue_ltm, CompanySnapshot::kRevenue,
-                 snap_item(inc, {"Total Revenue", "Operating Revenue"}), y);
-        snap_set(s, &CompanySnapshot::ebitda_ltm, CompanySnapshot::kEbitda, snap_item(inc, {"EBITDA", "Normalized EBITDA"}), y);
-        snap_set(s, &CompanySnapshot::ebit_ltm, CompanySnapshot::kEbit, snap_item(inc, {"EBIT", "Operating Income"}), y);
-        snap_set(s, &CompanySnapshot::net_income_ltm, CompanySnapshot::kNetIncome,
-                 snap_item(inc, {"Net Income", "Net Income Common Stockholders"}), y);
-        snap_set(s, &CompanySnapshot::eps_ltm, CompanySnapshot::kEps, snap_item(inc, {"Diluted EPS"}), y);
-        double da = snap_item(inc, {"Reconciled Depreciation"});
-        if (!std::isfinite(da))
-            da = snap_item(cf, {"Depreciation And Amortization", "Depreciation Amortization Depletion"});
-        snap_set(s, &CompanySnapshot::depreciation_ltm, CompanySnapshot::kDepreciation, da, y);
-        const double interest = snap_item(inc, {"Interest Expense", "Interest Expense Non Operating"});
-        snap_set(s, &CompanySnapshot::interest_expense_ltm, CompanySnapshot::kInterestExpense,
-                 std::isfinite(interest) ? std::fabs(interest) : interest, y);
-        const double tax = snap_item(inc, {"Tax Provision"});
-        const double pretax = snap_item(inc, {"Pretax Income"});
-        if (std::isfinite(tax) && std::isfinite(pretax) && pretax > 0)
-            snap_set(s, &CompanySnapshot::effective_tax_rate, CompanySnapshot::kTaxRate, tax / pretax,
-                     QStringLiteral("yahoo (tax / pre-tax income)"));
+        it->statements = fd;
+        if (fd.stale)
+            return; // the refresh is running, or its failure follows
         it->financials_done = true;
         maybe_continue(symbol);
     });
@@ -440,12 +417,90 @@ void CompanySnapshotService::connect_equity_once() {
     });
 }
 
+void CompanySnapshotService::apply_statements(Job& job) {
+    if (job.statements_applied || !job.options.financials)
+        return;
+    job.statements_applied = true;
+    CompanySnapshot& s = job.snap;
+    const equity::FinancialsData& fd = job.statements;
+    if (!fd.symbol.isEmpty()) {
+        // Trailing twelve months when Yahoo has a filled column that is not older than the latest
+        // fiscal year (Petrobras: an empty one of 2020), else that year.
+        auto newest = [](const QVector<QPair<QString, QJsonObject>>& columns) {
+            QPair<QString, QJsonObject> best;
+            for (const auto& c : columns)
+                if (!c.second.isEmpty() && c.first > best.first)
+                    best = c;
+            return best;
+        };
+        const auto ttm = newest(fd.ttm_income), year = newest(fd.income_statement);
+        const bool trailing = !ttm.second.isEmpty() && ttm.first >= year.first;
+        const QJsonObject inc = trailing ? ttm.second : year.second;
+        const QJsonObject cf = newest(trailing ? fd.ttm_cash_flow : fd.cash_flow).second;
+        if (!inc.isEmpty())
+            s.ltm_label =
+                trailing ? tr("TTM to %1").arg(ttm.first.left(10)) : tr("FY ending %1").arg(year.first.left(10));
+        const QString y = QStringLiteral("yahoo");
+        const equity::income::Revenue revenue = equity::income::revenue(inc);
+        snap_set(s, &CompanySnapshot::revenue_ltm, CompanySnapshot::kRevenue, revenue.amount,
+                 revenue.kind == equity::income::RevenueKind::Total ? y
+                 : revenue.kind == equity::income::RevenueKind::Operating
+                     ? QStringLiteral("yahoo (operating revenue)")
+                     : QStringLiteral("yahoo (interest + other income)"));
+        snap_set(s, &CompanySnapshot::ebitda_ltm, CompanySnapshot::kEbitda,
+                 snap_item(inc, {"EBITDA", "Normalized EBITDA"}), y);
+        snap_set(s, &CompanySnapshot::ebit_ltm, CompanySnapshot::kEbit, snap_item(inc, {"EBIT", "Operating Income"}),
+                 y);
+        snap_set(s, &CompanySnapshot::net_income_ltm, CompanySnapshot::kNetIncome,
+                 snap_item(inc, {"Net Income", "Net Income Common Stockholders"}), y);
+        snap_set(s, &CompanySnapshot::eps_ltm, CompanySnapshot::kEps, snap_item(inc, {"Diluted EPS"}), y);
+        double da = snap_item(inc, {"Reconciled Depreciation"});
+        if (!std::isfinite(da))
+            da = snap_item(cf, {"Depreciation And Amortization", "Depreciation Amortization Depletion"});
+        snap_set(s, &CompanySnapshot::depreciation_ltm, CompanySnapshot::kDepreciation, da, y);
+        const double interest = snap_item(inc, {"Interest Expense", "Interest Expense Non Operating"});
+        snap_set(s, &CompanySnapshot::interest_expense_ltm, CompanySnapshot::kInterestExpense,
+                 std::isfinite(interest) ? std::fabs(interest) : interest, y);
+        const double tax = snap_item(inc, {"Tax Provision"});
+        const double pretax = snap_item(inc, {"Pretax Income"});
+        if (std::isfinite(tax) && std::isfinite(pretax) && pretax > 0)
+            snap_set(s, &CompanySnapshot::effective_tax_rate, CompanySnapshot::kTaxRate, tax / pretax,
+                     QStringLiteral("yahoo (tax / pre-tax income)"));
+        // The profile's debt and cash are in the profile's reporting currency. Where the
+        // statements are filed in another one, take both from the balance sheet, so that every
+        // figure of the company's accounts is in financial_currency.
+        const QString filed = core::market::major_currency(fd.currency);
+        if (!filed.isEmpty() && filed != core::market::major_currency(s.financial_currency)) {
+            const auto quarter = newest(fd.q_balance), annual = newest(fd.balance_sheet);
+            const QJsonObject balance = quarter.first >= annual.first ? quarter.second : annual.second;
+            s.financial_currency = filed;
+            s.total_debt = snap_item(balance, {"Total Debt"});
+            s.cash =
+                snap_item(balance, {"Cash Cash Equivalents And Short Term Investments", "Cash And Cash Equivalents"});
+            for (const auto& [key, value] :
+                 {std::pair{CompanySnapshot::kTotalDebt, s.total_debt}, std::pair{CompanySnapshot::kCash, s.cash}}) {
+                if (std::isfinite(value))
+                    s.field_source.insert(QString::fromLatin1(key), y);
+                else
+                    s.field_source.remove(QString::fromLatin1(key));
+            }
+        }
+        if (fd.stale)
+            s.notes << tr("The statements could not be refreshed: figures are from the copy fetched on %1.")
+                           .arg(fd.fetched_at > 0
+                                    ? QLocale().toString(QDateTime::fromSecsSinceEpoch(fd.fetched_at).date(),
+                                                         QStringLiteral("d MMM yyyy"))
+                                    : tr("an earlier day"));
+    }
+}
+
 void CompanySnapshotService::maybe_continue(const QString& symbol) {
     auto it = jobs_.find(symbol);
     if (it == jobs_.end() || !it->info_done || !it->financials_done)
         return;
     if (it->sec_started && !it->sec_done)
         return;
+    apply_statements(*it);
     if (!it->sec_started && it->options.sec_fallback && equity::SecFilingsService::is_us_listing(symbol)) {
         // SEC values are USD: only for statements reported in USD (or not stated).
         const QString fc = it->snap.financial_currency.isEmpty() ? it->snap.currency : it->snap.financial_currency;
@@ -523,8 +578,14 @@ void CompanySnapshotService::finish(const QString& symbol, bool timed_out) {
         return;
     Job job = *it;
     jobs_.erase(it);
+    apply_statements(job); // timed out: what is there, an old copy included
     CompanySnapshot& s = job.snap;
     s.as_of = QDateTime::currentDateTime();
+    const QString quoted = core::market::major_currency(s.currency);
+    const QString filed = core::market::major_currency(s.financial_currency);
+    if (!quoted.isEmpty() && !filed.isEmpty() && quoted != filed)
+        s.notes << tr("The statements are in %1 while the price is in %2: compare per-share figures with care.")
+                       .arg(filed, s.currency);
 
     if (std::isfinite(s.total_debt) && std::isfinite(s.cash)) {
         s.net_debt = s.total_debt - s.cash;

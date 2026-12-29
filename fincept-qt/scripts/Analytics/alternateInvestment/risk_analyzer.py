@@ -68,7 +68,7 @@ class RiskAnalyzer:
             z_score = z_scores.get(confidence) or Decimal(str(NormalDist().inv_cdf(float(confidence))))
             var_value = mean_return + z_score * volatility
             confidence_pct = f"{float((1 - confidence) * 100):g}"
-            parametric_var[f"var_{confidence_pct}"] = float(abs(var_value))
+            parametric_var[f"var_{confidence_pct}"] = float(-var_value)
 
         var_analysis['parametric_var'] = parametric_var
 
@@ -278,7 +278,7 @@ class RiskAnalyzer:
             return Decimal('0')
 
         sorted_returns = sorted(returns)
-        var_index = int(len(sorted_returns) * confidence)
+        var_index = max(0, int(np.ceil(round(len(sorted_returns) * float(confidence), 9))) - 1)
 
         if var_index >= len(sorted_returns):
             var_index = len(sorted_returns) - 1
@@ -289,7 +289,7 @@ class RiskAnalyzer:
             return Decimal('0')
 
         cvar = sum(tail_returns) / len(tail_returns)
-        return abs(cvar)
+        return -cvar
 
     def _compare_var_models(self, historical_var: Dict, parametric_var: Dict,
                             returns: List[Decimal]) -> Dict[str, Any]:
@@ -421,7 +421,7 @@ class RiskAnalyzer:
 
         # Tail ratios
         left_tail_10pct = sorted_returns[:len(returns) // 10]
-        right_tail_10pct = sorted_returns[-len(returns) // 10:]
+        right_tail_10pct = sorted_returns[-(len(returns) // 10):]  # -36 // 10 is -4
 
         left_tail_mean = sum(left_tail_10pct) / len(left_tail_10pct) if left_tail_10pct else Decimal('0')
         right_tail_mean = sum(right_tail_10pct) / len(right_tail_10pct) if right_tail_10pct else Decimal('0')

@@ -43,9 +43,9 @@ def _make_request(endpoint: str, params: Dict = None) -> Any:
         msg = fc.request_error(SERVICE, e, "SEMANTIC_SCHOLAR_API_KEY", API_KEY)
         status = getattr(getattr(e, "response", None), "status_code", None)
         if status == 429 and not API_KEY:
-            msg += (" (keyless calls share a small global quota; a free key from "
-                    "https://www.semanticscholar.org/product/api saved as SEMANTIC_SCHOLAR_API_KEY in "
-                    "Settings > Credentials raises it)")
+            msg = (f"{SERVICE} is rate-limiting requests (HTTP 429): all callers without a key share one small "
+                   "quota. Try again in a few minutes, or get a free key at "
+                   "https://www.semanticscholar.org/product/api and save it in Settings > Credentials")
         return {"error": msg}
     except ValueError:
         return {"error": f"{SERVICE} returned a response that is not JSON"}

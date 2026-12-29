@@ -7,7 +7,7 @@ Provides programmatic access to the Bank of England's IADB covering:
 - SONIA (Sterling Overnight Index Average)
 - Spot exchange rates (GBP vs 26+ currencies)
 - Sterling Exchange Rate Index (ERI / trade-weighted)
-- Gilt yield curves (nominal, real, inflation, OIS)
+- Gilt yields (nominal par yields, implied inflation) at key maturities
 - Quoted household interest rates (mortgages, deposits, consumer credit)
 - Effective interest rates
 - Monetary aggregates (M0, M4, M4Lx, notes & coin)
@@ -39,7 +39,7 @@ import json
 import io
 import csv
 import requests
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from typing import Dict, List, Optional, Any, Union
 
 # ---------------------------------------------------------------------------
@@ -86,13 +86,45 @@ SERIES_CATALOGUE: Dict[str, Dict[str, Any]] = {
         "description": "Sterling Overnight Index Average – effective overnight interbank rate.",
         "unit": "percent",
     },
-    "IUASOIA": {
+    "IUDZOS2": {
         "name": "SONIA Compounded Index",
         "category": "interest_rates",
         "subcategory": "money_market",
         "frequency": "daily",
-        "description": "SONIA Compounded Index published from 3 August 2020 for RFR transition.",
-        "unit": "index",
+        "description": "Value of 100 invested at SONIA on 23 April 2018 and compounded daily.",
+        "unit": "index (23 Apr 2018=100)",
+    },
+    "IUDZLT2": {
+        "name": "SONIA – Total Nominal Value",
+        "category": "interest_rates",
+        "subcategory": "money_market",
+        "frequency": "daily",
+        "description": "Nominal value of the transactions SONIA is calculated from.",
+        "unit": "GBP millions",
+    },
+    "IUDZLS6": {
+        "name": "SONIA – 10th Percentile",
+        "category": "interest_rates",
+        "subcategory": "money_market",
+        "frequency": "daily",
+        "description": "Rate below which 10% of the SONIA transaction volume was traded.",
+        "unit": "percent",
+    },
+    "IUDZLS7": {
+        "name": "SONIA – 25th Percentile",
+        "category": "interest_rates",
+        "subcategory": "money_market",
+        "frequency": "daily",
+        "description": "Rate below which 25% of the SONIA transaction volume was traded.",
+        "unit": "percent",
+    },
+    "IUASOIA": {
+        "name": "SONIA – End of Year",
+        "category": "interest_rates",
+        "subcategory": "money_market",
+        "frequency": "annual",
+        "description": "SONIA on the last working day of the year.",
+        "unit": "percent",
     },
 
     # --- Government Gilt Yield Curves (nominal par yields) ---------------------
@@ -137,40 +169,6 @@ SERIES_CATALOGUE: Dict[str, Dict[str, Any]] = {
         "unit": "percent",
     },
 
-    # --- OIS (Overnight Index Swap) Yield Curves ------------------------------
-    "IUDZOS2": {
-        "name": "OIS Zero-Coupon Spot Rate – 2Y",
-        "category": "yield_curves",
-        "subcategory": "ois",
-        "frequency": "daily",
-        "description": "SONIA-based OIS zero-coupon spot rate, 2-year maturity.",
-        "unit": "percent",
-    },
-    "IUDZLT2": {
-        "name": "OIS Zero-Coupon Spot Rate – 5Y",
-        "category": "yield_curves",
-        "subcategory": "ois",
-        "frequency": "daily",
-        "description": "SONIA-based OIS zero-coupon spot rate, 5-year maturity.",
-        "unit": "percent",
-    },
-    "IUDZLS6": {
-        "name": "OIS Zero-Coupon Spot Rate – 10Y",
-        "category": "yield_curves",
-        "subcategory": "ois",
-        "frequency": "daily",
-        "description": "SONIA-based OIS zero-coupon spot rate, 10-year maturity.",
-        "unit": "percent",
-    },
-    "IUDZLS7": {
-        "name": "OIS Zero-Coupon Spot Rate – 25Y",
-        "category": "yield_curves",
-        "subcategory": "ois",
-        "frequency": "daily",
-        "description": "SONIA-based OIS zero-coupon spot rate, 25-year maturity (extended in 2021).",
-        "unit": "percent",
-    },
-
     # --- GBP Spot Exchange Rates (XUDL prefix) --------------------------------
     "XUDLUSS": {
         "name": "GBP/USD Spot Rate",
@@ -178,7 +176,7 @@ SERIES_CATALOGUE: Dict[str, Dict[str, Any]] = {
         "subcategory": "gbp_spot",
         "frequency": "daily",
         "description": "US dollar into sterling – indicative 4pm mid-market rate.",
-        "unit": "GBP per 1 USD (inverted: USD per GBP in practice)",
+        "unit": "USD per 1 GBP",
     },
     "XUDLERS": {
         "name": "GBP/EUR Spot Rate",
@@ -186,7 +184,7 @@ SERIES_CATALOGUE: Dict[str, Dict[str, Any]] = {
         "subcategory": "gbp_spot",
         "frequency": "daily",
         "description": "Euro into sterling – indicative 4pm mid-market rate.",
-        "unit": "GBP per 1 EUR",
+        "unit": "EUR per 1 GBP",
     },
     "XUDLJYS": {
         "name": "GBP/JPY Spot Rate",
@@ -194,7 +192,7 @@ SERIES_CATALOGUE: Dict[str, Dict[str, Any]] = {
         "subcategory": "gbp_spot",
         "frequency": "daily",
         "description": "Japanese yen into sterling – indicative 4pm mid-market rate.",
-        "unit": "GBP per 1 JPY",
+        "unit": "JPY per 1 GBP",
     },
     "XUDLCDS": {
         "name": "GBP/CAD Spot Rate",
@@ -202,7 +200,7 @@ SERIES_CATALOGUE: Dict[str, Dict[str, Any]] = {
         "subcategory": "gbp_spot",
         "frequency": "daily",
         "description": "Canadian dollar into sterling.",
-        "unit": "GBP per 1 CAD",
+        "unit": "CAD per 1 GBP",
     },
     "XUDLSFS": {
         "name": "GBP/CHF Spot Rate",
@@ -210,7 +208,7 @@ SERIES_CATALOGUE: Dict[str, Dict[str, Any]] = {
         "subcategory": "gbp_spot",
         "frequency": "daily",
         "description": "Swiss franc into sterling.",
-        "unit": "GBP per 1 CHF",
+        "unit": "CHF per 1 GBP",
     },
     "XUDLADS": {
         "name": "GBP/AUD Spot Rate",
@@ -218,7 +216,7 @@ SERIES_CATALOGUE: Dict[str, Dict[str, Any]] = {
         "subcategory": "gbp_spot",
         "frequency": "daily",
         "description": "Australian dollar into sterling.",
-        "unit": "GBP per 1 AUD",
+        "unit": "AUD per 1 GBP",
     },
     "XUDLNKS": {
         "name": "GBP/NOK Spot Rate",
@@ -226,7 +224,7 @@ SERIES_CATALOGUE: Dict[str, Dict[str, Any]] = {
         "subcategory": "gbp_spot",
         "frequency": "daily",
         "description": "Norwegian krone into sterling.",
-        "unit": "GBP per 1 NOK",
+        "unit": "NOK per 1 GBP",
     },
     "XUDLSKS": {
         "name": "GBP/SEK Spot Rate",
@@ -234,7 +232,7 @@ SERIES_CATALOGUE: Dict[str, Dict[str, Any]] = {
         "subcategory": "gbp_spot",
         "frequency": "daily",
         "description": "Swedish krona into sterling.",
-        "unit": "GBP per 1 SEK",
+        "unit": "SEK per 1 GBP",
     },
     "XUDLDKS": {
         "name": "GBP/DKK Spot Rate",
@@ -242,7 +240,7 @@ SERIES_CATALOGUE: Dict[str, Dict[str, Any]] = {
         "subcategory": "gbp_spot",
         "frequency": "daily",
         "description": "Danish krone into sterling.",
-        "unit": "GBP per 1 DKK",
+        "unit": "DKK per 1 GBP",
     },
     "XUDLSGS": {
         "name": "GBP/SGD Spot Rate",
@@ -250,7 +248,7 @@ SERIES_CATALOGUE: Dict[str, Dict[str, Any]] = {
         "subcategory": "gbp_spot",
         "frequency": "daily",
         "description": "Singapore dollar into sterling.",
-        "unit": "GBP per 1 SGD",
+        "unit": "SGD per 1 GBP",
     },
     "XUDLHDS": {
         "name": "GBP/HKD Spot Rate",
@@ -258,7 +256,7 @@ SERIES_CATALOGUE: Dict[str, Dict[str, Any]] = {
         "subcategory": "gbp_spot",
         "frequency": "daily",
         "description": "Hong Kong dollar into sterling.",
-        "unit": "GBP per 1 HKD",
+        "unit": "HKD per 1 GBP",
     },
     "XUDLTWS": {
         "name": "GBP/TWD Spot Rate",
@@ -266,47 +264,80 @@ SERIES_CATALOGUE: Dict[str, Dict[str, Any]] = {
         "subcategory": "gbp_spot",
         "frequency": "daily",
         "description": "New Taiwan dollar into sterling.",
-        "unit": "GBP per 1 TWD",
+        "unit": "TWD per 1 GBP",
     },
-    "XUDLBK25": {
+    "XUDLBK83": {
         "name": "GBP/MYR Spot Rate",
         "category": "exchange_rates",
         "subcategory": "gbp_spot",
         "frequency": "daily",
         "description": "Malaysian ringgit into sterling.",
-        "unit": "GBP per 1 MYR",
+        "unit": "MYR per 1 GBP",
     },
-    "XUDLBK47": {
-        "name": "GBP/HKD Spot Rate (alt)",
-        "category": "exchange_rates",
-        "subcategory": "gbp_spot",
-        "frequency": "daily",
-        "description": "Alternative Hong Kong dollar spot rate series.",
-        "unit": "GBP per 1 HKD",
-    },
-    "XUDLBK83": {
+    "XUDLBK97": {
         "name": "GBP/INR Spot Rate",
         "category": "exchange_rates",
         "subcategory": "gbp_spot",
         "frequency": "daily",
         "description": "Indian rupee into sterling.",
-        "unit": "GBP per 1 INR",
+        "unit": "INR per 1 GBP",
     },
-    "XUDLBK85": {
+    "XUDLBK93": {
         "name": "GBP/KRW Spot Rate",
         "category": "exchange_rates",
         "subcategory": "gbp_spot",
         "frequency": "daily",
         "description": "South Korean won into sterling.",
-        "unit": "GBP per 1 KRW",
+        "unit": "KRW per 1 GBP",
     },
-    "XUDLBK87": {
+    "XUDLZRS": {
         "name": "GBP/ZAR Spot Rate",
         "category": "exchange_rates",
         "subcategory": "gbp_spot",
         "frequency": "daily",
         "description": "South African rand into sterling.",
-        "unit": "GBP per 1 ZAR",
+        "unit": "ZAR per 1 GBP",
+    },
+    "XUDLBK25": {
+        "name": "GBP/CZK Spot Rate",
+        "category": "exchange_rates",
+        "subcategory": "gbp_spot",
+        "frequency": "daily",
+        "description": "Czech koruna into sterling.",
+        "unit": "CZK per 1 GBP",
+    },
+    "XUDLBK47": {
+        "name": "GBP/PLN Spot Rate",
+        "category": "exchange_rates",
+        "subcategory": "gbp_spot",
+        "frequency": "daily",
+        "description": "Polish zloty into sterling.",
+        "unit": "PLN per 1 GBP",
+    },
+    "XUDLBK87": {
+        "name": "GBP/THB Spot Rate",
+        "category": "exchange_rates",
+        "subcategory": "gbp_spot",
+        "frequency": "daily",
+        "description": "Thai baht into sterling.",
+        "unit": "THB per 1 GBP",
+    },
+    "XUDLBK85": {
+        "name": "GBP/RUB Spot Rate (discontinued)",
+        "category": "exchange_rates",
+        "subcategory": "gbp_spot",
+        "frequency": "daily",
+        "description": "Russian rouble into sterling; last observation 2 March 2022.",
+        "unit": "RUB per 1 GBP",
+        "ended": "2022-03-02",
+    },
+    "XUMAERS": {
+        "name": "GBP/EUR Monthly Average",
+        "category": "exchange_rates",
+        "subcategory": "gbp_monthly_average",
+        "frequency": "monthly",
+        "description": "Euro into sterling, average of the month.",
+        "unit": "EUR per 1 GBP",
     },
 
     # --- USD Cross Rates (XUDL prefix) ----------------------------------------
@@ -315,71 +346,72 @@ SERIES_CATALOGUE: Dict[str, Dict[str, Any]] = {
         "category": "exchange_rates",
         "subcategory": "usd_cross",
         "frequency": "daily",
-        "description": "Australian dollar into USD – BoE published cross rate.",
-        "unit": "USD per 1 AUD",
+        "description": "Australian dollar into US dollar – BoE published cross rate.",
+        "unit": "AUD per 1 USD",
     },
-    "XUDLBFD": {
+    "XUDLSFD": {
         "name": "USD/CHF Spot Rate",
         "category": "exchange_rates",
         "subcategory": "usd_cross",
         "frequency": "daily",
-        "description": "Swiss franc into USD – BoE published cross rate.",
-        "unit": "USD per 1 CHF",
+        "description": "Swiss franc into US dollar – BoE published cross rate.",
+        "unit": "CHF per 1 USD",
     },
 
     # --- Sterling Exchange Rate Index (ERI) -----------------------------------
-    "XUMAERS": {
-        "name": "Sterling ERI (Narrow, Chain-Linked)",
+    "XUDLBK67": {
+        "name": "Sterling Effective Exchange Rate Index (ERI)",
         "category": "exchange_rates",
         "subcategory": "eri",
         "frequency": "daily",
-        "description": (
-            "Trade-weighted sterling exchange rate index (narrow basis). "
-            "Jan 2005 = 100. Annually re-weighted using world trade data."
-        ),
+        "description": "Trade-weighted value of sterling.",
         "unit": "index (Jan 2005=100)",
     },
-    "XUMABRD": {
-        "name": "Sterling ERI (Broad, Chain-Linked)",
+    "XUDLBK82": {
+        "name": "Sterling Effective Exchange Rate Index (Broad ERI)",
         "category": "exchange_rates",
         "subcategory": "eri",
         "frequency": "daily",
-        "description": "Trade-weighted sterling exchange rate index (broad basis). Jan 2005 = 100.",
+        "description": "Trade-weighted value of sterling against a broader set of currencies.",
         "unit": "index (Jan 2005=100)",
     },
 
     # --- USD/EUR Forward Discount Rates ---------------------------------------
     "XUDLDF1": {
-        "name": "USD/GBP 1-Month Forward Discount",
+        "name": "USD/GBP 1-Month Forward Discount (discontinued)",
         "category": "exchange_rates",
         "subcategory": "forward",
         "frequency": "daily",
-        "description": "USD into sterling forward premium/discount, 1-month.",
+        "description": "USD into sterling forward premium/discount, 1-month; last observation 30 June 2021.",
         "unit": "percent per annum",
+        "ended": "2021-06-30",
     },
     "XUDLDF3": {
-        "name": "USD/GBP 3-Month Forward Discount",
+        "name": "USD/GBP 3-Month Forward Discount (discontinued)",
         "category": "exchange_rates",
         "subcategory": "forward",
         "frequency": "daily",
-        "description": "USD into sterling forward premium/discount, 3-month.",
+        "description": "USD into sterling forward premium/discount, 3-month; last observation 30 June 2021.",
         "unit": "percent per annum",
+        "ended": "2021-06-30",
     },
     "XUDLDF6": {
-        "name": "USD/GBP 6-Month Forward Discount",
+        "name": "USD/GBP 6-Month Forward Discount (discontinued)",
         "category": "exchange_rates",
         "subcategory": "forward",
         "frequency": "daily",
-        "description": "USD into sterling forward premium/discount, 6-month.",
+        "description": "USD into sterling forward premium/discount, 6-month; last observation 30 June 2021.",
         "unit": "percent per annum",
+        "ended": "2021-06-30",
     },
     "XUDLDFY": {
-        "name": "USD/GBP 12-Month Forward Discount",
+        "name": "USD/GBP 12-Month Forward Discount (discontinued)",
         "category": "exchange_rates",
         "subcategory": "forward",
         "frequency": "daily",
-        "description": "USD into sterling forward premium/discount, 12-month.",
+        "description": "USD into sterling forward premium/discount, 12-month; last observation 30 June 2021.",
         "unit": "percent per annum",
+        "ended": "2021-06-30",
     },
 
     # --- Quoted Household Interest Rates (IUM prefix) -------------------------
@@ -424,11 +456,11 @@ SERIES_CATALOGUE: Dict[str, Dict[str, Any]] = {
         "unit": "percent per annum",
     },
     "IUMBV37": {
-        "name": "Mortgage Rate – 3Y Fixed",
+        "name": "Mortgage Rate – 3Y Fixed 75% LTV",
         "category": "interest_rates",
         "subcategory": "quoted_mortgage",
         "frequency": "monthly",
-        "description": "3-year fixed-rate mortgage.",
+        "description": "3-year fixed-rate mortgage, 75% LTV.",
         "unit": "percent per annum",
     },
     "IUMBV42": {
@@ -448,51 +480,84 @@ SERIES_CATALOGUE: Dict[str, Dict[str, Any]] = {
         "unit": "percent per annum",
     },
     "IUMBV45": {
-        "name": "Mortgage Rate – 10Y Fixed",
+        "name": "Mortgage Rate – 10Y Fixed 75% LTV",
         "category": "interest_rates",
         "subcategory": "quoted_mortgage",
         "frequency": "monthly",
-        "description": "10-year fixed-rate mortgage.",
+        "description": "10-year fixed-rate mortgage, 75% LTV.",
         "unit": "percent per annum",
     },
     "IUMB479": {
-        "name": "Mortgage Rate – Variable/Tracker",
+        "name": "Mortgage Rate – 2Y Variable 90% LTV",
         "category": "interest_rates",
         "subcategory": "quoted_mortgage",
         "frequency": "monthly",
-        "description": "Variable or tracker mortgage rate.",
+        "description": "2-year variable-rate mortgage, 90% LTV.",
         "unit": "percent per annum",
     },
-    "IUMBV24": {
-        "name": "Mortgage Rate – Standard Variable Rate (SVR)",
+    "IUMTLMV": {
+        "name": "Mortgage Rate – Standard Variable Rate (Revert-to Rate)",
         "category": "interest_rates",
         "subcategory": "quoted_mortgage",
         "frequency": "monthly",
-        "description": "Bank/building society standard variable mortgage rate.",
+        "description": "Rate a mortgage reverts to when its fixed or tracker period ends.",
         "unit": "percent per annum",
     },
     "IUMZID4": {
-        "name": "Household Deposit Rate – Instant Access ISA",
+        "name": "Mortgage Rate – Buy-to-Let 2Y Fixed 75% LTV",
+        "category": "interest_rates",
+        "subcategory": "quoted_mortgage",
+        "frequency": "monthly",
+        "description": "2-year fixed-rate buy-to-let mortgage, 75% LTV.",
+        "unit": "percent per annum",
+    },
+    "IUMBV24": {
+        "name": "Mortgage Rate – Lifetime Tracker (discontinued)",
+        "category": "interest_rates",
+        "subcategory": "quoted_mortgage",
+        "frequency": "monthly",
+        "description": "Lifetime tracker mortgage; last observation March 2025.",
+        "unit": "percent per annum",
+        "ended": "2025-03-31",
+    },
+    "IUMB6VJ": {
+        "name": "Household Deposit Rate – Instant Access",
         "category": "interest_rates",
         "subcategory": "quoted_deposit",
         "frequency": "monthly",
-        "description": "Average rate on household instant-access ISA deposits.",
+        "description": "Instant-access deposits, including unconditional bonuses.",
+        "unit": "percent per annum",
+    },
+    "IUMB6VL": {
+        "name": "Household Deposit Rate – Variable Cash ISA",
+        "category": "interest_rates",
+        "subcategory": "quoted_deposit",
+        "frequency": "monthly",
+        "description": "Variable-rate cash ISA, including unconditional bonuses.",
+        "unit": "percent per annum",
+    },
+    "IUMWTFA": {
+        "name": "Household Deposit Rate – 1Y Fixed Bond",
+        "category": "interest_rates",
+        "subcategory": "quoted_deposit",
+        "frequency": "monthly",
+        "description": "1-year fixed-rate bond, including unconditional bonuses.",
         "unit": "percent per annum",
     },
     "IUMZID2": {
-        "name": "Household Deposit Rate – Time Deposits",
+        "name": "Household Deposit Rate – 2Y Fixed Cash ISA",
         "category": "interest_rates",
         "subcategory": "quoted_deposit",
         "frequency": "monthly",
-        "description": "Average rate on household time/fixed-term deposits.",
+        "description": "2-year fixed-rate cash ISA, including unconditional bonuses.",
         "unit": "percent per annum",
     },
     "IUMHPTL": {
-        "name": "Personal Loan Rate",
+        "name": "Personal Loan Rate (£10,000)",
         "category": "interest_rates",
         "subcategory": "quoted_consumer_credit",
         "frequency": "monthly",
-        "description": "Quoted personal loan interest rate.",
+        "description": "Quoted rate on a £10,000 personal loan.",
         "unit": "percent per annum",
     },
     "IUMCCTL": {
@@ -513,28 +578,60 @@ SERIES_CATALOGUE: Dict[str, Dict[str, Any]] = {
     },
 
     # --- Effective Interest Rates (CFM / CFQ prefix) --------------------------
-    "CFMZ6KO": {
-        "name": "Effective Rate – Mortgage Stock",
+    "CFMHSDE": {
+        "name": "Effective Rate – Mortgages Outstanding",
         "category": "interest_rates",
         "subcategory": "effective",
         "frequency": "monthly",
-        "description": "Effective interest rate on the outstanding stock of household mortgages.",
+        "description": "Average rate on the outstanding stock of household mortgages.",
+        "unit": "percent per annum",
+    },
+    "CFMBJ95": {
+        "name": "Effective Rate – New Mortgages",
+        "category": "interest_rates",
+        "subcategory": "effective",
+        "frequency": "monthly",
+        "description": "Average rate on new mortgage advances to households.",
+        "unit": "percent per annum",
+    },
+    "CFMZ6KO": {
+        "name": "Effective Rate – Other Loans to Individuals",
+        "category": "interest_rates",
+        "subcategory": "effective",
+        "frequency": "monthly",
+        "description": "Average rate on outstanding personal loans of UK banks to individuals.",
+        "unit": "percent per annum",
+    },
+    "CFMHSCV": {
+        "name": "Effective Rate – Household Sight Deposits",
+        "category": "interest_rates",
+        "subcategory": "effective",
+        "frequency": "monthly",
+        "description": "Average rate on interest-bearing sight deposits of households.",
+        "unit": "percent per annum",
+    },
+    "CFMHSCW": {
+        "name": "Effective Rate – Household Time Deposits",
+        "category": "interest_rates",
+        "subcategory": "effective",
+        "frequency": "monthly",
+        "description": "Average rate on time deposits of households.",
         "unit": "percent per annum",
     },
     "CFMHSCP": {
-        "name": "Effective Rate – Household Deposits (Outstanding)",
+        "name": "Effective Rate – Public Sector Sight Deposits",
         "category": "interest_rates",
         "subcategory": "effective",
         "frequency": "monthly",
-        "description": "Effective rate on outstanding household deposits.",
+        "description": "Average rate on interest-bearing sight deposits of the public sector.",
         "unit": "percent per annum",
     },
     "CFMHSCQ": {
-        "name": "Effective Rate – Household Deposits (New Business)",
+        "name": "Effective Rate – Public Sector Time Deposits",
         "category": "interest_rates",
         "subcategory": "effective",
         "frequency": "monthly",
-        "description": "Effective rate on new household deposit business.",
+        "description": "Average rate on time deposits of the public sector.",
         "unit": "percent per annum",
     },
 
@@ -588,90 +685,107 @@ SERIES_CATALOGUE: Dict[str, Dict[str, Any]] = {
         "unit": "GBP millions",
     },
     "LPMBI2O": {
-        "name": "Consumer Credit – Other Lending (Outstanding, £mn)",
+        "name": "Consumer Credit – Total excl. Student Loans (SA, £mn)",
         "category": "monetary_aggregates",
         "subcategory": "consumer_credit",
         "frequency": "monthly",
-        "description": "Amounts outstanding of consumer credit other than credit cards (includes overdrafts and loans).",
+        "description": "Amounts outstanding of consumer credit to individuals, seasonally adjusted.",
+        "unit": "GBP millions",
+    },
+    "LPMVZRJ": {
+        "name": "Consumer Credit – Credit Cards (SA, £mn)",
+        "category": "monetary_aggregates",
+        "subcategory": "consumer_credit",
+        "frequency": "monthly",
+        "description": "Amounts outstanding on credit cards of individuals, seasonally adjusted.",
+        "unit": "GBP millions",
+    },
+    "LPMB4TS": {
+        "name": "Consumer Credit – Other than Credit Cards (SA, £mn)",
+        "category": "monetary_aggregates",
+        "subcategory": "consumer_credit",
+        "frequency": "monthly",
+        "description": "Amounts outstanding of other consumer credit (loans, overdrafts, car finance), seasonally adjusted.",
         "unit": "GBP millions",
     },
     "LPMB6VG": {
-        "name": "Consumer Credit – Total (Outstanding, £mn)",
+        "name": "Lending to Households and Non-Financial Companies (NSA, £mn)",
         "category": "monetary_aggregates",
-        "subcategory": "consumer_credit",
+        "subcategory": "lending",
         "frequency": "monthly",
-        "description": "Total amounts outstanding of consumer credit.",
+        "description": "Sterling loans outstanding of banks and building societies, not seasonally adjusted.",
         "unit": "GBP millions",
     },
 
-    # --- Quarterly BoE Balance Sheet / CFM prefix (effective rate sub-series) -
+    # --- Effective rates on public sector deposits ----------------------------
     "CFMBI22": {
-        "name": "Effective Rate Component – CFM BI22",
+        "name": "Effective Rate – General Government Sight Deposits",
         "category": "interest_rates",
         "subcategory": "effective",
         "frequency": "monthly",
-        "description": "BoE effective interest rate sub-series (outstanding deposits/loans).",
+        "description": "Average rate on interest-bearing sight deposits of general government.",
         "unit": "percent per annum",
     },
     "CFMBI23": {
-        "name": "Effective Rate Component – CFM BI23",
+        "name": "Effective Rate – General Government Time Deposits",
         "category": "interest_rates",
         "subcategory": "effective",
         "frequency": "monthly",
-        "description": "BoE effective interest rate sub-series (outstanding deposits/loans).",
+        "description": "Average rate on time deposits of general government.",
         "unit": "percent per annum",
     },
     "CFMBJ59": {
-        "name": "Effective Rate Component – CFM BJ59",
+        "name": "Effective Rate – Public Corporation Sight Deposits",
         "category": "interest_rates",
         "subcategory": "effective",
         "frequency": "monthly",
-        "description": "BoE effective interest rate sub-series (new business).",
+        "description": "Average rate on interest-bearing sight deposits of public corporations.",
         "unit": "percent per annum",
     },
     "CFMBJ62": {
-        "name": "Effective Rate Component – CFM BJ62",
+        "name": "Effective Rate – Public Corporation Time Deposits",
         "category": "interest_rates",
         "subcategory": "effective",
         "frequency": "monthly",
-        "description": "BoE effective interest rate sub-series (new business).",
+        "description": "Average rate on time deposits of public corporations.",
         "unit": "percent per annum",
     },
 
-    # --- VPQB – national accounts-compatible series ---------------------------
-    "VPQB432SI": {
-        "name": "Quarterly GDP-Related BoE Series",
-        "category": "national_accounts",
-        "subcategory": "gdp",
-        "frequency": "quarterly",
-        "description": "National accounts-compatible quarterly series published in the IADB.",
-        "unit": "index / GBP millions (series-dependent)",
-    },
 }
 
 # Convenience groupings for bulk queries
 SERIES_GROUPS: Dict[str, List[str]] = {
-    "monetary_policy": ["IUDBEDR", "IUDSOIA", "IUASOIA"],
+    "monetary_policy": ["IUDBEDR", "IUDSOIA", "IUDZOS2"],
     "gilt_yields": ["IUDSNPY", "IUDMNPY", "IUDLNPY", "IUDSIZC", "IUDMIZC"],
-    "ois_yields": ["IUDZOS2", "IUDZLT2", "IUDZLS6", "IUDZLS7"],
     "gbp_spot_rates": [
         "XUDLUSS", "XUDLERS", "XUDLJYS", "XUDLCDS", "XUDLSFS",
         "XUDLADS", "XUDLNKS", "XUDLSKS", "XUDLDKS", "XUDLSGS",
-        "XUDLHDS", "XUDLTWS", "XUDLBK83", "XUDLBK85", "XUDLBK87",
+        "XUDLHDS", "XUDLTWS", "XUDLBK97", "XUDLBK93", "XUDLZRS",
     ],
-    "exchange_rate_index": ["XUMAERS", "XUMABRD"],
+    "exchange_rate_index": ["XUDLBK67", "XUDLBK82"],
     "forward_rates": ["XUDLDF1", "XUDLDF3", "XUDLDF6", "XUDLDFY"],
     "quoted_mortgage_rates": [
         "IUMZICQ", "IUMBV34", "IUMZICR", "IUMB482", "IUM2WTL",
-        "IUMBV37", "IUMBV42", "IUM5WTL", "IUMBV45", "IUMB479", "IUMBV24",
+        "IUMBV37", "IUMBV42", "IUM5WTL", "IUMBV45", "IUMB479", "IUMTLMV",
     ],
-    "quoted_deposit_rates": ["IUMZID4", "IUMZID2"],
+    "quoted_deposit_rates": ["IUMB6VJ", "IUMB6VL", "IUMWTFA", "IUMZID2"],
     "quoted_consumer_credit_rates": ["IUMHPTL", "IUMCCTL", "IUMODTL"],
-    "effective_rates": ["CFMZ6KO", "CFMHSCP", "CFMHSCQ"],
+    "effective_rates": ["CFMHSDE", "CFMBJ95", "CFMZ6KO", "CFMHSCV", "CFMHSCW"],
     "monetary_aggregates": [
         "LPMAUYN", "LPMAVAA", "LPMAVAB", "LPMAVAF", "LPMAVAG",
-        "LPMBL22", "LPMBI2O", "LPMB6VG",
+        "LPMBL22", "LPMBI2O", "LPMVZRJ", "LPMB4TS",
     ],
+}
+
+# The IADB holds no OIS curve; the Bank publishes it only as spreadsheets.
+YIELD_CURVE_PAGE = "https://www.bankofengland.co.uk/statistics/yield-curves"
+NO_OIS_SERIES: Dict[str, Any] = {
+    "success": False,
+    "code": "not_supported",
+    "error": (
+        "The Bank of England publishes its OIS curves only as spreadsheet downloads, not as "
+        f"database series. Download them from {YIELD_CURVE_PAGE}, or use gilt_nominal or gilt_inflation."
+    ),
 }
 
 
@@ -772,6 +886,18 @@ def _fetch_csv(
         resp = _session.get(BOE_BASE_URL, params=params, timeout=30)
         resp.raise_for_status()
 
+        # A wrong series code is answered with a web page and HTTP 200, not with an error status.
+        if "csv" not in resp.headers.get("Content-Type", "").lower():
+            return {
+                "success": False,
+                "code": "bad_args",
+                "error": (
+                    "The Bank of England did not accept this request. Usually one of the series codes does "
+                    f"not exist: {', '.join(series_codes)}. Look the code up at "
+                    "https://www.bankofengland.co.uk/boeapps/database/"
+                ),
+            }
+
         raw_bytes = resp.content
         # Try UTF-8 first, fall back to latin-1
         try:
@@ -810,7 +936,8 @@ def _parse_csv_response(
         02 Jan 2025,4.75,4.70        <- data rows ...
 
     TN (tabular no titles) skips the preamble entirely and starts with the
-    DATE header directly.  CT/CN are columnar (code | date | value per row).
+    DATE header directly.  CT/CN are columnar: a DATE,SERIES,VALUE header, then
+    one observation per row.
     """
     reader = csv.reader(io.StringIO(text))
     rows = list(reader)
@@ -827,36 +954,32 @@ def _parse_csv_response(
     data_records: List[Dict[str, Any]] = []
     series_descriptions: Dict[str, str] = {}
 
+    # Locate the data header row – it begins with "DATE" (case-insensitive) in every layout.
+    data_header_idx: Optional[int] = None
+    for idx, row in enumerate(rows):
+        if row and row[0].strip().upper() == "DATE":
+            data_header_idx = idx
+            break
+    if data_header_idx is None:
+        return {
+            "success": False,
+            "error": "The Bank of England sent an answer without a data table. Try again later.",
+        }
+
+    # If has_titles, the rows before data_header_idx are the SERIES/DESCRIPTION preamble
+    if has_titles:
+        in_preamble = False
+        for row in rows[:data_header_idx]:
+            if not row or not row[0].strip():
+                continue
+            if row[0].strip().upper() == "SERIES":
+                in_preamble = True
+                continue
+            if in_preamble and len(row) >= 2:
+                series_descriptions[row[0].strip()] = ",".join(row[1:]).strip()
+
     if is_tabular:
-        # Locate the data header row – it begins with "DATE" (case-insensitive).
-        data_header_idx: Optional[int] = None
-        col_codes: List[str] = []
-
-        for idx, row in enumerate(rows):
-            if row and row[0].strip().upper() == "DATE":
-                data_header_idx = idx
-                col_codes = [c.strip() for c in row[1:] if c.strip()]
-                break
-
-        if data_header_idx is None:
-            # Fallback: assume first row is header, no preamble
-            if rows:
-                col_codes = [c.strip() for c in rows[0][1:] if c.strip()] or series_codes[:]
-                data_header_idx = 0
-            else:
-                return {"success": False, "error": "Could not locate data header row."}
-
-        # If has_titles, the rows before data_header_idx are the SERIES/DESCRIPTION preamble
-        if has_titles:
-            in_preamble = False
-            for row in rows[:data_header_idx]:
-                if not row or not row[0].strip():
-                    continue
-                if row[0].strip().upper() == "SERIES":
-                    in_preamble = True
-                    continue
-                if in_preamble and len(row) >= 2:
-                    series_descriptions[row[0].strip()] = row[1].strip()
+        col_codes = [c.strip() for c in rows[data_header_idx][1:] if c.strip()]
 
         # If col_codes is empty (e.g. one-series TT), fall back to supplied codes
         if not col_codes:
@@ -876,13 +999,12 @@ def _parse_csv_response(
             data_records.append(record)
 
     else:
-        # Columnar (CT / CN): code | date | value
-        header_offset = 1 if has_titles else 0
-        for row in rows[header_offset:]:
+        # Columnar (CT / CN): date | code | value
+        for row in rows[data_header_idx + 1:]:
             if len(row) < 3 or not row[0].strip():
                 continue
-            code = row[0].strip()
-            date_val = _iso_date(row[1].strip())
+            date_val = _iso_date(row[0].strip())
+            code = row[1].strip()
             val = _parse_value(row[2])
             data_records.append({"series_code": code, "date": date_val, "value": val})
 
@@ -970,10 +1092,15 @@ class BankOfEnglandWrapper:
 
         # Enrich with catalogue metadata
         if result.get("success"):
-            result["series_metadata"] = {
-                code: SERIES_CATALOGUE.get(code, {"name": code, "description": "Unknown series"})
-                for code in codes
-            }
+            # The Bank's own title goes along with ours, and names a series this catalogue lacks.
+            titles = result.get("series_descriptions", {})
+            result["series_metadata"] = {}
+            for code in codes:
+                title = titles.get(code, "")
+                meta = dict(SERIES_CATALOGUE.get(code) or {"name": title or code, "description": title or "Unknown series"})
+                if title:
+                    meta["official_title"] = title
+                result["series_metadata"][code] = meta
 
         return result
 
@@ -986,11 +1113,13 @@ class BankOfEnglandWrapper:
         """
         Fetch a pre-defined group of related series.
 
-        Available groups: monetary_policy, gilt_yields, ois_yields,
+        Available groups: monetary_policy, gilt_yields,
         gbp_spot_rates, exchange_rate_index, forward_rates,
         quoted_mortgage_rates, quoted_deposit_rates,
         quoted_consumer_credit_rates, effective_rates, monetary_aggregates.
         """
+        if group_name == "ois_yields":
+            return dict(NO_OIS_SERIES)
         if group_name not in SERIES_GROUPS:
             return {
                 "success": False,
@@ -1027,11 +1156,11 @@ class BankOfEnglandWrapper:
         Parameters
         ----------
         include_compounded_index : bool
-            If True, also fetches the SONIA Compounded Index (IUASOIA).
+            If True, also fetches the SONIA Compounded Index (IUDZOS2).
         """
         codes = ["IUDSOIA"]
         if include_compounded_index:
-            codes.append("IUASOIA")
+            codes.append("IUDZOS2")
         result = self.get_series(codes, start=start, end=end)
         result["description"] = "Sterling Overnight Index Average (SONIA)"
         return result
@@ -1064,10 +1193,13 @@ class BankOfEnglandWrapper:
             "SGD": "XUDLSGS",
             "HKD": "XUDLHDS",
             "TWD": "XUDLTWS",
-            "MYR": "XUDLBK25",
-            "INR": "XUDLBK83",
-            "KRW": "XUDLBK85",
-            "ZAR": "XUDLBK87",
+            "MYR": "XUDLBK83",
+            "INR": "XUDLBK97",
+            "KRW": "XUDLBK93",
+            "ZAR": "XUDLZRS",
+            "CZK": "XUDLBK25",
+            "PLN": "XUDLBK47",
+            "THB": "XUDLBK87",
         }
 
         if currencies:
@@ -1084,7 +1216,7 @@ class BankOfEnglandWrapper:
 
         result = self.get_series(codes, start=start, end=end)
         result["description"] = (
-            "GBP spot exchange rates – indicative mid-market rates observed by the "
+            "Spot exchange rates, foreign currency per 1 GBP – indicative mid-market rates observed by the "
             "Bank of England FX Desk at approximately 4pm London time. "
             "Not official rates; published for reference."
         )
@@ -1103,11 +1235,11 @@ class BankOfEnglandWrapper:
         Parameters
         ----------
         broad : bool
-            If True, also fetches the broad ERI (XUMABRD) in addition to narrow (XUMAERS).
+            If True, also fetches the broad ERI (XUDLBK82) in addition to the standard one (XUDLBK67).
         """
-        codes = ["XUMAERS"]
+        codes = ["XUDLBK67"]
         if broad:
-            codes.append("XUMABRD")
+            codes.append("XUDLBK82")
         result = self.get_series(codes, start=start, end=end)
         result["description"] = (
             "Sterling trade-weighted Exchange Rate Index (ERI). "
@@ -1152,13 +1284,13 @@ class BankOfEnglandWrapper:
         end: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Fetch effective interest rates (weighted average rates on outstanding balances
-        and new business for deposits and loans).
+        Fetch effective interest rates of households (weighted average rates on mortgages
+        outstanding and new, other loans, and sight and time deposits).
         """
         result = self.get_series_group("effective_rates", start=start, end=end)
         result["description"] = (
-            "Effective interest rates: average rates actually paid or received by "
-            "households and companies on outstanding stock and new business."
+            "Effective interest rates: average rates households actually pay on mortgages and "
+            "other loans and receive on deposits."
         )
         return result
 
@@ -1191,35 +1323,27 @@ class BankOfEnglandWrapper:
         Parameters
         ----------
         curve_type : str
-            One of: 'gilt_nominal', 'gilt_inflation', 'ois'.
-            Note: The full term-structure yield curve data (per-maturity) is published
-            as ZIP downloads on the statistics/yield-curves page, not via IADB series
-            codes. The IADB series returned here are key-maturity spot/par yields.
+            One of: 'gilt_nominal' (par yields), 'gilt_inflation' (implied inflation).
+            'ois' is answered with where to find it: the full term structures and every
+            OIS curve are published as ZIP downloads on the statistics/yield-curves page,
+            not as IADB series.
         """
-        group_map = {
-            "gilt_nominal": "gilt_yields",
-            "gilt_inflation": "gilt_yields",  # IUDSIZC, IUDMIZC
-            "ois": "ois_yields",
+        curves = {
+            "gilt_nominal": (["IUDSNPY", "IUDMNPY", "IUDLNPY"], "Par yields of UK government bonds."),
+            "gilt_inflation": (["IUDSIZC", "IUDMIZC"], "Inflation implied by UK government bonds, zero coupon."),
         }
-        if curve_type not in group_map:
+        if curve_type == "ois":
+            return dict(NO_OIS_SERIES)
+        if curve_type not in curves:
             return {
                 "success": False,
                 "error": f"Unknown curve_type '{curve_type}'. "
-                         f"Choose from: {list(group_map.keys())}",
+                         f"Choose from: {list(curves)}",
             }
 
-        if curve_type == "gilt_inflation":
-            codes = ["IUDSIZC", "IUDMIZC"]
-            result = self.get_series(codes, start=start, end=end)
-        else:
-            result = self.get_series_group(group_map[curve_type], start=start, end=end)
-
-        result["description"] = (
-            f"UK yield curve data – {curve_type}. "
-            "Continuously compounded, quoted on annual basis. "
-            "Full term-structure ZIP downloads available at "
-            "https://www.bankofengland.co.uk/statistics/yield-curves"
-        )
+        codes, what = curves[curve_type]
+        result = self.get_series(codes, start=start, end=end)
+        result["description"] = f"{what} Full term structures: {YIELD_CURVE_PAGE}"
         result["yield_curve_zip_downloads"] = {
             "nominal_government": "https://www.bankofengland.co.uk/statistics/yield-curves",
             "real_government": "https://www.bankofengland.co.uk/statistics/yield-curves",
@@ -1235,7 +1359,7 @@ class BankOfEnglandWrapper:
         """
         # Use a short recent window to keep the response fast
         end = "now"
-        start = "01/Jan/2024"
+        start = (date.today() - timedelta(days=92)).strftime("%d/%b/%Y")
 
         snapshot_codes = [
             "IUDBEDR",   # Bank Rate
@@ -1243,9 +1367,9 @@ class BankOfEnglandWrapper:
             "XUDLUSS",   # GBP/USD
             "XUDLERS",   # GBP/EUR
             "XUDLJYS",   # GBP/JPY
-            "XUMAERS",   # Sterling ERI
+            "XUDLBK67",  # Sterling ERI
+            "IUDSNPY",   # 5Y Gilt yield
             "IUDMNPY",   # 10Y Gilt yield
-            "IUDZLS6",   # OIS 10Y
         ]
 
         result = self.get_series(snapshot_codes, start=start, end=end)
@@ -1375,7 +1499,7 @@ def main(args: Optional[List[str]] = None) -> None:
                 "quoted_rates       [--start ...] [--end ...]",
                 "effective_rates    [--start ...] [--end ...]",
                 "monetary_aggregates [--start ...] [--end ...]",
-                "yield_curves       [--type gilt_nominal|gilt_inflation|ois] [--start ...] [--end ...]",
+                "yield_curves       [--type gilt_nominal|gilt_inflation] [--start ...] [--end ...]",
                 "group              --name <group_name> [--start ...] [--end ...]",
                 "series             --codes CODE1,CODE2,... [--start ...] [--end ...]",
             ],

@@ -8,6 +8,7 @@
 #include "core/logging/Logger.h"
 #include "core/profile/ProfilePaths.h"
 #include "core/screen/MonitorTopology.h"
+#include "core/session/SessionManager.h"
 #include "core/symbol/SymbolContext.h"
 #include "core/window/WindowRegistry.h"
 #include "storage/workspace/WorkspaceSnapshotRing.h"
@@ -15,14 +16,16 @@
 #include <QApplication>
 #include <QDateTime>
 #include <QDir>
+#include <QHash>
 #include <QJsonDocument>
 #include <QJsonParseError>
 #include <QPixmap>
 #include <QScreen>
-#include <QSet>
 #include <QWindow>
 
 #include <DockManager.h>
+#include <algorithm>
+#include <utility>
 
 namespace fincept::layout {
 
@@ -30,9 +33,26 @@ namespace {
 constexpr const char* kShellTag = "WorkspaceShell";
 
 // Process-wide state — there is exactly one shell, so a file-scope cache
-// is fine. Updated only on the UI thread inside apply().
+// is fine. Updated only on the UI thread.
 QString g_current_name;
 LayoutId g_current_id;
+bool g_ws_arranged = false;       // see is_arranged()
+bool g_ws_starting_fresh = false; // see start_fresh()
+
+/// How many of the last automatic snapshots a start tries before it gives up on them.
+constexpr int kWsSnapshotsTried = 5;
+
+/// The one entry of the list of layouts keep_arrangement() writes.
+LayoutId ws_kept_arrangement_id() {
+    return LayoutId::from_name(QStringLiteral("layout.kept_arrangement"));
+}
+
+void ws_refresh_window_titles() {
+    for (auto* frame : fincept::WindowRegistry::instance().frames()) {
+        if (frame)
+            frame->update_window_title();
+    }
+}
 
 // L7: ensure restored geometry lands somewhere visible. If the saved rect
 // has no overlap with any connected screen (e.g. external monitor was
@@ -71,9 +91,38 @@ LayoutId WorkspaceShell::current_id() {
     return g_current_id;
 }
 
+void WorkspaceShell::set_current(const LayoutId& id, const QString& name) {
+    if (id.is_null()) {
+        clear_current();
+        return;
+    }
+    g_current_name = name;
+    g_current_id = id;
+    // Kept in the catalogue, so a start without a snapshot can find it.
+    const auto pinned = LayoutCatalog::instance().set_last_loaded_id(id);
+    if (pinned.is_err())
+        LOG_WARN(kShellTag, QString("Failed to pin last_loaded_id: %1").arg(QString::fromStdString(pinned.error())));
+    ws_refresh_window_titles();
+}
+
 void WorkspaceShell::clear_current() {
     g_current_name.clear();
     g_current_id = LayoutId{};
+    ws_refresh_window_titles();
+}
+
+bool WorkspaceShell::is_arranged() {
+    return g_ws_arranged;
+}
+
+Result<void> WorkspaceShell::start_fresh() {
+    auto kept = keep_arrangement({});
+    g_ws_starting_fresh = kept.is_ok();
+    return kept;
+}
+
+bool WorkspaceShell::starting_fresh() {
+    return g_ws_starting_fresh;
 }
 
 Workspace WorkspaceShell::capture(const QString& name, const QString& kind, const Workspace* previous) {
@@ -95,6 +144,11 @@ Workspace WorkspaceShell::capture(const QString& name, const QString& kind, cons
     w.kind = kind;
     w.updated_at_unix = QDateTime::currentSecsSinceEpoch();
     w.schema_version = kWorkspaceVersion;
+    if (kind == QLatin1String("auto")) {
+        w.based_on = g_current_id;
+        if (!g_ws_arranged)
+            return w; // the windows do not show the session yet (see the header)
+    }
 
     // Capture each frame's layout.
     const auto frames = fincept::WindowRegistry::instance().frames();
@@ -167,7 +221,10 @@ Workspace WorkspaceShell::capture(const QString& name, const QString& kind, cons
     return w;
 }
 
-int WorkspaceShell::apply(const Workspace& workspace) {
+namespace {
+
+/// Put the windows of `workspace` on screen. Returns how many were; 0: nothing changed.
+int ws_apply_frames(const Workspace& workspace, Contents contents) {
     if (workspace.frames.isEmpty()) {
         LOG_DEBUG(kShellTag, QString("apply: workspace '%1' has no frames — nothing to do").arg(workspace.name));
         return 0;
@@ -186,43 +243,42 @@ int WorkspaceShell::apply(const Workspace& workspace) {
                              .arg(variant ? variant->topology.value : QStringLiteral("(none)")));
 
     int applied = 0;
-    auto frames_now = fincept::WindowRegistry::instance().frames();
-    QSet<fincept::WindowFrame*> bound; // frames already paired with a FrameLayout this call
+    QList<fincept::WindowFrame*> free_windows; // open now, and none of the saved ones' own
+    QHash<WindowId, fincept::WindowFrame*> own_windows;
+    for (auto* f : fincept::WindowRegistry::instance().frames()) {
+        if (!f)
+            continue;
+        const bool is_saved = std::any_of(workspace.frames.cbegin(), workspace.frames.cend(),
+                                          [f](const FrameLayout& fl) { return fl.window_id == f->frame_uuid(); });
+        if (is_saved)
+            own_windows.insert(f->frame_uuid(), f);
+        else
+            free_windows.append(f);
+    }
+    // More windows than needed: the one the user works in shows what they opened.
+    if (workspace.frames.size() - own_windows.size() < free_windows.size()) {
+        const auto in_use = free_windows.indexOf(fincept::WindowRegistry::instance().frame_in_use());
+        if (in_use > 0)
+            free_windows.move(in_use, 0);
+    }
 
     for (const auto& fl : workspace.frames) {
-        // Find an existing frame matching this window_id (and not already
-        // claimed by an earlier FrameLayout in this same apply() call).
-        fincept::WindowFrame* target = nullptr;
-        bool spawned = false;
-        for (auto* f : frames_now) {
-            if (f && !bound.contains(f) && f->frame_uuid() == fl.window_id) {
-                target = f;
-                break;
-            }
-        }
-        if (!target) {
-            // Before spawning, reuse any existing unbound frame. Common
-            // after PIN unlock: main.cpp created the window with a fresh
-            // UUID that doesn't match the saved workspace's frame UUID.
-            // Without this, apply() spawns a duplicate window.
-            for (auto* f : frames_now) {
-                if (f && !bound.contains(f)) {
-                    target = f;
-                    break;
-                }
-            }
-        }
-        if (!target) {
+        // Its own window when that is open. Else reuse one no saved window
+        // belongs to. Common after PIN unlock: main.cpp created the window with
+        // a fresh UUID that doesn't match the saved workspace's frame UUID.
+        // Without this, apply() spawns a duplicate window.
+        fincept::WindowFrame* target = own_windows.take(fl.window_id);
+        if (!target && !free_windows.isEmpty())
+            target = free_windows.takeFirst();
+        const bool spawned = !target;
+        if (spawned) {
             // No existing frame to reuse — genuinely need a new window.
             target = new fincept::WindowFrame(fincept::WindowFrame::next_window_id(),
                                               /*parent=*/nullptr,
                                               /*adopted_uuid=*/fl.window_id);
             target->setAttribute(Qt::WA_DeleteOnClose);
             target->show();
-            frames_now.append(target);
-            spawned = true;
         }
-        bound.insert(target);
 
         // Apply geometry from the matched variant — but ONLY when we just
         // spawned the frame. For an already-live frame the user is looking
@@ -256,14 +312,22 @@ int WorkspaceShell::apply(const Workspace& workspace) {
                 target->setGeometry(ensure_on_screen(geo_it.value()));
         }
 
-        if (target->apply_layout(fl))
+        if (target->apply_layout(fl, contents, workspace.updated_at_unix)) {
             ++applied;
+        } else if (spawned) {
+            // An empty window nobody asked for.
+            target->hide();
+            target->deleteLater();
+        }
     }
 
     LOG_INFO(kShellTag, logf("Workspace applied", {{"name", workspace.name},
                                                    {"kind", workspace.kind},
                                                    {"frames_restored", applied},
                                                    {"frames_total", workspace.frames.size()}}));
+    if (applied == 0)
+        return 0;
+    g_ws_arranged = true;
 
     // Restore SymbolContext if the workspace carried one. Empty / missing
     // is fine (older workspaces saved before Phase 5 shipped).
@@ -278,71 +342,222 @@ int WorkspaceShell::apply(const Workspace& workspace) {
                                      {{"name", workspace.name}, {"error", err.errorString()}}));
     }
 
-    // Update process-wide state so the title bar + toolbar see the current
-    // layout. Pin non-auto layouts in LayoutCatalog so cold-boot can find
-    // them next session. Auto snapshots are throwaway — never pinned.
-    if (applied > 0) {
-        g_current_name = workspace.name;
-        g_current_id = workspace.id;
-        if (workspace.kind != QStringLiteral("auto") && !workspace.id.is_null()) {
-            auto pin_r = LayoutCatalog::instance().set_last_loaded_id(workspace.id);
-            if (pin_r.is_err())
-                LOG_WARN(kShellTag,
-                         QString("Failed to pin last_loaded_id: %1").arg(QString::fromStdString(pin_r.error())));
+    // The layout that is open from now on: this one, or for an automatic copy the
+    // one that was open when it was taken — an older build did not record that;
+    // it had always loaded the layout it had pinned. One that is not in the list
+    // (a template an agent applied, a layout deleted since) cannot be saved into.
+    LayoutId open_id = workspace.id;
+    if (workspace.kind == QLatin1String("auto")) {
+        if (workspace.based_on) {
+            open_id = *workspace.based_on;
+        } else {
+            const auto last = LayoutCatalog::instance().last_loaded_id();
+            open_id = last.is_ok() ? last.value() : LayoutId{};
         }
     }
+    const auto entry = LayoutCatalog::instance().find(open_id);
+    if (entry && entry->kind != QLatin1String("auto"))
+        WorkspaceShell::set_current(entry->id, entry->name);
+    else
+        WorkspaceShell::clear_current();
     return applied;
 }
 
-int WorkspaceShell::load_last_or_default() {
-    // Step 1: explicit last-loaded layout (set by apply() on every non-auto
-    // workspace). If the UUID is dead (file deleted out from under us),
+bool ws_has_panels(const Workspace& w) {
+    return std::any_of(w.frames.cbegin(), w.frames.cend(), [](const FrameLayout& f) { return !f.panels.isEmpty(); });
+}
+
+/// Hand the last automatic snapshots to `use`, newest first, until it returns true.
+/// False when it never did.
+template <typename Use>
+bool ws_use_newest_snapshot(Use&& use) {
+    // The shell owns the ring; it is gone during early init and shutdown.
+    auto* ring = TerminalShell::instance().snapshot_ring();
+    if (!ring)
+        return false;
+    const auto snaps = ring->latest_auto(kWsSnapshotsTried);
+    if (snaps.is_err()) {
+        LOG_WARN(kShellTag,
+                 logf("Automatic snapshots could not be listed", {{"error", QString::fromStdString(snaps.error())}}));
+        return false;
+    }
+    for (const auto& snap : snaps.value()) {
+        const auto payload = ring->load_payload(snap.snapshot_id);
+        if (payload.is_err()) {
+            LOG_WARN(kShellTag, logf("Workspace auto snapshot could not be read",
+                                     {{"error", QString::fromStdString(payload.error())}}));
+            continue;
+        }
+        QJsonParseError err{};
+        const auto doc = QJsonDocument::fromJson(payload.value(), &err);
+        if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+            LOG_WARN(kShellTag, logf("Workspace auto snapshot could not be parsed", {{"error", err.errorString()}}));
+            continue;
+        }
+        Workspace w = Workspace::from_json(doc.object());
+        w.kind = QStringLiteral("auto"); // whatever it says: it is no layout of the list
+        if (use(w))
+            return true;
+    }
+    return false;
+}
+
+int ws_restore_last_session() {
+    // Step 1: the last session, from the newest automatic snapshot that can be used.
+    int restored = 0;
+    const bool resumed = ws_use_newest_snapshot([&restored](const Workspace& w) {
+        restored = ws_apply_frames(w, Contents::Latest);
+        return restored > 0;
+    });
+    if (resumed) {
+        LOG_INFO(kShellTag, logf("Workspace restored", {{"source", "auto_snapshot"}, {"frames", restored}}));
+        return restored;
+    }
+
+    // Step 2: no usable snapshot: the layout opened last. If its file is gone,
     // log + fall through.
-    auto last = LayoutCatalog::instance().last_loaded_id();
+    const auto last = LayoutCatalog::instance().last_loaded_id();
     if (last.is_ok() && !last.value().is_null()) {
-        auto wr = LayoutCatalog::instance().load_workspace(last.value());
+        const auto wr = LayoutCatalog::instance().load_workspace(last.value());
         if (wr.is_ok()) {
-            const int n = apply(wr.value());
+            const int n = ws_apply_frames(wr.value(), Contents::AsSaved);
             LOG_INFO(kShellTag,
                      logf("Workspace restored", {{"source", "last"}, {"name", wr.value().name}, {"frames", n}}));
             return n;
         }
         // The error text carries the file path: scrubbed (home folder -> ~).
-        LOG_WARN(kShellTag, logf("Last loaded workspace could not be read, trying the auto snapshot",
+        LOG_WARN(kShellTag, logf("Last loaded workspace could not be read",
                                  {{"layout", last.value().to_string()},
                                   {"error", log_scrub(QString::fromStdString(wr.error()))}}));
     }
 
-    // Step 2: most recent kind='auto' snapshot from the ring buffer. The
-    // shell owns the ring; if it's gone (early-init / shutdown teardown)
-    // we can't fall through any further.
-    auto* ring = TerminalShell::instance().snapshot_ring();
-    if (!ring) {
-        LOG_DEBUG(kShellTag, "load_last_or_default: snapshot ring unavailable; first run path");
-        return 0;
-    }
-    auto snaps = ring->latest_auto(/*limit=*/1);
-    if (snaps.is_ok() && !snaps.value().isEmpty()) {
-        auto payload = ring->load_payload(snaps.value().first().snapshot_id);
-        if (payload.is_ok() && !payload.value().isEmpty()) {
-            QJsonParseError err{};
-            const auto doc = QJsonDocument::fromJson(payload.value(), &err);
-            if (err.error == QJsonParseError::NoError && doc.isObject()) {
-                Workspace w = Workspace::from_json(doc.object());
-                // Force kind='auto' so apply() doesn't pin a snapshot as
-                // last_loaded_id (the next user save should be the pin).
-                w.kind = QStringLiteral("auto");
-                const int n = apply(w);
-                LOG_INFO(kShellTag,
-                         logf("Workspace restored", {{"source", "auto_snapshot"}, {"name", w.name}, {"frames", n}}));
-                return n;
-            }
-            LOG_WARN(kShellTag, logf("Workspace auto snapshot could not be parsed", {{"error", err.errorString()}}));
-        }
-    }
-
     LOG_DEBUG(kShellTag, "load_last_or_default: nothing to restore (first run / fresh profile)");
     return 0;
+}
+
+} // namespace
+
+int WorkspaceShell::load_last_or_default() {
+    if (!std::exchange(g_ws_starting_fresh, false))
+        return continue_last_session();
+    LOG_INFO(kShellTag, "Session started without the last one's windows");
+    g_ws_arranged = true;
+    return 0;
+}
+
+int WorkspaceShell::continue_last_session() {
+    g_ws_starting_fresh = false;
+    const int restored = ws_restore_last_session();
+    g_ws_arranged = true;
+    return restored;
+}
+
+int WorkspaceShell::apply(const Workspace& workspace, Contents contents) {
+    if (workspace.frames.isEmpty()) {
+        LOG_DEBUG(kShellTag, QString("apply: workspace '%1' has no frames — nothing to do").arg(workspace.name));
+        return 0;
+    }
+    // Something is opened over the windows in use: what they show can be had back.
+    // The kept entry itself can be opened too, to go back; it then changes places.
+    if (contents == Contents::AsSaved) {
+        const auto kept = keep_arrangement(workspace.id == ws_kept_arrangement_id()
+                                               ? tr("Windows before going back")
+                                               : tr("Windows before opening \"%1\"").arg(workspace.name));
+        // The layout asked for opens all the same: the automatic snapshot still has them.
+        if (kept.is_err())
+            LOG_WARN(kShellTag, logf("Present windows could not be kept",
+                                     {{"error", log_scrub(QString::fromStdString(kept.error()))}}));
+    }
+    const int applied = ws_apply_frames(workspace, contents);
+    // The snapshot follows at once: after a crash the session goes on from what was
+    // opened, not from what it replaced.
+    if (applied > 0 && contents == Contents::AsSaved)
+        SessionManager::instance().flush_snapshot_now();
+    return applied;
+}
+
+Result<void> WorkspaceShell::open(const LayoutId& id) {
+    const auto fail = [](const QString& reason) { return Result<void>::err(reason.toStdString()); };
+    const auto stored = LayoutCatalog::instance().load_workspace(id);
+    if (stored.is_err())
+        return fail(tr("The layout could not be read. %1").arg(QString::fromStdString(stored.error())));
+    const Workspace& w = stored.value();
+    if (w.frames.isEmpty())
+        return fail(tr("Nothing has been saved in the layout \"%1\" yet. Set up the windows as you want them, then "
+                       "use File > Save Layout As… with this name.")
+                        .arg(w.name));
+    const int applied = apply(w);
+    if (applied == 0)
+        return fail(tr("The layout \"%1\" could not be opened. What is on screen has not changed.").arg(w.name));
+    if (applied < w.frames.size())
+        return fail(tr("%1 of the %2 windows of the layout \"%3\" could be opened.")
+                        .arg(applied)
+                        .arg(w.frames.size())
+                        .arg(w.name));
+    return Result<void>::ok();
+}
+
+Result<void> WorkspaceShell::keep_arrangement(const QString& label) {
+    Workspace w = capture(label, QStringLiteral("auto"));
+    if (w.frames.isEmpty()) {
+        ws_use_newest_snapshot([&w](const Workspace& last) {
+            if (ws_has_panels(last))
+                w = last;
+            return ws_has_panels(last);
+        });
+        w.name = tr("Last session");
+    }
+    if (!ws_has_panels(w))
+        return Result<void>::ok();
+    w.id = ws_kept_arrangement_id();
+    const auto saved = LayoutCatalog::instance().save_workspace(w);
+    return saved.is_ok() ? Result<void>::ok() : Result<void>::err(saved.error());
+}
+
+Result<LayoutId> WorkspaceShell::save_current() {
+    if (g_current_id.is_null())
+        return Result<LayoutId>::err(tr("No layout is open.").toStdString());
+    auto& catalog = LayoutCatalog::instance();
+    // By its id, not its name: that is the layout the user sees as open. When its file is
+    // gone or damaged it is written again under the same id and name.
+    Workspace previous;
+    if (const auto stored = catalog.load_workspace(g_current_id); stored.is_ok()) {
+        previous = stored.value();
+    } else {
+        LOG_WARN(kShellTag, logf("Open layout could not be read, it is written anew",
+                                 {{"layout", g_current_id.to_string()},
+                                  {"error", log_scrub(QString::fromStdString(stored.error()))}}));
+        previous.id = g_current_id;
+        previous.created_at_unix = QDateTime::currentSecsSinceEpoch();
+    }
+    const Workspace w = capture(g_current_name, QStringLiteral("user"), &previous);
+    const auto saved = catalog.save_workspace(w);
+    if (saved.is_ok())
+        set_current(saved.value(), w.name);
+    return saved;
+}
+
+Result<LayoutId> WorkspaceShell::save_as(const QString& name) {
+    const QString wanted = name.trimmed();
+    if (wanted.isEmpty())
+        return Result<LayoutId>::err(tr("Give the layout a name.").toStdString());
+    auto& catalog = LayoutCatalog::instance();
+    // The layout of that name is replaced, not joined by a second one nobody can tell apart.
+    Workspace previous;
+    const LayoutId same = catalog.find_by_name(wanted);
+    if (!same.is_null()) {
+        if (const auto stored = catalog.load_workspace(same); stored.is_ok()) {
+            previous = stored.value();
+        } else {
+            previous.id = same;
+            previous.created_at_unix = QDateTime::currentSecsSinceEpoch();
+        }
+    }
+    const Workspace w = capture(wanted, QStringLiteral("user"), same.is_null() ? nullptr : &previous);
+    const auto saved = catalog.save_workspace(w);
+    if (saved.is_ok())
+        set_current(saved.value(), w.name);
+    return saved;
 }
 
 } // namespace fincept::layout

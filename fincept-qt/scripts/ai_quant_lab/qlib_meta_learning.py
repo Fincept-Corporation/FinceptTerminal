@@ -128,6 +128,22 @@ def _score(task_type: str, metrics: Dict) -> Optional[float]:
     return metrics.get('accuracy') if task_type == 'classification' else metrics.get('r2_score')
 
 
+def _compare(task_type: str, y_true: np.ndarray, pred, reference, horizon: int, tried: int = 1) -> Dict:
+    """Is `pred` better than the `reference` prediction by more than chance? The loss of a row is
+    1 for a wrong class, the squared error for a return: what accuracy and R2 rank by."""
+    from qlib_evaluation import beats_by_more_than_chance
+
+    def losses(p):
+        p = np.broadcast_to(np.asarray(p, dtype=float), y_true.shape)
+        return (p != y_true).astype(float) if task_type == 'classification' else (p - y_true) ** 2
+
+    return beats_by_more_than_chance(losses(reference) - losses(pred), horizon, tried)
+
+
+def _baseline_prediction(baseline: Dict) -> float:
+    return float(baseline['majority_class'] if 'majority_class' in baseline else baseline['mean_return'])
+
+
 def _predict(model, task_type: str, X: np.ndarray):
     pred = np.asarray(model.predict(X)).reshape(-1)
     proba = None
@@ -370,7 +386,7 @@ class MetaLearningManager:
         X_train, y_train, X_test, y_test = ds['X_train'], ds['y_train'], ds['X_test'], ds['y_test']
         baseline = _baseline(task_type, y_train, y_test)
 
-        results, ranking = {}, []
+        results, ranking, predictions = {}, [], {}
         for model_id in dict.fromkeys(model_ids):
             model = self._create_model(model_id, task_type)
             if model is None:
@@ -384,6 +400,7 @@ class MetaLearningManager:
                 results[model_id] = {'trained': False, 'error': str(e)}
                 continue
             key = self._store(model_id, model, task_type, metrics, ds)
+            predictions[key] = pred
             results[model_id] = {'trained': True, 'model_key': key, 'metrics': metrics}
             ranking.append({'model_id': model_id, 'model_key': key, 'score': _score(task_type, metrics),
                             'metrics': metrics})
@@ -396,7 +413,8 @@ class MetaLearningManager:
                      reverse=True)
         self.best_model_id = ranking[0]['model_key']
         self._save_state()
-        base_score = baseline['accuracy'] if task_type == 'classification' else baseline['r2_score']
+        test = _compare(task_type, y_test, predictions[ranking[0]['model_key']], _baseline_prediction(baseline),
+                        ds['info']['horizon'], tried=len(ranking))
         return {
             'success': True,
             'task_type': task_type,
@@ -405,8 +423,8 @@ class MetaLearningManager:
             'ranking': ranking,
             'best_model': ranking[0]['model_id'],
             'best_model_key': ranking[0]['model_key'],
-            'beats_baseline': bool(ranking[0]['score'] is not None and base_score is not None
-                                   and ranking[0]['score'] > base_score),
+            'beats_baseline': test['better'],
+            'baseline_test': test,
             'trained_count': len(ranking),
             'baseline': baseline,
             'data': _public_data(ds['info']),
@@ -489,9 +507,13 @@ class MetaLearningManager:
         self._save_state()
         member_rows = [{'model_key': k, 'model_id': mid,
                         'metrics': self.evaluation_results.get(k, {}).get('metrics')} for k, mid in members]
-        best_member = max((_score(task_type, r['metrics'] or {}) for r in member_rows
-                           if _score(task_type, r['metrics'] or {}) is not None), default=None)
+        scored = [(_score(task_type, r['metrics'] or {}), r['model_key']) for r in member_rows
+                  if _score(task_type, r['metrics'] or {}) is not None]
+        best_member, best_key = max(scored, default=(None, None))
         score = _score(task_type, metrics)
+        # The best member was picked on this same window, which is to its advantage, not the ensemble's.
+        test = (_compare(task_type, y_test, pred, _predict(self.trained_models[best_key], task_type, X_test)[0],
+                         ds['info']['horizon']) if best_key is not None else None)
         return {
             'success': True,
             'ensemble_id': key,
@@ -504,7 +526,8 @@ class MetaLearningManager:
             'score': score,
             'score_metric': 'accuracy' if task_type == 'classification' else 'r2_score',
             'best_member_score': best_member,
-            'beats_best_member': bool(score is not None and best_member is not None and score > best_member),
+            'beats_best_member': bool(test and test['better']),
+            'member_test': test,
             'baseline': baseline,
             'data': _public_data(ds['info']),
             'message': f'{method} ensemble of {len(members)} models fitted on {ds["info"]["ticker"]} and scored '
@@ -570,6 +593,9 @@ class MetaLearningManager:
                           {'tuned': True, 'best_params': search.best_params_})
         self.best_model_id = self.best_model_id or key
         self._save_state()
+        baseline = _baseline(task_type, y_train, y_test)
+        # The parameters were chosen inside the training window: one model, one try on the hold-out.
+        test = _compare(task_type, y_test, pred, _baseline_prediction(baseline), ds['info']['horizon'])
         return {
             'success': True,
             'model_id': model_id,
@@ -584,7 +610,9 @@ class MetaLearningManager:
             'cv_method': f'TimeSeriesSplit({cv}, gap={ds["info"]["horizon"]})',
             'n_candidates': n_candidates if search_method == 'grid' else min(10, n_candidates),
             'holdout_metrics': holdout,
-            'baseline': _baseline(task_type, y_train, y_test),
+            'baseline': baseline,
+            'beats_baseline': test['better'],
+            'baseline_test': test,
             'data': _public_data(ds['info']),
         }
 
@@ -645,4 +673,6 @@ def main():
 
 
 if __name__ == '__main__':
+    if sys.argv[2:3] == ["--stdin"]:  # the terminal's way: a Windows command line ends at 32,767 characters
+        sys.argv[2] = sys.stdin.read()
     main()

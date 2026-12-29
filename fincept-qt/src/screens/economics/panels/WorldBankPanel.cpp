@@ -2,6 +2,7 @@
 #include "screens/economics/panels/WorldBankPanel.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
 #include "services/economics/EconomicsService.h"
 
 #include <QDate>
@@ -96,10 +97,8 @@ WorldBankPanel::WorldBankPanel(QWidget* parent) : EconPanelBase(kWorldBankSource
 
     indicator_list_ = new QListWidget;
     indicator_list_->setStyleSheet(list_style());
-    for (const auto& pair : kWbIndicators) {
-        auto* item = new QListWidgetItem(pair.first, indicator_list_);
-        item->setData(Qt::UserRole, pair.second);
-    }
+    for (const auto& pair : kWbIndicators)
+        add_choice(indicator_list_, pair.first, pair.second);
     indicator_list_->setCurrentRow(0);
     selected_indicator_ = kWbIndicators[0].second;
     lvl->addWidget(indicator_list_, 3);
@@ -149,7 +148,7 @@ void WorldBankPanel::build_controls(QHBoxLayout* thl) {
 
 void WorldBankPanel::on_fetch() {
     if (country_list_->count() == 0) {
-        // The country list is still loading: query the remembered country (else the United States)
+        // The country list is still loading: query the remembered country (else the user's own)
         // instead of waiting for it.
         const QString remembered = pending_input(country_list_).toMap().value(QStringLiteral("d")).toString();
         if (!remembered.isEmpty())
@@ -158,7 +157,11 @@ void WorldBankPanel::on_fetch() {
             load_countries();
     }
     if (selected_country_.isEmpty())
-        selected_country_ = QStringLiteral("US");
+        selected_country_ = core::market::data_country();
+    if (selected_country_ == QLatin1String("TW")) { // the only market of ours it leaves out
+        show_empty(tr("The World Bank publishes no data for Taiwan. Pick another country on the left."));
+        return;
+    }
     auto* ind_item = indicator_list_->currentItem();
     if (!ind_item) {
         show_empty(tr("Select an indicator from the left panel"));
@@ -203,12 +206,11 @@ void WorldBankPanel::on_result(const QString& request_id, const services::Econom
                 continue;
             if (obj["region"].toString().contains("Aggregates"))
                 continue;
-            auto* item = new QListWidgetItem(n, country_list_);
-            item->setData(Qt::UserRole, id);
+            add_choice(country_list_, n, id);
         }
-        // Select the country the query used (the remembered one, else the United States) — the
+        // Select the country the query used (the remembered one, else the user's own) — the
         // remembered selection is re-applied by reapply_pending_inputs().
-        const QString want = selected_country_.isEmpty() ? QStringLiteral("US") : selected_country_;
+        const QString want = selected_country_.isEmpty() ? core::market::data_country() : selected_country_;
         for (int i = 0; i < country_list_->count(); ++i) {
             if (country_list_->item(i)->data(Qt::UserRole).toString() == want) {
                 country_list_->setCurrentRow(i);
@@ -245,7 +247,7 @@ void WorldBankPanel::on_result(const QString& request_id, const services::Econom
         QString country_name = country;
         for (int i = 0; i < country_list_->count(); ++i) {
             if (country_list_->item(i)->data(Qt::UserRole).toString() == country) {
-                country_name = country_list_->item(i)->text();
+                country_name = english_text(country_list_->item(i));
                 break;
             }
         }

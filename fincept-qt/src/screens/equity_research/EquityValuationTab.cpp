@@ -5,17 +5,25 @@
 // run and its renderings live in EquityValuationTab_Dcf.cpp.
 #include "screens/equity_research/EquityValuationTab.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
+#include "screens/equity_research/EquityFairValuePanel.h"
+#include "screens/equity_research/EquityFinancialsAnalytics.h"
+#include "screens/equity_research/EquityFinancialsCommon.h"
 #include "screens/equity_research/EquityResearchFormat.h"
 #include "screens/equity_research/EquityResearchUi.h"
+#include "screens/equity_research/EquitySavedValuations.h"
 #include "screens/equity_research/EquityStatementModel.h"
 #include "services/equity/EquityResearchService.h"
 #include "services/equity/EquityValuationModels.h"
+#include "services/equity/IncomeReadings.h"
+#include "services/equity/PerShareBasis.h"
 #include "services/markets/FxRateService.h"
 #include "services/markets/MarketDataService.h"
 #include "ui/charts/BarChart.h"
 #include "ui/charts/TimeSeriesChart.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/formatting/FormatWidgets.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
@@ -32,6 +40,7 @@
 #include <QHeaderView>
 #include <QLocale>
 #include <QPointer>
+#include <QScopedValueRollback>
 #include <QScrollArea>
 #include <QStyle>
 #include <QTableWidget>
@@ -45,6 +54,7 @@ namespace fincept::screens {
 namespace valuation_tab_detail {
 
 namespace val_uf = fincept::ui::formatting;
+namespace val_model = services::equity::valuation;
 namespace fmt = equity_fmt;
 
 // Until the US 10-year quote (or the local yield) arrives.
@@ -52,6 +62,10 @@ constexpr double kRiskFreeFallback = 4.5;
 constexpr double kDefaultErp = 5.0;
 constexpr double kTreasuryYieldMaxPct = 20.0;
 constexpr qint64 kRiskFreeRefreshMs = 15LL * 60 * 1000;
+// Where every company starts until its own figures are in.
+constexpr double kGrowthDefault = 6.0;
+constexpr double kTerminalGrowthDefault = 2.5;
+constexpr double kYearsDefault = 10.0;
 
 QString treasury_topic() {
     return QStringLiteral("market:quote:^TNX");
@@ -66,24 +80,10 @@ bool val_ok(double v) {
     return std::isfinite(v);
 }
 
-/// Approximate country risk premium (percent): the sovereign default spread of the
-/// country's rating bucket. A starting point the analyst is expected to check and edit.
-double country_risk_premium_pct(const QString& country) {
-    static const QHash<QString, double> kCrp = {
-        {"United States", 0.0}, {"Canada", 0.0},     {"Germany", 0.0},       {"Netherlands", 0.0},
-        {"Switzerland", 0.0},   {"Sweden", 0.0},     {"Norway", 0.0},        {"Denmark", 0.0},
-        {"Australia", 0.0},     {"Singapore", 0.0},  {"Luxembourg", 0.0},    {"New Zealand", 0.0},
-        {"Finland", 0.4},       {"Austria", 0.4},    {"United Kingdom", 0.5}, {"Ireland", 0.6},
-        {"France", 0.6},        {"Belgium", 0.6},    {"Hong Kong", 0.6},     {"South Korea", 0.5},
-        {"Taiwan", 0.6},        {"Japan", 0.8},      {"China", 0.9},         {"United Arab Emirates", 0.6},
-        {"Saudi Arabia", 0.9},  {"Israel", 1.0},     {"Chile", 1.0},         {"Spain", 1.2},
-        {"Poland", 1.2},        {"Malaysia", 1.3},   {"Portugal", 1.5},      {"Thailand", 1.7},
-        {"Italy", 2.0},         {"Philippines", 2.0}, {"India", 2.2},        {"Indonesia", 2.2},
-        {"Mexico", 2.4},        {"Greece", 2.4},     {"Colombia", 3.0},      {"Brazil", 3.0},
-        {"South Africa", 3.3},  {"Turkey", 5.5},     {"Egypt", 6.5},         {"Nigeria", 6.0},
-        {"Argentina", 9.0},     {"Pakistan", 9.0},
-    };
-    return kCrp.value(country.trimmed(), std::nan(""));
+/// The day a copy of the statements was fetched.
+QString val_fetched(const services::equity::FinancialsData& fd) {
+    return fd.fetched_at > 0 ? val_uf::date(fd.fetched_at)
+                             : QCoreApplication::translate("EquityValuationTab", "an earlier day");
 }
 
 } // namespace valuation_tab_detail
@@ -100,9 +100,16 @@ EquityValuationTab::EquityValuationTab(QWidget* parent) : QWidget(parent) {
     // A failed statements fetch must not leave the model waiting for them forever.
     connect(&svc, &services::equity::EquityResearchService::load_failed, this,
             [this](const services::equity::LoadFailure& f) {
-                if (f.leg != QLatin1String("Financials") || financials_loaded_ || current_symbol_.isEmpty() ||
-                    f.symbol != current_symbol_)
+                if (f.leg != QLatin1String("Financials") || current_symbol_.isEmpty() || f.symbol != current_symbol_)
                     return;
+                if (financials_loaded_) {
+                    if (status_ && last_financials_.stale)
+                        status_->show_error(tr("Statements could not be refreshed — the model uses the copy fetched on "
+                                               "%1.")
+                                                .arg(val_fetched(last_financials_)),
+                                            f.message);
+                    return;
+                }
                 financials_failed_ = true;
                 if (status_)
                     status_->show_error(tr("Statements could not be loaded — the model falls back to Yahoo's trailing "
@@ -118,16 +125,24 @@ EquityValuationTab::EquityValuationTab(QWidget* parent) : QWidget(parent) {
                 daily_ = candles;
                 render_history();
             });
-    connect(&svc, &services::equity::EquityResearchService::peers_loaded, this,
-            [this](const QVector<services::equity::PeerData>& peers) {
-                bool mine = false;
-                for (const auto& p : peers)
-                    mine = mine || p.symbol.compare(current_symbol_, Qt::CaseInsensitive) == 0;
-                if (!mine)
+    connect(&svc, &services::equity::EquityResearchService::events_loaded, this,
+            [this](const services::equity::EquityEvents& events) {
+                if (events.symbol != current_symbol_)
                     return;
+                reports_ = events.earnings;
+                render_history();
+            });
+    connect(&svc, &services::equity::EquityResearchService::peers_loaded, this,
+            [this](const QVector<services::equity::PeerData>& peers, const QStringList& requested) {
+                if (peers.isEmpty() || requested.value(0).compare(current_symbol_, Qt::CaseInsensitive) != 0)
+                    return; // nothing, or the peers of another company (this one may be among them)
                 peers_ = peers;
                 peers_pending_ = false;
-                render_history();
+                feed_fair_value();
+                if (hist_table_->rowCount() > 0)
+                    render_history_table(); // the chart does not show peers
+                else
+                    render_history();
             });
     connect(&svc, &services::equity::EquityResearchService::suggested_peers_loaded, this,
             [this](const QString& symbol, const QStringList& peers) {
@@ -157,9 +172,14 @@ EquityValuationTab::EquityValuationTab(QWidget* parent) : QWidget(parent) {
             });
     // A price in another currency than the statements compares once the FX leg lands.
     connect(&services::FxRateService::instance(), &services::FxRateService::rates_changed, this, [this]() {
-        if (!current_symbol_.isEmpty() && prefilled_for_ == current_symbol_ &&
-            !equity_fmt::listing_of(last_info_).same_currency())
-            on_calculate_clicked();
+        if (current_symbol_.isEmpty() || prefilled_for_ != current_symbol_ ||
+            (listing().same_currency() && equity_fmt::listing_of(last_info_).same_currency()))
+            return;
+        reprice();
+        if (history_needs_rate_)
+            render_history();
+        if (altman_needs_rate_)
+            run_scoring_models();
     });
     // Recompute from the inputs held once a theme / font change has settled, and for a
     // currency / number-format change (synchronous, no new request).
@@ -244,7 +264,15 @@ void EquityValuationTab::build_ui() {
         services::equity::EquityResearchService::instance().load_info_only(current_symbol_);
     });
     vbox->addWidget(status_);
+    fair_ = new EquityFairValuePanel(content);
+    vbox->addWidget(fair_);
     vbox->addWidget(build_dcf_section());
+    QVBoxLayout* kept = nullptr;
+    auto* kept_box = make_box(QT_TR_NOOP("SAVED VALUATIONS"), kept);
+    saved_ = new EquitySavedValuations([this]() { return current_valuation(); }, kept_box);
+    connect(saved_, &EquitySavedValuations::load_requested, this, &EquityValuationTab::load_valuation);
+    kept->addWidget(saved_);
+    vbox->addWidget(kept_box);
     vbox->addWidget(build_history_section());
     vbox->addWidget(build_scoring_section());
     vbox->addWidget(build_multiples_section());
@@ -305,12 +333,27 @@ QWidget* EquityValuationTab::build_dcf_section() {
                   : k == QLatin1String("ri")  ? Method::ResidualIncome
                                               : Method::Fcfe;
         discount_overridden_ = false;
+        edited_.insert(method_seg_);
         apply_method_visibility();
         apply_base_source();
         apply_discount();
         on_calculate_clicked();
     });
     body->addWidget(method_seg_, 0, Qt::AlignLeft);
+
+    loaded_bar_ = new QWidget(box);
+    auto* loaded_row = new QHBoxLayout(loaded_bar_);
+    loaded_row->setContentsMargins(0, 0, 0, 0);
+    loaded_lbl_ = new QLabel(loaded_bar_);
+    loaded_lbl_->setObjectName(QStringLiteral("valWarn"));
+    loaded_lbl_->setWordWrap(true);
+    loaded_btn_ = new QPushButton(loaded_bar_);
+    loaded_btn_->setObjectName(QStringLiteral("erBtn"));
+    connect(loaded_btn_, &QPushButton::clicked, this, &EquityValuationTab::leave_loaded_valuation);
+    loaded_row->addWidget(loaded_lbl_, 1);
+    loaded_row->addWidget(loaded_btn_);
+    loaded_bar_->setVisible(false);
+    body->addWidget(loaded_bar_);
 
     auto* row = new QHBoxLayout;
     row->setSpacing(28);
@@ -333,6 +376,8 @@ QWidget* EquityValuationTab::build_dcf_section() {
     };
     base_source_ = new QComboBox(inputs);
     connect(base_source_, &QComboBox::currentIndexChanged, this, [this]() {
+        edited_.insert(base_source_);
+        edited_.remove(fcf_input_); // the figure follows the choice again
         apply_base_source();
         on_calculate_clicked();
     });
@@ -341,13 +386,13 @@ QWidget* EquityValuationTab::build_dcf_section() {
     // KRW / JPY / IDR filers (Samsung's FCF is ~10 trillion won = 10,000,000 M).
     fcf_input_ = make_spin(-1e12, 1e12, 0.0, tr(" M"), 1);
     base_key_ = add_row(QT_TR_NOOP("BASE CASH FLOW"), fcf_input_, &dcf_only_);
-    growth_input_ = make_spin(-50.0, 100.0, 6.0, QStringLiteral(" %"), 2);
+    growth_input_ = make_spin(-50.0, 100.0, kGrowthDefault, QStringLiteral(" %"), 2);
     add_row(QT_TR_NOOP("GROWTH (STAGE 1)"), growth_input_);
-    terminal_input_ = make_spin(-2.0, 10.0, 2.5, QStringLiteral(" %"), 2);
+    terminal_input_ = make_spin(-2.0, 10.0, kTerminalGrowthDefault, QStringLiteral(" %"), 2);
     add_row(QT_TR_NOOP("TERMINAL GROWTH"), terminal_input_);
-    years_input_ = make_spin(1.0, 30.0, 10.0, tr(" yrs"), 0);
+    years_input_ = make_spin(1.0, 30.0, kYearsDefault, tr(" yrs"), 0);
     add_row(QT_TR_NOOP("PROJECTION YEARS"), years_input_);
-    shares_input_ = make_spin(0.0001, 1e9, 1.0, tr(" M"), 3);
+    shares_input_ = make_spin(0.0, 1e9, 0.0, tr(" M"), 3); // 0 = not known: the model then says so
     add_row(QT_TR_NOOP("SHARES OUTSTANDING"), shares_input_);
     fade_check_ = new QCheckBox(tr("Fade growth to terminal rate"), inputs);
     fade_check_->setObjectName(QStringLiteral("valFade"));
@@ -398,6 +443,9 @@ QWidget* EquityValuationTab::build_dcf_section() {
     };
     for (auto* spin : {fcf_input_, growth_input_, terminal_input_, years_input_, shares_input_})
         connect(spin, &QDoubleSpinBox::editingFinished, this, recalc);
+    for (auto* spin : {fcf_input_, growth_input_, terminal_input_, years_input_, shares_input_, crp_input_, beta_input_,
+                       kd_input_, tax_input_})
+        track_edits(spin);
     connect(fade_check_, &QCheckBox::toggled, this, recalc);
     // A rate input rebuilds the discount (unless the discount itself was typed).
     for (auto* spin : {erp_input_, crp_input_, beta_input_, kd_input_, tax_input_})
@@ -410,10 +458,14 @@ QWidget* EquityValuationTab::build_dcf_section() {
             return;
         rf_shown_pct_ = rf_input_->value();
         rf_source_ = RfSource::User;
+        apply_country_premium();
         apply_discount();
         on_calculate_clicked();
     });
     connect(discount_input_, &QDoubleSpinBox::editingFinished, this, [this]() {
+        if (std::fabs(discount_input_->value() - discount_shown_pct_) < 1e-9)
+            return; // only passed through: leaving the field is not typing a rate
+        discount_shown_pct_ = discount_input_->value();
         discount_overridden_ = true;
         on_calculate_clicked();
     });
@@ -671,10 +723,13 @@ void EquityValuationTab::set_symbol(const QString& symbol) {
     if (symbol.isEmpty() || symbol == current_symbol_)
         return;
     current_symbol_ = symbol;
+    saved_->set_symbol(symbol);
     prefilled_for_.clear();
     prefill_notes_.clear();
     discount_overridden_ = false;
+    reset_inputs();
     daily_.clear();
+    reports_.clear();
     peers_.clear();
     peers_pending_ = false;
     if (peers_btn_)
@@ -689,8 +744,7 @@ void EquityValuationTab::set_symbol(const QString& symbol) {
         last_financials_ = {};
     financials_loaded_ = !last_financials_.symbol.isEmpty();
     financials_failed_ = false;
-    if (status_)
-        status_->show_loading(tr("Loading statements and profile for %1…").arg(symbol));
+    update_status();
     auto& svc = services::equity::EquityResearchService::instance();
     if (financials_loaded_)
         run_scoring_models();
@@ -699,6 +753,7 @@ void EquityValuationTab::set_symbol(const QString& symbol) {
     if (last_info_.symbol.isEmpty())
         svc.load_info_only(symbol);
     svc.load_historical_only(symbol, QStringLiteral("max"));
+    svc.fetch_events(symbol); // the report days; shared with the Overview and Earnings tabs
     pre_fill_inputs();
     if (!last_info_.symbol.isEmpty())
         run_multiples();
@@ -714,11 +769,66 @@ void EquityValuationTab::set_stock_info(const services::equity::StockInfo& info)
     last_info_ = info;
     if (info.symbol != current_symbol_)
         return;
-    equity_fmt::listing_of(info).ensure_fx();
+    listing().ensure_fx();
+    equity_fmt::listing_of(info).ensure_fx(); // the profile's totals can be in another currency
+    check_loaded_currency();
+    const bool filled = prefilled_for_ == current_symbol_;
     pre_fill_inputs();
+    if (filled)
+        reprice(); // pre_fill_inputs() ends with a run of its own the first time
+    else if (prefilled_for_ == current_symbol_)
+        render_history(); // needs the share count of the profile
     run_multiples();
     if (financials_loaded_)
         run_scoring_models(); // Altman needs the market cap
+}
+
+void EquityValuationTab::update_status() {
+    if (!status_)
+        return;
+    if (!financials_loaded_)
+        status_->show_loading(tr("Loading statements and profile for %1…").arg(current_symbol_));
+    else if (last_financials_.stale)
+        status_->show_loading(
+            tr("Showing the statements fetched on %1 while newer ones load…").arg(val_fetched(last_financials_)));
+    else
+        status_->clear();
+}
+
+void EquityValuationTab::set_live_price(const services::equity::StockInfo& info) {
+    if (info.symbol != current_symbol_ || last_info_.symbol != info.symbol)
+        return;
+    const bool split = last_info_.market_cap > 0.0 && !(info.market_cap > 0.0); // see with_live_quote()
+    last_info_ = info;
+    if (!split) {
+        reprice();
+        return;
+    }
+    if (loaded_.id != 0)
+        reset_inputs(); // its share count is one of before, too
+    // The share count in the model is not the one this price is for: compare nothing until the
+    // new profile is here, and fill the model from that.
+    prefilled_for_.clear();
+    refill_ = true;
+    clear_results();
+    assumptions_lbl_->setText(tr("The price jumped as after a share split — loading the new share count…"));
+}
+
+void EquityValuationTab::reprice() {
+    if (prefilled_for_ != current_symbol_)
+        return;
+    reprice_on_show_ = !isVisible();
+    if (reprice_on_show_)
+        return;
+    // The WACC weighs debt against the market cap — but never write under the analyst's cursor.
+    if (!discount_input_->hasFocus())
+        apply_discount();
+    update_assumptions_note();
+    render_results();
+    update_sensitivity();
+    run_multiples();
+    if (hist_table_->rowCount() > 0)
+        render_history_table();
 }
 
 void EquityValuationTab::set_financials(const services::equity::FinancialsData& data) {
@@ -727,8 +837,11 @@ void EquityValuationTab::set_financials(const services::equity::FinancialsData& 
         return;
     financials_loaded_ = true;
     financials_failed_ = false;
-    if (status_ && !data.stale)
-        status_->clear();
+    update_status();
+    listing().ensure_fx();
+    check_loaded_currency();
+    if (refill_ && !data.stale && loaded_.id == 0)
+        prefilled_for_.clear();
     pre_fill_inputs();
     run_scoring_models();
     run_multiples();
@@ -739,8 +852,13 @@ void EquityValuationTab::set_financials(const services::equity::FinancialsData& 
 // Inputs
 // ═════════════════════════════════════════════════════════════════════════════
 
+equity_fmt::Listing EquityValuationTab::listing() const {
+    const QString filed = last_financials_.symbol == current_symbol_ ? last_financials_.currency : QString();
+    return {last_info_.currency, filed.isEmpty() ? last_info_.financial_currency : filed};
+}
+
 QString EquityValuationTab::reporting_currency() const {
-    return equity_fmt::listing_of(last_info_).reporting_major();
+    return listing().reporting_major();
 }
 
 QString EquityValuationTab::quote_currency() const {
@@ -751,30 +869,88 @@ double EquityValuationTab::price_in_reporting() const {
     const double px = last_info_.current_price;
     if (!(px > 0.0))
         return std::nan("");
-    return equity_fmt::listing_of(last_info_).quote_to_reporting(px);
+    return listing().quote_to_reporting(px);
 }
 
-double EquityValuationTab::market_cap_in_reporting() const {
+double EquityValuationTab::market_cap_in(const QString& currency) const {
     const double mc = last_info_.market_cap; // quote's MAJOR currency
     if (!(mc > 0.0))
         return std::nan("");
-    const auto listing = equity_fmt::listing_of(last_info_);
-    if (listing.same_currency())
+    const QString quoted = listing().quote_major();
+    if (currency.isEmpty() || quoted.isEmpty() || currency == quoted)
         return mc;
-    const auto r = services::FxRateService::instance().rate(listing.quote_major(), listing.reporting_major());
+    const auto r = services::FxRateService::instance().rate(quoted, currency);
     return r ? mc * *r : std::nan("");
 }
 
+QString EquityValuationTab::share_basis_note() const {
+    const double f = quoted_per_ordinary_;
+    if (!std::isfinite(f) || f == 1.0)
+        return {};
+    return f < 1.0 ? tr("one quoted share stands for about %1 ordinary shares (market cap ÷ price against the share "
+                        "count in the accounts)")
+                         .arg(val_uf::number(1.0 / f, 1))
+                   : tr("one share in the accounts stands for about %1 quoted shares (market cap ÷ price against "
+                        "the share count in the accounts)")
+                         .arg(val_uf::number(f, f < 100.0 ? 1 : 0));
+}
+
+void EquityValuationTab::track_edits(QDoubleSpinBox* input) {
+    connect(input, &QDoubleSpinBox::valueChanged, this, [this, input]() {
+        if (!filling_)
+            edited_.insert(input);
+    });
+}
+
+void EquityValuationTab::reset_inputs() {
+    const QScopedValueRollback<bool> filling(filling_, true);
+    if (loaded_.id != 0) {
+        const QSignalBlocker block(fade_check_);
+        erp_input_->setValue(erp_before_load_);
+        fade_check_->setChecked(fade_before_load_);
+        discount_overridden_ = false;
+        loaded_ = {};
+        loaded_bar_->setVisible(false);
+        base_source_->setEnabled(true);
+    }
+    fcf_input_->setValue(0.0);
+    growth_input_->setValue(kGrowthDefault);
+    terminal_input_->setValue(kTerminalGrowthDefault);
+    years_input_->setValue(kYearsDefault);
+    shares_input_->setValue(0.0);
+    beta_input_->setValue(1.0);
+    crp_input_->setValue(0.0);
+    edited_.clear();
+    refill_ = false;
+    reprice_on_show_ = false;
+    quoted_per_ordinary_ = dps_ = bvps_ = roe_ = payout_ = std::nan("");
+    base_ttm_ = base_fy_ = base_avg3_ = base_avg5_ = std::nan("");
+    fcff_ttm_ = fcff_fy_ = fcff_avg3_ = fcff_avg5_ = std::nan("");
+    net_debt_ = gross_debt_ = std::nan("");
+    minority_ = 0.0;
+    statements_.clear();
+    hist_pe_ = hist_pb_ = hist_ev_ = {};
+}
+
 void EquityValuationTab::pre_fill_inputs() {
-    // Once per symbol, with the profile and (unless they failed) the statements in hand:
-    // later refreshes must not overwrite inputs the analyst edited.
+    // Once per symbol, with the profile and (unless they failed) the statements in hand, and
+    // once more when newer statements replace the old copy the first pass had to use. Inputs
+    // the analyst edited stay as typed.
     if (!fcf_input_ || current_symbol_.isEmpty() || prefilled_for_ == current_symbol_)
         return;
     if (last_info_.symbol != current_symbol_ || (!financials_loaded_ && !financials_failed_))
         return;
     prefilled_for_ = current_symbol_;
+    const bool again = refill_;
+    refill_ = !financials_loaded_ || last_financials_.stale;
+    const QScopedValueRollback<bool> filling(filling_, true);
+    auto put = [this](QDoubleSpinBox* input, double value) {
+        if (!edited_.contains(input))
+            input->setValue(value);
+    };
     const auto& s = last_info_;
     prefill_notes_.clear();
+    bool have_growth = false;
     namespace fm = fin_model;
     const auto tmpl = financials_loaded_ ? fm::detect_template(last_financials_, s.sector, s.industry)
                                          : fm::Template::Industrial;
@@ -782,10 +958,14 @@ void EquityValuationTab::pre_fill_inputs() {
     // ── Cash-flow bases from the statements ──────────────────────────────────
     base_ttm_ = base_fy_ = base_avg3_ = base_avg5_ = std::nan("");
     fcff_ttm_ = fcff_fy_ = fcff_avg3_ = fcff_avg5_ = std::nan("");
-    net_debt_ = minority_ = 0.0;
-    dps_ = bvps_ = roe_ = payout_ = std::nan("");
+    net_debt_ = gross_debt_ = std::nan("");
+    minority_ = 0.0;
+    statements_.clear();
+    dps_ = bvps_ = roe_ = payout_ = quoted_per_ordinary_ = std::nan("");
     double tax = std::nan(""), kd = std::nan("");
     if (financials_loaded_) {
+        if (last_financials_.stale)
+            prefill_notes_ << tr("statements from the copy fetched on %1").arg(val_fetched(last_financials_));
         const auto cf_annual = fm::columns_for(last_financials_, fm::Statement::CashFlow, fm::Period::Annual,
                                                fm::fiscal_year_end_month(last_financials_));
         const auto inc_annual = fm::columns_for(last_financials_, fm::Statement::Income, fm::Period::Annual,
@@ -828,6 +1008,12 @@ void EquityValuationTab::pre_fill_inputs() {
             const double ip = fm::line(cf, {"Interest Paid Cff"});
             return std::isfinite(ip) && ip != 0.0 ? std::fabs(ip) : std::nan("");
         };
+        // Preferred dividends are paid before anything is left for the ordinary shareholders.
+        auto preferred_paid = [](const QJsonObject& cf, const QJsonObject& income) {
+            const double all = fm::line(cf, {"Cash Dividends Paid"}), common = fm::common_dividends(cf, income);
+            return std::isfinite(all) && std::isfinite(common) ? std::max(0.0, std::fabs(all) - common) : 0.0;
+        };
+        double preferred_last = 0.0;
         auto fcfe_of = [&](const QJsonObject& cf) {
             const double f = fcf_of(cf), ip = interest_in_cff(cf);
             return std::isfinite(f) && std::isfinite(ip) ? f - ip : f;
@@ -842,7 +1028,12 @@ void EquityValuationTab::pre_fill_inputs() {
         for (const auto& c : cf_annual) {
             const double f = fcfe_of(c.data);
             if (std::isfinite(f)) {
-                fcfe << f;
+                QJsonObject income;
+                for (const auto& in : inc_annual)
+                    if (qAbs(in.end.daysTo(c.end)) <= 12)
+                        income = in.data;
+                preferred_last = preferred_paid(c.data, income);
+                fcfe << f - preferred_last;
                 fcff << fcff_of(c.data, c.end);
                 if (std::isfinite(interest_in_cff(c.data)))
                     ++interest_cff_years;
@@ -850,6 +1041,8 @@ void EquityValuationTab::pre_fill_inputs() {
         }
         if (interest_cff_years > 0)
             prefill_notes_ << tr("interest is paid under financing (IFRS): FCFE = FCF − interest paid");
+        if (preferred_last > 0.0)
+            prefill_notes_ << tr("FCFE is after preferred dividends");
         auto avg_last = [](const QVector<double>& v, int n) {
             if (v.size() < n)
                 return std::nan("");
@@ -884,21 +1077,33 @@ void EquityValuationTab::pre_fill_inputs() {
                 base_ttm_ = f;
                 fcff_ttm_ = std::isfinite(f) ? f + after_tax_interest(tax_end) : std::nan("");
             }
+            base_ttm_ -= preferred_last; // the latest fiscal year's: the trailing column rarely names them
         }
         // Balance sheet: net debt, minority interest, book value per share.
+        double ordinary = std::nan("");
         const auto bal = fm::columns_for(last_financials_, fm::Statement::Balance, fm::Period::Ttm,
                                          fm::fiscal_year_end_month(last_financials_));
         if (!bal.isEmpty()) {
             const auto& b = bal.last().data;
             const double debt = fm::line(b, {"Total Debt"});
             const double cash = fm::line(b, {"Cash Cash Equivalents And Short Term Investments", "Cash And Cash Equivalents"});
-            net_debt_ = (std::isfinite(debt) ? debt : 0.0) - (std::isfinite(cash) ? cash : 0.0);
+            if (std::isfinite(debt) || std::isfinite(cash))
+                net_debt_ = (std::isfinite(debt) ? debt : 0.0) - (std::isfinite(cash) ? cash : 0.0);
+            gross_debt_ = std::isfinite(debt) ? debt : net_debt_;
+            statements_ = tr("statements to %1").arg(val_uf::calendar_date(bal.last().end));
             const double mi = fm::line(b, {"Minority Interest"});
-            minority_ = std::isfinite(mi) ? mi : 0.0;
-            const double eq = fm::line(b, {"Stockholders Equity", "Common Stock Equity"});
-            const double sh = fm::line(b, {"Ordinary Shares Number", "Share Issued"});
-            if (std::isfinite(eq) && sh > 0)
-                bvps_ = eq / sh;
+            // Preferred stock ranks before the ordinary shares just as minority holders do.
+            const double preferred = fm::line(b, {"Preferred Stock Equity", "Preferred Stock"});
+            minority_ = (std::isfinite(mi) ? mi : 0.0) + (std::isfinite(preferred) ? preferred : 0.0);
+            // Per quoted share (PerShareBasis.h), from the latest balance sheet that states both
+            // the equity and a share count: an interim one may not.
+            for (auto it = bal.crbegin(); it != bal.crend() && !std::isfinite(ordinary); ++it)
+                if (std::isfinite(fm::common_equity(it->data)) && fm::ordinary_shares(it->data) > 0.0) {
+                    ordinary = fm::ordinary_shares(it->data);
+                    quoted_per_ordinary_ = services::equity::quoted_per_ordinary_share(s.shares_outstanding, ordinary);
+                    bvps_ =
+                        services::equity::per_quoted_share(fm::common_equity(it->data), ordinary, quoted_per_ordinary_);
+                }
             if (std::isfinite(debt) && debt > 0 && !inc_annual.isEmpty()) {
                 const double i = fm::line(inc_annual.last().data, {"Interest Expense", "Interest Expense Non Operating"});
                 if (std::isfinite(i) && i != 0.0)
@@ -913,15 +1118,25 @@ void EquityValuationTab::pre_fill_inputs() {
             // Dividends per share and payout from the TTM cash flow and income.
             const auto inc_ttm = fm::columns_for(last_financials_, fm::Statement::Income, fm::Period::Ttm,
                                                  fm::fiscal_year_end_month(last_financials_));
-            const QJsonObject& it = inc_ttm.isEmpty() ? last_inc : inc_ttm.last().data;
-            const double ni = fm::line(it, {"Net Income Common Stockholders", "Net Income"});
-            const double shares = fm::line(it, {"Diluted Average Shares", "Basic Average Shares"});
-            const double div = cf_ttm.isEmpty() ? std::nan("")
-                                                : fm::line(cf_ttm.last().data, {"Cash Dividends Paid", "Common Stock Dividend Paid"});
-            if (std::isfinite(div) && shares > 0)
-                dps_ = std::fabs(div) / shares;
+            QJsonObject income = inc_ttm.isEmpty() ? last_inc : inc_ttm.last().data;
+            double div = cf_ttm.isEmpty() ? std::nan("") : fm::common_dividends(cf_ttm.last().data, income);
+            if (!std::isfinite(div) && !cf_annual.isEmpty()) {
+                // A half-yearly payer: the quarters without a payment leave the trailing sum
+                // blank. The latest fiscal year has the whole dividend.
+                income = last_inc;
+                div = fm::common_dividends(cf_annual.last().data, income);
+            }
+            // Yahoo rarely sends the average share counts: the balance sheet's count then.
+            double shares = fm::line(income, {"Diluted Average Shares", "Basic Average Shares"});
+            if (!(shares > 0.0))
+                shares = ordinary;
+            if (std::isfinite(div))
+                dps_ = services::equity::per_quoted_share(div, shares, quoted_per_ordinary_);
+            else if (!cf_annual.isEmpty() || !cf_ttm.isEmpty())
+                dps_ = 0.0; // a cash-flow statement without a dividend line: none was paid
+            const double ni = fm::line(income, {"Net Income Common Stockholders", "Net Income"});
             if (std::isfinite(div) && ni > 0)
-                payout_ = std::clamp(std::fabs(div) / ni, 0.0, 1.0);
+                payout_ = std::clamp(div / ni, 0.0, 1.0);
         }
         const auto rt = fm::ratios(last_financials_, fm::Period::Annual, tmpl);
         const int roe_row = fm::find_row(rt.rows, QStringLiteral("roe"));
@@ -931,40 +1146,49 @@ void EquityValuationTab::pre_fill_inputs() {
                     roe_ = rt.rows[roe_row].values[i];
                     break;
                 }
-        // Growth: revenue CAGR over the fiscal years on file, not one quarter's YoY.
+        // Growth: revenue CAGR over the fiscal years on file, not one quarter's YoY. Only years that name the
+        // same kind of revenue as the latest one.
         QVector<double> rev;
         QVector<QDate> rev_dates;
-        for (const auto& c : inc_annual) {
-            const double v = fm::line(c.data, {"Total Revenue", "Operating Revenue"});
-            if (v > 0) {
-                rev << v;
-                rev_dates << c.end;
-            }
+        auto kind = services::equity::income::RevenueKind::Missing;
+        for (auto c = inc_annual.crbegin(); c != inc_annual.crend(); ++c) {
+            const auto r = services::equity::income::revenue(c->data);
+            if (!(r.amount > 0) || (!rev.isEmpty() && r.kind != kind))
+                continue;
+            kind = r.kind;
+            rev.prepend(r.amount);
+            rev_dates.prepend(c->end);
         }
         if (rev.size() >= 2) {
             const double years = rev_dates.first().daysTo(rev_dates.last()) / 365.25;
             const double cagr = years > 0.5 ? std::pow(rev.last() / rev.first(), 1.0 / years) - 1.0 : std::nan("");
             if (std::isfinite(cagr)) {
                 const double g = std::clamp(cagr, -0.05, 0.15);
-                growth_input_->setValue(g * 100.0);
+                put(growth_input_, g * 100.0);
+                have_growth = true;
                 prefill_notes_ << tr("growth = %1-year revenue CAGR %2, held within −5%…+15%")
                                       .arg(QString::number(years, 'f', 0), fmt::pct(cagr, 1));
             }
         }
     }
-    if (!std::isfinite(base_ttm_) && s.free_cashflow != 0.0)
-        base_ttm_ = s.free_cashflow; // Yahoo's levered FCF when the statements are missing
-    if (prefill_notes_.isEmpty()) {
+    // Yahoo's levered FCF when the statements have none — in the profile's currency, so only
+    // where that is the model's.
+    if (!std::isfinite(base_ttm_) && s.free_cashflow != 0.0 &&
+        equity_fmt::listing_of(s).reporting_major() == reporting_currency())
+        base_ttm_ = s.free_cashflow;
+    if (!have_growth) {
         const double g = s.revenue_growth != 0.0 ? s.revenue_growth : s.earnings_growth;
         if (g != 0.0) {
-            growth_input_->setValue(std::clamp(g, -0.05, 0.15) * 100.0);
+            put(growth_input_, std::clamp(g, -0.05, 0.15) * 100.0);
             prefill_notes_ << tr("growth = latest-quarter YoY growth %1 (no statement history), held within −5%…+15%")
                                   .arg(fmt::pct(g, 1));
+        } else if (!edited_.contains(growth_input_)) {
+            prefill_notes_ << tr("no growth on file — %1 is a placeholder").arg(val_uf::pct(kGrowthDefault, 1, false));
         }
     }
 
     // ── Base-source choices (the first with a positive figure wins) ─────────
-    {
+    if (!edited_.contains(base_source_)) {
         const QSignalBlocker block(base_source_);
         base_source_->clear();
         base_source_->addItem(tr("TTM"), QStringLiteral("ttm"));
@@ -977,18 +1201,19 @@ void EquityValuationTab::pre_fill_inputs() {
             pick = base_avg3_ > 0 ? 2 : (base_fy_ > 0 ? 1 : 3);
         base_source_->setCurrentIndex(pick);
     }
-    if (s.shares_outstanding > 0.0)
-        shares_input_->setValue(s.shares_outstanding / 1e6);
-    beta_input_->setValue(s.beta > 0.0 ? s.beta : 1.0);
-    if (!(s.beta > 0.0))
+    put(shares_input_, s.shares_outstanding > 0.0 ? s.shares_outstanding / 1e6 : 0.0);
+    if (!(s.shares_outstanding > 0.0) && !edited_.contains(shares_input_))
+        prefill_notes_ << tr("no share count available — type it, in millions of the quoted share");
+    put(beta_input_, s.beta > 0.0 ? s.beta : 1.0);
+    if (!(s.beta > 0.0) && !edited_.contains(beta_input_))
         prefill_notes_ << tr("no beta reported — 1.0 assumed");
-    const double crp = country_risk_premium_pct(s.country);
-    crp_input_->setValue(std::isfinite(crp) ? crp : 0.0);
-    tax_input_->setValue(std::isfinite(tax) ? std::clamp(tax, 0.0, 0.45) * 100.0 : 25.0);
+    put(tax_input_, std::isfinite(tax) ? std::clamp(tax, 0.0, 0.45) * 100.0 : 25.0);
     // Risk-free: the reporting currency's 10-year government yield. Deliberate USD: ^TNX is the
     // US dollar rate (also used, labelled, while the reporting currency is still unknown).
     const QString rep = reporting_currency();
-    if (rep.isEmpty() || rep == QLatin1String("USD")) {
+    if (again && rf_source_ == RfSource::User) {
+        // the analyst's own rate stays
+    } else if (rep.isEmpty() || rep == QLatin1String("USD")) {
         auto& hub = datahub::DataHub::instance();
         const qint64 hub_ms = hub.last_publish_ms(treasury_topic());
         if (hub_ms > live_rf_ms_) {
@@ -1011,16 +1236,33 @@ void EquityValuationTab::pre_fill_inputs() {
         rf_label_ = tr("loading the %1 10-year government yield…").arg(rep);
         request_local_risk_free();
     }
-    kd_input_->setValue(std::isfinite(kd) ? kd * 100.0 : rf_input_->value() + 2.0);
+    apply_country_premium();
+    put(kd_input_, std::isfinite(kd) ? kd * 100.0 : rf_input_->value() + 2.0);
 
     // Banks and insurers: cash flow is not the right lens — value the equity directly.
-    const bool financial = tmpl != fm::Template::Industrial;
-    method_seg_->set_current(financial ? QStringLiteral("ri") : QStringLiteral("fcfe"));
-    method_ = financial ? Method::ResidualIncome : Method::Fcfe;
+    if (!edited_.contains(method_seg_)) {
+        const bool financial = tmpl != fm::Template::Industrial;
+        method_seg_->set_current(financial ? QStringLiteral("ri") : QStringLiteral("fcfe"));
+        method_ = financial ? Method::ResidualIncome : Method::Fcfe;
+    }
     apply_method_visibility();
-    apply_base_source();
+    if (!edited_.contains(fcf_input_))
+        apply_base_source();
     apply_discount();
     on_calculate_clicked();
+}
+
+void EquityValuationTab::apply_country_premium() {
+    if (last_info_.symbol != current_symbol_ || edited_.contains(crp_input_))
+        return;
+    // A local yield, looked up or typed; anything else in the field is a US dollar rate.
+    const bool local_rate =
+        rf_source_ == RfSource::Local || rf_source_ == RfSource::Reference || rf_source_ == RfSource::User;
+    const QString rate_currency =
+        local_rate && !reporting_currency().isEmpty() ? reporting_currency() : QStringLiteral("USD");
+    const double extra = val_model::country_premium_over_rate_pct(last_info_.country, rate_currency);
+    const QScopedValueRollback<bool> filling(filling_, true);
+    crp_input_->setValue(std::isfinite(extra) ? extra : 0.0);
 }
 
 void EquityValuationTab::apply_base_source() {
@@ -1058,6 +1300,8 @@ void EquityValuationTab::showEvent(QShowEvent* e) {
     QWidget::showEvent(e);
     if (peers_auto_on_show_ && !current_symbol_.isEmpty() && !peers_pending_)
         request_peer_multiples();
+    if (reprice_on_show_)
+        reprice();
     if (hub_active_)
         return;
     hub_active_ = true;
@@ -1091,13 +1335,14 @@ void EquityValuationTab::on_treasury_yield(double yield_pct, qint64 fetched_ms) 
     const QString rep = reporting_currency();
     if (!rep.isEmpty() && rep != QLatin1String("USD"))
         return;
-    if (rf_source_ == RfSource::User ||
+    if (rf_source_ == RfSource::User || rf_source_ == RfSource::Saved ||
         (rf_source_ == RfSource::Market && fetched_ms - rf_fetched_ms_ < kRiskFreeRefreshMs))
         return;
     rf_source_ = RfSource::Market;
     rf_fetched_ms_ = fetched_ms;
     rf_label_ = tr("US 10Y Treasury (^TNX), live");
     set_rf_value(yield_pct);
+    apply_country_premium();
     apply_discount();
     if (!current_symbol_.isEmpty() && prefilled_for_ == current_symbol_)
         on_calculate_clicked();
@@ -1109,7 +1354,8 @@ void EquityValuationTab::request_local_risk_free() {
     QPointer<EquityValuationTab> self = this;
     services::equity::EquityResearchService::instance().fetch_risk_free(
         ccy, [self, sym, ccy](bool ok, services::equity::RiskFreeRate rate, QString error) {
-            if (!self || self->current_symbol_ != sym || self->rf_source_ == RfSource::User)
+            if (!self || self->current_symbol_ != sym || self->reporting_currency() != ccy ||
+                self->rf_source_ == RfSource::User || self->rf_source_ == RfSource::Saved)
                 return;
             if (!ok) {
                 self->rf_source_ = RfSource::Fallback;
@@ -1124,6 +1370,7 @@ void EquityValuationTab::request_local_risk_free() {
                                       : tr("%1, as of %2").arg(rate.label, rate.as_of);
                 self->set_rf_value(rate.rate_pct);
             }
+            self->apply_country_premium();
             self->apply_discount();
             self->on_calculate_clicked();
         });
@@ -1138,26 +1385,17 @@ void EquityValuationTab::set_rf_value(double pct) {
 double EquityValuationTab::cost_of_equity_pct() const {
     // CAPM with a country premium: ke = rf + max(β, 0.3) × ERP + CRP. The β floor keeps a
     // near-zero beta from discounting at about the risk-free rate (the old fixed 6 % floor
-    // was a US number; this one scales with the local yield).
+    // was a US number; this one scales with the local yield). CRP is what rf does not hold
+    // already (apply_country_premium).
     const double beta = std::max(beta_input_->value(), 0.3);
     return rf_input_->value() + beta * erp_input_->value() + crp_input_->value();
 }
 
 double EquityValuationTab::wacc_pct() const {
     const double ke = cost_of_equity_pct();
-    const double e = market_cap_in_reporting();
-    double d = net_debt_ + 0.0;
-    // Gross debt weights the WACC; net debt is the bridge.
-    namespace fm = fin_model;
-    if (financials_loaded_) {
-        const auto bal = fm::columns_for(last_financials_, fm::Statement::Balance, fm::Period::Ttm,
-                                         fm::fiscal_year_end_month(last_financials_));
-        if (!bal.isEmpty()) {
-            const double debt = fm::line(bal.last().data, {"Total Debt"});
-            if (std::isfinite(debt))
-                d = debt;
-        }
-    }
+    // Gross debt weights the WACC; net debt is the bridge. A kept valuation has its own weights.
+    const double e = loaded_.id != 0 ? loaded_.assumptions.market_cap : market_cap_in_reporting();
+    const double d = gross_debt_;
     if (!(e > 0) || !(d > 0))
         return ke;
     const double kd_after = kd_input_->value() * (1.0 - tax_input_->value() / 100.0);
@@ -1170,6 +1408,7 @@ void EquityValuationTab::apply_discount() {
     const double r = method_ == Method::Fcff ? wacc_pct() : cost_of_equity_pct();
     const QSignalBlocker block(discount_input_);
     discount_input_->setValue(std::round(r * 100.0) / 100.0);
+    discount_shown_pct_ = discount_input_->value();
 }
 
 void EquityValuationTab::update_assumptions_note() {
@@ -1200,10 +1439,21 @@ void EquityValuationTab::update_assumptions_note() {
         notes << tr("WACC %1 (market-cap and debt weights, cost of debt %2 pre-tax, tax %3)")
                      .arg(val_uf::pct(wacc_pct(), 2, false), val_uf::pct(kd_input_->value(), 2, false),
                           val_uf::pct(tax_input_->value(), 0, false));
+    // Why there is no premium for a country that has one: it is inside the yield.
+    const double full = val_model::country_risk_premium_pct(last_info_.country);
+    if (!edited_.contains(crp_input_)) {
+        if (!std::isfinite(full) && !last_info_.country.isEmpty())
+            notes << tr("no country premium on file for %1 — check it").arg(i18n::catalog_text(last_info_.country));
+        else if (full > 0.0 && crp_input_->value() <= 0.0)
+            notes
+                << tr("the %1 government yield already pays for the country's default risk").arg(reporting_currency());
+    }
     if (discount_overridden_)
         notes << tr("discount overridden to %1").arg(val_uf::pct(discount_input_->value(), 2, false));
     if (!reporting_currency().isEmpty())
         notes << tr("all model amounts in %1 (the reporting currency)").arg(reporting_currency());
+    if (const QString basis = share_basis_note(); !basis.isEmpty())
+        notes << basis;
     assumptions_lbl_->setText(tr("Assumptions: %1.").arg(notes.join(QStringLiteral(" · "))));
 }
 
@@ -1223,7 +1473,7 @@ void EquityValuationTab::update_statements_note() {
 }
 
 void EquityValuationTab::run_scoring_models() {
-    namespace v = services::equity::valuation;
+    using fin_an::Zone;
     for (QLabel* b : {altman_badge_, altman2_badge_, piotroski_badge_, beneish_badge_})
         b->setVisible(false);
     for (QLabel* l : {altman_val_, altman2_val_, piotroski_val_, beneish_val_}) {
@@ -1234,118 +1484,66 @@ void EquityValuationTab::run_scoring_models() {
         update_statements_note();
         return;
     }
-    const QVector<v::FiscalYear> years = v::fiscal_years(last_financials_);
+    // The scores of the Financials tab, from the same inputs.
+    const fin_an::Context ctx = fin_score_context(last_financials_, last_info_);
+    altman_needs_rate_ = last_info_.market_cap > 0.0 && !std::isfinite(ctx.market_cap);
+    const QVector<fin_an::YearScores> years = fin_an::yearly_scores(last_financials_, ctx); // the latest first
     if (years.isEmpty()) {
         scoring_note_->setText(tr("No annual statements on file for %1 — ETFs, funds, indices and some foreign "
                                   "listings have none.")
                                    .arg(current_symbol_));
         return;
     }
-    const v::FiscalYear& cur = years.first();
+    const auto mark = [](int pass) {
+        return pass == 1 ? QStringLiteral("✓") : pass == 0 ? QStringLiteral("✗") : QStringLiteral("·");
+    };
+    const auto show = [&](QLabel* value, QLabel* badge, const fin_an::Score& s, const QString& text,
+                          const QString& cuts) {
+        const bool tests = s.id == QLatin1String("piotroski");
+        QStringList tip{s.variant, s.formula};
+        tip.removeAll(QString());
+        for (const auto& c : s.parts)
+            tip << (tests ? QStringLiteral("%1  %2").arg(mark(c.pass), c.label)
+                          : QStringLiteral("%1: %2").arg(c.label, val_uf::number(c.value, 3)));
+        value->setToolTip(tip.join(QLatin1Char('\n')));
+        if (!std::isfinite(s.value)) {
+            set_badge(badge, s.note, "none");
+            return;
+        }
+        value->setText(text);
+        const QString words = fin_an::zone_label(s);
+        set_badge(badge, cuts.isEmpty() ? words : QStringLiteral("%1 (%2)").arg(words, cuts),
+                  s.zone == Zone::Safe       ? "good"
+                  : s.zone == Zone::Grey     ? "warn"
+                  : s.zone == Zone::Distress ? "bad"
+                                             : "none");
+    };
+    /// The band the reading is in: "> 2.99", "1.81–2.99", "< 1.81".
+    const auto cuts = [](const fin_an::Score& s) {
+        const double low = std::min(s.safe, s.distress), high = std::max(s.safe, s.distress);
+        return s.zone == Zone::Grey ? QStringLiteral("%1–%2").arg(val_uf::number(low, 2), val_uf::number(high, 2))
+               : s.value > high     ? QStringLiteral("> %1").arg(val_uf::number(high, 2))
+                                    : QStringLiteral("< %1").arg(val_uf::number(low, 2));
+    };
+    const auto passed = [](const fin_an::Score& s) { return QStringLiteral("%1 / %2").arg(s.passed).arg(s.available); };
+
+    const fin_an::YearScores& cur = years.first();
+    show(altman_val_, altman_badge_, cur.altman_z, val_uf::number(cur.altman_z.value, 2), cuts(cur.altman_z));
+    show(altman2_val_, altman2_badge_, cur.altman_zpp, val_uf::number(cur.altman_zpp.value, 2), cuts(cur.altman_zpp));
+    show(piotroski_val_, piotroski_badge_, cur.piotroski, passed(cur.piotroski), {});
+    show(beneish_val_, beneish_badge_, cur.beneish, val_uf::number(cur.beneish.value, 2), cuts(cur.beneish));
+
     QStringList notes;
-    notes << (years.size() >= 2 ? tr("Fiscal year ended %1 vs %2 (annual statements, as reported).")
-                                      .arg(cur.period, years.at(1).period)
-                                : tr("Fiscal year ended %1 (annual statements, as reported).").arg(cur.period));
+    notes << (years.size() >= 2
+                  ? tr("Fiscal year ended %1 vs %2 (annual statements, as reported).")
+                        .arg(val_uf::calendar_date(cur.end), val_uf::calendar_date(years.at(1).end))
+                  : tr("Fiscal year ended %1 (annual statements, as reported).").arg(val_uf::calendar_date(cur.end)));
     if (last_financials_.stale)
         notes << tr("Cached statements — refreshing.");
-    if (last_info_.sector.contains(QLatin1String("Financial"), Qt::CaseInsensitive))
-        notes << tr("Altman Z and Beneish M were built for industrial companies; read them with caution for banks "
-                    "and insurers.");
-
-    {
-        const auto a2 = v::altman_z(cur, std::nan(""));
-        if (!a2.z2_ok) {
-            set_badge(altman2_badge_, tr("NO DATA — %1").arg(a2.missing), "none");
-        } else {
-            altman2_val_->setText(val_uf::number(a2.z2, 2));
-            altman2_val_->setToolTip(tr("6.56·X1 working capital/assets %1 + 3.26·X2 retained earnings/assets %2 + "
-                                        "6.72·X3 EBIT/assets %3 + 1.05·X4 book equity/liabilities %4")
-                                         .arg(val_uf::number(a2.x1, 3), val_uf::number(a2.x2, 3),
-                                              val_uf::number(a2.x3, 3), val_uf::number(a2.x4_book, 3)));
-            if (a2.z2 > v::kAltmanZ2Safe)
-                set_badge(altman2_badge_, tr("SAFE ZONE (> 2.60)"), "good");
-            else if (a2.z2 >= v::kAltmanZ2Distress)
-                set_badge(altman2_badge_, tr("GREY ZONE (1.10–2.60)"), "warn");
-            else
-                set_badge(altman2_badge_, tr("DISTRESS ZONE (< 1.10)"), "bad");
-        }
-        static const QStringList kManufacturing = {"Industrials", "Basic Materials", "Energy", "Consumer Cyclical"};
-        const bool manufacturer = kManufacturing.contains(last_info_.sector, Qt::CaseInsensitive);
-        if (!last_info_.sector.isEmpty())
-            notes << (manufacturer ? tr("%1: the original Altman Z applies.").arg(last_info_.sector)
-                                   : tr("%1 is not a manufacturing sector — read Altman Z″, not Z.").arg(last_info_.sector));
-    }
-
-    // Altman Z: the market cap converted to the statements' currency (FX when they differ).
-    const double mcap = market_cap_in_reporting();
-    if (!std::isfinite(mcap)) {
-        altman_val_->setText(fmt::dash());
-        set_badge(altman_badge_, tr("NO FX RATE / MARKET CAP"), "none");
-        altman_val_->setToolTip(tr("Market cap (%1) could not be converted to the statements' currency (%2) yet.")
-                                    .arg(last_info_.currency, reporting_currency()));
-    } else {
-        const auto a = v::altman_z(cur, mcap);
-        if (!a.ok) {
-            set_badge(altman_badge_, tr("NO DATA — %1").arg(a.missing), "none");
-        } else {
-            altman_val_->setText(val_uf::number(a.z, 2));
-            altman_val_->setToolTip(tr("X1 working capital/assets %1 · X2 retained earnings/assets %2 · X3 EBIT/assets "
-                                       "%3 · X4 market cap/liabilities %4 · X5 sales/assets %5")
-                                        .arg(val_uf::number(a.x1, 3), val_uf::number(a.x2, 3), val_uf::number(a.x3, 3),
-                                             val_uf::number(a.x4, 3), val_uf::number(a.x5, 3)));
-            if (a.z > 2.99)
-                set_badge(altman_badge_, tr("SAFE ZONE (> 2.99)"), "good");
-            else if (a.z >= 1.81)
-                set_badge(altman_badge_, tr("GREY ZONE (1.81–2.99)"), "warn");
-            else
-                set_badge(altman_badge_, tr("DISTRESS ZONE (< 1.81)"), "bad");
-        }
-    }
-
-    if (years.size() < 2) {
-        set_badge(piotroski_badge_, tr("NO DATA — one fiscal year on file"), "none");
-        set_badge(beneish_badge_, tr("NO DATA — one fiscal year on file"), "none");
-    } else {
-        const v::FiscalYear& prev = years.at(1);
-        const auto p = v::piotroski_f(cur, prev);
-        QStringList lines;
-        for (const auto& t : p.tests)
-            lines << QStringLiteral("%1  %2").arg(t.second == 1   ? QStringLiteral("✓")
-                                                  : t.second == 0 ? QStringLiteral("✗")
-                                                                  : QStringLiteral("·"),
-                                                  t.first);
-        if (!p.ok) {
-            set_badge(piotroski_badge_, tr("NO DATA — %1").arg(p.missing), "none");
-        } else {
-            piotroski_val_->setText(QStringLiteral("%1 / %2").arg(p.score).arg(p.tests_available));
-            if (p.score >= 8)
-                set_badge(piotroski_badge_, tr("STRONG (8–9)"), "good");
-            else if (p.score >= 5)
-                set_badge(piotroski_badge_, tr("AVERAGE (5–7)"), "warn");
-            else
-                set_badge(piotroski_badge_, tr("WEAK (0–4)"), "bad");
-        }
-        piotroski_val_->setToolTip(lines.join(QLatin1Char('\n')));
-        const auto b = v::beneish_m(cur, prev);
-        QStringList comps;
-        for (const auto& c : b.components)
-            comps << QStringLiteral("%1 %2").arg(c.first, val_uf::number(c.second, 3));
-        if (!b.components.isEmpty())
-            beneish_val_->setToolTip(comps.join(QStringLiteral(" · ")) +
-                                     (b.imputed > 0 ? tr("\n%1 index(es) set to the neutral 1.0 — statement line not "
-                                                         "reported.")
-                                                          .arg(b.imputed)
-                                                    : QString()));
-        if (!b.ok) {
-            set_badge(beneish_badge_, tr("NO DATA — %1").arg(b.missing), "none");
-        } else {
-            beneish_val_->setText(val_uf::number(b.m, 2));
-            if (b.m > services::equity::valuation::kBeneishThreshold)
-                set_badge(beneish_badge_, tr("MANIPULATION RISK (> −1.78)"), "bad");
-            else
-                set_badge(beneish_badge_, tr("UNLIKELY MANIPULATOR (≤ −1.78)"), "good");
-        }
-    }
+    if (std::isfinite(cur.altman.value))
+        notes << tr("The Altman score that fits this company: %1.").arg(cur.altman.variant);
+    if (std::isfinite(ctx.market_cap) && !listing().same_currency())
+        notes << tr("The market value in Altman Z is converted at today's exchange rate.");
     scoring_note_->setText(notes.join(QLatin1Char(' ')));
 
     // ── Trend: every fiscal year on file (oldest → newest) ───────────────────
@@ -1354,63 +1552,56 @@ void EquityValuationTab::run_scoring_models() {
     score_history_->setColumnCount(4);
     score_history_->setHorizontalHeaderLabels({tr("FISCAL YEAR"), tr("ALTMAN Z″"), tr("PIOTROSKI F"), tr("BENEISH M")});
     score_history_->setRowCount(ny);
-    auto cell = [](const QString& text, const QString& color = {}) {
+    const auto cell = [](const QString& text, const QString& color = {}, const QString& tip = {}) {
         auto* it = new QTableWidgetItem(text);
         it->setTextAlignment(Qt::AlignCenter);
         if (!color.isEmpty())
             it->setForeground(QColor(color));
+        it->setToolTip(tip);
         return it;
     };
-    QStringList year_labels;
-    QVector<v::PiotroskiResult> pf(ny);
+    const auto reading = [&cell](const fin_an::Score& s, const QString& text) {
+        if (!std::isfinite(s.value))
+            return cell(fmt::dash(), {}, s.note);
+        return cell(text,
+                    s.zone == Zone::Safe       ? ui::colors::SUCCESS()
+                    : s.zone == Zone::Grey     ? ui::colors::WARNING()
+                    : s.zone == Zone::Distress ? ui::colors::DANGER()
+                                               : QString(),
+                    fin_an::zone_label(s));
+    };
+    QVector<const fin_an::YearScores*> tested; // years with a year before them, oldest first
     for (int i = 0; i < ny; ++i) {
-        const int k = ny - 1 - i; // years are newest first
-        const v::FiscalYear& fy = years[k];
-        year_labels << fy.period.left(7);
-        score_history_->setItem(i, 0, cell(fy.period));
-        const auto a2 = v::altman_z(fy, std::nan(""));
-        score_history_->setItem(i, 1, a2.z2_ok ? cell(val_uf::number(a2.z2, 2), a2.z2 > v::kAltmanZ2Safe ? ui::colors::SUCCESS()
-                                                                                : a2.z2 >= v::kAltmanZ2Distress ? ui::colors::WARNING()
-                                                                                                                : ui::colors::DANGER())
-                                               : cell(fmt::dash()));
-        if (k + 1 < ny) {
-            pf[i] = v::piotroski_f(fy, years[k + 1]);
-            const auto b = v::beneish_m(fy, years[k + 1]);
-            score_history_->setItem(i, 2, pf[i].ok ? cell(QStringLiteral("%1 / %2").arg(pf[i].score).arg(pf[i].tests_available),
-                                                          pf[i].score >= 8 ? ui::colors::SUCCESS()
-                                                          : pf[i].score >= 5 ? ui::colors::WARNING()
-                                                                             : ui::colors::DANGER())
-                                                   : cell(fmt::dash()));
-            score_history_->setItem(i, 3, b.ok ? cell(val_uf::number(b.m, 2), b.m > v::kBeneishThreshold ? ui::colors::DANGER()
-                                                                                                        : ui::colors::SUCCESS())
-                                               : cell(fmt::dash()));
-        } else {
-            score_history_->setItem(i, 2, cell(fmt::dash()));
-            score_history_->setItem(i, 3, cell(fmt::dash()));
-        }
+        const fin_an::YearScores& y = years.at(ny - 1 - i);
+        score_history_->setItem(i, 0, cell(y.label, {}, val_uf::calendar_date(y.end)));
+        score_history_->setItem(i, 1, reading(y.altman_zpp, val_uf::number(y.altman_zpp.value, 2)));
+        score_history_->setItem(i, 2, reading(y.piotroski, passed(y.piotroski)));
+        score_history_->setItem(i, 3, reading(y.beneish, val_uf::number(y.beneish.value, 2)));
+        if (std::isfinite(y.piotroski.value))
+            tested.append(&y);
     }
     // Piotroski grid: tests × years, pass ✓ (success) / fail ✗ (danger) / not computable ·.
     piotroski_grid_->clear();
     QStringList grid_cols{tr("PIOTROSKI TEST")};
-    QVector<int> cols_with_tests;
-    for (int i = 0; i < ny; ++i)
-        if (!pf[i].tests.isEmpty()) {
-            grid_cols << year_labels[i];
-            cols_with_tests << i;
-        }
+    for (const auto* y : std::as_const(tested))
+        grid_cols << y->label;
     piotroski_grid_->setColumnCount(static_cast<int>(grid_cols.size()));
     piotroski_grid_->setHorizontalHeaderLabels(grid_cols);
-    const int ntests = cols_with_tests.isEmpty() ? 0 : static_cast<int>(pf[cols_with_tests.last()].tests.size());
+    const int ntests = tested.isEmpty() ? 0 : static_cast<int>(tested.last()->piotroski.parts.size());
     piotroski_grid_->setRowCount(ntests);
     for (int t = 0; t < ntests; ++t) {
-        auto* name = new QTableWidgetItem(pf[cols_with_tests.last()].tests[t].first);
+        const fin_an::Check& test = tested.last()->piotroski.parts.at(t);
+        auto* name = new QTableWidgetItem(test.label);
+        name->setToolTip(test.formula);
         piotroski_grid_->setItem(t, 0, name);
-        for (int c = 0; c < cols_with_tests.size(); ++c) {
-            const auto& tests = pf[cols_with_tests[c]].tests;
-            const int r = t < tests.size() ? tests[t].second : -1;
-            piotroski_grid_->setItem(t, c + 1, cell(r == 1 ? QStringLiteral("✓") : r == 0 ? QStringLiteral("✗") : QStringLiteral("·"),
-                                                    r == 1 ? ui::colors::SUCCESS() : r == 0 ? ui::colors::DANGER()
-                                                                                            : ui::colors::TEXT_TERTIARY()));
+        for (int c = 0; c < tested.size(); ++c) {
+            const fin_an::Check& r = tested.at(c)->piotroski.parts.at(t);
+            piotroski_grid_->setItem(t, c + 1,
+                                     cell(mark(r.pass),
+                                          r.pass == 1   ? ui::colors::SUCCESS()
+                                          : r.pass == 0 ? ui::colors::DANGER()
+                                                        : ui::colors::TEXT_TERTIARY(),
+                                          r.note));
         }
     }
     piotroski_grid_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
@@ -1426,17 +1617,24 @@ void EquityValuationTab::run_multiples() {
     // figures to the quote currency when the two differ (yfinance_data.py).
     ev_ebitda_val_->setText(fmt::multiple(s.ev_to_ebitda, 1));
     ev_revenue_val_->setText(fmt::multiple(s.ev_to_revenue, 2));
-    const double mcap = market_cap_in_reporting();
+    // Revenue and cash flow are the profile's totals, in the profile's own reporting currency.
+    const auto profile = equity_fmt::listing_of(s);
+    const double mcap = market_cap_in(profile.reporting_major());
     price_sales_val_->setText(std::isfinite(mcap) && s.total_revenue > 0 ? fmt::multiple(mcap / s.total_revenue, 2)
                                                                         : fmt::dash());
     fcf_yield_val_->setText(std::isfinite(mcap) && mcap > 0 && s.free_cashflow != 0.0
                                 ? fmt::pct(s.free_cashflow / mcap, 2)
                                 : fmt::dash());
-    // Graham number in the REPORTING currency: EPS = price (converted) ÷ trailing P/E;
-    // book value per share from the statements (Yahoo's bookValue otherwise).
+    // Graham number in the REPORTING currency, per quoted share: EPS = price (converted) ÷
+    // trailing P/E; book value from the statements, else the profile's, which is in the
+    // quote's major currency and converts at the price's own rate.
     const double px_rep = price_in_reporting();
     const double eps = (s.pe_ratio > 0 && std::isfinite(px_rep)) ? px_rep / s.pe_ratio : std::nan("");
-    const double bvps = std::isfinite(bvps_) && bvps_ > 0 ? bvps_ : s.book_value;
+    const double px_major = listing().to_major(s.current_price);
+    const double own_bvps = loaded_.id == 0 ? bvps_ : std::nan(""); // a kept valuation's is an old one
+    const double bvps = std::isfinite(own_bvps) && own_bvps > 0 ? own_bvps
+                        : s.book_value > 0 && px_major > 0      ? s.book_value * px_rep / px_major
+                                                                : std::nan("");
     const double graham = (eps > 0 && bvps > 0) ? std::sqrt(22.5 * eps * bvps) : std::nan("");
     if (std::isfinite(graham)) {
         const double vs = std::isfinite(px_rep) && px_rep > 0 ? graham / px_rep - 1.0 : std::nan("");
@@ -1445,16 +1643,20 @@ void EquityValuationTab::run_multiples() {
     } else {
         graham_val_->setText(fmt::dash());
     }
-    const auto listing = equity_fmt::listing_of(s);
     QString note;
     if (!s.symbol.isEmpty()) {
         note = tr("Trailing-12-month figures from Yahoo Finance; FCF yield = levered FCF ÷ market cap.");
-        if (!listing.same_currency())
-            note += tr(" Market cap converted from %1 to %2 at the spot rate.").arg(listing.quote_major(), listing.reporting_major());
-        else if (listing.minor_quote())
-            note += tr(" The price is quoted in %1 and taken in %2 for every comparison.").arg(listing.quote, listing.quote_major());
+        if (s.price_time > 0)
+            note += tr(" At the price of %1.").arg(val_uf::date_time(s.price_time));
+        if (!profile.same_currency())
+            note += tr(" Market cap converted from %1 to %2 at the spot rate.")
+                        .arg(profile.quote_major(), profile.reporting_major());
+        else if (profile.minor_quote())
+            note += tr(" The price is quoted in %1 and taken in %2 for every comparison.")
+                        .arg(profile.quote, profile.quote_major());
     }
     multiples_note_->setText(note);
+    feed_fair_value();
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1499,6 +1701,8 @@ void EquityValuationTab::clear_results() {
         multiples_note_->clear();
     if (hist_note_)
         hist_note_->clear();
+    past_multiples_.clear();
+    feed_fair_value();
 }
 
 void EquityValuationTab::set_badge(QLabel* badge, const QString& text, const char* tone) {
@@ -1530,6 +1734,7 @@ void EquityValuationTab::changeEvent(QEvent* e) {
     if (e->type() == QEvent::LanguageChange) {
         for (auto it = i18n_labels_.begin(); it != i18n_labels_.end(); ++it)
             it.key()->setText(tr(it.value()));
+        loaded_btn_->setText(tr("BACK TO TODAY'S FIGURES"));
         method_seg_->set_text(QStringLiteral("fcfe"), tr("FCFE · COST OF EQUITY"),
                               tr("Levered free cash flow discounted at the cost of equity → equity value"));
         method_seg_->set_text(QStringLiteral("fcff"), tr("FCFF · WACC"),

@@ -1,4 +1,12 @@
-"""Debt Schedule and Amortization Calculator"""
+"""Debt schedule: interest, scheduled repayment and cash sweep, year by year.
+
+CLI (python debt_schedule.py <command> <args>):
+  analyze <json>  Debt Schedule tab. Keys: senior_debt + senior_rate, sub_debt + sub_rate, revolver + revolver_rate,
+                  ebitda (year 1), ebitda_growth (from year 2), capex (a year), tax_rate, senior_amortization (scheduled
+                  repayment a year, share of the original loan), sweep_pct (share of each year's remaining cash that
+                  repays the senior loan), holding_period (years). Rates and shares are fractions.
+  debt_schedule <structure_json> <cash_flows_json> [sweep]   native positional form (the cash flows are given).
+"""
 import sys
 from pathlib import Path
 from typing import Dict, Any, List
@@ -32,7 +40,7 @@ class DebtSchedule:
             total_mandatory_amort = 0
             for tranche in self.tranches:
                 if year <= tranche.amortization_years:
-                    mandatory = tranche.amount * tranche.mandatory_amortization
+                    mandatory = min(tranche.amount * tranche.mandatory_amortization, tranche_balances[tranche.name])
                     total_mandatory_amort += mandatory
                 else:
                     mandatory = 0
@@ -54,8 +62,9 @@ class DebtSchedule:
                 if tranche.sweep_percentage > 0:
                     sweep_amount = min(
                         cash_available_for_sweep * tranche.sweep_percentage,
-                        tranche_balances[tranche.name]
+                        tranche_balances[tranche.name] - year_data[f'{tranche.name}_mandatory_amort']
                     )
+                    cash_available_for_sweep -= sweep_amount  # each amount repays debt once
                     total_sweep += sweep_amount
                     year_data[f'{tranche.name}_sweep'] = sweep_amount
                 else:
@@ -81,6 +90,55 @@ class DebtSchedule:
             year_data['total_debt_paydown'] = total_mandatory_amort + total_sweep
 
             schedule[year] = year_data
+
+        return schedule
+
+    def calculate_operating_schedule(self, ebitda_projection: List[float], capex: float,
+                                     tax_rate: float) -> Dict[int, Dict[str, Any]]:
+        """Debt schedule from operating figures, where interest, tax and cash follow the balance of each year.
+
+        Interest is charged on the opening balances and lowers the tax (depreciation is taken equal to capex). The
+        cash left after capex, tax and interest pays the scheduled repayments, then each sweeping tranche takes its
+        share of the rest; what remains stays as cash. Negative cash is a gap nothing covers: it is filled before
+        anything is swept again.
+        """
+
+        balances = {t.name: t.amount for t in self.tranches}
+        cash = 0.0
+        schedule = {}
+
+        for year, ebitda in enumerate(ebitda_projection, start=1):
+            opening = sum(balances.values())
+            interest = sum(balances[t.name] * t.interest_rate for t in self.tranches)
+            taxes = max(ebitda - capex - interest, 0.0) * tax_rate
+            cash_flow = ebitda - capex - taxes - interest
+
+            mandatory = 0.0
+            for t in self.tranches:
+                due = min(t.amount * t.mandatory_amortization, balances[t.name]) if year <= t.amortization_years else 0.0
+                balances[t.name] -= due
+                mandatory += due
+            excess = max(cash_flow - mandatory + min(cash, 0.0), 0.0)
+            sweep = 0.0
+            for t in self.tranches:
+                paid = min(excess * t.sweep_percentage, balances[t.name])
+                balances[t.name] -= paid
+                excess -= paid
+                sweep += paid
+            cash += cash_flow - mandatory - sweep
+
+            schedule[year] = {
+                'ebitda': ebitda,
+                'taxes': taxes,
+                'cash_flow_after_interest': cash_flow,
+                'total_debt_beginning': opening,
+                'total_interest_expense': interest,
+                'total_mandatory_amort': mandatory,
+                'total_sweep': sweep,
+                'total_debt_paydown': mandatory + sweep,
+                'total_debt_ending': sum(balances.values()),
+                'cash_ending': cash,
+            }
 
         return schedule
 
@@ -136,9 +194,8 @@ class DebtSchedule:
         }
 
 # ---- service ABI shim (MAAnalyticsService) BEGIN ----
-# The Qt MAAnalyticsService calls `debt_schedule.py analyze <flat-params-json>` (argv length 3). The native form is
-# `debt_schedule debt_structure cash_flows [sweep]`, so a service-style call is translated here and then falls
-# through to the native dispatch. Any other argv shape is untouched.
+# The Qt MAAnalyticsService calls `debt_schedule.py analyze <flat-params-json>` (argv length 3): answered here. The native
+# form `debt_schedule debt_structure cash_flows [sweep]` and any other argv shape fall through to the dispatch in main().
 _SERVICE_COMMANDS = ("analyze",)
 
 
@@ -150,43 +207,88 @@ def _svc_num(p, *keys, default=None):
     return default
 
 
-def _service_argv(argv):
-    import json
-    if len(argv) != 3 or argv[1] not in _SERVICE_COMMANDS:
-        return argv
-    try:
-        p = json.loads(argv[2])
-    except ValueError:
-        return argv
-    if not isinstance(p, dict):
-        return argv
-    senior = _svc_num(p, "senior_debt", default=0.0)
-    sub = _svc_num(p, "sub_debt", default=0.0)
-    revolver = _svc_num(p, "revolver", default=0.0)
-    structure = {
-        "senior": {"amount": senior, "rate": _svc_num(p, "senior_rate", default=0.055), "term": 7},
-        "subordinated": {"amount": sub, "rate": _svc_num(p, "sub_rate", default=0.085), "term": 10},
-        "revolver": {"amount": revolver, "rate": _svc_num(p, "revolver_rate", default=0.04)},
-    }
-    years = int(_svc_num(p, "years", "projection_years", "holding_period", default=7.0))
-    years = min(max(years, 1), 20)
-    ebitda = _svc_num(p, "ebitda", default=0.0)
+def _service_result(p: Dict[str, Any]) -> Dict[str, Any]:
+    ebitda = _svc_num(p, "ebitda")
+    if ebitda is None:
+        raise ValueError("Enter the EBITDA.")
+    years = min(max(int(_svc_num(p, "years", "projection_years", "holding_period", default=7.0)), 1), 20)
     growth = _svc_num(p, "ebitda_growth", default=0.0)
     capex = _svc_num(p, "capex", default=0.0)
     tax_rate = _svc_num(p, "tax_rate", default=0.21)
-    # Interest is approximated at the opening balances (the schedule recomputes it as debt is repaid); cash
-    # taxes at `tax_rate` of EBITDA less capex.
-    interest = (senior * structure["senior"]["rate"] + sub * structure["subordinated"]["rate"]
-                + revolver * structure["revolver"]["rate"])
-    ebitda_by_year = [ebitda * (1.0 + growth) ** i for i in range(years)]
-    cash_flows = {
-        "ebitda": ebitda_by_year,
-        "capex": [capex] * years,
-        "taxes": [max(e - capex, 0.0) * tax_rate for e in ebitda_by_year],
-        "interest_paid": [interest] * years,
+    amortization = _svc_num(p, "senior_amortization", default=0.01)
+    sweep = _svc_num(p, "sweep_pct", "sweep_percentage", default=0.5)
+
+    # No maturity is modelled, so the scheduled repayment runs over the whole schedule.
+    tranches = [
+        DebtTranche(name="Senior", amount=_svc_num(p, "senior_debt", default=0.0),
+                    interest_rate=_svc_num(p, "senior_rate", default=0.055), amortization_years=years,
+                    type="Term Loan B", mandatory_amortization=amortization, sweep_percentage=sweep),
+        DebtTranche(name="Subordinated", amount=_svc_num(p, "sub_debt", default=0.0),
+                    interest_rate=_svc_num(p, "sub_rate", default=0.085), amortization_years=years, type="Subordinated"),
+        DebtTranche(name="Revolver", amount=_svc_num(p, "revolver", default=0.0),
+                    interest_rate=_svc_num(p, "revolver_rate", default=0.04), amortization_years=years, type="Revolver"),
+    ]
+    scheduler = DebtSchedule([t for t in tranches if t.amount > 0])
+    rows = scheduler.calculate_operating_schedule([ebitda * (1.0 + growth) ** i for i in range(years)], capex, tax_rate)
+    totals = scheduler.summarize_debt_paydown(rows)
+    exit_cash = rows[years]["cash_ending"]
+
+    notes = [
+        "Interest is charged on the balance at the start of each year and lowers the tax; depreciation is taken equal to "
+        "capex for the tax. Working capital is taken as unchanged.",
+        "Only the senior loan is repaid before the exit; the subordinated debt and the revolver stay as they are.",
+    ]
+    short = [(year, -row["cash_ending"]) for year, row in rows.items() if row["cash_ending"] < 0]
+    if short:
+        notes.append("The cash does not cover interest, tax, capex and the scheduled repayment: short by {:,.0f} at the end "
+                     "of year {}. No further borrowing is modelled.".format(short[0][1], short[0][0]))
+    return {
+        "schedule": [{
+            "year": year,
+            "ebitda": row["ebitda"],
+            "taxes": row["taxes"],
+            "cash_flow_after_interest": row["cash_flow_after_interest"],
+            "opening": row["total_debt_beginning"],
+            "interest": row["total_interest_expense"],
+            "paydown": row["total_debt_paydown"],
+            "closing": row["total_debt_ending"],
+            "cash": row["cash_ending"],
+        } for year, row in rows.items()],
+        "summary": {
+            "total_debt": totals["initial_debt"],
+            "total_interest": totals["total_interest_paid"],
+            "total_paydown": totals["total_paydown"],
+            "exit_debt": totals["final_debt"],
+            "exit_cash": exit_cash,
+            "exit_net_debt": totals["final_debt"] - exit_cash,
+            "paydown_percentage": totals["paydown_percentage"],
+        },
+        "assumptions": {
+            "ebitda_growth_pct": growth * 100,
+            "tax_rate_pct": tax_rate * 100,
+            "senior_scheduled_repayment_pct": amortization * 100,
+            "senior_cash_sweep_pct": sweep * 100,
+        },
+        "notes": notes,
     }
-    return [argv[0], "debt_schedule", json.dumps(structure), json.dumps(cash_flows),
-            repr(_svc_num(p, "sweep_pct", "sweep_percentage", default=0.5))]
+
+
+def _service_dispatch(argv) -> bool:
+    import json
+    if len(argv) != 3 or argv[1] not in _SERVICE_COMMANDS:
+        return False
+    try:
+        p = json.loads(argv[2])
+    except ValueError:
+        return False
+    if not isinstance(p, dict):
+        return False
+    try:
+        print(json.dumps({"success": True, "data": _service_result(p)}, allow_nan=False))
+    except Exception as e:
+        print(json.dumps({"success": False, "error": str(e), "command": argv[1]}))
+        sys.exit(1)
+    return True
 # ---- service ABI shim (MAAnalyticsService) END ----
 
 
@@ -194,7 +296,8 @@ def main():
     """CLI entry point - outputs JSON for C++ integration"""
     import json
 
-    sys.argv = _service_argv(sys.argv)
+    if _service_dispatch(sys.argv):
+        return
     if len(sys.argv) < 2:
         result = {"success": False, "error": "No command specified. Usage: debt_schedule.py <command> [args...]"}
         print(json.dumps(result))

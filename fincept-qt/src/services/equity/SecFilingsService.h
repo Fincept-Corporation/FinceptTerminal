@@ -48,9 +48,18 @@ class SecFilingsService : public QObject {
     /// Emits section_loaded / section_failed.
     void fetch(const QString& symbol, SecSection section, bool force = false);
 
+    /// The text of one filing (`url` of its document, as in the filings list), split into its
+    /// items; with `old_url`, what changed against that earlier filing instead. Answers with
+    /// document_ready / document_failed under the key returned, from memory when it was read
+    /// lately: a filing never changes.
+    QString read_document(const QString& url, const QString& form, const QString& old_url = {});
+
   signals:
     void section_loaded(fincept::services::equity::SecSectionData data);
     void section_failed(QString symbol, fincept::services::equity::SecSection section, QString error);
+    /// `data`: the "data" object of research_document / research_compare (edgar/reader.py).
+    void document_ready(QString key, QJsonObject data);
+    void document_failed(QString key, QString error);
 
   private:
     explicit SecFilingsService(QObject* parent = nullptr);
@@ -63,6 +72,8 @@ class SecFilingsService : public QObject {
     void run_shared(const QString& key, const QStringList& argv, CommandCallback done);
 
     QHash<QString, QVector<CommandCallback>> waiters_; ///< in-flight requests by cache key
+    QHash<QString, QJsonObject> documents_;            ///< read lately
+    QStringList documents_order_;                      ///< the oldest first
 };
 
 } // namespace fincept::services::equity

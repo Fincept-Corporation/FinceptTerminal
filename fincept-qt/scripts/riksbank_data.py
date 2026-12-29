@@ -17,7 +17,7 @@ Endpoints:
 
 Key series IDs:
   Policy rates:
-    SECBREPOEFF  — Policy rate (repo rate)
+    SECBREPOEFF  — Policy rate (called the repo rate until 8 June 2022)
     SECBDEPOEFF  — Deposit rate
     SECBLENDEFF  — Lending rate
   Exchange rates (SEK per 1 foreign currency unit):
@@ -36,9 +36,12 @@ Returns JSON output for C++ integration.
 
 import sys
 import json
+import re
 import time
 import requests
 import traceback
+
+import fincept_connector as fc
 from typing import Dict, Any, List, Optional
 from datetime import datetime, date, timedelta, timezone
 
@@ -54,36 +57,48 @@ RATE_LIMIT_WAIT = 15   # seconds to wait on 429
 
 SERIES = {
     # Policy rates
-    "SECBREPOEFF":  {"label": "Policy rate (repo)",      "category": "policy_rates"},
+    "SECBREPOEFF":  {"label": "Policy rate",             "category": "policy_rates"},
     "SECBDEPOEFF":  {"label": "Deposit rate",            "category": "policy_rates"},
     "SECBLENDEFF":  {"label": "Lending rate",            "category": "policy_rates"},
     "SECBLIKVEFF":  {"label": "Liquidity facility rate", "category": "policy_rates"},
     "SECBREFEFF":   {"label": "Reference rate",          "category": "policy_rates"},
     # Exchange rates (SEK per 1 foreign currency unit)
-    "SEKUSDPMI":    {"label": "SEK/USD",    "category": "exchange_rates"},
-    "SEKEURPMI":    {"label": "SEK/EUR",    "category": "exchange_rates"},
-    "SEKGBPPMI":    {"label": "SEK/GBP",    "category": "exchange_rates"},
-    "SEKJPYPMI":    {"label": "SEK/JPY",    "category": "exchange_rates"},
-    "SEKNOKPMI":    {"label": "SEK/NOK",    "category": "exchange_rates"},
-    "SEKDKKPMI":    {"label": "SEK/DKK",    "category": "exchange_rates"},
-    "SEKCHFPMI":    {"label": "SEK/CHF",    "category": "exchange_rates"},
-    "SEKCNYPMI":    {"label": "SEK/CNY",    "category": "exchange_rates"},
-    "SEKCADPMI":    {"label": "SEK/CAD",    "category": "exchange_rates"},
-    "SEKAUDPMI":    {"label": "SEK/AUD",    "category": "exchange_rates"},
-    "SEKKIX92":     {"label": "KIX index",  "category": "exchange_rates"},
+    "SEKUSDPMI":    {"label": "SEK per 1 USD",    "category": "exchange_rates"},
+    "SEKEURPMI":    {"label": "SEK per 1 EUR",    "category": "exchange_rates"},
+    "SEKGBPPMI":    {"label": "SEK per 1 GBP",    "category": "exchange_rates"},
+    "SEKJPYPMI":    {"label": "SEK per 1 JPY",    "category": "exchange_rates"},
+    "SEKNOKPMI":    {"label": "SEK per 1 NOK",    "category": "exchange_rates"},
+    "SEKDKKPMI":    {"label": "SEK per 1 DKK",    "category": "exchange_rates"},
+    "SEKCHFPMI":    {"label": "SEK per 1 CHF",    "category": "exchange_rates"},
+    "SEKCNYPMI":    {"label": "SEK per 1 CNY",    "category": "exchange_rates"},
+    "SEKCADPMI":    {"label": "SEK per 1 CAD",    "category": "exchange_rates"},
+    "SEKAUDPMI":    {"label": "SEK per 1 AUD",    "category": "exchange_rates"},
+    "SEKKIX92":     {"label": "KIX index, krona per basket (18 Nov 1992=100)", "category": "krona_index"},
     # Treasury bills
-    "SETB1MBENCHC": {"label": "SE T-bill 1 Month",  "category": "treasury_bills"},
-    "SETB3MBENCH":  {"label": "SE T-bill 3 Months", "category": "treasury_bills"},
-    "SETB6MBENCH":  {"label": "SE T-bill 6 Months", "category": "treasury_bills"},
+    "SETB1MBENCHC": {"label": "Treasury bill, 1 month",  "category": "treasury_bills"},
+    "SETB3MBENCH":  {"label": "Treasury bill, 3 months", "category": "treasury_bills"},
+    "SETB6MBENCH":  {"label": "Treasury bill, 6 months", "category": "treasury_bills"},
     # Government bond yields
-    "SEGVB2YC":     {"label": "SE GVB 2 Year",  "category": "govt_bonds"},
-    "SEGVB5YC":     {"label": "SE GVB 5 Year",  "category": "govt_bonds"},
-    "SEGVB7YC":     {"label": "SE GVB 7 Year",  "category": "govt_bonds"},
-    "SEGVB10YC":    {"label": "SE GVB 10 Year", "category": "govt_bonds"},
+    "SEGVB2YC":     {"label": "Government bond, 2 years",  "category": "govt_bonds"},
+    "SEGVB5YC":     {"label": "Government bond, 5 years",  "category": "govt_bonds"},
+    "SEGVB7YC":     {"label": "Government bond, 7 years",  "category": "govt_bonds"},
+    "SEGVB10YC":    {"label": "Government bond, 10 years", "category": "govt_bonds"},
     # Mortgage bonds
-    "SEMB2YCACOMB": {"label": "SE Mortgage Bond 2 Year", "category": "mortgage_bonds"},
-    "SEMB5YCACOMB": {"label": "SE Mortgage Bond 5 Year", "category": "mortgage_bonds"},
+    "SEMB2YCACOMB": {"label": "Mortgage bond, 2 years", "category": "mortgage_bonds"},
+    "SEMB5YCACOMB": {"label": "Mortgage bond, 5 years", "category": "mortgage_bonds"},
 }
+
+
+def _describe(series_id: str) -> Dict[str, str]:
+    """Label, category and unit of a series; an exchange rate explains itself by its id."""
+    info = SERIES.get(series_id, {})
+    fx   = re.fullmatch(r"SEK([A-Z]{3})PMI", series_id)
+    unit = "SEK" if fx else ("%" if info and info["category"] != "krona_index" else "")
+    return {
+        "label":    info.get("label") or (f"SEK per 1 {fx.group(1)}" if fx else series_id),
+        "category": info.get("category") or ("exchange_rates" if fx else ""),
+        "unit":     unit,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -140,7 +155,7 @@ class RiksbankWrapper:
             time.sleep(retry_after)
             return self._get(path, retries - 1)
         resp.raise_for_status()
-        return resp.json()
+        return resp.json() if resp.status_code != 204 else None
 
     def _fetch_series(self, series_id: str,
                       from_date: Optional[str] = None,
@@ -158,13 +173,16 @@ class RiksbankWrapper:
             if isinstance(raw, dict) and raw.get("statusCode"):
                 return RiksbankError(path, raw.get("message", str(raw)),
                                      raw.get("statusCode")).to_dict()
+            if not raw:  # HTTP 204, for an unknown series id as well as for a period without values
+                return RiksbankError(series_id, f"The Riksbank has no observations of '{series_id}' in this period. "
+                                                "The 'catalogue' command lists its series.").to_dict()
             rows = [{"date": r["date"], "value": r.get("value")} for r in raw]
-            info = SERIES.get(series_id, {})
+            info = _describe(series_id)
             return {
                 "success":    True,
                 "series_id":  series_id,
-                "label":      info.get("label", series_id),
-                "category":   info.get("category", ""),
+                **{k: v for k, v in info.items() if v},
+                "series_names": {"value": info["label"]},
                 "from_date":  from_date,
                 "to_date":    to_date or rows[-1]["date"] if rows else None,
                 "data":       rows,
@@ -173,9 +191,9 @@ class RiksbankWrapper:
                 "url":        f"{BASE_URL}/{path}",
                 "timestamp":  int(datetime.now(timezone.utc).timestamp()),
             }
-        except requests.exceptions.HTTPError as e:
+        except requests.exceptions.RequestException as e:
             sc = e.response.status_code if e.response is not None else None
-            return RiksbankError(series_id, str(e), sc).to_dict()
+            return RiksbankError(series_id, fc.request_error("The Riksbank", e), sc).to_dict()
         except Exception as e:
             return RiksbankError(series_id, str(e)).to_dict()
 
@@ -208,10 +226,16 @@ class RiksbankWrapper:
             if delay and sid != series_ids[-1]:
                 time.sleep(delay)
 
-        rows = sorted(wide.values(), key=lambda x: x["date"])
+        if errors and not fetched:
+            return RiksbankError(", ".join(series_ids), errors[0]).to_dict()
+
+        rows  = sorted(wide.values(), key=lambda x: x["date"])
+        units = {_describe(sid)["unit"] for sid in fetched}
         return {
             "success":   True,
             "series":    fetched,
+            "series_names": {sid: _describe(sid)["label"] for sid in fetched},
+            **({"unit": units.pop()} if len(units) == 1 and "" not in units else {}),
             "errors":    errors,
             "from_date": from_date,
             "to_date":   to_date,
@@ -227,7 +251,7 @@ class RiksbankWrapper:
 
     def get_policy_rate(self, from_date: Optional[str] = None,
                         to_date: Optional[str] = None) -> Dict[str, Any]:
-        """Policy rate (repo rate) history."""
+        """Policy rate history (called the repo rate until 8 June 2022)."""
         return self._fetch_series("SECBREPOEFF", from_date, to_date)
 
     def get_policy_rates_all(self, from_date: Optional[str] = None,
@@ -292,9 +316,9 @@ class RiksbankWrapper:
                 "source":    "Sveriges Riksbank",
                 "timestamp": int(datetime.now(timezone.utc).timestamp()),
             }
-        except requests.exceptions.HTTPError as e:
+        except requests.exceptions.RequestException as e:
             sc = e.response.status_code if e.response is not None else None
-            return RiksbankError("Series", str(e), sc).to_dict()
+            return RiksbankError("Series", fc.request_error("The Riksbank", e), sc).to_dict()
         except Exception as e:
             return RiksbankError("Series", str(e)).to_dict()
 
@@ -346,7 +370,7 @@ class RiksbankWrapper:
 # ---------------------------------------------------------------------------
 
 COMMANDS = {
-    "policy_rate":  "[from_date] [to_date]              — Policy rate (repo rate) history",
+    "policy_rate":  "[from_date] [to_date]              — Policy rate history",
     "policy_all":   "[from_date] [to_date]              — Policy/deposit/lending rates",
     "fx":           "[currencies] [from_date] [to_date] — SEK exchange rates (multi)",
     "fx_single":    "<currency> [from_date] [to_date]   — SEK rate for one currency",

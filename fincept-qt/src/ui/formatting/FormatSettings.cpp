@@ -49,7 +49,7 @@ QLocale fmtsettings_with_grouping(QLocale locale) {
 }
 
 Compact fmtsettings_normalise_compact(Compact c) {
-    return (c == Compact::KMB || c == Compact::LakhCrore) ? c : Compact::Auto;
+    return (c == Compact::KMB || c == Compact::LakhCrore || c == Compact::Myriad) ? c : Compact::Auto;
 }
 
 QString fmtsettings_compact_to_string(Compact c) {
@@ -58,6 +58,8 @@ QString fmtsettings_compact_to_string(Compact c) {
             return QStringLiteral("kmb");
         case Compact::LakhCrore:
             return QStringLiteral("lakh_crore");
+        case Compact::Myriad:
+            return QStringLiteral("myriad");
         default:
             return QStringLiteral("auto");
     }
@@ -68,6 +70,8 @@ Compact fmtsettings_compact_from_string(const QString& s) {
         return Compact::KMB;
     if (s == QLatin1String("lakh_crore"))
         return Compact::LakhCrore;
+    if (s == QLatin1String("myriad"))
+        return Compact::Myriad;
     return Compact::Auto;
 }
 
@@ -442,11 +446,18 @@ bool FormatSettings::set_fixed_timezone(const QByteArray& iana_id) {
 
 QTimeZone FormatSettings::display_zone(const QTimeZone& exchange_tz) const {
     TimeZoneMode mode;
-    QByteArray fixed;
+    QTimeZone fixed;
     {
         QMutexLocker lock(&mutex_);
         mode = v_.tz_mode;
-        fixed = v_.fixed_tz;
+        if (mode == TimeZoneMode::Fixed) {
+            // By id a zone is read from the system's tables: too slow for every time in a table.
+            if (fixed_zone_id_ != v_.fixed_tz) {
+                fixed_zone_ = QTimeZone(v_.fixed_tz);
+                fixed_zone_id_ = v_.fixed_tz;
+            }
+            fixed = fixed_zone_;
+        }
     }
     switch (mode) {
         case TimeZoneMode::UTC:
@@ -455,12 +466,10 @@ QTimeZone FormatSettings::display_zone(const QTimeZone& exchange_tz) const {
             if (exchange_tz.isValid())
                 return exchange_tz;
             break;
-        case TimeZoneMode::Fixed: {
-            const QTimeZone tz(fixed);
-            if (tz.isValid())
-                return tz;
+        case TimeZoneMode::Fixed:
+            if (fixed.isValid())
+                return fixed;
             break;
-        }
         case TimeZoneMode::Local:
             break;
     }

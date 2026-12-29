@@ -40,15 +40,29 @@ QVector<DataGridColumn> ma_grid_columns(MaDealGrid::Kind kind) {
             auto value = DataGridColumn::number(QStringLiteral("deal_value"),
                                                 QCoreApplication::translate("MaDealGrid", "VALUE (MILLIONS)"), 0);
             value.tooltip = QCoreApplication::translate("MaDealGrid", "Deal value in millions (68700 = 68.7 billion)");
-            return {DataGridColumn::text(QStringLiteral("acquirer"), QCoreApplication::translate("MaDealGrid", "ACQUIRER"), true),
-                    DataGridColumn::text(QStringLiteral("target"), QCoreApplication::translate("MaDealGrid", "TARGET"), true),
+            auto premium = pct(QStringLiteral("premium"), QCoreApplication::translate("MaDealGrid", "PREMIUM %"));
+            premium.tooltip = QCoreApplication::translate(
+                "MaDealGrid", "Percent: 45.3 means 45.3%. Leave it blank when unknown: blank deals are left out of the "
+                              "averages, 0 counts as a deal without a premium.");
+            auto synergies =
+                DataGridColumn::number(QStringLiteral("synergies"),
+                                       QCoreApplication::translate("MaDealGrid", "SYNERGIES (MILLIONS)"), 0, false);
+            synergies.tooltip =
+                QCoreApplication::translate("MaDealGrid", "Announced yearly synergies in millions, blank "
+                                                          "when none were announced");
+            return {DataGridColumn::text(QStringLiteral("acquirer"),
+                                         QCoreApplication::translate("MaDealGrid", "ACQUIRER"), true),
+                    DataGridColumn::text(QStringLiteral("target"), QCoreApplication::translate("MaDealGrid", "TARGET"),
+                                         true),
                     value,
-                    pct(QStringLiteral("premium"), QCoreApplication::translate("MaDealGrid", "PREMIUM %")),
+                    premium,
                     mult(QStringLiteral("ev_revenue"), QCoreApplication::translate("MaDealGrid", "EV/REV")),
                     mult(QStringLiteral("ev_ebitda"), QCoreApplication::translate("MaDealGrid", "EV/EBITDA")),
                     pct(QStringLiteral("cash_pct"), QCoreApplication::translate("MaDealGrid", "CASH %")),
                     pct(QStringLiteral("stock_pct"), QCoreApplication::translate("MaDealGrid", "STOCK %")),
-                    DataGridColumn::text(QStringLiteral("industry"), QCoreApplication::translate("MaDealGrid", "INDUSTRY"), false),
+                    DataGridColumn::text(QStringLiteral("industry"),
+                                         QCoreApplication::translate("MaDealGrid", "INDUSTRY"), false),
+                    synergies,
                     source};
         }
         case MaDealGrid::Kind::Precedent: {
@@ -311,14 +325,21 @@ QJsonObject MaDealGrid::row_from_deal(const QJsonObject& d) const {
     const double value = ma_grid_num(d, "deal_value");
     put("ev_revenue", ma_grid_num(d, "ev_revenue"));
     put("ev_ebitda", ma_grid_num(d, "ev_ebitda"));
-    put("premium", ma_grid_num(d, "premium_1day"));
+    // Unknown is null in the database, so a stored 0 % is a deal without a premium.
+    if (const double premium = ma_grid_num(d, "premium_1day"); std::isfinite(premium))
+        o.insert(QStringLiteral("premium"), premium);
     if (kind_ == Kind::Comparison) {
         put("deal_value", value / 1e6);
+        put("synergies", ma_grid_num(d, "synergies_disclosed") / 1e6);
         const double cash = ma_grid_num(d, "cash_percentage");
-        if (std::isfinite(cash)) {
+        const double stock = ma_grid_num(d, "stock_percentage");
+        if (std::isfinite(cash))
             o.insert(QStringLiteral("cash_pct"), cash);
-            o.insert(QStringLiteral("stock_pct"), 100.0 - cash);
-        }
+        // What is not cash need not be stock (notes, earn-outs): derived only for an all-cash deal.
+        if (std::isfinite(stock))
+            o.insert(QStringLiteral("stock_pct"), stock);
+        else if (cash >= 100.0)
+            o.insert(QStringLiteral("stock_pct"), 0.0);
         const QString industry = d.value(QStringLiteral("industry")).toString();
         if (!industry.isEmpty())
             o.insert(QStringLiteral("industry"), industry);

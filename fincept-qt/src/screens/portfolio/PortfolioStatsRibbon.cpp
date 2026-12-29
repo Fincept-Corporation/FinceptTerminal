@@ -3,6 +3,7 @@
 
 #include "screens/portfolio/PortfolioFormat.h"
 #include "services/portfolio/PortfolioPerformance.h"
+#include "services/portfolio/PortfolioService.h"
 #include "storage/repositories/SettingsRepository.h"
 #include "ui/formatting/FormatWidgets.h"
 #include "ui/theme/Theme.h"
@@ -238,9 +239,11 @@ void PortfolioStatsRibbon::render_summary() {
     if (s.valued_positions == 0) {
         // sub label / tooltip set above
     } else if (!pfmt::fx_split_shown(s)) {
-        // Split off in Settings, or nothing held in a foreign currency: one P&L figure.
-        upnl_->set_sub_label(upnl_pct);
-        upnl_->set_tooltip_text(tr("Unrealised P&L of open positions in %1.").arg(ccy));
+        // Split off in Settings, nothing held in a foreign currency, or no FX part in it: one P&L figure.
+        const QString at_spot = pfmt::cost_at_spot_line(s);
+        upnl_->set_sub_label(at_spot.isEmpty() ? upnl_pct : tr("%1 · without FX moves").arg(upnl_pct));
+        upnl_->set_tooltip_text(tr("Unrealised P&L of open positions in %1.").arg(ccy) +
+                                (at_spot.isEmpty() ? QString() : QLatin1Char('\n') + at_spot));
     } else if (std::isfinite(s.total_fx_pnl) && std::isfinite(s.total_price_pnl)) {
         upnl_->set_sub_label(tr("%1 · Price %2 · FX %3")
                                  .arg(upnl_pct, pfmt::smoney_c(s.total_price_pnl, ccy),
@@ -250,9 +253,10 @@ void PortfolioStatsRibbon::render_summary() {
                                     .arg(ccy));
     } else {
         upnl_->set_sub_label(tr("%1 · FX split unavailable").arg(upnl_pct));
-        upnl_->set_tooltip_text(tr("Some positions have no trade-date FX rate (cost converted at today's rate), so the "
-                                   "P&L cannot be split into price and currency effects. Record the FX rate on the "
-                                   "BUY rows to enable it."));
+        upnl_->set_tooltip_text(
+            tr("The P&L cannot be split into price and currency effects: some positions have no FX "
+               "rate for the day of the purchase (record it on the BUY rows to enable the split), or "
+               "were paid for in another currency."));
     }
 
     // ── REALISED + INCOME ───────────────────────────────────────────────────
@@ -263,13 +267,20 @@ void PortfolioStatsRibbon::render_summary() {
     real_->set_sub_label(tr("Realised %1 · Income %2")
                              .arg(pfmt::smoney_c(s.total_realized_pnl, ccy),
                                   pfmt::money_c(s.total_dividends + s.total_interest, ccy)));
-    real_->set_tooltip_text(tr("Realised P&L (%1 lot relief): short-term %2, long-term %3.\n"
-                               "Dividends (net of withholding): %4. Interest: %5.\n"
-                               "Fees paid: %6. Taxes paid: %7.")
-                                .arg(s.portfolio.lot_method, pfmt::smoney(s.realized_short_term, ccy),
-                                     pfmt::smoney(s.realized_long_term, ccy), pfmt::money(s.total_dividends, ccy),
-                                     pfmt::money(s.total_interest, ccy), pfmt::money(s.total_fees, ccy),
-                                     pfmt::money(s.total_taxes, ccy)));
+    const auto rules = services::PortfolioService::instance().tax_rules(s.portfolio.id);
+    QString realised =
+        tr("Realised P&L (%1 lot relief): %2.").arg(s.portfolio.lot_method, pfmt::smoney(s.total_realized_pnl, ccy));
+    if (rules.long_term.unit != portfolio::HoldingRule::Unit::None)
+        realised += QLatin1Char('\n') +
+                    tr("Short-term %1, long-term %2 (an estimate, see TAX LOTS).")
+                        .arg(pfmt::smoney(s.realized_short_term, ccy), pfmt::smoney(s.realized_long_term, ccy));
+    if (s.realized_undated != 0)
+        realised += QLatin1Char('\n') +
+                    tr("Of units whose purchase date is not known: %1.").arg(pfmt::smoney(s.realized_undated, ccy));
+    real_->set_tooltip_text(realised + QLatin1Char('\n') +
+                            tr("Dividends (net of withholding): %1. Interest: %2.\nFees paid: %3. Taxes paid: %4.")
+                                .arg(pfmt::money(s.total_dividends, ccy), pfmt::money(s.total_interest, ccy),
+                                     pfmt::money(s.total_fees, ccy), pfmt::money(s.total_taxes, ccy)));
 
     // ── CASH ─────────────────────────────────────────────────────────────────
     cash_->set_state(State::Normal);
@@ -287,11 +298,21 @@ void PortfolioStatsRibbon::render_summary() {
         cash_->set_value(pfmt::money(s.cash_value, ccy));
         cash_->set_sub_label(s.cash_in_nav ? tr("in NAV") : tr("not in NAV"));
         QStringList lines;
-        for (auto it = s.cash_balances.constBegin(); it != s.cash_balances.constEnd(); ++it)
+        bool debt = false;
+        for (auto it = s.cash_balances.constBegin(); it != s.cash_balances.constEnd(); ++it) {
             lines << pfmt::money(it.value(), it.key());
-        cash_->set_tooltip_text(lines.isEmpty() ? tr("No cash balances.")
-                                                : tr("Cash balances:\n%1").arg(lines.join(QLatin1Char('\n'))));
-        cash_->set_tone(std::isfinite(s.cash_value) && s.cash_value < 0 ? Tone::Warning : Tone::Neutral);
+            debt = debt || (s.cash_in_nav && it.value() <= -portfolio::kCashEps);
+        }
+        QString tip =
+            lines.isEmpty() ? tr("No cash balances.") : tr("Cash balances:\n%1").arg(lines.join(QLatin1Char('\n')));
+        if (debt)
+            tip +=
+                QStringLiteral("\n\n") +
+                tr("More was spent than the ledger shows coming in. A balance below zero counts as borrowed money: "
+                   "record what was paid in as a deposit (CASH), or have Portfolio Settings add the missing deposits. "
+                   "An exchange between two currencies is a withdrawal in one and a deposit in the other.");
+        cash_->set_tooltip_text(tip);
+        cash_->set_tone(debt ? Tone::Warning : Tone::Neutral);
     }
 }
 

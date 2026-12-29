@@ -78,7 +78,7 @@ class ProFormaBuilder:
         pf_cogs = (self.acquirer.cogs + self.target.cogs) * scale
         pf_gross_profit = pf_revenue - pf_cogs
 
-        pf_sg_a = (self.acquirer.sg_a + self.target.sg_a) * scale - (self.synergies * synergy_realization * 0.6)
+        pf_sg_a = (self.acquirer.sg_a + self.target.sg_a) * scale - self.synergies * synergy_realization
         pf_r_d = (self.acquirer.r_d + self.target.r_d) * scale
         pf_depreciation = (self.acquirer.depreciation + self.target.depreciation) * scale
 
@@ -125,15 +125,15 @@ class ProFormaBuilder:
         """Build pro forma balance sheet"""
 
         pf_cash = self.acquirer.cash + self.target.cash - self.deal_structure.get('cash_used', 0)
-        pf_total_assets = self.acquirer.total_assets + self.target.total_assets + self.goodwill
+        pf_total_assets = (self.acquirer.total_assets + self.target.total_assets + self.goodwill
+                           - self.deal_structure.get('cash_used', 0))
 
         pf_debt = self.acquirer.debt + self.target.debt + self.new_debt
         pf_total_liabilities = self.acquirer.total_liabilities + self.target.total_liabilities + self.new_debt
 
         equity_issuance = self.new_shares_issued * self.deal_structure.get('acquirer_stock_price', 0)
-        pf_shareholders_equity = (self.acquirer.shareholders_equity +
-                                 equity_issuance +
-                                 self.target.shareholders_equity)
+        # The target's own equity is eliminated: the price paid for it is in the goodwill.
+        pf_shareholders_equity = self.acquirer.shareholders_equity + equity_issuance
 
         return {
             'cash': pf_cash,
@@ -207,27 +207,24 @@ class ProFormaBuilder:
             'status': 'Accretive' if is_accretive else 'Dilutive'
         }
 
-    def calculate_breakeven_synergies(self) -> float:
-        """Calculate synergies needed for EPS neutral deal"""
+    def calculate_breakeven_synergies(self) -> Optional[float]:
+        """Run-rate synergies at which year-1 EPS equals the acquirer's own (0 when it does without any;
+        None when the schedule realises nothing in year 1)."""
 
+        realization = self._get_synergy_realization(1)
+        if not realization:
+            return None
         original_synergies = self.synergies
-        low, high = 0, original_synergies * 5
-
-        while high - low > 0.01e6:
-            mid = (low + high) / 2
-            self.synergies = mid
-
-            result = self.calculate_accretion_dilution()
-
-            if result['eps_change'] < 0:
-                low = mid
-            else:
-                high = mid
-
-        breakeven = (low + high) / 2
+        self.synergies = 0
+        without = self.build_pro_forma_income_statement(year=1)
         self.synergies = original_synergies
 
-        return breakeven
+        # Synergies add to pre-tax profit one for one; a loss is not taxed here, a profit is.
+        net_income = self.acquirer.eps * without['shares_outstanding']
+        tax_rate = self.deal_structure.get('tax_rate', 0.21)
+        needed_ebt = net_income / (1 - tax_rate) if net_income > 0 else net_income
+
+        return max(0.0, (needed_ebt - without['ebt']) / realization)
 
     def compare_standalone_vs_proforma(self) -> Dict[str, Any]:
         """Compare standalone vs pro forma metrics"""

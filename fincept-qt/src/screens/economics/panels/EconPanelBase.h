@@ -44,6 +44,7 @@
 #include <QJsonArray>
 #include <QLabel>
 #include <QListWidget>
+#include <QPair>
 #include <QPointF>
 #include <QPointer>
 #include <QPushButton>
@@ -72,7 +73,11 @@ namespace fincept::screens {
 namespace econ_table {
 struct Analysis;
 class EconPageModel;
+struct Comparable;
 } // namespace econ_table
+
+class PeerComparisonPanel;
+class SeriesInsightView;
 
 class EconPanelBase : public QWidget {
     Q_OBJECT
@@ -101,6 +106,9 @@ class EconPanelBase : public QWidget {
     /// Compact number for cards/labels: 21.43T / 2.14B / 3.51M / 12,345 / 310.326.
     static QString format_number(double v);
 
+    /// The English text of a list entry (add_choice), or its text when it has no other.
+    static QString english_text(const QListWidgetItem* item);
+
     /// The worker pool of the economics panels (row analysis, sorts, exports, offload()): two
     /// threads, shared by every panel.
     static QThreadPool* worker_pool();
@@ -120,9 +128,15 @@ class EconPanelBase : public QWidget {
         QString source;       // attribution; empty: the panel's default source
         QString last_updated; // the provider's own revision / release stamp, when it gives one
         QString note;         // short extra caveat shown on the provenance line
-        int percent = -1;     // 1: values are rates/percentages (changes in pp), 0: levels, -1: infer
+        int percent = -1;     // 1: rates/percentages (changes in pp), 0: levels (relative changes),
+                              // 2: levels that move by points (a PMI), -1: infer
         QString value_column; // column the stat cards summarise; empty: auto
+        QString value_label;  // that column in words; empty: its own name, unless that is just "value"
         QDate stats_cutoff;   // observations dated after this are projections — kept out of the cards
+        QDate requested_to;   // last day the user asked for: a series ending there has not "stopped"
+        QStringList chart_columns; // 2 to 8 columns drawn as a line each; empty: value_column alone
+        bool mixed_units = false;  // columns in different units: never drawn on one axis by themselves
+        QJsonObject history;       // econ_table::yearly_history(), where the table shows fewer years than came
     };
 
     // ── Subclass API ──────────────────────────────────────────────────────────
@@ -267,6 +281,11 @@ class EconPanelBase : public QWidget {
     int add_content_page(QWidget* page);
     /// Switch the content stack to a page returned by add_content_page() — the query's result.
     void show_content_page(int index);
+    /// Add a page of the panel's own beside RESULT and IN CONTEXT. `feed` receives the rows of every table
+    /// shown (as passed to display(), a remembered result too) and returns whether the page has something
+    /// to say about them: its button is there only then. Returns its number for name_insight_page().
+    int add_insight_page(const QString& name, QWidget* page, std::function<bool(const QJsonArray& rows)> feed);
+    void name_insight_page(int page, const QString& name); ///< after a language change
     /// Parent for subclass content pages (inside the results pane).
     QWidget* content_host() const;
 
@@ -308,6 +327,16 @@ class EconPanelBase : public QWidget {
     static QString ctrl_label_style();   // toolbar control labels ("YEARS", "PRESET")
     QString list_style() const;          // QListWidget using source accent color
     static QString notice_style();       // warning/info notice label
+    // ── Texts of the panels' tables in the user's language ────────────────────
+    // Dataset, indicator and country names, column names and units stay English in the tables, the rows
+    // and the CSV; what shows them translates.
+    /// `english` in the user's language: as a whole, else part by part ("BCB: Selic Target Rate (% p.a.)").
+    static QString shown_text(const QString& english);
+    /// Adds an entry that shows `english` in the user's language, also after a language change. Its English
+    /// text stays with it: it is what is remembered across restarts (english_text()).
+    static void add_choice(QComboBox* combo, const QString& english, const QVariant& data = {});
+    static QListWidgetItem* add_choice(QListWidget* list, const QString& english, const QVariant& data);
+
     /// Fixed width for a toolbar input sized for its text: `design_px` at the default font size,
     /// widened in step with the user's font size (and re-applied when it changes) so text never clips.
     static void set_text_width(QWidget* w, int design_px);
@@ -357,6 +386,8 @@ class EconPanelBase : public QWidget {
     /// result is delivered to the pane once applied, and dropped if the query is cancelled).
     void start_table_analysis(const QJsonObject& table, quint64 live_run);
     void apply_table(const std::shared_ptr<const econ_table::Analysis>& analysis);
+    /// COMPARE: there while the result holds three or more countries (or columns of one unit).
+    void apply_comparable(const std::shared_ptr<const econ_table::Comparable>& comparable);
     void apply_stats();
     void apply_chart();
     /// Re-thin the chart lines for the visible x range (zoom / pan / resize).
@@ -366,6 +397,8 @@ class EconPanelBase : public QWidget {
     void render_page();
     void refresh_provenance();
     void apply_stats_visibility();
+    /// What the cards and a single chart line show, in words ("" = the title says it).
+    QString value_name() const;
     void request_sort(int column, Qt::SortOrder order);
     void copy_rows(bool selection_only);
     QString default_source() const;
@@ -379,6 +412,10 @@ class EconPanelBase : public QWidget {
     QWidget* title_bar_ = nullptr;
     ui::AutoLoadPane* pane_ = nullptr; // results area: remembered result / skeleton / preview / setup / error
     QStackedWidget* stack_ = nullptr;  // 0 = chart + table + pager, >= 1 = subclass content pages
+    SeriesInsightView* insight_ = nullptr;   // around page 0: the result, or what it says as a whole
+    PeerComparisonPanel* compare_ = nullptr; // built with the first result that can be compared
+    int compare_page_ = -1;
+    QVector<QPair<int, std::function<bool(const QJsonArray&)>>> insight_feeds_; // page number -> its feed
     QLabel* asof_lbl_ = nullptr;       // "as of 14:02 · refreshing…" (kept by the pane)
     QTableView* table_ = nullptr;
     econ_table::EconPageModel* model_ = nullptr; // the page of rows the table shows
@@ -391,6 +428,7 @@ class EconPanelBase : public QWidget {
     QLabel* row_count_ = nullptr;
     QLabel* meta_lbl_ = nullptr;
     QLabel* banner_lbl_ = nullptr;
+    QLabel* stopped_lbl_ = nullptr; // "newer figures would normally be out": the series may have ended
     ui::PaginationBar* pager_ = nullptr;
 
     // Stat-card title / sub labels (cached for retranslateUi)

@@ -285,11 +285,9 @@ void GeopoliticsScreen::retranslateUi() {
     if (next_page_btn_)
         next_page_btn_->setText(tr("NEXT ▶"));
     update_pager();
-    if (legend_title_)
-        legend_title_->setText(tr("LEGEND"));
-    // Combo's first row is the fixed "All Categories" entry (others are data).
-    if (category_combo_ && category_combo_->count() > 0)
-        category_combo_->setItemText(0, tr("All Categories"));
+    update_count_scope();
+    // The counts in the rows say what they are counts of: written again in the new language.
+    fill_category_combo(have_categories_ ? last_categories_ : page_categories_);
 
     // Status bar — static label keys (values are tech/brand identifiers).
     if (status_source_lbl_)
@@ -448,12 +446,12 @@ void GeopoliticsScreen::wire_relationship_panel() {
 // ── Top Bar ──────────────────────────────────────────────────────────────────
 QWidget* GeopoliticsScreen::build_top_bar() {
     auto* bar = new QWidget(this);
-    bar->setMinimumHeight(48);
+    bar->setMinimumHeight(30);
     bar->setStyleSheet(
         QString("background:%1; border-bottom:1px solid %2;").arg(ui::colors::BG_RAISED(), ui::colors::BORDER_DIM()));
 
     auto* hl = new QHBoxLayout(bar);
-    hl->setContentsMargins(16, 0, 16, 0);
+    hl->setContentsMargins(16, 3, 16, 3);
     hl->setSpacing(12);
 
     struct TabDef {
@@ -640,7 +638,9 @@ QWidget* GeopoliticsScreen::build_filter_panel(QWidget* parent) {
     vl->addWidget(sep);
     vl->addSpacing(6);
 
-    legend_title_ = new QLabel(tr("LEGEND"), panel);
+    legend_title_ = new QLabel(panel);
+    legend_title_->setWordWrap(true);
+    update_count_scope();
     legend_title_->setStyleSheet(
         QString("color:%1; font-size:%2px; font-weight:700; font-family:%3; letter-spacing:1px;")
             .arg(ui::colors::TEXT_TERTIARY())
@@ -1022,6 +1022,7 @@ void GeopoliticsScreen::apply_page_reference(const QVector<NewsEvent>& events) {
     std::sort(page_categories_.begin(), page_categories_.end(),
               [](const UniqueCategory& a, const UniqueCategory& b) { return a.event_count > b.event_count; });
     page_event_count_ = static_cast<int>(events.size());
+    update_count_scope();
 
     // Paid reference lists win wherever they are loaded.
     if (!have_categories_) {
@@ -1042,6 +1043,18 @@ void GeopoliticsScreen::apply_page_reference(const QVector<NewsEvent>& events) {
         relationship_panel_->set_page_statistics(page_countries_, page_categories_, page_event_count_);
 }
 
+void GeopoliticsScreen::update_count_scope() {
+    if (!legend_title_)
+        return;
+    // The same rows first count the page on screen, then (paid lists loaded) every event of the feed.
+    if (have_categories_)
+        legend_title_->setText(tr("LEGEND · EVENTS IN THE WHOLE FEED"));
+    else if (page_event_count_ > 0)
+        legend_title_->setText(tr("LEGEND · EVENTS ON THIS PAGE"));
+    else
+        legend_title_->setText(tr("LEGEND"));
+}
+
 void GeopoliticsScreen::fill_category_combo(const QVector<UniqueCategory>& cats) {
     if (!category_combo_)
         return;
@@ -1051,9 +1064,10 @@ void GeopoliticsScreen::fill_category_combo(const QVector<UniqueCategory>& cats)
     const QSignalBlocker block(category_combo_);
     category_combo_->clear();
     category_combo_->addItem(tr("All Categories"), "");
+    const QString item = have_categories_ ? tr("%1 (%2 in the feed)") : tr("%1 (%2 on this page)");
     for (const auto& c : cats)
         category_combo_->addItem(
-            QString("%1 (%2)").arg(services::geo::pretty_category(c.category)).arg(c.event_count), c.category);
+            item.arg(services::geo::pretty_category(c.category), QLocale().toString(c.event_count)), c.category);
     if (!prev.isEmpty()) {
         int idx = category_combo_->findData(prev);
         if (idx < 0) {
@@ -1247,6 +1261,7 @@ void GeopoliticsScreen::on_categories_loaded(QVector<services::geo::UniqueCatego
         if (relationship_panel_)
             relationship_panel_->set_stats_loading(false);
     }
+    update_count_scope();
     fill_category_combo(cats);
     rebuild_legend(cats);
 }
@@ -1319,7 +1334,9 @@ void GeopoliticsScreen::rebuild_legend(const QVector<services::geo::UniqueCatego
         restyle();
 
         if (c.event_count > 0) {
-            auto* cnt = new QLabel(QString::number(c.event_count), row);
+            auto* cnt = new QLabel(QLocale().toString(c.event_count), row);
+            cnt->setToolTip(have_categories_ ? tr("Events of this category in the whole feed")
+                                             : tr("Events of this category on the page shown"));
             cnt->setStyleSheet(QString("color:%1; font-size:%2px; font-family:%3; font-weight:700;"
                                        "background:%4; border:1px solid %5;"
                                        "padding:1px 5px;")

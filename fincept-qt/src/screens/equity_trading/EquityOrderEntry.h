@@ -3,7 +3,9 @@
 
 #include "trading/BrokerInterface.h"
 #include "trading/OptionsStrategyBuilder.h"
+#include "trading/OrderTemplate.h"
 #include "trading/TradingTypes.h"
+#include "trading/charges/TradeCharges.h"
 
 #include <QComboBox>
 #include <QEvent>
@@ -43,6 +45,7 @@ class EquityOrderEntry : public QWidget {
     void set_broker_id(const QString& broker_id);
     // Focused account: the pre-trade margin line reads THIS account's credentials.
     void set_account_id(const QString& account_id);
+    double tick_size() const; // the price step of the symbol in the ticket
     // Exchange currently selected in the ticket's EXCHANGE combo.
     QString current_exchange() const;
     void show_order_status(const QString& msg, bool success); // show result after order placed
@@ -58,6 +61,9 @@ class EquityOrderEntry : public QWidget {
 
     // Move keyboard focus to the quantity box (the trader's entry point).
     void focus_quantity();
+    // Fill the ticket with an order for the symbol it shows; prices of 0 leave their box empty.
+    void fill_from(const trading::UnifiedOrder& order);
+
     // BUY / SELL from the screen (command bar, B / S): take that side and focus the
     // quantity. Never sends anything.
     void focus_side(bool is_buy);
@@ -75,6 +81,8 @@ class EquityOrderEntry : public QWidget {
     // (they address broker accounts), a plain "simulated fills at delayed prices"
     // line above the submit button.
     void set_builtin_mode(bool on, const QString& account_currency = QString());
+    /// The simulator books the exchange's own taxes and fees too: `venue` names it, empty = commission only.
+    void set_simulated_costs(const QString& venue);
     // The LTP shown is a delayed public price: label it with its delay and the
     // exchange time it printed at; staleness is judged against `max_age_ms` of
     // receive time instead of the live-tick threshold. `delayed` false restores the
@@ -136,9 +144,27 @@ class EquityOrderEntry : public QWidget {
     // failsafe below).
     void set_send_locked(bool locked);
 
-    // Enable SL / TP only where they will actually be honoured (local paper, or a broker
-    // product for which entry_sl_tp_honoured() is true); otherwise disable + clear them.
-    void apply_sl_tp_availability();
+    // The lines under the stop and target: what the trade risks and can make, and how the two
+    // will work at this account (ExitPlans).
+    void update_protection();
+    // SET QTY: the quantity whose loss at the stop is what the risk box says.
+    void size_from_risk();
+    /// Money per 1.00 of price for one unit; nothing when the contract's size is not known.
+    std::optional<double> contract_worth() const;
+    void show_after_market_text();
+    double entry_price() const;    // what the order would fill at, as far as the ticket knows
+    double trail_distance() const; // 0: the stop stays where it is
+    // What this order costs and the price that pays for it, where the rates are known (India).
+    QString charges_text(double quantity, double price);
+    // Under the price fields: the fee, and what becomes of a market order at this broker.
+    void show_broker_note();
+    // "1%" typed as a stop or target becomes the price that far from the entry.
+    void resolve_percent(QLineEdit* edit, bool stop);
+    void show_templates(const QString& chosen = {});
+    void apply_template(const trading::OrderTemplate& wanted);
+    void save_template();
+    void delete_template();
+    void set_validities(const QStringList& validities, bool after_market);
 
     // Repaint the LTP line, including the stale marker.
     void render_price_label();
@@ -187,6 +213,17 @@ class EquityOrderEntry : public QWidget {
     QLineEdit* stop_price_edit_ = nullptr;
     QLineEdit* sl_edit_ = nullptr;
     QLineEdit* tp_edit_ = nullptr;
+    QCheckBox* trail_box_ = nullptr;
+    QComboBox* template_combo_ = nullptr;
+    QPushButton* template_save_btn_ = nullptr;
+    QPushButton* template_delete_btn_ = nullptr;
+    QVector<trading::OrderTemplate> templates_;
+    QLineEdit* risk_edit_ = nullptr;
+    QPushButton* size_btn_ = nullptr;
+    QLabel* protection_label_ = nullptr;
+    QString protection_asked_, protection_how_; // the last answer of ExitPlans::means_text()
+    QComboBox* validity_combo_ = nullptr;
+    QCheckBox* after_market_box_ = nullptr;
     QPushButton* submit_btn_ = nullptr;
     QPushButton* broadcast_btn_ = nullptr;
     QToolButton* brokers_btn_ = nullptr; // inline multi-broker selector
@@ -227,6 +264,9 @@ class EquityOrderEntry : public QWidget {
     QLabel* trigger_title_ = nullptr;
     QLabel* sl_title_ = nullptr;
     QLabel* tp_title_ = nullptr;
+    QLabel* risk_title_ = nullptr;
+    QLabel* template_title_ = nullptr;
+    QLabel* validity_title_ = nullptr;
     QLabel* strat_title_ = nullptr;
     QLabel* strat_strike_title_ = nullptr;
     QLabel* strat_expiry_title_ = nullptr;
@@ -246,8 +286,9 @@ class EquityOrderEntry : public QWidget {
     bool instrument_ccy_known_ = false; // current_currency_ came from set_instrument_meta()
     QString broker_id_;
     QString account_id_; // focused account (margin credentials)
-    // Focused broker's profile, for entry_sl_tp_honoured() (SL / TP availability per product).
-    trading::BrokerProfile sl_tp_profile_;
+    trading::BrokerProfile profile_; // of the focused broker
+    QString plan_key_;               // broker and exchange plan_ is for
+    trading::charges::BrokeragePlan plan_;
 
     // Margin fetch debounce timer — fires 500ms after last qty/price change
     QTimer* margin_timer_ = nullptr;

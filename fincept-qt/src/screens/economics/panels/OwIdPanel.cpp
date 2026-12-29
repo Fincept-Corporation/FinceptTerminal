@@ -2,10 +2,13 @@
 // Our World in Data — CO2, energy, life expectancy, poverty, GDP per capita.
 // Script: owid_data.py  |  No API key required.
 //
-// Response shape: { success, title, country, count, data:[{country, year, <metric cols>}] }
+// Response shape: { success, title, unit, frequency, country, count, projections_from (when it has any),
+//                   data:[{country, year, value}] }
 #include "screens/economics/panels/OwIdPanel.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
+#include "screens/economics/panels/EconTableAnalysis.h"
 #include "services/economics/EconomicsService.h"
 
 #include <QDate>
@@ -24,13 +27,12 @@ static constexpr const char* kOwIdColor = "#10B981"; // OWID green
 struct OwIdSeries {
     QString label;
     QString command;
-    QString default_country;
 };
 
 static const QList<OwIdSeries> kOwIdSeries = {
-    {"CO2 Emissions", "co2", "United States"}, {"CO2 Per Capita", "co2_per_capita", "United States"},
-    {"Energy Consumption", "energy", "China"}, {"Life Expectancy", "life_expectancy", "Japan"},
-    {"Poverty Headcount", "poverty", "World"}, {"GDP Per Capita", "gdp_per_capita", "Germany"},
+    {"CO2 Emissions", "co2"},         {"CO2 Per Capita", "co2_per_capita"},
+    {"Energy Consumption", "energy"}, {"Life Expectancy", "life_expectancy"},
+    {"Poverty Headcount", "poverty"}, {"GDP Per Capita", "gdp_per_capita"},
 };
 
 } // namespace
@@ -54,11 +56,11 @@ void OwIdPanel::build_controls(QHBoxLayout* thl) {
 
     series_combo_ = new QComboBox;
     for (const auto& s : kOwIdSeries)
-        series_combo_->addItem(s.label, s.command);
+        add_choice(series_combo_, s.label, s.command);
     series_combo_->setMinimumHeight(26);
     series_combo_->setMinimumWidth(180);
 
-    country_edit_ = new QLineEdit("United States");
+    country_edit_ = new QLineEdit(core::market::data_country_name()); // kept when the series changes
     country_edit_->setMinimumHeight(26);
     set_text_width(country_edit_, 130);
     country_edit_->setPlaceholderText(tr("Country…"));
@@ -71,12 +73,6 @@ void OwIdPanel::build_controls(QHBoxLayout* thl) {
     end_edit_ = new QLineEdit(QString::number(QDate::currentDate().year()));
     end_edit_->setMinimumHeight(26);
     set_text_width(end_edit_, 52);
-
-    // Update default country when series changes
-    connect(series_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
-        if (idx >= 0 && idx < kOwIdSeries.size())
-            country_edit_->setText(kOwIdSeries[idx].default_country);
-    });
 
     thl->addWidget(series_lbl_ = mk_lbl(tr("SERIES")));
     thl->addWidget(series_combo_);
@@ -103,10 +99,10 @@ void OwIdPanel::on_fetch() {
         return;
     }
 
-    show_loading(tr("Fetching OWID: %1 — %2…").arg(series.label, country));
+    show_loading(tr("Fetching OWID: %1 — %2…").arg(shown_text(series.label), country));
 
     execute_query(kOwIdSourceId, kOwIdScript, series.command, {country, start, end},
-                  "owid_" + series.command);
+                  "owid_" + series.command + ":" + end);
 }
 
 void OwIdPanel::on_result(const QString& request_id, const services::EconomicsResult& result) {
@@ -125,23 +121,36 @@ void OwIdPanel::on_result(const QString& request_id, const services::EconomicsRe
         return;
     }
 
-    // Response: { success, title, country, count, data:[{country, year, <cols>}] }
-    QJsonArray rows = result.data["data"].toArray();
+    const QJsonArray rows = result.data["data"].toArray();
 
     if (rows.isEmpty()) {
         show_error(tr("No data returned — try a different country or year range"));
         return;
     }
 
-    const QString title = result.data["title"].toString();
+    // The answer names the series and the country; the series asked for ("owid_<command>:<end>") is the
+    // fallback.
+    const QStringList asked = request_id.mid(5).split(QLatin1Char(':'));
+    QString title = result.data["title"].toString();
+    for (const auto& s : kOwIdSeries)
+        if (title.isEmpty() && s.command == asked.value(0))
+            title = s.label;
     const QString country = result.data["country"].toString();
-    const QString display_title =
-        title.isEmpty()
-            ? ("OWID: " + (series_combo_->currentIndex() >= 0 ? kOwIdSeries[series_combo_->currentIndex()].label
-                                                              : request_id.mid(5)))
-            : (title + (country.isEmpty() || country == "All" ? "" : " — " + country));
+    const bool one_country = !country.isEmpty() && country != QLatin1String("All");
+    const QString display_title = "OWID: " + title + (one_country ? " — " + country : QString());
 
-    display(rows, display_title);
+    SeriesMeta meta;
+    meta.units = result.data["unit"].toString();
+    meta.frequency = result.data["frequency"].toString();
+    meta.value_column = QStringLiteral("value");
+    meta.requested_to = econ_table::period_end(asked.value(1));
+    if (const int from = result.data["projections_from"].toInt(); from > 0) {
+        meta.stats_cutoff = QDate(from - 1, 12, 31); // shown and drawn, never the LATEST value
+        meta.note = tr("Figures from %1 on are estimates: the year is not over").arg(from);
+    }
+    set_stats_visible(one_country); // several countries have no single latest value
+    set_series_meta(meta);
+    display(rows, display_title, {QStringLiteral("year"), QStringLiteral("value"), QStringLiteral("country")});
     LOG_DEBUG("OwIdPanel", QString("Displayed %1 rows: %2").arg(rows.size()).arg(display_title));
 }
 

@@ -54,7 +54,7 @@ WcLayout wc_layout(const QWidget* w) {
     const int dw = std::max(6, fm.horizontalAdvance(QLatin1Char('0')));
     WcLayout l;
     l.name_w = 12 * dw;
-    l.time_w = 6 * dw;
+    l.time_w = std::max(6 * dw, fm.horizontalAdvance(wc_fmt::clock_time(QTime(22, 58))) + dw); // "10:58 PM"
     l.state_w = std::min(18 * dw, std::max(10 * dw, w->width() / 4));
     l.x0 = l.name_w + l.time_w + 6;
     l.x1 = std::max(l.x0 + 40, w->width() - l.state_w - 6);
@@ -162,7 +162,7 @@ void SessionTimeline::paintEvent(QPaintEvent*) {
         p.setFont(small_font);
         p.setPen(QColor(ui::colors::TEXT_SECONDARY()));
         p.drawText(QRectF(l.name_w, y, l.time_w, rh), Qt::AlignLeft | Qt::AlignVCenter,
-                   st.venue_local_now.toString(QStringLiteral("HH:mm")));
+                   wc_fmt::clock_time(st.venue_local_now.time()));
 
         // State + countdown
         const bool open = st.state == wc_mkt::SessionState::Open;
@@ -194,9 +194,9 @@ bool SessionTimeline::event(QEvent* e) {
                 const QDateTime now = QDateTime::currentDateTimeUtc();
                 const auto st = wc_mkt::session_status(*v, now);
                 const auto ds = wc_mkt::day_schedule(*v, st.trading_date);
-                QStringList lines{wc_mkt::venue_display_name(*v),
-                                  tr("Local time %1 (%2)").arg(st.venue_local_now.toString(QStringLiteral("HH:mm")),
-                                                               v->tz_id)};
+                QStringList lines{
+                    wc_mkt::venue_display_name(*v),
+                    tr("Local time %1 (%2)").arg(wc_fmt::clock_time(st.venue_local_now.time()), v->tz_id)};
                 if (ds.trading)
                     lines << tr("Session %1 – %2 (your time)").arg(wc_fmt::time(ds.open_utc), wc_fmt::time(ds.close_utc));
                 if (!ds.holiday_name.isEmpty())

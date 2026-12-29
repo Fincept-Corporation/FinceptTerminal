@@ -10,6 +10,7 @@
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDate>
 #include <QHash>
 #include <QJsonArray>
 #include <QLabel>
@@ -42,7 +43,7 @@ class EiaPanel : public EconPanelBase {
         QHash<QString, QJsonArray> rows;  ///< symbol -> its rows
         QJsonArray unkeyed;               ///< all rows when none carries a symbol
     };
-    static std::shared_ptr<const SeriesSplit> split_rows(const QJsonArray& rows, bool steo, const QString& this_month,
+    static std::shared_ptr<const SeriesSplit> split_rows(const QJsonArray& rows, bool steo,
                                                          const QString& forecast_text, const QString& history_text);
 
     void on_source_changed(int index);
@@ -62,6 +63,8 @@ class EiaPanel : public EconPanelBase {
     QString result_label_;
     bool result_is_steo_ = false;
     bool result_is_full_ = false;
+    QString result_frequency_;    // of the petroleum report: weekly, spot prices daily
+    QDate result_first_forecast_; // of the outlook: its first projected month
 
     // Cached for retranslateUi
     QLabel* source_lbl_ = nullptr;

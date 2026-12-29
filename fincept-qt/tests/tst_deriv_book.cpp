@@ -14,6 +14,7 @@
 // The chain / curve fixtures are the recorded ones in tests/data/derivatives/.
 
 #include "services/options/BookMath.h"
+#include "services/options/BookSettlement.h"
 #include "services/options/BookTypes.h"
 #include "services/options/DerivMarketData.h"
 #include "services/options/OptionModels.h"
@@ -158,7 +159,8 @@ class TestDerivBook : public QObject {
         fut.contract = QStringLiteral("CLZ26.NYM");
         fut.expiry = QDate(2026, 12, 1);
         fut.entry_price = 88.35;
-        const QVector<bk::BookLeg> legs = {tdb_option(true, 2, 105, QDate(2026, 12, 18), 1.25), sw, fut};
+        QVector<bk::BookLeg> legs = {tdb_option(true, 2, 105, QDate(2026, 12, 18), 1.25), sw, fut};
+        legs[0].settle_spot = 107.42;
         int skipped = -1;
         const QVector<bk::BookLeg> back = bk::legs_from_json(bk::legs_to_json(legs), &skipped);
         QCOMPARE(skipped, 0);
@@ -167,6 +169,8 @@ class TestDerivBook : public QObject {
         QCOMPARE(back[0].strike, 105.0);
         QCOMPARE(back[0].expiry, QDate(2026, 12, 18));
         QCOMPARE(back[0].entry_iv, 0.25);
+        QCOMPARE(back[0].settle_spot, 107.42);
+        QCOMPARE(bk::legs_from_json(QStringLiteral("[{\"t\":\"P\",\"q\":1,\"K\":50}]")).first().settle_spot, 0.0);
         QCOMPARE(back[1].type, bk::LegType::Swap);
         QCOMPARE(back[1].swap_rate, 0.0415);
         QCOMPARE(back[1].notional, 1e7);
@@ -330,16 +334,30 @@ class TestDerivBook : public QObject {
         bk::UnderlyingQuote q;
         q.spot = 50;
         m.underlyings.insert(QStringLiteral("ABC"), q);
-        // Expired put: intrinsic at today's spot.
-        const bk::PositionResult e = bk::value_position(
-            tdb_position(QStringLiteral("option"), QStringLiteral("ABC"), 100, {tdb_option(false, 1, 55, QDate(2026, 11, 13), 2.0)}),
-            m);
+        // An expired put is worth what it was then: the stock closed at 53 that day, it is 50 now.
+        bk::BookPosition put = tdb_position(QStringLiteral("option"), QStringLiteral("ABC"), 100,
+                                            {tdb_option(false, 1, 55, QDate(2026, 11, 13), 2.0)});
+        put.legs[0].settle_spot = 53;
+        const bk::PositionResult e = bk::value_position(put, m);
         QVERIFY(e.legs[0].expired);
         QCOMPARE(e.legs[0].source, bk::MarkSource::Intrinsic);
-        QVERIFY(tdb_near(e.total.value, 500.0, 1e-12));
-        QVERIFY(tdb_near(e.total.pnl, 300.0, 1e-12));
-        QVERIFY(e.all_expired);
-        QVERIFY(!e.nearest_expiry.isValid());
+        QVERIFY(tdb_near(e.total.value, 200.0, 1e-12));
+        QVERIFY(tdb_near(e.total.pnl, 0.0, 1e-12));
+        QCOMPARE(e.legs[0].spot, 53.0);
+        QVERIFY(e.all_expired && !e.stale);
+        QVERIFY(!e.nearest_expiry.isValid() && !e.as_of.isValid());
+        put.legs[0].settle_spot = 58; // out of the money: worthless for good
+        QVERIFY(tdb_near(bk::value_position(put, m).total.pnl, -200.0, 1e-12));
+        // Nobody knows the price of that day yet: no value, and never one from today's spot.
+        put.legs[0].settle_spot = 0;
+        const bk::PositionResult u = bk::value_position(put, m);
+        QCOMPARE(u.legs[0].source, bk::MarkSource::Unsettled);
+        QVERIFY(std::isnan(u.total.value) && std::isnan(u.total.pnl) && std::isnan(u.total.mark));
+        QVERIFY(u.legs[0].expired && u.all_expired && u.stale);
+        // On its last day it is still an option.
+        m.today = QDate(2026, 11, 13);
+        QVERIFY(!bk::value_position(put, m).legs[0].expired);
+        m.today = QDate(2026, 11, 16);
         // Stock.
         bk::BookLeg st;
         st.type = bk::LegType::Stock;
@@ -398,6 +416,56 @@ class TestDerivBook : public QObject {
         QVERIFY(bk::value_position(sp, m).legs[0].expired);
     }
 
+    void totals_leave_out_what_is_not_known() {
+        bk::MarketView m;
+        m.today = QDate(2026, 11, 16);
+        bk::BookPosition known = tdb_position(QStringLiteral("option"), QStringLiteral("ABC"), 100,
+                                              {tdb_option(true, 1, 50, QDate(2026, 11, 13), 2.0)});
+        known.legs[0].settle_spot = 55;
+        bk::BookPosition unknown = known;
+        unknown.legs[0].settle_spot = 0;
+        const QVector<bk::BookPosition> book = {known, unknown};
+        const bk::BookSummary s = bk::summarise(book, bk::value_book(book, m), m.today);
+        QVERIFY(tdb_near(s.total.value, 500.0, 1e-12) && tdb_near(s.total.pnl, 300.0, 1e-12));
+        QCOMPARE(s.stale, 1);
+        QCOMPARE(s.by_underlying.size(), 1);
+        QVERIFY(tdb_near(s.by_underlying[0].pnl, 300.0, 1e-12));
+        QCOMPARE(s.ladder.size(), 1);
+        QVERIFY(tdb_near(s.ladder[0].value, 500.0, 1e-12));
+    }
+
+    void the_day_an_option_settled() {
+        const auto session = [](const QDate& d) {
+            return d.dayOfWeek() < 6 && d != QDate(2026, 11, 26) &&
+                   d != QDate(2027, 3, 26); // Thanksgiving, Good Friday
+        };
+        const QVector<bk::DayClose> bars = {{QDate(2026, 11, 24), 101},
+                                            {QDate(2026, 11, 25), 102},
+                                            {QDate(2026, 11, 27), 104},
+                                            {QDate(2026, 11, 30), 0}};
+        QCOMPARE(bk::close_on(bars, bk::last_session(QDate(2026, 11, 27), session)), 104.0);
+        QCOMPARE(bk::close_on(bars, bk::last_session(QDate(2026, 11, 28), session)), 104.0); // a Saturday
+        QCOMPARE(bk::close_on(bars, bk::last_session(QDate(2026, 11, 26), session)), 102.0); // a holiday
+        // A day the bars do not have is not replaced by its neighbour, nor is an empty bar a price.
+        QCOMPARE(bk::close_on(bars, bk::last_session(QDate(2026, 11, 23), session)), 0.0);
+        QCOMPARE(bk::close_on(bars, bk::last_session(QDate(2026, 11, 30), session)), 0.0);
+        QCOMPARE(bk::close_on(bars, bk::last_session(QDate(2026, 12, 1), session)), 0.0);
+        QCOMPARE(bk::close_on({}, QDate(2026, 11, 27)), 0.0);
+        QCOMPARE(bk::close_on(bars, QDate()), 0.0);
+        QVERIFY(!bk::last_session(QDate(), session).isValid());
+
+        const auto morning = [&session](const char* key, const QDate& d) {
+            return bk::may_settle_in_the_morning(QString::fromLatin1(key), d, session);
+        };
+        QVERIFY(morning("SPX", QDate(2026, 11, 20)) && morning("NDX", QDate(2026, 12, 18))); // third Fridays
+        QVERIFY(!morning("SPX", QDate(2026, 11, 13)) && !morning("SPX", QDate(2026, 11, 27)));
+        QVERIFY(!morning("SPX", QDate(2026, 11, 19)) && !morning("SPX", QDate()));
+        QVERIFY(morning("VIX", QDate(2026, 11, 18)));
+        QVERIFY(!morning("SPY", QDate(2026, 11, 20)) && !morning("XSP", QDate(2026, 11, 20)));
+        const auto good_friday = [](const QDate& d) { return d.dayOfWeek() < 6 && d != QDate(2025, 4, 18); };
+        QVERIFY(bk::may_settle_in_the_morning(QStringLiteral("SPX"), QDate(2025, 4, 17), good_friday));
+    }
+
     void aggregation_sums_rows() {
         bk::MarketView m;
         m.today = QDate(2026, 11, 16);
@@ -442,10 +510,15 @@ class TestDerivBook : public QObject {
         QCOMPARE(s.ladder[0].bucket, 2);
         QCOMPARE(s.ladder[1].bucket, 3);
         QCOMPARE(s.ladder[2].bucket, 5);
-        double ladder_vega = 0;
-        for (const auto& l : s.ladder)
+        double ladder_vega = 0, ladder_gamma = 0;
+        for (const auto& l : s.ladder) {
             ladder_vega += l.vega;
+            ladder_gamma += l.dollar_gamma;
+        }
         QVERIFY(tdb_near(ladder_vega, vega, 1e-9));
+        QVERIFY(tdb_near(ladder_gamma, s.total.dollar_gamma, 1e-9)); // in money it adds up, in shares it does not
+        QCOMPARE(s.total.gamma, 0.0);
+        QCOMPARE(s.total.delta, 0.0);
         QCOMPARE(s.currencies, QStringList{QStringLiteral("USD")});
         QCOMPARE(bk::expiry_bucket(-1), 0);
         QCOMPARE(bk::expiry_bucket(7), 1);

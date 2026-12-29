@@ -252,7 +252,9 @@ void OptionChainTable::contextMenuEvent(QContextMenuEvent* e) {
         }
     }
     menu.addSeparator();
-    QAction* to_builder = menu.addAction(tr("Add to Builder"));
+    // Only collected there: what goes out is confirmed as a whole.
+    QAction* add_buy = menu.addAction(tr("Add to strategy: buy 1 lot"));
+    QAction* add_sell = menu.addAction(tr("Add to strategy: sell 1 lot"));
     // Keyboard invocation has no cursor position — anchor the menu on the cell.
     const QPoint anchor = (e->reason() == QContextMenuEvent::Keyboard)
                               ? viewport()->mapToGlobal(visualRect(idx).bottomLeft())
@@ -262,8 +264,10 @@ void OptionChainTable::contextMenuEvent(QContextMenuEvent* e) {
         emit order_requested(token, strike, is_call, /*is_buy=*/true);
     else if (chosen == sell)
         emit order_requested(token, strike, is_call, /*is_buy=*/false);
-    else if (chosen == to_builder)
+    else if (chosen == add_buy)
         emit leg_clicked(token, strike, is_call, 1);
+    else if (chosen == add_sell)
+        emit leg_clicked(token, strike, is_call, -1);
 }
 
 } // namespace fincept::screens::fno

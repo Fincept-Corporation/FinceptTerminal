@@ -8,6 +8,7 @@
 #include "screens/settings/SettingsStyles.h"
 #include "storage/repositories/SettingsRepository.h"
 #include "ui/theme/Theme.h"
+#include "ui/widgets/CountryPicker.h"
 #include "ui/widgets/Requirements.h"
 
 #include <QLabel>
@@ -90,6 +91,23 @@ void GeneralSection::build_ui() {
         SettingsRepository::instance().set(QString::fromLatin1(kKeyOnClose), val, QStringLiteral("general"));
         LOG_INFO("Settings", logf("Setting changed", {{"key", "general.on_last_window_close"}, {"value", val}}));
     });
+
+    vl->addSpacing(20);
+
+    // ── COUNTRY ───────────────────────────────────────────────────────────────
+    country_title_ = new QLabel(tr("COUNTRY"));
+    country_title_->setStyleSheet(section_title_ss());
+    vl->addWidget(country_title_);
+    vl->addWidget(make_sep());
+    vl->addSpacing(8);
+
+    country_picker_ = new ui::CountryPicker;
+    country_picker_->setStyleSheet(combo_ss());
+    auto* country_row = make_row(tr("Country or region"), country_picker_,
+                                 tr("Sets your exchange, currency, news, market hours and default symbols. The "
+                                    "region selector of the dashboard changes the same setting."));
+    capture_row_labels(country_row, &country_label_, &country_desc_);
+    vl->addWidget(country_row);
 
     vl->addSpacing(20);
 
@@ -195,6 +213,13 @@ void GeneralSection::retranslateUi() {
         window_title_->setText(tr("WINDOW BEHAVIOUR"));
     if (lang_title_)
         lang_title_->setText(tr("LANGUAGE"));
+    if (country_title_)
+        country_title_->setText(tr("COUNTRY"));
+    if (country_label_)
+        country_label_->setText(tr("Country or region"));
+    if (country_desc_)
+        country_desc_->setText(tr("Sets your exchange, currency, news, market hours and default symbols. The "
+                                  "region selector of the dashboard changes the same setting."));
     if (currency_title_)
         currency_title_->setText(tr("CURRENCY"));
 

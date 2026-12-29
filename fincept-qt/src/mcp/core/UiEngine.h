@@ -204,6 +204,9 @@ struct WalkOptions {
     bool for_search = false;
     /// Stop walking after this long on the GUI thread (the result then says so).
     int budget_ms = 60;
+    /// The root is hidden (a panel behind another tab): take what it would show in front. Only to
+    /// read it (ScreenReadout.h) — nothing is ever acted on behind the user's back.
+    bool behind = false;
 };
 
 /// Elements of `root` in reading order. Sets `*truncated` when max_nodes or the

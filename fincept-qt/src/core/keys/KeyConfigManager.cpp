@@ -428,7 +428,7 @@ void KeyConfigManager::reset_key(KeyAction a) {
 
 void KeyConfigManager::reset_all() {
     SettingsRepository::instance().clear_category("keybindings");
-    for (auto it = defaults_.begin(); it != defaults_.end(); ++it) {
+    for (auto it = defaults_.cbegin(); it != defaults_.cend(); ++it) {
         if (auto* act = actions_.value(it.key(), nullptr)) {
             act->setShortcut(it.value());
             emit key_changed(it.key(), it.value());

@@ -109,53 +109,64 @@ double ConditionEvaluator::operand_value(const QString& indicator, const QJsonOb
     return v;
 }
 
-ConditionResult ConditionEvaluator::evaluate_single(const ConditionDef& condition,
-                                                    const QVector<OhlcvCandle>& candles) {
+ConditionResult ConditionEvaluator::evaluate_single(const ConditionDef& condition, const QVector<OhlcvCandle>& candles,
+                                                    const QVector<OhlcvCandle>* previous) {
 
     ConditionResult result;
     result.indicator = condition.indicator;
     result.field = condition.field;
     result.op = condition.op;
 
+    // Without its data a condition is neither met nor not met: "not met" would count as met under a NOT.
+    const auto undecided = [&result](const QString& why) {
+        result.unknown = true;
+        result.error = why;
+        return result;
+    };
+
     const bool needs_prev = op_needs_prev(condition.op);
+    // The sample before: the same operand at the quote before, or one bar further back.
+    const QVector<OhlcvCandle>& prev_candles = previous ? *previous : candles;
+    const int prev_step = previous ? 0 : 1;
 
     QString err;
     double lhs_curr =
         operand_value(condition.indicator, condition.params, condition.field, condition.offset, candles, &err);
-    if (!err.isEmpty()) {
-        result.error = err;
-        return result;
-    }
+    if (!err.isEmpty())
+        return undecided(err);
     result.computed_value = lhs_curr;
 
+    QString prev_err; // the sample before is missing
     double lhs_prev = needs_prev ? operand_value(condition.indicator, condition.params, condition.field,
-                                                 condition.offset + 1, candles, nullptr)
+                                                 condition.offset + prev_step, prev_candles, &prev_err)
                                  : kNaN;
 
     double rhs_curr, rhs_prev;
     if (condition.compare_mode == "indicator") {
-        QString cerr;
         rhs_curr = operand_value(condition.compare_indicator, condition.compare_params, condition.compare_field,
-                                 condition.compare_offset, candles, &cerr);
-        if (!cerr.isEmpty()) {
-            result.error = cerr;
-            return result;
-        }
-        rhs_prev = needs_prev ? operand_value(condition.compare_indicator, condition.compare_params,
-                                              condition.compare_field, condition.compare_offset + 1, candles, nullptr)
-                              : kNaN;
+                                 condition.compare_offset, candles, &err);
+        if (!err.isEmpty())
+            return undecided(err);
+        rhs_prev = needs_prev
+                       ? operand_value(condition.compare_indicator, condition.compare_params, condition.compare_field,
+                                       condition.compare_offset + prev_step, prev_candles, &prev_err)
+                       : kNaN;
     } else {
         rhs_curr = condition.value;
         rhs_prev = condition.value;
     }
     result.target_value = rhs_curr;
 
+    // "==" alone can do without the sample before: when the level is met right now.
+    if (!prev_err.isEmpty() && condition.op != "==")
+        return undecided(prev_err);
+
     if (condition.op == "crosses_above" || condition.op == "crosses_below") {
         result.met = apply_crossing(lhs_curr, lhs_prev, rhs_curr, rhs_prev, condition.op);
     } else if (condition.op == "rising") {
-        result.met = !cond_non_finite(lhs_curr) && !cond_non_finite(lhs_prev) && lhs_curr > lhs_prev;
+        result.met = lhs_curr > lhs_prev;
     } else if (condition.op == "falling") {
-        result.met = !cond_non_finite(lhs_curr) && !cond_non_finite(lhs_prev) && lhs_curr < lhs_prev;
+        result.met = lhs_curr < lhs_prev;
     } else if (condition.op == "between") {
         result.met = !cond_non_finite(lhs_curr) && lhs_curr >= condition.value && lhs_curr <= condition.value2;
         result.target_value = condition.value2;
@@ -169,65 +180,74 @@ ConditionResult ConditionEvaluator::evaluate_single(const ConditionDef& conditio
         if (tol < 1e-9)
             tol = 1e-9;
         const double curr_diff = lhs_curr - rhs_curr;
-        const double prev_diff = lhs_prev - rhs_prev; // NaN on the first sample
-        if (cond_non_finite(lhs_curr) || cond_non_finite(rhs_curr))
-            result.met = false;
-        else if (std::abs(curr_diff) <= tol)
+        const double prev_diff = lhs_prev - rhs_prev;
+        if (std::abs(curr_diff) <= tol)
             result.met = true; // sitting on the level (within float tolerance)
-        else if (!cond_non_finite(prev_diff) && ((prev_diff < 0) != (curr_diff < 0)))
-            result.met = true; // crossed through the level since the last sample
+        else if (!prev_err.isEmpty())
+            return undecided(prev_err); // it may have crossed since the last sample
         else
-            result.met = false;
-    } else {
+            result.met = (prev_diff < 0) != (curr_diff < 0); // crossed through the level since the last sample
+    } else if (condition.op == ">" || condition.op == "<" || condition.op == ">=" || condition.op == "<=") {
         result.met = apply_comparison(lhs_curr, condition.op, rhs_curr);
+    } else {
+        return undecided(QStringLiteral("Unknown operator '%1'").arg(condition.op));
     }
 
     return result;
 }
 
 GroupEvalResult ConditionEvaluator::evaluate_group(const QJsonArray& children, const QString& logic,
-                                                   const QVector<OhlcvCandle>& candles, bool full_details) {
+                                                   const QVector<OhlcvCandle>& candles, bool full_details,
+                                                   const QVector<OhlcvCandle>* previous) {
 
     GroupEvalResult group;
     group.logic = logic;
 
     if (children.isEmpty()) {
-        group.triggered = false;
+        group.unknown = true; // no rule at all: never true, under a NOT either
         return group;
     }
 
+    // Three-valued: one definite false settles an AND, one definite true settles an OR. Otherwise a
+    // condition without data leaves the group open, and only a definite true triggers.
     const bool is_and = (logic.toUpper() != "OR"); // default AND
-    bool overall = is_and;
+    bool settled = false;
+    bool any_unknown = false;
 
     for (const auto& val : children) {
         const QJsonObject node = val.toObject();
 
         bool met;
+        bool unknown;
         if (is_group_node(node)) {
             auto sub = evaluate_group(node.value("children").toArray(),
                                       node.value("logic").toString(node.value("op").toString("AND")), candles,
-                                      full_details);
-            met = node.value("negate").toBool(false) ? !sub.triggered : sub.triggered;
-            group.details.append(sub.details); // flatten nested detail for reporting
+                                      full_details, previous);
+            const bool negate = node.value("negate").toBool(false);
+            unknown = sub.unknown;
+            met = !unknown && sub.triggered != negate;
+            for (auto& d : sub.details) { // flatten nested detail for reporting
+                d.negated = d.negated != negate;
+                group.details.append(d);
+            }
         } else {
             auto cond = parse_condition(node);
-            auto r = evaluate_single(cond, candles);
+            auto r = evaluate_single(cond, candles, previous);
             group.details.append(r);
+            unknown = r.unknown;
             met = r.met;
         }
 
-        if (is_and) {
-            overall = overall && met;
-            if (!overall && !full_details)
-                break; // short-circuit
-        } else {
-            overall = overall || met;
-            if (overall && !full_details)
+        any_unknown = any_unknown || unknown;
+        if (!unknown && met != is_and) {
+            settled = true;
+            if (!full_details)
                 break; // short-circuit
         }
     }
 
-    group.triggered = overall;
+    group.triggered = settled ? !is_and : is_and && !any_unknown;
+    group.unknown = !settled && any_unknown;
     return group;
 }
 

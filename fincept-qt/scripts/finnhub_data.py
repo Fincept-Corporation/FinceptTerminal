@@ -18,6 +18,13 @@ SERVICE = "Finnhub"
 
 session = fc.http_session()
 
+def _day(days_ago: int) -> str:
+    """The date that many days before today (UTC); a weekend goes back to the Friday."""
+    from datetime import datetime, timedelta, timezone
+
+    day = datetime.now(timezone.utc).date() - timedelta(days=days_ago)
+    return (day - timedelta(days=max(0, day.weekday() - 4))).isoformat()
+
 
 def _make_request(endpoint: str, params: Dict = None) -> Any:
     # Every Finnhub endpoint answers HTTP 401 without a token: say so before any network call.
@@ -107,13 +114,13 @@ def main(args=None):
         freq = args[3] if len(args) > 3 else "annual"
         result = get_financials(symbol, statement, freq)
     elif command == "earnings":
-        from_date = args[1] if len(args) > 1 else "2024-01-01"
-        to_date = args[2] if len(args) > 2 else "2024-12-31"
+        from_date = args[1] if len(args) > 1 else _day(0)
+        to_date = args[2] if len(args) > 2 else _day(-30)
         result = get_earnings_calendar(from_date, to_date)
     elif command == "news":
         symbol = args[1] if len(args) > 1 else "AAPL"
-        from_date = args[2] if len(args) > 2 else "2024-01-01"
-        to_date = args[3] if len(args) > 3 else "2024-12-31"
+        from_date = args[2] if len(args) > 2 else _day(30)
+        to_date = args[3] if len(args) > 3 else _day(0)
         result = get_news(symbol, from_date, to_date)
     elif command == "forex":
         base = args[1] if len(args) > 1 else "USD"

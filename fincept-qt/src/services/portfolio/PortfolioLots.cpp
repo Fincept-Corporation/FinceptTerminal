@@ -187,7 +187,6 @@ LedgerResult replay_ledger(const QVector<Transaction>& txns, const LedgerOptions
     opt.base_currency = core::market::major_currency(opt.base_currency.isEmpty() ? QStringLiteral("USD")
                                                                                   : opt.base_currency);
     const QDate as_of = opt.as_of.isValid() ? opt.as_of : QDate::currentDate();
-    const int lt_days = opt.long_term_days > 0 ? opt.long_term_days : 365;
 
     LedgerResult out;
 
@@ -243,6 +242,11 @@ LedgerResult replay_ledger(const QVector<Transaction>& txns, const LedgerOptions
                             .arg(t.transaction_type.toUpper(), t.symbol, t.transaction_date.left(10), ccy);
     };
 
+    auto move_cash = [&out](const pld::RowCtx& row, const QString& ccy, double amount) {
+        out.cash[ccy] += amount;
+        out.cash_moves.append({row.date, ccy, amount, pld::lots_nonneg(row.t->fx_rate)});
+    };
+
     for (const auto& row : rows) {
         const Transaction& t = *row.t;
         const QString& type = row.type;
@@ -289,7 +293,7 @@ LedgerResult replay_ledger(const QVector<Transaction>& txns, const LedgerOptions
             lot.cost_base = pld::lots_finite(fx) ? cost * fx : kAbsent;
             pos.lots.append(lot);
             portfolio_lots_recompute_position(pos);
-            out.cash[ccy] -= cost;
+            move_cash(row, ccy, -cost);
             if (pld::lots_finite(fx)) {
                 out.fees_base += fees * fx;
                 out.taxes_base += taxes * fx;
@@ -358,7 +362,8 @@ LedgerResult replay_ledger(const QVector<Transaction>& txns, const LedgerOptions
                                    ? rl.proceeds_base - rl.cost_base
                                    : kAbsent;
                 rl.holding_days = static_cast<int>(lot.open_date.daysTo(row.date));
-                rl.long_term = rl.holding_days > lt_days;
+                rl.term_known = !opt.undated_lots.contains(lot.lot_id);
+                rl.long_term = rl.term_known && held_long_term(opt.long_term, lot.open_date, row.date);
                 lot.cost_local -= rl.cost_local;
                 lot.cost_base -= pld::lots_finite(rl.cost_base) ? rl.cost_base : 0.0;
                 lot.quantity -= q;
@@ -369,7 +374,9 @@ LedgerResult replay_ledger(const QVector<Transaction>& txns, const LedgerOptions
                 if (pld::lots_finite(rl.gain_base)) {
                     pos.realized_base += rl.gain_base;
                     out.realized_base += rl.gain_base;
-                    (rl.long_term ? out.realized_long_base : out.realized_short_base) += rl.gain_base;
+                    (!rl.term_known ? out.realized_undated_base
+                     : rl.long_term ? out.realized_long_base
+                                    : out.realized_short_base) += rl.gain_base;
                 } else {
                     pos.realized_base_complete = false;
                     out.realized_base_complete = false;
@@ -386,7 +393,7 @@ LedgerResult replay_ledger(const QVector<Transaction>& txns, const LedgerOptions
                                     .arg(sym, t.transaction_date.left(10), QString::number(remaining, 'g', 12));
             }
             portfolio_lots_recompute_position(pos);
-            out.cash[ccy] += net;
+            move_cash(row, ccy, net);
             if (pld::lots_finite(fx)) {
                 out.fees_base += fees * fx;
                 out.taxes_base += taxes * fx;
@@ -406,6 +413,7 @@ LedgerResult replay_ledger(const QVector<Transaction>& txns, const LedgerOptions
                     l.quantity *= factor;
                     l.original_quantity *= factor;
                 }
+                it->unmatched_sell_quantity *= factor;
                 portfolio_lots_recompute_position(*it);
             }
         } else if (type == txn::kDividend) {
@@ -421,7 +429,7 @@ LedgerResult replay_ledger(const QVector<Transaction>& txns, const LedgerOptions
                 if (pld::lots_finite(fx))
                     pos.dividends_base += net * fx;
             }
-            out.cash[ccy] += net;
+            move_cash(row, ccy, net);
             if (pld::lots_finite(fx)) {
                 out.dividends_base += net * fx;
                 out.withholding_base += taxes * fx;
@@ -438,28 +446,28 @@ LedgerResult replay_ledger(const QVector<Transaction>& txns, const LedgerOptions
                 fx_note(t, ccy);
             const double to_base = pld::lots_finite(fx) ? fx : kAbsent;
             if (type == txn::kDeposit) {
-                out.cash[ccy] += amount;
+                move_cash(row, ccy, amount);
                 if (opt.track_cash)
                     add_flow(row.date, amount * to_base, type, t.id);
             } else if (type == txn::kWithdrawal) {
-                out.cash[ccy] -= amount;
+                move_cash(row, ccy, -amount);
                 if (opt.track_cash)
                     add_flow(row.date, -amount * to_base, type, t.id);
             } else if (type == txn::kFee) {
-                out.cash[ccy] -= amount;
+                move_cash(row, ccy, -amount);
                 if (pld::lots_finite(fx))
                     out.fees_base += amount * fx;
                 if (!opt.track_cash)
                     add_flow(row.date, amount * to_base, type, t.id);
             } else if (type == txn::kTax) {
-                out.cash[ccy] -= amount;
+                move_cash(row, ccy, -amount);
                 if (pld::lots_finite(fx))
                     out.taxes_base += amount * fx;
                 if (!opt.track_cash)
                     add_flow(row.date, amount * to_base, type, t.id);
             } else if (type == txn::kInterest) {
                 const double net = amount - taxes;
-                out.cash[ccy] += net;
+                move_cash(row, ccy, net);
                 if (pld::lots_finite(fx)) {
                     out.interest_base += net * fx;
                     out.withholding_base += taxes * fx;
@@ -475,7 +483,8 @@ LedgerResult replay_ledger(const QVector<Transaction>& txns, const LedgerOptions
     for (auto& pos : out.positions) {
         for (auto& l : pos.lots) {
             l.holding_days = static_cast<int>(l.open_date.daysTo(as_of));
-            l.long_term = l.holding_days > lt_days;
+            l.term_known = !opt.undated_lots.contains(l.lot_id);
+            l.long_term = l.term_known && held_long_term(opt.long_term, l.open_date, as_of);
         }
     }
     // Drop zero cash lines (pure rounding).

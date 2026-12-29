@@ -40,20 +40,19 @@ double ppc_asof(const QVector<QPointF>& pts, double x) {
     return v;
 }
 
+/// What NAV stands against, as in the stored daily values: the cost of the open positions plus the
+/// cash that is part of NAV.
+double ppc_cost(const portfolio::PortfolioSummary& s) {
+    return s.recorded_cost_basis + (s.cash_in_nav && std::isfinite(s.cash_value) ? s.cash_value : 0.0);
+}
+
 } // namespace
 
 PortfolioPerfChart::PortfolioPerfChart(QWidget* parent) : QWidget(parent) {
     build_ui();
-    // Currency / number format changed: the axis / tooltip formatters run at paint time;
-    // the cost line's label and the info strip are baked text (zoom is kept).
-    ui::formatting::on_format_changed(this, [this]() {
-        if (mode_ == Mode::Value)
-            rebuild_series();
-        else {
-            chart_->update();
-            update_info();
-        }
-    });
+    // Currency / number format changed: the axis labels are part of the chart's cached picture and the
+    // info strip is baked text, so both are made again (zoom is kept).
+    ui::formatting::on_format_changed(this, [this]() { rebuild_series(); });
 }
 
 void PortfolioPerfChart::build_ui() {
@@ -147,12 +146,8 @@ void PortfolioPerfChart::set_mode(Mode m) {
 }
 
 void PortfolioPerfChart::set_summary(const portfolio::PortfolioSummary& summary) {
-    const bool cost_changed = std::abs(summary.total_cost_basis - summary_.total_cost_basis) > 0.005;
     summary_ = summary;
-    if (cost_changed && mode_ == Mode::Value)
-        rebuild_series();
-    else
-        update_info();
+    update_info();
 }
 
 void PortfolioPerfChart::set_snapshots(const QVector<portfolio::PortfolioSnapshot>& snapshots) {
@@ -199,12 +194,20 @@ void PortfolioPerfChart::rebuild_series() {
 
     if (mode_ == Mode::Value) {
         chart_->set_value_mode(ui::TimeSeriesChart::ValueMode::Absolute);
-        QVector<QPointF> pts;
+        // The cost of each day, not today's drawn back over the past: money that came in last month was
+        // not at stake a year ago. A day whose cost is not known (a purchase without an FX rate) is a gap.
+        QVector<QPointF> pts, costs;
         pts.reserve(snapshots_.size());
+        costs.reserve(snapshots_.size());
+        bool cost_known = false;
         for (const auto& s : snapshots_) {
             const double x = pfmt::utc_ms(s.snapshot_date);
-            if (std::isfinite(x) && s.total_value > 0)
-                pts.append({x, s.total_value});
+            if (!std::isfinite(x) || !(s.total_value > 0))
+                continue;
+            pts.append({x, s.total_value});
+            const bool known = s.total_cost_basis > 0;
+            cost_known = cost_known || known;
+            costs.append({x, known ? s.total_cost_basis : portfolio::kAbsent});
         }
         ui::TimeSeriesChart::SeriesSpec spec;
         spec.name = tr("NAV (%1)").arg(ccy);
@@ -215,9 +218,17 @@ void PortfolioPerfChart::rebuild_series() {
         spec.formatter = [ccy](double v) { return pfmt::money(v, ccy); };
         nav_series_ = chart_->add_series(spec);
         chart_->set_value_formatter(ui::TimeSeriesChart::Axis::Left, [ccy](double v) { return pfmt::money_c(v, ccy); });
-        if (summary_.total_cost_basis > 0 && summary_.complete)
-            chart_->add_hline(summary_.total_cost_basis, tr("Cost %1").arg(pfmt::money_c(summary_.total_cost_basis, ccy)),
-                              ui::TimeSeriesChart::ColorRole::Muted);
+        if (cost_known) {
+            ui::TimeSeriesChart::SeriesSpec cs;
+            cs.name = tr("Cost (%1)").arg(ccy);
+            cs.points = costs;
+            cs.style = ui::TimeSeriesChart::Style::Step;
+            cs.color = ui::TimeSeriesChart::ColorRole::Muted;
+            cs.dashed = true;
+            cs.rebase = false;
+            cs.formatter = spec.formatter;
+            chart_->add_series(cs);
+        }
         chart_->set_state(pts.isEmpty() ? ui::TimeSeriesChart::State::Empty : ui::TimeSeriesChart::State::Ready,
                           tr("No NAV history yet — it is rebuilt from the ledger; check back after the first "
                              "refresh."));
@@ -294,12 +305,17 @@ void PortfolioPerfChart::update_info() {
     }
     parts << tr("NAV <b>%1</b>").arg(pfmt::approx_prefix(summary_) + pfmt::money(summary_.total_market_value, currency_)) +
                  (summary_.complete ? QString() : QStringLiteral(" <span style='color:%1'>⚠</span>").arg(ui::colors::WARNING()));
-    parts << tr("Cost %1").arg(pfmt::money(summary_.total_cost_basis, currency_));
+    parts << tr("Cost %1").arg(pfmt::money(ppc_cost(summary_), currency_));
     info_label_->setText(parts.join(QStringLiteral("&nbsp;&nbsp;·&nbsp;&nbsp;")));
-    info_label_->setToolTip((summary_.complete ? tr("Time-weighted return: deposits, withdrawals and trades are not "
-                                                    "counted as performance.")
-                                               : pfmt::incomplete_line(summary_)) +
-                            (summary_.fx_stale.isEmpty() ? QString() : QLatin1Char('\n') + pfmt::fx_stale_line(summary_)));
+    info_label_->setToolTip(
+        (summary_.complete ? tr("Time-weighted return: deposits, withdrawals and trades are not "
+                                "counted as performance.")
+                           : pfmt::incomplete_line(summary_)) +
+        QLatin1Char('\n') +
+        (summary_.cash_in_nav ? tr("Cost: what the open positions cost, at the FX rates of the purchase days, plus "
+                                   "the cash that is part of NAV.")
+                              : tr("Cost: what the open positions cost, at the FX rates of the purchase days.")) +
+        (summary_.fx_stale.isEmpty() ? QString() : QLatin1Char('\n') + pfmt::fx_stale_line(summary_)));
 }
 
 void PortfolioPerfChart::refresh_theme() {

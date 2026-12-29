@@ -2,9 +2,11 @@
 // FiiDiiFlowsWidget — dashboard tile with daily institutional net flows (FII and
 // DII, ₹ Crore, NSE cash market) for the last N sessions: two summary figures,
 // a small two-lane bar chart and a compact table, newest session first.
+// Sessions that are not stored stay empty and are named; the two figures cover
+// the sessions after the last missing one (FiiDiiWindow.h).
 //
 // Pure DataHub consumer: subscribes to `fno:fii_dii:daily` (FiiDiiService,
-// payload QVector<FiiDiiDay> ascending by date, rolling 30 days). Cadence is the
+// payload QVector<FiiDiiDay> ascending by date, the last 30 stored). Cadence is the
 // hub's (TTL 1 h / min_interval 30 min); the title-bar refresh forces a fetch.
 // Double-click opens the F&O screen (its FII/DII tab has the full history).
 //

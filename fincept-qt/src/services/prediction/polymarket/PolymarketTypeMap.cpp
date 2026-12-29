@@ -27,6 +27,8 @@ pr::PredictionMarket to_prediction(const pm::Market& src) {
     out.active = src.active;
     out.closed = src.closed;
     out.tags = src.tags;
+    out.extras.insert(QStringLiteral("trading_fee"), QVariant::fromValue(src.fee));
+    out.extras.insert(QStringLiteral("group_title"), src.group_title);
 
     out.outcomes.reserve(src.outcomes.size());
     for (int i = 0; i < src.outcomes.size(); ++i) {

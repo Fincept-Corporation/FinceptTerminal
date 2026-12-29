@@ -48,7 +48,7 @@ LedgerOptions tpl_opts(LotMethod m, const char* base = "USD") {
     o.method = m;
     o.base_currency = QString::fromLatin1(base);
     o.as_of = QDate(2026, 1, 1);
-    o.long_term_days = 365;
+    o.long_term = {HoldingRule::Unit::Days, 365};
     o.instrument_currency = [](const QString& s) {
         if (s.endsWith(QLatin1String(".L")))
             return QStringLiteral("GBp");
@@ -168,7 +168,7 @@ void TstPortfolioLots::holding_period_threshold() {
     QCOMPARE(r.realized.first().holding_days, 365);
     QVERIFY(!r.realized.first().long_term); // must be MORE than 365 days
     QVERIFY(tpl_near(r.realized_short_base, 10.0));
-    o.long_term_days = 180;
+    o.long_term = {HoldingRule::Unit::Days, 180};
     r = replay_ledger(t, o);
     QVERIFY(r.realized.first().long_term);
     QVERIFY(tpl_near(r.realized_long_base, 10.0));
@@ -176,6 +176,24 @@ void TstPortfolioLots::holding_period_threshold() {
     const auto open = replay_ledger({tpl_row("2024-01-01", "BUY", "B", 1, 100)}, tpl_opts(LotMethod::Fifo));
     QCOMPARE(open.positions.value("B").lots.first().holding_days, static_cast<int>(QDate(2024, 1, 1).daysTo(QDate(2026, 1, 1))));
     QVERIFY(open.positions.value("B").lots.first().long_term);
+
+    // Two lots of 100, one of them taken over from a list: when it was bought is not known, so its
+    // gain is neither short- nor long-term.
+    t = {tpl_row("2024-01-01", "BUY", "B", 1, 100), tpl_row("2024-06-03", "BUY", "B", 1, 100),
+         tpl_row("2025-06-02", "SELL", "B", 2, 130)};
+    t[0].id = QStringLiteral("dated");
+    t[1].id = QStringLiteral("taken over");
+    o = tpl_opts(LotMethod::Fifo);
+    o.long_term = {HoldingRule::Unit::Months, 12};
+    o.undated_lots = {t[1].id};
+    r = replay_ledger(t, o);
+    QCOMPARE(r.realized.size(), 2);
+    QVERIFY(r.realized[0].term_known && r.realized[0].long_term);
+    QVERIFY(!r.realized[1].term_known && !r.realized[1].long_term);
+    QVERIFY(tpl_near(r.realized_long_base, 30.0));
+    QVERIFY(tpl_near(r.realized_short_base, 0.0));
+    QVERIFY(tpl_near(r.realized_undated_base, 30.0));
+    QVERIFY(tpl_near(r.realized_base, 60.0));
 }
 
 void TstPortfolioLots::split_adjusts_lots_not_cost() {
@@ -232,6 +250,8 @@ void TstPortfolioLots::unmatched_sell_realises_nothing() {
     QVector<Transaction> t = {tpl_row("2024-01-02", "BUY", "X", 5, 10), tpl_row("2024-02-02", "SELL", "X", 8, 12)};
     const auto r = replay_ledger(t, tpl_opts(LotMethod::Fifo));
     QCOMPARE(r.positions.value("X").unmatched_sell_quantity, 3.0);
+    t.append(tpl_row("2024-03-02", "SPLIT", "X", 2, 0)); // counted in today's units
+    QCOMPARE(replay_ledger(t, tpl_opts(LotMethod::Fifo)).positions.value("X").unmatched_sell_quantity, 6.0);
     QVERIFY(tpl_near(r.realized_base, 5 * 12 * (5.0 / 8.0) * 8.0 / 5.0 - 50.0)); // only the 5 matched units
     QVERIFY(!r.warnings.isEmpty());
 }

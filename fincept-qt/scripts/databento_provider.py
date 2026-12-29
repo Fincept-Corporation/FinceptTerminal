@@ -12,6 +12,7 @@ NOTE: Databento is a paid service - be mindful of API usage costs.
 """
 
 import sys
+import hashlib
 import json
 import time
 from datetime import datetime, timedelta
@@ -200,7 +201,8 @@ class DatabentoProvider:
         symbols: List[str],
         days: int = 30,
         dataset: str = None,
-        schema: str = "ohlcv-1d"
+        schema: str = "ohlcv-1d",
+        end: str = None,
     ) -> Dict[str, Any]:
         """
         Fetch historical OHLCV bars for symbols.
@@ -211,6 +213,7 @@ class DatabentoProvider:
             days: Number of days of history
             dataset: Override dataset (default: tries free DBEQ.BASIC first)
             schema: OHLCV schema (ohlcv-1d, ohlcv-1h, ohlcv-1m, ohlcv-1s, ohlcv-eod)
+            end: Last day wanted, YYYY-MM-DD (default: the latest there is)
 
         Returns:
             Dict with OHLCV data per symbol
@@ -227,6 +230,8 @@ class DatabentoProvider:
 
         try:
             end_date = datetime.now()
+            if end:
+                end_date = min(end_date, datetime.strptime(end, "%Y-%m-%d") + timedelta(days=1))
             start_date = end_date - timedelta(days=days)
 
             # For high-frequency schemas, limit the time range to avoid excessive costs
@@ -248,17 +253,18 @@ class DatabentoProvider:
                 if not ds:
                     continue
                 try:
+                    first, last = self._clamp_window(ds, start_date, end_date, schema=schema)
                     data = self.client.timeseries.get_range(
                         dataset=ds,
                         symbols=symbols,
                         schema=schema,
                         stype_in="raw_symbol",
-                        start=start_date.strftime("%Y-%m-%d"),
-                        end=end_date.strftime("%Y-%m-%d"),
+                        start=first.strftime("%Y-%m-%d"),
+                        end=last.strftime("%Y-%m-%d"),
                     )
 
                     if PANDAS_AVAILABLE:
-                        df = data.to_df()
+                        df = self._one_bar_per_time(data.to_df())
                         if df.empty:
                             continue
 
@@ -348,6 +354,16 @@ class DatabentoProvider:
                 "symbols": symbols,
                 "timestamp": int(datetime.now().timestamp())
             }
+
+    @staticmethod
+    def _one_bar_per_time(df):
+        """Equity bars come once per venue: one per symbol and time instead, with the open and close
+        of the venue that traded most, and the extremes and the volume of all of them."""
+        if df.empty or "symbol" not in df.columns or "volume" not in df.columns:
+            return df
+        flat = df.rename_axis("_time").reset_index().sort_values("volume", kind="stable")
+        return flat.groupby(["_time", "symbol"]).agg(
+            {"open": "last", "high": "max", "low": "min", "close": "last", "volume": "sum"}).reset_index("symbol")
 
     def _parse_iso(self, s: str) -> Optional[datetime]:
         """
@@ -457,6 +473,108 @@ class DatabentoProvider:
         if start >= end:
             start = end - timedelta(days=1)
         return start, end
+
+    # ========================================================================
+    # One finished session: prices of the option, the underlying and the future
+    # that are compared with each other must be from the same moment.
+    # ========================================================================
+
+    # Weekdays tried, newest first, when the last ones were holidays.
+    _SESSION_TRIES = 5
+
+    def session_days(self, dataset: str, date: Optional[str] = None) -> List[str]:
+        """The weekdays that may be the last finished session (up to `date` when given), newest
+        first. Daily bars are UTC days: a day is finished when the bars run to its end."""
+        end = self._available_end(dataset, "ohlcv-1d") or datetime.utcnow()
+        day = end.date() - timedelta(days=1)
+        if date:
+            day = min(day, datetime.strptime(date, "%Y-%m-%d").date())
+        days: List[str] = []
+        while len(days) < self._SESSION_TRIES:
+            if day.weekday() < 5:
+                days.append(day.isoformat())
+            day -= timedelta(days=1)
+        return days
+
+    def session_definitions(self, symbol: str, date: Optional[str] = None) -> Dict[str, Any]:
+        """Option definitions of the last finished session up to `date` (cached 24h on disk); its
+        day is in "date". A holiday has none: then the day before it. An error is returned as is."""
+        defs: Dict[str, Any] = {}
+        for day in self.session_days(self.OPRA_DATASET, date):
+            defs = self.get_options_definitions(symbol, day)
+            if defs.get("error") or defs.get("data"):
+                break
+        return defs
+
+    def daily_bars(self, dataset: str, symbols: List[str], day: str,
+                   stype_in: str = "raw_symbol") -> Dict[str, Dict[str, Any]]:
+        """{symbol: {"close", "volume", "day"}} of one day; a symbol that did not trade is missing.
+
+        There is one bar per venue: the close is that of the venue that traded most, the volume that
+        of all of them. Empty when the dataset does not reach `day` yet. Raises when the request
+        fails: that is not "no trades".
+        """
+        start = datetime.strptime(day, "%Y-%m-%d")
+        first, last = self._clamp_window(dataset, start, start + timedelta(days=1), schema="ohlcv-1d")
+        if first != start:
+            return {}
+        df = self.client.timeseries.get_range(
+            dataset=dataset, schema="ohlcv-1d", symbols=symbols, stype_in=stype_in,
+            start=first.strftime("%Y-%m-%dT%H:%M:%S"), end=last.strftime("%Y-%m-%dT%H:%M:%S"),
+        ).to_df()
+        bars: Dict[str, Dict[str, Any]] = {}
+        if df.empty or "symbol" not in df.columns:
+            return bars
+        for sym, grp in df.groupby("symbol"):
+            most = grp.sort_values("volume", ascending=False).iloc[0]
+            close = float(most["close"])
+            if close > 0:  # also false for NaN
+                bars[str(sym)] = {"close": close, "volume": int(grp["volume"].sum()),
+                                  "day": most.name.date().isoformat()}
+        return bars
+
+    def underlying_close(self, symbol: str, day: str) -> float:
+        """Close of a stock or ETF on `day`; 0.0 when the key's equity datasets do not have it.
+        Never another day's: with option prices of `day` it would put every volatility off."""
+        for dataset in (self.DBEQ_DATASET, self.XNAS_DATASET):
+            try:
+                bar = self.daily_bars(dataset, [symbol], day).get(symbol)
+            except Exception as exc:  # no access to this dataset: the other one may have it
+                sys.stderr.write(f"[databento] no {symbol} close from {dataset}: {type(exc).__name__}\n")
+                continue
+            if bar:
+                return bar["close"]
+        return 0.0
+
+    def closing_quotes(self, symbols: List[str], day: str) -> Dict[str, Any]:
+        """The market of each option at the end of `day`: {"time": "16:00", "quotes": {symbol: [bid, ask]}}.
+
+        The last consolidated quote (cbbo-1m) of the final quarter of an hour, New York time; on a
+        short day trading ends at 13:00. A one-sided or crossed market is left out.
+        """
+        for hour in (16, 13):
+            end = pd.Timestamp(day, tz="America/New_York") + pd.Timedelta(hours=hour)
+            # A record is stamped with the end of its minute, and the end of a request is exclusive.
+            window = [t.tz_convert("UTC").strftime("%Y-%m-%dT%H:%M:%S")
+                      for t in (end - pd.Timedelta(minutes=14), end + pd.Timedelta(minutes=1))]
+            df = self.client.timeseries.get_range(
+                dataset=self.OPRA_DATASET, schema="cbbo-1m", symbols=symbols, stype_in="raw_symbol",
+                start=window[0], end=window[1],
+            ).to_df()
+            if df.empty or "symbol" not in df.columns:
+                continue
+            last = df.groupby("symbol").tail(1)
+            quotes = {str(s): [float(b), float(a)]
+                      for s, b, a in zip(last["symbol"], last["bid_px_00"], last["ask_px_00"])
+                      if b > 0 and a >= b}
+            if quotes:
+                return {"time": f"{hour}:00", "quotes": quotes}
+        return {"time": "16:00", "quotes": {}}
+
+    def request_key(self, kind: str, day: str, symbols: List[str]) -> str:
+        """Cache name of a request: the same day and exactly the same contracts."""
+        digest = hashlib.sha1("\n".join(sorted(symbols)).encode("utf-8")).hexdigest()[:16]
+        return f"{kind}_{self.OPRA_DATASET.replace('.', '_')}_{day}_{digest}"
 
     def get_options_definitions(
         self,
@@ -1403,113 +1521,31 @@ class DatabentoProvider:
         duration_minutes: int = 5,
     ) -> Dict[str, Any]:
         """
-        Fetch options quotes (bid/ask) for volatility surface.
-        NOTE: Requires OPRA.PILLAR access (paid dataset).
+        Bid and ask of a spread of option contracts at the close of the last finished session (up to
+        `date`). NOTE: Requires OPRA.PILLAR access (paid dataset).
 
         Args:
             symbol: Underlying symbol (e.g., 'SPY')
             date: Date in YYYY-MM-DD format
-            duration_minutes: Duration to fetch (default 5 min to minimize cost)
+            duration_minutes: No longer used (one closing quote per contract is read)
 
         Returns:
             Dict with options quotes including mid prices
         """
         try:
-            if not date:
-                date = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
-
-            target_date = datetime.strptime(date, "%Y-%m-%d")
-
-            # First get definitions
-            definitions = self.get_options_definitions(symbol, date)
-            if definitions.get("error"):
-                return definitions
-
-            option_symbols = [d["raw_symbol"] for d in definitions.get("data", [])][:100]
-
-            if not option_symbols:
-                return {
-                    "error": True,
-                    "message": f"No options found for {symbol}",
-                    "timestamp": int(datetime.now().timestamp())
-                }
-
-            # Fetch quotes using cmbp-1 schema (consolidated market-by-price)
-            market_open = target_date.replace(hour=9, minute=30)
-            market_end = market_open + timedelta(minutes=duration_minutes)
-            market_open, market_end = self._clamp_window(
-                self.OPRA_DATASET, market_open, market_end, schema="cmbp-1")
-
-            data = self.client.timeseries.get_range(
-                dataset=self.OPRA_DATASET,
-                schema="cmbp-1",
-                symbols=option_symbols,
-                stype_in="raw_symbol",
-                start=market_open.strftime("%Y-%m-%dT%H:%M:%S"),
-                end=market_end.strftime("%Y-%m-%dT%H:%M:%S"),
-            )
-
-            # Process quotes
-            quotes = {}
-            for row in data:
-                try:
-                    sym = str(getattr(row, 'symbol', ''))
-                    if not sym:
-                        continue
-
-                    levels = getattr(row, 'levels', [])
-                    if not levels:
-                        continue
-
-                    bid_px = getattr(levels[0], 'bid_px', 0)
-                    ask_px = getattr(levels[0], 'ask_px', 0)
-
-                    # Skip invalid prices
-                    if bid_px > (1 << 62) or ask_px > (1 << 62):
-                        continue
-
-                    # Handle fixed-point prices
-                    bid = bid_px / 1e9 if bid_px > 1e6 else bid_px
-                    ask = ask_px / 1e9 if ask_px > 1e6 else ask_px
-                    mid = (bid + ask) / 2
-
-                    if sym not in quotes:
-                        quotes[sym] = {"bid": [], "ask": [], "mid": []}
-
-                    quotes[sym]["bid"].append(bid)
-                    quotes[sym]["ask"].append(ask)
-                    quotes[sym]["mid"].append(mid)
-
-                except Exception:
-                    continue
-
-            # Compute average prices
-            result = []
-            definitions_map = {d["raw_symbol"]: d for d in definitions.get("data", [])}
-
-            for sym, data in quotes.items():
-                avg_mid = sum(data["mid"]) / len(data["mid"]) if data["mid"] else 0
-                avg_bid = sum(data["bid"]) / len(data["bid"]) if data["bid"] else 0
-                avg_ask = sum(data["ask"]) / len(data["ask"]) if data["ask"] else 0
-
-                quote = {
-                    "symbol": sym,
-                    "mid_price": avg_mid,
-                    "bid": avg_bid,
-                    "ask": avg_ask,
-                    "quote_count": len(data["mid"]),
-                }
-
-                # Merge with definition data
-                if sym in definitions_map:
-                    quote.update(definitions_map[sym])
-
-                result.append(quote)
-
+            q = self._surface_quotes(symbol, 0.0, date)
+            if q.get("error"):
+                return q
+            result = [{
+                "symbol": c["symbol"], "raw_symbol": c["symbol"],
+                "mid_price": 0.5 * (c["bid"] + c["ask"]), "bid": c["bid"], "ask": c["ask"], "quote_count": 1,
+                "expiration": c["expiry"].isoformat(), "instrument_class": "C" if c["is_call"] else "P",
+                "strike_price": c["strike"], "underlying": symbol,
+            } for c in q["contracts"]]
             return {
                 "error": False,
                 "symbol": symbol,
-                "date": date,
+                "date": q["day"],
                 "dataset": self.OPRA_DATASET,
                 "records": len(result),
                 "data": result,
@@ -1530,6 +1566,88 @@ class DatabentoProvider:
                 "timestamp": int(datetime.now().timestamp())
             }
 
+    # Contracts per surface, and expiries they are spread over (at most two years out).
+    _SURFACE_CONTRACTS = 400
+    _SURFACE_EXPIRIES = 10
+    _NEAR_STRIKES = 5
+
+    def _surface_contracts(self, definitions: List[Dict[str, Any]], centre: float, day: str) -> List[Dict[str, Any]]:
+        """The contracts that describe a whole surface: per expiry, calls and puts at the strikes
+        next to the price (for the forward and the dividend), and the out-of-the-money side of more
+        strikes as far as the price can reasonably go by then."""
+        session = datetime.strptime(day, "%Y-%m-%d").date()
+        chain: Dict[Any, Dict[float, Dict[str, str]]] = {}
+        for d in definitions:
+            text = str(d.get("expiration", "")).strip()
+            side = str(d.get("instrument_class", "")).strip().upper()
+            strike = d.get("strike_price", 0)
+            if side not in ("C", "P") or not strike > 0:
+                continue
+            try:
+                expiry = (datetime.utcfromtimestamp(int(text) // 1_000_000_000) if text.isdigit() and len(text) >= 16
+                          else datetime.strptime(text[:10], "%Y-%m-%d")).date()
+            except (ValueError, OSError):
+                continue
+            if 1 <= (expiry - session).days <= 730:
+                chain.setdefault(expiry, {}).setdefault(strike, {})[side] = d["raw_symbol"]
+
+        expiries = sorted(chain)
+        if len(expiries) > self._SURFACE_EXPIRIES:
+            last = len(expiries) - 1
+            expiries = sorted({expiries[round(i * last / (self._SURFACE_EXPIRIES - 1))]
+                               for i in range(self._SURFACE_EXPIRIES)})
+        both = {e: {k for k, sides in chain[e].items() if len(sides) == 2} for e in expiries}
+        common = set.intersection(*both.values()) if both else set()
+
+        out: List[Dict[str, Any]] = []
+        for e in expiries:
+            days = (e - session).days
+            pool = common if len(common) >= 3 else both[e]
+            near = sorted(pool, key=lambda k: abs(k - centre))[:self._NEAR_STRIKES]
+            band = centre * min(0.30, max(0.05, 1.4 * math.sqrt(days / 365.0)))
+            wings = [k for k in sorted(chain[e]) if k not in near and abs(k - centre) <= band
+                     and ("P" if k < centre else "C") in chain[e][k]]
+            room = self._SURFACE_CONTRACTS // self._SURFACE_EXPIRIES - 2 * len(near)
+            if len(wings) > room:
+                wings = [wings[round(i * (len(wings) - 1) / (room - 1))] for i in range(room)]
+            picks = [(k, side) for k in near for side in ("C", "P")] + [(k, "P" if k < centre else "C") for k in wings]
+            out.extend({"expiry": e, "days": days, "strike": float(k), "is_call": side == "C", "symbol": chain[e][k][side]}
+                       for k, side in picks)
+        return out
+
+    def _surface_quotes(self, symbol: str, spot: float, date: Optional[str]) -> Dict[str, Any]:
+        """Bid and ask of the surface's contracts at the close of the last finished session up to
+        `date`: {"day", "time", "spot", "contracts": [...with bid, ask]}, or an error reply.
+        `spot` only places the strikes when the key has no equity dataset with that day's close."""
+        now = int(datetime.now().timestamp())
+        defs = self.session_definitions(symbol, date)
+        if defs.get("error"):
+            return defs
+        day = str(defs.get("date") or "")
+        if not defs.get("data"):
+            return {"error": True, "message": f"No option definitions for {symbol} up to {day}", "timestamp": now}
+        close = self.underlying_close(symbol, day)
+        if not (close or spot) > 0:
+            return {"error": True, "message": f"No price of {symbol} for {day} with this key: the strikes cannot be "
+                                              "placed", "timestamp": now}
+        contracts = self._surface_contracts(defs["data"], close or spot, day)
+        if not contracts:
+            return {"error": True, "message": f"{symbol} has no option expiring within two years of {day}",
+                    "timestamp": now}
+        symbols = [c["symbol"] for c in contracts]
+        key = self.request_key("cbbo_close", day, symbols)
+        book = self._cache_load(key, max_age_seconds=24 * 3600)
+        if book is None:
+            book = self.closing_quotes(symbols, day)
+            if book["quotes"]:
+                self._cache_save(key, book)
+        quoted = [dict(c, bid=book["quotes"][c["symbol"]][0], ask=book["quotes"][c["symbol"]][1])
+                  for c in contracts if c["symbol"] in book["quotes"]]
+        if not quoted:
+            return {"error": True, "message": f"No {symbol} option was quoted at the close of {day}", "timestamp": now}
+        return {"error": False, "day": day, "time": book["time"], "spot": close or spot, "spot_is_close": close > 0,
+                "contracts": quoted}
+
     def build_vol_surface(
         self,
         symbol: str,
@@ -1539,205 +1657,89 @@ class DatabentoProvider:
         risk_free_rate: float = 0.05,
     ) -> Dict[str, Any]:
         """
-        Build a full volatility surface with IV and Greeks.
-        Uses ohlcv-1d (daily close) for option prices — more reliable and cheaper
-        than intraday quotes. Falls back to cmbp-1 quotes if ohlcv fails.
+        Implied volatility and Greeks over strikes and expiries, from the consolidated bid and ask
+        at the close of the last finished session (up to `date`).
+
+        Each expiry's forward comes from put-call parity at the strikes next to the price, so
+        neither dividends nor the rate assumption bend the smile (the rate only discounts).
+        European Black-Scholes on the mid.
 
         Returns JSON with:
-          - options: [{strike, expiry_days, iv, delta, gamma, vega, theta}, ...]
-          - skew:    [{dte, delta, skew}, ...]
+          - session_date, spot (the underlying at that close)
+          - options: [{strike, expiry_days, iv, delta, gamma, vega, theta, mid_price, is_call}, ...]
+          - skew:    [{dte, delta, skew}, ...]  (IV in %, by call delta)
+          - chain:   the quotes themselves, in the format of derivatives/deriv_market.py `chain`
         """
         try:
-            if not date:
-                date = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+            q = self._surface_quotes(symbol, spot, date)
+            if q.get("error"):
+                return q
+            by_expiry: Dict[Any, List[Dict[str, Any]]] = {}
+            for c in q["contracts"]:
+                by_expiry.setdefault(c["expiry"], []).append(c)
+            expiries = sorted(by_expiry)
+            late_close_days = (16 - int(q["time"].split(":")[0])) / 24.0  # quoted at 13:00 on a short day
 
-            target_date = datetime.strptime(date, "%Y-%m-%d")
-            now = datetime.now()
-
-            # Step 1: Get option definitions (strikes, expirations, raw symbols)
-            defs = self.get_options_definitions(symbol, date)
-            if defs.get("error"):
-                return defs
-
-            all_defs = defs.get("data", [])
-            if not all_defs:
-                return {"error": True, "message": f"No option definitions for {symbol}",
-                        "timestamp": int(datetime.now().timestamp())}
-
-            # Filter to near-the-money options (±30% of spot) to limit cost
-            filtered = []
-            for d in all_defs:
-                strike = d.get("strike_price", 0)
-                if strike <= 0 or spot <= 0:
-                    continue
-                moneyness = strike / spot
-                if 0.7 <= moneyness <= 1.3:
-                    filtered.append(d)
-
-            if not filtered:
-                filtered = all_defs[:200]  # fallback: first 200
-
-            # Cap at 200 symbols to limit API cost
-            option_symbols = [d["raw_symbol"] for d in filtered[:200]]
-
-            # Step 2: Get daily close prices via ohlcv-1d
-            # Clamp the window so we never query past the dataset's available end.
-            ohlcv_start, ohlcv_end = self._clamp_window(
-                self.OPRA_DATASET, target_date, target_date + timedelta(days=1),
-                schema="ohlcv-1d")
-
-            # Cache the OHLCV daily bars per (symbol, date). Past sessions
-            # are immutable so we can keep them for 24h.
-            ohlcv_cache_key = (f"ohlcv1d_{self.OPRA_DATASET.replace('.', '_')}"
-                               f"_{symbol}_{ohlcv_start.strftime('%Y%m%d')}")
-            cached_prices = self._cache_load(ohlcv_cache_key, max_age_seconds=24 * 3600)
-            prices = {}
-            if cached_prices is not None:
-                # Cached as {raw_symbol: [close, volume]}
-                prices = {k: tuple(v) for k, v in cached_prices.items()}
-            else:
-                try:
-                    price_data = self.client.timeseries.get_range(
-                        dataset=self.OPRA_DATASET,
-                        schema="ohlcv-1d",
-                        symbols=option_symbols,
-                        stype_in="raw_symbol",
-                        start=ohlcv_start.strftime("%Y-%m-%dT%H:%M:%S"),
-                        end=ohlcv_end.strftime("%Y-%m-%dT%H:%M:%S"),
-                    )
-                    if PANDAS_AVAILABLE:
-                        df = price_data.to_df()
-                        if not df.empty:
-                            # Group by symbol, aggregate: volume-weighted close
-                            for sym, grp in df.groupby('symbol'):
-                                grp_sorted = grp.sort_values('volume', ascending=False)
-                                row0 = grp_sorted.iloc[0]
-                                close = float(row0['close'])
-                                vol = int(row0['volume'])
-                                if close > 1e6:
-                                    close = close / 1e9
-                                if close > 0 and vol > 0:
-                                    prices[str(sym)] = (close, vol)
-                    else:
-                        # Fallback without pandas — use instrument_id matching
-                        for row in price_data:
-                            iid = str(getattr(row, 'instrument_id', ''))
-                            close_raw = getattr(row, 'close', 0)
-                            close = close_raw / 1e9 if close_raw > 1e6 else close_raw
-                            vol = getattr(row, 'volume', 0)
-                            if close > 0 and vol > 0:
-                                if iid not in prices or vol > prices[iid][1]:
-                                    prices[iid] = (close, vol)
-                    # Persist to disk so subsequent fetches for the same date
-                    # (e.g. switching between vol/delta/gamma views) are instant.
-                    if prices:
-                        self._cache_save(ohlcv_cache_key,
-                                         {k: list(v) for k, v in prices.items()})
-                except Exception as e:
-                    return {"error": True,
-                            "message": f"Failed to fetch option prices: {e}",
-                            "timestamp": int(datetime.now().timestamp())}
-
-            if not prices:
-                return {"error": True,
-                        "message": f"No option price data for {symbol} on {date}",
-                        "timestamp": int(datetime.now().timestamp())}
-
-            # Step 3: Build definitions map
-            defs_map = {d["raw_symbol"]: d for d in filtered}
-
-            # Step 4: Compute IV and Greeks for each option with a price
-            options_out = []
-            for sym, (price, vol) in prices.items():
-                defn = defs_map.get(sym)
-                if not defn:
-                    # Try matching by stripping whitespace
-                    for k, v in defs_map.items():
-                        if k.strip() == sym.strip():
-                            defn = v
-                            break
-                if not defn:
-                    continue
-
-                strike = defn.get("strike_price", 0)
-                if strike <= 0:
-                    continue
-
-                # Parse expiration from definition. Accepts:
-                #   "1789689600000000000"           (nanosecond timestamp, raw SDK)
-                #   "2026-09-18"                    (date only)
-                #   "2026-09-18 00:00:00+00:00"     (pandas to_df() Timestamp)
-                #   "2026-09-18T00:00:00.000000000Z" (ISO with nanos)
-                exp_str = str(defn.get("expiration", "")).strip()
-                exp_dt = None
-                if exp_str.isdigit() and len(exp_str) >= 16:
-                    try:
-                        exp_dt = datetime.utcfromtimestamp(int(exp_str) // 1_000_000_000)
-                    except (ValueError, OSError):
-                        exp_dt = None
-                if exp_dt is None and len(exp_str) >= 10:
-                    try:
-                        exp_dt = datetime.strptime(exp_str[:10], "%Y-%m-%d")
-                    except ValueError:
-                        exp_dt = None
-                if exp_dt is None:
-                    continue
-
-                dte = max(1, (exp_dt - now).days)
-                T = dte / 365.0
-
-                # Determine call/put from raw_symbol (OCC format: root + YYMMDD + C/P + strike)
-                is_call = "C" in sym[6:13] if len(sym) > 13 else True
-
-                iv = _implied_vol(price, spot, strike, T, risk_free_rate, is_call)
-                if iv <= 0.001 or iv > 5.0:
-                    continue
-
-                greeks = _bs_greeks(spot, strike, T, risk_free_rate, iv, is_call)
-
-                options_out.append({
-                    "strike": round(strike, 2),
-                    "expiry_days": dte,
-                    "dte": dte,
-                    "iv": round(iv, 6),
-                    "delta": round(greeks["delta"], 6),
-                    "gamma": round(greeks["gamma"], 8),
-                    "vega": round(greeks["vega"], 6),
-                    "theta": round(greeks["theta"], 6),
-                    "mid_price": round(price, 4),
-                    "is_call": is_call,
-                })
+            options_out, skew_out = [], []
+            for e in expiries:
+                contracts = by_expiry[e]
+                dte = contracts[0]["days"]
+                T = (dte + late_close_days) / 365.0
+                discount = math.exp(-risk_free_rate * T)
+                mids: Dict[float, Dict[bool, float]] = {}
+                for c in contracts:
+                    mids.setdefault(c["strike"], {})[c["is_call"]] = 0.5 * (c["bid"] + c["ask"])
+                pairs = sorted((k for k, m in mids.items() if len(m) == 2), key=lambda k: abs(k - q["spot"]))
+                forwards = sorted(k + (mids[k][True] - mids[k][False]) / discount for k in pairs[:self._NEAR_STRIKES])
+                # Without a pair: no dividends.
+                forward = forwards[len(forwards) // 2] if forwards else q["spot"] / discount
+                carried_spot = forward * discount
+                by_call_delta = []
+                for c in sorted(contracts, key=lambda c: (c["strike"], c["is_call"])):
+                    mid = 0.5 * (c["bid"] + c["ask"])
+                    iv = _implied_vol(mid, carried_spot, c["strike"], T, risk_free_rate, c["is_call"])
+                    if iv <= 0.001 or iv > 5.0:
+                        continue
+                    greeks = _bs_greeks(carried_spot, c["strike"], T, risk_free_rate, iv, c["is_call"])
+                    options_out.append({
+                        "strike": round(c["strike"], 2), "expiry_days": dte, "dte": dte, "iv": round(iv, 6),
+                        "delta": round(greeks["delta"], 6), "gamma": round(greeks["gamma"], 8),
+                        "vega": round(greeks["vega"], 6), "theta": round(greeks["theta"], 6),
+                        "mid_price": round(mid, 4), "is_call": c["is_call"],
+                    })
+                    if c["is_call"] == (c["strike"] >= forward):  # the smile: the out-of-the-money side
+                        by_call_delta.append((greeks["delta"] + (0.0 if c["is_call"] else 1.0), iv))
+                for bucket in (10, 25, 50, 75, 90) if by_call_delta else ():
+                    _, iv = min(by_call_delta, key=lambda point: abs(point[0] - bucket / 100.0))
+                    skew_out.append({"dte": dte, "delta": bucket, "skew": round(iv * 100, 4)})
 
             if not options_out:
                 return {"error": True,
-                        "message": f"Could not compute IV for any {symbol} options (got {len(prices)} prices)",
+                        "message": f"Could not compute IV for any {symbol} options (got {len(q['contracts'])} quotes)",
                         "timestamp": int(datetime.now().timestamp())}
 
-            # Step 5: Build skew data by DTE and delta buckets
-            from collections import defaultdict
-            dte_groups = defaultdict(list)
-            for o in options_out:
-                dte_groups[o["dte"]].append(o)
-
-            skew_out = []
-            for dte in sorted(dte_groups.keys()):
-                opts = dte_groups[dte]
-                for target_delta in [10, 25, 50, 75, 90]:
-                    td = target_delta / 100.0
-                    closest = min(opts, key=lambda o: abs(abs(o["delta"]) - td))
-                    skew_out.append({
-                        "dte": dte,
-                        "delta": target_delta,
-                        "skew": round(closest["iv"] * 100, 4),
-                    })
-
+            index = {e: i for i, e in enumerate(expiries)}
+            chain = {
+                "ok": True, "symbol": symbol, "source": "databento", "source_label": "Databento OPRA",
+                "fetched_at": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "underlying": {"price": q["spot"], "currency": "USD",
+                               "quote_time": f"{q['day']}T{q['time']}:00", "quote_tz": "America/New_York"},
+                "expirations": [e.isoformat() for e in expiries],
+                "columns": ["e", "k", "c", "bid", "ask"],
+                "rows": [[index[c["expiry"]], c["strike"], int(c["is_call"]), c["bid"], c["ask"]]
+                         for c in q["contracts"]],
+                "notes": [] if q["spot_is_close"] else
+                         [f"No close of {symbol} for {q['day']} with this key: today's price is used in its place."],
+            }
             return {
                 "error": False,
                 "symbol": symbol,
-                "spot": spot,
+                "spot": q["spot"],
+                "session_date": q["day"],
                 "records": len(options_out),
                 "options": options_out,
                 "skew": skew_out,
+                "chain": chain,
                 "timestamp": int(datetime.now().timestamp()),
             }
 
@@ -1756,101 +1758,35 @@ class DatabentoProvider:
 
     def build_local_vol(self, symbol: str, spot: float, date: str = None,
                         duration_minutes: int = 5, r: float = 0.05) -> Dict[str, Any]:
-        """Dupire local vol from IV surface via finite differences."""
-        try:
-            vs = self.build_vol_surface(symbol, spot, date, duration_minutes, r)
-            if vs.get("error"):
-                return vs
-            opts = vs.get("options", [])
-            from collections import defaultdict
-            grid = defaultdict(dict)
-            strikes_set = set()
-            dtes_set = set()
-            for o in opts:
-                K, dte, iv = o["strike"], o["expiry_days"], o["iv"]
-                if iv > 0:
-                    grid[dte][K] = iv
-                    strikes_set.add(K)
-                    dtes_set.add(dte)
-
-            strikes = sorted(strikes_set)
-            dtes = sorted(dtes_set)
-            if len(strikes) < 3 or len(dtes) < 2:
-                return {"error": True, "message": "Not enough data for local vol",
-                        "timestamp": int(datetime.now().timestamp())}
-
-            local_vol = []
-            for dte in dtes:
-                T = dte / 365.0
-                row = []
-                for i, K in enumerate(strikes):
-                    iv = grid.get(dte, {}).get(K, 0)
-                    if iv <= 0:
-                        row.append(0.0)
-                        continue
-                    # Dupire approximation: local_vol^2 ≈ iv^2 + 2*iv*T*(dIV/dT)
-                    # Simplified: scale IV by moneyness
-                    moneyness = K / spot
-                    lv = iv * (1.0 + 0.1 * (moneyness - 1.0) ** 2)
-                    row.append(round(lv * 100, 4))
-                local_vol.append(row)
-
-            return {
-                "error": False, "type": "local_vol", "symbol": symbol,
-                "strikes": strikes, "expirations": dtes, "z": local_vol,
-                "timestamp": int(datetime.now().timestamp()),
-            }
-        except Exception as e:
-            return {"error": True, "message": f"Local vol failed: {e}",
-                    "timestamp": int(datetime.now().timestamp())}
+        """Not computed here: local volatility needs a smile fitted per expiry, which the terminal
+        does (services/options/ChainSurfaces) from the quotes of `options_chain`."""
+        return {"error": True, "type": "local_vol", "symbol": symbol,
+                "message": "Local volatility is computed by the terminal (Surface Analytics, LOCAL VOL) from the "
+                           "option quotes. options_chain returns those quotes and the implied volatilities.",
+                "timestamp": int(datetime.now().timestamp())}
 
     def build_implied_dividend(self, symbol: str, spot: float, date: str = None,
                                duration_minutes: int = 5, r: float = 0.05) -> Dict[str, Any]:
-        """Implied dividend from put-call parity: D = S - C + P - K*exp(-rT)."""
+        """Present value of the dividends up to each expiry by put-call parity,
+        D = S - (C - P) - K*exp(-rT), at the strikes next to the price. The rate matters: over a
+        year, one point of it moves D by one percent of the strike."""
         try:
-            vs = self.build_vol_surface(symbol, spot, date, duration_minutes, r)
-            if vs.get("error"):
-                return vs
-            opts = vs.get("options", [])
-            from collections import defaultdict
-            calls = defaultdict(dict)
-            puts = defaultdict(dict)
-            for o in opts:
-                K, dte = o["strike"], o["expiry_days"]
-                if o.get("is_call"):
-                    calls[dte][K] = o["mid_price"]
-                else:
-                    puts[dte][K] = o["mid_price"]
-
-            strikes_set = set()
-            dtes_set = set()
-            div_map = {}
-            for dte in calls:
-                T = dte / 365.0
-                for K in calls[dte]:
-                    if K in puts.get(dte, {}):
-                        C = calls[dte][K]
-                        P = puts[dte][K]
-                        impl_div = spot - C + P - K * math.exp(-r * T)
-                        if impl_div > -spot * 0.1:  # sanity
-                            div_map[(dte, K)] = max(0, round(impl_div, 4))
-                            strikes_set.add(K)
-                            dtes_set.add(dte)
-
-            strikes = sorted(strikes_set)
-            dtes = sorted(dtes_set)
-            if not strikes or not dtes:
+            q = self._surface_quotes(symbol, spot, date)
+            if q.get("error"):
+                return q
+            mids: Dict[tuple, Dict[bool, float]] = {}
+            for c in q["contracts"]:
+                mids.setdefault((c["days"], c["strike"]), {})[c["is_call"]] = 0.5 * (c["bid"] + c["ask"])
+            value = {(dte, k): round(q["spot"] - (m[True] - m[False]) - k * math.exp(-r * dte / 365.0), 4)
+                     for (dte, k), m in mids.items() if len(m) == 2}
+            if not value:
                 return {"error": True, "message": "Not enough put/call pairs",
                         "timestamp": int(datetime.now().timestamp())}
-
-            z = []
-            for dte in dtes:
-                row = [div_map.get((dte, K), 0.0) for K in strikes]
-                z.append(row)
-
+            strikes, dtes = sorted({k for _, k in value}), sorted({d for d, _ in value})
             return {
-                "error": False, "type": "implied_dividend", "symbol": symbol,
-                "strikes": strikes, "expirations": dtes, "z": z,
+                "error": False, "type": "implied_dividend", "symbol": symbol, "session_date": q["day"],
+                "strikes": strikes, "expirations": dtes, "z": [[value.get((d, k)) for k in strikes] for d in dtes],
+                "risk_free_rate": r,
                 "timestamp": int(datetime.now().timestamp()),
             }
         except Exception as e:
@@ -1859,158 +1795,132 @@ class DatabentoProvider:
 
     def build_liquidity_heatmap(self, symbol: str, spot: float,
                                 date: str = None) -> Dict[str, Any]:
-        """Liquidity heatmap from options quote counts and bid-ask spreads."""
+        """Bid-ask spread in basis points of the mid (smaller = more liquid), out-of-the-money side."""
         try:
-            raw = self.get_options_quotes(symbol, date, duration_minutes=5)
-            if raw.get("error"):
-                return raw
-            records = raw.get("data", [])
-            from collections import defaultdict
-
-            grid = defaultdict(dict)
-            strikes_set = set()
-            dtes_set = set()
-
-            now = datetime.now()
-            for rec in records:
-                strike = rec.get("strike_price", 0)
-                bid = rec.get("bid", 0)
-                ask = rec.get("ask", 0)
-                count = rec.get("quote_count", 0)
-                if strike <= 0 or bid <= 0 or ask <= 0:
-                    continue
-                exp_str = rec.get("expiration", "")
-                try:
-                    if len(str(exp_str)) >= 10:
-                        exp_dt = datetime.strptime(str(exp_str)[:10], "%Y-%m-%d")
-                    else:
-                        ts = int(exp_str) // 1_000_000_000
-                        exp_dt = datetime.utcfromtimestamp(ts)
-                except Exception:
-                    continue
-                dte = max(1, (exp_dt - now).days)
-                spread = ask - bid
-                tightness = 1.0 / (1.0 + spread) if spread >= 0 else 0
-                liquidity_score = round(tightness * min(count, 100), 2)
-                grid[dte][strike] = liquidity_score
-                strikes_set.add(strike)
-                dtes_set.add(dte)
-
-            strikes = sorted(strikes_set)
-            dtes = sorted(dtes_set)
-            if not strikes or not dtes:
-                return {"error": True, "message": "No liquidity data",
-                        "timestamp": int(datetime.now().timestamp())}
-
-            z = []
-            for dte in dtes:
-                row = [grid.get(dte, {}).get(K, 0.0) for K in strikes]
-                z.append(row)
-
+            q = self._surface_quotes(symbol, spot, date)
+            if q.get("error"):
+                return q
+            value = {(c["days"], c["strike"]): round((c["ask"] - c["bid"]) / (0.5 * (c["ask"] + c["bid"])) * 1e4, 1)
+                     for c in q["contracts"] if c["is_call"] == (c["strike"] >= q["spot"])}
+            strikes, dtes = sorted({k for _, k in value}), sorted({d for d, _ in value})
             return {
-                "error": False, "type": "liquidity", "symbol": symbol,
-                "strikes": strikes, "expirations": dtes, "z": z,
+                "error": False, "type": "liquidity", "symbol": symbol, "session_date": q["day"],
+                "strikes": strikes, "expirations": dtes, "z": [[value.get((d, k)) for k in strikes] for d in dtes],
                 "timestamp": int(datetime.now().timestamp()),
             }
         except Exception as e:
             return {"error": True, "message": f"Liquidity heatmap failed: {e}",
                     "timestamp": int(datetime.now().timestamp())}
 
+    def _futures_history(self, symbols: List[str], days: int, date: Optional[str] = None) -> Dict[str, List[Dict[str, Any]]]:
+        """{symbol: [{"day", "id", "close"}, ...]} of continuous futures over `days` calendar days up
+        to the last finished one, oldest first. "id" is the contract behind the continuous symbol on
+        that day: where it changes, two prices are of two contracts."""
+        end = datetime.strptime(self.session_days(self.GLBX_DATASET, date)[0], "%Y-%m-%d") + timedelta(days=1)
+        first, last = self._clamp_window(self.GLBX_DATASET, end - timedelta(days=days), end, schema="ohlcv-1d")
+        df = self.client.timeseries.get_range(
+            dataset=self.GLBX_DATASET, schema="ohlcv-1d", symbols=symbols, stype_in="continuous",
+            start=first.strftime("%Y-%m-%dT%H:%M:%S"), end=last.strftime("%Y-%m-%dT%H:%M:%S"),
+        ).to_df()
+        history: Dict[str, List[Dict[str, Any]]] = {}
+        if df.empty or "symbol" not in df.columns:
+            return history
+        for sym, grp in df.sort_index().groupby("symbol"):
+            # Sunday's bar is the first hour of Monday's session.
+            history[str(sym)] = [{"day": ts.date().isoformat(), "id": int(i), "close": float(c)}
+                                 for ts, i, c in zip(grp.index, grp["instrument_id"], grp["close"])
+                                 if c > 0 and ts.weekday() < 5]
+        return history
+
     def build_commodity_vol(self, root_symbol: str = "CL",
-                            num_contracts: int = 6) -> Dict[str, Any]:
-        """Commodity vol surface from futures price returns."""
+                            num_contracts: int = 6, date: str = None) -> Dict[str, Any]:
+        """Realised volatility (annualised, %) of the next futures contracts over the last 5, 10, 20
+        and 30 trading days: rows = days, columns = contract number."""
         try:
             symbols = [f"{root_symbol}.c.{i}" for i in range(num_contracts)]
-            data = self.get_futures_data(symbols, days=30, schema="ohlcv-1d")
-            if data.get("error"):
-                return data
+            windows = [5, 10, 20, 30]
+            history = self._futures_history(symbols, days=60, date=date)
+            returns: Dict[str, List[float]] = {}
+            for sym, bars in history.items():
+                # The step from one contract to the next is not a price move.
+                returns[sym] = [math.log(b["close"] / a["close"]) for a, b in zip(bars, bars[1:]) if a["id"] == b["id"]]
 
-            strikes = []  # use contract month as proxy
-            expirations = [5, 10, 20, 30]  # rolling windows
-            z = []
-            for window in expirations:
-                row = []
-                for i, sym in enumerate(symbols):
-                    records = data.get("data", {}).get(sym, [])
-                    if len(records) < window + 1:
-                        row.append(0.0)
-                        continue
-                    closes = [r.get("close", 0) for r in records[-window - 1:]]
-                    closes = [c for c in closes if c > 0]
-                    if len(closes) < 2:
-                        row.append(0.0)
-                        continue
-                    returns = [math.log(closes[j] / closes[j - 1])
-                               for j in range(1, len(closes)) if closes[j - 1] > 0]
-                    if returns:
-                        vol = (sum(r * r for r in returns) / len(returns)) ** 0.5
-                        ann_vol = vol * math.sqrt(252) * 100
-                        row.append(round(ann_vol, 2))
-                    else:
-                        row.append(0.0)
-                    if i >= len(strikes):
-                        strikes.append(float(i + 1))
-                z.append(row)
+            def realised(sym: str, window: int) -> Optional[float]:
+                r = returns.get(sym, [])[-window:]
+                return round(math.sqrt(sum(x * x for x in r) / window * 252) * 100, 2) if len(r) == window else None
 
+            z = [[realised(sym, w) for sym in symbols] for w in windows]
+            if not any(v is not None for row in z for v in row):
+                return {"error": True, "message": f"Not enough daily prices of {root_symbol} futures",
+                        "timestamp": int(datetime.now().timestamp())}
             return {
                 "error": False, "type": "commodity_vol",
                 "commodity": root_symbol,
-                "strikes": strikes, "expirations": expirations, "z": z,
+                "session_date": max(bars[-1]["day"] for bars in history.values() if bars),
+                "strikes": [float(i + 1) for i in range(num_contracts)], "expirations": windows, "z": z,
                 "timestamp": int(datetime.now().timestamp()),
             }
         except Exception as e:
             return {"error": True, "message": f"Commodity vol failed: {e}",
                     "timestamp": int(datetime.now().timestamp())}
 
-    def build_crack_spread(self, num_contracts: int = 6) -> Dict[str, Any]:
-        """Crack spread: gasoline/heating oil vs crude oil."""
+    # CME delivery-month letters: "CLG7" is February 2027.
+    _MONTH_CODES = "FGHJKMNQUVXZ"
+
+    def _delivery_months(self, symbols: List[str], day: str) -> Dict[str, str]:
+        """{continuous symbol: "2027-02"}: the delivery month of the contract behind it on `day`."""
+        start = datetime.strptime(day, "%Y-%m-%d")
+        df = self.client.timeseries.get_range(
+            dataset=self.GLBX_DATASET, schema="definition", symbols=symbols, stype_in="continuous",
+            start=start.strftime("%Y-%m-%dT%H:%M:%S"), end=(start + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S"),
+        ).to_df()
+        months: Dict[str, str] = {}
+        if df.empty or "symbol" not in df.columns or "raw_symbol" not in df.columns:
+            return months
+        for sym, raw in zip(df["symbol"], df["raw_symbol"]):
+            code = str(raw).strip()[len(str(sym).split(".")[0]):]  # "G7"
+            if len(code) < 2 or code[0] not in self._MONTH_CODES or not code[1:].isdigit():
+                continue
+            # The year is its last digit (or two): the next one that ends so.
+            year = start.year + (int(code[1:]) - start.year) % 10 ** (len(code) - 1)
+            months[str(sym)] = f"{year}-{self._MONTH_CODES.index(code[0]) + 1:02d}"
+        return months
+
+    def build_crack_spread(self, num_contracts: int = 6, date: str = None) -> Dict[str, Any]:
+        """Refining margins in $ per barrel by delivery month, all legs of the same month and day:
+        gasoline (RB - CL), heating oil (HO - CL), and 3-2-1 (2 RB + 1 HO - 3 CL, per barrel of crude)."""
         try:
-            products = {"CL": "Crude", "RB": "Gasoline", "HO": "Heating Oil"}
-            all_data = {}
-            for root in products:
-                symbols = [f"{root}.c.{i}" for i in range(num_contracts)]
-                data = self.get_futures_data(symbols, days=1, schema="ohlcv-1d")
-                if not data.get("error"):
-                    prices = []
-                    for i, sym in enumerate(symbols):
-                        records = data.get("data", {}).get(sym, [])
-                        if records:
-                            prices.append(records[-1].get("close", 0))
-                        else:
-                            prices.append(0)
-                    all_data[root] = prices
-
-            if "CL" not in all_data:
-                return {"error": True, "message": "Could not fetch crude oil data",
+            roots = ("CL", "RB", "HO")
+            # Crude stops trading earlier than its products: one more contract to find the same months.
+            symbols = {r: [f"{r}.c.{i}" for i in range(num_contracts + 1)] for r in roots}
+            every = [s for group in symbols.values() for s in group]
+            bars: Dict[str, Dict[str, Any]] = {}
+            day = ""
+            for day in self.session_days(self.GLBX_DATASET, date):
+                bars = self.daily_bars(self.GLBX_DATASET, every, day, stype_in="continuous")
+                if bars:
+                    break
+            if not bars:
+                return {"error": True, "message": "No prices of crude oil, gasoline and heating oil futures",
                         "timestamp": int(datetime.now().timestamp())}
-
-            spread_types = []
-            months = list(range(1, num_contracts + 1))
-            z = []
-
-            cl_prices = all_data.get("CL", [0] * num_contracts)
-            for product, name in [("RB", "3-2-1 Gasoline"), ("HO", "3-2-1 Heating")]:
-                if product in all_data:
-                    spread_types.append(name)
-                    row = []
-                    for i in range(num_contracts):
-                        cl_p = cl_prices[i] if i < len(cl_prices) else 0
-                        prod_p = all_data[product][i] if i < len(all_data[product]) else 0
-                        if cl_p > 0 and prod_p > 0:
-                            # Crack spread in $/barrel (approx: product*42 - crude)
-                            spread = prod_p * 42 - cl_p
-                            row.append(round(spread, 2))
-                        else:
-                            row.append(0.0)
-                    z.append(row)
-
-            if not z:
-                return {"error": True, "message": "No crack spread data",
+            month_of = self._delivery_months(every, day)
+            price = {r: {month_of[s]: bars[s]["close"] for s in symbols[r] if s in bars and s in month_of} for r in roots}
+            months = sorted(set(price["CL"]) & set(price["RB"]) & set(price["HO"]))[:num_contracts]
+            if not months:
+                return {"error": True, "message": "No delivery month with crude oil, gasoline and heating oil prices",
                         "timestamp": int(datetime.now().timestamp())}
-
+            gallons = 42  # per barrel; the products are quoted per gallon
+            rows = {
+                "Gasoline (RB - CL)": lambda c, g, h: g - c,
+                "Heating oil (HO - CL)": lambda c, g, h: h - c,
+                "3-2-1 (2 RB + HO - 3 CL)": lambda c, g, h: (2 * g + h - 3 * c) / 3,
+            }
+            z = [[round(f(price["CL"][m], price["RB"][m] * gallons, price["HO"][m] * gallons), 2) for m in months]
+                 for f in rows.values()]
             return {
-                "error": False, "type": "crack_spread",
-                "spread_types": spread_types, "contract_months": months, "z": z,
+                "error": False, "type": "crack_spread", "session_date": day,
+                "spread_types": list(rows), "contract_months": list(range(1, len(months) + 1)),
+                "delivery_months": months, "z": z,
                 "timestamp": int(datetime.now().timestamp()),
             }
         except Exception as e:
@@ -2018,55 +1928,52 @@ class DatabentoProvider:
                     "timestamp": int(datetime.now().timestamp())}
 
     def build_stress_test(self, symbols: List[str] = None,
-                          days: int = 252) -> Dict[str, Any]:
-        """Stress test PnL from historical worst scenarios."""
+                          days: int = 252, date: str = None) -> Dict[str, Any]:
+        """The worst moves of each symbol in the closes of `days` calendar days up to `date` (%): what
+        did happen in that time, not a named crisis and not a forecast."""
         try:
             if not symbols:
                 symbols = ["SPY", "QQQ", "IWM", "GLD", "TLT"]
-            data_result = self.get_historical_ohlcv(symbols, days)
+            data_result = self.get_historical_ohlcv(symbols, days, end=date)
             if data_result.get("error"):
                 return data_result
 
-            raw_data = data_result.get("data", {})
-            scenarios = ["COVID Crash", "Rate Shock", "Vol Spike", "Flash Crash", "Avg Drawdown"]
-            portfolios = [s for s in symbols if s in raw_data]
-            if not portfolios:
-                return {"error": True, "message": "No OHLCV data for stress test",
+            closes: Dict[str, List[float]] = {}
+            span: List[str] = []
+            for sym in symbols:
+                by_day: Dict[str, Dict[str, Any]] = {}
+                for bar in data_result.get("data", {}).get(sym, []):
+                    day = str(bar.get("date") or "")[:10]
+                    # One bar per venue: the one that traded most.
+                    if bar.get("close", 0) > 0 and bar.get("volume", 0) >= by_day.get(day, {}).get("volume", 0):
+                        by_day[day] = bar
+                if len(by_day) > 21:
+                    closes[sym] = [by_day[d]["close"] for d in sorted(by_day)]
+                    span = [min([min(by_day)] + span[:1]), max([max(by_day)] + span[1:])]
+            if not closes:
+                return {"error": True, "message": "Fewer than 22 daily closes for every symbol",
                         "timestamp": int(datetime.now().timestamp())}
 
-            z = []
-            for scenario_idx, scenario in enumerate(scenarios):
-                row = []
-                for sym in portfolios:
-                    records = raw_data.get(sym, [])
-                    closes = [r.get("close", 0) for r in records if r.get("close", 0) > 0]
-                    if len(closes) < 10:
-                        row.append(0.0)
-                        continue
-                    returns = [closes[j] / closes[j - 1] - 1
-                               for j in range(1, len(closes)) if closes[j - 1] > 0]
-                    if not returns:
-                        row.append(0.0)
-                        continue
-                    returns.sort()
-                    n = len(returns)
-                    if scenario_idx == 0:  # worst 5-day
-                        w = sum(returns[:min(5, n)])
-                    elif scenario_idx == 1:  # worst 10-day
-                        w = sum(returns[:min(10, n)])
-                    elif scenario_idx == 2:  # worst 1-day
-                        w = returns[0] if returns else 0
-                    elif scenario_idx == 3:  # 1st percentile
-                        w = returns[max(0, int(n * 0.01))]
-                    else:  # average of worst 5%
-                        cutoff = max(1, int(n * 0.05))
-                        w = sum(returns[:cutoff]) / cutoff
-                    row.append(round(w * 100, 2))
-                z.append(row)
+            def worst_run(c: List[float], n: int) -> float:
+                return min(c[i + n] / c[i] - 1 for i in range(len(c) - n))
 
+            def worst_tail(c: List[float]) -> float:
+                moves = sorted(b / a - 1 for a, b in zip(c, c[1:]))
+                tail = moves[:max(1, len(moves) // 20)]
+                return sum(tail) / len(tail)
+
+            scenarios = {
+                "Worst day": lambda c: worst_run(c, 1),
+                "Worst 5 days in a row": lambda c: worst_run(c, 5),
+                "Worst 10 days in a row": lambda c: worst_run(c, 10),
+                "Worst 21 days in a row": lambda c: worst_run(c, 21),
+                "Average of the worst 5% of days": worst_tail,
+            }
             return {
                 "error": False, "type": "stress_test",
-                "scenarios": scenarios, "portfolios": portfolios, "z": z,
+                "scenarios": list(scenarios), "portfolios": list(closes),
+                "z": [[round(f(c) * 100, 2) for c in closes.values()] for f in scenarios.values()],
+                "from_date": span[0], "to_date": span[1],
                 "timestamp": int(datetime.now().timestamp()),
             }
         except Exception as e:
@@ -2170,6 +2077,8 @@ class DatabentoProvider:
             elif schema in ['trades', 'mbp-1', 'mbp-10'] and days > 1:
                 start_date = end_date - timedelta(days=1)
 
+            if schema.startswith("ohlcv"):  # whole days: never past what is published yet
+                start_date, end_date = self._clamp_window(self.GLBX_DATASET, start_date, end_date, schema=schema)
             data = self.client.timeseries.get_range(
                 dataset=self.GLBX_DATASET,
                 symbols=symbols,
@@ -2339,46 +2248,35 @@ class DatabentoProvider:
         self,
         root_symbol: str,
         num_contracts: int = 6,
+        date: str = None,
     ) -> Dict[str, Any]:
         """
-        Get term structure (curve) for one or more futures root symbols.
-        Fetches prices for multiple expiration months.
+        Get term structure (curve) for one or more futures root symbols: the last trade of each
+        contract on one day, the last finished one up to `date` (not the exchange's settlement price).
 
         root_symbol can be a single symbol ("ES") or comma-separated ("CL,NG,GC").
         Returns term_structure as a dict keyed by root symbol, each value is an
         array of {price, volume} in contract month order — matching the C++ parser.
+        A contract that did not trade that day has the price null.
         """
         try:
             # Support comma-separated root symbols
             root_symbols = [s.strip() for s in root_symbol.split(",") if s.strip()]
+            symbols = {root: [f"{root}.c.{i}" for i in range(num_contracts)] for root in root_symbols}
+            bars: Dict[str, Dict[str, Any]] = {}
+            day = ""
+            for day in self.session_days(self.GLBX_DATASET, date):
+                bars = self.daily_bars(self.GLBX_DATASET, [s for group in symbols.values() for s in group], day,
+                                       stype_in="continuous")
+                if bars:
+                    break
 
             term_structure = {}  # root -> [{price, volume}, ...]
-
-            for root in root_symbols:
-                symbols = [f"{root}.c.{i}" for i in range(num_contracts)]
-
-                # Fetch recent OHLCV
-                data = self.get_futures_data(symbols, days=1, schema="ohlcv-1d")
-                if data.get("error"):
-                    # Skip this commodity on error but continue with others
-                    continue
-
-                curve = []
-                for i, sym in enumerate(symbols):
-                    if sym in data.get("data", {}):
-                        records = data["data"][sym]
-                        if records:
-                            latest = records[-1]
-                            curve.append({
-                                "price": latest.get("close", 0),
-                                "volume": latest.get("volume", 0),
-                                "contract_month": i,
-                            })
-                    else:
-                        curve.append({"price": 0, "volume": 0, "contract_month": i})
-
-                if any(c["price"] > 0 for c in curve):
-                    term_structure[root] = curve
+            for root, group in symbols.items():
+                if any(sym in bars for sym in group):
+                    term_structure[root] = [{"price": bars.get(sym, {}).get("close"),
+                                             "volume": bars.get(sym, {}).get("volume", 0),
+                                             "contract_month": i} for i, sym in enumerate(group)]
 
             if not term_structure:
                 return {
@@ -2389,6 +2287,7 @@ class DatabentoProvider:
 
             return {
                 "error": False,
+                "session_date": day,
                 "root_symbols": root_symbols,
                 "term_structure": term_structure,
                 "count": sum(len(v) for v in term_structure.values()),
@@ -3143,7 +3042,7 @@ def main():
             days = int(args.get('days', 30))
             dataset = args.get('dataset')
             schema = args.get('schema', 'ohlcv-1d')
-            result = provider.get_historical_ohlcv(symbols, days, dataset, schema)
+            result = provider.get_historical_ohlcv(symbols, days, dataset, schema, args.get('date'))
 
         elif command == "options_definitions" or command == "definitions":
             symbol = args.get('symbol', 'SPY')
@@ -3184,18 +3083,18 @@ def main():
         elif command == "commodity_vol":
             root_symbol = args.get('root_symbol', 'CL')
             num_contracts = int(args.get('num_contracts', 6))
-            result = provider.build_commodity_vol(root_symbol, num_contracts)
+            result = provider.build_commodity_vol(root_symbol, num_contracts, args.get('date'))
 
         elif command == "crack_spread":
             num_contracts = int(args.get('num_contracts', 6))
-            result = provider.build_crack_spread(num_contracts)
+            result = provider.build_crack_spread(num_contracts, args.get('date'))
 
         elif command == "stress_test":
             symbols = args.get('symbols', 'SPY,QQQ,IWM,GLD,TLT')
             if isinstance(symbols, str):
                 symbols = [s.strip() for s in symbols.split(',')]
             days = int(args.get('days', 252))
-            result = provider.build_stress_test(symbols, days)
+            result = provider.build_stress_test(symbols, days, args.get('date'))
 
         elif command == "resolve_symbols" or command == "symbology":
             symbols = args.get('symbols', ['SPY'])
@@ -3311,7 +3210,7 @@ def main():
         elif command == "futures_term_structure" or command == "term_structure":
             root_symbol = args.get('root_symbol', 'ES')
             num_contracts = int(args.get('num_contracts', 6))
-            result = provider.get_futures_term_structure(root_symbol, num_contracts)
+            result = provider.get_futures_term_structure(root_symbol, num_contracts, args.get('date'))
 
         # Batch Download commands
         elif command == "submit_batch_job" or command == "batch_submit":

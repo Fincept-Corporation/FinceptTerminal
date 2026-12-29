@@ -2,13 +2,14 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
+#include <random>
 #include <string>
 
 namespace fincept::surface {
 
 float demo_randf() {
-    return (float)rand() / (float)RAND_MAX;
+    thread_local std::mt19937 engine{std::random_device{}()};
+    return std::uniform_real_distribution<float>(0.0f, 1.0f)(engine);
 }
 static float randf() {
     return demo_randf();
@@ -144,9 +145,9 @@ SkewSurfaceData generate_skew_surface(const std::string& symbol) {
     for (int dte : data.expirations) {
         std::vector<float> row;
         for (float delta : data.deltas) {
-            float base = -0.5f * (50.0f - delta) / 50.0f;
-            float term = 0.3f * std::exp(-(float)dte / 120.0f);
-            row.push_back(base * term * (1.0f + (randf() - 0.5f) * 0.1f));
+            // The implied volatility at that call delta: puts (high call deltas) cost more, most in the short term.
+            const float skew = 5.0f * (delta - 50.0f) / 50.0f * (0.5f + 0.5f * std::exp(-(float)dte / 120.0f));
+            row.push_back(18.0f + skew + (randf() - 0.5f) * 0.3f);
         }
         data.z.push_back(row);
     }
@@ -412,16 +413,12 @@ CommodityForwardData generate_commodity_forward() {
 CommodityVolData generate_commodity_vol(const std::string& commodity) {
     CommodityVolData data;
     data.commodity = commodity;
-    const int n_strikes = 11;
-    for (int i = 0; i < n_strikes; i++)
-        data.strikes.push_back(0.70f + (float)i / (float)(n_strikes - 1) * 0.60f);
-    data.expirations = {30, 60, 90, 120, 180, 360};
-    for (int dte : data.expirations) {
+    data.strikes = {1, 2, 3, 4, 5, 6};  // contracts
+    data.expirations = {5, 10, 20, 30}; // trading days
+    for (int window : data.expirations) {
         std::vector<float> row;
-        for (float strike : data.strikes) {
-            float iv = vol_smile(strike, (float)dte, 0.30f);
-            row.push_back(iv * 100.0f);
-        }
+        for (float contract : data.strikes) // back months move less; short windows scatter more
+            row.push_back((36.0f - 1.6f * contract) * (1.0f + (randf() - 0.5f) * 1.2f / std::sqrt((float)window)));
         data.z.push_back(row);
     }
     return data;

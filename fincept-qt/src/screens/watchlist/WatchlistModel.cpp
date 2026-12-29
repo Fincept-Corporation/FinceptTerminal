@@ -1,9 +1,11 @@
 #include "screens/watchlist/WatchlistModel.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "core/market/InstrumentCurrency.h"
 #include "core/symbol/SymbolMime.h"
 #include "services/markets/FxRateService.h"
 #include "services/markets/MarketDataService.h"
+#include "services/markets/MarketSources.h"
 #include "ui/formatting/DateFormat.h"
 #include "ui/formatting/FormatSettings.h"
 #include "ui/formatting/NumberFormat.h"
@@ -406,7 +408,7 @@ void WatchlistModel::set_stocks(const QString& list_id, const QVector<WatchlistS
     beginResetModel();
     QHash<QString, WatchlistRowState> old;
     for (auto& r : rows_)
-        old.insert(r.stock.symbol, std::move(r));
+        old.emplace(QString(r.stock.symbol), std::move(r));
     rows_.clear();
     rows_.reserve(stocks.size());
     row_by_symbol_.clear();
@@ -478,6 +480,9 @@ QString WatchlistModel::group_label(const QString& key) const {
         return wlm_asset_group_label(key.mid(1));
     if (grouping_ == WatchlistGrouping::Currency)
         return QStringLiteral("%1  %2").arg(key, fmt::currency_name(key));
+    if (grouping_ == WatchlistGrouping::Sector || grouping_ == WatchlistGrouping::Industry ||
+        grouping_ == WatchlistGrouping::Country)
+        return i18n::catalog_text(key);
     return key;
 }
 
@@ -566,7 +571,7 @@ QModelIndex WatchlistModel::model_index(int row, int column) const {
     const int g = row_group_.value(row, -1);
     if (g < 0)
         return {};
-    return createIndex(row_pos_[row], column, quintptr(g + 1));
+    return createIndex(row_pos_[row], column, quintptr(g) + 1);
 }
 
 void WatchlistModel::emit_row_changed(int row) {
@@ -598,7 +603,7 @@ void WatchlistModel::emit_columns_changed(const QVector<int>& columns, const QLi
         for (int g = 0; g < groups_.size(); ++g) {
             const int n = static_cast<int>(groups_[g].members.size());
             if (n > 0)
-                emit dataChanged(createIndex(0, c, quintptr(g + 1)), createIndex(n - 1, c, quintptr(g + 1)), roles);
+                emit dataChanged(createIndex(0, c, quintptr(g) + 1), createIndex(n - 1, c, quintptr(g) + 1), roles);
         }
     }
 }
@@ -702,18 +707,19 @@ void WatchlistModel::set_stock_fields(const QString& sym, const QString& notes, 
     check_group_key(i);
 }
 
-void WatchlistModel::set_alert_summary(const QString& sym, int active, int total, bool fired_today,
+void WatchlistModel::set_alert_summary(const QString& sym, int active, int total, bool fired_today, bool not_checked,
                                        const QString& tip) {
     const int i = row_of(sym);
     if (i < 0)
         return;
     WatchlistRowState& r = rows_[i];
     if (r.alerts_active == active && r.alerts_total == total && r.alert_fired_today == fired_today &&
-        r.alerts_tip == tip)
+        r.alert_not_checked == not_checked && r.alerts_tip == tip)
         return;
     r.alerts_active = active;
     r.alerts_total = total;
     r.alert_fired_today = fired_today;
+    r.alert_not_checked = not_checked;
     r.alerts_tip = tip;
     const QModelIndex idx = model_index(i, wlm_col_index(WlCol::Alert));
     if (idx.isValid())
@@ -725,6 +731,7 @@ void WatchlistModel::clear_alert_summaries() {
         r.alerts_active = 0;
         r.alerts_total = 0;
         r.alert_fired_today = false;
+        r.alert_not_checked = false;
         r.alerts_tip.clear();
     }
     emit_columns_changed({wlm_col_index(WlCol::Alert)});
@@ -869,7 +876,8 @@ core::market::SessionStatus WatchlistModel::session(const WatchlistRowState& r,
 bool WatchlistModel::is_stale(const WatchlistRowState& r) const {
     if (!r.has_quote)
         return false;
-    if (!r.error.isEmpty())
+    // A saved quote stands in for one the source could not be asked for.
+    if (!r.error.isEmpty() || r.quote.stale)
         return true;
     if (QDateTime::currentMSecsSinceEpoch() - r.quote_ms <= kWlmStaleMs)
         return false;
@@ -1011,8 +1019,9 @@ QString WatchlistModel::display_text(const WatchlistRowState& r, int column) con
             return r.display_name();
         case WlCol::Alert:
             if (r.alerts_active > 0)
-                return r.alert_fired_today ? QStringLiteral("◆ %1 !").arg(r.alerts_active)
-                                           : QStringLiteral("◆ %1").arg(r.alerts_active);
+                return r.alert_not_checked   ? QStringLiteral("◆ %1 ?").arg(r.alerts_active)
+                       : r.alert_fired_today ? QStringLiteral("◆ %1 !").arg(r.alerts_active)
+                                             : QStringLiteral("◆ %1").arg(r.alerts_active);
             return r.alerts_total > 0 ? QStringLiteral("◇") : QString();
         case WlCol::Last:
             if (!r.has_quote)
@@ -1101,11 +1110,11 @@ QString WatchlistModel::display_text(const WatchlistRowState& r, int column) con
         case WlCol::Beta:
             return info_cell(wlm_finite(v) ? fmt::number(v, 2) : dash);
         case WlCol::Sector:
-            return info_cell(r.info.sector);
+            return info_cell(i18n::catalog_text(r.info.sector));
         case WlCol::Industry:
-            return info_cell(r.info.industry);
+            return info_cell(i18n::catalog_text(r.info.industry));
         case WlCol::Country:
-            return info_cell(r.info.country);
+            return info_cell(i18n::catalog_text(r.info.country));
         case WlCol::Exchange: {
             if (r.has_quote && !q.exchange_name.isEmpty())
                 return q.exchange_name;
@@ -1161,12 +1170,15 @@ QStringList WatchlistModel::export_cells(const WatchlistRowState& r, int column)
         case WlCol::Symbol:
         case WlCol::Name:
         case WlCol::Currency:
-        case WlCol::Sector:
-        case WlCol::Industry:
-        case WlCol::Country:
         case WlCol::Exchange:
         case WlCol::Group:
             return {display_text(r, column)};
+        case WlCol::Sector: // the names of the data source, whatever language the screen has
+            return {r.has_info ? r.info.sector : QString()};
+        case WlCol::Industry:
+            return {r.has_info ? r.info.industry : QString()};
+        case WlCol::Country:
+            return {r.has_info ? r.info.country : QString()};
         case WlCol::Notes:
             return {r.stock.notes};
         case WlCol::Alert:
@@ -1228,6 +1240,7 @@ QString WatchlistModel::cell_tooltip(const WatchlistRowState& r, int column) con
                 lines << tr("Session: %1").arg(state);
             if (q.exchange_delay_min > 0)
                 lines << tr("Delayed %1 min").arg(q.exchange_delay_min);
+            lines << tr("Source: %1").arg(services::quote_source_text(q));
             lines << tr("Updated %1").arg(fmt::relative(r.quote_ms / 1000));
             if (is_stale(r))
                 lines << tr("Stale: not refreshed recently.");
@@ -1345,7 +1358,7 @@ QVariant WatchlistModel::cell_foreground(const WatchlistRowState& r, int column)
             return QColor(colors::TEXT_TERTIARY());
         }
         case WlCol::Alert:
-            if (r.alert_fired_today)
+            if (r.alert_fired_today || r.alert_not_checked)
                 return QColor(colors::WARNING());
             return QColor(r.alerts_active > 0 ? colors::AMBER() : colors::TEXT_TERTIARY());
         case WlCol::Earnings:
@@ -1426,7 +1439,8 @@ QVariant WatchlistModel::cell_data(const WatchlistRowState& r, int column, int r
         case FilterTextRole: {
             QStringList parts{r.stock.symbol, r.display_name(), r.stock.notes, r.stock.group_name};
             if (r.has_info)
-                parts << r.info.sector << r.info.industry << r.info.country;
+                for (const QString& name : {r.info.sector, r.info.industry, r.info.country})
+                    parts << name << i18n::catalog_text(name);
             if (r.has_quote)
                 parts << r.quote.exchange_name << r.quote.currency;
             return parts.join(QLatin1Char(' ')).toLower();
@@ -1567,7 +1581,7 @@ QModelIndex WatchlistModel::index(int row, int column, const QModelIndex& parent
     if (grouped() && parent.internalId() == 0 && parent.column() == 0 && parent.row() < groups_.size()) {
         if (row >= groups_[parent.row()].members.size())
             return {};
-        return createIndex(row, column, quintptr(parent.row() + 1));
+        return createIndex(row, column, quintptr(parent.row()) + 1);
     }
     return {};
 }

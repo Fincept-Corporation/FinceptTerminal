@@ -250,11 +250,22 @@ QVariant DerivChainModel::headerData(int section, Qt::Orientation orientation, i
     if (role == Qt::ToolTipRole) {
         if (mode_ == Mode::ByExpiry && section == kStrike)
             return tr("Strike. The highlighted row is the strike nearest the forward (at the money).");
+        if (chain_ && chain_->foreign())
+            return tr("IV and Greeks are computed here from the exchange's prices. Theta per day, vega per vol point.");
         return tr("IV and Greeks are computed locally from the bid/ask mid (Black-Scholes-Merton on the implied "
                   "forward). Theta per day, vega per vol point.");
     }
     if (role != Qt::DisplayRole)
         return {};
+    if (chain_ && chain_->basis != services::options::market::PriceBasis::Mid) {
+        const bool settle = chain_->basis == services::options::market::PriceBasis::Settlement;
+        if (mode_ == Mode::ByExpiry && section == kCMid)
+            return settle ? tr("C SETTLE") : tr("C LAST");
+        if (mode_ == Mode::ByExpiry && section == kPMid)
+            return settle ? tr("P SETTLE") : tr("P LAST");
+        if (mode_ == Mode::Flat && section == kFMid)
+            return settle ? tr("SETTLE") : tr("PRICE");
+    }
     if (mode_ == Mode::ByExpiry) {
         switch (section) {
             case kCOi: return tr("C OI");

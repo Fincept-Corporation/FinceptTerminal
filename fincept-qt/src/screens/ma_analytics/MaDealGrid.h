@@ -4,7 +4,8 @@
 // on each bad row), plus what only M&A has: LOAD VERIFIED DEALS / LOAD ALL DEALS from the Deal Database, the
 // labelled sample deals, and PASTE JSON for the old habit of pasting a JSON array.
 //
-//   Comparison  - acquirer, target, value (millions), premium %, EV/Revenue, EV/EBITDA, cash %, stock %, industry
+//   Comparison  - acquirer, target, value (millions), premium %, EV/Revenue, EV/EBITDA, cash %, stock %, industry,
+//                 synergies (millions)
 //   Precedent   - date, acquirer, target, deal value, EV/Revenue, EV/EBITDA, revenue, EBITDA, premium %
 //   Regression  - company, EV, revenue, EBITDA, growth %
 // Every kind has a SOURCE column ("Sample (illustrative)", "Deal Database (verified)", ...) that is shown and

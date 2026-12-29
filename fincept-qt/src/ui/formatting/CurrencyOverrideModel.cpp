@@ -14,9 +14,8 @@
 
 namespace fincept::ui::formatting {
 
-CurrencyOverrideModel::CurrencyOverrideModel(QObject* parent) : QAbstractTableModel(parent) {
-    table_codes_ = known_currency_codes();
-    custom_codes_ = custom_codes();
+CurrencyOverrideModel::CurrencyOverrideModel(QObject* parent)
+    : QAbstractTableModel(parent), table_codes_(known_currency_codes()), custom_codes_(custom_codes()) {
     // Mechanism A: cell texts follow every format change without a reset.
     refresh_model_on_format_change(this);
     // Custom codes come and go with the overrides: insert / remove those rows.

@@ -30,10 +30,14 @@
 #include "core/symbol/IGroupLinked.h"
 #include "core/symbol/SymbolGroup.h"
 #include "core/symbol/SymbolRef.h"
+#include "mcp/core/ScreenReadout.h"
+#include "screens/ai_chat/AiChatCost.h"
 #include "screens/ai_chat/AiChatTypes.h"
 #include "screens/common/ISectionLinked.h"
 #include "screens/common/IStatefulScreen.h"
+#include "services/llm/ChatMediaStore.h"
 #include "services/llm/LlmService.h"
+#include "services/llm/OwnDataLoader.h"
 
 #include <QHash>
 #include <QPointer>
@@ -158,10 +162,11 @@ class AiChatScreen : public QWidget,
     std::vector<ai_chat::ConversationMessage> history_;
     int total_tokens_ = 0;
     int total_messages_ = 0;
-    // This run's answers only (the database keeps totals, not in / out / cost).
+    // This run's answers only (the database keeps totals, not in / out).
     qint64 run_prompt_tokens_ = -1;
     qint64 run_completion_tokens_ = -1;
-    double run_cost_usd_ = -1.0;
+    QDateTime oldest_dollar_answer_;  // of the loaded chat: from before the costs were counted?
+    QHash<quint64, int> saved_notes_; // turn → the note made of it, so that a second click makes no second one
     qint64 last_answer_ms_ = -1;
     QDateTime last_answer_at_;
     bool last_failed_ = false;
@@ -172,6 +177,7 @@ class AiChatScreen : public QWidget,
     QString pending_req_model_;
     QString pending_req_label_;
     bool route_notice_shown_ = false; // the pending request's fallback was announced already
+    QString history_notice_shown_;    // what this conversation was already told about unsent history
     bool streaming_ = false;
     // True while the in-flight request went through chat_streaming() (session lane —
     // cancel_active_request() reaches it); false for the blocking chat() fallback,
@@ -205,8 +211,14 @@ class AiChatScreen : public QWidget,
     bool tool_catalogue_loaded_ = false;  // the first catalogue arrived (before: "loading…")
 
     // ── Context the next message carries ─────────────────────────────────
-    QVector<aichat::Attachment> context_; // mentions, portfolio / watchlist references
-    QVector<aichat::Attachment> files_;   // attached files (metadata only until sent)
+    QVector<aichat::Attachment> context_;          // mentions, portfolios / watchlists
+    QVector<aichat::Attachment> files_;            // attached files, PDFs and pictures
+    QHash<QString, ai_chat::AttachedMedia> media_; // by Attachment::ref: the PDFs and pictures that were read
+    // The attached portfolios / watchlists as read (by "portfolio:<id>"), and those being read.
+    QHash<QString, ai_chat::OwnData> own_data_;
+    QHash<QString, mcp::core::ScreenReadout> screens_; // the same for screens ("screen:<id>")
+    QSet<QString> own_data_loading_;
+    bool send_when_read_ = false; // SEND was pressed while one was still being read
     QVector<aichat::PromptTemplate> saved_prompts_;
 
     // ── Build (AiChatScreen_Layout.cpp) ──────────────────────────────────
@@ -247,17 +259,23 @@ class AiChatScreen : public QWidget,
     /// after it was unavailable).
     void start_request(const QString& wire_text, std::vector<ai_chat::ConversationMessage> snapshot,
                        const QString& skip_harness = {});
+    /// A new user message: `typed` on screen, `wire` stored and sent.
+    void post_user_message(const QString& typed, const QString& wire, const QVector<aichat::Attachment>& attachments);
     void finish_turn(const ai_chat::LlmResponse& response);
     void on_stop_requested();
     void detach_stopped_request();
     void on_regenerate();
+    void on_continue();
     void on_answer_with(quint64 turn_id);
     void on_turn_action(quint64 turn_id, aichat::TurnAction action);
+    void save_as_note(quint64 turn_id);
     quint64 add_notice(aichat::NoticeKind kind, const QString& markdown, const QString& error = {});
     void show_fincept_notice(const ai_chat::LlmResponse& response);
     void open_code_in_code_tab(const QString& code, const QString& lang);
     void set_busy(bool busy);
     void update_stats();
+    aichat::CostView cost_of_chat() const;
+    aichat::CostView cost_of_today() const;
     void update_status();
     void update_model_hint();
     static std::vector<ai_chat::ConversationMessage> wire_history(const std::vector<ai_chat::ConversationMessage>& h);
@@ -269,7 +287,25 @@ class AiChatScreen : public QWidget,
     void refresh_job_lines();
     void load_tool_catalogue();
     void note_symbols_from_tools();
-    QVector<aichat::Attachment> outgoing_context() const; // linked (if attached) + context_
+    QVector<aichat::Attachment> outgoing_context() const;  // linked (if attached) + context_ with its data
+    QVector<aichat::Attachment> context_with_data() const; // context_, each table sized to the chosen model
+    void read_own_data(const aichat::Attachment& item, bool fresh = false);
+    void read_old_data_again(); // what was attached more than a few minutes ago
+    void read_screen_of(const aichat::Attachment& item);
+    void own_data_read(const QString& key, const ai_chat::OwnData& data);
+    bool own_data_pending() const; // a portfolio or watchlist is still being read
+    // ── AiChatScreen_Attachments.cpp ──
+    void attach_picture(const QImage& picture);
+    void attach_again(const aichat::Attachment& sent); // a PDF or picture of an earlier message
+    void media_attached(const QString& ref, const ai_chat::AttachedMedia& attached, const QString& error);
+    void toggle_as_text(const aichat::Attachment& item);
+    QVector<aichat::Attachment> files_as_sent() const; // files_, each with how the chosen model gets it
+    bool attachments_pending() const;                  // anything attached is still being read
+    void send_if_read();                               // SEND was pressed, and now everything is read
+    static void remove_unused_media();
+    static QSet<QString> media_of_session(const QString& session_id);
+    void remove_media(QSet<QString> files) const; // of a deleted chat, unless another one has them
+    void view_attachment(const aichat::Attachment& item);
     void refresh_context_ui();
     void add_files(const QStringList& paths);
     void pick_files();

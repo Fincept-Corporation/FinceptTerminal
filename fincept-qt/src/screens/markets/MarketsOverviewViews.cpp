@@ -94,7 +94,8 @@ MarketsHeatmapView::MarketsHeatmapView(MarketsQuoteStore* store, QWidget* parent
                                !r->quote.currency.isEmpty() && fmt::is_money_quote(r->quote.quote_type, it.id);
             rows.append({tr("LAST"), money ? fmt::price_with_symbol(r->quote.price, inst)
                                            : fmt::price(r->quote.price, inst)});
-            rows.append({tr("CHG %"), fmt::pct(r->quote.change_pct)});
+            rows.append(
+                {core::instrument::is_yield(it.id) ? tr("CHG") : tr("CHG %"), markets_move_text(it.id, r->quote)});
         } else {
             rows.append({tr("LAST"), r && !r->error.isEmpty() ? r->error : tr("Waiting for the first quote")});
         }
@@ -147,8 +148,8 @@ void MarketsHeatmapView::rebuild() {
             it.weight = 1.0; // equal tiles: no size source exists for indices, FX and futures
             const MarketRow* r = store_ ? store_->row(s) : nullptr;
             if (r && r->has_quote) {
-                it.value = r->quote.change_pct;
-                it.sublabel = fmt::pct(r->quote.change_pct);
+                it.value = markets_logic::move_of(s, r->quote.change, r->quote.change_pct);
+                it.sublabel = markets_move_text(s, r->quote);
             } else {
                 it.value = std::numeric_limits<double>::quiet_NaN(); // neutral tile
                 it.sublabel = r && !r->error.isEmpty() ? QStringLiteral("-") : QStringLiteral("...");
@@ -244,36 +245,27 @@ void MarketsMoversView::recompute() {
         return;
     QStringList order;
     const QHash<QString, QString> first = ov_first_panel(panels_, &order);
-    struct Entry {
-        QString symbol;
-        double pct;
-        double extension;
-    };
-    QVector<Entry> fresh;
+    QVector<QPair<QString, double>> fresh, by_ext;
+    int considered = 0;
     for (const QString& s : std::as_const(order)) {
         const MarketRow* r = store_->row(s);
+        if (!core::instrument::rise_is_gain(s, r ? r->cls : core::instrument::asset_class_of(s)))
+            continue;
+        ++considered;
         if (!r || !r->has_quote || !r->error.isEmpty() || store_->is_stale(*r) || !std::isfinite(r->quote.change_pct))
             continue;
+        fresh.append({s, r->quote.change_pct});
         const double ma = r->quote.fifty_day_average;
-        const double ext = std::isfinite(ma) && ma > 0 ? std::abs(r->quote.price / ma - 1.0) : -1.0;
-        fresh.append({s, r->quote.change_pct, ext});
+        if (std::isfinite(ma) && ma > 0)
+            by_ext.append({s, std::abs(r->quote.price / ma - 1.0)});
     }
-    QVector<Entry> by_pct = fresh;
-    std::stable_sort(by_pct.begin(), by_pct.end(), [](const Entry& a, const Entry& b) { return a.pct > b.pct; });
-    QStringList gainers, losers, extended;
-    for (int i = 0; i < by_pct.size() && gainers.size() < kMoversPerList; ++i)
-        gainers << by_pct.at(i).symbol;
-    for (int i = static_cast<int>(by_pct.size()) - 1; i >= 0 && losers.size() < kMoversPerList; --i)
-        losers << by_pct.at(i).symbol;
-    QVector<Entry> by_ext;
-    for (const auto& e : std::as_const(fresh))
-        if (e.extension >= 0)
-            by_ext.append(e);
-    std::stable_sort(by_ext.begin(), by_ext.end(), [](const Entry& a, const Entry& b) { return a.extension > b.extension; });
+    const auto movers = markets_logic::top_movers(fresh, kMoversPerList);
+    std::stable_sort(by_ext.begin(), by_ext.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    QStringList extended;
     for (int i = 0; i < by_ext.size() && extended.size() < kMoversPerList; ++i)
-        extended << by_ext.at(i).symbol;
+        extended << by_ext.at(i).first;
 
-    const QStringList lists[] = {gainers, losers, extended};
+    const QStringList lists[] = {movers.up, movers.down, extended};
     for (int i = 0; i < lists_.size() && i < 3; ++i) {
         // Never an empty table: the shared empty state says why the list has nothing yet.
         List& l = lists_[i];
@@ -283,8 +275,9 @@ void MarketsMoversView::recompute() {
                 l.empty->set_message(tr("The lists fill as the quotes of your panel symbols arrive."));
             } else {
                 l.empty->set_title(tr("Nothing to list"));
-                l.empty->set_message(i == 2 ? tr("No 50-day average is reported for these symbols yet.")
-                                            : tr("No symbol has a fresh quote."));
+                l.empty->set_message(i == 0   ? tr("Nothing in your panels is up.")
+                                     : i == 1 ? tr("Nothing in your panels is down.")
+                                              : tr("No 50-day average is reported for these symbols yet."));
             }
         }
         QWidget* page = lists[i].isEmpty() ? static_cast<QWidget*>(l.empty) : static_cast<QWidget*>(l.view);
@@ -298,8 +291,10 @@ void MarketsMoversView::recompute() {
                 lists_[i].view->select_symbol(cur, false);
         }
     }
-    caption_->setText(tr("From the %n symbol(s) in your panels - not the whole market.", nullptr,
-                         static_cast<int>(order.size())));
+    QString caption = tr("From the %n symbol(s) in your panels - not the whole market.", nullptr, considered);
+    if (considered < order.size())
+        caption += QLatin1Char(' ') + tr("Yields, volatility indices and currency pairs are left out.");
+    caption_->setText(caption);
     emit viewport_rows_changed();
 }
 

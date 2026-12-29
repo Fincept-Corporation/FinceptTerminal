@@ -696,10 +696,25 @@ LayoutId LayoutCatalog::find_by_name(const QString& name) {
         return LayoutId();
     }
     for (const auto& e : r.value()) {
-        if (e.name.compare(name, Qt::CaseInsensitive) == 0)
+        if (e.kind != QLatin1String("auto") && e.name.compare(name, Qt::CaseInsensitive) == 0)
             return e.id;
     }
     return LayoutId();
+}
+
+std::optional<LayoutCatalog::Entry> LayoutCatalog::find(const LayoutId& id) {
+    if (id.is_null())
+        return std::nullopt;
+    const auto r = list_layouts();
+    if (r.is_err()) {
+        LOG_WARN(kCatalogTag, logf("Layouts could not be listed", {{"error", QString::fromStdString(r.error())}}));
+        return std::nullopt;
+    }
+    for (const auto& e : r.value()) {
+        if (e.id == id)
+            return e;
+    }
+    return std::nullopt;
 }
 
 Result<void> LayoutCatalog::export_to(const LayoutId& id, const QString& path) {
@@ -774,15 +789,27 @@ Result<LayoutId> LayoutCatalog::import_from(const QString& path) {
     QJsonParseError err;
     const QJsonDocument doc = QJsonDocument::fromJson(bytes, &err);
     if (err.error != QJsonParseError::NoError)
-        return Result<LayoutId>::err(("Parse error: " + err.errorString()).toStdString());
-    if (!doc.isObject())
-        return Result<LayoutId>::err("Import failed: file is not a layout (JSON root is not an object)");
+        return Result<LayoutId>::err(tr("This file does not hold a layout (%1).").arg(err.errorString()).toStdString());
 
+    // Any JSON object reads as a workspace; one without windows would only be an
+    // empty name in the list.
     layout::Workspace w = layout::Workspace::from_json(doc.object());
+    if (w.frames.isEmpty())
+        return Result<LayoutId>::err(tr("This file does not hold a layout.").toStdString());
+
     // Mint a fresh id so two users importing the same shared file don't
     // collide on the same UUID. Caller can override via save_workspace
     // path-based copy if they really want to preserve cross-user identity.
     w.id = LayoutId::generate();
+    // From here on it is one of the user's saved layouts, whatever it was where it came from.
+    if (w.kind != QLatin1String("builtin"))
+        w.kind = QStringLiteral("user");
+    w.based_on.reset();
+    // Two layouts of one name: a save or a switch by name would meet the wrong one.
+    const QString name = w.name.trimmed().isEmpty() ? QFileInfo(path).completeBaseName() : w.name.trimmed();
+    w.name = name;
+    for (int n = 2; !find_by_name(w.name).is_null(); ++n)
+        w.name = QStringLiteral("%1 (%2)").arg(name).arg(n);
     return save_workspace(w);
 }
 

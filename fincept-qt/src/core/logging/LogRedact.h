@@ -20,8 +20,7 @@ QT_FORWARD_DECLARE_CLASS(QUrl)
 namespace fincept {
 
 /// URL for a log line: scheme://host[:port] plus, for a first-party host (the Fincept API host,
-/// api.finceptterminal.ai, its earlier name api.fincept.in, and any host registered with
-/// log_url_add_first_party_host), the path.
+/// api.finceptterminal.ai, and any host registered with log_url_add_first_party_host), the path.
 /// Never the query (written as "?<redacted>"), the fragment or user:password@. For any other
 /// host the path is written as "/<redacted>" (webhook and bot URLs carry the secret in the
 /// path). A relative API path ("/user/login?x=1") keeps its path. Anything that is not an

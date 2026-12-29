@@ -48,10 +48,14 @@ class WorkflowService : public QObject {
     struct ValidationIssue {
         QString node_id;
         QString message;
+        bool warning = false; ///< the workflow can run, but not the way it looks
     };
     /// Required parameters, order sanity (quantity, limit price, stops), unknown node
-    /// types, invalid Mode values and cycles. Empty = OK to run.
-    static QVector<ValidationIssue> validate(const WorkflowDef& wf);
+    /// types, invalid Mode values and cycles; as warnings, order nodes wired so that a gate
+    /// cannot stop them, or that can never run (wf_gate::wiring_issues). Empty = OK to run.
+    /// `wf` is what will run; `whole` the complete workflow when only a part of it does
+    /// ("Execute From Here"), so a gate left out of the run is seen.
+    static QVector<ValidationIssue> validate(const WorkflowDef& wf, const WorkflowDef* whole = nullptr);
 
     void execute_workflow(const WorkflowDef& wf);
     void execute_from_node(const WorkflowDef& wf, const QString& start_node_id);

@@ -8,6 +8,9 @@
 // central re-style pass (ThemeRestyle.cpp) keeps colours and font sizes in step.
 // Header-only: no translation unit of its own.
 
+#include "core/instrument/QuoteMeaning.h"
+#include "services/markets/MarketDataTypes.h"
+#include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
 
 #include <QColor>
@@ -18,6 +21,12 @@ namespace fincept::screens {
 
 /// Selected-row wash: the accent at this alpha (Portfolio blotter's selection).
 inline constexpr double kMarketsSelectionAlpha = 0.14;
+
+/// The move of a quote as text: "+1.23 %", or "+5.2 bp" for a yield.
+inline QString markets_move_text(const QString& symbol, const services::QuoteData& q) {
+    return core::instrument::is_yield(symbol) ? ui::formatting::bp(q.change * 100.0, 1)
+                                              : ui::formatting::pct(q.change_pct);
+}
 
 inline void markets_set_sheet(QWidget* w, const QString& sheet) {
     if (w && w->styleSheet() != sheet)

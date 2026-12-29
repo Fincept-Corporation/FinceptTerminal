@@ -1,6 +1,7 @@
 // src/screens/portfolio/views/QuantStatsView.cpp
 #include "screens/portfolio/views/QuantStatsView.h"
 
+#include "core/i18n/MessageTexts.h"
 #include "core/logging/Logger.h"
 #include "screens/portfolio/PortfolioSharedRun.h"
 #include "services/portfolio/PortfolioAnalyticsService.h"
@@ -1316,7 +1317,7 @@ void QuantStatsView::update_monte_carlo_chart() {
 
     QStringList warns;
     for (const auto& w : d["warnings"].toArray())
-        warns << w.toString();
+        warns << i18n::message_text(w.toString());
     if (warns.isEmpty())
         mc_tab_.pane->clear_notice();
     else

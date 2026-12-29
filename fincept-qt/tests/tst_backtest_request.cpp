@@ -100,6 +100,8 @@ class TestBacktestRequest : public QObject {
 
     void default_cost_preset_follows_the_venue() {
         QCOMPARE(default_cost_preset_for(QStringLiteral("SPY")), QStringLiteral("us_equity_retail"));
+        QCOMPARE(default_cost_preset_for(QStringLiteral("BBCA.JK")), QStringLiteral("generic_bps"));
+        QCOMPARE(default_cost_preset_for(QStringLiteral("600519.SS")), QStringLiteral("generic_bps"));
         QCOMPARE(default_cost_preset_for(QStringLiteral("RELIANCE.NS")), QStringLiteral("india_equity_delivery"));
         QCOMPARE(default_cost_preset_for(QStringLiteral("btc-usd")), QStringLiteral("crypto_spot"));
     }

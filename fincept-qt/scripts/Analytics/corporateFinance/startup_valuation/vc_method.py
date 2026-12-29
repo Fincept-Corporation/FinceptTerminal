@@ -66,9 +66,12 @@ class VCMethod:
             Complete valuation analysis
         """
 
-        required_ror = custom_ror or self.typical_ror_by_stage.get(stage, 0.40)
+        required_ror = custom_ror if custom_ror is not None else self.typical_ror_by_stage.get(stage, 0.40)
 
         terminal_value = self.calculate_terminal_value(exit_year_metric, exit_multiple)
+        if not terminal_value > 0:
+            raise ValueError("Enter the exit-year metric and the exit multiple: without them the company is worth "
+                             "nothing at exit")
 
         post_money = self.calculate_post_money_valuation(terminal_value, required_ror, years_to_exit)
 
@@ -78,17 +81,16 @@ class VCMethod:
 
         investor_exit_value = terminal_value * (ownership_pct / 100)
 
-        investor_return = investor_exit_value / investment_amount
+        investor_return = terminal_value / post_money
 
-        return {
+        result = {
             'method': 'VC Method',
             'inputs': {
                 'exit_year_metric': exit_year_metric,
                 'exit_multiple': exit_multiple,
                 'years_to_exit': years_to_exit,
                 'investment_amount': investment_amount,
-                'required_ror': required_ror * 100,
-                'stage': stage
+                'required_ror': required_ror * 100
             },
             'terminal_value': terminal_value,
             'post_money_valuation': post_money,
@@ -98,6 +100,12 @@ class VCMethod:
             'investor_return_multiple': investor_return,
             'investor_irr': required_ror * 100
         }
+        if custom_ror is None:  # what the required return was taken from
+            result['inputs']['stage'] = stage
+        if pre_money <= 0:
+            result['notes'] = ["The investment is more than the company would be worth after it. At this required "
+                               "return and exit value the round does not work."]
+        return result
 
     def reverse_engineer_valuation(self, investment_amount: float,
                                    target_ownership_pct: float) -> Dict[str, Any]:
@@ -162,8 +170,8 @@ class VCMethod:
 
 # ---- service ABI shim (MAAnalyticsService) BEGIN ----
 # The Qt MAAnalyticsService calls `vc_method.py calculate <flat-params-json>` (argv length 3). The native form is
-# `vc_method exit_metric exit_multiple years investment stage`, so a service-style call is translated here and then
-# falls through to the native dispatch. Any other argv shape is untouched.
+# `vc_method exit_metric exit_multiple years investment stage [required_return]`, so a service-style call is translated
+# here and then falls through to the native dispatch. Any other argv shape is untouched.
 _SERVICE_COMMANDS = ("calculate",)
 _SVC_STAGES = {"early": "series_a", "growth": "series_b"}  # panel stages -> VCMethod stage keys
 
@@ -188,9 +196,11 @@ def _service_argv(argv):
         return argv
     stage = str(p.get("stage", "series_a")).strip().lower()
     stage = _SVC_STAGES.get(stage, stage)
+    required = _svc_num(p, "required_return")
     return [argv[0], "vc_method", repr(_svc_num(p, "exit_metric", "exit_year_metric", default=0.0)),
             repr(_svc_num(p, "exit_multiple", default=0.0)), str(int(_svc_num(p, "years", "years_to_exit", default=5.0))),
-            repr(_svc_num(p, "investment", "investment_amount", default=0.0)), stage]
+            repr(_svc_num(p, "investment", "investment_amount", default=0.0)), stage] + (
+                [repr(required)] if required is not None else [])
 # ---- service ABI shim (MAAnalyticsService) END ----
 
 
@@ -222,7 +232,8 @@ def main():
                 exit_multiple=exit_multiple,
                 years_to_exit=years_to_exit,
                 investment_amount=investment_amount,
-                stage=stage
+                stage=stage,
+                custom_ror=float(sys.argv[7]) if len(sys.argv) > 7 else None
             )
 
             result = {"success": True, "data": valuation}

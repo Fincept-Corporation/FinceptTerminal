@@ -1,12 +1,23 @@
 """
 OpenSecrets Data Fetcher
 OpenSecrets: US campaign finance, lobbying data, PAC contributions, revolving door.
+OpenSecrets closed this API in April 2025 and gives out no new keys.
+
+Commands (without a cycle or year: the current one):
+  candidates [cycle] [state=CA]
+  candidate [cid=N00007360] [cycle]
+  lobby [lobiid=D000000082] [year]
+  industry [ind=F10] [cycle]
+  pac [cmte_id=C00000935] [cycle]
+  congress [cid=N00007360]
 """
 import sys
 import json
 import os
 import requests
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any
+
+import fincept_connector as fc
 
 API_KEY = os.environ.get('OPENSECRETS_API_KEY', '')
 BASE_URL = "https://www.opensecrets.org/api"
@@ -28,15 +39,19 @@ def _make_request(endpoint: str, params: Dict = None) -> Any:
         response = session.get(url, params=params, timeout=30)
         response.raise_for_status()
         return response.json()
-    except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}: {str(e)}"}
     except requests.exceptions.RequestException as e:
-        return {"error": f"Request failed: {str(e)}"}
-    except (json.JSONDecodeError, ValueError) as e:
-        return {"error": f"JSON decode error: {str(e)}"}
+        return {"error": fc.request_error("OpenSecrets", e, "OPENSECRETS_API_KEY", API_KEY)}
+    except ValueError:
+        return {"error": "OpenSecrets returned a response that is not JSON"}
 
 
-def get_candidates(cycle: str = "2024", state: str = "CA") -> Any:
+def _cycle() -> str:
+    """The two-year election cycle we are in, named after its even year."""
+    year = int(fc.ago(fmt="%Y"))
+    return str(year + year % 2)
+
+
+def get_candidates(cycle: str, state: str = "CA") -> Any:
     params = {
         "method": "getCandidates",
         "cycle": cycle,
@@ -45,7 +60,7 @@ def get_candidates(cycle: str = "2024", state: str = "CA") -> Any:
     return _make_request("", params=params)
 
 
-def get_candidate_summary(cid: str, cycle: str = "2024") -> Any:
+def get_candidate_summary(cid: str, cycle: str) -> Any:
     params = {
         "method": "candSummary",
         "cid": cid,
@@ -54,7 +69,7 @@ def get_candidate_summary(cid: str, cycle: str = "2024") -> Any:
     return _make_request("", params=params)
 
 
-def get_lobby_firms(lobiid: str, year: str = "2023") -> Any:
+def get_lobby_firms(lobiid: str, year: str) -> Any:
     params = {
         "method": "lobbyFirm",
         "lobiid": lobiid,
@@ -63,7 +78,7 @@ def get_lobby_firms(lobiid: str, year: str = "2023") -> Any:
     return _make_request("", params=params)
 
 
-def get_industry_summary(ind: str, cycle: str = "2024") -> Any:
+def get_industry_summary(ind: str, cycle: str) -> Any:
     params = {
         "method": "getIndustries",
         "ind": ind,
@@ -72,7 +87,7 @@ def get_industry_summary(ind: str, cycle: str = "2024") -> Any:
     return _make_request("", params=params)
 
 
-def get_pac_contributions(cmte_id: str, cycle: str = "2024") -> Any:
+def get_pac_contributions(cmte_id: str, cycle: str) -> Any:
     params = {
         "method": "pacSummary",
         "cmte_id": cmte_id,
@@ -89,6 +104,11 @@ def get_congress_member(cid: str) -> Any:
     return _make_request("", params=params)
 
 
+def _arg(args, index, default=None):
+    """One argument; the default when it is missing or empty."""
+    return args[index] if len(args) > index and args[index] else default
+
+
 def main(args=None):
     if args is None:
         args = sys.argv[1:]
@@ -96,29 +116,31 @@ def main(args=None):
         print(json.dumps({"error": "No command provided"}))
         return
     if not API_KEY:
-        print(json.dumps({"error": "OPENSECRETS_API_KEY is not set: save it in Settings > Credentials"}))
+        print(json.dumps({"error": "OpenSecrets closed its API in April 2025 and gives out no new keys. Campaign finance "
+                                   "is free from the FEC (https://api.open.fec.gov), lobbying from the Senate "
+                                   "(https://lda.gov/api/)", "code": "not_supported"}))
         return
     command = args[0]
     result = {"error": f"Unknown command: {command}"}
     if command == "candidates":
-        cycle = args[1] if len(args) > 1 else "2024"
-        state = args[2] if len(args) > 2 else "CA"
+        cycle = _arg(args, 1, _cycle())
+        state = _arg(args, 2, "CA")
         result = get_candidates(cycle, state)
     elif command == "candidate":
-        cid = args[1] if len(args) > 1 else "N00007360"
-        cycle = args[2] if len(args) > 2 else "2024"
+        cid = _arg(args, 1, "N00007360")
+        cycle = _arg(args, 2, _cycle())
         result = get_candidate_summary(cid, cycle)
     elif command == "lobby":
-        lobiid = args[1] if len(args) > 1 else "D000000082"
-        year = args[2] if len(args) > 2 else "2023"
+        lobiid = _arg(args, 1, "D000000082")
+        year = _arg(args, 2, fc.ago(fmt="%Y"))
         result = get_lobby_firms(lobiid, year)
     elif command == "industry":
-        ind = args[1] if len(args) > 1 else "F10"
-        cycle = args[2] if len(args) > 2 else "2024"
+        ind = _arg(args, 1, "F10")
+        cycle = _arg(args, 2, _cycle())
         result = get_industry_summary(ind, cycle)
     elif command == "pac":
-        cmte_id = args[1] if len(args) > 1 else "C00000935"
-        cycle = args[2] if len(args) > 2 else "2024"
+        cmte_id = _arg(args, 1, "C00000935")
+        cycle = _arg(args, 2, _cycle())
         result = get_pac_contributions(cmte_id, cycle)
     elif command == "congress":
         cid = args[1] if len(args) > 1 else "N00007360"

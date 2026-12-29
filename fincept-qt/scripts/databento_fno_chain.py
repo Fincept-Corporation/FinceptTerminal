@@ -4,9 +4,14 @@ Databento FNO Chain Provider
 Fetches option chain data from Databento for the FNO tab.
 Produces OptionChain-compatible JSON for C++ consumption.
 
+Everything is from one finished session, which the reply names in "session_date": the last
+trade and volume of each option, its bid and ask at the close (0 when there was no two-sided
+market, or the key has no access to quotes), the underlying's close and the open interest.
+
 Commands (JSON args on argv, or `--stdin` to read them from standard input):
     list_expiries  {"symbol": "SPY"}
     get_chain      {"symbol": "SPY", "expiry": "2026-06-20"}
+Both take an optional "date" (YYYY-MM-DD): that session instead of the last finished one.
 
 The Databento API key is taken from args["api_key"] when present, else from the
 DATABENTO_API_KEY environment variable (PythonRunner injects it from the
@@ -20,7 +25,7 @@ Called via PythonRunner from OptionChainService (args on stdin):
 import sys
 import json
 import os
-from datetime import datetime, timedelta
+from datetime import date as Date, datetime, timedelta
 from typing import Dict, List, Any, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -75,33 +80,30 @@ def _api_key(args: Dict[str, Any]) -> str:
     return str(args.get("api_key") or "").strip() or os.environ.get("DATABENTO_API_KEY", "").strip()
 
 
+# Contracts per chain: the daily bars of each are paid for.
+_MAX_CONTRACTS = 400
+
+
+def _expiry_date(definition: Dict[str, Any]) -> Optional[Date]:
+    exp = _parse_expiration(definition.get("expiration", ""))
+    return exp.date() if exp else None
+
+
 def list_expiries(args: Dict[str, Any]) -> Dict[str, Any]:
     api_key = _api_key(args)
     symbol = args.get("symbol", "SPY")
-    date = args.get("date")
 
     try:
         provider = DatabentoProvider(api_key)
-        defs = provider.get_options_definitions(symbol, date)
+        defs = provider.session_definitions(symbol, args.get("date"))
         if defs.get("error"):
             return _provider_failure(defs)
 
-        today = datetime.now()
-        seen = set()
-        expiries = []
-        for d in defs.get("data", []):
-            exp_dt = _parse_expiration(d.get("expiration", ""))
-            if exp_dt is None:
-                continue
-            exp_date = exp_dt.strftime("%Y-%m-%d")
-            if exp_date in seen:
-                continue
-            if exp_dt <= today:
-                continue
-            seen.add(exp_date)
-            expiries.append(exp_date)
-
-        expiries.sort()
+        # An option trades until the afternoon of its expiry day, New York time (UTC-5; the
+        # hour of summer time makes no difference to the date while the market is open).
+        today = (datetime.utcnow() - timedelta(hours=5)).date()
+        dates = {_expiry_date(d) for d in defs.get("data", [])}
+        expiries = sorted(d.isoformat() for d in dates if d is not None and d >= today)
         return {
             "symbol": symbol,
             "expiries": expiries,
@@ -117,7 +119,6 @@ def get_chain(args: Dict[str, Any]) -> Dict[str, Any]:
     api_key = _api_key(args)
     symbol = args.get("symbol", "SPY")
     expiry = args.get("expiry", "")
-    date = args.get("date")
     strike_window_pct = int(args.get("strike_window_pct", "30"))
 
     if not expiry:
@@ -127,118 +128,80 @@ def get_chain(args: Dict[str, Any]) -> Dict[str, Any]:
         provider = DatabentoProvider(api_key)
 
         # Step 1: Fetch definitions (cached 24h on disk)
-        defs = provider.get_options_definitions(symbol, date)
+        defs = provider.session_definitions(symbol, args.get("date"))
         if defs.get("error"):
             return _provider_failure(defs)
+        day = str(defs.get("date") or "")
 
-        target_expiry = datetime.strptime(expiry, "%Y-%m-%d")
-
-        # Filter definitions to the requested expiry
-        filtered = []
-        for d in defs.get("data", []):
-            exp_dt = _parse_expiration(d.get("expiration", ""))
-            if exp_dt is None:
-                continue
-            if abs((exp_dt - target_expiry).days) > 1:
-                continue
-            ic = str(d.get("instrument_class", "")).upper().strip()
-            if ic not in ("C", "P"):
-                continue
-            strike = d.get("strike_price", 0)
-            if strike <= 0:
-                continue
-            filtered.append(d)
-
-        if not filtered:
+        # The contracts of exactly this expiry: with daily expiries the next day's is another
+        # contract at the same strike.
+        target_expiry = datetime.strptime(expiry, "%Y-%m-%d").date()
+        contracts = [d for d in defs.get("data", [])
+                     if _expiry_date(d) == target_expiry
+                     and str(d.get("instrument_class", "")).upper().strip() in ("C", "P")
+                     and d.get("strike_price", 0) > 0]
+        if not contracts:
             return _fail(f"No options found for {symbol} expiry {expiry}")
 
         # Step 2: Fetch underlying spot price
-        spot = _fetch_spot(provider, symbol, date)
+        spot = provider.underlying_close(symbol, day)
 
-        # Step 3: Filter to near-the-money if spot is available
+        # Step 3: Near the money, when the spot is known, and the nearest strikes first: a cut
+        # anywhere else would leave holes in the chain.
         if spot > 0:
-            near = []
-            for d in filtered:
-                moneyness = d["strike_price"] / spot
-                lo = 1.0 - strike_window_pct / 100.0
-                hi = 1.0 + strike_window_pct / 100.0
-                if lo <= moneyness <= hi:
-                    near.append(d)
-            if near:
-                filtered = near
+            band = spot * strike_window_pct / 100.0
+            contracts = [d for d in contracts if abs(d["strike_price"] - spot) <= band] or contracts
+        listed = len(contracts)
+        centre = spot if spot > 0 else sorted(d["strike_price"] for d in contracts)[listed // 2]
+        contracts.sort(key=lambda d: (abs(d["strike_price"] - centre), d["strike_price"], d["instrument_class"]))
+        contracts = contracts[:_MAX_CONTRACTS]
 
-        # Step 4: Group by strike into CE/PE pairs
-        by_strike: Dict[float, Dict[str, Any]] = {}
-        for d in filtered:
-            strike = d["strike_price"]
-            ic = str(d.get("instrument_class", "")).upper().strip()
-            if strike not in by_strike:
-                by_strike[strike] = {"strike": strike, "ce": None, "pe": None}
-            if ic == "C":
-                by_strike[strike]["ce"] = d
-            elif ic == "P":
-                by_strike[strike]["pe"] = d
-
-        # Step 5: Fetch quotes via ohlcv-1d (cheaper and more reliable than cmbp-1)
-        option_symbols = [d["raw_symbol"] for d in filtered[:400]]
-        quotes = _fetch_option_quotes(provider, option_symbols, date)
-        # Step 5b: open interest from the OPRA statistics schema. ohlcv-1d carries no
-        # OI, so without this every strike reported OI 0 (PCR 0, a meaningless max
-        # pain). Empty when the schema is not licensed / not published yet; then
+        # Step 4: Daily bars, closing quotes, and open interest from the OPRA statistics schema.
+        # ohlcv-1d carries no OI, so without this every strike reported OI 0 (PCR 0, a
+        # meaningless max pain). Empty when the schema is not licensed / not published yet; then
         # "oi_available" is false and the terminal shows OI figures as unavailable.
-        open_interest = _fetch_option_oi(provider, option_symbols, date)
+        option_symbols = [d["raw_symbol"] for d in contracts]
+        bars = _fetch_option_bars(provider, option_symbols, day)
+        quotes = _fetch_closing_quotes(provider, option_symbols, day)
+        if not bars and not quotes:
+            return _fail(f"No {symbol} option expiring {expiry} traded or was quoted on {day}")
+        open_interest = _fetch_option_oi(provider, option_symbols, day)
 
-        # Step 6: Assemble chain rows
-        rows = []
-        for strike in sorted(by_strike.keys()):
-            pair = by_strike[strike]
-            ce = pair["ce"]
-            pe = pair["pe"]
-
-            row = {
-                "strike": strike,
+        # Step 5: One row per strike
+        by_strike: Dict[float, Dict[str, Any]] = {}
+        for d in contracts:
+            row = by_strike.setdefault(d["strike_price"], {
+                "strike": d["strike_price"],
                 "lot_size": 100,
-                "ce_token": int(ce["instrument_id"]) if ce else 0,
-                "pe_token": int(pe["instrument_id"]) if pe else 0,
-                "ce_symbol": ce["raw_symbol"] if ce else "",
-                "pe_symbol": pe["raw_symbol"] if pe else "",
+                "ce_token": 0, "pe_token": 0,
+                "ce_symbol": "", "pe_symbol": "",
                 "ce_bid": 0.0, "ce_ask": 0.0, "ce_ltp": 0.0,
                 "ce_volume": 0, "ce_oi": 0,
                 "pe_bid": 0.0, "pe_ask": 0.0, "pe_ltp": 0.0,
                 "pe_volume": 0, "pe_oi": 0,
-            }
+            })
+            side = "ce" if str(d["instrument_class"]).upper().strip() == "C" else "pe"
+            bar = bars.get(d["raw_symbol"], {})
+            row[f"{side}_token"] = int(d["instrument_id"])
+            row[f"{side}_symbol"] = d["raw_symbol"]
+            row[f"{side}_bid"], row[f"{side}_ask"] = quotes.get(d["raw_symbol"], (0.0, 0.0))
+            row[f"{side}_ltp"] = bar.get("close", 0.0)
+            row[f"{side}_volume"] = bar.get("volume", 0)
+            row[f"{side}_oi"] = int(open_interest.get(d["raw_symbol"], 0))
 
-            if ce and ce["raw_symbol"] in quotes:
-                q = quotes[ce["raw_symbol"]]
-                row["ce_ltp"] = q.get("close", 0)
-                row["ce_bid"] = q.get("bid", q.get("close", 0))
-                row["ce_ask"] = q.get("ask", q.get("close", 0))
-                row["ce_volume"] = q.get("volume", 0)
-
-            if pe and pe["raw_symbol"] in quotes:
-                q = quotes[pe["raw_symbol"]]
-                row["pe_ltp"] = q.get("close", 0)
-                row["pe_bid"] = q.get("bid", q.get("close", 0))
-                row["pe_ask"] = q.get("ask", q.get("close", 0))
-                row["pe_volume"] = q.get("volume", 0)
-
-            if ce:
-                row["ce_oi"] = int(open_interest.get(ce["raw_symbol"], 0))
-            if pe:
-                row["pe_oi"] = int(open_interest.get(pe["raw_symbol"], 0))
-
-            if row["ce_ltp"] > 0 or row["pe_ltp"] > 0:
-                rows.append(row)
-
-        if not rows:
-            return _fail(f"No priced options for {symbol} expiry {expiry}")
+        # A strike nobody traded still counts for the put/call ratio when it has open interest.
+        rows = [row for _, row in sorted(by_strike.items())
+                if any(row[f"{side}_{field}"] > 0 for side in ("ce", "pe") for field in ("ltp", "bid", "oi"))]
 
         return {
             "symbol": symbol,
             "expiry": expiry,
+            "session_date": day,
             "spot": spot,
             "rows": rows,
             "count": len(rows),
+            "contracts_listed": listed,
+            "contracts_loaded": len(contracts),
             "oi_available": bool(open_interest),
             "timestamp": int(datetime.now().timestamp()),
         }
@@ -256,9 +219,10 @@ _UNDEF_STAT_QUANTITY = 2147483647
 def _fetch_option_oi(
     provider: DatabentoProvider,
     symbols: List[str],
-    date: str = None,
+    day: str,
 ) -> Dict[str, int]:
-    """Open interest per raw option symbol from OPRA.PILLAR `statistics`.
+    """Open interest per raw option symbol from OPRA.PILLAR `statistics`: the figure
+    published on the morning of `day`, before trading.
 
     Returns {} when the schema is unavailable (not licensed / not yet published)
     or on any error — callers treat an empty dict as "OI not available".
@@ -267,16 +231,13 @@ def _fetch_option_oi(
         return {}
 
     try:
-        if not date:
-            date = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
-
-        target_date = datetime.strptime(date, "%Y-%m-%d")
+        target_date = datetime.strptime(day, "%Y-%m-%d")
         st_start, st_end = provider._clamp_window(
             provider.OPRA_DATASET, target_date, target_date + timedelta(days=1),
             schema="statistics"
         )
 
-        cache_key = f"fno_oi_{provider.OPRA_DATASET.replace('.', '_')}_{date}"
+        cache_key = provider.request_key("fno_oi", day, symbols)
         cached = provider._cache_load(cache_key, max_age_seconds=6 * 3600)
         if cached is not None:
             return cached
@@ -326,95 +287,32 @@ def _fetch_option_oi(
         return {}
 
 
-def _fetch_spot(provider: DatabentoProvider, symbol: str, date: str = None) -> float:
-    """Fetch underlying spot price from equity OHLCV."""
-    try:
-        result = provider.get_historical_ohlcv(
-            symbols=[symbol], days=5,
-            dataset=None, schema="ohlcv-1d"
-        )
-        if result.get("error"):
-            return 0.0
-        data = result.get("data", {})
-        bars = data.get(symbol, [])
-        if not bars:
-            return 0.0
-        last = bars[-1]
-        return float(last.get("close", 0))
-    except Exception as exc:
-        # A 0.0 spot feeds ATM selection and the greeks.
-        _diag(f"ERROR Spot price fetch failed symbol={symbol} error={type(exc).__name__}")
-        return 0.0
+def _fetch_option_bars(provider: DatabentoProvider, symbols: List[str], day: str) -> Dict[str, Dict[str, Any]]:
+    """The daily bar of each option on `day` (DatabentoProvider.daily_bars). A contract that did not
+    trade has none. Raises when the request fails: that is not "no trades"."""
+    cache_key = provider.request_key("fno_bars", day, symbols)
+    bars = provider._cache_load(cache_key, max_age_seconds=6 * 3600)
+    if bars is None:
+        bars = provider.daily_bars(provider.OPRA_DATASET, symbols, day)
+        if bars:
+            provider._cache_save(cache_key, bars)
+    return bars
 
 
-def _fetch_option_quotes(
-    provider: DatabentoProvider,
-    symbols: List[str],
-    date: str = None,
-) -> Dict[str, Dict[str, Any]]:
-    """Fetch option close prices via ohlcv-1d from OPRA.PILLAR."""
-    if not symbols:
-        return {}
-
-    try:
-        if not date:
-            date = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
-
-        target_date = datetime.strptime(date, "%Y-%m-%d")
-        ohlcv_start, ohlcv_end = provider._clamp_window(
-            provider.OPRA_DATASET, target_date, target_date + timedelta(days=1),
-            schema="ohlcv-1d"
-        )
-
-        cache_key = f"fno_ohlcv_{provider.OPRA_DATASET.replace('.', '_')}_{date}"
-        cached = provider._cache_load(cache_key, max_age_seconds=6 * 3600)
-        if cached is not None:
-            return cached
-
-        data = provider.client.timeseries.get_range(
-            dataset=provider.OPRA_DATASET,
-            schema="ohlcv-1d",
-            symbols=symbols,
-            stype_in="raw_symbol",
-            start=ohlcv_start.strftime("%Y-%m-%dT%H:%M:%S"),
-            end=ohlcv_end.strftime("%Y-%m-%dT%H:%M:%S"),
-        )
-
-        quotes = {}
+def _fetch_closing_quotes(provider: DatabentoProvider, symbols: List[str], day: str) -> Dict[str, List[float]]:
+    """{symbol: [bid, ask]} at the close of `day`; {} when the key has no access to quotes: the
+    chain is still delivered, with its last trades."""
+    cache_key = provider.request_key("cbbo_close", day, symbols)
+    book = provider._cache_load(cache_key, max_age_seconds=6 * 3600)
+    if book is None:
         try:
-            import pandas as pd
-            df = data.to_df()
-            if not df.empty:
-                for sym, grp in df.groupby("symbol"):
-                    grp_s = grp.sort_values("volume", ascending=False)
-                    r = grp_s.iloc[0]
-                    close = float(r.get("close", 0))
-                    vol = int(r.get("volume", 0))
-                    if close > 1e6:
-                        close = close / 1e9
-                    if close > 0:
-                        quotes[str(sym)] = {
-                            "close": close,
-                            "volume": vol,
-                        }
-        except ImportError:
-            for row in data:
-                sym = str(getattr(row, "symbol", ""))
-                close_raw = getattr(row, "close", 0)
-                close = close_raw / 1e9 if close_raw > 1e6 else close_raw
-                vol = getattr(row, "volume", 0)
-                if close > 0 and sym:
-                    if sym not in quotes or vol > quotes[sym].get("volume", 0):
-                        quotes[sym] = {"close": float(close), "volume": int(vol)}
-
-        if quotes:
-            provider._cache_save(cache_key, quotes)
-
-        return quotes
-
-    except Exception as exc:
-        _diag(f"WARNING Option quotes fetch failed symbols={len(symbols)} error={type(exc).__name__}")
-        return {}
+            book = provider.closing_quotes(symbols, day)
+        except Exception as exc:
+            _diag(f"WARNING Closing quotes fetch failed symbols={len(symbols)} error={type(exc).__name__}")
+            return {}
+        if book["quotes"]:
+            provider._cache_save(cache_key, book)
+    return book["quotes"]
 
 
 def main():

@@ -163,8 +163,13 @@ class BtSetupPanel : public QScrollArea {
     /// The catalogue of the current engine arrived: the remembered (or first runnable) strategy is selected.
     void set_catalog(const services::backtest::StrategyCatalog& catalog);
     bool catalog_ready() const { return catalog_ready_; }
+    /// The list of the current engine could not be loaded: `why` on the strategy button, whose click asks for it
+    /// again (reload_requested). Empty `why` = it is being loaded.
+    void set_catalog_error(const QString& why);
+    QString catalog_error() const { return catalog_error_; }
     const services::backtest::StrategyCatalog& catalog() const { return catalog_; }
-    /// Select a strategy of the current catalogue (remembered per engine).
+    /// Select a strategy of the current catalogue (remembered per engine; before the list is in, it is the one
+    /// set_catalog() selects).
     void select_strategy(const QString& id);
     const services::backtest::Strategy* strategy() const;
     QVector<services::backtest::StrategyParam> params_schema() const;
@@ -197,6 +202,11 @@ class BtSetupPanel : public QScrollArea {
   signals:
     void changed();
     void strategy_changed();
+    void reload_requested();
+
+  protected:
+    /// Keeps the panel as wide as its fields need: it does not scroll sideways, what is wider is cut off.
+    bool eventFilter(QObject* watched, QEvent* event) override;
 
   private:
     struct ParamEditor {
@@ -232,6 +242,7 @@ class BtSetupPanel : public QScrollArea {
     QJsonObject engine_caps_;                       ///< get_capabilities of engine_ (empty = built-in table)
     services::backtest::StrategyCatalog catalog_;
     bool catalog_ready_ = false;
+    QString catalog_error_; ///< why the list could not be loaded
     QString strategy_id_;
     QJsonObject pending_params_;                    ///< applied once the strategy's editors exist
 

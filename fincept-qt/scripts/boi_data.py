@@ -16,12 +16,13 @@ API References:
 Dataflows (SDMX):
   EXR  — Exchange rates (ILS per foreign currency)
     Series pattern: RER_{CCY}_ILS  (e.g. RER_USD_ILS, RER_EUR_ILS)
-    Special: NER_ILS_BSK_IDX — effective exchange rate index
-             NER_ILS_BSK_PCT — percent change in effective rate
+    Special: NER_ILS_BSK_IDX — nominal effective exchange rate, ILS per basket (01.01.2015=100):
+                               a higher index is a weaker shekel
+             NER_ILS_BSK_PCT — its percent change
     Unit multiplier in column UNIT_MULT:
-      0 → rate as-is  (e.g. USD/ILS = 3.12)
-      1 → rate ÷ 10   (e.g. LBP)
-      2 → rate ÷ 100  (e.g. JPY/ILS reported per 100 JPY)
+      0 → ILS per 1 unit      (e.g. USD)
+      1 → ILS per 10 units    (LBP)
+      2 → ILS per 100 units   (JPY)
 
   Public JSON /GetExchangeRates — latest spot rates with daily change
 
@@ -39,6 +40,8 @@ import io
 import json
 import requests
 import traceback
+
+import fincept_connector as fc
 from typing import Dict, Any, List, Optional
 from datetime import datetime, date, timedelta, timezone
 
@@ -62,8 +65,16 @@ EXR_SERIES: Dict[str, Dict[str, Any]] = {
     "RER_ZAR_ILS": {"base": "ZAR", "label": "ZAR/ILS", "multiplier": 1},
     "RER_JOD_ILS": {"base": "JOD", "label": "JOD/ILS", "multiplier": 1},
     "RER_EGP_ILS": {"base": "EGP", "label": "EGP/ILS", "multiplier": 1},
-    "NER_ILS_BSK_IDX": {"base": "BASKET", "label": "Nominal effective exchange rate index", "multiplier": 1},
-    "NER_ILS_BSK_PCT":  {"base": "BASKET", "label": "Nominal effective exchange rate % change", "multiplier": 1},
+    "RER_LBP_ILS": {"base": "LBP", "label": "LBP/ILS (per 10)", "multiplier": 10},
+    "NER_ILS_BSK_IDX": {"base": "BASKET", "multiplier": 1,
+                        "label": "Nominal effective exchange rate, ILS per basket (01.01.2015=100)"},
+    "NER_ILS_BSK_PCT": {"base": "BASKET", "multiplier": 1,
+                        "label": "Nominal effective exchange rate, ILS per basket, % change"},
+    "EXR_STD_ACTUAL_USDILS": {"base": "USD", "label": "USD/ILS actual volatility, %", "multiplier": 1},
+    "RER_USD_ILS_LCLIMP":  {"base": "USD", "multiplier": 1,
+                            "label": "Estimated change in USD/ILS, local influence"},
+    "RER_USD_ILS_GLBLIMP": {"base": "USD", "multiplier": 1,
+                            "label": "Estimated change in USD/ILS, global influence"},
 }
 
 MAJOR_SERIES = ["RER_USD_ILS", "RER_EUR_ILS", "RER_GBP_ILS", "RER_JPY_ILS",
@@ -101,7 +112,7 @@ class BOIWrapper:
     Wrapper for the Bank of Israel public data APIs.
 
     Exchange rates are ILS (New Israeli Shekel) per 1 unit of foreign currency,
-    except JPY which is per 100 JPY (multiplier=100).
+    except JPY (per 100) and LBP (per 10).
     Data is published on Israeli business days (Sun–Thu).
     """
 
@@ -155,6 +166,21 @@ class BOIWrapper:
                     wide[d][series] = val
         return sorted(wide.values(), key=lambda r: r["date"])
 
+    @staticmethod
+    def _exr_names(text: str) -> Dict[str, str]:
+        """Plain names of the series in a CSV answer; "ILS per 100 JPY" from its own unit multiplier."""
+        names: Dict[str, str] = {}
+        for row in csv.DictReader(io.StringIO(text)):
+            code = (row.get("SERIES_CODE") or "").strip()
+            base = (row.get("BASE_CURRENCY") or "").strip()
+            if not code or code in names:
+                continue
+            if code == f"RER_{base}_ILS" and (row.get("UNIT_MULT") or "").strip().isdigit():
+                names[code] = f"ILS per {10 ** int(row['UNIT_MULT'])} {base}"
+            elif code in EXR_SERIES:
+                names[code] = EXR_SERIES[code]["label"]
+        return names
+
     def _public_json(self, path: str, params: Optional[Dict] = None) -> Any:
         """Fetch from the BOI PublicApi JSON endpoint."""
         url  = f"{PUBLIC_URL}/{path}"
@@ -184,14 +210,14 @@ class BOIWrapper:
                 "success":   True,
                 "data":      result_rows,
                 "count":     len(result_rows),
-                "note":      "ILS per 1 unit of foreign currency (unit=1) or per unit quantity",
+                "note":      "ILS per the number of units in the column 'unit' (100 for JPY, 10 for LBP)",
                 "source":    "Bank of Israel",
                 "url":       f"{PUBLIC_URL}/GetExchangeRates",
                 "timestamp": int(datetime.now(timezone.utc).timestamp()),
             }
-        except requests.exceptions.HTTPError as e:
+        except requests.exceptions.RequestException as e:
             sc = e.response.status_code if e.response is not None else None
-            return BOIError("GetExchangeRates", str(e), sc).to_dict()
+            return BOIError("GetExchangeRates", fc.request_error("The Bank of Israel", e), sc).to_dict()
         except Exception as e:
             return BOIError("GetExchangeRates", str(e)).to_dict()
 
@@ -214,13 +240,15 @@ class BOIWrapper:
                 "end":        end or date.today().isoformat(),
                 "data":       rows,
                 "count":      len(rows),
-                "note":       "ILS per foreign currency unit; JPY series is per 100 JPY",
+                "unit":       "ILS",
+                "series_names": self._exr_names(text),
+                "note":       "ILS per 1 unit of foreign currency; JPY per 100, LBP per 10",
                 "source":     "Bank of Israel",
                 "timestamp":  int(datetime.now(timezone.utc).timestamp()),
             }
-        except requests.exceptions.HTTPError as e:
+        except requests.exceptions.RequestException as e:
             sc = e.response.status_code if e.response is not None else None
-            return BOIError("EXR history", str(e), sc).to_dict()
+            return BOIError("EXR history", fc.request_error("The Bank of Israel", e), sc).to_dict()
         except Exception as e:
             return BOIError("EXR history", str(e)).to_dict()
 
@@ -236,7 +264,7 @@ class BOIWrapper:
 
     def get_effective_rate(self, start: Optional[str] = None,
                            end: Optional[str] = None) -> Dict[str, Any]:
-        """Nominal effective exchange rate index (basket) and % change."""
+        """Nominal effective exchange rate (ILS per basket): index and % change."""
         if start is None:
             start = (date.today() - timedelta(days=365)).isoformat()
         try:
@@ -248,13 +276,15 @@ class BOIWrapper:
                 "start":     start,
                 "data":      rows,
                 "count":     len(rows),
-                "note":      "Nominal effective exchange rate index (higher = stronger ILS)",
+                "series_names": self._exr_names(text),
+                "note":      "Nominal effective exchange rate, ILS per basket, 01.01.2015=100 "
+                             "(higher = weaker ILS)",
                 "source":    "Bank of Israel",
                 "timestamp": int(datetime.now(timezone.utc).timestamp()),
             }
-        except requests.exceptions.HTTPError as e:
+        except requests.exceptions.RequestException as e:
             sc = e.response.status_code if e.response is not None else None
-            return BOIError("NER", str(e), sc).to_dict()
+            return BOIError("NER", fc.request_error("The Bank of Israel", e), sc).to_dict()
         except Exception as e:
             return BOIError("NER", str(e)).to_dict()
 
@@ -271,25 +301,32 @@ class BOIWrapper:
                 "start":     start,
                 "data":      rows,
                 "count":     len(rows),
-                "series":    list(EXR_SERIES.keys()),
-                "note":      "ILS per foreign currency unit",
+                "series":    list(self._exr_names(text)),
+                "series_names": self._exr_names(text),
+                "note":      "ILS per 1 unit of foreign currency (JPY per 100, LBP per 10) unless the "
+                             "series name says otherwise",
                 "source":    "Bank of Israel",
                 "timestamp": int(datetime.now(timezone.utc).timestamp()),
             }
-        except requests.exceptions.HTTPError as e:
+        except requests.exceptions.RequestException as e:
             sc = e.response.status_code if e.response is not None else None
-            return BOIError("EXR all", str(e), sc).to_dict()
+            return BOIError("EXR all", fc.request_error("The Bank of Israel", e), sc).to_dict()
         except Exception as e:
             return BOIError("EXR all", str(e)).to_dict()
 
     def get_overview(self) -> Dict[str, Any]:
-        """Snapshot: latest rates (PublicApi) + USD & EUR history."""
+        """Snapshot: latest rates (PublicApi) and the US dollar of the last week."""
         today    = self.get_exchange_rates_today()
         usd_hist = self.get_usd_ils(
             start=(date.today() - timedelta(days=7)).isoformat()
         )
+        errors = [f"{name}: {part.get('error')}" for name, part in
+                  (("Latest rates", today), ("US dollar, last week", usd_hist)) if not part.get("success")]
+        if len(errors) == 2:
+            return today
         return {
             "success":   True,
+            "errors":    errors,
             "data": {
                 "latest_rates": today,
                 "usd_week":     usd_hist.get("data", [])[-5:],
@@ -303,7 +340,7 @@ class BOIWrapper:
         return {
             "success":   True,
             "data":      EXR_SERIES,
-            "note":      "All rates expressed as ILS per 1 unit of foreign currency",
+            "note":      "RER_ series are ILS per 'multiplier' units of the foreign currency",
             "source":    "Bank of Israel",
             "timestamp": int(datetime.now(timezone.utc).timestamp()),
         }

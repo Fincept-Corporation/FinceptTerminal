@@ -9,10 +9,12 @@
 
 #include "core/config/AppPaths.h"
 #include "core/logging/Logger.h"
-#include "core/process/ProcessTree.h"
+#include "core/net/ProxyConfig.h"
 #include "core/privacy/LogRedact.h"
+#include "core/process/ProcessTree.h"
 #include "core/telemetry/UsageReporter.h"
 #include "python/PythonEnvRelocation.h"
+#include "python/PythonEnvRepair.h"
 #include "ui/notifications/NotificationService.h" // ToastService
 
 #include <QCoreApplication>
@@ -24,7 +26,6 @@
 #include <QMetaObject>
 #include <QMutexLocker>
 #include <QNetworkAccessManager>
-#include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QProcess>
@@ -102,8 +103,9 @@ constexpr int kPsmCompileTimeoutMs = 30 * 60 * 1000;
 constexpr int kPsmInstallTimeoutMs = 3 * 60 * 60 * 1000;
 constexpr int kPsmEssentialsTimeoutMs = 30 * 60 * 1000;
 constexpr int kPsmBytecodeTimeoutMs = 15 * 60 * 1000;
+constexpr int kPsmCacheTimeoutMs = 5 * 60 * 1000;
+constexpr int kPsmTidyUpDelayMs = 60 * 1000;
 constexpr int kPsmDownloadIdleTimeoutMs = 60 * 1000;
-constexpr int kPsmProxyProbeTimeoutMs = 8 * 1000;
 constexpr int kPsmProgressCoalesceMs = 150;
 constexpr int kPsmTailKeep = 60;
 constexpr int kPsmTailShow = 15;
@@ -249,36 +251,6 @@ QHash<QString, QString> psm_parse_marker(const QString& content) {
     return kv;
 }
 
-bool psm_has_proxy_env(const QProcessEnvironment& env) {
-    for (const char* key : {"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"}) {
-        if (!env.value(QString::fromLatin1(key)).isEmpty())
-            return true;
-    }
-    return false;
-}
-
-/// Explicit HTTPS proxy from the environment, for the Qt download (Qt itself
-/// does not read HTTPS_PROXY unless system proxy configuration is enabled).
-QNetworkProxy psm_proxy_from_env(const QProcessEnvironment& env) {
-    for (const char* key : {"HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"}) {
-        const QString value = env.value(QString::fromLatin1(key));
-        if (value.isEmpty())
-            continue;
-        const QUrl url = QUrl::fromUserInput(value);
-        if (!url.isValid() || url.host().isEmpty())
-            continue;
-        QNetworkProxy proxy(url.scheme().startsWith(QLatin1String("socks")) ? QNetworkProxy::Socks5Proxy
-                                                                             : QNetworkProxy::HttpProxy,
-                            url.host(), static_cast<quint16>(url.port(8080)));
-        if (!url.userName().isEmpty()) {
-            proxy.setUser(url.userName());
-            proxy.setPassword(url.password());
-        }
-        return proxy;
-    }
-    return QNetworkProxy(QNetworkProxy::NoProxy);
-}
-
 QString psm_yn(bool v) {
     return v ? QStringLiteral("Y") : QStringLiteral("N");
 }
@@ -370,8 +342,9 @@ QString psm_hint(const QString& text, bool failed_to_start) {
         return PythonSetupManager::tr("Hint: the download servers could not be found (DNS). Check that this "
                                       "computer is online, then retry.");
     if (has("407") || has("proxy authentication") || (has("proxy") && (has("tunnel") || has("connect"))))
-        return PythonSetupManager::tr("Hint: a proxy refused the connection. Set HTTPS_PROXY and HTTP_PROXY for "
-                                      "Fincept Terminal (with credentials in the URL if required), then retry.");
+        return PythonSetupManager::tr("Hint: a proxy refused the connection. Name the proxy, with user name and "
+                                      "password if it asks for them, under Settings › Data Sources › Internet "
+                                      "connection (you can continue without Python to get there), then retry.");
     if (has("no space left on device") || has("not enough space on the disk") || has("(os error 28)") ||
         has("(os error 112)") || has("disk full"))
         return PythonSetupManager::tr("Hint: the disk is full. Setup needs about 6 GB free on the drive that "
@@ -630,6 +603,9 @@ PythonSetupManager::PythonSetupManager(QObject* parent) : QObject(parent) {
     // thread, which must be the GUI thread even if a worker touched instance() first.
     if (auto* app = QCoreApplication::instance(); app && thread() != app->thread())
         moveToThread(app->thread());
+
+    // What an earlier session could not delete: the terminal was closed, or a program still ran from it.
+    QTimer::singleShot(kPsmTidyUpDelayMs, this, &PythonSetupManager::tidy_up);
 }
 
 PythonSetupManager::~PythonSetupManager() = default;
@@ -900,17 +876,7 @@ QProcessEnvironment PythonSetupManager::uv_environment() const {
     // that moved with the data root, so the first attempt works without network.
     if (!repair_offline_done_.load() && QFileInfo::exists(relocation::repair_flag_path(root)))
         env.insert("UV_OFFLINE", "1");
-
-    QString proxy;
-    {
-        QMutexLocker lock(&mutex_);
-        proxy = system_proxy_;
-    }
-    if (!proxy.isEmpty() && !psm_has_proxy_env(env)) {
-        env.insert("HTTPS_PROXY", proxy);
-        env.insert("HTTP_PROXY", proxy);
-    }
-    return env;
+    return env; // with the proxy in it, if any: net::ProxyConfig
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -972,7 +938,9 @@ SetupStatus PythonSetupManager::check_status() const {
     // was: repaired in the background with the terminal open, never through the
     // first-time setup screen. Every lane re-syncs; finish_run() drops the flag
     // once a run succeeds.
-    const bool repair_pending = QFileInfo::exists(relocation::repair_flag_path(root));
+    // Not while repair() works: it replaces what is damaged and knows that the rest is fine.
+    // The flag is for the next start, should the terminal end before the repair does.
+    const bool repair_pending = !repairing_.load() && QFileInfo::exists(relocation::repair_flag_path(root));
     if (repair_pending) {
         st.needs_setup = false;
         st.needs_package_sync = true;
@@ -980,7 +948,7 @@ SetupStatus PythonSetupManager::check_status() const {
         st.venv_numpy1_ready = false;
         st.venv_numpy2_ready = false;
         st.full_ready = false;
-        LOG_INFO(kPsmTag, "Adopted Python environment awaits repair — repairing in the background, no setup screen");
+        LOG_INFO(kPsmTag, "Python environment awaits repair — repairing in the background, no setup screen");
     }
 
     core_ready_.store(st.core_ready);
@@ -1013,15 +981,19 @@ void PythonSetupManager::request_full_install() {
         QMetaObject::invokeMethod(this, [this]() { request_full_install(); }, Qt::QueuedConnection);
         return;
     }
+    remember_full_request();
+    LOG_INFO(kPsmTag, "Full library set requested — installing in the background");
+    set_background_mode();
+    run_setup(SetupScope::Full);
+}
+
+void PythonSetupManager::remember_full_request() {
     const QString root = install_dir();
     const QString flag = psm_full_flag_path(root);
     if (!QFileInfo::exists(flag) && !(QDir().mkpath(root) && psm_write_atomic(flag, QByteArrayLiteral("requested\n"))))
         LOG_WARN(kPsmTag, "Could not write the full-install flag, the request applies to this session only path=" +
                               privacy::redact_home(flag));
     full_requested_session_.store(true);
-    LOG_INFO(kPsmTag, "Full library set requested — installing in the background");
-    set_background_mode();
-    run_setup(SetupScope::Full);
 }
 
 void PythonSetupManager::note_missing_module(const QString& module, const QString& script) {
@@ -1049,8 +1021,23 @@ QString PythonSetupManager::last_missing_module() const {
 
 QString PythonSetupManager::explain_missing_module(const QString& error_text, const QString& feature) {
     const QString module = psm_missing_module_name(error_text);
-    if (module.isEmpty() || full_installed_.load())
-        return error_text; // not a missing module, or a real error in a complete environment
+    if (module.isEmpty())
+        return error_text;
+    if (full_installed_.load() ||
+        (core_ready_.load() && !running_.load() &&
+         relocation::essentials_for(QString::fromLatin1(kPsmVenvAnalytics)).contains(module))) {
+        // Either this script wants something the full set does not have, or files are missing
+        // from an environment that counts as installed: the check tells.
+        bool first = false;
+        {
+            QMutexLocker lock(&mutex_);
+            first = !reported_modules_.contains(module);
+            reported_modules_.insert(module);
+        }
+        if (first)
+            check_health();
+        return error_text;
+    }
     // A run that will bring it is still going: the full set, or the essentials themselves.
     if (running_.load() && (run_scope_.load() == static_cast<int>(SetupScope::Full) || !core_ready_.load()))
         return tr("Analytics libraries are still installing (%1%). This feature will work when setup finishes.")
@@ -1348,49 +1335,16 @@ bool PythonSetupManager::retry_with_native_tls(const StepResult& r) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Network readiness (system proxy probe)
+// Network readiness (which proxy to use)
 // ─────────────────────────────────────────────────────────────────────────────
 
-void PythonSetupManager::detect_system_proxy() {
+void PythonSetupManager::await_proxy() {
     if (!run_)
         return;
-    if (psm_has_proxy_env(QProcessEnvironment::systemEnvironment())) {
-        network_ready(); // uv reads HTTPS_PROXY / HTTP_PROXY itself
-        return;
-    }
-    const quint64 gen = run_->generation;
-    // systemProxyForQuery can block for seconds (WPAD / PAC evaluation) → worker
-    // thread. The pool is drained in ~QCoreApplication, which runs before this
-    // singleton's static destructor, so `self` outlives the job.
-    PythonSetupManager* self = this;
-    (void)QtConcurrent::run([self, gen]() {
-        QString found;
-        const QList<QNetworkProxy> proxies =
-            QNetworkProxyFactory::systemProxyForQuery(QNetworkProxyQuery(QUrl(QStringLiteral("https://pypi.org/simple/"))));
-        for (const QNetworkProxy& p : proxies) {
-            if (p.type() == QNetworkProxy::HttpProxy && !p.hostName().isEmpty()) {
-                found = QStringLiteral("http://%1:%2").arg(p.hostName()).arg(p.port() > 0 ? p.port() : 8080);
-                break;
-            }
-        }
-        QMetaObject::invokeMethod(
-            self,
-            [self, gen, found]() {
-                if (!found.isEmpty()) {
-                    LOG_INFO(kPsmTag, QStringLiteral("System proxy detected for uv proxy=%1").arg(privacy::url_origin(found)));
-                    QMutexLocker lock(&self->mutex_);
-                    self->system_proxy_ = found;
-                }
-                if (self->run_ && self->run_->generation == gen)
-                    self->network_ready();
-            },
-            Qt::QueuedConnection);
-    });
-    QTimer::singleShot(kPsmProxyProbeTimeoutMs, this, [this, gen]() {
-        if (run_ && run_->generation == gen && !run_->network_ready) {
-            LOG_WARN(kPsmTag, "System proxy probe still running after 8 s — continuing without it");
+    // uv reads its proxy from the environment, where ProxyConfig puts it.
+    net::ProxyConfig::instance().when_known(this, [this, gen = run_->generation]() {
+        if (run_ && run_->generation == gen)
             network_ready();
-        }
     });
 }
 
@@ -1427,6 +1381,11 @@ void PythonSetupManager::run_setup(SetupScope scope) {
         QMetaObject::invokeMethod(this, [this, scope]() { run_setup(scope); }, Qt::QueuedConnection);
         return;
     }
+    if (holds_programs_.load()) {
+        setup_asked_ = true; // a repair has the environments: this follows when it has ended
+        LOG_INFO(kPsmTag, "run_setup queued until the repair has ended");
+        return;
+    }
     if (running_.load()) {
         if (scope == SetupScope::Full && run_ && run_->scope != SetupScope::Full) {
             pending_full_ = true;
@@ -1438,6 +1397,10 @@ void PythonSetupManager::run_setup(SetupScope scope) {
     }
     pending_full_ = false;
     const bool full = scope == SetupScope::Full;
+    if (check_stop_) { // files that are being replaced would look like damage
+        check_asked_ = true;
+        stop_check();
+    }
 
     const SetupStatus st = check_status();
 
@@ -1518,7 +1481,7 @@ void PythonSetupManager::run_setup(SetupScope scope) {
         runtime_failed(blocked);
         return;
     }
-    detect_system_proxy();
+    await_proxy();
     runtime_begin();
 }
 
@@ -1527,6 +1490,11 @@ void PythonSetupManager::cancel(bool wait_for_exit) {
         QMetaObject::invokeMethod(this, [this, wait_for_exit]() { cancel(wait_for_exit); }, Qt::QueuedConnection);
         return;
     }
+    stop_check();
+    if (wait_for_exit && tidy_stop_)
+        tidy_stop_->store(true); // the rest goes at the next start
+    if (holds_programs_.load())
+        end_repair(false, tr("The repair was cancelled."), /*tell=*/false);
     if (run_ && !run_->finished) {
         LOG_INFO(kPsmTag, "Python setup cancelling");
         run_->cancelled = true;
@@ -1566,6 +1534,11 @@ void PythonSetupManager::finish_run(bool success, const QString& error) {
                                      QCoreApplication::instance() && !QCoreApplication::closingDown();
     if (repairing)
         repair_offline_done_.store(true);
+    // repair() started this run: it holds the environments again while it looks at the result,
+    // and tells the user how it ended.
+    const bool in_repair = repairing_.load() && !retry_repair_online;
+    if (in_repair)
+        holds_programs_.store(true);
 
     if (success) {
         if (repairing && QFile::remove(repair_flag))
@@ -1626,15 +1599,16 @@ void PythonSetupManager::finish_run(bool success, const QString& error) {
             set_background_mode();
             run_setup();
         });
+    } else if (in_repair) {
+        repair_run_ended(success, error);
     } else if (background_mode_.load() && repairing && !success && !cancelled && QCoreApplication::instance() &&
                !QCoreApplication::closingDown()) {
-        // An adopted environment that could not be relocated: say so without
-        // blocking anything; the repair runs again at the next start.
+        // An adopted environment that could not be relocated, or a repair that was
+        // cut short: say so without blocking anything; it runs again at the next start.
         fincept::ui::ToastService::instance().post(
             fincept::ui::ToastService::Severity::Warning,
-            tr("Repairing the Python environment after the move to the new data folder did not finish (no network?). "
-               "Python-based features may not work until it does; it retries at the next start — click PYTHON ENV "
-               "in the status bar for details."),
+            tr("Repairing the Python environment did not finish (no network?). Python-based features may not work "
+               "until it does; it retries at the next start — click PYTHON ENV in the status bar for details."),
             QStringLiteral("python-setup"));
     } else if (background_mode_.load() && did_work && !cancelled && !start_full_next && QCoreApplication::instance() &&
                !QCoreApplication::closingDown()) {
@@ -1652,6 +1626,13 @@ void PythonSetupManager::finish_run(bool success, const QString& error) {
     if (start_full_next) {
         LOG_INFO(kPsmTag, "Starting the queued full library install");
         QTimer::singleShot(0, this, [this]() { run_setup(SetupScope::Full); });
+    }
+
+    if (success && !in_repair) {
+        // What was damaged may be fine now.
+        if (check_asked_ || health().state == EnvironmentHealth::State::Damaged)
+            check_health();
+        tidy_up();
     }
 }
 
@@ -1774,7 +1755,6 @@ void PythonSetupManager::runtime_download_uv() {
 
     if (!nam_)
         nam_ = new QNetworkAccessManager(this);
-    nam_->setProxy(psm_proxy_from_env(QProcessEnvironment::systemEnvironment()));
 
     const QUrl url(QStringLiteral("https://github.com/astral-sh/uv/releases/download/%1/%2")
                        .arg(QLatin1String(kUvVersion), QLatin1String(asset.archive)));
@@ -1889,7 +1869,7 @@ void PythonSetupManager::runtime_download_uv_with_curl(const QString& why) {
     const QString curl = QStringLiteral("curl");
 #endif
     StepOptions opts;
-    opts.env = uv_environment(); // carries HTTPS_PROXY when a system proxy was detected
+    opts.env = uv_environment(); // carries the proxy
     opts.timeout_ms = kPsmCurlTimeoutMs;
     opts.local8bit = true;
     const QStringList args = {QStringLiteral("-L"),         QStringLiteral("--fail"),
@@ -1915,7 +1895,7 @@ void PythonSetupManager::runtime_download_uv_with_curl(const QString& why) {
 void PythonSetupManager::runtime_verify_archive(const QString& part_path) {
     const quint64 gen = run_->generation;
     update_stage(SetupStage::Runtime, [](SetupStageInfo& s) { s.detail = tr("Verifying download (SHA-256)…"); });
-    PythonSetupManager* self = this; // outlives the global pool (see detect_system_proxy)
+    PythonSetupManager* self = this; // outlives the global pool, which ~QCoreApplication drains
     (void)QtConcurrent::run([self, gen, part_path]() {
         QString digest;
         QFile f(part_path);
@@ -2115,13 +2095,33 @@ void PythonSetupManager::runtime_done() {
     when_network_ready([this, gen]() {
         if (!alive(gen))
             return;
-        // Analytics first: its core install is what lets the user in.
-        if (run_->lanes[1].active)
-            lane_start(1);
-        if (run_ && run_->generation == gen && run_->lanes[0].active)
-            lane_start(0);
-        maybe_finish_run();
+        if (uncached_packages_.isEmpty()) {
+            start_lanes();
+            return;
+        }
+        // Freshly installed from the download cache and damaged all the same: the copies in
+        // the cache are (an environment's files are links to them). Should this fail, the
+        // check after the run finds the same packages again.
+        StepOptions opts;
+        opts.env = uv_environment();
+        opts.timeout_ms = kPsmCacheTimeoutMs;
+        const QStringList args = QStringList{QStringLiteral("cache"), QStringLiteral("clean")} + uncached_packages_;
+        uncached_packages_.clear();
+        start_step(uv_path(), args, opts, {}, [this, gen](const StepResult&) {
+            if (alive(gen))
+                start_lanes();
+        });
     });
+}
+
+void PythonSetupManager::start_lanes() {
+    const quint64 gen = run_->generation;
+    // Analytics first: its core install is what lets the user in.
+    if (run_->lanes[1].active)
+        lane_start(1);
+    if (run_ && run_->generation == gen && run_->lanes[0].active)
+        lane_start(0);
+    maybe_finish_run();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2198,7 +2198,7 @@ void PythonSetupManager::lane_create_venv(int lane) {
     // files, so it runs on a worker thread.
     if (QFileInfo::exists(path) && !QFileInfo::exists(path + "/pyvenv.cfg")) {
         LOG_WARN(kPsmTag, "Removing a stale non-venv directory path=" + privacy::redact_home(path));
-        PythonSetupManager* self = this; // outlives the global pool (see detect_system_proxy)
+        PythonSetupManager* self = this; // outlives the global pool, which ~QCoreApplication drains
         (void)QtConcurrent::run([self, path, create]() {
             QDir(path).removeRecursively();
             QMetaObject::invokeMethod(self, create, Qt::QueuedConnection);
@@ -2213,7 +2213,8 @@ void PythonSetupManager::lane_seed_preferences(int lane) {
     const quint64 gen = run_->generation;
     const QString lock = lock_path(L.venv);
     if (L.fresh_venv) {
-        QFile::remove(lock); // empty venv: resolve fresh
+        QFile::remove(lock); // empty venv: resolve fresh, unless a repair kept the versions it held
+        QFile::rename(envrepair::kept_lock_path(install_dir(), L.venv), lock);
         lane_compile(lane);
         return;
     }

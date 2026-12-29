@@ -38,6 +38,8 @@ class SymbolSearchBox;
 
 namespace fincept::screens::alt {
 
+class OccupancyView;
+
 class AltRealEstatePanel : public QWidget {
     Q_OBJECT
   public:
@@ -78,6 +80,7 @@ class AltRealEstatePanel : public QWidget {
     fincept::ui::KpiStrip* pf_kpis_ = nullptr;
     QLabel* pf_notes_ = nullptr;
     fincept::ui::BarChart* pf_chart_ = nullptr;
+    OccupancyView* pf_occupancy_ = nullptr;
     fincept::ui::SensitivityTable* pf_sens_ = nullptr;
     AltWbRowsModel* pf_model_ = nullptr;
     QTableView* pf_table_ = nullptr;

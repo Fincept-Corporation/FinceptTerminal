@@ -1,9 +1,11 @@
 // ComposerContextBar.cpp — the strip above Chat Mode's composer (WP2).
 //
-//   [+ CONTEXT] [AAPL ×] [Portfolio: Growth ×] [Attached: notes.txt ×]   [ENGINE ▾] [RUN AS TASK] budget…
+//   [+ CONTEXT] [AAPL ×] [Portfolio: Growth VIEW ×] [Attached: notes.txt ×]   [ENGINE ▾] [RUN AS TASK] budget…
 //
 // Context chips go with every message until removed; the attached text goes
-// with the next message only (it is cleared once a run started with it). The
+// with the next message only (it is cleared once a run started with it). A
+// portfolio or watchlist goes as a table (OwnDataLoader), read again before a
+// message when it is some minutes old; VIEW shows what is sent. The
 // symbol is typed into CcbSymbolEntry — one small private widget, so the shared
 // SymbolSearchBox can replace its insides without touching the bar. Portfolios
 // load on a worker thread (PortfolioRepository), investment profiles through
@@ -17,13 +19,18 @@
 
 #include "screens/chat_mode/ComposerContextBar.h"
 
+#include "screens/ai_chat/AttachmentPreview.h"
 #include "screens/chat_mode/ChatModeService.h"
 #include "screens/chat_mode/RunViewLogic.h"
 #include "screens/chat_mode/RunViewWidgets.h"
 #include "screens/portfolio/PortfolioTypes.h"
 #include "services/agent_tasks/RunPlanPrompts.h"
+#include "services/agent_tasks/RunTemplateLibrary.h"
 #include "services/agent_tasks/TaskRunService.h"
+#include "services/llm/ChatMediaStore.h"
+#include "services/llm/OwnDataLoader.h"
 #include "storage/repositories/PortfolioRepository.h"
+#include "storage/repositories/WatchlistRepository.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/ModelBadge.h"
 #include "ui/widgets/symbol/SymbolSearchBox.h"
@@ -144,7 +151,7 @@ CcbFileRead ccb_read_text_file(const QString& path) {
     const QByteArray raw = f.read(budget);
     const qint64 size = f.size();
     if (raw.left(8192).contains('\0')) {
-        out.error = ComposerContextBar::tr("This is not a text file. Attach plain text (.txt, .md, .csv, .json …).");
+        out.error = ComposerContextBar::tr("This is neither text nor a PDF. Save it as one of them and attach that.");
         return out;
     }
     QString text = QString::fromUtf8(raw);
@@ -294,7 +301,18 @@ using namespace composer_context_bar_detail;
 struct ComposerContextBar::Impl {
     ComposerContextBar* q = nullptr;
 
+    /// The attached portfolio or watchlist as read, and laid out to what is sent.
+    struct OwnSlot {
+        ai_chat::OwnData data;
+        ai_chat::OwnDataTable table;
+        bool loading = false;
+        quint64 ticket = 0; ///< of the latest read; an earlier one's answer is dropped
+    };
+    using OwnKind = ai_chat::OwnData::Kind;
+
     rv::ComposerContextData data;
+    OwnSlot own_portfolio;
+    OwnSlot own_watchlist;
     QString attachment_id;          ///< matches the run that sent it (then it is cleared)
     bool attachment_truncated = false;
     qint64 attachment_total = 0;
@@ -303,6 +321,7 @@ struct ComposerContextBar::Impl {
     QToolButton* add_btn = nullptr;
     QMenu* add_menu = nullptr;
     QMenu* portfolio_menu = nullptr;
+    QMenu* watchlist_menu = nullptr;
     QMenu* profile_menu = nullptr;
     QWidget* chips = nullptr;
     rv::RvFlowLayout* chips_flow = nullptr;
@@ -342,18 +361,31 @@ struct ComposerContextBar::Impl {
     void wire();
     void retranslate();
     void rebuild_chips();
-    void add_chip(const QString& text, const QString& tip, std::function<void()> on_remove);
-    void changed();
+    void add_chip(const QString& text, const QString& tip, std::function<void()> on_remove,
+                  std::function<void()> on_view = {});
+    /// `by_user`: the chips are other ones now, so a SEND that waits for them no longer holds.
+    void changed(bool by_user = true);
+    int revision = 0; ///< counts those changes
+    void read_done();
+    OwnSlot& own_slot(OwnKind kind) { return kind == OwnKind::Portfolio ? own_portfolio : own_watchlist; }
+    void pick_own_data(OwnKind kind, const QString& id, const QString& name);
+    void drop_own_data(OwnKind kind);
+    void read_own_data(OwnKind kind);
+    void lay_out_own_data();
+    QString own_note(OwnKind kind);
+    void view_own_data(OwnKind kind);
     void update_engine();
     void set_choice(CcbChoice c, bool user);
     void fill_add_menu();
     void fill_portfolio_menu();
+    void fill_watchlist_menu();
     void fill_profile_menu();
     void load_portfolios();
     void load_profiles();
     void attach_file();
     void read_file(const QString& path);
-    void attach_text(const QString& name, const QString& text, qint64 total_chars, bool truncated);
+    void read_pdf(const QString& path, const QString& name);
+    void attach_text(const QString& name, const QString& text, qint64 total_chars, bool truncated, bool by_user = true);
     void show_note(const QString& text);
     void load_budget();
     void store_budget();
@@ -372,6 +404,8 @@ void ComposerContextBar::Impl::build() {
     add_menu->setToolTipsVisible(true);
     portfolio_menu = new QMenu(add_menu);
     portfolio_menu->setToolTipsVisible(true);
+    watchlist_menu = new QMenu(add_menu);
+    watchlist_menu->setToolTipsVisible(true);
     profile_menu = new QMenu(add_menu);
     profile_menu->setToolTipsVisible(true);
     add_btn->setMenu(add_menu);
@@ -524,6 +558,7 @@ void ComposerContextBar::Impl::wire() {
             load_portfolios();
         fill_portfolio_menu();
     });
+    QObject::connect(watchlist_menu, &QMenu::aboutToShow, q, [this]() { fill_watchlist_menu(); });
     QObject::connect(profile_menu, &QMenu::aboutToShow, q, [this]() {
         if (!profiles_loaded && !profiles_loading)
             load_profiles();
@@ -623,11 +658,12 @@ void ComposerContextBar::Impl::wire() {
 
 void ComposerContextBar::Impl::retranslate() {
     add_btn->setText(ComposerContextBar::tr("+ CONTEXT"));
-    add_btn->setToolTip(ComposerContextBar::tr("Add a symbol, portfolio, investment profile or a text file to your "
-                                               "messages. Chips go with every message until removed; an attached "
-                                               "text goes with the next message only."));
+    add_btn->setToolTip(ComposerContextBar::tr("Add a symbol, portfolio, watchlist, investment profile, a text file "
+                                               "or a PDF to your messages. Chips go with every message until removed; "
+                                               "an attached text goes with the next message only."));
     add_btn->setAccessibleName(ComposerContextBar::tr("Add context to the message"));
     portfolio_menu->setTitle(ComposerContextBar::tr("Portfolio"));
+    watchlist_menu->setTitle(ComposerContextBar::tr("Watchlist"));
     profile_menu->setTitle(ComposerContextBar::tr("Investment profile"));
     engine_btn->setAccessibleName(ComposerContextBar::tr("Engine for the next message"));
     task_btn->setText(ComposerContextBar::tr("RUN AS TASK"));
@@ -661,18 +697,98 @@ void ComposerContextBar::Impl::show_note(const QString& text) {
     note->setText(text);
     note->setVisible(!text.isEmpty());
     QPointer<QLabel> n(note);
-    QTimer::singleShot(6000, note, [n, text]() {
+    QTimer::singleShot(text.size() > 80 ? 12000 : 6000, note, [n, text]() { // long ones take time to read
         if (n && n->text() == text)
             n->setVisible(false);
     });
 }
 
-void ComposerContextBar::Impl::changed() {
+void ComposerContextBar::Impl::changed(bool by_user) {
+    if (by_user)
+        ++revision;
+    lay_out_own_data();
     rebuild_chips();
     emit q->context_changed();
 }
 
-void ComposerContextBar::Impl::add_chip(const QString& text, const QString& tip, std::function<void()> on_remove) {
+// ── The user's portfolio and watchlist ───────────────────────────────────────
+
+void ComposerContextBar::Impl::pick_own_data(OwnKind kind, const QString& id, const QString& name) {
+    const bool is_portfolio = kind == OwnKind::Portfolio;
+    (is_portfolio ? data.portfolio_id : data.watchlist_id) = id;
+    (is_portfolio ? data.portfolio_name : data.watchlist_name) = name;
+    own_slot(kind).data = {};
+    ++revision;
+    read_own_data(kind);
+}
+
+void ComposerContextBar::Impl::read_done() {
+    if (!q->is_reading())
+        emit q->own_data_ready();
+}
+
+void ComposerContextBar::Impl::drop_own_data(OwnKind kind) {
+    const bool is_portfolio = kind == OwnKind::Portfolio;
+    (is_portfolio ? data.portfolio_id : data.watchlist_id).clear();
+    (is_portfolio ? data.portfolio_name : data.watchlist_name).clear();
+    OwnSlot& slot = own_slot(kind);
+    const quint64 ticket = slot.ticket + 1;
+    slot = {};
+    slot.ticket = ticket;
+}
+
+void ComposerContextBar::Impl::read_own_data(OwnKind kind) {
+    const bool is_portfolio = kind == OwnKind::Portfolio;
+    OwnSlot& slot = own_slot(kind);
+    const QString id = is_portfolio ? data.portfolio_id : data.watchlist_id;
+    if (id.isEmpty())
+        return; // only a name was given
+    slot.loading = true;
+    const quint64 ticket = ++slot.ticket;
+    ai_chat::load_own_data(kind, id, is_portfolio ? data.portfolio_name : data.watchlist_name, q,
+                           [this, kind, ticket](const ai_chat::OwnData& read) {
+                               OwnSlot& s = own_slot(kind);
+                               if (s.ticket != ticket)
+                                   return; // removed, or another one picked, in the meantime
+                               s.loading = false;
+                               s.data = read;
+                               changed(/*by_user=*/false);
+                               read_done();
+                           });
+    changed(/*by_user=*/false);
+}
+
+void ComposerContextBar::Impl::lay_out_own_data() {
+    const int tables = (own_portfolio.data.ok() ? 1 : 0) + (own_watchlist.data.ok() ? 1 : 0);
+    const int each = tables == 0 ? 0
+                                 : rv::own_table_budget(static_cast<int>(data.attachment_text.size()), tables,
+                                                        agt::attached_text_room(q->engine()));
+    for (OwnSlot* s : {&own_portfolio, &own_watchlist})
+        s->table = s->data.ok() ? s->data.table(each) : ai_chat::OwnDataTable{};
+    data.portfolio_table = own_portfolio.table.text;
+    data.watchlist_table = own_watchlist.table.text;
+}
+
+QString ComposerContextBar::Impl::own_note(OwnKind kind) {
+    const OwnSlot& slot = own_slot(kind);
+    if (slot.loading)
+        return ComposerContextBar::tr("reading the latest prices…");
+    if (!slot.data.read_at.isValid())
+        return ComposerContextBar::tr("only its name is sent");
+    return screens::aichat::own_data_line(slot.data, slot.table);
+}
+
+void ComposerContextBar::Impl::view_own_data(OwnKind kind) {
+    const OwnSlot& slot = own_slot(kind);
+    if (!slot.table.text.isEmpty())
+        screens::aichat::show_attachment_text(
+            q->window(), slot.data.name,
+            ComposerContextBar::tr("This is exactly what the agent gets with your message."), slot.table.text,
+            /*tables=*/true);
+}
+
+void ComposerContextBar::Impl::add_chip(const QString& text, const QString& tip, std::function<void()> on_remove,
+                                        std::function<void()> on_view) {
     auto* chip = new QFrame(chips);
     chip->setObjectName(QStringLiteral("ccbChip"));
     auto* hl = new QHBoxLayout(chip);
@@ -680,12 +796,23 @@ void ComposerContextBar::Impl::add_chip(const QString& text, const QString& tip,
     hl->setSpacing(2);
     auto* label = new QLabel(text, chip);
     label->setTextFormat(Qt::PlainText);
+    QToolButton* view = nullptr;
+    if (on_view) {
+        view = new QToolButton(chip);
+        view->setText(ComposerContextBar::tr("VIEW"));
+        view->setCursor(Qt::PointingHandCursor);
+        view->setToolTip(ComposerContextBar::tr("Show the table exactly as it is sent"));
+        view->setAccessibleName(ComposerContextBar::tr("Show what is sent: %1").arg(text));
+        QObject::connect(view, &QToolButton::clicked, q, [fn = std::move(on_view)]() { fn(); });
+    }
     auto* remove = new QToolButton(chip);
     remove->setText(QStringLiteral("×"));
     remove->setCursor(Qt::PointingHandCursor);
     remove->setToolTip(ComposerContextBar::tr("Remove"));
     remove->setAccessibleName(ComposerContextBar::tr("Remove %1").arg(text));
     hl->addWidget(label);
+    if (view)
+        hl->addWidget(view);
     hl->addWidget(remove);
     chip->setToolTip(tip);
     chip->setAccessibleName(text);
@@ -708,13 +835,25 @@ void ComposerContextBar::Impl::rebuild_chips() {
     for (const QString& s : std::as_const(data.symbols))
         add_chip(s, ComposerContextBar::tr("Symbol %1 goes with every message").arg(s),
                  [this, s]() { data.symbols.removeAll(s); });
-    if (!data.portfolio_id.isEmpty() || !data.portfolio_name.isEmpty())
-        add_chip(ComposerContextBar::tr("Portfolio: %1").arg(data.portfolio_name.isEmpty() ? data.portfolio_id
-                                                                                           : data.portfolio_name),
-                 ComposerContextBar::tr("The portfolio's name goes with every message"), [this]() {
-                     data.portfolio_id.clear();
-                     data.portfolio_name.clear();
-                 });
+    // The tables go along; what was read is in the chip, so that nobody has to guess.
+    const auto own_chip = [this](OwnKind kind, const QString& name) {
+        std::function<void()> view;
+        if (!own_slot(kind).table.text.isEmpty())
+            view = [this, kind]() { view_own_data(kind); };
+        const QString text = kind == OwnKind::Portfolio ? ComposerContextBar::tr("Portfolio: %1")
+                                                        : ComposerContextBar::tr("Watchlist: %1");
+        const QString note = own_note(kind);
+        add_chip(
+            text.arg(name.size() > 32 ? name.left(31) + QChar(0x2026) : name) + QStringLiteral(" · ") + note,
+            text.arg(name) + QLatin1Char('\n') + note + QLatin1Char('\n') +
+                ComposerContextBar::tr("Goes with every message until you remove it. Prices older than five "
+                                       "minutes are read again when you send."),
+            [this, kind]() { drop_own_data(kind); }, view);
+    };
+    if (const QString name = q->portfolio_name(); !name.isEmpty())
+        own_chip(OwnKind::Portfolio, name);
+    if (const QString name = q->watchlist_name(); !name.isEmpty())
+        own_chip(OwnKind::Watchlist, name);
     if (!data.profile_name.isEmpty())
         add_chip(ComposerContextBar::tr("Profile: %1").arg(data.profile_name),
                  ComposerContextBar::tr("The investment profile's name goes with every message. The profile the agent "
@@ -858,6 +997,8 @@ void ComposerContextBar::Impl::set_choice(CcbChoice c, bool user) {
     const bool old_task = q->run_as_task();
     choice = c;
     update_engine();
+    if (own_portfolio.data.ok() || own_watchlist.data.ok())
+        changed(); // the tables are sized to the engine's model
     if (q->engine() != old_engine)
         emit q->engine_changed(q->engine());
     if (q->run_as_task() != old_task)
@@ -872,12 +1013,13 @@ void ComposerContextBar::Impl::fill_add_menu() {
     sym->setToolTip(ComposerContextBar::tr("Type a ticker the agent should focus on"));
     QObject::connect(sym, &QAction::triggered, q, [this]() { symbol_entry->begin(); });
     add_menu->addMenu(portfolio_menu);
+    add_menu->addMenu(watchlist_menu);
     add_menu->addMenu(profile_menu);
     add_menu->addSeparator();
     QAction* file = add_menu->addAction(file_reading ? ComposerContextBar::tr("Reading the file…")
-                                                     : ComposerContextBar::tr("Attach a text file…"));
+                                                     : ComposerContextBar::tr("Attach a text file or PDF…"));
     file->setEnabled(!file_reading);
-    file->setToolTip(ComposerContextBar::tr("Plain text up to %1 characters, inlined into your next message")
+    file->setToolTip(ComposerContextBar::tr("The first %1 characters of its text go into your next message")
                          .arg(QLocale().toString(kMaxAttachmentChars)));
     QObject::connect(file, &QAction::triggered, q, [this]() { attach_file(); });
     const QMimeData* mime = QApplication::clipboard() ? QApplication::clipboard()->mimeData() : nullptr;
@@ -898,8 +1040,8 @@ void ComposerContextBar::Impl::fill_add_menu() {
         attach_text(ComposerContextBar::tr("clipboard"), text.left(cap), text.size(), cap < text.size());
     });
     add_menu->addSeparator();
-    const bool any = !data.symbols.isEmpty() || !data.portfolio_id.isEmpty() || !data.profile_name.isEmpty() ||
-                     !data.attachment_text.isEmpty();
+    const bool any = !data.symbols.isEmpty() || !q->portfolio_name().isEmpty() || !q->watchlist_name().isEmpty() ||
+                     !data.profile_name.isEmpty() || !data.attachment_text.isEmpty();
     QAction* clear = add_menu->addAction(ComposerContextBar::tr("Remove all context"));
     clear->setEnabled(any);
     clear->setToolTip(any ? QString() : ComposerContextBar::tr("No context added"));
@@ -932,11 +1074,28 @@ void ComposerContextBar::Impl::fill_portfolio_menu() {
         a->setChecked(p.first == data.portfolio_id);
         const QString id = p.first;
         const QString name = p.second;
-        QObject::connect(a, &QAction::triggered, q, [this, id, name]() {
-            data.portfolio_id = id;
-            data.portfolio_name = name;
-            changed();
-        });
+        QObject::connect(a, &QAction::triggered, q,
+                         [this, id, name]() { pick_own_data(OwnKind::Portfolio, id, name); });
+    }
+}
+
+void ComposerContextBar::Impl::fill_watchlist_menu() {
+    watchlist_menu->clear();
+    const auto lists = WatchlistRepository::instance().list_all();
+    if (lists.is_err() || lists.value().isEmpty()) {
+        QAction* a = watchlist_menu->addAction(lists.is_err() ? ComposerContextBar::tr("Watchlists could not be loaded")
+                                                              : ComposerContextBar::tr("No watchlists yet"));
+        a->setEnabled(false);
+        a->setToolTip(lists.is_err() ? QString::fromStdString(lists.error())
+                                     : ComposerContextBar::tr("Create one in the Watchlist screen"));
+        return;
+    }
+    for (const Watchlist& w : lists.value()) {
+        QAction* a = watchlist_menu->addAction(QString(w.name).replace(QLatin1Char('&'), QStringLiteral("&&")));
+        a->setCheckable(true);
+        a->setChecked(w.id == data.watchlist_id);
+        QObject::connect(a, &QAction::triggered, q,
+                         [this, id = w.id, name = w.name]() { pick_own_data(OwnKind::Watchlist, id, name); });
     }
 }
 
@@ -1024,11 +1183,12 @@ void ComposerContextBar::Impl::load_profiles() {
 
 void ComposerContextBar::Impl::attach_file() {
     // Non-modal: open() returns at once; the choice arrives through fileSelected.
-    auto* dlg = new QFileDialog(q, ComposerContextBar::tr("Attach a text file"));
+    auto* dlg = new QFileDialog(q, ComposerContextBar::tr("Attach a text file or PDF"));
     dlg->setAttribute(Qt::WA_DeleteOnClose);
     dlg->setFileMode(QFileDialog::ExistingFile);
-    dlg->setNameFilters({ComposerContextBar::tr("Text files (*.txt *.md *.csv *.tsv *.json *.log *.xml *.yaml *.yml)"),
-                         ComposerContextBar::tr("All files (*)")});
+    dlg->setNameFilters(
+        {ComposerContextBar::tr("Text files and PDFs (*.txt *.md *.csv *.tsv *.json *.log *.xml *.yaml *.yml *.pdf)"),
+         ComposerContextBar::tr("All files (*)")});
     QPointer<ComposerContextBar> self(q);
     QObject::connect(dlg, &QFileDialog::fileSelected, q, [this, self](const QString& path) {
         if (!self || path.isEmpty())
@@ -1043,8 +1203,19 @@ void ComposerContextBar::Impl::read_file(const QString& path) {
         show_note(ComposerContextBar::tr("Still reading the previous file…"));
         return;
     }
-    file_reading = true;
     const QString name = QFileInfo(path).fileName();
+    if (path.endsWith(QLatin1String(".pdf"), Qt::CaseInsensitive)) {
+        read_pdf(path, name);
+        return;
+    }
+    if (ai_chat::ChatMediaStore::takes(path)) {
+        show_note(
+            ComposerContextBar::tr("The agents of this chat read text only, so “%1” was not attached. AI Chat can "
+                                   "send pictures to a model that looks at them.")
+                .arg(name));
+        return;
+    }
+    file_reading = true;
     QPointer<ComposerContextBar> self(q);
     QThreadPool::globalInstance()->start([self, path, name]() {
         const CcbFileRead r = ccb_read_text_file(path);
@@ -1069,14 +1240,38 @@ void ComposerContextBar::Impl::read_file(const QString& path) {
     });
 }
 
-void ComposerContextBar::Impl::attach_text(const QString& name, const QString& text, qint64 total_chars,
-                                           bool truncated) {
+void ComposerContextBar::Impl::read_pdf(const QString& path, const QString& name) {
+    file_reading = true;
+    ++revision;
+    show_note(ComposerContextBar::tr("Reading the text of “%1”…").arg(name));
+    ai_chat::ChatMediaStore::read_pdf_file(path, q, [this, name](const ai_chat::PdfText& read) {
+        file_reading = false;
+        if (!read.error.isEmpty() || read.text.isEmpty()) {
+            ++revision; // a SEND that waited was for a message with it
+            show_note(ComposerContextBar::tr("“%1” was not attached. %2")
+                          .arg(name, !read.error.isEmpty()
+                                         ? read.error
+                                         : ComposerContextBar::tr("It only holds pictures of its pages, and the agents "
+                                                                  "of this chat read text only.")));
+            read_done();
+            return;
+        }
+        int cap = std::min<int>(static_cast<int>(read.text.size()), kMaxAttachmentChars);
+        if (cap < read.text.size() && read.text.at(cap - 1).isHighSurrogate())
+            --cap;
+        attach_text(name, read.text.left(cap), read.text.size(), cap < read.text.size(), /*by_user=*/false);
+        read_done();
+    });
+}
+
+void ComposerContextBar::Impl::attach_text(const QString& name, const QString& text, qint64 total_chars, bool truncated,
+                                           bool by_user) {
     data.attachment_name = name;
     data.attachment_text = text;
     attachment_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     attachment_truncated = truncated;
     attachment_total = total_chars;
-    changed();
+    changed(by_user);
     if (truncated)
         show_note(ComposerContextBar::tr("Only the first %1 characters are attached.")
                       .arg(QLocale().toString(static_cast<qlonglong>(text.size()))));
@@ -1103,6 +1298,10 @@ QJsonObject ComposerContextBar::context() const {
         o.insert(QStringLiteral("portfolio_id"), c.portfolio_id);
     if (!c.portfolio_name.isEmpty())
         o.insert(QStringLiteral("portfolio_name"), c.portfolio_name);
+    if (!c.watchlist_id.isEmpty())
+        o.insert(QStringLiteral("watchlist_id"), c.watchlist_id);
+    if (!c.watchlist_name.isEmpty())
+        o.insert(QStringLiteral("watchlist_name"), c.watchlist_name);
     if (c.profile_id > 0)
         o.insert(QStringLiteral("profile_id"), c.profile_id);
     if (!c.profile_name.isEmpty())
@@ -1139,6 +1338,8 @@ void ComposerContextBar::set_context(const QJsonObject& context) {
     }
     c.portfolio_id = context.value(QStringLiteral("portfolio_id")).toVariant().toString();
     c.portfolio_name = context.value(QStringLiteral("portfolio_name")).toString();
+    c.watchlist_id = context.value(QStringLiteral("watchlist_id")).toVariant().toString();
+    c.watchlist_name = context.value(QStringLiteral("watchlist_name")).toString();
     c.profile_id = context.value(QStringLiteral("profile_id")).toInt();
     c.profile_name = context.value(QStringLiteral("profile_name")).toString();
     // An attachment comes with its text ({"name", "text"}); one without text
@@ -1158,11 +1359,17 @@ void ComposerContextBar::set_context(const QJsonObject& context) {
         d_->attachment_truncated = cap < text.size();
         d_->attachment_total = text.size();
     }
+    for (const auto kind : {Impl::OwnKind::Portfolio, Impl::OwnKind::Watchlist})
+        d_->drop_own_data(kind);
     d_->data = c;
     d_->changed();
+    for (const auto kind : {Impl::OwnKind::Portfolio, Impl::OwnKind::Watchlist})
+        d_->read_own_data(kind);
 }
 
 void ComposerContextBar::clear_context() {
+    for (const auto kind : {Impl::OwnKind::Portfolio, Impl::OwnKind::Watchlist})
+        d_->drop_own_data(kind);
     d_->data = {};
     d_->attachment_id.clear();
     d_->attachment_truncated = false;
@@ -1273,9 +1480,58 @@ QString ComposerContextBar::portfolio_name() const {
 void ComposerContextBar::clear_portfolio() {
     if (d_->data.portfolio_id.isEmpty() && d_->data.portfolio_name.isEmpty())
         return;
-    d_->data.portfolio_id.clear();
-    d_->data.portfolio_name.clear();
+    d_->drop_own_data(Impl::OwnKind::Portfolio);
     d_->changed();
+}
+
+QString ComposerContextBar::watchlist_name() const {
+    return d_->data.watchlist_name.isEmpty() ? d_->data.watchlist_id : d_->data.watchlist_name;
+}
+
+void ComposerContextBar::clear_watchlist() {
+    if (watchlist_name().isEmpty())
+        return;
+    d_->drop_own_data(Impl::OwnKind::Watchlist);
+    d_->changed();
+}
+
+QString ComposerContextBar::portfolio_note() const {
+    return d_->own_note(Impl::OwnKind::Portfolio);
+}
+
+QString ComposerContextBar::watchlist_note() const {
+    return d_->own_note(Impl::OwnKind::Watchlist);
+}
+
+bool ComposerContextBar::has_portfolio_table() const {
+    return !d_->data.portfolio_table.isEmpty();
+}
+
+bool ComposerContextBar::has_watchlist_table() const {
+    return !d_->data.watchlist_table.isEmpty();
+}
+
+void ComposerContextBar::view_portfolio() {
+    d_->view_own_data(Impl::OwnKind::Portfolio);
+}
+
+void ComposerContextBar::view_watchlist() {
+    d_->view_own_data(Impl::OwnKind::Watchlist);
+}
+
+bool ComposerContextBar::refresh_own_data() {
+    for (const auto kind : {Impl::OwnKind::Portfolio, Impl::OwnKind::Watchlist})
+        if (const auto& slot = d_->own_slot(kind); !slot.loading && slot.data.read_at.isValid() && slot.data.is_old())
+            d_->read_own_data(kind);
+    return is_reading();
+}
+
+bool ComposerContextBar::is_reading() const {
+    return d_->own_portfolio.loading || d_->own_watchlist.loading || d_->file_reading;
+}
+
+int ComposerContextBar::revision() const {
+    return d_->revision;
 }
 
 QString ComposerContextBar::profile_name() const {

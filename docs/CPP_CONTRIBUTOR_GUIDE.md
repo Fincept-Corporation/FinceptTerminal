@@ -1,6 +1,6 @@
-# C++ Contributor Guide
+# C++ contributor guide: Qt6 and C++20 for a financial terminal
 
-This guide covers C++ development for Fincept Terminal — 40+ screens, core infrastructure, trading engine, and Qt6 UI.
+This guide covers C++ development for Fincept Terminal — 50+ screens, core infrastructure, trading engine, and Qt6 UI.
 
 > **Prerequisites**: Read the [Contributing Guide](./CONTRIBUTING.md) first for setup and workflow.
 
@@ -84,11 +84,11 @@ fincept-qt/src/
 │
 ├── auth/                           # AuthManager, AuthApi, SessionGuard
 ├── python/PythonRunner.cpp/h       # Execute Python scripts
-├── trading/                        # Trading engine + 20+ broker adapters
+├── trading/                        # Trading engine + 23 broker adapters
 ├── services/                       # MarketDataService, NewsService
 │
 └── screens/                        # Terminal screens
-    ├── dashboard/                  # Main dashboard + 13 widgets
+    ├── dashboard/                  # Main dashboard + 56 widgets
     ├── markets/
     ├── news/
     ├── watchlist/

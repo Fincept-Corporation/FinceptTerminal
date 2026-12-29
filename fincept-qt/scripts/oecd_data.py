@@ -97,6 +97,9 @@ COUNTRY_TO_CODE_GDP = {
 
 CODE_TO_COUNTRY_GDP = {v: k for k, v in COUNTRY_TO_CODE_GDP.items()}
 
+# The country when none is named: the user's own where the OECD has it (the terminal passes it on).
+DEFAULT_COUNTRY = CODE_TO_COUNTRY_GDP.get(os.environ.get("FINCEPT_HOME_ISO3", ""), "united_states")
+
 COUNTRY_TO_CODE_CPI = {
     "G20": "G20",
     "G7": "G7",
@@ -174,8 +177,8 @@ EXPENDITURE_DICT = {
     "housing": "CP041T043",
     "housing_excluding_rentals": "CP041T043X042",
     "all_non_food_non_energy": "_TXCP01_NRG",
-    "services_less_housing": "SERVXCP041_0432",
-    "services_less_house_excl_rentals": "SERVXCP041_043",
+    "services_less_housing": "SERVXCP041_042_0432",
+    "services_less_house_excl_rentals": "SERVXCP041_0432",
     "services": "SERV",
     "overall_excl_energy_food_alcohol_tobacco": "_TXNRG_01_02",
     "residuals": "CPRES",
@@ -892,11 +895,10 @@ class OECDWrapper:
         }
 
         # Define endpoints to try
+        rest = [country] + [d for d in (start_date, end_date) if d]
         endpoints = [
-            ('gdp_real', lambda: self.get_gdp_real(countries=country, start_date=start_date, end_date=end_date)),
-            ('cpi', lambda: self.get_consumer_price_index(countries=country, start_date=start_date, end_date=end_date)),
-            ('gdp_forecast', lambda: self.get_gdp_forecast(countries=country, start_date=start_date, end_date=end_date)),
-            ('unemployment', lambda: self.get_unemployment(countries=country, start_date=start_date, end_date=end_date))
+            (name, lambda name=name: run_panel_command(name, rest))
+            for name in ('gdp_real', 'cpi', 'gdp_forecast', 'unemployment')
         ]
 
         overall_success = False
@@ -1090,7 +1092,8 @@ class OECDWrapper:
 # six commands the desktop Economics panel issues:
 #     <command> <country> <freq A|Q|M>        e.g.  cpi US M
 # The legacy argument orders (country names, "quarter"/"monthly", trailing YYYY-MM-DD dates) are
-# still understood. Output keeps the established shape: {success, endpoint, data:[{date,value,...}]}.
+# still understood, and so are the category, unit and "harmonized" options of `cpi`.
+# Output keeps the established shape: {success, endpoint, data:[{date,value,...}]}.
 # Note the OECD allows only ~60 data queries per hour per IP; a 429 is reported as such.
 
 _PANEL_COMMANDS = ("gdp_real", "cpi", "gdp_forecast", "unemployment", "interest_rates", "trade_balance")
@@ -1098,6 +1101,7 @@ _PANEL_COMMANDS = ("gdp_real", "cpi", "gdp_forecast", "unemployment", "interest_
 _PANEL_FLOWS = {
     "qna": "OECD.SDD.NAD,DSD_NAMAIN1@DF_QNA,1.1",
     "prices": "OECD.SDD.TPS,DSD_PRICES@DF_PRICES_ALL,1.0",
+    "prices_2018": "OECD.SDD.TPS,DSD_PRICES_COICOP2018@DF_PRICES_C2018_ALL,1.0",
     "lfs": "OECD.SDD.TPS,DSD_LFS@DF_IALFS_UNE_M,1.0",
     "kei": "OECD.SDD.STES,DSD_KEI@DF_KEI,4.0",
     "outlook": "OECD.ECO.MAD,DSD_EO@DF_EO,",
@@ -1107,6 +1111,8 @@ _PANEL_DEFAULT_FREQ = {
     "gdp_real": "Q", "cpi": "M", "gdp_forecast": "A",
     "unemployment": "Q", "interest_rates": "M", "trade_balance": "Q",
 }
+
+_PANEL_PERIODS = {"A": "year", "Q": "quarter", "M": "month"}
 
 _PANEL_FREQ_WORDS = {
     "A": "A", "ANNUAL": "A", "YEAR": "A", "YEARLY": "A",
@@ -1131,14 +1137,34 @@ _PANEL_AGGREGATES = {"G-7": "G7", "G7": "G7", "OECD": "OECD", "EU": "EU27_2020",
 _PANEL_PPP_AGGREGATES = {"G7", "OECD", "G20"}
 
 
+# `cpi` units: our word -> (UNIT_MEASURE, TRANSFORMATION, wording)
+_PANEL_CPI_UNITS = {
+    "yoy": ("PA", "GY", "% change on a year earlier"),
+    "mom": ("PC", "G1", "% change on the previous {period}"),
+    "index": ("IX", "_Z", "index"),
+}
+
+_PANEL_ADJUSTMENTS = {
+    "Y": "Seasonally and calendar adjusted", "S": "Seasonally adjusted", "W": "Calendar adjusted",
+    "N": "Not seasonally adjusted",
+}
+
+
 class _PanelError(Exception):
     """A failure that should reach the user as a plain message."""
+
+
+class _PanelNoData(_PanelError):
+    """The dataset has nothing for this query."""
+
+    def __init__(self):
+        super().__init__("OECD has no data for this country / frequency")
 
 
 def _panel_area(countries: str) -> str:
     """Panel/legacy country token(s) -> SDMX REF_AREA expression ("USA", "USA+DEU", "G7", ...)."""
     out = []
-    for token in (countries or "united_states").split(","):
+    for token in (countries or DEFAULT_COUNTRY).split(","):
         token = token.strip()
         if not token:
             continue
@@ -1204,14 +1230,15 @@ def _panel_fetch(flow: str, key: str, freq: str, start: Optional[str], end: Opti
     if response.status_code == 429:
         raise _PanelError("OECD rate limit reached (about 60 data queries per hour) - try again later")
     if response.status_code == 404:
-        raise _PanelError("OECD has no data for this country / frequency")
+        raise _PanelNoData()
     if response.status_code == 400:
         raise _PanelError(f"OECD rejected the query: {response.text.strip()[:200]}")
     if response.status_code != 200:
         raise _PanelError(f"OECD API error: HTTP {response.status_code}")
     df = pd.read_csv(StringIO(response.text))
     if df.empty or "OBS_VALUE" not in df.columns:
-        raise _PanelError("OECD has no data for this country / frequency")
+        raise _PanelNoData()
+    df["TIME_PERIOD"] = df["TIME_PERIOD"].astype(str)
     return df
 
 
@@ -1226,7 +1253,15 @@ def _panel_prefer_adjusted(df: pd.DataFrame) -> pd.DataFrame:
     return pd.concat(keep) if keep else df
 
 
+def _panel_adjustment(df: pd.DataFrame) -> Optional[str]:
+    """The seasonal adjustment all rows share, in words."""
+    kinds = set(df["ADJUSTMENT"].dropna()) if "ADJUSTMENT" in df.columns else set()
+    return _PANEL_ADJUSTMENTS.get(kinds.pop()) if len(kinds) == 1 else None
+
+
 def _panel_country_name(code: str) -> str:
+    if code == "EA":
+        return "Euro Area"
     name = CODE_TO_COUNTRY_GDP.get(code, code).replace("_", " ").title()
     return name.replace("Oecd", "OECD")
 
@@ -1237,7 +1272,8 @@ def _panel_scaled(df: pd.DataFrame, divisor: float) -> pd.Series:
     return pd.to_numeric(df["OBS_VALUE"], errors="coerce") * (10.0 ** mult) / divisor
 
 
-_PANEL_EXTRA_COLS = ("long_term_yield", "exports", "imports")
+_PANEL_EXTRA_COLS = ("overnight_rate", "long_term_yield", "exports", "imports")
+_PANEL_TEXT_COLS = ("currency", "status")
 
 
 def _panel_rows(df: pd.DataFrame) -> List[Dict[str, Any]]:
@@ -1248,15 +1284,76 @@ def _panel_rows(df: pd.DataFrame) -> List[Dict[str, Any]]:
     for numeric in ("value",) + _PANEL_EXTRA_COLS:
         if numeric in df.columns:
             df[numeric] = pd.to_numeric(df[numeric], errors="coerce").round(4)
-    cols = ["date", "value", "country"] + [c for c in df.columns if c not in ("date", "value", "country")
-                                          and c in _PANEL_EXTRA_COLS]
+    cols = ["date", "value", "country"] + [c for c in _PANEL_EXTRA_COLS + _PANEL_TEXT_COLS if c in df.columns]
     df = df[[c for c in cols if c in df.columns]]
-    return df.replace({np.nan: None}).to_dict(orient="records")
+    return df.astype(object).where(df.notna(), None).to_dict(orient="records")
 
 
+def _panel_cpi(area: str, freq: str, start: Optional[str], end: Optional[str],
+               expenditure: str = "total", units: str = "yoy", harmonized: bool = False):
+    """
+    Consumer prices, each country from the dataset that is still updated.
 
-def _panel_dispatch(command: str, area: str, freq: str, start: Optional[str], end: Optional[str]):
-    """Returns (dataframe with `REF_AREA`, `TIME_PERIOD`, `value` [+ extras], unit text)."""
+    The OECD moves countries from its COICOP 1999 dataset to a COICOP 2018 one: the old series simply stops
+    (Japan's in June 2021, most of Europe's in December 2025) and the new one has the history as well, except
+    for a few countries that start in January 2026.
+    """
+    unit_code, change, wording = _PANEL_CPI_UNITS[units]
+    category = EXPENDITURE_DICT[expenditure]
+    tail = f"{freq}.{'HICP' if harmonized else 'N'}.CPI.{unit_code}.{category}.N.{change}"
+    queries = [("prices", area)]
+    if category != "CP12":  # "Insurance and financial services" in COICOP 2018, no longer "Miscellaneous"
+        queries.append(("prices_2018", "+".join("EA" if a in ("EA19", "EA20") else a for a in area.split("+"))))
+    frames = []
+    for flow, areas in queries:
+        try:
+            frame = _panel_fetch(_PANEL_FLOWS[flow], f"{areas}.{tail}", freq, start, end)
+        except _PanelNoData:
+            continue
+        frame["REF_AREA"] = frame["REF_AREA"].replace({"EA19": "EA", "EA20": "EA"})
+        frames.append(frame)
+    if not frames:
+        raise _PanelNoData()
+
+    kept, joined = [], []
+    for code in sorted({a for frame in frames for a in frame["REF_AREA"]}):
+        parts = [frame[frame["REF_AREA"] == code] for frame in frames if (frame["REF_AREA"] == code).any()]
+        current = max(parts, key=lambda part: part["TIME_PERIOD"].max())
+        first = current["TIME_PERIOD"].min()
+        kept.append(current)
+        for part in parts:
+            older = part[part["TIME_PERIOD"] < first]
+            # "All items" is one index in both classifications; the categories are not.
+            if category == "_T" and not older.empty:
+                kept.append(older)
+                joined.append(f"{_panel_country_name(code)} before {first}")
+    df = pd.concat(kept, ignore_index=True)
+    df["value"] = pd.to_numeric(df["OBS_VALUE"], errors="coerce")
+
+    label = "all items" if category == "_T" else expenditure.replace("_", " ")
+    unit = f"Consumer prices{' (harmonised, HICP)' if harmonized else ''}, {label} - "
+    unit += wording.format(period=_PANEL_PERIODS[freq])
+    if units == "index":
+        bases = {str(int(b)) for b in pd.to_numeric(df["BASE_PER"], errors="coerce").dropna()} if "BASE_PER" in df else set()
+        unit += f", {bases.pop()} = 100" if len(bases) == 1 else ""
+    info = {"seasonal_adj": _panel_adjustment(df)}
+    if joined:
+        info["note"] = "Older classification (COICOP 1999): " + "; ".join(joined)
+    return df, unit, info
+
+
+def _panel_first_projection(today: date) -> int:
+    """
+    First year the OECD Economic Outlook still projects. It appears in December and around the start of June, and
+    the June edition is the first to see the previous year complete. The data carries no projection flag.
+    """
+    return today.year if today.month >= 6 else today.year - 1
+
+
+def _panel_dispatch(command: str, area: str, freq: str, start: Optional[str], end: Optional[str],
+                    options: Optional[Dict[str, Any]] = None):
+    """Returns (dataframe with `REF_AREA`, `TIME_PERIOD`, `value` [+ extras], unit text, further output keys)."""
+    period = _PANEL_PERIODS[freq]
     if command == "gdp_real":
         # Multi-country aggregates have no national currency: DF_QNA publishes G7 / OECD / G20 real
         # GDP only in US dollars at PPP (chain-linked volume, annualised levels) - the XDC key
@@ -1276,47 +1373,52 @@ def _panel_dispatch(command: str, area: str, freq: str, start: Optional[str], en
         df = pd.concat(frames, ignore_index=True) if len(frames) > 1 else frames[0]
         df = _panel_prefer_adjusted(df)
         df["value"] = _panel_scaled(df, 1e9)
-        ref = df["REF_YEAR_PRICE"].dropna().astype(int).max() if "REF_YEAR_PRICE" in df.columns and df["REF_YEAR_PRICE"].notna().any() else None
+        years = set(df["REF_YEAR_PRICE"].dropna().astype(int)) if "REF_YEAR_PRICE" in df.columns else set()
+        ref = f" (reference year {years.pop()})" if len(years) == 1 else ""
+        national = df[~df["REF_AREA"].isin(_PANEL_PPP_AGGREGATES)]
+        currencies = set(national["CURRENCY"].dropna()) if "CURRENCY" in df.columns else set()
+        ppp_unit = "USD billions at purchasing power parity, annual rate"
         if ppp_areas and not xdc_areas:
-            unit = "Billions of US dollars at PPP, chain-linked volume, annualised"
-        elif ppp_areas:
-            unit = "Billions - national currency (countries) / US dollars at PPP (aggregates), chain-linked volume"
+            unit = ppp_unit
+        elif len(currencies) == 1:
+            unit = f"{currencies.pop()} billions per {period}"
         else:
-            unit = "Billions of national currency, chain-linked volume"
-        unit += f" (reference year {ref})" if ref else ""
-        return df, unit
+            unit = f"Billions of national currency per {period}"
+        if ppp_areas and xdc_areas:
+            unit += f"; aggregates: {ppp_unit}"
+        if "CURRENCY" in df.columns and "+" in area:
+            df["currency"] = df["CURRENCY"].where(~df["REF_AREA"].isin(_PANEL_PPP_AGGREGATES), "USD (PPP)")
+        return df, f"{unit}, chain-linked volume{ref}", {"seasonal_adj": _panel_adjustment(df)}
 
     if command == "cpi":
-        df = _panel_fetch(_PANEL_FLOWS["prices"], f"{area}.{freq}.N.CPI.PA._T.N.GY", freq, start, end)
-        df["value"] = pd.to_numeric(df["OBS_VALUE"], errors="coerce")
-        return df, "Consumer prices, all items - % change on a year earlier"
+        return _panel_cpi(area, freq, start, end, **(options or {}))
 
     if command == "unemployment":
         df = _panel_fetch(_PANEL_FLOWS["lfs"], f"{area}.UNE_LF_M.PT_LF_SUB._Z.._T.Y_GE15._Z.{freq}", freq, start, end)
         df = _panel_prefer_adjusted(df)
         df["value"] = pd.to_numeric(df["OBS_VALUE"], errors="coerce")
-        return df, "Unemployment rate - % of labour force, age 15+"
+        return df, "Unemployment rate - % of labour force, age 15+", {"seasonal_adj": _panel_adjustment(df)}
 
     if command == "gdp_forecast":
         df = _panel_fetch(_PANEL_FLOWS["outlook"], f"{area}.GDPV_ANNPCT.A", "A", start, end)
         df["value"] = pd.to_numeric(df["OBS_VALUE"], errors="coerce")
-        return df, "OECD Economic Outlook - real GDP growth, % per year (includes projections)"
+        first = _panel_first_projection(date.today())
+        df["status"] = ["projection" if int(p[:4]) >= first else "actual or estimate" for p in df["TIME_PERIOD"]]
+        return df, "OECD Economic Outlook - real GDP growth, % per year (includes projections)", {
+            "projections_from": first}
 
     if command == "interest_rates":
         raw = _panel_fetch(_PANEL_FLOWS["kei"], f"{area}.{freq}.IR3TIB+IRSTCI+IRLT.PA._Z._Z._Z", freq, start, end)
         wide = raw.pivot_table(index=["REF_AREA", "TIME_PERIOD"], columns="MEASURE", values="OBS_VALUE",
                                aggfunc="first").reset_index()
-        short = wide["IR3TIB"] if "IR3TIB" in wide.columns else None
-        if "IRSTCI" in wide.columns:
-            short = wide["IRSTCI"] if short is None else short.fillna(wide["IRSTCI"])
-        if short is None:
-            short = pd.Series([np.nan] * len(wide))
-        wide["value"] = pd.to_numeric(short, errors="coerce")
-        wide["long_term_yield"] = pd.to_numeric(wide["IRLT"], errors="coerce") if "IRLT" in wide.columns else np.nan
-        wide = wide[wide["value"].notna() | wide["long_term_yield"].notna()]
+        # Three different rates: a missing 3-month rate is never filled with the overnight one.
+        for column, measure in (("value", "IR3TIB"), ("overnight_rate", "IRSTCI"), ("long_term_yield", "IRLT")):
+            wide[column] = pd.to_numeric(wide[measure], errors="coerce") if measure in wide.columns else np.nan
+        wide = wide[wide["value"].notna() | wide["overnight_rate"].notna() | wide["long_term_yield"].notna()]
         if wide.empty:
             raise _PanelError("OECD has no interest-rate data for this country / frequency")
-        return wide, "Short-term (3-month interbank) interest rate, % per annum; long_term_yield = government bond yield"
+        return wide, ("3-month interbank rate, % per annum; overnight_rate = overnight interbank (call money) rate; "
+                      "long_term_yield = 10-year government bond yield"), {}
 
     if command == "trade_balance":
         raw = _panel_fetch(_PANEL_FLOWS["kei"], f"{area}.{freq}.EX+IM.USD._T.._Z", freq, start, end)
@@ -1331,42 +1433,56 @@ def _panel_dispatch(command: str, area: str, freq: str, start: Optional[str], en
         wide["imports"] = wide["IM"]
         wide["value"] = wide["EX"] - wide["IM"]
         wide = wide[wide["value"].notna()]
-        return wide, "Goods trade balance (exports - imports), USD billions"
+        return (wide, f"Goods trade balance (exports - imports), USD billions per {period}",
+                {"seasonal_adj": _panel_adjustment(raw)})
 
     raise _PanelError(f"Unsupported command: {command}")
 
 
 def _panel_parse(command: str, rest: List[str]):
     """Accepts both `<country> <A|Q|M> [start end]` (panel) and the legacy per-command orders."""
-    countries = rest[0] if rest and rest[0] else "united_states"
+    countries = rest[0] if rest and rest[0] else DEFAULT_COUNTRY
     freq = None
     dates: List[str] = []
+    options: Dict[str, Any] = {}
     for token in rest[1:]:
-        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", token or ""):
+        token = (token or "").strip()
+        if not token:
+            continue
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", token):
             dates.append(token)
-        elif freq is None and (token or "").upper() in _PANEL_FREQ_WORDS:
+        elif freq is None and token.upper() in _PANEL_FREQ_WORDS:
             freq = _PANEL_FREQ_WORDS[token.upper()]
+        elif command == "cpi" and token.lower() in EXPENDITURE_DICT:
+            options["expenditure"] = token.lower()
+        elif command == "cpi" and token.lower() in _PANEL_CPI_UNITS:
+            options["units"] = token.lower()
+        elif command == "cpi" and token.lower() in ("true", "false"):
+            options["harmonized"] = token.lower() == "true"
+        else:
+            raise _PanelError(f"Unknown option: {token}")
     freq = freq or _PANEL_DEFAULT_FREQ[command]
     if command == "gdp_forecast":
         freq = "A"
     start = dates[0] if dates else None
     end = dates[1] if len(dates) > 1 else None
-    return countries, freq, start, end
+    return countries, freq, start, end, options
 
 
 def run_panel_command(command: str, rest: List[str]) -> Dict[str, Any]:
     try:
-        countries, freq, start, end = _panel_parse(command, rest)
+        countries, freq, start, end, options = _panel_parse(command, rest)
         area = _panel_area(countries)
-        df, unit = _panel_dispatch(command, area, freq, start, end)
+        df, unit, info = _panel_dispatch(command, area, freq, start, end, options)
         rows = _panel_rows(df)
         if not rows:
             raise _PanelError("OECD has no data for this country / frequency")
         return {
             "success": True,
             "endpoint": command,
-            "parameters": {"countries": countries, "frequency": freq, "start_date": start, "end_date": end},
+            "parameters": {"countries": countries, "frequency": freq, "start_date": start, "end_date": end, **options},
             "unit": unit,
+            **{key: value for key, value in info.items() if value is not None},
             "total_records": len(rows),
             "data": rows,
             "source": "OECD SDMX API (sdmx.oecd.org)",
@@ -1424,7 +1540,7 @@ def main(args=None):
 
     try:
         if command == "gdp_real":
-            countries = args[1] if len(args) + 1 > 2 else "united_states"
+            countries = args[1] if len(args) + 1 > 2 else DEFAULT_COUNTRY
             frequency = args[2] if len(args) + 1 > 3 else "quarter"
             start_date = args[3] if len(args) + 1 > 4 else None
             end_date = args[4] if len(args) + 1 > 5 else None
@@ -1438,10 +1554,10 @@ def main(args=None):
             print(json.dumps(result, indent=2))
 
         elif command == "cpi":
-            countries = args[1] if len(args) + 1 > 2 else "united_states"
+            countries = args[1] if len(args) + 1 > 2 else DEFAULT_COUNTRY
             expenditure = args[2] if len(args) + 1 > 3 else "total"
             frequency = args[3] if len(args) + 1 > 4 else "monthly"
-            units = args[4] if len(args) + 1 > 5 else "index"
+            units = args[4] if len(args) + 1 > 5 else "yoy"
             harmonized = sys.argv[6].lower() == "true" if len(args) + 1 > 6 else False
             start_date = sys.argv[7] if len(args) + 1 > 7 else None
             end_date = sys.argv[8] if len(args) + 1 > 8 else None
@@ -1458,7 +1574,7 @@ def main(args=None):
             print(json.dumps(result, indent=2))
 
         elif command == "gdp_forecast":
-            countries = args[1] if len(args) + 1 > 2 else "united_states"
+            countries = args[1] if len(args) + 1 > 2 else DEFAULT_COUNTRY
             start_date = args[2] if len(args) + 1 > 3 else None
             end_date = args[3] if len(args) + 1 > 4 else None
 
@@ -1470,7 +1586,7 @@ def main(args=None):
             print(json.dumps(result, indent=2))
 
         elif command == "unemployment":
-            countries = args[1] if len(args) + 1 > 2 else "united_states"
+            countries = args[1] if len(args) + 1 > 2 else DEFAULT_COUNTRY
             frequency = args[2] if len(args) + 1 > 3 else "quarter"
             start_date = args[3] if len(args) + 1 > 4 else None
             end_date = args[4] if len(args) + 1 > 5 else None
@@ -1484,7 +1600,7 @@ def main(args=None):
             print(json.dumps(result, indent=2))
 
         elif command == "economic_summary":
-            country = args[1] if len(args) + 1 > 2 else "united_states"
+            country = args[1] if len(args) + 1 > 2 else DEFAULT_COUNTRY
             start_date = args[2] if len(args) + 1 > 3 else None
             end_date = args[3] if len(args) + 1 > 4 else None
 
@@ -1496,7 +1612,7 @@ def main(args=None):
             print(json.dumps(result, indent=2))
 
         elif command == "interest_rates":
-            countries = args[1] if len(args) + 1 > 2 else "united_states"
+            countries = args[1] if len(args) + 1 > 2 else DEFAULT_COUNTRY
             frequency = args[2] if len(args) + 1 > 3 else "monthly"
             start_date = args[3] if len(args) + 1 > 4 else None
             end_date = args[4] if len(args) + 1 > 5 else None
@@ -1510,7 +1626,7 @@ def main(args=None):
             print(json.dumps(result, indent=2))
 
         elif command == "trade_balance":
-            countries = args[1] if len(args) + 1 > 2 else "united_states"
+            countries = args[1] if len(args) + 1 > 2 else DEFAULT_COUNTRY
             frequency = args[2] if len(args) + 1 > 3 else "quarter"
             start_date = args[3] if len(args) + 1 > 4 else None
             end_date = args[4] if len(args) + 1 > 5 else None

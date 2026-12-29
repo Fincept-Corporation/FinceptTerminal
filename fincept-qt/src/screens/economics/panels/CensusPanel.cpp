@@ -94,7 +94,7 @@ void CensusPanel::build_controls(QHBoxLayout* thl) {
 
     dataset_combo_ = new QComboBox;
     for (const auto& d : kCensusDatasets)
-        dataset_combo_->addItem(d.label, d.command);
+        add_choice(dataset_combo_, d.label, d.command);
     dataset_combo_->setMinimumHeight(26);
     dataset_combo_->setMinimumWidth(220);
     dataset_combo_->setToolTip(tr("ACS 5-year estimates, state level"));
@@ -107,7 +107,7 @@ void CensusPanel::on_fetch() {
     const int idx = dataset_combo_->currentIndex();
     const auto& dataset = kCensusDatasets[idx];
 
-    show_loading(tr("Fetching Census: %1…").arg(dataset.label));
+    show_loading(tr("Fetching Census: %1…").arg(shown_text(dataset.label)));
     execute_query(kCensusSourceId, kCensusScript, dataset.command, {},
                   "census_" + dataset.command);
 }
@@ -135,9 +135,18 @@ void CensusPanel::on_result(const QString& request_id, const services::Economics
         return;
     }
 
-    const int idx = dataset_combo_->currentIndex();
-    const QString title =
-        "Census: " + (idx >= 0 && idx < kCensusDatasets.size() ? kCensusDatasets[idx].label : request_id.mid(7));
+    // Dataset from the request id ("census_<command>"), not the combo; the year from the answer.
+    QString label = request_id.mid(7);
+    for (const auto& d : kCensusDatasets)
+        if (d.command == label)
+            label = d.label;
+    const QString year = result.data["year"].toVariant().toString();
+    const QString title = "Census: " + label + (year.isEmpty() ? QString() : " — " + year);
+    SeriesMeta meta;
+    if (year.toInt() > 0)
+        meta.note = tr("Estimates from the survey years %1 to %2").arg(year.toInt() - 4).arg(year);
+    set_stats_visible(false); // a row per state, not a series
+    set_series_meta(meta);
     display(rows, title);
     LOG_DEBUG("CensusPanel", QString("Displayed %1 rows for %2").arg(rows.size()).arg(title));
 }

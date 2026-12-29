@@ -15,9 +15,12 @@ struct TopicPolicy {
     int min_interval_ms = 5'000;
 
     /// If a producer's refresh() doesn't publish() (success) or
-    /// publish_error() (failure) within this window, the hub clears the
-    /// `in_flight` flag and logs a warning. Prevents a crashed / hung /
-    /// silently-failing producer from pinning a topic forever.
+    /// publish_error() (failure) within this window, the hub counts the
+    /// refresh as failed: it clears the `in_flight` flag, starts the error
+    /// backoff and tells the subscribers' error slots, as publish_error()
+    /// would. Prevents a crashed / hung / silently-failing producer from
+    /// pinning a topic forever. Set it above the time the producer may
+    /// honestly take, or its subscribers see a failure before the answer.
     int refresh_timeout_ms = 30'000;
 
     /// If true, the scheduler never touches this topic — producers are

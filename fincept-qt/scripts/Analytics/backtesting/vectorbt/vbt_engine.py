@@ -3,7 +3,7 @@ The "VectorBT" engine's backtest core, rebased on the shared backtesting core (b
 
 WHAT RUNS
   Bars        base.price_store (one on-disk cache; zero downloads when warm), or broker candles the
-              host injected (brokerCandles) when they cover every symbol.
+              host injected (brokerCandles) for the symbols they cover (base.broker_bars).
   Signals     vbt_strategies builders on each symbol's OWN bars (vectorised, causal, memoised
               indicators from vbt_indicators.TA), mapped onto the portfolio timeline.
   Simulation  base.simulator: ONE portfolio with shared cash for any number of symbols. Signal
@@ -41,6 +41,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from base.broker_bars import describe
 import vbt_indicators as I
 import vbt_strategies as ST
 
@@ -267,39 +268,6 @@ class Data:
     network_calls: int = 0
 
 
-def _broker_frames(candles: Dict[str, Any], symbols: List[str]) -> Optional[Dict[str, Any]]:
-    """Frames from broker candles the host injected - only when they cover EVERY symbol."""
-    import pandas as pd
-    if not isinstance(candles, dict) or not candles:
-        return None
-
-    def canon(s):
-        s = str(s or '').strip().upper()
-        if ':' in s:
-            s = s.split(':', 1)[1] or s
-        for suf in ('.NS', '.BO'):
-            if s.endswith(suf):
-                s = s[:-len(suf)]
-        return s
-    by = {canon(k): v for k, v in candles.items()}
-    out = {}
-    for sym in symbols:
-        rows = by.get(canon(sym))
-        if not rows:
-            return None
-        idx = pd.to_datetime([int(r['t']) for r in rows], unit='s')
-        f = pd.DataFrame({'Open': [float(r.get('o', r['c'])) for r in rows],
-                          'High': [float(r.get('h', r['c'])) for r in rows],
-                          'Low': [float(r.get('l', r['c'])) for r in rows],
-                          'Close': [float(r['c']) for r in rows],
-                          'Volume': [float(r.get('v', 0) or 0) for r in rows]}, index=idx).sort_index()
-        f = f[~f.index.duplicated(keep='last')]
-        if len(f) < 5:
-            return None
-        out[sym] = f
-    return out
-
-
 def synthetic_frame(symbol: str, start: str, end: str):
     """Deterministic random-walk OHLCV (only when the user ticked 'Allow synthetic data')."""
     import pandas as pd
@@ -319,24 +287,14 @@ def load_data(spec: Spec, req: Dict[str, Any], benchmark: Optional[str] = None) 
     """Bars of every requested symbol (+ the benchmark) in ONE price-store call. A symbol that cannot
     be loaded is dropped with a SYMBOL_DROPPED warning; when none loads the run fails with each
     symbol's reason (synthetic prices only when the user allowed them)."""
-    from base.price_store import get_bars, normalize_symbol
-    warnings: List[Dict[str, Any]] = []
+    from base.broker_bars import load_bars
+    from base.price_store import normalize_symbol
     bench = normalize_symbol(benchmark) if benchmark else None
-    broker = _broker_frames(req.get('brokerCandles') or {}, spec.symbols)
-    if broker is not None:
-        src = f"broker:{req.get('brokerDataSource') or 'broker'}"
-        prov = {s: {'bars': len(f), 'firstBar': str(f.index[0])[:10], 'lastBar': str(f.index[-1])[:10],
-                    'source': src} for s, f in broker.items()}
-        frames = dict(broker)
-        if bench and bench not in frames:
-            b = get_bars([bench], spec.start, spec.end, interval=spec.interval, progress=False)
-            frames.update(b.frames)
-        return Data(frames=frames, symbols=list(spec.symbols), provenance=prov, warnings=warnings, source=src)
-    want = list(spec.symbols) + ([bench] if bench and bench not in spec.symbols else [])
     try:
-        res = get_bars(want, spec.start, spec.end, interval=spec.interval)
+        res = load_bars(req, spec.symbols, bench, spec.start, spec.end, spec.interval)
     except ValueError as e:
         raise EngineInputError(str(e))
+    warnings: List[Dict[str, Any]] = list(res.warnings)
     loaded = [s for s in spec.symbols if s in res.frames and len(res.frames[s]) >= 2]
     failed = {s: str(res.errors.get(s) or 'fewer than 2 bars in the period') for s in spec.symbols if s not in loaded}
     if not loaded:
@@ -358,7 +316,7 @@ def load_data(spec: Spec, req: Dict[str, Any], benchmark: Optional[str] = None) 
     frames = {s: res.frames[s] for s in loaded}
     if bench and bench in res.frames:
         frames[bench] = res.frames[bench]
-    return Data(frames=frames, symbols=loaded, provenance=res.provenance, warnings=warnings,
+    return Data(frames=frames, symbols=loaded, provenance=res.provenance, warnings=warnings, source=res.source,
                 network_calls=res.network_calls)
 
 
@@ -603,7 +561,15 @@ def simulate(spec: Spec, sim, book: Optional[SignalBook], params: Dict[str, Any]
     """Run one parameter set on `sim` (whose panel may be a slice `rows` of the book's panel)."""
     rs = rows if rows is not None else slice(0, sim.n)
     if spec.kind == 'allocation':
-        W = allocation_weights(spec, book.panel, params)[rs]
+        W_all = allocation_weights(spec, book.panel, params)
+        W = W_all[rs].copy()
+        if start > 0:
+            # A walk-forward window starts invested: the latest target decided before it is traded on its first
+            # bar (same_close trades a decision on its own bar, the other fills on the bar after it).
+            at = start if spec.fill == 'same_close' else start - 1
+            prior = np.flatnonzero(np.isfinite(W_all[:(rs.start or 0) + start]).any(axis=1))
+            if len(prior) and not np.isfinite(W[at]).any():
+                W[at] = W_all[prior[-1]]
         return sim.run(weights=W, start=start, runs_hint=runs_hint)
     E, X = book.signals(spec.strategy, params, spec.custom_code)
     E, X = E[rs], X[rs]
@@ -704,7 +670,7 @@ def assumptions_block(spec: Spec, data: Data, backend: str, k: int) -> Dict[str,
     if data.synthetic:
         src = 'SYNTHETIC random-walk prices (user opted in) - results have NO market meaning'
     elif data.source.startswith('broker:'):
-        src = f'Broker candles ({data.source[7:]})'
+        src = describe(data.source)
     else:
         src = 'Yahoo Finance via the Fincept price cache (split/dividend-adjusted prices; trade prices are not ' \
               'historical quotes)'
@@ -984,7 +950,7 @@ def _robust_meta(out: Dict[str, Any], spec: Spec, data: Data, panel, req: Dict[s
         'target weights (rebalancing strategy)',
         'riskFreeRate': rf, 'riskFreeSource': 'request',
         'dataSource': ('SYNTHETIC random-walk prices (user opted in)' if data.synthetic else
-                       (f'Broker candles ({data.source[7:]})' if data.source.startswith('broker:') else
+                       (describe(data.source) if data.source.startswith('broker:') else
                         'Yahoo Finance via the Fincept price cache (split/dividend-adjusted prices)')),
         'objectiveNote': f'Objectives use the request\'s risk-free rate ({rf * 100:.2f}% a year) as a constant; '
                          f'Sharpe = mean excess bar return / std x sqrt(bars per year) (base.metrics).',
@@ -1050,7 +1016,8 @@ def walk_forward(req: Dict[str, Any]) -> Dict[str, Any]:
     mode = str(req.get('wfMode') or req.get('walkForwardMode') or 'rolling').lower()
     purge = int(_num(req.get('purgeBars'), 0) or 0)
     embargo = int(_num(req.get('embargoBars'), 0) or 0)
-    warm = max(ST.default_warmup(spec.strategy, dict(spec.params, **c)) for c in combos) \
+    # At least one bar: an allocation window trades the decision made before it on its first bar.
+    warm = max(1, max(ST.default_warmup(spec.strategy, dict(spec.params, **c)) for c in combos)) \
         if spec.strategy != 'code' else 0
     try:
         windows = R.walk_forward_windows(panel.n, k_win, ratio, mode, purge_bars=purge, embargo_bars=embargo,

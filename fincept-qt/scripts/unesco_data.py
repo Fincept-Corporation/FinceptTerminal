@@ -25,6 +25,7 @@ Data Coverage:
 import sys
 import json
 import os
+import re
 import requests
 from datetime import datetime, timedelta
 from typing import Dict, Any, Optional, List, Union
@@ -643,8 +644,8 @@ def main():
 
             indicator_code = sys.argv[2]
             country_code = sys.argv[3]  # 3-letter ISO code (e.g. USA, GBR, IND)
-            start_year = int(sys.argv[4]) if len(sys.argv) > 4 else None
-            end_year = int(sys.argv[5]) if len(sys.argv) > 5 else None
+            start_year = int(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] else None
+            end_year = int(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] else None
 
             # Fetch directly with correct lowercase 'true' for indicatorMetadata
             params = {'indicator': [indicator_code], 'geoUnit': [country_code], 'indicatorMetadata': 'true'}
@@ -694,12 +695,16 @@ def main():
             # Sort by date
             data_points.sort(key=lambda x: x["date"])
 
+            # The institute writes the unit at the end of the name: "Gross enrolment ratio, primary (%)"
+            unit = re.search(r"\(([^()]*)\)\s*$", indicator_name)
+
             print(json.dumps({
                 "success": True,
                 "data": data_points,
                 "metadata": {
                     "indicator": indicator_code,
                     "indicator_name": indicator_name,
+                    "unit": unit.group(1) if unit else "Percent" if "percentage" in indicator_name.lower() else "",
                     "country": country_code,
                     "source": "UNESCO UIS"
                 }

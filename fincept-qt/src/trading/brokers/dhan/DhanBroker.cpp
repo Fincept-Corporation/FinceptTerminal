@@ -1,1055 +1,1145 @@
-// DhanBroker — Dhan HQ API v2 implementation
-// Auth: Client ID + Access Token (direct entry from Dhan web console, no OAuth code exchange)
-// Tokens stored in BrokerCredentials:
-//   api_key      = Dhan Client ID
-//   access_token = JWT access token
+// DhanBroker — DhanHQ's API v2, https://docs.dhanhq.co/api/v2
 //
-// Key quirks:
-//   - Exchange segments: NSE_EQ, BSE_EQ, NSE_FNO, BSE_FNO, NSE_CURRENCY, BSE_CURRENCY, MCX_COMM
-//   - securityId (numeric token) required for orders, quotes, and history
-//   - History has two separate endpoints: /v2/charts/historical (daily) vs /v2/charts/intraday
-//   - Funds field has typo: "availabelBalance" (not "availableBalance")
-//   - Token expiry: errorType == "Invalid_Authentication" in response body
+// BrokerCredentials: api_key = the client id, api_secret = what exchange_token() takes, access_token = the
+// session of 24 hours, additional_data = JSON {token_expires_at}.
 
 #include "trading/brokers/dhan/DhanBroker.h"
 
 #include "core/logging/Logger.h"
-#include "trading/adapter/BrokerEnumMap.h"
 #include "trading/brokers/BrokerClientOrderId.h"
 #include "trading/brokers/BrokerHttp.h"
-#include "trading/brokers/BrokerLogRedact.h"
+#include "trading/brokers/BrokerListing.h"
 #include "trading/brokers/BrokerTokenUtil.h"
-#include "trading/instruments/InstrumentService.h"
+#include "trading/brokers/LostAnswer.h"
+#include "trading/brokers/MarketProtection.h"
+#include "trading/brokers/OptionChainSlice.h"
+#include "trading/brokers/RequestPace.h"
+#include "trading/brokers/TotpEntry.h"
+#include "trading/brokers/angelone/BrokerBars.h"
+#include "trading/instruments/InstrumentNormalize.h"
 
-#include <QDateTime>
 #include <QJsonArray>
-#include <QSet>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMap>
+#include <QRegularExpression>
+#include <QThread>
+#include <QUrl>
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
 
 namespace fincept::trading {
+namespace {
 
-static constexpr const char* TAG = "DhanBroker";
-static const QString BASE = "https://api.dhan.co";
+constexpr const char* kDhanTag = "DhanBroker";
+const QString kDhanId = QStringLiteral("dhan");
+const QString kDhanName = QStringLiteral("Dhan");
+const QString kDhanTriggers = QStringLiteral("/v2/forever/orders");
+constexpr qsizetype kDhanQuotesPerCall = 1000;
 
-static int64_t now_ts() {
-    return QDateTime::currentSecsSinceEpoch();
+QString dhan_text(const QJsonObject& row, const char* key) {
+    return row.value(QLatin1String(key)).toVariant().toString().trimmed();
 }
 
-// ── Exchange segment mapping ──────────────────────────────────────────────────
-QString DhanBroker::dhan_exchange(const QString& exchange) {
-    static const QMap<QString, QString> map = {
-        {"NSE", "NSE_EQ"},   {"BSE", "BSE_EQ"},       {"NFO", "NSE_FNO"},
-        {"BFO", "BSE_FNO"},  {"CDS", "NSE_CURRENCY"}, {"BCD", "BSE_CURRENCY"},
-        {"MCX", "MCX_COMM"}, {"NSE_INDEX", "IDX_I"},  {"BSE_INDEX", "IDX_I"},
-    };
-    return map.value(exchange.toUpper(), "NSE_EQ");
+double dhan_num(const QJsonObject& row, const char* key) {
+    return dhan_text(row, key).toDouble(); // text in some answers
 }
 
-// Reverse: Dhan segment → canonical exchange
-static QString canonical_exchange(const QString& seg) {
-    static const QMap<QString, QString> map = {
-        {"NSE_EQ", "NSE"},       {"BSE_EQ", "BSE"},       {"NSE_FNO", "NFO"},  {"BSE_FNO", "BFO"},
-        {"NSE_CURRENCY", "CDS"}, {"BSE_CURRENCY", "BCD"}, {"MCX_COMM", "MCX"}, {"IDX_I", "NSE_INDEX"},
-    };
-    return map.value(seg, seg);
+// {"errorType", "errorCode": "DH-906", "errorMessage"}, or of the price calls
+// {"status": "failed", "data": {"805": "Too many requests"}}
+QString dhan_error_code(const QJsonObject& answer) {
+    const QString code = dhan_text(answer, "errorCode");
+    const QJsonObject data = answer.value("data").toObject();
+    if (!code.isEmpty() || data.isEmpty() || !dhan_text(answer, "status").startsWith(QLatin1String("fail")))
+        return code;
+    return data.begin().key();
 }
 
-// Per DhanHQ v2 spec:
-//   STOP_LOSS         = SL   = stop-with-LIMIT (needs price + triggerPrice)
-//   STOP_LOSS_MARKET  = SL-M = stop-with-MARKET (needs triggerPrice only)
-const BrokerEnumMap<QString>& DhanBroker::dhan_enum_map() {
-    static const auto m = [] {
-        BrokerEnumMap<QString> x;
-        x.set(OrderType::Market, "MARKET");
-        x.set(OrderType::Limit, "LIMIT");
-        x.set(OrderType::StopLoss, "STOP_LOSS_MARKET");
-        x.set(OrderType::StopLossLimit, "STOP_LOSS");
-        x.set(ProductType::Intraday, "INTRADAY");
-        x.set(ProductType::Delivery, "CNC");
-        x.set(ProductType::Margin, "MARGIN");
-        return x;
-    }();
-    return m;
+bool dhan_too_fast(const BrokerHttpResponse& resp) {
+    static const QSet<QString> kCodes{"DH-904", "805", "RL001"};
+    return resp.status_code == 429 || kCodes.contains(dhan_error_code(resp.json));
 }
 
-// ── Security ID lookup ────────────────────────────────────────────────────────
-// Uses InstrumentService token (numeric) as Dhan securityId.
-// Falls back to empty string — caller must handle missing token.
-QString DhanBroker::lookup_security_id(const QString& symbol, const QString& exchange, const QString& broker_id) {
-    if (!broker_id.isEmpty() && InstrumentService::instance().is_loaded(broker_id)) {
-        auto tok = InstrumentService::instance().instrument_token(symbol, exchange, broker_id);
-        if (tok.has_value() && tok.value() > 0)
-            return QString::number(tok.value());
+// HTTP 401 alone does not say it: too many questions have ended that way too.
+bool dhan_session_over(const BrokerHttpResponse& resp) {
+    static const QSet<QString> kCodes{"DH-901", "807", "808", "809", "810"};
+    const QString code = dhan_error_code(resp.json);
+    return kCodes.contains(code) || (code.isEmpty() && resp.status_code == 401);
+}
+
+QString dhan_reason(const BrokerHttpResponse& resp) {
+    static const QSet<QString> kBroken{"DH-908", "DH-909"}; // something behind its API did not answer
+    const QString code = dhan_error_code(resp.json);
+    if (dhan_too_fast(resp))
+        return kDhanName + ": too many requests at once. Try again in a minute.";
+    if (code == QLatin1String("806"))
+        return QStringLiteral("Dhan's prices and charts need its data subscription (web.dhan.co, DhanHQ Trading APIs). "
+                              "Orders work without it.");
+    if (code == QLatin1String("DH-911"))
+        return QStringLiteral("Dhan takes orders only from the internet address registered at web.dhan.co, DhanHQ "
+                              "Trading APIs. (DH-911)");
+    for (const QString& text : {dhan_text(resp.json, "errorMessage"), dhan_text(resp.json, "message"),
+                                dhan_text(resp.json.value("data").toObject(), code.toLatin1().constData())}) {
+        if (!text.isEmpty())
+            return code.isEmpty() ? text
+                                  : text + " (" + code + ')' + (kBroken.contains(code) ? ": outcome unknown" : "");
     }
-    // Quote polls ask again every few seconds: one line per symbol every 5 minutes.
-    LOG_WARN_RL(TAG, exchange + QLatin1Char(':') + symbol, 300000,
-                QString("Security ID not found for %1:%2 — instrument DB not loaded?").arg(exchange, symbol));
+    return resp.error.isEmpty() ? kDhanName + " gave no readable answer: outcome unknown." : resp.error;
+}
+
+// An object, or the one in a list: a single order comes either way.
+QJsonObject dhan_object(const QJsonValue& answer) {
+    return answer.isArray() ? answer.toArray().at(0).toObject() : answer.toObject();
+}
+
+bool dhan_is_contract(const Instrument& listing) {
+    return listing.instrument_type == InstrumentType::FUT || listing.instrument_type == InstrumentType::CE ||
+           listing.instrument_type == InstrumentType::PE;
+}
+
+bool dhan_is_currency(const Instrument& listing) {
+    return listing.exchange == QLatin1String("CDS") || listing.exchange == QLatin1String("BCD");
+}
+
+QString dhan_segment(const Instrument& listing) {
+    static const QHash<QString, QString> kSegments{
+        {"NSE", "NSE_EQ"},      {"BSE", "BSE_EQ"},      {"NFO", "NSE_FNO"},      {"BFO", "BSE_FNO"},
+        {"MCX", "MCX_COMM"},    {"NCO", "NSE_COMM"},    {"CDS", "NSE_CURRENCY"}, {"BCD", "BSE_CURRENCY"},
+        {"NSE_INDEX", "IDX_I"}, {"BSE_INDEX", "IDX_I"},
+    };
+    return kSegments.value(listing.exchange);
+}
+
+QString dhan_key(const Instrument& listing) {
+    return dhan_segment(listing) + ':' + QString::number(listing.instrument_token);
+}
+
+// "FUTIDX", "OPTSTK": what kind of thing a price history is of
+QString dhan_instrument(const Instrument& listing) {
+    if (listing.instrument_type == InstrumentType::INDEX)
+        return QStringLiteral("INDEX");
+    if (!dhan_is_contract(listing))
+        return QStringLiteral("EQUITY");
+    const bool future = listing.instrument_type == InstrumentType::FUT;
+    if (dhan_is_currency(listing))
+        return future ? QStringLiteral("FUTCUR") : QStringLiteral("OPTCUR");
+    const bool commodity = listing.exchange == QLatin1String("MCX") || listing.exchange == QLatin1String("NCO");
+    if (commodity && !listing.name.startsWith(QLatin1String("MCX"))) // "MCXBULLDEX" is an index of commodities
+        return future ? QStringLiteral("FUTCOM") : QStringLiteral("OPTFUT");
+    // Its list has no row for some of the indices that there are contracts on.
+    bool index =
+        commodity || listing.name.contains(QLatin1String("NIFTY")) || listing.name.startsWith(QLatin1String("SENSEX"));
+    if (!index) {
+        const bool bse = listing.exchange == QLatin1String("BFO");
+        const auto underlying = broker_listing(listing.name, bse ? "BSE_INDEX" : "NSE_INDEX", kDhanId);
+        index = underlying && underlying->instrument_type == InstrumentType::INDEX;
+    }
+    return (future ? QStringLiteral("FUT") : QStringLiteral("OPT")) +
+           (index ? QStringLiteral("IDX") : QStringLiteral("STK"));
+}
+
+ListingName dhan_app_name(const QJsonObject& row) {
+    const QString segment = dhan_text(row, "exchangeSegment");
+    return app_name(dhan_text(row, "tradingSymbol"),
+                    segment == QLatin1String("NSE_COMM") ? QStringLiteral("NCO") : segment, kDhanId,
+                    dhan_text(row, "securityId").toLongLong());
+}
+
+QString dhan_iso_time(const QString& text) {
+    return ist_iso_time(text, QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+}
+
+// Seconds since 1970; 0 when it is no time, or one from before there were any prices ("01/01/1980")
+qint64 dhan_epoch(const QString& text, const QString& format) {
+    const QDateTime time = QDateTime::fromString(ist_iso_time(text, format), Qt::ISODate);
+    return time.isValid() && time.date().year() > 2000 ? time.toSecsSinceEpoch() : 0;
+}
+
+// Empty for a kind of order that Dhan takes elsewhere only.
+QString dhan_product(ProductType product) {
+    return product == ProductType::Intraday   ? QStringLiteral("INTRADAY")
+           : product == ProductType::Delivery ? QStringLiteral("CNC")
+           : product == ProductType::Margin   ? QStringLiteral("MARGIN")
+           : product == ProductType::MTF      ? QStringLiteral("MTF")
+                                              : QString();
+}
+
+QString dhan_product_name(const QString& word) {
+    return word == QLatin1String("INTRADAY") ? QStringLiteral("MIS")
+           : word == QLatin1String("MARGIN") ? QStringLiteral("NRML")
+                                             : word;
+}
+
+// Why Dhan trades no such thing; empty when it does.
+QString dhan_trade_problem(const Instrument& listing, ProductType product) {
+    if (listing.instrument_type == InstrumentType::INDEX) // its number is a company's as well
+        return listing.symbol + QStringLiteral(" is an index. Trade its futures or options.");
+    if (dhan_product(product).isEmpty())
+        return QStringLiteral("Dhan takes MIS, CNC, MTF and NRML orders here, but no bracket or cover orders.");
+    if (dhan_is_contract(listing) && (product == ProductType::Delivery || product == ProductType::MTF))
+        return QStringLiteral("Derivatives are traded as Intraday (MIS) or Margin (NRML).");
+    if (!dhan_is_contract(listing) && product == ProductType::Margin)
+        return QStringLiteral(
+            "Margin (NRML) is for futures and options. Shares are Delivery (CNC), MTF or Intraday (MIS).");
     return {};
 }
 
-// ── Token expiry detection ────────────────────────────────────────────────────
-bool DhanBroker::is_token_expired(const BrokerHttpResponse& resp) {
-    const QString error_type = resp.json.value("errorType").toString();
-    const QString error_code = resp.json.value("errorCode").toString();
-    const QString msg = resp.json.value("errorMessage").toString();
+// The type and the prices of an order.
+struct DhanTerms {
+    QJsonObject fields{};
+    QString note{};    // for the user, when it goes out as another type
+    QString problem{}; // why there is no such order
+};
 
-    // Rate-limiting / throttling is TRANSIENT — it must never be treated as an
-    // expired token (doing so disconnects a perfectly valid session). DhanHQ v2
-    // signals this with DH-904 ("Too many requests... try throttling") or 805
-    // (data-API connection/rate limit). Some gateways ride these on an HTTP 401,
-    // so this check comes first and short-circuits the 401 path below.
-    const bool rate_limited = error_code.contains("904") || error_code.contains("805") ||
-                              error_type.compare("Rate_Limit", Qt::CaseInsensitive) == 0 ||
-                              msg.contains("rate limit", Qt::CaseInsensitive) ||
-                              msg.contains("Too many requests", Qt::CaseInsensitive);
-    if (rate_limited) {
-        LOG_WARN(TAG, QString("Dhan rate-limited (status=%1 code=%2 type=%3) — NOT treating as token expiry; "
-                              "throttle and retry. msg=%4")
-                          .arg(resp.status_code)
-                          .arg(error_code, error_type, msg));
-        return false;
+DhanTerms dhan_terms(const Instrument& listing, OrderSide side, OrderType type, double price, double stop_price) {
+    const bool stop = type == OrderType::StopLoss || type == OrderType::StopLossLimit;
+    const auto on_tick = [&listing](double value) { return tick_price_text(value, listing.tick_size).toDouble(); };
+    if (stop && !(stop_price > 0))
+        return {.problem = QStringLiteral("A stop order needs its trigger price.")};
+    DhanTerms terms;
+    if (type == OrderType::StopLoss) {
+        // Dhan makes a market order a limit order a little beyond the last price. With a stop that goes wrong:
+        // it is refused, or loses its trigger and trades at once. So its limit is set here.
+        const auto limit = protected_limit(market_protection(listing, side, stop_price));
+        if (!limit)
+            return {.problem = QStringLiteral("There is no limit price for a stop at this trigger.")};
+        price = *limit;
+        terms.note = protection_note(kDhanName, tick_price_text(price, listing.tick_size), true);
     }
-
-    // Definitive auth-token failures per the DhanHQ v2 error annexure:
-    //   DH-901 invalid/expired, DH-807 expired, DH-809 invalid, DH-810 bad client id.
-    const bool auth_err = resp.status_code == 401 || error_type == "Invalid_Authentication" ||
-                          error_type == "Unauthorized" || error_code == "DH-901" || error_code == "DH-807" ||
-                          error_code == "DH-809" || error_code == "DH-810" ||
-                          resp.raw_body.contains("Invalid_Authentication");
-
-    if (auth_err) {
-        // Log the exact response that triggers a disconnect so a *misclassified*
-        // transient error is diagnosable from the log rather than guessed at.
-        LOG_WARN(TAG, QString("Dhan classified TOKEN_EXPIRED → will disconnect. status=%1 type=%2 code=%3 msg=%4 "
-                              "body=%5")
-                          .arg(resp.status_code)
-                          .arg(error_type, error_code, msg, redact_body(resp.raw_body, 400)));
-    }
-    return auth_err;
+    const bool market = type == OrderType::Market;
+    terms.fields = {{"orderType", stop     ? "STOP_LOSS"
+                                  : market ? "MARKET"
+                                           : "LIMIT"},
+                    {"price", market ? 0.0 : on_tick(price)},
+                    {"triggerPrice", stop ? on_tick(stop_price) : 0.0}};
+    return terms;
 }
 
-QString DhanBroker::checked_error(const BrokerHttpResponse& resp, const QString& fallback) {
-    // Prefer errorMessage, then message, then network error, then fallback
-    QString msg = resp.json.value("errorMessage").toString();
-    if (msg.isEmpty())
-        msg = resp.json.value("message").toString();
-    if (msg.isEmpty())
-        msg = resp.error.isEmpty() ? fallback : resp.error;
-    if (is_token_expired(resp))
-        return "[TOKEN_EXPIRED] " + msg;
-    return msg;
+QString dhan_order_state(const QJsonObject& order) {
+    const QString word = dhan_text(order, "orderStatus");
+    QString state = order_state(word);
+    if (order_is_done(state))
+        return state;
+    if (dhan_num(order, "filledQty") > 0)
+        return QStringLiteral("partial");
+    // "PENDING" is in the exchange's book, waits for its trigger, or for the next session.
+    if (word != QLatin1String("PENDING"))
+        return state;
+    const bool next_session = order.value("afterMarketOrder").toBool() && dhan_text(order, "exchangeOrderId").isEmpty();
+    return next_session                                                           ? QStringLiteral("pending")
+           : dhan_text(order, "orderType").startsWith(QLatin1String("STOP_LOSS")) ? QStringLiteral("trigger_pending")
+                                                                                  : QStringLiteral("open");
 }
 
-// Authoritative session check. DhanHQ v2 recommends GET /v2/profile, which
-// returns the account's dhanClientId + tokenValidity for a live token. This is
-// lighter and less prone to spurious errors than repeatedly polling fundlimit,
-// and it logs the raw response so any disconnect is fully diagnosable.
-SessionCheck DhanBroker::validate_session(const BrokerCredentials& creds) {
-    auto resp = BrokerHttp::instance().get(BASE + "/v2/profile", auth_headers(creds));
-    // Redacted: /v2/profile carries the client id/name and account PII.
-    // tokenValidity survives redaction — it is the field expiry bugs need.
-    LOG_DEBUG(TAG, QString("validate_session GET /v2/profile → status=%1 success=%2 body=%3")
-                       .arg(resp.status_code)
-                       .arg(resp.success)
-                       .arg(redact_body(resp.raw_body, 300)));
-
-    // A 200 carrying the client id means the token is live. Parse the real
-    // tokenValidity ("DD/MM/YYYY HH:mm", IST) so the persisted expiry hint is
-    // updated to the broker's actual value instead of our coarse 24h estimate.
-    if (resp.success && (resp.json.contains("dhanClientId") || resp.json.contains("tokenValidity"))) {
-        qint64 exp = 0;
-        const QString tv = resp.json.value("tokenValidity").toString();
-        if (!tv.isEmpty()) {
-            QDateTime dt = QDateTime::fromString(tv, "dd/MM/yyyy HH:mm");
-            if (dt.isValid()) {
-                dt.setTimeZone(ist_zone());
-                exp = dt.toSecsSinceEpoch();
-            }
-        }
-        return {SessionCheck::Status::Valid, exp, QString()};
+QVector<DepthLevel> dhan_levels(const QJsonObject& price, const char* side) {
+    QVector<DepthLevel> levels;
+    const QJsonArray list = price.value("depth").toObject().value(QLatin1String(side)).toArray();
+    for (const QJsonValue& row : list) {
+        const QJsonObject o = row.toObject();
+        if (const double at = dhan_num(o, "price"); at > 0)
+            levels.append({at, qRound(dhan_num(o, "quantity")), qRound(dhan_num(o, "orders"))});
     }
-
-    // Definitive auth failure → expired. Anything else (rate limit, 5xx,
-    // network) is inconclusive — the caller must NOT disconnect on it.
-    if (is_token_expired(resp))
-        return {SessionCheck::Status::Expired, 0,
-                QStringLiteral("[TOKEN_EXPIRED] ") + checked_error(resp, "token invalid/expired")};
-
-    LOG_WARN(TAG, QString("validate_session inconclusive (status=%1) — leaving connection state unchanged")
-                      .arg(resp.status_code));
-    return {SessionCheck::Status::Inconclusive, 0, checked_error(resp, "profile check failed")};
+    return levels;
 }
 
-// ── Auth headers ──────────────────────────────────────────────────────────────
+BrokerQuote dhan_quote(const QJsonObject& o) {
+    const QJsonObject ohlc = o.value("ohlc").toObject();
+    const QVector<DepthLevel> bids = dhan_levels(o, "buy"), asks = dhan_levels(o, "sell");
+    BrokerQuote quote;
+    quote.ltp = dhan_num(o, "last_price");
+    quote.open = dhan_num(ohlc, "open");
+    quote.high = dhan_num(ohlc, "high");
+    quote.low = dhan_num(ohlc, "low");
+    // Its "close" is the day's own once there is one; the change is since the day before.
+    const double change = dhan_num(o, "net_change");
+    quote.close = change != 0 ? std::round((quote.ltp - change) * 1e4) / 1e4 : dhan_num(ohlc, "close");
+    quote.volume = dhan_num(o, "volume");
+    quote.oi = qRound64(dhan_num(o, "oi"));
+    quote.timestamp = dhan_epoch(dhan_text(o, "last_trade_time"), QStringLiteral("dd/MM/yyyy HH:mm:ss")) * 1000;
+    if (!bids.isEmpty()) {
+        quote.bid = bids.first().price;
+        quote.bid_size = bids.first().quantity;
+    }
+    if (!asks.isEmpty()) {
+        quote.ask = asks.first().price;
+        quote.ask_size = asks.first().quantity;
+    }
+    return quote;
+}
+
+// {"accessToken", "expiryTime": "2025-01-01T09:00:00.000"}: a session just opened
+TokenExchangeResponse dhan_new_session(const QString& client_id, const QJsonObject& answer) {
+    const qint64 until = dhan_epoch(dhan_text(answer, "expiryTime").left(19), QStringLiteral("yyyy-MM-ddTHH:mm:ss"));
+    LOG_INFO(kDhanTag, logf("Broker sign-in succeeded", {{"broker", kDhanId}}));
+    return {.success = true,
+            .access_token = dhan_text(answer, "accessToken"),
+            .user_id = client_id,
+            .additional_data = with_token_expiry({}, until > 0 ? until : rolling_expiry_epoch(24))};
+}
+
+TokenExchangeResponse dhan_no_session(const QString& why) {
+    LOG_ERROR(kDhanTag, logf("Broker sign-in failed", {{"broker", kDhanId}, {"error", why}}));
+    return {.success = false, .error = why};
+}
+
+} // namespace
+
 QMap<QString, QString> DhanBroker::auth_headers(const BrokerCredentials& creds) const {
     return {{"access-token", creds.access_token},
             {"client-id", creds.api_key},
-            {"Content-Type", "application/json"},
+            {"dhanClientId", creds.api_key},
             {"Accept", "application/json"}};
 }
 
-// ── Token Exchange ─────────────────────────────────────────────────────────────
-// Dhan uses direct token entry — user copies access token from Dhan web console.
-// api_key   = Client ID
-// api_secret = Access Token (long JWT)
-// auth_code  = unused
+ApiResponse<QJsonValue> DhanBroker::ask(const BrokerCredentials& creds, const char* method, const QString& path,
+                                        const QJsonObject& body) const {
+    const auto send = [&] {
+        return BrokerHttp::instance().send(
+            QLatin1String(method), QLatin1String(base_url()) + path,
+            body.isEmpty() ? QByteArray() : QJsonDocument(body).toJson(QJsonDocument::Compact),
+            body.isEmpty() ? QString() : QStringLiteral("application/json"), auth_headers(creds));
+    };
+    BrokerHttpResponse resp = send();
+    for (int pause = 1; pause <= 2 && dhan_too_fast(resp); ++pause) { // turned away, not carried out
+        QThread::sleep(pause);
+        resp = send();
+    }
+    const QJsonDocument answer = QJsonDocument::fromJson(resp.raw_body.toUtf8());
+    if (resp.success && !answer.isNull() && dhan_error_code(resp.json).isEmpty() &&
+        dhan_text(resp.json, "errorType").isEmpty())
+        return {true, answer.isArray() ? QJsonValue(answer.array()) : QJsonValue(answer.object())};
+    const QString reason = dhan_reason(resp);
+    return {false, std::nullopt, dhan_session_over(resp) ? "[TOKEN_EXPIRED] " + reason : http_failure(resp, reason)};
+}
+
+ApiResponse<QJsonArray> DhanBroker::rows(const BrokerCredentials& creds, const QString& path) const {
+    // "No holdings available" is an error there.
+    static const QRegularExpression kNone(QStringLiteral("(^|: )No (\\w+ )?(holdings|positions|orders|trades)\\b"),
+                                          QRegularExpression::CaseInsensitiveOption);
+    const auto answer = ask(creds, "GET", path);
+    if (!answer.success || !answer.data)
+        return kNone.match(answer.error).hasMatch() ? ApiResponse<QJsonArray>{true, QJsonArray()}
+                                                    : ApiResponse<QJsonArray>{false, std::nullopt, answer.error};
+    const QJsonValue list = answer.data->isArray() ? *answer.data : answer.data->toObject().value("data");
+    if (!list.isArray())
+        return {false, std::nullopt, "Dhan gave no readable answer."};
+    return {true, list.toArray()};
+}
+
+// ── Session ─────────────────────────────────────────────────────────────────
+
+TokenExchangeResponse DhanBroker::session_of(const QString& client_id, const QString& token) const {
+    BrokerCredentials creds;
+    creds.api_key = client_id;
+    creds.access_token = token;
+    const auto profile = ask(creds, "GET", "/v2/profile");
+    if (!profile.success || !profile.data)
+        return dhan_no_session(profile.error.startsWith(QLatin1String("[TOKEN_EXPIRED]"))
+                                   ? "Dhan does not accept this access token. Make a new one at web.dhan.co: they are "
+                                     "good for 24 hours."
+                                   : profile.error);
+    const QString owner = dhan_text(profile.data->toObject(), "dhanClientId");
+    if (!owner.isEmpty() && owner != client_id)
+        return dhan_no_session("This access token belongs to the client id " + owner + ". Enter that one with it.");
+    TokenExchangeResponse session = dhan_new_session(client_id, {{"accessToken", token}});
+    const qint64 until =
+        dhan_epoch(dhan_text(profile.data->toObject(), "tokenValidity"), QStringLiteral("dd/MM/yyyy HH:mm"));
+    if (until > 0)
+        session.additional_data = with_token_expiry({}, until);
+    return session;
+}
+
 TokenExchangeResponse DhanBroker::exchange_token(const QString& api_key, const QString& api_secret,
                                                  const QString& /*auth_code*/) {
-    if (api_key.trimmed().isEmpty()) {
-        return {.success = false, .error = "Client ID is required"};
-    }
-    if (api_secret.trimmed().isEmpty() || api_secret.length() < 20) {
-        return {.success = false, .error = "Access token appears invalid (too short)"};
-    }
-
-    // Validate by calling fundlimit — lightweight auth check
-    QMap<QString, QString> hdrs = {{"access-token", api_secret},
-                                   {"client-id", api_key},
-                                   {"Content-Type", "application/json"},
-                                   {"Accept", "application/json"}};
-    auto resp = BrokerHttp::instance().get(BASE + "/v2/fundlimit", hdrs);
-
-    if (is_token_expired(resp)) {
-        return {.success = false, .error = "[TOKEN_EXPIRED] Access token is invalid or expired"};
-    }
-    // Accept any non-auth error (market closed, etc.) as token valid.
-    // Dhan v2 access tokens are valid for 24h from generation (rolling window).
-    // The live validation sweep is the authoritative guard; this expiry is only
-    // a startup hint so a token isn't shown green long after it has lapsed.
-    const QString extra = with_token_expiry({}, rolling_expiry_epoch(24));
-    LOG_INFO(TAG, "Token exchange OK"); // don't log client_id (P14)
-    return {.success = true, .access_token = api_secret, .user_id = api_key, .additional_data = extra};
+    const QString client_id = api_key.trimmed(), entry = api_secret.trimmed();
+    if (client_id.isEmpty() || entry.isEmpty())
+        return dhan_no_session(QStringLiteral("Enter your client id and an access token from web.dhan.co."));
+    if (!entry.contains(QLatin1String(":::")))
+        return session_of(client_id, entry);
+    const TotpEntry totp = totp_entry(entry.section(QStringLiteral(":::"), 1));
+    if (totp.code.isEmpty())
+        return dhan_no_session(
+            QStringLiteral("Enter your PIN, then ::: and the six digits your authenticator app shows "
+                           "now, or the secret it was set up with."));
+    const auto encoded = [](const QString& text) { return QString::fromLatin1(QUrl::toPercentEncoding(text)); };
+    const auto resp = BrokerHttp::instance().send(
+        "POST",
+        QStringLiteral("https://auth.dhan.co/app/generateAccessToken?dhanClientId=%1&pin=%2&totp=%3")
+            .arg(encoded(client_id), encoded(entry.section(QStringLiteral(":::"), 0, 0).trimmed()), totp.code),
+        {}, {}, {{"Accept", "application/json"}});
+    if (dhan_text(resp.json, "accessToken").isEmpty())
+        return dhan_no_session(dhan_reason(resp));
+    return dhan_new_session(client_id, resp.json);
 }
 
-// ── Place Order ───────────────────────────────────────────────────────────────
-// POST /v2/orders
+TokenExchangeResponse DhanBroker::refresh_session(const BrokerCredentials& creds) {
+    if (creds.api_secret.contains(QLatin1String(":::"))) {
+        if (!totp_entry(creds.api_secret.section(QStringLiteral(":::"), 1)).from_secret)
+            return {.success = false, .error = "Dhan's sessions last a day. Sign in with a new code."};
+        return exchange_token(creds.api_key, creds.api_secret, {});
+    }
+    // A token made at web.dhan.co can be renewed as long as it is good.
+    const auto renewed = ask(creds, "GET", "/v2/RenewToken");
+    const QJsonObject answer = renewed.data.value_or(QJsonValue()).toObject();
+    if (dhan_text(answer, "accessToken").isEmpty())
+        return {.success = false, .error = renewed.success ? "Dhan gave no new access token." : renewed.error};
+    return dhan_new_session(creds.api_key, answer);
+}
+
+SessionCheck DhanBroker::validate_session(const BrokerCredentials& creds) {
+    const auto profile = ask(creds, "GET", "/v2/profile");
+    if (!profile.success || !profile.data)
+        return {profile.error.startsWith(QLatin1String("[TOKEN_EXPIRED]")) ? SessionCheck::Status::Expired
+                                                                           : SessionCheck::Status::Inconclusive,
+                0, profile.error};
+    return {SessionCheck::Status::Valid,
+            dhan_epoch(dhan_text(profile.data->toObject(), "tokenValidity"), QStringLiteral("dd/MM/yyyy HH:mm")),
+            {}};
+}
+
+// ── Orders ──────────────────────────────────────────────────────────────────
+
+ApiResponse<QJsonObject> DhanBroker::order_row(const BrokerCredentials& creds, const QString& order_id) const {
+    const auto answer = ask(creds, "GET", "/v2/orders/" + order_id);
+    if (!answer.success)
+        return {false, std::nullopt, answer.error};
+    const QJsonObject row = dhan_object(*answer.data);
+    if (dhan_text(row, "orderId") != order_id)
+        return {false, std::nullopt, "Dhan has no order " + order_id + " today."};
+    return {true, row};
+}
+
 OrderPlaceResponse DhanBroker::place_order(const BrokerCredentials& creds, const UnifiedOrder& order) {
-    const QString sec_id = lookup_security_id(order.symbol, order.exchange, creds.broker_id);
-    if (sec_id.isEmpty())
-        return {false, "", "Security ID not found for " + order.exchange + ":" + order.symbol};
+    const auto listing = broker_listing(order.symbol, order.exchange, kDhanId);
+    if (!listing)
+        return {false, {}, no_listing_reason(order.symbol, order.exchange, kDhanId, kDhanName)};
+    if (const QString problem = dhan_trade_problem(*listing, order.product_type); !problem.isEmpty())
+        return {false, {}, problem};
+    const QString validity = order.validity.isEmpty() ? QStringLiteral("DAY") : order.validity.toUpper();
+    if (validity != QLatin1String("DAY") && validity != QLatin1String("IOC"))
+        return {false, {}, "Dhan takes DAY and IOC orders, not " + validity + '.'};
+    const DhanTerms terms = dhan_terms(*listing, order.side, order.order_type, order.price, order.stop_price);
+    if (!terms.problem.isEmpty())
+        return {false, {}, terms.problem};
 
-    QJsonObject body;
+    const QString reference = client_order_ref_for(order, 25);
+    QJsonObject body = terms.fields;
     body["dhanClientId"] = creds.api_key;
+    body["correlationId"] = reference;
     body["transactionType"] = order.side == OrderSide::Buy ? "BUY" : "SELL";
-    body["exchangeSegment"] = dhan_exchange(order.exchange);
-    body["productType"] = dhan_enum_map().product_or(order.product_type, "INTRADAY");
-    body["orderType"] = dhan_enum_map().order_type_or(order.order_type, "MARKET");
-    body["validity"] = order.validity.isEmpty() ? "DAY" : order.validity;
-    body["securityId"] = sec_id;
-    body["quantity"] = static_cast<int>(order.quantity);
-    body["price"] = order.price;
-    body["triggerPrice"] = order.stop_price;
+    body["exchangeSegment"] = dhan_segment(*listing);
+    body["productType"] = dhan_product(order.product_type);
+    body["validity"] = validity;
+    body["securityId"] = QString::number(listing->instrument_token);
+    body["quantity"] = qRound64(order.quantity); // of a commodity: lots, as in its list
     body["disclosedQuantity"] = 0;
-    // Stable per order intent (UnifiedOrder::client_order_id) so a retry after an 8s
-    // client-side timeout carries the same reference (see BrokerClientOrderId.h).
-    // Dhan caps correlationId at 25 chars.
-    body["correlationId"] = client_order_ref_for(order, 25);
+    body["afterMarketOrder"] = order.amo;
     if (order.amo)
-        body["afterMarketOrder"] = true;
-
-    auto resp = BrokerHttp::instance().post_json(BASE + "/v2/orders", body, auth_headers(creds));
-
-    if (!resp.success || resp.json.value("errorType").toString().length() > 0) {
-        const QString err = checked_error(resp, "place_order failed");
-        LOG_ERROR(TAG, logf("Order placement failed", {{"venue", "dhan"},
-                                                       {"symbol", order.symbol},
-                                                       {"status", resp.status_code},
-                                                       {"error", err}}));
-        return {false, "", err};
+        body["amoTime"] = "OPEN"; // goes to the exchange when the market opens
+    const auto answer = ask(creds, "POST", "/v2/orders", body);
+    QJsonObject placed = dhan_object(answer.data.value_or(QJsonValue()));
+    // No answer in time says nothing about the order: look whether it is there.
+    if (dhan_text(placed, "orderId").isEmpty() && (answer.success || answer_lost(answer.error)))
+        placed = dhan_object(ask(creds, "GET", "/v2/orders/external/" + reference).data.value_or(QJsonValue()));
+    const QString order_id = dhan_text(placed, "orderId");
+    if (order_id.isEmpty())
+        return {false,
+                {},
+                answer.success ? "Dhan gave no number for the order: outcome unknown. Look in the order book."
+                               : answer.error};
+    if (order_state(dhan_text(placed, "orderStatus")) == QLatin1String("rejected")) {
+        const QString why = dhan_text(order_row(creds, order_id).data.value_or(QJsonObject()), "omsErrorDescription");
+        return {false, order_id, why.isEmpty() ? QStringLiteral("Dhan rejected the order.") : why};
     }
-
-    const QString order_id = resp.json.value("orderId").toString();
-    // The order audit trail is written centrally (UnifiedTrading); adapter detail only.
-    LOG_DEBUG(TAG, logf("Order placed", {{"venue", "dhan"}, {"symbol", order.symbol}, {"order_id", order_id}}));
-    return {true, order_id, ""};
+    return {true, order_id, {}, terms.note};
 }
 
-// ── Modify Order ──────────────────────────────────────────────────────────────
-// PUT /v2/orders/{orderId}
-ApiResponse<QJsonObject> DhanBroker::modify_order(const BrokerCredentials& creds, const QString& order_id,
-                                                  const QJsonObject& mods) {
-    int64_t ts = now_ts();
-
-    // The modify body is a full replace: a field the caller did not name used to go out as
-    // 0 (a stop-loss order's triggerPrice, the quantity of a price-only edit) or "DAY" (an
-    // IOC order's validity). The terminal's modify callers send only {quantity, price}, so
-    // read the resting order (GET /v2/orders/{orderId}) and keep its values for the rest.
-    QJsonObject resting;
-    if (!mods.contains("quantity") || !mods.contains("price") || !mods.contains("trigger_price") ||
-        !mods.contains("validity")) {
-        auto cur = BrokerHttp::instance().get(BASE + "/v2/orders/" + order_id, auth_headers(creds));
-        if (cur.success && cur.json.value("errorType").toString().isEmpty()) {
-            resting = cur.json;
-            if (resting.isEmpty()) { // some deployments return a one-element array
-                const auto arr = QJsonDocument::fromJson(cur.raw_body.toUtf8()).array();
-                if (!arr.isEmpty())
-                    resting = arr.first().toObject();
-            }
-        }
-    }
-    auto resting_num = [&resting](const char* key) { return resting.value(QLatin1String(key)).toVariant().toDouble(); };
-
-    QJsonObject body;
+OrderPlaceResponse DhanBroker::change_order(const BrokerCredentials& creds, const OrderChange& change) {
+    const auto refuse = [&change](const QString& why) { return OrderPlaceResponse{false, change.now.order_id, why}; };
+    const auto listing = broker_listing(change.now.symbol, change.now.exchange, kDhanId);
+    if (!listing)
+        return refuse(no_listing_reason(change.now.symbol, change.now.exchange, kDhanId, kDhanName));
+    const auto now = order_row(creds, change.now.order_id);
+    if (!now.success)
+        return refuse(now.error);
+    const QString leg = dhan_text(*now.data, "legName");
+    if (leg == QLatin1String("TARGET_LEG") || leg == QLatin1String("STOP_LOSS_LEG"))
+        return refuse(QStringLiteral("Change the stop or the target of a super order in Dhan's own app."));
+    const auto side = order_side_from_str(dhan_text(*now.data, "transactionType"));
+    if (!side)
+        return refuse(QStringLiteral("Dhan does not say whether this order buys or sells."));
+    const DhanTerms terms = dhan_terms(*listing, *side, change.type, change.price, change.stop_price);
+    if (!terms.problem.isEmpty())
+        return refuse(terms.problem);
+    QJsonObject body = terms.fields; // it replaces the whole order
     body["dhanClientId"] = creds.api_key;
-    body["orderId"] = order_id;
-    body["orderType"] = mods.value("order_type").toString(resting.value("orderType").toString("LIMIT"));
-    body["legName"] = "ENTRY_LEG";
-    body["quantity"] = mods.contains("quantity") ? mods.value("quantity").toInt(0)
-                                                 : static_cast<int>(resting_num("quantity"));
-    body["price"] = mods.contains("price") ? mods.value("price").toDouble(0) : resting_num("price");
-    body["triggerPrice"] =
-        mods.contains("trigger_price") ? mods.value("trigger_price").toDouble(0) : resting_num("triggerPrice");
-    body["disclosedQuantity"] = mods.value("disclosed_quantity").toInt(0);
-    body["validity"] = mods.value("validity").toString(resting.value("validity").toString("DAY"));
-
-    auto resp = BrokerHttp::instance().put_json(BASE + "/v2/orders/" + order_id, body, auth_headers(creds));
-    if (!resp.success || resp.json.value("errorType").toString().length() > 0)
-        return {false, std::nullopt, checked_error(resp, "modify_order failed"), ts};
-    return {true, resp.json, "", ts};
+    body["orderId"] = change.now.order_id;
+    body["legName"] = "NA";
+    body["quantity"] = qRound64(change.quantity); // what has filled included
+    body["disclosedQuantity"] = qRound64(dhan_num(*now.data, "disclosedQuantity"));
+    body["validity"] = dhan_text(*now.data, "validity");
+    const auto answer = ask(creds, "PUT", "/v2/orders/" + change.now.order_id, body);
+    if (!answer.success)
+        return refuse(answer.error);
+    const QJsonObject changed = dhan_object(*answer.data);
+    if (order_state(dhan_text(changed, "orderStatus")) == QLatin1String("rejected"))
+        return refuse(QStringLiteral("Dhan rejected the change."));
+    const QString order_id = dhan_text(changed, "orderId");
+    return {true, order_id.isEmpty() ? change.now.order_id : order_id, {}, terms.note};
 }
 
-// ── Cancel Order ──────────────────────────────────────────────────────────────
-// DELETE /v2/orders/{orderId}
 ApiResponse<QJsonObject> DhanBroker::cancel_order(const BrokerCredentials& creds, const QString& order_id) {
-    int64_t ts = now_ts();
-    auto resp = BrokerHttp::instance().del(BASE + "/v2/orders/" + order_id, auth_headers(creds));
-    if (!resp.success || resp.json.value("errorType").toString().length() > 0)
-        return {false, std::nullopt, checked_error(resp, "cancel_order failed"), ts};
-    return {true, resp.json, "", ts};
+    const auto answer = ask(creds, "DELETE", "/v2/orders/" + order_id);
+    if (!answer.success)
+        return {false, std::nullopt, answer.error};
+    return {true, dhan_object(*answer.data)};
 }
 
-// ── Get Orders ────────────────────────────────────────────────────────────────
-// GET /v2/orders — returns array directly (not wrapped in data object)
 ApiResponse<QVector<BrokerOrderInfo>> DhanBroker::get_orders(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-    auto resp = BrokerHttp::instance().get(BASE + "/v2/orders", auth_headers(creds));
-
-    if (!resp.success || resp.json.value("errorType").toString().length() > 0)
-        return {false, std::nullopt, checked_error(resp, "get_orders failed"), ts};
-
-    // Response is a JSON array at root level — parse raw_body as array
-    QJsonParseError err;
-    auto doc = QJsonDocument::fromJson(resp.raw_body.toUtf8(), &err);
-    QJsonArray arr;
-    if (doc.isArray())
-        arr = doc.array();
-    else if (resp.json.contains("data"))
-        arr = resp.json.value("data").toArray();
-
+    static const QHash<QString, OrderType> kTypes{{"LIMIT", OrderType::Limit},
+                                                  {"MARKET", OrderType::Market},
+                                                  {"STOP_LOSS", OrderType::StopLossLimit},
+                                                  {"STOP_LOSS_MARKET", OrderType::StopLoss}};
+    const auto book = rows(creds, "/v2/orders");
+    if (!book.success)
+        return {false, std::nullopt, book.error};
     QVector<BrokerOrderInfo> orders;
-    orders.reserve(arr.size());
-    for (const auto& v : arr) {
-        auto o = v.toObject();
+    for (const QJsonValue& row : *book.data) {
+        const QJsonObject o = row.toObject();
+        const ListingName name = dhan_app_name(o);
+        const auto side = order_side_from_str(dhan_text(o, "transactionType"));
+        const QString type = dhan_text(o, "orderType");
+        const auto known_type = kTypes.constFind(type);
         BrokerOrderInfo info;
-        info.order_id = o.value("orderId").toString();
-        info.symbol = o.value("tradingSymbol").toString();
-        info.exchange = canonical_exchange(o.value("exchangeSegment").toString());
-        info.side = o.value("transactionType").toString().toLower();
-        info.order_type = o.value("orderType").toString();
-        info.product_type = o.value("productType").toString();
-        info.quantity = o.value("quantity").toDouble();
-        info.price = o.value("price").toDouble();
-        info.trigger_price = o.value("triggerPrice").toDouble();
-        info.filled_qty = o.value("filledQty").toDouble();
-        info.avg_price = o.value("averageTradedPrice").toDouble();
-        info.status = o.value("orderStatus").toString().toLower();
-        info.timestamp = o.value("updateTime").toString();
-        info.message = o.value("omsErrorDescription").toString();
+        info.order_id = dhan_text(o, "orderId");
+        info.exchange_order_id = dhan_text(o, "exchangeOrderId");
+        info.symbol = name.symbol;
+        info.exchange = name.exchange;
+        info.side = side ? QLatin1String(order_side_str(*side)) : dhan_text(o, "transactionType");
+        info.order_type = known_type == kTypes.cend() ? type : QLatin1String(order_type_str(*known_type));
+        info.product_type = dhan_product_name(dhan_text(o, "productType"));
+        info.quantity = dhan_num(o, "quantity");
+        info.price = dhan_num(o, "price");
+        info.trigger_price = info.stop_price = dhan_num(o, "triggerPrice");
+        info.filled_qty = dhan_num(o, "filledQty");
+        info.avg_price = dhan_num(o, "averageTradedPrice");
+        info.status = dhan_order_state(o);
+        info.timestamp = dhan_iso_time(dhan_text(o, "createTime"));
+        if (order_is_done(info.status) && info.status != QLatin1String("filled"))
+            info.message = dhan_text(o, "omsErrorDescription");
         orders.append(info);
     }
-    return {true, orders, "", ts};
+    return {true, orders};
 }
 
-// ── Get Trade Book ────────────────────────────────────────────────────────────
-// GET /v2/trades
-ApiResponse<QJsonObject> DhanBroker::get_trade_book(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-    auto resp = BrokerHttp::instance().get(BASE + "/v2/trades", auth_headers(creds));
-    if (!resp.success || resp.json.value("errorType").toString().length() > 0)
-        return {false, std::nullopt, checked_error(resp, "get_trade_book failed"), ts};
-    return {true, resp.json, "", ts};
-}
-
-// ── LTP hydration ─────────────────────────────────────────────────────────────
-// Positions/holdings responses carry no price field. Batch-fetch last prices via
-// POST /v2/marketfeed/ltp (same endpoint as get_quotes) using the securityIds the
-// rows themselves carry, keyed "<segment>:<securityId>". Best-effort: on any
-// failure the map stays empty and rows keep ltp = 0 (never fabricate prices).
-static QMap<QString, double> fetch_ltp_by_security_id(const QMap<QString, QString>& headers,
-                                                      const QMap<QString, QJsonArray>& ids_by_segment) {
-    QMap<QString, double> ltp_map;
-    if (ids_by_segment.isEmpty())
-        return ltp_map;
-
-    QJsonObject body;
-    for (auto it = ids_by_segment.constBegin(); it != ids_by_segment.constEnd(); ++it)
-        body[it.key()] = it.value();
-
-    auto resp = BrokerHttp::instance().post_json(BASE + "/v2/marketfeed/ltp", body, headers);
-    if (!resp.success || resp.json.value("errorType").toString().length() > 0)
-        return ltp_map;
-
-    // Response: {"data": {"NSE_EQ": {"12345": {"last_price": 500.0}}}}
-    const auto data = resp.json.value("data").toObject();
-    for (auto seg_it = data.constBegin(); seg_it != data.constEnd(); ++seg_it) {
-        const auto tokens = seg_it.value().toObject();
-        for (auto tok_it = tokens.constBegin(); tok_it != tokens.constEnd(); ++tok_it)
-            ltp_map[seg_it.key() + ":" + tok_it.key()] = tok_it.value().toObject().value("last_price").toDouble();
+ApiResponse<QVector<BrokerFill>> DhanBroker::get_fills(const BrokerCredentials& creds) {
+    const auto book = rows(creds, "/v2/trades");
+    if (!book.success)
+        return {false, std::nullopt, book.error};
+    QVector<BrokerFill> fills;
+    for (const QJsonValue& row : *book.data) {
+        const QJsonObject o = row.toObject();
+        const auto side = order_side_from_str(dhan_text(o, "transactionType"));
+        if (!side)
+            continue;
+        const ListingName name = dhan_app_name(o);
+        BrokerFill fill;
+        fill.fill_id = dhan_text(o, "exchangeTradeId");
+        fill.order_id = dhan_text(o, "orderId");
+        fill.symbol = name.symbol;
+        fill.exchange = name.exchange;
+        fill.product_type = dhan_product_name(dhan_text(o, "productType"));
+        fill.side = *side;
+        fill.quantity = dhan_num(o, "tradedQuantity");
+        fill.price = dhan_num(o, "tradedPrice");
+        fill.timestamp = dhan_iso_time(dhan_text(o, "exchangeTime"));
+        fills.append(fill);
     }
-    return ltp_map;
+    return {true, fills};
 }
 
-// ── Get Positions ─────────────────────────────────────────────────────────────
-// GET /v2/positions — returns array directly
+// ── Portfolio ───────────────────────────────────────────────────────────────
+
 ApiResponse<QVector<BrokerPosition>> DhanBroker::get_positions(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-    auto resp = BrokerHttp::instance().get(BASE + "/v2/positions", auth_headers(creds));
-
-    if (!resp.success || resp.json.value("errorType").toString().length() > 0)
-        return {false, std::nullopt, checked_error(resp, "get_positions failed"), ts};
-
-    QJsonParseError err;
-    auto doc = QJsonDocument::fromJson(resp.raw_body.toUtf8(), &err);
-    QJsonArray arr;
-    if (doc.isArray())
-        arr = doc.array();
-
+    const auto list = rows(creds, "/v2/positions");
+    if (!list.success)
+        return {false, std::nullopt, list.error};
     QVector<BrokerPosition> positions;
-    positions.reserve(arr.size());
-    QVector<QString> ltp_keys; // parallel to positions: "<segment>:<securityId>"
-    QMap<QString, QJsonArray> ids_by_segment;
-    for (const auto& v : arr) {
-        auto p = v.toObject();
-        double qty = p.value("netQty").toDouble();
-        if (qty == 0.0)
+    for (const QJsonValue& row : *list.data) {
+        const QJsonObject o = row.toObject();
+        const double booked = dhan_num(o, "realizedProfit"), open = dhan_num(o, "unrealizedProfit");
+        BrokerPosition p;
+        p.quantity = dhan_num(o, "netQty");
+        if (p.quantity == 0 && booked == 0)
             continue;
-
-        BrokerPosition pos;
-        pos.symbol = p.value("tradingSymbol").toString();
-        pos.exchange = canonical_exchange(p.value("exchangeSegment").toString());
-        pos.product_type = p.value("productType").toString();
-        pos.quantity = qty;
-        // Dhan v2 positions response uses buyAvg/sellAvg (not avgCostPrice).
-        // Pick the side that has volume — for net-long use buyAvg, for net-short sellAvg.
-        const double buy_avg = p.value("buyAvg").toDouble();
-        const double sell_avg = p.value("sellAvg").toDouble();
-        pos.avg_price = qty > 0 ? buy_avg : sell_avg;
-        if (pos.avg_price == 0.0) // older deployments do return avgCostPrice
-            pos.avg_price = p.value("avgCostPrice").toDouble();
-        // Positions don't carry an LTP field — hydrated below via /v2/marketfeed/ltp
-        // using the row's own securityId + exchangeSegment.
-        pos.ltp = 0.0;
-        pos.pnl = p.value("unrealizedProfit").toDouble();
-        // Dhan reports no day P&L for positions. realizedProfit is P&L already
-        // booked on closed quantity, not today's move — leave day_pnl unset (0 =
-        // not reported) so the UI shows n/a instead of a misleading figure.
-        pos.day_pnl = 0.0;
-        pos.side = qty > 0 ? "LONG" : "SHORT";
-        pos.pnl_pct = 0.0;
-        const QString seg = p.value("exchangeSegment").toString();
-        const QString sec_id = p.value("securityId").toVariant().toString();
-        ltp_keys.append(seg + ":" + sec_id);
-        if (!seg.isEmpty() && !sec_id.isEmpty())
-            ids_by_segment[seg].append(sec_id);
-        positions.append(pos);
+        const ListingName name = dhan_app_name(o);
+        p.symbol = name.symbol;
+        p.exchange = name.exchange;
+        p.product_type = dhan_product_name(dhan_text(o, "productType"));
+        p.side = p.quantity > 0 ? "LONG" : p.quantity < 0 ? "SHORT" : "";
+        p.avg_price = dhan_num(o, p.quantity < 0 ? "sellAvg" : "buyAvg");
+        if (!(p.avg_price > 0))
+            p.avg_price = dhan_num(o, "costPrice");
+        p.pnl = booked + open;
+        if (p.quantity != 0 && p.avg_price > 0 && !o.value("crossCurrency").toBool()) {
+            // It gives no last price, but what the position has made at it. Commodities and currencies are
+            // counted in lots; what a lot is worth is in "multiplier".
+            const bool lots = p.exchange == QLatin1String("MCX") || p.exchange == QLatin1String("NCO") ||
+                              p.exchange == QLatin1String("CDS") || p.exchange == QLatin1String("BCD");
+            p.multiplier = lots ? std::max(1.0, dhan_num(o, "multiplier")) : 1.0;
+            p.ltp = p.avg_price + open / (p.quantity * p.multiplier);
+            p.pnl_pct = (p.ltp - p.avg_price) / p.avg_price * (p.quantity > 0 ? 100.0 : -100.0);
+        }
+        // What a position carried over from yesterday made today, it does not say. Not known is not zero.
+        if (o.contains("carryForwardBuyQty") && dhan_num(o, "carryForwardBuyQty") == 0 &&
+            dhan_num(o, "carryForwardSellQty") == 0)
+            p.day_pnl = p.pnl;
+        positions.append(p);
     }
-
-    // Hydrate live LTP so MTM/pnl_pct aren't silently 0 (best-effort, read-only).
-    const auto ltp_map = fetch_ltp_by_security_id(auth_headers(creds), ids_by_segment);
-    for (int i = 0; i < positions.size(); ++i) {
-        const double ltp = ltp_map.value(ltp_keys.at(i), 0.0);
-        if (ltp <= 0.0)
-            continue;
-        auto& pos = positions[i];
-        pos.ltp = ltp;
-        if (pos.avg_price > 0.0)
-            pos.pnl_pct = ((pos.ltp - pos.avg_price) / pos.avg_price) * 100.0;
-        if (pos.pnl == 0.0) // keep broker-reported MTM when present
-            pos.pnl = (pos.ltp - pos.avg_price) * pos.quantity;
-    }
-    return {true, positions, "", ts};
+    return {true, positions};
 }
 
-// ── Get Holdings ──────────────────────────────────────────────────────────────
-// GET /v2/holdings — returns array directly
 ApiResponse<QVector<BrokerHolding>> DhanBroker::get_holdings(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-    auto resp = BrokerHttp::instance().get(BASE + "/v2/holdings", auth_headers(creds));
-
-    // Dhan reports "account has no holdings" as an ERROR envelope ("No holdings
-    // available") rather than an empty array — surface it as a successful empty
-    // result so a connected account isn't flagged as a failed fetch.
-    if (!is_token_expired(resp) && resp.raw_body.contains("No holdings available", Qt::CaseInsensitive))
-        return {true, QVector<BrokerHolding>{}, "", ts};
-
-    if (!resp.success || resp.json.value("errorType").toString().length() > 0)
-        return {false, std::nullopt, checked_error(resp, "get_holdings failed"), ts};
-
-    QJsonParseError err;
-    auto doc = QJsonDocument::fromJson(resp.raw_body.toUtf8(), &err);
-    QJsonArray arr;
-    if (doc.isArray())
-        arr = doc.array();
-
+    const auto list = rows(creds, "/v2/holdings");
+    if (!list.success)
+        return {false, std::nullopt, list.error};
     QVector<BrokerHolding> holdings;
-    holdings.reserve(arr.size());
-    QVector<QString> ltp_keys; // parallel to holdings: "<segment>:<securityId>"
-    QMap<QString, QJsonArray> ids_by_segment;
-    for (const auto& v : arr) {
-        auto h = v.toObject();
-        BrokerHolding holding;
-        holding.symbol = h.value("tradingSymbol").toString();
-        holding.exchange = h.value("exchange").toString();
-        holding.quantity = h.value("totalQty").toDouble();
-        holding.avg_price = h.value("avgCostPrice").toDouble();
-        // /v2/holdings does NOT return an LTP field — hydrated below via
-        // /v2/marketfeed/ltp using the row's own securityId.
-        holding.ltp = 0.0;
-        holding.invested_value = holding.quantity * holding.avg_price;
-        holding.current_value = 0.0;
-        holding.pnl = 0.0;
-        holding.pnl_pct = 0.0;
-        // Holdings carry a plain exchange ("NSE"/"BSE"/"ALL") — quote on the
-        // matching equity segment (dhan_exchange defaults unknowns to NSE_EQ).
-        const QString seg = dhan_exchange(holding.exchange);
-        const QString sec_id = h.value("securityId").toVariant().toString();
-        ltp_keys.append(seg + ":" + sec_id);
-        if (!sec_id.isEmpty())
-            ids_by_segment[seg].append(sec_id);
-        holdings.append(holding);
-    }
-
-    // Hydrate live LTP and derive value/P&L — previously left 0, so holdings views
-    // without a live-quote subscription showed ₹0 value/P&L for real positions.
-    const auto ltp_map = fetch_ltp_by_security_id(auth_headers(creds), ids_by_segment);
-    for (int i = 0; i < holdings.size(); ++i) {
-        const double ltp = ltp_map.value(ltp_keys.at(i), 0.0);
-        if (ltp <= 0.0)
+    for (const QJsonValue& row : *list.data) {
+        const QJsonObject o = row.toObject();
+        BrokerHolding h;
+        // Pledged ones and those still on their way included ("T1 qty + Delivered qty"). Whether today's sales
+        // are still in it, its documentation leaves open.
+        h.quantity = dhan_num(o, "totalQty");
+        if (h.quantity <= 0) // bought with margin trading alone, or sold
+            h.quantity = dhan_num(o, "mtf_qty") + dhan_num(o, "mtf_t1_qty");
+        if (h.quantity <= 0)
             continue;
-        auto& holding = holdings[i];
-        holding.ltp = ltp;
-        holding.current_value = holding.quantity * ltp;
-        holding.pnl = holding.current_value - holding.invested_value;
-        if (holding.invested_value > 0.0)
-            holding.pnl_pct = (holding.pnl / holding.invested_value) * 100.0;
+        const QString exchange = dhan_text(o, "exchange"); // "ALL" for a share that is on both
+        const ListingName name =
+            app_name(dhan_text(o, "tradingSymbol"), exchange == QLatin1String("BSE") ? exchange : QStringLiteral("NSE"),
+                     kDhanId, dhan_text(o, "securityId").toLongLong());
+        h.symbol = name.symbol;
+        h.exchange = name.exchange;
+        h.avg_price = dhan_num(o, "avgCostPrice");
+        h.ltp = dhan_num(o, "lastTradedPrice");
+        h.invested_value = h.quantity * h.avg_price;
+        h.current_value = h.quantity * h.ltp;
+        if (h.ltp > 0 && h.invested_value > 0) { // shares that were given have no cost price
+            h.pnl = h.current_value - h.invested_value;
+            h.pnl_pct = h.pnl / h.invested_value * 100.0;
+        }
+        holdings.append(h);
     }
-    return {true, holdings, "", ts};
+    return {true, holdings};
 }
 
-// ── Get Funds ─────────────────────────────────────────────────────────────────
-// GET /v2/fundlimit
-// NOTE: Dhan API has a typo — field is "availabelBalance" (not "availableBalance")
 ApiResponse<BrokerFunds> DhanBroker::get_funds(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-    auto resp = BrokerHttp::instance().get(BASE + "/v2/fundlimit", auth_headers(creds));
-
-    if (!resp.success || resp.json.value("errorType").toString().length() > 0)
-        return {false, std::nullopt, checked_error(resp, "get_funds failed"), ts};
-
+    const auto answer = ask(creds, "GET", "/v2/fundlimit");
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
+    const QJsonObject o = answer.data->toObject();
+    if (!o.contains("availabelBalance")) // as Dhan spells it
+        return {false, std::nullopt, "Dhan gave no funds."};
     BrokerFunds funds;
-    funds.available_balance = resp.json.value("availabelBalance").toDouble(); // intentional typo
-    funds.used_margin = resp.json.value("utilizedAmount").toDouble();
+    funds.available_balance = dhan_num(o, "availabelBalance");
+    funds.used_margin = dhan_num(o, "utilizedAmount");
+    funds.collateral = dhan_num(o, "collateralAmount");
     funds.total_balance = funds.available_balance + funds.used_margin;
-    funds.collateral = resp.json.value("collateralAmount").toDouble();
-    funds.raw_data = resp.json;
-    return {true, funds, "", ts};
+    funds.raw_data = o;
+    return {true, funds};
 }
 
-// ── Get Quotes ────────────────────────────────────────────────────────────────
-// POST /v2/marketfeed/ltp
-// Body: {"NSE_EQ": [securityId1, securityId2], "BSE_EQ": [...]}
+// ── Prices ──────────────────────────────────────────────────────────────────
+
+ApiResponse<QHash<QString, QJsonObject>> DhanBroker::live_prices(const BrokerCredentials& creds,
+                                                                 const QVector<Instrument>& listings) const {
+    QHash<QString, QJsonObject> found;
+    QString error;
+    // Its documentation no longer has currencies. They are asked for by themselves, so that a refusal
+    // costs no other price.
+    for (const bool currencies : {false, true}) {
+        QVector<Instrument> wanted;
+        std::copy_if(listings.begin(), listings.end(), std::back_inserter(wanted), [currencies](const Instrument& l) {
+            return dhan_is_currency(l) == currencies && !dhan_segment(l).isEmpty();
+        });
+        for (qsizetype i = 0; i < wanted.size(); i += kDhanQuotesPerCall) {
+            QMap<QString, QJsonArray> numbers;
+            for (const Instrument& listing : wanted.mid(i, kDhanQuotesPerCall))
+                numbers[dhan_segment(listing)].append(listing.instrument_token);
+            QJsonObject body;
+            for (auto it = numbers.cbegin(); it != numbers.cend(); ++it)
+                body.insert(it.key(), it.value());
+            wait_for_turn(kDhanId + "/quotes/" + creds.api_key, 1050); // one a second
+            const auto answer = ask(creds, "POST", "/v2/marketfeed/quote", body);
+            if (!answer.success) {
+                error = answer.error;
+                continue;
+            }
+            const QJsonObject segments = answer.data->toObject().value("data").toObject();
+            for (auto segment = segments.begin(); segment != segments.end(); ++segment) {
+                const QJsonObject prices = segment.value().toObject();
+                for (auto price = prices.begin(); price != prices.end(); ++price)
+                    found.insert(segment.key() + ':' + price.key(), price.value().toObject());
+            }
+        }
+    }
+    if (found.isEmpty() && !error.isEmpty())
+        return {false, std::nullopt, error};
+    return {true, found};
+}
+
 ApiResponse<QVector<BrokerQuote>> DhanBroker::get_quotes(const BrokerCredentials& creds,
                                                          const QVector<QString>& symbols) {
-    int64_t ts = now_ts();
-    if (symbols.isEmpty()) {
-        return {true, QVector<BrokerQuote>{}, "", ts};
-    }
-
-    // Group securityIds by exchange segment
-    QMap<QString, QJsonArray> by_segment;
-    // Keep a reverse map: segment+securityId → original symbol
-    QMap<QString, QString> id_to_symbol;
-
-    for (const auto& sym : symbols) {
-        QString exch = "NSE", name = sym;
-        if (sym.contains(':')) {
-            exch = sym.section(':', 0, 0);
-            name = sym.section(':', 1);
-        }
-        const QString seg = dhan_exchange(exch);
-        const QString sec_id = lookup_security_id(name, exch, creds.broker_id);
-        if (sec_id.isEmpty())
-            continue;
-        by_segment[seg].append(sec_id);
-        id_to_symbol[seg + ":" + sec_id] = name;
-    }
-
-    if (by_segment.isEmpty())
-        return {false, std::nullopt, "No valid security IDs found", ts};
-
-    // Build request body
-    QJsonObject body;
-    for (auto it = by_segment.constBegin(); it != by_segment.constEnd(); ++it)
-        body[it.key()] = it.value();
-
-    auto resp = BrokerHttp::instance().post_json(BASE + "/v2/marketfeed/ltp", body, auth_headers(creds));
-    if (!resp.success || resp.json.value("errorType").toString().length() > 0)
-        return {false, std::nullopt, checked_error(resp, "get_quotes failed"), ts};
-
-    // Response: {"data": {"NSE_EQ": {"12345": {"last_price": 500.0, ...}}}}
+    const QVector<QuoteTarget> targets = quote_targets(symbols, kDhanId);
+    QVector<Instrument> listings;
+    for (const QuoteTarget& target : targets)
+        listings.append(target.listing);
+    const auto prices = live_prices(creds, listings);
+    if (!prices.success || !prices.data)
+        return {false, std::nullopt, prices.error};
     QVector<BrokerQuote> quotes;
-    const auto data = resp.json.value("data").toObject();
-    for (auto seg_it = data.constBegin(); seg_it != data.constEnd(); ++seg_it) {
-        const QString seg = seg_it.key();
-        const auto tokens = seg_it.value().toObject();
-        for (auto tok_it = tokens.constBegin(); tok_it != tokens.constEnd(); ++tok_it) {
-            const auto q = tok_it.value().toObject();
-            BrokerQuote quote;
-            quote.symbol = id_to_symbol.value(seg + ":" + tok_it.key(), tok_it.key());
-            quote.ltp = q.value("last_price").toDouble();
-            // Dhan nests OHLC under a sub-object: {"last_price":..., "ohlc":{open,high,low,close}}.
-            // Reading at the top level (the old code) returned 0 for OHLC every time.
-            const auto ohlc = q.value("ohlc").toObject();
-            quote.open = ohlc.value("open").toDouble(q.value("open").toDouble());
-            quote.high = ohlc.value("high").toDouble(q.value("high").toDouble());
-            quote.low = ohlc.value("low").toDouble(q.value("low").toDouble());
-            quote.close = ohlc.value("close").toDouble(q.value("close").toDouble());
-            quote.volume = q.value("volume").toDouble();
-            if (quote.close > 0) {
-                quote.change = quote.ltp - quote.close;
-                quote.change_pct = (quote.ltp - quote.close) / quote.close * 100.0;
-            }
-            quote.timestamp = ts;
-            quotes.append(quote);
-        }
+    for (const QuoteTarget& target : targets) {
+        const BrokerQuote quote = dhan_quote(prices.data->value(dhan_key(target.listing)));
+        if (quote.ltp > 0)
+            quotes.append(target.named(quote));
     }
-    return {true, quotes, "", ts};
+    return {true, quotes};
 }
 
-// ── Get History ───────────────────────────────────────────────────────────────
-// Daily:    POST /v2/charts/historical  — {securityId, exchangeSegment, instrument, fromDate, toDate}
-// Intraday: POST /v2/charts/intraday   — same + interval ("1","5","15","25","60")
-// Response: {open:[], high:[], low:[], close:[], volume:[], timestamp:[]} (parallel arrays, epoch s UTC)
-// Intraday max chunk: 90 days
-ApiResponse<QVector<BrokerCandle>> DhanBroker::get_history(const BrokerCredentials& creds, const QString& symbol,
-                                                           const QString& resolution, const QString& from_date,
-                                                           const QString& to_date) {
-    int64_t ts = now_ts();
-
-    QString exch = "NSE", name = symbol;
-    if (symbol.contains(':')) {
-        exch = symbol.section(':', 0, 0);
-        name = symbol.section(':', 1);
-    }
-
-    const QString sec_id = lookup_security_id(name, exch, creds.broker_id);
-    if (sec_id.isEmpty())
-        return {false, std::nullopt, "Security ID not found for: " + symbol, ts};
-
-    const QString seg = dhan_exchange(exch);
-
-    // Determine daily vs intraday + interval string
-    const QString res_lc = resolution.toLower();
-    const bool is_daily = (res_lc == "d" || res_lc == "1d" || res_lc == "w" || res_lc == "m");
-    static const QMap<QString, QString> intraday_map = {
-        {"1", "1"},   {"1m", "1"},   {"5", "5"},   {"5m", "5"},   {"15", "15"}, {"15m", "15"},
-        {"25", "25"}, {"25m", "25"}, {"60", "60"}, {"60m", "60"}, {"1h", "60"},
-    };
-    const QString interval_str = intraday_map.value(resolution, "");
-    if (!is_daily && interval_str.isEmpty()) {
-        // Unsupported intraday interval (Dhan supports only 1/5/15/25/60) — error out
-        // rather than silently returning daily candles for a different timeframe.
-        return {false, std::nullopt, "Unsupported resolution for Dhan history: " + resolution, ts};
-    }
-
-    QDate from = QDate::fromString(from_date, "yyyy-MM-dd");
-    QDate to = QDate::fromString(to_date, "yyyy-MM-dd");
-    if (!from.isValid())
-        from = QDate::currentDate().addYears(-1);
-    if (!to.isValid())
-        to = QDate::currentDate();
-
-    auto& http = BrokerHttp::instance();
-    QVector<BrokerCandle> all_candles;
-
-    // Intraday: chunk into 90-day windows; daily: single request
-    const int chunk_days = is_daily ? 3650 : 90;
-    QDate chunk_start = from;
-
-    while (chunk_start <= to) {
-        QDate chunk_end = chunk_start.addDays(chunk_days - 1);
-        if (chunk_end > to)
-            chunk_end = to;
-
-        QJsonObject body;
-        body["securityId"] = sec_id;
-        body["exchangeSegment"] = seg;
-        // Map exchange segment → Dhan `instrument` enum. EQUITY is correct only
-        // for cash; F&O / currency / commodity each take a distinct value.
-        // Spec values: EQUITY, INDEX, FUTIDX, FUTSTK, OPTIDX, OPTSTK,
-        //              FUTCUR, OPTCUR, FUTCOM, OPTFUT.
-        QString instrument = "EQUITY";
-        if (seg == "NSE_FNO" || seg == "BSE_FNO") {
-            // Index derivatives use OPTIDX/FUTIDX; stock derivatives use OPTSTK/FUTSTK.
-            // Detect index underlyings by their well-known root symbols.
-            static const QSet<QString> kIdxRoots = {"NIFTY",      "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY",
-                                                    "NIFTYNXT50", "SENSEX",    "BANKEX",   "SENSEX50"};
-            const bool isIdx =
-                std::any_of(kIdxRoots.begin(), kIdxRoots.end(), [&](const QString& r) { return name.startsWith(r); });
-            // Heuristic: option contract names end in CE/PE; futures contain FUT.
-            if (name.endsWith("CE") || name.endsWith("PE"))
-                instrument = isIdx ? "OPTIDX" : "OPTSTK";
-            else if (name.contains("FUT"))
-                instrument = isIdx ? "FUTIDX" : "FUTSTK";
-        } else if (seg == "IDX_I") {
-            instrument = "INDEX";
-        } else if (seg == "MCX_COMM") {
-            instrument = name.contains("FUT") ? "FUTCOM" : "OPTFUT";
-        } else if (seg == "NSE_CURRENCY" || seg == "BSE_CURRENCY") {
-            instrument = name.contains("FUT") ? "FUTCUR" : "OPTCUR";
-        }
-        body["instrument"] = instrument;
-        body["fromDate"] = chunk_start.toString("yyyy-MM-dd");
-        body["toDate"] = chunk_end.toString("yyyy-MM-dd");
-
-        QString endpoint;
-        if (is_daily) {
-            endpoint = BASE + "/v2/charts/historical";
-        } else {
-            body["interval"] = interval_str;
-            endpoint = BASE + "/v2/charts/intraday";
-        }
-
-        auto resp = http.post_json(endpoint, body, auth_headers(creds));
-        if (!resp.success || resp.json.value("errorType").toString().length() > 0) {
-            if (all_candles.isEmpty())
-                return {false, std::nullopt, checked_error(resp, "get_history failed"), ts};
-            break;
-        }
-
-        // Parse parallel arrays
-        const auto opens = resp.json.value("open").toArray();
-        const auto highs = resp.json.value("high").toArray();
-        const auto lows = resp.json.value("low").toArray();
-        const auto closes = resp.json.value("close").toArray();
-        const auto volumes = resp.json.value("volume").toArray();
-        const auto timestamps = resp.json.value("timestamp").toArray();
-
-        const int count = qMin(timestamps.size(), closes.size());
-        for (int i = 0; i < count; ++i) {
-            BrokerCandle c;
-            // Dhan returns epoch SECONDS; BrokerCandle.timestamp is milliseconds
-            // (EquityChartPanel divides by 1000 and rolls the live bar against
-            // currentMSecsSinceEpoch). Without ×1000 candles land in Jan 1970 and
-            // the forming bar rolls on every tick ("chart goes every second").
-            c.timestamp = static_cast<int64_t>(timestamps[i].toDouble()) * 1000;
-            c.open = opens.size() > i ? opens[i].toDouble() : 0.0;
-            c.high = highs.size() > i ? highs[i].toDouble() : 0.0;
-            c.low = lows.size() > i ? lows[i].toDouble() : 0.0;
-            c.close = closes[i].toDouble();
-            c.volume = volumes.size() > i ? volumes[i].toDouble() : 0.0;
-            all_candles.append(c);
-        }
-
-        chunk_start = chunk_end.addDays(1);
-    }
-
-    // Sort ascending by timestamp
-    std::sort(all_candles.begin(), all_candles.end(),
-              [](const BrokerCandle& a, const BrokerCandle& b) { return a.timestamp < b.timestamp; });
-
-    return {true, all_candles, "", ts};
-}
-
-// ── Multi-Quote ──────────────────────────────────────────────────────────────
-// POST /v2/marketfeed/ltp — {NSE_EQ: [securityId1, securityId2...]}
-// Groups symbols by exchange segment, max 1000.
-// Response: {"data": {"NSE_EQ": {"12345": {"last_price": 500.0, ohlc: {...}}}}}
-ApiResponse<QVector<BrokerQuote>> DhanBroker::get_multi_quotes(const BrokerCredentials& creds,
-                                                               const QVector<QPair<QString, QString>>& symbols) {
-
-    int64_t ts = now_ts();
-    if (symbols.isEmpty())
-        return {true, QVector<BrokerQuote>{}, "", ts};
-
-    // Group securityIds by exchange segment, keep reverse map
-    QMap<QString, QJsonArray> by_segment;
-    QMap<QString, QPair<QString, QString>> id_to_orig; // "seg:secId" → (symbol, exchange)
-
-    for (const auto& [sym, exch] : symbols) {
-        const QString exchange = exch.isEmpty() ? "NSE" : exch;
-        const QString seg = dhan_exchange(exchange);
-        const QString sec_id = lookup_security_id(sym, exchange, creds.broker_id);
-        if (sec_id.isEmpty())
-            continue;
-        by_segment[seg].append(sec_id);
-        id_to_orig[seg + ":" + sec_id] = {sym, exchange};
-    }
-
-    if (by_segment.isEmpty())
-        return {false, std::nullopt, "No valid security IDs found", ts};
-
-    // Build request body
-    QJsonObject body;
-    for (auto it = by_segment.constBegin(); it != by_segment.constEnd(); ++it)
-        body[it.key()] = it.value();
-
-    auto resp = BrokerHttp::instance().post_json(BASE + "/v2/marketfeed/ltp", body, auth_headers(creds));
-    if (!resp.success || resp.json.value("errorType").toString().length() > 0)
-        return {false, std::nullopt, checked_error(resp, "get_multi_quotes failed"), ts};
-
-    // Parse response
-    QVector<BrokerQuote> quotes;
-    const auto data = resp.json.value("data").toObject();
-    for (auto seg_it = data.constBegin(); seg_it != data.constEnd(); ++seg_it) {
-        const QString seg = seg_it.key();
-        const auto tokens = seg_it.value().toObject();
-        for (auto tok_it = tokens.constBegin(); tok_it != tokens.constEnd(); ++tok_it) {
-            const auto q = tok_it.value().toObject();
-            BrokerQuote quote;
-            const QString lookup_key = seg + ":" + tok_it.key();
-            if (id_to_orig.contains(lookup_key))
-                quote.symbol = id_to_orig.value(lookup_key).first;
-            else
-                quote.symbol = tok_it.key();
-            quote.ltp = q.value("last_price").toDouble();
-            const auto ohlc = q.value("ohlc").toObject();
-            quote.open = ohlc.value("open").toDouble(q.value("open").toDouble());
-            quote.high = ohlc.value("high").toDouble(q.value("high").toDouble());
-            quote.low = ohlc.value("low").toDouble(q.value("low").toDouble());
-            quote.close = ohlc.value("close").toDouble(q.value("close").toDouble());
-            quote.volume = q.value("volume").toDouble();
-            if (quote.close > 0) {
-                quote.change = quote.ltp - quote.close;
-                quote.change_pct = (quote.ltp - quote.close) / quote.close * 100.0;
-            }
-            quote.timestamp = ts;
-            quotes.append(quote);
-        }
-    }
-    return {true, quotes, "", ts};
-}
-
-// ── Market Depth ─────────────────────────────────────────────────────────────
-// POST /v2/marketfeed/ohlc — {NSE_EQ: [securityId]}
-// Returns OHLC + depth data for the requested security.
-// Response: {"data": {"NSE_EQ": {"12345": {last_price, ohlc:{...}, depth:{buy:[...], sell:[...]}}}}}
 ApiResponse<MarketDepth> DhanBroker::get_market_depth(const BrokerCredentials& creds, const QString& symbol,
                                                       const QString& exchange) {
-
-    int64_t ts = now_ts();
-    const QString exch = exchange.isEmpty() ? "NSE" : exchange;
-    const QString seg = dhan_exchange(exch);
-    const QString sec_id = lookup_security_id(symbol, exch, creds.broker_id);
-    if (sec_id.isEmpty())
-        return {false, std::nullopt, "Security ID not found for " + exch + ":" + symbol, ts};
-
-    QJsonObject body;
-    QJsonArray ids;
-    ids.append(sec_id);
-    body[seg] = ids;
-
-    auto resp = BrokerHttp::instance().post_json(BASE + "/v2/marketfeed/ohlc", body, auth_headers(creds));
-    if (!resp.success || resp.json.value("errorType").toString().length() > 0)
-        return {false, std::nullopt, checked_error(resp, "get_market_depth failed"), ts};
-
-    // Navigate: data → segment → securityId
-    const auto data = resp.json.value("data").toObject();
-    const auto seg_obj = data.value(seg).toObject();
-    const auto entry = seg_obj.value(sec_id).toObject();
-    if (entry.isEmpty())
-        return {false, std::nullopt, "No data returned for " + seg + ":" + sec_id, ts};
-
-    MarketDepth md;
-    md.symbol = symbol;
-    md.exchange = exch;
-    md.ltp = entry.value("last_price").toDouble();
-    md.volume = entry.value("volume").toDouble();
-    md.oi = entry.value("oi").toDouble();
-
-    const auto depth = entry.value("depth").toObject();
-
-    const auto buy_arr = depth.value("buy").toArray();
-    for (const auto& level : buy_arr) {
-        auto lv = level.toObject();
-        DepthLevel dl;
-        dl.price = lv.value("price").toDouble();
-        dl.quantity = lv.value("quantity").toInt();
-        dl.orders = lv.value("orders").toInt();
-        md.bids.append(dl);
-    }
-
-    const auto sell_arr = depth.value("sell").toArray();
-    for (const auto& level : sell_arr) {
-        auto lv = level.toObject();
-        DepthLevel dl;
-        dl.price = lv.value("price").toDouble();
-        dl.quantity = lv.value("quantity").toInt();
-        dl.orders = lv.value("orders").toInt();
-        md.asks.append(dl);
-    }
-
-    return {true, md, "", ts};
-}
-
-// ============================================================================
-// Pre-trade margin calculator — POST /v2/margincalculator  (native, single order)
-// Mirrors OpenAlgo broker/dhan/api/margin_api.py + mapping/margin_data.py.
-// Payload: {dhanClientId, exchangeSegment, transactionType, quantity,
-//           productType, securityId, price, triggerPrice?}
-//   productType for margin: CNC→CNC, NRML→MARGIN, MIS→INTRADAY (matches dhan_enum_map).
-// Response: {totalMargin, spanMargin, exposureMargin, variableMargin, availableBalance,
-//            leverage, brokerage, ...}
-// ============================================================================
-ApiResponse<OrderMargin> DhanBroker::get_order_margins(const BrokerCredentials& creds, const UnifiedOrder& order) {
-    int64_t ts = now_ts();
-
-    const QString sec_id = lookup_security_id(order.symbol, order.exchange, creds.broker_id);
-    if (sec_id.isEmpty())
-        return {false, std::nullopt, "Security ID not found for " + order.exchange + ":" + order.symbol, ts};
-
-    QJsonObject body;
-    body["dhanClientId"] = creds.api_key;
-    body["exchangeSegment"] = dhan_exchange(order.exchange);
-    body["transactionType"] = order.side == OrderSide::Buy ? "BUY" : "SELL";
-    body["quantity"] = static_cast<int>(order.quantity);
-    body["productType"] = dhan_enum_map().product_or(order.product_type, "INTRADAY");
-    body["securityId"] = sec_id;
-    body["price"] = order.price;
-    if (order.stop_price > 0)
-        body["triggerPrice"] = order.stop_price;
-
-    auto resp = BrokerHttp::instance().post_json(BASE + "/v2/margincalculator", body, auth_headers(creds));
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Network error"), ts};
-    if (is_token_expired(resp))
-        return {false, std::nullopt, "[TOKEN_EXPIRED]", ts};
-    if (resp.json.value("errorType").toString().length() > 0 || resp.json.value("status").toString() == "failed")
-        return {false, std::nullopt, checked_error(resp, "Margin calculation failed"), ts};
-
-    const auto& j = resp.json;
-    OrderMargin m;
-    m.symbol = order.symbol;
-    m.exchange = order.exchange;
-    m.side = order.side == OrderSide::Buy ? "BUY" : "SELL";
-    m.quantity = order.quantity;
-    m.price = order.price;
-    m.total = j.value("totalMargin").toDouble();
-    m.var_margin = j.value("spanMargin").toDouble();     // SPAN
-    m.elm = j.value("exposureMargin").toDouble();        // Exposure
-    m.additional = j.value("variableMargin").toDouble(); // VAR / variable margin
-    m.cash = j.value("availableBalance").toDouble();
-    m.leverage = j.value("leverage").toDouble();
-    if (m.leverage <= 0.0) {
-        const double notional = order.price * order.quantity;
-        if (m.total > 0.0 && notional > 0.0)
-            m.leverage = notional / m.total;
-    }
-    return {true, m, "", ts};
-}
-
-static QVector<OptionChainEntry> slice_around_atm(const QVector<OptionChainEntry>& sorted, int strike_count,
-                                                  double spot) {
-    if (strike_count <= 0 || sorted.size() <= strike_count)
-        return sorted;
-
-    int atm_idx = -1;
-    if (spot > 0.0) {
-        double best_dist = std::numeric_limits<double>::max();
-        for (int i = 0; i < sorted.size(); ++i) {
-            const double dist = std::abs(sorted[i].strike_price - spot);
-            if (dist < best_dist) {
-                best_dist = dist;
-                atm_idx = i;
-            }
-        }
-    } else {
-        double best_diff = std::numeric_limits<double>::max();
-        for (int i = 0; i < sorted.size(); ++i) {
-            if (sorted[i].ce_quote.ltp > 0.0 && sorted[i].pe_quote.ltp > 0.0) {
-                const double diff = std::abs(sorted[i].ce_quote.ltp - sorted[i].pe_quote.ltp);
-                if (diff < best_diff) {
-                    best_diff = diff;
-                    atm_idx = i;
-                }
-            }
-        }
-    }
-    if (atm_idx < 0)
-        atm_idx = static_cast<int>(sorted.size()) / 2;
-
-    int start = atm_idx - strike_count / 2;
-    if (start < 0)
-        start = 0;
-    if (start + strike_count > sorted.size())
-        start = static_cast<int>(sorted.size()) - strike_count;
-    return sorted.mid(start, strike_count);
+    const auto listing = broker_listing(symbol, exchange, kDhanId);
+    if (!listing)
+        return {false, std::nullopt, no_listing_reason(symbol, exchange, kDhanId, kDhanName)};
+    const auto prices = live_prices(creds, {*listing});
+    if (!prices.success || !prices.data)
+        return {false, std::nullopt, prices.error};
+    const QJsonObject price = prices.data->value(dhan_key(*listing));
+    if (price.isEmpty())
+        return {false, std::nullopt, "Dhan has no prices of " + listing->symbol + " now."};
+    MarketDepth depth;
+    depth.symbol = listing->symbol;
+    depth.exchange = listing->exchange;
+    depth.bids = dhan_levels(price, "buy");
+    depth.asks = dhan_levels(price, "sell");
+    depth.ltp = dhan_num(price, "last_price");
+    depth.volume = dhan_num(price, "volume");
+    depth.oi = dhan_num(price, "oi");
+    return {true, depth};
 }
 
 ApiResponse<QVector<OptionChainEntry>> DhanBroker::get_option_chain(const BrokerCredentials& creds,
                                                                     const QString& underlying, const QString& exchange,
                                                                     const QString& expiry, int strike_count) {
-    bool is_num = false;
-    qint64 scrip_id = underlying.toLongLong(&is_num);
-    if (!is_num) {
-        if (auto tok = InstrumentService::instance().instrument_token(underlying, exchange, "dhan"))
-            scrip_id = *tok;
+    const QString home = exchange == QLatin1String("BFO")                         ? QStringLiteral("BSE")
+                         : exchange.isEmpty() || exchange == QLatin1String("NFO") ? QStringLiteral("NSE")
+                                                                                  : exchange;
+    if (!home.startsWith(QLatin1String("NSE")) && !home.startsWith(QLatin1String("BSE")))
+        return {false, std::nullopt,
+                "Dhan has option chains of indices and shares, none of commodities or currencies."};
+    const auto listing = broker_listing(underlying, home, kDhanId);
+    if (!listing)
+        return {false, std::nullopt, no_listing_reason(underlying, {}, kDhanId, kDhanName)};
+    if (dhan_is_contract(*listing))
+        return {false, std::nullopt, listing->symbol + " is a contract. Name what it is on."};
+    QJsonObject question{{"UnderlyingScrip", listing->instrument_token}, {"UnderlyingSeg", dhan_segment(*listing)}};
+    QDate day = norm::expiry_date(expiry);
+    if (!day.isValid()) {
+        const auto days = ask(creds, "POST", "/v2/optionchain/expirylist", question);
+        if (!days.success || !days.data)
+            return {false, std::nullopt, days.error};
+        const QDate today = QDateTime::currentDateTimeUtc().toTimeZone(ist_zone()).date();
+        for (const QJsonValue& value : days.data->toObject().value("data").toArray()) {
+            const QDate next = QDate::fromString(value.toString(), Qt::ISODate);
+            if (next >= today && (!day.isValid() || next < day))
+                day = next;
+        }
+        if (!day.isValid())
+            return {false, std::nullopt, "Dhan has no options on " + listing->symbol + '.'};
     }
-    const QString seg = exchange.isEmpty() ? QStringLiteral("IDX_I") : exchange;
-    QJsonObject body{
-        {"UnderlyingScrip", scrip_id},
-        {"UnderlyingSeg", seg},
-        {"Expiry", expiry},
-    };
-    auto resp = BrokerHttp::instance().post_json(BASE + "/v2/optionchain", body, auth_headers(creds));
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Dhan option chain request failed")};
+    question["Expiry"] = day.toString(Qt::ISODate);
+    // The same chain once in three seconds
+    wait_for_turn(kDhanId + "/chain/" + creds.api_key + dhan_key(*listing) + day.toString(Qt::ISODate), 3050);
+    const auto answer = ask(creds, "POST", "/v2/optionchain", question);
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
 
-    const QJsonObject data_obj = resp.json.value("data").toObject();
-    const double spot = data_obj.value("last_price").toDouble();
-    const QJsonObject oc = data_obj.value("oc").toObject();
-    auto parse_leg = [](const QJsonObject& leg, const QString& sym, BrokerQuote& q) {
+    const QString market =
+        listing->exchange.startsWith(QLatin1String("BSE")) ? QStringLiteral("BFO") : QStringLiteral("NFO");
+    const auto put = [&market](const QJsonObject& leg, QString& symbol, BrokerQuote& quote) {
         if (leg.isEmpty())
             return;
-        q.symbol = sym;
-        q.ltp = leg.value("last_price").toDouble();
-        q.volume = leg.value("volume").toDouble();
-        q.oi = static_cast<qint64>(leg.value("oi").toDouble());
-        q.bid = leg.value("top_bid_price").toDouble();
-        q.bid_size = leg.value("top_bid_quantity").toDouble();
-        q.ask = leg.value("top_ask_price").toDouble();
-        q.ask_size = leg.value("top_ask_quantity").toDouble();
+        const auto contract =
+            InstrumentService::instance().find_by_token(dhan_text(leg, "security_id").toLongLong(), market, kDhanId);
+        symbol = contract ? contract->symbol : QString();
+        quote.ltp = dhan_num(leg, "last_price");
+        quote.close = dhan_num(leg, "previous_close_price");
+        quote.volume = dhan_num(leg, "volume");
+        quote.oi = qRound64(dhan_num(leg, "oi"));
+        if (const double before = dhan_num(leg, "previous_oi"); before > 0)
+            quote.oi_change_pct = (static_cast<double>(quote.oi) - before) / before * 100.0;
+        quote.bid = dhan_num(leg, "top_bid_price");
+        quote.bid_size = dhan_num(leg, "top_bid_quantity");
+        quote.ask = dhan_num(leg, "top_ask_price");
+        quote.ask_size = dhan_num(leg, "top_ask_quantity");
+        if (contract)
+            quote = QuoteTarget{symbol, *contract}.named(quote);
     };
-
-    QMap<double, OptionChainEntry> by_strike;
-    for (auto it = oc.constBegin(); it != oc.constEnd(); ++it) {
-        bool ok = false;
-        const double strike = it.key().toDouble(&ok);
-        if (!ok || strike <= 0)
+    const QJsonObject chain = answer.data->toObject().value("data").toObject();
+    const QJsonObject strikes = chain.value("oc").toObject();
+    QMap<double, OptionChainEntry> entries;
+    for (auto it = strikes.begin(); it != strikes.end(); ++it) { // "25800.000000": {"ce": …, "pe": …}
+        const double strike = it.key().toDouble();
+        if (!(strike > 0))
             continue;
-        const QJsonObject row = it.value().toObject();
-        auto& entry = by_strike[strike];
+        OptionChainEntry& entry = entries[strike];
         entry.strike_price = strike;
-        if (row.contains("ce")) {
-            entry.ce_symbol = QString("%1_%2_CE").arg(underlying).arg(strike, 0, 'f', 0);
-            parse_leg(row.value("ce").toObject(), entry.ce_symbol, entry.ce_quote);
-        }
-        if (row.contains("pe")) {
-            entry.pe_symbol = QString("%1_%2_PE").arg(underlying).arg(strike, 0, 'f', 0);
-            parse_leg(row.value("pe").toObject(), entry.pe_symbol, entry.pe_quote);
-        }
+        put(it.value().toObject().value("ce").toObject(), entry.ce_symbol, entry.ce_quote);
+        put(it.value().toObject().value("pe").toObject(), entry.pe_symbol, entry.pe_quote);
     }
+    if (entries.isEmpty())
+        return {false, std::nullopt,
+                "Dhan has no options on " + listing->symbol + " that expire on " + day.toString(Qt::ISODate) + '.'};
+    return {true, slice_around_atm(entries.values(), strike_count, dhan_num(chain, "last_price"))};
+}
 
-    QVector<OptionChainEntry> out;
-    out.reserve(by_strike.size());
-    for (auto it = by_strike.cbegin(); it != by_strike.cend(); ++it)
-        out.append(it.value());
+ApiResponse<QVector<BrokerCandle>> DhanBroker::get_history(const BrokerCredentials& creds, const QString& symbol,
+                                                           const QString& resolution, const QString& from_date,
+                                                           const QString& to_date) {
+    // 90 days of minutes at a time; daily bars go back to the first one
+    static const QHash<QString, int> kDaysPerRequest{{"1", 89},  {"5", 89},  {"15", 89},
+                                                     {"25", 89}, {"60", 89}, {"D", 3650}};
+    const auto listing = broker_listing(symbol, {}, kDhanId);
+    if (!listing)
+        return {false, std::nullopt, no_listing_reason(symbol, {}, kDhanId, kDhanName)};
+    const bool index = listing->instrument_type == InstrumentType::INDEX;
+    const QString kind = dhan_instrument(*listing);
+    QString nothing; // its error for a stretch that has no bars
 
-    out = slice_around_atm(out, strike_count, spot);
-    return {true, out, ""};
+    // From the day `from` to the day before `until`
+    const auto candles = [&](const QString& size, const QDate& from, const QDate& until,
+                             QVector<BrokerCandle>& bars) -> QString {
+        const bool daily = size == QLatin1String("D");
+        QJsonObject body{{"securityId", QString::number(listing->instrument_token)},
+                         {"exchangeSegment", dhan_segment(*listing)},
+                         {"instrument", kind},
+                         {"expiryCode", 0},
+                         {"oi", dhan_is_contract(*listing)},
+                         {"fromDate", from.toString(Qt::ISODate)},
+                         {"toDate", until.toString(Qt::ISODate)}};
+        if (!daily)
+            body["interval"] = size;
+        wait_for_turn(kDhanId + "/charts/" + creds.api_key, 210); // five a second
+        const auto answer = ask(creds, "POST", daily ? "/v2/charts/historical" : "/v2/charts/intraday", body);
+        if (!answer.success) {
+            if (!answer.error.endsWith(QLatin1String("(DH-907)")))
+                return answer.error;
+            nothing = answer.error;
+            return {};
+        }
+        const QJsonObject o = answer.data->toObject(); // one list for each of the columns
+        const QJsonArray times = o.value("timestamp").toArray(), opens = o.value("open").toArray(),
+                         highs = o.value("high").toArray(), lows = o.value("low").toArray(),
+                         closes = o.value("close").toArray(), volumes = o.value("volume").toArray(),
+                         interests = o.value("open_interest").toArray();
+        for (qsizetype i = 0; i < times.size(); ++i) {
+            BrokerCandle bar;
+            bar.timestamp = times.at(i).toInteger() * 1000;
+            bar.open = opens.at(i).toDouble();
+            bar.close = closes.at(i).toDouble();
+            // Some of its bars closed outside the range they give.
+            bar.high = std::max({highs.at(i).toDouble(), bar.open, bar.close});
+            bar.low = std::min({lows.at(i).toDouble(), bar.open, bar.close});
+            bar.volume = volumes.at(i).toDouble();
+            bar.oi = interests.at(i).toDouble();
+            if (bar.low > 0)
+                bars.append(bar);
+        }
+        // After the close it adds an empty bar to an index, at the time of the question.
+        if (index && !daily && !bars.isEmpty()) {
+            const BrokerCandle& last = bars.last();
+            const QTime time = QDateTime::fromMSecsSinceEpoch(last.timestamp, ist_zone()).time();
+            if (last.high == last.low && time >= QTime(15, 30))
+                bars.removeLast();
+        }
+        return {};
+    };
+    const auto fetch = [&](const QString& size, const QDateTime& from, const QDateTime& to,
+                           QVector<BrokerCandle>& bars) -> QString {
+        QString error = candles(size, from.date(), to.date().addDays(1), bars);
+        const QDate today = QDateTime::currentDateTimeUtc().toTimeZone(ist_zone()).date();
+        if (!error.isEmpty() || size != QLatin1String("D") || to.date() != today)
+            return error;
+        // The daily bars end with yesterday's: today's is made of its hours.
+        const auto is_today = [&today](const BrokerCandle& bar) {
+            return QDateTime::fromMSecsSinceEpoch(bar.timestamp, ist_zone()).date() == today;
+        };
+        if (std::any_of(bars.cbegin(), bars.cend(), is_today))
+            return {};
+        QVector<BrokerCandle> hours;
+        error = candles(QStringLiteral("60"), today, today.addDays(1), hours);
+        sort_bars(hours);
+        bars += longer_bars(hours, size);
+        return error;
+    };
+    const auto bars =
+        fetch_bars({kDhanName, resolution, from_date, to_date, listing->exchange}, kDaysPerRequest, fetch);
+    if (bars.success && bars.data && bars.data->isEmpty() && !nothing.isEmpty())
+        return {false, std::nullopt, nothing};
+    return bars;
+}
+
+// ── Margin calculator ───────────────────────────────────────────────────────
+
+// An order as the calculators want it; `problem` instead when there is no such order.
+static QJsonObject dhan_margin_question(const UnifiedOrder& order, QString& problem) {
+    const auto listing = broker_listing(order.symbol, order.exchange, kDhanId);
+    problem = listing ? dhan_trade_problem(*listing, order.product_type)
+                      : no_listing_reason(order.symbol, order.exchange, kDhanId, kDhanName);
+    if (!listing || !problem.isEmpty())
+        return {};
+    return {{"exchangeSegment", dhan_segment(*listing)},
+            {"transactionType", order.side == OrderSide::Buy ? "BUY" : "SELL"},
+            {"quantity", qRound64(order.quantity)},
+            {"productType", dhan_product(order.product_type)},
+            {"securityId", QString::number(listing->instrument_token)},
+            {"price", order.price > 0 ? order.price : order.stop_price},
+            {"triggerPrice", order.stop_price}};
+}
+
+ApiResponse<OrderMargin> DhanBroker::get_order_margins(const BrokerCredentials& creds, const UnifiedOrder& order) {
+    QString problem;
+    QJsonObject question = dhan_margin_question(order, problem);
+    if (!problem.isEmpty())
+        return {false, std::nullopt, problem};
+    question["dhanClientId"] = creds.api_key;
+    const auto answer = ask(creds, "POST", "/v2/margincalculator", question);
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
+    const QJsonObject o = answer.data->toObject();
+    OrderMargin margin;
+    margin.symbol = order.symbol;
+    margin.exchange = order.exchange;
+    margin.side = order.side == OrderSide::Buy ? "BUY" : "SELL";
+    margin.quantity = order.quantity;
+    margin.price = order.price;
+    margin.total = dhan_num(o, "totalMargin");
+    margin.var_margin = dhan_num(o, "variableMargin");
+    margin.additional = dhan_num(o, "spanMargin") + dhan_num(o, "exposureMargin");
+    margin.leverage = dhan_num(o, "leverage");
+    if (!(margin.total > 0))
+        return {false, std::nullopt, "Dhan gave no margin."};
+    return {true, margin};
+}
+
+ApiResponse<BasketMargin> DhanBroker::get_basket_margins(const BrokerCredentials& creds,
+                                                         const QVector<UnifiedOrder>& orders) {
+    QJsonArray legs;
+    for (const UnifiedOrder& order : orders) {
+        QString problem;
+        legs.append(dhan_margin_question(order, problem));
+        if (!problem.isEmpty())
+            return {false, std::nullopt, problem};
+    }
+    const auto answer = ask(creds, "POST", "/v2/margincalculator/multi",
+                            {{"dhanClientId", creds.api_key},
+                             {"includePosition", "false"},
+                             {"includeOrder", "false"},
+                             {"scripList", legs}});
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
+    // Two pages of its documentation spell the fields in two ways.
+    const QJsonObject o = answer.data->toObject();
+    BasketMargin basket;
+    basket.final_margin = dhan_num(o, o.contains("totalMargin") ? "totalMargin" : "total_margin");
+    basket.initial_margin = basket.final_margin + dhan_num(o, "hedge_benefit");
+    if (!(basket.final_margin > 0))
+        return {false, std::nullopt, "Dhan gave no margin."};
+    return {true, basket};
+}
+
+// ── Trigger orders ──────────────────────────────────────────────────────────
+
+// Its list has a row for each leg. The stop comes first here.
+static GttOrder dhan_trigger_order(const QVector<QJsonObject>& legs) {
+    const QJsonObject& row = legs.first();
+    const ListingName name = dhan_app_name(row);
+    GttOrder order;
+    order.gtt_id = dhan_text(row, "orderId");
+    order.symbol = name.symbol;
+    order.exchange = name.exchange;
+    order.type = legs.size() > 1 || dhan_text(row, "orderType") == QLatin1String("OCO") ? GttOrderType::OCO
+                                                                                        : GttOrderType::Single;
+    order.created_at = dhan_iso_time(dhan_text(row, "createTime"));
+    order.updated_at = dhan_iso_time(dhan_text(row, "updateTime"));
+    QStringList states;
+    for (const QJsonObject& leg : legs) {
+        GttTrigger trigger;
+        trigger.trigger_price = dhan_num(leg, "triggerPrice");
+        trigger.limit_price = dhan_num(leg, "price");
+        trigger.order_type = trigger.limit_price > 0 ? OrderType::Limit : OrderType::Market;
+        trigger.quantity = dhan_num(leg, "quantity");
+        trigger.side = order_side_from_str(dhan_text(leg, "transactionType")).value_or(OrderSide::Buy);
+        trigger.product = product_from_broker_str(dhan_product_name(dhan_text(leg, "productType")));
+        if (dhan_text(leg, "legName") == QLatin1String("STOP_LOSS_LEG"))
+            order.triggers.prepend(trigger);
+        else
+            order.triggers.append(trigger);
+        states << dhan_text(leg, "orderStatus");
+    }
+    const auto any = [&states](std::initializer_list<const char*> words) {
+        return std::any_of(words.begin(), words.end(),
+                           [&states](const char* word) { return states.contains(QLatin1String(word)); });
+    };
+    order.status = any({"TRADED", "TRIGGERED"})             ? QStringLiteral("triggered")
+                   : any({"CONFIRM", "PENDING", "TRANSIT"}) ? QStringLiteral("active")
+                   : any({"EXPIRED"})                       ? QStringLiteral("expired")
+                   : any({"REJECTED"})                      ? QStringLiteral("rejected")
+                   : any({"CANCELLED"})                     ? QStringLiteral("cancelled")
+                                                            : QStringLiteral("active");
+    return order;
+}
+
+// The legs in Dhan's order: whoever sells has the target above the stop.
+static QVector<GttTrigger> dhan_trigger_legs(const GttOrder& order) {
+    QVector<GttTrigger> legs = order.triggers;
+    std::stable_sort(legs.begin(), legs.end(),
+                     [](const GttTrigger& a, const GttTrigger& b) { return a.trigger_price > b.trigger_price; });
+    return legs;
+}
+
+static QString dhan_trigger_problem(const GttOrder& order, const Instrument& listing) {
+    const bool pair = order.type == GttOrderType::OCO;
+    if (order.triggers.size() != (pair ? 2 : 1))
+        return QStringLiteral("A trigger order has one leg, a pair has two.");
+    const GttTrigger& first = order.triggers.first();
+    const GttTrigger& last = order.triggers.last();
+    if (first.product == ProductType::Intraday)
+        return QStringLiteral("Dhan's trigger orders are for CNC, MTF and NRML. Use a stop-loss order for MIS.");
+    if (const QString problem = dhan_trade_problem(listing, first.product); !problem.isEmpty())
+        return problem;
+    // Its documentation says two things about which price of a pair is the stop. For a sale its own examples
+    // settle it. The wrong way round, one leg would trade at once.
+    if (pair && (first.side != OrderSide::Sell || last.side != OrderSide::Sell))
+        return QStringLiteral("Dhan's pairs of a stop and a target are for selling only here.");
+    if ((first.limit_price > 0) != (last.limit_price > 0))
+        return QStringLiteral("Both legs of a pair have a limit price, or neither has.");
+    return {};
+}
+
+static QJsonObject dhan_leg_terms(const GttTrigger& leg, const Instrument& listing) {
+    const auto on_tick = [&listing](double value) { return tick_price_text(value, listing.tick_size).toDouble(); };
+    return {{"orderType", leg.limit_price > 0 ? "LIMIT" : "MARKET"},
+            {"validity", "DAY"},
+            {"quantity", qRound64(leg.quantity)},
+            {"disclosedQuantity", 0},
+            {"price", on_tick(leg.limit_price)},
+            {"triggerPrice", on_tick(leg.trigger_price)}};
+}
+
+GttPlaceResponse DhanBroker::gtt_place(const BrokerCredentials& creds, const GttOrder& order) {
+    const auto listing = broker_listing(order.symbol, order.exchange, kDhanId);
+    if (!listing)
+        return {false, {}, no_listing_reason(order.symbol, order.exchange, kDhanId, kDhanName)};
+    if (const QString problem = dhan_trigger_problem(order, *listing); !problem.isEmpty())
+        return {false, {}, problem};
+    const QVector<GttTrigger> legs = dhan_trigger_legs(order);
+    QJsonObject body = dhan_leg_terms(legs.first(), *listing);
+    body["dhanClientId"] = creds.api_key;
+    body["orderFlag"] = legs.size() > 1 ? "OCO" : "SINGLE";
+    body["transactionType"] = legs.first().side == OrderSide::Buy ? "BUY" : "SELL";
+    body["exchangeSegment"] = dhan_segment(*listing);
+    body["productType"] = dhan_product(legs.first().product);
+    body["securityId"] = QString::number(listing->instrument_token);
+    if (legs.size() > 1) {
+        const QJsonObject stop = dhan_leg_terms(legs.last(), *listing);
+        for (const char* key : {"price", "triggerPrice", "quantity"})
+            body.insert(QString::fromLatin1(key) + QLatin1Char('1'), stop.value(QLatin1String(key)));
+    }
+    const auto answer = ask(creds, "POST", kDhanTriggers, body);
+    if (!answer.success)
+        return {false, {}, answer.error};
+    const QJsonObject placed = dhan_object(*answer.data);
+    const QString id = dhan_text(placed, "orderId");
+    if (id.isEmpty())
+        return {false, {}, "Dhan gave no number for the trigger order: outcome unknown. Look in its app."};
+    if (dhan_text(placed, "orderStatus") == QLatin1String("REJECTED"))
+        return {false, {}, "Dhan rejected the trigger order."};
+    return {true, id, {}};
+}
+
+ApiResponse<QVector<GttOrder>> DhanBroker::gtt_list(const BrokerCredentials& creds) {
+    const auto list = rows(creds, kDhanTriggers);
+    if (!list.success)
+        return {false, std::nullopt, list.error};
+    QStringList ids;
+    QHash<QString, QVector<QJsonObject>> legs;
+    for (const QJsonValue& row : *list.data) {
+        const QString id = dhan_text(row.toObject(), "orderId");
+        if (!legs.contains(id))
+            ids << id;
+        legs[id].append(row.toObject());
+    }
+    QVector<GttOrder> orders;
+    for (const QString& id : std::as_const(ids))
+        orders.append(dhan_trigger_order(legs.value(id)));
+    return {true, orders};
+}
+
+ApiResponse<GttOrder> DhanBroker::gtt_get(const BrokerCredentials& creds, const QString& gtt_id) {
+    const auto list = gtt_list(creds);
+    if (!list.success)
+        return {false, std::nullopt, list.error};
+    for (const GttOrder& order : *list.data) {
+        if (order.gtt_id == gtt_id)
+            return {true, order};
+    }
+    return {false, std::nullopt, "Dhan has no trigger order " + gtt_id + '.'};
+}
+
+ApiResponse<GttOrder> DhanBroker::gtt_modify(const BrokerCredentials& creds, const QString& gtt_id,
+                                             const GttOrder& updated) {
+    const auto now = gtt_get(creds, gtt_id);
+    if (!now.success || !now.data)
+        return now;
+    const auto listing = broker_listing(updated.symbol, updated.exchange, kDhanId);
+    if (!listing)
+        return {false, std::nullopt, no_listing_reason(updated.symbol, updated.exchange, kDhanId, kDhanName)};
+    if (const QString problem = dhan_trigger_problem(updated, *listing); !problem.isEmpty())
+        return {false, std::nullopt, problem};
+    const QVector<GttTrigger> before = dhan_trigger_legs(*now.data), legs = dhan_trigger_legs(updated);
+    if (now.data->symbol != listing->symbol || now.data->exchange != listing->exchange ||
+        before.size() != legs.size() || before.first().side != legs.first().side ||
+        before.first().product != legs.first().product)
+        return {false, std::nullopt, "Dhan changes the prices and the quantity of a trigger order, nothing else."};
+    // Each leg is a call of its own.
+    QString changed;
+    for (qsizetype i = 0; i < legs.size(); ++i) {
+        const QJsonObject terms = dhan_leg_terms(legs.at(i), *listing);
+        if (terms == dhan_leg_terms(before.at(i), *listing))
+            continue;
+        QJsonObject body = terms;
+        body["dhanClientId"] = creds.api_key;
+        body["orderId"] = gtt_id;
+        body["orderFlag"] = legs.size() > 1 ? "OCO" : "SINGLE";
+        body["legName"] = i == 0 ? "TARGET_LEG" : "STOP_LOSS_LEG"; // the first one also of a single order
+        const auto answer = ask(creds, "PUT", kDhanTriggers + '/' + gtt_id, body);
+        if (!answer.success)
+            return {false, std::nullopt, changed + answer.error};
+        changed = QStringLiteral("The target is changed, the stop is not: ");
+    }
+    GttOrder order = updated;
+    order.gtt_id = gtt_id;
+    order.status = QStringLiteral("active");
+    return {true, order};
+}
+
+ApiResponse<QJsonObject> DhanBroker::gtt_cancel(const BrokerCredentials& creds, const QString& gtt_id) {
+    const auto answer = ask(creds, "DELETE", kDhanTriggers + '/' + gtt_id);
+    if (!answer.success)
+        return {false, std::nullopt, answer.error};
+    return {true, dhan_object(*answer.data)};
 }
 
 } // namespace fincept::trading

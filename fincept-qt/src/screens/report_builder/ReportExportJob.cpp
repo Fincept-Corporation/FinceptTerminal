@@ -11,6 +11,9 @@
 #include "screens/report_builder/ReportChartObject.h"
 #include "services/report_builder/ReportAssets.h"
 #include "services/report_builder/ReportChartCache.h"
+#include "services/report_builder/ReportDocxWriter.h"
+#include "services/report_builder/ReportExportMarks.h"
+#include "services/report_builder/ReportWorkbook.h"
 
 #include <QAbstractTextDocumentLayout>
 #include <QBuffer>
@@ -106,6 +109,10 @@ QString ReportExportJob::extension(Format f) {
             return QStringLiteral("odt");
         case Format::Markdown:
             return QStringLiteral("md");
+        case Format::Docx:
+            return QStringLiteral("docx");
+        case Format::Xlsx:
+            return QStringLiteral("xlsx");
     }
     return QStringLiteral("pdf");
 }
@@ -117,9 +124,13 @@ QString ReportExportJob::display_name(Format f) {
         case Format::Html:
             return tr("Web page");
         case Format::Odt:
-            return tr("Word (.odt)");
+            return tr("OpenDocument (.odt)");
         case Format::Markdown:
             return QStringLiteral("Markdown");
+        case Format::Docx:
+            return tr("Word (.docx)");
+        case Format::Xlsx:
+            return tr("Excel (.xlsx)");
     }
     return QStringLiteral("PDF");
 }
@@ -131,8 +142,12 @@ bool ReportExportJob::format_from_name(const QString& name, Format* out) {
         f = Format::Pdf;
     else if (n == QLatin1String("html") || n == QLatin1String("htm"))
         f = Format::Html;
-    else if (n == QLatin1String("odt") || n == QLatin1String("word") || n == QLatin1String("docx"))
+    else if (n == QLatin1String("odt"))
         f = Format::Odt;
+    else if (n == QLatin1String("docx") || n == QLatin1String("word"))
+        f = Format::Docx;
+    else if (n == QLatin1String("xlsx") || n == QLatin1String("excel"))
+        f = Format::Xlsx;
     else if (n == QLatin1String("md") || n == QLatin1String("markdown"))
         f = Format::Markdown;
     else
@@ -191,6 +206,8 @@ void ReportExportJob::start() {
             return;
         case Format::Odt:
         case Format::Markdown:
+        case Format::Docx:
+        case Format::Xlsx:
             start_package_write();
             return;
     }
@@ -444,36 +461,10 @@ void ReportExportJob::start_html_write() {
     family.remove(QLatin1Char('\'')).remove(QLatin1Char(';')).remove(QLatin1Char('}')).remove(QLatin1Char('<'));
     const QPointer<ReportExportJob> self(this);
     (void)QtConcurrent::run([self, meta, theme, pages, path, family]() {
-        auto esc = [](const QString& s) { return s.toHtmlEscaped(); };
-        auto strip = [](QString s) {
-            s.remove(QStringLiteral("{page}"));
-            s.remove(QStringLiteral("{total}"));
-            return s.trimmed();
-        };
-        auto band = [&](const QString& l, const QString& c, const QString& r, bool footer) {
-            if (l.isEmpty() && c.isEmpty() && r.isEmpty())
-                return QString();
-            return QStringLiteral("<div class=\"band%4\"><span>%1</span><span>%2</span><span>%3</span></div>")
-                .arg(esc(l), esc(c), esc(r), footer ? QStringLiteral(" footer") : QString());
-        };
         QStringList bodies;
         for (const QString& p : pages)
             bodies << rx_body_with_embedded_images(p);
-        // Document content: report colours, a print typeface and point sizes of its own.
-        QString html = QStringLiteral("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">");
-        html += QStringLiteral("<title>%1</title>").arg(esc(meta.title));
-        html += QStringLiteral("<style>body{background:%1;color:%2;max-width:860px;margin:24px auto;padding:0 24px;"
-                               "font-family:'%3',Arial,sans-serif;}"
-                               ".band{display:flex;justify-content:space-between;color:#888;font-size:9pt;"
-                               "border-bottom:1px solid #ccc;margin:8px 0;}"
-                               ".band.footer{border-top:1px solid #ccc;border-bottom:none;}"
-                               ".page-break{page-break-before:always;break-before:page;height:0;}"
-                               "img{max-width:100%;height:auto;}table{border-collapse:collapse;}</style></head><body>")
-                    .arg(theme.page_bg, theme.text_color, family);
-        html += band(strip(meta.header_left), strip(meta.header_center), strip(meta.header_right), false);
-        html += bodies.join(QStringLiteral("<div class=\"page-break\"></div>"));
-        html += band(strip(meta.footer_left), strip(meta.footer_center), strip(meta.footer_right), true);
-        html += QStringLiteral("</body></html>\n");
+        const QString html = services::report_marks::web_page(meta, theme, family, bodies);
         bool ok = false;
         QSaveFile f(path);
         if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
@@ -610,7 +601,7 @@ void ReportExportJob::start_html_charts() {
     });
 }
 
-// ── .odt / Markdown: on a worker ────────────────────────────────────────────
+// ── .docx / .odt / .xlsx / Markdown: on a worker ────────────────────────────
 
 void ReportExportJob::start_package_write() {
     phase_ = Phase::Worker;
@@ -687,9 +678,15 @@ void ReportExportJob::start_package_write() {
         const std::function<bool()> cancelled = [flag]() { return flag->load(); };
         bool ok = false;
         QString error;
-        if (format == Format::Odt) {
-            report::odt::OdtOptions o;
-            const QByteArray bytes = report::odt::write(doc, assets, o, cancelled, &error);
+        if (format != Format::Markdown) {
+            QByteArray bytes;
+            if (format == Format::Docx)
+                bytes = services::report_docx::write(doc, assets, {}, cancelled, &error);
+            else if (format == Format::Xlsx)
+                bytes = services::report_workbook::xlsx(services::report_workbook::sheets(doc, assets, cancelled),
+                                                        doc.metadata, &error);
+            else
+                bytes = report::odt::write(doc, assets, {}, cancelled, &error);
             if (flag->load())
                 return;
             if (bytes.isEmpty()) {
@@ -717,7 +714,8 @@ void ReportExportJob::start_package_write() {
                 }
             }
             if (ok)
-                ok = rx_write_file(path, out.markdown.toUtf8(), &error);
+                ok = rx_write_file(
+                    path, services::report_marks::markdown_with_marks(out.markdown, doc.metadata).toUtf8(), &error);
         }
         if (!ok && !error.isEmpty())
             error = ReportExportJob::tr("Could not write %1: %2").arg(path, error);

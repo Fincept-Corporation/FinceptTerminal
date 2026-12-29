@@ -200,6 +200,7 @@ void PerformanceWidget::hub_subscribe_all() {
             if (!v.canConvert<services::QuoteData>())
                 return;
             quotes_.insert(sym, v.value<services::QuoteData>());
+            update_stats(sym);
             note_topic_value(qt);
             schedule_render([this]() { render(); });
         });
@@ -211,10 +212,8 @@ void PerformanceWidget::hub_subscribe_all() {
                 note_topic_error(ht, tr("No daily history for %1").arg(sym));
                 return;
             }
-            const auto q = quotes_.constFind(sym);
-            const double live = (q != quotes_.constEnd() && q->price > 0) ? q->price : services::kMarketDataAbsent;
-            const bool crypto = q != quotes_.constEnd() && q->quote_type == QLatin1String("CRYPTOCURRENCY");
-            stats_.insert(sym, services::compute_performance(bars, live, crypto ? 365 : 252));
+            bars_.insert(sym, bars);
+            update_stats(sym);
             note_topic_value(ht);
             schedule_render([this]() { render(); });
         });
@@ -222,12 +221,22 @@ void PerformanceWidget::hub_subscribe_all() {
     hub_active_ = true;
 }
 
+void PerformanceWidget::update_stats(const QString& symbol) {
+    const auto bars = bars_.constFind(symbol);
+    if (bars == bars_.constEnd())
+        return;
+    const auto q = quotes_.constFind(symbol);
+    const bool priced = q != quotes_.constEnd() && q->price > 0;
+    const bool crypto = q != quotes_.constEnd() && q->quote_type == QLatin1String("CRYPTOCURRENCY");
+    stats_.insert(symbol, services::compute_performance(*bars, priced ? q->price : services::kMarketDataAbsent,
+                                                        crypto ? 365 : 252));
+}
+
 void PerformanceWidget::on_topic_errors_changed() {
     schedule_render([this]() { render(); });
 }
 
 void PerformanceWidget::render() {
-    QDate as_of;
     for (int r = 0; r < entries_.size() && r < table_->rowCount(); ++r) {
         const QString& sym = entries_[r].symbol;
         const auto q = quotes_.constFind(sym);
@@ -251,17 +260,19 @@ void PerformanceWidget::render() {
         put(Mp1D, q != quotes_.constEnd() ? q->change_pct : services::kMarketDataAbsent, qerr);
         const services::PerformanceStats none;
         const auto& st = s != stats_.constEnd() ? s.value() : none;
-        put(Mp1W, st.change_1w_pct, herr);
-        put(Mp1M, st.change_1m_pct, herr);
-        put(MpYtd, st.change_ytd_pct, herr);
-        put(Mp1Y, st.change_1y_pct, herr);
-        if (st.as_of.isValid() && (!as_of.isValid() || st.as_of > as_of))
-            as_of = st.as_of;
+        // Without a price of now the periods end at the last close there is.
+        QString note = herr;
+        if (note.isEmpty() && !(q != quotes_.constEnd() && q->price > 0))
+            note = tr("No current price: measured to the close of %1").arg(mp_fmt::calendar_date(st.as_of));
+        const auto put_period = [&](int col, double v) { put(col, v, std::isfinite(v) ? note : herr); };
+        put_period(Mp1W, st.change_1w_pct);
+        put_period(Mp1M, st.change_1m_pct);
+        put_period(MpYtd, st.change_ytd_pct);
+        put_period(Mp1Y, st.change_1y_pct);
     }
     table_->viewport()->update();
-    footer_->setText(as_of.isValid()
-                         ? tr("1D from live quotes · 1W–1Y from daily closes to %1").arg(mp_fmt::calendar_date(as_of))
-                         : tr("1D from live quotes · 1W–1Y from daily closes"));
+    footer_->setText(tr("1D: the live quote's change · 1W–1Y: from the daily close back then to the price now "
+                        "(shares with their dividends)"));
 }
 
 void PerformanceWidget::on_theme_changed() {

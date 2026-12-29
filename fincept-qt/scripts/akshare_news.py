@@ -12,7 +12,7 @@ from datetime import datetime
 # safe_call: one akshare call -> {success, data, columns, count} or a plain-English error.
 # run_endpoint_table: the CLI (get_all_endpoints / <endpoint> [field=value ...]) printing one
 # JSON line through fincept_json (NaN -> null) with akshare's own prints kept off stdout.
-from akshare_screen_args import run_endpoint_table, safe_call
+from akshare_screen_args import last_session, run_endpoint_table, safe_call
 
 try:
     import akshare as ak
@@ -28,7 +28,7 @@ except ImportError as e:
 
 # ==================== NEWS FEEDS ====================
 
-def get_news_cctv(date="20240101"):
+def get_news_cctv(date=last_session()):
     """Get CCTV news"""
     return safe_call(ak.news_cctv, date=date)
 

@@ -48,21 +48,23 @@ QByteArray inflate_stream(const QByteArray& in, int window_bits) {
         const int produced = static_cast<int>(sizeof(chunk) - s.avail_out);
         if (produced > 0)
             out.append(chunk, produced);
-        // Z_BUF_ERROR with no progress and no input left → done.
-        if (rc == Z_BUF_ERROR && s.avail_in == 0 && produced == 0)
-            break;
+        // No progress and no input left: the stream was cut short. Half a list is not a list.
+        if (rc == Z_BUF_ERROR && s.avail_in == 0 && produced == 0) {
+            inflateEnd(&s);
+            return {};
+        }
     } while (rc != Z_STREAM_END);
 
     inflateEnd(&s);
     return out;
 }
 
-quint16 le16(const QByteArray& b, int off) {
+quint16 le16(const QByteArray& b, qsizetype off) {
     return static_cast<quint16>(static_cast<unsigned char>(b[off])) |
            (static_cast<quint16>(static_cast<unsigned char>(b[off + 1])) << 8);
 }
 
-quint32 le32(const QByteArray& b, int off) {
+quint32 le32(const QByteArray& b, qsizetype off) {
     return static_cast<quint32>(static_cast<unsigned char>(b[off])) |
            (static_cast<quint32>(static_cast<unsigned char>(b[off + 1])) << 8) |
            (static_cast<quint32>(static_cast<unsigned char>(b[off + 2])) << 16) |
@@ -78,40 +80,40 @@ QByteArray gunzip(const QByteArray& gz) {
     return out;
 }
 
-QByteArray unzip_first_entry(const QByteArray& zip) {
-    // Local file header: "PK\x03\x04", then at fixed offsets:
-    //   8  compression method (u16)   18 compressed size (u32)
-    //   26 file name length (u16)     28 extra field length (u16)
-    //   30 + nameLen + extraLen → start of compressed data.
-    if (zip.size() < 30 || !zip.startsWith("PK\x03\x04")) {
-        LOG_WARN("InstrumentDecompress", "not a zip (bad local header signature)");
+QByteArray unzip_entry(const QByteArray& zip, const QString& name) {
+    // The directory at the end of the archive lists every file with its true size and place;
+    // the header in front of a file may leave the size out.
+    const qsizetype end = zip.lastIndexOf("PK\x05\x06");
+    if (end < 0 || end + 22 > zip.size()) {
+        LOG_WARN("InstrumentDecompress", "not a complete zip archive");
         return {};
     }
-    const quint16 method = le16(zip, 8);
-    const quint16 flags = le16(zip, 6);
-    quint32 comp_size = le32(zip, 18);
-    const quint16 name_len = le16(zip, 26);
-    const quint16 extra_len = le16(zip, 28);
-    const int data_off = 30 + name_len + extra_len;
-    if (data_off > zip.size()) {
-        LOG_WARN("InstrumentDecompress", "zip data offset past end");
-        return {};
+    const int entries = le16(zip, end + 10);
+    qsizetype at = le32(zip, end + 16);
+    for (int i = 0; i < entries; ++i) {
+        if (at + 46 > zip.size() || le32(zip, at) != 0x02014b50)
+            break;
+        const int method = le16(zip, at + 10);
+        const qsizetype size = le32(zip, at + 20);
+        const int name_len = le16(zip, at + 28);
+        const qsizetype header = le32(zip, at + 42);
+        const QString entry = QString::fromLatin1(zip.mid(at + 46, name_len));
+        at += 46 + name_len + le16(zip, at + 30) + le16(zip, at + 32);
+        if (!name.isEmpty() && entry.compare(name, Qt::CaseInsensitive) != 0)
+            continue;
+
+        if (header + 30 > zip.size() || le32(zip, header) != 0x04034b50)
+            break;
+        const qsizetype data = header + 30 + le16(zip, header + 26) + le16(zip, header + 28);
+        if (data + size > zip.size())
+            break;
+        if (method == 0)
+            return zip.mid(data, size);
+        if (method == 8)
+            return inflate_stream(zip.mid(data, size), -15);
+        break;
     }
-
-    // When a data descriptor is used (bit 3), the local header size may be 0;
-    // hand the rest of the buffer to the inflater and let Z_STREAM_END stop it.
-    if (comp_size == 0 || (flags & 0x08))
-        comp_size = static_cast<quint32>(zip.size() - data_off);
-    if (data_off + static_cast<int>(comp_size) > zip.size())
-        comp_size = static_cast<quint32>(zip.size() - data_off);
-
-    const QByteArray payload = zip.mid(data_off, static_cast<int>(comp_size));
-    if (method == 0) // stored
-        return payload;
-    if (method == 8) // deflate
-        return inflate_stream(payload, -15);
-
-    LOG_WARN("InstrumentDecompress", QString("unsupported zip method %1").arg(method));
+    LOG_WARN("InstrumentDecompress", logf("File missing or unreadable in the zip archive", {{"file", name}}));
     return {};
 }
 

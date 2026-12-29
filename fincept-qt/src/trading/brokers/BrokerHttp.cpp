@@ -3,9 +3,11 @@
 #include "trading/brokers/BrokerHttp.h"
 
 #include "core/logging/Logger.h"
+#include "core/net/NetworkWatch.h"
 
 #include <QElapsedTimer>
 #include <QEventLoop>
+#include <QHostAddress>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -13,7 +15,9 @@
 #include <QThreadStorage>
 #include <QTimer>
 #include <QUrl>
-#include <QUrlQuery>
+
+#include <algorithm>
+#include <memory>
 
 namespace fincept::trading {
 
@@ -76,22 +80,26 @@ BrokerHttpResponse BrokerHttp::del(const QString& url, const QMap<QString, QStri
     return execute("DELETE", url, body, body.isEmpty() ? "" : "application/json", headers);
 }
 
+namespace {
+QByteArray broker_form_body(const QMap<QString, QString>& params) {
+    QByteArray body;
+    for (auto it = params.constBegin(); it != params.constEnd(); ++it) {
+        if (!body.isEmpty())
+            body += '&';
+        body += QUrl::toPercentEncoding(it.key()) + '=' + QUrl::toPercentEncoding(it.value()); // "+" too
+    }
+    return body;
+}
+} // namespace
+
 BrokerHttpResponse BrokerHttp::post_form(const QString& url, const QMap<QString, QString>& params,
                                          const QMap<QString, QString>& headers) {
-    QUrlQuery query;
-    for (auto it = params.constBegin(); it != params.constEnd(); ++it)
-        query.addQueryItem(it.key(), it.value());
-    QByteArray body = query.toString(QUrl::FullyEncoded).toUtf8();
-    return execute("POST", url, body, "application/x-www-form-urlencoded", headers);
+    return execute("POST", url, broker_form_body(params), "application/x-www-form-urlencoded", headers);
 }
 
 BrokerHttpResponse BrokerHttp::put_form(const QString& url, const QMap<QString, QString>& params,
                                         const QMap<QString, QString>& headers) {
-    QUrlQuery query;
-    for (auto it = params.constBegin(); it != params.constEnd(); ++it)
-        query.addQueryItem(it.key(), it.value());
-    QByteArray body = query.toString(QUrl::FullyEncoded).toUtf8();
-    return execute("PUT", url, body, "application/x-www-form-urlencoded", headers);
+    return execute("PUT", url, broker_form_body(params), "application/x-www-form-urlencoded", headers);
 }
 
 BrokerHttpResponse BrokerHttp::post_raw(const QString& url, const QByteArray& body,
@@ -123,7 +131,33 @@ BrokerHttpResponse BrokerHttp::send(const QString& method, const QString& url, c
 
 namespace {
 QMutex g_broker_http_mock_mutex;
-}
+
+// A request body that can be read once. When an HTTP/1.1 connection closes before the answer, Qt
+// sends the request again by itself, up to three times and POSTs included: for an order that would
+// be a second order. It has to rewind the body for that, and gives up when it cannot. (Not a
+// QBuffer: Qt reads the bytes of one directly and never asks it.)
+class OnceReadableBody : public QIODevice {
+  public:
+    explicit OnceReadableBody(const QByteArray& body) : body_(body) {
+        open(QIODevice::ReadOnly | QIODevice::Unbuffered);
+    }
+    qint64 size() const override { return body_.size(); }
+    bool reset() override { return read_ == 0; }
+
+  protected:
+    qint64 readData(char* to, qint64 most) override {
+        const qint64 count = std::min(most, body_.size() - read_);
+        std::copy_n(body_.constData() + read_, count, to);
+        read_ += count;
+        return count;
+    }
+    qint64 writeData(const char*, qint64) override { return -1; }
+
+  private:
+    QByteArray body_;
+    qint64 read_ = 0;
+};
+} // namespace
 
 void BrokerHttp::set_request_handler(RequestHandler handler) {
     QMutexLocker lock(&g_broker_http_mock_mutex);
@@ -156,8 +190,11 @@ BrokerHttpResponse BrokerHttp::execute(const QString& method, const QString& url
     // and the previous serialization was causing broker calls to block one
     // another, which made token exchange feel like it took "minutes".
     static QThreadStorage<QNetworkAccessManager*> tls_nam;
-    if (!tls_nam.hasLocalData())
+    static thread_local int made_at = -1; // after sleep, or a lost network, its open connections are dead
+    if (const int returns = net::NetworkWatch::instance().returns(); !tls_nam.hasLocalData() || made_at != returns) {
         tls_nam.setLocalData(new QNetworkAccessManager);
+        made_at = returns;
+    }
     QNetworkAccessManager& nam = *tls_nam.localData();
 
     QUrl req_url(url);
@@ -179,6 +216,9 @@ BrokerHttpResponse BrokerHttp::execute(const QString& method, const QString& url
 
     // Send request
     QNetworkReply* reply = nullptr;
+    std::unique_ptr<OnceReadableBody> once;
+    if (method != "GET" && !body.isEmpty())
+        once = std::make_unique<OnceReadableBody>(body);
     if (method == "GET") {
         // Some broker REST APIs (e.g. ICICI Breeze) send a JSON body on GET.
         // QNetworkAccessManager::get() can't carry a body, so fall back to a
@@ -187,18 +227,11 @@ BrokerHttpResponse BrokerHttp::execute(const QString& method, const QString& url
             reply = nam.get(req);
         else
             reply = nam.sendCustomRequest(req, "GET", body);
-    } else if (method == "POST") {
-        reply = nam.post(req, body);
-    } else if (method == "PUT") {
-        reply = nam.put(req, body);
-    } else if (method == "PATCH") {
-        reply = nam.sendCustomRequest(req, "PATCH", body);
-    } else if (method == "DELETE") {
-        if (body.isEmpty()) {
-            reply = nam.deleteResource(req);
-        } else {
-            reply = nam.sendCustomRequest(req, "DELETE", body);
-        }
+    } else if (method == "DELETE" && body.isEmpty()) {
+        reply = nam.deleteResource(req);
+    } else if (method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE") {
+        reply = once ? nam.sendCustomRequest(req, method.toLatin1(), once.get())
+                     : nam.sendCustomRequest(req, method.toLatin1(), QByteArray());
     }
 
     if (!reply) {
@@ -208,6 +241,13 @@ BrokerHttpResponse BrokerHttp::execute(const QString& method, const QString& url
                                         {"path", broker_http_log_path(req_url)}}));
         return {false, 0, {}, "", "Failed to create network request"};
     }
+    // IBKR's gateway runs on this computer and signs its certificate itself. What is said to it never
+    // leaves the machine.
+    if (req_url.host() == QLatin1String("localhost") || QHostAddress(req_url.host()).isLoopback())
+        reply->ignoreSslErrors();
+
+    if (once)
+        once.release()->setParent(reply); // read while it is sent
 
     // Block until finished (with timeout). Measure the actual network round-trip
     // by bracketing only the event-loop wait — this excludes request setup and
@@ -277,6 +317,11 @@ BrokerHttpResponse BrokerHttp::execute(const QString& method, const QString& url
         // guards against a blind order retry. Nothing else aborts this reply.
         if (reply->error() == QNetworkReply::TimeoutError || reply->error() == QNetworkReply::OperationCanceledError)
             result.error = timeout_msg;
+        else if (reply->error() == QNetworkReply::RemoteHostClosedError ||
+                 reply->error() == QNetworkReply::ContentReSendError)
+            // The request was on its way, or there, when the line went dead.
+            result.error = QStringLiteral("The connection was closed before the broker answered — outcome unknown, "
+                                          "the request may have been accepted; verify before retrying");
         else
             result.error = reply->errorString();
         if (result.error == timeout_msg) {

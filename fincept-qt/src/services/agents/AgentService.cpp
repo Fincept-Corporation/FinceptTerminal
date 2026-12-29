@@ -12,9 +12,9 @@
 
 #include "auth/AuthManager.h"
 #include "core/config/AppPaths.h"
-#include "core/process/ProcessTree.h"
 #include "core/events/EventBus.h"
 #include "core/logging/Logger.h"
+#include "core/process/ProcessTree.h"
 #include "datahub/DataHub.h"
 #include "datahub/TopicPolicy.h"
 #include "mcp/McpProvider.h"
@@ -24,6 +24,7 @@
 #include "python/PythonRunner.h"
 #include "python/PythonSetupManager.h"
 #include "services/llm/LlmService.h"
+#include "services/llm/ProviderCatalog.h"
 #include "storage/cache/CacheManager.h"
 #include "storage/repositories/AgentConfigRepository.h"
 #include "storage/repositories/LlmConfigRepository.h"
@@ -353,6 +354,26 @@ bool AgentService::agentic_mode_enabled() {
     return !r.is_ok() || r.value() != QLatin1String("false");
 }
 
+namespace {
+const QString kAgentSvcMaxCostKey = QStringLiteral("agentic_max_cost_usd");
+constexpr double kAgentSvcDefaultMaxCostUsd = 25.0; // budget.py: _DEFAULT_MAX_COST_USD
+} // namespace
+
+double AgentService::max_task_cost_usd() {
+    const auto r = SettingsRepository::instance().get(kAgentSvcMaxCostKey);
+    bool ok = false;
+    const double usd = r.is_ok() ? r.value().toDouble(&ok) : 0.0;
+    // Written so that a stored NaN falls back too.
+    return ok && usd >= kMinTaskCostUsd && usd <= kMaxTaskCostUsd ? usd : kAgentSvcDefaultMaxCostUsd;
+}
+
+void AgentService::set_max_task_cost_usd(double usd) {
+    const QString value = QString::number(std::clamp(usd, kMinTaskCostUsd, kMaxTaskCostUsd), 'f', 2);
+    if (const auto r = SettingsRepository::instance().set(kAgentSvcMaxCostKey, value, QStringLiteral("features"));
+        r.is_err())
+        LOG_ERROR("AgentService", "Could not store the agentic cost cap: " + QString::fromStdString(r.error()));
+}
+
 void AgentService::note_agents_screen_visible(bool visible) {
     visible_agent_screens_ = std::max(0, visible_agent_screens_ + (visible ? 1 : -1));
 }
@@ -499,19 +520,10 @@ int AgentService::cached_agent_count() const {
 QJsonObject AgentService::build_api_keys() const {
     // Python's _get_api_key() looks up keys by env-var name (e.g. "ANTHROPIC_API_KEY"),
     // not by lowercase provider name. Send both forms so the lookup always succeeds.
-    static const QMap<QString, QString> kEnvVarNames = {
-        {"anthropic", "ANTHROPIC_API_KEY"},
-        {"openai", "OPENAI_API_KEY"},
-        {"google", "GOOGLE_API_KEY"},
-        {"gemini", "GOOGLE_API_KEY"},
-        {"groq", "GROQ_API_KEY"},
-        {"deepseek", "DEEPSEEK_API_KEY"},
+    // Model providers: ProviderCatalog::key_variable. These are data sources of the agents' tools.
+    static const QMap<QString, QString> kToolKeyNames = {
         {"financial_datasets", "FINANCIAL_DATASETS_API_KEY"},
         {"tavily", "TAVILY_API_KEY"},
-        {"mistral", "MISTRAL_API_KEY"},
-        {"cohere", "COHERE_API_KEY"},
-        {"xai", "XAI_API_KEY"},
-        {"kimi", "MOONSHOT_API_KEY"},
         {"moonshot", "MOONSHOT_API_KEY"},
     };
 
@@ -519,11 +531,19 @@ QJsonObject AgentService::build_api_keys() const {
     auto providers = LlmConfigRepository::instance().list_providers();
     if (providers.is_ok()) {
         for (const auto& p : providers.value()) {
+            const QString lower = p.provider.toLower();
+            // Also ship base_url so super_agent/_llm_classify can use the right
+            // endpoint (e.g. MiniMax OpenAI-compat behind "anthropic" provider). A server on
+            // the user's own computer has an address and no key.
+            if (const QString base_url = ai_chat::ProviderCatalog::sdk_base_url(lower, p.base_url);
+                !base_url.isEmpty()) {
+                keys[lower + "_base_url"] = base_url;
+                keys[lower.toUpper() + "_BASE_URL"] = base_url;
+            }
             if (p.api_key.isEmpty())
                 continue;
-            const QString lower = p.provider.toLower();
             keys[lower] = p.api_key; // lowercase form
-            const QString env_name = kEnvVarNames.value(lower);
+            const QString env_name = kToolKeyNames.value(lower, ai_chat::ProviderCatalog::key_variable(lower));
             if (!env_name.isEmpty())
                 keys[env_name] = p.api_key; // env-var form Python expects
             // Provider aliases: send canonical form so Python ModelsRegistry resolves correctly
@@ -535,12 +555,6 @@ QJsonObject AgentService::build_api_keys() const {
             const QString alias = kProviderAliases.value(lower);
             if (!alias.isEmpty())
                 keys[alias] = p.api_key;
-            // Also ship base_url so super_agent/_llm_classify can use the right
-            // endpoint (e.g. MiniMax OpenAI-compat behind "anthropic" provider).
-            if (!p.base_url.isEmpty()) {
-                keys[lower + "_base_url"] = p.base_url;
-                keys[lower.toUpper() + "_BASE_URL"] = p.base_url;
-            }
         }
     }
 
@@ -559,18 +573,68 @@ QJsonObject AgentService::build_api_keys() const {
 
 // ── Payload builder ──────────────────────────────────────────────────────────
 
+QJsonObject AgentService::prepare_agent_config(const QJsonObject& config) const {
+    // Phase 3 — inject the local MCP bridge endpoint + filtered tool catalog
+    // into the config the Python toolkit reads. Skip if the caller already set
+    // these (lets explicit overrides win) or if the bridge is not running.
+    QJsonObject out = agent_svc_expand_config(config);
+    auto& bridge = mcp::TerminalMcpBridge::instance();
+    // Honour an explicit opt-out from the agent config: if the agent author
+    // set `terminal_tools_enabled=false`, skip all bridge wiring and let the
+    // agent run with only its declared `tools` (yfinance/duckduckgo/etc.).
+    const bool terminal_tools_enabled = out.value("terminal_tools_enabled").toBool(true);
+
+    if (bridge.is_active() && terminal_tools_enabled) {
+        if (!out.contains("terminal_mcp_endpoint"))
+            out["terminal_mcp_endpoint"] = bridge.endpoint();
+
+        // Resolve the per-agent filter ONCE, up front — before the catalog is
+        // built and regardless of whether it is built at all. It is both the
+        // catalog shape AND the dispatch policy; a caller that pre-supplied
+        // `terminal_tools` must still be held to it.
+        const mcp::ToolFilter filter = resolve_tool_filter(out);
+        const bool include_external = out.value("include_external_mcp").toBool(true);
+        const mcp::AgentToolCatalog catalog = agent_svc_catalog_for(filter);
+
+        if (!out.contains("terminal_mcp_token")) {
+            // Run-scoped token: it carries `filter` to the bridge so an agent
+            // that names a tool its own config excluded is refused at dispatch,
+            // not merely omitted from its catalog. Retired by the runner when
+            // the agent process exits.
+            out["terminal_mcp_token"] = bridge.begin_run(filter, include_external, catalog);
+        }
+        // Capability token — only injected when the agent config opts in.
+        // Without this header on each request the bridge will block any
+        // `is_destructive=true` tool call even if the agent's LLM tries one.
+        if (out.value("allow_destructive_tools").toBool(false) && !out.contains("terminal_mcp_destructive_token")) {
+            out["terminal_mcp_destructive_token"] = bridge.destructive_token();
+        }
+        if (!out.contains("terminal_tools"))
+            out["terminal_tools"] = bridge.tool_definitions(filter, include_external, catalog);
+
+        // Dry-run mode is opt-in and read by the Python TerminalToolkit. When
+        // true, the toolkit short-circuits each call and returns a synthetic
+        // result without crossing the bridge — useful for testing prompts /
+        // agent loops without touching real state. We just propagate the
+        // flag; nothing on the C++ side changes.
+        // (No-op here — `tools_dry_run` already lives in out if
+        // the agent set it; CreateAgentPanel writes the key at save time.)
+    }
+    return out;
+}
+
 QJsonObject AgentService::build_payload(const QString& action, const QJsonObject& params,
                                         const QJsonObject& config_in) const {
     // Saved agents named only by id + MCP server selections become full configs
     // here, so every caller (chat, MCP tools, routing, tests) behaves the same.
-    const QJsonObject config = agent_svc_expand_config(config_in);
+    const QJsonObject config = prepare_agent_config(config_in);
     QJsonObject payload;
     payload["action"] = action;
     payload["api_keys"] = build_api_keys();
 
     // Inject the resolved LLM config as active_llm so Python can build the exact
     // model instance without re-resolving credentials.
-    // Priority: config["model"] (per-agent resolved profile) > global active LLM.
+    // Priority: config["model"] (per-agent resolved profile) > the default model for agents.
     // This means: if the caller already embedded a resolved profile in config["model"]
     // (as build_config_from_editor() now does), Python gets the right per-agent creds.
     {
@@ -578,22 +642,12 @@ QJsonObject AgentService::build_payload(const QString& action, const QJsonObject
             // Use the per-agent resolved profile already embedded in the config
             payload["active_llm"] = config["model"].toObject();
         } else {
-            auto& llm = ai_chat::LlmService::instance();
-            if (llm.is_configured()) {
-                QJsonObject active_llm;
-                active_llm["provider"] = llm.active_provider();
-                active_llm["model_id"] = llm.active_model();
-                active_llm["api_key"] = llm.active_api_key();
-                active_llm["base_url"] = llm.active_base_url();
-                active_llm["temperature"] = llm.active_temperature();
-                // 0 = "no user override" (global setting since the v021 migration);
-                // sent as-is it reached the provider as max_tokens: 0. Omit it so
-                // Python applies its own default.
-                const int max_tokens = llm.active_max_tokens();
-                if (max_tokens > 0)
-                    active_llm["max_tokens"] = max_tokens;
-                payload["active_llm"] = active_llm;
-            }
+            // Provider, model, key and address of one and the same configuration. AI Chat's own
+            // route is not it: that can be a chat profile of another provider, or a harness,
+            // which the Python side cannot use.
+            const ResolvedLlmProfile model = ai_chat::LlmService::instance().agent_model();
+            if (!ai_chat::ProviderCatalog::is_blocked(model.provider, model.base_url))
+                payload["active_llm"] = ai_chat::LlmService::profile_to_json(model);
         }
     }
 
@@ -612,54 +666,6 @@ QJsonObject AgentService::build_payload(const QString& action, const QJsonObject
         enriched_params["user_id"] = uid;
     }
 
-    // Phase 3 — inject the local MCP bridge endpoint + filtered tool catalog
-    // into the config the Python toolkit reads. Skip if the caller already set
-    // these (lets explicit overrides win) or if the bridge is not running.
-    QJsonObject enriched_config = config;
-    auto& bridge = mcp::TerminalMcpBridge::instance();
-    // Honour an explicit opt-out from the agent config: if the agent author
-    // set `terminal_tools_enabled=false`, skip all bridge wiring and let the
-    // agent run with only its declared `tools` (yfinance/duckduckgo/etc.).
-    const bool terminal_tools_enabled = enriched_config.value("terminal_tools_enabled").toBool(true);
-
-    if (bridge.is_active() && terminal_tools_enabled) {
-        if (!enriched_config.contains("terminal_mcp_endpoint"))
-            enriched_config["terminal_mcp_endpoint"] = bridge.endpoint();
-
-        // Resolve the per-agent filter ONCE, up front — before the catalog is
-        // built and regardless of whether it is built at all. It is both the
-        // catalog shape AND the dispatch policy; a caller that pre-supplied
-        // `terminal_tools` must still be held to it.
-        const mcp::ToolFilter filter = resolve_tool_filter(enriched_config);
-        const bool include_external = enriched_config.value("include_external_mcp").toBool(true);
-        const mcp::AgentToolCatalog catalog = agent_svc_catalog_for(filter);
-
-        if (!enriched_config.contains("terminal_mcp_token")) {
-            // Run-scoped token: it carries `filter` to the bridge so an agent
-            // that names a tool its own config excluded is refused at dispatch,
-            // not merely omitted from its catalog. Retired by the runner when
-            // the agent process exits.
-            enriched_config["terminal_mcp_token"] = bridge.begin_run(filter, include_external, catalog);
-        }
-        // Capability token — only injected when the agent config opts in.
-        // Without this header on each request the bridge will block any
-        // `is_destructive=true` tool call even if the agent's LLM tries one.
-        if (enriched_config.value("allow_destructive_tools").toBool(false) &&
-            !enriched_config.contains("terminal_mcp_destructive_token")) {
-            enriched_config["terminal_mcp_destructive_token"] = bridge.destructive_token();
-        }
-        if (!enriched_config.contains("terminal_tools"))
-            enriched_config["terminal_tools"] = bridge.tool_definitions(filter, include_external, catalog);
-
-        // Dry-run mode is opt-in and read by the Python TerminalToolkit. When
-        // true, the toolkit short-circuits each call and returns a synthetic
-        // result without crossing the bridge — useful for testing prompts /
-        // agent loops without touching real state. We just propagate the
-        // flag; nothing on the C++ side changes.
-        // (No-op here — `tools_dry_run` already lives in enriched_config if
-        // the agent set it; CreateAgentPanel writes the key at save time.)
-    }
-
     // Per-profile durable agent state (tasks, schedules, skills, memory). Python
     // also reads FINCEPT_AGENT_DATA_DIR from the environment (agent_process_env);
     // carrying it in the payload keeps a run correct even for a caller that
@@ -668,14 +674,16 @@ QJsonObject AgentService::build_payload(const QString& action, const QJsonObject
 
     if (!enriched_params.isEmpty())
         payload["params"] = enriched_params;
-    if (!enriched_config.isEmpty())
-        payload["config"] = enriched_config;
+    if (!config.isEmpty())
+        payload["config"] = config;
     return payload;
 }
 
 QProcessEnvironment AgentService::agent_process_env() const {
     QProcessEnvironment env = python::PythonRunner::instance().build_python_env();
     env.insert(QStringLiteral("FINCEPT_AGENT_DATA_DIR"), agent_data_dir());
+    // Not in the task's config: that is stored with the task, and a resume would keep the old cap.
+    env.insert(QStringLiteral("FINCEPT_AGENT_MAX_COST_USD"), QString::number(max_task_cost_usd(), 'f', 2));
     return env;
 }
 

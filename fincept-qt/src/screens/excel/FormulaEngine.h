@@ -174,8 +174,6 @@ QString adjust_for_structure(const QString& formula, const QString& formula_shee
 QString rename_sheet_references(const QString& formula, const QString& old_name, const QString& new_name,
                                 bool* changed = nullptr);
 
-/// Formula text Excel accepts: engine-only aliases are renamed (AVG → AVERAGE).
-QString to_excel(const QString& formula);
 
 /// Sorted names of the functions the engine implements.
 QStringList supported_functions();

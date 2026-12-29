@@ -241,11 +241,13 @@ bool date_serial(const Value& v, double* serial) {
 }
 
 bool iso_text_serial(const QString& text, double* serial) {
-    // Whole-text match only: "2024-01-15 note" or "2024-1-5" stay text.
+    // Whole-text match only: "2024-01-15 note" or "2024-1-5" stay text. A workbook's
+    // times can carry milliseconds ("09:30:00.250").
     static const QRegularExpression kIso(
-        QStringLiteral("^(?:(\\d{4}-\\d{2}-\\d{2})(?:[ T](\\d{2}:\\d{2}:\\d{2}))?|(\\d{2}:\\d{2}:\\d{2}))$"));
+        QStringLiteral("^(?:(\\d{4}-\\d{2}-\\d{2})(?:[ T](\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{3})?))?|"
+                       "(\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{3})?))$"));
     const QString t = text.trimmed();
-    if (t.size() < 8 || t.size() > 19)
+    if (t.size() < 8 || t.size() > 23)
         return false;
     const QRegularExpressionMatch m = kIso.match(t);
     if (!m.hasMatch())
@@ -261,10 +263,10 @@ bool iso_text_serial(const QString& text, double* serial) {
     }
     double frac = 0.0;
     if (!time_part.isEmpty()) {
-        const QTime tm = QTime::fromString(time_part, QStringLiteral("HH:mm:ss"));
+        const QTime tm = QTime::fromString(time_part.left(8), QStringLiteral("HH:mm:ss"));
         if (!tm.isValid())
             return false;
-        frac = tm.msecsSinceStartOfDay() / 86400000.0;
+        frac = (tm.msecsSinceStartOfDay() + time_part.mid(9).toInt()) / 86400000.0;
     }
     *serial = days + frac;
     return true;
@@ -1117,9 +1119,25 @@ int fe_type_rank(const Value& v) {
     }
 }
 
+// A date cell holds its date as text ("2024-01-15"), a calculation with one (B2+30, MAX) gives a serial number.
+// Beside a number such a text is the number Excel has in the cell; otherwise it stays as it is.
+Value fe_dated(const Value& v, const Value& other) {
+    double serial = 0.0;
+    return other.is_number() && v.is_text() && iso_text_serial(v.text, &serial) ? Value::num(serial) : v;
+}
+
+// What a cell adds to a sum of numbers: a date counts as its serial number.
+bool fe_cell_number(const Value& v, double* x) {
+    if (v.is_number())
+        *x = v.number;
+    return v.is_number() || (v.is_text() && iso_text_serial(v.text, x));
+}
+
 int fe_compare(Value a, Value b) {
     if (a.is_empty() && b.is_empty())
         return 0;
+    a = fe_dated(a, b);
+    b = fe_dated(b, a);
     if (a.is_empty())
         a = b.is_text() ? Value::str(QString()) : b.is_bool() ? Value::boolean_of(false) : Value::num(0);
     if (b.is_empty())
@@ -1162,7 +1180,9 @@ bool fe_has_wildcard(const QString& s) {
 }
 
 // Exact-match equality used by lookups and criteria ("=" semantics).
-bool fe_lookup_equal(const Value& needle, const Value& cell) {
+bool fe_lookup_equal(const Value& needle_given, const Value& cell_given) {
+    const Value needle = fe_dated(needle_given, cell_given);
+    const Value cell = fe_dated(cell_given, needle_given);
     if (needle.is_number() && cell.is_number())
         return fe_nearly_equal(needle.number, cell.number);
     if (needle.is_text() && cell.is_text()) {
@@ -1211,10 +1231,11 @@ FeCriterion fe_parse_criterion(const Value& c) {
     return cr;
 }
 
-bool fe_criterion_match(const FeCriterion& cr, const Value& v) {
-    if (v.is_error())
+bool fe_criterion_match(const FeCriterion& cr, const Value& given) {
+    if (given.is_error())
         return false;
     const Value& o = cr.operand;
+    const Value v = fe_dated(given, o);
     if (cr.op == QLatin1String("=") || cr.op == QLatin1String("<>")) {
         bool eq;
         if (o.is_empty()) {
@@ -1643,10 +1664,11 @@ int fe_match(const QVector<Value>& vec, const Value& needle, int type) {
     }
     int best = -1;
     for (qsizetype i = 0; i < vec.size(); ++i) {
-        const Value& v = vec[i];
-        if (v.is_empty() || v.is_error() || fe_type_rank(v) != fe_type_rank(needle))
+        const Value v = fe_dated(vec[i], needle);
+        const Value wanted = fe_dated(needle, v);
+        if (v.is_empty() || v.is_error() || fe_type_rank(v) != fe_type_rank(wanted))
             continue;
-        const int c = fe_compare(v, needle);
+        const int c = fe_compare(v, wanted);
         if (type > 0) {
             if (c <= 0)
                 best = static_cast<int>(i);
@@ -1735,8 +1757,9 @@ Value fe_conditional(FeEval& ev, const FeArgs& a, int mode /*0 count,1 sum,2 avg
         const Value v = has_sum ? (i < values.values.size() ? values.values[i] : Value()) : range.values[i];
         if (v.is_error())
             return v;
-        if (v.is_number()) {
-            sum += v.number;
+        double x = 0.0;
+        if (fe_cell_number(v, &x)) {
+            sum += x;
             ++count;
         }
     }
@@ -1959,7 +1982,9 @@ const QHash<QString, FeFnDef>& fe_functions() {
                              const Value& v = arr.values[i];
                              if (v.is_error())
                                  return v;
-                             p *= v.is_number() ? v.number : 0.0;
+                             double x = 0.0;
+                             fe_cell_number(v, &x);
+                             p *= x;
                          }
                          s += p;
                      }
@@ -1977,9 +2002,11 @@ const QHash<QString, FeFnDef>& fe_functions() {
                              return x.values[i];
                          if (y.values[i].is_error())
                              return y.values[i];
-                         if (x.values[i].is_number() && y.values[i].is_number()) {
-                             xs.push_back(x.values[i].number);
-                             ys.push_back(y.values[i].number);
+                         double xi = 0.0;
+                         double yi = 0.0;
+                         if (fe_cell_number(x.values[i], &xi) && fe_cell_number(y.values[i], &yi)) {
+                             xs.push_back(xi);
+                             ys.push_back(yi);
                          }
                      }
                      if (xs.size() < 2)
@@ -2688,26 +2715,6 @@ QString rename_sheet_references(const QString& formula, const QString& old_name,
         cursor = t.pos + t.len;
         if (changed)
             *changed = true;
-    }
-    out += body.mid(cursor);
-    return QLatin1Char('=') + out;
-}
-
-QString to_excel(const QString& formula) {
-    const QString body = fe_body(formula);
-    QString error;
-    const QVector<FeToken> toks = fe_tokenize(body, &error);
-    if (!error.isEmpty())
-        return QLatin1Char('=') + body;
-    QString out;
-    int cursor = 0;
-    for (int i = 0; i + 1 < toks.size(); ++i) {
-        const FeToken& t = toks[i];
-        if (t.kind == FeTok::Ident && t.text == QLatin1String("AVG") && toks[i + 1].kind == FeTok::LParen) {
-            out += body.mid(cursor, t.pos - cursor);
-            out += QStringLiteral("AVERAGE");
-            cursor = t.pos + t.len;
-        }
     }
     out += body.mid(cursor);
     return QLatin1Char('=') + out;

@@ -21,6 +21,9 @@
 class QComboBox;
 class QLabel;
 
+namespace fincept::services {
+struct EconomicsResult;
+}
 namespace fincept::ui {
 class DataTable;
 class DonutChart;
@@ -85,7 +88,8 @@ class DataApiTile : public BaseWidget {
 /// Government yield curve (type id "yield_curve"): US Treasury (Fed H.15, with
 /// the curve 1 month and 1 year ago) or the ECB AAA euro-area spot curve,
 /// chosen by the MarketProfile region unless configured. KPIs: 10Y, 2s10s,
-/// 3m10y and the 10Y change. Config: {"curve": "treasury"|"euro"}.
+/// 3m10y and the 10Y change. Outside the US and the euro area: the user's own country, from its
+/// official source and without a charge. Config: {"curve": "treasury"|"euro"}.
 class YieldCurveWidget : public DataApiTile {
     Q_OBJECT
   public:
@@ -98,7 +102,10 @@ class YieldCurveWidget : public DataApiTile {
 
   private:
     void load(bool refresh);
+    void load_country(bool refresh);
+    void show_country(const services::EconomicsResult& result);
     QString curve() const;
+    QString country_topic_; ///< subscribed; empty = none
     ui::TimeSeriesChart* chart_ = nullptr;
     ui::KpiStrip* kpis_ = nullptr;
     QComboBox* curve_combo_ = nullptr;

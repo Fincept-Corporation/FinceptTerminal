@@ -3,6 +3,8 @@
 
 #include "algo_engine/AlgoMarket.h"
 #include "algo_engine/ConditionEvaluator.h"
+#include "algo_engine/RuleReport.h"
+#include "algo_engine/ScanRules.h"
 #include "algo_engine/ScanSignal.h"
 #include "core/logging/Logger.h"
 
@@ -14,18 +16,6 @@
 namespace fincept::algo {
 
 namespace {
-
-// Leaf rules of a (possibly nested) condition tree, depth first — the order
-// ConditionEvaluator::evaluate_group appends their details in.
-void scanner_flatten_leaves(const QJsonArray& nodes, QVector<QJsonObject>& out) {
-    for (const auto& v : nodes) {
-        const QJsonObject o = v.toObject();
-        if (o.contains(QStringLiteral("children")) || o.value(QStringLiteral("type")).toString() == QLatin1String("group"))
-            scanner_flatten_leaves(o.value(QStringLiteral("children")).toArray(), out);
-        else
-            out.append(o);
-    }
-}
 
 QString scanner_bias_key(scan_signal::Bias b) {
     switch (b) {
@@ -48,7 +38,7 @@ AlgoScanner& AlgoScanner::instance() {
 
 void AlgoScanner::scan(const QJsonArray& conditions, const QStringList& symbols, const QString& timeframe,
                        int lookback_days, const QString& logic, DataSource source, const QString& broker_id,
-                       const QString& account_id, const QString& exchange_hint) {
+                       const QString& account_id, const QString& exchange_hint, bool this_listing_only) {
     if (conditions.isEmpty()) {
         emit scan_error(QStringLiteral("No conditions provided"));
         return;
@@ -61,52 +51,39 @@ void AlgoScanner::scan(const QJsonArray& conditions, const QStringList& symbols,
     LOG_DEBUG("AlgoScanner",
               QString("Scanning %1 symbols via %2").arg(symbols.size()).arg(data_source_to_string(source)));
 
-    QVector<QJsonObject> leaves;
-    scanner_flatten_leaves(conditions, leaves);
+    const QVector<QJsonObject> leaves = report::rule_leaves(conditions);
 
     // The rules are evaluated on the latest bar, but every indicator needs history
-    // behind it: the panel's default range "Today" fetched one day — no daily bar
-    // before the open, never the 20 bars required below — so every symbol came back
-    // "No candles" / "insufficient data". Always fetch ~100 bars of warm-up.
-    {
-        const int bar_s = bar_seconds_for(timeframe);
-        int warmup_days = 2;
-        if (bar_s >= 86400)
-            warmup_days = static_cast<int>(std::ceil(150.0 * bar_s / 86400.0)); // ~100 sessions
-        else if (bar_s > 0)
-            warmup_days = std::max(2, static_cast<int>(std::ceil(100.0 * bar_s / (6.5 * 3600.0) * 1.5)));
-        if (lookback_days < warmup_days) {
-            LOG_INFO("AlgoScanner", QString("Range %1 d too short for indicator warm-up — fetching %2 d")
-                                        .arg(lookback_days)
-                                        .arg(warmup_days));
-            lookback_days = warmup_days;
-        }
-    }
+    // behind it, whatever range was asked for.
+    lookback_days = std::max(lookback_days, scan::history_days(scan::history_bars(conditions), timeframe));
 
     CandleDataFetcher::instance().fetch_multi(
         symbols, timeframe, lookback_days, source, broker_id, account_id,
-        [this, conditions, logic, leaves](const QHash<QString, QVector<OhlcvCandle>>& data,
-                                          const QStringList& fetch_errors) {
+        [this, conditions, logic, leaves](const QHash<QString, FetchedBars>& data,
+                                          const QMap<QString, QString>& fetch_errors) {
             QJsonArray matches_arr;
-            QStringList all_errors = fetch_errors;
+            QStringList all_errors;
+            for (auto it = fetch_errors.begin(); it != fetch_errors.end(); ++it)
+                all_errors.append(QStringLiteral("%1: %2").arg(it.key(), it.value()));
             int scanned = 0;
 
             for (auto it = data.begin(); it != data.end(); ++it) {
-                scanned++;
-                const auto& candles = it.value();
-                if (candles.size() < 20) {
-                    all_errors.append(QString("%1: insufficient data (%2 candles)").arg(it.key()).arg(candles.size()));
-                    continue;
-                }
-
+                const auto& candles = it.value().candles;
                 // full_details: every rule with its met flag (OR logic short-circuited
                 // after the first hit, AND exported only up to evaluation order).
                 const auto eval = ConditionEvaluator::evaluate_group(conditions, logic, candles, /*full_details*/ true);
+                if (eval.unknown) {
+                    // Neither a match nor a "no": the rules have no value on these bars.
+                    all_errors.append(QStringLiteral("%1: %2").arg(it.key(), report::undecided_reason(eval)));
+                    continue;
+                }
+                scanned++;
                 if (!eval.triggered)
                     continue;
 
                 QJsonObject mo;
                 mo["symbol"] = it.key();
+                mo["exchange"] = venue_id_of(it.value().venue);
                 const OhlcvCandle& last = candles.last();
                 mo["price"] = last.close;
                 mo["bar_time"] = static_cast<double>(last.open_time);
@@ -143,21 +120,27 @@ void AlgoScanner::scan(const QJsonArray& conditions, const QStringList& symbols,
                     }
                     const auto rb = scan_signal::classify(def);
                     QJsonObject co;
+                    co["text"] = report::leaf_text(def, d.negated);
                     co["indicator"] = d.indicator;
                     co["field"] = d.field;
                     co["operator"] = d.op;
-                    co["value"] = d.target_value;
+                    co["value"] =
+                        std::isfinite(d.target_value) ? QJsonValue(d.target_value) : QJsonValue(QJsonValue::Null);
+                    co["value_moves"] = def.value("compare_mode").toString() == QLatin1String("indicator");
                     co["computed"] = std::isfinite(d.computed_value) ? QJsonValue(d.computed_value)
                                                                      : QJsonValue(QJsonValue::Null);
-                    co["met"] = d.met; // did THIS rule match (OR groups match on one)
-                    co["bias"] = scanner_bias_key(rb.bias);
-                    co["bias_reason"] = rb.reason;
+                    const bool holds = report::holds(d);
+                    co["met"] = holds; // does THIS rule hold (OR groups match on one)
+                    co["negated"] = d.negated;
+                    co["bias"] = scanner_bias_key(d.negated ? scan_signal::Bias::Neutral : rb.bias);
+                    co["bias_reason"] = d.negated ? QString() : rb.reason;
                     if (!d.error.isEmpty())
                         co["error"] = d.error;
                     conds.append(co);
-                    if (d.met) {
+                    if (holds) {
                         ++matched;
-                        matched_defs.append(def);
+                        if (!d.negated) // "not oversold" says nothing about the direction
+                            matched_defs.append(def);
                     }
                 }
                 mo["conditions"] = conds;
@@ -168,7 +151,7 @@ void AlgoScanner::scan(const QJsonArray& conditions, const QStringList& symbols,
 
             QJsonObject out;
             out["success"] = true;
-            out["total_scanned"] = scanned;
+            out["total_scanned"] = scanned; // decided one way or the other
             out["requested"] = static_cast<int>(data.size() + fetch_errors.size());
             // Leaf rules, not top-level nodes: a nested group counted as ONE condition,
             // so "2/3 matched" could not be compared with the per-rule columns.
@@ -187,7 +170,7 @@ void AlgoScanner::scan(const QJsonArray& conditions, const QStringList& symbols,
             LOG_DEBUG("AlgoScanner",
                       QString("Scan done: %1 matches / %2 scanned").arg(matches_arr.size()).arg(scanned));
         },
-        exchange_hint);
+        exchange_hint, this_listing_only);
 }
 
 } // namespace fincept::algo

@@ -1,5 +1,6 @@
 #include "screens/derivatives/DerivScenarioPage.h"
 
+#include "screens/derivatives/DerivStressPanel.h"
 #include "services/options/OptionModels.h"
 #include "services/options/ScenarioMath.h"
 #include "services/options/StrategyMath.h"
@@ -26,6 +27,7 @@
 #include <QPushButton>
 #include <QSlider>
 #include <QSpinBox>
+#include <QSplitter>
 #include <QStackedWidget>
 #include <QStyle>
 #include <QTimer>
@@ -34,6 +36,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace fincept::screens::deriv {
 
@@ -97,7 +100,7 @@ QJsonObject dsp_compute(const DspIn& in, const std::shared_ptr<std::atomic<bool>
         const sc::ShockResult r = sc::evaluate(in.spec, in.m, s);
         stress.append(QJsonArray{r.pnl, r.value, r.delta, r.gamma, r.vega_pt, r.theta_day});
     }
-    const sc::Cone cone = sc::probability_cone(in.m.spot, in.m.r, in.m.q, in.atm_iv, std::max(in.cone_days, 5.0), 61);
+    const sc::Cone cone = sc::probability_cone(in.m, in.atm_iv, std::max(in.cone_days, 5.0), 61);
     QJsonObject c;
     c["days"] = dsp_arr(cone.days);
     c["p2"] = dsp_arr(cone.p2);
@@ -113,6 +116,12 @@ QJsonObject dsp_compute(const DspIn& in, const std::shared_ptr<std::atomic<bool>
     out["delta"] = delta;
     out["vega"] = vega;
     out["stress"] = stress;
+    QJsonArray shocks; // what each result stands for: the table can be edited before the next ones arrive
+    for (const sc::Shock& s : in.stress)
+        shocks.append(QJsonArray{s.spot_pct, s.vol_pts, s.rate_bp, s.days});
+    out["shocks"] = shocks;
+    const st::PositionGreeks g = st::greeks(in.spec, in.m); // of today: they split the stress results
+    out["greeks"] = QJsonArray{g.delta, g.gamma, g.vega_pt, g.theta_day, g.rho_pct};
     out["cone"] = c;
     out["breakevens"] = dsp_arr(bes);
     out["value"] = st::position_value(in.spec, in.m, in.m.spot);
@@ -277,7 +286,14 @@ void DerivScenarioPage::build() {
                           {tr("Gamma"), [](double v) { return num(v, 3); }, false, {}},
                           {tr("Vega / pt"), [this](double v) { return money(v, currency_); }, false, {}},
                           {tr("Theta / day"), [this](double v) { return money(v, currency_); }, false, {}}});
-    views_->addWidget(stress_);
+    auto* stress_view = new QSplitter(Qt::Vertical, views_);
+    stress_view->setChildrenCollapsible(false);
+    stress_view->addWidget(stress_);
+    stress_parts_ = new DerivStressPanel(stress_view);
+    stress_view->addWidget(stress_parts_);
+    stress_view->setStretchFactor(0, 1);
+    stress_view->setStretchFactor(1, 1);
+    views_->addWidget(stress_view);
     pane_->set_content(views_);
     pane_->set_persist_limit(0);
     pane_->set_max_age(ui::autoload::kNeverRefresh);
@@ -582,6 +598,18 @@ void DerivScenarioPage::render(const QJsonObject& p) {
     const QJsonArray stress = p.value(QStringLiteral("stress")).toArray();
     for (int i = 0; i < stress.size(); ++i)
         stress_->set_metric_values(i, dsp_vec(stress[i]));
+    QVector<DerivStressPanel::Result> results;
+    const QVector<ui::ScenarioRow> scenarios = stress_->scenarios(); // for their names
+    const QJsonArray shocks = p.value(QStringLiteral("shocks")).toArray();
+    for (int i = 0; i < stress.size() && i < shocks.size() && i < scenarios.size(); ++i) {
+        const QVector<double> s = dsp_vec(shocks[i]);
+        results.append({scenarios[i].name,
+                        {s.value(0), s.value(1), s.value(2), s.value(3)},
+                        dsp_vec(stress[i]).value(0, std::numeric_limits<double>::quiet_NaN())});
+    }
+    const QVector<double> greeks = dsp_vec(p.value(QStringLiteral("greeks")));
+    stress_parts_->set_results({greeks.value(0), greeks.value(1), greeks.value(2), greeks.value(3), greeks.value(4)},
+                               p.value(QStringLiteral("spot")).toDouble(), c, results);
     note_->setText(tr("Current model value of the position: %1. P&L is measured against it, so the unshocked cell is "
                       "zero. European Black-Scholes-Merton revaluation; American early exercise is not modelled here.")
                        .arg(money(p.value(QStringLiteral("value")).toDouble(), c)));
@@ -621,7 +649,7 @@ QPixmap DerivScenarioPage::export_image() const {
         case 1:
             return ui::ChartExport::grab(cone_);
         case 2:
-            return ui::ChartExport::grab(stress_);
+            return ui::ChartExport::grab(views_->currentWidget()); // the table and its parts
         default:
             return grid_->grab_image();
     }

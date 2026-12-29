@@ -4,6 +4,8 @@ versus its share of the combined ownership.
 CLI: python contribution_analysis.py analyze <json>   keys acquirer {revenue, ebitda, net_income, ...},
      target {...}, ownership_split = the TARGET shareholders' share of the combined company (fraction or percent).
      Native form: contribution <acquirer_json> <target_json> <ownership_split>.
+A metric that was not given for both companies has no split (null); it is never estimated. The same goes for the
+ownership without ownership_split or the market values of both companies.
 """
 import sys
 from pathlib import Path
@@ -37,10 +39,11 @@ class ContributionAnalyzer:
         combined_assets = self.acquirer.total_assets + self.target.total_assets
 
         def split(acq, tgt, combined):
-            # null, not 0 %, when the metric was not supplied (a 0/0 share is unknown, not zero)
+            # null, not 0 %, when the metric was not supplied (a 0/0 share is unknown, not zero) or the two companies
+            # lose money together (a share of a loss reads the wrong way round)
             return {
-                'acquirer_pct': (acq / combined * 100) if combined else None,
-                'target_pct': (tgt / combined * 100) if combined else None
+                'acquirer_pct': (acq / combined * 100) if combined > 0 else None,
+                'target_pct': (tgt / combined * 100) if combined > 0 else None
             }
 
         return {
@@ -80,12 +83,35 @@ def _svc_company(p, role):
     if "shares" in d and "shares_outstanding" not in d:
         d["shares_outstanding"] = d["shares"]
     d.pop("shares", None)
-    revenue = float(d.get("revenue") or 0.0)
-    if not d.get("ebitda") and revenue:
-        d["ebitda"] = revenue * 0.20  # not supplied: assume a 20% EBITDA margin
-    if not d.get("ebit") and d.get("ebitda"):
-        d["ebit"] = float(d["ebitda"]) - revenue * 0.03
     return d
+
+
+def _drop_one_sided(analysis, acquirer, target):
+    """No split for a metric only one company gave: 100 / 0 would read as a contribution of nothing. The notes say
+    why a metric has no split."""
+    labels = {"revenue": "revenue", "ebitda": "EBITDA", "net_income": "net income", "total_assets": "total assets"}
+    outputs = {"total_assets": "assets_contribution"}
+    missing, names, losses = [], [], []
+    for metric, label in labels.items():
+        key = outputs.get(metric, metric + "_contribution")
+        absent = [r for r, d in (("acquirer", acquirer), ("target", target)) if d.get(metric) is None]
+        if not absent:
+            if analysis[key]["acquirer_pct"] is None:
+                losses.append(label)
+            continue
+        analysis[key] = {"acquirer_pct": None, "target_pct": None}
+        if len(absent) == 1:
+            missing.append(absent[0] + "_" + metric)
+            names.append("the %s's %s" % (absent[0], label))
+    notes = []
+    if missing:
+        analysis["missing_inputs"] = missing
+        notes.append("Not split, because it was not given: %s." % ", ".join(names))
+    if losses:
+        notes.append("Not split, because the two companies together have none or a loss: %s." % ", ".join(losses))
+    if notes:
+        analysis["notes"] = notes
+    return analysis
 
 
 def _service_argv(argv):
@@ -103,12 +129,14 @@ def _service_argv(argv):
         # MCP shape: the target's share of the combined entity from the two market values.
         acq_cap = _svc_num(p, "acquirer_market_cap", default=0.0)
         tgt_val = _svc_num(p, "target_deal_value", default=0.0)
-        split = tgt_val / (acq_cap + tgt_val) if (acq_cap + tgt_val) > 0 else 0.2
-    if split > 1.0:
-        split /= 100.0
-    split = min(max(split, 0.0), 0.99)
+        if acq_cap > 0 and tgt_val > 0:
+            split = tgt_val / (acq_cap + tgt_val)
+    if split is not None:
+        if split > 1.0:
+            split /= 100.0
+        split = min(max(split, 0.0), 0.99)
     return [argv[0], "contribution", json.dumps(_svc_company(p, "acquirer")), json.dumps(_svc_company(p, "target")),
-            repr(split)]
+            json.dumps(split)]
 # ---- service ABI shim (MAAnalyticsService) END ----
 
 
@@ -132,14 +160,13 @@ def main():
             acquirer_data = json.loads(sys.argv[2])
             target_data = json.loads(sys.argv[3])
             # ownership_split can be a float or a JSON dict with acquirer_shares/target_shares
-            ownership_arg = sys.argv[4] if len(sys.argv) > 4 else '0.2'
-            try:
-                ownership_split = float(ownership_arg)
-            except ValueError:
-                ownership_json = json.loads(ownership_arg)
-                acq_shares = ownership_json.get('acquirer_shares', 100000000)
-                tgt_shares = ownership_json.get('target_shares', 20000000)
-                ownership_split = tgt_shares / (acq_shares + tgt_shares)
+            ownership_split = json.loads(sys.argv[4]) if len(sys.argv) > 4 else None
+            if isinstance(ownership_split, dict):
+                acq_shares = _svc_num(ownership_split, 'acquirer_shares', default=0.0)
+                tgt_shares = _svc_num(ownership_split, 'target_shares', default=0.0)
+                ownership_split = tgt_shares / (acq_shares + tgt_shares) if acq_shares > 0 and tgt_shares > 0 else None
+            split_known = ownership_split is not None
+            ownership_split = float(ownership_split) if split_known else 0.0
 
             # Build CompanyFinancials with defaults for missing fields
             def build_financials(data):
@@ -170,11 +197,17 @@ def main():
             # ownership_split represents target's ownership in combined entity
             # If target gets X%, then acquirer_shares/(acquirer_shares + new_shares) = 1-X
             # Assume acquirer has 100M shares, calculate new shares issued
-            acquirer_shares = 100_000_000  # Default assumption
+            acquirer_shares = 100_000_000  # any number: only the ratio is used
             new_shares_issued = (acquirer_shares * ownership_split) / (1 - ownership_split) if ownership_split < 1 else 0
 
             analyzer = ContributionAnalyzer(acquirer, target)
-            analysis = analyzer.analyze_contributions(acquirer_shares, new_shares_issued)
+            analysis = _drop_one_sided(analyzer.analyze_contributions(acquirer_shares, new_shares_issued),
+                                       acquirer_data, target_data)
+            if not split_known:
+                analysis["ownership"] = {"acquirer_pct": None, "target_pct": None}
+                analysis["missing_inputs"] = analysis.get("missing_inputs", []) + ["ownership_split"]
+                analysis["notes"] = analysis.get("notes", []) + [
+                    "No ownership: it needs the target shareholders' share, or the market values of both companies."]
 
             result = {"success": True, "data": analysis}
             print(json.dumps(result))

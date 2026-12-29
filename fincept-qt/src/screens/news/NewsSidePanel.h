@@ -21,7 +21,7 @@ struct NewsTickerMention {
     int bullish = 0;            ///< of which tagged bullish
     int bearish = 0;            ///< of which tagged bearish
     double net_sentiment = 0.0; ///< mean finance-VADER score of the SCORED articles, -1..1
-    int64_t latest_ts = 0;      ///< newest mention, unix seconds
+    int64_t latest_ts = 0;      ///< newest dated mention, unix seconds; 0 = none has a date
     int scored = 0;             ///< articles with a measured tone (net_sentiment is their mean)
     int previous = -1;          ///< mentions in the previous window of the same length; -1 = unknown
     QString earnings;           ///< "ER 3d" when the company reports soon

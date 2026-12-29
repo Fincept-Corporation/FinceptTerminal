@@ -51,15 +51,17 @@ QString ExchangePresentation::format_price(double prob) const {
 }
 
 QString ExchangePresentation::format_volume(double v) const {
+    if (volume_in_contracts)
+        return pm_tr("%1 contracts").arg(pm_fmt::compact(v, pm_fmt::Compact::FromSettings));
+    return format_liquidity(v);
+}
+
+QString ExchangePresentation::format_liquidity(double v) const {
     // Money in the venue's settlement currency (USDC on Polymarket, USD on Kalshi),
     // abbreviated per the user's compact-number setting. The venue's own figure:
     // never converted. A stablecoin is its own currency ("USDC 1.23M"); the user
     // can give USDC a "$" symbol in Settings > Currency & Number Format.
     return pm_fmt::money(v, currency.isEmpty() ? QStringLiteral("USD") : currency, pm_fmt::Compact::FromSettings);
-}
-
-QString ExchangePresentation::format_liquidity(double v) const {
-    return format_volume(v);
 }
 
 double ExchangePresentation::display_probability(const pred::PredictionMarket& market, int index) const {
@@ -184,6 +186,7 @@ ExchangePresentation ExchangePresentation::for_kalshi() {
     p.accent = QColor(colors::CYAN());
     p.accent_dim = colors::tint_color(p.accent, 0.6);
     p.currency = QStringLiteral("USD"); // Kalshi settles in US dollars
+    p.volume_in_contracts = true;       // volume_fp, open_interest_fp
     p.price_style = PriceStyle::Dollars;
     p.price_decimal_places = 2;
     p.view_names = {QStringLiteral("MARKETS"), QStringLiteral("EVENTS"), QStringLiteral("SETTLED"),

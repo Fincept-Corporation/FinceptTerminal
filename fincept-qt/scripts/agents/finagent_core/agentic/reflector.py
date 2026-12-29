@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 
 _CRITIC_SYSTEM_PROMPT = """You are a critical reviewer of an autonomous AI agent's progress on a financial task.
@@ -69,10 +69,15 @@ class ReflectorDecision:
 
 
 class Reflector:
-    """LLM critic with budget-aware prompting and JSON-decision parsing."""
+    """LLM critic with budget-aware prompting and JSON-decision parsing.
 
-    def __init__(self, api_keys: Dict[str, str]):
+    `on_run(prompt, run)` gets the critic's own model calls, for a caller that
+    counts what they cost.
+    """
+
+    def __init__(self, api_keys: Dict[str, str], on_run: Optional[Callable[[str, Any], None]] = None):
         self.api_keys = api_keys
+        self.on_run = on_run
 
     def assess(
         self,
@@ -135,10 +140,11 @@ class Reflector:
             pct_tokens = 100 * budget_snapshot["tokens_used"] / max(budget_snapshot["max_tokens"], 1)
             pct_wall = 100 * budget_snapshot["wall_s"] / max(budget_snapshot["max_wall_s"], 1)
             pct_steps = 100 * budget_snapshot["steps_used"] / max(budget_snapshot["max_steps"], 1)
+            cost = (f"${budget_snapshot['cost_used']:.2f} / ${budget_snapshot['max_cost_usd']:.2f}"
+                    if budget_snapshot.get("cost_known", True) else "not known")
             budget_block = (
                 f"Budget used: tokens {pct_tokens:.0f}%, wall {pct_wall:.0f}%, "
-                f"steps {pct_steps:.0f}%, cost ${budget_snapshot['cost_used']:.2f} / "
-                f"${budget_snapshot['max_cost_usd']:.2f}."
+                f"steps {pct_steps:.0f}%, cost {cost}."
             )
 
         prompt = (
@@ -161,6 +167,8 @@ class Reflector:
                 # The critic's model failed; its error text is not a verdict.
                 return ReflectorDecision(decision="continue", reason="reflector_error",
                                          source="reflector_error")
+            if self.on_run:
+                self.on_run(prompt, response)
             raw = (agent.get_response_content(response) or "").strip()
             return _parse_decision(raw)  # source="llm-critic" baked in
         except Exception:

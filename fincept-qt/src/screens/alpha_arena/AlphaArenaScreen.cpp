@@ -1,34 +1,38 @@
 #include "screens/alpha_arena/AlphaArenaScreen.h"
-#include "ui/theme/Theme.h"
 
+#include "screens/alpha_arena/ArenaEvidencePanel.h"
 #include "screens/alpha_arena/ArenaTabs.h"
 #include "screens/alpha_arena/EquityCurveWidget.h"
 #include "screens/alpha_arena/LeaderboardCards.h"
 #include "screens/alpha_arena/NewCompetitionWizard.h"
+#include "services/alpha_arena/ArenaAccounting.h"
 #include "services/alpha_arena/ArenaEngine.h"
 #include "services/alpha_arena/ArenaMetrics.h"
 #include "services/alpha_arena/ArenaModelRegistry.h"
 #include "services/alpha_arena/ArenaStore.h"
+#include "services/alpha_arena/PaperExchange.h"
 #include "services/llm/ProviderCatalog.h"
+#include "ui/theme/Theme.h"
 #include "ui/widgets/EmptyState.h"
 #include "ui/widgets/ModelBadge.h"
 
 #include <QComboBox>
-#include <QPointer>
-#include <QStyle>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLocale>
 #include <QMessageBox>
+#include <QPointer>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QStyle>
+#include <QTabWidget>
 #include <QTimer>
 #include <QVBoxLayout>
 
 #include <algorithm>
-#include <limits>
+#include <numeric>
 
 namespace fincept::screens::alpha_arena {
 using fincept::arena::ArenaEngine;
@@ -48,6 +52,14 @@ void aa_set_tone(QWidget* w, const char* tone) {
     w->setProperty("tone", QString::fromLatin1(tone));
     w->style()->unpolish(w);
     w->style()->polish(w);
+}
+
+void set_sharpe(AgentCardData& c, const fincept::arena::ArenaPerformance& perf) {
+    c.sharpe = perf.sharpe;
+    c.sharpe_error = perf.sharpe_error;
+    c.sharpe_valid = perf.sharpe_valid;
+    c.sharpe_stands_out = perf.sharpe_stands_out();
+    c.sharpe_returns = perf.returns_used;
 }
 } // namespace
 
@@ -264,8 +276,8 @@ void AlphaArenaScreen::refresh_start_page() {
         const QString name = fincept::ai_chat::ProviderCatalog::display_name(o.provider);
         if (!ready.contains(name))
             ready << name;
-        const QString p = o.provider.toLower();
-        keyed = keyed || (p != QLatin1String("fincept") && p != QLatin1String("ollama"));
+        keyed = keyed || (o.provider.toLower() != QLatin1String("fincept") &&
+                          !fincept::ai_chat::ProviderCatalog::is_local(o.provider));
     }
     QString note;
     ui::EmptyState::Tone tone = ui::EmptyState::Tone::Info;
@@ -303,9 +315,16 @@ QWidget* AlphaArenaScreen::build_dashboard() {
     top->setHandleWidth(1);
     top->setChildrenCollapsible(false);
     top->setStyleSheet(handle_css);
-    chart_ = new EquityCurveWidget(top);
+    chart_tabs_ = new QTabWidget(top);
+    chart_tabs_->setDocumentMode(true);
+    chart_ = new EquityCurveWidget(chart_tabs_);
+    chart_tabs_->addTab(chart_, tr("EQUITY"));
+    evidence_ = new ArenaEvidencePanel(chart_tabs_);
+    chart_tabs_->addTab(evidence_, tr("AGAINST HOLDING"));
+    connect(chart_tabs_, &QTabWidget::currentChanged, this, [this](int) { feed_evidence(); });
     cards_ = new LeaderboardCards(top);
-    top->addWidget(chart_);
+    connect(evidence_, &ArenaEvidencePanel::model_clicked, cards_, &LeaderboardCards::agent_selected);
+    top->addWidget(chart_tabs_);
     top->addWidget(cards_);
     top->setStretchFactor(0, 58);
     top->setStretchFactor(1, 42);
@@ -657,10 +676,13 @@ void AlphaArenaScreen::refresh_dashboard() {
         s.color = QColor(a.color_hex);
         by_agent[a.id] = s;
     }
+    QHash<QString, double> last_upnl; // as the last settled round stored it
     if (eq.is_ok())
         for (const auto& snap : eq.value())
-            if (by_agent.contains(snap.agent_id))
+            if (by_agent.contains(snap.agent_id)) {
                 by_agent[snap.agent_id].points.append(QPointF(double(snap.ts), snap.equity));
+                last_upnl[snap.agent_id] = snap.unrealized_pnl;
+            }
     chart_->set_data(by_agent.values(), cap_);
     series_cache_.clear();
     for (auto it = by_agent.cbegin(); it != by_agent.cend(); ++it)
@@ -681,20 +703,27 @@ void AlphaArenaScreen::refresh_dashboard() {
             const auto acct = ArenaEngine::instance().account_view(a.id);
             c.equity = acct.equity;
             c.open_positions = acct.positions.size();
-            for (auto it = acct.upnl.cbegin(); it != acct.upnl.cend(); ++it)
-                c.upnl += it.value();
-        } else if (!by_agent[a.id].points.isEmpty()) {
-            c.equity = by_agent[a.id].points.last().y();
+            c.not_current = acct.not_current;
+            c.upnl = std::accumulate(acct.upnl.cbegin(), acct.upnl.cend(), 0.0);
         } else {
-            c.equity = cap_;
+            const auto open = ArenaStore::instance().positions_for(competition_id_, a.id);
+            const auto cash = ArenaStore::instance().account_balance(competition_id_, a.id);
+            const auto& points = by_agent[a.id].points;
+            const double last = points.isEmpty() ? 0.0 : points.last().y();
+            c.open_positions = open.is_ok() ? static_cast<int>(open.value().size()) : 0;
+            if (open.is_ok())
+                c.upnl = fincept::arena::arena_past_upnl(
+                    c.open_positions,
+                    last_upnl.contains(a.id) ? std::optional<double>(last_upnl.value(a.id)) : std::nullopt);
+            c.as_of_last_round = c.open_positions > 0;
+            c.equity = fincept::arena::arena_final_equity(open.is_ok() && open.value().isEmpty() && cash.is_ok(),
+                                                          cash.is_ok() ? cash.value() : 0.0,
+                                                          points.isEmpty() ? nullptr : &last, cap_);
         }
-        const auto perf = fincept::arena::compute_arena_performance(
-            by_agent[a.id].points, cap_, is_active ? c.equity : std::numeric_limits<double>::quiet_NaN());
+        const auto perf = fincept::arena::compute_arena_performance(by_agent[a.id].points, cap_, c.equity);
         c.pnl_pct = perf.return_pct;
         c.max_dd_pct = perf.max_drawdown_pct;
-        c.sharpe = perf.sharpe;
-        c.sharpe_valid = perf.sharpe_valid;
-        c.sharpe_returns = perf.returns_used;
+        set_sharpe(c, perf);
         rows.append(c);
     }
     std::sort(rows.begin(), rows.end(),
@@ -702,6 +731,57 @@ void AlphaArenaScreen::refresh_dashboard() {
     cards_->set_data(rows);
     grid_->refresh();
     update_ticker();
+    feed_evidence();
+}
+
+void AlphaArenaScreen::feed_evidence() {
+    if (!evidence_ || !evidence_->isVisible() || competition_id_.isEmpty())
+        return;
+    auto& store = ArenaStore::instance();
+    const auto comp = store.competition(competition_id_);
+    if (comp.is_err())
+        return;
+    if (evidence_of_ != competition_id_) {
+        evidence_of_ = competition_id_;
+        evidence_rounds_.clear();
+    }
+    const auto fresh =
+        store.round_markets(competition_id_, evidence_rounds_.isEmpty() ? 0 : evidence_rounds_.last().seq);
+    if (fresh.is_ok())
+        evidence_rounds_ += fresh.value();
+    ArenaEvidenceInput in;
+    in.rounds = evidence_rounds_;
+    in.coins = comp.value().instruments;
+    in.capital = comp.value().capital_per_agent;
+    in.costs = {fincept::arena::PaperExchange::kTakerFee, fincept::arena::PaperExchange::kSlippage};
+    in.cadence_seconds = comp.value().cadence_seconds;
+    const auto totals = store.order_totals(competition_id_);
+    QHash<QString, qsizetype> at;
+    for (const auto& a : std::as_const(agents_cache_)) {
+        fincept::arena::ArenaTrack t;
+        t.id = a.id;
+        t.name = a.display_name;
+        t.color_hex = a.color_hex;
+        if (totals.is_ok()) {
+            const auto o = totals.value().value(a.id);
+            t.fees = o.fees;
+            t.traded = o.traded;
+            t.orders = o.orders;
+        }
+        at.insert(a.id, in.tracks.size());
+        in.tracks.append(t);
+    }
+    const auto equity = store.equity_series(competition_id_);
+    if (equity.is_ok()) {
+        for (const auto& s : equity.value()) {
+            const auto it = at.constFind(s.agent_id);
+            if (it == at.constEnd())
+                continue;
+            in.tracks[it.value()].seq.append(s.round_seq);
+            in.tracks[it.value()].equity.append(s.equity);
+        }
+    }
+    evidence_->set_data(in);
 }
 
 // Mids ticker: `BTC 94,126.0 ▲ · ETH 3,120.5 ▼ · …`, arrow/color vs the
@@ -760,14 +840,12 @@ void AlphaArenaScreen::rebuild_board_light() {
         const auto acct = ArenaEngine::instance().account_view(a.id);
         c.equity = acct.equity;
         c.open_positions = acct.positions.size();
-        for (auto it = acct.upnl.cbegin(); it != acct.upnl.cend(); ++it)
-            c.upnl += it.value();
+        c.not_current = acct.not_current;
+        c.upnl = std::accumulate(acct.upnl.cbegin(), acct.upnl.cend(), 0.0);
         const auto perf = fincept::arena::compute_arena_performance(series_cache_.value(a.id), cap_, c.equity);
         c.pnl_pct = perf.return_pct;
         c.max_dd_pct = perf.max_drawdown_pct;
-        c.sharpe = perf.sharpe;
-        c.sharpe_valid = perf.sharpe_valid;
-        c.sharpe_returns = perf.returns_used;
+        set_sharpe(c, perf);
         rows.append(c);
     }
     std::sort(rows.begin(), rows.end(),

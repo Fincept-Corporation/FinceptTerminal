@@ -4,6 +4,7 @@
 // (build_cfa_quant_panel); the per-command result rendering lives in
 // QuantModulePanel_CFA_Display.cpp.
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "screens/ai_quant_lab/QuantModulePanel.h"
 #include "screens/ai_quant_lab/QuantModulePanel_Common.h"
 #include "screens/ai_quant_lab/QuantModulePanel_GsHelpers.h"
@@ -72,7 +73,8 @@ QWidget* QuantModulePanel::build_cfa_quant_panel() {
 
     // ── Symbol / data input ─────────────────────────────────────────────────
     auto* symbol = new QLineEdit(w);
-    symbol->setPlaceholderText(tr("Ticker (AAPL, ^GSPC, BTC-USD) or comma-separated values"));
+    symbol->setPlaceholderText(tr("Ticker (%1, BTC-USD) or comma-separated values")
+                                   .arg(core::market::home_symbol_list(QStringLiteral("AAPL"))));
     symbol->setStyleSheet(input_ss());
     // The user's context first: their first watchlist symbol (else SPY).
     symbol->setText(series_default_symbol());

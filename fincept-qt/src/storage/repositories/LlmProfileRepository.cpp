@@ -2,12 +2,15 @@
 
 #include "storage/repositories/LlmProfileRepository.h"
 
+#include "core/config/Brand.h"
 #include "core/logging/Logger.h"
 #include "storage/repositories/LlmConfigRepository.h"
 #include "storage/secure/SecureStorage.h"
 
 #include <QSqlQuery>
 #include <QUuid>
+
+#include <algorithm>
 
 namespace fincept {
 
@@ -35,7 +38,7 @@ LlmProfile LlmProfileRepository::map_profile(QSqlQuery& q) {
     p.provider = q.value(2).toString();
     p.model_id = q.value(3).toString();
     p.api_key = q.value(4).toString();
-    p.base_url = q.value(5).toString();
+    p.base_url = brand::without_retired_host(q.value(5).toString());
     p.temperature = q.value(6).toDouble();
     p.max_tokens = q.value(7).toInt();
     p.system_prompt = q.value(8).toString();
@@ -165,6 +168,58 @@ Result<void> LlmProfileRepository::set_default(const QString& id) {
     return finish(Result<void>::ok());
 }
 
+namespace {
+/// The profile migration v010 made: its id is 32 hex digits, those of the settings page have dashes.
+bool is_built_in(const LlmProfile& p) {
+    return p.name == QLatin1String("Default") && p.id.size() == 32 && !p.id.contains(QLatin1Char('-'));
+}
+} // namespace
+
+Result<QString> LlmProfileRepository::yield_to_active_provider() {
+    const auto all = list_all_profiles();
+    if (all.is_err())
+        return Result<QString>::err(all.error());
+    const auto& profiles = all.value();
+    const auto it = std::find_if(profiles.cbegin(), profiles.cend(), [](const LlmProfile& p) { return p.is_default; });
+    if (it == profiles.cend())
+        return Result<QString>::ok({});
+    if (const auto r = exec_write("UPDATE llm_profiles SET is_default = 0", {}); r.is_err())
+        return Result<QString>::err(r.error());
+    if (!is_built_in(*it))
+        return Result<QString>::ok(it->name);
+    // It stays as a profile to pick, under a name that is true. Names are unique.
+    const QString plain = it->provider.compare(QLatin1String("fincept"), Qt::CaseInsensitive) == 0
+                              ? QStringLiteral("Fincept LLM")
+                              : it->provider.left(1).toUpper() + it->provider.mid(1);
+    QString name = plain;
+    for (int n = 2;
+         std::any_of(profiles.cbegin(), profiles.cend(), [&](const LlmProfile& p) { return p.name == name; }); ++n)
+        name = QStringLiteral("%1 %2").arg(plain).arg(n);
+    if (const auto r = exec_write("UPDATE llm_profiles SET name = ? WHERE id = ?", {name, it->id}); r.is_err())
+        return Result<QString>::err(r.error());
+    return Result<QString>::ok({});
+}
+
+Result<void> LlmProfileRepository::repair_built_in_default() {
+    const auto active = LlmConfigRepository::instance().get_active_provider();
+    if (active.is_err() || active.value().provider.isEmpty() ||
+        active.value().provider.compare(QLatin1String("fincept"), Qt::CaseInsensitive) == 0)
+        return Result<void>::ok(); // the profile and the provider say the same
+    const auto all = list_all_profiles();
+    if (all.is_err())
+        return Result<void>::err(all.error());
+    for (const LlmProfile& p : all.value()) {
+        // One the user pointed at a provider of their own is their choice.
+        if (!p.is_default || !is_built_in(p) || p.provider.compare(QLatin1String("fincept"), Qt::CaseInsensitive) != 0)
+            continue;
+        if (const auto r = yield_to_active_provider(); r.is_err())
+            return Result<void>::err(r.error());
+        LOG_INFO("LlmProfileRepo", QString("The active provider '%1' answers now, not the built-in default profile")
+                                       .arg(active.value().provider));
+    }
+    return Result<void>::ok();
+}
+
 // ── Assignment CRUD ───────────────────────────────────────────────────────────
 
 Result<void> LlmProfileRepository::assign_profile(const QString& context_type, const QString& context_id,
@@ -257,14 +312,11 @@ ResolvedLlmProfile LlmProfileRepository::legacy_fallback() const {
     if (gs.is_ok()) {
         auto& gq = gs.value();
         if (gq.next()) {
-            rp.temperature = gq.value(0).toDouble();
+            if (!gq.value(0).isNull()) // a stored 0 is the user's choice
+                rp.temperature = gq.value(0).toDouble();
             rp.max_tokens = gq.value(1).toInt();
         }
     }
-    if (rp.max_tokens == 0)
-        rp.max_tokens = 4096;
-    if (rp.temperature == 0.0)
-        rp.temperature = 0.7;
     return rp;
 }
 

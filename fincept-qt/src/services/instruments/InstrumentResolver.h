@@ -241,6 +241,9 @@ class InstrumentResolver : public QObject {
     /// static-initialisation time. Without one, instance() runs on empty sources.
     static bool register_default_sources(ResolverSources (*factory)());
 
+    /// The country a search with these options treats as home (ISO code; may be empty).
+    QString effective_home(const ResolveOptions& opts) const;
+
   private:
     enum class Mode : quint8 { Search, Resolve, Stored };
     struct Request;
@@ -278,7 +281,6 @@ class InstrumentResolver : public QObject {
     void forget_context(QObject* context);
     bool cache_get(const QString& key, ResolverRemoteReply* out);
     void cache_put(const QString& key, const ResolverRemoteReply& reply);
-    QString effective_home(const ResolveOptions& opts) const;
 
     ResolverSources sources_;
     std::atomic<quint64> next_id_{0};

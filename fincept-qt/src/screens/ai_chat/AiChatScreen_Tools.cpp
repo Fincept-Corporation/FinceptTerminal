@@ -18,7 +18,11 @@
 #include "screens/ai_chat/AiChatScreen.h"
 #include "screens/ai_chat/AiChatStyle.h"
 #include "screens/ai_chat/AiChatTranscript.h"
+#include "screens/ai_chat/AttachmentPreview.h"
 #include "services/llm/LlmToolActivity.h"
+#include "services/llm/ModelCatalog.h"
+#include "services/llm/ModelRouter.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/widgets/ScreenStatusBar.h"
 #include "ui/widgets/symbol/SymbolSearchBox.h"
 
@@ -53,9 +57,20 @@ bool tls_inside(const QWidget* root, const QWidget* w) {
     return false;
 }
 
-bool tls_is_image(const QFileInfo& fi) {
-    static const QStringList kImages = {"png", "jpg", "jpeg", "gif", "bmp", "webp", "svg", "tif", "tiff", "heic", "ico"};
-    return kImages.contains(fi.suffix().toLower());
+QString tls_own_key(const aichat::Attachment& a) {
+    return (a.kind == aichat::Attachment::Kind::Portfolio   ? QStringLiteral("portfolio:")
+            : a.kind == aichat::Attachment::Kind::Watchlist ? QStringLiteral("watchlist:")
+                                                            : QStringLiteral("screen:")) +
+           a.ref;
+}
+
+/// The part of a screen's text there is room for, cut between two lines.
+QString tls_screen_text(const QString& text, qsizetype max_chars) {
+    if (text.size() <= max_chars)
+        return text;
+    const qsizetype end = text.lastIndexOf(QLatin1Char('\n'), max_chars);
+    return text.left(end > 0 ? end : max_chars) + QStringLiteral("\n\n") +
+           AiChatScreen::tr("The rest of the screen is left out: there is no room for it.");
 }
 
 } // namespace
@@ -258,7 +273,8 @@ QVector<aichat::Attachment> AiChatScreen::outgoing_context() const {
         a.linked = true;
         out.append(a);
     }
-    for (const auto& c : context_) {
+    const QVector<aichat::Attachment> with_data = context_with_data();
+    for (const auto& c : with_data) {
         bool dup = false;
         for (const auto& o : std::as_const(out))
             dup = dup || (o.kind == c.kind && o.ref.compare(c.ref, Qt::CaseInsensitive) == 0);
@@ -268,31 +284,157 @@ QVector<aichat::Attachment> AiChatScreen::outgoing_context() const {
     return out;
 }
 
+QVector<aichat::Attachment> AiChatScreen::context_with_data() const {
+    QVector<aichat::Attachment> out = context_;
+    const auto tables =
+        std::count_if(out.begin(), out.end(), [](const aichat::Attachment& a) { return a.is_own_data(); });
+    if (tables == 0)
+        return out;
+    // The tables share what the chosen model has room for beside the attached files. The
+    // totals of a table are always there; rows go first.
+    const ai_chat::ModelChoice route =
+        ai_chat::ModelRouter::instance().resolve(QString::fromLatin1(ai_chat::kFeatureAiChat));
+    qsizetype room = ai_chat::ModelCatalog::attached_text_limit(route.provider_id(), route.model);
+    for (const auto& f : files_as_sent())
+        room -=
+            f.is_media() ? f.text_chars : std::min<qsizetype>(std::max<qint64>(0, f.bytes), aichat::kAttachMaxChars);
+    const qsizetype each = std::clamp<qsizetype>(room / tables, 1500, 40000);
+    for (aichat::Attachment& a : out) {
+        if (!a.is_own_data())
+            continue;
+        const QString key = tls_own_key(a);
+        const auto it = own_data_.constFind(key);
+        if (own_data_loading_.contains(key)) {
+            a.detail =
+                a.kind == aichat::Attachment::Kind::Screen ? tr("reading it…") : tr("reading the latest prices…");
+        } else if (a.kind == aichat::Attachment::Kind::Screen) {
+            // A closed screen that comes back with an earlier message keeps the text sent then.
+            const mcp::core::ScreenReadout read = screens_.value(key);
+            const bool earlier = !read.read_at.isValid() && !a.content.isEmpty();
+            const QString all = earlier ? a.content : read.text;
+            a.content = tls_screen_text(all, each);
+            a.tokens = a.content.size() / 3;
+            QStringList parts;
+            if (earlier)
+                parts << tr("as sent before");
+            else if (!a.content.isEmpty())
+                parts << tr("as of %1").arg(ui::formatting::time(read.read_at));
+            else
+                parts << (read.read_at.isValid() ? tr("There is no text on it. Only its name is sent.")
+                                                 : tr("It is no longer open. Only its name is sent."));
+            if (all.size() > each)
+                parts << tr("only its beginning fits");
+            if (a.tokens > 0)
+                parts << tr("≈ %1 tok").arg(aichat::format_count(a.tokens));
+            a.detail = parts.join(QStringLiteral(" · "));
+        } else if (it == own_data_.constEnd()) {
+            a.detail = tr("only its name is sent");
+        } else {
+            const ai_chat::OwnDataTable table = it->ok() ? it->table(each) : ai_chat::OwnDataTable{};
+            a.content = table.text;
+            a.tokens = table.text.size() / 3;
+            a.detail = aichat::own_data_line(*it, table);
+        }
+    }
+    return out;
+}
+
+void AiChatScreen::read_own_data(const aichat::Attachment& item, bool fresh) {
+    const QString key = tls_own_key(item);
+    if (!item.is_own_data() || own_data_loading_.contains(key))
+        return;
+    if (item.kind == aichat::Attachment::Kind::Screen) {
+        read_screen_of(item);
+        return;
+    }
+    own_data_loading_.insert(key);
+    ai_chat::load_own_data(
+        item.kind == aichat::Attachment::Kind::Portfolio ? ai_chat::OwnData::Kind::Portfolio
+                                                         : ai_chat::OwnData::Kind::Watchlist,
+        item.ref, item.name, this, [this, key](const ai_chat::OwnData& data) { own_data_read(key, data); }, fresh);
+    refresh_context_ui();
+}
+
+void AiChatScreen::read_screen_of(const aichat::Attachment& item) {
+    QWidget* const panel = mcp::core::open_screen(item.ref);
+    if (!panel) { // closed: what was read of it stays
+        status_->show_notice(tr("“%1” is no longer open, so it cannot be read again.").arg(item.name), QString(), {},
+                             6000, ui::ScreenStatusBar::Tone::Warn);
+        refresh_context_ui();
+        return;
+    }
+    const QString key = tls_own_key(item);
+    own_data_loading_.insert(key);
+    mcp::core::read_screen(panel, this, [this, key](const mcp::core::ScreenReadout& read) {
+        if (!own_data_loading_.remove(key))
+            return; // detached, or sent, in the meantime
+        screens_.insert(key, read);
+        refresh_context_ui();
+        send_if_read();
+    });
+    refresh_context_ui();
+}
+
+void AiChatScreen::read_old_data_again() {
+    const QVector<aichat::Attachment> attached = context_;
+    for (const auto& a : attached) {
+        if (a.kind == aichat::Attachment::Kind::Screen) {
+            const QDateTime read_at = screens_.value(tls_own_key(a)).read_at;
+            if (read_at.isValid() && read_at.secsTo(QDateTime::currentDateTime()) > 5LL * 60 &&
+                mcp::core::open_screen(a.ref))
+                read_own_data(a);
+            continue;
+        }
+        const auto it = own_data_.constFind(tls_own_key(a));
+        if (a.is_own_data() && it != own_data_.constEnd() && it->is_old())
+            read_own_data(a);
+    }
+}
+
+void AiChatScreen::own_data_read(const QString& key, const ai_chat::OwnData& data) {
+    if (!own_data_loading_.remove(key))
+        return; // detached, or sent, in the meantime
+    own_data_.insert(key, data);
+    refresh_context_ui();
+    send_if_read();
+}
+
+bool AiChatScreen::own_data_pending() const {
+    return std::any_of(context_.begin(), context_.end(), [this](const aichat::Attachment& a) {
+        return a.is_own_data() && own_data_loading_.contains(tls_own_key(a));
+    });
+}
+
+void AiChatScreen::view_attachment(const aichat::Attachment& item) {
+    if (item.is_media())
+        aichat::show_attached_media(this, aichat::media_of(item), item.problem.isEmpty() ? item.detail : item.problem);
+    else if (!item.content.isEmpty())
+        aichat::show_attachment_text(this, item.name, tr("This is exactly what the model gets with your next message."),
+                                     item.content, item.is_own_data());
+}
+
 void AiChatScreen::refresh_context_ui() {
     if (!composer_ || !context_rail_)
         return;
     const QVector<aichat::Attachment> ctx = outgoing_context();
-    composer_->set_chips(ctx, files_);
+    const QVector<aichat::Attachment> files = files_as_sent();
+    composer_->set_chips(ctx, files);
     context_rail_->set_linked_symbol(linked_symbol_.is_valid() ? linked_symbol_.symbol : QString(),
                                      linked_symbol_.asset_class, linked_context_pending_ && linked_symbol_.is_valid());
-    context_rail_->set_context(context_, files_);
+    QVector<aichat::Attachment> listed;
+    for (const auto& a : ctx)
+        if (!a.linked)
+            listed << a;
+    context_rail_->set_context(listed, files);
 
-    // The exact lines the context adds — files by their header line (contents are read on Send).
-    QStringList preview;
-    const QString lines = aichat::context_lines(ctx);
-    if (!lines.isEmpty())
-        preview << lines;
-    qint64 file_tokens = 0;
-    for (const auto& f : std::as_const(files_)) {
-        const bool cut = f.bytes > aichat::kAttachMaxChars;
-        preview << (cut ? QStringLiteral("[Attached file: %1 — truncated to the first %2 characters]")
-                              .arg(f.name, QString::number(aichat::kAttachMaxChars))
-                        : QStringLiteral("[Attached file: ") + f.name + QStringLiteral("]"));
-        if (f.bytes > 0)
-            file_tokens += std::min<qint64>(f.bytes, aichat::kAttachMaxChars) / 4;
-    }
+    // The exact lines the context adds; tables and files by their header line.
+    QStringList preview{aichat::context_lines(ctx), aichat::block_heads(ctx + files)};
+    preview.removeAll(QString());
     context_rail_->set_wire_preview(preview.join(QLatin1Char('\n')));
-    composer_->set_attachment_tokens(int(std::min<qint64>(file_tokens, 1000000)));
+    qint64 attached_tokens = 0;
+    for (const auto& a : ctx + files)
+        attached_tokens += a.tokens;
+    composer_->set_attachment_tokens(int(std::min<qint64>(attached_tokens, 1000000)));
     QString hint;
     if (linked_symbol_.is_valid())
         hint = linked_symbol_.symbol;
@@ -300,45 +442,6 @@ void AiChatScreen::refresh_context_ui() {
         if (hint.isEmpty() && c.kind == aichat::Attachment::Kind::Symbol)
             hint = c.ref;
     composer_->set_symbol_hint(hint);
-}
-
-void AiChatScreen::add_files(const QStringList& paths) {
-    QStringList refused;
-    for (const QString& p : paths) {
-        const QFileInfo fi(p);
-        if (!fi.exists() || !fi.isFile())
-            continue;
-        if (tls_is_image(fi)) {
-            refused << fi.fileName();
-            continue;
-        }
-        const QString abs = fi.absoluteFilePath();
-        bool dup = false;
-        for (const auto& f : std::as_const(files_))
-            dup = dup || f.ref == abs;
-        if (dup)
-            continue;
-        aichat::Attachment a;
-        a.kind = aichat::Attachment::Kind::File;
-        a.name = fi.fileName();
-        a.ref = abs;
-        a.bytes = fi.size(); // metadata only — the contents are read on Send
-        files_.append(a);
-    }
-    if (!refused.isEmpty() && status_)
-        status_->show_notice(tr("Not attached: %1 — images can't be sent; this chat sends text only.")
-                                 .arg(refused.join(QStringLiteral(", "))),
-                             QString(), {}, 6000, ui::ScreenStatusBar::Tone::Warn);
-    refresh_context_ui();
-    ScreenStateManager::instance().notify_changed(this);
-}
-
-void AiChatScreen::pick_files() {
-    const QStringList paths = QFileDialog::getOpenFileNames(
-        this, tr("Attach Files to Message"), QString(),
-        tr("Text files (*.txt *.md *.csv *.json *.ipynb *.py *.sql *.log *.xml *.yaml *.yml);;All Files (*)"));
-    if (!paths.isEmpty())
-        add_files(paths);
 }
 
 void AiChatScreen::pick_symbol() {
@@ -413,24 +516,33 @@ void AiChatScreen::add_context(const aichat::Attachment& item) {
         if (c.kind == item.kind && c.ref.compare(item.ref, Qt::CaseInsensitive) == 0)
             return;
     context_.append(item);
+    send_when_read_ = false; // what is sent has changed: SEND has to be pressed again
     if (item.kind == aichat::Attachment::Kind::Symbol && !item.ref.isEmpty()) {
         known_symbols_.insert(item.ref.toUpper());
         transcript_->set_known_symbols(known_symbols_);
     }
     refresh_context_ui();
+    read_own_data(item);
 }
 
 void AiChatScreen::remove_context(const aichat::Attachment& item) {
     if (item.kind == aichat::Attachment::Kind::Symbol && item.linked) {
         linked_context_pending_ = false;
-    } else if (item.kind == aichat::Attachment::Kind::File || item.kind == aichat::Attachment::Kind::Image) {
+    } else if (item.kind == aichat::Attachment::Kind::File || item.is_media()) {
         files_.removeIf([&item](const aichat::Attachment& f) { return f.ref == item.ref; });
+        media_.remove(item.ref);
         ScreenStateManager::instance().notify_changed(this);
     } else {
         context_.removeIf([&item](const aichat::Attachment& c) {
             return c.kind == item.kind && c.ref.compare(item.ref, Qt::CaseInsensitive) == 0;
         });
+        if (item.is_own_data()) {
+            own_data_.remove(tls_own_key(item));
+            screens_.remove(tls_own_key(item));
+            own_data_loading_.remove(tls_own_key(item));
+        }
     }
+    send_when_read_ = false;
     refresh_context_ui();
 }
 

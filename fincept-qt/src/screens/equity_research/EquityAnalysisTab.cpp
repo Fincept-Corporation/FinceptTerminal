@@ -13,8 +13,11 @@
 // replays it on a language change.
 #include "screens/equity_research/EquityAnalysisTab.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "screens/equity_research/EquityResearchFormat.h"
 #include "services/equity/EquityResearchService.h"
+#include "services/equity/LiveQuoteOverlay.h"
+#include "services/equity/ProfileReadings.h"
 #include "ui/theme/Theme.h"
 
 #include <QCoreApplication>
@@ -195,6 +198,7 @@ EquityAnalysisTab::EquityAnalysisTab(QWidget* parent) : QWidget(parent) {
     build_ui();
     auto& svc = services::equity::EquityResearchService::instance();
     connect(&svc, &services::equity::EquityResearchService::info_loaded, this, &EquityAnalysisTab::on_info_loaded);
+    connect(&svc, &services::equity::EquityResearchService::quote_loaded, this, &EquityAnalysisTab::on_quote_loaded);
     // The overlay was only ever hidden on the success path, so a failed "Info"
     // fetch left "LOADING ANALYSIS…" spinning over the tab forever.
     // Symbol-attributed: a late info failure for the previous symbol must not touch this one.
@@ -219,8 +223,10 @@ void EquityAnalysisTab::set_symbol(const QString& symbol) {
         return;
     current_symbol_ = symbol;
     info_loaded_ = false;
+    quote_ = {};
     loading_overlay_->show_loading(tr("LOADING ANALYSIS…"));
-    // Shown lazily: the info the header bar already loaded is re-emitted from cache.
+    // Shown lazily: the info and the quote the header bar already loaded are re-emitted from cache.
+    services::equity::EquityResearchService::instance().load_quote_only(symbol);
     services::equity::EquityResearchService::instance().load_info_only(symbol);
 }
 
@@ -384,18 +390,37 @@ EquityAnalysisTab::VerdictCard EquityAnalysisTab::build_verdict_card_(QWidget* p
 void EquityAnalysisTab::on_info_loaded(services::equity::StockInfo info) {
     if (info.symbol != current_symbol_)
         return;
-    cached_info_ = info;
+    cached_info_ = services::equity::with_live_quote(info, quote_);
     info_loaded_ = true;
     loading_overlay_->hide_loading();
 
-    populate_hero_(info);
+    render_priced_();
+    apply_verdict_(cards_[kCashFlow], assess_cashflow_(cached_info_));
+    apply_verdict_(cards_[kProfitability], assess_profitability_(cached_info_));
+    apply_verdict_(cards_[kGrowth], assess_growth_(cached_info_));
+}
 
-    apply_verdict_(cards_[kValuation], assess_valuation_(info));
-    apply_verdict_(cards_[kHealth], assess_health_(info));
-    apply_verdict_(cards_[kCashFlow], assess_cashflow_(info));
-    apply_verdict_(cards_[kProfitability], assess_profitability_(info));
-    apply_verdict_(cards_[kGrowth], assess_growth_(info));
-    apply_verdict_(cards_[kRisk], assess_risk_(info));
+void EquityAnalysisTab::on_quote_loaded(services::equity::QuoteData quote) {
+    if (quote.symbol != current_symbol_ || services::equity::is_older_quote(quote, quote_))
+        return;
+    quote_ = quote;
+    if (!info_loaded_)
+        return; // laid over the profile when that lands
+    const double before = cached_info_.current_price;
+    cached_info_ = services::equity::with_live_quote(cached_info_, quote);
+    if (cached_info_.current_price != before)
+        render_priced_();
+}
+
+/// Everything on the tab that has the price in it: the target gauge, the valuation, a bank's
+/// P/B and the place in the 52-week range.
+void EquityAnalysisTab::render_priced_() {
+    populate_hero_(cached_info_);
+    const QString at = equity_fmt::price_time(cached_info_.price_time);
+    hero_price_->setToolTip(at.isEmpty() ? QString() : tr("Price of %1").arg(at));
+    apply_verdict_(cards_[kValuation], assess_valuation_(cached_info_));
+    apply_verdict_(cards_[kHealth], assess_health_(cached_info_));
+    apply_verdict_(cards_[kRisk], assess_risk_(cached_info_));
 }
 
 void EquityAnalysisTab::populate_hero_(const services::equity::StockInfo& info) {
@@ -545,7 +570,8 @@ EquityAnalysisTab::Verdict EquityAnalysisTab::assess_valuation_(const services::
         v.line2 += tr("  ·  P/B %1").arg(fmt(s.price_to_book, 1));
     if (s.ev_to_ebitda > 0.0)
         v.line3 = tr("EV/EBITDA %1").arg(fmt(s.ev_to_ebitda, 1));
-    const QString sector = s.sector.isEmpty() || s.sector == QLatin1String("N/A") ? tr("the market") : s.sector;
+    const QString sector =
+        s.sector.isEmpty() || s.sector == QLatin1String("N/A") ? tr("the market") : i18n::catalog_text(s.sector);
     v.rationale = tr("P/E %1 vs a usual %2–%3 for %4.")
                       .arg(fmt(pe, 1), QString::number(n.pe_lo, 'f', 0), QString::number(n.pe_hi, 'f', 0), sector);
     if (has_pe && s.forward_pe > 0.0 && s.forward_pe < s.pe_ratio)
@@ -575,8 +601,9 @@ EquityAnalysisTab::Verdict EquityAnalysisTab::assess_health_(const services::equ
         return v;
     }
     const double net = s.total_cash - s.total_debt;
-    v.line1 = tr("Cash %1").arg(equity_fmt::money(s.total_cash, rep));
-    v.line2 = tr("Debt %1").arg(equity_fmt::money(s.total_debt, rep));
+    const bool has_cash = s.total_cash > 0.0, has_debt = s.total_debt > 0.0;
+    v.line1 = tr("Cash %1").arg(has_cash ? equity_fmt::money(s.total_cash, rep) : equity_fmt::dash());
+    v.line2 = tr("Debt %1").arg(has_debt ? equity_fmt::money(s.total_debt, rep) : equity_fmt::dash());
     const double ebitda = s.ebitda_margins > 0 && s.total_revenue > 0 ? s.ebitda_margins * s.total_revenue : std::nan("");
     const double nd_ebitda = std::isfinite(ebitda) && ebitda > 0 ? -net / ebitda : std::nan("");
     v.line3 = std::isfinite(nd_ebitda) ? tr("Net debt / EBITDA %1x").arg(QString::number(nd_ebitda, 'f', 1))
@@ -584,9 +611,10 @@ EquityAnalysisTab::Verdict EquityAnalysisTab::assess_health_(const services::equ
     if (net > 0.0) {
         v.rating_key = QT_TR_NOOP("STRONG");
         v.tone = Tone::Good;
-        v.rationale = tr("Net cash position — more cash than total debt.");
+        v.rationale = has_debt ? tr("Net cash position — more cash than total debt.")
+                               : tr("Cash on hand, and no debt is reported.");
     } else if (std::isfinite(nd_ebitda)) {
-        const QString sector = s.sector.isEmpty() ? tr("this sector") : s.sector;
+        const QString sector = s.sector.isEmpty() ? tr("this sector") : i18n::catalog_text(s.sector);
         if (nd_ebitda <= n.nd_ok) {
             v.rating_key = QT_TR_NOOP("STABLE");
             v.tone = Tone::Good;
@@ -606,36 +634,66 @@ EquityAnalysisTab::Verdict EquityAnalysisTab::assess_health_(const services::equ
         v.tone = Tone::Caution;
         v.rationale = tr("Debt vs cash only — no EBITDA reported to judge leverage against earnings.");
     }
+    if (!has_cash)
+        v.rationale += QLatin1Char(' ') + tr("Cash is not reported, so all of the debt is counted.");
     return v;
 }
 
 EquityAnalysisTab::Verdict EquityAnalysisTab::assess_cashflow_(const services::equity::StockInfo& s) const {
+    namespace rd = services::equity::readings;
+    using rd::CashFlow;
     Verdict v;
-    if (s.free_cashflow == 0.0 && s.operating_cashflow == 0.0) {
-        v.rating_key = QT_TR_NOOP("N/A");
-        v.tone = Tone::NA;
-        v.rationale = tr("Cash-flow figures not reported.");
-        return v;
-    }
-
     const QString rep = s.financial_currency.isEmpty() ? s.currency : s.financial_currency;
-    v.line1 = tr("FCF %1").arg(equity_fmt::money(s.free_cashflow, rep));
-    v.line2 = tr("Op CF %1").arg(equity_fmt::money(s.operating_cashflow, rep));
-    if (s.total_revenue > 0.0)
-        v.line3 = tr("FCF margin %1").arg(fmt_pct(s.free_cashflow / s.total_revenue));
-
-    if (s.free_cashflow > 0.0) {
-        v.rating_key = QT_TR_NOOP("STRONG");
-        v.tone = Tone::Good;
-        v.rationale = tr("Generates positive free cash flow after capex.");
-    } else if (s.operating_cashflow > 0.0) {
-        v.rating_key = QT_TR_NOOP("REINVESTING");
-        v.tone = Tone::Caution;
-        v.rationale = tr("Operating cash is positive but FCF is negative (heavy investment).");
-    } else {
-        v.rating_key = QT_TR_NOOP("BURNING CASH");
-        v.tone = Tone::Bad;
-        v.rationale = tr("Operations are consuming cash.");
+    const auto money = [&rep](double x) { return rd::reported(x) ? equity_fmt::money(x, rep) : equity_fmt::dash(); };
+    const CashFlow reading = rd::cash_flow(s.free_cashflow, s.operating_cashflow, s.sector, s.industry);
+    if (reading != CashFlow::NotReported) {
+        v.line1 = tr("FCF %1").arg(money(s.free_cashflow));
+        v.line2 = tr("Op CF %1").arg(money(s.operating_cashflow));
+        if (s.total_revenue > 0.0 && rd::reported(s.free_cashflow) && reading != CashFlow::ClientMoney)
+            v.line3 = tr("FCF margin %1").arg(fmt_pct(s.free_cashflow / s.total_revenue));
+    }
+    switch (reading) {
+        case CashFlow::NotReported:
+            v.rating_key = QT_TR_NOOP("N/A");
+            v.tone = Tone::NA;
+            v.rationale = tr("Cash-flow figures not reported.");
+            break;
+        case CashFlow::ClientMoney:
+            v.rating_key = QT_TR_NOOP("SEE CAPITAL");
+            v.tone = Tone::Neutral;
+            v.rationale =
+                tr("Deposits, premiums, loans and client balances run through the cash flow of a bank, insurer "
+                   "or lender, so its sign says nothing about strength — see Financials → Ratios.");
+            break;
+        case CashFlow::Strong:
+            v.rating_key = QT_TR_NOOP("STRONG");
+            v.tone = Tone::Good;
+            v.rationale = tr("Generates positive free cash flow after capex.");
+            break;
+        case CashFlow::Reinvesting:
+            v.rating_key = QT_TR_NOOP("REINVESTING");
+            v.tone = Tone::Caution;
+            v.rationale = tr("Operating cash is positive but FCF is negative (heavy investment).");
+            break;
+        case CashFlow::Burning:
+            v.rating_key = QT_TR_NOOP("BURNING CASH");
+            v.tone = Tone::Bad;
+            v.rationale = tr("Operations are consuming cash.");
+            break;
+        case CashFlow::FreeNegative:
+            v.rating_key = QT_TR_NOOP("FCF NEGATIVE");
+            v.tone = Tone::Caution;
+            v.rationale =
+                tr("Free cash flow is negative. Operating cash flow is not reported, so it is not known whether "
+                   "operations or investment take the cash.");
+            break;
+        case CashFlow::OperatingOnly:
+            v.rating_key = QT_TR_NOOP("CASH POSITIVE");
+            v.tone = Tone::Neutral;
+            v.rationale =
+                tr("Operations bring in cash. Free cash flow is not reported, so what investment leaves of it is "
+                   "not known.");
+            break;
     }
     return v;
 }
@@ -644,18 +702,18 @@ EquityAnalysisTab::Verdict EquityAnalysisTab::assess_profitability_(const servic
     using analysis_tab_detail::sector_norm;
     Verdict v;
     const auto& n = sector_norm(s.sector, s.industry);
-    const bool any = s.roe != 0.0 || s.roa != 0.0 || s.profit_margins != 0.0;
-    if (!any) {
+    const bool has_roe = s.roe != 0.0, has_margin = s.profit_margins != 0.0;
+    if (!has_roe && !has_margin) {
         v.rating_key = QT_TR_NOOP("N/A");
         v.tone = Tone::NA;
-        v.rationale = tr("Profitability ratios not reported.");
+        v.rationale = tr("Return on equity and net margin not reported.");
         return v;
     }
     v.line1 = tr("ROE %1   ROA %2").arg(fmt_pct(s.roe), fmt_pct(s.roa));
     v.line2 = tr("Net margin %1").arg(fmt_pct(s.profit_margins));
     if (s.operating_margins != 0.0)
         v.line3 = tr("Oper. margin %1").arg(fmt_pct(s.operating_margins));
-    const QString sector = s.sector.isEmpty() ? tr("the sector") : s.sector;
+    const QString sector = s.sector.isEmpty() ? tr("the sector") : i18n::catalog_text(s.sector);
     if (s.profit_margins < 0.0) {
         v.rating_key = QT_TR_NOOP("LOSS-MAKING");
         v.tone = Tone::Bad;
@@ -672,7 +730,11 @@ EquityAnalysisTab::Verdict EquityAnalysisTab::assess_profitability_(const servic
     } else {
         v.rating_key = QT_TR_NOOP("THIN");
         v.tone = Tone::Caution;
-        v.rationale = tr("Returns below what is typical for %1 (ROE under %2).").arg(sector, equity_fmt::pct(n.roe_ok, 0));
+        v.rationale =
+            has_roe
+                ? tr("Returns below what is typical for %1 (ROE under %2).").arg(sector, equity_fmt::pct(n.roe_ok, 0))
+                : tr("Net margin below what is typical for %1 (under %2); return on equity is not reported.")
+                      .arg(sector, equity_fmt::pct(n.margin_thin * 2.0, 0));
     }
     return v;
 }
@@ -691,8 +753,9 @@ EquityAnalysisTab::Verdict EquityAnalysisTab::assess_growth_(const services::equ
     v.line2 = tr("Earnings %1").arg(s.earnings_growth != 0.0 ? equity_fmt::pct(s.earnings_growth, 1, true) : equity_fmt::dash());
     // yfinance growth fields compare the latest quarter with the year-ago quarter.
     v.line3 = tr("latest quarter, YoY");
-    const double g = s.revenue_growth != 0.0 ? s.revenue_growth : s.earnings_growth;
-    const QString sector = s.sector.isEmpty() ? tr("the sector") : s.sector;
+    const bool by_revenue = s.revenue_growth != 0.0;
+    const double g = by_revenue ? s.revenue_growth : s.earnings_growth;
+    const QString sector = s.sector.isEmpty() ? tr("the sector") : i18n::catalog_text(s.sector);
     if (g > n.growth_high) {
         v.rating_key = QT_TR_NOOP("HIGH GROWTH");
         v.tone = Tone::Good;
@@ -704,12 +767,16 @@ EquityAnalysisTab::Verdict EquityAnalysisTab::assess_growth_(const services::equ
     } else if (g >= -0.02) {
         v.rating_key = QT_TR_NOOP("FLAT");
         v.tone = Tone::Neutral;
-        v.rationale = tr("Latest-quarter revenue is roughly unchanged year over year.");
+        v.rationale = by_revenue ? tr("Latest-quarter revenue is roughly unchanged year over year.")
+                                 : tr("Latest-quarter earnings are roughly unchanged year over year.");
     } else {
         v.rating_key = QT_TR_NOOP("DECLINING");
         v.tone = Tone::Bad;
-        v.rationale = tr("Latest-quarter revenue is below the year-ago quarter.");
+        v.rationale = by_revenue ? tr("Latest-quarter revenue is below the year-ago quarter.")
+                                 : tr("Latest-quarter earnings are below the year-ago quarter.");
     }
+    if (!by_revenue)
+        v.rationale += QLatin1Char(' ') + tr("Judged by earnings: revenue growth is not reported.");
     return v;
 }
 

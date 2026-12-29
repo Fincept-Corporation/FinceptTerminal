@@ -40,7 +40,7 @@ class WorldBankPanel : public EconPanelBase {
     QLabel* indicator_hdr_ = nullptr;
     QLabel* years_lbl_ = nullptr;
 
-    QString selected_country_ = "US";
+    QString selected_country_; ///< ISO-2; empty = the user's own (core::market::data_country())
     QString selected_indicator_;
     bool countries_loaded_ = false;
 };

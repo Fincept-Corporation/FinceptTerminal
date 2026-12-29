@@ -4,9 +4,12 @@
 #include "core/symbol/SymbolGroup.h"
 #include "core/symbol/SymbolGroupRegistry.h"
 #include "core/symbol/SymbolRef.h"
+#include "python/PythonRunner.h"
 #include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
+#include "ui/widgets/DataHealthChip.h"
 #include "ui/widgets/EnterprisePromo.h"
+#include "ui/widgets/NotifBell.h"
 #include "ui/widgets/PlanHint.h"
 #include "ui/widgets/PythonSetupChip.h"
 #include "ui/widgets/ThemeHelpers.h"
@@ -60,9 +63,17 @@ StatusBar::StatusBar(QWidget* parent) : QWidget(parent) {
     chips_layout_->setContentsMargins(8, 0, 0, 0);
     chips_layout_->setSpacing(8);
     hl->addLayout(chips_layout_);
+    chips_layout_->addWidget(new DataHealthChip(this));
     // Python environment install/sync progress — hidden unless a setup or
     // background sync is running or the last one failed (click retries).
     chips_layout_->addWidget(new PythonSetupChip(this));
+    python_queue_label_ = mk({}, "sbPythonQueue");
+    python_queue_label_->hide();
+    chips_layout_->addWidget(python_queue_label_);
+    python_queue_delay_.setSingleShot(true);
+    python_queue_delay_.setInterval(1000);
+    connect(&python_queue_delay_, &QTimer::timeout, this,
+            [this]() { python_queue_label_->setVisible(python::PythonRunner::instance().queue_state().waiting > 0); });
     // What the plan means for market data, always in view: on Free the price
     // per call and "Included with Pro" (opens Plans & Pricing); on Pro the
     // confirmation that data uses no credits. Hidden until the server has sent
@@ -87,6 +98,9 @@ StatusBar::StatusBar(QWidget* parent) : QWidget(parent) {
     ready_label_->setVisible(false);
     ready_sep->setVisible(false);
 
+    hl->addSpacing(12);
+    hl->addWidget(new NotifBell(this));
+
     retranslateUi();
 
     connect(&ThemeManager::instance(), &ThemeManager::theme_changed, this,
@@ -99,8 +113,41 @@ StatusBar::StatusBar(QWidget* parent) : QWidget(parent) {
 void StatusBar::changeEvent(QEvent* e) {
     if (e->type() == QEvent::LanguageChange) {
         retranslateUi();
+        if (python_queue_wired_)
+            update_python_queue();
     }
     QWidget::changeEvent(e);
+}
+
+void StatusBar::showEvent(QShowEvent* e) {
+    QWidget::showEvent(e);
+    if (python_queue_wired_)
+        return;
+    // Not in the constructor: the first use of the runner looks for the interpreter.
+    python_queue_wired_ = true;
+    connect(&python::PythonRunner::instance(), &python::PythonRunner::queue_changed, this,
+            &StatusBar::update_python_queue);
+    update_python_queue();
+}
+
+void StatusBar::update_python_queue() {
+    const auto queue = python::PythonRunner::instance().queue_state();
+    if (queue.waiting <= 0) {
+        python_queue_delay_.stop();
+        python_queue_label_->hide();
+        return;
+    }
+    python_queue_label_->setText(tr("PYTHON: %1 WAITING").arg(queue.waiting));
+    python_queue_label_->setToolTip(tr("Python tasks at work: %1 of %2 places, %3 of them for long ones such as "
+                                       "training runs and backtests.\nWaiting for a place: %4, of these long ones: "
+                                       "%5.\nThey start by themselves as soon as there is a place.")
+                                        .arg(queue.running)
+                                        .arg(queue.max_running)
+                                        .arg(queue.running_long)
+                                        .arg(queue.waiting)
+                                        .arg(queue.waiting_long));
+    if (python_queue_label_->isHidden() && !python_queue_delay_.isActive())
+        python_queue_delay_.start();
 }
 
 void StatusBar::retranslateUi() {
@@ -199,6 +246,7 @@ void StatusBar::refresh_theme() {
                           "QPushButton#sbEnterprise:hover { color:%6; }"
                           "#sbFeed { color:%3; background:transparent; }"
                           "#sbSpacer { background:transparent; }"
+                          "#sbPythonQueue { color:%5; background:transparent; font-weight:700; }"
                           "#sbReady { color:%4; font-weight:700; background:transparent; }")
                       .arg(colors::BG_BASE(), colors::BORDER_MED(), colors::TEXT_DIM(), colors::SUCCESS(),
                            colors::AMBER(), colors::TEXT_PRIMARY()));

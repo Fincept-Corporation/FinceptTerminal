@@ -11,6 +11,10 @@
 #include "services/options/OptionChainTypes.h"
 #include "storage/repositories/BaseRepository.h"
 
+#include <QHash>
+#include <QPair>
+#include <QVector>
+
 namespace fincept {
 
 class OISnapshotsRepository : public BaseRepository<fincept::services::options::OISample> {
@@ -18,8 +22,8 @@ class OISnapshotsRepository : public BaseRepository<fincept::services::options::
     static OISnapshotsRepository& instance();
 
     /// Bulk INSERT OR REPLACE — single transaction. Each sample is a
-    /// minute-aligned snapshot for one token.
-    Result<void> upsert_batch(qint64 token, const QVector<fincept::services::options::OISample>& samples);
+    /// minute-aligned snapshot of its token.
+    Result<void> upsert_batch(const QVector<QPair<qint64, fincept::services::options::OISample>>& samples);
 
     /// Most recent N samples for a token (ts_minute DESC).
     Result<QVector<fincept::services::options::OISample>> get_recent(qint64 token, int limit);
@@ -28,6 +32,10 @@ class OISnapshotsRepository : public BaseRepository<fincept::services::options::
     /// Bounds inclusive. `until_minute=0` means "now".
     Result<QVector<fincept::services::options::OISample>> get_window(qint64 token, qint64 since_minute,
                                                                      qint64 until_minute = 0);
+
+    /// The newest open interest of each token within [from, to] (epoch seconds, both ends
+    /// included). Tokens without a sample there are missing.
+    Result<QHash<qint64, qint64>> last_oi(const QVector<qint64>& tokens, qint64 from, qint64 to);
 
     /// Delete rows older than the given minute floor (epoch seconds).
     /// Returns the number of rows deleted on success.

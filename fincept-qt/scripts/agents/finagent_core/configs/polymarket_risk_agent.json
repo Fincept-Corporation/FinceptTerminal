@@ -15,7 +15,7 @@
   "config": {
     "model": {
       "provider": "openai",
-      "model_id": "gpt-4o-mini",
+      "model_id": "gpt-6-luna",
       "temperature": 0.1,
       "max_tokens": 2048
     },

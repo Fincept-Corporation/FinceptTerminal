@@ -101,7 +101,8 @@ QWidget* MAModulePanel::build_advanced_panel() {
         reg_vl->setSpacing(8);
 
         auto* reg_type = new QComboBox(reg);
-        reg_type->addItems({"OLS", "Multiple"});
+        reg_type->addItem(QStringLiteral("OLS"), QStringLiteral("ols"));
+        reg_type->addItem(tr("Multiple"), QStringLiteral("multiple"));
         reg_type->setStyleSheet(QString("QComboBox { background:%1; color:%2; border:1px solid %3;"
                                         "font-family:%4; font-size:%5px; padding:4px 6px; }")
                                     .arg(ui::colors::BG_RAISED(), ui::colors::TEXT_PRIMARY(), ui::colors::BORDER_MED())
@@ -144,7 +145,7 @@ QWidget* MAModulePanel::build_advanced_panel() {
             if (!comps.isEmpty())
                 params["comp_data"] = comps;
             status_label_->setText(tr("Running Regression..."));
-            params["type"] = combo_inputs_["reg_type"]->currentText().toLower();
+            params["type"] = combo_inputs_["reg_type"]->currentData().toString();
             QJsonObject subject;
             subject["revenue"] = double_inputs_["reg_subj_revenue"]->value();
             subject["ebitda"] = double_inputs_["reg_subj_ebitda"]->value();

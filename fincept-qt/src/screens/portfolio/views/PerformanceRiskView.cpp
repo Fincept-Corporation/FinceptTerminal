@@ -65,19 +65,6 @@ struct PrvPoint {
     double v;
 };
 
-double prv_stdev(const double* r, int n, double* mean_out) {
-    double m = 0;
-    for (int i = 0; i < n; ++i)
-        m += r[i];
-    m /= n;
-    double s = 0;
-    for (int i = 0; i < n; ++i)
-        s += (r[i] - m) * (r[i] - m);
-    if (mean_out)
-        *mean_out = m;
-    return n > 1 ? std::sqrt(s / (n - 1)) : portfolio::kAbsent;
-}
-
 QTableWidgetItem* prv_num(const QString& text, double v, const QColor& fg = {}) {
     auto* it = new ui::NumericTableWidgetItem(text, std::isfinite(v) ? v : -1e300);
     it->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
@@ -401,12 +388,8 @@ void PerformanceRiskView::render_notice() {
                         "in Portfolio Settings.")
                          .arg(pfmt::base_ccy(summary_));
         }
-        if (m->perf_suspect > 0) {
-            kind = pfmt::PortfolioNoticeBar::Kind::Warning;
-            lines << tr("%n period(s) moved more than 25 % — often an unrecorded deposit / withdrawal or a bad price; "
-                        "they are kept in the figures.",
-                        "", m->perf_suspect);
-        }
+        if (m->perf_suspect > 0)
+            kind = pfmt::PortfolioNoticeBar::Kind::Warning; // the metrics' own notes say why
         if (!m->notes.isEmpty() && kind == pfmt::PortfolioNoticeBar::Kind::Hidden)
             kind = pfmt::PortfolioNoticeBar::Kind::Info;
         lines << m->notes;
@@ -463,8 +446,9 @@ void PerformanceRiskView::render_tiles() {
         tr("Money-weighted return (IRR of your own deposits / withdrawals and trades): the return YOU earned, timing "
            "of flows included. Annualised only for windows of a year or more."));
     set("ann", pfmt::opt_pct(m->annualized_return), tone_of(m->annualized_return),
-        short_window ? tr("window < 1 year") : tr("p.a."),
-        tr("Annualised TWR. Not shown for windows shorter than a year (annualising a short period misleads)."));
+        short_window ? tr("< 1 year invested") : tr("p.a."),
+        tr("TWR per year of the time money was invested. Not shown for less than a year of it (annualising a short "
+           "period misleads)."));
     set("bench", pfmt::opt_pct(m->benchmark_return), tone_of(m->benchmark_return), bench,
         tr("Benchmark total return over the same dates, in the base currency."));
     set("excess", m->excess_return ? pfmt::pp(*m->excess_return) : pfmt::dash(), tone_of(m->excess_return),
@@ -499,8 +483,8 @@ void PerformanceRiskView::render_tiles() {
         tr("Share of the benchmark's losses taken in periods when it fell (<100 % = lost less than the market)."));
     set("calmar", pfmt::opt_num(m->calmar), tone_of(m->calmar), QString(),
         tr("Annualised return divided by the maximum drawdown (windows of a year or more)."));
-    set("win", pfmt::opt_pct(m->win_rate, 0, false), Tone::Neutral, tr("positive periods"),
-        tr("Share of periods with a positive return."));
+    set("win", pfmt::opt_pct(m->win_rate, 0, false), Tone::Neutral, tr("trading days up"),
+        tr("Share of trading days with a positive return. Longer spans without a stored value are not counted."));
     set("var", pfmt::money(pfmt::opt_or_nan(m->var_95), ccy), Tone::Neutral,
         m->risk_ex_ante ? tr("ex-ante, current weights") : tr("historical"),
         tr("1-day loss not exceeded on 95 % of days, in %1.").arg(ccy));
@@ -596,61 +580,43 @@ void PerformanceRiskView::render_chart() {
     const auto kind = static_cast<Rolling>(rolling_cb_->currentData().toInt());
     const double ppy = all->periods_per_year > 0 ? all->periods_per_year : 252.0;
     const double rf_p = std::pow(1.0 + all->risk_free_rate, 1.0 / ppy) - 1.0;
-    QVector<double> rets;
-    QVector<double> xs;
+    // The same observations as the tiles, so the curve ends on their figure: one per trading
+    // day, longer spans (no NAV stored in between) scaled by the days they cover.
+    const QVector<portfolio::PerfObservation>& obs = all->observations;
     QVector<double> brets;
-    // Benchmark level as-of lookup on the TWR dates.
-    QMap<QString, double> blevel;
-    for (int i = 0; i < bench_dates_.size() && i < bench_closes_.size(); ++i)
-        blevel.insert(bench_dates_[i], bench_closes_[i]);
-    auto bench_at = [&blevel](const QString& d) {
-        auto it = blevel.upperBound(d);
-        if (it == blevel.constBegin())
-            return portfolio::kAbsent;
-        --it;
-        return it.value();
-    };
-    for (int i = 1; i < series.size(); ++i) {
-        if (!series[i].valid)
-            continue;
-        rets.append(series[i].period_return);
-        xs.append(pfmt::utc_ms(series[i].date));
-        const double b0 = bench_at(series[i - 1].date);
-        const double b1 = bench_at(series[i].date);
-        brets.append(std::isfinite(b0) && std::isfinite(b1) && b0 > 0 ? b1 / b0 - 1.0 : portfolio::kAbsent);
+    if (kind == Rolling::Beta) {
+        QMap<QDate, double> blevel;
+        for (int i = 0; i < bench_dates_.size() && i < bench_closes_.size(); ++i)
+            blevel.insert(pfmt::iso_date(bench_dates_[i]), bench_closes_[i]);
+        // Level on that date, or the last one up to a week older.
+        auto bench_at = [&blevel](const QDate& d) {
+            auto it = blevel.upperBound(d);
+            if (it == blevel.constBegin())
+                return portfolio::kAbsent;
+            --it;
+            return it.key().daysTo(d) <= 7 ? it.value() : portfolio::kAbsent;
+        };
+        brets.reserve(obs.size());
+        for (const auto& o : obs) {
+            const double b0 = bench_at(o.start);
+            const double b1 = bench_at(o.end);
+            brets.append(std::isfinite(b0) && std::isfinite(b1) && b0 > 0 ? b1 / b0 - 1.0 : portfolio::kAbsent);
+        }
     }
     QVector<QPointF> roll;
-    for (int i = n - 1; i < rets.size(); ++i) {
-        const double* r = rets.constData() + (i - n + 1);
-        double mean = 0;
-        const double sd = prv_stdev(r, n, &mean);
+    for (int i = n - 1; i < obs.size(); ++i) {
+        const portfolio::PerfObservation* first = obs.constData() + (i - n + 1);
         double v = portfolio::kAbsent;
-        if (kind == Rolling::Volatility) {
-            v = std::isfinite(sd) ? sd * std::sqrt(ppy) * 100.0 : portfolio::kAbsent;
-        } else if (kind == Rolling::Sharpe) {
-            v = std::isfinite(sd) && sd > 0 ? (mean - rf_p) / sd * std::sqrt(ppy) : portfolio::kAbsent;
+        if (kind == Rolling::Beta) {
+            v = pfmt::opt_or_nan(portfolio::perf_beta(first, brets.constData() + (i - n + 1), n, n / 2));
         } else {
-            double mb = 0, mp = 0;
-            int k = 0;
-            for (int j = i - n + 1; j <= i; ++j)
-                if (std::isfinite(brets[j])) {
-                    mb += brets[j];
-                    mp += rets[j];
-                    ++k;
-                }
-            if (k >= n / 2) {
-                mb /= k;
-                mp /= k;
-                double cov = 0, var = 0;
-                for (int j = i - n + 1; j <= i; ++j)
-                    if (std::isfinite(brets[j])) {
-                        cov += (rets[j] - mp) * (brets[j] - mb);
-                        var += (brets[j] - mb) * (brets[j] - mb);
-                    }
-                v = var > 0 ? cov / var : portfolio::kAbsent;
-            }
+            const auto pm = portfolio::perf_moments(first, n, rf_p);
+            if (kind == Rolling::Volatility)
+                v = pm.sd * std::sqrt(ppy) * 100.0;
+            else if (pm.sd > 1e-12)
+                v = (pm.mean - rf_p) / pm.sd * std::sqrt(ppy);
         }
-        roll.append({xs[i], v});
+        roll.append({pfmt::utc_ms(obs[i].end.toString(Qt::ISODate)), v});
     }
     ui::TimeSeriesChart::SeriesSpec rs;
     rs.name = kind == Rolling::Volatility ? tr("Rolling volatility (%1 obs)").arg(n)
@@ -746,10 +712,11 @@ void PerformanceRiskView::render_distribution() {
         dist_->set_state(ui::PaintedChart::Loading);
         return;
     }
+    // Single trading days only: a return that built up over weeks is not one of them.
     QVector<double> r;
-    for (int i = 1; i < m->twr_series.size(); ++i)
-        if (m->twr_series[i].valid)
-            r.append(m->twr_series[i].period_return * 100.0);
+    for (const auto& o : m->observations)
+        if (o.days == 1)
+            r.append(o.ret * 100.0);
     dist_->clear_markers();
     dist_->set_samples(r);
     if (dist_->sample_count() >= 2) {
@@ -758,13 +725,14 @@ void PerformanceRiskView::render_distribution() {
         dist_->add_marker(q05, tr("5th pct"), ui::DistributionChart::MarkerRole::VaR);
         dist_->set_state(ui::PaintedChart::Ready);
     } else {
-        dist_->set_state(ui::PaintedChart::Empty, tr("Not enough periods in this window."));
+        dist_->set_state(ui::PaintedChart::Empty, tr("Not enough trading days in this window."));
     }
-    dist_note_->setText(tr("%n period return(s) of the time-weighted series in the window (%1). Best %2, worst %3. "
-                           "The curve is a normal distribution with the same mean and standard deviation — fat tails "
-                           "show where the bars exceed it.",
-                           "", dist_->sample_count())
-                            .arg(prv_window_name(window_), pfmt::opt_pct(m->best_period), pfmt::opt_pct(m->worst_period)));
+    dist_note_->setText(
+        tr("%n daily return(s) of the time-weighted series in the window (%1). Best %2, worst %3. "
+           "The curve is a normal distribution with the same mean and standard deviation — fat tails "
+           "show where the bars exceed it.",
+           "", dist_->sample_count())
+            .arg(prv_window_name(window_), pfmt::opt_pct(m->best_period), pfmt::opt_pct(m->worst_period)));
 }
 
 void PerformanceRiskView::export_csv() {

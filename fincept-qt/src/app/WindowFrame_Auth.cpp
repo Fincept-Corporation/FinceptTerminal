@@ -65,17 +65,6 @@ bool& wf_auth_session_started() {
     return started;
 }
 
-/// True until the first sign-in of this process has entered the terminal.
-/// Crash recovery's RESTORE rebuilds the windows from the snapshot the user
-/// picked (WorkspaceShell::apply) before the first window exists, i.e. before
-/// the PIN gate; nothing else applies a workspace that early. So a workspace
-/// that is already current when the first sign-in enters the terminal is that
-/// choice, and the cold-boot restore must not replace it.
-bool& wf_auth_first_session_of_process() {
-    static bool first = true;
-    return first;
-}
-
 QString wf_auth_app_version() {
     const QString v = QCoreApplication::applicationVersion();
 #ifdef FINCEPT_VERSION_STRING
@@ -379,28 +368,22 @@ void WindowFrame::enter_terminal_after_auth() {
     const bool session_start = !wf_auth_session_started();
     if (session_start) {
         wf_auth_session_started() = true;
-        // Cold-boot restore: last loaded layout, then the most recent auto
-        // snapshot, then nothing (first run). Only at the start of a sign-in —
-        // after an inactivity lock the live layout is intact, and re-applying
-        // the saved one would discard everything opened since it was saved.
-        // Skipped after a crash-recovery RESTORE (see
-        // wf_auth_first_session_of_process): those windows already hold the
-        // snapshot the user chose.
-        const bool first_of_process = std::exchange(wf_auth_first_session_of_process(), false);
-        const bool recovered = first_of_process && !layout::WorkspaceShell::current_id().is_null();
-        if (recovered)
-            LOG_INFO("WindowFrame", "Crash-recovery workspace already applied — keeping it (no cold-boot restore)");
-        const int restored = recovered ? 1 : layout::WorkspaceShell::load_last_or_default();
-        if (restored == 0) {
-            // First run / fresh profile: open the Dashboard. Deferred because
-            // DockScreenRouter refuses to navigate until the process-wide lock
-            // flag drops at the end of on_terminal_unlocked().
-            QTimer::singleShot(0, this, [this]() {
-                if (dock_router_ && dock_router_->current_screen_id().isEmpty() && dock_manager_ &&
-                    dock_manager_->openedDockAreas().isEmpty())
-                    dock_router_->navigate("dashboard");
-            });
-        }
+        // Cold-boot restore: the last session goes on. Not when the windows are set
+        // up already: crash recovery restored the snapshot the user picked before
+        // the first window existed, or the user signed out and in again with
+        // everything still open.
+        if (layout::WorkspaceShell::is_arranged())
+            LOG_INFO("WindowFrame", "Windows are set up already, nothing restored over them");
+        else
+            layout::WorkspaceShell::load_last_or_default();
+        // Never an empty window: first run / fresh profile, or a session that ended
+        // with every panel closed. Deferred because
+        // DockScreenRouter refuses to navigate until the process-wide lock
+        // flag drops at the end of on_terminal_unlocked().
+        QTimer::singleShot(0, this, [this]() {
+            if (dock_router_ && dock_router_->panel_in_use().isEmpty())
+                dock_router_->navigate("dashboard");
+        });
         // Warm the instrument cache in the background — only loaded if not
         // already cached. Every registered broker (instance() registers all
         // broker sources) so unified cross-broker search covers any broker

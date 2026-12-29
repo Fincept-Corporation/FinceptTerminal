@@ -1,6 +1,7 @@
 // src/services/maritime/PortsCatalog.cpp
 #include "services/maritime/PortsCatalog.h"
 
+#include "core/config/Brand.h"
 #include "core/logging/Logger.h"
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
@@ -31,7 +32,9 @@ constexpr const char* kOverpassEndpoint = "https://overpass-api.de/api/interpret
 // Wikidata's "honest API access" policy requires a real User-Agent. Anonymous
 // or library-default UAs get throttled hard; including contact info here is
 // the recommended convention.
-constexpr const char* kUserAgent = "FinceptTerminal/4.0 (https://finceptterminal.ai; support@fincept.in)";
+QString ports_user_agent() {
+    return QStringLiteral("%1 (%2; %3)").arg(brand::user_agent(), brand::kWebsiteUrl, brand::kSupportEmail);
+}
 
 // Cache TTL — UN/LOCODE / Wikidata port data drifts on a quarterly cadence.
 // Seven days keeps the screen snappy across launches without going stale.
@@ -244,7 +247,7 @@ void PortsCatalog::fetch_wikidata_by_name(const QString& query, int limit, const
     url.setQuery(q);
 
     QNetworkRequest req(url);
-    req.setHeader(QNetworkRequest::UserAgentHeader, kUserAgent);
+    req.setHeader(QNetworkRequest::UserAgentHeader, ports_user_agent());
     req.setRawHeader("Accept", "application/sparql-results+json");
 
     auto* reply = nam_->get(req);
@@ -305,7 +308,7 @@ void PortsCatalog::fetch_wikidata_by_bbox(double min_lat, double max_lat, double
     url.setQuery(q);
 
     QNetworkRequest req(url);
-    req.setHeader(QNetworkRequest::UserAgentHeader, kUserAgent);
+    req.setHeader(QNetworkRequest::UserAgentHeader, ports_user_agent());
     req.setRawHeader("Accept", "application/sparql-results+json");
 
     auto* reply = nam_->get(req);
@@ -355,7 +358,7 @@ void PortsCatalog::fetch_marineregions_by_name(const QString& query, int limit, 
     url.setQuery(q);
 
     QNetworkRequest req(url);
-    req.setHeader(QNetworkRequest::UserAgentHeader, kUserAgent);
+    req.setHeader(QNetworkRequest::UserAgentHeader, ports_user_agent());
     req.setRawHeader("Accept", "application/json");
 
     auto* reply = nam_->get(req);
@@ -437,7 +440,7 @@ void PortsCatalog::fetch_overpass_by_bbox(double min_lat, double max_lat, double
     const QUrl overpass_url{QString::fromLatin1(kOverpassEndpoint)};
     QNetworkRequest req(overpass_url);
     req.setHeader(QNetworkRequest::ContentTypeHeader, "application/x-www-form-urlencoded");
-    req.setHeader(QNetworkRequest::UserAgentHeader, kUserAgent);
+    req.setHeader(QNetworkRequest::UserAgentHeader, ports_user_agent());
 
     QUrlQuery body;
     body.addQueryItem("data", ql);

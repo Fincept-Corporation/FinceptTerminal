@@ -52,7 +52,7 @@ void ReportAiLlmBackend::start(quint64 id, const QString& system, const QString&
     p.id = id;
     p.on_chunk = std::move(on_chunk);
     p.on_done = std::move(on_done);
-    pending_.insert(sid, std::move(p));
+    pending_.emplace(sid, std::move(p));
 
     // The instruction leads the user turn (see the header: "system" history entries reach
     // OpenAI-compatible providers only).
@@ -132,6 +132,10 @@ void ReportAiLlmBackend::on_finished(const ai_chat::LlmResponse& r) {
                                     ai_chat::classify_llm_error(r.error) != ai_chat::LlmErrorKind::Other);
     res.route_label = r.route_label;
     res.fallback_notice = r.fallback_notice;
+    if (r.success && ai_chat::reply_is_partial(r.ended)) { // a draft that stops half-way must not pass for a whole one
+        const QString cut = ai_chat::reply_end_notice(r.ended, r.stop_reason, r.output_limit);
+        res.fallback_notice = res.fallback_notice.isEmpty() ? cut : res.fallback_notice + QLatin1Char('\n') + cut;
+    }
     if (p.on_done)
         p.on_done(p.id, res);
 }

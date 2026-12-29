@@ -15,7 +15,7 @@ BASE_URL = "https://overpass-api.de/api/interpreter"
 SERVICE = "Overpass API (overpass-api.de)"
 
 session = fc.http_session()
-session.headers.update({"User-Agent": "FinceptTerminal/4.0 (support@fincept.in)"})
+session.headers.update({"User-Agent": "FinceptTerminal/4.5 (support@finceptterminal.ai)"})
 
 
 def _make_request(endpoint: str, params: Dict = None) -> Any:

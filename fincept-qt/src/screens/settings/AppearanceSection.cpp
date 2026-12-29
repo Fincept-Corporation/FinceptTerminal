@@ -52,6 +52,17 @@ void capture_row_labels(QWidget* row, QLabel** label_out, QLabel** desc_out = nu
     if (labels.size() > 1 && desc_out)
         *desc_out = labels.at(1);
 }
+
+/// A density in the user's language; its English name is the item data and the stored value.
+QString density_text(const QString& key) {
+    if (key == QLatin1String("Compact"))
+        return AppearanceSection::tr("Compact");
+    if (key == QLatin1String("Default"))
+        return AppearanceSection::tr("Default");
+    if (key == QLatin1String("Comfortable"))
+        return AppearanceSection::tr("Comfortable");
+    return key;
+}
 } // namespace
 
 AppearanceSection::AppearanceSection(QWidget* parent) : QWidget(parent) {
@@ -104,13 +115,35 @@ void AppearanceSection::build_ui() {
     vl->addWidget(theme_row);
 
     app_density_ = new QComboBox;
-    app_density_->addItems(ui::ThemeManager::available_densities());
-    app_density_->setCurrentText("Default");
+    for (const QString& key : ui::ThemeManager::available_densities())
+        app_density_->addItem(density_text(key), key);
+    app_density_->setCurrentIndex(app_density_->findData(QLatin1String(kDefaultDensity)));
     app_density_->setStyleSheet(combo_ss());
     auto* density_row =
         make_row(tr("Content Density"), app_density_, tr("Controls padding and spacing throughout the UI."));
     capture_row_labels(density_row, &density_label_, &density_desc_);
     vl->addWidget(density_row);
+
+    // Item data is the stored value. Applied and stored at once: there is nothing to preview that
+    // the choice itself does not show.
+    app_direction_ = new QComboBox;
+    for (const QString& key : QStringList{QStringLiteral("Auto")} + ui::ThemeManager::available_direction_palettes())
+        app_direction_->addItem(key, key);
+    app_direction_->setStyleSheet(combo_ss());
+    auto* direction_row = make_row(tr("Price Colours"), app_direction_,
+                                   tr("The colours of rising and falling prices. Automatic follows your market: red "
+                                      "means up in China, Japan, Korea and Taiwan."));
+    capture_row_labels(direction_row, &direction_label_, &direction_desc_);
+    vl->addWidget(direction_row);
+    label_direction_choices();
+    connect(app_direction_, &QComboBox::activated, this, [this](int i) {
+        const QString key = app_direction_->itemData(i).toString();
+        auto& tm = ui::ThemeManager::instance();
+        if (key == QLatin1String("Auto"))
+            tm.set_direction_automatic();
+        else
+            tm.set_direction_palette(ui::ThemeManager::direction_palette_from_key(key));
+    });
 
     vl->addSpacing(8);
 
@@ -194,7 +227,7 @@ void AppearanceSection::build_ui() {
     auto restart_debounce = [this]() { appearance_debounce_->start(); };
     connect(app_font_size_, &QComboBox::currentTextChanged, this, restart_debounce);
     connect(app_font_family_, &QComboBox::currentTextChanged, this, restart_debounce);
-    connect(app_density_, &QComboBox::currentTextChanged, this, restart_debounce);
+    connect(app_density_, &QComboBox::currentIndexChanged, this, restart_debounce);
     connect(app_theme_, &QComboBox::currentIndexChanged, this, restart_debounce);
 
     vl->addSpacing(8);
@@ -241,6 +274,7 @@ void AppearanceSection::build_ui() {
     app_font_size_->setAccessibleName(tr("Font size"));
     app_font_family_->setAccessibleName(tr("Font family"));
     app_density_->setAccessibleName(tr("Content density"));
+    app_direction_->setAccessibleName(tr("Price colours"));
     chat_bubble_toggle_->setAccessibleName(tr("Show AI chat bubble"));
     ticker_bar_toggle_->setAccessibleName(tr("Show ticker bar"));
     animations_toggle_->setAccessibleName(tr("Enable animations"));
@@ -263,7 +297,7 @@ void AppearanceSection::build_ui() {
         repo.set("appearance.theme", app_theme_->currentData().toString(), "appearance");
         repo.set("appearance.font_size", app_font_size_->currentText(), "appearance");
         repo.set("appearance.font_family", app_font_family_->currentText(), "appearance");
-        repo.set("appearance.density", app_density_->currentText(), "appearance");
+        repo.set("appearance.density", app_density_->currentData().toString(), "appearance");
         const QString bubble = chat_bubble_toggle_->isChecked() ? "true" : "false";
         const auto prev_bubble = repo.get("appearance.show_chat_bubble");
         const bool bubble_changed = !prev_bubble.is_ok() || prev_bubble.value() != bubble;
@@ -301,7 +335,7 @@ void AppearanceSection::apply_from_controls() {
         return;
     const QString theme = app_theme_->currentData().toString();
     const QString family = app_font_family_->currentText();
-    const QString density = app_density_->currentText();
+    const QString density = app_density_->currentData().toString();
     int px = QString(app_font_size_->currentText()).replace("px", "").toInt();
     if (px <= 0)
         px = ui::ThemeManager::kDefaultFontPx;
@@ -356,7 +390,7 @@ void AppearanceSection::reload() {
         const QString val = r.is_ok() ? r.value() : def;
         // An empty stored value must not match: the font list's separator row
         // has empty text, and selecting it leaves the box blank.
-        const int idx = val.isEmpty() ? -1 : cb->findText(val);
+        const int idx = val.isEmpty() ? -1 : qMax(cb->findData(val), cb->findText(val)); // data: densities
         if (idx >= 0)
             cb->setCurrentIndex(idx);
     };
@@ -398,7 +432,12 @@ void AppearanceSection::reload() {
         show_active(app_theme_, app_theme_->findData(tm.theme_choice()));
         show_active(app_font_size_, app_font_size_->findText(QString::number(tm.font_size_px()) + QStringLiteral("px")));
         show_active(app_font_family_, app_font_family_->findText(tm.font_family()));
-        show_active(app_density_, app_density_->findText(tm.density()));
+        show_active(app_density_, app_density_->findData(tm.density()));
+        const QSignalBlocker direction_block(app_direction_);
+        show_active(app_direction_,
+                    app_direction_->findData(tm.direction_is_automatic()
+                                                 ? QStringLiteral("Auto")
+                                                 : ui::ThemeManager::direction_palette_key(tm.direction_palette())));
     }
 
     load_check(chat_bubble_toggle_, "appearance.show_chat_bubble", true);
@@ -414,6 +453,19 @@ void AppearanceSection::reload() {
                                           : tr("Theme, font and density changes preview immediately; Save keeps them — "
                                                "and the toggles — across restarts."));
     }
+}
+
+void AppearanceSection::label_direction_choices() {
+    if (!app_direction_)
+        return;
+    const auto set = [this](const QString& key, const QString& text) {
+        if (const int i = app_direction_->findData(key); i >= 0)
+            app_direction_->setItemText(i, text);
+    };
+    set(QStringLiteral("Auto"), tr("Automatic (by market)"));
+    set(QStringLiteral("GreenUp"), tr("Green up, red down"));
+    set(QStringLiteral("RedUp"), tr("Red up, green down"));
+    set(QStringLiteral("ColorBlindSafe"), tr("Colour-blind safe"));
 }
 
 void AppearanceSection::changeEvent(QEvent* event) {
@@ -455,6 +507,15 @@ void AppearanceSection::retranslateUi() {
         density_label_->setText(tr("Content Density"));
     if (density_desc_)
         density_desc_->setText(tr("Controls padding and spacing throughout the UI."));
+    for (int i = 0; app_density_ && i < app_density_->count(); ++i)
+        app_density_->setItemText(i, density_text(app_density_->itemData(i).toString()));
+
+    if (direction_label_)
+        direction_label_->setText(tr("Price Colours"));
+    if (direction_desc_)
+        direction_desc_->setText(tr("The colours of rising and falling prices. Automatic follows your market: red "
+                                    "means up in China, Japan, Korea and Taiwan."));
+    label_direction_choices();
 
     // Interface rows: row labels, checkbox texts, and descriptions.
     if (chat_bubble_label_)

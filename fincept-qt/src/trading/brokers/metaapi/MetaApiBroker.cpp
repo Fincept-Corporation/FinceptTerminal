@@ -1,884 +1,818 @@
+// MetaApiBroker — MetaTrader 4 through MetaApi (https://metaapi.cloud/docs/client), which runs the
+// terminal of an account in its cloud and is paid for every one it runs.
+//
+// BrokerCredentials: api_key is the user's token at MetaApi, access_token MetaApi's id of the
+// account, user_id the MetaTrader login. additional_data is JSON {"region", "server", "platform":
+// "mt4", "account_type": "demo" | "live", "demo": whether the trading server calls it one}.
+
 #include "trading/brokers/metaapi/MetaApiBroker.h"
 
+#include "trading/brokers/AnswerMemory.h"
+#include "trading/brokers/BrokerClientOrderId.h"
 #include "trading/brokers/BrokerHttp.h"
 #include "trading/brokers/metaapi/MetaApiRateLimiter.h"
 
-#include <QDate>
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QMutex>
+#include <QMutexLocker>
+#include <QSet>
 #include <QThread>
-#include <QTimeZone>
 #include <QUrl>
+#include <QUuid>
 
 #include <algorithm>
 #include <cmath>
 
 namespace fincept::trading {
+namespace {
 
-static int64_t now_ts() {
-    return QDateTime::currentSecsSinceEpoch();
+const QString kMtaAccounts =
+    QStringLiteral("https://mt-provisioning-api-v1.agiliumtrade.agiliumtrade.ai/users/current/accounts");
+constexpr qint64 kMtaDayMs = 86'400'000;
+
+QString mta_tr(const char* text) {
+    return QCoreApplication::translate("MetaApiBroker", text);
 }
 
-// ── URL helpers ──────────────────────────────────────────────────────────────
-
-QString MetaApiBroker::trading_url(const QString& region) {
-    const QString r = region.isEmpty() ? QStringLiteral("new-york-server") : region;
-    return QStringLiteral("https://mt-client-api-v1.%1.agiliumtrade.ai").arg(r);
+QString mta_text(const QJsonObject& row, const char* key) {
+    return row.value(QLatin1String(key)).toVariant().toString(); // ids come as text or as numbers
 }
 
-QString MetaApiBroker::market_data_url(const QString& region) {
-    const QString r = region.isEmpty() ? QStringLiteral("new-york-server") : region;
-    return QStringLiteral("https://mt-market-data-client-api-v1.%1.agiliumtrade.ai").arg(r);
+double mta_number(const QJsonObject& row, const char* key) {
+    return row.value(QLatin1String(key)).toDouble();
 }
 
-QString MetaApiBroker::region_from_creds(const BrokerCredentials& creds) {
-    if (creds.additional_data.isEmpty())
-        return QStringLiteral("new-york-server");
-    const auto doc = QJsonDocument::fromJson(creds.additional_data.toUtf8());
-    return doc.object().value("region").toString(QStringLiteral("new-york-server"));
+QString mta_escaped(const QString& value) {
+    return QString::fromLatin1(QUrl::toPercentEncoding(value)); // "XAUUSD#"
 }
 
-// ── Auth headers ─────────────────────────────────────────────────────────────
+QDateTime mta_moment(const QString& text) {
+    return QDateTime::fromString(text, Qt::ISODateWithMs);
+}
+
+QString mta_iso(const QDateTime& time) {
+    return time.isValid() ? time.toUTC().toString(Qt::ISODateWithMs) : QString();
+}
+
+QMap<QString, QString> mta_headers(const QString& token) {
+    return {{"auth-token", token}, {"Accept", "application/json"}};
+}
+
+// ── Where the account runs ──────────────────────────────────────────────────
+
+// The region is part of every address. MetaApi knows it; what was chosen when signing in may be
+// another, or one of the names with "-server" that never existed.
+class MtaRegions {
+  public:
+    QString of(const BrokerCredentials& creds) {
+        {
+            QMutexLocker lock(&mutex_);
+            if (const auto it = known_.constFind(creds.access_token); it != known_.cend())
+                return *it;
+        }
+        const auto resp =
+            BrokerHttp::instance().get(kMtaAccounts + '/' + creds.access_token, mta_headers(creds.api_key));
+        QString region = mta_text(resp.json, "region");
+        if (!region.isEmpty()) {
+            learn(creds.access_token, region);
+            return region;
+        }
+        region = mta_text(QJsonDocument::fromJson(creds.additional_data.toUtf8()).object(), "region");
+        region.remove(QStringLiteral("-server"));
+        return region.isEmpty() ? QStringLiteral("new-york") : region;
+    }
+    void learn(const QString& account_id, const QString& region) {
+        QMutexLocker lock(&mutex_);
+        known_.insert(account_id, region);
+    }
+
+  private:
+    QMutex mutex_;
+    QHash<QString, QString> known_;
+};
+
+MtaRegions& mta_regions() {
+    static MtaRegions regions;
+    return regions;
+}
+
+QString mta_url(const BrokerCredentials& creds, const char* service = "mt-client-api-v1") {
+    return QStringLiteral("https://%1.%2.agiliumtrade.ai/users/current/accounts/%3")
+        .arg(QLatin1String(service), mta_regions().of(creds), creds.access_token);
+}
+
+// Why an account that should answer does not, as far as MetaApi can tell; empty when nothing is
+// wrong with it. A terminal that was stopped is started again.
+QString mta_asleep(const BrokerCredentials& creds) {
+    static QMutex mutex;
+    static QHash<QString, QPair<qint64, QString>> looked; // by account: when, and what it was
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    {
+        QMutexLocker lock(&mutex);
+        const auto it = looked.constFind(creds.access_token);
+        if (it != looked.cend() && now - it->first < 30'000)
+            return it->second;
+    }
+    auto& http = BrokerHttp::instance();
+    const auto resp = http.get(kMtaAccounts + '/' + creds.access_token, mta_headers(creds.api_key));
+    const QString state = mta_text(resp.json, "state");
+    QString why;
+    if (state.startsWith(QLatin1String("UNDEPLOY"))) {
+        http.post_json(kMtaAccounts + '/' + creds.access_token + "/deploy", {}, mta_headers(creds.api_key));
+        why = mta_tr("MetaApi had stopped the terminal of this account. It is starting again, which takes a minute or "
+                     "two.");
+    } else if (state == QLatin1String("DEPLOYING") || state == QLatin1String("CREATED")) {
+        why = mta_tr("MetaApi is starting the terminal of this account. Try again in a minute.");
+    } else if (mta_text(resp.json, "connectionStatus").startsWith(QLatin1String("DISCONNECTED"))) {
+        why = mta_tr("MetaApi's terminal has no connection to your broker at the moment.");
+    }
+    QMutexLocker lock(&mutex);
+    looked.insert(creds.access_token, {now, why});
+    return why;
+}
+
+QString mta_error(const BrokerCredentials& creds, const BrokerHttpResponse& resp) {
+    const QString text = mta_text(resp.json, "message");
+    if (resp.status_code == 401)
+        return QStringLiteral("[TOKEN_EXPIRED] ") +
+               mta_tr("MetaApi does not accept the token any more: get a new one at app.metaapi.cloud.");
+    if (resp.status_code == 429) {
+        MetaApiRateLimiter::instance().refused(creds.access_token);
+        const QDateTime again =
+            mta_moment(mta_text(resp.json.value("metadata").toObject(), "recommendedRetryTime")).toLocalTime();
+        return again.isValid() ? mta_tr("MetaApi's allowance of requests is used up until %1.")
+                                     .arg(again.toString(QStringLiteral("HH:mm:ss")))
+                               : mta_tr("MetaApi's allowance of requests is used up for the moment.");
+    }
+    if (!creds.access_token.isEmpty() && (resp.status_code == 404 || resp.status_code >= 500)) {
+        if (const QString why = mta_asleep(creds); !why.isEmpty())
+            return why;
+    }
+    return !text.isEmpty() ? text : !resp.error.isEmpty() ? resp.error : mta_tr("MetaApi's answer could not be read.");
+}
+
+// ── What was read lately ────────────────────────────────────────────────────
+
+AnswerMemory& mta_memory() {
+    static AnswerMemory memory;
+    return memory;
+}
+
+// The answer to `what`, from memory when it is younger than `keep_ms`, or than `keep_longer_ms`
+// while credits are short (MetaApiRateLimiter.h).
+ApiResponse<QJsonDocument> mta_read(const BrokerCredentials& creds, const QString& what, double credits, qint64 keep_ms,
+                                    qint64 keep_longer_ms, bool holdings = false) {
+    auto& budget = MetaApiRateLimiter::instance();
+    const QString& account = creds.access_token;
+    if (const auto known = mta_memory().recall(account, what, budget.tight(account) ? keep_longer_ms : keep_ms))
+        return {true, *known};
+    if (!budget.may_read(account))
+        return {
+            false, std::nullopt,
+            mta_tr("MetaApi's allowance of requests is nearly used up. What is left is kept for orders; it fills up "
+                   "again within minutes.")};
+    const int sent = mta_memory().orders_sent(account);
+    budget.spend(account, credits);
+    const auto resp = BrokerHttp::instance().get(mta_url(creds) + what, mta_headers(creds.api_key));
+    const QJsonDocument json = QJsonDocument::fromJson(resp.raw_body.toUtf8());
+    if (!resp.success || json.isNull())
+        return {false, std::nullopt, mta_error(creds, resp)};
+    mta_memory().keep(account, what, json, sent, holdings);
+    return {true, json};
+}
+
+// What the account holds. An answer that is no list is an error: an empty one would say that
+// nothing is held.
+ApiResponse<QJsonArray> mta_book(const BrokerCredentials& creds, const QString& what) {
+    const auto read = mta_read(creds, what, metaapi_credits::kRead, 2'000, 75'000, true);
+    if (!read.data)
+        return {false, std::nullopt, read.error};
+    if (!read.data->isArray())
+        return {false, std::nullopt, mta_tr("MetaApi's answer could not be read.")};
+    return {true, read.data->array()};
+}
+
+// "history-deals" or "history-orders" since `start`.
+ApiResponse<QJsonArray> mta_history(const BrokerCredentials& creds, const QString& what, const QDateTime& start) {
+    const QString& account = creds.access_token;
+    if (const auto known = mta_memory().recall_past(account, what))
+        return {true, known->array()};
+    auto& budget = MetaApiRateLimiter::instance();
+    const QString range =
+        '/' + what + "/time/" + mta_iso(start) + '/' + mta_iso(QDateTime::currentDateTimeUtc().addSecs(3600));
+    const int sent = mta_memory().orders_sent(account);
+    constexpr int kPage = 1000;
+    QJsonArray rows;
+    for (int offset = 0;; offset += kPage) {
+        if (!budget.may_read(account))
+            return {false, std::nullopt, mta_tr("MetaApi's allowance of requests is nearly used up.")};
+        const auto resp = BrokerHttp::instance().get(mta_url(creds) + range +
+                                                         QStringLiteral("?limit=%1&offset=%2").arg(kPage).arg(offset),
+                                                     mta_headers(creds.api_key));
+        const QJsonDocument json = QJsonDocument::fromJson(resp.raw_body.toUtf8());
+        budget.spend(account, metaapi_credits::kHistory + metaapi_credits::kHistoryRow * double(json.array().size()));
+        if (!resp.success || !json.isArray())
+            return {false, std::nullopt, mta_error(creds, resp)};
+        for (const QJsonValue& row : json.array())
+            rows.append(row);
+        if (json.array().size() < kPage)
+            break;
+    }
+    mta_memory().keep(account, what, QJsonDocument(rows), sent);
+    return {true, rows};
+}
+
+// ── Trades ──────────────────────────────────────────────────────────────────
+
+// An order's reference as MetaApi wants it, <strategy>_<position>_<order>, in at most 26 characters.
+// It comes back with the order, its position and its deals.
+QString mta_client_id(const UnifiedOrder& order) {
+    return QStringLiteral("FT_") + client_order_ref_for(order, 20) + QStringLiteral("_1");
+}
+
+// Sends one trade command, never twice. `client_id`: the reference of a new order, by which it is
+// looked for when the answer does not say what became of it.
+OrderPlaceResponse mta_trade(const BrokerCredentials& creds, const QJsonObject& command,
+                             const QString& client_id = {}) {
+    // MetaTrader 4 reports success as "no error"; the other words are MetaTrader 5's.
+    static const QSet<QString> kDone{"ERR_NO_ERROR", "TRADE_RETCODE_PLACED", "TRADE_RETCODE_DONE",
+                                     "TRADE_RETCODE_DONE_PARTIAL", "TRADE_RETCODE_NO_CHANGES"};
+    static const QSet<QString> kUnknown{"",
+                                        "ERR_NO_RESULT",
+                                        "ERR_TRADE_TIMEOUT",
+                                        "ERR_TRADE_TIMED_OUT",
+                                        "TRADE_RETCODE_UNKNOWN",
+                                        "TRADE_RETCODE_DISCONNECTED_DURING_TRADE"};
+    MetaApiRateLimiter::instance().spend(creds.access_token, metaapi_credits::kTrade);
+    const auto resp = BrokerHttp::instance().post_json(mta_url(creds) + "/trade", command, mta_headers(creds.api_key));
+    mta_memory().order_sent(creds.access_token);
+
+    const QString code = mta_text(resp.json, "stringCode");
+    if (resp.success && kDone.contains(code)) {
+        const QString order_id = mta_text(resp.json, "orderId");
+        return {true,
+                order_id.isEmpty() ? mta_text(resp.json, "positionId") : order_id,
+                {},
+                code == QLatin1String("TRADE_RETCODE_DONE_PARTIAL") ? mta_tr("Only part of it was done.") : QString()};
+    }
+    const bool unknown = resp.success ? kUnknown.contains(code) : resp.status_code == 0 || resp.status_code >= 500;
+    if (!unknown) {
+        const QString text = mta_text(resp.json, "message");
+        return {false, {}, !resp.success ? mta_error(creds, resp) : text.isEmpty() ? code : text};
+    }
+    if (!client_id.isEmpty()) {
+        for (const char* what : {"/orders", "/positions"}) {
+            const auto rows = mta_book(creds, QLatin1String(what));
+            for (const QJsonValue& row : rows.data.value_or(QJsonArray())) {
+                if (mta_text(row.toObject(), "clientId") == client_id)
+                    return {true, mta_text(row.toObject(), "id")};
+            }
+        }
+    }
+    const QString said = resp.success ? mta_text(resp.json, "message") : resp.error;
+    return {false,
+            {},
+            (said + ' ' +
+             mta_tr("MetaApi did not say whether it was done, outcome unknown: look at your orders and "
+                    "positions before you try again."))
+                .trimmed()};
+}
+
+// ── Prices ──────────────────────────────────────────────────────────────────
+
+// MetaTrader 4's bars by their minutes.
+QString mta_timeframe(int minutes) {
+    static const QHash<int, QString> kNames{{1, "1m"},   {5, "5m"},    {15, "15m"},   {30, "30m"},   {60, "1h"},
+                                            {240, "4h"}, {1440, "1d"}, {10080, "1w"}, {43200, "1mn"}};
+    return kNames.value(minutes);
+}
+
+// The newest `limit` bars that began by `until` (invalid = now), oldest first; nothing, with the
+// reason, when they cannot be read. They have an allowance of their own, which is hard to use up.
+std::optional<QVector<BrokerCandle>> mta_bars(const BrokerCredentials& creds, const QString& symbol,
+                                              const QString& timeframe, const QDateTime& until, int limit,
+                                              QString& error, int* status = nullptr) {
+    const auto resp = BrokerHttp::instance().get(
+        mta_url(creds, "mt-market-data-client-api-v1") + "/historical-market-data/symbols/" + mta_escaped(symbol) +
+            "/timeframes/" + timeframe + "/candles?limit=" + QString::number(limit) +
+            (until.isValid() ? "&startTime=" + mta_iso(until) : QString()),
+        mta_headers(creds.api_key));
+    if (status)
+        *status = resp.status_code;
+    const QJsonDocument json = QJsonDocument::fromJson(resp.raw_body.toUtf8());
+    if (!resp.success || !json.isArray()) {
+        error = mta_error(creds, resp);
+        return std::nullopt;
+    }
+    QVector<BrokerCandle> bars;
+    for (const QJsonValue& value : json.array()) {
+        const QJsonObject row = value.toObject();
+        const QDateTime time = mta_moment(mta_text(row, "time"));
+        if (time.isValid())
+            bars.append({time.toMSecsSinceEpoch(), mta_number(row, "open"), mta_number(row, "high"),
+                         mta_number(row, "low"), mta_number(row, "close"), mta_number(row, "tickVolume")});
+    }
+    std::sort(bars.begin(), bars.end(),
+              [](const BrokerCandle& a, const BrokerCandle& b) { return a.timestamp < b.timestamp; });
+    return bars;
+}
+
+// ── Orders ──────────────────────────────────────────────────────────────────
+
+BrokerOrderInfo mta_order(const QJsonObject& row) {
+    static const QHash<QString, QString> kStates{
+        {"STARTED", "pending"},    {"REQUEST_ADD", "pending"}, {"PARTIAL", "partial"}, {"FILLED", "filled"},
+        {"CANCELED", "cancelled"}, {"REJECTED", "rejected"},   {"EXPIRED", "expired"}};
+    static const QHash<QString, const char*> kReasons{
+        {"ORDER_REASON_SL", QT_TRANSLATE_NOOP("MetaApiBroker", "Closed by its stop-loss.")},
+        {"ORDER_REASON_TP", QT_TRANSLATE_NOOP("MetaApiBroker", "Closed by its target.")},
+        {"ORDER_REASON_SO", QT_TRANSLATE_NOOP("MetaApiBroker", "Closed by your broker for lack of margin.")}};
+    const QString type = mta_text(row, "type");
+    const double price = mta_number(row, "openPrice");
+    BrokerOrderInfo order;
+    order.order_id = mta_text(row, "id");
+    order.symbol = mta_text(row, "symbol");
+    order.side = type.contains(QLatin1String("_BUY")) ? "buy" : "sell";
+    OrderType kind = OrderType::Market;
+    if (type.endsWith(QLatin1String("STOP_LIMIT"))) {
+        kind = OrderType::StopLossLimit;
+        order.stop_price = price;
+        order.price = mta_number(row, "stopLimitPrice");
+    } else if (type.endsWith(QLatin1String("LIMIT"))) {
+        kind = OrderType::Limit;
+        order.price = price;
+    } else if (type.endsWith(QLatin1String("STOP"))) {
+        kind = OrderType::StopLoss;
+        order.stop_price = price;
+    }
+    order.order_type = QString::fromLatin1(order_type_str(kind));
+    order.trigger_price = order.stop_price;
+    if (const QString ticket = mta_text(row, "positionId"); !ticket.isEmpty())
+        order.product_type = '#' + ticket;
+    order.quantity = mta_number(row, "volume");
+    const QString state = mta_text(row, "state").section('_', 2); // "ORDER_STATE_PLACED"
+    order.status = kStates.value(state, order.stop_price > 0 ? "trigger_pending" : "open");
+    order.filled_qty = order.status == QLatin1String("filled") ? order.quantity
+                       : row.contains("currentVolume")
+                           ? std::max(0.0, order.quantity - mta_number(row, "currentVolume"))
+                           : 0.0;
+    if (const char* reason = kReasons.value(mta_text(row, "reason"), nullptr))
+        order.message = mta_tr(reason);
+    order.timestamp = mta_iso(mta_moment(mta_text(row, row.contains("doneTime") ? "doneTime" : "time")));
+    return order;
+}
+
+} // namespace
 
 QMap<QString, QString> MetaApiBroker::auth_headers(const BrokerCredentials& creds) const {
-    return {
-        {"auth-token", creds.api_key},
-        {"Content-Type", "application/json"},
-        {"Accept", "application/json"},
-    };
+    return mta_headers(creds.api_key);
 }
 
-// ── Error helpers ────────────────────────────────────────────────────────────
+// ── Signing in ──────────────────────────────────────────────────────────────
 
-QString MetaApiBroker::checked_error(const BrokerHttpResponse& resp, const QString& fallback) {
-    if (resp.status_code == 400)
-        return QStringLiteral("MetaAPI: Invalid request. Check symbol and order parameters.");
-    // The [TOKEN_EXPIRED] marker is the contract BrokerInterface::validate_session
-    // classifies on (BrokerInterface.h) — without it the account reads
-    // "Connected" forever while every request 401s and the user is never
-    // prompted to reconnect.
-    if (resp.status_code == 401 || resp.status_code == 403)
-        return QStringLiteral(
-            "[TOKEN_EXPIRED] MetaAPI token is invalid or expired. Get a new token from metaapi.cloud.");
-    if (resp.status_code == 404)
-        return QStringLiteral("MT4 account not found on MetaAPI. Please re-provision.");
-    if (resp.status_code == 409)
-        return QStringLiteral("MetaAPI: Account conflict. Try re-provisioning.");
-    if (resp.status_code == 422)
-        return QStringLiteral("MetaAPI: Validation error. Check order details.");
-    if (resp.status_code == 429)
-        return QStringLiteral("MetaAPI rate limit reached. Please wait and retry.");
-
-    if (!resp.json.isEmpty()) {
-        const QString msg = resp.json.value("message").toString();
-        if (!msg.isEmpty())
-            return msg;
-        const QString err = resp.json.value("error").toString();
-        if (!err.isEmpty())
-            return err;
-    }
-    if (!resp.error.isEmpty())
-        return resp.error;
-    return fallback;
-}
-
-bool MetaApiBroker::is_deployment_error(const BrokerHttpResponse& resp) {
-    if (resp.status_code == 409)
-        return true;
-    if (!resp.json.isEmpty()) {
-        const QString err = resp.json.value("error").toString();
-        if (err.contains("not deployed", Qt::CaseInsensitive) || err.contains("not synchronized", Qt::CaseInsensitive))
-            return true;
-    }
-    return false;
-}
-
-bool MetaApiBroker::try_redeploy(const BrokerCredentials& creds) {
-    const QString url =
-        provisioning_url() + QStringLiteral("/users/current/accounts/%1/deploy").arg(creds.access_token);
-    auto resp = BrokerHttp::instance().post_json(url, QJsonObject{}, auth_headers(creds));
-    return resp.success || resp.status_code == 204;
-}
-
-// ── Order type mapping ───────────────────────────────────────────────────────
-
-QString MetaApiBroker::action_type_for(OrderSide side, OrderType type) {
-    const bool buy = (side == OrderSide::Buy);
-    switch (type) {
-        case OrderType::Market:
-            return buy ? QStringLiteral("ORDER_TYPE_BUY") : QStringLiteral("ORDER_TYPE_SELL");
-        case OrderType::Limit:
-            return buy ? QStringLiteral("ORDER_TYPE_BUY_LIMIT") : QStringLiteral("ORDER_TYPE_SELL_LIMIT");
-        case OrderType::StopLoss:
-            return buy ? QStringLiteral("ORDER_TYPE_BUY_STOP") : QStringLiteral("ORDER_TYPE_SELL_STOP");
-        case OrderType::StopLossLimit:
-            return buy ? QStringLiteral("ORDER_TYPE_BUY_STOP_LIMIT") : QStringLiteral("ORDER_TYPE_SELL_STOP_LIMIT");
-    }
-    return buy ? QStringLiteral("ORDER_TYPE_BUY") : QStringLiteral("ORDER_TYPE_SELL");
-}
-
-// ── Timeframe mapping ────────────────────────────────────────────────────────
-
-QString MetaApiBroker::map_timeframe(const QString& resolution) {
-    if (resolution == "1" || resolution == "1m")
-        return QStringLiteral("1m");
-    if (resolution == "5" || resolution == "5m")
-        return QStringLiteral("5m");
-    if (resolution == "15" || resolution == "15m")
-        return QStringLiteral("15m");
-    if (resolution == "30" || resolution == "30m")
-        return QStringLiteral("30m");
-    if (resolution == "60" || resolution == "1h")
-        return QStringLiteral("1h");
-    if (resolution == "2h" || resolution == "120")
-        return QStringLiteral("4h");
-    if (resolution == "3h" || resolution == "180")
-        return QStringLiteral("4h");
-    if (resolution == "4h" || resolution == "240")
-        return QStringLiteral("4h");
-    if (resolution == "8h" || resolution == "480")
-        return QStringLiteral("4h");
-    if (resolution == "D" || resolution == "1D" || resolution == "1d")
-        return QStringLiteral("1d");
-    if (resolution == "W" || resolution == "1W" || resolution == "1w")
-        return QStringLiteral("1w");
-    if (resolution == "M" || resolution == "1M" || resolution == "1mn")
-        return QStringLiteral("1mn");
-    return QStringLiteral("1h");
-}
-
-// ── Authentication (MetaAPI account provisioning) ────────────────────────────
-
-TokenExchangeResponse MetaApiBroker::exchange_token(const QString& api_key, const QString& /*api_secret*/,
-                                                    const QString& auth_code) {
-    TokenExchangeResponse result;
-
-    const auto payload = QJsonDocument::fromJson(auth_code.toUtf8()).object();
-    const QString mt4_login = payload.value("login").toString();
-    const QString mt4_password = payload.value("password").toString();
-    const QString server_name = payload.value("server").toString();
-    const QString region = payload.value("region").toString(QStringLiteral("new-york-server"));
-
-    if (mt4_login.isEmpty() || mt4_password.isEmpty() || server_name.isEmpty()) {
-        result.error = "MT4 login, password, and server name are required.";
-        return result;
-    }
-
-    const QMap<QString, QString> headers = {
-        {"auth-token", api_key},
-        {"Content-Type", "application/json"},
-        {"Accept", "application/json"},
+// `auth_code` is JSON {"login", "password", "server", "region"}. The password goes to MetaApi, which
+// signs in to the broker with it, and is not kept here.
+TokenExchangeResponse MetaApiBroker::exchange_token(const QString& api_key, const QString&, const QString& auth_code) {
+    const QJsonObject given = QJsonDocument::fromJson(auth_code.toUtf8()).object();
+    const QString login = mta_text(given, "login").trimmed();
+    const QString password = mta_text(given, "password");
+    const QString server = mta_text(given, "server").trimmed();
+    if (api_key.trimmed().isEmpty() || login.isEmpty() || password.isEmpty() || server.isEmpty())
+        return {.success = false,
+                .error = mta_tr("Signing in needs your MetaApi token and the login, password and server of your "
+                                "MetaTrader 4 account.")};
+    BrokerCredentials creds;
+    creds.api_key = api_key.trimmed();
+    auto& http = BrokerHttp::instance();
+    const auto headers = mta_headers(creds.api_key);
+    const auto failed = [&creds](const BrokerHttpResponse& resp) {
+        return TokenExchangeResponse{.success = false,
+                                     .error = mta_error(creds, resp).remove(QStringLiteral("[TOKEN_EXPIRED] "))};
     };
 
-    // Provision MetaAPI account
-    QJsonObject body;
-    body["login"] = mt4_login;
-    body["password"] = mt4_password;
-    body["name"] = QStringLiteral("fincept-mt4-%1").arg(mt4_login);
-    body["server"] = server_name;
-    body["platform"] = QStringLiteral("mt4");
-    body["type"] = QStringLiteral("cloud-g2");
-    body["region"] = region;
-    body["magic"] = 0;
-
-    const QString prov_url = provisioning_url() + QStringLiteral("/users/current/accounts");
-    auto resp = BrokerHttp::instance().post_json(prov_url, body, headers);
-
-    QString account_id;
-
-    if (resp.success) {
-        account_id = resp.json.value("id").toString();
-        if (account_id.isEmpty())
-            account_id = resp.json.value("_id").toString();
-    } else if (resp.status_code == 409) {
-        // Account may already exist — try to find it
-        auto list_resp = BrokerHttp::instance().get(prov_url, headers);
-        if (list_resp.success) {
-            const auto doc = QJsonDocument::fromJson(list_resp.raw_body.toUtf8());
-            const auto arr = doc.array();
-            for (const auto& item : arr) {
-                const auto obj = item.toObject();
-                if (obj.value("login").toString() == mt4_login && obj.value("server").toString() == server_name) {
-                    account_id = obj.value("_id").toString();
-                    break;
-                }
-            }
-        }
-        if (account_id.isEmpty()) {
-            result.error = checked_error(resp, "Failed to provision MT4 account.");
-            return result;
-        }
-    } else {
-        result.error = checked_error(resp, "Failed to provision MT4 account.");
-        return result;
+    // MetaApi charges for every account it runs, so one that is there already is used again.
+    const auto list = http.get(kMtaAccounts + "?limit=1000&query=" + mta_escaped(login), headers);
+    const QJsonDocument listed = QJsonDocument::fromJson(list.raw_body.toUtf8());
+    if (!list.success || !listed.isArray())
+        return failed(list);
+    QJsonObject account;
+    for (const QJsonValue& value : listed.array()) {
+        const QJsonObject row = value.toObject();
+        if (mta_text(row, "login") == login && row.value("version").toInt() == 4 &&
+            mta_text(row, "server").compare(server, Qt::CaseInsensitive) == 0)
+            account = row;
     }
-
-    // Poll until deployed (max 60 seconds)
-    const QString status_url = provisioning_url() + QStringLiteral("/users/current/accounts/%1").arg(account_id);
-    for (int i = 0; i < 20; ++i) {
-        auto status_resp = BrokerHttp::instance().get(status_url, headers);
-        if (status_resp.success) {
-            const QString state = status_resp.json.value("state").toString();
-            const QString conn = status_resp.json.value("connectionStatus").toString();
-            if (state == "DEPLOYED" && (conn == "CONNECTED" || conn == "AUTHENTICATED" || conn.isEmpty())) {
+    creds.access_token = mta_text(account, "_id");
+    if (creds.access_token.isEmpty()) {
+        const QString region = mta_text(given, "region").remove(QStringLiteral("-server"));
+        const QJsonObject form{{"login", login},
+                               {"password", password},
+                               {"name", "Fincept MT4 " + login},
+                               {"server", server},
+                               {"platform", "mt4"},
+                               {"magic", 0},
+                               {"region", region.isEmpty() ? QStringLiteral("new-york") : region}};
+        auto numbered = headers;
+        numbered["transaction-id"] = QUuid::createUuid().toString(QUuid::Id128);
+        BrokerHttpResponse made;
+        for (int tries = 0; tries < 36; ++tries) {
+            made = http.post_json(kMtaAccounts, form, numbered);
+            if (made.status_code != 202 && made.status_code != 0)
                 break;
-            }
+            // MetaApi is still finding out about the server. The same request again, with the same
+            // number, asks how far it is.
+            QThread::msleep(static_cast<unsigned long>(ready_check_ms));
         }
-        if (i == 19) {
-            result.error = "MT4 account deployment timed out. Please try again.";
-            return result;
+        creds.access_token = mta_text(made.json, "id");
+        if (!made.success || creds.access_token.isEmpty())
+            return failed(made);
+    } else if (mta_text(account, "connectionStatus") != QLatin1String("CONNECTED")) {
+        // It was stopped, or its password is not the right one any more.
+        const QString url = kMtaAccounts + '/' + creds.access_token;
+        const auto updated = http.put_json(
+            url, {{"name", mta_text(account, "name")}, {"password", password}, {"server", server}}, headers);
+        if (!updated.success)
+            return failed(updated);
+        const bool runs = mta_text(account, "state") == QLatin1String("DEPLOYED");
+        const auto started = http.post_json(url + (runs ? "/redeploy" : "/deploy"), {}, headers);
+        if (!started.success)
+            return failed(started);
+    }
+
+    for (int tries = 0;; ++tries) {
+        const auto resp = http.get(kMtaAccounts + '/' + creds.access_token, headers);
+        const QString state = mta_text(resp.json, "state");
+        const QString link = mta_text(resp.json, "connectionStatus");
+        if (state == QLatin1String("DEPLOYED") && link == QLatin1String("CONNECTED")) {
+            mta_regions().learn(creds.access_token, mta_text(resp.json, "region"));
+            break;
         }
-        QThread::msleep(3000);
+        if (state.endsWith(QLatin1String("FAILED")))
+            return {.success = false,
+                    .error = mta_tr("MetaApi could not start the terminal of this account (%1).").arg(state)};
+        if (tries >= 36)
+            return {.success = false,
+                    .error = mta_tr("MetaApi has not connected the account to your broker yet. Sign in again in a few "
+                                    "minutes: it goes on where it is now.")};
+        QThread::msleep(static_cast<unsigned long>(ready_check_ms));
     }
 
-    // Verify connection by fetching account info
-    const QString base = trading_url(region);
-    const QString info_url = base + QStringLiteral("/users/current/accounts/%1/account-information").arg(account_id);
-    auto info_resp = BrokerHttp::instance().get(info_url, headers);
-
-    if (!info_resp.success) {
-        result.error = checked_error(info_resp, "MT4 account deployed but connection verification failed.");
-        return result;
-    }
-
-    result.success = true;
-    result.access_token = account_id;
-    result.user_id = mt4_login;
-    result.additional_data = QString::fromUtf8(QJsonDocument(QJsonObject{
-                                                                 {"region", region},
-                                                                 {"server", server_name},
-                                                                 {"platform", "mt4"},
-                                                             })
-                                                   .toJson(QJsonDocument::Compact));
-
-    return result;
+    const auto info = http.get(mta_url(creds) + "/account-information", headers);
+    if (!info.success || !info.json.contains("equity"))
+        return failed(info);
+    const bool demo = mta_text(info.json, "type") == QLatin1String("ACCOUNT_TRADE_MODE_DEMO");
+    const QJsonObject extra{{"region", mta_regions().of(creds)},
+                            {"server", server},
+                            {"platform", "mt4"},
+                            {"account_type", demo ? "demo" : "live"},
+                            {"demo", demo}};
+    return {.success = true,
+            .access_token = creds.access_token,
+            .user_id = login,
+            .additional_data = QString::fromUtf8(QJsonDocument(extra).toJson(QJsonDocument::Compact))};
 }
 
-// ── Order placement ──────────────────────────────────────────────────────────
+// ── What the account holds ──────────────────────────────────────────────────
 
-OrderPlaceResponse MetaApiBroker::place_order(const BrokerCredentials& creds, const UnifiedOrder& order) {
-    OrderPlaceResponse result;
-
-    const QString account_id = creds.access_token;
-    if (!MetaApiRateLimiter::instance().try_consume(account_id, metaapi_credits::kTrade)) {
-        result.error = "MetaAPI rate limit (5000 credits/10s). Retry shortly.";
-        return result;
+ApiResponse<QVector<metatrader::Position>> MetaApiBroker::read_positions(const BrokerCredentials& creds) {
+    const auto rows = mta_book(creds, QStringLiteral("/positions"));
+    if (!rows.data)
+        return {false, std::nullopt, rows.error};
+    const double unit = money_unit(creds);
+    QVector<metatrader::Position> positions;
+    for (const QJsonValue& value : *rows.data) {
+        const QJsonObject row = value.toObject();
+        // Its "profit" and "swap" count what has been closed of the position as well.
+        const double profit = mta_number(row, row.contains("unrealizedProfit") ? "unrealizedProfit" : "profit");
+        const double swap = mta_number(row, row.contains("unrealizedSwap") ? "unrealizedSwap" : "swap");
+        positions.append(
+            {mta_text(row, "id"), mta_text(row, "symbol"),
+             mta_text(row, "type") == QLatin1String("POSITION_TYPE_BUY") ? OrderSide::Buy : OrderSide::Sell,
+             mta_number(row, "volume"), mta_number(row, "openPrice"), mta_number(row, "currentPrice"),
+             mta_number(row, "stopLoss"), mta_number(row, "takeProfit"), profit * unit, swap * unit,
+             mta_moment(mta_text(row, "time"))});
     }
-
-    const QString region = region_from_creds(creds);
-    const QString url = trading_url(region) + QStringLiteral("/users/current/accounts/%1/trade").arg(account_id);
-
-    QJsonObject body;
-    body["actionType"] = action_type_for(order.side, order.order_type);
-    body["symbol"] = order.symbol;
-    body["volume"] = order.quantity;
-
-    if (order.order_type == OrderType::Limit) {
-        if (order.price > 0)
-            body["openPrice"] = order.price;
-    } else if (order.order_type == OrderType::StopLoss) {
-        // BUY_STOP / SELL_STOP: the trigger IS the pending order's opening price. The ticket supplies
-        // it as stop_price (price stays 0 for a stop-market order), which used to be sent as an
-        // attached stopLoss with no openPrice at all — a pending stop MT cannot accept.
-        const double trigger = order.stop_price > 0 ? order.stop_price : order.price;
-        if (trigger > 0)
-            body["openPrice"] = trigger;
-    } else if (order.order_type == OrderType::StopLossLimit) {
-        if (order.price > 0)
-            body["openPrice"] = order.price;
-        if (order.stop_price > 0)
-            body["stopLimitPrice"] = order.stop_price;
-    }
-
-    // Protective legs attached to the resulting position. UnifiedOrder::stop_loss / take_profit are
-    // absolute prices (the ticket labels them "Stop loss price" / "Take profit price"); they used to
-    // be dropped on the floor, leaving the position unprotected after the user had typed them in.
-    if (order.stop_loss > 0)
-        body["stopLoss"] = order.stop_loss;
-    else if (order.stop_price > 0 &&
-             (order.order_type == OrderType::Market || order.order_type == OrderType::Limit))
-        body["stopLoss"] = order.stop_price; // legacy: a bare stop_price on a market/limit order meant SL
-    if (order.take_profit > 0)
-        body["takeProfit"] = order.take_profit;
-
-    auto resp = BrokerHttp::instance().post_json(url, body, auth_headers(creds));
-
-    if (is_deployment_error(resp) && try_redeploy(creds)) {
-        QThread::msleep(2000);
-        resp = BrokerHttp::instance().post_json(url, body, auth_headers(creds));
-    }
-
-    if (!resp.success) {
-        result.error = checked_error(resp, "Failed to place order.");
-        return result;
-    }
-
-    const QString str_code = resp.json.value("stringCode").toString();
-    if (str_code == "TRADE_RETCODE_DONE" || str_code == "TRADE_RETCODE_PLACED" ||
-        str_code == "TRADE_RETCODE_DONE_PARTIAL") {
-        result.success = true;
-        result.order_id = resp.json.value("orderId").toString();
-        if (result.order_id.isEmpty())
-            result.order_id = resp.json.value("positionId").toString();
-    } else {
-        result.error = resp.json.value("message").toString();
-        if (result.error.isEmpty())
-            result.error = QStringLiteral("MT4 rejected: %1").arg(str_code);
-    }
-
-    return result;
+    return {true, positions};
 }
 
-// ── Order modification ───────────────────────────────────────────────────────
-
-ApiResponse<QJsonObject> MetaApiBroker::modify_order(const BrokerCredentials& creds, const QString& order_id,
-                                                     const QJsonObject& mods) {
-    const QString account_id = creds.access_token;
-    if (!MetaApiRateLimiter::instance().try_consume(account_id, metaapi_credits::kTrade))
-        return {false, std::nullopt, "MetaAPI rate limit. Retry shortly."};
-
-    const QString region = region_from_creds(creds);
-    const QString url = trading_url(region) + QStringLiteral("/users/current/accounts/%1/trade").arg(account_id);
-
-    QJsonObject body;
-    body["actionType"] = QStringLiteral("ORDER_MODIFY");
-    body["orderId"] = order_id;
-    if (mods.contains("price"))
-        body["openPrice"] = mods.value("price").toDouble();
-    if (mods.contains("stop_loss"))
-        body["stopLoss"] = mods.value("stop_loss").toDouble();
-    if (mods.contains("take_profit"))
-        body["takeProfit"] = mods.value("take_profit").toDouble();
-
-    auto resp = BrokerHttp::instance().post_json(url, body, auth_headers(creds));
-
-    if (is_deployment_error(resp) && try_redeploy(creds)) {
-        QThread::msleep(2000);
-        resp = BrokerHttp::instance().post_json(url, body, auth_headers(creds));
+ApiResponse<QVector<metatrader::Deal>> MetaApiBroker::read_deals(const BrokerCredentials& creds) {
+    const auto rows = mta_history(creds, QStringLiteral("history-deals"), history_start());
+    if (!rows.data)
+        return {false, std::nullopt, rows.error};
+    const double unit = money_unit(creds);
+    QVector<metatrader::Deal> deals;
+    for (const QJsonValue& value : *rows.data) {
+        const QJsonObject row = value.toObject();
+        const QString type = mta_text(row, "type"); // deposits, charges and dividends are deals too
+        if (type != QLatin1String("DEAL_TYPE_BUY") && type != QLatin1String("DEAL_TYPE_SELL"))
+            continue;
+        metatrader::Deal deal;
+        deal.ticket = mta_text(row, "positionId");
+        deal.closes = mta_text(row, "entryType").startsWith(QLatin1String("DEAL_ENTRY_OUT")) ||
+                      mta_text(row, "entryType") == QLatin1String("DEAL_ENTRY_INOUT");
+        deal.result = (mta_number(row, "profit") + mta_number(row, "swap") + mta_number(row, "commission")) * unit;
+        deal.fill.fill_id = mta_text(row, "id");
+        deal.fill.order_id = mta_text(row, "orderId");
+        deal.fill.symbol = mta_text(row, "symbol");
+        deal.fill.exchange = exchange_of(creds, deal.fill.symbol);
+        deal.fill.product_type = '#' + deal.ticket;
+        deal.fill.side = type == QLatin1String("DEAL_TYPE_BUY") ? OrderSide::Buy : OrderSide::Sell;
+        deal.fill.quantity = mta_number(row, "volume");
+        deal.fill.price = mta_number(row, "price");
+        deal.fill.timestamp = mta_iso(mta_moment(mta_text(row, "time")));
+        deals.append(deal);
     }
-
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Failed to modify order.")};
-
-    const QString str_code = resp.json.value("stringCode").toString();
-    if (str_code == "TRADE_RETCODE_DONE")
-        return {true, resp.json, ""};
-    return {false, std::nullopt, resp.json.value("message").toString()};
+    return {true, deals};
 }
-
-// ── Order cancellation ───────────────────────────────────────────────────────
-
-ApiResponse<QJsonObject> MetaApiBroker::cancel_order(const BrokerCredentials& creds, const QString& order_id) {
-    const QString account_id = creds.access_token;
-    if (!MetaApiRateLimiter::instance().try_consume(account_id, metaapi_credits::kTrade))
-        return {false, std::nullopt, "MetaAPI rate limit. Retry shortly."};
-
-    const QString region = region_from_creds(creds);
-    const QString url = trading_url(region) + QStringLiteral("/users/current/accounts/%1/trade").arg(account_id);
-
-    QJsonObject body;
-    body["actionType"] = QStringLiteral("ORDER_CANCEL");
-    body["orderId"] = order_id;
-
-    auto resp = BrokerHttp::instance().post_json(url, body, auth_headers(creds));
-
-    if (is_deployment_error(resp) && try_redeploy(creds)) {
-        QThread::msleep(2000);
-        resp = BrokerHttp::instance().post_json(url, body, auth_headers(creds));
-    }
-
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Failed to cancel order.")};
-
-    const QString str_code = resp.json.value("stringCode").toString();
-    if (str_code == "TRADE_RETCODE_DONE")
-        return {true, resp.json, ""};
-
-    return {false, std::nullopt, resp.json.value("message").toString()};
-}
-
-// ── Get pending orders ───────────────────────────────────────────────────────
 
 ApiResponse<QVector<BrokerOrderInfo>> MetaApiBroker::get_orders(const BrokerCredentials& creds) {
-    const QString account_id = creds.access_token;
-    if (!MetaApiRateLimiter::instance().try_consume(account_id, metaapi_credits::kRead))
-        return {false, std::nullopt, "MetaAPI rate limit. Retry shortly."};
-
-    const QString region = region_from_creds(creds);
-    const QString url = trading_url(region) + QStringLiteral("/users/current/accounts/%1/orders").arg(account_id);
-
-    auto resp = BrokerHttp::instance().get(url, auth_headers(creds));
-
-    if (is_deployment_error(resp) && try_redeploy(creds)) {
-        QThread::msleep(2000);
-        resp = BrokerHttp::instance().get(url, auth_headers(creds));
+    const auto open = mta_book(creds, QStringLiteral("/orders"));
+    if (!open.data)
+        return {false, std::nullopt, open.error};
+    const auto over = mta_history(creds, QStringLiteral("history-orders"), history_start());
+    if (!over.data)
+        return {false, std::nullopt, over.error};
+    // Its history of orders has no prices of execution.
+    struct Filled {
+        double lots = 0, value = 0;
+    };
+    QHash<QString, Filled> filled;
+    for (const BrokerFill& fill : get_fills(creds).data.value_or(QVector<BrokerFill>())) {
+        // On MetaTrader 4 what opened a position and what closed it have one number.
+        Filled& sum = filled[fill.order_id + order_side_str(fill.side)];
+        sum.lots += fill.quantity;
+        sum.value += fill.quantity * fill.price;
     }
-
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Failed to fetch orders.")};
-
-    const auto doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    const auto arr = doc.array();
-
     QVector<BrokerOrderInfo> orders;
-    orders.reserve(arr.size());
-
-    for (const auto& item : arr) {
-        const auto o = item.toObject();
-        BrokerOrderInfo info;
-        info.order_id = o.value("id").toString();
-        info.symbol = o.value("symbol").toString();
-        info.exchange = QStringLiteral("FOREX");
-
-        const QString type_str = o.value("type").toString();
-        info.side = type_str.contains("BUY") ? "buy" : "sell";
-
-        if (type_str.contains("LIMIT"))
-            info.order_type = "limit";
-        else if (type_str.contains("STOP"))
-            info.order_type = "stop";
-        else
-            info.order_type = "market";
-
-        info.exchange_order_id = o.value("brokerComment").toString();
-        info.product_type = QStringLiteral("MARGIN");
-        info.quantity = o.value("currentVolume").toDouble(o.value("volume").toDouble());
-        info.price = o.value("openPrice").toDouble();
-        info.trigger_price = o.value("stopPrice").toDouble();
-        info.stop_price = o.value("stopLoss").toDouble();
-        info.filled_qty = 0;
-        info.avg_price = 0;
-
-        const QString state = o.value("state").toString().toLower();
-        if (state == "closed" || state == "filled")
-            info.status = "filled";
-        else if (state == "canceled" || state == "cancelled" || state == "rejected" || state == "expired")
-            info.status = "cancelled";
-        else
-            info.status = "open";
-
-        info.timestamp = o.value("time").toString();
-
-        orders.append(info);
-    }
-
-    return {true, orders, ""};
-}
-
-// ── Trade book (deal history) ────────────────────────────────────────────────
-
-ApiResponse<QJsonObject> MetaApiBroker::get_trade_book(const BrokerCredentials& creds) {
-    const QString account_id = creds.access_token;
-    if (!MetaApiRateLimiter::instance().try_consume(account_id, metaapi_credits::kHistoryRange))
-        return {false, std::nullopt, "MetaAPI rate limit. Retry shortly."};
-
-    const QString region = region_from_creds(creds);
-    const auto now = QDateTime::currentDateTimeUtc();
-    const auto start = now.addDays(-30);
-
-    const QString url =
-        trading_url(region) + QStringLiteral("/users/current/accounts/%1/history-deals/time/%2/%3")
-                                  .arg(account_id, start.toString(Qt::ISODate), now.toString(Qt::ISODate));
-
-    auto resp = BrokerHttp::instance().get(url, auth_headers(creds));
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Failed to fetch trade history.")};
-    return {true, resp.json, ""};
-}
-
-// ── Positions ────────────────────────────────────────────────────────────────
-
-ApiResponse<QVector<BrokerPosition>> MetaApiBroker::get_positions(const BrokerCredentials& creds) {
-    const QString account_id = creds.access_token;
-    if (!MetaApiRateLimiter::instance().try_consume(account_id, metaapi_credits::kRead))
-        return {false, std::nullopt, "MetaAPI rate limit. Retry shortly."};
-
-    const QString region = region_from_creds(creds);
-    const QString url = trading_url(region) + QStringLiteral("/users/current/accounts/%1/positions").arg(account_id);
-
-    auto resp = BrokerHttp::instance().get(url, auth_headers(creds));
-
-    if (is_deployment_error(resp) && try_redeploy(creds)) {
-        QThread::msleep(2000);
-        resp = BrokerHttp::instance().get(url, auth_headers(creds));
-    }
-
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Failed to fetch positions.")};
-
-    const auto doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    const auto arr = doc.array();
-
-    QVector<BrokerPosition> positions;
-    positions.reserve(arr.size());
-
-    for (const auto& item : arr) {
-        const auto p = item.toObject();
-        BrokerPosition pos;
-        pos.symbol = p.value("symbol").toString();
-        pos.exchange = QStringLiteral("FOREX");
-
-        const QString type_str = p.value("type").toString();
-        pos.side = type_str.contains("BUY") ? "long" : "short";
-
-        pos.quantity = p.value("volume").toDouble();
-        pos.avg_price = p.value("openPrice").toDouble();
-        pos.ltp = p.value("currentPrice").toDouble();
-        pos.pnl = p.value("profit").toDouble();
-
-        if (pos.avg_price > 0 && pos.quantity != 0) {
-            const double invested = std::abs(pos.avg_price * pos.quantity);
-            pos.pnl_pct = (invested != 0) ? (pos.pnl / invested) * 100.0 : 0.0;
+    QSet<QString> listed;
+    for (const QJsonArray& rows : {*open.data, *over.data}) {
+        for (const QJsonValue& value : rows) {
+            const QJsonObject row = value.toObject();
+            BrokerOrderInfo order = mta_order(row);
+            const QString key = order.order_id + order.side;
+            const QDateTime done = mta_moment(mta_text(row, "doneTime"));
+            if (listed.contains(key) || (done.isValid() && done < session(creds, order.symbol).start))
+                continue;
+            listed.insert(key);
+            order.exchange = exchange_of(creds, order.symbol);
+            if (const Filled sum = filled.value(key); sum.lots > 0)
+                order.avg_price = sum.value / sum.lots;
+            orders.append(order);
         }
-
-        positions.append(pos);
     }
-
-    return {true, positions, ""};
+    return {true, orders};
 }
-
-// ── Holdings (same as positions for MT4) ─────────────────────────────────────
-
-ApiResponse<QVector<BrokerHolding>> MetaApiBroker::get_holdings(const BrokerCredentials& creds) {
-    auto pos_result = get_positions(creds);
-    if (!pos_result.success)
-        return {false, std::nullopt, pos_result.error};
-
-    QVector<BrokerHolding> holdings;
-    holdings.reserve(pos_result.data->size());
-
-    for (const auto& p : *pos_result.data) {
-        BrokerHolding h;
-        h.symbol = p.symbol;
-        h.exchange = p.exchange;
-        h.quantity = p.quantity;
-        h.avg_price = p.avg_price;
-        h.ltp = p.ltp;
-        h.pnl = p.pnl;
-        // TODO: invested/current ignore contract (lot) size; pnl from API 'profit' is authoritative.
-        // quantity is in lots (e.g. 0.10), not units, so price*lots is off by the
-        // contract size. The MetaAPI position payload carries no contract/lot-size
-        // field to scale by, so the arithmetic is left as-is. (Investigated: contractSize is only
-        // on GET .../symbols/{symbol}/specification, and price*lots*contractSize is then in the
-        // symbol's QUOTE currency — JPY for USDJPY — not the account currency these two fields
-        // are displayed in, so a per-symbol spec fetch alone would swap one wrong number for
-        // another; it needs an FX conversion the broker layer cannot supply.)
-        h.invested_value = p.avg_price * p.quantity;
-        h.current_value = p.ltp * p.quantity;
-        holdings.append(h);
-    }
-
-    return {true, holdings, ""};
-}
-
-// ── Funds / Account info ─────────────────────────────────────────────────────
 
 ApiResponse<BrokerFunds> MetaApiBroker::get_funds(const BrokerCredentials& creds) {
-    const QString account_id = creds.access_token;
-    if (!MetaApiRateLimiter::instance().try_consume(account_id, metaapi_credits::kRead))
-        return {false, std::nullopt, "MetaAPI rate limit. Retry shortly."};
-
-    const QString region = region_from_creds(creds);
-    const QString url =
-        trading_url(region) + QStringLiteral("/users/current/accounts/%1/account-information").arg(account_id);
-
-    auto resp = BrokerHttp::instance().get(url, auth_headers(creds));
-
-    if (is_deployment_error(resp) && try_redeploy(creds)) {
-        QThread::msleep(2000);
-        resp = BrokerHttp::instance().get(url, auth_headers(creds));
-    }
-
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Failed to fetch account info.")};
-
+    const auto read = mta_read(creds, QStringLiteral("/account-information"), metaapi_credits::kRead, 10'000, 300'000);
+    if (!read.data)
+        return {false, std::nullopt, read.error};
+    const QJsonObject info = read.data->object();
+    if (!info.contains("equity"))
+        return {false, std::nullopt, mta_tr("MetaApi's answer could not be read.")};
+    const double unit = money_unit(creds);
     BrokerFunds funds;
-    funds.total_balance = resp.json.value("balance").toDouble();
-    funds.available_balance = resp.json.value("freeMargin").toDouble();
-    funds.used_margin = resp.json.value("margin").toDouble();
-    funds.collateral = 0;
-
-    funds.raw_data = resp.json;
-    funds.raw_data["equity"] = resp.json.value("equity").toDouble();
-    funds.raw_data["leverage"] = resp.json.value("leverage").toInt();
-    funds.raw_data["marginLevel"] = resp.json.value("marginLevel").toDouble();
-    funds.raw_data["currency"] = resp.json.value("currency").toString();
-
-    return {true, funds, ""};
+    funds.total_balance = mta_number(info, "equity") * unit;
+    funds.available_balance = mta_number(info, "freeMargin") * unit;
+    funds.used_margin = mta_number(info, "margin") * unit;
+    funds.raw_data = info;
+    funds.raw_data["currency"] = account_currency(creds);
+    return {true, funds};
 }
 
-// ── Quotes ───────────────────────────────────────────────────────────────────
+QString MetaApiBroker::own_currency(const BrokerCredentials& creds) {
+    const auto read =
+        mta_read(creds, QStringLiteral("/account-information"), metaapi_credits::kRead, kMtaDayMs, kMtaDayMs);
+    return read.data ? mta_text(read.data->object(), "currency") : QString();
+}
 
+// ── Symbols ─────────────────────────────────────────────────────────────────
+
+QStringList MetaApiBroker::read_symbols(const BrokerCredentials& creds) {
+    const QString what = QStringLiteral("/symbols");
+    auto& memory = mta_memory();
+    auto known = memory.recall(creds.access_token, what, kMtaDayMs);
+    if (known && known->array().isEmpty()) // asked for in vain: it is too dear to do so all the time
+        known = memory.recall(creds.access_token, what, 600'000);
+    if (!known) {
+        const auto read = mta_read(creds, what, metaapi_credits::kSymbolList, 0, 0);
+        known = read.data.value_or(QJsonDocument(QJsonArray()));
+        if (!read.data)
+            memory.keep(creds.access_token, what, *known, memory.orders_sent(creds.access_token));
+    }
+    QStringList symbols;
+    for (const QJsonValue& symbol : known->array())
+        symbols.append(symbol.toString());
+    return symbols;
+}
+
+ApiResponse<metatrader::Rules> MetaApiBroker::read_rules(const BrokerCredentials& creds, const QString& symbol) {
+    const auto read = mta_read(creds, "/symbols/" + mta_escaped(symbol) + "/specification", metaapi_credits::kRead,
+                               kMtaDayMs, kMtaDayMs);
+    if (!read.data)
+        return {false, std::nullopt, unknown_symbol(creds, symbol, read.error)};
+    const QJsonObject row = read.data->object();
+    metatrader::Rules rules;
+    rules.least = mta_number(row, "minVolume");
+    rules.most = mta_number(row, "maxVolume");
+    rules.step = mta_number(row, "volumeStep");
+    rules.tick = mta_number(row, "tickSize");
+    rules.contract = mta_number(row, "contractSize");
+    rules.base = mta_text(row, "baseCurrency");
+    rules.earns = mta_text(row, "profitCurrency");
+    const QJsonArray ends = row.value("allowedExpirationModes").toArray();
+    rules.day_orders = ends.isEmpty() || ends.contains(QJsonValue("SYMBOL_EXPIRATION_SPECIFIED"));
+    return {true, rules};
+}
+
+std::optional<metatrader::Days> MetaApiBroker::read_days(const BrokerCredentials& creds, const QString& symbol) {
+    QString error;
+    const auto bars = mta_bars(creds, symbol, QStringLiteral("1d"), {}, 2, error);
+    if (!bars || bars->isEmpty())
+        return std::nullopt;
+    return metatrader::Days{bars->last(), bars->size() > 1 ? bars->at(bars->size() - 2) : BrokerCandle()};
+}
+
+// ── Orders ──────────────────────────────────────────────────────────────────
+
+OrderPlaceResponse MetaApiBroker::send_order(const BrokerCredentials& creds, const UnifiedOrder& order) {
+    const QString client_id = mta_client_id(order);
+    QJsonObject command{{"symbol", order.symbol}, {"volume", order.quantity}, {"clientId", client_id}};
+    QString action = order.side == OrderSide::Buy ? "ORDER_TYPE_BUY" : "ORDER_TYPE_SELL";
+    if (order.order_type != OrderType::Market) {
+        const bool stop = order.order_type == OrderType::StopLoss;
+        action += stop ? "_STOP" : "_LIMIT";
+        command["openPrice"] = stop ? order.stop_price : order.price;
+        // MetaTrader 4 has no orders for a day, only until a given time.
+        if (order.validity.trimmed().compare(QLatin1String("GTC"), Qt::CaseInsensitive) != 0)
+            command["expiration"] =
+                QJsonObject{{"type", "ORDER_TIME_SPECIFIED"},
+                            {"time", mta_iso(metatrader::day_end(QDateTime::currentDateTimeUtc()))}};
+    }
+    command["actionType"] = action;
+    if (order.stop_loss > 0)
+        command["stopLoss"] = order.stop_loss;
+    if (order.take_profit > 0)
+        command["takeProfit"] = order.take_profit;
+    return mta_trade(creds, command, client_id);
+}
+
+OrderPlaceResponse MetaApiBroker::move_order(const BrokerCredentials& creds, const BrokerOrderInfo& order,
+                                             double price) {
+    const auto rows = mta_book(creds, QStringLiteral("/orders"));
+    if (!rows.data)
+        return {false, {}, rows.error};
+    for (const QJsonValue& value : *rows.data) {
+        const QJsonObject row = value.toObject();
+        if (mta_text(row, "id") != order.order_id)
+            continue;
+        // What is left out would be taken off.
+        const auto moved = mta_trade(creds, {{"actionType", "ORDER_MODIFY"},
+                                             {"orderId", order.order_id},
+                                             {"openPrice", price},
+                                             {"stopLoss", mta_number(row, "stopLoss")},
+                                             {"takeProfit", mta_number(row, "takeProfit")}});
+        return {moved.success, moved.success ? order.order_id : QString(), moved.error};
+    }
+    return {false, {}, mta_tr("This order is not open any more.")};
+}
+
+ApiResponse<QJsonObject> MetaApiBroker::cancel_order(const BrokerCredentials& creds, const QString& order_id) {
+    const auto done = mta_trade(creds, {{"actionType", "ORDER_CANCEL"}, {"orderId", order_id}});
+    if (!done.success)
+        return {false, std::nullopt, done.error};
+    return {true, QJsonObject{{"order_id", order_id}}};
+}
+
+OrderPlaceResponse MetaApiBroker::close_ticket(const BrokerCredentials& creds, const metatrader::Position& position,
+                                               double lots) {
+    if (metatrader::same_size(lots, position.lots))
+        return mta_trade(creds, {{"actionType", "POSITION_CLOSE_ID"}, {"positionId", position.ticket}});
+    return mta_trade(creds, {{"actionType", "POSITION_PARTIAL"}, {"positionId", position.ticket}, {"volume", lots}});
+}
+
+QString MetaApiBroker::set_levels(const BrokerCredentials& creds, const metatrader::Position& position, double stop,
+                                  double target) {
+    // Both, always: what is left out would be taken off.
+    return mta_trade(creds, {{"actionType", "POSITION_MODIFY"},
+                             {"positionId", position.ticket},
+                             {"stopLoss", stop},
+                             {"takeProfit", target}})
+        .error;
+}
+
+ApiResponse<OrderMargin> MetaApiBroker::get_order_margins(const BrokerCredentials& creds, const UnifiedOrder& order) {
+    const QString symbol = native_symbol(creds, order.symbol);
+    double price = order.order_type == OrderType::StopLoss ? order.stop_price : order.price;
+    if (price <= 0)
+        price = get_quotes(creds, {symbol}).data.value_or(QVector<BrokerQuote>()).value(0).ltp;
+    if (price <= 0)
+        return {false, std::nullopt, mta_tr("There is no price for %1.").arg(order.symbol)};
+    auto& budget = MetaApiRateLimiter::instance();
+    if (budget.tight(creds.access_token))
+        return {false, std::nullopt, mta_tr("MetaApi's allowance of requests is nearly used up.")};
+    budget.spend(creds.access_token, metaapi_credits::kRead);
+    const bool buy = order.side == OrderSide::Buy;
+    const auto resp = BrokerHttp::instance().post_json(mta_url(creds) + "/calculate-margin",
+                                                       {{"symbol", symbol},
+                                                        {"type", buy ? "ORDER_TYPE_BUY" : "ORDER_TYPE_SELL"},
+                                                        {"volume", order.quantity},
+                                                        {"openPrice", price}},
+                                                       mta_headers(creds.api_key));
+    if (!resp.success || !resp.json.contains("margin"))
+        return {false, std::nullopt,
+                resp.success ? mta_tr("MetaTrader cannot tell the margin of this order.") : mta_error(creds, resp)};
+    OrderMargin margin;
+    margin.symbol = order.symbol;
+    margin.exchange = order.exchange;
+    margin.side = buy ? "BUY" : "SELL";
+    margin.quantity = order.quantity;
+    margin.price = price;
+    margin.total = mta_number(resp.json, "margin") * money_unit(creds);
+    return {true, margin};
+}
+
+// ── Market data ─────────────────────────────────────────────────────────────
+
+// A price costs 50 credits, a bar next to nothing, and the bar of this minute ends with the price.
 ApiResponse<QVector<BrokerQuote>> MetaApiBroker::get_quotes(const BrokerCredentials& creds,
                                                             const QVector<QString>& symbols) {
-    const QString account_id = creds.access_token;
-    const QString region = region_from_creds(creds);
-    const QString base = trading_url(region);
-
     QVector<BrokerQuote> quotes;
-    quotes.reserve(symbols.size());
-
-    for (const auto& sym : symbols) {
-        if (!MetaApiRateLimiter::instance().try_consume(account_id, metaapi_credits::kRead))
+    QString error;
+    for (const QString& symbol : symbols) {
+        const QString native = native_symbol(creds, symbol);
+        int status = 0;
+        const auto bars = mta_bars(creds, native, QStringLiteral("1m"), {}, 1, error, &status);
+        if (!bars && status != 400 && status != 404)
+            break; // nothing wrong with the symbol: the next one would fare no better
+        if (!bars || bars->isEmpty())
             continue;
-
-        // Broker symbols can carry characters that are not URL-safe ("XAUUSD#", "US30.cash", "EURUSD+").
-        const QString url =
-            base + QStringLiteral("/users/current/accounts/%1/symbols/%2/current-price")
-                       .arg(account_id, QString::fromUtf8(QUrl::toPercentEncoding(sym)));
-
-        auto resp = BrokerHttp::instance().get(url, auth_headers(creds));
-        if (!resp.success)
-            continue;
-
-        BrokerQuote q;
-        q.symbol = sym;
-        q.bid = resp.json.value("bid").toDouble();
-        q.ask = resp.json.value("ask").toDouble();
-        q.ltp = (q.bid + q.ask) / 2.0;
-        q.bid_size = 0;
-        q.ask_size = 0;
-        q.open = 0;
-        q.high = 0;
-        q.low = 0;
-        q.close = q.ltp;
-        q.volume = 0;
-        q.change = 0;
-        q.change_pct = 0;
-        const auto quote_dt = QDateTime::fromString(resp.json.value("time").toString(), Qt::ISODate);
-        q.timestamp = quote_dt.isValid() ? quote_dt.toSecsSinceEpoch() : now_ts();
-
-        quotes.append(q);
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        const QDateTime end = QDateTime::fromMSecsSinceEpoch(bars->last().timestamp, QTimeZone::utc()).addSecs(60);
+        BrokerQuote quote = metatrader::quote(bars->last().close, 0, std::min(now, end), days(creds, native));
+        if (now > end.addSecs(60))
+            quote.bid = 0; // the last price there was, not one to deal at
+        quote.symbol = symbol;
+        quote.exchange = exchange_of(creds, native);
+        quotes.append(quote);
     }
-
-    return {true, quotes, ""};
+    if (quotes.isEmpty() && !error.isEmpty())
+        return {false, std::nullopt, error};
+    return {true, quotes};
 }
 
-// ── Historical candles ───────────────────────────────────────────────────────
+ApiResponse<MarketDepth> MetaApiBroker::get_market_depth(const BrokerCredentials& creds, const QString& symbol,
+                                                         const QString& exchange) {
+    const auto read = mta_read(creds, "/symbols/" + mta_escaped(native_symbol(creds, symbol)) + "/current-price",
+                               metaapi_credits::kRead, 5'000, 60'000);
+    if (!read.data)
+        return {false, std::nullopt, read.error};
+    const double bid = mta_number(read.data->object(), "bid");
+    const double ask = mta_number(read.data->object(), "ask");
+    if (bid <= 0 || ask <= 0)
+        return {false, std::nullopt, mta_tr("There is no price for %1.").arg(symbol)};
+    MarketDepth depth;
+    depth.symbol = symbol;
+    depth.exchange = exchange;
+    depth.bids = {{bid, 0, 0}};
+    depth.asks = {{ask, 0, 0}};
+    depth.ltp = bid;
+    depth.top_of_book_only = true; // MetaTrader 4 has no more
+    return {true, depth};
+}
 
 ApiResponse<QVector<BrokerCandle>> MetaApiBroker::get_history(const BrokerCredentials& creds, const QString& symbol,
                                                               const QString& resolution, const QString& from_date,
                                                               const QString& to_date) {
-    const QString account_id = creds.access_token;
-    if (!MetaApiRateLimiter::instance().try_consume(account_id, metaapi_credits::kRead))
-        return {false, std::nullopt, "MetaAPI rate limit. Retry shortly."};
+    const int minutes = bar_minutes(resolution);
+    const QString timeframe = mta_timeframe(minutes);
+    if (timeframe.isEmpty())
+        return {false, std::nullopt, mta_tr("MetaTrader 4 has no bars of %1.").arg(resolution)};
+    auto [from, end] = metatrader::range(from_date, to_date, minutes);
 
-    const QString region = region_from_creds(creds);
-    const QString tf = map_timeframe(resolution);
-    // The symbol is a URL path segment: percent-encode it ("XAUUSD#" would otherwise start a fragment).
-    const QString symbol_enc = QString::fromUtf8(QUrl::toPercentEncoding(symbol));
-
-    // Parse a flexible date string (ISO / yyyy-MM-dd / yyyy-MM-dd HH:mm) into a
-    // UTC QDateTime. Returns an invalid QDateTime if none of the forms match.
-    const auto parse_dt = [](const QString& s) -> QDateTime {
-        if (s.isEmpty())
-            return {};
-        QDateTime dt = QDateTime::fromString(s, Qt::ISODate);
-        if (!dt.isValid()) {
-            const QDate d = QDate::fromString(s, "yyyy-MM-dd");
-            if (d.isValid())
-                dt = QDateTime(d, QTime(0, 0), QTimeZone::utc());
+    // 1,000 bars at a time, from the end backwards.
+    constexpr int kPage = 1000;
+    const QString native = native_symbol(creds, symbol);
+    QMap<qint64, BrokerCandle> bars;
+    while (end >= from) {
+        QString error;
+        const auto page = mta_bars(creds, native, timeframe, end, kPage, error);
+        if (!page)
+            return {false, std::nullopt, error};
+        QDateTime oldest = end;
+        for (const BrokerCandle& bar : *page) {
+            oldest = std::min(oldest, QDateTime::fromMSecsSinceEpoch(bar.timestamp, QTimeZone::utc()));
+            if (bar.timestamp >= from.toMSecsSinceEpoch())
+                bars.insert(bar.timestamp, bar);
         }
-        if (!dt.isValid()) {
-            dt = QDateTime::fromString(s, "yyyy-MM-dd HH:mm");
-            if (dt.isValid())
-                dt.setTimeZone(QTimeZone::utc());
-        }
-        return dt.isValid() ? dt.toUTC() : QDateTime();
-    };
-
-    // MetaAPI loads candles BACKWARD from startTime (the latest time of the
-    // window). There is no endTime parameter, so map to_date -> startTime.
-    QDateTime start_dt = parse_dt(to_date);
-    if (!start_dt.isValid())
-        start_dt = QDateTime::currentDateTimeUtc();
-
-    // Lower bound for the requested window. When invalid we keep today's
-    // single-request behaviour (no paging, no lower-bound trimming).
-    const QDateTime from_dt = parse_dt(from_date);
-    const bool from_valid = from_dt.isValid();
-
-    constexpr int kLimit = 1000;
-
-    // One backward fetch ending at `startTime` (the latest time of the page).
-    // Appends parsed candles to `out`, sets `page_count` to the number of
-    // candles returned, and records the millisecond-precision time of the
-    // OLDEST candle in the page. Returns false only on HTTP failure.
-    QVector<BrokerCandle> candles;
-    const auto fetch_page = [&](const QDateTime& startTime, int& page_count, QDateTime& oldest_dt) -> bool {
-        const QString start_str = startTime.toUTC().toString(Qt::ISODateWithMs);
-        const QString url =
-            market_data_url(region) +
-            QStringLiteral("/users/current/accounts/%1/historical-market-data/symbols/%2/timeframes/%3/candles"
-                           "?startTime=%4&limit=%5")
-                .arg(account_id, symbol_enc, tf, start_str)
-                .arg(kLimit);
-
-        auto resp = BrokerHttp::instance().get(url, auth_headers(creds));
-        if (!resp.success) {
-            page_count = 0;
-            oldest_dt = QDateTime();
-            return false;
-        }
-
-        const auto doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-        const auto arr = doc.array();
-        page_count = arr.size();
-        oldest_dt = QDateTime();
-
-        for (const auto& item : arr) {
-            const auto c = item.toObject();
-            BrokerCandle candle;
-
-            const QString time_str = c.value("time").toString();
-            const auto dt = QDateTime::fromString(time_str, Qt::ISODate);
-            candle.timestamp = dt.isValid() ? dt.toMSecsSinceEpoch() : 0; // BrokerCandle contract = ms
-
-            candle.open = c.value("open").toDouble();
-            candle.high = c.value("high").toDouble();
-            candle.low = c.value("low").toDouble();
-            candle.close = c.value("close").toDouble();
-            candle.volume = c.value("tickVolume").toDouble(c.value("volume").toDouble());
-
-            // Track oldest candle (ms precision) to seed the next page's
-            // startTime. The API may return the page in any order, so compare.
-            if (dt.isValid() && (!oldest_dt.isValid() || dt < oldest_dt))
-                oldest_dt = dt.toUTC();
-
-            candles.append(candle);
-        }
-        return true;
-    };
-
-    // --- Page 1 (preserves single-request behaviour for short ranges) -------
-    int page_count = 0;
-    QDateTime oldest;
-    {
-        const QString start_str = start_dt.toUTC().toString(Qt::ISODateWithMs);
-        const QString url =
-            market_data_url(region) +
-            QStringLiteral("/users/current/accounts/%1/historical-market-data/symbols/%2/timeframes/%3/candles"
-                           "?startTime=%4&limit=%5")
-                .arg(account_id, symbol_enc, tf, start_str)
-                .arg(kLimit);
-
-        auto resp = BrokerHttp::instance().get(url, auth_headers(creds));
-        if (!resp.success)
-            return {false, std::nullopt, checked_error(resp, "Failed to fetch candles.")};
-
-        const auto doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-        const auto arr = doc.array();
-        page_count = arr.size();
-
-        for (const auto& item : arr) {
-            const auto c = item.toObject();
-            BrokerCandle candle;
-
-            const QString time_str = c.value("time").toString();
-            const auto dt = QDateTime::fromString(time_str, Qt::ISODate);
-            candle.timestamp = dt.isValid() ? dt.toMSecsSinceEpoch() : 0; // BrokerCandle contract = ms
-
-            candle.open = c.value("open").toDouble();
-            candle.high = c.value("high").toDouble();
-            candle.low = c.value("low").toDouble();
-            candle.close = c.value("close").toDouble();
-            candle.volume = c.value("tickVolume").toDouble(c.value("volume").toDouble());
-
-            if (dt.isValid() && (!oldest.isValid() || dt < oldest))
-                oldest = dt.toUTC();
-
-            candles.append(candle);
-        }
+        if (page->size() < kPage || oldest >= end)
+            break;
+        end = oldest.addSecs(-1);
     }
-
-    // --- Backward paging ----------------------------------------------------
-    // Only page when from_date is valid (otherwise: single request as before),
-    // the page was full (== limit), and the oldest candle is still newer than
-    // the requested lower bound.
-    if (from_valid) {
-        constexpr int kMaxIterations = 30;
-        int iterations = 0;
-        while (page_count == kLimit && oldest.isValid() && oldest > from_dt && iterations < kMaxIterations) {
-            ++iterations;
-
-            // Next page ends 1 ms before the oldest candle we already have.
-            const QDateTime next_start = oldest.addMSecs(-1);
-            const QDateTime prev_oldest = oldest;
-
-            int next_count = 0;
-            QDateTime page_oldest;
-            if (!fetch_page(next_start, next_count, page_oldest))
-                break; // later-page failure: stop, return what we collected
-
-            page_count = next_count;
-            if (next_count == 0 || !page_oldest.isValid())
-                break; // empty / unparseable page: stop
-            if (!(page_oldest < prev_oldest))
-                break; // no backward progress: avoid infinite loop
-            oldest = page_oldest;
-        }
-    }
-
-    // --- Merge: sort ascending by time, dedupe identical timestamps ---------
-    std::sort(candles.begin(), candles.end(),
-              [](const BrokerCandle& a, const BrokerCandle& b) { return a.timestamp < b.timestamp; });
-    candles.erase(std::unique(candles.begin(), candles.end(),
-                              [](const BrokerCandle& a, const BrokerCandle& b) { return a.timestamp == b.timestamp; }),
-                  candles.end());
-
-    // Drop candles older than the requested lower bound (only when valid). BrokerCandle.timestamp
-    // is MILLISECONDS, so compare against ms: the bound used to be in seconds, which no candle was
-    // ever older than, so nothing was trimmed.
-    if (from_valid) {
-        const int64_t from_ms = from_dt.toMSecsSinceEpoch();
-        candles.erase(std::remove_if(candles.begin(), candles.end(),
-                                     [from_ms](const BrokerCandle& c) { return c.timestamp < from_ms; }),
-                      candles.end());
-    }
-
-    return {true, candles, ""};
-}
-
-// ── Symbol list (cached) ─────────────────────────────────────────────────────
-
-QStringList MetaApiBroker::fetch_symbols(const BrokerCredentials& creds) {
-    const QString account_id = creds.access_token;
-
-    {
-        QMutexLocker lock(&symbol_mutex_);
-        if (symbol_cache_.contains(account_id)) {
-            const int64_t cached_at = symbol_cache_time_.value(account_id, 0);
-            if (now_ts() - cached_at < 3600)
-                return symbol_cache_.value(account_id);
-        }
-    }
-
-    if (!MetaApiRateLimiter::instance().try_consume(account_id, metaapi_credits::kSymbolList))
-        return {};
-
-    const QString region = region_from_creds(creds);
-    const QString url = trading_url(region) + QStringLiteral("/users/current/accounts/%1/symbols").arg(account_id);
-
-    auto resp = BrokerHttp::instance().get(url, auth_headers(creds));
-    if (!resp.success)
-        return {};
-
-    const auto doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    const auto arr = doc.array();
-
-    QStringList symbols;
-    symbols.reserve(arr.size());
-    for (const auto& item : arr)
-        symbols.append(item.toString());
-
-    {
-        QMutexLocker lock(&symbol_mutex_);
-        symbol_cache_[account_id] = symbols;
-        symbol_cache_time_[account_id] = now_ts();
-    }
-
-    return symbols;
+    return {true, bars.values()};
 }
 
 } // namespace fincept::trading

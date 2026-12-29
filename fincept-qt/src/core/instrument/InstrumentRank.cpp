@@ -268,9 +268,15 @@ RankedInstrument match_instrument(const Instrument& inst, const ParsedInput& p) 
                 return hit(MatchKind::Prefix, a);
     }
 
-    // 6. Name contains.
-    if (qname.size() >= 3 && name.contains(qname))
+    // 6. Name contains. Two characters are a word in Chinese, and the local name is an alias there.
+    const bool han = !qname.isEmpty() && qname.at(0).script() == QChar::Script_Han;
+    if (qname.size() >= (han ? 2 : 3) && name.contains(qname))
         return hit(MatchKind::NameContains, inst.name);
+    if (han && qname.size() >= 2) {
+        for (const QString& a : inst.aliases)
+            if (normalize_name(a).contains(qname))
+                return hit(MatchKind::NameContains, a);
+    }
 
     // 7. Fuzzy.
     if (qkey.size() >= 4) {

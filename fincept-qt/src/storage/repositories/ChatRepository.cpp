@@ -77,6 +77,19 @@ Result<QVector<ChatMessage>> ChatRepository::get_messages(const QString& session
     return Result<QVector<ChatMessage>>::ok(std::move(result));
 }
 
+Result<QStringList> ChatRepository::user_messages_beginning_with(const QString& prefix, int max_chars) {
+    auto r = db().execute("SELECT substr(content, 1, ?) FROM chat_messages "
+                          "WHERE role = 'user' AND substr(content, 1, ?) = ?",
+                          {max_chars, static_cast<int>(prefix.size()), prefix});
+    if (r.is_err())
+        return Result<QStringList>::err(r.error());
+    QStringList result;
+    auto& q = r.value();
+    while (q.next())
+        result.append(q.value(0).toString());
+    return Result<QStringList>::ok(std::move(result));
+}
+
 Result<void> ChatRepository::delete_messages(const QString& session_id) {
     return exec_write("DELETE FROM chat_messages WHERE session_id = ?", {session_id});
 }

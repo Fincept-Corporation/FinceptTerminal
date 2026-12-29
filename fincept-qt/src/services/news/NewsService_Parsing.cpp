@@ -157,7 +157,8 @@ QVector<NewsArticle> NewsService::parse_rss_xml(const QByteArray& xml, const RSS
         const news_feed::ItemTime placed = news_feed::item_time(item, first_seen, parsed.feed_ts, now);
         a.sort_ts = placed.ts;
         a.undated = placed.undated;
-        a.time = news_item_time_text(a.sort_ts);
+        if (!a.undated)
+            a.time = news_item_time_text(a.sort_ts);
 
         enrich_article(a);
         articles.append(std::move(a));

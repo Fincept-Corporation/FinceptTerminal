@@ -21,8 +21,8 @@
 //   Built in (see holiday_coverage()):
 //     rule-based  US (NYSE/Nasdaq), UK (LSE), DE (Xetra + German regional
 //                 floors), EURONEXT (Paris/Amsterdam/Brussels/Lisbon), JP (TSE)
-//     tables      IN (NSE/BSE) 2026; HK (HKEX) 2026-2027; CN (SSE/SZSE) 2026-2027
-//   Every other venue has none: a weekday holiday reads as a trading day there.
+//     tables      2026-2027, from the exchanges' own notices (MarketHolidayTables.h)
+//   Venues without either have none: a weekday holiday reads as a trading day there.
 //   load_holiday_overrides() merges a JSON file on top (format documented there).
 
 #include <QDate>
@@ -173,6 +173,10 @@ SessionStatus session_status(const Venue& venue, const QDateTime& now_utc);
 /// Regular-session open / close of `date` in UTC; invalid if `date` is not a trading day.
 QDateTime session_open_utc(const Venue& venue, QDate date);
 QDateTime session_close_utc(const Venue& venue, QDate date);
+
+/// When a contract that expires on `expiry` trades last: the close of that day, but 15:30 for Indian
+/// index contracts since 7 December 2026, while the rest of the segment goes on until 15:45.
+QDateTime contract_last_trade_utc(const Venue& venue, QDate expiry, bool on_index);
 
 /// Name of the holiday / special day on `date` (translated), empty if none.
 QString holiday_name(const Venue& venue, QDate date);

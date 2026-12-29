@@ -180,8 +180,8 @@ class RiskFactorSummation:
 
 # ---- service ABI shim (MAAnalyticsService) BEGIN ----
 # The Qt MAAnalyticsService calls `risk_factor_summation.py calculate <flat-params-json>` (argv length 3), with the
-# twelve -2..+2 assessments as a list. The native form is `risk_factor base_valuation assessments_json` keyed by
-# risk name, so a service-style call is translated here and then falls through to the native dispatch. Any other
+# twelve -2..+2 assessments as a list. The native form is `risk_factor base_valuation assessments_json [step]` keyed
+# by risk name, so a service-style call is translated here and then falls through to the native dispatch. Any other
 # argv shape is untouched.
 _SERVICE_COMMANDS = ("calculate",)
 _SVC_RISKS = ("management", "stage", "legislation", "manufacturing", "sales_marketing", "funding", "competition",
@@ -208,7 +208,9 @@ def _service_argv(argv):
                        if isinstance(v, (int, float)) and not isinstance(v, bool)}
     elif not isinstance(assessments, dict):
         assessments = {}
-    return [argv[0], "risk_factor", repr(float(base)), json.dumps(assessments)]
+    step = p.get("adjustment_per_step")
+    given = [repr(float(step))] if isinstance(step, (int, float)) and not isinstance(step, bool) else []
+    return [argv[0], "risk_factor", repr(float(base)), json.dumps(assessments)] + given
 # ---- service ABI shim (MAAnalyticsService) END ----
 
 
@@ -231,7 +233,8 @@ def main():
             base_valuation = float(sys.argv[2])
             risk_assessments = json.loads(sys.argv[3])
 
-            rfs = RiskFactorSummation(base_valuation=base_valuation)
+            rfs = (RiskFactorSummation(base_valuation, float(sys.argv[4])) if len(sys.argv) > 4
+                   else RiskFactorSummation(base_valuation))
             # Map all frontend key variants to RiskFactor enum values
             enum_key_map = {
                 # management

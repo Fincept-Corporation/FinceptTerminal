@@ -374,13 +374,6 @@ TiVec ti_ema(const TiVec& v, int window) {
     return ti_ewm_mean(v, (static_cast<double>(window) - 1.0) / 2.0, window);
 }
 
-// ewm(alpha=1/window, ...): pandas converts alpha to a centre of mass (1 - alpha) / alpha, and
-// the kernel turns it back with 1 / (1 + com) — the round trip is kept for bit-exact weights.
-TiVec ti_wilder_ewm(const TiVec& v, int window) {
-    const double alpha = 1.0 / static_cast<double>(window);
-    return ti_ewm_mean(v, (1.0 - alpha) / alpha, window);
-}
-
 // ── Series helpers ──────────────────────────────────────────────────────────────────────────────
 
 TiVec ti_shift(const TiVec& v, qsizetype k, double fill = kTiNaN) {
@@ -466,8 +459,9 @@ TiVec ti_typical_price(const TiVec& h, const TiVec& l, const TiVec& c) {
     return out;
 }
 
-// ta's RSIIndicator: up / down moves (the first move, and any move touching a NaN, count as 0),
-// Wilder-smoothed; 100 whenever the average loss is exactly 0.
+// Wilder's RSI, as on the terminal's charts: the first averages are the mean of the first `window` moves (ta's
+// RSIIndicator starts them from one move of 0, points off on a month of bars). A move touching a NaN counts as 0;
+// 100 whenever the average loss is exactly 0.
 TiVec ti_rsi(const TiVec& c, int window) {
     const qsizetype n = c.size();
     TiVec up(n);
@@ -477,12 +471,21 @@ TiVec ti_rsi(const TiVec& c, int window) {
         up[i] = diff > 0 ? diff : 0.0;
         down[i] = -(diff < 0 ? diff : 0.0);
     }
-    const TiVec ema_up = ti_wilder_ewm(up, window);
-    const TiVec ema_down = ti_wilder_ewm(down, window);
-    TiVec out(n);
-    for (qsizetype i = 0; i < n; ++i) {
-        const double rs = ema_up[i] / ema_down[i];
-        out[i] = ema_down[i] == 0 ? 100.0 : 100.0 - (100.0 / (1.0 + rs));
+    TiVec out(n, kTiNaN);
+    if (window < 1 || n <= window)
+        return out;
+    double gain = 0.0;
+    double loss = 0.0;
+    for (qsizetype i = 1; i <= window; ++i) {
+        gain += up[i] / window;
+        loss += down[i] / window;
+    }
+    for (qsizetype i = window; i < n; ++i) {
+        if (i > window) {
+            gain = (gain * (window - 1) + up[i]) / window;
+            loss = (loss * (window - 1) + down[i]) / window;
+        }
+        out[i] = loss == 0 ? 100.0 : 100.0 - 100.0 / (1.0 + gain / loss);
     }
     return out;
 }
@@ -670,12 +673,13 @@ TiVec ti_williams_r(const TiVec& h, const TiVec& l, const TiVec& c, int lbp) {
     return out;
 }
 
-// ta's OnBalanceVolumeIndicator: ± volume by close direction (the first bar counts +), summed.
+// On-balance volume: the volume of a bar that closed higher, less that of one that closed lower, summed. An
+// unchanged close adds nothing (ta's OnBalanceVolumeIndicator counts it, and the first bar, as buying).
 TiVec ti_obv(const TiVec& c, const TiVec& v) {
     const qsizetype n = c.size();
     TiVec signed_volume(n);
     for (qsizetype i = 0; i < n; ++i)
-        signed_volume[i] = (i > 0 && c[i] < c[i - 1]) ? -v[i] : v[i];
+        signed_volume[i] = i == 0 || c[i] == c[i - 1] ? 0.0 : c[i] < c[i - 1] ? -v[i] : v[i];
     return ti_cumsum(signed_volume);
 }
 
@@ -1496,6 +1500,8 @@ qint64 ti_single_min_bars(TiSingle id, int period) {
             return 2 * static_cast<qint64>(period);
         case TiSingle::Obv:
             return 1;
+        case TiSingle::Rsi:
+            return static_cast<qint64>(period) + 1; // `period` moves
         default:
             return period;
     }

@@ -2,7 +2,7 @@
 // Statistics Canada — GDP, CPI, unemployment, employment, population, housing starts.
 // Script: statcan_data.py  |  No API key required.
 //
-// Response shape: { success, vector_id, product_id, label, count, data:[{date, value}], series }
+// Response shape: { success, vector_id, table, label, unit, frequency, count, data:[{date, value}], series }
 #include "screens/economics/panels/StatCanPanel.h"
 
 #include "core/logging/Logger.h"
@@ -53,7 +53,7 @@ void StatCanPanel::build_controls(QHBoxLayout* thl) {
 
     series_combo_ = new QComboBox;
     for (const auto& s : kStatCanSeries)
-        series_combo_->addItem(s.label, s.command);
+        add_choice(series_combo_, s.label, s.command);
     series_combo_->setMinimumHeight(26);
     series_combo_->setMinimumWidth(240);
 
@@ -69,7 +69,7 @@ void StatCanPanel::on_fetch() {
     const int idx = series_combo_->currentIndex();
     const auto& series = kStatCanSeries[idx];
 
-    show_loading(tr("Fetching StatCan: %1…").arg(series.label));
+    show_loading(tr("Fetching StatCan: %1…").arg(shown_text(series.label)));
     execute_query(kStatCanSourceId, kStatCanScript, series.command, {},
                   "statcan_" + series.command);
 }
@@ -90,8 +90,7 @@ void StatCanPanel::on_result(const QString& request_id, const services::Economic
         return;
     }
 
-    // Response: { success, vector_id, label, count, data:[{date, value}], series }
-    QJsonArray rows = result.data["data"].toArray();
+    const QJsonArray rows = result.data["data"].toArray();
 
     if (rows.isEmpty()) {
         show_error(tr("No data returned"));
@@ -112,6 +111,10 @@ void StatCanPanel::on_result(const QString& request_id, const services::Economic
     }
     const QString title = "StatCan: " + (label.isEmpty() ? request_id.mid(8) : label);
 
+    SeriesMeta meta;
+    meta.units = result.data["unit"].toString();
+    meta.frequency = result.data["frequency"].toString();
+    set_series_meta(meta);
     display(rows, title);
     LOG_DEBUG("StatCanPanel", QString("Displayed %1 rows: %2").arg(rows.size()).arg(title));
 }

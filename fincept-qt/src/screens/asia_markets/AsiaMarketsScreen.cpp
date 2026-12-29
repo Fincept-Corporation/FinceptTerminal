@@ -1,8 +1,10 @@
 #include "screens/asia_markets/AsiaMarketsScreen.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "core/logging/Logger.h"
 #include "core/session/ScreenStateManager.h"
 #include "core/symbol/SymbolContext.h"
+#include "screens/asia_markets/AsiaAnalysisPage.h"
 #include "screens/asia_markets/AsiaJsonView.h"
 #include "screens/asia_markets/AsiaResultTable.h"
 #include "screens/asia_markets/AsiaSymbolLinks.h"
@@ -50,35 +52,50 @@ using namespace fincept::ui;
 
 /// The screen stylesheet, built from the active appearance at each call (never cached).
 QString asia_style() {
-    return
-        QString("#asiaScreen { background: %1; }"
+    return QString("#asiaScreen { background: %1; }"
 
                    "#asiaHeader { background: %2; border-bottom: 2px solid %3; }"
-                   "#asiaHeaderTitle { color: %4; font-size: " + fincept::ui::fonts::px(-2) + "px; font-weight: 700; background: transparent; }"
-                   "#asiaHeaderSub { color: %5; font-size: " + fincept::ui::fonts::px(-5) + "px; letter-spacing: 0.5px; background: transparent; }"
+                   "#asiaHeaderTitle { color: %4; font-size: " +
+                   fincept::ui::fonts::px(-2) +
+                   "px; font-weight: 700; background: transparent; }"
+                   "#asiaHeaderSub { color: %5; font-size: " +
+                   fincept::ui::fonts::px(-5) +
+                   "px; letter-spacing: 0.5px; background: transparent; }"
 
                    "#asiaRegionBtn { background: transparent; color: %5; border: 1px solid %8; "
-                   "  font-size: " + fincept::ui::fonts::px(-5) + "px; font-weight: 700; padding: 3px 10px; }"
+                   "  font-size: " +
+                   fincept::ui::fonts::px(-5) +
+                   "px; font-weight: 700; padding: 3px 10px; }"
                    "#asiaRegionBtn:hover { color: %4; border-color: %9; }"
                    "#asiaRegionBtn[active=\"true\"] { background: %3; color: %6; border-color: %3; }"
 
                    "#asiaCatScroll { background: %1; border: none; border-bottom: 1px solid %8; }"
                    "#asiaCatBar { background: %1; }"
                    "#asiaCatBtn { background: transparent; color: %5; border: none; "
-                   "  font-size: " + fincept::ui::fonts::px(-5) + "px; font-weight: 700; padding: 6px 14px; border-bottom: 2px solid transparent; }"
+                   "  font-size: " +
+                   fincept::ui::fonts::px(-5) +
+                   "px; font-weight: 700; padding: 6px 14px; border-bottom: 2px solid transparent; }"
                    "#asiaCatBtn:hover { color: %4; }"
                    "#asiaCatBtn[active=\"true\"] { color: %4; border-bottom-color: %3; }"
 
                    "#asiaLeftPanel { background: %7; border-right: 1px solid %8; }"
                    "#asiaSearchInput { background: %1; color: %4; border: 1px solid %8; "
-                   "  padding: 4px 8px; font-size: " + fincept::ui::fonts::px(-3) + "px; }"
+                   "  padding: 4px 8px; font-size: " +
+                   fincept::ui::fonts::px(-3) +
+                   "px; }"
                    "#asiaSearchInput:focus { border-color: %9; }"
                    "#asiaSymbolInput { background: %1; color: %13; border: 1px solid %8; "
-                   "  padding: 4px 8px; font-size: " + fincept::ui::fonts::px(-3) + "px; font-weight: 700; }"
+                   "  padding: 4px 8px; font-size: " +
+                   fincept::ui::fonts::px(-3) +
+                   "px; font-weight: 700; }"
                    "#asiaSymbolInput:focus { border-color: %9; }"
-                   "#asiaEndpointCount { color: %5; font-size: " + fincept::ui::fonts::px(-5) + "px; font-weight: 700; background: transparent; }"
+                   "#asiaEndpointCount { color: %5; font-size: " +
+                   fincept::ui::fonts::px(-5) +
+                   "px; font-weight: 700; background: transparent; }"
 
-                   "#asiaEndpointList { background: %1; border: none; outline: none; font-size: " + fincept::ui::fonts::px(-3) + "px; }"
+                   "#asiaEndpointList { background: %1; border: none; outline: none; font-size: " +
+                   fincept::ui::fonts::px(-3) +
+                   "px; }"
                    "#asiaEndpointList::item { color: %5; padding: 4px 8px; border-bottom: 1px solid %8; }"
                    "#asiaEndpointList::item:hover { color: %4; background: %10; }"
                    "#asiaEndpointList::item:selected { color: %3; background: %14; "
@@ -86,39 +103,64 @@ QString asia_style() {
 
                    "#asiaDataPanel { background: %1; }"
                    "#asiaToolbar { background: %2; border-bottom: 1px solid %8; }"
-                   "#asiaDataStatus { color: %5; font-size: " + fincept::ui::fonts::px(-3) + "px; background: transparent; }"
-                   "#asiaRecordCount { color: %13; font-size: " + fincept::ui::fonts::px(-5) + "px; font-weight: 700; background: transparent; }"
-                   "#asiaAsOf { color: %12; font-size: " + fincept::ui::fonts::px(-5) + "px; background: transparent; }"
+                   "#asiaDataStatus { color: %5; font-size: " +
+                   fincept::ui::fonts::px(-3) +
+                   "px; background: transparent; }"
+                   "#asiaRecordCount { color: %13; font-size: " +
+                   fincept::ui::fonts::px(-5) +
+                   "px; font-weight: 700; background: transparent; }"
+                   "#asiaAsOf { color: %12; font-size: " +
+                   fincept::ui::fonts::px(-5) +
+                   "px; background: transparent; }"
 
                    "#asiaExecBtn { background: %3; color: %6; border: none; padding: 4px 14px; "
-                   "  font-size: " + fincept::ui::fonts::px(-5) + "px; font-weight: 700; }"
+                   "  font-size: " +
+                   fincept::ui::fonts::px(-5) +
+                   "px; font-weight: 700; }"
                    "#asiaExecBtn:hover { background: %11; }"
                    "#asiaExecBtn:disabled { background: %7; color: %12; border: 1px solid %8; }"
 
-                   "#asiaViewToggle { background: %7; color: %5; border: 1px solid %8; "
-                   "  padding: 4px 10px; font-size: " + fincept::ui::fonts::px(-5) + "px; font-weight: 700; }"
-                   "#asiaViewToggle:hover { color: %4; }"
+                   "#asiaViewToggle, #asiaAnalysisBtn { background: %7; color: %5; border: 1px solid %8; "
+                   "  padding: 4px 10px; font-size: " +
+                   fincept::ui::fonts::px(-5) +
+                   "px; font-weight: 700; }"
+                   "#asiaViewToggle:hover, #asiaAnalysisBtn:hover { color: %4; }"
+                   "#asiaAnalysisBtn:checked { color: %3; border-color: %3; }"
 
                    "#asiaRefreshBtn { background: %7; color: %5; border: 1px solid %8; "
-                   "  padding: 4px 10px; font-size: " + fincept::ui::fonts::px(-5) + "px; font-weight: 700; }"
+                   "  padding: 4px 10px; font-size: " +
+                   fincept::ui::fonts::px(-5) +
+                   "px; font-weight: 700; }"
                    "#asiaRefreshBtn:hover { color: %4; }"
                    "#asiaRefreshBtn:disabled { color: %12; }"
 
                    "QTableView { background: %1; color: %4; border: none; gridline-color: %8; "
-                   "  font-size: " + fincept::ui::fonts::px(-3) + "px; }"
+                   "  font-size: " +
+                   fincept::ui::fonts::px(-3) +
+                   "px; }"
                    "QTableView::item { padding: 2px 6px; border-bottom: 1px solid %8; }"
                    "QTableView::item:selected { background: %14; color: %3; }"
                    "QHeaderView::section { background: %2; color: %5; border: none; "
                    "  border-bottom: 1px solid %8; border-right: 1px solid %8; "
-                   "  padding: 4px 6px; font-size: " + fincept::ui::fonts::px(-4) + "px; font-weight: 700; }"
+                   "  padding: 4px 6px; font-size: " +
+                   fincept::ui::fonts::px(-4) +
+                   "px; font-weight: 700; }"
 
-                   "#asiaJsonView { background: %1; color: %13; border: none; font-size: " + fincept::ui::fonts::px(-3) + "px; }"
+                   "#asiaJsonView { background: %1; color: %13; border: none; font-size: " +
+                   fincept::ui::fonts::px(-3) +
+                   "px; }"
 
                    "#asiaStatusBar { background: %2; border-top: 1px solid %8; }"
-                   "#asiaStatusText { color: %5; font-size: " + fincept::ui::fonts::px(-5) + "px; background: transparent; }"
-                   "#asiaStatusHighlight { color: %13; font-size: " + fincept::ui::fonts::px(-5) + "px; background: transparent; }"
+                   "#asiaStatusText { color: %5; font-size: " +
+                   fincept::ui::fonts::px(-5) +
+                   "px; background: transparent; }"
+                   "#asiaStatusHighlight { color: %13; font-size: " +
+                   fincept::ui::fonts::px(-5) +
+                   "px; background: transparent; }"
 
-                   "#asiaParamLabel { color: %5; font-size: " + fincept::ui::fonts::px(-5) + "px; font-weight: 700; background: transparent; }"
+                   "#asiaParamLabel { color: %5; font-size: " +
+                   fincept::ui::fonts::px(-5) +
+                   "px; font-weight: 700; background: transparent; }"
 
                    "QSplitter::handle { background: %8; }"
                    "QScrollBar:vertical { background: %1; width: 6px; }"
@@ -133,14 +175,14 @@ QString asia_style() {
         .arg(colors::TEXT_PRIMARY())   // %4
         .arg(colors::TEXT_SECONDARY()) // %5
         .arg(colors::TEXT_ON_ACCENT()) // %6 text on accent fills
-        .arg(colors::BG_SURFACE())    // %7
-        .arg(colors::BORDER_DIM())    // %8
-        .arg(colors::BORDER_BRIGHT()) // %9
-        .arg(colors::BG_HOVER())      // %10
-        .arg(colors::AMBER_DIM())     // %11
-        .arg(colors::TEXT_TERTIARY()) // %12 disabled text, "as of"
-        .arg(colors::CYAN())          // %13
-        .arg(colors::ACCENT_BG());    // %14
+        .arg(colors::BG_SURFACE())     // %7
+        .arg(colors::BORDER_DIM())     // %8
+        .arg(colors::BORDER_BRIGHT())  // %9
+        .arg(colors::BG_HOVER())       // %10
+        .arg(colors::AMBER_DIM())      // %11
+        .arg(colors::TEXT_TERTIARY())  // %12 disabled text, "as of"
+        .arg(colors::CYAN())           // %13
+        .arg(colors::ACCENT_BG());     // %14
 }
 
 /// Item colour of the endpoint list's category headers.
@@ -265,17 +307,25 @@ void AsiaMarketsScreen::retranslateUi() {
         exec_btn_->setText(tr("EXECUTE"));
     if (view_toggle_btn_)
         view_toggle_btn_->setText(is_table_view_ ? tr("JSON") : tr("TABLE"));
+    if (analysis_btn_) {
+        analysis_btn_->setText(tr("ANALYSIS"));
+        analysis_btn_->setToolTip(
+            tr("What this table says as a whole: how broad the moves are, or a history in context"));
+    }
     if (refresh_btn_)
         refresh_btn_->setText(tr("REFRESH"));
 
     for (auto* btn : region_btns_)
         btn->setToolTip(tr("Show only %1 endpoints (click again to show all)").arg(btn->text()));
 
-    // Status bar — category/region names are data values; only the labels translate.
+    for (int i = 0; i < cat_btns_.size(); ++i)
+        cat_btns_[i]->setText(category_name(i).replace(QLatin1Char('&'), QLatin1String("&&")));
+
+    // Status bar — region names are codes; only the labels translate.
     if (status_left_)
         status_left_->setText(tr("ASIA MARKETS"));
     if (status_category_ && active_category_ >= 0 && active_category_ < categories_.size())
-        status_category_->setText(tr("CATEGORY: %1").arg(categories_[active_category_].name));
+        status_category_->setText(tr("CATEGORY: %1").arg(category_name(active_category_)));
     if (status_region_)
         status_region_->setText(tr("REGION: %1").arg(active_region_ >= 0 && active_region_ < regions_.size()
                                                          ? regions_[active_region_]
@@ -329,10 +379,10 @@ void AsiaMarketsScreen::setup_ui() {
 QWidget* AsiaMarketsScreen::create_header() {
     auto* bar = new QWidget(this);
     bar->setObjectName("asiaHeader");
-    bar->setMinimumHeight(42);
+    bar->setMinimumHeight(30);
 
     auto* hl = new QHBoxLayout(bar);
-    hl->setContentsMargins(16, 0, 16, 0);
+    hl->setContentsMargins(16, 3, 16, 3);
 
     // Title
     auto* title_col = new QVBoxLayout;
@@ -383,7 +433,7 @@ QWidget* AsiaMarketsScreen::create_category_bar() {
 
     for (int i = 0; i < categories_.size(); ++i) {
         // A button reads a single "&" as a keyboard-shortcut marker: "HOT & NEWS" was drawn "HOT _NEWS".
-        auto* btn = new QPushButton(QString(categories_[i].name).replace(QLatin1Char('&'), QLatin1String("&&")), bar);
+        auto* btn = new QPushButton(category_name(i).replace(QLatin1Char('&'), QLatin1String("&&")), bar);
         btn->setObjectName("asiaCatBtn");
         btn->setCursor(Qt::PointingHandCursor);
         btn->setProperty("active", false);
@@ -396,6 +446,10 @@ QWidget* AsiaMarketsScreen::create_category_bar() {
     cat_scroll_->setWidget(bar);
     fit_category_bar();
     return cat_scroll_;
+}
+
+QString AsiaMarketsScreen::category_name(int index) const {
+    return index >= 0 && index < categories_.size() ? i18n::catalog_text(categories_[index].name) : QString();
 }
 
 void AsiaMarketsScreen::fit_category_bar() {
@@ -526,6 +580,13 @@ QWidget* AsiaMarketsScreen::create_data_panel() {
     view_toggle_btn_->setCursor(Qt::PointingHandCursor);
     connect(view_toggle_btn_, &QPushButton::clicked, this, &AsiaMarketsScreen::on_view_toggle);
 
+    analysis_btn_ = new QPushButton(tr("ANALYSIS"));
+    analysis_btn_->setObjectName("asiaAnalysisBtn");
+    analysis_btn_->setCheckable(true);
+    analysis_btn_->setCursor(Qt::PointingHandCursor);
+    analysis_btn_->setToolTip(tr("What this table says as a whole: how broad the moves are, or a history in context"));
+    connect(analysis_btn_, &QPushButton::toggled, this, &AsiaMarketsScreen::show_analysis);
+
     refresh_btn_ = new QPushButton(tr("REFRESH"));
     refresh_btn_->setObjectName("asiaRefreshBtn");
     refresh_btn_->setCursor(Qt::PointingHandCursor);
@@ -536,6 +597,7 @@ QWidget* AsiaMarketsScreen::create_data_panel() {
     tbl->addWidget(record_count_);
     tbl->addWidget(as_of_label_);
     tbl->addWidget(exec_btn_);
+    tbl->addWidget(analysis_btn_);
     tbl->addWidget(view_toggle_btn_);
     tbl->addWidget(refresh_btn_);
     vl->addWidget(toolbar);
@@ -575,6 +637,21 @@ QWidget* AsiaMarketsScreen::create_data_panel() {
 
     view_stack_->addWidget(data_table_);
     view_stack_->addWidget(json_view_);
+    analysis_ = new AsiaAnalysisPage(view_stack_);
+    view_stack_->addWidget(analysis_);
+    // A name on the page leads where its row in the table does.
+    connect(analysis_, &AsiaAnalysisPage::row_clicked, this, [this](int source_row) {
+        const int row = model_->row_of_source(source_row);
+        if (row < 0)
+            return;                  // a new result came between the picture and the click
+        data_table_->selectRow(row); // publishes to the link group
+        const QString yf = yf_symbol_at_row(row);
+        if (yf.isEmpty())
+            return;
+        QMenu menu(this);
+        asia_links::add_symbol_actions(menu, this, analysis_, yf, name_at_row(row));
+        menu.exec(QCursor::pos());
+    });
     pane_->set_content(view_stack_);
 
     pane_->skeleton()->set_shape(LoadingSkeleton::Shape::Table);
@@ -667,7 +744,7 @@ void AsiaMarketsScreen::update_header_count() {
     } else if (active_category_ >= 0 && endpoint_cache_.contains(categories_[active_category_].script)) {
         const int n = static_cast<int>(endpoint_names(endpoint_cache_[categories_[active_category_].script]).size());
         text = tr("%1 ENDPOINTS IN %2 | CN A/B, HK, US")
-                   .arg(ui::formatting::number(n, 0), categories_[active_category_].name);
+                   .arg(ui::formatting::number(n, 0), category_name(active_category_));
     } else {
         text = tr("STOCK ENDPOINTS | CN A/B, HK, US");
     }
@@ -701,7 +778,7 @@ void AsiaMarketsScreen::select_category(int index, const QString& endpoint) {
     }
     if (cat_scroll_ && index < cat_btns_.size())
         cat_scroll_->ensureWidgetVisible(cat_btns_[index], 24, 0);
-    status_category_->setText(tr("CATEGORY: %1").arg(cat.name));
+    status_category_->setText(tr("CATEGORY: %1").arg(category_name(index)));
     if (!same) {
         const QSignalBlocker block(search_input_);
         search_input_->clear();
@@ -742,7 +819,7 @@ void AsiaMarketsScreen::select_endpoint(const QString& endpoint) {
     refresh_btn_->setEnabled(have);
     if (active_category_ >= 0) {
         pane_->set_loading_text(have ? tr("Querying %1…").arg(endpoint)
-                                     : tr("Loading the %1 endpoint list…").arg(categories_[active_category_].name));
+                                     : tr("Loading the %1 endpoint list…").arg(category_name(active_category_)));
     }
     if (!have) {
         data_status_->setText(tr("Loading endpoints…"));
@@ -877,7 +954,16 @@ void AsiaMarketsScreen::on_refresh() {
     pane_->run();
 }
 
+void AsiaMarketsScreen::show_analysis(bool on) {
+    view_stack_->setCurrentWidget(on ? static_cast<QWidget*>(analysis_) : view_stack_->widget(is_table_view_ ? 0 : 1));
+    fincept::ScreenStateManager::instance().notify_changed(this);
+}
+
 void AsiaMarketsScreen::on_view_toggle() {
+    {
+        const QSignalBlocker block(analysis_btn_);
+        analysis_btn_->setChecked(false);
+    }
     is_table_view_ = !is_table_view_;
     view_stack_->setCurrentIndex(is_table_view_ ? 0 : 1);
     view_toggle_btn_->setText(is_table_view_ ? tr("JSON") : tr("TABLE"));
@@ -890,7 +976,7 @@ void AsiaMarketsScreen::on_view_toggle() {
 
 void AsiaMarketsScreen::show_list_state(ListState state, const QString& detail) {
     list_state_kind_ = state;
-    const QString cat_name = active_category_ >= 0 ? categories_[active_category_].name : QString();
+    const QString cat_name = category_name(active_category_);
     switch (state) {
         case ListState::List:
             list_stack_->setCurrentWidget(endpoint_list_);
@@ -1025,7 +1111,7 @@ void AsiaMarketsScreen::populate_endpoint_list(const QJsonObject& result) {
         QSet<QString> placed;
         auto categories = data_obj["categories"].toObject();
         for (auto it = categories.begin(); it != categories.end(); ++it) {
-            add_header(it.key());
+            add_header(i18n::catalog_text(it.key()));
 
             if (it.value().isArray()) {
                 for (auto ep : it.value().toArray()) {
@@ -1076,12 +1162,11 @@ void AsiaMarketsScreen::populate_endpoint_list(const QJsonObject& result) {
         show_list_state(ListState::Empty);
         if (waiting_id_ != 0) {
             const quint64 id = std::exchange(waiting_id_, 0);
-            pane_->fail(id,
-                        EmptyState::no_data_spec(tr("No endpoints"),
-                                                 tr("%1 publishes no endpoints to query.")
-                                                     .arg(active_category_ >= 0 ? categories_[active_category_].name
-                                                                                : QString())),
-                        []() {});
+            pane_->fail(
+                id,
+                EmptyState::no_data_spec(
+                    tr("No endpoints"), tr("%1 publishes no endpoints to query.").arg(category_name(active_category_))),
+                []() {});
         }
         return;
     }
@@ -1108,7 +1193,7 @@ void AsiaMarketsScreen::populate_endpoint_list(const QJsonObject& result) {
 
 void AsiaMarketsScreen::fail_region_empty(quint64 request_id) {
     const QString region = active_region_ >= 0 ? region_labels_[active_region_] : QString();
-    const QString cat_name = active_category_ >= 0 ? categories_[active_category_].name : QString();
+    const QString cat_name = category_name(active_category_);
     QPointer<AsiaMarketsScreen> self = this;
     pane_->fail(request_id,
                 EmptyState::no_data_spec(tr("No %1 endpoints in %2").arg(region, cat_name),
@@ -1353,6 +1438,7 @@ void AsiaMarketsScreen::render_result(const QJsonValue& payload) {
     data_status_->setText(status);
     data_status_->setToolTip(status);
 
+    analysis_->set_result(rows, model_->columns(), endpoint);
     json_rows_ = rows;
     json_dirty_ = true;
     ++json_seq_; // a JSON document still being built is for the previous result
@@ -1467,6 +1553,7 @@ QVariantMap AsiaMarketsScreen::save_state() const {
         // into a CN A filter when an old state is restored.
         {"region_filter", active_region_},
         {"endpoint", active_category_ >= 0 ? active_endpoint_ : pending_endpoint_},
+        {"analysis", analysis_btn_ && analysis_btn_->isChecked()},
     };
     if (search_input_)
         state["search"] = search_input_->text();
@@ -1493,6 +1580,8 @@ void AsiaMarketsScreen::restore_state(const QVariantMap& state) {
 
     if (search_input_ && state.contains("search"))
         search_input_->setText(state.value("search").toString());
+    if (analysis_btn_)
+        analysis_btn_->setChecked(state.value("analysis", false).toBool());
 }
 
 bool AsiaMarketsScreen::open_section(const QString& section, const QString& focus) {

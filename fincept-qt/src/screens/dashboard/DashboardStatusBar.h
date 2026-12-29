@@ -7,19 +7,12 @@
 #include <QVector>
 #include <QWidget>
 
-// Forward declarations — avoids pulling notification headers into every TU
-// that includes DashboardStatusBar.h
-namespace fincept::ui {
-class NotifBell;
-class NotifPanel;
-} // namespace fincept::ui
-
 namespace fincept::screens {
 
 class PendingOrdersBadge;
 
 /// Bottom status bar — session uptime, per-asset-class quote freshness, API
-/// health/latency, memory, and the notification bell (right side).
+/// health/latency, memory, and orders that wait for approval (right side).
 ///
 /// API health comes from the `system:health` DataHub topic
 /// (services::ConnectivityService); the bar owns no network code and no
@@ -61,7 +54,6 @@ class DashboardStatusBar : public QWidget {
     void set_api_state(int state); // -1 unknown/checking, 0 offline, 1 online
     /// "● READY / OFFLINE / CHECKING" from api_state_.
     void update_ready_label();
-    void toggle_notif_panel();
     void retranslateUi();
     void hub_subscribe();
     void hub_unsubscribe();
@@ -97,8 +89,6 @@ class DashboardStatusBar : public QWidget {
     bool hub_active_ = false;
 
     PendingOrdersBadge* pending_badge_ = nullptr;
-    fincept::ui::NotifBell* notif_bell_ = nullptr;
-    fincept::ui::NotifPanel* notif_panel_ = nullptr;
 
     QTimer uptime_timer_;
     /// Local-only probes (process RSS, hub topic ages) — no I/O.

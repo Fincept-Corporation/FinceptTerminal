@@ -19,6 +19,10 @@ class EmptyState;
 class LoadingSkeleton;
 } // namespace fincept::ui
 
+namespace fincept::screens::panels {
+class TokenFlowPanel;
+}
+
 namespace fincept::screens {
 
 /// ACTIVITY tab — last 50 parsed wallet operations (Phase 2 §2B).
@@ -68,6 +72,8 @@ class ActivityTab : public QWidget {
     void on_row_clicked(int row, int column);
 
     void refresh_subscription();
+    /// Hands the list on with what the wallet holds and the last prices.
+    void update_flows();
     void rebuild_table();
     bool helius_key_present() const;
     /// Table / skeleton / state page — whichever the current data calls for.
@@ -78,6 +84,7 @@ class ActivityTab : public QWidget {
 
     QTableWidget* table_ = nullptr;
     QLabel* footer_ = nullptr;
+    panels::TokenFlowPanel* flows_ = nullptr;
     fincept::ui::EmptyState* state_page_ = nullptr;    ///< built on first need
     fincept::ui::LoadingSkeleton* skeleton_ = nullptr; ///< built on first need
     /// What the state page shows, so its buttons know what they mean.

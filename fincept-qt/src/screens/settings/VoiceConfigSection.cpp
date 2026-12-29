@@ -9,6 +9,7 @@
 
 #include "core/config/AppConfig.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "python/PythonSetupManager.h"
 #include "storage/secure/SecureStorage.h"
 #include "ui/theme/Theme.h"
@@ -156,7 +157,7 @@ void VoiceConfigSection::build_ui() {
     stt_dg_vl->addWidget(labelled_row(tr("Language"), stt_language_combo_, &stt_language_row_lbl_));
 
     keyterms_edit_ = new QLineEdit;
-    keyterms_edit_->setPlaceholderText(tr("AAPL, BTCUSD, Nifty (comma-separated)"));
+    keyterms_edit_->setPlaceholderText(core::market::with_home_symbols(tr("AAPL, BTCUSD, Nifty (comma-separated)")));
     keyterms_edit_->setStyleSheet(input_ss());
     keyterms_edit_->setMinimumWidth(320);
     stt_dg_vl->addWidget(labelled_row(tr("Key terms"), keyterms_edit_, &keyterms_row_lbl_));
@@ -566,7 +567,8 @@ void VoiceConfigSection::retranslateUi() {
         device_row_lbl_->setText(tr("Mic device"));
 
     if (keyterms_edit_)
-        keyterms_edit_->setPlaceholderText(tr("AAPL, BTCUSD, Nifty (comma-separated)"));
+        keyterms_edit_->setPlaceholderText(
+            core::market::with_home_symbols(tr("AAPL, BTCUSD, Nifty (comma-separated)")));
     if (device_edit_)
         device_edit_->setPlaceholderText(tr("e.g. 'Headset' (substring match, blank = system default)"));
 

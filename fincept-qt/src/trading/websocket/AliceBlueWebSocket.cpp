@@ -8,9 +8,7 @@ AliceBlueWebSocket::AliceBlueWebSocket(const QString& client_id, const QString& 
     // user_id / account_id are passed as the bare client_id; connect_uid() /
     // connect_actid() append "_API" for the actual frame. The raw susertoken
     // is the JWT, double-hashed in derive_susertoken().
-    : NorenWebSocket(QString::fromLatin1(kWsUrl), client_id, client_id, jwt, parent), client_id_(client_id) {
-    set_default_exchange("NSE");
-}
+    : NorenWebSocket(QString::fromLatin1(kWsUrl), client_id, client_id, jwt, parent), client_id_(client_id) {}
 
 QString AliceBlueWebSocket::derive_susertoken(const QString& raw) const {
     // susertoken = SHA256(SHA256(jwt)) as lowercase hex, matching the official

@@ -390,6 +390,7 @@ class TestAgentTaskExecutors : public QObject {
     void local_not_ready_fails_fast();
     void local_sync_error_is_attributed();
     void local_replan_keeps_finished_steps();
+    void local_resume_after_replan_keeps_the_remaining_steps();
     void local_answer_after_restart();
 };
 
@@ -1242,6 +1243,29 @@ void TestAgentTaskExecutors::local_replan_keeps_finished_steps() {
     engine->emit_event(QStringLiteral("t9"), R"({"kind":"step_start","step_index":4,"step":{"name":"Extra"},"budget":{"tokens_used":1300}})");
     QCOMPARE(rec.plans.last().size(), 5);
     QCOMPARE(rec.plans.last()[4].title, QStringLiteral("Extra"));
+}
+
+void TestAgentTaskExecutors::local_resume_after_replan_keeps_the_remaining_steps() {
+    // Two checkpoints, one of them from the plan that was replaced: the saved plan's
+    // first step is the run's step 1, so its second one is still to run (#430).
+    const char* resumed = R"({"kind":"task_resumed","from_step":2,"with_user_input":true})";
+    const char* plan = R"({"kind":"plan_ready","plan":{"checkpoint_offset":1,"steps":[
+        {"id":"s1","name":"Check ticker","config":{"query":"Check"}},{"id":"s2","name":"Build report","config":{"query":"Build"}}]}})";
+    auto* engine = new FakeEngine;
+    LocalAgenticExecutor ex{std::unique_ptr<ILocalAgentEngine>(engine)};
+    Recorder rec(&ex);
+    TaskRun run = local_run(QStringLiteral("loc-11"));
+    run.remote_task_id = QStringLiteral("t11");
+    ex.start(run, {}); // the terminal kept no steps: the replaced one gets a placeholder
+    QCOMPARE(engine->calls.last(), QStringLiteral("resume:t11"));
+    engine->emit_event(QStringLiteral("t11"), resumed, QStringLiteral("req-1"));
+    engine->emit_event(QStringLiteral("t11"), plan);
+    QCOMPARE(rec.plans.last().size(), 3);
+    QCOMPARE(rec.plans.last()[0].status, StepStatus::Done);
+    QCOMPARE(rec.plans.last()[1].title, QStringLiteral("Check ticker"));
+    QCOMPARE(rec.plans.last()[1].status, StepStatus::Done);
+    QCOMPARE(rec.plans.last()[2].title, QStringLiteral("Build report"));
+    QCOMPARE(rec.plans.last()[2].status, StepStatus::Pending);
 }
 
 void TestAgentTaskExecutors::local_answer_after_restart() {

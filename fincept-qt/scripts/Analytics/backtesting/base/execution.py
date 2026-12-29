@@ -234,7 +234,7 @@ def align_panel(frames: Dict[str, Any], how: str = 'union', start=None, end=None
 def year_fractions(dates, day_count: float = 360.0) -> np.ndarray:
     """dt[i] = calendar days between bar i-1 and bar i / day_count (dt[0] = 0)."""
     import pandas as pd
-    idx = pd.DatetimeIndex(dates)
+    idx = pd.DatetimeIndex(dates).as_unit('ns')
     out = np.zeros(len(idx))
     if len(idx) > 1:
         out[1:] = np.diff(idx.asi8) / 86400e9 / float(day_count)

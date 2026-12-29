@@ -4,6 +4,8 @@
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
 #include "screens/dashboard/widgets/SymbolListDialog.h"
+#include "services/markets/MarketPerformance.h"
+#include "services/markets/MarketSources.h"
 #include "ui/charts/RangeBar.h"
 #include "ui/charts/TimeSeriesChart.h"
 #include "ui/formatting/DateFormat.h"
@@ -142,6 +144,7 @@ StockQuoteWidget::StockQuoteWidget(const QString& symbol, QWidget* parent)
     chart_->set_active_preset(QStringLiteral("3M"));
     chart_->set_state(ui::TimeSeriesChart::State::Loading);
     chart_->setMinimumHeight(70);
+    connect(chart_, &ui::TimeSeriesChart::range_preset_selected, this, &StockQuoteWidget::draw_series);
     vl->addWidget(chart_, 1);
 
     status_label_ = new QLabel(this);
@@ -262,6 +265,8 @@ void StockQuoteWidget::set_symbol(const QString& symbol) {
     day_range_->set_data({});
     wk_range_->set_data({});
     chart_->clear();
+    chart_xs_.clear();
+    chart_ys_.clear();
     chart_->set_state(ui::TimeSeriesChart::State::Loading);
     last_prev_close_ = 0;
 
@@ -312,26 +317,45 @@ void StockQuoteWidget::hub_resubscribe() {
 }
 
 void StockQuoteWidget::render_chart(const QVector<services::HistoryPoint>& bars) {
-    QVector<QPointF> pts;
-    pts.reserve(bars.size());
-    for (const auto& b : bars)
-        if (b.close > 0)
-            pts.append(QPointF(double(b.timestamp) * 1000.0, b.close));
-    chart_->clear();
-    chart_->clear_annotations();
-    if (pts.size() < 2) {
+    chart_xs_.clear();
+    chart_ys_.clear();
+    for (const auto& b : bars) {
+        if (!(b.close > 0))
+            continue;
+        chart_xs_.append(double(b.timestamp) * 1000.0);
+        chart_ys_.append(b.as_traded().close);
+    }
+    if (chart_ys_.size() < 2) {
+        chart_->clear();
+        chart_->clear_annotations();
         chart_->set_state(ui::TimeSeriesChart::State::Empty, tr("No daily history for %1").arg(symbol_));
         return;
     }
+    draw_series();
+    chart_->set_state(ui::TimeSeriesChart::State::Ready);
+}
+
+void StockQuoteWidget::draw_series() {
+    if (chart_ys_.size() < 2)
+        return;
     ui::TimeSeriesChart::SeriesSpec s;
     s.name = symbol_;
-    s.points = pts;
+    s.xs = chart_xs_;
+    s.ys = chart_ys_;
     s.style = ui::TimeSeriesChart::Style::Area;
-    s.color = pts.last().y() >= pts.first().y() ? ui::ChartColorRole::Positive : ui::ChartColorRole::Negative;
-    chart_->add_series(s);
+    const QString range = chart_->active_preset();
+    const auto draw = [&](ui::ChartColorRole color) {
+        chart_->clear();
+        chart_->clear_annotations();
+        s.color = color;
+        chart_->add_series(s);
+        chart_->set_active_preset(range);
+    };
+    draw(ui::ChartColorRole::Positive); // where the range begins is known once it is drawn
+    if (!services::rose_since(chart_xs_, chart_ys_, chart_->x_from()))
+        draw(ui::ChartColorRole::Negative);
     if (last_prev_close_ > 0)
         chart_->add_hline(last_prev_close_, tr("Prev close"), ui::ChartColorRole::Muted);
-    chart_->set_state(ui::TimeSeriesChart::State::Ready);
 }
 
 void StockQuoteWidget::hub_unsubscribe_all() {
@@ -404,7 +428,9 @@ void StockQuoteWidget::populate(const services::QuoteData& q) {
     }
     if (q.market_time > 0)
         st << tr("as of %1").arg(sq_fmt::date_time(q.market_time, sq_fmt::DateStyle::Short));
-    if (q.exchange_delay_min > 0)
+    if (!q.source.isEmpty())
+        st << services::quote_source_text(q); // stands in for Yahoo Finance
+    else if (q.exchange_delay_min > 0)
         st << tr("delayed %1 min").arg(q.exchange_delay_min);
     if (!q.currency.isEmpty())
         st << q.currency;

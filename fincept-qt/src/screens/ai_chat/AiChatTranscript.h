@@ -4,7 +4,7 @@
 //   YOU · 14:32 ─────────────────────────────────────────────── [COPY] [EDIT & RESEND] [QUOTE]
 //   compare $AAPL with MSFT on margins
 //   ─────────────────────────────────────────────────────────────────────────────────────────
-//   CLAUDE CODE · SONNET · 14:32 · 1.2k tok · 4.1 s ──────── [COPY] [REGENERATE] [REPORT ▾] [QUOTE]
+//   CLAUDE CODE · SONNET · 14:32 · 1.2k tok · 4.1 s ─ [COPY] [REGENERATE] [REPORT ▾] [NOTE] [QUOTE]
 //   ▸ REASONING · 2,140 chars
 //   ▸ TOOLS · 3 calls · 1.8 s        ✓ get_quote · AAPL  420 ms  …
 //   ▌HEADING
@@ -129,7 +129,7 @@ class AicTranscriptView : public QAbstractScrollArea {
     QSize minimumSizeHint() const override;
 
   signals:
-    /// REGENERATE, RETRY, EDIT & RESEND, QUOTE, ANSWER WITH, MODEL SETTINGS, LLM SETTINGS,
+    /// REGENERATE, RETRY, EDIT & RESEND, NOTE, QUOTE, ANSWER WITH, MODEL SETTINGS, LLM SETTINGS,
     /// VIEW PLANS, OPEN SETTINGS — the host acts. COPY and ADD TO REPORT are done here and
     /// reported too.
     void action_requested(quint64 turn_id, fincept::screens::aichat::TurnAction action);

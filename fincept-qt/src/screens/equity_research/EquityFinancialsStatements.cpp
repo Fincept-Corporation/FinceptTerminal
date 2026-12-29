@@ -1,6 +1,7 @@
 // src/screens/equity_research/EquityFinancialsStatements.cpp
 #include "screens/equity_research/EquityFinancialsStatements.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "screens/equity_research/EquityFinancialsCharts.h"
 #include "screens/equity_research/EquityResearchUi.h"
 #include "ui/formatting/FormatWidgets.h"
@@ -44,7 +45,7 @@ bool fs_ok(double v) {
 QString fs_label(const fin_model::Row& r) {
     return r.templated || r.kind == fin_model::Kind::Heading
                ? QCoreApplication::translate("EquityFinancials", r.label.toUtf8().constData())
-               : r.label;
+               : i18n::catalog_text(r.label); // a line of the filing that no template lists, by its name at Yahoo
 }
 
 QString fs_statement_name(int st) {
@@ -59,14 +60,16 @@ class FinStatementTableModel : public QAbstractTableModel {
   public:
     explicit FinStatementTableModel(QObject* parent) : QAbstractTableModel(parent) {}
 
-    void set_table(const fin_model::Table& raw, const fin_model::Table& shown, const QVector<fin_an::PeriodInfo>& periods,
-                   int statement, const FinViewState& vs, int sel_col) {
+    void set_table(const fin_model::Table& raw, const fin_model::Table& shown,
+                   const QVector<fin_an::PeriodInfo>& periods, int statement, const FinViewState& vs, int sel_col,
+                   const QString& source) {
         raw_ = raw;
         shown_ = shown;
         periods_ = periods;
         st_ = statement;
         vs_ = vs;
         sel_col_ = sel_col;
+        source_ = source;
         // Pins and collapsed lines survive a basis / units switch when the lines still exist.
         QVector<int> pins;
         for (const QString& id : pinned_ids_) {
@@ -234,7 +237,7 @@ class FinStatementTableModel : public QAbstractTableModel {
                 QString mark = QStringLiteral("   ");
                 if (filter_.isEmpty() && collapsible(vr.src))
                     mark = collapsed_.contains(vr.src) ? QStringLiteral("▸  ") : QStringLiteral("▾  ");
-                return QString(r.level * 3, QLatin1Char(' ')) + mark + fs_label(r);
+                return QString(3LL * r.level, QLatin1Char(' ')) + mark + fs_label(r);
             }
             if (role == Qt::ForegroundRole)
                 return QColor(heading     ? ui::colors::AMBER()
@@ -243,7 +246,9 @@ class FinStatementTableModel : public QAbstractTableModel {
                                             : ui::colors::TEXT_TERTIARY());
             if (role == Qt::ToolTipRole)
                 return heading ? FsText::tr("Click to collapse or expand this section")
-                               : FsText::tr("%1\nYahoo line: \"%2\" · %3").arg(fs_label(r), r.id, fs_statement_name(st_));
+                       : source_.isEmpty()
+                           ? FsText::tr("%1\nYahoo line: \"%2\" · %3").arg(fs_label(r), r.id, fs_statement_name(st_))
+                           : FsText::tr("%1\nLine: \"%2\" · %3").arg(fs_label(r), r.id, fs_statement_name(st_));
             if (role == Qt::AccessibleTextRole)
                 return fs_label(r);
             return {};
@@ -274,7 +279,10 @@ class FinStatementTableModel : public QAbstractTableModel {
                 if (vs_.units == kFinCommonSize && fs_ok(v) && r.kind == fin_model::Kind::Amount)
                     t += QStringLiteral("\n") + (st_ == 1 ? FsText::tr("= %1 of total assets") : FsText::tr("= %1 of revenue"))
                                                     .arg(fs_fmt::fraction_pct(v, 2, false));
-                t += QStringLiteral("\n") + FsText::tr("Source: Yahoo Finance · %1 · line \"%2\"").arg(fs_statement_name(st_), r.id);
+                t += QStringLiteral("\n") +
+                     (source_.isEmpty()
+                          ? FsText::tr("Source: Yahoo Finance · %1 · line \"%2\"").arg(fs_statement_name(st_), r.id)
+                          : FsText::tr("Source: %1 · %2 · line \"%3\"").arg(source_, fs_statement_name(st_), r.id));
                 return t;
             }
             if (role == er_ui::kRawRole)
@@ -409,6 +417,7 @@ class FinStatementTableModel : public QAbstractTableModel {
     QVector<fin_an::PeriodInfo> periods_;
     int st_ = 0;
     FinViewState vs_;
+    QString source_; ///< empty = Yahoo Finance
     int sel_col_ = -1;
     QSet<int> collapsed_;
     QStringList collapsed_ids_;
@@ -632,8 +641,8 @@ void FinStatementPage::set_data(const FinBundlePtr& bundle, const FinViewState& 
     int sel = column_for(vs_.selected);
     if (sel < 0)
         sel = static_cast<int>(raw.columns.size()) - 1;
-    model_->set_table(raw, fin_model::apply_view(raw, st, view), bundle_->stmt_periods[vs_.basis][statement_], statement_,
-                      vs_, sel);
+    model_->set_table(raw, fin_model::apply_view(raw, st, view), bundle_->stmt_periods[vs_.basis][statement_],
+                      statement_, vs_, sel, bundle_->data.source);
     fit_columns();
     const QString unit = vs_.units == kFinGrowth       ? tr("YoY change")
                          : vs_.units == kFinCommonSize ? (statement_ == 1 ? tr("% of total assets") : tr("% of revenue"))

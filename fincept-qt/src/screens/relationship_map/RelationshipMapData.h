@@ -11,6 +11,7 @@
 //     (revenue, EPS, pay): the financial currency. "" = unknown, never assumed USD.
 #pragma once
 
+#include <QDate>
 #include <QDateTime>
 #include <QHash>
 #include <QMap>
@@ -116,7 +117,7 @@ struct MarginsDebt {
     double operating = 0;
     double ebitda = 0;
     double net = 0;
-    double debt_to_equity = 0;
+    double debt_to_equity = 0; ///< percent: 152.4 is 1.52 times the equity
     double current_ratio = 0;
     double quick_ratio = 0;
 };
@@ -210,7 +211,7 @@ struct RelInsiderTrade {
 struct RelInsiderSummary {
     bool present = false;
     QString window; ///< "6m"
-    double purchases_shares = 0;
+    double purchases_shares = 0; ///< Yahoo's table: awards and option exercises count as purchases
     int purchases_count = 0;
     double sales_shares = 0;
     int sales_count = 0;
@@ -219,6 +220,9 @@ struct RelInsiderSummary {
     double total_insider_shares = 0;
     double buy_value = 0;  ///< open-market buys (transactions), `currency`
     double sell_value = 0; ///< open-market sales (transactions), `currency`
+    int open_buys = -1;    ///< open-market trades of the same window; -1 = not reported (a kept older answer)
+    int open_sells = -1;
+    int open_unpriced = 0; ///< of these without an amount, so not in buy_value / sell_value
     QString currency;
 };
 
@@ -268,7 +272,9 @@ struct CorrelationSet {
     QHash<QString, QString> labels; ///< symbol -> display name
     QHash<QString, QString> roles;  ///< symbol -> "self" | "peer" | "index" | "sector_etf"
     QVector<QVector<double>> matrix; ///< NaN = not enough overlapping data
-    QHash<QString, double> returns;  ///< symbol -> total return over the window (fraction)
+    QHash<QString, double> returns;  ///< symbol -> total return (fraction) over the dates it shares with the company
+    QHash<QString, double> company_returns; ///< symbol -> the company's return over the same dates
+    QHash<QString, QString> since;          ///< symbol -> the first of those dates ("yyyy-MM-dd")
     QHash<QString, double> beta;     ///< symbol -> beta of the company against it
     QHash<QString, QVector<double>> spark; ///< symbol -> weekly closes rebased to 100
 
@@ -279,6 +285,14 @@ struct CorrelationSet {
         if (i < 0 || j < 0 || i >= matrix.size() || j >= matrix[i].size())
             return std::numeric_limits<double>::quiet_NaN();
         return matrix[i][j];
+    }
+
+    /// The first day of the symbol's returns when they cover clearly less than the year asked for, because
+    /// it or the company was listed since; invalid when they cover the year.
+    QDate short_history_from(const QString& symbol) const {
+        const QDate first = QDate::fromString(since.value(symbol.trimmed().toUpper()), Qt::ISODate);
+        const QDate last = QDate::fromString(as_of, Qt::ISODate);
+        return first.isValid() && last.isValid() && first.daysTo(last) < 350 ? first : QDate();
     }
 };
 
@@ -364,14 +378,14 @@ inline constexpr const char* kSupplyChain = "supply_chain";
 } // namespace section
 
 /// Relative-value screen: the company's trailing P/E against the median of its
-/// peer set, nudged by revenue growth and margin. A heuristic, not a trade signal —
-/// the UI shows `status` + `pe_vs_peers`, never a BUY / SELL.
+/// peer set; revenue growth and margin make a verdict firmer or weaker, they never make one.
+/// A heuristic, not a trade signal — the UI shows `status` + `pe_vs_peers`, never a BUY / SELL.
 struct ValuationSignal {
     QString status;         // "UNDERVALUED", ..., "INSUFFICIENT DATA", "N/A — ..."
     QString action;         // legacy BUY / HOLD / SELL (kept for the hub payload)
     double score = 0;       // -3 to +3
     double pe_vs_peers = 0; // company P/E / peer-median P/E (0 = not computed)
-    int peer_count = 0;     // peers with a positive P/E behind the median
+    int peer_count = 0;     // peers with a positive P/E in the same currency
 };
 
 struct CorporateEvent {

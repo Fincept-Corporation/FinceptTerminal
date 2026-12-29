@@ -34,6 +34,9 @@ class DeploymentLogDialog : public QDialog {
                   const QVector<fincept::services::algo::AlgoEventRow>& events,
                   const QVector<fincept::services::algo::AlgoEquityPoint>& equity);
     QString money(double v, bool signed_value = false) const;
+    /// What the slippage / latency columns and tiles mean: measured live, assumed in paper.
+    QString slippage_note() const;
+    QString latency_note() const;
     /// The fills as machine-readable CSV: plain numbers, ISO 8601 UTC times and a
     /// currency column (never the on-screen text).
     void fills_export(QStringList* headers, QVector<QStringList>* rows) const;

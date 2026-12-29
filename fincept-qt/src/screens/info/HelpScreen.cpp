@@ -1,10 +1,12 @@
 #include "screens/info/HelpScreen.h"
 
+#include "core/config/Brand.h"
 #include "core/events/EventBus.h"
 #include "screens/info/ContactScreen.h"
 #include "screens/info/PrivacyScreen.h"
 #include "screens/launchpad/OnboardingTour.h"
 #include "ui/theme/Theme.h"
+#include "ui/widgets/EnterprisePromo.h"
 
 #include <QCoreApplication>
 #include <QDesktopServices>
@@ -32,7 +34,6 @@ using namespace fincept::ui;
 namespace {
 
 // Addresses are shown verbatim, never translated.
-constexpr QLatin1String kSupportEmail("support@fincept.in");
 constexpr QLatin1String kDiscordUrl("https://discord.gg/ae87a8ygbN");
 // The in-app Docs panel needs a signed-in terminal; before sign-in, the same guides online.
 constexpr QLatin1String kOnlineDocsUrl("https://github.com/Fincept-Corporation/FinceptTerminal/tree/main/docs");
@@ -199,14 +200,14 @@ QWidget* HelpScreen::build_page() {
             QString button;
             Action action;
         };
-        const QString email(kSupportEmail);
+        const QString email(brand::kSupportEmail);
         QList<Row> rows;
         if (before_sign_in) {
             rows = {
                 {tr("Documentation"), tr("Guides for every screen, in your browser."), tr("Open Docs"),
                  open_url(kOnlineDocsUrl)},
                 {tr("Report a problem"), tr("E-mail %1. Once signed in you can also open a support ticket.").arg(email),
-                 tr("Send E-mail"), open_url(QStringLiteral("mailto:") + email)},
+                 tr("Send E-mail"), open_url(brand::support_mailto())},
                 {tr("Can't sign in?"), tr("Reset your password with a code sent to your e-mail."), tr("Reset Password"),
                  [this]() { emit navigate_forgot_password(); }},
             };
@@ -227,6 +228,11 @@ QWidget* HelpScreen::build_page() {
         }
         rows.append({tr("Community"), tr("Questions and discussion with other users on Discord."), tr("Join Discord"),
                      open_url(kDiscordUrl)});
+        rows.append({tr("Fincept Terminal Enterprise"),
+                     tr("The private edition has its own account, manual and support. This terminal's login does not "
+                        "open it."),
+                     tr("See Enterprise ↗"),
+                     open_url(enterprise::url_with_ref(enterprise::site_url(), QStringLiteral("help")))});
 
         auto* card = make_card();
         auto* grid = new QGridLayout(card);
@@ -263,17 +269,18 @@ QWidget* HelpScreen::build_page() {
             {tr("How do I update the terminal?"),
              tr("The terminal checks for a new version each time it starts and every few hours while it is open, and "
                 "offers it in an update window. Update now downloads and verifies it, installs it over this "
-                "installation — your settings and data are kept — and restarts the terminal. To check yourself, use "
-                "Help ▸ Check for Updates; an installation that cannot update itself gets a link to the download "
-                "page instead.")},
+                "installation — your settings and data are kept — and restarts the terminal. With the Flatpak, your "
+                "system's software installer finishes the update; then close the terminal and open it again. To check "
+                "yourself, use Help ▸ Check for Updates; an installation that cannot update itself gets a link to the "
+                "download page instead.")},
             {tr("Change the theme or the text size"),
              tr("Settings ▸ Appearance: Colour Theme (Dark, Light or System), Font Size, Font Family and Content "
                 "Density. Changes apply at once; press Save Settings to keep them for the next start.")},
             {tr("Something crashed or misbehaves — what should I send?"),
-             tr("About ▸ Diagnostics: Copy System Info puts your version and operating system on the clipboard, and "
-                "Open Folder opens the crash dumps. Logs are in Settings ▸ Logging ▸ Open Log Folder. Paste the "
-                "system info and the steps that led to the problem into a support ticket, and e-mail the files if "
-                "support asks for them.")},
+             tr("Help ▸ Save Diagnostics collects the logs and your system information in one file. Open a support "
+                "ticket, describe the steps that led to the problem, and e-mail the file if support asks for it. "
+                "About ▸ Diagnostics: Copy System Info puts only your version and operating system on the "
+                "clipboard.")},
             {tr("Connect a broker or add an API key"),
              tr("For a broker, open Equity Trading, click ACCOUNTS, add the account, enter its API key and secret (or "
                 "follow the broker's sign-in) and press CONNECT. Keys for data providers and other services go in "
@@ -361,6 +368,8 @@ QWidget* HelpScreen::build_page() {
         const Action contact = before_sign_in ? open_info_sibling<ContactScreen>(this) : open_panel("contact");
         if (contact)
             foot->addWidget(make_button("helpLink", tr("Contact"), contact));
+        foot->addWidget(make_button("helpLink", brand::kWebsiteName,
+                                    open_url(enterprise::url_with_ref(brand::kWebsiteUrl, QStringLiteral("help")))));
         foot->addStretch();
         vl->addLayout(foot);
     }

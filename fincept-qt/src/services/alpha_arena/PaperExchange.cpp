@@ -33,34 +33,21 @@ void PaperExchange::load() {
         auto ps = store_.positions_for(competition_id_, a.id);
         positions_[a.id] = ps.is_ok() ? ps.value() : QVector<PositionRow>{};
     }
+    const auto mids = store_.last_round_mids(competition_id_);
+    last_known_ = mids.is_ok() ? mids.value() : QHash<QString, double>{};
 }
 
 void PaperExchange::set_marks(const QHash<QString, double>& mids) {
     for (auto it = mids.begin(); it != mids.end(); ++it)
-        marks_[it.key()] = it.value();
+        if (it.value() > 0) // a zero is a gap in the feed, not a price
+            marks_[it.key()] = it.value();
 }
 void PaperExchange::set_funding(const QHash<QString, double>& rates) {
     funding_rates_ = rates;
 }
 
-double PaperExchange::position_upnl(const PositionRow& p, double mk) const {
-    const double dir = p.side == QLatin1String("long") ? 1.0 : -1.0;
-    return (mk - p.entry_price) * p.qty * dir - p.funding_accrued;
-}
-
 AccountView PaperExchange::account(const QString& agent_id) const {
-    AccountView v;
-    v.balance = balances_.value(agent_id, 0.0);
-    v.equity = v.balance;
-    v.positions = positions_.value(agent_id);
-    for (const auto& p : v.positions) {
-        const double margin = p.qty * p.entry_price / p.leverage;
-        const double up = position_upnl(p, mark(p.coin));
-        v.margin_used += margin;
-        v.upnl[p.coin] = up;
-        v.equity += margin + up;
-    }
-    return v;
+    return arena_account_view(balances_.value(agent_id, 0.0), positions_.value(agent_id), marks_, last_known_);
 }
 
 Result<OrderRow> PaperExchange::execute(const QString& agent_id, const AgentAction& a, int round_seq) {
@@ -176,12 +163,11 @@ OrderRow PaperExchange::close_position(const QString& agent_id, PositionRow& p, 
     const double fill = mk * (p.side == QLatin1String("long") ? 1.0 - kSlippage : 1.0 + kSlippage);
     const double close_qty = p.qty * fraction;
     const double dir = p.side == QLatin1String("long") ? 1.0 : -1.0;
-    const double realized = (fill - p.entry_price) * close_qty * dir - p.funding_accrued * fraction;
+    const double result = (fill - p.entry_price) * close_qty * dir - p.funding_accrued * fraction;
     const double margin_back = close_qty * p.entry_price / p.leverage;
     const double fee = close_qty * fill * kTakerFee;
-    const double credit = status == QLatin1String("liquidated") ? std::max(0.0, margin_back + realized - fee)
-                                                                : margin_back + realized - fee;
-    balances_[agent_id] += credit;
+    const CloseSettlement settled = arena_settle_close(margin_back, result, fee, status == QLatin1String("liquidated"));
+    balances_[agent_id] += settled.credit;
     p.qty -= close_qty;
     p.funding_accrued *= (1.0 - fraction);
 
@@ -197,7 +183,7 @@ OrderRow PaperExchange::close_position(const QString& agent_id, PositionRow& p, 
     o.notional_usd = close_qty * fill;
     o.leverage = p.leverage;
     o.fee = fee;
-    o.realized_pnl = realized;
+    o.realized_pnl = settled.realized; // before fees: those are in o.fee
     o.status = status;
     o.reject_reason = reason;
     log_store_err(store_.insert_order(o), "insert_order(close)");
@@ -217,7 +203,7 @@ QVector<OrderRow> PaperExchange::mark_all(qint64 elapsed_ms, int round_seq) {
             const double dir = p.side == QLatin1String("long") ? 1.0 : -1.0;
             p.funding_accrued += funding_rates_.value(p.coin, 0.0) * p.qty * mk * window * dir;
             const double margin = p.qty * p.entry_price / p.leverage;
-            if (margin + position_upnl(p, mk) <= kMaintMarginRate * p.qty * mk) {
+            if (margin + arena_position_upnl(p, mk) <= kMaintMarginRate * p.qty * mk) {
                 liquidations.append(close_position(it.key(), p, 1.0, round_seq, QStringLiteral("liquidated"),
                                                    QStringLiteral("maintenance margin")));
                 book.removeAt(i);

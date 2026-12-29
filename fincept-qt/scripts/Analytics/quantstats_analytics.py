@@ -688,7 +688,8 @@ def compute_montecarlo(portfolio_returns: pd.Series, sims: int = 1000, seed=None
 
     # Max drawdown distribution (per path)
     wealth = 1 + cum_paths                          # absolute wealth index
-    running_max = np.maximum.accumulate(wealth, axis=0)
+    # The starting capital (1.0) is a peak too: a path that falls from its first day is under water.
+    running_max = np.maximum(np.maximum.accumulate(wealth, axis=0), 1.0)
     drawdowns = (wealth - running_max) / running_max
     max_dd_values = drawdowns.min(axis=0)
     result["max_drawdown_distribution"] = _full_distribution(max_dd_values)

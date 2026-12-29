@@ -2,15 +2,16 @@
 
 #include "app/DockScreenRouter.h"
 #include "app/TerminalShell.h"
-#include "ui/theme/Theme.h"
 #include "app/WindowFrame.h"
 #include "core/actions/ActionDef.h"
 #include "core/actions/ActionRegistry.h"
 #include "core/keys/WindowCycler.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "services/instruments/InstrumentResolver.h"
 #include "ui/command/CommandParser.h"
 #include "ui/notifications/NotificationService.h"
+#include "ui/theme/Theme.h"
 #include "ui/widgets/ThemeHelpers.h"
 
 #include <QHBoxLayout>
@@ -115,7 +116,9 @@ void QuickCommandBar::on_submit() {
         case ParsedCommand::Kind::Empty:
             return;
         case ParsedCommand::Kind::Help:
-            show_hint(tr("Help: type any verb (e.g. 'layout switch') or a ticker (AAPL)."), false);
+            show_hint(
+                core::market::with_home_symbols(tr("Help: type any verb (e.g. 'layout switch') or a ticker (AAPL).")),
+                false);
             return;
         case ParsedCommand::Kind::Symbol: {
             // A single word that names a screen ("portfolio", "settings", "help") opens it.

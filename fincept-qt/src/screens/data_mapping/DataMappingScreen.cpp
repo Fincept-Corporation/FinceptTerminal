@@ -1472,6 +1472,8 @@ void DataMappingScreen::apply_preview(const dmap::MappingOutput& out, bool full_
         parts << tr("%1 row(s) left out for failed cells").arg(out.rows_dropped_invalid);
     if (!full_run && out.rows_in >= kPreviewRows)
         parts << tr("preview of the first %1 rows — RUN maps all").arg(kPreviewRows);
+    if (full_run && out.rows_in >= kRunRows)
+        parts << tr("only the first %1 rows were mapped").arg(kRunRows);
     QString text = parts.join(QStringLiteral(" · "));
     if (!out.spec_problems.isEmpty())
         text += QStringLiteral("\n") + tr("Mapping problems: %1").arg(out.spec_problems.join(QStringLiteral("; ")));

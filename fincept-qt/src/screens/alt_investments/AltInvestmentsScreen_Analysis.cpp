@@ -258,7 +258,7 @@ fincept::ui::result::Options AltInvestmentsScreen::result_options(const QString&
     // Scenario tables are charted against the return that drives them.
     o.x_keys << QStringLiteral("stock_return") << QStringLiteral("index_return");
     if (command == QLatin1String("tips"))
-        o.bar_columns.insert(QStringLiteral("scenarios"), QStringLiteral("real_return"));
+        o.bar_columns.insert(QStringLiteral("scenarios"), QStringLiteral("nominal_return,real_return"));
     else if (command == QLatin1String("leveraged-funds"))
         o.bar_columns.insert(QStringLiteral("scenarios"), QStringLiteral("leveraged_final,unleveraged_final"));
     if (command == QLatin1String("private-capital"))

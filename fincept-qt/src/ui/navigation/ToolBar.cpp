@@ -2,16 +2,19 @@
 
 #include "auth/AuthManager.h"
 #include "services/agent_tasks/TaskRunService.h"
-#include "services/llm/LlmService.h"
 #include "services/billing/PlanAccess.h"
+#include "services/llm/LlmService.h"
+#include "ui/formatting/DateFormat.h"
+#include "ui/formatting/FormatWidgets.h"
 #include "ui/pushpins/PushpinBar.h"
 #include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
+#include "ui/widgets/DiagnosticsDialog.h"
 #include "ui/widgets/EnterprisePromo.h"
-#include "ui/widgets/ThemeHelpers.h"
-#include "ui/widgets/ThemeIcon.h"
 #include "ui/widgets/MnemonicText.h"
 #include "ui/widgets/PlanHint.h"
+#include "ui/widgets/ThemeHelpers.h"
+#include "ui/widgets/ThemeIcon.h"
 
 #include <QAction>
 #include <QDateTime>
@@ -264,6 +267,11 @@ ToolBar::ToolBar(QWidget* parent) : QWidget(parent) {
     connect(clock_timer_, &QTimer::timeout, this, &ToolBar::update_clock);
     // Started in showEvent() and stopped in hideEvent() (§P3).
     update_clock();
+    // The time zone and the 12- or 24-hour clock are settings, and change the clock's width.
+    formatting::on_format_changed(this, [this]() {
+        update_clock();
+        apply_responsive_layout(width());
+    });
 
     connect(&auth::AuthManager::instance(), &auth::AuthManager::auth_state_changed, this,
             &ToolBar::refresh_user_display);
@@ -671,8 +679,12 @@ void ToolBar::fill_overflow_menu(QMenu* menu) {
 }
 
 void ToolBar::update_clock() {
-    auto dt = QDateTime::currentDateTime();
-    clock_label_->setText(dt.toString("dd MMM yy").toUpper() + " " + dt.toString("HH:mm:ss"));
+    const QDateTime now = QDateTime::currentDateTime();
+    const QDateTime shown = formatting::to_display_zone(now);
+    QString text = shown.toString("dd MMM yy").toUpper() + " " + formatting::time(now, true);
+    if (shown.offsetFromUtc() != now.offsetFromUtc())
+        text += " " + formatting::zone_city(shown.timeZone()); // not the time on the user's wall
+    clock_label_->setText(text);
 }
 
 void ToolBar::refresh_user_display() {
@@ -794,6 +806,7 @@ QMenu* ToolBar::build_navigate_menu() {
 
     auto* trd = add_sub(tr("Trading & Portfolio"));
     nav(trd, tr("Equity Trading"), "equity_trading");
+    nav(trd, tr("Trade Journal"), "trade_journal");
     nav(trd, tr("Alpha Arena"), "alpha_arena");
     nav(trd, tr("Prediction Markets"), "polymarket");
     nav(trd, tr("Derivatives"), "derivatives");
@@ -852,24 +865,6 @@ QMenu* ToolBar::build_view_menu() {
     m->addAction(tr("Always on Top\tCtrl+Shift+T"), this, [this]() { emit action_triggered("always_on_top"); });
     m->addSeparator();
 
-    auto* panels = m->addMenu(tr("Float Panel"));
-    panels->setStyleSheet(popup_ss());
-    panels->addAction(tr("Dashboard"), this, [this]() { emit action_triggered("panel_dashboard"); });
-    panels->addAction(tr("Watchlist"), this, [this]() { emit action_triggered("panel_watchlist"); });
-    panels->addAction(tr("News Feed"), this, [this]() { emit action_triggered("panel_news"); });
-    panels->addAction(tr("Portfolio"), this, [this]() { emit action_triggered("panel_portfolio"); });
-    panels->addAction(tr("Markets"), this, [this]() { emit action_triggered("panel_markets"); });
-    panels->addSeparator();
-    panels->addAction(tr("Crypto Trading"), this, [this]() { emit action_triggered("panel_crypto"); });
-    panels->addAction(tr("Equity Trading"), this, [this]() { emit action_triggered("panel_equity"); });
-    panels->addAction(tr("Algo Trading"), this, [this]() { emit action_triggered("panel_algo"); });
-    panels->addSeparator();
-    panels->addAction(tr("Equity Research"), this, [this]() { emit action_triggered("panel_research"); });
-    panels->addAction(tr("Economics"), this, [this]() { emit action_triggered("panel_economics"); });
-    panels->addAction(tr("Geopolitics"), this, [this]() { emit action_triggered("panel_geopolitics"); });
-    panels->addAction(tr("AI Chat"), this, [this]() { emit action_triggered("panel_ai_chat"); });
-    m->addSeparator();
-
     auto* persp = m->addMenu(tr("Quick Switch"));
     persp->setStyleSheet(popup_ss());
     // Saved as a layout (File ▸ Open Layout lists it). The ADS "perspective" this used to
@@ -920,6 +915,7 @@ QMenu* ToolBar::build_help_menu() {
     m->addAction(tr("Help Center"), this, [this]() { emit navigate_to("help"); });
     m->addAction(tr("Documentation"), this, [this]() { emit navigate_to("docs"); });
     m->addAction(tr("Report a Problem"), this, [this]() { emit navigate_to("support"); });
+    m->addAction(tr("Save Diagnostics…"), this, [this]() { DiagnosticsDialog::show_now(this); });
     m->addAction(tr("Check for Updates"), this, [this]() { emit action_triggered("check_updates"); });
     m->addAction(tr("About Fincept"), this, [this]() { emit navigate_to("about"); });
     m->addSeparator();

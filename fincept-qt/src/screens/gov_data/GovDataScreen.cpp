@@ -2,6 +2,7 @@
 #include "screens/gov_data/GovDataScreen.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
 #include "core/session/ScreenStateManager.h"
 #include "screens/common/CommandRows.h"
 #include "screens/gov_data/GovDataAustraliaPanel.h"
@@ -96,6 +97,22 @@ GovDataScreen::GovDataScreen(QWidget* parent) : QWidget(parent) {
     refresh_theme();
 }
 
+/// The provider a first-ever open shows: the user's own government, else the portals of many
+/// countries (which say themselves whether the user's is among them).
+static int gov_home_provider() {
+    const QString home = core::market::data_country();
+    const QString code = home == QLatin1String("GB") ? QStringLiteral("UK") : home;
+    const auto& providers = services::GovDataService::providers();
+    int many = 0;
+    for (int i = 0; i < providers.size(); ++i) {
+        if (providers[i].flag == code)
+            return i;
+        if (providers[i].id == QLatin1String("universal-ckan"))
+            many = i;
+    }
+    return many;
+}
+
 // ── Show / Hide ──────────────────────────────────────────────────────────────
 
 void GovDataScreen::showEvent(QShowEvent* event) {
@@ -104,7 +121,8 @@ void GovDataScreen::showEvent(QShowEvent* event) {
         initial_load_done_ = true;
         // Honour a provider already chosen by restore_state(); the old code
         // unconditionally forced row 0 and discarded the restored selection.
-        const int row = (active_index_ >= 0 && active_index_ < provider_list_->count()) ? active_index_ : 0;
+        const int row =
+            (active_index_ >= 0 && active_index_ < provider_list_->count()) ? active_index_ : gov_home_provider();
         if (provider_list_->count() > 0) {
             provider_list_->setCurrentRow(row);
             activate_provider(row);

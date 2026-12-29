@@ -39,13 +39,19 @@ def _make_request(endpoint: str, params: Dict = None) -> Any:
         msg = (data[0].get("message") or [{}])[0]
         return {"error": f"World Bank API: {msg.get('value') or msg.get('key') or 'request rejected'}"}
     if isinstance(data, list) and len(data) == 2:
-        rows = data[1]
+        # Years without a value (not published yet, or never measured) are left out.
+        rows = [r for r in data[1] or [] if isinstance(r, dict) and r.get("value") is not None]
+        if not rows:
+            return {"error": "No World Bank data for this indicator / country / period", "code": "no_data"}
         # The API sends the year as text ("2023"): a number at the source ("2023Q1" stays text).
-        for r in rows if isinstance(rows, list) else []:
-            if isinstance(r, dict):
-                r["date"] = fc.number(r.get("date"))
+        for r in rows:
+            r["date"] = fc.number(r.get("date"))
         return {"metadata": data[0], "data": rows}
     return data
+
+
+def _this_year() -> str:
+    return fc.ago(fmt="%Y")
 
 
 def _indicator(country: str, code: str, date: str) -> Any:
@@ -105,35 +111,35 @@ HEALTH_INDICATORS = {
 }
 
 
-def get_climate_indicators(country: str = "US", indicator: str = "co2_emissions", start_year: str = "2000", end_year: str = "2023") -> Any:
+def get_climate_indicators(country: str = "US", indicator: str = "co2_emissions", start_year: str = "2000", end_year: str = None) -> Any:
     ind_code = CLIMATE_INDICATORS.get(indicator, indicator)
-    params = {"date": f"{start_year}:{end_year}"}
+    params = {"date": f"{start_year}:{end_year or _this_year()}"}
     return _make_request(f"country/{country.upper()}/indicator/{ind_code}", params)
 
 
-def get_poverty_data(country: str = "US", year: str = "2023") -> Any:
-    return fc.parallel_map(lambda code: _indicator(country, code, f"2000:{year}"), POVERTY_INDICATORS)
+def get_poverty_data(country: str = "US", year: str = None) -> Any:
+    return fc.parallel_map(lambda code: _indicator(country, code, f"2000:{year or _this_year()}"), POVERTY_INDICATORS)
 
 
-def get_gender_indicators(country: str = "US", indicator: str = "female_labor_force", year: str = "2023") -> Any:
+def get_gender_indicators(country: str = "US", indicator: str = "female_labor_force", year: str = None) -> Any:
     ind_code = GENDER_INDICATORS.get(indicator, indicator)
-    params = {"date": f"2000:{year}"}
+    params = {"date": f"2000:{year or _this_year()}"}
     return _make_request(f"country/{country.upper()}/indicator/{ind_code}", params)
 
 
-def get_education_data(country: str = "US", indicator: str = "primary_enrollment", year: str = "2023") -> Any:
+def get_education_data(country: str = "US", indicator: str = "primary_enrollment", year: str = None) -> Any:
     ind_code = EDUCATION_INDICATORS.get(indicator, indicator)
-    params = {"date": f"2000:{year}"}
+    params = {"date": f"2000:{year or _this_year()}"}
     return _make_request(f"country/{country.upper()}/indicator/{ind_code}", params)
 
 
-def get_governance_indicators(country: str = "US", year: str = "2023") -> Any:
-    return fc.parallel_map(lambda code: _indicator(country, code, f"2000:{year}"), GOVERNANCE_INDICATORS)
+def get_governance_indicators(country: str = "US", year: str = None) -> Any:
+    return fc.parallel_map(lambda code: _indicator(country, code, f"2000:{year or _this_year()}"), GOVERNANCE_INDICATORS)
 
 
-def get_health_indicators(country: str = "US", indicator: str = "life_expectancy", year: str = "2023") -> Any:
+def get_health_indicators(country: str = "US", indicator: str = "life_expectancy", year: str = None) -> Any:
     ind_code = HEALTH_INDICATORS.get(indicator, indicator)
-    params = {"date": f"2000:{year}"}
+    params = {"date": f"2000:{year or _this_year()}"}
     return _make_request(f"country/{country.upper()}/indicator/{ind_code}", params)
 
 
@@ -150,30 +156,30 @@ def main(args=None):
         country = args[1] if len(args) > 1 else "US"
         indicator = args[2] if len(args) > 2 else "co2_emissions"
         start_year = args[3] if len(args) > 3 else "2000"
-        end_year = args[4] if len(args) > 4 else "2023"
+        end_year = args[4] if len(args) > 4 and args[4] else None
         result = get_climate_indicators(country, indicator, start_year, end_year)
     elif command == "poverty":
         country = args[1] if len(args) > 1 else "US"
-        year = args[2] if len(args) > 2 else "2023"
+        year = args[2] if len(args) > 2 and args[2] else None
         result = get_poverty_data(country, year)
     elif command == "gender":
         country = args[1] if len(args) > 1 else "US"
         indicator = args[2] if len(args) > 2 else "female_labor_force"
-        year = args[3] if len(args) > 3 else "2023"
+        year = args[3] if len(args) > 3 and args[3] else None
         result = get_gender_indicators(country, indicator, year)
     elif command == "education":
         country = args[1] if len(args) > 1 else "US"
         indicator = args[2] if len(args) > 2 else "primary_enrollment"
-        year = args[3] if len(args) > 3 else "2023"
+        year = args[3] if len(args) > 3 and args[3] else None
         result = get_education_data(country, indicator, year)
     elif command == "governance":
         country = args[1] if len(args) > 1 else "US"
-        year = args[2] if len(args) > 2 else "2023"
+        year = args[2] if len(args) > 2 and args[2] else None
         result = get_governance_indicators(country, year)
     elif command == "health":
         country = args[1] if len(args) > 1 else "US"
         indicator = args[2] if len(args) > 2 else "life_expectancy"
-        year = args[3] if len(args) > 3 else "2023"
+        year = args[3] if len(args) > 3 and args[3] else None
         result = get_health_indicators(country, indicator, year)
 
     print(json.dumps(result))

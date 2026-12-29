@@ -3,10 +3,10 @@
 // One-shot, user-initiated EquityResearchService entry points (no caching, no
 // broadcast). Kept out of EquityResearchService.cpp so the streaming/cached loaders
 // there stay readable.
-#include "services/equity/EquityResearchService.h"
-
 #include "core/logging/Logger.h"
 #include "python/PythonRunner.h"
+#include "services/equity/AsTradedBars.h"
+#include "services/equity/EquityResearchService.h"
 #include "storage/cache/CacheManager.h"
 
 #include <QDate>
@@ -83,6 +83,8 @@ EquityEvents EquityResearchService::parse_events(const QJsonObject& o) const {
     e.symbol = o.value(QStringLiteral("symbol")).toString();
     e.currency = o.value(QStringLiteral("currency")).toString();
     e.financial_currency = o.value(QStringLiteral("financial_currency")).toString();
+    e.eps_currency = o.value(QStringLiteral("eps_currency")).toString();
+    e.statement_currency = o.value(QStringLiteral("statement_currency")).toString();
     e.quote_type = o.value(QStringLiteral("quote_type")).toString();
     e.exchange = o.value(QStringLiteral("exchange")).toString();
     e.full_exchange_name = o.value(QStringLiteral("full_exchange_name")).toString();
@@ -121,6 +123,8 @@ EquityEvents EquityResearchService::parse_events(const QJsonObject& o) const {
         if (ev.date.isValid() && std::isfinite(ev.ratio) && ev.ratio > 0.0)
             e.splits.append(ev);
     }
+    // An answer cached before the script said so: a list with anything in it was loaded.
+    e.actions_known = o.value(QStringLiteral("actions_ok")).toBool(!e.dividends.isEmpty() || !e.splits.isEmpty());
     for (const auto& v : o.value(QStringLiteral("earnings")).toArray()) {
         const QJsonObject d = v.toObject();
         EarningsEvent ev;
@@ -130,6 +134,7 @@ EquityEvents EquityResearchService::parse_events(const QJsonObject& o) const {
         ev.eps_estimate = eqrs_num(d.value(QStringLiteral("eps_estimate")));
         ev.eps_actual = eqrs_num(d.value(QStringLiteral("eps_actual")));
         ev.surprise_pct = eqrs_num(d.value(QStringLiteral("surprise_pct")));
+        ev.eps_reported = eqrs_num(d.value(QStringLiteral("eps_reported")));
         if (ev.quarter.isValid() || ev.report_date.isValid())
             e.earnings.append(ev);
     }
@@ -306,7 +311,7 @@ void EquityResearchService::fetch_price_history(const QString& symbol, const QSt
                        done(false, {}, doc.object().value(QStringLiteral("error")).toString());
                        return;
                    }
-                   QVector<Candle> candles = parse_candles(doc.array());
+                   QVector<Candle> candles = parse_candles(as_traded_bars(doc.array()));
                    std::sort(candles.begin(), candles.end(),
                              [](const Candle& a, const Candle& b) { return a.timestamp < b.timestamp; });
                    done(true, candles, {});

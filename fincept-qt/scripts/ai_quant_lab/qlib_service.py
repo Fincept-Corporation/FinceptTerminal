@@ -1551,11 +1551,11 @@ class QlibService:
             ann = 252.0
             vol = float(net.std() * np.sqrt(ann)) if n_days > 1 else 0.0
             equity = (1 + net).cumprod()
-            drawdown = equity / equity.cummax() - 1
+            drawdown = equity / equity.cummax().clip(lower=1.0) - 1  # the starting capital is a peak too
             max_dd = float(drawdown.min()) if n_days else 0.0
             ann_ret = float(equity.iloc[-1] ** (ann / n_days) - 1) if n_days else 0.0
-            downside = net[net < 0]
-            downside_vol = float(downside.std() * np.sqrt(ann)) if len(downside) > 1 else 0.0
+            from qlib_evaluation import downside_deviation  # here: scipy is slow to load
+            downside_vol = downside_deviation(net, periods=int(ann))
             ex_risk = risk_analysis(excess)["risk"] if n_days > 1 else None
             bench_var = float(bench.var())
             beta = float(net.cov(bench) / bench_var) if bench_var > 0 else None
@@ -2403,4 +2403,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[2:3] == ["--stdin"]:  # the terminal's way: a Windows command line ends at 32,767 characters
+        sys.argv[2] = sys.stdin.read()
     main()

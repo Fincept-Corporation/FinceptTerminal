@@ -49,10 +49,9 @@ inline QString format_strike(double strike) {
 
 // ── Greeks ────────────────────────────────────────────────────────────────
 //
-// Computed in-process from BSM by OptionChainService::enrich_with_greeks
-// (pricing::bsm_implied_vol + pricing::bsm_greeks), unless the broker quotes
-// them (Fyers). All values are per-share (not per-lot); the strategy analytics
-// layer multiplies by lot_size × lots when aggregating.
+// Computed in-process from the leg's own price (chain_math::price: implied volatility,
+// then BSM Greeks), for every source alike. All values are per-share (not per-lot); the
+// strategy analytics layer multiplies by lot_size × lots when aggregating.
 
 struct OptionGreeks {
     double delta = 0; // dV/dS                       — [-1, 1]
@@ -93,6 +92,7 @@ struct OptionChain {
     QString broker_id;
     QString underlying; // "NIFTY", "BANKNIFTY", "RELIANCE", …
     QString expiry;     // "DD-MMM-YY" matching Instrument.expiry
+    QString exchange;   // segment that lists the contracts: "NFO", "BFO"; empty for US listed options
     UnderlyingKind kind = UnderlyingKind::Unknown;
 
     double spot = 0;            // underlying LTP
@@ -105,7 +105,33 @@ struct OptionChain {
     double total_pe_oi = 0;
 
     QVector<OptionChainRow> rows; // sorted by strike asc
-    qint64 timestamp_ms = 0;      // when the snapshot was assembled
+    qint64 timestamp_ms = 0;      // when the quotes are from (not when they were published)
+
+    // What IV and Greeks were computed with (decimal, per year). Whoever values the contracts at these
+    // volatilities needs the same, or gets other prices. No rate: 0, not priced.
+    double rate = 0;
+    double carry = 0; // dividend yield
+
+    // Whether any leg's open-interest change is known: reported by the broker, or measured
+    // from the previous session's close stored in this terminal. False: 0 means "not known".
+    bool oi_change_known = false;
+    QString note;         // what is missing from this snapshot, for the user ("" = nothing)
+    QString source_label; // of a free delayed chain: whose quotes these are ("Yahoo Finance (delayed)")
+};
+
+// ── Volatility by expiry ───────────────────────────────────────────────────
+
+/// The at-the-money volatility of an underlying's expiries, nearest first (`option:term:*`).
+struct VolatilityTerm {
+    struct Point {
+        QDate expiry;
+        double days = 0;   // left until trading in it ends
+        double strike = 0; // the one nearest to the spot
+        double atm_iv = 0; // decimal: the mean of its call and its put
+    };
+    double spot = 0;
+    qint64 timestamp_ms = 0; // when the quotes are from
+    QVector<Point> points;
 };
 
 // ── Strategy builder data model ────────────────────────────────────────────
@@ -151,7 +177,7 @@ struct OISample {
     double iv = 0; // decimal (0.142 = 14.2%); 0 when not yet computed
 };
 
-// Aggregated analytics for a Strategy at the current market state.
+// Aggregated analytics for a Strategy at the current market state. NaN = cannot be computed.
 struct StrategyAnalytics {
     OptionGreeks combined;         // sum of leg greeks × signed lots × lot_size
     double max_profit = 0;         // bounded value (use std::numeric_limits<double>::infinity for unlimited)
@@ -169,6 +195,7 @@ struct StrategyAnalytics {
 Q_DECLARE_METATYPE(fincept::services::options::OptionGreeks)
 Q_DECLARE_METATYPE(fincept::services::options::OptionChainRow)
 Q_DECLARE_METATYPE(fincept::services::options::OptionChain)
+Q_DECLARE_METATYPE(fincept::services::options::VolatilityTerm)
 Q_DECLARE_METATYPE(fincept::services::options::StrategyLeg)
 Q_DECLARE_METATYPE(fincept::services::options::Strategy)
 Q_DECLARE_METATYPE(fincept::services::options::PayoffPoint)

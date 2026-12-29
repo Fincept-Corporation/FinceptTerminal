@@ -15,8 +15,11 @@ class Result {
     bool is_ok() const { return std::holds_alternative<T>(data_); }
     bool is_err() const { return !is_ok(); }
 
-    const T& value() const { return std::get<T>(data_); }
-    T& value() { return std::get<T>(data_); }
+    const T& value() const& { return std::get<T>(data_); }
+    T& value() & { return std::get<T>(data_); }
+    /// Of a result nobody keeps, the value itself: a reference would outlive it, as in
+    /// `for (const auto& row : repository.rows().value())`.
+    T value() && { return std::get<T>(std::move(data_)); }
     const std::string& error() const { return std::get<Error>(data_).message; }
 
     template <typename F>

@@ -10,7 +10,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-# Redistributed by Fincept Corporation in the Fincept Terminal with header/format changes only; the code is unchanged.
+# Redistributed by Fincept Corporation in the Fincept Terminal with header/format changes and one change of the code:
+# kendall_tau() below takes the place of the correlation of the same name in scipy, which is not always installed.
 
 '''
     Energy prices, especially Oil and Natural Gas, are in general fairly correlated,
@@ -65,6 +66,14 @@ class GasAndCrudeOilEnergyCorrelationAlpha(QCAlgorithm):
                 self.log(f'Invested in: {kvp.key}')
 
 
+def kendall_tau(a, b):
+    '''Kendall's tau-b of two series of equal length: agreeing minus disagreeing pairs, corrected for ties.'''
+    x = np.sign(a[:, None] - a[None, :])
+    y = np.sign(b[:, None] - b[None, :])
+    untied = np.sqrt(float((x != 0).sum()) * float((y != 0).sum()))
+    return (x * y).sum() / untied if untied > 0 else np.nan
+
+
 class PairsAlphaModel:
     '''This Alpha model assumes that the ETF for natural gas is a good leading-indicator
         of the price of the crude oil ETF. The model will take in arguments for a threshold
@@ -105,7 +114,7 @@ class PairsAlphaModel:
             daily_return[symbol] = symbol_data.daily_return_array
 
         ## Estimate coefficients of different correlation measures
-        tau = pd.DataFrame.from_dict(daily_return).corr(method='kendall')
+        tau = pd.DataFrame.from_dict(daily_return).corr(method=kendall_tau)
 
         ## Calculate the pair with highest historical correlation
         max_corr = -1

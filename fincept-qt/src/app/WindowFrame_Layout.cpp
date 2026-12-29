@@ -6,6 +6,7 @@
 //
 // Part of the partial-class split of WindowFrame.cpp.
 
+#include "app/DockInstanceGuard.h"
 #include "app/DockScreenRouter.h"
 #include "app/DockStateFilter.h"
 #include "app/ScreenAliases.h"
@@ -17,9 +18,9 @@
 #include "core/symbol/IGroupLinked.h"
 #include "screens/common/IStatefulScreen.h"
 
+#include <QDateTime>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QJsonValue>
 #include <QScreen>
 
 #include <DockAreaWidget.h>
@@ -47,13 +48,8 @@ layout::FrameLayout WindowFrame::capture_layout() const {
     // re-styles every closed screen).
     fl.dock_state = dock_router_->save_state_without_closed();
 
-    // Active panel — whichever dock widget currently has focus.
-    if (auto* focused = dock_manager_->focusedDockWidget()) {
-        const QString id = focused->objectName();
-        const auto uuid = dock_router_->panel_uuid_for(id);
-        if (!uuid.is_null())
-            fl.active_panel = uuid;
-    }
+    // Active panel — the one the user works in.
+    fl.active_panel = dock_router_->panel_uuid_for(dock_router_->panel_in_use());
 
     // Per-panel state. Walk every dock widget the manager knows about,
     // but skip the ones currently closed. The dock manager holds two
@@ -80,36 +76,36 @@ layout::FrameLayout WindowFrame::capture_layout() const {
         ps.instance_id = dock_router_->panel_uuid_for(id);
         ps.title = dw->windowTitle();
 
-        // Strip "#dupN" suffix from the type id so two watchlists share
+        // Without the "#dupN" suffix, so two watchlists share
         // type_id="watchlist" but have distinct instance_ids.
-        QString type_id = id;
-        const int dup_idx = type_id.indexOf("#dup");
-        if (dup_idx > 0)
-            type_id = type_id.left(dup_idx);
-        ps.type_id = type_id;
+        ps.type_id = dock_instance::base_type(id);
         // The real dock id ("watchlist#dup3") — apply_layout must register
         // exactly this name for restoreState to place the panel.
         ps.dock_id = id;
 
         // IGroupLinked screens carry a link group letter. SymbolGroup is
         // a single-char enum class; we serialise as the letter.
-        // The screen itself (the dock widget's content is the host around it).
-        if (auto* w = dock_router_->screen_widget(id) ? dock_router_->screen_widget(id) : dw->widget()) {
-            if (auto* linked = dynamic_cast<IGroupLinked*>(w)) {
-                const SymbolGroup g = linked->group();
-                if (g != SymbolGroup::None)
-                    ps.link_group = QString(QChar(symbol_group_letter(g)));
-            }
-            if (auto* stateful = dynamic_cast<screens::IStatefulScreen*>(w)) {
+        if (const SymbolGroup g = dock_router_->link_group(id); g != SymbolGroup::None)
+            ps.link_group = QString(QChar(symbol_group_letter(g)));
+
+        QJsonObject contents;
+        if (QWidget* screen = dock_router_->screen_widget(id)) {
+            if (auto* stateful = dynamic_cast<screens::IStatefulScreen*>(screen);
+                stateful && stateful->state_is_current()) {
                 stateful->flush_pending_state();
-                const QVariantMap state = stateful->save_state();
-                QJsonObject obj;
-                for (auto it = state.constBegin(); it != state.constEnd(); ++it)
-                    obj.insert(it.key(), QJsonValue::fromVariant(it.value()));
-                ps.state_blob = QJsonDocument(obj).toJson(QJsonDocument::Compact);
+                contents = QJsonObject::fromVariantMap(stateful->save_state());
                 ps.state_version = stateful->state_version();
             }
+        } else {
+            // A tab not opened yet since a layout was restored: what it is going to show.
+            const layout::PanelContents waiting = dock_router_->waiting_contents(id);
+            contents = waiting.state;
+            ps.state_version = waiting.version;
+            ps.contents_pending = waiting.from_layout;
         }
+        if (!contents.isEmpty())
+            ps.state_blob = QJsonDocument(layout::panel_contents::without_unfinished_work(ps.type_id, contents))
+                                .toJson(QJsonDocument::Compact);
         ps.schema_version = layout::kPanelStateVersion;
         fl.panels.append(ps);
     }
@@ -121,7 +117,7 @@ layout::FrameLayout WindowFrame::capture_layout() const {
     return fl;
 }
 
-bool WindowFrame::apply_layout(const layout::FrameLayout& fl_in) {
+bool WindowFrame::apply_layout(const layout::FrameLayout& fl_in, layout::Contents contents, qint64 saved_at_unix) {
     if (!dock_manager_ || !dock_router_) {
         LOG_WARN("WindowFrame", "Layout not applied, the dock manager is not ready");
         return false;
@@ -178,6 +174,8 @@ bool WindowFrame::apply_layout(const layout::FrameLayout& fl_in) {
                                 .arg(window_id_)
                                 .arg(fl.panels.size())
                                 .arg(fl.dock_state.size()));
+    if (fl.dock_state.isEmpty() && fl.panels.isEmpty())
+        return false; // holds nothing (an empty window has a dock state too)
 
     // Phase 8 staged materialisation (decision 9.3): split the per-panel
     // work into a cheap "shell-only" pass that runs synchronously before
@@ -206,7 +204,8 @@ bool WindowFrame::apply_layout(const layout::FrameLayout& fl_in) {
 
     // Only the panels the blob names (what restoreState looks up) — registering
     // every screen made each layout restore take seconds.
-    dock_router_->ensure_registered_for_state(fl.dock_state);
+    if (!fl.dock_state.isEmpty())
+        dock_router_->ensure_registered_for_state(fl.dock_state);
 
     // Track each panel's resolved string id alongside its FrameLayout
     // entry so the deferred pass doesn't have to recompute the
@@ -214,8 +213,8 @@ bool WindowFrame::apply_layout(const layout::FrameLayout& fl_in) {
     QList<QString> panel_ids;
     panel_ids.reserve(fl.panels.size());
 
-    // Phase 1: pre-create dock widget shells (no screen factory call yet)
-    // and adopt the saved instance UUIDs. The shells are what ADS's
+    // Phase 1: pre-create dock widget shells (no screen factory call yet).
+    // The shells are what ADS's
     // restoreState matches by objectName; the heavy widget construction
     // is deferred to Phase 5 below. Idempotent after Phase 0 for non-dup
     // ids; still needed for "<type>#dup<n>" panels not in factories_.
@@ -239,18 +238,23 @@ bool WindowFrame::apply_layout(const layout::FrameLayout& fl_in) {
         }
 
         panel_ids.append(id);
-
         dock_router_->prepare_dock_widget(id);
-        if (!ps.instance_id.is_null())
-            dock_router_->adopt_panel_instance(id, ps.instance_id);
-        // Re-apply the panel's saved colour link when its screen is built.
-        if (!ps.link_group.isEmpty())
-            dock_router_->set_pending_link_group(id, symbol_group_from_char(ps.link_group.at(0)));
     }
     // Any other "#dup<n>" widget the blob names (e.g. an older layout whose
     // order-based ids above don't match) still needs a shell, or restoreState
     // drops it together with its dock area.
     dock_router_->prepare_duplicate_panels(fl.dock_state);
+
+    // None of its screens exists in this version: it would leave an empty window.
+    if (!panel_ids.isEmpty() && std::none_of(panel_ids.cbegin(), panel_ids.cend(), [this](const QString& id) {
+            return dock_router_->find_dock_widget(id) != nullptr;
+        })) {
+        LOG_WARN("WindowFrame", QString("Layout not applied, it holds unknown screens only window=%1 panels=\"%2\"")
+                                    .arg(window_id_)
+                                    .arg(panel_ids.join(QLatin1Char(','))));
+        suppress_layout_save_ = false;
+        return false;
+    }
 
     // Phase 2: restore the ADS dock layout blob. CDockManager::restoreState
     // returns false if the blob is incompatible (version mismatch, missing
@@ -276,7 +280,19 @@ bool WindowFrame::apply_layout(const layout::FrameLayout& fl_in) {
             suppress_layout_save_ = false;
             return false;
         }
+    } else {
+        // A template names its panels and leaves placing them to the grid.
+        dock_router_->show_only(panel_ids);
     }
+
+    // The panels become the ones that were saved: instance id, contents, link group.
+    // Only now, with the arrangement in place: a layout that was rejected above has
+    // changed nothing, and a panel hidden by the restore has stored what it showed
+    // under the id it had before.
+    dock_router_->begin_layout();
+    const QDateTime saved_at = saved_at_unix > 0 ? QDateTime::fromSecsSinceEpoch(saved_at_unix) : QDateTime();
+    for (qsizetype i = 0; i < fl.panels.size(); ++i)
+        dock_router_->restore_panel(panel_ids.at(i), fl.panels.at(i), contents, saved_at);
 
     suppress_layout_save_ = false;
 
@@ -289,23 +305,24 @@ bool WindowFrame::apply_layout(const layout::FrameLayout& fl_in) {
     // Phase 4: materialise the active panel synchronously so the user sees
     // populated content the moment the layout returns. Deferring this would
     // briefly show an empty dock area while PanelMaterialiser drains.
+    // By the layout's own list: a panel may have kept another instance id than the
+    // one it was saved with (restore_panel).
     QString active_id;
-    if (!fl.active_panel.is_null()) {
-        const auto map = dock_manager_->dockWidgetsMap();
-        for (auto it = map.constBegin(); it != map.constEnd(); ++it) {
-            if (dock_router_->panel_uuid_for(it.key()) == fl.active_panel) {
-                active_id = it.key();
-                break;
-            }
-        }
+    for (qsizetype i = 0; i < fl.panels.size(); ++i) {
+        if (!fl.active_panel.is_null() && fl.panels.at(i).instance_id == fl.active_panel)
+            active_id = panel_ids.at(i);
     }
+    if (const auto* dw = dock_router_->find_dock_widget(active_id); !dw || dw->isClosed())
+        active_id = dock_router_->panel_in_use(); // written by a build that did not record it
     if (!active_id.isEmpty()) {
         dock_router_->materialize_now(active_id);
         if (auto* dw = dock_router_->find_dock_widget(active_id)) {
             dw->raise();
             dw->setAsCurrentTab();
         }
+        dock_router_->set_current_panel(active_id); // title, tab highlight, F5
     }
+    schedule_dock_layout_save(); // the window's own copy follows (held back above)
 
     // Phase 5: enqueue the remaining panels with PanelMaterialiser. Priority:
     //   1 — currently-visible panels on a frame the user is looking at

@@ -4,8 +4,10 @@
 #include "screens/equity_research/EquityResearchFormat.h"
 #include "screens/equity_research/EquityResearchUi.h"
 #include "screens/equity_research/EquityStatementModel.h"
+#include "screens/equity_research/EquitySurprisePanel.h"
 #include "services/equity/EquityResearchService.h"
 #include "services/equity/EquityTechnicalMath.h"
+#include "services/equity/ReportReactions.h"
 #include "ui/charts/BarChart.h"
 #include "ui/formatting/DateFormat.h"
 #include "ui/formatting/FormatWidgets.h"
@@ -33,6 +35,7 @@ namespace fincept::screens {
 namespace earnings_tab_detail {
 
 namespace en_uf = fincept::ui::formatting;
+namespace en_tm = fincept::services::equity::tmath;
 
 bool en_ok(double v) {
     return std::isfinite(v);
@@ -44,25 +47,14 @@ QTableWidgetItem* en_cell(const QString& t, Qt::Alignment a = Qt::AlignRight | Q
     return it;
 }
 
-/// Price move around a report day: from the close `before` trading days before it to the
-/// close `after` trading days after (the report day itself counts as day 0, so a release
-/// before the open or after the close are both inside the −1/+1 window).
-double en_reaction(const QVector<services::equity::Candle>& daily, const QDate& report, int before, int after) {
-    if (daily.isEmpty() || !report.isValid())
-        return std::nan("");
-    const qint64 t = QDateTime(report, QTime(0, 0), QTimeZone::UTC).toSecsSinceEpoch();
-    int i0 = -1; // first bar on or after the report day
-    for (int i = 0; i < daily.size(); ++i)
-        if (daily[i].timestamp >= t) {
-            i0 = i;
-            break;
-        }
-    if (i0 < 0)
-        return std::nan("");
-    const int a = i0 - before, b = i0 + after;
-    if (a < 0 || b >= daily.size() || !(daily[a].close > 0))
-        return std::nan("");
-    return daily[b].close / daily[a].close - 1.0;
+/// The move around a report day, and what is left of it without the index's own over the same days.
+struct EnReaction {
+    double move = std::nan("");
+    double beyond_index = std::nan("");
+};
+EnReaction en_reaction(const en_tm::Bars& daily, const en_tm::Bars& index, const QDate& report, int days) {
+    const auto w = en_tm::move_around(daily, report, days, days);
+    return {w.move, w.move - en_tm::return_between(index, w.from, w.to)};
 }
 
 } // namespace earnings_tab_detail
@@ -83,9 +75,11 @@ EquityEarningsTab::EquityEarningsTab(QWidget* parent) : QWidget(parent) {
             });
     connect(&svc, &services::equity::EquityResearchService::historical_loaded, this,
             [this](const QString& s, const QString& p, const QVector<services::equity::Candle>& c) {
-                if (s != current_symbol_ || p != QLatin1String("max") || c.isEmpty())
+                const bool share = s == current_symbol_;
+                if (p != QLatin1String("max") || c.isEmpty() ||
+                    (!share && s != er_ui::benchmark_for(current_symbol_).symbol))
                     return;
-                daily_ = services::equity::tmath::normalize_daily(c);
+                (share ? daily_ : index_) = en_tm::bars_from_candles(en_tm::normalize_daily(c));
                 if (events_loaded_)
                     render();
             });
@@ -111,7 +105,8 @@ void EquityEarningsTab::set_symbol(const QString& symbol) {
         return;
     current_symbol_ = symbol;
     events_ = {};
-    daily_.clear();
+    daily_ = {};
+    index_ = {};
     events_loaded_ = false;
     render();
     request(false);
@@ -124,6 +119,8 @@ void EquityEarningsTab::request(bool force) {
     auto& svc = services::equity::EquityResearchService::instance();
     svc.fetch_events(current_symbol_, force);
     svc.load_historical_only(current_symbol_, QStringLiteral("max"));
+    if (const auto index = er_ui::benchmark_for(current_symbol_); !index.symbol.isEmpty())
+        svc.load_historical_only(index.symbol, QStringLiteral("max"));
 }
 
 void EquityEarningsTab::build_ui() {
@@ -168,6 +165,8 @@ void EquityEarningsTab::build_ui() {
     b2->addWidget(surprise_chart_);
     charts->addWidget(p2, 2);
     vl->addLayout(charts);
+    reaction_map_ = new EquitySurprisePanel(content);
+    vl->addWidget(reaction_map_);
     QVBoxLayout* b3 = nullptr;
     auto* p3 = er_ui::panel(QString(), &b3, &table_title_, content);
     table_ = new QTableWidget(p3);
@@ -194,21 +193,29 @@ void EquityEarningsTab::render() {
     eps_chart_->clear();
     surprise_chart_->clear();
     table_->setRowCount(0);
+    reaction_map_->set_data(daily_, index_, er_ui::benchmark_for(current_symbol_).name, events_.earnings);
     if (!events_loaded_) {
         eps_chart_->set_state(ui::PaintedChart::Loading);
         surprise_chart_->set_state(ui::PaintedChart::Loading);
         note_->clear();
         return;
     }
-    const auto listing = equity_fmt::Listing{events_.currency, events_.financial_currency};
-    const QString eps_ccy = listing.reporting_major();
-    const int fy = events_.last_fiscal_year_end.isValid() ? events_.last_fiscal_year_end.addDays(-7 * (events_.last_fiscal_year_end.day() <= 7)).month() : 12;
+    // Two measures that never share a column, a bar or a surprise: the analysts' adjusted EPS
+    // per quoted share (estimate and actual), and the diluted EPS of the accounts, per ordinary
+    // share in the currency they are filed in — shown where the analysts' actual is missing.
+    const QString eps_ccy = equity_fmt::analyst_eps_currency(events_);
+    const QString filed_ccy =
+        events_.statement_currency.isEmpty() ? QString() : en_uf::major_currency(events_.statement_currency);
+    bool any_filed = false;
+    const int fy = events_.last_fiscal_year_end.isValid()
+                       ? events_.last_fiscal_year_end.addDays(-7LL * (events_.last_fiscal_year_end.day() <= 7)).month()
+                       : 12;
     auto fiscal = [fy](const services::equity::EarningsEvent& e) {
         if (e.quarter.isValid())
             return fin_model::fiscal_quarter_label(e.quarter, fy);
         return QStringLiteral("~%1").arg(en_uf::calendar_date(e.report_date, en_uf::DateStyle::Short));
     };
-    auto eps = [&eps_ccy](double v) { return en_ok(v) ? equity_fmt::price(v, eps_ccy, 2) : equity_fmt::dash(); };
+    auto eps = [&eps_ccy](double v) { return equity_fmt::eps(v, eps_ccy); };
 
     // KPIs.
     auto tile = [&](const QString& label, const QString& value, const QString& sub = {}, const QString& tip = {}) {
@@ -235,20 +242,32 @@ void EquityEarningsTab::render() {
              tr("%n day(s) away", "", static_cast<int>(QDate::currentDate().daysTo(events_.next_earnings))));
     }
     int beats = 0, scored = 0;
-    double sum1 = 0, sum5 = 0, abs1 = 0;
-    int n1 = 0, n5 = 0;
+    QVector<services::equity::ReportReaction> reactions;
     QStringList cats;
     ui::BarSeries est_s, act_s, sur_s;
     est_s.name = tr("Estimate");
     act_s.name = tr("Actual");
     sur_s.name = tr("Surprise");
-    table_->setColumnCount(7);
-    table_->setHorizontalHeaderLabels({tr("QUARTER"), tr("REPORTED"), tr("EPS ESTIMATE"), tr("EPS ACTUAL"), tr("SURPRISE"),
-                                       tr("−1/+1 DAY"), tr("−5/+5 DAYS")});
+    const QString index_name = er_ui::benchmark_for(current_symbol_).name;
+    QStringList heads{tr("QUARTER"),  tr("REPORTED"),  tr("EPS ESTIMATE"), tr("EPS ACTUAL"),
+                      tr("SURPRISE"), tr("−1/+1 DAY"), tr("−5/+5 DAYS")};
+    if (!index_name.isEmpty())
+        heads << tr("−1/+1 VS INDEX") << tr("−5/+5 VS INDEX");
+    table_->setColumnCount(static_cast<int>(heads.size()));
+    table_->setHorizontalHeaderLabels(heads);
+    for (int c = 7; c < heads.size(); ++c)
+        table_->horizontalHeaderItem(c)->setToolTip(
+            tr("The share's move less the %1's over the same days").arg(index_name));
     const auto& rows = events_.earnings;
     table_->setRowCount(rows.size());
     auto signed_item = [](double v) {
         auto* c = en_cell(en_ok(v) ? en_uf::fraction_pct(v, 1, true) : equity_fmt::dash());
+        if (en_ok(v) && v != 0.0)
+            c->setForeground(QColor(v > 0 ? ui::colors::POSITIVE() : ui::colors::NEGATIVE()));
+        return c;
+    };
+    auto points_item = [](double v) { // a difference of two percentages
+        auto* c = en_cell(en_ok(v) ? en_uf::pp(v * 100.0, 1) : equity_fmt::dash());
         if (en_ok(v) && v != 0.0)
             c->setForeground(QColor(v > 0 ? ui::colors::POSITIVE() : ui::colors::NEGATIVE()));
         return c;
@@ -258,8 +277,8 @@ void EquityEarningsTab::render() {
         double surprise = e.surprise_pct;
         if (!en_ok(surprise) && en_ok(e.eps_actual) && en_ok(e.eps_estimate) && e.eps_estimate != 0.0)
             surprise = (e.eps_actual - e.eps_estimate) / std::fabs(e.eps_estimate) * 100.0;
-        const double r1 = en_reaction(daily_, e.report_date, 1, 1);
-        const double r5 = en_reaction(daily_, e.report_date, 5, 5);
+        const auto [r1, r1x] = en_reaction(daily_, index_, e.report_date, 1);
+        const auto [r5, r5x] = en_reaction(daily_, index_, e.report_date, 5);
         table_->setItem(i, 0, en_cell(fiscal(e), Qt::AlignLeft | Qt::AlignVCenter));
         auto* rep = en_cell(e.report_date.isValid() ? en_uf::calendar_date(e.report_date) + (e.date_estimated ? QStringLiteral(" *") : QString())
                                                     : equity_fmt::dash(),
@@ -268,26 +287,30 @@ void EquityEarningsTab::render() {
             rep->setToolTip(tr("Estimated from the trading volume — Yahoo no longer serves this report date"));
         table_->setItem(i, 1, rep);
         table_->setItem(i, 2, en_cell(eps(e.eps_estimate)));
-        table_->setItem(i, 3, en_cell(eps(e.eps_actual)));
+        const bool filed = !en_ok(e.eps_actual) && en_ok(e.eps_reported);
+        auto* actual = en_cell(filed ? tr("%1 †").arg(equity_fmt::eps(e.eps_reported, filed_ccy)) : eps(e.eps_actual));
+        if (filed) {
+            any_filed = true;
+            actual->setToolTip(
+                tr("Diluted EPS from the company's accounts, per ordinary share. Analysts estimate adjusted "
+                   "EPS, so this is not compared with the estimate."));
+        }
+        table_->setItem(i, 3, actual);
         auto* s = en_cell(en_ok(surprise) ? en_uf::pct(surprise, 1, true) : equity_fmt::dash());
         if (en_ok(surprise))
             s->setForeground(QColor(surprise >= 0 ? ui::colors::SUCCESS() : ui::colors::DANGER()));
         table_->setItem(i, 4, s);
         table_->setItem(i, 5, signed_item(r1));
         table_->setItem(i, 6, signed_item(r5));
+        if (!index_name.isEmpty()) {
+            table_->setItem(i, 7, points_item(r1x));
+            table_->setItem(i, 8, points_item(r5x));
+        }
         if (en_ok(surprise)) {
             ++scored;
             beats += surprise > 0 ? 1 : 0;
         }
-        if (en_ok(r1)) {
-            sum1 += r1;
-            abs1 += std::fabs(r1);
-            ++n1;
-        }
-        if (en_ok(r5)) {
-            sum5 += r5;
-            ++n5;
-        }
+        reactions.append({r1, r1x, r5, e.date_estimated});
     }
     // Charts: oldest → newest, up to 12 quarters with an EPS figure.
     for (const auto& e : rows) {
@@ -320,29 +343,71 @@ void EquityEarningsTab::render() {
             tile(tr("LAST SURPRISE"), en_uf::pct(s, 1, true), fiscal(last))
                 ->set_tone(s >= 0 ? ui::StatTile::Tone::Positive : ui::StatTile::Tone::Negative);
     }
-    if (n1 > 0)
-        tile(tr("AVG MOVE −1/+1 DAY"), en_uf::fraction_pct(sum1 / n1, 1, true),
-             tr("avg absolute %1").arg(en_uf::fraction_pct(abs1 / n1, 1, false)),
-             tr("Close the day before the report to the close the day after, averaged over %n report(s)", "", n1));
-    if (n5 > 0)
-        tile(tr("AVG MOVE −5/+5 DAYS"), en_uf::fraction_pct(sum5 / n5, 1, true));
+    const services::equity::ReactionAverages avg = services::equity::average_reactions(reactions);
+    const QString left_out =
+        avg.left_out > 0
+            ? QLatin1Char('\n') + tr("%n report(s) with a day inferred from the volume (*) left out: such a "
+                                     "day is picked for its unusual trading.",
+                                     "", avg.left_out)
+            : QString();
+    if (avg.day.count > 0)
+        tile(tr("AVG MOVE −1/+1 DAY"), en_uf::fraction_pct(avg.day.mean, 1, true),
+             tr("avg absolute %1").arg(en_uf::fraction_pct(avg.day.mean_size, 1, false)),
+             tr("Close the day before the report to the close the day after, averaged over %n report(s)", "",
+                avg.day.count) +
+                 left_out);
+    else if (avg.left_out > 0)
+        tile(tr("AVG MOVE −1/+1 DAY"), equity_fmt::dash(), tr("no report day on file"), left_out.trimmed());
+    if (avg.week.count > 0)
+        tile(tr("AVG MOVE −5/+5 DAYS"), en_uf::fraction_pct(avg.week.mean, 1, true), QString(),
+             tr("Averaged over %n report(s)", "", avg.week.count) + left_out);
+    if (avg.day_less_index.count > 0)
+        tile(tr("AVG −1/+1 VS INDEX"), en_uf::pp(avg.day_less_index.mean * 100.0, 1), index_name,
+             tr("The share's move around a report less the %1's over the same days, averaged over %n report(s)", "",
+                avg.day_less_index.count)
+                     .arg(index_name) +
+                 left_out);
 
-    if (cats.isEmpty()) {
+    if (cats.isEmpty() && any_filed) {
+        // No analyst covers it: the accounts' own EPS, alone.
+        ui::BarSeries filed_s;
+        filed_s.name = tr("Diluted EPS in the accounts");
+        for (const auto& e : rows)
+            if (en_ok(e.eps_reported)) {
+                cats << fiscal(e);
+                filed_s.values << e.eps_reported;
+            }
+        const int drop = std::max(0, static_cast<int>(cats.size()) - 12);
+        cats = cats.mid(drop);
+        filed_s.values = filed_s.values.mid(drop);
+        eps_chart_->set_categories(cats);
+        eps_chart_->set_series({filed_s});
+        eps_chart_->set_state(ui::PaintedChart::Ready);
+        eps_chart_->set_value_formatter([filed_ccy](double v) { return equity_fmt::eps(v, filed_ccy); });
+        surprise_chart_->set_state(ui::PaintedChart::Empty, tr("No estimates on record"));
+    } else if (cats.isEmpty()) {
         eps_chart_->set_state(ui::PaintedChart::Empty, tr("No quarterly EPS history (half-yearly reporters have none)"));
         surprise_chart_->set_state(ui::PaintedChart::Empty, tr("No estimates on record"));
     } else {
         eps_chart_->set_categories(cats);
         eps_chart_->set_series({est_s, act_s});
         eps_chart_->set_state(ui::PaintedChart::Ready);
-        eps_chart_->set_value_formatter([eps_ccy](double v) { return equity_fmt::price(v, eps_ccy, 2); });
+        eps_chart_->set_value_formatter([eps_ccy](double v) { return equity_fmt::eps(v, eps_ccy); });
         surprise_chart_->set_categories(cats);
         surprise_chart_->set_series({sur_s});
         surprise_chart_->set_state(ui::PaintedChart::Ready);
         surprise_chart_->set_value_formatter([](double v) { return en_uf::pct(v, 1, true); });
     }
     QStringList note;
-    note << tr("EPS in %1 (the reporting currency)").arg(eps_ccy.isEmpty() ? tr("the reporting currency") : eps_ccy);
-    note << tr("* report date estimated from the trading volume after the quarter end");
+    note
+        << (eps_ccy.isEmpty()
+                ? tr("estimate and actual are adjusted EPS as analysts count it, per quoted share; the source does not "
+                     "name their currency")
+                : tr("estimate and actual are adjusted EPS as analysts count it, per quoted share in %1").arg(eps_ccy));
+    if (any_filed)
+        note << (filed_ccy.isEmpty() ? tr("† diluted EPS from the accounts, per ordinary share")
+                                     : tr("† diluted EPS from the accounts, per ordinary share in %1").arg(filed_ccy));
+    note << tr("* report date estimated from the trading volume after the quarter end; not in the averages");
     note << tr("reactions from daily closes; fiscal quarters follow the fiscal year ending in %1")
                 .arg(QLocale().monthName(fy));
     note_->setText(note.join(QStringLiteral(" · ")));

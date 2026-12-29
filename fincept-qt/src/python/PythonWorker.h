@@ -123,6 +123,11 @@ class PythonWorker : public QObject {
     /// No-op after stop(). Safe to call from any thread.
     void retry();
 
+    /// The environment of the programs we start has changed (another proxy): a new
+    /// daemon takes over as soon as the running one has answered what it was asked.
+    /// Requests that arrive meanwhile wait for the new one. Owner thread.
+    void renew(const QString& why);
+
     /// Graceful shutdown — idempotent. Called from aboutToQuit (and again by
     /// the destructor). Fails every outstanding request synchronously with
     /// "worker shutting down"; nothing is restarted afterwards.
@@ -195,6 +200,8 @@ class PythonWorker : public QObject {
     void ensure_started();
     /// Clear the restart budget and any backoff/cap, then ensure_started().
     void reset_restart_budget(const QString& why);
+    /// Carries out renew() when nothing is in flight.
+    void renew_when_idle();
     /// Empty `reason` and Blocker::None when the daemon may start; then
     /// `python_exe` / `script_path` are filled in.
     Blocker launch_blocker(QString* python_exe, QString* script_path, QString* reason);
@@ -202,7 +209,10 @@ class PythonWorker : public QObject {
     bool try_launch();
     void launch_process(const QString& python_exe, const QString& script_path);
     void enter_unavailable(Blocker blocker, const QString& reason);
-    void enter_capped(const QString& cause);
+    /// `never_came_up`: the last start failed too, as opposed to a daemon that served and died.
+    void enter_capped(const QString& cause, bool never_came_up);
+    /// The environment was checked because the daemon did not come up.
+    void on_health_changed();
     /// Disconnect and deleteLater the current QProcess (no signal from it can
     /// reach this object afterwards).
     void retire_process();
@@ -258,6 +268,7 @@ class PythonWorker : public QObject {
     // Restart budget. Counts consecutive daemon failures that happened while
     // Python setup was idle; a clean handshake (or a reset) zeroes it.
     int restart_count_ = 0;
+    QString renew_why_; ///< renew() is waiting for the daemon to finish its work
     // Consecutive failures of any kind — drives the backoff delay only.
     int backoff_step_ = 0;
     static constexpr int kMaxRestarts = 5;
@@ -319,6 +330,8 @@ class PythonWorker : public QObject {
     Blocker blocker_ = Blocker::None;
     QString unavailable_reason_;
     QString capped_reason_;
+    QString unexplained_;      ///< why the daemon did not come up when the environment was last checked for it
+    bool explain_cap_ = false; ///< the result of that check is still to come
     QElapsedTimer capped_since_;
     // Started at each launch — handshake / lifetime durations for the log.
     QElapsedTimer launch_clock_;

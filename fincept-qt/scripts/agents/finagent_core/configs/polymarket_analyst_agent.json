@@ -15,7 +15,7 @@
   "config": {
     "model": {
       "provider": "openai",
-      "model_id": "gpt-4o",
+      "model_id": "gpt-6.2-sol",
       "temperature": 0.2,
       "max_tokens": 4096
     },

@@ -15,7 +15,7 @@ namespace {
 // An empty value means "cannot be told from the symbol".
 const QHash<QString, QString>& ic_extra_suffix_currency() {
     static const QHash<QString, QString> k = {
-        {QStringLiteral("IL"), QString()}, // LSE International Order Book (mostly USD, not all)
+        {QStringLiteral("IL"), QString()},             // LSE International Order Book (mostly USD, not all)
         {QStringLiteral("AT"), QStringLiteral("EUR")}, // Athens
         {QStringLiteral("PR"), QStringLiteral("CZK")}, // Prague
         {QStringLiteral("BD"), QStringLiteral("HUF")}, // Budapest
@@ -27,6 +27,11 @@ const QHash<QString, QString>& ic_extra_suffix_currency() {
         {QStringLiteral("SN"), QStringLiteral("CLP")}, // Santiago
         {QStringLiteral("BA"), QStringLiteral("ARS")}, // Buenos Aires
         {QStringLiteral("PS"), QStringLiteral("PHP")}, // Philippines
+        {QStringLiteral("CL"), QStringLiteral("COP")}, // Bogota
+        {QStringLiteral("RO"), QStringLiteral("RON")}, // Bucharest
+        {QStringLiteral("KA"), QStringLiteral("PKR")}, // Karachi
+        {QStringLiteral("CM"), QStringLiteral("LKR")}, // Colombo
+        {QStringLiteral("KW"), QStringLiteral("KWF")}, // Kuwait, in fils
     };
     return k;
 }

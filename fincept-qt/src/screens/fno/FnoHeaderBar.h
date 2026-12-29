@@ -6,6 +6,7 @@
 // Total CE/PE OI. The ribbon is updated whenever a chain publish arrives
 // (parent calls update_from_chain).
 
+#include "services/options/IvPercentile.h"
 #include "services/options/OptionChainTypes.h"
 
 #include <QComboBox>
@@ -13,6 +14,7 @@
 #include <QLabel>
 #include <QPushButton>
 #include <QString>
+#include <QVector>
 #include <QWidget>
 
 class QTimer;
@@ -57,6 +59,8 @@ class FnoHeaderBar : public QWidget {
 
     /// Bulk update the ribbon labels from a chain snapshot.
     void update_from_chain(const fincept::services::options::OptionChain& chain);
+    /// Why the chain on screen could not be refreshed; gone with the next chain.
+    void set_refresh_error(const QString& error);
 
     /// Empty-state ribbon (no broker / no chain yet).
     void clear_ribbon();
@@ -78,6 +82,8 @@ class FnoHeaderBar : public QWidget {
     /// Fill the ribbon from last_chain_ (a new chain, or a currency / number-format
     /// change — nothing is fetched or queried again).
     void render_chain();
+    /// How the chain's ATM IV ranks among earlier days with an expiry about as far away.
+    void render_iv_percentile();
 
     /// Re-render the "Updated hh:mm:ss" status with an age-based freshness
     /// state (live / stale / no feed). Driven by `freshness_timer_`, which is a
@@ -124,20 +130,18 @@ class FnoHeaderBar : public QWidget {
     qint64 last_chain_ts_ms_ = 0;
     QTimer* freshness_timer_ = nullptr;
 
-    /// One-entry memo for the IV-percentile query. `update_from_chain` runs on
-    /// every publish and the percentile only moves once per trading day, so the
-    /// synchronous SQLite window read is done once per (underlying, day). The
-    /// figures are kept, not their text, so a format change re-renders them.
-    QString iv_pctile_cache_key_;
-    int iv_pctile_hist_days_ = -1; ///< days of history found; -1 = the query failed
-    double iv_pctile_value_ = 0.0;  ///< percentile (0..100) when hist_days >= 30
-    double iv_pctile_atm_iv_ = 0.0; ///< the ATM IV (decimal) that was ranked
+    /// The underlying's IV history, read once per underlying and trading day (a synchronous
+    /// SQLite read). The rank itself is computed with every chain.
+    QString iv_history_key_;
+    bool iv_history_read_ = false; ///< false: the read failed
+    QVector<fincept::services::options::IvDay> iv_history_;
 
     /// The last chain rendered (implicitly shared rows: a cheap copy).
     fincept::services::options::OptionChain last_chain_;
     bool has_chain_ = false;
     /// Source of a delayed chain (set_delayed_source); empty for live sources.
     QString delayed_source_;
+    QString refresh_error_;
 };
 
 } // namespace fincept::screens::fno

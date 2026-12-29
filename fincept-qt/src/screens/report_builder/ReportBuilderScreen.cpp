@@ -307,7 +307,9 @@ QWidget* ReportBuilderScreen::build_toolbar() {
     export_btn_->setProperty("rbRole", QStringLiteral("primary"));
     export_btn_->setCursor(Qt::PointingHandCursor);
     auto* export_menu = new QMenu(export_btn_);
-    QAction* odt = export_menu->addAction(tr("Export Word document (.odt — opens in Word and LibreOffice)…"));
+    QAction* docx = export_menu->addAction(tr("Export Word document (.docx)…"));
+    QAction* xlsx = export_menu->addAction(tr("Export Excel workbook (.xlsx — tables and chart numbers)…"));
+    QAction* odt = export_menu->addAction(tr("Export OpenDocument text (.odt — LibreOffice)…"));
     QAction* md = export_menu->addAction(tr("Export Markdown (.md + pictures folder)…"));
     QAction* html = export_menu->addAction(tr("Export HTML (self-contained web page)…"));
     export_menu->addSeparator();
@@ -315,6 +317,8 @@ QWidget* ReportBuilderScreen::build_toolbar() {
     export_btn_->setMenu(export_menu);
     hl->addWidget(export_btn_);
     connect(export_btn_, &QToolButton::clicked, this, &ReportBuilderScreen::on_export_pdf);
+    connect(docx, &QAction::triggered, this, [this]() { on_export(ReportExportJob::Format::Docx); });
+    connect(xlsx, &QAction::triggered, this, [this]() { on_export(ReportExportJob::Format::Xlsx); });
     connect(odt, &QAction::triggered, this, [this]() { on_export(ReportExportJob::Format::Odt); });
     connect(md, &QAction::triggered, this, [this]() { on_export(ReportExportJob::Format::Markdown); });
     connect(html, &QAction::triggered, this, &ReportBuilderScreen::on_export_html);
@@ -358,7 +362,7 @@ void ReportBuilderScreen::retranslateUi() {
     preview_btn_->setText(tr("Print view"));
     preview_btn_->setToolTip(tr("Show the pages exactly as they export: no hints, no selection  (Ctrl+P)"));
     export_btn_->setText(tr("Export PDF"));
-    export_btn_->setToolTip(tr("Export a PDF (arrow: Word .odt, Markdown, HTML, schedule)"));
+    export_btn_->setToolTip(tr("Export a PDF (arrow: Word, Excel, OpenDocument, Markdown, HTML, schedule)"));
     update_refresh_button();
     left_toggle_btn_->setToolTip(left_collapsed_ ? tr("Show the blocks panel  (Ctrl+B)") : tr("Hide the blocks panel  (Ctrl+B)"));
     right_toggle_btn_->setToolTip(right_collapsed_ ? tr("Show the properties panel  (Ctrl+Shift+B)")

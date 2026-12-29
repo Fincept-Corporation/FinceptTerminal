@@ -18,9 +18,9 @@ void TelegramProvider::save_fields(SettingsRepository& r, const QString& cat) {
     r.set(cat + ".chat_id", chat_id_, cat);
 }
 
-void TelegramProvider::send(const NotificationRequest& req, std::function<void(bool, QString)> cb) {
+void TelegramProvider::send(const NotificationRequest& req, DeliveryCallback cb) {
     if (!is_configured()) {
-        cb(false, "Not configured");
+        cb(not_configured());
         return;
     }
 

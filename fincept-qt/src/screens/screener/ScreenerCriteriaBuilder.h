@@ -64,7 +64,8 @@ class ScreenerCriteriaBuilder : public QWidget {
 
     void build_ui();
     void retranslate();
-    void populate_field_combo(QComboBox* combo) const;
+    /// `to_sort`: only the fields Yahoo can sort by.
+    void populate_field_combo(QComboBox* combo, bool to_sort = false) const;
     void populate_operator_combo(QComboBox* combo) const;
     void populate_exchanges();
     void populate_industries();
@@ -72,6 +73,8 @@ class ScreenerCriteriaBuilder : public QWidget {
     void remove_criterion(QWidget* box);
     void clear_criteria();
     void update_row(const CriterionRow& row);
+    /// How values are typed and, with a technical criterion, on how many matches it is checked.
+    void update_hint();
     static void set_invalid(QWidget* w, bool invalid);
     static bool parse_value(const QString& text, double* out);
     static QString format_value(double v);

@@ -3,7 +3,7 @@
 // exactly what the run can see and use.
 //
 //   ▌CONTEXT   3                         [+ SYMBOL] [+ FILE] [+ MORE]
-//     AAPL ×   Portfolio: Growth ×   Attached: notes.txt · 4,210 chars ×
+//     AAPL ×   Portfolio: Growth · 12 positions · as of 15:42 VIEW ×   Attached: notes.txt · 4,210 chars ×
 //     SENT WITH THIS RUN  Symbols: AAPL · Portfolio: Growth
 //   ▌TOOLS                                                   [REFRESH]
 //     Terminal tools  12 ready      MCP servers  2 of 3 connected · 14 tools

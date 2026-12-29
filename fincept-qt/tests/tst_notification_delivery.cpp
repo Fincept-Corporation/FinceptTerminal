@@ -15,8 +15,10 @@
 #include "services/notifications/providers/DeliveryOutcome.h"
 
 #include <QByteArray>
+#include <QDateTime>
 #include <QString>
 #include <QTest>
+#include <QTimeZone>
 
 using fincept::notifications::classify_delivery;
 using fincept::notifications::delivery_reads_success_body;
@@ -105,6 +107,12 @@ class TstNotificationDelivery : public QObject {
     void transport_failure_reads_plainly();
     void timeout_reads_as_timed_out();
     void refused_url_keeps_the_client_text();
+
+    // Is another attempt worth it, and when
+    void busy_and_unreachable_services_are_temporary();
+    void refusals_are_final();
+    void a_rate_limit_carries_its_wait();
+    void retry_after_header_forms();
 
     // Privacy / size
     void reasons_are_scrubbed();
@@ -335,6 +343,74 @@ void TstNotificationDelivery::refused_url_keeps_the_client_text() {
     const QString refused =
         QStringLiteral("Invalid URL: expected http:// or https:// (or an API path starting with a slash)");
     QCOMPARE(failure(DeliveryService::Generic, no_answer(refused)), refused);
+}
+
+// ── Is another attempt worth it, and when ──────────────────────────────────────
+
+void TstNotificationDelivery::busy_and_unreachable_services_are_temporary() {
+    for (int status : {408, 425, 429, 500, 502, 503, 504}) {
+        const DeliveryOutcome o = classify_delivery(DeliveryService::Generic, unseen(status));
+        QVERIFY2(!o.delivered && o.temporary, qPrintable(QString::number(status)));
+    }
+    QVERIFY(classify_delivery(DeliveryService::Slack, no_answer({})).temporary);
+    QVERIFY(classify_delivery(DeliveryService::Slack, no_answer(QStringLiteral("Network error: Operation canceled")))
+                .temporary);
+    QVERIFY(classify_delivery(DeliveryService::Slack, no_answer(QStringLiteral("Network error: Host not found")))
+                .temporary);
+    // Teams reports its own throttling and outages as text inside a 200.
+    const QByteArray busy = "Webhook message delivery failed with error: Microsoft Teams endpoint returned HTTP error "
+                            "503 with ContextId x.";
+    const QByteArray gone = "Webhook message delivery failed with error: Microsoft Teams endpoint returned HTTP error "
+                            "404 with ContextId x.";
+    QVERIFY(classify_delivery(DeliveryService::Teams, text(200, busy)).temporary);
+    QVERIFY(!classify_delivery(DeliveryService::Teams, text(200, gone)).temporary);
+}
+
+void TstNotificationDelivery::refusals_are_final() {
+    for (int status : {301, 400, 401, 403, 404, 405, 410, 413, 422}) {
+        const DeliveryOutcome o = classify_delivery(DeliveryService::Generic, unseen(status));
+        QVERIFY2(!o.delivered && !o.temporary && o.retry_after_s == 0, qPrintable(QString::number(status)));
+    }
+    // The address itself is wrong: it stays wrong.
+    QVERIFY(!classify_delivery(DeliveryService::Generic,
+                               no_answer(QStringLiteral("Invalid URL: expected http:// or https://")))
+                 .temporary);
+    const QByteArray ok_false = R"({"ok":false,"error":"channel_not_found"})";
+    QVERIFY(!classify_delivery(DeliveryService::Slack, json(200, ok_false)).temporary);
+    QVERIFY(!classify_delivery(DeliveryService::Slack, text(200, "ok")).temporary);
+}
+
+void TstNotificationDelivery::a_rate_limit_carries_its_wait() {
+    DeliveryReply r = unseen(429);
+    r.retry_after = "12";
+    QCOMPARE(classify_delivery(DeliveryService::Discord, r).retry_after_s, 12);
+    // Telegram says it in the sentence only.
+    r = unseen(429, QStringLiteral("Too Many Requests: retry after 35"));
+    QCOMPARE(classify_delivery(DeliveryService::Telegram, r).retry_after_s, 35);
+    // Not said at all: a wait of our own, so that the service is left alone for a while.
+    QCOMPARE(classify_delivery(DeliveryService::Slack, unseen(429)).retry_after_s,
+             fincept::notifications::kDefaultRateLimitWaitS);
+    const QByteArray teams = "Webhook message delivery failed with error: Microsoft Teams endpoint returned HTTP error "
+                             "429 with ContextId x.";
+    QCOMPARE(classify_delivery(DeliveryService::Teams, text(200, teams)).retry_after_s,
+             fincept::notifications::kDefaultRateLimitWaitS);
+    // A 503 may say when it is back; without that the caller's own schedule applies.
+    r = unseen(503);
+    QCOMPARE(classify_delivery(DeliveryService::Generic, r).retry_after_s, 0);
+    r.retry_after = "90";
+    QCOMPARE(classify_delivery(DeliveryService::Generic, r).retry_after_s, 90);
+}
+
+void TstNotificationDelivery::retry_after_header_forms() {
+    using fincept::notifications::delivery_retry_after_seconds;
+    const QDateTime now(QDate(2026, 10, 21), QTime(7, 27, 0), QTimeZone::UTC);
+    QCOMPARE(delivery_retry_after_seconds("", now), 0);
+    QCOMPARE(delivery_retry_after_seconds(" 120 ", now), 120);
+    QCOMPARE(delivery_retry_after_seconds("0.35", now), 1);
+    QCOMPARE(delivery_retry_after_seconds("-5", now), 0);
+    QCOMPARE(delivery_retry_after_seconds("Wed, 21 Oct 2026 07:28:00 GMT", now), 60);
+    QCOMPARE(delivery_retry_after_seconds("Wed, 21 Oct 2026 07:26:00 GMT", now), 0);
+    QCOMPARE(delivery_retry_after_seconds("soon", now), 0);
 }
 
 // ── Privacy / size ─────────────────────────────────────────────────────────────

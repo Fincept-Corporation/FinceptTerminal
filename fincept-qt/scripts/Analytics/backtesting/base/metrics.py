@@ -96,7 +96,7 @@ def to_datetime_index(dates):
         idx = pd.DatetimeIndex(pd.to_datetime(list(dates) if not isinstance(dates, np.ndarray) else dates))
     if idx.tz is not None:
         idx = idx.tz_localize(None)
-    return idx
+    return idx.as_unit('ns')  # the readers below count asi8 in nanoseconds
 
 
 def simple_returns(equity) -> np.ndarray:

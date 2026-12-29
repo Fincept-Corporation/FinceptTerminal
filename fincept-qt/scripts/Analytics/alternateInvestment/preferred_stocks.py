@@ -4,14 +4,16 @@ import numpy as np
 import pandas as pd
 from decimal import Decimal, getcontext
 from typing import List, Dict, Optional, Any, Tuple
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import logging
 
 from config import (
     MarketData, CashFlow, Performance, AssetParameters, AssetClass,
     Constants, Config
 )
-from base_analytics import AlternativeInvestmentBase, FinancialMath
+from base_analytics import (
+    AlternativeInvestmentBase, FinancialMath, CORPORATE_DEFAULT_5Y, CORPORATE_DEFAULT_SOURCE, YIELD_CONVENTION
+)
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +40,7 @@ class PreferredStockAnalyzer(AlternativeInvestmentBase):
         self.call_price = parameters.call_price if hasattr(parameters, 'call_price') else self.par_value
         self.call_date = parameters.call_date if hasattr(parameters, 'call_date') else None
         self.is_cumulative = parameters.is_cumulative if hasattr(parameters, 'is_cumulative') else True
-        self.credit_rating = parameters.credit_rating if hasattr(parameters, 'credit_rating') else 'BBB'
+        self.credit_rating = parameters.credit_rating if hasattr(parameters, 'credit_rating') else None
         self.perpetual = parameters.perpetual if hasattr(parameters, 'perpetual') else True
 
     def calculate_current_yield(self) -> Decimal:
@@ -61,38 +63,32 @@ class PreferredStockAnalyzer(AlternativeInvestmentBase):
         Issue: Call feature caps upside potential
 
         Returns:
-            Yield to call metrics or None if not callable
+            Yield to call metrics, only a 'status' once the first call date has passed (there is no
+            period left to measure a yield over), or None if not callable
         """
         if not self.call_date:
             return None
 
-        try:
-            call_date = datetime.strptime(self.call_date, '%Y-%m-%d')
-            years_to_call = (call_date - datetime.now()).days / 365.25
+        call_date = datetime.strptime(self.call_date, '%Y-%m-%d').date()
+        years_to_call = (call_date - date.today()).days / 365.25
 
-            if years_to_call <= 0:
-                return {'status': 'Already callable'}
+        if years_to_call <= 0:
+            return {'status': 'Already callable'}
 
-            annual_dividend = self.dividend_rate * self.par_value
+        annual_dividend = self.dividend_rate * self.par_value
+        # A preferred's price contains up to a quarter's accrued dividend. The payment dates are not known
+        # here, so the price is taken as it is.
+        ytc = FinancialMath.redemption_yield(self.current_price, annual_dividend, self.call_price, years_to_call)
 
-            # Approximate YTC
-            # YTC ≈ [Annual Dividend + (Call Price - Current Price) / Years] / [(Call Price + Current Price) / 2]
-            capital_gain = (self.call_price - self.current_price) / Decimal(str(years_to_call))
-            average_price = (self.call_price + self.current_price) / Decimal('2')
-
-            ytc = (annual_dividend + capital_gain) / average_price if average_price > 0 else Decimal('0')
-
-            return {
-                'yield_to_call': float(ytc),
-                'years_to_call': years_to_call,
-                'call_price': float(self.call_price),
-                'current_price': float(self.current_price),
-                'capital_gain_potential': float(self.call_price - self.current_price),
-                'analysis_warning': 'Call feature limits upside - issuer wins, you lose'
-            }
-        except Exception as e:
-            logger.error(f"Error calculating YTC: {e}")
-            return None
+        return {
+            'yield_to_call': float(ytc),
+            'yield_convention': YIELD_CONVENTION.replace('coupon', 'dividend payment'),
+            'years_to_call': years_to_call,
+            'call_price': float(self.call_price),
+            'current_price': float(self.current_price),
+            'capital_gain_potential': float(self.call_price - self.current_price),
+            'analysis_warning': 'Call feature limits upside - issuer wins, you lose'
+        }
 
     def analyze_call_risk(self) -> Dict[str, Any]:
         """
@@ -114,8 +110,18 @@ class PreferredStockAnalyzer(AlternativeInvestmentBase):
                 'analysis_note': 'Perpetual preferreds have duration risk instead'
             }
 
-        # If trading above par and callable soon, high call risk
-        premium = self.current_price - self.par_value
+        # Above the call price a call costs the holder the difference; the sooner it can come, the worse
+        premium = self.current_price - self.call_price
+        if 'yield_to_call' not in ytc_analysis:
+            return {
+                'callable': True,
+                'status': 'The first call date has passed: the issuer can call at any time',
+                'call_risk_level': 'High' if premium > 0 else 'Low',
+                'call_date': self.call_date,
+                'trading_premium': float(premium),
+                'current_yield': float(current_yield),
+                'investor_risk': 'Capital loss if called' if premium > 0 else 'Reinvestment risk'
+            }
         call_risk_score = 'High' if premium > 0 and ytc_analysis['years_to_call'] < 5 else \
                          'Moderate' if premium > 0 else 'Low'
 
@@ -150,28 +156,25 @@ class PreferredStockAnalyzer(AlternativeInvestmentBase):
         Returns:
             Credit risk analysis
         """
-        # Default probabilities by rating (simplified)
-        default_probs = {
-            'AAA': Decimal('0.0001'),
-            'AA': Decimal('0.0005'),
-            'A': Decimal('0.0015'),
-            'BBB': Decimal('0.0050'),
-            'BB': Decimal('0.0250'),
-            'B': Decimal('0.0800')
-        }
-
-        default_prob = default_probs.get(self.credit_rating, Decimal('0.02'))
-
         # Recovery rates (lower than bonds due to subordination)
         recovery_rate = Decimal('0.20')  # 20% typical for preferreds vs 50% for bonds
 
-        expected_loss = default_prob * (Decimal('1') - recovery_rate)
+        letter = str(self.credit_rating or '').strip().upper().rstrip('+-')
+        default_prob = CORPORATE_DEFAULT_5Y.get(letter)
+        if default_prob is None:
+            loss = {'note': 'No default probability: enter the issuer\'s credit rating (AAA to C)'}
+        else:
+            loss = {
+                'horizon_years': 5,
+                'default_probability': float(default_prob),
+                'default_rate_source': CORPORATE_DEFAULT_SOURCE,
+                'recovery_rate': float(recovery_rate),
+                'expected_loss': float(default_prob * (Decimal('1') - recovery_rate))
+            }
 
         return {
             'credit_rating': self.credit_rating,
-            'default_probability': float(default_prob),
-            'recovery_rate': float(recovery_rate),
-            'expected_loss': float(expected_loss),
+            **loss,
             'subordination': 'Below all debt holders',
             'creditor_priority': 'Above common stock only',
             'bond_comparison': {
@@ -230,14 +233,22 @@ class PreferredStockAnalyzer(AlternativeInvestmentBase):
         if self.perpetual:
             # Perpetual preferred duration = (1 + y) / y
             current_yield = self.calculate_current_yield()
-            duration = (Decimal('1') + current_yield) / current_yield if current_yield > 0 else Decimal('20')
+            if current_yield <= 0:
+                return {'maturity_type': 'Perpetual', 'note': 'No duration: it needs a dividend and a price above 0'}
+            duration = (Decimal('1') + current_yield) / current_yield
         else:
             # Approximate duration for fixed maturity
             duration = Decimal('0.75') * Decimal(str(self.maturity_years))
 
-        # Price change for 1% rate increase
-        rate_shock = Decimal('0.01')  # 1%
-        price_change = -duration * rate_shock * self.current_price
+        # Fall in price when the required yield rises: exact for a perpetual dividend, else by duration
+        def fall_pct(rate_shock: Decimal) -> Decimal:
+            if self.perpetual:
+                return rate_shock / (current_yield + rate_shock) * 100
+            return duration * rate_shock * 100
+
+        def fall_text(rate_shock: Decimal) -> str:
+            pct = fall_pct(rate_shock)
+            return f"Price falls {float(self.current_price * pct / 100):.2f} ({float(pct):.1f}%)"
 
         return {
             'maturity_type': 'Perpetual' if self.perpetual else f'{self.maturity_years} years',
@@ -245,8 +256,8 @@ class PreferredStockAnalyzer(AlternativeInvestmentBase):
             'interest_rate_sensitivity': 'Very High' if duration > 15 else
                                         'High' if duration > 10 else 'Moderate',
             'rate_shock_analysis': {
-                'if_rates_rise_1_percent': f"Price falls {float(abs(price_change)):.2f} ({float(abs(price_change/self.current_price)*100):.1f}%)",
-                'if_rates_rise_2_percent': f"Price falls {float(abs(price_change)*2):.2f} ({float(abs(price_change/self.current_price)*200):.1f}%)",
+                'if_rates_rise_1_percent': fall_text(Decimal('0.01')),
+                'if_rates_rise_2_percent': fall_text(Decimal('0.02')),
                 'current_price': float(self.current_price)
             },
             'vs_bonds': {

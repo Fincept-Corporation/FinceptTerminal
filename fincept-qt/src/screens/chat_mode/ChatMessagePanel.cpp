@@ -11,6 +11,7 @@
 
 #include "auth/AuthTypes.h"
 #include "core/logging/Logger.h"
+#include "screens/ai_chat/AttachmentPreview.h"
 #include "screens/chat_mode/ChatComposer.h"
 #include "screens/chat_mode/ChatModeService.h"
 #include "screens/chat_mode/ChatStartPage.h"
@@ -80,18 +81,6 @@ QDateTime cmp_parse_time(const QString& iso) {
 QString cmp_shorten(const QString& text, int max_chars) {
     const QString t = text.simplified();
     return t.size() > max_chars ? t.left(max_chars - 1) + QChar(0x2026) : t;
-}
-
-/// "Sent with: …" text from a composed prompt's context block (the attachment's name, not its text).
-QString cmp_context_line(const QString& context_block) {
-    QString context = context_block;
-    const int body = static_cast<int>(context.indexOf(QStringLiteral("\n<<<\n")));
-    if (body >= 0)
-        context = context.left(body);
-    context = context.simplified();
-    if (context.size() > 200)
-        context = context.left(199) + QChar(0x2026);
-    return context;
 }
 
 tr_::ItemPtr cmp_item(tr_::ItemKind kind, int turn) {
@@ -303,7 +292,8 @@ CmpHistory cmp_build_history(const QVector<ChatMessage>& messages, const md::Par
             const int t = new_turn(QStringLiteral("user"), split.text);
             auto it = cmp_item(tr_::ItemKind::UserText, t);
             it->text = split.text;
-            it->text2 = cmp_context_line(split.context);
+            it->text2 = run_view::sent_with_line(split.context);
+            it->sent = split.context;
             h.items.append(it);
             if (info.kind == rpp::RequestKind::Plan) {
                 auto note = cmp_item(tr_::ItemKind::Note, -1);
@@ -441,7 +431,10 @@ void ChatMessagePanel::wire() {
         if (!rv_.run_id.isEmpty())
             emit stop_requested(rv_.run_id);
     });
-    connect(composer_, &ChatComposer::draft_changed, this, &ChatMessagePanel::draft_changed);
+    connect(composer_, &ChatComposer::draft_changed, this, [this]() {
+        send_when_read_ = false; // the message is being changed: SEND has to be pressed again
+        emit draft_changed();
+    });
     connect(composer_, &ChatComposer::mode_toggled, this, &ChatMessagePanel::mode_toggled);
     connect(composer_, &ChatComposer::profile_changed, this, &ChatMessagePanel::profile_changed);
     connect(composer_, &ChatComposer::answer_cancelled, this, [this]() { set_awaiting_answer(false); });
@@ -453,6 +446,17 @@ void ChatMessagePanel::wire() {
         send_confirmed_ = true;
         on_submit(composer_->text().trimmed());
         send_confirmed_ = false;
+    });
+    connect(composer_->context_bar(), &ComposerContextBar::own_data_ready, this, [this]() {
+        if (!send_when_read_)
+            return;
+        send_when_read_ = false;
+        if (composer_->context_bar()->revision() != read_for_revision_)
+            return; // other chips now: SEND has to be pressed again
+        own_data_read_ = true;
+        send_confirmed_ = read_was_confirmed_;
+        on_submit(composer_->text().trimmed());
+        own_data_read_ = send_confirmed_ = false;
     });
 
     // Start page.
@@ -594,7 +598,8 @@ int ChatMessagePanel::add_user_turn(const QString& text, const QString& context_
     const int index = view_->add_turn(t);
     auto it = cmp_item(tr_::ItemKind::UserText, index);
     it->text = text;
-    it->text2 = cmp_context_line(context_block);
+    it->text2 = run_view::sent_with_line(context_block);
+    it->sent = context_block;
     view_->append(it);
     update_page();
     return index;
@@ -776,6 +781,7 @@ void ChatMessagePanel::clear_messages() {
     stream_flush_timer_->stop();
     rv_ = RunView{};
     pending_send_ = false;
+    send_when_read_ = false; // it was meant for the conversation that is being left
     last_item_is_credits_ = false;
     turn_answers_question_.clear();
     turn_answer_text_.clear();
@@ -1558,6 +1564,14 @@ void ChatMessagePanel::on_submit(const QString& text_in) {
         bar->ask_confirmation(last_credits_ > 0 ? last_credits_ : -1);
         return;
     }
+    // An answer to the agent's question goes without the context (send_text).
+    if (!composer_->is_awaiting_answer() && !own_data_read_ && bar->refresh_own_data()) {
+        send_when_read_ = true;
+        read_was_confirmed_ = send_confirmed_;
+        read_for_revision_ = bar->revision();
+        composer_->show_note(tr("Reading what you attached first. The message goes out by itself in a moment."));
+        return;
+    }
     composer_->clear_text();
     // While the agent's run is paused on a question, the composer answers it.
     send_text(text, composer_->is_awaiting_answer());
@@ -1602,6 +1616,11 @@ void ChatMessagePanel::on_transcript_action(const tr_::Action& a) {
         // Fills the composer: the user decides whether to send (one more agent turn).
         composer_->set_text(a.value);
         composer_->focus_input();
+    } else if (a.kind == QLatin1String("show_sent")) {
+        if (const tr_::Item* it = view_->item(a.item))
+            screens::aichat::show_attachment_text(window(), tr("Sent with your message"),
+                                                  tr("This is the text the agent was given."), it->sent,
+                                                  /*tables=*/false);
     } else if (a.kind == QLatin1String("notes")) {
         send_turn_to_notes(a.turn);
     } else if (a.kind == QLatin1String("retry_step")) {

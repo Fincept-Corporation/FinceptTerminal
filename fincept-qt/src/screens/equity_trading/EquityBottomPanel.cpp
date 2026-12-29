@@ -5,6 +5,8 @@
 #include "core/logging/Logger.h"
 #include "trading/AccountManager.h"
 #include "trading/BrokerRegistry.h"
+#include "trading/ExitPlans.h"
+#include "trading/instruments/InstrumentService.h"
 #include "ui/formatting/DateFormat.h"
 #include "ui/formatting/FormatWidgets.h"
 #include "ui/formatting/NumberFormat.h"
@@ -33,10 +35,10 @@
 #include <QScrollBar>
 #include <QSet>
 #include <QShowEvent>
-#include <QTimer>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QTimeZone>
+#include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <QtConcurrent>
@@ -140,25 +142,9 @@ QColor order_status_color(const QString& status) {
     return {fincept::ui::colors::AMBER()}; // pending / partial / open / accepted
 }
 
-// Terminal (dead) order statuses across the broker adapters. Everything else is
-// still working at the exchange and MUST expose EDIT + CANCEL.
-//
-// The previous check was an exact, case-sensitive whitelist of Alpaca's four
-// statuses ("new"/"accepted"/"partially_filled"/"pending_new"), so a live OPEN
-// order on Zerodha ("OPEN"/"TRIGGER PENDING"), Fyers ("open"/"transit"),
-// Dhan ("pending"/"transit") or Upstox ("open") showed NO cancel button at all —
-// the trader could not pull a resting order from the blotter. Blacklisting the
-// terminal states instead is correct for every broker, including future ones.
-bool order_is_terminal(const QString& status) {
-    static const QSet<QString> kTerminal = {
-        QStringLiteral("complete"),   QStringLiteral("completed"), QStringLiteral("filled"),
-        QStringLiteral("traded"),     QStringLiteral("executed"),  QStringLiteral("cancelled"),
-        QStringLiteral("canceled"),   QStringLiteral("rejected"),  QStringLiteral("expired"),
-        QStringLiteral("closed"),     QStringLiteral("replaced"),  QStringLiteral("done_for_day"),
-        QStringLiteral("stopped"),    QStringLiteral("suspended"),
-    };
-    return kTerminal.contains(status.trimmed().toLower());
-}
+// Positions and holdings: the two columns after the figures.
+constexpr int kProtectionCol = 9;
+constexpr int kRowActionCol = 10;
 
 // ── Orders blotter ──────────────────────────────────────────────────────────
 
@@ -459,7 +445,7 @@ EquityBottomPanel::EquityBottomPanel(QWidget* parent) : QWidget(parent) {
                 }
                 if (holdings_table_) {
                     for (int r = 0; r < holdings_table_->rowCount(); ++r) {
-                        if (QWidget* sell_btn = holdings_table_->cellWidget(r, 9))
+                        if (QWidget* sell_btn = holdings_table_->cellWidget(r, kRowActionCol))
                             sell_btn->setFixedHeight(cell_button_height());
                     }
                 }
@@ -529,6 +515,8 @@ EquityBottomPanel::EquityBottomPanel(QWidget* parent) : QWidget(parent) {
     // Settings > Currency & Number Format changed: re-format what is on screen from
     // the data already held (deferred, coalesced; once on the next show if hidden).
     fincept::ui::formatting::on_format_changed(this, [this]() { rerender_from_cache(); });
+    connect(&trading::ExitPlans::instance(), &trading::ExitPlans::changed, this,
+            &EquityBottomPanel::refresh_protection);
 }
 
 void EquityBottomPanel::rerender_from_cache() {
@@ -551,6 +539,10 @@ void EquityBottomPanel::rerender_from_cache() {
     if (have_paper_trades_) {
         const QVector<trading::PtTrade> trades = last_paper_trades_;
         set_paper_trades(trades, last_trades_note_);
+    } else if (!is_paper_) {
+        const auto fills = last_fills_;
+        const auto costs = last_fill_costs_;
+        set_live_fills(fills, costs);
     }
     if (have_funds_view_)
         set_funds_view(last_funds_view_);
@@ -754,13 +746,13 @@ void EquityBottomPanel::retranslateUi() {
     // Table headers. Column 2 shows the open time in paper mode and the exchange
     // in live mode — the data setters own it, so mirror the current mode here.
     if (positions_table_)
-        positions_table_->setHorizontalHeaderLabels({tr("Symbol"), tr("Product"),
-                                                     is_paper_ ? tr("Opened") : tr("Exchange"), tr("Side"), tr("Qty"),
-                                                     tr("Avg Price"), tr("LTP"), tr("P&L"), tr("P&L %"), tr("Action")});
+        positions_table_->setHorizontalHeaderLabels(
+            {tr("Symbol"), tr("Product"), is_paper_ ? tr("Opened") : tr("Exchange"), tr("Side"), tr("Qty"),
+             tr("Avg Price"), tr("LTP"), tr("P&L"), tr("P&L %"), tr("Stop · Target"), tr("Action")});
     if (holdings_table_) {
         holdings_table_->setHorizontalHeaderLabels({tr("Symbol"), tr("Qty"), tr("Avg Price"), tr("LTP"), tr("Invested"),
                                                     tr("Current"), tr("P&L"), tr("P&L %"), tr("Day P&L"),
-                                                    tr("Action")});
+                                                    tr("Stop · Target"), tr("Action")});
         apply_money_headers(); // + the account currency on the money columns
     }
     if (orders_table_)
@@ -905,8 +897,14 @@ void EquityBottomPanel::setup_positions_tab() {
     connect(close_all_btn_, &QPushButton::clicked, this, [this]() {
         if (account_id_.isEmpty())
             return;
+        const QString broker_id = trading::AccountManager::instance().get_account(account_id_).broker_id;
+        const bool shares_too =
+            !is_paper_ && !broker_id.isEmpty() && !trading::InstrumentService::instance().has_list(broker_id);
         auto answer = QMessageBox::warning(this, tr("Square Off All Positions"),
-                                           tr("This will close ALL open positions.\n\nAre you sure?"),
+                                           (shares_too ? tr("This will close ALL open positions, the shares you hold "
+                                                            "in this account included.")
+                                                       : tr("This will close ALL open positions.")) +
+                                               QStringLiteral("\n\n") + tr("Are you sure?"),
                                            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
         if (answer != QMessageBox::Yes)
             return;
@@ -917,9 +915,10 @@ void EquityBottomPanel::setup_positions_tab() {
 
     positions_table_ = new QTableWidget;
     positions_table_->setObjectName("eqTable");
-    positions_table_->setColumnCount(10);
+    positions_table_->setColumnCount(kRowActionCol + 1);
     positions_table_->setHorizontalHeaderLabels({tr("Symbol"), tr("Product"), tr("Opened"), tr("Side"), tr("Qty"),
-                                                 tr("Avg Price"), tr("LTP"), tr("P&L"), tr("P&L %"), tr("Action")});
+                                                 tr("Avg Price"), tr("LTP"), tr("P&L"), tr("P&L %"),
+                                                 tr("Stop · Target"), tr("Action")});
     positions_table_->verticalHeader()->setVisible(false);
     positions_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
     positions_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -966,6 +965,10 @@ void EquityBottomPanel::setup_positions_tab() {
         QAction* buy = menu.addAction(tr("Buy / Add  %1").arg(symbol));
         QAction* sell =
             menu.addAction(is_short ? tr("Buy / Cover  %1").arg(symbol) : tr("Sell / Reduce  %1").arg(symbol));
+        QAction* half = held > 0 ? menu.addAction(tr("Close half of it")) : nullptr;
+        QAction* reverse =
+            held > 0 ? menu.addAction(is_short ? tr("Reverse to long") : tr("Reverse to short")) : nullptr;
+        QAction* guard = held > 0 ? menu.addAction(tr("Stop and target…")) : nullptr;
         // Hand the ticker to Equity Research / News (derivative contracts have neither → no entry).
         const QString exchange = eqbp_row_exchange(last_positions_, last_holdings_, symbol, account_id_);
         const QString ticker = research_ticker_for(symbol, exchange);
@@ -984,6 +987,11 @@ void EquityBottomPanel::setup_positions_tab() {
             emit trade_symbol_requested(symbol, trade_exchange, product, true, 0.0); // add → ticket defaults to 1
         else if (chosen == sell)
             emit trade_symbol_requested(symbol, trade_exchange, product, is_short, held); // exit → held qty
+        else if (chosen == half || chosen == reverse)
+            emit trade_symbol_requested(symbol, trade_exchange, product, is_short,
+                                        chosen == half ? held / 2 : held * 2);
+        else if (chosen == guard)
+            emit positions_table_->cellClicked(row, kProtectionCol);
         else if (chosen == research)
             eqbp_open_symbol(QStringLiteral("equity_research"), ticker, exchange);
         else if (chosen == news)
@@ -999,6 +1007,14 @@ void EquityBottomPanel::setup_positions_tab() {
                                .arg(row)
                                .arg(col)
                                .arg(sym_item ? sym_item->text() : QStringLiteral("<null>")));
+        if (col == kProtectionCol) {
+            const auto account = trading::AccountManager::instance().get_account(account_id_);
+            if (is_paper_ && row < last_paper_positions_.size())
+                protect(held_of(last_paper_positions_[row], account));
+            else if (!is_paper_ && row < last_positions_.size())
+                protect(held_of(last_positions_[row], account));
+            return;
+        }
         if (sym_item && !sym_item->text().isEmpty())
             emit chart_symbol_requested(sym_item->text());
     });
@@ -1121,7 +1137,11 @@ void EquityBottomPanel::build_holdings_tab() {
             return;
         // Snapshot what the confirmation lists: the modal loop keeps delivering holdings
         // pushes, and the orders must be exactly the ones the user agreed to.
-        const QVector<trading::BrokerHolding> snapshot = last_holdings_;
+        QVector<trading::BrokerHolding> snapshot = last_holdings_;
+        if (!is_paper_) {
+            for (auto& h : snapshot)
+                h.quantity = trading::holding_left(h, last_positions_); // the rest was sold today
+        }
         constexpr int kMaxListed = 20;
         QStringList lines;
         int sellable = 0;
@@ -1152,9 +1172,10 @@ void EquityBottomPanel::build_holdings_tab() {
 
     holdings_table_ = new QTableWidget;
     holdings_table_->setObjectName("eqTable");
-    holdings_table_->setColumnCount(10);
+    holdings_table_->setColumnCount(kRowActionCol + 1);
     holdings_table_->setHorizontalHeaderLabels({tr("Symbol"), tr("Qty"), tr("Avg Price"), tr("LTP"), tr("Invested"),
-                                                tr("Current"), tr("P&L"), tr("P&L %"), tr("Day P&L"), tr("Action")});
+                                                tr("Current"), tr("P&L"), tr("P&L %"), tr("Day P&L"),
+                                                tr("Stop · Target"), tr("Action")});
     apply_money_headers();
     holdings_table_->verticalHeader()->setVisible(false);
     holdings_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -1184,10 +1205,15 @@ void EquityBottomPanel::build_holdings_tab() {
         QMenu menu(this);
         QAction* buy = menu.addAction(tr("Buy / Add  %1").arg(symbol));
         QAction* sell = menu.addAction(tr("Sell / Reduce  %1").arg(symbol));
+        QAction* guard = menu.addAction(tr("Stop and target…"));
         auto* qty_item = holdings_table_->item(row, 1); // Qty column
         // Raw quantity (UserRole) — the text is a display form; a fractional holding
         // must pre-fill the ticket unrounded.
-        const double held = qty_item ? qAbs(qty_item->data(Qt::UserRole).toDouble()) : 0.0;
+        double held = qty_item ? qAbs(qty_item->data(Qt::UserRole).toDouble()) : 0.0;
+        for (const auto& h : std::as_const(last_holdings_)) {
+            if (!is_paper_ && h.symbol == symbol)
+                held = trading::holding_left(h, last_positions_); // the rest was sold today
+        }
         const QString exchange = eqbp_row_exchange(last_positions_, last_holdings_, symbol, account_id_);
         // Delivery sell goes to the HOLDING's exchange (a same-symbol position on another
         // exchange must not redirect it); the broker default when the adapter reports none.
@@ -1207,10 +1233,24 @@ void EquityBottomPanel::build_holdings_tab() {
             emit trade_symbol_requested(symbol, hold_exchange, QStringLiteral("CNC"), true, 0.0);
         else if (chosen == sell)
             emit trade_symbol_requested(symbol, hold_exchange, QStringLiteral("CNC"), false, held);
+        else if (chosen == guard)
+            emit holdings_table_->cellClicked(row, kProtectionCol);
         else if (chosen == research)
             eqbp_open_symbol(QStringLiteral("equity_research"), ticker, exchange);
         else if (chosen == news)
             eqbp_open_symbol(QStringLiteral("news"), symbol, exchange);
+    });
+
+    connect(holdings_table_, &QTableWidget::cellClicked, this, [this](int row, int col) {
+        const auto* name = holdings_table_->item(row, 0);
+        if (col != kProtectionCol || !name)
+            return;
+        for (const auto& h : std::as_const(last_holdings_)) {
+            if (h.symbol == name->text()) {
+                protect(held_of(h, trading::AccountManager::instance().get_account(account_id_)));
+                return;
+            }
+        }
     });
 
     v->addWidget(holdings_table_, 1);
@@ -1282,7 +1322,8 @@ void EquityBottomPanel::setup_orders_tab() {
         if (account_id_.isEmpty())
             return;
         auto answer = QMessageBox::warning(this, tr("Cancel All Orders"),
-                                           tr("This will cancel ALL pending orders.\n\nAre you sure?"),
+                                           tr("This will cancel ALL pending orders. The stops and targets that protect "
+                                              "your positions stay.\n\nAre you sure?"),
                                            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
         if (answer != QMessageBox::Yes)
             return;
@@ -1308,9 +1349,50 @@ void EquityBottomPanel::setup_orders_tab() {
     // (the Action column holds per-row cell widgets, which move with their row).
     orders_table_->horizontalHeader()->setSortIndicator(OC_Time, Qt::DescendingOrder);
     orders_table_->setSortingEnabled(true);
+    // Right-click: the same order again, in the ticket.
+    orders_table_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(orders_table_, &QTableWidget::customContextMenuRequested, this, [this](const QPoint& p) {
+        const auto* id = orders_table_->item(orders_table_->rowAt(p.y()), OC_OrderId);
+        const auto order = id ? order_shown(id->toolTip()) : std::nullopt;
+        if (!order)
+            return;
+        QMenu menu(this);
+        const QAction* repeat = menu.addAction(tr("Repeat this order"));
+        const QAction* opposite = menu.addAction(tr("The same the other way round"));
+        const QAction* chosen = menu.exec(orders_table_->viewport()->mapToGlobal(p));
+        if (chosen == repeat || chosen == opposite)
+            emit repeat_order_requested(*order, chosen == opposite);
+    });
     vlay->addWidget(orders_table_, 1);
 
     orders_tab_idx_ = tabs_->addTab(container, tr("ORDERS"));
+}
+
+std::optional<trading::BrokerOrderInfo> EquityBottomPanel::order_shown(const QString& order_id) const {
+    if (!orders_are_paper_) {
+        for (const auto& o : last_orders_)
+            if (o.order_id == order_id)
+                return o;
+        return std::nullopt;
+    }
+    for (const auto& o : last_paper_orders_) {
+        if (o.id != order_id)
+            continue;
+        trading::BrokerOrderInfo shown;
+        shown.order_id = o.id;
+        shown.symbol = o.symbol;
+        shown.exchange = o.exchange;
+        shown.side = o.side;
+        shown.product_type = o.product;
+        shown.order_type = o.order_type;
+        shown.status = o.status;
+        shown.quantity = o.quantity;
+        shown.filled_qty = o.filled_qty;
+        shown.price = o.price.value_or(0.0);
+        shown.trigger_price = o.stop_price.value_or(0.0);
+        return shown;
+    }
+    return std::nullopt;
 }
 
 // ── Funds Tab ──────────────────────────────────────────────────────────────
@@ -1415,12 +1497,14 @@ void EquityBottomPanel::clear_blotter_tables() {
     last_paper_orders_.clear();
     last_paper_trades_.clear();
     have_paper_trades_ = false;
+    last_fills_.clear();
+    last_fill_costs_.clear();
     update_positions_summary(); // zero the net-P&L / winners-losers strip
 }
 
 void EquityBottomPanel::set_mode(bool is_paper) {
     if (fills_tab_idx_ >= 0)
-        tabs_->setTabVisible(fills_tab_idx_, is_paper); // simulated fills: local paper only
+        tabs_->setTabToolTip(fills_tab_idx_, fills_tab_tip(is_paper));
     if (is_paper_ == is_paper)
         return;
     is_paper_ = is_paper;
@@ -1479,7 +1563,53 @@ void EquityBottomPanel::setup_fills_tab() {
     fills_table_->horizontalHeader()->setStretchLastSection(true);
     fills_table_->verticalHeader()->setDefaultSectionSize(table_row_height(-2, 22));
     fills_tab_idx_ = tabs_->addTab(fills_table_, tr("FILLS"));
-    tabs_->setTabToolTip(fills_tab_idx_, tr("Simulated fills of the paper account"));
+    tabs_->setTabToolTip(fills_tab_idx_, fills_tab_tip(is_paper_));
+}
+
+QString EquityBottomPanel::fills_tab_tip(bool paper) const {
+    return paper ? tr("Simulated fills of the paper account")
+                 : tr("What the broker executed today. The Trade Journal keeps it");
+}
+
+void EquityBottomPanel::set_live_fills(const QVector<services::journal::Fill>& fills,
+                                       const QVector<services::journal::FillCost>& costs) {
+    namespace fmt = fincept::ui::formatting;
+    using services::journal::FillCost;
+    last_fills_ = fills; // re-rendered on a format change
+    last_fill_costs_ = costs;
+    if (!fills_table_)
+        return;
+    fills_table_->setUpdatesEnabled(false);
+    fills_table_->setColumnHidden(6, true); // a result belongs to a trade: the journal has it
+    fills_table_->setRowCount(fills.size());
+    for (int i = 0; i < fills.size(); ++i) {
+        const auto& fill = fills[i];
+        const QTimeZone clock = QTimeZone::fromSecondsAheadOfUtc(fill.utc_offset_s);
+        const auto when = QDateTime::fromMSecsSinceEpoch(fill.time_ms, clock);
+        auto* time_item = ensure_num_item(fills_table_, i, 0);
+        time_item->setText(fill.time_known ? fmt::time(when, true, clock) : fmt::placeholder());
+        time_item->setData(Qt::UserRole, static_cast<double>(fill.time_ms));
+        time_item->setToolTip(fill.time_known ? fmt::date_time(when, fmt::DateStyle::Medium, true, clock) : QString());
+        ensure_item(fills_table_, i, 1)->setText(fill.symbol);
+        auto* side_item = ensure_item(fills_table_, i, 2);
+        side_item->setText(fill.buy ? tr("BUY") : tr("SELL"));
+        side_item->setForeground(side_qcolor(fill.buy ? QStringLiteral("buy") : QStringLiteral("sell")));
+        set_right_cell(ensure_item(fills_table_, i, 3), format_quantity(fill.quantity));
+        set_right_cell(ensure_item(fills_table_, i, 4), px_text(fill.symbol, fill.price));
+        const FillCost cost = costs.value(i);
+        auto* fee_item = ensure_item(fills_table_, i, 5);
+        const QString fee = eqbp_money(cost.total, fill.currency.isEmpty() ? currency_ : fill.currency);
+        set_right_cell(fee_item, cost.kind == FillCost::Kind::Unknown     ? fmt::placeholder()
+                                 : cost.kind == FillCost::Kind::Estimated ? QStringLiteral("\u2248 ") + fee
+                                                                          : fee);
+        fee_item->setToolTip(cost.kind == FillCost::Kind::Estimated
+                                 ? tr("Estimated from the exchange's rates and your brokerage plan")
+                                 : QString());
+        auto* note_item = ensure_item(fills_table_, i, 7);
+        note_item->setText(fill.order_id.isEmpty() ? QString() : tr("Order %1").arg(fill.order_id));
+        note_item->setForeground(QColor(fincept::ui::colors::TEXT_SECONDARY()));
+    }
+    fills_table_->setUpdatesEnabled(true);
 }
 
 void EquityBottomPanel::set_paper_trades(const QVector<trading::PtTrade>& trades, const QString& note) {
@@ -1489,6 +1619,7 @@ void EquityBottomPanel::set_paper_trades(const QVector<trading::PtTrade>& trades
     if (!fills_table_)
         return;
     fills_table_->setUpdatesEnabled(false);
+    fills_table_->setColumnHidden(6, false);
     fills_table_->setRowCount(trades.size());
     for (int i = 0; i < trades.size(); ++i) {
         const auto& t = trades[i];
@@ -1654,6 +1785,7 @@ void EquityBottomPanel::request_square_off_group(int sign) {
 
 void EquityBottomPanel::set_paper_positions(const QVector<trading::PtPosition>& positions) {
     last_paper_positions_ = positions; // keep row-aligned for live-quote patching
+    const auto account = trading::AccountManager::instance().get_account(account_id_);
     const auto view = capture_view(positions_table_, 0);
     positions_table_->setUpdatesEnabled(false);
     // Column 2 holds the open timestamp in paper mode (see the live setter, which
@@ -1687,17 +1819,16 @@ void EquityBottomPanel::set_paper_positions(const QVector<trading::PtPosition>& 
         set_right_cell(pnl_cell, eqbp_money(pnl_acct, currency_, true), pnl_qcolor(pnl_acct));
         pnl_cell->setToolTip(std::isfinite(pnl_acct) ? QString() : fx_missing_tip(p.symbol));
 
-        // Col 8 — P&L %. Use notional as the divisor so both entry_price == 0 and
-        // quantity == 0 are handled by a single guard (avoids divide-by-zero).
-        const double notional = p.entry_price * p.quantity;
-        const double pct = notional != 0.0 ? (p.unrealized_pnl / notional) * 100.0 : 0.0;
+        const double pct = p.cost() != 0.0 ? (p.unrealized_pnl / p.cost()) * 100.0 : 0.0;
         set_right_cell(ensure_item(positions_table_, i, 8), fincept::ui::formatting::pct(pct, 2, true),
                        pnl_qcolor(pct));
 
-        // Col 9 — Action: SELL (exit, pre-filled qty) + for intraday (MIS), a
-        // "→ CNC" convert-to-delivery button. NRML/CNC rows get SELL only.
+        show_protection(positions_table_, i, held_of(p, account));
+
+        // Action: SELL (exit, pre-filled qty) + for intraday (MIS), a "→ CNC"
+        // convert-to-delivery button. NRML/CNC rows get SELL only.
         // Paper rows carry no exchange — the screen falls back to its own market.
-        positions_table_->setCellWidget(i, 9,
+        positions_table_->setCellWidget(i, kRowActionCol,
                                         make_positions_action_cell(p.symbol, QString(), p.product, p.quantity, p.side,
                                                                    trading::product_is_intraday(p.product), p.id));
     }
@@ -1776,8 +1907,6 @@ void EquityBottomPanel::set_paper_orders(const QVector<trading::PtOrder>& orders
                                           QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes)
                     emit cancel_order_requested(full_id);
             });
-            // EDIT — paper modify = cancel + re-place with the new quantity / price
-            // (pt_modify_order); a queued MARKET order changes quantity only.
             auto* edit_btn = new QPushButton(tr("EDIT"));
             edit_btn->setObjectName("eqTableBtn");
             edit_btn->setProperty("act", "edit");
@@ -1785,14 +1914,10 @@ void EquityBottomPanel::set_paper_orders(const QVector<trading::PtOrder>& orders
             edit_btn->setMinimumHeight(18);
             edit_btn->setAccessibleName(tr("Modify paper order %1").arg(short_id));
             edit_btn->setCursor(Qt::PointingHandCursor);
-            const QString type = o.order_type;
-            const double qty = o.quantity;
-            const double px = type == QLatin1String("stop") ? o.stop_price.value_or(0.0) : o.price.value_or(0.0);
-            const QString caption = type == QLatin1String("market") ? QString()
-                                    : type == QLatin1String("stop") ? tr("TRIGGER PRICE")
-                                                                    : tr("LIMIT PRICE");
-            connect(edit_btn, &QPushButton::clicked, this,
-                    [this, full_id, qty, px, caption]() { open_modify_dialog(full_id, qty, px, caption); });
+            connect(edit_btn, &QPushButton::clicked, this, [this, full_id]() {
+                if (const auto order = order_shown(full_id))
+                    emit change_order_requested(*order);
+            });
             auto* action_cell = new QWidget;
             auto* action_lay = new QHBoxLayout(action_cell);
             action_lay->setContentsMargins(2, 0, 2, 0);
@@ -1808,79 +1933,6 @@ void EquityBottomPanel::set_paper_orders(const QVector<trading::PtOrder>& orders
     orders_table_->setSortingEnabled(was_sorting);
     orders_table_->setUpdatesEnabled(true);
     restore_view(orders_table_, OC_OrderId, view);
-}
-
-void EquityBottomPanel::open_modify_dialog(const QString& oid, double qty, double prc, const QString& price_caption) {
-    auto* dlg = new QDialog(this);
-    dlg->setWindowTitle(tr("Modify Order"));
-    dlg->setFixedWidth(280);
-    dlg->setStyleSheet(QString("QDialog { background: %1; color: %2; }"
-                               "QLabel { color: %3; font-size: " +
-                               fincept::ui::fonts::px(-3) +
-                               "px; }"
-                               "QLineEdit { background: %4; border: 1px solid %5; "
-                               "  color: %2; padding: 5px; border-radius: 2px; }"
-                               "QLineEdit:focus { border-color: %6; }"
-                               "QPushButton { padding: 6px 14px; font-weight: 700; border-radius: 2px; }")
-                           .arg(fincept::ui::colors::BG_SURFACE())
-                           .arg(fincept::ui::colors::TEXT_PRIMARY())
-                           .arg(fincept::ui::colors::TEXT_SECONDARY())
-                           .arg(fincept::ui::colors::BG_BASE())
-                           .arg(fincept::ui::colors::BORDER_MED())
-                           .arg(fincept::ui::colors::AMBER()));
-    auto* vlay = new QVBoxLayout(dlg);
-    vlay->setSpacing(6);
-    vlay->setContentsMargins(14, 14, 14, 14);
-
-    auto* qty_lbl = new QLabel(tr("QTY"));
-    auto* qty_edit = new QLineEdit(format_quantity(qty));
-    auto* prc_lbl = new QLabel(price_caption);
-    auto* prc_edit = new QLineEdit(prc > 0.0 ? QString::number(prc, 'f', 2) : QString());
-    const bool has_price = !price_caption.isEmpty();
-    prc_lbl->setVisible(has_price);
-    prc_edit->setVisible(has_price);
-
-    auto* btn_row = new QHBoxLayout;
-    auto* ok_btn = new QPushButton(tr("MODIFY"));
-    ok_btn->setProperty("fincept_agent_risk", "order");
-    ok_btn->setStyleSheet(QString("background: %3; color: %1; border: 1px solid %2;")
-                              .arg(fincept::ui::colors::AMBER())
-                              .arg(fincept::ui::colors::AMBER_DIM())
-                              .arg(fincept::ui::colors::alpha(fincept::ui::colors::AMBER, 0.15)));
-    auto* cancel_btn = new QPushButton(tr("CANCEL"));
-    cancel_btn->setStyleSheet(QString("background: %3; color: %1; border: 1px solid %2;")
-                                  .arg(fincept::ui::colors::NEGATIVE())
-                                  .arg(fincept::ui::colors::NEGATIVE_DIM())
-                                  .arg(fincept::ui::colors::alpha(fincept::ui::colors::NEGATIVE, 0.1)));
-
-    connect(ok_btn, &QPushButton::clicked, dlg, [dlg, this, oid, qty_edit, prc_edit, has_price]() {
-        // A garbage quantity used to close the dialog with no order change and no
-        // message — the trader believed the modify had gone through. Refuse instead.
-        bool qty_ok = false, prc_ok = !has_price;
-        const double new_qty = qty_edit->text().trimmed().toDouble(&qty_ok);
-        const double new_prc = has_price ? prc_edit->text().trimmed().toDouble(&prc_ok) : 0.0;
-        if (!qty_ok || new_qty <= 0.0) {
-            QMessageBox::warning(dlg, tr("Modify Order"), tr("Enter a valid quantity."));
-            return;
-        }
-        if (!prc_ok || new_prc < 0.0) {
-            QMessageBox::warning(dlg, tr("Modify Order"), tr("Enter a valid price."));
-            return;
-        }
-        emit modify_order_requested(oid, new_qty, new_prc);
-        dlg->accept();
-    });
-    connect(cancel_btn, &QPushButton::clicked, dlg, &QDialog::reject);
-
-    vlay->addWidget(qty_lbl);
-    vlay->addWidget(qty_edit);
-    vlay->addWidget(prc_lbl);
-    vlay->addWidget(prc_edit);
-    btn_row->addWidget(ok_btn);
-    btn_row->addWidget(cancel_btn);
-    vlay->addLayout(btn_row);
-    dlg->exec();
-    dlg->deleteLater();
 }
 
 void EquityBottomPanel::set_funds_view(const EquityFundsView& v) {
@@ -1962,6 +2014,151 @@ void EquityBottomPanel::set_orders_date(const QDate& day) {
     suppress_orders_date_signal_ = false;
 }
 
+// ── Stops and targets ───────────────────────────────────────────────────────
+
+HeldPosition EquityBottomPanel::held_of(const trading::PtPosition& p, const trading::BrokerAccount& account) const {
+    HeldPosition held;
+    held.account_id = account.account_id;
+    held.portfolio_id = account.paper_portfolio_id;
+    held.symbol = p.symbol;
+    held.exchange = p.exchange;
+    held.product = p.product;
+    held.side = p.side.compare(QLatin1String("short"), Qt::CaseInsensitive) == 0 ? trading::OrderSide::Sell
+                                                                                 : trading::OrderSide::Buy;
+    held.quantity = p.quantity;
+    held.average = p.entry_price;
+    held.last = p.current_price;
+    held.worth = p.worth;
+    held.currency = meta_.contains(p.symbol) ? meta_.value(p.symbol).currency : currency_;
+    return held;
+}
+
+HeldPosition EquityBottomPanel::held_of(const trading::BrokerPosition& p, const trading::BrokerAccount& account) const {
+    HeldPosition held;
+    held.account_id = account.account_id;
+    held.symbol = p.symbol;
+    held.exchange = p.exchange;
+    const auto* broker = trading::BrokerRegistry::instance().get(account.broker_id);
+    held.product = trading::product_to_broker_str(broker ? broker->product_from_wire(p.product_type)
+                                                         : trading::product_from_broker_str(p.product_type));
+    const double quantity = trading::signed_quantity(p);
+    held.side = quantity < 0 ? trading::OrderSide::Sell : trading::OrderSide::Buy;
+    held.quantity = std::abs(quantity);
+    held.average = p.avg_price;
+    held.last = p.ltp;
+    held.worth = p.multiplier > 0 ? p.multiplier : 1.0;
+    held.currency = currency_;
+    return held;
+}
+
+HeldPosition EquityBottomPanel::held_of(const trading::BrokerHolding& h, const trading::BrokerAccount& account) const {
+    HeldPosition held;
+    held.account_id = account.account_id;
+    if (is_paper_)
+        held.portfolio_id = account.paper_portfolio_id;
+    held.symbol = h.symbol;
+    held.exchange = is_paper_ ? h.exchange : eqbp_row_exchange({}, last_holdings_, h.symbol, account_id_);
+    held.product = QStringLiteral("CNC");
+    held.quantity = is_paper_ ? h.quantity : trading::holding_left(h, last_positions_); // the rest was sold today
+    held.average = h.avg_price;
+    held.last = h.ltp;
+    held.worth = h.worth;
+    held.currency = meta_.contains(h.symbol) ? meta_.value(h.symbol).currency : currency_;
+    return held;
+}
+
+void EquityBottomPanel::show_protection(QTableWidget* table, int row, const HeldPosition& held) {
+    namespace fmt = fincept::ui::formatting;
+    auto* cell = ensure_item(table, row, kProtectionCol);
+    if (!(held.quantity > 0)) { // closed today, only its result is shown
+        cell->setText(fmt::placeholder());
+        cell->setToolTip({});
+        return;
+    }
+    const auto plans = plans_of_position(held);
+    double covered = 0;
+    QStringList levels, waits;
+    for (const trading::ExitPlan& plan : plans) {
+        covered += trading::exit_covers(plan);
+        if (const QString why = protection_waits_for(plan); !why.isEmpty() && !waits.contains(why))
+            waits << why;
+        const auto level = [](double price) { return price > 0 ? fmt::price(price) : fmt::placeholder(); };
+        levels << level(plan.stop) + (plan.trail > 0 ? QStringLiteral("↕") : QString()) + QStringLiteral(" · ") +
+                      level(plan.target);
+    }
+    QString text = levels.isEmpty() ? tr("+ set") : levels.first();
+    if (levels.size() > 1)
+        text += tr(" and %1 more").arg(levels.size() - 1);
+    const bool partly = !plans.isEmpty() && covered < held.quantity - 1e-9;
+    if (partly)
+        text += tr(" (%1 of %2)").arg(fmt::quantity(covered), fmt::quantity(held.quantity));
+    if (!waits.isEmpty())
+        text += QStringLiteral(" …");
+    cell->setText(text);
+    cell->setForeground(QColor(plans.isEmpty()              ? fincept::ui::colors::INFO()
+                               : partly || !waits.isEmpty() ? fincept::ui::colors::WARNING()
+                                                            : fincept::ui::colors::TEXT_PRIMARY()));
+    cell->setToolTip(plans.isEmpty()   ? tr("No stop or target. Click to protect this position")
+                     : waits.isEmpty() ? tr("Stop · target. Click to change them; ↕ follows the price")
+                                       : waits.join(QLatin1Char('\n')));
+}
+
+void EquityBottomPanel::refresh_protection() {
+    const auto account = trading::AccountManager::instance().get_account(account_id_);
+    if (is_paper_) {
+        for (int i = 0; i < last_paper_positions_.size() && i < positions_table_->rowCount(); ++i)
+            show_protection(positions_table_, i, held_of(last_paper_positions_[i], account));
+    } else {
+        for (int i = 0; i < last_positions_.size() && i < positions_table_->rowCount(); ++i)
+            show_protection(positions_table_, i, held_of(last_positions_[i], account));
+    }
+    if (!holdings_table_)
+        return;
+    for (int row = 0; row < holdings_table_->rowCount(); ++row) { // sorted by the user: find each by its name
+        const auto* name = holdings_table_->item(row, 0);
+        for (const auto& h : std::as_const(last_holdings_)) {
+            if (name && h.symbol == name->text())
+                show_protection(holdings_table_, row, held_of(h, account));
+        }
+    }
+}
+
+std::optional<HeldPosition> EquityBottomPanel::held_position(const QString& symbol, const QString& product) const {
+    const auto account = trading::AccountManager::instance().get_account(account_id_);
+    const auto fits = [&](const auto& p, const QString& its_product) {
+        return p.symbol == symbol && p.quantity != 0 && (product.isEmpty() || its_product == product);
+    };
+    if (is_paper_) {
+        for (const auto& p : last_paper_positions_)
+            if (fits(p, p.product))
+                return held_of(p, account);
+    } else {
+        for (const auto& p : last_positions_) {
+            // A sale for delivery is no short position: it is taken off the holding.
+            const bool sale = trading::signed_quantity(p) < 0 && trading::product_is_delivery(p.product_type);
+            if (fits(p, p.product_type) && !sale)
+                return held_of(p, account);
+        }
+    }
+    for (const auto& h : last_holdings_) {
+        if (h.symbol != symbol)
+            continue;
+        if (const HeldPosition held = held_of(h, account); held.quantity > 0)
+            return held;
+    }
+    return std::nullopt;
+}
+
+void EquityBottomPanel::protect_position(const QString& symbol, const QString& product) {
+    if (const auto held = held_position(symbol, product))
+        protect(*held);
+}
+
+void EquityBottomPanel::protect(const HeldPosition& held) {
+    if (held.quantity > 0)
+        ProtectPositionDialog(this, held).exec();
+}
+
 QWidget* EquityBottomPanel::make_positions_action_cell(const QString& symbol, const QString& exchange,
                                                        const QString& product, double qty, const QString& side,
                                                        bool show_convert, const QString& paper_pid) {
@@ -2021,6 +2218,7 @@ QWidget* EquityBottomPanel::make_positions_action_cell(const QString& symbol, co
 
 void EquityBottomPanel::set_positions(const QVector<trading::BrokerPosition>& positions) {
     last_positions_ = positions; // keep row-aligned for live-quote patching
+    const auto account = trading::AccountManager::instance().get_account(account_id_);
     const auto view = capture_view(positions_table_, 0);
     positions_table_->setUpdatesEnabled(false);
     // Live rows put the EXCHANGE in column 2 (brokers don't return an open time),
@@ -2047,10 +2245,12 @@ void EquityBottomPanel::set_positions(const QVector<trading::BrokerPosition>& po
         set_right_cell(ensure_item(positions_table_, i, 8), fincept::ui::formatting::pct(p.pnl_pct, 2, true),
                        pnl_qcolor(p.pnl_pct));
 
+        show_protection(positions_table_, i, held_of(p, account));
+
         // SELL (exit) action; no MIS→CNC convert in live mode (paper-only).
-        positions_table_->setCellWidget(i, 9,
-                                        make_positions_action_cell(p.symbol, p.exchange, p.product_type, p.quantity,
-                                                                   p.side, false, QString()));
+        positions_table_->setCellWidget(
+            i, kRowActionCol,
+            make_positions_action_cell(p.symbol, p.exchange, p.product_type, p.quantity, p.side, false, QString()));
     }
     positions_table_->setUpdatesEnabled(true);
     restore_view(positions_table_, 0, view);
@@ -2073,12 +2273,13 @@ void EquityBottomPanel::update_holding_quote(const QString& symbol, double ltp, 
     // Money in the account currency (SymbolMeta factor; 1 for single-currency books;
     // NaN while the rate is missing — the row then shows "—" and is left out of totals).
     const double fx = meta_fx(symbol);
-    h->current_value = h->quantity * ltp * fx;
-    h->pnl = h->current_value - h->invested_value;
+    h->current_value = h->quantity * ltp * h->worth * fx;
+    // Without its cost (shares moved in from elsewhere) nobody knows the result.
+    h->pnl = h->invested_value > 0.0 ? h->current_value - h->invested_value : std::numeric_limits<double>::quiet_NaN();
     h->pnl_pct = !std::isfinite(h->pnl)       ? std::numeric_limits<double>::quiet_NaN()
                  : h->invested_value > 0.0 ? (h->pnl / h->invested_value) * 100.0
                                            : 0.0;
-    const double day_pnl = h->prev_close > 0.0 ? h->quantity * (ltp - h->prev_close) * fx : 0.0;
+    const double day_pnl = h->prev_close > 0.0 ? h->quantity * (ltp - h->prev_close) * h->worth * fx : 0.0;
     if (!holdings_table_)
         return; // tab not built yet — the data above is painted when it is
 
@@ -2199,10 +2400,9 @@ void EquityBottomPanel::update_quote(const QString& symbol, const trading::Broke
             if (p.symbol != symbol)
                 continue;
             p.current_price = ltp;
-            p.unrealized_pnl = (p.side == QLatin1String("long")) ? (ltp - p.entry_price) * p.quantity
-                                                                 : (p.entry_price - ltp) * p.quantity;
-            const double notional = p.entry_price * p.quantity;
-            const double pct = notional != 0.0 ? (p.unrealized_pnl / notional) * 100.0 : 0.0;
+            p.unrealized_pnl =
+                (p.side == QLatin1String("long") ? ltp - p.entry_price : p.entry_price - ltp) * p.quantity * p.worth;
+            const double pct = p.cost() != 0.0 ? (p.unrealized_pnl / p.cost()) * 100.0 : 0.0;
             paint(i, p.unrealized_pnl * fx, pct);
             set_right_cell(ensure_item(positions_table_, i, 6), px_text(symbol, ltp));
         }
@@ -2225,12 +2425,10 @@ void EquityBottomPanel::update_quote(const QString& symbol, const trading::Broke
             set_right_cell(ensure_item(positions_table_, i, 6), px_text(symbol, ltp));
             continue;
         }
-        double signed_qty = p.quantity;
-        if (p.quantity > 0 && p.side.startsWith(QLatin1Char('s'), Qt::CaseInsensitive))
-            signed_qty = -p.quantity; // broker reports a short as +qty with "sell"/"short"
+        const double worth = p.multiplier > 0.0 ? p.multiplier : 1.0;
         p.ltp = ltp;
-        p.pnl = (ltp - p.avg_price) * signed_qty;
-        const double notional = p.avg_price * qAbs(p.quantity);
+        p.pnl = (ltp - p.avg_price) * trading::signed_quantity(p) * worth;
+        const double notional = p.avg_price * qAbs(p.quantity) * worth;
         p.pnl_pct = notional > 0.0 ? (p.pnl / notional) * 100.0 : 0.0;
         paint(i, p.pnl, p.pnl_pct);
     }
@@ -2262,6 +2460,7 @@ void EquityBottomPanel::populate_holdings_view() {
     if (!holdings_table_)
         return; // tab not built yet — build_holdings_tab() paints last_holdings_
     const auto& holdings = last_holdings_;
+    const auto account = trading::AccountManager::instance().get_account(account_id_);
 
     // Disable sorting during population so setItem assignments stay at intended rows.
     const auto view = capture_view(holdings_table_, 0);
@@ -2302,10 +2501,13 @@ void EquityBottomPanel::populate_holdings_view() {
         // Today's P&L = qty * (LTP - prev close). prev_close starts 0 (shown as 0)
         // and is filled from the live quote feed in update_holding_quote — generic
         // across brokers, no per-broker holdings parser needed.
-        const double day_pnl = h.prev_close > 0.0 ? h.quantity * (h.ltp - h.prev_close) * meta_fx(h.symbol) : 0.0;
+        const double day_pnl =
+            h.prev_close > 0.0 ? h.quantity * (h.ltp - h.prev_close) * h.worth * meta_fx(h.symbol) : 0.0;
         auto* day_item = ensure_num_item(holdings_table_, i, 8);
         set_num_cell(day_item, day_pnl, eqbp_amount(day_pnl, currency_));
         day_item->setForeground(day_pnl >= 0 ? pos_color : neg_color);
+        const HeldPosition held = held_of(h, account);
+        show_protection(holdings_table_, i, held);
 
         // Per-row SELL → square off just this holding (market, CNC). Routed through
         // the screen's close_position path (same as SQUARE OFF ALL) so it reliably
@@ -2320,7 +2522,7 @@ void EquityBottomPanel::populate_holdings_view() {
         // only the action cell was missed. Same shape as PaperBlotterPanel and
         // CryptoBottomPanel: the handler reads dynamic properties, so the
         // connection is made exactly once.
-        auto* sell_btn = qobject_cast<QPushButton*>(holdings_table_->cellWidget(i, 9));
+        auto* sell_btn = qobject_cast<QPushButton*>(holdings_table_->cellWidget(i, kRowActionCol));
         if (!sell_btn) {
             sell_btn = new QPushButton(tr("SELL"));
             sell_btn->setObjectName("eqTableBtn");
@@ -2336,11 +2538,12 @@ void EquityBottomPanel::populate_holdings_view() {
                           QString("[panel] per-row SELL clicked: sym='%1' exch='%2' qty=%3").arg(sym, exch).arg(qty));
                 emit square_off_holding_requested(sym, exch, qty);
             });
-            holdings_table_->setCellWidget(i, 9, sell_btn);
+            holdings_table_->setCellWidget(i, kRowActionCol, sell_btn);
         }
         sell_btn->setProperty("fnSymbol", h.symbol);
         sell_btn->setProperty("fnExchange", h.exchange);
-        sell_btn->setProperty("fnQty", h.quantity);
+        sell_btn->setProperty("fnQty", held.quantity);
+        sell_btn->setEnabled(held.quantity > 0);
         sell_btn->setAccessibleName(tr("Square off holding %1").arg(h.symbol));
         sell_btn->setToolTip(tr("Square off %1 — sells the full holding at market").arg(h.symbol));
 
@@ -2454,7 +2657,7 @@ void EquityBottomPanel::set_orders(const QVector<trading::BrokerOrderInfo>& orde
         id_item->setToolTip(o.order_id);
 
         // Action column — EDIT + CANCEL for every order that is still working.
-        const bool modifiable = !order_is_terminal(o.status);
+        const bool modifiable = !trading::order_is_done(o.status);
         if (modifiable) {
             auto* btn = new QPushButton(tr("EDIT"));
             btn->setObjectName("eqTableBtn");
@@ -2463,11 +2666,7 @@ void EquityBottomPanel::set_orders(const QVector<trading::BrokerOrderInfo>& orde
             btn->setMinimumHeight(18);
             btn->setAccessibleName(tr("Modify order %1").arg(o.order_id.left(12)));
             btn->setCursor(Qt::PointingHandCursor);
-            const QString oid = o.order_id;
-            const double qty = o.quantity;
-            const double prc = o.price;
-            connect(btn, &QPushButton::clicked, this,
-                    [this, oid, qty, prc]() { open_modify_dialog(oid, qty, prc, tr("LIMIT PRICE")); });
+            connect(btn, &QPushButton::clicked, this, [this, o]() { emit change_order_requested(o); });
             // CANCEL — kills the open order. Confirmed here because on_cancel_order
             // cancels immediately with no downstream prompt and equity orders are live.
             auto* cancel_row_btn = new QPushButton(tr("CANCEL"));

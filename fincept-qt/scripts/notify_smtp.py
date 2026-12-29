@@ -3,13 +3,17 @@
 
 Input: one JSON object on stdin -- never argv, it carries the SMTP password:
     {"host", "port", "user", "password", "from", "to", "subject", "body"}
-"to" may list several addresses separated by commas or semicolons.
+"to" may list several addresses separated by commas or semicolons. An optional
+"message_id" ("<id@domain>") is sent as the Message-ID header.
 
 Transport: port 465 uses implicit TLS (SMTP_SSL); any other port is plain SMTP
 upgraded with STARTTLS. If the server offers no STARTTLS, the password is only
 sent to a server on this machine (127.0.0.1 / ::1 / localhost).
 
-Output: one JSON line on stdout -- {"success": true} or {"error": "<reason>"}.
+Output: one JSON line on stdout -- {"success": true} or {"error": "<reason>"},
+with "temporary": true when the same mail may go through later (server busy,
+unreachable, timed out). After a timeout the mail may have arrived all the same:
+a caller that repeats it should send the same "message_id".
 Standard library only.
 """
 
@@ -30,8 +34,25 @@ def _reply(payload, code):
     return code
 
 
-def _fail(message):
-    return _reply({"error": message}, 1)
+def _fail(message, temporary=False):
+    payload = {"error": message}
+    if temporary:
+        payload["temporary"] = True
+    return _reply(payload, 1)
+
+
+def _close(server):
+    """Say goodbye. The server has accepted or refused the mail by now, and an odd
+    answer to QUIT does not change that."""
+    try:
+        server.quit()
+    except (smtplib.SMTPException, OSError):
+        pass
+
+
+def _try_later(code):
+    """SMTP 4xx = "try again later" (greylisting, throttling); 5xx = refused for good."""
+    return isinstance(code, int) and 400 <= code < 500
 
 
 def _smtp_text(exc):
@@ -75,11 +96,11 @@ def main():
         return _fail("Set a From address or a username")
 
     msg = EmailMessage()
-    msg["Subject"] = str(cfg.get("subject") or "")
+    msg["Subject"] = " ".join(str(cfg.get("subject") or "").split())  # a header is one line
     msg["From"] = sender
     msg["To"] = ", ".join(recipients)
     msg["Date"] = formatdate(localtime=True)
-    msg["Message-ID"] = make_msgid()
+    msg["Message-ID"] = str(cfg.get("message_id") or "").strip() or make_msgid()
     msg.set_content(str(cfg.get("body") or ""))
 
     context = ssl.create_default_context()
@@ -88,7 +109,7 @@ def main():
             server = smtplib.SMTP_SSL(host, port, timeout=_TIMEOUT_S, context=context)
         else:
             server = smtplib.SMTP(host, port, timeout=_TIMEOUT_S)
-        with server:
+        try:
             server.ehlo()
             if port != 465:
                 if server.has_extn("starttls"):
@@ -100,24 +121,33 @@ def main():
             if user:
                 server.login(user, password)
             refused = server.send_message(msg, from_addr=sender, to_addrs=recipients)
+        finally:
+            _close(server)
     except smtplib.SMTPAuthenticationError as exc:
-        return _fail("SMTP login failed: " + _smtp_text(exc))
+        return _fail("SMTP login failed: " + _smtp_text(exc), _try_later(exc.smtp_code))
     except smtplib.SMTPRecipientsRefused as exc:
-        return _fail("Recipient refused: " + ", ".join(sorted(exc.recipients)))
+        # Every recipient was refused, so nobody has the mail yet.
+        return _fail("Recipient refused: " + ", ".join(sorted(exc.recipients)),
+                     any(_try_later(code) for code, _ in exc.recipients.values()))
     except smtplib.SMTPSenderRefused as exc:
-        return _fail("Sender refused: " + _smtp_text(exc))
+        return _fail("Sender refused: " + _smtp_text(exc), _try_later(exc.smtp_code))
     except smtplib.SMTPResponseException as exc:
-        return _fail("SMTP error: " + _smtp_text(exc))
+        return _fail("SMTP error: " + _smtp_text(exc), _try_later(exc.smtp_code))
+    except smtplib.SMTPServerDisconnected as exc:
+        return _fail("SMTP error: " + str(exc), True)
     except smtplib.SMTPException as exc:
         return _fail("SMTP error: " + str(exc))
+    except (ssl.SSLEOFError, ssl.SSLZeroReturnError) as exc:
+        return _fail("TLS error: " + (getattr(exc, "reason", None) or str(exc)), True)
     except ssl.SSLError as exc:
-        return _fail("TLS error: " + (exc.reason or str(exc)))
+        return _fail("TLS error: " + (getattr(exc, "reason", None) or str(exc)))
     except (socket.timeout, TimeoutError):
-        return _fail("Timed out talking to %s:%d" % (host, port))
+        return _fail("Timed out talking to %s:%d" % (host, port), True)
     except OSError as exc:
-        return _fail("Could not connect to %s:%d: %s" % (host, port, exc.strerror or exc))
+        return _fail("Could not connect to %s:%d: %s" % (host, port, exc.strerror or exc), True)
 
     if refused:
+        # The others got it: sending again would only repeat it to them.
         return _fail("Recipient refused: " + ", ".join(sorted(refused)))
     return _reply({"success": True}, 0)
 

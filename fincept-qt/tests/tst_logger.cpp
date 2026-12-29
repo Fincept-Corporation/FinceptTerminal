@@ -202,6 +202,7 @@ class TstLogger : public QObject {
     void recent_problems_are_scrubbed();
     void json_mode();
     void thread_field();
+    void last_words();
     void flush_and_close_is_idempotent();
     void stress_8_threads_100k_lines();
 
@@ -371,7 +372,6 @@ void TstLogger::text_line_format_is_parseable() {
 void TstLogger::log_url_redacts() {
     const QList<QPair<const char*, const char*>> cases = {
         {"https://api.finceptterminal.ai/market/quote?symbol=AAPL&apikey=SECRETKEY", "https://api.finceptterminal.ai/market/quote?<redacted>"},
-        {"https://api.fincept.in/market/quote?symbol=AAPL&apikey=SECRETKEY", "https://api.fincept.in/market/quote?<redacted>"},
         {"https://api.finceptterminal.ai.example/bot/SECRETKEY", "https://api.finceptterminal.ai.example/<redacted>"},
         {"https://api.opsgenie.com/v2/alerts?apiKey=SECRETKEY", "https://api.opsgenie.com/<redacted>"},
         {"https://api.telegram.org/bot123456:SECRETTOKEN/sendMessage", "https://api.telegram.org/<redacted>"},
@@ -382,7 +382,7 @@ void TstLogger::log_url_redacts() {
         {"wss://stream.example.com/ws?token=SECRETTOKEN", "wss://stream.example.com/<redacted>"},
         {"/user/login?password=SECRETPASS", "/user/login?<redacted>"},
         {"/macro/upcoming-events", "/macro/upcoming-events"},
-        {"https://api.fincept.in/x#SECRETFRAG", "https://api.fincept.in/x"},
+        {"https://api.finceptterminal.ai/x#SECRETFRAG", "https://api.finceptterminal.ai/x"},
         {"https://example.com", "https://example.com"},
         {"not a url", "<invalid url>"},
         {"user:SECRETPASS@proxy:8080", "<invalid url>"},
@@ -393,8 +393,8 @@ void TstLogger::log_url_redacts() {
         QCOMPARE(out, qs(c.second));
         QVERIFY2(!out.contains(QLatin1String("SECRET")), c.first);
     }
-    QCOMPARE(log_url(QUrl(QStringLiteral("https://u:SECRETPASS@api.fincept.in/a?b=c"))),
-             qs("https://api.fincept.in/a?<redacted>"));
+    QCOMPARE(log_url(QUrl(QStringLiteral("https://u:SECRETPASS@api.finceptterminal.ai/a?b=c"))),
+             qs("https://api.finceptterminal.ai/a?<redacted>"));
     QCOMPARE(log_url(QUrl::fromLocalFile(QDir::homePath() + QStringLiteral("/x.csv"))), qs("file://~/x.csv"));
 
     log_url_add_first_party_host(QStringLiteral("https://data.example.org"));
@@ -922,6 +922,51 @@ void TstLogger::thread_field() {
     QVERIFY2(QRegularExpression(QStringLiteral(R"(^from worker thread=t\d+$)")).match(got[1]).hasMatch(),
              qPrintable(got[1]));
     QCOMPARE(got[2], qs("worker at info"));
+}
+
+void TstLogger::last_words() {
+    auto& log = Logger::instance();
+    LOG_INFO("LastWords", "written before");
+    log.flush();
+    log.set_writer_paused_for_testing(true);
+    LOG_INFO("LastWords", "still waiting");
+    char buf[400];
+    const auto say = [&](const char* msg) {
+        const qsizetype n = log.crash_line(buf, sizeof(buf), msg);
+        QVERIFY(n > 0 && n <= qsizetype(sizeof(buf)) && buf[n - 1] == '\n');
+        QVERIFY(log.last_words(buf, n));
+    };
+    say("Access violation where=Qt6Core.dll+0x16AE");
+    // The process may live on, and other threads do for a while: their lines come after it, not over it.
+    log.set_writer_paused_for_testing(false);
+    LOG_INFO("LastWords", "written after");
+    log.flush();
+    log.set_json_mode(true);
+    say("quoted \"text\" and C:\\path");
+    log.set_json_mode(false);
+    const std::string too_long(1000, 'x');
+    say(too_long.c_str());
+    log.flush();
+
+    const QStringList raw = read_raw(current_log()).mid(1); // behind the line init() writes
+    QStringList heads;
+    for (const Entry& e : parse(raw.mid(0, 4))) {
+        QVERIFY2(e.parsed, qPrintable(e.raw));
+        heads << e.level + QLatin1Char(' ') + e.tag + QLatin1Char(' ') + e.msg;
+    }
+    QCOMPARE(heads, (QStringList{QStringLiteral("INFO LastWords written before"),
+                                 QStringLiteral("INFO LastWords still waiting"),
+                                 QStringLiteral("FATAL Crash Access violation where=Qt6Core.dll+0x16AE"),
+                                 QStringLiteral("INFO LastWords written after")}));
+    const QJsonObject json = QJsonDocument::fromJson(raw.at(4).toUtf8()).object();
+    QCOMPARE(json.value(QStringLiteral("msg")).toString(), QStringLiteral("quoted \"text\" and C:\\path"));
+    QCOMPARE(json.value(QStringLiteral("level")).toString(), QStringLiteral("FATAL"));
+    QCOMPARE(json.value(QStringLiteral("tag")).toString(), QStringLiteral("Crash"));
+    QCOMPARE(json.value(QStringLiteral("ts")).toString().size(), 29);
+    QCOMPARE(raw.size(), 6);
+
+    log.flush_and_close();
+    QVERIFY(!log.last_words(buf, 1)); // the caller has to open it by itself
 }
 
 void TstLogger::flush_and_close_is_idempotent() {

@@ -157,6 +157,12 @@ void rmp_correlation(CorrelationSet& c, const QJsonObject& o) {
     const QJsonObject rets = rmp_obj(o, "returns");
     for (auto it = rets.begin(); it != rets.end(); ++it)
         c.returns.insert(it.key().toUpper(), rmp_num_or_nan(it.value()));
+    const QJsonObject own = rmp_obj(o, "company_returns");
+    for (auto it = own.begin(); it != own.end(); ++it)
+        c.company_returns.insert(it.key().toUpper(), rmp_num_or_nan(it.value()));
+    const QJsonObject since = rmp_obj(o, "since");
+    for (auto it = since.begin(); it != since.end(); ++it)
+        c.since.insert(it.key().toUpper(), it.value().toString().left(10));
     const QJsonObject betas = rmp_obj(o, "beta");
     for (auto it = betas.begin(); it != betas.end(); ++it)
         c.beta.insert(it.key().toUpper(), rmp_num_or_nan(it.value()));
@@ -469,6 +475,9 @@ void apply_payload_keys(RelationshipData& d, const QJsonObject& root) {
         m.total_insider_shares = rmp_num(s, "total_insider_shares");
         m.buy_value = rmp_num(s, "buy_value");
         m.sell_value = rmp_num(s, "sell_value");
+        m.open_buys = s.contains(QLatin1String("open_buys")) ? rmp_int(s, "open_buys") : -1;
+        m.open_sells = s.contains(QLatin1String("open_sells")) ? rmp_int(s, "open_sells") : -1;
+        m.open_unpriced = rmp_int(s, "open_unpriced");
         m.currency = rmp_str(s, "currency");
         m.present = !s.isEmpty();
     }
@@ -805,29 +814,36 @@ ValuationSignal compute_valuation(const CompanyInfo& co, const QVector<PeerCompa
         if (p.pe_ratio > 0 && (p_ccy.isEmpty() || co_ccy.isEmpty() || p_ccy == co_ccy))
             pes.append(p.pe_ratio);
     }
-    if (pes.isEmpty())
+    const qsizetype n = pes.size();
+    sig.peer_count = static_cast<int>(n);
+    if (n < kMinValuationPeers)
         return sig;
     std::sort(pes.begin(), pes.end());
-    const qsizetype n = pes.size();
     const double median = (n % 2 == 1) ? pes[n / 2] : (pes[n / 2 - 1] + pes[n / 2]) / 2.0;
     const double rel = co.pe_ratio / median;
     sig.pe_vs_peers = rel;
-    sig.peer_count = static_cast<int>(n);
-    double score = 0;
+    double by_price = 0;
     if (rel < 0.7)
-        score += 2;
+        by_price = 2;
     else if (rel < 0.85)
-        score += 1;
+        by_price = 1;
     else if (rel > 1.3)
-        score -= 2;
+        by_price = -2;
     else if (rel > 1.15)
-        score -= 1;
+        by_price = -1;
+    double score = by_price;
     if (co.revenue_growth > 0.2)
         score += 1;
     else if (co.revenue_growth < -0.05)
         score -= 1;
     if (co.profit_margins > 0.2)
         score += 0.5;
+    // Growth and margin explain a gap to the peers, they are none: a P/E in line with the peers' is
+    // fairly valued however fast the company grows, and a dearer one never becomes a bargain.
+    if (by_price == 0)
+        score = 0;
+    else
+        score = by_price > 0 ? std::max(0.0, score) : std::min(0.0, score);
     sig.score = std::max(-3.0, std::min(3.0, score));
     if (sig.score >= 1.5) {
         sig.status = QStringLiteral("UNDERVALUED");

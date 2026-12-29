@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace fincept::screens::er_ui {
 
@@ -402,6 +403,43 @@ QString er_csv_field(const QString& f) {
     return f;
 }
 } // namespace
+
+report::PayloadTable report_table(const QTableView* table, const QString& title, const QString& note) {
+    report::PayloadTable out;
+    out.title = title;
+    out.note = note;
+    const QAbstractItemModel* model = table->model();
+    if (!model)
+        return out;
+    QVector<int> rows;
+    for (int r = 0; r < model->rowCount(); ++r)
+        if (!table->isRowHidden(r)) {
+            rows << r;
+            out.rows << QStringList();
+        }
+    const auto add_column = [&out](const QString& heading, const QStringList& cells) {
+        out.columns << heading.trimmed();
+        for (int i = 0; i < cells.size(); ++i)
+            out.rows[i] << cells.at(i).trimmed();
+    };
+    if (!table->verticalHeader()->isHidden()) {
+        QStringList names;
+        for (const int r : std::as_const(rows))
+            names << model->headerData(r, Qt::Vertical, Qt::DisplayRole).toString();
+        add_column({}, names);
+    }
+    for (int c = 0; c < model->columnCount(); ++c) {
+        if (table->isColumnHidden(c))
+            continue;
+        const QString heading = model->headerData(c, Qt::Horizontal, Qt::DisplayRole).toString();
+        QStringList cells;
+        for (const int r : std::as_const(rows))
+            cells << model->index(r, c).data(Qt::DisplayRole).toString();
+        if (std::any_of(cells.cbegin(), cells.cend(), [](const QString& t) { return !t.trimmed().isEmpty(); }))
+            add_column(heading, cells);
+    }
+    return out;
+}
 
 bool export_csv(QWidget* parent, const QString& suggested_name, const QStringList& headers,
                 const QVector<QStringList>& rows) {

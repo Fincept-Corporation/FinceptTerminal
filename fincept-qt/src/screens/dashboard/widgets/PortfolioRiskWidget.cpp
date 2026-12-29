@@ -1,6 +1,7 @@
 #include "screens/dashboard/widgets/PortfolioRiskWidget.h"
 
 #include "core/events/EventBus.h"
+#include "screens/portfolio/PortfolioFormat.h"
 #include "services/portfolio/PortfolioService.h"
 #include "ui/formatting/DateFormat.h"
 #include "ui/formatting/FormatWidgets.h"
@@ -171,7 +172,7 @@ void PortfolioRiskWidget::render(const portfolio::MarketAnalytics& a) {
     if (has_portfolio())
         hide_empty_state(); // "No holdings yet" from an earlier summary
     const QString ccy = a.base_currency.isEmpty() ? base_currency() : a.base_currency;
-    const double nav = have_summary_ ? summary_.total_market_value : services::kMarketDataAbsent;
+    const double nav = have_summary_ ? a.covered_value(pfmt::holdings_value(summary_)) : services::kMarketDataAbsent;
     auto pct_of = [](double f) { return pr_fmt::pct(f * 100.0, 1, false); };
     pr_set(kpis_->tile("vol"), a.ann_vol, pct_of,
            tr("Ex-ante annualised volatility at current weights, %n daily observation(s)", "", a.observations));

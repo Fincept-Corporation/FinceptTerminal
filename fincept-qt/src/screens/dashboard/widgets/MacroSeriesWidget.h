@@ -77,7 +77,8 @@ class MacroSeriesWidget : public BaseWidget {
     /// Empty when `series` is usable for `source`, else a user-facing reason.
     static QString series_problem(const QString& source, const QString& series);
     static QString title_for(const QString& source, const QString& series);
-    /// A config with no "source" (a fresh tile) starts on the DBnomics default
+    /// A fresh tile outside the US starts on the user's own country (no key needed). In the US a
+    /// config with no "source" starts on the DBnomics default
     /// (no key) when no FRED key is stored; an unreadable secure store keeps
     /// FRED and records why (key_read_error_). Constructor only.
     void resolve_default_source(const QJsonObject& cfg);
@@ -95,6 +96,9 @@ class MacroSeriesWidget : public BaseWidget {
 
     void on_fred_result(const services::EconomicsResult& result);
     void on_dbnomics_result(const services::DbnDataPoint& point);
+    void on_country_result(const services::EconomicsResult& result);
+    /// Who published the series on screen ("FRED", "DBnomics", "Bank Indonesia").
+    QString publisher() const;
     void on_hub_error(const QString& error);
     QString error_message(const QString& error) const;
     void set_series(QVector<MacroSeriesPoint> points, const QString& title, const QString& units,
@@ -111,6 +115,7 @@ class MacroSeriesWidget : public BaseWidget {
     QString series_title_;
     QString units_;
     QString frequency_;
+    QString publisher_;  ///< of a country series; empty before the first answer
     QString last_error_; // raw producer error for the current config (empty = none)
     /// Secure storage could not be read when the source was chosen (FRED kept):
     /// a "missing key" error then says so instead of asking for a key.

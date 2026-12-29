@@ -248,7 +248,8 @@ void TstVenueSymbols::marketsessions_suffixes_map_to_the_same_venue() {
         // Every MarketSessions venue code resolves to a table entry of that venue.
         const VenueInfo* v = venue_info_for_code(mv.id);
         QVERIFY2(v, qPrintable(mv.id));
-        QCOMPARE(v->venue, mv.id);
+        if (v->role != VenueRole::Derivatives) // a segment (NFO) belongs to its exchange (NSE)
+            QCOMPARE(v->venue, mv.id);
     }
 }
 
@@ -307,6 +308,9 @@ void TstVenueSymbols::yahoo_less_venues_yield_nothing() {
     for (const char* venue : {"BOGUS", "XXXX", "MCX", "NFO", "PSE", "ADX", "BER", "NGM_NORDIC"})
         QVERIFY2(to_yahoo(QStringLiteral("AAPL"), QString::fromLatin1(venue)).isEmpty(), venue);
     QVERIFY(to_yahoo_tv(QStringLiteral("AAPL"), QStringLiteral("NGM")).isEmpty());
+    // Moscow and Beijing: not at Yahoo, but priced under their symbols (scripts/local_prices.py).
+    QCOMPARE(to_yahoo_tv(QStringLiteral("SBER"), QStringLiteral("RUS")), QStringLiteral("SBER.ME"));
+    QCOMPARE(to_yahoo_tv(QStringLiteral("920799"), QStringLiteral("BJSE")), QStringLiteral("920799.BJ"));
 }
 
 void TstVenueSymbols::code_spaces_disambiguate() {
@@ -482,7 +486,7 @@ void TstVenueSymbols::broker_index_symbols_superset() {
 
 void TstVenueSymbols::marketsessions_unchanged() {
     // This package adds no data to MarketSessions; its contract still holds.
-    QVERIFY(!mkt::venue_by_code(QStringLiteral("MCX")));
+    QVERIFY(!mkt::venue_by_code(QStringLiteral("NCDEX")));
     QCOMPARE(mkt::venue_for_symbol(QStringLiteral("RELIANCE.NS"))->id, QStringLiteral("NSE"));
     QCOMPARE(mkt::venue_for_symbol(QStringLiteral("AAPL"))->id, QStringLiteral("NYSE"));
     QVERIFY(!mkt::venue_by_code(QStringLiteral("ATHEX"))); // listing-only ids live here, not there

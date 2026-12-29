@@ -184,7 +184,7 @@ BarChart::Frame BarChart::frame(const QRectF& r) const {
         qreal widest = 0;
         for (int c = 0; c < f.n_cat; ++c)
             widest = std::max(widest, lfm.horizontalAdvance(category_label(c)));
-        const qreal left = std::min<qreal>(widest + 10, r.width() * 0.35);
+        qreal left = std::min<qreal>(widest + 10, r.width() * 0.35);
         qreal right = 12;
         if (show_values_) {
             qreal vw = 0;
@@ -193,6 +193,15 @@ BarChart::Frame BarChart::frame(const QRectF& r) const {
                     if (std::isfinite(v))
                         vw = std::max(vw, afm.horizontalAdvance(format_value(v)));
             right = vw + 10;
+            // The value of a negative bar stands left of it and must stay clear of the names.
+            const qreal span = r.width() - left - right;
+            qreal room = 0;
+            for (const BarSeries& s : series_)
+                for (double v : s.values)
+                    if (mode_ == Mode::Grouped && std::isfinite(v) && v < 0 && f.hi > f.lo)
+                        room = std::max(room,
+                                        afm.horizontalAdvance(format_value(v)) + 6 - (v - f.lo) / (f.hi - f.lo) * span);
+            left += std::min<qreal>(room, r.width() * 0.2);
         }
         const qreal top = legend_h + 4;
         const qreal bottom = afm.height() + 8;

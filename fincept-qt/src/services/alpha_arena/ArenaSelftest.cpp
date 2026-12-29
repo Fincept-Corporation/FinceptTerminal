@@ -310,6 +310,14 @@ int run_arena_selftest() {
         // equity ≈ balance + margin + upnl(small negative from slippage)
         check("px: equity near capital", approx(av1.equity, 10000 - 1.35 - 3000 * PaperExchange::kSlippage, 1.5));
 
+        // The same book loaded again, before any price has arrived (a restart, offline): the long
+        // keeps its value instead of being written off at a price of zero.
+        PaperExchange reloaded(store, pcid);
+        reloaded.load();
+        const auto blind = reloaded.account(paid);
+        check("px: no price yet is not a price of zero",
+              approx(blind.equity, av1.equity, 1.5) && blind.not_current == QStringList{"BTC"});
+
         px.set_marks({{"BTC", 55000.0}}); // +~10% on 3x → upnl ≈ 3000*0.0998 ≈ 299
         auto av2 = px.account(paid);
         check("px: upnl rises with mark", av2.upnl.value("BTC") > 250);
@@ -475,29 +483,31 @@ int run_arena_selftest() {
         rq.system_prompt = "S";
         rq.user_prompt = "U";
         rq.max_tokens = 1000;
-        const auto abody = QJsonDocument::fromJson(ArenaLlmClient::build_body(rq)).object();
+        const auto abody = QJsonDocument::fromJson(arena_request_body(rq)).object();
         check("llm: anthropic body has system + messages",
               abody.value("system").toString() == "S" && abody.value("messages").toArray().size() == 1);
         rq.provider = "openai";
-        const auto obody = QJsonDocument::fromJson(ArenaLlmClient::build_body(rq)).object();
+        const auto obody = QJsonDocument::fromJson(arena_request_body(rq)).object();
         check("llm: openai body uses max_completion_tokens",
               obody.contains("max_completion_tokens") && obody.value("messages").toArray().size() == 2);
         rq.provider = "deepseek";
         check("llm: openai-compat body uses max_tokens",
-              QJsonDocument::fromJson(ArenaLlmClient::build_body(rq)).object().contains("max_tokens"));
+              QJsonDocument::fromJson(arena_request_body(rq)).object().contains("max_tokens"));
 
-        auto pr1 = ArenaLlmClient::parse_response(
-            "openai",
-            R"({"choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":5,"completion_tokens":2}})");
+        auto pr1 = arena_read_reply(
+            "openai", R"({"choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":5,"completion_tokens":2}})",
+            0);
         check("llm: openai parse", pr1.success && pr1.content == "hi" && pr1.prompt_tokens == 5);
-        auto pr2 = ArenaLlmClient::parse_response(
-            "anthropic", R"({"content":[{"type":"text","text":"yo"}],"usage":{"input_tokens":7,"output_tokens":3}})");
+        auto pr2 = arena_read_reply(
+            "anthropic", R"({"content":[{"type":"text","text":"yo"}],"usage":{"input_tokens":7,"output_tokens":3}})",
+            0);
         check("llm: anthropic parse", pr2.success && pr2.content == "yo" && pr2.completion_tokens == 3);
-        auto pr3 = ArenaLlmClient::parse_response(
+        auto pr3 = arena_read_reply(
             "gemini",
-            R"({"candidates":[{"content":{"parts":[{"text":"g"}]}}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":4}})");
+            R"({"candidates":[{"content":{"parts":[{"text":"g"}]}}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":4}})",
+            0);
         check("llm: gemini parse", pr3.success && pr3.content == "g" && pr3.prompt_tokens == 9);
-        auto pr4 = ArenaLlmClient::parse_response("openai", R"({"error":{"message":"bad key"}})");
+        auto pr4 = arena_read_reply("openai", R"({"error":{"message":"bad key"}})", 0);
         check("llm: provider error surfaced", !pr4.success && pr4.error == "bad key");
         check("llm: endpoint composition",
               fincept::ai_chat::ProviderCatalog::chat_endpoint("openai", "", "m") ==
@@ -550,11 +560,10 @@ int run_arena_selftest() {
         check("metrics: live equity drives the return", approx(p2.return_pct, 20.0, 1e-9));
         check("metrics: loss-only run → drawdown from capital",
               approx(compute_arena_performance({{0, 9000}}, 10000, nan).max_drawdown_pct, 10.0, 1e-9));
-        // 12 hourly snapshots alternating +1% / −0.5%: Sharpe defined, positive,
-        // annualised with sqrt(8760) from the 1 h spacing.
+        // 25 hourly snapshots alternating +1% / −0.5%: Sharpe defined, positive, per round.
         QVector<QPointF> s3;
         double e = 10000;
-        for (int i = 0; i < 12; ++i) {
+        for (int i = 0; i < 25; ++i) {
             s3.append(QPointF(double(i) * 3600000.0, e));
             e *= (i % 2 == 0) ? 1.01 : 0.995;
         }
@@ -568,11 +577,11 @@ int run_arena_selftest() {
         m /= rr.size();
         for (double r : rr)
             v += (r - m) * (r - m);
-        const double expect = m / std::sqrt(v / (rr.size() - 1)) * std::sqrt(8760.0);
-        check("metrics: Sharpe annualised from actual spacing", p3.sharpe_valid && approx(p3.sharpe, expect, 1e-6));
-        check("metrics: flat series → Sharpe undefined", !compute_arena_performance(
-                                                                QVector<QPointF>(12, QPointF(0, 10000)), 10000, nan)
-                                                                .sharpe_valid);
+        const double expect = m / std::sqrt(v / (rr.size() - 1));
+        check("metrics: Sharpe per round, with its error",
+              p3.sharpe_valid && approx(p3.sharpe, expect, 1e-9) && p3.sharpe_error > 0.1);
+        check("metrics: flat series → Sharpe undefined",
+              !compute_arena_performance(QVector<QPointF>(25, QPointF(0, 10000)), 10000, nan).sharpe_valid);
 
         // Pyramiding: 4000 open + 2000 more on the same side breaches 50% of 10k.
         AccountView acct;
@@ -596,12 +605,14 @@ int run_arena_selftest() {
         check("risk: flip judged on the new leg only", evaluate(add, acct, RiskLimits{}, 0).approved);
 
         // Fincept /research/chat envelope.
-        const auto fp = ArenaLlmClient::parse_response(
-            "fincept", R"({"success":true,"message":"Success","data":{"choices":[{"message":{"content":"ok"}}],)"
-                       R"("usage":{"prompt_tokens":11,"completion_tokens":2}}})");
+        const auto fp =
+            arena_read_reply("fincept",
+                             R"({"success":true,"message":"Success","data":{"choices":[{"message":{"content":"ok"}}],)"
+                             R"("usage":{"prompt_tokens":11,"completion_tokens":2}}})",
+                             0);
         check("llm: fincept envelope unwrapped", fp.success && fp.content == "ok" && fp.prompt_tokens == 11);
-        const auto fe = ArenaLlmClient::parse_response(
-            "fincept", R"({"success":false,"message":{"error":"insufficient_credits","message":"no credits"}})");
+        const auto fe = arena_read_reply(
+            "fincept", R"({"success":false,"message":{"error":"insufficient_credits","message":"no credits"}})", 0);
         check("llm: fincept failure envelope surfaced", !fe.success && fe.error == "no credits");
     }
 
@@ -676,6 +687,9 @@ int run_arena_selftest() {
                                               approx(orders.value()[0].notional_usd, 2000));
         auto toks = store.token_totals(ecid);
         check("store: token totals aggregated", toks.is_ok() && toks.value().value(gpt_id) > 0);
+        // The fake model bills 120 tokens a reply; a repaired decision took two.
+        check("engine: both replies of a repaired decision are counted",
+              toks.is_ok() && toks.value().value(gpt_id) == 120 && toks.value().value(claude_id) == 240);
         auto eq = store.equity_series(ecid);
         check("engine: equity snapshots for both agents", eq.is_ok() && eq.value().size() == 2);
         check("engine: parse failure did not block round", eq.is_ok() && eq.value().size() == 2 && completed_seq == 1);
@@ -708,6 +722,15 @@ int run_arena_selftest() {
             check("kill: kill_all flattened the book", pos_after.is_ok() && pos_after.value().isEmpty());
             auto c_after = store.competition(ecid);
             check("kill: competition ended", c_after.is_ok() && c_after.value().status == "ended");
+            // The standings of an ended competition: what the account holds after the close.
+            double final_equity = 0;
+            const auto eq_after = store.equity_series(ecid);
+            if (eq_after.is_ok())
+                for (const auto& s : eq_after.value())
+                    if (s.agent_id == gpt_id)
+                        final_equity = s.equity;
+            const auto cash = store.account_balance(ecid, gpt_id);
+            check("kill: closing equity stored", cash.is_ok() && approx(final_equity, cash.value(), 1e-6));
         }
         (void)store.delete_competition_cascade(ecid);
 
@@ -828,6 +851,38 @@ int run_arena_selftest() {
                     kill_event = true;
         check("kill: agent_killed event", kill_event);
 
+        (void)arena_kill_all_sync(eng);
+
+        // Offline after a restart: an open book and no price at all. Nothing is written off, the
+        // kill says what it could not close, and no equity is stored.
+        ArenaConfig ocfg = ecfg;
+        ocfg.name = "__selftest__offline";
+        ocfg.agents = {g};
+        const QString ocid = eng.create_competition(ocfg).value();
+        const QString oaid = store.agents_for(ocid).value()[0].id;
+        PositionRow held;
+        held.competition_id = ocid;
+        held.agent_id = oaid;
+        held.coin = "BTC";
+        held.side = "long";
+        held.qty = 0.04;
+        held.entry_price = 50000;
+        held.leverage = 2;
+        (void)store.upsert_position(held);
+        (void)store.upsert_account(ocid, oaid, 9000);
+        fake_md->fail = true;
+        check("offline: start", eng.start(ocid).is_ok());
+        const auto oview = eng.account_view(oaid);
+        check("offline: the position keeps its value",
+              approx(oview.equity, 10000, 1e-6) && oview.not_current.size() == 1);
+        check("offline: the kill names the open position", arena_kill_agent_sync(eng, oaid).is_err());
+        const auto oseries = store.equity_series(ocid);
+        check("offline: no equity stored", oseries.is_ok() && oseries.value().isEmpty());
+        (void)arena_kill_all_sync(eng);
+        fake_md->fail = false;
+        (void)store.delete_competition_cascade(ocid);
+        check("marks: restart", eng.start(kcid).is_ok());
+
         // Live marks between rounds: shrink the marks cadence and expect at
         // least one marks_updated (fake fetch_mids roundtrip) within 2s.
         int marks_count = 0;
@@ -836,8 +891,13 @@ int run_arena_selftest() {
             loop.quit();
         });
         eng.set_marks_interval_for_test(50);
-        QTimer::singleShot(2000, &loop, &QEventLoop::quit); // watchdog
-        loop.exec();
+        bool waited = false;
+        QTimer::singleShot(2000, &loop, [&]() { // watchdog
+            waited = true;
+            loop.quit();
+        });
+        while (marks_count == 0 && !waited)
+            loop.exec(); // the restart's own round ends it as well
         check("marks: marks_updated fired between rounds", marks_count >= 1);
 
         (void)arena_kill_all_sync(eng);

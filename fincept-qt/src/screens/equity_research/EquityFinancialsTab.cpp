@@ -5,11 +5,15 @@
 
 #include "screens/equity_research/EquityFinancialsView.h"
 #include "services/equity/EquityResearchService.h"
+#include "services/markets/FxRateService.h"
 #include "ui/formatting/FormatWidgets.h"
 
 #include <QDateTime>
+#include <QPointer>
 #include <QVBoxLayout>
 #include <QtConcurrent/QtConcurrent>
+
+#include <cmath>
 
 namespace fincept::screens {
 
@@ -27,6 +31,27 @@ EquityFinancialsTab::EquityFinancialsTab(QWidget* parent) : QWidget(parent) {
         request();
     });
     connect(view_, &EquityFinancialsView::peers_requested, this, &EquityFinancialsTab::request_peers);
+    connect(view_, &EquityFinancialsView::compare_requested, this, &EquityFinancialsTab::load_other);
+    other_watcher_ = new QFutureWatcher<FinBundlePtr>(this);
+    connect(other_watcher_, &QFutureWatcherBase::finished, this, [this]() {
+        const FinBundlePtr b = other_watcher_->result();
+        if (!b || b->symbol != other_symbol_)
+            return;
+        remember(b);
+        view_->set_other(b);
+    });
+    // The market value of a share that trades in another currency than its accounts enters the
+    // scores once the exchange rate is here.
+    connect(&services::FxRateService::instance(), &services::FxRateService::rates_changed, this, [this]() {
+        const FinBundlePtr b = view_->bundle();
+        if (!b || !b->waits_for_rate || b->symbol != current_symbol_ ||
+            !std::isfinite(fin_score_context(b->data, b->info).market_cap))
+            return;
+        raw_ = b->data;
+        info_ = b->info;
+        have_raw_ = true;
+        compute();
+    });
     // A currency / number-format change re-formats what is held (no request).
     ui::formatting::on_format_changed(this, [this]() { view_->refresh_format(); });
 
@@ -36,6 +61,11 @@ EquityFinancialsTab::EquityFinancialsTab(QWidget* parent) : QWidget(parent) {
     // Sector / industry (template, Altman variant), reporting currency and market value.
     connect(&svc, &services::equity::EquityResearchService::info_loaded, this,
             [this](const services::equity::StockInfo& info) {
+                if (info.symbol == other_symbol_ && other_symbol_ != current_symbol_) {
+                    other_info_ = info;
+                    if (other_raw_.symbol == other_symbol_)
+                        compute_other();
+                }
                 if (info.symbol != current_symbol_)
                     return;
                 const bool changed = info.sector != info_.sector || info.industry != info_.industry ||
@@ -50,13 +80,11 @@ EquityFinancialsTab::EquityFinancialsTab(QWidget* parent) : QWidget(parent) {
             [this](const services::equity::LoadFailure& f) { on_load_failed(f); });
     // PEERS: the group the Peers / Valuation tabs load, whoever asked for it.
     connect(&svc, &services::equity::EquityResearchService::peers_loaded, this,
-            [this](const QVector<services::equity::PeerData>& peers) {
-                for (const auto& p : peers)
-                    if (p.symbol.compare(current_symbol_, Qt::CaseInsensitive) == 0) {
-                        peers_pending_ = false;
-                        view_->set_peers(peers);
-                        return;
-                    }
+            [this](const QVector<services::equity::PeerData>& peers, const QStringList& requested) {
+                if (peers.isEmpty() || requested.value(0).compare(current_symbol_, Qt::CaseInsensitive) != 0)
+                    return; // nothing, or the peers of another company (this one may be among them)
+                peers_pending_ = false;
+                view_->set_peers(peers);
             });
     connect(&svc, &services::equity::EquityResearchService::suggested_peers_loaded, this,
             [this](const QString& symbol, const QStringList& peers) {
@@ -102,6 +130,10 @@ void EquityFinancialsTab::set_symbol(const QString& symbol) {
     request();
 }
 
+report::ReportPayload EquityFinancialsTab::report_payload() const {
+    return view_->report_payload();
+}
+
 void EquityFinancialsTab::show_section(const QString& key) {
     view_->show_section(key);
 }
@@ -115,6 +147,11 @@ void EquityFinancialsTab::request() {
 }
 
 void EquityFinancialsTab::on_financials_loaded(services::equity::FinancialsData data) {
+    if (data.symbol == other_symbol_ && other_symbol_ != current_symbol_) {
+        other_raw_ = std::move(data);
+        compute_other();
+        return;
+    }
     if (data.symbol != current_symbol_)
         return;
     // The same payload broadcast again (another tab asked): nothing new to compute.
@@ -133,7 +170,8 @@ void EquityFinancialsTab::compute() {
     // Parsing is done by the service off the GUI thread; the analytics run on a worker too.
     const services::equity::FinancialsData data = raw_;
     const services::equity::StockInfo info = info_;
-    watcher_->setFuture(QtConcurrent::run([data, info]() { return fin_bundle(data, info); }));
+    const fin_an::Context ctx = fin_score_context(data, info);
+    watcher_->setFuture(QtConcurrent::run([data, info, ctx]() { return fin_bundle(data, info, ctx); }));
 }
 
 void EquityFinancialsTab::on_computed() {
@@ -158,6 +196,14 @@ void EquityFinancialsTab::remember(const FinBundlePtr& bundle) {
 }
 
 void EquityFinancialsTab::on_load_failed(const services::equity::LoadFailure& f) {
+    if (f.symbol == other_symbol_ && other_symbol_ != current_symbol_ && f.leg == QLatin1String("Financials")) {
+        view_->set_compare_status(
+            f.code == QLatin1String("no_data")
+                ? tr("%1 files no financial statements that the source has.").arg(f.symbol)
+                : tr("The statements of %1 could not be loaded: %2").arg(f.symbol, f.message.left(200)),
+            true);
+        return;
+    }
     if (f.symbol != current_symbol_)
         return;
     if (f.leg == QLatin1String("Peers")) {
@@ -178,6 +224,67 @@ void EquityFinancialsTab::on_load_failed(const services::equity::LoadFailure& f)
     } else {
         view_->show_error(current_symbol_, f.message, f.code);
     }
+}
+
+// ── The second company ───────────────────────────────────────────────────────
+
+void EquityFinancialsTab::load_other(const QString& text) {
+    const quint64 lookup = ++other_lookup_;
+    const QString typed = text.trimmed().toUpper();
+    if (typed == current_symbol_.toUpper()) {
+        view_->set_compare_status(tr("That is the company itself: name another one."), true);
+        return;
+    }
+    if (memo_.contains(typed)) {
+        fetch_other(typed);
+        return;
+    }
+    view_->set_compare_status(tr("Looking for %1…").arg(text.trimmed()), false);
+    QPointer<EquityFinancialsTab> self = this;
+    services::equity::EquityResearchService::instance().resolve_symbol(
+        text, [self, lookup](bool ok, const services::equity::SymbolResolution& found, const QString& error) {
+            if (!self || self->other_lookup_ != lookup)
+                return;
+            if (!ok) {
+                self->view_->set_compare_status(tr("The company could not be looked up: %1").arg(error.left(200)),
+                                                true);
+            } else if (!found.found) {
+                QStringList near;
+                for (const auto& c : found.candidates)
+                    near << c.symbol;
+                self->view_->set_compare_status(near.isEmpty() ? tr("No company matches \"%1\".").arg(found.query)
+                                                               : tr("No company matches \"%1\". Did you mean %2?")
+                                                                     .arg(found.query, near.join(QStringLiteral(", "))),
+                                                true);
+            } else if (found.resolved_symbol == self->current_symbol_) {
+                self->view_->set_compare_status(tr("That is the company itself: name another one."), true);
+            } else {
+                self->fetch_other(found.resolved_symbol);
+            }
+        });
+}
+
+void EquityFinancialsTab::fetch_other(const QString& symbol) {
+    other_symbol_ = symbol;
+    other_raw_ = {};
+    other_info_ = {};
+    if (const FinBundlePtr b = memo_.value(symbol)) {
+        view_->set_other(b);
+        if (b->fetched_at > 0 && !b->stale && QDateTime::currentSecsSinceEpoch() - b->fetched_at < kQuietRefreshSec)
+            return;
+    } else {
+        view_->set_compare_status(tr("Loading the statements of %1…").arg(symbol), false);
+    }
+    auto& svc = services::equity::EquityResearchService::instance();
+    svc.load_info_only(symbol); // sector and currency
+    svc.fetch_financials(symbol);
+}
+
+void EquityFinancialsTab::compute_other() {
+    const services::equity::FinancialsData data = other_raw_;
+    const services::equity::StockInfo info = other_info_;
+    const fin_an::Context ctx = fin_score_context(data, info);
+    other_watcher_->setFuture(QtConcurrent::run([data, info, ctx]() { return fin_bundle(data, info, ctx); }));
 }
 
 void EquityFinancialsTab::request_peers() {

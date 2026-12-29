@@ -13,6 +13,7 @@
 #include <QDateTime>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLocale>
 #include <QString>
 #include <QTime>
 #include <QTimeZone>
@@ -22,6 +23,16 @@ namespace fincept::trading {
 // IST is a fixed UTC+5:30 offset (India observes no DST).
 inline QTimeZone ist_zone() {
     return QTimeZone(5 * 3600 + 30 * 60); // +19800s
+}
+
+// A broker's Indian wall-clock time ("28-12-2026 09:20:31" with `format` "dd-MM-yyyy HH:mm:ss",
+// month names in English) as ISO 8601 with its offset; empty when it is not one.
+inline QString ist_iso_time(const QString& text, const QString& format) {
+    QDateTime time = QLocale::c().toDateTime(text.trimmed(), format);
+    if (!time.isValid())
+        return {};
+    time.setTimeZone(ist_zone());
+    return time.toString(Qt::ISODate);
 }
 
 // Epoch (seconds) of the next occurrence of HH:MM IST. If that time has already

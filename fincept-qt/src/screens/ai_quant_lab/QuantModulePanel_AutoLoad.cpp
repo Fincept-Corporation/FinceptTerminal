@@ -515,6 +515,8 @@ QString QuantModulePanel::view_signature(const QString& key) const {
             if (!skip.contains(x.key()))
                 sig.insert(x.key(), x.value());
         }
+        if (const QString stamp = series_file_stamp(v.key()); !stamp.isEmpty())
+            sig.insert(QStringLiteral("src_file_stamp"), stamp);
     }
     // Inputs outside every tab (the HFT exchange bar, CFA's data row).
     if (form_memory_) {
@@ -610,7 +612,7 @@ void QuantModulePanel::configure_preview(const ViewState& v) {
     // The inputs a run would use (the view's form, as it stands).
     QList<QPair<QString, QString>> details;
     if (series_source(v.spec.key) && series_ticker_mode(v.spec.key))
-        details.append({tr("Data"), series_symbols(v.spec.key).join(QStringLiteral(", "))});
+        details.append({tr("Data"), series_label(v.spec.key)});
     for (const QString& name : v.input_keys) {
         QWidget* w = text_inputs_.value(name);
         if (!w)
@@ -820,6 +822,7 @@ void QuantModulePanel::execute_view_action(quint64 pane_id, const QString& view,
     run.view = view;
     run.cancel = std::make_shared<std::atomic<bool>>(false);
     run.meta = meta;
+    run.meta.insert(QStringLiteral("inputs"), inputs_shown(view)); // what an export says it was computed with
     if (!run.meta.contains(QStringLiteral("source")) && vit != views_.cend() && page_inputs_are_sample(vit->page))
         run.meta.insert(QStringLiteral("sample"), true);
     else if (run.meta.value(QStringLiteral("custom")).toBool())
@@ -976,6 +979,7 @@ void QuantModulePanel::decorate_result(const QString& command, const QJsonObject
                                 .arg(ui::colors::TEXT_SECONDARY(), ui::fonts::px(-3)));
         results_layout_->insertWidget(0, line);
     }
+    add_result_actions(payload, meta);
 }
 
 // ── Saved-id pickers ─────────────────────────────────────────────────────────

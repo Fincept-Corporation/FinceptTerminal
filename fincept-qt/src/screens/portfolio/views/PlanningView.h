@@ -1,6 +1,7 @@
 // src/screens/portfolio/views/PlanningView.h
 #pragma once
 #include "screens/portfolio/PortfolioTypes.h"
+#include "services/portfolio/PortfolioGoals.h"
 
 #include <QDoubleSpinBox>
 #include <QLabel>
@@ -9,6 +10,8 @@
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QWidget>
+
+class QDateEdit;
 
 namespace fincept::ui {
 class FanChart;
@@ -57,8 +60,8 @@ class PlanningView : public QWidget {
     void recompute_assumptions();
 
     // Monte Carlo wealth-path simulation calibrated to the portfolio's own
-    // mean/vol. Simulates `years` of annual returns ~Normal(mean, vol) on a
-    // balance that also receives `monthly`*12 each year.
+    // mean/vol: annual returns (and one for a last, partial year) on a balance
+    // that also receives `monthly` every month.
     struct McResult {
         double p5 = 0, p50 = 0, p95 = 0; // ending-balance percentiles
         double success_prob = 0;         // fraction of paths reaching `target`
@@ -67,7 +70,7 @@ class PlanningView : public QWidget {
         /// Balance percentiles at the end of each year (index 0 = today), for the fan chart.
         QVector<double> y_p5, y_p25, y_p50, y_p75, y_p95;
     };
-    McResult monte_carlo(double start, double monthly, int years, double mean_annual, double vol_annual,
+    McResult monte_carlo(double start, double monthly, int months, double mean_annual, double vol_annual,
                          double target) const;
 
     // Goals persistence (per-portfolio, SettingsRepository).
@@ -76,6 +79,10 @@ class PlanningView : public QWidget {
     void refresh_goals_list();
     void add_or_update_goal();
     void remove_selected_goal();
+    /// The goal in the input fields.
+    portfolio::SavingsGoal typed_goal() const;
+    /// The return a goal is projected at: its own, else the one typed above the list.
+    double goal_return(const portfolio::SavingsGoal& g) const;
 
     QTabWidget* tabs_ = nullptr;
     int retirement_tab_index_ = -1;
@@ -112,13 +119,13 @@ class PlanningView : public QWidget {
     QLabel* goals_desc_ = nullptr;
     QLineEdit* goal_name_ = nullptr;
     QDoubleSpinBox* goal_target_ = nullptr;
-    QDoubleSpinBox* goal_years_ = nullptr;
+    QDateEdit* goal_due_ = nullptr;
     QDoubleSpinBox* goal_return_ = nullptr;
     QDoubleSpinBox* goal_monthly_ = nullptr;
     QDoubleSpinBox* goal_alloc_pct_ = nullptr; // % of current portfolio earmarked for this goal
     QLabel* l_goal_name_ = nullptr;
     QLabel* l_goal_target_ = nullptr;
-    QLabel* l_goal_years_ = nullptr;
+    QLabel* l_goal_due_ = nullptr;
     QLabel* l_goal_return_ = nullptr;
     QLabel* l_goal_monthly_ = nullptr;
     QLabel* l_goal_alloc_ = nullptr;
@@ -173,18 +180,11 @@ class PlanningView : public QWidget {
     // Savings: assumptions note
     QLabel* sav_assump_note_ = nullptr;
 
-    // A persisted goal.
-    struct Goal {
-        QString name;
-        double target = 0;
-        int years = 0;
-        double monthly = 0;
-        double alloc_pct = 0; // % of portfolio earmarked
-    };
-    QVector<Goal> goals_;
+    QVector<portfolio::SavingsGoal> goals_; ///< as stored
 
     portfolio::PortfolioSummary summary_;
     QString currency_;
+    double preset_scale_ = 1; ///< size of the sample amounts on screen (core::market::currency_scale)
     QVector<portfolio::PortfolioSnapshot> snapshots_;
     portfolio::ComputedMetrics metrics_;
     double hist_cagr_ = 0.0; // derived annualised return (decimal), 0 if unknown

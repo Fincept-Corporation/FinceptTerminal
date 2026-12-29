@@ -42,6 +42,8 @@
 // Win32 job / thread API, POSIX signals and one std::thread per reaped POSIX
 // group); no logger — callers log the outcome.
 
+#include <QList>
+#include <QString>
 #include <QtGlobal>
 
 class QProcess;
@@ -79,6 +81,15 @@ void release_tree(QProcess* proc);
 /// Whether the running child sits in its tree (Windows: inside its job; POSIX:
 /// own session). False before start, after release, or when assignment failed.
 bool tree_owned(const QProcess* proc);
+
+/// The running children whose program lies under `dir`, of all that own_tree()
+/// prepared on the calling thread: who would lose their files if `dir` went.
+QList<QProcess*> running_from(const QString& dir);
+
+/// kill_tree() with a reason the owner can show: stop_reason() returns it from
+/// then on, also in the finished() handler. Empty for a child that ended otherwise.
+void stop_tree(QProcess* proc, const QString& reason);
+QString stop_reason(const QProcess* proc);
 
 // ── Primitives (HarnessLaunch keeps one job per run itself) ────────────────
 

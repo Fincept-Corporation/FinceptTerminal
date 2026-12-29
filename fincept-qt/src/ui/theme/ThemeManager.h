@@ -107,6 +107,12 @@ class ThemeManager : public QObject {
     /// (the FINCEPT_DIRECTION_PALETTE environment variable overrides it).
     void set_direction_palette(DirectionPalette palette, bool persist = true);
     DirectionPalette direction_palette() const { return direction_; }
+    /// Without a choice of the user the colours are the ones their market uses: red for a rise in
+    /// mainland China, Japan, Korea and Taiwan, green elsewhere.
+    void set_direction_automatic(bool persist = true);
+    bool direction_is_automatic() const { return direction_auto_; }
+    /// What "automatic" means now; main.cpp passes it on from the market region.
+    void set_market_direction(DirectionPalette palette);
     /// Settings value for a palette: "GreenUp", "RedUp" or "ColorBlindSafe".
     static QString direction_palette_key(DirectionPalette palette);
     /// Inverse of direction_palette_key (case-insensitive); unknown → GreenUp.
@@ -270,7 +276,10 @@ class ThemeManager : public QObject {
 
     const ThemeTokens* preset_ = &THEME_OBSIDIAN; // preset in effect (base preset + direction palette)
     ThemeTokens current_;                         // preset_ + the user's font
+    void apply_direction(DirectionPalette palette);
     DirectionPalette direction_ = DirectionPalette::GreenUp;
+    bool direction_auto_ = true; // no choice of the user: market_direction_
+    DirectionPalette market_direction_ = DirectionPalette::GreenUp;
     bool direction_restored_ = false; // persisted direction palette has been read
     QString theme_choice_ = QStringLiteral("Dark");
     bool following_system_ = false; // colorSchemeChanged is connected

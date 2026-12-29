@@ -312,18 +312,8 @@ void EquityTradingScreen::on_import_holdings_requested(const QVector<trading::Br
     QObject::disconnect(conn);
 
     // Collect selected rows with their (possibly edited) yfinance tickers.
-    // We carry the broker-native pair (symbol + exchange) alongside the
-    // yfinance form so PortfolioService can route live quote calls through
-    // the broker instead of yfinance for portfolios linked to a connected
-    // account. See migration v022.
-    struct ImportRow {
-        QString symbol;        // yfinance-format ("RELIANCE.NS"). Canonical key.
-        QString broker_symbol; // broker-native ("RELIANCE")
-        QString exchange;      // "NSE" / "BSE" / etc.
-        double quantity = 0;
-        double avg_price = 0;
-    };
-    QVector<ImportRow> rows;
+    // The broker's own symbol and exchange go along: live quotes are asked for under them.
+    QVector<fincept::portfolio::HoldingRow> rows;
     rows.reserve(holdings.size());
     for (int r = 0; r < holdings.size(); ++r) {
         auto* w = table->cellWidget(r, 0);
@@ -333,53 +323,59 @@ void EquityTradingScreen::on_import_holdings_requested(const QVector<trading::Br
         const QString yf = table->item(r, 3)->text().trimmed().toUpper();
         if (yf.isEmpty())
             continue;
-        rows.push_back({yf,
-                        holdings[r].symbol, // broker-native ticker as returned by broker
-                        holdings[r].exchange, holdings[r].quantity, holdings[r].avg_price});
+        if (holdings[r].quantity > 0)
+            rows.push_back(
+                {yf, holdings[r].quantity, holdings[r].avg_price, holdings[r].symbol, holdings[r].exchange, {}, {}});
     }
     if (rows.isEmpty()) {
         QMessageBox::information(this, tr("Import Holdings"), tr("Nothing selected to import."));
         return;
     }
 
-    // Returns how many rows were actually recorded: rows without a quantity are not
-    // sent, and the service refuses a non-positive price or a database error.
-    auto do_add_assets = [rows](const QString& portfolio_id) {
+    // Imported again, the list changes only what differs. Where it cannot be told whether the portfolio's
+    // figures are of this account, the user says so; nothing is recorded until then.
+    const auto import_into = [rows](QWidget* parent, const QString& portfolio_id, const QString& portfolio_name,
+                                    fincept::portfolio::HoldingsSource source) {
+        using fincept::portfolio::HoldingsSource;
         auto& svc = fincept::services::PortfolioService::instance();
-        const QString today = QDate::currentDate().toString(Qt::ISODate);
-        int added = 0;
-        for (const auto& row : rows) {
-            if (row.quantity <= 0 || row.symbol.isEmpty())
-                continue;
-            if (svc.add_asset(portfolio_id, row.symbol, row.quantity, row.avg_price, today, row.broker_symbol,
-                              row.exchange))
-                ++added;
+        constexpr qsizetype kShown = 12;
+        const auto lines = [](const QStringList& all) {
+            QStringList shown = all.mid(0, kShown);
+            if (all.size() > kShown)
+                shown << EquityTradingScreen::tr("… and %1 more").arg(all.size() - kShown);
+            return shown.join(QLatin1Char('\n'));
+        };
+        auto done = svc.import_holdings(portfolio_id, rows, source);
+        if (!done.overlap.isEmpty()) {
+            QMessageBox box(QMessageBox::Question, EquityTradingScreen::tr("Import Holdings"),
+                            EquityTradingScreen::tr("\"%1\" holds some of these already, with other figures:\n\n%2\n\n"
+                                                    "Do they come from this account, or from another one?")
+                                .arg(portfolio_name, lines(done.overlap)),
+                            QMessageBox::NoButton, parent);
+            const auto* same = box.addButton(EquityTradingScreen::tr("This account"), QMessageBox::AcceptRole);
+            const auto* other = box.addButton(EquityTradingScreen::tr("Another account"), QMessageBox::AcceptRole);
+            box.addButton(QMessageBox::Cancel);
+            box.exec();
+            if (box.clickedButton() != same && box.clickedButton() != other)
+                return;
+            done = svc.import_holdings(portfolio_id, rows,
+                                       box.clickedButton() == same ? HoldingsSource::SameAccount
+                                                                   : HoldingsSource::OtherAccount);
         }
-        return added;
-    };
-    // Report what do_add_assets recorded — never just the number of rows ticked.
-    auto report_import = [selected = int(rows.size())](QWidget* parent, int added, const QString& portfolio_name) {
-        if (added <= 0) {
+        if (!done.error.isEmpty()) {
+            LOG_WARN("EquityTrading", logf("Holdings import failed", {{"error", done.details}}));
             QMessageBox::warning(parent, EquityTradingScreen::tr("Import Holdings"),
-                                 EquityTradingScreen::tr("No holdings were imported into \"%1\": the selected rows have "
-                                                         "no quantity or average price, or the portfolio could not "
-                                                         "record them.")
-                                     .arg(portfolio_name));
-        } else if (added < selected) {
-            QMessageBox::information(parent, EquityTradingScreen::tr("Import Holdings"),
-                                     EquityTradingScreen::tr("Imported %1 of %2 selected holdings into \"%3\". The "
-                                                             "other %4 were skipped: no quantity or average price, or "
-                                                             "the portfolio could not record them.")
-                                         .arg(added)
-                                         .arg(selected)
-                                         .arg(portfolio_name)
-                                         .arg(selected - added));
-        } else {
-            QMessageBox::information(parent, EquityTradingScreen::tr("Import Holdings"),
-                                     EquityTradingScreen::tr("Imported %1 holdings into \"%2\".")
-                                         .arg(added)
-                                         .arg(portfolio_name));
+                                 done.error + QLatin1Char('\n') + EquityTradingScreen::tr("Nothing was imported."));
+            return;
         }
+        QString text = EquityTradingScreen::tr("\"%1\": %2 added, %3 increased, %4 unchanged.")
+                           .arg(portfolio_name)
+                           .arg(done.added)
+                           .arg(done.increased)
+                           .arg(done.unchanged);
+        if (!done.notes.isEmpty())
+            text += QStringLiteral("\n\n") + lines(done.notes);
+        QMessageBox::information(parent, EquityTradingScreen::tr("Import Holdings"), text);
     };
 
     if (mode_new->isChecked()) {
@@ -398,17 +394,16 @@ void EquityTradingScreen::on_import_holdings_requested(const QVector<trading::Br
         auto ok_conn = std::make_shared<QMetaObject::Connection>();
         auto fail_conn = std::make_shared<QMetaObject::Connection>();
         auto answered = std::make_shared<bool>(false);
-        *ok_conn = connect(&ps, &fincept::services::PortfolioService::portfolio_created, this,
-                           [self, ok_conn, fail_conn, answered, do_add_assets, report_import,
-                            name](const fincept::portfolio::Portfolio& p) {
-                               if (!self || p.name != name)
-                                   return;
-                               *answered = true;
-                               QObject::disconnect(*ok_conn);
-                               QObject::disconnect(*fail_conn);
-                               const int added = do_add_assets(p.id);
-                               report_import(self, added, p.name);
-                           });
+        *ok_conn =
+            connect(&ps, &fincept::services::PortfolioService::portfolio_created, this,
+                    [self, ok_conn, fail_conn, answered, import_into, name](const fincept::portfolio::Portfolio& p) {
+                        if (!self || p.name != name)
+                            return;
+                        *answered = true;
+                        QObject::disconnect(*ok_conn);
+                        QObject::disconnect(*fail_conn);
+                        import_into(self, p.id, p.name, fincept::portfolio::HoldingsSource::SameAccount);
+                    });
         *fail_conn = connect(&ps, &fincept::services::PortfolioService::operation_failed, this,
                              [self, ok_conn, fail_conn, answered](const QString& portfolio_id, const QString& message) {
                                  // A failed create reports an empty portfolio id.
@@ -444,8 +439,7 @@ void EquityTradingScreen::on_import_holdings_requested(const QVector<trading::Br
             QMessageBox::warning(this, tr("Import Holdings"), tr("Select a portfolio first."));
             return;
         }
-        const int added = do_add_assets(pid);
-        report_import(this, added, existing_combo->currentText());
+        import_into(this, pid, existing_combo->currentText(), fincept::portfolio::HoldingsSource::Unknown);
     }
 }
 

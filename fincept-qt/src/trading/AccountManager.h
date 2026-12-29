@@ -71,6 +71,11 @@ class AccountManager : public QObject {
     // --- Connection state (memory-only) ---
     void set_connection_state(const QString& account_id, ConnectionState state, const QString& error = {});
     ConnectionState connection_state(const QString& account_id) const;
+    // The broker signs this account in but gives it no prices, for the user-readable reason
+    // `why` (no market-data plan, an outage); empty = it does again. Until then a working
+    // session shows as ConnectionState::Error with that reason instead of Connected: nothing
+    // should trade on it.
+    void set_market_data_problem(const QString& account_id, const QString& why);
 
     // --- Built-in paper account (no broker; see BrokerAccount.h) ---
     // The record, without creating anything: paper_portfolio_id is empty until
@@ -144,6 +149,7 @@ class AccountManager : public QObject {
         QString shown_error; // the sentence set as error_message
     };
     mutable QHash<QString, CredReadFailure> cred_read_failed_;
+    QHash<QString, QString> market_data_problems_; // guarded by mutex_
     mutable QMutex mutex_;
     // Built-in paper portfolio id, cached on first lookup (guarded by mutex_).
     mutable QString builtin_portfolio_id_;

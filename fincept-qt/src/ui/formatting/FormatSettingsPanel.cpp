@@ -4,6 +4,7 @@
 
 #include "ui/formatting/CurrencyOverrideModel.h"
 #include "ui/formatting/CurrencyTable.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/formatting/FormatSettings.h"
 #include "ui/formatting/FormatWidgets.h"
 #include "ui/formatting/NumberFormat.h"
@@ -118,6 +119,12 @@ QVector<FmtPanelCell> fmtpanel_preview_cells() {
                   number(12345678.0, 0) + QStringLiteral(" INR")});
     cells.append({fmtpanel_tr("Crypto price"), price_with_symbol(0.00001234, InstrumentFmt{QStringLiteral("USD")}),
                   QStringLiteral("SHIB-USD") + dot + money_precise(0.00001234 * 2500000.0, QStringLiteral("USDT"))});
+
+    // Something with an exchange of its own: "Exchange time" differs from the other choices.
+    const QDateTime traded(QDate(2026, 11, 16), QTime(19, 32), QTimeZone(QTimeZone::UTC));
+    const QTimeZone new_york("America/New_York");
+    cells.append({fmtpanel_tr("Trade in New York"), date_time(traded, DateStyle::Medium, false, new_york),
+                  zone_name(display_zone(new_york), traded)});
     return cells;
 }
 
@@ -390,10 +397,29 @@ QString FormatSettingsPanel::section_title() {
 }
 
 QStringList FormatSettingsPanel::search_keywords() {
-    return {tr("currency"),      tr("number format"), tr("symbol"),        tr("locale"),     tr("decimal"),
-            tr("lakh"),          tr("crore"),         tr("grouping"),      tr("negative"),   tr("parentheses"),
-            tr("pence"),         tr("minor unit"),    tr("exchange rate"), tr("FX"),         tr("display currency"),
-            tr("thousands separator"), tr("ISO code"), tr("stale")};
+    return {tr("currency"),
+            tr("number format"),
+            tr("symbol"),
+            tr("locale"),
+            tr("decimal"),
+            tr("lakh"),
+            tr("crore"),
+            tr("grouping"),
+            tr("negative"),
+            tr("parentheses"),
+            tr("pence"),
+            tr("minor unit"),
+            tr("exchange rate"),
+            tr("FX"),
+            tr("display currency"),
+            tr("thousands separator"),
+            tr("ISO code"),
+            tr("stale"),
+            tr("time zone"),
+            tr("clock"),
+            tr("12-hour"),
+            tr("24-hour"),
+            tr("exchange time")};
 }
 
 QWidget* FormatSettingsPanel::build_section(QVBoxLayout* root, const QString& title, QGridLayout** grid) {
@@ -587,13 +613,64 @@ void FormatSettingsPanel::build_numbers_section(QVBoxLayout* root) {
     });
 
     compact_ = fmtpanel_combo(this);
-    compact_->addItem(tr("Automatic (by currency)"), int(Compact::Auto));
+    compact_->addItem(tr("Automatic (by language and currency)"), int(Compact::Auto));
     compact_->addItem(tr("K, M, B, T"), int(Compact::KMB));
     compact_->addItem(tr("Lakh, Crore"), int(Compact::LakhCrore));
+    compact_->addItem(tr("Ten thousands (万, 亿)"), int(Compact::Myriad));
     add_row(g, tr("Large numbers"), compact_);
     connect(compact_, &QComboBox::activated, this, [this](int idx) {
         FormatSettings::instance().set_compact_scheme(Compact(compact_->itemData(idx).toInt()));
     });
+}
+
+void FormatSettingsPanel::build_time_section(QVBoxLayout* root) {
+    QGridLayout* g = nullptr;
+    build_section(root, tr("DATES AND TIMES"), &g);
+
+    time_zone_ = fmtpanel_combo(this);
+    time_zone_->setEditable(true);
+    time_zone_->setInsertPolicy(QComboBox::NoInsert);
+    time_zone_->setMinimumContentsLength(18);
+    time_zone_->addItem(QString(), QStringLiteral("local")); // text set by sync_from_settings()
+    time_zone_->addItem(tr("Exchange time"), QStringLiteral("exchange"));
+    time_zone_->addItem(QStringLiteral("UTC"), QStringLiteral("utc"));
+    time_zone_->insertSeparator(time_zone_->count());
+    for (const QString& id : zone_ids_to_pick())
+        time_zone_->addItem(QString(id).replace(QLatin1Char('_'), QLatin1Char(' ')), id);
+    if (auto* completer = time_zone_->completer()) {
+        completer->setCompletionMode(QCompleter::PopupCompletion);
+        completer->setFilterMode(Qt::MatchContains);
+        completer->setCaseSensitivity(Qt::CaseInsensitive);
+    }
+    add_row(
+        g, tr("Time zone"), time_zone_,
+        tr("The zone that dates and times are shown in. \"Exchange time\" is for what belongs to one exchange, such "
+           "as an order or a trading chart; everything else then shows this computer's time. The date of a daily "
+           "bar is the same in every zone. A trading chart can have a zone of its own: the menu beside its "
+           "timeframes."));
+    connect(time_zone_, &QComboBox::activated, this, [this](int idx) {
+        auto& settings = FormatSettings::instance();
+        const QString choice = time_zone_->itemData(idx).toString();
+        if (choice == QLatin1String("local"))
+            settings.set_timezone_mode(TimeZoneMode::Local);
+        else if (choice == QLatin1String("exchange"))
+            settings.set_timezone_mode(TimeZoneMode::Exchange);
+        else if (choice == QLatin1String("utc"))
+            settings.set_timezone_mode(TimeZoneMode::UTC);
+        else if (!choice.isEmpty())
+            settings.set_fixed_timezone(choice.toUtf8());
+    });
+    // Text that is no zone is not kept: the field says what is in use.
+    connect(time_zone_->lineEdit(), &QLineEdit::editingFinished, this,
+            [this]() { time_zone_->lineEdit()->setText(time_zone_->itemText(time_zone_->currentIndex())); });
+
+    clock_ = fmtpanel_combo(this);
+    clock_->addItem(tr("24-hour (14:30)"), int(HourCycle::H24));
+    clock_->addItem(tr("12-hour (2:30 PM)"), int(HourCycle::H12));
+    clock_->addItem(tr("As the number locale writes it"), int(HourCycle::Locale));
+    add_row(g, tr("Clock"), clock_);
+    connect(clock_, &QComboBox::activated, this,
+            [this](int idx) { FormatSettings::instance().set_hour_cycle(HourCycle(clock_->itemData(idx).toInt())); });
 }
 
 void FormatSettingsPanel::build_fx_section(QVBoxLayout* root) {
@@ -782,15 +859,16 @@ void FormatSettingsPanel::ensure_built() {
     build_currency_section(bl);
     if (mode_ == Mode::Full) {
         build_numbers_section(bl);
+        build_time_section(bl);
         build_fx_section(bl);
         build_overrides_section(bl);
         auto* reset_row = new QHBoxLayout;
         reset_ = new QPushButton(tr("Reset to defaults"), body_);
         reset_->setAutoDefault(false);
-        reset_->setAccessibleName(tr("Reset currency and number format settings to defaults"));
+        reset_->setAccessibleName(tr("Reset currency, number and time settings to defaults"));
         connect(reset_, &QPushButton::clicked, this, [this]() {
             if (QMessageBox::question(this, tr("Reset to defaults"),
-                                      tr("Reset every currency and number format setting, including your "
+                                      tr("Reset every currency, number, date and time setting, including your "
                                          "per-currency symbols, to the defaults?")) == QMessageBox::Yes)
                 reset_settings();
         });
@@ -948,6 +1026,38 @@ void FormatSettingsPanel::sync_from_settings() {
     set_combo(compact_, int(v.compact));
 
     {
+        const QSignalBlocker block(time_zone_);
+        time_zone_->setItemText(0,
+                                tr("This computer \u2014 %1")
+                                    .arg(zone_name(QTimeZone(QTimeZone::LocalTime), QDateTime::currentDateTimeUtc())));
+        int idx = -1;
+        switch (v.tz_mode) {
+            case TimeZoneMode::Local:
+                idx = 0;
+                break;
+            case TimeZoneMode::Exchange:
+                idx = time_zone_->findData(QStringLiteral("exchange"));
+                break;
+            case TimeZoneMode::UTC:
+                idx = time_zone_->findData(QStringLiteral("utc"));
+                break;
+            case TimeZoneMode::Fixed: {
+                const QString id = QString::fromLatin1(v.fixed_tz);
+                idx = time_zone_->findData(id);
+                if (idx < 0) { // a second name of a zone, set on another computer
+                    time_zone_->addItem(QString(id).replace(QLatin1Char('_'), QLatin1Char(' ')), id);
+                    idx = time_zone_->count() - 1;
+                }
+                break;
+            }
+        }
+        time_zone_->setCurrentIndex(idx);
+        if (!time_zone_->lineEdit()->hasFocus())
+            time_zone_->lineEdit()->setText(time_zone_->itemText(idx));
+    }
+    set_combo(clock_, int(v.hour_cycle));
+
+    {
         const QSignalBlocker block(stale_minutes_);
         if (!stale_minutes_->hasFocus() && !stale_debounce_->isActive())
             stale_minutes_->setValue(v.fx_stale_minutes);
@@ -973,13 +1083,7 @@ void FormatSettingsPanel::commit_stale_minutes() {
 }
 
 void FormatSettingsPanel::reset_settings() {
-    auto& fs = FormatSettings::instance();
-    const FormatSettings::Values cur = fs.values();
-    FormatSettings::Values v; // every default ...
-    v.tz_mode = cur.tz_mode;  // ... except the time zone and clock, which this panel does not show
-    v.fixed_tz = cur.fixed_tz;
-    v.hour_cycle = cur.hour_cycle;
-    fs.set_values(v);
+    FormatSettings::instance().set_values(FormatSettings::Values{});
 }
 
 // ── Fit ─────────────────────────────────────────────────────────────────────

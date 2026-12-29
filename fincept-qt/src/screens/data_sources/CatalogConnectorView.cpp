@@ -2,6 +2,7 @@
 
 #include "screens/data_sources/CatalogConnectorView.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "screens/data_sources/ConnectorParamForm.h"
 #include "services/connectors/ConnectorCatalog.h"
 #include "ui/widgets/AutoLoadGate.h"
@@ -239,9 +240,12 @@ void CatalogConnectorView::show_connector(const QString& name) {
     title_->setText(c->title);
     // agents: a run of a connector that needs an API key can spend a paid / metered quota
     run_btn_->setProperty("fincept_agent_risk", c->key_required ? QVariant(QStringLiteral("spend")) : QVariant());
-    meta_->setText(QStringLiteral("%1 · %2 · %3").arg(c->category, c->region, c->script));
-    desc_->setText(c->description.isEmpty() ? tr("No description.") : c->description);
-    broken_->setText(c->broken.isEmpty() ? QString() : tr("Upstream problem when last checked: %1").arg(c->broken));
+    meta_->setText(
+        QStringLiteral("%1 · %2 · %3").arg(i18n::catalog_text(c->category), i18n::catalog_text(c->region), c->script));
+    desc_->setText(c->description.isEmpty() ? tr("No description.") : i18n::catalog_text(c->description));
+    broken_->setText(c->broken.isEmpty()
+                         ? QString()
+                         : tr("Upstream problem when last checked: %1").arg(i18n::catalog_text(c->broken)));
     broken_->setVisible(!c->broken.isEmpty());
     {
         const QSignalBlocker block(command_box_);
@@ -295,7 +299,7 @@ void CatalogConnectorView::show_broken_page() {
     spec.glyph = QStringLiteral("×");
     spec.glyph_tone = fincept::ui::EmptyState::Tone::Neutral;
     spec.title = tr("Not working upstream");
-    spec.message = c->broken;
+    spec.message = i18n::catalog_text(c->broken);
     spec.note = tr("Checked when the catalogue was built — RUN still tries, in case it works again.");
     spec.note_tone = fincept::ui::EmptyState::Tone::Info;
     spec.secondary = tr("RUN ANYWAY");
@@ -393,8 +397,9 @@ void CatalogConnectorView::update_key_line() {
             look = "warn";
             break;
     }
-    if (!c->key_note.isEmpty())
-        text += QStringLiteral(" — ") + c->key_note;
+    const QString note = i18n::catalog_text(c->key_note);
+    if (!note.isEmpty() && !text.contains(note)) // key_requirement_text() ends with it
+        text += QStringLiteral(" — ") + note;
     key_line_->setText(text);
     set_look(key_line_, look);
     add_key_btn_->setVisible(!c->env_keys.isEmpty());
@@ -459,7 +464,7 @@ void CatalogConnectorView::rebuild_inputs() {
             connect(edit, &QLineEdit::returnPressed, this, [this]() { start_run(false); });
             input = edit;
         }
-        QString tip = f.type == QLatin1String("text") ? QString() : tr("Type: %1").arg(f.type);
+        QString tip = f.type == QLatin1String("text") ? QString() : tr("Type: %1").arg(i18n::catalog_text(f.type));
         if (!f.default_value.isEmpty())
             tip += (tip.isEmpty() ? QString() : QStringLiteral(" · ")) + tr("default %1").arg(f.default_value);
         if (f.variadic)
@@ -638,10 +643,12 @@ void CatalogConnectorView::show_idle() {
         secondary_ = ErrorAction::None;
     } else {
         spec = fincept::ui::EmptyState::preview_spec(
-            tr("Run %1").arg(command_), c->description.isEmpty() ? tr("Fetches rows from %1.").arg(c->title) : c->description,
+            tr("Run %1").arg(command_),
+            c->description.isEmpty() ? tr("Fetches rows from %1.").arg(c->title) : i18n::catalog_text(c->description),
             tr("RUN"),
-            c->env_keys.isEmpty() ? tr("Runs %1 on this computer · results are cached").arg(c->script)
-                                  : tr("Uses your %1 key · results are cached").arg(c->env_keys.join(QStringLiteral(", "))),
+            c->env_keys.isEmpty()
+                ? tr("Runs %1 on this computer · results are cached").arg(c->script)
+                : tr("Uses your %1 key · results are cached").arg(c->env_keys.join(QStringLiteral(", "))),
             fincept::ui::EmptyState::Tone::Info, fincept::ui::LoadingSkeleton::Shape::Table);
         primary_ = ErrorAction::Retry;
         secondary_ = ErrorAction::None;

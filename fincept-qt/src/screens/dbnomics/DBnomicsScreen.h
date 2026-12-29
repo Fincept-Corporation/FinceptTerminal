@@ -26,6 +26,7 @@ namespace fincept::screens {
 class DBnomicsSelectionPanel;
 class DBnomicsChartWidget;
 class DBnomicsDataTable;
+class SeriesInsightView;
 
 /// DBnomics explorer: providers → datasets → series on the left, the SINGLE chart + observation
 /// table or the COMPARE grid on the right.
@@ -132,6 +133,7 @@ class DBnomicsScreen : public QWidget, public IStatefulScreen, public ISectionLi
     // SINGLE page: content (chart + table) | skeleton | designed state (empty / failed)
     QStackedWidget* single_stack_ = nullptr;
     QWidget* single_content_ = nullptr;
+    SeriesInsightView* insight_ = nullptr; // is single_content_: chart + table, or the series in context
     ui::LoadingSkeleton* single_skeleton_ = nullptr;
     ui::EmptyState* single_state_ = nullptr;
     bool single_failed_ = false;    // the pending selection failed with nothing else on the chart

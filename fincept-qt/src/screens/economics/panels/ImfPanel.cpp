@@ -3,6 +3,9 @@
 #include "screens/economics/panels/ImfPanel.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
+#include "screens/economics/panels/EconComparable.h"
+#include "screens/economics/panels/EconTableAnalysis.h"
 #include "services/economics/EconomicsService.h"
 
 #include <QDate>
@@ -41,6 +44,9 @@ static const QList<QPair<QString, QString>> kImfIndicators = {
     {"Population (millions)", "LP"},
 };
 
+// Not from the World Economic Outlook but from the IMF's history of public finances: no projections.
+static const QStringList kImfPublicFinances = {"rev", "exp", "pb"};
+
 // Curated country list
 static const QList<QPair<QString, QString>> kImfCountries = {
     {"All Countries", ""}, {"United States", "USA"},  {"China", "CHN"},       {"Japan", "JPN"},
@@ -48,6 +54,8 @@ static const QList<QPair<QString, QString>> kImfCountries = {
     {"Brazil", "BRA"},     {"Canada", "CAN"},         {"South Korea", "KOR"}, {"Australia", "AUS"},
     {"Russia", "RUS"},     {"Mexico", "MEX"},         {"Indonesia", "IDN"},   {"Saudi Arabia", "SAU"},
     {"Turkey", "TUR"},     {"Netherlands", "NLD"},    {"Switzerland", "CHE"}, {"Argentina", "ARG"},
+    {"Italy", "ITA"},      {"Spain", "ESP"},          {"Hong Kong", "HKG"},   {"Taiwan", "TWN"},
+    {"Vietnam", "VNM"},    {"Singapore", "SGP"},      {"Malaysia", "MYS"},
 };
 
 } // namespace
@@ -81,10 +89,8 @@ ImfPanel::ImfPanel(QWidget* parent) : EconPanelBase(kImfSourceId, kImfColor, par
 
     indicator_list_ = new QListWidget;
     indicator_list_->setStyleSheet(list_style());
-    for (const auto& pair : kImfIndicators) {
-        auto* item = new QListWidgetItem(pair.first, indicator_list_);
-        item->setData(Qt::UserRole, pair.second);
-    }
+    for (const auto& pair : kImfIndicators)
+        add_choice(indicator_list_, pair.first, pair.second);
     indicator_list_->setCurrentRow(0);
     lvl->addWidget(indicator_list_, 1);
 
@@ -111,13 +117,12 @@ void ImfPanel::build_controls(QHBoxLayout* thl) {
     country_lbl_->setObjectName(QStringLiteral("econCtrlLabel"));
     country_combo_ = new QComboBox;
     for (const auto& pair : kImfCountries)
-        country_combo_->addItem(pair.first, pair.second);
+        add_choice(country_combo_, pair.first, pair.second);
     country_combo_->setMinimumHeight(26);
     country_combo_->setMinimumWidth(140);
-    // Default: one country — a series with a chart and stat cards; "All Countries" stays available.
-    const int usa = country_combo_->findData(QStringLiteral("USA"));
-    if (usa >= 0)
-        country_combo_->setCurrentIndex(usa);
+    // Default: the user's own country — a series with a chart and stat cards; "All Countries" stays
+    // available, and is what a country outside this short list starts with.
+    country_combo_->setCurrentIndex(qMax(0, country_combo_->findData(core::market::data_country_iso3())));
     thl->addWidget(country_lbl_);
     thl->addWidget(country_combo_);
 }
@@ -167,14 +172,13 @@ void ImfPanel::on_result(const QString& request_id, const services::EconomicsRes
         const QString country = cut > 0 ? tail.mid(cut + 1) : QString();
 
         QString indicator_name = code;
-        for (int i = 0; i < indicator_list_->count(); ++i) {
-            if (indicator_list_->item(i)->data(Qt::UserRole).toString() == code) {
-                indicator_name = indicator_list_->item(i)->text();
-                break;
-            }
-        }
-        const int country_idx = country_combo_->findData(country);
-        const QString country_name = country_idx >= 0 ? country_combo_->itemText(country_idx) : country;
+        for (const auto& pair : kImfIndicators)
+            if (pair.second == code)
+                indicator_name = pair.first;
+        QString country_name = country;
+        for (const auto& pair : kImfCountries)
+            if (pair.second == country)
+                country_name = pair.first;
 
         const QJsonArray rows = flatten_pivot(values, code, country);
         const QString title = indicator_name + (country.isEmpty() ? tr(" — All Countries") : " — " + country_name);
@@ -187,11 +191,18 @@ void ImfPanel::on_result(const QString& request_id, const services::EconomicsRes
         // projections, not observations. They stay in the table (flagged) but never become "LATEST".
         SeriesMeta meta;
         meta.frequency = tr("Annual");
-        meta.stats_cutoff = QDate(QDate::currentDate().year() - 1, 12, 31);
-        meta.note = tr("Years from %1 on are IMF WEO projections").arg(QDate::currentDate().year());
+        if (kImfPublicFinances.contains(code)) {
+            meta.source = tr("IMF — Public Finances in Modern History (DataMapper)");
+        } else {
+            const int first_projection = econ_table::weo_first_projection_year(QDate::currentDate());
+            meta.stats_cutoff = QDate(first_projection - 1, 12, 31);
+            meta.note = tr("Years from %1 on are IMF WEO projections").arg(first_projection);
+        }
         const int open = static_cast<int>(indicator_name.lastIndexOf(QLatin1Char('(')));
         if (open > 0 && indicator_name.endsWith(QLatin1Char(')')))
             meta.units = indicator_name.mid(open + 1, indicator_name.size() - open - 2);
+        if (country.isEmpty()) // the table shows ten years; COMPARE asks for five and ten years ago
+            meta.history = econ_table::yearly_history(values[code].toObject());
         set_series_meta(meta);
         display(rows, title);
         LOG_DEBUG("ImfPanel", QString("Displayed %1 rows").arg(rows.size()));
@@ -217,7 +228,7 @@ QJsonArray ImfPanel::flatten_pivot(const QJsonObject& values, const QString& ind
     std::sort(years.begin(), years.end());
 
     // WEO: the current year and later are projections.
-    const int first_projection_year = QDate::currentDate().year();
+    const int first_projection_year = econ_table::weo_first_projection_year(QDate::currentDate());
     if (country_filter.isEmpty()) {
         // Wide format: one row per country, columns = years (last 10). Projection years are marked
         // in the column header ("2027 (proj.)") so they can't be read as reported data.

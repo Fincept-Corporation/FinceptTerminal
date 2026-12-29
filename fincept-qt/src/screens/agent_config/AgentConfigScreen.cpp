@@ -175,7 +175,8 @@ void AgentConfigScreen::build_command_bar() {
     command_bar_->add_toggle(QStringLiteral("inspect"), tr("INSPECT"), true, {},
                              tr("Show or hide the run inspector on the right"), 55);
     command_bar_->add_action(QStringLiteral("settings"), tr("SETTINGS"), {},
-                             tr("Concurrency, notifications and the workspace folder of coding-agent runs"),
+                             tr("Concurrency, notifications and the workspace folder of coding-agent runs, and the "
+                                "cost cap of agentic tasks"),
                              ui::ScreenCommandBar::Role::Normal, 40);
     command_bar_->add_action(QStringLiteral("agent_connect"), tr("AGENT CONNECT ›"), {},
                              tr("Settings › AI Agents: install, sign in and CHECK CONNECTIONS of coding agents"),
@@ -339,6 +340,7 @@ QWidget* AgentConfigScreen::ensure_section(const QString& section) {
     if (section == QLatin1String(sec::kAgents)) {
         agents_panel_ = new AgentsViewPanel(centre_stack_);
         agents_panel_->set_list_visible(false); // the rail is the agent list
+        connect(agents_panel_, &AgentsViewPanel::run_model_changed, this, &AgentConfigScreen::update_status);
         w = agents_panel_;
     } else if (section == QLatin1String(sec::kCreate)) {
         create_panel_ = new CreateAgentPanel(centre_stack_);

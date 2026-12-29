@@ -37,6 +37,16 @@ class InputMemory;
 class SymbolSearchBox;
 } // namespace fincept::ui
 
+namespace fincept::services {
+struct HistoryPoint;
+}
+namespace fincept::services::quant {
+struct CsvSeries;
+}
+namespace fincept::report {
+struct ReportPayload;
+}
+
 namespace fincept::screens {
 
 /// Dynamic panel for a single AI Quant Lab module.
@@ -283,18 +293,24 @@ class QuantModulePanel : public QWidget {
     QHash<int, SavedIdList> saved_ids_;
     bool saved_ids_watch_ = false; ///< listening for trains / backtests of other panels
 
-    // ── D1 series source (QuantModulePanel_Series.cpp) ──
-    /// The real-data source of the view being built: Source (Ticker / Custom series), the ticker(s)
-    /// (shared symbol search) and the period. Paste boxes marked with mark_series_input() become the
+    // ── D1 series source (QuantModulePanel_Series.cpp, _SeriesOwn.cpp) ──
+    /// The real-data source of the view being built: Source (ticker, pasted values, CSV file,
+    /// portfolio, watchlist) with its inputs. Paste boxes marked with mark_series_input() become the
     /// "Custom series" alternative.
     void add_series_source(QWidget* page, QVBoxLayout* layout, SeriesShape shape,
                            const QString& second_label = QString());
     void mark_series_input(QLineEdit* edit, SeriesKind kind, int role = 0);
-    /// A widget of the view that belongs to one source only: shown in Ticker mode (`ticker_only`, e.g.
-    /// "with a ticker, the signal is …") or only with a Custom series (an input a ticker run ignores).
+    /// A widget of the view that belongs to one kind of source: shown when the run computes its series
+    /// (`ticker_only`, e.g. "with a ticker, the signal is …") or only with a Custom series (an input
+    /// the other sources ignore).
     void mark_series_widget(QWidget* widget, bool ticker_only);
-    /// What a run reads from text input `key`: the downloaded series in Ticker mode, else the box text.
+    /// Inputs of the view belong to the symbols by position ("view 1, view 2 …"): none is left out.
+    void mark_series_order_matters();
+    /// What a run reads from text input `key`: the box text with a Custom series, else the series read
+    /// for the run.
     QString series_text(const QString& key) const;
+    /// Days a year holds of what the input `key` is computed from: 365 for coins, which trade at weekends, else 252.
+    int series_days_per_year(const QString& key) const;
 
     // internals
     struct SeriesSource;
@@ -343,17 +359,44 @@ class QuantModulePanel : public QWidget {
     /// Renders one module result into results_layout_ (shared by the pane and untagged replies).
     void render_result(const QString& command, const QJsonObject& payload);
     void decorate_result(const QString& command, const QJsonObject& payload, const QJsonObject& meta);
+    // CSV and ADD TO REPORT above every result (QuantModulePanel_Export.cpp)
+    void add_result_actions(const QJsonObject& data, const QJsonObject& meta);
+    void save_result_csv(const QJsonObject& data, const QJsonObject& meta);
+    fincept::report::ReportPayload result_report(const QJsonObject& meta) const;
+    QString result_title() const;
+    QJsonArray inputs_shown(const QString& view) const; ///< [[label, value], …] of the view's visible inputs
     bool page_inputs_are_sample(const QWidget* page) const;
     void set_view_buttons_busy(const QString& pane_view, bool busy);
     void qlib_dataset_known(); ///< the dataset bar's probe answered (waiting runs go on)
     void apply_qlib_defaults_to_view(const QString& key);
     // series internals (QuantModulePanel_Series.cpp)
+    using SeriesThen = std::function<void(const QJsonObject& meta)>;
+    using SeriesBars = QHash<QString, QVector<fincept::services::HistoryPoint>>; ///< symbol → daily bars
     SeriesSource* series_source(const QString& view) const;
+    /// True when a run computes its series (every source but the pasted Custom series).
     bool series_ticker_mode(const QString& view) const;
     void sync_series_mode(const QString& view);
     QStringList series_symbols(const QString& view) const;
     QString series_default_symbol();
-    void fetch_series(quint64 pane_id, const QString& view, std::function<void(const QJsonObject& meta)> then);
+    void fetch_series(quint64 pane_id, const QString& view, SeriesThen then);
+    /// Daily bars of `symbols`. `done` gets what arrived: with `all_needed` a symbol without prices
+    /// fails the run instead.
+    void download_bars(quint64 pane_id, const QStringList& symbols, const QString& period, bool all_needed,
+                       std::function<void(const SeriesBars& bars)> done);
+    /// `symbols` on the days all of them have, oldest first.
+    static std::shared_ptr<SeriesData> align_bars(const QStringList& symbols, const SeriesBars& bars);
+    // The user's own data (QuantModulePanel_SeriesOwn.cpp)
+    void add_own_series_inputs(const std::shared_ptr<SeriesSource>& src, QWidget* page, QVBoxLayout* layout);
+    void show_series_file(SeriesSource& src, const fincept::services::quant::CsvSeries& file, bool picked);
+    void show_own_list(const QString& view);
+    QString series_label(const QString& view) const;      ///< what the source is set to, in a few words
+    QString series_file_stamp(const QString& view) const; ///< changes when the chosen CSV file does
+    QString second_series_symbol(const SeriesSource& src) const;
+    void fetch_own_series(quint64 pane_id, const QString& view, SeriesThen then);
+    void fetch_file_series(quint64 pane_id, const QString& view, const QString& second, SeriesThen then);
+    void fetch_list_series(quint64 pane_id, const QString& view, const QString& second, SeriesThen then);
+    void series_ready(quint64 pane_id, const QString& view, const std::shared_ptr<SeriesData>& data,
+                      const QString& source, const SeriesThen& then);
     void cancel_series_fetch(quint64 pane_id);
     QString format_series(const SeriesData& d, SeriesKind kind, int role) const;
     QStringList series_signature_skip(const QString& view) const;

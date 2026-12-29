@@ -84,7 +84,7 @@ def check_edgar_available():
 # uses) wins when the host or the user sets it; otherwise the product's role address is
 # declared - the same identity scripts/Analytics/corporateFinance/deal_database/deal_scanner.py
 # sends. Never a person's address.
-DEFAULT_SEC_IDENTITY = "Fincept Terminal support@fincept.in"
+DEFAULT_SEC_IDENTITY = "Fincept Terminal support@finceptterminal.ai"
 
 
 def resolve_sec_identity(identity: Optional[str] = None) -> str:

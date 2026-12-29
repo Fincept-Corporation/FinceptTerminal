@@ -68,10 +68,14 @@ QStringList valuation_currencies(const ValuationInputs& in) {
     QStringList out;
     for (const auto& a : in.assets) {
         const auto it = in.quotes.constFind(a.symbol);
-        const QString ccy =
-            core::market::major_currency(pvd::val_price_currency(a, it == in.quotes.constEnd() ? nullptr : &*it, base));
-        if (!ccy.isEmpty() && ccy != base && !out.contains(ccy))
-            out.append(ccy);
+        QStringList ccys{core::market::major_currency(
+            pvd::val_price_currency(a, it == in.quotes.constEnd() ? nullptr : &*it, base))};
+        if (in.ledger)
+            for (const auto& l : in.ledger->positions.value(a.symbol.toUpper()).lots)
+                ccys.append(l.currency);
+        for (const QString& ccy : ccys)
+            if (!ccy.isEmpty() && ccy != base && !out.contains(ccy))
+                out.append(ccy);
     }
     if (in.ledger) {
         for (auto it = in.ledger->cash.constBegin(); it != in.ledger->cash.constEnd(); ++it) {
@@ -88,6 +92,7 @@ PortfolioSummary value_portfolio(const ValuationInputs& in) {
     s.portfolio = in.portfolio;
     const QString base = base_currency_of(in.portfolio);
     s.base_currency = base;
+    s.cost_at_spot = in.cost_fx_basis == CostFxBasis::CurrentSpot;
     s.total_positions = static_cast<int>(in.assets.size());
     s.last_updated = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
     s.holdings.reserve(in.assets.size());
@@ -134,30 +139,42 @@ PortfolioSummary value_portfolio(const ValuationInputs& in) {
             h.realized_pnl = lp->realized_base;
             h.dividends = lp->dividends_base;
         }
-        const bool explained = lp && !lp->lots.isEmpty() && !lp->mixed_currency && lp->currency == h.currency &&
+        const bool explained = lp && !lp->lots.isEmpty() &&
                                std::abs(lp->quantity - a.quantity) <= std::max(1e-9, std::abs(a.quantity) * 1e-6);
         h.ledger_explained = explained;
+        QString no_rate = h.fx_ok ? QString() : h.currency; // what cannot be converted yet
+        double cost_at_spot = 0;
+        bool purchase_rates_known = explained;
         if (explained) {
-            h.cost_basis_local = lp->cost_local;
-            h.avg_buy_price = a.quantity > 0 ? lp->cost_local / a.quantity * divisor : 0.0;
             h.open_lots = static_cast<int>(lp->lots.size());
-            for (const auto& l : lp->lots)
+            QStringList paid_in;
+            for (const auto& l : lp->lots) {
+                const QString ccy = l.currency.isEmpty() ? lp->currency : l.currency;
+                const double at_spot = l.cost_local * pvd::val_spot(in, ccy, base);
+                const double recorded = pvd::val_finite(l.cost_base) ? l.cost_base : at_spot;
+                cost_at_spot += at_spot;
+                h.recorded_cost_basis += recorded;
+                purchase_rates_known = purchase_rates_known && pvd::val_finite(l.cost_base);
+                if (no_rate.isEmpty() && !pvd::val_finite(s.cost_at_spot ? at_spot : recorded))
+                    no_rate = ccy;
+                if (ccy != h.currency && !paid_in.contains(ccy))
+                    paid_in.append(ccy);
                 if (l.long_term)
                     h.long_term_quantity += l.quantity;
-            if (in.cost_fx_basis == CostFxBasis::CurrentSpot) {
-                h.cost_basis = h.fx_ok ? h.cost_basis_local * h.fx_rate : kAbsent;
-                h.cost_fx_historical = false;
-            } else if (pvd::val_finite(lp->cost_base)) {
-                h.cost_basis = lp->cost_base;
-                h.cost_fx_historical = true;
-            } else {
-                h.cost_basis = h.fx_ok ? h.cost_basis_local * h.fx_rate : kAbsent;
             }
+            h.paid_in = paid_in.join(QStringLiteral(", "));
         } else {
             h.avg_buy_price = a.avg_buy_price;
             h.cost_basis_local = core::market::to_major_units(a.quantity * a.avg_buy_price, h.price_currency);
-            h.cost_basis = h.fx_ok ? h.cost_basis_local * h.fx_rate : kAbsent;
+            cost_at_spot = h.recorded_cost_basis = h.cost_basis_local * h.fx_rate;
         }
+        h.cost_basis = s.cost_at_spot ? cost_at_spot : h.recorded_cost_basis;
+        h.cost_fx_historical = purchase_rates_known && h.paid_in.isEmpty() && !s.cost_at_spot;
+        if (explained) {
+            h.cost_basis_local = h.paid_in.isEmpty() ? lp->cost_local : h.cost_basis / h.fx_rate;
+            h.avg_buy_price = a.quantity > 0 ? h.cost_basis_local / a.quantity * divisor : 0.0;
+        }
+        h.fx_ok = no_rate.isEmpty();
 
         // ── Market value ───────────────────────────────────────────────────
         if (h.priced) {
@@ -170,7 +187,7 @@ PortfolioSummary value_portfolio(const ValuationInputs& in) {
             s.unpriced.append(a.symbol);
         }
         if (!h.fx_ok)
-            s.fx_missing.append(QStringLiteral("%1 (%2)").arg(a.symbol, h.currency));
+            s.fx_missing.append(QStringLiteral("%1 (%2)").arg(a.symbol, no_rate));
 
         if (h.valued()) {
             h.market_value = h.market_value_local * h.fx_rate;
@@ -181,7 +198,7 @@ PortfolioSummary value_portfolio(const ValuationInputs& in) {
             // FX part is 0, not unknown — otherwise one stored-average base holding left
             // the whole book's FX total unknown.
             const bool same_ccy = h.currency.compare(base, Qt::CaseInsensitive) == 0;
-            if (in.cost_fx_basis == CostFxBasis::CurrentSpot || same_ccy)
+            if (same_ccy || (s.cost_at_spot && h.paid_in.isEmpty()))
                 h.fx_pnl = 0.0;
             else if (h.cost_fx_historical)
                 h.fx_pnl = h.cost_basis_local * h.fx_rate - h.cost_basis;
@@ -192,12 +209,13 @@ PortfolioSummary value_portfolio(const ValuationInputs& in) {
             ++valued;
             total_mv += h.market_value;
             total_cost += h.cost_basis;
+            s.recorded_cost_basis += h.recorded_cost_basis;
             if (pvd::val_finite(h.day_change_value)) {
                 total_day += h.day_change_value;
                 total_prev += h.market_value - h.day_change_value;
             }
             price_pnl += h.price_pnl;
-            if (pvd::val_finite(h.fx_pnl))
+            if (pvd::val_finite(h.fx_pnl) && (same_ccy || !s.cost_at_spot))
                 fx_pnl += h.fx_pnl;
             else
                 fx_split_complete = false;
@@ -231,6 +249,7 @@ PortfolioSummary value_portfolio(const ValuationInputs& in) {
         s.total_realized_pnl = l.realized_base;
         s.realized_short_term = l.realized_short_base;
         s.realized_long_term = l.realized_long_base;
+        s.realized_undated = l.realized_undated_base;
         s.total_dividends = l.dividends_base;
         s.total_fees = l.fees_base;
         s.total_taxes = l.taxes_base;

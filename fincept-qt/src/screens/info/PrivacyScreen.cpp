@@ -1,5 +1,6 @@
 #include "screens/info/PrivacyScreen.h"
 
+#include "core/config/Brand.h"
 #include "core/events/EventBus.h"
 #include "ui/theme/Theme.h"
 
@@ -220,7 +221,7 @@ QWidget* PrivacyScreen::build_page() {
 
     // 7 — Contact
     pvl->addWidget(section_heading("@", tr("CONTACT US")));
-    pvl->addWidget(body_text(tr("Privacy Officer: support@fincept.in")));
+    pvl->addWidget(body_text(tr("Privacy Officer: %1").arg(brand::kSupportEmail)));
     pvl->addWidget(body_text(tr("For privacy-related inquiries, write to the address above.")));
 
     vl->addWidget(panel);

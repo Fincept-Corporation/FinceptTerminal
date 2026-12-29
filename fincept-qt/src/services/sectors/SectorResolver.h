@@ -4,8 +4,11 @@
 // Resolution order per symbol:
 //   1. In-memory cache (populated from `sector_cache` SQLite table at startup).
 //   2. Explicit override passed via remember().
-//   3. yfinance `info` lookup through MarketDataService. We retry with a `.TO`
-//      suffix for Canadian TSX symbols that didn't resolve bare.
+//   3. yfinance `info` lookup through MarketDataService. A bare ticker Yahoo does
+//      not know is retried with a `.TO` suffix (Toronto holdings imported without
+//      it); that answer is a guess and expires like a negative hit. A ticker Yahoo
+//      knows but gives no sector for (every fund) is never retried that way: its
+//      Toronto namesake is another company.
 //   4. Persistent fallback "Unclassified".
 //
 // Negative hits — yfinance ANSWERED but the instrument genuinely has no sector
@@ -48,6 +51,14 @@ class SectorResolver : public QObject {
     // Overwrites any cached value and persists to disk.
     void remember(const QString& symbol, const QString& sector);
 
+    // The cached sector, if Yahoo or the user gave it; empty = not known. Never
+    // asks for it: for callers with hundreds of symbols.
+    QString known_sector(const QString& symbol) const;
+
+    // Keep the sector of a profile somebody fetched for another reason. A sector
+    // already known, or set by the user, stays.
+    void learn(const QString& symbol, const QString& sector, const QString& industry);
+
     // Kick off resolution for multiple symbols at once. Results fan out via
     // sector_resolved() as they come back.
     void prefetch(const QStringList& symbols);
@@ -62,8 +73,9 @@ class SectorResolver : public QObject {
     SectorResolver& operator=(const SectorResolver&) = delete;
 
     /// One resolved symbol. `negative` marks a placeholder produced by
-    /// fallback_for_unresolvable() rather than a real upstream answer, so
-    /// sector_for() can expire it after kNegativeTtlSeconds and retry.
+    /// fallback_for_unresolvable(), or the sector of a Toronto namesake, rather
+    /// than Yahoo's answer for the symbol, so sector_for() can expire it after
+    /// kNegativeTtlSeconds and retry.
     struct Entry {
         QString sector;
         qint64 resolved_at = 0;

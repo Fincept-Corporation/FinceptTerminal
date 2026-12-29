@@ -1,12 +1,15 @@
 #include "screens/dashboard/widgets/QuickTradeWidget.h"
 
 #include "core/events/EventBus.h"
+#include "core/market/InstrumentCurrency.h"
 #include "core/market/MarketProfile.h"
 #include "core/symbol/SymbolContext.h"
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
 #include "screens/dashboard/widgets/DashboardFormat.h"
 #include "screens/equity_research/EquityResearchLinks.h"
+#include "ui/formatting/AmountInput.h"
+#include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
 
 #include <QFrame>
@@ -15,6 +18,16 @@
 #include <QVariantMap>
 
 namespace fincept::screens::widgets {
+
+namespace {
+namespace qt_fmt = fincept::ui::formatting;
+
+/// What a box says, in the user's own number format; 0 when it is empty or not a number above zero.
+double qt_typed(const QLineEdit* box) {
+    const qt_fmt::AmountInput typed = qt_fmt::read_number_input(box->text());
+    return typed.ok() && *typed.value > 0 ? *typed.value : 0.0;
+}
+} // namespace
 
 static QString input_style(const QString& border_color = "") {
     QString bc = border_color.isEmpty() ? ui::colors::BORDER_MED() : border_color;
@@ -53,7 +66,7 @@ QuickTradeWidget::QuickTradeWidget(const QJsonObject& cfg, QWidget* parent)
     srl->setSpacing(6);
 
     symbol_input_ = new QLineEdit;
-    symbol_input_->setPlaceholderText(tr("Symbol (e.g. AAPL)"));
+    symbol_input_->setPlaceholderText(core::market::symbol_hint(1));
     // A fresh tile opens on a quote, not an empty card: the region's largest
     // stock (the config's symbol, or the link group's on the first show, wins).
     symbol_input_->setText(region_default_symbol());
@@ -99,14 +112,14 @@ QuickTradeWidget::QuickTradeWidget(const QJsonObject& cfg, QWidget* parent)
     auto* st_row = new QHBoxLayout;
     st_row->setSpacing(6);
 
-    // BUY / SELL only: the Equity Trading order ticket this hands off to has no
-    // short side.
+    // What the Equity Trading order ticket this hands off to can take: no short
+    // side, and no stop orders (those are placed on the Equity Trading screen).
     side_combo_ = new QComboBox;
     side_combo_->addItems({tr("BUY"), tr("SELL")});
     st_row->addWidget(side_combo_, 1);
 
     order_type_ = new QComboBox;
-    order_type_->addItems({tr("MARKET"), tr("LIMIT"), tr("STOP")});
+    order_type_->addItems({tr("MARKET"), tr("LIMIT")});
     st_row->addWidget(order_type_, 1);
     vl->addLayout(st_row);
 
@@ -118,7 +131,6 @@ QuickTradeWidget::QuickTradeWidget(const QJsonObject& cfg, QWidget* parent)
     qp_row->addWidget(qty_lbl_);
 
     qty_input_ = new QLineEdit("10");
-    qty_input_->setValidator(new QDoubleValidator(0, 1e9, 4, qty_input_));
     qp_row->addWidget(qty_input_, 1);
 
     price_lbl_ = new QLabel(tr("PRICE"));
@@ -134,13 +146,13 @@ QuickTradeWidget::QuickTradeWidget(const QJsonObject& cfg, QWidget* parent)
     vl->addWidget(est_total_);
 
     // Hand-off button: opens the Equity Trading order ticket pre-filled with
-    // this symbol, side and reference price. The ticket owns account selection,
-    // paper/live routing, quantity / type / limit price and the confirmation —
-    // this tile never places an order itself.
+    // what is entered here. The ticket owns account selection, paper/live
+    // routing, the checks and the confirmation — this tile never places an
+    // order itself.
     submit_btn_ = new QPushButton(tr("OPEN BUY TICKET"));
     submit_btn_->setFixedHeight(32);
-    submit_btn_->setToolTip(tr("Open the Equity Trading order ticket for this symbol and side. Quantity, order "
-                               "type and limit price are confirmed on the ticket."));
+    submit_btn_->setToolTip(tr("Open the Equity Trading order ticket with this symbol, side, quantity, order type and "
+                               "limit price. Nothing is sent before you confirm it there."));
     vl->addWidget(submit_btn_);
 
     // ── Accessibility ──
@@ -149,7 +161,7 @@ QuickTradeWidget::QuickTradeWidget(const QJsonObject& cfg, QWidget* parent)
     side_combo_->setAccessibleName(tr("Order side"));
     order_type_->setAccessibleName(tr("Order type"));
     qty_input_->setAccessibleName(tr("Quantity"));
-    price_input_->setAccessibleName(tr("Limit / stop price"));
+    price_input_->setAccessibleName(tr("Limit price"));
     submit_btn_->setAccessibleName(tr("Open order ticket"));
     setTabOrder(symbol_input_, lookup_btn_);
     setTabOrder(lookup_btn_, side_combo_);
@@ -171,9 +183,8 @@ QuickTradeWidget::QuickTradeWidget(const QJsonObject& cfg, QWidget* parent)
     // The type starts on MARKET, but the box was only disabled after the combo
     // changed once — a price could be typed into a market order.
     price_input_->setEnabled(order_type_->currentIndex() != 0);
-    price_input_->setValidator(new QDoubleValidator(0, 1e9, 6, price_input_));
     // The estimate used to follow only the quantity box and always priced at
-    // the last trade — wrong for a LIMIT/STOP order with a price entered.
+    // the last trade — wrong for a LIMIT order with a price entered.
     connect(qty_input_, &QLineEdit::textChanged, this, [this](const QString&) { update_estimate(); });
     connect(price_input_, &QLineEdit::textChanged, this, [this](const QString&) { update_estimate(); });
     connect(this, &BaseWidget::refresh_requested, this, &QuickTradeWidget::lookup_symbol);
@@ -229,14 +240,21 @@ SymbolRef QuickTradeWidget::linked_symbol() const {
 }
 
 void QuickTradeWidget::update_estimate() {
-    const double qty = qty_input_->text().toDouble();
-    const bool priced_order = order_type_->currentIndex() != 0;
-    const double entered = price_input_->text().toDouble();
-    const double px = (priced_order && entered > 0) ? entered : current_price_;
-    if (qty > 0 && px > 0)
-        est_total_->setText(tr("EST. TOTAL  %1").arg(dash_fmt::grouped(qty * px, 2)));
-    else
+    const double qty = qt_typed(qty_input_);
+    const double entered = order_type_->currentIndex() != 0 ? qt_typed(price_input_) : 0.0;
+    const double px = entered > 0 ? entered : current_price_;
+    // Only for what can be ordered here: ten times an index level is no amount of money.
+    if (qty <= 0 || px <= 0 || !is_tradable_equity(current_symbol_)) {
         est_total_->setText(tr("EST. TOTAL  --"));
+        est_total_->setToolTip(QString());
+        return;
+    }
+    // In whole units: a London share is quoted in pence and paid for in pounds.
+    est_total_->setText(
+        tr("EST. TOTAL  %1")
+            .arg(qt_fmt::money(qt_fmt::to_major_units(qty * px, currency_), qt_fmt::major_currency(currency_))));
+    est_total_->setToolTip(currency_.isEmpty() ? tr("The currency of %1 is not known").arg(current_symbol_)
+                                               : QString());
 }
 
 void QuickTradeWidget::showEvent(QShowEvent* e) {
@@ -319,12 +337,16 @@ void QuickTradeWidget::lookup_symbol() {
 
     // The first lookup on show just confirms the configured symbol.
     const bool symbol_changed = !current_symbol_.isEmpty() && sym != current_symbol_;
-    // The last price belongs to the previous symbol: forget it until this one's
-    // quote lands, so neither the estimate nor the order ticket's reference
-    // price can use it.
-    if (sym != current_symbol_)
+    // The last price and a limit typed for it belong to the previous symbol:
+    // forget them, so neither the estimate nor the order ticket can use them
+    // for this one.
+    if (sym != current_symbol_) {
+        current_symbol_ = sym;
         current_price_ = 0;
-    current_symbol_ = sym;
+        currency_ = core::market::currency_for_symbol(sym); // until the quote names it
+        price_input_->clear();
+        update_estimate();
+    }
     if (symbol_changed) {
         emit config_changed(config());
         publish_symbol(sym); // no-op when unlinked or already the group's symbol
@@ -362,10 +384,18 @@ void QuickTradeWidget::lookup_symbol() {
 
 void QuickTradeWidget::apply_quote(const services::QuoteData& q) {
     current_price_ = q.price;
+    price_is_saved_ = q.stale;
     current_symbol_ = q.symbol.isEmpty() ? current_symbol_ : q.symbol;
+    currency_ = q.currency.isEmpty() ? core::market::currency_for_symbol(current_symbol_, q.exchange) : q.currency;
 
     sym_label_->setText(current_symbol_);
-    price_label_->setText(dash_fmt::price(q.price, current_symbol_));
+    auto inst = qt_fmt::instrument_for_symbol(current_symbol_, currency_);
+    if (q.price_digits >= 0)
+        inst.decimals = q.price_digits;
+    const bool money = qt_fmt::is_money_quote(q.quote_type, current_symbol_);
+    price_label_->setText(!(q.price > 0) ? QStringLiteral("--")
+                          : money        ? qt_fmt::price_with_symbol(q.price, inst)
+                                         : qt_fmt::price(q.price, inst));
 
     const double chg = q.change_pct;
     const QString arrow = chg > 0 ? QStringLiteral("▲ ") : chg < 0 ? QStringLiteral("▼ ") : QString();
@@ -411,23 +441,43 @@ void QuickTradeWidget::submit_order() {
         return;
     }
 
+    // What is typed goes to the ticket as it is, so it has to be readable first. An
+    // empty quantity or limit leaves the ticket's own default.
+    const bool limit_order = order_type_->currentIndex() != 0;
+    for (const QLineEdit* box : {qty_input_, limit_order ? price_input_ : nullptr}) {
+        if (!box || box->text().trimmed().isEmpty())
+            continue;
+        const qt_fmt::AmountInput typed = qt_fmt::read_number_input(box->text());
+        if (typed.ok() && *typed.value > 0)
+            continue;
+        notify_async(
+            QMessageBox::Warning, tr("Quick Trade"),
+            tr("%1: %2").arg(box->accessibleName(), typed.ok() ? tr("enter a number above zero.") : typed.error));
+        return;
+    }
+
     // This tile has no broker/account binding, so it never places or stages an
     // order itself. It used to show "preview widget — no order was placed" and
     // only navigate, dropping the side the user picked. Hand off to the Equity
     // Trading order ticket instead — the same `equity.open_order_ticket` event
     // Equity Research's BUY / SELL uses. The ticket picks a connected/paper
-    // account whose broker serves this market (match_exchanges), owns
-    // quantity, MARKET/LIMIT and limit price, paper/live routing and the
-    // explicit confirmation. `price` is the ticket's reference price — also the
-    // paper fill price of a MARKET order — so it is the last quote of this
-    // symbol (0 until one arrives: the ticket then refuses a paper market fill
-    // rather than using a stale price), never a limit typed here.
-    EventBus::instance().publish(QStringLiteral("equity.open_order_ticket"),
-                                 QVariantMap{{"symbol", route.bare},
-                                             {"exchange", route.order_exchange},
-                                             {"match_exchanges", route.match_exchanges},
-                                             {"is_buy", side_combo_->currentIndex() == 0},
-                                             {"price", current_price_}});
+    // account whose broker serves this market (match_exchanges), checks
+    // quantity, type and limit against the instrument's rules, and owns
+    // paper/live routing and the explicit confirmation. `price` is the ticket's
+    // reference price — also the paper fill price of a MARKET order — so it is
+    // the current quote of this symbol, never a limit typed here, and 0 while
+    // there is only a saved one or none: the ticket then refuses a paper market
+    // fill rather than using a stale price.
+    EventBus::instance().publish(
+        QStringLiteral("equity.open_order_ticket"),
+        QVariantMap{{"symbol", route.bare},
+                    {"exchange", route.order_exchange},
+                    {"match_exchanges", route.match_exchanges},
+                    {"is_buy", side_combo_->currentIndex() == 0},
+                    {"price", price_is_saved_ ? 0.0 : current_price_},
+                    {"quantity", qt_typed(qty_input_)},
+                    {"order_type", limit_order ? QStringLiteral("limit") : QStringLiteral("market")},
+                    {"limit_price", limit_order ? qt_typed(price_input_) : 0.0}});
 }
 
 void QuickTradeWidget::retranslateUi() {
@@ -440,12 +490,12 @@ void QuickTradeWidget::retranslateUi() {
     if (price_lbl_)
         price_lbl_->setText(tr("PRICE"));
     if (symbol_input_)
-        symbol_input_->setPlaceholderText(tr("Symbol (e.g. AAPL)"));
+        symbol_input_->setPlaceholderText(core::market::symbol_hint(1));
     // Combo items and the bid/ask/total labels were previously left in the old
     // language after a live switch.
     if (order_type_) {
         const int cur = order_type_->currentIndex();
-        const QStringList items = {tr("MARKET"), tr("LIMIT"), tr("STOP")};
+        const QStringList items = {tr("MARKET"), tr("LIMIT")};
         for (int i = 0; i < order_type_->count() && i < items.size(); ++i)
             order_type_->setItemText(i, items[i]);
         order_type_->setCurrentIndex(cur);
@@ -462,8 +512,9 @@ void QuickTradeWidget::retranslateUi() {
     if (est_total_ && qty_input_ && order_type_ && price_input_)
         update_estimate();
     if (submit_btn_) {
-        submit_btn_->setToolTip(tr("Open the Equity Trading order ticket for this symbol and side. Quantity, order "
-                                   "type and limit price are confirmed on the ticket."));
+        submit_btn_->setToolTip(
+            tr("Open the Equity Trading order ticket with this symbol, side, quantity, order type and "
+               "limit price. Nothing is sent before you confirm it there."));
         submit_btn_->setAccessibleName(tr("Open order ticket"));
     }
     // submit_btn_ text is side-aware ("OPEN BUY TICKET" etc.) — let on_side_changed re-derive it.

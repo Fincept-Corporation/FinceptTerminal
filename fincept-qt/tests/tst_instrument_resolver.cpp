@@ -184,6 +184,7 @@ class TstInstrumentResolver : public QObject {
     void recent_picks();
 
     void sync_404_disables_quietly();
+    void sync_refused_waits_for_a_sign_in();
     void sync_applies_pages_through_the_index();
     void sync_410_refetches_from_start();
 
@@ -719,6 +720,55 @@ void TstInstrumentResolver::sync_404_disables_quietly() {
     QTest::qWait(200);
     QCOMPARE(gets, 1);
     QCOMPARE(off.count(), 1);
+}
+
+void TstInstrumentResolver::sync_refused_waits_for_a_sign_in() {
+    int gets = 0;
+    int status = 401;
+    InstrumentSync::Ops ops;
+    ops.first_delay_ms = 0;
+    ops.get = [&gets, &status](const QString&, QObject* ctx, InstrumentSync::HttpDone done) {
+        ++gets;
+        QTimer::singleShot(0, ctx, [done, status]() {
+            InstrumentSync::HttpReply rep;
+            rep.status = status;
+            if (status == 200)
+                rep.body = QJsonDocument(QJsonObject{{"next", "c1"}});
+            done(rep);
+        });
+    };
+    ops.read_cursor = [](QObject* ctx, InstrumentSync::CursorDone done) {
+        QTimer::singleShot(0, ctx, [done]() { done(QString()); });
+    };
+    ops.apply_delta = [](const QJsonObject&, QObject* ctx, InstrumentSync::DeltaDone done) {
+        QTimer::singleShot(0, ctx, [done]() { done(true, QStringLiteral("c1"), false); });
+    };
+    InstrumentSync sync(ops);
+    QSignalSpy off(&sync, &InstrumentSync::endpoint_unavailable);
+    QSignalSpy finished(&sync, &InstrumentSync::sync_finished);
+    sync.signed_in(); // before anything was refused: nothing to do
+    QTest::qWait(50);
+    QCOMPARE(gets, 0);
+
+    sync.start();
+    QTRY_COMPARE_WITH_TIMEOUT(off.count(), 1, 5000);
+    QVERIFY(!sync.is_enabled());
+    QVERIFY(!sync.is_running());
+    sync.sync_now(); // still signed out: not asked again
+    QTest::qWait(100);
+    QCOMPARE(gets, 1);
+
+    sync.signed_in(); // as another account the backend refuses too
+    QTRY_COMPARE_WITH_TIMEOUT(off.count(), 2, 5000);
+    QCOMPARE(gets, 2);
+
+    status = 200;
+    sync.signed_in();
+    QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 5000);
+    QCOMPARE(finished.first().at(0).toInt(), 1);
+    QCOMPARE(finished.first().at(1).toString(), QStringLiteral("c1"));
+    QVERIFY(sync.is_enabled());
+    QCOMPARE(gets, 3);
 }
 
 void TstInstrumentResolver::sync_applies_pages_through_the_index() {

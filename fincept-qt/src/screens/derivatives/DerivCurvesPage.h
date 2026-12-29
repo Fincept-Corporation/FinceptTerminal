@@ -11,7 +11,8 @@
 //   SWAPTION     — European payer / receiver swaption, Black-76 or Bachelier.
 //   BOND         — a fixed-coupon bond off the curve: curve price, Z-spread, asset-swap
 //                  spread, duration and convexity.
-//   FUTURES      — contract months of a futures root (Yahoo Finance, delayed): the curve,
+//   FUTURES      — contract months of a futures root (Yahoo Finance, delayed; those of the
+//                  user's own exchange from that exchange, end of day): the curve,
 //                  contango / backwardation, calendar spreads and annualised roll yields.
 //   CARRY        — futures fair value by cost of carry, basis, implied repo and yield.
 // Only RATES is built with the page; every other view is built the first time it is
@@ -53,6 +54,10 @@ class KpiStrip;
 class TimeSeriesChart;
 } // namespace fincept::ui
 
+namespace fincept::services::options::exchange {
+struct FuturesList;
+}
+
 namespace fincept::screens::deriv {
 
 class DerivCurvesPage : public QWidget {
@@ -67,7 +72,8 @@ class DerivCurvesPage : public QWidget {
     void add_swap_to_book(double start_years, double tenor_years, double fixed_rate, int freq, double notional,
                           bool payer);
     /// "ADD TO BOOK" on a contract month of the FUTURES view.
-    void add_future_to_book(const QString& contract_symbol, const QString& root, double price);
+    void add_future_to_book(const QString& contract_symbol, const QString& root, double price, double contract_size,
+                            const QString& currency);
 
   protected:
     void changeEvent(QEvent* e) override;
@@ -106,6 +112,8 @@ class DerivCurvesPage : public QWidget {
     bool has_curve() const { return !zero_.empty(); }
 
     void render_futures();
+    void show_future_root();
+    void add_home_futures(const services::options::exchange::FuturesList& list);
     void render_rates();
     void recompute_calculators();
     void run_key_rates();
@@ -155,6 +163,8 @@ class DerivCurvesPage : public QWidget {
 
     // Futures
     QComboBox* root_ = nullptr;
+    QLineEdit* root_memory_ = nullptr; ///< hidden: the root the user chose; the home exchange's come in later
+    QLabel* fut_home_note_ = nullptr;  ///< why the home exchange's futures are missing
     ui::AutoLoadPane* fut_pane_ = nullptr;
     services::options::CurveDataService::FuturesPtr futures_;
     ui::KpiStrip* fut_kpis_ = nullptr;

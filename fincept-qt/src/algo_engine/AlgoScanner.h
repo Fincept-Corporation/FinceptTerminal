@@ -9,25 +9,22 @@
 
 namespace fincept::algo {
 
-struct ScanMatch {
-    QString symbol;
-    double price = 0;
-    QVector<ConditionResult> details;
-};
-
 class AlgoScanner : public QObject {
     Q_OBJECT
   public:
     static AlgoScanner& instance();
 
-    /// Result (scan_complete): {success, total_scanned, condition_count (LEAF rules),
-    /// matches: [{symbol, price, prev_close, change_pct, bar_time, spark: [closes],
-    /// bias: bullish|bearish|neutral, matched, conditions: [{indicator, field, operator,
-    /// value, computed, met, bias, bias_reason, label}]}], errors: [{error}]}.
-    /// `exchange_hint` = listing venue of bare symbols (see CandleDataFetcher::fetch).
+    /// Result (scan_complete): {success, requested, total_scanned (symbols whose rules had an
+    /// answer), condition_count (LEAF rules), matches: [{symbol, exchange (venue id of the
+    /// listing), price, prev_close, change_pct, bar_time, spark: [closes],
+    /// bias: bullish|bearish|neutral, matched, conditions: [{text (the rule as written),
+    /// indicator, field, operator, value, value_moves (it is another indicator's, this bar's),
+    /// computed, met (it holds), negated (it stands under a NOT), bias, bias_reason, error}]}],
+    /// errors: [{error}] (one per symbol without an answer)}.
+    /// `exchange_hint`, `this_listing_only`: see CandleDataFetcher::fetch.
     void scan(const QJsonArray& conditions, const QStringList& symbols, const QString& timeframe, int lookback_days,
               const QString& logic, DataSource source = DataSource::Auto, const QString& broker_id = {},
-              const QString& account_id = {}, const QString& exchange_hint = {});
+              const QString& account_id = {}, const QString& exchange_hint = {}, bool this_listing_only = false);
 
   signals:
     void scan_complete(const QJsonObject& result);

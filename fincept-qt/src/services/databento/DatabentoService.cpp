@@ -2,12 +2,17 @@
 
 #include "core/logging/Logger.h"
 #include "python/PythonRunner.h"
+#include "services/options/CurveDataService.h"
+#include "services/options/DerivMarketData.h"
 #include "storage/secure/SecureStorage.h"
+#include "ui/formatting/DateFormat.h"
 
 #include <QDate>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QLocale>
 #include <QPointer>
+#include <QtConcurrent/QtConcurrent>
 
 #include <algorithm>
 #include <cmath>
@@ -117,6 +122,36 @@ std::vector<double> db_monthly_rate_strip(const QHash<QString, QMap<QString, dou
 }
 
 } // namespace databento_curve_detail
+
+namespace databento_reply_detail {
+
+/// A number of a reply; NaN when the script had none (null).
+float db_cell(const QJsonValue& v) {
+    return static_cast<float>(v.toDouble(std::numeric_limits<double>::quiet_NaN()));
+}
+
+std::vector<std::vector<float>> db_grid(const QJsonValue& z) {
+    std::vector<std::vector<float>> out;
+    for (const QJsonValue& row : z.toArray()) {
+        std::vector<float> r;
+        for (const QJsonValue& v : row.toArray())
+            r.push_back(db_cell(v));
+        out.push_back(std::move(r));
+    }
+    return out;
+}
+
+/// The "date" argument of a session, empty when none is asked for.
+QString db_session_arg(const QDate& session) {
+    return session.isValid() ? session.toString(Qt::ISODate) : QString();
+}
+
+/// "2026-12-24" of a reply as the user writes dates.
+QString db_day_text(const QJsonValue& day) {
+    return fincept::ui::formatting::calendar_date(QDate::fromString(day.toString(), Qt::ISODate));
+}
+
+} // namespace databento_reply_detail
 
 DatabentoService& DatabentoService::instance() {
     static DatabentoService inst;
@@ -303,14 +338,20 @@ void DatabentoService::run_script(const QStringList& args, std::function<void(bo
 }
 
 // ── OHLCV fetch (correlation, PCA, drawdown, beta surfaces) ─────────────────
-void DatabentoService::fetch_ohlcv(const QStringList& symbols, int days) {
+void DatabentoService::fetch_ohlcv(const QStringList& symbols, int days, const QDate& end) {
     emit fetch_started("Fetching OHLCV data for " + QString::number(symbols.size()) + " symbols...");
     LOG_DEBUG("Databento", "fetch_ohlcv symbols=" + symbols.join(",") + " days=" + QString::number(days));
 
     QPointer<DatabentoService> self = this;
-    QStringList args = {"historical_ohlcv", "symbols", symbols.join(","), "days", QString::number(days)};
+    QStringList args = {"historical_ohlcv",
+                        "symbols",
+                        symbols.join(","),
+                        "days",
+                        QString::number(days),
+                        "date",
+                        databento_reply_detail::db_session_arg(end)};
 
-    run_script(args, [self, symbols](bool ok, const QJsonObject& j) {
+    run_script(args, [self](bool ok, const QJsonObject& j) {
         if (!self)
             return;
         DatabentoOhlcvResult res;
@@ -338,47 +379,84 @@ void DatabentoService::fetch_ohlcv(const QStringList& symbols, int days) {
 }
 
 // ── Options surface fetch ─────────────────────────────────────────────────
-void DatabentoService::fetch_options_surface(const QString& symbol, float spot) {
-    emit fetch_started("Fetching options chain for " + symbol + "...");
+void DatabentoService::fetch_options_surface(const QString& symbol, float spot, const QDate& session) {
+    namespace market = fincept::services::options::market;
+    using fincept::services::options::CurveDataService;
+    emit fetch_started(tr("Fetching the closing option quotes of %1...").arg(symbol));
     LOG_DEBUG("Databento", "fetch_options_surface symbol=" + symbol);
 
     QPointer<DatabentoService> self = this;
-    QStringList args = {"options_chain", "symbol", symbol, "spot", QString::number((double)spot, 'f', 2)};
-
-    run_script(args, [self, symbol, spot](bool ok, const QJsonObject& j) {
+    const auto fail = [self](const QString& error) {
         if (!self)
             return;
         DatabentoVolSurfaceResult res;
+        res.error = error;
+        LOG_WARN("Databento", "Options fetch failed: " + res.error);
+        emit self->fetch_failed(res.error);
+        emit self->vol_surface_ready(res);
+    };
+    const QStringList args = {"options_chain",
+                              "symbol",
+                              symbol,
+                              "spot",
+                              QString::number(double(spot), 'f', 2),
+                              "date",
+                              databento_reply_detail::db_session_arg(session)};
+    run_script(args, [self, fail, symbol](bool ok, const QJsonObject& j) {
+        if (!self)
+            return;
         if (!ok || j["error"].toBool(false)) {
-            res.success = false;
-            res.error = ok ? j["message"].toString("Unknown error") : j["error"].toString();
-            LOG_WARN("Databento", "Options fetch failed: " + res.error);
-            emit self->fetch_failed(res.error);
-            emit self->vol_surface_ready(res);
+            fail(ok ? j["message"].toString("Unknown error") : j["error"].toString());
             return;
         }
-        res.success = true;
-        res.vol = parse_vol_surface(j, symbol.toStdString(), spot);
-        res.delta = parse_greek_surface(j, "Delta", symbol.toStdString(), spot);
-        res.gamma = parse_greek_surface(j, "Gamma", symbol.toStdString(), spot);
-        res.vega = parse_greek_surface(j, "Vega", symbol.toStdString(), spot);
-        res.theta = parse_greek_surface(j, "Theta", symbol.toStdString(), spot);
-        res.skew = parse_skew(j, symbol.toStdString());
-        self->cached_vol_ = res;
-        self->last_fetch_time_ = QDateTime::currentDateTime();
-        LOG_DEBUG("Databento", "Vol surface ready for " + symbol);
-        emit self->vol_surface_ready(res);
+        const QByteArray quotes = QJsonDocument(j["chain"].toObject()).toJson(QJsonDocument::Compact);
+        // Dividends are what is left of the forward after interest: that takes the real curve.
+        CurveDataService::instance().treasury_curve(
+            false, self.data(), [self, fail, symbol, quotes](const CurveDataService::TreasuryReply&) {
+                auto curve = CurveDataService::instance().zero_curve_now();
+                (void)QtConcurrent::run([self, fail, symbol, quotes, curve = std::move(curve)]() {
+                    constexpr double kAssumedRate = 0.04; // as the delayed chain: until a curve was ever loaded
+                    auto chain = std::make_shared<market::FreeChain>(market::parse_free_chain(quotes));
+                    market::analyse_chain(*chain, curve, kAssumedRate);
+                    if (!self)
+                        return;
+                    QMetaObject::invokeMethod(
+                        self.data(),
+                        [self, fail, symbol, chain]() {
+                            if (!self)
+                                return;
+                            if (!chain->ok()) {
+                                fail(chain->message.isEmpty() ? tr("The option chain reply could not be read.")
+                                                              : chain->message);
+                                return;
+                            }
+                            DatabentoVolSurfaceResult res;
+                            res.success = true;
+                            res.chain = chain;
+                            self->cached_vol_ = res;
+                            self->last_fetch_time_ = QDateTime::currentDateTime();
+                            LOG_DEBUG("Databento", "Option chain ready for " + symbol);
+                            emit self->vol_surface_ready(res);
+                        },
+                        Qt::QueuedConnection);
+                });
+            });
     });
 }
 
 // ── Futures term structure ─────────────────────────────────────────────────
-void DatabentoService::fetch_futures_term_structure(const QStringList& commodities) {
-    emit fetch_started("Fetching futures term structure...");
+void DatabentoService::fetch_futures_term_structure(const QStringList& commodities, const QDate& session) {
+    emit fetch_started(tr("Fetching futures term structure..."));
     LOG_DEBUG("Databento", "fetch_futures_term_structure");
 
     QPointer<DatabentoService> self = this;
-    QStringList args = {"futures_term_structure", "root_symbol", commodities.join(","), "num_contracts",
-                        QString::number(6)};
+    QStringList args = {"futures_term_structure",
+                        "root_symbol",
+                        commodities.join(","),
+                        "num_contracts",
+                        QString::number(6),
+                        "date",
+                        databento_reply_detail::db_session_arg(session)};
 
     run_script(args, [self](bool ok, const QJsonObject& j) {
         if (!self)
@@ -393,6 +471,8 @@ void DatabentoService::fetch_futures_term_structure(const QStringList& commoditi
             return;
         }
         res.success = true;
+        res.note = tr("Futures curve: the last trade of each contract on %1")
+                       .arg(databento_reply_detail::db_day_text(j["session_date"]));
         res.forward = parse_commodity_forward(j);
         res.contango = parse_contango(j);
         self->cached_futures_ = res;
@@ -402,189 +482,93 @@ void DatabentoService::fetch_futures_term_structure(const QStringList& commoditi
     });
 }
 
-// ── Generic surface fetch helper ──────────────────────────────────────────
-// All 10 extended surface fetches use this: call Python, parse into DatabentoSurfaceResult.
-void DatabentoService::fetch_local_vol(const QString& symbol, float spot) {
-    emit fetch_started("Computing local vol for " + symbol + "...");
+// ── Derived futures / equity surfaces ─────────────────────────────────────
+void DatabentoService::fetch_commodity_vol(const QString& root_symbol, const QDate& session) {
+    using namespace databento_reply_detail;
+    emit fetch_started(tr("Computing the realised volatility of %1 futures...").arg(root_symbol));
     QPointer<DatabentoService> self = this;
-    run_script({"local_vol", "symbol", symbol, "spot", QString::number((double)spot, 'f', 2)},
-               [self](bool ok, const QJsonObject& j) {
+    run_script({"commodity_vol", "root_symbol", root_symbol, "date", db_session_arg(session)},
+               [self, root_symbol](bool ok, const QJsonObject& j) {
                    if (!self)
                        return;
                    DatabentoSurfaceResult res;
-                   res.type = "local_vol";
+                   res.type = "commodity_vol";
                    if (!ok || j["error"].toBool(false)) {
-                       res.success = false;
                        res.error = ok ? j["message"].toString("Unknown error") : j["error"].toString();
                        emit self->fetch_failed(res.error);
                    } else {
                        res.success = true;
+                       res.note = tr("%1 futures: realised volatility over the last trading days up to %2")
+                                      .arg(root_symbol, db_day_text(j["session_date"]));
                        for (const auto& v : j["strikes"].toArray())
-                           res.x_axis.push_back((float)v.toDouble());
+                           res.x_axis.push_back(static_cast<float>(v.toDouble())); // contract number
                        for (const auto& v : j["expirations"].toArray())
-                           res.y_axis.push_back(v.toInt());
-                       for (const auto& row : j["z"].toArray()) {
-                           std::vector<float> r;
-                           for (const auto& v : row.toArray())
-                               r.push_back((float)v.toDouble());
-                           res.z.push_back(r);
-                       }
+                           res.y_axis.push_back(v.toInt()); // trading days
+                       res.z = db_grid(j["z"]);
                        self->last_fetch_time_ = QDateTime::currentDateTime();
                    }
                    emit self->surface_ready(res);
                });
 }
 
-void DatabentoService::fetch_implied_dividend(const QString& symbol, float spot) {
-    emit fetch_started("Computing implied dividends for " + symbol + "...");
+void DatabentoService::fetch_crack_spread(const QDate& session) {
+    using namespace databento_reply_detail;
+    emit fetch_started(tr("Computing crack spreads..."));
     QPointer<DatabentoService> self = this;
-    run_script({"implied_dividend", "symbol", symbol, "spot", QString::number((double)spot, 'f', 2)},
-               [self](bool ok, const QJsonObject& j) {
-                   if (!self)
-                       return;
-                   DatabentoSurfaceResult res;
-                   res.type = "implied_dividend";
-                   if (!ok || j["error"].toBool(false)) {
-                       res.success = false;
-                       res.error = ok ? j["message"].toString("Unknown error") : j["error"].toString();
-                       emit self->fetch_failed(res.error);
-                   } else {
-                       res.success = true;
-                       for (const auto& v : j["strikes"].toArray())
-                           res.x_axis.push_back((float)v.toDouble());
-                       for (const auto& v : j["expirations"].toArray())
-                           res.y_axis.push_back(v.toInt());
-                       for (const auto& row : j["z"].toArray()) {
-                           std::vector<float> r;
-                           for (const auto& v : row.toArray())
-                               r.push_back((float)v.toDouble());
-                           res.z.push_back(r);
-                       }
-                       self->last_fetch_time_ = QDateTime::currentDateTime();
-                   }
-                   emit self->surface_ready(res);
-               });
-}
-
-void DatabentoService::fetch_liquidity(const QString& symbol, float spot) {
-    emit fetch_started("Building liquidity heatmap for " + symbol + "...");
-    QPointer<DatabentoService> self = this;
-    run_script({"liquidity_heatmap", "symbol", symbol, "spot", QString::number((double)spot, 'f', 2)},
-               [self](bool ok, const QJsonObject& j) {
-                   if (!self)
-                       return;
-                   DatabentoSurfaceResult res;
-                   res.type = "liquidity";
-                   if (!ok || j["error"].toBool(false)) {
-                       res.success = false;
-                       res.error = ok ? j["message"].toString("Unknown error") : j["error"].toString();
-                       emit self->fetch_failed(res.error);
-                   } else {
-                       res.success = true;
-                       for (const auto& v : j["strikes"].toArray())
-                           res.x_axis.push_back((float)v.toDouble());
-                       for (const auto& v : j["expirations"].toArray())
-                           res.y_axis.push_back(v.toInt());
-                       for (const auto& row : j["z"].toArray()) {
-                           std::vector<float> r;
-                           for (const auto& v : row.toArray())
-                               r.push_back((float)v.toDouble());
-                           res.z.push_back(r);
-                       }
-                       self->last_fetch_time_ = QDateTime::currentDateTime();
-                   }
-                   emit self->surface_ready(res);
-               });
-}
-
-void DatabentoService::fetch_commodity_vol(const QString& root_symbol) {
-    emit fetch_started("Computing commodity vol for " + root_symbol + "...");
-    QPointer<DatabentoService> self = this;
-    run_script({"commodity_vol", "root_symbol", root_symbol}, [self](bool ok, const QJsonObject& j) {
-        if (!self)
-            return;
-        DatabentoSurfaceResult res;
-        res.type = "commodity_vol";
-        if (!ok || j["error"].toBool(false)) {
-            res.success = false;
-            res.error = ok ? j["message"].toString("Unknown error") : j["error"].toString();
-            emit self->fetch_failed(res.error);
-        } else {
-            res.success = true;
-            for (const auto& v : j["strikes"].toArray())
-                res.x_axis.push_back((float)v.toDouble());
-            for (const auto& v : j["expirations"].toArray())
-                res.y_axis.push_back(v.toInt());
-            for (const auto& row : j["z"].toArray()) {
-                std::vector<float> r;
-                for (const auto& v : row.toArray())
-                    r.push_back((float)v.toDouble());
-                res.z.push_back(r);
-            }
-            self->last_fetch_time_ = QDateTime::currentDateTime();
-        }
-        emit self->surface_ready(res);
-    });
-}
-
-void DatabentoService::fetch_crack_spread() {
-    emit fetch_started("Computing crack spreads...");
-    QPointer<DatabentoService> self = this;
-    run_script({"crack_spread"}, [self](bool ok, const QJsonObject& j) {
+    run_script({"crack_spread", "date", db_session_arg(session)}, [self](bool ok, const QJsonObject& j) {
         if (!self)
             return;
         DatabentoSurfaceResult res;
         res.type = "crack_spread";
         if (!ok || j["error"].toBool(false)) {
-            res.success = false;
             res.error = ok ? j["message"].toString("Unknown error") : j["error"].toString();
             emit self->fetch_failed(res.error);
         } else {
             res.success = true;
+            res.note = tr("Last trades of %1, all legs of the same delivery month").arg(db_day_text(j["session_date"]));
             for (const auto& v : j["spread_types"].toArray())
                 res.x_labels.push_back(v.toString().toStdString());
             for (const auto& v : j["contract_months"].toArray())
                 res.y_axis.push_back(v.toInt());
-            for (const auto& row : j["z"].toArray()) {
-                std::vector<float> r;
-                for (const auto& v : row.toArray())
-                    r.push_back((float)v.toDouble());
-                res.z.push_back(r);
+            for (const auto& v : j["delivery_months"].toArray()) { // "2027-02"
+                const QDate month = QDate::fromString(v.toString() + QStringLiteral("-01"), Qt::ISODate);
+                res.y_labels.push_back(QLocale().toString(month, QStringLiteral("MMM yy")).toStdString());
             }
+            res.z = db_grid(j["z"]);
             self->last_fetch_time_ = QDateTime::currentDateTime();
         }
         emit self->surface_ready(res);
     });
 }
 
-void DatabentoService::fetch_stress_test(const QStringList& symbols) {
-    emit fetch_started("Running stress test scenarios...");
+void DatabentoService::fetch_stress_test(const QStringList& symbols, int days, const QDate& end) {
+    using namespace databento_reply_detail;
+    emit fetch_started(tr("Looking for the worst moves..."));
     QPointer<DatabentoService> self = this;
-    run_script({"stress_test", "symbols", symbols.join(",")}, [self](bool ok, const QJsonObject& j) {
-        if (!self)
-            return;
-        DatabentoSurfaceResult res;
-        res.type = "stress_test";
-        if (!ok || j["error"].toBool(false)) {
-            res.success = false;
-            res.error = ok ? j["message"].toString("Unknown error") : j["error"].toString();
-            emit self->fetch_failed(res.error);
-        } else {
-            res.success = true;
-            for (const auto& v : j["scenarios"].toArray())
-                res.x_labels.push_back(v.toString().toStdString());
-            for (const auto& v : j["portfolios"].toArray())
-                res.y_labels.push_back(v.toString().toStdString());
-            for (const auto& row : j["z"].toArray()) {
-                std::vector<float> r;
-                for (const auto& v : row.toArray())
-                    r.push_back((float)v.toDouble());
-                res.z.push_back(r);
+    run_script(
+        {"stress_test", "symbols", symbols.join(","), "days", QString::number(days), "date", db_session_arg(end)},
+        [self](bool ok, const QJsonObject& j) {
+            if (!self)
+                return;
+            DatabentoSurfaceResult res;
+            res.type = "stress_test";
+            if (!ok || j["error"].toBool(false)) {
+                res.error = ok ? j["message"].toString("Unknown error") : j["error"].toString();
+                emit self->fetch_failed(res.error);
+            } else {
+                res.success = true;
+                res.note = tr("The worst moves from %1 to %2: what happened in that time, not a named crisis and "
+                              "not a forecast. A longer date range sees more.")
+                               .arg(db_day_text(j["from_date"]), db_day_text(j["to_date"]));
+                for (const auto& v : j["scenarios"].toArray())
+                    res.x_labels.push_back(v.toString().toStdString());
+                for (const auto& v : j["portfolios"].toArray())
+                    res.y_labels.push_back(v.toString().toStdString());
+                res.z = db_grid(j["z"]);
+                self->last_fetch_time_ = QDateTime::currentDateTime();
             }
-            self->last_fetch_time_ = QDateTime::currentDateTime();
-        }
-        emit self->surface_ready(res);
-    });
+            emit self->surface_ready(res);
+        });
 }
 
 void DatabentoService::fetch_futures_settlements(const QStringList& symbols, int days,
@@ -906,134 +890,6 @@ void DatabentoService::fetch_fx_forward_points() {
 }
 
 // ── Parsers ────────────────────────────────────────────────────────────────
-surface::VolatilitySurfaceData DatabentoService::parse_vol_surface(const QJsonObject& j, const std::string& symbol,
-                                                                   float spot) {
-    surface::VolatilitySurfaceData data;
-    data.underlying = symbol;
-    data.spot_price = spot;
-
-    // Expected: j["options"] = array of {strike, expiry_days, iv}
-    QJsonArray opts = j["options"].toArray();
-    if (opts.isEmpty()) {
-        // Fallback: try j["data"]
-        opts = j["data"].toArray();
-    }
-
-    std::set<float> strikes_set;
-    std::set<int> dtes_set;
-    std::map<std::pair<int, float>, float> iv_map;
-
-    for (const auto& v : opts) {
-        QJsonObject o = v.toObject();
-        float strike = (float)o["strike"].toDouble();
-        int dte = o["expiry_days"].toInt(o["dte"].toInt(30));
-        float iv = (float)o["iv"].toDouble(o["implied_volatility"].toDouble());
-        if (strike <= 0 || iv <= 0)
-            continue;
-        strikes_set.insert(strike);
-        dtes_set.insert(dte);
-        iv_map[{dte, strike}] = iv * 100.0f; // to percent
-    }
-
-    if (strikes_set.empty())
-        return data;
-
-    data.strikes.assign(strikes_set.begin(), strikes_set.end());
-    data.expirations.assign(dtes_set.begin(), dtes_set.end());
-
-    for (int dte : data.expirations) {
-        std::vector<float> row;
-        for (float s : data.strikes) {
-            auto it = iv_map.find({dte, s});
-            row.push_back(it != iv_map.end() ? it->second : 0.0f);
-        }
-        data.z.push_back(row);
-    }
-    return data;
-}
-
-surface::GreeksSurfaceData DatabentoService::parse_greek_surface(const QJsonObject& j, const std::string& greek,
-                                                                 const std::string& symbol, float spot) {
-    surface::GreeksSurfaceData data;
-    data.underlying = symbol;
-    data.spot_price = spot;
-    data.greek_name = greek;
-
-    QString greek_key = QString::fromStdString(greek).toLower();
-    QJsonArray opts = j["options"].toArray();
-    if (opts.isEmpty())
-        opts = j["data"].toArray();
-
-    std::set<float> strikes_set;
-    std::set<int> dtes_set;
-    std::map<std::pair<int, float>, float> val_map;
-
-    for (const auto& v : opts) {
-        QJsonObject o = v.toObject();
-        float strike = (float)o["strike"].toDouble();
-        int dte = o["expiry_days"].toInt(o["dte"].toInt(30));
-        float val = (float)o[greek_key].toDouble();
-        if (strike <= 0)
-            continue;
-        strikes_set.insert(strike);
-        dtes_set.insert(dte);
-        val_map[{dte, strike}] = val;
-    }
-
-    if (strikes_set.empty())
-        return data;
-
-    data.strikes.assign(strikes_set.begin(), strikes_set.end());
-    data.expirations.assign(dtes_set.begin(), dtes_set.end());
-
-    for (int dte : data.expirations) {
-        std::vector<float> row;
-        for (float s : data.strikes) {
-            auto it = val_map.find({dte, s});
-            row.push_back(it != val_map.end() ? it->second : 0.0f);
-        }
-        data.z.push_back(row);
-    }
-    return data;
-}
-
-surface::SkewSurfaceData DatabentoService::parse_skew(const QJsonObject& j, const std::string& symbol) {
-    surface::SkewSurfaceData data;
-    data.underlying = symbol;
-    data.deltas = {10, 25, 50, 75, 90};
-
-    QJsonArray skew_arr = j["skew"].toArray();
-    if (skew_arr.isEmpty())
-        return data;
-
-    std::set<int> dtes_set;
-    for (const auto& v : skew_arr) {
-        int dte = v.toObject()["dte"].toInt();
-        if (dte > 0)
-            dtes_set.insert(dte);
-    }
-    data.expirations.assign(dtes_set.begin(), dtes_set.end());
-
-    std::map<std::pair<int, int>, float> skew_map;
-    for (const auto& v : skew_arr) {
-        QJsonObject o = v.toObject();
-        int dte = o["dte"].toInt();
-        int delta = o["delta"].toInt();
-        float val = (float)o["skew"].toDouble();
-        skew_map[{dte, delta}] = val;
-    }
-
-    for (int dte : data.expirations) {
-        std::vector<float> row;
-        for (float d : data.deltas) {
-            auto it = skew_map.find({dte, (int)d});
-            row.push_back(it != skew_map.end() ? it->second : 0.0f);
-        }
-        data.z.push_back(row);
-    }
-    return data;
-}
-
 surface::CommodityForwardData DatabentoService::parse_commodity_forward(const QJsonObject& j) {
     surface::CommodityForwardData data;
     QJsonObject term = j["term_structure"].toObject();
@@ -1053,12 +909,8 @@ surface::CommodityForwardData DatabentoService::parse_commodity_forward(const QJ
     for (const QString& sym : term.keys()) {
         QJsonArray curve = term[sym].toArray();
         std::vector<float> row;
-        for (int i = 0; i < (int)data.contract_months.size(); i++) {
-            if (i < curve.size())
-                row.push_back((float)curve[i].toObject()["price"].toDouble(curve[i].toDouble()));
-            else
-                row.push_back(0.0f);
-        }
+        for (int i = 0; i < (int)data.contract_months.size(); i++)
+            row.push_back(databento_reply_detail::db_cell(curve.at(i).toObject()["price"])); // NaN: no trade that day
         data.z.push_back(row);
     }
     return data;
@@ -1178,38 +1030,29 @@ void DatabentoService::search_symbols(const QString& query, const QString& datas
 void DatabentoService::fetch_with_params(const DatabentoFetchParams& params) {
     const QString& chart = params.chart_type;
 
-    // Resolve spot for option-surface fetches. If the caller provided one,
-    // honour it; otherwise default to a placeholder; the screen can later
-    // consult DataHub for a live quote.
-    float spot = params.spot_override > 0.0f ? params.spot_override : 100.0f;
-
     if (chart == "Volatility" || chart == "DeltaSurface" || chart == "GammaSurface" || chart == "VegaSurface" ||
-        chart == "ThetaSurface" || chart == "SkewSurface") {
-        fetch_options_surface(params.symbol, spot);
-    } else if (chart == "LocalVolSurface") {
-        fetch_local_vol(params.symbol, spot);
-    } else if (chart == "ImpliedDividend") {
-        fetch_implied_dividend(params.symbol, spot);
-    } else if (chart == "LiquidityHeatmap") {
-        fetch_liquidity(params.symbol, spot);
+        chart == "ThetaSurface" || chart == "SkewSurface" || chart == "LocalVolSurface" || chart == "ImpliedDividend" ||
+        chart == "LiquidityHeatmap") {
+        fetch_options_surface(params.symbol, params.spot_override, params.end_date);
     } else if (chart == "CommodityForward" || chart == "ContangoBackwardation") {
         QStringList roots = params.basket;
         if (roots.isEmpty() && !params.symbol.isEmpty())
             roots << params.symbol;
-        fetch_futures_term_structure(roots);
+        fetch_futures_term_structure(roots, params.end_date);
     } else if (chart == "CommodityVol") {
-        fetch_commodity_vol(params.symbol);
+        fetch_commodity_vol(params.symbol, params.end_date);
     } else if (chart == "CrackSpread") {
-        fetch_crack_spread();
+        fetch_crack_spread(params.end_date);
     } else if (chart == "Correlation" || chart == "PCA" || chart == "Drawdown" || chart == "BetaSurface" ||
-               chart == "VaR" || chart == "FactorExposure") {
+               chart == "VaR" || chart == "FactorExposure" || chart == "StressTestPnL") {
         QDate start = params.start_date.isValid() ? params.start_date : QDate::currentDate().addDays(-60);
         QDate end = params.end_date.isValid() ? params.end_date : QDate::currentDate();
         int days = std::max(1, (int)start.daysTo(end));
         QStringList syms = params.basket.isEmpty() ? QStringList{params.symbol} : params.basket;
-        fetch_ohlcv(syms, days);
-    } else if (chart == "StressTestPnL") {
-        fetch_stress_test(params.basket.isEmpty() ? QStringList{params.symbol} : params.basket);
+        if (chart == "StressTestPnL")
+            fetch_stress_test(syms, days, end);
+        else
+            fetch_ohlcv(syms, days, end);
     } else if (chart == "YieldCurve") {
         fetch_yield_curve();
     } else if (chart == "ForwardRate") {
@@ -1244,17 +1087,12 @@ surface::ContangoData DatabentoService::parse_contango(const QJsonObject& j) {
     data.contract_months.assign(months_set.begin(), months_set.end());
 
     for (const QString& sym : term.keys()) {
-        QJsonArray curve = term[sym].toArray();
-        float spot_price = curve.isEmpty() ? 1.0f : (float)curve[0].toObject()["price"].toDouble(curve[0].toDouble());
-        if (spot_price == 0)
-            spot_price = 1.0f;
-
+        // Against the front contract; a contract without a price that day has no roll either.
+        const QJsonArray curve = term[sym].toArray();
+        const float front = databento_reply_detail::db_cell(curve.at(0).toObject()["price"]);
         std::vector<float> row;
-        for (int i = 0; i < (int)data.contract_months.size(); i++) {
-            float price =
-                (i < curve.size()) ? (float)curve[i].toObject()["price"].toDouble(curve[i].toDouble()) : spot_price;
-            row.push_back((price / spot_price - 1.0f) * 100.0f);
-        }
+        for (int i = 0; i < (int)data.contract_months.size(); i++)
+            row.push_back((databento_reply_detail::db_cell(curve.at(i).toObject()["price"]) / front - 1.0f) * 100.0f);
         data.z.push_back(row);
     }
     return data;

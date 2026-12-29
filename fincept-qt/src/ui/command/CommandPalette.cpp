@@ -1,5 +1,4 @@
 #include "ui/command/CommandPalette.h"
-#include "ui/theme/Theme.h"
 
 #include "app/DockScreenRouter.h"
 #include "app/TerminalShell.h"
@@ -7,18 +6,14 @@
 #include "core/actions/ActionDef.h"
 #include "core/actions/ActionRegistry.h"
 #include "core/keys/WindowCycler.h"
-#include "core/layout/LayoutCatalog.h"
-#include "core/layout/WorkspaceShell.h"
 #include "ui/command/CommandParser.h"
 #include "ui/command/QuickCommandBar.h"
 #include "ui/command/SuggestionIndex.h"
 #include "ui/notifications/NotificationService.h"
+#include "ui/theme/Theme.h"
 #include "ui/widgets/ThemeHelpers.h"
-#include "ui/workspace/LayoutOpenDialog.h"
-#include "ui/workspace/LayoutSaveAsDialog.h"
+#include "ui/workspace/LayoutPrompts.h"
 
-#include <QDir>
-#include <QFileDialog>
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QListWidget>
@@ -92,7 +87,7 @@ namespace {
 constexpr int kKindRole = Qt::UserRole + 1;
 enum PaletteKind : int { kKindAction = 0, kKindLayout = 1, kKindScreen = 2 };
 
-// The frame the palette was opened over (see on_accept for why not the cycler alone).
+// The frame the palette was opened over.
 WindowFrame* palette_frame(QWidget* parent) {
     if (auto* f = qobject_cast<WindowFrame*>(parent))
         return f;
@@ -100,66 +95,18 @@ WindowFrame* palette_frame(QWidget* parent) {
 }
 
 // Arguments the palette has to ask for before running `action_id` (it has no argument
-// row of its own). Layout actions get the same pickers the File menu uses; any other
+// row of its own). Layout actions get the same questions the File menu asks; any other
 // action with a required argument is handed to the quick command bar, prefilled, so
 // the user can type it. Returns false when there is nothing to run now (cancelled, or
 // handed over).
 bool collect_action_args(const QString& action_id, WindowFrame* frame, CommandContext& ctx) {
-    QWidget* parent = frame;
-    if (action_id == QLatin1String("layout.save")) {
-        const QString current = fincept::layout::WorkspaceShell::current_name();
-        if (!current.isEmpty()) {
-            ctx.args.insert(QStringLiteral("name"), current);
+    switch (LayoutPrompts::ask(action_id, frame, ctx)) {
+        case LayoutPrompts::Answer::Given:
             return true;
-        }
-    }
-    if (action_id == QLatin1String("layout.save") || action_id == QLatin1String("layout.save_as") ||
-        action_id == QLatin1String("layout.new")) {
-        // "New Layout" used to add another empty layout called "New Layout" every time.
-        LayoutSaveAsDialog dlg(parent);
-        if (dlg.exec() != QDialog::Accepted || dlg.name().trimmed().isEmpty())
+        case LayoutPrompts::Answer::Cancelled:
             return false;
-        ctx.args.insert(QStringLiteral("name"), dlg.name().trimmed());
-        return true;
-    }
-    if (action_id == QLatin1String("layout.switch") || action_id == QLatin1String("layout.export")) {
-        LayoutOpenDialog dlg(parent);
-        if (dlg.exec() != QDialog::Accepted || dlg.selected_id().is_null())
-            return false;
-        if (action_id == QLatin1String("layout.switch")) {
-            ctx.args.insert(QStringLiteral("name"), dlg.selected_id().to_string());
-            return true;
-        }
-        // layout.export looks the layout up by name.
-        QString name;
-        const auto layouts = LayoutCatalog::instance().list_layouts();
-        if (layouts.is_ok()) {
-            for (const auto& e : layouts.value()) {
-                if (e.id == dlg.selected_id()) {
-                    name = e.name;
-                    break;
-                }
-            }
-        }
-        if (name.isEmpty())
-            return false;
-        const QString path = QFileDialog::getSaveFileName(parent, CommandPalette::tr("Export Layout"),
-                                                          QDir::homePath() + QLatin1Char('/') + name + ".json",
-                                                          CommandPalette::tr("Fincept Layout (*.json);;All Files (*)"));
-        if (path.isEmpty())
-            return false;
-        ctx.args.insert(QStringLiteral("name"), name);
-        ctx.args.insert(QStringLiteral("path"), path);
-        return true;
-    }
-    if (action_id == QLatin1String("layout.import")) {
-        const QString path =
-            QFileDialog::getOpenFileName(parent, CommandPalette::tr("Import Layout"), QDir::homePath(),
-                                         CommandPalette::tr("Fincept Layout (*.json *.flayout *.fwsp);;All Files (*)"));
-        if (path.isEmpty())
-            return false;
-        ctx.args.insert(QStringLiteral("path"), path);
-        return true;
+        case LayoutPrompts::Answer::NotNeeded:
+            break;
     }
 
     const ActionDef* def = ActionRegistry::instance().find(action_id);
@@ -249,6 +196,7 @@ void CommandPalette::on_text_changed(const QString& text) {
 void CommandPalette::on_accept() {
     auto* item = suggestions_->currentItem();
     QString action_id;
+    QVariantMap typed_args;
     int kind = kKindAction;
     if (item) {
         action_id = item->data(Qt::UserRole).toString();
@@ -256,20 +204,20 @@ void CommandPalette::on_accept() {
     } else {
         // No suggestion selected — try parsing the raw input as a command.
         const auto parsed = CommandParser::parse(input_->text());
-        if (parsed.kind == ParsedCommand::Kind::Action)
+        if (parsed.kind == ParsedCommand::Kind::Action) {
             action_id = parsed.action_id;
+            typed_args = parsed.args;
+        }
     }
     if (action_id.isEmpty()) {
         accept();
         return;
     }
-    // The palette is parented to the frame it was opened over; run the action
-    // there. WindowCycler::focused_frame() cannot be used on its own: while this
-    // popup is the active window it falls back to the FIRST registered frame,
-    // so in a multi-window setup the action ran against the wrong window.
+    // The palette is parented to the frame it was opened over: the action runs there.
     CommandContext ctx;
     ctx.shell = &TerminalShell::instance();
     ctx.focused_frame = palette_frame(parentWidget());
+    ctx.args = typed_args;
     // Dismiss the popup first so actions that open their own dialogs (layout
     // save-as, file pickers, ...) don't do so from inside a live Qt::Popup.
     accept();

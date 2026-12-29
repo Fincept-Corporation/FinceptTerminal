@@ -1,6 +1,7 @@
 #include "screens/fno/LegEditorTable.h"
 
 #include "screens/fno/FnoFormat.h"
+#include "services/options/ChainMath.h"
 #include "ui/formatting/FormatWidgets.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/StyleSheets.h"
@@ -43,8 +44,10 @@ find_row_in_chain(const fincept::services::options::OptionChain& chain, double s
     return nullptr;
 }
 
+// Premium and delta come from the leg's own contract: the same strike of the series on
+// screen now may be another expiry, or another underlying.
 double lookup_ltp(const StrategyLeg& leg, const fincept::services::options::OptionChain& chain) {
-    const auto* row = find_row_in_chain(chain, leg.strike);
+    const auto* row = fincept::services::options::chain_math::leg_row(chain, leg);
     if (!row)
         return 0;
     const bool is_call = (leg.type == InstrumentType::CE);
@@ -52,7 +55,7 @@ double lookup_ltp(const StrategyLeg& leg, const fincept::services::options::Opti
 }
 
 double lookup_delta(const StrategyLeg& leg, const fincept::services::options::OptionChain& chain) {
-    const auto* row = find_row_in_chain(chain, leg.strike);
+    const auto* row = fincept::services::options::chain_math::leg_row(chain, leg);
     if (!row)
         return 0;
     const bool is_call = (leg.type == InstrumentType::CE);
@@ -76,19 +79,15 @@ double LegEditorModel::resolve_delta(const StrategyLeg& leg) const {
     // though its per-share delta is positive. Showing the raw per-share number
     // here contradicted the Builder ribbon's "Delta" (which is
     // Σ delta × lots × lot_size) and read as long-delta on a short leg.
-    const double per_share = lookup_delta(leg, chain_);
-    if (per_share == 0)
-        return 0;
-    const int lot_size = leg.lot_size > 0 ? leg.lot_size : 1;
-    return per_share * double(leg.lots) * double(lot_size);
+    // Without a lot size the position is not known (0 here, shown as "—").
+    return lookup_delta(leg, chain_) * double(leg.lots) * double(std::max(leg.lot_size, 0));
 }
 
 double LegEditorModel::resolve_pnl(const StrategyLeg& leg) const {
     double ltp = resolve_ltp(leg);
-    if (ltp <= 0)
+    if (ltp <= 0 || leg.lot_size <= 0)
         return 0;
-    int lot_size = leg.lot_size > 0 ? leg.lot_size : 1;
-    return (ltp - leg.entry_price) * double(leg.lots) * double(lot_size);
+    return (ltp - leg.entry_price) * double(leg.lots) * double(leg.lot_size);
 }
 
 int LegEditorModel::rowCount(const QModelIndex& parent) const {
@@ -117,6 +116,17 @@ QVariant LegEditorModel::data(const QModelIndex& index, int role) const {
             col == ColPnl)
             return int(Qt::AlignRight | Qt::AlignVCenter);
         return int(Qt::AlignCenter | Qt::AlignVCenter);
+    }
+
+    // Why a live column is empty.
+    if (role == Qt::ToolTipRole && (col == ColLtp || col == ColDelta || col == ColPnl)) {
+        if (!chain_.rows.isEmpty() && !fincept::services::options::chain_math::leg_row(chain_, leg))
+            return tr("This contract is not in the option chain on screen (%1 %2). Open its underlying and expiry on "
+                      "the Chain tab.")
+                .arg(chain_.underlying, chain_.expiry);
+        if (leg.lot_size <= 0 && col != ColLtp)
+            return tr("The lot size of this contract is not known.");
+        return {};
     }
 
     if (role == Qt::ForegroundRole) {
@@ -175,12 +185,14 @@ QVariant LegEditorModel::data(const QModelIndex& index, int role) const {
             }
             case ColPnl: {
                 double pnl = resolve_pnl(leg);
-                if (pnl == 0 && resolve_ltp(leg) <= 0)
+                if (pnl == 0 && (resolve_ltp(leg) <= 0 || leg.lot_size <= 0))
                     return QString::fromUtf8("—");
                 return fno_signed_money(pnl, ccy()); // the user's decimals setting
             }
             case ColDelete:
                 return QString::fromUtf8("✕");
+            default:
+                break;
         }
     }
     return {};

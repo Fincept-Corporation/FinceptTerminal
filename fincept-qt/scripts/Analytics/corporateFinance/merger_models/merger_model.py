@@ -1,11 +1,12 @@
 """Complete Merger Model - Accretion/Dilution Analysis
 
 CLI (python merger_model.py <command> <json>): build | accretion_dilution | sensitivity | pro_forma, keys acquirer
-{revenue, ebitda, net_income, shares, share_price}, target {revenue, net_income, ...}, deal_value, premium, cash_pct,
-synergies, integration_costs; pro_forma also takes years (horizon, 1-10) and revenue_growth (fraction a year).
-accretion_dilution and sensitivity use merger_models/accretion_engine.py (EPS bridge, 3 years, breakeven synergies,
-premium x synergies and premium x cash-mix grids); they also take cash_from_balance_sheet, cost_of_debt, cash_yield,
-tax_rate, synergy_phase [y1, y2, y3], integration_costs_y1..y3, amortization, earnings_growth.
+{revenue, ebitda, net_income, shares, share_price}, target {revenue, ebitda, net_income}, deal_value, premium, cash_pct,
+cash_from_balance_sheet, cost_of_debt, cash_yield, tax_rate, synergies, synergy_phase [y1, y2, y3],
+integration_costs_y1..y3, amortization, earnings_growth; pro_forma also takes years (horizon, 1-10) and revenue_growth
+(fraction a year).
+All four use merger_models/accretion_engine.py for every profit and EPS figure, so the same deal has the same year 1 in
+each of them; a figure the model needs and was not given is asked for (missing_inputs), not assumed.
 Native positional forms: build <acq> <tgt> <terms> | accretion_dilution <model_json> | pro_forma <acq> <tgt> <year>.
 """
 import sys
@@ -97,6 +98,7 @@ class MergerModel:
 
         deal_structure = {
             'new_debt': new_debt_needed,
+            'cash_used': cash_from_balance_sheet,
             'synergies': total_synergies,
             'integration_costs': self.deal_terms.get('integration_costs', 0),
             'tax_rate': self.deal_terms.get('tax_rate', 0.21),
@@ -221,7 +223,7 @@ class MergerModel:
             },
             'breakeven_analysis': {
                 'breakeven_synergies': model_results['breakeven_synergies'],
-                'synergies_cushion': (
+                'synergies_cushion': None if model_results['breakeven_synergies'] is None else (
                     self.deal_terms.get('synergies') or
                     (self.deal_terms.get('cost_synergies', 0) + self.deal_terms.get('revenue_synergies', 0))
                 ) - model_results['breakeven_synergies']
@@ -316,12 +318,12 @@ def _svc_merger_inputs(p):
     target = _svc_company(p, "target", ref_margin, tax_rate)
     if "acquirer_eps" in p and not (isinstance(p.get("acquirer"), dict) and p["acquirer"].get("eps")):
         acquirer["eps"] = float(p["acquirer_eps"])
-    price = _svc_num(p, "deal_value", "purchase_price", "target_deal_value", default=None)
-    if not price:
-        price = max(float(target["net_income"]), 1.0) * 20.0
+    price = _svc_num(p, "deal_value", "purchase_price", default=0.0)
     cash_pct = _svc_num(p, "cash_pct", "cash_percentage", default=0.5)
     if cash_pct > 1.0:
         cash_pct /= 100.0
+    if "cash" not in acquirer:
+        acquirer["cash"] = _svc_num(p, "cash_from_balance_sheet", "acquirer_cash_used", default=0.0)
     synergies = _svc_num(p, "synergies", default=None)
     if synergies is None:
         synergies = _svc_num(p, "cost_synergies", default=0.0) + _svc_num(p, "revenue_synergies", default=0.0)
@@ -329,14 +331,39 @@ def _svc_merger_inputs(p):
         "purchase_price": price,
         "cash_consideration": price * cash_pct,
         "stock_consideration": price * (1.0 - cash_pct),
-        "acquirer_stock_price": _svc_num(p, "acquirer_stock_price", "new_share_price",
-                                         default=float(acquirer.get("stock_price") or acquirer["eps"] * 15.0 or 50.0)),
+        "acquirer_stock_price": _svc_num(p, "acquirer_stock_price", "acquirer_share_price", "new_share_price",
+                                         default=float(acquirer.get("share_price") or acquirer.get("stock_price") or 0.0)),
         "synergies": synergies,
         "integration_costs": _svc_num(p, "integration_costs", default=0.0),
         "tax_rate": tax_rate,
-        "debt_interest_rate": _svc_num(p, "debt_interest_rate", default=0.05),
+        "debt_interest_rate": _svc_num(p, "debt_interest_rate", "cost_of_debt", default=0.0),
     }
     return acquirer, target, terms
+
+
+def _svc_build(p):
+    """The complete model: funding, goodwill, contribution and balance sheet of the native model, every profit and
+    EPS figure of the accretion engine (the native model rebuilds net income from an estimated cost structure)."""
+    from corporateFinance.merger_models.accretion_engine import analyze, project
+    analysis = analyze(p)  # first: it asks for the figures the native model would make up
+    projection = project(dict(p, years=5))
+    acquirer, target, terms = _svc_merger_inputs(p)
+    results = MergerModel(acquirer, target, terms).build_complete_model()
+    results.update(
+        accretion_dilution=analysis["accretion_dilution"],
+        breakeven_synergies=analysis["breakeven_synergies"],
+        pro_forma_year1=projection["projections"][0],
+        multi_year_projections={row["year"]: row for row in projection["projections"]},
+        standalone_vs_proforma=projection["standalone_vs_proforma"],
+        sensitivity_analysis=analysis["sensitivity"],
+        assumptions=projection["assumptions"],
+    )
+    for key in ("notes", "missing_inputs"):
+        if key in projection:
+            results[key] = projection[key]
+    if "missing_inputs" in projection:  # an EBITDA was not given: its share is unknown, not the estimated one
+        results["contribution_analysis"]["ebitda_contribution"] = {"acquirer_pct": None, "target_pct": None}
+    return results
 
 
 def _service_dispatch(argv):
@@ -351,52 +378,23 @@ def _service_dispatch(argv):
         return False
     if "acquirer_data" in p or "deal_terms" in p:
         return False  # the native `accretion_dilution <model_data_json>` form (same argv shape) — not a flat call
-    if argv[1] in ("accretion_dilution", "sensitivity"):
-        # One transparent model for the headline, the EPS bridge and the grids (accretion_engine.py): every
-        # figure on the view reconciles, and an input it needs is asked for instead of assumed.
-        from corporateFinance.merger_models.accretion_engine import analyze, AccretionInputError
-        try:
+    # One transparent model for the headline, the EPS bridge, the grids and the projections (accretion_engine.py):
+    # every figure of a deal reconciles, and an input it needs is asked for instead of assumed.
+    from corporateFinance.merger_models.accretion_engine import analyze, project, AccretionInputError
+    try:
+        if argv[1] == "pro_forma":
+            result = project(p)
+        elif argv[1] == "build":
+            result = _svc_build(p)
+        else:
             result = analyze(p)
             if argv[1] == "sensitivity":
                 result = dict(result["sensitivity"],
                               base_accretion_pct=result["accretion_dilution"]["accretion_dilution_pct"])
-            print(json.dumps({"success": True, "data": result}, default=str))
-        except AccretionInputError as e:
-            print(json.dumps({"success": False, "error": str(e), "missing_inputs": e.missing, "command": argv[1]}))
-            sys.exit(1)
-        except Exception as e:
-            print(json.dumps({"success": False, "error": str(e), "command": argv[1]}))
-            sys.exit(1)
-        return True
-    try:
-        acquirer, target, terms = _svc_merger_inputs(p)
-        model = MergerModel(acquirer, target, terms)
-        results = model.build_complete_model()
-        if argv[1] == "build":
-            data = results
-        else:
-            # `years` is the projection horizon; year 1 = the companies' figures as supplied, later years grow
-            # revenue (and revenue-driven costs) at `revenue_growth` a year.
-            years = min(max(int(_svc_num(p, "years", "year", default=1.0)), 1), 10)
-            growth = _svc_num(p, "revenue_growth", default=0.0)
-            builder = model.pro_forma_builder
-            projections = []
-            for yr in range(1, years + 1):
-                row = builder.build_pro_forma_income_statement(yr, growth)
-                projections.append({
-                    "year": yr, "revenue": row["revenue"], "ebitda": row["ebitda"],
-                    "ebitda_margin_pct": row["ebitda_margin"], "ebit": row["ebit"],
-                    "interest_expense": row["interest_expense"], "net_income": row["net_income"], "eps": row["eps"],
-                    "synergies_realized": row["synergies_realized"], "integration_costs": row["integration_costs"],
-                })
-            data = {
-                "pro_forma": builder.build_pro_forma_income_statement(years, growth),
-                "year": years,
-                "revenue_growth": growth,
-                "projections": projections,
-                "standalone_vs_proforma": results.get("standalone_vs_proforma", {}),
-            }
-        print(json.dumps({"success": True, "data": data}, default=str))
+        print(json.dumps({"success": True, "data": result}, default=str))
+    except AccretionInputError as e:
+        print(json.dumps({"success": False, "error": str(e), "missing_inputs": e.missing, "command": argv[1]}))
+        sys.exit(1)
     except Exception as e:
         print(json.dumps({"success": False, "error": str(e), "command": argv[1]}))
         sys.exit(1)

@@ -49,10 +49,13 @@ QString timeframe_to_resolution(const QString& tf) {
 // timeframe; callers build 10m from 5m instead.
 bool hds_broker_has_native_10m(const QString& broker_id) {
     static const QSet<QString> s = {
-        QStringLiteral("zerodha"),   QStringLiteral("angelone"), QStringLiteral("upstox"),
-        QStringLiteral("fyers"),     QStringLiteral("groww"),    QStringLiteral("fivepaisa"),
-        QStringLiteral("flattrade"), QStringLiteral("shoonya"),  QStringLiteral("samco"),
-        QStringLiteral("saxobank"),
+        QStringLiteral("zerodha"),   QStringLiteral("angelone"),    QStringLiteral("upstox"),
+        QStringLiteral("fyers"),     QStringLiteral("groww"),       QStringLiteral("fivepaisa"),
+        QStringLiteral("flattrade"), QStringLiteral("shoonya"),     QStringLiteral("samco"),
+        QStringLiteral("saxobank"),  QStringLiteral("iifl"),        QStringLiteral("kotak"),
+        QStringLiteral("aliceblue"), QStringLiteral("paytm"),       QStringLiteral("tradejini"),
+        QStringLiteral("dhan"),      QStringLiteral("icicidirect"), QStringLiteral("alpaca"),
+        QStringLiteral("tradier"),   QStringLiteral("ibkr"),
     };
     return s.contains(broker_id);
 }
@@ -65,8 +68,10 @@ bool hds_broker_has_native_10m(const QString& broker_id) {
 // Unresolvable token brokers return "" so the caller skips/falls back.
 const QSet<QString>& hds_brokers_needing_token() {
     static const QSet<QString> s = {
-        QStringLiteral("motilal"), QStringLiteral("aliceblue"), QStringLiteral("fivepaisa"),
-        QStringLiteral("iifl"),    QStringLiteral("ibkr"),      QStringLiteral("saxobank"),
+        QStringLiteral("motilal"),
+        QStringLiteral("aliceblue"),
+        QStringLiteral("fivepaisa"),
+        QStringLiteral("iifl"),
     };
     return s;
 }
@@ -138,7 +143,8 @@ void HistoricalDataService::fetch(const QString& symbol, const QString& timefram
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     if (auto it = cache_.constFind(key); it != cache_.constEnd()) {
         if (now - it->fetched_ms < HDS_CACHE_TTL_MS && !it->candles.isEmpty()) {
-            callback(true, it->candles, {});
+            const auto candles = it->candles; // the callback may ask for more, and move the cache
+            callback(true, candles, {});
             return;
         }
     }

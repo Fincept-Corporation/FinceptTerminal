@@ -408,8 +408,17 @@ class CtbUser : public Block {
         fl->setSpacing(3);
         text_ = ctb_label(frame_, "ctbUserText");
         sent_ = ctb_label(frame_, "ctbSentWith");
+        show_ = ctb_mini(frame_, ctb_tr("SHOW"), ctb_tr("Show everything that went with this message"));
+        QObject::connect(show_, &QToolButton::clicked, this, [this]() {
+            if (host_ && host_->act)
+                host_->act(Action{QStringLiteral("show_sent"), item_->id, item_->turn, {}});
+        });
         fl->addWidget(text_);
-        fl->addWidget(sent_);
+        auto* row = new QHBoxLayout;
+        row->setSpacing(6);
+        row->addWidget(sent_, 1);
+        row->addWidget(show_, 0, Qt::AlignTop);
+        fl->addLayout(row);
         vl->addWidget(frame_);
         sync();
     }
@@ -417,12 +426,14 @@ class CtbUser : public Block {
         text_->setText(item_->text);
         sent_->setText(item_->text2.isEmpty() ? QString() : ctb_tr("Sent with: %1").arg(item_->text2));
         sent_->setVisible(!item_->text2.isEmpty());
+        show_->setVisible(!item_->sent.isEmpty());
     }
 
   private:
     QFrame* frame_ = nullptr;
     QLabel* text_ = nullptr;
     QLabel* sent_ = nullptr;
+    QToolButton* show_ = nullptr;
 };
 
 // ── Rich text (paragraph, heading, list, quote) and notes ───────────────────

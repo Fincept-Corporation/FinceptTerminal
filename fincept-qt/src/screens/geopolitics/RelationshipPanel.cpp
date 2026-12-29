@@ -37,17 +37,23 @@ static constexpr int kRelMaxCountries = 9;
 /// Event categories shown as crisis cards.
 static constexpr int kRelMaxCategories = 9;
 
-// Severity is a state, not a price direction: red → orange → yellow → green.
-static QColor severity_color(const QString& sev) {
-    if (sev == "critical")
-        return QColor(ui::colors::DANGER());
-    if (sev == "high")
+// How much the news reports about an entry. No alarm colours: many reports are not a severe event.
+static QColor coverage_color(const QString& coverage) {
+    if (coverage == QLatin1String("heavy"))
         return QColor(ui::colors::AMBER());
-    if (sev == "medium")
-        return QColor(ui::colors::WARNING());
-    if (sev == "low")
-        return QColor(ui::colors::SUCCESS());
+    if (coverage == QLatin1String("medium"))
+        return QColor(ui::colors::TEXT_PRIMARY());
+    if (coverage == QLatin1String("light"))
+        return QColor(ui::colors::TEXT_SECONDARY());
     return QColor(ui::colors::INFO()); // organization
+}
+
+static QString coverage_text(const QString& coverage) {
+    if (coverage == QLatin1String("heavy"))
+        return RelationshipPanel::tr("HEAVY COVERAGE");
+    if (coverage == QLatin1String("medium"))
+        return RelationshipPanel::tr("MEDIUM COVERAGE");
+    return RelationshipPanel::tr("LIGHT COVERAGE");
 }
 
 RelationshipPanel::RelationshipPanel(QWidget* parent) : QWidget(parent) {
@@ -61,11 +67,11 @@ void RelationshipPanel::build_ui() {
 
     // Header
     auto* header = new QWidget(this);
-    header->setMinimumHeight(48);
+    header->setMinimumHeight(30);
     header->setStyleSheet(
         QString("background:%1; border-bottom:1px solid %2;").arg(ui::colors::BG_RAISED(), ui::colors::BORDER_DIM()));
     auto* hhl = new QHBoxLayout(header);
-    hhl->setContentsMargins(16, 0, 16, 0);
+    hhl->setContentsMargins(16, 3, 16, 3);
     hhl->setSpacing(12);
 
     title_lbl_ = new QLabel(tr("GEOPOLITICAL RELATIONSHIP NETWORK"), header);
@@ -132,7 +138,7 @@ void RelationshipPanel::build_ui() {
     cvl->setContentsMargins(16, 16, 16, 16);
     cvl->setSpacing(16);
 
-    // How the cards are derived (live event statistics, relative severity bands).
+    // How the cards are derived (event statistics, coverage relative to the busiest entry).
     {
         sample_note_ = new QLabel(content);
         sample_note_->setWordWrap(true);
@@ -229,13 +235,13 @@ void RelationshipPanel::rebuild_sections() {
               [](const UniqueCategory& a, const UniqueCategory& b) { return a.event_count > b.event_count; });
     cats.resize(std::min<qsizetype>(cats.size(), kRelMaxCategories));
 
-    // Severity is relative to the busiest entry of the same list: >= 50 % of its
-    // event count critical, >= 20 % high, otherwise medium.
+    // Coverage is relative to the busiest entry of the same list: heavy from half of its event count on,
+    // medium from a fifth. The feed has no measure of how serious an event is.
     auto band = [](int count, int top) -> QString {
         if (top <= 0)
-            return QStringLiteral("medium");
+            return QStringLiteral("light");
         const double r = static_cast<double>(count) / top;
-        return r >= 0.5 ? QStringLiteral("critical") : (r >= 0.2 ? QStringLiteral("high") : QStringLiteral("medium"));
+        return r >= 0.5 ? QStringLiteral("heavy") : (r >= 0.2 ? QStringLiteral("medium") : QStringLiteral("light"));
     };
     auto events_text = [](int n) { return tr("%1 events").arg(QLocale().toString(n)); };
 
@@ -321,7 +327,7 @@ void RelationshipPanel::rebuild_sections() {
                 es->set_glyph(QStringLiteral("◎"), ui::EmptyState::Tone::Info);
                 es->set_title(tr("Most active countries and event categories"));
                 es->set_message(tr("Cards for the busiest countries and event categories of the news-event feed, "
-                                   "ranked by event count with a relative severity band. Load events on the "
+                                   "ranked by how many events were reported. Load events on the "
                                    "MONITOR tab to see the counts of that page here for free."));
                 es->set_details({{tr("Countries list"), tr("3 credits")},
                                  {tr("Categories list"), tr("3 credits")},
@@ -350,7 +356,7 @@ void RelationshipPanel::rebuild_sections() {
 }
 
 QWidget* RelationshipPanel::build_node_card(const RelationshipNode& node, QWidget* parent, const QString& detail) {
-    auto color = severity_color(node.severity.isEmpty() ? "organization" : node.severity);
+    auto color = coverage_color(node.coverage);
     const QString col_hex = color.name();
 
     auto* card = new QWidget(parent);
@@ -389,7 +395,7 @@ QWidget* RelationshipPanel::build_node_card(const RelationshipNode& node, QWidge
                             .arg(ui::fonts::DATA_FAMILY));
     name_hl->addWidget(name, 1);
 
-    const QString badge_text = node.severity.isEmpty() ? node.type.toUpper() : node.severity.toUpper();
+    const QString badge_text = node.coverage.isEmpty() ? node.type.toUpper() : coverage_text(node.coverage);
     auto* badge = new QLabel(badge_text, name_row);
     badge->setStyleSheet(QString("color:%1; font-size:%2px; font-weight:700; font-family:%3;"
                                  "padding:2px 6px; background:%4; border:1px solid %5;"
@@ -524,12 +530,14 @@ void RelationshipPanel::retranslateUi() {
     if (sample_note_)
         sample_note_->setText(
             page_counts
-                ? tr("Counts of the %1 events on the Monitor tab, with severity relative to the busiest entry "
-                     "(critical ≥ 50 %, high ≥ 20 % of its events). LOAD LIVE STATISTICS ranks the whole feed. "
+                ? tr("Counts of the %1 events on the Monitor tab. Coverage is how often the news reported an entry, "
+                     "not how serious its events are: heavy is at least half as often as the busiest entry, medium at "
+                     "least a fifth. LOAD LIVE STATISTICS ranks the whole feed. "
                      "Click a card for its events in the Monitor and its HDX datasets.")
                       .arg(page_events_)
-                : tr("Live event statistics: the most active countries and event categories of the news-event feed, "
-                     "with severity relative to the busiest entry (critical ≥ 50 %, high ≥ 20 % of its events). "
+                : tr("The countries and event categories the news-event feed reports most. Coverage is how often the "
+                     "news reported an entry, not how serious its events are: heavy is at least half as often as the "
+                     "busiest entry, medium at least a fifth. "
                      "Click a card for its events in the Monitor and its HDX datasets."));
     if (stats_lbl_)
         stats_lbl_->setText(tr("COUNTRIES: %1  |  CATEGORIES: %2  |  ORGANIZATIONS: %3")

@@ -5,15 +5,14 @@ fiscal openness rankings, and governance dimensions for countries globally.
 """
 import sys
 import json
-import os
 import requests
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any
 
-API_KEY = os.environ.get('OBS_API_KEY', '')
+import fincept_connector as fc
+
 BASE_URL = "https://www.internationalbudget.org/api"
 
-# Public OBS data is available via IBP GitHub and API endpoints
-OBS_DATA_URL = "https://raw.githubusercontent.com/IBPNetwork/obs-data/main/data"
+SURVEY_YEARS = [2006, 2008, 2010, 2012, 2015, 2017, 2019, 2021, 2023]
 
 session = requests.Session()
 adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=3)
@@ -27,83 +26,61 @@ def _make_request(endpoint: str, params: Dict = None) -> Any:
         response = session.get(url, params=params, timeout=30)
         response.raise_for_status()
         return response.json()
-    except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}: {str(e)}"}
     except requests.exceptions.RequestException as e:
-        return {"error": f"Request failed: {str(e)}"}
-    except (json.JSONDecodeError, ValueError) as e:
-        return {"error": f"JSON decode error: {str(e)}"}
+        return {"error": fc.request_error("The International Budget Partnership", e)}
+    except ValueError:
+        return {"error": "The International Budget Partnership returned a response that is not JSON"}
 
 
-def _fetch_obs_json(path: str) -> Any:
-    """Fetch OBS data from the IBP public data repository."""
-    url = f"{OBS_DATA_URL}/{path}"
-    try:
-        response = session.get(url, timeout=30)
-        response.raise_for_status()
-        return response.json()
-    except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}: {str(e)}"}
-    except requests.exceptions.RequestException as e:
-        return {"error": f"Request failed: {str(e)}"}
-    except (json.JSONDecodeError, ValueError) as e:
-        return {"error": f"JSON decode error: {str(e)}"}
-
-
-def get_obs_scores(year: int = 2023, country: str = None) -> Any:
+def get_obs_scores(year: int = SURVEY_YEARS[-1], country: str = None) -> Any:
     """Return Open Budget Index scores for all countries in a survey year."""
     data = _make_request(f"obs/scores/{year}")
     if isinstance(data, dict) and "error" in data:
-        # Fallback to known OBS survey years with static structure
-        obs_years = [2006, 2008, 2010, 2012, 2015, 2017, 2019, 2021, 2023]
-        return {"year": year, "available_years": obs_years,
-                "note": "OBS scores available for survey years only", "data": []}
+        return data
     return {"year": year, "country_filter": country, "scores": data}
 
 
-def get_country_score(country: str, year: int = 2021) -> Any:
+def get_country_score(country: str, year: int = SURVEY_YEARS[-1]) -> Any:
     """Return the full OBI score breakdown for a specific country and survey year."""
     data = _make_request(f"obs/country/{country}/{year}")
     if isinstance(data, dict) and "error" in data:
-        return {"country": country, "year": year, "note": "Direct API access may require credentials", "data": {}}
+        return data
     return {"country": country, "year": year, "score": data}
 
 
-def get_rankings(year: int = 2021, dimension: str = "obi") -> Any:
+def get_rankings(year: int = SURVEY_YEARS[-1], dimension: str = "obi") -> Any:
     """Return country rankings by OBI score or a specific dimension."""
     valid_dims = ["obi", "transparency", "oversight", "participation"]
     if dimension not in valid_dims:
         return {"error": f"dimension must be one of: {valid_dims}"}
     data = _make_request(f"obs/rankings/{year}/{dimension}")
     if isinstance(data, dict) and "error" in data:
-        return {"year": year, "dimension": dimension, "note": "Rankings data requires API access", "rankings": []}
+        return data
     return {"year": year, "dimension": dimension, "rankings": data}
 
 
 def get_historical_trends(country: str) -> Any:
     """Return historical OBI scores across all available survey years for a country."""
-    years = [2006, 2008, 2010, 2012, 2015, 2017, 2019, 2021]
-    history = []
-    for year in years:
+    history, failure = [], None
+    for year in SURVEY_YEARS:
         data = _make_request(f"obs/country/{country}/{year}")
-        if not (isinstance(data, dict) and "error" in data):
+        if isinstance(data, dict) and "error" in data:
+            failure = data
+        else:
             history.append({"year": year, "data": data})
+    if not history:
+        return failure
     return {"country": country, "history": history, "years_covered": [h["year"] for h in history]}
 
 
-def get_regional_averages(year: int = 2021, region: str = None) -> Any:
+def get_regional_averages(year: int = SURVEY_YEARS[-1], region: str = None) -> Any:
     """Return regional average OBI scores for a survey year."""
     params = {"year": year}
     if region:
         params["region"] = region
     data = _make_request(f"obs/regional/{year}", params=params)
     if isinstance(data, dict) and "error" in data:
-        # Return known regions structure
-        regions = ["Sub-Saharan Africa", "Asia & Pacific", "Eastern Europe & Central Asia",
-                   "Latin America & Caribbean", "Middle East & North Africa",
-                   "South Asia", "Western Europe & North America"]
-        return {"year": year, "regions": regions,
-                "note": "Regional averages require API access", "averages": {}}
+        return data
     return {"year": year, "region": region, "regional_averages": data}
 
 
@@ -119,6 +96,11 @@ def get_dimensions() -> Any:
     return {"dimensions": dimensions, "count": len(dimensions)}
 
 
+def _arg(args, index, default=None):
+    """One argument; the default when it is missing or empty."""
+    return args[index] if len(args) > index and args[index] else default
+
+
 def main(args=None):
     if args is None:
         args = sys.argv[1:]
@@ -128,19 +110,19 @@ def main(args=None):
     command = args[0]
     result = {"error": f"Unknown command: {command}"}
     if command == "scores":
-        year = int(args[1]) if len(args) > 1 else 2021
-        country = args[2] if len(args) > 2 else None
+        year = int(_arg(args, 1, SURVEY_YEARS[-1]))
+        country = _arg(args, 2)
         result = get_obs_scores(year, country)
     elif command == "country":
         country = args[1] if len(args) > 1 else ""
         if not country:
             result = {"error": "country required"}
         else:
-            year = int(args[2]) if len(args) > 2 else 2021
+            year = int(_arg(args, 2, SURVEY_YEARS[-1]))
             result = get_country_score(country, year)
     elif command == "rankings":
-        year = int(args[1]) if len(args) > 1 else 2021
-        dimension = args[2] if len(args) > 2 else "obi"
+        year = int(_arg(args, 1, SURVEY_YEARS[-1]))
+        dimension = _arg(args, 2, "obi")
         result = get_rankings(year, dimension)
     elif command == "trends":
         country = args[1] if len(args) > 1 else ""
@@ -149,8 +131,8 @@ def main(args=None):
         else:
             result = get_historical_trends(country)
     elif command == "regional":
-        year = int(args[1]) if len(args) > 1 else 2021
-        region = args[2] if len(args) > 2 else None
+        year = int(_arg(args, 1, SURVEY_YEARS[-1]))
+        region = _arg(args, 2)
         result = get_regional_averages(year, region)
     elif command == "dimensions":
         result = get_dimensions()

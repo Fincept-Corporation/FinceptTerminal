@@ -1006,7 +1006,10 @@ bool InstrumentResolver::wants_yahoo(const Request& r) const {
         if (ci::is_exact_match(h.match))
             return false; // exact hits are listed already (several of them: the list is the answer)
     if (r.mode == Mode::Search) {
-        if (r.parsed.cleaned.size() < 3 || yahoo_in_flight_ >= kIsrYahooGlobalMax)
+        // Two characters are a name in Chinese, and there the script asks a source that knows it.
+        const bool chinese = !r.parsed.cleaned.isEmpty() && r.parsed.cleaned.at(0).script() == QChar::Script_Han &&
+                             (r.ctx.home_country == QLatin1String("CN") || r.ctx.home_country == QLatin1String("HK"));
+        if (r.parsed.cleaned.size() < (chinese ? 2 : 3) || yahoo_in_flight_ >= kIsrYahooGlobalMax)
             return false;
         return !r.backend_ok || cur.matches.size() < 3;
     }

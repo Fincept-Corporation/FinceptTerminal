@@ -11,7 +11,8 @@
 //   * Treasury curve: kept in memory for 6 hours and saved to <cache>/derivatives/;
 //     when a refresh fails the last saved curve is returned, flagged stale, with the
 //     reason. treasury_now() / rate_for() read it synchronously for rate prefills.
-//   * Futures curves: kept in memory for 5 minutes per root.
+//   * Futures curves: kept in memory for 5 minutes per root. A root with a country in front
+//     ("TW:TX") is a future of that country's own exchange, from ExchangeOptionsService.
 
 #include "services/options/DerivMarketData.h"
 

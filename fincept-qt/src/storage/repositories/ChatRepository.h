@@ -39,6 +39,8 @@ class ChatRepository : public BaseRepository<ChatSession> {
     Result<void> add_message(const QString& session_id, const QString& role, const QString& content,
                              const QString& provider = {}, const QString& model = {}, int tokens = 0);
     Result<QVector<ChatMessage>> get_messages(const QString& session_id);
+    /// The first `max_chars` of the user's messages, of every session, that begin with `prefix`.
+    Result<QStringList> user_messages_beginning_with(const QString& prefix, int max_chars);
     Result<void> delete_messages(const QString& session_id);
 
   private:

@@ -3,6 +3,7 @@
 #include "core/config/AppPaths.h"
 #include "core/logging/Logger.h"
 #include "python/PythonRunner.h"
+#include "services/options/ExchangeOptionsService.h"
 
 #include <QDir>
 #include <QFile>
@@ -80,7 +81,7 @@ CurveDataService::TreasuryPtr CurveDataService::treasury_now() {
     if (!disk_checked_) {
         disk_checked_ = true;
         QFile f(cds_treasury_path());
-        if (f.size() < 256 * 1024 && f.open(QIODevice::ReadOnly)) { // ~1 KB: a synchronous read is fine
+        if (f.size() < 256LL * 1024 && f.open(QIODevice::ReadOnly)) { // ~1 KB: a synchronous read is fine
             auto c = std::make_shared<market::TreasuryCurve>(market::parse_treasury_curve(f.readAll()));
             if (c->ok())
                 treasury_ = c; // loaded_at stays invalid: refreshed on the next request
@@ -127,7 +128,7 @@ quint64 CurveDataService::treasury_curve(bool force, QObject* ctx, TreasuryCallb
     python::PythonRunner::RunOptions opts;
     opts.timeout_ms = kScriptTimeoutMs;
     opts.cancel_token = token;
-    opts.max_output_bytes = 1024 * 1024;
+    opts.max_output_bytes = 1024LL * 1024;
     python::PythonRunner::instance().run_with_options(
         QString::fromLatin1(kCurveScript), {QStringLiteral("treasury_curve")}, opts,
         [this, id, guard, cb](python::PythonResult res) {
@@ -189,10 +190,26 @@ quint64 CurveDataService::futures_curve(const QString& root_in, int months, bool
     }
     auto token = std::make_shared<std::atomic<bool>>(false);
     pending_.insert(id, {token});
+    if (root.indexOf(QLatin1Char(':')) == 2) {
+        ExchangeOptionsService::instance().futures(
+            root.left(2), force, this, [this, id, guard, cb, root](const ExchangeOptionsService::FuturesPtr& list) {
+                if (!pending_.remove(id) || !guard)
+                    return;
+                auto curve = std::make_shared<market::FuturesCurve>(exchange::futures_curve(*list, root.mid(3)));
+                FuturesReply r;
+                if (curve->ok())
+                    r.curve = curve;
+                else
+                    r.message = list->message.isEmpty() ? tr("The exchange lists no contract months of this future.")
+                                                        : list->message;
+                cb(r);
+            });
+        return id;
+    }
     python::PythonRunner::RunOptions opts;
     opts.timeout_ms = kScriptTimeoutMs;
     opts.cancel_token = token;
-    opts.max_output_bytes = 1024 * 1024;
+    opts.max_output_bytes = 1024LL * 1024;
     python::PythonRunner::instance().run_with_options(
         QString::fromLatin1(kCurveScript),
         {QStringLiteral("futures_curve"), root, QStringLiteral("--months"), QString::number(std::clamp(months, 2, 24))},

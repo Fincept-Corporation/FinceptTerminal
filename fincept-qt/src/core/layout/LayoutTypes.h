@@ -11,6 +11,8 @@
 #include <QString>
 #include <QStringList>
 
+#include <optional>
+
 namespace fincept::layout {
 
 // ── Schema versions ──────────────────────────────────────────────────────────
@@ -66,6 +68,9 @@ struct PanelState {
     int state_version = 0;       ///< IStatefulScreen::state_version() at save time.
     int schema_version = kPanelStateVersion;
     QString dock_id;             ///< Router/ADS id, e.g. "watchlist#dup3". Empty in older layouts.
+    /// The panel has not been opened since a layout gave it `state_blob`: what it
+    /// stored itself is older than this (see PanelContents.h).
+    bool contents_pending = false;
 
     QJsonObject to_json() const;
     static PanelState from_json(const QJsonObject& obj);
@@ -137,6 +142,10 @@ struct Workspace {
     /// Per-link-group last context. Restored on workspace load so AAPL stays
     /// red after a restart. Stored opaquely; LinkManager owns the schema.
     QHash<QString, QByteArray> link_state;
+
+    /// kind "auto" only: the saved layout that was open (null id: none). Unset in one
+    /// written by a build that did not record it.
+    std::optional<LayoutId> based_on;
 
     int schema_version = kWorkspaceVersion;
 

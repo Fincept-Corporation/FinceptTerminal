@@ -16,11 +16,17 @@
 namespace fincept::trading {
 namespace {
 
-const QString kMd = QStringLiteral("https://ttblaze.iifl.com/apimarketdata");
+const QString kMd = QStringLiteral("https://ttblaze.iifl.com/apibinarymarketdata");
 const QString kSegMarker = QStringLiteral("#SEG:");
 const QString kIdxMarker = QStringLiteral("#IDX:");
 
-const QStringList kSegments = {"NSECM", "NSECD", "NSEFO", "BSECM", "BSEFO", "MCXFO"};
+const QStringList kSegments = {"NSECM", "NSEFO", "BSECM", "BSEFO", "MCXFO", "NSECD"};
+
+// Its documentation shows every answer in a list of one.
+QJsonObject xts_answer(const QByteArray& resp) {
+    const QJsonDocument doc = QJsonDocument::fromJson(resp);
+    return doc.isArray() ? doc.array().at(0).toObject() : doc.object();
+}
 
 QByteArray download_iifl(const BrokerCredentials& creds) {
     // access_token packed: trade_token:::feed_token
@@ -41,14 +47,14 @@ QByteArray download_iifl(const BrokerCredentials& creds) {
         const QByteArray resp =
             http_post_blocking(kMd + "/instruments/master", QJsonDocument(body).toJson(QJsonDocument::Compact),
                                "application/json", headers, 60000);
-        if (resp.isEmpty())
-            continue;
-        const QJsonObject o = QJsonDocument::fromJson(resp).object();
-        if (o.value("type").toString() != "success")
-            continue;
-        const QString result = o.value("result").toString();
-        if (result.isEmpty())
-            continue;
+        const QJsonObject o = xts_answer(resp);
+        const QString result = o.value("type").toString() == "success" ? o.value("result").toString() : QString();
+        if (result.isEmpty()) {
+            if (seg == "NSECD" || seg == "MCXFO") // not every account has these
+                continue;
+            LOG_WARN("XtsSource", logf("IIFL sent no instruments for a segment", {{"segment", seg}}));
+            return {};
+        }
         combined += (kSegMarker + seg + "\n").toUtf8();
         combined += result.toUtf8();
         combined += '\n';
@@ -60,8 +66,7 @@ QByteArray download_iifl(const BrokerCredentials& creds) {
             http_get_blocking(kMd + "/instruments/indexlist?exchangeSegment=" + xseg, headers, 30000);
         if (resp.isEmpty())
             continue;
-        const QJsonArray list =
-            QJsonDocument::fromJson(resp).object().value("result").toObject().value("indexList").toArray();
+        const QJsonArray list = xts_answer(resp).value("result").toObject().value("indexList").toArray();
         if (list.isEmpty())
             continue;
         combined += (kIdxMarker + xseg + "\n").toUtf8();
@@ -154,24 +159,19 @@ QVector<Instrument> parse_iifl(const QByteArray& payload) {
         inst.exchange_token = inst.instrument_token;
         inst.name = c[3].trimmed().toUpper();
         inst.lot_size = qMax(1, c[12].toInt());
+        inst.freeze_quantity = c[10].toInt();
         const double tick = c[11].toDouble();
         inst.tick_size = tick > 0.0 ? tick : 0.05;
         inst.brexchange = seg;
 
         if (!is_fo) {
-            const QString series = c.value(5).trimmed().toUpper();
-            if (series == "EQ" || series == "BE") {
-                inst.instrument_type = InstrumentType::EQ;
-                inst.brsymbol = c.value(14, c[3]);
-                inst.exchange = exch;
-                inst.symbol = norm::strip_eq_suffix(inst.name);
-            } else if (series == "SPOT") {
+            const QString series = c.value(5).trimmed().toUpper(); // NSE series or BSE group
+            inst.brsymbol = c.value(14, c[3]);
+            if (series == "SPOT") {
                 inst.instrument_type = InstrumentType::INDEX;
-                inst.brsymbol = c.value(14, c[3]);
-                inst.exchange = norm::normalise_exchange(exch, InstrumentType::INDEX);
-                inst.symbol = norm::normalise_index_symbol(inst.name);
+                norm::complete(inst, exch, {}, inst.name);
             } else {
-                continue;
+                norm::complete_cash(inst, exch, inst.name, series);
             }
             if (inst.symbol.isEmpty())
                 continue;
@@ -202,10 +202,13 @@ QVector<Instrument> parse_iifl(const QByteArray& payload) {
         inst.instrument_type = t;
         inst.strike = (t == InstrumentType::FUT) ? 0.0 : strike;
         inst.brsymbol = c.value(19, c[4]); // DisplayName, fallback Description
-        const QString exp_nd = norm::expiry_to_nodash(expiry_raw);
-        inst.expiry = norm::nodash_to_display(exp_nd);
-        inst.exchange = norm::normalise_exchange(exch, t);
-        inst.symbol = norm::synthesize_symbol(inst.name, t, exp_nd, inst.strike, inst.name);
+        const QDate expiry = norm::expiry_date(expiry_raw);
+        if (seg == "BSEFO") { // BSE's own list has internal codes as names ("BSXOPT")
+            const QString underlying = norm::parse_contract_name(c[4].trimmed().toUpper(), expiry).underlying;
+            if (!underlying.isEmpty())
+                inst.name = underlying;
+        }
+        norm::complete(inst, exch, expiry);
         if (inst.symbol.isEmpty())
             continue;
         out.append(inst);

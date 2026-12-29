@@ -40,6 +40,8 @@ class SensitivityTable;
 
 namespace fincept::screens::deriv {
 
+class DerivStressPanel;
+
 class DerivScenarioPage : public QWidget {
     Q_OBJECT
   public:
@@ -109,6 +111,7 @@ class DerivScenarioPage : public QWidget {
     ui::FanChart* cone_ = nullptr;
     QLabel* cone_note_ = nullptr;
     ui::ScenarioGrid* stress_ = nullptr;
+    DerivStressPanel* stress_parts_ = nullptr; ///< what the results are made of
     QLabel* note_ = nullptr;
 };
 

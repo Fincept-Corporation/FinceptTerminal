@@ -1,5 +1,6 @@
 #include "screens/info/TermsScreen.h"
 
+#include "core/config/Brand.h"
 #include "core/events/EventBus.h"
 #include "ui/theme/Theme.h"
 
@@ -181,7 +182,7 @@ QWidget* TermsScreen::build_page() {
 
     // Section 10
     pvl->addWidget(section_heading("10", tr("CONTACT INFORMATION")));
-    pvl->addWidget(body_text(tr("For questions about these Terms, contact us at support@fincept.in")));
+    pvl->addWidget(body_text(tr("For questions about these Terms, contact us at %1").arg(brand::kSupportEmail)));
 
     vl->addWidget(panel);
 

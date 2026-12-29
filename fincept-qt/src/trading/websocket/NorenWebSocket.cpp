@@ -116,87 +116,26 @@ bool NorenWebSocket::is_connected() const {
     return ws_ && ws_->is_connected() && auth_ok_;
 }
 
-void NorenWebSocket::subscribe(const QStringList& scrips) {
-    QStringList added;
-    for (const QString& s : scrips) {
-        const QString scrip = s.trimmed();
-        if (scrip.isEmpty())
-            continue;
-        if (!subscribed_scrips_.contains(scrip)) {
-            subscribed_scrips_.insert(scrip);
-            added.append(scrip);
-        }
-    }
-    if (added.isEmpty())
-        return;
-
-    if (is_connected()) {
-        // Send only the newly-added scrips; existing ones are already streaming.
-        const int count = static_cast<int>(added.size());
-        for (int start = 0; start < count; start += kSubscribeBatch) {
-            const int end = std::min(start + kSubscribeBatch, count);
-            const QString key = QStringList(added.mid(start, end - start)).join('#');
-
-            QJsonObject touchline;
-            touchline["t"] = "t";
-            touchline["k"] = key;
-            ws_->send(QString::fromUtf8(QJsonDocument(touchline).toJson(QJsonDocument::Compact)));
-
-            QJsonObject depth;
-            depth["t"] = "d";
-            depth["k"] = key;
-            ws_->send(QString::fromUtf8(QJsonDocument(depth).toJson(QJsonDocument::Compact)));
-        }
-        LOG_DEBUG("NorenWS", QString("Subscribed %1 scrips").arg(added.size()));
-    }
+QString NorenWebSocket::feed_key(const Instrument& inst) const {
+    const QString id = numeric_id(inst);
+    if (id.isEmpty() || inst.brexchange.isEmpty())
+        return QString();
+    return inst.brexchange.toUpper() + QLatin1Char('|') + id;
 }
 
-void NorenWebSocket::subscribe(const QVector<qint64>& tokens) {
-    QStringList scrips;
-    scrips.reserve(tokens.size());
-    for (qint64 t : tokens)
-        scrips.append(scrip_for_token(t));
-    subscribe(scrips);
-}
-
-void NorenWebSocket::unsubscribe() {
-    if (subscribed_scrips_.isEmpty())
-        return;
-    unsubscribe(QStringList(subscribed_scrips_.begin(), subscribed_scrips_.end()));
-}
-
-void NorenWebSocket::unsubscribe(const QStringList& scrips) {
-    QStringList removed;
-    for (const QString& s : scrips) {
-        const QString scrip = s.trimmed();
-        if (subscribed_scrips_.remove(scrip))
-            removed.append(scrip);
+void NorenWebSocket::send_feed_request(const QStringList& feed_keys, bool subscribe) {
+    // Touchline (quotes) and depth (order book) are separate feeds.
+    const int count = static_cast<int>(feed_keys.size());
+    for (int start = 0; start < count; start += kSubscribeBatch) {
+        const QString scrips = QStringList(feed_keys.mid(start, kSubscribeBatch)).join('#');
+        send_json(QJsonObject{{"t", subscribe ? "t" : "u"}, {"k", scrips}});
+        send_json(QJsonObject{{"t", subscribe ? "d" : "ud"}, {"k", scrips}});
     }
-    if (removed.isEmpty())
-        return;
-
-    if (is_connected()) {
-        const int count = static_cast<int>(removed.size());
-        for (int start = 0; start < count; start += kSubscribeBatch) {
-            const int end = std::min(start + kSubscribeBatch, count);
-            const QString key = QStringList(removed.mid(start, end - start)).join('#');
-
-            QJsonObject touchline;
-            touchline["t"] = "u"; // unsubscribe touchline
-            touchline["k"] = key;
-            ws_->send(QString::fromUtf8(QJsonDocument(touchline).toJson(QJsonDocument::Compact)));
-
-            QJsonObject depth;
-            depth["t"] = "ud"; // unsubscribe depth
-            depth["k"] = key;
-            ws_->send(QString::fromUtf8(QJsonDocument(depth).toJson(QJsonDocument::Compact)));
-        }
-        LOG_DEBUG("NorenWS", QString("Unsubscribed %1 scrips").arg(removed.size()));
+    if (!subscribe) {
+        for (const QString& key : feed_keys)
+            books_.remove(key);
     }
-}
-
-void NorenWebSocket::set_exchange_for_token(qint64 token, const QString& exchange) {
-    token_exchange_.insert(token, exchange);
+    LOG_DEBUG("NorenWS", QString("%1 %2 scrips").arg(subscribe ? "Subscribed" : "Unsubscribed").arg(count));
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -238,6 +177,9 @@ void NorenWebSocket::on_ws_message(const QString& message) {
             auth_ok_ = true;
             heartbeat_timer_.start();
             start_health_check(kHeartbeatMs, /*timeout_ms=*/90000);
+            books_.clear();
+            if (asks_for_order_updates())
+                send_json(QJsonObject{{"t", "o"}, {"actid", connect_actid()}});
             resubscribe_all();
             log_noren_stream_state(this, true, ws_url_);
             emit connected();
@@ -250,15 +192,15 @@ void NorenWebSocket::on_ws_message(const QString& message) {
         return;
     }
 
-    if (type == "tk") {
-        handle_touchline(obj, /*full=*/true);
-    } else if (type == "tf") {
-        handle_touchline(obj, /*full=*/false);
+    if (type == "tk" || type == "tf") {
+        handle_touchline(obj);
     } else if (type == "dk") {
         handle_depth(obj, /*full=*/true);
     } else if (type == "df") {
         handle_depth(obj, /*full=*/false);
-    } else if (type == "h") {
+    } else if (type == "om") {
+        emit order_update_received();
+    } else if (type == "h" || type == "hk") {
         // Heartbeat echo — ignore.
     } else {
         LOG_DEBUG("NorenWS", QString("Unhandled message type '%1'").arg(type));
@@ -271,56 +213,24 @@ void NorenWebSocket::on_ws_message(const QString& message) {
 
 void NorenWebSocket::send_connect_frame() {
     QJsonObject msg;
-    msg["t"] = "c";
+    const bool access = signs_in_with_access_token();
+    msg["t"] = access ? "a" : "c";
     msg["uid"] = connect_uid();
     msg["actid"] = connect_actid();
-    msg["susertoken"] = derive_susertoken(susertoken_raw_);
+    msg[access ? "accesstoken" : "susertoken"] = derive_susertoken(susertoken_raw_);
     msg["source"] = "API";
-    ws_->send(QString::fromUtf8(QJsonDocument(msg).toJson(QJsonDocument::Compact)));
+    send_json(msg);
 }
 
 void NorenWebSocket::send_heartbeat() {
     if (!ws_ || !ws_->is_connected())
         return;
-    QJsonObject msg;
-    msg["t"] = "h";
-    ws_->send(QString::fromUtf8(QJsonDocument(msg).toJson(QJsonDocument::Compact)));
+    send_json(QJsonObject{{"t", "h"}});
     LOG_DEBUG("NorenWS", "Heartbeat sent");
 }
 
-void NorenWebSocket::resubscribe_all() {
-    if (subscribed_scrips_.isEmpty())
-        return;
-    const QStringList all(subscribed_scrips_.begin(), subscribed_scrips_.end());
-    LOG_DEBUG("NorenWS", QString("Resubscribing %1 scrips after auth").arg(all.size()));
-    const int count = static_cast<int>(all.size());
-    for (int start = 0; start < count; start += kSubscribeBatch) {
-        const int end = std::min(start + kSubscribeBatch, count);
-        const QString key = QStringList(all.mid(start, end - start)).join('#');
-
-        QJsonObject touchline;
-        touchline["t"] = "t";
-        touchline["k"] = key;
-        ws_->send(QString::fromUtf8(QJsonDocument(touchline).toJson(QJsonDocument::Compact)));
-
-        QJsonObject depth;
-        depth["t"] = "d";
-        depth["k"] = key;
-        ws_->send(QString::fromUtf8(QJsonDocument(depth).toJson(QJsonDocument::Compact)));
-    }
-}
-
-void NorenWebSocket::flush_subscribe_queue() {
-    // Token debounce queue from the base class — drain and route through the
-    // string-based path so token and scrip subscribes share one wire format.
-    const QVector<qint64> tokens = take_subscribe_queue();
-    if (tokens.isEmpty())
-        return;
-    QStringList scrips;
-    scrips.reserve(tokens.size());
-    for (qint64 t : tokens)
-        scrips.append(scrip_for_token(t));
-    subscribe(scrips);
+void NorenWebSocket::send_json(const QJsonObject& msg) {
+    ws_->send(QString::fromUtf8(QJsonDocument(msg).toJson(QJsonDocument::Compact)));
 }
 
 void NorenWebSocket::on_data_stall() {
@@ -337,18 +247,18 @@ void NorenWebSocket::on_data_stall() {
 // Tick / depth parsing
 // ────────────────────────────────────────────────────────────────────────────
 
-void NorenWebSocket::handle_touchline(const QJsonObject& obj, bool full) {
-    // `full` distinguishes tk (full snapshot) from tf (partial); merge_tick
-    // handles the partial-overlay uniformly, so both are processed the same way.
-    Q_UNUSED(full);
-    const QString exchange = field_str(obj, "e");
-    const QString token = field_str(obj, "tk");
-    if (token.isEmpty())
+void NorenWebSocket::handle_touchline(const QJsonObject& obj) {
+    note_tick();
+    const QString key = field_str(obj, "e") + QLatin1Char('|') + field_str(obj, "tk");
+    const auto inst = listing(key);
+    if (!inst)
         return;
-    const QString key = exchange + "|" + token; // matches the scrip form
 
+    // A tk frame is the whole quote, a tf frame only what changed: absent fields read as
+    // zero and merge_tick keeps the last value for those.
     BrokerQuote q;
-    q.symbol = field_str(obj, "ts"); // present on full (tk) frames; blank on partial
+    q.symbol = inst->symbol;
+    q.exchange = inst->exchange;
     q.ltp = field_double(obj, "lp");
     q.open = field_double(obj, "o");
     q.high = field_double(obj, "h");
@@ -356,99 +266,65 @@ void NorenWebSocket::handle_touchline(const QJsonObject& obj, bool full) {
     q.close = field_double(obj, "c");
     q.volume = static_cast<double>(field_i64(obj, "v"));
     q.change_pct = field_double(obj, "pc");
-    q.oi = field_i64(obj, "toi");
+    q.oi = field_i64(obj, obj.contains("oi") ? "oi" : "toi"); // the latter is of all contracts of the share
+    // A depth frame carries the best level too, a touchline frame has it on some brokers.
+    q.bid = field_double(obj, "bp1");
+    q.ask = field_double(obj, "sp1");
+    q.bid_size = static_cast<double>(field_i64(obj, "bq1"));
+    q.ask_size = static_cast<double>(field_i64(obj, "sq1"));
     // Feed time (ft) is an epoch-seconds string when present.
     const qint64 ft = field_i64(obj, "ft");
     q.timestamp = ft > 0 ? ft * 1000 : QDateTime::currentMSecsSinceEpoch();
 
-    // Partial (tf) frames carry only changed fields; merge against last full tick.
     const BrokerQuote merged = merge_tick(key, q);
-    note_tick();
-    emit tick_received(merged);
+    if (merged.ltp > 0.0)
+        emit tick_received(merged);
 }
 
 void NorenWebSocket::handle_depth(const QJsonObject& obj, bool full) {
-    // `full` distinguishes dk (full snapshot) from df (partial); merge_tick
-    // handles the partial-overlay uniformly, so both are processed the same way.
-    Q_UNUSED(full);
-    const QString exchange = field_str(obj, "e");
-    const QString token = field_str(obj, "tk");
-    if (token.isEmpty())
+    const QString key = field_str(obj, "e") + QLatin1Char('|') + field_str(obj, "tk");
+    const auto inst = listing(key);
+    if (!inst)
         return;
-    const QString key = exchange + "|" + token;
 
-    // A depth frame also carries the touchline scalars (lp/o/h/l/c/v/pc/toi),
-    // so feed them through merge_tick too — keeps the quote fresh for consumers
-    // that subscribe to depth-only.
-    BrokerQuote q;
-    q.symbol = field_str(obj, "ts");
-    q.ltp = field_double(obj, "lp");
-    q.open = field_double(obj, "o");
-    q.high = field_double(obj, "h");
-    q.low = field_double(obj, "l");
-    q.close = field_double(obj, "c");
-    q.volume = static_cast<double>(field_i64(obj, "v"));
-    q.change_pct = field_double(obj, "pc");
-    q.oi = field_i64(obj, "toi");
-    if (obj.contains("bp1"))
-        q.bid = field_double(obj, "bp1");
-    if (obj.contains("sp1"))
-        q.ask = field_double(obj, "sp1");
-    if (obj.contains("bq1"))
-        q.bid_size = static_cast<double>(field_i64(obj, "bq1"));
-    if (obj.contains("sq1"))
-        q.ask_size = static_cast<double>(field_i64(obj, "sq1"));
-    const qint64 ft = field_i64(obj, "ft");
-    q.timestamp = ft > 0 ? ft * 1000 : QDateTime::currentMSecsSinceEpoch();
-
-    const BrokerQuote merged = merge_tick(key, q);
-    note_tick();
-    emit tick_received(merged);
-
-    // Build the 5-level order book. Partial (df) frames send only changed
-    // levels; absent levels coerce to 0 and are skipped below, so a partial
-    // book is still emitted with whatever changed — consumers that need a full
-    // book should hold the last full (dk) snapshot.
-    MarketDepth depth;
-    depth.symbol = merged.symbol;
-    depth.exchange = exchange;
-    depth.ltp = merged.ltp;
-    depth.volume = merged.volume;
-    depth.oi = static_cast<double>(merged.oi);
-
-    for (int i = 1; i <= 5; ++i) {
-        const QByteArray bp = QByteArray("bp") + QByteArray::number(i);
-        const QByteArray bq = QByteArray("bq") + QByteArray::number(i);
-        const QByteArray bo = QByteArray("bo") + QByteArray::number(i);
-        const QByteArray sp = QByteArray("sp") + QByteArray::number(i);
-        const QByteArray sq = QByteArray("sq") + QByteArray::number(i);
-        const QByteArray so = QByteArray("so") + QByteArray::number(i);
-
-        const double bid_price = field_double(obj, bp.constData());
-        if (bid_price > 0.0) {
-            DepthLevel lvl;
-            lvl.price = bid_price;
-            lvl.quantity = field_int(obj, bq.constData());
-            lvl.orders = field_int(obj, bo.constData());
-            depth.bids.append(lvl);
-        }
-        const double ask_price = field_double(obj, sp.constData());
-        if (ask_price > 0.0) {
-            DepthLevel lvl;
-            lvl.price = ask_price;
-            lvl.quantity = field_int(obj, sq.constData());
-            lvl.orders = field_int(obj, so.constData());
-            depth.asks.append(lvl);
-        }
+    // A df frame names only the levels that changed: lay it over the last dk frame, else
+    // the book shrinks to those levels on every update.
+    QJsonObject& kept = books_[key];
+    if (full) {
+        kept = obj;
+    } else {
+        for (auto it = obj.constBegin(); it != obj.constEnd(); ++it)
+            kept.insert(it.key(), it.value());
     }
+    const QJsonObject book = kept;
 
+    // The frame carries the quote fields as well (lp / o / h / l / c / v / pc / toi).
+    handle_touchline(obj);
+
+    MarketDepth depth;
+    depth.symbol = inst->symbol;
+    depth.exchange = inst->exchange;
+    depth.ltp = field_double(book, "lp");
+    depth.volume = static_cast<double>(field_i64(book, "v"));
+    depth.oi = static_cast<double>(field_i64(book, book.contains("oi") ? "oi" : "toi"));
+    for (int i = 1; i <= 5; ++i) {
+        const QByteArray level = QByteArray::number(i);
+        DepthLevel bid;
+        bid.price = field_double(book, ("bp" + level).constData());
+        bid.quantity = field_int(book, ("bq" + level).constData());
+        bid.orders = field_int(book, ("bo" + level).constData());
+        if (bid.price > 0.0)
+            depth.bids.append(bid);
+
+        DepthLevel ask;
+        ask.price = field_double(book, ("sp" + level).constData());
+        ask.quantity = field_int(book, ("sq" + level).constData());
+        ask.orders = field_int(book, ("so" + level).constData());
+        if (ask.price > 0.0)
+            depth.asks.append(ask);
+    }
     if (!depth.bids.isEmpty() || !depth.asks.isEmpty())
         emit depth_received(depth);
-}
-
-QString NorenWebSocket::scrip_for_token(qint64 token) const {
-    const QString exch = token_exchange_.value(token, default_exchange_);
-    return exch + "|" + QString::number(token);
 }
 
 } // namespace fincept::trading

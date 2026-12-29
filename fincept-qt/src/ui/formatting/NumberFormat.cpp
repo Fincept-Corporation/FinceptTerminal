@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <iterator>
 
 namespace fincept::ui::formatting {
 
@@ -216,21 +217,48 @@ const NumfmtUnit kNumfmtLakhUnits[] = {
     {1e12, QT_TRANSLATE_NOOP3("fincept::ui::formatting::NumberFormat", "%1 L Cr", "number abbreviation: lakh crore (10^12)")},
 };
 // clang-format on
-constexpr int kNumfmtUnitCount = 4;
+
+/// 10^4, 10^8 and 10^12 in a language that counts by them. Not translated: a Japanese reader of an
+/// English interface who picks the scheme still reads them.
+struct NumfmtMyriadWords {
+    QString ten_thousand, hundred_million, trillion;
+};
+
+bool numfmt_is_myriad_language(QLocale::Language l) {
+    return l == QLocale::Chinese || l == QLocale::Japanese || l == QLocale::Korean;
+}
+
+/// In the words of the interface language (LanguageManager sets the default locale).
+NumfmtMyriadWords numfmt_myriad_words() {
+    const QLocale ui;
+    if (ui.language() == QLocale::Korean)
+        return {QStringLiteral("만"), QStringLiteral("억"), QStringLiteral("조")};
+    if (ui.language() == QLocale::Japanese)
+        return {QStringLiteral("万"), QStringLiteral("億"), QStringLiteral("兆")};
+    if (ui.language() == QLocale::Chinese && ui.script() == QLocale::TraditionalHanScript)
+        return {QStringLiteral("萬"), QStringLiteral("億"),
+                ui.territory() == QLocale::Taiwan ? QStringLiteral("兆") : QStringLiteral("萬億")};
+    return {QStringLiteral("万"), QStringLiteral("亿"), QStringLiteral("万亿")};
+}
+
+constexpr double kNumfmtMyriadDivs[] = {1e4, 1e8, 1e12};
 
 /// Unsigned abbreviated body for |a|. `decimals` < 0 picks 1 for K and 2 for
 /// larger units; below 1,000 `small_decimals` applies (< 0: none for whole
 /// numbers, else 2). `trim` drops trailing zeros (chart axes). Sets *zero
 /// when the result rounds to zero.
-QString numfmt_compact_body(double a, bool lakh, int decimals, int small_decimals, const QLocale& loc, Grouping g,
+QString numfmt_compact_body(double a, Compact scheme, int decimals, int small_decimals, const QLocale& loc, Grouping g,
                             bool trim, bool* zero) {
-    const NumfmtUnit* units = lakh ? kNumfmtLakhUnits : kNumfmtKmbUnits;
+    const bool myriad = scheme == Compact::Myriad;
+    const NumfmtUnit* units = scheme == Compact::LakhCrore ? kNumfmtLakhUnits : kNumfmtKmbUnits;
+    const int unit_count = myriad ? int(std::size(kNumfmtMyriadDivs)) : int(std::size(kNumfmtKmbUnits));
+    const auto div = [myriad, units](int i) { return myriad ? kNumfmtMyriadDivs[i] : units[i].div; };
     a = std::fabs(a);
     *zero = false;
 
     int u = -1;
-    for (int i = kNumfmtUnitCount - 1; i >= 0; --i) {
-        if (a >= units[i].div) {
+    for (int i = unit_count - 1; i >= 0; --i) {
+        if (a >= div(i)) {
             u = i;
             break;
         }
@@ -238,7 +266,7 @@ QString numfmt_compact_body(double a, bool lakh, int decimals, int small_decimal
     if (u < 0) {
         int d = small_decimals >= 0 ? small_decimals : (decimals >= 0 ? decimals : (a == std::floor(a) ? 0 : 2));
         d = numfmt_clamp_decimals(d);
-        if (numfmt_round_to(a, d) < units[0].div) {
+        if (numfmt_round_to(a, d) < div(0)) {
             *zero = numfmt_rounds_to_zero(a, d);
             const QString body = numfmt_digits(a, d, loc, g);
             return trim ? numfmt_trim_zeros(body, loc, 0) : body;
@@ -246,24 +274,28 @@ QString numfmt_compact_body(double a, bool lakh, int decimals, int small_decimal
         u = 0; // 999.999 rounds up to 1,000: show it as 1.0K
     }
     for (;;) {
-        const double scaled = a / units[u].div;
+        const double scaled = a / div(u);
         // Automatic precision keeps about four significant digits: the lakh
         // scheme has a 100,000x gap between crore and lakh crore, so a fixed
         // two decimals would print "80,775.00 Cr".
-        int auto_d = u == 0 ? 1 : 2;
+        int auto_d = u == 0 && !myriad ? 1 : 2;
         if (scaled >= 1000.0)
             auto_d = 0;
         else if (scaled >= 100.0)
             auto_d = std::min(auto_d, 1);
         const int d = numfmt_clamp_decimals(decimals >= 0 ? decimals : auto_d);
         // 999,950 at one decimal is "1000.0K": move it to the next unit.
-        if (u + 1 < kNumfmtUnitCount && numfmt_round_to(scaled, d) * units[u].div >= units[u + 1].div) {
+        if (u + 1 < unit_count && numfmt_round_to(scaled, d) * div(u) >= div(u + 1)) {
             ++u;
             continue;
         }
         QString num = numfmt_digits(scaled, d, loc, g);
         if (trim)
             num = numfmt_trim_zeros(num, loc, 0);
+        if (myriad) {
+            const NumfmtMyriadWords w = numfmt_myriad_words();
+            return num + (u == 0 ? w.ten_thousand : u == 1 ? w.hundred_million : w.trillion);
+        }
         return QCoreApplication::translate("fincept::ui::formatting::NumberFormat", units[u].text.source,
                                            units[u].text.comment)
             .arg(num);
@@ -291,12 +323,15 @@ bool numfmt_is_lakh_territory(const QLocale& loc) {
 
 /// FromSettings and Auto honour the user's scheme when they chose one; with
 /// the user on Automatic the currency (or, without one, the number locale)
-/// decides. None / KMB / LakhCrore passed explicitly are kept.
+/// decides, after a Chinese, Japanese or Korean interface: there every currency is counted by
+/// 10^4 and 10^8. None / KMB / LakhCrore / Myriad passed explicitly are kept.
 Compact numfmt_resolve(Compact scheme, const QString& ccy, const FormatSettings::Snapshot& s) {
     if (scheme != Compact::FromSettings && scheme != Compact::Auto)
         return scheme;
-    if (s.compact == Compact::KMB || s.compact == Compact::LakhCrore)
+    if (s.compact == Compact::KMB || s.compact == Compact::LakhCrore || s.compact == Compact::Myriad)
         return s.compact;
+    if (numfmt_is_myriad_language(QLocale().language()))
+        return Compact::Myriad;
     if (!ccy.trimmed().isEmpty())
         return numfmt_is_lakh_currency(ccy) ? Compact::LakhCrore : Compact::KMB;
     return numfmt_is_lakh_territory(s.locale) ? Compact::LakhCrore : Compact::KMB;
@@ -496,8 +531,7 @@ QString numfmt_money(double v, const QString& ccy, const NumfmtMoneyReq& r, cons
         if (fd.trim_min >= 0)
             body = numfmt_trim_zeros(body, s.locale, fd.trim_min);
     } else {
-        body = numfmt_compact_body(a, resolved == Compact::LakhCrore, r.decimals, fd.d, s.locale, s.grouping, false,
-                                   &zero);
+        body = numfmt_compact_body(a, resolved, r.decimals, fd.d, s.locale, s.grouping, false, &zero);
     }
 
     QString unit;
@@ -823,34 +857,38 @@ QString display_currency() {
     return FormatSettings::instance().display_currency();
 }
 
+QString scale_unit(Scale scale) {
+    switch (scale) {
+        case Scale::One:
+            break;
+        case Scale::Thousand:
+            return numfmt_detail::numfmt_tr("K", "unit of a column scaled to thousands");
+        case Scale::Million:
+            return numfmt_detail::numfmt_tr("M", "unit of a column scaled to millions");
+        case Scale::Billion:
+            return numfmt_detail::numfmt_tr("B", "unit of a column scaled to billions");
+        case Scale::Trillion:
+            return numfmt_detail::numfmt_tr("T", "unit of a column scaled to trillions");
+        case Scale::Lakh:
+            return numfmt_detail::numfmt_tr("L", "unit of a column scaled to lakhs (100,000)");
+        case Scale::Crore:
+            return numfmt_detail::numfmt_tr("Cr", "unit of a column scaled to crores (10,000,000)");
+        case Scale::TenThousand:
+            return numfmt_detail::numfmt_myriad_words().ten_thousand;
+        case Scale::HundredMillion:
+            return numfmt_detail::numfmt_myriad_words().hundred_million;
+    }
+    return {};
+}
+
 QString scaled_unit(const QString& ccy, Scale scale) {
     const auto s = FormatSettings::instance().snapshot();
     const QString code = ccy.trimmed().isEmpty() ? s.display_currency : ccy.trimmed();
     // Scaled amounts are always in the major unit.
     const QString unit = currency_unit(scale == Scale::One ? code : major_currency(code), s, nullptr);
-    QString abbr;
-    switch (scale) {
-        case Scale::One:
-            return unit;
-        case Scale::Thousand:
-            abbr = numfmt_detail::numfmt_tr("K", "unit of a column scaled to thousands");
-            break;
-        case Scale::Million:
-            abbr = numfmt_detail::numfmt_tr("M", "unit of a column scaled to millions");
-            break;
-        case Scale::Billion:
-            abbr = numfmt_detail::numfmt_tr("B", "unit of a column scaled to billions");
-            break;
-        case Scale::Trillion:
-            abbr = numfmt_detail::numfmt_tr("T", "unit of a column scaled to trillions");
-            break;
-        case Scale::Lakh:
-            abbr = numfmt_detail::numfmt_tr("L", "unit of a column scaled to lakhs (100,000)");
-            break;
-        case Scale::Crore:
-            abbr = numfmt_detail::numfmt_tr("Cr", "unit of a column scaled to crores (10,000,000)");
-            break;
-    }
+    if (scale == Scale::One)
+        return unit;
+    const QString abbr = scale_unit(scale);
     if (unit.isEmpty())
         return abbr;
     const bool gap = unit.back().isLetterOrNumber() || abbr.size() > 1;
@@ -907,8 +945,7 @@ QString axis_money(double v, const QString& ccy) {
     }
     const Compact resolved = numfmt_detail::numfmt_resolve(Compact::FromSettings, code, s);
     bool zero = false;
-    const QString body = numfmt_detail::numfmt_compact_body(a, resolved == Compact::LakhCrore, -1, -1, s.locale,
-                                                            s.grouping, true, &zero);
+    const QString body = numfmt_detail::numfmt_compact_body(a, resolved, -1, -1, s.locale, s.grouping, true, &zero);
     const QString unit = code.isEmpty() ? QString() : currency_unit(code, s, nullptr);
     const QString placed = numfmt_detail::numfmt_place(body, unit, false, s);
     return numfmt_detail::numfmt_with_sign(placed, v < 0 && !zero, false, s, false);
@@ -981,8 +1018,8 @@ QString compact(double v, Compact scheme, const QString& ccy, int decimals) {
         return numfmt_detail::numfmt_signed_body(v, d, false, s.locale, s.grouping);
     }
     bool zero = false;
-    const QString body = numfmt_detail::numfmt_compact_body(v, resolved == Compact::LakhCrore, decimals, -1, s.locale,
-                                                            s.grouping, false, &zero);
+    const QString body =
+        numfmt_detail::numfmt_compact_body(v, resolved, decimals, -1, s.locale, s.grouping, false, &zero);
     return v < 0 && !zero ? numfmt_detail::numfmt_minus(s.locale) + body : body;
 }
 
@@ -1036,8 +1073,7 @@ QString volume(double v, Compact scheme) {
     if (resolved == Compact::None || v < 1000)
         return quantity(v, 2);
     bool zero = false;
-    return numfmt_detail::numfmt_compact_body(v, resolved == Compact::LakhCrore, -1, 0, s.locale, s.grouping, false,
-                                              &zero);
+    return numfmt_detail::numfmt_compact_body(v, resolved, -1, 0, s.locale, s.grouping, false, &zero);
 }
 
 QString ratio(double v, int decimals) {
@@ -1053,7 +1089,7 @@ QString format_compact_volume(qint64 volume) {
         return QStringLiteral("--");
     const auto s = FormatSettings::instance().snapshot();
     bool zero = false;
-    return numfmt_detail::numfmt_compact_body(double(volume), false, 2, 0, s.locale, s.grouping, false, &zero);
+    return numfmt_detail::numfmt_compact_body(double(volume), Compact::KMB, 2, 0, s.locale, s.grouping, false, &zero);
 }
 
 // ── Parsing (ParseAmount.h) ─────────────────────────────────────────────────
@@ -1190,6 +1226,15 @@ QVector<NumfmtCompactToken> numfmt_parse_compact_tokens() {
     };
     for (const auto& w : kWords)
         v.append({QString::fromLatin1(w.text), w.mult, true});
+    static const struct {
+        const char* text;
+        double mult;
+    } kMyriad[] = {
+        {"万", 1e4}, {"萬", 1e4},    {"만", 1e4},    {"亿", 1e8},  {"億", 1e8},
+        {"억", 1e8}, {"万亿", 1e12}, {"萬億", 1e12}, {"兆", 1e12}, {"조", 1e12},
+    };
+    for (const auto& w : kMyriad)
+        v.append({QString::fromUtf8(w.text), w.mult, false});
     return v;
 }
 

@@ -1,5 +1,6 @@
 #include "screens/dashboard/widgets/WebScraperWidget.h"
 
+#include "ui/formatting/DateFormat.h"
 #include "ui/tables/DataTable.h"
 #include "ui/theme/Theme.h"
 
@@ -29,7 +30,7 @@ namespace {
 constexpr qsizetype kMaxRowsRendered = 5000; // safety cap for very large tables
 
 QString scraper_size_text(qint64 bytes) {
-    if (bytes >= 1024 * 1024)
+    if (bytes >= 1024LL * 1024)
         return QStringLiteral("%1 MB").arg(static_cast<double>(bytes) / (1024.0 * 1024.0), 0, 'f', 1);
     if (bytes >= 1024)
         return QStringLiteral("%1 KB").arg(bytes / 1024);
@@ -291,7 +292,7 @@ void WebScraperWidget::on_result(const services::WebScrapeResult& result) {
     table_combo_->setCurrentIndex(idx);
     render_selected_table();
     set_status(tr("%n table(s) · %1 · %2", "", static_cast<int>(tables_.size()))
-                   .arg(scraper_size_text(result.bytes), QDateTime::currentDateTime().toString("HH:mm:ss")));
+                   .arg(scraper_size_text(result.bytes), ui::formatting::time(QDateTime::currentDateTime(), true)));
 }
 
 void WebScraperWidget::on_table_selected(int index) {

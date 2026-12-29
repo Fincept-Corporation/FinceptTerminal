@@ -72,6 +72,9 @@ class FinceptMacroPanel : public EconPanelBase {
 
     QString pending_request_id_; // the data request whose answer the panel is waiting for
     QString pending_view_;       // view that request belongs to
+    QString pending_ceic_country_; // what the CEIC selectors said when it was sent, as are the next two
+    QString pending_ceic_country_name_;
+    QString pending_ceic_indicator_;
     int request_seq_ = 0;
     bool ceic_countries_requested_ = false;
     QString ceic_indicators_country_; // country whose indicator list is loaded / loading

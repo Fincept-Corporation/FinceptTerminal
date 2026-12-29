@@ -39,60 +39,60 @@ class ScorecardMethod:
             comparison_score: -0.5 to +0.5 (0 = average, +0.5 = way above, -0.5 = way below)
 
         Returns:
-            Adjustment multiplier (e.g., 1.3 for 30% above average)
+            Multiple of the average startup (e.g., 1.3 for 30% above average)
         """
 
         if factor_name not in self.factor_weights:
             raise ValueError(f"Unknown factor: {factor_name}")
 
-        weight = self.factor_weights[factor_name]
-
-        adjustment = 1 + (comparison_score * weight / 0.30)
-
-        return max(0.5, min(1.5, adjustment))
+        return max(0.5, min(1.5, 1 + comparison_score))
 
     def calculate_valuation(self, stage: str, factor_assessments: Dict[str, float],
                           custom_baseline: float = None) -> Dict[str, Any]:
         """
-        Calculate valuation using scorecard method
+        Calculate valuation using scorecard method: the average pre-money valuation of similar startups,
+        times the weighted average of the factors (each a multiple of the average startup)
 
         Args:
             stage: Funding stage ('seed', 'series_a')
-            factor_assessments: Dict of factor_name -> comparison_score (-0.5 to +0.5)
+            factor_assessments: Dict of factor_name -> comparison_score (-0.5 to +0.5); 0 when not given
             custom_baseline: Optional custom baseline instead of regional average
 
         Returns:
             Detailed valuation breakdown
         """
 
+        unknown = [f for f in factor_assessments if f not in self.factor_weights]
+        if unknown:
+            raise ValueError(f"Unknown factor: {unknown[0]}")
         baseline = custom_baseline or self.get_baseline_valuation(stage)
 
         factor_multipliers = {}
-        cumulative_multiplier = 1.0
+        cumulative_multiplier = 0.0
 
-        for factor, comparison_score in factor_assessments.items():
+        for factor, weight in self.factor_weights.items():
+            comparison_score = factor_assessments.get(factor, 0.0)
             multiplier = self.assess_factor(factor, comparison_score)
             factor_multipliers[factor] = {
                 'comparison_score': comparison_score,
-                'weight': self.factor_weights[factor],
+                'weight': weight,
                 'multiplier': multiplier
             }
-
-            weight = self.factor_weights[factor]
-            cumulative_multiplier *= (1 + (multiplier - 1) * weight / sum(self.factor_weights.values()))
+            cumulative_multiplier += weight * multiplier / sum(self.factor_weights.values())
 
         final_valuation = baseline * cumulative_multiplier
 
-        return {
+        result = {
             'method': 'Scorecard Method',
             'baseline_valuation': baseline,
-            'region': self.region,
-            'stage': stage,
             'factor_assessments': factor_multipliers,
             'cumulative_multiplier': cumulative_multiplier,
             'final_valuation': final_valuation,
             'adjustment_pct': (cumulative_multiplier - 1) * 100
         }
+        if not custom_baseline:  # what the baseline was taken from
+            result.update({'region': self.region, 'stage': stage})
+        return result
 
     def comprehensive_assessment(self, stage: str, team_strength: str, market_size: str,
                                 product_strength: str, competition: str,
@@ -154,8 +154,8 @@ class ScorecardMethod:
 
 # ---- service ABI shim (MAAnalyticsService) BEGIN ----
 # The Qt MAAnalyticsService calls `scorecard_method.py calculate <flat-params-json>` (argv length 3), with the seven
-# factor multipliers as a list. The native form is `scorecard stage region assessments_json`, so a service-style
-# call is translated here and then falls through to the native dispatch. Any other argv shape is untouched.
+# factor multipliers as a list. The native form is `scorecard stage region assessments_json [baseline]`, so a
+# service-style call is translated here and then falls through to the native dispatch. Any other argv shape is untouched.
 _SERVICE_COMMANDS = ("calculate",)
 _SVC_FACTORS = ("management_team", "size_of_opportunity", "product_technology", "competitive_environment",
                 "marketing_sales_channels", "need_for_additional_investment", "other_factors")
@@ -182,7 +182,9 @@ def _service_argv(argv):
                        if isinstance(v, (int, float)) and not isinstance(v, bool)}
     elif not isinstance(assessments, dict):
         assessments = {}
-    return [argv[0], "scorecard", stage, region, json.dumps(assessments)]
+    baseline = p.get("baseline")
+    given = [repr(float(baseline))] if isinstance(baseline, (int, float)) and not isinstance(baseline, bool) else []
+    return [argv[0], "scorecard", stage, region, json.dumps(assessments)] + given
 # ---- service ABI shim (MAAnalyticsService) END ----
 
 
@@ -206,7 +208,7 @@ def main():
             region = sys.argv[3]
             factor_assessments = json.loads(sys.argv[4])
 
-            scorecard = ScorecardMethod(region=region.capitalize() if region.lower() in ('us','europe','asia') else 'US')
+            scorecard = ScorecardMethod(region={'europe': 'Europe', 'asia': 'Asia'}.get(region.lower(), 'US'))
             # Map all frontend key variants to internal scorecard factor names
             key_map = {
                 # management team
@@ -248,7 +250,10 @@ def main():
             for factor in scorecard.factor_weights:
                 if factor not in mapped:
                     mapped[factor] = 0.0
-            valuation = scorecard.calculate_valuation(stage=stage, factor_assessments=mapped)
+            baseline = float(sys.argv[5]) if len(sys.argv) > 5 else None
+            if baseline is not None and not baseline > 0:
+                raise ValueError("Enter the average pre-money valuation of similar startups")
+            valuation = scorecard.calculate_valuation(stage=stage, factor_assessments=mapped, custom_baseline=baseline)
 
             result = {"success": True, "data": valuation}
             print(json.dumps(result))

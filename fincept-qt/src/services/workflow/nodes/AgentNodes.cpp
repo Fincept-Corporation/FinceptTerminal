@@ -273,12 +273,17 @@ void register_agent_nodes(NodeRegistry& registry) {
                     // Single non-streaming call; the model is ModelRouter's choice for
                     // the tool-picker feature (explicit pick → harness → API → Fincept).
                     auto resp = LlmService::instance().chat(
-                        query, {ConversationMessage{"system", system_prompt}}, true,
+                        query, {ConversationMessage{"system", system_prompt}}, false,
                         fincept::ai_chat::ChatRoute{QString::fromLatin1(fincept::ai_chat::kFeatureToolPicker),
                                                     QString(), QString()});
 
                     if (!resp.success) {
                         cb(false, {}, "Tool Picker LLM call failed: " + resp.error);
+                        return;
+                    }
+                    if (fincept::ai_chat::reply_is_partial(resp.ended)) {
+                        cb(false, {},
+                           fincept::ai_chat::reply_end_notice(resp.ended, resp.stop_reason, resp.output_limit));
                         return;
                     }
 

@@ -99,21 +99,31 @@ ParsedCommand CommandParser::try_verb_object_(const QString& input) {
         }
     }
 
+    // Whole words, and the longest alias wins: "save assets" is not "save as" with the name "sets",
+    // nor "save workspace as Morning" the alias "save workspace" with the name "as Morning".
+    const ActionDef* best = nullptr;
+    qsizetype best_size = 0;
     for (const QString& id : reg.all_ids()) {
         const ActionDef* def = reg.find(id);
         if (!def)
             continue;
         for (const QString& alias : def->aliases) {
-            if (input.startsWith(alias, Qt::CaseInsensitive)) {
-                const QStringList rest = tokenise(input.mid(alias.size()).trimmed());
-                ParsedCommand p;
-                p.kind = ParsedCommand::Kind::Action;
-                p.action_id = id;
-                p.args = bind_positional_(def->parameter_slots, rest);
-                p.raw_remainder = rest.join(' ');
-                return p;
-            }
+            if (alias.size() <= best_size || !input.startsWith(alias, Qt::CaseInsensitive))
+                continue;
+            if (input.size() > alias.size() && !input.at(alias.size()).isSpace())
+                continue;
+            best = def;
+            best_size = alias.size();
         }
+    }
+    if (best) {
+        const QStringList rest = tokenise(input.mid(best_size).trimmed());
+        ParsedCommand p;
+        p.kind = ParsedCommand::Kind::Action;
+        p.action_id = best->id;
+        p.args = bind_positional_(best->parameter_slots, rest);
+        p.raw_remainder = rest.join(' ');
+        return p;
     }
 
     ParsedCommand p;
@@ -127,7 +137,10 @@ QVariantMap CommandParser::bind_positional_(const QList<ParameterSlot>& slot_lis
     QVariantMap out;
     for (int i = 0; i < slot_list.size() && i < positionals.size(); ++i) {
         const ParameterSlot& slot = slot_list.at(i);
-        out.insert(slot.name, positionals.at(i));
+        // Without this the words past the last slot were dropped: "layout save Morning
+        // view" saved over the layout "Morning".
+        const bool rest = slot.takes_rest && i == slot_list.size() - 1;
+        out.insert(slot.name, rest ? positionals.mid(i).join(QLatin1Char(' ')) : positionals.at(i));
     }
     // Apply slot defaults. Handler validates required slots.
     for (int i = positionals.size(); i < slot_list.size(); ++i) {

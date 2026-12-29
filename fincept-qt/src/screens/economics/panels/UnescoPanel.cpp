@@ -4,8 +4,8 @@
 // Primary command: fetch <indicator_code> <country_code> [start_year] [end_year]
 //   Response: { "success": true,
 //               "data": [{"date": "2022", "value": 95.2}],
-//               "metadata": {"indicator": "GER.1", "indicator_name": "Gross Enrolment...",
-//                            "country": "USA", "source": "UNESCO UIS"} }
+//               "metadata": {"indicator": "GER.1", "indicator_name": "Gross enrolment ratio, …(%)",
+//                            "unit": "%", "country": "USA", "source": "UNESCO UIS"} }
 //
 // list_indicators command (the UIS /definitions/indicators body, passed through):
 //   Response: { "success": true, "data": [{"indicatorCode": "GER.1", "name": "...",
@@ -17,6 +17,8 @@
 #include "screens/economics/panels/UnescoPanel.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
+#include "screens/economics/panels/EconTableAnalysis.h"
 #include "services/economics/EconomicsService.h"
 
 #include <QHBoxLayout>
@@ -43,31 +45,37 @@ struct UnescoIndicatorDef {
 };
 
 static const QList<UnescoIndicatorDef> kEducationIndicators = {
-    {"Gross Enrolment Ratio, Primary", "GER.1"},    {"Gross Enrolment Ratio, Secondary", "GER.2"},
-    {"Gross Enrolment Ratio, Tertiary", "GER.3"},   {"Net Enrolment Rate, Primary", "NER.1"},
-    {"Net Enrolment Rate, Secondary", "NER.2"},     {"Youth Literacy Rate (15-24)", "LR.AG15T24"},
-    {"Adult Literacy Rate (15+)", "LR.AG15T99"},    {"Out-of-School Rate, Primary", "ROFST.H.1"},
-    {"Out-of-School Rate, Secondary", "ROFST.H.2"}, {"Government Expenditure on Education (% GDP)", "XGDP.FSGOV"},
-    {"Pupil-Teacher Ratio, Primary", "PTRHC.1"},    {"Trained Teachers, Primary (%)", "TRTP.1"},
-    {"Completion Rate, Primary", "CR.1"},           {"Completion Rate, Secondary", "CR.2"},
+    {"Gross Enrolment Ratio, Primary", "GER.1"},
+    {"Gross Enrolment Ratio, Secondary", "GER.2T3"},
+    {"Gross Enrolment Ratio, Tertiary", "GER.5T8"},
+    {"Total Net Enrolment Rate, Primary", "NERT.1.CP"},
+    {"Total Net Enrolment Rate, Lower Secondary", "NERT.2.CP"},
+    {"Youth Literacy Rate (15-24)", "LR.AG15T24"},
+    {"Adult Literacy Rate (15+)", "LR.AG15T99"},
+    {"Out-of-School Rate, Primary", "ROFST.1.CP"},
+    {"Out-of-School Rate, Lower Secondary", "ROFST.2.CP"},
+    {"Government Expenditure on Education (% GDP)", "XGDP.FSGOV"},
+    {"Pupil-Teacher Ratio, Primary", "PTRHC.1"},
+    {"Trained Teachers, Primary (%)", "TRTP.1"},
+    {"Completion Rate, Primary", "CR.1"},
+    {"Completion Rate, Lower Secondary", "CR.2"},
 };
 
+// The institute has no patents, journal articles, high-tech exports, museums, films or books.
 static const QList<UnescoIndicatorDef> kScienceIndicators = {
-    {"R&D Expenditure (% GDP)", "XGDP.GERD"},
-    {"Researchers per million inhabitants", "RESEARCHERS.TOTAL.FTE"},
-    {"Technicians per million inhabitants", "TECHN.TOTAL.FTE"},
-    {"Patent Applications (residents)", "PAT.RESIDENT"},
-    {"Patent Applications (non-residents)", "PAT.NONRESIDENT"},
-    {"Scientific & Technical Journal Articles", "JA.SCITECHJ"},
-    {"High-tech Exports (% manufactured exports)", "HTECH.EXP"},
+    {"R&D Expenditure (% GDP)", "EXPGDP.TOT"},
+    {"Researchers per million inhabitants (FTE)", "RESDEN.INHAB.TFTE"},
+    {"Researchers per million inhabitants (headcount)", "RESDEN.INHAB.THC"},
+    {"R&D by Business Enterprises (% GDP)", "EXPGDP.SP.BUSENTSP"},
+    {"R&D by Higher Education (% GDP)", "EXPGDP.SP.HIEDUSP"},
+    {"R&D by Government (% GDP)", "EXPGDP.SP.GOVSP"},
 };
 
 static const QList<UnescoIndicatorDef> kCultureIndicators = {
-    {"Cultural Employment (% total employment)", "CEMP.TOTAL"},
-    {"Cultural & Creative Industries (% GDP)", "CCIGDP.TOTAL"},
-    {"Museum Visitors per 1000 inhabitants", "MUS.VISIT"},
-    {"Feature Films Produced", "FF.PROD"},
-    {"Books Published (per million inhabitants)", "BOOKS.PUB"},
+    {"Cultural Employment (% total employment)", "CE.RA.CULOCC1.1.O.CULIND1.1.OV.ILOSTAT.1"},
+    {"Cultural Occupations (% total employment)", "CE.RA.CULOCC1.1.OV.ILOSTAT.1"},
+    {"Heritage Expenditure per Capita (PPP$ 2017)", "HEXPCSTPPPCAP.HER"},
+    {"Indoor Cinemas", "220174"},
 };
 
 // ── Constructor ───────────────────────────────────────────────────────────────
@@ -156,7 +164,7 @@ void UnescoPanel::build_controls(QHBoxLayout* thl) {
 
     country_input_ = new QLineEdit;
     country_input_->setPlaceholderText(tr("Country (e.g. USA, GBR, IND)"));
-    country_input_->setText("USA");
+    country_input_->setText(core::market::data_country_iso3());
     country_input_->setMinimumHeight(26);
     set_text_width(country_input_, 140);
 
@@ -241,10 +249,8 @@ void UnescoPanel::on_theme_changed(int index) {
 
     for (const auto& ind : list) {
         current_indicators_.append({ind.name, ind.code});
-        auto* item = new QListWidgetItem(ind.name);
-        item->setData(Qt::UserRole, ind.code);
-        item->setToolTip(ind.code);
-        indicator_list_->addItem(item);
+        auto* item = add_choice(indicator_list_, ind.name, ind.code);
+        item->setToolTip(ind.code + " — " + item->text());
     }
 
     if (indicator_list_->count() > 0)
@@ -255,6 +261,7 @@ void UnescoPanel::on_indicator_filter(const QString& text) {
     for (int i = 0; i < indicator_list_->count(); ++i) {
         auto* item = indicator_list_->item(i);
         const bool match = text.isEmpty() || item->text().contains(text, Qt::CaseInsensitive) ||
+                           english_text(item).contains(text, Qt::CaseInsensitive) ||
                            item->data(Qt::UserRole).toString().contains(text, Qt::CaseInsensitive);
         item->setHidden(!match);
     }
@@ -281,7 +288,7 @@ void UnescoPanel::on_fetch() {
     const QString end = end_input_->text().trimmed();
 
     if (country.isEmpty()) {
-        show_empty(tr("Enter a 3-letter country code (e.g. USA, GBR, IND)"));
+        show_empty(tr("Enter a 3-letter country code (e.g. %1)").arg(core::market::data_country_iso3()));
         return;
     }
 
@@ -299,7 +306,7 @@ void UnescoPanel::on_fetch() {
 
     show_loading(tr("Fetching UNESCO: %1 for %2…").arg(sel_item->text(), country));
     execute_query(kUnescoSourceId, kUnescoScript, "fetch", args,
-                  "unesco_fetch_" + indicator_code + "_" + country);
+                  "unesco_fetch_" + indicator_code + ":" + country + ":" + end);
 }
 
 // ── Result ────────────────────────────────────────────────────────────────────
@@ -334,9 +341,6 @@ void UnescoPanel::on_result(const QString& request_id, const services::Economics
         return;
     }
 
-    // fetch command response: { "success": true,
-    //   "data": [{"date": "2022", "value": 95.2}],
-    //   "metadata": {"indicator_name": "Gross Enrolment...", "country": "USA"} }
     QJsonArray rows = result.data["data"].toArray();
 
     if (rows.isEmpty()) {
@@ -345,13 +349,17 @@ void UnescoPanel::on_result(const QString& request_id, const services::Economics
         return;
     }
 
-    // Build title from metadata
-    const QJsonObject meta = result.data["metadata"].toObject();
-    const QString ind_name = meta["indicator_name"].toString(
-        indicator_list_->currentItem() ? indicator_list_->currentItem()->text() : tr("Indicator"));
-    const QString country = meta["country"].toString(country_input_->text().toUpper());
-
-    const QString title = "UNESCO: " + ind_name + " — " + country;
+    // The answer names the indicator, its unit and the country; what was asked for
+    // ("unesco_fetch_<indicator>:<country>:<end>") is the fallback.
+    const QStringList asked = request_id.mid(13).split(QLatin1Char(':'));
+    const QJsonObject about = result.data["metadata"].toObject();
+    const QString title = "UNESCO: " + about["indicator_name"].toString(asked.value(0)) + " — " +
+                          about["country"].toString(asked.value(1));
+    SeriesMeta meta;
+    meta.units = about["unit"].toString();
+    meta.frequency = QStringLiteral("Annual");
+    meta.requested_to = econ_table::period_end(asked.value(2));
+    set_series_meta(meta);
     display(rows, title);
 
     LOG_DEBUG("UnescoPanel", QString("Displayed %1 data points for %2").arg(rows.size()).arg(request_id));

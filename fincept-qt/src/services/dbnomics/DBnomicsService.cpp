@@ -415,11 +415,15 @@ QStringList DBnomicsService::topic_patterns() const {
 void DBnomicsService::refresh(const QStringList& topics) {
     // Split `dbnomics:<provider>:<dataset>:<series>` and dispatch to the
     // existing observation fetcher. Segments are escaped by hub_topic() (':' → %3A), so
-    // decode each one. Anything that doesn't match the 4-segment shape is silently skipped.
+    // decode each one. Anything that doesn't match the 4-segment shape is refused at once: left
+    // unanswered it would refuse every request until the hub's timeout.
     for (const auto& topic : topics) {
         const QStringList parts = topic.split(QLatin1Char(':'));
-        if (parts.size() != 4)
+        if (parts.size() != 4) {
+            fincept::datahub::DataHub::instance().publish_error(
+                topic, tr("Not a DBnomics series: write it as provider/dataset/series."));
             continue;
+        }
         const auto dec = [](const QString& s) { return QUrl::fromPercentEncoding(s.toUtf8()); };
         fetch_observations(dec(parts[1]), dec(parts[2]), dec(parts[3]));
     }
@@ -439,6 +443,7 @@ void DBnomicsService::ensure_registered_with_hub() {
     fincept::datahub::TopicPolicy policy;
     policy.ttl_ms = 60 * 60 * 1000;
     policy.min_interval_ms = 60 * 1000;
+    policy.refresh_timeout_ms = 60 * 1000; // HttpClient itself gives up after 20 s without a byte
     policy.push_only = false;
     hub.set_policy_pattern(QStringLiteral("dbnomics:*"), policy);
 

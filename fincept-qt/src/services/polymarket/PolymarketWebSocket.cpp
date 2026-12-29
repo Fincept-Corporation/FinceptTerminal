@@ -310,8 +310,9 @@ void PolymarketWebSocket::apply_price_changes(const QJsonArray& changes) {
         if (it == books_.end())
             continue;
         pm_ws_sort_levels(it.value());
-        emit orderbook_updated(asset_id, it.value());
-        publish_orderbook_to_hub(asset_id, it.value());
+        const OrderBook book = it.value(); // a listener may follow another market, which moves books_
+        emit orderbook_updated(asset_id, book);
+        publish_orderbook_to_hub(asset_id, book);
     }
 }
 

@@ -164,15 +164,15 @@ void PredictionAccountDialog::retranslateUi() {
     // ── Kalshi tab ──
     if (ks_intro_)
         ks_intro_->setText(tr("<b>Kalshi (CFTC-regulated)</b><br>"
-                              "Generate an API key + RSA private key in your Kalshi dashboard "
-                              "(<code>api.elections.kalshi.com</code>). Requests are signed with RSA-PSS "
-                              "(key stays local, encrypted in your OS credential manager).<br><br>"
+                              "Create an API key on <code>kalshi.com</code> (Account > API keys) and add its ID and "
+                              "private key here; Ed25519 and RSA keys both work. Requests are signed on this computer "
+                              "(the key stays here, encrypted in your OS credential manager).<br><br>"
                               "Use <b>Demo mode</b> to target <code>demo-api.kalshi.co</code> for testing."));
     if (ks_api_key_id_)
         ks_api_key_id_->setPlaceholderText(tr("00000000-0000-0000-0000-000000000000"));
     if (ks_private_key_pem_)
         ks_private_key_pem_->setPlaceholderText(
-            tr("-----BEGIN RSA PRIVATE KEY-----\n…paste PEM contents here…\n-----END RSA PRIVATE KEY-----"));
+            tr("-----BEGIN PRIVATE KEY-----\n…paste PEM contents here…\n-----END PRIVATE KEY-----"));
     set_label(ks_form_, ks_api_key_id_, tr("API Key ID:"));
     set_label(ks_form_, ks_private_key_pem_, tr("Private Key (PEM):"));
     if (ks_load_pem_btn_)
@@ -259,9 +259,9 @@ void PredictionAccountDialog::build_kalshi_tab() {
     auto* vl = new QVBoxLayout(page);
 
     ks_intro_ = new QLabel(tr("<b>Kalshi (CFTC-regulated)</b><br>"
-                              "Generate an API key + RSA private key in your Kalshi dashboard "
-                              "(<code>api.elections.kalshi.com</code>). Requests are signed with RSA-PSS "
-                              "(key stays local, encrypted in your OS credential manager).<br><br>"
+                              "Create an API key on <code>kalshi.com</code> (Account > API keys) and add its ID and "
+                              "private key here; Ed25519 and RSA keys both work. Requests are signed on this computer "
+                              "(the key stays here, encrypted in your OS credential manager).<br><br>"
                               "Use <b>Demo mode</b> to target <code>demo-api.kalshi.co</code> for testing."),
                            page);
     ks_intro_->setWordWrap(true);
@@ -276,7 +276,7 @@ void PredictionAccountDialog::build_kalshi_tab() {
 
     ks_private_key_pem_ = new QTextEdit(page);
     ks_private_key_pem_->setPlaceholderText(
-        tr("-----BEGIN RSA PRIVATE KEY-----\n…paste PEM contents here…\n-----END RSA PRIVATE KEY-----"));
+        tr("-----BEGIN PRIVATE KEY-----\n…paste PEM contents here…\n-----END PRIVATE KEY-----"));
     ks_private_key_pem_->setFont(ui::fonts::font(-2));
     ks_private_key_pem_->setFixedHeight(160);
     form->addRow(tr("Private Key (PEM):"), ks_private_key_pem_);
@@ -419,7 +419,9 @@ void PredictionAccountDialog::on_save_kalshi() {
         return;
     }
     if (!c.private_key_pem.contains(QStringLiteral("BEGIN"))) {
-        show_status(ks_status_, tr("<span style='color:#dc2626'>Private key must be a PEM-encoded RSA key.</span>"), StatusKind::Error);
+        show_status(ks_status_,
+                    tr("<span style='color:#dc2626'>Private key must be in PEM format (-----BEGIN …).</span>"),
+                    StatusKind::Error);
         return;
     }
 
@@ -433,7 +435,7 @@ void PredictionAccountDialog::on_save_kalshi() {
 
 void PredictionAccountDialog::on_clear_kalshi() {
     if (QMessageBox::question(this, tr("Clear Kalshi credentials?"),
-                              tr("This removes your stored Kalshi API key and RSA private key "
+                              tr("This removes your stored Kalshi API key and private key "
                                  "from this machine.")) != QMessageBox::Yes) {
         return;
     }

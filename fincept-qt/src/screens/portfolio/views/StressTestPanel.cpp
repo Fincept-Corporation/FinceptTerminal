@@ -1,6 +1,7 @@
 // src/screens/portfolio/views/StressTestPanel.cpp
 #include "screens/portfolio/views/StressTestPanel.h"
 
+#include "core/i18n/MessageTexts.h"
 #include "screens/portfolio/PortfolioFormat.h"
 #include "screens/portfolio/PortfolioLedgerDialogs.h"
 #include "screens/portfolio/PortfolioSharedRun.h"
@@ -662,7 +663,7 @@ void StressTestPanel::render_replay(const QJsonObject& d) {
     if (!missing.isEmpty())
         notes << tr("Not priced then: %1.").arg(missing.join(QStringLiteral(", ")));
     for (const auto& v : d.value("warnings").toArray())
-        notes << v.toString();
+        notes << i18n::message_text(v.toString());
     hist_summary_->setText(notes.join(QLatin1Char(' ')));
     hist_summary_->setVisible(!notes.isEmpty());
 

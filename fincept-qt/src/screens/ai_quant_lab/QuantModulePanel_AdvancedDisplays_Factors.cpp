@@ -12,6 +12,7 @@
 #include "screens/ai_quant_lab/QuantModulePanel_GsHelpers.h"
 #include "screens/ai_quant_lab/QuantModulePanel_ResultCharts.h"
 #include "screens/ai_quant_lab/QuantModulePanel_Styles.h"
+#include "screens/ai_quant_lab/QuantResultLogic.h"
 #include "ui/theme/Theme.h"
 
 #include <QAbstractItemView>
@@ -76,12 +77,14 @@ void QuantModulePanel::display_factor_evaluation_result(const QString& command, 
                          gs_pos_neg_color(ic_mean)),
             gs_make_card(tr("IC STD"), rolling ? QString::number(ic_std, 'f', 4) : dash, this),
             gs_make_card(tr("ICIR"), rolling ? QString::number(icir, 'f', 3) : dash, this,
-                         !rolling        ? ui::colors::TEXT_PRIMARY()
-                         : icir >= 0.5 ? ui::colors::POSITIVE()
-                         : icir > 0    ? ui::colors::WARNING()
-                                       : ui::colors::NEGATIVE()),
+                         // Overlapping windows give random numbers a high ICIR too: green only for an IC
+                         // that is itself more than chance.
+                         !rolling             ? ui::colors::TEXT_PRIMARY()
+                         : sig && icir >= 0.5 ? ui::colors::POSITIVE()
+                         : icir > 0           ? ui::colors::WARNING()
+                                              : ui::colors::NEGATIVE()),
             gs_make_card(tr("POS RATE"), rolling ? QString::number(ic_pos * 100, 'f', 1) + "%" : dash, this,
-                         ic_pos > 0.55 ? ui::colors::POSITIVE() : ui::colors::WARNING()),
+                         sig && ic_pos > 0.55 ? ui::colors::POSITIVE() : ui::colors::WARNING()),
         };
         results_layout_->addWidget(gs_card_row(top, this));
 
@@ -115,12 +118,13 @@ void QuantModulePanel::display_factor_evaluation_result(const QString& command, 
             results_layout_->addWidget(note);
         }
 
-        // IC per date over the whole evaluation period (bars coloured by sign around the
-        // mean line), then the latest dates newest first.
+        // The IC over time (bars coloured by sign around the mean line), then the latest values
+        // newest first. Two flat lists have no IC of a day: theirs is that of a rolling window.
         const auto series = payload.value("ic_series").toArray();
+        const int window = payload.value("rolling_window").toInt();
         if (!series.isEmpty()) {
             QcChartSpec spec;
-            spec.title = tr("DAILY IC");
+            spec.title = window > 0 ? tr("ROLLING IC  ·  %1-OBS WINDOW").arg(window) : tr("DAILY IC");
             const XAxis x = qc_x_axis(series, {QStringLiteral("date")});
             spec.x_time = x.time;
             spec.xs = x.xs;
@@ -141,7 +145,7 @@ void QuantModulePanel::display_factor_evaluation_result(const QString& command, 
             const int rows = latest.size();
             results_layout_->addWidget(qc_caption(qc_latest_caption(rows, series.size())));
             auto* table = new QTableWidget(rows, 2, this);
-            table->setHorizontalHeaderLabels({tr("Date"), tr("IC")});
+            table->setHorizontalHeaderLabels({window > 0 ? tr("Window ends at") : tr("Date"), tr("IC")});
             table->verticalHeader()->setVisible(false);
             table->setEditTriggers(QAbstractItemView::NoEditTriggers);
             table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
@@ -199,7 +203,7 @@ void QuantModulePanel::display_factor_evaluation_result(const QString& command, 
                 payload.value("down_capture").toDouble() < 1.0 ? ui::colors::POSITIVE() : ui::colors::WARNING()),
             gs_make_card(tr("SKEWNESS"), QString::number(payload.value("skewness").toDouble(), 'f', 3), this,
                          gs_pos_neg_color(payload.value("skewness").toDouble())),
-            gs_make_card(tr("KURTOSIS"), QString::number(payload.value("kurtosis").toDouble(), 'f', 3), this),
+            gs_make_card(tr("KURTOSIS (excess)"), QString::number(payload.value("kurtosis").toDouble(), 'f', 3), this),
         };
         results_layout_->addWidget(gs_card_row(capture, this));
         status_label_->setText(
@@ -227,6 +231,15 @@ void QuantModulePanel::display_factor_evaluation_result(const QString& command, 
                          this),
         };
         results_layout_->addWidget(gs_card_row(top, this));
+        if (rep.value("rating_limited").toBool()) {
+            auto* note = gs_section_header(
+                tr("The IC is not statistically significant (p = %1): random numbers often reach one like it. The "
+                   "score is therefore held below 40, whatever the other figures say.")
+                    .arg(ic.value("p_value").toDouble(), 0, 'f', 2),
+                ui::colors::WARNING());
+            note->setWordWrap(true);
+            results_layout_->addWidget(note);
+        }
 
         results_layout_->addWidget(gs_section_header(tr("IC ANALYSIS"), accent));
         QList<QWidget*> ic_cards = {
@@ -377,33 +390,39 @@ void QuantModulePanel::display_strategy_builder_result(const QString& command, c
 
     // portfolio_metrics — a flat dict of stats
     if (command == "portfolio_metrics") {
-        const double sh = payload.value("sharpe_ratio").toDouble();
+        // Null: nothing to divide by (no loss, no drawdown, no benchmark). Shown as "—", not as 0.
+        const QJsonValue sharpe = payload.value("sharpe_ratio");
+        const double sh = sharpe.toDouble();
         const double ann = payload.value("annual_return").toDouble();
         const double mdd = payload.value("max_drawdown").toDouble();
-        const double cal = payload.value("calmar_ratio").toDouble();
+        const auto ratio = [&payload](const char* key, double good) -> QString {
+            const QJsonValue v = payload.value(QLatin1String(key));
+            return !v.isDouble()          ? ui::colors::TEXT_SECONDARY()
+                   : v.toDouble() >= good ? ui::colors::POSITIVE()
+                                          : ui::colors::WARNING();
+        };
 
         QList<QWidget*> top = {
             gs_make_card(tr("ANN. RETURN"), fmt_pct_safe(QJsonValue(ann)), this, gs_pos_neg_color(ann)),
             gs_make_card(tr("VOLATILITY"), fmt_pct_safe(payload.value("volatility")), this),
-            gs_make_card(tr("SHARPE"), QString::number(sh, 'f', 3), this,
-                         sh >= 1.0 ? ui::colors::POSITIVE()
-                         : sh > 0  ? ui::colors::WARNING()
-                                   : ui::colors::NEGATIVE()),
+            gs_make_card(tr("SHARPE"), fmt_num_safe(sharpe, 3), this,
+                         !sharpe.isDouble() ? ui::colors::TEXT_SECONDARY()
+                         : sh >= 1.0        ? ui::colors::POSITIVE()
+                         : sh > 0           ? ui::colors::WARNING()
+                                            : ui::colors::NEGATIVE()),
             gs_make_card(tr("MAX DD"), fmt_pct_safe(QJsonValue(mdd)), this,
                          mdd <= -0.20 ? ui::colors::NEGATIVE() : ui::colors::WARNING()),
         };
         results_layout_->addWidget(gs_card_row(top, this));
 
         QList<QWidget*> ratios = {
-            gs_make_card(tr("SORTINO"), QString::number(payload.value("sortino_ratio").toDouble(), 'f', 3), this,
-                         payload.value("sortino_ratio").toDouble() >= 1.0 ? ui::colors::POSITIVE()
-                                                                          : ui::colors::WARNING()),
-            gs_make_card(tr("CALMAR"), QString::number(cal, 'f', 3), this,
-                         cal >= 0.5 ? ui::colors::POSITIVE() : ui::colors::WARNING()),
-            gs_make_card(tr("INFO RATIO"), QString::number(payload.value("information_ratio").toDouble(), 'f', 3), this,
-                         payload.value("information_ratio").toDouble() > 0.5 ? ui::colors::POSITIVE()
-                                                                             : ui::colors::WARNING()),
-            gs_make_card(tr("BETA"), QString::number(payload.value("beta").toDouble(), 'f', 3), this),
+            gs_make_card(tr("SORTINO"), fmt_num_safe(payload.value("sortino_ratio"), 3), this,
+                         ratio("sortino_ratio", 1.0)),
+            gs_make_card(tr("CALMAR"), fmt_num_safe(payload.value("calmar_ratio"), 3), this,
+                         ratio("calmar_ratio", 0.5)),
+            gs_make_card(tr("INFO RATIO"), fmt_num_safe(payload.value("information_ratio"), 3), this,
+                         ratio("information_ratio", 0.5)),
+            gs_make_card(tr("BETA"), fmt_num_safe(payload.value("beta"), 3), this),
         };
         results_layout_->addWidget(gs_card_row(ratios, this));
 
@@ -417,10 +436,11 @@ void QuantModulePanel::display_strategy_builder_result(const QString& command, c
                          gs_pos_neg_color(payload.value("alpha").toDouble())),
         };
         results_layout_->addWidget(gs_card_row(day, this));
-        status_label_->setText(tr("Annual %1%  Sharpe %2  MaxDD %3%")
-                                   .arg(ann * 100, 0, 'f', 2)
-                                   .arg(sh, 0, 'f', 3)
-                                   .arg(mdd * 100, 0, 'f', 2));
+        if (const QString note = quant_logic::scaled_up_note(payload.value("n_observations").toInt()); !note.isEmpty())
+            results_layout_->addWidget(qc_caption(note));
+        status_label_->setText(
+            tr("Annual %1%  Sharpe %2  MaxDD %3%")
+                .arg(QString::number(ann * 100, 'f', 2), fmt_num_safe(sharpe, 3), QString::number(mdd * 100, 'f', 2)));
         return;
     }
 

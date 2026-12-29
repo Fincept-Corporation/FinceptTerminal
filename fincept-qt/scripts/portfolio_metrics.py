@@ -91,9 +91,6 @@ def _finite(x):
 
 # ── Currencies ────────────────────────────────────────────────────────────────
 
-# Minor-unit codes exactly as Yahoo reports them (case matters: "GBp" is pence, "GBP" pounds).
-_MINOR = {"GBp": ("GBP", 100.0), "GBX": ("GBP", 100.0), "ZAc": ("ZAR", 100.0), "ZAC": ("ZAR", 100.0),
-          "ILA": ("ILS", 100.0), "KWF": ("KWD", 1000.0), "USX": ("USD", 100.0), "USc": ("USD", 100.0)}
 # Mirror of core/market/InstrumentCurrency for symbols whose quote did not say.
 _SUFFIX_CCY = {
     "NS": "INR", "BO": "INR", "L": "GBp", "IL": "", "TO": "CAD", "V": "CAD", "CN": "CAD", "NE": "CAD",
@@ -103,16 +100,15 @@ _SUFFIX_CCY = {
     "MI": "EUR", "IR": "EUR", "VI": "EUR", "HE": "EUR", "AT": "EUR", "SW": "CHF", "ST": "SEK", "OL": "NOK",
     "CO": "DKK", "IC": "ISK", "SA": "BRL", "MX": "MXN", "JO": "ZAc", "TA": "ILA", "KL": "MYR", "BK": "THB",
     "JK": "IDR", "IS": "TRY", "SR": "SAR", "WA": "PLN", "PR": "CZK", "BD": "HUF", "CA": "EGP", "QA": "QAR",
-    "VN": "VND", "PS": "PHP", "AE": "AED", "KW": "KWF", "BA": "ARS", "SN": "CLP", "LM": "PEN", "CL": "COP",
+    "VN": "VND", "ME": "RUB", "PS": "PHP", "AE": "AED", "KW": "KWF", "BA": "ARS", "SN": "CLP", "LM": "PEN", "CL": "COP",
 }
 
 
 def major_ccy(ccy):
     """(ISO major code, divisor) of a quoted currency: "GBp" -> ("GBP", 100)."""
-    c = (ccy or "").strip()
-    if c in _MINOR:
-        return _MINOR[c]
-    return (c.upper(), 1.0) if c else ("", 1.0)
+    import fincept_yahoo as fy  # heavy (it brings yfinance): loaded with the first use
+
+    return fy.major_currency(ccy)
 
 
 def ccy_for_symbol(sym):
@@ -868,7 +864,8 @@ def analytics(payload):
         h["ann_vol"] = _finite(own_win.std(ddof=1) * math.sqrt(own_ppy)) if len(own_win) >= 2 else None
         h["beta"] = None
         if bench_r is not None:
-            jb = pd.concat([own_win.rename("s"), bench_r.rename("b")], axis=1, join="inner").dropna()
+            # A coin's weekend belongs to the benchmark's Monday, as in the portfolio's own beta.
+            jb = pd.concat([compound_onto(own_win, bench_r.index).rename("s"), bench_r.rename("b")], axis=1, join="inner").dropna()
             if len(jb) >= MIN_RISK_OBS and jb["b"].var(ddof=1) > 0:
                 h["beta"] = _finite(jb["s"].cov(jb["b"]) / jb["b"].var(ddof=1))
         maj = major_ccy(mk["ccy"].get(s, base))[0] or base
@@ -956,6 +953,9 @@ def what_if(payload):
 # ── historical_stress ────────────────────────────────────────────────────────
 
 def historical_stress(payload):
+    """The current weights bought at the start of a past window and held to its end. Returns are total returns
+    (dividends reinvested); a holding's `price_return` is its price move alone, for a caller that adds the
+    dividends it received itself."""
     import datetime as _dt
     import pandas as pd
 
@@ -978,28 +978,32 @@ def historical_stress(payload):
     majors = {major_ccy(c)[0] for c in ccy.values()}
     tickers = list(dict.fromkeys(symbols + [l for l, _ in legs] + fx_tickers(majors, base)))
     data = download(tickers, start=(start - _dt.timedelta(days=10)).isoformat(),
-                    end=(end + _dt.timedelta(days=1)).isoformat())
+                    end=(end + _dt.timedelta(days=1)).isoformat(), auto_adjust=False)
     if data is None or getattr(data, "empty", True):
         _fail("no price data for that window")
-    raw = closes_for(data, tickers)  # full download list: `single` inferred correctly
+    closes = closes_for(data, tickers)  # full download list: `single` inferred correctly
+    with_dividends = closes_for(data, tickers, "Adj Close")
     t0, t1 = pd.Timestamp(start), pd.Timestamp(end)
-    warnings, per, missing = [], {}, []
+
+    def window(series, s):
+        """`series` of symbol `s` in the base currency over the window, 1.0 at its start; None when not priced."""
+        c = series.get(s)
+        b = to_base(c, ccy[s], base, closes) if c is not None else None
+        if b is None:
+            return None
+        before, inside = b[b.index <= t0], b[(b.index > t0) & (b.index <= t1)]
+        if before.empty or inside.empty:
+            return None
+        return pd.concat([before.tail(1), inside]) / float(before.iloc[-1])
+
+    warnings, missing = [], []
     paths = {}
     for s in symbols + [l for l, _ in legs]:
-        c = raw.get(s)
-        b = to_base(c, ccy[s], base, raw) if c is not None else None
-        if b is None:
-            if s in symbols:
-                missing.append(s)
-            continue
-        before = b[b.index <= t0]
-        inside = b[(b.index > t0) & (b.index <= t1)]
-        if before.empty or inside.empty:
-            if s in symbols:
-                missing.append(s)
-            continue
-        p0 = float(before.iloc[-1])
-        paths[s] = pd.concat([before.tail(1), inside]) / p0
+        path = window(with_dividends, s)
+        if path is not None:
+            paths[s] = path
+        elif s in symbols:
+            missing.append(s)
     tw = sum(weights.get(s, 0.0) for s in symbols)
     covered = [s for s in symbols if s in paths and weights.get(s, 0.0) > 0]
     cov_w = sum(weights[s] for s in covered)
@@ -1012,7 +1016,9 @@ def historical_stress(payload):
     for s in covered:
         wn = weights[s] / cov_w
         r = float(paths[s].iloc[-1] - 1.0)
-        out["holdings"][s] = {"return": r, "contribution": wn * r, "weight": wn}
+        price = window(closes, s)
+        out["holdings"][s] = {"return": r, "contribution": wn * r, "weight": wn,
+                              "price_return": float(price.iloc[-1] - 1.0) if price is not None else None}
     # Buy-and-hold path of the covered book (each line from its window-start price).
     book = pd.DataFrame({s: paths[s] for s in covered}).sort_index().ffill().dropna()
     level = (book * pd.Series({s: weights[s] / cov_w for s in covered})).sum(axis=1)
@@ -1034,6 +1040,133 @@ def historical_stress(payload):
 # ── nav_replay ───────────────────────────────────────────────────────────────
 
 _TYPE_RANK = {"SPLIT": 0, "DEPOSIT": 1}
+SPLIT_MATCH_DAYS = 5         # a recorded split this close to the market's ex-date is the same event
+UNIT_MIN_LOG = math.log(1.2)  # a smaller split moves the price less than a day's trading can
+OFF_MARKET_MARGIN = 0.05     # a purchase this far outside what the market traded was not made in it
+
+
+def _ledger_rows(txns):
+    """Usable ledger rows, oldest first, in entry order inside a day (SPLIT, then DEPOSIT, first)."""
+    import datetime as _dt
+
+    rows = []
+    for i, t in enumerate(txns):
+        d = str(t.get("date", ""))[:10]
+        try:
+            _dt.date.fromisoformat(d)
+        except ValueError:
+            continue
+        q, p = _finite(t.get("quantity")), _finite(t.get("price"))
+        if q is None or p is None:
+            continue
+        rows.append({"i": i, "id": str(t.get("id") or ""), "date": d, "type": str(t.get("type", "")).upper(),
+                     "symbol": str(t.get("symbol") or "").strip().upper(),
+                     "q": q, "p": p, "fees": max(0.0, _finite(t.get("fees")) or 0.0),
+                     "taxes": max(0.0, _finite(t.get("taxes")) or 0.0), "ccy": str(t.get("currency") or "").strip(),
+                     "fx": _finite(t.get("fx_rate")) or 0.0, "created": str(t.get("created_at") or ""),
+                     "includes": set()})
+    _sort_ledger(rows)
+    return rows
+
+
+def _sort_ledger(rows):
+    # The repository lists the newest row first.
+    rows.sort(key=lambda r: (r["date"], _TYPE_RANK.get(r["type"], 2), r["created"], -r["i"]))
+
+
+def _match_recorded_splits(rows, market):
+    """Pair the ledger's SPLIT rows with the market's split events.
+
+    `market`: symbol -> [(ISO ex-date, factor)]. A recorded split of the same factor is moved to the
+    ex-date the price changed on (unless a trade lies in between): a day apart, the replayed value
+    would jump by the factor and back. Returns ({(symbol, ex-date)} already recorded,
+    [(symbol, date, factor)] recorded but unknown to the market data, notes on differing factors)."""
+    import datetime as _dt
+
+    known, unknown, notes = set(), [], []
+    trades = {}
+    for r in rows:
+        if r["type"] in ("BUY", "SELL"):
+            trades.setdefault(r["symbol"], []).append(r["date"])
+    for r in rows:
+        if r["type"] != "SPLIT" or not r["q"] > 0:
+            continue
+        s, d = r["symbol"], _dt.date.fromisoformat(r["date"])
+        near = [(abs((_dt.date.fromisoformat(x) - d).days), x, f) for x, f in market.get(s, [])
+                if (s, x) not in known and abs((_dt.date.fromisoformat(x) - d).days) <= SPLIT_MATCH_DAYS]
+        if not near:
+            unknown.append((s, r["date"], r["q"]))
+            continue
+        _, ex, f = min(near)
+        known.add((s, ex))
+        if abs(math.log(f / r["q"])) > 0.01:
+            notes.append({"kind": "factor", "symbol": s, "date": ex, "factor": f, "recorded": r["q"]})
+            continue
+        lo, hi = min(ex, r["date"]), max(ex, r["date"])
+        if not any(lo <= x < hi for x in trades.get(s, [])):
+            r["date"] = ex
+    _sort_ledger(rows)
+    return known, unknown, notes
+
+
+def _included_splits(price, close, later):
+    """How many of the splits in `later` (ascending factors, all after the trade) the units of a
+    trade at `price` already include. `close`: that day's close in the units after all of them.
+    Broker exports restate old trades in today's shares; the ledger's convention is the units of
+    the day. Told apart by the price, and only where the difference is beyond doubt."""
+    big = [abs(math.log(f)) for f in later if abs(math.log(f)) >= UNIT_MIN_LOG]
+    if not big or not price > 0 or not close or not close > 0:
+        return 0
+    best, included = None, 0
+    for j in range(len(later) + 1):
+        expected = close
+        for f in later[j:]:
+            expected *= f
+        distance = abs(math.log(price / expected))
+        if best is None or distance < best - 1e-12:
+            best, included = distance, j
+    return included if best < 0.25 * min(big) else 0
+
+
+def _market_range(bars, date):
+    """(low, high, close) of the market around `date`: the last session on or before it, widened by
+    its neighbours (orders before the open and after the close). None when it has no session there.
+    `bars`: raw low / high / close / split factor by session; a split between two sessions keeps
+    them apart."""
+    import pandas as pd
+
+    ts = pd.Timestamp(date)
+    at = bars.index.searchsorted(ts, side="right") - 1
+    if at < 0 or (ts - bars.index[at]).days > 7:
+        return None
+    near = bars.iloc[max(0, at - 1):at + 2]
+    near = near[near["factor"] == bars["factor"].iloc[at]]
+    return float(near["low"].min()), float(near["high"].max()), float(bars["close"].iloc[at])
+
+
+def _empty_ranges(states, today):
+    """Days on which nothing was held from open to close, as [from, to] ISO pairs (from None:
+    everything before). `states`: (ISO date, anything held after it, any trade) per ledger date."""
+    import datetime as _dt
+
+    one = _dt.timedelta(days=1)
+    out, start, holds = [], None, False
+
+    def close_range(last):
+        if start is None or start <= last:
+            out.append([start.isoformat() if start else None, last.isoformat()])
+
+    for iso, holds_after, traded in states:
+        d = _dt.date.fromisoformat(iso)
+        if not holds and (holds_after or traded):
+            close_range(d - one)
+            start = d + one
+        elif holds and not holds_after:
+            start = d + one
+        holds = holds_after
+    if not holds:
+        close_range(today)
+    return out
 
 
 def nav_replay(payload):
@@ -1043,37 +1176,34 @@ def nav_replay(payload):
     the RAW price traded that day (no dividend adjustment), so they match the trade
     prices and quantities in the ledger; a split moves price and quantity together.
     Dividends are the ledger's own DIVIDEND rows (income, or cash when track_cash).
-    Splits in Yahoo's data that the ledger does not record (no SPLIT row within 5
-    days) are applied to the replayed quantity and reported in "warnings".
+    Trades entered in the units after a later split (broker exports do that) are
+    recognised by their price and put back into the units of their day.
+    A split the market data has and the ledger lacks is applied to the replayed
+    quantity; it is returned in "splits_detected" when the position held through it is
+    really short of those units, i.e. when the ledger should record it. The user may
+    have said that a holding already includes a split: payload "included_splits",
+    [[symbol, ex-date], ...].
     A day on which a held position (or a cash balance) has no price / FX is NOT
     output: a partial NAV would fake a return.
+
+    Also returned: "empty" ([from, to] ranges of days with nothing held; from null =
+    since ever), "examined_to" (last day looked at), "skipped_days", "missing",
+    "missing_fx", "split_notes" ([{kind: "mixed" | "factor", symbol, date, factor}]),
+    "market_splits" ([{symbol, date, factor}]: all since the first trade, recorded or not),
+    "off_market" ([{id, symbol, date, value, cost}]): purchases at a price the market did not
+    trade at around that date (a transfer, an employee plan), and those named in the payload's
+    "in_kind" (row ids: positions taken over at their average cost), with what they were worth
+    at that day's close and what they cost, in base.
     """
     import datetime as _dt
     import pandas as pd
 
-    txns = [t for t in (payload.get("transactions") or []) if isinstance(t, dict)]
     base = (str(payload.get("base_currency") or "USD").strip().upper()) or "USD"
     track_cash = bool(payload.get("track_cash"))
     instr = {str(k).strip().upper(): str(v) for k, v in (payload.get("instrument_currencies") or {}).items()}
-    rows = []
-    for i, t in enumerate(txns):
-        typ = str(t.get("type", "")).upper()
-        d = str(t.get("date", ""))[:10]
-        try:
-            _dt.date.fromisoformat(d)
-        except Exception:
-            continue
-        q, p = _finite(t.get("quantity")), _finite(t.get("price"))
-        if q is None or p is None:
-            continue
-        rows.append({"i": i, "date": d, "type": typ, "symbol": str(t.get("symbol") or "").strip().upper(),
-                     "q": q, "p": p, "fees": max(0.0, _finite(t.get("fees")) or 0.0),
-                     "taxes": max(0.0, _finite(t.get("taxes")) or 0.0), "ccy": str(t.get("currency") or "").strip(),
-                     "fx": _finite(t.get("fx_rate")) or 0.0, "created": str(t.get("created_at") or "")})
+    rows = _ledger_rows([t for t in (payload.get("transactions") or []) if isinstance(t, dict)])
     if not rows:
         return {"dates": [], "navs": [], "costs": [], "warnings": ["no usable transactions"]}
-    # Repository order is newest first: oldest first, entry order inside a day.
-    rows.sort(key=lambda r: (r["date"], _TYPE_RANK.get(r["type"], 2), r["created"], -r["i"]))
 
     def row_ccy(r):
         if r["ccy"]:
@@ -1097,52 +1227,90 @@ def nav_replay(payload):
         return {"dates": [], "navs": [], "costs": [], "error": "no price data returned"}
     single = len(tickers) == 1
     warnings = []
-    closes, splits = {}, {}
+    closes, market, bars = {}, {}, {}
     for s in trade_syms:
         c = column(data, s, "Close", single)
         if c is None:
             continue
-        sp = column(data, s, "Stock Splits", single, positive=True)
-        sp = sp[(sp > 0) & (sp != 1.0)] if sp is not None else None
-        if sp is not None and len(sp):
-            # Raw price = split-adjusted close × product of every LATER split factor.
-            factor = pd.Series(1.0, index=c.index)
-            for d, f in sp.items():
-                factor[c.index < d] *= float(f)
-            c = c * factor
-            splits[s] = [(d, float(f)) for d, f in sp.items()]
         closes[s] = c
+        low, high = column(data, s, "Low", single), column(data, s, "High", single)
+        bars[s] = pd.DataFrame({"close": c, "factor": 1.0,
+                                "low": c if low is None else low.reindex(c.index).fillna(c),
+                                "high": c if high is None else high.reindex(c.index).fillna(c)})
+        sp = column(data, s, "Stock Splits", single, positive=True)
+        sp = sp[sp != 1.0] if sp is not None else None
+        if sp is not None and len(sp):
+            market[s] = [(d.strftime("%Y-%m-%d"), float(f)) for d, f in sp.items()]
     fx_closes = closes_for(data, fx_tickers(majors, base), single=single)
     missing = [s for s in trade_syms if s not in closes]
 
-    # Ledger splits, to tell which of Yahoo's splits are not recorded.
-    recorded = {}
-    for r in rows:
-        if r["type"] == "SPLIT":
-            recorded.setdefault(r["symbol"], []).append(_dt.date.fromisoformat(r["date"]))
+    included = {(str(x[0]).strip().upper(), str(x[1])[:10]) for x in (payload.get("included_splits") or [])
+                if isinstance(x, (list, tuple)) and len(x) == 2}
+
+    known, unknown, split_notes = _match_recorded_splits(rows, market)
+    first = _dt.date.fromisoformat(rows[0]["date"])
     auto_splits = {}
-    for s, evs in splits.items():
+    for s, evs in market.items():
         for d, f in evs:
-            dd = d.date()
-            if dd < first:
-                continue
-            if any(abs((dd - x).days) <= 5 for x in recorded.get(s, [])):
-                continue
-            auto_splits.setdefault(d.strftime("%Y-%m-%d"), []).append((s, f))
-            warnings.append(f"{s}: {f:g}-for-1 split on {dd.isoformat()} is in the market data but not in the "
-                            "ledger — applied to the replayed quantity; record it so the live position matches")
+            if d >= first.isoformat() and (s, d) not in known:
+                auto_splits.setdefault(d, []).append((s, f))
+
+    # Trades already in the units after a later, unrecorded split.
+    for r in rows:
+        if r["type"] not in ("BUY", "SELL") or r["symbol"] not in closes:
+            continue
+        s = r["symbol"]
+        later = sorted((d, f) for d, lst in auto_splits.items() for x, f in lst if x == s and d > r["date"])
+        major, div = major_ccy(row_ccy(r))
+        i_major, i_div = major_ccy(sym_ccy[s])
+        if not later or major != i_major:
+            continue
+        until = closes[s][:pd.Timestamp(r["date"])]
+        if until.empty or (pd.Timestamp(r["date"]) - until.index[-1]).days > 7:
+            continue
+        close = float(until.iloc[-1])
+        for d, f in market[s]:
+            if (s, d) in known and d > r["date"]:
+                close *= f  # recorded splits are applied by the ledger itself
+        n = _included_splits(r["p"] / div * i_div, close, [f for _, f in later])
+        # What the user said wins; new units include every earlier split too.
+        n = max([n] + [k + 1 for k, (d, _) in enumerate(later) if (s, d) in included])
+        for d, f in later[:n]:
+            r["q"] /= f
+            r["p"] *= f
+            r["includes"].add(d)
+
+    # Raw price = split-adjusted close x every LATER split factor. A split only the ledger knows
+    # is undone as well where the price series shows no trace of it (adjusted, but not listed).
+    market_splits = []
+    for s, c in closes.items():
+        events = list(market.get(s, []))
+        for x, d, q in unknown:
+            ts = pd.Timestamp(d)
+            if x == s and (c.index < ts).any() and (c.index >= ts).any():
+                move = math.log(float(c[c.index < ts].iloc[-1]) / float(c[c.index >= ts].iloc[0]))
+                if abs(move) < abs(move - math.log(q)):
+                    events.append((d, q))
+        market_splits += [{"symbol": s, "date": d, "factor": f} for d, f in sorted(events) if d >= first.isoformat()]
+        if events:
+            factor = pd.Series(1.0, index=c.index)
+            for d, f in events:
+                factor[c.index < pd.Timestamp(d)] *= f
+            closes[s] = c * factor
+            bars[s] = bars[s].mul(factor, axis=0)
 
     # Calendar = union of every traded instrument's dates from the first trade.
     idx = None
     for c in closes.values():
         idx = c.index if idx is None else idx.union(c.index)
     if idx is None:
-        return {"dates": [], "navs": [], "costs": [], "missing": missing,
-                "warnings": warnings + ["no price history for any traded symbol"]}
-    idx = idx[(idx >= pd.Timestamp(first)) & (idx <= pd.Timestamp(today))]
-    px = pd.DataFrame({s: c for s, c in closes.items()}).reindex(idx.union(
-        pd.DatetimeIndex(sorted({d for c in closes.values() for d in c.index})))).sort_index().ffill(limit=7)
-    px = px.reindex(idx)
+        warnings.append("no price history for any traded symbol")
+        idx = pd.DatetimeIndex([])
+        px = pd.DataFrame(index=idx)
+    else:
+        full = idx
+        idx = idx[(idx >= pd.Timestamp(first)) & (idx <= pd.Timestamp(today))]
+        px = pd.DataFrame(closes).reindex(full).sort_index().ffill(limit=7).reindex(idx)
     fx_cache = {}
 
     def fx_on(ccy_major, ts):
@@ -1150,64 +1318,109 @@ def nav_replay(payload):
             return 1.0
         s = fx_cache.get(ccy_major)
         if s is None:
-            s = fx_series(fx_closes, ccy_major, base, idx)
+            s = fx_series(fx_closes, ccy_major, base, idx) if len(idx) else None
             fx_cache[ccy_major] = s if s is not None else False
         if s is False or s is None:
             return None
         v = s.get(ts)
         return float(v) if v is not None and math.isfinite(v) else None
 
-    qty, cost_base, cash = {}, {}, {}
-    out_d, out_nav, out_cost = [], [], []
+    off_market = []
+    in_kind = {str(x) for x in payload.get("in_kind") or []}
+    for r in rows:
+        if r["type"] != "BUY" or not r["id"] or r["symbol"] not in bars or not r["q"] > 0:
+            continue
+        around = _market_range(bars[r["symbol"]], r["date"])
+        major, div = major_ccy(row_ccy(r))
+        i_major, i_div = major_ccy(sym_ccy[r["symbol"]])
+        when = idx[idx >= pd.Timestamp(r["date"])]
+        if around is None or not len(when):
+            continue
+        i_fx = fx_on(i_major or base, when[0])
+        fx = r["fx"] if r["fx"] > 0 else fx_on(major or base, when[0])
+        if not i_fx or not fx:
+            continue
+        low, high, close = around
+        price = r["p"] / div if major == i_major else r["p"] / div * fx / i_fx
+        if r["id"] not in in_kind and \
+                low * (1 - OFF_MARKET_MARGIN) <= price * i_div <= high * (1 + OFF_MARKET_MARGIN):
+            continue
+        off_market.append({"id": r["id"], "symbol": r["symbol"], "date": r["date"],
+                           "value": round(r["q"] * close / i_div * i_fx, 6),
+                           "cost": round((r["q"] * r["p"] + r["fees"] + r["taxes"]) / div * fx, 6)})
+
+    qty, cost_base, cash, buys = {}, {}, {}, {}
+    states = []  # (date, holds, traded) per ledger date
+
+    def holds():
+        return any(q > 1e-12 for q in qty.values()) or (track_cash and any(abs(b) > 1e-9 for b in cash.values()))
+
+    def book(r, ts):
+        typ, s = r["type"], r["symbol"]
+        major, div = major_ccy(row_ccy(r))
+        major = major or base
+        fx = r["fx"] if r["fx"] > 0 else fx_on(major, ts)
+        gross = r["q"] * r["p"] / div
+        fees, taxes = r["fees"] / div, r["taxes"] / div
+        if typ == "BUY":
+            qty[s] = qty.get(s, 0.0) + r["q"]
+            cost_base[s] = cost_base.get(s, 0.0) + (gross + fees + taxes) * (fx if fx else float("nan"))
+            cash[major] = cash.get(major, 0.0) - (gross + fees + taxes)
+            buys.setdefault(s, []).append(r)
+        elif typ == "SELL":
+            held = qty.get(s, 0.0)
+            sold = min(r["q"], held)
+            if held > 0:
+                cost_base[s] = cost_base.get(s, 0.0) * (1.0 - sold / held)
+            # What rounding leaves of a full sale is not a holding.
+            qty[s] = held - sold if held - sold > held * 1e-9 else 0.0
+            if qty[s] == 0.0:
+                cost_base[s] = 0.0
+                buys[s] = []
+            cash[major] = cash.get(major, 0.0) + (gross - fees - taxes)
+        elif typ == "SPLIT":
+            if r["q"] > 0 and qty.get(s, 0) > 0:
+                qty[s] *= r["q"]
+        elif typ == "DIVIDEND":
+            cash[major] = cash.get(major, 0.0) + gross - taxes - fees
+        elif typ == "DEPOSIT":
+            cash[major] = cash.get(major, 0.0) + abs(gross)
+        elif typ == "WITHDRAWAL":
+            cash[major] = cash.get(major, 0.0) - abs(gross)
+        elif typ in ("FEE", "TAX"):
+            cash[major] = cash.get(major, 0.0) - abs(gross)
+        elif typ == "INTEREST":
+            cash[major] = cash.get(major, 0.0) + abs(gross) - taxes
+        traded = typ in ("BUY", "SELL")
+        if states and states[-1][0] == r["date"]:
+            states[-1] = (r["date"], holds(), states[-1][2] or traded)
+        else:
+            states.append((r["date"], holds(), traded))
+        return traded
+
+    out_d, out_nav, out_cost, detected = [], [], [], []
     skipped, ri = 0, 0
     missing_fx = set()
     for ts in idx:
         day = ts.strftime("%Y-%m-%d")
-        held_at_open = any(q > 1e-12 for q in qty.values()) or (
-            track_cash and any(abs(b) > 1e-9 for b in cash.values()))
+        held_at_open = holds()
         for s, f in auto_splits.get(day, []):
             if qty.get(s, 0) > 0:
                 qty[s] *= f
+                done = [day in r["includes"] for r in buys.get(s, [])]
+                if not any(done):
+                    detected.append({"date": day, "symbol": s, "factor": f})
+                    warnings.append(f"{s}: {f:g}-for-1 split on {day} is in the market data but not in the "
+                                    "ledger — applied to the replayed quantity; record it so the live position matches")
+                elif not all(done):
+                    split_notes.append({"kind": "mixed", "symbol": s, "date": day, "factor": f})
+        traded = False
         while ri < len(rows) and rows[ri]["date"] <= day:
-            r = rows[ri]
+            traded = book(rows[ri], ts) or traded
             ri += 1
-            typ, s = r["type"], r["symbol"]
-            quoted = row_ccy(r)
-            major, div = major_ccy(quoted)
-            major = major or base
-            fx = r["fx"] if r["fx"] > 0 else fx_on(major, ts)
-            gross = r["q"] * r["p"] / div
-            fees, taxes = r["fees"] / div, r["taxes"] / div
-            if typ == "BUY":
-                held = qty.get(s, 0.0)
-                qty[s] = held + r["q"]
-                cb = cost_base.get(s, 0.0)
-                cost_base[s] = cb + (gross + fees + taxes) * (fx if fx else float("nan"))
-                cash[major] = cash.get(major, 0.0) - (gross + fees + taxes)
-            elif typ == "SELL":
-                held = qty.get(s, 0.0)
-                sold = min(r["q"], held)
-                if held > 0:
-                    cost_base[s] = cost_base.get(s, 0.0) * (1.0 - sold / held)
-                qty[s] = held - sold
-                cash[major] = cash.get(major, 0.0) + (gross - fees - taxes)
-            elif typ == "SPLIT":
-                if r["q"] > 0 and qty.get(s, 0) > 0:
-                    qty[s] *= r["q"]
-            elif typ == "DIVIDEND":
-                cash[major] = cash.get(major, 0.0) + gross - taxes - fees
-            elif typ == "DEPOSIT":
-                cash[major] = cash.get(major, 0.0) + abs(gross)
-            elif typ == "WITHDRAWAL":
-                cash[major] = cash.get(major, 0.0) - abs(gross)
-            elif typ in ("FEE", "TAX"):
-                cash[major] = cash.get(major, 0.0) - abs(gross)
-            elif typ == "INTEREST":
-                cash[major] = cash.get(major, 0.0) + abs(gross) - taxes
         nav, ok = 0.0, True
-        holds_cash = track_cash and any(abs(b) > 1e-9 for b in cash.values())
-        if not held_at_open and not holds_cash and not any(q > 1e-12 for q in qty.values()):
-            continue  # nothing in the book yet: no NAV point (a book emptied TODAY still gets its 0)
+        if not held_at_open and not traded and not holds():
+            continue  # nothing in the book: no NAV point (a book emptied TODAY still gets its 0)
         for s, q in qty.items():
             if q <= 1e-12:
                 continue
@@ -1239,7 +1452,11 @@ def nav_replay(payload):
             continue
         out_d.append(day)
         out_nav.append(round(nav, 6))
-        out_cost.append(round(cost, 6) if math.isfinite(cost) else None)
+        out_cost.append(round(cost, 6) if math.isfinite(cost) else None)  # None: no FX rate on a purchase date
+    # Rows after the last price bar still say whether anything is held.
+    while ri < len(rows):
+        book(rows[ri], None)
+        ri += 1
     if skipped:
         warnings.append(f"{skipped} day(s) not written: a held position or cash balance had no price / FX rate")
     if missing:
@@ -1247,9 +1464,10 @@ def nav_replay(payload):
     if missing_fx:
         warnings.append("no FX history for: " + ", ".join(sorted(missing_fx)))
     return {"dates": out_d, "navs": out_nav, "costs": out_cost, "missing": missing, "warnings": warnings,
-            "base_currency": base,
-            "splits_detected": [{"date": d, "symbol": s, "factor": f} for d, lst in auto_splits.items()
-                                for s, f in lst]}
+            "base_currency": base, "examined_to": idx[-1].strftime("%Y-%m-%d") if len(idx) else None,
+            "empty": _empty_ranges(states, today), "skipped_days": skipped, "missing_fx": sorted(missing_fx),
+            "splits_detected": detected, "split_notes": split_notes, "market_splits": market_splits,
+            "off_market": off_market}
 
 
 # ── CLI ──────────────────────────────────────────────────────────────────────

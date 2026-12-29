@@ -16,6 +16,7 @@
 #include <QJsonArray>
 #include <QLabel>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QResizeEvent>
 #include <QTimer>
 
@@ -57,7 +58,7 @@ TopMoversWidget::TopMoversWidget(const QJsonObject& cfg, QWidget* parent)
     connect(tabs_, &QButtonGroup::idClicked, this, [this](int id) {
         tab_ = id;
         rows_.clear();
-        if (list_mode_)
+        if (from_quotes())
             render();
         else
             run_screen(false);
@@ -84,11 +85,11 @@ TopMoversWidget::TopMoversWidget(const QJsonObject& cfg, QWidget* parent)
 
     auto& svc = ScreenerService::instance();
     connect(&svc, &ScreenerService::results_ready, this, [this](const services::ScreenerResult& r) {
-        if (!list_mode_ && r.key == pending_key_)
+        if (!from_quotes() && r.key == pending_key_)
             apply_result(r);
     });
     connect(&svc, &ScreenerService::run_failed, this, [this](const QString& key, const QString& err) {
-        if (list_mode_ || key != pending_key_)
+        if (from_quotes() || key != pending_key_)
             return;
         if (rows_.isEmpty())
             set_error(tr("Movers unavailable: %1").arg(err));
@@ -101,22 +102,26 @@ TopMoversWidget::TopMoversWidget(const QJsonObject& cfg, QWidget* parent)
                     return; // pinned to its own region (RegionPin.h)
                 update_title();
                 if (!list_mode_) {
+                    datahub::DataHub::instance().unsubscribe(this);
+                    hub_active_ = false;
+                    untrack_topics();
                     rows_.clear();
+                    quotes_.clear();
                     if (isVisible())
-                        run_screen(false);
+                        load();
                 }
             });
 
     refresh_timer_ = new QTimer(this);
     refresh_timer_->setInterval(5 * 60 * 1000);
     connect(refresh_timer_, &QTimer::timeout, this, [this]() {
-        if (!list_mode_)
+        if (!from_quotes())
             run_screen(false);
     });
     connect(this, &BaseWidget::refresh_requested, this, [this]() {
-        if (list_mode_) {
+        if (from_quotes()) {
             QStringList t;
-            for (const auto& s : symbols_)
+            for (const auto& s : quote_universe())
                 t << MarketDataService::quote_topic(s);
             datahub::DataHub::instance().request(t, true);
         } else {
@@ -135,7 +140,11 @@ TopMoversWidget::TopMoversWidget(const QJsonObject& cfg, QWidget* parent)
 
 void TopMoversWidget::apply_result(const services::ScreenerResult& r) {
     rows_.clear();
+    // Sao Paulo lists receipts of foreign shares (MSFT34, AAPL34): not Brazil's movers.
+    static const QRegularExpression kReceipt(QStringLiteral("\\d3[1-59]\\.SA$|[A-Z]3[1-59]\\.SA$"));
     for (const auto& s : r.rows) {
+        if (s.symbol.endsWith(QLatin1String(".SA")) && kReceipt.match(s.symbol).hasMatch())
+            continue;
         Row row;
         row.symbol = s.symbol;
         row.name = s.name;
@@ -237,6 +246,25 @@ QDialog* TopMoversWidget::make_config_dialog(QWidget* parent) {
     return dlg;
 }
 
+bool TopMoversWidget::from_quotes() const {
+    return list_mode_ || tile_profile(region_pin_).screener_regions.isEmpty();
+}
+
+QStringList TopMoversWidget::quote_universe() const {
+    return list_mode_ ? symbols_ : tile_profile(region_pin_).movers;
+}
+
+void TopMoversWidget::load() {
+    if (from_quotes()) {
+        refresh_timer_->stop();
+        if (!hub_active_)
+            subscribe_list();
+    } else {
+        run_screen(false);
+        refresh_timer_->start();
+    }
+}
+
 void TopMoversWidget::run_screen(bool force) {
     const auto& p = tile_profile(region_pin_);
     auto& svc = ScreenerService::instance();
@@ -252,11 +280,12 @@ void TopMoversWidget::run_screen(bool force) {
 void TopMoversWidget::subscribe_list() {
     auto& hub = datahub::DataHub::instance();
     hub.unsubscribe(this);
+    const QStringList universe = quote_universe();
     QStringList topics;
-    for (const auto& s : symbols_)
+    for (const auto& s : universe)
         topics << MarketDataService::quote_topic(s);
     track_topics(topics, /*drive_loading_overlay=*/true);
-    for (const auto& s : symbols_) {
+    for (const auto& s : universe) {
         const QString t = MarketDataService::quote_topic(s);
         hub.subscribe(this, t, [this, s, t](const QVariant& v) {
             if (!v.canConvert<services::QuoteData>())
@@ -267,7 +296,9 @@ void TopMoversWidget::subscribe_list() {
         });
     }
     hub_active_ = true;
-    footer_->setText(tr("Ranked from live quotes of your %n symbol(s)", "", int(symbols_.size())));
+    footer_->setText(list_mode_ ? tr("Ranked from live quotes of your %n symbol(s)", "", int(universe.size()))
+                                : tr("Ranked from the quotes of %n large cap(s): no screener covers this market", "",
+                                     int(universe.size())));
 }
 
 void TopMoversWidget::on_topic_errors_changed() {
@@ -282,9 +313,9 @@ int TopMoversWidget::visible_rows() const {
 
 void TopMoversWidget::render() {
     QVector<Row> rows = rows_;
-    if (list_mode_) {
+    if (from_quotes()) {
         rows.clear();
-        for (const auto& s : symbols_) {
+        for (const auto& s : quote_universe()) {
             const auto q = quotes_.constFind(s);
             if (q == quotes_.constEnd())
                 continue;
@@ -358,7 +389,7 @@ void TopMoversWidget::render() {
     // Columns drop out as the tile narrows.
     const int dw = std::max(6, table_->fontMetrics().horizontalAdvance(QLatin1Char('0')));
     const int w = table_->viewport()->width();
-    const bool show[TmCount] = {true, true, true, w >= 40 * dw, w >= 48 * dw, w >= 58 * dw && !list_mode_};
+    const bool show[TmCount] = {true, true, true, w >= 40 * dw, w >= 48 * dw, w >= 58 * dw && !from_quotes()};
     for (int c = TmLast; c < TmCount; ++c) {
         table_->setColumnHidden(c, !show[c]);
         table_->horizontalHeader()->setSectionResizeMode(c, QHeaderView::Fixed);
@@ -369,13 +400,7 @@ void TopMoversWidget::render() {
 
 void TopMoversWidget::showEvent(QShowEvent* e) {
     BaseWidget::showEvent(e);
-    if (list_mode_) {
-        if (!hub_active_)
-            subscribe_list();
-    } else {
-        run_screen(false);
-        refresh_timer_->start();
-    }
+    load();
 }
 
 void TopMoversWidget::hideEvent(QHideEvent* e) {

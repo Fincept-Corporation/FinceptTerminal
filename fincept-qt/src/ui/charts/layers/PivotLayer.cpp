@@ -6,29 +6,23 @@ PivotLayer::PivotLayer(PivotType type, QObject* parent)
     : HorizontalLineLayer("pivot_std", "Pivot Points", parent), type_(type) {}
 
 void PivotLayer::compute(const QVector<CandleData>& candles) {
-    if (candles.size() < 2)
-        return;
-
-    double day_high = 0, day_low = 1e18, day_close = 0;
-    const int64_t last_ts = candles.last().timestamp;
-    const int64_t one_day_ms = 86400000LL;
-
+    // Of the day before (days change at 00:00 UTC, as a coin's do): the levels stand still all day.
+    constexpr int64_t kDayMs = 86400000LL;
+    QVector<int64_t> days;
+    QVector<double> highs, lows, closes;
     for (const auto& c : candles) {
-        if (c.timestamp < last_ts - one_day_ms)
-            continue;
-        if (c.timestamp >= last_ts)
-            break;
-        if (c.high > day_high)
-            day_high = c.high;
-        if (c.low < day_low)
-            day_low = c.low;
-        day_close = c.close;
+        days.append(c.opened() / kDayMs);
+        highs.append(c.high);
+        lows.append(c.low);
+        closes.append(c.close);
+    }
+    const auto day = indicators::previous_day(days, highs, lows, closes);
+    if (!day) {
+        set_levels({}); // the chart does not reach back to a day before
+        return;
     }
 
-    if (day_high <= 0 || day_low >= 1e18)
-        return;
-
-    const auto r = indicators::pivot_points(day_high, day_low, day_close, type_);
+    const auto r = indicators::pivot_points(day->high, day->low, day->close, type_);
 
     QVector<HorizontalLevel> levels;
     // Theme tones (resolved at draw time): resistance above in the "up"

@@ -20,7 +20,7 @@ BASE_URL = "https://redfin-public-data.s3.us-west-2.amazonaws.com/redfin_data_ce
 SERVICE = "Redfin Data Center"
 
 session = fc.http_session()
-session.headers.update({"User-Agent": "Mozilla/5.0 (FinceptTerminal; +https://fincept.in)"})
+session.headers.update({"User-Agent": "Mozilla/5.0 (FinceptTerminal; +https://finceptterminal.ai)"})
 
 # Housing Market Tracker files (see https://www.redfin.com/news/data-center/downloads/). The all_* files of the
 # small geographies are huge (cities 1.7 GB, zips 2 GB, neighborhoods 2.4 GB), so they are streamed and only

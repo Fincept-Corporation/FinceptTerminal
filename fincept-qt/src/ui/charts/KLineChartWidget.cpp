@@ -2,6 +2,8 @@
 
 #include "core/config/AppPaths.h"
 #include "core/logging/Logger.h"
+#include "ui/formatting/NumberFormat.h"
+#include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
 
 #ifdef HAS_QT_WEBENGINE
@@ -15,12 +17,14 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QFileInfo>
+#include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
 #include <QLibraryInfo>
 #include <QMenu>
+#include <QMessageBox>
 #include <QMouseEvent>
 #include <QPointer>
 #include <QShowEvent>
@@ -52,6 +56,33 @@ class ChartWebView : public QWebEngineView {
 
   private:
     KLineChartWidget* host_;
+};
+
+// The page's own questions: the numbers of an indicator, the text of an annotation, "remove all
+// drawings". Qt would head them "Javascript Prompt - file:///C:/…".
+class ChartWebPage : public QWebEnginePage {
+  public:
+    explicit ChartWebPage(QWebEngineView* view) : QWebEnginePage(view), view_(view) {}
+
+  protected:
+    void javaScriptAlert(const QUrl&, const QString& message) override {
+        QMessageBox::information(view_, KLineChartWidget::tr("Chart"), message);
+    }
+    bool javaScriptConfirm(const QUrl&, const QString& message) override {
+        return QMessageBox::question(view_, KLineChartWidget::tr("Chart"), message, QMessageBox::Yes | QMessageBox::No,
+                                     QMessageBox::No) == QMessageBox::Yes;
+    }
+    bool javaScriptPrompt(const QUrl&, const QString& message, const QString& initial, QString* result) override {
+        bool ok = false;
+        const QString text =
+            QInputDialog::getText(view_, KLineChartWidget::tr("Chart"), message, QLineEdit::Normal, initial, &ok);
+        if (ok && result)
+            *result = text;
+        return ok;
+    }
+
+  private:
+    QWebEngineView* view_;
 };
 
 // HAS_QT_WEBENGINE is a COMPILE-time flag (Qt WebEngine was present on the build
@@ -183,6 +214,7 @@ void KLineChartWidget::ensure_web_view() {
 
     web_view_ = new ChartWebView(this);
     web_view_->setObjectName("klineWebView");
+    web_view_->setPage(new ChartWebPage(web_view_)); // before anything is set on the page
 
     // The bundled chart html/js is local and changes across releases — never
     // serve a stale cached copy, or edits silently fail to take effect.
@@ -194,6 +226,7 @@ void KLineChartWidget::ensure_web_view() {
     settings->setAttribute(QWebEngineSettings::LocalContentCanAccessRemoteUrls, false);
 
     connect(web_view_, &QWebEngineView::loadFinished, this, &KLineChartWidget::on_load_finished);
+    connect(web_view_, &QWebEngineView::titleChanged, this, &KLineChartWidget::on_title_changed);
     // A dead renderer never reports loadFinished(true); without this the page
     // stays blank forever and every set_candles() sits in pending_js_ (#411).
     connect(web_view_->page(), &QWebEnginePage::renderProcessTerminated, this,
@@ -248,7 +281,7 @@ void KLineChartWidget::on_load_finished(bool ok) {
         return;
     }
     page_ready_ = true;
-    push_page_state(); // theme, time zone, precision — before any queued candles
+    push_page_state(); // theme, time zone, precision, settings — before any queued candles
     flush_pending();
     install_chart_event_filter(); // render widget exists by now
     emit chart_ready();
@@ -320,42 +353,6 @@ void KLineChartWidget::flush_pending() {
 #endif
 }
 
-void KLineChartWidget::set_candles(const QJsonArray& candles) {
-    if (candles.isEmpty())
-        return;
-
-    QJsonArray converted;
-    for (const auto& v : candles) {
-        QJsonObject src = v.toObject();
-        QJsonObject dst;
-        dst[QStringLiteral("timestamp")] =
-            static_cast<double>(src[QStringLiteral("timestamp")].toVariant().toLongLong()) * 1000.0;
-        dst[QStringLiteral("open")] = src[QStringLiteral("open")].toDouble();
-        dst[QStringLiteral("high")] = src[QStringLiteral("high")].toDouble();
-        dst[QStringLiteral("low")] = src[QStringLiteral("low")].toDouble();
-        dst[QStringLiteral("close")] = src[QStringLiteral("close")].toDouble();
-        dst[QStringLiteral("volume")] = src[QStringLiteral("volume")].toDouble();
-        converted.append(dst);
-    }
-
-    const QString json = QString::fromUtf8(QJsonDocument(converted).toJson(QJsonDocument::Compact));
-    run_js(QStringLiteral("window.setCandles(%1)").arg(json));
-}
-
-void KLineChartWidget::update_candle(const QJsonObject& candle) {
-    QJsonObject dst;
-    dst[QStringLiteral("timestamp")] =
-        static_cast<double>(candle[QStringLiteral("timestamp")].toVariant().toLongLong()) * 1000.0;
-    dst[QStringLiteral("open")] = candle[QStringLiteral("open")].toDouble();
-    dst[QStringLiteral("high")] = candle[QStringLiteral("high")].toDouble();
-    dst[QStringLiteral("low")] = candle[QStringLiteral("low")].toDouble();
-    dst[QStringLiteral("close")] = candle[QStringLiteral("close")].toDouble();
-    dst[QStringLiteral("volume")] = candle[QStringLiteral("volume")].toDouble();
-
-    const QString json = QString::fromUtf8(QJsonDocument(dst).toJson(QJsonDocument::Compact));
-    run_js(QStringLiteral("window.updateCandle(%1)").arg(json));
-}
-
 namespace {
 // Build `fn.apply(null,[...])` with every argument JSON-encoded. Interpolating
 // values straight into '%1' quotes lets any value containing a quote terminate
@@ -369,7 +366,102 @@ QString kline_js_call(const QString& fn, const QJsonArray& args) {
     const QString json = QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Compact));
     return QStringLiteral("%1.apply(null,%2)").arg(fn, json);
 }
+
+/// A candle as the page takes it: the time in milliseconds.
+QJsonObject kline_page_candle(const QJsonObject& src) {
+    QJsonObject dst;
+    dst[QStringLiteral("timestamp")] =
+        static_cast<double>(src[QStringLiteral("timestamp")].toVariant().toLongLong()) * 1000.0;
+    dst[QStringLiteral("open")] = src[QStringLiteral("open")].toDouble();
+    dst[QStringLiteral("high")] = src[QStringLiteral("high")].toDouble();
+    dst[QStringLiteral("low")] = src[QStringLiteral("low")].toDouble();
+    dst[QStringLiteral("close")] = src[QStringLiteral("close")].toDouble();
+    dst[QStringLiteral("volume")] = src[QStringLiteral("volume")].toDouble();
+    if (const QJsonValue session = src[QStringLiteral("session")]; session.isDouble())
+        dst[QStringLiteral("session")] = session;
+    return dst;
+}
 } // namespace
+
+void KLineChartWidget::set_candles(const QJsonArray& candles, int bar_secs, bool refresh) {
+    if (candles.isEmpty())
+        return;
+
+    QJsonArray converted;
+    for (const auto& v : candles)
+        converted.append(kline_page_candle(v.toObject()));
+    const QJsonObject info{{QStringLiteral("bar"), bar_secs}, {QStringLiteral("refresh"), refresh}};
+    run_js(kline_js_call(QStringLiteral("window.setCandles"), {converted, info}));
+}
+
+void KLineChartWidget::update_candle(const QJsonObject& candle) {
+    run_js(kline_js_call(QStringLiteral("window.updateCandle"), {kline_page_candle(candle)}));
+}
+
+void KLineChartWidget::set_drawings(int series, const QJsonArray& drawings, const QString& note,
+                                    bool other_instrument) {
+    const QString js = kline_js_call(QStringLiteral("window.setDrawings"), {series, drawings, note, other_instrument});
+#ifdef HAS_QT_WEBENGINE
+    if (page_ready_ && !failed_ && web_view_) {
+        // The answer holds a change the page has not reported yet, if there is one.
+        QPointer<KLineChartWidget> self = this;
+        web_view_->page()->runJavaScript(js, [self](const QVariant& before) {
+            if (self)
+                self->on_page_state(before.toString());
+        });
+        return;
+    }
+#endif
+    run_js(js); // nobody has drawn on a page that is not there yet
+}
+
+void KLineChartWidget::on_title_changed(const QString& title) {
+#ifdef HAS_QT_WEBENGINE
+    if (!page_ready_ || failed_ || !web_view_)
+        return;
+    QPointer<KLineChartWidget> self = this;
+    if (title.startsWith(QLatin1String("KLineOrder #"))) {
+        web_view_->page()->runJavaScript(QStringLiteral("window.takeMovedLine()"), [self](const QVariant& moved) {
+            const QJsonObject line = QJsonDocument::fromJson(moved.toString().toUtf8()).object();
+            if (self && line.value(QStringLiteral("price")).toDouble() > 0)
+                emit self->order_line_moved(line.value(QStringLiteral("id")).toString(),
+                                            line.value(QStringLiteral("price")).toDouble());
+        });
+        return;
+    }
+    if (!title.startsWith(QLatin1String("KLineChart #")))
+        return;
+    web_view_->page()->runJavaScript(QStringLiteral("window.chartState()"), [self](const QVariant& state) {
+        if (self)
+            self->on_page_state(state.toString());
+    });
+#else
+    Q_UNUSED(title);
+#endif
+}
+
+void KLineChartWidget::on_page_state(const QString& json) {
+    const QJsonObject state = QJsonDocument::fromJson(json.toUtf8()).object();
+    if (state.isEmpty())
+        return;
+    QJsonObject settings;
+    for (const auto& key : {QStringLiteral("type"), QStringLiteral("scale"), QStringLiteral("indicators")})
+        settings.insert(key, state.value(key));
+    if (settings != chart_settings_) {
+        chart_settings_ = settings;
+        emit chart_settings_changed();
+    }
+    emit drawings_changed(state.value(QStringLiteral("seq")).toInt(),
+                          state.value(QStringLiteral("drawings")).toArray());
+}
+
+void KLineChartWidget::set_chart_settings(const QJsonObject& settings) {
+    if (settings == chart_settings_)
+        return;
+    chart_settings_ = settings;
+    if (page_ready_)
+        run_js(kline_js_call(QStringLiteral("window.applySettings"), {chart_settings_}));
+}
 
 void KLineChartWidget::add_indicator(const QString& name, const QString& pane_id) {
     if (pane_id.isEmpty())
@@ -391,6 +483,36 @@ void KLineChartWidget::set_position_line(double price, const QString& label, con
 
 void KLineChartWidget::clear_position_line() {
     run_js(QStringLiteral("window.clearPositionLine()"));
+}
+
+QString KLineChartWidget::order_lines_js() const {
+    QJsonArray lines;
+    for (const ChartOrderLine& line : order_lines_) {
+        const QColor color = order_line_color(line.kind);
+        lines.append(QJsonObject{{"id", line.id},
+                                 {"price", line.price},
+                                 {"text", line.text},
+                                 {"color", color.name()},
+                                 {"ink", colors::contrast_text_on(color).name()},
+                                 {"movable", line.movable},
+                                 {"entry", line.entry},
+                                 {"worth", line.worth},
+                                 {"unit", line.unit}});
+    }
+    // 1,23,45,678.9 or 12,345,678.9, as the user has numbers written everywhere else.
+    const QString sample = formatting::number(12345678.9, 1);
+    const QString decimal = sample.size() > 2 ? QString(sample.at(sample.size() - 2)) : QStringLiteral(".");
+    const bool indian = sample.size() > 1 && !sample.at(1).isDigit();
+    const bool western = !indian && sample.size() > 2 && !sample.at(2).isDigit();
+    const QString group = indian ? QString(sample.at(1)) : western ? QString(sample.at(2)) : QString();
+    return kline_js_call(QStringLiteral("window.setNumberStyle"), {decimal, group, indian}) + QLatin1Char(';') +
+           kline_js_call(QStringLiteral("window.setOrderLines"), {lines});
+}
+
+void KLineChartWidget::set_order_lines(const QVector<ChartOrderLine>& lines) {
+    order_lines_ = lines;
+    if (page_ready_)
+        run_js(order_lines_js());
 }
 
 void KLineChartWidget::clear() {
@@ -431,6 +553,19 @@ QString KLineChartWidget::theme_js() const {
     return kline_js_call(QStringLiteral("window.applyTheme"), {o});
 }
 
+QString KLineChartWidget::texts_js() const {
+    const QJsonObject o{
+        {QStringLiteral("removeDrawing"), tr("Remove Drawing")},
+        {QStringLiteral("removeDrawingTip"), tr("Remove the selected drawing (Delete). Click a drawing to select it.")},
+        {QStringLiteral("clearDrawings"), tr("Remove all drawings shown on this chart (%1)?")},
+        {QStringLiteral("annotationText"), tr("Text of the annotation:")},
+        {QStringLiteral("indicatorNumbers"), tr("Parameters for %1 (comma-separated):")},
+        {QStringLiteral("params"), tr("%1 takes numbers above zero, separated by commas.")},
+        {QStringLiteral("paramCount"), tr("%1 takes numbers above zero, separated by commas, as many as before: %2.")},
+    };
+    return kline_js_call(QStringLiteral("window.setTexts"), {o});
+}
+
 void KLineChartWidget::push_page_state() {
 #ifdef HAS_QT_WEBENGINE
     if (!page_ready_ || failed_ || !web_view_)
@@ -441,14 +576,28 @@ void KLineChartWidget::push_page_state() {
         page->runJavaScript(kline_js_call(QStringLiteral("window.setTimezone"), {timezone_}));
     if (price_precision_ >= 0)
         page->runJavaScript(kline_js_call(QStringLiteral("window.setPrecision"), {price_precision_, volume_precision_}));
+    page->runJavaScript(texts_js());
+    if (!chart_settings_.isEmpty())
+        page->runJavaScript(kline_js_call(QStringLiteral("window.applySettings"), {chart_settings_}));
+    if (!order_lines_.isEmpty())
+        page->runJavaScript(order_lines_js());
 #endif
+}
+
+void KLineChartWidget::changeEvent(QEvent* e) {
+    QWidget::changeEvent(e);
+    if (e->type() == QEvent::LanguageChange && page_ready_)
+        run_js(texts_js());
 }
 
 void KLineChartWidget::apply_theme() {
     // Before the page is ready there is nothing to do: on_load_finished()
     // pushes the theme in effect at that moment.
-    if (page_ready_)
-        run_js(theme_js());
+    if (!page_ready_)
+        return;
+    run_js(theme_js());
+    if (!order_lines_.isEmpty())
+        run_js(order_lines_js()); // they carry their colours
 }
 
 void KLineChartWidget::set_timezone(const QString& iana) {
@@ -463,6 +612,8 @@ void KLineChartWidget::set_timezone(const QString& iana) {
 }
 
 void KLineChartWidget::set_price_precision(int price, int volume) {
+    if (qMax(0, price) == price_precision_ && qMax(0, volume) == volume_precision_)
+        return;
     price_precision_ = qMax(0, price);
     volume_precision_ = qMax(0, volume);
     if (page_ready_)

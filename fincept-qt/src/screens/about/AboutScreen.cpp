@@ -1,6 +1,7 @@
 #include "screens/about/AboutScreen.h"
 
 #include "core/config/AppPaths.h"
+#include "core/config/Brand.h"
 #include "services/updater/UpdateService.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/EnterprisePromo.h"
@@ -250,7 +251,8 @@ AboutScreen::AboutScreen(QWidget* parent) : QWidget(parent) {
                             makeBullet(tr("Network use counts as distribution"))};
             for (auto* b : oss_bullets_)
                 bvl->addWidget(b);
-            pvl->addWidget(body);
+            bvl->addStretch();
+            pvl->addWidget(body, 1); // takes the spare height beside the taller Enterprise panel
 
             // Footer link
             auto* foot = makeLinkLabel(QStringLiteral("gnu.org/licenses/agpl-3.0"),
@@ -280,10 +282,9 @@ AboutScreen::AboutScreen(QWidget* parent) : QWidget(parent) {
             bvl->setContentsMargins(14, 10, 14, 10);
             bvl->setSpacing(6);
             // No prices in-app: the Enterprise price list lives on the website.
-            enterprise_bullets_ = {makeBullet(tr("41 modules · private & proprietary datasets")),
-                                   makeBullet(tr("Multi-agent research · AI credits included")),
-                                   makeBullet(tr("SSO/SAML, audit logs & SLA-backed support")),
-                                   makeBullet(tr("Separate product & account · no copyleft"))};
+            for (const QString& point : ui::enterprise::selling_point_titles())
+                enterprise_bullets_.append(makeBullet(point));
+            enterprise_bullets_.append(makeBullet(tr("Separate product, separate account")));
             for (auto* b : enterprise_bullets_)
                 bvl->addWidget(b);
             pvl->addWidget(body);
@@ -452,11 +453,12 @@ AboutScreen::AboutScreen(QWidget* parent) : QWidget(parent) {
         const Link links[] = {
             {tr("GitHub Repository"), "https://github.com/Fincept-Corporation/FinceptTerminal"},
             {tr("License (AGPL-3.0)"), "https://github.com/Fincept-Corporation/FinceptTerminal/blob/main/LICENSE"},
-            {tr("Fincept Enterprise"), ui::enterprise::url_with_ref(ui::enterprise::site_url(), QStringLiteral("about"))},
+            {tr("Fincept Terminal Enterprise"),
+             ui::enterprise::url_with_ref(ui::enterprise::site_url(), QStringLiteral("about"))},
             {tr("Documentation"), "https://github.com/Fincept-Corporation/FinceptTerminal/tree/main/docs"},
             {tr("Contributing Guide"),
              "https://github.com/Fincept-Corporation/FinceptTerminal/blob/main/docs/CONTRIBUTING.md"},
-            {tr("Official Website"), "https://finceptterminal.ai"},
+            {tr("Official Website"), brand::kWebsiteUrl},
         };
 
         for (int i = 0; i < 6; ++i) {
@@ -495,10 +497,10 @@ AboutScreen::AboutScreen(QWidget* parent) : QWidget(parent) {
             QString email;
         };
         const Contact contacts[] = {
-            {tr("GENERAL"), "support@fincept.in"},
-            {tr("COMMERCIAL"), "support@fincept.in"},
-            {tr("SECURITY"), "support@fincept.in"},
-            {tr("LEGAL"), "support@fincept.in"},
+            {tr("GENERAL"), brand::kSupportEmail},
+            {tr("COMMERCIAL"), brand::kSupportEmail},
+            {tr("SECURITY"), brand::kSupportEmail},
+            {tr("LEGAL"), brand::kSupportEmail},
         };
 
         for (int i = 0; i < 4; ++i) {
@@ -575,11 +577,11 @@ void AboutScreen::retranslateUi() {
 
     // Enterprise (separate closed-source product)
     setPanelHeaderText(enterprise_header_, "★", tr("FINCEPT TERMINAL ENTERPRISE"));
-    if (enterprise_bullets_.size() == 4) {
-        setBulletText(enterprise_bullets_[0], tr("41 modules · private & proprietary datasets"));
-        setBulletText(enterprise_bullets_[1], tr("Multi-agent research · AI credits included"));
-        setBulletText(enterprise_bullets_[2], tr("SSO/SAML, audit logs & SLA-backed support"));
-        setBulletText(enterprise_bullets_[3], tr("Separate product & account · no copyleft"));
+    const QStringList points = ui::enterprise::selling_point_titles();
+    if (enterprise_bullets_.size() == points.size() + 1) {
+        for (int i = 0; i < points.size(); ++i)
+            setBulletText(enterprise_bullets_[i], points.at(i));
+        setBulletText(enterprise_bullets_.last(), tr("Separate product, separate account"));
     }
     if (auto* see = findChild<QPushButton*>(QStringLiteral("aboutEntSee")))
         see->setText(tr("SEE ENTERPRISE ↗"));
@@ -612,7 +614,7 @@ void AboutScreen::retranslateUi() {
     if (resource_btns_.size() == 6) {
         resource_btns_[0]->setText(tr("GitHub Repository"));
         resource_btns_[1]->setText(tr("License (AGPL-3.0)"));
-        resource_btns_[2]->setText(tr("Fincept Enterprise"));
+        resource_btns_[2]->setText(tr("Fincept Terminal Enterprise"));
         resource_btns_[3]->setText(tr("Documentation"));
         resource_btns_[4]->setText(tr("Contributing Guide"));
         resource_btns_[5]->setText(tr("Official Website"));

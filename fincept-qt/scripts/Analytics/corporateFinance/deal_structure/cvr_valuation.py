@@ -27,8 +27,8 @@ class CVRValuation:
         self.discount_rate = discount_rate
         self.risk_free_rate = risk_free_rate
 
-    def value_milestone_cvr(self, triggers: List[CVRTrigger]) -> Dict[str, Any]:
-        """Value milestone-based CVR (FDA approval, product launch, etc.)"""
+    def value_milestone_cvr(self, triggers: List[CVRTrigger], cvr_type: str = 'milestone') -> Dict[str, Any]:
+        """Value milestone-based CVR (FDA approval, product launch, a revenue target, etc.)"""
 
         trigger_analysis = []
         total_expected_pv = 0
@@ -49,13 +49,15 @@ class CVRValuation:
                 'expected_value': expected_value
             })
 
+        total_pv = sum(t['present_value'] for t in trigger_analysis)
+
         return {
-            'cvr_type': 'milestone',
+            'cvr_type': cvr_type,
             'triggers': trigger_analysis,
             'total_face_value': sum(t.payment_if_triggered for t in triggers),
             'total_expected_value': total_expected_pv,
             'discount_rate': self.discount_rate * 100,
-            'blended_probability': (total_expected_pv / sum(t['present_value'] for t in trigger_analysis) * 100) if trigger_analysis else 0
+            'blended_probability': total_expected_pv / total_pv * 100 if total_pv > 0 else 0
         }
 
     def value_regulatory_cvr(self, payment_if_approved: float,
@@ -193,6 +195,9 @@ class CVRValuation:
                          years_to_measurement: int) -> Dict[str, Any]:
         """Value multi-tier earnout CVR"""
 
+        if base_probability + stretch_probability > 1 + 1e-9:
+            raise ValueError("The probabilities of the base and the stretch tier add up to more than 100%")
+
         base_pv = base_earnout / ((1 + self.discount_rate) ** years_to_measurement)
         base_expected = base_pv * base_probability
 
@@ -322,10 +327,11 @@ def _service_argv(argv):
         mapped.update({"payment_if_approved": payout, "approval_probability": probability,
                        "expected_decision_years": years})
     elif cvr_type in ("revenue", "earnout"):
-        # A revenue-target CVR pays like an earn-out: a base payment plus a stretch tier.
-        cvr_type = "earnout"
-        mapped.update({"base_earnout": payout, "stretch_earnout": payout * 1.5, "base_probability": probability,
-                       "stretch_probability": probability * 0.4, "years_to_measurement": int(round(years))})
+        # One payment, the maximum, for reaching a revenue target. (The native `earnout` form has two tiers.)
+        mapped.update({"cvr_type": cvr_type, "triggers": [
+            {"trigger_type": "earnout", "description": "Revenue target reached", "payment_if_triggered": payout,
+             "probability": probability, "expected_timing_years": years}]})
+        cvr_type = "milestone"
     elif cvr_type == "litigation":
         mapped.update({"case_value": payout, "win_probability": probability, "expected_resolution_years": years})
     else:
@@ -397,7 +403,7 @@ def main():
                         probability=float(params.get('probability', 0.5)),
                         expected_timing_years=float(params.get('expected_timing_years', params.get('expected_timeline_years', 2)))
                     ))
-                analysis = cvr.value_milestone_cvr(triggers)
+                analysis = cvr.value_milestone_cvr(triggers, str(params.get('cvr_type', 'milestone')))
 
             elif cvr_type_str == "regulatory":
                 analysis = cvr.value_regulatory_cvr(

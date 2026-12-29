@@ -13,7 +13,8 @@ from datetime import datetime
 # safe_call: one akshare call -> {success, data, columns, count} or a plain-English error.
 # run_endpoint_table: the CLI (get_all_endpoints / <endpoint> [field=value ...]) printing one
 # JSON line through fincept_json (NaN -> null) with akshare's own prints kept off stdout.
-from akshare_screen_args import between_dates, run_endpoint_table, safe_call
+from akshare_screen_args import (between_dates, last_filed_period, recent_period_ends, run_endpoint_table,
+                                 safe_call)
 
 try:
     import akshare as ak
@@ -41,11 +42,11 @@ def get_stock_balance_sheet_by_report_delisted_em(symbol="SH600432"):
     """Get delisted company balance sheet"""
     return safe_call(ak.stock_balance_sheet_by_report_delisted_em, symbol=symbol)
 
-def get_stock_zcfz_em(date="20231231"):
+def get_stock_zcfz_em(date=last_filed_period()):
     """Get balance sheet data (EastMoney)"""
     return safe_call(ak.stock_zcfz_em, date=date)
 
-def get_stock_zcfz_bj_em(date="20231231"):
+def get_stock_zcfz_bj_em(date=last_filed_period()):
     """Get Beijing exchange balance sheet"""
     return safe_call(ak.stock_zcfz_bj_em, date=date)
 
@@ -68,7 +69,7 @@ def get_stock_profit_sheet_by_report_delisted_em(symbol="SH600432"):
     """Get delisted company profit sheet"""
     return safe_call(ak.stock_profit_sheet_by_report_delisted_em, symbol=symbol)
 
-def get_stock_lrb_em(date="20231231"):
+def get_stock_lrb_em(date=last_filed_period()):
     """Get income statement data (EastMoney)"""
     return safe_call(ak.stock_lrb_em, date=date)
 
@@ -91,7 +92,7 @@ def get_stock_cash_flow_sheet_by_report_delisted_em(symbol="SH600432"):
     """Get delisted company cash flow"""
     return safe_call(ak.stock_cash_flow_sheet_by_report_delisted_em, symbol=symbol)
 
-def get_stock_xjll_em(date="20231231"):
+def get_stock_xjll_em(date=last_filed_period()):
     """Get cash flow data (EastMoney)"""
     return safe_call(ak.stock_xjll_em, date=date)
 
@@ -162,15 +163,15 @@ def get_stock_financial_debt_ths(symbol="600519", indicator="按报告期"):
 
 # ==================== EARNINGS ====================
 
-def get_stock_yjbb_em(date="20231231"):
+def get_stock_yjbb_em(date=last_filed_period()):
     """Get earnings report (EastMoney)"""
     return safe_call(ak.stock_yjbb_em, date=date)
 
-def get_stock_yjkb_em(date="20231231"):
+def get_stock_yjkb_em(date=last_filed_period()):
     """Get earnings express (EastMoney)"""
     return safe_call(ak.stock_yjkb_em, date=date)
 
-def get_stock_yjyg_em(date="20231231"):
+def get_stock_yjyg_em(date=last_filed_period()):
     """Get earnings forecast (EastMoney)"""
     return safe_call(ak.stock_yjyg_em, date=date)
 
@@ -204,7 +205,7 @@ def get_stock_history_dividend_detail(symbol="000001", indicator="分红", date=
     """Get dividend history detail"""
     return safe_call(ak.stock_history_dividend_detail, symbol=symbol, indicator=indicator, date=date)
 
-def get_stock_fhps_em(date="20231231"):
+def get_stock_fhps_em(date=recent_period_ends((12,), 1)[0]):
     """Get dividend/bonus data (EastMoney)"""
     return safe_call(ak.stock_fhps_em, date=date)
 

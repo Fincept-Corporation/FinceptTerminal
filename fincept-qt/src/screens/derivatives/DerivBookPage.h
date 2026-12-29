@@ -14,6 +14,10 @@
 //   * Valuation (services/options/BookMath: P&L since entry, delta / gamma / vega /
 //     theta / rho and dollar Greeks per position, totals, exposure by underlying,
 //     expiry ladder) runs on a worker with a request id; stale results are dropped.
+//   * What the user really holds: "Live positions" and "Paper positions" in the book box are the
+//     options and futures of the broker accounts and paper portfolios (services/options/
+//     HeldContracts), read-only, at the accounts' own prices, followed while the page is shown.
+//   * WHAT IF: every underlying and every volatility moved, some days later (BookMath::after_move).
 //   * Hand-offs: open a position in STRATEGY or SCENARIOS, price a single option in the
 //     PRICER; positions arrive from the chain, the STRATEGY page and CURVES through
 //     DerivContext::book_add_requested. CSV / PNG / Add to Report through the result bar.
@@ -21,6 +25,7 @@
 #include "screens/derivatives/DerivCommon.h"
 #include "screens/derivatives/DerivContext.h"
 #include "services/options/BookMath.h"
+#include "services/options/BookSettlement.h"
 
 #include <QAbstractTableModel>
 #include <QHash>
@@ -32,6 +37,7 @@
 #include <memory>
 
 class QComboBox;
+class QDoubleSpinBox;
 class QLabel;
 class QLineEdit;
 class QMenu;
@@ -50,6 +56,10 @@ class InputMemory;
 class KpiStrip;
 class LoadingSkeleton;
 } // namespace fincept::ui
+
+namespace fincept::services::options {
+class HeldContracts;
+}
 
 namespace fincept::screens::deriv {
 
@@ -79,6 +89,7 @@ class DerivBookModel : public QAbstractTableModel {
 
     /// Plain-language name of a mark source ("chain mid", "model at chain IV" …).
     static QString source_text(services::options::book::MarkSource s);
+    static QString source_text(const services::options::book::LegResult& leg);
     static QString kind_text(const QString& kind);
     static QString detail_text(const services::options::book::BookPosition& p);
 
@@ -115,9 +126,15 @@ class DerivBookPage : public QWidget {
     QWidget* build_detail(QWidget* parent);
     QWidget* ensure_detail_view(int index);
     void set_detail_view(int index);
+    void build_what_if(QWidget* view, QTableView* table);
     void retranslate();
     /// Column widths and row heights from the current font (again after every appearance change).
     void refit();
+
+    // What the accounts hold (instead of a saved book)
+    bool shows_held() const;
+    void open_held();
+    void apply_held();
 
     // Data
     void reload_positions();
@@ -136,6 +153,9 @@ class DerivBookPage : public QWidget {
     void fetch_option_key(const QString& key, bool force);
     void fetch_quote_keys(const QStringList& keys);
     void fetch_future_root(const QString& key, bool force);
+    /// The closes of the days on which options of this underlying expired, for those not settled yet.
+    void fetch_expiry_closes(const QString& key);
+    void settle_expired(const QString& key, const QVector<services::options::book::DayClose>& closes);
     void ensure_curve();
     void on_tick();
     void cancel_marking();
@@ -145,6 +165,7 @@ class DerivBookPage : public QWidget {
                       const services::options::book::BookSummary& summary);
     void update_kpis();
     void update_detail();
+    void update_what_if();
     void update_status();
 
     // Hand-offs
@@ -194,8 +215,16 @@ class DerivBookPage : public QWidget {
     ui::BarChart* ladder_chart_ = nullptr;
     QLabel* legs_caption_ = nullptr;
     QLabel* note_ = nullptr;
+    QStandardItemModel* what_if_model_ = nullptr;
+    QDoubleSpinBox* move_spot_ = nullptr;
+    QDoubleSpinBox* move_vol_ = nullptr;
+    QSpinBox* move_days_ = nullptr;
+    QComboBox* payoff_of_ = nullptr; ///< the underlying whose payoff is drawn
+    ui::TimeSeriesChart* payoff_chart_ = nullptr;
+    QLabel* payoff_note_ = nullptr;
 
     // State
+    services::options::HeldContracts* held_ = nullptr;
     QVector<services::options::book::BookPosition> positions_;
     QStringList books_;
     bool loaded_ = false;

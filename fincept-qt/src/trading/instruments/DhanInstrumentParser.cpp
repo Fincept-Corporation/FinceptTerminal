@@ -2,210 +2,62 @@
 
 #include "core/logging/Logger.h"
 #include "trading/instruments/InstrumentNormalize.h"
-
-#include <QDate>
-#include <QMap>
-#include <QStringList>
-#include <QTextStream>
+#include "trading/instruments/parsers/CsvUtil.h"
 
 namespace fincept::trading {
 namespace {
 
-// Dhan index trading symbols carry spaces ("NIFTY 50", "NIFTY BANK"); map the
-// well-known tradeable ones to the fincept normalised form. Anonymous namespace
-// isolates this from the other parsers' index_map() under unity builds.
-const QMap<QString, QString>& dhan_index_map() {
-    static const QMap<QString, QString> m = {
-        {"NIFTY 50", "NIFTY"},
-        {"NIFTY BANK", "BANKNIFTY"},
-        {"NIFTY FIN SERVICE", "FINNIFTY"},
-        {"NIFTY FINANCIAL SERVICES", "FINNIFTY"},
-        {"NIFTY MID SELECT", "MIDCPNIFTY"},
-        {"NIFTY MIDCAP SELECT", "MIDCPNIFTY"},
-        {"NIFTY NEXT 50", "NIFTYNXT50"},
-        {"INDIA VIX", "INDIAVIX"},
-        {"SENSEX", "SENSEX"},
-        {"BANKEX", "BANKEX"},
-        {"SENSEX 50", "SENSEX50"},
-    };
-    return m;
-}
-
-InstrumentType map_dhan_type(const QString& instrument_name, const QString& option_type) {
-    if (instrument_name == "EQUITY")
-        return InstrumentType::EQ;
-    if (instrument_name == "INDEX")
-        return InstrumentType::INDEX;
-    if (instrument_name.startsWith("OPT")) {
-        if (option_type == "CE")
-            return InstrumentType::CE;
-        if (option_type == "PE")
-            return InstrumentType::PE;
-        return InstrumentType::UNKNOWN;
-    }
-    if (instrument_name.startsWith("FUT"))
-        return InstrumentType::FUT;
-    return InstrumentType::UNKNOWN;
+// Segments: E shares, G gold receipts, I indices, D equity derivatives, C currency, M commodities.
+QString dhan_exchange(const QString& exchange, const QString& segment) {
+    static const QHash<QString, QString> kExchanges{
+        {QStringLiteral("NSE/E"), QStringLiteral("NSE")}, {QStringLiteral("NSE/G"), QStringLiteral("NSE")},
+        {QStringLiteral("NSE/I"), QStringLiteral("NSE")}, {QStringLiteral("NSE/D"), QStringLiteral("NFO")},
+        {QStringLiteral("NSE/C"), QStringLiteral("CDS")}, {QStringLiteral("NSE/M"), QStringLiteral("NCO")},
+        {QStringLiteral("BSE/E"), QStringLiteral("BSE")}, {QStringLiteral("BSE/I"), QStringLiteral("BSE")},
+        {QStringLiteral("BSE/D"), QStringLiteral("BFO")}, {QStringLiteral("BSE/C"), QStringLiteral("BCD")},
+        {QStringLiteral("MCX/M"), QStringLiteral("MCX")}};
+    return kExchanges.value(exchange + QLatin1Char('/') + segment);
 }
 
 } // namespace
 
-QString DhanInstrumentParser::map_index_name(const QString& trading_symbol) {
-    const QString up = trading_symbol.toUpper();
-    // Broker map first (handles Dhan's spaced names), then the shared normalizer
-    // as the final authority so the canonical index name matches every broker.
-    const QString mapped = dhan_index_map().value(up, QString(up).remove(' '));
-    return norm::normalise_index_symbol(mapped);
-}
-
-// "2024-08-28 14:30:00" (or "2024-08-28") → "28AUG24"
-QString DhanInstrumentParser::expiry_nodashes(const QString& expiry_raw) {
-    if (expiry_raw.isEmpty())
-        return {};
-    QDate d = QDate::fromString(expiry_raw.left(10), "yyyy-MM-dd");
-    if (!d.isValid() || d.year() <= 1)
-        return {}; // Dhan uses "0001-01-01" as a null-expiry sentinel
-    return d.toString("ddMMMyy").toUpper();
-}
-
-QString DhanInstrumentParser::normalise_exchange(const QString& exch, const QString& segment, const QString& itype) {
-    Q_UNUSED(itype)
-    const QString ex = exch.toUpper();
-    const QString seg = segment.toUpper();
-    if (seg == "I")
-        return ex + "_INDEX";
-    if (seg == "D")
-        return ex == "NSE" ? QStringLiteral("NFO") : ex == "BSE" ? QStringLiteral("BFO") : ex;
-    if (seg == "C")
-        return ex == "NSE" ? QStringLiteral("CDS") : ex == "BSE" ? QStringLiteral("BCD") : ex;
-    if (seg == "M")
-        return ex == "MCX" ? QStringLiteral("MCX") : ex;
-    // E (equity/cash) and anything else → exchange unchanged.
-    return ex;
-}
-
-QString DhanInstrumentParser::normalise_symbol(const QString& trading_symbol, const QString& underlying,
-                                               const QString& itype, const QString& expiry_nd, double strike) {
-    if (itype == "INDEX")
-        return map_index_name(trading_symbol);
-    if (itype == "FUT") {
-        if (!underlying.isEmpty() && !expiry_nd.isEmpty())
-            return map_index_name(underlying) + expiry_nd + "FUT";
-        return trading_symbol.toUpper();
-    }
-    if (itype == "CE" || itype == "PE") {
-        if (!underlying.isEmpty() && !expiry_nd.isEmpty()) {
-            QString strike_str = norm::format_strike(strike);
-            return map_index_name(underlying) + expiry_nd + strike_str + itype;
-        }
-        return trading_symbol.toUpper();
-    }
-    // EQ and everything else: trading_symbol as-is (already exchange-canonical, bare).
-    return trading_symbol.toUpper();
-}
-
-Instrument DhanInstrumentParser::parse_row(const QStringList& cols) {
-    if (cols.size() < 16)
-        return {};
-
-    const QString exch = cols[0].trimmed();            // NSE/BSE/MCX
-    const QString segment = cols[1].trimmed();         // E/D/C/M/I
-    const QString security_id = cols[2].trimmed();     // numeric
-    const QString instrument_name = cols[3].trimmed(); // EQUITY/INDEX/OPTSTK...
-    const QString trading_symbol = cols[5].trimmed();
-    const double lot = cols[6].toDouble();
-    const QString expiry_raw = cols[8].trimmed();
-    const double strike = cols[9].toDouble();
-    const QString option_type = cols[10].trimmed().toUpper();
-    const double tick = cols[11].toDouble();
-    const QString underlying = cols[15].trimmed().toUpper();
-
-    Instrument inst;
-    inst.broker_id = QStringLiteral("dhan");
-
-    bool token_ok = false;
-    const qint64 sid = security_id.toLongLong(&token_ok);
-    inst.instrument_token = token_ok ? sid : 0;
-    inst.exchange_token = inst.instrument_token;
-
-    const InstrumentType type = map_dhan_type(instrument_name, option_type);
-    QString itype_str;
-    switch (type) {
-        case InstrumentType::EQ:
-            itype_str = "EQ";
-            break;
-        case InstrumentType::FUT:
-            itype_str = "FUT";
-            break;
-        case InstrumentType::CE:
-            itype_str = "CE";
-            break;
-        case InstrumentType::PE:
-            itype_str = "PE";
-            break;
-        case InstrumentType::INDEX:
-            itype_str = "INDEX";
-            break;
-        default:
-            itype_str = "UNKNOWN";
-            break;
-    }
-
-    inst.brsymbol = trading_symbol;
-    inst.name = underlying.isEmpty() ? trading_symbol.toUpper() : underlying;
-    inst.brexchange = exch.toUpper();
-    inst.tick_size = tick > 0 ? tick : 0.05;
-    inst.lot_size = lot > 0 ? static_cast<int>(lot) : 1;
-    inst.strike = (type == InstrumentType::CE || type == InstrumentType::PE) ? strike : 0.0;
-
-    const QString expiry_nd = expiry_nodashes(expiry_raw);
-    if (!expiry_nd.isEmpty())
-        inst.expiry = expiry_nd.left(2) + "-" + expiry_nd.mid(2, 3) + "-" + expiry_nd.right(2); // "28-AUG-24"
-
-    inst.exchange = normalise_exchange(exch, segment, itype_str);
-    inst.instrument_type = type;
-    inst.symbol = normalise_symbol(trading_symbol, underlying, itype_str, expiry_nd, strike);
-
-    return inst;
-}
-
 QVector<Instrument> DhanInstrumentParser::parse(const QByteArray& csv_data) {
-    QVector<Instrument> results;
-    if (csv_data.isEmpty()) {
-        LOG_WARN("DhanParser", "Empty CSV data received");
-        return results;
-    }
+    QVector<Instrument> out;
+    csv::for_each_row(csv_data, [&out](const csv::Row& row) {
+        Instrument inst;
+        inst.broker_id = QStringLiteral("dhan");
+        inst.instrument_token = row.text("SEM_SMST_SECURITY_ID").toLongLong();
+        inst.exchange_token = inst.instrument_token;
+        inst.brsymbol = row.text("SEM_TRADING_SYMBOL");
+        inst.brexchange = row.text("SEM_EXM_EXCH_ID").toUpper();
+        const QString segment = row.text("SEM_SEGMENT").toUpper();
+        const QString exchange = dhan_exchange(inst.brexchange, segment);
+        if (inst.instrument_token <= 0 || inst.brsymbol.isEmpty() || exchange.isEmpty())
+            return;
+        inst.lot_size = qMax(1, static_cast<int>(row.number("SEM_LOT_UNITS")));
 
-    QTextStream stream(csv_data);
-    QString header = stream.readLine();
-    Q_UNUSED(header)
-
-    int skipped = 0;
-    results.reserve(230000); // Dhan ships ~220k rows (full equity + F&O + commodity master)
-    while (!stream.atEnd()) {
-        const QString line = stream.readLine();
-        if (line.isEmpty())
-            continue;
-
-        // Dhan's CSV has exactly 16 fields and no quoted/comma values — simple split is safe.
-        const QStringList cols = line.split(',');
-        if (cols.size() < 16) {
-            ++skipped;
-            continue;
+        const bool index = segment == QLatin1String("I");
+        const double tick = row.number("SEM_TICK_SIZE") / (index ? 1.0 : 100.0); // paise
+        inst.tick_size = tick > 0.0 ? tick : 0.05;
+        if (index) {
+            inst.instrument_type = InstrumentType::INDEX;
+            inst.name = row.text("SM_SYMBOL_NAME").toUpper();
+            norm::complete(inst, exchange, {}, inst.brsymbol);
+        } else if (segment == QLatin1String("E") || segment == QLatin1String("G")) {
+            inst.name = row.text("SM_SYMBOL_NAME").toUpper();
+            norm::complete_cash(inst, exchange, inst.brsymbol, row.text("SEM_SERIES"));
+        } else {
+            inst.instrument_type = norm::contract_type(row.text("SEM_OPTION_TYPE"));
+            const bool future = inst.instrument_type == InstrumentType::FUT;
+            if (!future)
+                inst.strike = row.number("SEM_STRIKE_PRICE");
+            inst.name = inst.brsymbol.section(QLatin1Char('-'), 0, future ? -3 : -4).toUpper();
+            norm::complete(inst, exchange, norm::expiry_date(row.text("SEM_EXPIRY_DATE")));
         }
-
-        Instrument inst = parse_row(cols);
-        // Require a usable securityId + symbol + exchange.
-        if (inst.instrument_token <= 0 || inst.symbol.isEmpty() || inst.exchange.isEmpty()) {
-            ++skipped;
-            continue;
-        }
-        results.append(inst);
-    }
-
-    LOG_DEBUG("DhanParser",
-             QString("Parsed %1 instruments (skipped %2 malformed rows)").arg(results.size()).arg(skipped));
-    return results;
+        out.append(std::move(inst));
+    });
+    LOG_DEBUG("DhanParser", logf("Dhan instruments parsed", {{"count", out.size()}}));
+    return out;
 }
 
 } // namespace fincept::trading

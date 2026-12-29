@@ -14,29 +14,32 @@ Endpoint patterns:
   Last N:         GET /dados/serie/bcdata.sgs.{id}/dados/ultimos/{n}?formato=json
   Multiple SGS:   GET /dados/conjuntos/dados?codigoseries={id1},{id2}&formato=json
 
+Daily series: the API answers 406 without dataInicial or for a window over 10 years, and 404
+for a window without observations. _fetch_series() splits such a request into 10-year windows.
+
 Key series IDs (verified):
   432   — Selic target rate (% per year)
-  11    — Selic daily rate
+  11    — Selic daily rate (% per business day)
   433   — IPCA monthly inflation (%)
   189   — IGP-M monthly inflation (%)
   1     — USD/BRL exchange rate (PTAX selling)
   21619 — EUR/BRL exchange rate
-  4192  — EUR/BRL (older series)
   7326  — GDP annual growth rate (%)
   27791 — M1 (currency + demand deposits, R$ thousands)
-  28000 — M2 monetary aggregate
-  29037 — M3 monetary aggregate
+  27810 — M2, end of period (R$ thousands)
+  27813 — M3, end of period (R$ thousands)
   24369 — Unemployment rate (PNAD) %
   20539 — Total credit outstanding (R$ millions)
-  13621 — International reserves (USD millions)
-  4189  — Primary fiscal surplus/deficit (R$ millions)
-  7478  — Net public debt (% GDP)
-  4390  — Trade balance (USD millions, monthly)
-  22707 — Current account (USD millions)
-  3541  — TJLP (long-term interest rate)
+  13621 — International reserves, cash concept (USD millions)
+  4649  — Primary result of the consolidated public sector (R$ millions; the SGS series is a
+          borrowing requirement, deficit positive - returned here with a surplus positive)
+  4513  — Net public debt, consolidated public sector (% GDP)
+  22707 — Trade balance, balance of payments (USD millions, monthly)
+  22701 — Current account (USD millions, monthly)
+  256   — TJLP (long-term interest rate, % per year)
   226   — TR (referential rate)
-  1178  — CDB 1-day rate
-  7809  — Bovespa index (monthly avg)
+  4389  — CDI overnight rate, annualised on 252 business days (% per year)
+  7     — Bovespa index (daily, discontinued: last observation 2019-09-30)
 
 Returns JSON output for C++ integration.
 """
@@ -46,7 +49,7 @@ import json
 import requests
 import traceback
 from typing import Dict, Any, List, Optional
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 
 BASE_URL        = "https://api.bcb.gov.br/dados/serie/bcdata.sgs"
@@ -60,9 +63,9 @@ DEFAULT_TIMEOUT = 30
 SERIES = {
     # Monetary policy
     "selic_target":      {"id": 432,   "name": "Selic Target Rate",            "category": "monetary_policy", "unit": "% p.a.",      "freq": "daily"},
-    "selic_daily":       {"id": 11,    "name": "Selic Daily Rate",              "category": "monetary_policy", "unit": "% p.a.",      "freq": "daily"},
-    "tjlp":              {"id": 3541,  "name": "TJLP Long-Term Rate",           "category": "monetary_policy", "unit": "% p.a.",      "freq": "monthly"},
-    "tr":                {"id": 226,   "name": "TR Referential Rate",           "category": "monetary_policy", "unit": "%",           "freq": "monthly"},
+    "selic_daily":       {"id": 11,    "name": "Selic Daily Rate",              "category": "monetary_policy", "unit": "% p.d.",      "freq": "daily"},
+    "tjlp":              {"id": 256,   "name": "TJLP Long-Term Rate",           "category": "monetary_policy", "unit": "% p.a.",      "freq": "monthly"},
+    "tr":                {"id": 226,   "name": "TR Referential Rate",           "category": "monetary_policy", "unit": "%",           "freq": "daily"},
     # Inflation
     "ipca":              {"id": 433,   "name": "IPCA Monthly Inflation",        "category": "inflation",       "unit": "%",           "freq": "monthly"},
     "igpm":              {"id": 189,   "name": "IGP-M Monthly Inflation",       "category": "inflation",       "unit": "%",           "freq": "monthly"},
@@ -71,23 +74,23 @@ SERIES = {
     "eur_brl":           {"id": 21619, "name": "EUR/BRL PTAX (selling)",        "category": "exchange_rates",  "unit": "BRL per EUR", "freq": "daily"},
     # Monetary aggregates
     "m1":                {"id": 27791, "name": "M1 Monetary Aggregate",         "category": "monetary",        "unit": "R$ thousands","freq": "monthly"},
-    "m2":                {"id": 28000, "name": "M2 Monetary Aggregate",         "category": "monetary",        "unit": "R$ thousands","freq": "monthly"},
-    "m3":                {"id": 29037, "name": "M3 Monetary Aggregate",         "category": "monetary",        "unit": "R$ thousands","freq": "monthly"},
+    "m2":                {"id": 27810, "name": "M2 Monetary Aggregate",         "category": "monetary",        "unit": "R$ thousands","freq": "monthly"},
+    "m3":                {"id": 27813, "name": "M3 Monetary Aggregate",         "category": "monetary",        "unit": "R$ thousands","freq": "monthly"},
     # GDP / real economy
     "gdp_growth":        {"id": 7326,  "name": "GDP Annual Growth Rate",        "category": "gdp",             "unit": "%",           "freq": "annual"},
     "unemployment":      {"id": 24369, "name": "Unemployment Rate (PNAD)",      "category": "labour",          "unit": "%",           "freq": "monthly"},
     # Credit
     "credit_total":      {"id": 20539, "name": "Total Credit Outstanding",      "category": "credit",          "unit": "R$ millions", "freq": "monthly"},
     # External sector
-    "reserves":          {"id": 13621, "name": "International Reserves",        "category": "external",        "unit": "USD millions","freq": "daily"},
-    "trade_balance":     {"id": 4390,  "name": "Trade Balance (monthly)",       "category": "external",        "unit": "USD millions","freq": "monthly"},
-    "current_account":   {"id": 22707, "name": "Current Account Balance",       "category": "external",        "unit": "USD millions","freq": "monthly"},
-    # Fiscal
-    "primary_surplus":   {"id": 4189,  "name": "Primary Fiscal Surplus/Deficit","category": "fiscal",          "unit": "R$ millions", "freq": "monthly"},
-    "net_public_debt":   {"id": 7478,  "name": "Net Public Debt (% GDP)",       "category": "fiscal",          "unit": "% GDP",       "freq": "monthly"},
+    "reserves":          {"id": 13621, "name": "International Reserves (cash concept)", "category": "external",        "unit": "USD millions","freq": "daily"},
+    "trade_balance":     {"id": 22707, "name": "Trade Balance (monthly)",       "category": "external",        "unit": "USD millions","freq": "monthly"},
+    "current_account":   {"id": 22701, "name": "Current Account Balance",       "category": "external",        "unit": "USD millions","freq": "monthly"},
+    # Fiscal. SGS 4649 is a borrowing requirement (deficit positive): sign -1 makes a surplus positive.
+    "primary_surplus":   {"id": 4649,  "name": "Primary Fiscal Balance (+ surplus, - deficit)", "category": "fiscal",          "unit": "R$ millions", "freq": "monthly", "sign": -1},
+    "net_public_debt":   {"id": 4513,  "name": "Net Public Debt (% GDP)",       "category": "fiscal",          "unit": "% GDP",       "freq": "monthly"},
     # Capital markets
-    "bovespa":           {"id": 7809,  "name": "Bovespa Index Monthly Avg",     "category": "markets",         "unit": "index",       "freq": "monthly"},
-    "cdb_1d":            {"id": 1178,  "name": "CDB 1-Day Rate",                "category": "interest_rates",  "unit": "% p.a.",      "freq": "daily"},
+    "bovespa":           {"id": 7,     "name": "Bovespa Index (discontinued)",  "category": "markets",         "unit": "index",       "freq": "daily", "ended": "2019-09-30"},
+    "cdb_1d":            {"id": 4389,  "name": "CDI Overnight Rate (annualised)","category": "interest_rates", "unit": "% p.a.",      "freq": "daily"},
 }
 
 # Convenience groups
@@ -116,6 +119,25 @@ def _api_date(text: str) -> str:
     if len(s) == 10 and s[4] == "-" and s[7] == "-":
         return f"{s[8:10]}/{s[5:7]}/{s[0:4]}"
     return s
+
+
+MAX_WINDOW_YEARS     = 10  # the API's limit for one request of a daily series
+DEFAULT_WINDOW_YEARS = 5   # catalogued daily series without a start date
+
+
+def _parse_date(text: str) -> date:
+    return datetime.strptime(_api_date(text), "%d/%m/%Y").date()
+
+
+def _add_years(d: date, years: int) -> date:
+    try:
+        return d.replace(year=d.year + years)
+    except ValueError:  # 29 February
+        return d.replace(year=d.year + years, day=28)
+
+
+def _today() -> date:
+    return datetime.now(timezone.utc).date()
 
 
 # ---------------------------------------------------------------------------
@@ -183,8 +205,54 @@ class BCBWrapper:
             params["dataFinal"] = _api_date(end_date)
 
         resp = self.session.get(url, params=params, timeout=DEFAULT_TIMEOUT)
+        if resp.status_code == 406 and not last_n:
+            return self._fetch_windows(url, start_date, end_date)
+        if resp.status_code == 304 and last_n:
+            # The API can answer a plain request with an empty "not modified", and keeps doing so for
+            # that address. One observation more is another address with the same data.
+            url  = f"{BASE_URL}.{series_id}/dados/ultimos/{last_n + 1}"
+            resp = self.session.get(url, params=params, timeout=DEFAULT_TIMEOUT)
+        if resp.status_code == 304:
+            raise ValueError("Banco Central do Brasil sent an empty answer (HTTP 304). Try again in a few minutes.")
         resp.raise_for_status()
-        return resp.json()
+        return resp.json()[-last_n:] if last_n else resp.json()
+
+    def _fetch_windows(self, url: str, start_date: Optional[str], end_date: Optional[str]) -> List[Dict]:
+        """
+        A daily series in windows the API accepts: the last 10 years without a start
+        date, else consecutive 10-year windows over the requested range. A window
+        without observations (404) is skipped; the 404 is raised when all are empty.
+        """
+        end   = _parse_date(end_date) if end_date else _today()
+        start = _parse_date(start_date) if start_date else _add_years(end, -MAX_WINDOW_YEARS)
+        rows: List[Dict] = []
+        empty = None
+        while start <= end:
+            stop   = min(_add_years(start, MAX_WINDOW_YEARS) - timedelta(days=1), end)
+            params = {"formato": "json", "dataInicial": start.strftime("%d/%m/%Y")}
+            # Without an end date the last window stays open: some series are published ahead.
+            if end_date or stop < end:
+                params["dataFinal"] = stop.strftime("%d/%m/%Y")
+            resp = self.session.get(url, params=params, timeout=DEFAULT_TIMEOUT)
+            if resp.status_code == 404:
+                empty = resp
+            else:
+                resp.raise_for_status()
+                rows.extend(resp.json())
+            start = stop + timedelta(days=1)
+        if not rows and empty is not None:
+            empty.raise_for_status()
+        return rows
+
+    @staticmethod
+    def _http_error(endpoint: str, exc: requests.exceptions.HTTPError, ended: Optional[str] = None) -> Dict[str, Any]:
+        sc  = exc.response.status_code if exc.response is not None else None
+        msg = str(exc)
+        if sc == 404:
+            msg = "No observations for this series in the requested period"
+            if ended:
+                msg += f"; the series is discontinued, its last observation is {ended}"
+        return BCBError(endpoint, msg, sc).to_dict()
 
     def _parse_rows(self, raw: List[Dict], series_name: str) -> List[Dict]:
         rows = []
@@ -208,14 +276,20 @@ class BCBWrapper:
             return {"success": False, "error": f"Unknown series key: {series_key}",
                     "available_series": list(SERIES.keys())}
         sid = info["id"]
-        # Daily series require a date window (BCB enforces max 10-year window)
-        if info.get("freq") == "daily" and not start_date and not last_n:
-            from datetime import timedelta
-            start_date = (datetime.now(timezone.utc) - timedelta(days=5*365)).strftime("%d/%m/%Y")
+        ended = info.get("ended")
         try:
+            # Daily series require a date window: by default the years before the end date
+            # (the last observation of a discontinued series, else today).
+            if info.get("freq") == "daily" and not start_date and not last_n:
+                last       = _parse_date(end_date or ended) if end_date or ended else _today()
+                start_date = (last - timedelta(days=DEFAULT_WINDOW_YEARS*365)).strftime("%d/%m/%Y")
             raw  = self._fetch_series(sid, start_date, end_date, last_n)
             rows = self._parse_rows(raw, series_key)
-            return {
+            if info.get("sign") == -1:
+                for row in rows:
+                    if isinstance(row[series_key], float):
+                        row[series_key] = 0.0 - row[series_key]
+            result = {
                 "success":    True,
                 "series":     series_key,
                 "series_id":  sid,
@@ -229,9 +303,11 @@ class BCBWrapper:
                 "url":        f"{BASE_URL}.{sid}/dados",
                 "timestamp":  int(datetime.now(timezone.utc).timestamp()),
             }
+            if ended:
+                result["ended"] = ended
+            return result
         except requests.exceptions.HTTPError as e:
-            sc = e.response.status_code if e.response is not None else None
-            return BCBError(series_key, str(e), sc).to_dict()
+            return self._http_error(series_key, e, ended)
         except Exception as e:
             return BCBError(series_key, str(e)).to_dict()
 
@@ -250,10 +326,41 @@ class BCBWrapper:
                 "timestamp": int(datetime.now(timezone.utc).timestamp()),
             }
         except requests.exceptions.HTTPError as e:
-            sc = e.response.status_code if e.response is not None else None
-            return BCBError(str(series_id), str(e), sc).to_dict()
+            return self._http_error(str(series_id), e)
         except Exception as e:
             return BCBError(str(series_id), str(e)).to_dict()
+
+    def _get_merged(self, keys: List[str], start_date: Optional[str] = None,
+                    end_date: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Several series side by side, one row per date. A series that could not be read is named
+        in "errors"; the call fails when none could be read.
+        """
+        merged: Dict[str, Dict] = {}
+        units: Dict[str, str] = {}
+        errors: Dict[str, str] = {}
+        for key in keys:
+            r = self._get_series(key, start_date, end_date)
+            if not r.get("success"):
+                errors[key] = r.get("error") or "No data"
+                continue
+            units[key] = r["unit"]
+            for row in r["data"]:
+                merged.setdefault(row["date"], {"date": row["date"]})[key] = row[key]
+        if len(errors) == len(keys):
+            return BCBError(", ".join(keys), "; ".join(f"{k}: {v}" for k, v in errors.items())).to_dict()
+        rows = sorted(merged.values(), key=lambda r: r["date"])  # ISO dates sort as text
+        result = {
+            "success":   True,
+            "data":      rows,
+            "count":     len(rows),
+            "units":     units,
+            "source":    "Banco Central do Brasil",
+            "timestamp": int(datetime.now(timezone.utc).timestamp()),
+        }
+        if errors:
+            result["errors"] = errors
+        return result
 
     # ------------------------------------------------------------------
     # Public convenience methods
@@ -287,43 +394,12 @@ class BCBWrapper:
     def get_exchange_rates(self, start_date: Optional[str] = None,
                            end_date: Optional[str] = None) -> Dict[str, Any]:
         """USD/BRL and EUR/BRL exchange rates merged."""
-        usd = self._get_series("usd_brl", start_date, end_date)
-        eur = self._get_series("eur_brl", start_date, end_date)
-        merged: Dict[str, Dict] = {}
-        for row in usd.get("data", []):
-            d = row["date"]
-            merged[d] = {"date": d, "usd_brl": row.get("usd_brl")}
-        for row in eur.get("data", []):
-            d = row["date"]
-            merged.setdefault(d, {"date": d})
-            merged[d]["eur_brl"] = row.get("eur_brl")
-        rows = sorted(merged.values(), key=lambda r: r["date"])  # ISO dates sort as text
-        return {
-            "success":   True,
-            "data":      rows,
-            "count":     len(rows),
-            "source":    "Banco Central do Brasil",
-            "timestamp": int(datetime.now(timezone.utc).timestamp()),
-        }
+        return self._get_merged(["usd_brl", "eur_brl"], start_date, end_date)
 
     def get_monetary_aggregates(self, start_date: Optional[str] = None,
                                 end_date: Optional[str] = None) -> Dict[str, Any]:
         """M1, M2, M3 monetary aggregates merged."""
-        merged: Dict[str, Dict] = {}
-        for key in ["m1", "m2", "m3"]:
-            r = self._get_series(key, start_date, end_date)
-            for row in r.get("data", []):
-                d = row["date"]
-                merged.setdefault(d, {"date": d})
-                merged[d].update({k: v for k, v in row.items() if k != "date"})
-        rows = sorted(merged.values(), key=lambda r: r["date"])  # ISO dates sort as text
-        return {
-            "success":   True,
-            "data":      rows,
-            "count":     len(rows),
-            "source":    "Banco Central do Brasil",
-            "timestamp": int(datetime.now(timezone.utc).timestamp()),
-        }
+        return self._get_merged(["m1", "m2", "m3"], start_date, end_date)
 
     def get_gdp(self, start_date: Optional[str] = None,
                 end_date: Optional[str] = None) -> Dict[str, Any]:
@@ -353,34 +429,27 @@ class BCBWrapper:
     def get_fiscal(self, start_date: Optional[str] = None,
                    end_date: Optional[str] = None) -> Dict[str, Any]:
         """Primary fiscal surplus/deficit and net public debt merged."""
-        merged: Dict[str, Dict] = {}
-        for key in ["primary_surplus", "net_public_debt"]:
-            r = self._get_series(key, start_date, end_date)
-            for row in r.get("data", []):
-                d = row["date"]
-                merged.setdefault(d, {"date": d})
-                merged[d].update({k: v for k, v in row.items() if k != "date"})
-        rows = sorted(merged.values(), key=lambda r: r["date"])
-        return {
-            "success":   True,
-            "data":      rows,
-            "count":     len(rows),
-            "source":    "Banco Central do Brasil",
-            "timestamp": int(datetime.now(timezone.utc).timestamp()),
-        }
+        return self._get_merged(["primary_surplus", "net_public_debt"], start_date, end_date)
 
     def get_overview(self) -> Dict[str, Any]:
         """Latest values for key indicators."""
         results: Dict[str, Any] = {}
+        today = _today()
         for key in GROUPS["overview"]:
-            r = self._get_series(key, last_n=3)
             info = SERIES.get(key, {})
+            if info.get("freq") == "daily":
+                # The Selic target is published ahead, to the next Copom meeting: read up to today.
+                r = self._get_series(key, (today - timedelta(days=30)).isoformat(), today.isoformat())
+            else:
+                r = self._get_series(key, last_n=3)
             results[key] = {
                 "name":    info.get("name", key),
                 "unit":    info.get("unit", ""),
                 "success": r.get("success"),
                 "latest":  r.get("data", [{}])[-1] if r.get("data") else None,
             }
+            if not r.get("success"):
+                results[key]["error"] = r.get("error")
         return {
             "success":   True,
             "data":      results,

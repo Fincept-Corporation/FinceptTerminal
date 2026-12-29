@@ -162,9 +162,9 @@ class ActionCenter : public QObject {
     void set_one_click_enabled(const QString& account_id, bool enabled);
 
     // ── Kill switch ─────────────────────────────────────────────────────────
-    // For every active LIVE account: reject its queued (unapproved) orders, then
-    // cancel all open broker orders, then square off all open positions, using
-    // the existing per-broker cancel_all_orders / close_all_positions paths.
+    // For every active LIVE account, all at the same time: reject its queued
+    // (unapproved) orders, then cancel all open and trigger orders, then square off
+    // all open positions. `lock_afterwards`: see trading_locked().
     // Holdings (delivery stock already in the demat) are not sold. Paper accounts
     // are listed as skipped. Runs on the order executor; the per-account outcome
     // arrives via kill_switch_finished on the GUI thread. Returns false (and does
@@ -185,10 +185,15 @@ class ActionCenter : public QObject {
             return skipped || (errors.isEmpty() && orders_cancel_failed == 0 && positions_close_failed == 0);
         }
     };
-    bool run_kill_switch();
+    bool run_kill_switch(bool lock_afterwards = false);
     bool kill_switch_running() const { return kill_switch_running_; }
     /// Active accounts the kill switch would act on (LIVE mode). For the confirmation UI.
     QStringList kill_switch_target_labels() const;
+
+    /// Locked: no order that opens or adds to a position reaches a broker, whoever sends it, until
+    /// the user unlocks. Exits still go through. Kept over a restart.
+    bool trading_locked() const;
+    void set_trading_lock(bool on);
 
     // User actions.
     // approve_order refuses an expired order and emits order_rejected with an
@@ -231,6 +236,10 @@ class ActionCenter : public QObject {
     // ({"strategy": name, "orders": [serialize_unified_order(leg)...]}).
     static QJsonObject serialize_basket_order(const BasketOrderRequest& basket);
 
+    /// A "placegttorder" row: the trigger order and its legs.
+    static QJsonObject serialize_gtt_order(const GttOrder& order, const QString& source);
+    static GttOrder deserialize_gtt_order(const QJsonObject& json);
+
   signals:
     void pending_order_created(const fincept::trading::PendingOrder& order);
     void order_approved(const QString& pending_id, const QString& broker_order_id);
@@ -238,6 +247,7 @@ class ActionCenter : public QObject {
     void stats_updated(const QString& account_id);
     void kill_switch_finished(const QVector<fincept::trading::ActionCenter::KillSwitchAccountResult>& results);
     void one_click_changed(const QString& account_id, bool enabled);
+    void trading_lock_changed(bool on);
 
   private:
     ActionCenter();

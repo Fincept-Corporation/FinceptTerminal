@@ -16,6 +16,7 @@ namespace {
 
 constexpr double kSecondsPerYear = 365.0 * 86400.0;
 constexpr double kMinSmileMid = 0.05;
+constexpr double kDmdMinPriceShare = 1e-4; ///< the same for a foreign chain, as a share of the forward
 
 double dmd_num(const QJsonValue& v) {
     if (v.isDouble()) {
@@ -61,9 +62,91 @@ double dmd_median(QVector<double> v) {
     return n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
 }
 
-bool dmd_smile_ok(const FreeOptionQuote& q) {
-    return q.quoted() && std::isfinite(q.mid) && q.mid >= kMinSmileMid && (q.ask - q.bid) <= q.mid &&
-           std::isfinite(q.iv) && q.iv > 0;
+bool dmd_smile_ok(const FreeChain& c, const FreeOptionQuote& q, double forward) {
+    if (!std::isfinite(q.mid) || !std::isfinite(q.iv) || !(q.iv > 0))
+        return false;
+    if (c.basis != PriceBasis::Mid)
+        return q.mid >= kDmdMinPriceShare * forward;
+    return q.quoted() && q.mid >= (c.foreign() ? kDmdMinPriceShare * forward : kMinSmileMid) &&
+           (q.ask - q.bid) <= q.mid;
+}
+
+double dmd_price(const FreeChain& c, const FreeOptionQuote& q) {
+    if (c.basis == PriceBasis::Settlement)
+        return q.settle;
+    if (c.basis == PriceBasis::Last)
+        return q.volume > 0 ? q.last : kNoValue;
+    return q.quoted() ? 0.5 * (q.bid + q.ask) : kNoValue;
+}
+
+double dmd_years(const QDateTime& base, const FreeExpiry& x) {
+    const qint64 secs = base.secsTo(x.last_trade.isValid() ? x.last_trade : dmd_expiry_close(x.date));
+    return std::max(static_cast<double>(secs) / kSecondsPerYear, 1.0 / kSecondsPerYear * 60.0);
+}
+
+/// The rate put-call parity implies for one expiry: call minus put falls by the discount factor for
+/// every unit of strike. The median over all pairs of near strikes, so that single odd prices do not
+/// count. NaN with too few strikes, close to expiry (one tick would be a percent), or out of reason.
+double dmd_parity_rate(const FreeChain& c, const FreeExpiry& x) {
+    constexpr double kNear = 0.2, kMinYears = 14.0 / 365.0;
+    constexpr int kMinStrikes = 6, kMaxStrikes = 60;
+    QVector<QPair<double, double>> points; // (strike, call - put)
+    for (int i = x.begin; i + 1 < x.end; ++i) {
+        const FreeOptionQuote& p = c.quotes[i];
+        const FreeOptionQuote& q = c.quotes[i + 1];
+        if (!p.is_call && q.is_call && p.strike == q.strike && std::isfinite(p.mid) && std::isfinite(q.mid))
+            points.append({p.strike, q.mid - p.mid});
+    }
+    if (points.isEmpty() || x.years < kMinYears)
+        return kNoValue;
+    // The strike where call and put cost the same is the forward, near enough.
+    const double center = std::min_element(points.cbegin(), points.cend(), [](const auto& a, const auto& b) {
+                              return std::fabs(a.second) < std::fabs(b.second);
+                          })->first;
+    points.removeIf([center](const auto& p) { return std::fabs(p.first / center - 1.0) > kNear; });
+    const int step = static_cast<int>(points.size()) / kMaxStrikes + 1;
+    QVector<double> slopes;
+    int used = 0;
+    for (int i = 0; i < points.size(); i += step, ++used)
+        for (int j = i + step; j < points.size(); j += step)
+            if (points[j].first > points[i].first)
+                slopes.append((points[j].second - points[i].second) / (points[j].first - points[i].first));
+    const double discount = used >= kMinStrikes ? -dmd_median(slopes) : kNoValue;
+    const double rate = discount > 0 ? -std::log(discount) / x.years : kNoValue;
+    return rate > -0.03 && rate < 1.0 ? rate : kNoValue;
+}
+
+/// FreeExpiry::rate of a foreign chain: what parity implies, else the nearest expiry's that has one, else none.
+void dmd_set_parity_rates(FreeChain& chain) {
+    const int n = static_cast<int>(chain.expiries.size());
+    QVector<double> found(n, kNoValue);
+    for (int e = 0; e < n; ++e) {
+        found[e] = dmd_parity_rate(chain, chain.expiries[e]);
+        chain.expiries[e].rate_from_parity = std::isfinite(found[e]);
+        chain.rates_known = chain.rates_known || std::isfinite(found[e]);
+    }
+    if (chain.basis != PriceBasis::Settlement) {
+        // Prices of different moments: one rate for the whole chain, mostly from the long expiries, where
+        // the same error in price is a smaller one in the rate.
+        double sum = 0, weights = 0;
+        for (int e = 0; e < n; ++e) {
+            const double w = std::isfinite(found[e]) ? chain.expiries[e].years * chain.expiries[e].years : 0.0;
+            sum += w > 0 ? w * found[e] : 0.0;
+            weights += w;
+        }
+        for (double& r : found)
+            r = weights > 0 ? sum / weights : kNoValue;
+    }
+    for (int e = 0; e < n; ++e) {
+        chain.expiries[e].rate = 0.0;
+        for (int d = 0; d < n; ++d) {
+            const double before = e >= d ? found[e - d] : kNoValue, after = e + d < n ? found[e + d] : kNoValue;
+            if (std::isfinite(before) || std::isfinite(after)) {
+                chain.expiries[e].rate = std::isfinite(before) ? before : after;
+                break;
+            }
+        }
+    }
 }
 
 } // namespace
@@ -100,6 +183,13 @@ FreeChain parse_free_chain(const QByteArray& json) {
     c.iv30_pct = dmd_num(u.value(QStringLiteral("iv30")));
     c.currency = u.value(QStringLiteral("currency")).toString(QStringLiteral("USD"));
     c.market_state = u.value(QStringLiteral("market_state")).toString();
+    c.country = o.value(QStringLiteral("country")).toString();
+    c.delay = o.value(QStringLiteral("delay")).toString();
+    c.style = o.value(QStringLiteral("style")).toString();
+    if (c.foreign()) {
+        const double size = dmd_num(o.value(QStringLiteral("multiplier")));
+        c.multiplier = size > 0 ? size : 0.0;
+    }
     c.quote_time = dmd_time(u.value(QStringLiteral("quote_time")).toString(), u.value(QStringLiteral("quote_tz")).toString());
 
     const QJsonArray exps = o.value(QStringLiteral("expirations")).toArray();
@@ -118,14 +208,16 @@ FreeChain parse_free_chain(const QByteArray& json) {
     const int ce = col("e"), ck = col("k"), cc = col("c"), cbid = col("bid"), cask = col("ask"), clast = col("last"),
               cvol = col("vol"), coi = col("oi"), civ = col("iv");
     const QJsonArray rows = o.value(QStringLiteral("rows")).toArray();
+    const QJsonArray settle = o.value(QStringLiteral("settle")).toArray(); // in the order of the rows
     c.quotes.reserve(rows.size());
     if (ce < 0 || ck < 0 || cc < 0) {
         c.status = QStringLiteral("parse_error");
         c.message = QStringLiteral("The option chain reply has no contract columns.");
         return c;
     }
-    for (const QJsonValue& rv : rows) {
-        const QJsonArray r = rv.toArray();
+    int priced = 0, quoted = 0;
+    for (int row = 0; row < rows.size(); ++row) {
+        const QJsonArray r = rows.at(row).toArray();
         auto at = [&r](int i) { return i >= 0 && i < r.size() ? r.at(i) : QJsonValue(); };
         FreeOptionQuote q;
         q.expiry = at(ce).toInt(-1);
@@ -139,8 +231,15 @@ FreeChain parse_free_chain(const QByteArray& json) {
         q.volume = dmd_int(at(cvol));
         q.open_interest = dmd_int(at(coi));
         q.feed_iv = dmd_num(at(civ));
+        q.settle = dmd_num(settle.at(row));
+        priced += std::isfinite(q.settle) ? 1 : 0;
+        quoted += q.quoted() ? 1 : 0;
         c.quotes.append(q);
     }
+    if (c.foreign()) // one basis for the whole chain: prices of two kinds do not make a smile
+        c.basis = 2LL * priced >= c.quotes.size() ? PriceBasis::Settlement
+                  : quoted > 0                    ? PriceBasis::Mid
+                                                  : PriceBasis::Last;
     std::sort(c.quotes.begin(), c.quotes.end(), [](const FreeOptionQuote& a, const FreeOptionQuote& b) {
         if (a.expiry != b.expiry)
             return a.expiry < b.expiry;
@@ -189,30 +288,36 @@ void analyse_chain(FreeChain& chain, const rates::ZeroCurve& rates, double fallb
                            : chain.fetched_at.isValid() ? chain.fetched_at
                                                         : QDateTime::currentDateTimeUtc();
     static const QTimeZone ny("America/New_York");
-    const QDate base_date = ny.isValid() ? base.toTimeZone(ny).date() : base.date();
+    const QTimeZone& zone = chain.time_zone.isValid() ? chain.time_zone : ny;
+    const QDate base_date = zone.isValid() ? base.toTimeZone(zone).date() : base.date();
     const double S = chain.spot;
+    const bool foreign = chain.foreign();
+    const bool american = foreign && chain.style == QLatin1String("american");
+    chain.rates_known = !foreign && !rates.empty();
+    for (FreeExpiry& x : chain.expiries) {
+        x.years = dmd_years(base, x);
+        for (int i = x.begin; i < x.end; ++i)
+            chain.quotes[i].mid = dmd_price(chain, chain.quotes[i]);
+    }
+    if (foreign)
+        dmd_set_parity_rates(chain);
     const vol::SviFit* prev_fit = nullptr;
     const FreeExpiry* prev_exp = nullptr;
 
     for (int e = 0; e < chain.expiries.size(); ++e) {
         FreeExpiry& x = chain.expiries[e];
-        const qint64 secs = base.secsTo(dmd_expiry_close(x.date));
-        x.years = std::max(static_cast<double>(secs) / kSecondsPerYear, 1.0 / kSecondsPerYear * 60.0);
         x.days = static_cast<int>(base_date.daysTo(x.date));
-        x.rate = rates.empty() ? fallback_rate : rates.rate_at(x.years);
+        if (!foreign)
+            x.rate = rates.empty() ? fallback_rate : rates.rate_at(x.years);
         const double T = x.years, r = x.rate;
 
-        // Mids, and the implied forward from put-call parity near the money.
+        // The implied forward from put-call parity near the money: near spot, else where call and put cost the same.
         QVector<QPair<double, double>> parity; // (|K − S|, F_K)
-        for (int i = x.begin; i < x.end; ++i) {
-            FreeOptionQuote& q = chain.quotes[i];
-            q.mid = q.quoted() ? 0.5 * (q.bid + q.ask) : kNoValue;
-        }
         for (int i = x.begin; i + 1 < x.end; ++i) {
             const FreeOptionQuote& p = chain.quotes[i];
             const FreeOptionQuote& cq = chain.quotes[i + 1];
             if (!p.is_call && cq.is_call && p.strike == cq.strike && std::isfinite(p.mid) && std::isfinite(cq.mid))
-                parity.append({std::fabs(p.strike - (std::isfinite(S) ? S : p.strike)),
+                parity.append({std::isfinite(S) ? std::fabs(p.strike - S) : std::fabs(cq.mid - p.mid),
                                p.strike + std::exp(r * T) * (cq.mid - p.mid)});
         }
         std::sort(parity.begin(), parity.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -241,14 +346,19 @@ void analyse_chain(FreeChain& chain, const rates::ZeroCurve& rates, double fallb
             FreeOptionQuote& q = chain.quotes[i];
             double sigma = kNoValue;
             if (std::isfinite(q.mid) && q.mid > 0) {
-                const models::VolSolve s = models::bsm_implied_vol(q.mid, q.is_call, spot_ref, q.strike, T, r, x.carry_q);
+                const models::VolSolve s =
+                    american ? models::american_implied_vol(q.mid, models::AmericanModel::BaroneAdesiWhaley, q.is_call,
+                                                            spot_ref, q.strike, T, r, x.carry_q)
+                             : models::bsm_implied_vol(q.mid, q.is_call, spot_ref, q.strike, T, r, x.carry_q);
                 if (s.status == models::SolveStatus::Ok && s.sigma > 1e-3 && s.sigma < 10.0)
                     sigma = s.sigma;
             }
             q.iv = sigma;
             const double greek_vol = std::isfinite(sigma) ? sigma : q.feed_iv;
             if (std::isfinite(greek_vol) && greek_vol > 0) {
-                const models::Greeks g = models::bsm_full(q.is_call, spot_ref, q.strike, T, r, x.carry_q, greek_vol);
+                const models::Greeks g =
+                    american ? models::baw_greeks(q.is_call, spot_ref, q.strike, T, r, x.carry_q, greek_vol)
+                             : models::bsm_full(q.is_call, spot_ref, q.strike, T, r, x.carry_q, greek_vol);
                 if (g.valid) {
                     q.delta = g.delta;
                     q.gamma = g.gamma;
@@ -288,11 +398,11 @@ void analyse_chain(FreeChain& chain, const rates::ZeroCurve& rates, double fallb
         for (int i = x.begin; i < x.end; ++i) {
             const FreeOptionQuote& q = chain.quotes[i];
             const bool otm = q.is_call ? q.strike >= F : q.strike < F;
-            if (!otm || !dmd_smile_ok(q))
+            if (!otm || !dmd_smile_ok(chain, q, F))
                 continue;
             ks.push_back(std::log(q.strike / F));
             ivs.push_back(q.iv);
-            wts.push_back(1.0 / std::max((q.ask - q.bid) / q.mid, 0.02));
+            wts.push_back(chain.basis == PriceBasis::Mid ? 1.0 / std::max((q.ask - q.bid) / q.mid, 0.02) : 1.0);
         }
         x.svi = vol::fit_svi(ks, ivs, wts, T);
         if (x.svi.ok) {
@@ -313,8 +423,9 @@ void analyse_chain(FreeChain& chain, const rates::ZeroCurve& rates, double fallb
                 x.forward_vol = vol::forward_vol(p.smile.atm_iv, p.years, x.smile.atm_iv, x.years);
         }
 
-        // Max pain: the strike where option writers pay out the least at expiry.
-        const QVector<double> ks_list = strikes(chain, e);
+        // Max pain: the strike where option writers pay out the least at expiry. Without any open
+        // interest every strike pays nothing: there is no answer, not the lowest strike.
+        const QVector<double> ks_list = x.call_oi + x.put_oi > 0 ? strikes(chain, e) : QVector<double>{};
         double best_pain = -1;
         for (double K : ks_list) {
             double pain = 0;
@@ -330,33 +441,17 @@ void analyse_chain(FreeChain& chain, const rates::ZeroCurve& rates, double fallb
         }
     }
 
-    // Surface grid: SVI where it fits well and inside the quoted range, else the market smile.
+    if (foreign && !std::isfinite(chain.spot) && !chain.expiries.isEmpty()) {
+        chain.spot = chain.expiries.first().forward;
+        chain.spot_from_options = std::isfinite(chain.spot);
+    }
+
     chain.surface_moneyness = surface_rows();
-    chain.surface_iv.clear();
-    for (double m : chain.surface_moneyness) {
-        QVector<double> row;
-        const double k = std::log(m);
-        for (int e = 0; e < chain.expiries.size(); ++e) {
-            const FreeExpiry& x = chain.expiries[e];
-            double v = kNoValue;
-            if (x.smile_points >= 2 && k >= x.k_lo - 0.02 && k <= x.k_hi + 0.02) {
-                if (x.svi.ok && x.svi.rmse_vol < 0.03) {
-                    v = vol::svi_vol(x.svi.params, k, x.years);
-                } else {
-                    const QVector<vol::SmileQuote> sm = smile_quotes(chain, e);
-                    std::vector<double> kx, iy;
-                    for (const vol::SmileQuote& s : sm) {
-                        if (!kx.empty() && s.k == kx.back())
-                            continue;
-                        kx.push_back(s.k);
-                        iy.push_back(s.iv);
-                    }
-                    v = vol::interp_linear(kx, iy, k, false);
-                }
-            }
-            row.append(std::isfinite(v) && v > 0 ? v : kNoValue);
-        }
-        chain.surface_iv.append(row);
+    chain.surface_iv = QVector<QVector<double>>(chain.surface_moneyness.size(), QVector<double>(chain.expiries.size()));
+    for (int e = 0; e < chain.expiries.size(); ++e) {
+        const SmileCurve smile(chain, e);
+        for (int row = 0; row < chain.surface_moneyness.size(); ++row)
+            chain.surface_iv[row][e] = smile.at(std::log(chain.surface_moneyness[row]));
     }
     chain.analysed = true;
 }
@@ -379,7 +474,7 @@ QVector<vol::SmileQuote> smile_quotes(const FreeChain& chain, int e) {
     for (int i = x.begin; i < x.end; ++i) {
         const FreeOptionQuote& q = chain.quotes[i];
         const bool otm = q.is_call ? q.strike >= F : q.strike < F;
-        if (!otm || !dmd_smile_ok(q))
+        if (!otm || !dmd_smile_ok(chain, q, F))
             continue;
         vol::SmileQuote s;
         s.strike = q.strike;
@@ -394,6 +489,58 @@ QVector<vol::SmileQuote> smile_quotes(const FreeChain& chain, int e) {
     }
     std::sort(out.begin(), out.end(), [](const vol::SmileQuote& a, const vol::SmileQuote& b) { return a.k < b.k; });
     return out;
+}
+
+SmileCurve::SmileCurve(const FreeChain& chain, int e) {
+    constexpr double kMargin = 0.02; // in k, past the outermost quoted strike
+    if (e < 0 || e >= chain.expiries.size())
+        return;
+    const FreeExpiry& x = chain.expiries[e];
+    if (x.smile_points < 2 || !(x.years > 0))
+        return;
+    years_ = x.years;
+    fitted_ = x.svi.ok && x.svi.rmse_vol < kMaxFitErrorVol;
+    if (fitted_) {
+        svi_ = x.svi.params;
+        lo_ = x.k_lo - kMargin;
+        hi_ = x.k_hi + kMargin;
+        return;
+    }
+    const QVector<vol::SmileQuote> quotes = smile_quotes(chain, e);
+    for (const vol::SmileQuote& q : quotes) {
+        if (!ks_.empty() && q.k == ks_.back())
+            continue;
+        ks_.push_back(q.k);
+        ivs_.push_back(q.iv);
+    }
+    lo_ = x.k_lo;
+    hi_ = x.k_hi;
+}
+
+double SmileCurve::at(double k) const {
+    if (!(k >= lo_ && k <= hi_))
+        return kNoValue;
+    const double v = fitted_ ? vol::svi_vol(svi_, k, years_) : vol::interp_linear(ks_, ivs_, k, false);
+    return std::isfinite(v) && v > 0 ? v : kNoValue;
+}
+
+double SmileCurve::nearest(double k) const {
+    return lo_ <= hi_ ? at(std::clamp(k, lo_, hi_)) : kNoValue;
+}
+
+double SmileCurve::at_call_delta(double delta) const {
+    const auto delta_at = [this](double k) { // falls with the strike
+        const double sd = at(k) * std::sqrt(years_);
+        return 0.5 * std::erfc((k / sd - 0.5 * sd) / std::sqrt(2.0));
+    };
+    double lo = lo_, hi = hi_;
+    if (!(lo < hi) || !(delta_at(lo) >= delta) || !(delta_at(hi) <= delta))
+        return kNoValue;
+    for (int i = 0; i < 50; ++i) {
+        const double mid = 0.5 * (lo + hi);
+        (delta_at(mid) > delta ? lo : hi) = mid;
+    }
+    return at(0.5 * (lo + hi));
 }
 
 bool find_quote(const FreeChain& chain, int e, double strike, bool is_call, double* mid, double* iv) {
@@ -474,6 +621,20 @@ rates::ZeroCurve zero_curve(const TreasuryCurve& c) {
                                       std::vector<double>(c.yields.begin(), c.yields.end()));
 }
 
+bool same_session_prices(const FuturesContract& a, const FuturesContract& b, double* price_a, double* price_b) {
+    if (!a.date.isValid() || !b.date.isValid())
+        return false;
+    *price_a = a.last;
+    *price_b = b.last;
+    if (a.date < b.date && b.prev_date == a.date)
+        *price_b = b.prev;
+    else if (b.date < a.date && a.prev_date == b.date)
+        *price_a = a.prev;
+    else if (a.date != b.date)
+        return false;
+    return std::isfinite(*price_a) && std::isfinite(*price_b);
+}
+
 FuturesCurve parse_futures_curve(const QByteArray& json) {
     FuturesCurve c;
     QJsonParseError pe{};
@@ -504,6 +665,7 @@ FuturesCurve parse_futures_curve(const QByteArray& json) {
         fc.prev = dmd_num(r.value(QStringLiteral("prev")));
         fc.volume = dmd_int(r.value(QStringLiteral("volume")));
         fc.date = QDate::fromString(r.value(QStringLiteral("date")).toString(), Qt::ISODate);
+        fc.prev_date = QDate::fromString(r.value(QStringLiteral("prev_date")).toString(), Qt::ISODate);
         if (fc.month.isValid() && std::isfinite(fc.last))
             c.contracts.append(fc);
     }

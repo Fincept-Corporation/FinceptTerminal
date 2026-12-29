@@ -6,6 +6,8 @@
 
 #include "screens/quantlib/QuantLibParamForm.h"
 
+#include "screens/quantlib/QuantLibMarketText.h"
+
 #include <QCheckBox>
 #include <QComboBox>
 #include <QGridLayout>
@@ -23,7 +25,9 @@
 #include <QStyle>
 #include <QVBoxLayout>
 
+#include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace fincept::screens {
 
@@ -38,6 +42,8 @@ bool ql_form_is_int_key(const QString& key) {
         "useful_life_rd", "asset_index", "forecast_years",
     };
     const QString k = key.toLower();
+    if (key == QLatin1String("K"))
+        return false; // a strike, which may be 97.4; the count is a small k
     return kIntKeys.contains(k) || k.startsWith(QLatin1String("n_")) || k.startsWith(QLatin1String("num_")) ||
            k.endsWith(QLatin1String("_steps")) || k.endsWith(QLatin1String("_paths"));
 }
@@ -56,7 +62,14 @@ bool ql_form_is_vol_key(const QString& k) {
 // A field literally named "rate" is an FX rate on money/convert and an event
 // intensity (lambda) on the exponential / poisson endpoints — not an interest rate.
 bool ql_form_rate_is_fx(const QString& endpoint, const QString& k) {
-    return k == QLatin1String("rate") && endpoint == QLatin1String("core/types/money/convert");
+    return (k == QLatin1String("rate") && endpoint == QLatin1String("core/types/money/convert")) ||
+           (k == QLatin1String("spot_rate") && endpoint == QLatin1String("instruments/fx/forward"));
+}
+
+// Formulas without money in them: T is a temperature, r a count, xi a point on the x axis.
+bool ql_form_is_abstract(const QString& endpoint) {
+    return endpoint.startsWith(QLatin1String("physics/")) || endpoint.startsWith(QLatin1String("numerical/")) ||
+           endpoint.startsWith(QLatin1String("statistics/distributions/"));
 }
 
 bool ql_form_rate_is_intensity(const QString& endpoint, const QString& k) {
@@ -107,7 +120,17 @@ QString ql_form_unit_hint(const QString& endpoint, const QString& key) {
         return QuantLibParamForm::tr("absolute, price units");
     if ((k == QLatin1String("v0") || k == QLatin1String("theta")) && endpoint.contains(QLatin1String("heston")))
         return QuantLibParamForm::tr("variance · 0.04 = 20% vol");
-    if (ql_form_is_vol_key(k))
+    if (k == QLatin1String("volatility") && endpoint == QLatin1String("risk/var/parametric"))
+        return QuantLibParamForm::tr("per day, decimal · 0.0126 = 20% a year");
+    if (k == QLatin1String("volatility") && (endpoint == QLatin1String("solver/finance/convexity-adjustment") ||
+                                             endpoint == QLatin1String("solver/finance/forward-futures-conversion")))
+        return QuantLibParamForm::tr("absolute, per year · 0.01 = 1 percentage point");
+    if (endpoint == QLatin1String("instruments/fx/forward") && k == QLatin1String("base_rate"))
+        return QuantLibParamForm::tr("decimal · of the currency the price is in (USD for EUR/USD)");
+    if (endpoint == QLatin1String("instruments/fx/forward") && k == QLatin1String("quote_rate"))
+        return QuantLibParamForm::tr("decimal · of the currency being priced (EUR for EUR/USD)");
+    const bool finance = !ql_form_is_abstract(endpoint);
+    if (finance && ql_form_is_vol_key(k))
         return QuantLibParamForm::tr("decimal · 0.20 = 20% (20% accepted)");
     if (ql_form_is_probability_key(k))
         return QuantLibParamForm::tr("probability 0–1");
@@ -115,9 +138,9 @@ QString ql_form_unit_hint(const QString& endpoint, const QString& key) {
         return QuantLibParamForm::tr("FX rate · units of to-currency per from-currency");
     if (ql_form_rate_is_intensity(endpoint, k))
         return QuantLibParamForm::tr("events per unit time (λ)");
-    if (ql_form_is_rate_key(endpoint, k))
+    if (finance && ql_form_is_rate_key(endpoint, k))
         return QuantLibParamForm::tr("decimal · 0.05 = 5% (5% accepted)");
-    if (ql_form_is_time_key(k))
+    if (finance && ql_form_is_time_key(k))
         return QuantLibParamForm::tr("years");
     if (k == QLatin1String("rho") || k == QLatin1String("correlation"))
         return QuantLibParamForm::tr("correlation −1 to 1");
@@ -135,7 +158,7 @@ QString ql_form_unit_hint(const QString& endpoint, const QString& key) {
         return QuantLibParamForm::tr("same units as spot / forward");
     static const QSet<QString> kPriceKeys = {"spot", "s0", "s", "s1", "s2", "forward", "f1", "f2",
                                              "price", "market_price", "barrier", "futures_price", "clean_price"};
-    if (kPriceKeys.contains(k))
+    if (finance && kPriceKeys.contains(k))
         return QuantLibParamForm::tr("price");
     static const QSet<QString> kMoneyKeys = {"notional", "portfolio_value", "amount", "principal",
                                              "face_value", "ead", "investment", "pre_money", "par_value"};
@@ -396,9 +419,11 @@ void QuantLibParamForm::retranslate() {
     update_warnings();
 }
 
-void QuantLibParamForm::set_endpoint(const QString& endpoint, const QString& example_json,
-                                     const QJsonObject& values, bool takes_body) {
+void QuantLibParamForm::set_endpoint(const QString& endpoint, const QString& example_json, const QJsonObject& values,
+                                     bool takes_body, const QHash<QString, services::MarketMark>& marks) {
     endpoint_ = endpoint;
+    marks_ = marks;
+    edited_.clear();
     defaults_ = QJsonDocument::fromJson(example_json.toUtf8()).object();
     key_order_ = ql_form_top_level_keys(example_json);
     takes_body_ = takes_body;
@@ -458,6 +483,11 @@ void QuantLibParamForm::rebuild(const QJsonObject& values) {
             keys << it.key();
     }
 
+    // A mark holds as long as the field still has its value.
+    marks_.removeIf([&values](const QHash<QString, services::MarketMark>::iterator it) {
+        return values.value(it.key()) != it.value().value;
+    });
+
     int row = 0;
     for (const QString& key : keys) {
         Field f;
@@ -498,6 +528,9 @@ void QuantLibParamForm::rebuild(const QJsonObject& values) {
             hint = hint.isEmpty() ? tr("optional") : hint;
         auto* hint_label = new QLabel(hint, fields_page_);
         hint_label->setObjectName("qlFieldHint");
+        f.hint = hint_label;
+        f.unit = hint;
+        show_mark(f);
 
         grid_->addWidget(label, row, 0);
         grid_->addWidget(editor, row, 1);
@@ -544,8 +577,9 @@ QWidget* QuantLibParamForm::make_editor(Field& field, const QJsonValue& value) {
             if (field.kind == Kind::Number || field.kind == Kind::Integer)
                 le->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
             connect(le, &QLineEdit::returnPressed, this, &QuantLibParamForm::run_requested);
-            connect(le, &QLineEdit::textEdited, this, [this, le]() {
+            connect(le, &QLineEdit::textEdited, this, [this, le, key = field.key]() {
                 mark_invalid(le, false);
+                user_edited(key);
                 update_warnings();
             });
             editor = le;
@@ -563,6 +597,78 @@ void QuantLibParamForm::mark_invalid(QWidget* editor, bool invalid) const {
     editor->setProperty("invalid", invalid);
     editor->style()->unpolish(editor);
     editor->style()->polish(editor);
+}
+
+// ── Values from the market ──────────────────────────────────────────────────
+
+void QuantLibParamForm::show_mark(const Field& field) const {
+    const auto mark = marks_.constFind(field.key);
+    const bool marked = mark != marks_.constEnd();
+    const QString hint = marked ? mark_hint(*mark, QDateTime::currentDateTime()) : field.unit;
+    const QString tip = marked ? mark_tip(*mark) : QString();
+    field.hint->setText(hint);
+    field.hint->setToolTip(tip);
+    field.editor->setToolTip(tip);
+    field.editor->setAccessibleDescription(hint);
+    for (QWidget* w : {static_cast<QWidget*>(field.hint), field.editor}) {
+        if (w->property("market").toBool() == marked)
+            continue;
+        w->setProperty("market", marked);
+        w->style()->unpolish(w);
+        w->style()->polish(w);
+    }
+}
+
+void QuantLibParamForm::user_edited(const QString& key) {
+    edited_.insert(key);
+    if (!marks_.remove(key))
+        return;
+    for (const Field& f : std::as_const(fields_))
+        if (f.key == key)
+            show_mark(f);
+}
+
+bool QuantLibParamForm::edited(const QVector<services::MarketField>& fields) const {
+    return json_mode_ || std::any_of(fields.begin(), fields.end(),
+                                     [this](const services::MarketField& f) { return edited_.contains(f.key); });
+}
+
+QHash<QString, services::MarketMark> QuantLibParamForm::marks() const {
+    return marks_;
+}
+
+bool QuantLibParamForm::fill(const QVector<QPair<QString, services::MarketMark>>& fields) {
+    if (json_mode_) {
+        QJsonParseError perr{};
+        const QJsonDocument doc = QJsonDocument::fromJson(json_edit_->toPlainText().toUtf8(), &perr);
+        if (perr.error != QJsonParseError::NoError || !doc.isObject())
+            return false;
+        QJsonObject body = doc.object();
+        for (const auto& [key, mark] : fields) {
+            body.insert(key, mark.value);
+            marks_.insert(key, mark);
+        }
+        json_edit_->setPlainText(QString::fromUtf8(QJsonDocument(body).toJson(QJsonDocument::Indented)));
+        return true;
+    }
+    for (const auto& [key, mark] : fields) {
+        for (const Field& f : std::as_const(fields_)) {
+            auto* edit = qobject_cast<QLineEdit*>(f.editor);
+            if (f.key != key || !edit)
+                continue;
+            const QString text = mark.value.isDouble() ? ql_form_number_text(mark.value.toDouble()) : QString();
+            edit->setText(text);
+            mark_invalid(edit, false);
+            services::MarketMark shown = mark;
+            if (mark.value.isDouble())
+                shown.value = text.toDouble(); // the field holds 15 digits
+            marks_.insert(key, shown);
+            edited_.remove(key);
+            show_mark(f);
+        }
+    }
+    update_warnings();
+    return true;
 }
 
 bool QuantLibParamForm::collect(QJsonObject* out, QString* error, QWidget** bad_editor) const {
@@ -742,19 +848,25 @@ void QuantLibParamForm::set_json_mode(bool on) {
             parsed = doc.object();
         }
         json_mode_ = false;
-        rebuild(parsed);
+        rebuild(parsed); // a mark whose value was changed in the JSON goes
+        for (const Field& f : std::as_const(fields_))
+            if (!marks_.contains(f.key) && parsed.value(f.key) != defaults_.value(f.key))
+                edited_.insert(f.key);
         stack_->setCurrentIndex(fields_.isEmpty() ? 2 : 0);
     }
     update_warnings();
 }
 
 void QuantLibParamForm::reset_to_defaults() {
+    marks_.clear();
     if (json_mode_) {
         json_edit_->setPlainText(QString::fromUtf8(QJsonDocument(defaults_).toJson(QJsonDocument::Indented)));
     } else {
         rebuild(defaults_);
         stack_->setCurrentIndex(fields_.isEmpty() ? 2 : 0);
     }
+    for (const Field& f : std::as_const(fields_)) // the user wants the example: nothing fills it by itself
+        edited_.insert(f.key);
     update_warnings();
 }
 
@@ -763,6 +875,7 @@ void QuantLibParamForm::reset_to_defaults() {
 void QuantLibParamForm::update_warnings() {
     QStringList warnings;
     if (!json_mode_) {
+        const bool finance = !ql_form_is_abstract(endpoint_);
         for (const Field& f : fields_) {
             if (f.kind != Kind::Number || !f.editor)
                 continue;
@@ -772,17 +885,17 @@ void QuantLibParamForm::update_warnings() {
                 continue;
             const QString k = f.key.toLower();
             const bool percent_typed = text.endsWith(QLatin1Char('%'));
-            if (!percent_typed && ql_form_is_vol_key(k) && !k.startsWith(QLatin1String("normal")) && v > 2.0)
+            if (finance && !percent_typed && ql_form_is_vol_key(k) && !k.startsWith(QLatin1String("normal")) && v > 2.0)
                 warnings << tr("%1 = %2 reads as %3% — this API takes decimals (0.20 = 20%). Type \"%2%\" if you "
                                "meant percent.")
                                 .arg(f.key, text, QString::number(v * 100.0, 'g', 6));
-            else if (!percent_typed && ql_form_is_rate_key(endpoint_, k) && std::fabs(v) > 1.0)
+            else if (finance && !percent_typed && ql_form_is_rate_key(endpoint_, k) && std::fabs(v) > 1.0)
                 warnings << tr("%1 = %2 reads as %3% — this API takes decimals (0.05 = 5%). Type \"%2%\" if you "
                                "meant percent.")
                                 .arg(f.key, text, QString::number(v * 100.0, 'g', 6));
             else if (ql_form_is_probability_key(k) && (v < 0.0 || v > 1.0))
                 warnings << tr("%1 must be between 0 and 1.").arg(f.key);
-            else if (ql_form_is_time_key(k) && v <= 0.0)
+            else if (finance && ql_form_is_time_key(k) && v <= 0.0)
                 warnings << tr("%1 is a time in years and should be positive.").arg(f.key);
         }
     }

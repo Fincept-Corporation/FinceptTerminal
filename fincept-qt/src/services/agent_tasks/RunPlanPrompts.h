@@ -15,7 +15,7 @@
 // translated (their JSON contract must stay exact). Step and synthesis requests
 // stay well under kChatMessageMaxChars whatever the plan holds; they are also
 // deterministic for the same run and steps, which lets a resumed run find the
-// message it sent before an app quit (CloudTurnDriver::find_answer).
+// message it sent before an app quit (CloudStoredTurn.h).
 
 #include "services/agent_tasks/TaskRunTypes.h"
 

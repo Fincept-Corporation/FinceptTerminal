@@ -43,6 +43,19 @@ struct AgentExecutionResult {
     QString structured_model;
     QJsonObject structured_data;
     bool structured_valid = true;
+    // What the run had to do without: a tool that is not installed, an MCP server
+    // that did not start. The answer was written without it, so they are shown together.
+    QStringList limitations;
+
+    /// The answer as a panel shows it: `response`, with the limitations quoted below.
+    QString display_text() const {
+        QString text = response;
+        if (response.trimmed().isEmpty())
+            return text;
+        for (const QString& limitation : limitations)
+            text += QStringLiteral("\n\n> ") + limitation;
+        return text;
+    }
 };
 
 // ── Routing ─────────────────────────────────────────────────────────────────

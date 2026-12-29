@@ -1,8 +1,12 @@
 #include "screens/dashboard/widgets/MacroSeriesWidget.h"
 
+#include "core/i18n/MessageTexts.h"
+#include "core/market/Countries.h"
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
 #include "services/dbnomics/DBnomicsService.h"
+#include "services/economics/CountryMacro.h"
+#include "services/economics/CountryMacroTopics.h"
 #include "services/economics/EconomicsService.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/Requirements.h"
@@ -32,6 +36,7 @@ namespace {
 
 constexpr const char* kMacroSourceFred = "fred";
 constexpr const char* kMacroSourceDbn = "dbnomics";
+constexpr const char* kMacroSourceCountry = "country";         // official data of one country: "ID/cpi_yoy"
 constexpr const char* kMacroDefaultFred = "DGS10";             // 10-Year Treasury constant maturity
 constexpr const char* kMacroDefaultDbn = "BLS/ln/LNS14000000"; // US civilian unemployment rate
 constexpr const char* kMacroDefaultRange = "5Y";
@@ -44,7 +49,15 @@ constexpr const char* kMacroFredScript = "fred_data.py";
 // cache key) stay the same all year; the chart range is applied client-side.
 constexpr int kMacroFredHistoryYears = 10;
 
+QString macro_default_country_series() {
+    const QString country = core::market::data_country();
+    // Singapore steers its currency, not a rate.
+    return country + (country == QLatin1String("SG") ? QLatin1String("/cpi_yoy") : QLatin1String("/policy_rate"));
+}
+
 QString macro_norm_source(const QString& s) {
+    if (s.trimmed().compare(QLatin1String(kMacroSourceCountry), Qt::CaseInsensitive) == 0)
+        return QString::fromLatin1(kMacroSourceCountry);
     return s.trimmed().compare(QLatin1String(kMacroSourceDbn), Qt::CaseInsensitive) == 0
                ? QString::fromLatin1(kMacroSourceDbn)
                : QString::fromLatin1(kMacroSourceFred);
@@ -54,6 +67,10 @@ QString macro_norm_series(const QString& source, const QString& s) {
     const QString t = s.trimmed();
     if (source == QLatin1String(kMacroSourceFred))
         return t.isEmpty() ? QString::fromLatin1(kMacroDefaultFred) : t.toUpper();
+    if (source == QLatin1String(kMacroSourceCountry))
+        return t.isEmpty() ? macro_default_country_series()
+                           : t.section(QLatin1Char('/'), 0, 0).toUpper() + QLatin1Char('/') +
+                                 t.section(QLatin1Char('/'), 1).toLower();
     // DBnomics codes are case-sensitive ("BLS/ln/…").
     return t.isEmpty() ? QString::fromLatin1(kMacroDefaultDbn) : t;
 }
@@ -315,6 +332,11 @@ void MacroSeriesWidget::resolve_default_source(const QJsonObject& cfg) {
     const QString cfg_series = cfg.value("series").toString().trimmed();
     if (!cfg_source.isEmpty() || (!cfg_series.isEmpty() && !cfg_series.contains(QLatin1Char('/'))))
         return;
+    if (cfg_series.isEmpty() && core::market::data_country() != QLatin1String("US")) {
+        source_ = QString::fromLatin1(kMacroSourceCountry);
+        series_ = macro_default_country_series();
+        return;
+    }
     // FRED needs a free key; without one the tile would open on "key not set".
     // Start on the DBnomics default (no key) instead. A store that cannot be read
     // is not "no key": stay on FRED and say so if the key then turns out missing.
@@ -336,6 +358,15 @@ QString MacroSeriesWidget::series_problem(const QString& source, const QString& 
             return tr("Enter a FRED series id such as DGS10, CPIAUCSL or UNRATE.");
         return {};
     }
+    if (source == QLatin1String(kMacroSourceCountry)) {
+        const QString id = series.section(QLatin1Char('/'), 1);
+        const bool known = services::country_macro::indicator_ids().contains(id) &&
+                           !core::market::iso3_of_country(series.section(QLatin1Char('/'), 0, 0)).isEmpty();
+        return known ? QString()
+                     : tr("Enter COUNTRY/INDICATOR, e.g. %1. Indicators: %2.")
+                           .arg(macro_default_country_series(),
+                                services::country_macro::indicator_ids().join(QStringLiteral(", ")));
+    }
     // ':' would break the `dbnomics:<provider>:<dataset>:<series>` topic split.
     static const QRegularExpression kDbnBadChar(QStringLiteral("[:\\s]"));
     const QStringList parts = series.split(QLatin1Char('/'));
@@ -348,6 +379,10 @@ QString MacroSeriesWidget::series_problem(const QString& source, const QString& 
 }
 
 QString MacroSeriesWidget::title_for(const QString& source, const QString& series) {
+    if (source == QLatin1String(kMacroSourceCountry))
+        return tr("MACRO \xc2\xb7 %1")
+            .arg(services::country_macro::indicator_title(series.section(QLatin1Char('/'), 1)).toUpper() +
+                 QStringLiteral(" ") + series.section(QLatin1Char('/'), 0, 0));
     // DBnomics ids are long ("BLS/ln/LNS14000000"): the series code alone fits the title bar.
     const QString label = source == QLatin1String(kMacroSourceDbn) ? series.section(QLatin1Char('/'), -1) : series;
     return tr("MACRO \xc2\xb7 %1").arg(label);
@@ -453,6 +488,7 @@ void MacroSeriesWidget::apply_config(const QJsonObject& cfg) {
     series_title_.clear();
     units_.clear();
     frequency_.clear();
+    publisher_.clear();
     last_error_.clear();
     key_read_error_.clear(); // an explicit choice now: the plain FRED messages apply
     halted_ = false;
@@ -470,7 +506,8 @@ QDialog* MacroSeriesWidget::make_config_dialog(QWidget* parent) {
     auto* source = new QComboBox(dlg);
     source->addItem(tr("FRED (free API key)"), QString::fromLatin1(kMacroSourceFred));
     source->addItem(tr("DBnomics (no key)"), QString::fromLatin1(kMacroSourceDbn));
-    source->setCurrentIndex(source_ == QLatin1String(kMacroSourceDbn) ? 1 : 0);
+    source->addItem(tr("Official data by country (no key)"), QString::fromLatin1(kMacroSourceCountry));
+    source->setCurrentIndex(std::max(0, source->findData(source_)));
     source->setAccessibleName(tr("Data source"));
     form->addRow(tr("Source"), source);
 
@@ -499,14 +536,20 @@ QDialog* MacroSeriesWidget::make_config_dialog(QWidget* parent) {
     auto sync_source = [source, series, hint, problem]() {
         const QString src = source->currentData().toString();
         const bool fred = src == QLatin1String(kMacroSourceFred);
-        series->setPlaceholderText(fred ? tr("e.g. DGS10, CPIAUCSL, UNRATE") : tr("PROVIDER/DATASET/SERIES"));
+        const bool country = src == QLatin1String(kMacroSourceCountry);
+        series->setPlaceholderText(fred      ? tr("e.g. DGS10, CPIAUCSL, UNRATE")
+                                   : country ? macro_default_country_series()
+                                             : tr("PROVIDER/DATASET/SERIES"));
         hint->setText(fred ? tr("FRED needs a free API key: Settings \xe2\x80\xba Credentials \xe2\x80\xba FRED "
                                 "(Federal Reserve). Series ids are listed at fred.stlouisfed.org.")
                            : tr("Any series from db.nomics.world, e.g. %1. No key needed.")
                                  .arg(QString::fromLatin1(kMacroDefaultDbn)));
+        if (country)
+            hint->setText(tr("From the country's central bank and statistics office. Indicators: %1.")
+                              .arg(services::country_macro::indicator_ids().join(QStringLiteral(", "))));
         // A FRED id is never a valid DBnomics path (and vice versa): offer the source's example.
         if (!series_problem(src, macro_norm_series(src, series->text())).isEmpty())
-            series->setText(QString::fromLatin1(fred ? kMacroDefaultFred : kMacroDefaultDbn));
+            series->setText(macro_norm_series(src, QString()));
         problem->setVisible(false);
     };
     connect(source, &QComboBox::currentIndexChanged, dlg, sync_source);
@@ -546,6 +589,8 @@ QString MacroSeriesWidget::prepare_topic() {
         return svc.remember_topic(QString::fromLatin1(kMacroEconCallerTag), QString::fromLatin1(kMacroFredScript),
                                   QStringLiteral("series"), {series_, start}, QStringLiteral("fred_") + series_);
     }
+    if (source_ == QLatin1String(kMacroSourceCountry))
+        return services::country_macro::snapshot_topic(series_.section(QLatin1Char('/'), 0, 0));
     // main.cpp registers DBnomics in a deferred batch after the first paint; a restored tile
     // can subscribe before that, which would orphan the topic.
     services::DBnomicsService::instance().ensure_registered_with_hub();
@@ -577,6 +622,9 @@ void MacroSeriesWidget::hub_resubscribe() {
     if (source_ == QLatin1String(kMacroSourceFred)) {
         hub.subscribe<services::EconomicsResult>(this, topic_,
                                                  [this](const services::EconomicsResult& r) { on_fred_result(r); });
+    } else if (source_ == QLatin1String(kMacroSourceCountry)) {
+        hub.subscribe<services::EconomicsResult>(this, topic_,
+                                                 [this](const services::EconomicsResult& r) { on_country_result(r); });
     } else {
         hub.subscribe<services::DbnDataPoint>(this, topic_,
                                               [this](const services::DbnDataPoint& dp) { on_dbnomics_result(dp); });
@@ -589,6 +637,8 @@ void MacroSeriesWidget::hub_resubscribe() {
         const QVariant cached = hub.peek_raw(topic_);
         if (source_ == QLatin1String(kMacroSourceFred) && cached.canConvert<services::EconomicsResult>())
             on_fred_result(cached.value<services::EconomicsResult>());
+        else if (source_ == QLatin1String(kMacroSourceCountry) && cached.canConvert<services::EconomicsResult>())
+            on_country_result(cached.value<services::EconomicsResult>());
         else if (source_ == QLatin1String(kMacroSourceDbn) && cached.canConvert<services::DbnDataPoint>())
             on_dbnomics_result(cached.value<services::DbnDataPoint>());
     }
@@ -654,10 +704,45 @@ void MacroSeriesWidget::on_fred_result(const services::EconomicsResult& result) 
     set_series(std::move(pts), meta("title"), meta("units"), meta("frequency"));
 }
 
+void MacroSeriesWidget::on_country_result(const services::EconomicsResult& result) {
+    if (!result.success) {
+        on_hub_error(result.error);
+        return;
+    }
+    const auto snapshot = services::country_macro::read_snapshot(result.data);
+    const QString id = series_.section(QLatin1Char('/'), 1);
+    const auto* indicator = snapshot.find(id);
+    if (!indicator) {
+        points_.clear();
+        const QString why = snapshot.missing.value(id, result.data.value(QLatin1String("message")).toString());
+        render();
+        set_error(why.isEmpty() ? tr("No official source answered for this country.") : why);
+        return;
+    }
+    QVector<MacroSeriesPoint> pts;
+    pts.reserve(indicator->history.size() + 1);
+    for (const auto& [day, value] : indicator->history)
+        pts.push_back(MacroSeriesPoint{day, value});
+    if (pts.isEmpty() || pts.last().date < indicator->date)
+        pts.push_back(MacroSeriesPoint{indicator->date, indicator->value});
+    publisher_ = indicator->source;
+    set_series(std::move(pts),
+               core::market::english_country_name(snapshot.country) + QStringLiteral(": ") + indicator->name,
+               indicator->unit, i18n::message_text(indicator->note));
+}
+
+QString MacroSeriesWidget::publisher() const {
+    if (source_ == QLatin1String(kMacroSourceFred))
+        return tr("FRED");
+    return source_ == QLatin1String(kMacroSourceCountry) ? publisher_ : tr("DBnomics");
+}
+
 void MacroSeriesWidget::on_dbnomics_result(const services::DbnDataPoint& point) {
     QVector<MacroSeriesPoint> pts;
     pts.reserve(static_cast<int>(point.observations.size()));
     for (const auto& o : point.observations) {
+        if (point.projected_from.isValid() && o.start >= point.projected_from)
+            continue;                     // a forecast is not the latest value
         if (o.valid && o.start.isValid()) // DBnomics "NA" gaps are never plotted as 0
             pts.push_back(MacroSeriesPoint{o.start, o.value});
     }
@@ -735,7 +820,7 @@ void MacroSeriesWidget::render() {
         date_label_->clear();
         name_label_->setText(series_);
         name_label_->setToolTip(QString());
-        meta_label_->setText(source_ == QLatin1String(kMacroSourceFred) ? tr("FRED") : tr("DBnomics"));
+        meta_label_->setText(publisher());
         macro_set_prop(meta_label_, "state", "ok");
         canvas_->set_points({});
         canvas_->setAccessibleDescription(QString());
@@ -790,8 +875,7 @@ void MacroSeriesWidget::render() {
         meta_label_->setText(tr("Refresh failed \xe2\x80\x94 showing last data. %1").arg(error_message(last_error_)));
         macro_set_prop(meta_label_, "state", "warn");
     } else {
-        QStringList meta;
-        meta << (source_ == QLatin1String(kMacroSourceFred) ? tr("FRED") : tr("DBnomics"));
+        QStringList meta{publisher()};
         if (!units_.isEmpty())
             meta << units_;
         if (!frequency_.isEmpty())

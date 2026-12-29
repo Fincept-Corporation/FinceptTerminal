@@ -71,6 +71,8 @@ class LlmConfigSection : public QWidget {
     QLabel* form_title_ = nullptr;         // "Provider Configuration"
     QLabel* provider_field_lbl_ = nullptr;
     QLabel* api_key_field_lbl_ = nullptr;
+    QLabel* key_link_lbl_ = nullptr;      // "Get a key", to the provider's page
+    QLabel* provider_hint_lbl_ = nullptr; // what is special about this provider's address
     QLabel* model_field_lbl_ = nullptr;
     QLabel* base_url_field_lbl_ = nullptr;
     QLineEdit* provider_edit_ = nullptr;
@@ -159,6 +161,16 @@ class LlmConfigSection : public QWidget {
     static QString provider_display_name(const QString& provider_id);
     // KNOWN_PROVIDERS ids sorted alphabetically by their display name.
     static QStringList providers_sorted();
+    /// The "+ Add" button: pick a provider, or name one of your own.
+    void add_provider();
+    /// Key field, link and hint for a provider (texts only; the values are the caller's).
+    void show_provider_access(const QString& provider);
+    static QString provider_hint(const QString& provider);
+    static QString base_url_example(const QString& provider);
+    /// "" when a request can be sent with this address, else what is wrong with it.
+    static QString base_url_problem(const QString& provider, const QString& base_url);
+    /// Providers the user named themselves, into the profile form's list.
+    void add_custom_profile_providers();
 };
 
 } // namespace fincept::screens

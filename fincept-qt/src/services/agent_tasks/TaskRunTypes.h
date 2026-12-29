@@ -203,8 +203,9 @@ struct TaskRun {
     qint64 active_ms = 0;
     /// When the current working stretch began (epoch ms); 0 while not working.
     qint64 active_since_ms = 0;
-    /// Agent turns the server charged but did not report (an answer recovered from
-    /// the stored conversation carries no bill): credits_spent is a lower bound.
+    /// Agent turns the server took but did not bill to the terminal (an answer
+    /// recovered from the stored conversation, or one that never came): credits_spent
+    /// is a lower bound.
     int credits_unreported = 0;
 
     // ── Runtime only (not persisted) ──

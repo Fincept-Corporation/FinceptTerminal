@@ -31,6 +31,7 @@ from . import forms_8k
 from . import forms_insider
 from . import forms_13f
 from . import financials
+from . import reader
 from . import research
 
 try:
@@ -286,6 +287,15 @@ def execute_command(command: str, args: list) -> Dict[str, Any]:
         top_n = int(args[1]) if len(args) > 1 else 10
         return research.research_holders(args[0] if args else None, top_n)
 
+    # The text of one filing, by the URL of its document (see research_filings): split into its
+    # items, and compared with an earlier filing of the same form.
+    elif command == "research_document":
+        return reader.read_document(args[0] if args else "", args[1] if len(args) > 1 else "")
+
+    elif command == "research_compare":
+        return reader.compare_documents(args[0] if args else "", args[1] if len(args) > 1 else "",
+                                        args[2] if len(args) > 2 else "")
+
     # Unknown command
     else:
         return {
@@ -300,7 +310,8 @@ def execute_command(command: str, args: list) -> Dict[str, Any]:
                     "insider": ["insider_transactions", "insider_transactions_detailed", "insider_summary"],
                     "13f": ["13f_holdings", "13f_top_holdings", "13f_manager_info", "13f_summary"],
                     "financials": ["get_financials", "get_financial_metrics", "get_xbrl_statements", "get_company_facts"],
-                    "research": ["research_filings", "research_financials", "research_insiders", "research_holders"]
+                    "research": ["research_filings", "research_financials", "research_insiders", "research_holders",
+                                 "research_document", "research_compare"]
                 }
             }
         }

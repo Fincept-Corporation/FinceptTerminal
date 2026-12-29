@@ -26,6 +26,8 @@ def _num(v: Any) -> Any:
         f = float(v)
     except (TypeError, ValueError):
         return v
+    if f != f or f in (float("inf"), float("-inf")):
+        return None  # "NaN" is how SDMX writes a missing value, and it is not JSON
     return int(f) if f.is_integer() and abs(f) < 1e15 and not isinstance(v, float) else f
 
 

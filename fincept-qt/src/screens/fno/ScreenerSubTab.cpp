@@ -114,6 +114,8 @@ QVariant ScreenedChainModel::data(const QModelIndex& index, int role) const {
                 return double(r.pe_quote.oi);
             case ColPeIv:
                 return r.pe_iv;
+            default:
+                break;
         }
         return {};
     }
@@ -129,6 +131,8 @@ QVariant ScreenedChainModel::data(const QModelIndex& index, int role) const {
                 return color_for_pct(r.ce_quote.change_pct);
             case ColPeChg:
                 return color_for_pct(r.pe_quote.change_pct);
+            default:
+                break;
         }
         if (col == ColStrike && r.is_atm)
             return QColor(colors::AMBER());
@@ -151,6 +155,8 @@ QVariant ScreenedChainModel::data(const QModelIndex& index, int role) const {
             return scr_fmt_count(r.pe_quote.oi, ccy_);
         case ColPeIv:
             return scr_fmt_pct(r.pe_iv * 100.0);
+        default:
+            break;
     }
     return {};
 }
@@ -535,7 +541,7 @@ void ScreenerSubTab::apply_filters() {
         count_label_->setText(tr("No chain loaded yet."));
         return;
     }
-    int atm = 0;
+    int atm = -1; // none without a spot: no strike is far from it then
     for (int i = 0; i < last_chain_.rows.size(); ++i)
         if (last_chain_.rows[i].is_atm) {
             atm = i;
@@ -553,17 +559,14 @@ void ScreenerSubTab::apply_filters() {
 
     QVector<OptionChainRow> filtered;
     for (int i = 0; i < last_chain_.rows.size(); ++i) {
-        if (std::abs(i - atm) > dist)
+        if (atm >= 0 && std::abs(i - atm) > dist)
             continue;
         const auto& r = last_chain_.rows.at(i);
-        // IV gate — pass when EITHER side has IV in band; rows with both
-        // IVs zero are rejected unless the band starts at 0 (i.e. user
-        // explicitly opted in).
-        const double max_iv = std::max(r.ce_iv, r.pe_iv);
-        if (iv_lo > 0 || iv_hi < 2.0) {
-            if (max_iv < iv_lo - kEps || max_iv > iv_hi + kEps)
-                continue;
-        }
+        // IV gate — pass when EITHER side has IV in band. A row without any
+        // IV passes only while the band is wide open.
+        const auto in_band = [iv_lo, iv_hi](double iv) { return iv > 0 && iv >= iv_lo - kEps && iv <= iv_hi + kEps; };
+        if ((iv_lo > 0 || iv_hi < 2.0) && !in_band(r.ce_iv) && !in_band(r.pe_iv))
+            continue;
         if (r.ce_quote.oi < ce_oi_floor)
             continue;
         if (r.pe_quote.oi < pe_oi_floor)

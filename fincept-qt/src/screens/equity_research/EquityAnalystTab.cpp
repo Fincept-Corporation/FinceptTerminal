@@ -2,6 +2,7 @@
 #include "screens/equity_research/EquityAnalystTab.h"
 
 #include "screens/equity_research/EquityResearchFormat.h"
+#include "services/equity/ProfileReadings.h"
 #include "services/fincept_data/FinceptDataService.h"
 #include "ui/charts/BarChart.h"
 #include "ui/charts/RangeBar.h"
@@ -25,6 +26,64 @@ namespace equity_analyst_tab_detail {
 
 /// Upgrades / downgrades asked for (the server keeps hundreds; the newest matter).
 constexpr int kRatingsLimit = 25;
+
+// The grades of the brokers and what they did with a price target, as the source writes them.
+const char* const kAnalystWords[] = {
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Strong Buy"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Conviction Buy"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Top Pick"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Buy"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Speculative Buy"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Long-Term Buy"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Trading Buy"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Outperform"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Market Outperform"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Sector Outperform"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Overweight"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Accumulate"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Add"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Positive"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Above Average"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Hold"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Neutral"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Equal-Weight"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Equal Weight"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Market Weight"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Sector Weight"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Market Perform"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Sector Perform"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Peer Perform"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Perform"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "In-Line"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Average"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Mixed"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Fair Value"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Underperform"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Market Underperform"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Sector Underperform"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Underweight"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Reduce"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Below Average"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Cautious"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Negative"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Sell"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Strong Sell"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Not Rated"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Raises"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Lowers"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Maintains"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Announces"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Adjusts"),
+    QT_TRANSLATE_NOOP("fincept::screens::EquityAnalystTab", "Removes"),
+};
+
+/// One of them in the user's language; a word that is not in the list as it is.
+QString analyst_word(const QString& english) {
+    for (const char* word : kAnalystWords)
+        if (english.compare(QLatin1String(word), Qt::CaseInsensitive) == 0)
+            return EquityAnalystTab::tr(word);
+    return english;
+}
 
 enum TargetStat { kCurrent, kLow, kMedian, kMean, kHigh, kUpside, kAnalysts, kConsensus, kStatCount };
 
@@ -212,7 +271,9 @@ void EquityAnalystTab::populate_targets() {
     target_stats_[kAnalysts].value->setText(count(t.analysts));
     QString consensus = equity_fmt::dash();
     if (!t.recommendation_key.isEmpty()) {
-        consensus = t.recommendation_key.toUpper().replace(QLatin1Char('_'), QLatin1Char(' '));
+        consensus = equity_fmt::recommendation(t.recommendation_key).text;
+        if (consensus.isEmpty())
+            consensus = t.recommendation_key.toUpper().replace(QLatin1Char('_'), QLatin1Char(' '));
         if (fd::has(t.recommendation_mean))
             consensus += QStringLiteral(" (%1)").arg(QString::number(t.recommendation_mean, 'f', 2));
     }
@@ -335,16 +396,17 @@ void EquityAnalystTab::populate_revisions() {
     const QColor pos(ui::colors::POSITIVE()), neg(ui::colors::NEGATIVE());
     for (int r = 0; r < data_.estimates.size(); ++r) {
         const auto& e = data_.estimates[r];
-        const double chg = fd::has(e.eps_current) && fd::has(e.eps_90d_ago) && e.eps_90d_ago != 0.0
-                               ? (e.eps_current / e.eps_90d_ago - 1.0) * 100.0
-                               : fd::kNaN;
+        const double chg = services::equity::readings::revision_pct(e.eps_current, e.eps_90d_ago);
+        const bool to_profit = e.eps_90d_ago < 0.0 && e.eps_current > 0.0;
+        const bool to_loss = e.eps_90d_ago > 0.0 && e.eps_current < 0.0;
+        const QString chg_text = to_profit ? tr("to profit") : to_loss ? tr("to loss") : percent(chg, 1, true);
         revisions_table_->setItem(r, 0, text_item(period_text(e.period)));
         revisions_table_->setItem(r, 1, number_item(e.eps_current, num(e.eps_current, 3)));
         revisions_table_->setItem(r, 2, number_item(e.eps_7d_ago, num(e.eps_7d_ago, 3)));
         revisions_table_->setItem(r, 3, number_item(e.eps_30d_ago, num(e.eps_30d_ago, 3)));
         revisions_table_->setItem(r, 4, number_item(e.eps_60d_ago, num(e.eps_60d_ago, 3)));
         revisions_table_->setItem(r, 5, number_item(e.eps_90d_ago, num(e.eps_90d_ago, 3)));
-        revisions_table_->setItem(r, 6, number_item(chg, percent(chg, 1, true), sign_color(chg)));
+        revisions_table_->setItem(r, 6, number_item(chg, chg_text, to_profit ? pos : to_loss ? neg : sign_color(chg)));
         revisions_table_->setItem(r, 7, number_item(e.up_7d, count(e.up_7d), pos));
         revisions_table_->setItem(r, 8, number_item(e.down_7d, count(e.down_7d), neg));
         revisions_table_->setItem(r, 9, number_item(e.up_30d, count(e.up_30d), pos));
@@ -448,14 +510,14 @@ void EquityAnalystTab::populate_ratings() {
         ratings_table_->setItem(r, 0, date);
         ratings_table_->setItem(r, 1, text_item(g.firm));
         ratings_table_->setItem(r, 2, text_item(action, fg));
-        ratings_table_->setItem(r, 3, text_item(g.from_grade));
-        ratings_table_->setItem(r, 4, text_item(g.to_grade));
+        ratings_table_->setItem(r, 3, text_item(analyst_word(g.from_grade)));
+        ratings_table_->setItem(r, 4, text_item(analyst_word(g.to_grade)));
         ratings_table_->setItem(
             r, 5, number_item(g.price_target, fd::has(g.price_target) ? equity_fmt::price(g.price_target, ccy) : equity_fmt::dash()));
         ratings_table_->setItem(r, 6, number_item(g.prior_price_target, fd::has(g.prior_price_target)
                                                                           ? equity_fmt::price(g.prior_price_target, ccy)
                                                                           : equity_fmt::dash()));
-        ratings_table_->setItem(r, 7, text_item(g.price_target_action));
+        ratings_table_->setItem(r, 7, text_item(analyst_word(g.price_target_action)));
     }
     ratings_table_->resizeColumnsToContents();
     ratings_table_->setSortingEnabled(true);

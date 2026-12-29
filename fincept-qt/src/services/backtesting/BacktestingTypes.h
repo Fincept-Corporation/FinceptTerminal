@@ -308,10 +308,8 @@ inline StrategyParam param_from_json(const QJsonObject& p) {
 inline void strategy_extras_from_json(const QJsonObject& obj, Strategy& s) {
     s.description = obj.value("description").toString();
     s.kind = obj.value("kind").toString();
-    if (obj.contains("supported"))
-        s.supported = obj.value("supported").toBool(true);
-    else if (obj.contains("runnable"))
-        s.supported = obj.value("runnable").toBool(true);
+    // "supported" = the engine implements it, "runnable" = its Python library is installed here: it takes both.
+    s.supported = obj.value("supported").toBool(true) && obj.value("runnable").toBool(true);
     s.reason = obj.value("reason").toString();
     const QJsonValue mp = obj.contains("missingPackages") ? obj.value("missingPackages") : obj.value("missing_packages");
     for (const auto& p : mp.toArray())

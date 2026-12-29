@@ -1,13 +1,14 @@
 #include "screens/dashboard/widgets/OrderBookMiniWidget.h"
 
-#include "trading/OrderThreadPool.h"
 #include "core/logging/Logger.h"
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
 #include "screens/dashboard/widgets/DashboardFormat.h"
+#include "screens/dashboard/widgets/WorkingOrderPrice.h"
 #include "trading/AccountManager.h"
 #include "trading/BrokerTopic.h"
 #include "trading/DataStreamManager.h"
+#include "trading/OrderThreadPool.h"
 #include "trading/UnifiedTrading.h"
 #include "ui/theme/Theme.h"
 
@@ -23,7 +24,6 @@
 #include <QMessageBox>
 #include <QPointer>
 #include <QPushButton>
-#include <QSet>
 #include <QtConcurrent>
 
 #include <algorithm>
@@ -35,6 +35,36 @@ namespace {
 // glyph's font needs it.
 int ob_cancel_height() {
     return std::max(18, QFontMetrics(ui::fonts::font(-3)).height() + 2);
+}
+
+QString ob_price_text(const WorkingOrderPrice& p, const QString& symbol) {
+    if (p.stop > 0 && p.limit > 0)
+        return OrderBookMiniWidget::tr("STP %1 LMT %2")
+            .arg(dash_fmt::level(p.stop, symbol), dash_fmt::level(p.limit, symbol));
+    if (p.stop > 0)
+        return OrderBookMiniWidget::tr("STP %1").arg(dash_fmt::level(p.stop, symbol));
+    if (p.limit > 0)
+        return dash_fmt::level(p.limit, symbol);
+    return p.market ? OrderBookMiniWidget::tr("MKT") : QStringLiteral("--");
+}
+
+/// The same in a sentence.
+QString ob_price_tip(const WorkingOrderPrice& p, const trading::BrokerOrderInfo& o) {
+    const QString stop = dash_fmt::level(p.stop, o.symbol);
+    const QString limit = dash_fmt::level(p.limit, o.symbol);
+    if (p.stop > 0 && p.limit > 0)
+        return OrderBookMiniWidget::tr("Waits until the price reaches %1, then rests as a limit order at %2")
+            .arg(stop, limit);
+    if (p.stop > 0 && p.market)
+        return OrderBookMiniWidget::tr("Waits until the price reaches %1, then fills at the market").arg(stop);
+    if (p.stop > 0)
+        return OrderBookMiniWidget::tr("Waits until the price reaches %1 (order type: %2)").arg(stop, o.order_type);
+    if (p.limit > 0)
+        return OrderBookMiniWidget::tr("Limit order: fills at %1 or better").arg(limit);
+    if (p.market)
+        return OrderBookMiniWidget::tr("Market order: fills at the best price there is");
+    return OrderBookMiniWidget::tr("The broker does not say at which price this order works (order type: %1)")
+        .arg(o.order_type.isEmpty() ? QStringLiteral("--") : o.order_type);
 }
 } // namespace
 
@@ -150,23 +180,6 @@ void OrderBookMiniWidget::ensure_stream_running() {
         mgr.start_stream(account_id_);
 }
 
-bool OrderBookMiniWidget::is_working(const QString& status) {
-    // Mirrors order_is_terminal() in screens/equity_trading/EquityBottomPanel.cpp
-    // exactly (that one is file-local, so it cannot be shared from here) — keep
-    // the two lists in sync. The old six-state list kept Alpaca's expired /
-    // replaced / done_for_day (and "traded" / "executed" / "closed" from other
-    // adapters, which pass the broker's raw status through) on screen as
-    // "working", each with a live cancel button.
-    static const QSet<QString> kTerminal = {
-        QStringLiteral("complete"),   QStringLiteral("completed"), QStringLiteral("filled"),
-        QStringLiteral("traded"),     QStringLiteral("executed"),  QStringLiteral("cancelled"),
-        QStringLiteral("canceled"),   QStringLiteral("rejected"),  QStringLiteral("expired"),
-        QStringLiteral("closed"),     QStringLiteral("replaced"),  QStringLiteral("done_for_day"),
-        QStringLiteral("stopped"),    QStringLiteral("suspended"),
-    };
-    return !kTerminal.contains(status.trimmed().toLower());
-}
-
 void OrderBookMiniWidget::hub_resubscribe() {
     auto& hub = datahub::DataHub::instance();
     hub.unsubscribe(this);
@@ -212,7 +225,7 @@ void OrderBookMiniWidget::populate(const QVector<trading::BrokerOrderInfo>& rows
     QVector<trading::BrokerOrderInfo> working;
     working.reserve(rows.size());
     for (const auto& o : rows) {
-        if (is_working(o.status))
+        if (!trading::order_is_done(o.status))
             working.append(o);
     }
     // Cell items and cancel buttons are reused between pushes instead of being
@@ -261,7 +274,9 @@ void OrderBookMiniWidget::populate(const QVector<trading::BrokerOrderInfo>& rows
         qty->setText(dash_fmt::quantity(o.quantity));
         qty->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
         auto* price = cell(i, 3);
-        price->setText(o.price > 0 ? dash_fmt::grouped(o.price, dash_fmt::price_decimals(o.price)) : tr("MKT"));
+        const WorkingOrderPrice waits_for = working_order_price(o);
+        price->setText(ob_price_text(waits_for, o.symbol));
+        price->setToolTip(ob_price_tip(waits_for, o));
         price->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
         cell(i, 4)->setText(o.status);
 

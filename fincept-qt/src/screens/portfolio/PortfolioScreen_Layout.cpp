@@ -7,14 +7,15 @@
 // Part of the partial-class split of PortfolioScreen.cpp.
 
 #include "core/events/EventBus.h"
+#include "core/i18n/CatalogTexts.h"
 #include "core/logging/Logger.h"
 #include "core/market/InstrumentCurrency.h"
 #include "core/session/ScreenStateManager.h"
 #include "core/symbol/SymbolContext.h"
 #include "core/symbol/SymbolRef.h"
 #include "screens/portfolio/PortfolioBlotter.h"
-#include "screens/portfolio/PortfolioCsv.h"
 #include "screens/portfolio/PortfolioCommandBar.h"
+#include "screens/portfolio/PortfolioCsv.h"
 #include "screens/portfolio/PortfolioDetailWrapper.h"
 #include "screens/portfolio/PortfolioDialogs.h"
 #include "screens/portfolio/PortfolioFFNView.h"
@@ -23,10 +24,10 @@
 #include "screens/portfolio/PortfolioInsightsPanel.h"
 #include "screens/portfolio/PortfolioLedgerDialogs.h"
 #include "screens/portfolio/PortfolioOrderPanel.h"
-#include "ui/widgets/PanelHeader.h"
 #include "screens/portfolio/PortfolioPerfChart.h"
 #include "screens/portfolio/PortfolioScreen.h"
 #include "screens/portfolio/PortfolioSectorPanel.h"
+#include "screens/portfolio/PortfolioSharedRun.h"
 #include "screens/portfolio/PortfolioStatsRibbon.h"
 #include "screens/portfolio/PortfolioStatusBar.h"
 #include "screens/portfolio/PortfolioTxnPanel.h"
@@ -35,6 +36,7 @@
 #include "services/portfolio/PortfolioService.h"
 #include "storage/repositories/SettingsRepository.h"
 #include "ui/theme/Theme.h"
+#include "ui/widgets/PanelHeader.h"
 #include "ui/widgets/ProAnalytics.h"
 #include "ui/widgets/ThemeHelpers.h"
 
@@ -162,17 +164,9 @@ void PortfolioScreen::build_ui() {
         update_content_state();
     });
     connect(command_bar_, &PortfolioCommandBar::backtest_requested, this, [this]() {
-        if (current_summary_.holdings.isEmpty())
+        const QJsonObject config = portfolio_backtest_config(current_summary_);
+        if (config.isEmpty())
             return;
-        QJsonArray symbols, weights;
-        for (const auto& h : current_summary_.holdings) {
-            symbols.append(h.symbol);
-            weights.append(h.weight / 100.0);
-        }
-        QJsonObject config;
-        config["symbols"] = symbols;
-        config["weights"] = weights;
-        config["initialCapital"] = current_summary_.total_market_value;
         services::backtest::BacktestingService::instance().set_pending_portfolio_config(config);
         fincept::EventBus::instance().publish("nav.switch_screen", {{"screen_id", QString("backtesting")}});
     });
@@ -184,6 +178,23 @@ void PortfolioScreen::build_ui() {
     connect(stats_ribbon_, &PortfolioStatsRibbon::window_changed, this, [this](portfolio::PerfWindow w) {
         if (summary_loaded_)
             services::PortfolioService::instance().compute_metrics(current_summary_, w);
+    });
+
+    split_notice_ = new pfmt::PortfolioNoticeBar(this);
+    record_split_btn_ = split_notice_->add_button(tr("RECORD SPLIT"));
+    settle_split_btn_ = split_notice_->add_button(tr("UNITS ARE RIGHT"));
+    settle_split_btn_->setToolTip(tr("The quantity already is what I hold today: do not ask again about this split"));
+    layout->addWidget(split_notice_);
+    connect(record_split_btn_, &QPushButton::clicked, this, [this]() {
+        const auto found = services::PortfolioService::instance().split_findings(selected_id_);
+        if (!found.isEmpty())
+            services::PortfolioService::instance().record_split(
+                selected_id_, found.first().symbol, found.first().factor, found.first().date.toString(Qt::ISODate));
+    });
+    connect(settle_split_btn_, &QPushButton::clicked, this, [this]() {
+        const auto found = services::PortfolioService::instance().split_findings(selected_id_);
+        if (!found.isEmpty())
+            services::PortfolioService::instance().settle_split(selected_id_, found.first());
     });
 
     // Content stack
@@ -300,9 +311,8 @@ void PortfolioScreen::build_ui() {
     });
     connect(command_bar_, &PortfolioCommandBar::import_requested, this, [this]() {
         ImportPortfolioDialog dlg(portfolios_, this);
-        if (dlg.exec() == QDialog::Accepted) {
-            services::PortfolioService::instance().import_json(dlg.file_path(), dlg.mode(), dlg.merge_target_id());
-        }
+        if (dlg.exec() == QDialog::Accepted)
+            run_import(dlg.file_path(), dlg.mode(), dlg.merge_target_id());
     });
     auto open_insights = [this](PortfolioInsightsPanel::Tab tab) {
         if (!summary_loaded_)
@@ -335,48 +345,6 @@ void PortfolioScreen::build_ui() {
                                      tr("Could not export the portfolio to:\n%1\n\n%2").arg(file_path, error));
             });
 
-    // Wire import completion
-    connect(&services::PortfolioService::instance(), &services::PortfolioService::import_complete, this,
-            [this](portfolio::ImportResult result) {
-                if (result.portfolio_id.isEmpty() && !result.details.isEmpty()) {
-                    // The database refused the import: the file format is not the problem.
-                    show_failure(tr("Portfolio Import Failed"), result.errors.join("\n"), result.details);
-                    return;
-                }
-                if (result.portfolio_id.isEmpty()) {
-                    QString detail =
-                        result.errors.isEmpty() ? tr("Import failed with no details.") : result.errors.join("\n");
-                    QMessageBox::warning(
-                        this, tr("Portfolio Import Failed"),
-                        tr("Could not import the portfolio.\n\n") + detail +
-                            tr("\n\nAccepted formats (either one):\n"
-                               "1) Terminal export — a ledger of trades:\n"
-                               "{ \"portfolio_name\": \"My Portfolio\", \"currency\": \"USD\",\n"
-                               "  \"transactions\": [ {\"date\": \"YYYY-MM-DD\", \"symbol\": \"AAPL\",\n"
-                               "     \"type\": \"BUY\" | \"SELL\" | \"DIVIDEND\", \"quantity\": 10, \"price\": 150.0} ] }\n\n"
-                               "2) Holdings snapshot — each holding becomes a BUY:\n"
-                               "{ \"name\": \"My Portfolio\", \"currency\": \"USD\",\n"
-                               "  \"holdings\": [ {\"symbol\": \"AAPL\", \"quantity\": 10, \"avg_cost\": 150.0,\n"
-                               "     \"date\": \"YYYY-MM-DD\" (optional), \"sector\": \"Technology\" (optional)} ] }"));
-                    return;
-                }
-                on_portfolio_selected(result.portfolio_id);
-
-                // A partial import (e.g. a SELL with no matching position) used to be
-                // dropped on the floor: the new portfolio simply opened with fewer
-                // holdings than the file implied and no hint why.
-                if (!result.errors.isEmpty()) {
-                    QStringList shown = result.errors.mid(0, 10);
-                    if (result.errors.size() > 10)
-                        shown << tr("… and %1 more").arg(result.errors.size() - 10);
-                    show_failure(tr("Import Completed With Warnings"),
-                                 tr("Imported %1 transaction(s), but %2 could not be applied:\n\n%3")
-                                     .arg(result.transactions_replayed)
-                                     .arg(result.errors.size())
-                                     .arg(shown.join(QLatin1Char('\n'))),
-                                 result.details);
-                }
-            });
     mark("wiring");
     if (build_clock.elapsed() >= 150)
         LOG_DEBUG("PortfolioScreen", QStringLiteral("built in %1 ms (%2)")
@@ -396,16 +364,7 @@ PortfolioFFNView* PortfolioScreen::ensure_ffn_view() {
     connect(ffn_view_, &PortfolioFFNView::add_position_requested, this, &PortfolioScreen::on_buy_requested);
     content_stack_->addWidget(ffn_view_);
     // It missed the analytics runs before it existed: hand it the last benchmark now.
-    auto& svc = services::PortfolioService::instance();
-    const auto a = svc.last_market_analytics(selected_id_);
-    if (!a.portfolio_id.isEmpty()) {
-        const QString cut = QDate::currentDate().addYears(-1).toString(Qt::ISODate);
-        QVector<double> bench_1y;
-        for (qsizetype i = 0; i < a.benchmark_dates.size() && i < a.benchmark_closes.size(); ++i)
-            if (a.benchmark_dates.at(i) >= cut)
-                bench_1y.append(a.benchmark_closes.at(i));
-        ffn_view_->set_benchmark(a.benchmark, bench_1y, svc.risk_free_rate());
-    }
+    ffn_view_->set_benchmark(services::PortfolioService::instance().last_market_analytics(selected_id_));
     return ffn_view_;
 }
 
@@ -1024,15 +983,16 @@ void PortfolioScreen::delete_transaction_by_id(const QString& transaction_id) {
         return;
     const bool cash_only = portfolio::txn::is_cash_only(it->transaction_type);
     const QString what =
-        cash_only ? tr("%1 of %2").arg(it->transaction_type, pfmt::money(it->quantity, it->currency.isEmpty()
-                                                                                      ? pfmt::base_ccy(current_summary_)
-                                                                                      : it->currency))
-                  : tr("%1 %2 %3 @ %4").arg(it->transaction_type, pfmt::qty(it->quantity), it->symbol,
-                                            pfmt::price_sym(it->price,
-                                                            it->currency.isEmpty()
-                                                                ? core::market::currency_for_symbol(it->symbol)
-                                                                : it->currency,
-                                                            it->symbol));
+        cash_only ? tr("%1 of %2")
+                        .arg(pfmt::txn_label(it->transaction_type),
+                             pfmt::money(it->quantity,
+                                         it->currency.isEmpty() ? pfmt::base_ccy(current_summary_) : it->currency))
+                  : tr("%1 %2 %3 @ %4")
+                        .arg(pfmt::txn_label(it->transaction_type), pfmt::qty(it->quantity), it->symbol,
+                             pfmt::price_sym(it->price,
+                                             it->currency.isEmpty() ? core::market::currency_for_symbol(it->symbol)
+                                                                    : it->currency,
+                                             it->symbol));
     const auto answer = QMessageBox::question(
         this, tr("Delete Transaction"),
         tr("Delete %1 on %2?\n\nPositions, cash and history are re-derived from the remaining ledger rows. This "
@@ -1098,7 +1058,7 @@ void PortfolioScreen::apply_sector_filter(const QString& sector) {
         positions_count_label_->setText(sector.isEmpty() ? QString::number(total)
                                                          : QStringLiteral("%1 / %2").arg(shown).arg(total));
     if (sector_filter_btn_) {
-        sector_filter_btn_->setText(sector + QStringLiteral("  ✕"));
+        sector_filter_btn_->setText(i18n::catalog_text(sector) + QStringLiteral("  ✕"));
         sector_filter_btn_->setVisible(!sector.isEmpty());
     }
 }

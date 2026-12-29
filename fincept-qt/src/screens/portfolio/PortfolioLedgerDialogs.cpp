@@ -3,15 +3,18 @@
 
 #include "core/market/InstrumentCurrency.h"
 #include "screens/portfolio/PortfolioFormat.h"
+#include "screens/portfolio/TaxRulePickers.h"
 #include "services/portfolio/PortfolioLots.h"
 #include "services/portfolio/PortfolioService.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/ThemeHelpers.h"
 
+#include <QAbstractSpinBox>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDateEdit>
 #include <QDoubleSpinBox>
+#include <QEvent>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -21,6 +24,8 @@
 #include <QLocale>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QScreen>
+#include <QScrollArea>
 #include <QSpinBox>
 #include <QTableWidget>
 #include <QToolButton>
@@ -91,6 +96,15 @@ QLabel* ldg_hint(const QString& text) {
     l->setWordWrap(true);
     l->setStyleSheet(QString("color:%1; font-size:%2px;").arg(ui::colors::TEXT_TERTIARY(), ui::fonts::px(-4)));
     return l;
+}
+
+/// "-$1,005.00, €120.00": one amount per currency, those of less than a cent left out.
+QString ldg_cash_text(const QMap<QString, double>& balances, const QString& base_ccy) {
+    QStringList out;
+    for (auto it = balances.cbegin(); it != balances.cend(); ++it)
+        if (std::abs(it.value()) >= portfolio::kCashEps)
+            out << pfmt::money(it.value(), it.key());
+    return out.isEmpty() ? pfmt::money(0, base_ccy) : out.join(QStringLiteral(", "));
 }
 
 QPushButton* ldg_button(const QString& text, bool primary, const QString& accent) {
@@ -587,18 +601,32 @@ QString SplitDialog::notes() const {
 PortfolioSettingsDialog::PortfolioSettingsDialog(const portfolio::Portfolio& p, QWidget* parent)
     : QDialog(parent), p_(p) {
     setWindowTitle(tr("Portfolio Settings"));
-    setStyleSheet(ledger_dialog_qss(ui::colors::AMBER()));
+    setStyleSheet(ledger_dialog_qss(ui::colors::AMBER()) +
+                  QStringLiteral("#ldgGroupsScroll, #ldgGroups { background:transparent; border:none; }"));
     setMinimumWidth(ui::metrics::width(520));
     auto& svc = services::PortfolioService::instance();
     const QString base = p.currency.toUpper();
 
-    auto* layout = new QVBoxLayout(this);
-    layout->setContentsMargins(20, 16, 20, 16);
+    auto* outer = new QVBoxLayout(this);
+    outer->setContentsMargins(20, 16, 20, 16);
+    outer->setSpacing(10);
+    outer->addWidget(ldg_title(tr("PORTFOLIO SETTINGS — %1").arg(p.name.toUpper()), ui::colors::AMBER()));
+    outer->addWidget(ldg_hint(tr("Base (reporting) currency: %1 — %2. Every value, return and risk figure is "
+                                 "converted into it. It is fixed when the portfolio is created.")
+                                  .arg(base, ui::formatting::currency_name(base))));
+
+    // The groups scroll, so that SAVE stays in view on a small or strongly scaled screen.
+    auto* groups = new QWidget;
+    groups->setObjectName(QStringLiteral("ldgGroups"));
+    auto* layout = new QVBoxLayout(groups);
+    layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(10);
-    layout->addWidget(ldg_title(tr("PORTFOLIO SETTINGS — %1").arg(p.name.toUpper()), ui::colors::AMBER()));
-    layout->addWidget(ldg_hint(tr("Base (reporting) currency: %1 — %2. Every value, return and risk figure is "
-                                  "converted into it. It is fixed when the portfolio is created.")
-                                   .arg(base, ui::formatting::currency_name(base))));
+    auto* scroll = new QScrollArea;
+    scroll->setObjectName(QStringLiteral("ldgGroupsScroll"));
+    scroll->setWidgetResizable(true);
+    scroll->setWidget(groups);
+    groups->setAutoFillBackground(false); // setWidget() turned it on
+    outer->addWidget(scroll, 1);
 
     // ── Benchmark ────────────────────────────────────────────────────────────
     auto* bench_box = new QGroupBox(tr("Benchmark"));
@@ -690,6 +718,17 @@ PortfolioSettingsDialog::PortfolioSettingsDialog(const portfolio::Portfolio& p, 
     cash_cb_ = new QCheckBox(tr("Track cash (deposits / withdrawals are the external flows; cash counts in NAV)"));
     cash_cb_->setChecked(p.track_cash);
     form->addRow(cash_cb_);
+    cash_ = svc.cash_review(p.id);
+    cash_hint_ = ldg_hint(QString());
+    form->addRow(cash_hint_);
+    deposits_cb_ = new QCheckBox(tr("Record it as %n deposit(s), each on the day the money was needed", "",
+                                    static_cast<int>(cash_.missing.size())));
+    // Who turns tracking on has had no reason to record them so far. Where cash is tracked already, a
+    // balance below zero may be a real debt.
+    deposits_cb_->setChecked(!p.track_cash);
+    form->addRow(deposits_cb_);
+    deposits_hint_ = ldg_hint(QString());
+    form->addRow(deposits_hint_);
     lot_cb_ = new QComboBox;
     lot_cb_->addItem(tr("FIFO — first in, first out"), QStringLiteral("FIFO"));
     lot_cb_->addItem(tr("LIFO — last in, first out"), QStringLiteral("LIFO"));
@@ -701,18 +740,36 @@ PortfolioSettingsDialog::PortfolioSettingsDialog(const portfolio::Portfolio& p, 
     form->addRow(tr("Tax-lot relief:"), lot_cb_);
     lot_hint_ = ldg_hint(QString());
     form->addRow(lot_hint_);
-    lt_spin_ = new QSpinBox;
-    lt_spin_->setRange(1, 36500);
-    lt_spin_->setSuffix(tr(" days"));
-    lt_spin_->setValue(p.long_term_days > 0 ? p.long_term_days : 365);
-    form->addRow(tr("Long-term after:"), lt_spin_);
-    form->addRow(ldg_hint(tr("Lots held longer than this count as long-term gains (365 days is the US rule; "
-                             "use your jurisdiction's).")));
+    long_term_ = svc.tax_rules(p.id).long_term;
+    lt_rule_ = new pfmt::HoldingRulePicker;
+    lt_rule_->set_rule(long_term_);
+    form->addRow(tr("Long-term after more than:"), lt_rule_);
+    form->addRow(ldg_hint(tr("Which gains count as long-term depends on your country and on the asset. It only sorts "
+                             "gains here: an estimate, not tax advice.")));
     layout->addWidget(book_box);
+
+    // ── Unrealised P&L ───────────────────────────────────────────────────────
+    auto* pnl_box = new QGroupBox(tr("Unrealised P&&L of holdings in other currencies (all portfolios)"));
+    auto* pv = new QVBoxLayout(pnl_box);
+    cost_fx_cb_ = new QComboBox;
+    cost_fx_cb_->setAccessibleName(tr("Unrealised P&L of holdings in other currencies"));
+    cost_fx_cb_->addItem(tr("Price and currency moves: cost at the FX rates of the purchase days"),
+                         portfolio::cost_fx_basis_to_string(portfolio::CostFxBasis::PurchaseDate));
+    cost_fx_cb_->addItem(tr("Price moves only: cost at today's FX rate"),
+                         portfolio::cost_fx_basis_to_string(portfolio::CostFxBasis::CurrentSpot));
+    cost_fx_ = services::PortfolioService::cost_fx_basis();
+    cost_fx_cb_->setCurrentIndex(cost_fx_cb_->findData(portfolio::cost_fx_basis_to_string(cost_fx_)));
+    pv->addWidget(cost_fx_cb_);
+    pv->addWidget(
+        ldg_hint(tr("One choice for every portfolio. It changes the P&L shown for open positions, nothing else: "
+                    "tax lots, realised gains, yield on cost, reports and the value history always use the "
+                    "rates of the purchase days.")));
+    layout->addWidget(pnl_box);
+    layout->addStretch();
 
     recompute_note_ = ldg_hint(QString());
     recompute_note_->setStyleSheet(QString("color:%1; font-size:%2px;").arg(ui::colors::WARNING(), ui::fonts::px(-4)));
-    layout->addWidget(recompute_note_);
+    outer->addWidget(recompute_note_);
 
     auto* buttons = new QHBoxLayout;
     buttons->addStretch();
@@ -730,12 +787,45 @@ PortfolioSettingsDialog::PortfolioSettingsDialog(const portfolio::Portfolio& p, 
         accept();
     });
     buttons->addWidget(ok_btn_);
-    layout->addLayout(buttons);
+    outer->addLayout(buttons);
 
     connect(cash_cb_, &QCheckBox::toggled, this, [this]() { update_state(); });
+    connect(deposits_cb_, &QCheckBox::toggled, this, [this]() { update_state(); });
     connect(lot_cb_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { update_state(); });
-    connect(lt_spin_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) { update_state(); });
+    lt_rule_->changed = [this]() { update_state(); };
     update_state();
+
+    for (auto* w : groups->findChildren<QWidget*>()) {
+        if (!qobject_cast<QComboBox*>(w) && !qobject_cast<QAbstractSpinBox*>(w))
+            continue;
+        w->setFocusPolicy(Qt::StrongFocus);
+        w->installEventFilter(this);
+    }
+    fit_to_screen(scroll);
+}
+
+bool PortfolioSettingsDialog::eventFilter(QObject* watched, QEvent* event) {
+    // Scrolling past a list or a number must not change it.
+    if (event->type() == QEvent::Wheel) {
+        const auto* w = qobject_cast<QWidget*>(watched);
+        if (w && !w->hasFocus()) {
+            event->ignore();
+            return true;
+        }
+    }
+    return QDialog::eventFilter(watched, event);
+}
+
+void PortfolioSettingsDialog::fit_to_screen(const QScrollArea* groups) {
+    ensurePolished();
+    const QWidget* body = groups->widget();
+    const QMargins m = layout()->contentsMargins();
+    const int side = m.left() + m.right();
+    const int w = std::max(minimumWidth(), body->sizeHint().width() + side);
+    const int body_height = body->hasHeightForWidth() ? body->heightForWidth(w - side) : body->sizeHint().height();
+    const int rest = layout()->totalHeightForWidth(w) - groups->sizeHint().height();
+    const QScreen* shown_on = parentWidget() ? parentWidget()->screen() : screen();
+    resize(w, std::min(rest + body_height, shown_on->availableGeometry().height() * 9 / 10));
 }
 
 void PortfolioSettingsDialog::add_blend_row(const QString& symbol, double weight_pct) {
@@ -817,12 +907,41 @@ void PortfolioSettingsDialog::update_state() {
         lot_hint_->setText(tr("Decides which purchase a sale is matched with — and so the realised gain and its "
                               "short / long-term split. No transaction is changed."));
 
+    const QString base = p_.currency.toUpper();
+    const bool tracked = cash_cb_->isChecked(), short_of_money = tracked && !cash_.missing.isEmpty();
+    cash_hint_->setVisible(tracked);
+    deposits_cb_->setVisible(short_of_money);
+    deposits_hint_->setVisible(add_missing_deposits());
+    const QString compare =
+        tr("If your account shows another amount, record the difference as a deposit or a withdrawal "
+           "(CASH).");
+    QString cash = tr("Cash by the ledger today: %1.").arg(ldg_cash_text(cash_.balances, base)) + QLatin1Char(' ');
+    if (short_of_money) {
+        QMap<QString, double> total;
+        for (const auto& m : cash_.missing)
+            total[m.currency] += m.amount;
+        cash += tr("Money that was spent but never recorded as coming in: %1. Until it is recorded it counts as "
+                   "borrowed: it lowers the portfolio's value, and returns are measured on what is left.")
+                    .arg(ldg_cash_text(total, base));
+    } else {
+        cash += compare;
+    }
+    cash_hint_->setText(cash);
+    QString with_deposits =
+        tr("Cash with these deposits: %1.").arg(ldg_cash_text(cash_.funded, base)) + QLatin1Char(' ') + compare;
+    if (cash_.exchange_possible)
+        with_deposits += QLatin1Char(' ') + tr("Money left in another currency is not used for them: if you exchanged "
+                                               "some, record that part as a withdrawal.");
+    deposits_hint_->setText(with_deposits);
+
     QStringList recompute;
+    if (add_missing_deposits())
+        recompute << tr("%n deposit(s) are added to the ledger", "", static_cast<int>(cash_.missing.size()));
     if (cash_cb_->isChecked() != p_.track_cash)
         recompute << tr("cash tracking changes what NAV includes and which rows are flows — the NAV history is "
                         "replayed");
     if (method != portfolio::lot_method_key(portfolio::lot_method_from_key(p_.lot_method)) ||
-        lt_spin_->value() != p_.long_term_days)
+        !(lt_rule_->rule() == long_term_))
         recompute << tr("realised gains and tax lots are recomputed");
     recompute_note_->setText(recompute.isEmpty() ? QString()
                                                  : tr("On save: %1. Your transactions are not modified.")
@@ -842,11 +961,18 @@ std::optional<double> PortfolioSettingsDialog::risk_free_override() const {
 bool PortfolioSettingsDialog::track_cash() const {
     return cash_cb_->isChecked();
 }
+bool PortfolioSettingsDialog::add_missing_deposits() const {
+    return cash_cb_->isChecked() && !cash_.missing.isEmpty() && deposits_cb_->isChecked();
+}
 QString PortfolioSettingsDialog::lot_method() const {
     return lot_cb_->currentData().toString();
 }
-int PortfolioSettingsDialog::long_term_days() const {
-    return lt_spin_->value();
+portfolio::HoldingRule PortfolioSettingsDialog::long_term() const {
+    return lt_rule_->rule();
+}
+std::optional<portfolio::CostFxBasis> PortfolioSettingsDialog::cost_fx_change() const {
+    const auto chosen = portfolio::cost_fx_basis_from_string(cost_fx_cb_->currentData().toString());
+    return chosen == cost_fx_ ? std::nullopt : std::optional(chosen);
 }
 
 } // namespace fincept::screens

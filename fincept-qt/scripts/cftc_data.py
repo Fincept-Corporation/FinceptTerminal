@@ -19,6 +19,43 @@ except ImportError:  # scripts dir not on sys.path (unusual launcher)
 import fincept_connector as fc
 
 
+# The trader classes of each report under the CFTC's own names: key, name, columns with the long and the
+# short positions. The classes of one report are not those of another, so they are never merged.
+TRADER_CLASSES = {
+    "legacy": (
+        ("non_commercial", "Non-commercial", "noncomm_positions_long_all", "noncomm_positions_short_all"),
+        ("commercial", "Commercial", "comm_positions_long_all", "comm_positions_short_all"),
+    ),
+    "disaggregated": (
+        ("managed_money", "Managed money", "m_money_positions_long_all", "m_money_positions_short_all"),
+        ("producer_merchant", "Producers and merchants", "prod_merc_positions_long", "prod_merc_positions_short"),
+        ("swap_dealers", "Swap dealers", "swap_positions_long_all", "swap_positions_short_all"),
+        ("other_reportables", "Other reportables", "other_rept_positions_long", "other_rept_positions_short"),
+    ),
+    "tff": (
+        ("leveraged_funds", "Leveraged funds", "lev_money_positions_long", "lev_money_positions_short"),
+        ("dealers", "Dealers", "dealer_positions_long_all", "dealer_positions_short_all"),
+        ("asset_managers", "Asset managers", "asset_mgr_positions_long", "asset_mgr_positions_short"),
+        ("other_reportables", "Other reportables", "other_rept_positions_long", "other_rept_positions_short"),
+    ),
+    "supplemental": (
+        ("non_commercial", "Non-commercial excluding index traders",
+         "ncomm_postions_long_all_nocit", "ncomm_postions_short_all_nocit"),  # the CFTC's spelling
+        ("commercial", "Commercial excluding index traders",
+         "comm_positions_long_all_nocit", "comm_positions_short_all_nocit"),
+        ("index_traders", "Index traders", "cit_positions_long_all", "cit_positions_short_all"),
+    ),
+}
+_NON_REPORTABLE = ("non_reportable", "Non-reportable", "nonrept_positions_long_all", "nonrept_positions_short_all")
+
+# (hedging class, speculating class) of each report, for the answers with a commercial and a
+# non-commercial side
+_SIDES = {
+    "legacy": ("commercial", "non_commercial"), "disaggregated": ("producer_merchant", "managed_money"),
+    "tff": ("dealers", "leveraged_funds"), "supplemental": ("commercial", "non_commercial"),
+}
+
+
 class CFTCError:
     """Custom error class for CFTC API errors"""
     def __init__(self, endpoint: str, error: str, status_code: Optional[int] = None):
@@ -45,7 +82,7 @@ class CFTCDataWrapper:
         self.app_token = app_token or os.environ.get('CFTC_APP_TOKEN', '')
         self.session = requests.Session()
         self.session.headers.update({
-            'User-Agent': 'Fincept Terminal - financial analysis tool (support@fincept.in)',
+            'User-Agent': 'Fincept Terminal - financial analysis tool (support@finceptterminal.ai)',
             'Accept': 'application/json'
         })
 
@@ -65,7 +102,7 @@ class CFTCDataWrapper:
             "legacy": "Legacy reports with commercial, non-commercial and non-reportable classifications",
             "disaggregated": "Disaggregated reports with Producer/Merchant, Swap Dealers, Managed Money classifications",
             "financial": "Traders in Financial Futures (TFF) reports for financial contracts",
-            "supplemental": "Supplemental reports for additional market information"
+            "supplemental": "Supplemental reports for 13 agricultural markets, with index traders shown separately"
         }
 
         # Sample COT contract codes (curated from the full list)
@@ -124,6 +161,12 @@ class CFTCDataWrapper:
             "us_dollar_index": "098662"
         }
 
+        # Markets of the financial (TFF) report; the disaggregated one covers physical commodities only
+        self.financial_codes = {self.cot_codes[k] for k in (
+            "euro", "jpy", "british_pound", "swiss_franc", "canadian_dollar", "australian_dollar",
+            "s&p_500", "nasdaq_100", "dow_jones", "nikkei", "vix", "treasury_bonds", "treasury_notes_2y",
+            "treasury_notes_5y", "treasury_notes_10y", "fed_funds", "bitcoin", "ether", "us_dollar_index")}
+
         # Common market codes and names for search
         self.market_mappings = {
             "gold": ["GOLD", "088691"],
@@ -131,7 +174,7 @@ class CFTCDataWrapper:
             "crude": ["CRUDE OIL", "067651"],
             "wti": ["WTI-PHYSICAL", "067651"],
             "brent": ["BRENT LAST DAY", "06765T"],
-            "natural_gas": ["HENRY HUB", "02365B"],
+            "natural_gas": ["NAT GAS NYME", "023651"],
             "corn": ["CORN", "002602"],
             "wheat": ["WHEAT-SRW", "001602"],
             "s&p": ["E-MINI S&P 500", "13874A"],
@@ -149,29 +192,20 @@ class CFTCDataWrapper:
             "dollar": ["USD INDEX", "098662"]
         }
 
-    def _make_request(self, url: str) -> Dict[str, Any]:
-        """Make HTTP request with proper error handling"""
+    def _make_request(self, resource_id: str, params: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Rows of one CFTC dataset; a failure raises with a plain message (never the app token)."""
+        # The token travels as a header: in the URL it would be part of every error message
+        headers = {"X-App-Token": self.app_token} if self.app_token else {}
         try:
-            # Add app token if available
-            if self.app_token:
-                separator = "&" if "?" in url else "?"
-                url = f"{url}{separator}$$app_token={self.app_token}"
-
-            response = self.session.get(url, timeout=30)
+            response = self.session.get(f"{self.base_url}/resource/{resource_id}.json", params=params,
+                                        headers=headers, timeout=30)
             response.raise_for_status()
-
             data = response.json()
-
-            # Check for API errors
-            if isinstance(data, dict) and "error" in data:
-                raise Exception(f"CFTC API error: {data['error']}")
-
-            return data
-
         except requests.exceptions.RequestException as e:
-            raise Exception(f"HTTP request failed: {str(e)}")
-        except json.JSONDecodeError as e:
-            raise Exception(f"JSON decode error: {str(e)}")
+            raise RuntimeError(fc.request_error("CFTC", e, "CFTC_APP_TOKEN", self.app_token)) from None
+        if isinstance(data, dict):
+            raise RuntimeError(f"CFTC API error: {data.get('message') or data.get('error') or 'unexpected answer'}")
+        return data
 
     def _format_date(self, date_str: str) -> str:
         """Format date string to CFTC format (YYYY-MM-DD)"""
@@ -191,20 +225,26 @@ class CFTCDataWrapper:
                 date_obj = pd.to_datetime(date_str)
                 return date_obj.strftime('%Y-%m-%d')
 
-        except:
+        except (ValueError, TypeError, AttributeError):
             return date_str
 
-    def _safe_int(self, value) -> int:
-        """Safely convert value to integer"""
-        if value is None:
-            return 0
+    @staticmethod
+    def _contracts(value) -> Optional[int]:
+        """A number of contracts; None when the report has none"""
         try:
-            if isinstance(value, str):
-                # Remove commas and convert
-                return int(value.replace(',', ''))
-            return int(value)
-        except (ValueError, TypeError):
-            return 0
+            return int(str(value).replace(',', ''))
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _report(report_type: str) -> str:
+        """Key of a report in TRADER_CLASSES"""
+        key = (report_type or "").lower()
+        return "tff" if key == "financial" else key
+
+    def _detailed_report(self, identifier: str) -> str:
+        """The report with the finest trader classes that covers a market"""
+        return "financial" if self._build_search_query(identifier) in self.financial_codes else "disaggregated"
 
     def _build_search_query(self, identifier: str) -> str:
         """Build search query for CFTC identifier"""
@@ -214,14 +254,13 @@ class CFTCDataWrapper:
         # Curated identifiers resolve to the exact CFTC contract-market code. A name search
         # ("GOLD") also matches micro/mini variants, which interleave with the main contract
         # on every report date and corrupt "latest report" / net-position calculations.
-        identifier_lower = identifier.lower()
+        identifier_lower = identifier.strip().lower().replace(" ", "_")
         if identifier_lower in self.cot_codes:
             return self.cot_codes[identifier_lower]
 
         # Check if identifier is in our mappings
         if identifier_lower in self.market_mappings:
-            # Use the exact market name from mappings
-            return self.market_mappings[identifier_lower][0]
+            return self.market_mappings[identifier_lower][1]
 
         # Check if identifier is a 6-digit code
         if identifier.isdigit() and len(identifier) == 6:
@@ -255,9 +294,8 @@ class CFTCDataWrapper:
             end_formatted = self._format_date(end_date)
 
             # Build report type
-            report_type_key = report_type.lower()
-            if report_type_key == "financial":
-                report_type_key = "tff"
+            report = self._report(report_type)
+            report_type_key = report
 
             # Add futures_only/combined suffix
             if report_type_key != "supplemental":
@@ -268,7 +306,8 @@ class CFTCDataWrapper:
 
             # Validate report type
             if report_type_key not in self.reports_dict:
-                return {"error": CFTCError("cot_data", f"Invalid report type: {report_type}").to_dict()}
+                return {"error": CFTCError("cot_data", f"Invalid report type: {report_type}. Use legacy, disaggregated, "
+                                                       "financial or supplemental.").to_dict(), "code": "bad_args"}
 
             # Build base URL
             resource_id = self.reports_dict[report_type_key]
@@ -277,21 +316,24 @@ class CFTCDataWrapper:
             where_clause = f"Report_Date_as_YYYY_MM_DD between '{start_formatted}' AND '{end_formatted}'"
 
             # Add search filter if identifier is provided
-            search_query = self._build_search_query(identifier)
+            search_query = self._build_search_query(identifier).replace("'", "''")
             if search_query and search_query != "all":
                 where_clause += f" AND (UPPER(contract_market_name) like UPPER('{search_query}') OR UPPER(commodity) like UPPER('{search_query}') OR UPPER(cftc_contract_market_code) like UPPER('{search_query}') OR UPPER(commodity_group_name) like UPPER('{search_query}') OR UPPER(commodity_subgroup_name) like UPPER('{search_query}'))"
 
-            # URL encode the where clause
-            import urllib.parse
-            encoded_where = urllib.parse.quote(where_clause)
-
-            base_url = f"{self.base_url}/resource/{resource_id}.json?$limit={limit}&$where={encoded_where}&$order=Report_Date_as_YYYY_MM_DD%20ASC"
-
-            # Make request
-            data = self._make_request(base_url)
+            # Newest first, so that the limit cuts off the oldest reports and never the latest one
+            data = self._make_request(resource_id, {"$limit": limit, "$where": where_clause,
+                                                    "$order": "Report_Date_as_YYYY_MM_DD DESC"})
 
             if not data:
-                return {"error": CFTCError("cot_data", f"No COT data found for identifier: {identifier}").to_dict()}
+                message = (f"The CFTC's {report_type} report has no positions for '{identifier}' between "
+                           f"{start_formatted} and {end_formatted}.")
+                if report in ("disaggregated", "supplemental"):
+                    message += " It covers commodities only: ask for the 'financial' or the 'legacy' report."
+                elif report == "tff":
+                    message += " It covers financial markets only: ask for the 'disaggregated' or the 'legacy' report."
+                return {"error": CFTCError("cot_data", message).to_dict(), "code": "no_data"}
+            truncated = len(data) >= int(limit)
+            data.reverse()
 
             # Process and clean data
             processed_data = []
@@ -307,12 +349,6 @@ class CFTCDataWrapper:
                         if clean_key == "report_date_as_yyyy_mm_dd":
                             # Clean up date
                             clean_record[clean_key] = value.split("T")[0] if "T" in value else value
-                        elif clean_key.startswith("pct_"):
-                            # Convert percentage strings to decimal
-                            try:
-                                clean_record[clean_key] = float(value) / 100
-                            except:
-                                clean_record[clean_key] = value
                         else:
                             clean_record[clean_key] = value
                     elif value is not None:
@@ -327,6 +363,14 @@ class CFTCDataWrapper:
             return {
                 "success": True,
                 "data": processed_data,
+                # what the position columns of this report hold; the last class is the unidentified rest
+                "trader_classes": [{"key": key, "name": name, "long": long_column, "short": short_column}
+                                   for key, name, long_column, short_column in
+                                   TRADER_CLASSES[report] + (_NON_REPORTABLE,)],
+                "speculators": _SIDES[report][1],
+                "unit": "contracts",
+                "note": "Futures only" if futures_only else "Futures and options combined",
+                "truncated": truncated,
                 "parameters": {
                     "identifier": identifier,
                     "report_type": report_type,
@@ -341,43 +385,39 @@ class CFTCDataWrapper:
             return {"error": CFTCError("cot_data", str(e)).to_dict()}
 
     def search_cot_markets(self, query: str) -> Dict[str, Any]:
-        """Search for available COT markets"""
+        """Search the markets of the CFTC's reports by name, commodity or code"""
         try:
             if not query:
                 return {"error": CFTCError("cot_search", "Search query is required").to_dict()}
 
-            query_lower = query.lower()
+            code = self._build_search_query(query)  # a curated name ("wti") finds its contract
+            text = query.strip().replace("'", "''")
+            since = (datetime.now() - timedelta(days=60)).strftime("%Y-%m-%d")
+            columns = ("cftc_contract_market_code, contract_market_name, market_and_exchange_names, "
+                       "commodity_group_name, commodity_subgroup_name")
+            rows = self._make_request(self.reports_dict["legacy_combined"], {
+                "$select": f"{columns}, max(report_date_as_yyyy_mm_dd) AS last_report, max(open_interest_all) AS oi",
+                "$where": f"report_date_as_yyyy_mm_dd > '{since}' AND (UPPER(market_and_exchange_names) like "
+                          f"UPPER('%{text}%') OR UPPER(commodity_name) like UPPER('%{text}%') OR "
+                          f"UPPER(cftc_contract_market_code) like UPPER('{code.replace(chr(39), chr(39) * 2)}'))",
+                "$group": columns, "$order": "oi DESC", "$limit": 200})
+
+            if not rows:
+                return {"error": CFTCError("cot_search", f"No markets found for query: {query}").to_dict(),
+                        "code": "no_data"}
+
+            keys = {v: k for k, v in reversed(self.cot_codes.items())}
             results = []
-
-            # Search through our market mappings
-            for key, (name, code) in self.market_mappings.items():
-                if (query_lower in key.lower() or
-                    query_lower in name.lower() or
-                    query_lower == code.lower() or
-                    name.lower().startswith(query_lower) or
-                    key.lower().startswith(query_lower)):
-
-                    # Try to categorize the market
-                    category = "other"
-                    if code.startswith("0"):
-                        category = "commodities"
-                    elif code.startswith("1"):
-                        category = "financial"
-                    elif code.startswith("2"):
-                        category = "energy"
-                    elif code.startswith("3"):
-                        category = "metals"
-
-                    results.append({
-                        "search_key": key,
-                        "cftc_code": code,
-                        "market_name": name,
-                        "category": category,
-                        "description": f"{name} ({code})"
-                    })
-
-            if not results:
-                return {"error": CFTCError("cot_search", f"No markets found for query: {query}").to_dict()}
+            for row in rows:
+                market, name = row.get("cftc_contract_market_code", ""), row.get("market_and_exchange_names", "")
+                results.append({
+                    "search_key": keys.get(market, market),
+                    "cftc_code": market,
+                    "market_name": name,
+                    "category": (row.get("commodity_subgroup_name") or row.get("commodity_group_name") or "").capitalize(),
+                    "last_report": str(row.get("last_report", "")).split("T")[0],
+                    "description": f"{name} ({market})"
+                })
 
             return {
                 "success": True,
@@ -410,154 +450,131 @@ class CFTCDataWrapper:
 
     # MARKET SENTIMENT ANALYSIS ENDPOINTS
 
-    def _normalise_positions(self, record: Dict[str, Any]) -> Dict[str, int]:
-        """Map one COT record of any report type to commercial / speculator / non-reportable ints.
+    def _positions(self, record: Dict[str, Any], report: str) -> List[Dict[str, Any]]:
+        """Long, short and net contracts of every trader class of one COT record; a class the record
+        has no figures for keeps None"""
+        out = []
+        for key, name, long_column, short_column in TRADER_CLASSES[report] + (_NON_REPORTABLE,):
+            long_, short_ = self._contracts(record.get(long_column)), self._contracts(record.get(short_column))
+            known = long_ is not None and short_ is not None
+            out.append({"key": key, "name": name, "long": long_, "short": short_,
+                        "net": long_ - short_ if known else None})
+        return out
 
-        Column names are CFTC's own and differ per report:
-          legacy        comm_positions_*    (hedgers)  / noncomm_positions_*  (speculators)
-          disaggregated prod_merc_positions_* (hedgers) / m_money_positions_*  (speculators)
-          financial     dealer_positions_*  (dealers)  / lev_money_positions_* (speculators)
-        """
-        def pick(*names: str) -> int:
-            for name in names:
-                if record.get(name) not in (None, ""):
-                    return self._safe_int(record.get(name))
-            return 0
+    def _latest_reports(self, identifier: str, report_type: Optional[str], days: int, endpoint: str) -> Dict[str, Any]:
+        """The newest reports of ONE market, newest first; {"error": ...} otherwise"""
+        if not identifier:
+            return {"error": CFTCError(endpoint, "Name a market, e.g. gold, crude_oil, euro or a CFTC code").to_dict(),
+                    "code": "bad_args"}
+        report_type = report_type or self._detailed_report(identifier)
+        result = self.get_cot_data(identifier=identifier, report_type=report_type, limit=1000,
+                                   start_date=(datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d"))
+        if not result.get("success"):
+            return result
+        rows = result["data"][::-1]
+        # A name can match several contracts of a report date: their positions are not one series
+        markets = {r.get("cftc_contract_market_code"): r.get("market_and_exchange_names", "") for r in rows}
+        if len(markets) > 1:
+            listed = "; ".join(f"{code} {name}" for code, name in list(markets.items())[:8])
+            return {"error": CFTCError(endpoint, f"'{identifier}' matches {len(markets)} markets. Ask for one of them by "
+                                                 f"its code: {listed}{' ...' if len(markets) > 8 else ''}").to_dict(),
+                    "code": "bad_args"}
+        return {"success": True, "data": rows, "report": self._report(report_type), "report_type": report_type,
+                "note": result["note"]}
 
-        return {
-            "open_interest": pick("open_interest_all"),
-            "comm_long": pick("comm_positions_long_all", "comm_long_all", "prod_merc_positions_long",
-                              "prod_merc_positions_long_all", "dealer_positions_long_all"),
-            "comm_short": pick("comm_positions_short_all", "comm_short_all", "prod_merc_positions_short",
-                               "prod_merc_positions_short_all", "dealer_positions_short_all"),
-            "noncomm_long": pick("noncomm_positions_long_all", "noncomm_long_all", "m_money_positions_long_all",
-                                 "lev_money_positions_long"),
-            "noncomm_short": pick("noncomm_positions_short_all", "noncomm_short_all", "m_money_positions_short_all",
-                                  "lev_money_positions_short"),
-            "nonrept_long": pick("nonrept_positions_long_all", "nonreportable_long_all"),
-            "nonrept_short": pick("nonrept_positions_short_all", "nonreportable_short_all"),
-        }
+    @staticmethod
+    def _side(classes: List[Dict[str, Any]], key: str) -> Dict[str, Any]:
+        return dict(next(c for c in classes if c["key"] == key))
 
-    def analyze_market_sentiment(self, identifier: str, report_type: str = "disaggregated") -> Dict[str, Any]:
+    @staticmethod
+    def _direction(value: Optional[float], up: str, down: str, none: str) -> str:
+        return "unknown" if value is None else up if value > 0 else down if value < 0 else none
+
+    def analyze_market_sentiment(self, identifier: str, report_type: Optional[str] = None) -> Dict[str, Any]:
         """Analyze market sentiment from COT data"""
         try:
-            # Get recent COT data
-            cot_result = self.get_cot_data(
-                identifier=identifier,
-                report_type=report_type,
-                start_date=(datetime.now() - timedelta(days=90)).strftime("%Y-%m-%d"),
-                limit=20
-            )
-
-            if not cot_result.get("success"):
-                return cot_result
-
-            cot_data = cot_result["data"]
-            if not cot_data:
-                return {"error": CFTCError("market_sentiment", f"No COT data available for sentiment analysis: {identifier}").to_dict()}
-
-            # Sort by date (most recent first)
-            cot_data.sort(key=lambda x: x.get("report_date_as_yyyy_mm_dd", ""), reverse=True)
-
-            # Get most recent data
+            found = self._latest_reports(identifier, report_type, 90, "market_sentiment")
+            if not found.get("success"):
+                return found
+            cot_data, report = found["data"], found["report"]
             latest_data = cot_data[0]
             previous_data = cot_data[1] if len(cot_data) > 1 else None
 
-            # Socrata returns every number as a string and the column names differ per report
-            # type, so normalise both records to ints before doing any arithmetic.
-            latest = self._normalise_positions(latest_data)
-            previous = self._normalise_positions(previous_data) if previous_data else None
+            classes = self._positions(latest_data, report)
+            open_interest = self._contracts(latest_data.get("open_interest_all"))
+            change_in_oi = None
+            if previous_data:
+                for now, before in zip(classes, self._positions(previous_data, report)):
+                    for side in ("long", "short", "net"):
+                        if now[side] is not None and before[side] is not None:
+                            now[f"{side}_change"] = now[side] - before[side]
+                previous_oi = self._contracts(previous_data.get("open_interest_all"))
+                if open_interest is not None and previous_oi is not None:
+                    change_in_oi = open_interest - previous_oi
 
-            # Calculate sentiment metrics
+            hedgers, speculators = (self._side(classes, key) for key in _SIDES[report])
+            rest = self._side(classes, "non_reportable")
             sentiment_analysis = {
                 "latest_report": latest_data.get("report_date_as_yyyy_mm_dd"),
+                "previous_report": previous_data.get("report_date_as_yyyy_mm_dd") if previous_data else None,
                 "market_name": latest_data.get("market_and_exchange_names", ""),
-                "open_interest": latest["open_interest"],
-                "change_in_oi": 0,
-                "commercial_positions": {
-                    "long": latest["comm_long"],
-                    "short": latest["comm_short"],
-                    "net": latest["comm_long"] - latest["comm_short"]
-                },
-                "non_commercial_positions": {
-                    "long": latest["noncomm_long"],
-                    "short": latest["noncomm_short"],
-                    "net": latest["noncomm_long"] - latest["noncomm_short"]
-                },
-                "non_reportable_positions": {
-                    "long": latest["nonrept_long"],
-                    "short": latest["nonrept_short"]
-                }
+                "open_interest": open_interest,
+                "change_in_oi": change_in_oi,
+                "commercial_positions": hedgers,
+                "non_commercial_positions": speculators,
+                "non_reportable_positions": rest,
+                "trader_classes": classes,
             }
 
-            # Calculate week-over-week changes if previous data exists
-            if previous:
-                sentiment_analysis["change_in_oi"] = latest["open_interest"] - previous["open_interest"]
-                sentiment_analysis["commercial_positions"]["long_change"] = latest["comm_long"] - previous["comm_long"]
-                sentiment_analysis["commercial_positions"]["short_change"] = latest["comm_short"] - previous["comm_short"]
-                sentiment_analysis["non_commercial_positions"]["long_change"] = latest["noncomm_long"] - previous["noncomm_long"]
-                sentiment_analysis["non_commercial_positions"]["short_change"] = latest["noncomm_short"] - previous["noncomm_short"]
+            if open_interest:
+                for name, side in (("commercial", hedgers), ("non_commercial", speculators), ("non_reportable", rest)):
+                    if side["long"] is not None:
+                        sentiment_analysis[f"{name}_long_pct"] = side["long"] / open_interest * 100
 
-            # Calculate sentiment scores
-            total_oi = sentiment_analysis["open_interest"]
-            if total_oi > 0:
-                sentiment_analysis["commercial_long_pct"] = (sentiment_analysis["commercial_positions"]["long"] / total_oi) * 100
-                sentiment_analysis["non_commercial_long_pct"] = (sentiment_analysis["non_commercial_positions"]["long"] / total_oi) * 100
-                sentiment_analysis["non_reportable_long_pct"] = (sentiment_analysis["non_reportable_positions"]["long"] / total_oi) * 100
-
-            # Determine overall sentiment
-            net_commercial = sentiment_analysis["commercial_positions"]["net"]
-            net_non_commercial = sentiment_analysis["non_commercial_positions"]["net"]
-            oi_change_pct = (sentiment_analysis["change_in_oi"] / total_oi * 100) if total_oi > 0 else 0
+            # Relative to the week before, as every growth rate
+            oi_change_pct = None
+            if change_in_oi is not None and open_interest - change_in_oi > 0:
+                oi_change_pct = change_in_oi / (open_interest - change_in_oi) * 100
 
             sentiment_analysis["overall_sentiment"] = {
-                "commercial_bias": "bullish" if net_commercial > 0 else "bearish",
-                "non_commercial_bias": "bullish" if net_non_commercial > 0 else "bearish",
-                "oi_trend": "increasing" if oi_change_pct > 0 else "decreasing",
-                "activity_level": "high" if abs(oi_change_pct) > 5 else "moderate" if abs(oi_change_pct) > 1 else "low"
+                "commercial_bias": self._direction(hedgers["net"], "bullish", "bearish", "neutral"),
+                "non_commercial_bias": self._direction(speculators["net"], "bullish", "bearish", "neutral"),
+                "oi_trend": self._direction(change_in_oi, "increasing", "decreasing", "unchanged"),
+                "activity_level": ("unknown" if oi_change_pct is None else "high" if abs(oi_change_pct) > 5
+                                   else "moderate" if abs(oi_change_pct) > 1 else "low")
             }
 
             return {
                 "success": True,
                 "data": sentiment_analysis,
+                "unit": "contracts",
+                "note": found["note"],
                 "parameters": {
                     "identifier": identifier,
-                    "report_type": report_type
+                    "report_type": found["report_type"]
                 }
             }
 
         except Exception as e:
             return {"error": CFTCError("market_sentiment", str(e)).to_dict()}
 
-    def get_position_summary(self, identifier: str, report_type: str = "disaggregated") -> Dict[str, Any]:
+    def get_position_summary(self, identifier: str, report_type: Optional[str] = None) -> Dict[str, Any]:
         """Get summary of current positions for a market"""
         try:
-            # Get latest COT data
-            cot_result = self.get_cot_data(
-                identifier=identifier,
-                report_type=report_type,
-                start_date=(datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d"),
-                limit=20
-            )
+            found = self._latest_reports(identifier, report_type, 30, "position_summary")
+            if not found.get("success"):
+                return found
+            latest_data = found["data"][0]
+            open_interest = self._contracts(latest_data.get("open_interest_all"))
 
-            if not cot_result.get("success"):
-                return cot_result
+            def with_share(position: Dict[str, Any]) -> Dict[str, Any]:
+                position["pct_of_oi"] = {
+                    side: position[side] / open_interest * 100 if open_interest and position[side] is not None else None
+                    for side in ("long", "short")}
+                return position
 
-            cot_data = cot_result["data"]
-            if not cot_data:
-                return {"error": CFTCError("position_summary", f"No position data available: {identifier}").to_dict()}
-
-            # Most recent report first: the query returns the oldest first, so cot_data[0] was the
-            # report of about a month ago. Socrata returns every number as a string and the column
-            # names differ per report type (this read legacy names only and divided an int by a
-            # string), so normalise to ints the way analyze_market_sentiment does.
-            cot_data.sort(key=lambda x: x.get("report_date_as_yyyy_mm_dd", ""), reverse=True)
-            latest_data = cot_data[0]
-            latest = self._normalise_positions(latest_data)
-            open_interest = latest["open_interest"]
-
-            def pct_of_oi(value: int) -> Optional[float]:
-                return (value / open_interest) * 100 if open_interest > 0 else None
+            classes = [with_share(c) for c in self._positions(latest_data, found["report"])]
+            hedgers, speculators = (self._side(classes, key) for key in _SIDES[found["report"]])
 
             # Build position summary
             summary = {
@@ -565,41 +582,21 @@ class CFTCDataWrapper:
                 "market_name": latest_data.get("market_and_exchange_names", ""),
                 "open_interest": open_interest,
                 "positions": {
-                    "commercial": {
-                        "long": latest["comm_long"],
-                        "short": latest["comm_short"],
-                        "net": latest["comm_long"] - latest["comm_short"],
-                        "pct_of_oi": {
-                            "long": pct_of_oi(latest["comm_long"]),
-                            "short": pct_of_oi(latest["comm_short"])
-                        }
-                    },
-                    "non_commercial": {
-                        "long": latest["noncomm_long"],
-                        "short": latest["noncomm_short"],
-                        "net": latest["noncomm_long"] - latest["noncomm_short"],
-                        "pct_of_oi": {
-                            "long": pct_of_oi(latest["noncomm_long"]),
-                            "short": pct_of_oi(latest["noncomm_short"])
-                        }
-                    },
-                    "non_reportable": {
-                        "long": latest["nonrept_long"],
-                        "short": latest["nonrept_short"],
-                        "pct_of_oi": {
-                            "long": pct_of_oi(latest["nonrept_long"]),
-                            "short": pct_of_oi(latest["nonrept_short"])
-                        }
-                    }
-                }
+                    "commercial": hedgers,
+                    "non_commercial": speculators,
+                    "non_reportable": self._side(classes, "non_reportable")
+                },
+                "trader_classes": classes
             }
 
             return {
                 "success": True,
                 "data": summary,
+                "unit": "contracts",
+                "note": found["note"],
                 "parameters": {
                     "identifier": identifier,
-                    "report_type": report_type
+                    "report_type": found["report_type"]
                 }
             }
 
@@ -608,7 +605,7 @@ class CFTCDataWrapper:
 
     # COMPREHENSIVE DATA ENDPOINTS
 
-    def get_comprehensive_cot_overview(self, identifiers: List[str] = None, report_type: str = "disaggregated") -> Dict[str, Any]:
+    def get_comprehensive_cot_overview(self, identifiers: List[str] = None, report_type: Optional[str] = None) -> Dict[str, Any]:
         """Get comprehensive COT overview for multiple markets"""
         try:
             if not identifiers:
@@ -647,63 +644,53 @@ class CFTCDataWrapper:
         except Exception as e:
             return {"error": CFTCError("comprehensive_cot_overview", str(e)).to_dict()}
 
-    def get_cot_historical_trend(self, identifier: str, report_type: str = "disaggregated",
+    def get_cot_historical_trend(self, identifier: str, report_type: Optional[str] = None,
                                 period: int = 52) -> Dict[str, Any]:
         """Get historical COT trend data for analysis"""
         try:
-            # Get historical data
-            cot_result = self.get_cot_data(
-                identifier=identifier,
-                report_type=report_type,
-                start_date=(datetime.now() - timedelta(weeks=period)).strftime("%Y-%m-%d"),
-                limit=period
-            )
+            found = self._latest_reports(identifier, report_type, 7 * (period + 1), "cot_historical_trend")
+            if not found.get("success"):
+                return found
 
-            if not cot_result.get("success"):
-                return cot_result
+            # The hedging and the speculating class keep the names "commercial" and "non_commercial"
+            # in the columns, whatever the report calls them; series_names says who they are
+            report = found["report"]
+            names = {key: name for key, name, _, _ in TRADER_CLASSES[report] + (_NON_REPORTABLE,)}
+            columns = dict(zip(_SIDES[report], ("commercial", "non_commercial")))
+            series_names = {"open_interest": "Open interest"}
+            for key, name in names.items():
+                for side in ("long", "short", "net"):
+                    series_names[f"{columns.get(key, key)}_{side}"] = f"{name} {side}"
 
-            cot_data = cot_result["data"]
-            if not cot_data:
-                return {"error": CFTCError("cot_historical_trend", f"No historical COT data: {identifier}").to_dict()}
-
-            # Process trend data
             trend_data = []
-            for record in cot_data:
-                # Column names differ per report type. This read the legacy names only, so with
-                # the default disaggregated report every position came back 0; normalise the
-                # same way analyze_market_sentiment does.
-                positions = self._normalise_positions(record)
-                open_interest = positions["open_interest"]
-                comm_long, comm_short = positions["comm_long"], positions["comm_short"]
-                noncomm_long, noncomm_short = positions["noncomm_long"], positions["noncomm_short"]
-
-                trend_point = {
-                    "date": record.get("report_date_as_yyyy_mm_dd"),
-                    "open_interest": open_interest,
-                    "commercial_long": comm_long,
-                    "commercial_short": comm_short,
-                    "commercial_net": comm_long - comm_short,
-                    "non_commercial_long": noncomm_long,
-                    "non_commercial_short": noncomm_short,
-                    "non_commercial_net": noncomm_long - noncomm_short
-                }
-                trend_data.append(trend_point)
-
-            # Sort by date
-            trend_data.sort(key=lambda x: x["date"])
+            for record in found["data"][:period][::-1]:
+                point = {"date": record.get("report_date_as_yyyy_mm_dd"),
+                         "open_interest": self._contracts(record.get("open_interest_all"))}
+                for position in self._positions(record, report):
+                    for side in ("long", "short", "net"):
+                        point[f"{columns.get(position['key'], position['key'])}_{side}"] = position[side]
+                trend_data.append(point)
 
             return {
                 "success": True,
                 "data": trend_data,
+                "series_names": series_names,
+                "unit": "contracts",
+                "note": found["note"],
                 "parameters": {
                     "identifier": identifier,
-                    "report_type": report_type,
+                    "report_type": found["report_type"],
                     "period": period
                 }
             }
 
         except Exception as e:
             return {"error": CFTCError("cot_historical_trend", str(e)).to_dict()}
+
+
+def _arg(args, index, default=None):
+    """One argument; the default when it is missing or empty."""
+    return args[index] if len(args) > index and args[index] else default
 
 
 def main(args=None):
@@ -723,6 +710,8 @@ def main(args=None):
                 "comprehensive_cot_overview [identifiers] [report_type]",
                 "cot_historical_trend [identifier] [report_type] [period]"
             ],
+            "report_types": "legacy, disaggregated (commodities), financial (TFF) or supplemental; empty: the detailed "
+                            "report of the market",
             "note": "CFTC app token optional but recommended for rate limiting. Set CFTC_APP_TOKEN environment variable.",
             "identifier_examples": ["all", "gold", "crude_oil", "euro", "bitcoin", "002602", "088691"]
         }))
@@ -733,41 +722,41 @@ def main(args=None):
 
     try:
         if command == "cot_data":
-            identifier = args[1] if len(args) + 1 > 2 else "all"
-            report_type = args[2] if len(args) + 1 > 3 else "legacy"
-            futures_only = args[3].lower() == "true" if len(args) + 1 > 4 else False
-            start_date = args[4] if len(args) + 1 > 5 else None
-            end_date = sys.argv[6] if len(args) + 1 > 6 else None
-            limit = int(sys.argv[7]) if len(args) + 1 > 7 else 1000
+            identifier = _arg(args, 1, "all")
+            report_type = _arg(args, 2, "legacy")
+            futures_only = _arg(args, 3, "false").lower() == "true"
+            start_date = _arg(args, 4)
+            end_date = _arg(args, 5)
+            limit = int(_arg(args, 6) or 1000)
             result = wrapper.get_cot_data(identifier, report_type, futures_only, start_date, end_date, limit)
 
         elif command == "search_cot_markets":
-            query = args[1] if len(args) + 1 > 2 else None
+            query = _arg(args, 1)
             result = wrapper.search_cot_markets(query)
 
         elif command == "available_report_types":
             result = wrapper.get_available_report_types()
 
         elif command == "market_sentiment":
-            identifier = args[1] if len(args) + 1 > 2 else None
-            report_type = args[2] if len(args) + 1 > 3 else "disaggregated"
+            identifier = _arg(args, 1)
+            report_type = _arg(args, 2)
             result = wrapper.analyze_market_sentiment(identifier, report_type)
 
         elif command == "position_summary":
-            identifier = args[1] if len(args) + 1 > 2 else None
-            report_type = args[2] if len(args) + 1 > 3 else "disaggregated"
+            identifier = _arg(args, 1)
+            report_type = _arg(args, 2)
             result = wrapper.get_position_summary(identifier, report_type)
 
         elif command == "comprehensive_cot_overview":
-            identifiers_str = args[1] if len(args) + 1 > 2 else None
+            identifiers_str = _arg(args, 1)
             identifiers = identifiers_str.split(',') if identifiers_str else None
-            report_type = args[2] if len(args) + 1 > 3 else "disaggregated"
+            report_type = _arg(args, 2)
             result = wrapper.get_comprehensive_cot_overview(identifiers, report_type)
 
         elif command == "cot_historical_trend":
-            identifier = args[1] if len(args) + 1 > 2 else None
-            report_type = args[2] if len(args) + 1 > 3 else "disaggregated"
-            period = int(args[3]) if len(args) + 1 > 4 else 52
+            identifier = _arg(args, 1)
+            report_type = _arg(args, 2)
+            period = int(_arg(args, 3) or 52)
             result = wrapper.get_cot_historical_trend(identifier, report_type, period)
 
         else:

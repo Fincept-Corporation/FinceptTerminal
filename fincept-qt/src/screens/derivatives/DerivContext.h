@@ -23,6 +23,7 @@ struct ContractRef {
     double strike = 0;
     double years = 0;
     bool is_call = true;
+    bool european = false; ///< exercised at expiry only (most index options)
     double iv = 0;   ///< decimal
     double rate = 0; ///< continuous decimal
     double q = 0;    ///< implied carry, continuous decimal

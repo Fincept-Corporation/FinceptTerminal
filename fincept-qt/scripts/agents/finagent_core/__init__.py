@@ -8,7 +8,7 @@ only re-exports the public building blocks for scripts and tests:
 
     agent = CoreAgent(api_keys={"OPENAI_API_KEY": "..."})
     config = {
-        "model": {"provider": "openai", "model_id": "gpt-4o"},
+        "model": {"provider": "openai", "model_id": "gpt-6.2-sol"},
         "instructions": "You are a helpful assistant",
     }
     response = agent.run("Hello!", config)

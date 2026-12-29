@@ -1,11 +1,16 @@
 #pragma once
-#include "trading/BrokerInterface.h"
-#include "trading/adapter/BrokerEnumMap.h"
-#include "trading/brokers/BrokerHttp.h"
+// Angel One's SmartAPI (https://smartapi.angelone.in/docs). It takes orders only from the
+// internet address registered for the API key, turns market orders into protected limit orders
+// itself, and holds an order placed after hours for the next session.
 
-#include <cmath>
+#include "trading/BrokerInterface.h"
+
+#include <QHash>
+#include <QMutex>
 
 namespace fincept::trading {
+
+struct Instrument;
 
 class AngelOneBroker : public IBroker {
   public:
@@ -22,21 +27,26 @@ class AngelOneBroker : public IBroker {
             .currency = "INR",
             .credential_fields =
                 {
-                    {CredentialField::ClientCode, "CLIENT CODE", "Enter login/client ID...", false},
-                    {CredentialField::ApiKey, "API KEY", "Enter API key...", false},
-                    {CredentialField::ApiSecret, "MPIN", "Enter MPIN/PIN...", true},
-                    {CredentialField::AuthCode, "TOTP SECRET", "Enter base32 TOTP secret...", false},
+                    {CredentialField::ClientCode, "CLIENT CODE", "Your Angel One login ID, e.g. A123456", false},
+                    {CredentialField::ApiKey, "API KEY", "From smartapi.angelone.in, My Apps", false},
+                    {CredentialField::ApiSecret, "MPIN", "The PIN you open the Angel One app with", true},
+                    {CredentialField::AuthCode, "TOTP SECRET",
+                     "The key shown with the QR code at smartapi.angelone.in/enable-totp", true},
                 },
-            .exchanges = {"NSE", "BSE", "NFO", "MCX", "NCDEX"},
+            .exchanges = {"NSE", "BSE", "NFO", "BFO", "MCX"},
             .product_types =
                 {
                     {"Intraday (MIS)", ProductType::Intraday},
                     {"Delivery (CNC)", ProductType::Delivery},
                     {"Margin (NRML)", ProductType::Margin},
+                    {"MTF (Margin Trading Facility)", ProductType::MTF},
                 },
             .supports_intraday = true,
             .supports_bracket_order = false,
             .supports_cover_order = false,
+            .validities = {"DAY", "IOC"},
+            .after_market_orders = true,
+            .trigger_orders = true,
             .has_native_paper = false,
             .default_paper_balance = 1000000.0,
             .default_watchlist = {"HDFCBANK", "ICICIBANK", "SBIN", "TCS", "INFY", "RELIANCE", "TATASTEEL", "BHARTIARTL",
@@ -50,48 +60,25 @@ class AngelOneBroker : public IBroker {
     TokenExchangeResponse exchange_token(const QString& api_key, const QString& api_secret,
                                          const QString& auth_code) override;
 
-    // Angel One JWTs expire ~2.5h; silent refresh replays the stored TOTP login.
+    // A session ends at midnight; the stored TOTP secret signs in again.
     bool supports_silent_refresh() const override { return true; }
     TokenExchangeResponse refresh_session(const BrokerCredentials& creds) override;
 
-    // SmartAPI producttype on positions/orders: DELIVERY, CARRYFORWARD (NRML),
-    // MARGIN (= MTF on Angel One — ao_enum_map sends MTF as "MARGIN"), INTRADAY.
+    // Its "MARGIN" is margin trading (MTF), not a carried derivative
     ProductType product_from_wire(const QString& wire_product) const override;
 
-    // Decimal places a price for this instrument must be sent with so it is not
-    // rounded off the exchange tick grid (CDS/BCD currency derivatives tick in
-    // ₹0.0025 → 4 dp; equity/F&O ticks of ₹0.05/0.01 stay at 2 dp).
-    static int price_decimals_for(const QString& symbol, const QString& exchange);
-    static int decimals_for_tick(double tick) {
-        if (!(tick > 0.0) || !std::isfinite(tick))
-            return 2;
-        for (int d = 0; d <= 6; ++d) {
-            const double scaled = tick * std::pow(10.0, d);
-            if (std::fabs(scaled - std::round(scaled)) < 1e-6)
-                return d;
-        }
-        return 6;
-    }
-
     OrderPlaceResponse place_order(const BrokerCredentials& creds, const UnifiedOrder& order) override;
-    ApiResponse<QJsonObject> modify_order(const BrokerCredentials& creds, const QString& order_id,
-                                          const QJsonObject& mods) override;
+    OrderPlaceResponse change_order(const BrokerCredentials& creds, const OrderChange& change) override;
     ApiResponse<QJsonObject> cancel_order(const BrokerCredentials& creds, const QString& order_id) override;
     ApiResponse<QVector<BrokerOrderInfo>> get_orders(const BrokerCredentials& creds) override;
-    ApiResponse<QJsonObject> get_trade_book(const BrokerCredentials& creds) override;
+    ApiResponse<QVector<BrokerFill>> get_fills(const BrokerCredentials& creds) override;
     ApiResponse<QVector<BrokerPosition>> get_positions(const BrokerCredentials& creds) override;
     ApiResponse<QVector<BrokerHolding>> get_holdings(const BrokerCredentials& creds) override;
     ApiResponse<BrokerFunds> get_funds(const BrokerCredentials& creds) override;
     ApiResponse<QVector<BrokerQuote>> get_quotes(const BrokerCredentials& creds,
                                                  const QVector<QString>& symbols) override;
-
-    // --- Multi-quote & Market Depth ---
-    ApiResponse<QVector<BrokerQuote>> get_multi_quotes(const BrokerCredentials& creds,
-                                                       const QVector<QPair<QString, QString>>& symbols) override;
-
     ApiResponse<MarketDepth> get_market_depth(const BrokerCredentials& creds, const QString& symbol,
                                               const QString& exchange) override;
-
     ApiResponse<QVector<BrokerCandle>> get_history(const BrokerCredentials& creds, const QString& symbol,
                                                    const QString& resolution, const QString& from_date,
                                                    const QString& to_date) override;
@@ -99,26 +86,36 @@ class AngelOneBroker : public IBroker {
     ApiResponse<BasketMargin> get_basket_margins(const BrokerCredentials& creds,
                                                  const QVector<UnifiedOrder>& orders) override;
 
-    static bool is_token_expired(const BrokerHttpResponse& resp);
-    static QString checked_error(const BrokerHttpResponse& resp, const QString& fallback);
-
-    /// Refresh the JWT pair using the stored refresh_token. On success the
-    /// updated tokens are returned in the result; caller persists them.
-    /// Endpoint: POST /rest/auth/angelbroking/jwt/v1/generateTokens.
-    TokenExchangeResponse refresh_token(const BrokerCredentials& creds);
-
-    /// Look up the numeric instrument token for a symbol+exchange.
-    /// Returns 0 if not found. Used by AngelOneWebSocket subscription.
-    static quint32 lookup_token_int(const QString& symbol, const QString& exchange);
+    // Rules of one trigger that send a limit order, for shares (delivery and MTF) only.
+    // gtt_list() leaves out the cancelled ones.
+    GttPlaceResponse gtt_place(const BrokerCredentials& creds, const GttOrder& order) override;
+    ApiResponse<GttOrder> gtt_get(const BrokerCredentials& creds, const QString& gtt_id) override;
+    ApiResponse<QVector<GttOrder>> gtt_list(const BrokerCredentials& creds) override;
+    ApiResponse<GttOrder> gtt_modify(const BrokerCredentials& creds, const QString& gtt_id,
+                                     const GttOrder& updated) override;
+    ApiResponse<QJsonObject> gtt_cancel(const BrokerCredentials& creds, const QString& gtt_id) override;
 
   protected:
     QMap<QString, QString> auth_headers(const BrokerCredentials& creds) const override;
 
   private:
-    static QString generate_totp(const QString& base32_secret);
-    static QString lookup_token(const QString& symbol, const QString& exchange);
-    static const BrokerEnumMap<QString>& ao_enum_map();
-    static QString ao_variety(OrderType t, bool amo);
+    // One call (a POST when it has a body): `data` of the answer, or why there is none
+    ApiResponse<QJsonValue> ask(const BrokerCredentials& creds, const QString& path,
+                                const QJsonObject& body = {}) const;
+    // The rows of one of its books; `none` is the error code that says it is empty
+    ApiResponse<QJsonArray> book(const BrokerCredentials& creds, const QString& path, const char* none) const;
+    // The full quotes of these listings: "NSE|2885" → quote
+    ApiResponse<QHash<QString, QJsonObject>> full_quotes(const BrokerCredentials& creds,
+                                                         const QVector<Instrument>& listings) const;
+    // What the margin calculator says about `orders` together
+    ApiResponse<QJsonObject> margin_of(const BrokerCredentials& creds, const QVector<UnifiedOrder>& orders) const;
+
+    // The variety each order was placed under, which a change or a cancellation has to name.
+    // Kept from the last look at the order book: that may be read once a second only.
+    void remember_varieties(const QJsonArray& orders);
+    QString variety_of(const BrokerCredentials& creds, const QString& order_id);
+    QMutex varieties_mutex_;
+    QHash<QString, QString> varieties_;
 };
 
 } // namespace fincept::trading

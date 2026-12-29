@@ -7,6 +7,8 @@
 #include <QObject>
 #include <QString>
 
+#include <optional>
+
 namespace fincept {
 
 /// Phase 6: per-profile saved-layouts catalogue.
@@ -81,18 +83,23 @@ class LayoutCatalog : public QObject {
     /// `include_auto=true`. Drives the Launchpad recent list.
     Result<QList<Entry>> recent_layouts(int limit, bool include_auto = false);
 
-    /// Convenience: layout id of any layout matching `name` (case-insensitive),
-    /// or null id if none. Used by the `layout.switch` action.
+    /// Convenience: layout id of any saved layout matching `name` (case-insensitive),
+    /// or null id if none. Used by the `layout.switch` action. Automatic copies
+    /// (kind 'auto') have no name of their own and are never found.
     LayoutId find_by_name(const QString& name);
+
+    /// The index entry of `id`, or nothing when there is no such layout.
+    std::optional<Entry> find(const LayoutId& id);
 
     /// Export a layout to an arbitrary file path. Same JSON format as the
     /// internal layouts/<uuid>.json file. Path must include the .json
     /// extension by convention; we don't enforce it.
     Result<void> export_to(const LayoutId& id, const QString& path);
 
-    /// Import a JSON file as a new layout. Returns the new layout's UUID
-    /// (mints a fresh one if the file doesn't carry a valid id, so two
-    /// users importing the same shared file don't collide).
+    /// Import a layout file as a new layout and return its UUID. Always a fresh
+    /// one, so two users importing the same shared file don't collide, under a
+    /// name no other layout has ("Day (2)"). A file without a saved arrangement
+    /// is refused.
     Result<LayoutId> import_from(const QString& path);
 
     /// Persisted "last applied layout" pointer. Stored in the index DB's

@@ -419,8 +419,8 @@ def main():
                                            "simulate around (for example your DCF enterprise value)."}))
                 sys.exit(1)
 
-            # Normalize: frontend sends percentages (15, 5), Python needs fractions (0.15, 0.05)
-            if revenue_growth_mean > 1:
+            # The panel sends fractions (growth up to 5.0 = 500 %); a direct call may use percentages (15, 5).
+            if revenue_growth_mean > 5:
                 revenue_growth_mean = revenue_growth_mean / 100.0
             if revenue_growth_std > 1:
                 revenue_growth_std = revenue_growth_std / 100.0

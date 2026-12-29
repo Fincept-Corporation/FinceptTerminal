@@ -56,7 +56,7 @@ void nfd_paint_tone(QPainter* p, const QRect& r, const services::NewsArticle& a,
     p->fillRect(track, QColor(ui::colors::BORDER_DIM()));
     const int mid = track.left() + track.width() / 2;
     const double mag = std::clamp(std::abs(a.sentiment_score), 0.0, 1.0);
-    const int len = static_cast<int>(std::lround(mag * (track.width() / 2)));
+    const int len = static_cast<int>(std::lround(mag * (mid - track.left())));
     if (len > 0) {
         const bool up = a.sentiment_score > 0;
         const QRect fill = up ? QRect(mid, track.top(), len, track.height())
@@ -428,7 +428,7 @@ void NewsFeedDelegate::paint_cluster_card(QPainter* painter, const QRect& rect, 
 
     // Time
     painter->setPen(faint_text);
-    QString time_str = services::relative_time(cluster.latest_sort_ts);
+    QString time_str = cluster.undated ? QString(QChar(0x2014)) : services::relative_time(cluster.latest_sort_ts);
     painter->drawText(QPoint(x, line2_base), time_str);
     x += data_fm_.horizontalAdvance(time_str) + 10;
 

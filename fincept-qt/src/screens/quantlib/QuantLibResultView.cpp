@@ -16,15 +16,22 @@
 #include "screens/quantlib/QuantLibResultView.h"
 
 #include "core/logging/Logger.h"
+#include "core/report/ReportBlocks.h"
+#include "services/ai_quant_lab/ResultTables.h"
+#include "ui/charts/ChartExport.h"
+#include "ui/charts/TimeSeriesChart.h"
 #include "ui/formatting/NumberFormat.h"
+#include "ui/theme/ChartStyle.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/LoadingOverlay.h"
 #include "ui/widgets/LoadingSkeleton.h"
 #include "ui/widgets/ResultLayout.h"
 #include "ui/widgets/ResultView.h"
+#include "ui/widgets/report/AddToReportButton.h"
 
 #include <QAbstractTableModel>
 #include <QApplication>
+#include <QBuffer>
 #include <QButtonGroup>
 #include <QClipboard>
 #include <QComboBox>
@@ -143,6 +150,8 @@ result::Unit ql_rv_unit(const QString& endpoint, const QString& key) {
         (endpoint == QLatin1String("core/types/money/convert") || endpoint.contains(QLatin1String("/exponential/")) ||
          endpoint.contains(QLatin1String("/poisson/"))))
         return result::Unit::Plain;
+    if (key == QLatin1String("forward_rate") && endpoint == QLatin1String("instruments/fx/forward"))
+        return result::Unit::Plain; // 1.1222 dollars, not 112.2%
     return result::Unit::Auto;
 }
 
@@ -481,6 +490,10 @@ QuantLibResultView::QuantLibResultView(QWidget* parent) : QWidget(parent) {
     csv_btn_->setToolTip(tr("Export the selected section — every row — to a CSV file"));
     connect(csv_btn_, &QPushButton::clicked, this, &QuantLibResultView::export_csv);
     bl->addWidget(csv_btn_);
+    report_btn_ = new ui::AddToReportButton(QStringLiteral("QuantLib"), bar);
+    report_btn_->set_show_result(false); // the toolbar has no room for it: a toast says where it went
+    report_btn_->set_payload_provider([this]() { return report_payload(); });
+    bl->addWidget(report_btn_);
     vl->addWidget(bar);
 
     // Section selector (TABLE view, when the response has arrays / nested objects).
@@ -626,6 +639,7 @@ void QuantLibResultView::retranslate() {
 void QuantLibResultView::set_result_controls_enabled(bool enabled) {
     for (auto* b : {summary_btn_, table_btn_, json_btn_, copy_btn_, csv_btn_})
         b->setEnabled(enabled);
+    report_btn_->setEnabled(enabled);
     if (!enabled)
         section_combo_->parentWidget()->hide();
 }
@@ -933,6 +947,10 @@ void QuantLibResultView::render_summary() {
     // Sampling / exact-simulation endpoints return draws: show them as distributions.
     o.samples_default = ep.contains(QLatin1String("sampling/")) || ep.contains(QLatin1String("/exact/")) ||
                         ep.contains(QLatin1String("winsor")) || ep.contains(QLatin1String("bootstrap"));
+    // Two endpoints are no change of the inputs: the view compares runs of one calculation only.
+    if (summary_of_ != endpoint_)
+        summary_->clear();
+    summary_of_ = endpoint_;
     summary_->set_options(o);
     // The raw payload argument only fills ResultView's own RAW page, which is hidden here (the toolbar's JSON
     // view replaces it, formatted off the GUI thread). Passing the payload would make ResultView indent it and
@@ -1085,6 +1103,65 @@ void QuantLibResultView::copy_current() {
     }
     cb->setText(lines.join(QLatin1Char('\n')));
     status_->setText(tr("%1 lines copied").arg(lines.size()));
+}
+
+report::ReportPayload QuantLibResultView::report_payload() const {
+    namespace qs = fincept::services::quant;
+    constexpr int kMaxKpis = 40;
+    report::ReportPayload p;
+    if (!has_result_)
+        return p;
+    // As the grid writes a number: readable, the full precision is in the CSV.
+    const auto shown = [](const QString& text) {
+        bool number = false;
+        const double v = text.toDouble(&number);
+        return number ? ql_rv_cell(QJsonValue(v), false) : text;
+    };
+    p.title = QStringLiteral("QuantLib · ") + endpoint_;
+    p.source = QStringLiteral("QuantLib");
+    p.as_of = as_of_;
+    const qs::ResultTables result = qs::result_tables(payload_);
+    for (const auto& [name, value] : result.figures.mid(0, kMaxKpis))
+        p.kpis.append(report::PayloadKpi{name, shown(value), QString(), QString()});
+    if (result.figures.size() > kMaxKpis) {
+        report::PayloadTable rest;
+        rest.title = tr("More figures");
+        rest.columns = QStringList{tr("Field"), tr("Value")};
+        for (const auto& [name, value] : result.figures.mid(kMaxKpis))
+            rest.rows << QStringList{name, shown(value)};
+        p.tables.append(rest);
+    }
+    for (const qs::ResultTable& t : result.tables) {
+        report::PayloadTable table;
+        table.title = t.name;
+        table.columns = t.columns;
+        // A simulation can answer with 100,000 rows; a report prints this many.
+        const int most = report::BuildOptions().max_table_rows;
+        if (t.rows.size() > most)
+            table.note = tr("The first %1 of %2 rows. The CSV export has all of them.").arg(most).arg(t.rows.size());
+        for (const QStringList& row : t.rows.mid(0, most)) {
+            QStringList cells;
+            for (const QString& c : row)
+                cells << shown(c);
+            table.rows << cells;
+        }
+        p.tables.append(table);
+    }
+    if (view_ == View::Summary && summary_)
+        for (QWidget* w : summary_->findChildren<QWidget*>()) {
+            if (!w->isVisibleTo(summary_) ||
+                !(qobject_cast<ui::TimeSeriesChart*>(w) || qobject_cast<ui::PaintedChart*>(w)))
+                continue;
+            report::PayloadChart chart;
+            QBuffer png(&chart.image);
+            png.open(QIODevice::WriteOnly);
+            ui::ChartExport::grab(w).save(&png, "PNG");
+            p.charts.append(chart);
+        }
+    for (auto it = request_.begin(); it != request_.end(); ++it)
+        if (const QString value = ql_rv_cell(it.value(), false); value.size() <= 120)
+            p.inputs.append({it.key(), value});
+    return p;
 }
 
 void QuantLibResultView::export_csv() {

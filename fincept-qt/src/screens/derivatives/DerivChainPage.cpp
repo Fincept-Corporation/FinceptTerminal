@@ -2,24 +2,28 @@
 
 #include "core/events/EventBus.h"
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
+#include "core/market/MarketProfile.h"
 #include "core/market/MarketSessions.h"
 #include "screens/derivatives/DerivChainModel.h"
+#include "screens/derivatives/DerivOddsPanel.h"
+#include "services/options/ExchangeOptionsService.h"
 #include "services/options/VolSurface.h"
 #include "ui/charts/BarChart.h"
 #include "ui/charts/MatrixHeatmap.h"
 #include "ui/charts/TimeSeriesChart.h"
 #include "ui/formatting/NumberFormat.h"
+#include "ui/theme/Theme.h"
 #include "ui/widgets/AutoLoadPane.h"
 #include "ui/widgets/AutoLoadPolicy.h"
 #include "ui/widgets/InputMemory.h"
-#include "ui/theme/Theme.h"
 #include "ui/widgets/KpiStrip.h"
 #include "ui/widgets/LoadingSkeleton.h"
 #include "ui/widgets/MnemonicText.h"
+#include "ui/widgets/ProAnalytics.h"
 #include "ui/widgets/Requirements.h"
 #include "ui/widgets/StatTile.h"
 #include "ui/widgets/ThemeIcon.h"
-#include "ui/widgets/ProAnalytics.h"
 #include "ui/widgets/symbol/SymbolSearchBox.h"
 
 #include <QComboBox>
@@ -48,6 +52,7 @@ namespace fincept::screens::deriv {
 
 namespace mk = services::options::market;
 namespace vol = services::options::vol;
+using services::options::ExchangeOptionsService;
 using services::options::FreeOptionChainService;
 
 namespace {
@@ -103,6 +108,8 @@ void DerivChainPage::build() {
     pane_->skeleton()->set_row_count(12);
     pane_->set_start([this](quint64 id) {
         auto& svc = FreeOptionChainService::instance();
+        if (symbol_.isEmpty()) // OPEN US OPTIONS, in a market the terminal has no chains for
+            take_symbol(QStringLiteral("SPY"));
         const QString sym = symbol_;
         const bool force = pane_->property("derivForce").toBool();
         pane_->setProperty("derivForce", false);
@@ -120,8 +127,13 @@ void DerivChainPage::build() {
                     title = tr("No listed options");
                 else if (r.status == QLatin1String("bad_symbol"))
                     title = tr("Not an optionable symbol");
-                else if (r.status == QLatin1String("feed_unavailable"))
-                    msg = tr("The delayed option feeds (Cboe, then Yahoo Finance) did not answer: %1").arg(r.message);
+                else if (r.status == QLatin1String("not_available"))
+                    title = tr("These options are not covered");
+                if (r.status == QLatin1String("no_options") || r.status == QLatin1String("bad_symbol"))
+                    msg += options_coverage_hint(sym);
+                else if (r.status == QLatin1String("feed_unavailable") &&
+                         ExchangeOptionsService::instance().country_of(sym).isEmpty())
+                    msg = tr("The delayed option feeds did not answer: %1").arg(data_text(r.message));
                 pane_->fail(id, msg, title);
                 return;
             }
@@ -171,8 +183,15 @@ void DerivChainPage::build() {
     memory_->track(QStringLiteral("smile_x"), smile_x_);
     memory_->track(QStringLiteral("oi_metric"), oi_metric_);
     memory_->restore();
+    // The remembered symbol belongs to the country it was opened in.
+    const QString home = core::market::MarketProfileStore::instance().current_id();
+    if (memory_->value(QStringLiteral("region"), home).toString() != home)
+        symbol_memory_->clear();
+    memory_->set_value(QStringLiteral("region"), home);
     if (!symbol_memory_->text().trimmed().isEmpty())
         symbol_ = symbol_memory_->text().trimmed();
+    else if (!core::market::uncovered_option_market().isEmpty())
+        symbol_.clear(); // no US ticker stands for the user's market: the page says so first
     symbol_memory_->setText(symbol_);
     sym_box_->set_text(symbol_);
     model_->set_window(window_->value());
@@ -180,9 +199,37 @@ void DerivChainPage::build() {
     table_->setSortingEnabled(table_mode_->currentIndex() == 1);
     set_analysis(tab_memory_->value());
     retranslate();
-    pane_->set_view(FreeOptionChainService::key_of(symbol_));
+    fill_listed();
+    pane_->set_view(FreeOptionChainService::key_of(symbol_),
+                    symbol_.isEmpty() ? ui::AutoLoadPane::Policy::Manual : ui::AutoLoadPane::Policy::AutoRun);
     // Connected after the restore: a remembered source must not start a fetch while building.
     connect(source_, &QComboBox::currentIndexChanged, this, &DerivChainPage::refresh);
+    if (symbol_.isEmpty())
+        open_home();
+}
+
+void DerivChainPage::open_home() {
+    open_home_options(pane_, [this](const QString& symbol) {
+        if (symbol_.isEmpty())         // nothing was picked meanwhile
+            set_symbol(symbol, false); // the pane loads it when it is on screen
+    });
+}
+
+void DerivChainPage::fill_listed() {
+    const QString country = ExchangeOptionsService::home_country();
+    if (country.isEmpty())
+        return;
+    ExchangeOptionsService::instance().underlyings(country, this,
+                                                   [this](const ExchangeOptionsService::UnderlyingsPtr& list) {
+                                                       if (!list->ok())
+                                                           return;
+                                                       QSignalBlocker block(listed_);
+                                                       listed_->clear();
+                                                       for (const auto& u : list->rows)
+                                                           listed_->addItem(contract_name(u.name), u.symbol);
+                                                       listed_->setCurrentIndex(listed_->findData(symbol_));
+                                                       listed_->show();
+                                                   });
 }
 
 QWidget* DerivChainPage::build_toolbar() {
@@ -206,6 +253,15 @@ QWidget* DerivChainPage::build_toolbar() {
     connect(sym_box_, &ui::SymbolSearchBox::unresolved, this,
             [this](const QStringList&, const QString& msg) { status_->setText(msg); });
     hl->addWidget(sym_box_);
+    // Contracts of the home exchange by name: some have no symbol to search for.
+    listed_ = make_combo(bar, {});
+    listed_->setAccessibleName(tr("Options of the home exchange"));
+    listed_->setPlaceholderText(tr("Listed options"));
+    listed_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    listed_->setMinimumContentsLength(16);
+    listed_->hide();
+    connect(listed_, &QComboBox::activated, this, [this](int i) { set_symbol(listed_->itemData(i).toString(), true); });
+    hl->addWidget(listed_);
 
     source_ = make_combo(bar, {tr("Cboe, Yahoo fallback"), tr("Cboe only"), tr("Yahoo only")});
     book_.combo(source_, {QT_TR_NOOP("Cboe, Yahoo fallback"), QT_TR_NOOP("Cboe only"), QT_TR_NOOP("Yahoo only")});
@@ -254,7 +310,7 @@ QWidget* DerivChainPage::build_toolbar() {
     expiry_memory_ = new QLineEdit(bar);
     expiry_memory_->hide();
     tab_memory_ = new QSpinBox(bar);
-    tab_memory_->setRange(0, 3);
+    tab_memory_->setRange(0, 4);
     tab_memory_->hide();
     return bar;
 }
@@ -340,8 +396,8 @@ QWidget* DerivChainPage::build_content(QWidget* parent) {
     tl->setContentsMargins(0, 0, 4, 0);
     tl->setSpacing(2);
     static const char* const kTabs[] = {QT_TR_NOOP("SMILE"), QT_TR_NOOP("TERM & EXPECTED MOVE"), QT_TR_NOOP("SURFACE"),
-                                        QT_TR_NOOP("OPEN INTEREST")};
-    for (int i = 0; i < 4; ++i) {
+                                        QT_TR_NOOP("OPEN INTEREST"), QT_TR_NOOP("ODDS")};
+    for (int i = 0; i < 5; ++i) {
         auto* b = new QPushButton(ui::literal_ampersands(tr(kTabs[i])), tabs); // '&' shown, not a mnemonic
         b->setObjectName(QStringLiteral("derivSubBtn"));
         b->setCursor(Qt::PointingHandCursor);
@@ -365,6 +421,9 @@ QWidget* DerivChainPage::build_content(QWidget* parent) {
     analysis_->addWidget(build_term(analysis_));
     analysis_->addWidget(build_surface(analysis_));
     analysis_->addWidget(build_oi(analysis_));
+    odds_ = new DerivOddsPanel(analysis_);
+    connect(odds_, &DerivOddsPanel::expiry_selected, this, [this](int row) { expiries_->setCurrentRow(row); });
+    analysis_->addWidget(odds_);
     lv->addWidget(analysis_, 1);
     split->addWidget(lower);
     split->setStretchFactor(0, 1);
@@ -468,6 +527,10 @@ QWidget* DerivChainPage::build_oi(QWidget* parent) {
 void DerivChainPage::refresh() {
     if (!pane_)
         return;
+    if (symbol_.isEmpty()) {
+        open_home();
+        return;
+    }
     pane_->setProperty("derivForce", true);
     pane_->run();
 }
@@ -477,19 +540,24 @@ void DerivChainPage::open_symbol(const QString& symbol) {
         set_symbol(symbol, true);
 }
 
-void DerivChainPage::set_symbol(const QString& symbol, bool run) {
+void DerivChainPage::take_symbol(const QString& symbol) {
     symbol_ = symbol.trimmed();
     symbol_memory_->setText(symbol_);
     memory_->save_now();
     expiry_memory_->clear();
     sym_box_->set_text(symbol_);
-    pane_->set_view(FreeOptionChainService::key_of(symbol_));
+    listed_->setCurrentIndex(listed_->findData(symbol_));
+}
+
+void DerivChainPage::set_symbol(const QString& symbol, bool run) {
+    take_symbol(symbol);
+    pane_->set_view(FreeOptionChainService::key_of(symbol_), ui::AutoLoadPane::Policy::AutoRun);
     if (run)
         pane_->run();
 }
 
 void DerivChainPage::set_analysis(int index) {
-    index = std::clamp(index, 0, 3);
+    index = std::clamp(index, 0, 4);
     tab_memory_->setValue(index);
     analysis_->setCurrentIndex(index);
     for (int i = 0; i < tab_btns_.size(); ++i) {
@@ -530,6 +598,7 @@ void DerivChainPage::show_chain(const DerivContext::ChainPtr& chain) {
         expiries_->setCurrentRow(pick);
     }
     model_->set_chain(chain);
+    odds_->set_chain(*chain);
     on_expiry_changed(pick);
     update_term();
     update_surface();
@@ -547,20 +616,32 @@ void DerivChainPage::on_expiry_changed(int row) {
         table_->scrollTo(model_->index(model_->atm_row(), DerivChainModel::kStrike), QAbstractItemView::PositionAtCenter);
     update_smile();
     update_oi();
+    odds_->set_expiry(row);
 }
 
 void DerivChainPage::update_header() {
     if (!chain_)
         return;
     QString spot = tr("%1 %2").arg(chain_->symbol, num(chain_->spot, 2));
+    source_->setVisible(!chain_->foreign());
     if (std::isfinite(chain_->change_pct))
         spot += QStringLiteral(" (%1)").arg(ui::formatting::pct(chain_->change_pct));
     spot_label_->setText(spot);
+    if (chain_->foreign()) {
+        const QString when = services::options::exchange::quote_clock(*chain_);
+        source_chip_->setText(
+            tr("%1 · %2 · AS OF %3")
+                .arg(ExchangeOptionsService::delay_text(*chain_), data_text(chain_->source_label), when)
+                .toUpper());
+        source_chip_->setToolTip(
+            tr("Fetched %1.").arg(chain_->fetched_at.toLocalTime().toString(QStringLiteral("d MMM HH:mm"))));
+        return;
+    }
     static const QTimeZone ny("America/New_York");
     const QDateTime qt = chain_->quote_time.isValid() ? chain_->quote_time : chain_->fetched_at;
     const QString when = qt.isValid() ? (ny.isValid() ? qt.toTimeZone(ny) : qt).toString(QStringLiteral("d MMM HH:mm"))
                                       : QString();
-    source_chip_->setText(tr("DELAYED · %1 · AS OF %2 NEW YORK").arg(chain_->source_label.toUpper(), when));
+    source_chip_->setText(tr("DELAYED · %1 · AS OF %2 NEW YORK").arg(data_text(chain_->source_label).toUpper(), when));
     source_chip_->setToolTip(tr("Quotes are delayed (about 15 minutes for Cboe). Fetched %1.")
                                  .arg(chain_->fetched_at.toLocalTime().toString(QStringLiteral("d MMM HH:mm"))));
 }
@@ -569,16 +650,16 @@ void DerivChainPage::update_notice() {
     if (!chain_)
         return;
     QStringList parts;
-    ui::EmptyState::Tone tone = ui::EmptyState::Tone::Info;
-    if (chain_->source == QLatin1String("yahoo") && !chain_->fallback_reason.isEmpty()) {
-        parts << tr("Cboe was unavailable (%1): showing Yahoo Finance delayed quotes.").arg(chain_->fallback_reason);
-        tone = ui::EmptyState::Tone::Warning;
-    }
+    if (chain_->source == QLatin1String("yahoo") && !chain_->fallback_reason.isEmpty())
+        parts << tr("%1 These are Yahoo Finance's delayed quotes.").arg(data_text(chain_->fallback_reason));
     if (chain_->partial_total > chain_->partial_loaded && chain_->partial_loaded > 0)
-        parts << tr("Yahoo Finance: %1 of %2 expiries loaded (one request per expiry).")
+        parts << (chain_->foreign() ? tr("%1 of %2 expiries loaded: the nearest and the most used ones.")
+                                    : tr("Yahoo Finance: %1 of %2 expiries loaded (one request per expiry)."))
                      .arg(chain_->partial_loaded)
                      .arg(chain_->partial_total);
-    if (const auto* venue = core::market::venue_by_code(QStringLiteral("NYSE"))) {
+    if (chain_->spot_from_options)
+        parts << tr("The exchange's data has no price of the underlying: the one shown is what calls and puts imply.");
+    if (const auto* venue = chain_->foreign() ? nullptr : core::market::venue_by_code(QStringLiteral("NYSE"))) {
         const auto st = core::market::session_status(*venue, QDateTime::currentDateTimeUtc()).state;
         if (st != core::market::SessionState::Open)
             parts << tr("US market closed: quotes are from the last session.");
@@ -588,11 +669,23 @@ void DerivChainPage::update_notice() {
     if (parts.isEmpty())
         pane_->clear_notice();
     else
-        pane_->set_notice(parts.join(QLatin1Char(' ')), tone);
+        pane_->set_notice(parts.join(QLatin1Char(' ')), ui::EmptyState::Tone::Info);
+    if (chain_->foreign()) {
+        const QString model = chain_->style == QLatin1String("american")
+                                  ? tr("American exercise, Barone-Adesi-Whaley")
+                                  : tr("European exercise, Black-Scholes-Merton");
+        const QString size = chain_->multiplier > 0 ? tr("contract size %1").arg(num(chain_->multiplier, 0))
+                                                    : tr("contract size not in the source");
+        footer_->setText(tr("Source: %1, %2 · %3 · %4. IV and Greeks computed here from %5; the forward and the "
+                            "interest rate are what calls and puts imply. %6")
+                             .arg(data_text(chain_->source_label), ExchangeOptionsService::delay_text(*chain_), size,
+                                  model, ExchangeOptionsService::price_text(*chain_), notes_text(chain_->notes)));
+        return;
+    }
     footer_->setText(tr("Delayed quotes (about 15 minutes) · source: %1 · IV and Greeks computed locally from the "
                         "bid/ask mid (Black-Scholes-Merton on the forward implied by put-call parity; a European "
                         "approximation of American contracts). %2")
-                         .arg(chain_->source_label, chain_->notes.join(QLatin1Char(' '))));
+                         .arg(data_text(chain_->source_label), notes_text(chain_->notes)));
 }
 
 void DerivChainPage::update_smile() {
@@ -633,7 +726,7 @@ void DerivChainPage::update_smile() {
     smile_chart_->set_tick_time_formatter([dec](double v) { return num(v, dec); });
     if (mkt.size() >= 2) {
         ui::TimeSeriesChart::SeriesSpec s;
-        s.name = tr("Market (out-of-the-money mids)");
+        s.name = chain_->foreign() ? tr("Market (out of the money)") : tr("Market (out-of-the-money mids)");
         s.points = mkt;
         s.rebase = false;
         smile_chart_->add_series(s);
@@ -670,11 +763,10 @@ void DerivChainPage::update_smile() {
         tile(tr("EXPECTED MOVE"), QStringLiteral("± %1").arg(num(x.straddle, 2)),
              tr("ATM straddle · %1 of spot").arg(pct_points(100.0 * x.straddle / chain_->spot)));
     tile(tr("1σ MOVE"), QStringLiteral("± %1").arg(num(x.smile.move_1sd, 2)), tr("spot × ATM IV × √T"));
-    ui::StatTile* fit_tile = tile(tr("SVI FIT"), x.svi.ok ? ui::formatting::pp(x.svi.rmse_vol * 100.0, 2, false)
-                                                         : tr("no fit"),
-                                  x.svi.ok ? tr("RMSE, %1 quotes").arg(x.svi.points)
-                                           : QString::fromStdString(x.svi.message));
-    if (!x.svi.ok || x.svi.rmse_vol > 0.02)
+    ui::StatTile* fit_tile =
+        tile(tr("SVI FIT"), x.svi.ok ? ui::formatting::pp(x.svi.rmse_vol * 100.0, 2, false) : tr("no fit"),
+             x.svi.ok ? tr("RMSE, %1 quotes").arg(x.svi.points) : data_text(QString::fromStdString(x.svi.message)));
+    if (!x.svi.ok || x.svi.rmse_vol > mk::kMaxFitErrorVol)
         fit_tile->set_tone(ui::StatTile::Tone::Warning);
     ui::StatTile* bfly = tile(tr("BUTTERFLY"), !x.svi.ok ? QStringLiteral("—") : x.butterfly.ok ? tr("none") : tr("ARBITRAGE"),
                               !x.svi.ok ? tr("needs a fit")
@@ -688,13 +780,14 @@ void DerivChainPage::update_smile() {
                                              : tr("variance falls vs the previous expiry"));
     if (x.calendar_checked && !x.calendar.ok)
         cal->set_tone(ui::StatTile::Tone::Warning);
-    smile_note_->setText(x.svi.ok ? tr("Raw SVI w(k) = a + b(ρ(k − m) + √((k − m)² + σ²)): a %1, b %2, ρ %3, m %4, σ %5. "
-                                       "Forward %6 (%7), rate %8, implied carry %9.")
-                                        .arg(num(x.svi.params.a, 4), num(x.svi.params.b, 4), num(x.svi.params.rho, 3),
-                                             num(x.svi.params.m, 3), num(x.svi.params.sigma, 3), num(x.forward, 2),
-                                             x.forward_from_parity ? tr("put-call parity") : tr("spot at the risk-free rate"),
-                                             vol_pct(x.rate), vol_pct(x.carry_q))
-                                  : tr("No SVI fit for this expiry: %1.").arg(QString::fromStdString(x.svi.message)));
+    smile_note_->setText(
+        x.svi.ok ? tr("Raw SVI w(k) = a + b(ρ(k − m) + √((k − m)² + σ²)): a %1, b %2, ρ %3, m %4, σ %5. "
+                      "Forward %6 (%7), rate %8, implied carry %9.")
+                       .arg(num(x.svi.params.a, 4), num(x.svi.params.b, 4), num(x.svi.params.rho, 3),
+                            num(x.svi.params.m, 3), num(x.svi.params.sigma, 3), num(x.forward, 2),
+                            x.forward_from_parity ? tr("put-call parity") : tr("spot at the risk-free rate"),
+                            vol_pct(x.rate), vol_pct(x.carry_q))
+                 : tr("No SVI fit for this expiry: %1.").arg(data_text(QString::fromStdString(x.svi.message))));
 }
 
 void DerivChainPage::update_term() {
@@ -799,7 +892,7 @@ void DerivChainPage::update_surface() {
     }
     surface_->set_matrix(rows, cols, vals);
     surface_note_->setText(tr("Rows: strike as a share of each expiry's forward (K/F). Cells: SVI where it fits within "
-                              "3 vol points, otherwise the market smile; blank where nothing is quoted."));
+                              "1 vol point, otherwise the market smile; blank where nothing is quoted."));
 }
 
 void DerivChainPage::update_oi() {
@@ -869,6 +962,7 @@ ContractRef DerivChainPage::contract_ref(int qi) const {
     c.strike = q.strike;
     c.years = x.years;
     c.is_call = q.is_call;
+    c.european = chain_->european();
     c.iv = std::isfinite(q.iv) ? q.iv : (std::isfinite(q.feed_iv) ? q.feed_iv : x.smile.atm_iv);
     c.rate = x.rate;
     c.q = x.carry_q;
@@ -927,7 +1021,7 @@ void DerivChainPage::table_menu(const QPoint& pos) {
                 p.kind = QStringLiteral("option");
                 p.underlying = c.symbol;
                 p.currency = chain_ ? chain_->currency : QStringLiteral("USD");
-                p.multiplier = 100;
+                p.multiplier = chain_ ? chain_->contract_size() : 100;
                 p.entry_date = QDate::currentDate();
                 services::options::book::BookLeg l;
                 l.type = c.is_call ? services::options::book::LegType::Call : services::options::book::LegType::Put;
@@ -980,6 +1074,8 @@ QPixmap DerivChainPage::export_image() const {
             return ui::ChartExport::grab(surface_);
         case 3:
             return ui::ChartExport::grab(oi_chart_);
+        case 4:
+            return ui::ChartExport::grab(odds_);
         default:
             return smile_chart_->render_image();
     }
@@ -996,7 +1092,9 @@ report::ReportPayload DerivChainPage::report_payload() const {
     const mk::FreeExpiry& x = chain_->expiries[expiry_];
     p.title = tr("Options on %1 · %2 expiry").arg(chain_->symbol, x.date.toString(Qt::ISODate));
     p.as_of = chain_->quote_time.isValid() ? chain_->quote_time.toLocalTime() : chain_->fetched_at.toLocalTime();
-    p.kpi_title = tr("Volatility and positioning (%1, delayed)").arg(chain_->source_label);
+    const QString delay = ExchangeOptionsService::delay_text(*chain_);
+    const QString source = data_text(chain_->source_label);
+    p.kpi_title = tr("Volatility and positioning (%1, %2)").arg(source, delay);
     auto kpi = [&p](const QString& l, const QString& v) {
         report::PayloadKpi k;
         k.label = l;
@@ -1018,6 +1116,8 @@ report::ReportPayload DerivChainPage::report_payload() const {
         kpi(tr("SVI fit RMSE"), ui::formatting::pp(x.svi.rmse_vol * 100.0, 2, false));
     report::PayloadTable smile;
     smile.title = tr("Smile (out-of-the-money mids)");
+    if (chain_->foreign())
+        smile.title = tr("Smile (out of the money, %1)").arg(ExchangeOptionsService::price_text(*chain_));
     smile.columns = {tr("Strike"), tr("ln(K/F)"), tr("Implied vol")};
     for (const vol::SmileQuote& s : mk::smile_quotes(*chain_, expiry_))
         smile.rows.append({num(s.strike, 2), num(s.k, 4), vol_pct(s.iv)});
@@ -1034,8 +1134,13 @@ report::ReportPayload DerivChainPage::report_payload() const {
     c.image = png_bytes(export_image());
     if (!c.image.isEmpty())
         p.charts.append(c);
-    p.inputs = {{tr("Symbol"), chain_->symbol}, {tr("Source"), chain_->source_label + tr(" (delayed)")},
+    p.inputs = {{tr("Symbol"), chain_->symbol},
+                {tr("Source"), QStringLiteral("%1 (%2)").arg(source, delay)},
                 {tr("Expiry"), x.date.toString(Qt::ISODate)}};
+    if (chain_->foreign()) {
+        p.notes = footer_->text();
+        return p;
+    }
     p.notes = tr("Delayed quotes. IV and Greeks computed locally from bid/ask mids (Black-Scholes-Merton on the "
                  "forward implied by put-call parity). SVI = Gatheral's raw parameterisation, fitted per expiry.");
     return p;
@@ -1051,7 +1156,9 @@ void DerivChainPage::changeEvent(QEvent* e) {
 
 void DerivChainPage::retranslate() {
     book_.apply();
-    sym_box_->set_placeholder(tr("Underlying: US stock, ETF or index"));
+    sym_box_->set_placeholder(ExchangeOptionsService::home_country().isEmpty()
+                                  ? tr("Underlying: US stock, ETF or index")
+                                  : tr("Underlying: stock, ETF or index"));
     if (chain_) {
         update_header();
         update_notice();

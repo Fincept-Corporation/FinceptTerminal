@@ -39,6 +39,7 @@ class StorageSection : public QWidget {
     /// Re-apply tr() lookups to every widget whose text we keep a handle to.
     /// Called from changeEvent() on QEvent::LanguageChange.
     void retranslateUi();
+    static QString retention_text();
 
     // ── SQL console ──────────────────────────────────────────────────────────
     /// Validate the statement (read-only, no credential tables) and run it off
@@ -77,6 +78,7 @@ class StorageSection : public QWidget {
     QLabel* ws_box_lbl_ = nullptr;
     QLabel* total_box_lbl_ = nullptr;
     QLabel* cache_entries_row_lbl_ = nullptr;
+    QLabel* retention_lbl_ = nullptr;
 
     QLabel* categories_panel_title_ = nullptr;
     QLabel* cat_hdr_category_ = nullptr;

@@ -6,6 +6,7 @@
 //
 // Part of the partial-class split of EquityTradingScreen.cpp.
 
+#include "core/instrument/VenueSymbols.h"
 #include "core/logging/Logger.h"
 #include "core/session/ScreenStateManager.h"
 #include "core/symbol/SymbolContext.h"
@@ -20,22 +21,27 @@
 #include "screens/equity_trading/EquityTickerBar.h"
 #include "screens/equity_trading/EquityTradingScreen.h"
 #include "screens/equity_trading/EquityWatchlist.h"
+#include "screens/equity_trading/EquityWorkspace.h"
+#include "screens/equity_trading/ModifyOrderDialog.h"
 #include "screens/equity_trading/OrderConfirmDialog.h"
+#include "screens/equity_trading/TriggerOrdersPanel.h"
 #include "services/portfolio/PortfolioService.h"
 #include "storage/repositories/SettingsRepository.h"
 #include "trading/AccountManager.h"
 #include "trading/ActionCenter.h"
 #include "trading/BrokerRegistry.h"
 #include "trading/DataStreamManager.h"
+#include "trading/ExitPlans.h"
+#include "trading/OrderEvents.h"
 #include "trading/OrderMatcher.h"
 #include "trading/OrderSourceCapture.h"
 #include "trading/OrderThreadPool.h"
 #include "trading/PaperMarkService.h"
 #include "trading/PaperTrading.h"
-#include "core/instrument/VenueSymbols.h"
-#include "ui/formatting/NumberFormat.h"
+#include "trading/brokers/BrokerClientOrderId.h"
 #include "trading/instruments/InstrumentNormalize.h"
 #include "trading/instruments/InstrumentService.h"
+#include "ui/formatting/NumberFormat.h"
 #include "ui/theme/StyleSheets.h"
 #include "ui/theme/Theme.h"
 
@@ -82,6 +88,14 @@ using namespace fincept::screens::equity;
 static const QString TAG = "EquityTrading";
 
 namespace {
+constexpr qint64 kEqhUnansweredSecs = 15LL * 60; // after that the same order is a new one
+
+bool eqh_same_order(const UnifiedOrder& a, const UnifiedOrder& b) {
+    return a.symbol == b.symbol && a.exchange == b.exchange && a.side == b.side && a.order_type == b.order_type &&
+           a.product_type == b.product_type && a.quantity == b.quantity && a.price == b.price &&
+           a.stop_price == b.stop_price;
+}
+
 // An order price with its currency unit for a confirmation / status line: the
 // order exchange's currency (venue table), else `fallback` (the broker account's);
 // no unit when neither is known. Never converted.
@@ -153,6 +167,9 @@ void EquityTradingScreen::on_account_changed(const QString& account_id) {
     // SQUARE OFF ALL, cancel-all-orders) to this account. Without this the panel's
     // account_id_ stays empty and every one of those buttons silently no-ops.
     bottom_panel_->set_account_id(account_id);
+    working_orders_.clear(); // of the account before
+    trigger_panel_->set_account(account_id);
+    bottom_panel_->set_extra_tab_visible(trigger_panel_, TriggerOrdersPanel::available(account));
 
     account_btn_->set_label(account.display_name.toUpper());
 
@@ -236,8 +253,7 @@ void EquityTradingScreen::on_account_changed(const QString& account_id) {
         dsm.start_stream(account_id);
         auto* stream = dsm.stream_for(account_id);
         if (stream) {
-            stream->set_selected_symbol(selected_symbol_, selected_exchange_);
-            stream->subscribe_symbols(QStringLiteral("equity:watchlist"), stream_symbols());
+            point_stream_at_screen(*stream);
             if (!public_mode_) {
                 request_chart_history();
                 stream->fetch_orderbook(selected_symbol_);
@@ -388,6 +404,24 @@ void EquityTradingScreen::on_mode_toggled() {
     }
 
     const bool is_live = mode_btn_->isChecked();
+    if (!is_live) {
+        const QStringList rest = ExitPlans::instance().needs_terminal(focused_account_id_);
+        if (!rest.isEmpty() &&
+            QMessageBox::warning(this, tr("Live stops will rest"),
+                                 tr("While this account is on PAPER, the terminal does not look after its live "
+                                    "positions:\n\n%1\n\nSwitch to PAPER?")
+                                     .arg(QStringLiteral("• ") + rest.join(QStringLiteral("\n• "))),
+                                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+            mode_btn_->setChecked(true);
+            return;
+        }
+        if (ExitPlans::instance().at_broker(focused_account_id_)) { // it would end up in the paper account
+            mode_btn_->setChecked(true);
+            order_entry_->show_status_message(
+                tr("A stop or target is on its way to the broker. Switch again in a few seconds."), false);
+            return;
+        }
+    }
     mode_btn_->setText(is_live ? tr("LIVE") : tr("PAPER"));
     mode_btn_->setProperty("mode", is_live ? "live" : "paper");
     mode_btn_->style()->unpolish(mode_btn_);
@@ -422,7 +456,11 @@ void EquityTradingScreen::sync_native_paper() {
     focused_native_paper_ = !is_live && UnifiedTrading::instance().uses_native_paper(focused_account_id_);
     // The blotter renders paper-engine rows only for the LOCAL simulator; LIVE and native
     // paper both feed it broker rows. (No-op when unchanged, so this is cheap to repeat.)
-    bottom_panel_->set_mode(!is_live && !focused_native_paper_);
+    const bool simulated = !is_live && !focused_native_paper_;
+    if (simulated != bottom_panel_->is_paper())
+        working_orders_.clear(); // of the mode before
+    bottom_panel_->set_mode(simulated);
+    refresh_live_fills();
 }
 
 void EquityTradingScreen::handle_token_expired(const QString& account_id) {
@@ -508,10 +546,8 @@ void EquityTradingScreen::on_credentials_saved(const QString& account_id) {
     // Start/restart the stream with new credentials
     DataStreamManager::instance().start_stream(account_id);
     auto* stream = DataStreamManager::instance().stream_for(account_id);
-    if (stream && account_id == focused_account_id_) {
-        stream->set_selected_symbol(selected_symbol_, selected_exchange_);
-        stream->subscribe_symbols(QStringLiteral("equity:watchlist"), stream_symbols());
-    }
+    if (stream && account_id == focused_account_id_)
+        point_stream_at_screen(*stream);
     AccountManager::instance().set_connection_state(account_id, ConnectionState::Connected);
     update_connection_status();
 }
@@ -540,131 +576,43 @@ void EquityTradingScreen::on_order_submitted(const UnifiedOrder& order) {
     // used to fill (paper) or be confirmed (live) at the selected symbol's price.
     const double ltp = ref_price_for(order.symbol);
 
-    // PAPER mode runs on the local simulator below, unless the broker has a verified native
+    // PAPER mode runs on the local simulator, unless the broker has a verified native
     // paper venue (focused_native_paper_) — then it takes the broker route like a LIVE order.
     if (account.trading_mode == "paper" && !focused_native_paper_) {
-        const QString portfolio_id = account.paper_portfolio_id;
-        if (portfolio_id.isEmpty()) {
-            LOG_AUDIT("Orders", "Order rejected",
-                      {{"venue", "paper"}, {"account", log_mask(account.account_id)}, {"mode", "paper"},
-                       {"symbol", order.symbol}, {"qty", order.quantity}, {"source", "ticket"},
-                       {"reason", "no paper portfolio for this account"}});
-            order_entry_->show_order_status(tr("No paper portfolio for this account"), false);
-            return;
-        }
-
-        // The order itself is audited by the paper engine (Order accepted / filled / rejected).
-        LOG_DEBUG(TAG, logf("Paper order from the ticket", {{"account", log_mask(account.account_id)},
-                                                            {"symbol", order.symbol},
-                                                            {"side", order.side == OrderSide::Buy ? "buy" : "sell"},
-                                                            {"qty", order.quantity}}));
-
-        const QString side = order.side == OrderSide::Buy ? "buy" : "sell";
-        const QString type = order_type_str(order.order_type);
-        std::optional<double> price_opt;
-        if (order.order_type == OrderType::Limit || order.order_type == OrderType::StopLossLimit) {
-            price_opt = order.price;
-        } else if (order.order_type == OrderType::Market) {
-            const double ref = ltp > 0 ? ltp : (order.price > 0 ? order.price : 0.0);
-            if (ref > 0)
-                price_opt = ref;
-        }
-        std::optional<double> stop_opt;
-        if (order.stop_price > 0)
-            stop_opt = order.stop_price;
-
-        if (order.order_type == OrderType::Market && !price_opt) {
-            LOG_AUDIT("Orders", "Order rejected",
-                      {{"venue", "paper"}, {"account", log_mask(account.account_id)}, {"mode", "paper"},
-                       {"symbol", order.symbol}, {"side", side}, {"type", type}, {"qty", order.quantity},
-                       {"source", "ticket"}, {"reason", "no live price for a market fill"}});
-            // On the public fallback no live price will ever arrive for the fill —
-            // say so instead of asking the user to wait.
-            order_entry_->show_order_status(
-                public_mode_ ? tr("No live price: paper MARKET orders fill on the broker feed, which is not "
-                                  "connected. Use a LIMIT order, or reconnect the broker in ACCOUNTS.")
-                             : tr("Price not available yet — wait for quotes to load"),
-                false);
-            return;
-        }
-
-        // Forward the exchange + broker product (MIS/CNC/NRML) so the engine
-        // applies per-product leverage, tags the position, and routes CNC to the
-        // Holdings tab. Without this the product was silently dropped (everything
-        // looked like blank-product CNC) and MIS could never be told apart.
-        const QString product = product_to_broker_str(order.product_type);
-        // Cash is booked in the paper book's currency at the engine's per-symbol
-        // factor (1.0 until set): an instrument quoted in another currency needs a
-        // real rate first — never booked 1:1.
-        QString fx_reason;
-        if (!PaperMarkService::prepare_symbol_fx(portfolio_id, order.symbol, order.exchange, &fx_reason)) {
-            order_entry_->show_order_status(fx_reason, false);
-            return;
-        }
-        try {
-            // Provenance for the audit trail: the agent's while an agent pressed BUY / SELL.
-            auto pt_order = pt_place_order(portfolio_id, order.symbol, side, type, order.quantity, price_opt, stop_opt,
-                                           /*reduce_only=*/false, order.exchange, product,
-                                           capture_order_source(QStringLiteral("ticket")));
-
-            if (order.order_type == OrderType::Market) {
-                double fill_price = ltp > 0 ? ltp : (order.price > 0 ? order.price : 0.0);
-                if (fill_price <= 0) {
-                    order_entry_->show_order_status(tr("No price available for fill"), false);
-                    return;
-                }
-                pt_fill_order(pt_order.id, fill_price);
-                // Register the protective SL/TP bracket against the filled position.
-                // check_sl_tp_triggers runs every tick but ran against an EMPTY registry
-                // because set_sl_tp was never called on the equity path — so equity paper
-                // stops gave zero protection until now.
-                if (order.stop_loss > 0 || order.take_profit > 0)
-                    OrderMatcher::instance().set_sl_tp(portfolio_id, order.symbol, pt_order.id, order.stop_loss,
-                                                       order.take_profit);
-                order_entry_->show_order_status(
-                    tr("Paper order filled: %1 @ %2")
-                        .arg(order.symbol, eqh_order_px(fill_price, order.symbol, order.exchange, account_currency_)),
-                    true);
-            } else {
-                OrderMatcher::instance().add_order(pt_order);
-                if (order.stop_loss > 0 || order.take_profit > 0)
-                    OrderMatcher::instance().set_sl_tp(portfolio_id, order.symbol, pt_order.id, order.stop_loss,
-                                                       order.take_profit);
-                order_entry_->show_order_status(tr("Paper order queued: %1").arg(order.symbol), true);
-            }
-        } catch (const std::exception& e) {
-            // An engine refusal is in the audit trail; this line says where it came from.
-            LOG_WARN(TAG, logf("Paper order failed", {{"account", log_mask(account.account_id)},
-                                                      {"symbol", order.symbol},
-                                                      {"side", side},
-                                                      {"qty", order.quantity},
-                                                      {"error", e.what()}}));
-            order_entry_->show_order_status(tr("Order failed: %1").arg(e.what()), false);
-            return;
-        }
-
-        // Refresh paper portfolio (positions/holdings/orders/funds/stats).
+        UnifiedOrder paper = order;
+        if (order.order_type == OrderType::Market && ltp > 0)
+            paper.price = ltp; // fills at the price on screen
+        // Provenance for the audit trail: the agent's while an agent pressed BUY / SELL.
+        paper.source = capture_order_source(QStringLiteral("ticket"));
+        const auto result = UnifiedTrading::instance().place_order(account.account_id, paper);
+        QString text = result.message;
+        if (result.success && order.order_type == OrderType::Market)
+            text = tr("Paper order filled: %1 @ %2")
+                       .arg(order.symbol, eqh_order_px(paper.price, order.symbol, order.exchange, account_currency_));
+        else if (result.success)
+            text = tr("Paper order queued: %1").arg(order.symbol);
+        order_entry_->show_order_status(text, result.success);
         refresh_paper_panels();
     } else {
         // Route to the broker via account-aware UnifiedTrading (LIVE, or PAPER on a native
         // broker paper venue — UnifiedTrading re-verifies that before sending).
         // Safety: capture account_id by value at click time (immutable per order lifecycle)
         const QString acct_id = focused_account_id_;
-
-        // SL / TP the broker would silently drop: refuse BEFORE the confirmation lists them
-        // as part of the order (UnifiedTrading refuses again at the broker boundary). The
-        // ticket already disables them for LIVE; this also covers a broker paper venue.
-        if (order.stop_loss > 0.0 || order.take_profit > 0.0) {
-            auto* broker = BrokerRegistry::instance().get(account.broker_id);
-            if (!broker || !entry_sl_tp_honoured(broker->profile(), order.product_type, order.stop_loss > 0.0,
-                                                 order.take_profit > 0.0)) {
-                order_entry_->show_order_status(
-                    tr("%1 does not accept this stop-loss / take-profit on the entry order — nothing was sent. "
-                       "Clear SL/TP and place a separate SL order.")
-                        .arg(broker ? broker->profile().display_name : account.broker_id),
-                    false);
+        auto order_copy = order;
+        const auto now = QDateTime::currentDateTime();
+        if (unanswered_ && unanswered_->account_id == acct_id && eqh_same_order(unanswered_->order, order) &&
+            unanswered_->sent.secsTo(now) < kEqhUnansweredSecs) {
+            const auto again = QMessageBox::warning(
+                this, tr("Send the same order again?"),
+                tr("The same order was sent at %1 and there is no answer yet: it may have arrived. Look for it under "
+                   "ORDERS first.\n\nSend it again?")
+                    .arg(unanswered_->sent.toString(QStringLiteral("HH:mm:ss"))),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+            if (again != QMessageBox::Yes) {
+                order_entry_->show_order_status(tr("Not sent again"), false);
                 return;
             }
+            order_copy.client_order_id = unanswered_->order.client_order_id; // a broker that checks refuses the copy
         }
 
         // Pre-send confirmation. Manual orders are synchronous (the trader is
@@ -705,11 +653,13 @@ void EquityTradingScreen::on_order_submitted(const UnifiedOrder& order) {
         }
 
         QPointer<EquityTradingScreen> self = this;
-        auto order_copy = order;
         // Captured here on the GUI thread, after the confirmation: the order runs on a
         // worker where no agent step is visible. A person who answered the confirmation
         // is outside the agent's step, so their order stays "ticket".
         order_copy.source = capture_order_source(QStringLiteral("ticket"));
+        if (order_copy.client_order_id.isEmpty())
+            order_copy.client_order_id = make_client_order_ref();
+        unanswered_ = Unanswered{acct_id, order_copy, now};
         // Dedicated order executor — never queued behind the shared global pool.
         (void)QtConcurrent::run(&order_thread_pool(), [self, acct_id, order_copy]() {
             if (!self)
@@ -717,22 +667,18 @@ void EquityTradingScreen::on_order_submitted(const UnifiedOrder& order) {
             auto result = UnifiedTrading::instance().place_order(acct_id, order_copy);
             QMetaObject::invokeMethod(
                 self,
-                [self, acct_id, result]() {
+                [self, result, sent = order_copy.client_order_id]() {
                     if (!self)
                         return;
-                    if (result.success) {
-                        LOG_DEBUG(TAG, QString("Order placed: %1").arg(result.order_id)); // audited by UnifiedTrading
-                        self->order_entry_->show_order_status(self->tr("Order placed: %1").arg(result.order_id), true);
-                        // A native-paper blotter lives at the broker and otherwise only
-                        // refreshes on the 5-min poll — pull it now (async, stream-owned).
-                        // The response's own mode tag says whether THIS order went to a
-                        // broker paper venue, whatever account is focused by now.
-                        if (result.mode == QLatin1String("paper"))
-                            DataStreamManager::instance().refresh_portfolio(acct_id);
-                    } else {
-                        LOG_DEBUG(TAG, QString("Order failed: %1").arg(result.message)); // audited by UnifiedTrading
-                        self->order_entry_->show_order_status(result.message, false);
-                    }
+                    if (!outcome_unknown(result.message) && self->unanswered_ &&
+                        self->unanswered_->order.client_order_id == sent)
+                        self->unanswered_.reset();
+                    // Audited by UnifiedTrading; the account's books are read again by OrderWatch.
+                    QString text = result.message;
+                    if (result.success)
+                        text = self->tr("Order placed: %1").arg(result.order_id) +
+                               (text.isEmpty() ? QString() : QStringLiteral(". ") + text);
+                    self->order_entry_->show_order_status(text, result.success);
                 },
                 Qt::QueuedConnection);
         });
@@ -749,16 +695,6 @@ void EquityTradingScreen::on_multi_broker_submit(const trading::UnifiedOrder& or
         order_entry_->show_order_status(tr("No target accounts selected"), false);
         return;
     }
-    // SL / TP cannot be honoured uniformly across accounts (most brokers would drop them on
-    // the entry order; a background paper account has no tick-driven bracket) — refuse
-    // rather than send N orders the trader believes are protected.
-    if (order.stop_loss > 0.0 || order.take_profit > 0.0) {
-        order_entry_->show_order_status(tr("Stop-loss / take-profit are not supported on multi-broker orders — "
-                                           "nothing was sent. Clear SL/TP or place the order per account."),
-                                        false);
-        return;
-    }
-
     // Only accounts that still exist may receive the order — the inline BROKERS
     // selector caches ids, and one may have been removed/deactivated since it was
     // ticked. Broadcasting to a stale id is a silently-dropped order at best.
@@ -800,6 +736,10 @@ void EquityTradingScreen::on_multi_broker_submit(const trading::UnifiedOrder& or
     // Every field that rides along must be visible before N orders go out.
     if (order.stop_price > 0.0)
         detail += tr("\n\nTrigger %1").arg(eqh_order_px(order.stop_price, order.symbol, order.exchange));
+    if (order.stop_loss > 0.0)
+        detail += tr("\nStop loss %1").arg(eqh_order_px(order.stop_loss, order.symbol, order.exchange));
+    if (order.take_profit > 0.0)
+        detail += tr("\nTake profit %1").arg(eqh_order_px(order.take_profit, order.symbol, order.exchange));
     const auto ret = QMessageBox::question(this, tr("Multi-Broker Order"), detail, QMessageBox::Yes | QMessageBox::No,
                                            QMessageBox::No);
     if (ret != QMessageBox::Yes) {
@@ -1020,6 +960,15 @@ void EquityTradingScreen::on_cancel_order(const QString& order_id) {
         refresh_paper_panels();
     } else {
         const QString acct_id = focused_account_id_;
+        if (const auto plan = plan_of_order(order_id)) {
+            if (QMessageBox::question(this, tr("Cancel order"),
+                                      tr("This order protects your position in %1. Without it the position has no "
+                                         "stop.\n\nCancel it?")
+                                          .arg(plan->symbol),
+                                      QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes)
+                ExitPlans::instance().cancel(plan->id);
+            return;
+        }
         QPointer<EquityTradingScreen> self = this;
         (void)QtConcurrent::run(&order_thread_pool(), [self, acct_id, order_id]() {
             if (!self)
@@ -1067,66 +1016,63 @@ void EquityTradingScreen::refresh_candles() {
     request_chart_history(); // broker stream or public feed, whichever serves the screen
 }
 
-void EquityTradingScreen::async_modify_order(const QString& order_id, double qty, double price) {
-    // Local paper (incl. the built-in account): modify = cancel + re-place with the
-    // new values in the simulator (pt_modify_order). Synchronous, no broker.
-    {
-        const auto account = AccountManager::instance().get_account(focused_account_id_);
-        if (account.trading_mode == QLatin1String("paper") && !focused_native_paper_) {
-            try {
-                const PtOrder repl = pt_modify_order(order_id, qty, price);
-                order_entry_->show_status_message(
-                    tr("Paper order modified (re-placed as %1; it loses its time priority)").arg(repl.id.left(8)), true);
-            } catch (const std::exception& e) {
-                // The refusal is audited by the paper engine (Order modify rejected).
-                LOG_WARN(TAG, logf("Paper order modify refused", {{"order_id", order_id}, {"error", e.what()}}));
-                order_entry_->show_status_message(tr("Modify refused: %1").arg(QString::fromUtf8(e.what())), false);
-            }
-            PaperMarkService::instance().resync();
-            refresh_paper_panels();
-            return;
-        }
+void EquityTradingScreen::on_repeat_order(const trading::BrokerOrderInfo& order, bool opposite) {
+    if (order.symbol != selected_symbol_)
+        on_symbol_selected(order.symbol); // empties the ticket's prices
+    const auto* broker = BrokerRegistry::instance().get(broker_id_for_focused());
+    UnifiedOrder again;
+    again.side = (trading::order_side_from_str(order.side).value_or(OrderSide::Buy) == OrderSide::Buy) != opposite
+                     ? OrderSide::Buy
+                     : OrderSide::Sell;
+    again.order_type = trading::order_type_from_str(order.order_type).value_or(OrderType::Limit);
+    again.quantity = order.quantity;
+    again.price = order.price;
+    again.stop_price = order.trigger_price > 0.0 ? order.trigger_price : order.stop_price;
+    again.product_type =
+        broker ? broker->product_from_wire(order.product_type) : trading::product_from_broker_str(order.product_type);
+    order_entry_->fill_from(again);
+    workspace_->reveal_ticket();
+    order_entry_->show_status_message(tr("The order is in the ticket: check it, then send it."), true);
+}
+
+std::optional<trading::ExitPlan> EquityTradingScreen::plan_of_order(const QString& order_id) const {
+    for (const ExitPlan& plan : ExitPlans::instance().plans_of(focused_account_id_)) {
+        if (plan.state != ExitState::Closing && plan.orders.contains(order_id))
+            return plan;
     }
+    return std::nullopt;
+}
+
+void EquityTradingScreen::on_change_order(const trading::BrokerOrderInfo& order) {
+    const QString acct_id = focused_account_id_;
+    if (const auto plan = plan_of_order(order.order_id)) { // so that the terminal goes on looking after it
+        bottom_panel_->protect_position(plan->symbol, plan->product);
+        return;
+    }
+    const bool live = AccountManager::instance().get_account(acct_id).trading_mode == QLatin1String("live");
+    if (const auto edit = ModifyOrderDialog::ask(this, order, live))
+        send_order_edit(order.order_id, *edit);
+}
+
+void EquityTradingScreen::send_order_edit(const QString& order_id, const trading::OrderEdit& edit) {
     const QString acct_id = focused_account_id_;
     QPointer<EquityTradingScreen> self = this;
-    (void)QtConcurrent::run(&order_thread_pool(), [self, acct_id, order_id, qty, price]() {
-        if (!self)
-            return;
-        QJsonObject mods;
-        // "quantity" is the only spelling any broker's modify_order reads — the
-        // "qty" key that used to be sent alongside it was read by nothing.
-        // UnifiedTrading::modify_order hydrates side/symbol/exchange/product/
-        // order_type from the resting order, so this only carries the deltas.
-        if (qty > 0)
-            mods["quantity"] = qty;
-        if (price > 0)
-            mods["price"] = price;
-        auto result = UnifiedTrading::instance().modify_order(acct_id, order_id, mods);
-        if (!self)
-            return; // QMetaObject::invokeMethod asserts on a null receiver
+    (void)QtConcurrent::run(&order_thread_pool(), [self, acct_id, order_id, edit]() {
+        const auto result = UnifiedTrading::instance().change_order(acct_id, order_id, edit);
         QMetaObject::invokeMethod(
-            self,
-            [self, acct_id, order_id, result]() {
+            QCoreApplication::instance(),
+            [self, order_id, result]() {
                 if (!self)
                     return;
-                // A rejected modify (filled, bad price, market closed, expired token) used to
-                // be logged only: the dialog closed and the trader could not tell whether a
-                // REAL order was changed. Say what happened and repaint the blotter.
-                if (result.success) {
-                    LOG_DEBUG(TAG, QString("Order modified: %1").arg(result.order_id)); // audited by UnifiedTrading
-                    self->order_entry_->show_status_message(
-                        self->tr("Order %1 modified").arg(order_id.left(12)), true);
-                } else {
-                    LOG_DEBUG(TAG, QString("Order modify failed: %1").arg(result.message)); // audited by UnifiedTrading
-                    self->order_entry_->show_status_message(
-                        self->tr("Modify of order %1 failed: %2")
-                            .arg(order_id.left(12),
-                                 result.message.isEmpty() ? self->tr("no reason given") : result.message),
-                        false);
-                }
-                // Paper orders cannot be modified (the refusal above says so); a broker blotter
-                // is pulled now instead of on the 5-min poll (async, stream-owned).
-                DataStreamManager::instance().refresh_portfolio(acct_id);
+                QString text = self->tr("Order %1 changed").arg(order_id.left(12));
+                if (!result.success)
+                    text = self->tr("Order %1 was not changed: %2").arg(order_id.left(12), result.message);
+                else if (!result.message.isEmpty())
+                    text += QStringLiteral(". ") + result.message;
+                self->order_entry_->show_status_message(text, result.success);
+                self->refresh_paper_panels(); // a broker's blotter is read again by OrderWatch
+                if (!result.success)
+                    self->update_chart_orders(/*redraw=*/true); // a line that was dragged goes back
             },
             Qt::QueuedConnection);
     });
@@ -1215,8 +1161,9 @@ void EquityTradingScreen::refresh_paper_panels() {
                 h.quantity = p.quantity;
                 h.avg_price = p.entry_price;
                 h.ltp = p.current_price > 0.0 ? p.current_price : p.entry_price;
-                h.invested_value = p.entry_price * p.quantity * fx;
-                h.current_value = h.ltp * p.quantity * fx;
+                h.worth = p.worth;
+                h.invested_value = p.cost() * fx;
+                h.current_value = h.ltp * p.quantity * p.worth * fx;
                 // Sign P&L by side: a short position gains when price falls. Using the
                 // long formula unconditionally inverted short-side P&L and corrupted
                 // holdings_value/total_equity.
@@ -1252,6 +1199,7 @@ void EquityTradingScreen::refresh_paper_panels() {
         // session starts empty). Keep the picker in sync with the viewed day.
         bottom_panel_->set_orders_date(orders_view_day_);
         bottom_panel_->set_paper_orders(paper_orders_for_day(account.paper_portfolio_id, orders_view_day_));
+        set_working_orders(pt_get_orders(account.paper_portfolio_id, QStringLiteral("pending")));
 
         // ── Funds card view ──
         EquityFundsView fv;
@@ -1501,7 +1449,7 @@ void EquityTradingScreen::open_order_ticket_for(const QString& symbol, const QSt
     const QString want_type = order_type.trimmed().toLower();
     const bool type_unknown = !want_type.isEmpty() && want_type != QLatin1String("market") &&
                               want_type != QLatin1String("limit");
-    type_combo->setCurrentIndex(want_type == QLatin1String("limit") ? 1 : 0);
+    type_combo->setCurrentIndex(type_unknown ? -1 : want_type == QLatin1String("limit") ? 1 : 0);
     form->addRow(tr("Type"), type_combo);
 
     // Lot / tick of THIS instrument, to check a value as if it had been typed. Paper on
@@ -1593,7 +1541,7 @@ void EquityTradingScreen::open_order_ticket_for(const QString& symbol, const QSt
         QStringList hard;
         QStringList advice;
         const double q = qty_spin->value();
-        if (type_unknown)
+        if (type_combo->currentIndex() < 0)
             hard << tr("Order type \"%1\" is not available on this ticket \xE2\x80\x94 pick Market or Limit.")
                         .arg(order_type.trimmed());
         if (!(q > 0.0))
@@ -1859,20 +1807,13 @@ void EquityTradingScreen::on_cancel_all_orders() {
                 if (result.success && result.data) {
                     const auto& r = *result.data;
                     self->order_entry_->show_order_status(
-                        self->tr("Cancelled %1 order(s)%2")
+                        self->tr("Cancelled %1 order(s)%2%3")
                             .arg(r.canceled_order_ids.size())
-                            .arg(r.failed.isEmpty() ? QString() : self->tr(", %1 failed").arg(r.failed.size())),
+                            .arg(r.failed.isEmpty() ? QString() : self->tr(", %1 failed").arg(r.failed.size()),
+                                 r.kept > 0 ? self->tr("; %1 that protect positions stay").arg(r.kept) : QString()),
                         r.failed.isEmpty());
                 } else {
                     self->order_entry_->show_order_status(result.error, false);
-                }
-                // Local paper: the simulator cancelled the rows; the matcher must drop them
-                // too (it would otherwise still try to fill them). Re-register what is left.
-                if (!self->focused_paper_portfolio_id_.isEmpty()) {
-                    const QString pid = self->focused_paper_portfolio_id_;
-                    OrderMatcher::instance().clear_portfolio_orders(pid);
-                    for (const auto& o : pt_get_orders(pid, QStringLiteral("pending")))
-                        OrderMatcher::instance().add_order(o);
                 }
                 self->refresh_paper_panels();
             },
@@ -1885,78 +1826,54 @@ void EquityTradingScreen::on_close_all_positions() {
         order_entry_->show_order_status(tr("No account selected — add one via ACCOUNTS"), false);
         return;
     }
-    auto account = AccountManager::instance().get_account(focused_account_id_);
-
-    // SQUARE OFF ALL acts on the POSITIONS tab only (intraday MIS/NRML). CNC /
-    // delivery exposure lives in Holdings and is squared off separately — this
-    // button never touches it. (The shared UnifiedTrading::close_all_positions
-    // closes everything, so we collect intraday-only targets and close each.)
-    struct Target {
-        QString symbol;
-        QString exchange;
-        QString product;
-    };
-    QVector<Target> targets;
-    if (account.trading_mode == "paper" && !focused_native_paper_ && !account.paper_portfolio_id.isEmpty()) {
-        for (const auto& p : pt_get_positions(account.paper_portfolio_id)) {
-            if (p.quantity == 0.0 || product_is_delivery(p.product))
-                continue; // CNC/delivery -> Holdings, not squared here
-            targets.push_back({p.symbol, QString(), p.product});
-        }
-    } else {
-        // live_positions_ is the Positions tab feed (broker get_positions);
-        // Holdings come from a separate holdings feed and are not included.
-        // Squared-off rows (Zerodha & co. keep them in the net list with qty 0) are not
-        // open: the broker close answers "Position not found" for them, which used to
-        // end a fully successful SQUARE OFF ALL in red "M failed".
-        for (const auto& p : live_positions_)
-            if (p.quantity != 0.0)
-                targets.push_back({p.symbol, p.exchange, p.product_type});
-    }
-    if (targets.isEmpty()) {
-        order_entry_->show_order_status(tr("No open positions to square off"), false);
-        return;
-    }
-
+    // Positions only: what is carried as delivery is in Holdings and has its own button.
     if (simulated_on_delayed_prices()) {
         // Delayed-price paper: each close fills at the delayed price while its venue is
         // open, else queues for the open (simulated_close). Local, synchronous.
         int ok = 0, fail = 0;
         QStringList notes;
-        for (const auto& t : targets) {
+        const auto account = AccountManager::instance().get_account(focused_account_id_);
+        for (const auto& p : pt_get_positions(account.paper_portfolio_id)) {
+            if (p.quantity == 0.0 || product_is_delivery(p.product))
+                continue;
             QString msg;
-            simulated_close(t.symbol, t.product, 0.0, &msg) ? ++ok : ++fail;
+            simulated_close(p.symbol, p.product, 0.0, &msg) ? ++ok : ++fail;
             notes << msg;
         }
-        order_entry_->show_order_status(tr("Square off: %1 done / queued%2 \xE2\x80\x94 %3")
-                                            .arg(ok)
-                                            .arg(fail > 0 ? tr(", %1 refused").arg(fail) : QString())
-                                            .arg(notes.join(QStringLiteral("; "))),
-                                        fail == 0);
+        order_entry_->show_order_status(notes.isEmpty() ? tr("No open positions to square off")
+                                                        : tr("Square off: %1 done / queued%2 \xE2\x80\x94 %3")
+                                                              .arg(ok)
+                                                              .arg(fail > 0 ? tr(", %1 refused").arg(fail) : QString())
+                                                              .arg(notes.join(QStringLiteral("; "))),
+                                        fail == 0 && !notes.isEmpty());
         refresh_paper_panels();
         return;
     }
 
     const QString acct_id = focused_account_id_;
     QPointer<EquityTradingScreen> self = this;
-    (void)QtConcurrent::run(&order_thread_pool(), [self, acct_id, targets]() {
-        if (!self)
-            return;
-        int ok = 0, fail = 0;
-        for (const auto& t : targets) {
-            auto r = UnifiedTrading::instance().close_position(acct_id, t.symbol, t.exchange, t.product);
-            r.success ? ++ok : ++fail;
-        }
+    (void)QtConcurrent::run(&order_thread_pool(), [self, acct_id]() {
+        // From the book as it is now, not from the table: that may be minutes old.
+        const auto closed =
+            UnifiedTrading::instance().close_all_positions(acct_id, UnifiedTrading::Positions::NotDelivery);
         QMetaObject::invokeMethod(
-            self,
-            [self, ok, fail]() {
+            QCoreApplication::instance(),
+            [self, closed]() {
                 if (!self)
                     return;
-                self->order_entry_->show_order_status(
-                    self->tr("Closed %1 position(s)%2")
-                        .arg(ok)
-                        .arg(fail > 0 ? self->tr(", %1 failed").arg(fail) : QString()),
-                    fail == 0);
+                const int ok = closed.data ? int(closed.data->closed_symbols.size()) : 0;
+                QStringList errors;
+                if (closed.data) {
+                    for (const auto& [symbol, why] : closed.data->failed)
+                        errors << QStringLiteral("%1: %2").arg(symbol, why);
+                } else {
+                    errors << closed.error;
+                }
+                QString text = ok == 0 && errors.isEmpty() ? self->tr("No open positions to square off")
+                                                           : self->tr("Closed %1 position(s)").arg(ok);
+                if (!errors.isEmpty())
+                    text += self->tr(", %1 failed: %2").arg(errors.size()).arg(errors.join(QStringLiteral("; ")));
+                self->order_entry_->show_order_status(text, errors.isEmpty());
                 self->refresh_paper_panels();
             },
             Qt::QueuedConnection);
@@ -2167,12 +2084,15 @@ void EquityTradingScreen::on_strategy_submitted(const trading::BasketOrderReques
                 [self, acct_id, strategy_name, result]() {
                     if (!self)
                         return;
-                    self->order_entry_->show_order_status(
-                        self->tr("Strategy: %1/%2 legs placed%3")
-                            .arg(result.successful)
-                            .arg(result.total)
-                            .arg(result.failed > 0 ? self->tr(", %1 failed").arg(result.failed) : QString()),
-                        result.failed == 0);
+                    QStringList refused;
+                    for (const auto& leg : result.results) {
+                        if (!leg.success)
+                            refused << QStringLiteral("%1: %2").arg(leg.symbol, leg.error);
+                    }
+                    QString text = self->tr("Strategy: %1 of %2 legs placed").arg(result.successful).arg(result.total);
+                    if (!refused.isEmpty())
+                        text += QStringLiteral(". ") + refused.join(QStringLiteral("; "));
+                    self->order_entry_->show_order_status(text, result.failed == 0);
                     self->refresh_paper_panels();
                     // Partial fill of a multi-leg strategy = unhedged exposure.
                     if (result.failed > 0 && result.successful > 0)

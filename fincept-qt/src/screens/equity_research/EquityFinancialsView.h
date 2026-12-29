@@ -3,8 +3,8 @@
 // The whole Financials tab UI, independent of the data service (EquityFinancialsTab feeds it):
 //   header strip   company · reporting currency + scale · ANNUAL / QUARTERLY / TTM · units
 //                  (reported / common size / YoY %) · fiscal year end · source + "as of" · EXPORT;
-//   section bar    OVERVIEW · INCOME STATEMENT · BALANCE SHEET · CASH FLOW · RATIOS & QUALITY · PEERS,
-//                  and the selected period (click a bar / header anywhere to select it);
+//   section bar    OVERVIEW · INCOME FLOW · INCOME STATEMENT · BALANCE SHEET · CASH FLOW · RATIOS & QUALITY ·
+//                  PEERS · COMPARE, and the selected period (click a bar / header anywhere to select it);
 //   KPI ribbon     twelve tiles for the selected period (value, change vs a year earlier with sign
 //                  and arrow, five-period sparkline; a missing input says why);
 //   body           loading skeleton | designed empty / error page (RETRY) | the sections.
@@ -12,6 +12,7 @@
 // the data, basis, units or selected period change.
 #pragma once
 
+#include "core/report/ReportBlocks.h"
 #include "screens/equity_research/EquityFinancialsCommon.h"
 
 #include <QHash>
@@ -62,16 +63,27 @@ class EquityFinancialsView : public QWidget {
     /// 0 none, 1 loading, 2 failed (with message).
     void set_peers_state(int state, const QString& message = {});
 
-    /// Section routing hook: "overview" | "income" | "balance" | "cashflow" | "ratios" | "peers".
+    /// The second company of the COMPARE section; it stays when the first one changes.
+    void set_other(const FinBundlePtr& other);
+    /// While it loads, or why it did not.
+    void set_compare_status(const QString& text, bool warn);
+
+    /// Section routing hook: "overview" | "flow" | "income" | "balance" | "cashflow" | "ratios" | "peers" |
+    /// "compare".
     void show_section(const QString& key);
     QString section() const { return section_; }
 
     /// Re-format everything from the data held (number / currency format changed).
     void refresh_format();
 
+    /// The section on show with its currency, scale and source, for a report.
+    report::ReportPayload report_payload() const;
+
   signals:
     void retry_requested();
     void peers_requested();
+    /// COMPARE: a ticker or a name as the user typed it.
+    void compare_requested(const QString& text);
 
   protected:
     void changeEvent(QEvent* e) override;
@@ -90,11 +102,13 @@ class EquityFinancialsView : public QWidget {
     void export_to(bool clipboard);
     void collect_export(QStringList& headers, QVector<QStringList>& rows);
     int latest() const;
+    QStringList peer_symbols() const;
 
     FinBundlePtr bundle_;
     FinViewState vs_;
     QString section_ = QStringLiteral("overview");
     QVector<services::equity::PeerData> peers_;
+    FinBundlePtr other_;
     int peers_state_ = 0;
     QString peers_message_;
     quint64 data_gen_ = 1;  ///< bumps on new data / basis / units / format

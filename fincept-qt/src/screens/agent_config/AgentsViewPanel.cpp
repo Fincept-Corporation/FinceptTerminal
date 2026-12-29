@@ -1172,7 +1172,7 @@ void AgentsViewPanel::rebuild_structured_view() {
 
 void AgentsViewPanel::show_result(const services::AgentExecutionResult& r) {
     // The JSON / markdown answer always backs page 0 (copy, RAW, draft save).
-    agent_result::show_markdown(result_display_, r.response);
+    agent_result::show_markdown(result_display_, r.display_text());
     if (r.structured_model.isEmpty() || r.structured_data.isEmpty()) {
         clear_structured();
         return;
@@ -1424,6 +1424,11 @@ void AgentsViewPanel::refresh_llm_pill() {
     }
     test_llm_ok_ = !resolved.provider.isEmpty();
     refresh_test_preview();
+    emit run_model_changed();
+}
+
+QString AgentsViewPanel::run_model_text() const {
+    return llm_resolved_lbl_ ? llm_resolved_lbl_->text() : QString();
 }
 
 // ── Population ────────────────────────────────────────────────────────────────

@@ -1,4 +1,4 @@
-# AI agents
+# Open-source AI agents for finance and investing
 
 The agent frameworks behind Agent Config, the Agent Workbench, AI Quant Lab's
 Deep Agent and RD-Agent panels. The C++ side (`src/services/agents/AgentService*`,

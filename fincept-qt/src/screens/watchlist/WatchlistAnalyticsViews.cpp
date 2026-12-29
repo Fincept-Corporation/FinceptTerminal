@@ -1,5 +1,6 @@
 #include "screens/watchlist/WatchlistAnalyticsViews.h"
 
+#include "screens/watchlist/WatchlistMath.h"
 #include "ui/charts/HeatmapGrid.h"
 #include "ui/charts/MatrixHeatmap.h"
 #include "ui/formatting/NumberFormat.h"
@@ -28,63 +29,6 @@ namespace fonts = fincept::ui::fonts;
 
 namespace {
 
-struct WlaSeries {
-    QVector<qint64> days; ///< UTC day number of each return
-    QVector<double> rets; ///< log return from the previous bar
-};
-
-WlaSeries wla_returns(const QVector<services::HistoryPoint>& bars, qint64 from_day) {
-    QVector<QPair<qint64, double>> closes;
-    closes.reserve(bars.size());
-    for (const auto& b : bars) {
-        if (b.timestamp > 0 && b.close > 0)
-            closes.append({b.timestamp / 86400, b.close});
-    }
-    std::sort(closes.begin(), closes.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    WlaSeries s;
-    for (int i = 1; i < closes.size(); ++i) {
-        if (closes[i].first == closes[i - 1].first || closes[i].first < from_day)
-            continue;
-        s.days.append(closes[i].first);
-        s.rets.append(std::log(closes[i].second / closes[i - 1].second));
-    }
-    return s;
-}
-
-double wla_pearson(const WlaSeries& a, const WlaSeries& b, int min_overlap) {
-    // Merge-intersect the two sorted day lists.
-    double sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
-    int n = 0;
-    int i = 0;
-    int j = 0;
-    while (i < a.days.size() && j < b.days.size()) {
-        if (a.days[i] < b.days[j]) {
-            ++i;
-        } else if (b.days[j] < a.days[i]) {
-            ++j;
-        } else {
-            const double x = a.rets[i];
-            const double y = b.rets[j];
-            sx += x;
-            sy += y;
-            sxx += x * x;
-            syy += y * y;
-            sxy += x * y;
-            ++n;
-            ++i;
-            ++j;
-        }
-    }
-    if (n < min_overlap)
-        return std::numeric_limits<double>::quiet_NaN();
-    const double cov = sxy - sx * sy / n;
-    const double vx = sxx - sx * sx / n;
-    const double vy = syy - sy * sy / n;
-    if (vx <= 0 || vy <= 0)
-        return std::numeric_limits<double>::quiet_NaN();
-    return std::clamp(cov / std::sqrt(vx * vy), -1.0, 1.0);
-}
-
 QString wla_combo_style() {
     return QStringLiteral("QComboBox { background:%1; color:%2; border:1px solid %3; padding:2px 6px; font-size:%4px; }")
         .arg(colors::BG_SURFACE(), colors::TEXT_PRIMARY(), colors::BORDER_DIM())
@@ -110,34 +54,6 @@ void wla_set_css(QWidget* w, const QString& css) {
 }
 
 } // namespace
-
-QVector<QVector<double>> watchlist_correlation(const QStringList& symbols,
-                                               const QHash<QString, QVector<services::HistoryPoint>>& series,
-                                               int window_days, int min_overlap) {
-    qint64 last_day = 0;
-    for (const QString& s : symbols) {
-        for (const auto& b : series.value(s))
-            last_day = std::max(last_day, b.timestamp / 86400);
-    }
-    const qint64 from_day = last_day - window_days;
-    QVector<WlaSeries> rets;
-    rets.reserve(symbols.size());
-    for (const QString& s : symbols)
-        rets.append(wla_returns(series.value(s), from_day));
-
-    const int n = static_cast<int>(symbols.size());
-    QVector<QVector<double>> m(n, QVector<double>(n, std::numeric_limits<double>::quiet_NaN()));
-    for (int i = 0; i < n; ++i) {
-        if (rets[i].rets.size() >= min_overlap)
-            m[i][i] = 1.0;
-        for (int j = i + 1; j < n; ++j) {
-            const double r = wla_pearson(rets[i], rets[j], min_overlap);
-            m[i][j] = r;
-            m[j][i] = r;
-        }
-    }
-    return m;
-}
 
 // ── WatchlistMapView ────────────────────────────────────────────────────────
 
@@ -386,7 +302,7 @@ void WatchlistCorrelationView::recompute() {
         notes << tr("Loading history for %n more symbol(s)…", "", pending_);
     if (!failed_.isEmpty())
         notes << tr("No history: %1").arg(failed_.join(QStringLiteral(", ")));
-    notes << tr("Daily log returns, Pearson");
+    notes << tr("Daily log returns between the days both traded, Pearson");
     status_->setText(notes.join(QStringLiteral("  ·  ")));
     if (shown_.size() < 2) {
         matrix_->clear();

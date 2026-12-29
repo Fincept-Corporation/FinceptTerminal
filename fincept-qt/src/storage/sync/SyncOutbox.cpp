@@ -57,7 +57,8 @@ Result<void> SyncOutbox::record_unique(const QString& entity, const QString& loc
     if (!CloudSyncSettings::should_sync(entity))
         return Result<void>::ok();
     auto chk = Database::instance().execute(
-        "SELECT 1 FROM sync_outbox WHERE entity = ? AND local_id = ? AND op = ? LIMIT 1", {entity, local_id, op});
+        "SELECT 1 FROM sync_outbox WHERE entity = ? AND local_id = ? AND op = ? AND attempts <= ? LIMIT 1",
+        {entity, local_id, op, kMaxPushAttempts}); // a row given up on must not hold back the next one
     if (chk.is_ok() && chk.value().next())
         return Result<void>::ok(); // already pending → existing row reconciles latest state
     return record(entity, local_id, op, payload);

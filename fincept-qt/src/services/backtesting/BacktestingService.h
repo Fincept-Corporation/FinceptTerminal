@@ -50,8 +50,9 @@ class BacktestingService : public QObject {
 
     /// Load the strategy catalogue of a provider — EVERY strategy, including the ones
     /// that cannot run here (each then carries `supported: false` and a reason).
-    /// Cached 10 minutes. Arrives on result_ready(provider, "get_strategies", data).
-    void load_strategies(const QString& provider);
+    /// Cached 10 minutes; `fresh` drops every engine's cached list first (libraries were installed). Arrives on
+    /// result_ready(provider, "get_strategies", data), or error_occurred("load_strategies/<provider>", why).
+    void load_strategies(const QString& provider, bool fresh = false);
 
     /// Load command option lists (label_types, splitter_types, etc.) for a provider
     void load_command_options(const QString& provider);

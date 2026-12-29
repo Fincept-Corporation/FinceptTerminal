@@ -3,6 +3,7 @@
 #include <QColor>
 #include <QDate>
 #include <QString>
+#include <QStringList>
 #include <QVector>
 
 namespace fincept::services {
@@ -43,7 +44,19 @@ struct DbnDataPoint {
     QString seasonal;      // label of its seasonal-adjustment dimension, e.g. "Seasonally Adjusted"
     QString provider_name; // "U.S. Bureau of Labor Statistics"
     QString indexed_at;    // when DBnomics last indexed the series (ISO timestamp) — its vintage
+    QString dataset_code;  // the dataset that answered: "WEO:latest" stands for an edition, "WEO:2025-04"
+    QDate projected_from;  // first period that is projected, not reported (invalid: all of it is reported)
 };
+
+/// The distinct units of `series` in the order they first appear; "" stands for a series whose provider
+/// names none. More than one: the figures do not belong on one axis.
+inline QStringList dbn_units(const QVector<DbnDataPoint>& series) {
+    QStringList units;
+    for (const auto& s : series)
+        if (const QString unit = s.unit.simplified(); !units.contains(unit, Qt::CaseInsensitive))
+            units << unit;
+    return units;
+}
 
 // ── Search ───────────────────────────────────────────────────────────────────
 

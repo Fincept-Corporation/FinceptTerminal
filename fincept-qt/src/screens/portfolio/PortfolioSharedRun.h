@@ -39,6 +39,7 @@
 #include <QDateTime>
 #include <QHash>
 #include <QJsonArray>
+#include <QJsonObject>
 #include <QJsonValue>
 #include <QList>
 #include <QObject>
@@ -76,6 +77,28 @@ inline QString portfolio_run_key(const portfolio::PortfolioSummary& s) {
     a.append(services::PortfolioService::benchmark_for(s.portfolio));
     a.append(s.base_currency.isEmpty() ? s.portfolio.currency : s.base_currency);
     return s.portfolio.id + QLatin1Char('|') + ui::autoload::signature_of(QJsonValue(a));
+}
+
+/// What a portfolio hands to the Backtesting screen: the holdings that have a value, their
+/// weights (fractions) and their total value as the starting capital. Tracked cash is not
+/// invested there, and a holding without a price or FX rate has no weight. Empty while
+/// nothing is valued.
+inline QJsonObject portfolio_backtest_config(const portfolio::PortfolioSummary& s) {
+    QJsonArray symbols;
+    QJsonArray weights;
+    double capital = 0.0;
+    for (const auto& h : s.holdings) {
+        if (!h.valued() || !std::isfinite(h.weight) || h.weight <= 0.0)
+            continue;
+        symbols.append(h.symbol);
+        weights.append(h.weight / 100.0);
+        capital += h.market_value;
+    }
+    if (symbols.isEmpty())
+        return {};
+    return QJsonObject{{QStringLiteral("symbols"), symbols},
+                       {QStringLiteral("weights"), weights},
+                       {QStringLiteral("initialCapital"), capital}};
 }
 
 class PortfolioSharedRun : public QObject {

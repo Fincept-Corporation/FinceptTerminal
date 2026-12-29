@@ -1,11 +1,24 @@
 #include "services/workflow/nodes/TradingNodes.h"
 
+#include "services/workflow/ExchangeClock.h"
 #include "services/workflow/NodeRegistry.h"
 
 namespace fincept::workflow {
 
 // accent_color: node-category identity colours, written for the dark theme;
 // the node editor draws them through ui::colors::legible().
+namespace {
+/// Exchanges an order can name: the Indian segments and US venues of the connected brokers, then
+/// every other exchange the paper book can price. NodeRegistry preselects the user's own.
+QStringList trd_exchanges() {
+    QStringList list = {"NSE", "BSE", "NFO", "MCX", "CDS", "NASDAQ", "NYSE"};
+    for (const QString& e : exchange_clock::options())
+        if (!list.contains(e))
+            list.append(e);
+    return list;
+}
+} // namespace
+
 void register_trading_nodes(NodeRegistry& registry) {
     registry.register_type({
         .type_id = "trading.place_order",
@@ -32,7 +45,7 @@ void register_trading_nodes(NodeRegistry& registry) {
                  {"fyers", "zerodha", "alpaca", "ibkr", "upstox", "dhan"},
                  "Broker (live mode only)"},
                 {"symbol", "Symbol", "string", "", {}, "Ticker symbol", true},
-                {"exchange", "Exchange", "select", "NSE", {"NSE", "BSE", "NFO", "MCX", "CDS", "NASDAQ", "NYSE"}, ""},
+                {"exchange", "Exchange", "select", "NSE", trd_exchanges(), ""},
                 {"side", "Side", "select", "buy", {"buy", "sell"}, "", true},
                 {"product_type",
                  "Product Type",
@@ -46,6 +59,19 @@ void register_trading_nodes(NodeRegistry& registry) {
                 // Stop / stop_limit orders had no trigger field: paper always failed and live
                 // went to the broker as SL / SL-M with trigger 0.
                 {"stop_price", "Trigger Price", "number", 0, {}, "Required for stop / stop_limit orders"},
+                {"stop_loss",
+                 "Stop Loss",
+                 "number",
+                 0,
+                 {},
+                 "Protects the position once the order has filled. 0 = none"},
+                {"trail",
+                 "Trail Distance",
+                 "number",
+                 0,
+                 {},
+                 "The stop loss follows the price at this distance while the terminal is open. 0 = it stays"},
+                {"take_profit", "Take Profit", "number", 0, {}, "Target price once the order has filled. 0 = none"},
                 {"validity", "Validity", "select", "DAY", {"DAY", "IOC"}, ""},
             },
         .execute = nullptr,
@@ -85,8 +111,9 @@ void register_trading_nodes(NodeRegistry& registry) {
                 {"mode", "Mode", "select", "paper", {"paper", "live"}, ""},
                 {"broker", "Broker", "select", "fyers", {"fyers", "zerodha", "alpaca", "ibkr", "upstox", "dhan"}, ""},
                 {"order_id", "Order ID", "string", "", {}, "Order ID to modify", true},
-                {"quantity", "New Quantity", "number", 0, {}, ""},
-                {"price", "New Price", "number", 0, {}, ""},
+                {"quantity", "New Quantity", "number", 0, {}, "0 = unchanged"},
+                {"price", "New Price", "number", 0, {}, "0 = unchanged"},
+                {"stop_price", "New Trigger Price", "number", 0, {}, "Of a stop / stop_limit order. 0 = unchanged"},
             },
         .execute = nullptr,
     });
@@ -132,7 +159,7 @@ void register_trading_nodes(NodeRegistry& registry) {
         .type_id = "trading.get_holdings",
         .display_name = "Get Holdings",
         .category = "Trading",
-        .description = "Retrieve portfolio holdings (live mode only)",
+        .description = "Retrieve portfolio holdings",
         .icon_text = "T",
         .accent_color = "#16a34a",
         .version = 2,
@@ -179,7 +206,7 @@ void register_trading_nodes(NodeRegistry& registry) {
                 {"mode", "Mode", "select", "paper", {"paper", "live"}, ""},
                 {"broker", "Broker", "select", "fyers", {"fyers", "zerodha", "alpaca", "ibkr", "upstox", "dhan"}, ""},
                 {"symbol", "Symbol", "string", "", {}, "Ticker symbol", true},
-                {"exchange", "Exchange", "select", "NSE", {"NSE", "BSE", "NFO", "MCX", "CDS", "NASDAQ", "NYSE"}, ""},
+                {"exchange", "Exchange", "select", "NSE", trd_exchanges(), ""},
                 {"product_type", "Product Type", "select", "delivery", {"delivery", "intraday", "margin", "mtf"}, ""},
                 {"quantity", "Quantity", "number", 0, {}, "0 = whole position; capped at the position size"},
             },
@@ -192,7 +219,7 @@ void register_trading_nodes(NodeRegistry& registry) {
         .type_id = "trading.bracket_order",
         .display_name = "Bracket Order",
         .category = "Trading",
-        .description = "OCO bracket: entry + stop loss + take profit",
+        .description = "Intraday entry with a stop loss and a take profit; one cancels the other",
         .icon_text = "T",
         .accent_color = "#16a34a",
         .version = 2,
@@ -203,11 +230,17 @@ void register_trading_nodes(NodeRegistry& registry) {
                 {"mode", "Mode", "select", "paper", {"paper", "live"}, ""},
                 {"broker", "Broker", "select", "fyers", {"fyers", "zerodha", "alpaca", "ibkr", "upstox", "dhan"}, ""},
                 {"symbol", "Symbol", "string", "", {}, "", true},
-                {"exchange", "Exchange", "select", "NSE", {"NSE", "BSE", "NFO", "MCX", "CDS", "NASDAQ", "NYSE"}, ""},
+                {"exchange", "Exchange", "select", "NSE", trd_exchanges(), ""},
                 {"side", "Side", "select", "buy", {"buy", "sell"}, "", true},
                 {"quantity", "Quantity", "number", 1, {}, "", true},
                 {"entry_price", "Entry Price", "number", 0, {}, "Limit price"},
                 {"stop_loss", "Stop Loss", "number", 0, {}, "Stop price", true},
+                {"trail",
+                 "Trail Distance",
+                 "number",
+                 0,
+                 {},
+                 "The stop loss follows the price at this distance while the terminal is open. 0 = it stays"},
                 {"take_profit", "Take Profit", "number", 0, {}, "Target price", true},
             },
         .execute = nullptr,
@@ -217,7 +250,7 @@ void register_trading_nodes(NodeRegistry& registry) {
         .type_id = "trading.trailing_stop",
         .display_name = "Trailing Stop",
         .category = "Trading",
-        .description = "Protective stop placed a trail away from the last price, on the position's side",
+        .description = "Protective stop that follows the price at a distance while the terminal is open",
         .icon_text = "T",
         .accent_color = "#16a34a",
         .version = 2,
@@ -228,7 +261,7 @@ void register_trading_nodes(NodeRegistry& registry) {
                 {"mode", "Mode", "select", "paper", {"paper", "live"}, ""},
                 {"broker", "Broker", "select", "fyers", {"fyers", "zerodha", "alpaca", "ibkr", "upstox", "dhan"}, ""},
                 {"symbol", "Symbol", "string", "", {}, "", true},
-                {"exchange", "Exchange", "select", "NSE", {"NSE", "BSE", "NFO", "MCX", "CDS", "NASDAQ", "NYSE"}, ""},
+                {"exchange", "Exchange", "select", "NSE", trd_exchanges(), ""},
                 {"product_type", "Product Type", "select", "intraday", {"delivery", "intraday", "margin", "mtf"}, ""},
                 {"trail_type", "Trail Type", "select", "percent", {"percent", "fixed"}, ""},
                 {"trail_value",
@@ -236,7 +269,7 @@ void register_trading_nodes(NodeRegistry& registry) {
                  "number",
                  5.0,
                  {},
-                 "Distance from the last price: % (percent) or price points (fixed). Static stop — not re-trailed"},
+                 "Distance from the price: % of the price now (percent) or price points (fixed)"},
                 {"quantity", "Quantity", "number", 0, {}, "0 = whole position (never more than held)"},
             },
         .execute = nullptr,
@@ -257,12 +290,20 @@ void register_trading_nodes(NodeRegistry& registry) {
                 {"mode", "Mode", "select", "paper", {"paper", "live"}, ""},
                 {"broker", "Broker", "select", "fyers", {"fyers", "zerodha", "alpaca", "ibkr", "upstox", "dhan"}, ""},
                 {"symbol", "Symbol", "string", "", {}, "", true},
-                {"exchange", "Exchange", "select", "NSE", {"NSE", "BSE", "NFO", "MCX", "CDS", "NASDAQ", "NYSE"}, ""},
+                {"exchange", "Exchange", "select", "NSE", trd_exchanges(), ""},
                 {"product_type", "Product Type", "select", "delivery", {"delivery", "intraday", "margin", "mtf"}, ""},
                 {"side", "Side", "select", "buy", {"buy", "sell"}, ""},
                 {"total_quantity", "Total Qty", "number", 100, {}, "", true},
                 {"tranches", "Tranches", "number", 4, {}, "Number of orders"},
                 {"interval_sec", "Interval (sec)", "number", 60, {}, "Seconds between orders"},
+                {"stop_loss", "Stop Loss", "number", 0, {}, "Protects each part once its order has filled. 0 = none"},
+                {"trail",
+                 "Trail Distance",
+                 "number",
+                 0,
+                 {},
+                 "The stop loss follows the price at this distance while the terminal is open. 0 = it stays"},
+                {"take_profit", "Take Profit", "number", 0, {}, "Target price of each part. 0 = none"},
             },
         .execute = nullptr,
     });
@@ -287,7 +328,7 @@ void register_trading_nodes(NodeRegistry& registry) {
                 {"account_id", "Account ID", "string", "", {}, "Leave blank to use active account for broker"},
                 {"broker", "Broker", "select", "fyers", {"fyers", "zerodha", "alpaca", "ibkr", "upstox", "dhan"}, ""},
                 {"symbol", "Symbol", "string", "", {}, "Ticker symbol", true},
-                {"exchange", "Exchange", "select", "NSE", {"NSE", "BSE", "NFO", "MCX", "CDS", "NASDAQ", "NYSE"}, ""},
+                {"exchange", "Exchange", "select", "NSE", trd_exchanges(), ""},
             },
         .execute = nullptr,
     });
@@ -308,7 +349,7 @@ void register_trading_nodes(NodeRegistry& registry) {
                 {"account_id", "Account ID", "string", "", {}, "Leave blank to use active account for broker"},
                 {"broker", "Broker", "select", "fyers", {"fyers", "zerodha", "alpaca", "ibkr", "upstox", "dhan"}, ""},
                 {"symbol", "Symbol", "string", "", {}, "Ticker symbol", true},
-                {"exchange", "Exchange", "select", "NSE", {"NSE", "BSE", "NFO", "MCX", "CDS", "NASDAQ", "NYSE"}, ""},
+                {"exchange", "Exchange", "select", "NSE", trd_exchanges(), ""},
                 {"product", "Product", "select", "", {"", "MIS", "CNC", "NRML"}, "Optional product filter"},
             },
         .execute = nullptr,
@@ -330,7 +371,7 @@ void register_trading_nodes(NodeRegistry& registry) {
                 {"account_id", "Account ID", "string", "", {}, "Leave blank to use active account for broker"},
                 {"broker", "Broker", "select", "fyers", {"fyers", "zerodha", "alpaca", "ibkr", "upstox", "dhan"}, ""},
                 {"symbol", "Symbol", "string", "", {}, "Ticker symbol", true},
-                {"exchange", "Exchange", "select", "NSE", {"NSE", "BSE", "NFO", "MCX", "CDS", "NASDAQ", "NYSE"}, ""},
+                {"exchange", "Exchange", "select", "NSE", trd_exchanges(), ""},
                 {"position_size",
                  "Position Size",
                  "number",

@@ -14,6 +14,7 @@
 // Values are in one basis: enterprise value, or value per share = (EV - debt + cash) / shares. A range that needs
 // the bridge (shares, debt, cash) when none is known is left out with a note — never estimated.
 
+#include <QCoreApplication>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonValue>
@@ -105,7 +106,7 @@ inline Range dcf_range(const QJsonObject& p, Basis basis) {
         const QJsonArray w = sens.value(QStringLiteral("wacc_values")).toArray();
         const QJsonArray g = sens.value(QStringLiteral("terminal_growth_values")).toArray();
         if (!w.isEmpty() && !g.isEmpty())
-            r.note = QStringLiteral("WACC %1-%2%, terminal growth %3-%4%")
+            r.note = QCoreApplication::translate("MaFootballField", "WACC %1-%2%, terminal growth %3-%4%")
                          .arg(num(w.first()), 0, 'f', 1)
                          .arg(num(w.last()), 0, 'f', 1)
                          .arg(num(g.first()), 0, 'f', 1)
@@ -113,7 +114,7 @@ inline Range dcf_range(const QJsonObject& p, Basis basis) {
     } else {
         const double v = num(summary.value(key));
         r.low = r.high = r.mid = v;
-        r.note = QStringLiteral("base case only (no sensitivity grid)");
+        r.note = QCoreApplication::translate("MaFootballField", "base case only (no sensitivity grid)");
     }
     return r;
 }
@@ -126,17 +127,17 @@ inline QVector<Range> multiple_ranges(const QJsonObject& p, const QString& key_p
     const struct {
         const char* stem;
         const char* name;
-    } kinds[] = {{"ev_ebitda", "EV/EBITDA"}, {"ev_revenue", "EV/Revenue"}};
+    } kinds[] = {{"ev_ebitda", "EV/EBITDA"}, {"ev_revenue", QT_TRANSLATE_NOOP("MaFootballField", "EV/Revenue")}};
     for (const auto& k : kinds) {
         const QString stem = QString::fromLatin1(k.stem);
         Range r;
         r.key = key_prefix + QLatin1Char('_') + stem;
-        r.label = label_prefix + QStringLiteral(" · ") + QString::fromLatin1(k.name);
+        r.label = label_prefix + QStringLiteral(" · ") + QCoreApplication::translate("MaFootballField", k.name);
         r.low = num(v.value(stem + QStringLiteral("_q1")));
         r.high = num(v.value(stem + QStringLiteral("_q3")));
         r.mid = num(v.value(stem + QStringLiteral("_median")));
         r.basis_ev = true;
-        r.note = QStringLiteral("interquartile range of the implied value");
+        r.note = QCoreApplication::translate("MaFootballField", "interquartile range of the implied value");
         // A multiple the source did not have comes back as 0: not a range.
         if (r.valid() && r.high > 0)
             out << r;
@@ -170,7 +171,7 @@ inline Range lbo_range(const QJsonObject& p, double ebitda, double irr_low_pct, 
     const QJsonArray exits = p.value(QStringLiteral("exit_multiple_range")).toArray();
     const QJsonArray irr = p.value(QStringLiteral("irr_pct_matrix")).toArray();
     if (entries.size() < 2 || exits.isEmpty() || irr.size() != entries.size() || !(ebitda > 0)) {
-        r.note = QStringLiteral("needs the LBO sensitivity grid and EBITDA");
+        r.note = QCoreApplication::translate("MaFootballField", "needs the LBO sensitivity grid and EBITDA");
         return r;
     }
     const int base_col = static_cast<int>((exits.size() - 1) / 2);
@@ -182,13 +183,15 @@ inline Range lbo_range(const QJsonObject& p, double ebitda, double irr_low_pct, 
     const double m_cheap = crossing(xs, ys, irr_high_pct); // a higher IRR needs a lower entry multiple
     const double m_rich = crossing(xs, ys, irr_low_pct);
     if (!std::isfinite(m_cheap) || !std::isfinite(m_rich)) {
-        r.note = QStringLiteral("a %1-%2% IRR is outside the LBO grid").arg(irr_low_pct, 0, 'f', 0).arg(irr_high_pct, 0, 'f', 0);
+        r.note = QCoreApplication::translate("MaFootballField", "a %1-%2% IRR is outside the LBO grid")
+                     .arg(irr_low_pct, 0, 'f', 0)
+                     .arg(irr_high_pct, 0, 'f', 0);
         return r;
     }
     r.low = std::min(m_cheap, m_rich) * ebitda;
     r.high = std::max(m_cheap, m_rich) * ebitda;
     r.mid = kNaN;
-    r.note = QStringLiteral("entry value for a %1-%2% IRR at a %3x exit")
+    r.note = QCoreApplication::translate("MaFootballField", "entry value for a %1-%2% IRR at a %3x exit")
                  .arg(irr_low_pct, 0, 'f', 0)
                  .arg(irr_high_pct, 0, 'f', 0)
                  .arg(num(exits.at(base_col)), 0, 'f', 1);
@@ -201,7 +204,7 @@ inline bool to_basis(Range* r, Basis basis, const Bridge& b) {
     if (r->basis_ev == want_ev)
         return true;
     if (!b.valid()) {
-        r->note = QStringLiteral("needs shares, debt and cash to convert");
+        r->note = QCoreApplication::translate("MaFootballField", "needs shares, debt and cash to convert");
         return false;
     }
     auto conv = [&](double v) { return want_ev ? per_share_to_ev(v, b) : ev_to_per_share(v, b); };

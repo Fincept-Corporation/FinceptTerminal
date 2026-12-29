@@ -76,6 +76,9 @@ struct FeatureSpec {
 const QVector<FeatureSpec>& feature_specs();
 /// nullptr for an unknown key.
 const FeatureSpec* feature_spec(const QString& key);
+/// False for a feature that only wants an answer (Quick Ask, the Tool Picker, report drafts):
+/// its requests get no tools, whatever the caller asks for. An unknown key leaves it to the caller.
+bool feature_uses_tools(const QString& key);
 
 inline constexpr const char* kFeatureAiChat = "ai_chat";
 inline constexpr const char* kFeatureQuickChat = "quick_chat";

@@ -4,9 +4,8 @@
 // symbol, or the equity curve with the trade banded when the run has no priceData) · P&L per trade ·
 // MAE vs P&L scatter (QtCharts) · the trades table (model / view, fast key-based sort and filter
 // proxy) with totals over the FILTERED rows · BY SYMBOL attribution · an EmptyState for zero trades.
-#include "screens/backtesting/BtRunViews.h"
-
 #include "screens/backtesting/BacktestViews.h"
+#include "screens/backtesting/BtRunViews.h"
 #include "ui/charts/CandleChart.h"
 #include "ui/charts/ChartExport.h"
 #include "ui/charts/ChartFactory.h"
@@ -21,6 +20,7 @@
 #include "ui/theme/ThemeManager.h"
 #include "ui/widgets/EmptyState.h"
 #include "ui/widgets/PanelHeader.h"
+#include "ui/widgets/algo/TradeEvidencePanel.h"
 
 #include <QChart>
 #include <QChartView>
@@ -55,6 +55,8 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <initializer_list>
+#include <utility>
 
 namespace fincept::screens::bt {
 
@@ -722,7 +724,8 @@ void BtTradesView::build_filter_bar() {
     count_label_->setObjectName(QStringLiteral("btKvValue"));
     count_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     count_label_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    page_seg_ = make_segmented({tr("TRADES"), tr("BY SYMBOL")}, 0, [this](int i) { set_view_page(i); }, bar_);
+    page_seg_ =
+        make_segmented({tr("TRADES"), tr("BY SYMBOL"), tr("EVIDENCE")}, 0, [this](int i) { set_view_page(i); }, bar_);
     bar_row_b_->addWidget(ext_chip_);
     bar_row_b_->addWidget(ext_clear_);
     bar_row_b_->addWidget(count_label_, 1);
@@ -967,6 +970,10 @@ void BtTradesView::build_tables() {
 
     table_stack_->addWidget(trades_page_);
     table_stack_->addWidget(attr_table_);
+    evidence_ = new ui::algo::TradeEvidencePanel(table_stack_); // the page after BY SYMBOL (set_view_page)
+    table_stack_->addWidget(evidence_);
+    connect(evidence_, &ui::algo::TradeEvidencePanel::trade_clicked, this,
+            [this](int i) { select_trade_by_id(evidence_ids_.value(i), true); });
     table_stack_->addWidget(empty_);
 }
 
@@ -1159,11 +1166,13 @@ void BtTradesView::render() {
     mfe_delegate_->set_range(0.0, mfe_hi > 0 ? mfe_hi : 1.0);
 
     TvFilter f;
-    f.outcome = outcome_;
     f.side = side_;
-    f.text = filter_edit_->text().trimmed();
-    f.from = ext_from_;
-    f.to = ext_to_;
+    if (page_ != 2) { // see refresh_filter()
+        f.outcome = outcome_;
+        f.text = filter_edit_->text().trimmed();
+        f.from = ext_from_;
+        f.to = ext_to_;
+    }
     TvTotals tot;
     p->accept = tv_mask(rows, f, &tot);
     syncing_ = true;
@@ -1213,13 +1222,15 @@ void BtTradesView::refresh_filter() {
     auto* m = static_cast<TvModel*>(trades_model_);
     auto* p = static_cast<TvTradeProxy*>(proxy_);
     TvFilter f;
-    f.outcome = outcome_;
     f.side = side_;
     f.symbol = symbol_combo_->currentData().toString();
-    f.reason = reason_combo_->currentData().toString();
-    f.text = filter_edit_->text().trimmed();
-    f.from = ext_from_;
-    f.to = ext_to_;
+    if (page_ != 2) { // trades picked by their result or their period prove nothing: EVIDENCE takes them all
+        f.outcome = outcome_;
+        f.reason = reason_combo_->currentData().toString();
+        f.text = filter_edit_->text().trimmed();
+        f.from = ext_from_;
+        f.to = ext_to_;
+    }
     TvTotals tot;
     p->accept = tv_mask(m->rows(), f, &tot);
     syncing_ = true;
@@ -1231,6 +1242,35 @@ void BtTradesView::refresh_filter() {
                                   .arg(count(tot.shown), count(static_cast<double>(r->trades.size())),
                                        money(tot.net + tot.open_pnl, ccy_, true))
                             : QString());
+    if (page_ == 2)
+        feed_evidence();
+}
+
+void BtTradesView::feed_evidence() {
+    using services::analytics::trades::TradeOutcome;
+    const BtRun* r = run_.get();
+    const QVector<char>& accept = static_cast<TvTradeProxy*>(proxy_)->accept;
+    QVector<TradeOutcome> out;
+    evidence_ids_.clear();
+    const QVector<int> order = r ? tv_exit_order(r->trades) : QVector<int>();
+    for (int i : order) {
+        const BtTrade& t = r->trades.at(i);
+        if (t.open || (i < accept.size() && accept.at(i) == 0))
+            continue;
+        TradeOutcome o;
+        o.net = t.pnl;
+        o.percent = t.pnl_pct * 100.0; // fractions here, percent there
+        o.value = std::abs(t.quantity * t.entry_price);
+        o.worst = t.mae * 100.0;
+        o.best = t.mfe * 100.0;
+        o.costs = t.costs();
+        o.bars = t.holding_bars;
+        o.is_short = tv_is_short(t);
+        o.exit = t.exit_reason;
+        out.append(o);
+        evidence_ids_.append(t.id);
+    }
+    evidence_->set_trades(out, r ? r->years() : kBtNaN, ccy_);
 }
 
 void BtTradesView::render_attribution() {
@@ -1540,14 +1580,14 @@ void BtTradesView::select_trade_by_id(const QString& trade_id, bool scroll) {
     int row = source_row_of(trade_id);
     if (row < 0)
         return;
+    if (page_ != 0)
+        set_view_page(0); // first: the filters of the table apply again
     auto* p = static_cast<TvTradeProxy*>(proxy_);
     if (row < p->accept.size() && p->accept.at(row) == 0)
         reset_filters(); // the trade was filtered out: show everything again
     const QModelIndex pi = proxy_->mapFromSource(trades_model_->index(row, 0));
     if (!pi.isValid())
         return;
-    if (page_ != 0)
-        set_view_page(0);
     syncing_ = true;
     table_->selectionModel()->setCurrentIndex(pi, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
     syncing_ = false;
@@ -1578,9 +1618,16 @@ void BtTradesView::reset_filters() {
 }
 
 void BtTradesView::set_view_page(int page) {
-    page_ = std::clamp(page, 0, 1);
-    set_segment(page_seg_, page_);
+    const int before = std::exchange(page_, std::clamp(page, 0, 2));
     const bool none = !run_ || run_->trades.isEmpty();
+    top_->setVisible(page_ != 2 || none); // without trades the page switch is off as well
+    for (QWidget* w : std::initializer_list<QWidget*>{outcome_seg_, reason_combo_, filter_edit_, ext_chip_, ext_clear_})
+        w->setEnabled(page_ != 2);
+    if ((before == 2) != (page_ == 2))
+        refresh_filter(); // feeds the evidence
+    else if (page_ == 2)
+        feed_evidence();
+    set_segment(page_seg_, page_);
     if (none && run_)
         table_stack_->setCurrentWidget(empty_);
     else

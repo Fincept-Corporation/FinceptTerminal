@@ -31,13 +31,14 @@ void nsd_publish(std::shared_ptr<const news_tags::SymbolDictionary> dict) {
 struct NsdLoad {
     std::shared_ptr<const news_tags::SymbolDictionary> dict;
     QStringList user_symbols;
+    QStringList held_symbols;
     QHash<QString, QStringList> watchlist_symbols;
     QVector<QPair<QString, QString>> watchlists;
 };
 
 /// Worker half of a reload: every source read here runs on a pooled thread
 /// (Database hands out a per-thread connection).
-NsdLoad nsd_build() {
+NsdLoad nsd_build(const QVector<QPair<QString, QString>>& alert_symbols) {
     NsdLoad out;
     auto dict = std::make_shared<news_tags::SymbolDictionary>(news_tags::SymbolDictionary::builtin());
 
@@ -76,7 +77,11 @@ NsdLoad nsd_build() {
             continue;
         dict->add_symbol(symbol, {}, true);
         user.insert(symbol);
+        out.held_symbols.append(symbol);
     }
+    // Not part of `user`: that is what the MY filter shows (watchlists and holdings).
+    for (const auto& [symbol, name] : alert_symbols)
+        dict->add_symbol(symbol, name, true);
     // Names learned from symbol searches (most recent first).
     if (auto aliases = fincept::NewsAnalyticsRepository::instance().load_aliases(); aliases.is_ok()) {
         for (const auto& row : aliases.value())
@@ -121,8 +126,8 @@ NewsSymbolDirectory::NewsSymbolDirectory() {
         }
         reload_running_ = true;
         QPointer<NewsSymbolDirectory> self = this;
-        (void)QtConcurrent::run([self]() {
-            NsdLoad load = nsd_build();
+        (void)QtConcurrent::run([self, alert_symbols = alert_symbols_]() {
+            NsdLoad load = nsd_build(alert_symbols);
             if (!self)
                 return;
             QMetaObject::invokeMethod(
@@ -133,6 +138,8 @@ NewsSymbolDirectory::NewsSymbolDirectory() {
                     self->reload_running_ = false;
                     nsd_publish(load.dict);
                     self->user_symbols_ = std::move(load.user_symbols);
+                    self->held_symbols_ = std::move(load.held_symbols);
+                    self->loaded_ = true;
                     self->watchlist_symbols_ = std::move(load.watchlist_symbols);
                     self->watchlists_ = std::move(load.watchlists);
                     LOG_DEBUG("NewsSymbolDirectory", QString("Dictionary: %1 symbols, %2 aliases, %3 user symbols")
@@ -184,11 +191,19 @@ NewsSymbolDirectory::NewsSymbolDirectory() {
     auto on_holdings = [this](const QString&) { request_reload(); };
     connect(&psvc, &PortfolioService::asset_added, this, on_holdings);
     connect(&psvc, &PortfolioService::asset_sold, this, on_holdings);
+    connect(&psvc, &PortfolioService::ledger_changed, this, on_holdings);
     connect(&psvc, &PortfolioService::portfolio_deleted, this, on_holdings);
 }
 
 void NewsSymbolDirectory::request_reload() {
     reload_timer_->start();
+}
+
+void NewsSymbolDirectory::set_alert_symbols(const QVector<QPair<QString, QString>>& symbol_names) {
+    if (symbol_names == alert_symbols_)
+        return;
+    alert_symbols_ = symbol_names;
+    request_reload();
 }
 
 void NewsSymbolDirectory::learn(const QVector<QPair<QString, QString>>& symbol_names) {

@@ -1,5 +1,6 @@
 #include "Surface3DWidget.h"
 
+#include "SurfaceScale.h"
 #include "ui/theme/Theme.h"
 
 #include <QFontMetrics>
@@ -30,20 +31,12 @@ void Surface3DWidget::set_surface(const std::vector<std::vector<float>>& grid, c
     min_val_ = min_val;
     max_val_ = max_val;
     diverging_ = diverging;
-    if (col_labels) {
-        col_labels_ = *col_labels;
-        has_col_labels_ = true;
-    } else {
-        col_labels_.clear();
-        has_col_labels_ = false;
-    }
-    if (row_labels) {
-        row_labels_ = *row_labels;
-        has_row_labels_ = true;
-    } else {
-        row_labels_.clear();
-        has_row_labels_ = false;
-    }
+    // Labels that do not match the grid would name the wrong rows: none then.
+    const auto matching = [](const std::vector<std::string>* labels, size_t n) {
+        return labels && labels->size() == n ? *labels : std::vector<std::string>{};
+    };
+    col_labels_ = matching(col_labels, grid.empty() ? 0 : grid[0].size());
+    row_labels_ = matching(row_labels, grid.size());
     update();
 }
 
@@ -199,14 +192,15 @@ void Surface3DWidget::paintEvent(QPaintEvent*) {
             float zz1 = -1.0f + 2.0f * (float)i2 / (float)(rows - 1);
 
             float v00 = grid_[i][j], v01 = grid_[i][j2], v10 = grid_[i2][j], v11 = grid_[i2][j2];
+            if (!std::isfinite(v00) || !std::isfinite(v01) || !std::isfinite(v10) || !std::isfinite(v11))
+                continue; // no value there: a hole, not a cliff
             float y00 = -1.0f + 2.0f * (v00 - min_val_) / range;
             float y01 = -1.0f + 2.0f * (v01 - min_val_) / range;
             float y10 = -1.0f + 2.0f * (v10 - min_val_) / range;
             float y11 = -1.0f + 2.0f * (v11 - min_val_) / range;
 
             float avg_val = (v00 + v01 + v10 + v11) * 0.25f;
-            float ct = (avg_val - min_val_) / range;
-            QColor base_col = surface_color(ct, diverging_);
+            QColor base_col = surface_color(surface_scale_pos(avg_val, min_val_, max_val_, diverging_), diverging_);
 
             // Brighter lighting — ambient 0.65 + directional, never below 55%
             float dx1 = x1 - x0, dy1 = y01 - y00;
@@ -284,38 +278,39 @@ void Surface3DWidget::paintEvent(QPaintEvent*) {
     painter.setPen(QColor(ui::colors::TEXT_PRIMARY()));
 
     constexpr int n_ticks = 5;
+    const int decimals = surface_decimals((double)range / n_ticks, 1);
+    const QFontMetrics tfm(tick_font);
+    auto draw_tick = [&](QPointF tp, const QString& txt) {
+        QRectF br = tfm.boundingRect(txt);
+        painter.fillRect(QRectF(tp.x() - 1, tp.y() - br.height() + 2, br.width() + 4, br.height() + 2), plate);
+        painter.drawText(tp, txt);
+    };
+    // Up to six of the labels, each where its own column or row is.
+    auto label_axis = [&](const std::vector<std::string>& labels, auto&& place) {
+        const int last = (int)labels.size() - 1;
+        int shown = -1;
+        for (int ti = 0; ti <= n_ticks && last >= 0; ti++) {
+            const int idx = (int)std::lround((double)ti * last / n_ticks);
+            if (idx == shown)
+                continue;
+            shown = idx;
+            draw_tick(proj(place(last > 0 ? -1.0f + 2.0f * (float)idx / (float)last : 0.0f)),
+                      QString::fromStdString(labels[idx]));
+        }
+    };
+    label_axis(col_labels_, [&](float at) { return v3(at, -1.0f, -1.15f); });
+    label_axis(row_labels_, [&](float at) { return v3(-1.15f, -1.0f, at); });
     for (int ti = 0; ti <= n_ticks; ti++) {
-        float frac = (float)ti / (float)n_ticks;
-        float norm = -1.0f + 2.0f * frac;
-
-        QFontMetrics tfm(tick_font);
-        auto draw_tick = [&](QPointF tp, const QString& txt) {
-            QRectF br = tfm.boundingRect(txt);
-            painter.fillRect(QRectF(tp.x() - 1, tp.y() - br.height() + 2, br.width() + 4, br.height() + 2), plate);
-            painter.drawText(tp, txt);
-        };
-
-        if (has_col_labels_ && !col_labels_.empty()) {
-            int idx = (int)(frac * (col_labels_.size() - 1));
-            idx = std::max(0, std::min((int)col_labels_.size() - 1, idx));
-            draw_tick(proj(v3(norm, -1.0f, -1.15f)), QString::fromStdString(col_labels_[idx]));
-        }
-
-        float yval = min_val_ + frac * range;
-        draw_tick(proj(v3(-1.2f, norm, -1.0f)), QString::number((double)yval, 'f', 1));
-
-        if (has_row_labels_ && !row_labels_.empty()) {
-            int idx = (int)(frac * (row_labels_.size() - 1));
-            idx = std::max(0, std::min((int)row_labels_.size() - 1, idx));
-            draw_tick(proj(v3(-1.15f, -1.0f, norm)), QString::fromStdString(row_labels_[idx]));
-        }
+        const float frac = (float)ti / (float)n_ticks;
+        draw_tick(proj(v3(-1.2f, -1.0f + 2.0f * frac, -1.0f)),
+                  QString::number((double)(min_val_ + frac * range), 'f', decimals));
     }
 
     // ---- Color legend bar ----
     int bar_x = W - 26, bar_y = H / 4, bar_h = H / 2, bar_w = 12;
     for (int py = 0; py < bar_h; py++) {
-        float t = 1.0f - (float)py / (float)bar_h;
-        QColor c = surface_color(t, diverging_);
+        const float value = max_val_ - range * (float)py / (float)bar_h;
+        QColor c = surface_color(surface_scale_pos(value, min_val_, max_val_, diverging_), diverging_);
         painter.setPen(c);
         painter.drawLine(bar_x, bar_y + py, bar_x + bar_w, bar_y + py);
     }
@@ -326,8 +321,8 @@ void Surface3DWidget::paintEvent(QPaintEvent*) {
     painter.setPen(QColor(ui::colors::TEXT_PRIMARY()));
     // Right-aligned to the bar's right edge so a wider font never runs off the widget.
     const QFontMetrics legend_fm(tiny_font);
-    const QString max_txt = QString::number((double)max_val_, 'f', 1);
-    const QString min_txt = QString::number((double)min_val_, 'f', 1);
+    const QString max_txt = QString::number((double)max_val_, 'f', decimals);
+    const QString min_txt = QString::number((double)min_val_, 'f', decimals);
     painter.drawText(std::min(bar_x - 2, W - 2 - legend_fm.horizontalAdvance(max_txt)), bar_y - 4, max_txt);
     painter.drawText(std::min(bar_x - 2, W - 2 - legend_fm.horizontalAdvance(min_txt)),
                      bar_y + bar_h + legend_fm.ascent() + 2, min_txt);

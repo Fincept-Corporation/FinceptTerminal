@@ -1,6 +1,8 @@
 #include "services/workflow/NodeRegistry.h"
 
+#include "core/market/MarketProfile.h"
 #include "services/workflow/ExpressionEngine.h"
+#include "services/workflow/WorkflowGate.h"
 #include "services/workflow/adapters/ServiceBridges.h"
 #include "services/workflow/nodes/AgentNodes.h"
 #include "services/workflow/nodes/AnalyticsNodes.h"
@@ -27,10 +29,49 @@ NodeRegistry& NodeRegistry::instance() {
 
 NodeRegistry::NodeRegistry() {
     register_builtin_nodes();
+    apply_home_market();
+    auto& store = core::market::MarketProfileStore::instance();
+    QObject::connect(&store, &core::market::MarketProfileStore::profile_changed, &store,
+                     [this](const QString&) { apply_home_market(); });
+}
+
+void NodeRegistry::apply_home_market() {
+    const auto& home = core::market::MarketProfileStore::instance().current();
+    const QString exchange = home.venues.value(0, QStringLiteral("NYSE"));
+    wf_gate::set_default_exchange(exchange);
+    const QString broker = home.id == QLatin1String("IN")   ? QStringLiteral("fyers")
+                           : home.id == QLatin1String("US") ? QStringLiteral("alpaca")
+                                                            : QStringLiteral("ibkr");
+    static const QStringList us_only = {QStringLiteral("market.get_options_chain"),
+                                        QStringLiteral("market.insider_trades"),
+                                        QStringLiteral("market.sec_filings")}; // their sources cover US listings only
+    const auto own = [&home](const QString& us) -> QString {
+        if (us == QLatin1String("AAPL"))
+            return core::market::default_symbol(home);
+        return us == QLatin1String("SPY") ? home.benchmark_etf : us;
+    };
+    for (NodeTypeDef& def : registry_) {
+        for (ParamDef& p : def.parameters) {
+            if (!p.default_value.isString())
+                continue;
+            const QString id = def.type_id + QLatin1Char('/') + p.key;
+            const QString written =
+                written_defaults_.insert(id, written_defaults_.value(id, p.default_value))->toString();
+            if (p.key == QLatin1String("exchange") && p.options.contains(exchange))
+                p.default_value = exchange;
+            else if (p.key == QLatin1String("broker") && p.options.contains(broker))
+                p.default_value = broker;
+            else if (p.key == QLatin1String("country") && p.options.contains(home.id))
+                p.default_value = home.id;
+            else if (!us_only.contains(def.type_id))
+                p.default_value = own(written);
+        }
+    }
 }
 
 void NodeRegistry::register_type(NodeTypeDef def) {
-    registry_.insert(def.type_id, std::move(def));
+    const QString id = def.type_id;
+    registry_.emplace(id, std::move(def));
 }
 
 const NodeTypeDef* NodeRegistry::find(const QString& type_id) const {
@@ -213,12 +254,14 @@ void NodeRegistry::register_builtin_nodes() {
                 } else {
                     // The shared evaluator handles comparisons (numeric when both sides are
                     // numbers, exact text otherwise), contains / startsWith / endsWith,
-                    // && / ||, paths with [n] and helper calls, and bare-path truthiness.
+                    // && / || / !, arithmetic, parentheses, paths with [n], function and helper
+                    // calls, and bare-path truthiness.
                     // The old inline parser compared every right-hand side with
                     // QString::toDouble(), so `status == active` read as `0 == 0` and was
                     // TRUE for any string — an If/Else on text always took the true branch.
-                    // A condition in unsupported syntax (arithmetic, '!', parentheses) fails
-                    // the node with the reason instead of silently taking the false branch.
+                    // A condition that cannot be read, or that the data does not decide (a
+                    // missing field, text where a number is needed), fails the node with the
+                    // reason instead of silently taking the false branch.
                     QString error;
                     result = ExpressionEngine::evaluate_condition(cond_str, data, &error);
                     if (!error.isEmpty()) {

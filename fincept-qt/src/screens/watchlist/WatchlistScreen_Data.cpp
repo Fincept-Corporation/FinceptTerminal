@@ -3,17 +3,19 @@
 // columns / views need them), per-list layout, status, footer and the
 // analytics views.
 
-#include "screens/watchlist/WatchlistScreen.h"
-
 #include "core/logging/Logger.h"
 #include "core/market/InstrumentCurrency.h"
 #include "core/session/ScreenStateManager.h"
 #include "core/symbol/SymbolContext.h"
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
+#include "screens/watchlist/WatchlistAlertDialog.h"
 #include "screens/watchlist/WatchlistAnalyticsViews.h"
 #include "screens/watchlist/WatchlistColumns.h"
 #include "screens/watchlist/WatchlistDetailPane.h"
+#include "screens/watchlist/WatchlistInsightsView.h"
+#include "screens/watchlist/WatchlistMath.h"
+#include "screens/watchlist/WatchlistScreen.h"
 #include "screens/watchlist/WatchlistScreenInternal.h"
 #include "screens/watchlist/WatchlistView.h"
 #include "services/markets/FxRateService.h"
@@ -380,7 +382,7 @@ bool WatchlistScreen::needs_info_for_all() const {
 }
 
 bool WatchlistScreen::needs_history_for_all() const {
-    if (layout_.view == QLatin1String("correlation"))
+    if (layout_.view == QLatin1String("correlation") || layout_.view == QLatin1String("insights"))
         return true;
     if (layout_.view == QLatin1String("map") && layout_.map_horizon != QLatin1String("1d"))
         return true;
@@ -484,6 +486,8 @@ void WatchlistScreen::ensure_history(const QStringList& symbols) {
                 return; // keep the last good series
             history_failed_.insert(sym);
             model_->set_history_state(sym, WatchlistHistoryState::Failed);
+            if (detail_->symbol() == sym)
+                detail_->refresh_year();
             schedule_views();
         });
         topics << topic;
@@ -501,8 +505,9 @@ void WatchlistScreen::request_visible_history() {
 void WatchlistScreen::on_quote(const QString& sym, const services::QuoteData& q) {
     const qint64 published = datahub::DataHub::instance().last_publish_ms(services::MarketDataService::quote_topic(sym));
     // The quote's age runs from when Yahoo answered (a cached quote keeps that time).
-    model_->set_quote(sym, q, services::MarketDataService::quote_fetched_ms(q, published));
-    last_quote_ms_ = std::max(last_quote_ms_, published > 0 ? published : QDateTime::currentMSecsSinceEpoch());
+    const qint64 fetched = services::MarketDataService::quote_fetched_ms(q, published);
+    model_->set_quote(sym, q, fetched);
+    last_quote_ms_ = std::max(last_quote_ms_, fetched > 0 ? fetched : QDateTime::currentMSecsSinceEpoch());
     // Performance runs to the live price: recompute from the cached daily series.
     const auto it = history_.constFind(sym);
     if (it != history_.constEnd() && q.price > 0) {
@@ -518,6 +523,8 @@ void WatchlistScreen::on_history(const QString& sym, const QVector<services::His
     const double live = r && r->has_quote && r->quote.price > 0 ? r->quote.price : services::kMarketDataAbsent;
     const int ppy = r && r->asset_class() == QLatin1String("crypto") ? 365 : 252;
     model_->set_perf(sym, services::compute_performance(bars, live, ppy));
+    if (detail_->symbol() == sym)
+        detail_->refresh_year();
     schedule_views();
 }
 
@@ -740,6 +747,7 @@ void WatchlistScreen::refresh_alert_summaries() {
         const auto alerts = svc.alerts_for(sym);
         int active = 0;
         bool fired = false;
+        bool not_checked = false;
         QStringList tip;
         for (const auto& a : alerts) {
             if (a.enabled)
@@ -756,12 +764,33 @@ void WatchlistScreen::refresh_alert_summaries() {
             if (!a.enabled)
                 line += QStringLiteral("  ") + tr("(off)");
             tip << line;
+            if (a.enabled && !svc.check_of(a).problem.isEmpty()) {
+                not_checked = true;
+                tip << QStringLiteral("    ") + WatchlistAlertDialog::state_text(a);
+            }
         }
         if (!alerts.isEmpty())
             tip << QString() << tr("Right-click the row ▸ Alerts… to edit");
-        model_->set_alert_summary(sym, active, static_cast<int>(alerts.size()), fired, tip.join(QLatin1Char('\n')));
+        model_->set_alert_summary(sym, active, static_cast<int>(alerts.size()), fired, not_checked,
+                                  tip.join(QLatin1Char('\n')));
     }
+    update_alerts_button();
     schedule_footer();
+}
+
+void WatchlistScreen::update_alerts_button() {
+    auto& svc = services::WatchlistAlertService::instance();
+    const auto alerts = svc.alerts();
+    const auto on = std::count_if(alerts.cbegin(), alerts.cend(), [](const WatchlistAlert& a) { return a.enabled; });
+    const auto not_checked = svc.unchecked().size();
+    QString text = on > 0 ? tr("ALERTS (%1)").arg(on) : tr("ALERTS");
+    QString tip = tr("All alerts, also those of symbols that are on no watchlist");
+    if (not_checked > 0) {
+        text += QStringLiteral(" ?");
+        tip += QLatin1Char('\n') + tr("%n alert(s) cannot be checked now", "", static_cast<int>(not_checked));
+    }
+    alerts_btn_->setText(text);
+    alerts_btn_->setToolTip(tip);
 }
 
 // ── Analytics views ──────────────────────────────────────────────────────────
@@ -783,9 +812,8 @@ void WatchlistScreen::refresh_map_view() {
     const bool needs_hist = horizon != QLatin1String("1d");
 
     QVector<ui::TreemapItem> items;
-    QVector<int> no_cap;
+    QVector<MapCap> caps;
     int loading = 0;
-    double min_cap = std::numeric_limits<double>::infinity();
     for (const QString& sym : view_->display_order()) {
         const auto* r = model_->state(sym);
         if (!r)
@@ -799,29 +827,27 @@ void WatchlistScreen::refresh_map_view() {
         if (needs_hist && r->history == WatchlistHistoryState::Loading)
             ++loading;
         it.weight = 1.0;
-        if (by_cap) {
-            const double cap = model_->value(*r, cap_col);
-            if (std::isfinite(cap) && cap > 0) {
-                // Comparable sizes across currencies: USD where the rate is known. Deliberate USD:
-                // a size-normalisation target (every leg is held against USD), never shown.
-                const auto usd = services::FxRateService::instance().convert(
-                    cap, core::market::major_currency(r->currency()), QStringLiteral("USD"));
-                it.weight = usd ? *usd : cap;
-                min_cap = std::min(min_cap, it.weight);
-            } else {
-                no_cap.append(static_cast<int>(items.size()));
-            }
-        }
+        if (by_cap)
+            caps.append({model_->value(*r, cap_col), core::market::major_currency(r->currency())});
         items.append(it);
     }
-    for (int i : no_cap)
-        items[i].weight = std::isfinite(min_cap) ? min_cap : 1.0;
+    // Deliberate USD: a size-normalisation target (every leg is held against USD), never shown.
+    const MapSizes sizes = map_sizes(caps, [](double cap, const QString& ccy) {
+        return services::FxRateService::instance().convert(cap, ccy, QStringLiteral("USD"));
+    });
+    for (int i = 0; i < sizes.weight.size(); ++i)
+        items[i].weight = sizes.weight.at(i);
 
     QStringList notes;
     if (loading > 0)
         notes << tr("Loading history for %n symbol(s)…", "", loading);
-    if (by_cap && !no_cap.isEmpty())
-        notes << tr("%n without a market cap shown at the smallest size", "", static_cast<int>(no_cap.size()));
+    if (sizes.without_cap > 0)
+        notes << tr("%n without a market cap shown at the smallest size", "", sizes.without_cap);
+    if (sizes.without_rate > 0)
+        notes << (sizes.currencies.isEmpty()
+                      ? tr("%n shown at the smallest size: the currency is not known", "", sizes.without_rate)
+                      : tr("%n shown at the smallest size: no exchange rate for %1", "", sizes.without_rate)
+                            .arg(sizes.currencies.join(QStringLiteral(", "))));
     map_view_->set_items(items, model_->grouped(), notes.join(QStringLiteral("  ·  ")));
 }
 
@@ -842,6 +868,47 @@ void WatchlistScreen::refresh_correlation_view() {
             ++pending;
     }
     corr_view_->set_data(shown, series, pending, failed);
+}
+
+WatchlistInsightsView* WatchlistScreen::insights_page() {
+    if (insights_view_)
+        return insights_view_;
+    insights_view_ = new WatchlistInsightsView(view_stack_);
+    view_stack_->addWidget(insights_view_);
+    connect(insights_view_, &WatchlistInsightsView::symbol_selected, this, [this](const QString& sym) {
+        view_->select_symbols({sym}, sym);
+        on_current_row_changed();
+    });
+    connect(insights_view_, &WatchlistInsightsView::symbol_activated, this,
+            [this](const QString& sym) { open_symbol_in(QStringLiteral("equity_research"), sym); });
+    return insights_view_;
+}
+
+void WatchlistScreen::refresh_insights_view() {
+    if (!insights_view_ || view_stack_->currentWidget() != insights_view_)
+        return;
+    QVector<services::analytics::ListMember> members;
+    int waiting = 0;
+    int failed = 0;
+    const QStringList shown = view_->display_order();
+    members.reserve(shown.size());
+    for (const QString& s : shown) {
+        const WatchlistRowState* r = model_->state(s);
+        if (!r)
+            continue;
+        services::analytics::ListMember m;
+        m.symbol = s;
+        m.name = r->display_name();
+        m.bars = history_.value(s);
+        m.quote = r->quote;
+        m.quote.currency = r->currency();
+        m.quoted = r->has_quote && !model_->is_stale(*r);
+        if (!history_.contains(s))
+            ++(history_failed_.contains(s) ? failed : waiting);
+        members.append(m);
+    }
+    insights_view_->set_members(members, waiting, failed);
+    insights_view_->set_selected(view_->current_symbol());
 }
 
 // ── FX / display currency ────────────────────────────────────────────────────
@@ -881,6 +948,8 @@ void WatchlistScreen::set_display_currency(const QString& ccy) {
 void WatchlistScreen::on_current_row_changed() {
     const QString sym = view_->current_symbol();
     publish_selection_to_group();
+    if (insights_view_)
+        insights_view_->set_selected(sym);
     if (detail_->isVisible()) {
         detail_->set_row(sym.isEmpty() ? nullptr : model_->state(sym));
         if (!sym.isEmpty()) {

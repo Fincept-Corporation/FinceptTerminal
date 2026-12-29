@@ -47,9 +47,9 @@ Velocity cluster_velocity(const QVector<qint64>& timestamps, qint64 now) {
     int previous = 0; // (now - 8h, now - 2h]
     for (const qint64 ts : timestamps) {
         const qint64 age = now - ts;
-        if (age < 0 || age <= 2 * 3600)
+        if (age < 0 || age <= 2LL * 3600)
             ++recent;
-        else if (age <= 8 * 3600)
+        else if (age <= 8LL * 3600)
             ++previous;
     }
     const double recent_rate = recent / 2.0;     // per hour
@@ -154,12 +154,12 @@ double zscore(double current, const Baseline& b, int min_samples, double min_std
 }
 
 qint64 bucket_seconds_for_span(qint64 span) {
-    if (span <= 12 * 3600)
-        return 15 * 60;
-    if (span <= 3 * 86400)
+    if (span <= 12LL * 3600)
+        return 15LL * 60;
+    if (span <= 3LL * 86400)
         return 3600;
-    if (span <= 14 * 86400)
-        return 6 * 3600;
+    if (span <= 14LL * 86400)
+        return 6LL * 3600;
     return 86400;
 }
 
@@ -256,6 +256,36 @@ QVector<TrendRow> trending(const QVector<TrendInput>& inputs, qint64 now, qint64
     });
     if (max_rows > 0 && out.size() > max_rows)
         out.resize(max_rows);
+    return out;
+}
+
+Folded fold(const QVector<TrendRow>& rows, const QHash<QString, QString>& group_of) {
+    Folded out;
+    QHash<QString, TrendRow> groups;
+    QHash<QString, double> sums;
+    for (const TrendRow& r : rows) {
+        out.total += r.current;
+        const QString group = group_of.value(r.key);
+        if (group.isEmpty())
+            continue;
+        out.covered += r.current;
+        TrendRow& g = groups[group];
+        g.key = group;
+        g.current += r.current;
+        g.latest = std::max(g.latest, r.latest);
+        if (r.scored > 0 && !std::isnan(r.mean_score)) {
+            g.scored += r.scored;
+            sums[group] += r.mean_score * r.scored;
+        }
+    }
+    for (auto it = groups.begin(); it != groups.end(); ++it) {
+        if (it->scored > 0)
+            it->mean_score = sums.value(it.key()) / it->scored;
+        out.rows.append(*it);
+    }
+    std::sort(out.rows.begin(), out.rows.end(), [](const TrendRow& a, const TrendRow& b) {
+        return a.current != b.current ? a.current > b.current : a.key < b.key;
+    });
     return out;
 }
 

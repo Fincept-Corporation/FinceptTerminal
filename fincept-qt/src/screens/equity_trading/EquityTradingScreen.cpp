@@ -29,16 +29,20 @@
 #include "screens/equity_trading/EquityWatchlist.h"
 #include "screens/equity_trading/EquityWorkspace.h"
 #include "screens/equity_trading/PortfolioReplicationDialog.h"
+#include "screens/equity_trading/TriggerOrdersPanel.h"
 #include "screens/portfolio_monitor/PortfolioMonitorScreen.h"
 #include "services/feeds/FeedMonitor.h"
 #include "services/markets/FxRateService.h"
-#include "trading/PaperMarkService.h"
 #include "services/portfolio/PortfolioService.h"
+#include "services/trade_journal/TradeJournalService.h"
 #include "storage/repositories/SettingsRepository.h"
 #include "trading/AccountManager.h"
+#include "trading/ActionCenter.h"
 #include "trading/BrokerRegistry.h"
 #include "trading/DataStreamManager.h"
+#include "trading/ExitPlans.h"
 #include "trading/OrderMatcher.h"
+#include "trading/PaperMarkService.h"
 #include "trading/PaperTrading.h"
 #include "trading/UnifiedTrading.h"
 #include "trading/instruments/InstrumentService.h"
@@ -60,7 +64,6 @@
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
-#include <QToolButton>
 #include <QHash>
 #include <QHeaderView>
 #include <QJsonArray>
@@ -80,6 +83,7 @@
 #include <QTableWidget>
 #include <QTextEdit>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <QtConcurrent/QtConcurrent>
 
@@ -197,22 +201,10 @@ EquityTradingScreen::EquityTradingScreen(QWidget* parent) : QWidget(parent) {
             refresh_paper_panels();
     });
 
-    // When InstrumentService finishes loading/downloading a broker's instrument
-    // master, reload market data for the active account if its broker matches.
-    // Account data works without this, but quotes/charts/depth need the numeric
-    // securityId map that only exists once instruments are loaded.
-    {
-        QPointer<EquityTradingScreen> self = this;
-        connect(&trading::InstrumentService::instance(), &trading::InstrumentService::refresh_done, this,
-                [self](const QString& broker_id, int /*count*/) {
-                    if (self)
-                        self->on_instruments_ready(broker_id);
-                });
-        connect(&trading::InstrumentService::instance(), &trading::InstrumentService::refresh_failed, this,
-                [](const QString& broker_id, const QString& error) {
-                    LOG_WARN(TAG, QString("Instrument load failed for %1: %2").arg(broker_id, error));
-                });
-    }
+    // Charts and depth need the broker's own number for a symbol, which comes with its
+    // instrument list: ask for them again once that is loaded (or renewed).
+    connect(&trading::InstrumentService::instance(), &trading::InstrumentService::cache_ready, this,
+            &EquityTradingScreen::on_instruments_ready);
 
     // Accept symbol drops anywhere on the screen — route through the
     // existing selection path so sub-panels resync and the linked group is
@@ -312,10 +304,6 @@ void EquityTradingScreen::showEvent(QShowEvent* event) {
         if (initialized_ && !focused_is_paper_ && !focused_native_paper_ && !focused_account_id_.isEmpty())
             DataStreamManager::instance().refresh_portfolio(focused_account_id_);
 
-        // Catch up intraday auto-square for paper portfolios (e.g. the app was closed
-        // at 15:30, so yesterday's MIS positions never squared). Refresh picks up the
-        // resulting state; it no-ops for live accounts.
-        trading::pt_settle_intraday_all();
         refresh_paper_panels();
 
         fincept::feeds::FeedMonitor::instance().resume_all();
@@ -466,6 +454,14 @@ void EquityTradingScreen::setup_ui() {
     // Tab bar + action bar + a few rows: the empty-state text is never cut off.
     bottom_panel_->setMinimumHeight(QFontMetrics(ui::fonts::font()).height() * 7);
     EquityWorkspace::place(workspace_->blotter_host(), bottom_panel_, 1);
+    trigger_panel_ = new TriggerOrdersPanel(bottom_panel_);
+    bottom_panel_->add_extra_tab(trigger_panel_, tr("TRIGGERS"));
+    connect(trigger_panel_, &TriggerOrdersPanel::new_requested, this, [this]() {
+        trigger_panel_->create(selected_symbol_, exchange_for_symbol(selected_symbol_),
+                               ref_price_for(selected_symbol_));
+    });
+    connect(trigger_panel_, &TriggerOrdersPanel::told, this,
+            [this](const QString& text, bool ok) { order_entry_->show_status_message(text, ok); });
 
     // RIGHT: depth ladder (broker) or the delayed-quote snapshot (public), over the ticket
     orderbook_ = new EquityOrderBook(workspace_->quote_host());
@@ -546,15 +542,6 @@ void EquityTradingScreen::setup_ui() {
     connect(order_entry_, &EquityOrderEntry::strategy_order_submitted, this,
             &EquityTradingScreen::on_strategy_submitted);
     connect(order_entry_, &EquityOrderEntry::broadcast_requested, this, [this](const trading::UnifiedOrder& order) {
-        // SL / TP cannot be honoured uniformly across accounts (most brokers would drop
-        // them on the entry order; a background paper account has no tick-driven bracket)
-        // — refuse rather than broadcast orders the trader believes are protected.
-        if (order.stop_loss > 0.0 || order.take_profit > 0.0) {
-            order_entry_->show_status_message(tr("Stop-loss / take-profit are not supported on broadcast orders — "
-                                                 "nothing was sent. Clear SL/TP or place the order per account."),
-                                              false);
-            return;
-        }
         auto* dlg = new BroadcastOrderDialog(order, this);
         // Repaint the touched accounts' blotters as soon as the broadcast lands (it used
         // to leave Positions / Orders / Funds stale until the 5-minute poll).
@@ -572,7 +559,10 @@ void EquityTradingScreen::setup_ui() {
     connect(order_entry_, &EquityOrderEntry::baskets_closed, this, [this]() { refresh_after_bulk_orders({}); });
     connect(orderbook_, &EquityOrderBook::price_clicked, this, &EquityTradingScreen::on_ob_price_clicked);
     connect(bottom_panel_, &EquityBottomPanel::cancel_order_requested, this, &EquityTradingScreen::on_cancel_order);
-    connect(bottom_panel_, &EquityBottomPanel::modify_order_requested, this, &EquityTradingScreen::async_modify_order);
+    connect(bottom_panel_, &EquityBottomPanel::change_order_requested, this, &EquityTradingScreen::on_change_order);
+    connect(bottom_panel_, &EquityBottomPanel::repeat_order_requested, this, &EquityTradingScreen::on_repeat_order);
+    connect(&trading::ActionCenter::instance(), &trading::ActionCenter::trading_lock_changed, this,
+            &EquityTradingScreen::update_feed_notices);
     connect(bottom_panel_, &EquityBottomPanel::cancel_all_orders_requested, this,
             [this](const QString&) { on_cancel_all_orders(); });
     connect(bottom_panel_, &EquityBottomPanel::close_all_positions_requested, this,
@@ -606,6 +596,15 @@ void EquityTradingScreen::setup_ui() {
     connect(chart_, &EquityChartPanel::add_to_watchlist_requested, this,
             &EquityTradingScreen::on_chart_add_to_watchlist);
     connect(chart_, &EquityChartPanel::exit_position_requested, this, &EquityTradingScreen::on_chart_exit_position);
+    connect(chart_, &EquityChartPanel::protect_position_requested, bottom_panel_, &EquityBottomPanel::protect_position);
+    connect(chart_, &EquityChartPanel::order_line_moved, this, &EquityTradingScreen::on_order_line_moved);
+    connect(&trading::ExitPlans::instance(), &trading::ExitPlans::changed, this,
+            [this]() { update_chart_orders(/*redraw=*/true); });
+    connect(&services::TradeJournalService::instance(), &services::TradeJournalService::fills_changed, this,
+            [this](const QString& account_id) {
+                if (account_id == focused_account_id_)
+                    refresh_live_fills();
+            });
 
     install_shortcuts();
 }
@@ -731,7 +730,9 @@ void EquityTradingScreen::install_shortcuts() {
     connect(cancel_all, &QShortcut::activated, this, [this]() {
         if (focused_account_id_.isEmpty())
             return;
-        if (QMessageBox::warning(this, tr("Cancel All Orders"), tr("Cancel ALL pending orders on this account?"),
+        if (QMessageBox::warning(this, tr("Cancel All Orders"),
+                                 tr("Cancel ALL pending orders on this account? The stops and targets that protect "
+                                    "your positions stay."),
                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes)
             on_cancel_all_orders();
     });
@@ -797,10 +798,6 @@ void EquityTradingScreen::setup_timers() {
         auto* stream = DataStreamManager::instance().stream_for(focused_account_id_);
         if (stream && focused_is_us_market_)
             stream->fetch_clock(); // US-only market clock (Alpaca calendar tab)
-        // Paper intraday auto-square at 15:30 IST. Cheap no-op until the cutoff;
-        // refreshes the panels only when something was actually squared off.
-        if (trading::pt_settle_intraday_all() > 0)
-            refresh_paper_panels();
     });
     market_clock_timer_->setInterval(60000);
 
@@ -893,26 +890,9 @@ void EquityTradingScreen::ensure_instruments_loaded(const QString& account_id) {
         return;
 
     auto& svc = trading::InstrumentService::instance();
-    if (svc.is_loaded(broker_id)) {
-        // Already in memory — make sure market data reflects it.
+    if (svc.is_loaded(broker_id))
         on_instruments_ready(broker_id);
-        return;
-    }
-
-    QPointer<EquityTradingScreen> self = this;
-    svc.load_from_db_async(broker_id, [self, broker_id, creds](int count) {
-        if (!self)
-            return;
-        if (count > 0) {
-            // Cache hit: instruments now in memory → reload market data.
-            self->on_instruments_ready(broker_id);
-            return;
-        }
-        // No cache on disk — download from the broker. refresh() emits
-        // refresh_done on completion, which routes to on_instruments_ready().
-        LOG_DEBUG(TAG, QString("Downloading %1 instruments from broker...").arg(broker_id));
-        trading::InstrumentService::instance().refresh(broker_id, creds);
-    });
+    svc.refresh(broker_id, creds); // the stored list, and today's when that is older
 }
 
 void EquityTradingScreen::on_instruments_ready(const QString& broker_id) {
@@ -925,22 +905,17 @@ void EquityTradingScreen::on_instruments_ready(const QString& broker_id) {
 
     LOG_INFO(TAG, QString("Instruments ready for %1 — reloading market data").arg(broker_id));
 
-    // Rebuild the watchlist so its completer/validation pick up the new cache,
-    // then re-issue the data fetches for the active symbol + watchlist via the
-    // stream (the same path on_account_changed uses on connect).
+    // Rebuild the watchlist so its completer/validation pick up the new cache.
+    // (The stream asks for the prices of its symbols again by itself.)
     watchlist_->set_symbols(watchlist_symbols_);
 
+    // Market-data fetches only while the broker is the screen's source; on the
+    // public fallback they would race (and wipe) the public chart.
     auto* stream = DataStreamManager::instance().stream_for(focused_account_id_);
-    if (stream) {
-        stream->set_selected_symbol(selected_symbol_, selected_exchange_);
-        stream->subscribe_symbols(QStringLiteral("equity:watchlist"), stream_symbols());
-        // Market-data fetches only while the broker is the screen's source; on the
-        // public fallback they would race (and wipe) the public chart.
-        if (!public_mode_) {
-            request_chart_history();
-            stream->fetch_orderbook(selected_symbol_);
-            stream->fetch_time_sales(selected_symbol_);
-        }
+    if (stream && !public_mode_) {
+        request_chart_history();
+        stream->fetch_orderbook(selected_symbol_);
+        stream->fetch_time_sales(selected_symbol_);
     }
 
     // Re-subscribe hub topics so streaming quotes flow for the resolved symbols.
@@ -980,10 +955,8 @@ void EquityTradingScreen::on_account_market_scope_changed(const QString& account
             exchange_currency(selected_exchange_, broker ? broker->profile().currency : QString()));
     }
 
-    if (auto* stream = DataStreamManager::instance().stream_for(account_id)) {
-        stream->set_selected_symbol(selected_symbol_, selected_exchange_);
-        stream->subscribe_symbols(QStringLiteral("equity:watchlist"), stream_symbols());
-    }
+    if (auto* stream = DataStreamManager::instance().stream_for(account_id))
+        point_stream_at_screen(*stream);
 }
 
 void EquityTradingScreen::connect_data_stream_signals() {
@@ -1017,11 +990,10 @@ void EquityTradingScreen::connect_data_stream_signals() {
                 if (account_id == focused_account_id_)
                     bottom_panel_->set_condition_codes(codes);
             });
-    connect(&dsm, &DataStreamManager::connection_state_changed, this,
-            [this](const QString& /*account_id*/, ConnectionState /*state*/) {
-                update_connection_status();
-                schedule_market_feed_sync(); // a dropped / restored session may switch the source
-            });
+    connect(&dsm, &DataStreamManager::live_feed_changed, this, [this](const QString& account_id, bool) {
+        if (account_id == focused_account_id_)
+            update_status_bar(); // live or polled
+    });
     connect(&dsm, &DataStreamManager::token_expired, this, &EquityTradingScreen::handle_token_expired);
 
     // Everything that decides whether the focused account can feed this screen —
@@ -1030,8 +1002,10 @@ void EquityTradingScreen::connect_data_stream_signals() {
     // decision. Coalesced and queued: these arrive in bursts (one per account per
     // sweep) and often from inside handlers that are still mutating state.
     auto& am = AccountManager::instance();
-    connect(&am, &AccountManager::connection_state_changed, this,
-            [this](const QString&, ConnectionState) { schedule_market_feed_sync(); });
+    connect(&am, &AccountManager::connection_state_changed, this, [this](const QString&, ConnectionState) {
+        update_connection_status();
+        schedule_market_feed_sync(); // a dropped / restored session may switch the source
+    });
     connect(&am, &AccountManager::account_market_scope_changed, this,
         &EquityTradingScreen::on_account_market_scope_changed);
     connect(&am, &AccountManager::credentials_changed, this, [this](const QString& account_id) {
@@ -1214,8 +1188,7 @@ void EquityTradingScreen::init_focused_account() {
     dsm.start_stream(focused_account_id_);
     auto* stream = dsm.stream_for(focused_account_id_);
     if (stream) {
-        stream->set_selected_symbol(selected_symbol_, selected_exchange_);
-        stream->subscribe_symbols(QStringLiteral("equity:watchlist"), stream_symbols());
+        point_stream_at_screen(*stream);
         // Chart / depth / tape only while the broker serves the screen; the public
         // fallback (sync_market_feed) owns them otherwise.
         if (!public_mode_) {
@@ -1499,6 +1472,7 @@ QVariantMap EquityTradingScreen::save_state() const {
         {"exchange", selected_exchange_},
         {"account_id", focused_account_id_},
         {"watchlist_id", active_watchlist_id_},
+        {"chart", chart_ ? chart_->save_state() : QVariantMap{}},
     };
 }
 
@@ -1511,6 +1485,8 @@ void EquityTradingScreen::restore_state(const QVariantMap& state) {
     const QString wl = state.value("watchlist_id").toString();
     if (!wl.isEmpty())
         active_watchlist_id_ = wl;
+    // Before the symbol: its history is then asked for in the restored timeframe.
+    const bool other_timeframe = chart_ && chart_->restore_state(state.value("chart").toMap());
     const QString sym = state.value("symbol", "RELIANCE").toString();
     if (!sym.isEmpty() && sym != selected_symbol_)
         on_symbol_selected(sym);
@@ -1521,6 +1497,9 @@ void EquityTradingScreen::restore_state(const QVariantMap& state) {
     // Honour the restored list even when the account didn't change (idempotent).
     if (!wl.isEmpty() && !focused_account_id_.isEmpty())
         load_watchlists();
+    // The same symbol as before: nothing above asked for it. (The first show does it itself.)
+    if (other_timeframe && initialized_ && chart_symbol_ != chart_key() && chart_pending_key_ != chart_key())
+        request_chart_history();
 }
 
 bool EquityTradingScreen::open_section(const QString& section, const QString& focus) {
@@ -1555,6 +1534,11 @@ bool EquityTradingScreen::open_section(const QString& section, const QString& fo
             workspace_->reveal_ticket();
             order_entry_->focus_quantity();
         }
+        return true;
+    }
+    if (key == QLatin1String("triggers")) {
+        bottom_panel_->show_extra_tab(trigger_panel_);
+        workspace_->reveal_zone(EquityWorkspace::Zone::Centre);
         return true;
     }
     // Blotter tabs (POSITIONS · HOLDINGS · ORDERS · FILLS · FUNDS · STATS).

@@ -108,7 +108,7 @@ def fetch_url(url: str, headers=None) -> str:
             pass
     import urllib.request
     import urllib.error
-    req = urllib.request.Request(url, headers={'User-Agent': 'FinceptTerminal/4 (support@fincept.in)',
+    req = urllib.request.Request(url, headers={'User-Agent': 'FinceptTerminal/4 (support@finceptterminal.ai)',
                                                **(headers or {})})
     err = None
     text = None

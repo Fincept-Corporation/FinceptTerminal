@@ -32,7 +32,7 @@ bool approx(double a, double b, double eps = 0.01) {
 
 // ── Built-in paper account: delayed-price simulation ─────────────────────────
 // Table-driven checks of pt_submit_delayed_order / pt_match_delayed_quote /
-// pt_settle_delayed_sessions / pt_modify_order and the FX factor, on a throwaway
+// pt_settle_sessions / pt_modify_order and the FX factor, on a throwaway
 // fee-free INR portfolio. Times are relative to `now` so the rules about quote age
 // and "printed after the order" are exercised exactly.
 using CheckFn = std::function<void(const char*, bool)>;
@@ -109,9 +109,9 @@ void run_delayed_price_cases(const CheckFn& check) {
          PtSimOutcome::Filled, 101.5},
         {"market refused when no price has arrived", "market", "buy", 10, 0, 0, 0.0, 0, true, PtSimOutcome::Rejected,
          0},
-        {"market refused on a stale price while open", "market", "buy", 10, 0, 0, 101.5, 10 * 60'000, true,
+        {"market refused on a stale price while open", "market", "buy", 10, 0, 0, 101.5, 10LL * 60'000, true,
          PtSimOutcome::Rejected, 0},
-        {"market queued while the market is closed", "market", "buy", 10, 0, 0, 101.5, 6 * 3600'000, false,
+        {"market queued while the market is closed", "market", "buy", 10, 0, 0, 101.5, 6LL * 3600'000, false,
          PtSimOutcome::QueuedForOpen, 0},
         {"insufficient funds refused", "market", "buy", 100'000, 0, 0, 50.0, 1'000, true, PtSimOutcome::Rejected, 0},
         {"marketable limit fills at its limit", "limit", "buy", 5, 102.0, 0, 101.0, 1'000, true, PtSimOutcome::Filled,
@@ -234,12 +234,15 @@ void run_delayed_price_cases(const CheckFn& check) {
         const double bal_before = pt_get_portfolio(pid).balance;
         const QDateTime now_dt = QDateTime::fromMSecsSinceEpoch(now, QTimeZone::UTC);
         // Session still running: nothing happens.
-        int n = pt_settle_delayed_sessions(
-            pid, [&](const QString&, const QDateTime&) { return now_dt.addSecs(3600); }, now_dt);
+        int n = pt_settle_sessions(
+            pid, [&](const QString&, const QString&, const QDateTime&) { return now_dt.addSecs(3600); }, now_dt);
         check("session close: nothing settles before the close", n == 0 && position_for(pid, sym).has_value());
         // The close has passed.
-        n = pt_settle_delayed_sessions(
-            pid, [&](const QString& s, const QDateTime&) { return s == sym || s == lim ? now_dt.addSecs(-60) : QDateTime(); },
+        n = pt_settle_sessions(
+            pid,
+            [&](const QString& s, const QString& exchange, const QDateTime&) {
+                return exchange == QLatin1String("NSE") && (s == sym || s == lim) ? now_dt.addSecs(-60) : QDateTime();
+            },
             now_dt);
         check("session close: intraday position squared off", !position_for(pid, sym).has_value());
         bool expired = false;
@@ -352,6 +355,28 @@ void run_delayed_price_cases(const CheckFn& check) {
         const auto c_row = pt_gtt_get(pid, c_res.gtt_id);
         check("gtt: cancelled order never triggers",
               c_row && c_row->status == QLatin1String("cancelled") && pt_check_gtt_triggers(pid, c_sym, 120.0, 0) == 0);
+
+        // No last_price: the first price seen decides the direction, not the order's side.
+        const QString dip_sym = QStringLiteral("GTT4.NS");
+        check("gtt: no GTT on the symbol yet", pt_check_gtt_triggers(pid, dip_sym, 100.0, 0) == 0);
+        GttOrder dip = single;
+        dip.symbol = dip_sym;
+        dip.last_price = 0.0;
+        dip.triggers[0].trigger_price = 90.0;
+        const auto dip_res = pt_gtt_place(pid, dip);
+        check("gtt: buy below the market does not fire on the first price",
+              dip_res.success && pt_check_gtt_triggers(pid, dip_sym, 100.0, 0) == 0);
+        const auto dip_row = pt_gtt_get(pid, dip_res.gtt_id);
+        check("gtt: the first price is kept as the reference", dip_row && approx(dip_row->last_price, 100.0));
+        check("gtt: buy below the market does not fire on a rise", pt_check_gtt_triggers(pid, dip_sym, 101.0, 0) == 0);
+        check("gtt: buy below the market fires on the fall", pt_check_gtt_triggers(pid, dip_sym, 89.5, 0) == 1);
+
+        GttOrder breakout = dip;
+        breakout.triggers[0].trigger_price = 95.0;
+        const auto up_res = pt_gtt_place(pid, breakout);
+        check("gtt: buy above the market waits for the rise", up_res.success &&
+                                                                  pt_check_gtt_triggers(pid, dip_sym, 90.0, 0) == 0 &&
+                                                                  pt_check_gtt_triggers(pid, dip_sym, 95.5, 0) == 1);
 
         // Invalid OCO triggers (not bracketing last_price) are refused.
         GttOrder bad = oco;

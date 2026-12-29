@@ -25,8 +25,10 @@
 #include "screens/economics/panels/WtoPanel.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
 #include "services/economics/EconomicsService.h"
 
+#include <QDate>
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -148,19 +150,20 @@ void WtoPanel::build_controls(QHBoxLayout* thl) {
 
     indicator_combo_ = new QComboBox;
     for (const auto& ind : kWtoIndicators)
-        indicator_combo_->addItem(QString::fromLatin1(ind.label), QString::fromLatin1(ind.code));
+        add_choice(indicator_combo_, QString::fromLatin1(ind.label), QString::fromLatin1(ind.code));
     indicator_combo_->setMinimumHeight(26);
     indicator_combo_->setMinimumWidth(270);
 
     reporter_input_ = new QLineEdit;
     reporter_input_->setPlaceholderText(tr("Reporter (e.g. US, CN, DE)"));
-    reporter_input_->setText("US");
+    reporter_input_->setText(core::market::data_country());
     reporter_input_->setMinimumHeight(26);
     set_text_width(reporter_input_, 130);
 
     years_input_ = new QLineEdit;
     years_input_->setPlaceholderText(tr("Years (e.g. 2015-2023)"));
-    years_input_->setText("2015-2023");
+    const int this_year = QDate::currentDate().year();
+    years_input_->setText(QStringLiteral("%1-%2").arg(this_year - 10).arg(this_year));
     years_input_->setMinimumHeight(26);
     set_text_width(years_input_, 110);
 
@@ -271,12 +274,15 @@ void WtoPanel::on_result(const QString& request_id, const services::EconomicsRes
 
         // Flatten to clean display rows: Reporter | Year | Value | Product
         QString unit;
+        QStringList reporters;
         for (const auto& v : dataset) {
             const auto obj = v.toObject();
             QJsonObject row;
             const QJsonValue reporter_name = obj.value(QStringLiteral("ReportingEconomy"));
             row["reporter"] =
                 reporter_name.isString() ? reporter_name : obj.value(QStringLiteral("ReportingEconomyCode"));
+            if (const QString name = row["reporter"].toString(); !name.isEmpty() && !reporters.contains(name))
+                reporters << name;
             row["year"] = obj.value(QStringLiteral("Year"));
             row["value"] = obj.value(QStringLiteral("Value"));
             const QJsonValue product = obj.value(QStringLiteral("ProductOrSector"));
@@ -295,9 +301,15 @@ void WtoPanel::on_result(const QString& request_id, const services::EconomicsRes
         }
         SeriesMeta meta;
         meta.units = unit; // "Million US dollar", "Percent"
+        meta.frequency = QStringLiteral("Annual");
+        meta.value_column = QStringLiteral("value");
+        set_stats_visible(reporters.size() <= 1); // several economies have no single latest value
         set_series_meta(meta);
         const WtoIndicator* ind = wto_find_indicator(req_indicator);
-        display(rows, "WTO Trade Statistics: " + (ind ? QString::fromLatin1(ind->label) : req_indicator));
+        const QString who =
+            reporters.isEmpty() || reporters.size() > 3 ? QString() : " — " + reporters.join(QStringLiteral(", "));
+        display(rows, "WTO Trade Statistics: " + (ind ? QString::fromLatin1(ind->label) : req_indicator) + who,
+                {QStringLiteral("year"), QStringLiteral("value"), QStringLiteral("reporter")});
 
     } else if (request_id.startsWith("wto_qrm_")) {
         // QR Members: data is array of { code, name, ... }
@@ -306,6 +318,7 @@ void WtoPanel::on_result(const QString& request_id, const services::EconomicsRes
             show_empty(tr("No members data returned"));
             return;
         }
+        set_stats_visible(false); // a list
         display(rows, tr("WTO Quantitative Restrictions — Members"));
 
     } else {
@@ -315,7 +328,9 @@ void WtoPanel::on_result(const QString& request_id, const services::EconomicsRes
             show_empty(tr("No notifications found for this member code"));
             return;
         }
-        display(rows, tr("WTO QR Notifications — %1").arg(reporter_input_->text().toUpper()));
+        set_stats_visible(false); // a list
+        const QString member = request_id.mid(QStringLiteral("wto_qrn_").size());
+        display(rows, tr("WTO QR Notifications — %1").arg(member.isEmpty() ? tr("all members") : member));
     }
 
     LOG_DEBUG("WtoPanel", QString("Displayed %1 rows for %2").arg(rows.size()).arg(request_id));

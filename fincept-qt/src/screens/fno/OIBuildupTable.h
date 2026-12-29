@@ -3,10 +3,12 @@
 // Long Build-up / Short Build-up / Short Covering / Long Unwinding based
 // on the joint sign of price change and OI change.
 //
-//   price ↑   OI ↑   →  LONG BUILD-UP    (bullish)
-//   price ↓   OI ↑   →  SHORT BUILD-UP   (bearish)
+//   price ↑   OI ↑   →  LONG BUILD-UP    (calls: bullish, puts: bearish)
+//   price ↓   OI ↑   →  SHORT BUILD-UP   (calls: bearish, puts: bullish)
 //   price ↑   OI ↓   →  SHORT COVERING   (caution)
 //   price ↓   OI ↓   →  LONG UNWINDING   (caution)
+//
+// The price is the option's own; the colours say what it means for the underlying.
 //
 // Source: chain row `BrokerQuote.change_pct` and `oi_change_pct` — both are
 // today-vs-prev-close deltas as the broker reports them.
@@ -52,7 +54,8 @@ class OIBuildupModel : public QAbstractTableModel {
     enum class Buildup { None, LongBuildup, ShortBuildup, ShortCovering, LongUnwinding };
     static Buildup classify(double price_chg_pct, double oi_chg_pct);
     static QString class_str(Buildup b);
-    static QColor class_color(Buildup b);
+    static QColor class_color(Buildup b, bool put);
+    static QString meaning(Buildup b, bool put);
 
     fincept::services::options::OptionChain chain_;
 };

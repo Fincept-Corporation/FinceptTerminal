@@ -6,15 +6,16 @@
 // WPSR (Weekly Petroleum Status Report) — NO API KEY NEEDED
 //   Command: get_petroleum <category> "" "" "" "" <latest_weeks>   (default view: latest 52 weeks)
 //            get_petroleum <category>                              (FULL HISTORY: five years)
-//   Response: { "success": true, "category": "...", "data": [...], "count": N }
-//   data[] rows: { "date": "YYYY-MM-DD", "category": "...", "table": "...",
+//   Response: { "success": true, "category": "...", "frequency": "Weekly" | "Daily" (spot prices),
+//               "data": [...], "count": N }
+//   data[] rows: { "date": "YYYY-MM-DD", "category": "...", "table": "...", "units": "...",
 //                  "symbol": "...", "value": 1.23, "source": "petroleum_status_report" }
 //
 // STEO (Short-Term Energy Outlook) — REQUIRES EIA_API_KEY
 //   Command: get_steo <table>
-//   Response: { "success": true, "table": "...", "data": [...] }
+//   Response: { "success": true, "table": "...", "first_forecast": "YYYY-MM", "data": [...] }
 //   data[] rows: { "date": "YYYY-MM", "symbol": "WTIPUUS", "title": "WTI Crude...",
-//                  "value": 78.5, "units": "$/barrel", "table": "STEO-01: ...",
+//                  "value": 78.5, "units": "$/barrel", "forecast": false, "table": "STEO-01: ...",
 //                  "source": "short_term_energy_outlook" }
 #include "screens/economics/panels/EiaPanel.h"
 
@@ -108,7 +109,7 @@ void EiaPanel::build_controls(QHBoxLayout* thl) {
 
     // Populate with WPSR categories initially
     for (const auto& c : kWpsrCategories)
-        category_combo_->addItem(c.first, c.second);
+        add_choice(category_combo_, c.first, c.second);
 
     apikey_notice_ = new QLabel(tr("No API key needed"));
     set_label_tone(apikey_notice_, "ok");
@@ -146,13 +147,13 @@ void EiaPanel::on_source_changed(int index) {
     if (index == 0) {
         // WPSR
         for (const auto& c : kWpsrCategories)
-            category_combo_->addItem(c.first, c.second);
+            add_choice(category_combo_, c.first, c.second);
         apikey_notice_->setText(tr("No API key needed"));
         set_label_tone(apikey_notice_, "ok");
     } else {
         // STEO
         for (const auto& t : kSteoTables)
-            category_combo_->addItem(t.first, t.second);
+            add_choice(category_combo_, t.first, t.second);
         apikey_notice_->setText(tr("Requires EIA_API_KEY"));
         set_label_tone(apikey_notice_, "warn");
     }
@@ -174,7 +175,7 @@ void EiaPanel::on_fetch() {
 
     if (source == "wpsr") {
         show_loading(tr("Fetching EIA Petroleum Report: %1…\n"
-                        "(Downloads public XLS file — may take a few seconds)")
+                        "(Downloads a public file — may take a few seconds)")
                          .arg(category_combo_->currentText()));
         // get_petroleum <category> [tables_csv] [start_date] [end_date] [symbol] [latest_weeks]: blank
         // positionals are "not set"; the default view asks for the latest weeks only.
@@ -236,28 +237,31 @@ void EiaPanel::on_result(const QString& request_id, const services::EconomicsRes
             label = t.first;
 
     // Splitting the rows per series walks every row (~23,500 for five years of the balance sheet):
-    // on a worker. The Short-Term Energy Outlook is a forecast — months after the current one are
-    // flagged there, so a projected price is never read as a reported one.
-    const QString this_month = QDate::currentDate().toString(QStringLiteral("yyyy-MM"));
+    // on a worker. The Short-Term Energy Outlook says which months are forecasts, the month it came out
+    // in among them, so a projected price is never read as a reported one.
     const QString forecast_text = tr("EIA forecast");
-    const QString history_text = tr("History");
-    offload([rows, steo, this_month, forecast_text, history_text]() {
-                return split_rows(rows, steo, this_month, forecast_text, history_text);
-            },
-            [this, label, steo, full, request_id, count = rows.size()](std::shared_ptr<const SeriesSplit> split) {
+    const QString history_text = tr("Reported or estimated");
+    const QString frequency = result.data["frequency"].toString();
+    const QDate first_forecast =
+        QDate::fromString(result.data["first_forecast"].toString() + QStringLiteral("-01"), Qt::ISODate);
+    offload([rows, steo, forecast_text, history_text]() { return split_rows(rows, steo, forecast_text, history_text); },
+            [this, label, steo, full, frequency, first_forecast, request_id,
+             count = rows.size()](std::shared_ptr<const SeriesSplit> split) {
                 split_ = std::move(split);
                 result_label_ = label;
                 result_is_steo_ = steo;
                 result_is_full_ = full;
+                result_frequency_ = frequency;
+                result_first_forecast_ = first_forecast;
                 {
                     const QSignalBlocker block(series_combo_);
                     const QString previous = series_combo_->currentData().toString();
                     series_combo_->clear();
                     for (const auto& sym : std::as_const(split_->symbols)) {
                         const QString title = split_->titles.value(sym);
-                        series_combo_->addItem(title, sym);
-                        series_combo_->setItemData(series_combo_->count() - 1, sym + QStringLiteral(" — ") + title,
-                                                   Qt::ToolTipRole);
+                        add_choice(series_combo_, title, sym);
+                        series_combo_->setItemData(series_combo_->count() - 1,
+                                                   sym + QStringLiteral(" — ") + shown_text(title), Qt::ToolTipRole);
                     }
                     const int keep = series_combo_->findData(previous);
                     series_combo_->setCurrentIndex(keep >= 0 ? keep : 0);
@@ -273,7 +277,6 @@ void EiaPanel::on_result(const QString& request_id, const services::EconomicsRes
 }
 
 std::shared_ptr<const EiaPanel::SeriesSplit> EiaPanel::split_rows(const QJsonArray& rows, bool steo,
-                                                                  const QString& this_month,
                                                                   const QString& forecast_text,
                                                                   const QString& history_text) {
     auto split = std::make_shared<SeriesSplit>();
@@ -281,7 +284,8 @@ std::shared_ptr<const EiaPanel::SeriesSplit> EiaPanel::split_rows(const QJsonArr
         QJsonObject r = rv.toObject();
         if (steo)
             r.insert(QStringLiteral("status"),
-                     r.value(QStringLiteral("date")).toString().left(7) > this_month ? forecast_text : history_text);
+                     r.value(QStringLiteral("forecast")).toBool() ? forecast_text : history_text);
+        r.remove(QStringLiteral("forecast"));
         const QString sym = r.value(QStringLiteral("symbol")).toString();
         if (sym.isEmpty()) {
             split->unkeyed.append(r);
@@ -314,20 +318,24 @@ void EiaPanel::show_selected_series() {
 
     SeriesMeta meta;
     if (result_is_steo_) {
-        const QString this_month = QDate::currentDate().toString(QStringLiteral("yyyy-MM"));
-        meta.note = tr("STEO: months after %1 are EIA forecasts").arg(this_month);
         meta.source = tr("U.S. EIA — Short-Term Energy Outlook");
-        // Forecast months stay in the table but never become LATEST.
-        meta.stats_cutoff = QDate(QDate::currentDate().year(), QDate::currentDate().month(), 1).addMonths(1).addDays(-1);
+        meta.frequency = QStringLiteral("Monthly");
+        if (result_first_forecast_.isValid()) {
+            meta.note = tr("From %1 on: EIA forecasts; the last months before are partly EIA estimates")
+                            .arg(result_first_forecast_.toString(QStringLiteral("yyyy-MM")));
+            // Forecast months stay in the table but never become LATEST.
+            meta.stats_cutoff = result_first_forecast_.addDays(-1);
+        }
     } else {
-        meta.source = tr("U.S. EIA — Weekly Petroleum Status Report");
-        meta.frequency = tr("Weekly");
-        meta.note = result_is_full_ ? tr("Last five years") : tr("Latest %n report week(s)", "", kEiaDefaultWeeks);
+        meta.source = result_frequency_ == QLatin1String("Daily") ? tr("U.S. EIA — Spot Prices")
+                                                                  : tr("U.S. EIA — Weekly Petroleum Status Report");
+        meta.frequency = result_frequency_;
+        meta.note = result_is_full_ ? tr("Last five years") : tr("Latest %n week(s)", "", kEiaDefaultWeeks);
     }
     meta.units = units;
     meta.value_column = QStringLiteral("value");
     set_series_meta(meta);
-    const QString series_title = series_combo_ && !sym.isEmpty() ? series_combo_->currentText() : QString();
+    const QString series_title = split_->titles.value(sym); // none without a symbol
     display(rows, "EIA: " + result_label_ + (series_title.isEmpty() ? QString() : QStringLiteral(" — ") + series_title),
             {QStringLiteral("date"), QStringLiteral("value"), QStringLiteral("status"), QStringLiteral("symbol")});
 }

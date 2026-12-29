@@ -29,6 +29,8 @@ class MarketsPulseRibbon : public QWidget {
     QSize minimumSizeHint() const override;
 
   signals:
+    /// The user's market changed, and with it the leading tiles.
+    void symbols_changed();
     void symbol_selected(const QString& symbol);
     void symbol_activated(const QString& symbol);
 
@@ -38,13 +40,14 @@ class MarketsPulseRibbon : public QWidget {
     void changeEvent(QEvent* e) override;
 
   private:
+    void build_tiles();
     void update_tiles(const QSet<QString>& symbols);
     void update_tile(int index);
     void apply_visible_count();
 
     struct Tile {
         QString symbol;
-        const char* label;
+        QString label; ///< English; shown through mpr_label()
         ui::StatTile* tile = nullptr;
     };
     QPointer<MarketsQuoteStore> store_;

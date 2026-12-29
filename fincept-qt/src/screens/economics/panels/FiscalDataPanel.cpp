@@ -25,15 +25,25 @@ struct FiscalSeries {
     QString label;
     QString command;
     QStringList args;
+    QString units;
+    QString frequency;
 };
 
 static const QList<FiscalSeries> kFiscalDataSeries = {
-    {"Debt to the Penny", "debt-to-penny", {"--all"}},
-    {"Avg Interest Rates", "avg-interest-rates", {"--all"}},
-    {"Interest Expense", "interest-expense", {"--all"}},
-    {"US Treasury Exchange Rates", "exchange-rates", {"--limit=250"}},
-    {"Record-Setting Auction Debt", "record-debt", {}},
+    {"Debt to the Penny", "debt-to-penny", {"--all"}, "US dollars", "Daily"},
+    {"Avg Interest Rates", "avg-interest-rates", {"--all"}, "Percent per year", "Monthly"},
+    {"Interest Expense", "interest-expense", {"--all"}, "US dollars", "Monthly"},
+    {"US Treasury Exchange Rates",
+     "exchange-rates",
+     {"--limit=250"},
+     "Foreign currency units per US dollar",
+     "Quarterly"},
+    {"Record-Setting Auction Debt", "record-debt", {}, "Rates in percent, amounts in US dollars", ""},
 };
+
+static QString fiscal_request_id(const FiscalSeries& series) {
+    return "fiscal_" + QString(series.command).replace('-', '_');
+}
 
 FiscalDataPanel::FiscalDataPanel(QWidget* parent) : EconPanelBase(kFiscalDataSourceId, kFiscalDataColor, parent) {
     build_base_ui(this);
@@ -51,7 +61,7 @@ void FiscalDataPanel::build_controls(QHBoxLayout* thl) {
 
     series_combo_ = new QComboBox;
     for (const auto& s : kFiscalDataSeries)
-        series_combo_->addItem(s.label, s.command);
+        add_choice(series_combo_, s.label, s.command);
     series_combo_->setMinimumHeight(26);
     series_combo_->setMinimumWidth(240);
 
@@ -63,12 +73,11 @@ void FiscalDataPanel::on_fetch() {
     const int idx = series_combo_->currentIndex();
     const auto& series = kFiscalDataSeries[idx];
 
-    show_loading(tr("Fetching FiscalData: %1…").arg(series.label));
+    show_loading(tr("Fetching FiscalData: %1…").arg(shown_text(series.label)));
 
     // EconomicsService::execute() prepends `command` to the argv — pass only
     // the extra flags here.
-    execute_query(kFiscalDataSourceId, kFiscalDataScript, series.command, series.args,
-                  "fiscal_" + QString(series.command).replace('-', '_'));
+    execute_query(kFiscalDataSourceId, kFiscalDataScript, series.command, series.args, fiscal_request_id(series));
 }
 
 void FiscalDataPanel::on_result(const QString& request_id, const services::EconomicsResult& result) {
@@ -95,11 +104,32 @@ void FiscalDataPanel::on_result(const QString& request_id, const services::Econo
         return;
     }
 
-    const int idx = series_combo_->currentIndex();
-    const QString title = "FiscalData: " + (idx >= 0 && idx < kFiscalDataSeries.size() ? kFiscalDataSeries[idx].label
-                                                                                       : request_id.mid(7));
+    // The data set this answer belongs to (its request id), not the one selected by now.
+    const FiscalSeries* series = nullptr;
+    for (const auto& s : kFiscalDataSeries)
+        if (request_id == fiscal_request_id(s))
+            series = &s;
+    const QString title = "FiscalData: " + (series ? series->label : request_id.mid(7));
 
-    display(rows, title);
+    SeriesMeta meta;
+    QStringList columns;
+    if (series) {
+        meta.units = series->units;
+        meta.frequency = series->frequency;
+        if (series->command == QLatin1String("debt-to-penny")) {
+            meta.percent = 0;
+            meta.value_column = QStringLiteral("tot_pub_debt_out_amt");
+            meta.value_label = tr("Total public debt");
+            // With its two parts: held by the public, held by government accounts.
+            meta.chart_columns = {QStringLiteral("tot_pub_debt_out_amt"), QStringLiteral("debt_held_public_amt"),
+                                  QStringLiteral("intragov_hold_amt")};
+            columns = QStringList{QStringLiteral("record_date")} + meta.chart_columns;
+        } else if (series->command == QLatin1String("exchange-rates")) {
+            meta.percent = 0;
+        }
+    }
+    set_series_meta(meta);
+    display(rows, title, columns);
     LOG_DEBUG("FiscalDataPanel", QString("Displayed %1 rows: %2").arg(rows.size()).arg(title));
 }
 

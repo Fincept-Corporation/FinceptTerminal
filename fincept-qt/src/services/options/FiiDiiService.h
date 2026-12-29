@@ -2,8 +2,10 @@
 // FiiDiiService — DataHub Producer for `fno:fii_dii:daily`.
 //
 // On `refresh()` (called by the hub scheduler when a subscriber wants fresh
-// data), the service upserts the result into `fii_dii_daily`, then publishes
-// the last `kPublishWindow` days as `QVector<FiiDiiDay>` on the topic.
+// data), the service asks NSE for its last session, upserts it into
+// `fii_dii_daily`, then publishes the last `kPublishWindow` stored days as
+// `QVector<FiiDiiDay>` on the topic. Days on which the terminal did not ask
+// are missing (fii_dii_sum() names them).
 //
 // Cadence
 // ───────
@@ -45,7 +47,7 @@ class FiiDiiService : public QObject, public fincept::datahub::Producer {
     FiiDiiService(const FiiDiiService&) = delete;
     FiiDiiService& operator=(const FiiDiiService&) = delete;
 
-    /// Spawn the scraper, parse stdout JSON, upsert, publish.
+    /// Fetch, upsert, publish.
     void kick_off_refresh();
 
     bool registered_ = false;

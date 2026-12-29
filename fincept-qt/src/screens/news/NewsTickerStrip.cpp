@@ -31,7 +31,7 @@ QList<QGlyphRun> news_ticker_layout_runs(const QString& text, const QFont& font,
     QTextLine line = layout.createLine();
     qreal ascent = 0;
     if (line.isValid()) {
-        line.setLineWidth(std::numeric_limits<int>::max() / 128);
+        line.setLineWidth(std::numeric_limits<int>::max() / 128.0);
         line.setPosition(QPointF(0, 0));
         ascent = line.ascent();
     }
@@ -128,7 +128,7 @@ void NewsTickerStrip::set_articles(const QVector<services::NewsArticle>& article
     for (const auto& article : std::as_const(breaking)) {
         TickerEntry entry;
         entry.article = article;
-        entry.tag_text = services::priority_string(article.priority);
+        entry.tag_text = services::news_label(services::priority_string(article.priority));
         entry.source_text = article.source.toUpper();
         entry.headline_text = article.headline;
 

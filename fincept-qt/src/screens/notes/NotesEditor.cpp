@@ -1,7 +1,9 @@
 // src/screens/notes/NotesEditor.cpp
 #include "screens/notes/NotesEditor.h"
 
+#include "core/market/MarketProfile.h"
 #include "screens/notes/NotesLogic.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/markdown/MarkdownRenderer.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/symbol/SymbolSearchBox.h"
@@ -570,14 +572,16 @@ void NotesEditor::retranslate() {
     priority_->setAccessibleName(tr("Note priority"));
     sentiment_->setAccessibleName(tr("Note sentiment"));
     ticker_picker_->set_placeholder(tr("+ ticker"));
-    ticker_picker_->setToolTip(tr("Add a ticker: type a symbol, name or ISIN and pick it. Typing $AAPL in the note "
-                                  "links it too. A symbol dragged from another panel onto the card adds it."));
+    ticker_picker_->setToolTip(core::market::with_home_symbols(
+        tr("Add a ticker: type a symbol, name or ISIN and pick it. Typing $AAPL in the note "
+           "links it too. A symbol dragged from another panel onto the card adds it.")));
     ticker_picker_->setAccessibleName(tr("Add ticker"));
     tag_input_->setPlaceholderText(tr("+ tag"));
     tag_input_->setToolTip(tr("Add a tag (Enter or comma)"));
     tag_input_->setAccessibleName(tr("Add tag"));
-    body_->setPlaceholderText(tr("Write in Markdown — # heading, **bold**, - list, - [ ] task, | table |.\n"
-                                 "Type $AAPL to link a ticker."));
+    body_->setPlaceholderText(
+        core::market::with_home_symbols(tr("Write in Markdown — # heading, **bold**, - list, - [ ] task, | table |.\n"
+                                           "Type $AAPL to link a ticker.")));
     body_->setAccessibleName(tr("Note text (Markdown)"));
     fill_combos();
     update_pin_button();
@@ -812,7 +816,7 @@ void NotesEditor::set_dates(const QString& created_at, const QString& updated_at
     updated_at_ = updated_at;
     const auto fmt = [](const QString& s) {
         const QDateTime dt = parse_db_time(s);
-        return dt.isValid() ? dt.toLocalTime().toString(QStringLiteral("MMM d, yyyy HH:mm")) : QString();
+        return dt.isValid() ? fincept::ui::formatting::date_time(dt) : QString();
     };
     const QString c = fmt(created_at);
     const QString u = fmt(updated_at);

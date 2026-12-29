@@ -437,22 +437,10 @@ void FinOverviewPage::fill_trends() {
         cash_chart_->set_primary_formatter(fo_pct_formatter());
         cash_chart_->set_secondary_formatter({});
     } else {
-        const QVector<double> fcf = line("fcf");
-        QVector<double> cum(fcf.size(), fin_an::kNaN);
-        double run = 0.0;
-        bool any = false;
-        for (int i = 0; i < fcf.size(); ++i)
-            if (fo_ok(fcf[i])) {
-                run += fcf[i];
-                cum[i] = run;
-                any = true;
-            } else if (any) {
-                cum[i] = run;
-            }
         cash_chart_->set_bars({{tr("Operating cash flow"), line("cfo"), 0, {}},
                                {tr("Capex"), line("capex"), 5, {}},
-                               {tr("Free cash flow"), fcf, 3, {}}});
-        cash_chart_->set_lines({{tr("Cumulative FCF"), cum, 2, false, true, true}});
+                               {tr("Free cash flow"), line("fcf"), 3, {}}});
+        cash_chart_->set_lines({{tr("Cumulative FCF"), line("fcf_cum"), 2, false, true, true}});
         cash_chart_->set_zero_based(true);
         cash_chart_->set_primary_formatter(fo_money_formatter(ccy));
     }
@@ -580,7 +568,8 @@ void FinOverviewPage::fill_selected() {
     // Revenue & earnings.
     {
         const double rev = L("revenue");
-        QString t = tr("%1 revenue %2").arg(per, fin_money(rev, ccy));
+        QString t = (a.operating_revenue(sel) ? tr("%1 operating revenue %2") : tr("%1 revenue %2"))
+                        .arg(per, fin_money(rev, ccy));
         const double g = M("revenue_growth");
         if (fo_ok(g))
             t += QStringLiteral(" (%1 YoY)").arg(fin_pct_signed(g));
@@ -604,7 +593,9 @@ void FinOverviewPage::fill_selected() {
             set_caption("wf", QString(), wf_chart_);
         } else {
             wf_chart_->set_state(ui::PaintedChart::Ready);
-            QString t = tr("Net income %1 = %2 of revenue").arg(fin_money(L("net_income"), ccy), pct(M("net_margin")));
+            QString t = (a.operating_revenue(sel) ? tr("Net income %1 = %2 of operating revenue")
+                                                  : tr("Net income %1 = %2 of revenue"))
+                            .arg(fin_money(L("net_income"), ccy), pct(M("net_margin")));
             if (fo_ok(M("tax_rate")))
                 t += tr(" · effective tax rate %1").arg(pct(M("tax_rate")));
             set_caption("wf", t, wf_chart_);
@@ -641,18 +632,18 @@ void FinOverviewPage::fill_selected() {
         if (fin) {
             t = tr("%1: equity %2 of assets · debt %3 of assets").arg(per, pct(M("equity_to_assets")), pct(M("debt_to_assets")));
         } else {
-            double cum = 0.0;
-            int k = 0;
-            const fin_an::Series fcf = a.line(QStringLiteral("fcf"));
-            for (int i = 0; i <= sel && i < fcf.size(); ++i)
-                if (fo_ok(fcf.at(i))) {
-                    cum += fcf.at(i);
-                    ++k;
-                }
-            t = tr("%1: operating cash flow %2 · capex %3 · FCF %4 (%5 of revenue) · cumulative FCF %6 over %n period(s)",
-                   nullptr, k)
+            t = tr("%1: operating cash flow %2 · capex %3 · FCF %4 (%5 of revenue)")
                     .arg(per, fin_money(L("cfo"), ccy), fin_money(L("capex"), ccy), fin_money(L("fcf"), ccy),
-                         pct(M("fcf_margin")), fin_money(cum, ccy));
+                         pct(M("fcf_margin")));
+            const fin_an::Series fcf = a.line(QStringLiteral("fcf")), cum = a.line(QStringLiteral("fcf_cum"));
+            int first = 0;
+            while (first < sel && !fo_ok(fcf.at(first)))
+                ++first;
+            if (fo_ok(cum.at(sel)))
+                t += QStringLiteral(" · ") +
+                     tr("cumulative FCF %1 since %2").arg(fin_money(cum.at(sel), ccy), a.periods.value(first).label);
+            if (!cum.note_at(sel).isEmpty())
+                t += QStringLiteral(" · ") + tr("cumulative FCF: %1").arg(cum.note_at(sel));
         }
         set_caption("cash", t, cash_chart_);
         cash_chart_->set_summary(t);
@@ -701,7 +692,7 @@ void FinOverviewPage::fill_selected() {
             return nd;
         };
         auto root = node("roe", tr("RETURN ON EQUITY"), fin_an::Unit::Percent);
-        root.tip = tr("Net income ÷ average equity = net margin × asset turnover × equity multiplier");
+        root.tip = tr("Net income to common ÷ average common equity = net margin × asset turnover × equity multiplier");
         dupont_->set_tree(root, {node("net_margin", tr("NET MARGIN"), fin_an::Unit::Percent),
                                  node("asset_turnover", tr("ASSET TURNOVER"), fin_an::Unit::Multiple),
                                  node("equity_multiplier", tr("EQUITY MULTIPLIER"), fin_an::Unit::Multiple)});

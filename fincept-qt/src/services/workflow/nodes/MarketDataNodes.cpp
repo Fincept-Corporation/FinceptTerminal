@@ -2,13 +2,18 @@
 
 #include "python/PythonRunner.h"
 #include "screens/economics/panels/EconomicsPresets.h"
+#include "services/options/CurveDataService.h"
+#include "services/options/ExchangeOptionsService.h"
 #include "services/workflow/NodeRegistry.h"
+#include "services/workflow/nodes/OptionChainOutput.h"
 
+#include <QCoreApplication>
 #include <QDate>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QRegularExpression>
+#include <QtConcurrent/QtConcurrent>
 
 #include <cmath>
 
@@ -81,9 +86,56 @@ void mkt_run_sec_json(const QStringList& args, std::function<void(bool, QJsonVal
     });
 }
 
+// The Options Chain node: the terminal's own free chain (Yahoo Finance; Cboe's public files when
+// that host answers; outside the US and India the exchange's own) with the implied volatilities and
+// greeks the Derivatives tab computes.
+void mkt_run_options_chain(const QString& symbol, const QString& expiry, const QString& type,
+                           std::function<void(bool, QJsonValue, QString)> cb) {
+    using CurveService = services::options::CurveDataService;
+    namespace market = services::options::market;
+    const bool foreign = !services::options::ExchangeOptionsService::instance().country_of(symbol).isEmpty();
+    // The greeks need an interest rate: the U.S. Treasury curve, kept for hours once loaded. A foreign
+    // chain brings its own.
+    CurveService::instance().treasury_curve(
+        false, QCoreApplication::instance(),
+        [symbol, expiry, type, foreign, cb = std::move(cb)](const CurveService::TreasuryReply& reply) {
+            auto curve = reply.curve ? market::zero_curve(*reply.curve) : services::options::rates::ZeroCurve{};
+            const QString greeks_note =
+                curve.empty() && !foreign
+                    ? QCoreApplication::translate("OptionChainNode",
+                                                  "No greeks: the interest rates they need could not be loaded.")
+                    : QString();
+            PythonRunner::RunOptions opts;
+            opts.timeout_ms = 90 * 1000;
+            opts.max_output_bytes = 64LL * 1024 * 1024; // a full SPX chain is about 2 MB
+            const int count = option_chain::expiries_to_load(expiry, QDate::currentDate());
+            PythonRunner::instance().run_with_options(
+                foreign ? "derivatives/exchange_options.py" : "derivatives/deriv_market.py",
+                {"chain", symbol, "--max-expiries", QString::number(count)}, opts,
+                [symbol, expiry, type, cb, curve, greeks_note](const PythonResult& res) {
+                    if (!res.success) {
+                        cb(false, {}, QString("Options chain for %1 failed: %2").arg(symbol, res.error));
+                        return;
+                    }
+                    // Thousands of contracts to solve for: off the GUI thread.
+                    (void)QtConcurrent::run([symbol, expiry, type, cb, curve, greeks_note, reply_text = res.output]() {
+                        market::FreeChain chain = market::parse_free_chain(reply_text.toUtf8());
+                        if (chain.foreign())
+                            services::options::exchange::set_clock(chain);
+                        if (chain.ok() && (chain.foreign() || !curve.empty()))
+                            market::analyse_chain(chain, curve, 0.0);
+                        QString error;
+                        const QJsonObject out = option_chain::output(
+                            chain, symbol, expiry, type, QDateTime::currentDateTimeUtc(), greeks_note, &error);
+                        cb(error.isEmpty(), error.isEmpty() ? QJsonValue(out) : QJsonValue(), error);
+                    });
+                });
+        });
+}
+
 // Best bid / ask of one delayed quote. A missing or zero side means "not quoted", never a
 // price: the depth node used to emit the last trade as both bid and ask whenever the quote had
-// none (yfinance_data.py's quote never has), so every spread downstream was silently zero.
+// none, so every spread downstream was silently zero.
 // Returns an empty object when neither side is quoted.
 QJsonObject mkt_top_of_book(const QString& symbol, int requested_depth, const QJsonObject& quote,
                             const QString& last_key, const QString& source) {
@@ -101,8 +153,12 @@ QJsonObject mkt_top_of_book(const QString& symbol, int requested_depth, const QJ
     out["symbol"] = symbol;
     out["bid"] = bid;
     out["ask"] = ask;
-    out["bid_size"] = bid.isNull() ? QJsonValue() : quote.value("bid_size");
-    out["ask_size"] = ask.isNull() ? QJsonValue() : quote.value("ask_size");
+    const auto size = [&quote](const char* key) {
+        const QJsonValue v = quote.value(QLatin1String(key));
+        return v.isDouble() ? v : QJsonValue(); // Yahoo Finance gives none
+    };
+    out["bid_size"] = bid.isNull() ? QJsonValue() : size("bid_size");
+    out["ask_size"] = ask.isNull() ? QJsonValue() : size("ask_size");
     out["spread"] = two_sided ? price(ask.toDouble() - bid.toDouble()) : QJsonValue();
     out["mid"] = two_sided ? price((ask.toDouble() + bid.toDouble()) / 2.0) : QJsonValue();
     out["last"] = quote.value(last_key);
@@ -173,7 +229,7 @@ void register_market_data_nodes(NodeRegistry& registry) {
         .type_id = "market.get_depth",
         .display_name = "Market Depth",
         .category = "Market Data",
-        .description = "Best bid / ask with sizes from a delayed quote (Level 2 depth is not available)",
+        .description = "Best bid / ask from a delayed quote (Level 2 depth is not available)",
         .icon_text = "$",
         .accent_color = "#2563eb",
         .version = 1,
@@ -198,60 +254,54 @@ void register_market_data_nodes(NodeRegistry& registry) {
                 }
                 const int depth = qMax(1, static_cast<int>(params.value("depth").toDouble(10)));
 
-                // Yahoo path: yfinance_data.py's quote carries a bid / ask only once the script
-                // exposes them; until then this ends in a clear "not quoted" error.
-                auto from_yahoo = [cb, symbol, depth](const QString& cboe_note) {
-                    run_python_json(
-                        "yfinance_data.py", {"quote", symbol},
-                        [cb, symbol, depth, cboe_note](bool ok, QJsonValue val, QString err) {
-                            if (!ok) {
-                                cb(false, {}, QString("No quote for %1%2: %3").arg(symbol, cboe_note, err));
-                                return;
-                            }
+                // Second source, for US-listed stocks and ETFs. (It used to be the first, but Cboe's
+                // free host now refuses most requests, which only delayed every answer.)
+                auto from_cboe = [cb, symbol, depth](const QString& yahoo_error) {
+                    static const QRegularExpression us_ticker_re(QStringLiteral(R"(^[A-Z]{1,5}([.-][A-Z]{1,2})?$)"));
+                    if (!us_ticker_re.match(symbol).hasMatch()) {
+                        cb(false, {}, QString("No bid / ask for %1. Yahoo Finance: %2").arg(symbol, yahoo_error));
+                        return;
+                    }
+                    QString cboe_symbol = symbol;
+                    cboe_symbol.replace(QLatin1Char('-'), QLatin1Char('.')); // Yahoo BRK-B is Cboe BRK.B
+                    run_python_json("cboe_data.py", {"equity_quote", cboe_symbol},
+                                    [cb, symbol, depth, yahoo_error](bool ok, QJsonValue val, QString err) {
+                                        if (ok) {
+                                            const QJsonObject quote = val.toObject().value("data").toObject();
+                                            const QJsonObject out = mkt_top_of_book(symbol, depth, quote,
+                                                                                    "current_price", "Cboe (delayed)");
+                                            if (!out.isEmpty()) {
+                                                cb(true, out, {});
+                                                return;
+                                            }
+                                            err = QStringLiteral("no bid / ask is quoted now");
+                                        }
+                                        cb(false, {},
+                                           QString("No bid / ask for %1. Yahoo Finance: %2. Cboe: %3")
+                                               .arg(symbol, yahoo_error, err.left(160)));
+                                    });
+                };
+
+                run_python_json(
+                    "yfinance_data.py", {"quote", symbol},
+                    [cb, symbol, depth, from_cboe](bool ok, QJsonValue val, QString err) {
+                        if (ok) {
                             const QJsonObject quote = val.toObject();
                             if (quote.value("quote_type").toString().compare("INDEX", Qt::CaseInsensitive) == 0) {
                                 cb(false, {}, QString("%1 is an index: indices have no bid / ask").arg(symbol));
                                 return;
                             }
-                            const QJsonObject out = mkt_top_of_book(symbol, depth, quote, "price", "Yahoo Finance");
-                            if (out.isEmpty()) {
-                                cb(false, {},
-                                   QString("No bid / ask is quoted for %1 by Yahoo Finance%2. Level 2 depth is "
-                                           "not available from these sources.")
-                                       .arg(symbol, cboe_note));
+                            const QJsonObject out =
+                                mkt_top_of_book(symbol, depth, quote, "price", "Yahoo Finance (delayed)");
+                            if (!out.isEmpty()) {
+                                cb(true, out, {});
                                 return;
                             }
-                            cb(true, out, {});
-                        });
-                };
-
-                // Cboe's delayed quote has a real bid / ask with sizes for US-listed stocks and ETFs.
-                static const QRegularExpression us_ticker_re(QStringLiteral(R"(^[A-Z]{1,5}([.-][A-Z]{1,2})?$)"));
-                if (!us_ticker_re.match(symbol).hasMatch()) {
-                    from_yahoo(QString());
-                    return;
-                }
-                QString cboe_symbol = symbol;
-                cboe_symbol.replace(QLatin1Char('-'), QLatin1Char('.')); // Yahoo BRK-B is Cboe BRK.B
-                run_python_json("cboe_data.py", {"equity_quote", cboe_symbol},
-                                [cb, symbol, depth, from_yahoo](bool ok, QJsonValue val, QString err) {
-                                    if (ok) {
-                                        const QJsonObject quote = val.toObject().value("data").toObject();
-                                        if (quote.value("security_type").toString() == QLatin1String("index")) {
-                                            cb(false, {},
-                                               QString("%1 is an index: indices have no bid / ask").arg(symbol));
-                                            return;
-                                        }
-                                        const QJsonObject out =
-                                            mkt_top_of_book(symbol, depth, quote, "current_price", "Cboe (delayed)");
-                                        if (!out.isEmpty()) {
-                                            cb(true, out, {});
-                                            return;
-                                        }
-                                        err = QStringLiteral("no bid / ask in the Cboe quote");
-                                    }
-                                    from_yahoo(QString(" (Cboe: %1)").arg(err.left(160)));
-                                });
+                            err = QStringLiteral("no bid / ask is quoted now (outside trading hours there "
+                                                 "is often none)");
+                        }
+                        from_cboe(err.left(160));
+                    });
             },
     });
 
@@ -508,7 +558,7 @@ void register_market_data_nodes(NodeRegistry& registry) {
         .type_id = "market.get_options_chain",
         .display_name = "Options Chain",
         .category = "Market Data",
-        .description = "Fetch an options chain with greeks (Cboe delayed quotes: US-listed stocks, ETFs, indices)",
+        .description = "Fetch an options chain with greeks (delayed quotes: US-listed stocks, ETFs, indices)",
         .icon_text = "$",
         .accent_color = "#2563eb",
         .version = 1,
@@ -531,36 +581,15 @@ void register_market_data_nodes(NodeRegistry& registry) {
                 QString expiry = params.value("expiry").toString().trimmed().toLower();
                 if (expiry.isEmpty())
                     expiry = QStringLiteral("nearest");
-                const QString type = params.value("type").toString("both");
-                // This node returned yfinance company info (no options at all) and ignored expiry and
-                // type. cboe_data.py serves the chain (bid/ask, IV, greeks, OI) filtered by both.
-                run_python_json("cboe_data.py", {"options_chains", symbol, expiry, type},
-                                [cb, symbol](bool ok, QJsonValue val, QString err) {
-                                    if (!ok) {
-                                        cb(false, {}, QString("Options chain for %1 failed: %2").arg(symbol, err));
-                                        return;
-                                    }
-                                    const QJsonObject data = val.toObject().value("data").toObject();
-                                    QJsonArray calls;
-                                    QJsonArray puts;
-                                    for (const QJsonValue& o : data.value("options").toArray())
-                                        (o.toObject().value("option_type").toString() == QLatin1String("call") ? calls
-                                                                                                               : puts)
-                                            .append(o);
-                                    QJsonObject out;
-                                    out["symbol"] = symbol;
-                                    out["underlying"] = data.value("metadata");
-                                    out["expirations"] = data.value("expirations");
-                                    out["expiry"] = data.value("expiration_filter");
-                                    out["type"] = data.value("option_type_filter");
-                                    out["count"] = calls.size() + puts.size();
-                                    out["calls"] = calls;
-                                    out["puts"] = puts;
-                                    out["units"] = data.value("units");
-                                    out["source"] = "Cboe (delayed)";
-                                    out["node_type"] = "market.get_options_chain";
-                                    cb(true, out, {});
-                                });
+                if (expiry != QLatin1String("nearest") && expiry != QLatin1String("all")) {
+                    const QDate day = QDate::fromString(expiry, Qt::ISODate);
+                    if (!day.isValid()) {
+                        cb(false, {}, QString("Invalid expiry '%1': use YYYY-MM-DD, 'nearest' or 'all'").arg(expiry));
+                        return;
+                    }
+                    expiry = day.toString(Qt::ISODate);
+                }
+                mkt_run_options_chain(symbol, expiry, params.value("type").toString("both"), std::move(cb));
             },
     });
 
@@ -649,7 +678,14 @@ void register_market_data_nodes(NodeRegistry& registry) {
                  {"any", "technology", "healthcare", "finance", "energy", "consumer", "industrial", "utilities",
                   "materials", "real_estate"},
                  ""},
-                {"country", "Country", "select", "US", {"US", "UK", "IN", "JP", "DE", "FR", "CA", "AU"}, ""},
+                // MarketProfile ids; Vietnam and Russia have no screener.
+                {"country",
+                 "Country",
+                 "select",
+                 "US",
+                 {"US", "UK", "IN", "JP", "DE", "FR", "CA", "AU", "CN", "HK", "ID", "BR", "TR", "KR", "TW", "IT", "ES",
+                  "SG", "MY"},
+                 ""},
                 {"limit", "Max Results", "number", 50, {}, "Up to 250"},
             },
         .execute =
@@ -668,8 +704,10 @@ void register_market_data_nodes(NodeRegistry& registry) {
                     {"utilities", {"Utilities"}},
                     {"materials", {"Basic Materials"}},
                     {"real_estate", {"Real Estate"}}};
-                static const QHash<QString, QString> regions = {{"US", "us"}, {"UK", "gb"}, {"IN", "in"}, {"JP", "jp"},
-                                                                {"DE", "de"}, {"FR", "fr"}, {"CA", "ca"}, {"AU", "au"}};
+                static const QHash<QString, QString> regions = {
+                    {"US", "us"}, {"UK", "gb"}, {"IN", "in"}, {"JP", "jp"}, {"DE", "de"}, {"FR", "fr"}, {"CA", "ca"},
+                    {"AU", "au"}, {"CN", "cn"}, {"HK", "hk"}, {"ID", "id"}, {"BR", "br"}, {"TR", "tr"}, {"KR", "kr"},
+                    {"TW", "tw"}, {"IT", "it"}, {"ES", "es"}, {"SG", "sg"}, {"MY", "my"}};
                 const QString country = params.value("country").toString("US");
                 const QString region = regions.value(country);
                 if (region.isEmpty()) {

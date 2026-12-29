@@ -1,8 +1,10 @@
 #include "network/http/HttpClient.h"
 
+#include "core/config/Brand.h"
 #include "core/logging/Logger.h"
 #include "core/telemetry/ClientInfo.h"
 #include "core/telemetry/UsageReporter.h"
+#include "network/http/FreshConnections.h"
 #include "network/http/HttpOffThread.h"
 
 #include <QCoreApplication>
@@ -361,12 +363,15 @@ HttpClient& HttpClient::instance() {
 }
 
 HttpClient::HttpClient() {
-    nam_ = new QNetworkAccessManager(this);
-    // Qt disables the transfer timeout by default: a half-open TCP connection
-    // never emits finished(), so the callback never runs, nothing is logged and
-    // there is no cancel path — the only recovery is restarting the app. Every
-    // other network site in this codebase sets one (BrokerHttp, NewsService, …).
-    nam_->setTransferTimeout(std::chrono::seconds{20});
+    net::keep_connections_fresh(this, nam_, [this]() {
+        auto* nam = new QNetworkAccessManager(this);
+        // Qt disables the transfer timeout by default: a half-open TCP connection
+        // never emits finished(), so the callback never runs, nothing is logged and
+        // there is no cancel path — the only recovery is restarting the app. Every
+        // other network site in this codebase sets one (BrokerHttp, NewsService, …).
+        nam->setTransferTimeout(std::chrono::seconds{20});
+        return nam;
+    });
 
     parse_pool_ = new QThreadPool(this);
     parse_pool_->setObjectName(QStringLiteral("HttpClientParse"));
@@ -394,7 +399,7 @@ QNetworkRequest HttpClient::build_request(const QString& url, const Headers& ext
     QUrl qurl(full_url);
     QNetworkRequest req{qurl};
     req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
-    req.setHeader(QNetworkRequest::UserAgentHeader, "FinceptTerminal/4.0");
+    req.setHeader(QNetworkRequest::UserAgentHeader, brand::user_agent());
 
     // Only attach auth on same-host requests — third-party absolute URLs (Slack/Discord/webhooks)
     // share this singleton and must NOT receive X-API-Key / X-Session-Token.
@@ -458,7 +463,7 @@ void HttpClient::inspect_auth_failure(QNetworkReply* reply) {
     // bytes; anything large is not one of the shapes we look for.
     QJsonObject body;
     const qint64 avail = reply->bytesAvailable();
-    if (avail > 0 && avail <= 16 * 1024) {
+    if (avail > 0 && avail <= 16LL * 1024) {
         const QJsonDocument doc = QJsonDocument::fromJson(reply->peek(avail));
         if (doc.isObject())
             body = doc.object();

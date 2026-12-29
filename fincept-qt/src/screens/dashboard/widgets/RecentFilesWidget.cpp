@@ -3,6 +3,8 @@
 
 #include "core/events/EventBus.h"
 #include "services/file_manager/FileManagerService.h"
+#include "ui/formatting/DateFormat.h"
+#include "ui/formatting/FormatWidgets.h"
 #include "ui/theme/Theme.h"
 
 #include <QDateTime>
@@ -46,6 +48,10 @@ RecentFilesWidget::RecentFilesWidget(QWidget* parent)
             loaded_ = false;
     });
     connect(this, &BaseWidget::refresh_requested, this, &RecentFilesWidget::refresh_data);
+    formatting::on_format_changed(this, [this]() {
+        if (loaded_)
+            refresh_data();
+    });
 
     apply_styles();
 }
@@ -125,8 +131,7 @@ void RecentFilesWidget::refresh_data() {
         rl->addWidget(name_lbl, 1);
 
         // Date
-        QString date_str =
-            QDateTime::fromString(f["uploadedAt"].toString(), Qt::ISODate).toLocalTime().toString("MM/dd HH:mm");
+        const QString date_str = formatting::when(QDateTime::fromString(f["uploadedAt"].toString(), Qt::ISODate));
         auto* date_lbl = new QLabel(date_str);
         date_lbl->setStyleSheet(
             QString("color:%1;font-size:" + fincept::ui::fonts::px(-4) + "px;background:transparent;").arg(colors::TEXT_DIM()));

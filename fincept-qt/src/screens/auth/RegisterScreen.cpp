@@ -2,6 +2,7 @@
 
 #include "auth/AuthManager.h"
 #include "auth/AuthTypes.h"
+#include "core/market/MarketProfile.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/LanguageSwitcher.h"
 #include "ui/widgets/VersionLabel.h"
@@ -10,6 +11,7 @@
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QHideEvent>
+#include <QLocale>
 #include <QPainter>
 #include <QRegularExpression>
 #include <QTimer>
@@ -88,8 +90,9 @@ static QFrame* make_separator() {
 // Country sent with POST /user/register (shown as Profile > COUNTRY), derived
 // from the calling code the form asks for anyway. Only codes that belong to
 // one country are listed: +1 (US, Canada, Caribbean) and +7 (Russia,
-// Kazakhstan) give an empty string, and the user can set it later in Profile >
-// EDIT PROFILE. Names are stored data, not UI text — not translated.
+// Kazakhstan) give the country the terminal is set to when it uses that code,
+// else an empty string, and the user can set it later in Profile > EDIT PROFILE.
+// Names are stored data, not UI text — not translated.
 static QString register_country_for_code(const QString& cc) {
     struct Entry {
         const char* code;
@@ -122,7 +125,17 @@ static QString register_country_for_code(const QString& cc) {
         if (cc == QLatin1String(e.code))
             return QString::fromLatin1(e.country);
     }
+    // A shared code (+1, +7) names the country the terminal is set to, when that one uses it.
+    const auto& home = core::market::MarketProfileStore::instance().current();
+    if (!home.country.isEmpty() && home.calling_code == cc)
+        return QLocale::territoryToString(QLocale::codeToTerritory(home.country));
     return {};
+}
+
+/// The calling code of the user's country as the example, +1 when it is not known.
+static QString register_calling_code() {
+    const QString code = core::market::MarketProfileStore::instance().current().calling_code;
+    return code.isEmpty() ? QStringLiteral("+1") : code;
 }
 
 // ── Constructor ──────────────────────────────────────────────────────────────
@@ -565,9 +578,9 @@ void RegisterScreen::retranslateUi() {
     if (email_)
         email_->setPlaceholderText(tr("user@domain.com"));
     if (country_code_)
-        country_code_->setPlaceholderText(tr("+1"));
+        country_code_->setPlaceholderText(register_calling_code());
     if (phone_)
-        phone_->setPlaceholderText(tr("234 567 8900"));
+        phone_->setPlaceholderText(tr("Phone number"));
     if (password_)
         password_->setPlaceholderText(tr("min 8 characters"));
     if (confirm_pw_)
@@ -656,7 +669,7 @@ void RegisterScreen::on_register() {
         return;
     }
     if (cc.isEmpty()) {
-        error_label_->setText(tr("Country code is required (e.g. +1, +91)"));
+        error_label_->setText(tr("Country code is required (e.g. %1)").arg(register_calling_code()));
         error_label_->show();
         return;
     }

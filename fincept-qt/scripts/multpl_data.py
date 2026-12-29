@@ -14,6 +14,8 @@ from bs4 import BeautifulSoup
 import pandas as pd
 from numpy import nan
 
+import fincept_connector as fc
+
 # Constants
 BASE_URL = "https://www.multpl.com/"
 USER_AGENTS = [
@@ -95,7 +97,7 @@ class MULTPLDataFetcher:
             response.raise_for_status()
             return response.text
         except requests.exceptions.RequestException as e:
-            raise MULTPLError(f"HTTP request failed for {url}: {str(e)}")
+            raise MULTPLError(fc.request_error("multpl.com", e))
         except Exception as e:
             raise MULTPLError(f"Unexpected error fetching {url}: {str(e)}")
 
@@ -216,6 +218,7 @@ class MULTPLDataFetcher:
 
         return {
             "success": len(results) > 0,
+            **({} if results or not errors else {"error": errors[0]["error"]}),
             "results": results,
             "errors": errors,
             "total_requested": len(series_names),
@@ -380,7 +383,7 @@ def main():
     except Exception as e:
         print(json.dumps({
             "success": False,
-            "error": f"Command execution failed: {str(e)}"
+            "error": str(e) if isinstance(e, MULTPLError) else f"Command execution failed: {str(e)}"
         }))
         sys.exit(1)
 

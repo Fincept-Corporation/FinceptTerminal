@@ -4,6 +4,7 @@
 // ribbon tile count, column auto-hide, sort order of missing / n/a values, legacy column
 // mapping, "n/a" rules.
 
+#include "core/instrument/VenueSymbols.h"
 #include "screens/markets/MarketColumns.h"
 #include "screens/markets/MarketsLogic.h"
 
@@ -19,6 +20,31 @@ using fincept::core::instrument::AssetClass;
 class TstMarketsLogic : public QObject {
     Q_OBJECT
   private slots:
+    void only_what_has_risen_is_a_gainer() {
+        const auto day = ml::top_movers({{"A", -0.5}, {"B", -3.0}, {"C", -0.1}, {"D", 0.0}}, 12);
+        QVERIFY(day.up.isEmpty()); // a day on which everything fell
+        QCOMPARE(day.down, (QStringList{"B", "A", "C"}));
+        const auto mixed = ml::top_movers({{"A", 1.0}, {"B", 4.0}, {"C", -2.0}, {"D", 2.5}, {"E", -7.0}}, 2);
+        QCOMPARE(mixed.up, (QStringList{"B", "D"}));
+        QCOMPARE(mixed.down, (QStringList{"E", "C"}));
+        QVERIFY(ml::top_movers({}, 12).up.isEmpty());
+    }
+
+    void a_rise_is_not_always_a_gain() {
+        using fincept::core::instrument::asset_class_of;
+        using fincept::core::instrument::rise_is_gain;
+        for (const char* s : {"AAPL", "SPY", "^GSPC", "^NSEI", "GC=F", "BTC-USD", "000001.SS", "RELIANCE.NS"})
+            QVERIFY2(rise_is_gain(QString::fromLatin1(s), asset_class_of(QString::fromLatin1(s))), s);
+        for (const char* s : {"^VIX", "^VIX9D", "^INDIAVIX", "^VXN", "^TNX", "^IRX", "EURUSD=X", "JPY=X", "DX-Y.NYB"})
+            QVERIFY2(!rise_is_gain(QString::fromLatin1(s), asset_class_of(QString::fromLatin1(s))), s);
+    }
+
+    void a_yield_moves_by_points_not_by_percent() {
+        // 4.10 % to 4.15 %: five basis points, not +1.22 %.
+        QCOMPARE(ml::move_of(QStringLiteral("^TNX"), 0.05, 1.22), 0.05);
+        QCOMPARE(ml::move_of(QStringLiteral("AAPL"), 0.05, 1.22), 1.22);
+    }
+
     void canonical_panel_symbols_rewrites_only_known_forms() {
         bool changed = false;
         const QStringList in{"USDJPY=X", "EURUSD=X", "usdjpy=x", "LBR=F", "", "FOO BAR"};

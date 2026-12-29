@@ -38,8 +38,8 @@ class SettingsScreen : public QWidget, public IStatefulScreen {
     /// data_sources, llm_config, ai_agents, mcp_servers, python_env, storage,
     /// cloud_sync. An unknown id leaves the screen where it is (logged).
     /// `focus`: for credentials, narrows the cards to it (an env-key name such
-    /// as "FRED_API_KEY" or a provider name; empty shows every card); ignored
-    /// by the other sections. Driven by nav.switch_screen {"screen_id":
+    /// as "FRED_API_KEY" or a provider name; empty shows every card); elsewhere
+    /// the object name of the block to scroll to ("proxyPanel"). Driven by nav.switch_screen {"screen_id":
     /// "settings", "section": ..., "focus": ...} (WindowFrame).
     void open_section(const QString& section_id, const QString& focus = QString());
 

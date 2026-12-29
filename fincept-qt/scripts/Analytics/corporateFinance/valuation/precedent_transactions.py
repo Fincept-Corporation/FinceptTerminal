@@ -1,4 +1,5 @@
-"""Precedent Transaction Analysis"""
+"""Precedent Transaction Analysis (a figure a deal does not have is None, never 0)"""
+import math
 import sys
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
@@ -23,18 +24,32 @@ class TransactionComp:
     announcement_date: str
     acquirer_name: str
     target_name: str
-    deal_value: float
-    enterprise_value: float
-    revenue: float
-    ebitda: float
-    ev_revenue: float
-    ev_ebitda: float
-    ev_ebit: float
-    price_earnings: float
-    premium_1day: float
-    premium_4week: float
+    deal_value: Optional[float]
+    enterprise_value: Optional[float]
+    revenue: Optional[float]
+    ebitda: Optional[float]
+    ev_revenue: Optional[float]
+    ev_ebitda: Optional[float]
+    ev_ebit: Optional[float]
+    price_earnings: Optional[float]
+    premium_1day: Optional[float]
+    premium_4week: Optional[float]
     payment_method: str
     deal_status: str
+
+
+def _num(v) -> Optional[float]:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _positive(v) -> Optional[float]:
+    f = _num(v)
+    return f if f is not None and f > 0 else None
+
 
 class PrecedentTransactionAnalyzer:
     def __init__(self, db: Optional[MADatabase] = None):
@@ -67,7 +82,7 @@ class PrecedentTransactionAnalyzer:
         })
 
         if target_value:
-            deals = [d for d in deals if min_value <= d.get('deal_value', 0) <= max_value]
+            deals = [d for d in deals if min_value <= (_num(d.get('deal_value')) or 0) <= max_value]
 
         comps = []
         for deal in deals:
@@ -85,16 +100,16 @@ class PrecedentTransactionAnalyzer:
                 announcement_date=deal['announcement_date'],
                 acquirer_name=deal['acquirer_name'],
                 target_name=deal['target_name'],
-                deal_value=deal.get('deal_value', 0),
-                enterprise_value=deal.get('enterprise_value', deal.get('deal_value', 0)),
-                revenue=fin.get('revenue', 0),
-                ebitda=fin.get('ebitda', 0),
-                ev_revenue=mult.get('ev_revenue', 0),
-                ev_ebitda=mult.get('ev_ebitda', 0),
-                ev_ebit=mult.get('ev_ebit', 0),
-                price_earnings=mult.get('price_earnings', 0),
-                premium_1day=deal.get('premium_1day', 0),
-                premium_4week=deal.get('premium_4week', 0),
+                deal_value=_positive(deal.get('deal_value')),
+                enterprise_value=_positive(deal.get('enterprise_value')) or _positive(deal.get('deal_value')),
+                revenue=_num(fin.get('revenue')),
+                ebitda=_num(fin.get('ebitda')),
+                ev_revenue=_positive(mult.get('ev_revenue')),
+                ev_ebitda=_positive(mult.get('ev_ebitda')),
+                ev_ebit=_positive(mult.get('ev_ebit')),
+                price_earnings=_positive(mult.get('price_earnings')),
+                premium_1day=_num(deal.get('premium_1day')),
+                premium_4week=_num(deal.get('premium_4week')),
                 payment_method=deal.get('payment_method', ''),
                 deal_status=deal.get('deal_status', '')
             )
@@ -104,88 +119,71 @@ class PrecedentTransactionAnalyzer:
         return comps
 
     def calculate_multiples_statistics(self, comps: List[TransactionComp]) -> Dict[str, Dict[str, float]]:
-        """Calculate statistical metrics for transaction multiples"""
+        """Statistics of each measure over the deals that have it. A multiple is positive or means nothing; a premium
+        counts whatever its sign (a deal below the market price has a negative one)."""
 
-        def calc_stats(values: List[float], name: str) -> Dict[str, float]:
-            clean_vals = [v for v in values if v > 0 and not np.isnan(v) and not np.isinf(v)]
+        def calc_stats(values: List[Optional[float]], name: str, signed: bool = False) -> Dict[str, Any]:
+            clean_vals = [v for v in values if v is not None and math.isfinite(v) and (signed or v > 0)]
             if not clean_vals:
-                return {f'{name}_mean': 0, f'{name}_median': 0, f'{name}_min': 0,
-                       f'{name}_max': 0, f'{name}_std': 0, f'{name}_count': 0,
-                       f'{name}_q1': 0, f'{name}_q3': 0}  # same keys as the filled case (KeyError otherwise)
+                return {f'{name}_mean': None, f'{name}_median': None, f'{name}_min': None,
+                       f'{name}_max': None, f'{name}_std': None, f'{name}_count': 0,
+                       f'{name}_q1': None, f'{name}_q3': None}  # same keys as the filled case (KeyError otherwise)
 
             return {
                 f'{name}_mean': mean(clean_vals),
                 f'{name}_median': median(clean_vals),
                 f'{name}_min': min(clean_vals),
                 f'{name}_max': max(clean_vals),
-                f'{name}_std': stdev(clean_vals) if len(clean_vals) > 1 else 0,
+                f'{name}_std': stdev(clean_vals) if len(clean_vals) > 1 else None,
                 f'{name}_count': len(clean_vals),
-                f'{name}_q1': np.percentile(clean_vals, 25),
-                f'{name}_q3': np.percentile(clean_vals, 75)
+                f'{name}_q1': float(np.percentile(clean_vals, 25)),
+                f'{name}_q3': float(np.percentile(clean_vals, 75))
             }
 
-        stats = {}
-
-        ev_revenue_vals = [c.ev_revenue for c in comps if c.ev_revenue > 0]
-        stats['ev_revenue'] = calc_stats(ev_revenue_vals, 'ev_revenue')
-
-        ev_ebitda_vals = [c.ev_ebitda for c in comps if c.ev_ebitda > 0]
-        stats['ev_ebitda'] = calc_stats(ev_ebitda_vals, 'ev_ebitda')
-
-        ev_ebit_vals = [c.ev_ebit for c in comps if c.ev_ebit > 0]
-        stats['ev_ebit'] = calc_stats(ev_ebit_vals, 'ev_ebit')
-
-        pe_vals = [c.price_earnings for c in comps if c.price_earnings > 0]
-        stats['price_earnings'] = calc_stats(pe_vals, 'pe')
-
-        premium_1d_vals = [c.premium_1day for c in comps if c.premium_1day > 0]
-        stats['premium_1day'] = calc_stats(premium_1d_vals, 'premium_1d')
-
-        premium_4w_vals = [c.premium_4week for c in comps if c.premium_4week > 0]
-        stats['premium_4week'] = calc_stats(premium_4w_vals, 'premium_4w')
-
-        return stats
+        return {
+            'ev_revenue': calc_stats([c.ev_revenue for c in comps], 'ev_revenue'),
+            'ev_ebitda': calc_stats([c.ev_ebitda for c in comps], 'ev_ebitda'),
+            'ev_ebit': calc_stats([c.ev_ebit for c in comps], 'ev_ebit'),
+            'price_earnings': calc_stats([c.price_earnings for c in comps], 'pe'),
+            'premium_1day': calc_stats([c.premium_1day for c in comps], 'premium_1d', signed=True),
+            'premium_4week': calc_stats([c.premium_4week for c in comps], 'premium_4w', signed=True),
+        }
 
     def apply_multiples_valuation(self, target_financials: Dict[str, float],
                                   comps: List[TransactionComp]) -> Dict[str, Any]:
-        """Apply transaction multiples to target company"""
+        """Apply transaction multiples to target company.
+
+        The ev_* values are enterprise values, the pe_* ones values of the shares; `net_debt` in target_financials
+        turns the P/E one into an enterprise value. The blended value takes one figure per method, its median, all of
+        them enterprise values.
+        """
 
         stats = self.calculate_multiples_statistics(comps)
 
         valuations = {}
 
-        if target_financials.get('revenue'):
-            revenue = target_financials['revenue']
-            if stats['ev_revenue']['ev_revenue_median'] > 0:
-                valuations['ev_revenue_median'] = revenue * stats['ev_revenue']['ev_revenue_median']
-                valuations['ev_revenue_mean'] = revenue * stats['ev_revenue']['ev_revenue_mean']
-                valuations['ev_revenue_q1'] = revenue * stats['ev_revenue']['ev_revenue_q1']
-                valuations['ev_revenue_q3'] = revenue * stats['ev_revenue']['ev_revenue_q3']
+        def apply(metric: str, group: str, name: str, parts: List[str]) -> None:
+            amount = _positive(target_financials.get(metric))
+            if amount is None:
+                return  # no value follows from a loss
+            for part in parts:
+                multiple = stats[group][f'{name}_{part}']
+                if multiple is not None:
+                    valuations[f'{name}_{part}'] = amount * multiple
 
-        if target_financials.get('ebitda'):
-            ebitda = target_financials['ebitda']
-            if stats['ev_ebitda']['ev_ebitda_median'] > 0:
-                valuations['ev_ebitda_median'] = ebitda * stats['ev_ebitda']['ev_ebitda_median']
-                valuations['ev_ebitda_mean'] = ebitda * stats['ev_ebitda']['ev_ebitda_mean']
-                valuations['ev_ebitda_q1'] = ebitda * stats['ev_ebitda']['ev_ebitda_q1']
-                valuations['ev_ebitda_q3'] = ebitda * stats['ev_ebitda']['ev_ebitda_q3']
+        apply('revenue', 'ev_revenue', 'ev_revenue', ['median', 'mean', 'q1', 'q3'])
+        apply('ebitda', 'ev_ebitda', 'ev_ebitda', ['median', 'mean', 'q1', 'q3'])
+        apply('ebit', 'ev_ebit', 'ev_ebit', ['median', 'mean'])
+        apply('net_income', 'price_earnings', 'pe', ['median', 'mean'])
+        net_debt = _num(target_financials.get('net_debt'))
+        if net_debt is not None and 'pe_median' in valuations:
+            valuations['pe_plus_net_debt_median'] = valuations['pe_median'] + net_debt
 
-        if target_financials.get('ebit'):
-            ebit = target_financials['ebit']
-            if stats['ev_ebit']['ev_ebit_median'] > 0:
-                valuations['ev_ebit_median'] = ebit * stats['ev_ebit']['ev_ebit_median']
-                valuations['ev_ebit_mean'] = ebit * stats['ev_ebit']['ev_ebit_mean']
-
-        if target_financials.get('net_income'):
-            net_income = target_financials['net_income']
-            if stats['price_earnings']['pe_median'] > 0:
-                valuations['pe_median'] = net_income * stats['price_earnings']['pe_median']
-                valuations['pe_mean'] = net_income * stats['price_earnings']['pe_mean']
-
-        valuation_values = [v for v in valuations.values() if v > 0]
-        if valuation_values:
-            valuations['blended_median'] = median(valuation_values)
-            valuations['blended_mean'] = mean(valuation_values)
+        per_method = [valuations[k] for k in ('ev_revenue_median', 'ev_ebitda_median', 'ev_ebit_median',
+                                              'pe_plus_net_debt_median') if k in valuations]
+        if per_method:
+            valuations['blended_median'] = median(per_method)
+            valuations['blended_mean'] = mean(per_method)
 
         return {
             'valuations': valuations,
@@ -196,13 +194,15 @@ class PrecedentTransactionAnalyzer:
     def build_comp_table(self, comps: List[TransactionComp], target_metrics: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Build formatted transaction comp table"""
 
+        deal_values = [c.deal_value / 1_000_000 for c in comps if c.deal_value]
+
         table_data = []
         for comp in comps:
             row = {
                 'Date': comp.announcement_date,
                 'Acquirer': comp.acquirer_name,
                 'Target': comp.target_name,
-                'Deal Value ($M)': comp.deal_value / 1_000_000 if comp.deal_value else 0,
+                'Deal Value ($M)': comp.deal_value / 1_000_000 if comp.deal_value else None,
                 'EV/Revenue': comp.ev_revenue,
                 'EV/EBITDA': comp.ev_ebitda,
                 'EV/EBIT': comp.ev_ebit,
@@ -219,7 +219,7 @@ class PrecedentTransactionAnalyzer:
             'Date': 'MEDIAN',
             'Acquirer': '',
             'Target': '',
-            'Deal Value ($M)': median([c.deal_value / 1_000_000 for c in comps if c.deal_value]) if comps else 0,
+            'Deal Value ($M)': median(deal_values) if deal_values else None,
             'EV/Revenue': stats['ev_revenue']['ev_revenue_median'],
             'EV/EBITDA': stats['ev_ebitda']['ev_ebitda_median'],
             'EV/EBIT': stats['ev_ebit']['ev_ebit_median'],
@@ -233,7 +233,7 @@ class PrecedentTransactionAnalyzer:
             'Date': 'MEAN',
             'Acquirer': '',
             'Target': '',
-            'Deal Value ($M)': mean([c.deal_value / 1_000_000 for c in comps if c.deal_value]) if comps else 0,
+            'Deal Value ($M)': mean(deal_values) if deal_values else None,
             'EV/Revenue': stats['ev_revenue']['ev_revenue_mean'],
             'EV/EBITDA': stats['ev_ebitda']['ev_ebitda_mean'],
             'EV/EBIT': stats['ev_ebit']['ev_ebit_mean'],
@@ -289,6 +289,7 @@ class PrecedentTransactionAnalyzer:
         if multiple_range:
             min_mult, max_mult = multiple_range
         else:
+            std = std or 0  # a single deal has no spread
             min_mult = max(0.1, base_multiple - 2*std)
             max_mult = base_multiple + 2*std
 
@@ -344,35 +345,27 @@ class PrecedentTransactionAnalyzer:
 _SERVICE_COMMANDS = ("calculate",)
 
 
-def _svc_num(v) -> float:
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return 0.0
-    return f if f == f else 0.0
-
-
 def _svc_comp_from_deal(deal):
-    """Map a MADeal-shaped dict to a TransactionComp (same mapping as the native `precedent` command)."""
+    """Map a MADeal-shaped dict to a TransactionComp (also used by the native `precedent` command)."""
     deal = {k: v for k, v in deal.items() if v is not None}
-    ev = _svc_num(deal.get('enterprise_value') or deal.get('deal_value'))
-    revenue = _svc_num(deal.get('revenue') or deal.get('target_revenue'))
-    ebitda = _svc_num(deal.get('ebitda') or deal.get('target_ebitda'))
+    ev = _positive(deal.get('enterprise_value')) or _positive(deal.get('deal_value'))
+    revenue = _positive(deal.get('revenue')) or _positive(deal.get('target_revenue'))
+    ebitda = _positive(deal.get('ebitda')) or _positive(deal.get('target_ebitda'))
     return TransactionComp(
         deal_id=deal.get('deal_id', ''),
         announcement_date=deal.get('announcement_date', deal.get('announced_date', '')),
         acquirer_name=deal.get('acquirer_name', deal.get('acquirer', 'Unknown')),
         target_name=deal.get('target_name', deal.get('target', 'Unknown')),
-        deal_value=ev,
-        enterprise_value=deal.get('enterprise_value', ev),
+        deal_value=_positive(deal.get('deal_value')) or ev,
+        enterprise_value=ev,
         revenue=revenue,
         ebitda=ebitda,
-        ev_revenue=_svc_num(deal.get('ev_revenue')) or (ev / revenue if revenue else 0),
-        ev_ebitda=_svc_num(deal.get('ev_ebitda')) or (ev / ebitda if ebitda else 0),
-        ev_ebit=_svc_num(deal.get('ev_ebit')),
-        price_earnings=_svc_num(deal.get('price_earnings', deal.get('pe', 0))),
-        premium_1day=_svc_num(deal.get('premium_1day', deal.get('premium', 0))),
-        premium_4week=_svc_num(deal.get('premium_4week', 0)),
+        ev_revenue=_positive(deal.get('ev_revenue')) or (ev / revenue if ev and revenue else None),
+        ev_ebitda=_positive(deal.get('ev_ebitda')) or (ev / ebitda if ev and ebitda else None),
+        ev_ebit=_positive(deal.get('ev_ebit')),
+        price_earnings=_positive(deal.get('price_earnings', deal.get('pe'))),
+        premium_1day=_num(deal.get('premium_1day', deal.get('premium'))),
+        premium_4week=_num(deal.get('premium_4week')),
         payment_method=deal.get('payment_method', deal.get('payment', '')) or '',
         deal_status=deal.get('deal_status', deal.get('status', '')) or '',
     )
@@ -396,7 +389,7 @@ def _svc_db_comparables(db, industry=None):
         if industry and str(deal.get('industry') or '').lower() != str(industry).lower():
             continue
         comp = _svc_comp_from_deal(deal)
-        if comp.ev_revenue > 0 or comp.ev_ebitda > 0:
+        if comp.ev_revenue or comp.ev_ebitda:
             counts['with_multiple'] += 1
             comps.append(comp)
     comps.sort(key=lambda c: c.announcement_date or '', reverse=True)
@@ -414,7 +407,7 @@ def _service_dispatch(argv):
     if not isinstance(p, dict):
         return False
     try:
-        target = {k: p[k] for k in ("revenue", "ebitda", "ebit", "net_income", "industry", "deal_value",
+        target = {k: p[k] for k in ("revenue", "ebitda", "ebit", "net_income", "net_debt", "industry", "deal_value",
                                     "enterprise_value") if p.get(k) is not None}
         # panel keys
         if "target_revenue" in p:
@@ -478,34 +471,8 @@ def main():
             target_data = json.loads(sys.argv[2])
             comp_deals = json.loads(sys.argv[3])
 
-            # Convert comp_deals dicts to TransactionComp objects
-            # Frontend sends MADeal-shaped objects; map to TransactionComp fields
-            comps = []
-            for deal in comp_deals:
-                if isinstance(deal, dict):
-                    ev = deal.get('deal_value', 0)
-                    revenue = deal.get('revenue', 0)
-                    ebitda = deal.get('ebitda', 0)
-                    comps.append(TransactionComp(
-                        deal_id=deal.get('deal_id', ''),
-                        announcement_date=deal.get('announcement_date', deal.get('announced_date', '')),
-                        acquirer_name=deal.get('acquirer_name', 'Unknown'),
-                        target_name=deal.get('target_name', 'Unknown'),
-                        deal_value=ev,
-                        enterprise_value=deal.get('enterprise_value', ev),
-                        revenue=revenue,
-                        ebitda=ebitda,
-                        ev_revenue=deal.get('ev_revenue', 0) or (ev / revenue if revenue else 0),
-                        ev_ebitda=deal.get('ev_ebitda', 0) or (ev / ebitda if ebitda else 0),
-                        ev_ebit=deal.get('ev_ebit', 0),
-                        price_earnings=deal.get('price_earnings', deal.get('pe', 0)) or 0,
-                        premium_1day=deal.get('premium_1day', 0),
-                        premium_4week=deal.get('premium_4week', 0),
-                        payment_method=deal.get('payment_method', deal.get('payment', '')),
-                        deal_status=deal.get('deal_status', deal.get('status', ''))
-                    ))
-                else:
-                    comps.append(deal)
+            # Frontend sends MADeal-shaped objects
+            comps = [_svc_comp_from_deal(deal) for deal in comp_deals]
 
             comp_table = analyzer.build_comp_table(comps, target_data)
             result = {"success": True, "data": comp_table}

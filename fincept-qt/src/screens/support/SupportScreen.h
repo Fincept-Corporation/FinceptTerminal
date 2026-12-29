@@ -178,6 +178,8 @@ class SupportScreen : public QWidget, public ISectionLinked {
     static QString status_color(const QString& s);
     static QString priority_color(const QString& p);
     static QString status_label(const QString& s);
+    static QString category_label(const QString& code);
+    static QString priority_label(const QString& code);
 
     /// Re-render the sidebar rows from all_tickets_, honouring the search box
     /// and the status filter combo. Called by load_tickets() and whenever

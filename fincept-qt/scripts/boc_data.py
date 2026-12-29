@@ -20,15 +20,16 @@ Endpoints:
 Key series IDs:
   FXUSDCAD, FXEURCAD, FXGBPCAD, FXJPYCAD, FXCHFCAD, FXAUDCAD — Exchange rates
   STATIC_ATABLE_V39079  — Overnight rate target (policy rate, end of month)
+  V39079                — Overnight rate target (business daily: the rate in force)
   AVG.INTWO             — CORRA (Canadian Overnight Repo Rate Average)
   V80691342             — 1-month treasury bill yield
   V80691344             — 3-month treasury bill yield
-  V80691346             — 6-month treasury bill yield
-  V80691348             — 1-year treasury bill yield
+  V80691345             — 6-month treasury bill yield
+  V80691346             — 1-year treasury bill yield
   V80691311             — Prime rate (chartered banks' prime business rate, weekly)
   V122530               — Bank Rate (overnight target + 0.25; NOT the prime rate)
-  A.BCPI                — Bank of Canada commodity price index
-  A.ENER                — Energy commodity price sub-index
+  M.BCPI, A.BCPI        — Bank of Canada commodity price index, monthly and annual
+  M.ENER, A.ENER        — Energy commodity price sub-index, monthly and annual
 
 Returns JSON output for C++ integration.
 """
@@ -37,6 +38,8 @@ import sys
 import json
 import requests
 import traceback
+
+import fincept_connector as fc
 from typing import Dict, Any, List, Optional
 from datetime import datetime, date, timedelta, timezone
 
@@ -61,25 +64,29 @@ SERIES = {
     "FXHKDCAD": {"label": "HKD/CAD",  "category": "exchange_rates"},
     "FXSEKCAD": {"label": "SEK/CAD",  "category": "exchange_rates"},
     "FXNOKCAD": {"label": "NOK/CAD",  "category": "exchange_rates"},
-    "FXDKKCAD": {"label": "DKK/CAD",  "category": "exchange_rates"},
     "FXSGDCAD": {"label": "SGD/CAD",  "category": "exchange_rates"},
     "FXCNYCAD": {"label": "CNY/CAD",  "category": "exchange_rates"},
     "FXINRCAD": {"label": "INR/CAD",  "category": "exchange_rates"},
     "FXMXNCAD": {"label": "MXN/CAD",  "category": "exchange_rates"},
     # Interest rates / policy
-    "STATIC_ATABLE_V39079": {"label": "Overnight rate target",    "category": "interest_rates"},
+    "STATIC_ATABLE_V39079": {"label": "Overnight rate target, end of month", "category": "interest_rates"},
+    "V39079":               {"label": "Overnight rate target, daily", "category": "interest_rates"},
     "AVG.INTWO":            {"label": "CORRA overnight repo rate", "category": "interest_rates"},
     "V80691342":            {"label": "T-bill 1 month",           "category": "interest_rates"},
     "V80691344":            {"label": "T-bill 3 month",           "category": "interest_rates"},
-    "V80691346":            {"label": "T-bill 6 month",           "category": "interest_rates"},
-    "V80691348":            {"label": "T-bill 1 year",            "category": "interest_rates"},
+    "V80691345":            {"label": "T-bill 6 month",           "category": "interest_rates"},
+    "V80691346":            {"label": "T-bill 1 year",            "category": "interest_rates"},
     "V80691311":            {"label": "Prime rate",                "category": "interest_rates"},
     "V122530":              {"label": "Bank Rate",                 "category": "interest_rates"},
     # Commodity prices
-    "A.BCPI":               {"label": "Commodity Price Index",     "category": "commodities"},
-    "A.ENER":               {"label": "Energy sub-index",          "category": "commodities"},
-    "A.MTLS":               {"label": "Metals sub-index",          "category": "commodities"},
-    "A.AGRI":               {"label": "Agriculture sub-index",     "category": "commodities"},
+    "M.BCPI":               {"label": "Commodity Price Index, monthly", "category": "commodities"},
+    "M.ENER":               {"label": "Energy sub-index, monthly", "category": "commodities"},
+    "M.MTLS":               {"label": "Metals sub-index, monthly", "category": "commodities"},
+    "M.AGRI":               {"label": "Agriculture sub-index, monthly", "category": "commodities"},
+    "A.BCPI":               {"label": "Commodity Price Index, annual", "category": "commodities"},
+    "A.ENER":               {"label": "Energy sub-index, annual",  "category": "commodities"},
+    "A.MTLS":               {"label": "Metals sub-index, annual",  "category": "commodities"},
+    "A.AGRI":               {"label": "Agriculture sub-index, annual", "category": "commodities"},
 }
 
 FX_SERIES = [k for k, v in SERIES.items() if v["category"] == "exchange_rates"]
@@ -180,9 +187,9 @@ class BoCWrapper:
                 "url":        f"{BASE_URL}/observations/{series_ids}/json",
                 "timestamp":  int(datetime.now(timezone.utc).timestamp()),
             }
-        except requests.exceptions.HTTPError as e:
+        except requests.exceptions.RequestException as e:
             sc = e.response.status_code if e.response is not None else None
-            return BoCError(series_ids, str(e), sc).to_dict()
+            return BoCError(series_ids, fc.request_error("The Bank of Canada", e), sc).to_dict()
         except Exception as e:
             return BoCError(series_ids, str(e)).to_dict()
 
@@ -218,9 +225,20 @@ class BoCWrapper:
     def get_policy_rate(self, recent: int = 24,
                         start_date: Optional[str] = None,
                         end_date: Optional[str] = None) -> Dict[str, Any]:
-        """Overnight rate target (policy rate) history."""
-        return self._obs("STATIC_ATABLE_V39079",
-                         recent if not start_date else None, start_date, end_date)
+        """Overnight rate target (policy rate) history: end of month, then the rate in force today."""
+        monthly = "STATIC_ATABLE_V39079"
+        result = self._obs(monthly, recent if not start_date else None, start_date, end_date)
+        rows = result.get("data")
+        if rows and not end_date:
+            # The monthly series ends with the last full month; a decision since then is only in the daily one.
+            daily = self._obs("V39079", recent=10).get("data") or []
+            current = max((r for r in daily if "V39079" in r), key=lambda r: r["date"], default=None)
+            newest = max(r["date"] for r in rows)
+            if current and current["date"][:7] > newest[:7]:
+                row = {"date": current["date"], monthly: current["V39079"]}
+                rows.insert(0 if rows[0]["date"] == newest and len(rows) > 1 else len(rows), row)
+                result["count"] = len(rows)
+        return result
 
     def get_corra(self, recent: int = 30,
                   start_date: Optional[str] = None,
@@ -241,7 +259,7 @@ class BoCWrapper:
                          start_date: Optional[str] = None,
                          end_date: Optional[str] = None) -> Dict[str, Any]:
         """Government of Canada T-bill yields: 1M, 3M, 6M, 1Y."""
-        ids = "V80691342,V80691344,V80691346,V80691348"
+        ids = "V80691342,V80691344,V80691345,V80691346"
         result = self._obs(ids, recent if not start_date else None, start_date, end_date)
         result["tenors"] = ["1M", "3M", "6M", "1Y"]
         return result
@@ -249,8 +267,8 @@ class BoCWrapper:
     def get_commodity_prices(self, recent: int = 12,
                              start_date: Optional[str] = None,
                              end_date: Optional[str] = None) -> Dict[str, Any]:
-        """Bank of Canada Commodity Price Index and sub-indices."""
-        ids = "A.BCPI,A.ENER,A.MTLS,A.AGRI"
+        """Bank of Canada Commodity Price Index and sub-indices, monthly."""
+        ids = "M.BCPI,M.ENER,M.MTLS,M.AGRI"
         return self._obs(ids, recent if not start_date else None, start_date, end_date)
 
     def get_series(self, series_id: str, recent: Optional[int] = None,
@@ -263,7 +281,7 @@ class BoCWrapper:
         """Snapshot: latest policy rate, USD/CAD, EUR/CAD, CORRA, prime rate."""
         results: Dict[str, Any] = {}
         for name, sid in [
-            ("policy_rate", "STATIC_ATABLE_V39079"),
+            ("policy_rate", "V39079"),
             ("corra",       "AVG.INTWO"),
             ("prime_rate",  "V80691311"),
             ("usd_cad",     "FXUSDCAD"),
@@ -328,7 +346,7 @@ COMMANDS = {
     "corra":       "[recent=30] [start] [end]                  — CORRA overnight repo rate",
     "prime":       "[recent=24] [start] [end]                  — Prime lending rate",
     "tbills":      "[recent=30] [start] [end]                  — T-bill yields (1M-1Y)",
-    "commodities": "[recent=12] [start] [end]                  — Commodity price indices",
+    "commodities": "[recent=12] [start] [end]                  — Commodity price indices, monthly",
     "series":      "<series_id> [recent] [start] [end]         — Any series by ID",
     "overview":    "                                            — Key indicators snapshot",
     "available":   "                                            — Built-in series catalogue",

@@ -6,6 +6,7 @@
 #include "python/PythonSetupManager.h"
 #include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
+#include "ui/widgets/CountryPicker.h"
 #include "ui/widgets/EnterprisePromo.h"
 #include "ui/widgets/LanguageSwitcher.h"
 #include "ui/widgets/SpeedSparkline.h"
@@ -159,6 +160,27 @@ void SetupScreen::build_ui() {
     subtitle_lbl_->setObjectName(QStringLiteral("setupSubtitle"));
     subtitle_lbl_->setWordWrap(true);
     ml->addWidget(subtitle_lbl_);
+    ml->addSpacing(16);
+
+    // The user's country decides what the terminal shows once it opens: asked here, before
+    // anything loads. Pre-filled from the system; opening the terminal confirms it.
+    auto* country_row = new QHBoxLayout;
+    country_row->setContentsMargins(0, 0, 0, 0);
+    country_row->setSpacing(12);
+    country_lbl_ = new QLabel(main_panel);
+    country_lbl_->setObjectName(QStringLiteral("setupStageName"));
+    country_row->addWidget(country_lbl_);
+    country_picker_ = new ui::CountryPicker(main_panel);
+    country_picker_->setObjectName(QStringLiteral("setupCountry"));
+    country_picker_->setMinimumWidth(260);
+    country_picker_->setFixedHeight(28);
+    country_lbl_->setBuddy(country_picker_);
+    country_row->addWidget(country_picker_);
+    country_note_lbl_ = new QLabel(main_panel);
+    country_note_lbl_->setObjectName(QStringLiteral("setupStageDesc"));
+    country_note_lbl_->setWordWrap(true);
+    country_row->addWidget(country_note_lbl_, 1);
+    ml->addLayout(country_row);
     ml->addSpacing(16);
 
     auto* overall = new QHBoxLayout;
@@ -342,20 +364,36 @@ QWidget* SetupScreen::build_stage_row(QWidget* parent, int index) {
 void SetupScreen::refresh_theme() {
     // The whole screen is styled by this one stylesheet (objectName selectors;
     // stage state through the dynamic `state` property).
-    QString css = QString(R"(
+    QString css =
+        QString(R"(
 #setupRoot { background: @bg_base; }
 QFrame#setupMain { background: @bg_surface; border: 1px solid @border_dim; }
-QLabel#setupTitle { color: @amber_main; font-family: @font; font-size: )" + fincept::ui::fonts::px(2) + R"(px; font-weight: 700; letter-spacing: 2px; background: transparent; border: none; }
-QLabel#setupSubtitle { color: @text_secondary; font-family: @font; font-size: )" + fincept::ui::fonts::px(-2) + R"(px; background: transparent; border: none; }
+QLabel#setupTitle { color: @amber_main; font-family: @font; font-size: )" +
+                fincept::ui::fonts::px(2) +
+                R"(px; font-weight: 700; letter-spacing: 2px; background: transparent; border: none; }
+QLabel#setupSubtitle { color: @text_secondary; font-family: @font; font-size: )" +
+                fincept::ui::fonts::px(-2) + R"(px; background: transparent; border: none; }
+QComboBox#setupCountry { background: @bg_raised; color: @text_primary; border: 1px solid @border_med; font-family: @font; font-size: )" +
+                fincept::ui::fonts::px(-2) + R"(px; padding: 0px 8px; }
+QComboBox#setupCountry:focus, QComboBox#setupCountry:hover { border-color: @amber_main; }
+QComboBox#setupCountry QAbstractItemView { background: @bg_surface; color: @text_primary; border: 1px solid @border_med; selection-background-color: @bg_raised; selection-color: @amber_main; }
 QProgressBar#setupOverallBar { background: @bg_raised; border: 1px solid @border_dim; }
 QProgressBar#setupOverallBar::chunk { background: @amber_main; }
-QLabel#setupOverallPct { color: @amber_main; font-family: @font; font-size: )" + fincept::ui::fonts::px(0) + R"(px; font-weight: 700; background: transparent; border: none; }
-QLabel#setupElapsed { color: @text_tertiary; font-family: @font; font-size: )" + fincept::ui::fonts::px(-4) + R"(px; letter-spacing: 1px; background: transparent; border: none; }
+QLabel#setupOverallPct { color: @amber_main; font-family: @font; font-size: )" +
+                fincept::ui::fonts::px(0) + R"(px; font-weight: 700; background: transparent; border: none; }
+QLabel#setupElapsed { color: @text_tertiary; font-family: @font; font-size: )" +
+                fincept::ui::fonts::px(-4) + R"(px; letter-spacing: 1px; background: transparent; border: none; }
 QFrame#setupHairline { background: @border_dim; border: none; }
-QLabel#setupStageName { color: @text_primary; font-family: @font; font-size: )" + fincept::ui::fonts::px(-3) + R"(px; font-weight: 700; letter-spacing: 1.5px; background: transparent; border: none; }
-QLabel#setupStageDesc { color: @text_dim; font-family: @font; font-size: )" + fincept::ui::fonts::px(-4) + R"(px; background: transparent; border: none; }
-QLabel#setupStageTime { color: @text_tertiary; font-family: @font; font-size: )" + fincept::ui::fonts::px(-4) + R"(px; background: transparent; border: none; }
-QLabel#setupStageStatus { color: @text_tertiary; font-family: @font; font-size: )" + fincept::ui::fonts::px(-4) + R"(px; font-weight: 700; letter-spacing: 1px; background: transparent; border: none; }
+QLabel#setupStageName { color: @text_primary; font-family: @font; font-size: )" +
+                fincept::ui::fonts::px(-3) +
+                R"(px; font-weight: 700; letter-spacing: 1.5px; background: transparent; border: none; }
+QLabel#setupStageDesc { color: @text_dim; font-family: @font; font-size: )" +
+                fincept::ui::fonts::px(-4) + R"(px; background: transparent; border: none; }
+QLabel#setupStageTime { color: @text_tertiary; font-family: @font; font-size: )" +
+                fincept::ui::fonts::px(-4) + R"(px; background: transparent; border: none; }
+QLabel#setupStageStatus { color: @text_tertiary; font-family: @font; font-size: )" +
+                fincept::ui::fonts::px(-4) +
+                R"(px; font-weight: 700; letter-spacing: 1px; background: transparent; border: none; }
 QLabel#setupStageStatus[state="running"] { color: @amber_main; }
 QLabel#setupStageStatus[state="done"], QLabel#setupStageStatus[state="skipped"] { color: @positive; }
 QLabel#setupStageStatus[state="failed"] { color: @negative; }
@@ -364,19 +402,27 @@ QProgressBar#setupStageBar { background: @bg_raised; border: none; }
 QProgressBar#setupStageBar::chunk { background: @amber_main; }
 QProgressBar#setupStageBar[state="done"]::chunk, QProgressBar#setupStageBar[state="skipped"]::chunk { background: @positive; }
 QProgressBar#setupStageBar[state="failed"]::chunk { background: @negative; }
-QLabel#setupStageDetail { color: @text_secondary; font-family: @font; font-size: )" + fincept::ui::fonts::px(-3) + R"(px; background: transparent; border: none; }
+QLabel#setupStageDetail { color: @text_secondary; font-family: @font; font-size: )" +
+                fincept::ui::fonts::px(-3) + R"(px; background: transparent; border: none; }
 QLabel#setupStageDetail[state="failed"] { color: @negative; }
-QLabel#setupNet { color: @text_secondary; font-family: @font; font-size: )" + fincept::ui::fonts::px(-4) + R"(px; letter-spacing: 1px; background: transparent; border: none; }
-QPlainTextEdit#setupErrorBox { background: @bg_base; color: @text_secondary; border: 1px solid @negative; font-family: @font; font-size: )" + fincept::ui::fonts::px(-3) + R"(px; padding: 6px; }
-QPushButton#setupPrimaryBtn { background: @amber_main; color: @on_amber; border: 1px solid @amber_main; font-family: @font; font-size: )" + fincept::ui::fonts::px(-1) + R"(px; font-weight: 700; letter-spacing: 2px; padding: 0px 22px; }
+QLabel#setupNet { color: @text_secondary; font-family: @font; font-size: )" +
+                fincept::ui::fonts::px(-4) + R"(px; letter-spacing: 1px; background: transparent; border: none; }
+QPlainTextEdit#setupErrorBox { background: @bg_base; color: @text_secondary; border: 1px solid @negative; font-family: @font; font-size: )" +
+                fincept::ui::fonts::px(-3) + R"(px; padding: 6px; }
+QPushButton#setupPrimaryBtn { background: @amber_main; color: @on_amber; border: 1px solid @amber_main; font-family: @font; font-size: )" +
+                fincept::ui::fonts::px(-1) + R"(px; font-weight: 700; letter-spacing: 2px; padding: 0px 22px; }
 QPushButton#setupPrimaryBtn:hover { background: @amber_dim; border-color: @amber_dim; }
 QPushButton#setupPrimaryBtn:disabled { background: @bg_raised; color: @text_tertiary; border: 1px solid @border_med; }
-QPushButton#setupQuitBtn, QPushButton#setupLaterBtn { background: transparent; color: @text_secondary; border: 1px solid @border_med; font-family: @font; font-size: )" + fincept::ui::fonts::px(-2) + R"(px; font-weight: 700; letter-spacing: 1.5px; padding: 0px 18px; }
+QPushButton#setupQuitBtn, QPushButton#setupLaterBtn { background: transparent; color: @text_secondary; border: 1px solid @border_med; font-family: @font; font-size: )" +
+                fincept::ui::fonts::px(-2) + R"(px; font-weight: 700; letter-spacing: 1.5px; padding: 0px 18px; }
 QPushButton#setupQuitBtn:hover, QPushButton#setupLaterBtn:hover { color: @text_primary; border-color: @text_tertiary; }
-QPushButton#setupLinkBtn { background: transparent; color: @amber_main; border: none; font-family: @font; font-size: )" + fincept::ui::fonts::px(-3) + R"(px; text-decoration: underline; padding: 0px 4px; }
+QPushButton#setupLinkBtn { background: transparent; color: @amber_main; border: none; font-family: @font; font-size: )" +
+                fincept::ui::fonts::px(-3) + R"(px; text-decoration: underline; padding: 0px 4px; }
 QPushButton#setupLinkBtn:hover { color: @text_primary; }
-QLabel#setupNote { color: @text_tertiary; font-family: @font; font-size: )" + fincept::ui::fonts::px(-3) + R"(px; background: transparent; border: none; }
-QLabel#setupInstallDir { color: @text_dim; font-family: @font; font-size: )" + fincept::ui::fonts::px(-4) + R"(px; background: transparent; border: none; }
+QLabel#setupNote { color: @text_tertiary; font-family: @font; font-size: )" +
+                fincept::ui::fonts::px(-3) + R"(px; background: transparent; border: none; }
+QLabel#setupInstallDir { color: @text_dim; font-family: @font; font-size: )" +
+                fincept::ui::fonts::px(-4) + R"(px; background: transparent; border: none; }
 )");
     // No token is a prefix of another, so plain replace() is safe.
     const std::pair<const char*, QString> tokens[] = {
@@ -413,6 +459,9 @@ void SetupScreen::retranslateUi() {
     title_lbl_->setText(tr("FINCEPT TERMINAL — FIRST-TIME SETUP"));
     quit_btn_->setText(tr("QUIT"));
     later_btn_->setText(tr("NOT NOW — LAUNCH TERMINAL"));
+    country_lbl_->setText(tr("YOUR COUNTRY"));
+    country_note_lbl_->setText(tr("Sets your exchange, currency, news and default symbols. You can change it later in "
+                                  "Settings > General."));
     install_dir_lbl_->setText(
         tr("Installing to: %1").arg(QDir::toNativeSeparators(python::PythonSetupManager::instance().install_dir())));
 
@@ -763,6 +812,7 @@ void SetupScreen::launch() {
     if (launched_)
         return;
     launched_ = true;
+    country_picker_->confirm(); // the proposed country counts as the user's from here on
     sync_activity();
     primary_btn_->setEnabled(false);
     LOG_INFO("SetupScreen", python::PythonSetupManager::instance().is_running()

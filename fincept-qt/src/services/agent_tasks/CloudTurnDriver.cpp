@@ -8,11 +8,13 @@
 #include "screens/chat_mode/ChatModeService.h"
 #include "services/agent_tasks/CloudAgentClient.h"
 #include "services/agent_tasks/CloudPlanExecutor.h"
+#include "services/agent_tasks/CloudStoredTurn.h"
 #include "services/agent_tasks/TaskRunService.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QJsonArray>
+#include <QLocale>
 #include <QPointer>
 #include <QTimer>
 
@@ -24,6 +26,9 @@ namespace fincept::agent_tasks {
 namespace cloud_turn_driver_detail {
 
 constexpr const char* kCloudTurnDriverTag = "CloudTurn";
+/// A resumed message is decided by the first lookup after the server's time is up, so
+/// giving up waits a little longer than that.
+constexpr int kCtdResumeGraceMs = 60 * 1000;
 
 /// The strings came from CloudTurnExecutor: they keep its translation context.
 QString ctd_tr(const char* text) {
@@ -125,7 +130,7 @@ void CloudTurnDriver::start(const CloudTurnRequest& request) {
     request_.mode = request.mode == QLatin1String("deep") ? QStringLiteral("deep") : QStringLiteral("lite");
     if (request.check_stored_first) {
         // Resuming a run the app quit caught: the server may have finished (and
-        // stored) the reply meanwhile — adopt it; otherwise send the message again.
+        // stored) the reply meanwhile, or may still be working on it.
         reset_turn();
         resend_if_unanswered_ = true;
         turn_started_ms_ = ctd_now_ms();
@@ -145,7 +150,10 @@ void CloudTurnDriver::reset_turn() {
     detached_by_user_ = false;
     lookups_ = 0;
     lookup_in_flight_ = false;
+    arrived_ = false;
     resend_if_unanswered_ = false;
+    told_waiting_ = false;
+    unbilled_reported_ = false;
     turn_started_ms_ = ctd_now_ms();
     if (lookup_timer_)
         lookup_timer_->stop();
@@ -201,6 +209,15 @@ void CloudTurnDriver::report_usage() {
         return;
     reported_tokens_ = total;
     listener_->cloud_turn_usage(run_id_, 0, static_cast<int>(delta));
+}
+
+void CloudTurnDriver::report_unbilled(const QString& title, QJsonObject data) {
+    if (unbilled_reported_)
+        return;
+    unbilled_reported_ = true;
+    data["turn_end"] = true;
+    data["credits_unreported"] = true;
+    listener_->cloud_turn_event(run_id_, ctd_event(RunEventKind::Usage, title, {}, data));
 }
 
 void CloudTurnDriver::on_sse(const QString& name, const QJsonObject& data) {
@@ -266,6 +283,10 @@ void CloudTurnDriver::on_closed(bool clean, int http_status, const QString& code
         if (released_)
             return;
         send(false);
+        return;
+    }
+    if (code == QLatin1String("gateway")) {
+        begin_recovery(message, false); // the server may hold the message: look before anyone sends it again
         return;
     }
     if (http_status >= 300) {
@@ -352,6 +373,11 @@ void CloudTurnDriver::detach() {
         return;
     if (recovering_) {
         // Stop pressed again while waiting for the stored answer: stop waiting.
+        if (accepted_ || arrived_) {
+            report_unbilled(ctd_tr("Answer not awaited · credits not reported by the server"));
+            if (released_ || done_)
+                return;
+        }
         stop(tracker_.text, ctd_tr("Stopped waiting for the stored answer. The server may still store it: reopen the "
                                    "conversation later to see it."));
         return;
@@ -372,8 +398,11 @@ void CloudTurnDriver::begin_recovery(const QString& reason, bool by_user) {
         by_user ? ctd_tr("The server cannot be stopped: it finishes this reply, charges it and stores it in the "
                          "conversation. The terminal picks the stored answer up; this conversation takes new messages "
                          "once it has (press Stop again to stop waiting).")
-                : ctd_tr("The server keeps working on this reply and stores it when done; the terminal picks it up from "
-                         "the conversation.");
+        : accepted_
+            ? ctd_tr("The server keeps working on this reply and stores it when done; the terminal picks it up "
+                     "from the conversation.")
+            : ctd_tr("If the server received the message, it keeps working on the reply and stores it when done; "
+                     "the terminal looks for it in the conversation.");
     LOG_INFO(kCloudTurnDriverTag, QStringLiteral("Run %1 recovering: %2").arg(run_id_.left(8), reason));
     listener_->cloud_turn_event(run_id_, ctd_event(RunEventKind::Status, reason, body, d));
     if (released_)
@@ -397,7 +426,12 @@ void CloudTurnDriver::lookup() {
         fail(ctd_tr("This run has no conversation to recover its answer from."), QStringLiteral("no_session"), false);
         return;
     }
-    if (ctd_now_ms() - turn_started_ms_ > kCloudRecoveryDeadlineMs) {
+    if (ctd_now_ms() - turn_started_ms_ > kCloudRecoveryDeadlineMs + (resend_if_unanswered_ ? kCtdResumeGraceMs : 0)) {
+        if (accepted_ || arrived_) {
+            report_unbilled(ctd_tr("No answer arrived · credits not reported by the server"));
+            if (released_ || done_)
+                return;
+        }
         fail(ctd_tr("No stored answer arrived within %1 minutes. The server may have failed to finish this reply: open "
                     "the conversation later to check, or send the message again.")
                  .arg(kCloudRecoveryDeadlineMs / 60000),
@@ -429,22 +463,32 @@ void CloudTurnDriver::lookup() {
                 d->schedule_lookup(ctd_lookup_delay_ms(d->lookups_));
                 return;
             }
-            bool sent_found = false;
-            const int idx = find_answer(messages, d->request_.text, &sent_found);
-            if (idx >= 0) {
-                d->adopt(messages.at(idx));
+            const CloudStoredTurn stored = find_stored_turn(messages, d->request_.text);
+            if (stored.answer >= 0) {
+                d->adopt(messages.at(stored.answer));
                 return;
             }
+            d->arrived_ = d->arrived_ || stored.arrived;
             if (d->resend_if_unanswered_) {
-                d->resend_if_unanswered_ = false;
-                d->listener_->cloud_turn_event(d->run_id_, ctd_event(RunEventKind::Note,
-                                                                     ctd_tr("No stored answer — sending the message again")));
-                if (!self || d->released_)
+                if (cloud_may_send(stored, d->turn_started_ms_, ctd_now_ms())) {
+                    d->resend(stored.arrived);
                     return;
-                d->send(false);
-                return;
+                }
+                if (!d->told_waiting_) {
+                    d->told_waiting_ = true;
+                    const QDateTime until =
+                        QDateTime::fromMSecsSinceEpoch(cloud_turn_over_ms(stored, d->turn_started_ms_));
+                    d->listener_->cloud_turn_event(
+                        d->run_id_, ctd_event(RunEventKind::Note, ctd_tr("The server already has this message"),
+                                              ctd_tr("It may still be answering it, so the message is not sent (and "
+                                                     "charged) a second time. If no answer is stored by %1, it is sent "
+                                                     "again.")
+                                                  .arg(QLocale().toString(until.time(), QLocale::ShortFormat))));
+                    if (!self || d->released_ || d->done_ || !d->recovering_)
+                        return;
+                }
             }
-            if (!sent_found && !d->accepted_ && d->lookups_ >= kCloudUnacceptedLookups) {
+            if (!stored.arrived && !d->accepted_ && d->lookups_ >= kCloudUnacceptedLookups) {
                 if (d->detached_by_user_)
                     d->stop({}, ctd_tr("Stopped before the server received the message; nothing was charged."));
                 else
@@ -468,29 +512,23 @@ void CloudTurnDriver::lookup() {
         });
 }
 
-int CloudTurnDriver::find_answer(const QVector<ChatMessage>& messages, const QString& sent, bool* sent_found) {
-    const QString needle = sent.trimmed();
-    int user_idx = -1;
-    for (int i = static_cast<int>(messages.size()) - 1; i >= 0; --i) {
-        if (messages.at(i).role == QLatin1String("user") && messages.at(i).content.trimmed() == needle) {
-            user_idx = i;
-            break;
-        }
+void CloudTurnDriver::resend(bool server_had_it) {
+    resend_if_unanswered_ = false;
+    if (server_had_it) {
+        // "resending": the owner may end the run here instead of paying for the turn again.
+        report_unbilled(ctd_tr("Earlier send unanswered · credits not reported by the server"), {{"resending", true}});
+        if (released_ || done_ || !recovering_)
+            return;
     }
-    if (sent_found)
-        *sent_found = user_idx >= 0;
-    if (user_idx < 0)
-        return -1;
-    for (int i = user_idx + 1; i < messages.size(); ++i) {
-        const ChatMessage& m = messages.at(i);
-        if (m.role != QLatin1String("assistant"))
-            continue;
-        // A trade decision recorded through the proposals route is its own message.
-        if (m.metadata.contains(QStringLiteral("proposal_decision")))
-            continue;
-        return i;
-    }
-    return -1;
+    listener_->cloud_turn_event(
+        run_id_,
+        server_had_it
+            ? ctd_event(RunEventKind::Note, ctd_tr("The server stored no answer to this message — sending it again"),
+                        ctd_tr("The first send may have been charged; this one is charged as a new reply."))
+            : ctd_event(RunEventKind::Note, ctd_tr("The server does not have this message yet — sending it now")));
+    if (released_ || done_ || !recovering_)
+        return;
+    send(false);
 }
 
 void CloudTurnDriver::adopt(const ChatMessage& message) {
@@ -532,17 +570,13 @@ void CloudTurnDriver::adopt(const ChatMessage& message) {
                 return;
         }
         QJsonObject u;
-        u["turn_end"] = true;
-        u["credits_unreported"] = true;
         u["tokens_total"] = static_cast<double>(qMax(stored_tokens, reported_tokens_));
         u["recovered"] = true;
-        listener_->cloud_turn_event(run_id_,
-                                    ctd_event(RunEventKind::Usage,
-                                              stored_tokens > 0 ? ctd_tr("Recovered reply · %1 tokens · credits not reported "
-                                                                         "by the server")
-                                                                      .arg(stored_tokens)
-                                                                : ctd_tr("Recovered reply · credits not reported by the server"),
-                                              {}, u));
+        report_unbilled(
+            stored_tokens > 0
+                ? ctd_tr("Recovered reply · %1 tokens · credits not reported by the server").arg(stored_tokens)
+                : ctd_tr("Recovered reply · credits not reported by the server"),
+            u);
         if (released_)
             return;
     }

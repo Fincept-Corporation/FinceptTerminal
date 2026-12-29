@@ -7,5 +7,5 @@ contact_links:
     url: https://github.com/Fincept-Corporation/FinceptTerminal/blob/main/.github/CONTRIBUTING.md
     about: PRs must link a labeled, scope-approved issue. Please read the contribution policy before opening an issue that you intend to fix yourself.
   - name: Email support
-    url: mailto:support@fincept.in
+    url: mailto:support@finceptterminal.ai
     about: Commercial / security / licensing questions.

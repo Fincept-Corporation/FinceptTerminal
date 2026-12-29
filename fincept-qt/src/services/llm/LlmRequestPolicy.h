@@ -15,6 +15,9 @@
 //                               bubble: model can call benign tools without
 //                               redirecting the user's active screen).
 //   ToolPolicy::None          — attach no tools at all (legacy use_tools=false).
+//
+// The policy also decides what may RUN (request_tool_scope + LlmToolGate.h): a reply can
+// name a tool it was never offered, or quote tool markup from a text it was given.
 
 #include "core/config/AppConfig.h"
 #include "core/logging/Logger.h"
@@ -24,6 +27,8 @@
 #include "mcp/ResultStore.h"
 #include "mcp/TerminalMcpBridge.h"
 #include "services/llm/LlmService.h"
+#include "services/llm/LlmToolGate.h"
+#include "services/llm/ModelCatalog.h"
 
 #include <QElapsedTimer>
 #include <QFuture>
@@ -33,7 +38,6 @@
 #include <QSet>
 #include <QString>
 #include <QThread>
-
 #include <QtConcurrent>
 
 #include <algorithm>
@@ -152,6 +156,13 @@ inline void emit_tool_progress(const QString& display_name, const QJsonObject& a
     t_progress_emitter(tool_stream_prefix() + tool_progress_label(display_name, args) + QStringLiteral("\n"));
 }
 
+/// A called tool's name for the chat's tool card: without its "<server>__" prefix. One that
+/// exists nowhere is shown as the model wrote it.
+inline QString tool_display_name(const QString& called_name) {
+    const qsizetype sep = called_name.indexOf(QLatin1String("__"));
+    return mcp::McpProvider::decode_tool_name_from_wire(sep > 0 ? called_name.mid(sep + 2) : called_name);
+}
+
 // Active chat session id for the in-flight LLM request. Set by the chat screen
 // before calling chat_streaming(), read by MCP tools (e.g. report_session_context)
 // to scope per-chat state — for example, "did this chat session already start a
@@ -252,16 +263,106 @@ inline mcp::ToolFilter apply_request_policy(const mcp::ToolFilter& base) {
     return out;
 }
 
-// True for OpenAI-family chat model ids (gpt-*, chatgpt-*, o1/o3/o4 reasoning
-// series). Used by pass-through aggregators (AIHubMix) that forward parameters
-// unchanged: these models reject the legacy `max_tokens` field and require
-// `max_completion_tokens` (o-series / gpt-5 return a 400 otherwise), whereas
-// non-OpenAI models (claude-*, gemini-*, deepseek-*, qwen-*, …) keep max_tokens.
-// `model_lower` must already be lower-cased by the caller.
-inline bool is_openai_family_model(const QString& model_lower) {
-    return model_lower.startsWith(QLatin1String("gpt-")) || model_lower.startsWith(QLatin1String("chatgpt")) ||
-           model_lower.startsWith(QLatin1String("o1")) || model_lower.startsWith(QLatin1String("o3")) ||
-           model_lower.startsWith(QLatin1String("o4"));
+/// The tools the current request may run: the same switch and the same filter its request
+/// body was built with. Call it on the request's own thread — a pool thread does not carry
+/// the request's ToolPolicy.
+inline ToolScope request_tool_scope(bool global_tools_enabled, const mcp::ToolFilter& base) {
+    ToolScope scope;
+    scope.enabled = effective_tools_enabled(global_tools_enabled);
+    if (scope.enabled)
+        scope.offered = mcp::McpService::instance().get_all_tools(apply_request_policy(base));
+    return scope;
+}
+
+/// Tool-call markup in the texts the current request's model was given (the user's
+/// messages, tool results). A reply repeating one of them quotes it — see GivenToolMarkup.
+inline thread_local GivenToolMarkup t_given_markup;
+
+struct GivenMarkupGuard {
+    GivenToolMarkup prev;
+    GivenMarkupGuard(const QString& user_message, const std::vector<ConversationMessage>& history)
+        : prev(std::move(t_given_markup)) {
+        t_given_markup = GivenToolMarkup{};
+        t_given_markup.note(user_message);
+        for (const auto& m : history)
+            if (m.role == QLatin1String("user"))
+                t_given_markup.note(m.content);
+    }
+    ~GivenMarkupGuard() { t_given_markup = std::move(prev); }
+    GivenMarkupGuard(const GivenMarkupGuard&) = delete;
+    GivenMarkupGuard& operator=(const GivenMarkupGuard&) = delete;
+};
+
+/// What a tool returned is about to go into the transcript (request's own thread).
+inline void note_tool_output(const mcp::ToolResult& tr) {
+    t_given_markup.note(tr.message);
+    t_given_markup.note(tr.error);
+    t_given_markup.note(tr.data);
+}
+
+// ── Usage and end of a reply ───────────────────────────────────────────────
+
+/// Add one round's tokens to a turn's total. Every round re-posts the whole transcript and
+/// is billed for it, so the last round's figures alone are far too low.
+inline void add_usage(LlmResponse& total, const LlmResponse& round) {
+    total.requests += round.requests;
+    total.prompt_tokens += round.prompt_tokens;
+    total.completion_tokens += round.completion_tokens;
+    total.total_tokens += round.total_tokens > 0 ? round.total_tokens : round.prompt_tokens + round.completion_tokens;
+}
+
+/// A request that was given up before its reply was complete. The provider may bill it, but
+/// tells no more about it than `told`.
+inline void note_given_up(LlmResponse& turn, TokenUse told = {}) {
+    told.whole = false;
+    turn.requests.append(told);
+}
+
+/// The output limit a request body carries, in any provider's shape; 0 = it carries none.
+inline int sent_output_limit(const QJsonObject& body) {
+    for (const QLatin1String key : {QLatin1String("max_tokens"), QLatin1String("max_completion_tokens")})
+        if (const int n = body.value(key).toInt(); n > 0)
+            return n;
+    return std::max(
+        0, body.value(QLatin1String("generationConfig")).toObject().value(QLatin1String("maxOutputTokens")).toInt());
+}
+
+/// How long to wait for a reply that arrives in one piece. Nothing is received before the
+/// model has written all of it, thinking included, so the wait has to grow with the length
+/// the request allows: 20 ms per token, up to the 10 minutes the providers' own SDKs wait.
+inline int reply_timeout_ms(const QJsonObject& sent_body) {
+    constexpr qint64 kLongest = 600000;
+    const int limit = sent_output_limit(sent_body);
+    if (limit <= 0)
+        return static_cast<int>(kLongest);
+    return static_cast<int>(std::clamp<qint64>(60000 + static_cast<qint64>(limit) * 20, 120000, kLongest));
+}
+
+/// Record why the provider ended this reply (`answer`: the response body).
+inline void note_reply_end(LlmResponse& resp, const QJsonObject& answer, const QJsonObject& sent_body) {
+    resp.stop_reason = reply_stop_reason(answer);
+    resp.ended = classify_stop_reason(resp.stop_reason);
+    resp.output_limit = sent_output_limit(sent_body);
+}
+
+/// A turn succeeded when it has text to show and no error. One without text always says why.
+inline void close_reply(LlmResponse& resp) {
+    resp.success = resp.error.isEmpty() && !resp.cancelled && !resp.content.trimmed().isEmpty();
+    if (!resp.success && !resp.cancelled && resp.error.isEmpty())
+        resp.error = empty_reply_error(resp.ended, resp.stop_reason, resp.output_limit);
+}
+
+/// These APIs leave token usage out of a stream unless `stream_options.include_usage` asks
+/// for it (each provider's own reference). OpenRouter always sends it; the other gateways do
+/// not document the field, so they are not sent one.
+inline bool stream_usage_on_request(const QString& provider, const QString& model_lower) {
+    static const QSet<QString> documented = {
+        QStringLiteral("openai"),     QStringLiteral("xai"),     QStringLiteral("groq"),      QStringLiteral("kimi"),
+        QStringLiteral("deepseek"),   QStringLiteral("minimax"), QStringLiteral("ollama"),    QStringLiteral("azure"),
+        QStringLiteral("vllm"),       QStringLiteral("qwen"),    QStringLiteral("sambanova"), QStringLiteral("nebius"),
+        QStringLiteral("huggingface")};
+    return documented.contains(provider) ||
+           (provider == QLatin1String("aihubmix") && ModelCatalog::is_openai_family(model_lower));
 }
 
 // ── Tool-result size discipline ───────────────────────────────────────────
@@ -434,6 +535,7 @@ struct PendingToolCall {
     QString display;    // bare name, for progress lines and activation tracking
     QJsonObject args;
     QString call_id;    // tool_call_id / tool_use_id; opaque here, echoed by the caller
+    QString refusal{};  // set: the call must not run, and this is what the model is told
 };
 
 /// Max tool calls executed concurrently within one round. 1 restores the old
@@ -507,17 +609,45 @@ inline std::vector<std::pair<std::size_t, std::size_t>> plan_tool_batches(const 
     return batches;
 }
 
-/// Execute one round's tool calls, honouring the ordering rules above.
+/// Run a call the gate allowed; answer a refused one with the reason. Any thread.
+inline mcp::ToolResult run_gated_tool(const ToolGateVerdict& verdict, const QString& called_name,
+                                      const QJsonObject& args) {
+    if (!verdict.allowed) {
+        LOG_WARN("LlmService", logf("Tool call of a reply refused, nothing was run", {{"tool", called_name.left(80)}}));
+        return mcp::ToolResult::fail(verdict.refusal);
+    }
+    return mcp::McpService::instance().execute_tool(verdict.server_id, verdict.tool, args);
+}
+
+/// One call of a reply, for the paths that run them one after another.
+inline mcp::ToolResult execute_tool_call(const QString& called_name, const QJsonObject& args, const ToolScope& scope) {
+    mcp::ToolResult tr = run_gated_tool(gate_tool_call(scope, called_name), called_name, args);
+    note_tool_output(tr);
+    return tr;
+}
+
+/// Execute one round's tool calls, honouring the ordering rules above. `scope` is what the
+/// request may run (request_tool_scope); every other call is answered with a refusal.
 /// Returns results index-aligned with `calls`.
-inline std::vector<mcp::ToolResult> execute_tool_calls(const std::vector<PendingToolCall>& calls) {
+inline std::vector<mcp::ToolResult> execute_tool_calls(const std::vector<PendingToolCall>& calls,
+                                                       const ToolScope& scope) {
     std::vector<mcp::ToolResult> out(calls.size());
     if (calls.empty())
         return out;
 
     std::vector<bool> destructive;
+    std::vector<ToolGateVerdict> verdicts;
     destructive.reserve(calls.size());
-    for (const auto& c : calls)
+    verdicts.reserve(calls.size());
+    for (const auto& c : calls) {
         destructive.push_back(tool_is_destructive(c.wire_name));
+        ToolGateVerdict verdict = gate_tool_call(scope, c.wire_name);
+        if (verdict.allowed && !c.refusal.isEmpty()) {
+            verdict.allowed = false;
+            verdict.refusal = c.refusal;
+        }
+        verdicts.push_back(std::move(verdict));
+    }
     const auto batches = plan_tool_batches(destructive, tool_fanout());
 
     // Capture the thread_local context ONCE, on the loop thread, and hand it to
@@ -531,18 +661,18 @@ inline std::vector<mcp::ToolResult> execute_tool_calls(const std::vector<Pending
         if (end - begin == 1) {
             // In-thread: a single call gains nothing from a pool hop, and this
             // keeps the common one-call round byte-for-byte what it was.
-            out[begin] = mcp::McpService::instance().execute_openai_function(calls[begin].wire_name, calls[begin].args);
+            out[begin] = run_gated_tool(verdicts[begin], calls[begin].wire_name, calls[begin].args);
             continue;
         }
         std::vector<QFuture<mcp::ToolResult>> futures;
         futures.reserve(end - begin);
         for (std::size_t k = begin; k < end; ++k) {
-            futures.push_back(QtConcurrent::run(
-                [call = calls[k], call_in_progress, destructive_allowed, session_id]() -> mcp::ToolResult {
-                    mcp::TerminalMcpBridge::ScopedCallFlags flags(call_in_progress, destructive_allowed);
-                    ChatSessionGuard session(session_id);
-                    return mcp::McpService::instance().execute_openai_function(call.wire_name, call.args);
-                }));
+            futures.push_back(QtConcurrent::run([call = calls[k], verdict = verdicts[k], call_in_progress,
+                                                 destructive_allowed, session_id]() -> mcp::ToolResult {
+                mcp::TerminalMcpBridge::ScopedCallFlags flags(call_in_progress, destructive_allowed);
+                ChatSessionGuard session(session_id);
+                return run_gated_tool(verdict, call.wire_name, call.args);
+            }));
         }
         for (std::size_t k = begin; k < end; ++k) {
             auto& f = futures[k - begin];
@@ -550,6 +680,8 @@ inline std::vector<mcp::ToolResult> execute_tool_calls(const std::vector<Pending
             out[k] = f.resultCount() > 0 ? f.result() : mcp::ToolResult::fail("Tool produced no result");
         }
     }
+    for (const auto& tr : out)
+        note_tool_output(tr);
     return out;
 }
 

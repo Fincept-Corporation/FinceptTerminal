@@ -41,11 +41,15 @@ class PaperTradingRepository : public BaseRepository<trading::PtPortfolio> {
     Result<void> insert_position(const trading::PtPosition& p);
     Result<trading::PtPosition> get_position(const QString& id);
     Result<QVector<trading::PtPosition>> get_positions(const QString& portfolio_id);
+    /// `product`: MIS, CNC and NRML positions of one symbol are separate; empty = whichever there is.
     std::optional<trading::PtPosition> find_position(const QString& portfolio_id, const QString& symbol,
-                                                     const QString& side);
+                                                     const QString& side, const QString& product);
     Result<void> update_position(const QString& id, double quantity, double entry_price);
     Result<void> update_position_price(const QString& portfolio_id, const QString& symbol, double price);
     Result<void> add_realized_pnl(const QString& id, double pnl);
+    Result<void> set_liquidation_price(const QString& id, double price);
+    QVector<trading::PtPosition> positions_to_liquidate(const QString& portfolio_id, const QString& symbol,
+                                                        double price);
     /// Set the margin currently locked by an open position (v040). Released to
     /// available balance, proportionally, when the position is closed/reduced.
     Result<void> set_position_margin(const QString& id, double held_margin);
@@ -74,7 +78,8 @@ class PaperTradingRepository : public BaseRepository<trading::PtPortfolio> {
     Result<void> delete_all_trades(const QString& portfolio_id);
 
     // ── Stats ────────────────────────────────────────────────────────────────
-    Result<trading::PtStats> get_stats(const QString& portfolio_id);
+    /// Today's part counts the trades from `today_from_iso` (UTC) on.
+    Result<trading::PtStats> get_stats(const QString& portfolio_id, const QString& today_from_iso);
 
     // ── GTT Orders (v068) ────────────────────────────────────────────────────
     struct PtGttRow {

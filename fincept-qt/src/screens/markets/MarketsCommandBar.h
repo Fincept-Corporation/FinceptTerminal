@@ -19,7 +19,7 @@ namespace fincept::screens {
 class MarketsCommandBar : public QWidget {
     Q_OBJECT
   public:
-    enum class View { Panels = 0, Heatmap = 1, Movers = 2 };
+    enum class View { Panels = 0, Heatmap = 1, Movers = 2, Trend = 3 };
     Q_ENUM(View)
 
     explicit MarketsCommandBar(QWidget* parent = nullptr);
@@ -69,6 +69,7 @@ class MarketsCommandBar : public QWidget {
     QPushButton* panels_btn_ = nullptr;
     QPushButton* heatmap_btn_ = nullptr;
     QPushButton* movers_btn_ = nullptr;
+    QPushButton* trend_btn_ = nullptr;
     QToolButton* layout_btn_ = nullptr;
     QPushButton* detail_btn_ = nullptr;
     QToolButton* refresh_btn_ = nullptr;

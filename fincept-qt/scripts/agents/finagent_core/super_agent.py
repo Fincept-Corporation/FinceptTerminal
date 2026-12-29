@@ -246,6 +246,7 @@ class LLMRouter:
 
     def _llm_classify(self, query: str, provider: str, model_id: str) -> tuple:
         """Ask the LLM to classify the query. Returns (QueryIntent, confidence, reasoning)."""
+        from finagent_core.model_facts import accepts_temperature
         from finagent_core.registries import ModelsRegistry
 
         base_url = self.api_keys.get(f"{provider}_base_url") or self.api_keys.get(f"{provider.upper()}_BASE_URL")
@@ -253,7 +254,8 @@ class LLMRouter:
             provider=provider,
             model_id=model_id,
             api_keys=self.api_keys,
-            temperature=0.0,  # Deterministic — routing must be consistent
+            # Routing should be consistent, where the model takes a temperature
+            temperature=0.0 if accepts_temperature(provider, model_id) else None,
             base_url=base_url or None,
         )
 
@@ -535,6 +537,11 @@ class SuperAgent:
                 config["reasoning"] = user_config["reasoning"]
             if user_config.get("instructions"):
                 config["instructions"] = user_config["instructions"]
+
+        # The routed agent works with this run's terminal tools, like an agent
+        # the user picked by hand.
+        from finagent_core.run_context import with_terminal_access
+        config = with_terminal_access(config, user_config)
 
         # Validate model config before execution
         model_provider = config.get("model", {}).get("provider", "")

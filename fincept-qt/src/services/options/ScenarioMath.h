@@ -59,7 +59,8 @@ struct Cone {
     std::vector<double> days;
     std::vector<double> p2, p16, p50, p84, p98; ///< spot percentiles (±2σ, ±1σ, median)
 };
-/// Lognormal cone of the underlying from today to `max_days` (n points), drift r − q.
-Cone probability_cone(double spot, double r, double q, double sigma, double max_days, int n);
+/// Lognormal cone of the underlying from today to `max_days` (n points), with the market's drift r − q to
+/// each day.
+Cone probability_cone(const strategy::Market& m, double sigma, double max_days, int n);
 
 } // namespace fincept::services::options::scenario

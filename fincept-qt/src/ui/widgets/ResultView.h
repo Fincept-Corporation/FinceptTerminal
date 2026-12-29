@@ -15,9 +15,13 @@
 //   view->show_result(payload);
 //   view->add_custom_widget(my_chart);       // optional, placed under the KPIs
 //
+// Run again with other inputs (options().request), the view shows what the change did to each figure
+// (ui/widgets/RunComparison.h).
+//
 // Classification rules: ui/widgets/ResultLayout.h.
 
 #include "ui/widgets/ResultLayout.h"
+#include "ui/widgets/RunComparison.h"
 
 #include <QJsonValue>
 #include <QList>
@@ -92,6 +96,8 @@ class ResultView : public QWidget {
     QWidget* render_block(const result::Block& b, int depth);
     QWidget* render_kpis(const result::Block& b, int depth);
     QWidget* render_fields(const result::Block& b);
+    /// The card "What your change did"; null when there is nothing to compare.
+    QWidget* render_change(const QString& headline);
     QWidget* render_table(const result::Block& b);
     QWidget* render_caption(const result::Block& b);
     QWidget* render_list(const result::Block& b);
@@ -109,6 +115,8 @@ class ResultView : public QWidget {
     result::Options options_;
     QJsonValue payload_;
     QJsonValue raw_;
+    QJsonObject shown_request_;    ///< inputs of payload_
+    result::RunComparison change_; ///< payload_ against the result shown before it
     bool has_result_ = false;
     bool loading_ = false;
     bool scrollable_ = true;

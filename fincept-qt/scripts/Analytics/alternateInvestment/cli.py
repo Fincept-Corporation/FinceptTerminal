@@ -27,6 +27,7 @@ from risk_analyzer import RiskAnalyzer
 from data_handler import DataHandler
 
 # New modules from alternative investment analysis
+from base_analytics import SOVEREIGN_DEFAULT_5Y, SOVEREIGN_DEFAULT_SOURCE
 from inflation_protected import TIPSAnalyzer, IBondAnalyzer
 from high_yield_bonds import HighYieldBondAnalyzer
 from preferred_stocks import PreferredStockAnalyzer
@@ -583,7 +584,9 @@ def analyze_natural_resources(data: Dict[str, Any], method: str = 'basis') -> Di
             }
         else:
             expiry = int(data.get('expiry_months', 3))
-            futures_price = data.get('futures_price', curve.get(expiry, 100))
+            futures_price = data.get('futures_price', curve.get(expiry))
+            if futures_price is None:
+                raise ValueError(f'The basis needs a futures price for {expiry} months')
             metrics = analyzer.calculate_futures_basis(_nr_decimal(futures_price), expiry)
 
         return {
@@ -662,6 +665,12 @@ def analyze_private_capital(data: Dict[str, Any], method: str = 'metrics') -> Di
         if nav_value is not None:
             nav_date = str(data.get('nav_date') or '')[:10] or nav_date or last_flow_date
             datetime.strptime(nav_date, '%Y-%m-%d')
+            # What was paid in or out after the valuation has moved the fund's value since (as in
+            # private_markets.valuation_state); left alone, a later distribution counts twice.
+            for date, amount in sorted(flows):
+                if date > nav_date:
+                    nav_value = max(Decimal('0'), nav_value - amount)
+            nav_date = max(nav_date, last_flow_date or nav_date)
             analyzer.update_nav(nav_value, nav_date)
 
         # irr / moic used to call methods the analyzer does not have (AttributeError); every figure
@@ -899,18 +908,23 @@ def analyze_tips(data: Dict[str, Any], method: str = 'real_yield') -> Dict[str, 
         for key in ['acquisition_price', 'coupon_rate', 'maturity_years', 'current_market_value']:
             if key in data:
                 setattr(params, key, Decimal(str(data[key])))
+        # Without a price the analyzer takes the face value, never a fixed amount.
+        if 'current_price' in data and 'current_market_value' not in data:
+            params.current_market_value = Decimal(str(data['current_price']))
 
         analyzer = TIPSAnalyzer(params)
 
         if method == 'real_yield':
-            metrics = analyzer.calculate_real_yield(Decimal(str(data.get('current_price', 1000))))
+            metrics = analyzer.calculate_real_yield()
         elif method == 'inflation_scenarios':
-            scenarios = [Decimal(str(s)) for s in data.get('inflation_scenarios', [0.02, 0.03, 0.04])]
+            # A year of falling prices is included: it shows what the guaranteed face value is worth.
+            scenarios = [Decimal(str(s)) for s in data.get('inflation_scenarios', [-0.01, 0.02, 0.03, 0.04])]
             metrics = analyzer.calculate_inflation_protection_value(scenarios)
         elif method == 'tax_efficiency':
             metrics = analyzer.tax_efficiency_analysis(
                 Decimal(str(data.get('tax_rate_ordinary', 0.30))),
-                Decimal(str(data.get('tax_rate_capital_gains', 0.15)))
+                Decimal(str(data.get('tax_rate_capital_gains', 0.15))),
+                Decimal(str(data.get('inflation_rate', 0.02)))
             )
         else:
             metrics = analyzer.calculate_key_metrics()
@@ -953,7 +967,7 @@ def analyze_ibonds(data: Dict[str, Any], method: str = 'composite_rate') -> Dict
             tips_yield = Decimal(str(data.get('tips_yield', 0.02)))
             metrics = analyzer.compare_to_tips(tips_yield)
             # The margin, not only which one is higher.
-            metrics['rate_difference_vs_tips'] = metrics['i_bond_rate'] - float(tips_yield)
+            metrics['rate_difference_vs_tips'] = metrics['i_bond_real_rate'] - float(tips_yield)
         elif method == 'tax_efficiency':
             metrics = analyzer.tax_efficiency_analysis()
         else:
@@ -981,8 +995,7 @@ def analyze_high_yield(data: Dict[str, Any], method: str = 'credit_analysis') ->
         # reached the yield (it was always 1,000).
         if 'face_value' in data and 'acquisition_price' not in data:
             params.acquisition_price = Decimal(str(data['face_value']))
-        # Rating tables are keyed by the letter grade: a notched rating (BB+, B-) used to fall
-        # through to a generic 10% default rate and a 200-500 bp "typical" range.
+        # Rating tables are keyed by the letter grade (BB+ and BB- are both in BB).
         if isinstance(getattr(params, 'credit_rating', None), str):
             params.credit_rating = params.credit_rating.strip().upper().rstrip('+-')
 
@@ -993,7 +1006,8 @@ def analyze_high_yield(data: Dict[str, Any], method: str = 'credit_analysis') ->
                 Decimal(str(data.get('treasury_yield', 0.04)))
             )
         elif method == 'default_prob':
-            metrics = analyzer.estimate_default_probability()
+            metrics = analyzer.estimate_default_probability(
+                recovery_rate=Decimal(str(data['recovery_rate'])) if 'recovery_rate' in data else None)
         elif method == 'equity_behavior':
             equity_returns = [Decimal(str(r)) for r in data.get('equity_returns', [])]
             metrics = analyzer.equity_risk_analysis(equity_returns)
@@ -1020,6 +1034,8 @@ def analyze_preferred_stocks(data: Dict[str, Any], method: str = 'yield_analysis
         for key in ['acquisition_price', 'dividend_rate', 'current_market_value', 'call_price']:
             if key in data:
                 setattr(params, key, Decimal(str(data[key])))
+        if data.get('credit_rating'):
+            params.credit_rating = str(data['credit_rating'])
         # First call date: an explicit date, else today + years_to_call (the analyzer only knew dates).
         call_date = str(data.get('call_date') or '').strip()[:10]
         years_to_call = data.get('years_to_call')
@@ -1202,7 +1218,7 @@ def analyze_inflation_annuity(data: Dict[str, Any], method: str = 'compare_fixed
             tips_yield = Decimal(str(data.get('tips_real_yield', 0.02)))
             metrics = analyzer.compare_to_tips_ladder(tips_yield)
         elif method == 'longevity':
-            metrics = analyzer.longevity_break_even()
+            metrics = analyzer.longevity_break_even(Decimal(str(data.get('tips_real_yield', 0.02))))
         elif method == 'inflation_value':
             metrics = analyzer.inflation_protection_value()
         else:
@@ -1239,20 +1255,23 @@ def analyze_em_bonds(data: Dict[str, Any], method: str = 'yield_spread') -> Dict
             metrics = analyzer.calculate_yield_metrics(
                 Decimal(str(data['treasury_yield'])) if 'treasury_yield' in data else None)
         elif method == 'default_risk':
-            # Annual default probability: given, else from the sovereign rating (the 5-year cumulative
-            # rates the high-yield analyzer uses, annualised). A fixed 3% was used for every rating.
+            # Annual default probability: given, else from the five-year default rate of the sovereign
+            # rating, spread evenly over the years.
             if 'historical_default_rate' in data:
-                pd_annual = Decimal(str(data['historical_default_rate']))
+                pd_annual, source = Decimal(str(data['historical_default_rate'])), None
             else:
-                five_year = {'AAA': 0.0001, 'AA': 0.0005, 'A': 0.0015, 'BBB': 0.005, 'BB': 0.025,
-                             'B': 0.08, 'CCC': 0.25, 'CC': 0.40, 'C': 0.60}
-                grade = str(data.get('sovereign_rating', 'BB')).strip().upper().rstrip('+-')
-                c5 = five_year.get(grade, 0.10)
-                pd_annual = Decimal(str(1.0 - (1.0 - c5) ** (1.0 / 5.0)))
+                grade = str(data.get('sovereign_rating') or '').strip().upper().rstrip('+-')
+                if grade not in SOVEREIGN_DEFAULT_5Y:
+                    raise ValueError('A default risk needs a sovereign rating from AAA to C, or a yearly default '
+                                     'probability')
+                pd_annual = 1 - (1 - SOVEREIGN_DEFAULT_5Y[grade]) ** Decimal('0.2')
+                source = SOVEREIGN_DEFAULT_SOURCE
             metrics = analyzer.sovereign_default_risk_analysis(
                 pd_annual,
                 Decimal(str(data.get('recovery_rate', 0.30)))
             )
+            if source:
+                metrics['default_rate_source'] = source
         elif method == 'currency_risk':
             metrics = analyzer.currency_risk_analysis(
                 Decimal(str(data.get('local_currency_volatility', 0.15))),
@@ -1623,7 +1642,7 @@ def analyze_leveraged_funds(data: Dict[str, Any], method: str = 'decay') -> Dict
             metrics = analyzer.volatility_decay_example()
             # Expected drag for THIS fund from the entered index return / volatility (the two fixed
             # paths above only illustrate it). Daily-rebalanced L x fund, lognormal index:
-            #   E[log growth] = L*mu - L^2*sigma^2/2 - costs  vs  L * (mu - sigma^2/2) for L x the index,
+            #   E[log growth] = L*mu - (L-1)*r - L^2*sigma^2/2 - costs  vs  L * (mu - sigma^2/2) for L x the index,
             # so the volatility drag is (L^2 - L) * sigma^2 / 2 per year.
             if 'index_volatility' in data or 'index_return' in data:
                 lev = float(analyzer.leverage_ratio)
@@ -1633,7 +1652,9 @@ def analyze_leveraged_funds(data: Dict[str, Any], method: str = 'decay') -> Dict
                 cost = float(data.get('expense_ratio', analyzer.expense_ratio))
                 drift = math.log(1.0 + mu) + sigma ** 2 / 2.0   # arithmetic drift of the index
                 index_log = drift - sigma ** 2 / 2.0
-                fund_log = lev * drift - (lev ** 2) * sigma ** 2 / 2.0 - cost
+                # The fund borrows the other (L - 1) of its exposure at about the T-bill rate.
+                financing = float(data.get('risk_free_rate', analyzer.config.RISK_FREE_RATE))
+                fund_log = lev * drift - (lev - 1.0) * financing - (lev ** 2) * sigma ** 2 / 2.0 - cost
                 drag = (lev ** 2 - lev) * sigma ** 2 / 2.0
                 metrics['expected_path'] = {
                     'holding_years': years,
@@ -1641,6 +1662,7 @@ def analyze_leveraged_funds(data: Dict[str, Any], method: str = 'decay') -> Dict
                     'index_volatility': sigma,
                     'expense_ratio': cost,
                     'volatility_drag_annual': drag,
+                    'financing_cost_annual': (lev - 1.0) * financing,
                     'index_total_return': math.exp(index_log * years) - 1.0,
                     'leverage_times_index_return': lev * (math.exp(index_log * years) - 1.0),
                     'expected_fund_total_return': math.exp(fund_log * years) - 1.0,
@@ -1699,7 +1721,7 @@ def analyze_variable_annuities(data: Dict[str, Any], method: str = 'fees') -> Di
         # were never read and 1.25% / 0.75% / 7 years were reported whatever was entered.
         for key in ['premium', 'mortality_expense_fee', 'investment_mgmt_fee', 'admin_fee',
                     'guaranteed_withdrawal_benefit', 'death_benefit_rider', 'initial_surrender_charge',
-                    'ordinary_tax_rate', 'ltcg_rate']:
+                    'ordinary_tax_rate', 'ltcg_rate', 'dividend_yield']:
             if key in data and isinstance(data[key], (int, float)):
                 setattr(params, key, Decimal(str(data[key])))
         if 'surrender_years' in data:

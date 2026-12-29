@@ -791,8 +791,9 @@ void rgl_sankey(const RelGraphModel& m, const RelLayoutMetrics& met, RelLayoutRe
     cg.rect = bar;
     cg.center = bar.center();
     res.nodes.insert(m.center_id, cg);
-    double left_slot_y = -full / 2, right_slot_y = -full / 2;
-    double left_bar_y = -full / 2, right_bar_y = -full / 2;
+    const double top = -full / 2;
+    double left_slot_y = top, right_slot_y = top;
+    double left_bar_y = top, right_bar_y = top;
     const double min_slot = met.row_h * 0.9;
     for (const Band& bd : bands) {
         const double h = std::max(1.5, bd.pct / 100.0 * full);

@@ -320,6 +320,16 @@ QWidget* QuantModulePanel::build_statsmodels_panel() {
         combo_inputs_["sm_ols_const"] = ols_const;
         oll->addWidget(build_input_row(tr("Add Constant"), ols_const, ols));
 
+        auto* ols_se = new QComboBox(ols);
+        ols_se->addItem(tr("Conventional"), QStringLiteral("nonrobust"));
+        ols_se->addItem(tr("Robust (HC1)"), QStringLiteral("HC1"));
+        ols_se->addItem(tr("Robust (HC3)"), QStringLiteral("HC3"));
+        ols_se->setStyleSheet(combo_ss());
+        ols_se->setToolTip(tr("Robust standard errors stay valid when the residual variance is not constant "
+                              "(Breusch-Pagan p below 0.05). The estimates and R² do not change."));
+        combo_inputs_["sm_ols_se"] = ols_se;
+        oll->addWidget(build_input_row(tr("Standard Errors"), ols_se, ols));
+
         auto* ols_run = make_run_button(tr("RUN OLS REGRESSION"), ols);
         set_action(ols_run, [this]() {
             QJsonArray y, x;
@@ -345,6 +355,7 @@ QWidget* QuantModulePanel::build_statsmodels_panel() {
             params["y"] = y;
             params["x"] = x;
             params["add_constant"] = combo_inputs_["sm_ols_const"]->currentText() == "true";
+            params["cov_type"] = combo_inputs_["sm_ols_se"]->currentData().toString();
             AIQuantLabService::instance().sm_ols(params);
         });
         oll->addWidget(ols_run);
@@ -1071,9 +1082,12 @@ void QuantModulePanel::display_statsmodels_result(const QString& command, const 
         // Coefficient table
         const QJsonArray coefs = d.value("coefficients").toArray();
         if (!coefs.isEmpty()) {
+            const QString cov = d.value("cov_type").toString();
+            const QString se_header = cov.startsWith(QLatin1String("HC")) ? tr("Robust Std. Error (%1)").arg(cov)
+                                                                          : tr("Std. Error (Conventional)");
             auto* table = new QTableWidget(coefs.size(), 7, this);
-            table->setHorizontalHeaderLabels({tr("Term"), tr("Estimate"), tr("Std. Error"), tr("t"), tr("p"),
-                                              tr("95% CI Lower"), tr("95% CI Upper")});
+            table->setHorizontalHeaderLabels(
+                {tr("Term"), tr("Estimate"), se_header, tr("t"), tr("p"), tr("95% CI Lower"), tr("95% CI Upper")});
             table->verticalHeader()->setVisible(false);
             table->setEditTriggers(QAbstractItemView::NoEditTriggers);
             table->setSelectionMode(QAbstractItemView::SingleSelection);

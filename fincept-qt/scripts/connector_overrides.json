@@ -140,7 +140,7 @@
   "bis_data.py": {
    "category": "Macro & Central Banks",
    "title": "BIS (Bank for International Settlements)",
-   "desc": "Bank for International Settlements SDMX API: effective exchange rates, central bank policy rates, credit to the non-financial sector, house prices, long/short-term rates and the full SDMX structure catalogue.",
+   "desc": "Bank for International Settlements: central bank policy rates, effective and US dollar exchange rates, total credit, credit gaps, debt service ratios, residential property prices, consumer prices and the full SDMX structure catalogue.",
    "sample": {
     "command": "fetch",
     "args": [
@@ -177,6 +177,22 @@
   "bnm_data.py": {
    "category": "Macro & Central Banks",
    "region": "Malaysia",
+   "commands_drop": [
+    "base_rate",
+    "base"
+   ],
+   "params": {
+    "*": {
+     "session": {
+      "help": "0900, 1200 or 1700: interbank rates at that hour; 1130: the banks' best counter rates"
+     }
+    },
+    "opr": {
+     "years": {
+      "help": "calendar years of decisions, this one included; 10 when empty"
+     }
+    }
+   },
    "sample": {
     "command": "interest_rates",
     "args": []
@@ -210,7 +226,7 @@
    "category": "Macro & Central Banks",
    "region": "United Kingdom",
    "title": "Bank of England (BoE)",
-   "desc": "Bank of England Statistical Interactive Database: Bank Rate, SONIA, sterling exchange rates, quoted and effective interest rates, monetary aggregates and gilt/OIS yield curves."
+   "desc": "Bank of England Statistical Interactive Database: Bank Rate, SONIA, sterling exchange rates, quoted and effective interest rates, monetary aggregates and gilt yields."
   },
   "boi_data.py": {
    "category": "Macro & Central Banks",
@@ -313,7 +329,32 @@
    "title": "CFTC Commitments of Traders",
    "key_required": false,
    "key_note": "An app token only raises Socrata rate limits.",
-   "desc": "CFTC Commitments of Traders: COT positions by market, market sentiment, position summaries and historical trends."
+   "desc": "CFTC Commitments of Traders: COT positions by market, market sentiment, position summaries and historical trends.",
+   "params": {
+    "*": {
+     "identifier": {
+      "help": "a market (gold, crude_oil, euro) or its CFTC code (088691); search_cot_markets lists them"
+     },
+     "identifiers_str": {
+      "name": "identifiers",
+      "help": "comma-separated markets or CFTC codes"
+     },
+     "report_type": {
+      "help": "legacy, disaggregated (commodities), financial or supplemental; empty: the market's detailed report"
+     },
+     "period": {
+      "help": "number of weekly reports; 52 when empty"
+     }
+    },
+    "cot_data": {
+     "futures_only": {
+      "help": "true: futures only; otherwise futures and options combined"
+     },
+     "limit": {
+      "help": "most rows to return, newest first; 1000 when empty"
+     }
+    }
+   }
   },
   "climate_trace_data.py": {
    "category": "Energy, Commodities & Climate",
@@ -366,9 +407,28 @@
   },
   "copernicus_data.py": {
    "category": "Energy, Commodities & Climate",
-   "region": "Europe",
-   "key_required": true,
-   "docs_url": "https://cds.climate.copernicus.eu/"
+   "region": "Global",
+   "default_command": "temperature",
+   "commands_drop": [
+    "era5",
+    "sea_level",
+    "indices"
+   ],
+   "params": {
+    "temperature": {
+     "year": {
+      "help": "year, from 1940; the last complete month when empty"
+     },
+     "month": {
+      "help": "month, 1 to 12"
+     }
+    },
+    "info": {
+     "dataset_name": {
+      "help": "an id from datasets, e.g. reanalysis-era5-single-levels"
+     }
+    }
+   }
   },
   "crossref_data.py": {
    "category": "Academic & Research",
@@ -459,28 +519,71 @@
    "region": "United States",
    "key_required": true,
    "key_note": "The EIA v2 API answers HTTP 403 without a key.",
-   "docs_url": "https://www.eia.gov/opendata/register.php"
+   "docs_url": "https://www.eia.gov/opendata/register.php",
+   "commands_drop": [
+    "utility"
+   ],
+   "params": {
+    "*": {
+     "start_period": {
+      "help": "first date: 2020, 2020-06 or 2020-06-15"
+     },
+     "end_period": {
+      "help": "last date: 2020, 2020-06 or 2020-06-15"
+     }
+    }
+   }
   },
   "eia_natural_gas_data.py": {
    "category": "Energy, Commodities & Climate",
    "region": "United States",
    "key_required": true,
    "key_note": "The EIA v2 API answers HTTP 403 without a key.",
-   "docs_url": "https://www.eia.gov/opendata/register.php"
+   "docs_url": "https://www.eia.gov/opendata/register.php",
+   "params": {
+    "*": {
+     "start_period": {
+      "help": "first date: 2020, 2020-06 or 2020-06-15"
+     },
+     "end_period": {
+      "help": "last date: 2020, 2020-06 or 2020-06-15"
+     }
+    }
+   }
   },
   "eia_petroleum_data.py": {
    "category": "Energy, Commodities & Climate",
    "region": "United States",
    "key_required": true,
    "key_note": "The EIA v2 API answers HTTP 403 without a key.",
-   "docs_url": "https://www.eia.gov/opendata/register.php"
+   "docs_url": "https://www.eia.gov/opendata/register.php",
+   "params": {
+    "*": {
+     "start_period": {
+      "help": "first date: 2020, 2020-06 or 2020-06-15"
+     },
+     "end_period": {
+      "help": "last date: 2020, 2020-06 or 2020-06-15"
+     }
+    }
+   }
   },
   "eia_steo_data.py": {
    "category": "Energy, Commodities & Climate",
    "region": "United States",
    "key_required": true,
    "key_note": "The EIA v2 API answers HTTP 403 without a key.",
-   "docs_url": "https://www.eia.gov/opendata/register.php"
+   "docs_url": "https://www.eia.gov/opendata/register.php",
+   "params": {
+    "*": {
+     "start_period": {
+      "help": "first date: 2020, 2020-06 or 2020-06-15"
+     },
+     "end_period": {
+      "help": "last date: 2020, 2020-06 or 2020-06-15"
+     }
+    }
+   }
   },
   "ember_energy_data.py": {
    "category": "Energy, Commodities & Climate",
@@ -697,7 +800,7 @@
    "category": "Energy, Commodities & Climate",
    "region": "Europe",
    "title": "ENTSOG gas transparency",
-   "default_command": "points"
+   "default_command": "storage"
   },
   "gfd_data.py": {
    "category": "Macro & Central Banks"
@@ -802,9 +905,13 @@
   "hud_data.py": {
    "category": "Government & Statistics",
    "region": "United States",
-   "key_required": true,
-   "key_note": "HUD answers HTTP 403 without a token.",
-   "docs_url": "https://www.huduser.gov/hudapi/public/register"
+   "key_required": false,
+   "key_note": "Rents, income limits and housing problems (fmr, fmr_history, income_limits, chas) need a free HUD token; public_housing and opportunity_zones work without one.",
+   "docs_url": "https://www.huduser.gov/hudapi/public/register",
+   "default_command": "public_housing",
+   "default_args": [
+    "NY"
+   ]
   },
   "iadb_data.py": {
    "category": "Macro & Central Banks",
@@ -817,7 +924,77 @@
   },
   "ilostat_data.py": {
    "category": "Government & Statistics",
-   "desc": "ILOSTAT (ILO): unemployment, employment, wages, hours of work, informality and social protection statistics."
+   "desc": "ILOSTAT (ILO): unemployment, employment, wages, hours of work, informality and social protection statistics.",
+   "default_command": "get_unemployment",
+   "default_args": [
+    "USA"
+   ],
+   "params": {
+    "*": {
+     "countries": {
+      "help": "three-letter codes, + between several: USA+GBR; ALL for every country"
+     },
+     "country": {
+      "help": "three-letter code, e.g. USA"
+     },
+     "ref_area": {
+      "help": "three-letter code, e.g. USA; every country when empty"
+     },
+     "frequency": {
+      "kind": "enum",
+      "choices": [
+       "A",
+       "Q",
+       "M"
+      ],
+      "help": "A annual, Q quarterly, M monthly"
+     },
+     "sex": {
+      "kind": "enum",
+      "choices": [
+       "SEX_T",
+       "SEX_M",
+       "SEX_F"
+      ],
+      "help": "total, men, women"
+     },
+     "wage_type": {
+      "kind": "enum",
+      "choices": [
+       "monthly",
+       "hourly",
+       "minimum"
+      ]
+     },
+     "currency": {
+      "kind": "enum",
+      "choices": [
+       "CUR_TYPE_LCU",
+       "CUR_TYPE_USD",
+       "CUR_TYPE_PPP"
+      ],
+      "help": "local currency, US dollars, 2021 PPP dollars"
+     },
+     "age_group": {
+      "help": "a code from list_age_codes; 15 and over by default"
+     },
+     "sector": {
+      "help": "ECO_ISIC4 every section, ECO_SECTOR broad sectors, _T the total, or one code"
+     },
+     "occupation": {
+      "help": "OCU_ISCO08 every group, OCU_ISCO08_TOTAL the total, or one code"
+     },
+     "status": {
+      "help": "STE_ICSE93 every status, _T the total, or one code"
+     },
+     "start_period": {
+      "help": "first year, quarter or month: 2010, 2010-Q1, 2010-01"
+     },
+     "end_period": {
+      "help": "last year, quarter or month: 2010, 2010-Q1, 2010-01"
+     }
+    }
+   }
   },
   "imf_data.py": {
    "category": "Macro & Central Banks",
@@ -842,7 +1019,10 @@
   },
   "irs_data.py": {
    "category": "Government & Statistics",
-   "region": "United States"
+   "region": "United States",
+   "commands_drop": [
+    "corporate"
+   ]
   },
   "kaggle_data.py": {
    "category": "Academic & Research",
@@ -953,7 +1133,6 @@
    "category": "Macro & Central Banks",
    "region": "United States",
    "key_required": false,
-   "key_note": "FRED_API_KEY is only used by the unemployment command.",
    "params": {
     "*": {
      "start_date": {
@@ -1194,7 +1373,8 @@
    "category": "Government & Statistics",
    "region": "United States",
    "key_required": true,
-   "docs_url": "https://www.opensecrets.org/open-data/api"
+   "docs_url": "https://www.opensecrets.org/open-data/api",
+   "broken": "OpenSecrets closed its API in April 2025 and gives out no new keys. Campaign finance data is free from the FEC (https://api.open.fec.gov/developers/), lobbying data from the US Senate (https://lda.gov/api/)."
   },
   "openafrica_api.py": {
    "category": "Government & Statistics",
@@ -1689,7 +1869,7 @@
   },
   "transparency_budget_data.py": {
    "category": "Geospatial & Geopolitics",
-   "broken": "internationalbudget.org/api answers scripts with HTTP 403 and the IBPNetwork/obs-data repository is gone (HTTP 404), so scores, country, rankings, trends and regional come back empty; only the static dimensions list works (checked 2026-11-17)",
+   "broken": "internationalbudget.org/api answers scripts with HTTP 403 and the IBPNetwork/obs-data repository is gone (HTTP 404), so scores, country, rankings, trends and regional cannot be read; only the static dimensions list works (checked 2026-12-28)",
    "sample": {
     "command": "dimensions",
     "args": []
@@ -2185,7 +2365,10 @@
    "default_command": "global"
   },
   "wikipedia_pageviews_data.py": {
-   "category": "News & Alternative Data"
+   "category": "News & Alternative Data",
+   "commands_drop": [
+    "legacy"
+   ]
   },
   "wisesheets_macro_data.py": {
    "category": "Macro & Central Banks",

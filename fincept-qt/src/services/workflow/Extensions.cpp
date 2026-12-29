@@ -2,22 +2,49 @@
 
 #include "ui/formatting/NumberFormat.h"
 
+#include <QJsonDocument>
+#include <QRegularExpression>
+#include <QSet>
+
 #include <algorithm>
 #include <cmath>
-#include <limits>
+#include <numeric>
+#include <vector>
 
 namespace fincept::workflow {
+
+std::optional<double> number_of(const QJsonValue& v) {
+    if (v.isDouble())
+        return std::isfinite(v.toDouble()) ? std::optional<double>(v.toDouble()) : std::nullopt;
+    if (!v.isString())
+        return std::nullopt;
+    const QString s = v.toString().trimmed();
+    const QChar c = s.isEmpty() ? QChar() : s[0];
+    if (!((c >= QLatin1Char('0') && c <= QLatin1Char('9')) || c == QLatin1Char('-') || c == QLatin1Char('+') ||
+          c == QLatin1Char('.')))
+        return std::nullopt; // keeps "inf", "nan" and "e5" from reading as numbers
+    bool ok = false;
+    const double d = s.toDouble(&ok);
+    return ok && std::isfinite(d) ? std::optional<double>(d) : std::nullopt;
+}
 
 // ── Array Extensions ───────────────────────────────────────────────────
 
 namespace ArrayExt {
 
-static double extract_double(const QJsonValue& v, const QString& field) {
-    if (field.isEmpty())
-        return v.toDouble();
-    if (v.isObject())
-        return v.toObject().value(field).toDouble();
-    return 0.0;
+// What an array function looks at in one entry: the entry itself, or its `field`.
+static QJsonValue entry_value(const QJsonValue& v, const QString& field) {
+    return field.isEmpty() ? v : v.toObject().value(field);
+}
+
+QVector<double> numbers(const QJsonArray& arr, const QString& field) {
+    QVector<double> out;
+    out.reserve(arr.size());
+    for (const auto& v : arr) {
+        if (const std::optional<double> d = number_of(entry_value(v, field)))
+            out.append(*d);
+    }
+    return out;
 }
 
 QJsonValue first(const QJsonArray& arr) {
@@ -33,37 +60,36 @@ int length(const QJsonArray& arr) {
     return arr.size();
 }
 
-double sum(const QJsonArray& arr, const QString& field) {
-    double s = 0;
-    for (const auto& v : arr)
-        s += extract_double(v, field);
-    return s;
+std::optional<double> sum(const QJsonArray& arr, const QString& field) {
+    const QVector<double> n = numbers(arr, field);
+    if (n.isEmpty() && !arr.isEmpty())
+        return std::nullopt; // a misspelt field is not a total of 0
+    return std::accumulate(n.cbegin(), n.cend(), 0.0);
 }
 
-double min(const QJsonArray& arr, const QString& field) {
-    double m = std::numeric_limits<double>::max();
-    for (const auto& v : arr)
-        m = std::min(m, extract_double(v, field));
-    return arr.isEmpty() ? 0.0 : m;
+std::optional<double> min(const QJsonArray& arr, const QString& field) {
+    const QVector<double> n = numbers(arr, field);
+    return n.isEmpty() ? std::nullopt : std::optional<double>(*std::min_element(n.cbegin(), n.cend()));
 }
 
-double max(const QJsonArray& arr, const QString& field) {
-    double m = std::numeric_limits<double>::lowest();
-    for (const auto& v : arr)
-        m = std::max(m, extract_double(v, field));
-    return arr.isEmpty() ? 0.0 : m;
+std::optional<double> max(const QJsonArray& arr, const QString& field) {
+    const QVector<double> n = numbers(arr, field);
+    return n.isEmpty() ? std::nullopt : std::optional<double>(*std::max_element(n.cbegin(), n.cend()));
 }
 
-double average(const QJsonArray& arr, const QString& field) {
-    return arr.isEmpty() ? 0.0 : sum(arr, field) / arr.size();
+std::optional<double> average(const QJsonArray& arr, const QString& field) {
+    const QVector<double> n = numbers(arr, field);
+    if (n.isEmpty())
+        return std::nullopt;
+    return std::accumulate(n.cbegin(), n.cend(), 0.0) / static_cast<double>(n.size());
 }
 
 QJsonArray unique(const QJsonArray& arr, const QString& field) {
     QJsonArray result;
-    QSet<QString> seen;
+    QSet<QByteArray> seen;
     for (const auto& v : arr) {
-        QString key = field.isEmpty() ? (v.isString() ? v.toString() : QString::number(v.toDouble()))
-                                      : (v.isObject() ? v.toObject().value(field).toString() : v.toString());
+        // Compared as JSON text: read as plain text, every number in `field` was the same empty string.
+        const QByteArray key = QJsonDocument(QJsonArray{entry_value(v, field)}).toJson(QJsonDocument::Compact);
         if (!seen.contains(key)) {
             seen.insert(key);
             result.append(v);
@@ -91,41 +117,50 @@ QJsonArray filter_by(const QJsonArray& arr, const QString& field, const QJsonVal
 }
 
 QJsonArray sort_by(const QJsonArray& arr, const QString& field, bool ascending) {
-    QVector<QJsonValue> vec;
-    for (const auto& v : arr)
-        vec.append(v);
-    std::sort(vec.begin(), vec.end(), [&](const QJsonValue& a, const QJsonValue& b) {
-        double da = extract_double(a, field);
-        double db = extract_double(b, field);
-        return ascending ? da < db : da > db;
+    struct Entry {
+        QJsonValue item;
+        int rank; // 0 a number, 1 text, 2 nothing to sort by
+        double number;
+        QString text;
+    };
+    std::vector<Entry> entries;
+    entries.reserve(static_cast<size_t>(arr.size()));
+    for (const auto& v : arr) {
+        const QJsonValue key = entry_value(v, field);
+        const std::optional<double> number = number_of(key);
+        const int rank = number ? 0 : key.isString() ? 1 : 2;
+        entries.push_back({v, rank, number.value_or(0.0), key.toString()});
+    }
+    std::stable_sort(entries.begin(), entries.end(), [ascending](const Entry& a, const Entry& b) {
+        if (a.rank != b.rank)
+            return a.rank < b.rank;
+        const Entry& low = ascending ? a : b;
+        const Entry& high = ascending ? b : a;
+        return a.rank == 0 ? low.number < high.number : a.rank == 1 && low.text < high.text;
     });
     QJsonArray result;
-    for (const auto& v : vec)
-        result.append(v);
+    for (const Entry& e : entries)
+        result.append(e.item);
     return result;
 }
 
 QJsonArray returns(const QJsonArray& prices) {
+    const QVector<double> p = numbers(prices);
     QJsonArray result;
-    for (int i = 1; i < prices.size(); ++i) {
-        double prev = prices[i - 1].toDouble();
-        double curr = prices[i].toDouble();
-        result.append(prev != 0.0 ? (curr - prev) / prev : 0.0);
-    }
+    for (qsizetype i = 1; i < p.size(); ++i)
+        result.append(p[i - 1] != 0.0 ? QJsonValue((p[i] - p[i - 1]) / p[i - 1]) : QJsonValue());
     return result;
 }
 
-double volatility(const QJsonArray& prices) {
-    QJsonArray rets = returns(prices);
+std::optional<double> volatility(const QJsonArray& prices, double periods_per_year) {
+    const QVector<double> rets = numbers(returns(prices));
     if (rets.size() < 2)
-        return 0.0;
-    double mean = average(rets, {});
+        return std::nullopt;
+    const double mean = std::accumulate(rets.cbegin(), rets.cend(), 0.0) / static_cast<double>(rets.size());
     double sum_sq = 0;
-    for (const auto& r : rets) {
-        double diff = r.toDouble() - mean;
-        sum_sq += diff * diff;
-    }
-    return std::sqrt(sum_sq / (rets.size() - 1)) * std::sqrt(252.0); // annualized
+    for (const double r : rets)
+        sum_sq += (r - mean) * (r - mean);
+    return std::sqrt(sum_sq / static_cast<double>(rets.size() - 1)) * std::sqrt(periods_per_year);
 }
 
 } // namespace ArrayExt
@@ -185,7 +220,8 @@ QString to_symbol(const QString& s) {
 namespace NumberExt {
 
 double round(double v, int decimals) {
-    double factor = std::pow(10.0, decimals);
+    // A double holds 15 digits; far more decimals than that overflowed the factor and gave no number at all.
+    double factor = std::pow(10.0, std::clamp(decimals, -15, 15));
     return std::round(v * factor) / factor;
 }
 
@@ -216,11 +252,11 @@ QString format_currency(double v, const QString& currency) {
 }
 
 QString format_percent(double v, int decimals) {
-    return QString::number(v * 100.0, 'f', decimals) + "%";
+    return QString::number(v * 100.0, 'f', std::clamp(decimals, 0, 15)) + "%";
 }
 
-double calculate_return(double old_val, double new_val) {
-    return old_val != 0.0 ? (new_val - old_val) / old_val : 0.0;
+std::optional<double> calculate_return(double old_val, double new_val) {
+    return old_val != 0.0 ? std::optional<double>((new_val - old_val) / old_val) : std::nullopt;
 }
 
 } // namespace NumberExt
@@ -275,6 +311,10 @@ QJsonObject merge(const QJsonObject& a, const QJsonObject& b) {
 // ── Extension Dispatcher ───────────────────────────────────────────────
 
 QJsonValue call_extension(const QString& method, const QJsonValue& target, const QJsonValue& arg) {
+    const auto number = [](const std::optional<double>& d) {
+        return d ? QJsonValue(*d) : QJsonValue(QJsonValue::Undefined);
+    };
+
     // Array methods
     if (target.isArray()) {
         QJsonArray arr = target.toArray();
@@ -288,17 +328,17 @@ QJsonValue call_extension(const QString& method, const QJsonValue& target, const
         if (method == "length")
             return ArrayExt::length(arr);
         if (method == "sum")
-            return ArrayExt::sum(arr, field);
+            return number(ArrayExt::sum(arr, field));
         if (method == "min")
-            return ArrayExt::min(arr, field);
+            return number(ArrayExt::min(arr, field));
         if (method == "max")
-            return ArrayExt::max(arr, field);
+            return number(ArrayExt::max(arr, field));
         if (method == "average")
-            return ArrayExt::average(arr, field);
+            return number(ArrayExt::average(arr, field));
         if (method == "returns")
             return QJsonValue(ArrayExt::returns(arr));
         if (method == "volatility")
-            return ArrayExt::volatility(arr);
+            return number(ArrayExt::volatility(arr, arg.toDouble() > 0 ? arg.toDouble() : 252.0)); // volatility(52)
         if (method == "unique")
             return QJsonValue(ArrayExt::unique(arr, field));
         if (method == "pluck")
@@ -360,7 +400,7 @@ QJsonValue call_extension(const QString& method, const QJsonValue& target, const
             return ObjectExt::has_field(obj, arg.toString());
     }
 
-    return QJsonValue(QJsonValue::Undefined); // unknown method for this value type
+    return QJsonValue(QJsonValue::Undefined); // unknown helper for this value type
 }
 
 } // namespace fincept::workflow

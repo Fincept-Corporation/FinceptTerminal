@@ -5,6 +5,7 @@
 #include "core/symbol/SymbolGroup.h"
 #include "screens/common/ISectionLinked.h"
 #include "screens/common/IStatefulScreen.h"
+#include "screens/crypto_trading/CryptoTicketMath.h"
 #include "screens/crypto_trading/CryptoTypes.h"
 #include "trading/TradingTypes.h"
 
@@ -22,6 +23,7 @@
 #include <QWidget>
 
 #include <atomic>
+#include <functional>
 
 namespace fincept::trading {
 class ExchangeSession;
@@ -78,9 +80,11 @@ class CryptoTradingScreen : public QWidget, public IStatefulScreen, public IGrou
     void on_symbol_selected(const QString& symbol);
     void on_mode_toggled();
     void on_api_clicked();
+    void on_ladder_submitted(const QString& side, const QVector<crypto::Rung>& rungs, double sl, double tp);
     void on_order_submitted(const QString& side, const QString& order_type, double qty, double price, double stop_price,
                             double sl, double tp);
-    void on_cancel_order(const QString& order_id, const QString& order_symbol);
+    /// `kind`: the LIVE list the order is in (open_order_kind); empty in PAPER.
+    void on_cancel_order(const QString& order_id, const QString& order_symbol, const QString& kind);
     void on_cancel_all_orders();                   // CANCEL ALL (live + paper)
     void on_close_all_positions();                 // SQUARE OFF ALL (live + paper)
     void on_close_position(const QString& symbol); // close a single position
@@ -98,6 +102,8 @@ class CryptoTradingScreen : public QWidget, public IStatefulScreen, public IGrou
     void refresh_market_info();
     void refresh_candles();
     void refresh_live_data();
+    /// The same after an order or a cancel: the orders in other markets are read again, too.
+    void refresh_live_account();
     void update_clock();
 
   private:
@@ -136,9 +142,8 @@ class CryptoTradingScreen : public QWidget, public IStatefulScreen, public IGrou
 
     // ── Exchange routing ──────────────────────────────────────────────────
     // The session of the exchange THIS screen shows. Every call names it (or,
-    // on a worker, the exchange id captured on the UI thread); nothing reads
-    // ExchangeService's process-wide "current exchange", which another window
-    // or a later switch can change under a pending order.
+    // on a worker, the exchange id captured on the UI thread): a later switch
+    // must not change where a pending order goes.
     trading::ExchangeSession* session() const;
 
     /// Where a LIVE action goes and as whom, captured when the user acts.
@@ -154,18 +159,89 @@ class CryptoTradingScreen : public QWidget, public IStatefulScreen, public IGrou
     /// another exchange, PAPER, another pair, other API keys.
     bool live_context_current(const LiveContext& ctx, QString* why) const;
 
+    // ── PAPER orders ──
+    /// A paper ticket as it was pressed. A price may have to be fetched before it is booked;
+    /// nothing below is read from the screen again after that.
+    struct PaperTicket {
+        QString portfolio_id;
+        QString exchange;
+        QString symbol;
+        QString side;       // "buy" | "sell"
+        QString order_type; // "market" | "limit" | "stop" | "stop_limit"
+        double qty = 0.0;
+        double price = 0.0;
+        double stop_price = 0.0;
+        double sl = 0.0;
+        double tp = 0.0;
+        bool reduce_only = false;
+        int leverage = 0; // of a contract; 0 = spot, which has none
+        QString source;   // who pressed it (audit)
+    };
+    /// The ticket as it stands: account, pair, reduce-only, leverage, who pressed it.
+    PaperTicket paper_ticket(const QString& side, const QString& order_type) const;
+    /// False, with the reason on the ticket or in a message, when this account cannot take the order.
+    bool paper_ticket_allowed(const PaperTicket& ticket);
+    /// Sets the pair's FX factor from a real rate before any cash is booked (never 1:1). False, with the reason on
+    /// the ticket, while there is none.
+    bool paper_ticket_fx(const PaperTicket& ticket);
+    /// Places a limit or stop order with its bracket; the engine refuses by throwing.
+    void place_paper_resting(const PaperTicket& ticket);
+    void submit_paper_order(const PaperTicket& ticket);
+    void submit_paper_ladder(PaperTicket ticket, const QVector<crypto::Rung>& rungs);
+    /// EventBus "paper_trading.liquidated": the engine closed a position whose margin was used up.
+    void on_paper_liquidated(const QVariantMap& event);
+    /// `market_price`: what a market order fills at (unused for the resting types).
+    void book_paper_order(const PaperTicket& ticket, double market_price);
+    /// Audits a refusal the paper engine never saw. `reason` is plain English.
+    void audit_paper_refusal(const PaperTicket& ticket, const QString& reason) const;
+    /// SQUARE OFF ALL (empty symbol) or one position, at prices of now.
+    void close_paper_positions(const QString& only_symbol);
+    void book_paper_closes(const QString& only_symbol, const QHash<QString, double>& prices, const QString& error);
+    /// Books one close; the reason when it could not be.
+    QString book_paper_close(const trading::PtPosition& position, double price, const QString& source);
+    /// Hands `done` a price of each symbol that is at most kPaperPriceMaxAgeMs old: the
+    /// streamed one, else one asked from this screen's exchange now. Symbols without one are
+    /// missing from the map and `error` says why, when the exchange did. GUI thread; `done`
+    /// runs there too, at once when every streamed price will do, never after the screen died.
+    using PricesCallback = std::function<void(const QHash<QString, double>& prices, const QString& error)>;
+    void with_current_prices(const QStringList& symbols, const PricesCallback& done);
+    /// What the paper account holds in the pair on screen, for the ticket.
+    void push_paper_holdings(const QVector<trading::PtPosition>& positions);
+
     // ── LIVE orders: prepare (nothing sent) -> confirm exactly that -> place ──
     void submit_live_order(const LiveContext& ctx, const QJsonObject& args);
     void confirm_and_place(const LiveContext& ctx, const QJsonObject& args, const QJsonObject& prepared);
     void report_order_outcome(const LiveContext& ctx, const QJsonObject& args, const QJsonObject& prepared,
                               const QJsonObject& reply);
-    void look_up_unconfirmed_order(const LiveContext& ctx, const QString& symbol, const QString& token, int attempt);
+    /// An order whose outcome is unknown, as find_order needs it.
+    struct UnconfirmedOrder {
+        QString symbol;
+        QString token;     // the ticket's client order token
+        QString client_id; // the client order id that was sent with it
+        bool is_stop = false;
+    };
+    void look_up_unconfirmed_order(const LiveContext& ctx, const UnconfirmedOrder& order, int attempt);
     QString order_confirm_text(const LiveContext& ctx, const QJsonObject& prepared) const;
+    // CANCEL ORDERS: what the exchange lists now (stops and trigger orders included, and
+    // what it did not list), confirmed, then cancelled one by one.
+    void confirm_cancel_orders(const LiveContext& ctx, const QString& scope, const QJsonObject& in_scope,
+                               const QJsonObject& all);
+    void cancel_orders(const LiveContext& ctx, const QJsonArray& orders, const QStringList& gaps);
     // Close / square off: fetch the positions fresh, prepare each reduce-only
     // close, list them in one confirmation, then place exactly those.
     void close_live_positions(const QString& only_symbol);
+    /// What a LIVE order of this ticket is asked for as. Empty, with the reason on the ticket, when the market is not
+    /// an exact one.
+    QJsonObject live_order_args(const QString& side, const QString& order_type, double qty, double price,
+                                double stop_price, double sl, double tp);
+    void submit_live_ladder(const LiveContext& ctx, const QVector<QJsonObject>& args);
+    /// One question for all orders of a ladder. True = place them.
+    bool confirm_ladder(const QString& text, int count, bool live);
+    /// Several LIVE orders the user has confirmed together, sent one after the other. Closes go on after a refusal;
+    /// a ladder ends there, and after an order nobody has confirmed: what is left is named as not sent.
+    enum class BatchKind { Close, Ladder };
     void place_prepared_batch(const LiveContext& ctx, const QVector<QJsonObject>& args,
-                              const QVector<QJsonObject>& prepared, const QString& title);
+                              const QVector<QJsonObject>& prepared, BatchKind kind);
     void warm_live_session(); // build the authenticated client + markets when LIVE is armed
     void on_market_choice(const QString& symbol);
     void connect_session_signals(); // ws_failed / ws_state_changed of this screen's session
@@ -195,6 +271,12 @@ class CryptoTradingScreen : public QWidget, public IStatefulScreen, public IGrou
     void reset_market_panes();
     /// The live stream is down (`message` = why) or back (""): chart + book states.
     void report_live_feed(const QString& message);
+    /// The pill: live, connecting, stalled (up, but no prices arrive) or offline.
+    void show_feed_pill();
+    /// Why prices stopped although the stream is up, or which of the pair's channels did.
+    void show_feed_notices();
+    /// The line next to the pill ("" hides it); `detail` goes into its tooltip.
+    void show_feed_message(const QString& message, const QString& severity, const QString& detail = QString());
     /// The exchange's API-key state (none / stored but unreadable / present) to the bottom panel.
     void push_key_state();
     /// The fee schedule of the pair on screen, when FEES / MARKET wants it and it
@@ -261,9 +343,10 @@ class CryptoTradingScreen : public QWidget, public IStatefulScreen, public IGrou
     // The market selected_symbol_ resolves to on exchange_id_ (the daemon's one
     // resolver) and what may be sent there. UI thread only.
     crypto::ResolvedMarket market_;
-    // A LIVE cancel-all / close / square-off is running: a second press must
-    // not send a second set of orders (UI thread only).
+    // A cancel-all / close / square-off is running: a second press must not send a
+    // second set of orders (UI thread only).
     bool account_action_busy_ = false;
+    qint64 live_balance_at_ms_ = 0; // when the ticket's LIVE balance was last read
     // Idempotency for a repeated ticket after an unknown outcome: the same
     // ticket pressed again within 10 minutes reuses the client order id, so an
     // exchange that enforces unique ids rejects a duplicate.
@@ -274,6 +357,17 @@ class CryptoTradingScreen : public QWidget, public IStatefulScreen, public IGrou
     // Async fetch guards
     std::atomic<bool> candles_fetching_{false};
     std::atomic<int> live_inflight_{0}; // counts async_fetch_live_* tasks still running
+
+    // LIVE orders: those of the market on screen are read on every round, the whole account's now and
+    // then — that takes several requests, some of them expensive.
+    struct AccountOrders {
+        QString account; // the exchange and the key they are of
+        QJsonArray rows;
+        QStringList gaps;
+        qint64 at_ms = 0; // 0 = read on the next round
+    };
+    AccountOrders account_orders_;
+    static constexpr qint64 kAccountOrdersMs = 60'000;
     std::atomic<bool> paper_bookkeeping_in_flight_{false};
 
     // Startup gate — ensures daemon-dependent fetches fire exactly once,
@@ -283,7 +377,7 @@ class CryptoTradingScreen : public QWidget, public IStatefulScreen, public IGrou
     // WS/REST mode edge detection — when WS transitions online we stop REST
     // polling; when it drops we restart it. tri-state: -1 = unknown.
     int last_ws_state_ = -1;
-    int last_ws_status_label_state_ = -1; // separate from last_ws_state_ since update_clock is 1Hz
+    int last_ws_status_label_state_ = -1; // the pill's FeedPill value (update_clock is 1Hz); -1 = redraw it
     void apply_feed_mode(bool ws_connected);
 
     QStringList watchlist_symbols_ = {

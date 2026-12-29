@@ -9,6 +9,7 @@
 // the detail views put above their content.
 #pragma once
 
+#include "core/i18n/CatalogTexts.h"
 #include "screens/portfolio/PortfolioTypes.h"
 #include "services/portfolio/PortfolioAllocation.h"
 #include "ui/formatting/DateFormat.h"
@@ -161,15 +162,30 @@ inline bool has_foreign_holdings(const portfolio::PortfolioSummary& s) {
 
 /// Whether the views split unrealised P&L into price and FX parts: the user's
 /// setting (Settings > Currency & Number Format, on by default) and a book that
-/// holds something in a foreign currency.
+/// holds something in a foreign currency. Not with cost at today's rate: that P&L has no FX part.
 inline bool fx_split_shown(const portfolio::PortfolioSummary& s) {
-    return uf::FormatSettings::instance().fx_pnl_split() && has_foreign_holdings(s);
+    return uf::FormatSettings::instance().fx_pnl_split() && !s.cost_at_spot && has_foreign_holdings(s);
+}
+
+/// "" unless the unrealised P&L of this book leaves currency moves out because the user has costs
+/// shown at today's rate; then the line that says so.
+inline QString cost_at_spot_line(const portfolio::PortfolioSummary& s) {
+    if (!s.cost_at_spot || !has_foreign_holdings(s))
+        return {};
+    return tr_pf("Cost at today's exchange rates: what currencies did since the purchases is not in this P&L "
+                 "(Portfolio Settings).");
 }
 
 /// Why a holding's FX P&L is "—" (fx_pnl NaN): its cost has no trade-date rate.
 inline QString fx_pnl_unknown_reason() {
-    return tr_pf("Cost converted at today's rate: the trade-date FX rate is unknown, so the P&L cannot be split "
-                 "into price and FX parts. Record the FX rate on the BUY rows to enable it.");
+    return tr_pf("The FX rate of the purchase day is not known, so the cost is converted at today's rate and what the "
+                 "currency did since then is not in the P&L. Record the FX rate on the BUY rows to add it.");
+}
+inline QString fx_pnl_unknown_reason(const portfolio::HoldingWithQuote& h) {
+    return h.paid_in.isEmpty()
+               ? fx_pnl_unknown_reason()
+               : tr_pf("Paid for in %1: what the currencies did is part of the P&L and cannot be split off.")
+                     .arg(h.paid_in);
 }
 
 /// "≈ " when a converted total rests on a stale FX rate (R3: marked in the figure
@@ -214,6 +230,14 @@ inline QString incomplete_line(const portfolio::PortfolioSummary& s) {
     if (missing > 0)
         t += QStringLiteral(". ") + tr_pf("Totals, weights and risk cover the valued positions only.");
     return t;
+}
+
+/// The kind of a ledger row ("BUY", "DIVIDEND") in the user's language: the words of the transactions table.
+inline QString txn_label(const QString& type) {
+    const QString key = type.trimmed().toUpper();
+    return portfolio::txn::is_valid_type(key)
+               ? QCoreApplication::translate("fincept::screens::PortfolioTxnPanel", key.toUtf8().constData())
+               : type;
 }
 
 // ── Allocation vocabulary ────────────────────────────────────────────────────
@@ -293,13 +317,16 @@ inline QString slice_label(portfolio::AllocationDimension d, const QString& key)
     }
     if (d == AD::Currency)
         return QStringLiteral("%1 — %2").arg(key, ui::formatting::currency_name(key));
+    if (d == AD::Sector || d == AD::Industry || d == AD::Country)
+        return i18n::catalog_text(key); // the names of the data source
     return key;
 }
 
 // ── Notice strip ─────────────────────────────────────────────────────────────
 /// One-line state strip for the top of a detail view: loading, incomplete
 /// valuation (warning), error with a RETRY button, or hidden. No Q_OBJECT —
-/// connect to retry_button()->clicked.
+/// connect to retry_button()->clicked. add_button() gives a notice its own choices;
+/// their owner shows and hides them.
 class PortfolioNoticeBar : public QFrame {
   public:
     enum class Kind { Hidden, Info, Loading, Warning, Error };
@@ -334,6 +361,12 @@ class PortfolioNoticeBar : public QFrame {
     void clear() { set_notice(Kind::Hidden, {}); }
     Kind kind() const { return kind_; }
     QPushButton* retry_button() const { return retry_; }
+    QPushButton* add_button(const QString& text) {
+        auto* b = new QPushButton(text, this);
+        b->setCursor(Qt::PointingHandCursor);
+        layout()->addWidget(b);
+        return b;
+    }
     QLabel* label() const { return text_; }
 
   private:

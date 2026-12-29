@@ -190,6 +190,17 @@ class TestNewsNlp : public QObject {
         QCOMPARE(news_tags::normalize_company_name(QStringLiteral("HSBC Holdings plc")), QStringLiteral("HSBC"));
     }
 
+    void symbol_of_a_company_name() {
+        // An alert on one listing of a company is matched to the listing the news is tagged with.
+        auto dict = news_tags::SymbolDictionary::builtin();
+        QCOMPARE(dict.symbol_for_name(QStringLiteral("Infosys Limited")), QStringLiteral("INFY.NS"));
+        QCOMPARE(dict.symbol_for_name(QStringLiteral("Apple Inc.")), QStringLiteral("AAPL"));
+        QCOMPARE(dict.symbol_for_name(QStringLiteral("Quillonix Holdings plc")), QString());
+        QCOMPARE(dict.symbol_for_name(QString()), QString());
+        dict.add_symbol(QStringLiteral("QLX.L"), QStringLiteral("Quillonix Holdings plc"), true);
+        QCOMPARE(dict.symbol_for_name(QStringLiteral("QUILLONIX HOLDINGS PLC")), QStringLiteral("QLX.L"));
+    }
+
     // ── Analytics ───────────────────────────────────────────────────────────
     void velocity() {
         const qint64 now = 1'800'000'000;
@@ -259,6 +270,33 @@ class TestNewsNlp : public QObject {
         QCOMPARE(rows[1].previous, 2);
         QCOMPARE(news_analytics::change_pct(rows[1].current, rows[1].previous), 0.0);
         QVERIFY(std::isnan(news_analytics::change_pct(3, 0)));
+    }
+
+    void tickers_fold_into_their_sectors() {
+        const auto row = [](const char* key, int mentions, int scored, double mean) {
+            news_analytics::TrendRow r;
+            r.key = QLatin1String(key);
+            r.current = mentions;
+            r.scored = scored;
+            r.mean_score = mean;
+            return r;
+        };
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const auto f = news_analytics::fold(
+            {row("AAPL", 5, 4, 0.5), row("XOM", 6, 2, -0.2), row("MSFT", 3, 1, -0.5), row("ZZZZ", 4, 4, 0.9),
+             row("SAP.DE", 2, 0, nan)},
+            {{"AAPL", "Technology"}, {"MSFT", "Technology"}, {"SAP.DE", "Technology"}, {"XOM", "Energy"}});
+        QCOMPARE(f.total, 20);
+        QCOMPARE(f.covered, 16); // ZZZZ's sector is not known
+        QCOMPARE(f.rows.size(), 2);
+        QCOMPARE(f.rows[0].key, QStringLiteral("Technology"));
+        QCOMPARE(f.rows[0].current, 10);
+        QCOMPARE(f.rows[0].scored, 5);
+        QVERIFY(std::abs(f.rows[0].mean_score - 0.3) < 1e-9); // (4 x 0.5 + 1 x -0.5) / 5
+        QCOMPARE(f.rows[1].current, 6);
+        QVERIFY(news_analytics::fold({}, {}).rows.isEmpty());
+        QVERIFY(std::isnan(
+            news_analytics::fold({row("SAP.DE", 2, 0, nan)}, {{"SAP.DE", "Technology"}}).rows[0].mean_score));
     }
 };
 

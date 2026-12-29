@@ -119,7 +119,7 @@ void CreateAgentPanel::setup_connections() {
         test_btn_->setText(tr("RUN TEST"));
         if (r.success) {
             // Streamed as plain text; the finished answer is rendered markdown.
-            agent_result::show_markdown(test_result_, r.response);
+            agent_result::show_markdown(test_result_, r.display_text());
             test_status_lbl_->setText(tr("Done in %1").arg(agent_result::duration(r.execution_time_ms)));
             test_status_lbl_->setStyleSheet(
                 QString("color:%1;font-size:" + fincept::ui::fonts::px(-4) + "px;padding:2px 0;").arg(ui::colors::SUCCESS()));
@@ -139,7 +139,7 @@ void CreateAgentPanel::setup_connections() {
         test_btn_->setText(tr("RUN TEST"));
         if (r.success) {
             // Streamed as plain text; the finished answer is rendered markdown.
-            agent_result::show_markdown(test_result_, r.response);
+            agent_result::show_markdown(test_result_, r.display_text());
             test_status_lbl_->setText(tr("Done in %1").arg(agent_result::duration(r.execution_time_ms)));
             test_status_lbl_->setStyleSheet(
                 QString("color:%1;font-size:" + fincept::ui::fonts::px(-4) + "px;padding:2px 0;").arg(ui::colors::SUCCESS()));

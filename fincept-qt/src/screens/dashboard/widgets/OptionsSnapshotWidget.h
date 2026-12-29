@@ -16,11 +16,18 @@
 //     is keyed per underlying, not per expiry, so it alternates between expiries
 //     whenever the F&O screen drives a different expiry of the same underlying.
 //
-// Double-click opens the F&O screen.
+// An underlying of an exchange outside the US and India ("^TWII", "SAP.DE") needs no broker: its chain
+// comes from that exchange's own data, once a day or 15 minutes late, through FreeOptionChainService
+// (its 5-minute memory; asked when the tile appears and on refresh).
 //
-// Config (persisted): { "underlying": "NIFTY", "broker": "" }   ("" = auto)
+// Double-click opens the F&O screen, for such an underlying the Derivatives screen.
+//
+// Config (persisted): { "underlying": "NIFTY", "broker": "" }   ("" = auto). Without a config
+// the underlying is the first of the user's market (MarketProfile::option_underlyings, else the first
+// index its exchange lists options on); a market without option chains shows that it is not covered.
 
 #include "screens/dashboard/widgets/BaseWidget.h"
+#include "services/options/FreeOptionChainService.h"
 
 #include <QDate>
 #include <QString>
@@ -53,7 +60,10 @@ class OptionsSnapshotWidget : public BaseWidget {
 
     /// Pick broker + expiry for the configured underlying, then subscribe.
     /// Ends in subscribe_series() or a set_error() that says what to do.
-    void resolve_and_subscribe();
+    void resolve_and_subscribe(bool force = false);
+    /// The chain of underlying_ (the home exchange's first index when empty) from its own exchange.
+    void load_exchange_chain(const QString& country, bool force);
+    void show_exchange_chain(const services::options::market::FreeChain& chain);
     /// Instruments for `broker` are in memory: read its expiries and subscribe.
     void resolve_expiry(const QString& broker);
     /// Pick the nearest live expiry out of `expiries` and subscribe to it.
@@ -71,7 +81,7 @@ class OptionsSnapshotWidget : public BaseWidget {
     void update_header();
 
     // ── Config ──
-    QString underlying_ = QStringLiteral("NIFTY");
+    QString underlying_; ///< empty where the user's market has no option chains
     QString broker_cfg_; ///< "" = auto
 
     // ── Resolved series (empty while unresolved) ──
@@ -91,6 +101,10 @@ class OptionsSnapshotWidget : public BaseWidget {
     QDate cached_expiry_date_;
     /// Broker whose instrument download we are waiting for (refresh_done re-resolves).
     QString waiting_instruments_for_;
+
+    bool on_exchange_ = false; ///< load_exchange_chain() serves the tile
+    quint64 exchange_req_ = 0;
+    QString exchange_note_; ///< source, date and price basis of the values on screen
 
     int gen_ = 0;                  ///< bumped on every resolve / config change — drops stale async callbacks
     bool live_ = false;            ///< tile visible — subscriptions wanted

@@ -194,6 +194,21 @@ def _info_attempts(symbol):
     return lambda: dict(fy.info(symbol))
 
 
+# What fy.company_multiples() corrects and this script shows.
+_UNIT_SENSITIVE = ("priceToBook", "bookValue", "enterpriseValue", "priceToSalesTrailing12Months",
+                   "enterpriseToRevenue", "enterpriseToEbitda")
+
+
+def _corrected_multiples(budget, symbol, info):
+    """The multiples Yahoo gets wrong for receipts, share classes and statements in another currency
+    (a few cached requests for a foreign company, none for most others). Without an answer in time
+    they are unknown, never Yahoo's mixed figures."""
+    try:
+        return budget.call("multiples of " + symbol, lambda: fy.company_multiples(symbol, info), 0.5 * budget.per_call)
+    except Exception:
+        return dict.fromkeys(_UNIT_SENSITIVE)
+
+
 def _quote_overlay(target, quote, fields):
     """Copy the live quote's values over the day-old profile's: fields = {target key: quote key}.
     Only finite numbers (prices / caps > 0) replace a value."""
@@ -491,6 +506,10 @@ def _profile(run):
         return {"error": "No market data found for %s - check the symbol" % T}
     sec.ms = (time.monotonic() - t0) * 1000.0
     run.info = info = dict(info)
+    corrected = _corrected_multiples(b, T, info)
+    info.update(corrected)
+    if corrected and all(v is None for v in corrected.values()):
+        sec.extra.append("Valuation ratios need this company's balance sheet and an exchange rate, which did not arrive.")
 
     company = {
         "ticker": T,
@@ -543,7 +562,8 @@ def _profile(run):
         "payout_ratio": _safe_float(info.get("payoutRatio")),
         "trailing_eps": _safe_float(info.get("trailingEps")),
         "forward_eps": _safe_float(info.get("forwardEps")),
-        "shares_outstanding": _safe_float(info.get("sharesOutstanding")),
+        # The whole company: Yahoo's sharesOutstanding counts one share class.
+        "shares_outstanding": _safe_float(fy.quoted_shares(info)),
         "float_shares": _safe_float(info.get("floatShares")),
     }
     # The profile is the day's (shared cache); price, day change and market cap come from the
@@ -729,6 +749,21 @@ def _trade_price(text, shares, value):
     return (lo + hi) / 2.0
 
 
+def _open_market(trades, since):
+    """What insiders bought and sold at the market from `since` (YYYY-MM-DD) on. Yahoo's own 6-month table
+    counts awards and option exercises as purchases: Apple's 11 "purchases" of 2026 hold not one buy."""
+    recent = [t for t in trades if t["date"] >= since and t["kind"] in ("buy", "sell")]
+    priced = [t for t in recent if t["currency"] and t["value"] > 0]
+    return {
+        "open_buys": sum(1 for t in recent if t["kind"] == "buy"),
+        "open_sells": sum(1 for t in recent if t["kind"] == "sell"),
+        "open_unpriced": len(recent) - len(priced),
+        "buy_value": sum((t["value"] for t in priced if t["kind"] == "buy"), 0.0),
+        "sell_value": sum((t["value"] for t in priced if t["kind"] == "sell"), 0.0),
+        "currency": priced[0]["currency"] if priced else "",
+    }
+
+
 def _section_insiders(run, sec):
     roster = run.attr(sec, "insider_roster_holders")
     # Older yfinance releases call the roster `insider_holders` (checked on the class: hasattr on
@@ -773,7 +808,7 @@ def _section_insiders(run, sec):
         df = trades_df
         if "Start Date" in df.columns:
             df = df.sort_values("Start Date", ascending=False, kind="stable")
-        for _, row in df.head(60).iterrows():
+        for _, row in df.iterrows():
             date = _day(row.get("Start Date"))
             if not date:
                 continue
@@ -819,14 +854,12 @@ def _section_insiders(run, sec):
                 "total_insider_shares": rows.get("Total Insider Shares Held", (0.0, 0))[0],
             }
     if summary or trades:
-        since = (datetime.now(timezone.utc) - timedelta(days=182)).strftime("%Y-%m-%d")
-        recent = [t for t in trades if t["date"] >= since and t["currency"]]
         if not summary:
             summary = {"window": "6m", "purchases_shares": 0.0, "purchases_count": 0, "sales_shares": 0.0,
                        "sales_count": 0, "net_shares": 0.0, "net_pct": 0.0, "total_insider_shares": 0.0}
-        summary["buy_value"] = sum((t["value"] for t in recent if t["kind"] == "buy"), 0.0)
-        summary["sell_value"] = sum((t["value"] for t in recent if t["kind"] == "sell"), 0.0)
-        summary["currency"] = recent[0]["currency"] if recent else ""
+        since = (datetime.now(timezone.utc) - timedelta(days=182)).strftime("%Y-%m-%d")
+        summary.update(_open_market(trades, since))
+    trades = trades[:60]  # the list on screen; the summary above counted all of them
 
     sec.data.update({"insider_holders": holders, "insider_transactions": trades, "insider_summary": summary})
     sec.count = len(holders) if holders else len(trades)
@@ -965,7 +998,8 @@ def _section_peers(run, sec):
 
     def one(pt):
         try:
-            return pt, run.budget.call_retry("peer " + pt, _info_attempts(pt), half, half), ""
+            pi = run.budget.call_retry("peer " + pt, _info_attempts(pt), half, half)
+            return pt, {**pi, **_corrected_multiples(run.budget, pt, pi)}, ""
         except _Skipped as exc:
             return pt, None, exc.kind
         except Exception:

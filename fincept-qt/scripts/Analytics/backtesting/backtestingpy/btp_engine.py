@@ -37,6 +37,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
+from base.broker_bars import describe
 import btp_strategies as ST
 
 ENGINE = 'backtestingpy'
@@ -295,39 +296,6 @@ class Data:
     network_calls: int = 0
 
 
-def _broker_frames(candles: Dict[str, Any], symbols: List[str]) -> Optional[Dict[str, Any]]:
-    """Frames from broker candles the host injected - only when they cover every symbol asked for."""
-    import pandas as pd
-    if not isinstance(candles, dict) or not candles:
-        return None
-
-    def canon(s):
-        s = str(s or '').strip().upper()
-        if ':' in s:
-            s = s.split(':', 1)[1] or s
-        for suf in ('.NS', '.BO'):
-            if s.endswith(suf):
-                s = s[:-len(suf)]
-        return s
-    by = {canon(k): v for k, v in candles.items()}
-    out = {}
-    for sym in symbols:
-        rows = by.get(canon(sym))
-        if not rows:
-            return None
-        idx = pd.to_datetime([int(r['t']) for r in rows], unit='s')
-        f = pd.DataFrame({'Open': [float(r.get('o', r['c'])) for r in rows],
-                          'High': [float(r.get('h', r['c'])) for r in rows],
-                          'Low': [float(r.get('l', r['c'])) for r in rows],
-                          'Close': [float(r['c']) for r in rows],
-                          'Volume': [float(r.get('v', 0) or 0) for r in rows]}, index=idx).sort_index()
-        f = f[~f.index.duplicated(keep='last')]
-        if len(f) < 5:
-            return None
-        out[sym] = f
-    return out
-
-
 def synthetic_frame(symbol: str, start: str, end: str):
     """Deterministic random-walk OHLCV (only when the user ticked 'Allow synthetic data')."""
     import pandas as pd
@@ -370,26 +338,15 @@ def clean_frame(f, symbol: str, warnings: List[Dict[str, Any]]):
 
 def load_data(spec: Spec, req: Dict[str, Any], benchmark: Optional[str] = None) -> Data:
     """The traded symbol's bars (+ the benchmark) in ONE price-store call."""
-    from base.price_store import get_bars, normalize_symbol
-    warnings: List[Dict[str, Any]] = []
+    from base.broker_bars import load_bars
+    from base.price_store import normalize_symbol
     sym = spec.symbol
     bench = normalize_symbol(benchmark) if benchmark else None
-    broker = _broker_frames(req.get('brokerCandles') or {}, [sym])
-    if broker is not None:
-        src = f"broker:{req.get('brokerDataSource') or 'broker'}"
-        f = clean_frame(broker[sym], sym, warnings)
-        frames = {sym: f}
-        if bench and bench != sym:
-            b = get_bars([bench], spec.start, spec.end, interval=spec.interval, progress=False)
-            frames.update(b.frames)
-        prov = {sym: {'bars': len(f), 'firstBar': str(f.index[0])[:10], 'lastBar': str(f.index[-1])[:10],
-                      'source': src}}
-        return Data(frame=f, frames=frames, provenance=prov, warnings=warnings, source=src)
-    want = [sym] + ([bench] if bench and bench != sym else [])
     try:
-        res = get_bars(want, spec.start, spec.end, interval=spec.interval)
+        res = load_bars(req, [sym], bench, spec.start, spec.end, spec.interval)
     except ValueError as e:
         raise EngineInputError(str(e))
+    warnings: List[Dict[str, Any]] = list(res.warnings)
     f = res.frames.get(sym)
     if f is None or len(f) < 2:
         reason = str(res.errors.get(sym) or 'fewer than 2 bars in the period')
@@ -409,7 +366,7 @@ def load_data(spec: Spec, req: Dict[str, Any], benchmark: Optional[str] = None) 
     frames = {sym: f}
     if bench and bench in res.frames:
         frames[bench] = res.frames[bench]
-    return Data(frame=f, frames=frames, provenance=res.provenance, warnings=warnings,
+    return Data(frame=f, frames=frames, provenance=res.provenance, warnings=warnings, source=res.source,
                 network_calls=res.network_calls)
 
 
@@ -593,7 +550,7 @@ def assumptions_block(spec: Spec, data: Data) -> Dict[str, Any]:
     if data.synthetic:
         src = 'SYNTHETIC random-walk prices (user opted in) - results have NO market meaning'
     elif data.source.startswith('broker:'):
-        src = f'Broker candles ({data.source[7:]})'
+        src = describe(data.source)
     else:
         src = 'Yahoo Finance via the Fincept price cache (split/dividend-adjusted prices; trade prices are not ' \
               'historical quotes)'
@@ -826,7 +783,7 @@ def _robust_meta(out: Dict[str, Any], spec: Spec, data: Data, req: Dict[str, Any
         else 'custom strategy code sizes its own orders', 'leverage': spec.leverage, 'shares': 'whole',
         'riskFreeRate': rf, 'riskFreeSource': 'request',
         'dataSource': ('SYNTHETIC random-walk prices (user opted in)' if data.synthetic else
-                       (f'Broker candles ({data.source[7:]})' if data.source.startswith('broker:') else
+                       (describe(data.source) if data.source.startswith('broker:') else
                         'Yahoo Finance via the Fincept price cache (split/dividend-adjusted prices)')),
         'objectiveNote': f'Objectives use the request\'s risk-free rate ({rf * 100:.2f}% a year) as a constant; '
                          f'Sharpe = mean excess bar return / std x sqrt(bars per year) (base.metrics).',

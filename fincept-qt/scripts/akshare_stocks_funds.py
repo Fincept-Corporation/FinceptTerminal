@@ -13,7 +13,8 @@ from datetime import datetime, timedelta
 # safe_call: one akshare call -> {success, data, columns, count} or a plain-English error.
 # run_endpoint_table: the CLI (get_all_endpoints / <endpoint> [field=value ...]) printing one
 # JSON line through fincept_json (NaN -> null) with akshare's own prints kept off stdout.
-from akshare_screen_args import call_first_with_rows, china_today, recent_weekdays, run_endpoint_table, safe_call
+from akshare_screen_args import (call_first_with_rows, china_today, days_ago, recent_weekdays,
+                                 run_endpoint_table, safe_call)
 
 try:
     import akshare as ak
@@ -74,11 +75,11 @@ def get_stock_concept_fund_flow_hist(symbol="人工智能"):
 
 # ==================== BLOCK TRADE (大宗交易) ====================
 
-def get_stock_dzjy_mrmx(symbol="A股", start_date="2024-01-01", end_date="2024-12-31"):
+def get_stock_dzjy_mrmx(symbol="A股", start_date=days_ago(30, "%Y-%m-%d"), end_date=days_ago(fmt="%Y-%m-%d")):
     """Get block trade buy-sell details"""
     return safe_call(ak.stock_dzjy_mrmx, symbol=symbol, start_date=start_date, end_date=end_date)
 
-def get_stock_dzjy_mrtj(start_date="2024-01-01", end_date="2024-12-31"):
+def get_stock_dzjy_mrtj(start_date=days_ago(30, "%Y-%m-%d"), end_date=days_ago(fmt="%Y-%m-%d")):
     """Get block trade daily statistics"""
     return safe_call(ak.stock_dzjy_mrtj, start_date=start_date, end_date=end_date)
 
@@ -101,7 +102,7 @@ def get_stock_dzjy_yybph(symbol="买入"):
 
 # ==================== LHB (龙虎榜) ====================
 
-def get_stock_lhb_detail_em(start_date="20240101", end_date="20241231"):
+def get_stock_lhb_detail_em(start_date=days_ago(30), end_date=days_ago()):
     """Get LHB detail (EastMoney)"""
     return safe_call(ak.stock_lhb_detail_em, start_date=start_date, end_date=end_date)
 

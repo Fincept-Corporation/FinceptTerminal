@@ -1,5 +1,7 @@
 #include "screens/screener/ScreenerResultsModel.h"
 
+#include "core/i18n/CatalogTexts.h"
+#include "core/i18n/MessageTexts.h"
 #include "ui/formatting/FormatWidgets.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
@@ -48,7 +50,8 @@ QString by_unit(double v, const QString& unit) {
         return sfmt::placeholder();
     if (unit == QLatin1String("pct"))
         return percent(v, false);
-    if (unit == QLatin1String("price") || unit == QLatin1String("per_share"))
+    if (unit == QLatin1String("price") || unit == QLatin1String("per_share") ||
+        unit == QLatin1String("listing_per_share"))
         return price(v);
     if (unit == QLatin1String("mcap") || unit == QLatin1String("money") || unit == QLatin1String("shares"))
         return compact(v);
@@ -109,8 +112,86 @@ void ScreenerResultsModel::apply_headers() {
     while (all.size() < kBaseColumnCount)
         all.append(QString());
     for (const auto& c : extra_)
-        all.append(c.label.toUpper());
+        all.append(i18n::catalog_text(c.label).toUpper());
     set_headers(all);
+}
+
+// ── Currencies ────────────────────────────────────────────────────────────────
+
+QString ScreenerResultsModel::unit_of(int col) const {
+    if (col == ColPrice)
+        return QStringLiteral("price");
+    if (col == ColMarketCap)
+        return QStringLiteral("mcap");
+    const int i = col - kBaseColumnCount;
+    return i >= 0 && i < extra_.size() ? extra_[i].unit : QString();
+}
+
+double ScreenerResultsModel::value_of(const services::ScreenerRow& r, int col) const {
+    if (col == ColPrice)
+        return r.price;
+    if (col == ColMarketCap)
+        return r.market_cap;
+    const int i = col - kBaseColumnCount;
+    return i >= 0 && i < extra_.size() ? r.fields.value(extra_[i].id, services::ScreenerRow::kMissing)
+                                       : services::ScreenerRow::kMissing;
+}
+
+bool ScreenerResultsModel::is_mixed(int col) const {
+    return col >= 0 && col < currencies_.size() && currencies_[col].mixed();
+}
+
+int ScreenerResultsModel::column_of(const QString& field) const {
+    if (field == QLatin1String("price"))
+        return ColPrice;
+    if (field == QLatin1String("market_cap"))
+        return ColMarketCap;
+    for (int i = 0; i < extra_.size(); ++i)
+        if (extra_[i].id == field)
+            return kBaseColumnCount + i;
+    return -1;
+}
+
+QStringList ScreenerResultsModel::currencies_to_compare() const {
+    QStringList out;
+    for (const auto& c : currencies_)
+        if (c.mixed())
+            for (const QString& code : c.codes)
+                if (!out.contains(code))
+                    out.append(code);
+    return out;
+}
+
+void ScreenerResultsModel::set_rates(const QHash<QString, double>& rates) {
+    if (rates == rates_)
+        return;
+    rates_ = rates;
+    if (rowCount() > 0)
+        emit dataChanged(index(0, 0), index(rowCount() - 1, columnCount() - 1), {SortRole});
+}
+
+QString ScreenerResultsModel::money_text(const services::ScreenerRow& r, int col) const {
+    namespace sfmt = ui::formatting;
+    const double v = value_of(r, col);
+    const QString unit = unit_of(col);
+    const QString bare = screener_format::by_unit(v, unit);
+    if (!is_mixed(col) || std::isnan(v))
+        return bare;
+    const QString code = services::screener_money::currency_of(r, unit);
+    if (code.isEmpty())
+        return bare + QStringLiteral(" ?");
+    const bool per_share = unit.endsWith(QLatin1String("per_share"));
+    return sfmt::money_in_column(v, code, /*column_mixed=*/true,
+                                 per_share ? sfmt::Compact::None : sfmt::Compact::FromSettings,
+                                 per_share ? sfmt::price_decimals(v) : -1);
+}
+
+QVariant ScreenerResultsModel::money_key(const services::ScreenerRow& r, int col) const {
+    const double v = value_of(r, col);
+    return number_or_invalid(col < currencies_.size() ? services::screener_money::sort_value(
+                                                            v, services::screener_money::currency_of(r, unit_of(col)),
+                                                            currencies_[col], rates_)
+                                                      : v);
 }
 
 void ScreenerResultsModel::set_result(const QVector<services::ScreenerRow>& rows,
@@ -122,9 +203,27 @@ void ScreenerResultsModel::set_result(const QVector<services::ScreenerRow>& rows
         // A row diff would compare old rows through the NEW column set; start clean instead.
         clear();
         extra_ = extra;
+    }
+    QVector<services::screener_money::Currencies> currencies(kBaseColumnCount + extra_.size());
+    for (int col = 0; col < currencies.size(); ++col)
+        if (services::screener_money::is_money(unit_of(col)))
+            currencies[col] = services::screener_money::currencies_of(
+                rows, unit_of(col), [this, col](const services::ScreenerRow& r) { return value_of(r, col); });
+    if (!same_columns || currencies != currencies_) {
+        clear(); // the same row can now read differently
+        currencies_ = currencies;
         apply_headers();
     }
     upsert(rows);
+}
+
+void ScreenerResultsModel::set_new_symbols(const QSet<QString>& symbols, const QString& tooltip) {
+    if (new_symbols_ == symbols && new_tooltip_ == tooltip)
+        return;
+    new_symbols_ = symbols;
+    new_tooltip_ = tooltip;
+    if (rowCount() > 0)
+        emit dataChanged(index(0, ColSymbol), index(rowCount() - 1, ColSymbol));
 }
 
 bool ScreenerResultsModel::is_numeric_column(int col) const {
@@ -143,13 +242,22 @@ bool ScreenerResultsModel::is_numeric_column(int col) const {
 }
 
 QVariant ScreenerResultsModel::headerData(int section, Qt::Orientation o, int role) const {
+    if (o == Qt::Horizontal && role == Qt::DisplayRole && section >= 0 && section < currencies_.size() &&
+        section != ColPrice) { // the price's currency has a column of its own
+        const QString title = LiveTableModel::headerData(section, o, role).toString();
+        const QString code = currencies_[section].only();
+        return code.isEmpty() ? title : ui::formatting::header(title, code);
+    }
     if (o == Qt::Horizontal && role == Qt::ToolTipRole) {
-        if (section >= 0 && section < kBaseColumnCount)
-            return section < base_tooltips_.size() ? QVariant(base_tooltips_.at(section)) : QVariant();
         const int i = section - kBaseColumnCount;
-        if (i >= 0 && i < extra_.size())
-            return extra_[i].description;
-        return {};
+        QString tip = section >= 0 && section < base_tooltips_.size() ? base_tooltips_.at(section)
+                      : i >= 0 && i < extra_.size()                   ? i18n::message_text(extra_[i].description)
+                                                                      : QString();
+        if (is_mixed(section))
+            tip += (tip.isEmpty() ? QString() : QStringLiteral("\n")) +
+                   model_tr("In several currencies: sorted by what the figures are worth at today's exchange rates. "
+                            "A figure whose currency or rate is not known comes last.");
+        return tip.isEmpty() ? QVariant() : QVariant(tip);
     }
     if (o == Qt::Horizontal && role == Qt::TextAlignmentRole)
         return int((is_numeric_column(section) ? Qt::AlignRight : Qt::AlignLeft) | Qt::AlignVCenter);
@@ -158,15 +266,15 @@ QVariant ScreenerResultsModel::headerData(int section, Qt::Orientation o, int ro
 
 QVariant ScreenerResultsModel::cell(const services::ScreenerRow& r, int col, int role) const {
     if (role == SearchRole)
-        return col == ColSymbol ? QVariant(r.symbol + QLatin1Char(' ') + r.name + QLatin1Char(' ') + r.sector +
-                                           QLatin1Char(' ') + r.industry)
+        return col == ColSymbol ? QVariant(QStringList{r.symbol, r.name, r.sector, i18n::catalog_text(r.sector),
+                                                       r.industry, i18n::catalog_text(r.industry)}
+                                               .join(QLatin1Char(' ')))
                                 : QVariant();
     if (role == Qt::TextAlignmentRole)
         return int((is_numeric_column(col) ? Qt::AlignRight : Qt::AlignLeft) | Qt::AlignVCenter);
     if (col < kBaseColumnCount)
         return base_cell(r, col, role);
-    const int i = col - kBaseColumnCount;
-    return i < extra_.size() ? extra_cell(r, extra_[i], role) : QVariant();
+    return col - kBaseColumnCount < extra_.size() ? extra_cell(r, col, role) : QVariant();
 }
 
 QVariant ScreenerResultsModel::base_cell(const services::ScreenerRow& r, int col, int role) const {
@@ -174,11 +282,13 @@ QVariant ScreenerResultsModel::base_cell(const services::ScreenerRow& r, int col
     switch (col) {
         case ColSymbol:
             if (role == Qt::DisplayRole)
-                return r.symbol;
+                return new_symbols_.contains(r.symbol) ? tr("%1  NEW").arg(r.symbol) : r.symbol;
             if (role == SortRole)
                 return text_or_invalid(r.symbol);
+            if (role == Qt::ToolTipRole)
+                return new_symbols_.contains(r.symbol) ? QVariant(new_tooltip_) : QVariant();
             if (role == Qt::ForegroundRole)
-                return QColor(ui::colors::INFO());
+                return QColor(new_symbols_.contains(r.symbol) ? ui::colors::AMBER() : ui::colors::INFO());
             if (role == Qt::FontRole) {
                 QFont f;
                 f.setBold(true); // resolved against the view font, so only the weight changes
@@ -191,13 +301,13 @@ QVariant ScreenerResultsModel::base_cell(const services::ScreenerRow& r, int col
             if (role == SortRole)
                 return text_or_invalid(r.name);
             if (role == Qt::ToolTipRole)
-                return r.industry.isEmpty() ? r.name : r.name + QLatin1Char('\n') + r.industry;
+                return r.industry.isEmpty() ? r.name : r.name + QLatin1Char('\n') + i18n::catalog_text(r.industry);
             return {};
         case ColPrice:
             if (role == Qt::DisplayRole)
                 return fmt::price(r.price);
             if (role == SortRole)
-                return number_or_invalid(r.price);
+                return money_key(r, col);
             if (role == Qt::ToolTipRole && !std::isnan(r.price))
                 return fmt::price(r.price) + QLatin1Char(' ') + r.currency;
             return {};
@@ -226,9 +336,9 @@ QVariant ScreenerResultsModel::base_cell(const services::ScreenerRow& r, int col
             return {};
         case ColMarketCap:
             if (role == Qt::DisplayRole)
-                return fmt::compact(r.market_cap);
+                return money_text(r, col);
             if (role == SortRole)
-                return number_or_invalid(r.market_cap);
+                return money_key(r, col);
             if (role == Qt::ToolTipRole && !std::isnan(r.market_cap))
                 return exact(r.market_cap) + QLatin1Char(' ') + r.market_cap_currency;
             return {};
@@ -242,11 +352,11 @@ QVariant ScreenerResultsModel::base_cell(const services::ScreenerRow& r, int col
             return {};
         case ColSector:
             if (role == Qt::DisplayRole)
-                return r.sector.isEmpty() ? QStringLiteral("—") : r.sector;
+                return r.sector.isEmpty() ? QStringLiteral("—") : i18n::catalog_text(r.sector);
             if (role == SortRole)
-                return text_or_invalid(r.sector);
+                return text_or_invalid(i18n::catalog_text(r.sector));
             if (role == Qt::ToolTipRole)
-                return r.industry;
+                return i18n::catalog_text(r.industry);
             return {};
         case ColExchange:
             if (role == Qt::DisplayRole)
@@ -269,25 +379,27 @@ QVariant ScreenerResultsModel::base_cell(const services::ScreenerRow& r, int col
     }
 }
 
-QVariant ScreenerResultsModel::extra_cell(const services::ScreenerRow& r, const services::ScreenerColumn& c,
-                                          int role) const {
-    const double v = r.fields.value(c.id, services::ScreenerRow::kMissing);
+QVariant ScreenerResultsModel::extra_cell(const services::ScreenerRow& r, int col, int role) const {
+    const services::ScreenerColumn& c = extra_[col - kBaseColumnCount];
+    const double v = value_of(r, col);
     const bool is_signed = is_signed_metric(c);
     switch (role) {
         case Qt::DisplayRole:
-            return is_signed ? screener_format::percent(v, true) : screener_format::by_unit(v, c.unit);
+            return is_signed ? screener_format::percent(v, true) : money_text(r, col);
         case ScreenerResultsModel::SortRole:
-            return number_or_invalid(v);
+            return money_key(r, col);
         case Qt::ForegroundRole:
             return is_signed ? signed_colour(v) : QVariant();
         case Qt::ToolTipRole:
             if (std::isnan(v))
                 return {};
-            if (c.unit == QLatin1String("money") || c.unit == QLatin1String("per_share"))
-                return screener_format::fixed(v, 2) + QLatin1Char(' ') +
-                       (r.financial_currency.isEmpty() ? r.currency : r.financial_currency);
-            if (c.unit == QLatin1String("mcap"))
-                return exact(v) + QLatin1Char(' ') + r.currency;
+            if (services::screener_money::is_money(c.unit)) {
+                const QString code = services::screener_money::currency_of(r, c.unit);
+                return screener_format::fixed(v, 2) +
+                       (code.isEmpty()
+                            ? QStringLiteral(" (") + model_tr("Yahoo does not say in which currency") + QLatin1Char(')')
+                            : QLatin1Char(' ') + code);
+            }
             return screener_format::fixed(v, 4);
         default:
             return {};

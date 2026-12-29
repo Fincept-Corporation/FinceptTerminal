@@ -1,7 +1,9 @@
 #include "screens/watchlist/WatchlistDetailPane.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
+#include "screens/common/MoveCheckStrip.h"
 #include "screens/watchlist/WatchlistColumns.h"
 #include "services/equity/EquityResearchService.h"
 #include "services/markets/MarketDataService.h"
@@ -248,6 +250,9 @@ void WatchlistDetailPane::build_ui() {
     });
     bl->addWidget(chart_);
 
+    move_check_ = new MoveCheckStrip(body_);
+    bl->addWidget(move_check_);
+
     tiles_ = new ui::KpiStrip(body_);
     // Two columns at the default pane width: a range ("2,686.00–4,000.00") needs ~150 px.
     tiles_->set_min_tile_width(150);
@@ -388,8 +393,17 @@ void WatchlistDetailPane::set_row(const WatchlistRowState* row) {
         series_ = -1;
         chart_->set_state(ui::ChartState::Loading);
         load_timer_->start();
+        move_check_->clear();
+        refresh_year();
     }
     update_row(*row);
+}
+
+void WatchlistDetailPane::refresh_year() {
+    if (!year_source_)
+        return;
+    if (const auto bars = year_source_(symbol_))
+        move_check_->set_bars(*bars);
 }
 
 void WatchlistDetailPane::update_row(const WatchlistRowState& row) {
@@ -397,6 +411,7 @@ void WatchlistDetailPane::update_row(const WatchlistRowState& row) {
         return;
     update_header(row);
     update_tiles(row);
+    move_check_->set_quote(row.quote, row.has_quote && !(model_ && model_->is_stale(row)));
     if (!notes_dirty_ && !notes_->hasFocus() && notes_->toPlainText() != row.stock.notes) {
         setting_notes_ = true;
         notes_->setPlainText(row.stock.notes);
@@ -422,11 +437,11 @@ void WatchlistDetailPane::update_header(const WatchlistRowState& row) {
     if (row.has_quote && !row.quote.exchange_name.isEmpty())
         bits << row.quote.exchange_name;
     if (row.has_info && !row.info.sector.isEmpty())
-        bits << row.info.sector;
+        bits << i18n::catalog_text(row.info.sector);
     const QString full_name = bits.join(QStringLiteral(" · "));
     static_cast<WldElideLabel*>(name_label_)->set_full_text(full_name);
     name_label_->setToolTip(row.has_info && !row.info.industry.isEmpty()
-                                ? QStringLiteral("%1\n%2").arg(full_name, row.info.industry)
+                                ? QStringLiteral("%1\n%2").arg(full_name, i18n::catalog_text(row.info.industry))
                                 : full_name);
     if (!model_)
         return;
@@ -542,7 +557,7 @@ void WatchlistDetailPane::load_chart() {
     else
         topic = services::MarketDataService::performance_history_topic(symbol_); // shared with the table
     if (topic == chart_topic_ && series_ >= 0) {
-        chart_->set_active_preset(preset_);
+        draw_series();
         return;
     }
     auto& hub = datahub::DataHub::instance();
@@ -572,25 +587,37 @@ void WatchlistDetailPane::apply_history(const QString& topic, const QVariant& va
         if (p.timestamp <= 0 || !(p.close > 0))
             continue;
         xs.append(static_cast<double>(p.timestamp) * 1000.0);
-        ys.append(p.close);
+        ys.append(p.as_traded().close);
     }
-    chart_->clear();
-    series_ = -1;
+    chart_xs_ = xs;
+    chart_ys_ = ys;
     if (ys.size() < 2) {
+        chart_->clear();
+        series_ = -1;
         chart_->set_state(ui::ChartState::Empty, tr("No price history for this range"));
         return;
     }
+    draw_series();
+    chart_->set_state(ui::ChartState::Ready);
+}
+
+void WatchlistDetailPane::draw_series() {
     ui::TimeSeriesChart::SeriesSpec spec;
     spec.name = symbol_;
-    spec.xs = xs;
-    spec.ys = ys;
+    spec.xs = chart_xs_;
+    spec.ys = chart_ys_;
     spec.style = ui::TimeSeriesChart::Style::Area;
-    spec.color = ys.last() >= ys.first() ? ui::ChartColorRole::Positive : ui::ChartColorRole::Negative;
-    series_ = chart_->add_series(spec);
-    chart_->set_export_name(symbol_ + QLatin1Char('_') + preset_);
-    chart_->set_state(ui::ChartState::Ready);
     const bool intraday = preset_ == QLatin1String("1D") || preset_ == QLatin1String("5D");
-    chart_->set_active_preset(intraday || preset_ == QLatin1String("5Y") ? QString() : preset_);
+    const auto draw = [&](ui::ChartColorRole color) {
+        chart_->clear();
+        spec.color = color;
+        series_ = chart_->add_series(spec);
+        chart_->set_active_preset(intraday || preset_ == QLatin1String("5Y") ? QString() : preset_);
+    };
+    draw(ui::ChartColorRole::Positive); // where the range begins is known once it is drawn
+    if (!services::rose_since(chart_xs_, chart_ys_, chart_->x_from()))
+        draw(ui::ChartColorRole::Negative);
+    chart_->set_export_name(symbol_ + QLatin1Char('_') + preset_);
 }
 
 void WatchlistDetailPane::load_news() {

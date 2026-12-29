@@ -7,17 +7,28 @@
 // quote feed (QuoteData) has no currency field, so prices are shown as plain
 // numbers — the convention on professional terminals.
 
+#include "ui/formatting/FormatSettings.h"
+
 #include <QLocale>
 #include <QString>
 
+#include <algorithm>
 #include <cmath>
 
 namespace fincept::screens::widgets::dash_fmt {
 
-/// Grouped "1,234.56" formatting independent of the OS locale.
+/// Grouped by thousands ("1,234.56") with the separators of Settings > Currency & Number Format:
+/// "1.234,56" in Jakarta, Berlin and Sao Paulo.
 inline QString grouped(double v, int decimals) {
     static const QLocale kLocale(QLocale::English, QLocale::UnitedStates);
-    return kLocale.toString(v, 'f', decimals);
+    QString s = kLocale.toString(v, 'f', decimals);
+    const QLocale user = ui::formatting::FormatSettings::instance().locale();
+    const QString point = user.decimalPoint(), comma = user.groupSeparator();
+    if (point == QLatin1String(".") && comma == QLatin1String(","))
+        return s;
+    s.replace(QLatin1Char(','), QLatin1Char('\x01'));
+    s.replace(QLatin1Char('.'), point);
+    return s.replace(QLatin1Char('\x01'), comma);
 }
 
 /// Decimals a price needs: FX rates (Yahoo "=X") keep pips, sub-unit prices
@@ -38,6 +49,19 @@ inline QString price(double v, const QString& symbol = {}) {
     if (!std::isfinite(v) || v <= 0.0)
         return QStringLiteral("--");
     return grouped(v, price_decimals(v, symbol));
+}
+
+/// A price somebody set (a limit, a stop), with every decimal it has, up to 8: 1.08505 is not 1.09.
+inline QString level(double v, const QString& symbol = {}) {
+    if (!std::isfinite(v) || v <= 0.0)
+        return QStringLiteral("--");
+    int decimals = price_decimals(v, symbol);
+    for (; decimals < 8; ++decimals) {
+        const double scaled = v * std::pow(10.0, decimals);
+        if (std::abs(scaled - std::round(scaled)) <= std::max(1e-6, scaled * 1e-12))
+            break;
+    }
+    return grouped(v, decimals);
 }
 
 /// A signed absolute change in the price's own decimals ("+1,234.50").

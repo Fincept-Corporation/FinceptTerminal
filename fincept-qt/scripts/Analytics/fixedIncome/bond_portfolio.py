@@ -388,7 +388,9 @@ class CashFlowMatching:
                 continue
             best = min(candidates, key=lambda b: d - b['maturity'])
             f = best['frequency']
-            final_cf = best['face_value'] + (best['face_value'] * best['coupon_rate'] / f if f else 0.0)
+            # With the coupons this same bond pays earlier in the period.
+            final_cf = (best['face_value'] + (best['face_value'] * best['coupon_rate'] / f if f else 0.0)
+                        + coupons_between(best, 1.0, prev_d, d))
             units = need / final_cf
             cost = units * best['price']
             purchased.append((best, units))

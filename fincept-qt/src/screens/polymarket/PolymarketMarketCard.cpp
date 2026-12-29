@@ -1,5 +1,6 @@
 #include "screens/polymarket/PolymarketMarketCard.h"
 
+#include "services/prediction/MarketFigures.h"
 #include "ui/theme/Theme.h"
 
 #include <QFontMetrics>
@@ -199,7 +200,34 @@ void PolymarketMarketCardDelegate::paint(QPainter* painter, const QStyleOptionVi
     const QFontMetrics price_fm(price_font);
     const int pitch = card_bar_pitch();
     const int bars_to_draw = qMin(2, outcomes.size());
-    if (bars_to_draw >= 1) {
+    if (evt && sub_market_count > 1) {
+        // Several questions under one title: the two likeliest by name. The YES and NO of one of
+        // them would read as the event's own.
+        const auto chance = [&pres](const PredictionMarket& m) { return pres.display_probability(m, 0); };
+        const QVector<int> order = likeliest_markets(*evt, chance);
+        painter->setFont(price_font);
+        for (int i = 0; i < 2; ++i) {
+            const PredictionMarket& m = evt->markets[order[i]];
+            QString label = market_label(m);
+            if (!m.outcomes.isEmpty() &&
+                m.outcomes.first().name.compare(QLatin1String("yes"), Qt::CaseInsensitive) != 0)
+                label += QStringLiteral(" · ") + m.outcomes.first().name; // "Saints" of Saints against Bears
+            const QString more =
+                i == 1 && sub_market_count > 2 ? tr("  +%1 more").arg(sub_market_count - 2) : QString();
+            const QString price = pres.format_price(chance(m));
+            const int price_w = price_fm.horizontalAdvance(price);
+            const int name_w = w - price_w - 12 - price_fm.horizontalAdvance(more);
+            const QString name = price_fm.elidedText(label, Qt::ElideRight, name_w);
+            const QColor color = is_closed ? QColor(colors::TEXT_DIM()) : i == 0 ? pres.accent : colors::chart_color(i);
+            painter->setPen(color);
+            painter->drawText(x, y, name_w, pitch, Qt::AlignLeft | Qt::AlignVCenter, name);
+            painter->drawText(x + w - price_w, y, price_w, pitch, Qt::AlignRight | Qt::AlignVCenter, price);
+            painter->setPen(QColor(colors::TEXT_DIM()));
+            painter->drawText(x + price_fm.horizontalAdvance(name), y, price_fm.horizontalAdvance(more) + 2, pitch,
+                              Qt::AlignLeft | Qt::AlignVCenter, more);
+            y += pitch;
+        }
+    } else if (bars_to_draw >= 1) {
         // Wide enough for the longest price either style prints: "100.0¢", or a
         // contract price with its currency unit per the user's settings ("USD 1.00").
         const int label_w = qMax(56, qMax(price_fm.horizontalAdvance(QStringLiteral("100.0¢")),

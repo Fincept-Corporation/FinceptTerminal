@@ -82,6 +82,8 @@ class GeopoliticsScreen : public QWidget, public IStatefulScreen, public fincept
     void set_auto_refresh(bool on);
     void retranslateUi();
     void rebuild_legend(const QVector<services::geo::UniqueCategory>& cats);
+    /// Legend heading: counts of the page on screen, or of the whole feed once the paid list is loaded.
+    void update_count_scope();
     /// Colour the status-bar label (one stylesheet for every state).
     void set_status_color(const QString& color);
     /// Fetch one page of events (3 credits) through the Monitor's AutoLoadPane.

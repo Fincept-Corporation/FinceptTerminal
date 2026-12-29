@@ -2,23 +2,35 @@
 NBER Data Fetcher
 Fetches NBER (National Bureau of Economic Research) business cycle dates,
 macroeconomic datasets, and public-use datasets.
+
+Commands:
+  cycles
+  recession [start_date] [end_date]
+  macro <series_id> [start_year] [end_year]
+  datasets
+  cps [year] [variable]
+  unemployment [start_date] [end_date]
 """
 import sys
 import json
-import os
 import requests
-from typing import Dict, Any, Optional, List
+from typing import Any, Dict, List, Tuple
 
-API_KEY = os.environ.get('NBER_API_KEY', '')
+import fincept_connector as fc
+
 BASE_URL = "https://data.nber.org/data"
+MACROHISTORY_URL = "https://data.nber.org/databases/macrohistory"
+# FRED's public download of a series (no key).
+FRED_CSV = "https://fred.stlouisfed.org/graph/fredgraph.csv"
 
 session = requests.Session()
 adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=3)
 session.mount('https://', adapter)
 session.mount('http://', adapter)
 
+# The committee's own table, complete to December 2026: used when FRED's monthly indicator cannot be read.
 NBER_BUSINESS_CYCLES = [
-    {"peak": "1857-06", "trough": "1858-12", "expansion_months": None, "contraction_months": 18, "recession": "1857-1858"},
+    {"peak": "1857-06", "trough": "1858-12", "expansion_months": 30, "contraction_months": 18, "recession": "1857-1858"},
     {"peak": "1860-10", "trough": "1861-06", "expansion_months": 22, "contraction_months": 8, "recession": "1860-1861"},
     {"peak": "1865-04", "trough": "1867-12", "expansion_months": 46, "contraction_months": 32, "recession": "1865-1867"},
     {"peak": "1869-06", "trough": "1870-12", "expansion_months": 18, "contraction_months": 18, "recession": "1869-1870"},
@@ -93,82 +105,134 @@ NBER_DATASETS = {
     },
 }
 
+# Ids and titles as the NBER lists them (contents/chapterNN.html); the chapter is the first two digits.
 NBER_MACROHISTORY_SERIES = {
-    "m04001": "Corporate bond yields",
-    "m04002": "High-grade railroad bond yields",
-    "m04003": "State and local bonds",
-    "m06006": "Wholesale prices",
-    "m08023": "Index of factory employment",
-    "m01011a": "Commercial paper rates, 60-90 days",
-    "m01011b": "Call money rates",
-    "m12017": "Industrial production",
-    "m15014": "Exports, total",
-    "m15015": "Imports, total",
+    "m13035": "Yields on corporate bonds, highest rating, 1919-1968",
+    "m13019": "American railroad bond yields, high grade, 1857-1937",
+    "m13023": "Yields of high grade municipal bonds, 1900-1967",
+    "m13002": "Commercial paper rates, New York City, 1857-1971",
+    "m13001": "Call money rates, mixed collateral, 1857-1970",
+    "m04048c": "Wholesale prices, Bureau of Labor Statistics, 1913-1968",
+    "m04128": "Consumer price index, all items, 1913-1970",
+    "m08005": "Factory employment, 1889-1923",
+    "m08292c": "Unemployment rate, 1947-1966",
+    "m01175": "Production of manufactures, total, 1919-1969",
+    "m07023": "Total exports, 1866-1969",
+    "m07028": "Total imports, 1866-1969",
+    "a08166": "Gross national product in 1929 prices, 1919-1955",
 }
 
 
-def _make_request(endpoint: str, params: Dict = None) -> Any:
-    url = f"{BASE_URL}/{endpoint}" if not endpoint.startswith('http') else endpoint
+def _fred_csv(series_id: str, start: str = "") -> List[Tuple[str, float]]:
+    """[(YYYY-MM-DD, value)] of a FRED series from its public download. Raises RequestException."""
+    params = {"id": series_id}
+    if start:
+        params["cosd"] = start
+    response = session.get(FRED_CSV, params=params, timeout=30)
+    response.raise_for_status()
+    out = []
+    for line in response.text.splitlines()[1:]:
+        date, _, value = line.strip().partition(",")
+        number = fc.number(value)
+        if len(date) == 10 and isinstance(number, (int, float)):
+            out.append((date, number))
+    return out
+
+
+def _months(date: str) -> int:
+    return int(date[:4]) * 12 + int(date[5:7]) - 1
+
+
+def _month(count: int) -> str:
+    return f"{count // 12}-{count % 12 + 1:02d}"
+
+
+def _cycles_from_indicator(flags: List[Tuple[str, float]]) -> List[Dict]:
+    """Peaks and troughs from the monthly indicator (1 from the month after a peak through the trough).
+    A run of ones that reaches the last month has no announced trough yet."""
+    names = {c["peak"]: c["recession"] for c in NBER_BUSINESS_CYCLES}
+    cycles: List[Dict] = []
+    # The series opens in the recession that ended in December 1854, whose peak is not dated
+    first = next((i for i, (_, flag) in enumerate(flags) if not flag), len(flags))
+    trough = _months(flags[max(first - 1, 0)][0]) if flags else 0
+    peak = None
+    for i, (date, flag) in enumerate(flags[first:], first):
+        month = _months(date)
+        if flag and peak is None:
+            peak = month - 1
+        if peak is not None and (not flag or i == len(flags) - 1):
+            end = month - 1 if not flag else None
+            name = _month(peak)[:4] + (f"-{_month(end)[:4]}" if end is not None and end // 12 != peak // 12 else "")
+            cycles.append({"peak": _month(peak), "trough": _month(end) if end is not None else None,
+                           "expansion_months": peak - trough,
+                           "contraction_months": end - peak if end is not None else None,
+                           "recession": names.get(_month(peak), name)})
+            trough, peak = end, None
+    return cycles
+
+
+def _cycles() -> Tuple[List[Dict], str]:
+    """(cycles, up to which month they are known). Read off FRED's NBER indicator, so a newly dated
+    turning point shows up by itself; the built-in table when FRED cannot be read."""
     try:
-        response = session.get(url, params=params, timeout=30)
-        response.raise_for_status()
-        return response.json()
-    except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}: {str(e)}"}
-    except requests.exceptions.RequestException as e:
-        return {"error": f"Request failed: {str(e)}"}
-    except (json.JSONDecodeError, ValueError) as e:
-        return {"error": f"JSON decode error: {str(e)}"}
+        flags = _fred_csv("USREC")
+        cycles = _cycles_from_indicator(flags)
+        if len(cycles) >= len(NBER_BUSINESS_CYCLES):
+            return cycles, flags[-1][0][:7]
+    except requests.exceptions.RequestException:
+        pass
+    return NBER_BUSINESS_CYCLES, "2026-12"
+
+
+def _average(cycles: List[Dict], field: str) -> float:
+    values = [c[field] for c in cycles if c[field] is not None]
+    return round(sum(values) / len(values), 1)
 
 
 def get_business_cycle_dates() -> Dict:
-    avg_expansion = sum(c["expansion_months"] for c in NBER_BUSINESS_CYCLES if c["expansion_months"]) / len([c for c in NBER_BUSINESS_CYCLES if c["expansion_months"]])
-    avg_contraction = sum(c["contraction_months"] for c in NBER_BUSINESS_CYCLES if c["contraction_months"]) / len([c for c in NBER_BUSINESS_CYCLES if c["contraction_months"]])
-    post_wwii = [c for c in NBER_BUSINESS_CYCLES if c["peak"] >= "1945"]
-    avg_expansion_post_wwii = sum(c["expansion_months"] for c in post_wwii if c["expansion_months"]) / len([c for c in post_wwii if c["expansion_months"]])
-    avg_contraction_post_wwii = sum(c["contraction_months"] for c in post_wwii if c["contraction_months"]) / len([c for c in post_wwii if c["contraction_months"]])
+    cycles, known_to = _cycles()
+    # As the NBER counts them: the cycles after the trough of October 1945
+    post_wwii = [c for c in cycles if c["peak"] > "1945-10"]
     # From the dated cycles, not a literal: the last entry is either a completed cycle (expansion since
     # its trough) or an announced peak without a trough yet (recession since that peak).
-    latest = NBER_BUSINESS_CYCLES[-1]
-    latest_trough = latest["trough"] or next((c["trough"] for c in reversed(NBER_BUSINESS_CYCLES) if c["trough"]), None)
+    latest = cycles[-1]
+    latest_trough = latest["trough"] or next((c["trough"] for c in reversed(cycles) if c["trough"]), None)
     current_status = (f"Expansion since the {latest['trough']} trough (no later NBER-dated peak)" if latest["trough"]
                       else f"Recession since the {latest['peak']} peak (NBER-dated, trough not yet announced)")
     return {
         "source": "NBER Business Cycle Dating Committee",
         "url": "https://www.nber.org/research/business-cycle-dating",
-        "total_cycles": len(NBER_BUSINESS_CYCLES),
+        "total_cycles": len(cycles),
+        "known_to": known_to,
         "latest_trough": latest_trough,
         "current_status": current_status,
         "statistics": {
             "all_cycles": {
-                "avg_expansion_months": round(avg_expansion, 1),
-                "avg_contraction_months": round(avg_contraction, 1),
+                "avg_expansion_months": _average(cycles, "expansion_months"),
+                "avg_contraction_months": _average(cycles, "contraction_months"),
             },
             "post_wwii": {
                 "cycle_count": len(post_wwii),
-                "avg_expansion_months": round(avg_expansion_post_wwii, 1),
-                "avg_contraction_months": round(avg_contraction_post_wwii, 1),
+                "avg_expansion_months": _average(post_wwii, "expansion_months"),
+                "avg_contraction_months": _average(post_wwii, "contraction_months"),
             },
         },
-        "cycles": NBER_BUSINESS_CYCLES,
+        "cycles": cycles,
     }
 
 
 def get_recession_indicator(start_date: str = "2000-01", end_date: str = "") -> Dict:
-    from datetime import datetime
-    end_date = end_date or datetime.now().strftime("%Y-%m")  # default: through the current month
+    cycles, known_to = _cycles()
+    end_date = min(end_date or known_to, known_to)  # a later month has no verdict yet
 
     def in_recession(date_str: str) -> bool:
-        for cycle in NBER_BUSINESS_CYCLES:
-            peak = cycle["peak"]
-            trough = cycle["trough"] or "9999-12"  # an announced peak without a trough: still in recession
-            if peak <= date_str <= trough:
-                return True
-        return False
+        # The NBER counts the peak month as the last of the expansion, the trough month as the last of
+        # the recession. An announced peak without a trough: still in recession.
+        return any(c["peak"] < date_str <= (c["trough"] or "9999-12") for c in cycles)
 
     dates = []
     try:
-        from datetime import datetime, timedelta
+        from datetime import datetime
         start = datetime.strptime(start_date + "-01", "%Y-%m-%d")
         end = datetime.strptime(end_date + "-01", "%Y-%m-%d")
         current = start
@@ -190,39 +254,45 @@ def get_recession_indicator(start_date: str = "2000-01", end_date: str = "") -> 
     }
 
 
-def get_macrohistory_data(series_id: str, start_year: int = 1870, end_year: int = 1961) -> Dict:
-    csv_url = f"https://data.nber.org/macrohistory/data/{series_id}.csv"
+def get_macrohistory_data(series_id: str, start_year: int = 1850, end_year: int = 1975) -> Dict:
+    """One series of the NBER Macrohistory Database (1833-1971) with its unit."""
+    series_id = series_id.strip().lower()
+    chapter = series_id[1:3]
     try:
-        response = session.get(csv_url, timeout=30)
-        if response.status_code == 200:
-            lines = response.text.strip().split("\n")
-            headers = [h.strip().strip('"') for h in lines[0].split(",")] if lines else []
-            observations = []
-            for line in lines[1:]:
-                parts = line.split(",")
-                if len(parts) >= 2:
-                    try:
-                        year_val = int(parts[0].strip().strip('"')[:4])
-                        if start_year <= year_val <= end_year:
-                            value = parts[1].strip().strip('"')
-                            observations.append({"date": parts[0].strip().strip('"'), "value": value if value != "." else None})
-                    except (ValueError, IndexError):
-                        continue
-            return {
-                "series_id": series_id,
-                "start_year": start_year,
-                "end_year": end_year,
-                "source": "NBER Macrohistory Database",
-                "data": observations,
-            }
-        return {
-            "series_id": series_id,
-            "error": f"Series not found. HTTP {response.status_code}",
-            "available_series": NBER_MACROHISTORY_SERIES,
-            "note": "NBER Macrohistory covers 1867-1961 US economic history",
-        }
+        response = session.get(f"{MACROHISTORY_URL}/rectdata/{chapter}/{series_id}.dat", timeout=30)
+        if response.status_code == 404:
+            return {"error": f"The NBER Macrohistory Database has no series {series_id!r}: its lists of series are at "
+                             f"{MACROHISTORY_URL}/contents/", "available_series": NBER_MACROHISTORY_SERIES}
+        response.raise_for_status()
+        notes = session.get(f"{MACROHISTORY_URL}/rectdata/{chapter}/docs/{series_id}.txt", timeout=30)
     except requests.exceptions.RequestException as e:
-        return {"error": f"Request failed: {str(e)}", "series_id": series_id}
+        return {"error": fc.request_error("The NBER", e), "series_id": series_id}
+    # The notes are quoted lines: '"c              UNITS:  PERCENT      "'
+    lines = [line.strip().strip('"').lstrip("cC").strip() for line in notes.text.splitlines()] if notes.ok else []
+    unit = next((line.split(":", 1)[1].strip().capitalize() for line in lines if line.upper().startswith("UNITS:")), None)
+    rows = []
+    for line in response.text.splitlines():
+        parts = line.split()  # year, [month or quarter], value; "." = no observation
+        if len(parts) < 2 or not parts[0].isdigit() or not start_year <= int(parts[0]) <= end_year:
+            continue
+        value = fc.number(parts[-1])
+        if not isinstance(value, (int, float)):
+            continue
+        date = parts[0]
+        if len(parts) == 3:
+            date += f"-Q{int(parts[1])}" if series_id.startswith("q") else f"-{int(parts[1]):02d}"
+        rows.append({"date": date, "value": value})
+    if not rows:
+        return {"error": f"No observations of {series_id} between {start_year} and {end_year}", "series_id": series_id}
+    return {
+        "series_id": series_id,
+        "title": NBER_MACROHISTORY_SERIES.get(series_id),
+        "unit": unit,
+        "start_year": start_year,
+        "end_year": end_year,
+        "source": "NBER Macrohistory Database",
+        "data": rows,
+    }
 
 
 def get_available_datasets() -> Dict:
@@ -243,7 +313,7 @@ def get_available_datasets() -> Dict:
     }
 
 
-def get_cps_data(year: int = 2023, variable: str = "earnings") -> Dict:
+def get_cps_data(year: int = None, variable: str = "earnings") -> Dict:
     cps_variables = {
         "earnings": "Weekly earnings of full-time workers",
         "employment_status": "Employment status (employed, unemployed, not in labor force)",
@@ -266,7 +336,7 @@ def get_cps_data(year: int = 2023, variable: str = "earnings") -> Dict:
         "cps_url": "https://www.bls.gov/cps/data.htm",
         "nber_cps_url": "https://www.nber.org/research/data/current-population-survey-cps-merged-outgoing-rotation-groups",
         "available_variables": cps_variables,
-        "note": "CPS microdata requires downloading from NBER or BLS. Processed extracts available.",
+        "note": "A description only: the CPS microdata are files to download from the NBER or the BLS.",
         "fred_cps_series": {
             "unemployment_rate": "UNRATE",
             "labor_force_participation": "CIVPART",
@@ -278,42 +348,26 @@ def get_cps_data(year: int = 2023, variable: str = "earnings") -> Dict:
 
 
 def get_unemployment_data(start_date: str = "2000-01", end_date: str = "") -> Dict:
-    fred_url = "https://api.stlouisfed.org/fred/series/observations"
-    fred_key = os.environ.get("FRED_API_KEY", "")
-    if fred_key:
-        params = {
-            "series_id": "UNRATE",
-            "api_key": fred_key,
-            "file_type": "json",
-            "observation_start": start_date,
-        }
-        if end_date:
-            params["observation_end"] = end_date
-        try:
-            response = session.get(fred_url, params=params, timeout=30)
-            response.raise_for_status()
-            data = response.json()
-            obs = data.get("observations", [])
-            return {
-                "series": "Unemployment Rate (UNRATE)",
-                "source": "BLS via FRED",
-                "units": "Percent, Seasonally Adjusted",
-                "start_date": start_date,
-                "end_date": end_date or "latest",
-                "data": [{"date": o["date"], "value": o["value"]} for o in obs],
-            }
-        except Exception:
-            pass
+    try:
+        rows = _fred_csv("UNRATE", f"{start_date}-01" if len(start_date) == 7 else start_date)
+    except requests.exceptions.RequestException as e:
+        return {"error": fc.request_error("FRED", e)}
+    data = [{"date": d, "value": v} for d, v in rows if not end_date or d[:len(end_date)] <= end_date]
+    if not data:
+        return {"error": f"No unemployment rate between {start_date} and {end_date or 'today'}"}
     return {
         "series": "Unemployment Rate (UNRATE)",
-        "source": "BLS / NBER",
+        "source": "BLS via FRED",
+        "units": "Percent, Seasonally Adjusted",
         "start_date": start_date,
         "end_date": end_date or "latest",
-        "bls_url": "https://data.bls.gov/timeseries/LNS14000000",
-        "fred_series": "UNRATE",
-        "note": "Set FRED_API_KEY for live data. Available via FRED API.",
-        "nber_recession_note": "Unemployment typically peaks after NBER recession trough by 6-12 months.",
+        "data": data,
     }
+
+
+def _arg(args, index, default=None):
+    """One argument; the default when it is missing or empty."""
+    return args[index] if len(args) > index and args[index] else default
 
 
 def main(args=None):
@@ -327,26 +381,26 @@ def main(args=None):
     if command == "cycles":
         result = get_business_cycle_dates()
     elif command == "recession":
-        start_date = args[1] if len(args) > 1 else "2000-01"
-        end_date = args[2] if len(args) > 2 else ""
+        start_date = _arg(args, 1, "2000-01")
+        end_date = _arg(args, 2, "")
         result = get_recession_indicator(start_date, end_date)
     elif command == "macro":
-        series_id = args[1] if len(args) > 1 else ""
+        series_id = _arg(args, 1, "")
         if not series_id:
             result = {"error": "series_id required", "available_series": NBER_MACROHISTORY_SERIES}
         else:
-            start_year = int(args[2]) if len(args) > 2 else 1870
-            end_year = int(args[3]) if len(args) > 3 else 1961
+            start_year = int(_arg(args, 2, 1850))
+            end_year = int(_arg(args, 3, 1975))
             result = get_macrohistory_data(series_id, start_year, end_year)
     elif command == "datasets":
         result = get_available_datasets()
     elif command == "cps":
-        year = int(args[1]) if len(args) > 1 else 2023
-        variable = args[2] if len(args) > 2 else "earnings"
+        year = _arg(args, 1)
+        variable = _arg(args, 2, "earnings")
         result = get_cps_data(year, variable)
     elif command == "unemployment":
-        start_date = args[1] if len(args) > 1 else "2000-01"
-        end_date = args[2] if len(args) > 2 else ""
+        start_date = _arg(args, 1, "2000-01")
+        end_date = _arg(args, 2, "")
         result = get_unemployment_data(start_date, end_date)
     print(json.dumps(result))
 

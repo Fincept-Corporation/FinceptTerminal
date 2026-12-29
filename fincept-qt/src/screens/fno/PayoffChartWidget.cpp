@@ -37,6 +37,8 @@ QColor with_alpha(const QString& hex, int alpha) {
 /// A P/L figure: signed money when the currency is known, else a signed number.
 QString payoffchart_pnl(double v, const QString& ccy) {
     namespace fmt = fincept::ui::formatting;
+    if (!std::isfinite(v))
+        return QString::fromUtf8("—");
     // Money follows the user's decimals setting (-1); a bare number keeps two.
     return ccy.isEmpty() ? fmt::signed_number(v, 2) : fmt::signed_money(v, ccy, fmt::Compact::None, -1);
 }
@@ -195,11 +197,15 @@ void PayoffChartWidget::set_payoff(const QVector<PayoffPoint>& curve, double cur
     double y_max = -std::numeric_limits<double>::infinity();
     for (const auto& p : curve) {
         expiry_pts.append(QPointF(p.spot, p.pnl_expiry));
-        target_pts.append(QPointF(p.spot, p.pnl_target));
         profit_pts.append(QPointF(p.spot, std::max(0.0, p.pnl_expiry)));
         loss_pts.append(QPointF(p.spot, std::min(0.0, p.pnl_expiry)));
-        y_min = std::min({y_min, p.pnl_expiry, p.pnl_target});
-        y_max = std::max({y_max, p.pnl_expiry, p.pnl_target});
+        y_min = std::min(y_min, p.pnl_expiry);
+        y_max = std::max(y_max, p.pnl_expiry);
+        if (!std::isfinite(p.pnl_target))
+            continue; // a leg without a volatility: no curve before the expiry
+        target_pts.append(QPointF(p.spot, p.pnl_target));
+        y_min = std::min(y_min, p.pnl_target);
+        y_max = std::max(y_max, p.pnl_target);
     }
     const double x_min = curve.first().spot;
     const double x_max = curve.last().spot;
@@ -243,6 +249,8 @@ void PayoffChartWidget::rebuild_breakeven_markers(const QVector<double>& breakev
     breakeven_markers_.clear();
     QPen be_pen(QColor(colors::TEXT_SECONDARY()), 1, Qt::DotLine);
     for (double be : breakevens) {
+        if (be < axis_x_->min() || be > axis_x_->max())
+            continue; // outside the plot
         auto* item = new QGraphicsLineItem(chart_);
         item->setPen(be_pen);
         item->setZValue(7);

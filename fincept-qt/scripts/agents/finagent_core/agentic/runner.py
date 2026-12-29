@@ -27,6 +27,7 @@ from finagent_core.agentic.budget import BudgetGuard
 from finagent_core.agentic.reflector import Reflector, ReflectorDecision
 from finagent_core.agentic.reflexion_store import ReflexionStore
 from finagent_core.agentic.skill_library import SkillLibrary
+from finagent_core.run_context import TERMINAL_KEYS
 from finagent_core.task_state import ResumableTaskRunner
 
 # stderr only (main.py routes logging there) — stdout is the JSON result channel.
@@ -34,17 +35,10 @@ logger = logging.getLogger(__name__)
 
 EventEmitter = Callable[[str, Dict[str, Any]], None]
 
-# Config keys minted fresh by the terminal for every run: the bridge endpoint,
-# the run-scoped bridge token (dead once that run's process exits), the
-# destructive capability token and the tool catalogue built for that run. They
-# must never be persisted — a stored token is a credential at rest and is
-# useless on resume anyway — and on resume the live values replace them.
-_RUNTIME_CONFIG_KEYS = (
-    "terminal_mcp_endpoint",
-    "terminal_mcp_token",
-    "terminal_mcp_destructive_token",
-    "terminal_tools",
-)
+# The terminal's per-run wiring (see run_context). It must never be persisted — a
+# stored token is a credential at rest and is useless on resume anyway — and on
+# resume the live values replace it.
+_RUNTIME_CONFIG_KEYS = TERMINAL_KEYS
 
 
 def persistable_config(config: Dict[str, Any]) -> Dict[str, Any]:
@@ -91,7 +85,7 @@ class AgenticRunner(ResumableTaskRunner):
         # active instance the overridden _execute_step records against.
         self._budget: Optional[BudgetGuard] = None
         # Reflector is shared across steps within one run.
-        self._reflector = Reflector(api_keys=api_keys)
+        self._reflector = Reflector(api_keys=api_keys, on_run=self._count_run)
         # Skill library: shared across runs. Same DB file as the tasks table.
         self._skills = SkillLibrary(db_path=db_path)
         # Tracks skill ids retrieved at plan time, so we can record_use() on success.
@@ -211,9 +205,12 @@ class AgenticRunner(ResumableTaskRunner):
             # Reflector / re-plan support: `i` indexes into the CURRENT plan
             # and resets to 0 on each replan; `global_idx` is monotonic across
             # replans so step checkpoints stay densely packed in steps_json.
+            # A replacement plan records how many checkpoints came before it, so
+            # a resume starts at its own next step (a plan saved without the key
+            # is the first plan: offset 0).
             all_results: List[Dict[str, Any]] = list(completed_steps)
             global_idx = len(completed_steps)
-            i = global_idx
+            i = max(0, global_idx - int(plan.get("checkpoint_offset") or 0))
             reflector_enabled = bool(config.get("agentic", {}).get("reflector", True))
 
             while True:
@@ -221,15 +218,9 @@ class AgenticRunner(ResumableTaskRunner):
                 if i >= len(steps):
                     break
 
-                breach = self._budget.breach()
-                if breach is not None:
-                    self.state_mgr.update_status(task_id, "failed_budget")
-                    self._emit(
-                        "budget_stop",
-                        {"task_id": task_id, "at_step": global_idx, "breach": breach,
-                         "budget": self._budget.snapshot()},
-                    )
-                    return {"success": False, "task_id": task_id, "budget_stop": breach}
+                stopped = self._stop_over_budget(task_id, global_idx, before_step=True)
+                if stopped:
+                    return stopped
 
                 ctrl = self._check_control(task_id)
                 if ctrl == "cancel_requested":
@@ -252,7 +243,6 @@ class AgenticRunner(ResumableTaskRunner):
                     base_q = cfg.get("query") or effective_step.get("name") or ""
                     cfg["query"] = f"User clarification: {pending_answer}\n\n{base_q}"
                     effective_step["config"] = cfg
-                    pending_answer = None
 
                 self._emit(
                     "step_start",
@@ -262,6 +252,7 @@ class AgenticRunner(ResumableTaskRunner):
                 running_step = global_idx
                 step_result = self._execute_step(effective_step, query, config, global_idx, all_results)
                 running_step = None
+                pending_answer = None  # delivered
                 self._budget.record_step()
                 self.state_mgr.save_checkpoint(task_id, global_idx, step_result)
                 all_results.append(step_result)
@@ -270,6 +261,12 @@ class AgenticRunner(ResumableTaskRunner):
                     {"task_id": task_id, "step_index": global_idx, "result": step_result,
                      "budget": self._budget.snapshot()},
                 )
+
+                # Whatever comes next (review, new plan, another step, the answer) needs
+                # the model again.
+                stopped = self._stop_over_budget(task_id, len(all_results))
+                if stopped:
+                    return stopped
 
                 # Reflector decides whether to continue, re-plan, ask, or finish.
                 if reflector_enabled:
@@ -299,7 +296,11 @@ class AgenticRunner(ResumableTaskRunner):
                     if decision.decision == "done":
                         break
                     if decision.decision == "replan":
+                        stopped = self._stop_over_budget(task_id, len(all_results))
+                        if stopped:
+                            return stopped
                         plan = self._replan(query, config, all_results, decision.replan_hint)
+                        plan["checkpoint_offset"] = len(all_results)
                         self.state_mgr.save_plan(task_id, plan)
                         self._emit("replanned",
                                    {"task_id": task_id, "plan": plan,
@@ -328,7 +329,19 @@ class AgenticRunner(ResumableTaskRunner):
                 i += 1
                 global_idx += 1
 
-            final = self._synthesize(query, all_results, config)
+            # The last review can have used up the rest. An answer that itself crosses
+            # the cap is kept: it is paid for, and nothing has to be asked after it.
+            stopped = self._stop_over_budget(task_id, len(all_results))
+            if stopped:
+                return stopped
+
+            # The question came from the last step: no step is left to take the
+            # reply, so synthesis gets it (the stored query stays as asked).
+            synthesis_query = query
+            if pending_answer:
+                synthesis_query = f"{query}\n\nUser clarification: {pending_answer}"
+            final = self._synthesize(synthesis_query, all_results, config)
+            pending_answer = None  # delivered
             self.state_mgr.complete_task(task_id, final)
 
             # Compounding payoff: distill a new reusable recipe if existing
@@ -344,7 +357,8 @@ class AgenticRunner(ResumableTaskRunner):
 
             self._emit(
                 "done",
-                {"task_id": task_id, "final": final, "steps_completed": len(all_results)},
+                {"task_id": task_id, "final": final, "steps_completed": len(all_results),
+                 "budget": self._budget.snapshot()},
             )
             result: Dict[str, Any] = {
                 "success": True,
@@ -365,6 +379,24 @@ class AgenticRunner(ResumableTaskRunner):
                 event["step_index"] = running_step
             self._emit("error", event)
             return {"success": False, **event}
+
+        finally:
+            # resume_task() already cleared the reply from the DB. If this run
+            # ended before using it (model down, paused, budget), stage it again
+            # for the next resume.
+            if pending_answer:
+                self.state_mgr.save_answer(task_id, pending_answer)
+
+    def _stop_over_budget(self, task_id: str, at_step: int, before_step: bool = False) -> Optional[Dict[str, Any]]:
+        """End the run when a cap is reached: its result, or None to go on. The plan and
+        the steps done so far are saved, so the user can resume the task."""
+        breach = self._budget.breach(before_step=before_step)
+        if breach is None:
+            return None
+        self.state_mgr.update_status(task_id, "failed_budget")
+        budget = self._budget.snapshot()
+        self._emit("budget_stop", {"task_id": task_id, "at_step": at_step, "breach": breach, "budget": budget})
+        return {"success": False, "task_id": task_id, "budget_stop": breach, "budget": budget}
 
     # ── Reflexion: cross-task lessons ────────────────────────────────────────
 
@@ -682,22 +714,7 @@ class AgenticRunner(ResumableTaskRunner):
         """
         from finagent_core.core_agent import CoreAgent
 
-        context_parts = []
-        for j, r in enumerate(prior_results):
-            if isinstance(r, dict) and r.get("response"):
-                context_parts.append(f"Step {j+1} result: {r['response'][:500]}")
-        context = "\n".join(context_parts)
-
-        step_cfg = step.get("config") or {}
-        step_desc = step.get("name") or step_cfg.get("query") or original_query
-        step_query = step_cfg.get("query") or step_desc
-
-        step_prompt = (
-            f"Original goal: {original_query}\n\n"
-            f"Prior steps completed:\n{context if context else '(none)'}\n\n"
-            f"Current step {step_index + 1}: {step_desc}\n{step_query}\n\n"
-            f"Execute this step thoroughly using available tools."
-        )
+        step_desc, step_prompt = self._step_prompt(step, original_query, step_index, prior_results)
 
         agent = CoreAgent(api_keys=self.api_keys)
         response = agent.run(step_prompt, config)

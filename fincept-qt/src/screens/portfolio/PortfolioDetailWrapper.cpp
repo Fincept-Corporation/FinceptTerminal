@@ -7,11 +7,14 @@
 #include "screens/portfolio/views/IncomeView.h"
 #include "screens/portfolio/views/PerformanceRiskView.h"
 #include "screens/portfolio/views/PlanningView.h"
+#include "screens/portfolio/views/PortfolioDecisionsView.h"
+#include "screens/portfolio/views/PortfolioFundamentalsView.h"
 #include "screens/portfolio/views/PortfolioOptimizationView.h"
 #include "screens/portfolio/views/QuantStatsView.h"
 #include "screens/portfolio/views/ReportsView.h"
 #include "screens/portfolio/views/RiskManagementView.h"
 #include "screens/portfolio/views/TaxLotsView.h"
+#include "services/portfolio/PortfolioService.h"
 #include "ui/theme/Theme.h"
 
 #include <QEvent>
@@ -162,6 +165,11 @@ void PortfolioDetailWrapper::update_data(const portfolio::PortfolioSummary& summ
         lots_v->set_data(summary, currency);
     } else if (auto* inc_v = qobject_cast<IncomeView*>(current)) {
         inc_v->set_data(summary, currency);
+    } else if (auto* dec_v = qobject_cast<PortfolioDecisionsView*>(current)) {
+        dec_v->set_data(summary, currency, current_metrics_, current_analytics_,
+                        services::PortfolioService::instance().replay_ledger(summary.portfolio.id).realized);
+    } else if (auto* fund_v = qobject_cast<PortfolioFundamentalsView*>(current)) {
+        fund_v->set_data(summary, current_info_);
     }
 }
 
@@ -176,6 +184,8 @@ void PortfolioDetailWrapper::update_metrics(const portfolio::ComputedMetrics& me
         p->set_metrics(metrics);
     else if (auto* plan = qobject_cast<PlanningView*>(current))
         plan->set_metrics(metrics);
+    else if (auto* dec = qobject_cast<PortfolioDecisionsView*>(current); dec && dec->isVisible())
+        dec->set_metrics(metrics); // hidden: show_view() hands it everything
 }
 
 void PortfolioDetailWrapper::update_analytics(const portfolio::MarketAnalytics& analytics) {
@@ -191,6 +201,14 @@ void PortfolioDetailWrapper::update_analytics(const portfolio::MarketAnalytics& 
         p->set_benchmark(analytics.benchmark, analytics.benchmark_dates, analytics.benchmark_closes);
     else if (auto* o = qobject_cast<PortfolioOptimizationView*>(current))
         o->set_analytics(analytics);
+    else if (auto* dec = qobject_cast<PortfolioDecisionsView*>(current); dec && dec->isVisible())
+        dec->set_analytics(analytics);
+}
+
+void PortfolioDetailWrapper::update_info(const QHash<QString, services::InfoData>& info) {
+    current_info_ = info;
+    if (auto* v = qobject_cast<PortfolioFundamentalsView*>(view_stack_->currentWidget()); v && v->isVisible())
+        v->set_info(info); // hidden: show_view() hands it everything
 }
 
 void PortfolioDetailWrapper::set_optimization_target(double annual_return) {
@@ -285,6 +303,12 @@ QWidget* PortfolioDetailWrapper::get_or_create_view(portfolio::DetailView view) 
         case portfolio::DetailView::Income:
             widget = new IncomeView(host);
             break;
+        case portfolio::DetailView::Decisions:
+            widget = new PortfolioDecisionsView(host);
+            break;
+        case portfolio::DetailView::Fundamentals:
+            widget = new PortfolioFundamentalsView(host);
+            break;
     }
 
     view_stack_->addWidget(widget);
@@ -334,6 +358,10 @@ QString PortfolioDetailWrapper::view_title(portfolio::DetailView view) const {
             return tr("TAX LOTS & REALISED GAINS");
         case portfolio::DetailView::Income:
             return tr("INCOME");
+        case portfolio::DetailView::Decisions:
+            return tr("DECISIONS");
+        case portfolio::DetailView::Fundamentals:
+            return tr("WHAT YOU OWN");
     }
     return tr("DETAIL VIEW");
 }

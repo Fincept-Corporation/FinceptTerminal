@@ -1,8 +1,12 @@
 #include "screens/markets/MarketsScreen.h"
 
 #include "core/events/EventBus.h"
+#include "core/instrument/QuoteMeaning.h"
 #include "core/instrument/VenueSymbols.h"
+#include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "core/market/MarketSessions.h"
+#include "core/session/ScreenStateManager.h"
 #include "core/symbol/SymbolContext.h"
 #include "screens/common/CommandRows.h"
 #include "screens/markets/MarketColumns.h"
@@ -18,6 +22,7 @@
 #include "screens/markets/MarketsQuoteStore.h"
 #include "screens/markets/MarketsStyle.h"
 #include "screens/markets/MarketsSymbolEntry.h"
+#include "screens/markets/MarketsTrendView.h"
 #include "storage/repositories/SettingsRepository.h"
 #include "ui/charts/ChartExport.h"
 #include "ui/formatting/DateFormat.h"
@@ -46,8 +51,8 @@
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStyle>
-#include <QTimeZone>
 #include <QThreadPool>
+#include <QTimeZone>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QtConcurrent/QtConcurrent>
@@ -106,7 +111,9 @@ void mss_add_items(MssBar* sb) {
 }
 
 void mss_retranslate(MssBar* sb) {
-    const QString breadth = mss_tr("Advancing / declining / unchanged among the symbols in your panels");
+    const QString breadth =
+        mss_tr("Advancing / declining / unchanged among the symbols in your panels, without yields, "
+               "volatility indices and currency pairs");
     for (const char* id : {"up", "down", "flat"})
         sb->set_tooltip(QString::fromLatin1(id), breadth);
     if (QLabel* l = sb->item(QStringLiteral("feed")))
@@ -157,13 +164,14 @@ void mss_render(MssBar* sb, const MarketsQuoteStore::Coverage& c, int interval_m
     sb->set_text(QStringLiteral("down"), QString::fromUtf8("\xe2\x96\xbc ") + QString::number(c.down));
     sb->set_text(QStringLiteral("flat"), QStringLiteral("= ") + QString::number(c.flat));
 
-    QString src;
-    if (c.max_delay_min > 0)
-        src = mss_tr("Yahoo Finance · delayed up to %n min", c.max_delay_min);
-    else if (c.max_delay_min == 0)
-        src = mss_tr("Yahoo Finance · real time");
-    else
-        src = mss_tr("Yahoo Finance · delay unknown");
+    const QString others = c.other_sources.join(QStringLiteral(", "));
+    const bool yahoo = c.elsewhere == 0 || c.elsewhere < c.priced;
+    QString src = (yahoo ? QStringLiteral("Yahoo Finance") : others) + QStringLiteral(" · ") +
+                  (c.max_delay_min > 0    ? mss_tr("delayed up to %n min", c.max_delay_min)
+                   : c.max_delay_min == 0 ? mss_tr("real time")
+                                          : mss_tr("delay unknown"));
+    if (yahoo && c.elsewhere > 0)
+        src += QStringLiteral(" · ") + mss_tr("%n from %1", c.elsewhere).arg(others);
     sb->set_text(QStringLiteral("source"), src);
 }
 
@@ -187,8 +195,12 @@ void mss_sessions(MssBar* sb) {
     using namespace core::market;
     const QDateTime now = QDateTime::currentDateTimeUtc();
     QStringList parts;
-    for (const char* code : {"NYSE", "LSE", "TSE"}) {
-        const Venue* v = venue_by_code(QString::fromLatin1(code));
+    // The user's own exchange first (it gets the countdown), then the world's day.
+    QStringList codes = {MarketProfileStore::instance().current().venues.value(0), QStringLiteral("NYSE"),
+                         QStringLiteral("LSE"), QStringLiteral("TSE")};
+    codes.removeDuplicates();
+    for (const QString& code : codes.mid(0, 3)) {
+        const Venue* v = venue_by_code(code);
         if (!v)
             continue;
         const SessionStatus st = session_status(*v, now);
@@ -215,7 +227,7 @@ void mss_sessions(MssBar* sb) {
     QStringList clocks;
     for (const auto& k : kClocks)
         clocks << QStringLiteral("%1 %2").arg(mss_tr(k.label),
-                                              now.toTimeZone(QTimeZone(k.tz)).toString(QStringLiteral("HH:mm")));
+                                              ui::formatting::clock_time(now.toTimeZone(QTimeZone(k.tz)).time()));
     sb->set_text(QStringLiteral("clocks"), clocks.join(QStringLiteral("  ")));
 }
 
@@ -249,9 +261,24 @@ const char* msc_view_key(int view) {
             return "heatmap";
         case 2:
             return "movers";
+        case 3:
+            return "trend";
         default:
             return "panels";
     }
+}
+
+int msc_view_from_key(const QString& key) {
+    for (int view = 1; view <= 3; ++view) {
+        if (key == QLatin1String(msc_view_key(view)))
+            return view;
+    }
+    return 0;
+}
+
+/// A stored interval is honoured as written (0 = LIVE); anything that is none gives `fallback`.
+int msc_interval(int ms, int fallback) {
+    return ms == 0 || (ms >= 60000 && ms <= 86400000) ? std::min(ms, 3600000) : fallback;
 }
 
 } // namespace
@@ -319,8 +346,9 @@ MarketsScreen::MarketsScreen(QWidget* parent) : QWidget(parent) {
 }
 
 MarketsScreen::~MarketsScreen() {
-    if (save_timer_ && save_timer_->isActive())
-        flush_config_save();
+    // The panel's own state was stored when its window closed or let go of it.
+    if (save_timer_->isActive() && !stand_in_)
+        MarketPanelStore::instance().save(configs_);
 }
 
 void MarketsScreen::load_prefs() {
@@ -328,28 +356,100 @@ void MarketsScreen::load_prefs() {
     const auto auto_res = settings.get("markets_auto_update");
     if (auto_res.is_ok() && !auto_res.value().isEmpty())
         auto_update_ = auto_res.value() != QLatin1String("0");
-    // A stored interval is honoured as written (0 = LIVE); none -> 1M.
-    const auto interval_res = settings.get("markets_update_interval_ms");
+    const auto interval_res = settings.get("markets_update_interval_ms"); // none -> 1M
     if (interval_res.is_ok() && !interval_res.value().isEmpty()) {
         bool ok = false;
         const int ms = interval_res.value().toInt(&ok);
-        if (ok && (ms == 0 || (ms >= 60000 && ms <= 86400000)))
-            interval_ms_ = std::min(ms, 3600000);
+        if (ok)
+            interval_ms_ = msc_interval(ms, interval_ms_);
     }
     const auto view = settings.get("markets.view");
     if (view.is_ok())
-        view_ = view.value() == QLatin1String("heatmap") ? 1 : (view.value() == QLatin1String("movers") ? 2 : 0);
+        view_ = msc_view_from_key(view.value());
     const auto detail = settings.get("markets.detail_visible");
     if (detail.is_ok() && !detail.value().isEmpty())
         detail_pref_ = detail.value() == QLatin1String("1") ? 1 : 0;
     const auto pulse = settings.get("markets.pulse_visible");
     if (pulse.is_ok() && !pulse.value().isEmpty())
         pulse_visible_ = pulse.value() != QLatin1String("0");
+    const auto sizes = [&settings](const char* key) {
+        const auto stored = settings.get(QString::fromLatin1(key));
+        return stored.is_ok() ? stored.value() : QString();
+    };
+    h_sizes_ = sizes("markets_splitter_state");
+    v_sizes_ = sizes("markets_vsplit_state");
+    body_sizes_ = sizes("markets_body_split");
+}
+
+void MarketsScreen::state_changed() {
+    if (!stand_in_)
+        ScreenStateManager::instance().notify_changed(this);
 }
 
 void MarketsScreen::save_pref(const QString& key, const QString& value) {
+    state_changed();
     // Off the GUI thread (a tab switch must never wait on sqlite).
     (void)QtConcurrent::run([key, value]() { SettingsRepository::instance().set(key, value, "market_data"); });
+}
+
+// ---------------------------------------------------------------------------
+// This panel's own state
+// ---------------------------------------------------------------------------
+
+QVariantMap MarketsScreen::save_state() const {
+    return {{QStringLiteral("panels"), MarketPanelStore::to_json(configs_).toVariantList()},
+            {QStringLiteral("view"), QString::fromLatin1(msc_view_key(view_))},
+            {QStringLiteral("detail"), detail_pref_},
+            {QStringLiteral("pulse"), pulse_visible_},
+            {QStringLiteral("auto"), auto_update_},
+            {QStringLiteral("interval_ms"), interval_ms_},
+            {QStringLiteral("column_sizes"), h_sizes_},
+            {QStringLiteral("panel_sizes"), v_sizes_},
+            {QStringLiteral("body_sizes"), body_sizes_}};
+}
+
+void MarketsScreen::restore_state(const QVariantMap& state) {
+    const QJsonObject s = QJsonObject::fromVariantMap(state);
+    if (const QJsonValue v = s.value(QStringLiteral("interval_ms")); v.isDouble()) {
+        interval_ms_ = msc_interval(v.toInt(-1), interval_ms_);
+        auto_update_ = s.value(QStringLiteral("auto")).toBool(true);
+        store_->set_interval_ms(interval_ms_);
+        store_->set_auto(auto_update_);
+        command_bar_->set_interval_ms(interval_ms_, auto_update_);
+    }
+    set_pulse_visible(s.value(QStringLiteral("pulse")).toBool(pulse_visible_), false);
+
+    // An empty list is an answer (every panel removed); one whose entries are all unusable is not.
+    if (const QJsonValue v = s.value(QStringLiteral("panels")); v.isArray()) {
+        QVector<MarketPanelConfig> set = MarketPanelStore::from_json(v.toArray());
+        MarketPanelStore::follow_region(set);
+        if (!set.isEmpty() || v.toArray().isEmpty()) {
+            stand_in_ = false; // this screen's own panels, whatever became of the ones edited last
+            h_sizes_ = s.value(QStringLiteral("column_sizes")).toString();
+            v_sizes_ = s.value(QStringLiteral("panel_sizes")).toString();
+            show_panel_set(set);
+        }
+    }
+
+    body_sizes_ = s.value(QStringLiteral("body_sizes")).toString(body_sizes_);
+    if (detail_)
+        body_split_->restoreState(QByteArray::fromBase64(body_sizes_.toLatin1()));
+    detail_pref_ = std::clamp(s.value(QStringLiteral("detail")).toInt(detail_pref_), -1, 1);
+    apply_detail_visibility();
+    if (const QString view = s.value(QStringLiteral("view")).toString(); !view.isEmpty())
+        set_view(msc_view_from_key(view), false);
+    update_banner();
+}
+
+void MarketsScreen::flush_pending_state() {
+    if (save_timer_->isActive())
+        flush_config_save();
+    if (vsplit_save_timer_->isActive()) {
+        vsplit_save_timer_->stop();
+        save_vsplit_state();
+        save_splitter_state();
+    }
+    save_body_sizes();
 }
 
 void MarketsScreen::build_ui() {
@@ -423,10 +523,17 @@ void MarketsScreen::build_ui() {
     build_status_bar();
     root->addWidget(status_bar_);
 
-    configs_ = MarketPanelStore::instance().load();
+    configs_ = MarketPanelStore::instance().load(&stand_in_);
     create_panels();
     build_grid();
     push_panel_symbols();
+
+    connect(&core::market::MarketProfileStore::instance(), &core::market::MarketProfileStore::profile_changed, this,
+            [this]() {
+                QVector<MarketPanelConfig> set = configs_;
+                if (!stand_in_ && MarketPanelStore::follow_region(set))
+                    show_panel_set(set);
+            });
 
     // Command bar
     connect(command_bar_, &MarketsCommandBar::view_selected, this,
@@ -443,6 +550,8 @@ void MarketsScreen::build_ui() {
     connect(command_bar_, &MarketsCommandBar::reset_widths_requested, this, &MarketsScreen::reset_all_widths);
 
     // Ribbon
+    connect(ribbon_, &MarketsPulseRibbon::symbols_changed, this,
+            [this]() { store_->set_live_symbols(pulse_visible_ ? ribbon_->symbols() : QStringList{}); });
     connect(ribbon_, &MarketsPulseRibbon::symbol_selected, this, &MarketsScreen::show_symbol);
     connect(ribbon_, &MarketsPulseRibbon::symbol_activated, this, &MarketsScreen::on_symbol_activated);
 
@@ -468,7 +577,7 @@ void MarketsScreen::build_ui() {
 void MarketsScreen::wire_shortcuts() {
     // Screen-wide, only while focus is inside Markets. F5 is the app's Refresh action,
     // which reaches on_refresh() through WindowFrame::refresh_focused_panel; Ctrl+1..3
-    // are the app's window-focus keys, so the views use Alt+1..3.
+    // are the app's window-focus keys, so the views use Alt+1..4.
     auto add = [this](const QKeySequence& keys, auto&& fn) {
         auto* s = new QShortcut(keys, this);
         s->setContext(Qt::WidgetWithChildrenShortcut);
@@ -486,6 +595,7 @@ void MarketsScreen::wire_shortcuts() {
     add(QKeySequence(Qt::ALT | Qt::Key_1), [this]() { set_view(0, true); });
     add(QKeySequence(Qt::ALT | Qt::Key_2), [this]() { set_view(1, true); });
     add(QKeySequence(Qt::ALT | Qt::Key_3), [this]() { set_view(2, true); });
+    add(QKeySequence(Qt::ALT | Qt::Key_4), [this]() { set_view(3, true); });
     add(QKeySequence(Qt::CTRL | Qt::Key_E), [this]() { export_focused_panel(); });
 }
 
@@ -637,7 +747,7 @@ bool MarketsScreen::select_in_panels(const QString& symbol, bool focus) {
 // ---------------------------------------------------------------------------
 
 void MarketsScreen::set_view(int view, bool save) {
-    view = std::clamp(view, 0, 2);
+    view = std::clamp(view, 0, 3);
     QWidget* page = grid_stack_;
     if (view == 1) {
         ensure_heatmap();
@@ -645,6 +755,10 @@ void MarketsScreen::set_view(int view, bool save) {
     } else if (view == 2) {
         ensure_movers();
         page = movers_;
+    } else if (view == 3) {
+        ensure_trend();
+        feed_trend();
+        page = trend_;
     }
     view_ = view;
     if (view_stack_->currentWidget() != page)
@@ -681,6 +795,54 @@ void MarketsScreen::ensure_movers() {
     connect(movers_, &MarketsMoversView::viewport_rows_changed, this, &MarketsScreen::schedule_sparklines);
 }
 
+void MarketsScreen::ensure_trend() {
+    if (trend_)
+        return;
+    trend_ = new MarketsTrendView(view_stack_); // built on first show only
+    view_stack_->addWidget(trend_);
+    connect(trend_, &MarketsTrendView::symbol_selected, this, &MarketsScreen::show_symbol);
+    connect(trend_, &MarketsTrendView::symbol_activated, this, &MarketsScreen::on_symbol_activated);
+    trend_timer_ = new QTimer(this);
+    trend_timer_->setSingleShot(true);
+    trend_timer_->setInterval(500); // a burst of deliveries is one update
+    connect(trend_timer_, &QTimer::timeout, this, &MarketsScreen::feed_trend);
+    connect(store_, &MarketsQuoteStore::rows_changed, this, [this]() {
+        if (trend_->isVisible() && !trend_timer_->isActive())
+            trend_timer_->start();
+    });
+}
+
+void MarketsScreen::feed_trend() {
+    if (!trend_)
+        return;
+    using Member = services::analytics::InternalsMember;
+    QVector<Member> members;
+    QSet<QString> seen;
+    for (const MarketPanelConfig& panel : std::as_const(configs_)) {
+        for (const QString& symbol : panel.symbols) {
+            if (seen.contains(symbol))
+                continue; // a symbol on several panels counts once, for the first of them
+            seen.insert(symbol);
+            const MarketRow* r = store_->row(symbol);
+            Member m;
+            m.symbol = symbol;
+            m.name = store_->display_name(symbol);
+            m.group = panel.title;
+            if (!core::instrument::rise_is_gain(symbol, r ? r->cls : core::instrument::asset_class_of(symbol)))
+                m.standing = core::instrument::is_yield(symbol) || core::instrument::is_volatility_gauge(symbol)
+                                 ? Member::Standing::LeftOut
+                                 : Member::Standing::MapOnly;
+            // Without automatic refresh every quote grows old by the user's own choice: they still count.
+            m.usable = r && r->has_quote && r->error.isEmpty() &&
+                       (!store_->is_stale(*r) || (!store_->auto_refresh() && !r->quote.stale));
+            if (m.usable)
+                m.quote = r->quote;
+            members.append(m);
+        }
+    }
+    trend_->set_members(members);
+}
+
 void MarketsScreen::ensure_detail() {
     if (detail_)
         return;
@@ -711,9 +873,7 @@ void MarketsScreen::ensure_detail() {
             detail_->set_listed(true);
     });
     // Sizes: the saved split, else a 360 px pane.
-    const auto saved = SettingsRepository::instance().get("markets_body_split");
-    if (!(saved.is_ok() && !saved.value().isEmpty() &&
-          body_split_->restoreState(QByteArray::fromBase64(saved.value().toLatin1())))) {
+    if (body_sizes_.isEmpty() || !body_split_->restoreState(QByteArray::fromBase64(body_sizes_.toLatin1()))) {
         const int w = std::max(width(), 800);
         const int pane = ui::metrics::width(360);
         body_split_->setSizes({std::max(300, w - pane), pane});
@@ -749,7 +909,7 @@ void MarketsScreen::apply_detail_visibility() {
 
 void MarketsScreen::set_pulse_visible(bool on, bool save) {
     pulse_visible_ = on;
-    if (ribbon_->isVisible() != on)
+    if (ribbon_->isHidden() == on) // not isVisible(): the whole screen may be hidden
         ribbon_->setVisible(on);
     store_->set_live_symbols(on ? ribbon_->symbols() : QStringList{});
     command_bar_->set_pulse_checked(on);
@@ -822,7 +982,7 @@ void MarketsScreen::tick_status_bar() {
 void MarketsScreen::update_banner() {
     QString text;
     const char* tone = "";
-    if (MarketPanelStore::instance().load_failed()) {
+    if (stand_in_) {
         text = tr("Your saved panels could not be read. Showing the default panels; changes will not be saved this "
                   "session.");
         tone = "warn";
@@ -869,6 +1029,8 @@ void MarketsScreen::push_panel_symbols() {
         heatmap_->set_panels(configs_);
     if (movers_)
         movers_->set_panels(configs_);
+    if (trend_ && trend_->isVisible())
+        feed_trend();
     if (detail_) {
         QStringList titles;
         for (MarketPanel* p : panels_in_reading_order())
@@ -882,13 +1044,21 @@ void MarketsScreen::push_panel_symbols() {
 }
 
 void MarketsScreen::schedule_config_save() {
-    save_timer_->start(); // 700 ms debounce; written off the GUI thread
+    save_timer_->start(); // 700 ms debounce
 }
 
 void MarketsScreen::flush_config_save() {
     save_timer_->stop();
-    const QVector<MarketPanelConfig> snapshot = configs_;
-    (void)QtConcurrent::run([snapshot]() { MarketPanelStore::instance().save(snapshot); });
+    if (stand_in_) {
+        // The read failure itself was logged (ERROR) when the panels were loaded.
+        LOG_WARN_RL("Markets", QStringLiteral("panels_not_saved"), 60000,
+                    logf("Market panels not saved", {{"panels", configs_.size()},
+                                                     {"reason", "the saved panels could not be read; the defaults on "
+                                                                "screen must not replace them"}}));
+        return;
+    }
+    state_changed();
+    MarketPanelStore::instance().save(configs_); // in order: an older set must never land on a newer one
 }
 
 // ---------------------------------------------------------------------------
@@ -1002,6 +1172,13 @@ void MarketsScreen::replace_symbol(const QString& panel_id, const QString& from,
 // ---------------------------------------------------------------------------
 
 void MarketsScreen::export_focused_panel() {
+    if (trend_ && view_stack_->currentWidget() == trend_) {
+        QStringList headers;
+        QVector<QStringList> rows;
+        trend_->export_table(&headers, &rows);
+        ui::ChartExport::save_csv(headers, rows, QStringLiteral("markets_trend"), this);
+        return;
+    }
     QWidget* f = QApplication::focusWidget();
     for (MarketPanel* p : std::as_const(panels_))
         if (f && (p == f || p->isAncestorOf(f))) {
@@ -1067,8 +1244,7 @@ void MarketsScreen::hideEvent(QHideEvent* event) {
     vsplit_save_timer_->stop();
     save_vsplit_state();
     save_splitter_state();
-    if (detail_ && body_split_->count() > 1)
-        save_pref(QStringLiteral("markets_body_split"), QString::fromLatin1(body_split_->saveState().toBase64()));
+    save_body_sizes();
 }
 
 void MarketsScreen::resizeEvent(QResizeEvent* event) {
@@ -1148,8 +1324,11 @@ bool MarketsScreen::open_section(const QString& section, const QString& focus) {
                     p = panel_by_id(c.id);
                     break;
                 }
-        if (!p)
+        if (!p) {
+            status_bar_->show_notice(tr("This Markets screen does not have that panel."), {}, {}, 7000,
+                                     ui::ScreenStatusBar::Tone::Warn);
             return false;
+        }
         set_view(0, true);
         if (!maximised_id_.isEmpty() && maximised_id_ != p->panel_id())
             restore_maximised();
@@ -1159,13 +1338,15 @@ bool MarketsScreen::open_section(const QString& section, const QString& focus) {
         last_table_ = p->view();
         return true;
     }
-    // The command bar's PANELS | HEATMAP | MOVERS.
+    // The command bar's PANELS | HEATMAP | MOVERS | TREND.
     if (key == QLatin1String("panels") || key == QLatin1String("overview") || key == QLatin1String("grid"))
         set_view(0, true);
     else if (key == QLatin1String("heatmap"))
         set_view(1, true);
     else if (key == QLatin1String("movers"))
         set_view(2, true);
+    else if (key == QLatin1String("trend") || key == QLatin1String("breadth"))
+        set_view(3, true);
     else
         return false;
     return true;
@@ -1189,6 +1370,10 @@ QList<command::CommandItem> mkt_command_rows() {
         rows::section(screen, QStringLiteral("movers"), MarketsScreen::tr("Top movers"),
                       {QStringLiteral("gainers"), QStringLiteral("losers"), QStringLiteral("movers"),
                        QStringLiteral("biggest moves"), QStringLiteral("top gainers")},
+                      where),
+        rows::section(screen, QStringLiteral("trend"), MarketsScreen::tr("Market trend"),
+                      {QStringLiteral("breadth"), QStringLiteral("trend map"), QStringLiteral("moving averages"),
+                       QStringLiteral("52-week high"), QStringLiteral("52-week low")},
                       where),
     };
 }

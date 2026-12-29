@@ -243,6 +243,12 @@ BtOutcome classify_run_output(bool runner_success, int exit_code, const QString&
                 o.error_code = QStringLiteral("ENGINE");
             if (o.message.isEmpty())
                 o.message = bt_proto_tr("The engine reported a failure without a message.");
+            // A missing library: PythonRunner has replaced the engine's sentence with the one that says where
+            // to install it (its error text is the engine's own otherwise).
+            if (o.error_code == QLatin1String("MISSING_PACKAGE") && !diag.isEmpty() && diag != o.message) {
+                o.technical = o.technical == diag ? o.message : o.message + QStringLiteral("\n\n") + o.technical;
+                o.message = diag;
+            }
             return o;
         }
         // success: true — only from a process that ended normally.

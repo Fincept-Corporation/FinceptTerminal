@@ -58,6 +58,12 @@ MAJOR_CURRENCIES = ["USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD",
                     "NOK", "SEK", "DKK", "CNY", "PLN", "HUF", "CZK"]
 
 
+def _year_start() -> date:
+    """1 January of this year; of last year in the first days of a year, which has no rates yet."""
+    today = date.today()
+    return date(today.year - (today.month == 1 and today.day <= 10), 1, 1)
+
+
 # ---------------------------------------------------------------------------
 # Error container
 # ---------------------------------------------------------------------------
@@ -139,10 +145,9 @@ class BNRWrapper:
                 ccy  = rate_el.get("currency", "")
                 mult = int(rate_el.get("multiplier", "1"))
                 try:
-                    val = float(rate_el.text or "0")
-                    row[ccy] = round(val / mult, 6)
+                    row[ccy] = round(float(rate_el.text) / mult, 6)
                 except (ValueError, TypeError):
-                    pass
+                    pass  # no rate that day
             if d:
                 rows.append(row)
 
@@ -165,6 +170,17 @@ class BNRWrapper:
 
     def _year_url(self, year: int) -> str:
         return f"{BASE_URL}/files/xml/years/nbrfxrates{year}.xml"
+
+    def _rows_between(self, start: date, end: date) -> List[Dict[str, Any]]:
+        """Rates published from `start` to `end`. The file of a new year appears with its first rates."""
+        rows: List[Dict[str, Any]] = []
+        for y in range(start.year, end.year + 1):
+            try:
+                rows += self._parse_dataset(self._fetch_xml(self._year_url(y)))
+            except (requests.exceptions.RequestException, ValueError):
+                if y == start.year or y != _year_start().year + 1:
+                    raise
+        return [r for r in rows if start.isoformat() <= r["date"] <= end.isoformat()]
 
     # ------------------------------------------------------------------
     # Public methods
@@ -222,16 +238,16 @@ class BNRWrapper:
             return BNRError(f"date/{rate_date}", _error_text(e)).to_dict()
 
     def get_year(self, year: Optional[int] = None) -> Dict[str, Any]:
-        """All reference rates for a full calendar year."""
-        if year is None:
-            year = date.today().year
+        """All reference rates for a calendar year (this year's when none is given)."""
+        start = date(year, 1, 1) if year else _year_start()
+        end   = date(year, 12, 31) if year else date.today()
+        year  = end.year
         url = self._year_url(year)
         try:
-            content = self._fetch_xml(url)
-            rows    = self._parse_dataset(content)
+            rows = self._rows_between(start, end)
             return {
                 "success":   True,
-                "year":      year,
+                "year":      int(rows[-1]["date"][:4]) if rows else year,
                 "data":      rows,
                 "count":     len(rows),
                 "note":      "RON per 1 unit of foreign currency",
@@ -253,17 +269,7 @@ class BNRWrapper:
         try:
             start = datetime.strptime(start_date, "%Y-%m-%d").date()
             end   = datetime.strptime(end_date, "%Y-%m-%d").date() if end_date else date.today()
-
-            years = list(range(start.year, end.year + 1))
-            all_rows: List[Dict[str, Any]] = []
-
-            for y in years:
-                content = self._fetch_xml(self._year_url(y))
-                rows    = self._parse_dataset(content)
-                all_rows.extend(rows)
-
-            filtered = [r for r in all_rows
-                        if start_date <= r.get("date", "") <= end.isoformat()]
+            filtered = self._rows_between(start, end)
             return {
                 "success":    True,
                 "start_date": start_date,
@@ -289,21 +295,19 @@ class BNRWrapper:
         """
         try:
             currency = currency.upper()
-            if start_date is None:
-                start_date = date(date.today().year, 1, 1).isoformat()
-            end   = end_date or date.today().isoformat()
-            start = datetime.strptime(start_date, "%Y-%m-%d").date()
-            endd  = datetime.strptime(end, "%Y-%m-%d").date()
-
-            years = list(range(start.year, endd.year + 1))
-            all_rows: List[Dict[str, Any]] = []
-            for y in years:
-                content = self._fetch_xml(self._year_url(y))
-                rows    = self._parse_dataset(content)
-                for r in rows:
-                    if start_date <= r.get("date", "") <= end and currency in r:
-                        all_rows.append({"date": r["date"], currency: r[currency]})
-
+            start = datetime.strptime(start_date, "%Y-%m-%d").date() if start_date else _year_start()
+            endd  = datetime.strptime(end_date, "%Y-%m-%d").date() if end_date else date.today()
+            start_date, end = start.isoformat(), endd.isoformat()
+            rows     = self._rows_between(start, endd)
+            all_rows = [{"date": r["date"], currency: r[currency]} for r in rows if currency in r]
+            if not all_rows:
+                known = sorted({c for r in rows for c in r} - {"date"})
+                if known:
+                    return {**BNRError(f"currency/{currency}", f"The National Bank of Romania has no rate for {currency} "
+                                                               f"from {start_date} to {end}. It has: {', '.join(known)}"
+                                       ).to_dict(), "code": "bad_args"}
+                return {**BNRError(f"currency/{currency}", f"The National Bank of Romania published no rates from "
+                                                           f"{start_date} to {end}").to_dict(), "code": "no_data"}
             return {
                 "success":    True,
                 "currency":   currency,
@@ -324,18 +328,15 @@ class BNRWrapper:
     def get_major_currencies(self, start_date: Optional[str] = None) -> Dict[str, Any]:
         """Major currencies vs RON for current year (or from start_date)."""
         try:
-            if start_date is None:
-                start_date = date(date.today().year, 1, 1).isoformat()
-            content = self._fetch_xml(self._year_url(date.today().year))
-            rows    = self._parse_dataset(content)
+            start = datetime.strptime(start_date, "%Y-%m-%d").date() if start_date else _year_start()
+            start_date = start.isoformat()
             filtered = []
-            for r in rows:
-                if r.get("date", "") >= start_date:
-                    entry = {"date": r["date"]}
-                    for c in MAJOR_CURRENCIES:
-                        if c in r:
-                            entry[c] = r[c]
-                    filtered.append(entry)
+            for r in self._rows_between(start, date.today()):
+                entry = {"date": r["date"]}
+                for c in MAJOR_CURRENCIES:
+                    if c in r:
+                        entry[c] = r[c]
+                filtered.append(entry)
             return {
                 "success":    True,
                 "currencies": MAJOR_CURRENCIES,
@@ -429,8 +430,7 @@ def main() -> None:
             else:
                 result = wrapper.get_date(sys.argv[2])
         elif cmd == "year":
-            y = int(_a(2, date.today().year))
-            result = wrapper.get_year(y)
+            result = wrapper.get_year(int(_a(2) or 0))
         elif cmd == "range":
             if len(sys.argv) < 3:
                 result = {"error": "range requires <start_date>"}

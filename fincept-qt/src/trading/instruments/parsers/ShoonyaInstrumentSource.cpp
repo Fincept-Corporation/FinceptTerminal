@@ -13,23 +13,20 @@
 namespace fincept::trading {
 namespace {
 
-// Per-exchange "<EX>_symbols.txt.zip" masters. Column layout differs per file.
-const QStringList kExchanges = {"NSE", "NFO", "CDS", "MCX", "BSE", "BFO"};
-
 // Combined-payload section marker (download joins all exchanges into one blob;
 // parse splits on it because each exchange has a different column layout).
 const QString kMarker = QStringLiteral("#EX:");
 
+// Per-exchange "<EX>_symbols.txt.zip" masters. Only currencies can be done without.
 QByteArray download_shoonya(const BrokerCredentials&) {
+    static const QStringList kExchanges{"NSE", "BSE", "NFO", "BFO", "MCX", "CDS"};
     QByteArray combined;
     for (const QString& ex : kExchanges) {
-        const QString url = QString("https://api.shoonya.com/%1_symbols.txt.zip").arg(ex);
-        const QByteArray zip = http_get_blocking(url);
-        if (zip.isEmpty())
-            continue;
-        const QByteArray txt = decompress::unzip_first_entry(zip);
+        const QByteArray txt = decompress::unzip_entry(
+            http_get_blocking(QStringLiteral("https://api.shoonya.com/%1_symbols.txt.zip").arg(ex)));
         if (txt.isEmpty()) {
-            LOG_WARN("ShoonyaSource", QString("Could not unzip %1").arg(url));
+            if (ex != QLatin1String("CDS"))
+                return {};
             continue;
         }
         combined += (kMarker + ex + "\n").toUtf8();
@@ -52,7 +49,7 @@ bool extract_row(const QString& ex, const QStringList& c, NorenRow& out) {
         out.name = c[3];
         out.brsymbol = c[4];
         out.raw_instrument = c[5];
-        out.tick_size = (c.size() > 6 ? c[6].toDouble() : 5.0) / 100.0; // paise → rupees
+        out.tick_size = c.value(6).toDouble();
         return true;
     }
     if (ex == "NFO" || ex == "BFO") {
@@ -130,10 +127,12 @@ QVector<Instrument> parse_shoonya(const QByteArray& payload) {
         NorenRow r;
         if (!extract_row(ex, c, r))
             continue;
-        if (r.token.toLongLong() == 0)
-            continue;
-        out.append(noren_build(QStringLiteral("shoonya"), r));
+        if (auto inst = noren_build(QStringLiteral("shoonya"), r))
+            out.append(*std::move(inst));
     }
+
+    if (out.isEmpty())
+        return out;
 
     // BSE indices are not present in the master — Shoonya documents fixed tokens.
     for (const auto& idx : {qMakePair(QStringLiteral("SENSEX"), QStringLiteral("1")),
@@ -144,8 +143,8 @@ QVector<Instrument> parse_shoonya(const QByteArray& payload) {
         r.name = idx.first;
         r.brsymbol = idx.first;
         r.raw_instrument = "INDEX";
-        r.is_bse_index = true;
-        out.append(noren_build(QStringLiteral("shoonya"), r));
+        if (auto inst = noren_build(QStringLiteral("shoonya"), r))
+            out.append(*std::move(inst));
     }
 
     LOG_DEBUG("ShoonyaSource", QString("Parsed %1 Shoonya instruments").arg(out.size()));

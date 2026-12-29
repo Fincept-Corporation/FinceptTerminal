@@ -2,6 +2,9 @@
 // Equity Bottom Panel — tabbed: Positions, Holdings, Orders, Funds, Stats
 
 #include "screens/equity_trading/EquityTypes.h"
+#include "screens/equity_trading/ProtectPositionDialog.h"
+#include "services/trade_journal/JournalTypes.h"
+#include "trading/BrokerAccount.h"
 #include "trading/BrokerInterface.h"
 #include "trading/TradingTypes.h"
 
@@ -16,6 +19,8 @@
 #include <QVector>
 #include <QWidget>
 
+#include <optional>
+
 class QDateEdit;
 
 namespace fincept::screens::equity {
@@ -29,6 +34,11 @@ class EquityBottomPanel : public QWidget {
     // Paper mode data
     void set_paper_positions(const QVector<trading::PtPosition>& positions);
     void set_paper_orders(const QVector<trading::PtOrder>& orders);
+
+    /// The position (else the holding) in this symbol, as the tables show it.
+    std::optional<HeldPosition> held_position(const QString& symbol, const QString& product = {}) const;
+    /// Opens the stop and target of that position.
+    void protect_position(const QString& symbol, const QString& product);
 
     // Live broker data
     void set_positions(const QVector<trading::BrokerPosition>& positions);
@@ -55,6 +65,7 @@ class EquityBottomPanel : public QWidget {
     void set_condition_codes(const QMap<QString, QString>& codes);
 
     void set_mode(bool is_paper);
+    bool is_paper() const { return is_paper_; } // the tables show the terminal's own simulator
 
     void set_account_id(const QString& account_id);
 
@@ -106,10 +117,15 @@ class EquityBottomPanel : public QWidget {
     // Simulated fills of the paper account (FILLS tab, shown in paper mode).
     // `note` is shown on every row ("SIMULATED · delayed price").
     void set_paper_trades(const QVector<trading::PtTrade>& trades, const QString& note);
+    /// What the account executed at its broker today, with what it cost (TradeJournalService).
+    void set_live_fills(const QVector<services::journal::Fill>& fills,
+                        const QVector<services::journal::FillCost>& costs);
 
   signals:
     void cancel_order_requested(const QString& order_id);
-    void modify_order_requested(const QString& order_id, double new_qty, double new_price);
+    void change_order_requested(const fincept::trading::BrokerOrderInfo& order);
+    // The same order again (`opposite`: on the other side), into the ticket.
+    void repeat_order_requested(const fincept::trading::BrokerOrderInfo& order, bool opposite);
     void import_holdings_requested(const QVector<trading::BrokerHolding>& holdings);
     void replicate_portfolio_requested();
     void cancel_all_orders_requested(const QString& account_id);
@@ -191,8 +207,6 @@ class EquityBottomPanel : public QWidget {
     void rerender_from_cache();
     // The holdings table's money headers carry the account currency ("Invested (₹)").
     void apply_money_headers();
-    // The quantity / price edit dialog shared by broker and paper orders.
-    void open_modify_dialog(const QString& order_id, double qty, double price, const QString& price_caption);
     QHash<QString, SymbolMeta> meta_;
     QTableWidget* fills_table_ = nullptr;
     int fills_tab_idx_ = -1;
@@ -216,6 +230,19 @@ class EquityBottomPanel : public QWidget {
     // convert button. `paper_pid` is empty for live rows (no convert).
     QWidget* make_positions_action_cell(const QString& symbol, const QString& exchange, const QString& product,
                                         double qty, const QString& side, bool show_convert, const QString& paper_pid);
+
+    // The order of the ORDERS tab with this id, a paper order in the same form.
+    std::optional<trading::BrokerOrderInfo> order_shown(const QString& order_id) const;
+
+    // The "Stop · Target" column of positions and holdings (ExitPlans): what protects a row, and a
+    // click to set or change it.
+    HeldPosition held_of(const trading::PtPosition& position, const trading::BrokerAccount& account) const;
+    HeldPosition held_of(const trading::BrokerPosition& position, const trading::BrokerAccount& account) const;
+    HeldPosition held_of(const trading::BrokerHolding& holding, const trading::BrokerAccount& account) const;
+    void show_protection(QTableWidget* table, int row, const HeldPosition& held);
+    void refresh_protection();
+    void protect(const HeldPosition& held);
+    QString fills_tab_tip(bool paper) const;
 
     // Open positions currently in profit (sign > 0) or loss (sign < 0), from the
     // tick-updated rows the header chips are computed from. Flat (qty 0) rows and
@@ -259,6 +286,8 @@ class EquityBottomPanel : public QWidget {
 
     // Last payloads, kept to re-render on a format change (rerender_from_cache).
     QVector<trading::BrokerOrderInfo> last_orders_;
+    QVector<services::journal::Fill> last_fills_;
+    QVector<services::journal::FillCost> last_fill_costs_; // of last_fills_
     QVector<trading::PtOrder> last_paper_orders_;
     bool orders_are_paper_ = false;
     QVector<trading::PtTrade> last_paper_trades_;

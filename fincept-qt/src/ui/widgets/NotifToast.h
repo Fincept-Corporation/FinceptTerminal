@@ -1,56 +1,33 @@
 #pragma once
-#include "services/notifications/NotificationService.h"
+#include "ui/notifications/PopupQueue.h"
 
-#include <QLabel>
-#include <QPropertyAnimation>
-#include <QTimer>
-#include <QWidget>
+#include <QFrame>
+#include <QString>
+
+class QEnterEvent;
+class QEvent;
+class QMouseEvent;
 
 namespace fincept::ui {
 
-/// Slide-in toast notification overlay.
-/// Anchored to the top-right of its parent widget.
-/// Shows for ~4 seconds then auto-dismisses.
-///
-/// Usage:
-///   auto* toast = new NotifToast(main_window);
-///   connect(&NotificationService::instance(),
-///           &NotificationService::notification_received,
-///           toast, &NotifToast::show_notification);
-class NotifToast : public QWidget {
+/// One pop-up message: a small window of its own that never takes the keyboard. Its owner,
+/// DesktopNotifier, places it and decides how long it stays.
+class NotifToast : public QFrame {
     Q_OBJECT
   public:
-    explicit NotifToast(QWidget* parent = nullptr);
+    NotifToast(const PopupMessage& message, const QString& time_text);
 
-  public slots:
-    void show_notification(const fincept::notifications::NotificationRecord& record);
+    static int card_width();
+
+  signals:
+    /// The pointer came over it (true) or left it.
+    void hovered(bool over);
+    void clicked();
 
   protected:
-    void paintEvent(QPaintEvent* e) override;
-    void showEvent(QShowEvent* e) override;
-    void hideEvent(QHideEvent* e) override;
-    void resizeEvent(QResizeEvent* e) override;
-
-  private:
-    void reposition();
-    void dismiss();
-    /// TOAST_W x TOAST_H at the default font size, scaled with the user's font.
-    void apply_size();
-
-    QLabel* level_dot_ = nullptr;
-    QLabel* title_lbl_ = nullptr;
-    QLabel* msg_lbl_ = nullptr;
-    QLabel* time_lbl_ = nullptr;
-    QTimer* auto_dismiss_ = nullptr;
-    QPropertyAnimation* slide_anim_ = nullptr;
-
-    fincept::notifications::NotifLevel current_level_{fincept::notifications::NotifLevel::Info};
-
-    static constexpr int TOAST_W = 320;
-    static constexpr int TOAST_H = 72;
-    static constexpr int MARGIN = 12;
-    static constexpr int AUTO_DISMISS_MS = 4000;
-    static constexpr int ANIM_MS = 250;
+    void enterEvent(QEnterEvent* e) override;
+    void leaveEvent(QEvent* e) override;
+    void mouseReleaseEvent(QMouseEvent* e) override;
 };
 
 } // namespace fincept::ui

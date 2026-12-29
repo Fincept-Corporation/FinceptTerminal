@@ -4,6 +4,7 @@
 // refresh_installed, refresh_tools, update_status_bar.
 // Part of the partial-class split of McpServersScreen.cpp.
 
+#include "core/i18n/CatalogTexts.h"
 #include "core/logging/Logger.h"
 #include "core/session/ScreenStateManager.h"
 #include "mcp/McpManager.h"
@@ -519,7 +520,9 @@ void McpServersScreen::refresh_installed() {
 
     for (const auto& s : servers) {
         if (!search.isEmpty() && !s.name.contains(search, Qt::CaseInsensitive) &&
-            !s.description.contains(search, Qt::CaseInsensitive) && !s.category.contains(search, Qt::CaseInsensitive))
+            !s.description.contains(search, Qt::CaseInsensitive) &&
+            !i18n::catalog_text(s.description).contains(search, Qt::CaseInsensitive) &&
+            !s.category.contains(search, Qt::CaseInsensitive))
             continue;
 
         auto* card = build_server_card(s);

@@ -1,8 +1,9 @@
 #include "screens/crypto_center/tabs/HomeTab.h"
-#include "screens/crypto_center/CryptoCenterText.h"
 
 #include "core/logging/Logger.h"
 #include "datahub/DataHub.h"
+#include "screens/crypto_center/CryptoCenterText.h"
+#include "screens/crypto_center/panels/AllocationPanel.h"
 #include "screens/crypto_center/panels/HoldingsTable.h"
 #include "services/wallet/WalletService.h"
 #include "services/wallet/WalletTypes.h"
@@ -18,6 +19,7 @@
 #include <QHideEvent>
 #include <QLabel>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QShowEvent>
 #include <QSignalBlocker>
 #include <QTimer>
@@ -105,7 +107,17 @@ HomeTab::HomeTab(QWidget* parent) : QWidget(parent) {
 HomeTab::~HomeTab() = default;
 
 void HomeTab::build_ui() {
-    auto* root = new QVBoxLayout(this);
+    // The page can be taller than the window: it scrolls, the header above it stays.
+    auto* page = new QVBoxLayout(this);
+    page->setContentsMargins(0, 0, 0, 0);
+    auto* scroll = new QScrollArea(this);
+    scroll->setObjectName(QStringLiteral("homeTabScroll"));
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    page->addWidget(scroll);
+    auto* content = new QWidget(scroll);
+    content->setObjectName(QStringLiteral("homeTabContent"));
+    auto* root = new QVBoxLayout(content);
     root->setContentsMargins(14, 14, 14, 14);
     root->setSpacing(10);
 
@@ -281,6 +293,11 @@ void HomeTab::build_ui() {
 
     root->addLayout(top_row);
 
+    auto* allocation = new panels::AllocationPanel(content);
+    connect(holdings_table_, &panels::HoldingsTable::holdings_changed, allocation,
+            &panels::AllocationPanel::set_holdings);
+    root->addWidget(allocation);
+
     // ── Roadmap panel ─────────────────────────────────────────────────────
     {
         roadmap_panel_ = new QFrame(this);
@@ -317,6 +334,7 @@ void HomeTab::build_ui() {
     }
     root->addWidget(roadmap_panel_);
     root->addStretch(1);
+    scroll->setWidget(content);
 
     // ── Accessibility ─────────────────────────────────────────────────────
     copy_button_->setAccessibleName(tr("Copy wallet address to clipboard"));
@@ -363,47 +381,77 @@ void HomeTab::apply_theme() {
     using namespace ui::colors;
     const QString font = home_font_stack();
 
-    const QString ss =
-        QString("QWidget#homeTab { background:%1; }"
-                       "QFrame#homeTabPanel { background:%2; border:1px solid %3; }"
-                       "QWidget#homeTabPanelHead { background:%10; border-bottom:1px solid %3; }"
-                       "QWidget#homeTabPanelFoot { background:%10; border-top:1px solid %3; }"
-                       "QLabel#homeTabPanelTitle { color:%4; font-family:%5; font-size:" + fincept::ui::fonts::px(-3) + "px;"
-                       "  font-weight:700; letter-spacing:1.2px; background:transparent; }"
-                       "QLabel#homeTabPanelStatus { color:%6; font-family:%5; font-size:" + fincept::ui::fonts::px(-4) + "px;"
-                       "  font-weight:700; letter-spacing:1.2px; background:transparent; }"
-                       "QLabel#homeTabPanelStatusOk { color:%9; font-family:%5; font-size:" + fincept::ui::fonts::px(-4) + "px;"
-                       "  font-weight:700; letter-spacing:1.2px; background:transparent; }"
-                       "QWidget#homeTabRow { background:transparent; border-bottom:1px solid %3; }"
-                       "QWidget#homeTabRow[isLast=\"true\"] { border-bottom:none; }"
-                       "QLabel#homeTabCaption { color:%7; font-family:%5; font-size:" + fincept::ui::fonts::px(-4) + "px;"
-                       "  font-weight:700; letter-spacing:1.2px; background:transparent; }"
-                       "QLabel#homeTabRowValue { color:%8; font-family:%5; font-size:" + fincept::ui::fonts::px(-2) + "px;"
-                       "  background:transparent; }"
-                       "QFrame#homeTabErrorStrip { background:" + ui::colors::alpha(DANGER, 0.10) + ";"
-                       "  border:1px solid %11; }"
-                       "QLabel#homeTabErrorIcon { color:%11; font-family:%5; font-size:" + fincept::ui::fonts::px(-1) + "px;"
-                       "  font-weight:700; background:transparent; }"
-                       "QLabel#homeTabErrorText { color:%11; font-family:%5; font-size:" + fincept::ui::fonts::px(-3) + "px;"
-                       "  background:transparent; }"
-                       "QPushButton#homeTabButton { background:%10; color:%7; border:1px solid %3;"
-                       "  font-family:%5; font-size:" + fincept::ui::fonts::px(-3) + "px; font-weight:700; letter-spacing:1px; padding:0 12px; }"
-                       "QPushButton#homeTabButton:hover { background:%12; color:%8; border-color:%13; }"
-                       "QPushButton#homeTabDangerButton { background:" + ui::colors::alpha(DANGER, 0.10) + "; color:%11;"
-                       "  border:1px solid %14; font-family:%5; font-size:" + fincept::ui::fonts::px(-3) + "px; font-weight:700;"
-                       "  letter-spacing:1px; padding:0 12px; }"
-                       "QPushButton#homeTabDangerButton:hover { background:%11; color:" + QString(TEXT_ON_ACCENT()) + "; }"
-                       "QPushButton#homeTabToggle { background:transparent; color:%6; border:1px solid %3;"
-                       "  font-family:%5; font-size:" + fincept::ui::fonts::px(-4) + "px; font-weight:700; letter-spacing:1.2px;"
-                       "  padding:0 10px; }"
-                       "QPushButton#homeTabToggle:hover { color:%8; border-color:%13; }"
-                       "QPushButton#homeTabToggle:checked { background:" + ui::colors::alpha(AMBER, 0.12) + "; color:%4;"
-                       "  border-color:%4; }"
-                       "QLabel#homeTabRoadmapBody { color:%7; font-family:%5; font-size:" + fincept::ui::fonts::px(-3) + "px;"
-                       "  background:transparent; }")
-            .arg(BG_BASE(), BG_SURFACE(), BORDER_DIM(), AMBER(), font, TEXT_TERTIARY(), TEXT_SECONDARY(),
-                 TEXT_PRIMARY(), SUCCESS())
-            .arg(BG_RAISED(), DANGER(), BG_HOVER(), BORDER_BRIGHT(), ui::colors::tint(DANGER, 0.45));
+    const QString ss = QString("QWidget#homeTab, QWidget#homeTabContent { background:%1; }"
+                               "QScrollArea#homeTabScroll { background:%1; border:none; }"
+                               "QFrame#homeTabPanel { background:%2; border:1px solid %3; }"
+                               "QWidget#homeTabPanelHead { background:%10; border-bottom:1px solid %3; }"
+                               "QWidget#homeTabPanelFoot { background:%10; border-top:1px solid %3; }"
+                               "QLabel#homeTabPanelTitle { color:%4; font-family:%5; font-size:" +
+                               fincept::ui::fonts::px(-3) +
+                               "px;"
+                               "  font-weight:700; letter-spacing:1.2px; background:transparent; }"
+                               "QLabel#homeTabPanelStatus { color:%6; font-family:%5; font-size:" +
+                               fincept::ui::fonts::px(-4) +
+                               "px;"
+                               "  font-weight:700; letter-spacing:1.2px; background:transparent; }"
+                               "QLabel#homeTabPanelStatusOk { color:%9; font-family:%5; font-size:" +
+                               fincept::ui::fonts::px(-4) +
+                               "px;"
+                               "  font-weight:700; letter-spacing:1.2px; background:transparent; }"
+                               "QWidget#homeTabRow { background:transparent; border-bottom:1px solid %3; }"
+                               "QWidget#homeTabRow[isLast=\"true\"] { border-bottom:none; }"
+                               "QLabel#homeTabCaption { color:%7; font-family:%5; font-size:" +
+                               fincept::ui::fonts::px(-4) +
+                               "px;"
+                               "  font-weight:700; letter-spacing:1.2px; background:transparent; }"
+                               "QLabel#homeTabRowValue { color:%8; font-family:%5; font-size:" +
+                               fincept::ui::fonts::px(-2) +
+                               "px;"
+                               "  background:transparent; }"
+                               "QFrame#homeTabErrorStrip { background:" +
+                               ui::colors::alpha(DANGER, 0.10) +
+                               ";"
+                               "  border:1px solid %11; }"
+                               "QLabel#homeTabErrorIcon { color:%11; font-family:%5; font-size:" +
+                               fincept::ui::fonts::px(-1) +
+                               "px;"
+                               "  font-weight:700; background:transparent; }"
+                               "QLabel#homeTabErrorText { color:%11; font-family:%5; font-size:" +
+                               fincept::ui::fonts::px(-3) +
+                               "px;"
+                               "  background:transparent; }"
+                               "QPushButton#homeTabButton { background:%10; color:%7; border:1px solid %3;"
+                               "  font-family:%5; font-size:" +
+                               fincept::ui::fonts::px(-3) +
+                               "px; font-weight:700; letter-spacing:1px; padding:0 12px; }"
+                               "QPushButton#homeTabButton:hover { background:%12; color:%8; border-color:%13; }"
+                               "QPushButton#homeTabDangerButton { background:" +
+                               ui::colors::alpha(DANGER, 0.10) +
+                               "; color:%11;"
+                               "  border:1px solid %14; font-family:%5; font-size:" +
+                               fincept::ui::fonts::px(-3) +
+                               "px; font-weight:700;"
+                               "  letter-spacing:1px; padding:0 12px; }"
+                               "QPushButton#homeTabDangerButton:hover { background:%11; color:" +
+                               QString(TEXT_ON_ACCENT()) +
+                               "; }"
+                               "QPushButton#homeTabToggle { background:transparent; color:%6; border:1px solid %3;"
+                               "  font-family:%5; font-size:" +
+                               fincept::ui::fonts::px(-4) +
+                               "px; font-weight:700; letter-spacing:1.2px;"
+                               "  padding:0 10px; }"
+                               "QPushButton#homeTabToggle:hover { color:%8; border-color:%13; }"
+                               "QPushButton#homeTabToggle:checked { background:" +
+                               ui::colors::alpha(AMBER, 0.12) +
+                               "; color:%4;"
+                               "  border-color:%4; }"
+                               "QLabel#homeTabRoadmapBody { color:%7; font-family:%5; font-size:" +
+                               fincept::ui::fonts::px(-3) +
+                               "px;"
+                               "  background:transparent; }")
+                           .arg(BG_BASE(), BG_SURFACE(), BORDER_DIM(), AMBER(), font, TEXT_TERTIARY(), TEXT_SECONDARY(),
+                                TEXT_PRIMARY(), SUCCESS())
+                           .arg(BG_RAISED(), DANGER(), BG_HOVER(), BORDER_BRIGHT(), ui::colors::tint(DANGER, 0.45));
 
     setStyleSheet(ss);
 }

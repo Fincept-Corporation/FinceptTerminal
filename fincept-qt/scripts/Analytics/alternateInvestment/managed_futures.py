@@ -224,6 +224,7 @@ class ManagedFuturesAnalyzer(AlternativeInvestmentBase):
         # Initialize
         gross_wealth = Decimal('100')
         net_wealth = Decimal('100')
+        high_water = net_wealth
 
         total_mgmt_fees = Decimal('0')
         total_perf_fees = Decimal('0')
@@ -243,13 +244,15 @@ class ManagedFuturesAnalyzer(AlternativeInvestmentBase):
             # Net return before performance fee
             net_gain_before_perf = net_wealth * gross_return
 
-            # Performance fee (20% of gains above hurdle)
-            gains_above_hurdle = max(Decimal('0'), net_gain_before_perf - (net_wealth * self.hurdle_rate))
+            # Performance fee (20% of new profits: above the hurdle on the highest value so far)
+            gains_above_hurdle = max(Decimal('0'), net_wealth + net_gain_before_perf
+                                     - high_water * (Decimal('1') + self.hurdle_rate))
             perf_fee = gains_above_hurdle * self.performance_fee
             total_perf_fees += perf_fee
 
             # Final net wealth
             net_wealth = net_wealth + net_gain_before_perf - perf_fee
+            high_water = max(high_water, net_wealth)
 
             yearly_results.append({
                 'year': year,

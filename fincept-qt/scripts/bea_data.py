@@ -85,14 +85,16 @@ class BEAWrapper:
             return _missing_key(method)
         try:
             # Add API key to all requests
+            params = {k: v for k, v in params.items() if v is not None}
             params['UserID'] = self.api_key
             params['method'] = method
             params['resultformat'] = 'JSON'
 
-            # Add Year parameter if not specified (default to most recent)
-            if 'Year' not in params and method.startswith('GetData'):
+            # Most datasets need a list of years. Default to the last five: the current year alone is
+            # empty until BEA publishes it. Regional has the same default on BEA's side (LAST5).
+            if method == 'GetData' and 'Year' not in params and params.get('DatasetName') != 'Regional':
                 current_year = datetime.now().year
-                params['Year'] = str(current_year)
+                params['Year'] = ','.join(str(y) for y in range(current_year - 4, current_year + 1))
 
             url = f"{self.base_url}?{urlencode(params)}"
 
@@ -282,9 +284,6 @@ class BEAWrapper:
                 params['Year'] = year
             elif year_range:
                 params['Year'] = year_range
-            elif frequency == 'Q':
-                # Default to recent quarters for quarterly data
-                params['Year'] = f"{datetime.now().year-1}Q1,{datetime.now().year}Q4"
 
             result = self._make_request('GetData', params)
             return result
@@ -511,7 +510,8 @@ class BEAWrapper:
                 'DatasetName': 'Regional',
                 'TableName': table_name,
                 'LineCode': line_code,
-                'GeoFIPS': geo_fips
+                # 00000 is BEA's code for the whole country
+                'GeoFIPS': '00000' if str(geo_fips).upper() in ('US', 'USA') else geo_fips
             }
 
             if year:
@@ -583,8 +583,9 @@ class BEAWrapper:
         # Define regional datasets to include
         regional_datasets = [
             ('Personal Income', lambda: self.get_regional_data('SAINC1', '1', geo_fips, year)),
-            ('GDP by State', lambda: self.get_regional_data('SAGDP2N', '2', geo_fips, year)),
-            ('Real GDP', lambda: self.get_regional_data('SAGDP9N', '2', geo_fips, year))
+            # Line 1 is "All industry total"; line 2 would be private industries only.
+            ('GDP by State', lambda: self.get_regional_data('SAGDP2', '1', geo_fips, year)),
+            ('Real GDP', lambda: self.get_regional_data('SAGDP9', '1', geo_fips, year))
         ]
 
         overall_success = False
@@ -610,6 +611,35 @@ class BEAWrapper:
 
         result["success"] = overall_success
         return result
+
+
+BILLIONS_USD = "Billions $"
+
+
+def indicator_unit(name: str) -> str:
+    """The unit an INDICATOR_MAP name states: "Nominal GDP (Billions $)" -> "Billions $"."""
+    if "Billions" in name:
+        return BILLIONS_USD
+    if "%" in name:
+        return "%"
+    return "$ per person" if "per Capita" in name else "Index"
+
+
+def indicator_value(row: Dict[str, Any], unit: str) -> Optional[float]:
+    """
+    The value of a NIPA row in `unit`; None for a blank cell. BEA states a dollar level in units of
+    10**UNIT_MULT dollars (6 = millions), so an amount in billions has to be scaled.
+    """
+    text = str(row.get('DataValue') or '').replace(',', '').strip()
+    if not text or text in ('...', '---', '(NA)', '(D)', 'n.a.'):
+        return None
+    value = float(text)
+    if unit != BILLIONS_USD:
+        return value
+    if row.get('UNIT_MULT') in (None, ''):
+        raise ValueError("BEA did not state the unit of this table")
+    shift = int(row['UNIT_MULT']) - 9
+    return value * 10 ** shift if shift >= 0 else value / 10 ** -shift
 
 
 def main(args=None):
@@ -686,8 +716,9 @@ def main(args=None):
                 "disposable_income": {"table": "T20100", "line": "27", "name": "Disposable Personal Income (Billions $)"},
                 "personal_saving": {"table": "T20100", "line": "34", "name": "Personal Saving (Billions $)"},
                 "saving_rate": {"table": "T20100", "line": "35", "name": "Personal Saving Rate (%)"},
-                "pce_inflation": {"table": "T20301", "line": "1", "name": "PCE Price Index (% Change)"},
-                "core_pce_inflation": {"table": "T20301", "line": "25", "name": "Core PCE Price Index (% Change, ex Food & Energy)"},
+                # Table 2.3.7 is the change in PCE prices; 2.3.1 is the change in real PCE (volume).
+                "pce_inflation": {"table": "T20307", "line": "1", "name": "PCE Price Index (% Change)"},
+                "core_pce_inflation": {"table": "T20307", "line": "25", "name": "Core PCE Price Index (% Change, ex Food & Energy)"},
                 "gdp_per_capita": {"table": "T70100", "line": "1", "name": "GDP per Capita (Current $)"},
                 "govt_receipts": {"table": "T30100", "line": "1", "name": "Government Current Receipts (Billions $)"},
                 "personal_taxes": {"table": "T30100", "line": "3", "name": "Personal Current Taxes (Billions $)"},
@@ -723,17 +754,13 @@ def main(args=None):
 
             # Filter by LineNumber
             target_line = config['line']
+            unit = indicator_unit(config['name'])
             data_points = []
             for row in result.get('data', []):
                 if row.get('LineNumber') == target_line:
-                    try:
-                        val_str = row.get('DataValue', '').replace(',', '')
-                        if val_str and val_str not in ('...', '(NA)', 'n.a.'):
-                            value = float(val_str)
-                            period = row.get('TimePeriod', '')
-                            data_points.append({"date": period, "value": value})
-                    except (ValueError, TypeError):
-                        continue
+                    value = indicator_value(row, unit)
+                    if value is not None:
+                        data_points.append({"date": row.get('TimePeriod', ''), "value": value})
 
             # Sort by date
             data_points.sort(key=lambda x: x['date'])
@@ -746,6 +773,8 @@ def main(args=None):
                     "indicator_name": config['name'],
                     "country": "United States",
                     "source": "BEA NIPA",
+                    "unit": unit,
+                    "frequency": "annual",
                     "table": config['table'],
                     "line": config['line'],
                 }

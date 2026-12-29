@@ -128,6 +128,11 @@ const FeatureSpec* feature_spec(const QString& key) {
     return nullptr;
 }
 
+bool feature_uses_tools(const QString& key) {
+    const FeatureSpec* f = feature_spec(key);
+    return !f || f->needs_tools;
+}
+
 // ── ModelChoice ──────────────────────────────────────────────────────────────
 
 QString ModelChoice::provider_id() const {

@@ -8,6 +8,9 @@
 #pragma once
 
 #include "screens/portfolio/PortfolioTypes.h"
+#include "services/portfolio/PortfolioCash.h"
+#include "services/portfolio/PortfolioTaxRules.h"
+#include "services/portfolio/PortfolioValuation.h"
 
 #include <QDialog>
 #include <QString>
@@ -25,9 +28,14 @@ class QLabel;
 class QLineEdit;
 class QPushButton;
 class QRadioButton;
+class QScrollArea;
 class QSpinBox;
 class QTableWidget;
 class QToolButton;
+
+namespace fincept::screens::pfmt {
+class HoldingRulePicker;
+}
 
 namespace fincept::screens {
 
@@ -155,12 +163,20 @@ class PortfolioSettingsDialog : public QDialog {
     QString benchmark() const;
     std::optional<double> risk_free_override() const; ///< annual fraction
     bool track_cash() const;
+    /// Whether to record the money the ledger spends without showing it coming in, as deposits.
+    bool add_missing_deposits() const;
     QString lot_method() const;
-    int long_term_days() const;
+    portfolio::HoldingRule long_term() const;
+    /// The user's new choice, which is one for all portfolios; nullopt = left as it was.
+    std::optional<portfolio::CostFxBasis> cost_fx_change() const;
+
+  protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
 
   private:
     void add_blend_row(const QString& symbol, double weight_pct);
     void update_state();
+    void fit_to_screen(const QScrollArea* groups);
     QString blend_spec(QString* error) const;
 
     portfolio::Portfolio p_;
@@ -174,9 +190,16 @@ class PortfolioSettingsDialog : public QDialog {
     QDoubleSpinBox* rf_spin_ = nullptr;
     QLabel* rf_auto_label_ = nullptr;
     QCheckBox* cash_cb_ = nullptr;
+    portfolio::CashReview cash_; ///< of the stored ledger
+    QLabel* cash_hint_ = nullptr;
+    QCheckBox* deposits_cb_ = nullptr;
+    QLabel* deposits_hint_ = nullptr;
     QComboBox* lot_cb_ = nullptr;
     QLabel* lot_hint_ = nullptr;
-    QSpinBox* lt_spin_ = nullptr;
+    pfmt::HoldingRulePicker* lt_rule_ = nullptr;
+    portfolio::HoldingRule long_term_; ///< as stored
+    QComboBox* cost_fx_cb_ = nullptr;
+    portfolio::CostFxBasis cost_fx_ = portfolio::CostFxBasis::PurchaseDate; ///< as stored
     QLabel* recompute_note_ = nullptr;
     QPushButton* ok_btn_ = nullptr;
 };

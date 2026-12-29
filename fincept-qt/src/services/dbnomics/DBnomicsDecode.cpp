@@ -4,6 +4,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QRegularExpression>
 #include <QStringList>
 
 #include <algorithm>
@@ -41,6 +42,25 @@ QJsonArray dbndec_code_name_array(const QVector<T>& rows) {
 
 QString dbndec_compact(const QJsonDocument& doc) {
     return QString::fromUtf8(doc.toJson(QJsonDocument::Compact));
+}
+
+/// The last day of a period: "2024", "2024-S1", "2024-Q1", "2024-B1", "2024-01", "2024-W05", "2024-01-31".
+QDate dbndec_period_end(const fincept::services::DbnObservation& o) {
+    const QChar kind = o.period.size() > 5 ? o.period.at(5) : QChar();
+    int months = 0;
+    if (o.period.size() == 4)
+        months = 12;
+    else if (kind == QLatin1Char('S'))
+        months = 6;
+    else if (kind == QLatin1Char('Q'))
+        months = 3;
+    else if (kind == QLatin1Char('B'))
+        months = 2;
+    else if (kind.isDigit() && o.period.size() == 7)
+        months = 1;
+    if (months > 0)
+        return o.start.addMonths(months).addDays(-1);
+    return kind == QLatin1Char('W') ? o.start.addDays(6) : o.start;
 }
 
 } // namespace
@@ -143,8 +163,33 @@ DbnSearchPage decode_search(const QJsonDocument& response) {
 
 // ── /series/<provider>/<dataset>/<series>?observations=1 ─────────────────────
 
+QDate projected_from(const DbnDataPoint& point, const QDate& today) {
+    // DBnomics indexes old editions again, so the date in the code counts where there is one.
+    QDate as_of = today;
+    if (const QDate indexed = QDate::fromString(point.indexed_at.left(10), Qt::ISODate); indexed.isValid())
+        as_of = std::min(as_of, indexed);
+    static const QRegularExpression kEdition(QStringLiteral(":(\\d{4})-(\\d{2})$"));
+    if (const auto m = kEdition.match(point.dataset_code); m.hasMatch()) {
+        const QDate month(m.captured(1).toInt(), m.captured(2).toInt(), 1);
+        if (month.isValid())
+            as_of = std::min(as_of, month.addMonths(1).addDays(-1));
+    }
+    // Only a series that clearly runs ahead: surveys of the running quarter and prices of a day that has
+    // already begun elsewhere are observations.
+    QDate newest;
+    for (auto it = point.observations.crbegin(); it != point.observations.crend() && !newest.isValid(); ++it)
+        if (it->valid)
+            newest = it->start;
+    if (!newest.isValid() || newest <= as_of.addDays(7))
+        return {};
+    for (const DbnObservation& o : point.observations)
+        if (o.valid && o.start.isValid() && dbndec_period_end(o) > as_of)
+            return o.start;
+    return {};
+}
+
 DbnObservationsResult decode_observations(const QJsonDocument& response, const QString& series_id,
-                                          const QString& series_code) {
+                                          const QString& series_code, const QDate& today) {
     DbnObservationsResult out;
     const QJsonObject root = response.object();
     const QJsonArray docs = root.value(QLatin1String("series")).toObject().value(QLatin1String("docs")).toArray();
@@ -195,6 +240,8 @@ DbnObservationsResult decode_observations(const QJsonDocument& response, const Q
     dp.observations = std::move(obs);
     dp.frequency = doc.value(QLatin1String("@frequency")).toString();
     dp.indexed_at = doc.value(QLatin1String("indexed_at")).toString();
+    dp.dataset_code = doc.value(QLatin1String("dataset_code")).toString();
+    dp.projected_from = projected_from(dp, today);
     dp.provider_name = root.value(QLatin1String("provider")).toObject().value(QLatin1String("name")).toString();
     // Unit / seasonal adjustment: the label of the series' value in a unit-like / adjustment-like
     // dimension (names differ per provider: unit, UNIT_MEASURE, s_adj, seasonal, ADJUSTMENT …).

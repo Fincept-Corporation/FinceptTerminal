@@ -225,10 +225,8 @@ void BeaPanel::on_category_changed(int index) {
     const auto& inds = *kBeaCategories[index].indicators;
     for (const auto& ind : inds) {
         current_indicators_.append({ind.name, ind.id, ind.unit});
-        auto* item = new QListWidgetItem(ind.name + "  [" + ind.unit + "]");
-        item->setData(Qt::UserRole, ind.id);
-        item->setToolTip(ind.id + " — " + ind.unit);
-        indicator_list_->addItem(item);
+        auto* item = add_choice(indicator_list_, ind.name + "  [" + ind.unit + "]", ind.id);
+        item->setToolTip(ind.id + " — " + item->text());
     }
     if (indicator_list_->count() > 0)
         indicator_list_->setCurrentRow(0);
@@ -238,6 +236,7 @@ void BeaPanel::on_indicator_filter(const QString& text) {
     for (int i = 0; i < indicator_list_->count(); ++i) {
         auto* item = indicator_list_->item(i);
         item->setHidden(!text.isEmpty() && !item->text().contains(text, Qt::CaseInsensitive) &&
+                        !english_text(item).contains(text, Qt::CaseInsensitive) &&
                         !item->data(Qt::UserRole).toString().contains(text, Qt::CaseInsensitive));
     }
 }
@@ -299,10 +298,13 @@ void BeaPanel::on_result(const QString& request_id, const services::EconomicsRes
         return;
     }
 
-    const QJsonObject meta = result.data["metadata"].toObject();
-    const QString ind_name = meta["indicator_name"].toString(
-        indicator_list_->currentItem() ? indicator_list_->currentItem()->text().split("  [").first() : tr("Indicator"));
-
+    // The answer names the indicator, its unit and its frequency; the id asked for is the fallback.
+    const QJsonObject about = result.data["metadata"].toObject();
+    const QString ind_name = about["indicator_name"].toString(request_id.mid(10));
+    SeriesMeta meta;
+    meta.units = about["unit"].toString();
+    meta.frequency = about["frequency"].toString();
+    set_series_meta(meta);
     display(rows, "BEA: " + ind_name);
     LOG_DEBUG("BeaPanel", QString("Displayed %1 data points for %2").arg(rows.size()).arg(request_id));
 }

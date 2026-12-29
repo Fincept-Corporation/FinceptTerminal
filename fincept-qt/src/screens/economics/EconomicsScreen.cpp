@@ -4,6 +4,7 @@
 // Panels are lazy-constructed the first time their badge is clicked.
 #include "screens/economics/EconomicsScreen.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "core/logging/Logger.h"
 #include "core/session/ScreenStateManager.h"
 #include "screens/common/CommandRows.h"
@@ -15,6 +16,7 @@
 #include "screens/economics/panels/BlsPanel.h"
 #include "screens/economics/panels/CensusPanel.h"
 #include "screens/economics/panels/CftcPanel.h"
+#include "screens/economics/panels/CountryPanel.h"
 #include "screens/economics/panels/EcbPanel.h"
 #include "screens/economics/panels/EconDbPanel.h"
 #include "screens/economics/panels/EconPanelBase.h"
@@ -28,9 +30,9 @@
 #include "screens/economics/panels/FredPanel.h"
 #include "screens/economics/panels/GlobalCentralBanksPanel.h"
 #include "screens/economics/panels/IlostatPanel.h"
+#include "screens/economics/panels/ImfPanel.h"
 #include "screens/economics/panels/MarketModelsPanel.h"
 #include "screens/economics/panels/NberPanel.h"
-#include "screens/economics/panels/ImfPanel.h"
 #include "screens/economics/panels/OecdPanel.h"
 #include "screens/economics/panels/OnsPanel.h"
 #include "screens/economics/panels/OwIdPanel.h"
@@ -67,6 +69,7 @@ static const struct {
     const char* label;
     const char* color;
 } kSources[] = {
+    {"country", "By Country", "#0F766E"},
     {"worldbank", "World Bank", "#2563EB"},
     {"imf", "IMF", "#1B5E20"},
     {"fred", "FRED", "#B22222"},
@@ -104,6 +107,10 @@ static const struct {
 
 // ── Panel factory ─────────────────────────────────────────────────────────────
 static EconPanelBase* make_panel(const QString& id, QWidget* parent) {
+    if (id == "country")
+        return new CountryPanel(parent);
+    if (id == "country")
+        return new CountryPanel(parent);
     if (id == "worldbank")
         return new WorldBankPanel(parent);
     if (id == "imf")
@@ -239,11 +246,9 @@ void EconomicsScreen::build_ui() {
         entry.label = src.label;
         entry.color = src.color;
 
-        auto* btn = new QPushButton(src.label);
+        auto* btn = new QPushButton;
         btn->setObjectName(QStringLiteral("econBadge_") + src.id); // styled by the badge bar's stylesheet
         btn->setCheckable(true);
-        btn->setAccessibleName(tr("Data source: %1").arg(QString::fromUtf8(src.label)));
-        btn->setToolTip(tr("Switch to the %1 data source").arg(QString::fromUtf8(src.label)));
 
         const QString sid = src.id;
         connect(btn, &QPushButton::clicked, this, [this, sid]() { switch_to(sid); });
@@ -253,6 +258,7 @@ void EconomicsScreen::build_ui() {
         sources_.append(entry);
     }
     bhl->addStretch();
+    name_badges();
 
     // Left-to-right keyboard traversal across the source badges.
     for (int i = 1; i < sources_.size(); ++i)
@@ -267,6 +273,15 @@ void EconomicsScreen::build_ui() {
     stack_ = new QStackedWidget;
     stack_->setObjectName(QStringLiteral("econPanelStack"));
     root->addWidget(stack_, 1);
+}
+
+void EconomicsScreen::name_badges() {
+    for (const auto& entry : std::as_const(sources_)) {
+        const QString label = i18n::catalog_text(entry.label);
+        entry.badge->setText(label);
+        entry.badge->setAccessibleName(tr("Data source: %1").arg(label));
+        entry.badge->setToolTip(tr("Switch to the %1 data source").arg(label));
+    }
 }
 
 void EconomicsScreen::fit_to_font() {
@@ -323,7 +338,7 @@ void EconomicsScreen::retranslateUi() {
     if (subtitle_)
         subtitle_->setText(
             tr("%1 global data sources · 1000+ indicators").arg(static_cast<int>(std::size(kSources))));
-    // Source badge labels are brand/source names (data) and are not translated.
+    name_badges();
 }
 
 // ── Panel switching ───────────────────────────────────────────────────────────

@@ -2,6 +2,7 @@
 
 #include "screens/data_sources/ConnectorParamForm.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "screens/data_sources/DataWorkspace.h"
 #include "services/connectors/ConnectorService.h"
 #include "ui/widgets/InputMemory.h"
@@ -12,6 +13,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCompleter>
+#include <QCoreApplication>
 #include <QDateEdit>
 #include <QDir>
 #include <QDoubleSpinBox>
@@ -110,6 +112,11 @@ QString pfm_country_code(const PfmCountry& c, PfmCountryFormat f) {
     return QString::fromLatin1(c.iso3);
 }
 
+/// The country's name in the user's language (the market regions have the translations).
+QString pfm_country_name(const PfmCountry& c) {
+    return QCoreApplication::translate("MarketProfile", c.name);
+}
+
 /// The symbol to send for a picked instrument: its Yahoo market-data symbol, except that an index
 /// symbol loses its "^" when the param's example (help "e.g. SPX") is written without one.
 QString pfm_symbol_for(const fincept::core::instrument::Instrument& inst, const ConnectorParam& p) {
@@ -203,8 +210,8 @@ void ConnectorParamForm::build(const QString& connector, const QString& command,
         auto* lbl = new QLabel(amp_safe(label), body_);
         set_look(lbl, "field");
         QWidget* cell = i == path_index_ ? make_path_control(p, i) : make_control(p, i);
-        QString tip = p.help;
-        const QString kind = conn::param_kind_name(p.kind);
+        QString tip = i18n::catalog_text(p.help);
+        const QString kind = i18n::catalog_text(conn::param_kind_name(p.kind));
         tip += (tip.isEmpty() ? QString() : QStringLiteral("\n")) +
                (p.required ? tr("Required · %1").arg(kind)
                            : p.has_default && !p.default_value.isEmpty() ? tr("Optional · %1 · default %2").arg(kind, p.default_value)
@@ -330,7 +337,7 @@ QWidget* ConnectorParamForm::make_control(const ConnectorParam& p, int index) {
             box->set_compact(true);
             box->set_multi(p.is_list() || p.variadic);
             box->set_recent_key(QStringLiteral("data_sources"));
-            box->set_placeholder(p.help.isEmpty() ? tr("ticker, name or ISIN") : p.help);
+            box->set_placeholder(p.help.isEmpty() ? tr("ticker, name or ISIN") : i18n::catalog_text(p.help));
             if (real_default)
                 box->set_text(p.default_value);
             const ConnectorParam param = p;
@@ -355,7 +362,8 @@ QWidget* ConnectorParamForm::make_control(const ConnectorParam& p, int index) {
         case ParamKind::Country: {
             if (p.is_list() || p.variadic) {
                 auto* e = new QLineEdit(body_);
-                e->setPlaceholderText(p.help.isEmpty() ? tr("codes separated by commas, e.g. USA,CHN") : p.help);
+                e->setPlaceholderText(p.help.isEmpty() ? tr("codes separated by commas, e.g. USA,CHN")
+                                                       : i18n::catalog_text(p.help));
                 e->setText(p.default_value);
                 connect(e, &QLineEdit::returnPressed, this, &ConnectorParamForm::submitted);
                 w = e;
@@ -367,13 +375,13 @@ QWidget* ConnectorParamForm::make_control(const ConnectorParam& p, int index) {
             const PfmCountryFormat fmt = pfm_country_format(p);
             for (const PfmCountry& k : kPfmCountries) {
                 const QString code = pfm_country_code(k, fmt);
-                c->addItem(code == QString::fromUtf8(k.name) ? code : code + QLatin1String(kPfmCountrySep) + QString::fromUtf8(k.name),
-                           code);
+                const QString name = pfm_country_name(k);
+                c->addItem(code == name ? code : code + QLatin1String(kPfmCountrySep) + name, code);
             }
             c->completer()->setFilterMode(Qt::MatchContains);
             c->completer()->setCompletionMode(QCompleter::PopupCompletion);
             c->setEditText(p.default_value);
-            c->lineEdit()->setPlaceholderText(p.help.isEmpty() ? tr("country") : p.help);
+            c->lineEdit()->setPlaceholderText(p.help.isEmpty() ? tr("country") : i18n::catalog_text(p.help));
             // Picking "USA — United States" puts the code alone in the box.
             QPointer<QComboBox> guard(c);
             auto to_code = [guard](const QString&) {
@@ -401,7 +409,8 @@ QWidget* ConnectorParamForm::make_control(const ConnectorParam& p, int index) {
                 break;
             }
             auto* e = new QLineEdit(body_);
-            e->setPlaceholderText(p.help.isEmpty() ? (p.required ? tr("required") : tr("(not set)")) : p.help);
+            e->setPlaceholderText(p.help.isEmpty() ? (p.required ? tr("required") : tr("(not set)"))
+                                                   : i18n::catalog_text(p.help));
             e->setText(p.default_value);
             e->setClearButtonEnabled(true);
             connect(e, &QLineEdit::returnPressed, this, &ConnectorParamForm::submitted);
@@ -420,7 +429,7 @@ QWidget* ConnectorParamForm::make_path_control(const ConnectorParam& p, int inde
     hl->setContentsMargins(0, 0, 0, 0);
     hl->setSpacing(6);
     auto* e = new QLineEdit(row);
-    e->setPlaceholderText(p.help.isEmpty() ? tr("path of a file on this computer") : p.help);
+    e->setPlaceholderText(p.help.isEmpty() ? tr("path of a file on this computer") : i18n::catalog_text(p.help));
     e->setText(p.default_value);
     e->setClearButtonEnabled(true);
     hl->addWidget(e, 1);

@@ -44,32 +44,37 @@ TABLES = {
     # Interest rates
     "f1":  {"name": "Money Market Interest Rates",              "category": "interest_rates"},
     "f2":  {"name": "Capital Market Yields - Government Bonds", "category": "interest_rates"},
-    "f3":  {"name": "Capital Market Yields - Non-Government",   "category": "interest_rates"},
+    "f3":  {"name": "Corporate Bond Yields - Non-Financial",    "category": "interest_rates"},
     "f4":  {"name": "Retail Deposit and Investment Rates",      "category": "interest_rates"},
     "f5":  {"name": "Indicator Lending Rates",                  "category": "interest_rates"},
     "f6":  {"name": "Housing Lending Rates",                    "category": "interest_rates"},
-    "f7":  {"name": "Borrowing and Deposit Rates (Business)",   "category": "interest_rates"},
+    "f7":  {"name": "Business Lending Rates",                   "category": "interest_rates"},
     # Exchange rates
-    "f11": {"name": "Exchange Rates - Daily",                   "category": "exchange_rates"},
+    "f11": {"name": "Exchange Rates - End of Month",            "category": "exchange_rates"},
+    "f11.1": {"name": "Exchange Rates - Daily",                 "category": "exchange_rates"},
     "f12": {"name": "USD Exchange Rates",                       "category": "exchange_rates"},
     "f15": {"name": "Real Exchange Rate Measures",              "category": "exchange_rates"},
     # Monetary & credit aggregates
     "d1":  {"name": "Growth in Selected Financial Aggregates",  "category": "monetary"},
     "d2":  {"name": "Lending and Credit Aggregates",            "category": "monetary"},
     "d3":  {"name": "Monetary Aggregates",                      "category": "monetary"},
-    # Balance of payments / external
-    "b1":  {"name": "RBA Balance Sheet",                        "category": "balance_sheet"},
-    "b2":  {"name": "Banknotes on Issue",                       "category": "balance_sheet"},
+    # Balance sheets
+    "a1":  {"name": "RBA Balance Sheet",                        "category": "balance_sheet"},
+    "b1":  {"name": "Assets of Financial Institutions",         "category": "balance_sheet"},
+    "b2":  {"name": "Banks - Off-Balance Sheet Business",       "category": "balance_sheet"},
     # Inflation / prices
     "g1":  {"name": "Consumer Price Inflation",                 "category": "inflation"},
-    "g2":  {"name": "Consumer Price Inflation Expectations",    "category": "inflation"},
-    "g3":  {"name": "Inflation Expectations Survey",            "category": "inflation"},
-    # Housing
-    "f20": {"name": "House Price Growth",                       "category": "housing"},
+    "g2":  {"name": "Consumer Price Inflation - Expenditure Groups", "category": "inflation"},
+    "g3":  {"name": "Inflation Expectations",                   "category": "inflation"},
     # Labour / economic activity
-    "h1":  {"name": "Labour Market",                            "category": "labour"},
-    "h3":  {"name": "Gross Domestic Product",                   "category": "gdp"},
-    "h5":  {"name": "Business Indicators",                      "category": "business"},
+    "h1":  {"name": "Gross Domestic Product and Income",        "category": "gdp"},
+    "h2":  {"name": "Demand and Income",                        "category": "gdp"},
+    "h3":  {"name": "Monthly Activity Indicators",              "category": "business"},
+    "h4":  {"name": "Labour Costs and Productivity",            "category": "labour"},
+    "h5":  {"name": "Labour Force",                             "category": "labour"},
+    # Trade and commodities
+    "i1":  {"name": "International Trade and Balance of Payments", "category": "external"},
+    "i2":  {"name": "Commodity Prices",                         "category": "external"},
     # Payments
     "c1":  {"name": "Credit and Charge Cards",                  "category": "payments"},
 }
@@ -85,10 +90,10 @@ GROUPS = {
     "monetary":        ["d1", "d3"],
     "credit":          ["d2"],
     "inflation":       ["g1"],
-    "housing":         ["f6", "f20"],
-    "labour":          ["h1"],
-    "gdp":             ["h3"],
-    "balance_sheet":   ["b1"],
+    "housing":         ["f6"],
+    "labour":          ["h5"],
+    "gdp":             ["h1"],
+    "balance_sheet":   ["a1"],
     "overview":        ["f1", "f2", "f11", "d3", "g1"],
 }
 
@@ -240,7 +245,9 @@ class RBAWrapper:
                         entry[sid] = float(raw.replace(",", ""))
                     except ValueError:
                         entry[sid] = raw
-            rows.append(entry)
+            # Some tables list the coming periods already, without a value: not observations.
+            if any(v is not None for k, v in entry.items() if k != "date"):
+                rows.append(entry)
 
         if start_date:
             start_date = _iso_period(start_date)
@@ -276,7 +283,12 @@ class RBAWrapper:
                 "timestamp":       int(datetime.now(timezone.utc).timestamp()),
             }
         except requests.exceptions.HTTPError as e:
-            return RBAError(table_code, str(e), e.response.status_code if e.response else None).to_dict()
+            # "is not None": a Response is falsy for every 4xx and 5xx status.
+            status = e.response.status_code if e.response is not None else None
+            if status == 404:
+                return RBAError(table_code, f"The RBA publishes no table '{table_code}'. The 'available' "
+                                            "command lists the tables.", status).to_dict()
+            return RBAError(table_code, str(e), status).to_dict()
         except Exception as e:
             return RBAError(table_code, str(e)).to_dict()
 
@@ -328,7 +340,8 @@ class RBAWrapper:
 
     def get_exchange_rates(self, start_date: Optional[str] = None,
                            end_date: Optional[str] = None) -> Dict[str, Any]:
-        """AUD exchange rates vs 24 currencies + TWI (Table F11)."""
+        """AUD exchange rates and trade-weighted index at the end of each month (Table F11; the
+        daily rates are table F11.1)."""
         return self._fetch_table("f11", start_date, end_date)
 
     def get_lending_rates(self, start_date: Optional[str] = None,
@@ -358,23 +371,23 @@ class RBAWrapper:
 
     def get_housing(self, start_date: Optional[str] = None,
                     end_date: Optional[str] = None) -> Dict[str, Any]:
-        """Housing lending rates and house price growth (Tables F6 + F20)."""
-        return self._fetch_group(["f6", "f20"], start_date, end_date)
+        """Housing lending rates (Table F6). The RBA publishes no table of house prices."""
+        return self._fetch_group(GROUPS["housing"], start_date, end_date)
 
     def get_labour(self, start_date: Optional[str] = None,
                    end_date: Optional[str] = None) -> Dict[str, Any]:
-        """Labour market data (Table H1)."""
-        return self._fetch_table("h1", start_date, end_date)
+        """Labour force: employment, unemployment, participation (Table H5)."""
+        return self._fetch_table("h5", start_date, end_date)
 
     def get_gdp(self, start_date: Optional[str] = None,
                 end_date: Optional[str] = None) -> Dict[str, Any]:
-        """Gross Domestic Product (Table H3)."""
-        return self._fetch_table("h3", start_date, end_date)
+        """Gross domestic product and income (Table H1)."""
+        return self._fetch_table("h1", start_date, end_date)
 
     def get_balance_sheet(self, start_date: Optional[str] = None,
                           end_date: Optional[str] = None) -> Dict[str, Any]:
-        """RBA Balance Sheet (Table B1)."""
-        return self._fetch_table("b1", start_date, end_date)
+        """The Reserve Bank's own balance sheet, weekly (Table A1)."""
+        return self._fetch_table("a1", start_date, end_date)
 
     def get_overview(self, start_date: Optional[str] = None,
                      end_date: Optional[str] = None) -> Dict[str, Any]:
@@ -418,16 +431,16 @@ class RBAWrapper:
 COMMANDS = {
     "cash_rate":         "[start_date] [end_date]  — Official cash rate (Table F1)",
     "bond_yields":       "[start_date] [end_date]  — Govt bond yields (Table F2)",
-    "exchange_rates":    "[start_date] [end_date]  — AUD exchange rates (Table F11)",
+    "exchange_rates":    "[start_date] [end_date]  — AUD exchange rates, end of month (Table F11)",
     "lending_rates":     "[start_date] [end_date]  — Lending rates (F5+F6)",
     "deposit_rates":     "[start_date] [end_date]  — Deposit rates (Table F4)",
     "monetary":          "[start_date] [end_date]  — Monetary aggregates (Table D3)",
     "credit":            "[start_date] [end_date]  — Credit aggregates (Table D2)",
     "inflation":         "[start_date] [end_date]  — CPI inflation (Table G1)",
-    "housing":           "[start_date] [end_date]  — Housing lending + prices (F6+F20)",
-    "labour":            "[start_date] [end_date]  — Labour market (Table H1)",
-    "gdp":               "[start_date] [end_date]  — GDP (Table H3)",
-    "balance_sheet":     "[start_date] [end_date]  — RBA balance sheet (Table B1)",
+    "housing":           "[start_date] [end_date]  — Housing lending rates (Table F6)",
+    "labour":            "[start_date] [end_date]  — Labour force (Table H5)",
+    "gdp":               "[start_date] [end_date]  — GDP and income (Table H1)",
+    "balance_sheet":     "[start_date] [end_date]  — RBA balance sheet (Table A1)",
     "overview":          "[start_date] [end_date]  — Key indicators snapshot",
     "table":             "<code> [start_date] [end_date]  — Any table by code",
     "group":             "<group_name> [start_date] [end_date]  — Named group of tables",

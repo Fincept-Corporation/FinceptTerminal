@@ -501,11 +501,11 @@ void PlannerViewPanel::setup_connections() {
             if (!plan.steps[i].result.isEmpty() || !plan.steps[i].error.isEmpty()) {
                 const QString txt = plan.steps[i].result.isEmpty() ? plan.steps[i].error : plan.steps[i].result;
                 show_markdown(result_display_, txt);
-                result_header_->setText(QString("STEP %1: %2").arg(i + 1).arg(plan.steps[i].name.toUpper()));
+                result_header_->setText(tr("STEP %1: %2").arg(i + 1).arg(plan.steps[i].name.toUpper()));
             }
         }
-        progress_bar_->setValue(plan.steps.isEmpty() ? 0 : (completed * 100 / plan.steps.size()));
-        progress_label_->setText(QString("%1/%2 steps completed").arg(completed).arg(plan.steps.size()));
+        progress_bar_->setValue(plan.steps.isEmpty() ? 0 : static_cast<int>(100LL * completed / plan.steps.size()));
+        progress_label_->setText(tr("%1/%2 steps completed").arg(completed).arg(plan.steps.size()));
     });
 
     connect(&svc, &services::AgentService::error_occurred, this, [this](const QString& ctx, const QString& msg) {
@@ -531,7 +531,7 @@ void PlannerViewPanel::setup_connections() {
     connect(steps_table_, &QTableWidget::currentCellChanged, this, [this](int row, int, int, int) {
         if (row >= 0 && row < current_plan_.steps.size()) {
             const auto& s = current_plan_.steps[row];
-            result_header_->setText(QString("STEP %1: %2").arg(row + 1).arg(s.name.toUpper()));
+            result_header_->setText(tr("STEP %1: %2").arg(row + 1).arg(s.name.toUpper()));
             const QString txt = !s.result.isEmpty()  ? s.result
                                 : !s.error.isEmpty() ? "**Error:** " + s.error
                                                      : "*(not yet executed)*";
@@ -690,7 +690,7 @@ void PlannerViewPanel::populate_plan(const services::ExecutionPlan& plan) {
         update_step_status(i, s.status);
     }
     progress_bar_->setValue(0);
-    progress_label_->setText(QString("0/%1 steps").arg(plan.steps.size()));
+    progress_label_->setText(tr("0/%1 steps").arg(plan.steps.size()));
     fit_step_columns();
     update_plan_page();
 }

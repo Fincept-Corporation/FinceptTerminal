@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <utility>
 
 namespace fincept::datahub {
 
@@ -27,6 +28,10 @@ qint64 now_ms() {
 // subscriber, which kept the serial Python daemon busy and the upstream
 // hammered at exactly the moment it was rate limiting.
 constexpr qint64 hub_kErrorBackoffLadderMs[] = {2'000, 5'000, 15'000, 60'000, 300'000};
+/// Without a connection there is no point in climbing it. resume() ends the wait.
+constexpr qint64 hub_kOfflineRetryMs = 300'000;
+/// A scheduler pass that comes this late: the computer slept.
+constexpr qint64 hub_kSleptMs = 60'000;
 
 // Delay before a failed topic may be refetched automatically: the ladder rung
 // for `streak`, raised to the producer's `hint_ms` if that is longer, then
@@ -87,11 +92,16 @@ QString hub_reason_key(const QString& topic, const QString& reason) {
 // itself), not a fault: logged at INFO instead of WARN.
 bool hub_is_expected_refusal(const QString& reason) {
     static const QLatin1StringView kMarkers[] = {
-        QLatin1StringView("python is not set up"),  QLatin1StringView("shutting down"),
-        QLatin1StringView("sign in"),               QLatin1StringView("credits"),
-        QLatin1StringView("key is required"),       QLatin1StringView("key required"),
-        QLatin1StringView("not configured"),        QLatin1StringView("environment variable not set"),
+        QLatin1StringView("python is not set up"),
+        QLatin1StringView("shutting down"),
+        QLatin1StringView("sign in"),
+        QLatin1StringView("credits"),
+        QLatin1StringView("key is required"),
+        QLatin1StringView("key required"),
+        QLatin1StringView("not configured"),
+        QLatin1StringView("environment variable not set"),
         QLatin1StringView("is not installed"),
+        QLatin1StringView("being repaired"),
     };
     for (const auto& m : kMarkers)
         if (reason.contains(m, Qt::CaseInsensitive))
@@ -812,6 +822,8 @@ void DataHub::do_publish(const QString& topic, const QVariant& value, std::chron
         st.last_error.clear(); // successful publish clears any stored error
         st.error_streak = 0;   // ... and the error backoff
         st.retry_after_ms = 0;
+        st.refresh_timed_out = false;
+        st.due = false;
         // Gap 3 fix: store the per-publish TTL separately so the next
         // override-less publish reverts to policy.ttl_ms. Zero = no
         // override, fall back to policy.ttl_ms.
@@ -892,57 +904,112 @@ void DataHub::publish_error(const QString& topic, const QString& error_in, std::
     // consulted (replay to late subscribers, last_error(), stats).
     const QString error = error_in.trimmed().isEmpty() ? QStringLiteral("refresh failed") : error_in;
 
-    // Snapshot per-topic error subscribers under the lock so we invoke
-    // their slots outside it (same pattern as emit_to_subscribers).
-    struct PendingErr {
-        QPointer<QObject> owner;
-        std::function<void(const QString&)> single_slot;
-        std::function<void(const QString&, const QString&)> pattern_slot;
-        bool is_pattern = false;
-    };
-    QVector<PendingErr> error_targets;
-    bool was_failing = false;
-    bool reason_changed = false;
-    int streak = 0;
-    qint64 delay_ms = 0;
+    FailureNotice notice;
     {
         QMutexLocker lock(&mutex_);
-        auto& st = state_for(topic);
-        const qint64 t = now_ms();
-        was_failing = !st.last_error.isEmpty();
-        reason_changed = st.last_error != error;
-        st.in_flight = false;
-        st.last_error = error;
-        st.last_error_ms = t;
-        st.total_errors += 1;
-
-        // Back off before the next automatic refetch. Updated before any slot
-        // runs so a slot that calls request() sees the new window.
-        st.error_streak += 1;
-        streak = st.error_streak;
-        delay_ms = hub_backoff_delay_ms(streak, std::max<qint64>(0, retry_after.count()));
-        st.retry_after_ms = t + delay_ms;
-
-        if (auto it = error_subscriptions_.find(topic); it != error_subscriptions_.end()) {
-            for (const auto& e : it.value())
-                if (e.owner)
-                    error_targets.append({e.owner, e.single_slot, {}, false});
-        }
-        for (auto it = error_pattern_subscriptions_.begin(); it != error_pattern_subscriptions_.end(); ++it) {
-            if (!pattern_matches(it.key(), topic))
-                continue;
-            for (const auto& e : it.value())
-                if (e.owner)
-                    error_targets.append({e.owner, {}, e.pattern_slot, true});
-        }
+        notice = note_failure(topic, state_for(topic), error, now_ms(), std::max<qint64>(0, retry_after.count()),
+                              /*timed_out=*/false);
     }
-    for (const auto& t : error_targets) {
-        if (!t.owner)
+    deliver_failure(notice);
+}
+
+void DataHub::set_offline(const QString& reason) {
+    QMutexLocker lock(&mutex_);
+    offline_reason_ = reason.trimmed().isEmpty() ? tr("No internet connection") : reason;
+}
+
+void DataHub::resume() {
+    int again = 0;
+    {
+        QMutexLocker lock(&mutex_);
+        offline_reason_.clear();
+        again = start_over(/*requests_lost=*/false);
+    }
+    if (again > 0)
+        LOG_INFO("DataHub", logf("Online again: refreshing what failed", {{"topics", again}}));
+}
+
+int DataHub::start_over(bool requests_lost) {
+    // Accepted a moment ago and not handed out yet: these go out as they are.
+    QSet<QString> waiting;
+    for (const QStringList& topics : std::as_const(coalesce_pending_))
+        waiting.unite(QSet<QString>(topics.cbegin(), topics.cend()));
+    int again = 0;
+    for (auto it = topics_.begin(); it != topics_.end(); ++it) {
+        if (it->policy.push_only)
+            continue; // its source starts over by itself
+        const bool lost = requests_lost && it->in_flight && !waiting.contains(it.key());
+        if (!lost && it->error_streak == 0)
             continue;
+        if (lost)
+            it->in_flight = false;
+        it->due = true;
+        it->refresh_timed_out = false;
+        it->error_streak = 0;
+        it->retry_after_ms = 0;
+        it->last_refresh_request_ms = 0; // the min interval would hold it back
+        ++again;
+    }
+    return again;
+}
+
+DataHub::FailureNotice DataHub::note_failure(const QString& topic, TopicState& st, QString error, qint64 now,
+                                             qint64 retry_hint_ms, bool timed_out) {
+    // Caller holds mutex_.
+    FailureNotice n;
+    if (!offline_reason_.isEmpty()) { // every producer has its own words for it
+        n.own_words = std::exchange(error, offline_reason_);
+        retry_hint_ms = std::max(retry_hint_ms, hub_kOfflineRetryMs);
+    }
+    n.topic = topic;
+    n.error = error;
+    n.was_failing = !st.last_error.isEmpty();
+    n.reason_changed = st.last_error != error;
+
+    // The producer's own answer to a refresh the hub has already written off
+    // belongs to the same failed attempt: its reason is the better one and
+    // replaces the timeout's, but the backoff climbs one rung, not two.
+    const bool late_answer = !timed_out && st.refresh_timed_out && !st.in_flight;
+    st.refresh_timed_out = timed_out;
+    st.in_flight = false;
+    st.last_error = error;
+    st.last_error_ms = now;
+    st.total_errors += 1;
+
+    // Back off before the next automatic refetch. Updated before any slot runs
+    // so a slot that calls request() sees the new window.
+    if (!late_answer || st.error_streak == 0)
+        st.error_streak += 1;
+    n.streak = st.error_streak;
+    n.delay_ms = hub_backoff_delay_ms(n.streak, retry_hint_ms);
+    st.retry_after_ms = now + n.delay_ms;
+
+    // Snapshot the error subscribers: their slots run without the lock (same
+    // pattern as emit_to_subscribers).
+    if (auto it = error_subscriptions_.constFind(topic); it != error_subscriptions_.constEnd()) {
+        for (const auto& e : it.value())
+            if (e.owner)
+                n.targets.append(e);
+    }
+    for (auto it = error_pattern_subscriptions_.constBegin(); it != error_pattern_subscriptions_.constEnd(); ++it) {
+        if (!pattern_matches(it.key(), topic))
+            continue;
+        for (const auto& e : it.value())
+            if (e.owner)
+                n.targets.append(e);
+    }
+    return n;
+}
+
+void DataHub::deliver_failure(const FailureNotice& n) {
+    // Hub thread, mutex_ not held: the slots may call back into the hub.
+    for (const auto& t : n.targets) {
+        if (!t.owner)
+            continue; // died between snapshot and call
         if (t.is_pattern)
-            t.pattern_slot(topic, error);
+            t.pattern_slot(n.topic, n.error);
         else
-            t.single_slot(error);
+            t.single_slot(n.error);
     }
 
     // State changes only: one line when a topic starts failing and one when the
@@ -951,29 +1018,29 @@ void DataHub::publish_error(const QString& topic, const QString& error_in, std::
     // not set up) writes its first topic and counts the rest (10 s per family +
     // reason). Expected refusals (setup, sign-in, credits, missing key, shutdown)
     // are INFO, not WARN.
-    const qint64 retry_in_s = (delay_ms + 500) / 1000;
-    if (reason_changed) {
-        const QString rl_key = (was_failing ? QStringLiteral("changed|") : QStringLiteral("failing|")) +
-                               hub_reason_key(topic, error);
-        const char* sentence = was_failing ? "Topic failure reason changed" : "Topic failing";
-        if (hub_is_expected_refusal(error)) {
-            LOG_INFO_RL("DataHub", rl_key, 10000,
-                        logf(QLatin1StringView(sentence), {{"topic", topic},
-                                                           {"reason", error},
-                                                           {"attempt", streak},
-                                                           {"retry_in_s", retry_in_s}}));
+    const qint64 retry_in_s = (n.delay_ms + 500) / 1000;
+    if (n.reason_changed) {
+        const QString rl_key = (n.was_failing ? QStringLiteral("changed|") : QStringLiteral("failing|")) +
+                               hub_reason_key(n.topic, n.error);
+        const char* sentence = n.was_failing ? "Topic failure reason changed" : "Topic failing";
+        if (!n.own_words.isEmpty() || hub_is_expected_refusal(n.error)) {
+            LOG_INFO_RL(
+                "DataHub", rl_key, 10000,
+                logf(QLatin1StringView(sentence),
+                     {{"topic", n.topic}, {"reason", n.error}, {"attempt", n.streak}, {"retry_in_s", retry_in_s}}));
         } else {
-            LOG_WARN_RL("DataHub", rl_key, 10000,
-                        logf(QLatin1StringView(sentence), {{"topic", topic},
-                                                           {"reason", error},
-                                                           {"attempt", streak},
-                                                           {"retry_in_s", retry_in_s}}));
+            LOG_WARN_RL(
+                "DataHub", rl_key, 10000,
+                logf(QLatin1StringView(sentence),
+                     {{"topic", n.topic}, {"reason", n.error}, {"attempt", n.streak}, {"retry_in_s", retry_in_s}}));
         }
     } else {
-        LOG_DEBUG("DataHub", logf("Topic still failing", {{"topic", topic}, {"attempt", streak},
-                                                          {"retry_in_s", retry_in_s}}));
+        LOG_DEBUG("DataHub",
+                  logf("Topic still failing", {{"topic", n.topic}, {"attempt", n.streak}, {"retry_in_s", retry_in_s}}));
     }
-    emit topic_error(topic, error);
+    if (!n.own_words.isEmpty())
+        LOG_DEBUG("DataHub", logf("Failed without a connection", {{"topic", n.topic}, {"reason", n.own_words}}));
+    emit topic_error(n.topic, n.error);
 }
 
 void DataHub::clear_backoff(const QString& pattern) {
@@ -1156,6 +1223,8 @@ void DataHub::request_impl(const QStringList& topics, bool force, bool user_init
                 continue;
             }
             st.in_flight = true;
+            st.refresh_timed_out = false;
+            st.due = false;
             st.last_refresh_request_ms = t;
             // Buffer instead of dispatching — duplicate topics within the
             // window are naturally prevented by the in_flight gate above.
@@ -1221,7 +1290,7 @@ void DataHub::flush_coalesced_requests() {
                     continue;
                 }
             }
-            work.insert(p, std::move(it.value()));
+            work.emplace(p, std::move(it.value()));
             producer_last_refresh_ms_[p] = t;
             it = coalesce_pending_.erase(it);
         }
@@ -1262,15 +1331,21 @@ void DataHub::scheduler_body() {
     // One pass: collect refresh work per producer, respecting TTL, min
     // interval, in-flight, and per-producer rate limits.
     QHash<Producer*, QStringList> work;
-    QStringList timed_out_topics;
-    QVector<int> timed_out_streaks; // parallel to timed_out_topics
+    QVector<FailureNotice> timed_out;
+    int lost = 0;
     {
         QMutexLocker lock(&mutex_);
         const qint64 t = now_ms();
+        // No pass for a minute: the computer slept. The answers that were on their way are
+        // lost, which is nobody's failure.
+        if (last_pass_ms_ > 0 && t - last_pass_ms_ > hub_kSleptMs)
+            lost = start_over(/*requests_lost=*/true);
+        last_pass_ms_ = t;
 
-        // Pre-pass: clear `in_flight` on topics whose producer missed the
-        // refresh_timeout_ms window. Without this a crashed / hung producer
-        // pins the topic forever and subscribers never see fresh data.
+        // Pre-pass: a producer that missed its refresh_timeout_ms window has
+        // failed that refresh, exactly as if it had called publish_error().
+        // Without this a crashed / hung producer pins the topic forever and
+        // its subscribers wait on "loading" with no reason given.
         for (auto it = topics_.begin(); it != topics_.end(); ++it) {
             if (!it->in_flight)
                 continue;
@@ -1279,15 +1354,13 @@ void DataHub::scheduler_body() {
             if (it->last_refresh_request_ms <= 0)
                 continue;
             if ((t - it->last_refresh_request_ms) >= it->policy.refresh_timeout_ms) {
-                it->in_flight = false;
-                // A producer that did not answer in time is not asked again
-                // on the very next tick either — re-asking a stuck upstream
-                // only queues more work behind the stuck request. A late
-                // publish() still lands and resets this.
-                it->error_streak += 1;
-                it->retry_after_ms = t + hub_backoff_delay_ms(it->error_streak, 0);
-                timed_out_topics.append(it.key());
-                timed_out_streaks.append(it->error_streak);
+                // It is not asked again on the very next tick either —
+                // re-asking a stuck upstream only queues more work behind the
+                // stuck request. A late publish() still lands and clears this.
+                const int secs = std::max(1, (it->policy.refresh_timeout_ms + 500) / 1000);
+                timed_out.append(note_failure(it.key(), it.value(),
+                                              tr("No answer from the data source within %1 s").arg(secs), t,
+                                              /*retry_hint_ms=*/0, /*timed_out=*/true));
             }
         }
 
@@ -1334,7 +1407,7 @@ void DataHub::scheduler_body() {
                 continue;
 
             const bool have_value = st.value.isValid() && st.last_publish_ms > 0;
-            const bool ttl_expired = !have_value || (t - st.last_publish_ms) >= effective_ttl_ms(st);
+            const bool ttl_expired = !have_value || st.due || (t - st.last_publish_ms) >= effective_ttl_ms(st);
             const bool min_interval_ok = (t - st.last_refresh_request_ms) >= st.policy.min_interval_ms;
             if (!ttl_expired || !min_interval_ok)
                 continue;
@@ -1372,6 +1445,8 @@ void DataHub::scheduler_body() {
             for (const QString& topic : it.value()) {
                 auto& st = state_for(topic);
                 st.in_flight = true;
+                st.refresh_timed_out = false;
+                st.due = false;
                 st.last_refresh_request_ms = t;
                 batch.append(topic);
             }
@@ -1379,28 +1454,26 @@ void DataHub::scheduler_body() {
         }
     }
 
-    for (int i = 0; i < timed_out_topics.size(); ++i) {
-        const QString& topic = timed_out_topics.at(i);
-        // WARN on the first failure of a streak only; repeats are DEBUG.
-        if (timed_out_streaks.value(i) <= 1) {
-            LOG_WARN("DataHub", QString("Producer refresh timed out for topic '%1' — clearing in_flight. "
-                                        "The producer failed to publish() or publish_error() within "
-                                        "refresh_timeout_ms; hub will retry after the error backoff.")
-                                    .arg(topic));
-        } else {
-            LOG_DEBUG("DataHub", QString("Producer refresh timed out again for topic '%1' (attempt %2)")
-                                     .arg(topic)
-                                     .arg(timed_out_streaks.value(i)));
-        }
-        emit topic_error(topic, QStringLiteral("refresh_timeout"));
-    }
-
+    if (lost > 0)
+        LOG_INFO("DataHub", logf("Awake again: refreshing what failed or was lost", {{"topics", lost}}));
     for (auto it = work.begin(); it != work.end(); ++it) {
         LOG_DEBUG("DataHub", QString("refresh(): producer=%1 topics=%2")
                                  .arg(reinterpret_cast<quintptr>(it.key()), 0, 16)
                                  .arg(it.value().join(QLatin1Char(','))));
         it.key()->refresh(it.value());
     }
+
+    // After the dispatch: an error slot may do anything, a dialog's nested
+    // event loop included, and the refreshes due now must not wait for it.
+    for (const FailureNotice& n : timed_out)
+        deliver_failure(n);
+}
+
+bool DataHub::has_subscribers(const QString& topic) const {
+    QMutexLocker lock(&mutex_);
+    const auto it = subscriptions_.constFind(topic);
+    return it != subscriptions_.constEnd() &&
+           std::any_of(it->cbegin(), it->cend(), [](const Subscription& s) { return !s.owner.isNull(); });
 }
 
 bool DataHub::has_live_subscribers(const QString& topic) const {
@@ -1547,7 +1620,11 @@ void DataHub::sweep_idle_topics(qint64 now) {
         LOG_DEBUG("DataHub", QString("Evicted %1 idle topic state(s); %2 retained").arg(evicted).arg(topics_.size()));
 }
 
-void DataHub::tick_scheduler() {
+void DataHub::tick_scheduler(qint64 slept_ms) {
+    if (slept_ms > 0) {
+        QMutexLocker lock(&mutex_);
+        last_pass_ms_ = now_ms() - slept_ms;
+    }
     scheduler_body();
 }
 

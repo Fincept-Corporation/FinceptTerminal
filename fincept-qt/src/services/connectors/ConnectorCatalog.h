@@ -93,6 +93,16 @@ class ConnectorCatalog {
     bool ensure_loaded();
     /// Drops the loaded catalogue and loads it again (used by tests / after regeneration).
     bool reload();
+
+    /// The user's country and one of its shares: the catalogue is written with US examples, and a
+    /// connector with worldwide data opens on these instead. Call before the first use.
+    struct Home {
+        QString country; ///< "ID"; empty or "US": the examples stay as written
+        QString iso3;    ///< "IDN"
+        QString name;    ///< "Indonesia"
+        QString symbol;  ///< "BBCA.JK"
+    };
+    void set_home(const Home& home);
     QString load_error() const;
     QString source_path() const;
 
@@ -140,6 +150,7 @@ class ConnectorCatalog {
     static KeyPresence lookup_key(const QString& env_key, QString* reason);
 
     mutable QMutex mutex_;
+    Home home_;
     bool attempted_ = false;
     bool loaded_ = false;
     QString load_error_;

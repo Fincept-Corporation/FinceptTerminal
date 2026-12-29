@@ -1,14 +1,16 @@
 #include "services/markets/MarketDataService.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/InstrumentCurrency.h"
+#include "core/market/MarketProfile.h"
 #include "core/market/MarketSessions.h"
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
 #include "datahub/TopicPolicy.h"
 #include "python/PythonRunner.h"
 #include "python/PythonWorker.h"
-#include "services/markets/MarketDataParsing.h"
 #include "services/instruments/InstrumentIndex.h"
+#include "services/markets/MarketDataParsing.h"
 #include "services/markets/MarketPerformance.h"
 #include "storage/cache/CacheManager.h"
 #include "storage/repositories/SettingsRepository.h"
@@ -35,6 +37,7 @@
 #include <chrono>
 #include <cmath>
 #include <memory>
+#include <optional>
 
 namespace fincept::services {
 
@@ -140,10 +143,38 @@ void mds_publish_failure(const QString& topic, const MdsFailure& f) {
     datahub::DataHub::instance().publish_error(topic, f.message, f.retry_after);
 }
 
+// A daemon request that failed as a whole (timeout, daemon gone, Python not set
+// up). A failed reply may still carry the script's code / retry hint.
+MdsFailure mds_request_failure(const QJsonObject& root, const QString& err) {
+    return mds_classify(root.value("code").toString(), err, QString(), QStringLiteral("Market data refresh failed"),
+                        mds_retry_after_s(root));
+}
+
 // One quote row of a yfinance_data.py reply (batch_all "quotes", batch_quotes,
 // quote) — MarketDataParsing.cpp. Keys an older script omits stay absent.
 QuoteData mds_quote_from_reply(const QJsonObject& q) {
     return quote_from_reply_row(q);
+}
+
+// Say in the log, at most every ten minutes, that quotes are old ones because
+// Yahoo could not be asked: nothing fails, so no other line would tell.
+void mds_log_saved_quotes(const QVector<QuoteData>& quotes) {
+    qint64 oldest = 0;
+    int saved = 0;
+    for (const QuoteData& q : quotes) {
+        if (!q.stale)
+            continue;
+        ++saved;
+        if (q.fetched_at > 0 && (oldest == 0 || q.fetched_at < oldest))
+            oldest = q.fetched_at;
+    }
+    if (saved == 0)
+        return;
+    LOG_WARN_RL("MarketData", QStringLiteral("saved_quotes"), 10 * 60'000,
+                logf("Yahoo could not be asked, saved quotes served",
+                     {{"quotes", saved},
+                      {"of", quotes.size()},
+                      {"oldest_min", oldest > 0 ? (QDateTime::currentSecsSinceEpoch() - oldest) / 60 : qint64(-1)}}));
 }
 
 // The quote cache's JSON shape ("market:<SYM>" in CacheManager) — written by
@@ -262,6 +293,21 @@ constexpr qint64 mds_kClosedMinTtlMs = 30'000;   // floor of "until the next ses
 constexpr qint64 mds_kBarMinTtlMs = 60'000;      // same, for bars
 constexpr qint64 mds_kClosedMaxTtlMs = 12 * 60 * 60'000;
 constexpr qint64 mds_kUnknownClosedTtlMs = 15 * 60'000; // venue not in the table, Yahoo says CLOSED
+// Saved data served because Yahoo could not be asked: ask again soon, whatever the
+// venue's clock says. The script's limiter and circuit breaker protect Yahoo.
+constexpr qint64 mds_kSavedQuoteTtlMs = 60'000;
+constexpr qint64 mds_kSavedBarsTtlMs = 5 * 60'000;
+// A price from a stand-in: each costs a request of the user's allowance there.
+constexpr qint64 mds_kStandInTtlMs = 60'000;
+// Yahoo has not answered for this long: look elsewhere meanwhile. A daemon that has to
+// start first takes a few seconds, on a slow disk ten.
+constexpr int mds_kSlowYahooMs = 20'000;
+// How long the hub waits for a refresh. Quotes: just past PythonWorker's own
+// deadline (90 s, swept every 5 s) and the search for a stand-in (30 s), so
+// subscribers get the reason and not a second, blind verdict. Bars: long enough for
+// a queue of a few hundred.
+constexpr int mds_kQuoteRefreshTimeoutMs = 130'000;
+constexpr int mds_kBarsRefreshTimeoutMs = 5 * 60'000;
 // Yahoo delays most non-US exchanges by 15-20 min: a quote taken at the close
 // is still that much behind. Until the delay (plus a margin for the closing
 // auction prints) has passed, a closed venue is polled like an extended session.
@@ -359,18 +405,23 @@ MdsVenueClock mds_venue_clock(const mk::Venue& v, qint64 now_ms) {
 // 30 s. Pre / post market: 60 s. Lunch / closed / holiday: 60 s while a
 // delayed feed is still catching up with the session that just ended, then
 // until the next session change (30 s .. 12 h). A venue not in the table:
-// 15 min when Yahoo says CLOSED.
+// 15 min when Yahoo says CLOSED. A saved quote: 60 s in every state — it may
+// predate the session that has just closed, and must not stand as its last price.
+// A stand-in's: 60 s instead of the policy's.
 std::chrono::milliseconds mds_quote_ttl(const QuoteData& q, qint64 now_ms) {
+    if (q.stale)
+        return std::chrono::milliseconds{mds_kSavedQuoteTtlMs};
+    const std::chrono::milliseconds usual{q.source.isEmpty() ? 0 : mds_kStandInTtlMs};
     if (q.market_state == QLatin1String("REGULAR"))
-        return std::chrono::milliseconds{0};
+        return usual;
     const mk::Venue* v = mds_venue_of(q.symbol, q.exchange);
     if (!v)
-        return std::chrono::milliseconds{q.market_state == QLatin1String("CLOSED") ? mds_kUnknownClosedTtlMs : 0};
+        return q.market_state == QLatin1String("CLOSED") ? std::chrono::milliseconds{mds_kUnknownClosedTtlMs} : usual;
     if (v->is_24x7())
-        return std::chrono::milliseconds{0};
+        return usual;
     const MdsVenueClock c = mds_venue_clock(*v, now_ms);
     if (c.state == mk::SessionState::Open)
-        return std::chrono::milliseconds{0};
+        return usual;
     if (c.state == mk::SessionState::Pre || c.state == mk::SessionState::Post)
         return std::chrono::milliseconds{mds_kExtendedTtlMs};
     if (c.last_end_ms > 0 && now_ms < c.last_end_ms + mds_settle_ms(q.exchange_delay_min))
@@ -479,27 +530,22 @@ int MarketDataService::max_requests_per_sec() const {
 }
 
 void MarketDataService::refresh(const QStringList& topics) {
-    // Hub guarantees `topics` all match one of our patterns. We bundle ALL
-    // three families into a single `yfinance_data.py batch_all` invocation so
-    // one refresh tick spawns one Python process instead of three. History and
-    // sparklines are hub-only; fetch_quotes keeps a callback API for one-shot reads.
+    // Hub guarantees `topics` all match one of our patterns. Quotes go out in a
+    // request of their own, before anything else: the yfinance daemon answers one
+    // request at a time and only when all of it is done, so prices must not share
+    // one with charts. Sparklines and histories follow in small requests, one
+    // after the other (BarsFetchQueue), and a quote refresh that comes due
+    // meanwhile waits for at most one of them. Everything still runs on the one
+    // daemon; no extra Python process is started.
     static const QString kQuote = QStringLiteral("market:quote:");
     static const QString kSpark = QStringLiteral("market:sparkline:");
     static const QString kHist = QStringLiteral("market:history:");
     static const QString kInfo = QStringLiteral("market:info:");
 
-    const qint64 refresh_t0 = QDateTime::currentMSecsSinceEpoch();
-
     QStringList quote_syms;
     QStringList spark_syms;
     QStringList info_syms;
-    struct HistReq {
-        QString topic;
-        QString symbol;
-        QString period;
-        QString interval;
-    };
-    QVector<HistReq> hist_reqs;
+    QVector<BarsHistory> hist_reqs;
     for (const auto& t : topics) {
         if (t.startsWith(kQuote)) {
             quote_syms.append(t.mid(kQuote.size()));
@@ -523,139 +569,83 @@ void MarketDataService::refresh(const QStringList& topics) {
     // serial yfinance daemon that serves the quote refreshes below.
     if (!info_syms.isEmpty())
         refresh_info(info_syms);
+    if (!quote_syms.isEmpty())
+        refresh_quotes(quote_syms);
+    bars_queue_.add(spark_syms, hist_reqs);
+    fetch_next_bars();
+}
 
-    if (quote_syms.isEmpty() && spark_syms.isEmpty() && hist_reqs.isEmpty())
-        return;
+// Reply contract of `batch_all` (newer keys are optional — an older script omits
+// them and the fallbacks below apply). A request carries one family at a time:
+//   quotes: [...]  quote_errors: {SYM: {code, message}}
+//   quotes_error / quotes_error_code: the whole quote fetch failed
+//   sparklines: {SYM: [closes]} or {"error": "...", "code": "..."} on total failure
+//   sparkline_errors: {SYM: {code, message}}
+//   sparklines_stale: [SYM, ...]  drawn from saved bars Yahoo could not refresh
+//   histories: [{symbol, period, interval, points, stale?, error?, code?}]
+//   code ∈ not_found | no_data | rate_limited | network | unknown
+//   retry_after_s (next to a rate_limited code, per row / entry or
+//   at the top level): when the script's circuit breaker reopens
+//   timestamp / served_from (quote rows): when Yahoo answered for the row, and
+//   "stale" when that is an older row because Yahoo could not be asked
+//
+// CRITICAL: every requested topic MUST end with either publish() (success) or
+// publish_error() (failure) so the hub clears its `in_flight` flag. Silently
+// dropping errored/missing symbols pins the topic for refresh_timeout_ms and
+// triggers the BaseWidget watchdog to render "No data yet — click refresh to
+// retry" on every dashboard widget that subscribed to one of them. yfinance
+// fails per-symbol frequently (rate limits, closed-market windows like ^N225
+// outside Asia hours, transient 4xx), so tracking and erroring on misses is the
+// difference between "tile flashes a row missing" and "tile permanently stuck in
+// loading state".
 
-    // Build the unified batch_all payload.
-    QJsonObject payload;
-    if (!quote_syms.isEmpty()) {
-        QJsonArray arr;
-        for (const auto& s : quote_syms)
-            arr.append(s);
-        payload["quotes"] = arr;
-    }
-    if (!spark_syms.isEmpty()) {
-        QJsonArray arr;
-        for (const auto& s : spark_syms)
-            arr.append(s);
-        payload["sparklines"] = arr;
-    }
-    if (!hist_reqs.isEmpty()) {
-        QJsonArray arr;
-        for (const auto& h : hist_reqs) {
-            QJsonObject o;
-            o["symbol"] = h.symbol;
-            o["period"] = h.period;
-            o["interval"] = h.interval;
-            arr.append(o);
-        }
-        payload["histories"] = arr;
-    }
-
-    if (payload.isEmpty()) {
-        return; // Nothing to fetch — hub guarantees this won't happen in practice.
-    }
-
+void MarketDataService::refresh_quotes(const QStringList& symbols) {
     QPointer<MarketDataService> self = this;
+    const qint64 t0 = QDateTime::currentMSecsSinceEpoch();
     ++traffic_.batch_all_calls;
-    traffic_.quote_symbols += static_cast<quint64>(quote_syms.size());
+    traffic_.quote_symbols += static_cast<quint64>(symbols.size());
 
     // Route via PythonWorker (persistent daemon) instead of PythonRunner so
     // we don't pay the 2–3s yfinance/pandas import cost per refresh tick. See
-    // PythonWorker docs — scope is yfinance_data.py only.
+    // PythonWorker docs — scope is yfinance_data.py only. It hands back the
+    // `result` JSON as-is: for batch_all always an object.
+    const auto answered = std::make_shared<bool>(false);
+    QTimer::singleShot(mds_kSlowYahooMs, this, [this, symbols, answered]() {
+        if (!*answered) // it still may, or fail with a reason
+            look_elsewhere(symbols, [](const QString&) {});
+    });
     python::PythonWorker::instance().submit(
-        "batch_all", payload,
-        [self, quote_syms, spark_syms, hist_reqs, refresh_t0](bool ok, QJsonObject root, QString err) {
+        QStringLiteral("batch_all"), QJsonObject{{QStringLiteral("quotes"), QJsonArray::fromStringList(symbols)}},
+        [self, symbols, t0, answered](bool ok, QJsonObject root, QString err) {
             if (!self)
                 return;
-
-            const qint64 elapsed = QDateTime::currentMSecsSinceEpoch() - refresh_t0;
-
+            *answered = true;
+            const qint64 elapsed = QDateTime::currentMSecsSinceEpoch() - t0;
             if (!ok) {
-                // Notify hub so subscribers can react (clear spinner / show
-                // error) and so the scheduler clears the in_flight flag. The
-                // hub's error backoff decides when to retry. Without this
-                // widgets that depend on these topics would spin forever on
-                // producer failure.
-                // A failed reply may still carry the script's code / retry hint.
-                const MdsFailure f = mds_classify(root.value("code").toString(), err, QString(),
-                                                  QStringLiteral("Market data refresh failed"), mds_retry_after_s(root));
-                if (f.rate_limited)
-                    ++self->traffic_.rate_limited;
-                // Logged when the batch starts failing or the reason changes; repeats
-                // at DEBUG; the recovery line below counts the failed polls.
-                fincept::Logger::instance().transition("MarketData", QStringLiteral("batch_all"), 1);
-                if (f.message != self->last_refresh_failure_) {
-                    // A first run before the Python setup has finished (or a shutdown in
-                    // progress) is a state that ends by itself, not a fault: INFO.
-                    const bool expected = err.contains(QLatin1String("python is not set up"), Qt::CaseInsensitive) ||
-                                          err.contains(QLatin1String("shutting down"), Qt::CaseInsensitive);
-                    const QString line = logf(expected ? "Market data batch waiting" : "Market data batch failed",
-                                              {{"quotes", quote_syms.size()},
-                                               {"duration_ms", elapsed},
-                                               {"error", err.left(200)}});
-                    if (expected)
-                        LOG_INFO("MarketData", line);
-                    else
-                        LOG_WARN("MarketData", line);
-                    self->last_refresh_failure_ = f.message;
-                } else {
-                    LOG_DEBUG("MarketData", logf("Market data batch still failing", {{"duration_ms", elapsed}}));
-                }
-                for (const auto& s : quote_syms)
-                    mds_publish_failure(quote_topic(s), f);
-                for (const auto& s : spark_syms)
-                    mds_publish_failure(QStringLiteral("market:sparkline:") + s, f);
-                for (const auto& h : hist_reqs)
-                    mds_publish_failure(h.topic, f);
+                // When nobody else has a price either, notify the hub so
+                // subscribers can react (clear spinner / show error) and so the
+                // scheduler clears the in_flight flag. The hub's error backoff
+                // decides when to retry. Without this widgets that depend on
+                // these topics would spin forever on producer failure.
+                const MdsFailure f = mds_request_failure(root, err);
+                self->note_daemon_request(QStringLiteral("quotes"), f.message, err, f.rate_limited, elapsed);
+                self->look_elsewhere(symbols, [f](const QString& s) { mds_publish_failure(quote_topic(s), f); });
                 return;
             }
-            {
-                fincept::LogTransition was;
-                auto& logger = fincept::Logger::instance();
-                if (logger.transition_possible(0) && logger.transition("MarketData", QStringLiteral("batch_all"), 0, &was))
-                    LOG_INFO("MarketData", logf("Market data batch recovered",
-                                                {{"after_failures", was.observations_in_previous},
-                                                 {"outage_s", was.ms_in_previous / 1000}}));
-            }
-            self->last_refresh_failure_.clear();
+            self->note_daemon_request(QStringLiteral("quotes"), QString(), QString(), false, elapsed);
 
-            // PythonWorker passes through the `result` JSON as-is (or wraps
-            // a scalar under "_value"). For batch_all the daemon returns an
-            // object so root is already the {quotes,sparklines,histories} map.
-            // publish to hub, store in cache. We don't need the flush_batch code
-            // path here because no callback chain is waiting on this refresh tick.
-            //
-            // CRITICAL: every requested topic MUST end with either publish()
-            // (success) or publish_error() (failure) so the hub clears its
-            // `in_flight` flag. Silently dropping errored/missing symbols
-            // pins the topic for 30s (refresh_timeout_ms) and triggers the
-            // BaseWidget watchdog to render "No data yet — click refresh to
-            // retry" on every dashboard widget that subscribed to one of
-            // them. yfinance fails per-symbol frequently (rate limits,
-            // closed-market windows like ^N225 outside Asia hours, transient
-            // 4xx), so tracking and erroring on misses is the difference
-            // between "tile flashes a row missing" and "tile permanently
-            // stuck in loading state".
-            //
-            // Reply contract (newer keys are optional — an older script omits
-            // them and the fallbacks below apply):
-            //   quotes: [...]  quote_errors: {SYM: {code, message}}
-            //   quotes_error / quotes_error_code: the whole quote fetch failed
-            //   sparklines: {SYM: [closes]} or {"error": "..."} on total failure
-            //   histories: [{symbol, period, interval, points, error?, code?}]
-            //   code ∈ not_found | no_data | rate_limited | network | unknown
-            //   retry_after_s (next to a rate_limited code, per row / entry or
-            //   at the top level): when the script's circuit breaker reopens
-            //   timestamp (quote rows): when Yahoo answered for the row
             bool saw_rate_limit = false;
-            auto fail = [&saw_rate_limit](const QString& topic, const MdsFailure& f) {
+            QHash<QString, MdsFailure> failed; // by symbol: told when nobody else has a price
+            QStringList saved;                 // shown already, but old
+            QString limited;                   // what Yahoo's limit was reported with
+            auto fail = [&saw_rate_limit, &failed, &limited](const QString& symbol, const MdsFailure& f) {
                 saw_rate_limit = saw_rate_limit || f.rate_limited;
-                mds_publish_failure(topic, f);
+                if (f.rate_limited)
+                    limited = f.message;
+                failed.insert(symbol, f);
             };
             const qint64 root_retry_s = mds_retry_after_s(root);
-            const QSet<QString> quote_wanted(quote_syms.cbegin(), quote_syms.cend());
+            const QSet<QString> quote_wanted(symbols.cbegin(), symbols.cend());
             const QJsonObject quote_errors = root.value("quote_errors").toObject();
             const QString quotes_error = root.value("quotes_error").toString();
             const QString quotes_error_code = root.value("quotes_error_code").toString();
@@ -677,25 +667,27 @@ void MarketDataService::refresh(const QStringList& topics) {
                     // pass below reports it.
                     if (!row_err.isEmpty() && !quote_errors.contains(sym) && quote_wanted.contains(sym)) {
                         quotes_seen.insert(sym);
-                        fail(quote_topic(sym), mds_classify(q.value("code").toString(), row_err, sym,
-                                                            mds_default_message(q.value("code").toString(), sym,
-                                                                                QStringLiteral("quote")),
-                                                            mds_retry_after_s(q)));
+                        fail(sym,
+                             mds_classify(q.value("code").toString(), row_err, sym,
+                                          mds_default_message(q.value("code").toString(), sym, QStringLiteral("quote")),
+                                          mds_retry_after_s(q)));
                     }
                     continue;
                 }
                 quotes_seen.insert(sym);
                 const QuoteData qd = mds_quote_from_reply(q);
                 to_cache.append(qd); // same cache flush_batch writes
-                self->publish_quote_to_hub(qd);
+                if (!self->publish_yahoo_quote(qd))
+                    saved.append(sym);
                 ++quotes_ok;
             }
             mds_cache_quotes_async(to_cache, kQuoteCacheTtlSec);
+            mds_log_saved_quotes(to_cache);
             // Requested symbols with no quote: say why. Per-symbol reason from
             // quote_errors first, then the whole-fetch reason, then a plain
             // "no quote returned" (older scripts give neither). A zero-quote
             // reply lands here for every symbol, so nothing is left pinned.
-            for (const auto& s : quote_syms) {
+            for (const auto& s : symbols) {
                 if (quotes_seen.contains(s))
                     continue;
                 QString code;
@@ -713,109 +705,236 @@ void MarketDataService::refresh(const QStringList& topics) {
                     reason = quotes_error;
                     retry_s = root_retry_s;
                 }
-                fail(quote_topic(s),
-                     mds_classify(code, reason, s, mds_default_message(code, s, QStringLiteral("quote")), retry_s));
+                fail(s, mds_classify(code, reason, s, mds_default_message(code, s, QStringLiteral("quote")), retry_s));
             }
-
-            // Sparklines — {sym: [closes]}, or {"error": "..."} when the whole
-            // download failed. That error object must not be read as a symbol
-            // map (it used to publish on a bogus "market:sparkline:error").
-            const QJsonObject sparks = root.value("sparklines").toObject();
-            QSet<QString> sparks_seen;
-            int sparks_ok = 0;
-            QString spark_total_error;
-            if (sparks.value("error").isString())
-                spark_total_error = sparks.value("error").toString();
-            // Same Yahoo session as the quotes: if those were rate limited, so
-            // is an otherwise unexplained sparkline failure.
-            QString spark_code = sparks.value("code").toString();
-            if (spark_code.isEmpty() && mds_looks_rate_limited(quotes_error_code, quotes_error))
-                spark_code = QStringLiteral("rate_limited");
-            if (spark_total_error.isEmpty()) {
-                for (auto it = sparks.begin(); it != sparks.end(); ++it) {
-                    const QJsonArray closes = it.value().toArray();
-                    if (closes.isEmpty())
-                        continue; // reported with the unseen symbols below
-                    sparks_seen.insert(it.key());
-                    QVector<double> prices;
-                    prices.reserve(closes.size());
-                    for (const auto& c : closes)
-                        prices.append(c.toDouble());
-                    self->publish_sparkline_to_hub(it.key(), prices);
-                    ++sparks_ok;
-                }
-            }
-            const qint64 spark_retry_s = sparks.contains(QLatin1String("retry_after_s")) ? mds_retry_after_s(sparks)
-                                                                                         : root_retry_s;
-            for (const auto& s : spark_syms) {
-                if (sparks_seen.contains(s))
-                    continue;
-                fail(sparkline_topic(s),
-                     mds_classify(spark_code, spark_total_error, s,
-                                  mds_default_message(spark_code, s, QStringLiteral("sparkline data")), spark_retry_s));
-            }
-
-            // Histories — array of {symbol, period, interval, points[], error?, code?}.
-            // An empty series is a failure, never a value: publishing an empty
-            // vector painted a blank chart with the spinner gone.
-            QSet<QString> hist_wanted;
-            for (const auto& h : hist_reqs)
-                hist_wanted.insert(h.topic);
-            const QJsonArray hists = root.value("histories").toArray();
-            QSet<QString> hists_seen;
-            int hists_ok = 0;
-            for (const auto& hv : hists) {
-                const QJsonObject h = hv.toObject();
-                const QString sym = h.value("symbol").toString();
-                const QString per = h.value("period").toString();
-                const QString ivl = h.value("interval").toString();
-                const QString topic = history_topic(sym, per, ivl);
-                if (!hist_wanted.contains(topic))
-                    continue; // garbled / unrequested entry; requested topics are covered below
-                hists_seen.insert(topic);
-                const QJsonArray pts = h.value("points").toArray();
-                const QString herr = h.value("error").toString();
-                if (!herr.isEmpty() || pts.isEmpty()) {
-                    const QString code = h.value("code").toString();
-                    const QString what = QStringLiteral("price history (%1, %2)").arg(per, ivl);
-                    fail(topic,
-                         mds_classify(code, herr, sym, mds_default_message(code, sym, what), mds_retry_after_s(h)));
-                    continue;
-                }
-                QVector<HistoryPoint> points;
-                points.reserve(pts.size());
-                for (const auto& pv : pts) {
-                    const QJsonObject p = pv.toObject();
-                    HistoryPoint pt;
-                    pt.timestamp = static_cast<qint64>(p["timestamp"].toDouble());
-                    pt.open = p["open"].toDouble();
-                    pt.high = p["high"].toDouble();
-                    pt.low = p["low"].toDouble();
-                    pt.close = p["close"].toDouble();
-                    pt.volume = static_cast<qint64>(p["volume"].toDouble());
-                    points.append(pt);
-                }
-                self->publish_history_to_hub(sym, per, ivl, points);
-                ++hists_ok;
-            }
-            for (const auto& h : hist_reqs) {
-                if (hists_seen.contains(h.topic))
-                    continue;
-                const QString what = QStringLiteral("price history (%1, %2)").arg(h.period, h.interval);
-                fail(h.topic, mds_classify(QString(), QString(), h.symbol, mds_default_message(QString(), h.symbol, what)));
-            }
+            if (quotes_ok > saved.size())
+                self->note_yahoo({}, false);
+            else if (!limited.isEmpty())
+                self->note_yahoo(limited, true);
+            else if (!saved.isEmpty() || !quotes_error.isEmpty())
+                self->note_yahoo(tr("Yahoo Finance does not answer"), false);
+            if (!failed.isEmpty() || !saved.isEmpty())
+                self->look_elsewhere(saved + failed.keys(), [failed](const QString& s) {
+                    if (const auto f = failed.constFind(s); f != failed.cend())
+                        mds_publish_failure(quote_topic(s), *f);
+                });
             if (saw_rate_limit)
                 ++self->traffic_.rate_limited;
-
-            LOG_DEBUG("MarketData", QString("batch_all OK in %1ms: quotes=%2/%3 sparks=%4/%5 hists=%6/%7")
-                                       .arg(elapsed)
-                                       .arg(quotes_ok)
-                                       .arg(quote_syms.size())
-                                       .arg(sparks_ok)
-                                       .arg(spark_syms.size())
-                                       .arg(hists_ok)
-                                       .arg(hist_reqs.size()));
+            LOG_DEBUG("MarketData",
+                      QString("quotes OK in %1ms: %2/%3").arg(elapsed).arg(quotes_ok).arg(symbols.size()));
         });
+}
+
+void MarketDataService::fetch_next_bars() {
+    const std::optional<BarsRequest> next = bars_queue_.take();
+    if (!next)
+        return; // one is running (its reply comes back here), or nothing waits
+    const bool is_history = !next->history.topic.isEmpty();
+    QJsonObject payload;
+    if (is_history)
+        payload[QStringLiteral("histories")] =
+            QJsonArray{QJsonObject{{QStringLiteral("symbol"), next->history.symbol},
+                                   {QStringLiteral("period"), next->history.period},
+                                   {QStringLiteral("interval"), next->history.interval}}};
+    else
+        payload[QStringLiteral("sparklines")] = QJsonArray::fromStringList(next->sparklines);
+
+    QPointer<MarketDataService> self = this;
+    const qint64 t0 = QDateTime::currentMSecsSinceEpoch();
+    ++traffic_.batch_all_calls;
+    python::PythonWorker::instance().submit(
+        QStringLiteral("batch_all"), payload,
+        [self, request = *next, is_history, t0](bool ok, QJsonObject root, QString err) {
+            if (!self)
+                return;
+            // Free the slot before publishing: that runs subscribers' code, which may
+            // ask for these very topics again.
+            self->bars_queue_.done();
+            const qint64 elapsed = QDateTime::currentMSecsSinceEpoch() - t0;
+            const QString what = is_history ? QStringLiteral("history") : QStringLiteral("sparklines");
+            if (ok) {
+                self->note_daemon_request(what, QString(), QString(), false, elapsed);
+                if (is_history)
+                    self->on_history_reply(request.history, root);
+                else
+                    self->on_sparklines_reply(request.sparklines, root);
+                LOG_DEBUG("MarketData",
+                          logf("Chart data answered",
+                               {{"what", what}, {"duration_ms", elapsed}, {"waiting", self->bars_queue_.waiting()}}));
+            } else {
+                const MdsFailure f = mds_request_failure(root, err);
+                self->note_daemon_request(what, f.message, err, f.rate_limited, elapsed);
+                if (is_history)
+                    self->look_elsewhere_for_bars(
+                        request.history, 0, [topic = request.history.topic, f]() { mds_publish_failure(topic, f); });
+                for (const auto& s : request.sparklines)
+                    self->look_elsewhere_for_sparkline(s, [s, f]() { mds_publish_failure(sparkline_topic(s), f); });
+            }
+            self->fetch_next_bars();
+        });
+}
+
+void MarketDataService::on_sparklines_reply(const QStringList& symbols, const QJsonObject& root) {
+    // {sym: [closes]}, or {"error": "..."} when the whole download failed. That
+    // error object must not be read as a symbol map (it used to publish on a
+    // bogus "market:sparkline:error").
+    const QJsonObject sparks = root.value("sparklines").toObject();
+    const QString total_error = sparks.value("error").toString();
+    const QString code = sparks.value("code").toString();
+    QSet<QString> saved; // drawn from bars Yahoo could not refresh
+    for (const auto& s : root.value("sparklines_stale").toArray())
+        saved.insert(s.toString());
+    QSet<QString> seen;
+    if (total_error.isEmpty()) {
+        for (auto it = sparks.begin(); it != sparks.end(); ++it) {
+            const QJsonArray closes = it.value().toArray();
+            if (closes.isEmpty())
+                continue; // reported with the unseen symbols below
+            seen.insert(it.key());
+            QVector<double> prices;
+            prices.reserve(closes.size());
+            for (const auto& c : closes)
+                prices.append(c.toDouble());
+            publish_sparkline_to_hub(it.key(), prices, saved.contains(it.key()));
+            if (saved.contains(it.key()))
+                look_elsewhere_for_sparkline(it.key(), []() {});
+        }
+    }
+    const QJsonObject errors = root.value("sparkline_errors").toObject();
+    bool saw_rate_limit = false;
+    for (const auto& s : symbols) {
+        if (seen.contains(s))
+            continue;
+        const QJsonObject own = errors.value(s).toObject();
+        const QString why = own.isEmpty() ? code : own.value("code").toString();
+        const QString text = own.isEmpty() ? total_error : own.value("message").toString();
+        const MdsFailure f = mds_classify(why, text, s, mds_default_message(why, s, QStringLiteral("sparkline data")),
+                                          mds_retry_after_s(own.isEmpty() ? sparks : own));
+        saw_rate_limit = saw_rate_limit || f.rate_limited;
+        look_elsewhere_for_sparkline(s, [s, f]() { mds_publish_failure(sparkline_topic(s), f); });
+    }
+    if (saw_rate_limit)
+        ++traffic_.rate_limited;
+}
+
+void MarketDataService::on_history_reply(const BarsHistory& request, const QJsonObject& root) {
+    const QString what = QStringLiteral("price history (%1, %2)").arg(request.period, request.interval);
+    QJsonObject entry;
+    for (const auto& v : root.value("histories").toArray()) {
+        const QJsonObject h = v.toObject();
+        if (history_topic(h.value("symbol").toString(), h.value("period").toString(), h.value("interval").toString()) ==
+            request.topic) {
+            entry = h;
+            break;
+        }
+    }
+    const QJsonArray pts = entry.value("points").toArray();
+    const QString error = entry.value("error").toString();
+    // An empty series is a failure, never a value: publishing an empty vector
+    // painted a blank chart with the spinner gone.
+    if (!error.isEmpty() || pts.isEmpty()) {
+        const QString code = entry.value("code").toString();
+        const MdsFailure f = mds_classify(code, error, request.symbol, mds_default_message(code, request.symbol, what),
+                                          mds_retry_after_s(entry));
+        if (f.rate_limited)
+            ++traffic_.rate_limited;
+        look_elsewhere_for_bars(request, 0, [topic = request.topic, f]() { mds_publish_failure(topic, f); });
+        return;
+    }
+    QVector<HistoryPoint> points;
+    points.reserve(pts.size());
+    for (const auto& pv : pts) {
+        const QJsonObject p = pv.toObject();
+        HistoryPoint pt;
+        pt.timestamp = static_cast<qint64>(p["timestamp"].toDouble());
+        pt.open = p["open"].toDouble();
+        pt.high = p["high"].toDouble();
+        pt.low = p["low"].toDouble();
+        pt.close = p["close"].toDouble();
+        pt.volume = static_cast<qint64>(p["volume"].toDouble());
+        pt.price_close = p["price_close"].toDouble();
+        points.append(pt);
+    }
+    const bool saved = entry.value("stale").toBool();
+    series_source_.remove(request.topic);
+    publish_history_to_hub(request.symbol, request.period, request.interval, points, saved);
+    if (saved)
+        look_elsewhere_for_bars(request, points.last().timestamp, []() {});
+}
+
+void MarketDataService::note_daemon_request(const QString& what, const QString& failure, const QString& raw_error,
+                                            bool rate_limited, qint64 elapsed_ms) {
+    auto& logger = fincept::Logger::instance();
+    const QString key = QStringLiteral("batch_all/") + what;
+    if (failure.isEmpty()) {
+        fincept::LogTransition was;
+        if (logger.transition_possible(0) && logger.transition("MarketData", key, 0, &was))
+            LOG_INFO("MarketData", logf("Market data recovered", {{"what", what},
+                                                                  {"after_failures", was.observations_in_previous},
+                                                                  {"outage_s", was.ms_in_previous / 1000}}));
+        last_refresh_failure_.remove(what);
+        return;
+    }
+    if (rate_limited)
+        ++traffic_.rate_limited;
+    // Logged when the requests start failing or the reason changes; repeats at
+    // DEBUG; the recovery line above counts the failed polls.
+    logger.transition("MarketData", key, 1);
+    if (last_refresh_failure_.value(what) == failure) {
+        LOG_DEBUG("MarketData", logf("Market data still failing", {{"what", what}, {"duration_ms", elapsed_ms}}));
+        return;
+    }
+    last_refresh_failure_.insert(what, failure);
+    // A first run before the Python setup has finished (or its repair, or a
+    // shutdown in progress) is a state that ends by itself, not a fault: INFO.
+    const bool expected = raw_error.contains(QLatin1String("python is not set up"), Qt::CaseInsensitive) ||
+                          raw_error.contains(QLatin1String("being repaired"), Qt::CaseInsensitive) ||
+                          raw_error.contains(QLatin1String("shutting down"), Qt::CaseInsensitive);
+    const QString line = logf(expected ? "Market data waiting" : "Market data request failed",
+                              {{"what", what}, {"duration_ms", elapsed_ms}, {"error", raw_error.left(200)}});
+    if (expected)
+        LOG_INFO("MarketData", line);
+    else
+        LOG_WARN("MarketData", line);
+    if (!expected && what == QLatin1String("quotes"))
+        note_yahoo(failure, rate_limited);
+}
+
+void MarketDataService::note_yahoo(const QString& problem, bool rate_limited) {
+    const bool changed = problem.isEmpty() != yahoo_.problem.isEmpty() || rate_limited != yahoo_.rate_limited;
+    if (problem.isEmpty())
+        yahoo_.since_ms = 0;
+    else if (yahoo_.problem.isEmpty())
+        yahoo_.since_ms = QDateTime::currentMSecsSinceEpoch();
+    yahoo_.problem = problem;
+    yahoo_.rate_limited = rate_limited;
+    if (changed)
+        emit yahoo_state_changed();
+}
+
+MarketDataService::PricesInUse MarketDataService::prices_in_use() {
+    // A price is old when it was to be refreshed and could not: one nobody looks at (a hidden tab)
+    // is left alone on purpose.
+    constexpr qint64 kOldAfterMs = 5 * 60'000;
+    PricesInUse out;
+    const QString prefix = quote_topic({});
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const auto topics = datahub::DataHub::instance().stats();
+    for (const auto& t : topics) {
+        if (t.subscriber_count == 0 || !t.topic.startsWith(prefix))
+            continue;
+        const QuoteData q = last_quote(t.topic.mid(prefix.size()));
+        if (!(q.price > 0))
+            continue; // never had one: its panel says why
+        ++out.count;
+        out.elsewhere += q.source.isEmpty() ? 0 : 1;
+        const qint64 at = quote_fetched_ms(q, t.last_publish_ms);
+        if (!q.stale && (t.error_streak == 0 || now - at < kOldAfterMs))
+            continue;
+        ++out.old;
+        out.oldest_ms = out.oldest_ms == 0 ? at : std::min(out.oldest_ms, at);
+    }
+    return out;
 }
 
 void MarketDataService::publish_quote_to_hub(const QuoteData& q) {
@@ -848,8 +967,13 @@ qint64 MarketDataService::quote_fetched_ms(const QuoteData& q, qint64 published_
     return published_ms > 0 ? std::min(published_ms, fetched_ms) : fetched_ms;
 }
 
+void MarketDataService::cache_quote(const QuoteData& q) {
+    mds_cache_quotes_async({q}, kQuoteCacheTtlSec);
+}
+
 bool MarketDataService::quote_is_current(const QString& symbol) {
-    return datahub::DataHub::instance().peek(quote_topic(symbol)).isValid();
+    const QVariant v = datahub::DataHub::instance().peek(quote_topic(symbol));
+    return v.canConvert<QuoteData>() && !v.value<QuoteData>().stale;
 }
 
 void MarketDataService::remember_quote_currency(const QuoteData& q) {
@@ -956,14 +1080,19 @@ void MarketDataService::refresh_info(const QStringList& symbols) {
 }
 
 void MarketDataService::publish_history_to_hub(const QString& symbol, const QString& period, const QString& interval,
-                                               const QVector<HistoryPoint>& points) {
+                                               const QVector<HistoryPoint>& points, bool saved) {
     const QString topic = history_topic(symbol, period, interval);
     // One 30-minute TTL for every interval kept a 1-minute chart 29 bars stale;
     // an intraday series now expires with its bar (mds_history_ttl). Daily and
     // longer bars of a venue that has stopped trading stay fresh until it
     // reopens (mds_bar_ttl), otherwise the policy's 30 minutes.
+    // Saved bars Yahoo could not refresh are tried again within 5 minutes: kept for
+    // a closed market's night they would hide its last session until the next one.
     std::chrono::milliseconds ttl = mds_history_ttl(interval);
-    if (ttl.count() == 0)
+    if (saved)
+        ttl = std::chrono::milliseconds{ttl.count() > 0 ? std::min<qint64>(ttl.count(), mds_kSavedBarsTtlMs)
+                                                        : mds_kSavedBarsTtlMs};
+    else if (ttl.count() == 0)
         ttl = mds_bar_ttl(symbol, /*extended_hours_move=*/false, QDateTime::currentMSecsSinceEpoch());
     if (ttl.count() > 0)
         datahub::DataHub::instance().publish(topic, QVariant::fromValue(points), ttl);
@@ -971,10 +1100,12 @@ void MarketDataService::publish_history_to_hub(const QString& symbol, const QStr
         datahub::DataHub::instance().publish(topic, QVariant::fromValue(points));
 }
 
-void MarketDataService::publish_sparkline_to_hub(const QString& symbol, const QVector<double>& points) {
-    // Hourly closes: unchanged while the venue is shut (mds_bar_ttl).
+void MarketDataService::publish_sparkline_to_hub(const QString& symbol, const QVector<double>& points, bool saved) {
+    // Hourly closes: unchanged while the venue is shut (mds_bar_ttl), unless they
+    // are saved ones Yahoo could not refresh.
     const std::chrono::milliseconds ttl =
-        mds_bar_ttl(symbol, /*extended_hours_move=*/true, QDateTime::currentMSecsSinceEpoch());
+        saved ? std::chrono::milliseconds{mds_kSavedBarsTtlMs}
+              : mds_bar_ttl(symbol, /*extended_hours_move=*/true, QDateTime::currentMSecsSinceEpoch());
     if (ttl.count() > 0)
         datahub::DataHub::instance().publish(sparkline_topic(symbol), QVariant::fromValue(points), ttl);
     else
@@ -1004,6 +1135,7 @@ void MarketDataService::ensure_registered_with_hub() {
     datahub::TopicPolicy quote_p;
     quote_p.ttl_ms = mds_kQuoteTtlMs;
     quote_p.min_interval_ms = 2'000;
+    quote_p.refresh_timeout_ms = mds_kQuoteRefreshTimeoutMs;
     quote_p.pause_when_inactive = true;
     hub.set_policy_pattern(QStringLiteral("market:quote:*"), quote_p);
 
@@ -1018,6 +1150,7 @@ void MarketDataService::ensure_registered_with_hub() {
     datahub::TopicPolicy spark_p;
     spark_p.ttl_ms = 10 * 60'000;
     spark_p.min_interval_ms = 30'000;
+    spark_p.refresh_timeout_ms = mds_kBarsRefreshTimeoutMs;
     spark_p.pause_when_inactive = true;
     hub.set_policy_pattern(QStringLiteral("market:sparkline:*"), spark_p);
 
@@ -1030,6 +1163,7 @@ void MarketDataService::ensure_registered_with_hub() {
     datahub::TopicPolicy hist_p;
     hist_p.ttl_ms = 30 * 60'000;
     hist_p.min_interval_ms = 60'000;
+    hist_p.refresh_timeout_ms = mds_kBarsRefreshTimeoutMs;
     hub.set_policy_pattern(QStringLiteral("market:history:*"), hist_p);
 
     // Fundamentals (sector, ratios, yield, earnings date): change over days,
@@ -1158,6 +1292,7 @@ void MarketDataService::flush_batch() {
     python::PythonRunner::instance().run(
         "yfinance_data.py", args, [this, requests = std::move(requests)](python::PythonResult result) {
             QVector<QuoteData> all_quotes;
+            QSet<QString> current;     // the symbols Yahoo had a price of, not just a saved one
             QString batch_failure;     // why the whole batch produced nothing, if known
             QJsonObject quote_errors;  // per-symbol reasons (object-shaped replies only)
             bool saw_rate_limit = false;
@@ -1198,7 +1333,8 @@ void MarketDataService::flush_batch() {
                         continue;
                     const QuoteData quote = mds_quote_from_reply(q);
                     all_quotes.append(quote);
-                    publish_quote_to_hub(quote);
+                    if (publish_yahoo_quote(quote))
+                        current.insert(quote.symbol);
                 }
                 for (auto it = quote_errors.constBegin(); it != quote_errors.constEnd(); ++it) {
                     const QJsonObject e = it.value().toObject();
@@ -1209,6 +1345,7 @@ void MarketDataService::flush_batch() {
                 // fallback below only runs for requests that got none of these quotes,
                 // so it never needed them in the cache.
                 mds_cache_quotes_async(all_quotes, kQuoteCacheTtlSec);
+                mds_log_saved_quotes(all_quotes);
 
                 LOG_DEBUG("MarketData", QString("Fetched %1 quotes (cached)").arg(all_quotes.size()));
             } else {
@@ -1223,7 +1360,7 @@ void MarketDataService::flush_batch() {
 
             // Why `req` got nothing: the batch-level reason if there is one,
             // else the first per-symbol reason, else a plain statement.
-            auto failure_for = [&batch_failure, &quote_errors](const QStringList& syms) -> QString {
+            auto failure_for = [batch_failure, quote_errors](const QStringList& syms) -> QString {
                 if (!batch_failure.isEmpty())
                     return batch_failure;
                 for (const auto& s : syms) {
@@ -1244,39 +1381,70 @@ void MarketDataService::flush_batch() {
 
             // Fan out results to each waiting callback: what it was served before
             // the batch plus the fetched quotes of the symbols it still needed.
-            for (const auto& req : requests) {
-                const QSet<QString> wanted(req.fetch.begin(), req.fetch.end());
-                QVector<QuoteData> out = req.served;
-                bool fetched_any = false;
-                for (const auto& q : all_quotes) {
-                    if (wanted.contains(q.symbol)) {
-                        out.append(q);
-                        fetched_any = true;
+            const auto tell = [this, requests, failure_for](const QVector<QuoteData>& quotes) {
+                for (const auto& req : requests) {
+                    const QSet<QString> wanted(req.fetch.begin(), req.fetch.end());
+                    QVector<QuoteData> out = req.served;
+                    bool fetched_any = false;
+                    for (const auto& q : quotes) {
+                        if (wanted.contains(q.symbol)) {
+                            out.append(q);
+                            fetched_any = true;
+                        }
                     }
-                }
-                if (fetched_any) {
-                    last_fetch_error_.clear();
-                    req.cb(true, out);
-                    continue;
-                }
+                    if (fetched_any) {
+                        last_fetch_error_.clear();
+                        req.cb(true, out);
+                        continue;
+                    }
 
-                // Zero quotes for a non-empty request is a failure, whether
-                // Python failed or Yahoo answered with nothing — an empty
-                // "success" made callers (PortfolioService) treat nothing as
-                // data. Serve whatever the quote cache still holds and report
-                // ok only if the answer is non-empty.
-                last_fetch_error_ = failure_for(req.fetch);
-                LOG_WARN_RL("MarketData", QStringLiteral("fetch_quotes|") + last_fetch_error_.left(120), 60000,
-                            logf("No quotes fetched", {{"count", req.fetch.size()}, {"error", last_fetch_error_}}));
-                // CacheManager::get() still honours the 30 s cache TTL, so
-                // these are recent quotes another caller stored, not old ones.
-                for (const auto& sym : req.fetch) {
-                    const QVariant cv = fincept::CacheManager::instance().get("market:" + sym);
-                    if (!cv.isNull())
-                        out.append(mds_quote_from_cache(QJsonDocument::fromJson(cv.toString().toUtf8()).object()));
+                    // Zero quotes for a non-empty request is a failure, whether
+                    // Python failed or Yahoo answered with nothing — an empty
+                    // "success" made callers (PortfolioService) treat nothing as
+                    // data. Serve whatever the quote cache still holds and report
+                    // ok only if the answer is non-empty.
+                    last_fetch_error_ = failure_for(req.fetch);
+                    LOG_WARN_RL("MarketData", QStringLiteral("fetch_quotes|") + last_fetch_error_.left(120), 60000,
+                                logf("No quotes fetched", {{"count", req.fetch.size()}, {"error", last_fetch_error_}}));
+                    // CacheManager::get() still honours the 30 s cache TTL, so
+                    // these are recent quotes another caller stored, not old ones.
+                    for (const auto& sym : req.fetch) {
+                        const QVariant cv = fincept::CacheManager::instance().get("market:" + sym);
+                        if (!cv.isNull())
+                            out.append(mds_quote_from_cache(QJsonDocument::fromJson(cv.toString().toUtf8()).object()));
+                    }
+                    req.cb(!out.isEmpty(), out);
                 }
-                req.cb(!out.isEmpty(), out);
+            };
+
+            QStringList missing;
+            for (const auto& req : requests) {
+                for (const auto& sym : req.fetch) {
+                    if (!current.contains(sym) && !missing.contains(sym))
+                        missing.append(sym);
+                }
             }
+            if (missing.isEmpty()) {
+                tell(all_quotes);
+                return;
+            }
+            // Whoever stands in for Yahoo publishes to the hub; the answers here take the better
+            // price from there.
+            const auto open = std::make_shared<int>(static_cast<int>(missing.size()));
+            const auto one_less = [open, tell, all_quotes, missing]() {
+                if (--*open > 0)
+                    return;
+                QVector<QuoteData> quotes = all_quotes;
+                for (const auto& sym : missing) {
+                    const QuoteData best = last_quote(sym);
+                    if (best.source.isEmpty() || !(best.price > 0))
+                        continue;
+                    quotes.removeIf([&sym](const QuoteData& q) { return q.symbol == sym; });
+                    quotes.append(best);
+                }
+                tell(quotes);
+            };
+            look_elsewhere(missing, [](const QString&) {}, one_less);
         });
 }
 
@@ -1330,7 +1498,9 @@ void MarketDataService::fetch_info(const QString& symbol, InfoCallback cb) {
                                              shared->info.sector = o["sector"].toString();
                                              shared->info.industry = o["industry"].toString();
                                              shared->info.country = o["country"].toString();
-                                             shared->info.currency = o["currency"].toString("USD");
+                                             shared->info.currency = o["currency"].toString();
+                                             if (shared->info.currency.isEmpty())
+                                                 shared->info.currency = core::market::currency_for_symbol(symbol);
                                              shared->info.market_cap = o["market_cap"].toDouble();
                                              shared->info.beta = o["beta"].toDouble();
                                              shared->info.week52_high = o["fifty_two_week_high"].toDouble();
@@ -1375,15 +1545,40 @@ void MarketDataService::fetch_info(const QString& symbol, InfoCallback cb) {
                                          });
 }
 
-// ── Static symbol lists ─────────────────────────────────────────────────────
+// ── Default symbol lists ────────────────────────────────────────────────────
+//
+// What a fresh installation shows: the user's own market first (core/market/MarketProfile), then
+// the world's references. The lists of the US region are the ones this service always had.
+// GUI thread only (the profile store reads the settings).
+
+namespace {
+namespace mds_mkt = fincept::core::market;
+
+const mds_mkt::MarketProfile& mds_profile() {
+    return mds_mkt::MarketProfileStore::instance().current();
+}
+
+/// `local` in front of `world`, without repeats; the US region has no local part of its own.
+/// `home` is the region the list is for, which need not be the user's own.
+QStringList mds_local_first(const mds_mkt::MarketProfile& home, const QStringList& local, const QStringList& world) {
+    if (home.id == QLatin1String("US"))
+        return world;
+    QStringList out = local + world;
+    out.removeDuplicates();
+    return out;
+}
+} // namespace
 
 QStringList MarketDataService::indices_symbols() {
-    return {"^GSPC", "^DJI",  "^IXIC", "^RUT",      "^FTSE",  "^GDAXI",
-            "^FCHI", "^N225", "^HSI",  "000001.SS", "^BSESN", "^NSEI"};
+    return mds_local_first(mds_profile(), mds_mkt::profile_symbols(mds_profile().indices).mid(0, 4),
+                           {"^GSPC", "^DJI", "^IXIC", "^RUT", "^FTSE", "^GDAXI", "^FCHI", "^N225", "^HSI", "000001.SS",
+                            "^BSESN", "^NSEI"});
 }
 
 QStringList MarketDataService::forex_symbols() {
-    return {"EURUSD=X", "GBPUSD=X", "USDJPY=X", "AUDUSD=X", "USDCAD=X", "USDCHF=X", "NZDUSD=X", "EURCHF=X"};
+    return mds_local_first(
+        mds_profile(), mds_mkt::profile_symbols(mds_profile().fx).mid(0, 6),
+        {"EURUSD=X", "GBPUSD=X", "USDJPY=X", "AUDUSD=X", "USDCAD=X", "USDCHF=X", "NZDUSD=X", "EURCHF=X"});
 }
 
 QStringList MarketDataService::crypto_symbols() {
@@ -1395,6 +1590,8 @@ QStringList MarketDataService::commodity_symbols() {
 }
 
 QStringList MarketDataService::mover_symbols() {
+    if (mds_profile().id != QLatin1String("US"))
+        return mds_profile().movers.mid(0, 12);
     return {"SMCI", "PLTR", "MSTR", "NVDA", "AMD", "TSLA", "INTC", "PFE", "BA", "NKE", "DIS", "PYPL"};
 }
 
@@ -1402,25 +1599,29 @@ QStringList MarketDataService::global_snapshot_symbols() {
     return {"^VIX", "^TNX", "DX-Y.NYB", "GC=F", "CL=F", "BTC-USD"};
 }
 
-QVector<MarketCategory> MarketDataService::default_global_markets() {
+QVector<MarketCategory> MarketDataService::default_global_markets(const mds_mkt::MarketProfile* region) {
+    const mds_mkt::MarketProfile& home = region ? *region : mds_profile();
+    const bool us = home.id == QLatin1String("US");
     return {
         {"Stock Indices",
-         {"^GSPC", "^IXIC", "^DJI", "^RUT", "^VIX", "^FTSE", "^GDAXI", "^N225", "^FCHI", "^HSI", "^AXJO", "^BSESN",
-          "^NSEI", "^STOXX50E", "^NYA", "^SOX", "^IBEX", "^AEX"}},
+         mds_local_first(home, mds_mkt::profile_symbols(home.indices),
+                         {"^GSPC", "^IXIC", "^DJI", "^RUT", "^VIX", "^FTSE", "^GDAXI", "^N225", "^FCHI", "^HSI",
+                          "^AXJO", "^BSESN", "^NSEI", "^STOXX50E", "^NYA", "^SOX", "^IBEX", "^AEX"})},
         // USD-base pairs in Yahoo's own form (JPY=X is USD/JPY): Yahoo's quote
         // endpoint does not know USDCHF=X / USDINR=X, so those rows had no
         // currency, session, range or name. Displayed as "USD/JPY" etc. through
         // core::instrument::display_symbol; MarketPanelStore canonicalises too.
-        {"Forex",
-         {"EURUSD=X", "GBPUSD=X", "JPY=X", "CHF=X", "CAD=X", "AUDUSD=X", "NZDUSD=X", "EURGBP=X", "EURJPY=X",
-          "GBPJPY=X", "CNY=X", "INR=X"}},
+        {"Forex", mds_local_first(home, mds_mkt::profile_symbols(home.fx),
+                                  {"EURUSD=X", "GBPUSD=X", "JPY=X", "CHF=X", "CAD=X", "AUDUSD=X", "NZDUSD=X",
+                                   "EURGBP=X", "EURJPY=X", "GBPJPY=X", "CNY=X", "INR=X"})},
         // Lumber is LBR=F; Yahoo stopped serving the old LBS=F contract
         // ("possibly delisted; no price data found").
         {"Commodities",
          {"GC=F", "SI=F", "PL=F", "PA=F", "HG=F", "CL=F", "BZ=F", "NG=F", "RB=F", "HO=F", "ZC=F", "ZW=F", "ZS=F",
           "KC=F", "CT=F", "SB=F", "CC=F", "LBR=F"}},
-        {"Bonds", {"^TNX", "^TYX", "^IRX", "^FVX", "TLT", "IEF", "SHY", "BND", "AGG", "LQD", "HYG", "JNK"}},
-        {"ETFs", {"SPY", "QQQ", "DIA", "EEM", "GLD", "XLK", "XLE", "XLF", "XLV", "VNQ", "IWM", "VTI"}},
+        // US Treasury yields stay in every region: the reference the others are quoted against.
+        {"Bonds", us ? home.bonds : mds_local_first(home, home.bonds, {"^TNX", "^TYX", "^FVX", "^IRX"})},
+        {"ETFs", home.etfs},
         // Uniswap trades on Yahoo as UNI7083-USD; UNI-USD returns no data.
         {"Cryptocurrencies",
          {"BTC-USD", "ETH-USD", "BNB-USD", "SOL-USD", "XRP-USD", "ADA-USD", "DOGE-USD", "LINK-USD", "DOT-USD",
@@ -1428,7 +1629,29 @@ QVector<MarketCategory> MarketDataService::default_global_markets() {
     };
 }
 
-QVector<RegionalMarket> MarketDataService::default_regional_markets() {
+QVector<RegionalMarket> MarketDataService::default_regional_markets(const mds_mkt::MarketProfile* region) {
+    // The user's own market, the United States, and the neighbour that moves it. India and the US
+    // keep the three panels they always had.
+    const mds_mkt::MarketProfile& home = region ? *region : mds_profile();
+    if (home.id != QLatin1String("US") && home.id != QLatin1String("IN") && home.id != QLatin1String("GLOBAL")) {
+        static const QStringList kEurope = {QStringLiteral("UK"), QStringLiteral("DE"), QStringLiteral("FR"),
+                                            QStringLiteral("IT"), QStringLiteral("ES"), QStringLiteral("TR"),
+                                            QStringLiteral("CA"), QStringLiteral("BR")};
+        const QString neighbour = home.id == QLatin1String("CN")   ? QStringLiteral("HK")
+                                  : home.id == QLatin1String("EU") ? QStringLiteral("UK")
+                                  : kEurope.contains(home.id)      ? QStringLiteral("EU")
+                                                                   : QStringLiteral("CN");
+        QVector<RegionalMarket> out;
+        for (const QString& id : {home.id, QStringLiteral("US"), neighbour}) {
+            const mds_mkt::MarketProfile& p = mds_mkt::market_profile(id);
+            RegionalMarket r;
+            r.region = p.name;
+            for (const QString& s : p.movers.mid(0, 12))
+                r.tickers.append({s, QString()});
+            out.append(r);
+        }
+        return out;
+    }
     return {
         {"India",
          {

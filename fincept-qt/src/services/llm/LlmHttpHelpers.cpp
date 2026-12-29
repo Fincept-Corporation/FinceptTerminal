@@ -24,6 +24,9 @@
 #include <QTimer>
 #include <QUrl>
 
+#include <algorithm>
+#include <limits>
+
 namespace fincept::ai_chat {
 
 // ── Per-thread QNetworkAccessManager ───────────────────────────────────────
@@ -51,44 +54,6 @@ QNetworkAccessManager* LlmService::thread_nam() {
 void LlmService::prepare_thread_nam_request(QNetworkRequest& req) {
     req.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
     req.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
-}
-
-// ── Provider error-body → message ──────────────────────────────────────────
-// Shared by the blocking (eventloop_request) and streaming (do_streaming_request)
-// paths so both surface the provider's real reason rather than Qt's generic
-// transport string.
-QString parse_server_error_message(const QByteArray& body) {
-    auto err_doc = QJsonDocument::fromJson(body);
-    if (err_doc.isNull() || !err_doc.isObject())
-        return {};
-    QJsonObject ej = err_doc.object();
-
-    QString server_msg;
-    // Top-level {"message": ...} (OpenAI/Anthropic legacy shape).
-    if (ej.contains("message") && ej["message"].isString())
-        server_msg = ej["message"].toString();
-
-    // Nested {"error": {"message": ..., "metadata": {"raw": ...}}}
-    // (OpenAI current, AIHubMix, OpenRouter, DeepSeek, Groq all use this shape).
-    if (server_msg.isEmpty() && ej.contains("error") && ej["error"].isObject()) {
-        QJsonObject eo = ej["error"].toObject();
-        if (eo.contains("message") && eo["message"].isString())
-            server_msg = eo["message"].toString();
-        // OpenRouter surfaces upstream errors in metadata.raw.
-        if (eo.contains("metadata") && eo["metadata"].isObject()) {
-            QJsonObject md = eo["metadata"].toObject();
-            QString raw = md["raw"].toString();
-            QString provider_name = md["provider_name"].toString();
-            if (!raw.isEmpty())
-                server_msg += " (upstream " + provider_name + ": " + raw + ")";
-        }
-    }
-
-    // Some gateways return {"error": "<string>"} — surface it verbatim.
-    if (server_msg.isEmpty() && ej.contains("error") && ej["error"].isString())
-        server_msg = ej["error"].toString();
-
-    return server_msg;
 }
 
 // ── Fincept API refusal (401 / 403) → AuthManager / HttpClient ─────────────
@@ -125,7 +90,8 @@ static bool llm_http_is_transient_status(int status) {
 // during TLS negotiation behind Cloudflare). Retries once on a transient
 // status (see above).
 LlmService::HttpResult LlmService::blocking_post(const QString& url, const QJsonObject& body,
-                                                 const QMap<QString, QString>& headers, int timeout_ms) {
+                                                 const QMap<QString, QString>& headers) {
+    const int timeout_ms = detail::reply_timeout_ms(body);
     QByteArray json_data = QJsonDocument(body).toJson(QJsonDocument::Compact);
     HttpResult r = eventloop_request("POST", url, json_data, headers, timeout_ms);
     if (!r.success && !r.cancelled && llm_http_is_transient_status(r.status)) {
@@ -179,6 +145,11 @@ LlmService::HttpResult LlmService::eventloop_request(const QString& method, cons
     timer.start(timeout_ms);
     QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
     QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+    // The time is for the answer: sending a large file over a slow line is not part of it.
+    QObject::connect(reply, &QNetworkReply::uploadProgress, &loop, [&timer, timeout_ms](qint64 sent, qint64) {
+        if (sent > 0)
+            timer.start(timeout_ms);
+    });
     // A POST to a slow reasoning model can sit here for the full timeout; poll the
     // cancel flag so a user's Stop takes effect within ~100 ms instead.
     QTimer cancel_poll;
@@ -200,6 +171,7 @@ LlmService::HttpResult LlmService::eventloop_request(const QString& method, cons
 
     if (!reply->isFinished()) {
         reply->abort();
+        result.given_up = true;
         result.cancelled = detail::cancel_requested();
         result.error = result.cancelled ? QStringLiteral("Request cancelled") : QStringLiteral("Request timed out");
         if (result.cancelled)
@@ -247,23 +219,6 @@ LlmService::HttpResult LlmService::eventloop_request(const QString& method, cons
     }
     drain();
     return result;
-}
-
-// ── <think> reasoning stripping ────────────────────────────────────────────
-// Reasoning models (MiniMax M2.7, DeepSeek-R1, …) embed chain-of-thought in
-// <think>…</think> blocks inside the visible content. Strip those so the chat
-// bubble only shows the answer. Streaming uses a stateful filter inline in
-// do_streaming_request; this helper is for non-streamed bodies (tool-loop
-// final synthesis, Gemini/Fincept fallback).
-QString strip_think_blocks(QString content) {
-    static const QRegularExpression rx(QStringLiteral("<\\s*think\\s*>[\\s\\S]*?<\\s*/\\s*think\\s*>"),
-                                       QRegularExpression::CaseInsensitiveOption);
-    content.remove(rx);
-    // Drop a dangling unmatched <think>…(no closing) — emit nothing past it.
-    static const QRegularExpression rx_open(QStringLiteral("<\\s*think\\s*>[\\s\\S]*$"),
-                                            QRegularExpression::CaseInsensitiveOption);
-    content.remove(rx_open);
-    return content.trimmed();
 }
 
 // ── SSE chunk → text ───────────────────────────────────────────────────────
@@ -320,26 +275,15 @@ LlmService::SseDelta LlmService::parse_sse_chunk(const QString& data, const QStr
 
 // ── Token usage extraction ─────────────────────────────────────────────────
 void LlmService::parse_usage(LlmResponse& resp, const QJsonObject& rj, const QString& provider) {
-    if (rj.contains("usageMetadata")) { // Gemini generateContent
-        const QJsonObject g = rj["usageMetadata"].toObject();
-        resp.prompt_tokens = g["promptTokenCount"].toInt();
-        resp.completion_tokens = g["candidatesTokenCount"].toInt();
-        resp.total_tokens = g.contains("totalTokenCount") ? g["totalTokenCount"].toInt()
-                                                          : resp.prompt_tokens + resp.completion_tokens;
-        return;
-    }
-    if (!rj.contains("usage"))
-        return;
-    QJsonObject u = rj["usage"].toObject();
-    if (provider == "anthropic") {
-        resp.prompt_tokens = u["input_tokens"].toInt();
-        resp.completion_tokens = u["output_tokens"].toInt();
-        resp.total_tokens = resp.prompt_tokens + resp.completion_tokens;
-    } else {
-        resp.prompt_tokens = u["prompt_tokens"].toInt();
-        resp.completion_tokens = u["completion_tokens"].toInt();
-        resp.total_tokens = u["total_tokens"].toInt();
-    }
+    const TokenUse use = read_token_use(rj, provider);
+    const auto count = [](qint64 n) { return int(std::min<qint64>(n, std::numeric_limits<int>::max())); };
+    // Some gateways report the sum only.
+    const qint64 told = std::max(rj["usage"].toObject()["total_tokens"].toInteger(),
+                                 rj["usageMetadata"].toObject()["totalTokenCount"].toInteger());
+    resp.prompt_tokens = count(use.prompt);
+    resp.completion_tokens = count(use.reply);
+    resp.total_tokens = count(std::max(told, use.prompt + use.reply));
+    resp.requests = {use}; // also when nothing was reported: then a part of the cost is not known
 }
 
 } // namespace fincept::ai_chat

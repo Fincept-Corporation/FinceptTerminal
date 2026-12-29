@@ -1,8 +1,8 @@
 #pragma once
 // ComposerContextBar.h — the strip above Chat Mode's composer (WP2): context
-// chips (symbol, portfolio, profile, one text attachment of up to
-// kMaxAttachmentChars characters inlined into the prompt), the engine / mode
-// picker and the "Run as task" toggle with its budget summary.
+// chips (symbol, portfolio and watchlist with their tables, profile, one text
+// attachment of up to kMaxAttachmentChars characters inlined into the prompt),
+// the engine / mode picker and the "Run as task" toggle with its budget summary.
 //
 // ChatMessagePanel owns it (context_bar()); ChatModeScreen reads it when a
 // message is sent: compose_prompt() is the prompt that goes out, context() /
@@ -31,7 +31,7 @@ class ComposerContextBar : public QWidget {
 
     static constexpr int kMaxAttachmentChars = 32000;
 
-    /// The chips as RunRequest::context: {"symbols": [..], "portfolio_id": …,
+    /// The chips as RunRequest::context: {"symbols": [..], "portfolio_id": …, "watchlist_id": …,
     /// "attachment": {"name", "chars"}} (keys present only when set).
     QJsonObject context() const;
     void set_context(const QJsonObject& context);
@@ -70,6 +70,24 @@ class ComposerContextBar : public QWidget {
     void remove_symbol(const QString& symbol);
     QString portfolio_name() const;            ///< empty when none
     void clear_portfolio();
+    QString watchlist_name() const; ///< empty when none
+    void clear_watchlist();
+    /// What goes along with the name: "12 positions · $8.1K · as of 15:42", or why nothing does.
+    QString portfolio_note() const;
+    QString watchlist_note() const;
+    /// Show the table exactly as it is sent. There is none while it is being read, or when it
+    /// could not be.
+    bool has_portfolio_table() const;
+    bool has_watchlist_table() const;
+    void view_portfolio();
+    void view_watchlist();
+    /// Before a message goes out: read the attached portfolio and watchlist again when they were
+    /// read minutes ago. True while something is being read; own_data_ready() follows.
+    bool refresh_own_data();
+    /// A portfolio, a watchlist or a file is being read.
+    bool is_reading() const;
+    /// Another number after each change the user made to the chips.
+    int revision() const;
     QString profile_name() const;              ///< empty when none
     void clear_profile();
     QString attachment_name() const;           ///< empty when no text is attached
@@ -77,13 +95,13 @@ class ComposerContextBar : public QWidget {
     void clear_attachment();
     /// Inline `text` as the attachment (cut to kMaxAttachmentChars, a note says so).
     void attach_text(const QString& name, const QString& text);
-    /// Read a text file on a worker thread and attach it (a note explains a refusal).
+    /// Read a text file or a PDF's text on a worker thread and attach it (a note explains a refusal).
     void attach_file(const QString& path);
-    /// The non-modal "Attach a text file" dialog.
+    /// The non-modal "Attach a text file or PDF" dialog.
     void open_attach_dialog();
     /// Open the shared symbol picker of "+ CONTEXT".
     void begin_symbol_entry();
-    /// Pop the "+ CONTEXT" menu (symbol, portfolio, profile, file, clipboard) at `global_pos`.
+    /// Pop the "+ CONTEXT" menu (symbol, portfolio, watchlist, profile, file, clipboard) at `global_pos`.
     void popup_add_menu(const QPoint& global_pos);
     /// The engine menu (cloud one reply / multi-step / local / harness), also shown by
     /// the command bar's engine chip. Owned by the bar.
@@ -101,6 +119,8 @@ class ComposerContextBar : public QWidget {
     void run_as_task_toggled(bool on);
     /// The user confirmed the costly task in the inline step: send it now.
     void confirmed();
+    /// What is attached has been read. (What could not be read says so in its chip or in a note.)
+    void own_data_ready();
 
   private:
     struct Impl;

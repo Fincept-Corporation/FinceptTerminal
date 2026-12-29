@@ -4,6 +4,7 @@
 
 #include "screens/code_editor/NotebookOutputs.h"
 #include "screens/code_editor/NotebookStyle.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/widgets/EmptyState.h"
 
 #include <QEvent>
@@ -12,7 +13,6 @@
 #include <QHeaderView>
 #include <QJsonObject>
 #include <QLabel>
-#include <QLocale>
 #include <QPushButton>
 #include <QStackedWidget>
 #include <QTextBrowser>
@@ -115,7 +115,7 @@ NotebookInspector::NotebookInspector(QWidget* parent) : QWidget(parent) {
     history_->header()->setSectionResizeMode(QHeaderView::Interactive);
     history_->header()->setSectionResizeMode(1, QHeaderView::Stretch);
     const int avg = QFontMetrics(ui::fonts::font(-2)).averageCharWidth();
-    history_->header()->resizeSection(0, avg * 9 + 12);
+    history_->header()->resizeSection(0, avg * 11 + 12); // "12:30:05 PM"
     history_->header()->resizeSection(2, avg * 8 + 12);
     history_->header()->resizeSection(3, avg * 10 + 12);
     connect(history_, &QTreeWidget::itemClicked, this,
@@ -319,10 +319,11 @@ void NotebookInspector::rebuild_history() {
             status = tr("■ stopped");
             color = QColor(colors::WARNING());
         }
-        auto* it = new QTreeWidgetItem(history_, {QLocale().toString(r.when.time(), QStringLiteral("HH:mm:ss")),
-                                                  QStringLiteral("[%1] %2").arg(r.exec_count).arg(r.label), fmt_ms(r.ms),
-                                                  status});
+        auto* it = new QTreeWidgetItem(history_, {ui::formatting::when(r.when, true),
+                                                  QStringLiteral("[%1] %2").arg(r.exec_count).arg(r.label),
+                                                  fmt_ms(r.ms), status});
         it->setData(0, Qt::UserRole, r.cell_id);
+        it->setToolTip(0, ui::formatting::date_time(r.when, ui::formatting::DateStyle::Medium, true));
         it->setForeground(3, color);
         it->setTextAlignment(2, Qt::AlignRight | Qt::AlignVCenter);
         it->setToolTip(1, r.label);

@@ -12,10 +12,13 @@ class QTabWidget;
 namespace fincept::screens {
 
 class CalendarPanel;
+class EconWeekPanel;
+class NamesCalendarPanel;
 
-/// CALENDARS — earnings, IPOs, stock splits and economic events from the Fincept
-/// /data API, one sub-tab each (CalendarPanel). A sub-tab loads the first time it is
-/// shown; the screen itself sends nothing until it is opened.
+/// CALENDARS — the days of the user's own companies (NamesCalendarPanel) and this week's
+/// economic events (EconWeekPanel), both free, and between them earnings, IPOs, stock splits
+/// and economic events of any dates from the Fincept /data API, one sub-tab each
+/// (CalendarPanel, billed: nothing is requested until the user asks).
 class CalendarsScreen : public QWidget, public IStatefulScreen, public ISectionLinked {
     Q_OBJECT
   public:
@@ -25,8 +28,8 @@ class CalendarsScreen : public QWidget, public IStatefulScreen, public ISectionL
     QVariantMap save_state() const override;
     QString state_key() const override { return QStringLiteral("calendars"); }
 
-    /// ISectionLinked — "earnings" | "ipos" | "splits" | "economic" (the sub-tab keys; also as
-    /// "tab:<key>"). Selecting a tab only shows it: nothing is requested (LOAD stays the user's).
+    /// ISectionLinked — "names" | "earnings" | "ipos" | "splits" | "economic" | "week" (the sub-tab
+    /// keys; also as "tab:<key>"). Selecting a billed tab only shows it: LOAD stays the user's.
     bool open_section(const QString& section, const QString& focus) override;
 
   public slots:
@@ -42,11 +45,16 @@ class CalendarsScreen : public QWidget, public IStatefulScreen, public ISectionL
     void retranslate();
     /// Load the visible sub-tab if it has not loaded yet.
     void activate_current();
+    QString key_of(const QWidget* tab) const;
+    /// False when there is no such tab.
+    bool show_tab(const QString& key);
 
     QLabel* title_label_ = nullptr;
     QLabel* hint_label_ = nullptr;
     QTabWidget* tabs_ = nullptr;
+    NamesCalendarPanel* names_ = nullptr;
     QVector<CalendarPanel*> panels_;
+    EconWeekPanel* week_ = nullptr;
 };
 
 } // namespace fincept::screens

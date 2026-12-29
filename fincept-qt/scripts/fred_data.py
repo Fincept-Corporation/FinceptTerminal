@@ -46,9 +46,19 @@ def make_fred_request(endpoint: str, params: Dict[str, Any]) -> Dict:
     url = f"{FRED_API_BASE}/{endpoint}"
     try:
         response = session.get(url, params=params, timeout=15)
-        if response.status_code in (401, 403):
+        if response.status_code == 400:
+            # FRED answers 400 both for a key it does not know and for a series that does not exist.
+            try:
+                reason = str(response.json().get("error_message", ""))
+            except ValueError:
+                reason = ""
+            reason = " ".join(reason.split("Read http")[0].replace("Bad Request.", "").split())
+            if "api_key" not in reason:
+                return {"error": "FRED: " + (reason or "bad request (HTTP 400)"), "error_code": "BAD_ARGS"}
+        if response.status_code in (400, 401, 403):
             return {
-                "error": "FRED rejected the API key (HTTP {}).".format(response.status_code),
+                "error": "FRED rejected the API key (HTTP {}): check FRED_API_KEY in Settings > Credentials. A key "
+                         "has 32 lower-case letters and digits.".format(response.status_code),
                 "error_code": "INVALID_API_KEY",
             }
         if response.status_code == 429:

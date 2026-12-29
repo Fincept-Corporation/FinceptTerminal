@@ -40,20 +40,8 @@ enum class MoverKind { Gainers, Losers, Active };
 /// every Indian stock twice (BELRISE.NS and BELRISE.BO). The liquidity floor
 /// drops the thin cross-listings a primary venue still carries (APC.DE).
 inline void primary_listings_only(const core::market::MarketProfile& p, QJsonObject& criteria) {
-    static const QHash<QString, QStringList> kPrimary = {
-        {QStringLiteral("US"), {"NMS", "NGM", "NCM", "NYQ", "ASE"}},
-        {QStringLiteral("GLOBAL"), {"NMS", "NGM", "NCM", "NYQ", "ASE"}},
-        {QStringLiteral("CA"), {"TOR"}},
-        {QStringLiteral("BR"), {"SAO"}},
-        {QStringLiteral("UK"), {"LSE"}},
-        {QStringLiteral("EU"), {"GER", "PAR", "MIL", "MCE", "AMS", "BRU", "VIE", "ISE", "LIS", "HEL"}},
-        {QStringLiteral("IN"), {"NSI"}},
-        {QStringLiteral("CN"), {"HKG", "SHH", "SHZ"}},
-        {QStringLiteral("KR"), {"KSC", "KOE"}},
-    };
-    const auto venues = kPrimary.constFind(p.id);
-    if (venues != kPrimary.constEnd())
-        criteria.insert(QStringLiteral("exchange"), QJsonArray::fromStringList(*venues));
+    if (!p.primary_exchanges.isEmpty())
+        criteria.insert(QStringLiteral("exchange"), QJsonArray::fromStringList(p.primary_exchanges));
     QJsonArray filters = criteria.value(QStringLiteral("filters")).toArray();
     filters.append(filter("avg_volume_3m", "gte", 100000));
     criteria.insert(QStringLiteral("filters"), filters);

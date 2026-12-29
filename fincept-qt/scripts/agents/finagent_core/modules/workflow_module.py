@@ -22,31 +22,11 @@ def _today() -> str:
     return date.today().strftime("%B %d, %Y")
 
 
-def _resolve_provider(api_keys: Dict[str, str]) -> str:
-    """Pick first configured provider from api_keys."""
-    preferred = ["fincept", "ollama", "anthropic", "google", "groq",
-                 "deepseek", "openai", "openrouter"]
-    for p in preferred:
-        if api_keys.get(p) or api_keys.get(f"{p.upper()}_API_KEY"):
-            return p
-    for k, v in api_keys.items():
-        if k.endswith("_API_KEY") and v:
-            return k[:-8].lower()
-    return "openai"
-
-
 def _make_model(api_keys: Dict[str, str], model_config: Optional[Dict] = None):
-    """Create an agno Model from api_keys + optional model_config dict."""
-    from finagent_core.registries import ModelsRegistry
-    cfg = model_config or {}
-    provider = cfg.get("provider") or _resolve_provider(api_keys)
-    return ModelsRegistry.create_model(
-        provider=provider,
-        model_id=cfg.get("model_id"),
-        api_keys=api_keys,
-        temperature=cfg.get("temperature"),
-        max_tokens=cfg.get("max_tokens"),
-    )
+    """The model of `model_config`, with its own key and address: a profile with a
+    custom endpoint used to be sent to the provider's public one."""
+    from finagent_core.core_agent import CoreAgent
+    return CoreAgent(api_keys=api_keys)._create_model(model_config or {})
 
 
 def _load_workflow_tools(api_keys: Dict[str, str],
@@ -54,29 +34,32 @@ def _load_workflow_tools(api_keys: Dict[str, str],
                           terminal_tool_defs: Optional[List] = None,
                           terminal_token: Optional[str] = None,
                           terminal_destructive_token: Optional[str] = None,
-                          terminal_dry_run: bool = False) -> List[Any]:
+                          terminal_dry_run: bool = False,
+                          warnings: Optional[List[str]] = None) -> List[Any]:
     """
     Load tools for workflow agents:
     - yfinance (real-time market data, prices, financials)
     - duckduckgo (news and web search)
-    - TerminalToolkit (internal MCP: get_quote, portfolio, etc.)
-    Falls back gracefully if any tool fails to load.
+    - TerminalToolkit (the terminal's screens and Python scripts)
+    A tool that cannot be loaded is left out; `warnings` gets a line that says why.
     """
     tools = []
 
     # Core financial data tools via ToolsRegistry
     try:
         from finagent_core.registries import ToolsRegistry
-        financial_tools = ToolsRegistry.get_tools(
+        financial_tools, missing = ToolsRegistry.resolve_tools(
             ["yfinance", "duckduckgo"],
             api_keys=api_keys
         )
         tools.extend(financial_tools)
+        if warnings is not None:
+            warnings.extend(f"Tool '{name}' is unavailable: {why}" for name, why in missing.items())
         logger.debug(f"WorkflowTools: loaded {len(financial_tools)} financial tools")
     except Exception as e:
         logger.warning(f"WorkflowTools: ToolsRegistry load failed: {e}")
 
-    # Terminal MCP bridge tools (get_quote, portfolio, navigation, etc.)
+    # Terminal MCP bridge tools
     if terminal_endpoint and terminal_tool_defs:
         try:
             from finagent_core.tools.terminal_toolkit import TerminalToolkit
@@ -107,7 +90,7 @@ def _make_workflow_agent(api_keys: Dict[str, str],
     model = _make_model(api_keys, model_config)
     if tools:
         from agno.agent import Agent
-        return Agent(model=model, instructions=instructions, tools=tools, markdown=False)
+        return Agent(model=model, instructions=instructions, tools=tools, markdown=False, tool_call_limit=30)
     else:
         from agno.workflow import WorkflowAgent
         return WorkflowAgent(model=model, instructions=instructions)
@@ -154,6 +137,13 @@ def _workflow_outcome(result: Any, failures: List[str]) -> Dict[str, Any]:
     if err:
         return {"success": False, "error": err}
     return {"success": True, "response": getattr(result, "content", str(result))}
+
+
+def _first_risk_type(text: Any) -> str:
+    """The risk type an answer names first; the types it only weighs come later."""
+    import re
+    found = re.search(r"\b(market|credit|liquidity|operational)\b", str(text or ""), re.IGNORECASE)
+    return found.group(1).lower() if found else "market"
 
 
 def _extract_content(step_input: Any) -> Any:
@@ -342,32 +332,36 @@ class RiskAssessmentWorkflow:
 
         def identify_step(step_input):
             return ask(
-                f"Today is {today}. Identify the primary risk type (market/credit/liquidity/operational) "
-                f"for this portfolio: {portfolio_data}"
+                f"Today is {today}. Identify the primary risk type (market, credit, liquidity or operational) "
+                f"for this portfolio. Start your answer with that one word on a line of its own, then explain. "
+                f"Portfolio: {portfolio_data}"
             )
 
         def market_risk_step(step_input):
             prev = getattr(step_input, "previous_step_content", "")
             return ask(
-                f"Today is {today}. Perform market risk analysis (VaR, beta, volatility). Context: {prev}"
+                f"Today is {today}. Perform market risk analysis (VaR, beta, volatility). "
+                f"Portfolio: {portfolio_data}. Context: {prev}"
             )
 
         def credit_risk_step(step_input):
             prev = getattr(step_input, "previous_step_content", "")
             return ask(
-                f"Today is {today}. Perform credit risk analysis. Context: {prev}"
+                f"Today is {today}. Perform credit risk analysis. Portfolio: {portfolio_data}. Context: {prev}"
             )
 
         def liquidity_risk_step(step_input):
             prev = getattr(step_input, "previous_step_content", "")
             return ask(
-                f"Today is {today}. Analyze liquidity risk (bid-ask, volume). Context: {prev}"
+                f"Today is {today}. Analyze liquidity risk (bid-ask, volume). "
+                f"Portfolio: {portfolio_data}. Context: {prev}"
             )
 
         def general_risk_step(step_input):
             prev = getattr(step_input, "previous_step_content", "")
             return ask(
-                f"Today is {today}. Perform general risk assessment. Context: {prev}"
+                f"Today is {today}. Perform operational and general risk assessment. "
+                f"Portfolio: {portfolio_data}. Context: {prev}"
             )
 
         def report_step(step_input):
@@ -384,11 +378,8 @@ class RiskAssessmentWorkflow:
         choices   = [market_s, credit_s, liquid_s, general_s]
 
         def selector(step_input):
-            prev = str(getattr(step_input, "previous_step_content", "")).lower()
-            if "credit"    in prev: return [credit_s]
-            if "liquidity" in prev: return [liquid_s]
-            if "general"   in prev: return [general_s]
-            return [market_s]
+            named = _first_risk_type(getattr(step_input, "previous_step_content", ""))
+            return [{"credit": credit_s, "liquidity": liquid_s, "operational": general_s}.get(named, market_s)]
 
         workflow = Workflow(
             name="Risk Assessment",
@@ -409,49 +400,32 @@ class FinancialWorkflowTemplates:
     """Factory that returns workflow instances — keeps core_agent.py unchanged."""
 
     @staticmethod
-    def stock_analysis_pipeline(api_keys: Dict[str, str] = None,
-                                 model_config: Optional[Dict] = None,
-                                 tools: Optional[List] = None,
-                                 terminal_endpoint: Optional[str] = None,
-                                 terminal_tool_defs: Optional[List] = None,
-                                 terminal_token: Optional[str] = None,
-                                 terminal_destructive_token: Optional[str] = None,
-                                 terminal_dry_run: bool = False,
-                                 **_) -> "StockAnalysisWorkflow":
-        _keys = api_keys or {}
-        _tools = tools or _load_workflow_tools(_keys, terminal_endpoint, terminal_tool_defs,
-                                               terminal_token, terminal_destructive_token, terminal_dry_run)
-        return StockAnalysisWorkflow(_keys, model_config, tools=_tools)
+    def _create(workflow_class: Any, api_keys: Optional[Dict[str, str]], model_config: Optional[Dict],
+                tools: Optional[List] = None, terminal_endpoint: Optional[str] = None,
+                terminal_tool_defs: Optional[List] = None, terminal_token: Optional[str] = None,
+                terminal_destructive_token: Optional[str] = None, terminal_dry_run: bool = False) -> Any:
+        keys = api_keys or {}
+        warnings: List[str] = []
+        workflow = workflow_class(keys, model_config, tools=tools or _load_workflow_tools(
+            keys, terminal_endpoint, terminal_tool_defs, terminal_token, terminal_destructive_token,
+            terminal_dry_run, warnings))
+        workflow.warnings = warnings
+        return workflow
 
-    @staticmethod
-    def portfolio_rebalancing(api_keys: Dict[str, str] = None,
-                               model_config: Optional[Dict] = None,
-                               tools: Optional[List] = None,
-                               terminal_endpoint: Optional[str] = None,
-                               terminal_tool_defs: Optional[List] = None,
-                               terminal_token: Optional[str] = None,
-                               terminal_destructive_token: Optional[str] = None,
-                               terminal_dry_run: bool = False,
-                               **_) -> "PortfolioRebalancingWorkflow":
-        _keys = api_keys or {}
-        _tools = tools or _load_workflow_tools(_keys, terminal_endpoint, terminal_tool_defs,
-                                               terminal_token, terminal_destructive_token, terminal_dry_run)
-        return PortfolioRebalancingWorkflow(_keys, model_config, tools=_tools)
+    @classmethod
+    def stock_analysis_pipeline(cls, api_keys: Dict[str, str] = None, model_config: Optional[Dict] = None,
+                                **options) -> "StockAnalysisWorkflow":
+        return cls._create(StockAnalysisWorkflow, api_keys, model_config, **options)
 
-    @staticmethod
-    def risk_assessment(api_keys: Dict[str, str] = None,
-                        model_config: Optional[Dict] = None,
-                        tools: Optional[List] = None,
-                        terminal_endpoint: Optional[str] = None,
-                        terminal_tool_defs: Optional[List] = None,
-                        terminal_token: Optional[str] = None,
-                        terminal_destructive_token: Optional[str] = None,
-                        terminal_dry_run: bool = False,
-                        **_) -> "RiskAssessmentWorkflow":
-        _keys = api_keys or {}
-        _tools = tools or _load_workflow_tools(_keys, terminal_endpoint, terminal_tool_defs,
-                                               terminal_token, terminal_destructive_token, terminal_dry_run)
-        return RiskAssessmentWorkflow(_keys, model_config, tools=_tools)
+    @classmethod
+    def portfolio_rebalancing(cls, api_keys: Dict[str, str] = None, model_config: Optional[Dict] = None,
+                              **options) -> "PortfolioRebalancingWorkflow":
+        return cls._create(PortfolioRebalancingWorkflow, api_keys, model_config, **options)
+
+    @classmethod
+    def risk_assessment(cls, api_keys: Dict[str, str] = None, model_config: Optional[Dict] = None,
+                        **options) -> "RiskAssessmentWorkflow":
+        return cls._create(RiskAssessmentWorkflow, api_keys, model_config, **options)
 
 
 # ─── Kept for any direct usage ────────────────────────────────────────────────

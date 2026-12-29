@@ -2,7 +2,7 @@
 #pragma once
 #include "screens/portfolio/PortfolioTypes.h"
 #include "services/portfolio/PortfolioAnalyticsService.h"
-#include "services/portfolio/PortfolioLots.h"
+#include "services/portfolio/PortfolioContribution.h"
 
 #include <QHash>
 #include <QWidget>
@@ -31,9 +31,10 @@ namespace fincept::screens {
 /// REPORTS — what happened over a period (MTD … since inception):
 ///   SUMMARY       start / end NAV, net flows, investment gain, TWR / MWR vs the
 ///                 benchmark, realised P&L, income, fees and taxes of the period;
-///   CONTRIBUTION  per holding: realised P&L booked, income received and costs in
-///                 the period, unrealised P&L, today's contribution (vs the previous
-///                 close NAV) and, on demand, the period price move on real prices;
+///   CONTRIBUTION  per holding: realised P&L booked, income received and fees and taxes
+///                 charged on their own in the period, unrealised P&L, today's contribution
+///                 (vs the previous close NAV) and the period price move on real prices,
+///                 without dividends (services/portfolio/PortfolioContribution.h);
 ///   TRANSACTIONS  every ledger row of the period (no cap).
 /// Export: CSV of the tab on display, or the whole report as HTML / PDF.
 ///
@@ -54,16 +55,12 @@ class ReportsView : public QWidget {
     void hideEvent(QHideEvent* event) override;
 
   private:
-    struct Line {
-        QString symbol;
-        double realised = 0;
-        double income = 0;
-        double costs = 0; ///< fees + taxes, base
+    struct Line : portfolio::ContributionLine {
         double unrealised = portfolio::kAbsent;
         double day_contrib_pct = portfolio::kAbsent;
         double period_move = portfolio::kAbsent; ///< price move over the period, base (fraction)
         double period_unrealised = portfolio::kAbsent; ///< estimated unrealised change in the period, base
-        bool unknown_fx = false;
+        bool taken_over = false;                       ///< a lot of the period has no purchase date: no estimate
     };
 
     void build_ui();
@@ -105,7 +102,7 @@ class ReportsView : public QWidget {
     QVector<portfolio::Transaction> ledger_;
     portfolio::LedgerResult replay_;
     QVector<Line> lines_;
-    QHash<QString, double> moves_; ///< symbol -> period return (fraction), from historical_stress
+    QHash<QString, double> moves_; ///< symbol -> price move (fraction, no dividends), from historical_stress
     QString moves_for_;            ///< moves_key() the moves belong to
     QString moves_loading_for_;    ///< moves_key() of the download in flight
     QString moves_failed_for_;     ///< moves_key() whose download failed in this visit (RETRY reloads)
@@ -115,8 +112,7 @@ class ReportsView : public QWidget {
     quint64 moves_next_seq_ = 0;
     QTimer* moves_timer_ = nullptr; ///< debounce of the automatic load
     ui::InputMemory* inputs_ = nullptr;
-    double realised_ = 0, income_ = 0, fees_ = 0, taxes_ = 0;
-    int unknown_fx_rows_ = 0;
+    portfolio::PeriodContribution period_; ///< bookings of the period
     bool has_data_ = false;
 };
 

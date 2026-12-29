@@ -30,9 +30,13 @@ class EconPageModel : public QAbstractTableModel {
     /// Text of a number cell; `groupable` = not a date / identifier column (digit grouping allowed).
     using NumberText = std::function<QString(double value, bool groupable)>;
 
+    /// The user's words for an English column name or a word in a cell ("country", "Germany").
+    using ShownText = std::function<QString(const QString& english)>;
+
     using QAbstractTableModel::QAbstractTableModel;
 
     void set_number_text(NumberText fn) { number_text_ = std::move(fn); }
+    void set_shown_text(ShownText fn) { shown_text_ = std::move(fn); }
 
     /// Accent of the first column, gain and loss colours of change columns.
     void set_colors(const QColor& accent, const QColor& up, const QColor& down) {
@@ -81,13 +85,14 @@ class EconPageModel : public QAbstractTableModel {
         endResetModel();
     }
 
-    /// Drop the formatted text (the number locale changed); colours need set_colors().
+    /// Drop the formatted text (the number locale or the language changed); colours need set_colors().
     void reformat() {
         if (count_ == 0)
             return;
         cells_.clear();
         cells_.resize(count_);
         emit dataChanged(index(0, 0), index(rowCount() - 1, columnCount() - 1));
+        emit headerDataChanged(Qt::Horizontal, 0, columnCount() - 1);
     }
 
     void clear() {
@@ -107,6 +112,9 @@ class EconPageModel : public QAbstractTableModel {
             return -1;
         return order_.isEmpty() ? pos : order_[pos];
     }
+
+    /// Column `column` as its header shows it.
+    QString header(int column) const { return shown(columns_.value(column)); }
 
     /// Display text of a cell of the page.
     QString text(int view_row, int column) const {
@@ -146,8 +154,10 @@ class EconPageModel : public QAbstractTableModel {
     }
 
     QVariant headerData(int section, Qt::Orientation orientation, int role) const override {
-        if (orientation == Qt::Horizontal && role == Qt::DisplayRole && section >= 0 && section < columns_.size())
-            return columns_[section];
+        // The tooltip as well: a column is narrower than the full title of many a series.
+        if (orientation == Qt::Horizontal && (role == Qt::DisplayRole || role == Qt::ToolTipRole) && section >= 0 &&
+            section < columns_.size())
+            return header(section);
         return QAbstractTableModel::headerData(section, orientation, role);
     }
 
@@ -170,6 +180,8 @@ class EconPageModel : public QAbstractTableModel {
         }
         return cached;
     }
+
+    QString shown(const QString& english) const { return shown_text_ ? shown_text_(english) : english; }
 
     QString number(double v, bool groupable) const {
         return number_text_ ? number_text_(v, groupable) : QString::number(v, 'g', 12);
@@ -202,6 +214,8 @@ class EconPageModel : public QAbstractTableModel {
             if (cell.numeric && groupable_[c] && plain_number_string(cell.text.trimmed(), &plain)) {
                 cell.num = plain;
                 cell.text = number(plain, true);
+            } else if (!cell.numeric) {
+                cell.text = shown(cell.text);
             }
         }
         return cell;
@@ -216,6 +230,7 @@ class EconPageModel : public QAbstractTableModel {
     int count_ = 0;
     mutable QVector<QVector<Cell>> cells_; ///< per page row, formatted on first use
     NumberText number_text_;
+    ShownText shown_text_;
     QColor accent_, up_, down_;
 };
 
@@ -228,10 +243,10 @@ inline void fit_page_columns(QTableView* view, const EconPageModel* model, int c
     hf.setBold(true);
     const QFontMetrics head_fm(hf);
     const int rows = std::min(model->rowCount(), 80);
-    const int pad = cell_fm.horizontalAdvance(QLatin1Char('M')) * 2 + 4;
+    const int pad = cell_fm.horizontalAdvance(QLatin1Char('M')) * 3 + 4; // the cells' own margins included
     const int min_w = cell_fm.horizontalAdvance(QStringLiteral("0000")) + pad;
     for (int c = 0; c < model->columnCount(); ++c) {
-        int w = head_fm.horizontalAdvance(model->columns().value(c)) + pad;
+        int w = head_fm.horizontalAdvance(model->header(c)) + pad;
         for (int r = 0; r < rows; ++r)
             w = std::max(w, cell_fm.horizontalAdvance(model->text(r, c)) + pad);
         h->resizeSection(c, std::clamp(w, min_w, std::max(min_w, cap_px)));

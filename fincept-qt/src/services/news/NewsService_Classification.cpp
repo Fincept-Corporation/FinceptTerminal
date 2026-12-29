@@ -9,6 +9,7 @@
 #include "services/news/NewsClassify.h"
 #include "services/news/NewsService.h"
 
+#include <QCoreApplication>
 #include <QMap>
 
 namespace fincept::services {
@@ -118,9 +119,9 @@ SourceFlag NewsService::source_flag_for(const QString& source) {
 QString NewsService::source_flag_label(SourceFlag flag) {
     switch (flag) {
         case SourceFlag::STATE_MEDIA:
-            return "STATE MEDIA";
+            return QCoreApplication::translate("NewsLabels", "STATE MEDIA");
         case SourceFlag::CAUTION:
-            return "CAUTION";
+            return QCoreApplication::translate("NewsLabels", "CAUTION");
         default:
             return {};
     }

@@ -6,6 +6,7 @@
 #include "screens/code_editor/NotebookDocument.h"
 #include "screens/code_editor/NotebookStyle.h"
 #include "services/notebooks/NotebookLibraryService.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/widgets/ThemeHelpers.h"
 
 #include <QDir>
@@ -19,7 +20,6 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
-#include <QLocale>
 #include <QMap>
 #include <QPushButton>
 #include <QResizeEvent>
@@ -39,7 +39,7 @@ namespace {
 constexpr int kRoleKind = Qt::UserRole + 1;  ///< "template" | "path" | "section"
 constexpr int kRoleValue = Qt::UserRole + 2; ///< catalog index or path
 constexpr int kRoleSearch = Qt::UserRole + 3;
-constexpr qint64 kPreviewMaxBytes = 3 * 1024 * 1024;
+constexpr qint64 kPreviewMaxBytes = 3LL * 1024 * 1024;
 
 /// Catalog indices: featured first, then by category and title.
 QVector<int> ordered_catalog() {
@@ -95,9 +95,9 @@ QString nb_relative_time(const QDateTime& when) {
         return NotebookLibraryPanel::tr("%1 min ago").arg(secs / 60);
     if (secs < 86400)
         return NotebookLibraryPanel::tr("%1 h ago").arg(secs / 3600);
-    if (secs < 2 * 86400)
+    if (secs < 2LL * 86400)
         return NotebookLibraryPanel::tr("yesterday");
-    return QLocale().toString(when.date(), QStringLiteral("d MMM"));
+    return ui::formatting::date(when);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -354,7 +354,7 @@ NotebookStartView::NotebookStartView(QWidget* parent) : QWidget(parent) {
     hero->addWidget(open_btn_, 0, Qt::AlignVCenter);
     v->addLayout(hero);
 
-    // Restore strip for a notebook that was never saved.
+    // Restore strip for notebooks with changes that were never saved.
     recovery_ = new QFrame(body);
     recovery_->setObjectName(QStringLiteral("nbCard"));
     auto* rh = new QHBoxLayout(recovery_);
@@ -490,9 +490,10 @@ void NotebookStartView::reflow() {
         cards_->setColumnStretch(c, c < cols ? 1 : 0);
 }
 
-void NotebookStartView::refresh(const QVector<RecentNotebook>& recent, const QDateTime& recovery_saved_at) {
-    recovery_at_ = recovery_saved_at;
-    recovery_->setVisible(recovery_saved_at.isValid());
+void NotebookStartView::refresh(const QVector<RecentNotebook>& recent, int kept, const QDateTime& newest) {
+    kept_ = kept;
+    recovery_at_ = newest;
+    recovery_->setVisible(kept > 0);
     auto& lib = NotebookLibraryService::instance();
     recent_list_->clear();
     int n = 0;
@@ -547,9 +548,11 @@ void NotebookStartView::retranslate() {
     new_btn_->setToolTip(tr("Start an empty notebook (Ctrl+N)"));
     open_btn_->setText(tr("OPEN…"));
     open_btn_->setToolTip(tr("Open an .ipynb file (Ctrl+O)"));
-    recovery_text_->setText(tr("A notebook you had not saved was kept when the terminal closed (%1).")
-                                .arg(QLocale().toString(recovery_at_, QLocale::ShortFormat)));
-    recovery_btn_->setText(tr("RESTORE"));
+    const QString when = ui::formatting::date_time(recovery_at_);
+    recovery_text_->setText(
+        kept_ > 1 ? tr("%n notebook(s) with unsaved changes were kept, the last one at %1.", "", kept_).arg(when)
+                  : tr("A notebook you had not saved was kept when the terminal closed (%1).").arg(when));
+    recovery_btn_->setText(tr("RESTORE…"));
     recent_title_->setText(tr("RECENT"));
     templates_title_->setText(tr("START FROM A TEMPLATE"));
     const int n = static_cast<int>(NotebookLibraryService::instance().catalog().size());

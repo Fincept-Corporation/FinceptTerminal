@@ -2,7 +2,7 @@
 // AkShare China macroeconomic data — no API key required.
 // Script: akshare_economics_china.py
 // Working commands: cpi, ppi, gdp, pmi
-// Note: column names are in Chinese — displayed as-is in the table.
+// The source names its columns in Chinese; ChinaMacroAnswer.h puts them into words.
 #pragma once
 
 #include "screens/economics/panels/EconPanelBase.h"

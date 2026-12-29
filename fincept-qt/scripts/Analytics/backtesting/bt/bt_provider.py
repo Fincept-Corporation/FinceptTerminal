@@ -94,8 +94,8 @@ def _library_check(args=None):
         except ValueError:
             return None    # the engine reports the unknown strategy itself
     if not library_installed():
-        return error_envelope('The bt library is not installed (pip package "bt"); allocation strategies need it. '
-                              'Install it in the backtesting Python environment, or choose a signal strategy.',
+        return error_envelope('Allocation strategies need the Python library "bt" (No module named \'bt\'). Install it '
+                              'from Settings → Python Env → INSTALL ALL LIBRARIES, or choose a signal strategy.',
                               'MISSING_PACKAGE')
     return None
 
@@ -111,8 +111,8 @@ def get_strategies(_args):
     for r in rows:
         r['supported'] = True
         r['runnable'] = have or r['kind'] == 'signals'
-        r['reason'] = None if r['runnable'] else ('needs the bt library (pip package "bt"), which is not installed '
-                                                  'in the backtesting Python environment')
+        r['reason'] = None if r['runnable'] else ('needs the Python library "bt", which is not installed (Settings → '
+                                                  'Python Env → INSTALL ALL LIBRARIES)')
         if r['minSymbols'] > 1:
             r['requiresSymbols'] = r['minSymbols']
     runnable = sum(1 for r in rows if r['runnable'])

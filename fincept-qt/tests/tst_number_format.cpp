@@ -43,6 +43,7 @@ class TstNumberFormat : public QObject {
 
     void compact_kmb();
     void compact_lakh_crore();
+    void compact_myriad();
     void compact_auto_and_settings();
 
     void percentages();
@@ -56,6 +57,8 @@ class TstNumberFormat : public QObject {
     void dates_utc_midnight_does_not_shift();
     void dates_styles_and_locales();
     void times_and_zones();
+    void zones_are_named_and_picked();
+    void when_is_a_time_today_and_a_date_before();
     void relative_times();
     void axis_labels();
 
@@ -297,6 +300,41 @@ void TstNumberFormat::compact_lakh_crore() {
     QCOMPARE(fmt::compact(-2.5e7, lc), QStringLiteral("-2.50 Cr"));
 }
 
+void TstNumberFormat::compact_myriad() {
+    const auto my = fmt::Compact::Myriad;
+    const QLocale before;
+    QLocale::setDefault(QLocale(QStringLiteral("zh_CN")));
+    QCOMPARE(fmt::compact(9999.0, my), QStringLiteral("9,999"));
+    QCOMPARE(fmt::compact(12345.0, my), QStringLiteral("1.23万"));
+    QCOMPARE(fmt::compact(12345678.0, my), QStringLiteral("1,235万"));
+    QCOMPARE(fmt::compact(123456789.0, my), QStringLiteral("1.23亿"));
+    QCOMPARE(fmt::compact(-2.5e12, my), QStringLiteral("-2.50万亿"));
+    QCOMPARE(fmt::compact(99999999.0, my), QStringLiteral("1.00亿")); // rounds up into the next unit
+    QCOMPARE(fmt::volume(8000.0, my), QStringLiteral("8,000"));
+    QCOMPARE(fmt::scaled_unit(QStringLiteral("CNY"), fmt::Scale::HundredMillion).right(1), QStringLiteral("亿"));
+    // Automatic: the interface language decides, whatever the currency.
+    QCOMPARE(fmt::resolve_compact(fmt::Compact::Auto, QStringLiteral("USD")), my);
+    QCOMPARE(fmt::resolve_compact(fmt::Compact::Auto, QStringLiteral("INR")), my);
+    QLocale::setDefault(QLocale(QStringLiteral("zh_TW")));
+    QCOMPARE(fmt::compact(123456789.0, my), QStringLiteral("1.23億"));
+    QCOMPARE(fmt::compact(2e12, my), QStringLiteral("2.00兆"));
+    QLocale::setDefault(QLocale(QStringLiteral("zh_HK")));
+    QCOMPARE(fmt::compact(2e12, my), QStringLiteral("2.00萬億"));
+    QLocale::setDefault(QLocale(QStringLiteral("ja_JP")));
+    QCOMPARE(fmt::compact(12345.0, fmt::Compact::Auto, QStringLiteral("JPY")), QStringLiteral("1.23万"));
+    QLocale::setDefault(QLocale(QStringLiteral("ko_KR")));
+    QCOMPARE(fmt::compact(5e8, fmt::Compact::Auto), QStringLiteral("5.00억"));
+    // The user's own choice wins in any language.
+    fmt::FormatSettings::instance().set_compact_scheme(fmt::Compact::KMB);
+    QCOMPARE(fmt::compact(5e8), QStringLiteral("500.0M"));
+    fmt::FormatSettings::instance().set_compact_scheme(my);
+    QLocale::setDefault(kEnUs);
+    QCOMPARE(fmt::compact(5e8), QStringLiteral("5.00亿"));
+    fmt::FormatSettings::instance().set_compact_scheme(fmt::Compact::Auto);
+    QCOMPARE(fmt::resolve_compact(fmt::Compact::Auto, QStringLiteral("CNY")), fmt::Compact::KMB);
+    QLocale::setDefault(before);
+}
+
 void TstNumberFormat::compact_auto_and_settings() {
     auto& s = fmt::FormatSettings::instance();
     QCOMPARE(fmt::compact(12345678.0, fmt::Compact::Auto, QStringLiteral("INR")), QStringLiteral("1.23 Cr"));
@@ -493,9 +531,14 @@ void TstNumberFormat::times_and_zones() {
     QCOMPARE(fmt::date_time(ts), QStringLiteral("Nov 16, 2026 14:30"));
     QCOMPARE(fmt::zone_label(QDateTime::fromSecsSinceEpoch(ts, QTimeZone(QTimeZone::UTC))), QStringLiteral("UTC"));
 
+    QCOMPARE(fmt::clock_time(QTime(9, 5)), QStringLiteral("09:05"));
+    QCOMPARE(fmt::time(QDateTime()), fmt::placeholder());
+    QCOMPARE(fmt::clock_time(QTime()), fmt::placeholder());
+
     s.set_hour_cycle(fmt::HourCycle::H12);
     QCOMPARE(fmt::time(ts), QStringLiteral("2:30 PM"));
     QCOMPARE(fmt::time(ts, true), QStringLiteral("2:30:05 PM"));
+    QCOMPARE(fmt::clock_time(QTime(9, 5)), QStringLiteral("9:05 AM"));
     s.set_hour_cycle(fmt::HourCycle::Locale); // en_US: 12-hour, CLDR's own separator (U+202F in Qt 6.8)
     const QString locale_time = fmt::time(ts);
     QVERIFY2(locale_time.startsWith(QStringLiteral("2:30")) && locale_time.endsWith(QStringLiteral("PM")),
@@ -514,6 +557,57 @@ void TstNumberFormat::times_and_zones() {
              QStringLiteral("Nov 16, 2026 23:30"));
     QVERIFY(!s.set_fixed_timezone("Mars/Olympus_Mons"));
     QCOMPARE(s.fixed_timezone_id(), QByteArray("Asia/Tokyo"));
+}
+
+void TstNumberFormat::zones_are_named_and_picked() {
+    QCOMPARE(fmt::zone_city(QTimeZone("America/New_York")), QStringLiteral("New York"));
+    QCOMPARE(fmt::zone_city(QTimeZone("America/Argentina/Buenos_Aires")), QStringLiteral("Buenos Aires"));
+    QCOMPARE(fmt::zone_city(QTimeZone(QTimeZone::UTC)), QStringLiteral("UTC"));
+    QCOMPARE(fmt::zone_city(QTimeZone("Asia/Calcutta")), QStringLiteral("Kolkata"));
+    QCOMPARE(fmt::zone_city(QTimeZone()), QString());
+    QVERIFY(!fmt::zone_city(QTimeZone(QTimeZone::LocalTime)).isEmpty());
+
+    const QDateTime winter(QDate(2026, 12, 28), QTime(12, 0), QTimeZone(QTimeZone::UTC));
+    const QDateTime summer(QDate(2026, 7, 1), QTime(12, 0), QTimeZone(QTimeZone::UTC));
+    QCOMPARE(fmt::zone_name(QTimeZone("America/New_York"), winter), QStringLiteral("America/New York (UTC-05:00)"));
+    QCOMPARE(fmt::zone_name(QTimeZone("America/New_York"), summer), QStringLiteral("America/New York (UTC-04:00)"));
+    QCOMPARE(fmt::zone_name(QTimeZone("Asia/Kolkata"), winter), QStringLiteral("Asia/Kolkata (UTC+05:30)"));
+    QCOMPARE(fmt::zone_name(QTimeZone("America/St_Johns"), winter), QStringLiteral("America/St Johns (UTC-03:30)"));
+    QCOMPARE(fmt::zone_name(QTimeZone(QTimeZone::UTC), winter), QStringLiteral("UTC"));
+    QCOMPARE(fmt::zone_name(QTimeZone(), winter), QString());
+
+    // Every entry of the picker can be chosen; the usual markets are among them, once each.
+    auto& s = fmt::FormatSettings::instance();
+    const QStringList ids = fmt::zone_ids_to_pick();
+    QVERIFY(ids.size() > 100);
+    for (const QString& id : ids) {
+        QVERIFY2(QTimeZone::isTimeZoneIdAvailable(id.toUtf8()), qPrintable(id));
+        QVERIFY2(!id.startsWith(QLatin1String("UTC")) && !id.startsWith(QLatin1String("Etc/")), qPrintable(id));
+    }
+    for (const char* const place : {"America/New_York", "America/Sao_Paulo", "Europe/London", "Europe/Berlin", "Asia/Tokyo",
+                                    "Asia/Shanghai", "Asia/Kolkata", "Asia/Jakarta", "Australia/Sydney"}) {
+        QCOMPARE(ids.count(QString::fromLatin1(place)), 1);
+        QVERIFY(s.set_fixed_timezone(place));
+    }
+    QVERIFY(!ids.contains(QStringLiteral("Asia/Calcutta")));
+}
+
+void TstNumberFormat::when_is_a_time_today_and_a_date_before() {
+    auto& s = fmt::FormatSettings::instance();
+    const QDateTime now(QDate(2026, 12, 28), QTime(2, 0), QTimeZone(QTimeZone::UTC));
+    const QDateTime earlier = now.addSecs(-3 * 3600); // 23:00 UTC, the day before
+    QCOMPARE(fmt::when(now, now, false), QStringLiteral("02:00"));
+    QCOMPARE(fmt::when(earlier, now, false), QStringLiteral("12/27/26 23:00"));
+    QCOMPARE(fmt::when(earlier, now, true), QStringLiteral("12/27/26 23:00")); // seconds only today
+    QCOMPARE(fmt::when(now, now, true), QStringLiteral("02:00:00"));
+    // The same day in New York (the 27th, 18:00 and 21:00) and in Kolkata (the 28th, 04:30 and 07:30).
+    QVERIFY(s.set_fixed_timezone("America/New_York"));
+    QCOMPARE(fmt::when(earlier, now, false), QStringLiteral("18:00"));
+    QVERIFY(s.set_fixed_timezone("Asia/Kolkata"));
+    QCOMPARE(fmt::when(earlier, now, false), QStringLiteral("04:30"));
+    QCOMPARE(fmt::when(QDateTime(), now, false), fmt::placeholder());
+    const QDateTime present = QDateTime::currentDateTimeUtc();
+    QCOMPARE(fmt::when(present), fmt::time(present));
 }
 
 void TstNumberFormat::relative_times() {

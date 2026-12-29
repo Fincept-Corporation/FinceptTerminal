@@ -13,6 +13,7 @@
 #include "screens/notes/NotesWallView.h"
 #include "services/file_manager/FileManagerService.h"
 #include "services/instruments/InstrumentResolver.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/markdown/MarkdownRenderer.h"
 #include "ui/theme/Theme.h"
@@ -589,7 +590,7 @@ void NotesScreen::on_save_done(quint64 session, quint64 revision, int id, bool o
         current_id_ = id;
         saved_revision_ = std::max(saved_revision_, revision);
         if (editor_->revision() == saved_revision_ && saves_in_flight_ == 0) {
-            const QString hhmm = QTime::currentTime().toString(QStringLiteral("HH:mm"));
+            const QString hhmm = ui::formatting::time(QDateTime::currentDateTime());
             editor_->set_save_state(notes::NotesEditor::SaveState::Saved, hhmm);
             save_state_text_ = tr("SAVED %1").arg(hhmm);
             save_state_tone_ = static_cast<int>(fincept::ui::ScreenStatusBar::Tone::Ok);
@@ -1282,7 +1283,7 @@ void NotesScreen::import_files() {
             QVector<fincept::FinancialNote> out;
             for (const QString& p : paths) {
                 QFile f(p);
-                if (f.size() > 5 * 1024 * 1024 || !f.open(QIODevice::ReadOnly))
+                if (f.size() > 5LL * 1024 * 1024 || !f.open(QIODevice::ReadOnly))
                     continue;
                 const QString text = QString::fromUtf8(f.readAll());
                 out.append(nsa_from_doc(notes::from_markdown(text, QFileInfo(p).completeBaseName())));

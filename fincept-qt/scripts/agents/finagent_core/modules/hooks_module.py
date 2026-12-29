@@ -17,6 +17,8 @@ import json
 import time
 import functools
 
+from finagent_core.model_facts import normalize_provider, request_cost
+
 logger = logging.getLogger(__name__)
 
 
@@ -350,19 +352,12 @@ class CostTrackingHook(Hook):
 
     Features:
     - Token usage tracking
-    - Cost calculation
+    - Cost calculation at the provider's published price
     - Budget enforcement
-    """
 
-    # Approximate costs per 1K tokens
-    COSTS = {
-        "gpt-4-turbo": {"input": 0.01, "output": 0.03},
-        "gpt-4": {"input": 0.03, "output": 0.06},
-        "gpt-3.5-turbo": {"input": 0.0005, "output": 0.0015},
-        "claude-3-opus": {"input": 0.015, "output": 0.075},
-        "claude-3-sonnet": {"input": 0.003, "output": 0.015},
-        "claude-3-haiku": {"input": 0.00025, "output": 0.00125},
-    }
+    A call whose price is not known is counted in `unpriced_requests` and adds
+    nothing to the totals.
+    """
 
     def __init__(
         self,
@@ -384,6 +379,7 @@ class CostTrackingHook(Hook):
         self.track_by_session = track_by_session
 
         self._total_cost = 0.0
+        self._unpriced = 0
         self._user_costs: Dict[str, float] = {}
         self._session_costs: Dict[str, float] = {}
         self._usage_log: List[Dict] = []
@@ -402,10 +398,18 @@ class CostTrackingHook(Hook):
         model = context.get("model") or context.get("provider", "unknown")
 
         # Calculate cost
-        cost = self._calculate_cost(model, input_tokens, output_tokens)
+        read, written = usage.get("cache_read_tokens", 0) or 0, usage.get("cache_write_tokens", 0) or 0
+        prompt = input_tokens
+        if normalize_provider(context.get("provider")) == "anthropic":
+            prompt += read + written  # Claude reports them apart
+        cost = request_cost(context.get("provider"), context.get("model"), prompt, output_tokens, read, written,
+                            base_url=context.get("base_url"))
+        priced = cost is not None
+        cost = cost if priced else 0.0
 
         # Update totals
         self._total_cost += cost
+        self._unpriced += 0 if priced else 1
 
         if self.track_by_user and context.get("user_id"):
             user_id = context["user_id"]
@@ -421,7 +425,7 @@ class CostTrackingHook(Hook):
             "model": model,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
-            "cost": cost,
+            "cost": cost if priced else None,
             "user_id": context.get("user_id"),
             "session_id": context.get("session_id")
         })
@@ -434,19 +438,6 @@ class CostTrackingHook(Hook):
             )
 
         return HookResult(success=True, data=data)
-
-    def _calculate_cost(self, model: str, input_tokens: int, output_tokens: int) -> float:
-        """Calculate cost for token usage."""
-        # Find matching model costs
-        model_lower = model.lower()
-        for model_name, costs in self.COSTS.items():
-            if model_name in model_lower:
-                input_cost = (input_tokens / 1000) * costs["input"]
-                output_cost = (output_tokens / 1000) * costs["output"]
-                return input_cost + output_cost
-
-        # Default costs
-        return (input_tokens + output_tokens) / 1000 * 0.01
 
     def get_total_cost(self) -> float:
         """Get total cost."""
@@ -468,6 +459,7 @@ class CostTrackingHook(Hook):
         return {
             "total_cost": self._total_cost,
             "total_requests": len(self._usage_log),
+            "unpriced_requests": self._unpriced,
             "total_input_tokens": total_input,
             "total_output_tokens": total_output,
             "by_user": self._user_costs,

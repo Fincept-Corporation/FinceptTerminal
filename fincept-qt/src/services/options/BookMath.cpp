@@ -30,17 +30,13 @@ const market::FreeExpiry* bm_expiry(const market::FreeChain& c, const QDate& d, 
     return nullptr;
 }
 
-/// The chain's volatility for strike K at one expiry: the raw-SVI fit inside its
-/// fitted range (with a small margin), else the expiry's ATM IV; 0 when neither.
-double bm_chain_iv(const market::FreeExpiry& x, double K) {
-    if (bm_finite_pos(x.forward) && K > 0 && x.svi.ok) {
-        const double k = std::log(K / x.forward);
-        if (k >= x.k_lo - 0.05 && k <= x.k_hi + 0.05) {
-            const double v = vol::svi_vol(x.svi.params, k, x.years);
-            if (bm_finite_pos(v))
-                return v;
-        }
-    }
+/// The chain's volatility for strike K at one expiry: its smile there, else at the
+/// money; 0 when neither is known.
+double bm_chain_iv(const market::FreeChain& c, int e, double K) {
+    const market::FreeExpiry& x = c.expiries[e];
+    const double v = market::SmileCurve(c, e).nearest(std::log(K / x.forward));
+    if (bm_finite_pos(v))
+        return v;
     return bm_finite_pos(x.smile.atm_iv) ? x.smile.atm_iv : 0.0;
 }
 
@@ -56,9 +52,15 @@ void bm_add(LegResult& to, const LegResult& l) {
     to.rho += l.rho;
 }
 
+/// Into a total of the book: what is not known is left out (and counted as stale).
+void bm_add_known(double& to, double v) {
+    if (std::isfinite(v))
+        to += v;
+}
+
 void bm_add(Exposure& to, const LegResult& l) {
-    to.value += l.value;
-    to.pnl += l.pnl;
+    bm_add_known(to.value, l.value);
+    bm_add_known(to.pnl, l.pnl);
     to.delta += l.delta;
     to.dollar_delta += l.dollar_delta;
     to.gamma += l.gamma;
@@ -95,28 +97,78 @@ LegResult bm_at_entry(const BookLeg& leg, double units) {
     return r;
 }
 
+void bm_greeks(LegResult& r, const models::Greeks& g, double units) {
+    r.delta = units * g.delta;
+    r.gamma = units * g.gamma;
+    r.vega = units * g.vega / 100.0;
+    r.theta = units * g.theta / 365.0;
+    r.rho = units * g.rho / 100.0;
+    r.dollar_delta = r.delta * r.spot;
+    r.dollar_gamma = r.gamma * r.spot * r.spot / 100.0;
+}
+
+/// An option at the price of the account that holds it.
+LegResult bm_held_option(const BookLeg& leg, double units, const ContractQuote& c) {
+    if (!bm_finite_pos(c.price))
+        return bm_at_entry(leg, units);
+    const bool call = leg.type == LegType::Call;
+    LegResult r;
+    r.source = MarkSource::HeldNoGreeks;
+    r.mark = c.price;
+    r.value = units * r.mark;
+    r.pnl = units * (r.mark - leg.entry_price);
+    if (c.ends.isValid() && c.as_of.isValid())
+        r.years = std::max<double>(0.0, double(c.as_of.msecsTo(c.ends))) / (365.0 * 86'400'000.0);
+    if (!bm_finite_pos(c.underlying) || !(r.years > 0))
+        return r;
+    r.spot = c.underlying;
+    r.rate = c.rate;
+    r.carry = c.carry;
+    const models::VolSolve iv = models::bsm_implied_vol(c.price, call, r.spot, leg.strike, r.years, c.rate, c.carry);
+    if (iv.status == models::SolveStatus::Ok && iv.sigma > 1e-3) {
+        const models::Greeks g = models::bsm_full(call, r.spot, leg.strike, r.years, c.rate, c.carry, iv.sigma);
+        if (g.valid) {
+            r.source = MarkSource::Held;
+            r.iv = iv.sigma;
+            bm_greeks(r, g, units);
+        }
+    } else if ((call ? r.spot - leg.strike : leg.strike - r.spot) > 0 &&
+               iv.status != models::SolveStatus::AboveMaximum) {
+        // Deep in the money, at what exercise is worth or a little under it: it moves with the underlying.
+        r.source = MarkSource::Held;
+        r.delta = call ? units : -units;
+        r.dollar_delta = r.delta * r.spot;
+    }
+    return r;
+}
+
 LegResult bm_option(const BookLeg& leg, const BookPosition& p, const MarketView& m) {
     const double units = leg.quantity * p.multiplier;
-    const UnderlyingQuote quote = m.underlyings.value(underlying_key(p.underlying));
-    const auto& chain = quote.chain;
-    const double S = std::isfinite(quote.spot) ? quote.spot : (chain ? chain->spot : market::kNoValue);
     const bool call = leg.type == LegType::Call;
+    if (const auto held = m.contracts.constFind(leg.contract);
+        !leg.contract.isEmpty() && held != m.contracts.constEnd())
+        return bm_held_option(leg, units, held.value());
     if (!leg.expiry.isValid())
         return bm_at_entry(leg, units);
     const qint64 days = m.today.daysTo(leg.expiry);
     if (days < 0) {
-        // Expired: worth its intrinsic value at today's spot (the exercise / assignment outcome).
-        if (!bm_finite_pos(S))
-            return bm_at_entry(leg, units);
+        // Over: worth what it was when it settled, whatever the underlying has done since.
         LegResult r;
         r.expired = true;
+        r.source = MarkSource::Unsettled;
+        r.value = r.pnl = market::kNoValue;
+        if (!bm_finite_pos(leg.settle_spot))
+            return r;
         r.source = MarkSource::Intrinsic;
-        r.spot = S;
-        r.mark = std::max(call ? S - leg.strike : leg.strike - S, 0.0);
+        r.spot = leg.settle_spot;
+        r.mark = std::max(call ? r.spot - leg.strike : leg.strike - r.spot, 0.0);
         r.value = units * r.mark;
         r.pnl = units * (r.mark - leg.entry_price);
         return r;
     }
+    const UnderlyingQuote quote = m.underlyings.value(underlying_key(p.underlying));
+    const auto& chain = quote.chain;
+    const double S = std::isfinite(quote.spot) ? quote.spot : (chain ? chain->spot : market::kNoValue);
     if (!bm_finite_pos(S))
         return bm_at_entry(leg, units);
     int ei = -1;
@@ -128,13 +180,15 @@ LegResult bm_option(const BookLeg& leg, const BookPosition& p, const MarketView&
     LegResult r;
     r.spot = S;
     r.years = T;
+    r.rate = r_;
+    r.carry = q_;
     double mid = 0, feed_iv = 0, iv = 0;
     bool have_mid = false;
     if (x && market::find_quote(*chain, ei, leg.strike, call, &mid, &feed_iv) && bm_finite_pos(mid)) {
         have_mid = true;
-        iv = bm_finite_pos(feed_iv) ? feed_iv : bm_chain_iv(*x, leg.strike);
+        iv = bm_finite_pos(feed_iv) ? feed_iv : bm_chain_iv(*chain, ei, leg.strike);
     } else if (x) {
-        iv = bm_chain_iv(*x, leg.strike);
+        iv = bm_chain_iv(*chain, ei, leg.strike);
     }
     if (iv > 0) {
         r.source = have_mid ? MarkSource::ChainMid : MarkSource::ModelChainIv;
@@ -155,15 +209,8 @@ LegResult bm_option(const BookLeg& leg, const BookPosition& p, const MarketView&
         return bm_at_entry(leg, units);
     r.value = units * r.mark;
     r.pnl = units * (r.mark - leg.entry_price);
-    if (g.valid) {
-        r.delta = units * g.delta;
-        r.gamma = units * g.gamma;
-        r.vega = units * g.vega / 100.0;
-        r.theta = units * g.theta / 365.0;
-        r.rho = units * g.rho / 100.0;
-        r.dollar_delta = r.delta * S;
-        r.dollar_gamma = r.gamma * S * S / 100.0;
-    }
+    if (g.valid)
+        bm_greeks(r, g, units);
     return r;
 }
 
@@ -256,10 +303,114 @@ QString exposure_key(const BookPosition& p) {
     return underlying_key(p.underlying);
 }
 
+Moved after_move(const BookPosition& p, const PositionResult& r, const Move& move) {
+    Moved out;
+    const double factor = std::max(0.0, 1.0 + move.spot_pct / 100.0);
+    for (int i = 0; i < p.legs.size() && i < r.legs.size(); ++i) {
+        const BookLeg& leg = p.legs[i];
+        const LegResult& now = r.legs[i];
+        const double units = leg.quantity * (leg.type == LegType::Stock ? 1.0 : p.multiplier);
+        if (leg.type == LegType::Swap || now.source == MarkSource::Intrinsic) {
+            out.pnl += now.pnl; // its rates do not move, or nothing can happen to it any more
+            continue;
+        }
+        if (now.source == MarkSource::Entry || now.source == MarkSource::Unsettled ||
+            now.source == MarkSource::HeldNoGreeks || !bm_finite_pos(now.spot) || !std::isfinite(now.mark)) {
+            ++out.unknown;
+            continue;
+        }
+        const double S = now.spot * factor;
+        double price = now.mark * factor, delta = 1.0; // shares and futures
+        if (leg.is_option()) {
+            const bool call = leg.type == LegType::Call;
+            const auto exercise = [&](double s) { return std::max(call ? s - leg.strike : leg.strike - s, 0.0); };
+            const double years = now.years - move.days / 365.0;
+            const double sign = call ? 1.0 : -1.0;
+            price = exercise(S);
+            delta = price > 0 ? sign : 0.0;
+            if (years > 1e-9 && now.years > 0) {
+                double model_now = exercise(now.spot);
+                if (bm_finite_pos(now.iv)) {
+                    const auto at = [&](double s, double t, double iv) {
+                        return models::bsm_full(call, s, leg.strike, t, now.rate, now.carry, iv);
+                    };
+                    const models::Greeks g = at(S, years, std::max(now.iv + move.vol_points / 100.0, 0.01));
+                    model_now = at(now.spot, now.years, now.iv).price;
+                    price = g.price;
+                    delta = g.delta;
+                }
+                price = std::max(0.0, price + (now.mark - model_now) * years / now.years);
+            }
+        }
+        out.pnl += units * (price - leg.entry_price);
+        out.delta += units * delta;
+        out.dollar_delta += units * delta * S;
+    }
+    return out;
+}
+
+PayoffLines payoff_lines(const QVector<BookPosition>& positions, const QVector<PositionResult>& results,
+                         const QString& key) {
+    constexpr int kPoints = 121;
+    PayoffLines out;
+    QVector<int> mine;
+    double first_end = 0, widest = 0;
+    for (int i = 0; i < positions.size() && i < results.size(); ++i) {
+        if (results[i].key != key)
+            continue;
+        mine.append(i);
+        for (int l = 0; l < positions[i].legs.size() && l < results[i].legs.size(); ++l) {
+            const LegResult& r = results[i].legs[l];
+            if (!std::isfinite(out.spot) && !r.expired && bm_finite_pos(r.spot))
+                out.spot = r.spot;
+            if (!positions[i].legs[l].is_option() || !(r.years > 0) || !bm_finite_pos(r.iv))
+                continue;
+            first_end = first_end > 0 ? std::min(first_end, r.years) : r.years;
+            widest = std::max(widest, 3.0 * r.iv * std::sqrt(r.years));
+        }
+    }
+    if (!bm_finite_pos(out.spot))
+        return out;
+    out.days = first_end * 365.0;
+    const double span = widest > 0 ? std::clamp(widest, 0.05, 0.60) : 0.15;
+    for (int step = 0; step < kPoints; ++step) {
+        Move move;
+        move.spot_pct = 100.0 * span * (2.0 * step / (kPoints - 1) - 1.0);
+        double today = 0, end = 0;
+        int unknown = 0;
+        for (const int i : mine) {
+            const Moved now = after_move(positions[i], results[i], move);
+            today += now.pnl;
+            unknown += now.unknown;
+            Move later = move;
+            later.days = out.days;
+            end += after_move(positions[i], results[i], later).pnl;
+        }
+        out.unknown = unknown;
+        out.underlying.append(out.spot * (1.0 + move.spot_pct / 100.0));
+        out.today.append(today);
+        out.first_end.append(end);
+        if (step > 0) {
+            const double before = out.first_end[step - 1], x0 = out.underlying[step - 1];
+            if ((before < 0) != (end < 0))
+                out.breakevens.append(x0 + (out.underlying[step] - x0) * before / (before - end));
+        }
+    }
+    return out;
+}
+
 double years_to(const QDate& today, const QDate& expiry) {
     if (!today.isValid() || !expiry.isValid())
         return 0.0;
     return std::max<qint64>(0, today.daysTo(expiry)) / 365.0;
+}
+
+std::vector<strategy::Term> carry_terms(const market::FreeChain& chain) {
+    std::vector<strategy::Term> out;
+    for (const market::FreeExpiry& x : chain.expiries)
+        if (x.years > (out.empty() ? 0.0 : out.back().years) && std::isfinite(x.rate) && std::isfinite(x.carry_q))
+            out.push_back({x.years, x.rate, x.carry_q});
+    return out;
 }
 
 LegResult value_leg(const BookLeg& leg, const BookPosition& p, const MarketView& m) {
@@ -287,11 +438,11 @@ PositionResult value_position(const BookPosition& p, const MarketView& m) {
         const LegResult l = value_leg(leg, p, m);
         out.legs.append(l);
         bm_add(out.total, l);
-        if (l.source == MarkSource::Entry)
+        if (l.source == MarkSource::Entry || l.source == MarkSource::Unsettled || l.source == MarkSource::HeldNoGreeks)
             out.stale = true;
         if (!l.expired)
             any_live = true;
-        if (!std::isfinite(out.total.spot) && std::isfinite(l.spot))
+        if (!std::isfinite(out.total.spot) && std::isfinite(l.spot) && !l.expired)
             out.total.spot = l.spot;
         if ((leg.is_option() || leg.type == LegType::Future) && leg.expiry.isValid() && !l.expired &&
             (!out.nearest_expiry.isValid() || leg.expiry < out.nearest_expiry))
@@ -302,9 +453,13 @@ PositionResult value_position(const BookPosition& p, const MarketView& m) {
             case MarkSource::ChainMid:
             case MarkSource::ModelChainIv:
             case MarkSource::Spot:
-            case MarkSource::Intrinsic:
                 when = quote.as_of;
                 src = quote.source;
+                break;
+            case MarkSource::Held:
+            case MarkSource::HeldNoGreeks:
+                when = m.contracts.value(leg.contract).as_of;
+                src = m.contracts.value(leg.contract).source;
                 break;
             case MarkSource::FuturesLast:
                 when = m.futures_as_of.value(leg.contract.trimmed().toUpper());
@@ -406,16 +561,15 @@ BookSummary summarise(const QVector<BookPosition>& positions, const QVector<Posi
             LadderRow& row = s.ladder[li];
             const LegResult& lr = r.legs[l];
             ++row.legs;
-            row.value += lr.value;
+            bm_add_known(row.value, lr.value);
             row.dollar_delta += lr.dollar_delta;
-            row.gamma += lr.gamma;
             row.dollar_gamma += lr.dollar_gamma;
             row.vega += lr.vega;
             row.theta += lr.theta;
         }
     }
     s.total.key = QStringLiteral("TOTAL");
-    s.total.delta = 0; // shares of different underlyings do not add up
+    s.total.delta = s.total.gamma = 0; // shares of different underlyings do not add up
     s.total.currency = s.currencies.size() == 1 ? s.currencies.first() : QString();
     std::sort(s.by_underlying.begin(), s.by_underlying.end(), [](const Exposure& a, const Exposure& b) {
         if (std::fabs(a.dollar_delta) != std::fabs(b.dollar_delta))

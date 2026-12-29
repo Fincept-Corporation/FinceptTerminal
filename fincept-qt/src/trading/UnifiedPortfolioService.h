@@ -1,15 +1,15 @@
 #pragma once
-// UnifiedPortfolioService — aggregates live positions & holdings across ALL
-// active INR broker accounts into one merged model for the Portfolio Monitor
-// screen (docs/superpowers/specs/2026-06-10-portfolio-monitor-design.md).
+// UnifiedPortfolioService — positions and holdings of all active accounts as one model for the
+// Portfolio Monitor screen (rows and totals: trading/PortfolioMerge.h).
 //
 // Data flows in from each account's AccountDataStream (positions_updated /
 // holdings_updated / quote_updated); actions flow out through UnifiedTrading
 // (close_position / place_order) — this service adds only the merge layer.
 //
-// Scope (user-confirmed): INR brokers only (BrokerProfile.currency == "INR");
-// live broker data only (paper portfolios are not aggregated).
+// The LIVE view merges the accounts that trade live, the PAPER view every account's paper book, the
+// built-in paper account included. Rows keep their currency; only the totals are converted.
 
+#include "trading/PortfolioMerge.h"
 #include "trading/TradingTypes.h"
 
 #include <QHash>
@@ -22,48 +22,6 @@ class QTimer;
 
 namespace fincept::trading {
 
-/// One account's slice of an aggregated row.
-struct AggChild {
-    QString account_id;
-    QString broker_label; // display: "Fyers — TILAK"
-    QString product;      // broker product string ("MIS"/"CNC"/"INTRADAY"…)
-    QString side;         // positions: "LONG"/"SHORT" (empty for holdings)
-    double qty = 0;       // as delivered by the broker (may be signed)
-    double avg_price = 0;
-    double ltp = 0;
-    double pnl = 0;
-    double day_pnl = 0;    // positions: broker day_pnl; holdings: qty*(ltp-prev_close)
-    double invested = 0;   // holdings only
-    double current = 0;    // holdings only
-    double prev_close = 0; // holdings only
-};
-
-/// One (symbol, exchange) group: parent sums + per-account children.
-struct AggRow {
-    QString symbol;
-    QString exchange;
-    double total_qty = 0;   // signed sum across children
-    double w_avg_price = 0; // |qty|-weighted; 0 when no quantity
-    double ltp = 0;
-    double pnl = 0;
-    double day_pnl = 0;
-    double invested = 0; // holdings only
-    double current = 0;  // holdings only
-    QVector<AggChild> children;
-};
-
-struct PortfolioSummary {
-    double positions_pnl = 0;
-    double positions_day_pnl = 0;
-    double holdings_pnl = 0;
-    double holdings_day_pnl = 0;
-    double invested = 0;
-    double current = 0;
-    double return_pct = 0; // holdings (current-invested)/invested
-    int accounts_live = 0;
-    int accounts_total = 0;
-};
-
 class UnifiedPortfolioService : public QObject {
     Q_OBJECT
   public:
@@ -74,12 +32,7 @@ class UnifiedPortfolioService : public QObject {
 
     static UnifiedPortfolioService& instance();
 
-    /// ISO code every aggregated figure is in: the service merges only accounts
-    /// whose broker currency is this one (no FX conversion happens here), so the
-    /// Portfolio Monitor formats its totals with it instead of a literal.
-    static QString aggregate_currency() { return QStringLiteral("INR"); }
-
-    /// Enumerate active INR accounts, ensure their streams run, connect signals.
+    /// Enumerate the active accounts, ensure their streams run, connect signals.
     /// Idempotent — call on every screen show; new accounts get picked up.
     void activate();
 
@@ -108,16 +61,17 @@ class UnifiedPortfolioService : public QObject {
         QString label;
         QString broker_id;
         QString default_exchange;
+        QString currency;
         QString paper_portfolio_id;
         bool live = false;
     };
     QVector<AccountInfo> accounts() const;
 
     // --- Actions (async on a worker thread; action_finished on main thread) ---
-    void exit_child(const QString& account_id, const QString& symbol, const QString& exchange, const QString& product);
-    /// Square off `symbol` across every child account holding it.
-    /// `from_holdings` selects which merged model to read children from.
-    void exit_symbol(const QString& symbol, const QString& exchange, bool from_holdings);
+    /// `line` is what the user was shown: at most that much is closed.
+    void exit_child(const AggRow& row, const AggChild& line, bool holding);
+    /// Close every account's part of the row.
+    void exit_row(const AggRow& row, bool holding);
     /// Square off every non-delivery position in every tracked account.
     void square_off_all_positions();
     void place_new_order(const QString& account_id, const UnifiedOrder& order);
@@ -143,20 +97,14 @@ class UnifiedPortfolioService : public QObject {
   private:
     explicit UnifiedPortfolioService(QObject* parent = nullptr);
 
-    void connect_stream(const QString& account_id);
-    void rebuild_positions();
-    void rebuild_holdings();
-    void rebuild_paper(); // reads pt_* fresh; fills BOTH positions_ and holdings_
-    void schedule_summary();
-    void recompute_summary();
-    void emit_all_changed();
-
     struct Acct {
         QString label;
         QString broker_id;
         QString default_exchange;
+        QString currency; // of its cash
         QString paper_portfolio_id;
-        bool live = false;
+        bool trades_live = false; // its orders reach the broker (else its own paper book)
+        bool live = false;        // connected
         bool wired = false; // stream signals connected
         // The stream object `wired` refers to. DataStreamManager::restart_stream()
         // replaces a stream on every credential change, leaving the connections on
@@ -166,12 +114,29 @@ class UnifiedPortfolioService : public QObject {
         QVector<BrokerHolding> holdings;
     };
 
+    void connect_stream(const QString& account_id);
+    /// Does this account's data belong in the current view?
+    bool in_view(const Acct& account) const;
+    /// Ask every account's stream for the prices of its rows here.
+    void subscribe_rows();
+    void rebuild_positions();
+    void rebuild_holdings();
+    void rebuild_paper(); // reads pt_* fresh; fills BOTH positions_ and holdings_
+    void rebuild_all();
+    /// The simulator has marked or changed a book.
+    void on_paper_book(const QString& portfolio_id);
+    void schedule_summary();
+    void recompute_summary();
+    void emit_all_changed();
+
     QHash<QString, Acct> accts_; // account_id → state
+    QHash<QString, double> prev_close_; // by the name a price is asked for
     QVector<AggRow> positions_;
     QVector<AggRow> holdings_;
     PortfolioSummary summary_;
     QTimer* summary_debounce_ = nullptr;
     Mode mode_ = Mode::Paper; // user-requested default: paper first
+    bool shown_ = false;      // between activate() and deactivate()
 };
 
 /// Headless merge-math selftest (no GUI/broker/keys).

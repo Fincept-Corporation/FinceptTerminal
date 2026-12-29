@@ -207,6 +207,18 @@ def close_frame(downloaded, symbols):
     return closes.sort_index()
 
 
+def _iso_day(when):
+    return when.strftime("%Y-%m-%d") if hasattr(when, "strftime") else str(when)[:10]
+
+
+def _total_return(px, start, end):
+    """The return between the last closes at or before `start` and `end`; None when they are the same."""
+    first, last = px.loc[:start], px.loc[:end]
+    if first.empty or last.empty or first.index[-1] >= last.index[-1]:
+        return None
+    return round(float(last.iloc[-1] / first.iloc[-1] - 1.0), 6)
+
+
 def compute_correlation(closes, entries, min_obs=40):
     """The contract's "correlation" object.
 
@@ -214,6 +226,9 @@ def compute_correlation(closes, entries, min_obs=40):
     did not trade). `entries`: [(symbol, role, label)], the company first. Daily simple returns
     per symbol on its own trading days; Pearson correlation on the pairwise-complete overlapping
     days, null when fewer than `min_obs` overlap. None when the company has no history.
+    "returns" holds each symbol's total return and "company_returns" the company's over the same
+    dates: from the day both have prices ("since"), so a share listed this autumn is never set
+    against a whole year of the other one.
     """
     import numpy as np
     import pandas as pd
@@ -261,25 +276,33 @@ def compute_correlation(closes, entries, min_obs=40):
         else:
             beta[s] = None
 
-    returns, spark = {}, {}
+    returns, company_returns, since, spark = {}, {}, {}, {}
+    mine = prices[me]
+    weeks = pd.concat([prices[s] for s in syms]).sort_index().resample("W-FRI").last().index[-53:]
     for s in syms:
         px = prices[s]
-        returns[s] = round(float(px.iloc[-1] / px.iloc[0] - 1.0), 6)
-        weekly = px.resample("W-FRI").last().dropna().iloc[-53:]
-        base = float(weekly.iloc[0]) if len(weekly) else 0.0
-        spark[s] = [round(float(v) / base * 100.0, 2) for v in weekly] if base > 0 else []
+        start, end = max(mine.index[0], px.index[0]), min(mine.index[-1], px.index[-1])
+        returns[s] = _total_return(px, start, end)
+        company_returns[s] = _total_return(mine, start, end)
+        since[s] = _iso_day(start)
+        # The same weeks for every symbol; null before its first price.
+        weekly = px.resample("W-FRI").last().reindex(weeks)
+        traded = weekly.dropna()
+        base = float(traded.iloc[0]) if len(traded) else 0.0
+        spark[s] = [round(float(v) / base * 100.0, 2) if v == v else None for v in weekly] if base > 0 else []
 
-    last = prices[me].index[-1]
     return {
         "window": "1y",
         "interval": "1d",
-        "as_of": last.strftime("%Y-%m-%d") if hasattr(last, "strftime") else str(last)[:10],
+        "as_of": _iso_day(mine.index[-1]),
         "observations": counts[me],
         "symbols": syms,
         "labels": {p[0]: p[2] or p[0] for p in present},
         "roles": {p[0]: p[1] for p in present},
         "matrix": matrix,
         "returns": returns,
+        "company_returns": company_returns,
+        "since": since,
         "beta": beta,
         "spark": spark,
     }
@@ -287,7 +310,7 @@ def compute_correlation(closes, entries, min_obs=40):
 
 # ── SEC EDGAR subsidiaries ───────────────────────────────────────────────────
 
-SEC_USER_AGENT = "Fincept Terminal support@fincept.in"
+SEC_USER_AGENT = "Fincept Terminal support@finceptterminal.ai"
 NOT_US_FILER_NOTE = "SEC Exhibit 21 covers US filers only"
 ANNUAL_FORMS = ("10-K", "20-F", "40-F")
 _SEC_GAP_S = 0.15            # spacing between SEC requests (SEC allows 10/s; stay well below)

@@ -11,6 +11,7 @@
 #include <QVariantMap>
 #include <QWidget>
 
+class QCheckBox;
 class QComboBox;
 class QDateEdit;
 class QLineEdit;
@@ -22,7 +23,15 @@ class AutoLoadPane;
 class EmptyState;
 } // namespace fincept::ui
 
+namespace fincept::services::equity {
+struct CalendarItem;
+} // namespace fincept::services::equity
+
 namespace fincept::screens {
+
+class CalendarActionBar;
+class EarningsScoreboard;
+class ReleaseScoreboard;
 
 /// One sub-tab of the Calendars screen: earnings, IPOs, splits or economic events
 /// from the Fincept /data API (GET /data/calendar/{kind}).
@@ -30,7 +39,7 @@ namespace fincept::screens {
 /// FROM / TO (default: today .. today + 7 days), an optional symbol filter where the
 /// route has one, server-side paging (50 events per page, PREV / NEXT) and
 /// click-to-sort columns. Double-clicking a row with a symbol opens it in Equity
-/// Research.
+/// Research. "Only my names" and the country filter work on the page that is loaded, free.
 ///
 /// Every /data call is billed, so nothing is requested by itself: the result area
 /// is a ui::AutoLoadPane (Policy::Manual) that opens on the last loaded page with
@@ -96,6 +105,19 @@ class CalendarPanel : public QWidget {
     /// The designed page for a range with no events (instead of a bare header).
     void show_no_events();
     void populate();
+    /// Hide the rows of the page that the "only my names" / country filter leaves out.
+    void apply_filter();
+    /// The rows on show, for the scoreboard while it is on.
+    void feed_board();
+    /// The table, or the scoreboard while its button is on.
+    void show_result_page();
+    void fill_reminders();
+    /// The countries on the page, for the filter.
+    void fill_regions();
+    /// The event as reminders and exports see it; its day is invalid when the source gave none.
+    services::equity::CalendarItem item_of(const services::fincept_data::CalendarEvent& e) const;
+    /// The event of a table row, wherever sorting has put it; -1 = none.
+    int event_at(int row) const;
     /// Per-column width modes: free text fills, everything else fits its content.
     void apply_column_fit();
     void update_pager();
@@ -125,6 +147,15 @@ class CalendarPanel : public QWidget {
     ui::AutoLoadPane* pane_ = nullptr;
     QStackedWidget* result_stack_ = nullptr; ///< table_ | no_events_
     QTableWidget* table_ = nullptr;
+    CalendarActionBar* actions_ = nullptr;
+    QCheckBox* mine_check_ = nullptr;   ///< kinds with companies
+    QComboBox* region_combo_ = nullptr; ///< economic events
+    QPushButton* board_btn_ = nullptr;  ///< kinds with results: earnings and economic events
+    EarningsScoreboard* earnings_board_ = nullptr;
+    ReleaseScoreboard* release_board_ = nullptr;
+    QDate shown_from_; ///< of the page on screen; q_start_ and q_end_ are those of the last request
+    QDate shown_to_;
+    QString wanted_region_;               ///< restored before a page was loaded
     ui::EmptyState* no_events_ = nullptr; ///< built on the first empty answer
     QWidget* pager_ = nullptr;
     QPushButton* prev_btn_ = nullptr;

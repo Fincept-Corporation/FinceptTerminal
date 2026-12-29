@@ -34,6 +34,9 @@ class BtHost {
     virtual BtRunController* controller() const = 0;
     /// The active backtest run (the ribbon's), or null.
     virtual services::backtest::BtRunPtr active_run() const = 0;
+    /// The active run was made from the current setup (not from other inputs, not a re-opened older run). False
+    /// also when the host cannot tell: nothing may then be concluded from active_run() about the next run.
+    virtual bool active_run_is_current() const { return false; }
     /// Account currency of the current setup (first symbol's trading currency).
     virtual QString setup_currency() const = 0;
     /// APPLY an optimised parameter set to the setup.

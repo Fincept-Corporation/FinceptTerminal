@@ -47,6 +47,8 @@ struct ExchangePresentation {
     /// balances, P&L — is printed with ui::formatting::money(v, currency), never
     /// converted (the venue's own figures).
     QString currency;
+    /// The venue counts volume and open interest in contracts (Kalshi), not in money.
+    bool volume_in_contracts = false;
     PriceStyle price_style = PriceStyle::ProbabilityCents;
     int price_decimal_places = 4; // ActivityFeed raw price column
 
@@ -66,8 +68,8 @@ struct ExchangePresentation {
 
     // Formatters — helpers that bake the profile's units into rendered text.
     QString format_price(double prob_0_to_1) const; // 0.52 → "52¢" or "$0.52"
-    QString format_volume(double v) const;          // 1_234_567 → "USDC 1.23M" / "$1.23M" (money in `currency`)
-    QString format_liquidity(double v) const; // same as volume today; kept as a separate slot for future divergence
+    QString format_volume(double v) const;    // 1_234_567 → "USDC 1.23M" / "1.23M contracts" (volume, open interest)
+    QString format_liquidity(double v) const; // 1_234_567 → "USDC 1.23M" / "$1.23M" (money on every venue)
 
     /// Probability (0–1) to DISPLAY for outcome `index` (bars, cards). Normally
     /// the outcome's price. Kalshi outcome prices are each side's best BID, so an

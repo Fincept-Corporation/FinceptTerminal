@@ -231,6 +231,8 @@ void PortfolioSummaryWidget::render() {
         QString tip = tr("Realised %1 · dividends %2")
                           .arg(ps_fmt::signed_money(s.total_realized_pnl, ccy, compact),
                                ps_fmt::money(s.total_dividends, ccy, compact));
+        if (const QString line = pfmt::cost_at_spot_line(s); !line.isEmpty())
+            tip += QLatin1Char('\n') + line;
         // Price / FX split of the unrealised P&L (Settings > Currency & Number Format,
         // shown only when something is held in a foreign currency) — as the Portfolio screen.
         QString split;

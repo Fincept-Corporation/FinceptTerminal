@@ -24,6 +24,9 @@ from urllib.parse import urlencode, quote
 import aiohttp
 import html
 
+import bis_bulk
+import sdmx_json
+
 # Windows DNS fix: aiohttp's default resolver (aiodns/pycares) cannot read the
 # system DNS configuration on Windows and fails every request with
 # "Timeout while contacting DNS servers". Use the threaded getaddrinfo resolver
@@ -52,19 +55,25 @@ class BISAPI:
 
         # Common BIS data flows (statistical domains)
         self.known_flows = {
-            "WS_EER": "Effective exchange rates",
             "WS_CBPOL": "Central bank policy rates",
-            "WS_DT1": "Debt securities",
-            "WS_LTINT": "Long-term interest rates",
-            "WS_STINT": "Short-term interest rates",
-            "WS_MON": "Monetary aggregates",
-            "WS_XRU": "Exchange rates",
-            "WS_CRD": "Credit to the non-financial sector",
-            "WS_HP": "House prices",
-            "WS_REER": "Real effective exchange rates",
-            "WS_CUST": "Customs and exchange controls",
-            "WS_FDI": "Foreign direct investment",
-            "WS_CUR": "Currency composition of official foreign exchange reserves"
+            "WS_CBTA": "Central bank total assets",
+            "WS_XRU": "US dollar exchange rates",
+            "WS_EER": "Effective exchange rates",
+            "WS_LONG_CPI": "Consumer prices",
+            "WS_TC": "Credit to the non-financial sector",
+            "WS_CREDIT_GAP": "Credit-to-GDP gaps",
+            "WS_DSR": "Debt service ratios",
+            "WS_GLI": "Global liquidity indicators",
+            "WS_SPP": "Selected residential property prices",
+            "WS_DPP": "Detailed residential property prices",
+            "WS_CPP": "Commercial property prices",
+            "WS_LBS_D_PUB": "Locational banking statistics",
+            "WS_CBS_PUB": "Consolidated banking statistics",
+            "WS_DEBT_SEC2_PUB": "International debt securities",
+            "WS_NA_SEC_DSS": "Debt securities statistics",
+            "WS_OTC_DERIV2": "OTC derivatives outstanding",
+            "WS_DER_OTC_TOV": "OTC derivatives turnover",
+            "WS_XTD_DERIV": "Exchange-traded derivatives"
         }
 
         # Random user agents for requests
@@ -75,7 +84,7 @@ class BISAPI:
         ]
 
     async def __aenter__(self):
-        self.session = aiohttp.ClientSession(timeout=self.timeout)
+        self.session = aiohttp.ClientSession(timeout=self.timeout, trust_env=True)
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
@@ -134,14 +143,24 @@ class BISAPI:
                                 "endpoint": endpoint,
                                 "params": params
                             }
+                elif response.status == 404:
+                    raise BISError("BIS has no data for this query (HTTP 404): check the dataset, the country "
+                                   "codes and the period", 404, endpoint)
+                elif response.status >= 500:
+                    raise BISError(f"The BIS statistics service is not available (HTTP {response.status}). Try again "
+                                   f"later; the same statistics are at {bis_bulk.PORTAL}", response.status, endpoint)
                 else:
-                    error_text = await response.text()
-                    raise BISError(f"HTTP {response.status}: {error_text}", response.status, endpoint)
+                    text = re.sub(r"<[^>]*>|\s+", " ", await response.text()).strip()
+                    raise BISError(f"BIS refused the request (HTTP {response.status}): {text[:200]}",
+                                   response.status, endpoint)
 
+        except BISError:
+            raise
         except asyncio.TimeoutError:
-            raise BISError(f"Request timeout after {self.timeout.total} seconds", None, endpoint)
+            raise BISError(f"The BIS statistics service did not answer within {self.timeout.total:.0f} seconds. "
+                           f"Try again later; the same statistics are at {bis_bulk.PORTAL}", None, endpoint)
         except aiohttp.ClientError as e:
-            raise BISError(f"Network error: {str(e)}", None, endpoint)
+            raise BISError(f"Could not connect to the BIS statistics service: {str(e)}", None, endpoint)
         except Exception as e:
             raise BISError(f"Unexpected error: {str(e)}", None, endpoint)
 
@@ -253,7 +272,21 @@ class BISAPI:
         encoded_key = quote(key, safe='')
 
         endpoint = f"data/{encoded_flow}/{encoded_key}/all"
-        return await self._make_request(endpoint, params)
+        try:
+            return await self._make_request(endpoint, params)
+        except BISError as e:
+            # No answer from the API (not: a refused request). The same series are in the bulk files.
+            if (e.status_code is not None and e.status_code < 500) or flow not in bis_bulk.FLOWS \
+                    or detail not in ("full", "dataonly"):
+                raise
+            try:
+                data = await asyncio.to_thread(bis_bulk.fetch, flow, key, start_period, end_period, last_n_observations)
+            except Exception:
+                raise e
+            if not data["data"]["dataSets"][0]["series"]:
+                raise BISError("BIS has no data for this query: check the country codes and the period", 404, endpoint)
+            return {**self._format_response(data, endpoint), "note": "The BIS API did not answer: read from the "
+                                                                    "bulk files of data.bis.org"}
 
     async def get_available_constraints(
         self,
@@ -665,18 +698,8 @@ class BISAPI:
         end_period: Optional[str] = None,
         detail: str = "dataonly"
     ) -> Dict[str, Any]:
-        """Get long-term interest rates (WS_LTINT)"""
-        key = "all"
-        if countries:
-            key = f"M.{'+'.join(countries)}"
-
-        return await self.get_data(
-            flow="WS_LTINT",
-            key=key,
-            start_period=start_period,
-            end_period=end_period,
-            detail=detail
-        )
+        """BIS withdrew this dataset (WS_LTINT)"""
+        return self._withdrawn("long-term interest rates")
 
     async def get_short_term_interest_rates(
         self,
@@ -685,38 +708,44 @@ class BISAPI:
         end_period: Optional[str] = None,
         detail: str = "dataonly"
     ) -> Dict[str, Any]:
-        """Get short-term interest rates (WS_STINT)"""
-        key = "all"
-        if countries:
-            key = f"M.{'+'.join(countries)}"
+        """BIS withdrew this dataset (WS_STINT)"""
+        return self._withdrawn("short-term interest rates")
 
-        return await self.get_data(
-            flow="WS_STINT",
-            key=key,
-            start_period=start_period,
-            end_period=end_period,
-            detail=detail
-        )
+    @staticmethod
+    def _withdrawn(what: str) -> Dict[str, Any]:
+        return {"success": False, "code": "not_supported",
+                "error": f"BIS no longer publishes {what}. The OECD connector has them (command interest_rates); "
+                         f"BIS still publishes central bank policy rates (get_central_bank_policy_rates)"}
 
     async def get_exchange_rates(
         self,
         currency_pairs: Optional[List[str]] = None,
         start_period: Optional[str] = None,
         end_period: Optional[str] = None,
-        detail: str = "dataonly"
+        detail: str = "dataonly",
+        countries: Optional[List[str]] = None
     ) -> Dict[str, Any]:
         """
-        Get exchange rates (WS_XRU)
+        Get exchange rates (WS_XRU): units of each currency per US dollar
 
         Args:
-            currency_pairs: List of currency pairs (e.g., ['USD', 'EUR', 'GBP'])
+            currency_pairs: List of currencies (e.g., ['EUR', 'GBP'])
             start_period: Start period
             end_period: End period
             detail: Detail level
+            countries: List of country codes instead of currencies
         """
+        # Key: FREQ.REF_AREA.CURRENCY.COLLECTION
         key = "all"
-        if currency_pairs:
-            key = f"D.{'+'.join(currency_pairs)}"
+        if countries:
+            key = f"D.{'+'.join(countries)}"
+        elif currency_pairs:
+            # A currency code starts with its country's (GBP: GB); the euro is listed once per member and
+            # for the euro area (XM). Codes with X are shared by several countries.
+            areas = ["XM" if c == "EUR" else c[:2] for c in currency_pairs]
+            if any(c.startswith("X") for c in currency_pairs):
+                areas = []
+            key = f"D.{'+'.join(areas)}.{'+'.join(currency_pairs)}"
 
         return await self.get_data(
             flow="WS_XRU",
@@ -735,24 +764,24 @@ class BISAPI:
         detail: str = "dataonly"
     ) -> Dict[str, Any]:
         """
-        Get credit to non-financial sector (WS_CRD)
+        Get credit to non-financial sector (WS_TC)
 
         Args:
             countries: List of country codes
-            sectors: List of sectors
+            sectors: List of borrowing sectors: C = all, P = private, H = households, N = corporations, G = government
             start_period: Start period
             end_period: End period
             detail: Detail level
         """
         key = "all"
         if countries and sectors:
-            # Example format: Q.US.GBFC+GBFCNP+GBFCP
+            # Example format: Q.US.P+H+N
             key = f"Q.{'+'.join(countries)}.{'+'.join(sectors)}"
         elif countries:
             key = f"Q.{'+'.join(countries)}"
 
         return await self.get_data(
-            flow="WS_CRD",
+            flow="WS_TC",
             key=key,
             start_period=start_period,
             end_period=end_period,
@@ -766,13 +795,13 @@ class BISAPI:
         end_period: Optional[str] = None,
         detail: str = "dataonly"
     ) -> Dict[str, Any]:
-        """Get house price indices (WS_HP)"""
+        """Get residential property prices (WS_SPP)"""
         key = "all"
         if countries:
             key = f"Q.{'+'.join(countries)}"
 
         return await self.get_data(
-            flow="WS_HP",
+            flow="WS_SPP",
             key=key,
             start_period=start_period,
             end_period=end_period,
@@ -841,8 +870,6 @@ class BISAPI:
         indicators = [
             ("effective_exchange_rates", self.get_effective_exchange_rates),
             ("central_bank_policy_rates", self.get_central_bank_policy_rates),
-            ("long_term_interest_rates", self.get_long_term_interest_rates),
-            ("short_term_interest_rates", self.get_short_term_interest_rates),
             ("exchange_rates", self.get_exchange_rates),
             ("credit_to_non_financial_sector", self.get_credit_to_non_financial_sector)
         ]
@@ -919,57 +946,38 @@ class BISAPI:
 
 # CLI Interface
 def _bis_flatten_series(raw: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Flatten a BIS SDMX-JSON response into [{date, value, series}] rows.
+    """Flatten a BIS SDMX-JSON response into [{date, value, series, name}] rows.
 
-    Every SDMX series keeps its own rows; `series` is the series key built from the
-    dimension values other than frequency and country (e.g. "N.B" for EER), or an
-    empty string when the response holds a single series.
+    Every SDMX series keeps its own rows. When there are several, `series` is the series key without
+    frequency and country (e.g. "N.B" for EER) and `name` says in words where the series differ
+    ("Real, Index, 2010 = 100"); both are empty when the response holds a single series.
     """
-    import math
-    resp = raw.get("data", {})
-    sdmx_data = resp.get("data", resp)
-    structure = sdmx_data.get("structure", resp.get("structure", {}))
-    dims = structure.get("dimensions", {})
-    series_dims = dims.get("series", [])
-    obs_dims = dims.get("observation", [])
-    time_values = {}
-    if obs_dims:
-        time_values = {str(i): v.get("id", v.get("name", str(i)))
-                       for i, v in enumerate(obs_dims[0].get("values", []))}
     skip_dims = {"FREQ", "REF_AREA", "BORROWERS_CTY"}
-
-    all_series = []
-    for ds in sdmx_data.get("dataSets", []):
-        for series_key, series_val in ds.get("series", {}).items():
-            idx = series_key.split(":")
-            parts = []
-            for pos, v_idx in enumerate(idx):
-                if pos >= len(series_dims) or series_dims[pos].get("id") in skip_dims:
-                    continue
-                try:
-                    vals = series_dims[pos].get("values", [])
-                    parts.append(str(vals[int(v_idx)].get("id", v_idx)))
-                except (ValueError, IndexError):
-                    parts.append(str(v_idx))
-            all_series.append((".".join(parts), series_val))
+    all_series = sdmx_json.flatten(raw.get("data", {}))
+    multi = len(all_series) > 1
+    differ = [d for d in (all_series[0]["dimensions"] if multi else ())
+              if len({s["dimensions"].get(d, {}).get("id") for s in all_series}) > 1]
 
     rows = []
-    multi = len(all_series) > 1
-    for label, series_val in all_series:
-        for obs_key, obs_val in series_val.get("observations", {}).items():
-            value = obs_val[0] if isinstance(obs_val, list) and obs_val else None
-            if value is None:
-                continue
-            try:
-                value = float(value)
-            except (ValueError, TypeError):
-                continue
-            if math.isnan(value) or math.isinf(value):
-                continue
-            rows.append({"date": str(time_values.get(obs_key, obs_key)), "value": value,
-                         "series": label if multi else ""})
+    for s in all_series:
+        dims = s["dimensions"]
+        label = ".".join(v["id"] for d, v in dims.items() if d not in skip_dims) if multi else ""
+        name = ", ".join(" ".join(str(dims[d]["name"]).split()) for d in differ if d in dims)
+        for obs in s["observations"]:
+            if isinstance(obs["value"], (int, float)):
+                rows.append({"date": str(obs["period"]), "value": obs["value"], "series": label, "name": name})
     rows.sort(key=lambda r: (r["series"], r["date"]))
     return rows
+
+
+# Units of the datasets that do not state one per series
+_BIS_UNITS = {
+    "WS_CBPOL": "% per annum",
+    "WS_EER": "Index, 2020 = 100",
+    "WS_XRU": "Units of the currency per US dollar",
+    "WS_DSR": "% of income",
+    "WS_CREDIT_GAP": "% of GDP (the gap: percentage points)",
+}
 
 
 async def main():
@@ -1006,11 +1014,9 @@ async def main():
             if command in ("fetch", "fetch_series"):
                 # Simplified fetch command for Fincept Terminal Economics tab
                 # Usage: fetch <dataflow> <country_code> [start_period] [end_period]
-                # Returns flattened [{date, value}] array for charting
-                #
-                # fetch_series takes the same arguments but keeps every SDMX series
-                # as its own rows ([{date, value, series}]) instead of averaging
-                # unrelated series (e.g. different units / sectors) together.
+                # Returns flattened rows for charting: [{date, value, series, name}]. A dataflow often holds
+                # several series of a country (sectors, units, end of period and average): each keeps its
+                # own rows, named by `series` and `name`. They are never averaged.
                 if len(args) < 3:
                     raise ValueError("Usage: %s <dataflow> <country_code> [start_period] [end_period]" % command)
 
@@ -1075,74 +1081,21 @@ async def main():
 
                 if not raw.get("success"):
                     result = raw
-                elif command == "fetch_series":
-                    try:
-                        result = {
-                            "success": True,
-                            "data": _bis_flatten_series(raw),
-                            "metadata": {
-                                "dataflow": dataflow,
-                                "country": country_code,
-                                "source": "BIS"
-                            }
-                        }
-                    except Exception as parse_err:
-                        result = {"success": False, "error": f"Failed to parse SDMX response: {str(parse_err)}"}
                 else:
-                    # Flatten SDMX-JSON into simple [{date, value}] for charting
-                    flat_data = []
-                    try:
-                        resp = raw.get("data", {})
-                        sdmx_data = resp.get("data", resp)
-                        datasets = sdmx_data.get("dataSets", [])
-                        structure = sdmx_data.get("structure", resp.get("structure", {}))
-                        obs_dims = structure.get("dimensions", {}).get("observation", [])
-
-                        # Get time period values from observation dimension
-                        time_values = {}
-                        if obs_dims:
-                            time_values = {str(i): v.get("id", v.get("name", str(i)))
-                                           for i, v in enumerate(obs_dims[0].get("values", []))}
-
-                        for ds in datasets:
-                            series_map = ds.get("series", {})
-                            for _series_key, series_val in series_map.items():
-                                observations = series_val.get("observations", {})
-                                for obs_key, obs_val in observations.items():
-                                    period = time_values.get(obs_key, obs_key)
-                                    value = obs_val[0] if isinstance(obs_val, list) and obs_val else None
-                                    if value is not None:
-                                        try:
-                                            value = float(value)
-                                            import math
-                                            if math.isnan(value) or math.isinf(value):
-                                                continue
-                                        except (ValueError, TypeError):
-                                            continue
-                                        flat_data.append({"date": str(period), "value": value})
-
-                        # Deduplicate by date (average if multiple series for same date)
-                        from collections import defaultdict
-                        date_vals = defaultdict(list)
-                        for d in flat_data:
-                            date_vals[d["date"]].append(d["value"])
-                        flat_data = [{"date": dt, "value": round(sum(vs)/len(vs), 6)}
-                                     for dt, vs in sorted(date_vals.items())]
-
-                    except Exception as parse_err:
-                        result = {"success": False, "error": f"Failed to parse SDMX response: {str(parse_err)}"}
-                        print(json.dumps(result, indent=2))
-                        return
-
+                    rows = _bis_flatten_series(raw)
                     result = {
                         "success": True,
-                        "data": flat_data,
+                        "data": rows,
                         "metadata": {
                             "dataflow": dataflow,
                             "country": country_code,
-                            "source": "BIS"
+                            "source": "BIS",
+                            "unit": _BIS_UNITS.get(dataflow, ""),
+                            "series_count": len({r["series"] for r in rows})
                         }
                     }
+                    if raw.get("note"):
+                        result["metadata"]["note"] = raw["note"]
 
             elif command == "get_data":
                 if len(args) < 2:
@@ -1256,26 +1209,17 @@ async def main():
                 sectors = []
                 other_args = []
 
-                # Parse arguments - need to distinguish countries from sectors
-                # This is simplified - in practice, you might need more sophisticated parsing
+                # Two letters are a country, one letter is a sector (C, P, H, N, G), a year starts a period
                 for arg in sys.argv[2:]:
                     if len(arg) == 2 and arg.isalpha():
                         countries.append(arg)
+                    elif arg[:4].isdigit():
+                        other_args.append(arg)
                     else:
                         sectors.append(arg)
 
-                # Last two arguments might be dates
-                if len(other_args) >= 2:
-                    start_period = other_args[-2]
-                    end_period = other_args[-1]
-                    sectors = sectors[:-2]
-                elif len(other_args) == 1:
-                    start_period = other_args[0]
-                    end_period = None
-                    sectors = sectors[:-1]
-                else:
-                    start_period = None
-                    end_period = None
+                start_period = other_args[0] if len(other_args) > 0 else None
+                end_period = other_args[1] if len(other_args) > 1 else None
 
                 result = await bis.get_credit_to_non_financial_sector(
                     countries=countries if countries else None,
@@ -1314,7 +1258,7 @@ async def main():
                 result = await bis.get_data_structures(agency_id, resource_id, version)
 
             elif command == "search_datasets":
-                if len(args) < 3:
+                if len(args) < 2:
                     raise ValueError("Usage: search_datasets <query>")
                 query = args[1]
                 result = await bis.search_datasets(query)
@@ -1339,7 +1283,7 @@ async def main():
                 )
 
             elif command == "get_dataset_metadata":
-                if len(args) < 3:
+                if len(args) < 2:
                     raise ValueError("Usage: get_dataset_metadata <flow>")
                 flow = args[1]
                 result = await bis.get_dataset_metadata(flow)
@@ -1510,6 +1454,8 @@ async def main():
             error_response = {
                 "success": False,
                 "error": str(e),
+                "code": "no_data" if e.status_code == 404 else
+                        "bad_args" if e.status_code and e.status_code < 500 else "upstream_down",
                 "endpoint": e.endpoint,
                 "status_code": e.status_code
             }

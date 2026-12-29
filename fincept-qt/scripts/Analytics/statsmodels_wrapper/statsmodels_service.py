@@ -212,8 +212,14 @@ def op_ols(data):
       y           : list[float]    (dependent, required, >= 10)
       x           : list[float] | list[list[float]]   (regressors; if 1-D treated as a single column)
       add_constant: bool           (default True)
+      cov_type    : "nonrobust" (default) | "HC1" | "HC3"
+                    HC1 / HC3 = heteroskedasticity-robust standard errors; they change the
+                    std errors, t, p, confidence intervals and the F test, not the estimates.
     """
     _require_statsmodels()
+    cov_type = data.get("cov_type") or "nonrobust"
+    if cov_type not in ("nonrobust", "HC1", "HC3"):
+        raise ValidationError(f"cov_type must be nonrobust, HC1 or HC3, got {cov_type!r}")
     y_vals = _coerce_floats(data.get("y"), "y")
     _require_min_length(y_vals, 10, "y")
     add_const = bool(data.get("add_constant", True))
@@ -257,7 +263,8 @@ def op_ols(data):
         X_mat = sm.add_constant(X, has_constant="add")
     else:
         X_mat = X
-    model = sm.OLS(y, X_mat).fit()
+    # use_t: a robust fit would otherwise switch to normal (z) p-values and intervals.
+    model = sm.OLS(y, X_mat).fit(cov_type=cov_type, use_t=True)
 
     coef_names = []
     if add_const:
@@ -290,6 +297,7 @@ def op_ols(data):
         "n_observations": int(model.nobs),
         "n_features": n_features,
         "has_constant": add_const,
+        "cov_type": cov_type,
         "coefficients": coefficients,
         "r_squared": _safe_float(model.rsquared),
         "adj_r_squared": _safe_float(model.rsquared_adj),
@@ -1190,4 +1198,6 @@ def main(args):
 
 
 if __name__ == "__main__":
+    if sys.argv[2:3] == ["--stdin"]:  # the terminal's way: a Windows command line ends at 32,767 characters
+        sys.argv[2] = sys.stdin.read()
     main(sys.argv[1:])

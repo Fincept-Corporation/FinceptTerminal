@@ -3,6 +3,8 @@
 // to seed control-panel state on first run / reset. Anything here is a
 // fall-back, never an authoritative value baked into business logic.
 
+#include "services/options/ExchangeOptionsService.h"
+
 #include <QString>
 #include <QStringList>
 
@@ -36,7 +38,7 @@ inline constexpr int DTE_MAX = 365;
 
 namespace fincept::surface {
 
-// ── US option underlyings (the free delayed chain and Databento's OPRA feed) ──
+// ── Option underlyings (the free delayed chain and Databento's OPRA feed) ──
 
 /// The plain US ticker an option chain is listed under: Yahoo's index caret dropped
 /// ("^SPX" -> "SPX") and Yahoo's own index tickers mapped to their option root
@@ -51,6 +53,14 @@ inline QString surface_us_chain_symbol(const QString& symbol) {
     if (s == QLatin1String("DJI"))
         return QStringLiteral("DJX");
     return s;
+}
+
+/// The symbol the option surfaces of an underlying are asked for: surface_us_chain_symbol() for the US
+/// feeds; as it is ("^TWII", "SAP.DE") where another exchange has the options. GUI thread only.
+inline QString surface_chain_symbol(const QString& symbol) {
+    if (services::options::ExchangeOptionsService::instance().country_of(symbol).isEmpty())
+        return surface_us_chain_symbol(symbol);
+    return symbol.trimmed().toUpper();
 }
 
 /// True for a US index option root ("SPX", "NDX", "DJX" …) or a Yahoo index ticker.
@@ -78,7 +88,7 @@ inline QString surface_quote_symbol(const QString& symbol) {
 /// index for an index root ("SPX" -> "^SPX", "DJX" -> "^DJI"), the ticker otherwise.
 inline QString surface_link_symbol(const QString& symbol) {
     const QString s = surface_us_chain_symbol(symbol);
-    return s == QLatin1String("DJX") ? QStringLiteral("^DJI") : surface_quote_symbol(s);
+    return s == QLatin1String("DJX") ? QStringLiteral("^DJI") : surface_quote_symbol(symbol);
 }
 
 /// Text that can be tried as a ticker as-is (after surface_us_chain_symbol): 1-12

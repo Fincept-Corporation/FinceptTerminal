@@ -4,9 +4,11 @@
 #include "python/PythonRunner.h"
 #include "services/polymarket/PolymarketService.h"
 #include "services/polymarket/PolymarketWebSocket.h"
+#include "services/prediction/OrderReply.h"
 #include "services/prediction/PredictionCredentialStore.h"
 #include "services/prediction/polymarket/PolymarketTypeMap.h"
 
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QElapsedTimer>
 #include <QJsonArray>
@@ -14,6 +16,8 @@
 #include <QJsonObject>
 #include <QPointer>
 #include <QUuid>
+
+#include <memory>
 
 namespace fincept::services::prediction::polymarket_ns {
 
@@ -65,7 +69,7 @@ struct PmOrderAudit {
 // run_py takes it OUT of the payload before anything is sent to the bridge.
 constexpr const char* kPmSourceKey = "_fincept_source";
 
-// `answered`: the bridge replied with JSON (a definite refusal); otherwise the outcome is unknown.
+// `answered`: it was refused; otherwise the outcome is unknown.
 void pm_audit_outcome(const PmOrderAudit& a, bool ok, bool answered, const QString& order_id, const QString& status,
                       const QString& reason) {
     if (!a.active)
@@ -165,9 +169,11 @@ void PolymarketAdapter::fetch_market(const pr::MarketKey& key) {
     const int id = key.market_id.toInt(&ok);
     if (ok && id > 0) {
         service_->fetch_market_by_id(id);
+    } else if (key.market_id.startsWith(QLatin1String("0x"))) {
+        service_->fetch_market_by_condition(key.market_id);
     } else {
         emit error_occurred(QStringLiteral("fetch_market"),
-                            QStringLiteral("Polymarket fetch_market requires numeric market id"));
+                            QStringLiteral("Polymarket fetch_market requires a numeric market id or a condition id"));
     }
 }
 
@@ -197,6 +203,11 @@ void PolymarketAdapter::fetch_recent_trades(const pr::MarketKey& key, int limit)
         return;
     }
     service_->fetch_trades(key.market_id, limit);
+}
+
+void PolymarketAdapter::fetch_trading_fee(const pr::PredictionMarket& market) {
+    emit trading_fee_ready(market.key.market_id,
+                           market.extras.value(QStringLiteral("trading_fee")).value<pr::TradingFee>());
 }
 
 void PolymarketAdapter::fetch_top_holders(const pr::MarketKey& key, int limit) {
@@ -280,7 +291,10 @@ QJsonObject PolymarketAdapter::creds_to_json(const pr::PolymarketCredentials& c)
 }
 
 void PolymarketAdapter::run_py(const QString& command, const QJsonObject& payload_in,
-                               std::function<void(const QJsonObject&)> on_ok, const QString& ctx) {
+                               std::function<void(const QJsonObject&)> on_ok, const QString& ctx,
+                               FailureHandler on_fail) {
+    if (!on_fail)
+        on_fail = [this, ctx](const QString& message, const QJsonObject&, bool) { emit error_occurred(ctx, message); };
     // The order's provenance rides in the payload only as far as here (audit lines);
     // it is removed before the payload is sent.
     QJsonObject payload = payload_in;
@@ -334,52 +348,50 @@ void PolymarketAdapter::run_py(const QString& command, const QJsonObject& payloa
     }
 
     QPointer<PolymarketAdapter> self = this;
+    // The bridge says it before an order leaves ("sending"): its output is lost when it crashes or is killed.
+    auto announced = std::make_shared<QJsonObject>();
     fincept::python::PythonRunner::instance().run(
         QStringLiteral("prediction_polymarket.py"), {command, QStringLiteral("--stdin")},
-        [self, on_ok, ctx, audit](fincept::python::PythonResult r) {
+        [self, on_ok, on_fail, audit, announced](fincept::python::PythonResult r) {
             if (!self)
                 return;
-            if (!r.success) {
-                // r.output holds the script's JSON reply when it produced one; its
-                // "detail" / "raw" says what the CLOB actually objected to.
-                const QJsonObject reply =
-                    QJsonDocument::fromJson(fincept::python::extract_json(r.output).toUtf8()).object();
-                QString msg = polymarket_error_with_detail(r.error, reply);
-                if (msg.isEmpty())
-                    msg = r.output.trimmed().left(300);
-                pm_audit_outcome(audit, false, !reply.isEmpty(), audit.order_id, QString(), msg);
-                emit self->error_occurred(ctx, msg);
+            QJsonObject reply = QJsonDocument::fromJson(fincept::python::extract_json(r.output).toUtf8()).object();
+            if (reply.isEmpty())
+                reply = *announced;
+            if (r.success && reply.value(QStringLiteral("ok")).toBool()) {
+                pm_audit_outcome(audit, true, true,
+                                 audit.cancel ? audit.order_id : reply.value(QStringLiteral("order_id")).toString(),
+                                 reply.value(QStringLiteral("status")).toString(), QString());
+                on_ok(reply);
                 return;
             }
-            const QString json_str = fincept::python::extract_json(r.output);
-            QJsonParseError perr;
-            auto doc = QJsonDocument::fromJson(json_str.toUtf8(), &perr);
-            if (doc.isNull() || !doc.isObject()) {
-                pm_audit_outcome(audit, false, false, audit.order_id, QString(),
-                                 QStringLiteral("non-JSON reply: ") + perr.errorString());
-                emit self->error_occurred(ctx, QStringLiteral("Python response is not JSON: ") + perr.errorString());
-                return;
-            }
-            const auto obj = doc.object();
-            if (!obj.value("ok").toBool()) {
-                const QString msg = polymarket_error_with_detail(QString(), obj);
-                pm_audit_outcome(audit, false, true, audit.order_id, QString(),
-                                 msg.isEmpty() ? QStringLiteral("Python command failed") : msg);
-                emit self->error_occurred(ctx, msg.isEmpty() ? QStringLiteral("Python command failed") : msg);
-                return;
-            }
-            pm_audit_outcome(audit, true, true,
-                             audit.cancel ? audit.order_id : obj.value(QStringLiteral("order_id")).toString(),
-                             obj.value(QStringLiteral("status")).toString(), QString());
-            on_ok(obj);
+            // The reply's "detail" / "raw" says what the CLOB actually objected to.
+            QString message = polymarket_error_with_detail(reply.isEmpty() ? r.error : QString(), reply);
+            if (message.isEmpty())
+                message = tr("The Polymarket bridge ended without an answer");
+            const bool sending = !announced->isEmpty();
+            const bool undecided = audit.active && !audit.cancel
+                                       ? pr::order_result(reply, sending).outcome == pr::OrderOutcome::Unknown
+                                       : reply.isEmpty() || reply.value(QStringLiteral("outcome")) ==
+                                                                QJsonValue(QStringLiteral("unknown"));
+            pm_audit_outcome(audit, false, !undecided, audit.order_id, QString(), message);
+            on_fail(message, reply, sending);
         },
-        {}, payload_bytes);
+        [announced](const QString& line, bool is_stderr) {
+            if (!is_stderr && line.contains(QLatin1String("\"sending\"")))
+                *announced = QJsonDocument::fromJson(line.toUtf8()).object();
+        },
+        payload_bytes);
 }
 
-void PolymarketAdapter::ensure_api_creds(std::function<void(const pr::PolymarketCredentials&)> then,
-                                         const QString& ctx) {
+void PolymarketAdapter::ensure_api_creds(std::function<void(const pr::PolymarketCredentials&)> then, const QString& ctx,
+                                         FailureHandler on_fail) {
     if (!creds_ || !creds_->is_valid()) {
-        emit error_occurred(ctx, QStringLiteral("No Polymarket credentials — connect an account first"));
+        const QString message = tr("No Polymarket credentials — connect an account first");
+        if (on_fail)
+            on_fail(message, {}, false);
+        else
+            emit error_occurred(ctx, message);
         return;
     }
     if (!creds_->api_key.isEmpty()) {
@@ -390,9 +402,17 @@ void PolymarketAdapter::ensure_api_creds(std::function<void(const pr::Polymarket
     QPointer<PolymarketAdapter> self = this;
     run_py(
         QStringLiteral("derive_api_creds"), creds_to_json(*creds_),
-        [self, then](const QJsonObject& resp) {
-            if (!self || !self->creds_)
+        [self, then, ctx, on_fail](const QJsonObject& resp) {
+            if (!self)
                 return;
+            if (!self->creds_) { // removed while they were being derived
+                const QString message = tr("The Polymarket account was removed");
+                if (on_fail)
+                    on_fail(message, {}, false);
+                else
+                    emit self->error_occurred(ctx, message);
+                return;
+            }
             self->creds_->api_key = resp.value("api_key").toString();
             self->creds_->api_secret = resp.value("api_secret").toString();
             self->creds_->api_passphrase = resp.value("api_passphrase").toString();
@@ -400,7 +420,7 @@ void PolymarketAdapter::ensure_api_creds(std::function<void(const pr::Polymarket
             LOG_INFO("PolymarketAdapter", "L2 API credentials derived and persisted");
             then(*self->creds_);
         },
-        ctx);
+        ctx, on_fail);
 }
 
 // ── Authenticated endpoints ─────────────────────────────────────────────────
@@ -440,23 +460,7 @@ void PolymarketAdapter::fetch_positions() {
                 [self](const QJsonObject& resp) {
                     if (!self)
                         return;
-                    QVector<pr::PredictionPosition> out;
-                    const auto arr = resp.value("positions").toArray();
-                    out.reserve(arr.size());
-                    for (const auto& v : arr) {
-                        const auto o = v.toObject();
-                        pr::PredictionPosition p;
-                        p.asset_id = o.value("asset_id").toString();
-                        p.market_id = o.value("market_id").toString();
-                        p.outcome = o.value("outcome").toString();
-                        p.size = o.value("size").toDouble();
-                        p.avg_price = o.value("avg_price").toDouble();
-                        p.realized_pnl = o.value("realized_pnl").toDouble();
-                        p.unrealized_pnl = o.value("unrealized_pnl").toDouble();
-                        p.current_value = o.value("current_value").toDouble();
-                        out.push_back(p);
-                    }
-                    emit self->positions_ready(out);
+                    emit self->positions_ready(pr::read_positions(resp));
                 },
                 QStringLiteral("fetch_positions"));
         },
@@ -478,23 +482,8 @@ void PolymarketAdapter::fetch_open_orders() {
                     QVector<pr::OpenOrder> out;
                     const auto arr = resp.value("orders").toArray();
                     out.reserve(arr.size());
-                    for (const auto& v : arr) {
-                        const auto o = v.toObject();
-                        pr::OpenOrder ord;
-                        ord.order_id = o.value("order_id").toString();
-                        ord.asset_id = o.value("asset_id").toString();
-                        ord.market_id = o.value("market_id").toString();
-                        ord.outcome = o.value("outcome").toString();
-                        ord.side = o.value("side").toString();
-                        ord.order_type = o.value("order_type").toString();
-                        ord.price = o.value("price").toDouble();
-                        ord.size = o.value("size").toDouble();
-                        ord.filled = o.value("filled").toDouble();
-                        ord.status = o.value("status").toString();
-                        ord.created_ms = qint64(o.value("created_ms").toDouble());
-                        ord.expires_ms = qint64(o.value("expires_ms").toDouble());
-                        out.push_back(ord);
-                    }
+                    for (const auto& v : arr)
+                        out.push_back(pr::open_order(v.toObject()));
                     emit self->open_orders_ready(out);
                 },
                 QStringLiteral("fetch_open_orders"));
@@ -524,63 +513,83 @@ void PolymarketAdapter::fetch_user_activity(int limit) {
         ctx);
 }
 
-void PolymarketAdapter::place_order(const pr::OrderRequest& req) {
-    const QString ctx = QStringLiteral("place_order");
-    // Copy into a struct that can be captured by value.
-    struct Req {
-        QString asset_id;
-        QString side;
-        QString order_type;
-        double price;
-        double size;
-        qint64 expires_ms;
-        QString tick_size;
-        bool neg_risk;
-        QString source;
-    };
-    Req r{req.asset_id,
-          req.side,
-          req.order_type,
-          req.price,
-          req.size,
-          req.expires_ms,
-          req.extras.value(QStringLiteral("tick_size"), QStringLiteral("0.01")).toString(),
-          req.extras.value(QStringLiteral("neg_risk"), false).toBool(),
-          req.source};
+QString PolymarketAdapter::account_key() const {
+    return creds_ ? creds_->funder_address + QLatin1Char('/') +
+                        QString::fromLatin1(
+                            QCryptographicHash::hash(creds_->private_key.toUtf8(), QCryptographicHash::Sha256).toHex())
+                  : QString();
+}
 
+void PolymarketAdapter::send_order(const pr::OrderRequest& req) {
     QPointer<PolymarketAdapter> self = this;
+    const FailureHandler failed = [self](const QString& message, const QJsonObject& reply, bool sending) {
+        if (!self)
+            return;
+        pr::OrderResult result = pr::order_result(reply, sending);
+        result.error_message = message;
+        self->finish_order(result);
+    };
     ensure_api_creds(
-        [self, r](const pr::PolymarketCredentials& c) {
+        [self, req, failed](const pr::PolymarketCredentials& c) {
             if (!self)
                 return;
             QJsonObject p = self->creds_to_json(c);
-            p.insert("token_id", r.asset_id);
-            p.insert("price", r.price);
-            p.insert("size", r.size);
-            p.insert("side", r.side);
-            p.insert("order_type", r.order_type.isEmpty() ? QStringLiteral("GTC") : r.order_type);
-            p.insert("tick_size", r.tick_size);
-            p.insert("neg_risk", r.neg_risk);
-            if (r.expires_ms > 0)
-                p.insert("expiration", qint64(r.expires_ms / 1000));
-            if (!r.source.isEmpty())
-                p.insert(QLatin1String(kPmSourceKey), r.source); // audit only; run_py removes it before sending
+            p.insert("token_id", req.asset_id);
+            p.insert("price", req.price);
+            p.insert("size", req.size);
+            p.insert("side", req.side);
+            p.insert("order_type", req.order_type.isEmpty() ? QStringLiteral("GTC") : req.order_type);
+            // Hints: the bridge reads both from the market itself.
+            p.insert("tick_size", req.extras.value(QStringLiteral("tick_size"), QStringLiteral("0.01")).toString());
+            p.insert("neg_risk", req.extras.value(QStringLiteral("neg_risk"), false).toBool());
+            if (req.expires_ms > 0)
+                p.insert("expiration", qint64(req.expires_ms / 1000));
+            if (!req.source.isEmpty())
+                p.insert(QLatin1String(kPmSourceKey), req.source); // audit only; run_py removes it before sending
 
             self->run_py(
                 QStringLiteral("place_order"), p,
                 [self](const QJsonObject& resp) {
-                    if (!self)
-                        return;
-                    pr::OrderResult out;
-                    out.ok = resp.value("ok").toBool();
-                    out.order_id = resp.value("order_id").toString();
-                    out.status = resp.value("status").toString();
-                    out.error_message = resp.value("error").toString();
-                    emit self->order_placed(out);
+                    if (self)
+                        self->finish_order(pr::order_result(resp, true));
                 },
-                QStringLiteral("place_order"));
+                QStringLiteral("place_order"), failed);
         },
-        ctx);
+        QStringLiteral("place_order"), failed);
+}
+
+void PolymarketAdapter::find_order(const pr::PendingOrder& order, std::function<void(const pr::OrderLookup&)> done) {
+    QPointer<PolymarketAdapter> self = this;
+    const auto report = [client_id = order.request.client_order_id, done](const pr::OrderLookup& got) {
+        LOG_AUDIT("Orders", "Unanswered order looked up",
+                  {{"venue", "polymarket"},
+                   {"client_id", client_id},
+                   {"order_id", got.order_id},
+                   {"result", got.state == pr::OrderLookup::State::Found      ? "found"
+                              : got.state == pr::OrderLookup::State::NotThere ? "not_there"
+                                                                              : "failed"}});
+        done(got);
+    };
+    const FailureHandler failed = [report](const QString& message, const QJsonObject&, bool) {
+        pr::OrderLookup got;
+        got.error = message;
+        report(got);
+    };
+    ensure_api_creds(
+        [self, order, report, failed](const pr::PolymarketCredentials& c) {
+            if (!self)
+                return;
+            QJsonObject p = self->creds_to_json(c);
+            p.insert("order_id", order.order_id);
+            p.insert("token_id", order.request.asset_id);
+            p.insert("side", order.request.side);
+            p.insert("price", order.request.price);
+            p.insert("sent_ms", order.sent_at.toMSecsSinceEpoch());
+            self->run_py(
+                QStringLiteral("find_order"), p, [report](const QJsonObject& resp) { report(pr::order_lookup(resp)); },
+                QStringLiteral("find_order"), failed);
+        },
+        QStringLiteral("find_order"), failed);
 }
 
 void PolymarketAdapter::cancel_order(const QString& order_id) {
@@ -685,20 +694,21 @@ void PolymarketAdapter::wire_service() {
                 }
                 emit leaderboard_ready(out);
             });
-    connect(service_, &pm::PolymarketService::top_holders_ready, this, [this](const QVector<pm::TopHolder>& holders) {
-        QVariantList out;
-        out.reserve(holders.size());
-        for (const auto& h : holders) {
-            QVariantMap m;
-            m.insert(QStringLiteral("rank"), h.rank);
-            m.insert(QStringLiteral("address"), h.address);
-            m.insert(QStringLiteral("display_name"), h.display_name);
-            m.insert(QStringLiteral("position_size"), h.position_size);
-            m.insert(QStringLiteral("entry_price"), h.entry_price);
-            out.push_back(m);
-        }
-        emit top_holders_ready(out);
-    });
+    connect(service_, &pm::PolymarketService::top_holders_ready, this,
+            [this](const QString&, const QVector<pm::TopHolder>& holders) {
+                QVariantList out;
+                out.reserve(holders.size());
+                for (const auto& h : holders) {
+                    QVariantMap m;
+                    m.insert(QStringLiteral("rank"), h.rank);
+                    m.insert(QStringLiteral("address"), h.address);
+                    m.insert(QStringLiteral("display_name"), h.display_name);
+                    m.insert(QStringLiteral("position_size"), h.position_size);
+                    m.insert(QStringLiteral("entry_price"), h.entry_price);
+                    out.push_back(m);
+                }
+                emit top_holders_ready(out);
+            });
 }
 
 void PolymarketAdapter::wire_ws() {

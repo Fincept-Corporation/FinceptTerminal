@@ -23,7 +23,7 @@ agent = CoreAgent(api_keys={"OPENAI_API_KEY": "sk-..."})
 config = {
     "model": {
         "provider": "openai",
-        "model_id": "gpt-4-turbo",
+        "model_id": "gpt-6.2-sol",
         "temperature": 0.7
     },
     "instructions": "You are a portfolio analyst",
@@ -39,7 +39,7 @@ response = agent.run("Analyze AAPL", config)
 {
   "model": {
     "provider": "openai|anthropic|google|groq|ollama|deepseek",
-    "model_id": "gpt-4-turbo",
+    "model_id": "gpt-6.2-sol",
     "temperature": 0.7,
     "max_tokens": 4096
   },
@@ -70,23 +70,60 @@ there, never on the command line:
 echo '{"action": "run",
        "api_keys": {"ANTHROPIC_API_KEY": "sk-..."},
        "params": {"query": "Analyze NVDA stock"},
-       "config": {"model": {"provider": "anthropic", "model_id": "claude-sonnet-4-5"},
+       "config": {"model": {"provider": "anthropic", "model_id": "claude-opus-5-6"},
                   "instructions": "Portfolio analyst"}}' \
   | python agents/finagent_core/main.py --stdin
 ```
 
 The full action list is in `main()`'s docstring.
 
+### What comes back
+
+The last stdout line is one JSON object: `{"success": true, "response": "..."}` or
+`{"success": false, "error": "..."}`. Two optional lists say what the run had to do
+without: `warnings` (everything) and `limitations` (what the terminal shows under
+the answer: not a swap for a free tool that did the same job).
+
+With `--stream`, these lines come first. Nothing else may be on stdout: print
+through `stream_text.print_to_host()`, logs go to stderr.
+
+| Line | Meaning |
+|------|---------|
+| `THINKING:` | what the run is doing, who in a team is working |
+| `TOOL:` / `TOOL_RESULT:` | a tool call begins / ended, e.g. `ui_read(ref=t1)`, `ui_read done (0.4 s)` |
+| `TOKEN:` | the next piece of the answer |
+| `DONE:` / `ERROR:` | the whole answer / why there is none |
+| `AGENTIC_EVENT:` | progress of an agentic task (`agentic/events.py`) |
+
+### What a step gets from its run (`run_context.py`)
+
+- **The terminal's tools.** The terminal puts its bridge address, a token for this run
+  and the tool catalogue into `config`. Plan steps, routed queries and agentic steps
+  use the run's own; every team member brings its own, bound to its tool policy.
+- **Earlier results.** A plan step sees the results of the steps in its
+  `dependencies`, and of no others.
+- **The conversation.** The agent chat sends its last turns as `config.history`.
+
+MCP servers chosen for an agent are started by `tools/mcp_servers.py`, unless the
+terminal already runs them and offers their tools through the bridge.
+
 ## Supported Models
+
+Any model id of a supported provider works; these are examples (December 2026).
+`temperature` and `max_tokens` are the user's wishes: `model_facts.py` decides which
+of them a model can be sent, and under which name.
 
 | Provider | Models |
 |----------|--------|
-| OpenAI | gpt-4o, gpt-4-turbo, gpt-4, gpt-3.5-turbo |
-| Anthropic | claude-sonnet-4-5, claude-3-5-sonnet, claude-3-opus |
-| Google | gemini-2.0-flash, gemini-1.5-pro |
-| Groq | llama-3.3-70b, mixtral-8x7b |
+| OpenAI | gpt-6.2-sol, gpt-6.3-astra, gpt-6.1-terra, gpt-6-luna |
+| Anthropic | claude-opus-5-6, claude-sonnet-5-6, claude-haiku-5-5, claude-fable-5-2 |
+| Google | gemini-3.8-flash, gemini-4-carbon |
+| Groq | openai/gpt-oss-120b, openai/gpt-oss-20b |
 | Ollama | llama3.3, mistral, mixtral (local) |
-| DeepSeek | deepseek-chat, deepseek-coder |
+| DeepSeek | deepseek-flash, deepseek-v4-pro |
+
+Every other provider in Settings, and a server the user added there, is asked in the OpenAI
+chat format at the `base_url` the terminal sends with the model.
 
 ## Supported Tools
 
@@ -156,6 +193,12 @@ rm <FINAGENT_DATA_DIR>/agent_memory.db
 rm <FINAGENT_DATA_DIR>/agent_storage.db
 rm <current-working-dir>/memories_*.db
 ```
+
+Until 29 December 2026 the streaming runs (agent chat, Agents tab) kept their
+memories and sessions in one store for all personas,
+`<FINCEPT_AGENT_DATA_DIR>/agent_memory.db` and `agent_storage.db`. They now use the
+persona's own files like every other run. The old two are not read any more: they do
+not say reliably which persona a memory belongs to.
 
 ### JSON: no changes required
 

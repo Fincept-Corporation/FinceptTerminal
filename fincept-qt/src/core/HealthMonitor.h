@@ -1,61 +1,44 @@
 #pragma once
-// HealthMonitor — aggregates local subsystem health checks for the desktop app.
-// See OPENALGO_BRIDGE_PHASE3.md §18.
+// HealthMonitor — what is wrong with the terminal's data right now, in words the user can act on:
+// no connection, Yahoo Finance limiting us, a provider that refuses its key, prices older than they
+// should be, a damaged Python environment, a broker that wants a new sign-in, a backup that failed.
 //
-// Unlike OpenAlgo's server-side health blueprint, Fincept is a desktop app, so
-// this monitor focuses on the live trading / data subsystems that can silently
-// degrade: broker connection states, per-account WebSocket streams, the Python
-// process pool, and the DataHub producer/topic layer.
-//
-// Each check is defensively wrapped so a single failing/uninitialised subsystem
-// reports as a failed Check rather than crashing the whole snapshot. Where a
-// subsystem does not expose the information needed for a meaningful check, the
-// Check reports "not available" instead of inventing an API call.
+// It looks when one of them reports a change, and every half minute (prices grow old without a word).
+// What is worth telling is decided in HealthRules.h. Shown by the bottom bar (ui/widgets/DataHealthChip)
+// and the dashboard's Connection Health tile. GUI thread.
 
-#include <QJsonObject>
-#include <QString>
+#include "core/HealthRules.h"
+
+#include <QObject>
+#include <QTimer>
 #include <QVector>
 
 namespace fincept {
 
-/// Snapshot of all health checks at one point in time.
-struct HealthStatus {
-    struct Check {
-        QString name;    ///< short identifier, e.g. "broker_connections"
-        bool ok = false; ///< true if the subsystem is healthy
-        QString detail;  ///< human-readable summary / failure reason
-    };
-
-    QVector<Check> checks;
-
-    /// True only if every check passed.
-    bool all_ok() const;
-
-    /// Serialise to a JSON object suitable for the MCP system_health_check tool.
-    /// Shape: { "all_ok": bool, "checks": [ { name, ok, detail }, ... ] }
-    QJsonObject to_json() const;
-};
-
-/// Singleton that runs all health checks synchronously on demand.
-class HealthMonitor {
+class HealthMonitor : public QObject {
+    Q_OBJECT
   public:
+    /// Watches from the first call on.
     static HealthMonitor& instance();
 
-    /// Run every check now and return a snapshot. Safe to call from the main
-    /// thread (each check is non-blocking — reads in-memory state only).
-    HealthStatus check() const;
+    /// The most important first; empty when all is well.
+    const QVector<HealthIssue>& issues() const { return issues_; }
+    /// What the issues were made from.
+    const HealthFacts& facts() const { return facts_; }
+
+  signals:
+    /// issues() has changed.
+    void changed();
 
   private:
-    HealthMonitor() = default;
-    ~HealthMonitor() = default;
-    HealthMonitor(const HealthMonitor&) = delete;
-    HealthMonitor& operator=(const HealthMonitor&) = delete;
+    HealthMonitor();
+    void look();
+    static HealthFacts collect();
 
-    // Individual checks — each returns a single Check and never throws.
-    HealthStatus::Check check_broker_connections() const;
-    HealthStatus::Check check_websocket_streams() const;
-    HealthStatus::Check check_python_pool() const;
-    HealthStatus::Check check_datahub() const;
+    QTimer timer_;
+    QTimer soon_; ///< gathers reports that come together
+    HealthFacts facts_;
+    QVector<HealthIssue> issues_;
 };
 
 } // namespace fincept

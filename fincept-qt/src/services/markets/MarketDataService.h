@@ -1,6 +1,7 @@
 #pragma once
 #include "core/result/Result.h"
 #include "datahub/Producer.h"
+#include "services/markets/BarsFetchQueue.h"
 #include "services/markets/MarketDataTypes.h" // QuoteData, InfoData, HistoryPoint, TickerDef, ...
 
 #include <QHash>
@@ -13,7 +14,13 @@
 
 #include <functional>
 
+namespace fincept::core::market {
+struct MarketProfile;
+}
+
 namespace fincept::services {
+
+class MarketFallback;
 
 /// Fetches market data via Python/yfinance and produces the `market:*` DataHub
 /// topics:
@@ -29,16 +36,30 @@ namespace fincept::services {
 ///   are over, until the venue's next session change (at most 12 h); daily bars
 ///   and sparklines of a closed venue until it reopens. So nothing is polled
 ///   for a closed market. Yahoo reporting the session as REGULAR always wins.
+///   Saved data served because Yahoo could not be asked is the exception: a
+///   quote (QuoteData::stale) is asked for again after 60 s, bars after 5 min,
+///   whatever the venue's clock says.
 ///
 /// Also publishes its request counters on the push-only topic
 /// "diag:market_data" (QVariantMap) and logs a traffic summary every 10 min.
 ///
-/// Quotes, sparklines and histories of one refresh tick share one `batch_all`
-/// call on the persistent yfinance daemon; info topics are fetched by a
-/// separate `batch_info` subprocess (up to kInfoBatchMax symbols each) so slow
-/// fundamentals never stall the daemon's quote refreshes.
+/// Everything but fundamentals runs on the persistent yfinance daemon, which
+/// answers one request at a time. The quotes of a refresh are one `batch_all`
+/// request of their own; sparklines (20 symbols) and histories (one each) follow
+/// in small ones, one after the other (BarsFetchQueue), so a slow chart holds
+/// back neither the prices nor the other charts, and every answer is published
+/// as it arrives. Info topics are fetched by a separate `batch_info` subprocess
+/// (up to kInfoBatchMax symbols each), away from the daemon.
+///
+/// Threads: everything here runs on the GUI thread, the hub's; Python replies
+/// are decoded elsewhere but delivered on it. Only the quote cache is written on
+/// the thread pool.
 ///
 /// Also: fetch_quotes() batching (100 ms window) + quote cache for one-shot reads.
+///
+/// Where Yahoo has no price, or only a saved one, a connected broker or a data provider
+/// the user has a key for stands in (MarketFallback.h): quotes then name it in
+/// QuoteData::source, price histories through series_source().
 class MarketDataService : public QObject, public fincept::datahub::Producer {
     Q_OBJECT
   public:
@@ -72,8 +93,34 @@ class MarketDataService : public QObject, public fincept::datahub::Producer {
     static qint64 quote_fetched_ms(const QuoteData& q, qint64 published_ms);
     /// True while the hub holds `symbol`'s quote inside its freshness window. The
     /// window follows the venue's session, so a closed market's quote stays
-    /// current until the venue reopens however long ago it was published.
+    /// current until the venue reopens however long ago it was published. A saved
+    /// quote (QuoteData::stale) never is.
     static bool quote_is_current(const QString& symbol);
+    /// The last quote there is of `symbol`, however old; price 0 when there is none.
+    static QuoteData last_quote(const QString& symbol);
+
+    /// Who the bars on a `market:history` topic are from, by name.
+    QString series_source(const QString& topic) const;
+    /// The sources that stand in for Yahoo, and how it stands with them.
+    MarketFallback& fallback();
+    /// Names of the signed-in brokers that can stand in for it now.
+    static QStringList stand_in_brokers();
+
+    /// Why no price could be refreshed the last time, for the user; empty while Yahoo answers.
+    struct YahooState {
+        QString problem;
+        bool rate_limited = false;
+        qint64 since_ms = 0;
+    };
+    const YahooState& yahoo_state() const { return yahoo_; }
+    /// The prices somebody subscribes to now.
+    struct PricesInUse {
+        int count = 0;
+        int old = 0;          ///< that could not be refreshed
+        int elsewhere = 0;    ///< from a stand-in
+        qint64 oldest_ms = 0; ///< when the oldest of the old ones was fetched
+    };
+    static PricesInUse prices_in_use();
 
     /// Register this service as a DataHub producer + install the default
     /// `market:*` policies. Idempotent — safe if called more than once.
@@ -89,10 +136,11 @@ class MarketDataService : public QObject, public fincept::datahub::Producer {
     /// Phase 3+: prefer `DataHub::subscribe(this, "market:quote:<sym>", ...)` for streaming widgets.
     /// This callback API remains for one-shot reads (e.g. report builder snapshots).
     ///
-    /// Symbols whose hub quote is still fresh (see quote_is_current) or whose
+    /// Symbols whose hub quote is still inside its freshness window or whose
     /// quote-cache row is are answered from there; only the rest are fetched,
     /// with every request made inside the same 100 ms sharing one call. When
-    /// nothing has to be fetched the callback runs synchronously.
+    /// nothing has to be fetched the callback runs synchronously. A row may be a
+    /// saved quote: check QuoteData::stale before acting on its price.
     ///
     /// A request that gets no quote at all (Python failed, Yahoo returned
     /// nothing, every symbol unknown) is a failure: the callback receives
@@ -135,8 +183,9 @@ class MarketDataService : public QObject, public fincept::datahub::Producer {
     /// is a cheap synchronous lookup.
     QString currency_prefix(const QString& symbol);
 
-    static QVector<MarketCategory> default_global_markets();
-    static QVector<RegionalMarket> default_regional_markets();
+    /// The built-in Markets panels of a region; without one, of the user's.
+    static QVector<MarketCategory> default_global_markets(const core::market::MarketProfile* region = nullptr);
+    static QVector<RegionalMarket> default_regional_markets(const core::market::MarketProfile* region = nullptr);
 
     /// Default symbol lists for dashboard widgets
     static QStringList indices_symbols();
@@ -145,6 +194,9 @@ class MarketDataService : public QObject, public fincept::datahub::Producer {
     static QStringList commodity_symbols();
     static QStringList mover_symbols();
     static QStringList global_snapshot_symbols();
+
+  signals:
+    void yahoo_state_changed();
 
   private:
     MarketDataService();
@@ -162,11 +214,46 @@ class MarketDataService : public QObject, public fincept::datahub::Producer {
     /// symbols, chunks run one after another (a rate-limited chunk fails the
     /// rest without fetching); every topic ends in publish() or publish_error().
     void refresh_info(const QStringList& symbols);
+    /// `market:quote:*` refresh: one daemon request for all of them.
+    void refresh_quotes(const QStringList& symbols);
+    /// Send the next waiting chart request, unless one is out: its reply calls
+    /// this again.
+    void fetch_next_bars();
+    /// Read one reply; every topic the request was for ends in publish() or
+    /// publish_error().
+    void on_sparklines_reply(const QStringList& symbols, const QJsonObject& root);
+    void on_history_reply(const BarsHistory& request, const QJsonObject& root);
+    /// Log a daemon request's outcome as state changes. `what` ("quotes",
+    /// "sparklines", "history") keeps the three apart; `failure` is what the
+    /// subscribers are told, empty when it was answered.
+    void note_daemon_request(const QString& what, const QString& failure, const QString& raw_error, bool rate_limited,
+                             qint64 elapsed_ms);
+    void note_yahoo(const QString& problem, bool rate_limited);
+    YahooState yahoo_;
     /// Daily and longer bars keep the `market:history:*` policy TTL; an intraday
-    /// series is published with a TTL of about one bar (60 s – 15 min).
+    /// series is published with a TTL of about one bar (60 s – 15 min). `saved`:
+    /// old bars Yahoo could not refresh, tried again within 5 min.
     void publish_history_to_hub(const QString& symbol, const QString& period, const QString& interval,
-                                const QVector<HistoryPoint>& points);
-    void publish_sparkline_to_hub(const QString& symbol, const QVector<double>& points);
+                                const QVector<HistoryPoint>& points, bool saved);
+    void publish_sparkline_to_hub(const QString& symbol, const QVector<double>& points, bool saved);
+
+    // ── Where Yahoo has nothing better (MarketDataService_Fallback.cpp) ──
+    /// Publish Yahoo's quote, unless a stand-in's price on screen is the better one. False when `q`
+    /// is a saved quote: a newer price is worth looking for.
+    bool publish_yahoo_quote(const QuoteData& q);
+    /// Ask the other sources for a price of each symbol and publish what they have. `nobody` is
+    /// called for the symbols nobody has a better price of, unless a stand-in's earlier price is
+    /// there to be kept; `settled` once for every symbol, whatever came of it.
+    using NobodyHas = std::function<void(const QString& symbol)>;
+    void look_elsewhere(const QStringList& symbols, const NobodyHas& nobody, const std::function<void()>& settled = {});
+    /// The same for a chart, and for the small chart of a table row. Bars that end before `after`
+    /// (epoch seconds) are no better than the saved ones on screen.
+    void look_elsewhere_for_bars(const BarsHistory& request, qint64 after, const std::function<void()>& nobody);
+    void look_elsewhere_for_sparkline(const QString& symbol, const std::function<void()>& nobody);
+    static void cache_quote(const QuoteData& q);
+    MarketFallback* fallback_ = nullptr;
+    QTimer* yahoo_again_timer_ = nullptr;   ///< asks Yahoo for the symbols a broker feeds meanwhile
+    QHash<QString, QString> series_source_; ///< by topic; none = Yahoo Finance
 
     // ── Display-name cache (symbol → human-readable name) ──
     // Persisted to SettingsRepository so resolution survives restarts and the
@@ -203,9 +290,10 @@ class MarketDataService : public QObject, public fincept::datahub::Producer {
     QString last_fetch_error_; ///< see last_fetch_error()
 
     bool hub_registered_ = false;
-    /// Last whole-batch failure of refresh() — logged at WARN only when it
-    /// changes, so a persistent outage doesn't log on every retry.
-    QString last_refresh_failure_;
+    BarsFetchQueue bars_queue_; ///< sparklines and histories waiting for the daemon
+    /// Last failure per kind of request (see note_daemon_request) — logged at
+    /// WARN only when it changes, so a persistent outage doesn't log on every retry.
+    QHash<QString, QString> last_refresh_failure_;
 
     // ── Caching — delegated to CacheManager ──
     static constexpr int kQuoteCacheTtlSec = 30;

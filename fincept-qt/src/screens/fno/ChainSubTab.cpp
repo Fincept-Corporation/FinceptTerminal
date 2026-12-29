@@ -1,7 +1,9 @@
 #include "screens/fno/ChainSubTab.h"
 
-#include "trading/OrderThreadPool.h"
+#include "core/events/EventBus.h"
+#include "core/i18n/MessageTexts.h"
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
 #include "core/symbol/IGroupLinked.h"
 #include "core/symbol/SymbolContext.h"
 #include "datahub/DataHub.h"
@@ -11,12 +13,16 @@
 #include "screens/fno/OptionChainModel.h"
 #include "screens/fno/OptionChainTable.h"
 #include "services/databento/DatabentoService.h"
+#include "services/options/ChainMath.h"
 #include "services/options/DerivMarketData.h"
+#include "services/options/ExchangeOptionsService.h"
 #include "services/options/FreeOptionChainService.h"
 #include "services/options/OptionChainService.h"
+#include "services/options/StrategyOrders.h"
 #include "trading/AccountManager.h"
 #include "trading/ActionCenter.h"
 #include "trading/OrderSourceCapture.h"
+#include "trading/OrderThreadPool.h"
 #include "trading/UnifiedTrading.h"
 #include "trading/instruments/InstrumentService.h"
 #include "ui/formatting/FormatWidgets.h"
@@ -105,26 +111,10 @@ double fnochain_finite(double v) {
     return std::isfinite(v) ? v : 0.0;
 }
 
-/// Strike that minimises the option writers' payout at expiry (max pain).
-double fnochain_max_pain(const QVector<fincept::services::options::OptionChainRow>& rows) {
-    double best = 0, best_pain = std::numeric_limits<double>::infinity();
-    for (const auto& s : rows) {
-        double pain = 0;
-        for (const auto& r : rows) {
-            pain += double(r.ce_quote.oi) * std::max(0.0, s.strike - r.strike);
-            pain += double(r.pe_quote.oi) * std::max(0.0, r.strike - s.strike);
-        }
-        if (pain < best_pain) {
-            best_pain = pain;
-            best = s.strike;
-        }
-    }
-    return best;
-}
-
 /// One expiry of the free delayed chain in the F&O screen's chain model: one row per
 /// strike within ±30 % of spot (the whole ladder when that leaves too few), US
-/// contract multiplier 100, quotes / OI / volume from the feed, IV and Greeks from
+/// contract multiplier 100, quotes / OI / volume from the feed, the OI totals, PCR and
+/// max pain of the whole expiry, IV and Greeks from
 /// the local analysis (vega per 1.00 vol, as OptionGreeks expects), synthetic
 /// non-zero tokens so the table's leg clicks and the Builder work. Pure; < 1 ms.
 OptionChain fnochain_from_free(const fcmarket::FreeChain& fc, int e, const QString& underlying) {
@@ -133,6 +123,7 @@ OptionChain fnochain_from_free(const fcmarket::FreeChain& fc, int e, const QStri
     using fincept::services::options::UnderlyingKind;
     OptionChain c;
     c.broker_id = fno_free_source();
+    c.source_label = fc.source_label;
     c.underlying = underlying;
     if (e < 0 || e >= fc.expiries.size())
         return c;
@@ -146,6 +137,8 @@ OptionChain fnochain_from_free(const fcmarket::FreeChain& fc, int e, const QStri
                                                  : (fc.fetched_at.isValid() ? fc.fetched_at
                                                                             : QDateTime::currentDateTimeUtc());
     c.timestamp_ms = at.toMSecsSinceEpoch();
+    c.rate = fnochain_finite(ex.rate);
+    c.carry = fnochain_finite(ex.carry_q);
 
     const double ref = c.spot > 0 ? c.spot : fnochain_finite(ex.forward);
     const int end = std::min<int>(ex.end, int(fc.quotes.size()));
@@ -218,8 +211,6 @@ OptionChain fnochain_from_free(const fcmarket::FreeChain& fc, int e, const QStri
             r.ce_token = base + qint64(i) * 2 + 1;
         if (!r.pe_symbol.isEmpty())
             r.pe_token = base + qint64(i) * 2 + 2;
-        c.total_ce_oi += double(r.ce_quote.oi);
-        c.total_pe_oi += double(r.pe_quote.oi);
         const double gap = std::abs(r.strike - ref);
         if (ref > 0 && gap < best_gap) {
             best_gap = gap;
@@ -230,8 +221,12 @@ OptionChain fnochain_from_free(const fcmarket::FreeChain& fc, int e, const QStri
         rows[atm].is_atm = true;
         c.atm_strike = rows[atm].strike;
     }
+    // Of the whole expiry, as max pain: not only of the strikes on screen.
+    c.total_ce_oi = ex.call_oi;
+    c.total_pe_oi = ex.put_oi;
     c.pcr = c.total_ce_oi > 0 ? c.total_pe_oi / c.total_ce_oi : 0.0;
-    c.max_pain = std::isfinite(ex.max_pain) && ex.max_pain > 0 ? ex.max_pain : fnochain_max_pain(rows);
+    c.max_pain = std::isfinite(ex.max_pain) && ex.max_pain > 0 ? ex.max_pain
+                                                               : fincept::services::options::chain_math::max_pain(rows);
     c.rows = std::move(rows);
     return c;
 }
@@ -240,7 +235,15 @@ OptionChain fnochain_from_free(const fcmarket::FreeChain& fc, int e, const QStri
 
 ChainSubTab::ChainSubTab(QWidget* parent) : QWidget(parent) {
     setObjectName("fnoChainTab");
-    setStyleSheet(QString("#fnoChainTab { background:%1; }").arg(colors::BG_BASE()));
+    setStyleSheet(
+        QString("#fnoChainTab { background:%1; }"
+                "#fnoBasketBar { background:%2; border-top:1px solid %3; }"
+                "#fnoBasketText { color:%4; font-size:%6px; font-weight:700; background:transparent; }"
+                "#fnoBasketBar QPushButton { background:transparent; color:%4; border:1px solid %3; "
+                "  padding:4px 12px; font-size:%6px; font-weight:700; letter-spacing:0.4px; }"
+                "#fnoBasketBar QPushButton:hover { border-color:%5; color:%5; }")
+            .arg(colors::BG_BASE(), colors::BG_RAISED(), colors::BORDER_DIM(), colors::TEXT_PRIMARY(), colors::AMBER())
+            .arg(fincept::ui::fonts::px(-4)));
 
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(0, 0, 0, 0);
@@ -282,6 +285,8 @@ ChainSubTab::ChainSubTab(QWidget* parent) : QWidget(parent) {
     body_stack_->setCurrentWidget(skeleton_);
 
     root->addWidget(body_wrap, 1);
+    build_basket_bar();
+    root->addWidget(basket_bar_);
 
     // ── Wire signals ──────────────────────────────────────────────────────
     connect(header_, &FnoHeaderBar::broker_changed, this, &ChainSubTab::on_broker_changed);
@@ -308,6 +313,47 @@ ChainSubTab::ChainSubTab(QWidget* parent) : QWidget(parent) {
     // the free delayed US chain (Databento only when the user picked it before and
     // has its key) — we never auto-open Databento while a broker is connected.
     QTimer::singleShot(0, this, [this]() { refresh_broker_list(); });
+}
+
+void ChainSubTab::build_basket_bar() {
+    basket_bar_ = new QWidget(this);
+    basket_bar_->setObjectName(QStringLiteral("fnoBasketBar"));
+    auto* row = new QHBoxLayout(basket_bar_);
+    row->setContentsMargins(12, 4, 12, 4);
+    row->setSpacing(8);
+    basket_label_ = new QLabel(basket_bar_);
+    basket_label_->setObjectName(QStringLiteral("fnoBasketText"));
+    row->addWidget(basket_label_, 1);
+    basket_send_ = new QPushButton(basket_bar_);
+    basket_send_->setProperty("fincept_agent_risk", "order");
+    basket_open_ = new QPushButton(basket_bar_);
+    basket_clear_ = new QPushButton(basket_bar_);
+    for (QPushButton* button : {basket_send_, basket_open_, basket_clear_}) {
+        button->setCursor(Qt::PointingHandCursor);
+        row->addWidget(button);
+    }
+    connect(basket_send_, &QPushButton::clicked, this, &ChainSubTab::basket_trade_requested);
+    connect(basket_open_, &QPushButton::clicked, this, &ChainSubTab::basket_open_requested);
+    connect(basket_clear_, &QPushButton::clicked, this, &ChainSubTab::basket_clear_requested);
+    label_basket_bar();
+    basket_bar_->setVisible(false);
+}
+
+void ChainSubTab::label_basket_bar() {
+    if (!basket_label_)
+        return; // retranslateUi() runs once before the bar is there
+    basket_label_->setText(tr("STRATEGY  %1").arg(basket_text_));
+    basket_send_->setText(tr("REVIEW AND SEND"));
+    basket_send_->setToolTip(tr("Shows every order, the account and the margin before anything is sent."));
+    basket_open_->setText(tr("OPEN BUILDER"));
+    basket_clear_->setText(tr("CLEAR"));
+    basket_clear_->setAccessibleName(tr("Remove all legs of the strategy"));
+}
+
+void ChainSubTab::set_basket(const QString& text) {
+    basket_text_ = text;
+    label_basket_bar();
+    basket_bar_->setVisible(!text.isEmpty());
 }
 
 void ChainSubTab::refresh_broker_list() {
@@ -367,6 +413,8 @@ QVariantMap ChainSubTab::save_state() const {
     m["expiry"] = header_->expiry();
     if (!last_free_underlying_.isEmpty())
         m["free_underlying"] = last_free_underlying_;
+    if (us_options_ok_)
+        m["us_options"] = true;
     return m;
 }
 
@@ -375,6 +423,7 @@ void ChainSubTab::restore_state(const QVariantMap& state) {
     last_underlying_ = state.value("underlying").toString();
     last_expiry_ = state.value("expiry").toString();
     last_free_underlying_ = state.value("free_underlying").toString();
+    us_options_ok_ = state.value("us_options").toBool();
     if (last_free_underlying_.isEmpty() && last_broker_ == fno_free_source())
         last_free_underlying_ = last_underlying_;
     // Sessions saved before the free chain took plain tickers stored "^SPX".
@@ -483,13 +532,14 @@ void ChainSubTab::retranslateUi() {
     // The designed pages carry state-dependent text that is rebuilt on the next state
     // change; the source names in the picker follow on the next screen show. The
     // FnoHeaderBar child retranslates itself.
+    label_basket_bar();
     if (free_bar_label_)
         free_bar_label_->setText(tr("UNDERLYING"));
     if (free_chips_label_)
         free_chips_label_->setText(tr("QUICK PICKS"));
     if (free_box_) {
         free_box_->set_placeholder(tr("Any US stock, ETF or index"));
-        free_box_->setToolTip(tr("Search any US-listed stock, ETF or index with listed options (delayed Cboe "
+        free_box_->setToolTip(tr("Search any US-listed stock, ETF or index with listed options (delayed "
                                  "quotes). Enter also tries a ticker the search does not know, e.g. XSP or DJX."));
     }
     for (QPushButton* chip : free_chips_)
@@ -513,7 +563,7 @@ void ChainSubTab::on_underlying_changed(const QString& underlying) {
         if (is_visible_)
             start_free_fetch(false);
         else
-            show_loading(tr("Loading the delayed %1 option chain (Cboe)…").arg(underlying));
+            show_loading(tr("Loading the delayed %1 option chain…").arg(underlying));
     } else {
         rebuild_expiries_for_underlying(source, underlying, /*keep_selection*/ true);
     }
@@ -709,7 +759,7 @@ void ChainSubTab::rebuild_picker_for_broker(const QString& broker_id, bool keep_
         });
         return;
     }
-    auto unders = OptionChainService::instance().list_underlyings(broker_id);
+    auto unders = OptionChainService::instance().list_underlyings(broker_id, /*with_bse*/ true);
     LOG_DEBUG("FnoChain", QString("list_underlyings('%1') → %2 items").arg(broker_id).arg(unders.size()));
     if (unders.isEmpty()) {
         header_->set_underlyings({});
@@ -884,6 +934,7 @@ void ChainSubTab::resubscribe() {
         // has never loaded gets the error screen.
         if (self->holds_rows_for(topic)) {
             LOG_WARN("FnoChain", QString("Refresh failed for %1 — keeping last snapshot: %2").arg(topic, err));
+            self->header_->set_refresh_error(err);
             return;
         }
         self->show_error(ChainSubTab::tr("Chain unavailable"),
@@ -944,7 +995,7 @@ void ChainSubTab::rebuild_picker_for_free_source(bool keep_selection) {
     if (is_visible_)
         start_free_fetch(false);
     else
-        show_loading(tr("Loading the delayed %1 option chain (Cboe)…").arg(prefer));
+        show_loading(tr("Loading the delayed %1 option chain…").arg(prefer));
 }
 
 void ChainSubTab::cancel_free_fetch() {
@@ -959,6 +1010,10 @@ void ChainSubTab::start_free_fetch(bool force) {
     const QString symbol = header_->underlying().trimmed();
     if (symbol.isEmpty()) {
         rebuild_picker_for_free_source(true);
+        return;
+    }
+    if (!us_options_ok_ && !fincept::core::market::uncovered_option_market().isEmpty()) {
+        show_not_covered();
         return;
     }
     // One fetch per symbol at a time: the screen's and this page's show both ask.
@@ -987,7 +1042,7 @@ void ChainSubTab::start_free_fetch(bool force) {
                            FreeOptionChainService::key_of(table_->chain_model()->chain().underlying) ==
                                FreeOptionChainService::key_of(symbol);
     if (!on_screen)
-        show_loading(tr("Loading the delayed %1 option chain (Cboe)…").arg(symbol));
+        show_loading(tr("Loading the delayed %1 option chain…").arg(symbol));
     // The sibling tabs follow the free series from now on (broker publishes are not it).
     OptionChainService::instance().set_focus_topic(
         OptionChainService::instance().chain_topic(fno_free_source(), symbol, header_->expiry()));
@@ -1034,6 +1089,63 @@ void ChainSubTab::start_free_fetch(bool force) {
             self->apply_free_expiries();
             self->render_free_expiry();
         });
+}
+
+void ChainSubTab::show_not_covered() {
+    if (free_box_)
+        free_box_->set_text(QString()); // no US ticker stands for the user's market
+    fincept::ui::EmptyState::Spec s;
+    s.glyph = QStringLiteral("◇");
+    s.glyph_tone = fincept::ui::EmptyState::Tone::Accent;
+    s.title = tr("Options of %1 are not covered yet").arg(fincept::core::market::uncovered_option_market());
+    s.message = tr("The terminal has the option chains of the United States (free, delayed by about 15 minutes) and, "
+                   "through an Indian broker account, of India.");
+    s.primary = tr("OPEN US OPTIONS");
+    s.primary_tooltip = tr("Delayed quotes for US options (Cboe or Yahoo Finance) — no broker or key needed");
+    s.illustration = true;
+    s.illustration_shape = fincept::ui::LoadingSkeleton::Shape::Table;
+    const std::function<void()> open_us = [this]() {
+        us_options_ok_ = true;
+        sync_free_bar();
+        start_free_fetch(false);
+    };
+    // This screen's legs, lots and currency are India's and the US's; the home exchange's chains are in Derivatives.
+    using fincept::services::options::ExchangeOptionsService;
+    auto& exchanges = ExchangeOptionsService::instance();
+    const QString home = ExchangeOptionsService::home_country();
+    if (!home.isEmpty() && exchanges.underlyings_now(home)) {
+        s.title = tr("Options of %1 are in Derivatives").arg(fincept::core::market::uncovered_option_market());
+        s.message =
+            tr("This screen has the option chains of India (through a broker account) and of the United States. "
+               "Those of your own exchange are in the Derivatives screen, with their volatilities, strategies "
+               "and futures.");
+        s.secondary = s.primary;
+        s.primary = tr("OPEN DERIVATIVES");
+        s.primary_tooltip.clear();
+        show_state(
+            s,
+            []() {
+                EventBus::instance().publish(QStringLiteral("nav.switch_screen"),
+                                             {{QStringLiteral("screen_id"), QStringLiteral("derivatives")}});
+            },
+            open_us);
+        return;
+    }
+    if (!home_options_why_.isEmpty()) {
+        s.note = s.message;
+        s.message = home_options_why_;
+    } else if (!home.isEmpty() && !home_options_asked_) {
+        home_options_asked_ = true;
+        exchanges.underlyings(home, this, [this](const ExchangeOptionsService::UnderlyingsPtr& list) {
+            home_options_asked_ = false;
+            if (!list->ok())
+                home_options_why_ = list->message;
+            if (!us_options_ok_ && header_ && header_->broker_id() == fno_free_source() &&
+                (list->ok() || !home_options_why_.isEmpty()))
+                show_not_covered();
+        });
+    }
+    show_state(s, open_us);
 }
 
 void ChainSubTab::show_free_failure(const QString& symbol, const QString& status, const QString& message) {
@@ -1093,6 +1205,7 @@ void ChainSubTab::choose_free_underlying(const QString& symbol) {
     const QString sym = fno_us_chain_symbol(symbol);
     if (sym.isEmpty() || !header_ || header_->broker_id() != fno_free_source())
         return;
+    us_options_ok_ = true; // a US underlying the user picked
     if (FreeOptionChainService::key_of(sym) == FreeOptionChainService::key_of(header_->underlying())) {
         sync_free_bar();
         // The same symbol again: a page without its chain (a failure) asks again.
@@ -1264,11 +1377,10 @@ void ChainSubTab::render_free_expiry() {
     const QString topic = OptionChainService::instance().chain_topic(chain.broker_id, chain.underlying, chain.expiry);
     OptionChainService::instance().set_focus_topic(topic);
     active_topic_ = topic; // a re-show of the page keeps this chain (showEvent)
-    table_->set_orders_enabled(false, tr("Delayed quotes (Cboe) are for analysis — orders need a broker's live "
+    table_->set_orders_enabled(false, tr("Delayed quotes are for analysis — orders need a broker's live "
                                          "chain (Equity Trading > Accounts)."));
     table_->chain_model()->set_chain(chain);
-    header_->set_delayed_source(free_chain_->source_label.isEmpty() ? tr("Cboe delayed quotes")
-                                                                    : free_chain_->source_label);
+    header_->set_delayed_source(free_chain_->source_label.isEmpty() ? tr("delayed quotes") : free_chain_->source_label);
     header_->update_from_chain(chain);
     // The other sub-tabs get the chain before the "ready" status, so none of them
     // flashes its "needs a chain" page in between.
@@ -1351,7 +1463,7 @@ void ChainSubTab::show_requirement(const fincept::ui::RequirementStatus& status,
     std::function<void()> secondary;
     if (offer_free) {
         s.secondary = tr("USE FREE US CHAIN");
-        s.secondary_tooltip = tr("Cboe delayed quotes for US options — no broker or key needed");
+        s.secondary_tooltip = tr("Delayed quotes for US options (Cboe or Yahoo Finance) — no broker or key needed");
         secondary = [this]() { use_free_source(); };
     }
     show_state(s, std::move(primary), std::move(secondary));
@@ -1379,7 +1491,7 @@ void ChainSubTab::on_order_requested(qint64 token, double strike, bool is_call, 
     if (broker == fno_free_source()) {
         // Delayed US quotes are never an order source (no broker, no live price).
         QMessageBox::information(this, tr("Place Order"),
-                                 tr("These are delayed US option quotes (Cboe) for analysis. Orders need a broker's "
+                                 tr("These are delayed US option quotes for analysis. Orders need a broker's "
                                     "live chain — connect one in Equity Trading > Accounts and pick it as the "
                                     "source."));
         return;
@@ -1436,50 +1548,15 @@ void ChainSubTab::on_order_requested(qint64 token, double strike, bool is_call, 
         return;
     }
 
-    // Broker-native symbol/exchange. Fyers chain symbols are already native
-    // ("NSE:...CE") and pass straight through place_order's to_fyers_sym; other
-    // brokers map via InstrumentService (normalized symbol → brsymbol/brexchange).
-    QString order_symbol = sym;
-    QString order_exchange = QStringLiteral("NFO");
-    if (auto inst = InstrumentService::instance().find(sym, QStringLiteral("NFO"), broker)) {
-        if (!inst->brsymbol.isEmpty())
-            order_symbol = inst->brsymbol;
-        if (!inst->brexchange.isEmpty())
-            order_exchange = inst->brexchange;
-        if (inst->lot_size > 0)
-            lot = inst->lot_size;
-    }
-    // Fyers' options-chain-v3 omits lot size (chain row lot is 0) and its
-    // "NSE:...CE" symbol won't match the master's normalized key — so backfill
-    // the lot from the underlying's NFO instruments (all share one lot size).
-    if (lot <= 0) {
-        const auto insts = InstrumentService::instance().find_options_for_underlying(
-            broker, header_->underlying(), header_->expiry(), QStringLiteral("NFO"));
-        for (const auto& in : insts) {
-            if (in.lot_size > 0) {
-                lot = in.lot_size;
-                break;
-            }
-        }
-    }
+    // The app's name of the contract, on paper and live: the paper book nets by it, and the
+    // broker's adapter translates it.
+    const auto contract = fincept::services::options::order_contract(broker, sym, chain.exchange);
+    const double tick = contract.tick;
+    if (contract.lot_size > 0)
+        lot = contract.lot_size;
     if (lot <= 0) {
         QMessageBox::warning(this, tr("Place Order"), tr("Could not resolve the lot size for %1.").arg(sym));
         return;
-    }
-
-    // Canonical bare symbol for the quote/position layer (matches the equity
-    // convention + the WS-published symbol): strip the "NSE:" exchange prefix and
-    // any segment suffix. Paper positions are stored under this so they mark to
-    // market against the live broker quote feed (broker:<id>:<acct>:quote:<bare>).
-    QString bare_sym = order_symbol;
-    if (const int c = bare_sym.indexOf(QLatin1Char(':')); c >= 0)
-        bare_sym = bare_sym.mid(c + 1);
-    for (const auto& suf :
-         {QStringLiteral("-CE"), QStringLiteral("-PE"), QStringLiteral("-FUT"), QStringLiteral("-EQ")}) {
-        if (bare_sym.endsWith(suf)) {
-            bare_sym.chop(int(suf.size()));
-            break;
-        }
     }
 
     const BrokerAccount acct = AccountManager::instance().get_account(account_id);
@@ -1522,9 +1599,10 @@ void ChainSubTab::on_order_requested(qint64 token, double strike, bool is_call, 
     form->addRow(QString(), qty_label);
 
     auto* px_spin = new QDoubleSpinBox(&dlg);
-    px_spin->setRange(0.05, 1.0e8);
+    px_spin->setRange(tick, 1.0e8);
     px_spin->setDecimals(2);
-    px_spin->setValue(ltp > 0 ? ltp : 0.05);
+    px_spin->setSingleStep(tick);
+    px_spin->setValue(ltp > 0 ? ltp : tick);
     px_spin->setAccessibleName(tr("Limit price per share"));
     // The ticket names its currency: the chain's (an Indian broker's NSE chain: rupees).
     const QString ticket_ccy = fno_chain_ccy(broker);
@@ -1564,7 +1642,22 @@ void ChainSubTab::on_order_requested(qint64 token, double strike, bool is_call, 
         cancel->setDefault(true);
         ok->setAutoDefault(false);
     }
-    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, [&dlg, type_combo, px_spin, tick]() {
+        const double px = px_spin->value();
+        if (type_combo->currentIndex() == 1 && !fincept::services::options::chain_math::on_tick(px, tick)) {
+            // The exchange would reject it. The price is the user's: not changed behind their back.
+            const auto text = [](double v) { return QLocale().toString(v, 'f', 2); };
+            QMessageBox::warning(
+                &dlg, tr("Limit price"),
+                tr("This contract trades in steps of %1, so %2 would be rejected. The nearest prices "
+                   "are %3 and %4.")
+                    .arg(text(tick), text(px), text(std::floor(px / tick) * tick), text(std::ceil(px / tick) * tick)));
+            px_spin->setFocus();
+            px_spin->selectAll();
+            return;
+        }
+        dlg.accept();
+    });
     connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
     form->addRow(buttons);
 
@@ -1600,10 +1693,8 @@ void ChainSubTab::on_order_requested(qint64 token, double strike, bool is_call, 
 
     const bool is_market = (type_combo->currentIndex() == 0);
     UnifiedOrder order;
-    // Live placement needs the broker-native symbol; paper stores the bare symbol
-    // so the position marks to market against the live quote feed.
-    order.symbol = is_paper ? bare_sym : order_symbol;
-    order.exchange = order_exchange;
+    order.symbol = contract.symbol;
+    order.exchange = contract.exchange;
     order.side = is_buy ? OrderSide::Buy : OrderSide::Sell;
     order.order_type = is_market ? OrderType::Market : OrderType::Limit;
     order.quantity = double(lots_spin->value()) * double(lot);
@@ -1645,7 +1736,8 @@ void ChainSubTab::on_order_requested(qint64 token, double strike, bool is_call, 
         if (result.success)
             QMessageBox::information(this, tr("Place Order"), tr("Order placed: %1").arg(result.order_id));
         else
-            QMessageBox::warning(this, tr("Place Order"), tr("Order failed: %1").arg(result.message));
+            QMessageBox::warning(this, tr("Place Order"),
+                                 tr("Order failed: %1").arg(i18n::message_text(result.message)));
     };
 
     if (is_paper) {
@@ -1685,7 +1777,7 @@ void ChainSubTab::on_order_requested(qint64 token, double strike, bool is_call, 
                                              ChainSubTab::tr("Order placed: %1").arg(result.order_id));
                 else
                     QMessageBox::warning(self, ChainSubTab::tr("Place Order"),
-                                         ChainSubTab::tr("Order failed: %1").arg(result.message));
+                                         ChainSubTab::tr("Order failed: %1").arg(i18n::message_text(result.message)));
             },
             Qt::QueuedConnection);
     });

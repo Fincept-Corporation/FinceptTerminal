@@ -37,9 +37,8 @@ QColor GroupBadge::color_for_group(SymbolGroup g) {
 
 void GroupBadge::set_group_silent(SymbolGroup g) {
     group_ = g;
-    const QString state =
-        (g == SymbolGroup::None) ? QStringLiteral("Unlinked") : SymbolGroupRegistry::instance().name(g);
-    setToolTip(QStringLiteral("Symbol link group: %1\nClick to cycle • Right-click for menu").arg(state));
+    const QString state = (g == SymbolGroup::None) ? tr("Unlinked") : SymbolGroupRegistry::instance().name(g);
+    setToolTip(tr("Symbol link group: %1\nClick to cycle • Right-click for menu").arg(state));
     update();
 }
 
@@ -56,7 +55,7 @@ void GroupBadge::contextMenuEvent(QContextMenuEvent* e) {
     auto& registry = SymbolGroupRegistry::instance();
     QMenu menu(this);
 
-    auto* unlink = menu.addAction("Unlink");
+    auto* unlink = menu.addAction(tr("Unlink"));
     unlink->setEnabled(group_ != SymbolGroup::None);
     connect(unlink, &QAction::triggered, this, [this]() { emit group_change_requested(SymbolGroup::None); });
 
@@ -96,7 +95,7 @@ void GroupBadge::contextMenuEvent(QContextMenuEvent* e) {
             SymbolGroupRegistry::instance().set_name(target, name);
     });
 
-    auto* recolor = menu.addAction(QStringLiteral("Change Colour for %1…").arg(registry.name(target)));
+    auto* recolor = menu.addAction(tr("Change colour of %1…").arg(registry.name(target)));
     connect(recolor, &QAction::triggered, this, [self, target]() {
         if (!self)
             return;
@@ -115,7 +114,7 @@ void GroupBadge::contextMenuEvent(QContextMenuEvent* e) {
         r.set_enabled(target, !r.enabled(target));
     });
 
-    auto* reset = menu.addAction(QStringLiteral("Reset %1 to Defaults").arg(symbol_group_letter(target)));
+    auto* reset = menu.addAction(tr("Reset %1 to its defaults").arg(symbol_group_letter(target)));
     connect(reset, &QAction::triggered, this, [target]() { SymbolGroupRegistry::instance().reset_to_default(target); });
 
     menu.exec(e->globalPos());

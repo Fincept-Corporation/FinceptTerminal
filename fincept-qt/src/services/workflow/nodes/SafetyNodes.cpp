@@ -1,9 +1,13 @@
 #include "services/workflow/nodes/SafetyNodes.h"
 
+#include "core/market/InstrumentCurrency.h"
 #include "services/markets/FxRateService.h"
+#include "services/workflow/ExchangeClock.h"
 #include "services/workflow/NodeRegistry.h"
+#include "services/workflow/WorkflowGate.h"
 #include "ui/formatting/NumberFormat.h"
 
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -53,6 +57,25 @@ QString money_text(double v, const QString& ccy) {
     return fincept::ui::formatting::money(v, ccy);
 }
 
+// A problem with one size check, naming the order it is about ("Buy AAPL: ...") when the gate
+// stands in front of one: the numbers are then the order node's, not the payload's.
+QString about_order(const wf_gate::SizeCheck& c, const QString& problem) {
+    return c.order.isEmpty() ? problem : QStringLiteral("%1: %2").arg(c.order, problem);
+}
+
+// The price a check could not find: the payload has none, or it is about another symbol.
+QString no_price_text(const wf_gate::SizeCheck& c) {
+    return c.in_payload ? QStringLiteral("Cannot verify position size — missing price")
+                        : QCoreApplication::translate("SafetyNodes",
+                                                      "Cannot verify position size — the data has no price for %1")
+                              .arg(c.symbol);
+}
+
+// The currency a check's price is quoted in.
+QString price_currency(const wf_gate::SizeCheck& c, const QString& payload_ccy) {
+    return c.in_payload ? payload_ccy : core::market::currency_for_symbol(c.symbol, c.exchange);
+}
+
 } // namespace safety_nodes_detail
 
 // accent_color: node-category identity colours, written for the dark theme;
@@ -61,7 +84,9 @@ void register_safety_nodes(NodeRegistry& registry) {
 
     // ── Risk Check ────────────────────────────────────────────────
     // Input: { symbol, quantity, price, portfolio_value, volatility }
-    // Checks position size % and volatility against thresholds.
+    // Checks position size % and volatility against thresholds. The size is the one the
+    // order nodes behind the gate will send ("_orders", from the executor): an order node
+    // sends its own Quantity, so checking only the payload's let 500 shares pass as 5.
     registry.register_type({
         .type_id = "safety.risk_check",
         .display_name = "Risk Check",
@@ -84,14 +109,13 @@ void register_safety_nodes(NodeRegistry& registry) {
         .execute =
             [](const QJsonObject& params, const QVector<QJsonValue>& inputs,
                std::function<void(bool, QJsonValue, QString)> cb) {
+                namespace snd = safety_nodes_detail;
                 auto data = inputs.isEmpty() ? QJsonValue{} : inputs[0];
                 QJsonObject trade = data.isObject() ? data.toObject() : QJsonObject{};
 
                 double max_pos_pct = params.value("max_position_pct").toDouble(5.0);
                 double max_vol = params.value("max_volatility").toDouble(0.5);
 
-                double quantity = trade.value("quantity").toDouble(0);
-                double price = trade.value("price").toDouble(0);
                 double portfolio_value = trade.value("portfolio_value").toDouble(0);
                 double volatility = trade.value("volatility").toDouble(0);
 
@@ -101,21 +125,26 @@ void register_safety_nodes(NodeRegistry& registry) {
                 // missing: a risk gate that can't evaluate its rule because the
                 // upstream portfolio_value/price is absent must not wave the
                 // trade through. The old code skipped the check (fail-open).
-                // The quantity must be in the payload too: a missing quantity read as 0
-                // shares = 0% of the portfolio, so the gate passed whatever the order
-                // node downstream was about to send.
-                if (portfolio_value <= 0 || price <= 0 || quantity <= 0) {
-                    failures << QString("Cannot verify position size — missing %1")
-                                    .arg(portfolio_value <= 0 ? QStringLiteral("portfolio_value")
-                                         : price <= 0         ? QStringLiteral("price")
-                                                              : QStringLiteral("quantity"));
-                } else {
-                    double position_value = quantity * price;
-                    double position_pct = (position_value / portfolio_value) * 100.0;
-                    if (position_pct > max_pos_pct)
-                        failures << QString("Position size %1% exceeds max %2%")
-                                        .arg(position_pct, 0, 'f', 2)
-                                        .arg(max_pos_pct, 0, 'f', 2);
+                // The quantity must be known too: a missing quantity read as 0 shares = 0% of
+                // the portfolio, so the gate passed whatever the order node was about to send.
+                const auto checks = wf_gate::size_checks(trade, params.value("_orders").toArray());
+                for (const wf_gate::SizeCheck& c : checks) {
+                    if (portfolio_value <= 0) {
+                        failures << QStringLiteral("Cannot verify position size — missing portfolio_value");
+                        break; // the same for every order
+                    }
+                    if (c.price <= 0) {
+                        failures << snd::about_order(c, snd::no_price_text(c));
+                    } else if (c.quantity <= 0) {
+                        failures << snd::about_order(c,
+                                                     QStringLiteral("Cannot verify position size — missing quantity"));
+                    } else {
+                        const double position_pct = c.quantity * c.price / portfolio_value * 100.0;
+                        if (position_pct > max_pos_pct)
+                            failures << snd::about_order(c, QString("Position size %1% exceeds max %2%")
+                                                                .arg(position_pct, 0, 'f', 2)
+                                                                .arg(max_pos_pct, 0, 'f', 2));
+                    }
                 }
 
                 if (volatility > 0 && volatility > max_vol)
@@ -207,7 +236,7 @@ void register_safety_nodes(NodeRegistry& registry) {
     });
 
     // ── Position Size Limit ───────────────────────────────────────
-    // Input: { quantity, price }
+    // Input: { quantity, price }. Like Risk Check it looks at the orders behind it ("_orders").
     registry.register_type({
         .type_id = "safety.position_size_limit",
         .display_name = "Position Size Limit",
@@ -238,25 +267,33 @@ void register_safety_nodes(NodeRegistry& registry) {
 
                 double max_shares = params.value("max_shares").toDouble(1000);
                 double max_value = params.value("max_value").toDouble(50000);
-                double quantity = obj.value("quantity").toDouble(0);
-                double price = obj.value("price").toDouble(0);
-                double trade_val = quantity * price; // in the price's currency as quoted (pence for GBp)
-                const QString data_ccy = snd::payload_currency(obj);
                 const QString limit_ccy = params.value("limits_currency").toString().trimmed().toUpper();
-                const QString unit = limit_ccy.isEmpty() ? data_ccy : limit_ccy;
 
                 QStringList failures;
-                if (quantity <= 0)
-                    failures << QStringLiteral("Cannot verify position size — upstream data has no quantity");
-                if (quantity > max_shares)
-                    failures << QString("Quantity %1 exceeds max %2").arg(quantity).arg(max_shares);
-                if (price > 0) {
+                const auto checks = wf_gate::size_checks(obj, params.value("_orders").toArray());
+                for (const wf_gate::SizeCheck& c : checks) {
+                    if (c.quantity <= 0)
+                        failures << snd::about_order(
+                            c, QStringLiteral("Cannot verify position size — upstream data has no quantity"));
+                    if (c.quantity > max_shares)
+                        failures << snd::about_order(
+                            c, QString("Quantity %1 exceeds max %2").arg(c.quantity).arg(max_shares));
+                    if (c.price <= 0) {
+                        // The value limit was skipped without a price, and the gate said "passed".
+                        failures << snd::about_order(c, snd::no_price_text(c));
+                        continue;
+                    }
+                    const double trade_val = c.quantity * c.price; // as quoted (pence for GBp)
+                    const QString ccy = snd::price_currency(c, snd::payload_currency(obj));
+                    const QString unit = limit_ccy.isEmpty() ? ccy : limit_ccy;
                     QString why;
-                    if (const auto v = snd::in_limit_currency(trade_val, data_ccy, limit_ccy, &why); !v)
-                        failures << QString("Cannot verify the max value in %1 — %2").arg(limit_ccy, why);
+                    if (const auto v = snd::in_limit_currency(trade_val, ccy, limit_ccy, &why); !v)
+                        failures << snd::about_order(
+                            c, QString("Cannot verify the max value in %1 — %2").arg(limit_ccy, why));
                     else if (*v > max_value)
-                        failures << QString("Trade value %1 exceeds max %2")
-                                        .arg(snd::money_text(*v, unit), snd::money_text(max_value, unit));
+                        failures << snd::about_order(
+                            c, QString("Trade value %1 exceeds max %2")
+                                   .arg(snd::money_text(*v, unit), snd::money_text(max_value, unit)));
                 }
 
                 bool passed = failures.isEmpty();
@@ -278,7 +315,7 @@ void register_safety_nodes(NodeRegistry& registry) {
         .type_id = "safety.trading_hours",
         .display_name = "Trading Hours Check",
         .category = "Safety",
-        .description = "Validate trade is within regular exchange hours (local time, DST-aware; holidays not checked)",
+        .description = "Validate trade is within regular exchange hours (local time, half days and holidays included)",
         .icon_text = "!",
         .accent_color = "#dc2626",
         .version = 2,
@@ -290,7 +327,7 @@ void register_safety_nodes(NodeRegistry& registry) {
             },
         .parameters =
             {
-                {"exchange", "Exchange", "select", "NYSE", {"NYSE", "NASDAQ", "LSE", "TSE", "NSE", "BSE"}, ""},
+                {"exchange", "Exchange", "select", "NYSE", exchange_clock::options(), ""},
                 {"allow_premarket", "Allow Pre-Market", "boolean", false, {}, ""},
             },
         .execute =
@@ -302,48 +339,23 @@ void register_safety_nodes(NodeRegistry& registry) {
                 QString exchange = params.value("exchange").toString("NYSE");
                 bool allow_premarket = params.value("allow_premarket").toBool(false);
 
-                // Evaluate in the exchange's own time zone. The old fixed UTC windows ignored
-                // daylight saving: for half the year NYSE was "closed" for its first hour and
-                // "open" for an hour after the 16:00 ET close.
-                struct Session {
-                    const char* tz;
-                    int pre_open; // minutes after local midnight
-                    int open;
-                    int close;
-                    int lunch_start; // -1 = no lunch break
-                    int lunch_end;
-                };
-                Session ses{"America/New_York", 4 * 60, 9 * 60 + 30, 16 * 60, -1, -1}; // NYSE / NASDAQ
-                if (exchange == "LSE")
-                    ses = {"Europe/London", 7 * 60 + 50, 8 * 60, 16 * 60 + 30, -1, -1};
-                else if (exchange == "TSE")
-                    ses = {"Asia/Tokyo", 8 * 60, 9 * 60, 15 * 60 + 30, 11 * 60 + 30, 12 * 60 + 30};
-                else if (exchange == "NSE" || exchange == "BSE")
-                    ses = {"Asia/Kolkata", 9 * 60, 9 * 60 + 15, 15 * 60 + 30, -1, -1};
-
-                const QTimeZone tz(QByteArray(ses.tz));
+                // The terminal's exchange calendar: local time with daylight saving, lunch breaks, half
+                // days and holidays. An exchange without a calendar counts as closed.
                 const QDateTime utc_now = QDateTime::currentDateTimeUtc();
-                const QDateTime local = tz.isValid() ? utc_now.toTimeZone(tz) : utc_now;
-                const int minute = local.time().hour() * 60 + local.time().minute();
-                const int dow = local.date().dayOfWeek(); // 1=Mon, 7=Sun
-                const bool is_weekend = (dow == 6 || dow == 7);
+                const exchange_clock::Reading now = exchange_clock::read(exchange, utc_now);
+                const bool is_open = now.state == QLatin1String("regular") ||
+                                     (allow_premarket && now.state == QLatin1String("pre_market"));
 
-                const bool in_lunch = ses.lunch_start >= 0 && minute >= ses.lunch_start && minute < ses.lunch_end;
-                const bool in_regular = !is_weekend && minute >= ses.open && minute < ses.close && !in_lunch;
-                const bool in_premarket = !is_weekend && minute >= ses.pre_open && minute < ses.open;
-                const bool is_open = tz.isValid() && (in_regular || (allow_premarket && in_premarket));
-
-                obj["local_time"] = local.toString("yyyy-MM-dd HH:mm");
-                obj["time_zone"] = QString::fromLatin1(ses.tz);
+                obj["local_time"] = now.local_time;
+                obj["time_zone"] = now.time_zone;
                 obj["utc_time"] = utc_now.toString("HH:mm");
-                obj["session_type"] = in_regular     ? "regular"
-                                      : in_premarket ? "pre_market"
-                                      : in_lunch     ? "lunch_break"
-                                                     : "closed";
-                obj["holidays_checked"] = false; // exchange holidays are not known to this gate
-                if (!tz.isValid())
-                    obj["error"] = QStringLiteral("Time zone %1 unavailable — treated as closed")
-                                       .arg(QString::fromLatin1(ses.tz));
+                obj["session_type"] = now.known ? now.state : QStringLiteral("closed");
+                obj["holidays_checked"] = now.holidays_checked;
+                if (!now.holiday.isEmpty())
+                    obj["holiday"] = now.holiday;
+                if (!now.known)
+                    obj["error"] =
+                        QStringLiteral("Exchange %1 has no trading calendar — treated as closed").arg(exchange);
                 obj["market_open"] = is_open;
                 obj["exchange"] = exchange;
                 // Route: output_open = true branch, output_closed = false branch

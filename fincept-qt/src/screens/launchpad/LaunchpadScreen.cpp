@@ -1,5 +1,6 @@
 #include "screens/launchpad/LaunchpadScreen.h"
 
+#include "app/LeaveTerminal.h"
 #include "app/TerminalShell.h"
 #include "app/WindowFrame.h"
 #include "core/config/ProfileManager.h"
@@ -14,8 +15,10 @@
 #include "storage/repositories/SettingsRepository.h"
 #include "storage/workspace/WorkspaceDb.h"
 #include "storage/workspace/WorkspaceSnapshotRing.h"
+#include "ui/notifications/NotificationService.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/EnterprisePromo.h"
+#include "ui/workspace/LayoutPrompts.h"
 
 #include <QApplication>
 #include <QCloseEvent>
@@ -404,6 +407,10 @@ void LaunchpadScreen::closeEvent(QCloseEvent* event) {
     // use hide() and never enter here. Treat every close as a user quit so
     // the app actually exits — otherwise lastWindowClosed re-surfaces this
     // window in an unkillable loop.
+    if (!may_leave_terminal(this)) {
+        event->ignore();
+        return;
+    }
     LOG_INFO(kLaunchpadTag, "User closed Launchpad — quitting");
     event->accept();
     QCoreApplication::quit();
@@ -414,7 +421,8 @@ void LaunchpadScreen::on_new_window() {
     // placement so the window lands somewhere visible.
     LOG_DEBUG(kLaunchpadTag, "New Window button clicked");
     hide();
-    WindowCycler::instance().new_window_on_next_monitor();
+    if (!WindowCycler::instance().new_window_on_next_monitor())
+        surface(); // no monitor was picked: this is the only window there is
 }
 
 void LaunchpadScreen::on_switch_profile() {
@@ -472,7 +480,7 @@ void LaunchpadScreen::on_switch_profile() {
         this, tr("Switch Profile"),
         tr("Switch to profile \"%1\"?\n\nFincept Terminal will restart.").arg(target),
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (reply != QMessageBox::Yes)
+    if (reply != QMessageBox::Yes || !may_leave_terminal(this))
         return;
 
     // Process-level switch today (set_active + relaunch). In-process switch
@@ -502,33 +510,25 @@ void LaunchpadScreen::on_open_layout() {
     if (id_str.isEmpty())
         return;
 
-    LayoutId id = LayoutId::from_string(id_str);
-    auto r = LayoutCatalog::instance().load_workspace(id);
-    if (r.is_err()) {
-        LOG_WARN(kLaunchpadTag, QString("Open Layout failed: %1").arg(QString::fromStdString(r.error())));
-        // Was log-only: the row simply did nothing when double-clicked.
-        QMessageBox::warning(this, tr("Cannot open layout"),
-                             tr("That layout could not be loaded:\n%1").arg(QString::fromStdString(r.error())));
-        return;
-    }
-    const layout::Workspace ws = r.value();
-    LOG_INFO(kLaunchpadTag, QString("Opening layout '%1'").arg(ws.name));
-
+    LOG_INFO(kLaunchpadTag, QString("Opening layout id=%1").arg(id_str));
     hide();
-    // Defer apply via queued connection so the spawned WindowFrame is fully
-    // materialised before WorkspaceShell::apply walks WindowRegistry. If
-    // there are no frames yet (Launchpad-only state), spawn one first.
+    // Queued, so the Launchpad is gone before the layout's windows are built.
     QMetaObject::invokeMethod(
-        this,
-        [ws]() {
-            if (fincept::WindowRegistry::instance().frames().isEmpty()) {
-                auto* fr = new fincept::WindowFrame(fincept::WindowFrame::next_window_id());
-                fr->setAttribute(Qt::WA_DeleteOnClose);
-                fr->show();
-            }
-            layout::WorkspaceShell::apply(ws);
-        },
-        Qt::QueuedConnection);
+        this, [this, id = LayoutId::from_string(id_str)]() { open_layout(id); }, Qt::QueuedConnection);
+}
+
+bool LaunchpadScreen::open_layout(const LayoutId& id) {
+    const auto opened = layout::WorkspaceShell::open(id);
+    if (opened.is_ok())
+        return true;
+    const QString reason = QString::fromStdString(opened.error());
+    LOG_WARN(kLaunchpadTag, QString("Open Layout failed: %1").arg(log_scrub(reason).left(300)));
+    const auto frames = fincept::WindowRegistry::instance().frames();
+    if (frames.isEmpty())
+        surface(); // nothing was opened: choose something else
+    QMessageBox::warning(frames.isEmpty() ? static_cast<QWidget*>(this) : frames.first(), tr("Cannot open layout"),
+                         reason);
+    return !frames.isEmpty();
 }
 
 void LaunchpadScreen::refresh_recent_layouts() {
@@ -541,8 +541,9 @@ void LaunchpadScreen::refresh_recent_layouts() {
     // user wants to see saved/named layouts here, not the snapshot.
     auto r = LayoutCatalog::instance().recent_layouts(/*limit=*/8, /*include_auto=*/false);
     if (r.is_err() || r.value().isEmpty()) {
-        auto* item =
-            new QListWidgetItem(tr("(No saved layouts yet — save one with File ▸ Save Layout As…)"));
+        auto* item = new QListWidgetItem(
+            r.is_err() ? tr("The saved layouts could not be read: %1").arg(QString::fromStdString(r.error()))
+                       : tr("(No saved layouts yet — save one with File ▸ Save Layout As…)"));
         item->setFlags(Qt::NoItemFlags);
         recent_layouts_->addItem(item);
         // Enable the "Open Saved Layout" button if there are any layouts
@@ -556,7 +557,7 @@ void LaunchpadScreen::refresh_recent_layouts() {
     recent_layouts_->setIconSize(QSize(64, 36));
     const QString layouts_dir = ProfilePaths::layouts_dir();
     for (const auto& e : r.value()) {
-        auto* item = new QListWidgetItem(QString("%1  (%2)").arg(e.name, e.kind));
+        auto* item = new QListWidgetItem(ui::LayoutPrompts::row_text(e));
         item->setData(Qt::UserRole, e.id.to_string());
         if (!e.thumbnail_path.isEmpty()) {
             const QString abs = layouts_dir + "/" + e.thumbnail_path;
@@ -580,14 +581,16 @@ void LaunchpadScreen::on_continue() {
     QMetaObject::invokeMethod(
         this,
         []() {
-            const int n = layout::WorkspaceShell::load_last_or_default();
-            if (n == 0) {
-                // Fallback: nothing was restored (bad state, deleted files).
-                // Spawn an empty frame so the user isn't left with no window.
-                auto* w = new fincept::WindowFrame(fincept::WindowFrame::next_window_id());
-                w->setAttribute(Qt::WA_DeleteOnClose);
-                w->show();
-            }
+            if (layout::WorkspaceShell::continue_last_session() > 0)
+                return;
+            // Fallback: nothing was restored (bad state, deleted files).
+            // Spawn an empty frame so the user isn't left with no window.
+            auto* w = new fincept::WindowFrame(fincept::WindowFrame::next_window_id());
+            w->setAttribute(Qt::WA_DeleteOnClose);
+            w->show();
+            ui::ToastService::instance().post(ui::ToastService::Severity::Warning,
+                                              tr("The last session could not be opened again. This is a new window."),
+                                              QStringLiteral("layout"));
         },
         Qt::QueuedConnection);
 }
@@ -600,7 +603,7 @@ void LaunchpadScreen::on_template_picked(const QString& persona_id) {
     if (template_picker_)
         template_picker_->setEnabled(false);
     LOG_INFO(kLaunchpadTag, QString("Template picked: %1").arg(persona_id));
-    layout::Workspace ws = layout::LayoutTemplates::make(persona_id);
+    const layout::Workspace ws = layout::LayoutTemplates::make(persona_id);
     auto sr = LayoutCatalog::instance().save_workspace(ws);
     if (sr.is_err()) {
         LOG_WARN(kLaunchpadTag,
@@ -613,40 +616,25 @@ void LaunchpadScreen::on_template_picked(const QString& persona_id) {
             template_picker_->setEnabled(true); // let the user pick another / retry
         return;
     }
-    // save_workspace mints a fresh id if one wasn't set; pull the saved id
-    // so the WorkspaceShell::apply path pins the right layout.
-    ws.id = sr.value();
-
     hide();
     const bool first_run_tour = !OnboardingTour::has_been_seen();
     QMetaObject::invokeMethod(
         this,
-        [ws, first_run_tour]() {
-            fincept::WindowFrame* anchor = nullptr;
-            if (fincept::WindowRegistry::instance().frames().isEmpty()) {
-                anchor = new fincept::WindowFrame(fincept::WindowFrame::next_window_id());
-                anchor->setAttribute(Qt::WA_DeleteOnClose);
-                anchor->show();
-            } else {
-                anchor = fincept::WindowRegistry::instance().frames().first();
-            }
-            layout::WorkspaceShell::apply(ws);
-
+        [this, id = sr.value(), first_run_tour]() {
             // Phase 9 / decision 10.10: kick off the tour after a fresh
             // template pick on first run. Defer one tick so the frame's
             // panels have laid out first — the tour parents itself to
             // `anchor` so it appears centred over the frame, not behind it.
-            if (first_run_tour && anchor) {
-                QPointer<fincept::WindowFrame> guard(anchor);
-                QMetaObject::invokeMethod(
-                    anchor,
-                    [guard]() {
-                        if (!guard)
-                            return;
-                        OnboardingTour::show_for(guard.data());
-                    },
-                    Qt::QueuedConnection);
-            }
+            if (!open_layout(id) || !first_run_tour)
+                return;
+            QPointer<fincept::WindowFrame> anchor(fincept::WindowRegistry::instance().frames().first());
+            QMetaObject::invokeMethod(
+                anchor.data(),
+                [anchor]() {
+                    if (anchor)
+                        OnboardingTour::show_for(anchor.data());
+                },
+                Qt::QueuedConnection);
         },
         Qt::QueuedConnection);
 }
@@ -685,8 +673,10 @@ void LaunchpadScreen::refresh_crash_banner() {
         return;
     // The shell latches the answer at boot — using needs_recovery() directly
     // would false-positive within the first minute (latest auto-snapshot
-    // catches up to the marker).
-    crash_banner_->setVisible(TerminalShell::instance().started_after_crash());
+    // catches up to the marker). Once this session's windows were set up,
+    // "Continue" goes on from them, not from before the crash.
+    crash_banner_->setVisible(TerminalShell::instance().started_after_crash() &&
+                              !layout::WorkspaceShell::is_arranged());
 }
 
 void LaunchpadScreen::refresh_continue_visibility() {

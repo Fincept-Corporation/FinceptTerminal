@@ -3,6 +3,8 @@
 
 #include "services/agent_tasks/RunTemplates.h"
 
+#include "core/market/MarketProfile.h"
+
 #include <QCoreApplication>
 #include <QDate>
 #include <QJsonArray>
@@ -355,6 +357,16 @@ QVector<RunTemplate> run_templates() {
                           QStringLiteral("Asia-Pacific")};
         region.choice_labels = {rt_tr("Global"), rt_tr("United States"), rt_tr("Europe"), rt_tr("India"),
                                 rt_tr("Asia-Pacific")};
+        // Every other market of the terminal, and the user's own preselected (Global in the US).
+        const auto& home = core::market::MarketProfileStore::instance().current();
+        for (const auto& p : core::market::all_market_profiles()) {
+            if (p.country.isEmpty() || p.id == QLatin1String("US") || p.id == QLatin1String("IN"))
+                continue;
+            region.choices.append(p.name);
+            region.choice_labels.append(core::market::market_profile_name(p));
+        }
+        if (home.id != QLatin1String("US") && region.choices.contains(home.name))
+            region.default_value = home.name;
         t.params = {region, rt_period(QStringLiteral("1d")),
                     rt_param(QStringLiteral("focus"), rt_tr("Extra focus"), TemplateParamType::Text, false, {},
                              rt_tr("Optional, e.g. semiconductors, the yen"))};

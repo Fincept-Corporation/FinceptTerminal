@@ -13,8 +13,9 @@ from datetime import datetime, timedelta
 # safe_call: one akshare call -> {success, data, columns, count} or a plain-English error.
 # run_endpoint_table: the CLI (get_all_endpoints / <endpoint> [field=value ...]) printing one
 # JSON line through fincept_json (NaN -> null) with akshare's own prints kept off stdout.
-from akshare_screen_args import (between_dates, call_first_with_rows, china_today, recent_period_ends,
-                                 recent_weekdays, run_endpoint_table, safe_call)
+from akshare_screen_args import (between_dates, call_first_with_rows, china_today, last_filed_period,
+                                 last_session, recent_period_ends, recent_weekdays, run_endpoint_table,
+                                 safe_call)
 
 try:
     import akshare as ak
@@ -61,7 +62,7 @@ def get_stock_gdfx_free_top_10_em(symbol="000001"):
     """Get top 10 free float shareholders (EastMoney)"""
     return safe_call(ak.stock_gdfx_free_top_10_em, symbol=symbol)
 
-def get_stock_gdfx_holding_analyse_em(date="20231231"):
+def get_stock_gdfx_holding_analyse_em(date=last_filed_period()):
     """Get shareholder holding analysis (EastMoney)"""
     return safe_call(ak.stock_gdfx_holding_analyse_em, date=date)
 
@@ -90,7 +91,7 @@ def get_stock_gdfx_holding_teamwork_em(symbol="000001"):
     """Get shareholder teamwork (EastMoney)"""
     return safe_call(ak.stock_gdfx_holding_teamwork_em, symbol=symbol)
 
-def get_stock_gdfx_free_holding_analyse_em(date="20231231"):
+def get_stock_gdfx_free_holding_analyse_em(date=last_filed_period()):
     """Get free float shareholder analysis (EastMoney)"""
     return safe_call(ak.stock_gdfx_free_holding_analyse_em, date=date)
 
@@ -166,7 +167,7 @@ def get_stock_hold_management_person_em():
     """Get management holding person (EastMoney)"""
     return safe_call(ak.stock_hold_management_person_em)
 
-def get_stock_hold_num_cninfo(date="2024-01-01"):
+def get_stock_hold_num_cninfo(date=last_filed_period("%Y-%m-%d")):
     """Get shareholder number (CNINFO)"""
     return safe_call(ak.stock_hold_num_cninfo, date=date)
 
@@ -238,7 +239,7 @@ def get_stock_gpzy_profile_em():
     """Get equity pledge profile (EastMoney)"""
     return safe_call(ak.stock_gpzy_profile_em)
 
-def get_stock_gpzy_pledge_ratio_em(date="20231231"):
+def get_stock_gpzy_pledge_ratio_em(date=last_session()):
     """Get equity pledge ratio (EastMoney)"""
     return safe_call(ak.stock_gpzy_pledge_ratio_em, date=date)
 

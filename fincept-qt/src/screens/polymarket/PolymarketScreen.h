@@ -99,10 +99,11 @@ class PolymarketScreen : public QWidget, public fincept::screens::IStatefulScree
     void on_ws_connection_changed(bool connected);
 
     // Polymarket-only (PolymarketService) enrichments
-    void on_price_summary_received(const fincept::services::polymarket::PriceSummary& summary);
-    void on_top_holders_received(const QVector<fincept::services::polymarket::TopHolder>& holders);
-    void on_comments_received(const QVector<fincept::services::polymarket::Comment>& comments);
-    void on_related_markets_received(const QVector<fincept::services::polymarket::Market>& markets);
+    void on_price_summary_received(const QString& token_id, const fincept::services::polymarket::PriceSummary& summary);
+    void on_top_holders_received(const QString& condition_id,
+                                 const QVector<fincept::services::polymarket::TopHolder>& holders);
+    void on_comments_received(int event_id, const QVector<fincept::services::polymarket::Comment>& comments);
+    void on_related_markets_received(int event_id, const QVector<fincept::services::polymarket::Market>& markets);
 
     // Kalshi-only enrichments (surfaced via KalshiAdapter-specific signals).
     void on_kalshi_exchange_status(const QJsonObject& status);
@@ -115,11 +116,13 @@ class PolymarketScreen : public QWidget, public fincept::screens::IStatefulScree
 
     // Open-orders blotter.
     void on_open_orders_ready(const QVector<fincept::services::prediction::OpenOrder>& orders);
+    /// Asks the exchange for the account's positions and open orders again.
+    void refresh_account_rows();
     void on_order_refresh_requested(const QString& order_id);
     void on_order_amend_requested(const QString& order_id, const QString& side, double price);
     void on_order_cancel_requested(const QString& order_id);
     void on_orders_cancel_all_requested(const QStringList& order_ids);
-    void on_kalshi_single_order(const QJsonObject& order);
+    void on_kalshi_single_order(const fincept::services::prediction::OpenOrder& order);
     /// Blotter ACCOUNT HISTORY tab asks for a page (Kalshi settlements / fills / orders).
     void on_account_history_requested(const QString& kind, const QString& cursor);
 
@@ -182,6 +185,7 @@ class PolymarketScreen : public QWidget, public fincept::screens::IStatefulScree
     QString active_category_ = "ALL";
     QString active_sort_ = "volume";
     fincept::services::prediction::PredictionMarket selected_market_;
+    QString opening_market_id_; // asked for from the account's rows; shown when its details arrive
     bool has_selection_ = false;
     // Market selected in the previous session (save_state): preferred by the
     // automatic selection once, on the exchange it belonged to.

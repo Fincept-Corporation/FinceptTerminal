@@ -84,9 +84,9 @@ QStringList run_currencies(const QStringList& symbols);
 /// "RELIANCE.NS" -> "^NSEI", "VOD.L" -> "^FTSE", "BTC-USD" -> "BTC-USD"... Empty
 /// when the venue has none in the table (the caller keeps the user's value).
 QString default_benchmark_for(const QString& symbol);
-/// First-launch symbol: the broad index of the user's number-locale territory
-/// ("^NSEI" for en_IN, "^FTSE" for en_GB), "SPY" when there is none.
-QString default_symbol_for_locale();
+/// First-launch symbol: the broad index of the user's market ("^NSEI" in India, "^FTSE" in the
+/// UK, "SPY" in the US), else the listed fund on it.
+QString default_symbol_for_market();
 /// An INDICATIVE short-term risk-free rate in percent for `ccy` (policy-rate
 /// level, rounded), NaN when the currency is not in the table. A starting
 /// value only: the user should enter the current rate for their period.

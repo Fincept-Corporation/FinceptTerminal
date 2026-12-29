@@ -32,6 +32,7 @@
 #include <QPieSeries>
 #include <QPieSlice>
 #include <QTabBar>
+#include <QTimeZone>
 #include <QTreeView>
 #include <QUrl>
 #include <QXYSeries>
@@ -286,7 +287,8 @@ QString read_chart(QChartView* view, const QString& ref, int offset, int limit, 
             const auto pts = xy->points();
             QString head = QStringLiteral("series %1 · %2 points").arg(common::quoted(name)).arg(pts.size());
             if (!pts.isEmpty()) {
-                double lo = pts[0].y(), hi = pts[0].y();
+                double lo = pts[0].y();
+                double hi = lo;
                 for (const QPointF& pt : pts) {
                     lo = std::min(lo, pt.y());
                     hi = std::max(hi, pt.y());
@@ -744,6 +746,9 @@ QStringList web_text_matches(const QString& base, const QString& text, const QSt
 }
 
 QString web_time(qint64 ms, bool with_time) {
+    // A daily candle is stamped with midnight UTC: west of there its local date is the day before.
+    if (!with_time && ms % 86400000 == 0)
+        return QDateTime::fromMSecsSinceEpoch(ms, QTimeZone::utc()).toString(QStringLiteral("yyyy-MM-dd"));
     return QDateTime::fromMSecsSinceEpoch(ms).toString(with_time ? QStringLiteral("yyyy-MM-dd HH:mm")
                                                                  : QStringLiteral("yyyy-MM-dd"));
 }

@@ -19,9 +19,10 @@ Data URL pattern:
 
 Verified dataflows:
   ANN_KPRA            — Policy rate announcements (key rate, overnight lending, reserve)
-  IR                  — Interest rates (NIBOR, NOWA historical, deposit rates)
+  IR                  — Policy rate, overnight lending rate and reserve rate: end of day, and
+                        monthly and annual averages (NIBOR is not among the bank's data)
   SHORT_RATES         — NOWA overnight rate + compounded averages
-  EXR                 — Exchange rates (NOK per foreign currency, business day)
+  EXR                 — Exchange rates (NOK per 1 or, UNIT_MULT 2, per 100 units; business day)
   FINANCIAL_INDICATORS— Financial Conditions Index and indicators
   GOVT_GENERIC_RATES  — Government bond yields by tenor (3M–10Y)
   MONEY_MARKET        — Interbank money market transactions
@@ -33,8 +34,11 @@ import sys
 import json
 import csv
 import io
+import re
 import requests
 import traceback
+
+import fincept_connector as fc
 from typing import Dict, Any, List, Optional
 from datetime import datetime, timezone
 
@@ -47,12 +51,12 @@ DEFAULT_TIMEOUT = 30
 # ---------------------------------------------------------------------------
 
 DATAFLOWS = {
-    "ANN_KPRA":           {"name": "Policy Rate Announcements",             "category": "monetary_policy", "freq": "per decision"},
-    "IR":                 {"name": "Interest Rates (NIBOR, deposit rates)",  "category": "interest_rates",  "freq": "daily/monthly"},
+    "ANN_KPRA":           {"name": "Policy Rate Announcements",             "category": "monetary_policy", "freq": "per decision", "unit": "%"},
+    "IR":                 {"name": "Policy, Overnight Lending and Reserve Rate", "category": "interest_rates", "freq": "daily/monthly", "unit": "%"},
     "SHORT_RATES":        {"name": "NOWA Overnight Rate",                   "category": "interest_rates",  "freq": "daily"},
-    "EXR":                {"name": "Exchange Rates (NOK per foreign CCY)",   "category": "exchange_rates",  "freq": "daily/monthly"},
-    "FINANCIAL_INDICATORS":{"name": "Financial Conditions Index",           "category": "financial",       "freq": "daily"},
-    "GOVT_GENERIC_RATES": {"name": "Government Bond Yields",                "category": "govt_bonds",      "freq": "daily/monthly"},
+    "EXR":                {"name": "Exchange Rates (NOK per foreign CCY)",   "category": "exchange_rates",  "freq": "daily/monthly", "unit": "NOK"},
+    "FINANCIAL_INDICATORS":{"name": "Financial Conditions Index",           "category": "financial",       "freq": "daily", "unit": "Index"},
+    "GOVT_GENERIC_RATES": {"name": "Government Bond Yields",                "category": "govt_bonds",      "freq": "daily/monthly", "unit": "%"},
     "MONEY_MARKET":       {"name": "Money Market Transactions",             "category": "money_market",    "freq": "daily"},
     "FAUCTION":           {"name": "F-Auction (liquidity)",                 "category": "liquidity",       "freq": "per auction"},
 }
@@ -61,7 +65,6 @@ DATAFLOWS = {
 SERIES = {
     "EXR_MAJOR":  "B.USD+EUR+GBP+JPY+SEK+DKK+CHF+CNY.NOK.SP",
     "EXR_ALL":    "B..NOK.SP",
-    "IR_NIBOR":   "M.NIBOR_1W+NIBOR_1M+NIBOR_3M+NIBOR_6M...",
     "GOVT_BONDS": "M.3Y+5Y+10Y.GBON.",
 }
 
@@ -130,10 +133,9 @@ class NorgesBankWrapper:
         """
         Parse Norges Bank SDMX CSV.
 
-        Header row: FREQ;..label..;TENOR;...;TIME_PERIOD;OBS_VALUE
+        Header row: FREQ;Frequency;TENOR;Tenor;...;TIME_PERIOD;OBS_VALUE[;attributes]
         Even-indexed cols are codes, odd-indexed are labels.
-        TIME_PERIOD and OBS_VALUE are always the last two.
-        Returns wide-format keyed on TIME_PERIOD.
+        Returns wide-format keyed on TIME_PERIOD, and plain names of the series from the labels.
         """
         reader = list(csv.reader(io.StringIO(text), delimiter=";"))
         if not reader:
@@ -151,11 +153,19 @@ class NorgesBankWrapper:
 
         # Dimension columns = everything before TIME_PERIOD (skip label cols)
         dim_cols = [i for i in range(0, tp_idx, 2)]   # code cols only
+        if "CONTEXTDATE" in header:
+            # The financial indicators carry time stamps of the calculation, which would give
+            # the same series another name every day.
+            dim_cols = [header.index(n) for n in ("FREQ", "INDICATOR") if n in header]
         dim_names = [header[i] for i in dim_cols]
+
+        # What a policy rate decision states besides the key policy rate itself.
+        extras = {i: n for i, n in enumerate(header) if n in self._DECISION_COLUMNS}
 
         # Build rows — pivot by TIME_PERIOD + dimension combo
         wide: Dict[str, Dict[str, Any]] = {}
         series_set: List[str] = []
+        first_row: Dict[str, List[str]] = {}
 
         for row in reader[1:]:
             if len(row) <= obs_idx:
@@ -169,23 +179,95 @@ class NorgesBankWrapper:
             dim_vals = [row[i].strip() for i in dim_cols]
             dim_key  = "_".join(v for v in dim_vals if v)
 
-            if dim_key not in series_set:
+            if dim_key not in first_row:
                 series_set.append(dim_key)
+                first_row[dim_key] = row
 
             if date_str not in wide:
                 wide[date_str] = {"date": date_str}
 
-            if raw_val in ("", "..", "N/A", "na"):
-                wide[date_str][dim_key] = None
-            else:
-                try:
-                    wide[date_str][dim_key] = float(raw_val.replace(",", ""))
-                except ValueError:
-                    wide[date_str][dim_key] = raw_val
+            wide[date_str][dim_key] = self._number(raw_val)
+            for i, name in extras.items():
+                if i < len(row):
+                    wide[date_str][name] = row[i][:10] if name == "VALID_FROM" else self._number(row[i].strip())
 
-        rows = sorted(wide.values(), key=lambda r: r["date"])
+        rows  = sorted(wide.values(), key=lambda r: r["date"])
+        names = self._series_names(header[:tp_idx], first_row)
+        names.update({name: self._DECISION_COLUMNS[name] for name in extras.values()})
         return {"data": rows, "count": len(rows), "series": series_set,
-                "dimensions": dim_names}
+                "dimensions": dim_names, "series_names": names}
+
+    _DECISION_COLUMNS = {"OVERNIGHT_LENDING_RATE": "Overnight lending rate", "RESERVE_RATE": "Reserve rate",
+                         "VALID_FROM": "Valid from"}
+
+    @staticmethod
+    def _number(text: str) -> Any:
+        if text in ("", "..", "N/A", "na"):
+            return None
+        try:
+            return float(text.replace(",", ""))
+        except ValueError:
+            return text
+
+    @staticmethod
+    def _series_names(header: List[str], first_row: Dict[str, List[str]]) -> Dict[str, str]:
+        """
+        A plain name per series from the label columns: the labels that tell the series apart
+        ("Policy rate"), or for exchange rates the quotation ("NOK per 100 JPY").
+        """
+        col    = {name: i for i, name in enumerate(header)}
+        rows   = list(first_row.values())
+        labels = [i for i, name in enumerate(header)
+                  if name != name.upper() and name not in ("Frequency", "Decimals", "Unit Multiplier",
+                                                           "Base Currency", "Quote Currency")]
+        if "Frequency" in col:
+            labels.append(col["Frequency"])
+        differ = [i for i in labels if len({r[i] for r in rows}) > 1]
+        quoted = {"BASE_CUR", "QUOTE_CUR", "UNIT_MULT"} <= set(col)
+        if not differ and not quoted:  # one series only
+            differ = [i for i in labels if header[i] in ("Instrument Type", "Indicator type", "Tenor")]
+        names: Dict[str, str] = {}
+        for key, r in first_row.items():
+            parts = ["Daily" if r[i] == "Business" else r[i] for i in differ if r[i]]
+            if quoted:
+                mult = r[col["UNIT_MULT"]].strip()
+                parts.insert(0, f"{r[col['QUOTE_CUR']]} per {10 ** int(mult) if mult.isdigit() else 1} "
+                                f"{r[col['BASE_CUR']]}")
+            kind = r[col["Instrument Type"]] if "Instrument Type" in col else ""
+            if parts and re.match(r"(\d+ \w+|Overnight)$", parts[0]) and kind:
+                parts = [kind] + [p for p in parts if p != kind]  # a bare "10 years" says too little
+            if parts:
+                names[key] = ", ".join(parts)
+        return names
+
+    # Money market: the columns that tell one figure from another, by their labels where there are any.
+    _MONEY_MARKET_COLUMNS = [
+        ("segment", "Money market segment"), ("counterparty", "Counterparty Type"),
+        ("transaction", "Transaction type"), ("measure", "Unit of Measure"), ("currency", "Currency"),
+        ("maturity", "Maturity"), ("reference_rate", "REF_RATE_INDEX"), ("rate_type", "Rate Type"),
+        ("collateral_issuer", "Collateral Issuer Area"), ("collateral_type", "Collateral Security Type"),
+        ("isin", "COLL_ISIN"),
+    ]
+
+    def _parse_money_market(self, text: str) -> List[Dict[str, Any]]:
+        """One row per figure: with a dozen dimensions down to the ISIN there is no table with a
+        column per series. "Not applicable" is left empty."""
+        reader = csv.reader(io.StringIO(text), delimiter=";")
+        header = next(reader, [])
+        col    = {name: i for i, name in enumerate(header)}
+        if "TIME_PERIOD" not in col or "OBS_VALUE" not in col:
+            return []
+        rows = []
+        for row in reader:
+            if len(row) <= col["OBS_VALUE"]:
+                continue
+            entry: Dict[str, Any] = {"date": row[col["TIME_PERIOD"]]}
+            for name, label in self._MONEY_MARKET_COLUMNS:
+                value = row[col[label]].strip() if label in col else ""
+                entry[name] = None if value in ("", "_Z") or value.lower() == "not applicable" else value
+            entry["value"] = self._number(row[col["OBS_VALUE"]].strip())
+            rows.append(entry)
+        return sorted(rows, key=lambda r: r["date"])
 
     def _get(self, flow: str, key: str = "", start: Optional[str] = None,
              end: Optional[str] = None) -> Dict[str, Any]:
@@ -201,7 +283,9 @@ class NorgesBankWrapper:
                 "flow_name":  info.get("name", flow),
                 "category":   info.get("category", ""),
                 "frequency":  info.get("freq", ""),
+                **({"unit": info["unit"]} if info.get("unit") else {}),
                 "series":     parsed["series"],
+                "series_names": parsed.get("series_names", {}),
                 "dimensions": parsed.get("dimensions", []),
                 "data":       parsed["data"],
                 "count":      parsed["count"],
@@ -209,11 +293,11 @@ class NorgesBankWrapper:
                 "url":        f"{BASE_URL}/data/{flow}/{key}",
                 "timestamp":  int(datetime.now(timezone.utc).timestamp()),
             }
-        except requests.exceptions.HTTPError as e:
+        except requests.exceptions.RequestException as e:
             sc = e.response.status_code if e.response is not None else None
-            return NorgesBankError(flow, str(e), sc).to_dict()
+            return NorgesBankError(flow, fc.request_error("Norges Bank", e), sc).to_dict()
         except Exception as e:
-            return NorgesBankError(flow, str(e)).to_dict()
+            return NorgesBankError(flow, str(e) or type(e).__name__).to_dict()
 
     # ------------------------------------------------------------------
     # Public convenience methods
@@ -240,7 +324,7 @@ class NorgesBankWrapper:
 
     def get_interest_rates(self, start: Optional[str] = None,
                            end: Optional[str] = None) -> Dict[str, Any]:
-        """NIBOR rates and other interest rates (flow: IR)."""
+        """Policy rate, overnight lending rate and reserve rate (flow: IR)."""
         return self._get("IR", start=start, end=end)
 
     def get_nowa(self, start: Optional[str] = None,
@@ -268,9 +352,39 @@ class NorgesBankWrapper:
         return self._get("FINANCIAL_INDICATORS", start=start, end=end)
 
     def get_money_market(self, start: Optional[str] = None,
-                         end: Optional[str] = None) -> Dict[str, Any]:
-        """Interbank money market transaction volumes and rates."""
-        return self._get("MONEY_MARKET", start=start, end=end)
+                         end: Optional[str] = None, key: str = "") -> Dict[str, Any]:
+        """
+        Interbank money market transactions, one row per figure, the last week by default. The flow
+        holds some 3,000 figures a day (670 MB in all), so a request may span a month at most.
+        """
+        flow, start = "MONEY_MARKET", start or fc.ago(days=7)
+        try:
+            first = datetime.strptime(f"{start}-01-01"[:10], "%Y-%m-%d")
+            last  = datetime.strptime(f"{end}-12-31"[:10], "%Y-%m-%d") if end else datetime.now()
+        except ValueError:
+            return NorgesBankError(flow, "Dates are written as 2026-12-31.").to_dict()
+        if (last - first).days > 31:
+            return NorgesBankError(flow, "Money market transactions number some 3,000 a day: ask for "
+                                         "a period of at most one month.").to_dict()
+        try:
+            rows = self._parse_money_market(self._fetch(flow, key, start, end))
+        except requests.exceptions.RequestException as e:
+            sc = e.response.status_code if e.response is not None else None
+            return NorgesBankError(flow, fc.request_error("Norges Bank", e), sc).to_dict()
+        info = DATAFLOWS[flow]
+        return {
+            "success":   True,
+            "flow":      flow,
+            "flow_name": info["name"],
+            "category":  info["category"],
+            "frequency": info["freq"],
+            "start":     start,
+            "data":      rows,
+            "count":     len(rows),
+            "source":    "Norges Bank",
+            "url":       f"{BASE_URL}/data/{flow}",
+            "timestamp": int(datetime.now(timezone.utc).timestamp()),
+        }
 
     def get_overview(self, start: Optional[str] = None,
                      end: Optional[str] = None) -> Dict[str, Any]:
@@ -299,6 +413,8 @@ class NorgesBankWrapper:
                  start: Optional[str] = None,
                  end: Optional[str] = None) -> Dict[str, Any]:
         """Fetch any dataflow by ID with optional key filter."""
+        if flow.upper() == "MONEY_MARKET":
+            return self.get_money_market(start, end, key)
         return self._get(flow, key, start, end)
 
     def available_flows(self) -> Dict[str, Any]:
@@ -326,12 +442,12 @@ COMMANDS = {
     "policy_rate":    "[start] [end]                    — Policy rate announcements",
     "exchange_rates": "[currencies] [start] [end]        — Daily NOK FX rates",
     "fx_monthly":     "[currencies] [start] [end]        — Monthly avg NOK FX rates",
-    "interest_rates": "[start] [end]                    — NIBOR & interest rates",
+    "interest_rates": "[start] [end]                    — Policy, overnight lending and reserve rate",
     "nowa":           "[start] [end]                    — NOWA overnight rate",
     "bond_yields":    "[tenors] [start] [end]            — Govt bond yields (monthly)",
     "bond_yields_d":  "[tenors] [start] [end]            — Govt bond yields (daily)",
     "financial":      "[start] [end]                    — Financial Conditions Index",
-    "money_market":   "[start] [end]                    — Money market transactions",
+    "money_market":   "[start] [end]                    — Money market transactions (at most a month)",
     "overview":       "[start] [end]                    — Key indicators snapshot",
     "flow":           "<flow_id> [key] [start] [end]    — Any dataflow by ID",
     "available":      "                                 — List all dataflows",

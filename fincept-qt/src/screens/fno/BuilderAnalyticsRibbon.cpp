@@ -29,8 +29,10 @@ QString bar_fmt_signed(double v, int decimals = 2) {
     return fmt::signed_number(v, decimals);
 }
 
-/// A payoff bound, signed ("+₹1,240", "-₹820"); "+∞" / "−∞" when unlimited.
+/// A payoff bound, signed ("+₹1,240", "-₹820"); "+∞" / "−∞" when unlimited, "—" unknown.
 QString bar_fmt_bound(double v, const QString& ccy) {
+    if (std::isnan(v))
+        return QString::fromUtf8("—");
     if (!std::isfinite(v))
         return v > 0 ? QStringLiteral("+∞") : QStringLiteral("−∞");
     return fno_signed_money(v, ccy);
@@ -143,9 +145,18 @@ void BuilderAnalyticsRibbon::apply_unit_tooltips() {
         if (l)
             l->setToolTip(tr("Position delta: change in strategy value (%1) per 1-point move in the underlying.")
                               .arg(unit));
+    for (QLabel* l : {key_gamma_, lbl_gamma_})
+        if (l)
+            l->setToolTip(tr("Position gamma: change in the position delta per 1-point move in the underlying."));
     for (QLabel* l : {key_premium_, lbl_premium_})
         if (l)
             l->setToolTip(tr("Net premium in %1: Dr = net debit (paid), Cr = net credit (received).").arg(unit));
+    for (QLabel* l : {key_pop_, lbl_pop_})
+        if (l)
+            l->setToolTip(
+                tr("Probability of a profit at the first expiry, with the underlying lognormal at the chain's "
+                   "at-the-money implied volatility. Empty when the chain on screen is not this strategy's, "
+                   "or implies no volatility."));
 }
 
 void BuilderAnalyticsRibbon::update_from(const Strategy& s, const StrategyAnalytics& a) {
@@ -161,7 +172,8 @@ void BuilderAnalyticsRibbon::render_analytics() {
     const StrategyAnalytics& a = last_analytics_;
 
     // Dr / Cr are the debit / credit markers of a net premium (not crores).
-    const QString premium = fno_money(std::abs(a.premium_paid), ccy_);
+    const QString premium =
+        std::isnan(a.premium_paid) ? QString::fromUtf8("—") : fno_money(std::abs(a.premium_paid), ccy_);
     lbl_premium_->setText(a.premium_paid > 0   ? tr("%1  Dr", "net debit: premium paid").arg(premium)
                           : a.premium_paid < 0 ? tr("%1  Cr", "net credit: premium received").arg(premium)
                                                : premium);
@@ -181,16 +193,17 @@ void BuilderAnalyticsRibbon::render_analytics() {
         QStringList parts;
         const int show = qMin(a.breakevens.size(), 4);
         for (int i = 0; i < show; ++i)
-            parts.append(fmt::number(a.breakevens[i], 0));
+            parts.append(fmt::number(a.breakevens[i], a.breakevens[i] < 1000 ? 2 : 0));
         if (a.breakevens.size() > 4)
             parts.append(QString("(+%1)").arg(a.breakevens.size() - 4));
         lbl_breakevens_->setText(parts.join(" / "));
     }
     set_pnl_color(lbl_breakevens_, "neutral");
 
-    lbl_pop_->setText(fmt::pct(a.pop * 100.0, 1, false));
+    lbl_pop_->setText(std::isnan(a.pop) ? QString::fromUtf8("—") : fmt::pct(a.pop * 100.0, 1, false));
     set_pnl_color(lbl_pop_, "neutral");
 
+    apply_unit_tooltips();
     if (a.combined.valid) {
         lbl_delta_->setText(bar_fmt_signed(a.combined.delta, 2));
         set_pnl_color(lbl_delta_, a.combined.delta >= 0 ? "positive" : "negative");
@@ -209,6 +222,10 @@ void BuilderAnalyticsRibbon::render_analytics() {
     } else {
         for (auto* l : {lbl_delta_, lbl_gamma_, lbl_theta_, lbl_vega_}) {
             l->setText(QString::fromUtf8("—"));
+            l->setToolTip(
+                tr("At least one leg has no Greeks: its contract is not in the chain on screen, its lot size is "
+                   "not known, or its price implies no volatility. A sum without it would be another "
+                   "position's."));
             set_pnl_color(l, "neutral");
         }
     }

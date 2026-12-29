@@ -5,9 +5,11 @@
 #include "algo_engine/ConditionEvaluator.h"
 #include "algo_engine/RealtimeScanRunner.h"
 #include "core/logging/Logger.h"
+#include "services/algo_trading/AlgoTradingService.h"
 #include "services/algo_trading/AlgoTradingTypes.h"
 #include "services/notifications/NotificationService.h"
 #include "storage/repositories/ScanEventRepository.h"
+#include "trading/AccountManager.h"
 #include "trading/instruments/InstrumentRepository.h"
 #include "ui/notifications/NotificationService.h"
 
@@ -17,7 +19,21 @@
 #include <QThread>
 #include <QTimer>
 
+#include <algorithm>
+
 namespace fincept::algo {
+
+namespace {
+
+/// Symbols of a realtime scan whose history is asked for at once; the next ones follow the answer.
+constexpr int kScanHistoryBatch = 50;
+
+/// Calendar days of bars the watch's rules are evaluated on.
+int scan_monitor_days(const ScanWatch& w) {
+    return std::max(w.lookback_days, scan::history_days(scan::history_bars(w.conditions), w.timeframe));
+}
+
+} // namespace
 
 using fincept::notifications::NotificationRequest;
 using fincept::notifications::NotificationService;
@@ -63,14 +79,12 @@ void ScanMonitor::start_watch(const ScanWatch& w) {
         start_realtime(w);
         return;
     }
-    auto* run = new Runner();
-    run->watch = w;
+    Runner* run = add_runner(w);
     run->timer = new QTimer(this);
     const int interval_ms = qMax(30, w.interval_sec) * 1000; // floor 30s (rate limits)
     run->timer->setInterval(interval_ms);
     const QString id = w.id;
     connect(run->timer, &QTimer::timeout, this, [this, id]() { poll(id); });
-    runners_.insert(id, run);
     run->timer->start();
     // Evaluate on (re)start, but on the next event-loop turn rather than inline:
     // poll() goes straight to CandleDataFetcher (broker REST / Yahoo) for up to 50
@@ -79,6 +93,44 @@ void ScanMonitor::start_watch(const ScanWatch& w) {
     // the callback is dropped if the monitor goes away, and poll() re-checks that
     // the watch still exists.
     QTimer::singleShot(0, this, [this, id]() { poll(id); });
+}
+
+ScanMonitor::Runner* ScanMonitor::add_runner(const ScanWatch& w) {
+    auto* run = new Runner();
+    run->watch = w;
+    run->run = ++last_run_;
+    runners_.insert(w.id, run);
+    return run;
+}
+
+ScanMonitor::Runner* ScanMonitor::runner_of(const QString& id, quint64 run) const {
+    Runner* runner = runners_.value(id);
+    return runner && runner->run == run ? runner : nullptr;
+}
+
+scan::Coverage ScanMonitor::coverage(const QString& id) const {
+    const Runner* runner = runners_.value(id);
+    return runner ? runner->coverage : scan::Coverage();
+}
+
+QString ScanMonitor::exchange_of(const ScanWatch& w) {
+    const QString named = scan::named_exchange(w.universe, w.actions);
+    return named.isEmpty() ? services::algo::AlgoTradingService::default_exchange_hint({}, w.account_id) : named;
+}
+
+void ScanMonitor::set_status(const QString& id, const QString& status) {
+    ScanWatchRepository::instance().touch_status(id, status, QDateTime::currentMSecsSinceEpoch());
+    emit watch_status_changed(id, status);
+}
+
+void ScanMonitor::set_coverage(const QString& id, const scan::Coverage& coverage) {
+    Runner* runner = runners_.value(id);
+    if (!runner || runner->coverage == coverage)
+        return;
+    if (!coverage.why.isEmpty() && coverage.why != runner->coverage.why)
+        LOG_WARN("ScanMonitor", QString("watch %1: %2").arg(id, scan::coverage_text(coverage)));
+    runner->coverage = coverage;
+    emit coverage_changed(id);
 }
 
 void ScanMonitor::stop_watch(const QString& id) {
@@ -110,71 +162,50 @@ void ScanMonitor::reload(const QString& id) {
 }
 
 void ScanMonitor::poll(const QString& id) {
-    auto it = runners_.find(id);
-    if (it == runners_.end())
+    const Runner* runner = runners_.value(id);
+    if (!runner)
         return;
-    const ScanWatch& w = it.value()->watch;
+    const ScanWatch w = runner->watch; // a copy: cached bars answer before fetch_multi() returns
     if (w.symbols.isEmpty() || w.conditions.isEmpty())
         return;
 
-    const DataSource src = data_source_from_string(w.data_source);
     CandleDataFetcher::instance().fetch_multi(
-        w.symbols, w.timeframe, w.lookback_days, src, w.broker_id, w.account_id,
-        [this, id](const QHash<QString, QVector<OhlcvCandle>>& data, const QStringList& errors) {
-            if (data.isEmpty() && !errors.isEmpty()) {
-                // Every symbol failed to fetch. The errors used to be dropped and on_candles()
-                // then reported "watching" for a watch that had evaluated nothing.
-                if (runners_.contains(id)) {
-                    LOG_WARN("ScanMonitor",
-                             QString("watch %1: no candles fetched (%2 error(s), first: %3)")
-                                 .arg(id)
-                                 .arg(errors.size())
-                                 .arg(errors.first()));
-                    ScanWatchRepository::instance().touch_status(id, QStringLiteral("error"),
-                                                                 QDateTime::currentMSecsSinceEpoch());
-                    emit watch_status_changed(id, QStringLiteral("error"));
-                }
-                return;
-            }
-            on_candles(id, data);
-        });
+        w.symbols, w.timeframe, scan_monitor_days(w), data_source_from_string(w.data_source), w.broker_id, w.account_id,
+        [this, id, run = runner->run](const QHash<QString, FetchedBars>& data, const QMap<QString, QString>& errors) {
+            on_candles(id, run, data, errors);
+        },
+        exchange_of(w), /*this_listing_only=*/!scan::named_exchange(w.universe, w.actions).isEmpty());
 }
 
-void ScanMonitor::on_candles(const QString& id, const QHash<QString, QVector<OhlcvCandle>>& data) {
-    auto it = runners_.find(id);
-    if (it == runners_.end())
-        return; // watch removed mid-fetch
-    Runner* run = it.value();
-    const ScanWatch& w = run->watch;
+void ScanMonitor::on_candles(const QString& id, quint64 run, const QHash<QString, FetchedBars>& data,
+                             const QMap<QString, QString>& errors) {
+    Runner* runner = runner_of(id, run);
+    if (!runner)
+        return; // removed or edited mid-fetch
+    const ScanWatch w = runner->watch;
+    const QVector<QJsonObject> leaves = report::rule_leaves(w.conditions);
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     const qint64 cooldown_ms = static_cast<qint64>(qMax(0, w.cooldown_min)) * 60000;
-    bool any_warming = false, any_fired = false;
+    bool any_fired = false;
+    scan::Coverage coverage;
+    coverage.undecided = static_cast<int>(errors.size());
+    if (!errors.isEmpty())
+        coverage.why = QStringLiteral("%1: %2").arg(errors.firstKey(), errors.first());
 
-    for (auto sit = data.begin(); sit != data.end(); ++sit) {
-        const QString& sym = sit.key();
-        const auto& candles = sit.value();
-        SymState& st = run->states[sym];
-
-        if (candles.size() < 2) {
-            any_warming = true;
-            continue;
-        }
-        auto eval = ConditionEvaluator::evaluate_group(w.conditions, w.logic, candles);
-
-        if (eval.triggered) {
-            if (st.armed && now - st.last_fired_ms >= cooldown_ms) {
-                QStringList parts;
-                for (const auto& d : eval.details)
-                    parts << QString("%1 %2 %3").arg(d.indicator, d.op, QString::number(d.target_value, 'f', 2));
-                dispatch(w, sym, parts.join(" & "));
-                st.last_fired_ms = now;
-                st.armed = false;
-                any_fired = true;
-            }
-        } else {
-            st.armed = true;
+    for (auto it = data.begin(); it != data.end(); ++it) {
+        const QString& symbol = it.key();
+        const auto eval = ConditionEvaluator::evaluate_group(w.conditions, w.logic, it.value().candles,
+                                                             /*full_details*/ true);
+        if (!eval.unknown)
+            ++coverage.decided;
+        else if (++coverage.undecided == 1)
+            coverage.why = QStringLiteral("%1: %2").arg(symbol, report::undecided_reason(eval));
+        if (runner->gates[symbol].fires(eval, now, cooldown_ms)) {
+            dispatch(w, symbol, report::holding_texts(leaves, eval).join(QStringLiteral(" & ")));
+            any_fired = true;
         }
     }
+    set_coverage(id, coverage);
 
     if (any_fired) {
         // One-shot: once a watch triggers it leaves LIVE WATCHES. The fired event
@@ -185,9 +216,11 @@ void ScanMonitor::on_candles(const QString& id, const QHash<QString, QVector<Ohl
         QTimer::singleShot(0, this, [this, id]() { stop_watch(id); }); // stop runner after we return
         return;
     }
-    const QString status = any_warming ? QStringLiteral("warming") : QStringLiteral("watching");
-    ScanWatchRepository::instance().touch_status(id, status, now);
-    emit watch_status_changed(id, status);
+    // "watching" only when something is watched: a list without bars, or without enough of them
+    // for its rules, never fires.
+    set_status(id, data.isEmpty()          ? QStringLiteral("error")
+                   : coverage.decided == 0 ? QStringLiteral("warming")
+                                           : QStringLiteral("watching"));
 }
 
 QStringList ScanMonitor::resolve_universe(const ScanWatch& w) {
@@ -213,14 +246,31 @@ void ScanMonitor::start_realtime(const ScanWatch& w) {
     if (w.conditions.isEmpty())
         return;
 
-    const QStringList syms = resolve_universe(w);
-    if (syms.isEmpty()) {
-        ScanWatchRepository::instance().touch_status(w.id, QStringLiteral("error"),
-                                                     QDateTime::currentMSecsSinceEpoch());
-        emit watch_status_changed(w.id, QStringLiteral("error"));
-        LOG_WARN(
-            "ScanMonitor",
-            QString("realtime watch %1: empty universe (instrument master loaded for %2?)").arg(w.id, w.broker_id));
+    // Live prices come from this account's broker only, so a symbol it does not trade is left out:
+    // its name there would be another company's.
+    const QString exchange = exchange_of(w);
+    const QStringList traded = trading::AccountManager::instance().account_exchanges(w.account_id);
+    QStringList symbols = resolve_universe(w);
+    symbols.removeDuplicates();
+    QVector<ScanListing> listings;
+    QStringList listed;
+    for (const QString& symbol : symbols) {
+        if (const auto at_broker = broker_symbol_for(symbol, exchange, traded)) {
+            listings.append({symbol, *at_broker, algo_venue(symbol, exchange)});
+            listed.append(symbol);
+        }
+    }
+    const int elsewhere = static_cast<int>(symbols.size() - listed.size());
+
+    Runner* run = add_runner(w);
+    run->coverage.elsewhere = elsewhere;
+    run->coverage.loading = static_cast<int>(listed.size());
+    if (listings.isEmpty()) {
+        LOG_WARN("ScanMonitor", QString("realtime watch %1: %2 symbols, none traded at %3 (instrument master loaded?)")
+                                    .arg(w.id)
+                                    .arg(symbols.size())
+                                    .arg(w.broker_id));
+        set_status(w.id, QStringLiteral("error"));
         return;
     }
 
@@ -230,55 +280,51 @@ void ScanMonitor::start_realtime(const ScanWatch& w) {
         scan_thread_->start();
     }
 
-    const int sweep_ms = w.actions.value(QStringLiteral("sweep_ms")).toInt(500);
-    auto* rt = new RealtimeScanRunner(w.id, syms, w.conditions, w.logic, w.timeframe, w.broker_id, w.account_id,
-                                      w.data_source, sweep_ms, w.cooldown_min);
+    auto* rt = new RealtimeScanRunner(w, listings, elsewhere);
     rt->moveToThread(scan_thread_);
     connect(rt, &RealtimeScanRunner::match_found, this, &ScanMonitor::on_realtime_match);
-    connect(rt, &RealtimeScanRunner::status_changed, this, [this](const QString& id, const QString& s) {
-        ScanWatchRepository::instance().touch_status(id, s, QDateTime::currentMSecsSinceEpoch());
-        emit watch_status_changed(id, s);
-    });
-
-    auto* run = new Runner();
-    run->watch = w;
+    connect(rt, &RealtimeScanRunner::status_changed, this, &ScanMonitor::set_status);
+    connect(rt, &RealtimeScanRunner::coverage_changed, this, &ScanMonitor::set_coverage);
     run->rt = rt;
-    runners_.insert(w.id, run);
 
     QMetaObject::invokeMethod(rt, "start", Qt::QueuedConnection);
+    set_status(w.id, QStringLiteral("warming"));
+    emit coverage_changed(w.id);
+    LOG_INFO("ScanMonitor", QString("realtime watch %1 started: %2 symbols").arg(w.id).arg(listed.size()));
+    load_history(w.id, run->run, listed);
+}
 
-    // Warm-up: fetch history on the MAIN thread (CandleDataFetcher owns a QNAM with
-    // main-thread affinity), then forward each symbol's candles to the runner. The
-    // forward is guarded by a runners_ lookup (main-thread-only map) so a stop()
-    // mid-fetch is a no-op, and uses the receiver-context invoke so it is cancelled
-    // if the runner is deleted before delivery.
-    const QString tf = (w.timeframe == QStringLiteral("live")) ? QStringLiteral("1m") : w.timeframe;
-    const int lookback =
-        w.lookback_days > 0 ? w.lookback_days : fincept::services::algo::algo_default_lookback_days(tf);
-    const DataSource src = data_source_from_string(w.data_source);
-    const QString id = w.id, broker = w.broker_id, acct = w.account_id;
-    constexpr int kChunk = 50; // throttle: batch the fetch to respect broker rate limits
-    for (int s = 0; s < syms.size(); s += kChunk) {
-        const QStringList batch = syms.mid(s, kChunk);
-        CandleDataFetcher::instance().fetch_multi(
-            batch, tf, lookback, src, broker, acct,
-            [this, id](const QHash<QString, QVector<OhlcvCandle>>& data, const QStringList&) {
-                auto it = runners_.find(id);
-                if (it == runners_.end() || !it.value()->rt)
-                    return; // watch stopped while fetching
-                RealtimeScanRunner* rt = it.value()->rt;
-                for (auto d = data.begin(); d != data.end(); ++d) {
-                    const QString sym = d.key();
-                    const QVector<OhlcvCandle> candles = d.value();
-                    QMetaObject::invokeMethod(
-                        rt, [rt, sym, candles]() { rt->warm(sym, candles); }, Qt::QueuedConnection);
-                }
-            });
-    }
-
-    ScanWatchRepository::instance().touch_status(w.id, QStringLiteral("warming"), QDateTime::currentMSecsSinceEpoch());
-    emit watch_status_changed(w.id, QStringLiteral("warming"));
-    LOG_INFO("ScanMonitor", QString("realtime watch %1 started: %2 symbols").arg(w.id).arg(syms.size()));
+// Warm-up: fetch history on the MAIN thread (CandleDataFetcher owns a QNAM with
+// main-thread affinity), then forward each symbol's candles to the runner. The
+// forward is guarded by a runners_ lookup (main-thread-only map) so a stop()
+// mid-fetch is a no-op, and uses the receiver-context invoke so it is cancelled
+// if the runner is deleted before delivery. A broker limits how many requests it
+// takes per second: one batch at a time.
+void ScanMonitor::load_history(const QString& id, quint64 run, const QStringList& symbols) {
+    const Runner* runner = runner_of(id, run);
+    if (!runner || symbols.isEmpty())
+        return;
+    const ScanWatch w = runner->watch;
+    const QStringList batch = symbols.first(std::min<qsizetype>(kScanHistoryBatch, symbols.size()));
+    CandleDataFetcher::instance().fetch_multi(
+        batch, w.timeframe, scan_monitor_days(w), data_source_from_string(w.data_source), w.broker_id, w.account_id,
+        [this, id, run, batch, rest = symbols.sliced(batch.size())](const QHash<QString, FetchedBars>& data,
+                                                                    const QMap<QString, QString>& errors) {
+            const Runner* asking = runner_of(id, run);
+            if (!asking)
+                return; // stopped while fetching
+            RealtimeScanRunner* rt = asking->rt;
+            for (const QString& symbol : batch)
+                QMetaObject::invokeMethod(
+                    rt,
+                    [rt, symbol, candles = data.value(symbol).candles, error = errors.value(symbol)]() {
+                        rt->warm(symbol, candles, error);
+                    },
+                    Qt::QueuedConnection);
+            QMetaObject::invokeMethod(
+                this, [this, id, run, rest]() { load_history(id, run, rest); }, Qt::QueuedConnection);
+        },
+        exchange_of(w), /*this_listing_only=*/true);
 }
 
 void ScanMonitor::on_realtime_match(const QString& watch_id, const QString& symbol, double price,

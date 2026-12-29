@@ -1,802 +1,676 @@
 #include "trading/brokers/motilal/MotilalBroker.h"
 
+#include "core/logging/Logger.h"
 #include "trading/brokers/BrokerClientOrderId.h"
 #include "trading/brokers/BrokerHttp.h"
+#include "trading/brokers/BrokerListing.h"
 #include "trading/brokers/BrokerTokenUtil.h"
-#include "trading/instruments/InstrumentService.h"
+#include "trading/brokers/LostAnswer.h"
+#include "trading/brokers/MarketProtection.h"
+#include "trading/brokers/TotpEntry.h"
 
+#include <QCoreApplication>
 #include <QCryptographicHash>
-#include <QDateTime>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QJsonObject>
+#include <QRegularExpression>
+#include <QSet>
+#include <QUrl>
 
 #include <algorithm>
+#include <cmath>
 
 namespace fincept::trading {
+namespace {
 
-static constexpr const char* BASE = "https://openapi.motilaloswal.com";
+constexpr const char* kMotilalTag = "MotilalBroker";
+const QString kMotilalId = QStringLiteral("motilal");
+const QString kMotilalName = QStringLiteral("Motilal Oswal");
+const QString kMotilalExpired = QStringLiteral("[TOKEN_EXPIRED] ");
 
-// Motilal's client-info block reports the *host application's* version
-// (alongside productname "FinceptTerminal") — it is not a Motilal API version.
-// Injected by CMake from CMAKE_PROJECT_VERSION so it can't drift from the
-// project version the way the previously hardcoded literal did.
-#ifndef FINCEPT_VERSION_STRING
-#    define FINCEPT_VERSION_STRING "0.0.0-dev"
-#endif
-
-static int64_t now_ts() {
-    return QDateTime::currentSecsSinceEpoch();
+QString motilal_text(const QJsonObject& row, const char* key) {
+    return row.value(QLatin1String(key)).toVariant().toString().trimmed();
 }
 
-// ---------- Static helpers ----------
-
-QString MotilalBroker::mo_exchange(const QString& exchange) {
-    if (exchange == "NFO")
-        return "NSEFO";
-    if (exchange == "CDS")
-        return "NSECD";
-    if (exchange == "BFO")
-        return "BSEFO";
-    // NSE, BSE, MCX, NCDEX pass through unchanged
-    return exchange.toUpper();
+double motilal_num(const QJsonObject& row, const char* key) {
+    return row.value(QLatin1String(key)).toVariant().toDouble();
 }
 
-const BrokerEnumMap<QString>& MotilalBroker::mo_enum_map() {
-    static const auto m = [] {
-        BrokerEnumMap<QString> x;
-        x.set(OrderType::Market, "MARKET");
-        x.set(OrderType::Limit, "LIMIT");
-        x.set(OrderType::StopLoss, "STOPLOSSMARKET"); // SL-M: market-with-trigger
-        x.set(OrderType::StopLossLimit, "STOPLOSS");  // SL:    limit-with-trigger
-        x.set(ProductType::Intraday, "VALUEPLUS");
-        x.set(ProductType::Delivery, "DELIVERY");
-        x.set(ProductType::Margin, "NORMAL");
-        return x;
-    }();
-    return m;
+bool motilal_says(const QJsonObject& row, const char* key, const char* word) {
+    return motilal_text(row, key).compare(QLatin1String(word), Qt::CaseInsensitive) == 0;
 }
 
-QString MotilalBroker::mo_status(const QString& s) {
-    QString sl = s.toLower();
-    if (sl == "traded")
-        return "filled";
-    if (sl == "confirm" || sl == "sent" || sl == "open" || sl == "trigger pending")
-        return "open";
-    if (sl == "cancel")
-        return "cancelled";
-    if (sl == "rejected" || sl == "error")
-        return "rejected";
-    return "open";
+// Of "API key:::client code", "password:::API secret key" and "auth token:::access token"
+QString motilal_part(const QString& packed, int index) {
+    return packed.section(QStringLiteral(":::"), index, index).trimmed();
 }
 
-bool MotilalBroker::is_token_expired(const BrokerHttpResponse& resp) {
-    if (resp.status_code == 403 || resp.status_code == 401)
-        return true;
-    if (!resp.success)
-        return false;
-    QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    if (!doc.isObject())
-        return false;
-    QString status = doc.object().value("status").toString();
-    if (status == "SUCCESS")
-        return false;
-    QString msg = doc.object().value("message").toString().toLower();
-    return msg.contains("invalid") || msg.contains("session") || msg.contains("token") ||
-           msg.contains("unauthorized") || msg.contains("login") || msg.contains("auth");
+// Why it did not do what it was asked
+QString motilal_refusal(const BrokerHttpResponse& resp) {
+    static const QSet<QString> kNoSession{"MO8001", "MO8002", "MO8003", "MO1011", "MO1097", "MO1100", "MO2007"};
+    static const QRegularExpression kSessionGone(QStringLiteral("invalid session|session not found|unrecognized token"),
+                                                 QRegularExpression::CaseInsensitiveOption);
+    const QString code = motilal_text(resp.json, "errorcode");
+    const QString said = motilal_text(resp.json, "message").simplified();
+    if (resp.status_code == 401 || kNoSession.contains(code) || kSessionGone.match(said).hasMatch())
+        return kMotilalExpired + "The Motilal Oswal session has ended, sign in again." +
+               (said.isEmpty() ? QString() : " (" + said + ')');
+    if (code == QLatin1String("MO2035"))
+        return said + ". Motilal Oswal answers only the internet address registered for the API key: enter yours at "
+                      "invest.motilaloswal.com/moapi, My APIs.";
+    if (!said.isEmpty())
+        return said;
+    return resp.success ? QStringLiteral("Motilal Oswal gave no readable answer: outcome unknown.")
+                        : http_failure(resp);
 }
 
-QString MotilalBroker::checked_error(const BrokerHttpResponse& resp, const QString& fallback) {
-    if (is_token_expired(resp))
-        return "[TOKEN_EXPIRED] Session expired, please re-login";
-    if (!resp.success)
-        return resp.error.isEmpty() ? fallback : resp.error;
-    QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    if (doc.isObject()) {
-        QString msg = doc.object().value("message").toString();
-        if (!msg.isEmpty())
-            return msg;
+// The first of these times that is one: "14-Feb-2023 10:52:50" and "10/01/2022" are, "0" is not.
+QString motilal_time(const QJsonObject& row, std::initializer_list<const char*> keys) {
+    for (const char* key : keys) {
+        for (const char* format : {"dd-MMM-yyyy HH:mm:ss", "dd/MM/yyyy HH:mm:ss", "dd/MM/yyyy"}) {
+            const QString time = ist_iso_time(motilal_text(row, key), QLatin1String(format));
+            if (!time.isEmpty())
+                return time;
+        }
     }
-    return fallback;
+    return {};
 }
 
-// ---------- Auth headers ----------
+ListingName motilal_app_name(const QJsonObject& row) {
+    return app_name(motilal_text(row, "symbol"), motilal_text(row, "exchange"), kMotilalId,
+                    motilal_text(row, "symboltoken").toLongLong());
+}
+
+// "BTST" is a share bought yesterday, "SELLFROMDP" one that lies with the depository.
+QString motilal_product(const QJsonObject& row, const char* key) {
+    static const QHash<QString, QString> kProducts{{"VALUEPLUS", "MIS"},  {"DELIVERY", "CNC"}, {"BTST", "CNC"},
+                                                   {"SELLFROMDP", "CNC"}, {"NORMAL", "NRML"},  {"MTF", "MTF"}};
+    const QString word = motilal_text(row, key).toUpper();
+    return kProducts.value(word, word);
+}
+
+const char* motilal_product_word(ProductType product) {
+    switch (product) {
+        case ProductType::Intraday:
+            return "VALUEPLUS";
+        case ProductType::Delivery:
+            return "DELIVERY";
+        case ProductType::MTF:
+            return "MTF";
+        default:
+            return "NORMAL";
+    }
+}
+
+QString motilal_order_type(const QJsonObject& row) {
+    const QString word = motilal_text(row, "ordertype");
+    const auto type = order_type_from_str(word);
+    if (type == OrderType::StopLoss && motilal_num(row, "price") > 0) // it has one word for both kinds
+        return QLatin1String(order_type_str(OrderType::StopLossLimit));
+    return type ? QLatin1String(order_type_str(*type)) : word;
+}
+
+QString motilal_order_state(const QJsonObject& row) {
+    static const QHash<QString, QString> kWords{
+        {"traded", "filled"},     {"partial", "partial"}, {"cancel", "cancelled"},
+        {"rejected", "rejected"}, {"error", "rejected"},  {"sent", "pending"},
+    };
+    const QString state = kWords.value(motilal_text(row, "orderstatus").toLower(), QStringLiteral("open"));
+    if (state != QLatin1String("open")) // "Confirm" is at the exchange
+        return state;
+    if (motilal_num(row, "totalqtytraded") > 0)
+        return QStringLiteral("partial");
+    return motilal_says(row, "ordertype", "STOPLOSS") ? QStringLiteral("trigger_pending") : state;
+}
+
+// Prices in the list of trades are whole numbers; `precision` says where the point goes, if it is
+// there: it is left out, or 0, for prices in paise.
+double motilal_trade_price(const QJsonObject& trade) {
+    const int places = motilal_text(trade, "precision").toInt();
+    return motilal_num(trade, "tradeprice") / std::pow(10.0, places > 0 ? places : 2);
+}
+
+// Why there is no such order; empty when there is.
+QString motilal_order_problem(const Instrument& listing, ProductType product) {
+    static const QSet<QString> kDerivatives{"NFO", "BFO", "MCX"};
+    const bool shares = listing.exchange == QLatin1String("NSE") || listing.exchange == QLatin1String("BSE");
+    if (listing.instrument_type == InstrumentType::INDEX)
+        return listing.symbol + " is an index and cannot be traded itself. Choose one of its futures or options.";
+    if (!shares && !kDerivatives.contains(listing.exchange)) // orders in contracts, positions in dollars
+        return "Currency contracts are not traded here: Motilal Oswal counts them differently in orders and in "
+               "positions. Use its own app for them.";
+    if (product == ProductType::CoverOrder || product == ProductType::BracketOrder)
+        return "Motilal Oswal's API takes no bracket or cover orders. Place a regular order.";
+    if (!shares && (product == ProductType::Delivery || product == ProductType::MTF))
+        return "Delivery (CNC) and MTF are for shares. Choose Margin (NRML) or Intraday (MIS).";
+    return {};
+}
+
+} // namespace
+
+// ── Requests ────────────────────────────────────────────────────────────────
 
 QMap<QString, QString> MotilalBroker::auth_headers(const BrokerCredentials& creds) const {
-    // Motilal's API documentation lists both `accesstoken` and `Authorization`
-    // as mandatory on authenticated calls — current deployments accept either
-    // alone, but sending both is the safe form per FAQ. ApiSecretKey is also
-    // documented as mandatory; we don't have a separate API-secret slot in
-    // our credential model (api_secret = login password), so use api_secret
-    // here and let the user-facing UI document this packing.
-    //
-    // vendorinfo carries the trading account identifier (UCC). An empty
-    // vendorinfo causes a class of permission errors on dealer-flagged accounts.
-    return {
-        {"Authorization", creds.access_token},
-        {"accesstoken", creds.access_token}, // duplicate of Authorization per doc
-        {"Content-Type", "application/json"},
-        {"Accept", "application/json"},
-        {"ApiKey", creds.api_key},
-        {"ApiSecretKey", creds.api_secret},
-        {"User-Agent", "MOSL/V.1.1.0"},
+    const QString version = QCoreApplication::applicationVersion();
+    QMap<QString, QString> headers{
+        {"User-Agent", "MOSL/V.1.1.0"}, // its interface's name, not ours
+        {"ApiKey", motilal_part(creds.api_key, 0)},
+        {"vendorinfo", motilal_part(creds.api_key, 1).toUpper()},
+        {"SourceId", "WEB"},
         {"ClientLocalIp", "127.0.0.1"},
         {"ClientPublicIp", "127.0.0.1"},
         {"MacAddress", "00:00:00:00:00:00"},
-        {"SourceId", "WEB"},
-        {"vendorinfo", creds.user_id.isEmpty() ? creds.api_key : creds.user_id},
         {"osname", "Windows 10"},
-        {"osversion", "10.0"},
+        {"osversion", "10.0.19041"},
         {"devicemodel", "PC"},
-        {"manufacturer", "Generic"},
-        {"productname", "FinceptTerminal"},
-        {"productversion", FINCEPT_VERSION_STRING},
+        {"manufacturer", "PC"},
+        {"productname", "Fincept Terminal"},
+        {"productversion", version.isEmpty() ? QStringLiteral("1.0") : version},
         {"browsername", "Chrome"},
         {"browserversion", "120.0"},
     };
+    const auto add = [&headers](const char* name, const QString& value) {
+        if (!value.isEmpty())
+            headers.insert(QLatin1String(name), value);
+    };
+    add("apisecretkey", motilal_part(creds.api_secret, 1));
+    add("Authorization", motilal_part(creds.access_token, 0));
+    add("accesstoken", motilal_part(creds.access_token, 1));
+    return headers;
 }
 
-// ---------- exchange_token ----------
-// ApiKey    = api_key
-// ApiSecret = password
-// AuthCode  = "dob:::totp"
+ApiResponse<QJsonObject> MotilalBroker::ask(const BrokerCredentials& creds, const QString& call,
+                                            const QJsonObject& body) const {
+    const auto resp =
+        BrokerHttp::instance().post_json(QLatin1String(base_url()) + "/rest/" + call, body, auth_headers(creds));
+    if (resp.success && motilal_says(resp.json, "status", "SUCCESS"))
+        return {true, resp.json};
+    // With what it said, when it was Motilal Oswal that refused
+    return {false, resp.json.isEmpty() ? std::nullopt : std::optional(resp.json), motilal_refusal(resp)};
+}
+
+ApiResponse<QVector<QJsonObject>> MotilalBroker::book(const BrokerCredentials& creds, const QString& call) const {
+    static const QSet<QString> kNothing{"MO1013", "MO1014", "MO1015", "MO1016"}; // "Order Not Found", …
+    const auto answer = ask(creds, call);
+    const QJsonObject said = answer.data.value_or(QJsonObject());
+    if (!answer.success && !kNothing.contains(motilal_text(said, "errorcode")))
+        return {false, std::nullopt, answer.error};
+    QVector<QJsonObject> rows;
+    const QJsonArray given = said.value("data").toArray();
+    for (const QJsonValue& row : given)
+        rows.append(row.toObject());
+    return {true, rows};
+}
+
+// ── Session ─────────────────────────────────────────────────────────────────
 
 TokenExchangeResponse MotilalBroker::exchange_token(const QString& api_key, const QString& api_secret,
                                                     const QString& auth_code) {
-    QStringList auth_parts = auth_code.split(":::");
-    QString dob = (auth_parts.size() >= 1) ? auth_parts[0] : "";
-    QString totp = (auth_parts.size() >= 2) ? auth_parts[1] : "";
-
-    // SHA256(password + api_key)
-    QString raw = api_secret + api_key;
-    QString hashed_pw = QString(QCryptographicHash::hash(raw.toUtf8(), QCryptographicHash::Sha256).toHex());
-
-    QJsonObject body;
-    body["userid"] = api_key; // user ID = api_key for Motilal
-    body["password"] = hashed_pw;
-    body["2FA"] = dob;
-    if (!totp.isEmpty())
-        body["totp"] = totp;
-
-    QMap<QString, QString> login_headers = {
-        {"Content-Type", "application/json"},
-        {"Accept", "application/json"},
-        {"ApiKey", api_key},
-        {"User-Agent", "MOSL/V.1.1.0"},
-        {"ClientLocalIp", "127.0.0.1"},
-        {"ClientPublicIp", "127.0.0.1"},
-        {"MacAddress", "00:00:00:00:00:00"},
-        {"SourceId", "WEB"},
-        {"vendorinfo", api_key},
-        {"osname", "Windows 10"},
-        {"osversion", "10.0"},
-        {"devicemodel", "PC"},
-        {"manufacturer", "Generic"},
-        {"productname", "FinceptTerminal"},
-        {"productversion", FINCEPT_VERSION_STRING},
-        {"browsername", "Chrome"},
-        {"browserversion", "120.0"},
+    const auto refuse = [](QString why) {
+        why.remove(kMotilalExpired); // there is no session yet to end
+        LOG_ERROR(kMotilalTag, logf("Broker sign-in failed", {{"broker", kMotilalId}, {"error", why}}));
+        return TokenExchangeResponse{.success = false, .error = why};
     };
+    const QString client = motilal_part(api_key, 1).toUpper();
+    if (motilal_part(api_key, 0).isEmpty() || client.isEmpty())
+        return refuse("Enter the API key from invest.motilaloswal.com/moapi and your client code together, as "
+                      "API key:::client code.");
+    BrokerCredentials keys;
+    keys.api_key = api_key;
+    keys.api_secret = api_secret;
 
-    auto& http = BrokerHttp::instance();
-    auto resp = http.post_json(QString("%1/rest/login/v3/authdirectapi").arg(BASE), body, login_headers);
-
-    if (!resp.success)
-        return {.success = false, .error = "Login failed: " + resp.error};
-
-    QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    if (!doc.isObject())
-        return {.success = false, .error = "Login: invalid response"};
-
-    QJsonObject obj = doc.object();
-    if (obj.value("status").toString() != "SUCCESS")
-        return {.success = false, .error = obj.value("message").toString("Login failed")};
-
-    QString token = obj.value("AuthToken").toString();
-    if (token.isEmpty())
-        return {.success = false, .error = "Login: no AuthToken in response"};
-
-    // Motilal AuthToken is valid for the trading day; 2FA (TOTP/OTP) can't be
-    // replayed silently, so detect-only. Startup hint.
-    const QString extra = with_token_expiry({}, next_ist_flush_epoch(6, 0));
-    return {.success = true, .access_token = token, .user_id = api_key, .additional_data = extra};
+    // Signed in on its page one ends at an address with the token in it (also with the ":::" of empty boxes).
+    static const QRegularExpression kInAddress(QStringLiteral("authtoken=([^&#:\\s]+)"),
+                                               QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch address = kInAddress.match(auth_code);
+    QJsonObject extra;
+    if (address.hasMatch()) {
+        keys.access_token = QUrl::fromPercentEncoding(address.captured(1).toUtf8());
+    } else {
+        const QString second = motilal_part(auth_code, 0).toUpper();
+        const TotpEntry totp = totp_entry(motilal_part(auth_code, 1));
+        if (motilal_part(api_secret, 0).isEmpty() || second.isEmpty())
+            return refuse("Enter your password, and your PAN or your birth date as DD/MM/YYYY.");
+        if (totp.code.isEmpty())
+            return refuse("Enter the six digits your TOTP app shows now, or the TOTP secret key from the dashboard of "
+                          "invest.motilaloswal.com/moapi.");
+        const QByteArray password = (motilal_part(api_secret, 0) + motilal_part(api_key, 0)).toUtf8();
+        const auto login = ask(
+            keys, "login/v7/authdirectapi",
+            {{"userid", client},
+             {"password", QString::fromLatin1(QCryptographicHash::hash(password, QCryptographicHash::Sha256).toHex())},
+             {"2FA", second},
+             {"totp", totp.code}});
+        if (!login.success)
+            return refuse(login.error);
+        keys.access_token = motilal_text(*login.data, "AuthToken");
+        if (keys.access_token.isEmpty())
+            return refuse("Motilal Oswal gave no session.");
+        if (motilal_says(*login.data, "isAuthTokenVerified", "FALSE"))
+            return refuse("Motilal Oswal wants a code it sends by SMS for this sign-in. Set up a TOTP app in the "
+                          "dashboard of invest.motilaloswal.com/moapi and sign in with that.");
+        if (totp.from_secret)
+            extra["login"] = auth_code;
+    }
+    // Newer API keys come with a secret key, and their calls want a second token made with it.
+    if (!motilal_part(api_secret, 1).isEmpty()) {
+        const auto access = ask(keys, "login/v1/getaccesstoken");
+        const QString token = motilal_text(access.data.value_or(QJsonObject()), "accesstoken");
+        if (token.isEmpty())
+            return refuse(access.success ? "Motilal Oswal gave no access token." : access.error);
+        keys.access_token += ":::" + token;
+    }
+    LOG_INFO(kMotilalTag, logf("Broker sign-in succeeded", {{"broker", kMotilalId}}));
+    return {.success = true,
+            .access_token = keys.access_token,
+            .user_id = client,
+            .additional_data = with_token_expiry(QString::fromUtf8(QJsonDocument(extra).toJson(QJsonDocument::Compact)),
+                                                 next_ist_flush_epoch(6, 0))};
 }
 
-// ---------- place_order ----------
+TokenExchangeResponse MotilalBroker::refresh_session(const BrokerCredentials& creds) {
+    const QString login = motilal_text(QJsonDocument::fromJson(creds.additional_data.toUtf8()).object(), "login");
+    if (login.isEmpty())
+        return {.success = false, .error = "Motilal Oswal's sessions end every morning. Sign in with a new TOTP code."};
+    return exchange_token(creds.api_key, creds.api_secret, login);
+}
+
+// ── Orders ──────────────────────────────────────────────────────────────────
+
+MotilalBroker::Terms MotilalBroker::terms_of(const BrokerCredentials& creds, const Instrument& listing,
+                                             const UnifiedOrder& order) {
+    // Orders go out in lots; the books and this app count pieces.
+    const int lot = std::max(1, listing.lot_size);
+    const qint64 lots = qRound64(order.quantity / lot);
+    if (lots <= 0 || std::abs(static_cast<double>(lots) * lot - order.quantity) > 1e-6)
+        return {.problem = QStringLiteral("%1 trades in lots of %2, and %3 is not a whole number of them.")
+                               .arg(listing.symbol)
+                               .arg(lot)
+                               .arg(order.quantity)};
+
+    const bool stop = order.order_type == OrderType::StopLoss || order.order_type == OrderType::StopLossLimit;
+    const auto on_tick = [&listing](double price) { return tick_price_text(price, listing.tick_size).toDouble(); };
+    Terms terms;
+    terms.type = stop ? QStringLiteral("STOPLOSS") : QStringLiteral("LIMIT");
+    terms.lots = lots;
+    terms.limit = on_tick(order.price);
+    terms.trigger = stop ? on_tick(order.stop_price) : 0.0;
+    if (order.order_type == OrderType::Limit || order.order_type == OrderType::StopLossLimit)
+        return terms;
+
+    double reference = order.stop_price;
+    if (!stop) {
+        const auto quotes = get_quotes(creds, {listing.canonical_topic_id()});
+        if (!quotes.success)
+            return {.problem = quotes.error};
+        reference = quotes.data->isEmpty() ? 0.0 : quotes.data->first().ltp;
+    }
+    const auto limit = protected_limit(market_protection(listing, order.side, reference));
+    if (!limit)
+        return {.problem = "Motilal Oswal takes no market orders from an API, and there is no price of " +
+                           listing.symbol + " to make a limit order from. Place a limit order."};
+    terms.limit = *limit;
+    terms.note = protection_note(kMotilalName, tick_price_text(*limit, listing.tick_size), stop);
+    return terms;
+}
 
 OrderPlaceResponse MotilalBroker::place_order(const BrokerCredentials& creds, const UnifiedOrder& order) {
-    QJsonObject body;
-    body["exchange"] = mo_exchange(order.exchange);
-    body["buyorsell"] = (order.side == OrderSide::Buy) ? "BUY" : "SELL";
-    body["ordertype"] = mo_enum_map().order_type_or(order.order_type, "MARKET");
-    body["producttype"] = mo_enum_map().product_or(order.product_type, "DELIVERY");
-    body["orderduration"] = "DAY";
-    body["price"] = order.price;
-    body["triggerprice"] = order.stop_price;
-    // Motilal's place endpoint expects `quantityinlot` — LOTS for derivatives,
-    // shares for cash. UnifiedOrder.quantity is pieces app-wide, so convert via the
-    // master's lot size (cash rows carry marketlot=1 → no-op). A 75-piece NIFTY
-    // order must not transmit as 75 lots.
-    //
-    // Integer division must not be used to "let the broker reject it": that only
-    // holds below one lot. 100 pieces at lot 75 truncates to 1 lot = 75 pieces —
-    // accepted broker-side, but 25 pieces short of what the caller asked for and
-    // reported back as 100. Reject a non-multiple here instead of transmitting
-    // less than requested.
-    auto lot_inst = InstrumentService::instance().find_by_token(order.instrument_token.toUInt(), "motilal");
-    if (!lot_inst.has_value())
-        lot_inst = InstrumentService::instance().find(order.symbol, order.exchange, "motilal");
+    const auto listing = broker_listing(order.symbol, order.exchange, kMotilalId);
+    if (!listing)
+        return {false, {}, no_listing_reason(order.symbol, order.exchange, kMotilalId, kMotilalName)};
+    if (const QString problem = motilal_order_problem(*listing, order.product_type); !problem.isEmpty())
+        return {false, {}, problem};
+    static const QSet<QString> kValidities{"DAY", "IOC", "GTC"}; // it says itself where the last is taken
+    const QString validity = order.validity.isEmpty() ? QStringLiteral("DAY") : order.validity.toUpper();
+    if (!kValidities.contains(validity))
+        return {false, {}, "Motilal Oswal takes DAY, IOC and GTC orders, not " + validity + '.'};
+    const Terms terms = terms_of(creds, *listing, order);
+    if (!terms.problem.isEmpty())
+        return {false, {}, terms.problem};
 
-    // symboltoken is the ONLY contract identifier in the payload. The equity ticket does not carry
-    // one (only the F&O chain fills UnifiedOrder::instrument_token), so take it from the resolved
-    // master row; the old 0 could never match a contract.
-    qint64 symbol_token = order.instrument_token.toLongLong();
-    if (symbol_token <= 0 && lot_inst.has_value())
-        symbol_token = lot_inst->instrument_token;
-    if (symbol_token <= 0)
-        return {false, "",
-                "Motilal place_order: symboltoken not found for " + order.exchange + ":" + order.symbol +
-                    " (instrument master not loaded yet?)"};
-    body["symboltoken"] = symbol_token;
-
-    // With no master row the lot size is unknown and the piece count below would go out as a LOT
-    // count — a 75-piece NIFTY order as 75 lots. Cash segments are 1:1; derivatives must refuse.
-    static const QStringList kLotSegments = {"NFO", "BFO", "CDS", "BCD", "MCX", "NCDEX"};
-    if (!lot_inst.has_value() && kLotSegments.contains(order.exchange.toUpper()))
-        return {false, "",
-                "Motilal place_order: lot size unknown for " + order.exchange + ":" + order.symbol +
-                    " (instrument master not loaded) — refusing to send a piece quantity as lots"};
-
-    const int qty = static_cast<int>(order.quantity);
-    const int lot = (lot_inst.has_value() && lot_inst->lot_size > 1) ? lot_inst->lot_size : 1;
-    if (lot > 1 && qty % lot != 0)
-        return {false, "", QString("Quantity %1 is not a multiple of lot size %2").arg(qty).arg(lot)};
-    body["quantityinlot"] = qty / lot;
-    body["disclosedquantity"] = 0;
-    body["amoorder"] = order.amo ? "Y" : "N";
-    body["algoid"] = "";
-    body["goodtilldate"] = "";
-    // Stable per order intent (UnifiedOrder::client_order_id) so a retry after an 8s
-    // client-side timeout carries the same reference (see BrokerClientOrderId.h).
-    // Motilal caps `tag` at 10 chars.
-    body["tag"] = client_order_ref_for(order, 10);
-    body["participantcode"] = "";
-    body["clientcode"] = creds.user_id; // required for dealer accounts; harmless for investor
-
-    auto& http = BrokerHttp::instance();
-    // v2 is the current place-order endpoint per docs; v1 is deprecated.
-    auto resp = http.post_json(QString("%1/rest/trans/v2/placeorder").arg(BASE), body, auth_headers(creds));
-
-    if (!resp.success)
-        return {false, "", checked_error(resp, "place_order failed")};
-
-    QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    if (!doc.isObject())
-        return {false, "", "place_order: invalid response"};
-
-    QJsonObject obj = doc.object();
-    if (obj.value("status").toString() != "SUCCESS")
-        return {false, "", obj.value("message").toString("place_order failed")};
-
-    QString order_id = obj.value("uniqueorderid").toString();
-    return {true, order_id, ""};
+    const QString tag = client_order_ref_for(order, 10);
+    const auto answer = ask(creds, "trans/v2/placeorder",
+                            {{"exchange", listing->brexchange},
+                             {"symboltoken", listing->instrument_token},
+                             {"buyorsell", order.side == OrderSide::Buy ? "BUY" : "SELL"},
+                             {"ordertype", terms.type},
+                             {"producttype", motilal_product_word(order.product_type)},
+                             {"orderduration", validity},
+                             {"price", terms.limit},
+                             {"triggerprice", terms.trigger},
+                             {"quantityinlot", terms.lots},
+                             {"disclosedquantity", 0},
+                             {"amoorder", order.amo ? "Y" : "N"},
+                             {"tag", tag}});
+    QString number = answer.success ? motilal_text(*answer.data, "uniqueorderid") : QString();
+    // No answer, or none with a number, says nothing about the order: look whether it is there.
+    if (number.isEmpty() && (answer.success || answer_lost(answer.error)))
+        number = motilal_text(order_row(creds, tag).data.value_or(QJsonObject()), "uniqueorderid");
+    if (!number.isEmpty())
+        return {true, number, {}, terms.note};
+    if (answer.success)
+        return {false, {}, "Motilal Oswal gave no number for the order: outcome unknown. Look in the order book."};
+    return {false, {}, answer.error};
 }
 
-// ---------- modify_order ----------
-
-ApiResponse<QJsonObject> MotilalBroker::modify_order(const BrokerCredentials& creds, const QString& order_id,
-                                                     const QJsonObject& mods) {
-    int64_t ts = now_ts();
-
-    // Only forward what the caller supplied — defaulting newprice/qty to 0 will
-    // overwrite the original order with a zero-priced/zero-qty LIMIT.
-    QJsonObject body;
-    body["uniqueorderid"] = order_id;
-    if (mods.contains("orderType"))
-        body["newordertype"] = mods.value("orderType").toString();
-    body["neworderduration"] = mods.value("orderDuration").toString("DAY");
-    if (mods.contains("price"))
-        body["newprice"] = mods.value("price").toDouble();
-    if (mods.contains("triggerPrice"))
-        body["newtriggerprice"] = mods.value("triggerPrice").toDouble();
-    if (mods.contains("quantity")) {
-        // Same pieces→lots conversion as place_order (newquantityinlot is LOTS).
-        // Recover the order's symboltoken from the order book → master lot size →
-        // convert. Falls back to raw pieces (legacy) if the order/token/lot is
-        // unresolved, so it never over-sizes silently.
-        int new_qty_lot = mods.value("quantity").toInt();
-        auto ob = BrokerHttp::instance().post_json(QString("%1/rest/book/v5/getorderbook").arg(BASE), QJsonObject{},
-                                                   auth_headers(creds));
-        if (ob.success) {
-            const auto doc = QJsonDocument::fromJson(ob.raw_body.toUtf8());
-            for (const auto& v : doc.object().value("data").toArray()) {
-                const auto o = v.toObject();
-                if (o.value("uniqueorderid").toString() == order_id) {
-                    const quint32 token = o.value("symboltoken").toVariant().toUInt();
-                    auto minst = InstrumentService::instance().find_by_token(token, "motilal");
-                    if (minst.has_value() && minst->lot_size > 1) {
-                        const int q = mods.value("quantity").toInt();
-                        // Same rule as place_order: truncating a non-multiple
-                        // silently modifies the order to fewer pieces than asked.
-                        if (q % minst->lot_size != 0)
-                            return {false, std::nullopt,
-                                    QString("Quantity %1 is not a multiple of lot size %2")
-                                        .arg(q)
-                                        .arg(minst->lot_size),
-                                    ts};
-                        new_qty_lot = q / minst->lot_size;
-                    }
-                    break;
-                }
-            }
-        }
-        body["newquantityinlot"] = new_qty_lot;
+ApiResponse<QJsonObject> MotilalBroker::order_row(const BrokerCredentials& creds, const QString& order) const {
+    const auto rows = book(creds, "book/v5/getorderbook");
+    if (!rows.success)
+        return {false, std::nullopt, rows.error};
+    for (const QJsonObject& row : *rows.data) {
+        if (!order.isEmpty() && (motilal_text(row, "uniqueorderid") == order || motilal_text(row, "tag") == order))
+            return {true, row};
     }
-    body["newdisclosedquantity"] = 0;
-    body["newgoodtilldate"] = mods.value("goodtilldate").toString("");
-    body["lastmodifiedtime"] = mods.value("lastmodifiedtime").toString("");
-    body["qtytradedtoday"] = mods.value("qtytradedtoday").toInt(0);
-    body["clientcode"] = creds.user_id;
-
-    auto& http = BrokerHttp::instance();
-    // v5 is the current modify endpoint; v2 is being phased out.
-    auto resp = http.post_json(QString("%1/rest/trans/v5/modifyorder").arg(BASE), body, auth_headers(creds));
-
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "modify_order failed"), ts};
-
-    QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    if (!doc.isObject())
-        return {false, std::nullopt, "modify_order: invalid response", ts};
-
-    QJsonObject obj = doc.object();
-    if (obj.value("status").toString() != "SUCCESS")
-        return {false, std::nullopt, obj.value("message").toString("modify_order failed"), ts};
-
-    return {true, obj, "", ts};
+    return {false, std::nullopt, "Motilal Oswal's order book has no order " + order + '.'};
 }
 
-// ---------- cancel_order ----------
+OrderPlaceResponse MotilalBroker::change_order(const BrokerCredentials& creds, const OrderChange& change) {
+    const auto refuse = [&change](const QString& why) { return OrderPlaceResponse{false, change.now.order_id, why}; };
+    const auto listing = broker_listing(change.now.symbol, change.now.exchange, kMotilalId);
+    if (!listing)
+        return refuse(no_listing_reason(change.now.symbol, change.now.exchange, kMotilalId, kMotilalName));
+    const auto side = order_side_from_str(change.now.side);
+    if (!side)
+        return refuse("The order does not say whether it buys or sells. Cancel it and place a new one.");
+    const auto found = order_row(creds, change.now.order_id);
+    if (!found.success)
+        return refuse(found.error);
+    const QJsonObject row = *found.data;
+    if (motilal_num(row, "totalqtytraded") > 0)
+        return refuse("Part of this order has filled, and Motilal Oswal does not say whether a new quantity counts "
+                      "that part. Cancel it and place a new one for the rest.");
+
+    UnifiedOrder wanted;
+    wanted.side = *side;
+    wanted.order_type = change.type;
+    wanted.quantity = change.quantity;
+    wanted.price = change.price;
+    wanted.stop_price = change.stop_price;
+    const Terms terms = terms_of(creds, *listing, wanted);
+    if (!terms.problem.isEmpty())
+        return refuse(terms.problem);
+    // It wants to hear when the order last changed; for one that never did, its book has a 0 there.
+    QString stamp;
+    for (const char* key : {"lastmodifiedtime", "recordinserttime", "entrydatetime"}) {
+        if (stamp.isEmpty() && motilal_text(row, key) != QLatin1String("0"))
+            stamp = motilal_text(row, key);
+    }
+    const QString duration = motilal_text(row, "orderduration").toUpper();
+    const auto answer =
+        ask(creds, "trans/v5/modifyorder",
+            {{"uniqueorderid", motilal_text(row, "uniqueorderid")},
+             {"newordertype", terms.type},
+             {"neworderduration", duration},
+             {"newprice", terms.limit},
+             {"newtriggerprice", terms.trigger},
+             {"newquantityinlot", terms.lots},
+             {"newdisclosedquantity", motilal_num(row, "disclosedqty")},
+             {"newgoodtilldate", duration == QLatin1String("GTD") ? motilal_text(row, "goodtilldate") : QString()},
+             {"lastmodifiedtime", stamp},
+             {"qtytradedtoday", 0}});
+    if (!answer.success)
+        return refuse(answer.error);
+    return {true, change.now.order_id, {}, terms.note};
+}
 
 ApiResponse<QJsonObject> MotilalBroker::cancel_order(const BrokerCredentials& creds, const QString& order_id) {
-    int64_t ts = now_ts();
-
-    QJsonObject body;
-    body["uniqueorderid"] = order_id;
-    body["clientcode"] = creds.user_id;
-
-    auto& http = BrokerHttp::instance();
-    // v2 cancel endpoint; v1 is deprecated.
-    auto resp = http.post_json(QString("%1/rest/trans/v2/cancelorder").arg(BASE), body, auth_headers(creds));
-
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "cancel_order failed"), ts};
-
-    QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    if (!doc.isObject())
-        return {false, std::nullopt, "cancel_order: invalid response", ts};
-
-    QJsonObject obj = doc.object();
-    if (obj.value("status").toString() != "SUCCESS")
-        return {false, std::nullopt, obj.value("message").toString("cancel_order failed"), ts};
-
-    return {true, obj, "", ts};
+    const auto answer = ask(creds, "trans/v2/cancelorder", {{"uniqueorderid", order_id}});
+    return answer.success ? answer : ApiResponse<QJsonObject>{false, std::nullopt, answer.error};
 }
-
-// ---------- get_orders ----------
 
 ApiResponse<QVector<BrokerOrderInfo>> MotilalBroker::get_orders(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-
-    auto& http = BrokerHttp::instance();
-    // v5 is the current orderbook endpoint.
-    auto resp = http.post_json(QString("%1/rest/book/v5/getorderbook").arg(BASE), QJsonObject{}, auth_headers(creds));
-
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "get_orders failed"), ts};
-
-    QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    if (!doc.isObject())
-        return {false, std::nullopt, "get_orders: invalid response", ts};
-
-    QJsonObject obj = doc.object();
-    if (obj.value("status").toString() != "SUCCESS")
-        return {false, std::nullopt, obj.value("message").toString("get_orders failed"), ts};
-
-    QJsonArray arr = obj.value("data").toArray();
-    QVector<BrokerOrderInfo> orders;
-    orders.reserve(arr.size());
-
-    for (const QJsonValue& v : arr) {
-        QJsonObject o = v.toObject();
-        BrokerOrderInfo info;
-        info.order_id = o.value("uniqueorderid").toString();
-        info.symbol = o.value("symbol").toString();
-        info.exchange = o.value("exchange").toString();
-        info.quantity = o.value("orderqty").toInt();
-        info.price = o.value("price").toDouble();
-        info.stop_price = o.value("triggerprice").toDouble();
-        info.avg_price = o.value("averageprice").toDouble();
-        info.filled_qty = o.value("qtytradedtoday").toInt();
-        info.status = mo_status(o.value("orderstatus").toString());
-        info.side = o.value("buyorsell").toString().toLower();
-        info.order_type = o.value("ordertype").toString();
-        info.product_type = o.value("producttype").toString();
-        info.timestamp = o.value("lastmodifiedtime").toString();
-        orders.append(info);
-    }
-
-    return {true, orders, "", ts};
-}
-
-// ---------- get_trade_book ----------
-
-ApiResponse<QJsonObject> MotilalBroker::get_trade_book(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-
-    auto& http = BrokerHttp::instance();
-    // v4 is current; v1 is deprecated.
-    auto resp = http.post_json(QString("%1/rest/book/v4/gettradebook").arg(BASE), QJsonObject{}, auth_headers(creds));
-
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "get_trade_book failed"), ts};
-
-    QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    if (!doc.isObject())
-        return {false, std::nullopt, "get_trade_book: invalid response", ts};
-
-    return {true, doc.object(), "", ts};
-}
-
-// ---------- get_positions ----------
-
-ApiResponse<QVector<BrokerPosition>> MotilalBroker::get_positions(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-
-    auto& http = BrokerHttp::instance();
-    // v4 is the current position endpoint.
-    auto resp = http.post_json(QString("%1/rest/book/v4/getposition").arg(BASE), QJsonObject{}, auth_headers(creds));
-
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "get_positions failed"), ts};
-
-    QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    if (!doc.isObject())
-        return {false, std::nullopt, "get_positions: invalid response", ts};
-
-    QJsonObject obj = doc.object();
-    if (obj.value("status").toString() != "SUCCESS")
-        return {false, std::nullopt, obj.value("message").toString("get_positions failed"), ts};
-
-    QJsonArray arr = obj.value("data").toArray();
-    QVector<BrokerPosition> positions;
-
-    for (const QJsonValue& v : arr) {
-        QJsonObject o = v.toObject();
-        // net qty = buyquantity - sellquantity
-        int buy_qty = o.value("buyquantity").toInt();
-        int sell_qty = o.value("sellquantity").toInt();
-        int net_qty = buy_qty - sell_qty;
-        if (net_qty == 0)
-            continue;
-
-        double buy_amt = o.value("buyamount").toDouble();
-        double avg_px = (buy_qty > 0) ? (buy_amt / buy_qty) : 0.0;
-
-        BrokerPosition pos;
-        pos.symbol = o.value("symbol").toString();
-        pos.exchange = o.value("exchange").toString();
-        pos.product_type = o.value("productname").toString();
-        pos.quantity = net_qty;
-        pos.avg_price = avg_px;
-        pos.ltp = o.value("LTP").toDouble();
-        pos.pnl = o.value("marktomarket").toDouble() + o.value("bookedprofitloss").toDouble();
-        pos.side = net_qty > 0 ? "LONG" : "SHORT";
-        positions.append(pos);
-    }
-
-    return {true, positions, "", ts};
-}
-
-// ---------- get_holdings ----------
-
-ApiResponse<QVector<BrokerHolding>> MotilalBroker::get_holdings(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-
-    auto& http = BrokerHttp::instance();
-    // v3 dpholding endpoint.
-    auto resp = http.post_json(QString("%1/rest/report/v3/getdpholding").arg(BASE), QJsonObject{}, auth_headers(creds));
-
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "get_holdings failed"), ts};
-
-    QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    if (!doc.isObject())
-        return {false, std::nullopt, "get_holdings: invalid response", ts};
-
-    QJsonObject obj = doc.object();
-    if (obj.value("status").toString() != "SUCCESS")
-        return {false, std::nullopt, obj.value("message").toString("get_holdings failed"), ts};
-
-    QJsonArray arr = obj.value("data").toArray();
-    QVector<BrokerHolding> holdings;
-
-    for (const QJsonValue& v : arr) {
-        QJsonObject o = v.toObject();
-        BrokerHolding h;
-        h.symbol = o.value("scripname").toString();
-        // Exchange comes from the holdings row when present; fall back to NSE
-        // (the dpholdings endpoint is primarily NSE-listed equities).
-        h.exchange = o.value("exchange").toString();
-        if (h.exchange.isEmpty())
-            h.exchange = "NSE";
-        h.quantity = o.value("dpquantity").toInt();
-        h.avg_price = o.value("buyavgprice").toDouble();
-        // No LTP in holdings response — leave as 0; caller can fetch quotes separately
-        h.ltp = 0.0;
-        h.pnl = 0.0;
-        holdings.append(h);
-    }
-
-    return {true, holdings, "", ts};
-}
-
-// ---------- get_funds ----------
-// Uses /rest/report/v1/getreportmargindetail — returns array of {srno, amount}
-// srno 102 = available, srno 220 = collateral, srno 300 = utilised
-
-ApiResponse<BrokerFunds> MotilalBroker::get_funds(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-
-    auto& http = BrokerHttp::instance();
-    // v3 margin detail endpoint.
-    auto resp = http.post_json(QString("%1/rest/report/v3/getreportmargindetail").arg(BASE), QJsonObject{},
-                               auth_headers(creds));
-
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "get_funds failed"), ts};
-
-    QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    if (!doc.isObject())
-        return {false, std::nullopt, "get_funds: invalid response", ts};
-
-    QJsonObject obj = doc.object();
-    if (obj.value("status").toString() != "SUCCESS")
-        return {false, std::nullopt, obj.value("message").toString("get_funds failed"), ts};
-
-    QJsonArray arr = obj.value("data").toArray();
-
-    double available = 0.0;
-    double collateral = 0.0;
-    double used = 0.0;
-    bool got_avail = false;
-
-    for (const QJsonValue& v : arr) {
-        QJsonObject o = v.toObject();
-        int srno = o.value("srno").toInt();
-        double amount = o.value("amount").toDouble();
-        switch (srno) {
-            case 102:
-                available = amount;
-                got_avail = true;
-                break;
-            case 201:
-                if (!got_avail)
-                    available = amount;
-                break;
-            case 220:
-                collateral = amount;
-                break;
-            case 300:
-                used = amount;
-                break;
-            case 301:
-                if (used == 0.0)
-                    used = amount;
-                break;
-            default:
-                break;
+    const auto rows = book(creds, "book/v5/getorderbook");
+    if (!rows.success || !rows.data)
+        return {false, std::nullopt, rows.error};
+    // Average prices are whole numbers here, and nothing says where their point goes. The trades do.
+    QHash<QString, double> bought_at; // quantity x price
+    QHash<QString, double> traded;
+    if (std::any_of(rows.data->cbegin(), rows.data->cend(),
+                    [](const QJsonObject& row) { return motilal_num(row, "totalqtytraded") > 0; })) {
+        const auto trades = book(creds, "book/v4/gettradebook").data.value_or(QVector<QJsonObject>());
+        for (const QJsonObject& trade : trades) {
+            const QString order = motilal_text(trade, "uniqueorderid");
+            traded[order] += motilal_num(trade, "tradeqty");
+            bought_at[order] += motilal_num(trade, "tradeqty") * motilal_trade_price(trade);
         }
     }
 
-    BrokerFunds funds;
-    funds.available_balance = available;
-    funds.used_margin = used;
-    funds.total_balance = available + used;
-    funds.collateral = collateral;
-
-    return {true, funds, "", ts};
+    QVector<BrokerOrderInfo> orders;
+    for (const QJsonObject& o : *rows.data) {
+        const ListingName name = motilal_app_name(o);
+        BrokerOrderInfo info;
+        info.order_id = motilal_text(o, "uniqueorderid");
+        info.exchange_order_id = motilal_text(o, "orderid");
+        info.symbol = name.symbol;
+        info.exchange = name.exchange;
+        info.side = motilal_text(o, "buyorsell").toLower();
+        info.order_type = motilal_order_type(o);
+        info.product_type = motilal_product(o, "producttype");
+        info.quantity = motilal_num(o, "orderqty");
+        info.price = motilal_num(o, "price");
+        info.trigger_price = info.stop_price = motilal_num(o, "triggerprice");
+        info.status = motilal_order_state(o);
+        if (info.status != QLatin1String("rejected"))
+            info.filled_qty = motilal_num(o, "totalqtytraded");
+        if (info.filled_qty > 0 && traded.value(info.order_id) > 0)
+            info.avg_price = bought_at.value(info.order_id) / traded.value(info.order_id);
+        info.timestamp = motilal_time(o, {"entrydatetime", "recordinserttime", "lastmodifiedtime"});
+        info.message = motilal_text(o, "error");
+        orders.append(info);
+    }
+    return {true, orders};
 }
 
-// ---------- get_quotes ----------
-// POST /rest/report/v1/getltpdata per symbol
-// Prices are in paisa — divide by 100
+ApiResponse<QVector<BrokerFill>> MotilalBroker::get_fills(const BrokerCredentials& creds) {
+    const auto rows = book(creds, "book/v4/gettradebook");
+    if (!rows.success)
+        return {false, std::nullopt, rows.error};
+    QVector<BrokerFill> fills;
+    for (const QJsonObject& o : *rows.data) {
+        const auto side = order_side_from_str(motilal_text(o, "buyorsell"));
+        if (!side)
+            continue;
+        const ListingName name = motilal_app_name(o);
+        BrokerFill fill;
+        fill.fill_id = motilal_text(o, "tradeno");
+        fill.order_id = motilal_text(o, "uniqueorderid");
+        fill.symbol = name.symbol;
+        fill.exchange = name.exchange;
+        fill.product_type = motilal_product(o, "producttype");
+        fill.side = *side;
+        fill.quantity = motilal_num(o, "tradeqty");
+        fill.price = motilal_trade_price(o);
+        fill.timestamp = motilal_time(o, {"tradetime"});
+        fills.append(fill);
+    }
+    return {true, fills};
+}
+
+// ── Portfolio ───────────────────────────────────────────────────────────────
+
+ApiResponse<QVector<BrokerPosition>> MotilalBroker::get_positions(const BrokerCredentials& creds) {
+    const auto rows = book(creds, "book/v4/getposition");
+    if (!rows.success)
+        return {false, std::nullopt, rows.error};
+    QVector<BrokerPosition> positions;
+    for (const QJsonObject& o : *rows.data) {
+        // What came in from yesterday counts at yesterday's close in one pair of results, and at the
+        // price that was paid for it in the other.
+        const double today = motilal_num(o, "marktomarket") + motilal_num(o, "bookedprofitloss");
+        const bool both = o.contains("actualmarktomarket");
+        BrokerPosition p;
+        p.quantity = motilal_num(o, "buyquantity") - motilal_num(o, "sellquantity");
+        p.pnl = both ? motilal_num(o, "actualmarktomarket") + motilal_num(o, "actualbookedprofitloss") : today;
+        p.day_pnl = today;
+        if (p.quantity == 0 && p.pnl == 0 && today == 0)
+            continue;
+        const ListingName name = motilal_app_name(o);
+        p.symbol = name.symbol;
+        p.exchange = name.exchange;
+        p.product_type = motilal_product(o, "productname");
+        p.multiplier = p.exchange == QLatin1String("MCX") ? 0.0 : 1.0; // of commodities it does not say it
+        p.ltp = motilal_num(o, "LTP");
+        p.side = p.quantity > 0 ? "LONG" : p.quantity < 0 ? "SHORT" : "";
+        const bool sold = p.quantity < 0;
+        const double opened = motilal_num(o, sold ? "daysellquantity" : "daybuyquantity") +
+                              motilal_num(o, sold ? "cfsellquantity" : "cfbuyquantity");
+        if (opened > 0)
+            p.avg_price = (motilal_num(o, sold ? "daysellamount" : "daybuyamount") +
+                           motilal_num(o, sold ? "cfsellamount" : "cfbuyamount")) /
+                          opened;
+        if (p.quantity != 0 && p.ltp > 0 && p.avg_price > 0)
+            p.pnl_pct = (p.ltp - p.avg_price) / p.avg_price * (sold ? -100.0 : 100.0);
+        positions.append(p);
+    }
+    return {true, positions};
+}
+
+ApiResponse<QVector<BrokerHolding>> MotilalBroker::get_holdings(const BrokerCredentials& creds) {
+    const auto rows = book(creds, "report/v3/getdpholding");
+    if (!rows.success)
+        return {false, std::nullopt, rows.error};
+    QVector<BrokerHolding> holdings;
+    QVector<QString> names;
+    for (const QJsonObject& o : *rows.data) {
+        BrokerHolding h;
+        // The "Total Quantity", as of this morning: sales are only counted apart until the next day ("blockedquantity",
+        // against "executed or pending orders": invest.motilaloswal.com/moapi).
+        h.quantity = motilal_num(o, "dpquantity");
+        if (!(h.quantity > 0))
+            continue;
+        // By its number at one of the two exchanges; its name is "RELAXO EQ".
+        ListingName name = app_name({}, "NSE", kMotilalId, motilal_text(o, "nsesymboltoken").toLongLong());
+        if (name.symbol.isEmpty())
+            name = app_name({}, "BSE", kMotilalId, motilal_text(o, "bsescripcode").toLongLong());
+        h.symbol = name.symbol.isEmpty() ? motilal_text(o, "scripname") : name.symbol;
+        h.exchange = name.exchange;
+        h.avg_price = motilal_num(o, "buyavgprice");
+        h.invested_value = h.quantity * h.avg_price;
+        holdings.append(h);
+        names.append(h.exchange + ':' + h.symbol);
+    }
+    const auto quotes = get_quotes(creds, names); // it says nothing about what they are worth
+    if (!quotes.success)
+        LOG_WARN(kMotilalTag,
+                 logf("No last prices for the holdings", {{"broker", kMotilalId}, {"error", quotes.error}}));
+    QHash<QString, BrokerQuote> prices;
+    for (const BrokerQuote& quote : quotes.data.value_or(QVector<BrokerQuote>()))
+        prices.insert(quote.symbol, quote);
+    for (qsizetype i = 0; i < holdings.size(); ++i) {
+        BrokerHolding& h = holdings[i];
+        const BrokerQuote quote = prices.value(names.at(i));
+        h.ltp = quote.ltp;
+        h.prev_close = quote.close;
+        h.current_value = h.quantity * h.ltp;
+        if (h.ltp > 0 && h.avg_price > 0) {
+            h.pnl = h.current_value - h.invested_value;
+            h.pnl_pct = h.pnl / h.invested_value * 100.0;
+        }
+    }
+    return {true, holdings};
+}
+
+ApiResponse<BrokerFunds> MotilalBroker::get_funds(const BrokerCredentials& creds) {
+    const auto rows = book(creds, "report/v3/getreportmargindetail");
+    if (!rows.success)
+        return {false, std::nullopt, rows.error};
+    // A statement of numbered lines: 100 = 200 (cash 201, shares 220, …) - 300 (used) + 400 (result) - 500
+    QHash<int, double> lines;
+    for (const QJsonObject& row : *rows.data)
+        lines.insert(motilal_text(row, "srno").toInt(), motilal_num(row, "amount"));
+    if (!lines.contains(100) && !lines.contains(102))
+        return {false, std::nullopt, "Motilal Oswal's answer has no balance in it."};
+    BrokerFunds funds;
+    funds.available_balance = lines.contains(100) ? lines.value(100) : lines.value(102);
+    funds.used_margin = lines.value(300);
+    funds.total_balance = funds.available_balance + funds.used_margin;
+    funds.collateral = lines.value(220);
+    return {true, funds};
+}
+
+// ── Prices ──────────────────────────────────────────────────────────────────
 
 ApiResponse<QVector<BrokerQuote>> MotilalBroker::get_quotes(const BrokerCredentials& creds,
                                                             const QVector<QString>& symbols) {
-    int64_t ts = now_ts();
-    if (symbols.isEmpty())
-        return {true, QVector<BrokerQuote>{}, "", ts};
-
-    auto& http = BrokerHttp::instance();
     QVector<BrokerQuote> quotes;
-
-    for (const QString& sym : symbols) {
-        QString exch = "NSE", name = sym;
-        if (sym.contains(':')) {
-            exch = sym.section(':', 0, 0);
-            name = sym.section(':', 1);
+    QString error;
+    for (const QuoteTarget& target : quote_targets(symbols, kMotilalId)) {
+        // One instrument a call. Indices have a call of their own: another name for the exchange,
+        // prices in rupees instead of paise, and a list for an answer.
+        const bool index = target.listing.instrument_type == InstrumentType::INDEX;
+        const qint64 token = target.listing.instrument_token;
+        const auto answer =
+            index ? ask(creds, "report/v3/getindexltpdata",
+                        {{"exchangename", target.listing.brexchange}, {"scripcode", QString::number(token)}})
+                  : ask(creds, "report/v3/getltpdata", {{"exchange", target.listing.brexchange}, {"scripcode", token}});
+        if (!answer.success || !answer.data) {
+            error = answer.error;
+            if (!answer.data || error.startsWith(kMotilalExpired)) // the next one would fare no better
+                break;
+            continue;
         }
-        // symbol format: "NSE:RELIANCE:1660" — token in 3rd part if present
-        QString token_str;
-        if (name.contains(':')) {
-            token_str = name.section(':', 1);
-            name = name.section(':', 0, 0);
-        }
-
-        QJsonObject body;
-        body["exchange"] = mo_exchange(exch);
-        body["scripcode"] = token_str.isEmpty() ? 0 : token_str.toInt();
-
-        // v3 ltpdata endpoint.
-        auto resp = http.post_json(QString("%1/rest/report/v3/getltpdata").arg(BASE), body, auth_headers(creds));
-        if (!resp.success)
-            continue;
-
-        QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-        if (!doc.isObject())
-            continue;
-
-        QJsonObject obj = doc.object();
-        if (obj.value("status").toString() != "SUCCESS")
-            continue;
-
-        QJsonObject data = obj.value("data").toObject();
-        // All prices in paisa — divide by 100
+        const QJsonValue data = answer.data->value("data");
+        const QJsonObject o = data.isArray() ? data.toArray().at(0).toObject() : data.toObject();
+        const auto price = [&o, index](const char* key) { return motilal_num(o, key) / (index ? 1.0 : 100.0); };
         BrokerQuote quote;
-        quote.symbol = name;
-        quote.ltp = data.value("ltp").toDouble() / 100.0;
-        quote.open = data.value("open").toDouble() / 100.0;
-        quote.high = data.value("high").toDouble() / 100.0;
-        quote.low = data.value("low").toDouble() / 100.0;
-        quote.close = data.value("close").toDouble() / 100.0;
-        quote.volume = static_cast<int64_t>(data.value("volume").toDouble());
-        if (quote.close > 0)
-            quote.change_pct = (quote.ltp - quote.close) / quote.close * 100.0;
-        quote.change = quote.ltp - quote.close;
-        quote.timestamp = ts;
-        quotes.append(quote);
-    }
-
-    return {true, quotes, "", ts};
-}
-
-// ---------- get_history ----------
-// Motilal Oswal exposes EOD candles via /rest/report/v3/geteoddatabyexchangename.
-// Request body: { clientcode, exchange, scripcode, fromdate, todate }.
-// Response: { status: "SUCCESS", data: [{ date, open, high, low, close, volume }, ...] }
-// Intraday is NOT supported on the public REST API — only daily.
-//
-// Symbol format expected: "NSE:RELIANCE:1660" (exchange:name:token). Token is
-// required since the endpoint keys on scripcode.
-
-ApiResponse<QVector<BrokerCandle>> MotilalBroker::get_history(const BrokerCredentials& creds, const QString& symbol,
-                                                              const QString& resolution, const QString& from_date,
-                                                              const QString& to_date) {
-    int64_t ts = now_ts();
-
-    // Only daily / weekly / monthly are supported — Motilal Oswal has no public
-    // intraday history endpoint.
-    const QString r = resolution.toUpper();
-    const bool is_daily = r == "D" || r == "1D" || r == "DAY" || r == "W" || r == "1W" || r == "WEEK" || r == "M" ||
-                          r == "1M" || r == "MONTH";
-    if (!is_daily)
-        return {false, std::nullopt,
-                "Motilal Oswal historical API supports only EOD bars (D/W/M). Intraday is unavailable.", ts};
-
-    // Parse "EX:SYMBOL[:TOKEN]". Token keys the scripcode; resolve it from
-    // InstrumentService when the caller didn't pass it explicitly.
-    QStringList parts = symbol.split(':');
-    QString exch = parts.size() >= 1 ? parts[0] : "NSE";
-    QString name = parts.size() >= 2 ? parts[1] : symbol;
-    QString token = parts.size() >= 3 ? parts[2] : QString();
-    if (token.isEmpty()) {
-        auto tok = InstrumentService::instance().instrument_token(name, exch, creds.broker_id);
-        if (tok.has_value() && tok.value() > 0)
-            token = QString::number(static_cast<qlonglong>(tok.value()));
-    }
-    if (token.isEmpty())
-        return {false, std::nullopt, "MO history requires instrument token (format EXCHANGE:SYMBOL:TOKEN)", ts};
-
-    QJsonObject body;
-    body["clientcode"] = creds.user_id;
-    body["exchangename"] = mo_exchange(exch); // documented field name
-    body["exchange"] = mo_exchange(exch);     // older deployments accept `exchange`
-    body["scripcode"] = token.toInt();
-    body["fromdate"] = from_date;
-    body["todate"] = to_date;
-
-    auto& http = BrokerHttp::instance();
-    auto resp =
-        http.post_json(QString("%1/rest/report/v3/geteoddatabyexchangename").arg(BASE), body, auth_headers(creds));
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "get_history failed"), ts};
-
-    QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    if (!doc.isObject())
-        return {false, std::nullopt, "get_history: invalid response", ts};
-    QJsonObject obj = doc.object();
-    if (obj.value("status").toString() != "SUCCESS")
-        return {false, std::nullopt, obj.value("message").toString("get_history failed"), ts};
-
-    // `geteoddatabyexchangename` can return one row per scrip for the whole
-    // exchange and may ignore the date range — keep only the requested scripcode
-    // and clamp [from, to] client-side so callers always get the right series.
-    const int want_scrip = token.toInt();
-    const QDate d_from = QDate::fromString(from_date, "yyyy-MM-dd");
-    const QDate d_to = QDate::fromString(to_date, "yyyy-MM-dd");
-
-    QVector<BrokerCandle> candles;
-    const QJsonArray rows = obj.value("data").toArray();
-    candles.reserve(rows.size());
-    for (const auto& v : rows) {
-        const QJsonObject o = v.toObject();
-        if (want_scrip != 0 && o.contains("scripcode") && o.value("scripcode").toVariant().toInt() != want_scrip)
+        quote.ltp = price("ltp");
+        if (!(quote.ltp > 0) || motilal_text(o, "scripcode").toLongLong() != token)
             continue;
-        const QString date_str = o.value("date").toString();
-        // Date formats seen across MO deployments: yyyy-MM-dd, dd-MM-yyyy, dd-MMM-yyyy.
-        QDate d = QDate::fromString(date_str, "yyyy-MM-dd");
-        if (!d.isValid())
-            d = QDate::fromString(date_str, "dd-MM-yyyy");
-        if (!d.isValid())
-            d = QDate::fromString(date_str, "dd-MMM-yyyy");
-        if (d.isValid()) {
-            if (d_from.isValid() && d < d_from)
-                continue;
-            if (d_to.isValid() && d > d_to)
-                continue;
-        }
-        BrokerCandle c;
-        // BrokerCandle contract = ms. The date is an exchange (IST) trading day: anchor the 15:30
-        // close in IST, not the machine's zone, so the bar lands on the right calendar day.
-        c.timestamp = d.isValid() ? QDateTime(d, QTime(15, 30), ist_zone()).toMSecsSinceEpoch() : 0;
-        c.open = o.value("open").toDouble();
-        c.high = o.value("high").toDouble();
-        c.low = o.value("low").toDouble();
-        c.close = o.value("close").toDouble();
-        c.volume = o.value("volume").toDouble();
-        candles.append(c);
+        quote.open = price("open");
+        quote.high = price("high");
+        quote.low = price("low");
+        quote.close = price("close"); // of the previous session
+        quote.bid = price("bid");
+        quote.ask = price("ask");
+        quote.volume = motilal_num(o, "volume");
+        quotes.append(target.named(quote));
     }
-
-    std::sort(candles.begin(), candles.end(),
-              [](const BrokerCandle& a, const BrokerCandle& b) { return a.timestamp < b.timestamp; });
-    return {true, candles, "", ts};
+    if (quotes.isEmpty() && !error.isEmpty())
+        return {false, std::nullopt, error};
+    return {true, quotes};
 }
 
-// ---------- get_master_contract ----------
-// Per-exchange scrip dump: GET /getscripmastercsv?name={exchange}
-// Returns a CSV stream with columns: scripcode, name, exchange, symbol, expiry, ...
-// We surface the raw body to the caller (typically InstrumentService) for parsing.
-ApiResponse<QJsonObject> MotilalBroker::get_master_contract(const BrokerCredentials& creds, const QString& exchange) {
-    int64_t ts = now_ts();
-    const QString url = QString("%1/getscripmastercsv?name=%2").arg(BASE, mo_exchange(exchange));
-    auto resp = BrokerHttp::instance().get(url, auth_headers(creds));
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "get_master_contract failed"), ts};
-    QJsonObject out;
-    out["exchange"] = mo_exchange(exchange);
-    out["csv"] = resp.raw_body;
-    return {true, out, "", ts};
+ApiResponse<MarketDepth> MotilalBroker::get_market_depth(const BrokerCredentials& creds, const QString& symbol,
+                                                         const QString& exchange) {
+    const auto listing = broker_listing(symbol, exchange, kMotilalId);
+    if (!listing)
+        return {false, std::nullopt, no_listing_reason(symbol, exchange, kMotilalId, kMotilalName)};
+    if (listing->instrument_type == InstrumentType::INDEX)
+        return {false, std::nullopt, listing->symbol + " is an index: nobody bids for it."};
+    const auto answer = ask(creds, "report/v3/getmarketdepth",
+                            {{"exchange", listing->brexchange}, {"scripcode", listing->instrument_token}});
+    if (!answer.success)
+        return {false, std::nullopt, answer.error};
+    const QJsonObject data = answer.data->value("data").toObject();
+    const auto side = [&data](const char* name, bool highest_first) {
+        QVector<DepthLevel> levels;
+        const QJsonArray rows = data.value(QLatin1String(name)).toArray();
+        for (const QJsonValue& row : rows) {
+            const QJsonObject o = row.toObject();
+            const DepthLevel level{motilal_num(o, "price") / 100.0, qRound(motilal_num(o, "quantity")),
+                                   qRound(motilal_num(o, "numberoforders"))};
+            if (level.price > 0)
+                levels.append(level);
+        }
+        std::stable_sort(levels.begin(), levels.end(), [highest_first](const DepthLevel& a, const DepthLevel& b) {
+            return highest_first ? a.price > b.price : a.price < b.price;
+        });
+        return levels;
+    };
+    MarketDepth depth;
+    depth.symbol = listing->symbol;
+    depth.exchange = listing->exchange;
+    depth.bids = side("buy", true);
+    depth.asks = side("sell", false);
+    return {true, depth};
 }
 
-// ============================================================================
-// Pre-trade margin calculator — fallback estimator.
-// Motilal Oswal has no margin calculator API (OpenAlgo's
-// broker/motilal/api/margin_api.py raises NotImplementedError), so we use the
-// shared heuristic estimator (BrokerInterface.h::estimate_order_margin).
-// ============================================================================
-ApiResponse<OrderMargin> MotilalBroker::get_order_margins(const BrokerCredentials& /*creds*/,
-                                                          const UnifiedOrder& order) {
-    return {true, estimate_order_margin(order), "", now_ts()};
+// It has the last closing day of a whole exchange and nothing before that: one bar is no history.
+ApiResponse<QVector<BrokerCandle>> MotilalBroker::get_history(const BrokerCredentials&, const QString&, const QString&,
+                                                              const QString&, const QString&) {
+    return {false, std::nullopt, "Motilal Oswal's API has no price history."};
 }
 
 } // namespace fincept::trading

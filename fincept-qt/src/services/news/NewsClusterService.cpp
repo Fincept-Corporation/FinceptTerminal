@@ -1,6 +1,7 @@
 #include "services/news/NewsClusterService.h"
 
 #include "services/news/NewsAnalytics.h"
+#include "services/news/NewsFeedParse.h"
 
 #include <QDateTime>
 #include <QHash>
@@ -111,6 +112,7 @@ QVector<NewsCluster> cluster_articles(const QVector<NewsArticle>& articles) {
         c.latest_sort_ts = 0;
 
         QSet<QString> sources;
+        int64_t first_seen = 0; // of an undated report: says nothing about when the story moved
         int bullish = 0, bearish = 0;
         QVector<qint64> stamps;
         stamps.reserve(cl.members.size());
@@ -118,8 +120,12 @@ QVector<NewsCluster> cluster_articles(const QVector<NewsArticle>& articles) {
             const auto& a = articles[idx];
             c.articles.append(a);
             sources.insert(a.source);
-            stamps.append(a.sort_ts);
-            c.latest_sort_ts = std::max<int64_t>(c.latest_sort_ts, a.sort_ts);
+            if (a.undated) {
+                first_seen = std::max<int64_t>(first_seen, a.sort_ts);
+            } else {
+                stamps.append(a.sort_ts);
+                c.latest_sort_ts = std::max<int64_t>(c.latest_sort_ts, a.sort_ts);
+            }
             c.tier = std::min(c.tier, a.tier);
             if (a.priority == Priority::FLASH || a.priority == Priority::URGENT)
                 c.is_breaking = true;
@@ -129,11 +135,13 @@ QVector<NewsCluster> cluster_articles(const QVector<NewsArticle>& articles) {
                 bearish++;
         }
 
+        c.undated = stamps.isEmpty();
+        if (c.undated)
+            c.latest_sort_ts = first_seen;
+
         // Lead article: best tier then newest
         std::sort(c.articles.begin(), c.articles.end(), [](const NewsArticle& a, const NewsArticle& b) {
-            if (a.tier != b.tier)
-                return a.tier < b.tier;
-            return a.sort_ts > b.sort_ts;
+            return a.tier != b.tier ? a.tier < b.tier : news_feed::newer_first(a, b);
         });
         c.lead_article = c.articles.first();
 
@@ -149,10 +157,12 @@ QVector<NewsCluster> cluster_articles(const QVector<NewsArticle>& articles) {
     }
 
     // Same order as every other news list: newest first (a story's time is its
-    // latest report), ties by id so the order is stable across refreshes. The
+    // latest report), undated ones last, ties by id so the order is stable across refreshes. The
     // breaking ones are picked out by get_breaking_clusters(), in this order.
     // (Breaking-first used to float a day-old "breaking" story above fresher news.)
     std::sort(result.begin(), result.end(), [](const NewsCluster& a, const NewsCluster& b) {
+        if (a.undated != b.undated)
+            return b.undated;
         if (a.latest_sort_ts != b.latest_sort_ts)
             return a.latest_sort_ts > b.latest_sort_ts;
         return a.id < b.id;

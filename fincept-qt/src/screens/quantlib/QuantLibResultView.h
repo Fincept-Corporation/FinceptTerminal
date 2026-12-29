@@ -32,10 +32,15 @@ class QStackedWidget;
 class QTableView;
 
 namespace fincept::ui {
+class AddToReportButton;
 class LoadingOverlay;
 class LoadingSkeleton;
 class ResultView;
 } // namespace fincept::ui
+
+namespace fincept::report {
+struct ReportPayload;
+}
 
 namespace fincept::screens {
 
@@ -105,6 +110,7 @@ class QuantLibResultView : public QWidget {
     void build_sections();
     void render_current();
     void render_summary();
+    QString summary_of_; ///< endpoint of the result summary_ holds
     void ensure_table();
     void ensure_json();
     void set_view(View view);
@@ -113,6 +119,7 @@ class QuantLibResultView : public QWidget {
     void stop_loading();
     void copy_current();
     void export_csv();
+    fincept::report::ReportPayload report_payload() const;
     int current_section() const;
     void show_error_page(const QString& title, const QString& tone, const QString& message, const QString& hint,
                          const QString& primary_text, bool show_retry);
@@ -158,6 +165,7 @@ class QuantLibResultView : public QWidget {
     QPushButton* json_btn_ = nullptr;
     QPushButton* copy_btn_ = nullptr;
     QPushButton* csv_btn_ = nullptr;
+    ui::AddToReportButton* report_btn_ = nullptr;
 
     // Pages
     QStackedWidget* stack_ = nullptr;

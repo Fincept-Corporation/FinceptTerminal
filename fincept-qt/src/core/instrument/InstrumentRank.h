@@ -19,7 +19,7 @@
 //   ExactIsin         the text is an ISIN and equals instrument.isin
 //   Prefix            a listing code starts with the typed code, or the normalised name /
 //                     an alias starts with the typed text ("tata mot", "apple")
-//   NameContains      the normalised name contains the text (3+ characters)
+//   NameContains      the normalised name contains the text (3+ characters; in Chinese 2+, aliases too)
 //   Fuzzy             optimal-string-alignment distance between the text (4+ characters)
 //                     and a code, an alias or the name's leading words: <= 1 for 4-5
 //                     characters, <= 2 for 6+ ("relaince" -> RELIANCE, "microsft" -> Microsoft)

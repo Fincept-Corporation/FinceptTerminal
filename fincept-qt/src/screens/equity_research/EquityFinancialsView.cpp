@@ -1,9 +1,13 @@
 // src/screens/equity_research/EquityFinancialsView.cpp
 #include "screens/equity_research/EquityFinancialsView.h"
 
+#include "core/i18n/CatalogTexts.h"
+#include "screens/equity_research/EquityFinancialsCompare.h"
 #include "screens/equity_research/EquityFinancialsOverview.h"
 #include "screens/equity_research/EquityFinancialsRatios.h"
 #include "screens/equity_research/EquityFinancialsStatements.h"
+#include "screens/equity_research/EquityIncomeFlowPanel.h"
+#include "screens/equity_research/EquityReportSource.h"
 #include "screens/equity_research/EquityResearchUi.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
@@ -28,6 +32,7 @@
 #include <QVBoxLayout>
 
 #include <cmath>
+#include <initializer_list>
 
 namespace fincept::screens {
 
@@ -35,10 +40,43 @@ namespace {
 
 namespace fv_fmt = fincept::ui::formatting;
 
-const char* const kFvSections[] = {"overview", "income", "balance", "cashflow", "ratios", "peers"};
+const char* const kFvSections[] = {"overview", "flow", "income", "balance", "cashflow", "ratios", "peers", "compare"};
 
 int fv_statement_of(const QString& key) {
     return key == QLatin1String("income") ? 0 : key == QLatin1String("balance") ? 1 : key == QLatin1String("cashflow") ? 2 : -1;
+}
+
+/// The income statements of the basis on show, as plain columns on the periods of the analysis.
+void fv_feed_flow(EquityIncomeFlowPanel* panel, const FinBundle& b, const FinViewState& vs) {
+    using Layout = services::equity::IncomeLayout;
+    const auto& a = b.an[vs.basis];
+    QVector<EquityIncomeFlowPanel::Period> periods;
+    periods.reserve(a.count());
+    for (const auto& info : a.periods) {
+        EquityIncomeFlowPanel::Period p;
+        p.label = info.label;
+        p.about = info.tooltip;
+        p.year_ago = info.year_ago;
+        for (const auto& column : b.stmt[vs.basis][0].columns)
+            if (qAbs(column.end.daysTo(info.end)) <= 12)
+                p.lines = column.data;
+        periods.append(p);
+    }
+    panel->set_statements(periods,
+                          a.tmpl == fin_model::Template::Bank      ? Layout::Bank
+                          : a.tmpl == fin_model::Template::Insurer ? Layout::Insurer
+                                                                   : Layout::Company,
+                          vs.ccy, vs.selected);
+}
+
+/// REPORTED / COMMON SIZE / YOY apply to the section.
+bool fv_has_units(const QString& key) {
+    return fv_statement_of(key) >= 0 || key == QLatin1String("compare");
+}
+
+/// The currency and scale of the header are those of the figures (two companies have their own).
+bool fv_in_one_unit(const QString& key) {
+    return key != QLatin1String("compare");
 }
 
 /// Show `page` in `stack`; hidden pages stop counting towards the stack's size hint, so a tall
@@ -89,13 +127,24 @@ void EquityFinancialsView::build_ui() {
     root->setContentsMargins(0, 0, 0, 0);
     root->setSpacing(0);
 
-    // ── Header strip ─────────────────────────────────────────────────────────────────────────
+    // ── Header: one row (it wraps in a narrow window) ───────────────────────────────────────
     header_ = new QWidget(this);
     header_->setObjectName(QStringLiteral("finHeader"));
     header_->setAttribute(Qt::WA_StyledBackground, true);
-    header_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
+    // Never QSizePolicy::Maximum here: it limits the height to one row and cuts off the rows that wrap.
+    header_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
     auto* hf = new ui::FlowLayout(header_);
-    hf->setContentsMargins(10, 6, 10, 6);
+    hf->setContentsMargins(8, 3, 8, 3);
+    section_seg_ = new er_ui::Segmented(header_);
+    for (const char* k : kFvSections)
+        section_seg_->add(QLatin1String(k), QString());
+    section_bar_ = section_seg_;
+    period_chip_ = new QLabel(header_);
+    period_chip_->setObjectName(QStringLiteral("finChip"));
+    latest_btn_ = new QPushButton(header_);
+    latest_btn_->setObjectName(QStringLiteral("finBtn"));
+    latest_btn_->setCursor(Qt::PointingHandCursor);
+    latest_btn_->hide();
     symbol_lbl_ = new QLabel(header_);
     symbol_lbl_->setObjectName(QStringLiteral("finSymbol"));
     name_lbl_ = new QLabel(header_);
@@ -123,41 +172,20 @@ void EquityFinancialsView::build_ui() {
     connect(save, &QAction::triggered, this, [this]() { export_to(false); });
     connect(copy, &QAction::triggered, this, [this]() { export_to(true); });
     export_btn_->setMenu(menu);
-    for (QWidget* w : {static_cast<QWidget*>(symbol_lbl_), static_cast<QWidget*>(name_lbl_), static_cast<QWidget*>(unit_chip_),
-                       static_cast<QWidget*>(basis_seg_), static_cast<QWidget*>(units_seg_), static_cast<QWidget*>(meta_lbl_),
-                       static_cast<QWidget*>(export_btn_)})
+    for (QWidget* w : std::initializer_list<QWidget*>{symbol_lbl_, name_lbl_, section_seg_, basis_seg_, units_seg_,
+                                                      period_chip_, latest_btn_, unit_chip_, export_btn_, meta_lbl_}) {
         hf->addWidget(w);
-    hf->setAlignment(symbol_lbl_, Qt::AlignVCenter);
+        hf->setAlignment(w, Qt::AlignVCenter);
+    }
     root->addWidget(header_);
+    connect(section_seg_, &er_ui::Segmented::changed, this, [this](const QString& key) { show_section(key); });
+    connect(latest_btn_, &QPushButton::clicked, this, [this]() { select_period(latest()); });
     connect(basis_seg_, &er_ui::Segmented::changed, this, [this](const QString& key) {
         set_basis(key == QLatin1String("quarterly") ? kFinQuarterly : key == QLatin1String("ttm") ? kFinTtm : kFinAnnual);
     });
     connect(units_seg_, &er_ui::Segmented::changed, this, [this](const QString& key) {
         set_units(key == QLatin1String("common") ? kFinCommonSize : key == QLatin1String("growth") ? kFinGrowth : kFinReported);
     });
-
-    // ── Section bar ──────────────────────────────────────────────────────────────────────────
-    section_bar_ = new QWidget(this);
-    section_bar_->setObjectName(QStringLiteral("finSectionBar"));
-    section_bar_->setAttribute(Qt::WA_StyledBackground, true);
-    section_bar_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
-    auto* sf = new ui::FlowLayout(section_bar_);
-    sf->setContentsMargins(10, 6, 10, 6);
-    section_seg_ = new er_ui::Segmented(section_bar_);
-    for (const char* k : kFvSections)
-        section_seg_->add(QLatin1String(k), QString());
-    sf->addWidget(section_seg_);
-    period_chip_ = new QLabel(section_bar_);
-    period_chip_->setObjectName(QStringLiteral("finChip"));
-    sf->addWidget(period_chip_);
-    latest_btn_ = new QPushButton(section_bar_);
-    latest_btn_->setObjectName(QStringLiteral("finBtn"));
-    latest_btn_->setCursor(Qt::PointingHandCursor);
-    latest_btn_->hide();
-    sf->addWidget(latest_btn_);
-    root->addWidget(section_bar_);
-    connect(section_seg_, &er_ui::Segmented::changed, this, [this](const QString& key) { show_section(key); });
-    connect(latest_btn_, &QPushButton::clicked, this, [this]() { select_period(latest()); });
 
     // ── Notice (refresh failed) ──────────────────────────────────────────────────────────────
     notice_ = new QWidget(this);
@@ -196,9 +224,10 @@ void EquityFinancialsView::build_ui() {
     kpis_->set_min_tile_width(ui::metrics::width(150));
     auto* kpi_wrap = new QWidget(content_);
     auto* kw = new QVBoxLayout(kpi_wrap);
-    kw->setContentsMargins(8, 8, 8, 0);
+    kw->setContentsMargins(8, 6, 8, 0);
     kw->addWidget(kpis_);
-    kpi_wrap->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
+    // Never QSizePolicy::Maximum here: it limits the height to one row and cuts off the rows that wrap.
+    kpi_wrap->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
     cl->addWidget(kpi_wrap);
     sections_ = new QStackedWidget(content_);
     cl->addWidget(sections_, 1);
@@ -223,12 +252,16 @@ void EquityFinancialsView::retranslate() {
                          tr("Income and cash flow as % of revenue; balance sheet as % of total assets"));
     units_seg_->set_text(QStringLiteral("growth"), tr("YOY %"), tr("Change vs the same period a year earlier"));
     section_seg_->set_text(QStringLiteral("overview"), tr("OVERVIEW"), tr("Charts: earnings, margins, structure, cash, returns, growth"));
+    section_seg_->set_text(QStringLiteral("flow"), tr("INCOME FLOW"),
+                           tr("Where each unit of revenue goes, and what drove earnings per share"));
     section_seg_->set_text(QStringLiteral("income"), tr("INCOME STATEMENT"), tr("Income statement"));
     section_seg_->set_text(QStringLiteral("balance"), tr("BALANCE SHEET"), tr("Balance sheet (point in time)"));
     section_seg_->set_text(QStringLiteral("cashflow"), tr("CASH FLOW"), tr("Cash-flow statement"));
     section_seg_->set_text(QStringLiteral("ratios"), tr("RATIOS && QUALITY"),
                            tr("Ratio families, earnings quality, Piotroski, Altman, Beneish"));
     section_seg_->set_text(QStringLiteral("peers"), tr("PEERS"), tr("Margins, growth, returns and leverage vs the peer median"));
+    section_seg_->set_text(QStringLiteral("compare"), tr("COMPARE"),
+                           tr("Another company's statements and ratios side by side"));
     export_btn_->setText(tr("EXPORT ▾"));
     export_btn_->setToolTip(tr("Plain numbers in full units with an ISO currency column"));
     const auto actions = export_btn_->menu()->actions();
@@ -261,7 +294,14 @@ void EquityFinancialsView::set_body(QWidget* page) {
     for (QWidget* w : {static_cast<QWidget*>(unit_chip_), static_cast<QWidget*>(basis_seg_), static_cast<QWidget*>(meta_lbl_),
                        static_cast<QWidget*>(export_btn_)})
         w->setVisible(content);
-    units_seg_->setVisible(content && fv_statement_of(section_) >= 0);
+    // With statements on screen the bars above name the company already.
+    symbol_lbl_->setVisible(!content);
+    name_lbl_->setVisible(!content);
+    const bool period = content && bundle_ && vs_.selected >= 0 && vs_.selected < bundle_->an[vs_.basis].count();
+    period_chip_->setVisible(period);
+    latest_btn_->setVisible(period && vs_.selected != latest());
+    units_seg_->setVisible(content && fv_has_units(section_));
+    unit_chip_->setVisible(content && fv_in_one_unit(section_));
 }
 
 void EquityFinancialsView::show_idle() {
@@ -326,7 +366,7 @@ void EquityFinancialsView::set_bundle(const FinBundlePtr& bundle) {
         peers_state_ = 0;
     }
     bundle_ = bundle;
-    vs_.ccy = fin_reporting_currency(bundle_->info);
+    vs_.ccy = fin_reporting_currency(bundle_->data, bundle_->info);
     fin_choose_scale(vs_, *bundle_);
     if (!bundle_->has_quarters && vs_.basis == kFinQuarterly)
         vs_.basis = kFinAnnual;
@@ -398,7 +438,8 @@ void EquityFinancialsView::show_section(const QString& key) {
     section_ = key;
     if (section_seg_->current() != key)
         section_seg_->set_current(key);
-    units_seg_->setVisible(bundle_ && fv_statement_of(key) >= 0);
+    units_seg_->setVisible(bundle_ && fv_has_units(key));
+    unit_chip_->setVisible(bundle_ && fv_in_one_unit(key));
     if (bundle_)
         refresh_current(false);
 }
@@ -412,30 +453,37 @@ void EquityFinancialsView::render_header() {
     name_lbl_->setText(info.company_name);
     const QString ccy = vs_.ccy.isEmpty() ? tr("reporting currency") : vs_.ccy;
     unit_chip_->setText(tr("%1 · %2").arg(ccy, vs_.scale_word.toUpper()));
-    QString unit_tip = tr("Statement figures are in %1 %2 (the company's reporting currency); per-share figures in %1.")
+    QString unit_tip = tr("Statement figures are in %1 %2 (the company's reporting currency); per-share figures in %1 "
+                          "per ordinary share, as the accounts count them.")
                            .arg(ccy, vs_.scale_word);
     if (!info.currency.isEmpty() && !vs_.ccy.isEmpty() && fv_fmt::major_currency(info.currency) != vs_.ccy)
         unit_tip += QStringLiteral(" ") + tr("The shares trade in %1, so per-share figures are not in the quote's currency.")
                                               .arg(info.currency);
     unit_chip_->setToolTip(unit_tip);
-    QStringList meta;
-    meta << tr("FY ends %1").arg(QLocale().monthName(a.fy_end_month));
-    meta << (a.tmpl == fin_model::Template::Bank      ? tr("bank layout")
-             : a.tmpl == fin_model::Template::Insurer ? tr("insurer layout")
-                                                      : tr("industrial layout"));
-    QString asof = tr("Yahoo Finance");
+    const QStringList about{tr("FY ends %1").arg(QLocale().monthName(a.fy_end_month)),
+                            a.tmpl == fin_model::Template::Bank      ? tr("bank layout")
+                            : a.tmpl == fin_model::Template::Insurer ? tr("insurer layout")
+                                                                     : tr("industrial layout")};
+    QString asof = fin_source(bundle_->data);
     if (bundle_->fetched_at > 0)
         asof += QStringLiteral(" · ") +
                 tr("as of %1").arg(QLocale().toString(QDateTime::fromSecsSinceEpoch(bundle_->fetched_at), QLocale::ShortFormat));
     if (bundle_->stale)
         asof += QStringLiteral(" · ") + tr("saved copy, refreshing…");
-    meta << asof;
-    meta_lbl_->setText(meta.join(QStringLiteral(" · ")));
-    meta_lbl_->setToolTip(tr("Free statements from Yahoo Finance (about four fiscal years and five quarters). TTM = sum "
-                             "of the last four quarters for flows, the latest quarter for balances."));
+    meta_lbl_->setText(asof);
+    meta_lbl_->setToolTip(
+        about.join(QStringLiteral(" · ")) + QLatin1Char('\n') +
+        (bundle_->data.source.isEmpty()
+             ? tr("Free statements from Yahoo Finance (about four fiscal years and five quarters). TTM = sum "
+                  "of the last four quarters for flows, the latest quarter for balances.")
+             : tr("Free statements from %1. TTM = sum of the last four quarters for flows, the latest quarter for "
+                  "balances.")
+                   .arg(bundle_->data.source)));
     const int sel = vs_.selected;
     if (sel >= 0 && sel < a.count()) {
-        period_chip_->setText(tr("PERIOD  %1").arg(a.periods[sel].label));
+        const int ya = a.periods[sel].year_ago;
+        period_chip_->setText(ya >= 0 ? tr("%1 vs %2").arg(a.periods[sel].label, a.periods[ya].label)
+                                      : a.periods[sel].label);
         period_chip_->setToolTip(a.periods[sel].tooltip + QStringLiteral("\n") +
                                  tr("Click a bar, a heat-map cell or a column header to select another period"));
         period_chip_->show();
@@ -460,16 +508,14 @@ void EquityFinancialsView::render_kpis() {
         t->set_compact(true);
         t->set_value(std::isfinite(k.value) ? fin_value(k.value, k.unit, vs_.ccy) : fin_missing_text(k.note));
         if (std::isfinite(k.change)) {
-            const QString text = QStringLiteral("%1 %2").arg(fin_arrow(k.change), fin_change(k.change, k.unit));
-            t->set_delta(k.change, text);
+            t->set_delta(k.change, fin_change(k.change, k.unit)); // the tile draws the arrow
             t->set_delta_inverted(k.lower_is_better);
         } else {
             t->clear_delta();
         }
-        t->set_sub_label(vs_label);
-        t->set_sparkline(k.spark);
-        t->set_sparkline_color(ui::StatTile::SparkColor::Accent);
-        QString tip = k.tooltip;
+        // No line for the periods (the bar above says them once) and none for a sparkline: twelve figures in
+        // the height of six. The charts below draw the years.
+        QString tip = QStringList{k.tooltip, vs_label}.join(QLatin1Char('\n')).trimmed();
         if (std::isfinite(k.prior))
             tip += QStringLiteral("\n") + tr("A year earlier: %1").arg(fin_value(k.prior, k.unit, vs_.ccy));
         if (!k.note.isEmpty())
@@ -486,6 +532,10 @@ QWidget* EquityFinancialsView::ensure_page(const QString& key) {
         auto* p = new FinOverviewPage(sections_);
         connect(p, &FinOverviewPage::period_selected, this, &EquityFinancialsView::select_period);
         page = p;
+    } else if (key == QLatin1String("flow")) {
+        auto* p = new EquityIncomeFlowPanel(sections_);
+        connect(p, &EquityIncomeFlowPanel::period_selected, this, &EquityFinancialsView::select_period);
+        page = p;
     } else if (fv_statement_of(key) >= 0) {
         auto* p = new FinStatementPage(fv_statement_of(key), sections_);
         connect(p, &FinStatementPage::period_selected, this, &EquityFinancialsView::select_period);
@@ -493,6 +543,10 @@ QWidget* EquityFinancialsView::ensure_page(const QString& key) {
     } else if (key == QLatin1String("ratios")) {
         auto* p = new FinRatiosPage(sections_);
         connect(p, &FinRatiosPage::period_selected, this, &EquityFinancialsView::select_period);
+        page = p;
+    } else if (key == QLatin1String("compare")) {
+        auto* p = new FinComparePage(sections_);
+        connect(p, &FinComparePage::company_requested, this, &EquityFinancialsView::compare_requested);
         page = p;
     } else {
         auto* p = new FinPeersPage(sections_);
@@ -517,6 +571,11 @@ void EquityFinancialsView::refresh_current(bool data_changed) {
             o->set_data(bundle_, vs_);
         else if (moved)
             o->set_selected(vs_.selected);
+    } else if (auto* f = qobject_cast<EquityIncomeFlowPanel*>(page)) {
+        if (fresh)
+            fv_feed_flow(f, *bundle_, vs_);
+        else if (moved)
+            f->set_selected(vs_.selected);
     } else if (auto* s = qobject_cast<FinStatementPage*>(page)) {
         if (fresh)
             s->set_data(bundle_, vs_);
@@ -535,6 +594,12 @@ void EquityFinancialsView::refresh_current(bool data_changed) {
                 pp->set_state(peers_state_ == 1 ? FinPeersPage::PeerState::Loading : FinPeersPage::PeerState::Failed,
                               peers_message_);
         }
+    } else if (auto* cp = qobject_cast<FinComparePage*>(page)) {
+        if (fresh) {
+            cp->set_suggestions(peer_symbols());
+            cp->set_data(bundle_, vs_);
+            cp->set_other(other_);
+        }
     }
     page_data_gen_.insert(section_, data_gen_);
     page_sel_gen_.insert(section_, sel_gen_);
@@ -546,6 +611,27 @@ void EquityFinancialsView::set_peers(const QVector<services::equity::PeerData>& 
     peers_message_.clear();
     if (auto* p = qobject_cast<FinPeersPage*>(pages_.value(QStringLiteral("peers"))))
         p->set_peers(peers_);
+    if (auto* p = qobject_cast<FinComparePage*>(pages_.value(QStringLiteral("compare"))))
+        p->set_suggestions(peer_symbols());
+}
+
+QStringList EquityFinancialsView::peer_symbols() const {
+    QStringList out;
+    for (const auto& p : peers_)
+        if (!bundle_ || p.symbol.compare(bundle_->symbol, Qt::CaseInsensitive) != 0)
+            out << p.symbol;
+    return out;
+}
+
+void EquityFinancialsView::set_other(const FinBundlePtr& other) {
+    other_ = other;
+    if (auto* p = qobject_cast<FinComparePage*>(pages_.value(QStringLiteral("compare"))))
+        p->set_other(other_);
+}
+
+void EquityFinancialsView::set_compare_status(const QString& text, bool warn) {
+    if (auto* p = qobject_cast<FinComparePage*>(pages_.value(QStringLiteral("compare"))))
+        p->show_status(text, warn);
 }
 
 void EquityFinancialsView::set_peers_state(int state, const QString& message) {
@@ -556,6 +642,35 @@ void EquityFinancialsView::set_peers_state(int state, const QString& message) {
                      : state == 2 ? FinPeersPage::PeerState::Failed
                                   : FinPeersPage::PeerState::None,
                      message);
+}
+
+report::ReportPayload EquityFinancialsView::report_payload() const {
+    if (!bundle_)
+        return {};
+    auto p = er_ui::shown_payload(this);
+    const QString what = section_ == QLatin1String("income")              ? tr("Income statement")
+                         : section_ == QLatin1String("flow")              ? tr("Income flow")
+                         : section_ == QLatin1String("balance")           ? tr("Balance sheet")
+                         : section_ == QLatin1String("cashflow")          ? tr("Cash-flow statement")
+                         : section_ == QLatin1String("ratios")            ? tr("Ratios")
+                         : section_ == QLatin1String("peers")             ? tr("Margins and returns against the peers")
+                         : section_ == QLatin1String("compare") && other_ ? tr("Next to %1").arg(other_->symbol)
+                                                                          : tr("Financials");
+    const QString of = vs_.basis == kFinQuarterly ? tr("quarterly")
+                       : vs_.basis == kFinTtm     ? tr("trailing twelve months")
+                                                  : tr("annual");
+    p.title = tr("%1, %2").arg(what, of);
+    for (auto& t : p.tables)
+        t.title.clear(); // one table, under the title of the section
+    const auto& periods = bundle_->an[vs_.basis].periods;
+    if (!p.kpis.isEmpty() && vs_.selected >= 0 && vs_.selected < periods.size())
+        p.kpi_title = tr("Period %1").arg(periods.at(vs_.selected).label);
+    p.notes = tr("Figures in %1. %2.").arg(unit_chip_->text(), meta_lbl_->text());
+    if (const auto* page = qobject_cast<const FinComparePage*>(pages_.value(section_))) {
+        p.kpis.clear(); // the strip above it is about the first company alone
+        p.notes = page->note();
+    }
+    return p;
 }
 
 void EquityFinancialsView::collect_export(QStringList& headers, QVector<QStringList>& rows) {
@@ -571,6 +686,11 @@ void EquityFinancialsView::collect_export(QStringList& headers, QVector<QStringL
             s->export_rows(headers, rows);
         return;
     }
+    if (section_ == QLatin1String("compare"))
+        if (const auto* p = qobject_cast<FinComparePage*>(ensure_page(section_))) {
+            p->export_rows(headers, rows);
+            return;
+        }
     // Everything of the basis on one period axis: the three statements as reported, then ratios.
     const auto& a = bundle_->an[vs_.basis];
     headers << tr("Statement") << tr("Line item") << tr("Source line") << tr("Unit");
@@ -589,7 +709,8 @@ void EquityFinancialsView::collect_export(QStringList& headers, QVector<QStringL
                 continue;
             QStringList row;
             row << names[s]
-                << (r.templated ? QCoreApplication::translate("EquityFinancials", r.label.toUtf8().constData()) : r.label)
+                << (r.templated ? QCoreApplication::translate("EquityFinancials", r.label.toUtf8().constData())
+                                : i18n::catalog_text(r.label))
                 << r.id
                 << (r.kind == fin_model::Kind::Shares  ? QStringLiteral("shares")
                     : r.kind == fin_model::Kind::Ratio ? QStringLiteral("fraction")

@@ -17,7 +17,8 @@
 
 namespace fincept::screens::polymarket {
 
-/// Open-orders blotter with inline controls (amend price / refresh / cancel).
+/// What the account has on the exchange: its open orders with inline controls (amend price / refresh / cancel) and
+/// its positions with what they are worth and what they pay.
 ///
 /// Consumes unified prediction::OpenOrder so Polymarket and Kalshi render
 /// through the same table. Kalshi-only controls (amend, batch cancel) are
@@ -25,8 +26,8 @@ namespace fincept::screens::polymarket {
 /// the companion signals; when active adapter is Polymarket the amend
 /// column is hidden to avoid offering an unsupported action.
 ///
-/// Where the adapter supports it (Kalshi), a HISTORY tab sits beside OPEN
-/// ORDERS with three account lists — settlements, fills, orders — each loaded
+/// Where the adapter supports it (Kalshi), a HISTORY tab sits beside them with
+/// three account lists — settlements, fills, orders — each loaded
 /// on first view and paged by cursor ("LOAD MORE"). The blotter only asks for
 /// pages (history_requested); the screen fetches them and hands back rows.
 class PolymarketOrderBlotter : public QWidget {
@@ -35,10 +36,11 @@ class PolymarketOrderBlotter : public QWidget {
     explicit PolymarketOrderBlotter(QWidget* parent = nullptr);
 
     void set_orders(const QVector<fincept::services::prediction::OpenOrder>& orders);
+    void set_positions(const QVector<fincept::services::prediction::PredictionPosition>& positions);
     /// Replace a single row in place by order_id. If the order_id is not
     /// present, appends as a new row. Used by the single-order-refresh flow.
     void update_order(const fincept::services::prediction::OpenOrder& order);
-    /// Empties the open orders and every loaded history list.
+    /// Empties the open orders, the positions and every loaded history list.
     void clear();
 
     // ── Per-row cancel in flight ─────────────────────────────────────────
@@ -86,6 +88,10 @@ class PolymarketOrderBlotter : public QWidget {
     void cancel_order(const QString& order_id);
     /// User clicked "CANCEL ALL" — emits every currently-displayed order_id.
     void cancel_all(const QStringList& order_ids);
+    /// The open orders and positions are wanted afresh.
+    void refresh_requested();
+    /// A position or order was double-clicked: show its market.
+    void market_requested(const QString& market_id);
     /// A history page is wanted: `cursor` empty = first page, else the next page.
     void history_requested(const QString& kind, const QString& cursor);
 
@@ -106,7 +112,10 @@ class PolymarketOrderBlotter : public QWidget {
         bool loading = false;
     };
 
+    enum class Page { Orders, Positions, History };
+
     void rebuild_rows();
+    void rebuild_positions();
     void install_row_controls(int row, const fincept::services::prediction::OpenOrder& order);
     /// Compose the table stylesheet, including object-name rules for the
     /// per-row action buttons so those never need their own setStyleSheet.
@@ -115,17 +124,20 @@ class PolymarketOrderBlotter : public QWidget {
     void apply_header_style();
     void retranslateUi();
 
-    void show_history(bool on);
+    void show_page(Page page);
+    bool history_shown() const { return page_ == Page::History; }
     void select_history_kind(const QString& kind);
     void request_history(const QString& kind, const QString& cursor);
     void rebuild_history();
     void set_history_message(const QString& text, bool is_error);
     void sync_header();
 
-    QLabel* title_label_ = nullptr;
     QPushButton* cancel_all_btn_ = nullptr;
     QTableWidget* table_ = nullptr;
     QVector<fincept::services::prediction::OpenOrder> orders_;
+    QTableWidget* positions_table_ = nullptr;
+    QVector<fincept::services::prediction::PredictionPosition> positions_; // open ones
+    bool positions_known_ = false;                                         // the exchange has answered
     QSet<QString> cancelling_; // order ids with a cancel sent and no answer yet
     ExchangePresentation presentation_ = ExchangePresentation::for_polymarket();
     bool supports_amend_ = false;
@@ -134,18 +146,19 @@ class PolymarketOrderBlotter : public QWidget {
     // Account history.
     QWidget* header_bar_ = nullptr;
     QPushButton* orders_tab_btn_ = nullptr;
+    QPushButton* positions_tab_btn_ = nullptr;
     QPushButton* history_tab_btn_ = nullptr;
     QWidget* history_kinds_ = nullptr;     // the SETTLEMENTS / FILLS / ORDERS pills
     QList<QPushButton*> history_kind_btns_; // property "kind" = list key
     QLabel* history_count_lbl_ = nullptr;
     QPushButton* load_more_btn_ = nullptr;
     QPushButton* history_refresh_btn_ = nullptr;
-    QStackedWidget* stack_ = nullptr; // 0 = open orders, 1 = history
+    QStackedWidget* stack_ = nullptr;
     QTableWidget* history_table_ = nullptr;
     QHash<QString, HistoryList> history_;
     QString history_kind_;
     bool history_supported_ = false;
-    bool history_shown_ = false;
+    Page page_ = Page::Orders;
 };
 
 } // namespace fincept::screens::polymarket

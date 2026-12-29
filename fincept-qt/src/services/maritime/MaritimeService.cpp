@@ -735,22 +735,33 @@ void MaritimeService::ensure_registered_with_hub() {
 
     // Position data: TTL matches kVesselTtlSec (10 min, 1 credit per vessel per
     // refresh); min 60 s between refreshes.
+    // HttpClient gives up after 20 s without a byte and may send a request twice (a renewed sign-in).
+    constexpr int kAnswerWithinMs = 60 * 1000;
     fincept::datahub::TopicPolicy vessel_policy;
     vessel_policy.ttl_ms = kVesselTtlSec * 1000;
     vessel_policy.min_interval_ms = 60 * 1000;
+    vessel_policy.refresh_timeout_ms = kAnswerWithinMs;
     hub.set_policy_pattern(QStringLiteral("maritime:vessel:*"), vessel_policy);
-    hub.set_policy_pattern(QStringLiteral("maritime:vessels:*"), vessel_policy);
+
+    // Area and multi-vessel searches are user-invoked: refresh() does not run them, so the hub must
+    // not wait for an answer.
+    fincept::datahub::TopicPolicy search_policy;
+    search_policy.push_only = true;
+    search_policy.ttl_ms = kVesselTtlSec * 1000;
+    hub.set_policy_pattern(QStringLiteral("maritime:vessels:*"), search_policy);
 
     // History: TTL matches kHistoryTtlSec (30 min, 5 credits per refresh).
     fincept::datahub::TopicPolicy history_policy;
     history_policy.ttl_ms = kHistoryTtlSec * 1000;
     history_policy.min_interval_ms = 5 * 60 * 1000;
+    history_policy.refresh_timeout_ms = kAnswerWithinMs;
     hub.set_policy_pattern(QStringLiteral("maritime:history:*"), history_policy);
 
     // Health: 5 min TTL, non-urgent.
     fincept::datahub::TopicPolicy health_policy;
     health_policy.ttl_ms = 5 * 60 * 1000;
     health_policy.min_interval_ms = 60 * 1000;
+    health_policy.refresh_timeout_ms = kAnswerWithinMs;
     hub.set_policy_pattern(QStringLiteral("maritime:health"), health_policy);
 
     // What lifts a refusal backoff: a new sign-in / key, or credits again.

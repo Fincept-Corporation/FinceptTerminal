@@ -1,8 +1,10 @@
 #include "screens/news/NewsAnalyticsPanel.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "core/logging/Logger.h"
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
+#include "screens/news/NewsReactionView.h"
 #include "services/markets/MarketDataService.h"
 #include "ui/charts/HeatmapGrid.h"
 #include "ui/charts/TimeSeriesChart.h"
@@ -45,11 +47,18 @@ QString nap_tone_text(double v) {
 /// History request matching the visible span: intraday bars for a day or two,
 /// hourly for a week, daily beyond.
 QPair<QString, QString> nap_history_spec(qint64 span) {
-    if (span <= 2 * 86400)
+    if (span <= 2LL * 86400)
         return {QStringLiteral("5d"), QStringLiteral("15m")};
-    if (span <= 8 * 86400)
+    if (span <= 8LL * 86400)
         return {QStringLiteral("1mo"), QStringLiteral("1h")};
     return {QStringLiteral("3mo"), QStringLiteral("1d")};
+}
+
+/// Length of the bars of a history topic ("market:history:<symbol>:<period>:<interval>").
+int nap_bar_seconds(const QString& history_topic) {
+    return history_topic.endsWith(QLatin1String(":15m"))  ? 900
+           : history_topic.endsWith(QLatin1String(":1h")) ? 3600
+                                                          : 86400;
 }
 
 } // namespace
@@ -78,13 +87,50 @@ void NewsAnalyticsPanel::ensure_built() {
 
 void NewsAnalyticsPanel::refresh_all() {
     const int pct = snap_.total > 0 ? static_cast<int>(std::lround(100.0 * snap_.scored / snap_.total)) : 0;
-    scored_label_->setText(tr("%1 articles · tone scored for %2%").arg(snap_.total).arg(pct));
-    scored_label_->setToolTip(tr("Tone is measured for English articles only; other languages are shown as "
-                                 "not scored rather than neutral."));
+    QString about = tr("%1 articles · tone scored for %2%").arg(snap_.total).arg(pct);
+    QString tip = tr("Tone is measured for English articles only; other languages are shown as "
+                     "not scored rather than neutral.");
+    if (snap_.undated > 0) {
+        about += QStringLiteral(" · ") + tr("%1 undated").arg(snap_.undated);
+        tip += QLatin1Char('\n') +
+               tr("Articles whose feed gives no publication time are in the list and the heatmap, but not "
+                  "on the timeline, in the trends or on the price chart.");
+    }
+    scored_label_->setText(about);
+    scored_label_->setToolTip(tip);
     rebuild_timeline();
     rebuild_price_chart();
     rebuild_trending();
     rebuild_heatmap();
+    feed_reaction_headlines();
+    feed_reaction_names();
+}
+
+void NewsAnalyticsPanel::feed_reaction_headlines() {
+    QVector<NewsReactionView::Headline> headlines;
+    headlines.reserve(snap_.symbol_news.size());
+    for (const auto& m : std::as_const(snap_.symbol_news))
+        headlines.append({m.headline, {m.ts, m.tone, false, m.event_type}});
+    reaction_->set_headlines(snap_.symbol, headlines, snap_.undated);
+}
+
+void NewsAnalyticsPanel::feed_reaction_names() {
+    QVector<NewsReactionView::Name> names;
+    for (const auto& r : std::as_const(snap_.tickers))
+        names.append(
+            {r.key, r.mean_score, r.scored, quote_change_.value(r.key, std::numeric_limits<double>::quiet_NaN())});
+    reaction_->set_names(names, (snap_.to - snap_.from) / 2); // TrendRow: the later half of the range
+}
+
+void NewsAnalyticsPanel::show_reaction(bool on) {
+    body_->setVisible(!on);
+    reaction_->setVisible(on);
+    // Those choose what the other charts show.
+    for (auto* b : trend_btns_ + heat_btns_)
+        b->setVisible(!on);
+    reaction_btn_->setProperty("active", on);
+    reaction_btn_->style()->unpolish(reaction_btn_);
+    reaction_btn_->style()->polish(reaction_btn_);
 }
 
 void NewsAnalyticsPanel::build_ui() {
@@ -146,6 +192,12 @@ void NewsAnalyticsPanel::build_ui() {
                 rebuild_trending();
         });
     };
+    reaction_btn_ = new QPushButton(header);
+    reaction_btn_->setObjectName("newsCommandBarPill");
+    reaction_btn_->setCursor(Qt::PointingHandCursor);
+    hl->addWidget(reaction_btn_);
+    hl->addSpacing(8);
+    connect(reaction_btn_, &QPushButton::clicked, this, [this]() { show_reaction(!reaction_->isVisibleTo(this)); });
     make_toggle(QStringLiteral("TICKERS"), trend_btns_, &trend_mode_);
     make_toggle(QStringLiteral("ENTITIES"), trend_btns_, &trend_mode_);
     hl->addSpacing(8);
@@ -156,6 +208,10 @@ void NewsAnalyticsPanel::build_ui() {
         const QString v = b->property("pillValue").toString();
         b->setProperty("active", v == trend_mode_ || v == heat_mode_);
     }
+    heat_note_ = new QLabel(header);
+    heat_note_->setObjectName("newsIntelLabel");
+    heat_note_->hide();
+    hl->addWidget(heat_note_);
     root->addWidget(header);
 
     body_ = new QSplitter(Qt::Horizontal, this);
@@ -290,12 +346,24 @@ void NewsAnalyticsPanel::build_ui() {
     body_->setStretchFactor(2, 3);
     root->addWidget(body_, 1);
 
+    reaction_ = new NewsReactionView(this);
+    reaction_->hide();
+    root->addWidget(reaction_, 1);
+    connect(reaction_, &NewsReactionView::symbol_clicked, this, &NewsAnalyticsPanel::ticker_clicked);
+    connect(reaction_, &NewsReactionView::moment_clicked, this, [this](qint64 ts) {
+        // The feed shows the hour around the headline.
+        set_window(ts - 1800, ts + 1800);
+        emit window_selected(ts - 1800, ts + 1800);
+    });
+
     retranslate();
 }
 
 void NewsAnalyticsPanel::retranslate() {
     title_->setText(tr("NEWS ANALYTICS"));
     window_clear_->setToolTip(tr("Show the whole time range again"));
+    reaction_btn_->setText(tr("REACTION"));
+    reaction_btn_->setToolTip(tr("What the price did after each headline, and whether chance explains it"));
     const QHash<QString, QString> labels = {{"TICKERS", tr("TICKERS")},   {"ENTITIES", tr("ENTITIES")},
                                             {"CATEGORY", tr("CATEGORY")}, {"REGION", tr("REGION")},
                                             {"SECTOR", tr("SECTOR")}};
@@ -307,7 +375,8 @@ void NewsAnalyticsPanel::retranslate() {
     timeline_->set_title(tr("Articles and mean tone"));
     timeline_->setToolTip(tr("Articles per interval (bars) and the mean tone of the scored ones (area, -1 bearish … "
                              "+1 bullish).\nScroll to zoom, drag to pan: the feed then shows only that window. "
-                             "Double-click to reset."));
+                             "Double-click to reset.\n%1")
+                              .arg(incomplete_past()));
     heatmap_->setToolTip(tr("Mean tone of the scored articles; click a cell to filter the feed"));
 }
 
@@ -406,6 +475,10 @@ void NewsAnalyticsPanel::set_window(qint64 from, qint64 to) {
     applying_range_ = false;
 }
 
+QString NewsAnalyticsPanel::incomplete_past() {
+    return tr("Feeds list only their latest articles: counts from before this terminal was running are incomplete.");
+}
+
 void NewsAnalyticsPanel::rebuild_timeline() {
     applying_range_ = true;
     timeline_->clear();
@@ -460,8 +533,36 @@ void NewsAnalyticsPanel::rebuild_price_chart() {
     if (!on)
         return;
     price_chart_->set_title(tr("%1 price with headlines").arg(snap_.symbol));
-    // The series arrives from the history subscription; markers are re-added
-    // whenever either side changes (see subscribe_market()).
+    // The line arrives from the history subscription; the headlines with each snapshot.
+    if (price_symbol_ == snap_.symbol && !price_points_.isEmpty())
+        draw_price_chart();
+}
+
+void NewsAnalyticsPanel::draw_price_chart() {
+    using TSC = ui::TimeSeriesChart;
+    applying_range_ = true;
+    price_chart_->clear();
+    TSC::SeriesSpec s;
+    s.name = price_symbol_;
+    s.points = price_points_;
+    s.style = TSC::Style::Line;
+    s.color = TSC::ColorRole::Accent;
+    s.rebase = false;
+    const int sid = price_chart_->add_series(s);
+    for (const auto& m : std::as_const(snap_.symbol_news)) {
+        if (price_points_.isEmpty() || static_cast<double>(m.ts) * 1000.0 < price_points_.first().x())
+            continue;
+        QString tip = ui::formatting::date_time(m.ts) + QLatin1Char('\n') + m.headline;
+        if (!std::isnan(m.tone))
+            tip += QLatin1Char('\n') + tr("Tone %1").arg(nap_tone_text(m.tone));
+        price_chart_->add_marker(static_cast<double>(m.ts) * 1000.0, sid, TSC::MarkerKind::News, {}, tip);
+    }
+    price_chart_->set_state(price_points_.isEmpty() ? TSC::State::Empty : TSC::State::Ready,
+                            price_points_.isEmpty() ? tr("No price history for %1").arg(price_symbol_) : QString());
+    const double lo = static_cast<double>(window_from_ > 0 ? window_from_ : snap_.from) * 1000.0;
+    const double hi = static_cast<double>(window_to_ > 0 ? window_to_ : snap_.to) * 1000.0;
+    price_chart_->set_x_range(lo, hi);
+    applying_range_ = false;
 }
 
 void NewsAnalyticsPanel::subscribe_market() {
@@ -500,42 +601,30 @@ void NewsAnalyticsPanel::subscribe_market() {
     if (!history_topic.isEmpty()) {
         topics.append(history_topic);
         const QString sym = snap_.symbol;
-        hub.subscribe(this, history_topic, [this, sym](const QVariant& v) {
+        hub.subscribe(this, history_topic, [this, sym, bar = nap_bar_seconds(history_topic)](const QVariant& v) {
             if (!v.canConvert<QVector<services::HistoryPoint>>() || sym != snap_.symbol)
                 return;
             const auto hist = v.value<QVector<services::HistoryPoint>>();
-            using TSC = ui::TimeSeriesChart;
-            applying_range_ = true;
-            price_chart_->clear();
-            QVector<QPointF> pts;
-            pts.reserve(hist.size());
+            reaction_->set_prices(sym, hist, bar);
+            price_symbol_ = sym;
+            price_points_.clear();
+            price_points_.reserve(hist.size());
             for (const auto& h : hist)
                 if (h.close > 0)
-                    pts.append({static_cast<double>(h.timestamp) * 1000.0, h.close});
-            TSC::SeriesSpec s;
-            s.name = sym;
-            s.points = pts;
-            s.style = TSC::Style::Line;
-            s.color = TSC::ColorRole::Accent;
-            s.rebase = false;
-            const int sid = price_chart_->add_series(s);
-            // One news marker per headline about the symbol, on the price line.
-            for (const auto& m : std::as_const(snap_.symbol_news)) {
-                if (pts.isEmpty() || m.ts * 1000.0 < pts.first().x())
-                    continue;
-                QString tip = ui::formatting::date_time(m.ts) + QLatin1Char('\n') + m.headline;
-                if (!std::isnan(m.tone))
-                    tip += QLatin1Char('\n') + tr("Tone %1").arg(nap_tone_text(m.tone));
-                price_chart_->add_marker(static_cast<double>(m.ts) * 1000.0, sid, TSC::MarkerKind::News, {}, tip);
-            }
-            price_chart_->set_state(pts.isEmpty() ? TSC::State::Empty : TSC::State::Ready,
-                                    pts.isEmpty() ? tr("No price history for %1").arg(sym) : QString());
-            const double lo = static_cast<double>(window_from_ > 0 ? window_from_ : snap_.from) * 1000.0;
-            const double hi = static_cast<double>(window_to_ > 0 ? window_to_ : snap_.to) * 1000.0;
-            price_chart_->set_x_range(lo, hi);
-            applying_range_ = false;
+                    price_points_.append({static_cast<double>(h.timestamp) * 1000.0, h.as_traded().close});
+            draw_price_chart();
         });
         price_chart_->set_state(ui::TimeSeriesChart::State::Loading);
+        hub.subscribe_errors(this, history_topic,
+                             [this, sym, bar = nap_bar_seconds(history_topic)](const QString& error) {
+                                 if (sym != snap_.symbol)
+                                     return;
+                                 if (price_symbol_ != sym)
+                                     reaction_->set_prices(sym, {}, bar);
+                                 // A later refresh that fails leaves the prices on screen.
+                                 if (price_chart_->state() == ui::TimeSeriesChart::State::Loading)
+                                     price_chart_->set_state(ui::TimeSeriesChart::State::Error, error);
+                             });
     }
     if (!topics.isEmpty())
         hub.request(topics);
@@ -543,6 +632,8 @@ void NewsAnalyticsPanel::subscribe_market() {
 
 void NewsAnalyticsPanel::on_quote(const QString& symbol, double change_pct) {
     quote_change_.insert(symbol, change_pct);
+    if (built_)
+        feed_reaction_names();
     if (!built_ || trend_mode_ != QLatin1String("TICKERS"))
         return;
     for (int r = 0; r < trend_table_->rowCount(); ++r) {
@@ -590,9 +681,9 @@ void NewsAnalyticsPanel::rebuild_trending() {
         else
             delta_text = ui::chart_style::percent_text(pct, 0, true);
         auto* delta = new QTableWidgetItem(delta_text);
-        delta->setToolTip(tr("%1 mentions now, %2 in the previous window of the same length")
-                              .arg(row.current)
-                              .arg(row.previous));
+        delta->setToolTip(
+            tr("%1 mentions now, %2 in the previous window of the same length").arg(row.current).arg(row.previous) +
+            QLatin1Char('\n') + incomplete_past());
         delta->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
         delta->setForeground(QColor(ui::colors::TEXT_SECONDARY()));
         auto* tone = new QTableWidgetItem(nap_tone_text(row.mean_score));
@@ -636,33 +727,16 @@ void NewsAnalyticsPanel::rebuild_heatmap() {
         it.value = scored > 0 ? tone : std::numeric_limits<double>::quiet_NaN();
         items.append(it);
     };
+    heat_note_->hide();
     if (heat_mode_ == QLatin1String("SECTOR")) {
-        // Ticker mentions folded into their sectors (tickers whose sector is known).
-        struct Acc {
-            int count = 0;
-            int scored = 0;
-            double sum = 0;
-        };
-        QHash<QString, Acc> acc;
-        for (const auto& r : std::as_const(snap_.tickers)) {
-            const QString sector = sectors_.value(r.key);
-            if (sector.isEmpty())
-                continue;
-            auto& a = acc[sector];
-            a.count += r.current;
-            if (r.scored > 0 && !std::isnan(r.mean_score)) {
-                a.scored += r.scored;
-                a.sum += r.mean_score * r.scored;
-            }
-        }
-        QStringList keys = acc.keys();
-        std::sort(keys.begin(), keys.end(), [&acc](const QString& a, const QString& b) {
-            return acc.value(a).count > acc.value(b).count;
-        });
-        for (const QString& k : keys) {
-            const Acc a = acc.value(k);
-            add(k, k, a.count, a.scored > 0 ? a.sum / a.scored : 0.0, a.scored);
-        }
+        // Ticker mentions of the whole range folded into their sectors.
+        const na::Folded sectors = na::fold(snap_.mentioned, sectors_);
+        for (const auto& r : sectors.rows)
+            add(r.key, i18n::catalog_text(r.key), r.current, r.scored > 0 ? r.mean_score : 0.0, r.scored);
+        heat_note_->setText(tr("%1 of %2 mentions").arg(sectors.covered).arg(sectors.total));
+        heat_note_->setToolTip(tr("Ticker mentions whose company's sector is known. Sectors are looked up for the most "
+                                  "mentioned tickers and kept; the other mentions are not in the heatmap."));
+        heat_note_->setVisible(sectors.covered < sectors.total);
         heatmap_->set_items(items);
         heatmap_->set_state(items.isEmpty() ? ui::PaintedChart::Empty : ui::PaintedChart::Ready,
                             items.isEmpty() ? tr("Sectors appear as the mentioned tickers' profiles load") : QString());
@@ -670,7 +744,7 @@ void NewsAnalyticsPanel::rebuild_heatmap() {
     }
     const auto& rows = heat_mode_ == QLatin1String("REGION") ? snap_.regions : snap_.categories;
     for (const auto& r : rows)
-        add(r.key, r.key, r.current, r.mean_score, r.scored);
+        add(r.key, services::news_label(r.key), r.current, r.mean_score, r.scored);
     heatmap_->set_items(items);
     heatmap_->set_state(items.isEmpty() ? ui::PaintedChart::Empty : ui::PaintedChart::Ready);
 }

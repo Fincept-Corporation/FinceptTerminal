@@ -52,6 +52,12 @@ struct SourceError {
 SourceError error_from_http_status(int status, const QString& what, const QString& retry_after = QString(),
                                    const QString& server_message = QString());
 
+/// What the text of an HTTP library means ("404 Client Error: Not Found for url: …", "HTTPSConnectionPool(
+/// host='…', port=443): Read timed out."): the code and a plain sentence saying what happened and what to
+/// do. Scripts pass such texts on as they are; plain_failure() in scripts/fincept_connector.py says the same
+/// for those run through it. code None: `text` is something else.
+SourceError explain_library_error(const QString& text);
+
 /// Mask every literal secret and every key-like query parameter (api_key=…, token=…) in `text`.
 QString redact_secrets(QString text, const QStringList& secrets);
 

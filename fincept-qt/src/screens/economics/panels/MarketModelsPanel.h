@@ -7,8 +7,8 @@
 //                           (earnings yield) and supply-side ERP of the S&P 500 over the 10Y Treasury, with
 //                           user overrides for every input.
 //   * Yield curve analytics Analytics/fixedIncome/cli.py curve_shape / bootstrap / forward_curve /
-//                           nelson_siegel on a par curve: the latest US Treasury curve (Federal Reserve H.15
-//                           via federal_reserve_data.py yield_curve, no API key) or any curve the user types
+//                           nelson_siegel on a par curve: the latest US Treasury curve
+//                           (federal_reserve_data.py yield_curve, no API key) or any curve the user types
 //                           or pastes.
 // No API key is needed (a FRED key only upgrades the ERP's inflation input).
 // Lazy and cancellable: nothing is built or run with the panel. Each VIEW is a view of the results
@@ -208,8 +208,9 @@ class MarketModelsPanel : public EconPanelBase {
     QPushButton* curve_run_btn_ = nullptr;
     QLabel* curve_msg_ = nullptr;
     bool filling_grid_ = false;
-    QString curve_source_;        ///< "treasury" (H.15 as loaded), "manual" (typed / pasted / edited) or empty
-    QString curve_as_of_;         ///< H.15 observation date of a Treasury curve
+    QString curve_source_;        ///< "treasury" (as loaded), "manual" (typed / pasted / edited) or empty
+    QString curve_provider_;      ///< who delivered a Treasury curve, in the script's words
+    QString curve_as_of_;         ///< observation date of a Treasury curve
     QDateTime curve_fetched_at_;  ///< when that curve was retrieved (UTC)
     bool curve_from_cache_ = false;
     /// One analytics run: its input and what the commands answered.
@@ -217,7 +218,8 @@ class MarketModelsPanel : public EconPanelBase {
         QVector<double> m; ///< maturities in years, ascending
         QVector<double> y; ///< par yields as decimals
         int freq = 2;
-        QString source; ///< curve_source_ at the time of the run
+        QString source; ///< curve_source_ at the time of the run, as are the next two
+        QString provider;
         QString as_of;
         QDateTime fetched_at;
         bool from_cache = false;

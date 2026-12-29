@@ -2,9 +2,12 @@
 #pragma once
 #include "services/algo_trading/AlgoTradingTypes.h"
 
+#include <QHash>
 #include <QObject>
+#include <QStringList>
 
 #include <atomic>
+#include <functional>
 #include <memory>
 
 namespace fincept::services::algo {
@@ -45,15 +48,22 @@ class AlgoTradingService : public QObject {
     /// costs and fill model as run_backtest(); worker thread; cancellable.
     /// optimization_result: {sl: [..], tp: [..], net_return / sharpe / max_drawdown /
     /// trades: [[row = sl][col = tp]], best: {sl, tp, in_sample: {..}, out_of_sample: {..}},
-    /// split_time, bars_in_sample, bars_out_of_sample}.
+    /// split_time, bars_in_sample, bars_out_of_sample, warnings: [text]}.
     void run_optimization(const fincept::services::algo::AlgoStrategy& strategy, const QString& symbol,
                           const QString& start_date, const QString& end_date, double capital,
                           const QVector<double>& stop_losses, const QVector<double>& take_profits,
                           double oos_fraction);
     void cancel_optimization();
 
-    /// Exchange hint run_backtest() would use for `symbol` (see above). GUI thread.
-    static QString default_exchange_hint(const QString& symbol);
+    /// Exchange hint run_backtest() would use for `symbol` (see above): where `account_id`, or the
+    /// connected account, usually trades. GUI thread.
+    static QString default_exchange_hint(const QString& symbol, const QString& account_id = {});
+
+    /// The last public price of each ticker (Yahoo names), asked for once while the user fills in a
+    /// deployment. `prices` holds the tickers that have one, spelled as asked. `answered` is false when the
+    /// source did not answer: then a missing ticker says nothing about the listing. GUI thread.
+    using PricesCallback = std::function<void(bool answered, const QHash<QString, double>& prices)>;
+    static void lookup_public_prices(const QStringList& tickers, PricesCallback done);
 
     /// The compact summary persisted as a strategy's last backtest: headline
     /// metrics, the run's inputs and a thinned equity curve (<= 120 points).

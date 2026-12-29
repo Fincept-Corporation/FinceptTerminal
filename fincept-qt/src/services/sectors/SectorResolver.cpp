@@ -21,10 +21,15 @@ constexpr qint64 kNegativeTtlSeconds = qint64{7} * 24 * 3600; // 7 days
 // (which uses "override") and from legacy rows (empty).
 const QString kUnresolvedMarker = QStringLiteral("unresolved");
 const QString kOverrideMarker = QStringLiteral("override");
+// The sector Yahoo gives for the symbol itself.
+const QString kResolvedMarker = QStringLiteral("resolved");
+// The sector of <symbol>.TO, taken because Yahoo had no answer for the bare
+// ticker. A guess: it expires like a placeholder.
+const QString kTorontoMarker = QStringLiteral("toronto");
 
-// Symbols that look like TSX bare tickers (letters only, 1–4 chars, no dot).
-// We try a `.TO` suffix first before giving up, since many Canadian holdings
-// in imported portfolios arrive without the exchange suffix.
+// Symbols that look like TSX bare tickers (letters only, 1–5 chars, no dot).
+// Many Canadian holdings in imported portfolios arrive without the exchange
+// suffix, so a ticker Yahoo does not know bare is tried with ".TO".
 bool looks_like_canadian_bare(const QString& symbol) {
     if (symbol.contains('.') || symbol.contains('-') || symbol.contains('='))
         return false;
@@ -95,9 +100,17 @@ void SectorResolver::load_cache() {
         // produced for that symbol — this is what catches the old "Cash"
         // entries written for TDB* codes, which the string-equality check
         // against "Unclassified" missed and therefore never expired.
-        const bool negative =
-            quote_type != kOverrideMarker && (quote_type == kUnresolvedMarker || sec.isEmpty() ||
-                                              sec == fallback_for_unresolvable(sym) || sec == "Unclassified");
+        const bool negative = quote_type != kOverrideMarker &&
+                              (quote_type == kUnresolvedMarker || quote_type == kTorontoMarker || sec.isEmpty() ||
+                               sec == fallback_for_unresolvable(sym) || sec == "Unclassified");
+
+        // Earlier versions asked for <ticker>.TO whenever the bare ticker had no
+        // sector, as no fund has one, and kept the answer for good: IAU, a gold
+        // trust, was filed under the sector of the miner IAU.TO. Such a row looks
+        // like any other old one, so bare tickers without a marker are looked up
+        // once more.
+        if (quote_type.isEmpty() && looks_like_canadian_bare(sym))
+            continue;
 
         if (negative && (now - resolved) > kNegativeTtlSeconds)
             continue; // expired placeholder — drop it so the next access retries
@@ -144,6 +157,28 @@ void SectorResolver::remember(const QString& symbol, const QString& sector) {
     emit sector_resolved(sym, sec);
 }
 
+QString SectorResolver::known_sector(const QString& symbol) const {
+    QMutexLocker lock(&mutex_);
+    const auto it = cache_.constFind(normalize(symbol));
+    return it != cache_.constEnd() && !it->negative ? it->sector : QString();
+}
+
+void SectorResolver::learn(const QString& symbol, const QString& sector, const QString& industry) {
+    const QString sym = normalize(symbol);
+    const QString sec = sector.trimmed();
+    if (sym.isEmpty() || sec.isEmpty() || sec == QLatin1String("N/A"))
+        return;
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    {
+        QMutexLocker lock(&mutex_);
+        const auto it = cache_.constFind(sym);
+        if (it != cache_.constEnd() && !it->negative)
+            return;
+        cache_.insert(sym, Entry{sec, now, /*negative=*/false});
+    }
+    persist(sym, sec, industry, kResolvedMarker, now); // no signal: nobody asked for it
+}
+
 QString SectorResolver::sector_for(const QString& symbol) {
     QString sym = normalize(symbol);
     if (sym.isEmpty())
@@ -179,22 +214,23 @@ void SectorResolver::resolve_async(const QString& symbol) {
 
     // Reached ONLY when the upstream lookup actually completed. An empty sector
     // here is a real answer ("this instrument has no sector") and is cached as a
-    // TTL'd placeholder. A fetch FAILURE never reaches this lambda — see give_up.
-    auto finish = [self, symbol](QString sector, QString industry, QString quote_type) {
+    // TTL'd placeholder, as is a sector guessed from a namesake. A fetch FAILURE
+    // never reaches this lambda — see give_up.
+    auto finish = [self, symbol](QString sector, QString industry, QString marker) {
         if (!self)
             return;
         QString final_sector = sector.trimmed();
-        const bool negative = final_sector.isEmpty() || final_sector == "N/A";
-        if (negative)
+        const bool none = final_sector.isEmpty() || final_sector == "N/A";
+        if (none)
             final_sector = SectorResolver::fallback_for_unresolvable(symbol);
 
         const qint64 now = QDateTime::currentSecsSinceEpoch();
         {
             QMutexLocker lock(&self->mutex_);
-            self->cache_.insert(symbol, Entry{final_sector, now, negative});
+            self->cache_.insert(symbol, Entry{final_sector, now, none || marker == kTorontoMarker});
             self->inflight_.remove(symbol);
         }
-        self->persist(symbol, final_sector, industry, negative ? kUnresolvedMarker : quote_type, now);
+        self->persist(symbol, final_sector, industry, none ? kUnresolvedMarker : marker, now);
         emit self->sector_resolved(symbol, final_sector);
     };
 
@@ -216,14 +252,21 @@ void SectorResolver::resolve_async(const QString& symbol) {
     MarketDataService::instance().fetch_info(symbol, [self, symbol, finish, give_up](bool ok, InfoData info) {
         if (!self)
             return;
-        const QString sector = info.sector.trimmed();
-        if (ok && !sector.isEmpty() && sector != "N/A") {
-            finish(sector, info.industry, {});
+        if (ok) {
+            // `ok` with only the ratios in it (the profile request failed) says nothing
+            // about the sector.
+            if (info.symbol.isEmpty()) {
+                give_up("no profile in the answer");
+                return;
+            }
+            // An answer without a sector is an answer: a US fund (SPY, IAU, VTI) has
+            // none, and its Toronto namesake is another company.
+            finish(info.sector, info.industry, kResolvedMarker);
             return;
         }
 
-        // Try 2: TSX suffix fallback for bare Canadian tickers. Worth doing even
-        // when try 1 errored — a bare TSX ticker often 404s before it resolves.
+        // Try 2: Yahoo has no such bare ticker (or did not answer) — a Toronto
+        // listing entered without its suffix.
         if (looks_like_canadian_bare(symbol)) {
             const QString tsx_symbol = symbol + ".TO";
             // `finish` / `give_up` already carry `symbol`, so it is not captured again.
@@ -232,21 +275,16 @@ void SectorResolver::resolve_async(const QString& symbol) {
                 // cppcheck-suppress identicalConditionAfterEarlyExit
                 if (!self)
                     return;
-                if (!ok2) {
+                if (!ok2 || info2.symbol.isEmpty()) {
                     give_up("both bare and .TO lookups failed");
                     return;
                 }
-                finish(info2.sector, info2.industry, {});
+                finish(info2.sector, info2.industry, kTorontoMarker);
             });
             return;
         }
 
-        if (!ok) {
-            give_up("fetch_info reported failure");
-            return;
-        }
-        // Fetch succeeded but the instrument genuinely carries no sector.
-        finish({}, info.industry, {});
+        give_up("fetch_info reported failure");
     });
 }
 

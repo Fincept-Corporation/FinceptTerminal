@@ -1,4 +1,5 @@
 """Comprehensive Startup Valuation Summary"""
+import statistics
 import sys
 from pathlib import Path
 from typing import Dict, Any, List, Optional
@@ -53,18 +54,23 @@ class StartupValuationSummary:
                                vc_inputs: Optional[Dict[str, Any]] = None,
                                first_chicago_scenarios: Optional[List[Scenario]] = None,
                                risk_factor_assessments: Optional[Dict[RiskFactor, int]] = None,
-                               risk_factor_base_valuation: float = 2_000_000) -> Dict[str, Any]:
+                               risk_factor_base_valuation: float = 2_000_000,
+                               berkus_max_per_factor: float = 500_000,
+                               first_chicago_discount_rate: Optional[float] = None,
+                               risk_factor_step: float = 250_000) -> Dict[str, Any]:
         """
         Generate comprehensive startup valuation using all applicable methods
 
-        Returns summary with all methods, weighted average, and range
+        Returns summary with all methods, weighted average, and range. All values are before the new money
+        (pre-money).
         """
 
         valuations = {}
+        notes = []
 
         # Berkus Method (pre-revenue)
         if berkus_scores:
-            berkus = BerkusMethod()
+            berkus = BerkusMethod(berkus_max_per_factor)
             # Coerce string keys to BerkusFactor enums if needed
             if berkus_scores and not isinstance(next(iter(berkus_scores), None), BerkusFactor):
                 berkus_scores = _coerce_berkus_scores(berkus_scores)
@@ -79,8 +85,7 @@ class StartupValuationSummary:
 
         # Scorecard Method
         if scorecard_inputs:
-            raw_region = scorecard_inputs.get('region', 'US')
-            region = raw_region.capitalize() if raw_region.lower() in ('us', 'europe', 'asia') else 'US'
+            region = {'europe': 'Europe', 'asia': 'Asia'}.get(str(scorecard_inputs.get('region', 'US')).lower(), 'US')
             scorecard = ScorecardMethod(region=region)
             assessments = scorecard_inputs.get('assessments', {})
             # Full key map: frontend short names → internal factor names
@@ -115,7 +120,8 @@ class StartupValuationSummary:
                     mapped_assessments[factor] = 0.0
             scorecard_result = scorecard.calculate_valuation(
                 stage=scorecard_inputs.get('stage', 'seed'),
-                factor_assessments=mapped_assessments
+                factor_assessments=mapped_assessments,
+                custom_baseline=scorecard_inputs.get('baseline')
             )
             valuations['scorecard'] = {
                 'method': 'Scorecard Method',
@@ -128,31 +134,43 @@ class StartupValuationSummary:
         if vc_inputs:
             vc = VCMethod()
             vc_result = vc.comprehensive_valuation(**vc_inputs)
-            valuations['vc_method'] = {
-                'method': 'VC Method',
-                'valuation': vc_result['pre_money_valuation'],
-                'applicability': 'all_stages',
-                'details': vc_result
-            }
+            if vc_result['pre_money_valuation'] > 0:
+                valuations['vc_method'] = {
+                    'method': 'VC Method',
+                    'valuation': vc_result['pre_money_valuation'],
+                    'applicability': 'all_stages',
+                    'details': vc_result
+                }
+            else:
+                notes.append("VC method left out: " + vc_result['notes'][0])
 
         # First Chicago Method
         if first_chicago_scenarios:
             fc = FirstChicagoMethod()
+            # Its value includes the round's new money, like the VC method's post-money value.
+            investment = float((vc_inputs or {}).get('investment_amount') or 0)
             # Coerce dicts to Scenario objects before calling calculate_expected_value
             if first_chicago_scenarios and not isinstance(first_chicago_scenarios[0], Scenario):
                 first_chicago_scenarios = _coerce_first_chicago_scenarios(first_chicago_scenarios)
             if first_chicago_scenarios:
-                fc_result = fc.calculate_expected_value(first_chicago_scenarios)
-                valuations['first_chicago'] = {
-                    'method': 'First Chicago Method',
-                    'valuation': fc_result['expected_present_value'],
-                    'applicability': 'all_stages',
-                    'details': fc_result
-                }
+                fc_result = fc.calculate_expected_value(first_chicago_scenarios, first_chicago_discount_rate)
+                fc_result.pop('valuation')
+                fc_result.pop('notes')
+                fc_result['investment_deducted'] = investment
+                pre_money = fc_result['expected_present_value'] - investment
+                if pre_money > 0:
+                    valuations['first_chicago'] = {
+                        'method': 'First Chicago Method',
+                        'valuation': pre_money,
+                        'applicability': 'all_stages',
+                        'details': fc_result
+                    }
+                else:
+                    notes.append("First Chicago method left out: the investment is more than its value of the company.")
 
         # Risk Factor Summation
         if risk_factor_assessments:
-            rfs = RiskFactorSummation(base_valuation=risk_factor_base_valuation)
+            rfs = RiskFactorSummation(risk_factor_base_valuation, risk_factor_step)
             # Coerce string keys to RiskFactor enums before calling calculate_valuation
             if risk_factor_assessments and not isinstance(next(iter(risk_factor_assessments), None), RiskFactor):
                 risk_factor_assessments = _coerce_risk_factor_assessments(risk_factor_assessments)
@@ -166,15 +184,17 @@ class StartupValuationSummary:
                 }
 
         if not valuations:
-            return {'error': 'No valuation methods provided'}
+            return {'error': ' '.join(notes) or 'No valuation methods provided'}
 
         # Calculate statistics
         valuation_values = [v['valuation'] for v in valuations.values()]
 
         min_val = min(valuation_values)
         max_val = max(valuation_values)
-        mean_val = sum(valuation_values) / len(valuation_values)
-        median_val = sorted(valuation_values)[len(valuation_values) // 2]
+        mean_val = statistics.fmean(valuation_values)
+        median_val = statistics.median(valuation_values)
+        spread = (statistics.stdev(valuation_values) / mean_val * 100
+                  if len(valuation_values) > 1 and mean_val > 0 else None)
 
         # Weighted average (give more weight to methods with higher applicability)
         weights = {
@@ -191,7 +211,7 @@ class StartupValuationSummary:
             for k, v in valuations.items()
         ) / total_weight
 
-        return {
+        result = {
             'startup_name': self.startup_name,
             'valuations_by_method': valuations,
             'valuation_summary': {
@@ -201,18 +221,19 @@ class StartupValuationSummary:
                 'median': median_val,
                 'weighted_average': weighted_valuation,
                 'range': max_val - min_val,
-                'coefficient_of_variation': (
-                    (max_val - min_val) / mean_val * 100
-                ) if mean_val > 0 else 0
+                # How far apart the methods are: the reader's measure of how much the average is worth.
+                'high_low_multiple': max_val / min_val if min_val > 0 else None,
+                'coefficient_of_variation_pct': spread
             },
             'methods_used': list(valuations.keys()),
             'num_methods': len(valuations),
             'recommendation': {
-                'suggested_valuation': weighted_valuation,
-                'valuation_range': f"${min_val:,.0f} - ${max_val:,.0f}",
-                'confidence': 'high' if len(valuations) >= 3 else 'moderate'
+                'suggested_valuation': weighted_valuation
             }
         }
+        if notes:
+            result['notes'] = notes
+        return result
 
     def quick_pre_revenue_valuation(self,
                                    idea_quality: int,
@@ -304,6 +325,7 @@ _SVC_RISKS = ("management", "stage_of_business", "legislation_political", "manuf
               "funding_capital", "competition", "technology", "litigation", "international", "reputation",
               "lucrative_exit")
 _SVC_STAGES = {"early": "series_a", "growth": "series_b"}
+_SVC_SCORECARD_STAGES = {"early": "series_a", "growth": "series_a"}  # its baselines end there
 
 
 def _svc_num(p, *keys, default=None):
@@ -328,10 +350,12 @@ def _svc_startup_inputs(p):
     berkus = _svc_named(p.get("berkus_scores"), _SVC_BERKUS, float)
     if berkus:
         inputs["berkus_scores"] = berkus
+        inputs["berkus_max_per_factor"] = _svc_num(p, "berkus_max_per_factor", default=500_000)
     sc = p.get("scorecard", p.get("scorecard_inputs"))
     if isinstance(sc, dict):
         stage = str(sc.get("stage", "seed")).strip().lower()
-        inputs["scorecard_inputs"] = {"stage": _SVC_STAGES.get(stage, stage), "region": sc.get("region", "US"),
+        inputs["scorecard_inputs"] = {"stage": _SVC_SCORECARD_STAGES.get(stage, stage),
+                                      "region": sc.get("region", "US"), "baseline": _svc_num(sc, "baseline"),
                                       "assessments": _svc_named(sc.get("assessments"), _SVC_SCORECARD, float)}
     exit_metric = _svc_num(p, "vc_exit_metric", "exit_metric")
     if exit_metric:
@@ -342,16 +366,21 @@ def _svc_startup_inputs(p):
             "years_to_exit": int(_svc_num(p, "vc_years", "years", default=5.0)),
             "investment_amount": _svc_num(p, "vc_investment", "investment", default=0.0),
             "stage": _SVC_STAGES.get(stage, stage),
+            "custom_ror": _svc_num(p, "vc_required_return"),
         }
     scenarios = p.get("first_chicago_scenarios", p.get("scenarios"))
     if isinstance(scenarios, list) and scenarios:
         names = ("Bull Case", "Base Case", "Bear Case")
+        years = int(_svc_num(p, "fc_years", default=5.0))
         inputs["first_chicago_scenarios"] = [
-            dict(s, name=s.get("name", names[i] if i < len(names) else "Scenario %d" % (i + 1)))
+            dict(s, name=s.get("name", names[i] if i < len(names) else "Scenario %d" % (i + 1)),
+                 exit_year=s.get("exit_year", years))
             for i, s in enumerate(scenarios) if isinstance(s, dict)]
+        inputs["first_chicago_discount_rate"] = _svc_num(p, "fc_discount_rate")
     risks = _svc_named(p.get("risk_assessments", p.get("risk_factor_assessments")), _SVC_RISKS, int)
     if risks:
         inputs["risk_factor_assessments"] = risks
+        inputs["risk_factor_step"] = _svc_num(p, "rf_step", default=250_000)
     base = _svc_num(p, "rf_base", "base_valuation")
     if base and "risk_factor_assessments" in inputs:
         inputs["risk_factor_base_valuation"] = base

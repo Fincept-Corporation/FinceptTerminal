@@ -28,9 +28,12 @@ namespace fincept::screens {
 ///     kind label ("auto" / "crash_recovery" / "named_save"). Selecting a
 ///     row enables the Restore button.
 ///   - "Restore" loads the snapshot payload, parses it as a Workspace, and
-///     applies it via `WorkspaceShell::apply` after the dialog accepts.
-///   - "Skip" dismisses the dialog with reject(); main.cpp continues with
-///     the normal startup path (primary frame is constructed afterwards).
+///     applies it via `WorkspaceShell::apply` after the dialog accepts: the
+///     newest one with what its panels showed last, an older one as it was then.
+///   - "Skip", Escape and the close button reject(): the terminal starts with
+///     only the Dashboard (`WorkspaceShell::start_fresh`), and the last session
+///     goes into the list of layouts. main.cpp continues with the normal
+///     startup path (primary frame is constructed afterwards).
 ///   - The dialog is intentionally **not** modal-to-a-window, because it
 ///     runs *before* any WindowFrame exists. parent==nullptr is normal.
 ///
@@ -51,6 +54,8 @@ class CrashRecoveryDialog : public QDialog {
     /// could be parsed (parse failures fall back to skip with a warning).
     bool was_restored() const { return restored_; }
 
+    void reject() override;
+
   protected:
     void changeEvent(QEvent* event) override;
 
@@ -70,12 +75,16 @@ class CrashRecoveryDialog : public QDialog {
     QString format_relative(qint64 unix_ms) const;
     QString format_kind(const QString& kind) const;
     QString display_name(const fincept::WorkspaceSnapshotRing::Entry& e) const;
+    static QString explainer_text();
+    static QString reason_text();
 
     fincept::CrashRecovery* recovery_ = nullptr;
     fincept::WorkspaceSnapshotRing* ring_ = nullptr;
 
     QLabel* heading_ = nullptr;
     QLabel* badge_ = nullptr;
+    QLabel* reason_ = nullptr; ///< why the last session ended
+    QPushButton* diagnostics_button_ = nullptr;
     QLabel* explainer_ = nullptr;
     QLabel* col_name_ = nullptr;
     QLabel* col_meta_ = nullptr;
@@ -87,6 +96,7 @@ class CrashRecoveryDialog : public QDialog {
     QPushButton* skip_button_ = nullptr;
 
     QList<fincept::WorkspaceSnapshotRing::Entry> entries_;
+    qint64 last_session_id_ = 0; ///< the newest snapshot when the dialog opened
     bool restored_ = false;
 };
 

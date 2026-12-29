@@ -15,6 +15,7 @@
 #include "ui/charts/Gauge.h"
 #include "ui/charts/MatrixHeatmap.h"
 #include "ui/charts/RangeBar.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/tables/DataTable.h"
 #include "ui/theme/Theme.h"
@@ -196,10 +197,19 @@ QString rmsd_sentence(const RelGraphNode& n, const RelationshipData& d) {
             const double beta = d.correlation.beta.value(n.symbol, std::numeric_limits<double>::quiet_NaN());
             if (rmsd_ok(beta))
                 parts << RelationshipMapScreen::tr("β of %1 against it %2").arg(t, fmt::number(beta, 2));
-            if (rmsd_ok(n.change))
-                parts << RelationshipMapScreen::tr("1y return %1%2")
-                             .arg(n.change >= 0 ? QStringLiteral("▲") : QStringLiteral("▼"),
-                                  fmt::pct(std::abs(n.change), 1, false));
+            if (rmsd_ok(n.change)) {
+                const auto change = [](double pct) {
+                    return (pct >= 0 ? QStringLiteral("▲") : QStringLiteral("▼")) + fmt::pct(std::abs(pct), 1, false);
+                };
+                const QDate from = d.correlation.short_history_from(n.symbol);
+                parts << (from.isValid() ? RelationshipMapScreen::tr("return since %1 %2")
+                                               .arg(fmt::calendar_date(from), change(n.change))
+                                         : RelationshipMapScreen::tr("1y return %1").arg(change(n.change)));
+                const double own =
+                    d.correlation.company_returns.value(n.symbol, std::numeric_limits<double>::quiet_NaN());
+                if (rmsd_ok(own))
+                    parts << RelationshipMapScreen::tr("%1 over the same dates %2").arg(t, change(own * 100.0));
+            }
             return parts.join(QStringLiteral("; ")) + QLatin1Char('.');
         }
         case RelGroup::Subsidiaries:
@@ -496,8 +506,18 @@ void RelationshipMapScreen::show_detail(const QString& wanted_id) {
                 tile(s, tr("ρ 1Y"), rmsd_ok(n->corr) ? fmt::number(n->corr, 2) : QString());
                 const double beta = d.correlation.beta.value(n->symbol, std::numeric_limits<double>::quiet_NaN());
                 tile(s, tr("β"), rmsd_ok(beta) ? fmt::number(beta, 2) : QString());
-                tile(s, tr("1Y RETURN"), rmsd_ok(n->change) ? fmt::pct(n->change, 1) : QString(),
-                     rmsd_ok(n->change) ? sign_tone(n->change) : Tone::Neutral);
+                auto* its_return = tile(s, tr("1Y RETURN"), rmsd_ok(n->change) ? fmt::pct(n->change, 1) : QString(),
+                                        rmsd_ok(n->change) ? sign_tone(n->change) : Tone::Neutral);
+                const double own =
+                    d.correlation.company_returns.value(n->symbol, std::numeric_limits<double>::quiet_NaN());
+                auto* own_return =
+                    tile(s, tr("%1 RETURN").arg(co.ticker), rmsd_ok(own) ? fmt::pct(own * 100.0, 1) : QString(),
+                         rmsd_ok(own) ? sign_tone(own) : Tone::Neutral);
+                if (const QDate from = d.correlation.short_history_from(n->symbol); from.isValid()) {
+                    its_return->set_label(tr("RETURN"));
+                    its_return->set_sub_label(tr("since %1").arg(fmt::calendar_date(from)));
+                    own_return->set_sub_label(tr("since %1").arg(fmt::calendar_date(from)));
+                }
                 tile(s, tr("OBSERVATIONS"), d.correlation.observations > 0 ? QString::number(d.correlation.observations)
                                                                            : QString());
                 break;
@@ -651,18 +671,26 @@ void RelationshipMapScreen::show_detail(const QString& wanted_id) {
         detail_layout_->addWidget(g);
     }
     label(tr("PROFILE"), "relmapDetailSection");
+    // The verdict with what it rests on.
+    QString relative_value = d.valuation.status;
+    if (d.valuation.pe_vs_peers > 0)
+        relative_value = tr("%1: P/E %2 the median of %3 peers")
+                             .arg(d.valuation.status, fmt::ratio(d.valuation.pe_vs_peers, 2))
+                             .arg(d.valuation.peer_count);
+    else if (d.valuation.peer_count > 0)
+        relative_value = tr("Too few comparable peers (%1)").arg(d.valuation.peer_count);
     kv({{tr("Sector"), co.sector},
         {tr("Industry"), co.industry},
         {tr("Country"), co.country},
         {tr("Employees"), co.employees > 0 ? fmt::number(co.employees, 0) : QString()},
-        {tr("Relative value"), d.valuation.pe_vs_peers > 0
-                                   ? tr("%1 (%2 peers)").arg(d.valuation.status).arg(d.valuation.peer_count)
-                                   : d.valuation.status},
+        {tr("Relative value"), relative_value},
         {tr("Forward P/E"), co.forward_pe > 0 ? fmt::ratio(co.forward_pe, 1) : QString()},
         {tr("Revenue"), co.revenue > 0 ? amount_text(co.revenue, fin_ccy) : QString()},
         {tr("Gross margin"), d.margins.gross != 0 ? fmt::fraction_pct(d.margins.gross, 1, false) : QString()},
-        {tr("Operating margin"), d.margins.operating != 0 ? fmt::fraction_pct(d.margins.operating, 1, false) : QString()},
-        {tr("Debt / equity"), d.margins.debt_to_equity > 0 ? fmt::number(d.margins.debt_to_equity, 1) : QString()},
+        {tr("Operating margin"),
+         d.margins.operating != 0 ? fmt::fraction_pct(d.margins.operating, 1, false) : QString()},
+        {tr("Debt / equity"),
+         d.margins.debt_to_equity > 0 ? fmt::ratio(d.margins.debt_to_equity / 100.0, 2) : QString()}, // from percent
         {tr("Next earnings"), d.calendar.earnings_date},
         {tr("Ex-dividend"), d.calendar.ex_dividend_date},
         {tr("Reports in"), co.financial_currency}});

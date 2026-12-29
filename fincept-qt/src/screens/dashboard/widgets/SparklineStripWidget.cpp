@@ -1,5 +1,6 @@
 #include "screens/dashboard/widgets/SparklineStripWidget.h"
 
+#include "core/market/MarketProfile.h"
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
 #include "screens/dashboard/widgets/DashboardFormat.h"
@@ -63,7 +64,13 @@ class SparklineCanvas : public QWidget {
 };
 
 namespace {
-const QStringList kDefaultSymbols = {"AAPL", "MSFT", "GOOGL", "NVDA"};
+/// A fresh tile: four large caps of the user's market.
+QStringList sparkline_default_symbols() {
+    const auto& home = core::market::MarketProfileStore::instance().current();
+    if (home.id == QLatin1String("US"))
+        return {"AAPL", "MSFT", "GOOGL", "NVDA"};
+    return home.movers.mid(0, 4);
+}
 
 QString sparkline_strip_topic(const QString& sym) {
     return QStringLiteral("market:sparkline:") + sym;
@@ -111,7 +118,7 @@ void SparklineStripWidget::apply_config(const QJsonObject& cfg) {
             next.append(s);
     }
     if (next.isEmpty())
-        next = kDefaultSymbols;
+        next = sparkline_default_symbols();
 
     symbols_ = next;
     build_rows();
@@ -249,7 +256,7 @@ QDialog* SparklineStripWidget::make_config_dialog(QWidget* parent) {
 
     auto* edit = new QLineEdit(dlg);
     edit->setText(symbols_.join(", "));
-    edit->setPlaceholderText(tr("e.g. AAPL, MSFT, NVDA"));
+    edit->setPlaceholderText(core::market::symbol_hint(3));
     form->addRow(tr("Symbols"), edit);
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dlg);

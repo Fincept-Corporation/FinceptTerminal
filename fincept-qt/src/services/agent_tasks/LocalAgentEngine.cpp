@@ -15,6 +15,7 @@
 #include "services/agent_tasks/TaskRunService.h"
 #include "services/agents/AgentService.h"
 #include "services/llm/LlmService.h"
+#include "services/llm/ProviderCatalog.h"
 
 #include <QCoreApplication>
 #include <QJsonObject>
@@ -56,17 +57,17 @@ class LagAgentServiceEngine final : public QObject, public ILocalAgentEngine {
                                "cloud engine.");
             return r;
         }
-        auto& llm = ai_chat::LlmService::instance();
-        if (!llm.is_configured()) {
+        // The model the task will really run on (AgentService::build_payload), not AI Chat's.
+        const ResolvedLlmProfile model = ai_chat::LlmService::instance().agent_model();
+        if (ai_chat::ProviderCatalog::is_blocked(model.provider, model.base_url)) {
             r.ready = false;
             r.code = QStringLiteral("llm_not_configured");
             r.message = lag_tr("No LLM is configured for the local agent. Add a provider and its API key in "
                                "Settings › LLM Config, or run this task on the cloud engine.");
             return r;
         }
-        const QString provider = llm.active_provider();
-        const QString model = llm.active_model();
-        r.llm_label = model.isEmpty() ? provider : QStringLiteral("%1 · %2").arg(provider, model);
+        r.llm_label =
+            model.model_id.isEmpty() ? model.provider : QStringLiteral("%1 · %2").arg(model.provider, model.model_id);
         return r;
     }
 

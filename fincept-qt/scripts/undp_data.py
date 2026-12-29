@@ -7,6 +7,7 @@ import sys
 import json
 import os
 import requests
+from datetime import date
 from typing import Dict, Any, Optional, List
 
 API_KEY = os.environ.get('UNDP_API_KEY', '')
@@ -15,7 +16,7 @@ API_KEY = os.environ.get('UNDP_API_KEY', '')
 BASE_URL = "https://hdrdata.org/api/CompositeIndices"
 COMPOSITE_INDICATORS = {
     "hdi": "Human Development Index", "le": "Life expectancy at birth", "eys": "Expected years of schooling",
-    "mys": "Mean years of schooling", "gnipc": "GNI per capita (2017 PPP $)", "gdi": "Gender Development Index",
+    "mys": "Mean years of schooling", "gnipc": "GNI per capita (2021 PPP $)", "gdi": "Gender Development Index",
     "gii": "Gender Inequality Index", "ihdi": "Inequality-adjusted HDI", "phdi": "Planetary pressures-adjusted HDI",
     "mpi_value": "Multidimensional Poverty Index", "co2_prod": "CO2 emissions per capita (production)",
 }
@@ -24,7 +25,7 @@ session = requests.Session()
 adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=3)
 session.mount('https://', adapter)
 session.mount('http://', adapter)
-session.headers.update({"User-Agent": "FinceptTerminal/4.5 (+https://fincept.in)"})
+session.headers.update({"User-Agent": "FinceptTerminal/4.5 (+https://finceptterminal.ai)"})
 
 
 def _make_request(country: str = None, indicator: str = None, year: str = None) -> Any:
@@ -82,10 +83,15 @@ def get_indicators() -> Any:
 
 
 def get_rankings(indicator: str = None, year: str = None) -> Any:
-    """One indicator for every country in a year, sorted high to low."""
-    res = _make_request(None, indicator or "hdi", year or "2023")
+    """One indicator for every country in a year (the newest one published), sorted high to low."""
+    this_year = date.today().year
+    res = _make_request(None, indicator or "hdi", year or _years(this_year - 4, this_year))
     rows = res.get("data") if isinstance(res, dict) else None
     if isinstance(rows, list):
+        if not year:
+            newest = max((str(r.get("year")) for r in rows if r.get("value") not in (None, "")), default=None)
+            rows = [r for r in rows if str(r.get("year")) == newest]
+            res["count"] = len(rows)
         def val(r):
             try:
                 return float(r.get("value"))

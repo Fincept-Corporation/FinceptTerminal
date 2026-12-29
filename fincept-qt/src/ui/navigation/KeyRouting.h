@@ -24,8 +24,9 @@
 //     closest to the focused widget is triggered: Qt::WidgetShortcut on the focus
 //     widget, then Qt::WidgetWithChildrenShortcut / Qt::WindowShortcut on its
 //     ancestors (your screen), then the window's and the application's own
-//     (WindowFrame actions, KeyConfigManager). Qt alone would call two matches
-//     "ambiguous" and fire neither.
+//     (WindowFrame actions, KeyConfigManager). A panel the focus is not in never
+//     counts, so two panels side by side can both have Ctrl+S. Qt alone would call
+//     two matches "ambiguous" and fire neither.
 //  4. Reserved keys stay global. Shortcuts with Ctrl / Alt / Meta and the
 //     function keys F1–F35 belong to the shell (F5 Refresh, F9 Chat Mode, F10
 //     Focus Mode, F11 Fullscreen, Ctrl+L Lock, Ctrl+1..9 windows …): when the
@@ -130,7 +131,8 @@ inline KeyRoute route_key(const KeyRouteInput& in) {
             return in.narrow_matches > 0 ? KeyRoute::Narrowest : KeyRoute::Widget;
         if (conflict)
             return KeyRoute::Broadest;
-        return KeyRoute::Qt;
+        // Only screens want it: the one with the focus (rule 3).
+        return in.narrow_matches > 0 ? KeyRoute::Narrowest : KeyRoute::Qt;
     }
     // Rule 2 (pop-up): an open pop-up list owns its navigation keys.
     if (in.popup_open && is_list_key(in.key))

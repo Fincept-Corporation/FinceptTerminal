@@ -9,6 +9,7 @@
 
 #include "screens/chat_mode/ChatStartPage.h"
 
+#include "core/market/MarketProfile.h"
 #include "screens/chat_mode/RunViewLogic.h"
 #include "screens/chat_mode/RunViewWidgets.h"
 #include "services/agent_tasks/TaskRunService.h"
@@ -57,12 +58,15 @@ struct CspExample {
 };
 
 QVector<CspExample> csp_examples() {
+    const auto& home = core::market::MarketProfileStore::instance().current();
+    const QString market = core::market::market_profile_name(home);
     return {
         {ChatStartPage::tr("EQUITIES"), ChatStartPage::tr("Earnings prep"),
          ChatStartPage::tr("Consensus, guidance and what to watch before the next print."),
-         ChatStartPage::tr("Prepare me for the next earnings report of AAPL: consensus EPS and revenue, last "
+         ChatStartPage::tr("Prepare me for the next earnings report of %1: consensus EPS and revenue, last "
                            "quarter's guidance, the key metrics to watch, recent news, and how the stock moved after "
-                           "the last four reports. End with a one-paragraph view.")},
+                           "the last four reports. End with a one-paragraph view.")
+             .arg(core::market::home_symbol_list(QStringLiteral("AAPL")))},
         {ChatStartPage::tr("PORTFOLIO"), ChatStartPage::tr("Portfolio review"),
          ChatStartPage::tr("Allocation, concentration, winners and losers, rebalancing ideas."),
          ChatStartPage::tr("Review my portfolio: allocation by sector and asset class, concentration in single "
@@ -70,14 +74,16 @@ QVector<CspExample> csp_examples() {
                            "ideas with their trade-offs.")},
         {ChatStartPage::tr("MARKETS"), ChatStartPage::tr("Sector screen"),
          ChatStartPage::tr("Rank a sector's largest names on valuation, growth and momentum."),
-         ChatStartPage::tr("Screen the US semiconductor sector: compare the ten largest names on P/E, EV/EBITDA, "
-                           "revenue growth, operating margin and 3-month performance in one table, then rank them "
-                           "and explain the top three.")},
+         ChatStartPage::tr("Screen the banks of my home market (%1): compare the ten largest names on P/E, "
+                           "price to book, return on equity, dividend yield and 3-month performance in one table, "
+                           "then rank them and explain the top three.")
+             .arg(market)},
         {ChatStartPage::tr("STRATEGY"), ChatStartPage::tr("Backtest idea"),
          ChatStartPage::tr("Turn an idea into rules, data, benchmark and metrics to test."),
-         ChatStartPage::tr("Design a simple momentum strategy for large-cap US equities: state the entry and exit "
-                           "rules, position sizing, the data and period to use, the benchmark, and the metrics that "
-                           "would show it works. Point out the main risks of overfitting.")},
+         ChatStartPage::tr("Design a simple momentum strategy for the large caps of my home market (%1): state the "
+                           "entry and exit rules, position sizing, the data and period to use, the benchmark, and the "
+                           "metrics that would show it works. Point out the main risks of overfitting.")
+             .arg(market)},
         {ChatStartPage::tr("MACRO"), ChatStartPage::tr("Macro brief"),
          ChatStartPage::tr("Rates, inflation, central banks, FX and commodities this week."),
          ChatStartPage::tr("Write a macro brief for this week: rates and the yield curve, inflation data, the "

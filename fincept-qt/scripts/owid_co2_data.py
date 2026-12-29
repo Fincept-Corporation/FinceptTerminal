@@ -2,17 +2,26 @@
 Our World in Data CO2 & Energy Data Fetcher
 CO2 emissions, energy mix, per-capita emissions for all countries
 via OWID GitHub raw CSV (no key required).
+CO2 columns are in million tonnes, per-capita columns in tonnes per person.
+
+Commands (without an end year: up to the latest published):
+  country_co2 [country] [start_year] [end_year]
+  global_co2 [start_year] [end_year]
+  energy_mix [country] [year]
+  per_capita [country] [start_year] [end_year]
+  cumulative [country]
+  countries
 """
 import sys
 import json
-import os
 import io
 import requests
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, List
 
 import fincept_connector as fc
 
 BASE_URL = "https://raw.githubusercontent.com/owid/co2-data/master"
+ENERGY_URL = "https://raw.githubusercontent.com/owid/energy-data/master/owid-energy-data.csv"
 
 session = requests.Session()
 adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=3)
@@ -22,35 +31,19 @@ session.mount('http://', adapter)
 _CACHE = {}
 
 
-def _make_request(endpoint: str, params: Dict = None) -> Any:
-    url = f"{BASE_URL}/{endpoint}" if not endpoint.startswith('http') else endpoint
-    try:
-        response = session.get(url, params=params, timeout=60)
-        response.raise_for_status()
-        return response.json()
-    except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}: {str(e)}"}
-    except requests.exceptions.RequestException as e:
-        return {"error": f"Request failed: {str(e)}"}
-    except (json.JSONDecodeError, ValueError) as e:
-        return {"error": f"JSON decode error: {str(e)}"}
-
-
-def _load_owid_csv() -> Any:
-    global _CACHE
-    if "owid_co2" in _CACHE:
-        return _CACHE["owid_co2"]
-    url = f"{BASE_URL}/owid-co2-data.csv"
+def _load_owid_csv(url: str = f"{BASE_URL}/owid-co2-data.csv") -> Any:
+    if url in _CACHE:
+        return _CACHE[url]
     try:
         resp = session.get(url, timeout=60)
         resp.raise_for_status()
-        import csv
-        records = [{(k or "").strip(): (v or "").strip() for k, v in row.items() if k}
-                   for row in csv.DictReader(io.StringIO(resp.text.strip()))]
-        _CACHE["owid_co2"] = records
-        return records
-    except Exception as e:
-        return {"error": f"Failed to load OWID CSV: {str(e)}"}
+    except requests.exceptions.RequestException as e:
+        return {"error": fc.request_error("Our World in Data", e)}
+    import csv
+    records = [{(k or "").strip(): (v or "").strip() for k, v in row.items() if k}
+               for row in csv.DictReader(io.StringIO(resp.text.strip()))]
+    _CACHE[url] = records
+    return records
 
 
 def _typed(rows: List[Dict]) -> List[Dict]:
@@ -60,18 +53,28 @@ def _typed(rows: List[Dict]) -> List[Dict]:
 
 
 def get_country_co2(country: str = "United States", start_year: int = 2000,
-                     end_year: int = 2022) -> Any:
+                     end_year: int = None) -> Any:
+    end_year = end_year or int(fc.ago(fmt="%Y"))
     records = _load_owid_csv()
     if isinstance(records, dict) and "error" in records:
         return records
     filtered = [r for r in records
                 if r.get("country", "").lower() == country.lower()
                 and start_year <= int(r.get("year", 0) or 0) <= end_year]
+    if not filtered:
+        return _nothing(country, records)
     return {"country": country, "start_year": start_year, "end_year": end_year,
             "count": len(filtered), "data": _typed(filtered)}
 
 
-def get_global_co2(start_year: int = 1990, end_year: int = 2022) -> Any:
+def _nothing(country: str, records: List[Dict]) -> Dict:
+    known = any(r.get("country", "").lower() == country.lower() for r in records)
+    return {"error": f"No data for {country} in these years" if known else
+            f"No data for {country!r}: see countries for the names Our World in Data uses"}
+
+
+def get_global_co2(start_year: int = 1990, end_year: int = None) -> Any:
+    end_year = end_year or int(fc.ago(fmt="%Y"))
     records = _load_owid_csv()
     if isinstance(records, dict) and "error" in records:
         return records
@@ -82,24 +85,24 @@ def get_global_co2(start_year: int = 1990, end_year: int = 2022) -> Any:
             "count": len(filtered), "data": _typed(filtered)}
 
 
-def get_energy_mix(country: str = "United States", year: int = 2021) -> Any:
-    records = _load_owid_csv()
+def get_energy_mix(country: str = "United States", year: int = None) -> Any:
+    """Primary energy by source: consumption (TWh, substitution method) and share of the total (percent)."""
+    records = _load_owid_csv(ENERGY_URL)
     if isinstance(records, dict) and "error" in records:
         return records
-    row = next((r for r in records
-                if r.get("country", "").lower() == country.lower()
-                and int(r.get("year", 0) or 0) == year), None)
+    rows = [r for r in records if r.get("country", "").lower() == country.lower() and r.get("primary_energy_consumption")]
+    row = next((r for r in rows if int(r["year"]) == year), None) if year else max(rows, key=lambda r: int(r["year"]), default=None)
     if not row:
-        return {"error": f"No data found for {country} in {year}"}
-    energy_fields = [k for k in row.keys() if any(x in k.lower() for x in
-                     ["coal", "oil", "gas", "nuclear", "renewab", "hydro", "solar", "wind",
-                      "energy", "electricity"])]
-    energy_data = {k: row[k] for k in energy_fields}
-    return {"country": country, "year": year, "energy_mix": {k: fc.number(v) for k, v in energy_data.items()}}
+        return {"error": f"No energy mix for {country} in {year}" if year and rows else f"No energy mix for {country!r}"}
+    mix = {k: fc.number(v) for k, v in row.items()
+           if k == "primary_energy_consumption" or (k.endswith(("_share_energy", "_consumption")) and v)}
+    return {"country": row["country"], "year": int(row["year"]),
+            "units": {"*_consumption": "TWh", "*_share_energy": "percent of primary energy"}, "energy_mix": mix}
 
 
 def get_per_capita(country: str = "United States", start_year: int = 2000,
-                    end_year: int = 2022) -> Any:
+                    end_year: int = None) -> Any:
+    end_year = end_year or int(fc.ago(fmt="%Y"))
     records = _load_owid_csv()
     if isinstance(records, dict) and "error" in records:
         return records
@@ -114,6 +117,8 @@ def get_per_capita(country: str = "United States", start_year: int = 2000,
                 for f in per_capita_fields:
                     row_data[f] = r.get(f)
                 filtered.append(row_data)
+    if not filtered:
+        return _nothing(country, records)
     return {"country": country, "start_year": start_year, "end_year": end_year,
             "fields": per_capita_fields, "count": len(filtered), "data": _typed(filtered)}
 
@@ -143,6 +148,11 @@ def get_available_countries() -> Any:
     return {"count": len(countries), "countries": countries}
 
 
+def _arg(args, index, default=None):
+    """One argument; the default when it is missing or empty."""
+    return args[index] if len(args) > index and args[index] else default
+
+
 def main(args=None):
     if args is None:
         args = sys.argv[1:]
@@ -152,25 +162,25 @@ def main(args=None):
     command = args[0]
     result = {"error": f"Unknown command: {command}"}
     if command == "country_co2":
-        country = args[1] if len(args) > 1 else "United States"
-        start_year = int(args[2]) if len(args) > 2 else 2000
-        end_year = int(args[3]) if len(args) > 3 else 2022
+        country = _arg(args, 1, "United States")
+        start_year = int(_arg(args, 2, 2000))
+        end_year = int(_arg(args, 3) or 0)
         result = get_country_co2(country, start_year, end_year)
     elif command == "global_co2":
-        start_year = int(args[1]) if len(args) > 1 else 1990
-        end_year = int(args[2]) if len(args) > 2 else 2022
+        start_year = int(_arg(args, 1, 1990))
+        end_year = int(_arg(args, 2) or 0)
         result = get_global_co2(start_year, end_year)
     elif command == "energy_mix":
-        country = args[1] if len(args) > 1 else "United States"
-        year = int(args[2]) if len(args) > 2 else 2021
+        country = _arg(args, 1, "United States")
+        year = int(_arg(args, 2) or 0)
         result = get_energy_mix(country, year)
     elif command == "per_capita":
-        country = args[1] if len(args) > 1 else "United States"
-        start_year = int(args[2]) if len(args) > 2 else 2000
-        end_year = int(args[3]) if len(args) > 3 else 2022
+        country = _arg(args, 1, "United States")
+        start_year = int(_arg(args, 2, 2000))
+        end_year = int(_arg(args, 3) or 0)
         result = get_per_capita(country, start_year, end_year)
     elif command == "cumulative":
-        country = args[1] if len(args) > 1 else "United States"
+        country = _arg(args, 1, "United States")
         result = get_cumulative_co2(country)
     elif command == "countries":
         result = get_available_countries()

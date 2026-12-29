@@ -12,10 +12,15 @@
 //     (`priced` false) or without a spot rate (`fx_ok` false) is left out of every
 //     total, its price-derived fields are NaN, and the summary is `complete = false`.
 //     Nothing is ever valued at cost or at zero in its place.
-//   * Cost basis: when the ledger reproduces the stored quantity (and its lots are in
-//     the holding's currency) the open tax lots of the portfolio's lot method are
-//     used — fees included, base cost at each purchase date's FX when known. Otherwise
-//     the stored weighted-average price is used and converted at spot (no FX split).
+//   * Cost basis: when the ledger reproduces the stored quantity the open tax lots of the
+//     portfolio's lot method are used — fees included, each lot in the base currency at its
+//     purchase date's FX when known, else at spot (no FX split). A lot may have been paid for
+//     in another currency than the holding's (HoldingWithQuote::paid_in): its cost is what it
+//     cost, never the number read as if it were in the quote's currency. Otherwise the stored
+//     weighted-average price is used and converted at spot (no FX split).
+//   * What was paid does not change with the exchange rate: recorded_cost_basis is always the
+//     cost above. CostFxBasis::CurrentSpot only changes the cost the unrealised P&L of open
+//     holdings is measured against (cost_basis), so that it shows price moves alone.
 //   * Weights are % of the valued holdings' base total (cash excluded).
 #pragma once
 

@@ -169,7 +169,7 @@ def max_drawdown(x: Series) -> Dict[str, Any]:
         Dict with max_drawdown, peak_date, trough_date, recovery_date
     """
     cum_returns = (1 + x).cumprod()
-    running_max = cum_returns.cummax()
+    running_max = cum_returns.cummax().clip(lower=1.0)  # the starting capital is a peak too
     drawdown = (cum_returns - running_max) / running_max
 
     max_dd = drawdown.min()
@@ -179,7 +179,7 @@ def max_drawdown(x: Series) -> Dict[str, Any]:
     peak_idx = cum_returns[:trough_idx].idxmax()
 
     # Find recovery (first time after trough that cumulative return exceeds peak)
-    peak_value = cum_returns[peak_idx]
+    peak_value = running_max[trough_idx]
     recovery_series = cum_returns[trough_idx:]
     recovered = recovery_series[recovery_series >= peak_value]
     recovery_idx = recovered.index[0] if len(recovered) > 0 else None
@@ -204,7 +204,7 @@ def drawdown_length(x: Series) -> Series:
         Series of drawdown durations in periods
     """
     cum_returns = (1 + x).cumprod()
-    running_max = cum_returns.cummax()
+    running_max = cum_returns.cummax().clip(lower=1.0)
     is_drawdown = cum_returns < running_max
 
     # Count consecutive drawdown periods
@@ -246,7 +246,7 @@ def recovery_periods(x: Series) -> Dict[str, Any]:
              'ongoing_drawdown_periods_since_trough': int | None}
     """
     wealth = np.asarray((1 + x.fillna(0.0)).cumprod(), dtype=float)
-    peak = np.maximum.accumulate(wealth) if len(wealth) else wealth
+    peak = np.maximum(np.maximum.accumulate(wealth), 1.0) if len(wealth) else wealth
     best = None
     n_recovered = 0
     i, n = 0, len(wealth)

@@ -9,6 +9,7 @@
 #include "core/config/AppPaths.h"
 #include "core/keys/KeyConfigManager.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "core/session/ScreenStateManager.h"
 #include "python/PythonRunner.h"
 #include "python/PythonSetupManager.h"
@@ -16,9 +17,11 @@
 #include "screens/code_editor/NotebookOutputs.h"
 #include "screens/code_editor/NotebookStyle.h"
 #include "screens/common/CommandRows.h"
+#include "screens/common/RecoveryDialog.h"
 #include "services/file_manager/FileManagerService.h"
 #include "services/notebooks/NotebookKernel.h"
 #include "services/notebooks/NotebookLibraryService.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/theme/ThemeManager.h"
 #include "ui/widgets/ScreenStatusBar.h"
 #include "ui/widgets/ThemeHelpers.h"
@@ -38,7 +41,6 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
-#include <QLocale>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPointer>
@@ -71,6 +73,7 @@ namespace colors = ui::colors;
 namespace {
 
 constexpr const char* kTag = "CodeEditor";
+const QString kNbCopyFile = QStringLiteral("notebook.ipynb");
 constexpr int kFirstBatch = 12;      ///< cells built before the notebook shows
 constexpr int kBatch = 8;            ///< cells built per event-loop turn afterwards
 constexpr int kMaxRecent = 12;
@@ -177,6 +180,29 @@ void nbsb_cursor(ui::ScreenStatusBar* sb, int line, int column) {
         sb->set_item_visible(QStringLiteral("cursor"), false);
 }
 
+QVector<const CodeEditorScreen*>& nb_live_screens() {
+    static QVector<const CodeEditorScreen*> screens;
+    return screens;
+}
+
+RecoveryStore nb_recovery_store() {
+    return RecoveryStore(AppPaths::data() + QStringLiteral("/notebooks/recovery"));
+}
+
+/// Earlier versions kept one copy for every notebook, in one file: take it along.
+void nb_adopt_old_copy() {
+    const QString path = AppPaths::data() + QStringLiteral("/notebooks/recovery/untitled.ipynb");
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly))
+        return;
+    const QByteArray bytes = f.readAll();
+    const QDateTime when = QFileInfo(f).lastModified();
+    f.close();
+    if (nb_recovery_store().write({RecoveryStore::new_id(), CodeEditorScreen::tr("Untitled notebook"), {}, when},
+                                  {{kNbCopyFile, bytes}}))
+        QFile::remove(path);
+}
+
 void nbsb_path(ui::ScreenStatusBar* sb, const QString& path) {
     // Elided in the middle (full path in the tooltip); the first item to give way.
     const QString native = QDir::toNativeSeparators(path);
@@ -209,7 +235,7 @@ CodeEditorScreen::CodeEditorScreen(QWidget* parent) : QWidget(parent) {
     });
     autosave_timer_ = new QTimer(this);
     autosave_timer_->setInterval(kAutosaveMs);
-    connect(autosave_timer_, &QTimer::timeout, this, &CodeEditorScreen::autosave_tick);
+    connect(autosave_timer_, &QTimer::timeout, this, [this]() { keep_changes(); });
     autosave_timer_->start();
     dirty_timer_ = new QTimer(this);
     dirty_timer_->setSingleShot(true);
@@ -297,12 +323,17 @@ CodeEditorScreen::CodeEditorScreen(QWidget* parent) : QWidget(parent) {
     refresh_title();
     refresh_kernel_badge();
     refresh_status();
+    nb_adopt_old_copy();
     refresh_start_view();
+    nb_live_screens().append(this);
 }
 
 CodeEditorScreen::~CodeEditorScreen() {
+    nb_live_screens().removeAll(this);
     // Keep an unsaved notebook (recovery copy / autosave) — the widgets still exist here.
-    flush_pending_state();
+    keep_changes();
+    if (recovery_ && !handed_over_)
+        nb_recovery_store().let_go(recovery_->id());
     // The children outlive this body: a focus change while they are deleted (an editor
     // gaining focus emits activated) must not reach the half-destroyed screen.
     for (QObject* child : findChildren<QObject*>())
@@ -351,7 +382,7 @@ void CodeEditorScreen::build_ui() {
     connect(start_, &NotebookStartView::open_requested, this, &CodeEditorScreen::open_dialog);
     connect(start_, &NotebookStartView::open_template, this, &CodeEditorScreen::open_template);
     connect(start_, &NotebookStartView::open_path, this, [this](const QString& p) { open_notebook_path(p); });
-    connect(start_, &NotebookStartView::recover_requested, this, &CodeEditorScreen::recover_unsaved);
+    connect(start_, &NotebookStartView::recover_requested, this, &CodeEditorScreen::show_kept_copies);
     center_->addWidget(start_);
 
     scroll_ = new QScrollArea(center_);
@@ -600,6 +631,11 @@ bool CodeEditorScreen::open_notebook_path(const QString& path) {
 }
 
 bool CodeEditorScreen::load_path(const QString& path, QString* error) {
+    if (open_elsewhere(path)) {
+        if (error)
+            *error = tr("It is open in another notebook panel.");
+        return false;
+    }
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) {
         if (error)
@@ -621,6 +657,7 @@ bool CodeEditorScreen::load_path(const QString& path, QString* error) {
 }
 
 void CodeEditorScreen::set_document(const NotebookDoc& doc, const QString& path) {
+    drop_recovery(); // of the notebook that was open: saved, or given up by the user
     abort_queue(QString());
     kernel_->shutdown(); // each notebook gets its own fresh session
     clear_find();
@@ -668,7 +705,6 @@ void CodeEditorScreen::new_notebook() {
     code.id = notebook::new_cell_id();
     code.source = QStringLiteral("import pandas as pd\nimport numpy as np\nimport matplotlib.pyplot as plt\n");
     doc.cells = {title, code};
-    QFile::remove(recovery_path());
     set_document(doc, QString());
     select_cell(1, Mode::Edit);
     if (CellWidget* w = widget_at(1))
@@ -687,7 +723,7 @@ void CodeEditorScreen::close_notebook() {
     dirty_ = false;
     outputs_dirty_ = false;
     selected_ = -1;
-    QFile::remove(recovery_path());
+    drop_recovery();
     center_->setCurrentWidget(start_);
     refresh_start_view();
     refresh_title();
@@ -731,22 +767,63 @@ void CodeEditorScreen::open_template(int catalog_index) {
                              .arg(e.title));
 }
 
-void CodeEditorScreen::recover_unsaved() {
-    if (!confirm_discard(tr("Restoring the unsaved notebook")))
+void CodeEditorScreen::show_kept_copies() {
+    const QPointer<CodeEditorScreen> self = this;
+    const QPointer<RecoveryDialog> dialog(new RecoveryDialog(nb_recovery_store(), this));
+    const bool open = dialog->exec() == QDialog::Accepted;
+    if (!self)
         return;
-    QFile f(recovery_path());
+    const QString id = dialog ? dialog->chosen() : QString();
+    delete dialog.data();
+    if (open && confirm_discard(tr("Restoring the unsaved notebook")) && self)
+        open_recovery(id);
+    if (self)
+        refresh_start_view();
+}
+
+bool CodeEditorScreen::open_recovery(const QString& id) {
+    const RecoveryStore store = nb_recovery_store();
+    RecoveryStore::Copy copy;
+    if (!store.find(id, &copy) || !store.hold(id))
+        return false;
     NotebookDoc doc;
-    if (!f.open(QIODevice::ReadOnly) || !notebook::parse_ipynb(f.readAll(), &doc)) {
+    if (!notebook::parse_ipynb(store.read(id, kNbCopyFile), &doc)) {
+        store.let_go(id);
+        LOG_WARN(kTag, logf("Notebook recovery copy could not be read", {{"id", id}}));
         status_->show_notice(tr("The unsaved notebook could not be read."), QString(), {}, 7000, NbsbTone::Danger);
-        return;
+        return false;
     }
-    const QDateTime when = QFileInfo(f).lastModified();
-    f.close();
-    set_document(doc, QString());
+    // A file that has changed since the copy was made keeps its newer version: the restored one
+    // becomes a notebook of its own then, which autosave cannot put over it.
+    const QFileInfo file(copy.path);
+    const bool same_file =
+        !copy.path.isEmpty() && file.exists() && file.lastModified() <= copy.saved_at && !open_elsewhere(copy.path);
+    set_document(doc, same_file ? copy.path : QString());
+    recovery_ = std::make_shared<RecoveryWriter>(store, id);
+    recovered_at_ = copy.saved_at.toLocalTime();
     clean_fp_.clear(); // still unsaved
     update_dirty();
-    status_->show_notice(tr("Restored the notebook you had not saved (%1). Save it to keep it.")
-                             .arg(QLocale().toString(when, QLocale::ShortFormat)));
+    persist();
+    const QString when = ui::formatting::date_time(copy.saved_at);
+    if (same_file)
+        status_->show_notice(tr("Restored the unsaved changes of %1 (%2).").arg(copy.title, when));
+    else if (!copy.path.isEmpty())
+        status_->show_notice(tr("Restored your unsaved version of %1 (%2). The file itself has changed or gone since, "
+                                "so save this one under a new name.")
+                                 .arg(copy.title, when),
+                             QString(), {}, 12000, NbsbTone::Warn);
+    else
+        status_->show_notice(tr("Restored the notebook you had not saved (%1). Save it to keep it.").arg(when));
+    return true;
+}
+
+bool CodeEditorScreen::open_elsewhere(const QString& path) const {
+    const QFileInfo wanted(path);
+    return std::any_of(nb_live_screens().cbegin(), nb_live_screens().cend(),
+                       [this, &wanted](const CodeEditorScreen* s) {
+                           return s != this && !s->handed_over_ && s->open_ && !s->path_.isEmpty() && wanted.exists() &&
+                                  QFileInfo(s->path_) == wanted;
+                       });
 }
 
 QString CodeEditorScreen::working_dir() const {
@@ -801,9 +878,7 @@ bool CodeEditorScreen::confirm_discard(const QString& action) {
         return false;
     if (choice == QMessageBox::Save)
         return save(); // a cancelled Save dialog keeps the edits
-    if (path_.isEmpty())
-        QFile::remove(recovery_path());
-    return true;
+    return true;       // the recovery copy goes once the notebook does
 }
 
 bool CodeEditorScreen::save() {
@@ -824,13 +899,16 @@ bool CodeEditorScreen::save_as() {
         return false;
     if (!path.endsWith(QLatin1String(".ipynb"), Qt::CaseInsensitive))
         path += QStringLiteral(".ipynb");
-    const bool was_untitled = path_.isEmpty();
+    if (open_elsewhere(path)) {
+        QMessageBox::warning(
+            this, tr("Save Notebook"),
+            tr("%1 is open in another notebook panel. Choose another name.").arg(QFileInfo(path).fileName()));
+        return false;
+    }
     if (!write_to(path, false))
         return false;
     path_ = QFileInfo(path).absoluteFilePath();
     kernel_->set_working_dir(working_dir()); // takes effect at the next kernel start
-    if (was_untitled)
-        QFile::remove(recovery_path());
     add_recent(path_);
     refresh_title();
     persist();
@@ -854,6 +932,7 @@ bool CodeEditorScreen::write_to(const QString& path, bool quiet) {
     clean_fp_ = notebook::fingerprint(doc_);
     dirty_ = false;
     outputs_dirty_ = false;
+    drop_recovery();
     if (quiet)
         autosaved_at_ = QDateTime::currentDateTime();
     else
@@ -908,50 +987,58 @@ void CodeEditorScreen::export_html() {
     status_->show_notice(tr("Exported %1 with its saved outputs").arg(QDir::toNativeSeparators(path)));
 }
 
-QString CodeEditorScreen::recovery_path() const {
-    return AppPaths::data() + QStringLiteral("/notebooks/recovery/untitled.ipynb");
-}
-
 bool CodeEditorScreen::write_recovery() {
-    if (!open_ || !path_.isEmpty())
-        return false;
     sync_sources();
-    QDir().mkpath(QFileInfo(recovery_path()).absolutePath());
-    QSaveFile f(recovery_path());
-    const QByteArray bytes = notebook::serialize_ipynb(doc_);
-    if (!f.open(QIODevice::WriteOnly) || f.write(bytes) != bytes.size() || !f.commit())
+    if (!recovery_) {
+        const QString id = RecoveryStore::new_id();
+        nb_recovery_store().hold(id);
+        recovery_ = std::make_shared<RecoveryWriter>(nb_recovery_store(), id);
+        persist(); // the panel finds its copy again through its state
+    }
+    const QString title = path_.isEmpty() ? tr("Untitled notebook")
+                                          : strip_ipynb(NotebookLibraryService::instance().display_name_for(path_));
+    if (!recovery_->write(++recovery_revision_, title, path_, {{kNbCopyFile, notebook::serialize_ipynb(doc_)}})) {
+        LOG_WARN(kTag, logf("Notebook recovery copy could not be written", {{"id", recovery_->id()}}));
         return false;
-    autosaved_at_ = QDateTime::currentDateTime();
+    }
+    recovered_at_ = QDateTime::currentDateTime();
     refresh_save_state();
     return true;
 }
 
-void CodeEditorScreen::autosave_tick() {
-    if (!open_ || !running_id_.isEmpty())
-        return; // never write a half-produced output set
+void CodeEditorScreen::drop_recovery() {
+    if (!recovery_)
+        return;
+    recovery_->remove();
+    nb_recovery_store().let_go(recovery_->id());
+    recovery_.reset();
+    recovered_at_ = QDateTime();
+    persist();
+}
+
+bool CodeEditorScreen::keep_changes() {
+    if (!open_ || !cmd_ || handed_over_)
+        return true;
     update_dirty();
     if (!dirty_ && !outputs_dirty_)
-        return;
-    if (path_.isEmpty()) {
-        if (dirty_)
-            write_recovery();
-    } else if (autosave_) {
-        write_to(path_, true);
-    }
+        return true;
+    // The file itself never gets the half-produced outputs of a running cell.
+    if (!path_.isEmpty() && autosave_ && running_id_.isEmpty() && write_to(path_, true))
+        return true;
+    return write_recovery();
 }
 
 void CodeEditorScreen::flush_pending_state() {
-    if (!open_ || !cmd_)
-        return;
-    update_dirty();
-    if (!dirty_ && !outputs_dirty_)
-        return;
-    if (path_.isEmpty()) {
-        if (dirty_)
-            write_recovery();
-    } else if (autosave_ && running_id_.isEmpty()) {
-        write_to(path_, true);
-    }
+    keep_changes();
+}
+
+bool CodeEditorScreen::hand_over() {
+    if (!keep_changes())
+        return false;
+    if (recovery_)
+        nb_recovery_store().let_go(recovery_->id());
+    handed_over_ = true;
+    return true;
 }
 
 void CodeEditorScreen::add_recent(const QString& path) {
@@ -1602,7 +1689,7 @@ QString CodeEditorScreen::ask_symbol() {
     label->setWordWrap(true);
     v->addWidget(label);
     auto* box = new ui::SymbolSearchBox(&dlg);
-    box->set_placeholder(tr("Symbol or name, e.g. AAPL, Reliance, EUR/USD, BTC"));
+    box->set_placeholder(core::market::with_home_symbols(tr("Symbol or name, e.g. AAPL, Reliance, EUR/USD, BTC")));
     box->set_clear_on_pick(false);
     v->addWidget(box);
     auto* note = new QLabel(&dlg);
@@ -2276,26 +2363,26 @@ void CodeEditorScreen::refresh_save_state() {
         nbsb_set(status_, "save", QString());
         return;
     }
-    const QString time_fmt = QStringLiteral("HH:mm");
+    const QString kept = recovered_at_.isValid()
+                             ? tr("A recovery copy was kept at %1").arg(ui::formatting::when(recovered_at_))
+                             : QString();
     if (!save_error_.isEmpty()) {
-        nbsb_set(status_, "save", tr("Save failed"), QStringLiteral("danger"), save_error_);
+        nbsb_set(status_, "save", tr("Save failed"), QStringLiteral("danger"),
+                 kept.isEmpty() ? save_error_ : save_error_ + QLatin1Char('\n') + kept);
     } else if (path_.isEmpty()) {
         nbsb_set(status_, "save", dirty_ ? tr("Not saved yet") : tr("New notebook"),
-                 dirty_ ? QStringLiteral("warn") : QString(),
-                 autosaved_at_.isValid()
-                     ? tr("A recovery copy was kept at %1").arg(QLocale().toString(autosaved_at_.time(), time_fmt))
-                     : tr("Ctrl+S saves it"));
+                 dirty_ ? QStringLiteral("warn") : QString(), kept.isEmpty() ? tr("Ctrl+S saves it") : kept);
     } else if (dirty_) {
+        const QString how = autosave_ ? tr("Saved automatically within a minute") : tr("Autosave is off — Ctrl+S");
         nbsb_set(status_, "save", tr("Unsaved changes"), QStringLiteral("warn"),
-                 autosave_ ? tr("Saved automatically within a minute") : tr("Autosave is off — Ctrl+S"));
+                 kept.isEmpty() ? how : how + QLatin1Char('\n') + kept);
     } else if (outputs_dirty_) {
         nbsb_set(status_, "save", tr("Outputs not saved"), QString(),
                  autosave_ ? tr("Saved automatically within a minute") : tr("Ctrl+S saves them"));
     } else {
         const QDateTime t = autosaved_at_.isValid() && autosaved_at_ > saved_at_ ? autosaved_at_ : saved_at_;
         nbsb_set(status_, "save",
-                 t.isValid() ? (t == autosaved_at_ ? tr("Autosaved %1") : tr("Saved %1"))
-                                   .arg(QLocale().toString(t.time(), time_fmt))
+                 t.isValid() ? (t == autosaved_at_ ? tr("Autosaved %1") : tr("Saved %1")).arg(ui::formatting::when(t))
                              : tr("Saved"),
                  QStringLiteral("dim"), QDir::toNativeSeparators(path_));
     }
@@ -2354,8 +2441,9 @@ void CodeEditorScreen::refresh_outline() {
 void CodeEditorScreen::refresh_start_view() {
     if (!start_)
         return;
-    const QFileInfo rec(recovery_path());
-    start_->refresh(recent_, !open_ && rec.exists() ? rec.lastModified() : QDateTime());
+    const auto kept = open_ ? QVector<RecoveryStore::Copy>() : RecoveryDialog::available(nb_recovery_store());
+    start_->refresh(recent_, static_cast<int>(kept.size()),
+                    kept.isEmpty() ? QDateTime() : kept.first().saved_at.toLocalTime());
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -2429,7 +2517,7 @@ QVariantMap CodeEditorScreen::save_state() const {
             {"inspector_width", inspector_width_},
             {"autosave", autosave_},
             {"line_numbers", line_numbers_},
-            {"recovery_open", open_ && path_.isEmpty() && dirty_},
+            {"recovery", recovery_ ? recovery_->id() : QString()},
             {"recent", recent}};
 }
 
@@ -2461,10 +2549,16 @@ void CodeEditorScreen::restore_state(const QVariantMap& state) {
     if (!open_) {
         const QString path = state.value("notebook_path").toString();
         QString why;
-        if (!path.isEmpty() && QFileInfo::exists(path) && load_path(path, &why)) {
+        if (open_recovery(state.value("recovery").toString())) {
+            // its unsaved changes, on top of the file they belong to
+        } else if (!path.isEmpty() && QFileInfo::exists(path)) {
             // the v1 "kernel" key is superseded by the notebook's own kernelspec
-        } else if (state.value("recovery_open").toBool() && QFileInfo::exists(recovery_path())) {
-            recover_unsaved();
+            if (!load_path(path, &why))
+                status_->show_notice(tr("%1 was not opened: %2").arg(QFileInfo(path).fileName(), why));
+        } else if (state.value("recovery_open").toBool()) { // written by a version that knew one copy only
+            for (const RecoveryStore::Copy& copy : RecoveryDialog::available(nb_recovery_store()))
+                if (copy.path.isEmpty() && open_recovery(copy.id))
+                    break;
         }
     }
     refresh_start_view();

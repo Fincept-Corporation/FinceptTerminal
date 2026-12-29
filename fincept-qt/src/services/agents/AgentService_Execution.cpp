@@ -16,6 +16,7 @@
 #include "python/PythonRunner.h"
 #include "python/PythonSetupManager.h"
 #include "services/agents/AgentService.h"
+#include "services/agents/AgentStreamText.h"
 #include "services/llm/LlmService.h"
 #include "storage/cache/CacheManager.h"
 #include "storage/repositories/LlmConfigRepository.h"
@@ -99,6 +100,7 @@ QString AgentService::run_agent(const QString& query, const QJsonObject& config)
         r.request_id = req_id;
         r.success = ok && result["success"].toBool(ok);
         r.execution_time_ms = result["execution_time_ms"].toInt();
+        r.limitations = agent_result_limitations(result);
 
         if (r.success) {
             if (result.contains("response"))
@@ -189,44 +191,33 @@ QString AgentService::run_agent_streaming(const QString& query, const QJsonObjec
                 if (!self)
                     return;
                 while (proc->canReadLine()) {
-                    QString line = QString::fromUtf8(proc->readLine()).trimmed();
+                    const QString line = agent_stream_line(proc->readLine());
                     if (line.isEmpty())
                         continue;
-
-                    // Python emits "TOKEN: {content}" (stream_print adds a space after colon)
-                    auto extract = [](const QString& s, const QString& prefix) -> QString {
-                        QString rest = s.mid(prefix.length());
-                        // Strip one leading space if present
-                        if (rest.startsWith(' '))
-                            rest = rest.mid(1);
-                        // Unescape \n -> newline
-                        rest.replace("\\n", "\n").replace("\\\\", "\\");
-                        return rest;
-                    };
 
                     if (line.startsWith('{')) {
                         // Final JSON result line — capture it for the finished handler
                         *final_json_line = line;
                     } else if (line.startsWith("TOKEN:")) {
-                        QString token = extract(line, "TOKEN:");
+                        QString token = agent_stream_text(line, QLatin1StringView("TOKEN:"));
                         *accumulated += token;
                         emit self->agent_stream_token(req_id, token);
                         self->publish_agent_token(req_id, token);
                     } else if (line.startsWith("THINKING:")) {
-                        QString status = extract(line, "THINKING:");
+                        QString status = agent_stream_text(line, QLatin1StringView("THINKING:"));
                         emit self->agent_stream_thinking(req_id, status);
                         self->publish_agent_status(req_id, status);
                     } else if (line.startsWith("TOOL:")) {
-                        QString status = "Tool: " + extract(line, "TOOL:");
+                        QString status = "Tool: " + agent_stream_text(line, QLatin1StringView("TOOL:"));
                         emit self->agent_stream_thinking(req_id, status);
                         self->publish_agent_status(req_id, status);
                     } else if (line.startsWith("TOOL_RESULT:")) {
-                        QString status = "Result: " + extract(line, "TOOL_RESULT:");
+                        QString status = "Result: " + agent_stream_text(line, QLatin1StringView("TOOL_RESULT:"));
                         emit self->agent_stream_thinking(req_id, status);
                         self->publish_agent_status(req_id, status);
                     } else if (line.startsWith("DONE:")) {
                         // DONE carries the full cleaned response — use it if accumulated is empty
-                        QString done_content = extract(line, "DONE:");
+                        QString done_content = agent_stream_text(line, QLatin1StringView("DONE:"));
                         if (accumulated->trimmed().isEmpty() && !done_content.isEmpty())
                             *accumulated = done_content;
                     } else if (line.startsWith("ERROR:")) {
@@ -235,7 +226,7 @@ QString AgentService::run_agent_streaming(const QString& query, const QJsonObjec
                             AgentExecutionResult r;
                             r.request_id = req_id;
                             r.success = false;
-                            r.error = agent_exec_explain_missing(extract(line, "ERROR:"));
+                            r.error = agent_exec_explain_missing(agent_stream_text(line, QLatin1StringView("ERROR:")));
                             emit self->agent_stream_done(r);
                             self->publish_agent_result(r, /*final=*/true);
                         }
@@ -275,10 +266,13 @@ QString AgentService::run_agent_streaming(const QString& query, const QJsonObjec
             r.execution_time_ms = elapsed;
 
             QJsonDocument doc = QJsonDocument::fromJson(final_json_line->toUtf8());
+            r.limitations = agent_result_limitations(doc.object());
             if (!doc.isNull() && doc.object()["success"].toBool()) {
                 QString json_response = doc.object()["response"].toString();
-                r.success = true;
-                r.response = json_response.isEmpty() ? accumulated->trimmed() : json_response;
+                r.response = json_response.trimmed().isEmpty() ? accumulated->trimmed() : json_response;
+                r.success = !r.response.isEmpty();
+                if (!r.success)
+                    r.error = QCoreApplication::translate("AgentService", "The agent returned no answer text.");
             } else if (!accumulated->trimmed().isEmpty()) {
                 r.success = true;
                 r.response = accumulated->trimmed();
@@ -434,10 +428,23 @@ QString AgentService::run_team(const QString& query, const QJsonObject& team_con
 
     QJsonObject params;
     params["query"] = query;
-    params["team_config"] = team_config;
+
+    // Every member runs under its own tool policy, as it does alone, and so gets a
+    // bridge token of its own; the leader only hands out work.
+    QStringList run_tokens;
+    QJsonArray members;
+    for (const auto& m : team_config["members"].toArray()) {
+        const QJsonObject member = prepare_agent_config(m.toObject());
+        run_tokens.append(member.value("terminal_mcp_token").toString());
+        members.append(member);
+    }
+    QJsonObject team = team_config;
+    team["members"] = members;
+    params["team_config"] = team;
 
     // Promote coordinator model to active_llm so Python resolves it correctly
     QJsonObject coord_config;
+    coord_config["terminal_tools_enabled"] = false;
     if (team_config.contains("model"))
         coord_config["model"] = team_config["model"];
 
@@ -446,11 +453,13 @@ QString AgentService::run_team(const QString& query, const QJsonObject& team_con
     LOG_INFO("AgentService", logf("Agent run started", {{"run", req_id.left(8)},
                                                         {"kind", "team"},
                                                         {"model", agent_exec_payload_model(payload)},
-                                                        {"members", team_config["members"].toArray().size()},
+                                                        {"members", members.size()},
                                                         {"query_chars", query.size()}}));
-    // Run-scoped bridge token minted by build_payload — retired on process exit.
-    const QString run_token =
-        payload.value("config").toObject().value("terminal_mcp_token").toString();
+    // The members' bridge tokens are retired on process exit.
+    const auto end_runs = [run_tokens]() {
+        for (const QString& token : run_tokens)
+            mcp::TerminalMcpBridge::instance().end_run(token);
+    };
 
     QString python_path = py.python_path();
     QString script_path = py.scripts_dir() + "/agents/finagent_core/main.py";
@@ -474,35 +483,31 @@ QString AgentService::run_team(const QString& query, const QJsonObject& team_con
                 if (!self)
                     return;
                 while (proc->canReadLine()) {
-                    QString line = QString::fromUtf8(proc->readLine()).trimmed();
+                    const QString line = agent_stream_line(proc->readLine());
                     if (line.isEmpty())
                         continue;
-
-                    auto extract = [](const QString& s, const QString& prefix) -> QString {
-                        QString rest = s.mid(prefix.length());
-                        if (rest.startsWith(' '))
-                            rest = rest.mid(1);
-                        rest.replace("\\n", "\n").replace("\\\\", "\\");
-                        return rest;
-                    };
 
                     if (line.startsWith('{')) {
                         *final_json = line;
                     } else if (line.startsWith("TOKEN:")) {
-                        QString token = extract(line, "TOKEN:");
+                        QString token = agent_stream_text(line, QLatin1StringView("TOKEN:"));
                         *accumulated += token;
                         emit self->agent_stream_token(req_id, token);
                         self->publish_agent_token(req_id, token);
                     } else if (line.startsWith("THINKING:")) {
-                        QString status = extract(line, "THINKING:");
+                        QString status = agent_stream_text(line, QLatin1StringView("THINKING:"));
                         emit self->agent_stream_thinking(req_id, status);
                         self->publish_agent_status(req_id, status);
                     } else if (line.startsWith("TOOL:")) {
-                        QString status = "Tool: " + extract(line, "TOOL:");
+                        QString status = "Tool: " + agent_stream_text(line, QLatin1StringView("TOOL:"));
+                        emit self->agent_stream_thinking(req_id, status);
+                        self->publish_agent_status(req_id, status);
+                    } else if (line.startsWith("TOOL_RESULT:")) {
+                        QString status = "Result: " + agent_stream_text(line, QLatin1StringView("TOOL_RESULT:"));
                         emit self->agent_stream_thinking(req_id, status);
                         self->publish_agent_status(req_id, status);
                     } else if (line.startsWith("DONE:")) {
-                        QString done_content = extract(line, "DONE:");
+                        QString done_content = agent_stream_text(line, QLatin1StringView("DONE:"));
                         if (accumulated->trimmed().isEmpty() && !done_content.isEmpty())
                             *accumulated = done_content;
                     } else if (line.startsWith("ERROR:")) {
@@ -511,7 +516,7 @@ QString AgentService::run_team(const QString& query, const QJsonObject& team_con
                             AgentExecutionResult r;
                             r.request_id = req_id;
                             r.success = false;
-                            r.error = agent_exec_explain_missing(extract(line, "ERROR:"));
+                            r.error = agent_exec_explain_missing(agent_stream_text(line, QLatin1StringView("ERROR:")));
                             emit self->agent_stream_done(r);
                             self->publish_agent_result(r, /*final=*/true);
                         }
@@ -520,10 +525,10 @@ QString AgentService::run_team(const QString& query, const QJsonObject& team_con
             });
 
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-            [self, proc, accumulated, final_json, done_emitted, timer, req_id, run_token](int exit_code,
-                                                                                           QProcess::ExitStatus status) {
+            [self, proc, accumulated, final_json, done_emitted, timer, req_id, end_runs](int exit_code,
+                                                                                         QProcess::ExitStatus status) {
                 release_agent_tree(proc, status);
-                mcp::TerminalMcpBridge::instance().end_run(run_token);
+                end_runs();
                 int elapsed = timer->elapsed();
                 QString remaining = QString::fromUtf8(proc->readAllStandardOutput());
                 QString stderr_str = QString::fromUtf8(proc->readAllStandardError());
@@ -547,10 +552,13 @@ QString AgentService::run_team(const QString& query, const QJsonObject& team_con
                 r.execution_time_ms = elapsed;
 
                 QJsonDocument doc = QJsonDocument::fromJson(final_json->toUtf8());
+                r.limitations = agent_result_limitations(doc.object());
                 if (!doc.isNull() && doc.object()["success"].toBool()) {
                     QString json_response = doc.object()["response"].toString();
-                    r.success = true;
-                    r.response = json_response.isEmpty() ? accumulated->trimmed() : json_response;
+                    r.response = json_response.trimmed().isEmpty() ? accumulated->trimmed() : json_response;
+                    r.success = !r.response.isEmpty();
+                    if (!r.success)
+                        r.error = QCoreApplication::translate("AgentService", "The agent returned no answer text.");
                 } else if (!accumulated->trimmed().isEmpty()) {
                     r.success = true;
                     r.response = accumulated->trimmed();
@@ -571,31 +579,32 @@ QString AgentService::run_team(const QString& query, const QJsonObject& team_con
                 self->publish_agent_result(r, /*final=*/true);
             });
 
-    connect(proc, &QProcess::errorOccurred, this, [self, proc, done_emitted, req_id, run_token](QProcess::ProcessError e) {
-        // Only a failed spawn has no finished() signal (see run_agent_streaming).
-        if (e != QProcess::FailedToStart)
-            return;
-        mcp::TerminalMcpBridge::instance().end_run(run_token);
-        QString err = proc->errorString();
-        proc->deleteLater();
-        if (!self)
-            return;
-        self->active_runs_.remove(req_id);
-        if (*done_emitted)
-            return;
-        *done_emitted = true;
-        LOG_ERROR("AgentService", logf("Team process could not start", {{"run", req_id.left(8)}, {"error", err}}));
-        AgentExecutionResult r;
-        r.request_id = req_id;
-        r.success = false;
-        r.error = "Process error: " + err;
-        emit self->agent_stream_done(r);
-        self->publish_agent_result(r, /*final=*/true);
-    });
+    connect(
+        proc, &QProcess::errorOccurred, this, [self, proc, done_emitted, req_id, end_runs](QProcess::ProcessError e) {
+            // Only a failed spawn has no finished() signal (see run_agent_streaming).
+            if (e != QProcess::FailedToStart)
+                return;
+            end_runs();
+            QString err = proc->errorString();
+            proc->deleteLater();
+            if (!self)
+                return;
+            self->active_runs_.remove(req_id);
+            if (*done_emitted)
+                return;
+            *done_emitted = true;
+            LOG_ERROR("AgentService", logf("Team process could not start", {{"run", req_id.left(8)}, {"error", err}}));
+            AgentExecutionResult r;
+            r.request_id = req_id;
+            r.success = false;
+            r.error = "Process error: " + err;
+            emit self->agent_stream_done(r);
+            self->publish_agent_result(r, /*final=*/true);
+        });
 
-    LOG_DEBUG("AgentService", QString("Starting team stream (%1 bytes payload, %2 members)")
-                                 .arg(payload_bytes.size())
-                                 .arg(team_config["members"].toArray().size()));
+    LOG_DEBUG(
+        "AgentService",
+        QString("Starting team stream (%1 bytes payload, %2 members)").arg(payload_bytes.size()).arg(members.size()));
     proc->start(python_path, {script_path, "--stdin", "--stream"});
     proc->write(payload_bytes);
     proc->closeWriteChannel();
@@ -622,6 +631,7 @@ QString AgentService::run_agent_structured(const QString& query, const QJsonObje
         r.request_id = req_id;
         r.success = ok && result["success"].toBool(ok);
         r.execution_time_ms = result["execution_time_ms"].toInt();
+        r.limitations = agent_result_limitations(result);
         if (result.contains("response")) {
             r.response = result["response"].toString();
         } else if (result.contains("data")) {
@@ -683,6 +693,7 @@ QString AgentService::execute_routed_query(const QString& query, const QJsonObje
         r.request_id = req_id;
         r.success = ok && result["success"].toBool(ok);
         r.execution_time_ms = result["execution_time_ms"].toInt();
+        r.limitations = agent_result_limitations(result);
         r.response = result["response"].toString();
         r.error = agent_exec_explain_missing(result["error"].toString());
         if (r.success && !result.contains("response")) {

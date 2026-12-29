@@ -35,6 +35,7 @@ class EquityAnalysisTab : public QWidget {
 
   private slots:
     void on_info_loaded(services::equity::StockInfo info);
+    void on_quote_loaded(services::equity::QuoteData quote);
 
   protected:
     void changeEvent(QEvent* event) override;
@@ -71,6 +72,7 @@ class EquityAnalysisTab : public QWidget {
     QFrame* make_panel_(const char* title_key, const QString& accent_color);
 
     // ── Populate ──────────────────────────────────────────────────────────────
+    void render_priced_();
     void populate_hero_(const services::equity::StockInfo& info);
     void apply_verdict_(const VerdictCard& card, const Verdict& v);
 
@@ -92,7 +94,8 @@ class EquityAnalysisTab : public QWidget {
 
     // ── State ──────────────────────────────────────────────────────────────────
     QHash<QLabel*, const char*> i18n_labels_; ///< static label → English source key
-    services::equity::StockInfo cached_info_;
+    services::equity::StockInfo cached_info_; ///< the profile at the latest quote (with_live_quote)
+    services::equity::QuoteData quote_;
     bool info_loaded_ = false;
     QString current_symbol_;
 

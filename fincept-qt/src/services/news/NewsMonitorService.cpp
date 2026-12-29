@@ -1,11 +1,15 @@
 #include "services/news/NewsMonitorService.h"
 
 #include "core/logging/Logger.h"
+#include "services/cloud/CloudSyncEngine.h"
+#include "services/news/NewsRuleMatch.h"
 #include "storage/repositories/NewsMonitorRepository.h"
 #include "ui/theme/ThemeTokens.h"
 
-#include <QRegularExpression>
+#include <QPair>
 #include <QUuid>
+
+#include <utility>
 
 namespace fincept::services {
 
@@ -32,6 +36,14 @@ NewsMonitorService& NewsMonitorService::instance() {
 NewsMonitorService::NewsMonitorService() {
     // Table now created by MigrationRunner v001 — no ensure_table() needed
     load_from_db();
+    // A pull writes the table directly.
+    connect(&cloud::CloudSyncEngine::instance(), &cloud::CloudSyncEngine::cloud_data_changed, this,
+            [this](const QString& entity) {
+                if (entity != QLatin1String("news_monitor"))
+                    return;
+                load_from_db();
+                emit monitors_changed();
+            });
 }
 
 void NewsMonitorService::load_from_db() {
@@ -72,6 +84,7 @@ void NewsMonitorService::add_monitor(const QString& label, const QStringList& ke
     m.enabled = true;
     monitors_.append(m);
     save_to_db(m);
+    emit monitors_changed();
 }
 
 void NewsMonitorService::update_monitor(const NewsMonitor& monitor) {
@@ -79,6 +92,7 @@ void NewsMonitorService::update_monitor(const NewsMonitor& monitor) {
         if (m.id == monitor.id) {
             m = monitor;
             save_to_db(m);
+            emit monitors_changed();
             return;
         }
     }
@@ -89,6 +103,7 @@ void NewsMonitorService::delete_monitor(const QString& id) {
         std::remove_if(monitors_.begin(), monitors_.end(), [&](const NewsMonitor& m) { return m.id == id; }),
         monitors_.end());
     remove_from_db(id);
+    emit monitors_changed();
 }
 
 void NewsMonitorService::toggle_monitor(const QString& id) {
@@ -96,6 +111,7 @@ void NewsMonitorService::toggle_monitor(const QString& id) {
         if (m.id == id) {
             m.enabled = !m.enabled;
             save_to_db(m);
+            emit monitors_changed();
             return;
         }
     }
@@ -105,36 +121,21 @@ QMap<QString, QVector<NewsArticle>> NewsMonitorService::scan_monitors(const QVec
                                                                       const QVector<NewsArticle>& articles) const {
     QMap<QString, QVector<NewsArticle>> result;
 
+    QVector<QPair<QString, news_rules::PhraseSet>> watched;
     for (const auto& mon : monitors) {
-        if (!mon.enabled || mon.keywords.isEmpty())
-            continue;
-
-        // Build regex from keywords. Look-arounds instead of \b so a keyword that
-        // ends in punctuation ("OPEC+", "U.S.") can match; and a blank keyword is
-        // skipped — it used to compile to \b\b, which matches EVERY article.
-        QStringList escaped;
-        for (const auto& kw : mon.keywords) {
-            const QString trimmed = kw.trimmed();
-            if (trimmed.isEmpty())
-                continue;
-            escaped << ("(?<!\\w)" + QRegularExpression::escape(trimmed) + "(?!\\w)");
-        }
-        if (escaped.isEmpty())
-            continue;
-        QRegularExpression re(escaped.join("|"), QRegularExpression::CaseInsensitiveOption);
-        if (!re.isValid())
-            continue;
-
-        QVector<NewsArticle> matches;
-        for (const auto& a : articles) {
-            QString text = a.headline + " " + a.summary;
-            if (re.match(text).hasMatch())
-                matches.append(a);
-        }
-        if (!matches.isEmpty())
-            result[mon.id] = matches;
+        const news_rules::PhraseSet words(mon.keywords);
+        if (mon.enabled && !words.is_empty())
+            watched.append({mon.id, words});
     }
+    if (watched.isEmpty())
+        return result;
 
+    for (const auto& a : articles) {
+        const auto text = news_rules::SearchText::of_article(a.headline, a.summary);
+        for (const auto& w : std::as_const(watched))
+            if (w.second.any_in(text))
+                result[w.first].append(a);
+    }
     return result;
 }
 

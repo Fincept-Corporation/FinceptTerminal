@@ -1,6 +1,6 @@
 #pragma once
-// ReportExportJob — PDF / HTML / Word-compatible (.odt) / Markdown export that never
-// freezes the window.
+// ReportExportJob — PDF / HTML / Word (.docx, .odt) / Excel (.xlsx) / Markdown export that
+// never freezes the window.
 //
 // Works on a snapshot of the report taken when the export starts (edits made meanwhile
 // do not leak into the file), reports progress, and cancel() stops it and removes the
@@ -12,10 +12,11 @@
 //          as vectors straight into the PDF (ReportChartObject, Vector mode). Pagination is
 //          the page view's (same renderer, same 96-dpi layout), scaled to the printer.
 //   HTML — chart pictures are rendered on a worker first, then sliced like the PDF.
-//   .odt / Markdown — tables are formatted on the GUI thread (the terminal's number style);
-//          everything else (chart pictures at print resolution, reading images, writing the
-//          ODF package / Markdown and its picture folder) runs on a worker
-//          (core/report/ReportOdtWriter.h, ReportMarkdownWriter.h).
+//   .docx / .odt / .xlsx / Markdown — tables are formatted on the GUI thread (the terminal's
+//          number style); everything else (chart pictures at print resolution, reading images,
+//          writing the package / Markdown and its picture folder) runs on a worker
+//          (services/report_builder/ReportDocxWriter.h, ReportWorkbook.h,
+//          core/report/ReportOdtWriter.h, ReportMarkdownWriter.h).
 
 #include "core/report/ReportDocument.h"
 #include "screens/report_builder/ReportRenderer.h"
@@ -40,7 +41,7 @@ class ReportChartObject;
 class ReportExportJob : public QObject {
     Q_OBJECT
   public:
-    enum class Format { Pdf, Html, Odt, Markdown };
+    enum class Format { Pdf, Html, Odt, Markdown, Docx, Xlsx };
     struct Options {
         bool md_front_matter = true;   ///< Markdown: YAML front matter (title, author, date)
         bool md_inline_images = false; ///< Markdown: pictures as data: URIs instead of a folder
@@ -56,10 +57,10 @@ class ReportExportJob : public QObject {
     Format format() const { return format_; }
     QString path() const { return path_; }
 
-    /// "pdf" | "html" | "odt" | "md"
+    /// "pdf" | "html" | "odt" | "md" | "docx" | "xlsx"
     static QString extension(Format f);
     static bool format_from_name(const QString& name, Format* out);
-    /// "PDF", "Web page", "Word (.odt)", "Markdown"
+    /// "PDF", "Web page", "OpenDocument (.odt)", "Markdown", "Word (.docx)", "Excel (.xlsx)"
     static QString display_name(Format f);
 
     using Done = std::function<void(bool ok, bool cancelled, const QString& path, const QString& error)>;

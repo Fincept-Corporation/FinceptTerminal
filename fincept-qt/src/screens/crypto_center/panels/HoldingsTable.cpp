@@ -1,11 +1,12 @@
 #include "screens/crypto_center/panels/HoldingsTable.h"
-#include "screens/crypto_center/CryptoCenterText.h"
 
 #include "core/logging/Logger.h"
 #include "datahub/DataHub.h"
+#include "screens/crypto_center/CryptoCenterText.h"
 #include "services/wallet/TokenMetadataService.h"
 #include "services/wallet/WalletService.h"
 #include "services/wallet/WalletTypes.h"
+#include "services/wallet/WalletWorth.h"
 #include "storage/secure/SecureStorage.h"
 #include "ui/formatting/FormatWidgets.h"
 #include "ui/formatting/NumberFormat.h"
@@ -304,7 +305,8 @@ void HoldingsTable::rebuild_table() {
         rows.append(std::move(r));
     }
     for (const auto& t : latest_balance_.tokens) {
-        if (!show_unverified_ && !t.verified)
+        const bool known = fincept::wallet::is_known_token(t);
+        if (!show_unverified_ && !known)
             continue;
         Row r;
         r.mint = t.mint;
@@ -312,7 +314,7 @@ void HoldingsTable::rebuild_table() {
         r.ui_amount = t.ui_amount();
         r.usd_price = price_usd_.value(t.mint, -1.0);
         r.usd_value = (r.usd_price >= 0.0) ? r.ui_amount * r.usd_price : -1.0;
-        r.verified = t.verified;
+        r.verified = known;
         rows.append(std::move(r));
     }
 
@@ -325,15 +327,9 @@ void HoldingsTable::rebuild_table() {
         return a.symbol < b.symbol;
     });
 
-    // Total = sum of priced rows only.
-    double total = 0.0;
-    int unpriced = 0;
-    for (const auto& r : rows) {
-        if (r.usd_value >= 0.0)
-            total += r.usd_value;
-        else
-            ++unpriced;
-    }
+    // The same total as in the bar above: an unverified token has a value of its own here, but
+    // no share in it.
+    const fincept::wallet::WalletWorth worth = fincept::wallet::wallet_worth(latest_balance_, price_usd_);
 
     table_->setRowCount(rows.size());
     for (int i = 0; i < rows.size(); ++i) {
@@ -358,33 +354,27 @@ void HoldingsTable::rebuild_table() {
         val->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
         table_->setItem(i, 3, val);
         // Column 4: % OF PORT
-        const double pct = (total > 0.0 && r.usd_value >= 0.0) ? (100.0 * r.usd_value / total) : 0.0;
-        auto* pctc = new QTableWidgetItem(r.usd_value >= 0.0 ? format_pct(pct) : QStringLiteral("—"));
+        const bool has_share = r.verified && r.usd_value >= 0.0 && worth.usd > 0.0;
+        const double pct = has_share ? 100.0 * r.usd_value / worth.usd : 0.0;
+        auto* pctc = new QTableWidgetItem(has_share ? format_pct(pct) : QStringLiteral("—"));
         pctc->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        if (r.usd_value >= 0.0)
-            pctc->setData(kSharePctRole, pct); // unpriced rows draw no bar
+        if (has_share)
+            pctc->setData(kSharePctRole, pct); // the others draw no bar
         table_->setItem(i, 4, pctc);
     }
 
     // Footer summary: total + counts.
-    int verified = 0, unverified_total = 0;
-    for (const auto& t : latest_balance_.tokens) {
-        if (t.verified)
-            ++verified;
-        else
-            ++unverified_total;
+    QString footer_text =
+        tr("TOTAL %1  ·  %2 verified").arg(hlt_format_usd(worth.usd)).arg(worth.priced + worth.without_price);
+    if (worth.unknown > 0) {
+        footer_text += (show_unverified_ ? tr("  ·  %1 unverified, not in the total") : tr("  ·  %1 unverified hidden"))
+                           .arg(worth.unknown);
     }
-    if (latest_balance_.sol_lamports > 0)
-        ++verified; // SOL is always verified
-    QString footer_text = tr("TOTAL %1  ·  %2 verified").arg(hlt_format_usd(total)).arg(verified);
-    if (unverified_total > 0) {
-        footer_text +=
-            tr("  ·  %1 unverified%2").arg(unverified_total).arg(show_unverified_ ? QString() : tr(" hidden"));
-    }
-    if (unpriced > 0) {
-        footer_text += tr("  ·  %1 without price").arg(unpriced);
+    if (worth.without_price > 0) {
+        footer_text += tr("  ·  %1 without price").arg(worth.without_price);
     }
     footer_->setText(footer_text);
+    emit holdings_changed(latest_balance_, price_usd_);
 }
 
 void HoldingsTable::showEvent(QShowEvent* e) {

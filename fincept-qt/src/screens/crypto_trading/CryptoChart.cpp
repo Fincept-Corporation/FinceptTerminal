@@ -91,15 +91,15 @@ qint64 tf_slot_ms(const QString& tf) {
     if (tf == QLatin1String("1m"))
         return 60'000;
     if (tf == QLatin1String("5m"))
-        return 5 * 60'000;
+        return 5LL * 60'000;
     if (tf == QLatin1String("15m"))
-        return 15 * 60'000;
+        return 15LL * 60'000;
     if (tf == QLatin1String("1h"))
-        return 60 * 60'000;
+        return 60LL * 60'000;
     if (tf == QLatin1String("4h"))
-        return 4 * 60 * 60'000;
+        return 4LL * 60 * 60'000;
     if (tf == QLatin1String("1d"))
-        return 24 * 60 * 60'000;
+        return 24LL * 60 * 60'000;
     return 60'000;
 }
 
@@ -411,6 +411,9 @@ CryptoChart::CryptoChart(QWidget* parent) : QWidget(parent) {
             layer = new EmaLayer(period, ema_color(period));
         } else if (id == "vwap") {
             layer = new VwapLayer(true);
+            if (current_timeframe() == QLatin1String("1d"))
+                QToolTip::showText(QCursor::pos(),
+                                   tr("VWAP runs over one trading day: choose 4h or shorter to see it."), this);
         } else if (id.startsWith("bb_")) {
             layer = new BollingerLayer();
         } else if (id == "sr_auto") {
@@ -608,7 +611,7 @@ void CryptoChart::append_candles(const QVector<trading::Candle>& candles) {
             }
         } else {
             candles_.append(candle);
-            if (candles_.size() > MAX_VISIBLE * 2) {
+            if (candles_.size() > 2LL * MAX_VISIBLE) {
                 // Trim and re-seed the series (re-fits both axes).
                 candles_.remove(0, candles_.size() - MAX_VISIBLE);
                 rebuild_chart();

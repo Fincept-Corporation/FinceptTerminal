@@ -4,50 +4,43 @@
 #include "trading/AccountManager.h"
 #include "trading/BrokerRegistry.h"
 #include "trading/HistoricalDataService.h"
-#include "trading/OrderMatcher.h"
-#include "trading/PaperTrading.h"
-#include "trading/brokers/alpaca/AlpacaWebSocket.h"
+#include "trading/OrderWatch.h"
+#include "trading/QuoteTime.h"
+#include "trading/instruments/ContractWorth.h"
 #include "trading/instruments/InstrumentService.h"
-#include "trading/websocket/AliceBlueWebSocket.h"
-#include "trading/websocket/AngelOneWebSocket.h"
+#include "trading/websocket/BrokerFeedFactory.h"
 #include "trading/websocket/BrokerWebSocketBase.h"
-#include "trading/websocket/DhanWebSocket.h"
-#include "trading/websocket/FivePaisaWebSocket.h"
-#include "trading/websocket/FyersWebSocket.h"
-#include "trading/websocket/IIFLWebSocket.h"
-#include "trading/websocket/IciciDirectWebSocket.h"
-#include "trading/websocket/KotakWebSocket.h"
-#include "trading/websocket/MotilalPoller.h"
-#include "trading/websocket/ShoonyaWebSocket.h"
-#include "trading/websocket/UpstoxWebSocket.h"
-#include "trading/websocket/ZerodhaWebSocket.h"
 
+#include <QCoreApplication>
 #include <QDate>
 #include <QDateTime>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QMetaObject>
 #include <QPointer>
+#include <QTimeZone>
 #include <QtConcurrent>
 
 #include <algorithm>
+#include <utility>
 
 namespace fincept::trading {
 
 namespace {
+
 constexpr const char* ADS_TAG = "AccountDataStream";
 
-/// A broker whose daily session has not been signed in yet (no token for its live feed):
-/// an expected state, written once per account until its stream is (re)started.
-void ads_log_not_signed_in(const QString& broker_id, const QString& account_id) {
-    LOG_TRANSITION(ADS_TAG, QStringLiteral("ws_session|") + account_id, 1, LogLevel::Info,
-                   logf("Live stream not started: broker session not signed in",
-                        {{"broker", broker_id}, {"account", log_mask(account_id)}}));
+constexpr int kAdsPortfolioTickMs = 30'000;
+constexpr qint64 kAdsPortfolioMs = 300'000;    // nobody is trading right now
+constexpr qint64 kAdsPortfolioAlgoMs = 30'000; // an algo or a paper stop depends on this account
+constexpr int kAdsOrderUpdateDelayMs = 400;    // one fill is often announced several times
+constexpr int kAdsRefusedPollsBeforeProblem = 3;
+
+qint64 ads_now_ms() {
+    return QDateTime::currentMSecsSinceEpoch();
 }
-constexpr int ADS_QUOTE_POLL_MS = 300000;
-constexpr int ADS_PORTFOLIO_POLL_MS = 300000;
-constexpr int ADS_WATCHLIST_POLL_MS = 300000;
-constexpr int ADS_ACTIVE_FEED_POLL_MS = 3000; // fast poll for algo/active-feed symbols (non-WS brokers)
+
+QString ads_listing_key(const QString& exchange, const QString& symbol) {
+    return exchange + QLatin1Char(':') + symbol;
+}
 
 // Chart timeframe -> history look-back window in days (the per-timeframe windows
 // the chart has always used), handed to HistoricalDataService.
@@ -64,37 +57,57 @@ int ads_candle_lookback_days(const QString& tf) {
         return 15;
     return 7;
 }
+
+MarketDepth ads_best_levels(const BrokerQuote& quote) {
+    MarketDepth depth;
+    if (quote.bid > 0)
+        depth.bids.append({quote.bid, static_cast<int>(quote.bid_size), 0});
+    if (quote.ask > 0)
+        depth.asks.append({quote.ask, static_cast<int>(quote.ask_size), 0});
+    return depth;
+}
+
 } // namespace
 
-// ── Construction / Destruction ──────────────────────────────────────────────
+// ── Construction ────────────────────────────────────────────────────────────
 
 AccountDataStream::AccountDataStream(const QString& account_id, QObject* parent)
-    : QObject(parent), account_id_(account_id) {
-    auto account = AccountManager::instance().get_account(account_id);
-    broker_id_ = account.broker_id;
+    : QObject(parent),
+      account_id_(account_id),
+      broker_id_(AccountManager::instance().get_account(account_id).broker_id) {
+    if (IBroker* broker = BrokerRegistry::instance().get(broker_id_)) {
+        const BrokerProfile profile = broker->profile();
+        broker_name_ = profile.display_name;
+        plan_.set_symbols_per_minute(profile.quotes_per_minute);
+    }
 
-    // Create timers (P3: don't start in constructor, intervals only)
-    quote_timer_ = new QTimer(this);
-    quote_timer_->setInterval(ADS_QUOTE_POLL_MS);
-    connect(quote_timer_, &QTimer::timeout, this, &AccountDataStream::on_quote_timer);
-
-    portfolio_timer_ = new QTimer(this);
-    portfolio_timer_->setInterval(ADS_PORTFOLIO_POLL_MS);
-    connect(portfolio_timer_, &QTimer::timeout, this, &AccountDataStream::on_portfolio_timer);
-
-    watchlist_timer_ = new QTimer(this);
-    watchlist_timer_->setInterval(ADS_WATCHLIST_POLL_MS);
-    connect(watchlist_timer_, &QTimer::timeout, this, &AccountDataStream::on_watchlist_timer);
-
-    active_feed_timer_ = new QTimer(this);
-    active_feed_timer_->setInterval(ADS_ACTIVE_FEED_POLL_MS);
-    connect(active_feed_timer_, &QTimer::timeout, this, &AccountDataStream::on_active_feed_timer);
+    sync_timer_.setSingleShot(true); // calls in one go collapse into one sync
+    connect(&sync_timer_, &QTimer::timeout, this, &AccountDataStream::sync_symbols);
+    quote_timer_.setInterval(static_cast<int>(QuotePollPlan::kFastMs));
+    connect(&quote_timer_, &QTimer::timeout, this, &AccountDataStream::poll_quotes);
+    portfolio_timer_.setInterval(kAdsPortfolioTickMs);
+    connect(&portfolio_timer_, &QTimer::timeout, this, &AccountDataStream::on_portfolio_timer);
+    order_update_timer_.setSingleShot(true);
+    order_update_timer_.setInterval(kAdsOrderUpdateDelayMs);
+    connect(&order_update_timer_, &QTimer::timeout, this, &AccountDataStream::refresh_portfolio_now);
 
     // Armed only while a chart request waits behind one that has not answered.
     request_clock_.start();
-    candle_gate_timer_ = new QTimer(this);
-    candle_gate_timer_->setSingleShot(true);
-    connect(candle_gate_timer_, &QTimer::timeout, this, &AccountDataStream::on_candle_gate_timer);
+    candle_gate_timer_.setSingleShot(true);
+    connect(&candle_gate_timer_, &QTimer::timeout, this, &AccountDataStream::on_candle_gate_timer);
+
+    auto& names = InstrumentService::instance();
+    connect(&names, &InstrumentService::cache_ready, this, [this](const QString& broker_id) {
+        if (broker_id != broker_id_ || !running_)
+            return;
+        unknown_.clear();
+        plan_.restart();
+        schedule_sync();
+    });
+    connect(&names, &InstrumentService::refresh_failed, this, [this](const QString& broker_id, const QString& error) {
+        if (broker_id == broker_id_ && running_)
+            AccountManager::instance().set_market_data_problem(account_id_, error);
+    });
 }
 
 AccountDataStream::~AccountDataStream() {
@@ -107,30 +120,16 @@ void AccountDataStream::start() {
     if (running_)
         return;
     running_ = true;
+    creds_ = {};
+    AccountManager::instance().set_market_data_problem(account_id_, {}); // to be found out anew
 
-    // Try to init WebSocket if broker supports it
-    ws_init();
-
-    // Start polling (suppressed per-timer if WS active)
-    if (!ws_active()) {
-        quote_timer_->start();
-        watchlist_timer_->start();
-    }
-    portfolio_timer_->start();
-    if (!active_feed_symbol_union().isEmpty())
-        active_feed_timer_->start();
-
-    // Initial data fetch
-    async_fetch_quote();
-    async_fetch_watchlist_quotes();
-    async_fetch_positions();
-    async_fetch_holdings();
-    async_fetch_orders();
-    async_fetch_funds();
-
-    // A (re)started stream re-arms the "not signed in" line of its account.
-    if (Logger::instance().transition_possible(0))
-        Logger::instance().transition(ADS_TAG, QStringLiteral("ws_session|") + account_id_, 0);
+    InstrumentService::instance().refresh(broker_id_, credentials());
+    refresh_names();
+    open_feed();
+    quote_timer_.start();
+    portfolio_timer_.start();
+    schedule_sync();
+    refresh_portfolio_now();
     LOG_DEBUG(ADS_TAG, QString("Started stream for account %1 (%2)").arg(account_id_, broker_id_));
 }
 
@@ -138,538 +137,638 @@ void AccountDataStream::stop() {
     if (!running_)
         return;
     running_ = false;
-
-    quote_timer_->stop();
-    portfolio_timer_->stop();
-    watchlist_timer_->stop();
-    active_feed_timer_->stop();
-    candle_gate_timer_->stop();
-    ws_teardown();
-
+    for (QTimer* timer : {&sync_timer_, &quote_timer_, &portfolio_timer_, &order_update_timer_, &candle_gate_timer_})
+        timer->stop();
+    close_feed();
     LOG_DEBUG(ADS_TAG, QString("Stopped stream for account %1").arg(account_id_));
 }
 
 void AccountDataStream::pause() {
-    quote_timer_->stop();
-    portfolio_timer_->stop();
-    watchlist_timer_->stop();
-    active_feed_timer_->stop();
-    // Keep WS alive in background
+    visible_ = false;
+    schedule_sync();
 }
 
 void AccountDataStream::resume() {
-    if (!running_)
+    if (visible_)
         return;
-    if (!ws_active()) {
-        quote_timer_->start();
-        watchlist_timer_->start();
-    }
-    portfolio_timer_->start();
-    if (!active_feed_symbol_union().isEmpty())
-        active_feed_timer_->start();
-}
-
-void AccountDataStream::refresh_portfolio_now() {
-    if (!running_)
-        return;
-    async_fetch_positions();
-    async_fetch_holdings();
-    async_fetch_orders();
-    async_fetch_funds();
-}
-
-void AccountDataStream::refresh_channel(const QString& channel) {
-    if (!running_)
-        return;
-    if (channel == QLatin1String("positions")) {
-        async_fetch_positions();
-    } else if (channel == QLatin1String("holdings")) {
-        async_fetch_holdings();
-    } else if (channel == QLatin1String("orders")) {
-        async_fetch_orders();
-    } else if (channel == QLatin1String("balance")) {
-        async_fetch_funds();
-    } else if (channel == QLatin1String("quote")) {
-        if (ws_active())
-            return; // the socket is already pushing live ticks
-        async_fetch_quote();
-        async_fetch_watchlist_quotes();
-    }
+    visible_ = true;
+    schedule_sync();
 }
 
 void AccountDataStream::adopt_subscriptions(const AccountDataStream& previous) {
     consumer_symbols_ = previous.consumer_symbols_;
+    consumer_exchanges_ = previous.consumer_exchanges_;
     active_feed_symbols_ = previous.active_feed_symbols_;
     selected_symbol_ = previous.selected_symbol_;
     selected_exchange_ = previous.selected_exchange_;
+    visible_ = previous.visible_;
     if (!running_)
         return;
+    schedule_sync();
 
-    // A socket that is already up resubscribes in place; a socket still
-    // connecting picks the symbols up from its own connected handler.
-    if (ws_connected())
-        ws_resubscribe();
-
-    if (!active_feed_symbol_union().isEmpty() && !active_feed_timer_->isActive())
-        active_feed_timer_->start();
-
-    // Poll-only brokers refresh these on 5-minute timers; without a nudge the
-    // restored symbols would show nothing for minutes after a token refresh.
-    if (!ws_active()) {
-        async_fetch_quote();
-        async_fetch_watchlist_quotes();
-    }
-
-    // A chart request the previous stream had not answered yet would otherwise be
-    // lost: that stream is stopped (its late answer is dropped) and about to be
-    // destroyed. Ask again here so the waiting chart still gets data or a failure.
+    // The stopped stream drops its late answer: ask again, or the chart would wait for ever.
     if (previous.candle_gate_.outstanding()) {
         const MarketDataKey k = previous.candle_gate_.wanted();
         fetch_candles(k.symbol, k.timeframe);
     }
 }
 
-// ── Symbol management ───────────────────────────────────────────────────────
+// ── Asking the broker ───────────────────────────────────────────────────────
 
-void AccountDataStream::subscribe_symbols(const QString& consumer_id, const QStringList& symbols) {
-    LOG_DEBUG(ADS_TAG, QString("subscribe_symbols consumer='%1' (%2 syms): [%3] ws_connected=%4")
-                           .arg(consumer_id)
-                           .arg(symbols.size())
-                           .arg(symbols.join(','), ws_connected() ? "Y" : "N"));
-    if (symbols.isEmpty())
+const BrokerCredentials& AccountDataStream::credentials() {
+    // Read once: the store decrypts on every read. DataStreamManager replaces the stream when
+    // the login changes. An empty set may only have been unreadable just now.
+    if (creds_.api_key.isEmpty())
+        creds_ = AccountManager::instance().load_credentials(account_id_);
+    return creds_;
+}
+
+template <typename Work, typename Done>
+bool AccountDataStream::ask_broker(Work work, Done done) {
+    IBroker* const broker = BrokerRegistry::instance().get(broker_id_);
+    const BrokerCredentials creds = credentials();
+    if (!running_ || !broker || creds.api_key.isEmpty())
+        return false;
+    QPointer<AccountDataStream> self = this;
+    (void)QtConcurrent::run([self, broker, creds, work, done]() {
+        const auto result = work(*broker, creds);
+        QMetaObject::invokeMethod(
+            qApp,
+            [self, done, result]() {
+                if (self && self->running_)
+                    done(result);
+            },
+            Qt::QueuedConnection);
+    });
+    return true;
+}
+
+bool AccountDataStream::check_token_expiry(const QString& error) {
+    if (!error.startsWith(QLatin1String("[TOKEN_EXPIRED]")))
+        return false;
+    auto& accounts = AccountManager::instance();
+    if (accounts.connection_state(account_id_) != ConnectionState::TokenExpired) {
+        LOG_WARN(ADS_TAG, logf("Broker session expired", {{"broker", broker_id_}, {"account", log_mask(account_id_)}}));
+        accounts.set_connection_state(account_id_, ConnectionState::TokenExpired,
+                                      tr("The broker session has expired."));
+        emit token_expired(account_id_);
+    }
+    return true;
+}
+
+void AccountDataStream::note_session_ok() {
+    auto& accounts = AccountManager::instance();
+    const ConnectionState state = accounts.connection_state(account_id_);
+    if (state == ConnectionState::Disconnected || state == ConnectionState::Connecting)
+        accounts.set_connection_state(account_id_, ConnectionState::Connected);
+}
+
+// ── Portfolio ───────────────────────────────────────────────────────────────
+
+template <typename T, typename Work>
+bool AccountDataStream::fetch_channel(const char* channel, T AccountDataStream::*cache,
+                                      void (AccountDataStream::*updated)(const QString&, const T&), Work work) {
+    const QString name = QString::fromLatin1(channel);
+    // An answer under way may predate the order this call is about: ask once more after it.
+    if (const auto busy = busy_channels_.find(name); busy != busy_channels_.end()) {
+        *busy = true;
+        return true;
+    }
+    const bool asked = ask_broker(work, [this, name, cache, updated](const ApiResponse<T>& r) {
+        const bool again = busy_channels_.take(name);
+        if (r.success && r.data) {
+            note_session_ok();
+            this->*cache = *r.data;
+            schedule_sync(); // a position says which exchange its symbol means
+            emit(this->*updated)(account_id_, this->*cache);
+        } else {
+            if (!check_token_expiry(r.error))
+                LOG_WARN_RL(
+                    ADS_TAG, account_id_ + QLatin1Char('|') + name, 60000,
+                    logf("Portfolio not refreshed", {{"broker", broker_id_}, {"what", name}, {"error", r.error}}));
+            emit channel_failed(account_id_, name,
+                                market_data_failure_reason(r.error, tr("%1 did not answer.").arg(broker_name_)));
+        }
+        if (again)
+            refresh_channel(name);
+    });
+    if (asked)
+        busy_channels_.insert(name, false);
+    return asked;
+}
+
+bool AccountDataStream::refresh_channel(const QString& channel) {
+    if (channel == QLatin1String("positions"))
+        return fetch_channel("positions", &AccountDataStream::positions_, &AccountDataStream::positions_updated,
+                             [](IBroker& b, const BrokerCredentials& c) {
+                                 auto positions = b.get_positions(c);
+                                 const QString broker_id = b.profile().id;
+                                 for (int i = 0; positions.data && i < positions.data->size(); ++i) {
+                                     BrokerPosition& p = (*positions.data)[i];
+                                     if (p.multiplier <= 0) // the broker does not say what a point is worth
+                                         p.multiplier = contract_worth(broker_id, p.exchange, p.symbol).value_or(1);
+                                 }
+                                 return positions;
+                             });
+    if (channel == QLatin1String("holdings"))
+        return fetch_channel("holdings", &AccountDataStream::holdings_, &AccountDataStream::holdings_updated,
+                             [](IBroker& b, const BrokerCredentials& c) { return b.get_holdings(c); });
+    if (channel == QLatin1String("orders"))
+        return fetch_channel("orders", &AccountDataStream::orders_, &AccountDataStream::orders_updated,
+                             [](IBroker& b, const BrokerCredentials& c) { return b.get_orders(c); });
+    if (channel == QLatin1String("balance"))
+        return fetch_channel("balance", &AccountDataStream::funds_, &AccountDataStream::funds_updated,
+                             [](IBroker& b, const BrokerCredentials& c) { return b.get_funds(c); });
+    return false;
+}
+
+void AccountDataStream::refresh_portfolio_now() {
+    portfolio_ms_ = ads_now_ms();
+    for (const char* channel : {"positions", "holdings", "orders", "balance"})
+        refresh_channel(QString::fromLatin1(channel));
+}
+
+void AccountDataStream::on_portfolio_timer() {
+    const qint64 now = ads_now_ms();
+    if (now - portfolio_ms_ >= (active_feed_symbols_.isEmpty() ? kAdsPortfolioMs : kAdsPortfolioAlgoMs))
+        refresh_portfolio_now();
+    if (now - names_ms_ >= kAdsPortfolioMs)
+        refresh_names();
+}
+
+void AccountDataStream::refresh_names() {
+    names_ms_ = ads_now_ms();
+    InstrumentService::instance().keep_current(broker_id_, credentials()); // a new list every morning
+    ask_broker([](IBroker& b, const BrokerCredentials& c) { return b.fetch_account_market_scope(c); },
+               [this](const std::optional<AccountMarketScope>& scope) {
+                   if (scope)
+                       AccountManager::instance().set_account_market_scope(account_id_, *scope);
+               });
+}
+
+// ── Who wants which prices ──────────────────────────────────────────────────
+
+void AccountDataStream::subscribe_symbols(const QString& consumer_id, const QStringList& symbols,
+                                          const QHash<QString, QString>& exchanges) {
+    if (consumer_symbols_.value(consumer_id) == symbols && consumer_exchanges_.value(consumer_id) == exchanges)
+        return;
+    if (symbols.isEmpty()) {
         consumer_symbols_.remove(consumer_id);
-    else
-        consumer_symbols_[consumer_id] = symbols;
-    // Resubscribe whenever the socket is connected — NOT gated on ws_active(),
-    // which also requires ticks. On an account switch-back the socket is
-    // connected but may have 0 ticks (it was subscribed to 0 symbols while
-    // unfocused), so an ws_active() gate would never re-push the watchlist.
-    if (ws_connected())
-        ws_resubscribe();
+        consumer_exchanges_.remove(consumer_id);
+    } else {
+        consumer_symbols_.insert(consumer_id, symbols);
+        consumer_exchanges_.insert(consumer_id, exchanges);
+    }
+    schedule_sync();
 }
 
 void AccountDataStream::unsubscribe_consumer(const QString& consumer_id) {
-    const bool had = consumer_symbols_.remove(consumer_id) > 0;
     active_feed_symbols_.remove(consumer_id);
-    if (active_feed_timer_ && active_feed_symbol_union().isEmpty())
-        active_feed_timer_->stop();
-    if (had && ws_connected())
-        ws_resubscribe();
+    subscribe_symbols(consumer_id, {});
 }
 
 void AccountDataStream::set_active_feed(const QString& consumer_id, const QStringList& symbols) {
     if (symbols.isEmpty())
         active_feed_symbols_.remove(consumer_id);
     else
-        active_feed_symbols_[consumer_id] = symbols;
-    if (!active_feed_timer_)
-        return;
-    const bool any = !active_feed_symbol_union().isEmpty();
-    if (any && running_) {
-        if (!active_feed_timer_->isActive())
-            active_feed_timer_->start();
-        if (!ws_connected())
-            async_fetch_active_feed_quotes(); // non-WS only; WS brokers wait for the pushed tick
-    } else if (!any && active_feed_timer_->isActive()) {
-        active_feed_timer_->stop();
-    }
-}
-
-QStringList AccountDataStream::subscribed_symbols() const {
-    QStringList out;
-    for (auto it = consumer_symbols_.constBegin(); it != consumer_symbols_.constEnd(); ++it)
-        for (const QString& s : it.value())
-            if (!out.contains(s))
-                out.append(s);
-    return out;
-}
-
-QStringList AccountDataStream::active_feed_symbol_union() const {
-    QStringList out;
-    for (auto it = active_feed_symbols_.constBegin(); it != active_feed_symbols_.constEnd(); ++it)
-        for (const QString& s : it.value())
-            if (!out.contains(s))
-                out.append(s);
-    return out;
+        active_feed_symbols_.insert(consumer_id, symbols);
+    schedule_sync();
 }
 
 void AccountDataStream::set_selected_symbol(const QString& symbol, const QString& exchange) {
+    if (selected_symbol_ == symbol && selected_exchange_ == exchange)
+        return;
     selected_symbol_ = symbol;
     selected_exchange_ = exchange;
-    if (ws_connected())
-        ws_resubscribe();
+    book_ = Book::Unknown;
+    schedule_sync();
 }
 
-// ── Cached data access ──────────────────────────────────────────────────────
+void AccountDataStream::schedule_sync() {
+    if (running_ && !sync_timer_.isActive())
+        sync_timer_.start(0);
+}
 
-QVector<BrokerPosition> AccountDataStream::cached_positions() const {
-    return positions_;
+bool AccountDataStream::names_ready() const {
+    const auto& names = InstrumentService::instance();
+    return !names.has_list(broker_id_) || names.is_loaded(broker_id_);
 }
-QVector<BrokerHolding> AccountDataStream::cached_holdings() const {
-    return holdings_;
+
+QString AccountDataStream::exchange_meant(const QString& symbol) const {
+    if (symbol == selected_symbol_ && !selected_exchange_.isEmpty())
+        return selected_exchange_;
+    for (const auto& exchanges : consumer_exchanges_) {
+        if (const QString exchange = exchanges.value(symbol); !exchange.isEmpty())
+            return exchange;
+    }
+    for (const BrokerPosition& p : positions_) {
+        if (p.symbol == symbol && !p.exchange.isEmpty())
+            return p.exchange;
+    }
+    for (const BrokerHolding& h : holdings_) {
+        if (h.symbol == symbol && !h.exchange.isEmpty())
+            return h.exchange;
+    }
+    return {};
 }
-QVector<BrokerOrderInfo> AccountDataStream::cached_orders() const {
-    return orders_;
+
+std::optional<Instrument> AccountDataStream::listing_for(const QString& symbol) const {
+    const QString exchange = exchange_meant(symbol);
+    const auto& names = InstrumentService::instance();
+    if (names.has_list(broker_id_))
+        return names.resolve(symbol, broker_id_, exchange);
+    // Alpaca, IBKR, …: the ticker is all there is.
+    Instrument inst;
+    inst.symbol = symbol.section(QLatin1Char(':'), -1);
+    inst.exchange = symbol.contains(QLatin1Char(':')) ? symbol.section(QLatin1Char(':'), 0, 0) : exchange;
+    if (inst.exchange.isEmpty())
+        inst.exchange = QStringLiteral("US");
+    return inst;
 }
-BrokerFunds AccountDataStream::cached_funds() const {
-    return funds_;
+
+QString AccountDataStream::request_name(const QString& symbol) const {
+    if (symbol.contains(QLatin1Char(':')) || !InstrumentService::instance().has_list(broker_id_))
+        return symbol;
+    const std::optional<Instrument> inst = listing_for(symbol);
+    return inst ? inst->canonical_topic_id() : symbol;
 }
+
+void AccountDataStream::sync_symbols() {
+    if (!running_)
+        return;
+
+    asked_.clear();
+    QHash<QString, qsizetype> place; // symbol → its row in asked_
+    const auto add = [&](const QString& symbol, bool fast, bool polled) {
+        if (symbol.isEmpty())
+            return;
+        if (const auto known = place.constFind(symbol); known != place.cend()) {
+            asked_[*known].fast |= fast;
+            asked_[*known].polled |= polled;
+            return;
+        }
+        place.insert(symbol, asked_.size());
+        asked_.append({symbol, std::nullopt, fast, polled});
+    };
+    add(selected_symbol_, visible_, visible_);
+    for (const QStringList& symbols : std::as_const(active_feed_symbols_)) {
+        for (const QString& symbol : symbols)
+            add(symbol, true, true);
+    }
+    for (auto it = consumer_symbols_.cbegin(); it != consumer_symbols_.cend(); ++it) {
+        const bool looked_at = visible_ || it.key() != QLatin1String(kScreenConsumer);
+        for (const QString& symbol : it.value())
+            add(symbol, false, looked_at);
+    }
+    const QSet<QString> asked_for(place.keyBegin(), place.keyEnd());
+    plan_.keep_only(asked_for);
+    quotes_.removeIf([&asked_for](const auto& it) { return !asked_for.contains(it.key()); });
+
+    spellings_.clear();
+    if (!names_ready())
+        return; // cache_ready comes back here
+
+    QVector<Instrument> listings;
+    std::optional<Instrument> on_screen;
+    QStringList newly_unknown;
+    for (Asked& a : asked_) {
+        a.listing = listing_for(a.symbol);
+        if (!a.listing) {
+            if (!unknown_.contains(a.symbol))
+                newly_unknown.append(a.symbol);
+            continue;
+        }
+        if (a.symbol == selected_symbol_)
+            on_screen = a.listing;
+        QStringList& spellings = spellings_[ads_listing_key(a.listing->exchange, a.listing->symbol)];
+        if (spellings.isEmpty())
+            listings.append(*a.listing);
+        spellings.append(a.symbol);
+    }
+    if (feed_) {
+        feed_->set_instruments(listings);
+        feed_->set_depth_instrument(on_screen);
+    }
+    for (const QString& symbol : std::as_const(newly_unknown)) {
+        unknown_.insert(symbol);
+        emit quote_failed(account_id_, symbol, tr("%1 has no instrument called %2.").arg(broker_name_, symbol));
+    }
+    poll_quotes();
+}
+
+// ── Prices ──────────────────────────────────────────────────────────────────
 
 BrokerQuote AccountDataStream::cached_quote(const QString& symbol) const {
-    auto it = quote_cache_.find(symbol);
-    return it != quote_cache_.end() ? it.value() : BrokerQuote{};
+    auto it = quotes_.constFind(symbol);
+    if (it == quotes_.cend() && names_ready()) { // under another spelling?
+        if (const std::optional<Instrument> inst = listing_for(symbol)) {
+            const QStringList others = spellings_.value(ads_listing_key(inst->exchange, inst->symbol));
+            if (!others.isEmpty())
+                it = quotes_.constFind(others.first());
+        }
+    }
+    return it == quotes_.cend() ? BrokerQuote{} : it->quote;
 }
 
-// ── Timer callbacks ─────────────────────────────────────────────────────────
+void AccountDataStream::poll_quotes() {
+    if (quotes_busy_ || !names_ready() ||
+        AccountManager::instance().connection_state(account_id_) == ConnectionState::TokenExpired)
+        return;
 
-// ── Token expiry check ─────────────────────────────────────────────────────
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    QHash<QString, bool> moving; // by exchange: working out a session is not free
+    const auto market_open = [&moving, &now](const QString& exchange) {
+        const auto known = moving.constFind(exchange);
+        return known != moving.cend() ? *known : *moving.insert(exchange, broker_prices_move(exchange, now));
+    };
+    QVector<QuotePollPlan::Want> wanted;
+    bool any_open = false;
+    for (const Asked& a : std::as_const(asked_)) {
+        if (!a.listing)
+            continue;
+        const bool open = market_open(a.listing->exchange);
+        any_open |= open;
+        if (a.polled)
+            wanted.append({a.symbol, a.fast, open});
+    }
+    if (any_open && !market_was_open_)
+        plan_.restart(); // a new session: yesterday's close, open and range are out of date
+    market_was_open_ = any_open;
 
-bool AccountDataStream::is_token_expired() const {
-    auto creds = AccountManager::instance().load_credentials(account_id_);
-    if (creds.additional_data.isEmpty())
-        return false;
-    auto doc = QJsonDocument::fromJson(creds.additional_data.toUtf8());
-    qint64 expires_at = static_cast<qint64>(doc.object().value("token_expires_at").toDouble(0));
-    return expires_at > 0 && expires_at <= QDateTime::currentSecsSinceEpoch();
-}
+    poll_book();
 
-bool AccountDataStream::check_token_expiry(const QString& error) {
-    // All brokers prefix expired-session errors with "[TOKEN_EXPIRED]"
-    // (originated by ZerodhaBroker; generalized here so every broker benefits).
-    if (!error.startsWith("[TOKEN_EXPIRED]"))
-        return false;
+    const QStringList due = plan_.due(wanted, live_feed_connected(), now.toMSecsSinceEpoch());
+    if (due.isEmpty())
+        return;
+    QVector<QString> request;
+    QHash<QString, QStringList> spellings; // what the broker is asked → who gets the answer
+    for (const QString& symbol : due) {
+        const QString name = request_name(symbol);
+        QStringList& asked_as = spellings[name];
+        if (asked_as.isEmpty())
+            request.append(name);
+        asked_as.append(symbol);
+    }
 
-    // May be called from a QtConcurrent worker — AccountManager mutates state
-    // and we emit a signal, so marshal to the thread that owns this object.
-    QPointer<AccountDataStream> self = this;
-    QMetaObject::invokeMethod(
-        this,
-        [self]() {
-            if (!self)
+    const qint64 asked_ms = now.toMSecsSinceEpoch();
+    quotes_busy_ = ask_broker(
+        [request](IBroker& b, const BrokerCredentials& c) { return b.get_quotes(c, request); },
+        [this, due, spellings, asked_ms](const ApiResponse<QVector<BrokerQuote>>& r) {
+            quotes_busy_ = false;
+            const bool ok = r.success && r.data;
+            plan_.note_poll(due, ok, ads_now_ms() - asked_ms, ads_now_ms());
+            if (!ok) {
+                on_quotes_refused(r.error);
                 return;
-            AccountManager::instance().set_connection_state(self->account_id_, ConnectionState::TokenExpired,
-                                                            QStringLiteral("Broker session token expired"));
-            LOG_WARN(ADS_TAG, QString("Token expired for account %1 (%2)").arg(self->account_id_, self->broker_id_));
-            emit self->token_expired(self->account_id_);
+            }
+            if (std::exchange(quotes_refused_, 0) >= kAdsRefusedPollsBeforeProblem)
+                LOG_INFO(ADS_TAG, logf("The broker quotes prices again", {{"broker", broker_id_}}));
+            AccountManager::instance().set_market_data_problem(account_id_, {});
+            note_session_ok();
+            for (const BrokerQuote& quote : *r.data)
+                deliver(spellings.value(quote.symbol), quote, false, asked_ms);
+            for (const QString& symbol : due) {
+                if (!quotes_.contains(symbol))
+                    emit quote_failed(account_id_, symbol, tr("%1 gave no price for %2.").arg(broker_name_, symbol));
+            }
+        });
+}
+
+void AccountDataStream::on_quotes_refused(const QString& error) {
+    ++quotes_refused_;
+    if (check_token_expiry(error))
+        return;
+    if (quotes_refused_ == 1)
+        LOG_WARN(ADS_TAG, logf("The broker gave no quotes", {{"broker", broker_id_}, {"error", error}}));
+    // With the live feed up these polls are only a safety net.
+    if (quotes_refused_ >= kAdsRefusedPollsBeforeProblem && !live_feed_connected())
+        AccountManager::instance().set_market_data_problem(
+            account_id_, market_data_failure_reason(error, tr("%1 did not answer.").arg(broker_name_)));
+}
+
+qint64 AccountDataStream::day_start_ms(const QString& exchange, qint64 now_ms) {
+    constexpr qint64 kDayMs = 24LL * 3600 * 1000;
+    qint64& start = day_start_ms_[exchange];
+    if (now_ms - start >= kDayMs)
+        start = broker_day_start(exchange, QDateTime::fromMSecsSinceEpoch(now_ms, QTimeZone::UTC)).toMSecsSinceEpoch();
+    return start;
+}
+
+void AccountDataStream::deliver(const QStringList& spellings, BrokerQuote quote, bool from_feed, qint64 asked_ms) {
+    if (!(quote.ltp > 0.0))
+        return;
+    const qint64 now = ads_now_ms();
+    quote.timestamp = normalize_quote_timestamp_ms(quote.timestamp, now);
+
+    // What a source leaves out of a price (Alpaca's stream has no previous close, an LTP call no
+    // range) stays known for the day.
+    const auto complete = [](BrokerQuote& q, const BrokerQuote& known) {
+        const auto keep = [](auto& value, const auto& last) {
+            if (value == 0)
+                value = last;
+        };
+        keep(q.open, known.open);
+        keep(q.high, known.high);
+        keep(q.low, known.low);
+        keep(q.close, known.close);
+        keep(q.volume, known.volume);
+        keep(q.oi, known.oi);
+    };
+    for (const QString& symbol : spellings) {
+        BrokerQuote out = quote;
+        qint64 fed_ms = from_feed ? now : 0;
+        if (const auto known = quotes_.constFind(symbol); known != quotes_.cend()) {
+            // The live feed has spoken since this poll was sent: its price is the newer one.
+            const bool overtaken = !from_feed && known->fed_ms > asked_ms;
+            if (overtaken)
+                out = known->quote;
+            if (overtaken || known->received_ms >= day_start_ms(quote.exchange, now))
+                complete(out, overtaken ? quote : known->quote);
+            fed_ms = std::max(fed_ms, known->fed_ms);
+        }
+        out.symbol = symbol;
+        out.change = out.close > 0 ? out.ltp - out.close : 0.0;
+        out.change_pct = out.close > 0 ? out.change / out.close * 100.0 : 0.0;
+        quotes_.insert(symbol, {out, now, fed_ms});
+        plan_.note_quote(symbol, from_feed, now);
+        if (symbol == selected_symbol_ && book_ == Book::QuoteOnly)
+            publish_book(symbol, ads_best_levels(out));
+        emit quote_updated(account_id_, symbol, out);
+    }
+}
+
+// ── Live feed ───────────────────────────────────────────────────────────────
+
+bool AccountDataStream::live_feed_connected() const {
+    return feed_ && feed_->is_connected();
+}
+
+void AccountDataStream::open_feed() {
+    bool signed_out = false;
+    feed_ = make_broker_feed(broker_id_, credentials(), this, &signed_out);
+    if (signed_out) {
+        feed_problem_ = tr("The account is not signed in to %1's live feed.").arg(broker_name_);
+        LOG_INFO_RL(ADS_TAG, QStringLiteral("feed_login|") + account_id_, 300000,
+                    logf("Live feed not opened: the broker session is not signed in",
+                         {{"broker", broker_id_}, {"account", log_mask(account_id_)}}));
+    }
+    if (!feed_)
+        return;
+
+    connect(feed_, &BrokerWebSocketBase::tick_received, this, &AccountDataStream::on_feed_tick);
+    connect(feed_, &BrokerWebSocketBase::depth_received, this, [this](const MarketDepth& depth) {
+        // Some feeds send the book of everything they stream; one is on screen.
+        if (!spellings_.value(ads_listing_key(depth.exchange, depth.symbol)).contains(selected_symbol_))
+            return;
+        book_ = Book::Feed;
+        publish_book(selected_symbol_, depth);
+    });
+    connect(feed_, &BrokerWebSocketBase::trade_received, this, [this](const BrokerTrade& trade) {
+        if (!selected_symbol_.isEmpty())
+            emit latest_trade_for_symbol(account_id_, selected_symbol_, trade);
+    });
+    connect(feed_, &BrokerWebSocketBase::order_update_received, &order_update_timer_, qOverload<>(&QTimer::start));
+    // Also of an order placed elsewhere: the user is told what became of it.
+    connect(feed_, &BrokerWebSocketBase::order_update_received, this,
+            [this]() { OrderWatch::instance().watch(account_id_); });
+    connect(feed_, &BrokerWebSocketBase::error_occurred, this, &AccountDataStream::on_feed_error);
+    connect(feed_, &BrokerWebSocketBase::connected, this, [this]() {
+        LOG_INFO(ADS_TAG, logf("Live feed connected", {{"broker", broker_id_}, {"account", log_mask(account_id_)}}));
+        feed_problem_.clear();
+        quotes_refused_ = 0;
+        plan_.restart(); // the feed has yet to show what it delivers
+        AccountManager::instance().set_market_data_problem(account_id_, {});
+        note_session_ok();
+        schedule_sync();
+        emit live_feed_changed(account_id_, true);
+    });
+    connect(feed_, &BrokerWebSocketBase::disconnected, this, [this]() {
+        if (feed_problem_.isEmpty()) // one line per outage, however many attempts it takes
+            LOG_WARN(ADS_TAG, logf("Live feed down; prices are polled meanwhile",
+                                   {{"broker", broker_id_}, {"account", log_mask(account_id_)}}));
+        if (feed_problem_.isEmpty())
+            feed_problem_ = tr("%1's live feed is disconnected.").arg(broker_name_);
+        if (book_ == Book::Feed)
+            book_ = Book::Unknown;
+        plan_.restart();
+        schedule_sync();
+        emit live_feed_changed(account_id_, false);
+    });
+    feed_->open();
+}
+
+void AccountDataStream::close_feed() {
+    if (!feed_)
+        return;
+    BrokerWebSocketBase* const feed = std::exchange(feed_, nullptr);
+    QObject::disconnect(feed, nullptr, this, nullptr);
+    QObject::disconnect(feed, nullptr, &order_update_timer_, nullptr);
+    feed->close();
+    feed->deleteLater(); // it may be the one that got us here
+}
+
+void AccountDataStream::on_feed_tick(const BrokerQuote& quote) {
+    deliver(spellings_.value(ads_listing_key(quote.exchange, quote.symbol)), quote, true, 0);
+}
+
+void AccountDataStream::on_feed_error(const QString& error) {
+    if (check_token_expiry(error) || error == feed_problem_)
+        return;
+    feed_problem_ = error;
+    LOG_WARN_RL(ADS_TAG, QStringLiteral("feed_error|") + account_id_, 60000,
+                logf("Live feed error", {{"broker", broker_id_}, {"error", error}}));
+}
+
+// ── Order book ──────────────────────────────────────────────────────────────
+
+void AccountDataStream::publish_book(const QString& symbol, const MarketDepth& depth) {
+    const auto side = [](const QVector<DepthLevel>& levels, QVector<QPair<double, double>>& out, QVector<int>& orders) {
+        bool counted = false;
+        for (const DepthLevel& level : levels) {
+            if (!(level.price > 0.0))
+                continue;
+            out.append({level.price, static_cast<double>(level.quantity)});
+            orders.append(level.orders);
+            counted |= level.orders > 0;
+        }
+        if (!counted)
+            orders.clear();
+    };
+    QVector<QPair<double, double>> bids, asks;
+    QVector<int> bid_orders, ask_orders;
+    side(depth.bids, bids, bid_orders);
+    side(depth.asks, asks, ask_orders);
+    if (bids.isEmpty() && asks.isEmpty())
+        return;
+    const double spread = bids.isEmpty() || asks.isEmpty() ? 0.0 : asks.first().first - bids.first().first;
+    const double spread_pct = bids.isEmpty() ? 0.0 : spread / bids.first().first * 100.0;
+    emit orderbook_for_symbol(account_id_, symbol, bids, asks, spread, spread_pct, bid_orders, ask_orders);
+}
+
+void AccountDataStream::poll_book() {
+    // The feed brings the book along, or each quote carries all there is of it (deliver()).
+    if (book_ == Book::Feed || book_ == Book::QuoteOnly || book_busy_ || !visible_ || selected_symbol_.isEmpty())
+        return;
+    const std::optional<Instrument> inst = listing_for(selected_symbol_);
+    if (!inst || !broker_prices_move(inst->exchange, QDateTime::currentDateTimeUtc()))
+        return;
+    book_busy_ =
+        ask_broker([name = inst->symbol, exchange = inst->exchange](
+                       IBroker& b, const BrokerCredentials& c) { return b.get_market_depth(c, name, exchange); },
+                   [this, symbol = selected_symbol_](const ApiResponse<MarketDepth>& r) {
+                       book_busy_ = false;
+                       if (symbol != selected_symbol_ || book_ == Book::Feed)
+                           return;
+                       const bool levels = r.success && r.data && !(r.data->bids.isEmpty() && r.data->asks.isEmpty());
+                       book_ = levels ? Book::Rest : Book::QuoteOnly;
+                       if (levels)
+                           publish_book(symbol, *r.data);
+                   });
+}
+
+void AccountDataStream::fetch_orderbook(const QString& symbol) {
+    if (!names_ready())
+        return; // whoever shows a book asks again once the names are there (cache_ready)
+
+    struct Answer {
+        MarketDepth depth;
+        QString error;
+    };
+    const std::optional<Instrument> inst = listing_for(symbol);
+    const bool asked = ask_broker(
+        [name = inst ? inst->symbol : symbol, exchange = inst ? inst->exchange : QString(),
+         request = request_name(symbol)](IBroker& b, const BrokerCredentials& c) {
+            Answer a;
+            const auto depth = b.get_market_depth(c, name, exchange);
+            if (depth.success && depth.data)
+                a.depth = *depth.data;
+            if (!a.depth.bids.isEmpty() || !a.depth.asks.isEmpty())
+                return a;
+            // No order book call, or an empty answer: the best bid and ask of the quote.
+            const auto quotes = b.get_quotes(c, {request});
+            if (quotes.success && quotes.data && !quotes.data->isEmpty())
+                a.depth = ads_best_levels(quotes.data->first());
+            else
+                a.error = quotes.error;
+            return a;
         },
-        Qt::QueuedConnection);
-    return true;
+        [this, symbol](const Answer& a) {
+            if (!a.depth.bids.isEmpty() || !a.depth.asks.isEmpty()) {
+                publish_book(symbol, a.depth);
+                return;
+            }
+            check_token_expiry(a.error);
+            emit orderbook_failed(
+                account_id_, symbol,
+                market_data_failure_reason(
+                    a.error, QCoreApplication::translate("MarketData", "The broker returned no market depth for %1.")
+                                 .arg(symbol)));
+        });
+    if (!asked)
+        emit orderbook_failed(account_id_, symbol, market_data_failure_reason(QStringLiteral("No credentials"), {}));
 }
 
-void AccountDataStream::on_quote_timer() {
-    if (is_token_expired()) {
-        emit token_expired(account_id_);
-        return;
-    }
-    async_fetch_quote();
-}
-
-void AccountDataStream::on_portfolio_timer() {
-    if (is_token_expired()) {
-        emit token_expired(account_id_);
-        return;
-    }
-    if (portfolio_fetching_.exchange(true))
-        return;
-    async_fetch_positions();
-    async_fetch_holdings();
-    async_fetch_orders();
-    async_fetch_funds();
-    portfolio_fetching_ = false;
-}
-
-void AccountDataStream::on_watchlist_timer() {
-    if (is_token_expired()) {
-        emit token_expired(account_id_);
-        return;
-    }
-    async_fetch_watchlist_quotes();
-}
-
-// ── Async fetchers ──────────────────────────────────────────────────────────
-// All follow P8: capture account_id by value, QPointer guard, QueuedConnection
-
-void AccountDataStream::async_fetch_quote() {
-    if (quote_fetching_.exchange(true))
-        return;
-    if (selected_symbol_.isEmpty()) {
-        quote_fetching_ = false;
-        return;
-    }
-
-    const QString acct_id = account_id_;
-    const QString bid = broker_id_;
-    const QString symbol = selected_symbol_;
-    QPointer<AccountDataStream> self = this;
-
-    // Load credentials on the calling (main) thread. QSqlDatabase is bound
-    // to the thread that opened it; calling SecureStorage::retrieve from a
-    // QtConcurrent worker corrupts SQLite memory and crashes.
-    auto creds = AccountManager::instance().load_credentials(acct_id);
-    if (creds.api_key.isEmpty()) {
-        quote_fetching_ = false;
-        return;
-    }
-
-    (void)QtConcurrent::run([self, acct_id, bid, symbol, creds]() {
-        auto* broker = BrokerRegistry::instance().get(bid);
-        if (!broker) {
-            if (self)
-                self->quote_fetching_ = false;
-            return;
-        }
-        auto result = broker->get_quotes(creds, {symbol});
-        if (self)
-            self->quote_fetching_ = false;
-        if (!result.success || !result.data || result.data->isEmpty()) {
-            LOG_WARN(ADS_TAG,
-                     QString("async_fetch_quote failed for %1/%2 [%3]: %4").arg(bid, acct_id, symbol, result.error));
-            if (self)
-                self->check_token_expiry(result.error);
-            return;
-        }
-        const auto quote = result.data->first();
-        QMetaObject::invokeMethod(
-            self,
-            [self, acct_id, symbol, quote]() {
-                if (!self)
-                    return;
-                self->quote_cache_[symbol] = quote;
-                emit self->quote_updated(acct_id, symbol, quote);
-            },
-            Qt::QueuedConnection);
-    });
-}
-
-void AccountDataStream::async_fetch_positions() {
-    const QString acct_id = account_id_;
-    const QString bid = broker_id_;
-    QPointer<AccountDataStream> self = this;
-
-    auto creds = AccountManager::instance().load_credentials(acct_id);
-    if (creds.api_key.isEmpty())
-        return;
-
-    (void)QtConcurrent::run([self, acct_id, bid, creds]() {
-        auto* broker = BrokerRegistry::instance().get(bid);
-        if (!broker)
-            return;
-        auto result = broker->get_positions(creds);
-        if (!result.success || !result.data) {
-            LOG_WARN(ADS_TAG, QString("async_fetch_positions failed for %1/%2: %3").arg(bid, acct_id, result.error));
-            if (self)
-                self->check_token_expiry(result.error);
-            return;
-        }
-        // Success — log the count so an empty live blotter can be told apart from a
-        // token/error (which logs WARN above): 0 rows here = genuinely no positions.
-        LOG_DEBUG(ADS_TAG, QString("get_positions %1/%2 → %3 row(s)").arg(bid, acct_id).arg(result.data->size()));
-        QMetaObject::invokeMethod(
-            self,
-            [self, acct_id, data = *result.data]() {
-                if (!self)
-                    return;
-                self->positions_ = data;
-                emit self->positions_updated(acct_id, data);
-            },
-            Qt::QueuedConnection);
-    });
-}
-
-void AccountDataStream::async_fetch_holdings() {
-    const QString acct_id = account_id_;
-    const QString bid = broker_id_;
-    QPointer<AccountDataStream> self = this;
-
-    auto creds = AccountManager::instance().load_credentials(acct_id);
-    if (creds.api_key.isEmpty())
-        return;
-
-    (void)QtConcurrent::run([self, acct_id, bid, creds]() {
-        auto* broker = BrokerRegistry::instance().get(bid);
-        if (!broker)
-            return;
-        auto result = broker->get_holdings(creds);
-        if (!result.success || !result.data) {
-            LOG_WARN(ADS_TAG, QString("async_fetch_holdings failed for %1/%2: %3").arg(bid, acct_id, result.error));
-            if (self)
-                self->check_token_expiry(result.error);
-            return;
-        }
-        LOG_DEBUG(ADS_TAG, QString("get_holdings %1/%2 → %3 row(s)").arg(bid, acct_id).arg(result.data->size()));
-        QMetaObject::invokeMethod(
-            self,
-            [self, acct_id, data = *result.data]() {
-                if (!self)
-                    return;
-                self->holdings_ = data;
-                emit self->holdings_updated(acct_id, data);
-            },
-            Qt::QueuedConnection);
-    });
-}
-
-void AccountDataStream::async_fetch_orders() {
-    const QString acct_id = account_id_;
-    const QString bid = broker_id_;
-    QPointer<AccountDataStream> self = this;
-
-    auto creds = AccountManager::instance().load_credentials(acct_id);
-    if (creds.api_key.isEmpty())
-        return;
-
-    (void)QtConcurrent::run([self, acct_id, bid, creds]() {
-        auto* broker = BrokerRegistry::instance().get(bid);
-        if (!broker)
-            return;
-        auto result = broker->get_orders(creds);
-        if (!result.success || !result.data) {
-            LOG_WARN(ADS_TAG, QString("async_fetch_orders failed for %1/%2: %3").arg(bid, acct_id, result.error));
-            if (self)
-                self->check_token_expiry(result.error);
-            return;
-        }
-        LOG_DEBUG(ADS_TAG, QString("get_orders %1/%2 → %3 row(s)").arg(bid, acct_id).arg(result.data->size()));
-        QMetaObject::invokeMethod(
-            self,
-            [self, acct_id, data = *result.data]() {
-                if (!self)
-                    return;
-                self->orders_ = data;
-                emit self->orders_updated(acct_id, data);
-            },
-            Qt::QueuedConnection);
-    });
-}
-
-void AccountDataStream::async_fetch_funds() {
-    const QString acct_id = account_id_;
-    const QString bid = broker_id_;
-    QPointer<AccountDataStream> self = this;
-
-    auto creds = AccountManager::instance().load_credentials(acct_id);
-    if (creds.api_key.isEmpty())
-        return;
-
-    (void)QtConcurrent::run([self, acct_id, bid, creds]() {
-        auto* broker = BrokerRegistry::instance().get(bid);
-        if (!broker)
-            return;
-        auto result = broker->get_funds(creds);
-        if (!result.success || !result.data) {
-            LOG_WARN(ADS_TAG, QString("async_fetch_funds failed for %1/%2: %3").arg(bid, acct_id, result.error));
-            if (self)
-                self->check_token_expiry(result.error);
-            return;
-        }
-        QMetaObject::invokeMethod(
-            self,
-            [self, acct_id, data = *result.data]() {
-                if (!self)
-                    return;
-                self->funds_ = data;
-                emit self->funds_updated(acct_id, data);
-            },
-            Qt::QueuedConnection);
-        if (auto scope = broker->fetch_account_market_scope(creds)) {
-            QMetaObject::invokeMethod(
-                &AccountManager::instance(),
-                [acct_id, scope = std::move(*scope)]() {
-                    AccountManager::instance().set_account_market_scope(acct_id, scope);
-                },
-                Qt::QueuedConnection);
-        }
-    });
-}
-
-void AccountDataStream::async_fetch_watchlist_quotes() {
-    const QStringList symbols = subscribed_symbols();
-    if (symbols.isEmpty())
-        return;
-    const QString acct_id = account_id_;
-    const QString bid = broker_id_;
-    QPointer<AccountDataStream> self = this;
-
-    auto creds = AccountManager::instance().load_credentials(acct_id);
-    if (creds.api_key.isEmpty())
-        return;
-
-    (void)QtConcurrent::run([self, acct_id, bid, symbols, creds]() {
-        auto* broker = BrokerRegistry::instance().get(bid);
-        if (!broker)
-            return;
-        auto result = broker->get_quotes(creds, symbols.toVector());
-        if (!result.success || !result.data) {
-            LOG_WARN(ADS_TAG, QString("async_fetch_watchlist_quotes failed for %1/%2 (%3 syms): %4")
-                                  .arg(bid, acct_id)
-                                  .arg(symbols.size())
-                                  .arg(result.error));
-            if (self)
-                self->check_token_expiry(result.error);
-            return;
-        }
-        QMetaObject::invokeMethod(
-            self,
-            [self, acct_id, data = *result.data]() {
-                if (!self)
-                    return;
-                for (const auto& q : data)
-                    self->quote_cache_[q.symbol] = q;
-                emit self->watchlist_updated(acct_id, data);
-            },
-            Qt::QueuedConnection);
-    });
-}
-
-// ── On-demand fetches ───────────────────────────────────────────────────────
-
-void AccountDataStream::on_active_feed_timer() {
-    if (!running_ || ws_connected())
-        return; // WS is connected and pushes ticks — poll ONLY for non-WS brokers / WS outage
-    if (is_token_expired()) {
-        emit token_expired(account_id_);
-        return;
-    }
-    async_fetch_active_feed_quotes();
-}
-
-void AccountDataStream::async_fetch_active_feed_quotes() {
-    const QStringList symbols = active_feed_symbol_union();
-    if (symbols.isEmpty())
-        return;
-    const QString acct_id = account_id_;
-    const QString bid = broker_id_;
-    QPointer<AccountDataStream> self = this;
-
-    auto creds = AccountManager::instance().load_credentials(acct_id);
-    if (creds.api_key.isEmpty())
-        return;
-
-    (void)QtConcurrent::run([self, acct_id, bid, symbols, creds]() {
-        auto* broker = BrokerRegistry::instance().get(bid);
-        if (!broker)
-            return;
-        auto result = broker->get_quotes(creds, symbols.toVector());
-        if (!result.success || !result.data) {
-            if (self)
-                self->check_token_expiry(result.error);
-            return;
-        }
-        // Emit PER-SYMBOL quote_updated (not watchlist_updated) so DataStreamManager
-        // publishes each to broker:<id>:<acct>:quote:<symbol> (the topic algo feeds read).
-        QMetaObject::invokeMethod(
-            self,
-            [self, acct_id, data = *result.data]() {
-                if (!self)
-                    return;
-                for (const auto& q : data) {
-                    self->quote_cache_[q.symbol] = q;
-                    emit self->quote_updated(acct_id, q.symbol, q);
-                }
-            },
-            Qt::QueuedConnection);
-    });
-}
+// ── Chart history ───────────────────────────────────────────────────────────
 
 void AccountDataStream::fetch_candles(const QString& symbol, const QString& timeframe) {
     // Latest request wins. This used to be a busy flag that silently DROPPED any
@@ -714,15 +813,16 @@ void AccountDataStream::on_candles_answer(quint64 ticket_id, const MarketDataKey
 
     if (done.current) {
         if (ok && !candles.isEmpty()) {
-            emit candles_fetched(account_id_, candles);
             emit candles_for_symbol(account_id_, key.symbol, key.timeframe, candles);
         } else {
             const QString reason = market_data_failure_reason(
                 error, QCoreApplication::translate("MarketData", "The broker returned no price history for %1 on the "
                                                                  "%2 timeframe.")
                            .arg(key.symbol, key.timeframe));
-            LOG_WARN(ADS_TAG, QString("fetch_candles failed for %1/%2 [%3 %4]: %5")
-                                  .arg(broker_id_, account_id_, key.symbol, key.timeframe, error));
+            LOG_WARN(
+                ADS_TAG,
+                logf("Chart history failed",
+                     {{"broker", broker_id_}, {"symbol", key.symbol}, {"timeframe", key.timeframe}, {"error", error}}));
             emit candles_failed(account_id_, key.symbol, key.timeframe, reason);
         }
     } else {
@@ -739,10 +839,10 @@ void AccountDataStream::on_candles_answer(quint64 ticket_id, const MarketDataKey
 void AccountDataStream::arm_candle_gate_timer() {
     const qint64 wait = candle_gate_.ms_until_expiry(request_clock_.elapsed());
     if (wait < 0) {
-        candle_gate_timer_->stop();
+        candle_gate_timer_.stop();
         return;
     }
-    candle_gate_timer_->start(static_cast<int>(qMin<qint64>(wait, LatestRequestGate::kAbandonAfterMs)) + 50);
+    candle_gate_timer_.start(static_cast<int>(qMin<qint64>(wait, LatestRequestGate::kAbandonAfterMs)) + 50);
 }
 
 void AccountDataStream::on_candle_gate_timer() {
@@ -759,1160 +859,86 @@ void AccountDataStream::on_candle_gate_timer() {
     arm_candle_gate_timer();
 }
 
-void AccountDataStream::fetch_orderbook(const QString& symbol) {
-    const QString acct_id = account_id_;
-    const QString bid = broker_id_;
-    QPointer<AccountDataStream> self = this;
-
-    auto creds = AccountManager::instance().load_credentials(acct_id);
-    if (creds.api_key.isEmpty()) {
-        LOG_WARN_RL(ADS_TAG, QStringLiteral("depth_nocreds|") + acct_id, 60000,
-                    logf("Market depth not fetched: the account has no credentials",
-                         {{"broker", bid}, {"account", log_mask(acct_id)}, {"symbol", symbol}}));
-        emit orderbook_failed(acct_id, symbol, market_data_failure_reason(QStringLiteral("No credentials"), {}));
-        return;
-    }
-
-    (void)QtConcurrent::run([self, acct_id, bid, symbol, creds]() {
-        // Every failure below used to be a bare `return` — the depth panel could not
-        // tell "still loading" from "failed". Report it, on the stream's thread.
-        auto fail = [&self, &acct_id, &symbol](const QString& broker_error) {
-            const QString reason = market_data_failure_reason(
-                broker_error,
-                QCoreApplication::translate("MarketData", "The broker returned no market depth for %1.").arg(symbol));
-            QMetaObject::invokeMethod(
-                self,
-                [self, acct_id, symbol, broker_error, reason]() {
-                    if (!self)
-                        return;
-                    self->check_token_expiry(broker_error);
-                    emit self->orderbook_failed(acct_id, symbol, reason);
-                },
-                Qt::QueuedConnection);
-        };
-
-        auto* broker = BrokerRegistry::instance().get(bid);
-        if (!broker) {
-            fail(QStringLiteral("Broker '%1' is not available").arg(bid));
-            return;
-        }
-
-        const QString today = QDate::currentDate().toString("yyyy-MM-dd");
-        auto result = broker->get_historical_quotes_single(creds, symbol, today + "T00:00:00Z", "", 1000);
-
-        if (!result.success || !result.data || result.data->isEmpty()) {
-            // Most brokers have no L2 history: the snapshot below is the normal path.
-            LOG_DEBUG(ADS_TAG, logf("Market depth (L2) unavailable, using the quote snapshot",
-                                    {{"broker", bid}, {"symbol", symbol}, {"error", result.error}}));
-            auto snap = broker->get_quotes(creds, {symbol});
-            if (!snap.success || !snap.data || snap.data->isEmpty()) {
-                LOG_WARN_RL(ADS_TAG, QStringLiteral("depth_failed|") + acct_id + QLatin1Char('|') + symbol, 60000,
-                            logf("Market depth could not be fetched",
-                                 {{"broker", bid}, {"symbol", symbol}, {"error", snap.error}}));
-                // The snapshot is the broker's last word; its error explains more
-                // than the L2 one (which is "Not supported" for most brokers).
-                fail(snap.error.trimmed().isEmpty() ? result.error : snap.error);
-                return;
-            }
-            const auto& q = snap.data->first();
-            const double b = q.bid > 0 ? q.bid : (q.ltp > 0 ? q.ltp * 0.9995 : 0);
-            const double a = q.ask > 0 ? q.ask : (q.ltp > 0 ? q.ltp * 1.0005 : 0);
-            if (b <= 0 || a <= 0) {
-                fail(QCoreApplication::translate("MarketData", "The broker returned no bid, ask or last price for %1.")
-                         .arg(symbol));
-                return;
-            }
-            QVector<QPair<double, double>> bids{{b, q.bid_size > 0 ? q.bid_size : 100.0}};
-            QVector<QPair<double, double>> asks{{a, q.ask_size > 0 ? q.ask_size : 100.0}};
-            const double spread = a - b;
-            const double spread_pct = b > 0 ? (spread / b) * 100.0 : 0.0;
-            QMetaObject::invokeMethod(
-                self,
-                [self, acct_id, symbol, bids, asks, spread, spread_pct]() {
-                    if (!self)
-                        return;
-                    emit self->orderbook_fetched(acct_id, bids, asks, spread, spread_pct, {}, {});
-                    emit self->orderbook_for_symbol(acct_id, symbol, bids, asks, spread, spread_pct, {}, {});
-                },
-                Qt::QueuedConnection);
-            return;
-        }
-
-        // Aggregate L2 — track orders count per level
-        QMap<double, double> bid_map, ask_map;
-        QMap<double, int> bid_ord_map, ask_ord_map;
-        for (const auto& q : *result.data) {
-            if (q.bid > 0) {
-                bid_map[q.bid] += q.bid_size > 0 ? q.bid_size : 1.0;
-                if (q.oi > 0)
-                    bid_ord_map[q.bid] += static_cast<int>(q.oi);
-            }
-            if (q.ask > 0) {
-                ask_map[q.ask] += q.ask_size > 0 ? q.ask_size : 1.0;
-                if (q.oi > 0)
-                    ask_ord_map[q.ask] += static_cast<int>(q.oi);
-            }
-        }
-        QVector<QPair<double, double>> bids, asks;
-        QVector<int> bid_orders, ask_orders;
-        auto bid_keys = bid_map.keys();
-        std::sort(bid_keys.begin(), bid_keys.end(), std::greater<double>());
-        for (const double p : bid_keys.mid(0, 10)) {
-            bids.append({p, bid_map[p]});
-            bid_orders.append(bid_ord_map.value(p, 0));
-        }
-        auto ask_keys = ask_map.keys();
-        std::sort(ask_keys.begin(), ask_keys.end());
-        for (const double p : ask_keys.mid(0, 10)) {
-            asks.append({p, ask_map[p]});
-            ask_orders.append(ask_ord_map.value(p, 0));
-        }
-        if (bids.isEmpty() || asks.isEmpty()) {
-            fail(QCoreApplication::translate("MarketData", "The broker's depth for %1 has no bids or no asks.")
-                     .arg(symbol));
-            return;
-        }
-
-        LOG_DEBUG(ADS_TAG,
-                  QString("fetch_orderbook: %1 bids, %2 asks for %3").arg(bids.size()).arg(asks.size()).arg(symbol));
-
-        const double best_bid = bids.first().first;
-        const double best_ask = asks.first().first;
-        const double spread = best_ask - best_bid;
-        const double spread_pct = best_bid > 0 ? (spread / best_bid) * 100.0 : 0.0;
-        QMetaObject::invokeMethod(
-            self,
-            [self, acct_id, symbol, bids, asks, spread, spread_pct, bid_orders, ask_orders]() {
-                if (!self)
-                    return;
-                emit self->orderbook_fetched(acct_id, bids, asks, spread, spread_pct, bid_orders, ask_orders);
-                emit self->orderbook_for_symbol(acct_id, symbol, bids, asks, spread, spread_pct, bid_orders,
-                                                ask_orders);
-            },
-            Qt::QueuedConnection);
-    });
-}
+// ── Trades, auctions, calendar, clock ───────────────────────────────────────
 
 void AccountDataStream::fetch_time_sales(const QString& symbol) {
-    const QString acct_id = account_id_;
-    const QString bid = broker_id_;
-    QPointer<AccountDataStream> self = this;
-
-    auto creds = AccountManager::instance().load_credentials(acct_id);
-    if (creds.api_key.isEmpty()) {
-        emit time_sales_failed(acct_id, symbol, market_data_failure_reason(QStringLiteral("No credentials"), {}));
-        return;
-    }
-
-    (void)QtConcurrent::run([self, acct_id, bid, symbol, creds]() {
-        // As in fetch_orderbook: a failure used to return silently.
-        auto fail = [&self, &acct_id, &symbol](const QString& broker_error) {
-            const QString reason = market_data_failure_reason(
-                broker_error,
-                QCoreApplication::translate("MarketData", "The broker returned no trades for %1.").arg(symbol));
-            QMetaObject::invokeMethod(
-                self,
-                [self, acct_id, symbol, broker_error, reason]() {
-                    if (!self)
-                        return;
-                    self->check_token_expiry(broker_error);
-                    emit self->time_sales_failed(acct_id, symbol, reason);
-                },
-                Qt::QueuedConnection);
-        };
-        auto* broker = BrokerRegistry::instance().get(bid);
-        if (!broker) {
-            fail(QStringLiteral("Broker '%1' is not available").arg(bid));
-            return;
-        }
-        const QString today = QDate::currentDate().toString("yyyy-MM-dd");
-        auto result = broker->get_historical_trades_single(creds, symbol, today + "T00:00:00Z", "", 500);
-        if (!result.success || !result.data) {
-            // Debug, not warn: most brokers answer "Not supported" for the tape, and
-            // the consumer that shows it reports a real failure itself.
-            LOG_DEBUG(ADS_TAG, QString("fetch_time_sales failed for %1/%2 [%3]: %4").arg(bid, acct_id, symbol,
-                                                                                        result.error));
-            fail(result.error);
-            return;
-        }
-        QMetaObject::invokeMethod(
-            self,
-            [self, acct_id, symbol, data = *result.data]() {
-                if (!self)
-                    return;
-                emit self->time_sales_fetched(acct_id, data);
-                emit self->time_sales_for_symbol(acct_id, symbol, data);
-            },
-            Qt::QueuedConnection);
-    });
-}
-
-void AccountDataStream::fetch_latest_trade(const QString& symbol) {
-    const QString acct_id = account_id_;
-    const QString bid = broker_id_;
-    QPointer<AccountDataStream> self = this;
-
-    auto creds = AccountManager::instance().load_credentials(acct_id);
-    if (creds.api_key.isEmpty())
-        return;
-
-    (void)QtConcurrent::run([self, acct_id, bid, symbol, creds]() {
-        auto* broker = BrokerRegistry::instance().get(bid);
-        if (!broker)
-            return;
-        auto result = broker->get_latest_trade(creds, symbol);
-        if (!result.success || !result.data)
-            return;
-        QMetaObject::invokeMethod(
-            self,
-            [self, acct_id, symbol, data = *result.data]() {
-                if (!self)
-                    return;
-                emit self->latest_trade_fetched(acct_id, data);
-                emit self->latest_trade_for_symbol(acct_id, symbol, data);
-            },
-            Qt::QueuedConnection);
-    });
+    const bool asked = ask_broker(
+        [symbol](IBroker& b, const BrokerCredentials& c) {
+            const QString today = QDate::currentDate().toString(Qt::ISODate);
+            return b.get_historical_trades_single(c, symbol, today + QStringLiteral("T00:00:00Z"), {}, 500);
+        },
+        [this, symbol](const ApiResponse<QVector<BrokerTrade>>& r) {
+            if (r.success && r.data) {
+                emit time_sales_for_symbol(account_id_, symbol, *r.data);
+                return;
+            }
+            check_token_expiry(r.error);
+            emit time_sales_failed(
+                account_id_, symbol,
+                market_data_failure_reason(
+                    r.error,
+                    QCoreApplication::translate("MarketData", "The broker returned no trades for %1.").arg(symbol)));
+        });
+    if (!asked)
+        emit time_sales_failed(account_id_, symbol, market_data_failure_reason(QStringLiteral("No credentials"), {}));
 }
 
 void AccountDataStream::fetch_calendar() {
-    const QString acct_id = account_id_;
-    const QString bid = broker_id_;
-    QPointer<AccountDataStream> self = this;
-
-    auto creds = AccountManager::instance().load_credentials(acct_id);
-
-    (void)QtConcurrent::run([self, acct_id, bid, creds]() {
-        auto* broker = BrokerRegistry::instance().get(bid);
-        if (!broker)
-            return;
-        const QString start = QDate::currentDate().addDays(-5).toString("yyyy-MM-dd");
-        const QString end = QDate::currentDate().addDays(30).toString("yyyy-MM-dd");
-        auto result = broker->get_calendar(creds, start, end);
-        if (!result.success || !result.data)
-            return;
-        QMetaObject::invokeMethod(
-            self,
-            [self, acct_id, data = *result.data]() {
-                if (!self)
-                    return;
-                emit self->calendar_fetched(acct_id, data);
-            },
-            Qt::QueuedConnection);
-    });
+    ask_broker(
+        [](IBroker& b, const BrokerCredentials& c) {
+            const QDate today = QDate::currentDate();
+            return b.get_calendar(c, today.addDays(-5).toString(Qt::ISODate), today.addDays(30).toString(Qt::ISODate));
+        },
+        [this](const ApiResponse<QVector<MarketCalendarDay>>& r) {
+            if (r.success && r.data)
+                emit calendar_fetched(account_id_, *r.data);
+        });
 }
 
 void AccountDataStream::fetch_clock() {
-    const QString acct_id = account_id_;
-    const QString bid = broker_id_;
-    QPointer<AccountDataStream> self = this;
-
-    auto creds = AccountManager::instance().load_credentials(acct_id);
-
-    (void)QtConcurrent::run([self, acct_id, bid, creds]() {
-        auto* broker = BrokerRegistry::instance().get(bid);
-        if (!broker)
-            return;
-        auto result = broker->get_clock(creds);
-        if (!result.success || !result.data)
-            return;
-        QMetaObject::invokeMethod(
-            self,
-            [self, acct_id, data = *result.data]() {
-                if (!self)
-                    return;
-                emit self->clock_fetched(acct_id, data);
-            },
-            Qt::QueuedConnection);
-    });
+    ask_broker([](IBroker& b, const BrokerCredentials& c) { return b.get_clock(c); },
+               [this](const ApiResponse<MarketClock>& r) {
+                   if (r.success && r.data)
+                       emit clock_fetched(account_id_, *r.data);
+               });
 }
 
 void AccountDataStream::fetch_auctions(const QString& symbol) {
     if (symbol.isEmpty())
         return;
-    const QString acct_id = account_id_;
-    const QString bid = broker_id_;
-    QPointer<AccountDataStream> self = this;
-
-    auto creds = AccountManager::instance().load_credentials(acct_id);
-    if (creds.api_key.isEmpty())
-        return;
-
-    (void)QtConcurrent::run([self, acct_id, bid, symbol, creds]() {
-        auto* broker = BrokerRegistry::instance().get(bid);
-        if (!broker)
-            return;
-        // Last ~week of sessions: enough for the AUCTIONS tab, one small request.
-        const QString start = QDate::currentDate().addDays(-7).toString("yyyy-MM-dd");
-        auto result = broker->get_historical_auctions_single(creds, symbol, start, QString());
-        // Brokers without auction data answer "Not supported" — stay silent so the
-        // AUCTIONS tab simply never appears for them.
-        if (!result.success || !result.data || result.data->isEmpty())
-            return;
-        QMetaObject::invokeMethod(
-            self,
-            [self, acct_id, symbol, data = *result.data]() {
-                if (!self)
-                    return;
-                emit self->auctions_fetched(acct_id, symbol, data);
-            },
-            Qt::QueuedConnection);
-    });
+    ask_broker(
+        [symbol](IBroker& b, const BrokerCredentials& c) {
+            // About a week of sessions is enough for the AUCTIONS tab.
+            return b.get_historical_auctions_single(c, symbol, QDate::currentDate().addDays(-7).toString(Qt::ISODate),
+                                                    {});
+        },
+        [this, symbol](const ApiResponse<QVector<BrokerAuction>>& r) {
+            if (r.success && r.data && !r.data->isEmpty())
+                emit auctions_fetched(account_id_, symbol, *r.data);
+        });
 }
 
 void AccountDataStream::fetch_condition_codes() {
-    const QString acct_id = account_id_;
-    const QString bid = broker_id_;
-    QPointer<AccountDataStream> self = this;
-
-    auto creds = AccountManager::instance().load_credentials(acct_id);
-    if (creds.api_key.isEmpty())
-        return;
-
-    (void)QtConcurrent::run([self, acct_id, bid, creds]() {
-        auto* broker = BrokerRegistry::instance().get(bid);
-        if (!broker)
-            return;
-        // Trade conditions are published per tape (A = NYSE, B = NYSE American/regional,
-        // C = Nasdaq); the codes overlap across tapes with the same meaning, so a flat
-        // code → description map is sufficient for rendering the time & sales table.
-        QMap<QString, QString> codes;
-        for (const char* tape : {"A", "B", "C"}) {
-            auto result = broker->get_condition_codes(creds, QStringLiteral("trade"), QString::fromLatin1(tape));
-            if (!result.success || !result.data)
-                continue;
-            for (const auto& e : *result.data)
-                if (!e.code.isEmpty() && !codes.contains(e.code))
-                    codes.insert(e.code, e.description);
-        }
-        if (codes.isEmpty())
-            return;
-        QMetaObject::invokeMethod(
-            self,
-            [self, acct_id, codes]() {
-                if (!self)
-                    return;
-                emit self->condition_codes_fetched(acct_id, codes);
-            },
-            Qt::QueuedConnection);
-    });
-}
-
-// ── WebSocket ───────────────────────────────────────────────────────────────
-
-void AccountDataStream::wire_base_ws(BrokerWebSocketBase* ws) {
-    connect(ws, &BrokerWebSocketBase::tick_received, this, [this](const BrokerQuote& q) {
-        ++ws_tick_count_;
-        quote_cache_[q.symbol] = q;
-        emit quote_updated(account_id_, q.symbol, q);
-    });
-    connect(ws, &BrokerWebSocketBase::depth_received, this, [this](const MarketDepth& d) {
-        if (d.bids.isEmpty() && d.asks.isEmpty())
-            return;
-        // FULL-mode feeds (e.g. Dhan) stream depth for EVERY subscribed watchlist
-        // symbol, but the depth table is single-symbol. Drop books that aren't for
-        // the selected symbol, else every stock's book rotates through the table.
-        // Guarded on a populated d.symbol so brokers that don't tag depth are unaffected.
-        if (!selected_symbol_.isEmpty() && !d.symbol.isEmpty() && !market_symbols_match(d.symbol, selected_symbol_))
-            return;
-        QVector<QPair<double, double>> bids, asks;
-        for (const auto& b : d.bids)
-            bids.append({b.price, static_cast<double>(b.quantity)});
-        for (const auto& a : d.asks)
-            asks.append({a.price, static_cast<double>(a.quantity)});
-        const double best_bid = bids.isEmpty() ? 0 : bids.first().first;
-        const double best_ask = asks.isEmpty() ? 0 : asks.first().first;
-        const double spread = (best_bid > 0 && best_ask > 0) ? best_ask - best_bid : 0;
-        const double spread_pct = best_bid > 0 ? spread / best_bid * 100.0 : 0;
-        emit orderbook_fetched(account_id_, bids, asks, spread, spread_pct, {}, {});
-        emit orderbook_for_symbol(account_id_, d.symbol.isEmpty() ? selected_symbol_ : d.symbol, bids, asks, spread,
-                                  spread_pct, {}, {});
-    });
-    connect(ws, &BrokerWebSocketBase::connected, this,
-            [this]() { emit connection_state_changed(account_id_, ConnectionState::Connected); });
-    connect(ws, &BrokerWebSocketBase::disconnected, this,
-            [this]() { emit connection_state_changed(account_id_, ConnectionState::Disconnected); });
-    connect(ws, &BrokerWebSocketBase::error_occurred, this, [this](const QString& e) {
-        LOG_ERROR(ADS_TAG, QString("WS error: %1").arg(e));
-        check_token_expiry(e);
-    });
-}
-
-// Map a normalised exchange string → Angel One SmartStream segment code.
-static AoExchangeType ao_exchange_type(const QString& exch) {
-    const QString e = exch.toUpper();
-    if (e == "NFO" || e == "NSE_FO")
-        return AoExchangeType::NSE_FO;
-    if (e == "BSE")
-        return AoExchangeType::BSE_CM;
-    if (e == "BFO" || e == "BSE_FO")
-        return AoExchangeType::BSE_FO;
-    if (e == "MCX")
-        return AoExchangeType::MCX_FO;
-    if (e == "CDS")
-        return AoExchangeType::CDE_FO;
-    return AoExchangeType::NSE_CM; // NSE cash / default
-}
-
-void AccountDataStream::ws_init() {
-    if (broker_id_ == "fyers") {
-        auto creds = AccountManager::instance().load_credentials(account_id_);
-        if (creds.api_key.isEmpty() || creds.access_token.isEmpty())
-            return;
-
-        auto* fws = new FyersWebSocket(creds.api_key, creds.access_token, this);
-        ws_ = fws;
-
-        connect(fws, &FyersWebSocket::tick_received, this, [this](const FyersTick& tick) {
-            ++ws_tick_count_;
-            BrokerQuote q;
-            q.symbol = tick.symbol;
-            q.ltp = tick.ltp;
-            q.open = tick.open;
-            q.high = tick.high;
-            q.low = tick.low;
-            q.close = tick.prev_close;
-            q.volume = tick.volume;
-            q.bid = tick.bid;
-            q.ask = tick.ask;
-            q.change = tick.ltp - tick.prev_close;
-            q.change_pct = tick.prev_close > 0 ? ((tick.ltp - tick.prev_close) / tick.prev_close) * 100.0 : 0;
-            // Fyers HSM ltt (sf field 2) is epoch SECONDS in a 32-bit wire field;
-            // BrokerQuote timestamps are MILLISECONDS everywhere (CandleAggregator,
-            // algo runners). Convert here, the single FyersTick → BrokerQuote seam
-            // — FyersTick.timestamp itself is quint32 and cannot hold ms.
-            q.timestamp = tick.timestamp ? qint64(tick.timestamp) * 1000 : 0;
-            q.oi = qint64(tick.oi); // F&O open interest; 0 for cash/equity ticks
-            quote_cache_[tick.symbol] = q;
-            emit quote_updated(account_id_, tick.symbol, q);
-        });
-
-        connect(fws, &FyersWebSocket::depth_received, this,
-                [this](const QString& symbol, const QVector<QPair<double, double>>& bids,
-                       const QVector<QPair<double, double>>& asks) {
-                    // The WS streams depth for every subscribed watchlist symbol, but the
-                    // depth table is single-symbol. Drop ticks that aren't for the selected
-                    // symbol, else every watchlist symbol's book overwrites the table.
-                    if (!market_symbols_match(symbol, selected_symbol_))
-                        return;
-                    if (bids.isEmpty() && asks.isEmpty())
-                        return;
-                    const double best_bid = bids.isEmpty() ? 0 : bids.first().first;
-                    const double best_ask = asks.isEmpty() ? 0 : asks.first().first;
-                    double spread = 0, spread_pct = 0;
-                    if (best_bid > 0 && best_ask > 0) {
-                        spread = best_ask - best_bid;
-                        spread_pct = (spread / best_bid) * 100.0;
-                    }
-                    emit orderbook_fetched(account_id_, bids, asks, spread, spread_pct, {}, {});
-                    emit orderbook_for_symbol(account_id_, symbol, bids, asks, spread, spread_pct, {}, {});
-                });
-
-        connect(fws, &FyersWebSocket::connected, this, [this]() {
-            LOG_INFO(ADS_TAG, QString("Fyers HSM connected for %1").arg(account_id_));
-            emit connection_state_changed(account_id_, ConnectionState::Connected);
-            auto to_fyers = [](const QString& sym) {
-                // Strip any exchange prefix to inspect the bare contract: a held
-                // F&O option arrives as "NFO:NIFTY...CE" (paper) or "NIFTY...CE"
-                // (live) — both must resolve on Fyers' "NSE:" segment, NOT the
-                // equity "...-EQ" form, or the option never gets a live feed.
-                QString core = sym;
-                const int colon = core.indexOf(QLatin1Char(':'));
-                if (colon >= 0)
-                    core = core.mid(colon + 1);
-                if (is_fyers_fno_symbol(core))
-                    return QStringLiteral("NSE:") + core;
-                if (colon >= 0)
-                    return sym; // already-qualified equity (e.g. "BSE:TCS")
-                return QStringLiteral("NSE:") + core + QStringLiteral("-EQ");
-            };
-            QStringList fyers_symbols;
-            if (!selected_symbol_.isEmpty())
-                fyers_symbols.append(to_fyers(selected_symbol_));
-            for (const QString& s : subscribed_symbols())
-                fyers_symbols.append(to_fyers(s));
-            fyers_symbols.removeDuplicates();
-            {
-                QStringList fno;
-                for (const auto& s : fyers_symbols)
-                    if (is_fyers_fno_symbol(s.section(QLatin1Char(':'), -1)))
-                        fno << s;
-                LOG_DEBUG(ADS_TAG, QString("[connect] consumers=%1 → %2 fyers syms (F&O: [%3]); raw subscribed=[%4]")
-                                       .arg(subscribed_symbols().size())
-                                       .arg(fyers_symbols.size())
-                                       .arg(fno.join(','), subscribed_symbols().join(',')));
-            }
-            if (auto* fws = qobject_cast<FyersWebSocket*>(ws_))
-                fws->subscribe(fyers_symbols);
-        });
-
-        connect(fws, &FyersWebSocket::disconnected, this, [this]() {
-            // FyersWebSocket writes one WARN per outage; this fires on every drop.
-            LOG_DEBUG(ADS_TAG, QString("Fyers HSM disconnected for %1").arg(account_id_));
-            emit connection_state_changed(account_id_, ConnectionState::Disconnected);
-        });
-
-        connect(fws, &FyersWebSocket::error_occurred, this, [this](const QString& err) {
-            LOG_ERROR(ADS_TAG, QString("Fyers WS error: %1").arg(err));
-            check_token_expiry(err);
-        });
-
-        fws->open();
-        return;
-    }
-
-    if (broker_id_ == "alpaca") {
-        auto creds = AccountManager::instance().load_credentials(account_id_);
-        if (creds.api_key.isEmpty() || creds.api_secret.isEmpty())
-            return;
-
-        auto* aws = new AlpacaWebSocket(creds.api_key, creds.api_secret, this);
-        ws_ = aws;
-
-        connect(aws, &AlpacaWebSocket::tick_received, this, [this](const BrokerQuote& q) {
-            ++ws_tick_count_;
-            quote_cache_[q.symbol] = q;
-            emit quote_updated(account_id_, q.symbol, q);
-        });
-
-        connect(aws, &AlpacaWebSocket::trade_received, this, [this](const BrokerTrade& trade) {
-            auto it = quote_cache_.find(trade.symbol);
-            if (it != quote_cache_.end()) {
-                it->ltp = trade.price;
-                const auto dt = QDateTime::fromString(trade.timestamp, Qt::ISODateWithMs);
-                it->timestamp = dt.isValid() ? dt.toMSecsSinceEpoch() : 0;
-                emit quote_updated(account_id_, trade.symbol, it.value());
-            }
-        });
-
-        connect(aws, &AlpacaWebSocket::bar_received, this, [this](const QString& symbol, const BrokerCandle& bar) {
-            auto it = quote_cache_.find(symbol);
-            if (it != quote_cache_.end()) {
-                it->open = bar.open;
-                it->high = bar.high;
-                it->low = bar.low;
-                it->close = bar.close;
-                it->volume = bar.volume;
-                it->change = bar.close - bar.open;
-                it->change_pct = bar.open > 0 ? ((bar.close - bar.open) / bar.open) * 100.0 : 0;
-                emit quote_updated(account_id_, symbol, it.value());
-            }
-        });
-
-        connect(aws, &AlpacaWebSocket::connected, this, [this]() {
-            LOG_INFO(ADS_TAG, QString("Alpaca WS connected for %1").arg(account_id_));
-            emit connection_state_changed(account_id_, ConnectionState::Connected);
-            QStringList symbols;
-            if (!selected_symbol_.isEmpty())
-                symbols.append(selected_symbol_);
-            for (const QString& s : subscribed_symbols()) {
-                if (!symbols.contains(s))
-                    symbols.append(s);
-            }
-            if (auto* a = qobject_cast<AlpacaWebSocket*>(ws_))
-                a->subscribe(symbols);
-        });
-
-        connect(aws, &AlpacaWebSocket::disconnected, this, [this]() {
-            LOG_WARN(ADS_TAG, QString("Alpaca WS disconnected for %1").arg(account_id_));
-            emit connection_state_changed(account_id_, ConnectionState::Disconnected);
-        });
-
-        connect(aws, &AlpacaWebSocket::error_occurred, this, [this](const QString& err) {
-            LOG_ERROR(ADS_TAG, QString("Alpaca WS error: %1").arg(err));
-            check_token_expiry(err);
-        });
-
-        connect(aws, &AlpacaWebSocket::market_closed, this, [this]() {
-            LOG_INFO(ADS_TAG, QString("Alpaca market closed for %1 — falling back to polling").arg(account_id_));
-        });
-
-        aws->open();
-        return;
-    }
-
-    if (broker_id_ == "zerodha") {
-        auto creds = AccountManager::instance().load_credentials(account_id_);
-        if (creds.api_key.isEmpty() || creds.access_token.isEmpty()) {
-            ads_log_not_signed_in(broker_id_, account_id_);
-            return;
-        }
-        auto* zws = new ZerodhaWebSocket(creds.api_key, creds.access_token, this);
-        ws_ = zws;
-        connect(zws, &ZerodhaWebSocket::tick_received, this, [this](const ZerodhaTick& tick) {
-            // KiteTicker ticks are keyed by numeric instrument_token — reverse-map
-            // to the normalised symbol via the loaded Zerodha master. Drop ticks we
-            // can't resolve or with a non-positive LTP so a bad map never surfaces a
-            // wrong price under a wrong symbol (quotes fall back to REST instead).
-            auto inst = InstrumentService::instance().find_by_token(tick.instrument_token, broker_id_);
-            if (!inst.has_value() || inst->symbol.isEmpty() || tick.ltp <= 0.0)
-                return;
-            ++ws_tick_count_;
-            BrokerQuote q;
-            q.symbol = inst->symbol;
-            q.ltp = tick.ltp;
-            q.open = tick.open;
-            q.high = tick.high;
-            q.low = tick.low;
-            q.close = tick.close;
-            q.volume = tick.volume;
-            q.change = tick.close > 0 ? tick.ltp - tick.close : 0.0;
-            q.change_pct = tick.close > 0 ? (tick.ltp - tick.close) / tick.close * 100.0 : 0.0;
-            q.oi = tick.oi;
-            q.timestamp = tick.exchange_timestamp.isValid() ? tick.exchange_timestamp.toMSecsSinceEpoch() : 0;
-            // Market depth arrives only on the 184-byte "full" packet (the selected
-            // symbol is subscribed in full mode; the rest stay "quote" for latency).
-            const bool has_depth = tick.bids[0].price > 0.0 || tick.asks[0].price > 0.0;
-            if (has_depth) {
-                q.bid = tick.bids[0].price; // best bid/ask feed the ticker + order matcher
-                q.ask = tick.asks[0].price;
-            }
-            quote_cache_[q.symbol] = q;
-            emit quote_updated(account_id_, q.symbol, q);
-
-            // Publish the 5-level order book for the selected symbol (single-symbol
-            // depth table). Only the full-mode symbol carries depth, so this fires
-            // for it alone; the selected-symbol guard mirrors the Fyers path.
-            if (has_depth && q.symbol.compare(selected_symbol_, Qt::CaseInsensitive) == 0) {
-                QVector<QPair<double, double>> bids, asks;
-                QVector<int> bid_orders, ask_orders;
-                for (const auto& b : tick.bids)
-                    if (b.price > 0.0) {
-                        bids.append({b.price, double(b.quantity)});
-                        bid_orders.append(b.orders);
-                    }
-                for (const auto& a : tick.asks)
-                    if (a.price > 0.0) {
-                        asks.append({a.price, double(a.quantity)});
-                        ask_orders.append(a.orders);
-                    }
-                const double best_bid = bids.isEmpty() ? 0.0 : bids.first().first;
-                const double best_ask = asks.isEmpty() ? 0.0 : asks.first().first;
-                double spread = 0.0, spread_pct = 0.0;
-                if (best_bid > 0.0 && best_ask > 0.0) {
-                    spread = best_ask - best_bid;
-                    spread_pct = (spread / best_bid) * 100.0;
+    ask_broker(
+        [](IBroker& b, const BrokerCredentials& c) {
+            // Published per tape (A = NYSE, B = NYSE American and regional, C = Nasdaq); a code that
+            // several tapes use means the same on each.
+            QMap<QString, QString> codes;
+            for (const char* tape : {"A", "B", "C"}) {
+                const auto r = b.get_condition_codes(c, QStringLiteral("trade"), QString::fromLatin1(tape));
+                if (!r.success || !r.data)
+                    continue;
+                for (const auto& e : *r.data) {
+                    if (!e.code.isEmpty() && !codes.contains(e.code))
+                        codes.insert(e.code, e.description);
                 }
-                LOG_DEBUG(ADS_TAG, QString("Zerodha WS depth: %1 bids, %2 asks for %3")
-                                      .arg(bids.size())
-                                      .arg(asks.size())
-                                      .arg(q.symbol));
-                emit orderbook_fetched(account_id_, bids, asks, spread, spread_pct, bid_orders, ask_orders);
-                emit orderbook_for_symbol(account_id_, q.symbol, bids, asks, spread, spread_pct, bid_orders,
-                                          ask_orders);
             }
+            return codes;
+        },
+        [this](const QMap<QString, QString>& codes) {
+            if (!codes.isEmpty())
+                emit condition_codes_fetched(account_id_, codes);
         });
-        connect(zws, &ZerodhaWebSocket::connected, this, [this]() {
-            LOG_INFO(ADS_TAG, QString("Zerodha WS connected for %1").arg(account_id_));
-            ws_permission_denied_ = false; // streaming is permitted after all
-            emit connection_state_changed(account_id_, ConnectionState::Connected);
-            ws_resubscribe(); // resolves current symbols → tokens and subscribes
-        });
-        connect(zws, &ZerodhaWebSocket::disconnected, this,
-                [this]() { emit connection_state_changed(account_id_, ConnectionState::Disconnected); });
-        connect(zws, &ZerodhaWebSocket::error_occurred, this, [this](const QString& e) {
-            LOG_ERROR(ADS_TAG, QString("Zerodha WS error: %1").arg(e));
-            // A 403/Forbidden on the KiteTicker handshake is a permission verdict,
-            // not a transient network error: Kite refuses the streaming socket when
-            // the API key has no active Kite Connect (market-data) subscription —
-            // even though the *same* access_token authenticates the REST account
-            // APIs (profile/holdings 200, /quote and ws.kite.trade 403). The retry
-            // loop is futile and otherwise leaves the user staring at blank quote
-            // tables, so surface the cause once via the account's Error state.
-            if (!ws_permission_denied_ &&
-                (e.contains(QStringLiteral("403")) || e.contains(QStringLiteral("Forbidden"), Qt::CaseInsensitive))) {
-                ws_permission_denied_ = true;
-                QPointer<AccountDataStream> self = this;
-                QMetaObject::invokeMethod(
-                    this,
-                    [self]() {
-                        if (!self)
-                            return;
-                        const QString msg =
-                            QStringLiteral("Live market data unavailable — Kite refused the streaming "
-                                           "connection (403). This Kite API key has no active Kite Connect "
-                                           "subscription. Account data still works; live quotes and "
-                                           "streaming require an active Kite Connect plan for this key.");
-                        AccountManager::instance().set_connection_state(self->account_id_, ConnectionState::Error, msg);
-                        LOG_WARN(ADS_TAG, QString("Zerodha streaming denied (403) for %1 — no Kite "
-                                                  "Connect market-data subscription for this API key")
-                                              .arg(self->account_id_));
-                        emit self->connection_state_changed(self->account_id_, ConnectionState::Error);
-                    },
-                    Qt::QueuedConnection);
-                return;
-            }
-            check_token_expiry(e);
-        });
-        zws->open();
-        return;
-    }
-
-    // ── Phase 2 broker WebSocket adapters (shared BrokerWebSocketBase) ─────────
-    // Helper: collect the current selected + watchlist symbols (deduped).
-    auto current_symbols = [this]() {
-        QStringList syms;
-        if (!selected_symbol_.isEmpty())
-            syms.append(selected_symbol_);
-        for (const QString& s : subscribed_symbols()) {
-            if (!syms.contains(s))
-                syms.append(s);
-        }
-        syms.removeDuplicates();
-        return syms;
-    };
-    // Helper: resolve symbols → numeric instrument tokens via InstrumentService
-    // for this broker. Symbols that don't resolve are skipped.
-    auto resolve_tokens = [this](const QStringList& syms) {
-        QVector<qint64> tokens;
-        auto& svc = InstrumentService::instance();
-        for (const auto& s : syms) {
-            const QString exch =
-                (s == selected_symbol_ && !selected_exchange_.isEmpty()) ? selected_exchange_ : QStringLiteral("NSE");
-            auto tok = svc.instrument_token(s, exch, broker_id_);
-            if (tok.has_value())
-                tokens.append(*tok);
-        }
-        return tokens;
-    };
-
-    if (broker_id_ == "upstox") {
-        auto creds = AccountManager::instance().load_credentials(account_id_);
-        if (creds.access_token.isEmpty()) {
-            ads_log_not_signed_in(broker_id_, account_id_);
-            return;
-        }
-        auto* uws = new UpstoxWebSocket(creds.access_token, this);
-        ws_ = uws;
-        wire_base_ws(uws);
-        connect(uws, &UpstoxWebSocket::connected, this, [this, current_symbols, resolve_tokens]() {
-            LOG_INFO(ADS_TAG, QString("Upstox WS connected for %1").arg(account_id_));
-            if (auto* w = qobject_cast<UpstoxWebSocket*>(ws_))
-                w->subscribe(resolve_tokens(current_symbols()));
-        });
-        uws->open();
-        return;
-    }
-
-    if (broker_id_ == "dhan") {
-        auto creds = AccountManager::instance().load_credentials(account_id_);
-        if (creds.access_token.isEmpty() || creds.api_key.isEmpty()) {
-            ads_log_not_signed_in(broker_id_, account_id_);
-            return;
-        }
-        auto* dws = new DhanWebSocket(creds.access_token, creds.api_key, this);
-        ws_ = dws;
-        wire_base_ws(dws);
-        connect(dws, &DhanWebSocket::connected, this, [this, current_symbols, resolve_tokens]() {
-            LOG_INFO(ADS_TAG, QString("Dhan WS connected for %1").arg(account_id_));
-            if (auto* w = qobject_cast<DhanWebSocket*>(ws_))
-                w->subscribe(resolve_tokens(current_symbols()));
-        });
-        dws->open();
-        return;
-    }
-
-    if (broker_id_ == "kotak") {
-        auto creds = AccountManager::instance().load_credentials(account_id_);
-        const QStringList parts = creds.access_token.split(":::");
-        if (parts.size() < 4) {
-            LOG_WARN(ADS_TAG, QString("Kotak WS: malformed token for %1").arg(account_id_));
-            return;
-        }
-        // Packed: "trading_token:::trading_sid:::base_url:::access_token[:::server_id]"
-        const QString auth_token = parts.value(0); // JWT → "Authorization"
-        const QString sid = parts.value(1);        // redis session → "Sid"
-        const QString access_tok = parts.value(3);
-        const QString server_id = parts.value(4);
-        if (auth_token.isEmpty() || sid.isEmpty()) {
-            ads_log_not_signed_in(broker_id_, account_id_);
-            return;
-        }
-        auto* kws = new KotakWebSocket(auth_token, sid, server_id, access_tok, this);
-        ws_ = kws;
-        wire_base_ws(kws);
-        connect(kws, &KotakWebSocket::connected, this, [this, current_symbols, resolve_tokens]() {
-            LOG_INFO(ADS_TAG, QString("Kotak WS connected for %1").arg(account_id_));
-            if (auto* w = qobject_cast<KotakWebSocket*>(ws_)) {
-                if (!selected_exchange_.isEmpty())
-                    w->set_default_exchange(selected_exchange_);
-                w->subscribe(resolve_tokens(current_symbols()));
-            }
-        });
-        kws->open();
-        return;
-    }
-
-    if (broker_id_ == "iifl") {
-        auto creds = AccountManager::instance().load_credentials(account_id_);
-        // access_token packed as "trade_token:::feed_token"; feed token is for market data.
-        const QStringList parts = creds.access_token.split(":::");
-        const QString market_token = parts.size() >= 2 ? parts.value(1) : creds.access_token;
-        if (market_token.isEmpty() || creds.user_id.isEmpty()) {
-            ads_log_not_signed_in(broker_id_, account_id_);
-            return;
-        }
-        auto* iws = new IIFLWebSocket(market_token, creds.user_id, this);
-        ws_ = iws;
-        wire_base_ws(iws);
-        connect(iws, &IIFLWebSocket::connected, this, [this, current_symbols, resolve_tokens]() {
-            LOG_INFO(ADS_TAG, QString("IIFL WS connected for %1").arg(account_id_));
-            if (auto* w = qobject_cast<IIFLWebSocket*>(ws_)) {
-                if (!selected_exchange_.isEmpty())
-                    w->set_default_exchange(selected_exchange_);
-                w->subscribe(resolve_tokens(current_symbols()));
-            }
-        });
-        iws->open();
-        return;
-    }
-
-    if (broker_id_ == "fivepaisa") {
-        auto creds = AccountManager::instance().load_credentials(account_id_);
-        // client_code = 3rd ":::" part of ApiKey ("app_key:::user_id:::client_id"),
-        // falling back to user_id when absent.
-        const QStringList key_parts = creds.api_key.split(":::");
-        QString client_code = key_parts.size() >= 3 ? key_parts.value(2) : QString();
-        if (client_code.isEmpty())
-            client_code = creds.user_id;
-        if (creds.access_token.isEmpty() || client_code.isEmpty()) {
-            ads_log_not_signed_in(broker_id_, account_id_);
-            return;
-        }
-        auto* fws = new FivePaisaWebSocket(creds.access_token, client_code, this);
-        ws_ = fws;
-        wire_base_ws(fws);
-        connect(fws, &FivePaisaWebSocket::connected, this, [this, current_symbols, resolve_tokens]() {
-            LOG_INFO(ADS_TAG, QString("5Paisa WS connected for %1").arg(account_id_));
-            if (auto* w = qobject_cast<FivePaisaWebSocket*>(ws_))
-                w->subscribe(resolve_tokens(current_symbols()));
-        });
-        fws->open();
-        return;
-    }
-
-    if (broker_id_ == "aliceblue") {
-        auto creds = AccountManager::instance().load_credentials(account_id_);
-        // client_id stored in user_id; session JWT in access_token.
-        if (creds.user_id.isEmpty() || creds.access_token.isEmpty()) {
-            ads_log_not_signed_in(broker_id_, account_id_);
-            return;
-        }
-        auto* aws = new AliceBlueWebSocket(creds.user_id, creds.access_token, this);
-        ws_ = aws;
-        wire_base_ws(aws);
-        connect(aws, &AliceBlueWebSocket::connected, this, [this, current_symbols, resolve_tokens]() {
-            LOG_INFO(ADS_TAG, QString("AliceBlue WS connected for %1").arg(account_id_));
-            if (auto* w = qobject_cast<AliceBlueWebSocket*>(ws_)) {
-                if (!selected_exchange_.isEmpty())
-                    w->set_default_exchange(selected_exchange_);
-                w->subscribe(resolve_tokens(current_symbols()));
-            }
-        });
-        aws->open();
-        return;
-    }
-
-    if (broker_id_ == "shoonya") {
-        auto creds = AccountManager::instance().load_credentials(account_id_);
-        // user_id = uid/actid; access_token = susertoken (sent verbatim).
-        if (creds.user_id.isEmpty() || creds.access_token.isEmpty()) {
-            ads_log_not_signed_in(broker_id_, account_id_);
-            return;
-        }
-        auto* sws = new ShoonyaWebSocket(creds.user_id, creds.user_id, creds.access_token, this);
-        ws_ = sws;
-        wire_base_ws(sws);
-        connect(sws, &ShoonyaWebSocket::connected, this, [this, current_symbols, resolve_tokens]() {
-            LOG_INFO(ADS_TAG, QString("Shoonya WS connected for %1").arg(account_id_));
-            if (auto* w = qobject_cast<ShoonyaWebSocket*>(ws_)) {
-                if (!selected_exchange_.isEmpty())
-                    w->set_default_exchange(selected_exchange_);
-                w->subscribe(resolve_tokens(current_symbols()));
-            }
-        });
-        sws->open();
-        return;
-    }
-
-    if (broker_id_ == "motilal") {
-        auto creds = AccountManager::instance().load_credentials(account_id_);
-        if (creds.api_key.isEmpty()) {
-            ads_log_not_signed_in(broker_id_, account_id_);
-            return;
-        }
-        // Motilal has no streaming socket — MotilalPoller polls quotes by symbol.
-        auto* mp = new MotilalPoller(creds, this);
-        ws_ = mp;
-        wire_base_ws(mp);
-        connect(mp, &MotilalPoller::connected, this, [this, current_symbols]() {
-            LOG_INFO(ADS_TAG, QString("Motilal poller started for %1").arg(account_id_));
-            if (auto* w = qobject_cast<MotilalPoller*>(ws_))
-                w->subscribe(current_symbols());
-        });
-        mp->open();
-        return;
-    }
-
-    if (broker_id_ == "icicidirect") {
-        auto creds = AccountManager::instance().load_credentials(account_id_);
-        // access_token = base64("user_id:session_key") from the Breeze session flow.
-        if (creds.access_token.isEmpty()) {
-            ads_log_not_signed_in(broker_id_, account_id_);
-            return;
-        }
-        auto* iws = new IciciDirectWebSocket(creds.access_token, creds.user_id, this);
-        ws_ = iws;
-        wire_base_ws(iws);
-        connect(iws, &IciciDirectWebSocket::connected, this, [this, current_symbols, resolve_tokens]() {
-            LOG_INFO(ADS_TAG, QString("ICICI WS connected for %1").arg(account_id_));
-            if (auto* w = qobject_cast<IciciDirectWebSocket*>(ws_))
-                w->subscribe(resolve_tokens(current_symbols()));
-        });
-        iws->open();
-        return;
-    }
-
-    if (broker_id_ != "angelone")
-        return;
-
-    auto creds = AccountManager::instance().load_credentials(account_id_);
-    if (creds.api_key.isEmpty() || creds.additional_data.isEmpty())
-        return;
-
-    auto doc = QJsonDocument::fromJson(creds.additional_data.toUtf8());
-    if (!doc.isObject())
-        return;
-    auto obj = doc.object();
-    const QString feed_token = obj.value("feed_token").toString();
-    const QString client_code = obj.value("client_code").toString();
-    if (feed_token.isEmpty() || client_code.isEmpty()) {
-        ads_log_not_signed_in(broker_id_, account_id_);
-        return;
-    }
-
-    auto* aows = new AngelOneWebSocket(creds.api_key, client_code, feed_token, this);
-    ws_ = aows;
-    connect(aows, &AngelOneWebSocket::tick_received, this, [this](const AoTick& tick) {
-        // SmartStream ticks carry a token string (and the adapter may set
-        // tick.symbol). Resolve to a normalised symbol, preferring the adapter's
-        // value, else the master lookup. Drop unresolved / non-positive ticks.
-        QString sym = tick.symbol;
-        if (sym.isEmpty()) {
-            bool ok = false;
-            const quint32 tok = tick.token.toUInt(&ok);
-            if (ok) {
-                auto inst = InstrumentService::instance().find_by_token(tok, broker_id_);
-                if (inst.has_value())
-                    sym = inst->symbol;
-            }
-        }
-        if (sym.isEmpty() || tick.ltp <= 0.0)
-            return;
-        ++ws_tick_count_;
-        BrokerQuote q;
-        q.symbol = sym;
-        q.ltp = tick.ltp;
-        q.open = tick.open;
-        q.high = tick.high;
-        q.low = tick.low;
-        q.close = tick.close;
-        q.volume = static_cast<double>(tick.volume);
-        q.change = tick.close > 0 ? tick.ltp - tick.close : 0.0;
-        q.change_pct = tick.close > 0 ? (tick.ltp - tick.close) / tick.close * 100.0 : 0.0;
-        q.oi = tick.oi;
-        q.timestamp = tick.exchange_timestamp.isValid() ? tick.exchange_timestamp.toMSecsSinceEpoch() : 0;
-        quote_cache_[q.symbol] = q;
-        emit quote_updated(account_id_, q.symbol, q);
-    });
-    connect(aows, &AngelOneWebSocket::connected, this, [this]() {
-        LOG_INFO(ADS_TAG, QString("AngelOne WS connected for %1").arg(account_id_));
-        emit connection_state_changed(account_id_, ConnectionState::Connected);
-        ws_resubscribe(); // resolves current symbols → {token, exchange_type} and subscribes
-    });
-    connect(aows, &AngelOneWebSocket::disconnected, this,
-            [this]() { emit connection_state_changed(account_id_, ConnectionState::Disconnected); });
-    connect(aows, &AngelOneWebSocket::error_occurred, this, [this](const QString& e) {
-        LOG_ERROR(ADS_TAG, QString("AngelOne WS error: %1").arg(e));
-        check_token_expiry(e);
-    });
-    aows->open();
-}
-
-void AccountDataStream::ws_teardown() {
-    if (!ws_)
-        return;
-    // The WS object will be an AngelOneWebSocket — call close and deleteLater
-    QMetaObject::invokeMethod(ws_, "close");
-    ws_->deleteLater();
-    ws_ = nullptr;
-}
-
-bool AccountDataStream::ws_active() const {
-    if (!ws_)
-        return false;
-    if (auto* fws = qobject_cast<FyersWebSocket*>(ws_))
-        return fws->is_connected() && ws_tick_count_ > 0;
-    if (auto* aws = qobject_cast<AlpacaWebSocket*>(ws_))
-        return aws->is_connected() && ws_tick_count_ > 0;
-    if (auto* zws = qobject_cast<ZerodhaWebSocket*>(ws_))
-        return zws->is_connected() && ws_tick_count_ > 0;
-    if (auto* aows = qobject_cast<AngelOneWebSocket*>(ws_))
-        return aows->is_connected() && ws_tick_count_ > 0;
-    if (auto* b = qobject_cast<BrokerWebSocketBase*>(ws_))
-        return b->is_connected() && ws_tick_count_ > 0;
-    return false;
-}
-
-bool AccountDataStream::ws_connected() const {
-    // Like ws_active() but without the tick-count requirement — used to decide
-    // whether a (re)subscribe can be sent right now.
-    if (!ws_)
-        return false;
-    if (auto* fws = qobject_cast<FyersWebSocket*>(ws_))
-        return fws->is_connected();
-    if (auto* aws = qobject_cast<AlpacaWebSocket*>(ws_))
-        return aws->is_connected();
-    if (auto* zws = qobject_cast<ZerodhaWebSocket*>(ws_))
-        return zws->is_connected();
-    if (auto* aows = qobject_cast<AngelOneWebSocket*>(ws_))
-        return aows->is_connected();
-    if (auto* b = qobject_cast<BrokerWebSocketBase*>(ws_))
-        return b->is_connected();
-    return false;
-}
-
-void AccountDataStream::ws_resubscribe() {
-    if (auto* fws = qobject_cast<FyersWebSocket*>(ws_)) {
-        auto to_fyers = [](const QString& sym) {
-            // Mirror the connect-handler mapping: strip any exchange prefix and
-            // route F&O options onto Fyers' "NSE:" segment (handles the paper
-            // "NFO:...CE" prefix too), equities to "NSE:<sym>-EQ".
-            QString core = sym;
-            const int colon = core.indexOf(QLatin1Char(':'));
-            if (colon >= 0)
-                core = core.mid(colon + 1);
-            if (is_fyers_fno_symbol(core))
-                return QStringLiteral("NSE:") + core;
-            if (colon >= 0)
-                return sym;
-            return QStringLiteral("NSE:") + core + QStringLiteral("-EQ");
-        };
-        QStringList fyers_symbols;
-        if (!selected_symbol_.isEmpty())
-            fyers_symbols.append(to_fyers(selected_symbol_));
-        for (const QString& s : subscribed_symbols())
-            fyers_symbols.append(to_fyers(s));
-        fyers_symbols.removeDuplicates();
-        {
-            QStringList fno;
-            for (const auto& s : fyers_symbols)
-                if (is_fyers_fno_symbol(s.section(QLatin1Char(':'), -1)))
-                    fno << s;
-            LOG_DEBUG(ADS_TAG, QString("[ws_resubscribe] consumers=%1 → %2 fyers syms (F&O: [%3])")
-                                   .arg(subscribed_symbols().size())
-                                   .arg(fyers_symbols.size())
-                                   .arg(fno.join(',')));
-        }
-        fws->set_subscriptions(fyers_symbols);
-    }
-
-    if (auto* aws = qobject_cast<AlpacaWebSocket*>(ws_)) {
-        QStringList symbols;
-        if (!selected_symbol_.isEmpty())
-            symbols.append(selected_symbol_);
-        for (const QString& s : subscribed_symbols()) {
-            if (!symbols.contains(s))
-                symbols.append(s);
-        }
-        aws->set_subscriptions(symbols);
-    }
-
-    // Zerodha KiteTicker — resolve current symbols → numeric instrument tokens.
-    if (auto* zws = qobject_cast<ZerodhaWebSocket*>(ws_)) {
-        QStringList symbols;
-        if (!selected_symbol_.isEmpty())
-            symbols.append(selected_symbol_);
-        for (const QString& s : subscribed_symbols())
-            if (!symbols.contains(s))
-                symbols.append(s);
-        symbols.removeDuplicates();
-        QVector<quint32> tokens;
-        auto& svc = InstrumentService::instance();
-        for (const auto& s : symbols) {
-            const QString exch =
-                (s == selected_symbol_ && !selected_exchange_.isEmpty()) ? selected_exchange_ : QStringLiteral("NSE");
-            auto tok = svc.instrument_token(s, exch, broker_id_);
-            if (tok.has_value() && *tok > 0)
-                tokens.append(static_cast<quint32>(*tok));
-        }
-        // Subscribe the selected symbol in "full" mode (5-level depth for the order
-        // book); every other symbol stays "quote" (lighter, no depth) for latency.
-        quint32 sel_token = 0;
-        if (!selected_symbol_.isEmpty()) {
-            const QString exch = selected_exchange_.isEmpty() ? QStringLiteral("NSE") : selected_exchange_;
-            auto t = svc.instrument_token(selected_symbol_, exch, broker_id_);
-            if (t.has_value() && *t > 0)
-                sel_token = static_cast<quint32>(*t);
-        }
-        zws->set_full_mode_token(sel_token);
-        zws->set_subscriptions(tokens);
-        return;
-    }
-
-    // Angel One SmartStream — resolve symbols → {token string, exchange segment}.
-    if (auto* aows = qobject_cast<AngelOneWebSocket*>(ws_)) {
-        QStringList symbols;
-        if (!selected_symbol_.isEmpty())
-            symbols.append(selected_symbol_);
-        for (const QString& s : subscribed_symbols())
-            if (!symbols.contains(s))
-                symbols.append(s);
-        symbols.removeDuplicates();
-        QVector<AngelOneWebSocket::Subscription> subs;
-        auto& svc = InstrumentService::instance();
-        for (const auto& s : symbols) {
-            const QString exch =
-                (s == selected_symbol_ && !selected_exchange_.isEmpty()) ? selected_exchange_ : QStringLiteral("NSE");
-            auto tok = svc.instrument_token(s, exch, broker_id_);
-            if (tok.has_value() && *tok > 0)
-                subs.append({QString::number(*tok), ao_exchange_type(exch)});
-        }
-        aows->set_subscriptions(subs);
-        return;
-    }
-
-    // Generic Phase 2 adapters (shared BrokerWebSocketBase). Rebuild the symbol
-    // set wholesale: drop existing subscriptions, then subscribe the current set.
-    if (auto* b = qobject_cast<BrokerWebSocketBase*>(ws_)) {
-        QStringList symbols;
-        if (!selected_symbol_.isEmpty())
-            symbols.append(selected_symbol_);
-        for (const QString& s : subscribed_symbols()) {
-            if (!symbols.contains(s))
-                symbols.append(s);
-        }
-        symbols.removeDuplicates();
-
-        // Motilal polls by symbol — feed it the symbol list directly.
-        if (auto* mp = qobject_cast<MotilalPoller*>(ws_)) {
-            mp->subscribe(symbols);
-            return;
-        }
-
-        // Token-based adapters: resolve symbols → instrument tokens.
-        QVector<qint64> tokens;
-        auto& svc = InstrumentService::instance();
-        for (const auto& s : symbols) {
-            const QString exch =
-                (s == selected_symbol_ && !selected_exchange_.isEmpty()) ? selected_exchange_ : QStringLiteral("NSE");
-            auto tok = svc.instrument_token(s, exch, broker_id_);
-            if (tok.has_value())
-                tokens.append(*tok);
-        }
-        b->unsubscribe();
-        b->subscribe(tokens);
-    }
 }
 
 } // namespace fincept::trading

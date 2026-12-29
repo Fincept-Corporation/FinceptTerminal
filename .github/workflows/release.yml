@@ -555,11 +555,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Write-Host "::error::AzureSignTool install failed"; exit 1 }
           $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
 
-          # Our own build outputs. Qt's DLLs keep their upstream signatures (or
-          # lack thereof); re-signing third-party binaries buys nothing and
-          # would slow the job by minutes.
-          $targets = @('build/Release/FinceptTerminal.exe')
-          if (Test-Path 'build/Release/qgeoview.dll') { $targets += 'build/Release/qgeoview.dll' }
+          # Every bundled binary that has no signature yet: our own outputs plus the
+          # vcpkg OpenSSL DLLs and yt-dlp. Smart App Control refuses to load an
+          # unsigned DLL even into a signed exe (#424). Binaries that arrive signed
+          # (Qt, the VC++ runtime) keep their upstream signature.
+          function Get-UnsignedBinary {
+            Get-ChildItem 'build/Release' -Recurse -File -Include *.exe, *.dll |
+              Where-Object { (Get-AuthenticodeSignature -LiteralPath $_.FullName).Status -eq 'NotSigned' } |
+              ForEach-Object { $_.FullName }
+          }
+          $targets = @(Get-UnsignedBinary)
 
           foreach ($t in $targets) {
             Write-Host "Signing $t"
@@ -569,6 +574,8 @@ jobs:
               -tr $ts -td sha256 -fd sha256 -v $t
             if ($LASTEXITCODE -ne 0) { Write-Host "::error::Signing failed for $t"; exit 1 }
           }
+          $left = @(Get-UnsignedBinary)
+          if ($left) { Write-Host "::error::Still unsigned: $($left -join ', ')"; exit 1 }
           "FINCEPT_SIGNED=1" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       # ── Generate Installer ────────────────────────────────────────────────
@@ -1049,7 +1056,7 @@ jobs:
           install -d -m 755 "${DOC}"
           {
             echo "Fincept Terminal Community (${LAUNCHER})"
-            echo "Copyright (C) Fincept Corporation <support@fincept.in>"
+            echo "Copyright (C) Fincept Corporation <support@finceptterminal.ai>"
             echo "Source: https://github.com/Fincept-Corporation/FinceptTerminal"
             echo
             echo "Licensed under the GNU Affero General Public License, version 3 or later"
@@ -1059,7 +1066,7 @@ jobs:
             echo
             cat ../LICENSE
           } >"${DOC}/copyright"
-          printf '%s (%s) stable; urgency=medium\n\n  * Release %s; notes on the GitHub release page.\n\n -- Fincept Corporation <support@fincept.in>  %s\n' \
+          printf '%s (%s) stable; urgency=medium\n\n  * Release %s; notes on the GitHub release page.\n\n -- Fincept Corporation <support@finceptterminal.ai>  %s\n' \
             "${LAUNCHER}" "${VERSION}" "${VERSION}" "$(git log -1 --format=%cD)" | gzip -9n >"${DOC}/changelog.gz"
           install -D -m 644 packaging/linux/deb/lintian-overrides "${ROOT}/usr/share/lintian/overrides/${LAUNCHER}"
 
@@ -1201,7 +1208,7 @@ jobs:
             echo "Package: fincept-terminal-community"
             echo "Version: ${VERSION}"
             echo "Architecture: amd64"
-            echo "Maintainer: Fincept Corporation <support@fincept.in>"
+            echo "Maintainer: Fincept Corporation <support@finceptterminal.ai>"
             echo "Installed-Size: ${INSTALLED_SIZE}"
             echo "Depends: $(cat build/pkg-depends.txt)"
             # PortAudio: voice input (the sounddevice wheel does not bundle it on

@@ -541,7 +541,7 @@ void test_paper_basket_flow() {
         return;
 
     // build_basket_request (live broker helper): one NFO market order per leg.
-    const auto basket = build_basket_request(legs, QStringLiteral("NRML"));
+    const auto basket = build_basket_request(legs, QStringLiteral("NRML")).request;
     check(basket.orders.size() == 2 && basket.orders[0].exchange == QStringLiteral("NFO") &&
               basket.orders[0].side == OrderSide::Buy && basket.orders[1].side == OrderSide::Sell &&
               basket.orders[0].product_type == ProductType::Margin,
@@ -632,13 +632,19 @@ void test_fno_leg_marks_and_persistence() {
     if (back.size() == 2) {
         check(back[0].symbol == ce.symbol && back[0].instrument_token == 1004 && back[0].is_call &&
                   back[0].side_sign == 1 && qFuzzyCompare(back[0].quantity, 50.0) &&
-                  qFuzzyCompare(back[0].entry_price, 104.0) && qFuzzyCompare(back[0].current_price, 104.0) &&
-                  back[0].unrealized_pnl == 0.0,
-              "CE leg round-trips (current_price=entry, unrealized=0 on restore)");
+                  qFuzzyCompare(back[0].entry_price, 104.0) && qFuzzyCompare(back[0].current_price, 130.0) &&
+                  qFuzzyCompare(back[0].unrealized_pnl, 1300.0),
+              "CE leg round-trips at its last mark (130, unrealized 1300)");
         check(back[1].instrument_token == 2004 && !back[1].is_call && back[1].side_sign == -1 &&
-                  qFuzzyCompare(back[1].entry_price, 94.0),
-              "PE leg round-trips (token, is_call=false, side_sign=-1)");
+                  qFuzzyCompare(back[1].entry_price, 94.0) && qFuzzyCompare(back[1].unrealized_pnl, 700.0),
+              "PE leg round-trips (token, is_call=false, side_sign=-1, unrealized 700)");
     }
+    // A row saved without a mark starts at the entry price, with no P&L.
+    QJsonObject no_mark = leg_positions_to_json({ce}).first().toObject();
+    no_mark.remove("mark");
+    const auto old_row = leg_positions_from_json(QJsonArray{no_mark});
+    check(old_row.size() == 1 && qFuzzyCompare(old_row[0].current_price, 104.0) && old_row[0].unrealized_pnl == 0.0,
+          "a leg stored without a mark restores at its entry price");
 
     // ── leg_marks_from_chain: match by token, return symbol->LTP ─────────────────
     const auto chain = make_synthetic_chain(); // CE 1004 ltp=104, PE 2004 ltp=94

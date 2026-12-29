@@ -59,6 +59,30 @@ using namespace fincept::screens::crypto;
 
 static const QString TAG = "CryptoTrading";
 
+namespace {
+/// What the pill next to the pair says about the live stream.
+enum class FeedPill : int { Offline = 0, Live, Connecting, Stalled };
+
+QString feed_pill_text(int state) {
+    switch (static_cast<FeedPill>(state)) {
+        case FeedPill::Live:
+            return CryptoTradingScreen::tr("LIVE");
+        case FeedPill::Stalled:
+            return CryptoTradingScreen::tr("STALLED");
+        case FeedPill::Offline:
+            return CryptoTradingScreen::tr("OFFLINE");
+        case FeedPill::Connecting:
+            break;
+    }
+    return CryptoTradingScreen::tr("CONNECTING"); // also before the first look (-1)
+}
+
+QString feed_pill_tooltip() {
+    return CryptoTradingScreen::tr("Live price stream. LIVE: prices are arriving. CONNECTING: not yet. STALLED: the "
+                                   "stream is up but no prices arrive. OFFLINE: there is no stream.");
+}
+} // namespace
+
 CryptoTradingScreen::CryptoTradingScreen(QWidget* parent) : QWidget(parent) {
     LOG_DEBUG(TAG, "Constructing CryptoTradingScreen");
     setup_ui();
@@ -66,6 +90,17 @@ CryptoTradingScreen::CryptoTradingScreen(QWidget* parent) : QWidget(parent) {
     // The header search box's "buy 0.5 btc": prefill this window's ticket (never sent).
     EventBus::instance().subscribe(this, QStringLiteral("crypto.open_order_ticket"),
                                    [this](const QVariantMap& d) { on_external_order_ticket(d); });
+    // Published on whatever thread the paper engine marked the position on.
+    EventBus::instance().subscribe(this, QStringLiteral("paper_trading.liquidated"),
+                                   [self = QPointer<CryptoTradingScreen>(this)](const QVariantMap& d) {
+                                       QMetaObject::invokeMethod(
+                                           qApp,
+                                           [self, d]() {
+                                               if (self)
+                                                   self->on_paper_liquidated(d);
+                                           },
+                                           Qt::QueuedConnection);
+                                   });
     LOG_DEBUG(TAG, "CryptoTradingScreen construction complete");
 }
 
@@ -260,7 +295,7 @@ void CryptoTradingScreen::setup_ui() {
     ws_status_ = new QLabel(tr("CONNECTING"));
     ws_status_->setObjectName("cryptoWsStatus");
     ws_status_->setProperty("ws", "connecting");
-    ws_status_->setToolTip(tr("WebSocket feed status — green=live, amber=connecting, red=offline (REST polling)"));
+    ws_status_->setToolTip(feed_pill_tooltip());
     cmd_layout->addWidget(ws_status_);
 
     // Why live prices are down, in words (ExchangeSession::ws_failed): a missing
@@ -330,6 +365,7 @@ void CryptoTradingScreen::setup_ui() {
     center_splitter->addWidget(chart_);
 
     bottom_panel_ = new CryptoBottomPanel(center_splitter);
+    bottom_panel_->set_exchange(exchange_id_);
     center_splitter->addWidget(bottom_panel_);
 
     center_splitter->setStretchFactor(0, 5); // chart 75%
@@ -375,6 +411,7 @@ void CryptoTradingScreen::setup_ui() {
     connect(watchlist_, &CryptoWatchlist::symbol_selected, this, &CryptoTradingScreen::on_symbol_selected);
     connect(watchlist_, &CryptoWatchlist::search_requested, this, &CryptoTradingScreen::on_search_requested);
     connect(order_entry_, &CryptoOrderEntry::order_submitted, this, &CryptoTradingScreen::on_order_submitted);
+    connect(order_entry_, &CryptoOrderEntry::ladder_submitted, this, &CryptoTradingScreen::on_ladder_submitted);
     // Leverage / margin mode reach the account only through APPLY + confirmation.
     connect(order_entry_, &CryptoOrderEntry::apply_leverage_requested, this, &CryptoTradingScreen::on_apply_leverage);
     connect(order_entry_, &CryptoOrderEntry::market_choice_requested, this, &CryptoTradingScreen::on_market_choice);
@@ -396,11 +433,12 @@ void CryptoTradingScreen::setup_ui() {
     });
 
     // ── Bottom panel designed states → their actions (none places or changes anything) ──
+    connect(bottom_panel_, &CryptoBottomPanel::symbol_requested, this, &CryptoTradingScreen::on_symbol_selected);
     connect(bottom_panel_, &CryptoBottomPanel::order_ticket_requested, this,
             [this]() { order_entry_->focus_quantity(); });
     connect(bottom_panel_, &CryptoBottomPanel::live_refresh_requested, this, [this]() {
         push_key_state();
-        refresh_live_data();
+        refresh_live_account();
     });
     connect(bottom_panel_, &CryptoBottomPanel::api_key_requested, this, &CryptoTradingScreen::on_api_clicked);
     connect(bottom_panel_, &CryptoBottomPanel::credentials_retry_requested, this, [this]() {
@@ -428,6 +466,7 @@ void CryptoTradingScreen::setup_ui() {
         chart_->clear();
         chart_symbol_.clear();
         pending_candles_.clear();
+        bottom_panel_->set_flow_candles({}, true);
         session()->set_ws_timeframe(tf);
         hub_subscribe_topics(); // re-point the OHLC subscription to the new tf
         async_fetch_candles(selected_symbol_, tf);
@@ -528,20 +567,89 @@ void CryptoTradingScreen::setup_timers() {
 void CryptoTradingScreen::update_clock() {
     clock_label_->setText(QDateTime::currentDateTime().toString("HH:mm:ss"));
 
-    // WS status pill — only restyle on state change. Setting a Qt property
-    // and re-polishing is cheaper than setStyleSheet (no CSS reparse) but
-    // still triggers a repaint, so we gate on edge transitions.
-    const int connected = session()->is_ws_connected() ? 1 : 0;
-    if (connected == last_ws_status_label_state_)
-        return;
-    last_ws_status_label_state_ = connected;
-    if (connected && ws_error_label_)
-        ws_error_label_->setVisible(false); // the stream is back: the failure no longer applies
+    show_feed_pill();
+}
 
-    ws_status_->setText(connected ? tr("LIVE") : tr("OFFLINE"));
-    ws_status_->setProperty("ws", connected ? "live" : "offline");
+void CryptoTradingScreen::show_feed_pill() {
+    auto* s = session();
+    if (!s || !ws_status_)
+        return;
+    const FeedPill pill = s->is_ws_connected()                     ? FeedPill::Live
+                          : !s->ws_stall_text().isEmpty()          ? FeedPill::Stalled
+                          : s->is_ws_active() || s->is_ws_wanted() ? FeedPill::Connecting // a dropped one is retried
+                                                                   : FeedPill::Offline;
+    // Only restyle on state change. Setting a Qt property and re-polishing is cheaper
+    // than setStyleSheet (no CSS reparse) but still triggers a repaint.
+    const int state = static_cast<int>(pill);
+    if (state == last_ws_status_label_state_)
+        return;
+    last_ws_status_label_state_ = state;
+    ws_status_->setText(feed_pill_text(state));
+    ws_status_->setProperty("ws", pill == FeedPill::Live         ? "live"
+                                  : pill == FeedPill::Connecting ? "connecting"
+                                                                 : "offline");
     ws_status_->style()->unpolish(ws_status_);
     ws_status_->style()->polish(ws_status_);
+}
+
+void CryptoTradingScreen::show_feed_message(const QString& message, const QString& severity, const QString& detail) {
+    if (ws_status_)
+        ws_status_->setToolTip(message.isEmpty() ? feed_pill_tooltip() : message);
+    if (!ws_error_label_)
+        return;
+    if (message.isEmpty()) {
+        ws_error_label_->setVisible(false);
+        return;
+    }
+    if (ws_error_label_->property("severity").toString() != severity) {
+        ws_error_label_->setProperty("severity", severity);
+        ws_error_label_->style()->unpolish(ws_error_label_);
+        ws_error_label_->style()->polish(ws_error_label_);
+    }
+    // Long reasons are elided in the bar; the tooltip carries the whole text.
+    const QFontMetrics fm(ws_error_label_->font());
+    const int max_px = std::max(240, fm.horizontalAdvance(QLatin1Char('M')) * 40);
+    ws_error_label_->setText(fm.elidedText(message, Qt::ElideRight, max_px));
+    ws_error_label_->setToolTip(detail.isEmpty() ? message : message + QLatin1Char('\n') + detail);
+    ws_error_label_->setVisible(true);
+}
+
+void CryptoTradingScreen::show_feed_notices() {
+    auto* s = session();
+    if (!s)
+        return;
+    const bool live = s->is_ws_connected();
+    const QString stall = s->ws_stall_text();
+    if (!live && stall.isEmpty())
+        return;              // connecting, or down for good: ws_failed says why
+    report_live_feed(stall); // chart, book, tape and depth chart
+    if (!live) {
+        show_feed_message(stall, QStringLiteral("error"), s->ws_stall_detail());
+        return;
+    }
+    // The price is live, but one of the pair's own channels stopped: its panel would
+    // otherwise show old levels, bars or prints under the word LIVE.
+    QStringList parts;
+    for (const QString& channel : s->ws_stale_channels()) {
+        if (channel == QLatin1String("orderbook")) {
+            const QString why =
+                tr("%1 has stopped updating the order book of %2.").arg(exchange_id_.toUpper(), selected_symbol_);
+            parts << tr("order book");
+            bottom_panel_->set_channel_feed_error(channel, why);
+            ob_feed_reported_ = false; // the next snapshot clears the notice
+            ob_pane_->feed_error(why, QString(), tr("Live order book unavailable"));
+        } else if (channel == QLatin1String("trades")) {
+            parts << tr("trades");
+            bottom_panel_->set_channel_feed_error(
+                channel, tr("%1 has stopped sending the trades of %2.").arg(exchange_id_.toUpper(), selected_symbol_));
+        } else if (channel == QLatin1String("ohlcv")) {
+            parts << tr("chart bars");
+            chart_->set_live_error(
+                tr("%1 has stopped sending the price bars of %2.").arg(exchange_id_.toUpper(), selected_symbol_));
+        }
+    }
+    show_feed_message(parts.isEmpty() ? QString() : tr("Not updating: %1").arg(parts.join(QStringLiteral(", "))),
+                      QStringLiteral("warning"));
 }
 
 void CryptoTradingScreen::changeEvent(QEvent* event) {
@@ -558,17 +666,12 @@ void CryptoTradingScreen::retranslateUi() {
     if (mode_btn_)
         mode_btn_->setText(trading_mode_ == crypto::TradingMode::Live ? tr("LIVE") : tr("PAPER"));
 
-    // WS status pill — re-apply the word matching the current state. -1 (unknown)
-    // maps to the connecting placeholder.
     if (ws_status_) {
-        if (last_ws_status_label_state_ == 1)
-            ws_status_->setText(tr("LIVE"));
-        else if (last_ws_status_label_state_ == 0)
-            ws_status_->setText(tr("OFFLINE"));
-        else
-            ws_status_->setText(tr("CONNECTING"));
-        ws_status_->setToolTip(tr("WebSocket feed status — green=live, amber=connecting, red=offline (REST polling)"));
+        ws_status_->setText(feed_pill_text(last_ws_status_label_state_));
+        ws_status_->setToolTip(feed_pill_tooltip());
     }
+    if (initialized_)
+        show_feed_notices(); // the reason, when there is one, in the new language
 
     // Transport hint — all exchanges stream via ws_stream.py (ccxt.pro).
     if (ws_transport_) {
@@ -720,23 +823,15 @@ void CryptoTradingScreen::connect_session_signals() {
         session_conn_owner_ = nullptr;
     }
     session_conn_owner_ = new QObject(this);
-    if (ws_error_label_)
-        ws_error_label_->setVisible(false);
+    show_feed_message(QString(), QString());
     auto* s = session();
     if (!s)
         return;
     QPointer<CryptoTradingScreen> self = this;
     connect(s, &ExchangeSession::ws_failed, session_conn_owner_, [self](const QString& ex, const QString& message) {
-        if (!self || ex != self->exchange_id_ || !self->ws_error_label_)
+        if (!self || ex != self->exchange_id_)
             return;
-        // Long reasons are elided in the bar; the tooltip carries the whole text.
-        const QFontMetrics fm(self->ws_error_label_->font());
-        const int max_px = std::max(240, fm.horizontalAdvance(QLatin1Char('M')) * 40);
-        self->ws_error_label_->setText(fm.elidedText(message, Qt::ElideRight, max_px));
-        self->ws_error_label_->setToolTip(message);
-        self->ws_error_label_->setVisible(true);
-        if (self->ws_status_)
-            self->ws_status_->setToolTip(message);
+        self->show_feed_message(message, QStringLiteral("error"));
         // The chart and the book say it too: an error page (RETRY) when they hold
         // nothing yet, a "live updates stopped" notice over what they show.
         self->report_live_feed(message);
@@ -744,13 +839,8 @@ void CryptoTradingScreen::connect_session_signals() {
     connect(s, &ExchangeSession::ws_state_changed, session_conn_owner_, [self](const QString& ex) {
         if (!self || ex != self->exchange_id_)
             return;
-        if (self->session()->is_ws_connected() && self->ws_error_label_) {
-            self->ws_error_label_->setVisible(false);
-            if (self->ws_status_)
-                self->ws_status_->setToolTip(
-                    tr("WebSocket feed status — green=live, amber=connecting, red=offline (REST polling)"));
-            self->report_live_feed(QString());
-        }
+        self->show_feed_pill();
+        self->show_feed_notices();
     });
 }
 
@@ -829,14 +919,6 @@ void CryptoTradingScreen::maybe_fetch_fees(bool force) {
 }
 
 void CryptoTradingScreen::init_exchange() {
-    auto& es = ExchangeService::instance();
-    // The facade's "current exchange" now only drives the paper-trading price
-    // feed; this screen's own calls go to session() (see the header).
-    es.set_exchange(exchange_id_);
-
-    if (!es.is_feed_running())
-        es.start_price_feed(5);
-
     auto* sess = session();
     connect_session_signals();
     order_entry_->set_venue(exchange_id_);
@@ -848,23 +930,15 @@ void CryptoTradingScreen::init_exchange() {
     // A stream the DataHub demand path started is taken over (its pairs are
     // folded into the launch list by start_ws).
     if (!(sess->is_ws_active() && !sess->is_ws_hub_owned())) {
-        const bool ws_spawned = sess->start_ws(selected_symbol_, watchlist_symbols_);
-        if (!ws_spawned) {
-            // WS failed to launch (bad paths, missing broker creds, etc.). Surface
-            // the state on the status label and keep REST polling so the screen
-            // still displays data via scripts.
-            LOG_ERROR(TAG, "WS stream failed to start — remaining on REST polling for " + exchange_id_);
-            if (ws_status_) {
-                ws_status_->setText(tr("OFFLINE"));
-                ws_status_->setProperty("ws", "offline");
-                ws_status_->style()->unpolish(ws_status_);
-                ws_status_->style()->polish(ws_status_);
-            }
-            last_ws_status_label_state_ = 0;
-        }
+        // Not launched (bad paths, missing broker creds, …): ws_failed has said why, the
+        // pill reads OFFLINE and one-shot requests still fill the panels.
+        if (!sess->start_ws(selected_symbol_, watchlist_symbols_))
+            LOG_ERROR(TAG, "WS stream failed to start for " + exchange_id_);
     } else {
         LOG_DEBUG(TAG, "WS already active for " + exchange_id_ + " — attaching to warm session");
+        show_feed_notices(); // it may have been stalled before this screen came to it
     }
+    show_feed_pill();
 
     // On an exchange switch the freshly-spawned ws_stream defaults to 1m OHLC;
     // if the chart is on a different timeframe, re-point the new stream to match.
@@ -882,10 +956,7 @@ void CryptoTradingScreen::init_exchange() {
 
 void CryptoTradingScreen::load_portfolio() {
     // pt_find_portfolio / pt_create_portfolio hit SQLite. Run on a worker so
-    // the UI thread isn't blocked on exchange-switch or cold boot. Capture the
-    // exchange id by value — if the user switches again before the worker
-    // returns, the result will be applied under the *new* id, which is fine
-    // because watch_symbol is called under the then-current selected_symbol_.
+    // the UI thread isn't blocked on exchange-switch or cold boot.
     QPointer<CryptoTradingScreen> self = this;
     const QString exch = exchange_id_;
     (void)QtConcurrent::run([self, exch]() {
@@ -934,12 +1005,11 @@ void CryptoTradingScreen::load_portfolio() {
             return;
         QMetaObject::invokeMethod(
             self,
-            [self, portfolio]() {
-                if (!self)
-                    return;
+            [self, exch, portfolio]() {
+                if (!self || self->exchange_id_ != exch)
+                    return; // switched again meanwhile: that exchange's own account is loading
                 self->portfolio_ = portfolio;
                 self->portfolio_id_ = portfolio.id;
-                ExchangeService::instance().watch_symbol(self->selected_symbol_, self->portfolio_id_);
                 self->refresh_portfolio();
             },
             Qt::QueuedConnection);

@@ -156,7 +156,10 @@ ArenaPanelGrid::ArenaPanelGrid(QWidget* parent) : QWidget(parent) {
     chat_stack_->addWidget(chat_empty_);
     positions_ = make_table({tr("Agent"), tr("Coin"), tr("Side"), tr("Qty"), tr("Entry"), tr("Lev"), tr("uPnL $")});
     trades_ = make_table({tr("Time"), tr("Agent"), tr("Coin"), tr("Action"), tr("Side"), tr("Qty"), tr("Price"),
-                          tr("Notional"), tr("Fee"), tr("rPnL"), tr("Status"), tr("Reason")});
+                          tr("Notional"), tr("Fee"), tr("rPnL before fees"), tr("Status"), tr("Reason")});
+    trades_->horizontalHeaderItem(9)->setToolTip(
+        tr("Result of the closed part: price difference less funding. Fees are not in it: opening and closing each "
+           "have theirs in the Fee column."));
     risk_ = make_table({tr("Agent"), tr("Status"), tr("Fails"), tr("Halt reason")});
     // Header-click sorting; no column until the user picks one (rows keep the
     // store's order: positions by agent, trades newest first).
@@ -357,7 +360,12 @@ void ArenaPanelGrid::refresh_positions() {
         num_cell(positions_, row, 3, fmtx::quantity(p.qty, 6), p.qty);
         num_cell(positions_, row, 4, fmtx::price(p.entry_price), p.entry_price);
         num_cell(positions_, row, 5, QStringLiteral("%1x").arg(p.leverage, 0, 'f', 1), p.leverage);
-        if (live)
+        if (live && acct.not_current.contains(p.coin)) {
+            auto* it =
+                num_cell(positions_, row, 6, QStringLiteral("≈ ") + fmtx::signed_money(upnl, QStringLiteral("USD")),
+                         upnl, pnl_color(upnl));
+            it->setToolTip(tr("No current price for %1. Shown at the last known price.").arg(p.coin));
+        } else if (live)
             num_cell(positions_, row, 6, fmtx::signed_money(upnl, QStringLiteral("USD")), upnl, pnl_color(upnl));
         else
             num_cell(positions_, row, 6, QStringLiteral("—"), 0.0, QColor(TEXT_SECONDARY()));

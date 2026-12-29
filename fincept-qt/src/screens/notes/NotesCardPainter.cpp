@@ -1,6 +1,7 @@
 // src/screens/notes/NotesCardPainter.cpp
 #include "screens/notes/NotesCardPainter.h"
 
+#include "ui/formatting/DateFormat.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
 
@@ -316,7 +317,7 @@ void paint_card(QPainter* p, const QRect& r, const NoteEntry& e, const CardMetri
     int y = r.top() + m.pad_v;
 
     // ── Line 1: pin, title, priority, age ───────────────────────────────────
-    const QString age = relative_time(e.updated_ms, now_ms);
+    const QString age = relative_time(e.updated_ms, now_ms, fincept::ui::formatting::display_zone());
     const int age_w = fm.horizontalAdvance(age);
     p->setFont(m.meta);
     p->setPen(ncp_token(colors::TEXT_TERTIARY));

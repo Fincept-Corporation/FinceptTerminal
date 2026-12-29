@@ -198,7 +198,7 @@ class TestKeySortProxy : public QObject {
         QCOMPARE(column1(p), QStringList({"A1", "A10", "a2"}));
     }
 
-    void proxy_key_provider_bypasses_data() {
+    void proxy_key_provider_bypasses_the_model() {
         KspModel m;
         m.keys = {QVariant(1), QVariant(2), QVariant(3)};
         m.names = {"x", "y", "z"};

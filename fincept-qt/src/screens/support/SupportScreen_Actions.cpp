@@ -9,6 +9,7 @@
 #include "auth/UserApi.h"
 #include "screens/support/SupportScreen.h"
 #include "screens/support/SupportScreen_internal.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/EmptyState.h"
 #include "ui/widgets/LoadingSkeleton.h"
@@ -242,7 +243,8 @@ void SupportScreen::rebuild_ticket_rows() {
             continue;
         if (!needle.isEmpty()) {
             const QString hay = (obj["subject"].toString() + ' ' + obj["category"].toString() + ' ' +
-                                 obj["ticket_number"].toString() + ' ' + obj["id"].toVariant().toString())
+                                 category_label(obj["category"].toString()) + ' ' + obj["ticket_number"].toString() +
+                                 ' ' + obj["id"].toVariant().toString())
                                     .toLower();
             if (!hay.contains(needle))
                 continue;
@@ -303,7 +305,7 @@ void SupportScreen::rebuild_ticket_rows() {
         QString date_str;
         const QDateTime dt = support_parse_utc(obj["created_at"].toString());
         if (dt.isValid())
-            date_str = dt.toString("d MMM yyyy");
+            date_str = ui::formatting::date(dt);
 
         auto* row_inner = new QWidget(this);
         row_inner->setStyleSheet("background:transparent;");
@@ -328,9 +330,9 @@ void SupportScreen::rebuild_ticket_rows() {
 
         auto* meta = new QHBoxLayout;
         meta->setSpacing(8);
-        meta->addWidget(lbl(obj["category"].toString().toLower().replace('_', ' '), ui::colors::TEXT_TERTIARY(), 10));
+        meta->addWidget(lbl(category_label(obj["category"].toString()), ui::colors::TEXT_TERTIARY(), 10));
         meta->addWidget(lbl("·", ui::colors::BORDER_MED(), 10));
-        meta->addWidget(lbl(priority.toLower(), priority_color(priority), 10));
+        meta->addWidget(lbl(priority_label(priority), priority_color(priority), 10));
         meta->addStretch();
         if (!date_str.isEmpty())
             meta->addWidget(lbl(date_str, ui::colors::TEXT_TERTIARY(), 9));
@@ -394,9 +396,9 @@ void SupportScreen::open_ticket(const QJsonObject& ticket) {
     detail_subject_lbl_->setText(ticket["subject"].toString());
     const QDateTime opened = support_parse_utc(ticket["created_at"].toString());
     detail_meta_lbl_->setText(tr("%1  ·  %2  ·  Opened %3")
-                                  .arg(ticket["category"].toString().toLower().replace('_', ' '),
-                                       ticket["priority"].toString().toLower(),
-                                       opened.isValid() ? opened.toString("d MMM yyyy  hh:mm") : QString()));
+                                  .arg(category_label(ticket["category"].toString()),
+                                       priority_label(ticket["priority"].toString()),
+                                       opened.isValid() ? ui::formatting::date_time(opened) : QString()));
     // The list endpoint carries no description; it arrives with the details.
     // Until then the description line is hidden and the conversation area shows
     // a skeleton (the reply replaces it).
@@ -481,13 +483,13 @@ void SupportScreen::load_ticket_details(int ticket_id) {
                     sender_type = mo["role"].toString();
                 const bool is_user = (sender_type == "user" || sender_type == "customer");
                 const QDateTime mdt = support_parse_utc(mo["created_at"].toString());
-                mcl->insertWidget(mcl->count() - 1,
-                                  support_message_bubble(self, is_user ? tr("You") : tr("Support Team"),
-                                                         // Staff replies in the palette's purple slot.
-                                                         is_user ? QString(ui::colors::CYAN())
-                                                                 : ui::colors::chart_color(2).name(),
-                                                         mdt.isValid() ? mdt.toString("d MMM yyyy  hh:mm") : QString(),
-                                                         mo["message"].toString()));
+                mcl->insertWidget(
+                    mcl->count() - 1,
+                    support_message_bubble(self, is_user ? tr("You") : tr("Support Team"),
+                                           // Staff replies in the palette's purple slot.
+                                           is_user ? QString(ui::colors::CYAN()) : ui::colors::chart_color(2).name(),
+                                           mdt.isValid() ? ui::formatting::date_time(mdt) : QString(),
+                                           mo["message"].toString()));
             }
             if (msgs.isEmpty()) {
                 ui::EmptyState::Spec none = ui::EmptyState::no_data_spec(
@@ -637,7 +639,7 @@ void SupportScreen::on_send_message() {
             }
             mcl->insertWidget(mcl->count() - 1,
                               support_message_bubble(self, tr("You"), ui::colors::CYAN(),
-                                                     QDateTime::currentDateTime().toString("d MMM yyyy  hh:mm"), msg));
+                                                     ui::formatting::date_time(QDateTime::currentDateTime()), msg));
             QPointer<SupportScreen> guard(self);
             QTimer::singleShot(50, self.data(), [guard]() {
                 if (guard && guard->detail_scroll_)

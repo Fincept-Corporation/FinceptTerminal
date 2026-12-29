@@ -202,7 +202,8 @@ struct LocalAgenticExecutor::Impl final : ILocalAgentListener {
         e.is_error = true;
         e.data["code"] = ready.code;
         emit q->event(id, e);
-        if ((r = find(id)) && !r->ended)
+        r = find(id);
+        if (r && !r->ended)
             end(r, RunStatus::Failed, partial_results(r), ready.message);
     }
 
@@ -232,24 +233,25 @@ struct LocalAgenticExecutor::Impl final : ILocalAgentListener {
     // ── Steps ────────────────────────────────────────────────────────────────
 
     /// The run's steps after a (re)plan: the first `keep` known steps as they are,
-    /// then the plan's steps from `from` on.
-    static QVector<RunStep> merged(const Run* r, const QVector<RunStep>& planned, int keep, int from) {
+    /// then the rest of the plan. The plan's first step is the run's step `offset`
+    /// (the steps that ran before a replacement plan was made).
+    static QVector<RunStep> merged(const Run* r, const QVector<RunStep>& planned, int keep, int offset) {
         QVector<RunStep> out;
         for (int i = 0; i < keep; ++i) {
             RunStep s;
             if (i < r->steps.size())
                 s = r->steps.at(i);
-            else if (i < planned.size())
-                s = planned.at(i);
+            else if (i >= offset && i - offset < planned.size())
+                s = planned.at(i - offset);
             else
-                break;
+                s.title = tr("Step %1").arg(i + 1); // ran under an earlier plan
             // Python holds a checkpoint for every step before `keep`: a step the
             // terminal never saw finish (it quit first) is done all the same.
             if (s.status != StepStatus::Done && s.status != StepStatus::Failed && s.status != StepStatus::Skipped)
                 s.status = StepStatus::Done;
             out.append(s);
         }
-        for (int j = std::max(0, from); j < planned.size(); ++j)
+        for (int j = std::max(0, keep - offset); j < planned.size(); ++j)
             out.append(planned.at(j));
         for (int i = 0; i < out.size(); ++i) {
             out[i].run_id = r->id;
@@ -262,7 +264,8 @@ struct LocalAgenticExecutor::Impl final : ILocalAgentListener {
         const QString id = r->id;
         r->steps = steps;
         emit q->plan_ready(id, steps);
-        if (!(r = find(id)) || r->ended)
+        r = find(id);
+        if (!r || r->ended)
             return;
         QStringList lines;
         for (const RunStep& s : steps)
@@ -320,11 +323,13 @@ struct LocalAgenticExecutor::Impl final : ILocalAgentListener {
                 d["remote_task_id"] = task_id;
                 d["verbose"] = true;
                 emit q->event(id, lae_event(RunEventKind::Status, tr("Local task %1").arg(task_id.left(8)), {}, d));
-                if (!(r = find(id)) || r->ended)
+                r = find(id);
+                if (!r || r->ended)
                     return;
             }
             send_pending_controls(r);
-            if (!(r = find(id)) || r->ended)
+            r = find(id);
+            if (!r || r->ended)
                 return;
         }
         on_event(r, ev.value(QStringLiteral("kind")).toString(), ev);
@@ -355,11 +360,14 @@ struct LocalAgenticExecutor::Impl final : ILocalAgentListener {
             return;
         }
         if (kind == QLatin1String("plan_ready")) {
-            const QVector<RunStep> planned = local_agent_plan_steps(ev.value(QStringLiteral("plan")).toObject());
+            const QJsonObject plan = ev.value(QStringLiteral("plan")).toObject();
+            const QVector<RunStep> planned = local_agent_plan_steps(plan);
             // A resumed task continues its saved plan at `from_step` (Python's step
-            // indexes are global): what ran before keeps its known result.
+            // indexes are global): what ran before keeps its known result. A plan made
+            // by a replan says how many steps ran before it.
             const int from = r->resume_from;
-            const QVector<RunStep> steps = merged(r, planned, from, from);
+            const int offset = std::max(0, plan.value(QStringLiteral("checkpoint_offset")).toInt());
+            const QVector<RunStep> steps = merged(r, planned, from, offset);
             log(id, QStringLiteral("plan: %1 step(s), from %2").arg(steps.size()).arg(from));
             publish_plan(r, steps, steps.size() == 1 ? tr("Plan: 1 step") : tr("Plan: %1 steps").arg(steps.size()));
             return;
@@ -367,11 +375,12 @@ struct LocalAgenticExecutor::Impl final : ILocalAgentListener {
         if (kind == QLatin1String("replanned")) {
             const QVector<RunStep> planned = local_agent_plan_steps(ev.value(QStringLiteral("plan")).toObject());
             const int keep = r->last_ended_step + 1; // the new plan continues after the step that ended
-            const QVector<RunStep> steps = merged(r, planned, keep, 0);
+            const QVector<RunStep> steps = merged(r, planned, keep, keep);
             const QString reason = ev.value(QStringLiteral("reason")).toString().trimmed();
             log(id, QStringLiteral("replanned: %1 step(s)").arg(steps.size()));
             publish_plan(r, steps, tr("Replanned: %1 steps").arg(steps.size()));
-            if (!(r = find(id)) || r->ended || reason.isEmpty())
+            r = find(id);
+            if (!r || r->ended || reason.isEmpty())
                 return;
             emit q->event(id, lae_event(RunEventKind::Note, tr("Why the plan changed"), reason));
             return;
@@ -379,10 +388,12 @@ struct LocalAgenticExecutor::Impl final : ILocalAgentListener {
         if (kind == QLatin1String("step_start")) {
             const int idx = ev.value(QStringLiteral("step_index")).toInt(-1);
             report_tokens(r, ev.value(QStringLiteral("budget")).toObject());
-            if (idx < 0 || !(r = find(id)) || r->ended)
+            r = find(id);
+            if (idx < 0 || !r || r->ended)
                 return;
             ensure_step(r, idx, ev.value(QStringLiteral("step")).toObject());
-            if (!(r = find(id)) || r->ended || idx >= r->steps.size())
+            r = find(id);
+            if (!r || r->ended || idx >= r->steps.size())
                 return;
             r->steps[idx].status = StepStatus::Running;
             emit q->step_changed(id, idx, StepStatus::Running, {});
@@ -392,10 +403,12 @@ struct LocalAgenticExecutor::Impl final : ILocalAgentListener {
             const int idx = ev.value(QStringLiteral("step_index")).toInt(-1);
             const QJsonObject budget = ev.value(QStringLiteral("budget")).toObject();
             report_tokens(r, budget);
-            if (idx < 0 || !(r = find(id)) || r->ended)
+            r = find(id);
+            if (idx < 0 || !r || r->ended)
                 return;
             ensure_step(r, idx, {});
-            if (!(r = find(id)) || r->ended || idx >= r->steps.size())
+            r = find(id);
+            if (!r || r->ended || idx >= r->steps.size())
                 return;
             const LocalStepResult res = local_agent_step_result(ev.value(QStringLiteral("result")).toObject());
             const QString summary = lae_clip(res.text, kLaeSummaryChars);
@@ -404,7 +417,8 @@ struct LocalAgenticExecutor::Impl final : ILocalAgentListener {
             r->steps[idx].summary = summary;
             r->last_ended_step = std::max(r->last_ended_step, idx);
             emit q->step_changed(id, idx, status, summary);
-            if (!(r = find(id)) || r->ended)
+            r = find(id);
+            if (!r || r->ended)
                 return;
             // One local step is one agent turn; tokens so far, never credits.
             QJsonObject d;
@@ -442,7 +456,8 @@ struct LocalAgenticExecutor::Impl final : ILocalAgentListener {
             emit q->event(id, lae_event(RunEventKind::Question, tr("The agent asks"),
                                         question.isEmpty() ? tr("The agent needs more information to continue.") : question,
                                         d));
-            if (!(r = find(id)) || r->ended)
+            r = find(id);
+            if (!r || r->ended)
                 return;
             if (r->cancel_requested) {
                 // Cancelled while the step ran: the task now waits for input, which
@@ -491,17 +506,23 @@ struct LocalAgenticExecutor::Impl final : ILocalAgentListener {
         if (kind == QLatin1String("budget_stop")) {
             const QJsonObject budget = ev.value(QStringLiteral("budget")).toObject();
             report_tokens(r, budget);
-            if (!(r = find(id)) || r->ended)
+            r = find(id);
+            if (!r || r->ended)
                 return;
             const QString reason = local_agent_budget_text(ev.value(QStringLiteral("breach")).toString(), budget);
             RunEvent e = lae_event(RunEventKind::Status, tr("Budget reached — the local agent stopped"), reason);
             e.is_error = true;
             emit q->event(id, e);
-            if ((r = find(id)) && !r->ended)
+            r = find(id);
+            if (r && !r->ended)
                 end(r, RunStatus::BudgetStopped, partial_results(r), reason);
             return;
         }
         if (kind == QLatin1String("done")) {
+            report_tokens(r, ev.value(QStringLiteral("budget")).toObject());
+            r = find(id);
+            if (!r || r->ended)
+                return;
             const QString final_text = ev.value(QStringLiteral("final")).toString();
             end(r, RunStatus::Completed, final_text.trimmed().isEmpty() ? partial_results(r) : final_text, {});
             return;
@@ -515,7 +536,8 @@ struct LocalAgenticExecutor::Impl final : ILocalAgentListener {
             e.is_error = true;
             e.data["code"] = explained ? QStringLiteral("python_library_missing") : local_agent_error_code(raw);
             emit q->event(id, e);
-            if ((r = find(id)) && !r->ended)
+            r = find(id);
+            if (r && !r->ended)
                 end(r, RunStatus::Failed, partial_results(r), text);
             return;
         }
@@ -585,7 +607,8 @@ void LocalAgenticExecutor::start(const TaskRun& run, const QVector<RunStep>& ste
                                  : tr("It runs on this computer with your own LLM (%1); no Fincept credits are used.")
                                        .arg(ready.llm_label),
                              d));
-    if (!(r = d_->find(id)) || r->ended)
+    r = d_->find(id);
+    if (!r || r->ended)
         return;
     const QJsonObject config = r->config;
     if (!r->task_id.isEmpty()) {
@@ -593,7 +616,8 @@ void LocalAgenticExecutor::start(const TaskRun& run, const QVector<RunStep>& ste
         const QString task_id = r->task_id;
         d_->log(id, QStringLiteral("resume task %1").arg(task_id.left(8)));
         emit event(id, lae_event(RunEventKind::Note, tr("Resuming the local task from its last finished step")));
-        if (!(r = d_->find(id)) || r->ended)
+        r = d_->find(id);
+        if (!r || r->ended)
             return;
         d_->call_engine(r, [this, task_id, config]() { return d_->engine->resume_task(task_id, config); });
         return;
@@ -604,7 +628,8 @@ void LocalAgenticExecutor::start(const TaskRun& run, const QVector<RunStep>& ste
         emit event(id, lae_event(RunEventKind::Note,
                                  tr("The local agent cannot continue another task's steps: this run plans and runs "
                                     "the whole task again.")));
-        if (!(r = d_->find(id)) || r->ended)
+        r = d_->find(id);
+        if (!r || r->ended)
             return;
     }
     const QString prompt = run.prompt;
@@ -701,7 +726,8 @@ void LocalAgenticExecutor::cancel(const QString& run_id) {
     emit event(run_id, lae_event(RunEventKind::Status, tr("Stopping after the current step…"),
                                  tr("The local agent finishes the step it is on, then stops. Press Cancel again to "
                                     "stop waiting.")));
-    if ((r = d_->find(run_id)) && !r->ended)
+    r = d_->find(run_id);
+    if (r && !r->ended)
         d_->send_pending_controls(r); // or once the task reports its id
 }
 

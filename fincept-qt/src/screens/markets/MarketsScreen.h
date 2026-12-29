@@ -1,6 +1,7 @@
 #pragma once
 #include "core/symbol/IGroupLinked.h"
 #include "screens/common/ISectionLinked.h"
+#include "screens/common/IStatefulScreen.h"
 #include "screens/markets/MarketPanelConfig.h"
 
 #include <QHash>
@@ -30,13 +31,14 @@ class MarketsPulseRibbon;
 class MarketsDetailPane;
 class MarketsHeatmapView;
 class MarketsMoversView;
+class MarketsTrendView;
 struct MarketsSymbolPick;
 
 /// Markets — global market overview (spec: markets_redesign_spec).
 ///
-///   command bar   symbol search · PANELS | HEATMAP | MOVERS · LAYOUT · DETAIL · refresh · interval · more
+///   command bar   symbol search · PANELS | HEATMAP | MOVERS | TREND · LAYOUT · DETAIL · refresh · interval · more
 ///   pulse ribbon  ten live tiles (S&P 500 ... BITCOIN)
-///   body          panel grid (3 / 2 / 1 columns by width, maximise) or HEATMAP / MOVERS  |  detail pane
+///   body          panel grid (3 / 2 / 1 columns by width, maximise) or HEATMAP / MOVERS / TREND  |  detail pane
 ///   status bar    feed state · coverage · breadth · freshness · source · notice ... sessions · clocks
 ///
 /// One data owner (MarketsQuoteStore) holds every symbol's state and is the only
@@ -47,10 +49,14 @@ struct MarketsSymbolPick;
 /// link group (indices, FX, futures and crypto are not published); a symbol arriving
 /// from the group is marked in every panel that lists it.
 ///
+/// Its panels, sizes, view and refresh interval are its own (IStatefulScreen): a second
+/// Markets screen does not change them. The settings rows hold what was edited last in any
+/// of them, for a screen that has nothing of its own yet.
+///
 /// MarketsScreen.cpp: construction, wiring, IGroupLinked, show / hide, theme,
 /// retranslation, settings. MarketsScreen_Layout.cpp: the panel grid (build / re-flow,
 /// move, maximise, splitter state), panel add / edit / remove with undo.
-class MarketsScreen : public QWidget, public fincept::IGroupLinked, public ISectionLinked {
+class MarketsScreen : public QWidget, public fincept::IGroupLinked, public ISectionLinked, public IStatefulScreen {
     Q_OBJECT
     Q_INTERFACES(fincept::IGroupLinked)
   public:
@@ -63,10 +69,17 @@ class MarketsScreen : public QWidget, public fincept::IGroupLinked, public ISect
     void on_group_symbol_changed(const fincept::SymbolRef& ref) override;
     fincept::SymbolRef current_symbol() const override;
 
-    // ISectionLinked — "panels" (also "overview") | "heatmap" | "movers" (the view switch), or
+    // ISectionLinked — "panels" (also "overview") | "heatmap" | "movers" | "trend" (the view switch), or
     // "panel:<panel id or title>" (that panel on the grid, focused). focus with section "" = a symbol:
     // selected in the first panel that lists it. Nothing is added, removed or fetched by a link.
     bool open_section(const QString& section, const QString& focus) override;
+
+    // IStatefulScreen
+    void restore_state(const QVariantMap& state) override;
+    QVariantMap save_state() const override;
+    QString state_key() const override { return QStringLiteral("markets"); }
+    bool state_is_current() const override { return !stand_in_; }
+    void flush_pending_state() override;
 
   public slots:
     /// F5 / View > Refresh (WindowFrame::refresh_focused_panel invokes this name).
@@ -102,6 +115,9 @@ class MarketsScreen : public QWidget, public fincept::IGroupLinked, public ISect
     void ensure_detail();
     void ensure_heatmap();
     void ensure_movers();
+    void ensure_trend();
+    /// Hands the quotes of the panel symbols to the TREND view.
+    void feed_trend();
     void set_pulse_visible(bool on, bool save);
     void on_interval_changed(int ms);
     void toggle_auto();
@@ -119,13 +135,19 @@ class MarketsScreen : public QWidget, public fincept::IGroupLinked, public ISect
     bool select_in_panels(const QString& symbol, bool focus);
     void show_add_to_panel_menu(const QString& symbol);
     void run_resolve_stored();
+    /// Something of this screen's own changed: stored with its panel's state.
+    void state_changed();
+    /// The same, and `value` is also what the next new Markets screen starts with.
     void save_pref(const QString& key, const QString& value);
 
     // ── MarketsScreen_Layout.cpp ──
     void create_panels();
     MarketPanel* create_panel(const MarketPanelConfig& cfg, QWidget* parent);
     void wire_panel(MarketPanel* p);
-    void build_grid();
+    /// Replaces the panels on screen with `set`; one that is in both stays and takes its new settings.
+    void show_panel_set(const QVector<MarketPanelConfig>& set);
+    /// `keep_sizes`: remember the sizes of the grid on screen before it is replaced.
+    void build_grid(bool keep_sizes = true);
     int effective_columns() const;
     void schedule_reflow();
     void apply_reflow();
@@ -135,6 +157,7 @@ class MarketsScreen : public QWidget, public fincept::IGroupLinked, public ISect
     void restore_splitter_state();
     void save_vsplit_state();
     bool restore_vsplit_state();
+    void save_body_sizes();
     void equalise_panels();
     void apply_compact_heights();
     MarketPanel* panel_by_id(const QString& id) const;
@@ -168,6 +191,7 @@ class MarketsScreen : public QWidget, public fincept::IGroupLinked, public ISect
     // Data
     MarketsQuoteStore* store_ = nullptr;
     QVector<MarketPanelConfig> configs_;
+    bool stand_in_ = false; ///< the defaults are on screen because the saved panels could not be read: never stored
     QHash<QString, MarketPanel*> panels_; ///< id -> panel (panels persist across grid rebuilds)
     fincept::SymbolGroup link_group_ = fincept::SymbolGroup::None;
     QString selected_symbol_;
@@ -199,11 +223,16 @@ class MarketsScreen : public QWidget, public fincept::IGroupLinked, public ISect
     MarketsDetailPane* detail_ = nullptr;
     MarketsHeatmapView* heatmap_ = nullptr;
     MarketsMoversView* movers_ = nullptr;
+    MarketsTrendView* trend_ = nullptr;
     QWidget* search_ = nullptr;
 
     // Grid state
     int grid_columns_ = 0;          ///< columns the grid is built with (3 / 2 / 1)
     bool h_restored_ = false;
+    // This screen's sizes, as stored: the three columns, the panels in each, panels | detail pane.
+    QString h_sizes_;
+    QString v_sizes_;
+    QString body_sizes_;
     QString maximised_id_;
     QPointer<QSplitter> max_split_;
     int max_index_ = -1;
@@ -230,6 +259,7 @@ class MarketsScreen : public QWidget, public fincept::IGroupLinked, public ISect
     // Timers
     QTimer* save_timer_ = nullptr;
     QTimer* spark_timer_ = nullptr;
+    QTimer* trend_timer_ = nullptr; ///< coalesces deliveries while TREND is shown
     QTimer* reflow_timer_ = nullptr;
     QTimer* vsplit_save_timer_ = nullptr;
 };

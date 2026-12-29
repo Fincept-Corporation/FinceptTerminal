@@ -19,11 +19,15 @@ class QVBoxLayout;
 
 namespace fincept::screens {
 
+class EquityExchangeFilings;
+class EquityFilingReader;
+
 /// Equity Research → FILINGS. SEC EDGAR views for the active (US-registered) symbol:
 /// recent filings with document links, 10-K / 10-Q key XBRL metrics with YoY, 8-K events,
 /// Form 4 insider activity and 13F institutional holders. Loads only when shown; each
 /// panel has its own loading / error + RETRY state and shows a cached copy (labelled)
 /// while it refreshes. Data comes from SecFilingsService (fincept_mcp/edgar/main.py).
+/// A company listed outside the US and India has EquityExchangeFilings in their place.
 class EquityFilingsTab : public QWidget {
     Q_OBJECT
   public:
@@ -78,10 +82,19 @@ class EquityFilingsTab : public QWidget {
 
     void open_url(const QString& url);
     void show_link_menu(QTableWidget* table, const QPoint& pos);
+    /// Read the filing here, or in the web browser when it is not a document the reader shows.
+    void read_filing(const QString& url, bool compare = false);
+    /// The entry of the FILINGS data with this address; empty when there is none.
+    QJsonObject filing_at(const QString& url) const;
+    void close_reader();
+    QString selected_filing() const;
     void retranslateUi();
+    /// Title and buttons for SEC filings or for those at a home exchange.
+    void update_header();
 
     QString current_symbol_;
     bool sec_eligible_ = false;
+    bool at_exchange_ = false; ///< exchange_ stands in place of the SEC panels
 
     // Header
     QLabel* title_lbl_ = nullptr;
@@ -97,6 +110,9 @@ class EquityFilingsTab : public QWidget {
     QComboBox* filter_combo_ = nullptr;
     QLabel* filings_count_lbl_ = nullptr;
     QTableWidget* filings_table_ = nullptr;
+    QPushButton* read_btn_ = nullptr;
+    EquityFilingReader* reader_ = nullptr;      ///< in place of the panels; built when first used
+    EquityExchangeFilings* exchange_ = nullptr; ///< built when first used
     // Financials
     QTableWidget* fin_table_ = nullptr;
     QLabel* fin_note_ = nullptr;

@@ -3,6 +3,8 @@
 #include "app/WindowFrame.h"
 #include "core/logging/Logger.h"
 
+#include <QApplication>
+
 #include <algorithm>
 
 namespace fincept {
@@ -29,18 +31,10 @@ void WindowRegistry::register_frame(WindowFrame* w) {
 void WindowRegistry::unregister_frame(WindowFrame* w) {
     if (!w)
         return;
-    bool removed = false;
-    for (auto it = windows_.begin(); it != windows_.end();) {
-        if (*it == w || it->isNull()) {
-            if (*it == w) {
-                emit frame_removing(w);
-                removed = true;
-            }
-            it = windows_.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    const bool removed = windows_.contains(w);
+    if (removed)
+        emit frame_removing(w); // first: a listener may change windows_
+    windows_.removeIf([w](const QPointer<WindowFrame>& p) { return p.isNull() || p == w; });
     if (removed) {
         LOG_DEBUG("WindowRegistry",
                   QString("Frame unregistered: window_id=%1, total=%2").arg(w->window_id()).arg(windows_.size()));
@@ -66,6 +60,21 @@ int WindowRegistry::frame_count() const {
             ++n;
     }
     return n;
+}
+
+WindowFrame* WindowRegistry::frame_in_use() const {
+    for (QWidget* w = QApplication::activeWindow(); w; w = w->parentWidget()) {
+        if (auto* frame = qobject_cast<WindowFrame*>(w))
+            return frame;
+    }
+    if (last_active_ && last_active_->isVisible())
+        return last_active_;
+    const auto all = frames();
+    return all.isEmpty() ? nullptr : all.first();
+}
+
+void WindowRegistry::note_active(WindowFrame* w) {
+    last_active_ = w;
 }
 
 bool WindowRegistry::all_minimised() const {

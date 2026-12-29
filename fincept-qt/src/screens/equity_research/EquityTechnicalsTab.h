@@ -4,12 +4,15 @@
 // RSI / MACD / volume panes on top; the technical rating split into MOVING AVERAGES
 // (price above / below each average), OSCILLATORS (zone + direction votes) and a SUMMARY,
 // where only indicators that vote count; a timeframe selector (1H / D / W / M); and a
-// performance and risk block: returns vs the home benchmark, realised volatility,
-// drawdowns, beta and the 52-week position. Widgets are built once and refilled.
+// performance and risk block: returns vs the home benchmark and the sector, realised volatility,
+// drawdowns, beta and the 52-week position; then relative strength over time and the seasons of
+// the price (EquityStrengthPanel); then how the share falls, recovers and swings
+// (EquityPriceBehaviourPanel). Widgets are built once and refilled.
 #pragma once
 
 #include "services/equity/EquityResearchModels.h"
 #include "services/equity/EquityTechnicalMath.h"
+#include "services/equity/SectorBenchmark.h"
 
 #include <QLabel>
 #include <QPushButton>
@@ -29,6 +32,9 @@ struct LoadFailure;
 }
 
 namespace fincept::screens {
+
+class EquityPriceBehaviourPanel;
+class EquityStrengthPanel;
 
 namespace er_ui {
 class Segmented;
@@ -52,6 +58,10 @@ class EquityTechnicalsTab : public QWidget {
     void request(bool force);
     void on_history(const QString& symbol, const QString& period, const QVector<services::equity::Candle>& candles);
     void on_load_failed(const services::equity::LoadFailure& f);
+    /// The sector series the profile leads to; loads it when it is a new one.
+    void set_sector(const services::equity::StockInfo& info);
+    /// What the share is measured against, and what of it is missing and why.
+    QString benchmark_note() const;
     void load_hourly();
     /// The bars of the selected timeframe.
     services::equity::tmath::Bars frame_bars() const;
@@ -68,6 +78,12 @@ class EquityTechnicalsTab : public QWidget {
     QVector<services::equity::Candle> daily_;
     QVector<services::equity::Candle> hourly_;
     QVector<services::equity::Candle> bench_;
+    services::equity::SectorBenchmark sector_;
+    QVector<services::equity::Candle> sector_bars_;
+    QString sector_name_;    ///< the company's sector as the profile names it
+    QString bench_failure_;  ///< why the index has no prices
+    QString sector_failure_; ///< why the sector series has none
+    bool profile_loaded_ = false;
     bool daily_loaded_ = false;
 
     er_ui::Segmented* frame_seg_ = nullptr;
@@ -83,6 +99,9 @@ class EquityTechnicalsTab : public QWidget {
     QTableWidget* ma_table_ = nullptr;
     QTableWidget* osc_table_ = nullptr;
     QTableWidget* perf_table_ = nullptr;
+    QLabel* perf_note_ = nullptr;
+    EquityStrengthPanel* strength_ = nullptr;
+    EquityPriceBehaviourPanel* behaviour_ = nullptr;
     QTableWidget* risk_table_ = nullptr;
     ui::RangeBar* range52_ = nullptr;
     QLabel* method_note_ = nullptr;

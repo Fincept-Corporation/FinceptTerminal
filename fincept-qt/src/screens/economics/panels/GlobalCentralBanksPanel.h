@@ -1,5 +1,5 @@
 // src/screens/economics/panels/GlobalCentralBanksPanel.h
-// Global Central Banks panel — BOE, RBA, BOC, Riksbank, SNB, Norges Bank.
+// Global Central Banks panel — one entry per bank and series, listed in the .cpp.
 // No API key required for any source.
 #pragma once
 

@@ -9,6 +9,8 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QPointer>
+#include <QSet>
+#include <QTimeZone>
 #include <QTimer>
 
 #include <algorithm>
@@ -96,7 +98,11 @@ bool parse_result(const QString& output, const ScreenerQuery& q, const QString& 
     r.sort_asc = o.value("sort_asc").toBool();
     r.as_of = static_cast<qint64>(o.value("as_of").toDouble(0));
     r.max_delay_min = o.value("max_delay_min").isDouble() ? o.value("max_delay_min").toInt() : -1;
-    r.fetched_at = QDateTime::currentDateTimeUtc();
+    r.complete = o.value("complete").toBool(true);
+    r.stale = o.value("stale").toBool(false);
+    const qint64 asked = static_cast<qint64>(o.value("fetched_at").toDouble(0));
+    r.received_at = QDateTime::currentDateTimeUtc();
+    r.fetched_at = asked > 0 ? QDateTime::fromSecsSinceEpoch(asked, QTimeZone::UTC) : r.received_at;
     for (const auto& c : o.value("columns").toArray())
         r.columns.append(parse_column(c.toObject()));
     const QJsonArray rows = o.value("rows").toArray();
@@ -172,32 +178,40 @@ void ScreenerService::store(const ScreenerResult& r) {
         cache_.remove(cache_order_.takeFirst());
 }
 
-QString ScreenerService::run(const ScreenerQuery& q_in, bool force) {
+QString ScreenerService::run(const ScreenerQuery& q_in, bool force, const QDateTime& since) {
     ScreenerQuery q = q_in;
     q.count = qBound(1, q.count, screener_svc_d::kScreenerMaxRows);
     q.offset = qMax(0, q.offset);
     const QString key = q.cache_key();
 
+    const QDateTime started = QDateTime::currentDateTimeUtc();
+    const qint64 fresh_since = force ? (since.isValid() ? since : started).toSecsSinceEpoch() : 0;
     const auto cached = cache_.constFind(key);
-    if (!force && cached != cache_.constEnd() &&
-        cached->fetched_at.msecsTo(QDateTime::currentDateTimeUtc()) < kCacheTtlMs) {
+    if ((!force || since.isValid()) && cached != cache_.constEnd() &&
+        cached->received_at.msecsTo(started) < kCacheTtlMs && cached->fetched_at.toSecsSinceEpoch() >= fresh_since) {
         // Queued even for a cache hit: the caller sets up its "running" state after run() returns.
         QTimer::singleShot(0, this, [this, key]() {
             const auto it = cache_.constFind(key);
-            if (it != cache_.constEnd())
-                emit results_ready(it.value());
+            if (it == cache_.constEnd())
+                return;
+            ScreenerResult result = it.value(); // a listener may run another screen, which moves cache_
+            result.kept = true;
+            emit results_ready(result);
         });
         return key;
     }
-    if (inflight_.contains(key))
+    if (const auto running = inflight_.find(key); running != inflight_.end()) {
+        running.value() = std::max(running.value(), fresh_since);
         return key; // the running process answers every listener
-
-    inflight_.insert(key);
+    }
+    inflight_.insert(key, fresh_since);
     QStringList args;
     python::PythonRunner::RunOptions opts;
     opts.timeout_ms = screener_svc_d::kScreenerRunTimeoutMs;
     if (q.is_predefined()) {
         args = {QStringLiteral("predefined"), q.predefined_id, QString::number(q.count), QString::number(q.offset)};
+        if (force)
+            args << QString::number(fresh_since);
     } else {
         // Criteria travel on stdin — no Windows argv quoting of JSON, no command-line length cap.
         QJsonObject doc = q.criteria;
@@ -206,6 +220,8 @@ QString ScreenerService::run(const ScreenerQuery& q_in, bool force) {
         doc["sort_asc"] = q.sort_asc;
         if (!q.sort_field.isEmpty())
             doc["sort_field"] = q.sort_field;
+        if (force)
+            doc["fresh_since"] = fresh_since;
         args = {QStringLiteral("custom"), QStringLiteral("-")};
         opts.stdin_data = QJsonDocument(doc).toJson(QJsonDocument::Compact);
     }
@@ -215,10 +231,11 @@ QString ScreenerService::run(const ScreenerQuery& q_in, bool force) {
     timer->start();
     QPointer<ScreenerService> self = this;
     python::PythonRunner::instance().run_with_options(
-        screener_svc_d::kScreenerScript, args, opts, [self, key, q, timer](const python::PythonResult& res) {
+        screener_svc_d::kScreenerScript, args, opts,
+        [self, key, q, timer, started, fresh_since](const python::PythonResult& res) {
             if (!self)
                 return;
-            self->inflight_.remove(key);
+            const qint64 wanted_since = self->inflight_.take(key);
             if (!res.success) {
                 const QString err = res.error.trimmed().isEmpty()
                                         ? QStringLiteral("The screener script failed (exit %1)").arg(res.exit_code)
@@ -234,6 +251,12 @@ QString ScreenerService::run(const ScreenerQuery& q_in, bool force) {
                 emit self->run_failed(key, parse_error);
                 return;
             }
+            if (wanted_since > fresh_since && result.fetched_at.toSecsSinceEpoch() < wanted_since) {
+                // New figures were asked for while this answer, from before that, was on its way.
+                self->run(q, true, QDateTime::fromSecsSinceEpoch(wanted_since, QTimeZone::UTC));
+                return;
+            }
+            result.kept = result.fetched_at < started.addSecs(-1); // whole seconds in the answer
             LOG_DEBUG(screener_svc_d::kScreenerServiceTag, QStringLiteral("Screen '%1': %2 rows of %3 matches in %4 ms")
                                                    .arg(result.title)
                                                    .arg(result.rows.size())

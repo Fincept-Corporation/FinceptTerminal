@@ -22,10 +22,10 @@ OrderRateLimiter::OrderRateLimiter() {
     set_limit(BrokerId::IIFL, 10);
     set_limit(BrokerId::Motilal, 10);
     set_limit(BrokerId::Shoonya, 10);
-    set_limit(BrokerId::Alpaca, 200);
-    set_limit(BrokerId::IBKR, 50);
-    set_limit(BrokerId::Tradier, 10);
-    set_limit(BrokerId::SaxoBank, 10);
+    set_limit(BrokerId::Alpaca, 3);
+    set_limit(BrokerId::IBKR, 10);
+    set_limit(BrokerId::Tradier, 1);
+    set_limit(BrokerId::SaxoBank, 1);
     set_limit(BrokerId::MetaTrader4, 10);
     // TickerAll publishes no REST rate limit (only a WebSocket RATE_LIMIT error
     // code), so stay deliberately below the MT4 bridge until a documented figure

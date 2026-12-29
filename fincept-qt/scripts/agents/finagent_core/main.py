@@ -47,30 +47,17 @@ if parent_dir not in sys.path:
 DISCOVERY_TIMEOUT = 30.0
 
 
-import re as _re
-_EMOJI_RE = _re.compile(
-    "["
-    "\U0001F600-\U0001F64F\U0001F300-\U0001F5FF\U0001F680-\U0001F6FF"
-    "\U0001F700-\U0001F77F\U0001F780-\U0001F7FF\U0001F800-\U0001F8FF"
-    "\U0001F900-\U0001F9FF\U0001FA00-\U0001FA6F\U0001FA70-\U0001FAFF"
-    "\U00002702-\U000027B0\U000024C2-\U0001F251"
-    "]+", flags=_re.UNICODE
-)
+from finagent_core.stream_text import escape_chunk, host_output, pieces, print_to_host, strip_emoji
 
-def _strip_emoji(text: str) -> str:
-    return _EMOJI_RE.sub("", text)
 
 def stream_print(chunk_type: str, content: str):
     """Print a streaming chunk with immediate flush for real-time output.
 
     The host reads stdout line by line, so a newline inside `content` (a native
     token such as "\n\n", or a multi-line DONE payload) would split the chunk and
-    the continuation lines would be dropped. Newlines are therefore written as the
-    two characters backslash-n; AgentService's extract() turns them back into
-    newlines.
+    the continuation lines would be dropped: see stream_text.escape_chunk.
     """
-    text = _strip_emoji(content).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n")
-    print(f"{chunk_type.upper()}: {text}", flush=True)
+    print_to_host(f"{chunk_type.upper()}: {escape_chunk(strip_emoji(content))}")
 
 
 def _extract_workflow_response(result: Any) -> str:
@@ -132,13 +119,43 @@ def _run_error_text(response: Any):
     return run_error_text(response)
 
 
-def _with_warnings(result: Dict[str, Any], agent: Any) -> Dict[str, Any]:
+def _add_warnings(result: Dict[str, Any], notes: Any) -> Dict[str, Any]:
     """Add the run's `warnings` (requested tools/features that are not in
-    effect, e.g. a tool whose package is not installed) to a result dict."""
-    notes = list(getattr(agent, "last_warnings", None) or [])
+    effect, e.g. a tool whose package is not installed) to a result dict.
+    `limitations` is the part the terminal shows under the answer: not a swap for
+    a free equivalent that did the same job (ToolsRegistry.TOOL_FALLBACKS)."""
+    notes = list(notes or [])
     if notes:
+        from finagent_core.registries import ToolsRegistry
+        swaps = {note for _tool, note in ToolsRegistry.TOOL_FALLBACKS.values()}
         result["warnings"] = notes
+        limitations = [n for n in notes if n not in swaps]
+        if limitations:
+            result["limitations"] = limitations
     return result
+
+
+def _with_warnings(result: Dict[str, Any], agent: Any) -> Dict[str, Any]:
+    """_add_warnings with the notes of the agent's last run."""
+    return _add_warnings(result, getattr(agent, "last_warnings", None))
+
+
+# Data tools of the one-question workflows. The terminal's own tools come on top;
+# without either, "latest CPI" was answered from the model's memory.
+_QUERY_WORKFLOW_TOOLS = ["yfinance", "duckduckgo"]
+
+
+def _run_query_workflow(query: str, api_keys: Dict[str, str], params: Dict[str, Any],
+                        config: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any]:
+    """A workflow that is one question to one agent. `extra` goes into the result."""
+    from finagent_core.core_agent import CoreAgent
+    agent = CoreAgent(api_keys=api_keys, user_id=params.get("user_id"))
+    _setup_agent_modules(agent, config, params)
+    result = agent.run(query, {"tools": _QUERY_WORKFLOW_TOOLS, **config})
+    run_err = _run_error_text(result)
+    if run_err:
+        return _with_warnings({"success": False, "error": run_err}, agent)
+    return _with_warnings({"success": True, **extra, "response": _extract_workflow_response(result)}, agent)
 
 
 def _workflow_result(result: Any, extra: Dict[str, Any]) -> Dict[str, Any]:
@@ -228,7 +245,7 @@ def _setup_agent_modules(agent, config: Dict[str, Any], params: Dict[str, Any]):
 # tool catalogue), the resolved model, and run-level switches. Replacing the
 # whole config with the card's (the previous behaviour) silently dropped the
 # terminal tools for every card-based agent.
-_RUN_CONFIG_KEYS = ("model", "agent_id", "user_id", "tools_dry_run", "agent_data_dir")
+_RUN_CONFIG_KEYS = ("model", "agent_id", "user_id", "tools_dry_run", "agent_data_dir", "history")
 
 
 def _apply_agent_card(config: Dict[str, Any]):
@@ -346,9 +363,11 @@ def main(args=None):
             raw_base_url = active_llm.get("base_url", "")
             if raw_base_url:
                 # Strip trailing /anthropic, /openai etc. — these are SDK routing
-                # prefixes, not valid REST base paths for OpenAI-compatible APIs.
+                # prefixes, not valid REST base paths for OpenAI-compatible APIs. After a
+                # version (".../v1/openai", DeepInfra) it is part of the address.
                 import re as _re
-                raw_base_url = _re.sub(r'/(anthropic|openai|google|gemini|mistral|cohere)/?$', '', raw_base_url)
+                if not _re.search(r'/v\d+[a-z]*/openai/?$', raw_base_url):
+                    raw_base_url = _re.sub(r'/(anthropic|openai|google|gemini|mistral|cohere)/?$', '', raw_base_url)
                 # Ensure /v1 suffix for known hosts that require it
                 _V1_HOSTS = ["api.minimax.io", "api.deepseek.com", "api.groq.com",
                              "api.together.xyz", "api.fireworks.ai", "api.openrouter.ai"]
@@ -361,12 +380,16 @@ def main(args=None):
             config["model"]["model_id"]    = active_llm.get("model_id",    config["model"].get("model_id", ""))
             config["model"]["api_key"]     = active_llm.get("api_key",     "")
             config["model"]["base_url"]    = raw_base_url
-            config["model"]["temperature"] = active_llm.get("temperature", config["model"].get("temperature", 0.7))
-            config["model"]["max_tokens"]  = active_llm.get("max_tokens",  config["model"].get("max_tokens", 4096))
+            # Only what the user set: which model takes a temperature, and what an
+            # unset reply limit means for it, is decided in model_facts.
+            for key in ("temperature", "max_tokens"):
+                if active_llm.get(key) is not None:
+                    config["model"][key] = active_llm[key]
             # 0 / negative means "no limit set" on the host side — never a valid
             # request value (providers reject or truncate max_tokens: 0).
-            if not isinstance(config["model"]["max_tokens"], (int, float)) or config["model"]["max_tokens"] <= 0:
-                config["model"]["max_tokens"] = 4096
+            max_tokens = config["model"].get("max_tokens")
+            if not isinstance(max_tokens, (int, float)) or max_tokens <= 0:
+                config["model"].pop("max_tokens", None)
 
         # Enable streaming in params if flag is set
         if streaming:
@@ -376,8 +399,12 @@ def main(args=None):
             return json.dumps({"success": False, "error": "Missing 'action' in payload"})
 
         if streaming:
-            # In streaming mode, dispatch_action_streaming handles output
-            result = dispatch_action_streaming(action, api_keys, params, config)
+            # In streaming mode, dispatch_action_streaming handles output. The host
+            # parses every stdout line, so what the SDKs print there (agno logs to
+            # stdout) goes to stderr; stream_text.host_output() is the real stdout.
+            import contextlib
+            with host_output(sys.stdout), contextlib.redirect_stdout(sys.stderr):
+                result = dispatch_action_streaming(action, api_keys, params, config)
             # Final JSON result
             print(json.dumps(result), flush=True)
             return ""
@@ -504,8 +531,9 @@ def dispatch_action(
         response = agent.run_team(query, team_config, params.get("session_id"))
         team_err = _run_error_text(response)
         if team_err:
-            return {"success": False, "error": team_err}
-        return {"success": True, "response": agent.get_response_content(response)}
+            return _with_warnings({"success": False, "error": team_err}, agent)
+        answer = agent.get_response_content(response, bool(team_config.get("show_members_responses", False)))
+        return _with_warnings({"success": True, "response": answer}, agent)
 
     if action == "run_structured":
         from finagent_core.core_agent import CoreAgent
@@ -739,7 +767,7 @@ def dispatch_action(
         if not symbol:
             return {"success": False, "error": "Missing 'symbol' in params"}
         result = agent.run_stock_analysis(symbol, config)
-        return _workflow_result(result, {"symbol": symbol})
+        return _with_warnings(_workflow_result(result, {"symbol": symbol}), agent)
 
     if action == "portfolio_rebal":
         from finagent_core.core_agent import CoreAgent
@@ -747,7 +775,7 @@ def dispatch_action(
         _setup_agent_modules(agent, config, params)
         portfolio_data = params.get("portfolio_data") or _portfolio_params(params)
         result = agent.run_portfolio_rebalancing(portfolio_data, config)
-        return _workflow_result(result, {})
+        return _with_warnings(_workflow_result(result, {}), agent)
 
     if action == "risk_assessment":
         from finagent_core.core_agent import CoreAgent
@@ -755,75 +783,40 @@ def dispatch_action(
         _setup_agent_modules(agent, config, params)
         portfolio_data = params.get("portfolio_data") or _portfolio_params(params)
         result = agent.run_risk_assessment(portfolio_data, config)
-        return _workflow_result(result, {})
+        return _with_warnings(_workflow_result(result, {}), agent)
 
     if action == "macro_scan":
-        from finagent_core.core_agent import CoreAgent
-        agent = CoreAgent(api_keys=api_keys, user_id=params.get("user_id"))
-        _setup_agent_modules(agent, config, params)
         query = ("Provide a comprehensive macro market brief covering: current CPI and inflation trends, "
                  "GDP growth trajectory, central bank policy stance and yield curve shape, "
                  "key upcoming economic releases, and the overall macro risk environment for equities.")
-        result = agent.run(query, config)
-        run_err = _run_error_text(result)
-        if run_err:
-            return {"success": False, "error": run_err}
-        response_text = _extract_workflow_response(result)
-        return _with_warnings({"success": True, "response": response_text}, agent)
+        return _run_query_workflow(query, api_keys, params, config, {})
 
     if action == "earnings_brief":
-        from finagent_core.core_agent import CoreAgent
-        agent = CoreAgent(api_keys=api_keys, user_id=params.get("user_id"))
-        _setup_agent_modules(agent, config, params)
         symbol = params.get("symbol")
         if not symbol:
             return {"success": False, "error": "Missing 'symbol' in params"}
         query = (f"Generate a detailed earnings analyst brief for {symbol}. Include: "
                  f"latest EPS vs consensus estimate, revenue beat/miss, key guidance changes, "
                  f"margin trends, management commentary highlights, and post-earnings price reaction.")
-        result = agent.run(query, config)
-        run_err = _run_error_text(result)
-        if run_err:
-            return {"success": False, "error": run_err}
-        response_text = _extract_workflow_response(result)
-        return _with_warnings({"success": True, "symbol": symbol, "response": response_text}, agent)
+        return _run_query_workflow(query, api_keys, params, config, {"symbol": symbol})
 
     if action == "sector_rotation":
-        from finagent_core.core_agent import CoreAgent
-        agent = CoreAgent(api_keys=api_keys, user_id=params.get("user_id"))
-        _setup_agent_modules(agent, config, params)
         query = ("Analyse current sector rotation dynamics across the S&P 500. Identify: "
                  "which sectors are showing relative strength vs weakness over 1-month and 3-month periods, "
                  "key macro drivers behind the rotation, and specific sector ETF recommendations "
                  "to overweight and underweight in the current regime.")
-        result = agent.run(query, config)
-        run_err = _run_error_text(result)
-        if run_err:
-            return {"success": False, "error": run_err}
-        response_text = _extract_workflow_response(result)
-        return _with_warnings({"success": True, "response": response_text}, agent)
+        return _run_query_workflow(query, api_keys, params, config, {})
 
     if action == "options_scan":
-        from finagent_core.core_agent import CoreAgent
-        agent = CoreAgent(api_keys=api_keys, user_id=params.get("user_id"))
-        _setup_agent_modules(agent, config, params)
         symbol = params.get("symbol", "")
         ticker_ctx = f" for {symbol}" if symbol else " across the market"
         query = (f"Scan and analyse unusual options activity{ticker_ctx}. Identify: "
                  f"significant call/put volume spikes vs open interest, large block trades, "
                  f"implied volatility skew changes, and what the options flow signals "
                  f"directionally for the underlying.")
-        result = agent.run(query, config)
-        run_err = _run_error_text(result)
-        if run_err:
-            return {"success": False, "error": run_err}
-        response_text = _extract_workflow_response(result)
-        return _with_warnings({"success": True, "symbol": symbol, "response": response_text}, agent)
+        return _run_query_workflow(query, api_keys, params, config, {"symbol": symbol})
 
     if action == "sentiment_scan":
-        from finagent_core.core_agent import CoreAgent
-        agent = CoreAgent(api_keys=api_keys, user_id=params.get("user_id"))
-        _setup_agent_modules(agent, config, params)
         symbol = params.get("symbol")
         if not symbol:
             return {"success": False, "error": "Missing 'symbol' in params"}
@@ -831,26 +824,13 @@ def dispatch_action(
                  f"Cover: news headline sentiment (positive/negative/neutral breakdown), "
                  f"social media buzz and trending topics, analyst rating changes, "
                  f"insider activity, and an overall sentiment score with directional bias.")
-        result = agent.run(query, config)
-        run_err = _run_error_text(result)
-        if run_err:
-            return {"success": False, "error": run_err}
-        response_text = _extract_workflow_response(result)
-        return _with_warnings({"success": True, "symbol": symbol, "response": response_text}, agent)
+        return _run_query_workflow(query, api_keys, params, config, {"symbol": symbol})
 
     if action == "custom_query":
-        from finagent_core.core_agent import CoreAgent
-        agent = CoreAgent(api_keys=api_keys, user_id=params.get("user_id"))
-        _setup_agent_modules(agent, config, params)
         query = params.get("query")
         if not query:
             return {"success": False, "error": "Missing 'query' in params"}
-        result = agent.run(query, config)
-        run_err = _run_error_text(result)
-        if run_err:
-            return {"success": False, "error": run_err}
-        response_text = _extract_workflow_response(result)
-        return _with_warnings({"success": True, "response": response_text}, agent)
+        return _run_query_workflow(query, api_keys, params, config, {})
 
     # =========================================================================
     # Agent Memory (via CoreAgent module)
@@ -1220,14 +1200,8 @@ def dispatch_action_streaming(
                     if fallback_run_err:
                         raise RuntimeError(fallback_run_err)
                     resp_content = core_agent.get_response_content(response) or ""
-                    if resp_content:
-                        words = resp_content.split()
-                        chunk_size = 5
-                        for i in range(0, len(words), chunk_size):
-                            chunk = ' '.join(words[i:i+chunk_size])
-                            # Leading space between chunks (the host keeps one leading
-                            # space of a token) so concatenated tokens read as words.
-                            stream_print("token", (" " if i else "") + chunk)
+                    for piece in pieces(resp_content):
+                        stream_print("token", piece)
                 except Exception as fallback_err:
                     stream_error = str(fallback_err)
                     stream_print("error", stream_error)
@@ -1240,11 +1214,11 @@ def dispatch_action_streaming(
                 # empty response for consumers of the final JSON.
                 result = {"success": False, "error": stream_error}
             else:
-                stream_print("done", "completed")
+                # The answer itself, "" included: any other word here would be shown
+                # as the answer of a run that returned none.
+                stream_print("done", resp_content)
                 result = {"success": True, "response": resp_content}
-            if notes:
-                result["warnings"] = notes
-            return result
+            return _add_warnings(result, notes)
 
         except Exception as e:
             if core_agent._tracing:
@@ -1254,6 +1228,7 @@ def dispatch_action_streaming(
 
     if action == "run_team":
         from finagent_core.core_agent import CoreAgent
+        from finagent_core.core_agent_stream import StreamingCoreAgent
 
         query = params.get("query")
         team_config = params.get("team_config", config)
@@ -1273,34 +1248,20 @@ def dispatch_action_streaming(
                 return {"success": False, "error": "Input rejected by guardrails", "violations": guard_result["violations"]}
             query = guard_result["text"]
 
-        try:
-            members = team_config.get("members", [])
-            stream_print("thinking", f"Team has {len(members)} members")
-
-            for i, member in enumerate(members):
-                name = member.get("name", f"Agent {i+1}")
-                stream_print("thinking", f"Agent '{name}' processing...")
-
-            response = agent.run_team(query, team_config, params.get("session_id"))
-            team_stream_err = _run_error_text(response)
-            if team_stream_err:
-                stream_print("error", team_stream_err)
-                return {"success": False, "error": team_stream_err}
-            content = agent.get_response_content(response)
-
-            if content:
-                words = content.split()
-                chunk_size = 5
-                for i in range(0, len(words), chunk_size):
-                    chunk = ' '.join(words[i:i+chunk_size])
-                    stream_print("token", (" " if i else "") + chunk)
-
-            stream_print("done", "completed")
-            return {"success": True, "response": content}
-
-        except Exception as e:
-            stream_print("error", str(e))
-            return {"success": False, "error": str(e)}
+        streaming_agent = StreamingCoreAgent(
+            api_keys=api_keys,
+            user_id=params.get("user_id"),
+            stream_callback=lambda ct, c, m=None: stream_print(ct, c),
+        )
+        result, notes = {"success": False, "error": "Team run ended without an answer"}, []
+        for chunk in streaming_agent.run_team_streaming(query, team_config, params.get("session_id")):
+            if chunk["type"] == "warning":
+                notes.append(chunk["content"])
+            elif chunk["type"] == "error":
+                result = {"success": False, "error": chunk["content"]}
+            elif chunk["type"] == "done":
+                result = {"success": True, "response": chunk["content"]}
+        return _add_warnings(result, notes)
 
     # =========================================================================
     # Agentic Mode — durable, event-emitting task runners.

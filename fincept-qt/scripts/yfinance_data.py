@@ -688,6 +688,7 @@ def _quote_meta(row, symbol=None):
         # longName over the often truncated shortName; futures lose the contract
         # month ("Gold Dec 26" -> "Gold"). See _clean_display_name.
         "name": _text(_clean_display_name(str(symbol or row.get("symbol") or ""), row)),
+        "quoted_by": _text(row.get("_source")),          # who said it, when it was not Yahoo
         "currency": _text(row.get("currency")),          # as reported: "GBp" stays "GBp"
         "exchange": _text(row.get("exchange")),          # code: NMS, LSE, JPX
         "exchange_name": _text(row.get("fullExchangeName")),  # NasdaqGS, LSE, Tokyo
@@ -968,88 +969,15 @@ def _diag(message):
         pass
 
 
-def _fx_rate(from_ccy, to_ccy):
-    """Spot rate to convert from_ccy amounts into to_ccy (e.g. EUR -> USD)."""
-    if not from_ccy or not to_ccy or from_ccy == to_ccy:
-        return 1.0
-    try:
-        # The batched, cached v7 quote of the pair (fast_info.lastPrice downloaded a whole
-        # year of daily bars for one number).
-        rate = fy.fx_rate(from_ccy, to_ccy)
-        if rate and rate > 0:
-            return float(rate)
-    except Exception as exc:
-        # Cross-currency ratios are then left out of an otherwise successful payload.
-        _diag(f"WARNING FX rate lookup failed pair={from_ccy}{to_ccy} error={type(exc).__name__}")
-    return None
-
-
-def _statement_equity(ticker, symbol):
-    """Shareholders' equity from the latest balance sheet (statement currency), cached for a
-    day per symbol with the rest of the fundamentals; None when unknown."""
-    def fetch():
-        bs = ticker.balance_sheet
-        for row in ("Stockholders Equity", "Common Stock Equity", "Total Equity Gross Minority Interest"):
-            if bs is not None and row in bs.index:
-                val = bs.loc[row].dropna()
-                if len(val):
-                    return float(val.iloc[0])
-        return None
-    try:
-        return fy.cached("equity", symbol, fetch, max_age=fy.INFO_TTL_S)
-    except Exception:
-        return None
-
-
-def _cross_currency_ratios(ticker, info, fx_rates=None):
-    """Recompute price-vs-statement ratios when the stock trades in one currency and
-    reports in another (ASML: USD price, EUR statements; TSM: USD ADR, TWD statements).
-
-    Yahoo divides the trading-currency price by statement-currency figures, which gives
-    a P/B of 1,430 for ASML and a P/S of 0.44 for TSM. Here the statement figures are
-    converted to the trading currency first, and book value comes from the balance
-    sheet. Returns {} when the currencies match or the FX rate is unavailable, so the
-    caller keeps Yahoo's values.
-
-    `fx_rates` (optional dict) memoises rates across one batch (get_batch_info).
-    """
-    trade_ccy = info.get("currency")
-    fin_ccy = info.get("financialCurrency")
-    if not trade_ccy or not fin_ccy or trade_ccy == fin_ccy:
-        return {}
-    if fx_rates is not None:
-        pair = (fin_ccy, trade_ccy)
-        if pair not in fx_rates:
-            fx_rates[pair] = _fx_rate(fin_ccy, trade_ccy)
-        fx = fx_rates[pair]
-    else:
-        fx = _fx_rate(fin_ccy, trade_ccy)
-    if not fx:
-        return {}
-    out = {"fx_rate_statement_to_price": fx}
-    mcap = info.get("marketCap")
-    shares = info.get("sharesOutstanding")
-    revenue = info.get("totalRevenue")
-    ebitda = info.get("ebitda")
-    cash = info.get("totalCash") or 0
-    debt = info.get("totalDebt") or 0
-    equity = _statement_equity(ticker, str(info.get("symbol") or getattr(ticker, "ticker", "") or ""))
-    if equity and equity > 0:
-        # Company-level ratio (market cap / equity) so ADRs that bundle several
-        # ordinary shares (TSM: 1 ADR = 5 shares) are not off by the ADR ratio.
-        if mcap:
-            out["priceToBook"] = mcap / (equity * fx)
-        if shares:
-            out["bookValue"] = equity * fx / shares
-    if mcap:
-        ev = mcap + (debt - cash) * fx
-        out["enterpriseValue"] = ev
-        if revenue:
-            out["priceToSalesTrailing12Months"] = mcap / (revenue * fx)
-            out["enterpriseToRevenue"] = ev / (revenue * fx)
-        if ebitda:
-            out["enterpriseToEbitda"] = ev / (ebitda * fx)
-    return out
+def _live_info(symbol):
+    """fy.info() with the current quote laid over it and the price-vs-statement figures corrected
+    for the currency and the share they are in: what every fundamentals command reads."""
+    info = fy.info(symbol)  # one fetch per symbol per day, shared by every caller
+    if not _info_has_data(info):
+        return info
+    info = fy.with_quote(info, fy.quotes([symbol]).get(symbol))
+    info.update(fy.company_multiples(symbol, info))
+    return info
 
 
 _INFO_NAME_KEYS = ("longName", "shortName", "displayName")
@@ -1079,12 +1007,12 @@ def get_info(symbol):
     """Fetch company info for a symbol"""
     logs = []
     try:
-        ticker = yf.Ticker(symbol)
         with _yf_quiet(logs):
-            info = dict(fy.info(symbol))  # one fetch per symbol per day, shared by every caller
+            info = _live_info(symbol)
         if not _info_has_data(info):
             return _error_result(None, symbol, logs, default="not_found")
-        info.update(_cross_currency_ratios(ticker, info))
+        shares = fy.quoted_shares(info)
+        book_value = _finite(info.get('bookValue'))
 
         # Extract comprehensive information - many more fields available from yfinance
         info_data = {
@@ -1103,12 +1031,13 @@ def get_info(symbol):
             "description": info.get('longBusinessSummary', 'N/A'),
             "website": info.get('website', 'N/A'),
             "country": info.get('country', 'N/A'),
-            "currency": info.get('currency', 'USD'),
+            "currency": info.get('currency') or fy.listing_currency(symbol),
             "financial_currency": info.get('financialCurrency'),
             "exchange": info.get('exchange', 'N/A'),
             "employees": info.get('fullTimeEmployees'),
             # Additional comprehensive metrics
             "current_price": info.get('currentPrice'),
+            "price_time": _epoch(info.get('regularMarketTime')),  # when that price traded
             "target_high_price": info.get('targetHighPrice'),
             "target_low_price": info.get('targetLowPrice'),
             "target_mean_price": info.get('targetMeanPrice'),
@@ -1130,12 +1059,13 @@ def get_info(symbol):
             "operating_margins": info.get('operatingMargins'),
             "ebitda_margins": info.get('ebitdaMargins'),
             "profit_margins": info.get('profitMargins'),
-            "book_value": info.get('bookValue'),
+            "book_value": book_value,  # per quoted share, in the quote's currency (pounds, not pence)
             "price_to_book": info.get('priceToBook'),
             "enterprise_value": info.get('enterpriseValue'),
             "enterprise_to_revenue": info.get('enterpriseToRevenue'),
             "enterprise_to_ebitda": info.get('enterpriseToEbitda'),
-            "shares_outstanding": info.get('sharesOutstanding'),
+            # The whole company in quoted shares: Yahoo's sharesOutstanding is one class only.
+            "shares_outstanding": shares,
             "float_shares": info.get('floatShares'),
             "held_percent_insiders": info.get('heldPercentInsiders'),
             "held_percent_institutions": info.get('heldPercentInstitutions'),
@@ -1144,8 +1074,9 @@ def get_info(symbol):
             "peg_ratio": info.get('trailingPegRatio'),
             "total_assets": info.get('totalAssets'),
             "total_liabilities": info.get('totalLiab', info.get('totalLiabilities')),
-            "book_value_total": (info.get('bookValue') or 0) * (info.get('sharesOutstanding') or 0) if info.get('bookValue') and info.get('sharesOutstanding') else None,
-            "timestamp": int(datetime.now().timestamp())
+            "book_value_total": book_value * shares if book_value and shares else None,
+            # When the profile was fetched - it is kept for a day - not when it was asked for.
+            "timestamp": int(fy.fetched_at("info", symbol) or time.time())
         }
 
         return info_data
@@ -1251,12 +1182,95 @@ def _complete_partial_financials(symbol, prev):
     return out
 
 
+# ── Statements for a symbol Yahoo is not asked for ────────────────────────────
+#
+# exchange_filings.py names a line as yfinance does, in snake case ("net_ppe"), and a line it
+# knows no such name for by the source's own code. The exceptions: Yahoo's longer names, and None
+# for a line shown under its label, because it is not what Yahoo's line of a similar name holds
+# (the Chinese "dividends paid" include interest).
+_EXCHANGE_LINES = {
+    "total_liabilities": "Total Liabilities Net Minority Interest",
+    "total_non_current_liabilities": "Total Non Current Liabilities Net Minority Interest",
+    "dividends_paid": None,
+}
+_LINE_ACRONYMS = {"eps": "EPS", "ppe": "PPE", "ebit": "EBIT", "ebitda": "EBITDA"}
+
+
+def _exchange_line_name(row):
+    """The name the Financials tab knows this line by, or its label."""
+    key, label = row["key"], row.get("label") or row["key"]
+    if key in _EXCHANGE_LINES:
+        return _EXCHANGE_LINES[key] or label
+    if re.fullmatch(r"[a-z_]+", key):
+        return " ".join(_LINE_ACRONYMS.get(w, w.capitalize()) for w in key.split("_"))
+    return label
+
+
+def _exchange_table(answer, part):
+    """One statement as get_financials has it: ({period end: {line: value}}, line names). The names
+    run bottom-up, as in yfinance's frames."""
+    periods = [f"{p} 00:00:00" for p in answer.get("periods") or []]
+    table, names = {p: {} for p in periods}, []
+    for row in answer.get(part) or []:
+        name = _exchange_line_name(row)
+        if name in names:
+            name = f"{name} ({row['key']})"
+        names.append(name)
+        unit = 1 if row["key"].endswith("eps") else answer.get("unit") or 1
+        for period, value in zip(periods, row["values"]):
+            if value is not None:
+                table[period][name] = float(value) * unit
+    return {p: lines for p, lines in table.items() if lines}, names[::-1]
+
+
+def _exchange_financials(symbol):
+    """get_financials for a symbol Yahoo is not asked for, from exchange_filings.py, in the same shape
+    and with the "source" beside it. The trailing twelve months stay empty: the host adds up quarters."""
+    import exchange_filings
+
+    base = f"No financial statements available for {symbol}"
+
+    def ask(period):
+        answer = exchange_filings.main(["statements", symbol, "--period", period])
+        # A year to date is neither a year nor a quarter.
+        if answer.get("ok") and answer.get("period", period) != period:
+            return {"ok": False, "status": "no_data", "message": f"{answer.get('source')} has only a summary."}
+        return answer
+    annual = ask("annual")
+    if not annual.get("ok"):
+        status = annual.get("status")
+        if status in ("not_available", "unknown_symbol"):
+            return _failure(symbol, "no_data", f"{base}: the terminal has no source of statements for this exchange "
+                                               "that works without Yahoo Finance.")
+        code = {"source_unavailable": "network", "source_changed": "unknown"}.get(status, "no_data")
+        return _failure(symbol, code, f"{base}: {annual.get('message')}")
+    quarter = ask("quarter")
+    parts = {"income_statement": "income", "balance_sheet": "balance", "cash_flow": "cashflow"}
+    years = {name: _exchange_table(annual, part) for name, part in parts.items()}
+    quarters = {name: _exchange_table(quarter if quarter.get("ok") else {}, part) for name, part in parts.items()}
+    if not any(table for table, _ in years.values()):
+        return _failure(symbol, "no_data", base)
+    out = {"symbol": symbol, **{name: table for name, (table, _) in years.items()},
+           "row_order": {**{name: order for name, (_, order) in years.items()},
+                         **{f"quarterly_{name}": order for name, (_, order) in quarters.items()}},
+           "timestamp": int(datetime.now().timestamp()),
+           "currency": annual.get("currency"),
+           "quarterly": {name: table for name, (table, _) in quarters.items()},
+           "ttm": {"income_statement": {}, "cash_flow": {}},
+           "source": annual.get("source")}
+    if quarter.get("status") in ("source_unavailable", "source_changed"):
+        out["_missing"] = ["quarterly_income_stmt", "quarterly_balance_sheet", "quarterly_cashflow"]
+    return out
+
+
 def _get_financials_uncached(symbol, prev=None):
     """Fetch financial statements for a symbol.
 
     {"error", "symbol", "code"} when all three statements are empty — an empty
     payload used to be cached (and stored as last-known-good) by the host.
     """
+    if fy.not_from_yahoo(symbol):
+        return _exchange_financials(symbol)
     if prev and prev.get("_missing") and not prev.get("error"):
         try:
             return _complete_partial_financials(symbol, prev)
@@ -1310,6 +1324,9 @@ def _get_financials_uncached(symbol, prev=None):
         if not (financials_data["income_statement"] or financials_data["balance_sheet"]
                 or financials_data["cash_flow"]):
             return _no_statements_error(ticker, symbol, logs)
+        # The statements' own currency, which is not always the profile's financialCurrency
+        # (Vale: statements in dollars, profile in reais). None when Yahoo does not say.
+        financials_data["currency"] = fy.balance_totals(symbol).get("currency")
 
         # Quarterly statements and Yahoo's trailing-twelve-month columns (Equity Research
         # ANNUAL / QUARTERLY / TTM toggle). Optional: a listing that files no quarters
@@ -1348,6 +1365,117 @@ def _get_financials_uncached(symbol, prev=None):
         code, msg = _classify_failure(e, symbol, logs)
         return _failure(symbol, code, f"No financial statements available for {symbol}: {msg}")
 
+# ── Bars while Yahoo does not answer ─────────────────────────────────────────
+#
+# A request Yahoo leaves unanswered takes 15 to 40 s to fail, and the daemon works on one
+# command at a time: with Yahoo unreachable, every chart of a screen in turn held back the
+# prices and the charts behind it. So a quote, sparkline or chart command stops asking for bars
+# after one unanswered (or throttled) request, and after two unanswered ones in a row, across
+# commands, all of them read the bar cache alone for half a minute; then one request tries
+# again. Saved bars that were due for a refresh and did not get it are reported as such.
+_OUTAGE_AFTER = 2
+_OUTAGE_PAUSE_S = 30
+_SLOW_FAILURE_S = 5  # a request that took longer than this to fail was not refused, it hung
+_outage = {"failed": 0, "until": 0.0}
+
+
+def _note_request(code):
+    """Record how a request for bars ended: None = Yahoo answered, else its failure code. Only
+    "network" counts; throttling has its own breaker (fincept_yahoo), the rest is the symbol's."""
+    if code is None:
+        _outage["failed"] = 0
+    elif code == "network":
+        _outage["failed"] += 1
+        if _outage["failed"] >= _OUTAGE_AFTER:
+            _outage["until"] = time.monotonic() + _OUTAGE_PAUSE_S
+
+
+def _outage_reason():
+    """{"code", "message"} while Yahoo is not asked for bars, else None."""
+    if time.monotonic() >= _outage["until"]:
+        return None
+    return {"code": "network", "message": "Cannot reach Yahoo Finance: the last requests got no answer. "
+                                          "Trying again shortly"}
+
+
+fy.yahoo_out = lambda: _outage_reason() is not None
+
+
+@contextlib.contextmanager
+def _saved_bars_only(on=True):
+    """While `on`, the bar cache sends no request: it answers with what it has, old bars too."""
+    store = fy.store() if on else None
+    if store is None or store.offline:
+        yield
+        return
+    store.offline = True
+    try:
+        yield
+    finally:
+        store.offline = False
+
+
+def _saved_bars_meta(symbol, interval="1d"):
+    """Metadata of the symbol's entry in the bar cache; {} when there is none."""
+    try:
+        ps = fy._price_store_module()
+        iv = ps.normalize_interval(interval)
+        e = fy.store().read_entry(ps.normalize_symbol(symbol), "1h" if iv == "4h" else iv, touch=False)
+        return dict(e.meta) if e is not None else {}
+    except Exception:
+        return {}
+
+
+def _screen_bars(symbol, period, interval, no_data_msg, no_answer=None):
+    """(bars, why) of one symbol for a screen. `bars` is _cached_history()'s frame, None when there
+    is none. `why` is None when they are as recent as the market asks for, else {"code",
+    "message"}: why there are no bars, or why these are saved ones that Yahoo could not refresh.
+    `no_answer` ({"code", "message"}): Yahoo is not asked, for this reason. Raises only what is
+    not a failed fetch."""
+    # Other sources have their own ups and downs, also the one that stands in during an outage.
+    yahoo = not (fy.not_from_yahoo(symbol) or (_outage_reason() and fy.local_prices.stand_in(symbol)))
+    no_answer = (no_answer or _outage_reason()) if yahoo else None
+    if no_answer and not _saved_bars_meta(symbol, interval):
+        return None, dict(no_answer)
+    try:
+        with _yf_quiet(), _saved_bars_only(no_answer is not None):
+            hist, prov, _meta = _cached_history(symbol, period=period, interval=interval)
+    except Exception as e:
+        if no_answer and getattr(e, "code", None) == "OFFLINE_MISS":
+            return None, dict(no_answer)  # saved, but not as far back as asked for
+        failed = _store_failure(e, symbol, no_data_msg)
+        if failed is None:
+            raise
+        if yahoo:
+            _note_request(failed["code"])
+        return None, {"code": failed["code"], "message": failed["error"]}
+    if not prov.get("stale"):
+        if yahoo and not no_answer and not prov.get("fromCache"):
+            _note_request(None)
+        return hist, None
+    if no_answer:
+        return hist, dict(no_answer)
+    reason = str(prov.get("staleReason") or "")
+    code = _failure_code(reason) or "unknown"
+    if yahoo:
+        _note_request(code)
+    return hist, {"code": code, "message": _failure_message(code, reason, symbol)}
+
+
+def _screen_history(symbol, period, interval):
+    """(get_historical_period()'s answer, old). The bars are read here first: when Yahoo does not
+    answer for them, everything else the chart needs comes from the bar cache too, and `old` says
+    that its bars are saved ones."""
+    no_answer = None if fy.not_from_yahoo(symbol) or fy.local_prices.stand_in(symbol) else _outage_reason()
+    bars, why = _screen_bars(
+        symbol, period, interval, f"No price data for {symbol} (period={period}, interval={interval})", no_answer)
+    if bars is None and why["code"] in _TRANSIENT_CODES:
+        return _failure(symbol, why["code"], why["message"]), False
+    old = bars is not None and why is not None
+    with _saved_bars_only(old or no_answer is not None):
+        return get_historical_period(symbol, period, interval), old
+
+
 def _download_miss(symbol, dl_errors, no_data_msg):
     """{"code", "message"} for a symbol yf.download() returned no rows for,
     from the per-symbol reason yfinance recorded (shared._ERRORS) when there is one."""
@@ -1358,20 +1486,48 @@ def _download_miss(symbol, dl_errors, no_data_msg):
     return {"code": code, "message": message}
 
 
-def _bar_quotes(symbols, v7_rows, miss):
+def _bar_quotes(symbols, v7_rows, miss, no_answer=None, ask=True):
     """Quote rows priced from yf.download() daily bars, for the symbols the v7
     quote did not price. Returns (rows, complete): `complete` is True when the
     download raised and the rows come from get_quote() one by one, already
     carrying their extension fields. Every symbol left without a row is
     reported through miss(symbol, {"code", "message"}). `v7_rows` is the v7
-    answer the caller already has; no further v7 request is made."""
+    answer the caller already has; no further v7 request is made.
+    `no_answer` ({"code", "message"}): Yahoo left the v7 request unanswered, so a
+    row not priced from bars downloaded just now is an old one. `ask` False: do
+    not ask it for bars either, use the saved ones."""
+    asked = time.time()
+    # First bring the bars up to date, one symbol at a time and only while Yahoo answers.
+    stop = None if ask else no_answer
+    saved_only = set()  # symbols priced from bars Yahoo could not refresh
+    with_bars = []
+    for symbol in symbols:
+        no_data = {"code": "no_data", "message": f"No recent price data for {symbol}"}
+        try:
+            bars, why = _screen_bars(symbol, "5d", "1d", no_data["message"], stop)
+        except Exception as e:
+            code, message = _classify_failure(e, symbol)
+            bars, why = None, {"code": code, "message": message}
+        if stop is None and why and why["code"] in _TRANSIENT_CODES and not fy.not_from_yahoo(symbol):
+            stop = why
+        if bars is None:
+            miss(symbol, dict(why or no_data))
+            continue
+        with_bars.append(symbol)
+        if why or (no_answer and (fy.bar_fetched(symbol) or 0) < asked):
+            saved_only.add(symbol)
+    symbols = with_bars
+    if not symbols:
+        return [], False
     try:
         # Daily bars from the shared on-disk bar cache (fincept_yahoo.download): a symbol
         # priced here a minute ago, or one Yahoo does not know (remembered for a day), costs
         # no request; yf.download asked Yahoo once per symbol on every refresh.
         # 5 sessions guarantee at least 2 trading days for futures/commodities.
-        with _yf_quiet():
-            data = fy.download(symbols, period="5d", group_by='ticker', auto_adjust=True)
+        # Prices as traded (adjusted for splits only): a dividend taken out of the previous
+        # close would show as a gain of the day the share goes ex-dividend.
+        with _yf_quiet(), _saved_bars_only():
+            data = fy.download(symbols, period="5d", group_by='ticker', auto_adjust=False)
         dl_errors = _yf_download_errors()
     except Exception as e:
         code, message = _classify_failure(e)
@@ -1447,6 +1603,7 @@ def _bar_quotes(symbols, v7_rows, miss):
                 "previous_close": _px(previous_close, d),
                 # when the bars were fetched (bar cache), not market time
                 "timestamp": int(fy.bar_fetched(symbol) or datetime.now().timestamp()),
+                "served_from": "stale" if symbol in saved_only else "bars",
                 "exchange": "",
                 # Trading session the price belongs to (the last daily bar's date, in
                 # the exchange's calendar) — "as of" for a closed market's last price.
@@ -1490,6 +1647,9 @@ def _batch_quotes_detailed(symbols):
       quotes  the list get_batch_quotes() has always returned, in request order.
               Each row has symbol (as requested), price, change, change_percent,
               volume, high, low, open, previous_close, timestamp (fetch time),
+              served_from ("network" | "memory" | "disk"; "bars" = priced from
+              daily bars; "stale" = Yahoo could not be asked, so this is an older
+              quote, or older bars: `timestamp` says from when),
               exchange, market_date (the price's session, exchange calendar),
               price_digits, and — when Yahoo's v7 quote answered (or, for the
               static ones, an earlier answer is remembered) — name, currency,
@@ -1510,10 +1670,21 @@ def _batch_quotes_detailed(symbols):
     def miss(symbol, entry):
         errors.setdefault(symbol, entry)
 
+    began = time.monotonic()
     try:
         v7_rows = _v7_quote_rows(symbols)
+        v7_error = fy.last_quote_error() if any(symbols) else None
     except Exception:
-        v7_rows = {}
+        v7_rows, v7_error = {}, None
+    no_answer = None  # why, when Yahoo left the v7 request unanswered
+    if v7_error is not None:
+        code, message = _classify_failure(v7_error)
+        _note_request(code)
+        if code == "network":
+            no_answer = {"code": code, "message": message}
+    # A host that cannot be reached at all says so at once, and the charts are on another one:
+    # worth a try. After a request that hung they would most likely hang too.
+    ask_for_bars = no_answer is None or time.monotonic() - began < _SLOW_FAILURE_S
     for symbol in symbols:  # the other spelling of a USD-base FX pair (_USD_FX_PAIR_RE)
         key = str(symbol).upper()
         m = _USD_FX_PAIR_RE.match(key)
@@ -1534,7 +1705,7 @@ def _batch_quotes_detailed(symbols):
     complete = ()
     rest = [s for s in dict.fromkeys(symbols) if s not in rows]
     if rest:
-        bar_rows, done = _bar_quotes(rest, v7_rows, miss)
+        bar_rows, done = _bar_quotes(rest, v7_rows, miss, no_answer, ask_for_bars)
         complete = {id(r) for r in bar_rows} if done else ()
         for row in bar_rows:
             rows.setdefault(row.get("symbol"), row)
@@ -1645,58 +1816,80 @@ _SPARK_MAX_AGE_S = 300
 def get_batch_sparklines(symbols, period="5d", interval="1h"):
     """Fetch close price series for multiple symbols — used for blotter sparklines.
     Returns: {"AAPL": [170.1, 171.3, ...], "MSFT": [...], ...}
-    A request that yields no series at all returns {"error": "<reason>"}.
+    A request that yields no series at all returns {"error": "<reason>", "code": "<code>"}.
 
     Yahoo's spark endpoint answers 20 symbols per request (yf.download asked once per
-    symbol), cached in memory for _SPARK_MAX_AGE_S. Symbols it has no series for, or every
-    symbol when it fails for a reason other than a rate limit, come from the shared bar cache.
+    symbol), cached in memory for _SPARK_MAX_AGE_S. Symbols it has no series for come from the
+    shared bar cache; when it does not answer, or throttles us, every symbol does, and Yahoo is
+    not asked again for each.
+    """
+    return _batch_sparklines_detailed(symbols, period, interval)[0]
+
+
+def _batch_sparklines_detailed(symbols, period="5d", interval="1h"):
+    """get_batch_sparklines(), plus why symbols have no series and which series are old.
+
+    Returns (answer, errors, old):
+      answer  what get_batch_sparklines() returns
+      errors  {symbol: {"code", "message"}} for each symbol without a series
+      old     the symbols whose series is from saved bars Yahoo could not refresh
     """
     symbols = [s for s in dict.fromkeys(symbols or []) if s]
     result = {}
-    failures = {}
+    errors = {}
+    old = []
     rest = symbols
-    try:
-        with _yf_quiet():
-            result = fy.spark(symbols, period, interval, max_age=_SPARK_MAX_AGE_S)
-        rest = [s for s in symbols if s not in result]
-    except Exception as e:
-        code, message = _classify_failure(e)
-        if code == "rate_limited":
-            return {"error": message, **_rate_limit_extra()}
-        _diag(f"WARNING spark request failed, using the bar cache error={type(e).__name__}")
-    for symbol in rest:
+    no_answer = _outage_reason()  # why Yahoo is not asked (any more), or None
+    if no_answer is None:
         try:
             with _yf_quiet():
-                hist, _prov, _meta = _cached_history(symbol, period=period, interval=interval)
-            closes = hist["Close"].dropna()
-            if closes.empty:
-                failures[symbol] = {"code": "no_data", "message": f"No sparkline data for {symbol}"}
-                continue
-            result[symbol] = [round(float(v), 4) for v in closes.tolist()]
+                result = fy.spark(symbols, period, interval, max_age=_SPARK_MAX_AGE_S)
+            rest = [s for s in symbols if s not in result]
+            _note_request(None)
+        except Exception as e:
+            code, message = _classify_failure(e)
+            _note_request(code)
+            if code in _TRANSIENT_CODES:
+                no_answer = {"code": code, "message": message}
+            if code != "rate_limited":
+                _diag(f"WARNING spark request failed, using the bar cache error={type(e).__name__}")
+    for symbol in rest:
+        no_data = {"code": "no_data", "message": f"No sparkline data for {symbol}"}
+        closes = []  # as traded, like Yahoo's own series
+        try:
+            bars, why = _screen_bars(symbol, period, interval, no_data["message"], no_answer)
+            if bars is not None:
+                closes = [round(c, 4) for c in _traded_closes(symbol, period, interval).values() if c is not None]
         except Exception as exc:
-            failed = _store_failure(exc, symbol, f"No sparkline data for {symbol}")
-            if failed is None:
-                _diag(f"WARNING Sparkline skipped symbol={symbol} error={type(exc).__name__}")
-                failed = {"code": "unknown", "error": f"No sparkline data for {symbol}"}
-            failures[symbol] = {"code": failed.get("code"), "message": failed.get("error")}
-            if failed.get("code") == "rate_limited":
-                break
+            _diag(f"WARNING Sparkline skipped symbol={symbol} error={type(exc).__name__}")
+            why = dict(no_data, code="unknown")
+        if no_answer is None and why and why["code"] in _TRANSIENT_CODES and not fy.not_from_yahoo(symbol):
+            no_answer = why
+        if not closes:
+            errors[symbol] = dict(why or no_data)
+            continue
+        result[symbol] = closes
+        if why:
+            old.append(symbol)
+    if any(e["code"] == "rate_limited" for e in errors.values()):
+        extra = _rate_limit_extra()
+        errors = {s: {**e, **extra} if e["code"] == "rate_limited" else e for s, e in errors.items()}
     if symbols and not result:
-        summary = _summarize_failures(failures) if failures else {"message": "No data"}
-        out = {"error": summary.get("message") or "No data"}
+        summary = _summarize_failures(errors)
+        out = {"error": summary.get("message") or "No data", "code": summary.get("code") or "unknown"}
         if summary.get("retry_after_s"):
             out["retry_after_s"] = summary["retry_after_s"]
-        return out
-    return result
+        return out, errors, []
+    return result, errors, old
 
 
 def get_batch_all(payload):
-    """Unified batch fetcher — returns quotes + sparklines + histories in a single call.
+    """Unified batch fetcher — quotes, sparklines and histories, any of them in one call.
 
-    Called by MarketDataService::refresh() so one DataHub refresh tick spawns a single
-    Python process rather than three (quote + sparkline + history). Shares the same
-    cached paths as the individual endpoints (quote cache, spark cache, bar cache) —
-    no behaviour change per family, just fewer process spawns and requests.
+    Called by MarketDataService::refresh() on the daemon, which answers one call at a time and
+    only when all of it is done: the terminal therefore asks for the quotes of a refresh in one
+    call, and for charts in small ones after it. Shares the cached paths of the individual
+    endpoints (quote cache, spark cache, bar cache).
 
     payload = {
       "quotes":     [sym, ...],                         # optional
@@ -1711,12 +1904,17 @@ def get_batch_all(payload):
                                                           # symbol with no quote
         "quotes_error": "<reason>",       # only when the whole quote fetch failed /
         "quotes_error_code": "<code>",    # returned nothing for a non-empty request
-        "sparklines": {sym: [close, ...], ...}   or {"error": "<reason>"},
+        "sparklines": {sym: [close, ...], ...}   or {"error": "<reason>", "code": "<code>"},
+        "sparkline_errors": {sym: {"code", "message"}, ...},  # when some have no series
+        "sparklines_stale": [sym, ...],   # when some are drawn from saved bars (below)
         "histories":  [{"symbol","period","interval","points":[...]
-                        [, "error": "<reason>", "code": "<code>"]}],
+                        [, "stale": True]
+                        [, "error": "<reason>", "code": "<code>"[, "retry_after_s": n]]}],
       }
     A history entry carries "error"/"code" whenever its points are empty or its
     fetch failed ("points" is then []). Codes: see "Failure reporting" above.
+    "stale" marks bars that were due for a refresh Yahoo did not answer (or refused):
+    they are the last ones saved, worth showing and worth asking for again soon.
     Any family absent from `payload` is omitted from the result.
     """
     out = {}
@@ -1734,7 +1932,11 @@ def get_batch_all(payload):
 
     spark_syms = payload.get("sparklines") or []
     if spark_syms:
-        out["sparklines"] = get_batch_sparklines(spark_syms)
+        out["sparklines"], spark_errors, old = _batch_sparklines_detailed(spark_syms)
+        if spark_errors:
+            out["sparkline_errors"] = spark_errors
+        if old:
+            out["sparklines_stale"] = old
 
     hist_reqs = payload.get("histories") or []
     if hist_reqs:
@@ -1747,7 +1949,7 @@ def get_batch_all(payload):
                 interval = req.get("interval", "1d")
                 if not sym:
                     continue
-                points = get_historical_period(sym, period, interval)
+                points, old = _screen_history(sym, period, interval)
                 entry = {
                     "symbol": sym,
                     "period": period,
@@ -1761,6 +1963,10 @@ def get_batch_all(payload):
                     entry["error"] = failed.get("error") or \
                         f"No price data for {sym} (period={period}, interval={interval})"
                     entry["code"] = failed.get("code") or "no_data"
+                    if failed.get("retry_after_s"):
+                        entry["retry_after_s"] = failed["retry_after_s"]
+                elif old:
+                    entry["stale"] = True
                 histories.append(entry)
             except Exception as e:
                 code, message = _classify_failure(e, req.get("symbol"))
@@ -1781,12 +1987,12 @@ def get_company_profile(symbol):
     """Get company profile data formatted for peer comparison"""
     logs = []
     try:
-        ticker = yf.Ticker(symbol)
         with _yf_quiet(logs):
             info = fy.info(symbol)  # shared daily cache
 
         if not info or 'symbol' not in info or not _info_has_data(info):
             return _error_result(None, symbol, logs, default="not_found")
+        info = fy.with_quote(info, fy.quotes([symbol]).get(symbol))
 
         # Format data to match FMP structure
         profile = {
@@ -1803,7 +2009,7 @@ def get_company_profile(symbol):
             "phone": info.get("phone", ""),
             "marketCap": info.get("marketCap", 0),
             "employees": info.get("fullTimeEmployees", 0),
-            "currency": info.get("currency", "USD"),
+            "currency": info.get("currency") or fy.listing_currency(symbol),
             "beta": info.get("beta", 0),
             "price": info.get("currentPrice", info.get("regularMarketPrice", 0)),
             "changes": info.get("regularMarketChangePercent", 0),
@@ -1817,19 +2023,17 @@ def get_financial_ratios(symbol):
     """Get financial ratios formatted for peer comparison"""
     logs = []
     try:
-        ticker = yf.Ticker(symbol)
         with _yf_quiet(logs):
-            info = fy.info(symbol)  # shared daily cache
+            info = _live_info(symbol)
 
         if not info or 'symbol' not in info or not _info_has_data(info):
             return _error_result(None, symbol, logs, default="not_found")
-        info = dict(info)
-        info.update(_cross_currency_ratios(ticker, info))
 
-        # Calculate free cash flow per share
-        free_cashflow = info.get("freeCashflow", 0)
-        shares_outstanding = info.get("sharesOutstanding", 1)
-        fcf_per_share = free_cashflow / shares_outstanding if shares_outstanding else 0
+        # Free cash flow per quoted share, in the quote's currency like the price it is read against.
+        free_cashflow = _finite(info.get("freeCashflow"))
+        shares = fy.quoted_shares(info)
+        fx = info.get("fx_rate_statement_to_price", 1.0)
+        fcf_per_share = free_cashflow * fx / shares if (free_cashflow is not None and shares and fx) else None
 
         ratios = {
             "symbol": symbol,
@@ -1955,7 +2159,7 @@ def _info_row(symbol, info):
         "fifty_two_week_low": pos("fiftyTwoWeekLow"),
         "average_volume": _first(pos("averageVolume"), pos("averageDailyVolume3Month")),
         "average_volume_10d": _first(pos("averageVolume10days"), pos("averageDailyVolume10Day")),
-        "shares_outstanding": pos("sharesOutstanding"),
+        "shares_outstanding": fy.quoted_shares(info),  # the whole company, not one share class
         "float_shares": pos("floatShares"),
         "short_ratio": num("shortRatio"),
         "short_percent_float": num("shortPercentOfFloat"),
@@ -1985,8 +2189,8 @@ def _batch_info_one(symbol, state, logs):
         return symbol, None, {"code": "rate_limited", "message": _failure_message("rate_limited", "", symbol)}
     own_hints = _pooled_hints(logs)
     try:
-        ticker = yf.Ticker(symbol)
-        info = dict(fy.info(symbol))  # shared daily cache: a symbol any screen loaded today is free
+        # Shared daily cache: a symbol any screen loaded today is free.
+        info = fy.with_quote(fy.info(symbol), state["quotes"].get(symbol))
     except Exception as e:
         code, message = _classify_failure(e, symbol, own_hints())
         if code == "rate_limited":
@@ -2000,10 +2204,10 @@ def _batch_info_one(symbol, state, logs):
             state["rate_limited"] = True
         return symbol, None, {"code": code, "message": message}
     try:
-        # Same price-vs-statement currency correction as get_info / financial_ratios,
-        # so P/B, P/S and EV ratios agree with fetch_info(). Only costs requests
-        # for cross-currency listings; FX rates are shared across the batch.
-        info.update(_cross_currency_ratios(ticker, info, state["fx"]))
+        # Same price-vs-statement correction as get_info / financial_ratios, so P/B, P/S
+        # and EV ratios agree with fetch_info(). Only costs requests for listings in another
+        # currency or share than their statements; FX rates are shared across the batch.
+        info.update(fy.company_multiples(symbol, info, state["fx"]))
     except Exception:
         pass
     return symbol, _info_row(symbol, info), None
@@ -2027,12 +2231,13 @@ def get_batch_info(symbols):
     out = {"info": {}, "info_errors": {}}
     if not unique:
         return out
-    state = {"rate_limited": False, "fx": {}}
+    state = {"rate_limited": False, "fx": {}, "quotes": {}}
     try:
-        # One batched quote request for the whole list: each Ticker.info below then reads
-        # its v7 part from the quote cache instead of one request per symbol.
+        # One batched quote request for the whole list: it is laid over each day-old profile,
+        # and a profile fetched below reads its v7 part from the quote cache instead of one
+        # request per symbol.
         with _yf_quiet():
-            fy.quote_entries(unique)
+            state["quotes"] = fy.quotes(unique)
     except Exception:
         pass
     with _yf_quiet_pool() as logs:
@@ -2092,11 +2297,44 @@ def _yahoo_search_api(query_str, limit=20, timeout=5):
             "name": q.get("longname") or q.get("shortname", ""),
             "exchange": q.get("exchange", ""),
             "type": q.get("quoteType", "EQUITY"),
-            "currency": q.get("currency", "USD"),
+            "currency": q.get("currency") or fy.listing_currency(symbol),
             "sector": "",
             "industry": q.get("industry", "")
         })
     return results
+
+
+def _search_hits(query_str, limit=20, timeout=5):
+    """_yahoo_search_api() for the text a user typed, in the script of their country too.
+
+    The source of the Chinese prices knows Chinese names and Hong Kong's short codes: it answers
+    alone in mainland China, where Yahoo cannot be reached, and next to Yahoo in Hong Kong. Yahoo
+    refuses text that is not in Latin letters (HTTP 400): outside the US and India that is nothing
+    found, not a failure."""
+    home = os.environ.get("FINCEPT_HOME_COUNTRY", "").strip().upper()
+    local = None
+    if home in ("CN", "HK"):
+        listed = re.fullmatch(r"(\d{4,6})\.(SS|SZ|BJ|HK)", query_str.upper())  # known there without the suffix
+        try:
+            local = [{**hit, "currency": fy.listing_currency(hit["symbol"]), "sector": "", "industry": ""}
+                     for hit in fy.local_prices.search(listed[1] if listed else query_str)
+                     if not listed or hit["symbol"] == listed[0]][:limit]
+        except Exception:
+            if home == "CN":
+                raise
+        if home == "CN":
+            return local
+    try:
+        hits = _yahoo_search_api(query_str, limit, timeout)
+    except Exception as e:
+        if local is None and not (_home_suffixes() and "HTTP Error 400" in str(e)):
+            raise
+        hits = []
+    if not local:
+        return hits
+    first, then = (hits, local) if re.search("[A-Za-z]", query_str) else (local, hits)
+    known = {hit["symbol"] for hit in first}
+    return (first + [hit for hit in then if hit["symbol"] not in known])[:limit]
 
 
 def search_symbols(query, limit=20):
@@ -2114,11 +2352,11 @@ def search_symbols(query, limit=20):
             return {"results": [], "query": query, "count": 0}
 
         try:
-            results = _yahoo_search_api(query_str, limit)
+            results = _search_hits(query_str, limit)
         except Exception as search_err:
             # Fallback: try the exact symbol as a yfinance Ticker
             query_upper = query_str.upper()
-            suffixes = ["", ".NS", ".BO"]
+            suffixes = ["", *_home_suffixes(), ".NS", ".BO"]
             for suffix in suffixes:
                 candidate = query_upper + suffix
                 try:
@@ -2129,7 +2367,7 @@ def search_symbols(query, limit=20):
                             "name": info.get("longName", info.get("shortName", "")),
                             "exchange": info.get("exchange", ""),
                             "type": info.get("quoteType", "EQUITY"),
-                            "currency": info.get("currency", "USD"),
+                            "currency": info.get("currency") or fy.listing_currency(candidate),
                             "sector": info.get("sector", ""),
                             "industry": info.get("industry", "")
                         })
@@ -2273,8 +2511,9 @@ def _candidate_yf_symbols(symbol):
     # Already has an exchange suffix or is an index/crypto/forex pair → trust it.
     if '.' in s or s.startswith('^') or '-' in s or '=' in s:
         return [s]
-    # Bare ticker — try US first, then Toronto, NSE, BSE, LSE, ASX, Hong Kong.
-    return [s, f"{s}.TO", f"{s}.NS", f"{s}.BO", f"{s}.L", f"{s}.AX", f"{s}.HK"]
+    # Bare ticker — the user's own market, then US, Toronto, NSE, BSE, LSE, ASX, Hong Kong.
+    return list(dict.fromkeys([s + suf for suf in _home_suffixes()] +
+                              [s, f"{s}.TO", f"{s}.NS", f"{s}.BO", f"{s}.L", f"{s}.AX", f"{s}.HK"]))
 
 
 def _resolve_for_history(symbols, period):
@@ -2463,6 +2702,17 @@ def _cached_history(symbol, period=None, interval="1d", start=None, end=None):
     return out, prov, meta
 
 
+def _traded_closes(symbol, period, interval):
+    """{bar time (epoch s): close as it traded, adjusted for splits only} of the bars
+    _cached_history() returns for the same arguments. The closes there also have every later
+    dividend taken out: right for a total return, wrong as a price, a price return or the
+    numerator of a P/E. From the bars just read, however old (max_age): never a request, which
+    would only wait once more for a Yahoo that did not answer the first."""
+    df, prov = fy.frame(symbol, period=period, interval=interval, adjust="split", max_age=float("inf"))
+    times = fy._localize(df.index, prov.get("exchangeTz"))
+    return {int(t.timestamp()): _num(c) for t, c in zip(times, df["Close"]) if not pd.isna(t)}
+
+
 def _store_failure(exc, symbol, no_data_msg):
     """The {"error", "symbol", "code"} object for a bar-cache failure, or None when `exc` is
     not one (a bug: the caller re-raises it)."""
@@ -2536,6 +2786,9 @@ def get_historical_period(symbol, period='6mo', interval='1d'):
 
     Returns the bar list, or {"error", "symbol", "code"} when Yahoo has no rows
     (see "Failure reporting" above) — never an empty list.
+
+    Open to close are adjusted for splits and dividends. A bar whose close differs before
+    the dividend adjustment also has "price_close", the close as it traded.
     """
     logs = []
     no_data_msg = f"No price data for {symbol} (period={period}, interval={interval})"
@@ -2543,9 +2796,11 @@ def get_historical_period(symbol, period='6mo', interval='1d'):
         # One on-disk bar cache per symbol + interval (fincept_yahoo / price_store): the first
         # request downloads a long span once, every period is a local slice of it, and later
         # requests fetch only the missing tail when the market has moved on.
+        traded = {}
         try:
             with _yf_quiet(logs):
                 hist, _prov, meta = _cached_history(symbol, period=period, interval=interval)
+                traded = _traded_closes(symbol, period, interval)
         except Exception as e:
             failed = _store_failure(e, symbol, no_data_msg)
             if failed is None:
@@ -2566,14 +2821,18 @@ def get_historical_period(symbol, period='6mo', interval='1d'):
             close = _num(row['Close'])
             if close is None:
                 continue
-            historical_data.append({
+            bar = {
                 "timestamp": int(index.timestamp()),
                 "open": _num(row['Open']),
                 "high": _num(row['High']),
                 "low": _num(row['Low']),
                 "close": close,
                 "volume": _int(row['Volume'], 0)
-            })
+            }
+            price = traded.get(bar["timestamp"])
+            if price is not None and abs(price - close) > 1e-9 * abs(price):
+                bar["price_close"] = price
+            historical_data.append(bar)
 
         if not historical_data:
             return _failure(symbol, "no_data", no_data_msg)
@@ -2601,6 +2860,18 @@ _ONE_LETTER_EXCHANGE_SUFFIXES = frozenset("LFVT")
 # Yahoo's own ranking of listings with that root (BMW -> BMW.DE, not BMW.BO),
 # but are fetched in the first parallel round so using them costs no extra trip.
 _RESOLVE_SUFFIXES = (".NS", ".BO")
+
+
+def _home_suffixes():
+    """Yahoo suffixes of the user's own market (".JK"; ".SS", ".SZ"), which the terminal passes on.
+
+    Empty in the US and in India, whose order stays as written above, and outside the terminal.
+    """
+    if os.environ.get("FINCEPT_HOME_REGION", "") in ("", "US", "IN", "GLOBAL"):
+        return ()
+    return tuple(x for x in os.environ.get("FINCEPT_HOME_SUFFIXES", "").split(",") if re.fullmatch(r"\.[A-Z]{1,3}", x))
+
+
 # Last resort for a bare token that nothing above placed: one parallel round,
 # so widening this list costs no extra wall time.
 _RESOLVE_WIDE_SUFFIXES = (".L", ".TO", ".AX", ".DE", ".PA")
@@ -2656,6 +2927,12 @@ def _probe_symbol(sym, timeout):
 
 def _probe_symbol_uncached(sym, timeout):
     try:
+        if fy.not_from_yahoo(sym):
+            row = fy.local_prices.quotes([sym]).get(sym.upper())
+            if row:
+                return {"ok": True, "exchange": str(row.get("exchange") or ""),
+                        "name": str(row.get("longName") or row.get("shortName") or "")}
+            return {"ok": False, "code": "not_found", "message": f"{fy.not_from_yahoo(sym)} has no data for {sym}"}
         ticker = yf.Ticker(sym)
         hist = _yf_history(ticker, period="1mo", interval="1d", timeout=timeout)
         if hist is not None and not hist.empty and not hist["Close"].dropna().empty:
@@ -2738,6 +3015,11 @@ def _confident_name_hit(typed, hits):
                if str(h.get("type") or "").upper() in _RESOLVE_CONFIDENT_TYPES and h.get("symbol")]
     if not allowed:
         return None
+    if not str(typed).isascii():  # a Chinese name has no words to compare
+        same = [h for h in allowed if h.get("name") == typed]
+        same = [h for h in same if str(h["symbol"]).endswith(_home_suffixes())] or same
+        if len(same) == 1:
+            return same[0]
     top = allowed[0]
     typed_words = _name_words(typed)
     score = _name_match_score(typed_words, top.get("name"))
@@ -2774,6 +3056,8 @@ def resolve_symbol(symbol, budget_s=None):
 
     Preference order — the audience is global, so a bare ticker must not
     quietly become an Indian listing:
+      0. outside the US and India: the listing in the user's own market
+         (BBCA -> BBCA.JK in Indonesia, not the US fund of that name);
       1. the text exactly as typed (or the dash spelling of a class share),
          when Yahoo has it: US/primary listing, index, FX, crypto, futures;
       2. a search hit whose symbol root is the typed text, in Yahoo's own
@@ -2840,13 +3124,18 @@ def resolve_symbol(symbol, budget_s=None):
         exact, query = [], text  # a name: search only
     else:
         exact, query = [(s, "direct")], text  # bare ticker, or already Yahoo form (^GSPC, EURUSD=X)
+    if bare:
+        exact = [(s + suf, "suffix") for suf in _home_suffixes()] + exact
     guesses = [s + suf for suf in _RESOLVE_SUFFIXES] if bare else []
+    mainland = bool(fy.not_from_yahoo("AAPL"))
+    if mainland:  # Yahoo does not answer in China: no waiting for what only it could know
+        exact, guesses = [c for c in exact if fy.not_from_yahoo(c[0])], []
 
     with _yf_quiet():
         timeout = call_timeout()
         first_round = [c for c, _ in exact] + guesses
         jobs = {("probe", c): (lambda c=c: _probe_symbol(c, timeout)) for c in first_round}
-        jobs[("search",)] = lambda: _yahoo_search_api(query, 10, min(5.0, timeout))
+        jobs[("search",)] = lambda: _search_hits(query, 10, min(5.0, timeout))
         done = _run_parallel(jobs, deadline)
 
         search = done.get(("search",))
@@ -2912,7 +3201,7 @@ def resolve_symbol(symbol, budget_s=None):
 
         # 5. Wider exchange suffixes for a bare token; a variant Yahoo's search
         #    listed goes first, then the fixed order.
-        if bare and deadline - time.monotonic() > 1.0:
+        if bare and not mainland and deadline - time.monotonic() > 1.0:
             listed = [str(h.get("symbol", "")).upper() for h in hits]
             fixed = [s + suf for suf in _RESOLVE_WIDE_SUFFIXES]
             wide = sorted(fixed, key=lambda c: (0, listed.index(c)) if c in listed else (1, fixed.index(c)))

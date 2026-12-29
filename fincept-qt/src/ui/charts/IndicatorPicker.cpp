@@ -117,12 +117,23 @@ QVector<IndicatorDef> IndicatorPicker::available_indicators() {
     // The id is a stable data key (never translated). name + category are
     // user-facing labels. This is a static helper, so it uses
     // QCoreApplication::translate with an explicit context rather than tr().
-    auto t = [](const char* s) { return QCoreApplication::translate("IndicatorPicker", s); };
     return {
-        {"ema_9", t("EMA (9)"), t("Trend")},     {"ema_21", t("EMA (21)"), t("Trend")},
-        {"ema_50", t("EMA (50)"), t("Trend")},   {"ema_200", t("EMA (200)"), t("Trend")},
-        {"vwap", t("VWAP"), t("Volume")},        {"bb_20_2.0", t("Bollinger (20,2)"), t("Volatility")},
-        {"sr_auto", t("Auto S/R"), t("Levels")}, {"pivot_std", t("Pivot Points"), t("Levels")},
+        {"ema_9", QCoreApplication::translate("IndicatorPicker", "EMA (9)"),
+         QCoreApplication::translate("IndicatorPicker", "Trend")},
+        {"ema_21", QCoreApplication::translate("IndicatorPicker", "EMA (21)"),
+         QCoreApplication::translate("IndicatorPicker", "Trend")},
+        {"ema_50", QCoreApplication::translate("IndicatorPicker", "EMA (50)"),
+         QCoreApplication::translate("IndicatorPicker", "Trend")},
+        {"ema_200", QCoreApplication::translate("IndicatorPicker", "EMA (200)"),
+         QCoreApplication::translate("IndicatorPicker", "Trend")},
+        {"vwap", QCoreApplication::translate("IndicatorPicker", "VWAP"),
+         QCoreApplication::translate("IndicatorPicker", "Volume")},
+        {"bb_20_2.0", QCoreApplication::translate("IndicatorPicker", "Bollinger (20,2)"),
+         QCoreApplication::translate("IndicatorPicker", "Volatility")},
+        {"sr_auto", QCoreApplication::translate("IndicatorPicker", "Auto S/R"),
+         QCoreApplication::translate("IndicatorPicker", "Levels")},
+        {"pivot_std", QCoreApplication::translate("IndicatorPicker", "Pivot Points"),
+         QCoreApplication::translate("IndicatorPicker", "Levels")},
     };
 }
 

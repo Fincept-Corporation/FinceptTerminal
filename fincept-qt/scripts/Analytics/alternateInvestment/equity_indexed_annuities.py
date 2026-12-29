@@ -63,28 +63,29 @@ class EquityIndexedAnnuityAnalyzer(AlternativeInvestmentBase):
         - Monthly Average: Uses average vs point-to-point (reduces return)
         - Monthly Cap: Caps monthly returns (very limiting)
 
+        Point-to-point here: participation and spread apply to a gain, then the cap, and the floor holds in
+        every case. With a floor below zero a loss passes through in full until the floor stops it.
+
         Args:
             index_return: Actual S&P 500 return
 
         Returns:
             Credited return analysis
         """
-        # Method 1: Point-to-Point with participation rate and cap
-        if index_return < self.floor_rate:
-            credited_return_basic = self.floor_rate
+        zero = Decimal('0')
+        if index_return > 0:
+            earned = max(zero, index_return * self.participation_rate - self.spread)
+            before_floor = min(earned, self.cap_rate)
+            outcome = 'Capped' if earned > self.cap_rate else 'Full' if earned >= index_return else 'Partial'
         else:
-            participated_return = index_return * self.participation_rate
-            credited_return_basic = min(participated_return, self.cap_rate)
-
-        # Method 2: With spread (alternative structure)
-        if self.spread > 0:
-            spread_adjusted = max(self.floor_rate, index_return - self.spread)
-            credited_return_spread = min(spread_adjusted, self.cap_rate)
-        else:
-            credited_return_spread = credited_return_basic
+            before_floor = index_return
+            outcome = 'Loss passed on' if index_return < 0 else 'Flat'
+        credited_return_basic = max(self.floor_rate, before_floor)
+        if credited_return_basic > before_floor:
+            outcome = 'Floor'
 
         # Upside capture
-        upside_capture = credited_return_basic / index_return if index_return > 0 else Decimal('0')
+        upside_capture = credited_return_basic / index_return if index_return > 0 else zero
 
         return {
             'index_return': float(index_return),
@@ -94,18 +95,27 @@ class EquityIndexedAnnuityAnalyzer(AlternativeInvestmentBase):
             'spread': float(self.spread),
             'credited_return': float(credited_return_basic),
             'upside_capture_pct': float(upside_capture),
-            'upside_given_up': float(index_return - credited_return_basic),
-            'interpretation': self._interpret_crediting(index_return, credited_return_basic, upside_capture)
+            'upside_given_up': float(max(zero, index_return - credited_return_basic)) if index_return > 0 else 0.0,
+            'loss_avoided': float(credited_return_basic - index_return) if index_return < 0 else 0.0,
+            'outcome': outcome,
+            'interpretation': self._interpret_crediting(index_return, credited_return_basic, upside_capture, outcome)
         }
 
-    def _interpret_crediting(self, index_ret: Decimal, credited: Decimal, capture: Decimal) -> str:
+    def _interpret_crediting(self, index_ret: Decimal, credited: Decimal, capture: Decimal, outcome: str) -> str:
         """Interpret crediting outcome"""
-        if index_ret <= self.floor_rate:
-            return f'Floor protection activated - received {float(self.floor_rate):.1%} vs {float(index_ret):.1%} index loss'
-        elif credited == self.cap_rate:
-            return f'Hit cap - received {float(self.cap_rate):.1%} vs {float(index_ret):.1%} index gain (capped)'
-        else:
-            return f'Partial participation - captured {float(capture):.0%} of upside'
+        received = (f'received {float(credited):.1%} vs {float(index_ret):.1%} index '
+                    + ('gain' if index_ret > 0 else 'loss' if index_ret < 0 else 'return'))
+        if outcome == 'Floor':
+            return f'Floor protection activated - {received}'
+        if outcome == 'Capped':
+            return f'Hit cap - {received} (capped)'
+        if outcome == 'Loss passed on':
+            return f'Loss passed on - {received}: the floor is {float(self.floor_rate):.1%}'
+        if outcome == 'Full':
+            return f'Full participation - {received}'
+        if outcome == 'Flat':
+            return 'The index did not move: nothing is credited'
+        return f'Partial participation - captured {float(capture):.0%} of upside'
 
     def upside_limitation_analysis(self, market_scenarios: List[Decimal]) -> Dict[str, Any]:
         """
@@ -124,15 +134,14 @@ class EquityIndexedAnnuityAnalyzer(AlternativeInvestmentBase):
 
         for scenario in market_scenarios:
             credited = self.calculate_credited_return(scenario)
-            difference = scenario - Decimal(str(credited['credited_return']))
 
             results.append({
                 'index_return': float(scenario),
                 'credited_return': credited['credited_return'],
-                'upside_captured': credited['upside_capture_pct'],
-                'upside_lost': float(difference),
-                'outcome': 'Capped' if credited['credited_return'] == float(self.cap_rate) else
-                          'Floor' if scenario < self.floor_rate else 'Partial'
+                'upside_captured': credited['upside_capture_pct'] if scenario > 0 else None,
+                'upside_lost': credited['upside_given_up'],
+                'loss_avoided': credited['loss_avoided'],
+                'outcome': credited['outcome']
             })
 
         # Average upside capture over the UP scenarios (a down year has no upside to capture; counting
@@ -151,12 +160,15 @@ class EquityIndexedAnnuityAnalyzer(AlternativeInvestmentBase):
             'analysis_criticism': f'On average, EIA captures only {avg_capture:.0%} of market upside - massive opportunity cost'
         }
 
-    def surrender_charge_schedule(self) -> Dict[str, Any]:
+    def surrender_charge_schedule(self, assumed_growth: Decimal = Decimal('0.04')) -> Dict[str, Any]:
         """
         Generate surrender charge schedule
 
         Key insight: Surrender charges lock up money and create huge exit costs
         Typical: 10% year 1, declining 1-2% per year to zero after 7-10 years
+
+        Args:
+            assumed_growth: Yearly growth of the account value the charges are taken from
 
         Returns:
             Surrender charge schedule
@@ -172,7 +184,7 @@ class EquityIndexedAnnuityAnalyzer(AlternativeInvestmentBase):
                 charge = Decimal('0')
 
             # Calculate dollar amount assuming growth
-            assumed_value = self.premium * (Decimal('1.04') ** Decimal(str(year - 1)))  # 4% assumed growth
+            assumed_value = self.premium * ((Decimal('1') + assumed_growth) ** Decimal(str(year - 1)))
             charge_dollar = assumed_value * charge
 
             schedule.append({
@@ -187,6 +199,7 @@ class EquityIndexedAnnuityAnalyzer(AlternativeInvestmentBase):
             'initial_premium': float(self.premium),
             'initial_surrender_charge': float(self.initial_surrender_charge),
             'surrender_period_years': self.surrender_charge_years,
+            'assumed_growth_rate': float(assumed_growth),
             'schedule': schedule,
             'analysis_warning': 'Surrender charges trap your money - early exit costs thousands'
         }

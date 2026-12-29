@@ -185,7 +185,9 @@ void KalshiWsClient::on_message(const QString& msg) {
         const double yes_price = kalshi_fp_to_double(payload.value("yes_bid_dollars"));
         if (yes_price > 0)
             publish_price(ticker + QStringLiteral(":yes"), yes_price);
-        const double no_price = kalshi_fp_to_double(payload.value("no_bid_dollars"));
+        double no_price = kalshi_fp_to_double(payload.value("no_bid_dollars"));
+        if (const double yes_ask = kalshi_fp_to_double(payload.value("yes_ask_dollars")); no_price <= 0 && yes_ask > 0)
+            no_price = 1.0 - yes_ask; // an offer of YES is a bid for NO
         if (no_price > 0)
             publish_price(ticker + QStringLiteral(":no"), no_price);
         return;

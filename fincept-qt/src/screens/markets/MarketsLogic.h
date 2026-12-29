@@ -8,6 +8,7 @@
 //
 // Header-only (inline): nothing here needs a translation unit of its own.
 
+#include "core/instrument/QuoteMeaning.h"
 #include "core/instrument/SymbolInput.h"
 
 #include <QHash>
@@ -376,6 +377,28 @@ inline int direction_of(double change) {
     if (!std::isfinite(change) || change == 0.0)
         return 0;
     return change > 0 ? 1 : -1;
+}
+
+/// The size of a quote's move: its percent change, or for a yield the change in percentage points
+/// (0.05 = 5 basis points, which is how it is written).
+inline double move_of(const QString& symbol, double change, double change_pct) {
+    return core::instrument::is_yield(symbol) ? change : change_pct;
+}
+
+/// The `n` symbols that rose and that fell the most, largest move first. What fell is no gainer,
+/// however few have risen.
+struct Movers {
+    QStringList up;
+    QStringList down;
+};
+inline Movers top_movers(QVector<QPair<QString, double>> moves, int n) {
+    std::stable_sort(moves.begin(), moves.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    Movers out;
+    for (auto it = moves.cbegin(); it != moves.cend() && it->second > 0 && out.up.size() < n; ++it)
+        out.up << it->first;
+    for (auto it = moves.crbegin(); it != moves.crend() && it->second < 0 && out.down.size() < n; ++it)
+        out.down << it->first;
+    return out;
 }
 
 } // namespace fincept::screens::markets_logic

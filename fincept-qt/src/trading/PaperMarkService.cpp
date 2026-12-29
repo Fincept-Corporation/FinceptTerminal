@@ -13,7 +13,6 @@
 #include "trading/DataStreamManager.h"
 #include "trading/OrderMatcher.h"
 #include "trading/PaperTrading.h"
-#include "trading/websocket/FyersTickTypes.h"
 #include "ui/formatting/NumberFormat.h"
 
 #include <QCoreApplication>
@@ -43,20 +42,12 @@ constexpr int kResyncMs = 4000;
 // ticks — one UPDATE per symbol per window instead of one per tick.
 constexpr int kFlushMs = 1000;
 
-// DAY-order semantics for Indian-equity (INR) portfolios: an order from an earlier
-// IST session has expired — pt_settle_intraday() cancels those — so it must not be
-// resurrected into the matcher at launch. Other currencies (crypto / US) are
-// good-till-cancelled and always resume.
-bool pm_is_expired_day_order(const PtPortfolio& pf, const PtOrder& o) {
-    if (pf.currency.compare(QLatin1String("INR"), Qt::CaseInsensitive) != 0)
-        return false;
-    QDateTime created = QDateTime::fromString(o.created_at, Qt::ISODate);
-    if (!created.isValid())
-        return false;
-    created.setTimeZone(QTimeZone::UTC); // timestamps are stored as UTC
-    const QDate created_ist = created.addSecs(330 * 60).date();
-    const QDate today_ist = QDateTime::currentDateTimeUtc().addSecs(330 * 60).date();
-    return created_ist < today_ist;
+// How often the session closes are looked at.
+constexpr qint64 kSettleMs = 30'000;
+
+// The instrument a position or order means at the account's broker.
+QString pm_listing(const QString& symbol, const QString& exchange) {
+    return exchange.isEmpty() || symbol.contains(QLatin1Char(':')) ? symbol : exchange + QLatin1Char(':') + symbol;
 }
 } // namespace
 
@@ -80,10 +71,12 @@ void PaperMarkService::start() {
             this,
             [this]() {
                 resync();
-                for (auto it = bound_.cbegin(); it != bound_.cend(); ++it)
-                    emit portfolio_changed(it->portfolio_id);
-                for (auto it = public_.cbegin(); it != public_.cend(); ++it)
-                    emit portfolio_changed(it.key());
+                // Named before anything is announced: a listener may change what is bound.
+                QStringList portfolios = public_.keys();
+                for (const auto& binding : std::as_const(bound_))
+                    portfolios << binding.portfolio_id;
+                for (const QString& portfolio : std::as_const(portfolios))
+                    emit portfolio_changed(portfolio);
             },
             Qt::QueuedConnection);
     });
@@ -124,14 +117,10 @@ void PaperMarkService::start() {
     // (load_orders() had no caller; only the Equity screen re-added its own focused
     // account's), so they sat "pending" in the DB — holding margin — and never
     // filled. Idempotent: OrderMatcher::add_order() dedupes by order id.
-    for (const auto& pf : pt_list_portfolios()) {
-        QVector<PtOrder> resting;
-        for (const auto& o : pt_get_orders(pf.id, QStringLiteral("pending"))) {
-            if (!pm_is_expired_day_order(pf, o))
-                resting.push_back(o);
-        }
-        OrderMatcher::instance().load_orders(resting);
-    }
+    // What expired or had to be squared off while the terminal was closed comes first.
+    settle_sessions();
+    for (const auto& pf : pt_list_portfolios())
+        OrderMatcher::instance().load_orders(pt_get_orders(pf.id, QStringLiteral("pending")));
 
     resync_timer_ = new QTimer(this);
     resync_timer_->setInterval(kResyncMs);
@@ -155,44 +144,28 @@ void PaperMarkService::resync() {
         if (public_.contains(acct.paper_portfolio_id))
             continue;
 
-        const auto positions = pt_get_positions(acct.paper_portfolio_id);
-        QStringList syms;
-        QVector<PosLeg> legs;
-        for (const auto& p : positions) {
-            if (p.quantity == 0.0 || p.symbol.isEmpty())
-                continue;
-            syms << p.symbol;
-            const auto leg = fyers_parse_option(p.symbol);
-            if (leg.valid)
-                legs.push_back({leg.underlying, leg.is_call, p.symbol});
+        QHash<QString, QString> wanted; // what the stream is asked for -> the symbol in the book
+        for (const auto& p : pt_get_positions(acct.paper_portfolio_id)) {
+            if (p.quantity != 0.0 && !p.symbol.isEmpty())
+                wanted.insert(pm_listing(p.symbol, p.exchange), p.symbol);
         }
         // Resting limit / stop orders need ticks too: without their symbols on the
         // stream they could only ever fill while a screen happened to feed the
         // matcher. (Market orders fill immediately and never rest.)
         for (const auto& o : pt_get_orders(acct.paper_portfolio_id, QStringLiteral("pending"))) {
-            if (o.order_type == QLatin1String("market") || o.symbol.isEmpty())
-                continue;
-            syms << o.symbol;
-            const auto leg = fyers_parse_option(o.symbol);
-            if (leg.valid)
-                legs.push_back({leg.underlying, leg.is_call, o.symbol});
+            if (o.order_type != QLatin1String("market") && !o.symbol.isEmpty())
+                wanted.insert(pm_listing(o.symbol, o.exchange), o.symbol);
         }
         for (const auto& g : pt_gtt_list(acct.paper_portfolio_id, QStringLiteral("active"))) {
-            if (g.symbol.isEmpty())
-                continue;
-            syms << g.symbol;
-            const auto leg = fyers_parse_option(g.symbol);
-            if (leg.valid)
-                legs.push_back({leg.underlying, leg.is_call, g.symbol});
+            if (!g.symbol.isEmpty())
+                wanted.insert(pm_listing(g.symbol, g.exchange), g.symbol);
         }
-        if (syms.isEmpty())
+        if (wanted.isEmpty())
             continue; // nothing to mark — don't force a stream up for an idle portfolio
 
         should_track.insert(acct.account_id);
         auto& b = bound_[acct.account_id];
         b.portfolio_id = acct.paper_portfolio_id;
-        b.exact = QSet<QString>(syms.cbegin(), syms.cend());
-        b.legs = legs;
 
         auto* stream = dsm.stream_for(acct.account_id);
         if (!stream)
@@ -213,10 +186,11 @@ void PaperMarkService::resync() {
             b.symbols.clear(); // force a fresh subscribe on the new stream
         }
 
-        const QSet<QString> want(syms.cbegin(), syms.cend());
-        if (b.symbols != want) {
-            stream->subscribe_symbols(kConsumer, syms);
-            b.symbols = want;
+        if (b.symbols != wanted) {
+            // Stops and targets hang on these prices: seconds old at most, with or without a live feed.
+            stream->subscribe_symbols(kConsumer, wanted.keys());
+            stream->set_active_feed(kConsumer, wanted.keys());
+            b.symbols = wanted;
         }
         dsm.start_stream(acct.account_id);
     }
@@ -236,6 +210,35 @@ void PaperMarkService::resync() {
     }
 
     resync_public();
+    if (const qint64 now = QDateTime::currentMSecsSinceEpoch(); now - settled_ms_ >= kSettleMs) {
+        settled_ms_ = now;
+        settle_sessions();
+    }
+}
+
+void PaperMarkService::settle_sessions() {
+    namespace mk = fincept::core::market;
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    for (const PtPortfolio& pf : pt_list_portfolios()) {
+        // Indian books only: elsewhere "intraday" is not a product, and a resting order's validity
+        // is not stored. The built-in account is settled with its delayed prices (resync_public).
+        if (pf.currency.compare(QLatin1String("INR"), Qt::CaseInsensitive) != 0 || pt_portfolio_settles_by_venue(pf))
+            continue;
+        const auto close_after = [&pf](const QString& symbol, const QString& named, const QDateTime& after) {
+            QString exchange = named;
+            if (exchange.isEmpty()) { // a position of an older version: its orders name it
+                for (const PtOrder& o : pt_get_orders(pf.id)) {
+                    if (o.symbol == symbol && !o.exchange.isEmpty()) {
+                        exchange = o.exchange;
+                        break;
+                    }
+                }
+            }
+            return session_close_after(mk::venue_by_code(exchange.isEmpty() ? QStringLiteral("NSE") : exchange), after);
+        };
+        if (pt_settle_sessions(pf.id, close_after, now) > 0)
+            emit portfolio_changed(pf.id);
+    }
 }
 
 // ============================================================================
@@ -253,6 +256,7 @@ void PaperMarkService::track_public_portfolio(const QString& portfolio_id, const
         try {
             b.account_currency = pt_get_portfolio(portfolio_id).currency.trimmed();
         } catch (...) {
+            b.account_currency.clear(); // said below
         }
         if (b.account_currency.isEmpty())
             LOG_WARN(TAG, QString("Delayed-price tracking for %1: the book's currency is unknown — fills of "
@@ -314,6 +318,12 @@ PtDelayedQuote PaperMarkService::make_delayed_quote(const QString& yahoo, const 
     d.price = q.price;
     d.received_ms = received_ms > 0 ? received_ms : QDateTime::currentMSecsSinceEpoch();
     d.printed_ms = q.market_time > 0 ? q.market_time * 1000 : 0;
+    if (std::isfinite(q.change) && q.change != 0.0 && q.price - q.change > 0.0)
+        d.previous_close = q.price - q.change;
+    if (q.low > 0.0 && q.high >= q.low) {
+        d.day_low = q.low;
+        d.day_high = q.high;
+    }
     namespace mk = fincept::core::market;
     if (const mk::Venue* venue = mk::venue_for_symbol(yahoo)) {
         d.session_open =
@@ -523,9 +533,8 @@ double PaperMarkService::display_fx(const QString& portfolio_id, const QString& 
     return std::numeric_limits<double>::quiet_NaN();
 }
 
-QDateTime PaperMarkService::session_close_after(const QString& yahoo, const QDateTime& after_utc) {
+QDateTime PaperMarkService::session_close_after(const core::market::Venue* venue, const QDateTime& after_utc) {
     namespace mk = fincept::core::market;
-    const mk::Venue* venue = mk::venue_for_symbol(yahoo);
     if (!venue || venue->is_24x7() || !after_utc.isValid())
         return {};
     QDate d = mk::trading_date(*venue, after_utc.toUTC());
@@ -540,6 +549,7 @@ QDateTime PaperMarkService::session_close_after(const QString& yahoo, const QDat
 void PaperMarkService::resync_public() {
     auto& hub = datahub::DataHub::instance();
     QSet<QString> want;
+    QStringList settled; // announced at the end: a listener may change what is tracked
     const QDateTime now = QDateTime::currentDateTimeUtc();
     for (auto it = public_.begin(); it != public_.end(); ++it) {
         const QString pid = it.key();
@@ -599,17 +609,17 @@ void PaperMarkService::resync_public() {
                 }
                 return false;
             };
-            const int n = pt_settle_delayed_sessions(
+            const int n = pt_settle_sessions(
                 pid,
-                [this, &b, &fx_ready](const QString& sym, const QDateTime& after) {
+                [this, &b, &fx_ready](const QString& sym, const QString&, const QDateTime& after) {
                     if (!fx_ready(sym))
                         return QDateTime(); // no rate to book the cash yet: settle on a later pass
-                    return session_close_after(yahoo_for(b, sym), after);
+                    return session_close_after(fincept::core::market::venue_for_symbol(yahoo_for(b, sym)), after);
                 },
                 now);
             if (n > 0) {
                 LOG_INFO(TAG, QString("Session close: %1 position(s)/order(s) settled in %2").arg(n).arg(pid));
-                emit portfolio_changed(pid);
+                settled << pid;
             }
         }
     }
@@ -633,11 +643,13 @@ void PaperMarkService::resync_public() {
             on_public_quote(y, v.value<services::QuoteData>());
         });
     }
+    for (const QString& portfolio : std::as_const(settled))
+        emit portfolio_changed(portfolio);
 }
 
 void PaperMarkService::on_public_quote(const QString& yahoo, const services::QuoteData& q) {
-    if (!(q.price > 0.0) || !std::isfinite(q.price))
-        return;
+    if (q.stale || !(q.price > 0.0) || !std::isfinite(q.price))
+        return; // a price from before the provider stopped answering must not fill an order
     const qint64 received =
         datahub::DataHub::instance().last_publish_ms(services::MarketDataService::quote_topic(yahoo));
     const PtDelayedQuote dq = make_delayed_quote(yahoo, q, received);
@@ -646,6 +658,7 @@ void PaperMarkService::on_public_quote(const QString& yahoo, const services::Quo
     if (!ccy.isEmpty())
         public_ccy_.insert(yahoo, ccy);
 
+    QStringList filled;
     for (auto it = public_.cbegin(); it != public_.cend(); ++it) {
         const auto found = it->by_yahoo.constFind(yahoo);
         if (found == it->by_yahoo.constEnd())
@@ -659,9 +672,11 @@ void PaperMarkService::on_public_quote(const QString& yahoo, const services::Quo
                 pt_set_symbol_fx(pid, stored, *fx);
             pending_[pid][stored] = dq.price;
             if (fx && pt_match_delayed_quote(pid, stored, dq) > 0)
-                emit portfolio_changed(pid);
+                filled << pid;
         }
     }
+    for (const QString& portfolio : std::as_const(filled)) // now that public_ is no longer read
+        emit portfolio_changed(portfolio);
     if (!flush_armed_) {
         flush_armed_ = true;
         QTimer::singleShot(kFlushMs, this, [this]() { flush_prices(); });
@@ -676,29 +691,7 @@ void PaperMarkService::on_quote(const QString& account_id, const QString& portfo
     if (it == bound_.constEnd())
         return;
 
-    // Reconcile the live quote symbol to a stored position symbol.
-    QString pos_sym;
-    if (it->exact.contains(symbol)) {
-        pos_sym = symbol; // exact match (equities + brokers that normalise identically)
-    } else {
-        // Option fallback: the live spelling ("…C<strike>") differs from the
-        // position spelling ("…<strike>CE"). Match by (underlying, side, strike).
-        const auto tick = fyers_parse_option(symbol);
-        if (tick.valid && tick.strike > 0.0) {
-            const QString strike_str = QString::number(qRound64(tick.strike));
-            for (const auto& leg : it->legs) {
-                if (leg.is_call != tick.is_call || leg.underlying != tick.underlying)
-                    continue;
-                QString core = leg.symbol.section(QLatin1Char(':'), -1);
-                if (core.endsWith(QLatin1String("CE")) || core.endsWith(QLatin1String("PE")))
-                    core.chop(2);
-                if (core.endsWith(strike_str)) {
-                    pos_sym = leg.symbol;
-                    break;
-                }
-            }
-        }
-    }
+    const QString pos_sym = it->symbols.value(symbol);
     if (pos_sym.isEmpty())
         return;
 
@@ -766,6 +759,12 @@ void PaperMarkService::flush_prices() {
     // marks it was just told about.
     for (const auto& pid : marked)
         emit prices_marked(pid);
+    for (auto pit = snapshot.cbegin(); pit != snapshot.cend(); ++pit) {
+        for (auto sit = pit.value().cbegin(); sit != pit.value().cend(); ++sit) {
+            if (fill_fx_ready(pit.key(), sit.key()) && pt_liquidate(pit.key(), sit.key(), sit.value()) > 0)
+                emit portfolio_changed(pit.key());
+        }
+    }
 }
 
 } // namespace fincept::trading

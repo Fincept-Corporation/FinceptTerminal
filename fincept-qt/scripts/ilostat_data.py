@@ -1,109 +1,46 @@
 """
 ILOSTAT Data Wrapper
-Fetches international labour statistics from the ILO ILOSTAT SDMX REST API
-and the ILOSTAT Bulk Download Facility.
+International labour statistics of the International Labour Organization (ILO).
 
-API Reference:
-  Base URL (SDMX):    https://sdmx.ilo.org/rest
-  TOC (indicators):   https://rplumber.ilo.org/metadata/toc/indicator
-  TOC (ref area):     https://rplumber.ilo.org/metadata/toc/ref_area
-  Bulk Download CSV:  SDMX REST API preferred; bulk .rds files at rplumber.ilo.org/files/indicator/
-  User Guide:         https://webapps.ilo.org/ilostat-files/Documents/SDMX_User_Guide.pdf
+Source: https://rplumber.ilo.org, the ILO's own data service (the one its
+Rilostat package reads). The codes are those of https://ilostat.ilo.org/data/.
 
-Authentication: None required — ILOSTAT is open data, no API key needed.
+  Data:        /data/indicator/?id=<code>_<A|Q|M>&ref_area=&sex=&classif1=&classif2=
+               &timefrom=<year>&timeto=<year>&type=both&format=.csv
+  Catalogue:   /metadata/toc/<indicator|ref_area>?lang=en&format=.csv
+  Code lists:  /metadata/dic?var=<ref_area|sex|classif1|classif2|obs_status>&lang=en&format=.csv
 
-Rate Limits: Not formally documented; HTTP 413 is returned when the query
-             result set exceeds the server payload limit (~300,000 records).
-             Use the bulk download facility or add dimension filters to reduce payload size.
+Authentication: None required - ILOSTAT is open data, no API key needed.
 
-Response Formats: SDMX-JSON (jsondata), SDMX-CSV (csv / csvfilewithlabels), SDMX-ML (XML)
-Default format used here: CSV with labels for easy parsing.
+A key selects the figures, dot-separated:
+    REF_AREA.FREQ.MEASURE.SEX.CLASSIF1[.CLASSIF2]
+    e.g. "CAN.M.UNE_DEAP_RT.SEX_T.AGE_YTHADULT_YGE15"
 
-SDMX Key dimension order (dot-separated):
-    FREQ . REF_AREA . MEASURE . SEX . CLASSIF1 [. CLASSIF2]
-    e.g. "CAN.A.UNE_DEAP_RT.SEX_T.AGE_YTHADULT_YGE15"
-
-    Wildcarding: omit a dimension to wildcard it (use just the dots).
-    OR logic: use + between values, e.g. "CAN+USA+GBR"
+    Empty or ALL leaves a dimension open, + joins values: "CAN+USA+GBR".
+    Countries are three-letter codes; X01 is the world (see list_countries).
 
 Returns JSON output for C++ integration.
 """
 
 import sys
+import csv
 import json
 import io
+import re
 import requests
 import traceback
 from typing import Dict, Any, List, Optional
-from datetime import datetime
+from datetime import date
+
+import fincept_connector as fc
 
 
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
 
-SDMX_BASE_URL = "https://sdmx.ilo.org/rest"
-
-# Bulk download: the old www.ilo.org URLs redirect to webapps.ilo.org but both
-# return 404 for CSV/GZ files as of 2025. The Rilostat R package uses
-# rplumber.ilo.org which serves .rds (R binary) files. For Python use the
-# SDMX REST API for data; rplumber.ilo.org only for the TOC CSV endpoint.
-BULK_BASE_URL = "https://www.ilo.org/ilostat-files/WEB_bulk_download"
-
-# Table of Contents: discovered working endpoint on rplumber.ilo.org
-TOC_BASE_URL         = "https://rplumber.ilo.org/metadata/toc"
-TOC_BY_INDICATOR_URL = f"{TOC_BASE_URL}/indicator"
-TOC_BY_REF_AREA_URL  = f"{TOC_BASE_URL}/ref_area"
-
+BASE_URL        = "https://rplumber.ilo.org"
 DEFAULT_TIMEOUT = 60  # seconds
-
-# ---------------------------------------------------------------------------
-# Key indicator codes (measure codes without the DF_ prefix)
-# These are the 'flow' identifiers used in the SDMX key.
-# The full dataflow ID used in the URL is: ILO,DF_<INDICATOR_CODE>
-# ---------------------------------------------------------------------------
-
-# Employment
-INDICATOR_EMP_TOTAL_SEX_AGE         = "EMP_TEMP_SEX_AGE_NB"   # Employment by sex & age (number)
-INDICATOR_EMP_TOTAL_SEX_STE         = "EMP_TEMP_SEX_STE_NB"   # Employment by sex & status in employment
-INDICATOR_EMP_TO_POP_RATIO          = "EMP_DWAP_SEX_AGE_RT"   # Employment-to-population ratio
-INDICATOR_EMP_MODELLED              = "EMP_2EMP_SEX_AGE_NB"   # ILO modelled estimates — employment
-
-# Unemployment
-INDICATOR_UNE_RATE_SEX_AGE          = "UNE_DEAP_SEX_AGE_RT"   # Unemployment rate by sex & age (used in SDMX key)
-INDICATOR_UNE_TOTAL_SEX_AGE_NB      = "UNE_2UNE_SEX_AGE_NB"   # Unemployment count (annual)
-INDICATOR_UNE_MODELLED_RATE         = "UNE_DEAP_SEX_AGE_RT"   # ILO modelled unemployment rate
-
-# Labour Force / Working-Age Population
-INDICATOR_EAP_TOTAL_SEX_AGE         = "EAP_TEAP_SEX_AGE_NB"   # Labour force by sex & age
-INDICATOR_EAP_PARTICIPATION_RATE    = "EAP_DWAP_SEX_AGE_RT"   # Labour force participation rate
-INDICATOR_WAP_TOTAL_SEX_AGE         = "WAP_WAPF_SEX_AGE_NB"   # Working-age population by sex & age
-
-# Wages & Earnings (verified dataflow IDs from /dataflow/ILO 2025-02)
-INDICATOR_EAR_HOURLY_SEX            = "EAR_4HRL_SEX_CUR_NB"   # Mean hourly earnings by sex & currency (DSD dims: REF_AREA.FREQ.MEASURE.SEX.CUR)
-INDICATOR_EAR_MONTHLY_SEX           = "EAR_4MTH_SEX_CUR_NB"   # Mean monthly earnings by sex & currency
-INDICATOR_EAR_MIN_WAGE              = "EAR_4MMN_CUR_NB"        # Statutory minimum wage (DSD dims: REF_AREA.FREQ.MEASURE.CUR — no SEX)
-INDICATOR_EAR_GENDER_GAP_OCC       = "EAR_GGAP_OCU_RT"        # Gender wage gap by occupation (verified existing)
-INDICATOR_EAR_LOW_PAY               = "EAR_XTLP_SEX_RT"        # Low pay incidence by sex (verified existing)
-INDICATOR_EAR_SDG_HOURLY            = "SDG_0851_SEX_OCU_NB"    # SDG 8.5.1 average hourly earnings
-
-# Labour Income / Productivity
-INDICATOR_LAP_INCOME_SHARE          = "LAP_2GDP_NOC_RT"        # Labour income share (% of GDP, modelled)
-INDICATOR_LAP_INCOME_DIST           = "LAP_2LID_QTL_RT"        # Income distribution by decile
-INDICATOR_LAP_GENDER_INCOME_GAP     = "LAP_2FTM_NOC_RT"        # Gender income gap (women-to-men ratio)
-
-# Hours of Work
-INDICATOR_HOW_MEAN_WEEKLY_SEX       = "HOW_TEMP_SEX_ECO_NB"    # Mean weekly hours by sex & economic activity
-INDICATOR_HOW_EXCESSIVE_48H         = "HOW_XEES_SEX_ECO_RT"    # Share working > 48h/week
-
-# SDG Labour Market Indicators
-INDICATOR_SDG_WORKING_POVERTY       = "SDG_0111_SEX_AGE_RT"    # SDG 1.1.1 working poverty rate (%)
-INDICATOR_SDG_SOCIAL_PROTECTION     = "SDG_0131_SEX_SOC_RT"    # SDG 1.3.1 social protection coverage
-INDICATOR_SDG_LABOUR_INCOME_SHARE   = "SDG_1041_NOC_RT"        # SDG 10.4.1 labour income share
-
-# Exchange rates (for currency conversion context)
-INDICATOR_CCF_EXCHANGE_RATES        = "CCF_XOXR_CUR_RT"        # Official exchange rates (LCU per USD)
-INDICATOR_CCF_PPP                   = "CCF_XPPP_CUR_RT"        # PPP conversion factors
 
 # ---------------------------------------------------------------------------
 # Frequency codes
@@ -111,12 +48,23 @@ INDICATOR_CCF_PPP                   = "CCF_XPPP_CUR_RT"        # PPP conversion 
 FREQ_ANNUAL    = "A"
 FREQ_QUARTERLY = "Q"
 FREQ_MONTHLY   = "M"
+FREQ_NAMES     = {FREQ_ANNUAL: "annual", FREQ_QUARTERLY: "quarterly", FREQ_MONTHLY: "monthly"}
+
+# The code of the total ("_T") in each classification.
+TOTALS = {
+    "SEX": "SEX_T",
+    "AGE": "AGE_YTHADULT_YGE15",
+    "ECO": "ECO_SECTOR_TOTAL",
+    "OCU": "OCU_ISCO08_TOTAL",
+    "STE": "STE_ICSE93_TOTAL",
+    "SOC": "SOC_CONTIG_TOTAL",
+}
 
 # ---------------------------------------------------------------------------
-# Common ISO-2 country code groups
+# Common country code groups
 # ---------------------------------------------------------------------------
 G7_COUNTRIES  = "CAN+USA+GBR+DEU+FRA+ITA+JPN"
-G20_COUNTRIES = "CAN+USA+GBR+DEU+FRA+ITA+JPN+AUS+BRA+CHN+IND+IDN+MEX+RUS+SAU+ZAF+KOR+TUR+ARG+EUN"
+G20_COUNTRIES = "CAN+USA+GBR+DEU+FRA+ITA+JPN+AUS+BRA+CHN+IND+IDN+MEX+RUS+SAU+ZAF+KOR+TUR+ARG+X92"  # X92: EU 27
 EU_COUNTRIES  = "AUT+BEL+BGR+HRV+CYP+CZE+DNK+EST+FIN+FRA+DEU+GRC+HUN+IRL+ITA+LVA+LTU+LUX+MLT+NLD+POL+PRT+ROU+SVK+SVN+ESP+SWE"
 
 
@@ -124,18 +72,19 @@ EU_COUNTRIES  = "AUT+BEL+BGR+HRV+CYP+CZE+DNK+EST+FIN+FRA+DEU+GRC+HUN+IRL+ITA+LVA
 # Helper utilities
 # ---------------------------------------------------------------------------
 
-def _build_dataflow_id(indicator_code: str) -> str:
-    """Build the SDMX dataflow ID from a plain indicator code."""
-    if indicator_code.startswith("DF_"):
-        return indicator_code
-    return f"DF_{indicator_code}"
+class ILOStatError(Exception):
+    """A failure with a message for the user and one of the connector contract's codes."""
+
+    def __init__(self, message: str, code: str):
+        super().__init__(message)
+        self.code = code
 
 
 def _session() -> requests.Session:
     """Return a pre-configured requests Session."""
     s = requests.Session()
     s.headers.update({
-        "User-Agent": "Fincept-Terminal/4.0.2 (ILOSTAT-wrapper)",
+        "User-Agent": "Fincept-Terminal/1.0",
         "Accept-Language": "en",
     })
     return s
@@ -146,7 +95,6 @@ def _parse_csv_response(text: str) -> List[Dict[str, Any]]:
     Parse a CSV text body into a list of dicts.
     Uses the stdlib csv module to avoid requiring pandas.
     """
-    import csv
     reader = csv.DictReader(io.StringIO(text))
     rows = []
     for row in reader:
@@ -163,263 +111,159 @@ def _parse_csv_response(text: str) -> List[Dict[str, Any]]:
     return rows
 
 
-def _safe_float(val: Any) -> Optional[float]:
-    try:
-        return float(val)
-    except (TypeError, ValueError):
+def _indicator(code: str) -> tuple:
+    """'DF_EMP_TEMP_SEX_AGE_NB_Q' -> ('EMP_TEMP_SEX_AGE_NB', 'Q'); no frequency in the code -> None."""
+    code = code.strip().upper()
+    if code.startswith("DF_"):
+        code = code[3:]
+    if code[-2:] in ("_A", "_Q", "_M"):
+        return code[:-2], code[-1]
+    return code, None
+
+
+def _dimensions(indicator: str) -> List[str]:
+    """The dimensions named in an indicator code: EMP_TEMP_SEX_AGE_NB has SEX and AGE, NOC means none."""
+    return [part for part in indicator.split("_")[2:-1] if part != "NOC"]
+
+
+def _values(text: Optional[str]) -> List[str]:
+    """'CAN+USA' -> ['CAN', 'USA']; empty or ALL -> [] (everything)."""
+    return [v for v in (text or "").strip().split("+") if v and v.upper() != "ALL"]
+
+
+def _chosen(code: str, wanted: List[str]) -> bool:
+    """True when `code` is asked for: by itself, or through its classification (ECO_ISIC4)."""
+    return not wanted or any(code == w or code.startswith(w + "_") for w in wanted)
+
+
+def _months(period: Any) -> Optional[tuple]:
+    """First and last month of '2024', '2024-Q3', '2024Q3', '2024-09' or '2024M09'; None for other text."""
+    m = re.match(r"^(\d{4})(?:-?(?:Q([1-4])|M?(\d{2})(?:-\d{2})?))?$", str(period or "").strip().upper())
+    if not m:
         return None
+    year = int(m.group(1)) * 12
+    if m.group(2):
+        first = year + 3 * int(m.group(2)) - 3
+        return first, first + 2
+    if m.group(3):
+        first = year + int(m.group(3)) - 1
+        return first, first
+    return year, year + 11
+
+
+def _period(time: str) -> str:
+    """'2026M09' -> '2026-09', '2026Q3' -> '2026-Q3', '2026' as it is."""
+    return time.replace("M", "-").replace("Q", "-Q")
+
+
+def _unit(label: str, rows: List[Dict[str, Any]]) -> str:
+    """The unit an indicator's official name gives, e.g. 'Unemployment rate by sex and age (%)'."""
+    currencies = {r["CUR_LABEL"] for r in rows if r.get("CUR_LABEL")}
+    if currencies:
+        return currencies.pop().split(": ")[-1] if len(currencies) == 1 else "see CUR_LABEL"
+    m = re.search(r"\(([^()]*)\)\s*$", label)
+    if m:
+        return "percent" if m.group(1) == "%" else m.group(1)
+    return "hours per week" if "weekly hours" in label else ""
 
 
 # ---------------------------------------------------------------------------
-# Core SDMX REST query builder
+# Queries
 # ---------------------------------------------------------------------------
-
-class ILOStatError:
-    """Structured error container for host JSON consumption."""
-
-    def __init__(self, endpoint: str, error: str, status_code: Optional[int] = None):
-        self.endpoint    = endpoint
-        self.error       = error
-        self.status_code = status_code
-        self.timestamp   = int(datetime.now().timestamp())
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "endpoint":    self.endpoint,
-            "error":       self.error,
-            "status_code": self.status_code,
-            "timestamp":   self.timestamp,
-            "type":        "ILOStatError",
-        }
-
 
 class ILOStatWrapper:
-    """
-    Complete Python wrapper for the ILOSTAT SDMX REST API and Bulk Download Facility.
-
-    SDMX REST API base URL:  https://sdmx.ilo.org/rest
-    Agency ID:               ILO  (always)
-    Dataflow pattern:        ILO,DF_<DSD_ID>[,<version>]
-
-    Supported resource types:
-        data            — actual observations
-        dataflow        — list / describe dataflows (indicators)
-        datastructure   — DSD (dimensions, attributes, measures)
-        codelist        — code lists (e.g. CL_AREA, CL_SEX)
-        conceptscheme   — concept schemes
-        categoryscheme  — category schemes
-        categorisation  — categorisations
-
-    Data URL format:
-        {base}/data/{agency},{flow}[,{version}]/{key}
-            ?startPeriod=YYYY[-MM[-DD]]
-            &endPeriod=YYYY[-MM[-DD]]
-            &detail=dataonly|serieskeysonly|full
-            &updatedAfter=YYYY-MM-DDThh:mm:ss
-            &firstNObservations=N
-            &lastNObservations=N
-            &dimensionAtObservation=AllDimensions|TIME_PERIOD
-        Accept: text/csv  →  returns SDMX-CSV
-        Accept: application/json  →  returns SDMX-JSON (complex nested structure)
-
-    Key format (dot-separated dimension values, in DSD-defined order):
-        FREQ.REF_AREA.MEASURE.SEX.CLASSIF1[.CLASSIF2]
-        Omit a dimension to wildcard (consecutive dots mean wildcard).
-        Use + for OR:  CAN+USA+GBR
-        Use ALL to wildcard every dimension.
-
-    Example calls:
-        # Canada monthly unemployment rate, all sexes, adults 15+
-        GET https://sdmx.ilo.org/rest/data/ILO,DF_UNE_DEAP_SEX_AGE_RT,1.0/CAN.M.UNE_DEAP_RT.SEX_T.AGE_YTHADULT_YGE15
-            ?startPeriod=2010&format=csv
-
-        # All countries, annual employment by sex & age
-        GET https://sdmx.ilo.org/rest/data/ILO,DF_EMP_TEMP_SEX_AGE_NB/ALL
-            ?startPeriod=2000&endPeriod=2023&format=csv
-
-    Bulk Download:
-        Indicator CSV:  https://www.ilo.org/ilostat-files/WEB_bulk_download/indicator/{INDICATOR_CODE}.csv.gz
-        TOC:            https://www.ilo.org/ilostat-files/WEB_bulk_download/indicator/table_of_contents_en.csv
-    """
+    """Reads the ILO's data service. Every method returns a dict or raises ILOStatError / requests' errors."""
 
     def __init__(self):
-        self.sdmx_base   = SDMX_BASE_URL
-        self.bulk_base   = BULK_BASE_URL
-        self.session     = _session()
+        self.session = _session()
 
     # ------------------------------------------------------------------
-    # Internal request helpers
+    # Internal request helper
     # ------------------------------------------------------------------
 
-    def _get_csv(self, url: str, params: Optional[Dict] = None) -> str:
-        """Perform a GET request expecting CSV; return raw text."""
-        headers = {"Accept": "text/csv"}
-        resp = self.session.get(url, params=params, headers=headers, timeout=DEFAULT_TIMEOUT)
-        resp.raise_for_status()
-        return resp.text
-
-    def _get_json(self, url: str, params: Optional[Dict] = None) -> Dict[str, Any]:
-        """Perform a GET request expecting JSON."""
-        headers = {"Accept": "application/json"}
-        resp = self.session.get(url, params=params, headers=headers, timeout=DEFAULT_TIMEOUT)
-        resp.raise_for_status()
-        return resp.json()
-
-    def _get_xml(self, url: str, params: Optional[Dict] = None) -> str:
-        """Perform a GET request expecting XML text."""
-        headers = {"Accept": "application/xml"}
-        resp = self.session.get(url, params=params, headers=headers, timeout=DEFAULT_TIMEOUT)
+    def _get_csv(self, path: str, params: Dict[str, Any]) -> str:
+        """The CSV text of one request."""
+        resp = self.session.get(f"{BASE_URL}/{path}", params={**params, "format": ".csv"}, timeout=DEFAULT_TIMEOUT)
         resp.raise_for_status()
         return resp.text
 
     # ------------------------------------------------------------------
-    # Structural / metadata endpoints
+    # Catalogue and code lists
     # ------------------------------------------------------------------
 
     def list_dataflows(self, topic_prefix: Optional[str] = None) -> Dict[str, Any]:
         """
-        Retrieve all available ILOSTAT dataflows (indicators).
-
-        Calls: GET {base}/dataflow/ILO
-        Returns a list of dataflow objects parsed from the XML response.
+        List all ILOSTAT indicators, one entry each, with the frequencies they come in.
 
         Args:
-            topic_prefix: Optional filter, e.g. "EMP", "UNE", "EAR", "HOW", "WAP", "LAP"
-                          If supplied only matching dataflows are returned.
+            topic_prefix: Optional filter, e.g. "EMP", "UNE", "EAR", "HOW", "LAP"
+                          If supplied only indicators whose code contains it are returned.
 
         Returns dict:
             {
               "success": True,
-              "data": [{"id": "DF_EMP_TEMP_SEX_AGE_NB", "name": "...", "agency": "ILO"}, ...],
+              "data": [{"id": "DF_EMP_TEMP_SEX_AGE_NB", "name": "...", "agency": "ILO", ...}, ...],
               "count": N,
               "parameters": {"topic_prefix": ...}
             }
         """
-        try:
-            url = f"{self.sdmx_base}/dataflow/ILO"
-            # Fetch as XML because the JSON format for structure queries is unreliable
-            xml_text = self._get_xml(url)
+        flows: Dict[str, Dict[str, Any]] = {}
+        for r in self.get_table_of_contents()["data"]:
+            flow = flows.setdefault(r["indicator"], {
+                "id":          f"DF_{r['indicator']}",
+                "name":        r["indicator.label"],
+                "agency":      "ILO",
+                "frequencies": "",
+                "data_start":  r["data.start"],
+                "data_end":    r["data.end"],
+                "last_update": r["last.update"],
+            })
+            flow["frequencies"] = " ".join(filter(None, [flow["frequencies"], r["freq"]]))
+        prefix = (topic_prefix or "").upper()
+        dataflows = [f for f in flows.values() if prefix in f["id"]]
+        return {
+            "success":    True,
+            "data":       dataflows,
+            "count":      len(dataflows),
+            "parameters": {"topic_prefix": topic_prefix},
+        }
 
-            # Parse minimal dataflow information from the XML without lxml dependency
-            import re
-            # Match Dataflow elements and extract id and name attributes / child Name elements
-            dataflows = []
-            # Pattern to extract dataflow blocks
-            df_blocks = re.findall(
-                r'<(?:str:|structure:)?Dataflow\b([^>]*)>(.*?)</(?:str:|structure:)?Dataflow>',
-                xml_text,
-                re.DOTALL | re.IGNORECASE,
-            )
-
-            if not df_blocks:
-                # Simpler attribute-only match (self-closing or with children)
-                id_matches = re.findall(
-                    r'<(?:str:|structure:)?Dataflow\b[^>]*\bid=["\']([^"\']+)["\'][^>]*>',
-                    xml_text,
-                    re.IGNORECASE,
-                )
-                for df_id in id_matches:
-                    dataflows.append({"id": df_id, "agency": "ILO"})
-            else:
-                for attrs_str, body in df_blocks:
-                    df_id_m  = re.search(r'\bid=["\']([^"\']+)["\']', attrs_str)
-                    name_m   = re.search(r'<(?:com:|common:)?Name[^>]*>([^<]+)</(?:com:|common:)?Name>', body, re.IGNORECASE)
-                    df_id    = df_id_m.group(1) if df_id_m else "unknown"
-                    df_name  = name_m.group(1).strip() if name_m else df_id
-                    dataflows.append({"id": df_id, "name": df_name, "agency": "ILO"})
-
-            # Apply topic prefix filter
-            if topic_prefix:
-                prefix_upper = topic_prefix.upper()
-                dataflows = [d for d in dataflows if prefix_upper in d.get("id", "")]
-
-            return {
-                "success":    True,
-                "data":       dataflows,
-                "count":      len(dataflows),
-                "parameters": {"topic_prefix": topic_prefix},
-            }
-
-        except requests.exceptions.HTTPError as e:
-            return {"error": ILOStatError("list_dataflows", str(e), e.response.status_code).to_dict()}
-        except Exception as e:
-            return {"error": ILOStatError("list_dataflows", str(e)).to_dict()}
-
-    def get_codelist(self, codelist_id: str, agency: str = "ILO") -> Dict[str, Any]:
+    def get_codelist(self, codelist_id: str) -> Dict[str, Any]:
         """
-        Retrieve a specific codelist by ID.
-
-        Calls: GET {base}/codelist/{agency}/{codelist_id}
+        Retrieve a code list.
 
         Common codelist IDs:
-            CL_AREA  — ISO country / region codes used by ILO
-            CL_SEX   — Sex disaggregation codes (SEX_T, SEX_M, SEX_F)
-            CL_FREQ  — Frequency codes (A, Q, M)
-            CL_ECO   — Economic activity classification (ISIC)
-            CL_AGE   — Age group classification
-            CL_OCU   — Occupation classification (ISCO)
+            CL_AREA  - country (three letters) and region codes used by ILO
+            CL_SEX   - Sex disaggregation codes (SEX_T, SEX_M, SEX_F)
+            CL_FREQ  - Frequency codes (A, Q, M)
+            CL_ECO   - Economic activity classifications (broad sector, ISIC)
+            CL_AGE   - Age group classifications
+            CL_OCU   - Occupation classifications (skill level, ISCO)
+            CL_STE, CL_CUR, CL_SOC, CL_EDU, ... - any other classification
 
         Returns dict with list of code entries.
         """
-        try:
-            url = f"{self.sdmx_base}/codelist/{agency}/{codelist_id}"
-            xml_text = self._get_xml(url)
-
-            import re
-            # Extract Code elements
-            codes = []
-            code_blocks = re.findall(
-                r'<(?:str:|structure:)?Code\b([^>]*)>(.*?)</(?:str:|structure:)?Code>',
-                xml_text,
-                re.DOTALL | re.IGNORECASE,
-            )
-            for attrs_str, body in code_blocks:
-                code_id_m = re.search(r'\bid=["\']([^"\']+)["\']', attrs_str)
-                name_m    = re.search(r'<(?:com:|common:)?Name[^>]*>([^<]+)</(?:com:|common:)?Name>', body, re.IGNORECASE)
-                code_id   = code_id_m.group(1) if code_id_m else "unknown"
-                code_name = name_m.group(1).strip() if name_m else code_id
-                codes.append({"id": code_id, "label": code_name})
-
-            return {
-                "success":      True,
-                "codelist_id":  codelist_id,
-                "agency":       agency,
-                "data":         codes,
-                "count":        len(codes),
-            }
-
-        except requests.exceptions.HTTPError as e:
-            return {"error": ILOStatError("get_codelist", str(e), e.response.status_code).to_dict()}
-        except Exception as e:
-            return {"error": ILOStatError("get_codelist", str(e)).to_dict()}
-
-    def get_data_structure(self, dsd_id: str) -> Dict[str, Any]:
-        """
-        Retrieve the Data Structure Definition (DSD) for a given indicator.
-
-        Calls: GET {base}/datastructure/ILO/{dsd_id}
-
-        The DSD describes all dimensions, their order, and the codelists they reference.
-        The dsd_id is the same as the indicator code (without the DF_ prefix).
-
-        Example:  dsd_id = "EMP_TEMP_SEX_AGE_NB"
-        """
-        try:
-            url = f"{self.sdmx_base}/datastructure/ILO/{dsd_id}"
-            xml_text = self._get_xml(url)
-            return {
-                "success":  True,
-                "dsd_id":   dsd_id,
-                "raw_xml":  xml_text,
-            }
-        except requests.exceptions.HTTPError as e:
-            return {"error": ILOStatError("get_data_structure", str(e), e.response.status_code).to_dict()}
-        except Exception as e:
-            return {"error": ILOStatError("get_data_structure", str(e)).to_dict()}
-
-    # ------------------------------------------------------------------
-    # Table of Contents (bulk download)
-    # ------------------------------------------------------------------
+        name = codelist_id.strip().upper()
+        name = name[3:] if name.startswith("CL_") else name
+        tables = {"AREA": ["ref_area"], "SEX": ["sex"], "OBS_STATUS": ["obs_status"]}
+        codes: Dict[str, str] = {}
+        if name == "FREQ":
+            codes = {k: v.capitalize() for k, v in FREQ_NAMES.items()}
+        else:
+            for table in tables.get(name, ["classif1", "classif2"]):
+                for r in csv.DictReader(io.StringIO(self._get_csv("metadata/dic", {"var": table, "lang": "en"}))):
+                    if name in tables or r[table].startswith(name + "_"):
+                        codes[r[table]] = r[f"{table}.label"]
+        if not codes:
+            raise ILOStatError(f"ILOSTAT has no code list {codelist_id}. Use CL_AREA, CL_SEX, CL_FREQ, CL_AGE, "
+                               "CL_ECO, CL_OCU, CL_STE, CL_CUR, CL_SOC or CL_EDU.", "bad_args")
+        return {
+            "success":      True,
+            "codelist_id":  codelist_id,
+            "agency":       "ILO",
+            "data":         [{"id": k, "label": v} for k, v in codes.items()],
+            "count":        len(codes),
+        }
 
     def get_table_of_contents(
         self,
@@ -428,18 +272,13 @@ class ILOStatWrapper:
         search:   Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Download and parse the ILOSTAT Table of Contents CSV.
-
-        This is the definitive catalogue of ~500 indicator datasets. Each row
-        contains the dataset id, frequency, time range, last update, and file size.
+        Download the ILOSTAT table of contents: one row per dataset with its id,
+        frequency, unit, time range, last update and number of records.
 
         Args:
             segment:  "indicator" (default) or "ref_area"
             language: "en" (default), "fr", or "es"
             search:   Optional case-insensitive substring to filter indicator rows.
-
-        TOC URL:  https://rplumber.ilo.org/metadata/toc/{segment}
-                  (CSV response; the old www.ilo.org bulk-download CSV URLs are no longer publicly accessible)
 
         Returns dict:
             {
@@ -448,34 +287,24 @@ class ILOStatWrapper:
               "count": N
             }
         """
-        try:
-            # rplumber.ilo.org returns CSV directly for both segments
-            # The language parameter is not supported by this endpoint (English only)
-            url = f"{TOC_BASE_URL}/{segment}"
-            text = self._get_csv(url)
-            rows = _parse_csv_response(text)
-
-            if search:
-                search_lower = search.lower()
-                rows = [
-                    r for r in rows
-                    if any(search_lower in str(v).lower() for v in r.values())
-                ]
-
-            return {
-                "success":    True,
-                "data":       rows,
-                "count":      len(rows),
-                "parameters": {"segment": segment, "language": language, "search": search},
-            }
-
-        except requests.exceptions.HTTPError as e:
-            return {"error": ILOStatError("get_table_of_contents", str(e), e.response.status_code).to_dict()}
-        except Exception as e:
-            return {"error": ILOStatError("get_table_of_contents", str(e)).to_dict()}
+        if segment not in ("indicator", "ref_area"):
+            raise ILOStatError("The table of contents comes by 'indicator' or by 'ref_area'.", "bad_args")
+        rows = _parse_csv_response(self._get_csv(f"metadata/toc/{segment}", {"lang": language}))
+        if search:
+            search_lower = search.lower()
+            rows = [
+                r for r in rows
+                if any(search_lower in str(v).lower() for v in r.values())
+            ]
+        return {
+            "success":    True,
+            "data":       rows,
+            "count":      len(rows),
+            "parameters": {"segment": segment, "language": language, "search": search},
+        }
 
     # ------------------------------------------------------------------
-    # Data retrieval — SDMX REST API
+    # Data retrieval
     # ------------------------------------------------------------------
 
     def get_data(
@@ -485,45 +314,34 @@ class ILOStatWrapper:
         start_period:   Optional[str] = None,
         end_period:     Optional[str] = None,
         detail:         str = "dataonly",
-        last_n_obs:     Optional[int] = None,
-        first_n_obs:    Optional[int] = None,
-        version:        str = "1.0",
+        whole:          bool = False,
     ) -> Dict[str, Any]:
         """
-        Core data query against the ILOSTAT SDMX REST API.
-
-        Calls:
-            GET {base}/data/ILO,DF_{indicator_code},{version}/{key}
-                ?startPeriod=...&endPeriod=...&detail=...
+        Core data query: the figures of one indicator.
 
         Args:
-            indicator_code: The indicator/DSD code without the DF_ prefix.
-                            E.g. "UNE_DEAP_SEX_AGE_RT" or "EMP_TEMP_SEX_AGE_NB"
-            key:            Dot-separated dimension key. "ALL" wildcards everything.
-                            Format: FREQ.REF_AREA.MEASURE.SEX.CLASSIF1[.CLASSIF2]
-                            Example: "A.DEU.UNE_DEAP_RT.SEX_T.AGE_YTHADULT_YGE15"
-                            Use + for OR: "CAN+USA+GBR.A..."
-            start_period:   Start year/date in ISO format (e.g. "2010" or "2010-01").
-            end_period:     End year/date in ISO format.
-            detail:         Level of detail:
-                              "dataonly"       — observations only (fastest)
-                              "full"           — observations + all attributes
-                              "serieskeysonly" — no observations, just dimension keys
-                              "nodata"         — structure only, no obs values
-            last_n_obs:     Return only the last N observations per series.
-            first_n_obs:    Return only the first N observations per series.
-            version:        Dataflow version (default "1.0").
+            indicator_code: The indicator code, e.g. "UNE_DEAP_SEX_AGE_RT". A frequency at its
+                            end ("..._Q") is used when the key names none.
+            key:            Dot-separated dimension key, see the top of this file. "ALL" leaves
+                            everything open. Frequency: annual when nothing names another one.
+            start_period:   First year, quarter or month: "2010", "2010-Q1", "2010-01".
+            end_period:     Last year, quarter or month.
+            detail:         "dataonly" (default), or "full" to add the ILO's notes to each row.
+            whole:          Keep all years even when every country and group is asked for.
 
         Returns:
             {
               "success": True,
               "indicator": "UNE_DEAP_SEX_AGE_RT",
-              "dataflow":  "ILO,DF_UNE_DEAP_SEX_AGE_RT,1.0",
-              "key":       "ALL",
+              "indicator_name": "Unemployment rate by sex and age (%)",
+              "unit":      "percent",
+              "dataflow":  "ILO,DF_UNE_DEAP_SEX_AGE_RT",
+              "key":       "USA.A.UNE_DEAP_RT.SEX_T.AGE_YTHADULT_YGE15",
+              "source":    "LFS - Current Population Survey",
               "data": [
                 {
-                  "FREQ": "A", "REF_AREA": "USA", "MEASURE": "UNE_DEAP_RT",
-                  "SEX": "SEX_T", "AGE": "AGE_YTHADULT_YGE15",
+                  "REF_AREA": "USA", "COUNTRY": "United States of America", "FREQ": "A",
+                  "MEASURE": "UNE_DEAP_RT", "SEX": "SEX_T", "AGE": "AGE_YTHADULT_YGE15", ...,
                   "TIME_PERIOD": "2022", "OBS_VALUE": 3.6
                 }, ...
               ],
@@ -531,62 +349,132 @@ class ILOStatWrapper:
               "parameters": {...}
             }
         """
-        try:
-            # Build the dataflow reference
-            df_id    = _build_dataflow_id(indicator_code)
-            flow_ref = f"ILO,{df_id},{version}"
-            url      = f"{self.sdmx_base}/data/{flow_ref}/{key}"
+        indicator, frequency = _indicator(indicator_code)
+        dimensions = _dimensions(indicator)
+        parts = [] if key.strip().upper() == "ALL" else key.strip().split(".")
+        if len(parts) > 3 + len(dimensions):
+            raise ILOStatError(f"The key of {indicator} is {'.'.join(['REF_AREA.FREQ.MEASURE', *dimensions])}: "
+                               f"{key} has too many parts.", "bad_args")
+        if detail not in ("dataonly", "full"):
+            raise ILOStatError("detail is 'dataonly' or 'full'.", "bad_args")
+        limits = {"start": start_period, "end": end_period}
+        for name, period in limits.items():
+            if period and not _months(period):
+                raise ILOStatError(f"The {name} is a year (2010), a quarter (2010-Q1) or a month (2010-01), "
+                                   f"not '{period}'.", "bad_args")
 
-            params: Dict[str, Any] = {"detail": detail}
-            if start_period:
-                params["startPeriod"] = start_period
-            if end_period:
-                params["endPeriod"] = end_period
-            if last_n_obs is not None:
-                params["lastNObservations"] = last_n_obs
-            if first_n_obs is not None:
-                params["firstNObservations"] = first_n_obs
+        parts += [""] * (3 + len(dimensions) - len(parts))
+        areas = [a.upper() for a in _values(parts[0])]
+        if any(len(a) == 2 for a in areas):
+            raise ILOStatError("ILOSTAT uses three-letter country codes: USA, GBR, DEU.", "bad_args")
+        frequencies = [f.upper() for f in _values(parts[1])] or [frequency or FREQ_ANNUAL]
+        if any(f not in FREQ_NAMES for f in frequencies):
+            raise ILOStatError("The frequency is A (annual), Q (quarterly) or M (monthly).", "bad_args")
+        wanted = {
+            d: [TOTALS.get(d, v) if v == "_T" else v for v in _values(text)]
+            for d, text in zip(dimensions, parts[3:])
+        }
 
-            csv_text = self._get_csv(url, params=params)
-            rows     = _parse_csv_response(csv_text)
+        note = []
+        groups = [d for d in dimensions if d != "SEX"]
+        # Two underscores make a code (ECO_ISIC4_C); ECO_ISIC4 names a whole classification.
+        is_open = [d for d in groups if not wanted[d] or any(v.count("_") < 2 for v in wanted[d])]
+        if not areas and is_open and not limits["start"] and not whole:
+            limits["start"] = str(date.today().year - 2)
+            note.append(f"All countries and groups: figures since {limits['start']}. "
+                        "Name a country or a start year for more.")
 
-            # Coerce OBS_VALUE to float where possible
-            for row in rows:
-                if "OBS_VALUE" in row and row["OBS_VALUE"] is not None:
-                    row["OBS_VALUE"] = _safe_float(row["OBS_VALUE"])
+        query: Dict[str, Any] = {"lang": "en", "type": "both"}
+        if areas:
+            query["ref_area"] = "+".join(areas)
+        if wanted.get("SEX"):
+            query["sex"] = "+".join(wanted["SEX"])
+        for i, d in enumerate(groups, 1):
+            if d not in is_open:
+                query[f"classif{i}"] = "+".join(wanted[d])
+        first = _months(limits["start"])
+        last = _months(limits["end"])
+        if first:
+            query["timefrom"] = first[0] // 12
+        if last:
+            query["timeto"] = last[1] // 12
 
-            return {
-                "success":    True,
-                "indicator":  indicator_code,
-                "dataflow":   flow_ref,
-                "key":        key,
-                "data":       rows,
-                "count":      len(rows),
-                "parameters": {
-                    "start_period": start_period,
-                    "end_period":   end_period,
-                    "detail":       detail,
-                    "last_n_obs":   last_n_obs,
-                    "first_n_obs":  first_n_obs,
-                },
-            }
+        rows: List[Dict[str, Any]] = []
+        name = ""
+        for f in frequencies:
+            try:
+                text = self._get_csv("data/indicator/", {**query, "id": f"{indicator}_{f}"})
+            except requests.exceptions.HTTPError as e:
+                # The service answers 400 to an id it does not have.
+                if e.response is not None and e.response.status_code == 400:
+                    raise ILOStatError(f"ILOSTAT has no {FREQ_NAMES[f]} dataset {indicator}. "
+                                       "search_indicators finds the codes.", "bad_args") from None
+                raise
+            for r in csv.DictReader(io.StringIO(text)):
+                try:
+                    value = float(r["obs_value"])
+                except (TypeError, ValueError):
+                    continue
+                span = _months(_period(r["time"]))
+                if not span or (first and span[1] < first[0]) or (last and span[0] > last[1]):
+                    continue
+                codes = {"SEX": r.get("sex"), **{d: r.get(f"classif{i}") for i, d in enumerate(groups, 1)}}
+                if any(not _chosen(codes[d] or "", wanted[d]) for d in dimensions):
+                    continue
+                name = name or r["indicator.label"]
+                row = {"REF_AREA": r["ref_area"], "COUNTRY": r["ref_area.label"], "FREQ": f,
+                       "MEASURE": "_".join(indicator.split("_")[:2] + indicator.split("_")[-1:])}
+                for d in dimensions:
+                    row[d] = codes[d]
+                for i, d in enumerate(groups, 1):
+                    row[f"{d}_LABEL"] = r.get(f"classif{i}.label") or None
+                row["TIME_PERIOD"] = _period(r["time"])
+                row["OBS_VALUE"] = value
+                # A figure for a period that has not begun is a projection, whatever else it is.
+                future = span[0] > date.today().year * 12 + date.today().month - 1
+                row["OBS_STATUS"] = "Projection" if future else r.get("obs_status.label") or None
+                row["SOURCE"] = r.get("source.label") or None
+                if detail == "full":
+                    row["NOTES"] = " | ".join(filter(None, (r.get(f"note_{n}.label") for n in
+                                                            ("classif", "indicator", "source")))) or None
+                rows.append(row)
 
-        except requests.exceptions.HTTPError as e:
-            sc = e.response.status_code if e.response is not None else None
-            msg = str(e)
-            if sc == 413:
-                msg = (
-                    "HTTP 413 Payload Too Large: query returned too many results. "
-                    "Narrow the key (add country, frequency, or classification filters) "
-                    "or use get_bulk_data() for full datasets."
-                )
-            return {"error": ILOStatError("get_data", msg, sc).to_dict()}
-        except Exception as e:
-            return {"error": ILOStatError("get_data", str(e)).to_dict()}
+        if not rows:
+            period = " ".join(f"{word} {limits[k]}" for k, word in (("start", "from"), ("end", "to")) if limits[k])
+            raise ILOStatError(" ".join(filter(None, [
+                "ILOSTAT has no", "/".join(FREQ_NAMES[f] for f in frequencies), indicator, "figures for",
+                "+".join(areas) or "any country", period])) + " with these filters.", "no_data")
+        rows.sort(key=lambda r: tuple(str(r.get(c) or "") for c in ("REF_AREA", "FREQ", *dimensions, "TIME_PERIOD")))
+        projected = min((r["TIME_PERIOD"] for r in rows if r["OBS_STATUS"] == "Projection"), default=None)
+        if projected:
+            note.append(f"Figures from {projected} on are projections.")
+        sources = sorted({r["SOURCE"] for r in rows if r["SOURCE"]})
+        return {
+            "success":        True,
+            "indicator":      indicator,
+            "indicator_name": name,
+            "unit":           _unit(name, rows),
+            "dataflow":       f"ILO,DF_{indicator}",
+            "key":            key,
+            "source":         ", ".join(sources) if len(sources) <= 3 else f"{len(sources)} national and ILO sources",
+            "note":           " ".join(note),
+            "data":           rows,
+            "count":          len(rows),
+            "parameters": {
+                "start_period": limits["start"],
+                "end_period":   limits["end"],
+                "detail":       detail,
+            },
+        }
 
     # ------------------------------------------------------------------
     # High-level, domain-specific convenience methods
     # ------------------------------------------------------------------
+
+    def _topic(self, topic: str, indicator_code: str, key: List[str], start_period, end_period) -> Dict[str, Any]:
+        result = self.get_data(indicator_code, ".".join(key), start_period, end_period)
+        result["topic"] = topic
+        return result
 
     def get_unemployment(
         self,
@@ -598,77 +486,44 @@ class ILOStatWrapper:
         end_period:   Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Fetch unemployment rate data.
-
-        Indicator:  DF_UNE_DEAP_SEX_AGE_RT  (ILO modelled estimates — unemployment rate)
-        Dataflow:   https://sdmx.ilo.org/rest/data/ILO,DF_UNE_DEAP_SEX_AGE_RT,1.0/{key}
-
-        Dimension key order:  REF_AREA . FREQ . MEASURE . SEX . AGE
+        Fetch the unemployment rate (percent), as measured by each country's own survey.
+        UNE_2EAP_SEX_AGE_RT holds the ILO's modelled estimates instead.
 
         Args:
-            countries:    ISO-2 country code(s). Use + for multiple: "USA+DEU+FRA"
-                          Use "ALL" to get all countries (may be slow / 413).
+            countries:    Three-letter country code(s). Use + for multiple: "USA+DEU+FRA", "ALL" for all.
             frequency:    "A" (annual), "Q" (quarterly), "M" (monthly)
             sex:          "SEX_T" (total), "SEX_M" (male), "SEX_F" (female)
             age_group:    Common values:
-                              "AGE_YTHADULT_YGE15"   — 15 and over (standard)
-                              "AGE_YTHADULT_Y15-24"  — youth 15-24
-                              "AGE_YTHADULT_YGE25"   — adult 25 and over
+                              "AGE_YTHADULT_YGE15"   - 15 and over (standard)
+                              "AGE_YTHADULT_Y15-24"  - youth 15-24
+                              "AGE_YTHADULT_YGE25"   - adult 25 and over
             start_period: e.g. "2000"
             end_period:   e.g. "2023"
 
-        Example URL:
-            https://sdmx.ilo.org/rest/data/ILO,DF_UNE_DEAP_SEX_AGE_RT,1.0/
-                USA.A.UNE_DEAP_RT.SEX_T.AGE_YTHADULT_YGE15?startPeriod=2010
-
         Returns standard data dict.
         """
-        # Key: REF_AREA.FREQ.MEASURE.SEX.AGE
-        measure = "UNE_DEAP_RT"
-        key = f"{countries}.{frequency}.{measure}.{sex}.{age_group}"
-
-        result = self.get_data(
-            indicator_code = "UNE_DEAP_SEX_AGE_RT",
-            key            = key,
-            start_period   = start_period,
-            end_period     = end_period,
-        )
-        result["topic"] = "unemployment_rate"
-        return result
+        return self._topic("unemployment_rate", "UNE_DEAP_SEX_AGE_RT",
+                           [countries, frequency, "UNE_DEAP_RT", sex, age_group], start_period, end_period)
 
     def get_employment(
         self,
         countries:    str = "ALL",
         frequency:    str = FREQ_ANNUAL,
         sex:          str = "SEX_T",
-        age_group:    str = "_T",
+        age_group:    str = "AGE_YTHADULT_YGE15",
         start_period: Optional[str] = None,
         end_period:   Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Fetch total employment data by sex and age.
-
-        Indicator: DF_EMP_TEMP_SEX_AGE_NB  (employment by sex and age, number)
-        Dataflow:  https://sdmx.ilo.org/rest/data/ILO,DF_EMP_TEMP_SEX_AGE_NB,1.0/{key}
-
-        Dimension key order: REF_AREA.FREQ.MEASURE.SEX.AGE
+        Fetch employment by sex and age (thousands of persons).
 
         Common age group codes:
-            "_T"                    — Total (all ages)
-            "AGE_YTHADULT_YGE15"    — 15 and over
-            "AGE_YTHADULT_Y15-24"   — Youth 15-24
-            "AGE_5YRBANDS_YGE65"    — 65 and over
+            "AGE_YTHADULT_YGE15"    - 15 and over [default, also "_T"]
+            "AGE_YTHADULT_Y15-24"   - Youth 15-24
+            "AGE_5YRBANDS_YGE65"    - 65 and over
         """
-        measure = "EMP_TEMP_NB"
-        key = f"{countries}.{frequency}.{measure}.{sex}.{age_group}"
-        result = self.get_data(
-            indicator_code = "EMP_TEMP_SEX_AGE_NB",
-            key            = key,
-            start_period   = start_period,
-            end_period     = end_period,
-        )
-        result["topic"] = "employment_total"
-        return result
+        return self._topic("employment_total", "EMP_TEMP_SEX_AGE_NB",
+                           [countries, frequency, "EMP_TEMP_NB", sex, age_group], start_period, end_period)
 
     def get_employment_to_population_ratio(
         self,
@@ -679,21 +534,9 @@ class ILOStatWrapper:
         start_period: Optional[str] = None,
         end_period:   Optional[str] = None,
     ) -> Dict[str, Any]:
-        """
-        Fetch employment-to-population ratio.
-
-        Indicator: DF_EMP_DWAP_SEX_AGE_RT
-        """
-        measure = "EMP_DWAP_RT"
-        key = f"{countries}.{frequency}.{measure}.{sex}.{age_group}"
-        result = self.get_data(
-            indicator_code = "EMP_DWAP_SEX_AGE_RT",
-            key            = key,
-            start_period   = start_period,
-            end_period     = end_period,
-        )
-        result["topic"] = "employment_to_population_ratio"
-        return result
+        """Fetch the employment-to-population ratio (percent)."""
+        return self._topic("employment_to_population_ratio", "EMP_DWAP_SEX_AGE_RT",
+                           [countries, frequency, "EMP_DWAP_RT", sex, age_group], start_period, end_period)
 
     def get_labour_force_participation(
         self,
@@ -704,21 +547,9 @@ class ILOStatWrapper:
         start_period: Optional[str] = None,
         end_period:   Optional[str] = None,
     ) -> Dict[str, Any]:
-        """
-        Fetch labour force participation rate.
-
-        Indicator: DF_EAP_DWAP_SEX_AGE_RT  (labour force participation rate)
-        """
-        measure = "EAP_DWAP_RT"
-        key = f"{countries}.{frequency}.{measure}.{sex}.{age_group}"
-        result = self.get_data(
-            indicator_code = "EAP_DWAP_SEX_AGE_RT",
-            key            = key,
-            start_period   = start_period,
-            end_period     = end_period,
-        )
-        result["topic"] = "labour_force_participation_rate"
-        return result
+        """Fetch the labour force participation rate (percent)."""
+        return self._topic("labour_force_participation_rate", "EAP_DWAP_SEX_AGE_RT",
+                           [countries, frequency, "EAP_DWAP_RT", sex, age_group], start_period, end_period)
 
     def get_wages(
         self,
@@ -731,53 +562,25 @@ class ILOStatWrapper:
         end_period:       Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Fetch mean earnings data (hourly or monthly).
-
-        Verified dataflow IDs (from the live SDMX /dataflow/ILO endpoint):
-            hourly  → DF_EAR_4HRL_SEX_CUR_NB
-                      DSD dims: REF_AREA.FREQ.MEASURE.SEX.CUR
-                      Measure:  EAR_4HRL_NB
-            monthly → DF_EAR_4MTH_SEX_CUR_NB
-                      DSD dims: REF_AREA.FREQ.MEASURE.SEX.CUR
-                      Measure:  EAR_4MTH_NB
-            minimum → DF_EAR_4MMN_CUR_NB  (statutory minimum wage, no sex dimension)
-                      DSD dims: REF_AREA.FREQ.MEASURE.CUR
-                      Measure:  EAR_4MMN_NB
+        Fetch average earnings of employees, or the minimum wage (annual figures only).
 
         Args:
-            wage_type: "hourly" | "monthly" (default) | "minimum"
-            currency:  CL_CUR codelist value:
-                           "CUR_TYPE_LCU"  — Local currency units [default]
-                           "CUR_TYPE_USD"  — US Dollars
-                           "CUR_TYPE_EUR"  — Euros (where applicable)
-                           "CUR_TYPE_PPP"  — PPP-adjusted international dollars
-
-        Example (Germany monthly wages in LCU):
-            https://sdmx.ilo.org/rest/data/ILO,DF_EAR_4MTH_SEX_CUR_NB,1.0/
-                DEU.A.EAR_4MTH_NB.SEX_T.CUR_TYPE_LCU?startPeriod=2010
+            wage_type: "hourly"  - average hourly earnings (EAR_EHRA_SEX_CUR_NB)
+                       "monthly" - average monthly earnings (EAR_EMTA_SEX_CUR_NB) [default]
+                       "minimum" - monthly minimum wage (EAR_INEE_CUR_NB, no sex dimension)
+            currency:  "CUR_TYPE_LCU"  - local currency [default]
+                       "CUR_TYPE_USD"  - US dollars
+                       "CUR_TYPE_PPP"  - 2021 PPP dollars
         """
-        if wage_type == "hourly":
-            indicator_code = "EAR_4HRL_SEX_CUR_NB"
-            measure        = "EAR_4HRL_NB"
-            key            = f"{countries}.{frequency}.{measure}.{sex}.{currency}"
-        elif wage_type == "minimum":
-            indicator_code = "EAR_4MMN_CUR_NB"
-            measure        = "EAR_4MMN_NB"
-            # Minimum wage DSD has no SEX dimension: REF_AREA.FREQ.MEASURE.CUR
-            key            = f"{countries}.{frequency}.{measure}.{currency}"
-        else:  # monthly (default)
-            indicator_code = "EAR_4MTH_SEX_CUR_NB"
-            measure        = "EAR_4MTH_NB"
-            key            = f"{countries}.{frequency}.{measure}.{sex}.{currency}"
-
-        result = self.get_data(
-            indicator_code = indicator_code,
-            key            = key,
-            start_period   = start_period,
-            end_period     = end_period,
-        )
-        result["topic"] = f"wages_{wage_type}"
-        return result
+        if wage_type == "minimum":
+            code, key = "EAR_INEE_CUR_NB", [countries, frequency, "EAR_INEE_NB", currency]
+        elif wage_type == "hourly":
+            code, key = "EAR_EHRA_SEX_CUR_NB", [countries, frequency, "EAR_EHRA_NB", sex, currency]
+        elif wage_type == "monthly":
+            code, key = "EAR_EMTA_SEX_CUR_NB", [countries, frequency, "EAR_EMTA_NB", sex, currency]
+        else:
+            raise ILOStatError("wage_type is monthly, hourly or minimum.", "bad_args")
+        return self._topic(f"wages_{wage_type}", code, key, start_period, end_period)
 
     def get_gender_wage_gap(
         self,
@@ -788,76 +591,33 @@ class ILOStatWrapper:
         end_period:   Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Fetch gender wage gap by occupation.
-
-        Indicator:       DF_EAR_GGAP_OCU_RT
-        DSD dimension order (verified): REF_AREA . FREQ . MEASURE . OCU
-        Note: This dataflow has NO SEX dimension — it is inherently a gender gap measure.
+        Fetch the gender wage gap by occupation (percent).
 
         Args:
-            occupation: OCU codelist code (same CL_OCU as employment by occupation).
-                        "OCU_ISCO08_TOTAL" — Total all occupations [default]
-                        "" (empty string)  — wildcard to get all occupation breakdowns
-
-        Example:
-            https://sdmx.ilo.org/rest/data/ILO,DF_EAR_GGAP_OCU_RT,1.0/
-                GBR.A.EAR_GGAP_RT.OCU_ISCO08_TOTAL?startPeriod=2015
+            occupation: "OCU_ISCO08_TOTAL" - all occupations [default]
+                        "OCU_ISCO08"       - every ISCO-08 major group
         """
-        measure = "EAR_GGAP_RT"
-        if occupation:
-            key = f"{countries}.{frequency}.{measure}.{occupation}"
-        else:
-            key = f"{countries}.{frequency}.{measure}."
-        result = self.get_data(
-            indicator_code = "EAR_GGAP_OCU_RT",
-            key            = key,
-            start_period   = start_period,
-            end_period     = end_period,
-        )
-        result["topic"] = "gender_wage_gap"
-        return result
+        return self._topic("gender_wage_gap", "EAR_GGAP_OCU_RT",
+                           [countries, frequency, "EAR_GGAP_RT", occupation], start_period, end_period)
 
     def get_hours_of_work(
         self,
         countries:      str = "ALL",
         frequency:      str = FREQ_ANNUAL,
         sex:            str = "SEX_T",
-        economic_act:   str = "ECO_ISIC4_TOTAL",
+        economic_act:   str = "ECO_SECTOR_TOTAL",
         start_period:   Optional[str] = None,
         end_period:     Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Fetch mean weekly hours of work.
+        Fetch average weekly hours actually worked per employed person.
 
-        Indicator:       DF_HOW_TEMP_SEX_ECO_NB  (mean weekly hours by sex & economic activity)
-        DSD dimension order: REF_AREA . FREQ . MEASURE . SEX . ECO
-
-        Common ECO codes (same CL_ECO codelist as employment by sector):
-            "ECO_ISIC4_TOTAL"  — Total (all sectors) [default]
-            "ECO_ISIC4_A"      — Agriculture, forestry and fishing
-            "ECO_ISIC4_C"      — Manufacturing
-            "ECO_ISIC4_F"      — Construction
-            "ECO_ISIC4_G"      — Wholesale and retail trade
-            "ECO_ISIC4_K"      — Financial and insurance activities
-            "ECO_ISIC4_O"      — Public administration and defence
-            "ECO_ISIC4_P"      — Education
-            "ECO_ISIC4_Q"      — Human health and social work
-
-        Pass economic_act="" to wildcard (all sector breakdowns).
+        Args:
+            economic_act: "ECO_SECTOR_TOTAL" - all activities [default]
+                          "ECO_ISIC4"        - every ISIC Rev.4 section, or one of them: "ECO_ISIC4_C"
         """
-        measure = "HOW_TEMP_NB"
-        if economic_act:
-            key = f"{countries}.{frequency}.{measure}.{sex}.{economic_act}"
-        else:
-            key = f"{countries}.{frequency}.{measure}.{sex}."
-        result = self.get_data(
-            indicator_code = "HOW_TEMP_SEX_ECO_NB",
-            key            = key,
-            start_period   = start_period,
-            end_period     = end_period,
-        )
-        result["topic"] = "hours_of_work_mean_weekly"
-        return result
+        return self._topic("hours_of_work_mean_weekly", "HOW_TEMP_SEX_ECO_NB",
+                           [countries, frequency, "HOW_TEMP_NB", sex, economic_act], start_period, end_period)
 
     def get_labour_income_share(
         self,
@@ -866,22 +626,9 @@ class ILOStatWrapper:
         start_period: Optional[str] = None,
         end_period:   Optional[str] = None,
     ) -> Dict[str, Any]:
-        """
-        Fetch labour income share as % of GDP (ILO modelled estimates).
-
-        Indicator: DF_LAP_2GDP_NOC_RT
-        SDG 10.4.1 proxy indicator.
-        """
-        measure = "LAP_2GDP_RT"
-        key = f"{countries}.{frequency}.{measure}"
-        result = self.get_data(
-            indicator_code = "LAP_2GDP_NOC_RT",
-            key            = key,
-            start_period   = start_period,
-            end_period     = end_period,
-        )
-        result["topic"] = "labour_income_share"
-        return result
+        """Fetch the labour income share as % of GDP (ILO modelled estimates, SDG 10.4.1)."""
+        return self._topic("labour_income_share", "LAP_2GDP_NOC_RT",
+                           [countries, frequency, "LAP_2GDP_RT"], start_period, end_period)
 
     def get_working_poverty(
         self,
@@ -892,175 +639,72 @@ class ILOStatWrapper:
         start_period: Optional[str] = None,
         end_period:   Optional[str] = None,
     ) -> Dict[str, Any]:
-        """
-        Fetch working poverty rate (SDG 1.1.1).
-
-        Indicator:       DF_SDG_0111_SEX_AGE_RT
-        DSD dimension order (verified): REF_AREA . FREQ . MEASURE . SEX . AGE
-        Working poverty: employed persons living below US$3.65/day (2017 PPP).
-
-        Args:
-            age_group: AGE codelist code.
-                       "AGE_YTHADULT_YGE15" — 15 and over [default]
-                       "" (empty string)    — wildcard all age groups
-
-        Example:
-            https://sdmx.ilo.org/rest/data/ILO,DF_SDG_0111_SEX_AGE_RT,1.0/
-                IND.A.SDG_0111_RT.SEX_T.AGE_YTHADULT_YGE15?startPeriod=2010
-        """
-        measure = "SDG_0111_RT"
-        if age_group:
-            key = f"{countries}.{frequency}.{measure}.{sex}.{age_group}"
-        else:
-            key = f"{countries}.{frequency}.{measure}.{sex}."
-        result = self.get_data(
-            indicator_code = "SDG_0111_SEX_AGE_RT",
-            key            = key,
-            start_period   = start_period,
-            end_period     = end_period,
-        )
-        result["topic"] = "working_poverty_rate"
-        return result
+        """Fetch the working poverty rate: employed persons below the international poverty line (SDG 1.1.1, percent)."""
+        return self._topic("working_poverty_rate", "SDG_0111_SEX_AGE_RT",
+                           [countries, frequency, "SDG_0111_RT", sex, age_group], start_period, end_period)
 
     def get_employment_by_sector(
         self,
         countries:      str = "ALL",
         frequency:      str = FREQ_ANNUAL,
         sex:            str = "SEX_T",
-        sector:         str = "ECO_ISIC4_TOTAL",
+        sector:         str = "ECO_ISIC4",
         start_period:   Optional[str] = None,
         end_period:     Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Fetch employment broken down by economic sector (ISIC Rev.4).
+        Fetch employment by economic activity (thousands of persons).
 
-        Indicator:       DF_EMP_TEMP_SEX_ECO_NB  (employment by sex and economic activity)
-        DSD dimension order (verified): REF_AREA . FREQ . MEASURE . SEX . ECO
-
-        Common ECO sector codes (ILO CL_ECO codelist, ISIC Rev.4):
-            "ECO_ISIC4_TOTAL"    — Total (all sectors) [default]
-            "ECO_ISIC4_A"        — Agriculture, forestry and fishing
-            "ECO_ISIC4_B"        — Mining and quarrying
-            "ECO_ISIC4_C"        — Manufacturing
-            "ECO_ISIC4_D"        — Electricity, gas, steam and air conditioning supply
-            "ECO_ISIC4_E"        — Water supply, sewerage, waste management
-            "ECO_ISIC4_F"        — Construction
-            "ECO_ISIC4_G"        — Wholesale and retail trade; repair of motor vehicles
-            "ECO_ISIC4_H"        — Transportation and storage
-            "ECO_ISIC4_I"        — Accommodation and food service activities
-            "ECO_ISIC4_J"        — Information and communication
-            "ECO_ISIC4_K"        — Financial and insurance activities
-            "ECO_ISIC4_L"        — Real estate activities
-            "ECO_ISIC4_M"        — Professional, scientific and technical activities
-            "ECO_ISIC4_N"        — Administrative and support service activities
-            "ECO_ISIC4_O"        — Public administration and defence
-            "ECO_ISIC4_P"        — Education
-            "ECO_ISIC4_Q"        — Human health and social work activities
-            "ECO_ISIC4_R"        — Arts, entertainment and recreation
-            "ECO_ISIC4_S"        — Other service activities
-            "ECO_ISIC4_T"        — Activities of households as employers
-            "ECO_ISIC4_U"        — Activities of extraterritorial organizations
-
-        Trailing dot wildcard (all sectors):  pass sector="" to get all sector breakdowns.
+        Args:
+            sector: "ECO_ISIC4"        - every ISIC Rev.4 section and the total [default]
+                    "ECO_SECTOR"       - agriculture, industry, services and the total
+                    "ECO_ISIC4_C"      - one section (list_economic_activity_codes names them)
+                    "_T"               - the total only
         """
-        measure = "EMP_TEMP_NB"
-        # Allow trailing wildcard: if sector is empty, omit it (trailing dot wildcards last dim)
-        if sector:
-            key = f"{countries}.{frequency}.{measure}.{sex}.{sector}"
-        else:
-            key = f"{countries}.{frequency}.{measure}.{sex}."
-        result = self.get_data(
-            indicator_code = "EMP_TEMP_SEX_ECO_NB",
-            key            = key,
-            start_period   = start_period,
-            end_period     = end_period,
-        )
-        result["topic"] = "employment_by_sector"
-        return result
+        return self._topic("employment_by_sector", "EMP_TEMP_SEX_ECO_NB",
+                           [countries, frequency, "EMP_TEMP_NB", sex, sector], start_period, end_period)
 
     def get_employment_by_occupation(
         self,
         countries:      str = "ALL",
         frequency:      str = FREQ_ANNUAL,
         sex:            str = "SEX_T",
-        occupation:     str = "OCU_ISCO08_TOTAL",
+        occupation:     str = "OCU_ISCO08",
         start_period:   Optional[str] = None,
         end_period:     Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Fetch employment by occupation (ISCO-08 1-digit).
+        Fetch employment by occupation (thousands of persons).
 
-        Indicator:       DF_EMP_TEMP_SEX_OCU_NB
-        DSD dimension order: REF_AREA . FREQ . MEASURE . SEX . OCU
-
-        Common occupation codes (ILO CL_OCU codelist, ISCO-08):
-            "OCU_ISCO08_TOTAL"  — Total all occupations [default]
-            "OCU_ISCO08_1"      — Managers
-            "OCU_ISCO08_2"      — Professionals
-            "OCU_ISCO08_3"      — Technicians and associate professionals
-            "OCU_ISCO08_4"      — Clerical support workers
-            "OCU_ISCO08_5"      — Service and sales workers
-            "OCU_ISCO08_6"      — Skilled agricultural, forestry and fishery workers
-            "OCU_ISCO08_7"      — Craft and related trades workers
-            "OCU_ISCO08_8"      — Plant and machine operators, and assemblers
-            "OCU_ISCO08_9"      — Elementary occupations
-            "OCU_ISCO08_0"      — Armed forces occupations
-
-        Pass occupation="" to wildcard (all occupation breakdowns).
+        Args:
+            occupation: "OCU_ISCO08"   - every ISCO-08 major group and the total [default]
+                        "OCU_SKILL"    - by skill level
+                        "OCU_ISCO08_1" - one group (list_occupation_codes names them)
+                        "_T"           - the total only
         """
-        measure = "EMP_TEMP_NB"
-        if occupation:
-            key = f"{countries}.{frequency}.{measure}.{sex}.{occupation}"
-        else:
-            key = f"{countries}.{frequency}.{measure}.{sex}."
-        result = self.get_data(
-            indicator_code = "EMP_TEMP_SEX_OCU_NB",
-            key            = key,
-            start_period   = start_period,
-            end_period     = end_period,
-        )
-        result["topic"] = "employment_by_occupation"
-        return result
+        return self._topic("employment_by_occupation", "EMP_TEMP_SEX_OCU_NB",
+                           [countries, frequency, "EMP_TEMP_NB", sex, occupation], start_period, end_period)
 
     def get_employment_by_status(
         self,
         countries:      str = "ALL",
         frequency:      str = FREQ_ANNUAL,
         sex:            str = "SEX_T",
-        status:         str = "STE_ICSE93_TOTAL",
+        status:         str = "STE_ICSE93",
         start_period:   Optional[str] = None,
         end_period:     Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Fetch employment by status in employment (ICSE-93 / ICSE-18).
+        Fetch employment by status in employment (thousands of persons).
 
-        Indicator:       DF_EMP_TEMP_SEX_STE_NB
-        DSD dimension order: REF_AREA . FREQ . MEASURE . SEX . STE
-
-        Common status codes (ILO CL_STE codelist, ICSE-93):
-            "STE_ICSE93_TOTAL"  — Total [default]
-            "STE_ICSE93_1"      — Employees
-            "STE_ICSE93_2"      — Employers
-            "STE_ICSE93_3"      — Own-account workers
-            "STE_ICSE93_4"      — Members of producers cooperatives
-            "STE_ICSE93_5"      — Contributing family workers
-            "STE_ICSE93_6"      — Workers not classifiable by status
-
-        Pass status="" to wildcard (all status breakdowns).
+        Args:
+            status: "STE_ICSE93"    - employees, employers, own-account workers, ... and the total [default]
+                    "STE_AGGREGATE" - employees and self-employed
+                    "STE_ICSE93_1"  - one status (get_codelist CL_STE names them)
+                    "_T"            - the total only
         """
-        measure = "EMP_TEMP_NB"
-        if status:
-            key = f"{countries}.{frequency}.{measure}.{sex}.{status}"
-        else:
-            key = f"{countries}.{frequency}.{measure}.{sex}."
-        result = self.get_data(
-            indicator_code = "EMP_TEMP_SEX_STE_NB",
-            key            = key,
-            start_period   = start_period,
-            end_period     = end_period,
-        )
-        result["topic"] = "employment_by_status_in_employment"
-        return result
+        return self._topic("employment_by_status_in_employment", "EMP_TEMP_SEX_STE_NB",
+                           [countries, frequency, "EMP_TEMP_NB", sex, status], start_period, end_period)
 
     def get_informal_employment(
         self,
@@ -1070,21 +714,9 @@ class ILOStatWrapper:
         start_period: Optional[str] = None,
         end_period:   Optional[str] = None,
     ) -> Dict[str, Any]:
-        """
-        Fetch informal employment rate.
-
-        Indicator: DF_EMP_2EMP_SEX_STE_RT  (share of informal employment by sex and status)
-        """
-        measure = "EMP_2EMP_RT"
-        key = f"{countries}.{frequency}.{measure}.{sex}._T"
-        result = self.get_data(
-            indicator_code = "EMP_2EMP_SEX_STE_RT",
-            key            = key,
-            start_period   = start_period,
-            end_period     = end_period,
-        )
-        result["topic"] = "informal_employment"
-        return result
+        """Fetch the informal employment rate (percent). Many high-income countries report none."""
+        return self._topic("informal_employment", "EMP_NIFL_SEX_RT",
+                           [countries, frequency, "EMP_NIFL_RT", sex], start_period, end_period)
 
     def get_social_protection_coverage(
         self,
@@ -1094,21 +726,9 @@ class ILOStatWrapper:
         start_period: Optional[str] = None,
         end_period:   Optional[str] = None,
     ) -> Dict[str, Any]:
-        """
-        Fetch social protection coverage (SDG 1.3.1).
-
-        Indicator: DF_SDG_0131_SEX_SOC_RT
-        """
-        measure = "SDG_0131_RT"
-        key = f"{countries}.{frequency}.{measure}.{sex}._T"
-        result = self.get_data(
-            indicator_code = "SDG_0131_SEX_SOC_RT",
-            key            = key,
-            start_period   = start_period,
-            end_period     = end_period,
-        )
-        result["topic"] = "social_protection_coverage"
-        return result
+        """Fetch the share of people covered by at least one social protection benefit (SDG 1.3.1, percent)."""
+        return self._topic("social_protection_coverage", "SDG_0131_SEX_SOC_RT",
+                           [countries, frequency, "SDG_0131_RT", sex, "_T"], start_period, end_period)
 
     def get_country_profile(
         self,
@@ -1119,11 +739,11 @@ class ILOStatWrapper:
         """
         Fetch a comprehensive labour market profile for a single country.
 
-        Runs multiple queries and bundles results into one response.
-        Each sub-query falls back gracefully on failure.
+        Runs multiple queries and bundles results into one response. A topic the
+        country has no figures for holds an "error" instead of data.
 
         Args:
-            country:      ISO-2 country code, e.g. "DEU", "IND", "BRA"
+            country:      Three-letter country code, e.g. "DEU", "IND", "BRA"
             start_period: e.g. "2010"
             end_period:   e.g. "2023"
 
@@ -1142,71 +762,34 @@ class ILOStatWrapper:
               "parameters": {...}
             }
         """
-        try:
-            profile: Dict[str, Any] = {}
-
-            # Unemployment rate
+        topics = {
+            "unemployment_rate":          self.get_unemployment,
+            "employment_to_pop":          self.get_employment_to_population_ratio,
+            "labour_force_participation": self.get_labour_force_participation,
+            "hours_of_work":              self.get_hours_of_work,
+            "wages_monthly":              self.get_wages,
+            "labour_income_share":        self.get_labour_income_share,
+        }
+        profile: Dict[str, Any] = {}
+        failure = None
+        for topic, fetch in topics.items():
             try:
-                profile["unemployment_rate"] = self.get_unemployment(
-                    countries=country, start_period=start_period, end_period=end_period
-                )
-            except Exception as exc:
-                profile["unemployment_rate"] = {"error": str(exc)}
-
-            # Employment-to-population ratio
-            try:
-                profile["employment_to_pop"] = self.get_employment_to_population_ratio(
-                    countries=country, start_period=start_period, end_period=end_period
-                )
-            except Exception as exc:
-                profile["employment_to_pop"] = {"error": str(exc)}
-
-            # Labour force participation rate
-            try:
-                profile["labour_force_participation"] = self.get_labour_force_participation(
-                    countries=country, start_period=start_period, end_period=end_period
-                )
-            except Exception as exc:
-                profile["labour_force_participation"] = {"error": str(exc)}
-
-            # Mean weekly hours of work
-            try:
-                profile["hours_of_work"] = self.get_hours_of_work(
-                    countries=country, start_period=start_period, end_period=end_period
-                )
-            except Exception as exc:
-                profile["hours_of_work"] = {"error": str(exc)}
-
-            # Monthly wages
-            try:
-                profile["wages_monthly"] = self.get_wages(
-                    countries=country, wage_type="monthly",
-                    start_period=start_period, end_period=end_period
-                )
-            except Exception as exc:
-                profile["wages_monthly"] = {"error": str(exc)}
-
-            # Labour income share
-            try:
-                profile["labour_income_share"] = self.get_labour_income_share(
-                    countries=country, start_period=start_period, end_period=end_period
-                )
-            except Exception as exc:
-                profile["labour_income_share"] = {"error": str(exc)}
-
-            return {
-                "success":    True,
-                "country":    country,
-                "data":       profile,
-                "parameters": {
-                    "country":      country,
-                    "start_period": start_period,
-                    "end_period":   end_period,
-                },
-            }
-
-        except Exception as e:
-            return {"error": ILOStatError("get_country_profile", str(e)).to_dict()}
+                profile[topic] = fetch(countries=country, start_period=start_period, end_period=end_period)
+            except ILOStatError as exc:
+                failure = failure or exc
+                profile[topic] = {"error": str(exc)}
+        if all("error" in part for part in profile.values()):
+            raise failure
+        return {
+            "success":    True,
+            "country":    country,
+            "data":       profile,
+            "parameters": {
+                "country":      country,
+                "start_period": start_period,
+                "end_period":   end_period,
+            },
+        }
 
     def get_sdg_indicator(
         self,
@@ -1217,42 +800,34 @@ class ILOStatWrapper:
         end_period:   Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Fetch a specific SDG labour market indicator.
+        Fetch a specific SDG labour market indicator, with every group it is published for.
 
         Common SDG codes available in ILOSTAT:
-            "SDG_0111_SEX_AGE_RT"   — 1.1.1  Working poverty rate
-            "SDG_0131_SEX_SOC_RT"   — 1.3.1  Social protection coverage
-            "SDG_0551_NOC_RT"       — 5.5.1  Women in managerial positions
-            "SDG_0552_NOC_RT"       — 5.5.2  Women in senior and middle management
-            "SDG_0811_SEX_AGE_RT"   — 8.1.1  Annual growth rate of GDP per employed person
-            "SDG_0851_SEX_OCU_NB"   — 8.5.1  Average hourly earnings
-            "SDG_0852_SEX_AGE_RT"   — 8.5.2  Unemployment rate
-            "SDG_0861_SEX_AGE_NB"   — 8.6.1  Youth not in education, employment or training (NEET)
-            "SDG_0871_SEX_AGE_RT"   — 8.7.1  Child labour
-            "SDG_0881_NOC_RT"       — 8.8.1  Fatal occupational injuries
-            "SDG_0882_NOC_RT"       — 8.8.2  Non-fatal occupational injuries
-            "SDG_1041_NOC_RT"       — 10.4.1 Labour income share (% of GDP)
+            "SDG_0111_SEX_AGE_RT"   - 1.1.1  Working poverty rate
+            "SDG_0131_SEX_SOC_RT"   - 1.3.1  Social protection coverage
+            "SDG_0552_NOC_RT"       - 5.5.2  Women in senior and middle management
+            "SDG_0821_NOC_RT"       - 8.2.1  Annual growth rate of output per worker
+            "SDG_0831_SEX_ECO_RT"   - 8.3.1  Informal employment
+            "SDG_0851_SEX_OCU_NB"   - 8.5.1  Average hourly earnings
+            "SDG_0852_SEX_AGE_RT"   - 8.5.2  Unemployment rate
+            "SDG_0861_SEX_RT"       - 8.6.1  Youth not in education, employment or training (NEET)
+            "SDG_A871_SEX_AGE_RT"   - 8.7.1  Children in economic activity
+            "SDG_F881_SEX_MIG_RT"   - 8.8.1  Fatal occupational injuries per 100,000 workers
+            "SDG_N881_SEX_MIG_RT"   - 8.8.1  Non-fatal occupational injuries per 100,000 workers
+            "SDG_0882_NOC_RT"       - 8.8.2  National compliance with labour rights (score)
+            "SDG_1041_NOC_RT"       - 10.4.1 Labour income share (% of GDP)
 
         Args:
             sdg_code:  The full indicator code, e.g. "SDG_0852_SEX_AGE_RT"
-            countries: ISO-2 country code(s) or "ALL"
-            frequency: "A", "Q", or "M"
+            countries: Three-letter country code(s) or "ALL"
+            frequency: "A" (the SDG indicators are annual)
 
         Returns standard data dict.
         """
-        # Build a minimal key — the exact key dimensions depend on the specific DSD.
-        # Using ALL key is safest for discovery; narrow down as needed.
-        result = self.get_data(
-            indicator_code = sdg_code,
-            key            = countries if countries == "ALL" else f"{countries}.{frequency}",
-            start_period   = start_period,
-            end_period     = end_period,
-        )
-        result["topic"] = f"sdg_{sdg_code}"
-        return result
+        return self._topic(f"sdg_{sdg_code}", sdg_code, [countries, frequency], start_period, end_period)
 
     # ------------------------------------------------------------------
-    # Bulk download method (for large datasets)
+    # Whole datasets
     # ------------------------------------------------------------------
 
     def get_bulk_data(
@@ -1264,62 +839,26 @@ class ILOStatWrapper:
         max_rows:        Optional[int] = None,
     ) -> Dict[str, Any]:
         """
-        Download a full dataset for a given indicator via the SDMX REST API
-        using an ALL key (wildcards every dimension).
-
-        Note on bulk download facility:
-          The classic CSV.GZ files at www.ilo.org/ilostat-files/WEB_bulk_download/
-          were migrated to webapps.ilo.org but appear to no longer be publicly
-          accessible as of 2025. The Rilostat R package uses .rds binary files
-          at rplumber.ilo.org which are not parseable from Python without R.
-          This method therefore uses the SDMX REST API with an ALL key, which
-          is functionally equivalent but subject to the 300,000-record payload
-          limit (HTTP 413). For datasets larger than this, filter by ref_area
-          or use the SDMX key to narrow the query before calling this function.
+        Download the full dataset of an indicator: every group, every year.
 
         Args:
-            indicator_id: The indicator DSD code without the _A/_Q/_M frequency suffix
-                          AND without the DF_ prefix, e.g. "EMP_TEMP_SEX_AGE_NB".
-                          The frequency suffix present in the TOC id (e.g. _A) should
-                          be omitted here — frequency is handled via the SDMX key.
-            ref_area:     Optional ISO-2 country code to filter the SDMX key,
-                          e.g. "DEU". If omitted, ALL countries are requested.
+            indicator_id: The dataset id of the table of contents, e.g. "EMP_TEMP_SEX_AGE_NB_Q".
+                          Without a frequency at the end: annual figures.
+            ref_area:     Optional three-letter country code, e.g. "DEU".
+                          If omitted, ALL countries are requested.
             start_period: Start year/date, e.g. "2010".
             end_period:   End year/date, e.g. "2023".
             max_rows:     Cap on rows returned in the response (applied after fetch).
 
         Returns standard data dict.
         """
-        try:
-            # Strip _A/_Q/_M frequency suffix that appears in the TOC id
-            clean_id = indicator_id
-            for suffix in ("_A", "_Q", "_M"):
-                if clean_id.endswith(suffix):
-                    clean_id = clean_id[:-len(suffix)]
-                    break
-
-            sdmx_key = ref_area if ref_area else "ALL"
-
-            result = self.get_data(
-                indicator_code = clean_id,
-                key            = sdmx_key,
-                start_period   = start_period,
-                end_period     = end_period,
-            )
-
-            if result.get("success") and max_rows:
-                result["data"]  = result["data"][:max_rows]
-                result["count"] = len(result["data"])
-
-            result["indicator_id"] = indicator_id
-            result["source"]       = "sdmx_all_key"
-            return result
-
-        except requests.exceptions.HTTPError as e:
-            sc = e.response.status_code if e.response is not None else None
-            return {"error": ILOStatError("get_bulk_data", str(e), sc).to_dict()}
-        except Exception as e:
-            return {"error": ILOStatError("get_bulk_data", str(e)).to_dict()}
+        result = self.get_data(indicator_id, ref_area or "ALL", start_period, end_period, whole=True)
+        if max_rows and result["count"] > max_rows:
+            result["note"] = " ".join(filter(None, [result["note"], f"{max_rows} of {result['count']} rows."]))
+            result["data"]  = result["data"][:max_rows]
+            result["count"] = len(result["data"])
+        result["indicator_id"] = indicator_id
+        return result
 
     # ------------------------------------------------------------------
     # Search / discovery helpers
@@ -1341,9 +880,7 @@ class ILOStatWrapper:
 
     def list_countries(self) -> Dict[str, Any]:
         """
-        Return the ILO area code list (ISO-2 + ILO region aggregates).
-
-        Calls: GET {base}/codelist/ILO/CL_AREA
+        Return the ILO area code list (three-letter country codes + ILO region aggregates).
         """
         return self.get_codelist("CL_AREA")
 
@@ -1356,11 +893,11 @@ class ILOStatWrapper:
         return self.get_codelist("CL_AGE")
 
     def list_economic_activity_codes(self) -> Dict[str, Any]:
-        """Return ISIC-based economic activity codes (CL_ECO)."""
+        """Return economic activity codes: broad sectors and ISIC (CL_ECO)."""
         return self.get_codelist("CL_ECO")
 
     def list_occupation_codes(self) -> Dict[str, Any]:
-        """Return ISCO-based occupation codes (CL_OCU)."""
+        """Return occupation codes: skill levels and ISCO (CL_OCU)."""
         return self.get_codelist("CL_OCU")
 
     def get_available_indicators_summary(self) -> Dict[str, Any]:
@@ -1368,66 +905,70 @@ class ILOStatWrapper:
         Return a curated static reference of the most commonly used
         ILOSTAT indicator codes, grouped by topic.
 
-        This is a fast local reference — use get_table_of_contents() or
+        This is a fast local reference - use get_table_of_contents() or
         list_dataflows() for the live, complete catalogue.
         """
         indicators = {
             "employment": [
-                {"code": "EMP_TEMP_SEX_AGE_NB",  "freq": ["A", "Q", "M"], "description": "Employment by sex and age (number)"},
-                {"code": "EMP_TEMP_SEX_ECO_NB",  "freq": ["A"],            "description": "Employment by sex and economic activity (ISIC)"},
-                {"code": "EMP_TEMP_SEX_OCU_NB",  "freq": ["A"],            "description": "Employment by sex and occupation (ISCO)"},
-                {"code": "EMP_TEMP_SEX_STE_NB",  "freq": ["A"],            "description": "Employment by sex and status in employment"},
-                {"code": "EMP_DWAP_SEX_AGE_RT",  "freq": ["A", "Q"],       "description": "Employment-to-population ratio by sex and age"},
-                {"code": "EMP_2EMP_SEX_AGE_NB",  "freq": ["A"],            "description": "ILO modelled estimates — employment"},
-                {"code": "EMP_2EMP_SEX_STE_RT",  "freq": ["A"],            "description": "Informal employment share by sex and status"},
+                {"code": "EMP_TEMP_SEX_AGE_NB",  "freq": ["A", "Q", "M"], "description": "Employment by sex and age (thousands)"},
+                {"code": "EMP_TEMP_SEX_ECO_NB",  "freq": ["A", "Q", "M"], "description": "Employment by sex and economic activity (thousands)"},
+                {"code": "EMP_TEMP_SEX_OCU_NB",  "freq": ["A", "Q", "M"], "description": "Employment by sex and occupation (thousands)"},
+                {"code": "EMP_TEMP_SEX_STE_NB",  "freq": ["A", "Q", "M"], "description": "Employment by sex and status in employment (thousands)"},
+                {"code": "EMP_DWAP_SEX_AGE_RT",  "freq": ["A", "Q", "M"], "description": "Employment-to-population ratio by sex and age (%)"},
+                {"code": "EMP_2EMP_SEX_AGE_NB",  "freq": ["A"],            "description": "Employment by sex and age, ILO modelled estimates (thousands)"},
+                {"code": "EMP_2WAP_SEX_AGE_RT",  "freq": ["A"],            "description": "Employment-to-population ratio, ILO modelled estimates (%)"},
+                {"code": "EMP_NIFL_SEX_RT",      "freq": ["A", "Q", "M"], "description": "Informal employment rate by sex (%)"},
             ],
             "unemployment": [
-                {"code": "UNE_DEAP_SEX_AGE_RT",  "freq": ["A", "Q", "M"], "description": "Unemployment rate by sex and age (ILO modelled)"},
-                {"code": "UNE_2UNE_SEX_AGE_NB",  "freq": ["A"],            "description": "Unemployment count by sex and age (annual)"},
-                {"code": "UNE_TUNE_SEX_AGE_NB",  "freq": ["Q"],            "description": "Unemployment by sex and age (quarterly)"},
+                {"code": "UNE_DEAP_SEX_AGE_RT",  "freq": ["A", "Q", "M"], "description": "Unemployment rate by sex and age, national surveys (%)"},
+                {"code": "UNE_2EAP_SEX_AGE_RT",  "freq": ["A"],            "description": "Unemployment rate by sex and age, ILO modelled estimates (%)"},
+                {"code": "UNE_TUNE_SEX_AGE_NB",  "freq": ["A", "Q", "M"], "description": "Unemployment by sex and age (thousands)"},
+                {"code": "UNE_2UNE_SEX_AGE_NB",  "freq": ["A"],            "description": "Unemployment by sex and age, ILO modelled estimates (thousands)"},
             ],
             "labour_force": [
-                {"code": "EAP_DWAP_SEX_AGE_RT",  "freq": ["A", "Q", "M"], "description": "Labour force participation rate by sex and age"},
-                {"code": "EAP_TEAP_SEX_AGE_NB",  "freq": ["A", "Q"],       "description": "Labour force (economically active population) by sex and age"},
-                {"code": "WAP_WAPF_SEX_AGE_NB",  "freq": ["A"],            "description": "Working-age population by sex and age"},
+                {"code": "EAP_DWAP_SEX_AGE_RT",  "freq": ["A", "Q", "M"], "description": "Labour force participation rate by sex and age (%)"},
+                {"code": "EAP_2WAP_SEX_AGE_RT",  "freq": ["A"],            "description": "Labour force participation rate, ILO modelled estimates (%)"},
+                {"code": "EAP_TEAP_SEX_AGE_NB",  "freq": ["A", "Q", "M"], "description": "Labour force by sex and age (thousands)"},
+                {"code": "POP_XWAP_SEX_AGE_NB",  "freq": ["A", "Q", "M"], "description": "Working-age population by sex and age (thousands)"},
             ],
             "wages_earnings": [
-                {"code": "EAR_4HRL_SEX_CUR_NB",  "freq": ["A"],            "description": "Mean hourly earnings by sex and currency (CUR dim: CUR_TYPE_LCU/USD/EUR/PPP)"},
-                {"code": "EAR_4MTH_SEX_CUR_NB",  "freq": ["A"],            "description": "Mean monthly earnings by sex and currency"},
-                {"code": "EAR_4MMN_CUR_NB",       "freq": ["A"],            "description": "Statutory minimum wage (nominal; no sex dimension)"},
-                {"code": "EAR_GGAP_OCU_RT",       "freq": ["A"],            "description": "Gender wage gap by occupation"},
-                {"code": "EAR_XTLP_SEX_RT",       "freq": ["A"],            "description": "Low pay incidence by sex"},
-                {"code": "SDG_0851_SEX_OCU_NB",   "freq": ["A"],            "description": "SDG 8.5.1 average hourly earnings"},
+                {"code": "EAR_EHRA_SEX_CUR_NB",  "freq": ["A"],            "description": "Average hourly earnings of employees by sex and currency"},
+                {"code": "EAR_EMTA_SEX_CUR_NB",  "freq": ["A"],            "description": "Average monthly earnings of employees by sex and currency"},
+                {"code": "EAR_INEE_CUR_NB",      "freq": ["A"],            "description": "Monthly minimum wage by currency"},
+                {"code": "EAR_GGAP_OCU_RT",      "freq": ["A"],            "description": "Gender wage gap by occupation (%)"},
+                {"code": "EAR_XTLP_SEX_RT",      "freq": ["A"],            "description": "Low pay rate by sex (%)"},
+                {"code": "SDG_0851_SEX_OCU_NB",  "freq": ["A"],            "description": "SDG 8.5.1 average hourly earnings by sex and occupation (local currency)"},
             ],
             "currency_codes_cur": {
-                "CUR_TYPE_LCU": "Local currency units",
-                "CUR_TYPE_USD": "US Dollars",
-                "CUR_TYPE_EUR": "Euros",
-                "CUR_TYPE_PPP": "PPP-adjusted international dollars",
+                "CUR_TYPE_LCU": "Local currency",
+                "CUR_TYPE_USD": "US dollars",
+                "CUR_TYPE_PPP": "2021 PPP dollars",
             },
             "hours_of_work": [
-                {"code": "HOW_TEMP_SEX_ECO_NB",   "freq": ["A"],            "description": "Mean weekly hours by sex and economic activity"},
-                {"code": "HOW_XEES_SEX_ECO_RT",   "freq": ["A"],            "description": "Share of employed working > 48h/week"},
+                {"code": "HOW_TEMP_SEX_ECO_NB",  "freq": ["A", "Q", "M"], "description": "Average weekly hours per employed person by sex and economic activity"},
+                {"code": "HOW_XEES_SEX_ECO_NB",  "freq": ["A", "Q", "M"], "description": "Average weekly hours per employee by sex and economic activity"},
+                {"code": "EMP_TEMP_SEX_HOW_NB",  "freq": ["A", "Q"],       "description": "Employment by sex and weekly hours actually worked (thousands)"},
             ],
             "labour_income_productivity": [
-                {"code": "LAP_2GDP_NOC_RT",        "freq": ["A"],            "description": "Labour income share (% of GDP, ILO modelled)"},
-                {"code": "LAP_2LID_QTL_RT",        "freq": ["A"],            "description": "Labour income distribution by decile"},
-                {"code": "LAP_2FTM_NOC_RT",        "freq": ["A"],            "description": "Gender income gap (women-to-men ratio)"},
-                {"code": "SDG_1041_NOC_RT",        "freq": ["A"],            "description": "SDG 10.4.1 labour income share"},
+                {"code": "LAP_2GDP_NOC_RT",      "freq": ["A"],            "description": "Labour income share, ILO modelled estimates (% of GDP)"},
+                {"code": "LAP_2LID_QTL_RT",      "freq": ["A"],            "description": "Labour income distribution by decile, ILO modelled estimates (%)"},
+                {"code": "LAP_2FTM_NOC_RT",      "freq": ["A"],            "description": "Gender income gap, ILO modelled estimates (%)"},
+                {"code": "SDG_1041_NOC_RT",      "freq": ["A"],            "description": "SDG 10.4.1 labour income share (% of GDP)"},
             ],
             "social_protection_poverty": [
-                {"code": "SDG_0111_SEX_AGE_RT",    "freq": ["A"],            "description": "SDG 1.1.1 working poverty rate (%)"},
-                {"code": "SDG_0131_SEX_SOC_RT",    "freq": ["A"],            "description": "SDG 1.3.1 social protection coverage"},
+                {"code": "SDG_0111_SEX_AGE_RT",  "freq": ["A"],            "description": "SDG 1.1.1 working poverty rate (%)"},
+                {"code": "SDG_0131_SEX_SOC_RT",  "freq": ["A"],            "description": "SDG 1.3.1 social protection coverage (%)"},
             ],
             "sdg_indicators": [
-                {"code": "SDG_0551_NOC_RT",        "freq": ["A"],            "description": "SDG 5.5.1 women in managerial positions"},
-                {"code": "SDG_0552_NOC_RT",        "freq": ["A"],            "description": "SDG 5.5.2 women in senior/middle management"},
-                {"code": "SDG_0811_SEX_AGE_RT",    "freq": ["A"],            "description": "SDG 8.1.1 GDP per employed person growth rate"},
-                {"code": "SDG_0852_SEX_AGE_RT",    "freq": ["A", "Q"],       "description": "SDG 8.5.2 unemployment rate"},
-                {"code": "SDG_0861_SEX_AGE_NB",    "freq": ["A"],            "description": "SDG 8.6.1 youth NEET rate"},
-                {"code": "SDG_0871_SEX_AGE_RT",    "freq": ["A"],            "description": "SDG 8.7.1 child labour rate"},
-                {"code": "SDG_0881_NOC_RT",        "freq": ["A"],            "description": "SDG 8.8.1 fatal occupational injuries"},
-                {"code": "SDG_0882_NOC_RT",        "freq": ["A"],            "description": "SDG 8.8.2 non-fatal occupational injuries"},
+                {"code": "SDG_0552_NOC_RT",      "freq": ["A"],            "description": "SDG 5.5.2 women in senior and middle management (%)"},
+                {"code": "SDG_0821_NOC_RT",      "freq": ["A"],            "description": "SDG 8.2.1 annual growth rate of output per worker (%)"},
+                {"code": "SDG_0831_SEX_ECO_RT",  "freq": ["A"],            "description": "SDG 8.3.1 informal employment by sex and economic activity (%)"},
+                {"code": "SDG_0852_SEX_AGE_RT",  "freq": ["A"],            "description": "SDG 8.5.2 unemployment rate (%)"},
+                {"code": "SDG_0861_SEX_RT",      "freq": ["A"],            "description": "SDG 8.6.1 youth not in education, employment or training (%)"},
+                {"code": "SDG_A871_SEX_AGE_RT",  "freq": ["A"],            "description": "SDG 8.7.1 children in economic activity (%)"},
+                {"code": "SDG_F881_SEX_MIG_RT",  "freq": ["A"],            "description": "SDG 8.8.1 fatal occupational injuries per 100,000 workers"},
+                {"code": "SDG_N881_SEX_MIG_RT",  "freq": ["A"],            "description": "SDG 8.8.1 non-fatal occupational injuries per 100,000 workers"},
+                {"code": "SDG_0882_NOC_RT",      "freq": ["A"],            "description": "SDG 8.8.2 national compliance with labour rights (score)"},
             ],
             "country_groups": {
                 "G7":  G7_COUNTRIES,
@@ -1436,7 +977,7 @@ class ILOStatWrapper:
             },
             "dimension_notes": {
                 "key_order":         "REF_AREA.FREQ.MEASURE.SEX.CLASSIF1[.CLASSIF2]",
-                "wildcard":          "Omit a dimension or use ALL to wildcard all dimensions",
+                "wildcard":          "Leave a dimension empty, or use ALL",
                 "or_operator":       "Use + between values, e.g. CAN+USA+GBR",
                 "freq_codes":        {"A": "Annual", "Q": "Quarterly", "M": "Monthly"},
                 "sex_codes":         {"SEX_T": "Total", "SEX_M": "Male", "SEX_F": "Female"},
@@ -1444,11 +985,10 @@ class ILOStatWrapper:
                     "AGE_YTHADULT_YGE15":  "15 and over",
                     "AGE_YTHADULT_Y15-24": "Youth 15-24",
                     "AGE_YTHADULT_YGE25":  "Adults 25+",
-                    "_T":                  "Total (no age breakdown)",
+                    "_T":                  "Total (15 and over)",
                 },
             },
         }
-
         return {
             "success": True,
             "data":    indicators,
@@ -1497,14 +1037,10 @@ class ILOStatWrapper:
                 "STE_ICSE93_6":     "Workers not classifiable by status",
             },
             "api_info": {
-                "sdmx_base_url":   SDMX_BASE_URL,
-                "toc_url":         TOC_BY_INDICATOR_URL,
-                "toc_ref_area_url": TOC_BY_REF_AREA_URL,
-                "authentication":  "None required — open data",
-                "rate_limits":     "HTTP 413 returned when result set exceeds ~300,000 records; narrow the key",
-                "formats":         ["csv (text/csv Accept header)", "jsondata", "genericdata (XML)"],
-                "user_guide":      "https://webapps.ilo.org/ilostat-files/Documents/SDMX_User_Guide.pdf",
-                "sdmx_user_guide_notice": "April 2024: base URL migrated from www.ilo.org/sdmx/rest to sdmx.ilo.org/rest",
+                "base_url":        BASE_URL,
+                "toc_url":         f"{BASE_URL}/metadata/toc/indicator",
+                "toc_ref_area_url": f"{BASE_URL}/metadata/toc/ref_area",
+                "authentication":  "None required - open data",
             },
         }
 
@@ -1534,14 +1070,14 @@ COMMANDS = {
     "bulk_data":                "<indicator_id> [ref_area] [start] [end] [max_rows]",
     "search":                   "<query> [language]",
     "dataflows":                "(topic_prefix?)",
-    "codelist":                 "<codelist_id> [agency]",
+    "codelist":                 "<codelist_id>",
     "toc":                      "[segment] [language] [search]",
     "data":                     "<indicator_code> [key] [start] [end] [detail]",
     "countries":                "(no args)",
     "available":                "(no args)",
     # Verbose aliases (also supported)
     "list_dataflows":                   "(topic_prefix?)",
-    "get_codelist":                     "<codelist_id> [agency]",
+    "get_codelist":                     "<codelist_id>",
     "get_table_of_contents":            "[segment] [language] [search]",
     "get_data":                         "<indicator_code> [key] [start] [end] [detail]",
     "get_unemployment":                 "[countries] [frequency] [sex] [age_group] [start] [end]",
@@ -1633,10 +1169,7 @@ def main(args: Optional[List[str]] = None) -> None:
             if not rest:
                 result = {"error": "get_codelist requires <codelist_id>"}
             else:
-                result = wrapper.get_codelist(
-                    codelist_id = rest[0],
-                    agency      = _arg(rest, 1, "ILO"),
-                )
+                result = wrapper.get_codelist(codelist_id=rest[0])
 
         elif command == "get_table_of_contents":
             result = wrapper.get_table_of_contents(
@@ -1672,7 +1205,7 @@ def main(args: Optional[List[str]] = None) -> None:
                 countries    = _arg(rest, 0, "ALL"),
                 frequency    = _arg(rest, 1, FREQ_ANNUAL),
                 sex          = _arg(rest, 2, "SEX_T"),
-                age_group    = _arg(rest, 3, "_T"),
+                age_group    = _arg(rest, 3, "AGE_YTHADULT_YGE15"),
                 start_period = _arg(rest, 4),
                 end_period   = _arg(rest, 5),
             )
@@ -1722,7 +1255,7 @@ def main(args: Optional[List[str]] = None) -> None:
                 countries     = _arg(rest, 0, "ALL"),
                 frequency     = _arg(rest, 1, FREQ_ANNUAL),
                 sex           = _arg(rest, 2, "SEX_T"),
-                economic_act  = _arg(rest, 3, "ECO_ISIC4_TOTAL"),
+                economic_act  = _arg(rest, 3, "ECO_SECTOR_TOTAL"),
                 start_period  = _arg(rest, 4),
                 end_period    = _arg(rest, 5),
             )
@@ -1750,7 +1283,7 @@ def main(args: Optional[List[str]] = None) -> None:
                 countries    = _arg(rest, 0, "ALL"),
                 frequency    = _arg(rest, 1, FREQ_ANNUAL),
                 sex          = _arg(rest, 2, "SEX_T"),
-                sector       = _arg(rest, 3, "_T"),
+                sector       = _arg(rest, 3, "ECO_ISIC4"),
                 start_period = _arg(rest, 4),
                 end_period   = _arg(rest, 5),
             )
@@ -1760,7 +1293,7 @@ def main(args: Optional[List[str]] = None) -> None:
                 countries    = _arg(rest, 0, "ALL"),
                 frequency    = _arg(rest, 1, FREQ_ANNUAL),
                 sex          = _arg(rest, 2, "SEX_T"),
-                occupation   = _arg(rest, 3, "_T"),
+                occupation   = _arg(rest, 3, "OCU_ISCO08"),
                 start_period = _arg(rest, 4),
                 end_period   = _arg(rest, 5),
             )
@@ -1770,7 +1303,7 @@ def main(args: Optional[List[str]] = None) -> None:
                 countries    = _arg(rest, 0, "ALL"),
                 frequency    = _arg(rest, 1, FREQ_ANNUAL),
                 sex          = _arg(rest, 2, "SEX_T"),
-                status       = _arg(rest, 3, "_T"),
+                status       = _arg(rest, 3, "STE_ICSE93"),
                 start_period = _arg(rest, 4),
                 end_period   = _arg(rest, 5),
             )
@@ -1820,6 +1353,8 @@ def main(args: Optional[List[str]] = None) -> None:
                 result = {"error": "get_bulk_data requires <indicator_id>"}
             else:
                 max_rows = _arg(rest, 4)
+                if max_rows and not max_rows.isdigit():
+                    raise ILOStatError("max_rows is a whole number.", "bad_args")
                 result = wrapper.get_bulk_data(
                     indicator_id = rest[0],
                     ref_area     = _arg(rest, 1),
@@ -1863,6 +1398,11 @@ def main(args: Optional[List[str]] = None) -> None:
 
         print(json.dumps(result, indent=2, ensure_ascii=False))
 
+    except ILOStatError as exc:
+        print(json.dumps({"error": str(exc), "code": exc.code}, indent=2, ensure_ascii=False))
+    except requests.exceptions.RequestException as exc:
+        message = fc.request_error("ILOSTAT", exc)
+        print(json.dumps({"error": message, "code": fc.classify_error(message)}, indent=2, ensure_ascii=False))
     except Exception as exc:
         print(json.dumps({
             "error":     str(exc),

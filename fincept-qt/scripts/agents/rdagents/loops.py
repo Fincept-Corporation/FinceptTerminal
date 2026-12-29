@@ -83,7 +83,7 @@ def loop_class(kind: str) -> Any:
 # ---------------------------------------------------------------------------
 
 # Providers that run locally and need no API key (a base_url is enough).
-_KEYLESS_PROVIDERS = {"ollama", "lmstudio", "lm_studio", "local", "vllm", "llamacpp"}
+_KEYLESS_PROVIDERS = {"ollama", "lmstudio", "lm_studio", "local", "vllm", "llamacpp", "llama_cpp"}
 
 
 def _env_ci(name: str) -> str | None:

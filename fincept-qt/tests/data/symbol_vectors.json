@@ -3534,7 +3534,7 @@
   },
   {
    "code": "XYZ",
-   "expected": "",
+   "expected": "XYZ.ME",
    "venue": "MOEX"
   },
   {

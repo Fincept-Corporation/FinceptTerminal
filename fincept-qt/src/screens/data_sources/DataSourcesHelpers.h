@@ -37,6 +37,12 @@ QString connector_transport(const ConnectorConfig& cfg);
 // Persisted `type` field on DataSource — "websocket" for streaming, else "rest_api".
 QString persistence_type(const ConnectorConfig& cfg);
 
+// "auth_failed" (the stored code of a failed test) as words: "Credentials rejected".
+QString error_code_text(const QString& code);
+
+// The category id stored with a connection ("market-data") as words; an unknown id comes back as it is.
+QString category_id_text(const QString& id);
+
 // Display label for FieldType (Text/Secret/Number/URL/Select/Textarea/Bool/File).
 QString field_type_label(FieldType type);
 

@@ -18,9 +18,9 @@ void PushoverProvider::save_fields(SettingsRepository& r, const QString& cat) {
     set_secret(r, cat + ".user_key", user_key_, cat);
 }
 
-void PushoverProvider::send(const NotificationRequest& req, std::function<void(bool, QString)> cb) {
+void PushoverProvider::send(const NotificationRequest& req, DeliveryCallback cb) {
     if (!is_configured()) {
-        cb(false, "Not configured");
+        cb(not_configured());
         return;
     }
 

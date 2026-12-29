@@ -14,6 +14,7 @@
 
 #include "core/report/ReportBlocks.h"
 #include "ui/charts/ChartExport.h"
+#include "ui/widgets/EmptyState.h"
 
 #include <QPixmap>
 #include <QPointF>
@@ -39,6 +40,7 @@ class QVBoxLayout;
 
 namespace fincept::ui {
 class AddToReportButton;
+class AutoLoadPane;
 class PanelHeader;
 class TimeSeriesChart;
 } // namespace fincept::ui
@@ -197,6 +199,26 @@ class TrBook {
 
 /// TSV text of a table (header row first) for the clipboard.
 QString table_tsv(const ui::ChartExport::Table& t);
+
+/// A page without an underlying in a market other than the US and India: `open` gets the first index option
+/// of the home exchange, as soon as its list is there. Where the terminal has no chains of that market
+/// `pane` says why, with a button that opens the US ones (the pane's run()).
+void open_home_options(ui::AutoLoadPane* pane, std::function<void(const QString&)> open);
+/// " Only US-listed options are covered here." for a listing whose exchange nobody asks, else empty.
+QString options_coverage_hint(const QString& symbol);
+
+/// A source, unit, note or reason as a script or the calculation engine writes it, in the user's language.
+QString data_text(const QString& english);
+/// Each of a chain's notes in the user's language, in one line.
+QString notes_text(const QStringList& notes);
+/// The name of a listed contract ("TAIEX options (TXO)", "DAX futures"), in the user's language.
+QString contract_name(const QString& english);
+
+/// `base` and, after it, the currencies of the other supported markets: only ever append (the
+/// boxes are remembered).
+QStringList with_market_currencies(QStringList base);
+/// Selects the currency of the user's country, when the box has it.
+void select_home_currency(QComboBox* box);
 
 /// PNG bytes of a pixmap (for report payloads).
 QByteArray png_bytes(const QPixmap& pm);

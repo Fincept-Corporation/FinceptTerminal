@@ -1,6 +1,7 @@
 #include "screens/dashboard/widgets/QuoteGrid.h"
 
 #include "core/market/MarketSessions.h"
+#include "services/markets/MarketSources.h"
 #include "ui/formatting/DateFormat.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/tables/RangeBarDelegate.h"
@@ -215,7 +216,7 @@ void QuoteGrid::render_sessions() {
         const bool open = st.state == fincept::core::market::SessionState::Open;
         it->setForeground(QColor(open ? ui::colors::SUCCESS() : ui::colors::TEXT_SECONDARY()));
         QString tip = fincept::core::market::venue_display_name(*v) + QStringLiteral("\n") +
-                      tr("Local time %1").arg(st.venue_local_now.toString(QStringLiteral("HH:mm")));
+                      tr("Local time %1").arg(qg_fmt::clock_time(st.venue_local_now.time()));
         if (st.next_change_utc.isValid())
             tip += QStringLiteral("\n") + tr("%1 at %2")
                                               .arg(fincept::core::market::session_state_label(st.next_state),
@@ -390,6 +391,7 @@ void QuoteGrid::render_row(const QString& symbol) {
         if (q.exchange_delay_min > 0)
             asof += QStringLiteral(" · ") + tr("delayed %1 min").arg(q.exchange_delay_min);
         tip << asof;
+        tip << services::quote_source_text(q);
     }
     if (!err.isEmpty())
         tip << err;

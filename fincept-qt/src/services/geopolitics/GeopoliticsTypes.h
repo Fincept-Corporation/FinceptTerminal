@@ -151,7 +151,7 @@ struct RelationshipNode {
     QString id;
     QString label;
     QString type;     // country, conflict, organization, crisis
-    QString severity; // low, medium, high, critical
+    QString coverage; // heavy, medium, light: events reported, relative to the busiest entry; empty for organizations
     QStringList connections;
 };
 

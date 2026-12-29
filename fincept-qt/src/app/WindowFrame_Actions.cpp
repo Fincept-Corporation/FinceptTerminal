@@ -8,8 +8,10 @@
 // Part of the partial-class split of WindowFrame.cpp.
 
 #include "app/DockScreenRouter.h"
+#include "app/TerminalShell.h"
 #include "app/WindowFrame.h"
 #include "auth/AuthManager.h"
+#include "core/actions/ActionRegistry.h"
 #include "core/logging/Logger.h"
 #include "core/session/ScreenStateManager.h"
 #include "core/session/SessionManager.h"
@@ -23,16 +25,16 @@
 #include "ui/navigation/DockToolBar.h"
 #include "ui/notifications/NotificationService.h"
 #include "ui/theme/Theme.h"
+#include "ui/workspace/LayoutPrompts.h"
 
+#include <QAbstractButton>
 #include <QBoxLayout>
 #include <QElapsedTimer>
 #include <QMessageBox>
+#include <QPointer>
+#include <QShortcut>
 #include <QStackedWidget>
 #include <QToolBar>
-
-#include <DockAreaWidget.h>
-#include <DockManager.h>
-#include <DockWidget.h>
 
 namespace fincept {
 
@@ -116,16 +118,58 @@ void WindowFrame::toggle_chat_mode_action() {
     toggle_chat_mode();
 }
 
+void WindowFrame::run_layout_command(const QString& action_id) {
+    CommandContext ctx;
+    ctx.shell = &TerminalShell::instance();
+    ctx.focused_frame = this;
+    const QPointer<WindowFrame> self = this; // the questions run an event loop
+    if (ui::LayoutPrompts::ask(action_id, this, ctx) == ui::LayoutPrompts::Answer::Cancelled || !self)
+        return;
+    const auto done = ActionRegistry::instance().invoke(action_id, ctx);
+    if (done.is_ok())
+        return;
+    const QString reason = QString::fromStdString(done.error());
+    LOG_WARN("WindowFrame",
+             QString("Layout command failed action=%1 error=\"%2\"").arg(action_id, log_scrub(reason).left(200)));
+    if (self)
+        QMessageBox::warning(this, tr("Layout"), reason);
+}
+
+namespace {
+
+bool wf_is_refresh_key(const QKeySequence& keys) {
+    return keys == QKeySequence(Qt::Key_F5) || keys == QKeySequence(QKeySequence::Refresh);
+}
+
+/// Do what F5 does on `screen` itself: the shell gets the key before the screen, so
+/// a screen that has its own shortcut or button for it would never hear of it.
+bool wf_run_own_refresh_key(QWidget* screen) {
+    for (auto* shortcut : screen->findChildren<QShortcut*>()) {
+        const auto* owner = qobject_cast<QWidget*>(shortcut->parent());
+        if (shortcut->isEnabled() && owner && owner->isVisible() && wf_is_refresh_key(shortcut->key())) {
+            emit shortcut->activated();
+            return true;
+        }
+    }
+    for (auto* button : screen->findChildren<QAbstractButton*>()) {
+        if (button->isVisible() && button->isEnabled() && wf_is_refresh_key(button->shortcut())) {
+            button->click();
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 void WindowFrame::refresh_focused_panel() {
-    if (!dock_manager_)
-        return;
-    auto* focused = dock_manager_->focusedDockWidget();
-    if (!focused || !focused->widget())
-        return;
-    // The screen itself, not the dock widget's content host around it.
-    QWidget* panel = dock_router_ ? dock_router_->screen_widget(focused->objectName()) : nullptr;
+    if (!dock_router_ || !stack_ || stack_->currentIndex() != 1)
+        return; // chat mode or a sign-in page covers the panels
+    // The screen itself, not the dock widget's content host around it. None yet: it is
+    // being built, and loads its data as it opens.
+    QWidget* panel = dock_router_->screen_widget(dock_router_->panel_in_use());
     if (!panel)
-        panel = focused->widget();
+        return;
     // No top-level screen defines a plain refresh() slot, so the F5 / View ▸ Refresh
     // path used to be a silent no-op everywhere. Several screens do expose their
     // Refresh-button handler as a (private) slot under a conventional name — try
@@ -139,6 +183,8 @@ void WindowFrame::refresh_focused_panel() {
             return;
         }
     }
+    if (wf_run_own_refresh_key(panel))
+        return;
     LOG_DEBUG("WindowFrame", QString("refresh: '%1' exposes no refresh slot — ignored")
                                  .arg(QString::fromLatin1(mo->className())));
     // F5 / Refresh used to do nothing visible on most screens; say so instead.

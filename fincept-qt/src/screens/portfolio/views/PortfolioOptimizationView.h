@@ -219,6 +219,7 @@ class PortfolioOptimizationView : public QWidget {
         int years = 1;
         QString start;
         QString end;
+        QString fitted_from; ///< first day of the prices the weights were computed from ("" = not from prices)
     };
     QLabel* backtest_history_label_ = nullptr;
     QComboBox* backtest_period_cb_ = nullptr; ///< years of history for the inline backtest
@@ -238,6 +239,7 @@ class PortfolioOptimizationView : public QWidget {
     bool backtest_optimal_ = false;                           ///< the pane shows the optimal weights' backtest
     QJsonObject backtest_rendered_;
     QJsonObject last_opt_weights_; ///< symbol -> fraction of the last optimizer result on screen
+    QString last_opt_fitted_from_; ///< BacktestRun::fitted_from of those weights
 
     // ── State ─────────────────────────────────────────────────────────────────
     portfolio::PortfolioSummary summary_;

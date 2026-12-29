@@ -680,23 +680,28 @@ void GeopoliticsService::ensure_registered_with_hub() {
     // every ~30 min, so a 2-min TTL made a visible dashboard events widget re-buy the
     // same page ~30 times an hour. Align the TTL with the source cadence; a widget's
     // REFRESH button still forces a fetch.
+    // HttpClient gives up after 20 s without a byte and may send a request twice (a renewed sign-in).
+    constexpr int kAnswerWithinMs = 60 * 1000;
     fincept::datahub::TopicPolicy events_policy;
     events_policy.ttl_ms = kEventsHubTtlSec * 1000;
     events_policy.min_interval_ms = 5 * 60 * 1000;
+    events_policy.refresh_timeout_ms = kAnswerWithinMs;
     hub.set_policy_pattern(QStringLiteral("geopolitics:events"), events_policy);
 
     // Reference data (countries/categories/cities) — slow-moving lists, each call metered.
     fincept::datahub::TopicPolicy ref_policy;
     ref_policy.ttl_ms = kRefDataTtlSec * 1000;
     ref_policy.min_interval_ms = 60 * 1000;
+    ref_policy.refresh_timeout_ms = kAnswerWithinMs;
     hub.set_policy_pattern(QStringLiteral("geopolitics:countries"), ref_policy);
     hub.set_policy_pattern(QStringLiteral("geopolitics:categories"), ref_policy);
     hub.set_policy_pattern(QStringLiteral("geopolitics:cities"), ref_policy);
 
-    // HDX datasets — 1 hour TTL (humanitarian data refresh cadence).
+    // HDX datasets — 1 hour TTL (humanitarian data refresh cadence). User-invoked like the trade
+    // analysis below: refresh() does not run them, so the hub must not wait for an answer.
     fincept::datahub::TopicPolicy hdx_policy;
+    hdx_policy.push_only = true;
     hdx_policy.ttl_ms = 60 * 60 * 1000;
-    hdx_policy.min_interval_ms = 60 * 1000;
     hub.set_policy_pattern(QStringLiteral("geopolitics:hdx:*"), hdx_policy);
 
     // Trade analysis — user-invoked, treat as push-only so the hub caches the

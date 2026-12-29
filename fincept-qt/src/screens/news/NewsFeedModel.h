@@ -30,7 +30,7 @@ enum NewsFeedRole {
     // read directly in paint() to avoid per-frame allocations (P7/Per.19)
     FormattedSourceRole,  // source.left(10).toUpper()
     FormattedLangRole,    // lang.toUpper()
-    FormattedThreatRole,  // threat_level_string().left(4)
+    FormattedThreatRole,  // short name of the threat level
     FormattedTickersRole, // "$AAPL $MSFT" pre-joined string
     ThreatColorRole,      // threat_level_color() string
     PriorityColorRole,    // priority_color() string
@@ -107,7 +107,7 @@ class NewsFeedModel : public QAbstractListModel {
     struct FormattedRow {
         QString source;  // source.toUpper() (the delegate elides to the column)
         QString lang;    // lang.toUpper()
-        QString threat;  // threat_level_string().left(4) or ""
+        QString threat;  // short name of the level, medium and above, or ""
         QString tickers; // "$AAPL $MSFT" or ""
         QString threat_color;
         QString priority_color;

@@ -21,6 +21,16 @@ class WindowRegistry : public QObject {
 
     int frame_count() const;
 
+    /// The ONE window something app-wide belongs to (an event every window hears, a pop-up
+    /// message, a window shortcut), or nullptr without any window:
+    ///   1. the active window, or the one owning the active dialog / floating container;
+    ///   2. else the window last worked in, unless it is hidden (the terminal is not in
+    ///      front, e.g. an agent or a timer acted);
+    ///   3. else the first one.
+    WindowFrame* frame_in_use() const;
+    /// `w` became the active window.
+    void note_active(WindowFrame* w);
+
     /// True only when every frame is minimised. Drives lock-on-minimise.
     bool all_minimised() const;
 
@@ -38,6 +48,7 @@ class WindowRegistry : public QObject {
     WindowRegistry() = default;
 
     QList<QPointer<WindowFrame>> windows_;
+    QPointer<WindowFrame> last_active_;
 };
 
 } // namespace fincept

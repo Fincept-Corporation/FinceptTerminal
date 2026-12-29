@@ -11,6 +11,7 @@
 #pragma once
 
 #include <QDate>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonValue>
@@ -34,6 +35,8 @@ struct Period {
 };
 
 Period parse_period(const QString& raw);
+/// The last day of the period `raw` names: "2024" → 31 Dec 2024, "2024-06" → 30 Jun 2024.
+QDate period_end(const QString& raw);
 /// The period text of a date cell — JSON numbers (WTO "Year", IMF "year") become "2024", and bare
 /// short years are zero-padded so "999" can never sort after "1999".
 QString period_text(const QJsonValue& v);
@@ -46,6 +49,9 @@ bool is_id_like(const QString& key);
 Gran gran_from_text(const QString& text);
 /// `pts` sorted ascending.
 Gran infer_gran(const QVector<Period>& pts);
+/// The first year the IMF's World Economic Outlook projects rather than reports: the year before is still
+/// a projection until the April edition is out.
+int weo_first_projection_year(const QDate& today);
 /// The description says the values are percentages / rates (changes then in percentage points).
 bool text_says_percent(const QString& text);
 bool text_says_bp(const QString& units);
@@ -62,9 +68,13 @@ bool plain_number_string(const QString& s, double* out);
 /// The series description EconPanelBase::SeriesMeta carries (the "meta" object of a table payload).
 struct Meta {
     QString units, frequency, seasonal_adj, source, last_updated, note;
-    int percent = -1; ///< 1: rates / percentages, 0: levels, -1: infer
+    int percent = -1; ///< 1: rates / percentages, 0: levels, 2: levels whose changes are points, -1: infer
     QString value_column;
+    QString value_label; ///< what value_column holds, in words
     QDate stats_cutoff;
+    QDate requested_to;        ///< last day the user asked for (invalid: up to the newest)
+    QStringList chart_columns; ///< columns drawn as a line each although value_column is set
+    bool mixed_units = false;  ///< the columns (or rows) differ in unit: no axis fits them together
 };
 Meta meta_from_json(const QJsonObject& o);
 
@@ -74,9 +84,12 @@ struct Stats {
     Gran gran = Gran::Unknown;
     bool pct = false; ///< changes in percentage points, values with "%"
     bool bp = false;  ///< basis points
+    bool points = false; ///< changes in the series' own unit (a PMI moves by points, not by per cent)
     QString latest_label;
+    QDate latest_date; ///< first day of the latest period
     double latest = 0.0;
     bool has_prev = false;
+    bool prev_adjacent = true; ///< false: periods are missing between the two latest observations
     QString prev_label;
     double prev = 0.0;
     bool has_yoy = false;
@@ -85,6 +98,8 @@ struct Stats {
     double min = 0.0, max = 0.0, avg = 0.0;
     int count = 0;    ///< observations summarised (projections excluded)
     int excluded = 0; ///< projected periods kept out of the cards
+    int ahead = 0;    ///< periods dated after today (a rate already decided) kept out of the cards
+    bool stopped = false; ///< looks_stopped(): newer observations would normally be out by now
 };
 
 struct Line {
@@ -112,7 +127,31 @@ struct Analysis {
 };
 
 /// Everything EconPanelBase shows of a table payload {rows, title, order, keep, meta}.
-Analysis analyse(const QJsonObject& table);
+Analysis analyse(const QJsonObject& table, const QDate& today = QDate::currentDate());
+
+/// A series whose latest period starts on `latest` normally has newer observations by `today`: it may
+/// have ended, or moved to another series. The allowance is generous, as many statistics appear months
+/// after the period they describe, and it grows with `gap_days`, the usual distance between two
+/// observations (a survey held every three years).
+bool looks_stopped(const QDate& latest, Gran gran, int gap_days, const QDate& today);
+
+/// Rows holding one observation of one series each ({date, name, value}) as one row per date with a
+/// column per series; `names` receives the series in the order they first appear. Empty when a series
+/// has two values for one date: the rows then differ in something else, and one value would be lost.
+QJsonArray pivot(const QJsonArray& rows, const QString& date_column, const QString& series_column,
+                 const QString& value_column, QStringList* names = nullptr);
+
+/// pivot() for rows that name their series twice: `key_column` tells the series apart, `name_column` is
+/// what people read. A column gets the name, with the key added where two series share one.
+struct Columns {
+    QJsonArray rows;               ///< empty where pivot() is: show the rows as they came
+    QStringList keys;              ///< the series in the order they first appear
+    QHash<QString, QString> names; ///< key -> its column
+    /// The columns of the series whose key is `wanted` or ends in ".wanted", in the order asked for.
+    QStringList pick(const QStringList& wanted) const;
+};
+Columns columns_per_series(const QJsonArray& rows, const QString& date_column, const QString& key_column,
+                           const QString& name_column, const QString& value_column);
 
 /// Display order of `rows` sorted by `key` (dates by date, numbers by value, else text; blanks last
 /// in either direction; stable).

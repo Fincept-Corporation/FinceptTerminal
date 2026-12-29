@@ -6,9 +6,16 @@
 // call/put and other known enumerations a drop-down, booleans a check box and
 // arrays/objects a compact JSON editor. A raw-JSON mode covers optional fields
 // the example does not show. Enter in any field asks to run.
+//
+// Fields can be filled from the market (QuantLibMarketFields.h): such a field says
+// where its value came from until the user types over it.
 
+#include "services/quantlib/QuantLibMarketFields.h"
+
+#include <QHash>
 #include <QJsonObject>
 #include <QList>
+#include <QSet>
 #include <QStringList>
 #include <QWidget>
 
@@ -28,9 +35,18 @@ class QuantLibParamForm : public QWidget {
     /// Rebuilds the form for `endpoint`. `example_json` is the example body (it
     /// fixes each field's type, unit hint, row order and the RESET values);
     /// `values` is the body to show — the user's last inputs for this endpoint,
-    /// or empty for the example. `takes_body` is false for GET endpoints.
-    void set_endpoint(const QString& endpoint, const QString& example_json, const QJsonObject& values,
-                      bool takes_body);
+    /// or empty for the example. `takes_body` is false for GET endpoints. `marks`: the
+    /// fields of `values` that came from the market.
+    void set_endpoint(const QString& endpoint, const QString& example_json, const QJsonObject& values, bool takes_body,
+                      const QHash<QString, services::MarketMark>& marks = {});
+
+    /// Puts market values into the fields and marks them. In the raw JSON only the values change.
+    /// False: the JSON on show is not valid, so nothing was changed.
+    bool fill(const QVector<QPair<QString, services::MarketMark>>& fields);
+    /// The market values still in their fields.
+    QHash<QString, services::MarketMark> marks() const;
+    /// Whether the user has changed one of `fields` (or edits the raw JSON) since set_endpoint().
+    bool edited(const QVector<services::MarketField>& fields) const;
 
     /// The validated request body. On a validation failure returns false, fills
     /// `error` and moves focus to the offending field.
@@ -53,6 +69,8 @@ class QuantLibParamForm : public QWidget {
         Kind kind = Kind::Text;
         bool nullable = false; ///< example value was null: an empty editor sends null
         QWidget* editor = nullptr;
+        QLabel* hint = nullptr;
+        QString unit; ///< what `hint` says without a mark
     };
 
     void rebuild(const QJsonObject& values);
@@ -62,6 +80,8 @@ class QuantLibParamForm : public QWidget {
     void reset_to_defaults();
     void update_warnings();
     void mark_invalid(QWidget* editor, bool invalid) const;
+    void show_mark(const Field& field) const;
+    void user_edited(const QString& key);
 
     QString endpoint_;
     QJsonObject defaults_;
@@ -69,6 +89,8 @@ class QuantLibParamForm : public QWidget {
     bool takes_body_ = true;
     bool json_mode_ = false;
     QList<Field> fields_;
+    QHash<QString, services::MarketMark> marks_;
+    QSet<QString> edited_;
 
     QStackedWidget* stack_ = nullptr; // 0 = fields, 1 = raw JSON, 2 = no parameters
     QWidget* fields_page_ = nullptr;

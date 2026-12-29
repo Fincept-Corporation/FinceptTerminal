@@ -11,10 +11,8 @@
 #include "screens/ai_chat/AiChatContextRail.h"
 
 #include "screens/ai_chat/AiChatStyle.h"
-#include "storage/repositories/PortfolioRepository.h"
-#include "storage/repositories/WatchlistRepository.h"
+#include "screens/ai_chat/AttachmentMenu.h"
 #include "ui/theme/ThemeManager.h"
-#include "ui/widgets/MnemonicText.h"
 #include "ui/widgets/PanelHeader.h"
 
 #include <QAction>
@@ -44,10 +42,11 @@ namespace {
 constexpr int kCrStMessages = 0;
 constexpr int kCrStTokens = 1;
 constexpr int kCrStCost = 2;
-constexpr int kCrStLast = 3;
-constexpr int kCrStModels = 4;
-constexpr int kCrStAsOf = 5;
-constexpr int kCrStRows = 6;
+constexpr int kCrStToday = 3;
+constexpr int kCrStLast = 4;
+constexpr int kCrStModels = 5;
+constexpr int kCrStAsOf = 6;
+constexpr int kCrStRows = 7;
 
 constexpr const char* kCrCategoryProperty = "aicCrCategory";
 
@@ -128,9 +127,12 @@ QString cr_glyph(Attachment::Kind kind) {
             return QStringLiteral("▦");
         case Attachment::Kind::Watchlist:
             return QStringLiteral("≡");
+        case Attachment::Kind::Screen:
+            return QStringLiteral("▥");
         case Attachment::Kind::Image:
             return QStringLiteral("▣");
         case Attachment::Kind::File:
+        case Attachment::Kind::Pdf:
             break;
     }
     return QStringLiteral("▤");
@@ -140,7 +142,7 @@ QString cr_size(qint64 bytes) {
     const QLocale loc;
     if (bytes < 1024)
         return AicContextRail::tr("%1 B").arg(loc.toString(bytes));
-    if (bytes < 1024 * 1024)
+    if (bytes < 1024LL * 1024)
         return AicContextRail::tr("%1 KB").arg(loc.toString(double(bytes) / 1024.0, 'f', 1));
     return AicContextRail::tr("%1 MB").arg(loc.toString(double(bytes) / (1024.0 * 1024.0), 'f', 1));
 }
@@ -152,11 +154,12 @@ QString cr_detail(const Attachment& a) {
             return a.detail.isEmpty() ? AicContextRail::tr("mentioned")
                                       : a.detail + QStringLiteral(" · ") + AicContextRail::tr("mentioned");
         case Attachment::Kind::Portfolio:
-            return AicContextRail::tr("portfolio · a reference the model looks up");
         case Attachment::Kind::Watchlist:
-            return AicContextRail::tr("watchlist · a reference the model looks up");
+        case Attachment::Kind::Screen:
+            return a.detail; // the host says what was read, or that it is being read
         case Attachment::Kind::Image:
-            return AicContextRail::tr("image · not sent (text-only chat)");
+        case Attachment::Kind::Pdf:
+            return a.problem.isEmpty() ? a.detail : a.problem;
         case Attachment::Kind::File:
             break;
     }
@@ -394,7 +397,7 @@ void AicContextRail::build_full() {
     grid->setHorizontalSpacing(style::u(2));
     grid->setVerticalSpacing(style::u(1));
     for (int i = 0; i < kCrStRows; ++i) {
-        // Rows: MESSAGES, TOKENS, (in / out this run), COST, LAST ANSWER, MODELS, AS OF.
+        // Rows: MESSAGES, TOKENS, (in / out this run), COST, COST TODAY, LAST ANSWER, MODELS, AS OF.
         const int grid_row = i <= kCrStTokens ? i : i + 1;
         p.st_key[i] = cr_label(style::kSectionMeta, ses);
         p.st_val[i] = cr_label(style::kBody, ses, i == kCrStModels);
@@ -539,8 +542,8 @@ void AicContextRail::retranslate() {
     p.linked_tag->setToolTip(tr("The symbol of this tab's symbol group"));
     cr_set_text(p.ctx_empty, tr("Nothing attached — the model sees only the conversation."));
     p.sent_title->setText(tr("SENT AS"));
-    p.sent_text->setToolTip(
-        tr("The exact lines your next message starts with (attached files follow their headers when you send)"));
+    p.sent_text->setToolTip(tr("The exact lines your next message starts with. The tables and files follow their "
+                               "line; VIEW shows a table in full."));
     p.sent_text->setAccessibleName(tr("What the context adds to your next message"));
 
     p.tools_head->set_title(tr("TOOLS"));
@@ -550,7 +553,7 @@ void AicContextRail::retranslate() {
     cr_set_text(p.tools_note, tr("Per-tool on / off lives in MCP Servers."));
 
     p.session_head->set_title(tr("SESSION"));
-    const QString keys[kCrStRows] = {tr("MESSAGES"),    tr("TOKENS"), tr("COST"),
+    const QString keys[kCrStRows] = {tr("MESSAGES"),    tr("TOKENS"), tr("COST"), tr("COST TODAY"),
                                      tr("LAST ANSWER"), tr("MODELS"), tr("AS OF")};
     for (int i = 0; i < kCrStRows; ++i)
         cr_set_text(p.st_key[i], keys[i]);
@@ -597,10 +600,45 @@ void AicContextRail::rebuild_context() {
         const QString detail_text = cr_detail(a);
         auto* detail = new AicCtxElideLabel(text_col);
         detail->setObjectName(style::kDim);
+        if (!a.problem.isEmpty())
+            detail->setProperty("tone", QStringLiteral("warn"));
         detail->setText(detail_text);
         detail->setToolTip(cr_tip(detail_text));
         tl->addWidget(name);
         tl->addWidget(detail);
+        const bool own_data = a.is_own_data();
+        if (own_data || a.is_media()) {
+            auto* actions = new QHBoxLayout;
+            actions->setContentsMargins(0, 0, 0, 0);
+            actions->setSpacing(style::u(1));
+            const auto action = [actions, text_col](const QString& text, const QString& tip,
+                                                    const QString& accessible) {
+                auto* b = cr_button(style::kLinkBtn, text_col);
+                b->setText(text);
+                b->setToolTip(cr_tip(tip));
+                b->setAccessibleName(accessible);
+                actions->addWidget(b);
+                return b;
+            };
+            auto* view =
+                action(tr("VIEW"), own_data ? tr("Show the text exactly as it is sent") : tr("Show what is sent"),
+                       tr("Show what is sent for %1").arg(a.name));
+            view->setEnabled(own_data ? !a.content.isEmpty() : !a.stored.isEmpty());
+            connect(view, &QPushButton::clicked, this, [this, a]() { emit view_requested(a); });
+            if (own_data) {
+                auto* update = action(tr("UPDATE"), tr("Read it again, as it is now"), tr("Read %1 again").arg(a.name));
+                connect(update, &QPushButton::clicked, this, [this, a]() { emit update_requested(a); });
+            } else if (a.can_choose) {
+                auto* as_text =
+                    action(a.as_text ? tr("SEND PAGES") : tr("SEND TEXT ONLY"),
+                           a.as_text ? tr("Send the PDF itself: the model also sees its charts and tables as they look")
+                                     : tr("Send only the text of the PDF: it costs less, but charts are lost"),
+                           a.as_text ? tr("Send %1 itself").arg(a.name) : tr("Send only the text of %1").arg(a.name));
+                connect(as_text, &QPushButton::clicked, this, [this, a]() { emit as_text_toggled(a); });
+            }
+            actions->addStretch(1);
+            tl->addLayout(actions);
+        }
         hl->addWidget(text_col, 1);
 
         auto* x = cr_button(style::kIconBtn, row);
@@ -759,9 +797,8 @@ void AicContextRail::update_stats() {
                                   .arg(s.prompt_tokens >= 0 ? format_count(s.prompt_tokens) : QStringLiteral("—"),
                                        s.completion_tokens >= 0 ? format_count(s.completion_tokens)
                                                                 : QStringLiteral("—")));
-    set_row(kCrStCost, s.cost_usd >= 0.0,
-            QStringLiteral("$") + loc.toString(s.cost_usd, 'f', s.cost_usd < 1.0 ? 4 : 2),
-            tr("The sum of the costs the services reported"));
+    set_row(kCrStCost, !s.cost.text.isEmpty(), s.cost.text, s.cost.tip);
+    set_row(kCrStToday, !s.today.text.isEmpty(), s.today.text, s.today.tip);
     set_row(kCrStLast, s.last_ms >= 0, format_ms(s.last_ms), tr("From sending to the final answer"));
     set_row(kCrStModels, !s.models.isEmpty(), s.models.join(QLatin1Char('\n')), tr("Models that answered"));
     set_row(kCrStAsOf, s.as_of.isValid(), s.as_of.toString(QStringLiteral("HH:mm:ss")),
@@ -879,56 +916,10 @@ void AicContextRail::open_add_menu() {
     menu->setAttribute(Qt::WA_DeleteOnClose);
     menu->setStyleSheet(style::menu_sheet());
     connect(menu->addAction(tr("Symbol…")), &QAction::triggered, this, &AicContextRail::add_symbol_requested);
-    QMenu* portfolios = menu->addMenu(tr("Portfolio"));
-    portfolios->addAction(tr("…"))->setEnabled(false);
-    connect(portfolios, &QMenu::aboutToShow, this, [this, portfolios]() { fill_reference_menu(portfolios, true); });
-    QMenu* watchlists = menu->addMenu(tr("Watchlist"));
-    watchlists->addAction(tr("…"))->setEnabled(false);
-    connect(watchlists, &QMenu::aboutToShow, this, [this, watchlists]() { fill_reference_menu(watchlists, false); });
-    connect(menu->addAction(tr("File…")), &QAction::triggered, this, &AicContextRail::add_file_requested);
+    add_attachment_submenus(menu, this, [this](const Attachment& item) { emit add_reference_requested(item); });
+    connect(menu->addAction(tr("File, PDF or picture…")), &QAction::triggered, this,
+            &AicContextRail::add_file_requested);
     menu->popup(p.add_btn->mapToGlobal(QPoint(0, p.add_btn->height())));
-}
-
-void AicContextRail::fill_reference_menu(QMenu* menu, bool portfolios) {
-    // Small reads on the GUI thread, only while the menu opens.
-    menu->clear();
-    if (portfolios) {
-        const auto r = PortfolioRepository::instance().list_portfolios();
-        if (r.is_err()) {
-            menu->addAction(tr("Could not read the portfolios"))->setEnabled(false);
-            return;
-        }
-        if (r.value().isEmpty()) {
-            menu->addAction(tr("No portfolios yet"))->setEnabled(false);
-            return;
-        }
-        for (const auto& pf : r.value()) {
-            Attachment a;
-            a.kind = Attachment::Kind::Portfolio;
-            a.name = pf.name;
-            a.ref = pf.id;
-            connect(menu->addAction(ui::literal_ampersands(pf.name)), &QAction::triggered, this,
-                    [this, a]() { emit add_reference_requested(a); });
-        }
-        return;
-    }
-    const auto r = WatchlistRepository::instance().list_all();
-    if (r.is_err()) {
-        menu->addAction(tr("Could not read the watchlists"))->setEnabled(false);
-        return;
-    }
-    if (r.value().isEmpty()) {
-        menu->addAction(tr("No watchlists yet"))->setEnabled(false);
-        return;
-    }
-    for (const auto& wl : r.value()) {
-        Attachment a;
-        a.kind = Attachment::Kind::Watchlist;
-        a.name = wl.name;
-        a.ref = wl.id;
-        connect(menu->addAction(ui::literal_ampersands(wl.name)), &QAction::triggered, this,
-                [this, a]() { emit add_reference_requested(a); });
-    }
 }
 
 } // namespace fincept::screens::aichat

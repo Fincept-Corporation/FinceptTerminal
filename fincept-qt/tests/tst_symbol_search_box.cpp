@@ -89,7 +89,7 @@ class TstSymbolSearchBox : public QObject {
     void enter_on_ambiguous_opens_the_list();
     void did_you_mean_for_a_typo();
     void row_filter_marks_and_disables();
-    void rows_without_quote_data();
+    void rows_without_a_quote();
     void multi_entry_list();
     void recents_on_focus();
     void selector_mode_keeps_the_pick();
@@ -285,7 +285,7 @@ void TstSymbolSearchBox::row_filter_marks_and_disables() {
     QSignalSpy picked(box_, &SymbolSearchBox::instrument_picked);
     type("BTC");
     QTRY_COMPARE(box_->listed_instruments().value(0).symbol, QStringLiteral("BTC-USD"));
-    QCOMPARE(box_->current_row(), 1); // the first PICKABLE row is pre-selected
+    QTRY_COMPARE(box_->current_row(), 1); // the first PICKABLE row is pre-selected
     QTest::keyClick(box_->line_edit(), Qt::Key_Up);
     QTest::keyClick(box_->line_edit(), Qt::Key_Return); // disabled row: no pick, reason shown
     QCOMPARE(picked.count(), 0);
@@ -296,7 +296,7 @@ void TstSymbolSearchBox::row_filter_marks_and_disables() {
     QCOMPARE(picked.first().first().value<Instrument>().symbol, QStringLiteral("BTC"));
 }
 
-void TstSymbolSearchBox::rows_without_quote_data() {
+void TstSymbolSearchBox::rows_without_a_quote() {
     QSignalSpy picked(box_, &SymbolSearchBox::instrument_picked);
     type("RELIANCE1");
     QTRY_COMPARE(box_->listed_instruments().value(0).display, QStringLiteral("RELIANCE1"));
@@ -310,7 +310,7 @@ void TstSymbolSearchBox::rows_without_quote_data() {
     QTRY_COMPARE(box_->listed_instruments().value(0).display, QStringLiteral("RELIANCE1"));
     QTRY_COMPARE(box_->current_row(), 0);
     QTest::keyClick(box_->line_edit(), Qt::Key_Return);
-    QCOMPARE(picked.count(), 1);
+    QTRY_COMPARE(picked.count(), 1); // Enter waits for the search it belongs to
     QCOMPARE(picked.first().first().value<Instrument>().id, QStringLiteral("TV.DSEBD:RELIANCE1"));
 }
 

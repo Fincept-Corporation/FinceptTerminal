@@ -1,10 +1,12 @@
 #include "screens/fno/FiiDiiSubTab.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/MarketSessions.h"
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
 #include "screens/fno/FiiDiiChart.h"
 #include "screens/fno/FnoFormat.h"
+#include "services/options/FiiDiiMath.h"
 #include "ui/formatting/FormatWidgets.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/tables/NumericTableWidgetItem.h"
@@ -18,6 +20,7 @@
 #include <QHeaderView>
 #include <QHideEvent>
 #include <QLabel>
+#include <QLocale>
 #include <QPointer>
 #include <QPushButton>
 #include <QShowEvent>
@@ -28,6 +31,7 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <cmath>
 
 namespace fincept::screens::fno {
 
@@ -292,23 +296,24 @@ void FiiDiiSubTab::update_kpis() {
     // rows_ is ascending by date: the last row is the latest session.
     const FiiDiiDay& last = rows_.last();
     const QDate last_date = QDate::fromString(last.date_iso, Qt::ISODate);
-    double fii5 = 0, dii5 = 0, fiim = 0, diim = 0;
-    int n5 = 0, nm = 0;
+    const auto nse_session = [](const QDate& d) {
+        const core::market::Venue* nse = core::market::venue_by_code(QStringLiteral("NSE"));
+        return nse && core::market::is_trading_day(*nse, d);
+    };
+    using fincept::services::options::fii_dii_sum;
+    const auto five = fii_dii_sum(rows_, last_date.addDays(-31), 5, nse_session);
+    const auto month = fii_dii_sum(rows_, QDate(last_date.year(), last_date.month(), 1), 0, nse_session);
+    const auto sub = [](const fincept::services::options::FiiDiiSum& s, const QString& complete) {
+        if (s.missing.isEmpty())
+            return complete;
+        return s.missing.size() == 1
+                   ? tr("%1 is missing").arg(QLocale().toString(s.missing.first(), QStringLiteral("d MMM")))
+                   : tr("%n day(s) missing", "", int(s.missing.size()));
+    };
+    const auto total = [](const fincept::services::options::FiiDiiSum& s, double v) {
+        return s.sessions > 0 && s.missing.isEmpty() ? v : std::nan("");
+    };
     QVector<double> fii_spark, dii_spark;
-    for (int i = rows_.size() - 1; i >= 0; --i) {
-        const FiiDiiDay& d = rows_.at(i);
-        if (n5 < 5) {
-            fii5 += d.fii_net;
-            dii5 += d.dii_net;
-            ++n5;
-        }
-        const QDate dd = QDate::fromString(d.date_iso, Qt::ISODate);
-        if (last_date.isValid() && dd.isValid() && dd.year() == last_date.year() && dd.month() == last_date.month()) {
-            fiim += d.fii_net;
-            diim += d.dii_net;
-            ++nm;
-        }
-    }
     for (int i = std::max<qsizetype>(0, rows_.size() - 20); i < rows_.size(); ++i) {
         fii_spark << rows_.at(i).fii_net;
         dii_spark << rows_.at(i).dii_net;
@@ -322,16 +327,16 @@ void FiiDiiSubTab::update_kpis() {
     const TileData tiles[] = {
         {"fii", last.fii_net, last.date_iso, &fii_spark},
         {"dii", last.dii_net, last.date_iso, &dii_spark},
-        {"fii5", fii5, tr("%n session(s)", "", n5), &fii_spark},
-        {"dii5", dii5, tr("%n session(s)", "", n5), &dii_spark},
-        {"fiim", fiim, tr("%n session(s) this month", "", nm), &fii_spark},
-        {"diim", diim, tr("%n session(s) this month", "", nm), &dii_spark},
+        {"fii5", total(five, five.fii), sub(five, tr("%n session(s)", "", five.sessions)), &fii_spark},
+        {"dii5", total(five, five.dii), sub(five, tr("%n session(s)", "", five.sessions)), &dii_spark},
+        {"fiim", total(month, month.fii), sub(month, tr("%n session(s) this month", "", month.sessions)), &fii_spark},
+        {"diim", total(month, month.dii), sub(month, tr("%n session(s) this month", "", month.sessions)), &dii_spark},
     };
     for (const auto& td : tiles) {
         auto* t = kpis_->tile(QString::fromLatin1(td.key));
         if (!t)
             continue;
-        t->set_value(fii_tile_cr(td.value));
+        t->set_value(std::isfinite(td.value) ? fii_tile_cr(td.value) : fmt::placeholder());
         t->set_tone(tone_of(td.value));
         t->set_sub_label(td.sub);
         t->set_sparkline(*td.spark, 0.0);
@@ -420,7 +425,7 @@ void FiiDiiSubTab::update_status_line() {
             text = tr("FII / DII flows — SOURCE UNAVAILABLE (%1). No cached data to show.").arg(source_error_);
             warn = true;
         } else {
-            text = tr("FII / DII flows — no data yet. Try refreshing after 6 PM IST.");
+            text = tr("FII / DII flows — no data yet. NSE publishes a day's figures after 6 PM IST.");
         }
     } else {
         const QString as_of = rows_.last().date_iso;

@@ -1,6 +1,8 @@
 // src/screens/equity_research/EquityStatementModel.cpp
 #include "screens/equity_research/EquityStatementModel.h"
 
+#include "services/equity/IncomeReadings.h"
+
 #include <QCoreApplication>
 #include <QHash>
 #include <QLocale>
@@ -78,11 +80,13 @@ const TplLine kIncomeBank[] = {
     {FIN_TR("Interest income"), "Interest Income", 1, 0},
     {FIN_TR("Interest expense"), "Interest Expense", 1, 0},
     {FIN_TR("Net interest income"), "Net Interest Income", 1, kTotal},
-    {FIN_TR("Non-interest income"), "Non Interest Income|Total Other Finance Cost", 1, 0},
+    {FIN_TR("Non-interest income"), "Non Interest Income", 1, 0},
     {FIN_TR("Fees & commissions"), "Fees And Commissions|Fees And Commission Income", 2, 0},
     {FIN_TR("Gain on sale of securities"), "Gain On Sale Of Security", 2, 0},
     {FIN_TR("Provision for credit losses"), "Credit Losses Provision|Provision For Doubtful Accounts", 1, 0},
-    {FIN_TR("Non-interest expense"), "Non Interest Expense|Selling General And Administration", 1, 0},
+    {FIN_TR("Non-interest expense"), "Non Interest Expense", 1, 0},
+    {FIN_TR("Operating expenses"), "Operating Expense", 1, 0},
+    {FIN_TR("Selling, general & administrative"), "Selling General And Administration", 1, 0},
     {FIN_TR("Salaries & wages"), "Salaries And Wages", 2, 0},
     {FIN_TR("Occupancy & equipment"), "Occupancy And Equipment", 2, 0},
     {FIN_TR("Professional & contract services"), "Professional Expense And Contract Services Expense", 2, 0},
@@ -307,6 +311,22 @@ const TplLine kCashFlow[] = {
     {FIN_TR("Income tax paid"), "Income Tax Paid Supplemental Data", 1, 0},
 };
 
+/// The name of a line that is another measure than the one it stands in for in a template; null = the same
+/// measure under another name.
+const char* own_name(const QString& key) {
+    static const struct {
+        const char* key;
+        const char* name;
+    } kOwn[] = {{"Operating Revenue", FIN_TR("Operating revenue")},
+                {"Net Premiums Written", FIN_TR("Premiums written (net)")},
+                {"Interest Income", FIN_TR("Interest income")},
+                {"Gross Loan", FIN_TR("Gross loans")}};
+    for (const auto& own : kOwn)
+        if (key == QLatin1String(own.key))
+            return own.name;
+    return nullptr;
+}
+
 #undef FIN_TR
 
 struct TplRef {
@@ -479,6 +499,32 @@ double line(const QJsonObject& o, std::initializer_list<const char*> keys) {
             return v;
     }
     return kNaN;
+}
+
+double common_equity(const QJsonObject& balance) {
+    const double common = line(balance, {"Common Stock Equity"});
+    if (ok(common))
+        return common;
+    const double all = line(balance, {"Stockholders Equity"});
+    const double preferred = line(balance, {"Preferred Stock Equity", "Preferred Stock"});
+    return ok(all) && ok(preferred) ? all - preferred : all;
+}
+
+double common_dividends(const QJsonObject& cash_flow, const QJsonObject& income) {
+    const double common = line(cash_flow, {"Common Stock Dividend Paid"});
+    if (ok(common))
+        return std::fabs(common);
+    const double all = line(cash_flow, {"Cash Dividends Paid"});
+    if (!ok(all))
+        return kNaN;
+    double preferred = line(cash_flow, {"Preferred Stock Dividend Paid"});
+    if (!ok(preferred))
+        preferred = line(income, {"Preferred Stock Dividends"});
+    return ok(preferred) ? std::max(0.0, std::fabs(all) - std::fabs(preferred)) : std::fabs(all);
+}
+
+double ordinary_shares(const QJsonObject& balance) {
+    return line(balance, {"Ordinary Shares Number", "Share Issued"});
 }
 
 int find_row(const QVector<RatioRow>& rows, const QString& id) {
@@ -662,7 +708,13 @@ Table build(const FinancialsData& fd, Statement st, Period period, Template tmpl
                  : (tl.flags & kShares) ? Kind::Shares
                  : (tl.flags & kRatio)  ? Kind::Ratio
                                         : Kind::Amount;
-        const QStringList keys = QString::fromLatin1(tl.keys).split(QLatin1Char('|'), Qt::SkipEmptyParts);
+        const QStringList accepted = QString::fromLatin1(tl.keys).split(QLatin1Char('|'), Qt::SkipEmptyParts);
+        QStringList keys = accepted;
+        // Another measure stands in only where the line itself is not filed for any period, under its own name.
+        if (present.contains(accepted.first()) && !used.contains(accepted.first()))
+            keys.erase(
+                std::remove_if(keys.begin() + 1, keys.end(), [](const QString& k) { return own_name(k) != nullptr; }),
+                keys.end());
         bool any_unused = false;
         for (const auto& k : keys)
             if (present.contains(k) && !used.contains(k)) {
@@ -672,6 +724,8 @@ Table build(const FinancialsData& fd, Statement st, Period period, Template tmpl
             }
         if (!any_unused)
             continue; // not reported (or already shown under another label)
+        if (const char* own = r.id == accepted.first() ? nullptr : own_name(r.id))
+            r.label = QString::fromUtf8(own);
         r.values.resize(n);
         bool has_value = false;
         for (int c = 0; c < n; ++c) {
@@ -686,7 +740,7 @@ Table build(const FinancialsData& fd, Statement st, Period period, Template tmpl
             r.values[c] = v;
             has_value = has_value || ok(v);
         }
-        for (const auto& k : keys)
+        for (const auto& k : accepted)
             used.insert(k);
         if (has_value)
             t.rows.append(r);
@@ -749,13 +803,13 @@ Table build(const FinancialsData& fd, Statement st, Period period, Template tmpl
             t.common_base[c] = line(t.columns[c].data, {"Total Assets"});
     } else if (st == Statement::Income) {
         for (int c = 0; c < n; ++c)
-            t.common_base[c] = line(t.columns[c].data, {"Total Revenue", "Operating Revenue"});
+            t.common_base[c] = services::equity::income::revenue(t.columns[c].data).amount;
     } else {
         const QVector<Column> inc = columns_for(fd, Statement::Income, period, t.fy_end_month);
         for (int c = 0; c < n; ++c) {
             const int m = match_date(inc, t.columns[c].end);
             if (m >= 0)
-                t.common_base[c] = line(inc[m].data, {"Total Revenue", "Operating Revenue"});
+                t.common_base[c] = services::equity::income::revenue(inc[m].data).amount;
         }
     }
     return t;
@@ -888,7 +942,7 @@ RatioTable ratios(const FinancialsData& fd, Period period, Template tmpl) {
     };
 
     // Line accessors.
-    auto rev = [](const Snap& s) { return line(s.inc, {"Total Revenue", "Operating Revenue"}); };
+    auto rev = [](const Snap& s) { return services::equity::income::revenue(s.inc).amount; };
     auto cogs = [](const Snap& s) { return line(s.inc, {"Cost Of Revenue", "Reconciled Cost Of Revenue"}); };
     auto gross = [&](const Snap& s) {
         const double g = line(s.inc, {"Gross Profit"});
@@ -913,7 +967,7 @@ RatioTable ratios(const FinancialsData& fd, Period period, Template tmpl) {
         return ok(t) ? std::clamp(t, 0.0, 0.5) : kNaN;
     };
     auto shares_avg = [](const Snap& s) { return line(s.inc, {"Diluted Average Shares", "Basic Average Shares"}); };
-    auto shares_out = [](const Snap& s) { return line(s.bal, {"Ordinary Shares Number", "Share Issued"}); };
+    auto shares_out = [](const Snap& s) { return ordinary_shares(s.bal); };
     auto ocf = [](const Snap& s) { return line(s.cf, {"Operating Cash Flow", "Cash Flow From Continuing Operating Activities"}); };
     auto capex = [](const Snap& s) { return line(s.cf, {"Capital Expenditure", "Purchase Of PPE"}); };
     auto fcf = [&](const Snap& s) {
@@ -924,7 +978,14 @@ RatioTable ratios(const FinancialsData& fd, Period period, Template tmpl) {
         const double v = line(s.cf, {"Depreciation And Amortization", "Depreciation Amortization Depletion"});
         return ok(v) ? v : line(s.inc, {"Reconciled Depreciation"});
     };
+    // All shareholders' equity for leverage; the ordinary shareholders' part next to earnings,
+    // dividends and shares.
     auto equity = [](const Snap& s) { return line(s.bal, {"Stockholders Equity", "Common Stock Equity"}); };
+    auto avg_common_equity = [](const Snap& s) {
+        const double e = common_equity(s.bal);
+        const double p = s.has_prev ? common_equity(s.bal_prev) : kNaN;
+        return ok(e) && ok(p) ? (e + p) / 2.0 : e;
+    };
     auto debt = [](const Snap& s) { return line(s.bal, {"Total Debt"}); };
     auto cash_sti = [](const Snap& s) {
         return line(s.bal, {"Cash Cash Equivalents And Short Term Investments", "Cash And Cash Equivalents"});
@@ -969,9 +1030,10 @@ RatioTable ratios(const FinancialsData& fd, Period period, Template tmpl) {
             [&](const Snap& s, int) { return pos_div(fcf(s), rev(s)); });
 
     // RETURNS (average balances)
-    add(QT_TRANSLATE_NOOP("EquityFinancials", "RETURNS"), "roe", QT_TRANSLATE_NOOP("EquityFinancials", "Return on equity"),
-        U::Percent, QT_TRANSLATE_NOOP("EquityFinancials", "Net income ÷ average shareholders' equity"),
-        [&](const Snap& s, int) { return pos_div(ni(s), avg(s, {"Stockholders Equity", "Common Stock Equity"})); });
+    add(QT_TRANSLATE_NOOP("EquityFinancials", "RETURNS"), "roe",
+        QT_TRANSLATE_NOOP("EquityFinancials", "Return on equity"), U::Percent,
+        QT_TRANSLATE_NOOP("EquityFinancials", "Net income to common ÷ average common equity"),
+        [&](const Snap& s, int) { return pos_div(ni(s), avg_common_equity(s)); });
     add(QT_TRANSLATE_NOOP("EquityFinancials", "RETURNS"), "roa", QT_TRANSLATE_NOOP("EquityFinancials", "Return on assets"),
         U::Percent, QT_TRANSLATE_NOOP("EquityFinancials", "Net income ÷ average total assets"),
         [&](const Snap& s, int) { return pos_div(ni(s), avg(s, {"Total Assets"})); });
@@ -1022,17 +1084,17 @@ RatioTable ratios(const FinancialsData& fd, Period period, Template tmpl) {
         QT_TRANSLATE_NOOP("EquityFinancials", "Asset turnover"), U::Multiple,
         QT_TRANSLATE_NOOP("EquityFinancials", "Revenue ÷ average total assets"),
         [&](const Snap& s, int) { return pos_div(rev(s), avg(s, {"Total Assets"})); });
-    add(QT_TRANSLATE_NOOP("EquityFinancials", "DUPONT"), "dp_equity_multiplier",
+    add(
+        QT_TRANSLATE_NOOP("EquityFinancials", "DUPONT"), "dp_equity_multiplier",
         QT_TRANSLATE_NOOP("EquityFinancials", "Equity multiplier"), U::Multiple,
-        QT_TRANSLATE_NOOP("EquityFinancials", "Average total assets ÷ average equity"),
-        [&](const Snap& s, int) { return pos_div(avg(s, {"Total Assets"}), avg(s, {"Stockholders Equity", "Common Stock Equity"})); },
-        false);
+        QT_TRANSLATE_NOOP("EquityFinancials", "Average total assets ÷ average common equity"),
+        [&](const Snap& s, int) { return pos_div(avg(s, {"Total Assets"}), avg_common_equity(s)); }, false);
     add(QT_TRANSLATE_NOOP("EquityFinancials", "DUPONT"), "dp_roe",
         QT_TRANSLATE_NOOP("EquityFinancials", "ROE (DuPont product)"), U::Percent,
         QT_TRANSLATE_NOOP("EquityFinancials", "Net margin × asset turnover × equity multiplier"),
         [&](const Snap& s, int) {
             const double nm = pos_div(ni(s), rev(s)), at = pos_div(rev(s), avg(s, {"Total Assets"}));
-            const double em = pos_div(avg(s, {"Total Assets"}), avg(s, {"Stockholders Equity", "Common Stock Equity"}));
+            const double em = pos_div(avg(s, {"Total Assets"}), avg_common_equity(s));
             return ok(nm) && ok(at) && ok(em) ? nm * at * em : kNaN;
         });
 
@@ -1132,22 +1194,11 @@ RatioTable ratios(const FinancialsData& fd, Period period, Template tmpl) {
             QT_TRANSLATE_NOOP("EquityFinancials", "Net interest income ÷ assets"), U::Percent,
             QT_TRANSLATE_NOOP("EquityFinancials", "Net interest income ÷ average total assets (a margin proxy)"),
             [&](const Snap& s, int) { return pos_div(line(s.inc, {"Net Interest Income"}), avg(s, {"Total Assets"})); });
-        add(QT_TRANSLATE_NOOP("EquityFinancials", "EFFICIENCY"), "efficiency_ratio",
+        add(
+            QT_TRANSLATE_NOOP("EquityFinancials", "EFFICIENCY"), "efficiency_ratio",
             QT_TRANSLATE_NOOP("EquityFinancials", "Efficiency ratio"), U::Percent,
             QT_TRANSLATE_NOOP("EquityFinancials", "Non-interest expense ÷ total revenue (lower is better)"),
-            [&](const Snap& s, int) {
-                double x = line(s.inc, {"Non Interest Expense"});
-                if (!ok(x)) {
-                    const double sga = line(s.inc, {"Selling General And Administration"});
-                    const double other = line(s.inc, {"Other Non Interest Expense"});
-                    const double occ = line(s.inc, {"Occupancy And Equipment"});
-                    const double prof = line(s.inc, {"Professional Expense And Contract Services Expense"});
-                    if (ok(sga))
-                        x = sga + (ok(other) ? other : 0.0) + (ok(occ) ? occ : 0.0) + (ok(prof) ? prof : 0.0);
-                }
-                return pos_div(x, rev(s));
-            },
-            false);
+            [&](const Snap& s, int) { return pos_div(services::equity::income::bank_costs(s.inc), rev(s)); }, false);
     } else {
         add(QT_TRANSLATE_NOOP("EquityFinancials", "EFFICIENCY"), "benefit_ratio",
             QT_TRANSLATE_NOOP("EquityFinancials", "Benefits & claims ÷ revenue"), U::Percent,
@@ -1177,8 +1228,8 @@ RatioTable ratios(const FinancialsData& fd, Period period, Template tmpl) {
         [&](const Snap& s, int) { return pos_div(rev(s), shares_avg(s)); });
     add(QT_TRANSLATE_NOOP("EquityFinancials", "PER SHARE"), "bvps",
         QT_TRANSLATE_NOOP("EquityFinancials", "Book value per share"), U::PerShare,
-        QT_TRANSLATE_NOOP("EquityFinancials", "Shareholders' equity ÷ shares outstanding"),
-        [&](const Snap& s, int) { return pos_div(equity(s), shares_out(s)); });
+        QT_TRANSLATE_NOOP("EquityFinancials", "Common equity ÷ shares outstanding"),
+        [&](const Snap& s, int) { return pos_div(common_equity(s.bal), shares_out(s)); });
     if (!financial)
         add(QT_TRANSLATE_NOOP("EquityFinancials", "PER SHARE"), "fcf_ps",
             QT_TRANSLATE_NOOP("EquityFinancials", "Free cash flow per share"), U::PerShare,
@@ -1186,11 +1237,8 @@ RatioTable ratios(const FinancialsData& fd, Period period, Template tmpl) {
             [&](const Snap& s, int) { return pos_div(fcf(s), shares_avg(s)); });
     add(QT_TRANSLATE_NOOP("EquityFinancials", "PER SHARE"), "dps",
         QT_TRANSLATE_NOOP("EquityFinancials", "Dividends per share (cash paid)"), U::PerShare,
-        QT_TRANSLATE_NOOP("EquityFinancials", "Cash dividends paid ÷ diluted average shares"),
-        [&](const Snap& s, int) {
-            const double d = line(s.cf, {"Cash Dividends Paid", "Common Stock Dividend Paid"});
-            return ok(d) ? pos_div(std::fabs(d), shares_avg(s)) : kNaN;
-        });
+        QT_TRANSLATE_NOOP("EquityFinancials", "Dividends paid on ordinary shares ÷ diluted average shares"),
+        [&](const Snap& s, int) { return pos_div(common_dividends(s.cf, s.inc), shares_avg(s)); });
 
     // SHARES
     add(QT_TRANSLATE_NOOP("EquityFinancials", "SHARES"), "shares_diluted",

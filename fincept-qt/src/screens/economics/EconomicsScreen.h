@@ -12,6 +12,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMap>
+#include <QPushButton>
 #include <QScrollArea>
 #include <QStackedWidget>
 #include <QWidget>
@@ -57,6 +58,8 @@ class EconomicsScreen : public QWidget, public IStatefulScreen, public ISectionL
     QString screen_style() const;
     /// Header / badge heights follow the font size (re-fitted once an appearance change settled).
     void fit_to_font();
+    /// Badge texts and tooltips in the user's language.
+    void name_badges();
     void retranslateUi();
 
     // badge bar + stacked panels
@@ -72,7 +75,7 @@ class EconomicsScreen : public QWidget, public IStatefulScreen, public ISectionL
         QString id;
         QString label;
         QString color;
-        QWidget* badge = nullptr;
+        QPushButton* badge = nullptr;
         EconPanelBase* panel = nullptr;
     };
     QList<SourceEntry> sources_;

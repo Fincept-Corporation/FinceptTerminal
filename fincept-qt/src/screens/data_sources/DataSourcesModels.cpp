@@ -2,6 +2,7 @@
 
 #include "screens/data_sources/DataSourcesModels.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "screens/data_sources/ConnectorRegistry.h"
 #include "screens/data_sources/DataSourcesHelpers.h"
 #include "screens/data_sources/DataWorkspace.h"
@@ -74,15 +75,16 @@ QVector<SourceRow> build_source_rows(const QVector<DataSource>& connections) {
         SourceRow r;
         r.kind = SourceKind::Type;
         r.id = cfg.id;
-        r.title = cfg.name;
+        r.title = i18n::catalog_text(cfg.name);
         r.category = category_label(cfg.category);
-        r.description = cfg.description;
+        r.category_text = i18n::catalog_text(r.category);
+        r.description = i18n::catalog_text(cfg.description);
         r.saved = saved.value(cfg.id);
         const dsrc::TypeSupport s = dsrc::effective_support(cfg.id);
         if (s.supported) {
             r.health = SourceHealth::Works;
             r.health_text = QObject::tr("works here");
-            r.reason = s.parity.isEmpty() ? cfg.description : cfg.description + QStringLiteral("\n\n") + s.parity;
+            r.reason = s.parity.isEmpty() ? r.description : r.description + QStringLiteral("\n\n") + s.parity;
         } else if (s.driver == dsrc::DriverKind::Sql) {
             r.health = SourceHealth::NeedsDriver;
             r.health_text = QObject::tr("driver missing");
@@ -92,7 +94,10 @@ QVector<SourceRow> build_source_rows(const QVector<DataSource>& connections) {
             r.health_text = QObject::tr("not available");
             r.reason = s.fix.isEmpty() ? s.reason : s.reason + QStringLiteral("\n") + s.fix;
         }
-        r.search = QStringLiteral("%1 %2 %3 %4 %5").arg(cfg.name, cfg.id, r.category, cfg.description, r.health_text).toLower();
+        r.search = QStringList{cfg.name,        r.title,         cfg.id,        r.category,
+                               r.category_text, cfg.description, r.description, r.health_text}
+                       .join(QLatin1Char(' '))
+                       .toLower();
         rows.append(r);
     }
 
@@ -105,11 +110,12 @@ QVector<SourceRow> build_source_rows(const QVector<DataSource>& connections) {
             r.id = c.name;
             r.title = c.title;
             r.category = c.category;
-            r.description = c.description;
+            r.category_text = i18n::catalog_text(c.category);
+            r.description = i18n::catalog_text(c.description);
             if (!c.broken.isEmpty()) {
                 r.health = SourceHealth::Broken;
                 r.health_text = QObject::tr("upstream broken");
-                r.reason = c.broken;
+                r.reason = i18n::catalog_text(c.broken);
             } else {
                 switch (catalog.key_state(c)) {
                     case conn::KeyState::NotNeeded:
@@ -143,7 +149,8 @@ QVector<SourceRow> build_source_rows(const QVector<DataSource>& connections) {
                     r.reason = QObject::tr("Could not read secure storage: %1").arg(catalog.key_state_reason(c));
             }
             r.search = QStringLiteral("%1 %2 %3 %4 %5 %6 %7")
-                           .arg(c.title, c.name, c.category, c.region, c.description, c.env_keys.join(QLatin1Char(' ')),
+                           .arg(c.title, c.name, c.category + QLatin1Char(' ') + r.category_text, c.region,
+                                c.description + QLatin1Char(' ') + r.description, c.env_keys.join(QLatin1Char(' ')),
                                 c.command_names().join(QLatin1Char(' ')))
                            .toLower();
             rows.append(r);
@@ -198,7 +205,8 @@ QStringList SourceCatalogModel::categories() const {
         if (!list.contains(r.category))
             list << r.category;
     }
-    std::sort(conns.begin(), conns.end());
+    std::sort(conns.begin(), conns.end(),
+              [](const QString& a, const QString& b) { return i18n::catalog_text(a) < i18n::catalog_text(b); });
     return types + conns;
 }
 
@@ -225,7 +233,7 @@ QVariant SourceCatalogModel::data(const QModelIndex& index, int role) const {
                 return r->kind == SourceKind::Type && r->saved > 0 ? QStringLiteral("%1  (%2)").arg(r->title).arg(r->saved)
                                                                      : r->title;
             if (index.column() == ColCategory)
-                return r->category;
+                return r->category_text;
             if (index.column() == ColStatus)
                 return r->health_text;
             return {};
@@ -253,7 +261,7 @@ QVariant SourceCatalogModel::data(const QModelIndex& index, int role) const {
             if (index.column() == ColStatus)
                 return dsm_health_rank(r->health);
             if (index.column() == ColCategory)
-                return r->category.toLower();
+                return r->category_text.toLower();
             return r->title.toLower();
         default:
             return {};
@@ -374,13 +382,13 @@ QVariant ConnectionListModel::data(const QModelIndex& index, int role) const {
                 case ColName:
                     return d.display_name.isEmpty() ? d.alias : d.display_name;
                 case ColType:
-                    return cfg ? cfg->name : d.provider;
+                    return cfg ? i18n::catalog_text(cfg->name) : d.provider;
                 case ColStatus:
                     if (!d.enabled)
                         return tr("disabled");
                     if (!tested)
                         return tr("not tested");
-                    return ok ? tr("OK") : (d.last_code.isEmpty() ? tr("error") : d.last_code);
+                    return ok ? tr("OK") : (d.last_code.isEmpty() ? tr("error") : error_code_text(d.last_code));
                 case ColTested:
                     return relative_time_text(d.last_tested_at);
                 case ColLatency:
@@ -391,7 +399,7 @@ QVariant ConnectionListModel::data(const QModelIndex& index, int role) const {
         case Qt::ToolTipRole:
             if (index.column() == ColStatus || index.column() == ColTested)
                 return tested ? d.last_message : tr("Select it and press TEST to check it for real");
-            return d.description;
+            return i18n::catalog_text(d.description);
         case Qt::ForegroundRole:
             if (index.column() == ColStatus) {
                 if (!d.enabled || !tested)
@@ -410,7 +418,10 @@ QVariant ConnectionListModel::data(const QModelIndex& index, int role) const {
         case ProviderRole:
             return normalized_provider_key(d);
         case SearchRole:
-            return QStringLiteral("%1 %2 %3 %4").arg(d.display_name, d.provider, d.tags, cfg ? cfg->name : QString()).toLower();
+            return QStringLiteral("%1 %2 %3 %4 %5")
+                .arg(d.display_name, d.provider, d.tags, cfg ? cfg->name : QString(),
+                     cfg ? i18n::catalog_text(cfg->name) : QString())
+                .toLower();
         case SortRole:
             switch (index.column()) {
                 case ColStatus:
@@ -420,7 +431,7 @@ QVariant ConnectionListModel::data(const QModelIndex& index, int role) const {
                 case ColLatency:
                     return d.last_latency_ms;
                 case ColType:
-                    return (cfg ? cfg->name : d.provider).toLower();
+                    return (cfg ? i18n::catalog_text(cfg->name) : d.provider).toLower();
                 default:
                     return d.display_name.toLower();
             }

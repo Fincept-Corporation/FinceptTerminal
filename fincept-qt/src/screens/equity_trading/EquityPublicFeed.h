@@ -144,8 +144,6 @@ class EquityPublicFeed : public QObject {
     void on_history(const QVariant& value);
     void on_chart_error(const QString& error);
 
-    void on_topic_timeout(const QString& topic);
-
     Sinks sinks_;
     bool active_ = false;
     // Bumped on every start/stop. Each hub callback captures the value it was

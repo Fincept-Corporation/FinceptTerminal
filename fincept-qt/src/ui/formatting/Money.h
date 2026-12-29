@@ -37,6 +37,6 @@ struct ConvertedMoney {
 };
 
 /// Unit multiplier of a scaled column / axis ("$M", "₹ Cr").
-enum class Scale { One, Thousand, Million, Billion, Trillion, Lakh, Crore };
+enum class Scale { One, Thousand, Million, Billion, Trillion, Lakh, Crore, TenThousand, HundredMillion };
 
 } // namespace fincept::ui::formatting

@@ -118,8 +118,13 @@ void register_utility_tier1_core(NodeRegistry& registry) {
                 // otherwise. The old code stringified numbers with QString::number() — 6
                 // significant digits, so 1234567 never "equals" 1234567 — and read numeric
                 // text as 0 for greater/less-than.
+                // An item without the field passes nothing but "equals (blank)": as text the
+                // missing price sorted before every limit, so "price less_than 100" let the
+                // items through that had no price at all.
                 auto matches = [&](const QJsonValue& item) -> bool {
                     QJsonValue field_val = item.isObject() ? item.toObject().value(field) : QJsonValue{};
+                    if (field_val.isNull() || field_val.isUndefined())
+                        return op == "equals" && value.isEmpty();
                     const QString field_str = ExpressionEngine::value_to_string(field_val);
 
                     double a = 0;
@@ -132,10 +137,12 @@ void register_utility_tier1_core(NodeRegistry& registry) {
                         return numeric ? a != b : field_str != value;
                     if (op == "contains")
                         return field_str.contains(value, Qt::CaseInsensitive);
+                    // Numbers, dates or times of day; anything else has no order.
+                    const auto order = ExpressionEngine::compare_order(field_val, QJsonValue(value));
                     if (op == "greater_than")
-                        return numeric ? a > b : field_str > value;
+                        return order && *order > 0;
                     if (op == "less_than")
-                        return numeric ? a < b : field_str < value;
+                        return order && *order < 0;
                     return false;
                 };
 

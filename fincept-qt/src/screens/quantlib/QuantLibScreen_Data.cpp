@@ -795,8 +795,7 @@ const QHash<QString, QString>& QuantLibScreen::endpoint_examples() {
         // Draws ONE sample vector.
         {"stochastic/sampling/multivariate-normal", R"({"mean":[0,0],"cov":[[1,0.5],[0.5,1]]})"},
         // distribution: exponential (params.rate) | gamma (params.shape, params.scale) | poisson (params.lam)
-        {"stochastic/sampling/distribution",
-         R"({"distribution":"gamma","params":{"shape":2.0,"scale":1.0},"n":100})"},
+        {"stochastic/sampling/distribution", R"({"distribution":"gamma","params":{"shape":2.0,"scale":1.0},"n":100})"},
         // distribution: normal | double_exp | uniform; jump_mean applies to normal only (0 for the others).
         {"stochastic/sampling/jump", R"({"n":100,"jump_mean":0.0,"jump_std":0.1,"distribution":"normal"})"},
         // stochastic/theory
@@ -848,14 +847,12 @@ const QHash<QString, QString>& QuantLibScreen::endpoint_examples() {
         {"curves/key-rate-shift",
          R"({"reference_date":"2024-01-15","tenors":[0.25,0.5,1,2,5,10],"values":[0.04,0.042,0.045,0.047,)"
          R"(0.05,0.052],"tenor_years":5,"shift_bps":10})"},
-        {"curves/nelson-siegel/fit",
-         R"({"tenors":[0.25,0.5,1,2,5,10],"rates":[0.04,0.042,0.045,0.047,0.05,0.052]})"},
+        {"curves/nelson-siegel/fit", R"({"tenors":[0.25,0.5,1,2,5,10],"rates":[0.04,0.042,0.045,0.047,0.05,0.052]})"},
         {"curves/nelson-siegel/evaluate",
          R"({"beta0":0.05,"beta1":-0.02,"beta2":0.01,"tau":1.5,"query_tenors":[0.75,1.5,3,7]})"},
         {"curves/nss/fit", R"({"tenors":[0.25,0.5,1,2,5,10],"rates":[0.04,0.042,0.045,0.047,0.05,0.052]})"},
-        {"curves/nss/evaluate",
-         R"({"beta0":0.05,"beta1":-0.02,"beta2":0.01,"beta3":0.005,"tau1":1.5,"tau2":5.0,)"
-         R"("query_tenors":[0.75,1.5,3,7]})"},
+        {"curves/nss/evaluate", R"({"beta0":0.05,"beta1":-0.02,"beta2":0.01,"beta3":0.005,"tau1":1.5,"tau2":5.0,)"
+                                R"("query_tenors":[0.75,1.5,3,7]})"},
         {"curves/roll",
          R"({"reference_date":"2024-01-15","tenors":[0.25,0.5,1,2,5,10],"values":[0.04,0.042,0.045,0.047,)"
          R"(0.05,0.052],"days":90})"},
@@ -893,9 +890,8 @@ const QHash<QString, QString>& QuantLibScreen::endpoint_examples() {
          R"({"reference_date":"2024-01-15","domestic_currency":"USD","foreign_currency":"EUR",)"
          R"("tenors":[0.25,0.5,1,2,5,10],"basis_spreads_bps":[-10,-12,-15,-18,-20,-22],"query_tenors":[0.75,)"
          R"(1.5,3,7]})"},
-        {"curves/inflation/build",
-         R"({"reference_date":"2024-01-15","base_cpi":100,"tenors":[0.25,0.5,1,2,5,10],)"
-         R"("inflation_rates":[0.02,0.021,0.022,0.023,0.024,0.025]})"},
+        {"curves/inflation/build", R"({"reference_date":"2024-01-15","base_cpi":100,"tenors":[0.25,0.5,1,2,5,10],)"
+                                   R"("inflation_rates":[0.02,0.021,0.022,0.023,0.024,0.025]})"},
         // nominal_tenors / nominal_rates: required by the live API; the overhaul API accepts them as inert.
         {"curves/inflation/bootstrap",
          R"({"reference_date":"2024-01-15","base_cpi":100,"swap_tenors":[0.25,0.5,1,2,5,10],"swap_rates":[0.028,)"
@@ -924,19 +920,19 @@ const QHash<QString, QString>& QuantLibScreen::endpoint_examples() {
          R"(0.23],[0.25,0.22,0.2,0.21,0.23],[0.25,0.22,0.2,0.21,0.23],[0.25,0.22,0.2,0.21,0.23]],)"
          R"("query_expiry":1.0,"query_strike":100})"},
         {"volatility/sabr/implied-vol",
-         R"({"forward":100,"strike":100,"expiry":1.0,"alpha":0.2,"beta":0.5,"rho":-0.5,"nu":0.4})"},
+         R"({"forward":100,"strike":100,"expiry":1.0,"alpha":2.0,"beta":0.5,"rho":-0.5,"nu":0.4})"},
         {"volatility/sabr/calibrate",
          R"({"forward":100,"expiry":1.0,"strikes":[90,95,100,105,110],"market_vols":[0.25,0.22,0.2,0.21,0.23]})"},
         {"volatility/sabr/smile",
-         R"({"forward":100,"expiry":1.0,"alpha":0.2,"beta":0.5,"rho":-0.5,"nu":0.4,"strikes":[90,95,100,105,)"
+         R"({"forward":100,"expiry":1.0,"alpha":2.0,"beta":0.5,"rho":-0.5,"nu":0.4,"strikes":[90,95,100,105,)"
          R"(110]})"},
         {"volatility/sabr/normal-vol",
-         R"({"forward":100,"strike":100,"expiry":1.0,"alpha":0.2,"beta":0.5,"rho":-0.5,"nu":0.4})"},
+         R"({"forward":100,"strike":100,"expiry":1.0,"alpha":2.0,"beta":0.5,"rho":-0.5,"nu":0.4})"},
         {"volatility/sabr/density",
-         R"({"forward":100,"expiry":1.0,"alpha":0.2,"beta":0.5,"rho":-0.5,"nu":0.4,"strikes":[90,95,100,105,)"
+         R"({"forward":100,"expiry":1.0,"alpha":2.0,"beta":0.5,"rho":-0.5,"nu":0.4,"strikes":[90,95,100,105,)"
          R"(110]})"},
         {"volatility/sabr/dynamics",
-         R"({"forward":100,"expiry":1.0,"alpha":0.2,"beta":0.5,"rho":-0.5,"nu":0.4,"strike":100})"},
+         R"({"forward":100,"expiry":1.0,"alpha":2.0,"beta":0.5,"rho":-0.5,"nu":0.4,"strike":100})"},
         {"volatility/local-vol/constant", R"({"volatility":0.2,"spot":100,"time":1.0})"},
         {"volatility/local-vol/implied-to-local",
          R"({"spot":100,"rate":0.05,"strike":100,"expiry":1.0,"implied_vol":0.2})"},
@@ -965,10 +961,9 @@ const QHash<QString, QString>& QuantLibScreen::endpoint_examples() {
         {"models/dupire/price", R"({"spot":100,"strike":100,"T":1.0})"},
         {"models/svi/calibrate",
          R"({"strikes":[90,95,100,105,110],"market_vols":[0.25,0.22,0.2,0.21,0.23],"forward":100,"T":1.0})"},
-        {"models/variance-gamma/price",
-         R"({"S":100,"K":100,"T":1.0,"r":0.05,"sigma":0.2,"theta_vg":-0.1,"nu":0.4})"},
+        {"models/variance-gamma/price", R"({"S":100,"K":100,"T":1.0,"r":0.05,"sigma":0.2,"theta_vg":-0.1,"nu":0.4})"},
         // risk
-        {"risk/var/parametric", R"({"portfolio_value":1000000,"volatility":0.2})"},
+        {"risk/var/parametric", R"({"portfolio_value":1000000,"volatility":0.0126})"},
         {"risk/var/historical",
          R"({"returns":[-0.0131,0.0046,0.0113,-0.0052,-0.0142,-0.0003,0.0057,0.0125,-0.013,-0.0138,0.0082,)"
          R"(0.0056,0.0173,0.0112,-0.0007,-0.0026,0.0287,-0.0028,-0.0082,-0.0121,0.0015,0.002,-0.0034,)"
@@ -1208,15 +1203,14 @@ const QHash<QString, QString>& QuantLibScreen::endpoint_examples() {
         {"solver/finance/duration", R"({"coupon":0.05,"maturity":5.0,"ytm":0.045})"},
         {"solver/finance/modified-duration", R"({"coupon":0.05,"maturity":5.0,"ytm":0.045})"},
         {"solver/finance/convexity", R"({"coupon":0.05,"maturity":5.0,"ytm":0.045})"},
-        {"solver/finance/convexity-adjustment", R"({"forward_rate":0.05,"volatility":0.2,"t1":1.0,"t2":2.0})"},
+        {"solver/finance/convexity-adjustment", R"({"forward_rate":0.05,"volatility":0.01,"t1":1.0,"t2":2.0})"},
         // times: required by the live API; keep them at the regular annuity times (i + 1) / frequency, which is
         // what the overhaul API always uses — the two then agree.
         {"solver/finance/pv01",
          R"({"notional":1000000,"discount_factors":[0.9875,0.975,0.9625,0.95,0.9375],"times":[0.5,1,1.5,2,2.5],)"
          R"("frequency":2})"},
         {"solver/finance/implied-vol", R"({"price":10.45,"spot":100,"strike":100,"time":1.0,"rate":0.05})"},
-        {"solver/finance/implied-vol-black76",
-         R"({"price":7.58,"forward":100,"strike":100,"time":1.0,"rate":0.05})"},
+        {"solver/finance/implied-vol-black76", R"({"price":7.58,"forward":100,"strike":100,"time":1.0,"rate":0.05})"},
         {"solver/finance/forward-rate", R"({"df1":0.98,"df2":0.95,"t1":1.0,"t2":2.0})"},
         {"solver/finance/zero-rate", R"({"discount_factor":0.95,"t":1.0})"},
         {"solver/finance/discount-factor", R"({"rate":0.05,"t":1.0})"},
@@ -1237,7 +1231,7 @@ const QHash<QString, QString>& QuantLibScreen::endpoint_examples() {
         {"solver/finance/basis", R"({"spot":100,"futures":101.0})"},
         {"solver/finance/carry", R"({"spot":100,"futures":101.0,"time_to_expiry":1.0})"},
         {"solver/finance/implied-repo-rate", R"({"spot":100,"futures":101.0,"time_to_expiry":1.0})"},
-        {"solver/finance/forward-futures-conversion", R"({"rate":0.05,"volatility":0.2,"t1":1.0,"t2":2.0})"},
+        {"solver/finance/forward-futures-conversion", R"({"rate":0.05,"volatility":0.01,"t1":1.0,"t2":2.0})"},
         {"solver/finance/irr", R"({"cashflows":[-95,5,5,5,105]})"},
         {"solver/finance/xirr", R"({"cashflows":[-1000,300,400,500],"dates":[0,0.5,1.0,1.5]})"},
         {"solver/calibration/vasicek",
@@ -1255,8 +1249,7 @@ const QHash<QString, QString>& QuantLibScreen::endpoint_examples() {
         {"economics/games/best-response",
          R"({"payoff_matrix_1":[[3,0],[5,1]],"payoff_matrix_2":[[3,5],[0,1]],"strategy_1":[0.5,0.5],)"
          R"("strategy_2":[0.5,0.5]})"},
-        {"economics/games/eliminate-dominated",
-         R"({"payoff_matrix_1":[[3,0],[5,1]],"payoff_matrix_2":[[3,5],[0,1]]})"},
+        {"economics/games/eliminate-dominated", R"({"payoff_matrix_1":[[3,0],[5,1]],"payoff_matrix_2":[[3,5],[0,1]]})"},
         {"economics/games/fictitious-play", R"({"payoff_matrix_1":[[3,0],[5,1]],"payoff_matrix_2":[[3,5],[0,1]]})"},
         {"economics/auctions/run", R"({"auction_type":"first_price","n_bidders":5,"valuations":[120,105,95,80,60]})"},
         {"economics/auctions/simulate", R"({"auction_type":"first_price","n_bidders":5})"},
@@ -1272,8 +1265,7 @@ const QHash<QString, QString>& QuantLibScreen::endpoint_examples() {
          R"({"utility_type":"crra","outcomes":[100,50,10],"param":2.0,"probabilities":[0.5,0.3,0.2]})"},
         {"economics/utility/certainty-equivalent",
          R"({"utility_type":"crra","outcomes":[100,50,10],"param":2.0,"probabilities":[0.5,0.3,0.2]})"},
-        {"economics/utility/certainty-equivalent-approximation",
-         R"({"mean":0.0,"variance":1.0,"risk_aversion":2.0})"},
+        {"economics/utility/certainty-equivalent-approximation", R"({"mean":0.0,"variance":1.0,"risk_aversion":2.0})"},
         {"economics/utility/risk-premium",
          R"({"utility_type":"crra","outcomes":[100,50,10],"param":2.0,"probabilities":[0.5,0.3,0.2]})"},
         {"economics/utility/prospect-theory", R"({"alpha":0.88,"beta":0.88,"lambda_param":2.25,"outcome":100.0})"},
@@ -1282,16 +1274,14 @@ const QHash<QString, QString>& QuantLibScreen::endpoint_examples() {
          R"({"cet1_capital":120,"tier1_capital":140,"total_capital":180,"risk_weighted_assets":1000})"},
         {"regulatory/basel/operational-rwa", R"({"gross_income_3y":[100,110,120]})"},
         {"regulatory/saccr/ead", R"({"mtm_value":5,"addon":10})"},
-        {"regulatory/ifrs9/stage-assessment",
-         R"({"days_past_due":35,"rating_downgrade":2,"pd_increase_ratio":2.5})"},
+        {"regulatory/ifrs9/stage-assessment", R"({"days_past_due":35,"rating_downgrade":2,"pd_increase_ratio":2.5})"},
         {"regulatory/ifrs9/sicr", R"({"origination_pd":0.01,"current_pd":0.03})"},
         {"regulatory/ifrs9/ecl-12m", R"({"pd_12m":0.02,"lgd":0.4,"ead":1000000})"},
         {"regulatory/ifrs9/ecl-lifetime",
          R"({"pd_curve":[0.01,0.015,0.02,0.025],"lgd":0.4,"ead_curve":[100,90,80,70],"discount_rates":[0.05,)"
          R"(0.05,0.05,0.05]})"},
-        {"regulatory/liquidity/lcr",
-         R"({"hqla_level1":100,"hqla_level2a":20,"retail_deposits_stable":200,)"
-         R"("retail_deposits_less_stable":150,"unsecured_wholesale":120,"inflows":30})"},
+        {"regulatory/liquidity/lcr", R"({"hqla_level1":100,"hqla_level2a":20,"retail_deposits_stable":200,)"
+                                     R"("retail_deposits_less_stable":150,"unsecured_wholesale":120,"inflows":30})"},
         {"regulatory/liquidity/nsfr",
          R"({"capital":100,"stable_deposits_retail":200,"less_stable_deposits_retail":150,)"
          R"("wholesale_funding":200,"cash_and_reserves":50,"securities_level1":80,"loans_retail":250,)"
@@ -1310,8 +1300,7 @@ const QHash<QString, QString>& QuantLibScreen::endpoint_examples() {
         {"scheduling/daycount/batch-year-fraction",
          R"({"date_pairs":[["2024-01-15","2024-07-15"],["2024-01-15","2025-01-15"]]})"},
         {"scheduling/adjustment/adjust-date", R"({"date":"2024-01-15"})"},
-        {"scheduling/adjustment/batch-adjust",
-         R"({"dates":["2024-01-15","2024-07-15","2025-01-15","2025-07-15"]})"},
+        {"scheduling/adjustment/batch-adjust", R"({"dates":["2024-01-15","2024-07-15","2025-01-15","2025-07-15"]})"},
         {"scheduling/schedule/generate", R"({"effective_date":"2024-01-15","termination_date":"2029-01-15"})"},
         // numerical
         {"numerical/differentiation/derivative", R"({"func_name":"sin","x":1.0})"},
@@ -2336,9 +2325,8 @@ const QHash<QString, QString>& QuantLibScreen::endpoint_examples() {
         {"physics/thermodynamics/maxwell-relations", R"({})"},
         // asset_class: SOVEREIGN | BANK | CORPORATE | RETAIL | RESIDENTIAL_MORTGAGE | COMMERCIAL_REAL_ESTATE |
         // EQUITY | OTHER; method: standardized (uses rating) | irb (uses pd, lgd, maturity)
-        {"regulatory/basel/credit-rwa",
-         R"({"exposures":[{"amount":1000000,"asset_class":"CORPORATE","rating":"A"},)"
-         R"({"amount":500000,"asset_class":"RETAIL"}],"method":"standardized"})"},
+        {"regulatory/basel/credit-rwa", R"({"exposures":[{"amount":1000000,"asset_class":"CORPORATE","rating":"A"},)"
+                                        R"({"amount":500000,"asset_class":"RETAIL"}],"method":"standardized"})"},
         // positions: zero-curve pillars with the cash flow paid at each tenor (years).
         {"risk/sensitivities/bucket-delta",
          R"({"positions":[{"tenor":1.0,"rate":0.045,"cashflow":50},{"tenor":2.0,"rate":0.046,"cashflow":50},)"

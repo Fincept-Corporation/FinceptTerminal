@@ -16,9 +16,9 @@ void OpsgenieProvider::save_fields(SettingsRepository& r, const QString& cat) {
     set_secret(r, cat + ".api_key", api_key_, cat);
 }
 
-void OpsgenieProvider::send(const NotificationRequest& req, std::function<void(bool, QString)> cb) {
+void OpsgenieProvider::send(const NotificationRequest& req, DeliveryCallback cb) {
     if (!is_configured()) {
-        cb(false, "Not configured");
+        cb(not_configured());
         return;
     }
 
@@ -42,6 +42,8 @@ void OpsgenieProvider::send(const NotificationRequest& req, std::function<void(b
     body["description"] = req.message;
     body["priority"] = priority;
     body["source"] = "Fincept Terminal";
+    // Opsgenie's de-duplication key: a repeated request adds to the same alert.
+    body["alias"] = req.dedup_key;
 
     // 202 {"result":"Request will be processed","requestId":…} = accepted. Its
     // errors are 4xx and carry a requestId as well, so the old "has requestId"

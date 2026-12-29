@@ -13,12 +13,19 @@
 //   ma_cross_above / _below     last crosses the 50- or 200-day moving average
 //
 // Level alerts fire when their condition becomes true (also on the first quote
-// after start, unless a repeating alert already fired today); a cross fires
-// only on an observed change of side. A one-shot alert disables itself after
-// firing; a repeating one re-arms once the condition clears (5-minute
-// cool-down). Firing notifies through ToastService (desktop notification) and
+// after start, unless a repeating alert already told about that quote's trading
+// session); a cross fires only on an observed change of side. A one-shot alert
+// disables itself after firing; a repeating one re-arms once the condition
+// clears (5-minute cool-down), and with every new session when it is about the
+// day (change, volume, 52-week range). The rules are in WatchlistAlertRules.h.
+// Firing notifies through ToastService (desktop notification) and
 // NotificationService (bell history + the user's enabled channels, subject to
-// the "price alerts" filter).
+// the "price alerts" filter); the notification is stored before the alert is
+// written off as fired, so neither a crash nor a failing channel loses it.
+//
+// Alerts are judged on current prices only. While none can be had - the refresh
+// fails, or Yahoo cannot be asked and an old quote is handed out - they are not
+// being checked: check_of() and unchecked() say so, with the reason and since when.
 //
 // GUI thread only. start() is idempotent and cheap (the load is deferred to
 // the event loop); the Watchlist screen calls it, and the app may call it at
@@ -26,8 +33,10 @@
 
 #include "core/result/Result.h"
 #include "services/markets/MarketDataTypes.h"
+#include "services/markets/WatchlistAlertRules.h"
 #include "storage/repositories/WatchlistRepository.h"
 
+#include <QDateTime>
 #include <QHash>
 #include <QObject>
 #include <QSet>
@@ -57,6 +66,22 @@ class WatchlistAlertService : public QObject {
     Result<void> remove(qint64 id);
     Result<void> set_enabled(qint64 id, bool enabled);
 
+    /// How the checking of one alert is going.
+    struct AlertCheck {
+        qint64 alert_id = 0;
+        QString symbol;
+        /// When it was last judged on a current price in this run (UTC); until the
+        /// first time, when this run began to watch it. Invalid for an alert that
+        /// is off. A closed market has no newer price: hours ago is then normal.
+        QDateTime checked_at;
+        /// Why it is not being checked now, for the user ("AAPL: ..."); empty while
+        /// it is. With a problem, `checked_at` is since when.
+        QString problem;
+    };
+    AlertCheck check_of(const WatchlistAlert& alert) const;
+    /// The enabled alerts that are not being checked now, by symbol.
+    QVector<AlertCheck> unchecked() const;
+
     /// Kind keys in menu order, and their labels.
     static QStringList kinds();
     static QString kind_label(const QString& kind);
@@ -66,7 +91,8 @@ class WatchlistAlertService : public QObject {
     static bool kind_is_ma_cross(const QString& kind);
     /// One-line description: "Price above 182.50", "Crosses above the 50-day average".
     static QString describe(const WatchlistAlert& alert);
-    /// last_triggered_at falls on today's (local) date.
+    /// last_triggered_at falls on today's (local) date: the "fired today" mark of a
+    /// list. Whether an alert may fire again goes by the exchange's session instead.
     static bool fired_today(const WatchlistAlert& alert);
     /// The alert's condition on `q`; nullopt when the quote lacks the data.
     static std::optional<bool> condition(const WatchlistAlert& alert, const QuoteData& q);
@@ -75,6 +101,8 @@ class WatchlistAlertService : public QObject {
     /// The alert set or a state changed (save, remove, fire).
     void alerts_changed();
     void alert_fired(qint64 id, const QString& symbol, const QString& message);
+    /// The problem of some alert appeared, changed or went away (see check_of).
+    void checks_changed();
 
   private:
     WatchlistAlertService();
@@ -82,11 +110,20 @@ class WatchlistAlertService : public QObject {
 
     void reload();
     void resubscribe();
+    void unwatch(const QString& symbol);
     void on_quote(const QString& symbol, const QuoteData& q);
-    void fire(WatchlistAlert& alert, const QuoteData& q);
+    void on_no_quote(const QString& symbol, const QString& reason);
+    void announce(const WatchlistAlert& alert, const QuoteData& q);
+
+    /// What this run knows of an enabled alert.
+    struct Watch {
+        alert_rules::Seen seen;
+        QDateTime checked_at; ///< see AlertCheck
+        QString problem;
+    };
 
     QVector<WatchlistAlert> alerts_;
-    QHash<qint64, int> last_state_; ///< -1 unknown, 0 false, 1 true
+    QHash<qint64, Watch> watch_; ///< by alert id
     QSet<QString> subscribed_;
     bool started_ = false;
 };

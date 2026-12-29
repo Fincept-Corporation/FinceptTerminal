@@ -249,7 +249,8 @@ FIELD_SOURCES = {
     'company_profile.enterprise_value': 'enterpriseValue + change in market cap *',
     'company_profile.shares_outstanding': 'marketCap / snapshot price (implied shares)',
     'valuation_ratios.pe_ratio, forward_pe_ratio, pb_ratio, ps_ratio, peg_ratio':
-        'trailingPE, forwardPE, priceToBook, priceToSalesTrailing12Months, trailingPegRatio *',
+        'trailingPE, forwardPE, priceToBook, priceToSalesTrailing12Months, trailingPegRatio * (P/B, P/S and the '
+        'EV multiples from company totals where Yahoo mixes currencies or share classes, e.g. BRK.B)',
     'valuation_ratios.ev_to_ebitda, ev_to_revenue': 'enterpriseToEbitda, enterpriseToRevenue *',
     'valuation_ratios.pcf_ratio, fcf_ratio, price_to_ebitda': 'market cap / operatingCashflow, freeCashflow, ebitda *',
     'valuation_ratios yields': 'inverse of the ratios above; dividend rates / close *',
@@ -409,7 +410,7 @@ def map_fundamentals(info: dict, price, ticker: str) -> dict:
         'price_to_ebitda': mcap / ebitda if (same_ccy and mcap and ebitda) else None,
         'earning_yield': ey, 'forward_earning_yield': inv(fpe), 'sales_yield': inv(ps),
         'book_value_yield': inv(pb), 'cf_yield': inv(pcf), 'fcf_yield': inv(pfcf),
-        'trailing_dividend_yield': tdr / price if (tdr is not None and price) else None,
+        'trailing_dividend_yield': tdr / price if (same_ccy and tdr is not None and price) else None,
         'forward_dividend_yield': dr / price if (dr is not None and price) else None,
         'forward_dividend': dr, 'payout_ratio': g('payoutRatio'), 'book_value_per_share': g('bookValue'),
         'sales_per_share': g('revenuePerShare'),
@@ -525,9 +526,13 @@ def _with_backoff(fn, what):
 
 def default_fetch_info(yahoo: str) -> dict:
     """Ticker.info reduced to the keys the mapping uses ({} = Yahoo has nothing), from
-    fincept_yahoo's daily profile cache shared by every script and process."""
+    fincept_yahoo's daily profile cache shared by every script and process, with the multiples
+    Yahoo gets wrong corrected (Berkshire's B share over the book value of an A share: a P/B of
+    0.001, first in every "cheapest by P/B" selection)."""
     fy = _fy()
     info = _with_backoff(lambda: fy.info(yahoo), f"fundamentals of {yahoo}")
+    if info:
+        info = {**info, **fy.company_multiples(yahoo, info)}
     out = {k: info[k] for k in INFO_KEYS if info.get(k) is not None}
     if not out.get('quoteType') and not out.get('marketCap'):
         return {}

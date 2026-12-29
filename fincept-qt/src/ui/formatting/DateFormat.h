@@ -20,9 +20,12 @@
 
 #include "ui/formatting/FormatSettings.h"
 
+#include <QByteArray>
 #include <QDate>
 #include <QDateTime>
 #include <QString>
+#include <QStringList>
+#include <QTime>
 #include <QTimeZone>
 
 namespace fincept::ui::formatting {
@@ -45,14 +48,32 @@ QString date(qint64 epoch_secs, DateStyle style = DateStyle::Medium, const QTime
 QString time(const QDateTime& dt, bool with_seconds = false, const QTimeZone& exchange_tz = QTimeZone());
 QString time(qint64 epoch_secs, bool with_seconds = false, const QTimeZone& exchange_tz = QTimeZone());
 
+/// A time of day as it is, in the clock of the settings: a market's own local time.
+QString clock_time(const QTime& t, bool with_seconds = false);
+
 /// date() + " " + time().
 QString date_time(const QDateTime& dt, DateStyle style = DateStyle::Medium, bool with_seconds = false,
                   const QTimeZone& exchange_tz = QTimeZone());
 QString date_time(qint64 epoch_secs, DateStyle style = DateStyle::Medium, bool with_seconds = false,
                   const QTimeZone& exchange_tz = QTimeZone());
 
+/// When something happened, as short as it is clear: time() today, the short date_time() without
+/// seconds on any other day. "Today" is the display zone's.
+QString when(const QDateTime& dt, bool with_seconds = false);
+QString when(const QDateTime& dt, const QDateTime& now, bool with_seconds);
+
 /// The display zone's abbreviation at `dt`: "EST", "UTC", "IST", "GMT+5:30".
 QString zone_label(const QDateTime& dt, const QTimeZone& exchange_tz = QTimeZone());
+
+/// The id a zone goes by today: "Asia/Kolkata" for "Asia/Calcutta". Windows and Qt still use the
+/// former name of some cities.
+QByteArray current_zone_id(const QByteArray& iana_id);
+/// The city a zone is named after, as a short label: "New York", "Kolkata", "UTC".
+QString zone_city(const QTimeZone& zone);
+/// The zone with its distance to UTC at `at`: "America/New York (UTC-05:00)", "UTC".
+QString zone_name(const QTimeZone& zone, const QDateTime& at);
+/// The ids a time zone picker offers, sorted: one per place ("Asia/Kolkata"), no bare offsets.
+QStringList zone_ids_to_pick();
 
 /// "just now", "5m ago", "3h ago", "2d ago", "in 5m"; a week or more away
 /// falls back to date(). Translated (plural-aware).

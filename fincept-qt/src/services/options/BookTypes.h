@@ -33,6 +33,7 @@ struct BookLeg {
     QDate expiry;           ///< options and futures
     double entry_price = 0; ///< per share / per unit; swaps: PV at booking
     double entry_iv = 0;    ///< decimal, options: IV when booked (values the leg when the chain has no quote)
+    double settle_spot = 0; ///< options past their expiry: the underlying's price they settled at; 0 = not known
     QString contract;       ///< futures: the exchange symbol ("CLZ26.NYM"); options: optional display text
     // Swaps
     double swap_start = 0; ///< years after the entry date
@@ -114,6 +115,8 @@ inline QJsonObject leg_to_json(const BookLeg& l) {
     o.insert(QStringLiteral("p"), l.entry_price);
     if (l.is_option() && l.entry_iv > 0)
         o.insert(QStringLiteral("v"), l.entry_iv);
+    if (l.is_option() && l.settle_spot > 0)
+        o.insert(QStringLiteral("xs"), l.settle_spot);
     if (!l.contract.isEmpty())
         o.insert(QStringLiteral("c"), l.contract);
     if (l.type == LegType::Swap) {
@@ -137,6 +140,7 @@ inline bool leg_from_json(const QJsonObject& o, BookLeg* out) {
     l.expiry = QDate::fromString(o.value(QStringLiteral("e")).toString(), Qt::ISODate);
     l.entry_price = o.value(QStringLiteral("p")).toDouble(0);
     l.entry_iv = o.value(QStringLiteral("v")).toDouble(0);
+    l.settle_spot = o.value(QStringLiteral("xs")).toDouble(0);
     l.contract = o.value(QStringLiteral("c")).toString();
     l.swap_start = o.value(QStringLiteral("ss")).toDouble(0);
     l.swap_tenor = o.value(QStringLiteral("st")).toDouble(0);

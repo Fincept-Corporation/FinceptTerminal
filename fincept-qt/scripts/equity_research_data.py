@@ -10,6 +10,10 @@ Commands (one JSON object on stdout; {"error", "code", "symbol"} on failure):
       end), the next earnings date with its estimate range, the ex-dividend / pay
       dates and the per-share fields the host's info payload does not carry
       (trailing / forward EPS, dividend rate, payout ratio, fiscal-year end).
+      eps_estimate, eps_actual and surprise_pct are the analysts' figure, per
+      quoted share in "eps_currency" (TSMC's receipt: dollars, though it reports
+      in Taiwan dollars). eps_reported is the accounts' diluted EPS, per ordinary
+      share in "statement_currency": never compare it with an estimate.
 
   peers_compare <sym1,sym2,...>
       One row per symbol: name, sector, industry, country, exchange, trading and
@@ -21,6 +25,16 @@ Commands (one JSON object on stdout; {"error", "code", "symbol"} on failure):
       Same-industry companies on the subject's own market first (Yahoo equity
       screener by industry + region, then sector + region), topped up with the
       global industry leaders. Cross-listings of the same company are dropped.
+
+  dates <sym1,sym2,...> [max_lookups]
+      The next earnings, ex-dividend and dividend payment day of many companies: {"rows": [...],
+      "unknown": [symbols Yahoo has no quote for], "pending": n}. Earnings days come with the bulk
+      quote (one request for all). Yahoo gives dividend days one company at a time, so only the
+      companies that pay one are asked for, at most max_lookups (20) per run beyond what is cached
+      for the day; the others say "dividends": "pending" and get theirs on a later run.
+      dividends: "known" | "none" (pays no dividend) | "pending" | "failed" | "not_covered" (funds:
+      Yahoo gives no dates for them). A day is the exchange's calendar day, and only days from
+      today on are given.
 
   risk_free <currency>
       The 10-year government bond yield for a currency: ^TNX for USD (live),
@@ -45,6 +59,7 @@ import re
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 
@@ -56,6 +71,7 @@ except ImportError:  # scripts dir not on sys.path (unusual launcher)
 
 import fincept_yahoo as fy  # noqa: E402  (guards every yfinance request of the process)
 
+_SUMMARY_URL = "https://query2.finance.yahoo.com/v10/finance/quoteSummary/"
 _DAY_S = 86400                 # profile, calendar, statements, dividends / splits, earnings history
 _PEER_LIST_S = 3 * 86400       # screener answers, industry / sector leaders
 
@@ -158,6 +174,84 @@ def _classify(exc):
         if marker in text:
             return "network"
     return "unknown"
+
+
+# ── dates of many companies ──────────────────────────────────────────────────
+
+
+def _exchange_day(epoch_s, tz_name):
+    """The calendar day of an instant where the share trades."""
+    t = _num(epoch_s)
+    if t is None or t <= 0:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.fromtimestamp(t, ZoneInfo(tz_name)).date()
+    except Exception:
+        return datetime.fromtimestamp(t, timezone.utc).date()
+
+
+def _dates_row(row, now):
+    """What the bulk quote says: the next report (Yahoo gives a window until the company has
+    named the day) and whether there is a dividend whose days are worth asking for."""
+    tz = row.get("exchangeTimezoneName") or "UTC"
+    today = _exchange_day(now, tz)
+    first = _exchange_day(row.get("earningsTimestampStart") or row.get("earningsTimestamp"), tz)
+    last = _exchange_day(row.get("earningsTimestampEnd"), tz) or first
+    if first is None or last < today:
+        first = last = None  # the last report: the next one is not on the calendar yet
+    kind = str(row.get("quoteType") or "").upper()
+    pays = any((_num(row.get(k)) or 0.0) > 0.0 for k in ("dividendRate", "trailingAnnualDividendRate"))
+    return {
+        "symbol": row.get("symbol"),
+        "name": row.get("longName") or row.get("shortName") or "",
+        "type": kind,
+        "earnings_date": first.isoformat() if first else None,
+        "earnings_end": last.isoformat() if last and last != first else None,
+        "earnings_estimated": bool(row.get("isEarningsDateEstimate")) if first else None,
+        "ex_dividend_date": None,
+        "dividend_pay_date": None,
+        "dividend_yield_pct": _num(row.get("dividendYield")) if pays else None,
+        "dividends": ("not_covered" if pays and kind != "EQUITY" else "pending" if pays else "none"),
+        "today": today.isoformat(),
+    }
+
+
+def get_dates(symbols, max_lookups=20):
+    symbols = list(dict.fromkeys(s.strip() for s in symbols if s and s.strip()))
+    quotes = fy.quotes(symbols)
+    if symbols and not quotes:
+        problem = fy.last_quote_error()
+        if problem is not None:
+            return {"error": f"The dates could not be loaded: {problem}", "code": _classify(problem)}
+    now = time.time()
+    rows, pending = [], 0
+    for symbol in symbols:
+        quote = quotes.get(symbol)
+        if quote is None:
+            continue
+        out = _dates_row(quote, now)
+        out["symbol"] = symbol  # as it was asked for
+        if out["dividends"] == "pending":
+            known = fy.recall("calendar", symbol, _DAY_S)
+            if known is None and max_lookups > 0:
+                max_lookups -= 1
+                try:
+                    known = calendar(symbol) or {}
+                except Exception as exc:
+                    _diag(f"WARNING Dividend dates unavailable symbol={symbol} error={type(exc).__name__}")
+                    out["dividends"] = "failed"
+                    if _classify(exc) == "rate_limited":
+                        max_lookups = 0  # the rest later
+            if isinstance(known, dict):
+                out["dividends"] = "known"
+                for key, name in (("ex_dividend_date", "Ex-Dividend Date"), ("dividend_pay_date", "Dividend Date")):
+                    day = known.get(name)
+                    out[key] = day if isinstance(day, str) and day >= out["today"] else None
+        pending += out["dividends"] == "pending"
+        del out["today"]
+        rows.append(out)
+    return {"rows": rows, "unknown": [s for s in symbols if s not in quotes], "pending": pending}
 
 
 # ── events ───────────────────────────────────────────────────────────────────
@@ -373,22 +467,88 @@ def _eps_history(symbol, t):
     return fy.cached("eps_history", symbol, fetch, max_age=_DAY_S)
 
 
-def _earnings_history(symbol, t):
-    """The last four quarters' estimate vs actual EPS (quoteSummary earningsHistory), a day per
-    symbol: [{quarter, eps_estimate, eps_actual, surprise (fraction)}]."""
+def _earnings_history(symbol):
+    """The last four quarters' estimate vs actual EPS (quoteSummary earningsHistory), oldest first,
+    a day per symbol: [{quarter, eps_estimate, eps_actual, surprise (fraction), currency}].
+
+    Asked for directly: yfinance's table leaves out the currency, which is neither the quote's
+    nor the statements' for every listing."""
     def fetch():
-        with _quiet(), _yf_errors() as errs:
-            eh = t.earnings_history
+        try:
+            data = fy.get_json(_SUMMARY_URL + urllib.parse.quote(symbol, safe=""),
+                               {"modules": "earningsHistory", "formatted": "false"})
+        except Exception as exc:
+            if fy.no_such_data(exc):
+                return fy.Partial([], 3600)  # a fund or an index: nobody estimates its earnings
+            raise
+        result = ((data or {}).get("quoteSummary") or {}).get("result") or []
+        history = (((result[0] if result else None) or {}).get("earningsHistory") or {}).get("history") or []
+
+        def cell(item, key):
+            v = item.get(key)
+            return v.get("raw") if isinstance(v, dict) else v
         rows = []
-        if eh is not None and not getattr(eh, "empty", True):
-            for q, row in eh.iterrows():
-                d = _day(q)
-                if d:
-                    rows.append({"quarter": d, "eps_estimate": _num(row.get("epsEstimate")),
-                                 "eps_actual": _num(row.get("epsActual")),
-                                 "surprise": _num(row.get("surprisePercent"))})
-        return _settle(rows, errs, not rows)
-    return fy.cached("earnings_history", symbol, fetch, max_age=_DAY_S)
+        for item in history:
+            quarter = _day(cell(item, "quarter"))
+            if quarter:
+                rows.append({"quarter": quarter, "eps_estimate": _num(cell(item, "epsEstimate")),
+                             "eps_actual": _num(cell(item, "epsActual")),
+                             "surprise": _num(cell(item, "surprisePercent")), "currency": item.get("currency")})
+        rows.sort(key=lambda r: r["quarter"])
+        return rows if rows else fy.Partial(rows, 3600)
+    return fy.cached("eps_surprises", symbol, fetch, max_age=_DAY_S)
+
+
+def _earnings_row(quarter=None, **values):
+    """One row of the earnings table. eps_estimate / eps_actual / surprise_pct are the analysts'
+    figure (adjusted, per quoted share); eps_reported is the accounts' (per ordinary share, in the
+    statements' currency). The two are never mixed: a surprise compares like with like."""
+    row = {"quarter": quarter, "eps_estimate": None, "eps_actual": None, "surprise_pct": None,
+           "eps_reported": None, "report_date": None, "date_source": "none"}
+    row.update(values)
+    return row
+
+
+def _merge_earnings(history, statements, reported, today):
+    """Earnings rows from Yahoo's estimate history, the income statements' EPS (_eps_rows) and its
+    earnings calendar: {quarter end, or "~report date" for an older report: row}."""
+    rows = {}
+    for r in history:
+        surprise = r.get("surprise")
+        rows[r["quarter"]] = _earnings_row(r["quarter"], eps_estimate=r.get("eps_estimate"),
+                                           eps_actual=r.get("eps_actual"),
+                                           surprise_pct=surprise * 100.0 if surprise is not None else None)
+    # Every quarter end the statements know gets a row too.
+    for r in statements:
+        if r.get("period"):
+            rows.setdefault(r["period"], _earnings_row(r["period"]))["eps_reported"] = r.get("eps_diluted")
+    # Report dates from Yahoo's calendar where it still serves them: the first report 5-95 days
+    # after a quarter end belongs to that quarter.
+    reported = sorted(reported, key=lambda r: r["report_date"])
+    used = set()
+    for q in sorted(rows):
+        qd = datetime.strptime(q, "%Y-%m-%d").date()
+        for k, rep in enumerate(reported):
+            if k in used:
+                continue
+            rd = datetime.strptime(rep["report_date"], "%Y-%m-%d").date()
+            if timedelta(days=5) <= rd - qd <= timedelta(days=95):
+                row = rows[q]
+                row["report_date"], row["date_source"] = rep["report_date"], "reported"
+                for f in ("eps_estimate", "eps_actual", "surprise_pct"):
+                    if row[f] is None:
+                        row[f] = rep[f]
+                used.add(k)
+                break
+    # Older reported quarters the statements do not cover.
+    for k, rep in enumerate(reported):
+        if k in used or rep["eps_actual"] is None \
+                or datetime.strptime(rep["report_date"], "%Y-%m-%d").date() > today:
+            continue
+        rows["~" + rep["report_date"]] = _earnings_row(
+            None, eps_estimate=rep["eps_estimate"], eps_actual=rep["eps_actual"],
+            surprise_pct=rep["surprise_pct"], report_date=rep["report_date"], date_source="reported")
+    return rows
 
 
 def get_events(symbol):
@@ -399,6 +559,7 @@ def get_events(symbol):
     if not info or not (info.get("longName") or info.get("shortName") or info.get("regularMarketPrice")):
         return _failure(symbol, "not_found", f"Yahoo Finance has no data for {symbol}")
     t = fy.yf().Ticker(symbol)  # asked only for what the caches do not hold
+    corrected = fy.company_multiples(symbol, info)
 
     out = {
         "symbol": symbol,
@@ -412,7 +573,7 @@ def get_events(symbol):
         "sector_key": info.get("sectorKey"),
         "trailing_eps": _num(info.get("trailingEps")),
         "forward_eps": _num(info.get("forwardEps")),
-        "book_value": _num(info.get("bookValue")),
+        "book_value": _num(corrected.get("bookValue", info.get("bookValue"))),
         "dividend_rate": _num(info.get("dividendRate")),
         "trailing_dividend_rate": _num(info.get("trailingAnnualDividendRate")),
         "dividend_yield_pct": _num(info.get("dividendYield")),
@@ -422,13 +583,16 @@ def get_events(symbol):
         "dividend_pay_date": _day(info.get("dividendDate")),
         "last_fiscal_year_end": _day(info.get("lastFiscalYearEnd")),
         "most_recent_quarter": _day(info.get("mostRecentQuarter")),
-        "shares_outstanding": _num(info.get("sharesOutstanding")),
+        "shares_outstanding": fy.quoted_shares(info),
+        "eps_currency": None,
+        "statement_currency": None,
         "next_earnings": None,
         "next_earnings_end": None,
         "earnings_estimate": None,
         "revenue_estimate": None,
         "dividends": [],
         "splits": [],
+        "actions_ok": False,  # True: the two lists were loaded (an empty one means "none")
         "earnings": [],
         "eps_quarterly": [],
         "eps_annual": [],
@@ -463,6 +627,7 @@ def get_events(symbol):
         acts = _actions(symbol, t)
         out["dividends"] = list(acts.get("dividends") or [])
         out["splits"] = list(acts.get("splits") or [])
+        out["actions_ok"] = True
     except Exception as exc:
         _diag(f"WARNING Dividend / split history unavailable symbol={symbol} error={type(exc).__name__}")
 
@@ -474,50 +639,16 @@ def get_events(symbol):
     except Exception as exc:
         _diag(f"WARNING EPS history unavailable symbol={symbol} error={type(exc).__name__}")
 
-    # Estimate vs actual: the last four quarters (quoteSummary earningsHistory) …
-    hist_rows = {}
+    # Estimate vs actual: the last four quarters, the statements' quarter ends, Yahoo's calendar.
+    history = []
     try:
-        for r in _earnings_history(symbol, t):
-            sp_ = r.get("surprise")
-            hist_rows[r["quarter"]] = {"quarter": r["quarter"], "eps_estimate": r.get("eps_estimate"),
-                                       "eps_actual": r.get("eps_actual"),
-                                       "surprise_pct": sp_ * 100.0 if sp_ is not None else None,
-                                       "report_date": None, "date_source": "none"}
+        history = _earnings_history(symbol)
     except Exception as exc:
         _diag(f"WARNING Earnings history unavailable symbol={symbol} error={type(exc).__name__}")
-    # Every quarter end we know of (statements + estimate history) gets a row.
-    eps_by_q = {r["period"]: r for r in out["eps_quarterly"] if r.get("period")}
-    for q in eps_by_q:
-        if q not in hist_rows:
-            hist_rows[q] = {"quarter": q, "eps_estimate": None, "eps_actual": eps_by_q[q]["eps_diluted"],
-                            "surprise_pct": None, "report_date": None, "date_source": "none"}
-    # Report dates from Yahoo's calendar where it still serves them: the first report
-    # 5-95 days after a quarter end belongs to that quarter.
-    reported = sorted(_reported_earnings_dates(symbol, t), key=lambda r: r["report_date"])
-    used = set()
-    for q in sorted(hist_rows):
-        qd = datetime.strptime(q, "%Y-%m-%d").date()
-        for k, rep in enumerate(reported):
-            if k in used:
-                continue
-            rd = datetime.strptime(rep["report_date"], "%Y-%m-%d").date()
-            if timedelta(days=5) <= rd - qd <= timedelta(days=95):
-                r = hist_rows[q]
-                r["report_date"], r["date_source"] = rep["report_date"], "reported"
-                for f in ("eps_estimate", "eps_actual", "surprise_pct"):
-                    if r.get(f) is None:
-                        r[f] = rep[f]
-                used.add(k)
-                break
-    # Older reported quarters the statements do not cover.
-    for k, rep in enumerate(reported):
-        if k in used or rep["eps_actual"] is None:
-            continue
-        if datetime.strptime(rep["report_date"], "%Y-%m-%d").date() > date.today():
-            continue
-        hist_rows["~" + rep["report_date"]] = {
-            "quarter": None, "eps_estimate": rep["eps_estimate"], "eps_actual": rep["eps_actual"],
-            "surprise_pct": rep["surprise_pct"], "report_date": rep["report_date"], "date_source": "reported"}
+    out["eps_currency"] = next((r["currency"] for r in reversed(history) if r.get("currency")), None)
+    hist_rows = _merge_earnings(history, out["eps_quarterly"], _reported_earnings_dates(symbol, t), date.today())
+    if any(r["eps_reported"] is not None for r in hist_rows.values()):
+        out["statement_currency"] = fy.balance_totals(symbol).get("currency") or info.get("financialCurrency")
 
     # The latest report day Yahoo knows exactly (info earningsTimestamp, when in the past).
     last_ts = _num(info.get("earningsTimestamp"))
@@ -550,56 +681,38 @@ def get_events(symbol):
             hist_rows[q]["report_date"], hist_rows[q]["date_source"] = d, "estimated"
     # Drop quarters that carry nothing to show (no EPS and no date).
     rows = [r for r in hist_rows.values()
-            if r.get("report_date") or r.get("eps_actual") is not None or r.get("eps_estimate") is not None]
+            if r["report_date"] or any(r[k] is not None for k in ("eps_actual", "eps_estimate", "eps_reported"))]
     out["earnings"] = sorted(rows, key=lambda r: r.get("quarter") or r.get("report_date") or "")
     return out
 
 
 # ── peers ────────────────────────────────────────────────────────────────────
 
-_MINOR_TO_MAJOR = {"GBp": "GBP", "GBX": "GBP", "ZAc": "ZAR", "ZAC": "ZAR", "ILA": "ILS", "KWF": "KWD"}
-
-
-def _major(ccy):
-    return _MINOR_TO_MAJOR.get(ccy, (ccy or "").upper()) if ccy else ""
-
-
 def _usd_rate(ccy):
-    """USD per one unit of `ccy` (major units); None when unknown (never 1.0 for another
-    currency). From fincept_yahoo's quote cache."""
-    major = _major(ccy)
-    if not major:
-        return None
+    """USD per one unit of `ccy` (per pound for a quote in pence); None when unknown (never 1.0
+    for another currency). From fincept_yahoo's quote cache."""
     try:
-        return fy.fx_rate(major, "USD")
+        return fy.fx_rate(ccy, "USD")
     except Exception:
         return None
 
 
-def _peer_row(symbol, quote=None):
-    """One comparison row: fundamentals from the day's profile (fy.info), price / day change /
-    market cap / currency from the live quote (`quote`: the v7 row, None when Yahoo's quote
-    does not know the symbol - the profile's values are used then)."""
+def _peer_row(symbol, quote=None, rates=None):
+    """One comparison row: the day's profile (fy.info) with the live quote laid over it (`quote`:
+    the v7 row, None when Yahoo's quote does not know the symbol), its multiples corrected where
+    Yahoo mixes currencies or share classes. `rates` keeps the exchange rates of the batch."""
     try:
         i = fy.info(symbol)
     except Exception as e:
         return {"symbol": symbol, "error": str(e)}
-    q = quote or {}
     if not (i.get("longName") or i.get("shortName") or i.get("regularMarketPrice")):
         return {"symbol": symbol, "error": "not found"}
-    ccy = q.get("currency") or i.get("currency")
-    if q:
-        price = _num(q.get("regularMarketPrice"))
-        change = _num(q.get("regularMarketChangePercent"))
-        mcap = _num(q.get("marketCap"))  # major units of the trading currency (pounds, not pence)
-    else:
-        price = _num(i.get("currentPrice")) or _num(i.get("regularMarketPrice"))
-        change = _num(i.get("regularMarketChangePercent"))
-        mcap = _num(i.get("marketCap"))
-    if price is None:
-        price = _num(i.get("currentPrice")) or _num(i.get("regularMarketPrice"))
-    if mcap is None:
-        mcap = _num(i.get("marketCap"))
+    i = fy.with_quote(i, quote)
+    i.update(fy.company_multiples(symbol, i, rates))
+    ccy = i.get("currency")
+    price = _num(i.get("currentPrice")) or _num(i.get("regularMarketPrice"))
+    change = _num(i.get("regularMarketChangePercent"))
+    mcap = _num(i.get("marketCap"))  # major units of the trading currency (pounds, not pence)
     usd = _usd_rate(ccy) if mcap else None
     return {
         "symbol": symbol,
@@ -641,23 +754,28 @@ def get_peers_compare(symbols):
     syms = [s.strip() for s in symbols if s and s.strip()]
     if not syms:
         return {"error": "No symbols", "code": "unknown", "symbol": ""}
-    # Every price / change / market cap / currency in one batched quote request, the USD legs
-    # of their currencies in one more; the rows then read both from the quote cache.
+    # Every price / change / market cap / currency in one batched quote request, the exchange
+    # rates the rows need in one more; the rows then read both from the quote cache.
     try:
         quotes = fy.quotes(syms)
     except Exception as exc:
         _diag(f"WARNING Peer quotes unavailable error={type(exc).__name__}")
         quotes = {}
-    pairs = sorted({f"{_major(r.get('currency'))}USD=X" for r in quotes.values()
-                    if _major(r.get("currency")) not in ("", "USD")})
+    pairs = set()
+    for r in quotes.values():
+        trade, reports = fy.major_currency(r.get("currency"))[0], fy.major_currency(r.get("financialCurrency"))[0]
+        if trade and trade != "USD":
+            pairs.add(f"{trade}USD=X")
+        if trade and reports and reports != trade:
+            pairs.add(f"{reports}{trade}=X")
     if pairs:
         try:
-            fy.quotes(pairs)
+            fy.quotes(sorted(pairs))
         except Exception:
             pass
-    rows = {}
+    rows, rates = {}, {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(syms))) as pool:
-        futs = {pool.submit(_peer_row, s, quotes.get(s)): s for s in syms}
+        futs = {pool.submit(_peer_row, s, quotes.get(s), rates): s for s in syms}
         for f in concurrent.futures.as_completed(futs):
             s = futs[f]
             try:
@@ -888,8 +1006,25 @@ _REFERENCE_10Y = {
 }
 
 
+# Whose bond counts for a currency: country_macro.py reads its yield from the official source, mostly daily.
+_ISSUER_10Y = {"GBP": "GB", "EUR": "DE", "JPY": "JP", "CAD": "CA", "AUD": "AU", "KRW": "KR", "CNY": "CN", "HKD": "HK",
+               "SGD": "SG", "TWD": "TW", "BRL": "BR", "IDR": "ID", "MYR": "MY", "TRY": "TR", "VND": "VN", "RUB": "RU"}
+
+
+def _official_10y(ccy):
+    country = _ISSUER_10Y.get(ccy)
+    if not country:
+        return None
+    import country_macro
+    answer = country_macro.snapshot(country)
+    y = next((i for i in answer.get("indicators") or [] if i.get("id") == "gov10y"), None)
+    v = _num(y.get("value")) if y else None
+    return None if v is None else {"currency": ccy, "rate_pct": v, "as_of": y.get("period"), "source": "official",
+                                   "label": f"{y.get('name') or '10Y government yield'} ({y.get('source')})"}
+
+
 def get_risk_free(ccy):
-    major = {"GBp": "GBP", "GBX": "GBP", "ZAc": "ZAR", "ZAC": "ZAR", "ILA": "ILS", "KWF": "KWD"}.get(ccy, (ccy or "").upper())
+    major = fy.major_currency(ccy)[0]
     if not major:
         return {"error": "No currency", "code": "unknown", "symbol": ""}
     if major == "USD":
@@ -901,6 +1036,12 @@ def get_risk_free(ccy):
                         "source": "live", "label": "US 10Y Treasury (^TNX)"}
         except Exception:
             pass
+    try:
+        official = _official_10y(major)
+        if official:
+            return official
+    except Exception as exc:
+        _diag(f"WARNING official 10-year yield failed currency={major} error={type(exc).__name__}")
     sid = _FRED_10Y.get(major)
     if sid:
         try:
@@ -941,6 +1082,8 @@ def main(args=None):
                 result = get_peers_compare(args[1].split(","))
             elif cmd == "peers_suggest" and len(args) >= 2:
                 result = get_peers_suggest(args[1], int(args[2]) if len(args) > 2 else 6)
+            elif cmd == "dates" and len(args) >= 2:
+                result = get_dates(args[1].split(","), int(args[2]) if len(args) >= 3 else 20)
             elif cmd == "risk_free" and len(args) >= 2:
                 result = get_risk_free(args[1])
             else:

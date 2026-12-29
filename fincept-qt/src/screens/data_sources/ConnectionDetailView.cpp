@@ -2,6 +2,7 @@
 
 #include "screens/data_sources/ConnectionDetailView.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "screens/data_sources/ConnectionForm.h"
 #include "screens/data_sources/ConnectorRegistry.h"
 #include "screens/data_sources/DataSourcesHelpers.h"
@@ -287,12 +288,13 @@ void ConnectionDetailView::reset_tabs() {
     retry_timer_->stop();
     banner_->hide();
     list_model_->clear();
-    list_info_->setText(support_.entity_label.isEmpty() ? QString()
-                                                        : tr("%1s of this connection").arg(support_.entity_label));
+    list_info_->setText(
+        support_.entity_label.isEmpty() ? QString() : tr("What this connection offers: %1").arg(support_.entity_label));
     list_state_->apply(fincept::ui::EmptyState::no_data_spec(
         tr("Browse this connection"),
-        tr("Lists what it exposes (%1s) — double-click one to load its rows.")
-            .arg(support_.entity_label.isEmpty() ? tr("entitie") : support_.entity_label.toLower()),
+        support_.entity_label.isEmpty()
+            ? tr("Lists what it exposes — double-click an entry to load its rows.")
+            : tr("Lists what it exposes (%1) — double-click an entry to load its rows.").arg(support_.entity_label),
         tr("LIST")));
     list_stack_->setCurrentWidget(list_state_);
     entity_->clear();
@@ -301,8 +303,9 @@ void ConnectionDetailView::reset_tabs() {
     data_primary_ = ErrorAction::Retry;
     data_secondary_ = ErrorAction::None;
     data_state_->apply(fincept::ui::EmptyState::no_data_spec(
-        tr("Load a sample"), tr("Fetches the first rows — or the %1 / query above — from this connection.")
-                                 .arg(support_.entity_label.isEmpty() ? tr("entity") : support_.entity_label.toLower()),
+        tr("Load a sample"),
+        tr("Fetches the first rows — or the %1 / query above — from this connection.")
+            .arg(support_.entity_label.isEmpty() ? tr("entity") : support_.entity_label),
         tr("LOAD SAMPLE")));
     data_stack_->setCurrentWidget(data_state_);
     tabs_->setCurrentIndex(kTabSettings);
@@ -347,18 +350,19 @@ void ConnectionDetailView::update_from(const DataSource& ds) {
 }
 
 void ConnectionDetailView::update_header() {
-    const QString type_name = connector_ ? connector_->name : type_id_;
+    const QString type_name = connector_ ? i18n::catalog_text(connector_->name) : type_id_;
+    const QString category = connector_ ? i18n::catalog_text(category_label(connector_->category)) : QString();
     if (id_.isEmpty()) {
         title_->setText(form_->current_name().isEmpty() ? tr("New %1 connection").arg(type_name)
                                                         : tr("New: %1").arg(form_->current_name()));
-        subtitle_->setText(connector_ ? QStringLiteral("%1 · %2").arg(type_name, category_label(connector_->category))
-                                      : type_name);
+        subtitle_->setText(connector_ ? QStringLiteral("%1 · %2").arg(type_name, category) : type_name);
         set_status_line(tr("Not saved yet. TEST sends a real request with the typed settings; SAVE keeps them."), "idle");
         return;
     }
     title_->setText(ds_.display_name.isEmpty() ? ds_.alias : ds_.display_name);
-    subtitle_->setText(QStringLiteral("%1 · %2%3").arg(type_name, connector_ ? category_label(connector_->category) : ds_.category,
-                                                       ds_.enabled ? QString() : tr(" · disabled")));
+    subtitle_->setText(
+        QStringLiteral("%1 · %2%3")
+            .arg(type_name, connector_ ? category : ds_.category, ds_.enabled ? QString() : tr(" · disabled")));
     if (ds_.last_status.isEmpty()) {
         set_status_line(tr("Not tested yet — TEST sends a real request (not a socket check)."), "idle");
     } else if (ds_.last_status == QLatin1String("ok")) {
@@ -370,7 +374,7 @@ void ConnectionDetailView::update_header() {
         set_status_line(t, "ok");
     } else {
         set_status_line(tr("● %1 · tested %2 · %3")
-                            .arg(ds_.last_code.isEmpty() ? tr("ERROR") : ds_.last_code.toUpper(),
+                            .arg(ds_.last_code.isEmpty() ? tr("ERROR") : error_code_text(ds_.last_code),
                                  relative_time_text(ds_.last_tested_at), ds_.last_message),
                         "error");
     }
@@ -445,7 +449,8 @@ void ConnectionDetailView::on_test() {
                 self->data_stack_->setCurrentWidget(self->result_);
             }
         } else {
-            QString t = tr("● %1%2 · %3").arg(dsrc::error_code_name(reply.error.code).toUpper(), where, reply.error.message);
+            QString t = tr("● %1%2 · %3")
+                            .arg(error_code_text(dsrc::error_code_name(reply.error.code)), where, reply.error.message);
             if (!reply.error.fix.isEmpty())
                 t += QStringLiteral("  ") + reply.error.fix;
             self->set_status_line(t, "error");
@@ -570,15 +575,14 @@ void ConnectionDetailView::on_list() {
         const dsrc::DataTable t = reply.data.tables.value(0);
         self->list_model_->set_table(t);
         self->list_view_->resizeColumnsToContents();
-        self->list_info_->setText(tr("%1 %2(s)%3")
-                                      .arg(t.row_count())
-                                      .arg(self->support_.entity_label.isEmpty() ? tr("entry")
-                                                                                 : self->support_.entity_label.toLower(),
-                                           reply.data.truncated ? tr(" · more exist") : QString()));
+        self->list_info_->setText(
+            QStringLiteral("%1: %2%3")
+                .arg(self->support_.entity_label.isEmpty() ? tr("Entries") : self->support_.entity_label,
+                     QString::number(t.row_count()), reply.data.truncated ? tr(" · more exist") : QString()));
         if (t.row_count() == 0) {
             self->list_state_->apply(fincept::ui::EmptyState::no_data_spec(
-                tr("Nothing to list"), tr("The connection answered but exposes no %1s.")
-                                           .arg(self->support_.entity_label.toLower()),
+                tr("Nothing to list"),
+                tr("The connection answered but has nothing to show here: %1.").arg(self->support_.entity_label),
                 tr("LIST AGAIN")));
             self->list_stack_->setCurrentWidget(self->list_state_);
         } else {

@@ -76,12 +76,13 @@ AnalyticsRequest PortfolioAnalyticsService::run_monte_carlo(const QStringList& s
 
 AnalyticsRequest PortfolioAnalyticsService::optimize_weights(const QString& args_json, AnalyticsCallback cb,
                                                              const QJsonObject& context) {
-    if (context.isEmpty())
-        return run_script(QStringLiteral("optimize_portfolio_weights"), args_json, std::move(cb));
     QJsonObject args = QJsonDocument::fromJson(args_json.toUtf8()).object();
     portfolio_analytics_merge_context(args, context);
+    // On stdin: symbols, weights, currencies and sectors of a large book can pass the
+    // command-line length limit (32k characters on Windows).
     return run_script(QStringLiteral("optimize_portfolio_weights"),
-                      QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Compact)), std::move(cb));
+                      QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Compact)), std::move(cb),
+                      /*via_stdin=*/true);
 }
 
 AnalyticsRequest PortfolioAnalyticsService::run_ffn(const QStringList& symbols, const QJsonObject& weights_by_symbol,

@@ -2,6 +2,7 @@
 
 #include "screens/settings/CredentialsSection.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "core/logging/Logger.h"
 #include "screens/settings/SettingsRowHelpers.h"
 #include "screens/settings/SettingsStyles.h"
@@ -176,7 +177,7 @@ void CredentialsSection::build_more_cards() {
 void CredentialsSection::build_card(int index) {
     const auto& def = CRED_KEYS.at(index);
     const QString& key = def.first;
-    const QString& name = def.second;
+    const QString name = i18n::catalog_text(def.second);
 
     // Each card sits in a wrapper that carries the 8px gap, so hiding the
     // wrapper (see apply_filter) also hides the gap — a bare addSpacing()
@@ -339,6 +340,7 @@ QStringList CredentialsSection::search_terms() {
 
 bool CredentialsSection::matches_filter(const QPair<QString, QString>& def, const QString& needle) {
     return needle.isEmpty() || def.second.contains(needle, Qt::CaseInsensitive) ||
+           i18n::catalog_text(def.second).contains(needle, Qt::CaseInsensitive) ||
            def.first.contains(needle, Qt::CaseInsensitive);
 }
 
@@ -377,8 +379,11 @@ void CredentialsSection::retranslateUi() {
     if (no_match_lbl_)
         no_match_lbl_->setText(tr("No provider matches the filter."));
 
-    // Per-credential Save buttons. (Credential names are product/brand names —
-    // not translated. Provider name labels stay as-is.)
+    for (const auto& def : CRED_KEYS) {
+        if (auto* card = cred_cards_.value(def.first, nullptr))
+            if (auto* name_lbl = card->findChild<QLabel*>(QStringLiteral("credName")))
+                name_lbl->setText(i18n::catalog_text(def.second));
+    }
     for (auto it = cred_save_btns_.constBegin(); it != cred_save_btns_.constEnd(); ++it) {
         if (it.value())
             it.value()->setText(tr("Save"));

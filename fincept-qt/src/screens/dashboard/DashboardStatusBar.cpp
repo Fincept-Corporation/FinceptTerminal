@@ -1,14 +1,13 @@
 #include "screens/dashboard/DashboardStatusBar.h"
-#include "screens/dashboard/DashboardPaint.h"
 
 #include "core/market/MarketProfile.h"
 #include "datahub/DataHub.h"
 #include "screens/action_center/PendingOrdersBadge.h"
+#include "screens/dashboard/DashboardPaint.h"
 #include "services/connectivity/ConnectivityService.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
-#include "ui/widgets/NotifBell.h"
-#include "ui/widgets/NotifPanel.h"
 
 #include <QApplication>
 #include <QDateTime>
@@ -34,7 +33,7 @@ namespace {
 
 // A quote topic is "live" while its newest publish is within this many ms
 // (3 × the 30 s market:quote TTL — one missed refresh is not an outage).
-constexpr qint64 kStatusBarFreshQuoteMs = 90 * 1000;
+constexpr qint64 kStatusBarFreshQuoteMs = 90LL * 1000;
 
 QString status_bar_age_text(qint64 age_ms) {
     const qint64 s = age_ms / 1000;
@@ -167,17 +166,10 @@ DashboardStatusBar::DashboardStatusBar(QWidget* parent) : QWidget(parent) {
     rl->addWidget(make_sep());
     ready_lbl_ = make_lbl(QString::fromUtf8("● ") + tr("READY"), "dsReady");
     rl->addWidget(ready_lbl_);
-    rl->addWidget(make_sep());
 
     // ── Pending approvals badge (hidden when none) ──────────────────────────
     pending_badge_ = new PendingOrdersBadge(this);
     rl->addWidget(pending_badge_);
-
-    // ── Notification bell ──────────────────────────────────────────────────
-    notif_bell_ = new fincept::ui::NotifBell(this);
-    rl->addWidget(notif_bell_);
-
-    connect(notif_bell_, &fincept::ui::NotifBell::bell_clicked, this, &DashboardStatusBar::toggle_notif_panel);
 
     hl->addWidget(right);
 
@@ -362,7 +354,7 @@ void DashboardStatusBar::on_health(const QVariant& v) {
     }
 
     const QString when = last_health_checked_ms_ > 0
-                             ? QDateTime::fromMSecsSinceEpoch(last_health_checked_ms_).toString("HH:mm:ss")
+                             ? ui::formatting::when(QDateTime::fromMSecsSinceEpoch(last_health_checked_ms_), true)
                              : QString();
     const QString tip = ok ? tr("Fincept API %1 reachable — round trip %2 ms (checked %3)")
                                  .arg(o.value("endpoint").toString())
@@ -535,21 +527,6 @@ void DashboardStatusBar::retranslateUi() {
     // mem_label_ refreshes on its own timer; immediate re-tick keeps the label fresh.
     update_memory();
     update_feed_lamps();
-}
-
-void DashboardStatusBar::toggle_notif_panel() {
-    // Lazy-create the panel parented to the window so it floats freely
-    if (!notif_panel_) {
-        QWidget* root = window();
-        notif_panel_ = new fincept::ui::NotifPanel(root ? root : this);
-    }
-    if (notif_panel_->isVisible()) {
-        notif_panel_->hide();
-    } else {
-        notif_panel_->anchor_to(notif_bell_);
-        notif_panel_->show();
-        notif_panel_->raise();
-    }
 }
 
 } // namespace fincept::screens

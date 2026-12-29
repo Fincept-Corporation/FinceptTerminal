@@ -23,4 +23,4 @@ class IGroupLinked {
 
 } // namespace fincept
 
-Q_DECLARE_INTERFACE(fincept::IGroupLinked, "in.fincept.IGroupLinked/1.0")
+Q_DECLARE_INTERFACE(fincept::IGroupLinked, "ai.finceptterminal.IGroupLinked/1.0")

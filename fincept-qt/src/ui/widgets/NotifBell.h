@@ -1,23 +1,27 @@
 #pragma once
+#include <QPointer>
 #include <QPushButton>
 
 namespace fincept::ui {
 
-/// Bell button with unread badge — lives in DashboardStatusBar.
-/// Connects to NotificationService::unread_count_changed to update badge.
+class NotifPanel;
+
+/// "ALERTS" in the status bar of every window, with the number of unread notifications. A
+/// click opens the list (NotifPanel), another one closes it.
 class NotifBell : public QPushButton {
     Q_OBJECT
   public:
     explicit NotifBell(QWidget* parent = nullptr);
 
-    void set_unread(int count);
-
-  signals:
-    void bell_clicked();
+  protected:
+    void changeEvent(QEvent* event) override;
 
   private:
+    void toggle_panel();
     void update_label();
-    int unread_{0};
+    void refresh_theme();
+
+    QPointer<NotifPanel> panel_; ///< built at the first click
 };
 
 } // namespace fincept::ui

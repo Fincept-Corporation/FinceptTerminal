@@ -80,6 +80,14 @@ def _market_time(utc_text: Optional[str]) -> datetime:
             return (ts - timedelta(hours=5)).replace(tzinfo=None)
 
 
+# Since late 2026 Cboe answers 403 to programs for everything under delayed_quotes, whatever the symbol.
+# Its index histories (cboe_vix_data.py) and European indices still answer.
+REFUSED_MESSAGE = (
+    "Cboe answered HTTP 403: it has no such file, or it refuses programs that ask for its delayed U.S. quotes, "
+    "which it has done for every symbol since late 2026. Yahoo Finance has both: derivatives/deriv_market.py chain "
+    "<SYMBOL> for options, yfinance_data.py quote <SYMBOL> for prices.")
+
+
 class CBOEError:
     """Custom error class for CBOE API errors"""
     def __init__(self, endpoint: str, error: str, status_code: Optional[int] = None):
@@ -149,7 +157,9 @@ class CBOEDataAPI:
             return {"success": True, "data": data}
 
         except requests.exceptions.RequestException as e:
-            return CBOEError(url, str(e), getattr(e.response, 'status_code', None)).to_dict()
+            status = getattr(e.response, 'status_code', None)
+            refused = status == 403 and "/delayed_quotes/" in url
+            return CBOEError(url, REFUSED_MESSAGE if refused else str(e), status).to_dict()
         except json.JSONDecodeError as e:
             return CBOEError(url, f"JSON decode error: {str(e)}").to_dict()
         except Exception as e:

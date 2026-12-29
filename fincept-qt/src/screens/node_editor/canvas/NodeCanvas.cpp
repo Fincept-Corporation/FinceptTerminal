@@ -1,5 +1,6 @@
 #include "screens/node_editor/canvas/NodeCanvas.h"
 
+#include "screens/node_editor/NodeTexts.h"
 #include "screens/node_editor/canvas/NodeScene.h"
 #include "screens/node_editor/canvas/PortItem.h"
 #include "services/workflow/NodeRegistry.h"
@@ -253,17 +254,17 @@ void NodeCanvas::contextMenuEvent(QContextMenuEvent* event) {
         if (nodes.isEmpty())
             continue;
 
-        auto* sub = menu.addMenu(cat);
+        auto* sub = menu.addMenu(node_category_text(cat));
         sub->setStyleSheet(menu.styleSheet());
         sub->setToolTipsVisible(true);
 
         for (const auto& n : nodes) {
             QString type_id = n.type_id;
-            auto* action = sub->addAction(QString("%1  %2").arg(n.icon_text, n.display_name));
+            auto* action = sub->addAction(QString("%1  %2").arg(n.icon_text, node_name_text(n)));
             if (!n.unavailable_reason.isEmpty()) {
                 // Cannot run in this build — same rule as the palette: listed, not addable.
                 action->setEnabled(false);
-                action->setToolTip(tr("Unavailable — %1").arg(n.unavailable_reason));
+                action->setToolTip(tr("Unavailable — %1").arg(node_unavailable_text(n)));
                 continue;
             }
             connect(action, &QAction::triggered, this,

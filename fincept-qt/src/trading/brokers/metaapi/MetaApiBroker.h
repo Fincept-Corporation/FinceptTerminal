@@ -1,27 +1,14 @@
 #pragma once
-#include "trading/BrokerInterface.h"
-#include "trading/adapter/BrokerEnumMap.h"
-#include "trading/brokers/BrokerHttp.h"
-
-#include <QHash>
-#include <QJsonObject>
-#include <QMutex>
+#include "trading/brokers/metaapi/MetaTraderBroker.h"
 
 namespace fincept::trading {
 
-// MetaTrader 4 integration via MetaAPI (metaapi.cloud) REST bridge.
-//
-// Credential packing:
-//   api_key        = MetaAPI auth token
-//   access_token   = MetaAPI provisioned account ID
-//   user_id        = MT4 login number
-//   additional_data = JSON {"region","server","platform":"mt4","account_type":"demo|live"}
-
-class MetaApiBroker : public IBroker {
+/// MetaTrader 4 through MetaApi (metaapi.cloud).
+class MetaApiBroker : public MetaTraderBroker {
   public:
     BrokerId id() const override { return BrokerId::MetaTrader4; }
     const char* name() const override { return "MetaTrader 4"; }
-    const char* base_url() const override { return "https://mt-client-api-v1.new-york-server.agiliumtrade.ai"; }
+    const char* base_url() const override { return "https://mt-client-api-v1.new-york.agiliumtrade.ai"; }
 
     BrokerProfile profile() const override {
         return BrokerProfile{
@@ -36,62 +23,61 @@ class MetaApiBroker : public IBroker {
                     {CredentialField::Password, "MT4 PASSWORD", "Trading password", true},
                 },
             .exchanges = {"FOREX"},
-            .product_types =
-                {
-                    {"Margin Trade", ProductType::Margin},
-                },
+            .product_types = {{"Margin Trade", ProductType::Margin}},
             .supports_intraday = true,
             .supports_bracket_order = false,
             .supports_cover_order = false,
-            .supports_bracket_sl_tp = true, // place_order sends stopLoss / takeProfit
+            .supports_bracket_sl_tp = true, // the entry carries them, the position keeps them
+            .validities = {"GTC", "DAY"},
+            .trigger_orders = true, // the stop and target of a position
+            .trigger_orders_oco = true,
+            .trigger_orders_intraday = true,
             .has_native_paper = true,
             .default_paper_balance = 10000.0,
             .default_watchlist = {"EURUSD", "GBPUSD", "USDJPY", "XAUUSD", "US30", "NAS100", "SPX500"},
             .default_symbol = "EURUSD",
             .default_exchange = "FOREX",
+            .quotes_per_minute = 60, // slows down what is read of the portfolio too (MetaApiRateLimiter.h)
             .brokerage_info = "Spread-based (varies by MT4 broker)",
         };
     }
 
     TokenExchangeResponse exchange_token(const QString& api_key, const QString& api_secret,
                                          const QString& auth_code) override;
-    OrderPlaceResponse place_order(const BrokerCredentials& creds, const UnifiedOrder& order) override;
-    ApiResponse<QJsonObject> modify_order(const BrokerCredentials& creds, const QString& order_id,
-                                          const QJsonObject& mods) override;
+
     ApiResponse<QJsonObject> cancel_order(const BrokerCredentials& creds, const QString& order_id) override;
     ApiResponse<QVector<BrokerOrderInfo>> get_orders(const BrokerCredentials& creds) override;
-    ApiResponse<QJsonObject> get_trade_book(const BrokerCredentials& creds) override;
-    ApiResponse<QVector<BrokerPosition>> get_positions(const BrokerCredentials& creds) override;
-    ApiResponse<QVector<BrokerHolding>> get_holdings(const BrokerCredentials& creds) override;
     ApiResponse<BrokerFunds> get_funds(const BrokerCredentials& creds) override;
+    ApiResponse<OrderMargin> get_order_margins(const BrokerCredentials& creds, const UnifiedOrder& order) override;
+
     ApiResponse<QVector<BrokerQuote>> get_quotes(const BrokerCredentials& creds,
                                                  const QVector<QString>& symbols) override;
+    ApiResponse<MarketDepth> get_market_depth(const BrokerCredentials& creds, const QString& symbol,
+                                              const QString& exchange) override;
     ApiResponse<QVector<BrokerCandle>> get_history(const BrokerCredentials& creds, const QString& symbol,
                                                    const QString& resolution, const QString& from_date,
                                                    const QString& to_date) override;
 
-    static QString provisioning_url() {
-        return QStringLiteral("https://mt-provisioning-api-v1.agiliumtrade.agiliumtrade.ai");
-    }
-    static QString trading_url(const QString& region);
-    static QString market_data_url(const QString& region);
-    static QString region_from_creds(const BrokerCredentials& creds);
-
-    QStringList fetch_symbols(const BrokerCredentials& creds);
+    /// How long to wait before looking again whether MetaApi has got an account ready.
+    static inline int ready_check_ms = 5'000;
 
   protected:
     QMap<QString, QString> auth_headers(const BrokerCredentials& creds) const override;
 
-  private:
-    static QString action_type_for(OrderSide side, OrderType type);
-    static QString map_timeframe(const QString& resolution);
-    static QString checked_error(const BrokerHttpResponse& resp, const QString& fallback);
-    static bool is_deployment_error(const BrokerHttpResponse& resp);
-    bool try_redeploy(const BrokerCredentials& creds);
+    ApiResponse<QVector<metatrader::Position>> read_positions(const BrokerCredentials& creds) override;
+    ApiResponse<QVector<metatrader::Deal>> read_deals(const BrokerCredentials& creds) override;
+    ApiResponse<metatrader::Rules> read_rules(const BrokerCredentials& creds, const QString& symbol) override;
+    std::optional<metatrader::Days> read_days(const BrokerCredentials& creds, const QString& symbol) override;
+    QStringList read_symbols(const BrokerCredentials& creds) override;
+    QString own_currency(const BrokerCredentials& creds) override;
+    bool may_net() const override { return false; }
 
-    QHash<QString, QStringList> symbol_cache_;
-    QHash<QString, int64_t> symbol_cache_time_;
-    mutable QMutex symbol_mutex_;
+    OrderPlaceResponse send_order(const BrokerCredentials& creds, const UnifiedOrder& order) override;
+    OrderPlaceResponse move_order(const BrokerCredentials& creds, const BrokerOrderInfo& order, double price) override;
+    OrderPlaceResponse close_ticket(const BrokerCredentials& creds, const metatrader::Position& position,
+                                    double lots) override;
+    QString set_levels(const BrokerCredentials& creds, const metatrader::Position& position, double stop,
+                       double target) override;
 };
 
 } // namespace fincept::trading

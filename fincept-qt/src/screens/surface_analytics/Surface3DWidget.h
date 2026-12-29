@@ -15,6 +15,8 @@ class Surface3DWidget : public QWidget {
   public:
     explicit Surface3DWidget(QWidget* parent = nullptr);
 
+    /// `grid[row][column]`: `x_label` and `col_labels` name the columns, `z_label` and `row_labels` the rows,
+    /// `y_label` the values.
     void set_surface(const std::vector<std::vector<float>>& grid, const std::string& x_label,
                      const std::string& y_label, const std::string& z_label, float min_val, float max_val,
                      bool diverging = false, const std::vector<std::string>* col_labels = nullptr,
@@ -25,6 +27,15 @@ class Surface3DWidget : public QWidget {
     void set_supported(bool supported);
 
     void clear();
+
+    /// What it was given last, for the READ view.
+    const std::vector<std::vector<float>>& grid() const { return grid_; }
+    const std::string& x_label() const { return x_label_; }
+    const std::string& y_label() const { return y_label_; }
+    const std::string& z_label() const { return z_label_; }
+    bool diverging() const { return diverging_; }
+    const std::vector<std::string>& col_labels() const { return col_labels_; }
+    const std::vector<std::string>& row_labels() const { return row_labels_; }
 
   protected:
     void paintEvent(QPaintEvent* event) override;
@@ -56,7 +67,6 @@ class Surface3DWidget : public QWidget {
     float min_val_ = 0, max_val_ = 1;
     bool diverging_ = false;
     std::vector<std::string> col_labels_, row_labels_;
-    bool has_col_labels_ = false, has_row_labels_ = false;
 
     float cam_yaw_ = 0.55f;   // initial yaw — slight left angle
     float cam_pitch_ = 0.50f; // initial pitch — slightly elevated view

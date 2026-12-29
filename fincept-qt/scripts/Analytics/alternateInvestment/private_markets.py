@@ -18,6 +18,8 @@ Commands
   pacing    {commitment, life_years, call_rates[], bow, growth, yield, vintages?, years?}
             Takahashi & Alexander (2002) commitment model: yearly calls / distributions / NAV / unfunded
   book      {funds: [{id, name, strategy, vintage, commitment, currency, flows}]}  pooled IRR / TVPI ...
+            per currency, strategy and vintage. IRR and multiples cover the "measured" of the "funds": those
+            with money paid in and a NAV statement (0 for a fund that is wound up); the amounts cover them all.
 
 Methods and references
   XIRR: NPV(r) = sum cf_i / (1 + r)^((d_i - d_0) / 365); every sign change of NPV on a rate grid
@@ -25,7 +27,9 @@ Methods and references
         from); with several roots the one nearest 10 % is reported (Excel's default guess) and the
         result says so. Reference: Microsoft Excel XIRR example -> 0.373362535.
   NAV roll-forward: flows after the latest NAV statement adjust it (calls added, distributions
-        subtracted, floored at 0) - the usual "adjusted NAV" of LP reporting.
+        subtracted, never below 0) - the usual "adjusted NAV" of LP reporting. A fee is paid in but buys
+        no assets, so it leaves the NAV as it is. The terminal's ALLOCATION & LIQUIDITY tab applies the same
+        rules (AltFundPosition::add_flow in AltHoldingStore.h): change both together.
   KS-PME: Kaplan & Schoar (2005), J. Finance 60(4): sum(D_t * I_T / I_t) + NAV_T over sum(C_t * I_T / I_t).
   Long-Nickels PME: Long & Nickels (1996): the fund's calls bought the index and its distributions sold
         it; the IRR of the calls, distributions and that index position's value at T.
@@ -67,6 +71,8 @@ def quiet_stdout():
 
 FLOW_KINDS =("call", "distribution", "nav", "fee")
 MAX_SERIES_POINTS = 600
+# What a fund is compared with when no index is named: the index fund of the user's own market.
+HOME_INDEX = os.environ.get("FINCEPT_HOME_BENCHMARK_ETF", "").strip().upper() or "SPY"
 
 
 class InputError(ValueError):
@@ -230,8 +236,10 @@ def valuation_state(flows, as_of=None):
     last_cash = max((d for d, _, _ in cash), default=None)
     if navs:
         nd, nv = navs[-1]
-        later = [(d, k, a) for d, k, a in cash if d > nd]
-        adj = nv + sum(a for d, k, a in later if k in ("call", "fee")) - sum(a for d, k, a in later if k == "distribution")
+        later = [(k, a) for d, k, a in cash if d > nd and k != "fee"]
+        adj = nv
+        for k, a in later:
+            adj = adj + a if k == "call" else max(0.0, adj - a)
         st["nav"] = max(0.0, adj)
         st["nav_statement"] = nv
         st["nav_statement_date"] = nd
@@ -484,7 +492,12 @@ def pme_measures(flows, prices):
 
 
 def pme_series(flows, prices):
-    """Fund value vs the Long-Nickels index-equivalent value, at month ends and cash-flow dates."""
+    """Fund value vs the Long-Nickels index-equivalent value, at month ends and cash-flow dates.
+
+    `fund_total` and `index_total` are the two sides on one footing: what is still held (the NAV, or the index
+    position) plus the distributions paid so far, which are the same money on both sides. Their gap is the NAV less
+    the index position, so it has the sign of KS-PME - 1.
+    """
     st, fs = valuation_state(flows)
     at = _price_lookup(prices)
     first, T = fs[0][0], st["valuation_date"]
@@ -506,6 +519,8 @@ def pme_series(flows, prices):
             sum(a * I_p / at(d2) for d2, k, a in sub if k == "distribution")
         fund_val = s["nav"]
         out.append({"date": p.isoformat(), "fund_nav": fund_val, "index_equivalent": idx_val,
+                    "fund_total": fund_val + s["distributed"] if fund_val is not None else None,
+                    "index_total": idx_val + s["distributed"],
                     "distributed": s["distributed"], "paid_in": s["paid_in"]})
     keep = _downsample(len(out))
     return [out[i] for i in keep]
@@ -523,7 +538,7 @@ def pme(flows, index_symbol, prices_rows=None, commitment=None):
     st, fs = valuation_state(flows)
     if st["valuation_date"] is None:
         raise InputError("Add the fund's cash flows first.")
-    symbol = (index_symbol or "").strip().upper() or "SPY"
+    symbol = (index_symbol or "").strip().upper() or HOME_INDEX
     if prices_rows:
         prices = []
         for r in prices_rows:
@@ -635,10 +650,50 @@ def pacing(inp):
 
 # ── Book ─────────────────────────────────────────────────────────────────────
 
+def _measured(row):
+    """Whether a fund can be in an IRR or a multiple: money was paid in, and what is left of it has a known value."""
+    return row["paid_in"] > 0 and row["nav"] is not None
+
+
+def _totals(rows):
+    """Funds of one currency added up. The amounts are those of every fund (`nav`: of the `with_nav` ones, null when
+    no fund has a NAV). The multiples cover the `measured` funds: a fund without a NAV statement is not worth nothing,
+    its value is not known. All three cover the same funds, so TVPI = DPI + RVPI."""
+    measured = [r for r in rows if _measured(r)]
+    navs = [r["nav"] for r in rows if r["nav"] is not None]
+    paid_in = sum(r["paid_in"] for r in measured)
+    distributed = sum(r["distributed"] for r in measured)
+    nav = sum(r["nav"] for r in measured)
+    return {"funds": len(rows), "with_nav": len(navs), "measured": len(measured),
+            "tvpi": _ratio(distributed + nav, paid_in), "dpi": _ratio(distributed, paid_in),
+            "rvpi": _ratio(nav, paid_in),
+            "paid_in": sum(r["paid_in"] for r in rows), "distributed": sum(r["distributed"] for r in rows),
+            "nav": sum(navs) if navs else None, "commitment": sum(r["commitment"] for r in rows),
+            "unfunded": sum(r["unfunded"] or 0.0 for r in rows)}
+
+
+def _left_out_notes(funds):
+    """Which funds the pooled IRR and multiples do not cover although they have cash flows, and what would help."""
+    notes = []
+    no_nav = [r["name"] or r["id"] or "-" for r in funds if r["paid_in"] > 0 and r["nav"] is None]
+    if no_nav:
+        notes.append("%d %s left out of the pooled IRR and multiples, because %s value is not known: %s. "
+                     "For a fund that is wound up, enter a NAV of 0."
+                     % (len(no_nav), "fund without a NAV statement is" if len(no_nav) == 1
+                        else "funds without a NAV statement are", "its" if len(no_nav) == 1 else "their",
+                        ", ".join(no_nav)))
+    no_call = [r["name"] or r["id"] or "-" for r in funds
+               if not r["paid_in"] > 0 and (r["distributed"] > 0 or (r["nav"] or 0.0) > 0)]
+    if no_call:
+        notes.append("%d %s left out of the pooled IRR and multiples, because no capital call is entered: %s."
+                     % (len(no_call), "fund is" if len(no_call) == 1 else "funds are", ", ".join(no_call)))
+    return notes
+
+
 def book(funds_in):
     if not funds_in:
         raise InputError("The book is empty: add a fund and its cash flows.")
-    funds, by_ccy = [], {}
+    funds, cash = [], []
     for f in funds_in:
         flows, ignored = parse_flows(f.get("flows"))
         commitment = float(f.get("commitment", 0) or 0)
@@ -648,61 +703,40 @@ def book(funds_in):
         if flows:
             m = fund_metrics(flows, commitment if commitment > 0 else None)
             row.update({k: m.get(k) for k in ("irr", "tvpi", "dpi", "rvpi", "paid_in", "distributed", "nav",
-                                               "valuation_date", "unfunded", "paid_in_pct")})
-            if row.get("unfunded") is None:
-                row["unfunded"] = None
+                                               "nav_date", "valuation_date", "unfunded", "paid_in_pct")})
+            if row["nav"] is None:  # a table has no room to say that they count the rest as zero
+                row["irr"] = row["tvpi"] = None
             st, fs = valuation_state(flows)
-            ds, am = irr_flows(fs, st)
-            g = by_ccy.setdefault(row["currency"], {"dates": [], "amounts": [], "paid_in": 0.0, "distributed": 0.0,
-                                                   "nav": 0.0, "commitment": 0.0, "unfunded": 0.0, "funds": 0})
-            g["dates"] += ds
-            g["amounts"] += am
-            g["paid_in"] += m["paid_in"]
-            g["distributed"] += m["distributed"]
-            g["nav"] += m["nav"] or 0.0
-            g["commitment"] += commitment
-            g["unfunded"] += m.get("unfunded") or 0.0
-            g["funds"] += 1
+            cash.append(irr_flows(fs, st))
         else:
-            row.update({"irr": None, "tvpi": None, "dpi": None, "paid_in": 0.0, "distributed": 0.0, "nav": None,
-                        "unfunded": commitment if commitment > 0 else None})
-            g = by_ccy.setdefault(row["currency"], {"dates": [], "amounts": [], "paid_in": 0.0, "distributed": 0.0,
-                                                   "nav": 0.0, "commitment": 0.0, "unfunded": 0.0, "funds": 0})
-            g["commitment"] += commitment
-            g["unfunded"] += commitment
-            g["funds"] += 1
+            row.update({"irr": None, "tvpi": None, "dpi": None, "rvpi": None, "paid_in": 0.0, "distributed": 0.0,
+                        "nav": None, "nav_date": None, "unfunded": commitment if commitment > 0 else None})
+            cash.append(([], []))
         funds.append(row)
 
+    currencies = sorted({r["currency"] for r in funds})
     pooled = []
-    for ccy, g in sorted(by_ccy.items()):
-        rate, note = xirr(g["dates"], g["amounts"]) if g["dates"] else (None, "")
-        pooled.append({"currency": ccy, "funds": g["funds"], "irr": rate, "irr_note": note,
-                       "tvpi": _ratio(g["distributed"] + g["nav"], g["paid_in"]),
-                       "dpi": _ratio(g["distributed"], g["paid_in"]), "paid_in": g["paid_in"],
-                       "distributed": g["distributed"], "nav": g["nav"], "commitment": g["commitment"],
-                       "unfunded": g["unfunded"]})
+    for ccy in currencies:
+        dates, amounts = [], []
+        for r, (ds, am) in zip(funds, cash):
+            if r["currency"] == ccy and _measured(r):
+                dates += ds
+                amounts += am
+        rate, note = xirr(dates, amounts) if dates else (None, "")
+        pooled.append({"currency": ccy, "irr": rate, "irr_note": note,
+                       **_totals([r for r in funds if r["currency"] == ccy])})
 
     def group(key):
-        out = {}
+        rows = {}
         for r in funds:
-            k = str(r.get(key) or "-")
-            e = out.setdefault((r["currency"], k), {"currency": r["currency"], key: k, "funds": 0, "commitment": 0.0,
-                                                    "nav": 0.0, "paid_in": 0.0, "distributed": 0.0})
-            e["funds"] += 1
-            e["commitment"] += r["commitment"]
-            e["nav"] += r.get("nav") or 0.0
-            e["paid_in"] += r.get("paid_in") or 0.0
-            e["distributed"] += r.get("distributed") or 0.0
-        rows = list(out.values())
-        for e in rows:
-            e["tvpi"] = _ratio(e["distributed"] + e["nav"], e["paid_in"])
-        return sorted(rows, key=lambda e: (e["currency"], str(e[key])))
+            rows.setdefault((r["currency"], str(r.get(key) or "-")), []).append(r)
+        return [{"currency": ccy, key: k, **_totals(rs)} for (ccy, k), rs in sorted(rows.items())]
 
     notes = []
-    if len(by_ccy) > 1:
-        notes.append("Funds in %d currencies: pooled figures are per currency (no FX conversion)." % len(by_ccy))
+    if len(currencies) > 1:
+        notes.append("Funds in %d currencies: pooled figures are per currency (no FX conversion)." % len(currencies))
     return {"funds": funds, "pooled": pooled, "by_strategy": group("strategy"), "by_vintage": group("vintage"),
-            "notes": notes}
+            "notes": notes + _left_out_notes(funds)}
 
 
 # ── Entry point ──────────────────────────────────────────────────────────────
@@ -719,7 +753,7 @@ def run(command, inp):
         elif command == "timeline":
             data = timeline(flows, commitment)
         else:
-            data = pme(flows, inp.get("index") or "SPY", inp.get("prices"), commitment)
+            data = pme(flows, inp.get("index") or HOME_INDEX, inp.get("prices"), commitment)
         if ignored:
             data["ignored_rows"] = ignored
         return data

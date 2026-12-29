@@ -6,15 +6,18 @@
 // Part of the partial-class split of NewsService.cpp.
 
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
 #include "network/http/HttpClient.h"
+#include "services/news/NewsLocalFeeds.h"
 #include "services/news/NewsService.h"
 #include "storage/cache/CacheManager.h"
 #include "storage/repositories/RssFeedRepository.h"
 #include "ui/theme/Theme.h"
 
 #include <QAtomicInt>
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QHash>
 #include <QJsonDocument>
@@ -68,6 +71,8 @@ QVector<RSSFeed> NewsService::default_feeds() {
     // Inquirer (sends Manila wall-clock time labelled +0000, six hours ahead).
     // Checked from a Linux (OpenSSL) and a Windows (Schannel) client: GlobeNewswire
     // and Les Echos answer the Windows TLS fingerprint with a 403 — not listed.
+    // Fetched again on 2026-12-28: Business Daily Africa had moved (404) and FT
+    // Chinese's /rss/news had been frozen since 16 November; both have a new URL.
     // A built-in whose URL changed keeps its id; the old URL is listed in
     // retired_builtin_urls() so source-manager rows that copied it follow.
     const auto F = [](const char* id, const char* name, const char* url, const char* category, const char* region,
@@ -81,14 +86,15 @@ QVector<RSSFeed> NewsService::default_feeds() {
           "en"),
         F("fed-press", "Federal Reserve", "https://www.federalreserve.gov/feeds/press_all.xml", "REGULATORY", "US",
           "FEDERAL RESERVE", 1, "en"),
-        F("fed-speeches", "Federal Reserve Speeches", "https://www.federalreserve.gov/feeds/speeches.xml",
-          "REGULATORY", "US", "FEDERAL RESERVE", 1, "en"),
+        F("fed-speeches", "Federal Reserve Speeches", "https://www.federalreserve.gov/feeds/speeches.xml", "REGULATORY",
+          "US", "FEDERAL RESERVE", 1, "en"),
         F("cftc-press", "CFTC Press Releases", "https://www.cftc.gov/RSS/RSSGP/rssgp.xml", "REGULATORY", "US", "CFTC",
           1, "en"),
         F("eia-today", "EIA Today in Energy", "https://www.eia.gov/rss/todayinenergy.xml", "ENERGY", "US", "EIA", 1,
           "en"),
         F("ecb-press", "ECB Press", "https://www.ecb.europa.eu/rss/press.html", "REGULATORY", "EU", "ECB", 1, "en"),
-        F("boe-news", "Bank of England", "https://www.bankofengland.co.uk/rss/news", "REGULATORY", "UK", "BOE", 1, "en"),
+        F("boe-news", "Bank of England", "https://www.bankofengland.co.uk/rss/news", "REGULATORY", "UK", "BOE", 1,
+          "en"),
         F("boe-speeches", "Bank of England Speeches", "https://www.bankofengland.co.uk/rss/speeches", "REGULATORY",
           "UK", "BOE", 1, "en", false),
         F("boj-news", "Bank of Japan", "https://www.boj.or.jp/en/rss/whatsnew.xml", "REGULATORY", "JAPAN", "BOJ", 1,
@@ -133,8 +139,8 @@ QVector<RSSFeed> NewsService::default_feeds() {
           "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100727362", "MARKETS", "GLOBAL",
           "CNBC", 2, "en"),
         F("cnbc-tech", "CNBC Technology",
-          "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=19854910", "TECH", "US", "CNBC", 2,
-          "en"),
+          "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=19854910", "TECH", "US", "CNBC",
+          2, "en"),
         F("seekingalpha", "Seeking Alpha", "https://seekingalpha.com/market_currents.xml", "MARKETS", "US",
           "SEEKING ALPHA", 2, "en"),
         F("sa-earnings", "Seeking Alpha Earnings", "https://seekingalpha.com/tag/earnings.xml", "EARNINGS", "US",
@@ -167,8 +173,8 @@ QVector<RSSFeed> NewsService::default_feeds() {
           "en"),
         F("bbc-business", "BBC Business", "https://feeds.bbci.co.uk/news/business/rss.xml", "MARKETS", "GLOBAL", "BBC",
           2, "en"),
-        F("aljazeera", "Al Jazeera", "https://www.aljazeera.com/xml/rss/all.xml", "GEOPOLITICS", "GLOBAL",
-          "AL JAZEERA", 2, "en"),
+        F("aljazeera", "Al Jazeera", "https://www.aljazeera.com/xml/rss/all.xml", "GEOPOLITICS", "GLOBAL", "AL JAZEERA",
+          2, "en"),
         F("nyt-world", "NYT World", "https://rss.nytimes.com/services/xml/rss/nyt/World.xml", "GEOPOLITICS", "GLOBAL",
           "NYT", 2, "en"),
         F("guardian-world", "Guardian World", "https://www.theguardian.com/world/rss", "GEOPOLITICS", "GLOBAL",
@@ -217,41 +223,57 @@ QVector<RSSFeed> NewsService::default_feeds() {
           false),
         F("derstandard-wirtschaft", "Der Standard Wirtschaft", "https://www.derstandard.at/rss/wirtschaft", "ECONOMIC",
           "EU", "DER STANDARD", 2, "de", false),
-        F("lemonde-eco", "Le Monde \xc3\x89" "conomie", "https://www.lemonde.fr/economie/rss_full.xml", "ECONOMIC", "EU",
-          "LE MONDE", 2, "fr"),
-        F("figaro-eco", "Le Figaro \xc3\x89" "conomie", "https://www.lefigaro.fr/rss/figaro_economie.xml", "ECONOMIC",
-          "EU", "LE FIGARO", 2, "fr", false),
-        F("bfm-eco", "BFM \xc3\x89" "conomie", "https://www.bfmtv.com/rss/economie/", "MARKETS", "EU", "BFM", 2, "fr",
-          false),
+        F("lemonde-eco",
+          "Le Monde \xc3\x89"
+          "conomie",
+          "https://www.lemonde.fr/economie/rss_full.xml", "ECONOMIC", "EU", "LE MONDE", 2, "fr"),
+        F("figaro-eco",
+          "Le Figaro \xc3\x89"
+          "conomie",
+          "https://www.lefigaro.fr/rss/figaro_economie.xml", "ECONOMIC", "EU", "LE FIGARO", 2, "fr", false),
+        F("bfm-eco",
+          "BFM \xc3\x89"
+          "conomie",
+          "https://www.bfmtv.com/rss/economie/", "MARKETS", "EU", "BFM", 2, "fr", false),
         F("expansion-mercados", "Expansi\xc3\xb3n Mercados", "https://e00-expansion.uecdn.es/rss/mercados.xml",
           "MARKETS", "EU", "EXPANSI\xc3\x93N", 2, "es"),
-        F("cincodias", "Cinco D\xc3\xad" "as", "https://feeds.elpais.com/mrss-s/pages/ep/site/cincodias.elpais.com/portada",
-          "MARKETS", "EU", "CINCO D\xc3\x8d" "AS", 2, "es", false),
+        F("cincodias",
+          "Cinco D\xc3\xad"
+          "as",
+          "https://feeds.elpais.com/mrss-s/pages/ep/site/cincodias.elpais.com/portada", "MARKETS", "EU",
+          "CINCO D\xc3\x8d"
+          "AS",
+          2, "es", false),
         F("sole24-finanza", "Il Sole 24 Ore Finanza", "https://www.ilsole24ore.com/rss/finanza.xml", "MARKETS", "EU",
           "IL SOLE 24 ORE", 2, "it"),
         F("ansa-economia", "ANSA Economia", "https://www.ansa.it/sito/notizie/economia/economia_rss.xml", "ECONOMIC",
           "EU", "ANSA", 2, "it", false),
         F("nos-economie", "NOS Economie", "https://feeds.nos.nl/nosnieuwseconomie", "ECONOMIC", "EU", "NOS", 2, "nl"),
         F("fd-nl", "Het Financieele Dagblad", "https://fd.nl/?rss", "MARKETS", "EU", "FD", 2, "nl", false),
-        F("negocios-pt", "Jornal de Neg\xc3\xb3" "cios", "https://www.jornaldenegocios.pt/rss", "MARKETS", "EU",
-          "NEG\xc3\x93" "CIOS", 2, "pt", false),
+        F("negocios-pt",
+          "Jornal de Neg\xc3\xb3"
+          "cios",
+          "https://www.jornaldenegocios.pt/rss", "MARKETS", "EU",
+          "NEG\xc3\x93"
+          "CIOS",
+          2, "pt", false),
         F("hbl-fi", "Hufvudstadsbladet", "https://www.hbl.fi/rss/", "GEOPOLITICS", "EU", "HBL", 3, "sv", false),
 
         // ── Asia-Pacific ───────────────────────────────────────────────────
         F("scmp", "South China Morning Post", "https://www.scmp.com/rss/91/feed/", "GEOPOLITICS", "CHINA", "SCMP", 2,
           "en"),
         F("scmp-business", "SCMP Business", "https://www.scmp.com/rss/92/feed/", "MARKETS", "CHINA", "SCMP", 2, "en"),
-        F("ftchinese", "FT\xe4\xb8\xad\xe6\x96\x87\xe7\xbd\x91", "https://www.ftchinese.com/rss/news", "MARKETS", "CHINA",
-          "FT\xe4\xb8\xad\xe6\x96\x87\xe7\xbd\x91", 2, "zh"),
-        F("bbc-zhongwen", "BBC \xe4\xb8\xad\xe6\x96\x87", "https://feeds.bbci.co.uk/zhongwen/simp/rss.xml", "GEOPOLITICS",
-          "CHINA", "BBC \xe4\xb8\xad\xe6\x96\x87", 2, "zh", false),
+        F("ftchinese", "FT\xe4\xb8\xad\xe6\x96\x87\xe7\xbd\x91", "https://www.ftchinese.com/rss/feed", "MARKETS",
+          "CHINA", "FT\xe4\xb8\xad\xe6\x96\x87\xe7\xbd\x91", 2, "zh"),
+        F("bbc-zhongwen", "BBC \xe4\xb8\xad\xe6\x96\x87", "https://feeds.bbci.co.uk/zhongwen/simp/rss.xml",
+          "GEOPOLITICS", "CHINA", "BBC \xe4\xb8\xad\xe6\x96\x87", 2, "zh", false),
         F("dw-zh", "DW \xe4\xb8\xad\xe6\x96\x87", "https://rss.dw.com/xml/rss-chi-all", "GEOPOLITICS", "CHINA",
           "DW \xe4\xb8\xad\xe6\x96\x87", 2, "zh", false),
         F("taipeitimes", "Taipei Times", "https://www.taipeitimes.com/xml/index.rss", "GEOPOLITICS", "ASIA",
           "TAIPEI TIMES", 2, "en"),
         F("asiatimes", "Asia Times", "https://asiatimes.com/feed/", "GEOPOLITICS", "ASIA", "ASIA TIMES", 3, "en"),
-        F("japantimes", "The Japan Times", "https://www.japantimes.co.jp/feed/", "GEOPOLITICS", "JAPAN",
-          "JAPAN TIMES", 2, "en"),
+        F("japantimes", "The Japan Times", "https://www.japantimes.co.jp/feed/", "GEOPOLITICS", "JAPAN", "JAPAN TIMES",
+          2, "en"),
         F("toyokeizai", "\xe6\x9d\xb1\xe6\xb4\x8b\xe7\xb5\x8c\xe6\xb8\x88", "https://toyokeizai.net/list/feed/rss",
           "ECONOMIC", "JAPAN", "\xe6\x9d\xb1\xe6\xb4\x8b\xe7\xb5\x8c\xe6\xb8\x88", 2, "ja"),
         F("itmedia-business", "ITmedia \xe3\x83\x93\xe3\x82\xb8\xe3\x83\x8d\xe3\x82\xb9",
@@ -282,9 +304,11 @@ QVector<RSSFeed> NewsService::default_feeds() {
           "INDIA", "BUSINESS STANDARD", 2, "en"),
         F("bs-economy", "Business Standard Economy", "https://www.business-standard.com/rss/economy-102.rss",
           "ECONOMIC", "INDIA", "BUSINESS STANDARD", 2, "en"),
-        F("businessline-markets", "BusinessLine Markets", "https://www.thehindubusinessline.com/markets/feeder/default.rss",
-          "MARKETS", "INDIA", "BUSINESSLINE", 2, "en"),
-        F("amarujala-business", "\xe0\xa4\x85\xe0\xa4\xae\xe0\xa4\xb0 \xe0\xa4\x89\xe0\xa4\x9c\xe0\xa4\xbe\xe0\xa4\xb2\xe0\xa4\xbe",
+        F("businessline-markets", "BusinessLine Markets",
+          "https://www.thehindubusinessline.com/markets/feeder/default.rss", "MARKETS", "INDIA", "BUSINESSLINE", 2,
+          "en"),
+        F("amarujala-business",
+          "\xe0\xa4\x85\xe0\xa4\xae\xe0\xa4\xb0 \xe0\xa4\x89\xe0\xa4\x9c\xe0\xa4\xbe\xe0\xa4\xb2\xe0\xa4\xbe",
           "https://www.amarujala.com/rss/business.xml", "ECONOMIC", "INDIA", "AMAR UJALA", 3, "hi", false),
         F("channel-news-asia", "CNA Business",
           "https://www.channelnewsasia.com/api/v1/rss-outbound-feed?_format=xml&category=6936", "MARKETS", "SEA", "CNA",
@@ -307,8 +331,9 @@ QVector<RSSFeed> NewsService::default_feeds() {
         F("rnz-business", "RNZ Business", "https://www.rnz.co.nz/rss/business.xml", "MARKETS", "ANZ", "RNZ", 2, "en"),
 
         // ── Latin America ──────────────────────────────────────────────────
-        F("bloomberglinea", "Bloomberg L\xc3\xadnea", "https://www.bloomberglinea.com/arc/outboundfeeds/rss/?outputType=xml",
-          "MARKETS", "LATAM", "BLOOMBERG L\xc3\x8dNEA", 2, "es"),
+        F("bloomberglinea", "Bloomberg L\xc3\xadnea",
+          "https://www.bloomberglinea.com/arc/outboundfeeds/rss/?outputType=xml", "MARKETS", "LATAM",
+          "BLOOMBERG L\xc3\x8dNEA", 2, "es"),
         F("elfinanciero-mx", "El Financiero", "https://www.elfinanciero.com.mx/arc/outboundfeeds/rss/?outputType=xml",
           "MARKETS", "LATAM", "EL FINANCIERO", 2, "es"),
         F("folha-mercado", "Folha Mercado", "https://feeds.folha.uol.com.br/mercado/rss091.xml", "MARKETS", "LATAM",
@@ -316,9 +341,11 @@ QVector<RSSFeed> NewsService::default_feeds() {
         F("infomoney", "InfoMoney", "https://www.infomoney.com.br/feed/", "MARKETS", "LATAM", "INFOMONEY", 2, "pt",
           false),
         F("estadao-economia", "Estad\xc3\xa3o Economia",
-          "https://www.estadao.com.br/arc/outboundfeeds/feeds/rss/sections/economia/", "ECONOMIC", "LATAM", "ESTAD\xc3\x83O",
-          2, "pt", false),
-        F("lanacion-economia", "La Naci\xc3\xb3n Econom\xc3\xad" "a",
+          "https://www.estadao.com.br/arc/outboundfeeds/feeds/rss/sections/economia/", "ECONOMIC", "LATAM",
+          "ESTAD\xc3\x83O", 2, "pt", false),
+        F("lanacion-economia",
+          "La Naci\xc3\xb3n Econom\xc3\xad"
+          "a",
           "https://www.lanacion.com.ar/arc/outboundfeeds/rss/category/economia/?outputType=xml", "ECONOMIC", "LATAM",
           "LA NACI\xc3\x93N", 2, "es"),
         F("df-cl", "Diario Financiero", "https://www.df.cl/noticias/site/list/port/rss.xml", "MARKETS", "LATAM",
@@ -342,39 +369,43 @@ QVector<RSSFeed> NewsService::default_feeds() {
         F("thenational-biz", "The National Business",
           "https://www.thenationalnews.com/arc/outboundfeeds/rss/category/business/?outputType=xml", "MARKETS", "MENA",
           "THE NATIONAL", 2, "en"),
-        F("globes-en", "Globes", "https://www.globes.co.il/webservice/rss/rssfeeder.asmx/FeederNode?iID=1725", "MARKETS",
-          "MENA", "GLOBES", 2, "en"),
+        F("globes-en", "Globes", "https://www.globes.co.il/webservice/rss/rssfeeder.asmx/FeederNode?iID=1725",
+          "MARKETS", "MENA", "GLOBES", 2, "en"),
         F("dailysabah-biz", "Daily Sabah Business", "https://www.dailysabah.com/rss/business", "MARKETS", "MENA",
           "DAILY SABAH", 2, "en"),
         F("bbc-arabic", "BBC Arabic", "https://feeds.bbci.co.uk/arabic/rss.xml", "GEOPOLITICS", "MENA", "BBC ARABIC", 2,
           "ar", false),
 
         // ── Africa ─────────────────────────────────────────────────────────
-        F("allafrica-business", "allAfrica Business", "https://allafrica.com/tools/headlines/rdf/business/headlines.rdf",
-          "ECONOMIC", "AFRICA", "ALLAFRICA", 2, "en"),
-        F("moneyweb", "Moneyweb", "https://www.moneyweb.co.za/feed/", "MARKETS", "AFRICA", "MONEYWEB", 2, "en"),
-        F("nairametrics", "Nairametrics", "https://nairametrics.com/feed/", "MARKETS", "AFRICA", "NAIRAMETRICS", 2, "en"),
-        F("businessday-ng", "BusinessDay Nigeria", "https://businessday.ng/feed/", "MARKETS", "AFRICA", "BUSINESSDAY", 2,
+        F("allafrica-business", "allAfrica Business",
+          "https://allafrica.com/tools/headlines/rdf/business/headlines.rdf", "ECONOMIC", "AFRICA", "ALLAFRICA", 2,
           "en"),
-        F("businessdaily-ke", "Business Daily Africa", "https://www.businessdailyafrica.com/service/rss/bd/1939132/feed.rss",
-          "MARKETS", "AFRICA", "BUSINESS DAILY", 2, "en"),
+        F("moneyweb", "Moneyweb", "https://www.moneyweb.co.za/feed/", "MARKETS", "AFRICA", "MONEYWEB", 2, "en"),
+        F("nairametrics", "Nairametrics", "https://nairametrics.com/feed/", "MARKETS", "AFRICA", "NAIRAMETRICS", 2,
+          "en"),
+        F("businessday-ng", "BusinessDay Nigeria", "https://businessday.ng/feed/", "MARKETS", "AFRICA", "BUSINESSDAY",
+          2, "en"),
+        F("businessdaily-ke", "Business Daily Africa", "https://www.businessdailyafrica.com/bd/rss.xml", "MARKETS",
+          "AFRICA", "BUSINESS DAILY", 2, "en"),
         F("techcabal", "TechCabal", "https://techcabal.com/feed/", "TECH", "AFRICA", "TECHCABAL", 3, "en", false),
         F("jeuneafrique", "Jeune Afrique", "https://www.jeuneafrique.com/feed/", "GEOPOLITICS", "AFRICA",
           "JEUNE AFRIQUE", 2, "fr", false),
 
         // ── Russia / CIS ───────────────────────────────────────────────────
-        F("rbc-ru", "RBC", "https://rssexport.rbc.ru/rbcnews/news/30/full.rss", "MARKETS", "CIS", "RBC", 2, "ru", false),
+        F("rbc-ru", "RBC", "https://rssexport.rbc.ru/rbcnews/news/30/full.rss", "MARKETS", "CIS", "RBC", 2, "ru",
+          false),
         F("kommersant-eco", "Kommersant Economics", "https://www.kommersant.ru/rss/section-economics.xml", "ECONOMIC",
           "CIS", "KOMMERSANT", 2, "ru", false),
 
         // ── Tier 3 — Macro / analysis / commodities ────────────────────────
-        F("zero-hedge", "ZeroHedge", "https://feeds.feedburner.com/zerohedge/feed", "ECONOMIC", "GLOBAL", "ZEROHEDGE", 3,
-          "en"),
+        F("zero-hedge", "ZeroHedge", "https://feeds.feedburner.com/zerohedge/feed", "ECONOMIC", "GLOBAL", "ZEROHEDGE",
+          3, "en"),
         F("wolfstreet", "Wolf Street", "https://wolfstreet.com/feed/", "ECONOMIC", "US", "WOLF STREET", 3, "en"),
         F("hellenic-shipping", "Hellenic Shipping News", "https://www.hellenicshippingnews.com/feed/", "ENERGY",
           "GLOBAL", "HELLENIC SHIPPING NEWS", 3, "en"),
         // (defenseone.com/rss/ returns 404 — endpoint discontinued.)
-        F("bellingcat", "Bellingcat", "https://www.bellingcat.com/feed/", "GEOPOLITICS", "GLOBAL", "BELLINGCAT", 3, "en"),
+        F("bellingcat", "Bellingcat", "https://www.bellingcat.com/feed/", "GEOPOLITICS", "GLOBAL", "BELLINGCAT", 3,
+          "en"),
         F("arstechnica", "Ars Technica", "https://feeds.arstechnica.com/arstechnica/index", "TECH", "GLOBAL",
           "ARS TECHNICA", 3, "en"),
         F("theverge", "The Verge", "https://www.theverge.com/rss/index.xml", "TECH", "GLOBAL", "THE VERGE", 3, "en"),
@@ -391,6 +422,7 @@ QVector<RSSFeed> NewsService::default_feeds() {
         F("marginal-rev", "Marginal Revolution", "https://marginalrevolution.com/feed", "ECONOMIC", "GLOBAL",
           "MARGINAL REVOLUTION", 4, "en"),
     };
+    add_local_feeds(feeds, core::market::home_market().country);
     // The RBI writes Indian wall-clock times with no zone ("Mon, 16 Nov 2026
     // 12:05:00"); read as UTC they sat 5.5 h in the future.
     for (auto& f : feeds)
@@ -418,6 +450,8 @@ const QHash<QString, QStringList>& NewsService::retired_builtin_urls() {
         {"portafolio-co", {"https://www.portafolio.co/rss/economia"}},
         {"kommersant-eco", {"https://www.kommersant.ru/RSS/section-economics.xml"}},
         {"carbon-brief", {"https://www.carbonbrief.org/feed/"}},
+        {"ftchinese", {"https://www.ftchinese.com/rss/news"}},
+        {"businessdaily-ke", {"https://www.businessdailyafrica.com/service/rss/bd/1939132/feed.rss"}},
     };
     return urls;
 }
@@ -460,6 +494,84 @@ QString impact_string(Impact i) {
             return "LOW";
     }
     return "LOW";
+}
+
+QString news_label(const QString& code) {
+    static const char* const kNames[] = {
+        QT_TRANSLATE_NOOP("NewsLabels", "ALL"),
+        QT_TRANSLATE_NOOP("NewsLabels", "FLASH"),
+        QT_TRANSLATE_NOOP("NewsLabels", "URGENT"),
+        QT_TRANSLATE_NOOP("NewsLabels", "BREAKING"),
+        QT_TRANSLATE_NOOP("NewsLabels", "ROUTINE"),
+        QT_TRANSLATE_NOOP("NewsLabels", "BULLISH"),
+        QT_TRANSLATE_NOOP("NewsLabels", "BEARISH"),
+        QT_TRANSLATE_NOOP("NewsLabels", "NEUTRAL"),
+        QT_TRANSLATE_NOOP("NewsLabels", "CRITICAL"),
+        QT_TRANSLATE_NOOP("NewsLabels", "HIGH"),
+        QT_TRANSLATE_NOOP("NewsLabels", "MEDIUM"),
+        QT_TRANSLATE_NOOP("NewsLabels", "MODERATE"),
+        QT_TRANSLATE_NOOP("NewsLabels", "LOW"),
+        QT_TRANSLATE_NOOP("NewsLabels", "INFO"),
+        QT_TRANSLATE_NOOP("NewsLabels", "NONE"),
+        QT_TRANSLATE_NOOP("NewsLabels", "MARKETS"),
+        QT_TRANSLATE_NOOP("NewsLabels", "GEOPOLITICS"),
+        QT_TRANSLATE_NOOP("NewsLabels", "CRYPTO"),
+        QT_TRANSLATE_NOOP("NewsLabels", "EARNINGS"),
+        QT_TRANSLATE_NOOP("NewsLabels", "ECONOMIC"),
+        QT_TRANSLATE_NOOP("NewsLabels", "ENERGY"),
+        QT_TRANSLATE_NOOP("NewsLabels", "TECH"),
+        QT_TRANSLATE_NOOP("NewsLabels", "DEFENSE"),
+        QT_TRANSLATE_NOOP("NewsLabels", "REGULATORY"),
+        QT_TRANSLATE_NOOP("NewsLabels", "GENERAL"),
+        QT_TRANSLATE_NOOP("NewsLabels", "FINANCE"),
+        QT_TRANSLATE_NOOP("NewsLabels", "MACRO"),
+        QT_TRANSLATE_NOOP("NewsLabels", "RATES"),
+        QT_TRANSLATE_NOOP("NewsLabels", "M&A"),
+        QT_TRANSLATE_NOOP("NewsLabels", "RATING"),
+        QT_TRANSLATE_NOOP("NewsLabels", "CORPORATE"),
+        QT_TRANSLATE_NOOP("NewsLabels", "POLICY"),
+        QT_TRANSLATE_NOOP("NewsLabels", "LEGAL"),
+        QT_TRANSLATE_NOOP("NewsLabels", "US"),
+        QT_TRANSLATE_NOOP("NewsLabels", "CANADA"),
+        QT_TRANSLATE_NOOP("NewsLabels", "UK"),
+        QT_TRANSLATE_NOOP("NewsLabels", "EU"),
+        QT_TRANSLATE_NOOP("NewsLabels", "EUROPE"),
+        QT_TRANSLATE_NOOP("NewsLabels", "ASIA"),
+        QT_TRANSLATE_NOOP("NewsLabels", "ASIA-PAC"),
+        QT_TRANSLATE_NOOP("NewsLabels", "CHINA"),
+        QT_TRANSLATE_NOOP("NewsLabels", "JAPAN"),
+        QT_TRANSLATE_NOOP("NewsLabels", "KOREA"),
+        QT_TRANSLATE_NOOP("NewsLabels", "INDIA"),
+        QT_TRANSLATE_NOOP("NewsLabels", "LATAM"),
+        QT_TRANSLATE_NOOP("NewsLabels", "MENA"),
+        QT_TRANSLATE_NOOP("NewsLabels", "AFRICA"),
+        QT_TRANSLATE_NOOP("NewsLabels", "GLOBAL"),
+        QT_TRANSLATE_NOOP("NewsLabels", "general"),
+        QT_TRANSLATE_NOOP("NewsLabels", "conflict"),
+        QT_TRANSLATE_NOOP("NewsLabels", "cyber"),
+        QT_TRANSLATE_NOOP("NewsLabels", "natural"),
+        QT_TRANSLATE_NOOP("NewsLabels", "market"),
+        QT_TRANSLATE_NOOP("NewsLabels", "regulatory"),
+        QT_TRANSLATE_NOOP("NewsLabels", "positive"),
+        QT_TRANSLATE_NOOP("NewsLabels", "negative"),
+        QT_TRANSLATE_NOOP("NewsLabels", "neutral"),
+        QT_TRANSLATE_NOOP("NewsLabels", "mixed"),
+        QT_TRANSLATE_NOOP("NewsLabels", "moderate positive"),
+        QT_TRANSLATE_NOOP("NewsLabels", "moderate negative"),
+        QT_TRANSLATE_NOOP("NewsLabels", "strong positive"),
+        QT_TRANSLATE_NOOP("NewsLabels", "strong negative"),
+    };
+    // Region codes that say little by themselves.
+    if (code == QLatin1String("SEA"))
+        return QCoreApplication::translate("NewsLabels", "SE ASIA");
+    if (code == QLatin1String("ANZ"))
+        return QCoreApplication::translate("NewsLabels", "AUS / NZ");
+    if (code == QLatin1String("CIS"))
+        return QCoreApplication::translate("NewsLabels", "RUSSIA / CIS");
+    for (const char* name : kNames)
+        if (code == QLatin1String(name))
+            return QCoreApplication::translate("NewsLabels", name);
+    return code;
 }
 
 // The *_color() helpers return the active theme's token values, read on every

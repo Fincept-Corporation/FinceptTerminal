@@ -7,13 +7,13 @@
 // and a template catalogue (verticals, straddles, strangles, butterflies, condors,
 // calendars, diagonals, ratios, collars, covered calls, protective puts).
 //
-// It is independent of the F&O tab's broker-chain StrategyAnalytics (single expiry,
-// lot sizes, broker tokens), which stays untouched.
+// It knows nothing of brokers: the F&O tab's StrategyAnalytics puts lots, lot sizes and
+// chain quotes into these terms.
 //
 // Model and assumptions (shown to the user):
 //   * every option leg is valued with Black-Scholes-Merton (European) at its own
-//     implied volatility, rate r and dividend yield q; at and after its expiry a
-//     leg is worth its intrinsic value;
+//     implied volatility and the rate and dividend yield of its own expiry; at and
+//     after its expiry a leg is worth its intrinsic value;
 //   * "at expiry" means at the FIRST option expiry of the strategy; legs expiring
 //     later are valued with the model at that date;
 //   * probability of profit: the underlying at that date is lognormal under the
@@ -43,11 +43,26 @@ struct Leg {
     int expiry_index = -1;   ///< caller's expiry slot (UI); not used by the maths
 };
 
+/// Rate and dividend yield (carry) from now to one expiry: continuous, per year.
+struct Term {
+    double years = 0;
+    double r = 0;
+    double q = 0;
+};
+
 struct Market {
     double spot = 100;
     double r = 0.04; ///< continuous
     double q = 0.0;  ///< continuous dividend yield
+    /// What a chain implies for each expiry, ascending; empty = r and q for every leg. A leg is only worth its
+    /// quote with the figures of its own expiry: one dividend is a large yield over four days and a small one
+    /// over a month.
+    std::vector<Term> terms{};
 };
+
+/// Rate and carry for the time from `t` to `T` (years after the valuation): what the terms to `T` leave once
+/// those to `t` have passed.
+Term term_between(const Market& m, double t, double T);
 
 struct Spec {
     std::vector<Leg> legs;
@@ -56,8 +71,8 @@ struct Spec {
 
 /// Units a leg moves P&L by per 1.00 of its price (contracts × multiplier; shares).
 double leg_units(const Leg& leg, double multiplier);
-/// Value per share of a leg at spot `S`, `t` years after valuation, with a vol shift.
-double leg_value(const Leg& leg, double S, double t, double r, double q, double vol_shift = 0.0);
+/// Value per share of a leg at spot `S`, `t` years after valuation, with volatility and rate shifted.
+double leg_value(const Leg& leg, const Market& m, double S, double t, double vol_shift = 0.0, double rate_shift = 0.0);
 
 /// Positive = net debit paid, negative = net credit received (whole position).
 double net_premium(const Spec& spec);
@@ -79,9 +94,13 @@ struct PayoffPoint {
 std::vector<PayoffPoint> payoff_curve(const Spec& spec, const Market& m, double s_lo, double s_hi, int n,
                                       double t_target);
 
-/// Spots where the P&L at the first expiry is zero, refined by bisection on the
-/// exact function, ascending, within [s_lo, s_hi].
+/// Spots where the P&L at the first expiry reaches or leaves zero, refined by bisection
+/// on the exact function, ascending, within [s_lo, s_hi]. The strikes are always on the
+/// search grid, so the two breakevens of a narrow butterfly are both found; of a range
+/// where the P&L is zero throughout, its ends.
 std::vector<double> breakevens(const Spec& spec, const Market& m, double s_lo, double s_hi);
+/// All of them, from a spot of zero up.
+std::vector<double> breakevens(const Spec& spec, const Market& m);
 
 struct Extremes {
     double max_profit = 0;
@@ -96,8 +115,8 @@ struct Extremes {
 /// beyond every strike, with the upside tail decided by the position's slope.
 Extremes extremes(const Spec& spec, const Market& m);
 
-/// Probability that the P&L at the first expiry is positive, S lognormal with drift
-/// r − q and volatility `sigma` over that horizon. Also the expected P&L.
+/// Probability that the P&L at the first expiry is positive, S lognormal with the drift
+/// r − q to that expiry and volatility `sigma` over that horizon. Also the expected P&L.
 struct Probability {
     double pop = 0;          ///< [0, 1]
     double expected_pnl = 0; ///< under the same measure (undiscounted)

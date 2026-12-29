@@ -7,6 +7,7 @@
 #include "services/news/NewsClusterService.h"
 #include "services/news/NewsMonitorService.h"
 #include "services/news/NewsService.h"
+#include "services/news/NewsVolumeBaseline.h"
 #include "storage/repositories/NewsAnalyticsRepository.h"
 
 #include <QHBoxLayout>
@@ -122,6 +123,7 @@ class NewsScreen : public QWidget, public IStatefulScreen, public IGroupLinked, 
     void fold_into_stored();
     bool has_any_articles() const { return !all_articles_.isEmpty() || !stored_articles_.isEmpty(); }
     void update_ui_from_filtered(const std::shared_ptr<const NewsFilterResult>& result);
+    /// Show the monitors and their matches in the current list (NewsRuleService notifies).
     void update_monitors();
     /// Volume spikes per category: the last hour against the persisted hourly
     /// history (news_volume_hourly, 7 days). Needs 24 observed hours.
@@ -165,15 +167,11 @@ class NewsScreen : public QWidget, public IStatefulScreen, public IGroupLinked, 
     /// tickers of the current filter, while the screen is visible.
     void subscribe_ticker_info(const QStringList& symbols);
 
-    // Saved searches & alerts
-    void load_saved_searches();
+    // Saved searches & alerts (NewsRuleService keeps them and notifies)
     void show_saved_menu();
     void save_current_search();
     void apply_saved_search(const fincept::NewsSavedSearchRow& row);
     void delete_saved_search(const QString& id);
-    /// Fire saved-search alerts (ticker / tone threshold / volume spike) for fresh
-    /// articles, honouring each alert's quiet hours.
-    void check_saved_alerts(const QVector<QPair<QString, double>>& deviations);
     QVariantMap current_filter_state() const;
     void apply_filter_state(const QVariantMap& state);
 
@@ -258,12 +256,10 @@ class NewsScreen : public QWidget, public IStatefulScreen, public IGroupLinked, 
     static constexpr int PAGE_SIZE = 50;
 
     // Volume baselines (persisted hourly history, see compute_deviations()).
-    QHash<QString, services::news_analytics::Baseline> baselines_;
-    int baseline_observed_hours_ = 0;
+    services::NewsVolumeBaselines baselines_;
     qint64 baseline_loaded_at_ = 0;
     bool baseline_loading_ = false;
     static constexpr qint64 kBaselineReloadSec = 600;
-    static constexpr int kBaselineMinHours = 24;
     QVector<QPair<QString, double>> last_deviations_;
 
     // Earnings / sector of mentioned tickers (market:info).
@@ -272,13 +268,8 @@ class NewsScreen : public QWidget, public IStatefulScreen, public IGroupLinked, 
     QSet<QString> info_subscribed_;
     static constexpr int kEarningsHorizonDays = 14;
 
-    // Saved searches
-    QVector<fincept::NewsSavedSearchRow> saved_searches_;
-    QSet<QString> notified_alerts_;
-
     // Notification dedup
     QSet<QString> notified_breaking_;
-    QSet<QString> notified_monitors_;
     QSet<QString> notified_deviations_;
     QSet<QString> notified_flash_;
 

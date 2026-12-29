@@ -163,10 +163,10 @@ QWidget* AlgoTradingScreen::ensure_panel(int index) {
             // and switches to ALERTS (which builds that panel if needed).
             connect(scanner_, &ScannerPanel::create_alert_requested, this,
                     [this](const QJsonArray& conds, const QString& logic, const QStringList& syms,
-                           const QString& tf, const QString& ds, const QString& acct) {
+                           const QString& exchange, const QString& tf, const QString& ds, const QString& acct) {
                         on_tab_changed(3);
                         if (alerts_)
-                            alerts_->prefill(conds, logic, syms, tf, ds, acct);
+                            alerts_->prefill(conds, logic, syms, exchange, tf, ds, acct);
                     });
             // A scanner result → the Builder with that symbol as the backtest instrument.
             connect(scanner_, &ScannerPanel::symbol_activated, this, [this](const QString& symbol) {

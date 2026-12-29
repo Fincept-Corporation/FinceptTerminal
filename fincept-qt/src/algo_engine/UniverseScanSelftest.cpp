@@ -2,7 +2,7 @@
 #include "algo_engine/UniverseScanSelftest.h"
 
 #include "algo_engine/ConditionEvaluator.h"
-#include "algo_engine/RealtimeScanRunner.h"
+#include "algo_engine/ScanRules.h"
 
 #include <QJsonArray>
 #include <QJsonObject>
@@ -31,7 +31,7 @@ int run_universe_scan_selftest() {
 
     std::printf("universe-scan selftest:\n");
 
-    // 1. required_bars: a pure price condition needs only the floor (2).
+    // 1. bars_needed: a pure price condition needs only the floor (2).
     {
         QJsonArray conds;
         QJsonObject c;
@@ -39,10 +39,10 @@ int run_universe_scan_selftest() {
         c["operator"] = ">";
         c["value"] = 100.0;
         conds.append(c);
-        check(RealtimeScanRunner::required_bars(conds) == 2, "required_bars(CLOSE>100) == 2");
+        check(scan::bars_needed(conds) == 2, "bars_needed(CLOSE>100) == 2");
     }
 
-    // 2. required_bars: SMA(200) needs >= 200 bars.
+    // 2. bars_needed: SMA(200) needs >= 200 bars.
     {
         QJsonArray conds;
         QJsonObject c, p;
@@ -52,7 +52,7 @@ int run_universe_scan_selftest() {
         c["operator"] = ">";
         c["value"] = 0.0;
         conds.append(c);
-        check(RealtimeScanRunner::required_bars(conds) >= 200, "required_bars(SMA200) >= 200");
+        check(scan::bars_needed(conds) >= 200, "bars_needed(SMA200) >= 200");
     }
 
     // 3. evaluate_group fires on a CLOSE-crosses-above window (99 -> 101).

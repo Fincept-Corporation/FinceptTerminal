@@ -32,6 +32,8 @@ class LoadingSkeleton;
 
 namespace fincept::screens {
 
+class TradeDependencePanel;
+
 /// One bilateral trade partner of the selected reporting country. Values are USD millions.
 struct TradePartner {
     QString name;
@@ -45,7 +47,7 @@ struct TradePartner {
 /// Trade Flow visualization.
 /// Chord diagram showing bilateral trade flows + partner ranking table. Data is the
 /// reporter's annual merchandise trade by partner from UN Comtrade (via
-/// EconomicsService); a small static US snapshot is shown only until/unless the
+/// EconomicsService); a copy of the US figures of 2024 is shown only when the
 /// live fetch for that selection is unavailable.
 class TradeVizScreen : public QWidget, public IStatefulScreen, public ISectionLinked {
     Q_OBJECT
@@ -94,13 +96,13 @@ class TradeVizScreen : public QWidget, public IStatefulScreen, public ISectionLi
     void show_no_records(const QString& title);
     void on_econ_result(const QString& request_id, const fincept::services::EconomicsResult& result);
     // Show `all` (any order) as the current dataset and repaint chord + table.
-    // `illustrative` marks the static offline snapshot: labelled above the table
+    // `stored_copy` marks the figures kept in the app: labelled above the table
     // as well as on the chord, and never exported as if it were data.
-    void set_dataset(const QVector<TradePartner>& all, const QString& note, bool illustrative = false);
+    void set_dataset(const QVector<TradePartner>& all, const QString& note, bool stored_copy = false);
     // No dataset to draw (loading / error / empty): clear both views and tell the user why.
     void show_message(const QString& note, const QString& message);
-    // Static US snapshot, used only when live data for the US/2024 selection is unavailable.
-    void show_static_fallback(const QString& why);
+    // The US figures for 2024 kept in the app, shown only when UN Comtrade cannot be reached for them.
+    void show_stored_copy(const QString& why);
     // Re-sort the current dataset by the "Order by" filter and repaint chord + table.
     void rebuild_views();
     void export_csv();
@@ -116,6 +118,7 @@ class TradeVizScreen : public QWidget, public IStatefulScreen, public ISectionLi
     QToolButton* prev_year_btn_ = nullptr;
     QToolButton* next_year_btn_ = nullptr;
     QPushButton* export_btn_ = nullptr;
+    QPushButton* dependence_btn_ = nullptr;
 
     // Text-bearing widgets cached for retranslateUi.
     QList<QLabel*> tab_labels_; // Table (the active view)
@@ -132,10 +135,13 @@ class TradeVizScreen : public QWidget, public IStatefulScreen, public ISectionLi
     QString loading_key_;                  // key of the request in flight (empty when idle)
     QHash<QString, QJsonArray> flow_rows_; // "X" / "M" rows received for loading_key_
     QString dataset_note_;                 // provenance line for the chord widget + table
-    bool illustrative_ = false;            // current dataset is the static snapshot
+    bool stored_copy_ = false;             // current dataset is the copy kept in the app
     QLabel* source_note_ = nullptr;        // provenance line above the partner table
     QString empty_message_;                // chord centre text while partners_ is empty
-    QStackedWidget* body_stack_ = nullptr; // 0 chord + table, 1 loading skeleton, 2 designed state
+    QStackedWidget* body_stack_ = nullptr; // 0 views_, 1 loading skeleton, 2 designed state
+    QStackedWidget* views_ = nullptr;      // the dataset: 0 chord + table, 1 dependence_
+    TradeDependencePanel* dependence_ = nullptr;
+    void feed_dependence();
     fincept::ui::LoadingSkeleton* loading_ = nullptr;
     fincept::ui::EmptyState* state_ = nullptr;
     QString state_action_;                 // what the state's primary button does: "retry" | "prev_year"

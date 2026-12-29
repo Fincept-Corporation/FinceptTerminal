@@ -1,11 +1,12 @@
 #include "screens/crypto_center/HoldingsBar.h"
-#include "screens/crypto_center/CryptoCenterText.h"
 
 #include "core/logging/Logger.h"
 #include "datahub/DataHub.h"
+#include "screens/crypto_center/CryptoCenterText.h"
 #include "services/markets/FxRateService.h"
 #include "services/wallet/WalletService.h"
 #include "services/wallet/WalletTypes.h"
+#include "services/wallet/WalletWorth.h"
 #include "storage/secure/SecureStorage.h"
 #include "ui/formatting/FormatWidgets.h"
 #include "ui/formatting/NumberFormat.h"
@@ -30,7 +31,7 @@ namespace fincept::screens {
 
 namespace {
 
-constexpr qint64 kStaleThresholdMs = 90 * 1000;
+constexpr qint64 kStaleThresholdMs = 90LL * 1000;
 constexpr int kStalenessTickMs = 5 * 1000;
 
 using fincept::screens::crypto_center_text::font_stack; // CryptoCenterText.h (one definition)
@@ -374,39 +375,11 @@ void HoldingsBar::on_price_update(const QString& mint, const QVariant& v) {
 }
 
 void HoldingsBar::recompute_total() {
-    double total = 0.0;
-    int unpriced = 0;
-    bool any_known = false;
-
-    // SOL
-    const auto sol_mint = QString::fromLatin1(fincept::wallet::kWrappedSolMint);
-    const double sol_amt = latest_balance_.sol();
-    const double sol_px = price_usd_.value(sol_mint, -1.0);
-    if (sol_amt > 0.0) {
-        if (sol_px >= 0.0) {
-            total += sol_amt * sol_px;
-            any_known = true;
-        } else {
-            ++unpriced;
-        }
-    }
-
-    // Tokens
-    for (const auto& t : latest_balance_.tokens) {
-        const double amt = t.ui_amount();
-        if (amt <= 0.0)
-            continue;
-        const double px = price_usd_.value(t.mint, -1.0);
-        if (px >= 0.0) {
-            total += amt * px;
-            any_known = true;
-        } else {
-            ++unpriced;
-        }
-    }
+    const fincept::wallet::WalletWorth worth = fincept::wallet::wallet_worth(latest_balance_, price_usd_);
+    const double total = worth.usd;
 
     QStringList tip;
-    if (!any_known) {
+    if (worth.priced == 0) {
         total_value_->setText(QStringLiteral("—"));
     } else {
         // The wallet total is an aggregate: shown in the display currency chosen in
@@ -422,8 +395,10 @@ void HoldingsBar::recompute_total() {
             tip << tr("%1 in USD").arg(cc_fmt::money_precise(total, usd)) << cc_fmt::fx_note(c);
         }
     }
-    if (unpriced > 0)
-        tip << tr("%1 holding(s) excluded — no live price.").arg(unpriced);
+    if (worth.without_price > 0)
+        tip << tr("%1 holding(s) excluded — no live price.").arg(worth.without_price);
+    if (worth.unknown > 0)
+        tip << tr("%1 unverified token(s) excluded — their price cannot be trusted.").arg(worth.unknown);
     total_value_->setToolTip(tip.join(QLatin1Char('\n')));
 }
 

@@ -141,6 +141,8 @@ QString display_currency();
 /// Unit of a scaled column: "$M", "USD M", "₹ Cr", "US$B". Scale::One =
 /// currency_unit(ccy). Empty ccy = the display currency; minor units -> major.
 QString scaled_unit(const QString& ccy, Scale scale);
+/// The unit word alone: "M", "Cr", "亿"; empty for Scale::One.
+QString scale_unit(Scale scale);
 /// "Value ($)" / "Value (USD)" / "Value (US$)" per the symbol style. Empty
 /// ccy = the display currency. Pass QStringLiteral("-") for a column that
 /// mixes currencies (no unit) -> "Value".
@@ -188,12 +190,12 @@ QStringList export_converted(const ConvertedMoney& c);
 // ── Compact numbers, percentages, quantities ─────────────────────────────────
 
 /// An abbreviated number: KMB "1.5K" "12.35M" "1.23B" "4.56T"; LakhCrore
-/// "1.5K" "1.50 L" "2.35 Cr" "1.20 L Cr". `ccy` only matters for Auto.
+/// "1.5K" "1.50 L" "2.35 Cr" "1.20 L Cr"; Myriad "1.23万" "4.56亿". `ccy` only matters for Auto.
 /// `decimals` = -1: 1 for K, 2 for the larger units, and below 1,000 none for
 /// whole numbers else 2. A value that rounds up into the next unit moves there
 /// (999,950 -> "1.00M"). Compact::None prints the full grouped number.
 QString compact(double v, Compact scheme = Compact::FromSettings, const QString& ccy = QString(), int decimals = -1);
-/// Resolves FromSettings / Auto to KMB or LakhCrore (None stays None).
+/// Resolves FromSettings / Auto to KMB, LakhCrore or Myriad (None stays None).
 Compact resolve_compact(Compact scheme, const QString& ccy = QString());
 
 /// A percentage; the input is already in percent units (1.23 -> "+1.23%").

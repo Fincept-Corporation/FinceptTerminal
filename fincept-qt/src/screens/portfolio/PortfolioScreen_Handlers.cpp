@@ -8,6 +8,8 @@
 //
 // Part of the partial-class split of PortfolioScreen.cpp.
 
+#include "core/i18n/MessageTexts.h"
+#include "core/market/MarketProfile.h"
 #include "core/session/ScreenStateManager.h"
 #include "core/symbol/SymbolContext.h"
 #include "core/symbol/SymbolRef.h"
@@ -16,10 +18,10 @@
 #include "screens/portfolio/PortfolioDetailWrapper.h"
 #include "screens/portfolio/PortfolioDialogs.h"
 #include "screens/portfolio/PortfolioFFNView.h"
+#include "screens/portfolio/PortfolioFormat.h"
 #include "screens/portfolio/PortfolioHeatmap.h"
 #include "screens/portfolio/PortfolioInsightsPanel.h"
 #include "screens/portfolio/PortfolioOrderPanel.h"
-#include "ui/widgets/PanelHeader.h"
 #include "screens/portfolio/PortfolioPerfChart.h"
 #include "screens/portfolio/PortfolioScreen.h"
 #include "screens/portfolio/PortfolioSectorPanel.h"
@@ -27,11 +29,12 @@
 #include "screens/portfolio/PortfolioStatusBar.h"
 #include "screens/portfolio/PortfolioTxnPanel.h"
 #include "services/file_manager/FileManagerService.h"
-#include "screens/portfolio/PortfolioFormat.h"
+#include "services/portfolio/DemoHoldings.h"
 #include "services/portfolio/PortfolioPerformance.h"
 #include "services/portfolio/PortfolioService.h"
 #include "storage/repositories/SettingsRepository.h"
 #include "ui/theme/Theme.h"
+#include "ui/widgets/PanelHeader.h"
 
 #include <QDate>
 #include <QFileDialog>
@@ -101,6 +104,7 @@ void PortfolioScreen::on_portfolio_selected(const QString& id) {
     active_detail_ = std::nullopt;
     command_bar_->set_detail_view(std::nullopt);
     status_bar_->set_analytics_note({}, {}, false); // belonged to the previous portfolio
+    update_split_notice();
     if (txn_panel_)
         txn_panel_->clear();
     if (sector_panel_)
@@ -136,6 +140,7 @@ void PortfolioScreen::on_summary_loaded(portfolio::PortfolioSummary summary) {
 
     update_main_view_data();
     update_content_state();
+    update_split_notice();
 
     // Keep an open detail view / FFN view live. They were only handed the summary
     // when first opened, so prices, P&L and weights froze until the user left and
@@ -218,18 +223,8 @@ void PortfolioScreen::on_market_analytics(bool ok, const QString& error) {
         detail_wrapper_->update_analytics(a);
     if (perf_chart_)
         perf_chart_->set_benchmark_history(a.benchmark, a.benchmark_dates, a.benchmark_closes);
-    if (ffn_view_) {
-        // The analytics download can span several years (it covers the book's whole history for
-        // the chart overlay); FFN compares against its own one-year portfolio download, so hand
-        // it the trailing year of benchmark closes only.
-        const QString cut = QDate::currentDate().addYears(-1).toString(Qt::ISODate);
-        QVector<double> bench_1y;
-        for (qsizetype i = 0; i < a.benchmark_dates.size() && i < a.benchmark_closes.size(); ++i) {
-            if (a.benchmark_dates.at(i) >= cut)
-                bench_1y.append(a.benchmark_closes.at(i));
-        }
-        ffn_view_->set_benchmark(a.benchmark, bench_1y, svc.risk_free_rate());
-    }
+    if (ffn_view_)
+        ffn_view_->set_benchmark(a);
 
     const auto rf = svc.risk_free_for(current_summary_.portfolio);
     QString tip = tr("Risk figures use daily closes up to %1 (%2 observations, %3 of the book by weight), in %4.\n"
@@ -241,8 +236,8 @@ void PortfolioScreen::on_market_analytics(bool ok, const QString& error) {
                                     : tr("unknown for this currency — 0 % used"));
     if (!a.missing.isEmpty())
         tip += tr("\nNo price history (excluded): %1").arg(a.missing.join(QStringLiteral(", ")));
-    if (!a.warnings.isEmpty())
-        tip += QLatin1Char('\n') + a.warnings.join(QLatin1Char('\n'));
+    for (const QString& w : a.warnings)
+        tip += QLatin1Char('\n') + i18n::message_text(w);
     if (!ok)
         tip += tr("\nLatest refresh failed — showing the previous result: %1").arg(error);
     status_bar_->set_analytics_note(tr("RISK DATA %1").arg(pfmt::date(a.as_of, ui::formatting::DateStyle::Short)), tip,
@@ -334,6 +329,7 @@ void PortfolioScreen::on_portfolio_deleted(QString id) {
         selected_id_.clear();
         summary_loaded_ = false;
         update_content_state();
+        update_split_notice();
     }
 }
 
@@ -490,26 +486,14 @@ void PortfolioScreen::load_demo_portfolio() {
 
         auto& svc = services::PortfolioService::instance();
 
-        // Demo holdings: diversified mix of major stocks
-        struct DemoHolding {
-            const char* symbol;
-            double qty;
-            double price;
-        };
-        static const DemoHolding demo[] = {
-            {"AAPL", 15, 178.50}, {"MSFT", 12, 375.20}, {"GOOGL", 8, 141.80}, {"NVDA", 10, 480.00},
-            {"AMZN", 6, 178.25},  {"TSLA", 5, 245.00},  {"JPM", 20, 195.50},  {"JNJ", 15, 155.75},
-            {"XOM", 25, 105.30},  {"V", 10, 280.00},    {"UNH", 4, 525.60},   {"PG", 12, 158.90},
-        };
-
-        // Dated a year back (like the downloadable template) so the history
-        // replay gives the charts and realised metrics a year to work with —
-        // stamped "today", the demo never had any performance history.
-        const QString buy_date = QDate::currentDate().addYears(-1).toString(Qt::ISODate);
-        for (const auto& h : demo) {
+        // Large caps of the user's own market, dated back (like the downloadable
+        // template) so the history replay gives the charts and realised metrics a year
+        // to work with — stamped "today", the demo never had any performance history.
+        namespace demo = services::portfolio_demo;
+        for (const auto& h : demo::demo_holdings(core::market::MarketProfileStore::instance().current_id())) {
             // The first refusal has already been reported; eleven more identical
             // warnings would follow if the loop went on.
-            if (!svc.add_asset(p.id, h.symbol, h.qty, h.price, buy_date))
+            if (!svc.add_asset(p.id, h.symbol, h.qty, h.price, demo::demo_buy_date(h)))
                 break;
         }
 
@@ -525,7 +509,7 @@ void PortfolioScreen::load_demo_portfolio() {
     });
 
     // Create the demo portfolio (emits portfolio_created synchronously). It reports in the
-    // user's display currency; the demo holdings are US listings priced in USD and convert.
+    // user's display currency; holdings in another currency convert.
     svc.create_portfolio(tr("Demo Portfolio"), tr("Fincept User"), pfmt::uf::display_currency(),
                          tr("Sample portfolio for demonstration"));
 

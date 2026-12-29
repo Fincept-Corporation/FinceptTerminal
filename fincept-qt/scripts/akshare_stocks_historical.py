@@ -13,7 +13,8 @@ from datetime import datetime
 # safe_call: one akshare call -> {success, data, columns, count} or a plain-English error.
 # run_endpoint_table: the CLI (get_all_endpoints / <endpoint> [field=value ...]) printing one
 # JSON line through fincept_json (NaN -> null) with akshare's own prints kept off stdout.
-from akshare_screen_args import between_dates, china_today, run_endpoint_table, safe_call
+from akshare_screen_args import (between_dates, china_today, days_ago, last_session, run_endpoint_table,
+                                 safe_call)
 
 try:
     import akshare as ak
@@ -29,11 +30,11 @@ except ImportError as e:
 
 # ==================== A-SHARES HISTORICAL ====================
 
-def get_stock_zh_a_hist(symbol="000001", period="daily", start_date="20200101", end_date="20261231", adjust=""):
+def get_stock_zh_a_hist(symbol="000001", period="daily", start_date="20200101", end_date=days_ago(), adjust=""):
     """Get A-shares historical data"""
     return safe_call(ak.stock_zh_a_hist, symbol=symbol, period=period, start_date=start_date, end_date=end_date, adjust=adjust)
 
-def get_stock_zh_a_hist_min_em(symbol="000001", period="1", start_date="2024-01-01 09:30:00", end_date="2026-12-31 15:00:00", adjust=""):
+def get_stock_zh_a_hist_min_em(symbol="000001", period="1", start_date=days_ago(10, "%Y-%m-%d 09:30:00"), end_date=days_ago(fmt="%Y-%m-%d 15:00:00"), adjust=""):
     """Get A-shares minute historical data (EastMoney)"""
     return safe_call(ak.stock_zh_a_hist_min_em, symbol=symbol, period=period, start_date=start_date, end_date=end_date, adjust=adjust)
 
@@ -41,11 +42,11 @@ def get_stock_zh_a_hist_pre_min_em(symbol="000001"):
     """Get A-shares pre-market minute data"""
     return safe_call(ak.stock_zh_a_hist_pre_min_em, symbol=symbol)
 
-def get_stock_zh_a_hist_tx(symbol="sz000001", start_date="20200101", end_date="20261231"):
+def get_stock_zh_a_hist_tx(symbol="sz000001", start_date="20200101", end_date=days_ago()):
     """Get A-shares historical data (Tencent)"""
     return safe_call(ak.stock_zh_a_hist_tx, symbol=symbol, start_date=start_date, end_date=end_date)
 
-def get_stock_zh_a_daily(symbol="sz000001", start_date="20200101", end_date="20261231", adjust="qfq"):
+def get_stock_zh_a_daily(symbol="sz000001", start_date="20200101", end_date=days_ago(), adjust="qfq"):
     """Get A-shares daily data"""
     return safe_call(ak.stock_zh_a_daily, symbol=symbol, start_date=start_date, end_date=end_date, adjust=adjust)
 
@@ -53,14 +54,14 @@ def get_stock_zh_a_minute(symbol="sz000001", period="1", adjust=""):
     """Get A-shares minute data"""
     return safe_call(ak.stock_zh_a_minute, symbol=symbol, period=period, adjust=adjust)
 
-def get_stock_zh_a_cdr_daily(symbol="689009", start_date="20200101", end_date="20261231"):
+def get_stock_zh_a_cdr_daily(symbol="689009", start_date="20200101", end_date=days_ago()):
     """Get A-shares CDR daily data"""
     return safe_call(ak.stock_zh_a_cdr_daily, symbol=symbol, start_date=start_date, end_date=end_date)
 
 
 # ==================== B-SHARES HISTORICAL ====================
 
-def get_stock_zh_b_daily(symbol="sh900901", start_date="20200101", end_date="20261231", adjust="qfq"):
+def get_stock_zh_b_daily(symbol="sh900901", start_date="20200101", end_date=days_ago(), adjust="qfq"):
     """Get B-shares daily data"""
     return safe_call(ak.stock_zh_b_daily, symbol=symbol, start_date=start_date, end_date=end_date, adjust=adjust)
 
@@ -71,11 +72,11 @@ def get_stock_zh_b_minute(symbol="sh900901", period="1", adjust=""):
 
 # ==================== HK STOCKS HISTORICAL ====================
 
-def get_stock_hk_hist(symbol="00700", period="daily", start_date="20200101", end_date="20261231", adjust=""):
+def get_stock_hk_hist(symbol="00700", period="daily", start_date="20200101", end_date=days_ago(), adjust=""):
     """Get HK stocks historical data"""
     return safe_call(ak.stock_hk_hist, symbol=symbol, period=period, start_date=start_date, end_date=end_date, adjust=adjust)
 
-def get_stock_hk_hist_min_em(symbol="00700", period="1", start_date="2024-01-01 09:30:00", end_date="2026-12-31 16:00:00", adjust=""):
+def get_stock_hk_hist_min_em(symbol="00700", period="1", start_date=days_ago(10, "%Y-%m-%d 09:30:00"), end_date=days_ago(fmt="%Y-%m-%d 16:00:00"), adjust=""):
     """Get HK stocks minute historical data"""
     return safe_call(ak.stock_hk_hist_min_em, symbol=symbol, period=period, start_date=start_date, end_date=end_date, adjust=adjust)
 
@@ -86,7 +87,7 @@ def get_stock_hk_daily(symbol="00700", adjust="qfq"):
 
 # ==================== US STOCKS HISTORICAL ====================
 
-def get_stock_us_hist(symbol="105.AAPL", period="daily", start_date="20200101", end_date="20261231", adjust=""):
+def get_stock_us_hist(symbol="105.AAPL", period="daily", start_date="20200101", end_date=days_ago(), adjust=""):
     """Get US stocks historical data"""
     return safe_call(ak.stock_us_hist, symbol=symbol, period=period, start_date=start_date, end_date=end_date, adjust=adjust)
 
@@ -115,7 +116,7 @@ def get_stock_zh_index_daily(symbol="sh000001"):
     """Get Chinese index daily data"""
     return safe_call(ak.stock_zh_index_daily, symbol=symbol)
 
-def get_stock_zh_index_daily_em(symbol="000001", start_date="20200101", end_date="20261231"):
+def get_stock_zh_index_daily_em(symbol="000001", start_date="20200101", end_date=days_ago()):
     """Get Chinese index daily data (EastMoney)"""
     return safe_call(ak.stock_zh_index_daily_em, symbol=symbol, start_date=start_date, end_date=end_date)
 
@@ -123,7 +124,7 @@ def get_stock_zh_index_daily_tx(symbol="sh000001"):
     """Get Chinese index daily data (Tencent)"""
     return safe_call(ak.stock_zh_index_daily_tx, symbol=symbol)
 
-def get_stock_zh_index_hist_csindex(symbol="000001", start_date="20200101", end_date="20261231"):
+def get_stock_zh_index_hist_csindex(symbol="000001", start_date="20200101", end_date=days_ago()):
     """Get CSIndex historical data"""
     return safe_call(ak.stock_zh_index_hist_csindex, symbol=symbol, start_date=start_date, end_date=end_date)
 
@@ -219,19 +220,19 @@ def get_stock_sse_summary():
     """Get SSE market summary"""
     return safe_call(ak.stock_sse_summary)
 
-def get_stock_sse_deal_daily(date="20240101"):
+def get_stock_sse_deal_daily(date=last_session()):
     """Get SSE daily deal data"""
     return safe_call(ak.stock_sse_deal_daily, date=date)
 
-def get_stock_szse_summary(date="20240101"):
+def get_stock_szse_summary(date=last_session()):
     """Get SZSE market summary"""
     return safe_call(ak.stock_szse_summary, date=date)
 
-def get_stock_szse_area_summary(date="202401"):
+def get_stock_szse_area_summary(date=days_ago(31, "%Y%m")):
     """Get SZSE area summary"""
     return safe_call(ak.stock_szse_area_summary, date=date)
 
-def get_stock_szse_sector_summary(symbol="当日行业", date="20240101"):
+def get_stock_szse_sector_summary(symbol="当日行业", date=last_session()):
     """Get SZSE sector summary"""
     return safe_call(ak.stock_szse_sector_summary, symbol=symbol, date=date)
 

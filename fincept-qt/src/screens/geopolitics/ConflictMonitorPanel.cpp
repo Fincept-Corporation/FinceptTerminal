@@ -2,6 +2,7 @@
 #include "screens/geopolitics/ConflictMonitorPanel.h"
 
 #include "core/logging/Logger.h"
+#include "screens/geopolitics/GeoBriefingPanel.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/AutoLoadPane.h"
 #include "ui/widgets/EmptyState.h"
@@ -91,6 +92,19 @@ void ConflictMonitorPanel::build_ui() {
                                  .arg(ui::fonts::DATA_FAMILY));
     mt_hl->addWidget(map_title);
     mt_hl->addStretch();
+
+    briefing_btn_ = new QPushButton(tr("BRIEFING"), map_toolbar);
+    briefing_btn_->setObjectName(QStringLiteral("gpBriefing"));
+    briefing_btn_->setCheckable(true);
+    briefing_btn_->setCursor(Qt::PointingHandCursor);
+    briefing_btn_->setToolTip(tr("What the loaded events say as a whole: shipping lanes, pace, places. Free."));
+    briefing_btn_->setStyleSheet(QString("QPushButton{background:%1;color:%2;border:1px solid %3;font-family:%4;"
+                                         "font-size:%5px;font-weight:700;padding:3px 10px;}"
+                                         "QPushButton:hover{border-color:%6;}"
+                                         "QPushButton:checked{color:%6;border-color:%6;}")
+                                     .arg(ui::colors::BG_RAISED(), ui::colors::TEXT_PRIMARY(), ui::colors::BORDER_MED(),
+                                          ui::fonts::DATA_FAMILY(), fincept::ui::fonts::px(-3), ui::colors::AMBER()));
+    mt_hl->addWidget(briefing_btn_);
 
     auto* basemap_cap = new QLabel(tr("BASEMAP"), map_toolbar);
     basemap_cap->setStyleSheet(QString("color:%1; background:transparent; font-size:" + fincept::ui::fonts::px(-6) + "px; font-weight:700; font-family:%2; letter-spacing:1px;")
@@ -301,6 +315,14 @@ void ConflictMonitorPanel::build_ui() {
     no_match_state_ = new ui::EmptyState(table_stack_);
     no_match_state_->set_compact(true);
     table_stack_->addWidget(no_match_state_); // page 1
+    briefing_ = new GeoBriefingPanel(table_stack_);
+    table_stack_->addWidget(briefing_); // page 2
+    connect(briefing_btn_, &QPushButton::toggled, this, [this]() {
+        show_events_page();
+        emit map_view_changed(); // kept with the view of the map
+    });
+    connect(briefing_, &GeoBriefingPanel::place_requested, this,
+            [this](double lat, double lng) { map_widget_->fly_to(lat, lng, 6); });
     events_pane_->set_content(table_stack_);
     events_pane_->skeleton()->set_shape(ui::LoadingSkeleton::Shape::Table);
     events_pane_->skeleton()->set_row_count(8);
@@ -632,11 +654,18 @@ QWidget* ConflictMonitorPanel::build_event_details_section(QWidget* parent) {
     return w;
 }
 
+void ConflictMonitorPanel::show_events_page() {
+    QWidget* const page = events_.isEmpty()            ? static_cast<QWidget*>(no_match_state_)
+                          : briefing_btn_->isChecked() ? static_cast<QWidget*>(briefing_)
+                                                       : static_cast<QWidget*>(events_table_);
+    table_stack_->setCurrentWidget(page);
+}
+
 void ConflictMonitorPanel::set_events(const QVector<NewsEvent>& events, bool fit_map) {
     events_ = events;
     // A page without events is a designed state (the screen fills its texts).
-    if (table_stack_)
-        table_stack_->setCurrentWidget(events.isEmpty() ? static_cast<QWidget*>(no_match_state_) : events_table_);
+    briefing_->set_events(events);
+    show_events_page();
     events_table_->setSortingEnabled(false);
     // The previous selection points at a row that is about to be replaced; drop it
     // so the detail card never describes an event that is no longer in the table.
@@ -774,13 +803,17 @@ void ConflictMonitorPanel::update_map(const QVector<NewsEvent>& events, bool fit
 }
 
 QVariantMap ConflictMonitorPanel::map_view_state() const {
-    return map_widget_ ? map_widget_->view_state() : QVariantMap();
+    QVariantMap state = map_widget_ ? map_widget_->view_state() : QVariantMap();
+    if (briefing_btn_->isChecked())
+        state.insert(QStringLiteral("briefing"), true);
+    return state;
 }
 
 void ConflictMonitorPanel::restore_map_view_state(const QVariantMap& state) {
     if (!map_widget_ || state.isEmpty())
         return;
     map_widget_->restore_view_state(state);
+    briefing_btn_->setChecked(state.value(QStringLiteral("briefing")).toBool());
     if (map_type_combo_) {
         const QSignalBlocker block(map_type_combo_);
         map_type_combo_->setCurrentIndex(map_widget_->current_basemap_index());
@@ -995,6 +1028,8 @@ void ConflictMonitorPanel::changeEvent(QEvent* event) {
 }
 
 void ConflictMonitorPanel::retranslateUi() {
+    briefing_btn_->setText(tr("BRIEFING"));
+    briefing_btn_->setToolTip(tr("What the loaded events say as a whole: shipping lanes, pace, places. Free."));
     // Table headers
     if (events_table_)
         events_table_->setHorizontalHeaderLabels(

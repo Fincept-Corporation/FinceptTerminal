@@ -1,6 +1,7 @@
 #pragma once
 // Crypto Order Entry — BUY/SELL tabs with toggle type buttons
 
+#include "screens/crypto_trading/CryptoTicketMath.h"
 #include "screens/crypto_trading/CryptoTypes.h"
 
 #include <QCheckBox>
@@ -23,8 +24,19 @@ class CryptoOrderEntry : public QWidget {
     /// paper portfolio's currency; LIVE: the exchange balance shown). An order is
     /// priced in the pair's quote asset: where the two differ the ticket converts
     /// with a real rate (named in the tooltip) and shows "—" while there is none.
-    /// Empty `ccy` = the pair's quote asset.
-    void set_balance(double balance, const QString& ccy = QString());
+    /// Empty `ccy` = the pair's quote asset. `wallet` = the LIVE wallet it was read from
+    /// (fetch_balance "wallet"): the title names it, since only that one pays for the order.
+    void set_balance(double balance, const QString& ccy = QString(), const QString& wallet = QString());
+    /// The balance could not be read: "—" with `reason`, and nothing is sized from an older one.
+    void set_balance_unavailable(const QString& reason);
+    bool has_balance() const { return has_balance_; }
+    /// What the account holds in the pair, in base coins: `long_qty` a SELL can close (spot:
+    /// the free coins), `short_qty` a BUY can close. Not known until called; forgotten with
+    /// the pair and the mode.
+    void set_held(double long_qty, double short_qty);
+    /// The taker fee as a fraction of the order value, and where it is from (tooltip).
+    /// Negative: not known, an assumed one is used and called that.
+    void set_fee_rate(double taker_rate, const QString& source = QString());
     void set_current_price(double price);
     /// Load a price into the ticket's limit-price box (order-book click). A plain
     /// MARKET / STOP ticket is promoted to LIMIT / STOP-LMT so the price is shown.
@@ -93,6 +105,9 @@ class CryptoOrderEntry : public QWidget {
   signals:
     void order_submitted(const QString& side, const QString& order_type, double quantity, double price,
                          double stop_price, double sl_price, double tp_price);
+    /// Several limit orders at once; the quantity is theirs together.
+    void ladder_submitted(const QString& side, const QVector<fincept::screens::crypto::Rung>& rungs, double sl_price,
+                          double tp_price);
     /// APPLY pressed: change the account's leverage / margin mode for the market
     /// (the screen confirms first). Editing the controls alone changes nothing.
     void apply_leverage_requested(int leverage, const QString& margin_mode);
@@ -105,6 +120,8 @@ class CryptoOrderEntry : public QWidget {
   private slots:
     void on_submit();
     void on_pct_clicked(int pct);
+    /// SET SIZE: the size whose loss at the stop is what the risk box says.
+    void size_from_risk();
 
   private:
     void update_cost_preview();
@@ -125,6 +142,18 @@ class CryptoOrderEntry : public QWidget {
     /// BALANCE / MARK labels and the price units, from the held values (format
     /// change, new pair, new balance).
     void render_account_card();
+    /// The other account's (or the other wallet's) figures are gone: balance, holdings, fee.
+    void forget_account_figures();
+    /// The leverage the order gets (effective_leverage in CryptoTicketMath.h).
+    int order_leverage() const;
+    /// The limit orders `total` is spread over; empty unless the ticket is set to more than one.
+    QVector<Rung> rungs(double total) const;
+    /// The price the order would execute at as far as the ticket knows: its limit price, a
+    /// plain stop's trigger, else the current price.
+    double reference_price() const;
+    double fee_rate() const;
+    /// The line under the leverage controls: the exchange's setting, or what PAPER does.
+    void render_leverage_note();
 
     // Title
     QLabel* title_label_ = nullptr;
@@ -143,9 +172,21 @@ class CryptoOrderEntry : public QWidget {
     QLineEdit* stop_price_edit_ = nullptr;
     QLineEdit* sl_edit_ = nullptr;
     QLineEdit* tp_edit_ = nullptr;
+    QLineEdit* risk_edit_ = nullptr;
+    QPushButton* risk_btn_ = nullptr;
     QPushButton* submit_btn_ = nullptr;
     QWidget* advanced_section_ = nullptr;
     QPushButton* advanced_toggle_ = nullptr;
+
+    // Limit orders only: how many, over which prices, with which sizes.
+    QWidget* ladder_row_ = nullptr;
+    QWidget* ladder_details_ = nullptr;
+    QLabel* ladder_title_ = nullptr;
+    QLabel* ladder_to_title_ = nullptr;
+    QSpinBox* ladder_spin_ = nullptr;
+    QLineEdit* ladder_to_edit_ = nullptr;
+    QComboBox* ladder_sizes_ = nullptr;
+    QLabel* ladder_note_ = nullptr;
 
     // Container rows so price/stop can be shown/hidden as a unit when the
     // selected order type doesn't need them.
@@ -167,6 +208,7 @@ class CryptoOrderEntry : public QWidget {
     QLabel* stop_title_ = nullptr;
     QLabel* sl_title_ = nullptr;
     QLabel* tp_title_ = nullptr;
+    QLabel* risk_title_ = nullptr;
     QLabel* leverage_title_ = nullptr;
     QLabel* margin_title_ = nullptr;
 
@@ -208,7 +250,14 @@ class CryptoOrderEntry : public QWidget {
     // State
     double balance_ = 0;
     QString balance_ccy_; // what balance_ is held in (empty: the quote asset)
+    QString wallet_;      // the LIVE wallet it is in (fetch_balance "wallet")
     bool has_balance_ = false;
+    QString balance_error_;   // why there is none
+    bool held_known_ = false; // set_held()
+    double held_long_ = 0.0;
+    double held_short_ = 0.0;
+    double fee_rate_ = -1.0; // set_fee_rate(); negative: not known
+    QString fee_source_;
     double current_price_ = 0;
     bool is_paper_ = true;
     bool is_buy_side_ = true;

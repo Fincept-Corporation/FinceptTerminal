@@ -16,7 +16,9 @@
 
 #include "core/agent/AgentRiskMarkers.h"
 #include "core/report/ReportBlocks.h"
+#include "screens/ai_chat/AiChatCost.h"
 #include "screens/ai_chat/AiChatStyle.h"
+#include "screens/ai_chat/AttachmentPreview.h"
 #include "screens/equity_research/EquityResearchLinks.h"
 #include "ui/theme/ThemeManager.h"
 #include "ui/widgets/FlowLayout.h"
@@ -177,6 +179,9 @@ QString tr_first_heading(const QString& markdown) {
 }
 
 bool tr_can_regenerate(const Turn& t) {
+    // The notice under a cut-off answer is the live turn in place of the answer.
+    if (t.role == TurnRole::Notice)
+        return t.notice == NoticeKind::CutOff;
     return t.role == TurnRole::Assistant && t.state == TurnState::Done;
 }
 
@@ -196,7 +201,7 @@ struct TrNoticeAction {
     bool live_only = false; ///< only on the live turn while actions are enabled
 };
 
-QVector<TrNoticeAction> tr_notice_actions(const Turn& t) {
+QVector<TrNoticeAction> tr_notice_actions(const Turn& t, bool compact) {
     using V = AicTranscriptView;
     const TrNoticeAction retry{TurnAction::Retry, V::tr("RETRY"), true, true};
     const TrNoticeAction llm{TurnAction::LlmSettings, V::tr("LLM SETTINGS"), false, false};
@@ -217,6 +222,14 @@ QVector<TrNoticeAction> tr_notice_actions(const Turn& t) {
             return {TrNoticeAction{TurnAction::OpenSettings, V::tr("OPEN SETTINGS"), false, false}};
         case NoticeKind::Error:
             return {retry};
+        case NoticeKind::CutOff: {
+            QVector<TrNoticeAction> acts;
+            if (t.can_continue)
+                acts << TrNoticeAction{TurnAction::Continue, V::tr("CONTINUE"), true, true};
+            if (!compact) // Quick Chat has no regenerate
+                acts << TrNoticeAction{TurnAction::Regenerate, V::tr("REGENERATE"), true, true};
+            return acts;
+        }
         case NoticeKind::Info:
         case NoticeKind::None:
             break;
@@ -228,6 +241,7 @@ QString tr_notice_tone(NoticeKind k) {
     switch (k) {
         case NoticeKind::Credits:
         case NoticeKind::SignIn:
+        case NoticeKind::CutOff:
             return QStringLiteral("warn");
         case NoticeKind::RouteOffer:
         case NoticeKind::Setup:
@@ -542,6 +556,7 @@ class AicTurnWidget : public QWidget {
     QPushButton* b_retry_ = nullptr;
     QPushButton* b_edit_ = nullptr;
     QPushButton* b_report_ = nullptr;
+    QPushButton* b_note_ = nullptr;
     QPushButton* b_quote_ = nullptr;
 
     // user turn
@@ -1322,13 +1337,16 @@ void AicTranscriptView::Private::fill_turn_menu(QMenu* menu, quint64 id) {
         add(V::tr("Edit && resend"), TurnAction::EditResend, false);
     if (t.role != TurnRole::Notice && !(t.text + e->pending).isEmpty())
         add(V::tr("Quote"), TurnAction::Quote, false);
-    if (t.role == TurnRole::Assistant && t.state != TurnState::Streaming && !t.text.isEmpty())
+    if (t.role == TurnRole::Assistant && t.state != TurnState::Streaming && !t.text.isEmpty()) {
+        add(V::tr("Save as note"), TurnAction::SaveNote, false);
         add_report_entries(menu->addMenu(V::tr("Add to report")), id);
+    }
     if (t.role == TurnRole::Notice) {
-        const QVector<TrNoticeAction> acts = tr_notice_actions(t);
+        const QVector<TrNoticeAction> acts = tr_notice_actions(t, compact());
         bool sep = false;
         for (const TrNoticeAction& na : acts) {
-            if (na.action == TurnAction::Retry || (na.live_only && !(live && en)))
+            if (na.action == TurnAction::Retry || na.action == TurnAction::Regenerate || // added above
+                (na.live_only && !(live && en)))
                 continue;
             if (!sep) {
                 menu->addSeparator();
@@ -1498,8 +1516,13 @@ void AicTurnWidget::build() {
                 if (auto* d = priv())
                     d->request(id_, TurnAction::EditResend);
             });
-        if (t.role == TurnRole::Assistant)
+        if (t.role == TurnRole::Assistant) {
             add_btn(b_report_, [this]() { popup_report_menu(); });
+            add_btn(b_note_, [this]() {
+                if (auto* d = priv())
+                    d->request(id_, TurnAction::SaveNote);
+            });
+        }
         if (t.role != TurnRole::Notice)
             add_btn(b_quote_, [this]() {
                 if (auto* d = priv())
@@ -1560,6 +1583,8 @@ void AicTurnWidget::retranslate_actions() {
     if (b_report_)
         tr_label_button(b_report_, V::tr("REPORT") + QStringLiteral(" ") + QChar(0x25BE), V::tr("Add to report"),
                         V::tr("Add this answer to a report"));
+    if (b_note_)
+        tr_label_button(b_note_, V::tr("NOTE"), V::tr("Save as note"), V::tr("Save this answer in Notes"));
     if (b_quote_)
         tr_label_button(b_quote_, V::tr("QUOTE"), V::tr("Quote in the composer"),
                         V::tr("Quote this turn in the composer"));
@@ -1605,7 +1630,7 @@ void AicTurnWidget::refresh_header() {
     if (t.role == TurnRole::Assistant && t.duration_ms >= 0)
         parts << format_ms(t.duration_ms);
     if (t.cost_usd >= 0.0)
-        parts << QStringLiteral("$") + QString::number(t.cost_usd, 'f', 4);
+        parts << cost_amount(t.cost_usd, t.cost_partial);
     meta_->setText(parts.join(QStringLiteral(" · ")));
     meta_->setToolTip(tok_tip);
     meta_->setVisible(!parts.isEmpty());
@@ -1658,6 +1683,8 @@ void AicTurnWidget::refresh_actions() {
         b_edit_->setVisible(en);
     if (b_report_)
         b_report_->setVisible(t.state != TurnState::Streaming && has_text);
+    if (b_note_)
+        b_note_->setVisible(t.state != TurnState::Streaming && has_text);
     if (b_quote_)
         b_quote_->setVisible(has_text);
     actions_->setVisible(hovered_ || current_);
@@ -1828,8 +1855,13 @@ void AicTurnWidget::sync_user() {
                 QString text = a.name;
                 QString tip = a.detail;
                 switch (a.kind) {
-                    case Attachment::Kind::File:
+                    case Attachment::Kind::Pdf:
+                        if (a.pages > 0)
+                            text += QStringLiteral(" · ") + V::tr("%n page(s)", nullptr, a.pages);
+                        break;
                     case Attachment::Kind::Image:
+                        break;
+                    case Attachment::Kind::File:
                         if (a.bytes >= 0)
                             text += QStringLiteral(" · ") + QLocale().formattedDataSize(a.bytes);
                         if (a.truncated)
@@ -1845,6 +1877,9 @@ void AicTurnWidget::sync_user() {
                     case Attachment::Kind::Watchlist:
                         text = V::tr("Watchlist · %1").arg(a.name);
                         break;
+                    case Attachment::Kind::Screen:
+                        text = V::tr("Screen · %1").arg(a.name);
+                        break;
                 }
                 const QString sym = (a.ref.isEmpty() ? a.name : a.ref).trimmed();
                 if (a.kind == Attachment::Kind::Symbol && !sym.isEmpty()) {
@@ -1853,6 +1888,25 @@ void AicTurnWidget::sync_user() {
                                     V::tr("Open %1 in Equity Research").arg(sym));
                     QObject::connect(b, &QPushButton::clicked, b, [sym]() {
                         fincept::screens::equity_links::open_symbol_in(QStringLiteral("equity_research"), sym);
+                    });
+                    flow->addWidget(b);
+                } else if (a.is_media()) {
+                    auto* b = tr_make_button(style::kChip, chips_);
+                    tr_label_button(b, fincept::ui::literal_ampersands(text), V::tr("Show what was sent: %1").arg(text),
+                                    V::tr("Show what was sent"));
+                    QObject::connect(b, &QPushButton::clicked, b, [b, media = media_of(a)]() {
+                        show_attached_media(b->window(), media,
+                                            V::tr("Sent with this message, and again with every question after it."));
+                    });
+                    flow->addWidget(b);
+                } else if (!a.content.isEmpty()) {
+                    auto* b = tr_make_button(style::kChip, chips_);
+                    const bool table = a.is_own_data();
+                    tr_label_button(b, fincept::ui::literal_ampersands(text), V::tr("Show what was sent: %1").arg(text),
+                                    V::tr("Show what was sent"));
+                    QObject::connect(b, &QPushButton::clicked, b, [b, text, table, sent = a.content]() {
+                        show_attachment_text(b->window(), text, V::tr("This is the text the model was given."), sent,
+                                             table);
                     });
                     flow->addWidget(b);
                 } else {
@@ -2030,7 +2084,7 @@ void AicTurnWidget::sync_notice_buttons() {
     if (!e || !d || !notice_btns_)
         return;
     const Turn& t = e->turn;
-    const QVector<TrNoticeAction> acts = tr_notice_actions(t);
+    const QVector<TrNoticeAction> acts = tr_notice_actions(t, compact());
     QString key = QString::number(int(t.notice));
     for (const TrNoticeAction& a : acts)
         key += QLatin1Char('|') + a.text;
@@ -2181,7 +2235,7 @@ void AicTurnWidget::popup_report_menu() {
 
 void AicTurnWidget::restyle(bool rerender_html) {
     header_->setFixedHeight(tr_header_h());
-    for (QPushButton* b : {b_copy_, b_regen_, b_retry_, b_edit_, b_report_, b_quote_})
+    for (QPushButton* b : {b_copy_, b_regen_, b_retry_, b_edit_, b_report_, b_note_, b_quote_})
         if (b)
             b->setFixedHeight(style::button_h());
     if (think_head_)

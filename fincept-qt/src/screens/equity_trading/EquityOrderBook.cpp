@@ -144,11 +144,11 @@ void EquityOrderBook::set_data(const QVector<QPair<double, double>>& bids, const
     has_data_ = !bids_.isEmpty() || !asks_.isEmpty();
     cache_dirty_ = true;
 
-    // Level badge: L2 with real depth, or a synthetic single-level fallback.
+    // Level badge: L2 with depth, or just the best bid and ask the broker quotes.
     if (!has_data_) {
         levels_badge_.clear();
     } else if (bids_.size() <= 1 && asks_.size() <= 1) {
-        levels_badge_ = tr("L1 · synthetic");
+        levels_badge_ = tr("L1 · best bid / ask");
     } else {
         levels_badge_ = tr("L2 · %1×%2").arg(bids_.size()).arg(asks_.size());
     }

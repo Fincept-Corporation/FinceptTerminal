@@ -3,9 +3,11 @@
 
 #include "auth/AuthManager.h"
 #include "core/config/AppPaths.h"
-#include "core/process/ProcessTree.h"
 #include "core/logging/Logger.h"
+#include "core/process/ProcessTree.h"
 #include "python/PythonRunner.h"
+#include "services/ai_quant_lab/QuantScriptCall.h"
+#include "services/llm/ProviderCatalog.h"
 #include "storage/cache/CacheManager.h"
 #include "storage/repositories/LlmProfileRepository.h"
 
@@ -123,8 +125,11 @@ void AIQuantLabService::run_python(const QString& script, const QStringList& arg
     python::PythonRunner::RunOptions run_opts = opts;
     if (tag.cancel && !run_opts.cancel_token)
         run_opts.cancel_token = tag.cancel;
+    const QuantScriptCall call = quant_script_call(args);
+    if (!call.stdin_data.isEmpty())
+        run_opts.stdin_data = call.stdin_data;
     python::PythonRunner::instance().run_with_options(
-        script, args, run_opts, [self, tag, module_id, command](python::PythonResult result) {
+        script, call.args, run_opts, [self, tag, module_id, command](python::PythonResult result) {
             if (!self)
                 return;
             if (!result.success) {
@@ -170,8 +175,10 @@ void AIQuantLabService::run_python_cached(const QString& script, const QStringLi
     QPointer<AIQuantLabService> self = this;
     python::PythonRunner::RunOptions run_opts;
     run_opts.cancel_token = tag.cancel;
+    const QuantScriptCall call = quant_script_call(args);
+    run_opts.stdin_data = call.stdin_data;
     python::PythonRunner::instance().run_with_options(
-        script, args, run_opts, [self, tag, module_id, command, cache_key, ttl_sec](python::PythonResult result) {
+        script, call.args, run_opts, [self, tag, module_id, command, cache_key, ttl_sec](python::PythonResult result) {
             if (!self)
                 return;
             if (!result.success) {
@@ -217,10 +224,11 @@ QJsonObject AIQuantLabService::agent_llm_config(const QJsonObject& params) const
     const ResolvedLlmProfile p = LlmProfileRepository::instance().resolve_for_context(QStringLiteral("ai_quant_lab"));
     if (p.provider.isEmpty())
         return {};
-    return QJsonObject{{QStringLiteral("llm_provider"), p.provider},
-                       {QStringLiteral("llm_api_key"), p.api_key},
-                       {QStringLiteral("llm_model"), p.model_id},
-                       {QStringLiteral("llm_base_url"), p.base_url}};
+    return QJsonObject{
+        {QStringLiteral("llm_provider"), p.provider},
+        {QStringLiteral("llm_api_key"), p.api_key},
+        {QStringLiteral("llm_model"), p.model_id},
+        {QStringLiteral("llm_base_url"), fincept::ai_chat::ProviderCatalog::sdk_base_url(p.provider, p.base_url)}};
 }
 
 // ── Qlib core ────────────────────────────────────────────────────────────────
@@ -319,10 +327,11 @@ void AIQuantLabService::train_rl_agent(const QJsonObject& params) {
         }
     };
 
+    const QuantScriptCall call = quant_script_call({"train", json});
     python::PythonRunner::RunOptions opts;
     opts.cancel_token = tag.cancel;
-    python::PythonRunner::instance().run_with_options("ai_quant_lab/qlib_rl.py", {"train", json}, opts, on_finished,
-                                                      on_line);
+    opts.stdin_data = call.stdin_data;
+    python::PythonRunner::instance().run_with_options("ai_quant_lab/qlib_rl.py", call.args, opts, on_finished, on_line);
 }
 
 // ── GS Quant ─────────────────────────────────────────────────────────────────
@@ -674,10 +683,12 @@ void AIQuantLabService::rolling_execute_retrain(const QJsonObject& params) {
     };
 
     auto json = QJsonDocument(params).toJson(QJsonDocument::Compact);
+    const QuantScriptCall call = quant_script_call({"retrain", json});
     python::PythonRunner::RunOptions opts;
     opts.cancel_token = tag.cancel;
+    opts.stdin_data = call.stdin_data;
     python::PythonRunner::instance().run_with_options(
-        "ai_quant_lab/qlib_rolling_retraining.py", {"retrain", json}, opts,
+        "ai_quant_lab/qlib_rolling_retraining.py", call.args, opts,
         [self, state, forward, tag](python::PythonResult result) {
             if (!self)
                 return;

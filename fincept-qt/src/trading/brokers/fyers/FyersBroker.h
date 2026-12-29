@@ -1,10 +1,11 @@
 #pragma once
-// Fyers Broker — Indian stock broker
-// API: https://api-t1.fyers.in
-// Auth: SHA256(api_key:api_secret) for token exchange
+// Fyers' API v3, https://fyers.in/api-docs/v3. Instruments go by their ticker ("NSE:RELIANCE-EQ"). It takes
+// orders only from an app made for trading, whose App ID ends in 200, and from the internet address
+// registered for it.
 
 #include "trading/BrokerInterface.h"
-#include "trading/adapter/BrokerEnumMap.h"
+
+#include <QHash>
 
 namespace fincept::trading {
 
@@ -15,6 +16,7 @@ class FyersBroker : public IBroker {
     const char* base_url() const override { return "https://api-t1.fyers.in"; }
     const char* ws_adapter_name() const override { return "fyers"; }
 
+    // The page to sign in at. It ends at `redirect_uri`, the address the app was registered with.
     static QString fyers_login_url(const QString& client_id, const QString& redirect_uri);
 
     BrokerProfile profile() const override {
@@ -25,29 +27,28 @@ class FyersBroker : public IBroker {
             .currency = "INR",
             .credential_fields =
                 {
-                    {CredentialField::ApiKey, "CLIENT ID", "Enter Client ID...", false},
-                    {CredentialField::ApiSecret, "API SECRET", "Enter API Secret...", true},
-                    {CredentialField::AuthCode, "AUTH CODE", "Paste auth code from Fyers login...", false},
+                    {CredentialField::ApiKey, "APP ID", "Of your app at myapi.fyers.in/dashboard: ABCXYZ-200", false},
+                    {CredentialField::ApiSecret, "SECRET ID", "Of the same app", true},
+                    {CredentialField::AuthCode, "LOGIN CODE", "The address your browser ends at after the login",
+                     false},
                 },
-            .exchanges = {"NSE", "BSE", "NFO", "MCX", "CDS"},
+            .exchanges = {"NSE", "BSE", "NFO", "BFO", "CDS", "MCX"},
             .product_types =
                 {
                     {"Intraday (MIS)", ProductType::Intraday},
                     {"Delivery (CNC)", ProductType::Delivery},
                     {"Margin (NRML)", ProductType::Margin},
-                    {"Cover Order", ProductType::CoverOrder},
-                    {"Bracket Order", ProductType::BracketOrder},
+                    {"MTF (Margin Trading Facility)", ProductType::MTF},
                 },
             .supports_intraday = true,
-            .supports_bracket_order = true,
-            .supports_cover_order = true,
-            // place_order sends stopLoss / takeProfit, which Fyers honours only for BO (both)
-            // and CO (stopLoss) — not for INTRADAY / CNC / MARGIN.
-            .sl_tp_on_bracket_products = true,
+            .supports_bracket_order = false, // Fyers ended them in August 2026
+            .supports_cover_order = false,
+            .validities = {"DAY", "IOC"},
+            .trigger_orders = true,
+            .trigger_orders_oco = true,
             .has_native_paper = false,
             .default_paper_balance = 1000000.0,
-            // Nifty 50 constituents (NSE large-caps). Plain symbols; the stream's
-            // to_fyers() helper maps each to "NSE:<sym>-EQ" when subscribing.
+            // Shares of the Nifty 50
             .default_watchlist = {"ADANIENT",   "ADANIPORTS", "APOLLOHOSP", "ASIANPAINT", "AXISBANK",  "BAJAJ-AUTO",
                                   "BAJAJFINSV", "BAJFINANCE", "BEL",        "BHARTIARTL", "CIPLA",     "COALINDIA",
                                   "DIVISLAB",   "DRREDDY",    "EICHERMOT",  "GRASIM",     "HCLTECH",   "HDFCBANK",
@@ -59,55 +60,45 @@ class FyersBroker : public IBroker {
                                   "WIPRO"},
             .default_symbol = "RELIANCE",
             .default_exchange = "NSE",
-            .brokerage_info = "\u20B920/order or 0.03% (whichever lower)",
+            .brokerage_info = "\u20B920/order, \u20B910 with Fyers Prime",
         };
     }
 
+    // `auth_code`: the address the browser ended at after the login, or the code in it. A session ends at half
+    // past six in the morning, and Fyers wants a login by the user every day.
     TokenExchangeResponse exchange_token(const QString& api_key, const QString& api_secret,
                                          const QString& auth_code) override;
-
-    // Fyers issues a refresh token valid for 15 days. Silent refresh additionally
-    // requires the user's trading PIN, stored in additional_data["pin"].
-    bool supports_silent_refresh() const override { return true; }
-    TokenExchangeResponse refresh_session(const BrokerCredentials& creds) override;
+    SessionCheck validate_session(const BrokerCredentials& creds) override;
 
     OrderPlaceResponse place_order(const BrokerCredentials& creds, const UnifiedOrder& order) override;
-    ApiResponse<QJsonObject> modify_order(const BrokerCredentials& creds, const QString& order_id,
-                                          const QJsonObject& modifications) override;
+    OrderPlaceResponse change_order(const BrokerCredentials& creds, const OrderChange& change) override;
     ApiResponse<QJsonObject> cancel_order(const BrokerCredentials& creds, const QString& order_id) override;
     ApiResponse<QVector<BrokerOrderInfo>> get_orders(const BrokerCredentials& creds) override;
-    ApiResponse<QJsonObject> get_trade_book(const BrokerCredentials& creds) override;
+    ApiResponse<QVector<BrokerFill>> get_fills(const BrokerCredentials& creds) override;
     ApiResponse<QVector<BrokerPosition>> get_positions(const BrokerCredentials& creds) override;
     ApiResponse<QVector<BrokerHolding>> get_holdings(const BrokerCredentials& creds) override;
     ApiResponse<BrokerFunds> get_funds(const BrokerCredentials& creds) override;
     ApiResponse<QVector<BrokerQuote>> get_quotes(const BrokerCredentials& creds,
                                                  const QVector<QString>& symbols) override;
-    ApiResponse<QVector<BrokerCandle>> get_history(const BrokerCredentials& creds, const QString& symbol,
-                                                   const QString& resolution, const QString& from_date,
-                                                   const QString& to_date) override;
-
-    // --- Multi-quote & Market Depth ---
-    ApiResponse<QVector<BrokerQuote>> get_multi_quotes(const BrokerCredentials& creds,
-                                                       const QVector<QPair<QString, QString>>& symbols) override;
-
     ApiResponse<MarketDepth> get_market_depth(const BrokerCredentials& creds, const QString& symbol,
                                               const QString& exchange) override;
+    // `underlying`: an index or a share by our name. Without an expiry, the chain of the next one
     ApiResponse<QVector<OptionChainEntry>> get_option_chain(const BrokerCredentials& creds, const QString& underlying,
                                                             const QString& exchange, const QString& expiry,
                                                             int strike_count = 0) override;
-
-    // Market depth — GET /data/depth (5-level bid/ask)
-    ApiResponse<QVector<BrokerQuote>> get_historical_quotes_single(const BrokerCredentials& creds,
-                                                                   const QString& symbol, const QString& start,
-                                                                   const QString& end, int limit = 1000) override;
-
-    // Market clock — GET /api/v3/marketStatus.
+    ApiResponse<QVector<BrokerCandle>> get_history(const BrokerCredentials& creds, const QString& symbol,
+                                                   const QString& resolution, const QString& from_date,
+                                                   const QString& to_date) override;
+    // Whether shares are being traded at the NSE
     ApiResponse<MarketClock> get_clock(const BrokerCredentials& creds) override;
-
-    // --- Margin Calculator --- POST /api/v3/multiorder/margin (native; total only, no SPAN breakdown)
     ApiResponse<OrderMargin> get_order_margins(const BrokerCredentials& creds, const UnifiedOrder& order) override;
+    ApiResponse<BasketMargin> get_basket_margins(const BrokerCredentials& creds,
+                                                 const QVector<UnifiedOrder>& orders) override;
 
-    // GTT — /api/v3/gtt/orders[/sync].
+    // Waits until a question about prices may go to Fyers; whoever asks one past this adapter has to call it
+    // too. False: that would take too long.
+    bool wait_for_prices(const BrokerCredentials& creds) const;
+
     GttPlaceResponse gtt_place(const BrokerCredentials& creds, const GttOrder& order) override;
     ApiResponse<GttOrder> gtt_get(const BrokerCredentials& creds, const QString& gtt_id) override;
     ApiResponse<QVector<GttOrder>> gtt_list(const BrokerCredentials& creds) override;
@@ -115,17 +106,18 @@ class FyersBroker : public IBroker {
                                      const GttOrder& updated) override;
     ApiResponse<QJsonObject> gtt_cancel(const BrokerCredentials& creds, const QString& gtt_id) override;
 
-    // Multi-order batch (up to 10 legs) — non-virtual; callers reach via dynamic_cast.
-    ApiResponse<QJsonObject> place_multi_order(const BrokerCredentials& creds, const QVector<UnifiedOrder>& orders);
-
   protected:
     QMap<QString, QString> auth_headers(const BrokerCredentials& creds) const override;
 
   private:
-    /// Fyers uses int wire values for type/side and string for product, so
-    /// two maps are needed.
-    static const BrokerEnumMap<int>& fyers_int_map();
-    static const BrokerEnumMap<QString>& fyers_str_map();
+    // The answer to one call, or why there is none
+    ApiResponse<QJsonObject> ask(const BrokerCredentials& creds, const char* method, const QString& path,
+                                 const QJsonObject& body = {}) const;
+    // The list called `list` in the answer
+    ApiResponse<QJsonArray> rows(const BrokerCredentials& creds, const QString& path, const char* list) const;
+    // The quotes of these tickers, by ticker
+    ApiResponse<QHash<QString, QJsonObject>> live_prices(const BrokerCredentials& creds,
+                                                         const QStringList& tickers) const;
 };
 
 } // namespace fincept::trading

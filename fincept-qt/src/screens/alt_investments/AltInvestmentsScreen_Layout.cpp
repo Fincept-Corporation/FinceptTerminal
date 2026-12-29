@@ -108,9 +108,9 @@ void AltInvestmentsScreen::setup_ui() {
 QWidget* AltInvestmentsScreen::create_header() {
     auto* bar = new QWidget(this);
     bar->setObjectName("altHeader");
-    bar->setMinimumHeight(46);
+    bar->setMinimumHeight(30);
     auto* hl = new QHBoxLayout(bar);
-    hl->setContentsMargins(16, 0, 16, 0);
+    hl->setContentsMargins(16, 3, 16, 3);
     hl->setSpacing(8);
 
     auto* tc = new QVBoxLayout;
@@ -395,7 +395,9 @@ QWidget* AltInvestmentsScreen::create_right_panel(QWidget* parent) {
     cvl->addWidget(result_view_, 1);
 
     pane_->set_content(content);
-    pane_->set_cache_key(QStringLiteral("alt_investments"));
+    // "v2": a remembered calculation is never refreshed by itself, so yields and default rates of the earlier formulas
+    // would otherwise stay on screen for the 30 days they are kept.
+    pane_->set_cache_key(QStringLiteral("alt_investments/v2"));
     pane_->set_auto_delay(300); // analyzers and categories are browsed quickly
     // Deterministic local calculations: a remembered result whose inputs match (set_signature: the form
     // JSON cli.py receives) needs no re-run; changed inputs show "Inputs changed — RUN AGAIN".

@@ -432,6 +432,7 @@ def _service_argv(argv):
         pct = params.get("synergy_pct")
         if isinstance(pct, (int, float)) and not isinstance(pct, bool) and "volume_discount" not in params:
             params["volume_discount"] = pct / 100.0 if pct > 1.0 else pct
+            params.setdefault("supplier_rationalization_benefit", 0.0)  # the saving given is the whole saving
     return [argv[0], "cost", synergy_type, json.dumps(params)]
 # ---- service ABI shim (MAAnalyticsService) END ----
 

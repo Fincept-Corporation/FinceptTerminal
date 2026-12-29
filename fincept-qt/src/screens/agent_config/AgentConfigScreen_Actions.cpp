@@ -1,15 +1,14 @@
 // src/screens/agent_config/AgentConfigScreen_Actions.cpp
 //
 // The agents screen's command-bar actions, rail clicks, status bar, service
-// wiring, the coding-agent run settings dialog (from the Agent Workbench), the
+// wiring, the run settings dialog (from the Agent Workbench), the
 // one-time carry-over of the Workbench's saved screen state, and the screen's
 // one stylesheet.
-#include "screens/agent_config/AgentConfigScreen.h"
-
 #include "core/events/EventBus.h"
 #include "core/logging/Logger.h"
 #include "core/session/ScreenStateManager.h"
 #include "mcp/server/McpHttpServer.h"
+#include "screens/agent_config/AgentConfigScreen.h"
 #include "screens/agent_config/AgentPromptTemplates.h"
 #include "screens/agent_config/AgentRail.h"
 #include "screens/agent_config/AgentRunCommon.h"
@@ -36,11 +35,10 @@
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDir>
+#include <QDoubleSpinBox>
 #include <QFontMetrics>
 #include <QGridLayout>
 #include <QHBoxLayout>
-#include <QJsonObject>
-#include <QJsonValue>
 #include <QLabel>
 #include <QMenu>
 #include <QPushButton>
@@ -297,16 +295,8 @@ void AgentConfigScreen::update_status() {
             if (a.id != agent_id)
                 continue;
             selection = tr("AGENT %1").arg(a.name);
-            // The config's model: a plain id, or an object naming it.
-            const QJsonValue mv = a.config.value(QStringLiteral("model"));
-            QString m = mv.toString();
-            if (mv.isObject()) {
-                const QJsonObject mo = mv.toObject();
-                m = mo.value(QStringLiteral("model_id")).toString();
-                if (m.isEmpty())
-                    m = mo.value(QStringLiteral("model")).toString();
-            }
-            model = a.provider.isEmpty() ? m : (m.isEmpty() ? a.provider : a.provider + QStringLiteral(" · ") + m);
+            // Not the model in the agent's own file: a run always takes the one chosen in Settings.
+            model = agents_panel_->run_model_text();
             break;
         }
     }
@@ -344,15 +334,15 @@ void AgentConfigScreen::update_status() {
                           ready > 0 ? SB::Tone::Ok : SB::Tone::Dim);
 }
 
-// ── Coding-agent run settings (the Agent Workbench's SETTINGS) ────────────────
+// ── Run settings: coding agents (the Agent Workbench's SETTINGS) and agentic tasks ─
 
 void AgentConfigScreen::open_run_settings() {
-    // Only what is about coding-agent runs themselves. Everything about harnesses
+    // Only what is about the runs themselves. Everything about harnesses
     // (paths, defaults, sign-in, API keys) is on HARNESSES / Settings › AI Agents.
     auto& svc = ca::CodingAgentService::instance();
     QDialog dlg(centre_); // under the "awbScreen" host: its object-name styles apply
     dlg.setObjectName(QStringLiteral("awbDialog"));
-    dlg.setWindowTitle(tr("Coding-agent run settings"));
+    dlg.setWindowTitle(tr("Run settings"));
     dlg.setMinimumWidth(qMax(480, QFontMetrics(ui::fonts::font()).averageCharWidth() * 60));
     auto* v = new QVBoxLayout(&dlg);
     auto* grid = new QGridLayout;
@@ -396,6 +386,31 @@ void AgentConfigScreen::open_run_settings() {
     grid->addWidget(ws_lbl, r, 0);
     grid->addWidget(ws_path, r, 1);
     grid->addWidget(ws_open, r, 2);
+    ++r;
+
+    QDoubleSpinBox* cost_spin = nullptr;
+    if (agentic_mode_enabled_) {
+        auto* cost_lbl = new QLabel(tr("COST CAP PER AGENTIC TASK"), &dlg);
+        cost_lbl->setObjectName(QStringLiteral("awbLabel"));
+        cost_spin = new QDoubleSpinBox(&dlg);
+        cost_spin->setDecimals(2);
+        cost_spin->setRange(services::AgentService::kMinTaskCostUsd, services::AgentService::kMaxTaskCostUsd);
+        cost_spin->setPrefix(QStringLiteral("$"));
+        cost_spin->setValue(services::AgentService::max_task_cost_usd());
+        cost_spin->setAccessibleName(tr("Cost cap per agentic task in dollars"));
+        auto* cost_hint =
+            new QLabel(tr("A local agentic task stops when the model calls of its steps reach this. It is checked "
+                          "between steps, so the last one can go over it. A model without a known price (Fincept "
+                          "credits, a gateway, your own server) has no dollar figure: only the token, time and step "
+                          "limits stop it."),
+                       &dlg);
+        cost_hint->setObjectName(QStringLiteral("awbHint"));
+        cost_hint->setWordWrap(true);
+        grid->addWidget(cost_lbl, r, 0);
+        grid->addWidget(cost_spin, r, 1, Qt::AlignLeft);
+        ++r;
+        grid->addWidget(cost_hint, r, 0, 1, 3);
+    }
     grid->setColumnStretch(1, 1);
     v->addLayout(grid);
 
@@ -413,6 +428,7 @@ void AgentConfigScreen::open_run_settings() {
     connect(cancel, &QPushButton::clicked, &dlg, &QDialog::reject);
     auto* save = new QPushButton(tr("SAVE"), &dlg);
     save->setObjectName(QStringLiteral("awbPrimaryBtn"));
+    save->setProperty("fincept_agent_risk", "account"); // agents: sets what an agentic task may spend
     connect(save, &QPushButton::clicked, &dlg, &QDialog::accept);
     buttons->addWidget(cancel);
     buttons->addWidget(save);
@@ -422,6 +438,8 @@ void AgentConfigScreen::open_run_settings() {
         return;
     svc.set_max_concurrent(conc_spin->value());
     svc.set_notify_on_finish(notify->isChecked());
+    if (cost_spin)
+        services::AgentService::set_max_task_cost_usd(cost_spin->value());
     update_status();
 }
 

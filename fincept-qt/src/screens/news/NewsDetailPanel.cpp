@@ -732,7 +732,7 @@ void NewsDetailPanel::show_article(const services::NewsArticle& article) {
     headline_label_->setText(article.headline);
 
     // Priority badge
-    QString pstr = services::priority_string(article.priority);
+    QString pstr = services::news_label(services::priority_string(article.priority));
     // A chip tinted with the priority colour, its text in that colour.
     const QColor pcolor(services::priority_color(article.priority));
     priority_badge_->setText(pstr);
@@ -751,12 +751,12 @@ void NewsDetailPanel::show_article(const services::NewsArticle& article) {
         sentiment_badge_->setStyleSheet(
             QString("color: %1; padding: 1px 4px;").arg(ui::colors::TEXT_TERTIARY()));
     } else {
-        QString sstr = services::sentiment_string(article.sentiment);
+        QString sstr = services::news_label(services::sentiment_string(article.sentiment));
         const QString scolor = article.sentiment == services::Sentiment::BULLISH   ? ui::colors::POSITIVE()
                                : article.sentiment == services::Sentiment::BEARISH ? ui::colors::NEGATIVE()
                                                                                    : ui::colors::TEXT_SECONDARY();
         // The label alone hid how strong the tone is (+0.16 and +0.93 both read BULLISH).
-        sstr += QStringLiteral(" %1%2").arg(article.sentiment_score > 0 ? "+" : "").arg(article.sentiment_score, 0, 'f', 2);
+        sstr += QLatin1Char(' ') + ui::formatting::signed_number(article.sentiment_score, 2);
         sentiment_badge_->setText(sstr);
         sentiment_badge_->setToolTip(
             tr("Headline tone, finance-tuned VADER: -1 bearish … +1 bullish (±0.15 = neutral)"));
@@ -764,11 +764,11 @@ void NewsDetailPanel::show_article(const services::NewsArticle& article) {
     }
 
     // Tier badge
-    QStringList tier_names = {"", "WIRE", "MAJOR", "SPECIALTY", "BLOG"};
-    QString tier_text = (article.tier >= 1 && article.tier <= 4) ? tier_names[article.tier] : "OTHER";
+    const QStringList tier_names = {QString(), tr("WIRE"), tr("MAJOR"), tr("SPECIALTY"), tr("BLOG")};
+    QString tier_text = (article.tier >= 1 && article.tier <= 4) ? tier_names[article.tier] : tr("OTHER");
     tier_badge_->setText(tier_text);
 
-    category_label_->setText(article.category);
+    category_label_->setText(services::news_label(article.category));
     // Absolute time in the display zone, with the zone and how long ago.
     {
         namespace fmt = ui::formatting;
@@ -783,7 +783,7 @@ void NewsDetailPanel::show_article(const services::NewsArticle& article) {
         if (!article.lang.isEmpty())
             parts << article.lang.toUpper();
         if (!article.region.isEmpty())
-            parts << article.region;
+            parts << services::news_label(article.region);
         time_label_->setText(parts.join(QStringLiteral(" · ")));
         time_label_->setToolTip(article.undated
                                     ? tr("The feed gives no publication time for this item; first seen %1.")
@@ -812,14 +812,15 @@ void NewsDetailPanel::show_article(const services::NewsArticle& article) {
     // Market impact (what the event can do to prices) and threat (security /
     // physical / systemic risk) are separate judgements, shown separately.
     {
-        QString text = tr("Market impact: %1").arg(services::impact_string(article.impact));
+        QString text = tr("Market impact: %1").arg(services::news_label(services::impact_string(article.impact)));
         if (!article.event_type.isEmpty())
-            text += QStringLiteral(" · ") + article.event_type;
+            text += QStringLiteral(" · ") + services::news_label(article.event_type);
         if (article.threat.level != services::ThreatLevel::INFO) {
-            text += QStringLiteral("\n") + tr("Threat: %1 (%2, %3% conf)")
-                                               .arg(services::threat_level_string(article.threat.level),
-                                                    article.threat.category)
-                                               .arg(static_cast<int>(article.threat.confidence * 100));
+            text += QStringLiteral("\n") +
+                    tr("Threat: %1 (%2, %3% conf)")
+                        .arg(services::news_label(services::threat_level_string(article.threat.level)),
+                             services::news_label(article.threat.category))
+                        .arg(static_cast<int>(article.threat.confidence * 100));
             const QString threat_color =
                 ui::colors::legible(QColor(services::threat_level_color(article.threat.level)));
             impact_label_->setStyleSheet(QString("color: %1; background: transparent;").arg(threat_color));
@@ -998,7 +999,7 @@ void NewsDetailPanel::show_analysis(const services::NewsAnalysis& analysis) {
     const QString urg = analysis.market_impact.urgency.toUpper();
     if (auto* t = ai_kpis_->tile(QStringLiteral("urgency"))) {
         // BREAKING is the server's most urgent level (LOW < MEDIUM < HIGH < BREAKING).
-        t->set_value(urg.isEmpty() ? ui::formatting::placeholder() : urg);
+        t->set_value(urg.isEmpty() ? ui::formatting::placeholder() : services::news_label(urg));
         t->set_tone(urg.isEmpty()                                                    ? Tone::Neutral
                     : (urg == "HIGH" || urg == "BREAKING" || urg == "CRITICAL") ? Tone::Negative
                     : urg == "MEDIUM"                                           ? Tone::Warning
@@ -1007,7 +1008,7 @@ void NewsDetailPanel::show_analysis(const services::NewsAnalysis& analysis) {
     // API sends snake_case (e.g. "moderate_positive"); show it as readable words.
     const QString pred = analysis.market_impact.prediction;
     if (auto* t = ai_kpis_->tile(QStringLiteral("outlook"))) {
-        t->set_value(pred.isEmpty() ? tr("neutral") : QString(pred).replace('_', ' '));
+        t->set_value(pred.isEmpty() ? tr("neutral") : services::news_label(QString(pred).replace('_', ' ')));
         t->set_tone(pred.contains("positive") ? Tone::Positive
                                               : (pred.contains("negative") ? Tone::Negative : Tone::Neutral));
     }
@@ -1074,7 +1075,7 @@ void NewsDetailPanel::show_analysis(const services::NewsAnalysis& analysis) {
                 const QString level = sig.level.isEmpty() ? tr("none") : sig.level;
                 auto* name = new QTableWidgetItem(risk_rows[r].first);
                 name->setForeground(QColor(ui::colors::TEXT_SECONDARY()));
-                auto* lvl = new QTableWidgetItem(level.toUpper());
+                auto* lvl = new QTableWidgetItem(services::news_label(level.toUpper()));
                 lvl->setForeground(QColor(risk_color(level)));
                 QFont f = lvl->font();
                 f.setBold(true);

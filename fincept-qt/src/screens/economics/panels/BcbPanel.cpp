@@ -10,7 +10,6 @@
 #include "core/logging/Logger.h"
 #include "services/economics/EconomicsService.h"
 
-#include <QDate>
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -65,7 +64,7 @@ void BcbPanel::build_controls(QHBoxLayout* thl) {
 
     series_combo_ = new QComboBox;
     for (const auto& s : kBcbSeries)
-        series_combo_->addItem(s.label + " (" + s.unit + ")", s.command);
+        add_choice(series_combo_, s.label + " (" + s.unit + ")", s.command);
     series_combo_->setMinimumHeight(26);
     series_combo_->setMinimumWidth(260);
 
@@ -77,7 +76,7 @@ void BcbPanel::on_fetch() {
     const int idx = series_combo_->currentIndex();
     const auto& series = kBcbSeries[idx];
 
-    show_loading(tr("Fetching BCB: %1…").arg(series.label));
+    show_loading(tr("Fetching BCB: %1…").arg(shown_text(series.label)));
     execute_query(kBcbSourceId, kBcbScript, series.command, {},
                   "bcb_" + series.command);
 }
@@ -139,11 +138,8 @@ void BcbPanel::on_result(const QString& request_id, const services::EconomicsRes
     meta.units = unit;
     meta.frequency = result.data["frequency"].toString();
     meta.note = tr("SGS series %1").arg(result.data["series_id"].toVariant().toString());
-    if (cmd == QLatin1String("selic")) {
-        // SGS 432 is published forward to the next Copom meeting; the cards use today's target.
-        meta.stats_cutoff = QDate::currentDate();
+    if (cmd == QLatin1String("selic")) // SGS 432 is published ahead; the cards stop at today
         meta.note += tr(" · dates after today carry the target in force until the next Copom meeting");
-    }
     set_series_meta(meta);
     display(rows, title);
     LOG_DEBUG("BcbPanel", QString("Displayed %1 records: %2").arg(rows.size()).arg(title));

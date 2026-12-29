@@ -17,7 +17,7 @@
       "config": {
         "model": {
           "provider": "openai",
-          "model_id": "gpt-4-turbo",
+          "model_id": "gpt-6.2-sol",
           "temperature": 0.3,
           "max_tokens": 3000
         },
@@ -50,7 +50,7 @@
       "config": {
         "model": {
           "provider": "openai",
-          "model_id": "gpt-4-turbo",
+          "model_id": "gpt-6.2-sol",
           "temperature": 0.3,
           "max_tokens": 3000
         },
@@ -83,7 +83,7 @@
       "config": {
         "model": {
           "provider": "openai",
-          "model_id": "gpt-4-turbo",
+          "model_id": "gpt-6.2-sol",
           "temperature": 0.3,
           "max_tokens": 3000
         },
@@ -116,7 +116,7 @@
       "config": {
         "model": {
           "provider": "openai",
-          "model_id": "gpt-4-turbo",
+          "model_id": "gpt-6.2-sol",
           "temperature": 0.3,
           "max_tokens": 3000
         },
@@ -149,7 +149,7 @@
       "config": {
         "model": {
           "provider": "openai",
-          "model_id": "gpt-4-turbo",
+          "model_id": "gpt-6.2-sol",
           "temperature": 0.3,
           "max_tokens": 3000
         },
@@ -182,7 +182,7 @@
       "config": {
         "model": {
           "provider": "openai",
-          "model_id": "gpt-4-turbo",
+          "model_id": "gpt-6.2-sol",
           "temperature": 0.3,
           "max_tokens": 3000
         },
@@ -215,7 +215,7 @@
       "config": {
         "model": {
           "provider": "openai",
-          "model_id": "gpt-4-turbo",
+          "model_id": "gpt-6.2-sol",
           "temperature": 0.3,
           "max_tokens": 3000
         },
@@ -248,7 +248,7 @@
       "config": {
         "model": {
           "provider": "openai",
-          "model_id": "gpt-4-turbo",
+          "model_id": "gpt-6.2-sol",
           "temperature": 0.3,
           "max_tokens": 3000
         },
@@ -281,7 +281,7 @@
       "config": {
         "model": {
           "provider": "openai",
-          "model_id": "gpt-4-turbo",
+          "model_id": "gpt-6.2-sol",
           "temperature": 0.3,
           "max_tokens": 3000
         },
@@ -314,7 +314,7 @@
       "config": {
         "model": {
           "provider": "openai",
-          "model_id": "gpt-4-turbo",
+          "model_id": "gpt-6.2-sol",
           "temperature": 0.3,
           "max_tokens": 3000
         },
@@ -347,7 +347,7 @@
       "config": {
         "model": {
           "provider": "openai",
-          "model_id": "gpt-4-turbo",
+          "model_id": "gpt-6.2-sol",
           "temperature": 0.3,
           "max_tokens": 3000
         },
@@ -380,7 +380,7 @@
       "config": {
         "model": {
           "provider": "openai",
-          "model_id": "gpt-4-turbo",
+          "model_id": "gpt-6.2-sol",
           "temperature": 0.3,
           "max_tokens": 3000
         },
@@ -413,7 +413,7 @@
       "config": {
         "model": {
           "provider": "openai",
-          "model_id": "gpt-4-turbo",
+          "model_id": "gpt-6.2-sol",
           "temperature": 0.3,
           "max_tokens": 3000
         },
@@ -446,7 +446,7 @@
       "config": {
         "model": {
           "provider": "openai",
-          "model_id": "gpt-4-turbo",
+          "model_id": "gpt-6.2-sol",
           "temperature": 0.3,
           "max_tokens": 3000
         },
@@ -479,7 +479,7 @@
       "config": {
         "model": {
           "provider": "openai",
-          "model_id": "gpt-4-turbo",
+          "model_id": "gpt-6.2-sol",
           "temperature": 0.3,
           "max_tokens": 3000
         },
@@ -512,7 +512,7 @@
       "config": {
         "model": {
           "provider": "openai",
-          "model_id": "gpt-4-turbo",
+          "model_id": "gpt-6.2-sol",
           "temperature": 0.3,
           "max_tokens": 3000
         },
@@ -545,7 +545,7 @@
       "config": {
         "model": {
           "provider": "openai",
-          "model_id": "gpt-4-turbo",
+          "model_id": "gpt-6.2-sol",
           "temperature": 0.3,
           "max_tokens": 3000
         },
@@ -578,7 +578,7 @@
       "config": {
         "model": {
           "provider": "openai",
-          "model_id": "gpt-4-turbo",
+          "model_id": "gpt-6.2-sol",
           "temperature": 0.3,
           "max_tokens": 3000
         },
@@ -611,7 +611,7 @@
       "config": {
         "model": {
           "provider": "openai",
-          "model_id": "gpt-4-turbo",
+          "model_id": "gpt-6.2-sol",
           "temperature": 0.3,
           "max_tokens": 3000
         },
@@ -644,7 +644,7 @@
       "config": {
         "model": {
           "provider": "openai",
-          "model_id": "gpt-4-turbo",
+          "model_id": "gpt-6.2-sol",
           "temperature": 0.3,
           "max_tokens": 3000
         },

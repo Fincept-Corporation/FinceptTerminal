@@ -8,6 +8,7 @@
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
+#include <QFileInfo>
 #include <QProcess>
 #include <QThread>
 #include <QtTest>
@@ -254,6 +255,39 @@ class TestProcessTree : public QObject {
         wait_until_dead(gc, 5000);
         QCOMPARE(cls, static_cast<DWORD>(BELOW_NORMAL_PRIORITY_CLASS));
 #endif
+    }
+
+    void running_from_names_what_runs_from_a_folder() {
+        const QFileInfo exe(QCoreApplication::applicationFilePath());
+        QProcess p;
+        QVERIFY(running_from(exe.absolutePath()).isEmpty());
+        const qint64 gc = start_parent(p, QStringLiteral("wait"));
+        QVERIFY(gc > 0);
+        QCOMPARE(running_from(exe.absolutePath()), QList<QProcess*>{&p});
+        QCOMPARE(running_from(exe.absolutePath() + QLatin1Char('/')), QList<QProcess*>{&p});
+        QVERIFY(running_from(exe.absolutePath() + QStringLiteral("x")).isEmpty()); // a folder, not a prefix
+        // Only of the thread that asks: a QProcess belongs to one.
+        qsizetype elsewhere = -1;
+        std::unique_ptr<QThread> t(QThread::create([&]() { elsewhere = running_from(exe.absolutePath()).size(); }));
+        t->start();
+        QVERIFY(t->wait(10000));
+        QCOMPARE(elsewhere, 0);
+        kill_tree(&p);
+        QVERIFY(p.waitForFinished(10000));
+        QVERIFY(running_from(exe.absolutePath()).isEmpty());
+    }
+
+    void a_stop_reason_is_told_until_the_next_start() {
+        QProcess p;
+        QVERIFY(start_parent(p, QStringLiteral("wait")) > 0);
+        QVERIFY(stop_reason(&p).isEmpty());
+        stop_tree(&p, QStringLiteral("because"));
+        QVERIFY(p.waitForFinished(10000));
+        QCOMPARE(stop_reason(&p), QStringLiteral("because"));
+        QVERIFY(start_parent(p, QStringLiteral("exit")) > 0);
+        QVERIFY(stop_reason(&p).isEmpty());
+        p.waitForFinished(10000);
+        kill_tree(&p); // the grandchild it left
     }
 
     void restart_of_the_same_qprocess_gets_a_fresh_tree() {

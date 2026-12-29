@@ -9,7 +9,54 @@
 
 namespace fincept::ai_chat {
 
-QString extract_openai_message_text(const QJsonObject& msg) {
+// Shared by the blocking (eventloop_request), streaming (do_streaming_request) and model-list
+// paths and by the arena, so all of them show the provider's real reason rather than Qt's
+// generic transport string.
+QString parse_server_error_message(const QByteArray& body) {
+    const QJsonDocument doc = QJsonDocument::fromJson(body);
+    // Google's OpenAI-compatible API wraps the error in a list.
+    const QJsonObject ej = doc.isArray() ? doc.array().first().toObject() : doc.object();
+
+    // Mistral, NVIDIA and FastAPI servers (vLLM): {"detail": "…"} or {"detail": [{"loc": […], "msg": "…"}]}.
+    const auto detail_text = [](const QJsonValue& detail) {
+        if (detail.isString())
+            return detail.toString();
+        QStringList parts;
+        for (const QJsonValue& v : detail.toArray()) {
+            const QJsonObject one = v.toObject();
+            const QString said = one.value(QLatin1String("msg")).toString();
+            const QString field = one.value(QLatin1String("loc")).toArray().last().toString();
+            if (!said.isEmpty())
+                parts << (field.isEmpty() ? said : field + QStringLiteral(": ") + said);
+        }
+        return parts.join(QStringLiteral("; "));
+    };
+
+    // Top-level {"message": ...} (Cerebras, Novita, SiliconFlow; Mistral puts its details in there).
+    const QJsonValue message = ej.value(QLatin1String("message"));
+    QString server_msg =
+        message.isObject() ? detail_text(message.toObject().value(QLatin1String("detail"))) : message.toString();
+
+    // Nested {"error": {"message": ..., "metadata": {"raw": ...}}}: OpenAI and most that follow it.
+    const QJsonValue error = ej.value(QLatin1String("error"));
+    if (server_msg.isEmpty() && error.isObject()) {
+        const QJsonObject eo = error.toObject();
+        server_msg = eo.value(QLatin1String("message")).toString();
+        // OpenRouter surfaces upstream errors in metadata.raw.
+        const QJsonObject md = eo.value(QLatin1String("metadata")).toObject();
+        const QString raw = md.value(QLatin1String("raw")).toString();
+        if (!raw.isEmpty())
+            server_msg += " (upstream " + md.value(QLatin1String("provider_name")).toString() + ": " + raw + ")";
+    }
+    // Some gateways return {"error": "<string>"} — surface it verbatim.
+    if (server_msg.isEmpty())
+        server_msg = error.toString();
+    if (server_msg.isEmpty())
+        server_msg = detail_text(ej.value(QLatin1String("detail")));
+    return server_msg;
+}
+
+QString extract_openai_message_text(const QJsonObject& msg, bool reply_is_whole) {
     // Plain string content — the standard shape
     QJsonValue cv = msg["content"];
     if (cv.isString()) {
@@ -30,12 +77,11 @@ QString extract_openai_message_text(const QJsonObject& msg) {
             return joined;
     }
 
-    // Reasoning models (kimi-k2.5/k2.6/k2-thinking, deepseek-reasoner, some
-    // xAI grok-4 reasoning variants) put the final answer in `reasoning_content`
-    // when max_tokens is exhausted mid-reasoning, or when `content` is deliberately
-    // empty. Fall back so the user sees the chain-of-thought instead of nothing.
+    // Some reasoning models (kimi, deepseek, some grok variants) finish with an empty
+    // `content` and everything in `reasoning_content`. Not for a reply cut off while it
+    // was still thinking: that text is no answer, and the caller says what happened.
     QString rc = msg["reasoning_content"].toString();
-    if (!rc.isEmpty())
+    if (reply_is_whole && !rc.isEmpty())
         return rc;
 
     // Some OpenAI-compatible providers (newer OpenAI, Groq) emit a `refusal`
@@ -48,7 +94,7 @@ QString extract_openai_message_text(const QJsonObject& msg) {
     return {};
 }
 
-QString extract_anthropic_content_text(const QJsonArray& content) {
+QString extract_anthropic_content_text(const QJsonArray& content, bool reply_is_whole) {
     QString text;
     QString thinking_fallback;
     for (const auto& bv : content) {
@@ -60,12 +106,12 @@ QString extract_anthropic_content_text(const QJsonArray& content) {
             thinking_fallback = b["thinking"].toString();
         }
     }
-    if (!text.isEmpty())
+    if (!text.isEmpty() || !reply_is_whole)
         return text;
     return thinking_fallback;
 }
 
-QString extract_gemini_parts_text(const QJsonArray& parts) {
+QString extract_gemini_parts_text(const QJsonArray& parts, bool reply_is_whole) {
     QString text;
     QString thought_fallback;
     for (const auto& pv : parts) {
@@ -82,9 +128,26 @@ QString extract_gemini_parts_text(const QJsonArray& parts) {
             text += t;
         }
     }
-    if (!text.isEmpty())
+    if (!text.isEmpty() || !reply_is_whole)
         return text;
     return thought_fallback;
+}
+
+// ── <think> reasoning stripping ────────────────────────────────────────────
+// Reasoning models (MiniMax M2.7, DeepSeek-R1, …) embed chain-of-thought in
+// <think>…</think> blocks inside the visible content. Strip those so the chat
+// bubble only shows the answer. Streaming uses a stateful filter inline in
+// do_streaming_request; this helper is for non-streamed bodies (tool-loop
+// final synthesis, Gemini/Fincept fallback).
+QString strip_think_blocks(QString content) {
+    static const QRegularExpression rx(QStringLiteral("<\\s*think\\s*>[\\s\\S]*?<\\s*/\\s*think\\s*>"),
+                                       QRegularExpression::CaseInsensitiveOption);
+    content.remove(rx);
+    // Drop a dangling unmatched <think>…(no closing) — emit nothing past it.
+    static const QRegularExpression rx_open(QStringLiteral("<\\s*think\\s*>[\\s\\S]*$"),
+                                            QRegularExpression::CaseInsensitiveOption);
+    content.remove(rx_open);
+    return content.trimmed();
 }
 
 // ── Text/XML tool-call recovery ────────────────────────────────────────────
@@ -150,10 +213,13 @@ bool parse_tool_call_object(const QJsonObject& obj, TextToolCall& out) {
         name = obj["function"].toString();
     if (name.isEmpty())
         return false;
-    QJsonObject args = obj["arguments"].toObject();
-    if (args.isEmpty() && obj["arguments"].isString())
-        args = QJsonDocument::fromJson(obj["arguments"].toString().toUtf8()).object();
-    out = {name, args};
+    out = {name, obj["arguments"].toObject()};
+    const QString text = obj["arguments"].toString().trimmed();
+    if (!text.isEmpty()) {
+        const QJsonDocument doc = QJsonDocument::fromJson(text.toUtf8());
+        out.args = doc.object();
+        out.args_broken = !doc.isObject();
+    }
     return true;
 }
 
@@ -167,7 +233,7 @@ bool has_text_tool_markup(const QString& content) {
     return rx.match(content).hasMatch();
 }
 
-std::vector<TextToolCall> extract_text_tool_calls(const QString& content, QStringList* raw_blocks) {
+std::vector<TextToolCall> extract_text_tool_calls(const QString& content, QStringList* raw_blocks, bool every_pattern) {
     std::vector<TextToolCall> calls;
 
     // --- Pattern 1: <tool_call> … </tool_call>, optionally namespaced ---
@@ -208,7 +274,7 @@ std::vector<TextToolCall> extract_text_tool_calls(const QString& content, QStrin
     }
 
     // --- Pattern 2: <invoke name="…"> with <parameter> children or JSON body ---
-    if (calls.empty()) {
+    if (every_pattern || calls.empty()) {
         static const QRegularExpression rx_invoke("<invoke\\s+name=\"([^\"]+)\"[^>]*>([\\s\\S]*?)</invoke>",
                                                   QRegularExpression::MultilineOption |
                                                       QRegularExpression::DotMatchesEverythingOption);
@@ -251,7 +317,7 @@ std::vector<TextToolCall> extract_text_tool_calls(const QString& content, QStrin
     }
 
     // --- Pattern 3: [ns:]tool_call … /[ns:]tool_call ---
-    if (calls.empty()) {
+    if (every_pattern || calls.empty()) {
         static const QRegularExpression rx("(?:\\w+:)?tool_call\\s+([\\s\\S]*?)\\s*/(?:\\w+:)?tool_call",
                                            QRegularExpression::MultilineOption);
         auto it = rx.globalMatch(content);
@@ -268,15 +334,15 @@ std::vector<TextToolCall> extract_text_tool_calls(const QString& content, QStrin
             }
             if (got)
                 continue;
-            // Not JSON — an unnamed raw command (SQL, …). Hand it back for the
-            // caller to map; we can't name a tool without the registry.
+            // Not JSON — an unnamed raw command (SQL, …). Hand it back so the
+            // caller can say that it named no tool.
             if (raw_blocks && !body.isEmpty())
                 raw_blocks->append(body);
         }
     }
 
     // --- Pattern 4: ```tool_call fenced JSON ---
-    if (calls.empty()) {
+    if (every_pattern || calls.empty()) {
         static const QRegularExpression rx("```tool_call\\s*\\n([\\s\\S]*?)\\n\\s*```",
                                            QRegularExpression::MultilineOption);
         auto it = rx.globalMatch(content);

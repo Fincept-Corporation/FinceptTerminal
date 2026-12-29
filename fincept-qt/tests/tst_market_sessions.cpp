@@ -63,6 +63,9 @@ class TstMarketSessions : public QObject {
 
     void holiday_calendars_data();
     void holiday_calendars();
+    void full_year_closures_data();
+    void full_year_closures();
+    void special_hours();
     void holiday_state_and_early_close();
     void holiday_coverage_report();
     void json_overrides();
@@ -115,9 +118,9 @@ void TstMarketSessions::venue_table_is_consistent() {
     }
     // The venues the terminal is expected to know.
     for (const char* id : {"NYSE", "NASDAQ", "CME", "TSX", "B3", "BMV", "LSE", "XETRA", "FRA", "PARIS", "AMSTERDAM",
-                           "SIX", "MILAN", "BME", "STOCKHOLM", "JSE", "TADAWUL", "DFM", "ADX", "TASE", "NSE", "BSE",
+                           "SIX", "MILAN", "BME", "STOCKHOLM", "JSE", "TADAWUL", "DFM", "ADX", "TASE", "NSE", "BSE", "NFO", "BFO", "MCX", "CDS",
                            "SGX", "HKEX", "SSE", "SZSE", "TSE", "KRX", "TWSE", "ASX", "NZX", "IDX", "SET", "MYX",
-                           "FX", "CRYPTO"})
+                           "HOSE", "HNX", "UPCOM", "MOEX", "FX", "CRYPTO"})
         QVERIFY2(venue_by_code(QString::fromLatin1(id)), id);
     // Country codes name the main venue (the dashboard's region keys).
     QCOMPARE(venue_by_code(QStringLiteral("us"))->id, QStringLiteral("NYSE"));
@@ -126,7 +129,14 @@ void TstMarketSessions::venue_table_is_consistent() {
     QCOMPARE(venue_by_code(QStringLiteral("CN"))->id, QStringLiteral("SSE"));
     QCOMPARE(venue_by_code(QStringLiteral("IN"))->id, QStringLiteral("NSE"));
     QCOMPARE(venue_by_code(QStringLiteral("XETR"))->id, QStringLiteral("XETRA"));
-    QVERIFY(!venue_by_code(QStringLiteral("MCX")));
+    QCOMPARE(venue_by_code(QStringLiteral("NFO"))->id, QStringLiteral("NFO"));
+    QCOMPARE(venue_by_code(QStringLiteral("BSE_FO"))->id, QStringLiteral("BFO"));
+    QCOMPARE(venue_by_code(QStringLiteral("BCD"))->id, QStringLiteral("CDS"));
+    QCOMPARE(venue_by_code(QStringLiteral("VN"))->id, QStringLiteral("HOSE"));
+    QCOMPARE(venue_by_code(QStringLiteral("RU"))->id, QStringLiteral("MOEX"));
+    // Yahoo's old code for Moscow is India's commodity exchange here.
+    QCOMPARE(venue_by_code(QStringLiteral("MCX"))->country, QStringLiteral("IN"));
+    QVERIFY(!venue_by_code(QStringLiteral("NCDEX")));
     QVERIFY(!venue_by_code(QString()));
 }
 
@@ -160,7 +170,11 @@ void TstMarketSessions::symbol_to_venue_data() {
         {"^IXIC", "", "NASDAQ"},       {"^N225", "", "TSE"},           {"^NSEI", "", "NSE"},
         {"^BSESN", "", "BSE"},         {"^FTSE", "", "LSE"},           {"^HSI", "", "HKEX"},
         {"^GDAXI", "", "XETRA"},       {"^SET.BK", "", "SET"},         {"^NOSUCHINDEX", "", ""},
-        {"EURUSD", "FOREX", "FX"},     {"", "", ""},                   {"GOLD", "MCX", ""},
+        {"EURUSD", "FOREX", "FX"},     {"", "", ""},                   {"GOLD", "MCX", "MCX"},
+        {"VCB.VN", "", "HOSE"},        {"SHS", "HNX", "HNX"},          {"BSR", "UPCOM", "UPCOM"},
+        {"SBER.ME", "", "MOEX"},       {"SBER", "MISX", "MOEX"},       {"^VNINDEX.VN", "", "HOSE"},
+        {"^JKLQ45", "", "IDX"},        {"^IBX50", "", "B3"},           {"XU030.IS", "", "ISTANBUL"},
+        {"^HSNF", "", "HKEX"},         {"^AXFJ", "", "ASX"},           {"6488.TWO", "", "TPEX"},
     };
     for (const auto& r : rows) {
         QTest::newRow(qPrintable(QStringLiteral("%1|%2").arg(QString::fromLatin1(r.sym), QString::fromLatin1(r.hint))))
@@ -204,6 +218,11 @@ void TstMarketSessions::state_across_dst_data() {
     QTest::newRow("XETRA 08:05 CET closed") << "XETRA" << tms_utc(2026, 1, 15, 7, 5) << SessionState::Closed;
     QTest::newRow("NSE 09:20 IST") << "NSE" << tms_utc(2026, 3, 9, 3, 50) << SessionState::Open;
     QTest::newRow("NSE 09:10 IST pre") << "NSE" << tms_utc(2026, 3, 9, 3, 40) << SessionState::Pre;
+    QTest::newRow("NFO 15:35 IST in July") << "NFO" << tms_utc(2026, 7, 30, 10, 5) << SessionState::Closed;
+    QTest::newRow("NFO 15:35 IST in August") << "NFO" << tms_utc(2026, 8, 4, 10, 5) << SessionState::Open;
+    QTest::newRow("NFO 15:42 IST in August") << "NFO" << tms_utc(2026, 8, 4, 10, 12) << SessionState::Closed;
+    QTest::newRow("BFO 15:42 IST in December") << "BFO" << tms_utc(2026, 12, 8, 10, 12) << SessionState::Open;
+    QTest::newRow("NSE 15:42 IST in December") << "NSE" << tms_utc(2026, 12, 8, 10, 12) << SessionState::Post;
     QTest::newRow("NSE 15:45 IST post") << "NSE" << tms_utc(2026, 3, 9, 10, 15) << SessionState::Post;
     // ASX opens 10:00 AEDT = 23:00 UTC the previous day; AEST (winter) = 00:00 UTC.
     QTest::newRow("ASX 10:30 AEDT") << "ASX" << tms_utc(2026, 1, 14, 23, 30) << SessionState::Open;
@@ -278,8 +297,21 @@ void TstMarketSessions::lunch_breaks_data() {
     // IDX: Mon-Thu break 12:00-13:30, Friday 11:30-14:00.
     QTest::newRow("IDX Thu 12:00 lunch") << "IDX" << tms_utc(2026, 1, 15, 5, 0) << SessionState::Lunch;
     QTest::newRow("IDX Thu 13:45") << "IDX" << tms_utc(2026, 1, 15, 6, 45) << SessionState::Open;
-    QTest::newRow("IDX Fri 11:45 lunch") << "IDX" << tms_utc(2026, 1, 16, 4, 45) << SessionState::Lunch;
-    QTest::newRow("IDX Fri 13:45 lunch") << "IDX" << tms_utc(2026, 1, 16, 6, 45) << SessionState::Lunch;
+    QTest::newRow("IDX Fri 11:45 lunch") << "IDX" << tms_utc(2026, 1, 23, 4, 45) << SessionState::Lunch;
+    QTest::newRow("IDX Fri 13:45 lunch") << "IDX" << tms_utc(2026, 1, 23, 6, 45) << SessionState::Lunch;
+    // Vietnam: 09:15-11:30 and 13:00-14:45 in Ho Chi Minh City; Hanoi has no opening auction, UPCoM no closing one.
+    QTest::newRow("HOSE 09:05 auction") << "HOSE" << tms_utc(2026, 1, 15, 2, 5) << SessionState::Pre;
+    QTest::newRow("HNX 09:05") << "HNX" << tms_utc(2026, 1, 15, 2, 5) << SessionState::Open;
+    QTest::newRow("HOSE 12:00 lunch") << "HOSE" << tms_utc(2026, 1, 15, 5, 0) << SessionState::Lunch;
+    QTest::newRow("HOSE 14:40") << "HOSE" << tms_utc(2026, 1, 15, 7, 40) << SessionState::Open;
+    QTest::newRow("HOSE 14:50 after the close") << "HOSE" << tms_utc(2026, 1, 15, 7, 50) << SessionState::Post;
+    QTest::newRow("UPCOM 14:50") << "UPCOM" << tms_utc(2026, 1, 15, 7, 50) << SessionState::Open;
+    // Moscow (UTC+3): morning, main and evening session. Weekend sessions are not modelled.
+    QTest::newRow("MOEX 08:00 morning") << "MOEX" << tms_utc(2026, 1, 15, 5, 0) << SessionState::Pre;
+    QTest::newRow("MOEX 18:45") << "MOEX" << tms_utc(2026, 1, 15, 15, 45) << SessionState::Open;
+    QTest::newRow("MOEX 20:00 evening") << "MOEX" << tms_utc(2026, 1, 15, 17, 0) << SessionState::Post;
+    QTest::newRow("MOEX Saturday") << "MOEX" << tms_utc(2026, 1, 17, 9, 0) << SessionState::Closed;
+    QTest::newRow("KRX 19:00 after-market") << "KRX" << tms_utc(2026, 12, 21, 10, 0) << SessionState::Post;
 }
 
 void TstMarketSessions::lunch_breaks() {
@@ -338,6 +370,10 @@ void TstMarketSessions::us_dst_linked_venues() {
     const Venue& bmv = tms_venue("BMV");
     QCOMPARE(session_open_utc(bmv, QDate(2026, 1, 15)), tms_utc(2026, 1, 15, 14, 30));
     QCOMPARE(session_open_utc(bmv, QDate(2026, 7, 15)), tms_utc(2026, 7, 15, 13, 30));
+    // MCX closes 23:55 IST in US winter, 23:30 IST in US summer.
+    const Venue& mcx = tms_venue("MCX");
+    QCOMPARE(session_close_utc(mcx, QDate(2026, 12, 28)), tms_utc(2026, 12, 28, 18, 25));
+    QCOMPARE(session_close_utc(mcx, QDate(2026, 7, 15)), tms_utc(2026, 7, 15, 18, 0));
 }
 
 void TstMarketSessions::crypto_never_closes() {
@@ -391,6 +427,9 @@ void TstMarketSessions::holiday_calendars_data() {
     QTest::newRow("NSE civic polls 2026") << "NSE" << QDate(2026, 1, 15) << false;
     QTest::newRow("BSE Diwali Balipratipada 2026") << "BSE" << QDate(2026, 11, 10) << false;
     QTest::newRow("NSE day after Balipratipada") << "NSE" << QDate(2026, 11, 11) << true;
+    QTest::newRow("NSE Bakri Id 2027") << "NSE" << QDate(2027, 5, 17) << false;
+    QTest::newRow("BSE Diwali 2027") << "BSE" << QDate(2027, 10, 29) << false;
+    QTest::newRow("NSE first Monday of May 2027") << "NSE" << QDate(2027, 5, 3) << true;
     // Hong Kong / China
     QTest::newRow("HKEX day after Easter Monday 2026") << "HKEX" << QDate(2026, 4, 7) << false;
     QTest::newRow("HKEX first weekday after Christmas 2027") << "HKEX" << QDate(2027, 12, 27) << false;
@@ -404,6 +443,142 @@ void TstMarketSessions::holiday_calendars() {
     QFETCH(QDate, date);
     QFETCH(bool, trading);
     QCOMPARE(is_trading_day(tms_venue(qPrintable(venue)), date), trading);
+}
+
+// Every weekday without a session, from the exchanges' published calendars; the days of 2026 were also
+// compared with the days on which shares really traded. Half days are not in the lists.
+void TstMarketSessions::full_year_closures_data() {
+    QTest::addColumn<QString>("venue");
+    QTest::addColumn<int>("year");
+    QTest::addColumn<QString>("days");
+
+    const struct {
+        const char* venue;
+        int year;
+        const char* days;
+    } rows[] = {
+        {"ASX", 2026,
+         "01-01 01-26 04-03 04-06 06-08 12-25 12-28"},
+        {"ASX", 2027,
+         "01-01 01-26 03-26 03-29 06-14 12-27 12-28"},
+        {"B3", 2026,
+         "01-01 02-16 02-17 04-03 04-21 05-01 06-04 09-07 10-12 11-02 11-20 12-24 12-25 12-31"},
+        {"B3", 2027,
+         "01-01 02-08 02-09 03-26 04-21 05-27 09-07 10-12 11-02 11-15 12-24 12-31"},
+        {"BME", 2026,
+         "01-01 04-03 04-06 05-01 12-25"},
+        {"BME", 2027,
+         "01-01 03-26 03-29"},
+        {"HOSE", 2026,
+         "01-01 01-02 02-16 02-17 02-18 02-19 02-20 04-27 04-30 05-01 08-31 09-01 09-02 11-24"},
+        {"HOSE", 2027,
+         "01-01 02-04 02-05 02-08 02-09 02-10 04-16 04-30 05-03 09-02 09-03 11-24"},
+        {"IDX", 2026,
+         "01-01 01-16 02-16 02-17 03-18 03-19 03-20 03-23 03-24 04-03 05-01 05-14 05-15 05-27 05-28 06-01 "
+         "06-16 08-17 08-25 12-24 12-25 12-31"},
+        {"IDX", 2027,
+         "01-01 01-05 02-05 03-08 03-09 03-10 03-11 03-12 03-15 03-25 03-26 05-06 05-17 05-18 05-19 05-20 "
+         "06-01 08-17 12-24 12-31"},
+        {"ISTANBUL", 2026,
+         "01-01 03-20 04-23 05-01 05-19 05-27 05-28 05-29 07-15 10-29"},
+        {"ISTANBUL", 2027,
+         "01-01 03-09 03-10 03-11 04-23 05-17 05-18 05-19 07-15 08-30 10-29"},
+        {"KRX", 2026,
+         "01-01 02-16 02-17 02-18 03-02 05-01 05-05 05-25 06-03 07-17 08-17 09-24 09-25 10-05 10-09 12-25 "
+         "12-31"},
+        {"KRX", 2027,
+         "01-01 02-08 02-09 03-01 05-03 05-05 05-13 07-19 08-16 09-14 09-15 09-16 10-04 10-11 12-27 12-31"},
+        {"MILAN", 2026,
+         "01-01 04-03 04-06 05-01 12-24 12-25 12-31"},
+        {"MILAN", 2027,
+         "01-01 03-26 03-29"},
+        {"MOEX", 2026,
+         "01-01 01-02 01-07 02-23 05-01 06-12 11-04 12-31"},
+        {"MOEX", 2027,
+         "01-01 01-07 02-23 03-08 11-04 12-31"},
+        {"MYX", 2026,
+         "01-01 02-02 02-17 02-18 03-20 03-23 05-01 05-27 06-01 06-02 06-17 08-25 08-31 09-16 11-09 12-25"},
+        {"MYX", 2027,
+         "01-01 01-22 02-01 02-08 02-24 03-10 03-11 05-17 05-20 06-07 06-08 08-16 08-31 09-16 10-28"},
+        {"SGX", 2026,
+         "01-01 02-17 02-18 04-03 05-01 05-27 06-01 08-10 11-09 12-25"},
+        {"SGX", 2027,
+         "01-01 02-08 03-10 03-26 05-17 05-20 08-09 10-28"},
+        {"TSX", 2026,
+         "01-01 02-16 04-03 05-18 07-01 08-03 09-07 10-12 12-25 12-28"},
+        {"TSX", 2027,
+         "01-01 02-15 03-26 05-24 07-01 08-02 09-06 10-11 12-27 12-28"},
+        {"TW", 2026,
+         "01-01 02-12 02-13 02-16 02-17 02-18 02-19 02-20 02-27 04-03 04-06 05-01 06-19 07-10 09-25 09-28 "
+         "10-09 10-23 10-26 12-25"},
+        {"TW", 2027,
+         "01-01 02-02 02-03 02-04 02-05 02-08 02-09 02-10 03-01 04-05 04-06 04-30 06-09 09-15 09-28 10-11 "
+         "10-25 12-24 12-31"},
+    };
+    for (const auto& r : rows)
+        QTest::newRow(qPrintable(QStringLiteral("%1 %2").arg(QString::fromLatin1(r.venue)).arg(r.year)))
+            << QString::fromLatin1(r.venue) << r.year << QString::fromLatin1(r.days);
+}
+
+void TstMarketSessions::full_year_closures() {
+    QFETCH(QString, venue);
+    QFETCH(int, year);
+    QFETCH(QString, days);
+    const Venue& v = tms_venue(qPrintable(venue));
+    QCOMPARE(holiday_coverage(v, year), HolidayCoverage::Full);
+    QStringList closed;
+    for (QDate d(year, 1, 1); d.year() == year; d = d.addDays(1)) {
+        if (d.dayOfWeek() <= 5 && !is_trading_day(v, d)) {
+            closed << d.toString(QStringLiteral("MM-dd"));
+            QVERIFY2(!holiday_name(v, d).isEmpty(), qPrintable(d.toString(Qt::ISODate)));
+        }
+    }
+    QCOMPARE(closed.join(QLatin1Char(' ')), days);
+}
+
+void TstMarketSessions::special_hours() {
+    const auto open_local = [](const char* id, QDate d) {
+        return session_open_utc(tms_venue(id), d).toTimeZone(tms_venue(id).tz).time();
+    };
+    const auto close_local = [](const char* id, QDate d) {
+        return session_close_utc(tms_venue(id), d).toTimeZone(tms_venue(id).tz).time();
+    };
+    // Late openings: Seoul's first trading day, the college entrance exam (whole day moved), Ash Wednesday.
+    QCOMPARE(open_local("KRX", QDate(2026, 1, 2)), QTime(10, 0));
+    QCOMPARE(close_local("KRX", QDate(2026, 1, 2)), QTime(15, 30));
+    QCOMPARE(open_local("KRX", QDate(2026, 11, 19)), QTime(10, 0));
+    QCOMPARE(close_local("KRX", QDate(2026, 11, 19)), QTime(16, 30));
+    QCOMPARE(open_local("KRX", QDate(2026, 11, 20)), QTime(9, 0));
+    QCOMPARE(open_local("B3", QDate(2026, 2, 18)), QTime(13, 0));
+    QCOMPARE(close_local("B3", QDate(2026, 2, 18)), QTime(18, 0));
+    QCOMPARE(open_local("B3", QDate(2027, 2, 10)), QTime(13, 0));
+
+    // Half days.
+    const struct {
+        const char* venue;
+        QDate day;
+        QTime close;
+    } half[] = {
+        {"TSX", QDate(2026, 12, 24), QTime(13, 0)},      {"ASX", QDate(2026, 12, 24), QTime(14, 10)},
+        {"ASX", QDate(2022, 12, 23), QTime(14, 10)},     {"ASX", QDate(2027, 12, 31), QTime(14, 10)},
+        {"BME", QDate(2026, 12, 31), QTime(14, 0)},      {"MILAN", QDate(2027, 12, 24), QTime(14, 5)},
+        {"ISTANBUL", QDate(2027, 3, 8), QTime(12, 40)},  {"ISTANBUL", QDate(2026, 10, 28), QTime(12, 40)},
+        {"SGX", QDate(2027, 2, 5), QTime(12, 0)},        {"SGX", QDate(2026, 12, 24), QTime(12, 0)},
+    };
+    for (const auto& h : half) {
+        const DaySchedule s = day_schedule(tms_venue(h.venue), h.day);
+        QVERIFY2(s.trading && s.early_close, h.venue);
+        QCOMPARE(close_local(h.venue, h.day), h.close);
+    }
+    // A closed exchange reports a holiday, not an open market: paper orders must not fill then.
+    QCOMPARE(tms_state("IDX", tms_utc(2026, 8, 17, 3, 0)), SessionState::Holiday);
+    QCOMPARE(tms_state("B3", tms_utc(2026, 11, 20, 14, 0)), SessionState::Holiday);
+    // Fixed rules reach beyond the published years, tables do not.
+    QVERIFY(!is_trading_day(tms_venue("TSX"), QDate(2029, 5, 21)));   // Victoria Day
+    QVERIFY(is_trading_day(tms_venue("ASX"), QDate(2027, 4, 26)));    // Anzac Day on a Sunday: no substitute
+    QVERIFY(!is_trading_day(tms_venue("ASX"), QDate(2022, 9, 22)));   // day of mourning
+    QVERIFY(!is_trading_day(tms_venue("B3"), QDate(2022, 12, 30)));   // last weekday of the year
+    QVERIFY(!is_trading_day(tms_venue("MILAN"), QDate(2024, 8, 15))); // Borsa Italiana's own calendar until 2026
 }
 
 void TstMarketSessions::holiday_state_and_early_close() {
@@ -444,51 +619,56 @@ void TstMarketSessions::holiday_coverage_report() {
     QCOMPARE(holiday_coverage(tms_venue("LSE"), 2028), HolidayCoverage::Full);
     QCOMPARE(holiday_coverage(tms_venue("TSE"), 2028), HolidayCoverage::Full);
     QCOMPARE(holiday_coverage(tms_venue("NSE"), 2026), HolidayCoverage::Full);
-    QCOMPARE(holiday_coverage(tms_venue("NSE"), 2027), HolidayCoverage::None);
+    QCOMPARE(holiday_coverage(tms_venue("NSE"), 2027), HolidayCoverage::Full);
+    QCOMPARE(holiday_coverage(tms_venue("NSE"), 2028), HolidayCoverage::None);
     QCOMPARE(holiday_coverage(tms_venue("HKEX"), 2027), HolidayCoverage::Full);
     QCOMPARE(holiday_coverage(tms_venue("HKEX"), 2028), HolidayCoverage::None);
     QCOMPARE(holiday_coverage(tms_venue("SSE"), 2027), HolidayCoverage::Full);
-    QCOMPARE(holiday_coverage(tms_venue("ASX"), 2026), HolidayCoverage::None);
+    QCOMPARE(holiday_coverage(tms_venue("ASX"), 2028), HolidayCoverage::Full);
+    QCOMPARE(holiday_coverage(tms_venue("MILAN"), 2028), HolidayCoverage::None);
+    QCOMPARE(holiday_coverage(tms_venue("KRX"), 2028), HolidayCoverage::None);
+    QCOMPARE(holiday_coverage(tms_venue("UPCOM"), 2027), HolidayCoverage::Full);
+    QCOMPARE(holiday_coverage(tms_venue("NZX"), 2026), HolidayCoverage::None);
     QCOMPARE(holiday_coverage(tms_venue("CME"), 2026), HolidayCoverage::None);
 }
 
 void TstMarketSessions::json_overrides() {
-    const Venue& asx = tms_venue("ASX");
-    QVERIFY(is_trading_day(asx, QDate(2026, 1, 26)));
+    const Venue& nzx = tms_venue("NZX"); // no built-in calendar
+    QVERIFY(is_trading_day(nzx, QDate(2026, 2, 6)));
 
     const QByteArray json = R"({
       "calendars": {
-        "asx": {
+        "nzx": {
           "years": [2026],
-          "days": [ {"date": "2026-01-26", "name": "Australia Day"},
-                    {"date": "2026-12-24", "close": "14:10"} ]
+          "days": [ {"date": "2026-02-06", "name": "Waitangi Day"},
+                    {"date": "2026-12-24", "close": "12:45"} ]
         },
         "IN": {
           "days": [ {"date": "2026-11-08", "open": "18:00", "close": "19:15", "name": "Muhurat Trading"},
                     {"date": "2026-11-10", "remove": true},
-                    {"date": "2027-01-26", "name": "Republic Day"} ]
+                    {"date": "2028-01-26", "name": "Republic Day"} ]
         }
       }
     })";
     QString error;
     QVERIFY2(load_holiday_overrides_json(json, &error), qPrintable(error));
 
-    QVERIFY(!is_trading_day(asx, QDate(2026, 1, 26)));
-    QCOMPARE(holiday_name(asx, QDate(2026, 1, 26)), QStringLiteral("Australia Day"));
-    QCOMPARE(holiday_coverage(asx, 2026), HolidayCoverage::Full);
-    QCOMPARE(session_close_utc(asx, QDate(2026, 12, 24)), tms_utc(2026, 12, 24, 3, 10)); // 14:10 AEDT
+    QVERIFY(!is_trading_day(nzx, QDate(2026, 2, 6)));
+    QCOMPARE(holiday_name(nzx, QDate(2026, 2, 6)), QStringLiteral("Waitangi Day"));
+    QCOMPARE(holiday_coverage(nzx, 2026), HolidayCoverage::Full);
+    QCOMPARE(session_close_utc(nzx, QDate(2026, 12, 24)), tms_utc(2026, 12, 23, 23, 45)); // 12:45 NZDT
 
-    // Special Sunday session on NSE; removed entry trades again; 2027 now partial.
+    // Special Sunday session on NSE; removed entry trades again; 2028 now partial.
     const Venue& nse = tms_venue("NSE");
     QVERIFY(is_trading_day(nse, QDate(2026, 11, 8)));
     QCOMPARE(tms_state("NSE", tms_utc(2026, 11, 8, 12, 45)), SessionState::Open); // 18:15 IST
     QCOMPARE(tms_state("NSE", tms_utc(2026, 11, 8, 14, 0)), SessionState::Closed);
     QVERIFY(is_trading_day(nse, QDate(2026, 11, 10)));
-    QCOMPARE(holiday_coverage(nse, 2027), HolidayCoverage::Partial);
-    QVERIFY(!is_trading_day(tms_venue("BSE"), QDate(2027, 1, 26))); // shared "IN" calendar
+    QCOMPARE(holiday_coverage(nse, 2028), HolidayCoverage::Partial);
+    QVERIFY(!is_trading_day(tms_venue("BSE"), QDate(2028, 1, 26))); // shared "IN" calendar
 
     reset_holiday_overrides();
-    QVERIFY(is_trading_day(asx, QDate(2026, 1, 26)));
+    QVERIFY(is_trading_day(nzx, QDate(2026, 2, 6)));
     QVERIFY(!is_trading_day(nse, QDate(2026, 11, 10)));
 }
 
@@ -521,6 +701,12 @@ void TstMarketSessions::session_minutes_and_bars_per_year() {
     const Venue& nyse = tms_venue("NYSE");
     QCOMPARE(session_minutes(nyse), 390.0);
     QCOMPARE(session_minutes(tms_venue("NSE")), 375.0);
+    QCOMPARE(session_minutes(tms_venue("NFO")), 390.0);
+    const Venue& nfo = tms_venue("NFO");
+    QCOMPARE(contract_last_trade_utc(nfo, QDate(2026, 12, 29), true), tms_utc(2026, 12, 29, 10, 0));   // 15:30 IST
+    QCOMPARE(contract_last_trade_utc(nfo, QDate(2026, 12, 29), false), tms_utc(2026, 12, 29, 10, 15)); // 15:45 IST
+    QCOMPARE(contract_last_trade_utc(nfo, QDate(2026, 9, 29), true), tms_utc(2026, 9, 29, 10, 10));
+    QVERIFY(!contract_last_trade_utc(nfo, QDate(2026, 12, 25), true).isValid()); // Christmas
     QCOMPARE(session_minutes(tms_venue("TSE")), 330.0); // 150 + 180
     QCOMPARE(session_minutes(tms_venue("HKEX")), 330.0);
     QCOMPARE(session_minutes(tms_venue("FX")), 1440.0);
@@ -609,8 +795,12 @@ void TstMarketSessions::currency_for_symbol_cases_data() {
         {"XYZ.IL", "", ""},          {"BTC-USD", "", "USD"},     {"SOL-USDT", "", "USDT"},  {"ETH-EUR", "", "EUR"},
         {"BTC-USDC", "", "USDC"},    {"ETH-BTC", "", "BTC"},     {"ETH-FDUSD", "", "FDUSD"},
         {"EURUSD=X", "", "USD"},     {"USDJPY=X", "", "JPY"},    {"JPY=X", "", "JPY"},      {"GC=F", "", ""},
-        {"^GSPC", "", ""},           {"RELIANCE", "NSE", "INR"}, {"NSE:SBIN-EQ", "", "INR"}, {"GOLD", "MCX", ""},
-        {"", "", ""},
+        {"^GSPC", "", ""},           {"RELIANCE", "NSE", "INR"}, {"NSE:SBIN-EQ", "", "INR"}, {"GOLD", "MCX", "INR"},
+        {"BBCA.JK", "", "IDR"},      {"VCB.VN", "", "VND"},      {"SHS", "HNX", "VND"},     {"SBER.ME", "", "RUB"},
+        {"THYAO.IS", "", "TRY"},     {"1155.KL", "", "MYR"},     {"D05.SI", "", "SGD"},     {"2330.TW", "", "TWD"},
+        {"6488.TWO", "", "TWD"},     {"005930.KS", "", "KRW"},   {"0700.HK", "", "HKD"},    {"600519.SS", "", "CNY"},
+        {"ECOPETROL.CL", "", "COP"}, {"TLV.RO", "", "RON"},      {"LUCK.KA", "", "PKR"},    {"SAMP-N0000.CM", "", "LKR"},
+        {"NBK.KW", "", "KWF"},       {"", "", ""},
     };
     for (const auto& r : rows)
         QTest::newRow(qPrintable(QStringLiteral("%1|%2").arg(QString::fromLatin1(r.sym), QString::fromLatin1(r.hint))))

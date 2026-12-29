@@ -6,6 +6,7 @@ Commands (one JSON object on stdout, always exit code 0 for handled outcomes):
       Listed option chain, DELAYED quotes. Primary source: Cboe's public delayed-quote
       feed (cdn.cboe.com, about 15 minutes delayed, no key); fallback: Yahoo Finance
       through yfinance (delayed; one request per expiry, so at most N expiries).
+      While Cboe refuses programs altogether, "auto" asks it again only every few hours.
   deriv_market.py treasury_curve [--year YYYY]
       U.S. Treasury daily par yield curve (CMT), home.treasury.gov, public domain.
   deriv_market.py futures_curve <ROOT> [--months N]
@@ -65,6 +66,10 @@ CBOE_INDEX = {"SPX", "XSP", "NDX", "RUT", "VIX", "DJX", "OEX", "XEO", "MRUT", "M
 # Yahoo index tickers whose listed options trade under another root.
 YAHOO_TO_CBOE = {"GSPC": "SPX", "SPX": "SPX", "NDX": "NDX", "RUT": "RUT", "VIX": "VIX", "DJI": "DJX", "XSP": "XSP",
                  "OEX": "OEX", "XEO": "XEO"}
+# Has options for certain: refused for this one too, the feed is closed to us, whatever the symbol.
+CBOE_CONTROL = "SPY"
+CBOE_PAUSE_S = 6 * 3600
+CBOE_REFUSED = "Cboe currently refuses programs that ask for its delayed option quotes (HTTP {})."
 CHAIN_COLUMNS = ["e", "k", "c", "bid", "ask", "last", "vol", "oi", "iv", "delta", "gamma", "theta", "vega"]
 OCC = re.compile(r"^(?P<root>.+?)(?P<exp>\d{6})(?P<cp>[CP])(?P<strike>\d{8})$")
 
@@ -99,6 +104,16 @@ def whole(v):
     return None if f is None else int(f)
 
 
+def new_york_today():
+    """The date on the U.S. options exchanges: an option is not over because it is already tomorrow here."""
+    now = datetime.now(timezone.utc)
+    try:
+        from zoneinfo import ZoneInfo
+        return now.astimezone(ZoneInfo("America/New_York")).date()
+    except Exception:  # no time zone database: standard time
+        return (now - timedelta(hours=5)).date()
+
+
 def now_utc_iso():
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
@@ -113,7 +128,41 @@ def cboe_base(symbol):
     return s
 
 
-def cboe_chain(symbol):
+def cboe_pause_file():
+    import fincept_paths
+    return fincept_paths.cache_file("derivatives", "cboe_refused.json")
+
+
+def cboe_paused():
+    """The HTTP status Cboe refused everybody with a short while ago, or None."""
+    try:
+        path = cboe_pause_file()
+        if 0 <= time.time() - path.stat().st_mtime < CBOE_PAUSE_S:
+            return int(json.loads(path.read_text(encoding="utf-8"))["status"])
+    except (OSError, ValueError, KeyError, TypeError, ImportError):
+        pass
+    return None
+
+
+def cboe_refuses_all():
+    """The HTTP status when the feed refuses the control symbol as well, else None. Remembered."""
+    import requests
+
+    try:
+        with requests.get(CBOE_URL.format(CBOE_CONTROL), headers=UA, timeout=10, stream=True) as r:
+            if r.status_code == 200:
+                return None
+            status = r.status_code
+    except requests.exceptions.RequestException:
+        return None
+    try:
+        cboe_pause_file().write_text(json.dumps({"status": status}), encoding="utf-8")
+    except (OSError, ImportError):
+        pass
+    return status
+
+
+def cboe_chain(symbol, ask_anyway=False):
     import requests
 
     base = cboe_base(symbol)
@@ -123,6 +172,9 @@ def cboe_chain(symbol):
                                   "stocks, ETFs and indices.", symbol=symbol)
     if not base or not re.match(r"^[A-Z][A-Z0-9./-]{0,11}$", base):
         return fail("bad_symbol", f"'{symbol}' is not a symbol Cboe lists.", symbol=symbol)
+    refused = None if ask_anyway else cboe_paused()
+    if refused:
+        return fail("feed_unavailable", CBOE_REFUSED.format(refused), symbol=symbol)
     candidates = (["_" + base, base] if base in CBOE_INDEX else [base, "_" + base])
     body = None
     last_status = None
@@ -142,7 +194,10 @@ def cboe_chain(symbol):
         if r.status_code not in (403, 404):
             return fail("feed_unavailable", f"Cboe delayed quotes answered HTTP {r.status_code}.", symbol=symbol)
     if body is None:
-        # The CDN answers 403 / 404 for symbols it has no options for.
+        # 403 / 404: no options for this symbol, or no quotes for programs at all.
+        refused = cboe_refuses_all()
+        if refused:
+            return fail("feed_unavailable", CBOE_REFUSED.format(refused), symbol=symbol)
         return fail("no_options", f"Cboe lists no options for {base} (HTTP {last_status}).", symbol=symbol)
 
     data = body.get("data") if isinstance(body, dict) else None
@@ -154,7 +209,7 @@ def cboe_chain(symbol):
         quote_dt = datetime.strptime(qt[:19], "%Y-%m-%dT%H:%M:%S")
     except ValueError:
         quote_dt = None
-    quote_date = quote_dt.date() if quote_dt else date.today()
+    quote_date = quote_dt.date() if quote_dt else new_york_today()
     after_close = bool(quote_dt and (quote_dt.hour, quote_dt.minute) >= (16, 0))
 
     allowed = {base, base + "W", base + "P"}
@@ -255,7 +310,7 @@ def yahoo_chain(symbol, max_expiries, budget_s=45.0):
         return fail("feed_unavailable", f"Yahoo Finance could not be reached ({type(e).__name__}).", symbol=symbol)
     if not expiries:
         return fail("no_options", f"Yahoo Finance lists no options for {symbol}.", symbol=symbol)
-    today = date.today()
+    today = new_york_today()
     expiries = [e for e in expiries if e >= today.isoformat()]
     total = len(expiries)
     wanted = expiries[:max(1, max_expiries)]
@@ -333,15 +388,18 @@ def cmd_chain(args):
             i += 1
     if source == "yahoo":
         return yahoo_chain(symbol, max_exp)
-    primary = cboe_chain(symbol)
+    primary = cboe_chain(symbol, ask_anyway=source == "cboe")
+    if source == "cboe" and primary.get("status") == "feed_unavailable":
+        primary["message"] += " Choose Yahoo Finance as the source."
     if primary.get("ok") or source == "cboe" or primary.get("status") == "bad_symbol":
         return primary
     fallback = yahoo_chain(symbol, max_exp)
     if fallback.get("ok"):
         fallback["fallback_reason"] = primary.get("message", "Cboe delayed quotes were unavailable.")
         return fallback
-    if primary.get("status") == "no_options" and fallback.get("status") == "no_options":
-        return fail("no_options", f"No listed options found for {symbol}. Options are available for US-listed "
+    if fallback.get("status") == "no_options":
+        where = "" if primary.get("status") == "no_options" else " at Yahoo Finance (Cboe could not be asked)"
+        return fail("no_options", f"No listed options found for {symbol}{where}. Options are available for US-listed "
                                   "stocks, ETFs and indices.", symbol=symbol)
     return fail("feed_unavailable", "{} {}".format(primary.get("message", ""), fallback.get("message", "")).strip(),
                 symbol=symbol)
@@ -485,6 +543,7 @@ def cmd_futures(args):
         row = sub.iloc[-1]
         prev = sub["Close"].iloc[-2] if len(sub) > 1 else None
         return {"date": str(sub.index[-1].date()), "last": num(row.get("Close")), "prev": num(prev),
+                "prev_date": str(sub.index[-2].date()) if len(sub) > 1 else None,
                 "volume": whole(row.get("Volume")) or 0}
 
     out_rows = []

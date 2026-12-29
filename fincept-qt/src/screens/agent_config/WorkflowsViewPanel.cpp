@@ -2,14 +2,15 @@
 #include "screens/agent_config/WorkflowsViewPanel.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "screens/agent_config/AgentProfileRows.h"
 #include "screens/agent_config/AgentResultFormat.h"
 #include "services/agents/AgentService.h"
+#include "services/instruments/InstrumentResolver.h"
 #include "services/llm/LlmService.h"
 #include "storage/repositories/LlmProfileRepository.h"
 #include "storage/repositories/PortfolioRepository.h"
 #include "ui/theme/Theme.h"
-#include "services/instruments/InstrumentResolver.h"
 #include "ui/theme/ThemeManager.h"
 #include "ui/widgets/EmptyState.h"
 #include "ui/widgets/symbol/SymbolSearchBox.h"
@@ -285,7 +286,7 @@ QWidget* WorkflowsViewPanel::build_params_panel() {
         symbol_input_->set_compact(true);
         symbol_input_->set_clear_on_pick(false);
         symbol_input_->set_recent_key(QStringLiteral("agent_workflows"));
-        symbol_input_->set_placeholder(tr("Ticker or company, e.g. AAPL"));
+        symbol_input_->set_placeholder(core::market::with_home_symbols(tr("Ticker or company, e.g. AAPL")));
         symbol_input_->setMinimumWidth(QFontMetrics(ui::fonts::font(-2)).horizontalAdvance(QString(16, QLatin1Char('M'))));
         sl->addWidget(symbol_input_, 1);
     }
@@ -470,7 +471,7 @@ void WorkflowsViewPanel::setup_connections() {
         run_btn_->setEnabled(true);
         run_btn_->setText(tr("RUN WORKFLOW"));
         if (r.success) {
-            agent_result::show_markdown(result_display_, r.response);
+            agent_result::show_markdown(result_display_, r.display_text());
             const QString msg = tr("Done in %1").arg(agent_result::duration(r.execution_time_ms));
             output_status_->setText(msg);
             output_status_->setStyleSheet(QString("color:%1;font-size:" + fincept::ui::fonts::px(-4) + "px;").arg(ui::colors::SUCCESS()));
@@ -509,7 +510,7 @@ void WorkflowsViewPanel::setup_connections() {
         run_btn_->setEnabled(true);
         run_btn_->setText(tr("RUN WORKFLOW"));
         if (r.success) {
-            agent_result::show_markdown(result_display_, r.response);
+            agent_result::show_markdown(result_display_, r.display_text());
             const QString msg = tr("Done in %1").arg(agent_result::duration(r.execution_time_ms));
             output_status_->setText(msg);
             output_status_->setStyleSheet(QString("color:%1;font-size:" + fincept::ui::fonts::px(-4) + "px;").arg(ui::colors::SUCCESS()));
@@ -766,7 +767,7 @@ void WorkflowsViewPanel::retranslateUi() {
     if (portfolio_label_)
         portfolio_label_->setText(tr("PORTFOLIO"));
     if (symbol_input_)
-        symbol_input_->set_placeholder(tr("Ticker or company, e.g. AAPL"));
+        symbol_input_->set_placeholder(core::market::with_home_symbols(tr("Ticker or company, e.g. AAPL")));
     if (query_label_)
         query_label_->setText(tr("QUERY"));
     if (query_input_)

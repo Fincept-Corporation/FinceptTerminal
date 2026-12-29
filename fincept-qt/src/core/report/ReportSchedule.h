@@ -51,8 +51,8 @@ inline Frequency frequency_from_id(const QString& id) {
 
 /// Export formats a schedule may produce.
 inline const QStringList& known_formats() {
-    static const QStringList k = {QStringLiteral("pdf"), QStringLiteral("odt"), QStringLiteral("md"),
-                                  QStringLiteral("html")};
+    static const QStringList k = {QStringLiteral("pdf"), QStringLiteral("docx"), QStringLiteral("xlsx"),
+                                  QStringLiteral("odt"), QStringLiteral("md"),   QStringLiteral("html")};
     return k;
 }
 

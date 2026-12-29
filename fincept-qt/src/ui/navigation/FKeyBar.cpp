@@ -30,12 +30,16 @@ TabBar::TabBar(QWidget* parent) : QWidget(parent) {
     tab_layout_->setContentsMargins(4, 0, 4, 0);
     tab_layout_->setSpacing(2);
 
+    // QT_TR_NOOP: retranslateUi() translates them through a variable, which lupdate cannot follow.
     tab_defs_ = {
-        {"dashboard", "DASHBOARD"},   {"markets", "MARKETS"},      {"crypto_trading", "CRYPTO"},
-        {"equity_trading", "EQUITY"}, {"portfolio", "PORTFOLIO"},  {"news", "NEWS"},
-        {"ai_chat", "AI CHAT"},       {"backtesting", "BACKTEST"}, {"algo_trading", "ALGO"},
-        {"node_editor", "NODES"},     {"code_editor", "CODE"},     {"ai_quant_lab", "QUANT LAB"},
-        {"quantlib", "QUANTLIB"},     {"settings", "SETTINGS"},    {"profile", "PROFILE"},
+        {"dashboard", QT_TR_NOOP("DASHBOARD")},   {"markets", QT_TR_NOOP("MARKETS")},
+        {"crypto_trading", QT_TR_NOOP("CRYPTO")}, {"equity_trading", QT_TR_NOOP("EQUITY")},
+        {"portfolio", QT_TR_NOOP("PORTFOLIO")},   {"news", QT_TR_NOOP("NEWS")},
+        {"ai_chat", QT_TR_NOOP("AI CHAT")},       {"backtesting", QT_TR_NOOP("BACKTEST")},
+        {"algo_trading", QT_TR_NOOP("ALGO")},     {"node_editor", QT_TR_NOOP("NODES")},
+        {"code_editor", QT_TR_NOOP("CODE")},      {"ai_quant_lab", QT_TR_NOOP("QUANT LAB")},
+        {"quantlib", QT_TR_NOOP("QUANTLIB")},     {"settings", QT_TR_NOOP("SETTINGS")},
+        {"profile", QT_TR_NOOP("PROFILE")},
     };
     for (const auto& def : tab_defs_)
         add_tab(def);

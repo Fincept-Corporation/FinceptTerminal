@@ -31,7 +31,7 @@ def wilder_rsi(close, period=14):
     """Wilder's RSI, as in the terminal's own IndicatorEngine::compute_rsi.
 
     The first average gain / loss is the simple mean of the first `period` changes; after that
-    avg = (prev_avg * (period - 1) + current) / period. RSI is 100 when the average loss is ~0.
+    avg = (prev_avg * (period - 1) + current) / period. RSI is 100 when the average loss is 0.
     The first `period` bars have no value.
     """
     close = pd.Series(close, dtype=float)
@@ -46,7 +46,7 @@ def wilder_rsi(close, period=14):
     avg_loss = losses[1:period + 1].mean()
 
     def _rsi(ag, al):
-        return 100.0 if al < 1e-10 else 100.0 - 100.0 / (1.0 + ag / al)
+        return 100.0 if al <= 0.0 else 100.0 - 100.0 / (1.0 + ag / al)
 
     out[period] = _rsi(avg_gain, avg_loss)
     for i in range(period + 1, n):

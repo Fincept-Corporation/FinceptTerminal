@@ -1,10 +1,12 @@
 #pragma once
+#include "core/report/ReportBlocks.h"
 #include "core/symbol/IGroupLinked.h"
 #include "screens/common/ISectionLinked.h"
 #include "screens/common/IStatefulScreen.h"
 #include "services/markets/MarketDataService.h"
 #include "services/screener/ScreenerService.h"
 
+#include <QDateTime>
 #include <QHash>
 #include <QJsonObject>
 #include <QPair>
@@ -29,6 +31,7 @@ class QTreeWidgetItem;
 namespace fincept::screens {
 
 class ScreenerCriteriaBuilder;
+class ScreenerMapView;
 class ScreenerResultsModel;
 } // namespace fincept::screens
 
@@ -101,11 +104,14 @@ class ScreenerScreen : public QWidget, public IStatefulScreen, public IGroupLink
 
     // Running screens
     void activate_view(const QString& view_id);
-    void run_current(bool force);
+    /// `since`: another page of the run asked for then (run_since_).
+    void run_current(bool force, const QDateTime& since = {});
     void change_page(int direction);
     void on_results_ready(const services::ScreenerResult& r);
     void on_run_failed(const QString& key, const QString& error);
     void show_result(const services::ScreenerResult& r, const QString& failure);
+    /// Exchange rates for the columns whose figures are in several currencies.
+    void update_rates();
     // Results area without rows — the shared state widgets, never a bare line of text:
     /// A table skeleton with what is happening ("Running Most Actives…").
     void show_loading(const QString& caption);
@@ -120,8 +126,15 @@ class ScreenerScreen : public QWidget, public IStatefulScreen, public IGroupLink
     void set_status(const QString& text, const QString& tooltip = {}, bool warn = false);
     void update_actions();
     void update_count_label();
+    /// Where rows are shown: the table, or the map while its button is down and a screen's result is on.
+    QWidget* results_page();
+    /// Hands the map what the table lists, in its order.
+    void feed_map();
     QString view_id() const;
     QString active_title() const;
+    QString basket_title() const; ///< outside the US: "Indonesia large caps (live quotes)"
+    /// The rows on screen with the criteria behind them, for "Add to report".
+    report::ReportPayload report_payload() const;
     void apply_state(const QVariantMap& state);
     void notify_state_changed();
 
@@ -148,6 +161,19 @@ class ScreenerScreen : public QWidget, public IStatefulScreen, public IGroupLink
                           const QVector<QPair<QString, QString>>& items);
     void export_csv();
 
+    // Watched saved screens (services::ScreenWatchService): run on a schedule, new matches reported
+    QWidget* build_watch_bar(QWidget* parent);
+    void retranslate_watch_bar();
+    /// The bar and the marks in the table, for the screen on show.
+    void update_watch_bar();
+    void on_schedule_picked();
+    /// The saved screen on show, unedited; empty for every other view.
+    QString shown_saved_screen() const;
+    /// "Friday", "26 Dec 2026", "09:30": how a moment is named after "since".
+    static QString since_name(qint64 epoch_secs);
+    /// List text of a saved screen: its name and how many matches are new.
+    static QString saved_screen_label(const QString& name);
+
     // Header
     QWidget* header_bar_ = nullptr;
     QLabel* title_lbl_ = nullptr;
@@ -169,6 +195,7 @@ class ScreenerScreen : public QWidget, public IStatefulScreen, public IGroupLink
     QPushButton* run_btn_ = nullptr;
     QPushButton* save_btn_ = nullptr;
     QPushButton* export_btn_ = nullptr;
+    QPushButton* map_btn_ = nullptr;
     QToolButton* watch_btn_ = nullptr;
     QMenu* watch_menu_ = nullptr;
     QLabel* page_size_lbl_ = nullptr;
@@ -178,10 +205,16 @@ class ScreenerScreen : public QWidget, public IStatefulScreen, public IGroupLink
     QLabel* page_lbl_ = nullptr;
     QStackedWidget* stack_ = nullptr;
     QTableView* table_ = nullptr;
+    ScreenerMapView* map_page_ = nullptr;          ///< built when it is first shown
     ui::LoadingSkeleton* skeleton_page_ = nullptr; ///< while a screen / the catalogue loads
     ui::EmptyState* state_page_ = nullptr;         ///< failure / no matches (created on first use)
     EmptyAction empty_action_ = EmptyAction::None;  ///< what the state page's primary button does
     QLabel* status_lbl_ = nullptr;
+    QWidget* watch_bar_ = nullptr;
+    QLabel* schedule_lbl_ = nullptr;
+    QComboBox* schedule_ = nullptr;
+    QLabel* watch_lbl_ = nullptr;
+    QPushButton* seen_btn_ = nullptr;
     ScreenerResultsModel* model_ = nullptr;
     ui::KeySortProxy* proxy_ = nullptr; ///< SortRole keys, missing values last both ways
 
@@ -195,6 +228,7 @@ class ScreenerScreen : public QWidget, public IStatefulScreen, public IGroupLink
     services::ScreenerResult shown_; ///< metadata (+ rows) of what is on screen
     bool showing_result_ = false; ///< the table holds a screen result (not basket / nothing)
     int offset_ = 0;
+    QDateTime run_since_;         ///< when the shown run was fetched; its other pages are not older
     QJsonObject builder_json_;    ///< last valid builder definition (persisted)
     QVariantMap pending_state_;   ///< restore_state() before the catalogue arrived
     bool catalog_requested_ = false;

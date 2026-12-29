@@ -4,6 +4,7 @@
 #include "core/actions/ActionDef.h"
 #include "core/actions/ActionRegistry.h"
 #include "core/actions/builtin_actions.h"
+#include "core/i18n/CatalogTexts.h"
 #include "core/keys/KeyConfigManager.h"
 #include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
@@ -94,9 +95,14 @@ QList<QPair<QString, QKeySequence>> registry_hotkeys() {
         const ActionDef* def = reg.find(id);
         if (!def || def->default_hotkey.isEmpty())
             continue;
-        out.append({def->display.isEmpty() ? id : def->display, def->default_hotkey});
+        out.append({def->display.isEmpty() ? id : i18n::catalog_text(def->display), def->default_hotkey});
     }
     return out;
+}
+
+/// The name of an action in the user's language.
+QString action_title(KeyAction a) {
+    return i18n::catalog_text(KeyConfigManager::instance().display_name(a));
 }
 
 /// Display name of the binding that `seq` would collide with if given to `a`,
@@ -110,7 +116,7 @@ QString collision_for(KeyAction a, const QKeySequence& seq) {
         if (other == a)
             continue;
         if (km.key(other) == seq && scopes_overlap(sa, scope_of(other)))
-            return km.display_name(other);
+            return action_title(other);
     }
     // Registry hotkeys are window-scoped, so they collide with every scope.
     for (const auto& hk : registry_hotkeys()) {
@@ -185,7 +191,7 @@ namespace kbd = keybindings_detail;
 KeyCaptureDialog::KeyCaptureDialog(KeyAction action, const QKeySequence& current, QWidget* parent)
     : QDialog(parent), action_(action), current_(current) {
     setObjectName(QStringLiteral("kbCaptureDlg"));
-    setWindowTitle(tr("Rebind: %1").arg(KeyConfigManager::instance().display_name(action)));
+    setWindowTitle(tr("Rebind: %1").arg(kbd::action_title(action)));
     // Grows past 420x230 when the user's font size needs more room.
     setMinimumSize(420, 230);
     setModal(true);
@@ -247,7 +253,7 @@ void KeyCaptureDialog::changeEvent(QEvent* event) {
 }
 
 void KeyCaptureDialog::retranslateUi() {
-    setWindowTitle(tr("Rebind: %1").arg(KeyConfigManager::instance().display_name(action_)));
+    setWindowTitle(tr("Rebind: %1").arg(kbd::action_title(action_)));
     if (current_label_)
         current_label_->setText(tr("Current: %1").arg(current_.toString(QKeySequence::NativeText)));
     if (scope_label_)
@@ -429,6 +435,7 @@ void KeybindingsSection::rebuild_rows() {
         if (!filter.isEmpty()) {
             const QKeySequence seq = km.key(a);
             const bool hit = km.display_name(a).contains(filter, Qt::CaseInsensitive) ||
+                             kbd::action_title(a).contains(filter, Qt::CaseInsensitive) ||
                              kbd::group_title(group).contains(filter, Qt::CaseInsensitive) ||
                              seq.toString(QKeySequence::NativeText).contains(filter, Qt::CaseInsensitive) ||
                              seq.toString(QKeySequence::PortableText).contains(filter, Qt::CaseInsensitive);
@@ -495,7 +502,7 @@ QWidget* KeybindingsSection::build_group(const QString& group_name, const QList<
         auto* hl = new QHBoxLayout(row);
         hl->setContentsMargins(4, 4, 4, 4);
 
-        auto* name_lbl = new QLabel(km.display_name(a));
+        auto* name_lbl = new QLabel(kbd::action_title(a));
         name_lbl->setObjectName(QStringLiteral("kbActionName"));
 
         const QKeySequence seq = km.key(a);

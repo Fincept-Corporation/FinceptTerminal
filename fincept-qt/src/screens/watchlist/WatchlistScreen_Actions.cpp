@@ -3,26 +3,31 @@
 // (create, rename, describe, colour, default, duplicate, merge, order, delete),
 // row and list menus, notes, custom groups, alerts, manual ordering and the
 // ADD box's autocomplete. Feedback is non-modal (the message bar); only list
-// deletion asks for confirmation.
+// deletion asks for confirmation, and a removal that leaves running alerts
+// without a list asks what to do with them.
 
-#include "screens/watchlist/WatchlistScreen.h"
-
+#include "core/agent/AgentRiskMarkers.h"
 #include "core/events/EventBus.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "screens/watchlist/WatchlistAlertDialog.h"
+#include "screens/watchlist/WatchlistAlertLogic.h"
 #include "screens/watchlist/WatchlistAnalyticsViews.h"
 #include "screens/watchlist/WatchlistColumns.h"
 #include "screens/watchlist/WatchlistDetailPane.h"
 #include "screens/watchlist/WatchlistImportExport.h"
+#include "screens/watchlist/WatchlistScreen.h"
 #include "screens/watchlist/WatchlistScreenInternal.h"
 #include "screens/watchlist/WatchlistView.h"
 #include "services/backtesting/BacktestingService.h"
 #include "services/markets/MarketSearchService.h"
+#include "services/markets/WatchlistAlertService.h"
 #include "ui/charts/ChartExport.h"
 #include "ui/theme/Theme.h"
 
 #include <QAbstractItemView>
 #include <QApplication>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QColorDialog>
 #include <QComboBox>
@@ -61,7 +66,7 @@ using services::equity::SymbolResolution;
 
 namespace {
 
-constexpr qint64 kWlsaMaxImportBytes = 5 * 1024 * 1024;
+constexpr qint64 kWlsaMaxImportBytes = 5LL * 1024 * 1024;
 
 QString wlsa_lookups_text(const QSet<QString>& in_flight) {
     QStringList syms;
@@ -77,6 +82,29 @@ QString wlsa_short_list(const QStringList& items, int max = 5) {
     if (items.size() <= max)
         return items.join(QStringLiteral(", "));
     return items.mid(0, max).join(QStringLiteral(", ")) + QStringLiteral(" … (+%1)").arg(items.size() - max);
+}
+
+/// "AAPL: Price at or above 180.00", one line per alert.
+QString wlsa_alert_lines(const QVector<WatchlistAlert>& alerts) {
+    constexpr qsizetype kMost = 8;
+    QStringList lines;
+    for (const auto& a : alerts.first(std::min(kMost, alerts.size()))) {
+        lines << QStringLiteral("%1: %2%3")
+                     .arg(a.symbol, services::WatchlistAlertService::describe(a),
+                          a.enabled ? QString() : QStringLiteral(" ") + WatchlistScreen::tr("(off)"));
+    }
+    if (alerts.size() > kMost)
+        lines << WatchlistScreen::tr("and %n more", "", static_cast<int>(alerts.size() - kMost));
+    return lines.join(QLatin1Char('\n'));
+}
+
+QStringList wlsa_symbols_of(const QVector<WatchlistAlert>& alerts) {
+    QStringList out;
+    for (const auto& a : alerts) {
+        if (!out.contains(a.symbol))
+            out << a.symbol;
+    }
+    return out;
 }
 
 QPushButton* wlsa_action_button(QWidget* parent, const QString& text) {
@@ -206,9 +234,11 @@ void WatchlistScreen::finish_add_batch(const std::shared_ptr<WatchlistAddBatch>&
     const std::shared_ptr<WatchlistAddBatch> batch = batch_ref;
     for (const auto& e : batch->entries)
         add_lookups_in_flight_.remove(batch->wl_id + QLatin1Char('|') + e.typed);
-    add_input_->setPlaceholderText(add_lookups_in_flight_.isEmpty()
-                                       ? tr("Tickers, e.g. AAPL, RELIANCE, VOD.L, EURUSD=X — or type a name and pick a match (Ctrl+N)")
-                                       : tr("Checking %1…").arg(wlsa_lookups_text(add_lookups_in_flight_)));
+    add_input_->setPlaceholderText(
+        add_lookups_in_flight_.isEmpty()
+            ? core::market::with_home_symbols(
+                  tr("Tickers, e.g. AAPL, RELIANCE, VOD.L, EURUSD=X — or type a name and pick a match (Ctrl+N)"))
+            : tr("Checking %1…").arg(wlsa_lookups_text(add_lookups_in_flight_)));
 
     // The target list as stored now — it may not be on screen any more, and it
     // may have changed while the lookups ran.
@@ -489,6 +519,26 @@ void WatchlistScreen::remove_symbols(const QStringList& symbols) {
     if (current_wl_id_.isEmpty() || symbols.isEmpty())
         return;
     const QString wl = current_wl_id_;
+    // Alerts belong to the symbol and go on without a list. Those whose symbol leaves its last
+    // list would run on with no row to see them in.
+    QVector<WatchlistAlert> alerts = alerts_left_behind(symbols);
+    if (!alerts.isEmpty()) {
+        QMessageBox box(QMessageBox::Question, tr("Remove from watchlist"),
+                        tr("%1 will be on no watchlist any more. What should happen to the alerts?")
+                            .arg(wlsa_short_list(wlsa_symbols_of(alerts))),
+                        QMessageBox::Cancel, this);
+        box.setInformativeText(wlsa_alert_lines(alerts) + QStringLiteral("\n\n") +
+                               tr("Alerts work without a watchlist. The ALERTS button shows them all."));
+        QPushButton* keep = box.addButton(tr("Keep Alerts"), QMessageBox::AcceptRole);
+        QPushButton* drop = box.addButton(tr("Delete Alerts"), QMessageBox::DestructiveRole);
+        drop->setProperty(fincept::core::agent::kAgentRiskProperty, QStringLiteral("delete"));
+        box.setDefaultButton(keep);
+        box.exec();
+        if ((box.clickedButton() != keep && box.clickedButton() != drop) || current_wl_id_ != wl)
+            return;
+        if (box.clickedButton() == keep)
+            alerts.clear();
+    }
     const QStringList prev_order = model_->symbols();
     QVector<WatchlistStock> removed;
     for (const auto& s : stocks_) {
@@ -506,10 +556,21 @@ void WatchlistScreen::remove_symbols(const QStringList& symbols) {
         show_feedback(tr("Could not remove the selected symbols."), FeedbackTone::Error, 8000);
         return;
     }
-    show_feedback(tr("Removed %1.").arg(wlsa_short_list(gone)), FeedbackTone::Info, 12000,
+    alerts.removeIf([&gone](const WatchlistAlert& a) { return !gone.contains(a.symbol, Qt::CaseInsensitive); });
+    const QVector<WatchlistAlert> stuck = delete_alerts(alerts);
+    alerts.removeIf([&stuck](const WatchlistAlert& a) {
+        return std::any_of(stuck.cbegin(), stuck.cend(), [&a](const WatchlistAlert& s) { return s.id == a.id; });
+    });
+    QString text = tr("Removed %1.").arg(wlsa_short_list(gone));
+    if (!alerts.isEmpty())
+        text += QLatin1Char(' ') + tr("%n alert(s) deleted.", "", static_cast<int>(alerts.size()));
+    if (!stuck.isEmpty())
+        text += QLatin1Char(' ') +
+                tr("%n alert(s) could not be deleted and stay on: see ALERTS.", "", static_cast<int>(stuck.size()));
+    show_feedback(text, stuck.isEmpty() ? FeedbackTone::Info : FeedbackTone::Error, 12000,
                   gone.join(QStringLiteral(", ")));
     QPushButton* undo = wlsa_action_button(feedback_bar_, tr("UNDO"));
-    connect(undo, &QPushButton::clicked, this, [this, wl, removed, prev_order]() {
+    connect(undo, &QPushButton::clicked, this, [this, wl, removed, prev_order, alerts]() {
         auto& r = WatchlistRepository::instance();
         const bool groups_ok = r.has_groups_column();
         for (const auto& s : removed) {
@@ -520,11 +581,51 @@ void WatchlistScreen::remove_symbols(const QStringList& symbols) {
                 r.set_stock_group(wl, {s.symbol}, s.group_name);
         }
         r.set_stock_order(wl, prev_order); // back to their places
+        int lost = 0;
+        for (WatchlistAlert a : alerts) {
+            a.id = 0; // a new row, with all that the deleted one knew
+            if (services::WatchlistAlertService::instance().save(a).is_err())
+                ++lost;
+        }
         if (wl == current_wl_id_)
             load_stocks();
+        if (lost > 0) {
+            show_feedback(tr("Restored the symbols, but %n alert(s) could not be restored.", "", lost),
+                          FeedbackTone::Error, 12000);
+            return;
+        }
         show_feedback(tr("Restored %n symbol(s).", "", static_cast<int>(removed.size())), FeedbackTone::Success, 4000);
     });
     feedback_actions_->addWidget(undo);
+}
+
+QVector<WatchlistAlert> WatchlistScreen::alerts_left_behind(const QStringList& leaving) const {
+    const QVector<WatchlistAlert> all = services::WatchlistAlertService::instance().alerts();
+    if (wl_alerts::left_behind(all, leaving, {}).isEmpty())
+        return {};
+    QSet<QString> elsewhere;
+    for (const auto& wl : watchlists_) {
+        if (wl.id == current_wl_id_)
+            continue;
+        const auto r = WatchlistRepository::instance().get_stocks(wl.id);
+        if (r.is_err())
+            continue;
+        for (const auto& s : r.value())
+            elsewhere.insert(s.symbol.toUpper());
+    }
+    return wl_alerts::left_behind(all, leaving, elsewhere);
+}
+
+QVector<WatchlistAlert> WatchlistScreen::delete_alerts(const QVector<WatchlistAlert>& alerts) {
+    QVector<WatchlistAlert> stuck;
+    for (const auto& a : alerts) {
+        const auto r = services::WatchlistAlertService::instance().remove(a.id);
+        if (r.is_ok())
+            continue;
+        LOG_ERROR("Watchlist", QString("Could not delete an alert: %1").arg(QString::fromStdString(r.error())));
+        stuck.append(a);
+    }
+    return stuck;
 }
 
 // ── Import / export ──────────────────────────────────────────────────────────
@@ -833,14 +934,27 @@ void WatchlistScreen::persist_sidebar_order() {
 void WatchlistScreen::on_delete_watchlist() {
     if (current_wl_id_.isEmpty())
         return;
+    const QString id = current_wl_id_;
     const QString name = current_list_name();
     const int n = static_cast<int>(stocks_.size());
-    // Destructive and not undoable: the one confirmation the screen still asks for.
-    if (QMessageBox::question(this, tr("Delete Watchlist"),
-                              tr("Delete \"%1\" and its %n symbol(s)?", "", n).arg(name),
-                              QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+    // Destructive and not undoable, so it always asks.
+    QMessageBox box(QMessageBox::Question, tr("Delete Watchlist"),
+                    tr("Delete \"%1\" and its %n symbol(s)?", "", n).arg(name), QMessageBox::Yes | QMessageBox::No,
+                    this);
+    box.setDefaultButton(QMessageBox::No);
+    QVector<WatchlistAlert> alerts = alerts_left_behind(model_->symbols());
+    QCheckBox* alerts_too = nullptr;
+    if (!alerts.isEmpty()) {
+        box.setInformativeText(tr("These alerts belong to symbols that are on no other list. They go on unless you "
+                                  "delete them too:") +
+                               QStringLiteral("\n\n") + wlsa_alert_lines(alerts));
+        alerts_too = new QCheckBox(tr("Delete these alerts too"), &box);
+        box.setCheckBox(alerts_too);
+    }
+    if (box.exec() != QMessageBox::Yes || current_wl_id_ != id)
         return;
-    const QString id = current_wl_id_;
+    if (!alerts_too || !alerts_too->isChecked())
+        alerts.clear();
     if (WatchlistRepository::instance().remove(id).is_err()) {
         show_feedback(tr("Could not delete the watchlist."), FeedbackTone::Error, 8000);
         return;
@@ -852,7 +966,13 @@ void WatchlistScreen::on_delete_watchlist() {
     stocks_.clear();
     model_->set_stocks(QString(), {});
     load_watchlists();
-    show_feedback(tr("Deleted \"%1\".").arg(name), FeedbackTone::Info, 5000);
+    const auto stuck = static_cast<int>(delete_alerts(alerts).size());
+    if (stuck > 0)
+        show_feedback(tr("Deleted \"%1\".").arg(name) + QLatin1Char(' ') +
+                          tr("%n alert(s) could not be deleted and stay on: see ALERTS.", "", stuck),
+                      FeedbackTone::Error, 12000);
+    else
+        show_feedback(tr("Deleted \"%1\".").arg(name), FeedbackTone::Info, 5000);
 }
 
 // ── Menus ────────────────────────────────────────────────────────────────────
@@ -1134,6 +1254,14 @@ void WatchlistScreen::open_alerts(const QString& symbol) {
     dlg->show();
     dlg->raise();
     dlg->activateWindow();
+}
+
+void WatchlistScreen::open_all_alerts() {
+    if (!all_alerts_)
+        all_alerts_ = new WatchlistAlertDialog(QString(), QString(), nullptr, this);
+    all_alerts_->show();
+    all_alerts_->raise();
+    all_alerts_->activateWindow();
 }
 
 void WatchlistScreen::copy_symbols_to(const QStringList& symbols, const QString& target_id, bool move) {

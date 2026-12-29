@@ -6,7 +6,8 @@
 // The PYTHON LIBRARIES card on top is the home of the optional full library
 // set: first run installs only the essentials, and INSTALL ALL LIBRARIES hands
 // the rest to PythonSetupManager, which installs it in the background while the
-// terminal stays usable (status-bar chip shows progress).
+// terminal stays usable (status-bar chip shows progress). It also says whether
+// what is installed works, with REPAIR and REINSTALL ALL for when it does not.
 
 #include "python/PythonSetupManager.h"
 
@@ -33,6 +34,7 @@ class PythonEnvSection : public QWidget {
     Q_OBJECT
   public:
     explicit PythonEnvSection(QWidget* parent = nullptr);
+    ~PythonEnvSection() override;
 
     /// Trigger a package list refresh — called when section becomes visible.
     void reload();
@@ -69,11 +71,16 @@ class PythonEnvSection : public QWidget {
     QLabel* lib_core_val_ = nullptr;
     QLabel* lib_full_key_ = nullptr;
     QLabel* lib_full_val_ = nullptr;
+    QLabel* lib_state_key_ = nullptr;
+    QLabel* lib_state_val_ = nullptr; // what running the environments showed, not what the installer noted down
     QLabel* lib_hint_lbl_ = nullptr;
+    QLabel* lib_repair_hint_lbl_ = nullptr;
     QProgressBar* lib_bar_ = nullptr;
-    QPushButton* lib_setup_btn_ = nullptr; // SET UP PYTHON — only while the essentials are missing
-    QPushButton* lib_full_btn_ = nullptr;  // INSTALL ALL LIBRARIES / RETRY INSTALL / INSTALLING…
-    python::SetupStatus lib_status_;       // last check_status(); refreshed on run start/end and show
+    QPushButton* lib_setup_btn_ = nullptr;     // SET UP PYTHON — only while the essentials are missing
+    QPushButton* lib_full_btn_ = nullptr;      // INSTALL ALL LIBRARIES / RETRY INSTALL / INSTALLING…
+    QPushButton* lib_repair_btn_ = nullptr;    // REPAIR — renews what is damaged
+    QPushButton* lib_reinstall_btn_ = nullptr; // REINSTALL ALL — also what works: the way back from a bad upgrade
+    python::SetupStatus lib_status_;           // last check_status(); refreshed on run start/end and show
 
     // ── Processes — signal-driven, never waitForFinished on UI thread ─────────
     QProcess* list_proc_ = nullptr;   // uv pip list, reused sequentially
@@ -101,6 +108,10 @@ class PythonEnvSection : public QWidget {
         bool upgrade = false;
     };
     QList<ActionBatch> action_queue_;
+    bool acting_ = false;        // from start_action() to on_action_finished()
+    QString action_error_;       // why the first batch that failed did; empty when none has
+    QString outcome_;            // of the last install or upgrade: told with the listing after it
+    bool list_outdated_ = false; // the environments changed since they were listed
 
     // ── stdout accumulators — readyReadStandardOutput fires many times ────────
     QByteArray list_stdout_buf_;
@@ -114,6 +125,10 @@ class PythonEnvSection : public QWidget {
     void refresh_library_card(bool recheck);
     /// Confirm, then hand the full library set to PythonSetupManager (background).
     void offer_full_install(const QString& reason);
+    /// Confirm, then have every environment installed anew, also one that works.
+    void offer_reinstall();
+    /// The installer's notes stay as they are when files are damaged later: look, once a session.
+    void check_if_unknown();
 
     /// Re-apply tr() lookups to every widget whose text we keep a handle to.
     /// Called from changeEvent() on QEvent::LanguageChange.
@@ -121,6 +136,8 @@ class PythonEnvSection : public QWidget {
 
     // ── Load phase ────────────────────────────────────────────────────────────
     void load_packages();
+    /// The environments changed: list them now, or when this page is opened next.
+    void list_again();
     void start_list_venv(const QString& venv_name);
     void on_list_finished(const QString& venv_name, int exit_code);
     void parse_requirements(const QString& req_file, const QString& venv_name, const QString& venv_label);
@@ -129,7 +146,7 @@ class PythonEnvSection : public QWidget {
     // ── Action phase ──────────────────────────────────────────────────────────
     void start_action(const QList<ActionBatch>& batches);
     void run_next_batch();
-    void on_action_finished(int exit_code);
+    void on_action_finished();
 
     // ── Table helpers ─────────────────────────────────────────────────────────
     void apply_filter();
@@ -147,7 +164,8 @@ class PythonEnvSection : public QWidget {
     int package_row_height() const;
 
     // ── Misc ──────────────────────────────────────────────────────────────────
-    void set_actions_enabled(bool enabled);
+    /// Whatever changes the environments is off while something else does, or a check reads them.
+    void refresh_actions();
     void show_status(const QString& msg, bool error = false);
 };
 

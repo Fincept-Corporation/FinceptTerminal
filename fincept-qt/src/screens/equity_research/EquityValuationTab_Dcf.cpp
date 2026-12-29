@@ -3,13 +3,19 @@
 // The model run and its renderings: results with the EV → equity bridge, bear / base /
 // bull scenarios, the projection table and chart, the sensitivity grid, and multiples
 // against the company's own history and its peers.
+#include "screens/equity_research/EquityFairValuePanel.h"
 #include "screens/equity_research/EquityResearchFormat.h"
+#include "screens/equity_research/EquityResearchUi.h"
+#include "screens/equity_research/EquitySavedValuations.h"
 #include "screens/equity_research/EquityStatementModel.h"
 #include "screens/equity_research/EquityValuationTab.h"
 #include "services/equity/EquityResearchService.h"
 #include "services/equity/EquityTechnicalMath.h"
+#include "services/equity/MultipleHistory.h"
+#include "services/equity/PerShareBasis.h"
 #include "ui/charts/BarChart.h"
 #include "ui/charts/TimeSeriesChart.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
 
@@ -18,14 +24,14 @@
 #include <QDateTime>
 #include <QHeaderView>
 #include <QPushButton>
+#include <QScopedValueRollback>
+#include <QSignalBlocker>
 #include <QStyle>
 #include <QTableWidget>
 #include <QTimeZone>
 
 #include <algorithm>
-#include <climits>
 #include <cmath>
-#include <map>
 
 namespace fincept::screens {
 
@@ -51,12 +57,10 @@ QTableWidgetItem* vd_item(const QString& text, Qt::Alignment align = Qt::AlignRi
     return it;
 }
 
-struct VdStats {
-    double mean = std::nan(""), sd = std::nan(""), min = std::nan(""), max = std::nan(""), last = std::nan("");
-};
-
-VdStats vd_stats(const QVector<double>& v) {
-    VdStats s;
+/// Mean, standard deviation and range of the finite values, as `Stats`.
+template <typename Stats>
+Stats vd_stats(const QVector<double>& v) {
+    Stats s;
     QVector<double> x;
     for (double d : v)
         if (vd_ok(d))
@@ -108,42 +112,212 @@ vd_val::DcfInputs EquityValuationTab::dcf_inputs() const {
     return in;
 }
 
-double EquityValuationTab::value_for(Method m, double growth, double discount, double terminal) const {
-    switch (m) {
-        case Method::Fcfe:
-        case Method::Fcff: {
-            auto in = dcf_inputs();
-            in.growth = growth;
-            in.discount = discount;
-            in.terminal_growth = terminal;
-            const auto r = vd_val::dcf(in);
-            return r.ok ? r.per_share : std::nan("");
-        }
-        case Method::Ddm: {
-            vd_val::DdmInputs in;
-            in.dps = dps_;
-            in.growth = growth;
-            in.terminal_growth = terminal;
-            in.cost_of_equity = discount;
-            in.years = static_cast<int>(years_input_->value());
-            const auto r = vd_val::ddm(in);
-            return r.ok ? r.per_share : std::nan("");
-        }
-        case Method::ResidualIncome:
-        default: {
-            vd_val::ResidualIncomeInputs in;
-            in.book_value_ps = bvps_;
-            // Growth stands in for the ROE assumption: each point of growth above the base
-            // case lifts the starting ROE by two thirds of a point.
-            in.roe = vd_ok(roe_) ? roe_ + (growth - growth_input_->value() / 100.0) * (2.0 / 3.0) : std::nan("");
-            in.long_run_roe = discount + std::max(0.0, terminal - 0.02);
-            in.payout = vd_ok(payout_) ? payout_ : 0.4;
-            in.cost_of_equity = discount;
-            in.years = static_cast<int>(years_input_->value());
-            const auto r = vd_val::residual_income(in);
-            return r.ok ? r.per_share : std::nan("");
-        }
+double EquityValuationTab::value_at(vd_val::Assumptions a, double growth, double discount, double terminal) {
+    // Growth stands in for the ROE assumption: each point of growth above the base
+    // case lifts the starting ROE by two thirds of a point.
+    if (a.model == Method::ResidualIncome)
+        a.roe += (growth - a.growth) * (2.0 / 3.0);
+    a.growth = growth;
+    a.discount = discount;
+    a.terminal_growth = terminal;
+    return vd_val::value_per_share(a);
+}
+
+// ── Kept valuations ──────────────────────────────────────────────────────────
+
+vd_val::Assumptions EquityValuationTab::assumptions() const {
+    vd_val::Assumptions a;
+    a.model = method_;
+    a.currency = reporting_currency();
+    a.base_source = base_source_->currentData().toString();
+    a.base_fcf = fcf_input_->value() * 1e6;
+    a.growth = growth_input_->value() / 100.0;
+    a.terminal_growth = terminal_input_->value() / 100.0;
+    a.years = static_cast<int>(years_input_->value());
+    a.fade = fade_check_ && fade_check_->isChecked();
+    a.shares = shares_input_->value() * 1e6;
+    a.discount = discount_input_->value() / 100.0;
+    a.discount_typed = discount_overridden_;
+    a.risk_free = rf_input_->value() / 100.0;
+    a.risk_free_source = rf_source_ == RfSource::User     ? tr("typed by hand")
+                         : rf_source_ == RfSource::Saved  ? loaded_.assumptions.risk_free_source
+                         : rf_source_ == RfSource::Market ? tr("US 10-year Treasury yield (^TNX)")
+                                                          : rf_label_;
+    a.beta = beta_input_->value();
+    a.equity_premium = erp_input_->value() / 100.0;
+    a.country_premium = crp_input_->value() / 100.0;
+    a.cost_of_debt = kd_input_->value() / 100.0;
+    a.tax_rate = tax_input_->value() / 100.0;
+    a.market_cap = loaded_.id != 0 ? loaded_.assumptions.market_cap : market_cap_in_reporting();
+    a.gross_debt = gross_debt_;
+    a.net_debt = net_debt_;
+    a.minority = minority_;
+    a.dividend_ps = dps_;
+    a.book_value_ps = bvps_;
+    a.roe = roe_;
+    a.payout = payout_;
+    a.price = price_in_reporting();
+    a.statements = statements_;
+    return a;
+}
+
+services::equity::SavedValuation EquityValuationTab::current_valuation() const {
+    services::equity::SavedValuation v;
+    v.symbol = current_symbol_;
+    v.company = last_info_.company_name;
+    v.assumptions = assumptions();
+    if (last_info_.current_price > 0.0)
+        v.quote = last_info_.current_price;
+    v.quote_currency = last_info_.currency;
+    return v;
+}
+
+report::ReportPayload EquityValuationTab::report_payload() const {
+    const auto a = assumptions();
+    const double value = vd_val::value_per_share(a);
+    if (!vd_ok(value))
+        return {};
+    report::ReportPayload p;
+    p.title = tr("Valuation, %1").arg(vd_val::model_name(a.model));
+    if (loaded_.id != 0)
+        p.markdown = loaded_lbl_->text();
+    const auto figure = [&p](const QString& label, const QString& text, const QString& tone = {}) {
+        report::PayloadKpi k;
+        k.label = label;
+        k.value = text;
+        k.tone = tone;
+        p.kpis << k;
+    };
+    figure(tr("Value per share"), fmt_rep(value));
+    if (last_info_.current_price > 0.0)
+        figure(tr("Price"), fmt_quote(last_info_.current_price));
+    if (vd_ok(a.price) && a.price > 0.0) {
+        const double upside = value / a.price - 1.0;
+        figure(tr("Upside"), equity_fmt::pct(upside, 1, true),
+               upside > 0.0 ? QStringLiteral("positive") : QStringLiteral("negative"));
     }
+    if (last_info_.price_time > 0)
+        p.as_of = QDateTime::fromSecsSinceEpoch(last_info_.price_time);
+    for (const auto& d : vd_val::differences(a, a)) // every assumption this model uses
+        if (vd_ok(d.first))
+            p.inputs << qMakePair(d.label, EquitySavedValuations::assumption_text(d.first, d.unit, a.currency));
+    for (const QTableWidget* t : {proj_table_, sens_table_}) {
+        const auto table = er_ui::report_table(t, t == sens_table_ ? sens_title_->text() : tr("Projection"));
+        if (!table.rows.isEmpty() && !table.columns.isEmpty())
+            p.tables << table;
+    }
+    p.notes = assumptions_lbl_->text();
+    return p;
+}
+
+void EquityValuationTab::load_valuation(const services::equity::SavedValuation& v, double factor) {
+    if (v.symbol != current_symbol_)
+        return;
+    const auto a = vd_val::per_todays_share(v.assumptions, factor);
+    const QString now = reporting_currency();
+    if (!a.currency.isEmpty() && !now.isEmpty() && a.currency != now) {
+        saved_->show_note(tr("This valuation is in %1 and the company's statements are in %2 now: it can be compared "
+                             "and exported, but not loaded.")
+                              .arg(a.currency, now),
+                          true);
+        return;
+    }
+    const QScopedValueRollback<bool> filling(filling_, true);
+    if (loaded_.id == 0) {
+        erp_before_load_ = erp_input_->value();
+        fade_before_load_ = fade_check_->isChecked();
+    }
+    loaded_ = v;
+    prefilled_for_ = current_symbol_;
+    refill_ = false;
+    prefill_notes_.clear(); // they are about today's figures
+    edited_ = {crp_input_}; // a rate typed now does not bring back the usual premium
+    method_ = a.model;
+    method_seg_->set_current(vd_val::model_key(a.model));
+    apply_method_visibility();
+    {
+        // The cash flow of that day, not today's figure of the same source.
+        const QSignalBlocker block(base_source_);
+        const QString custom = QStringLiteral("custom");
+        if (base_source_->findData(custom) < 0)
+            base_source_->addItem(tr("Custom (typed)"), custom);
+        base_source_->setCurrentIndex(base_source_->findData(custom));
+        base_source_->setEnabled(false);
+    }
+    const auto put = [](QDoubleSpinBox* input, double value) {
+        const QSignalBlocker block(input);
+        if (vd_ok(value))
+            input->setValue(value);
+    };
+    put(fcf_input_, a.base_fcf / 1e6);
+    put(growth_input_, a.growth * 100.0);
+    put(terminal_input_, a.terminal_growth * 100.0);
+    put(years_input_, a.years);
+    put(shares_input_, a.shares / 1e6);
+    put(rf_input_, a.risk_free * 100.0);
+    put(erp_input_, a.equity_premium * 100.0);
+    put(crp_input_, a.country_premium * 100.0);
+    put(beta_input_, a.beta);
+    put(kd_input_, a.cost_of_debt * 100.0);
+    put(tax_input_, a.tax_rate * 100.0);
+    put(discount_input_, a.discount * 100.0);
+    {
+        const QSignalBlocker block(fade_check_);
+        fade_check_->setChecked(a.fade);
+    }
+    rf_shown_pct_ = rf_input_->value();
+    rf_source_ = RfSource::Saved; // a rate of that day: today's does not replace it
+    rf_label_ = a.risk_free_source.isEmpty() ? tr("as saved") : tr("as saved: %1").arg(a.risk_free_source);
+    discount_shown_pct_ = discount_input_->value();
+    discount_overridden_ = a.discount_typed;
+    net_debt_ = a.net_debt;
+    gross_debt_ = a.gross_debt;
+    minority_ = vd_ok(a.minority) ? a.minority : 0.0;
+    dps_ = a.dividend_ps;
+    bvps_ = a.book_value_ps;
+    roe_ = a.roe;
+    payout_ = a.payout;
+    statements_ = a.statements;
+    QString about = a.statements.isEmpty()
+                        ? tr("Showing \"%1\", saved on %2, with the figures of that day and today's price.")
+                              .arg(v.name, vd_uf::date(v.created_at))
+                        : tr("Showing \"%1\", saved on %2, with the figures of that day (%3) and today's price.")
+                              .arg(v.name, vd_uf::date(v.created_at), a.statements);
+    if (!vd_ok(factor))
+        about = tr("%1 Whether the share was split since could not be established: compare the price with care.")
+                    .arg(about);
+    else if (factor != 1.0)
+        about = tr("%1 One share of that day is %2 shares now, so the figures per share are divided by that.")
+                    .arg(about, vd_uf::number(factor, factor == std::floor(factor) ? 0 : 3));
+    loaded_lbl_->setText(about);
+    loaded_bar_->setVisible(true);
+    on_calculate_clicked();
+}
+
+void EquityValuationTab::leave_loaded_valuation() {
+    reset_inputs();
+    prefilled_for_.clear();
+    clear_results();
+    pre_fill_inputs();
+    if (prefilled_for_ != current_symbol_) // still loading
+        assumptions_lbl_->setText(
+            tr("The model pre-fills from %1's statements, beta and share count once they load.").arg(current_symbol_));
+    render_history();
+    run_multiples();
+    if (financials_loaded_)
+        run_scoring_models();
+}
+
+void EquityValuationTab::check_loaded_currency() {
+    const QString now = reporting_currency();
+    if (loaded_.id == 0 || now.isEmpty() || loaded_.assumptions.currency.isEmpty() ||
+        loaded_.assumptions.currency == now)
+        return;
+    saved_->show_note(tr("The valuation is in %1 and the company's statements are in %2: back to today's figures.")
+                          .arg(loaded_.assumptions.currency, now),
+                      true);
+    reset_inputs();
+    prefilled_for_.clear();
 }
 
 void EquityValuationTab::on_calculate_clicked() {
@@ -158,10 +332,11 @@ void EquityValuationTab::on_calculate_clicked() {
 // ── Results ──────────────────────────────────────────────────────────────────
 
 void EquityValuationTab::render_results() {
-    const auto listing = equity_fmt::listing_of(last_info_);
+    const auto listing = this->listing();
     const double px_q = last_info_.current_price;
     const double px_rep = price_in_reporting();
     const double mcap_rep = market_cap_in_reporting();
+    saved_->set_price(px_rep, reporting_currency());
     dcf_note_->setVisible(false);
     verdict_badge_->setVisible(false);
     vd_tone(margin_val_, "");
@@ -174,13 +349,15 @@ void EquityValuationTab::render_results() {
         else if (listing.minor_quote())
             text += tr("  (= %1)").arg(equity_fmt::price(listing.to_major(px_q), listing.quote_major()));
         current_price_val_->setText(text);
+        current_price_val_->setToolTip(
+            last_info_.price_time > 0 ? tr("Price of %1").arg(vd_uf::date_time(last_info_.price_time)) : QString());
     } else {
         current_price_val_->setText(equity_fmt::dash());
+        current_price_val_->setToolTip(QString());
     }
 
     QStringList warnings;
     double per_share = std::nan("");
-    double equity_value = std::nan("");
     bridge_val_->setText(equity_fmt::dash());
     terminal_share_val_->setText(equity_fmt::dash());
     implied_growth_val_->setText(equity_fmt::dash());
@@ -199,12 +376,11 @@ void EquityValuationTab::render_results() {
             return;
         }
         per_share = res.per_share;
-        equity_value = res.equity_value;
         terminal_share_val_->setText(equity_fmt::pct(res.terminal_fraction, 0));
         if (method_ == Method::Fcff)
-            bridge_val_->setText(tr("EV %1 − net debt %2 − minority %3 = equity %4")
-                                     .arg(fmt_amount(res.enterprise_value), fmt_amount(net_debt_), fmt_amount(minority_),
-                                          fmt_amount(res.equity_value)));
+            bridge_val_->setText(tr("EV %1 − net debt %2 − minority and preferred %3 = equity %4")
+                                     .arg(fmt_amount(res.enterprise_value), fmt_amount(net_debt_),
+                                          fmt_amount(minority_), fmt_amount(res.equity_value)));
         else
             bridge_val_->setText(tr("Levered cash flow → equity value %1 directly").arg(fmt_amount(res.equity_value)));
         if (res.terminal_fraction > 0.75)
@@ -218,10 +394,14 @@ void EquityValuationTab::render_results() {
         }
         render_projection(res);
     } else if (method_ == Method::Ddm) {
-        per_share = value_for(Method::Ddm, growth_input_->value() / 100.0, discount_input_->value() / 100.0,
-                              terminal_input_->value() / 100.0);
-        if (!vd_ok(per_share)) {
-            warnings << tr("A dividend discount model needs a dividend — none in the trailing cash-flow statement.");
+        per_share = vd_val::value_per_share(assumptions());
+        if (!vd_ok(dps_)) {
+            warnings << tr("The dividend per quoted share cannot be worked out: the statements or a share count are "
+                           "missing.");
+        } else if (!vd_ok(per_share)) {
+            warnings << (dps_ > 0.0
+                             ? tr("The cost of equity must exceed terminal growth.")
+                             : tr("A dividend discount model needs a dividend — none in the cash-flow statement."));
         } else {
             bridge_val_->setText(tr("Dividend %1 / share growing %2, then %3")
                                      .arg(fmt_rep(dps_), equity_fmt::pct(growth_input_->value() / 100.0, 1),
@@ -229,10 +409,13 @@ void EquityValuationTab::render_results() {
         }
         render_projection(res);
     } else {
-        per_share = value_for(Method::ResidualIncome, growth_input_->value() / 100.0, discount_input_->value() / 100.0,
-                              terminal_input_->value() / 100.0);
+        per_share = vd_val::value_per_share(assumptions());
         if (!vd_ok(per_share))
-            warnings << tr("Residual income needs book value per share and a return on equity from the statements.");
+            warnings << (vd_ok(bvps_) && bvps_ <= 0.0
+                             ? tr("Residual income starts from book value, and the common equity of this company is "
+                                  "negative.")
+                             : tr("Residual income needs book value per quoted share and a return on equity: the "
+                                  "statements or a share count are missing."));
         else
             bridge_val_->setText(tr("Book value %1 / share + PV of ROE %2 above the cost of equity %3")
                                      .arg(fmt_rep(bvps_), equity_fmt::pct(roe_, 1),
@@ -241,13 +424,10 @@ void EquityValuationTab::render_results() {
     }
 
     intrinsic_val_->setText(vd_ok(per_share) ? fmt_rep(per_share) : equity_fmt::dash());
-    // Upside: company-level for the cash-flow methods (equity value vs market cap, both in
-    // the reporting currency) — independent of how many ordinary shares an ADR represents;
-    // per share otherwise.
+    // Upside: value and price of the same quoted share, both in the reporting currency — the
+    // comparison the scenarios and the sensitivity grid make.
     double upside = std::nan("");
-    if (vd_ok(equity_value) && vd_ok(mcap_rep) && mcap_rep > 0)
-        upside = equity_value / mcap_rep - 1.0;
-    else if (vd_ok(per_share) && vd_ok(px_rep) && px_rep > 0)
+    if (vd_ok(per_share) && vd_ok(px_rep) && px_rep > 0)
         upside = per_share / px_rep - 1.0;
     intrinsic_quote_val_->setText(vd_ok(upside) && px_q > 0 ? tr("%1  (value at the quote's unit)").arg(fmt_quote(px_q * (1.0 + upside)))
                                                             : equity_fmt::dash());
@@ -289,11 +469,8 @@ void EquityValuationTab::render_results() {
             warnings << tr("No %1→%2 exchange rate yet — the price is compared once it loads.")
                             .arg(listing.quote_major(), listing.reporting_major());
     }
-    if (!listing.same_currency() && last_info_.country != QLatin1String("United States") &&
-        (last_info_.exchange == QLatin1String("NYQ") || last_info_.exchange == QLatin1String("NMS") ||
-         last_info_.exchange == QLatin1String("NGM") || last_info_.exchange == QLatin1String("NCM")))
-        warnings << tr("A US depositary receipt may represent several ordinary shares: the upside is measured on "
-                       "equity value vs market cap, not per share.");
+    if (const QString basis = share_basis_note(); !basis.isEmpty())
+        warnings << tr("Values are per quoted share: %1.").arg(basis);
     if (!warnings.isEmpty()) {
         dcf_note_->setText(warnings.join(QLatin1Char(' ')));
         dcf_note_->setVisible(true);
@@ -401,8 +578,7 @@ void EquityValuationTab::render_projection(const vd_val::DcfResult& res) {
 }
 
 void EquityValuationTab::render_scenarios() {
-    const double g = growth_input_->value() / 100.0, r = discount_input_->value() / 100.0,
-                 tg = terminal_input_->value() / 100.0;
+    const auto base = assumptions();
     const double px_rep = price_in_reporting();
     struct Sc {
         const char* name;
@@ -413,7 +589,9 @@ void EquityValuationTab::render_scenarios() {
                       {QT_TR_NOOP("BASE"), 0.0, 0.0, 0.0, "warn"},
                       {QT_TR_NOOP("BULL"), 0.03, -0.01, 0.005, "success"}};
     for (int i = 0; i < 3; ++i) {
-        const double v = value_for(method_, g + sc[i].dg, r + sc[i].dr, tg + sc[i].dt);
+        const double v =
+            value_at(base, base.growth + sc[i].dg, base.discount + sc[i].dr, base.terminal_growth + sc[i].dt);
+        scenario_value_[i] = v;
         const QString color = QLatin1String(sc[i].color) == QLatin1String("danger")    ? ui::colors::DANGER()
                                : QLatin1String(sc[i].color) == QLatin1String("success") ? ui::colors::SUCCESS()
                                                                                         : ui::colors::WARNING();
@@ -426,6 +604,24 @@ void EquityValuationTab::render_scenarios() {
                                          .arg(vd_uf::signed_number(sc[i].dg * 100, 1), vd_uf::signed_number(sc[i].dr * 100, 1),
                                               vd_uf::signed_number(sc[i].dt * 100, 1)));
     }
+    feed_fair_value();
+}
+
+void EquityValuationTab::feed_fair_value() {
+    services::equity::FairValueInputs in;
+    if (last_info_.symbol == current_symbol_)
+        in.info = last_info_;
+    in.peers = peers_;
+    if (prefilled_for_ == current_symbol_) { // until then the model holds the inputs of another company
+        in.model_low = scenario_value_[0];
+        in.model_base = scenario_value_[1];
+        in.model_high = scenario_value_[2];
+        in.price_in_accounts = price_in_reporting();
+    }
+    in.history = past_multiples_;
+    in.last_close = past_close_;
+    in.year_days = services::equity::days_in_last_year(daily_);
+    fair_->set_inputs(in, vd_val::model_name(method_));
 }
 
 void EquityValuationTab::update_sensitivity() {
@@ -435,8 +631,8 @@ void EquityValuationTab::update_sensitivity() {
     const int half = n / 2;
     const bool cols_stage1 = sens_cols_ && sens_cols_->currentIndex() == 1;
     const double row_step = sens_step_rows_->value() / 100.0, col_step = sens_step_cols_->value() / 100.0;
-    const double g = growth_input_->value() / 100.0, r = discount_input_->value() / 100.0,
-                 tg = terminal_input_->value() / 100.0;
+    const auto base = assumptions();
+    const double g = base.growth, r = base.discount, tg = base.terminal_growth;
     const double px_rep = price_in_reporting();
     sens_table_->setRowCount(n);
     sens_table_->setColumnCount(n);
@@ -455,7 +651,7 @@ void EquityValuationTab::update_sensitivity() {
             const double rr = r + (i - half) * row_step;
             const double gg = cols_stage1 ? g + (j - half) * col_step : g;
             const double tt = cols_stage1 ? tg : tg + (j - half) * col_step;
-            const double v = value_for(method_, gg, rr, tt);
+            const double v = value_at(base, gg, rr, tt);
             auto* item = new QTableWidgetItem(vd_ok(v) ? fmt_rep(v) : equity_fmt::dash());
             item->setTextAlignment(Qt::AlignCenter);
             // Model value vs price is a state, not a price move: status colours.
@@ -503,17 +699,21 @@ void EquityValuationTab::render_history() {
         return;
     reset_hist_chart();
     hist_table_->setRowCount(0);
+    hist_pe_ = hist_pb_ = hist_ev_ = {};
+    past_multiples_.clear();
+    history_needs_rate_ = false;
     if (!financials_loaded_ || daily_.isEmpty()) {
         hist_chart_->set_state(ui::TimeSeriesChart::State::Loading, tr("Waiting for statements and price history…"));
         return;
     }
-    const auto listing = equity_fmt::listing_of(last_info_);
+    const auto listing = this->listing();
     // Price in the reporting currency: minor units → major, then today's FX rate when the
     // currencies differ (history converted at today's rate — said in the note).
     double fx = 1.0;
     if (!listing.same_currency()) {
         const auto r = listing.fx_reporting_to_quote();
         if (!r || !(*r > 0)) {
+            history_needs_rate_ = true;
             hist_chart_->set_state(ui::TimeSeriesChart::State::Empty,
                                    tr("No %1→%2 rate yet").arg(listing.quote_major(), listing.reporting_major()));
             return;
@@ -523,51 +723,90 @@ void EquityValuationTab::render_history() {
     const int fy = vd_fm::fiscal_year_end_month(last_financials_);
     const auto inc = vd_fm::columns_for(last_financials_, vd_fm::Statement::Income, vd_fm::Period::Ttm, fy);
     const auto bal = vd_fm::columns_for(last_financials_, vd_fm::Statement::Balance, vd_fm::Period::Ttm, fy);
-    std::map<qint64, double> eps_at, bvps_at;
+    // Every figure counts from the day its report came out, not from the end of its period. Earnings
+    // and book value are per QUOTED share, the share the closes are for: the ordinary shares of each
+    // date times today's factor. The filed diluted EPS is the better figure where it is per the same
+    // share: an ordinary listing, and not a figure from before a split, which is then far from net
+    // income over the (split-adjusted) share count.
+    namespace mh = services::equity::multiples;
+    mh::Figures figures;
+    hist_periods_ = hist_dated_ = 0;
+    auto shares_near = [&bal](const QDate& end) {
+        double shares = std::nan("");
+        qint64 best = 100; // days: the balance sheet of the same quarter
+        for (const auto& c : bal) {
+            const qint64 gap = qAbs(c.end.daysTo(end));
+            if (gap < best && vd_fm::ordinary_shares(c.data) > 0.0) {
+                best = gap;
+                shares = vd_fm::ordinary_shares(c.data);
+            }
+        }
+        return shares;
+    };
     for (const auto& c : inc) {
-        const double e = vd_fm::line(c.data, {"Diluted EPS", "Basic EPS"});
-        if (vd_ok(e))
-            eps_at[QDateTime(c.end, QTime(0, 0), QTimeZone::UTC).toSecsSinceEpoch()] = e;
+        const auto out = mh::published(c.end, reports_);
+        ++hist_periods_;
+        hist_dated_ += out.on_file ? 1 : 0;
+        double e =
+            services::equity::per_quoted_share(vd_fm::line(c.data, {"Net Income Common Stockholders", "Net Income"}),
+                                               shares_near(c.end), quoted_per_ordinary_);
+        const double filed = vd_fm::line(c.data, {"Diluted EPS", "Basic EPS"});
+        if (quoted_per_ordinary_ == 1.0 && vd_ok(filed) && (!vd_ok(e) || std::fabs(filed - e) <= 0.25 * std::fabs(e)))
+            e = filed;
+        figures.eps.add(c.end, out.day, e);
+        figures.ebitda.add(c.end, out.day, vd_fm::line(c.data, {"EBITDA", "Normalized EBITDA"}));
     }
     for (const auto& c : bal) {
-        const double eq = vd_fm::line(c.data, {"Stockholders Equity", "Common Stock Equity"});
-        const double sh = vd_fm::line(c.data, {"Ordinary Shares Number", "Share Issued"});
-        if (vd_ok(eq) && sh > 0)
-            bvps_at[QDateTime(c.end, QTime(0, 0), QTimeZone::UTC).toSecsSinceEpoch()] = eq / sh;
+        const QDate out = mh::published(c.end, reports_).day;
+        const double ordinary = vd_fm::ordinary_shares(c.data);
+        figures.book.add(
+            c.end, out,
+            services::equity::per_quoted_share(vd_fm::common_equity(c.data), ordinary, quoted_per_ordinary_));
+        figures.shares.add(c.end, out, ordinary * quoted_per_ordinary_);
+        // As in the bridge from enterprise value to equity: what ranks before the ordinary shares.
+        const double debt = vd_fm::line(c.data, {"Total Debt"});
+        const double cash =
+            vd_fm::line(c.data, {"Cash Cash Equivalents And Short Term Investments", "Cash And Cash Equivalents"});
+        const double minority = vd_fm::line(c.data, {"Minority Interest"});
+        const double preferred = vd_fm::line(c.data, {"Preferred Stock Equity", "Preferred Stock"});
+        const auto or_none = [](double v) { return vd_ok(v) ? v : 0.0; };
+        if (vd_ok(debt) || vd_ok(cash))
+            figures.net_debt.add(c.end, out, or_none(debt) - or_none(cash) + or_none(minority) + or_none(preferred));
     }
-    if (eps_at.empty() && bvps_at.empty()) {
-        hist_chart_->set_state(ui::TimeSeriesChart::State::Empty, tr("No per-share history in the statements"));
+    if (figures.eps.isEmpty() && figures.book.isEmpty()) {
+        hist_chart_->set_state(ui::TimeSeriesChart::State::Empty,
+                               vd_ok(quoted_per_ordinary_)
+                                   ? tr("No per-share history in the statements")
+                                   : tr("No share count to put the statements per quoted share"));
         return;
     }
     const auto daily = services::equity::tmath::normalize_daily(daily_);
-    auto as_of = [](const std::map<qint64, double>& m, qint64 t) {
-        auto it = m.upper_bound(t);
-        if (it == m.begin())
-            return std::nan("");
-        return std::prev(it)->second;
-    };
     QVector<QPointF> pe, pb;
-    QVector<double> pe_vals, pb_vals;
-    const qint64 first = std::min(eps_at.empty() ? LLONG_MAX : eps_at.begin()->first,
-                                  bvps_at.empty() ? LLONG_MAX : bvps_at.begin()->first);
-    for (int i = 0; i < daily.size(); i += 5) { // weekly points are plenty for a multiple
+    QVector<double> pe_vals, pb_vals, ev_vals;
+    // Weekly points are plenty for a multiple; the last day is one of them.
+    for (int i = (static_cast<int>(daily.size()) - 1) % 5; i < daily.size(); i += 5) {
         const auto& c = daily[i];
-        if (c.timestamp < first)
-            continue;
-        const double px = listing.to_major(c.close) * fx;
-        const double e = as_of(eps_at, c.timestamp), b = as_of(bvps_at, c.timestamp);
+        const QDate day = QDateTime::fromSecsSinceEpoch(c.timestamp, QTimeZone::UTC).date();
+        const mh::Multiples m = mh::on(figures, day, listing.to_major(c.close) * fx);
+        past_multiples_.append(m);
+        past_close_ = c.close;
         const double x = static_cast<double>(c.timestamp) * 1000.0;
-        if (e > 0) {
-            pe << QPointF(x, px / e);
-            pe_vals << px / e;
+        if (vd_ok(m.pe)) {
+            pe << QPointF(x, m.pe);
+            pe_vals << m.pe;
         }
-        if (b > 0) {
-            pb << QPointF(x, px / b);
-            pb_vals << px / b;
+        if (vd_ok(m.pb)) {
+            pb << QPointF(x, m.pb);
+            pb_vals << m.pb;
         }
+        if (vd_ok(m.ev_ebitda))
+            ev_vals << m.ev_ebitda;
     }
     hist_chart_->set_state(ui::TimeSeriesChart::State::Ready);
-    const VdStats spe = vd_stats(pe_vals), spb = vd_stats(pb_vals);
+    const HistStats spe = vd_stats<HistStats>(pe_vals), spb = vd_stats<HistStats>(pb_vals);
+    hist_pe_ = spe;
+    hist_pb_ = spb;
+    hist_ev_ = vd_stats<HistStats>(ev_vals);
     if (!pe.isEmpty()) {
         ui::TimeSeriesChart::SeriesSpec s;
         s.name = tr("P/E (trailing)");
@@ -596,8 +835,13 @@ void EquityValuationTab::render_history() {
         hist_chart_->add_hline(spb.mean, tr("avg %1").arg(vd_uf::ratio(spb.mean, 2)), ui::ChartColorRole::Muted, pane);
     }
     hist_chart_->set_active_preset(QStringLiteral("10Y"));
+    render_history_table();
+}
 
-    // Table: current vs own history vs peer median.
+/// Table: current vs own history vs peer median, and the note under it.
+void EquityValuationTab::render_history_table() {
+    const auto listing = this->listing();
+    const HistStats &spe = hist_pe_, &spb = hist_pb_;
     QVector<double> peer_pe, peer_pb, peer_ev;
     for (const auto& p : peers_) {
         if (p.symbol.compare(current_symbol_, Qt::CaseInsensitive) == 0)
@@ -611,7 +855,7 @@ void EquityValuationTab::render_history() {
                                             tr("HIST. HIGH"), tr("PEER MEDIAN")});
     struct RowDef {
         QString name;
-        VdStats st;
+        HistStats st;
         double current;
         double peer;
         int dec;
@@ -619,7 +863,8 @@ void EquityValuationTab::render_history() {
     const QVector<RowDef> defs = {
         {tr("P/E (trailing)"), spe, last_info_.pe_ratio > 0 ? last_info_.pe_ratio : spe.last, vd_median(peer_pe), 1},
         {tr("P/B"), spb, last_info_.price_to_book > 0 ? last_info_.price_to_book : spb.last, vd_median(peer_pb), 2},
-        {tr("EV/EBITDA"), VdStats{}, last_info_.ev_to_ebitda, vd_median(peer_ev), 1},
+        {tr("EV/EBITDA"), hist_ev_, last_info_.ev_to_ebitda > 0 ? last_info_.ev_to_ebitda : hist_ev_.last,
+         vd_median(peer_ev), 1},
     };
     hist_table_->setRowCount(defs.size());
     for (int i = 0; i < defs.size(); ++i) {
@@ -637,7 +882,20 @@ void EquityValuationTab::render_history() {
             hist_table_->item(i, 5)->setToolTip(tr("%1 premium / discount vs peers").arg(equity_fmt::pct(d.current / d.peer - 1.0, 0, true)));
     }
     QStringList note;
-    note << tr("Trailing P/E and P/B from the reported EPS and book value at each period end against the daily close");
+    note << tr(
+        "Each day's closing price (as traded, not adjusted for dividends) against the latest figures published by "
+        "then: trailing earnings and common equity per quoted share; EV/EBITDA is the market value plus net debt, "
+        "minority interests and preferred stock over trailing EBITDA, from the statements");
+    if (hist_periods_ > 0)
+        note << (hist_dated_ == hist_periods_ ? tr("report days as in the Earnings tab")
+                                              : tr("report days as in the Earnings tab for %1 of %2 periods, the "
+                                                   "others taken as published %3 days "
+                                                   "after their end")
+                                                    .arg(hist_dated_)
+                                                    .arg(hist_periods_)
+                                                    .arg(services::equity::multiples::kUsualReportDays));
+    if (const QString basis = share_basis_note(); !basis.isEmpty())
+        note << basis;
     if (!listing.same_currency())
         note << tr("prices converted %1→%2 at today's rate").arg(listing.quote_major(), listing.reporting_major());
     else if (listing.minor_quote())
@@ -652,6 +910,7 @@ void EquityValuationTab::render_history() {
         note << tr("peer medians loading…");
     }
     hist_note_->setText(note.join(QStringLiteral(" · ")));
+    feed_fair_value();
 }
 
 } // namespace fincept::screens

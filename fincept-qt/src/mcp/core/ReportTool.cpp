@@ -459,11 +459,14 @@ void ReportToolHandler::call(const QJsonObject& args, const QString& origin, std
         QString format = args.value(QStringLiteral("format")).toString(QStringLiteral("pdf")).trimmed().toLower();
         if (format == QLatin1String("markdown"))
             format = QStringLiteral("md");
-        if (format == QLatin1String("docx") || format == QLatin1String("word"))
-            format = QStringLiteral("odt");
-        if (format != QLatin1String("pdf") && format != QLatin1String("odt") && format != QLatin1String("md") &&
-            format != QLatin1String("html")) {
-            reply(ToolResult::fail(QStringLiteral("format must be pdf, odt, md or html.")));
+        if (format == QLatin1String("word"))
+            format = QStringLiteral("docx");
+        if (format == QLatin1String("excel"))
+            format = QStringLiteral("xlsx");
+        static const QStringList kFormats = {QStringLiteral("pdf"), QStringLiteral("docx"), QStringLiteral("xlsx"),
+                                             QStringLiteral("odt"), QStringLiteral("md"),   QStringLiteral("html")};
+        if (!kFormats.contains(format)) {
+            reply(ToolResult::fail(QStringLiteral("format must be pdf, docx, xlsx, odt, md or html.")));
             return;
         }
         const QString requested = args.value(QStringLiteral("path")).toString();

@@ -134,7 +134,8 @@ void ScannerPanel::build_ui() {
     connect(view_->symbols(), &fincept::ui::algo::SymbolChipInput::price_resolved, this,
             [this](const QString& s, double px) { prefill_close_from_price(s, px); });
     connect(view_, &ScannerView::action_requested, this, &ScannerPanel::on_action);
-    connect(view_, &ScannerView::activated, this, &ScannerPanel::symbol_activated);
+    connect(view_, &ScannerView::activated, this,
+            [this](const QString& symbol) { emit symbol_activated(builder_symbol(symbol)); });
     connect(view_, &ScannerView::selection_changed, this, &ScannerPanel::schedule_detail_fetch);
     connect(view_, &ScannerView::no_match_action, this, [this]() {
         view_->preset_combo()->setFocus();
@@ -301,13 +302,13 @@ void ScannerPanel::on_action(const QString& action) {
             return;
         }
         emit create_alert_requested(conds, view_->rules()->combined_logic(), view_->symbols()->symbols(),
-                                    view_->timeframe_combo()->currentText(),
+                                    exchange_hint_, view_->timeframe_combo()->currentText(),
                                     view_->source_combo()->currentData().toString(),
                                     view_->account_combo()->currentData().toString());
     } else if (action == QLatin1String("builder")) {
         const QString s = view_->selected_symbol();
         if (!s.isEmpty())
-            emit symbol_activated(s);
+            emit symbol_activated(builder_symbol(s));
     } else if (action == QLatin1String("export")) {
         export_results();
     }
@@ -361,7 +362,7 @@ void ScannerPanel::start_scan(quint64 request_id) {
     // Bare symbols are read on the loaded universe's exchange, else the broker's /
     // the user's market region — never an implicit NSE.
     const QString hint =
-        exchange_hint_.isEmpty() ? AlgoTradingService::default_exchange_hint(symbols.first()) : exchange_hint_;
+        exchange_hint_.isEmpty() ? AlgoTradingService::default_exchange_hint({}, account_id) : exchange_hint_;
     scan_hint_ = hint; // result prices are shown in the currency of the listing scanned
     scan_broker_id_ = broker_id;
     scan_account_id_ = account_id;
@@ -374,7 +375,8 @@ void ScannerPanel::start_scan(quint64 request_id) {
     view_->status_bar()->set_text(QStringLiteral("data"),
                                   broker_id.isEmpty() ? tr("BARS · Yahoo Finance") : tr("BARS · %1").arg(broker_id));
     fincept::algo::AlgoScanner::instance().scan(conditions, symbols, tf, lookback_days, rules->combined_logic(), source,
-                                                broker_id, account_id, hint);
+                                                broker_id, account_id, hint,
+                                                /*this_listing_only=*/!exchange_hint_.isEmpty());
     LOG_INFO("AlgoTrading",
              QString("Scan started: %1 conditions, %2 symbols").arg(conditions.size()).arg(symbols.size()));
 }
@@ -410,6 +412,12 @@ void ScannerPanel::apply_scan_payload(const QJsonObject& payload) {
     view_->set_unevaluated(err_lines);
 
     last_scan_ = payload;
+    scan_listings_.clear();
+    for (const auto& match : matches) {
+        const QString exchange = match.toObject().value("exchange").toString();
+        if (!exchange.isEmpty())
+            scan_listings_.insert(match.toObject().value("symbol").toString(), exchange);
+    }
     view_->set_scan(payload, [this](const QString& s) { return result_currency(s); });
 
     if (matches.isEmpty()) {
@@ -433,10 +441,25 @@ void ScannerPanel::apply_scan_payload(const QJsonObject& payload) {
 }
 
 QString ScannerPanel::result_currency(const QString& symbol) const {
-    // The listing the scanner read the symbol on: its exchange hint, else the symbol's own
-    // default; the broker's currency as the last resort. Unknown -> "" (no unit shown).
+    // The listing the scanner read the symbol on; the broker's currency as the last resort.
+    // Unknown -> "" (no unit shown).
+    return fincept::ui::algo::algo_currency_for(symbol, listed_on(symbol), scan_broker_id_);
+}
+
+QString ScannerPanel::listed_on(const QString& symbol) const {
     const QString hint = scan_hint_.isEmpty() ? AlgoTradingService::default_exchange_hint(symbol) : scan_hint_;
-    return fincept::ui::algo::algo_currency_for(symbol, hint, scan_broker_id_);
+    return scan_listings_.value(symbol, hint);
+}
+
+QString ScannerPanel::builder_symbol(const QString& symbol) const {
+    // The Builder reads a bare ticker on the user's usual exchange, where the same name is another
+    // company: one of a list from elsewhere goes there with its ending.
+    namespace fa = fincept::algo;
+    const QString usual = AlgoTradingService::default_exchange_hint(symbol);
+    if (fa::algo_venue(symbol, usual) == fa::algo_venue(symbol, listed_on(symbol)))
+        return symbol;
+    const QString full = fa::yahoo_symbol_for(symbol, listed_on(symbol));
+    return full.isEmpty() ? symbol : full;
 }
 
 void ScannerPanel::export_results() {
@@ -558,6 +581,8 @@ void ScannerPanel::apply_first_show_inputs() {
     // "Inputs changed — RUN AGAIN" instead of being replaced silently.
     results_pane_->set_signature(inputs_signature());
     auto resign = [this]() {
+        if (view_->symbols()->symbols().isEmpty())
+            exchange_hint_.clear(); // of the list that is gone, not of what is typed next
         remember_inputs();
         results_pane_->set_signature(inputs_signature());
     };
@@ -589,25 +614,25 @@ void ScannerPanel::fetch_detail(const QString& symbol) {
     detail_inflight_ = seq;
     const bool daily = fincept::algo::bar_seconds_for(scan_timeframe_) >= 86400;
     const int days = std::max(scan_lookback_days_, daily ? 180 : 5);
-    const QString hint = scan_hint_.isEmpty() ? AlgoTradingService::default_exchange_hint(symbol) : scan_hint_;
+    const QString hint = listed_on(symbol);
     const QString ccy = result_currency(symbol);
     QPointer<ScannerPanel> self(this);
     // Network + parsing happen in the fetcher (asynchronous); only the drawing is here.
     fincept::algo::CandleDataFetcher::instance().fetch(
         symbol, scan_timeframe_, days, fincept::algo::data_source_from_string(scan_source_), scan_broker_id_,
         scan_account_id_,
-        [self, seq, symbol, ccy](bool ok, const QVector<fincept::algo::OhlcvCandle>& candles, const QString& err) {
+        [self, seq, symbol, ccy](bool ok, const fincept::algo::FetchedBars& fetched, const QString& err) {
             if (!self || seq != self->detail_seq_)
                 return; // superseded, hidden or gone
             self->detail_inflight_ = 0;
-            if (!ok || candles.isEmpty()) {
+            if (!ok) {
                 self->view_->set_detail_chart_state(fincept::ui::CandleChart::State::Error,
-                                                    err.isEmpty() ? tr("No bars for %1").arg(symbol) : err);
+                                                    tr("No bars for %1: %2").arg(symbol, err));
                 return;
             }
             QVector<fincept::ui::CandleChart::Bar> bars;
-            bars.reserve(candles.size());
-            for (const auto& c : candles) {
+            bars.reserve(fetched.candles.size());
+            for (const auto& c : fetched.candles) {
                 fincept::ui::CandleChart::Bar b;
                 b.time_ms = static_cast<double>(c.open_time);
                 b.open = c.open;

@@ -1,6 +1,7 @@
 #include "screens/markets/MarketPanelStore.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "screens/markets/MarketColumns.h"
 #include "screens/markets/MarketsLogic.h"
 #include "services/markets/MarketDataService.h"
@@ -14,14 +15,6 @@ namespace fincept::screens {
 
 namespace {
 constexpr const char* kPanelStoreTag = "MarketPanels";
-
-/// Set when load() could not *read* the stored panel set (as opposed to
-/// reading a genuinely absent one). While it is set, save() refuses to write:
-/// the panels in memory are the built-in defaults, and MarketsScreen persists
-/// the whole set on every panel edit, so one transient DB error would otherwise
-/// replace the user's panels wholesale. Cleared by the next successful load,
-/// and by reset_to_defaults() (explicit user intent to overwrite).
-bool g_panel_load_failed = false;
 
 // One-time rewrite of tickers Yahoo stopped serving, in panels saved before the
 // defaults moved off them. Saved panel sets are kept forever, so without this
@@ -114,10 +107,28 @@ void panel_store_run_migration(QJsonArray& stored, const char* key, const char* 
     if (written)
         settings.set(QString::fromLatin1(key), QStringLiteral("1"), QString::fromLatin1(category));
 }
+/// What the panels show, whatever their layout, columns and ids.
+QStringList panel_store_print(const QVector<MarketPanelConfig>& panels) {
+    QStringList parts;
+    for (const MarketPanelConfig& p : panels)
+        parts << p.title + QLatin1Char('=') + p.symbols.join(QLatin1Char(','));
+    parts.sort();
+    return parts;
+}
 } // namespace
 
-bool MarketPanelStore::load_failed() const {
-    return g_panel_load_failed;
+bool MarketPanelStore::follow_region(QVector<MarketPanelConfig>& panels) {
+    const QStringList shown = panel_store_print(panels);
+    QVector<MarketPanelConfig> own = build_defaults();
+    if (panel_store_print(own) == shown)
+        return false;
+    for (const core::market::MarketProfile& region : core::market::all_market_profiles()) {
+        if (panel_store_print(build_defaults(&region)) != shown)
+            continue;
+        panels = std::move(own);
+        return true;
+    }
+    return false;
 }
 
 MarketPanelStore& MarketPanelStore::instance() {
@@ -125,22 +136,29 @@ MarketPanelStore& MarketPanelStore::instance() {
     return inst;
 }
 
-QVector<MarketPanelConfig> MarketPanelStore::load() {
+QVector<MarketPanelConfig> MarketPanelStore::load(bool* failed) {
     auto result = SettingsRepository::instance().get(kSettingsKey);
+    if (failed)
+        *failed = result.is_err();
     if (result.is_err()) {
         LOG_ERROR(kPanelStoreTag, QString("settings read failed for '%1' — showing the built-in panels read-only, "
                                           "leaving the stored set untouched: %2")
                                       .arg(QString::fromLatin1(kSettingsKey), QString::fromStdString(result.error())));
-        g_panel_load_failed = true;
         return build_defaults();
     }
-    g_panel_load_failed = false;
     if (result.value().isEmpty())
         return build_defaults();
 
     auto doc = QJsonDocument::fromJson(result.value().toUtf8());
-    if (!doc.isArray())
+    if (!doc.isArray()) {
+        // The text there is not a set of panels: keep it aside, the next edit replaces it.
+        const QString aside = QString::fromLatin1(kSettingsKey) + QStringLiteral(".damaged");
+        const bool kept = SettingsRepository::instance().set(aside, result.value(), kCategory).is_ok();
+        LOG_WARN(kPanelStoreTag,
+                 logf("The saved panels are not readable, showing the built-in ones",
+                      {{"key", kSettingsKey}, {"kept_as", kept ? aside : QStringLiteral("(not kept)")}}));
         return build_defaults();
+    }
     QJsonArray stored = doc.array();
 
     // One-time dead-ticker rewrite (see kPanelSymbolRenames), applied to the
@@ -169,6 +187,27 @@ QVector<MarketPanelConfig> MarketPanelStore::load() {
                               panel_store_canonicalise_symbols,
                               QStringLiteral("Canonicalised saved panel symbols (e.g. USDJPY=X -> JPY=X)"));
 
+    QVector<MarketPanelConfig> panels = from_json(stored);
+    if (panels.isEmpty())
+        return build_defaults();
+
+    // Migration: if all panels have column_index==0 (old save format), redistribute evenly
+    bool all_zero = true;
+    for (const auto& p : panels) {
+        if (p.column_index != 0) {
+            all_zero = false;
+            break;
+        }
+    }
+    if (all_zero && panels.size() > 1) {
+        for (int i = 0; i < panels.size(); ++i)
+            panels[i].column_index = i % 3;
+    }
+    follow_region(panels);
+    return panels;
+}
+
+QVector<MarketPanelConfig> MarketPanelStore::from_json(const QJsonArray& stored) {
     QVector<MarketPanelConfig> panels;
     for (const auto& v : stored) {
         QJsonObject obj = v.toObject();
@@ -179,7 +218,7 @@ QVector<MarketPanelConfig> MarketPanelStore::load() {
         QStringList stored_symbols;
         for (const auto& s : obj["symbols"].toArray())
             stored_symbols << s.toString();
-        // Canonical in memory on every load (idempotent; the v2 pass above only
+        // Canonical in memory on every load (idempotent; the v2 pass of load() only
         // decides what is written back once).
         cfg.symbols = markets_logic::canonical_panel_symbols(stored_symbols);
         if (obj.contains("column_order")) {
@@ -213,35 +252,10 @@ QVector<MarketPanelConfig> MarketPanelStore::load() {
         if (!cfg.id.isEmpty() && !cfg.title.isEmpty())
             panels.append(cfg);
     }
-    if (panels.isEmpty())
-        return build_defaults();
-
-    // Migration: if all panels have column_index==0 (old save format), redistribute evenly
-    bool all_zero = true;
-    for (const auto& p : panels) {
-        if (p.column_index != 0) {
-            all_zero = false;
-            break;
-        }
-    }
-    if (all_zero && panels.size() > 1) {
-        for (int i = 0; i < panels.size(); ++i)
-            panels[i].column_index = i % 3;
-    }
-
     return panels;
 }
 
-void MarketPanelStore::save(const QVector<MarketPanelConfig>& panels) {
-    if (g_panel_load_failed) {
-        // The read failure itself was logged (ERROR) when the store was loaded.
-        LOG_WARN_RL(kPanelStoreTag, QStringLiteral("save_skipped"), 60000,
-                    logf("Market panels not saved", {{"panels", panels.size()},
-                                                     {"reason", "the stored panel set could not be read this session; "
-                                                                "the on-screen defaults must not overwrite it"}}));
-        return;
-    }
-
+QJsonArray MarketPanelStore::to_json(const QVector<MarketPanelConfig>& panels) {
     QJsonArray arr;
     for (const auto& cfg : panels) {
         QJsonObject obj;
@@ -270,29 +284,26 @@ void MarketPanelStore::save(const QVector<MarketPanelConfig>& panels) {
         obj["splitter_index"] = cfg.splitter_index;
         arr.append(obj);
     }
-    SettingsRepository::instance().set(kSettingsKey,
-                                       QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact)), kCategory);
+    return arr;
 }
 
-void MarketPanelStore::reset_to_defaults() {
-    // Explicit user intent to overwrite the stored set with the defaults —
-    // the only path allowed to lift the read-failure guard.
-    g_panel_load_failed = false;
-    save(build_defaults());
+void MarketPanelStore::save(const QVector<MarketPanelConfig>& panels) {
+    SettingsRepository::instance().set(
+        kSettingsKey, QString::fromUtf8(QJsonDocument(to_json(panels)).toJson(QJsonDocument::Compact)), kCategory);
 }
 
-QVector<MarketPanelConfig> MarketPanelStore::build_defaults() {
+QVector<MarketPanelConfig> MarketPanelStore::build_defaults(const core::market::MarketProfile* region) {
     QVector<MarketPanelConfig> panels;
 
     // Every default goes through core::instrument::canonical_symbol (the original is
     // kept when it returns nothing) and is de-duplicated, so the defaults are in the
     // same form the editor and the v2 migration store.
     // Global markets
-    for (const auto& cat : services::MarketDataService::default_global_markets())
+    for (const auto& cat : services::MarketDataService::default_global_markets(region))
         panels.append(MarketPanelConfig::make(cat.category, markets_logic::canonical_panel_symbols(cat.tickers), false));
 
     // Regional markets — flatten TickerDef → symbol strings
-    for (const auto& reg : services::MarketDataService::default_regional_markets()) {
+    for (const auto& reg : services::MarketDataService::default_regional_markets(region)) {
         QStringList syms;
         for (const auto& t : reg.tickers)
             syms << t.symbol;
@@ -302,7 +313,6 @@ QVector<MarketPanelConfig> MarketPanelStore::build_defaults() {
     // Distribute panels evenly across 3 columns
     for (int i = 0; i < panels.size(); ++i)
         panels[i].column_index = i % 3;
-
     return panels;
 }
 

@@ -8,6 +8,7 @@
 #include "core/logging/Logger.h"
 #include "services/llm/LlmContentExtractors.h"
 #include "services/llm/LlmService.h"
+#include "services/llm/ModelCatalog.h"
 #include "services/llm/ModelListParse.h"
 #include "services/llm/ProviderCatalog.h"
 #include "storage/repositories/SettingsRepository.h"
@@ -23,7 +24,6 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPointer>
-#include <QRegularExpression>
 #include <QString>
 #include <QStringList>
 #include <QThreadPool>
@@ -55,96 +55,22 @@ bool llm_models_is_latest(const QString& provider_key, quint64 request_id) {
 }
 } // namespace
 
-QString LlmService::get_models_url(const QString& provider, const QString& api_key, const QString& base_url) {
-    Q_UNUSED(api_key) // Auth in headers, not URL.
-    const QString p = provider.toLower();
-
-    // Blocked provider (AtlasCloud, removed) — no models URL, so the Fetch button
-    // can never reach it even if base_url was hand-pointed at the host.
-    if (ProviderCatalog::is_blocked(p, base_url))
-        return {};
-
-    // Ollama uses /api/tags, not /v1/models — must short-circuit before the custom-base_url branch
-    // or a user with base_url=http://localhost:11434 hits the wrong path and parses a 404 page.
-    if (p == "ollama") {
-        QString base = base_url.isEmpty() ? "http://localhost:11434" : base_url;
-        if (base.endsWith('/'))
-            base.chop(1);
-        return base + "/api/tags";
-    }
-
-    // Custom base_url (except fincept) — assume OpenAI-compatible /v1/models.
-    if (!base_url.isEmpty() && p != "fincept") {
-        QString base = base_url;
-        while (base.endsWith('/'))
-            base.chop(1);
-
-        const QString suffix = (p == "anthropic") ? QStringLiteral("/models?limit=1000") : QStringLiteral("/models");
-
-        // Already a full endpoint — use verbatim.
-        if (base.contains(QStringLiteral("/models")))
-            return base;
-
-        // Base already includes a version segment (e.g. ".../v1", ".../v1beta") —
-        // append only the suffix. Otherwise inject the default "/v1".
-        static const QRegularExpression re(QStringLiteral("/v\\d+[a-zA-Z]*$"));
-        if (re.match(base).hasMatch())
-            return base + suffix;
-        return base + QStringLiteral("/v1") + suffix;
-    }
-
-    if (p == "openai")
-        return "https://api.openai.com/v1/models";
-    if (p == "anthropic")
-        return "https://api.anthropic.com/v1/models?limit=1000";
-    if (p == "gemini" || p == "google") {
-        return "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100";
-    }
-    if (p == "groq")
-        return "https://api.groq.com/openai/v1/models";
-    if (p == "deepseek")
-        return "https://api.deepseek.com/models";
-    if (p == "openrouter")
-        return "https://openrouter.ai/api/v1/models";
-    if (p == "xai")
-        return "https://api.x.ai/v1/models";
-    if (p == "kimi")
-        return "https://api.moonshot.ai/v1/models";
-    if (p == "aihubmix")
-        return "https://aihubmix.com/v1/models"; // fallback if prefilled base_url was cleared
-    // fincept publishes no models endpoint — /research/llm/models is a 404, and
-    // /research/llm/async takes no `model` field at all (the backend picks).
-    // fetch_models() short-circuits to the known list before reaching here.
-    // minimax has no public /v1/models — caller falls back to known models.
-    return {};
+QString LlmService::ollama_root(const QString& base_url) {
+    return ProviderCatalog::ollama_root(base_url);
 }
 
 QMap<QString, QString> LlmService::get_models_headers(const QString& provider, const QString& api_key) {
     QMap<QString, QString> h;
     const QString p = provider.toLower();
-
-    if (p == "anthropic") {
-        if (!api_key.isEmpty())
-            h["x-api-key"] = api_key;
+    QString key = api_key;
+    // Same fallback as ensure_config — resolve via AuthManager
+    // (session → SecureStorage), never the plaintext settings row (CR-08).
+    if (p == "fincept" && key.isEmpty())
+        key = fincept::auth::AuthManager::instance().fincept_api_key();
+    if (const auto [name, value] = ProviderCatalog::auth_header(p, key); !name.isEmpty())
+        h[QString::fromLatin1(name)] = QString::fromUtf8(value);
+    if (p == "anthropic")
         h["anthropic-version"] = "2023-06-01";
-    } else if (p == "gemini" || p == "google") {
-        if (!api_key.isEmpty())
-            h["x-goog-api-key"] = api_key;
-    } else if (p == "ollama") {
-        // No auth.
-    } else if (p == "fincept") {
-        // Same fallback as ensure_config — resolve via AuthManager
-        // (session → SecureStorage), never the plaintext settings row (CR-08).
-        QString resolved_key = api_key;
-        if (resolved_key.isEmpty())
-            resolved_key = fincept::auth::AuthManager::instance().fincept_api_key();
-        if (!resolved_key.isEmpty())
-            h["X-API-Key"] = resolved_key;
-    } else {
-        // OpenAI-compatible.
-        if (!api_key.isEmpty())
-            h["Authorization"] = "Bearer " + api_key;
-    }
     return h;
 }
 
@@ -153,6 +79,8 @@ QStringList LlmService::parse_models_response(const QString& provider, const QBy
     ParsedModelList parsed = parse_model_list(provider, body);
     if (!parsed.parsed)
         LOG_WARN(TAG, logf("Model list response could not be parsed", {{"provider", provider}, {"bytes", body.size()}}));
+    // The list also says how long a reply each model can write: newer than any table here.
+    ModelCatalog::learn(provider, parsed.facts);
     return std::move(parsed.models);
 }
 
@@ -163,16 +91,18 @@ void LlmService::fetch_models(const QString& provider, const QString& api_key, c
     const quint64 request_id = llm_models_next_request_id();
     llm_models_latest_request().insert(provider_key, request_id);
 
-    // No public /models endpoint for fincept — return known list immediately.
+    // fincept publishes no models endpoint — /research/llm/models is a 404, and
+    // /research/llm/async takes no `model` field at all (the backend picks).
     if (provider.toLower() == "fincept") {
         emit models_fetched(provider,
                             {"MiniMax-M2.7", "MiniMax-M2.7-highspeed", "MiniMax-M2.5", "MiniMax-M2.5-highspeed"}, {});
         return;
     }
 
-    const QString url = get_models_url(provider, api_key, base_url);
+    const QString url = ProviderCatalog::models_endpoint(provider, base_url);
     if (url.isEmpty()) {
-        emit models_fetched(provider, {}, "Unknown provider: " + provider);
+        emit models_fetched(provider, {},
+                            QStringLiteral("There is no list of models at this address: type the model's id"));
         return;
     }
 

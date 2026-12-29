@@ -1,14 +1,15 @@
 // src/app/DockScreenRouter.cpp
 //
-// Core: screen/factory registration, title_for_id, group badges,
-// find_dock_widget, all_screen_ids, eventFilter, panel_uuid_for, screen-state
-// save/restore, apply_ads_theme. Other concerns:
+// Core: screen/factory registration, title_for_id, the panel in use, group
+// badges, find_dock_widget, all_screen_ids, eventFilter, panel_uuid_for,
+// screen-state save/restore, restoring a layout's panels, apply_ads_theme.
+// Other concerns:
 //   - DockScreenRouter_Navigation.cpp  — navigate / tab_into / add_alongside ...
 //   - DockScreenRouter_PanelOps.cpp    — duplicate / tear-off / tile / move
 //   - DockScreenRouter_Materialize.cpp — dock-widget construction + lazy materialise
 #include "app/DockScreenRouter.h"
-#include "ui/theme/Theme.h"
 
+#include "app/DockInstanceGuard.h"
 #include "app/WindowFrame.h"
 #include "auth/InactivityGuard.h"
 #include "core/components/PopularityTracker.h"
@@ -18,6 +19,7 @@
 #include "core/panel/PanelHandle.h"
 #include "core/panel/PanelRegistry.h"
 #include "core/session/ScreenStateManager.h"
+#include "core/session/ScreenStatePolicy.h"
 #include "core/session/SessionManager.h"
 #include "core/symbol/IGroupLinked.h"
 #include "core/symbol/SymbolContext.h"
@@ -25,6 +27,8 @@
 #include "core/symbol/SymbolRef.h"
 #include "core/window/WindowRegistry.h"
 #include "screens/common/IStatefulScreen.h"
+#include "storage/cache/TabSessionStore.h"
+#include "ui/theme/Theme.h"
 #include "ui/widgets/GroupBadge.h"
 
 #include <QApplication>
@@ -34,10 +38,13 @@
 #include <QEvent>
 #include <QHBoxLayout>
 #include <QInputDialog>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
+#include <QMouseEvent>
 #include <QSet>
 #include <QSettings>
 #include <QVBoxLayout>
@@ -59,6 +66,7 @@ QString DockScreenRouter::title_for_id(const QString& id) {
         {"markets", QT_TRANSLATE_NOOP("fincept::DockScreenRouter", "Markets")},
         {"crypto_trading", QT_TRANSLATE_NOOP("fincept::DockScreenRouter", "Crypto Trading")},
         {"equity_trading", QT_TRANSLATE_NOOP("fincept::DockScreenRouter", "Equity Trading")},
+        {"trade_journal", QT_TRANSLATE_NOOP("fincept::DockScreenRouter", "Trade Journal")},
         {"algo_trading", QT_TRANSLATE_NOOP("fincept::DockScreenRouter", "Algo Trading")},
         {"backtesting", QT_TRANSLATE_NOOP("fincept::DockScreenRouter", "Backtesting")},
         {"portfolio", QT_TRANSLATE_NOOP("fincept::DockScreenRouter", "Portfolio")},
@@ -123,6 +131,72 @@ DockScreenRouter::DockScreenRouter(ads::CDockManager* manager, QObject* parent) 
     // for source-suppression (skip re-delivery to the publisher).
     connect(&SymbolContext::instance(), &SymbolContext::group_symbol_changed, this,
             &DockScreenRouter::on_group_symbol_changed_external);
+
+    // The panel the keyboard goes to is the one in use. Not while panels are being placed
+    // or built: focus then passes through panels nobody chose.
+    connect(qApp, &QApplication::focusChanged, this, [this](QWidget*, QWidget* now) {
+        if (now && !suppress_visibility_materialize_ && building_.isEmpty() && navigating_.isEmpty())
+            set_current_panel(panel_holding(now));
+    });
+}
+
+// ── The panel in use ─────────────────────────────────────────────────────────
+
+QString DockScreenRouter::panel_holding(const QWidget* w) const {
+    for (; w; w = w->parentWidget()) {
+        const auto* dw = qobject_cast<const ads::CDockWidget*>(w);
+        if (dw && dock_widgets_.value(dw->objectName()) == dw)
+            return dw->objectName();
+    }
+    return {};
+}
+
+QString DockScreenRouter::panel_in_use() const {
+    // The panel on screen in the place of `id`: another tab may cover it.
+    const auto shown_at = [this](const QString& id) -> QString {
+        const auto* dw = dock_widgets_.value(id, nullptr);
+        if (!dw || dw->isClosed() || !dw->dockAreaWidget())
+            return {};
+        const auto* front = dw->dockAreaWidget()->currentDockWidget();
+        return front && dock_widgets_.value(front->objectName()) == front ? front->objectName() : id;
+    };
+    if (const QString used = shown_at(current_id_); !used.isEmpty())
+        return used;
+    if (const QString focused = shown_at(panel_holding(QApplication::focusWidget())); !focused.isEmpty())
+        return focused;
+    for (const auto* dw : open_panels()) {
+        if (const QString first = shown_at(dw->objectName()); !first.isEmpty())
+            return first;
+    }
+    return {};
+}
+
+void DockScreenRouter::set_current_panel(const QString& id) {
+    if (id.isEmpty() || id == current_id_ || !dock_widgets_.contains(id))
+        return;
+    current_id_ = id;
+    if (auto* frame = qobject_cast<WindowFrame*>(parent()))
+        SessionManager::instance().set_last_screen(frame->window_id(), id);
+    emit screen_changed(id);
+}
+
+QList<ads::CDockWidget*> DockScreenRouter::open_panels() const {
+    QList<ads::CDockWidget*> out;
+    if (!manager_)
+        return out;
+    for (auto* area : manager_->openedDockAreas())
+        out += area->openedDockWidgets();
+    // Panels an older layout left floating are in none of those areas.
+    QStringList others;
+    for (auto it = dock_widgets_.cbegin(); it != dock_widgets_.cend(); ++it) {
+        auto* dw = it.value();
+        if (dw && !dw->isClosed() && dw->dockAreaWidget() && !out.contains(dw))
+            others << it.key();
+    }
+    others.sort();
+    for (const QString& id : std::as_const(others))
+        out << dock_widgets_.value(id);
+    return out;
 }
 
 void DockScreenRouter::on_group_symbol_changed_external(SymbolGroup g, const SymbolRef& ref, QObject* source) {
@@ -179,11 +253,40 @@ void mark_user_configured_links() {
 
 } // namespace dock_router_link_defaults
 
-void DockScreenRouter::set_pending_link_group(const QString& id, SymbolGroup group) {
+SymbolGroup DockScreenRouter::link_group(const QString& id) const {
+    if (auto* linked = dynamic_cast<IGroupLinked*>(screens_.value(id, nullptr)))
+        return linked->group();
+    return pending_link_groups_.value(id, SymbolGroup::None);
+}
+
+void DockScreenRouter::set_panel_group(const QString& id, SymbolGroup group) {
+    auto* linked = dynamic_cast<IGroupLinked*>(screens_.value(id, nullptr));
+    if (!linked)
+        return;
+    linked->set_group(group);
+    if (auto badge = group_badges_.value(id))
+        badge->set_group_silent(group);
+}
+
+bool DockScreenRouter::link_panel(const QString& id, SymbolGroup group) {
+    auto* linked = dynamic_cast<IGroupLinked*>(screens_.value(id, nullptr));
+    if (!linked)
+        return false;
+    // The user has chosen groups themselves: stop the first-run default assignment.
+    dock_router_link_defaults::mark_user_configured_links();
+    set_panel_group(id, group);
     if (group == SymbolGroup::None)
-        pending_link_groups_.remove(id);
-    else
-        pending_link_groups_.insert(id, group);
+        return true;
+    // If the new group already has an active symbol, push it
+    // into the newly-linked screen immediately. Otherwise seed
+    // the group from the screen's current symbol.
+    const SymbolRef group_sym = SymbolContext::instance().group_symbol(group);
+    if (group_sym.is_valid()) {
+        linked->on_group_symbol_changed(group_sym);
+    } else if (const SymbolRef own = linked->current_symbol(); own.is_valid()) {
+        SymbolContext::instance().set_group_symbol(group, own, dynamic_cast<QObject*>(linked));
+    }
+    return true;
 }
 
 QWidget* DockScreenRouter::wrap_with_group_badge(const QString& id, QWidget* screen) {
@@ -244,7 +347,7 @@ void DockScreenRouter::attach_group_badge_to_tab(const QString& id, QWidget* scr
         // Non-linked panel: still show the badge so the control is uniform,
         // but disable interaction — there is no IGroupLinked target.
         badge->setEnabled(false);
-        badge->setToolTip(QStringLiteral("This panel doesn't support symbol groups"));
+        badge->setToolTip(tr("This panel doesn't support symbol groups"));
     }
     // Insert at index 0 — before the icon/title label.
     layout->insertWidget(0, badge);
@@ -256,23 +359,7 @@ void DockScreenRouter::attach_group_badge_to_tab(const QString& id, QWidget* scr
         return;
     }
 
-    connect(badge, &ui::GroupBadge::group_change_requested, this, [linked, badge](SymbolGroup g) {
-        // The user has chosen groups themselves: stop the first-run default assignment.
-        dock_router_link_defaults::mark_user_configured_links();
-        linked->set_group(g);
-        badge->set_group_silent(g);
-        // If the new group already has an active symbol, push it
-        // into the newly-linked screen immediately. Otherwise seed
-        // the group from the screen's current symbol.
-        const SymbolRef group_sym = SymbolContext::instance().group_symbol(g);
-        if (group_sym.is_valid()) {
-            linked->on_group_symbol_changed(group_sym);
-        } else if (g != SymbolGroup::None) {
-            const SymbolRef own = linked->current_symbol();
-            if (own.is_valid())
-                SymbolContext::instance().set_group_symbol(g, own, dynamic_cast<QObject*>(linked));
-        }
-    });
+    connect(badge, &ui::GroupBadge::group_change_requested, this, [this, id](SymbolGroup g) { link_panel(id, g); });
 
     group_badges_[id] = badge;
 }
@@ -323,6 +410,16 @@ bool DockScreenRouter::eventFilter(QObject* obj, QEvent* event) {
             show_tab_context_menu(id, cm->globalPos());
             return true;
         }
+    }
+
+    // A click on a panel's tab, or on a spot of the panel nothing in it reacts to:
+    // that panel is the one in use, though the keyboard may be elsewhere.
+    if (event->type() == QEvent::MouseButtonPress) {
+        if (static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton) {
+            const QString tab_of = obj->property("dock_id").toString();
+            set_current_panel(tab_of.isEmpty() ? panel_holding(qobject_cast<QWidget*>(obj)) : tab_of);
+        }
+        return QObject::eventFilter(obj, event);
     }
 
     if (event->type() != QEvent::MouseButtonDblClick)
@@ -423,7 +520,7 @@ void DockScreenRouter::save_screen_state(const QString& id) {
     if (!screen)
         return;
     auto* stateful = dynamic_cast<screens::IStatefulScreen*>(screen);
-    if (!stateful)
+    if (!stateful || !stateful->state_is_current())
         return;
 
     // Phase 4c: prefer the UUID-keyed save path so two open panels of the
@@ -461,6 +558,120 @@ void DockScreenRouter::restore_screen_state(const QString& id) {
                   QString("restore_screen_state('%1'): no PanelInstanceId, falling back to screen-key path").arg(id));
         ScreenStateManager::instance().restore(stateful);
     }
+    // What a layout holds for this panel comes on top: its own row was read first because
+    // only that has the user's unfinished work (PanelContents.h).
+    if (const layout::PanelContents waiting = waiting_contents_.take(id); waiting.from_layout)
+        show_contents(id, waiting);
+}
+
+// ── Restoring a layout ───────────────────────────────────────────────────────
+
+void DockScreenRouter::begin_layout() {
+    pending_link_groups_.clear();
+    waiting_contents_.clear();
+}
+
+void DockScreenRouter::restore_panel(const QString& id, const layout::PanelState& saved, layout::Contents wanted,
+                                     const QDateTime& saved_at) {
+    auto* dw = dock_widgets_.value(id, nullptr);
+    if (!dw)
+        return; // a screen this version does not have
+    auto* screen = screens_.value(id, nullptr);
+    auto* stateful = dynamic_cast<screens::IStatefulScreen*>(screen);
+    const bool keep_as_is = screen && !layout::panel_contents::can_replace_in_use(dock_instance::base_type(id));
+
+    QJsonObject own; // what the panel stored itself, under the id it was saved with
+    QDateTime own_time;
+    if (!saved.instance_id.is_null() && saved.state_version > 0) {
+        const auto row = TabSessionStore::instance().load_screen_state_row_by_uuid(saved.instance_id.to_string(),
+                                                                                   saved.state_version);
+        if (row.is_err()) {
+            LOG_WARN("DockRouter", QString("Stored panel contents could not be read screen=%1 error=\"%2\"")
+                                       .arg(id, QString::fromStdString(row.error())));
+        } else if (row.value().found) {
+            own = row.value().state;
+            own_time = session::parse_state_timestamp(row.value().updated_at);
+        }
+    }
+    layout::PanelContents contents = layout::panel_contents::choose(wanted, saved, own, own_time, saved_at);
+
+    // Two panels under one instance id would overwrite each other's stored contents: an id
+    // that is taken (the layout is open in another window too) stays where it is.
+    bool is_saved_panel = panel_uuid_for(id) == saved.instance_id;
+    bool renamed = false;
+    if (!is_saved_panel && !saved.instance_id.is_null() && !keep_as_is &&
+        !PanelRegistry::instance().find(saved.instance_id)) {
+        set_panel_instance(id, saved.instance_id, dw);
+        is_saved_panel = renamed = true;
+    }
+    if (!is_saved_panel && !contents.state.isEmpty())
+        contents.from_layout = true; // this panel does not find that row on its own
+
+    if (!screen) {
+        if (!contents.state.isEmpty())
+            waiting_contents_.insert(id, contents);
+    } else if (!keep_as_is) {
+        const bool shown = contents.from_layout && show_contents(id, contents);
+        // The screen stores into the row of its new id from now on, and goes on from it.
+        if (!shown && renamed && stateful)
+            ScreenStateManager::instance().restore_by_uuid(stateful, saved.instance_id.to_string());
+    }
+
+    // No letter means "not linked" only if the panel's screen was there when it was saved.
+    const SymbolGroup group =
+        saved.link_group.isEmpty() ? SymbolGroup::None : symbol_group_from_char(saved.link_group.at(0));
+    if (group == SymbolGroup::None && saved.state_blob.isEmpty())
+        return;
+    if (screen)
+        set_panel_group(id, group);
+    else if (group != SymbolGroup::None)
+        pending_link_groups_.insert(id, group);
+}
+
+bool DockScreenRouter::show_contents(const QString& id, const layout::PanelContents& contents) {
+    auto* stateful = dynamic_cast<screens::IStatefulScreen*>(screens_.value(id, nullptr));
+    if (!stateful || contents.state.isEmpty())
+        return false;
+    if (contents.version != stateful->state_version()) {
+        LOG_INFO("DockRouter", QString("Saved panel contents not used, another version screen=%1 saved=%2 now=%3")
+                                   .arg(id)
+                                   .arg(contents.version)
+                                   .arg(stateful->state_version()));
+        return false;
+    }
+    const QString type = dock_instance::base_type(id);
+    const QJsonObject now = layout::panel_contents::to_json(stateful->save_state());
+    const QJsonObject next = layout::panel_contents::for_built_screen(type, contents.state, now);
+    // Nothing is loaded again for a panel that shows this already.
+    const bool shows_it =
+        stateful->state_is_current() && next == layout::panel_contents::for_built_screen(type, now, now);
+    if (!shows_it)
+        stateful->restore_state(next.toVariantMap());
+    if (const PanelInstanceId uuid = panel_uuid_for(id); !uuid.is_null() && stateful->state_is_current())
+        ScreenStateManager::instance().notify_changed_by_uuid(stateful, uuid.to_string());
+    return true;
+}
+
+void DockScreenRouter::show_only(const QStringList& ids) {
+    if (!manager_)
+        return;
+    const bool prev_suppress = suppress_visibility_materialize_;
+    suppress_visibility_materialize_ = true; // the caller builds the screens, once they are in place
+    for (auto* dw : manager_->dockWidgetsMap()) {
+        if (dw && !dw->isClosed() && !ids.contains(dw->objectName()))
+            dw->toggleView(false);
+    }
+    for (const QString& id : ids) {
+        auto* dw = dock_widgets_.value(id, nullptr);
+        if (!dw || !dw->dockManager())
+            continue;
+        dw->toggleView(true);
+        if (auto* tab = dw->tabWidget(); tab && tab->isHidden())
+            tab->setVisible(true);
+        retile_grid(dw);
+    }
+    suppress_visibility_materialize_ = prev_suppress;
+    apply_ads_theme();
 }
 
 int DockScreenRouter::flush_all_screen_states() {
@@ -471,7 +682,7 @@ int DockScreenRouter::flush_all_screen_states() {
     // were already saved through the visibilityChanged(false) hide path.
     for (auto it = screens_.cbegin(); it != screens_.cend(); ++it) {
         auto* stateful = dynamic_cast<screens::IStatefulScreen*>(it.value());
-        if (!stateful)
+        if (!stateful || !stateful->state_is_current())
             continue;
         const PanelInstanceId uuid = panel_uuid_for(it.key());
         if (!uuid.is_null())
@@ -486,6 +697,26 @@ int DockScreenRouter::flush_all_screen_states() {
     ScreenStateManager::instance().flush_pending_sync();
     LOG_DEBUG("DockRouter", QString("Screen states persisted count=%1").arg(flushed));
     return flushed;
+}
+
+bool DockScreenRouter::confirm_close() {
+    // A question runs an event loop in which panels can come and go: look every
+    // screen up again, and stop when the window itself is gone.
+    const QPointer<DockScreenRouter> self = this;
+    const QStringList ids = screens_.keys();
+    for (const QString& id : ids) {
+        auto* stateful = dynamic_cast<screens::IStatefulScreen*>(screens_.value(id, nullptr));
+        if (!stateful)
+            continue;
+        const bool ok = stateful->confirm_close();
+        if (!self)
+            return true;
+        if (!ok) {
+            LOG_DEBUG("DockRouter", QString("Window close refused by screen=%1").arg(id));
+            return false;
+        }
+    }
+    return true;
 }
 
 void DockScreenRouter::apply_ads_theme() {

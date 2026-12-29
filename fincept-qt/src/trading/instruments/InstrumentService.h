@@ -1,7 +1,10 @@
 #pragma once
 #include "trading/TradingTypes.h"
+#include "trading/instruments/InstrumentResolve.h"
 #include "trading/instruments/InstrumentTypes.h"
 
+#include <QDateTime>
+#include <QHash>
 #include <QMap>
 #include <QMutex>
 #include <QObject>
@@ -20,9 +23,8 @@ namespace fincept::trading {
 /// InstrumentService — downloads, parses, caches, and looks up broker instruments.
 ///
 /// Usage:
-///   // On broker connect (async, non-blocking):
-///   InstrumentService::instance().refresh("zerodha", creds);
-///   InstrumentService::instance().refresh("angelone", creds);
+///   // While an account is connected (async, non-blocking):
+///   InstrumentService::instance().keep_current("zerodha", creds);
 ///
 ///   // Anywhere else (instant, in-memory):
 ///   auto token = InstrumentService::instance().instrument_token("RELIANCE", "NSE", "zerodha");
@@ -39,19 +41,17 @@ class InstrumentService : public QObject {
   public:
     static InstrumentService& instance();
 
-    // ── Refresh (async) ───────────────────────────────────────────────────────
+    // ── Loading (async) ───────────────────────────────────────────────────────
 
-    /// Download instruments from broker API, parse, store to DB, rebuild cache.
-    /// Non-blocking — emits refresh_done or refresh_failed on completion.
-    /// Skips download if instruments are already fresh (< max_age_hours old).
-    void refresh(const QString& broker_id, const BrokerCredentials& creds, int max_age_hours = 12);
+    /// Make this broker's current list available: loads the stored one, and downloads a new
+    /// one when that is missing or older than this morning's (InstrumentListAge.h). The
+    /// stored list keeps answering until the new one replaces it. A broker without a list of
+    /// its own is left alone. GUI thread, non-blocking.
+    void refresh(const QString& broker_id, const BrokerCredentials& creds);
 
-    /// Force refresh even if cache is fresh.
-    void force_refresh(const QString& broker_id, const BrokerCredentials& creds);
-
-    /// Load instruments from DB into memory (no network call).
-    /// Call this on startup after DB opens.
-    void load_from_db(const QString& broker_id);
+    /// The same for a caller that repeats it, such as a running account stream: does nothing
+    /// within a quarter of an hour of the last download, successful or not.
+    void keep_current(const QString& broker_id, const BrokerCredentials& creds);
 
     /// Load instruments from DB on a worker thread. Non-blocking.
     /// On completion, invokes callback(count) on the UI thread.
@@ -76,11 +76,25 @@ class InstrumentService : public QObject {
     std::optional<QString> from_brsymbol(const QString& brsymbol, const QString& brexchange,
                                          const QString& broker_id) const;
 
+    /// The same in any broker's list that is loaded, first of all in one that says how much an
+    /// order may hold (Instrument::freeze_quantity): the exchange's limit is the same for every broker.
+    std::optional<Instrument> find_in_any_list(const QString& symbol, const QString& exchange) const;
+
     /// Full instrument lookup by symbol + exchange
     std::optional<Instrument> find(const QString& symbol, const QString& exchange, const QString& broker_id) const;
 
-    /// Full instrument lookup by numeric instrument_token (for WebSocket tick enrichment)
-    std::optional<Instrument> find_by_token(quint32 instrument_token, const QString& broker_id) const;
+    /// The listing a caller means by `symbol`, in any spelling the app uses: the
+    /// normalised symbol or the broker's own, with or without an exchange prefix
+    /// ("NFO:NIFTY24MAR22000CE", "RELIANCE-EQ", "NSE:RELIANCE:2885"). A prefix wins over
+    /// `exchange_hint`; without either, NSE comes before BSE and derivatives / commodities
+    /// are found on their own segments. Rules: InstrumentResolve.h.
+    std::optional<Instrument> resolve(const QString& symbol, const QString& broker_id,
+                                      const QString& exchange_hint = {}) const;
+
+    /// The listing with this numeric token on `exchange`. A token alone is not enough:
+    /// exchanges number their contracts independently of each other.
+    std::optional<Instrument> find_by_token(qint64 instrument_token, const QString& exchange,
+                                            const QString& broker_id) const;
 
     // ── Search (for symbol picker UI) ────────────────────────────────────────
     QVector<Instrument> search(const QString& query, const QString& exchange, const QString& broker_id,
@@ -96,9 +110,8 @@ class InstrumentService : public QObject {
 
     // ── F&O / Options chain helpers ──────────────────────────────────────────
     //
-    // All three read the in-memory cache; they expect refresh()/load_from_db()
-    // to have populated NFO instruments first. Empty results when cache is
-    // not loaded — callers should check is_loaded(broker_id).
+    // All three read the in-memory cache; empty results when it is not loaded —
+    // callers should check is_loaded(broker_id).
 
     /// All option-bearing underlyings on a given exchange (default NFO).
     /// Distinct `name` field across CE/PE/FUT entries — typically yields
@@ -122,74 +135,71 @@ class InstrumentService : public QObject {
     /// Whether instruments are loaded for this broker.
     bool is_loaded(const QString& broker_id) const;
 
+    /// Whether this broker has an instrument list at all (the Indian ones do; Alpaca, IBKR, …
+    /// name their instruments by ticker and never load one).
+    bool has_list(const QString& broker_id) const;
+
   signals:
-    void refresh_started(const QString& broker_id);
+    /// This broker's instruments are in memory (first load or a newer list): symbols
+    /// that could not be resolved before may resolve now. Emitted on whichever thread
+    /// installed the list.
+    void cache_ready(const QString& broker_id);
+    /// A downloaded list is stored and in memory.
     void refresh_done(const QString& broker_id, int count);
+    /// The download failed and there is no older list to go on with.
     void refresh_failed(const QString& broker_id, const QString& error);
 
   private:
     explicit InstrumentService(QObject* parent = nullptr) : QObject(parent) {}
 
     // One broker's instruments. Immutable once built (shared as
-    // shared_ptr<const Cache>), never copied: the search index holds pointers
-    // into by_token's nodes.
+    // shared_ptr<const Cache>), never copied: everything else points into `rows`.
     struct Cache {
         Cache() = default;
         Cache(const Cache&) = delete;
         Cache& operator=(const Cache&) = delete;
 
-        // (symbol, exchange) → Instrument
-        QMap<QPair<QString, QString>, Instrument> by_symbol;
-        // instrument_token → Instrument
-        QMap<qint64, Instrument> by_token;
-        // brsymbol+brexchange → Instrument
-        QMap<QPair<QString, QString>, Instrument> by_brsymbol;
+        std::vector<Instrument> rows;  // by (instrument_token, exchange), each pair once
+        InstrumentsByName by_symbol;   // (symbol, exchange)
+        InstrumentsByName by_brsymbol; // (BRSYMBOL, BREXCHANGE)
 
-        // ── Search index over by_token's values (see search_all) ──
-        // by_token iteration order; position = item index.
-        std::vector<const Instrument*> search_items;
-        // Per result type rank (EQ, INDEX, FUT, other): item indices sorted by
+        // ── Search index over `rows` (see search_all) ──
+        // Per result type rank (EQ, INDEX, FUT, other): row indices sorted by
         // (symbol, index) — search_all's result order within a rank, so a symbol
         // prefix is one binary-searched range.
         std::array<std::vector<int>, 4> search_buckets;
-        // Items whose symbol is not plain upper-case ASCII. A case-insensitive
+        // Rows whose symbol is not plain upper-case ASCII. A case-insensitive
         // prefix match can sit outside the binary-searched range for these, so
         // they are checked one by one (normally none — parsers upper-case symbols).
         std::array<std::vector<int>, 4> search_irregular;
-        // Per item: bit set of case-folded ASCII characters present in symbol,
-        // brsymbol and name — rejects most items before any substring scan.
+        // Per row: bit set of case-folded ASCII characters present in symbol,
+        // brsymbol and name — rejects most rows before any substring scan.
         std::vector<quint64> search_masks;
     };
     using CachePtr = std::shared_ptr<const Cache>;
+    using LoadCallbacks = std::vector<std::function<void(int)>>;
 
-    QMap<QString, CachePtr> caches_; // keyed by broker_id; present = loaded
-    QSet<QString> refreshing_;       // brokers currently mid-download (prevents double-refresh)
-    mutable QMutex mutex_;           // guards caches_ (the pointers) + refreshing_
+    QMap<QString, CachePtr> caches_;        // keyed by broker_id; present = loaded
+    QSet<QString> refreshing_;              // brokers whose list is being downloaded
+    QHash<QString, QDateTime> tried_at_;    // when a download was last started, UTC
+    QHash<QString, LoadCallbacks> loading_; // brokers being read from the DB, and who waits
+    mutable QMutex mutex_;                  // guards the four above
 
+    /// Download a new list, swap it in and store it, off the GUI thread.
+    void start_download(const QString& broker_id, const BrokerCredentials& creds);
+    /// Fetch and parse it, on a worker. Returns why there is no `snapshot`, or an empty string.
+    QString download_list(const QString& broker_id, const BrokerCredentials& creds, CachePtr& snapshot);
     /// Build a broker snapshot (maps + search index). Pure — call it OFF the UI
     /// thread; ~100k+ rows take a noticeable fraction of a second.
-    static CachePtr build_cache_snapshot(const QVector<Instrument>& instruments);
-    /// Swap a prebuilt snapshot in. O(1) under mutex_.
-    void install_cache(const QString& broker_id, CachePtr cache);
+    static CachePtr build_cache_snapshot(QVector<Instrument> instruments);
+    /// Swap a prebuilt snapshot in. O(1) under mutex_. A stored list never replaces one that
+    /// is already loaded: a download may have finished first.
+    void install_cache(const QString& broker_id, CachePtr cache, bool downloaded);
     /// The broker's current snapshot, or null when it is not loaded.
     CachePtr cache_for(const QString& broker_id) const;
-    /// build_cache_snapshot + install_cache on the calling thread.
-    void build_cache(const QString& broker_id, const QVector<Instrument>& instruments);
     /// Append up to `k` of this snapshot's search hits, in search_all's order.
     static void search_cache(const Cache& cache, const QString& q, const QString& exch, int k,
                              QVector<Instrument>& out);
-    void do_refresh(const QString& broker_id, const BrokerCredentials& creds);
-
-  public:
-    // Built-in source downloaders — public so SymbolResolver registration
-    // (in the .cpp file) can wire them as `InstrumentSource::download` lambdas.
-    // They have no instance state; they are static helpers.
-    static QByteArray download_zerodha_csv(const BrokerCredentials& creds);
-    static QByteArray download_angel_master_json();
-    static QByteArray download_groww_csv();
-    static QByteArray download_fyers_json();
-    static QByteArray download_dhan_csv();
-    static QByteArray download_icici_csv();
 };
 
 } // namespace fincept::trading

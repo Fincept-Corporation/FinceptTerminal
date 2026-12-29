@@ -1,6 +1,7 @@
 // src/screens/relationship_map/RelationshipLinkedViews.cpp
 #include "screens/relationship_map/RelationshipLinkedViews.h"
 
+#include "screens/relationship_map/RelationshipFlowView.h"
 #include "screens/relationship_map/RelationshipMapCharts.h"
 #include "screens/relationship_map/RelationshipMapFormat.h"
 #include "ui/charts/DonutChart.h"
@@ -637,6 +638,7 @@ void RelationshipLinkedViews::build_ui() {
     build_ownership();
     build_holder_page(kPageHolders, &holders_caption_, &t_holders_);
     build_holder_page(kPageFunds, &funds_caption_, &t_funds_);
+    build_flows();
     build_insiders();
     build_management();
     build_peers();
@@ -769,6 +771,17 @@ void RelationshipLinkedViews::build_holder_page(int page, QLabel** caption, int*
     lay->addWidget(view, 1);
 }
 
+void RelationshipLinkedViews::build_flows() {
+    QWidget* content = make_page(kPageFlows, QStringLiteral("flows"), section::kHolders, tr("BUYING & SELLING"),
+                                 tr("changes of positions"));
+    QVBoxLayout* lay = rlv_pane(content, QString());
+    flows_ = new RelationshipFlowView(content);
+    lay->addWidget(flows_, 1);
+    connect(flows_, &RelationshipFlowView::holder_clicked, this, [this](const QString& name, bool funds) {
+        emit node_selected(node_id(funds ? RelGroup::Funds : RelGroup::Institutions, name));
+    });
+}
+
 void RelationshipLinkedViews::build_insiders() {
     QWidget* content =
         make_page(kPageInsiders, QStringLiteral("insiders"), section::kInsiders, tr("INSIDERS"), tr("insiders"));
@@ -868,7 +881,7 @@ void RelationshipLinkedViews::build_peers() {
          {tr("ROE"), RlvFmt::Fraction, 8, tr("Return on equity")},
          {tr("52w"), RlvFmt::FractionChg, 8, tr("52-week price change")},
          {tr("ρ"), RlvFmt::Corr, 6, tr("Correlation of daily returns with the company over one year")},
-         {tr("1y"), RlvFmt::Spark, 12, tr("Weekly closes over one year, rebased to 100")}},
+         {tr("1y"), RlvFmt::Spark, 12, tr("Weekly closes over one year; empty before the first trade")}},
         view);
     t_peers_ = add_table(kPagePeers, view, model);
     auto* spark = new ui::SparklineDelegate(view);
@@ -919,13 +932,17 @@ void RelationshipLinkedViews::build_correlation() {
     split->addWidget(right);
     QVBoxLayout* rv = rlv_pane(right, tr("Against the company"));
     QTableView* view = rlv_make_view(right, tr("Correlation list"));
-    auto* model = new RlvTableModel({{tr("Symbol"), RlvFmt::Text, 8},
-                                     {tr("Name"), RlvFmt::Text, 20},
-                                     {tr("Role"), RlvFmt::Text, 9},
-                                     {tr("ρ"), RlvFmt::Corr, 6, tr("Correlation of daily returns with the company")},
-                                     {tr("β"), RlvFmt::Corr, 6, tr("The company's beta against this symbol")},
-                                     {tr("1y return"), RlvFmt::FractionChg, 9, tr("Total return over the window")}},
-                                    view);
+    auto* model =
+        new RlvTableModel({{tr("Symbol"), RlvFmt::Text, 8},
+                           {tr("Name"), RlvFmt::Text, 20},
+                           {tr("Role"), RlvFmt::Text, 9},
+                           {tr("ρ"), RlvFmt::Corr, 6, tr("Correlation of daily returns with the company")},
+                           {tr("β"), RlvFmt::Corr, 6, tr("The company's beta against this symbol")},
+                           {tr("Return"), RlvFmt::FractionChg, 9,
+                            tr("The symbol's total return over the dates both have prices for, a year at most")},
+                           {tr("Company"), RlvFmt::FractionChg, 9, tr("The company's return over the same dates")},
+                           {tr("Since"), RlvFmt::Text, 11, tr("First day of both returns")}},
+                          view);
     t_corr_ = add_table(kPageCorrelation, view, model);
     rv->addWidget(view, 1);
     split->setStretchFactor(0, 3);
@@ -1038,6 +1055,7 @@ void RelationshipLinkedViews::set_data(const RelationshipData& data, const RelGr
     fill_ownership();
     fill_holders(kPageHolders, t_holders_, false);
     fill_holders(kPageFunds, t_funds_, true);
+    fill_flows();
     fill_insiders();
     fill_management();
     fill_peers();
@@ -1130,6 +1148,13 @@ QString RelationshipLinkedViews::insider_id(const QString& roster_name) const {
         if (ih.name.trimmed().compare(n, Qt::CaseInsensitive) == 0)
             return node_id(RelGroup::Insiders, ih.name);
     return QString();
+}
+
+void RelationshipLinkedViews::fill_flows() {
+    flows_->set_data(data_);
+    Page& pg = pages_[kPageFlows];
+    pg.has_rows = flows_->has_content();
+    pg.count = -1;
 }
 
 void RelationshipLinkedViews::fill_insiders() {
@@ -1334,7 +1359,9 @@ void RelationshipLinkedViews::fill_correlation() {
                    rlv_text(role_text),
                    rlv_num(RlvFmt::Corr, c.value(ticker, sym)),
                    rlv_num(RlvFmt::Corr, c.beta.value(sym, kRlvNaN)),
-                   rlv_num(RlvFmt::FractionChg, c.returns.value(sym, kRlvNaN))};
+                   rlv_num(RlvFmt::FractionChg, c.returns.value(sym, kRlvNaN)),
+                   rlv_num(RlvFmt::FractionChg, c.company_returns.value(sym, kRlvNaN)),
+                   rlv_text(c.since.value(sym))};
         rows.append(r);
     }
     const Table& t = tables_[t_corr_];
@@ -1520,7 +1547,8 @@ void RelationshipLinkedViews::refresh_decor() {
     if (sum.present) {
         const QString window = (sum.window.isEmpty() || sum.window == QLatin1String("6m")) ? tr("Last 6 months")
                                                                                            : sum.window;
-        summary = tr("%1: %2 buys (%3 shares) · %4 sells (%5 shares) · net %6 shares (%7 of insider holdings)")
+        summary = tr("%1: %2 purchases, awards and option exercises (%3 shares) · %4 sales (%5 shares) · net %6 shares "
+                     "(%7 of insider holdings)")
                       .arg(window, fmt::number(sum.purchases_count, 0), fmt::volume(sum.purchases_shares),
                            fmt::number(sum.sales_count, 0), fmt::volume(sum.sales_shares),
                            rlv_signed_volume(sum.net_shares), fmt::fraction_pct(sum.net_pct, 1, true));
@@ -1685,10 +1713,12 @@ bool RelationshipLinkedViews::page_visible(int page) const {
 }
 
 QVector<int> RelationshipLinkedViews::page_order() const {
-    const int company[] = {kPageOwnership, kPageHolders,      kPageFunds,    kPageInsiders,   kPageManagement,
-                           kPagePeers,     kPageCorrelation,  kPageSubsidiaries, kPageHoldings, kPageSupplyChain};
-    const int fund[] = {kPageHoldings, kPageOwnership,   kPageHolders,      kPageFunds,      kPageInsiders,
-                        kPageManagement, kPagePeers,     kPageCorrelation,  kPageSubsidiaries, kPageSupplyChain};
+    const int company[] = {kPageOwnership,    kPageHolders,    kPageFunds,      kPageFlows,
+                           kPageInsiders,     kPageManagement, kPagePeers,      kPageCorrelation,
+                           kPageSubsidiaries, kPageHoldings,   kPageSupplyChain};
+    const int fund[] = {kPageHoldings,    kPageOwnership,    kPageHolders,    kPageFunds,
+                        kPageFlows,       kPageInsiders,     kPageManagement, kPagePeers,
+                        kPageCorrelation, kPageSubsidiaries, kPageSupplyChain};
     const bool is_fund = has_data_ && data_.is_fund();
     QVector<int> out;
     for (int i = 0; i < kPageCount; ++i) {
@@ -2110,6 +2140,16 @@ QString RelationshipLinkedViews::current_csv() const {
         return QString();
     if (current_ == kPageCorrelation)
         return correlation_csv();
+    if (current_ == kPageFlows) {
+        QStringList lines;
+        for (const QStringList& row : flows_->export_rows()) {
+            QStringList cells;
+            for (const QString& cell : row)
+                cells << rlv_csv_field(cell);
+            lines << cells.join(QLatin1Char(','));
+        }
+        return lines.isEmpty() ? QString() : lines.join(QLatin1Char('\n')) + QLatin1Char('\n');
+    }
     if (pg.tables.isEmpty())
         return QString();
     return table_csv(pg.tables.first());

@@ -101,7 +101,7 @@ class EquityOrderBook : public QWidget {
     static constexpr int FOOTER_H = 26;
     static constexpr int MAX_LEVELS = 5; // levels held per side (the most ever shown)
     int levels_ = MAX_LEVELS;            // levels shown per side (set_visible_levels)
-    QString levels_badge_;               // "L2 · 5×5" / "L1 · synthetic"
+    QString levels_badge_;               // "L2 · 5×5" / "L1 · best bid / ask"
 
     // ...and for the active font size (see update_metrics()).
     int row_h_ = ROW_H;

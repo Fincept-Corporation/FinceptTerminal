@@ -250,7 +250,7 @@ def _service_argv(argv):
     offer = _svc_num(p, "offer_price", default=None)
     if offer is None:
         premium = _svc_num(p, "premium", "offer_premium", default=0.0)
-        if premium > 1.0:
+        if premium > 2.0:  # the panel sends fractions up to 2.0 (200 %)
             premium /= 100.0  # entered as a percentage
         # Pass an absolute offer price: the native CLI guesses premium-vs-price from the magnitude, which is
         # ambiguous for a deep-discount target.

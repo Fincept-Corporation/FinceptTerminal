@@ -4,16 +4,15 @@
 #include "services/agent_tasks/RunTemplateLibrary.h"
 
 #include "core/logging/Logger.h"
-#include "screens/portfolio/PortfolioTypes.h"
 #include "services/agent_tasks/ScheduleLogic.h"
 #include "services/agent_tasks/TaskRunStore.h"
-#include "storage/repositories/PortfolioRepository.h"
-#include "storage/repositories/WatchlistRepository.h"
+#include "services/llm/LlmService.h"
+#include "services/llm/ModelCatalog.h"
+#include "services/llm/OwnDataLoader.h"
 
 #include <QCoreApplication>
 #include <QDate>
 #include <QDateTime>
-#include <QLocale>
 #include <QPointer>
 #include <QThreadPool>
 #include <QUuid>
@@ -25,8 +24,7 @@ namespace fincept::agent_tasks {
 namespace run_template_library_detail {
 
 constexpr const char* kRtlTag = "RunTemplates";
-constexpr int kRtlMaxHoldings = 150;
-constexpr int kRtlMaxWatchlistSymbols = 300;
+constexpr qsizetype kRtlMaxTableChars = 24000; ///< of one portfolio or watchlist, about 200 rows
 
 QString rtl_tr(const char* text, const char* disambiguation = nullptr, int n = -1) {
     return QCoreApplication::translate("fincept::agent_tasks::RunTemplateLibrary", text, disambiguation, n);
@@ -45,16 +43,42 @@ void rtl_post(QObject* ctx, std::function<void()> fn) {
         Qt::QueuedConnection);
 }
 
-QString rtl_number(double v) {
-    QString s = QLocale(QLocale::English).toString(v, 'f', 4);
-    while (s.contains(QLatin1Char('.')) && (s.endsWith(QLatin1Char('0')) || s.endsWith(QLatin1Char('.'))))
-        s.chop(1);
-    return s;
+/// Append the table of a portfolio or watchlist to the task; `to_come`: how many more follow.
+/// Without anything in it the task would be about nothing, so that is an error.
+void rtl_add_own_data(RunTemplateLibrary::Prepared& p, const ai_chat::OwnData& data, int to_come) {
+    const bool is_portfolio = data.kind == ai_chat::OwnData::Kind::Portfolio;
+    const QString name = data.name.isEmpty() ? data.id : data.name;
+    if (!data.ok()) {
+        p.error = (is_portfolio ? rtl_tr("The holdings of “%1” could not be read: %2")
+                                : rtl_tr("The watchlist “%1” could not be read: %2"))
+                      .arg(name, data.error);
+        return;
+    }
+    const qsizetype room = std::min(kRunPromptMaxChars - p.request.prompt.size(), attached_text_room(p.request.engine));
+    const ai_chat::OwnDataTable table =
+        data.table(std::clamp<qsizetype>(room / (1 + to_come) - 100, 1500, kRtlMaxTableChars));
+    if (table.total == 0) {
+        p.error = (is_portfolio ? rtl_tr("The portfolio “%1” has no holdings. Add some in the Portfolio screen first.")
+                                : rtl_tr("The watchlist “%1” is empty. Add symbols in the Watchlist screen first."))
+                      .arg(name);
+        return;
+    }
+    p.request.prompt += QStringLiteral("\n\n") + table.text;
+    p.notes << (is_portfolio ? rtl_tr("%n holding(s) of “%1” were added to the task.", nullptr, table.listed)
+                             : rtl_tr("%n symbol(s) of “%1” were added to the task.", nullptr, table.listed))
+                   .arg(name);
 }
 
 } // namespace run_template_library_detail
 
 using namespace run_template_library_detail;
+
+qsizetype attached_text_room(const QString& engine) {
+    if (engine != QLatin1String(kEngineLocal))
+        return kRunPromptMaxChars;
+    const ResolvedLlmProfile p = ai_chat::LlmService::instance().resolve_profile(QStringLiteral("agent"));
+    return ai_chat::ModelCatalog::attached_text_limit(p.provider, p.model_id);
+}
 
 struct RunTemplateLibrary::Impl {
     RunTemplateLibrary* q = nullptr;
@@ -245,78 +269,41 @@ void RunTemplateLibrary::prepare_request(const RunRequest& request, const QStrin
         });
         return;
     }
-    // The cloud agent cannot read the terminal's own portfolios and watchlists:
-    // they go into the task text (read off the GUI thread).
-    QThreadPool::globalInstance()->start([p, portfolio_id, portfolio_name, watchlist_id, watchlist_name, ctx, cb]() mutable {
-        const QString today = QLocale().toString(QDate::currentDate(), QLocale::ShortFormat);
-        if (!portfolio_id.isEmpty()) {
-            auto assets = PortfolioRepository::instance().get_assets(portfolio_id);
-            if (assets.is_err()) {
-                p.error = rtl_tr("The holdings of “%1” could not be read: %2")
-                              .arg(portfolio_name, QString::fromStdString(assets.error()));
-            } else if (assets.value().isEmpty()) {
-                p.error = rtl_tr("The portfolio “%1” has no holdings. Add some in the Portfolio screen first.")
-                              .arg(portfolio_name.isEmpty() ? portfolio_id : portfolio_name);
-            } else {
-                QStringList lines;
-                lines << QStringLiteral("| %1 | %2 | %3 | %4 |")
-                             .arg(rtl_tr("Symbol"), rtl_tr("Quantity"), rtl_tr("Average cost"), rtl_tr("Sector"));
-                lines << QStringLiteral("|---|---|---|---|");
-                int n = 0;
-                for (const portfolio::PortfolioAsset& a : assets.value()) {
-                    if (a.quantity == 0)
-                        continue;
-                    if (++n > kRtlMaxHoldings)
-                        break;
-                    lines << QStringLiteral("| %1 | %2 | %3 | %4 |")
-                                 .arg(a.symbol, rtl_number(a.quantity), rtl_number(a.avg_buy_price),
-                                      a.sector.isEmpty() ? QStringLiteral("—") : a.sector);
-                }
-                const int shown = std::min(n, kRtlMaxHoldings);
-                p.request.prompt += QStringLiteral("\n\n") +
-                                    rtl_tr("Holdings of the portfolio “%1” (from the terminal, %2; quantities and average "
-                                           "costs in each instrument's quoted currency):")
-                                        .arg(portfolio_name, today) +
-                                    QLatin1Char('\n') + lines.join(QLatin1Char('\n'));
-                if (n > kRtlMaxHoldings)
-                    p.request.prompt += QLatin1Char('\n') + rtl_tr("(%1 smaller holdings not listed)").arg(n - kRtlMaxHoldings);
-                p.notes << rtl_tr("%n holding(s) of “%1” were added to the task.", nullptr, shown).arg(portfolio_name);
-            }
-        }
-        if (p.error.isEmpty() && !watchlist_id.isEmpty()) {
-            auto stocks = WatchlistRepository::instance().get_stocks(watchlist_id);
-            if (stocks.is_err()) {
-                p.error = rtl_tr("The watchlist “%1” could not be read: %2")
-                              .arg(watchlist_name, QString::fromStdString(stocks.error()));
-            } else if (stocks.value().isEmpty()) {
-                p.error = rtl_tr("The watchlist “%1” is empty. Add symbols in the Watchlist screen first.")
-                              .arg(watchlist_name.isEmpty() ? watchlist_id : watchlist_name);
-            } else {
-                QStringList symbols;
-                for (const WatchlistStock& s : stocks.value()) {
-                    if (symbols.size() >= kRtlMaxWatchlistSymbols)
-                        break;
-                    if (!s.symbol.isEmpty() && !symbols.contains(s.symbol))
-                        symbols << s.symbol;
-                }
-                p.request.prompt += QStringLiteral("\n\n") +
-                                    rtl_tr("Symbols of the watchlist “%1” (from the terminal, %2): %3")
-                                        .arg(watchlist_name, today, symbols.join(QStringLiteral(", ")));
-                p.notes << rtl_tr("%n symbol(s) of “%1” were added to the task.", nullptr,
-                                  static_cast<int>(symbols.size()))
-                               .arg(watchlist_name);
-            }
-        }
-        if (p.request.prompt.size() > kRunPromptMaxChars) {
-            p.request.prompt = p.request.prompt.left(kRunPromptMaxChars - 80) + QStringLiteral("\n") +
-                               rtl_tr("(the rest was cut to fit the task limit)");
-        }
-        p.ok = p.error.isEmpty();
-        rtl_post(ctx, [cb, p]() {
+    // The agent cannot read the terminal's own portfolios and watchlists: their tables go into the
+    // task text, one after the other.
+    QObject* const life = ctx ? ctx : this;
+    const auto task = std::make_shared<Prepared>(p);
+    const auto finish = [task, ctx, cb]() {
+        QString& prompt = task->request.prompt;
+        if (prompt.size() > kRunPromptMaxChars)
+            prompt = prompt.left(kRunPromptMaxChars - 80) + QStringLiteral("\n") +
+                     rtl_tr("(the rest was cut to fit the task limit)");
+        task->ok = task->error.isEmpty();
+        rtl_post(ctx, [cb, task]() {
             if (cb)
-                cb(p);
+                cb(*task);
         });
-    });
+    };
+    const auto add_watchlist = [task, finish, life, watchlist_id, watchlist_name]() {
+        if (watchlist_id.isEmpty() || !task->error.isEmpty()) {
+            finish();
+            return;
+        }
+        ai_chat::load_own_data(ai_chat::OwnData::Kind::Watchlist, watchlist_id, watchlist_name, life,
+                               [task, finish](const ai_chat::OwnData& data) {
+                                   rtl_add_own_data(*task, data, /*to_come=*/0);
+                                   finish();
+                               });
+    };
+    if (portfolio_id.isEmpty()) {
+        add_watchlist();
+        return;
+    }
+    ai_chat::load_own_data(ai_chat::OwnData::Kind::Portfolio, portfolio_id, portfolio_name, life,
+                           [task, add_watchlist, more = watchlist_id.isEmpty() ? 0 : 1](const ai_chat::OwnData& data) {
+                               rtl_add_own_data(*task, data, more);
+                               add_watchlist();
+                           });
 }
 
 } // namespace fincept::agent_tasks

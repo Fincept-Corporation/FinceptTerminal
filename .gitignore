@@ -195,3 +195,6 @@ fincept-qt/docs/CRYPTO_WALLET_CONNECT.md
 *.md
 !README.md
 !**/README.md
+# Public pages that people find through search engines
+!docs/guides/*.md
+!docs/translations/README.*.md

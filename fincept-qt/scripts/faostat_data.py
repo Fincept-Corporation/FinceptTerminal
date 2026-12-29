@@ -395,8 +395,8 @@ def main():
             "macro_stats":          lambda: w.get_macro_statistics(_ls(2), _li(3)),
             "food_aid":             lambda: w.get_food_aid_shipments(_ls(2), _li(3)),
             "sdg_indicators":       lambda: w.get_sdg_indicators(_ls(2), _li(3)),
-            "global_crop":          lambda: w.get_global_crop_summary(int(_a(2, 2022)), int(_a(3, 56))),
-            "country_profile":      lambda: w.get_country_agri_profile(_a(2), int(_a(3, 2022))),
+            "global_crop":          lambda: w.get_global_crop_summary(int(_a(2, fc.ago(years=2, fmt="%Y"))), int(_a(3, 56))),
+            "country_profile":      lambda: w.get_country_agri_profile(_a(2), int(_a(3, fc.ago(years=2, fmt="%Y")))),
             "agri_emissions":       lambda: w.get_agri_emissions_summary(_ls(2), _li(3)),
         }
         if cmd not in dispatch:

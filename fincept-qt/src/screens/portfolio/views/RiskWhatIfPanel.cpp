@@ -1,6 +1,7 @@
 // src/screens/portfolio/views/RiskWhatIfPanel.cpp
 #include "screens/portfolio/views/RiskWhatIfPanel.h"
 
+#include "core/i18n/MessageTexts.h"
 #include "screens/portfolio/PortfolioFormat.h"
 #include "screens/portfolio/PortfolioLedgerDialogs.h"
 #include "services/portfolio/PortfolioService.h"
@@ -450,7 +451,7 @@ void RiskWhatIfPanel::render_now() {
     const bool pending =
         !have && services::PortfolioService::instance().market_analytics_pending(summary_.portfolio.id);
     const QString base = pfmt::base_ccy(summary_);
-    const double nav = pfmt::holdings_value(summary_);
+    const double nav = analytics_.covered_value(pfmt::holdings_value(summary_));
 
     const portfolio::VarEstimate* var = nullptr;
     for (const auto& e : analytics_.var) {
@@ -578,19 +579,21 @@ void RiskWhatIfPanel::render_result() {
     for (const auto& row : rows) {
         const QJsonValue b = before.value(row.key);
         const QJsonValue a = after.value(row.key);
-        auto fmt = [&](const QJsonValue& v) {
+        // Each book's losses are fractions of the part of it that has price history.
+        auto fmt = [&](const QJsonObject& book, const QJsonValue& v) {
             if (!v.isDouble())
                 return pfmt::dash();
             const double x = v.toDouble();
             if (row.kind == 1)
                 return pfmt::num(x, 2);
             if (row.kind == 2)
-                return QStringLiteral("%1 (%2)").arg(pfmt::fpct(x, 2, false), pfmt::money_c(x * nav, base));
+                return QStringLiteral("%1 (%2)").arg(
+                    pfmt::fpct(x, 2, false), pfmt::money_c(x * nav * book.value("coverage").toDouble(1.0), base));
             return pfmt::fpct(x, 2, false);
         };
         results_->setItem(r, 0, wif_label(row.label));
-        results_->setItem(r, 1, wif_ro(fmt(b)));
-        results_->setItem(r, 2, wif_ro(fmt(a)));
+        results_->setItem(r, 1, wif_ro(fmt(before, b)));
+        results_->setItem(r, 2, wif_ro(fmt(after, a)));
         QString delta = pfmt::dash();
         QColor dc;
         if (a.isDouble() && b.isDouble()) {
@@ -635,7 +638,7 @@ void RiskWhatIfPanel::render_result() {
     contrib_chart_->set_state(syms.isEmpty() ? ui::PaintedChart::Empty : ui::PaintedChart::Ready);
     QStringList warn;
     for (const auto& w : result_.value("warnings").toArray())
-        warn << w.toString();
+        warn << i18n::message_text(w.toString());
     status_->setText(tr("%1 observations · coverage %2 of the target weight.%3")
                          .arg(after.value("observations").toInt())
                          .arg(pfmt::fpct(after.value("coverage").toDouble(1.0), 0, false))

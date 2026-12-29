@@ -6,10 +6,12 @@
 // Part of the partial-class split of SupportScreen.cpp.
 
 #include "auth/UserApi.h"
+#include "core/config/Brand.h"
 #include "screens/support/SupportScreen.h"
 #include "screens/support/SupportScreen_internal.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/EmptyState.h"
+#include "ui/widgets/EnterprisePromo.h"
 #include "ui/widgets/LoadingSkeleton.h"
 
 #include <QDateTime>
@@ -142,6 +144,13 @@ QWidget* SupportScreen::build_sidebar() {
     list_stack_->addWidget(list_scroll_);
     vl->addWidget(list_stack_, 1);
 
+    // Enterprise customers do not have their tickets here: point them to their
+    // own support. Text set in retranslateUi.
+    auto* ent_hint = ui::enterprise::make_mention_label(sidebar);
+    ent_hint->setObjectName("supportEnterpriseHint");
+    ent_hint->setContentsMargins(14, 8, 14, 10);
+    vl->addWidget(ent_hint);
+
     return sidebar;
 }
 
@@ -165,7 +174,7 @@ QWidget* SupportScreen::build_empty_state() {
     home_state_ = new ui::EmptyState(w);
     connect(home_state_, &ui::EmptyState::primary_clicked, this, &SupportScreen::on_home_action);
     connect(home_state_, &ui::EmptyState::secondary_clicked, this,
-            []() { QDesktopServices::openUrl(QUrl(QStringLiteral("mailto:support@fincept.in"))); });
+            []() { QDesktopServices::openUrl(QUrl(brand::support_mailto())); });
     vl->addWidget(home_state_, 1);
 
     update_home_page();
@@ -186,7 +195,8 @@ void SupportScreen::update_home_page() {
     ui::EmptyState::Spec spec;
     if (load_failed_ && all_tickets_.isEmpty()) {
         spec = ui::EmptyState::error_spec(tr("Your tickets could not be loaded. Check your connection, then retry — or "
-                                             "e-mail support@fincept.in."),
+                                             "e-mail %1.")
+                                              .arg(brand::kSupportEmail),
                                           tr("Could not load your tickets"), tr("RETRY"), last_error_);
         home_action_ = HomeAction::Retry;
     } else if (all_tickets_.isEmpty()) {
@@ -208,7 +218,7 @@ void SupportScreen::update_home_page() {
         home_action_ = HomeAction::Create;
     }
     spec.secondary = tr("E-MAIL SUPPORT");
-    spec.secondary_tooltip = QStringLiteral("support@fincept.in");
+    spec.secondary_tooltip = brand::kSupportEmail;
     home_state_->apply(spec);
 }
 

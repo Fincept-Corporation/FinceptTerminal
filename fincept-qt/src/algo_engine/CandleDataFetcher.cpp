@@ -15,12 +15,11 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
-#include <QPointer>
 #include <QSet>
 #include <QUrl>
 #include <QtConcurrent>
 
-#include <atomic>
+#include <algorithm>
 #include <cmath>
 #include <memory>
 
@@ -80,8 +79,10 @@ int yahoo_max_lookback_days(const QString& native_interval) {
 // a single OHLC bar and shifting every later bar off the session open. Intraday
 // sessions (NSE/BSE/US) sit inside one UTC date, and 24h markets get clean blocks.
 // A short group at a session end is a real (shorter) bar and is kept; only a short
-// FINAL group is dropped, since that is the bar that may still be forming.
-QVector<OhlcvCandle> aggregate_candles(const QVector<OhlcvCandle>& in, int factor) {
+// FINAL group is dropped while it may still be forming: until a whole bar's time has
+// passed since its last bar ended without another one. (Dropped for good, a 4h strategy
+// started before the open never saw the previous afternoon.) `now` = how far the bars reach.
+QVector<OhlcvCandle> aggregate_candles(const QVector<OhlcvCandle>& in, int factor, int64_t now) {
     if (factor <= 1)
         return in;
     constexpr int64_t kDayMs = 86400000LL;
@@ -94,8 +95,9 @@ QVector<OhlcvCandle> aggregate_candles(const QVector<OhlcvCandle>& in, int facto
         while (end < in.size() && end - i < factor && in[end].open_time / kDayMs == day)
             ++end;
         const int count = end - i;
-        const bool final_group = (end >= in.size());
-        if (count == factor || !final_group) {
+        const OhlcvCandle& last = in[end - 1];
+        const bool may_grow = end >= in.size() && now < last.close_time + (last.close_time - last.open_time);
+        if (count == factor || !may_grow) {
             OhlcvCandle c = in[i];
             c.volume = 0;
             for (int j = i; j < end; ++j) {
@@ -111,6 +113,16 @@ QVector<OhlcvCandle> aggregate_candles(const QVector<OhlcvCandle>& in, int facto
         i = end;
     }
     return out;
+}
+
+// The time a Yahoo chart reaches to: the last trade it knows, at most 20 minutes back. What lies
+// further behind is no late feed but a closed exchange or a share that nobody trades.
+int64_t yahoo_as_of_ms(const QJsonObject& root, int64_t now) {
+    constexpr int64_t kLatestFeedMs = 20LL * 60000;
+    const auto result = root.value("chart").toObject().value("result").toArray().first().toObject();
+    const auto last =
+        static_cast<int64_t>(result.value("meta").toObject().value("regularMarketTime").toDouble()) * 1000;
+    return last > 0 ? now - std::clamp<int64_t>(now - last, 0, kLatestFeedMs) : now;
 }
 
 // Parse a Yahoo v8 chart response into OHLCV candles (epoch-ms, close_time set).
@@ -236,193 +248,146 @@ QString CandleDataFetcher::timeframe_to_broker_resolution(const QString& tf) {
 }
 
 void CandleDataFetcher::fetch(const QString& symbol, const QString& timeframe_in, int lookback_days, DataSource source,
-                              const QString& broker_id, const QString& account_id, CandleCallback callback_in,
-                              const QString& exchange_hint) {
+                              const QString& broker_id, const QString& account_id, CandleCallback callback,
+                              const QString& exchange_hint, bool this_listing_only) {
     // "live" is a per-tick evaluation mode, not a bar size: fetch the bars a live
     // runner aggregates (it used to fall through to DAILY bars here).
     const QString timeframe = effective_bar_timeframe(timeframe_in);
-    // Every successful result is stamped with exchange trading dates (session-
-    // anchored VWAP, monthly buckets) before it reaches the caller.
-    const auto* venue = algo_venue(symbol, exchange_hint);
-    CandleCallback callback = [callback_in, venue](bool ok, const QVector<OhlcvCandle>& candles, const QString& err) {
-        if (!ok || candles.isEmpty()) {
-            callback_in(ok, candles, err);
-            return;
-        }
-        QVector<OhlcvCandle> stamped = candles;
-        stamp_session_dates(stamped, venue);
-        callback_in(true, stamped, err);
+    const auto ask_yahoo = [this, symbol, timeframe, lookback_days, exchange_hint, this_listing_only,
+                            callback](const QString& broker_error) {
+        fetch_from_yahoo(symbol, timeframe, lookback_days, exchange_hint, this_listing_only,
+                         [broker_error, callback](bool ok, const FetchedBars& bars, const QString& err) {
+                             if (ok || broker_error.isEmpty())
+                                 callback(ok, bars, err);
+                             else
+                                 callback(false, {}, QStringLiteral("broker: %1; Yahoo: %2").arg(broker_error, err));
+                         });
     };
-
-    if (source == DataSource::Broker || (source == DataSource::Auto && !broker_id.isEmpty())) {
-        fetch_from_broker(
-            symbol, timeframe, lookback_days, broker_id, account_id,
-            [callback, symbol, timeframe, lookback_days, exchange_hint, this](
-                bool ok, const QVector<OhlcvCandle>& candles, const QString& err) {
-                if (ok && !candles.isEmpty()) {
-                    callback(true, candles, {});
-                    return;
-                }
-                LOG_WARN("CandleDataFetcher",
-                         QString("Broker fetch failed for %1, falling back to Yahoo: %2").arg(symbol, err));
-                fetch_from_yahoo(
-                    {symbol}, timeframe, lookback_days,
-                    [callback, symbol](const QHash<QString, QVector<OhlcvCandle>>& data, const QStringList& errors) {
-                        if (data.contains(symbol)) {
-                            callback(true, data[symbol], {});
-                        } else {
-                            callback(false, {}, errors.isEmpty() ? "No data" : errors.first());
-                        }
-                    },
-                    exchange_hint);
-            });
-        return;
-    }
-
     // YFinance, or Auto without a connected broker → native Yahoo.
-    fetch_from_yahoo(
-        {symbol}, timeframe, lookback_days,
-        [callback, symbol](const QHash<QString, QVector<OhlcvCandle>>& data, const QStringList& errors) {
-            if (data.contains(symbol)) {
-                callback(true, data[symbol], {});
-            } else {
-                callback(false, {}, errors.isEmpty() ? "No data" : errors.first());
-            }
-        },
-        exchange_hint);
-}
-
-void CandleDataFetcher::fetch_multi(const QStringList& symbols, const QString& timeframe_in, int lookback_days,
-                                    DataSource source, const QString& broker_id, const QString& account_id,
-                                    MultiCandleCallback callback_in, const QString& exchange_hint) {
-    const QString timeframe = effective_bar_timeframe(timeframe_in);
-    MultiCandleCallback callback = [callback_in, exchange_hint](const QHash<QString, QVector<OhlcvCandle>>& data,
-                                                                 const QStringList& errors) {
-        QHash<QString, QVector<OhlcvCandle>> stamped = data;
-        for (auto it = stamped.begin(); it != stamped.end(); ++it)
-            stamp_session_dates(it.value(), algo_venue(it.key(), exchange_hint));
-        callback_in(stamped, errors);
-    };
-    if (source == DataSource::Broker || (source == DataSource::Auto && !broker_id.isEmpty())) {
-        QPointer<CandleDataFetcher> self = this;
-        auto results = std::make_shared<QHash<QString, QVector<OhlcvCandle>>>();
-        auto errors = std::make_shared<QStringList>();
-        auto failed = std::make_shared<QStringList>();
-        auto remaining = std::make_shared<std::atomic<int>>(symbols.size());
-
-        for (const auto& sym : symbols) {
-            fetch_from_broker(sym, timeframe, lookback_days, broker_id, account_id,
-                              [self, sym, results, errors, failed, remaining, callback, timeframe, lookback_days,
-                               exchange_hint](bool ok, const QVector<OhlcvCandle>& candles, const QString& err) {
-                                  // Broker callbacks are marshalled to self's (main) thread, so the
-                                  // shared containers are mutated serially — no extra locking needed.
-                                  if (ok && !candles.isEmpty()) {
-                                      results->insert(sym, candles);
-                                  } else {
-                                      failed->append(sym);
-                                      errors->append(QString("%1: %2").arg(sym, err));
-                                  }
-                                  if (remaining->fetch_sub(1) != 1)
-                                      return;
-                                  // Per-symbol Yahoo fallback: retry only the symbols the broker
-                                  // couldn't serve, then merge Yahoo data over the broker results.
-                                  if (failed->isEmpty() || !self) {
-                                      callback(*results, *errors);
-                                      return;
-                                  }
-                                  self->fetch_from_yahoo(
-                                      *failed, timeframe, lookback_days,
-                                      [results, errors, callback](const QHash<QString, QVector<OhlcvCandle>>& ydata,
-                                                                  const QStringList& yerr) {
-                                          for (auto it = ydata.begin(); it != ydata.end(); ++it)
-                                              results->insert(it.key(), it.value());
-                                          QStringList merged = *errors;
-                                          merged += yerr;
-                                          callback(*results, merged);
-                                      },
-                                      exchange_hint);
-                              });
-        }
+    if (source == DataSource::YFinance || (source == DataSource::Auto && broker_id.isEmpty())) {
+        ask_yahoo({});
         return;
     }
-
-    fetch_from_yahoo(symbols, timeframe, lookback_days, callback, exchange_hint);
+    fetch_from_broker(symbol, timeframe, lookback_days, broker_id, account_id, exchange_hint,
+                      [symbol, source, callback, ask_yahoo](bool ok, const FetchedBars& bars, const QString& err) {
+                          if (ok || source == DataSource::Broker) {
+                              callback(ok, bars, err);
+                              return;
+                          }
+                          LOG_DEBUG("CandleDataFetcher",
+                                    QString("No broker bars for %1, asking Yahoo: %2").arg(symbol, err));
+                          ask_yahoo(err);
+                      });
 }
 
-void CandleDataFetcher::fetch_from_broker(const QString& symbol, const QString& timeframe, int lookback_days,
-                                          const QString& broker_id, const QString& account_id,
-                                          CandleCallback callback) {
-    // Broker history (symbol resolution + bare-symbol fallback + cache) now lives
-    // in the shared trading::HistoricalDataService; convert its BrokerCandle
-    // result to the algo OhlcvCandle here. (Yahoo fallback is layered in fetch().)
-    // 10m has no portable broker resolution (HistoricalDataService passes unknown
-    // strings straight through, and most brokers reject "10m"): fetch 5m and merge
-    // pairs, the same way the Yahoo path synthesises it.
-    const bool merge_10m = (timeframe == QLatin1String("10m"));
-    const QString tf = merge_10m ? QStringLiteral("5m") : timeframe;
-    trading::HistoricalDataService::instance().fetch(
-        symbol, tf, lookback_days, broker_id, account_id,
-        [callback, tf, merge_10m](bool ok, const QVector<trading::BrokerCandle>& candles, const QString& err) {
-            if (ok && !candles.isEmpty()) {
-                auto out = CandleDataFetcher::broker_candles_to_ohlcv(candles, tf);
-                if (merge_10m)
-                    out = aggregate_candles(out, 2);
-                callback(true, out, {});
-            } else {
-                callback(false, {}, err);
-            }
-        });
-}
-
-void CandleDataFetcher::fetch_from_yahoo(const QStringList& symbols, const QString& timeframe, int lookback_days,
-                                         MultiCandleCallback callback, const QString& exchange_hint) {
+void CandleDataFetcher::fetch_multi(const QStringList& symbols, const QString& timeframe, int lookback_days,
+                                    DataSource source, const QString& broker_id, const QString& account_id,
+                                    MultiCandleCallback callback, const QString& exchange_hint,
+                                    bool this_listing_only) {
     if (symbols.isEmpty()) {
         callback({}, {});
         return;
     }
+    struct Gathered {
+        QHash<QString, FetchedBars> data;
+        QMap<QString, QString> errors;
+        qsizetype waiting = 0;
+    };
+    auto all = std::make_shared<Gathered>();
+    all->waiting = symbols.size();
+    for (const QString& symbol : symbols) {
+        fetch(
+            symbol, timeframe, lookback_days, source, broker_id, account_id,
+            [all, symbol, callback](bool ok, const FetchedBars& bars, const QString& err) {
+                if (ok)
+                    all->data.insert(symbol, bars);
+                else
+                    all->errors.insert(symbol, err);
+                if (--all->waiting == 0)
+                    callback(all->data, all->errors);
+            },
+            exchange_hint, this_listing_only);
+    }
+}
+
+void CandleDataFetcher::fetch_from_broker(const QString& symbol, const QString& timeframe, int lookback_days,
+                                          const QString& broker_id, const QString& account_id,
+                                          const QString& exchange_hint, CandleCallback callback) {
+    if (account_id.isEmpty()) {
+        callback(false, {}, QStringLiteral("no account"));
+        return;
+    }
+    const auto listing =
+        broker_symbol_for(symbol, exchange_hint, trading::AccountManager::instance().account_exchanges(account_id));
+    if (!listing) {
+        callback(false, {}, QStringLiteral("not traded there"));
+        return;
+    }
+    // Broker history (token handling, cache) lives in the shared trading::HistoricalDataService,
+    // which looks a bare name up on NSE; convert its BrokerCandle result to the algo OhlcvCandle
+    // here. (Yahoo fallback is layered in fetch().)
+    // 10m has no portable broker resolution (HistoricalDataService passes unknown
+    // strings straight through, and most brokers reject "10m"): fetch 5m and merge
+    // pairs, the same way the Yahoo path synthesises it.
+    const QString ticker = listing->exchange == QLatin1String("NSE") ? listing->name : listing->asked();
+    const auto* venue = algo_venue(symbol, exchange_hint);
+    const bool merge_10m = (timeframe == QLatin1String("10m"));
+    const QString tf = merge_10m ? QStringLiteral("5m") : timeframe;
+    trading::HistoricalDataService::instance().fetch(
+        ticker, tf, lookback_days, broker_id, account_id,
+        [callback, tf, merge_10m, ticker, venue](bool ok, const QVector<trading::BrokerCandle>& candles,
+                                                 const QString& err) {
+            FetchedBars bars{broker_candles_to_ohlcv(candles, tf), ticker, venue, true};
+            if (merge_10m)
+                bars.candles = aggregate_candles(bars.candles, 2, QDateTime::currentMSecsSinceEpoch());
+            if (!ok || bars.candles.isEmpty()) {
+                callback(false, {}, err.isEmpty() ? QStringLiteral("no bars") : err);
+                return;
+            }
+            stamp_session_dates(bars.candles, venue);
+            callback(true, bars, {});
+        });
+}
+
+void CandleDataFetcher::fetch_from_yahoo(const QString& symbol, const QString& timeframe, int lookback_days,
+                                         const QString& exchange_hint, bool this_listing_only,
+                                         CandleCallback callback) {
+    // The exchange hint picks the Yahoo suffix of a bare ticker ("RELIANCE" on NSE →
+    // "RELIANCE.NS"). A ticker typed bare that is NOT listed there (a US "AAPL" on an Indian
+    // broker's hint) 404s with the suffix; allow exactly one retry on the bare (US) symbol.
+    QVector<FetchedBars> listings;
+    const QString here = yahoo_symbol_for(symbol, exchange_hint);
+    if (!here.isEmpty())
+        listings.append({{}, here, algo_venue(symbol, exchange_hint)});
+    if (const QString us = yahoo_symbol_for(symbol); !this_listing_only && !us.isEmpty() && us != here)
+        listings.append({{}, us, algo_venue(symbol)});
+    if (listings.isEmpty()) {
+        callback(false, {}, QStringLiteral("no prices of this exchange"));
+        return;
+    }
+    yahoo_request(listings, timeframe, lookback_days, callback);
+}
+
+void CandleDataFetcher::yahoo_request(QVector<FetchedBars> listings, const QString& timeframe, int lookback_days,
+                                      CandleCallback callback) {
     if (!yahoo_nam_)
         yahoo_nam_ = new QNetworkAccessManager(this);
 
     const YahooInterval yi = yahoo_interval(timeframe);
     const int max_days = yahoo_max_lookback_days(yi.interval);
-    int days = lookback_days > 0 ? lookback_days : max_days;
-    if (days > max_days)
-        days = max_days;
-
+    const int days = lookback_days > 0 ? std::min(lookback_days, max_days) : max_days;
     const qint64 period2 = QDateTime::currentSecsSinceEpoch();
     const qint64 period1 = period2 - static_cast<qint64>(days) * 86400;
-    const int64_t tf_ms = static_cast<int64_t>(timeframe_seconds(timeframe_from_string(timeframe))) * 1000;
+    // Length of the bars Yahoo sends, before they are merged into the requested ones.
+    const int64_t tf_ms =
+        static_cast<int64_t>(timeframe_seconds(timeframe_from_string(timeframe))) * 1000 / yi.aggregate;
 
-    auto results = std::make_shared<QHash<QString, QVector<OhlcvCandle>>>();
-    auto errors = std::make_shared<QStringList>();
-    auto remaining = std::make_shared<std::atomic<int>>(symbols.size());
-
-    for (const QString& sym : symbols) {
-        // The exchange hint picks the Yahoo suffix of a bare ticker ("RELIANCE" on
-        // NSE → "RELIANCE.NS"). A ticker typed bare that is NOT listed there (a US
-        // "AAPL" on an Indian broker's hint) 404s with the suffix; allow exactly one
-        // retry on the bare (US) symbol before giving up.
-        const QString yf = yahoo_symbol_for(sym, exchange_hint);
-        const QString bare = yahoo_symbol_for(sym, QString());
-        const bool bare_fallback = (yf != bare);
-        yahoo_fetch_one(sym, yf, bare_fallback, yi.interval, yi.aggregate, period1, period2, tf_ms, results, errors,
-                        remaining, callback, exchange_hint);
-    }
-}
-
-void CandleDataFetcher::yahoo_fetch_one(const QString& sym, const QString& yahoo_symbol, bool bare_fallback_left,
-                                        const QString& interval, int aggregate, qint64 period1, qint64 period2,
-                                        int64_t tf_ms,
-                                        std::shared_ptr<QHash<QString, QVector<OhlcvCandle>>> results,
-                                        std::shared_ptr<QStringList> errors,
-                                        std::shared_ptr<std::atomic<int>> remaining, MultiCandleCallback callback,
-                                        const QString& exchange_hint) {
     const QString url = QString("https://query1.finance.yahoo.com/v8/finance/chart/%1"
                                 "?period1=%2&period2=%3&interval=%4&includePrePost=false")
-                            .arg(yahoo_symbol)
+                            .arg(listings.first().ticker)
                             .arg(period1)
                             .arg(period2)
-                            .arg(interval);
+                            .arg(yi.interval);
 
     QNetworkRequest req{QUrl(url)};
     // Yahoo's chart endpoint 429s detailed browser UA strings (and python-requests),
@@ -435,8 +400,7 @@ void CandleDataFetcher::yahoo_fetch_one(const QString& sym, const QString& yahoo
 
     QNetworkReply* reply = yahoo_nam_->get(req);
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, sym, yahoo_symbol, bare_fallback_left, interval, aggregate, period1, period2, tf_ms, results,
-             errors, remaining, callback, exchange_hint]() {
+            [this, reply, listings, timeframe, lookback_days, aggregate = yi.aggregate, tf_ms, callback]() {
                 reply->deleteLater();
                 const QByteArray body = reply->readAll();
 
@@ -444,28 +408,30 @@ void CandleDataFetcher::yahoo_fetch_one(const QString& sym, const QString& yahoo
                 if (reply->error() != QNetworkReply::NoError) {
                     failure = reply->errorString();
                 } else {
-                    QString perr;
-                    auto candles = parse_yahoo_chart(QJsonDocument::fromJson(body).object(), tf_ms, &perr);
-                    candles = aggregate_candles(candles, aggregate);
-                    if (!candles.isEmpty()) {
-                        results->insert(sym, candles);
-                    } else {
-                        failure = perr.isEmpty() ? QStringLiteral("No data") : perr;
+                    FetchedBars bars = listings.first();
+                    const QJsonObject root = QJsonDocument::fromJson(body).object();
+                    bars.as_of_ms = yahoo_as_of_ms(root, QDateTime::currentMSecsSinceEpoch());
+                    bars.candles =
+                        aggregate_candles(parse_yahoo_chart(root, tf_ms, &failure), aggregate, bars.as_of_ms);
+                    if (!bars.candles.isEmpty()) {
+                        stamp_session_dates(bars.candles, bars.venue);
+                        callback(true, bars, {});
+                        return;
                     }
+                    if (failure.isEmpty())
+                        failure = QStringLiteral("No data");
                 }
 
-                if (!failure.isEmpty() && bare_fallback_left) {
-                    LOG_DEBUG("CandleDataFetcher", QString("%1: '%2' lookup failed (%3) — retrying as a bare symbol")
-                                                       .arg(sym, yahoo_symbol, failure));
-                    yahoo_fetch_one(sym, yahoo_symbol_for(sym, QString()), false, interval, aggregate, period1,
-                                    period2, tf_ms, results, errors, remaining, callback, exchange_hint);
-                    return; // this symbol is still outstanding
+                // Only a ticker Yahoo does not know there may be meant for another exchange. After a
+                // time-out or a rate limit the retry would answer with a different company.
+                if (reply->error() == QNetworkReply::ContentNotFoundError) {
+                    if (listings.size() > 1) {
+                        yahoo_request(listings.mid(1), timeframe, lookback_days, callback);
+                        return;
+                    }
+                    failure = QStringLiteral("%1 is not listed").arg(listings.first().ticker);
                 }
-                if (!failure.isEmpty())
-                    errors->append(QString("%1: %2").arg(sym, failure));
-
-                if (remaining->fetch_sub(1) == 1)
-                    callback(*results, *errors);
+                callback(false, {}, failure);
             });
 }
 

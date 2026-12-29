@@ -3,8 +3,9 @@
 #include "app/DockInstanceGuard.h"
 #include "app/DockScreenRouter.h"
 #include "app/DockStateFilter.h"
-#include "app/ScreenAliases.h"
+#include "app/LeaveTerminal.h"
 #include "app/MonitorPickerDialog.h"
+#include "app/ScreenAliases.h"
 #include "app/TerminalShell.h"
 #include "auth/AuthManager.h"
 #include "auth/InactivityGuard.h"
@@ -17,12 +18,12 @@
 #include "core/events/EventBus.h"
 #include "core/keys/KeyConfigManager.h"
 #include "core/keys/WindowCycler.h"
-#include "core/layout/LayoutCatalog.h"
 #include "core/layout/WorkspaceShell.h"
 #include "core/logging/Logger.h"
 #include "core/panel/PanelMaterialiser.h"
 #include "core/privacy/LogRedact.h"
 #include "core/session/SessionManager.h"
+#include "core/session/ShutdownReason.h"
 #include "core/symbol/IGroupLinked.h"
 #include "core/symbol/SymbolGroup.h"
 #include "core/window/WindowRegistry.h"
@@ -102,8 +103,6 @@
 #include "ui/theme/Theme.h"
 #include "ui/widgets/EnterprisePromo.h"
 #include "ui/widgets/UpdateDialog.h"
-#include "ui/workspace/LayoutOpenDialog.h"
-#include "ui/workspace/LayoutSaveAsDialog.h"
 
 #include <QApplication>
 #include <QCloseEvent>
@@ -113,11 +112,9 @@
 #include <QEvent>
 #include <QFile>
 #include <QFileDialog>
-#include <QInputDialog>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
-#include <QMessageBox>
 #include <QPalette>
 #include <QPointer>
 #include <QScreen>
@@ -232,35 +229,15 @@ class FirstPaintProbe final : public QObject {
     bool seen_ = false;
 };
 
-/// The frame the user most recently worked in (updated from changeEvent). Only a
-/// fallback for wf_app_event_target() when no frame is the active window.
-QPointer<WindowFrame>& wf_last_active_frame() {
-    static QPointer<WindowFrame> frame;
-    return frame;
-}
-
 /// Picks the ONE frame that should act on an app-wide EventBus event.
 ///
 /// Every WindowFrame subscribes to the same bus, so without arbitration a single
 /// publish of nav.switch_screen / equity.open_order_ticket / nav.open_symbol would
 /// navigate (or pop an order ticket in) every open window. Each frame's handler
 /// asks this helper from its queued lambda (GUI thread) and acts only when it is
-/// the answer, so exactly one frame handles each event:
-///   1. the active window, resolved to its owning frame — activeWindow() can be a
-///      floating ADS dock container or a modal dialog rather than the frame
-///      itself, both of which are parented (transitively) to a frame;
-///   2. else the frame the user last worked in (app not focused, e.g. an MCP tool
-///      or automation published the event);
-///   3. else the first registered frame.
+/// the answer, so exactly one frame handles each event.
 WindowFrame* wf_app_event_target() {
-    for (QWidget* w = QApplication::activeWindow(); w; w = w->parentWidget()) {
-        if (auto* frame = qobject_cast<WindowFrame*>(w))
-            return frame;
-    }
-    if (WindowFrame* last = wf_last_active_frame().data(); last && last->isVisible())
-        return last;
-    const auto frames = WindowRegistry::instance().frames();
-    return frames.isEmpty() ? nullptr : frames.first();
+    return WindowRegistry::instance().frame_in_use();
 }
 
 } // namespace
@@ -537,7 +514,8 @@ WindowFrame::WindowFrame(int window_id, QWidget* parent, const WindowId& adopted
         if (!locked_)
             dock_router_->navigate(id, true);
     });
-    connect(dock_router_, &DockScreenRouter::screen_changed, tab_bar_, &ui::TabBar::set_active);
+    connect(dock_router_, &DockScreenRouter::screen_changed, tab_bar_,
+            [this](const QString& id) { tab_bar_->set_active(dock_instance::base_type(id)); });
 
     // Update the main window title bar to reflect the current screen name.
     connect(dock_router_, &DockScreenRouter::screen_changed, this, [this](const QString&) { update_window_title(); });
@@ -943,10 +921,12 @@ WindowFrame::WindowFrame(int window_id, QWidget* parent, const WindowId& adopted
             // Snapshot the registry first: each close() schedules the frame's
             // destruction (WA_DeleteOnClose → deleteLater) which unregisters it,
             // so iterating the live registry would be unsafe. The copy is stable.
-            const auto frames = WindowRegistry::instance().frames();
-            for (WindowFrame* w : frames)
-                if (w)
-                    w->close();
+            QList<QPointer<WindowFrame>> frames;
+            for (WindowFrame* w : WindowRegistry::instance().frames())
+                frames.append(w);
+            for (const QPointer<WindowFrame>& w : frames)
+                if (w && !w->close())
+                    break; // the user chose to go on with this one
         } else if (action.startsWith("move_to_monitor:")) {
             // Move this window to the named monitor. We resolve by QScreen::name
             // (not index) because index ordering flips on plug/unplug events.
@@ -963,37 +943,6 @@ WindowFrame::WindowFrame(int window_id, QWidget* parent, const WindowId& adopted
                 return;
             }
             move_to_screen(target);
-        } else if (action.startsWith("panel_")) {
-            // Float a screen — in ADS mode, navigate dock_router; in legacy, spawn window
-            static const QMap<QString, QPair<QString, QString>> panel_map = {
-                {"panel_dashboard", {"Dashboard", "dashboard"}},
-                {"panel_watchlist", {"Watchlist", "watchlist"}},
-                {"panel_news", {"News Feed", "news"}},
-                {"panel_portfolio", {"Portfolio", "portfolio"}},
-                {"panel_markets", {"Markets", "markets"}},
-                {"panel_crypto", {"Crypto Trading", "crypto_trading"}},
-                {"panel_equity", {"Equity Trading", "equity_trading"}},
-                {"panel_algo", {"Algo Trading", "algo_trading"}},
-                {"panel_research", {"Equity Research", "equity_research"}},
-                {"panel_economics", {"Economics", "economics"}},
-                {"panel_geopolitics", {"Geopolitics", "geopolitics"}},
-                {"panel_ai_chat", {"AI Chat", "ai_chat"}},
-            };
-            if (panel_map.contains(action)) {
-                const auto [title, route] = panel_map[action];
-                if (dock_router_)
-                    dock_router_->navigate(route);
-            }
-        } else if (action == "perspective_save") {
-            if (dock_manager_) {
-                bool ok = false;
-                const QString name = QInputDialog::getText(this, tr("Save Layout"), tr("Layout name:"),
-                                                           QLineEdit::Normal, QString(), &ok);
-                if (ok && !name.trimmed().isEmpty()) {
-                    dock_manager_->addPerspective(name.trimmed());
-                    LOG_INFO("WindowFrame", QString("Saved perspective: %1").arg(name.trimmed()));
-                }
-            }
         } else if (action.startsWith("perspective_")) {
             // Quick Switch — navigate directly to a preset screen layout
             // 2 screens = 1:1 side-by-side, 4 screens = 2x2 grid
@@ -1036,10 +985,7 @@ WindowFrame::WindowFrame(int window_id, QWidget* parent, const WindowId& adopted
         } else if (action == "logout") {
             confirm_logout();
         } else if (action == "fullscreen") {
-            if (isFullScreen())
-                showNormal();
-            else
-                showFullScreen();
+            toggle_full_screen();
         } else if (action == "focus_mode") {
             // Auth screens must never reveal the shell via focus-mode toggle.
             if (stack_ && stack_->currentIndex() == 0)
@@ -1053,74 +999,18 @@ WindowFrame::WindowFrame(int window_id, QWidget* parent, const WindowId& adopted
             set_always_on_top(!always_on_top_);
         } else if (action == "refresh") {
             refresh_focused_panel(); // same path as the F5 shortcut
-        } else if (action == "layout_new" || action == "layout_save_as") {
-            // Both routes prompt for a name then save. layout.new = blank
-            // workspace under that name; layout.save_as = capture-current
-            // under that name. Handlers in builtin_actions distinguish.
-            ui::LayoutSaveAsDialog dlg(this);
-            if (dlg.exec() == QDialog::Accepted) {
-                CommandContext ctx;
-                ctx.shell = &TerminalShell::instance();
-                ctx.focused_frame = this;
-                ctx.args.insert(QStringLiteral("name"), dlg.name());
-                const QString action_id =
-                    (action == "layout_new") ? QStringLiteral("layout.new") : QStringLiteral("layout.save_as");
-                auto r = ActionRegistry::instance().invoke(action_id, ctx);
-                if (r.is_err())
-                    LOG_WARN("WindowFrame", QString("Layout action failed action=%1 error=\"%2\"")
-                                                .arg(action_id, QString::fromStdString(r.error()).left(200)));
-            }
+        } else if (action == "layout_new") {
+            run_layout_command(QStringLiteral("layout.new"));
         } else if (action == "layout_open") {
-            ui::LayoutOpenDialog dlg(this);
-            if (dlg.exec() == QDialog::Accepted && !dlg.selected_id().is_null()) {
-                CommandContext ctx;
-                ctx.shell = &TerminalShell::instance();
-                ctx.focused_frame = this;
-                ctx.args.insert(QStringLiteral("name"), dlg.selected_id().to_string());
-                auto r = ActionRegistry::instance().invoke(QStringLiteral("layout.switch"), ctx);
-                if (r.is_err())
-                    LOG_WARN("WindowFrame", QString("layout.switch failed: %1").arg(QString::fromStdString(r.error())));
-            }
+            run_layout_command(QStringLiteral("layout.switch"));
         } else if (action == "layout_save") {
-            // If a layout is currently loaded, save under its name. Otherwise
-            // prompt for one (treat as save-as with no initial name).
-            const QString cur = layout::WorkspaceShell::current_name();
-            QString target = cur;
-            if (target.isEmpty()) {
-                ui::LayoutSaveAsDialog dlg(this);
-                if (dlg.exec() != QDialog::Accepted) {
-                    return;
-                }
-                target = dlg.name();
-            }
-            CommandContext ctx;
-            ctx.shell = &TerminalShell::instance();
-            ctx.focused_frame = this;
-            ctx.args.insert(QStringLiteral("name"), target);
-            auto r = ActionRegistry::instance().invoke(QStringLiteral("layout.save"), ctx);
-            if (r.is_err())
-                LOG_WARN("WindowFrame", QString("layout.save failed: %1").arg(QString::fromStdString(r.error())));
+            run_layout_command(QStringLiteral("layout.save"));
+        } else if (action == "layout_save_as") {
+            run_layout_command(QStringLiteral("layout.save_as"));
         } else if (action == "import_data") {
-            QString path = QFileDialog::getOpenFileName(this, tr("Import Layout"), QDir::homePath(),
-                                                        tr("Fincept Layout (*.flayout *.fwsp);;All Files (*)"));
-            if (!path.isEmpty()) {
-                auto r = LayoutCatalog::instance().import_from(path);
-                if (r.is_err())
-                    QMessageBox::warning(this, tr("Import Failed"), QString::fromStdString(r.error()));
-            }
+            run_layout_command(QStringLiteral("layout.import"));
         } else if (action == "export_data") {
-            const LayoutId cur_id = layout::WorkspaceShell::current_id();
-            if (cur_id.is_null()) {
-                QMessageBox::information(this, tr("Export Layout"), tr("Open or save a layout first, then export it."));
-            } else {
-                QString path = QFileDialog::getSaveFileName(this, tr("Export Layout"), QDir::homePath(),
-                                                            tr("Fincept Layout (*.flayout)"));
-                if (!path.isEmpty()) {
-                    auto r = LayoutCatalog::instance().export_to(cur_id, path);
-                    if (r.is_err())
-                        QMessageBox::warning(this, tr("Export Failed"), QString::fromStdString(r.error()));
-                }
-            }
+            run_layout_command(QStringLiteral("layout.export"));
         } else if (action == "check_updates") {
             // Help ▸ Check for Updates: the update window with a user-initiated
             // check, so the result is reported either way (a menu-triggered check
@@ -1206,8 +1096,12 @@ WindowFrame::WindowFrame(int window_id, QWidget* parent, const WindowId& adopted
         // the eventual save would just re-write the state we're loading.
         suppress_layout_save_ = true;
 
+        // Not for a window that is about to get its panels from somewhere else (a
+        // layout, a panel torn off another window), nor when the user chose to start
+        // without the last session's panels.
+        const bool own_layout_wanted = adopted_uuid.is_null() && !layout::WorkspaceShell::starting_fresh();
         const int saved_version = SessionManager::instance().dock_layout_version(window_id_);
-        if (saved_version == kDockLayoutVersion) {
+        if (saved_version == kDockLayoutVersion && own_layout_wanted) {
             QByteArray saved_dock = SessionManager::instance().load_dock_layout(window_id_);
             if (!saved_dock.isEmpty()) {
                 // A layout saved with a duplicate of a single-instance trading screen
@@ -1258,7 +1152,7 @@ WindowFrame::WindowFrame(int window_id, QWidget* parent, const WindowId& adopted
                     dock_restored = false;
                 }
             }
-        } else if (saved_version != 0) {
+        } else if (saved_version != 0 && saved_version != kDockLayoutVersion) {
             LOG_INFO("WindowFrame", QString("Dock layout version mismatch (saved %1, expected %2) — resetting")
                                         .arg(saved_version)
                                         .arg(kDockLayoutVersion));
@@ -1354,10 +1248,12 @@ WindowFrame::WindowFrame(int window_id, QWidget* parent, const WindowId& adopted
                             dw->raise();
                             dw->setAsCurrentTab();
                             dock_router_->materialize_now(last);
+                            dock_router_->set_current_panel(last);
                         }
                     }
-                    tab_bar_->set_active(last);
                 }
+                // The tab highlight and the title name a panel that is there.
+                dock_router_->set_current_panel(dock_router_->panel_in_use());
 
                 // Remaining visible panels — ONE PER EVENT-LOOP TURN. Doing the
                 // whole loop in a single tick re-froze the window the instant
@@ -1496,9 +1392,11 @@ void WindowFrame::update_window_title() {
             title += QString(" — %1").arg(ws);
 
         if (dock_router_) {
+            // As its tab says: a second panel of a screen has a name of its own.
             const QString id = dock_router_->current_screen_id();
+            const auto* dw = dock_router_->find_dock_widget(id);
             if (!id.isEmpty())
-                title += QString(" — %1").arg(DockScreenRouter::title_for_id(id));
+                title += QString(" — %1").arg(dw ? dw->windowTitle() : DockScreenRouter::title_for_id(id));
         }
     }
 
@@ -1550,6 +1448,17 @@ void WindowFrame::move_to_screen(QScreen* target) {
     LOG_DEBUG("WindowFrame", QString("Moved window %1 to monitor '%2'").arg(window_id_).arg(target->name()));
 }
 
+void WindowFrame::bring_to_front() {
+    setWindowState(windowState() & ~Qt::WindowMinimized);
+    show();
+    raise();
+    activateWindow(); // the keyboard goes back to the control that had it
+}
+
+void WindowFrame::toggle_full_screen() {
+    setWindowState(windowState() ^ Qt::WindowFullScreen);
+}
+
 WindowId WindowFrame::frame_uuid() const {
     if (frame_uuid_.is_null())
         frame_uuid_ = WindowId::generate();
@@ -1599,9 +1508,45 @@ namespace {
 // the datahub layer free of any "app/WindowFrame.h" include — DataHub
 // only needs Qt and the property name.
 constexpr const char* kActiveForWorkProp = "fincept.active_for_work";
+
+// Closing this window ends the terminal: no other one is open, and the Launchpad does not take over.
+bool wf_ends_the_terminal(const WindowFrame* window) {
+    for (const WindowFrame* other : WindowRegistry::instance().frames()) {
+        if (other && other != window && other->isVisible())
+            return false;
+    }
+    const auto choice = SettingsRepository::instance().get(QStringLiteral("general.on_last_window_close"));
+    return !choice.is_ok() || choice.value() != QLatin1String("show_launchpad");
+}
 } // namespace
 
 void WindowFrame::closeEvent(QCloseEvent* event) {
+    // A screen with unsaved work may offer to save it, and keep the window open. Not
+    // when nobody can answer: an update restart, a log-out, a termination signal, or
+    // behind the lock screen. The screens' recovery copies keep the work then.
+    const bool can_answer = fincept::shutdown::reason() == fincept::shutdown::Reason::Unknown &&
+                            !qApp->isSavingSession() && !auth::InactivityGuard::instance().is_terminal_locked();
+    if (can_answer && dock_router_) {
+        const QPointer<WindowFrame> self = this;
+        const bool ok = dock_router_->confirm_close();
+        if (!self)
+            return;
+        if (!ok) {
+            event->ignore();
+            return;
+        }
+    }
+    if (wf_ends_the_terminal(this)) {
+        const QPointer<WindowFrame> self = this;
+        const bool leave = may_leave_terminal(this);
+        if (!self)
+            return;
+        if (!leave) {
+            event->ignore();
+            return;
+        }
+    }
+
     // Synchronously persist every open tab's UI state BEFORE anything else.
     // Panels visible at quit never get visibilityChanged(false), so their
     // per-screen save would otherwise never fire — and an async save here
@@ -1706,7 +1651,7 @@ void WindowFrame::changeEvent(QEvent* event) {
     // app-wide events published while no frame is the active window.
     if (event->type() == QEvent::ActivationChange) {
         if (isActiveWindow())
-            wf_last_active_frame() = this;
+            WindowRegistry::instance().note_active(this);
         return;
     }
     if (event->type() != QEvent::WindowStateChange)

@@ -4,7 +4,9 @@
 #include "core/logging/Logger.h"
 #include "core/market/MarketSessions.h"
 #include "python/PythonRunner.h"
+#include "services/equity/AsTradedBars.h"
 #include "services/equity/EquityTechnicalMath.h"
+#include "services/equity/NewsTone.h"
 #include "services/equity/TechnicalIndicators.h"
 #include "services/news/NewsNlpEngine.h"
 #include "storage/cache/CacheManager.h"
@@ -324,8 +326,26 @@ void eqrs_news_locale(const QString& symbol, QString* country, QString* language
         {"PT", "pt"}, {"KR", "ko"}, {"CN", "zh"}, {"TW", "zh"}, {"NL", "nl"}, {"SE", "sv"}, {"NO", "no"},
         {"DK", "da"}, {"FI", "fi"}, {"MX", "es"}, {"AR", "es"}, {"CL", "es"}, {"PL", "pl"}, {"TR", "tr"},
         {"ID", "id"}, {"TH", "th"}, {"IL", "he"}, {"SA", "ar"}, {"AE", "ar"}, {"RU", "ru"}, {"CZ", "cs"},
+        {"VN", "vi"}, {"CH", "de"}, {"BE", "nl"}, {"HU", "hu"}, {"GR", "el"}, {"CO", "es"}, {"PE", "es"},
     };
     *language = kNewsLanguage.value(*country, QStringLiteral("en"));
+}
+
+/// Articles of an edition in `language`, each marked with it for parse_news().
+QJsonArray eqrs_in_language(const QJsonArray& articles, const QString& language) {
+    QJsonArray out;
+    for (const QJsonValue& v : articles) {
+        QJsonObject a = v.toObject();
+        a.insert(QStringLiteral("language"), language);
+        out.append(a);
+    }
+    return out;
+}
+
+// Cache key of one symbol's daily bars for a period. The bars under it are as traded; copies an
+// older build left under "equity:candles:" are dividend-adjusted and must not come back.
+QString eqrs_bars_key(const QString& symbol, const QString& period) {
+    return QStringLiteral("equity:prices:%1:%2").arg(symbol, period);
 }
 
 // A history payload that is a non-empty JSON array of bars; anything else ("[]", an
@@ -393,6 +413,11 @@ void EquityResearchService::report_failure(const QString& symbol, const QString&
     emit load_failed(f);
 }
 
+void EquityResearchService::offer_quote(const QuoteData& quote) {
+    if (!quote.symbol.isEmpty() && quote.price > 0.0)
+        emit quote_loaded(quote);
+}
+
 // ── Load symbol (quote + info + historical in parallel) ───────────────────────
 void EquityResearchService::load_quote_only(const QString& symbol) {
     if (symbol.isEmpty())
@@ -433,10 +458,12 @@ void EquityResearchService::load_quote_only(const QString& symbol) {
     });
 }
 
-void EquityResearchService::load_info_only(const QString& symbol) {
+void EquityResearchService::load_info_only(const QString& symbol, bool force) {
     if (symbol.isEmpty())
         return;
     const QString cache_key = "equity:info:" + symbol;
+    if (force)
+        fincept::CacheManager::instance().remove(cache_key);
     const QVariant icv = fincept::CacheManager::instance().get(cache_key);
     if (!icv.isNull()) {
         const QJsonObject cached = QJsonDocument::fromJson(icv.toString().toUtf8()).object();
@@ -476,12 +503,14 @@ void EquityResearchService::load_info_only(const QString& symbol) {
     });
 }
 
-void EquityResearchService::load_historical_only(const QString& symbol, const QString& period) {
+void EquityResearchService::load_historical_only(const QString& symbol, const QString& period, bool force) {
     if (symbol.isEmpty())
         return;
-    const QString cache_key = "equity:candles:" + symbol + ":" + period;
+    const QString cache_key = eqrs_bars_key(symbol, period);
     if (equity_svc_inflight_busy(historical_inflight_, cache_key, kInflightMaxAgeMs))
         return; // the pending load broadcasts historical_loaded to every listener
+    if (force)
+        fincept::CacheManager::instance().remove(cache_key);
     historical_inflight_.insert(cache_key, QDateTime::currentMSecsSinceEpoch());
 
     // A "max" history is ~11,000 bars (~1 MB of JSON for AAPL). Reading it from the cache,
@@ -526,7 +555,7 @@ void EquityResearchService::load_historical_only(const QString& symbol, const QS
                                QStringLiteral("no_data"));
                         return;
                     }
-                    const QJsonArray arr = doc.array();
+                    const QJsonArray arr = as_traded_bars(doc.array());
                     fincept::CacheManager::instance().put(
                         cache_key, QVariant(QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact))),
                         kHistoricalTtlSec, "equity");
@@ -684,7 +713,7 @@ void EquityResearchService::fetch_technicals(const QString& symbol, const QStrin
         // User-pressed REFRESH: drop the 5-minute frame and the candles it was computed from,
         // otherwise the same snapshot comes straight back.
         fincept::CacheManager::instance().remove(result_key);
-        fincept::CacheManager::instance().remove("equity:candles:" + symbol + ":" + period);
+        fincept::CacheManager::instance().remove(eqrs_bars_key(symbol, period));
     }
     if (const auto hit = fincept::CacheManager::instance().try_get(result_key)) {
         // {"rows": frame tail, "rating": two-group rating}. A bare array is a copy cached
@@ -815,12 +844,12 @@ void EquityResearchService::fetch_peers(const QString& symbol, const QStringList
     if (const auto hit = fincept::CacheManager::instance().try_get(cache_key)) {
         const QJsonArray arr = QJsonDocument::fromJson(hit->toUtf8()).object().value("peers").toArray();
         if (!arr.isEmpty()) {
-            emit peers_loaded(parse_peers(arr));
+            emit peers_loaded(parse_peers(arr), all);
             return;
         }
     }
     run_python_coded("equity_research_data.py", {"peers_compare", joined},
-                     [this, symbol, cache_key](bool ok, const QString& out, const QString& code) {
+                     [this, symbol, all, cache_key](bool ok, const QString& out, const QString& code) {
                          const QString fallback = tr("Failed to fetch peer data for %1").arg(symbol);
                          if (!ok) {
                              report_failure(symbol, QStringLiteral("Peers"), {}, out, code, fallback);
@@ -838,7 +867,7 @@ void EquityResearchService::fetch_peers(const QString& symbol, const QStringList
                                  cache_key,
                                  QVariant(QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact))),
                                  kPeersTtlSec, "equity");
-                         emit peers_loaded(parse_peers(arr));
+                         emit peers_loaded(parse_peers(arr), all);
                      });
 }
 
@@ -963,13 +992,13 @@ void EquityResearchService::fetch_news_auto(const QString& symbol, int count, Ne
                // GNews periods are h/d/m/y with "m" meaning minutes on Google News, so "1M"
                // returned zero articles for every symbol. 30 days gives a month of coverage.
                {"search", query, QString::number(count), QStringLiteral("30d"), language, country},
-               [this, symbol, count, requested, fell_back](bool ok, const QString& out) {
+               [this, symbol, count, requested, fell_back, language](bool ok, const QString& out) {
                    if (ok) {
                        const auto obj = QJsonDocument::fromJson(python::extract_json(out).toUtf8()).object();
                        // GNews returns {"success":true,"data":[...]}. Only accept a
                        // non-empty result; anything else falls through to yfinance.
                        if (obj.value("success").toBool()) {
-                           const auto arr = obj.value("data").toArray();
+                           const auto arr = eqrs_in_language(obj.value("data").toArray(), language);
                            if (!arr.isEmpty()) {
                                fincept::CacheManager::instance().put(
                                    "equity:news:" + symbol,
@@ -1037,15 +1066,14 @@ void EquityResearchService::fetch_news_newsapi(const QString& symbol, int count,
     // merely mentions the word. This is what makes the feed stock-specific.
     params.addQueryItem(QStringLiteral("q"), newsapi_query_for_symbol(symbol));
     params.addQueryItem(QStringLiteral("searchIn"), QStringLiteral("title,description"));
-    {
-        // NewsAPI's languages: ar de en es fr he it nl no pt ru sv ud zh.
-        QString country, language;
-        eqrs_news_locale(symbol, &country, &language);
-        static const QStringList kNewsApiLanguages = {"ar", "de", "en", "es", "fr", "he", "it",
-                                                      "nl", "no", "pt", "ru", "sv", "zh"};
-        params.addQueryItem(QStringLiteral("language"),
-                            kNewsApiLanguages.contains(language) ? language : QStringLiteral("en"));
-    }
+    // NewsAPI's languages: ar de en es fr he it nl no pt ru sv ud zh.
+    static const QStringList kNewsApiLanguages = {"ar", "de", "en", "es", "fr", "he", "it",
+                                                  "nl", "no", "pt", "ru", "sv", "zh"};
+    QString country, language;
+    eqrs_news_locale(symbol, &country, &language);
+    if (!kNewsApiLanguages.contains(language))
+        language = QStringLiteral("en");
+    params.addQueryItem(QStringLiteral("language"), language);
     params.addQueryItem(QStringLiteral("sortBy"), QStringLiteral("publishedAt"));
     params.addQueryItem(QStringLiteral("pageSize"), QString::number(std::clamp(count, 1, 100)));
     params.addQueryItem(QStringLiteral("from"), QDate::currentDate().addDays(-30).toString(Qt::ISODate));
@@ -1056,7 +1084,7 @@ void EquityResearchService::fetch_news_newsapi(const QString& symbol, int count,
     req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("FinceptTerminal"));
 
     QNetworkReply* reply = news_nam_->get(req);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, symbol, count]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, symbol, count, language]() {
         reply->deleteLater();
         // Answered as a NewsAPI result flagged fell_back, so the News tab (on NewsAPI) shows it
         // and can say where the articles came from.
@@ -1089,6 +1117,7 @@ void EquityResearchService::fetch_news_newsapi(const QString& symbol, int count,
                 {"url", a.value("url").toString()},
                 {"publisher", a.value("source").toObject().value("name").toString()},
                 {"published_date", a.value("publishedAt").toString()},
+                {"language", language},
             });
         }
         if (reshaped.isEmpty()) {
@@ -1107,13 +1136,14 @@ void EquityResearchService::fetch_news_newsapi(const QString& symbol, int count,
 //   1. cache hit                                 → return immediately
 //   2. region-matched *connected* broker         → broker get_history (live, reliable)
 //   3. yfinance                                  → fallback (no broker, or broker empty/failed)
-// The result is cached under "equity:candles:<symbol>:<period>" — the key
-// load_historical_only() uses, so the two share one copy per period (it used to be
-// keyed without the period, and Technicals could compute on another period's bars).
+// The result is cached under eqrs_bars_key(symbol, period) — the key load_historical_only()
+// uses, so the two share one copy per period (it used to be keyed without the period, and
+// Technicals could compute on another period's bars). Yahoo's bars are put back on the price
+// that traded first (as_traded_bars), as a broker's bars are.
 // done(ok, hist_json_or_reason) is always invoked on the main thread.
 void EquityResearchService::ensure_candles(const QString& symbol, const QString& period,
                                            std::function<void(bool, const QString&)> done) {
-    const QString cache_key = "equity:candles:" + symbol + ":" + period;
+    const QString cache_key = eqrs_bars_key(symbol, period);
     const QVariant cached = fincept::CacheManager::instance().get(cache_key);
     // Reject a cached empty/garbage payload — a stale rate-limited result would otherwise
     // wedge the tab on "No data returned".
@@ -1145,6 +1175,7 @@ void EquityResearchService::ensure_candles(const QString& symbol, const QString&
                                                               : reason);
                                  return;
                              }
+                             arr = as_traded_bars(arr);
                              const QString compact = QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact));
                              fincept::CacheManager::instance().put(cache_key, QVariant(compact), kHistoricalTtlSec,
                                                                    "equity");
@@ -1191,6 +1222,7 @@ QuoteData EquityResearchService::parse_quote(const QJsonObject& o) const {
     q.volume = o["volume"].toDouble();
     q.exchange = o["exchange"].toString();
     q.timestamp = static_cast<qint64>(o["timestamp"].toDouble());
+    q.market_time = static_cast<qint64>(o["market_time"].toDouble());
     return q;
 }
 
@@ -1249,6 +1281,8 @@ StockInfo EquityResearchService::parse_info(const QJsonObject& o) const {
     s.beta = o["beta"].toDouble();
     s.dividend_yield = o["dividend_yield"].toDouble();
     s.current_price = o["current_price"].toDouble();
+    s.price_time = static_cast<qint64>(o["price_time"].toDouble());
+    s.fetched_at = static_cast<qint64>(o["timestamp"].toDouble());
 
     s.target_high = o["target_high_price"].toDouble();
     s.target_low = o["target_low_price"].toDouble();
@@ -1271,6 +1305,7 @@ QVector<Candle> EquityResearchService::parse_candles(const QJsonArray& arr) cons
         c.low = o["low"].toDouble();
         c.close = o["close"].toDouble();
         c.volume = static_cast<qint64>(o["volume"].toDouble());
+        c.adj_close = o["adj_close"].toDouble(c.close);
         candles.append(c);
     }
     return candles;
@@ -1279,6 +1314,8 @@ QVector<Candle> EquityResearchService::parse_candles(const QJsonArray& arr) cons
 FinancialsData EquityResearchService::parse_financials(const QJsonObject& obj) const {
     FinancialsData fd;
     fd.symbol = obj["symbol"].toString();
+    fd.currency = obj["currency"].toString(); // absent from copies cached before the script sent it
+    fd.source = obj["source"].toString();
     fd.fetched_at = static_cast<qint64>(obj["timestamp"].toDouble());
 
     auto parse_stmt = [](const QJsonObject& stmt) {
@@ -1641,16 +1678,19 @@ QVector<NewsArticle> EquityResearchService::parse_news(const QJsonArray& arr) co
         a.url = o["url"].toString();
         a.publisher = o["publisher"].toString();
         a.published_date = o["published_date"].toString();
+        a.language = o["language"].toString();
+        read_language(a);
         if (!a.title.isEmpty())
             articles.append(a);
     }
-    // Tone per headline — the finance-tuned VADER model the News tab and the Sentiment
-    // tab score with, so all three agree on the same story. Pure, in-process, ~µs each.
-    if (!articles.isEmpty()) {
-        QVector<news_nlp::TextItem> items;
-        items.reserve(articles.size());
-        for (int i = 0; i < articles.size(); ++i)
+    // Tone per headline — the finance-tuned VADER model the News tab scores with too, so both
+    // agree on the same story. Pure, in-process, ~µs each.
+    QVector<news_nlp::TextItem> items;
+    items.reserve(articles.size());
+    for (int i = 0; i < articles.size(); ++i)
+        if (articles[i].scored)
             items.append({QString::number(i), articles[i].title, articles[i].description});
+    if (!items.isEmpty()) {
         const NewsSentimentResult sr = news_nlp::analyze_sentiment(items);
         for (const auto& r : sr.per_article) {
             bool ok = false;

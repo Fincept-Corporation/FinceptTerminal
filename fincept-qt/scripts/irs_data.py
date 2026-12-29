@@ -1,77 +1,60 @@
 """
 IRS Statistics of Income Data Fetcher
-Fetches US tax data from the IRS Statistics of Income (SOI) program — individual income,
-corporate taxes, and estate taxes by state and income bracket.
+US individual income tax statistics from the files of the IRS Statistics of Income (SOI)
+program: returns, income and tax by state and income class, and the shares of the top earners.
+
+Usage:
+  individual [state] [year] [income_bracket]   returns, income and tax by income class (Historic Table 2)
+  burden [state=CA] [year]                     federal income tax as a share of income, by income class
+  distribution [year]                          shares of income and of tax by percentile (Table 4.1)
+  estate [year]                                federal estate tax exemption
+  corporate [industry] [year]
+  datasets
 """
+import csv
+import io
 import sys
 import json
-import os
 import requests
-from typing import Dict, Any, Optional, List
+from datetime import date
+from typing import Dict, Any, Optional
 
-API_KEY = os.environ.get('IRS_API_KEY', '')
-BASE_URL = "https://www.irs.gov/statistics/soi-tax-stats"
+import fincept_connector as fc
 
-session = requests.Session()
-adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=3)
-session.mount('https://', adapter)
-session.mount('http://', adapter)
+FILES = "https://www.irs.gov/pub/irs-soi"
+SOI_URL = "https://www.irs.gov/statistics/soi-tax-stats-statistics-of-income"
+
+session = fc.http_session()
+session.headers["User-Agent"] = "Fincept-Terminal/1.0"
 
 IRS_DATASETS_CATALOG = {
     "individual_returns": {
         "description": "Individual Income Tax Returns (Form 1040)",
         "irs_url": "https://www.irs.gov/statistics/soi-tax-stats-individual-statistical-tables-by-size-of-adjusted-gross-income",
-        "data_format": "CSV/XLS",
-        "frequency": "Annual",
-        "latest_year": 2021,
-        "available_years": list(range(1990, 2022)),
-        "breakdowns": ["income_bracket", "state", "age_group", "filing_status"],
     },
     "corporate_returns": {
         "description": "Corporate Income Tax Returns (Form 1120)",
         "irs_url": "https://www.irs.gov/statistics/soi-tax-stats-corporation-tax-statistics",
-        "data_format": "CSV/XLS",
-        "frequency": "Annual",
-        "latest_year": 2020,
-        "available_years": list(range(1990, 2021)),
-        "breakdowns": ["industry", "asset_size", "state"],
     },
     "estate_tax": {
         "description": "Estate Tax Returns (Form 706)",
         "irs_url": "https://www.irs.gov/statistics/soi-tax-stats-estate-tax-statistics-filing-year-table",
-        "data_format": "CSV/XLS",
-        "frequency": "Annual",
-        "latest_year": 2021,
-        "available_years": list(range(2001, 2022)),
-        "breakdowns": ["estate_size", "state", "age_of_decedent"],
     },
     "gift_tax": {
         "description": "Gift Tax Returns (Form 709)",
         "irs_url": "https://www.irs.gov/statistics/soi-tax-stats-gift-tax-statistics",
-        "data_format": "CSV/XLS",
-        "frequency": "Annual",
-        "latest_year": 2020,
     },
     "partnership_returns": {
         "description": "Partnership Returns (Form 1065)",
         "irs_url": "https://www.irs.gov/statistics/soi-tax-stats-partnership-tax-statistics",
-        "data_format": "CSV/XLS",
-        "frequency": "Annual",
-        "latest_year": 2019,
     },
     "s_corporation_returns": {
         "description": "S Corporation Returns (Form 1120S)",
         "irs_url": "https://www.irs.gov/statistics/soi-tax-stats-s-corporation-statistics",
-        "data_format": "CSV/XLS",
-        "frequency": "Annual",
-        "latest_year": 2019,
     },
     "nonprofit_returns": {
         "description": "Tax-Exempt Organizations (Form 990)",
         "irs_url": "https://www.irs.gov/statistics/soi-tax-stats-exempt-organizations",
-        "data_format": "CSV/XLS",
-        "frequency": "Annual",
-        "latest_year": 2019,
     },
 }
 
@@ -91,215 +74,194 @@ US_STATES = {
     "WI": "Wisconsin", "WY": "Wyoming", "DC": "District of Columbia",
 }
 
+# Income classes of Historic Table 2 (its AGI_STUB codes)
 INCOME_BRACKETS = {
-    "under_1": "Under $1",
-    "1_to_5k": "$1 under $5,000",
-    "5k_to_10k": "$5,000 under $10,000",
-    "10k_to_15k": "$10,000 under $15,000",
-    "15k_to_20k": "$15,000 under $20,000",
-    "20k_to_25k": "$20,000 under $25,000",
-    "25k_to_30k": "$25,000 under $30,000",
-    "30k_to_40k": "$30,000 under $40,000",
-    "40k_to_50k": "$40,000 under $50,000",
-    "50k_to_75k": "$50,000 under $75,000",
-    "75k_to_100k": "$75,000 under $100,000",
-    "100k_to_200k": "$100,000 under $200,000",
-    "200k_to_500k": "$200,000 under $500,000",
-    "500k_to_1m": "$500,000 under $1,000,000",
-    "1m_to_1_5m": "$1,000,000 under $1,500,000",
-    "1_5m_to_2m": "$1,500,000 under $2,000,000",
-    "2m_to_5m": "$2,000,000 under $5,000,000",
-    "5m_to_10m": "$5,000,000 under $10,000,000",
-    "10m_plus": "$10,000,000 or more",
+    "0": "All returns",
+    "1": "Under $1",
+    "2": "$1 under $10,000",
+    "3": "$10,000 under $25,000",
+    "4": "$25,000 under $50,000",
+    "5": "$50,000 under $75,000",
+    "6": "$75,000 under $100,000",
+    "7": "$100,000 under $200,000",
+    "8": "$200,000 under $500,000",
+    "9": "$500,000 under $1,000,000",
+    "10": "$1,000,000 or more",
 }
 
-TAX_BURDEN_BY_STATE = {
-    "CA": {"effective_rate_pct": 13.3, "state_income_tax_rate": 13.3, "sales_tax_pct": 8.68, "property_tax_pct": 0.73},
-    "NY": {"effective_rate_pct": 14.1, "state_income_tax_rate": 10.9, "sales_tax_pct": 8.52, "property_tax_pct": 1.72},
-    "TX": {"effective_rate_pct": 8.6, "state_income_tax_rate": 0.0, "sales_tax_pct": 8.19, "property_tax_pct": 1.60},
-    "FL": {"effective_rate_pct": 6.8, "state_income_tax_rate": 0.0, "sales_tax_pct": 7.02, "property_tax_pct": 0.89},
-    "WA": {"effective_rate_pct": 8.2, "state_income_tax_rate": 0.0, "sales_tax_pct": 9.29, "property_tax_pct": 0.93},
-    "NV": {"effective_rate_pct": 7.3, "state_income_tax_rate": 0.0, "sales_tax_pct": 8.23, "property_tax_pct": 0.58},
-    "IL": {"effective_rate_pct": 10.4, "state_income_tax_rate": 4.95, "sales_tax_pct": 8.82, "property_tax_pct": 2.27},
-    "WY": {"effective_rate_pct": 5.1, "state_income_tax_rate": 0.0, "sales_tax_pct": 5.36, "property_tax_pct": 0.55},
+# Columns of Historic Table 2 -> what they are. Amounts are in thousands of dollars there.
+_COLUMNS = {
+    "N1": "returns", "A00100": "adjusted_gross_income", "A00200": "salaries_and_wages",
+    "A00900": "business_income", "A01000": "capital_gains", "A04800": "taxable_income",
+    "A06500": "income_tax_after_credits", "A10300": "total_tax_liability",
+}
+
+# Basic exclusion amount for deaths in the year (IRS, "What's new - estate and gift tax")
+ESTATE_TAX_EXEMPTION = {
+    2017: 5490000, 2018: 11180000, 2019: 11400000, 2020: 11580000, 2021: 11700000, 2022: 12060000,
+    2023: 12920000, 2024: 13610000, 2025: 13990000, 2026: 15000000, 2027: 15480000,
 }
 
 
-def _make_request(endpoint: str, params: Dict = None) -> Any:
-    url = f"{BASE_URL}/{endpoint}" if not endpoint.startswith('http') else endpoint
-    try:
-        response = session.get(url, params=params, timeout=30)
-        response.raise_for_status()
-        return response.json()
-    except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}: {str(e)}"}
-    except requests.exceptions.RequestException as e:
-        return {"error": f"Request failed: {str(e)}"}
-    except (json.JSONDecodeError, ValueError) as e:
-        return {"error": f"JSON decode error: {str(e)}"}
+def _newest(name: str, year: Optional[int], oldest: int) -> Any:
+    """(tax year, content) of the file `name` ("{yy}in55cmcsv.csv") for `year`, or the newest there is:
+    the figures of a tax year come out about two and a half years after it. {"error": ...} on failure."""
+    last = date.today().year - 1
+    for y in [year] if year else range(last, max(oldest, last - 6) - 1, -1):
+        try:
+            response = session.get(f"{FILES}/{name.format(yy=f'{y % 100:02d}')}", timeout=60)
+            if response.status_code == 404:
+                continue
+            response.raise_for_status()
+        except requests.exceptions.RequestException as e:
+            message = fc.request_error("The IRS", e)
+            return {"error": message, "code": fc.classify_error(message)}
+        return y, response.content
+    return {"error": f"The IRS has no such file for tax year {year}" if year else "The IRS file was not found",
+            "code": "no_data"}
 
 
-def get_individual_returns(state: str = "", year: int = 2021, income_bracket: str = "") -> Dict:
-    result = {
-        "dataset": "IRS Individual Income Tax Returns (Form 1040)",
-        "year": year,
-        "state": state or "All States",
-        "state_name": US_STATES.get(state.upper(), state) if state else "All States",
-        "income_bracket": income_bracket or "All Brackets",
-        "income_bracket_description": INCOME_BRACKETS.get(income_bracket, "All income levels"),
-        "access_url": "https://www.irs.gov/statistics/soi-tax-stats-individual-statistical-tables-by-size-of-adjusted-gross-income",
-        "direct_download": f"https://www.irs.gov/pub/irs-soi/{year}in{state.lower() if state else ''}01.xls" if state else None,
-        "data_format": "XLS/CSV",
-        "available_years": list(range(1990, year + 1)),
-        "available_states": US_STATES,
-        "available_income_brackets": INCOME_BRACKETS,
-        "key_metrics": [
-            "Number of returns", "Adjusted gross income", "Salaries and wages",
-            "Business income", "Capital gains", "Tax liability", "Effective tax rate",
-            "Above-the-line deductions", "Itemized deductions", "Standard deduction",
-            "Earned income credit", "Child tax credit",
-        ],
-        "note": "IRS SOI data is published annually with a ~2-year lag. Download XLS files from the access_url.",
-    }
-    return result
+def _state_rows(state: str, year: Optional[int]) -> Any:
+    """(tax year, state code, rows by income class) from Historic Table 2, or {"error": ...}."""
+    code = state.strip().upper() or "US"
+    if code != "US" and code not in US_STATES:
+        code = next((k for k, v in US_STATES.items() if v.upper() == code), "")
+        if not code:
+            return {"error": f"Unknown state {state!r}: use its two letters, such as CA", "code": "bad_args"}
+    found = _newest("{yy}in55cmcsv.csv", year, 2012)
+    if isinstance(found, dict):
+        return found
+    tax_year, content = found
+    rows = []
+    for r in csv.DictReader(io.StringIO(content.decode("latin-1"))):
+        if r.get("STATE") != code or r.get("AGI_STUB") not in INCOME_BRACKETS:
+            continue
+        row = {"income_class": INCOME_BRACKETS[r["AGI_STUB"]], "class_code": int(r["AGI_STUB"])}
+        for column, name in _COLUMNS.items():
+            value = fc.number((r.get(column) or "").replace(",", "").strip())
+            row[name] = (value if column.startswith("N") else value * 1000) if isinstance(value, (int, float)) else None
+        rows.append(row)
+    if not rows:
+        return {"error": f"The IRS file for {tax_year} has no rows for {code}", "code": "no_data"}
+    return tax_year, code, sorted(rows, key=lambda r: r["class_code"])
 
 
-def get_corporate_returns(industry: str = "", year: int = 2020) -> Dict:
+def get_individual_returns(state: str = "", year: Optional[int] = None, income_bracket: str = "") -> Dict:
+    if income_bracket and income_bracket not in INCOME_BRACKETS:
+        return {"error": f"Unknown income class {income_bracket!r}. Choose one of: "
+                         + ", ".join(f"{k} ({v})" for k, v in INCOME_BRACKETS.items()), "code": "bad_args"}
+    found = _state_rows(state, year)
+    if isinstance(found, dict):
+        return found
+    tax_year, code, rows = found
     return {
-        "dataset": "IRS Corporate Income Tax Returns (Form 1120)",
-        "year": year,
-        "industry": industry or "All Industries",
-        "access_url": "https://www.irs.gov/statistics/soi-tax-stats-corporation-tax-statistics",
-        "data_format": "XLS/CSV",
-        "available_years": list(range(1990, year + 1)),
-        "key_metrics": [
-            "Number of returns", "Total receipts", "Total assets",
-            "Net income (less deficit)", "Total income tax", "Effective tax rate",
-            "Depreciation deductions", "Interest paid",
-        ],
-        "naics_industries": {
-            "11": "Agriculture, Forestry, Fishing",
-            "21": "Mining, Quarrying, Oil and Gas",
-            "22": "Utilities",
-            "23": "Construction",
-            "31-33": "Manufacturing",
-            "42": "Wholesale Trade",
-            "44-45": "Retail Trade",
-            "48-49": "Transportation and Warehousing",
-            "51": "Information",
-            "52": "Finance and Insurance",
-            "53": "Real Estate",
-            "54": "Professional, Scientific, Technical Services",
-            "55": "Management of Companies",
-            "56": "Administrative and Support",
-            "61": "Educational Services",
-            "62": "Health Care and Social Assistance",
-            "71": "Arts, Entertainment, Recreation",
-            "72": "Accommodation and Food Services",
-            "81": "Other Services",
-            "92": "Public Administration",
-        },
-        "note": "Download data from access_url. IRS publishes with ~2-year lag.",
+        "dataset": "IRS Individual Income Tax Returns, Historic Table 2",
+        "year": tax_year,
+        "state": code,
+        "state_name": US_STATES.get(code, "United States"),
+        "unit": "US dollars; returns are counts",
+        "source": f"{FILES}/{tax_year % 100:02d}in55cmcsv.csv",
+        "data": [r for r in rows if not income_bracket or str(r["class_code"]) == income_bracket],
     }
 
 
-def get_estate_tax(year: int = 2021) -> Dict:
-    estate_tax_summary = {
-        2021: {"returns_filed": 6158, "taxable_returns": 3341, "gross_estate_billions": 30.2, "tax_liability_billions": 4.6},
-        2020: {"returns_filed": 4876, "taxable_returns": 2565, "gross_estate_billions": 28.8, "tax_liability_billions": 4.4},
-        2019: {"returns_filed": 4887, "taxable_returns": 2570, "gross_estate_billions": 30.1, "tax_liability_billions": 4.7},
-        2018: {"returns_filed": 5205, "taxable_returns": 2738, "gross_estate_billions": 27.3, "tax_liability_billions": 4.1},
-        2017: {"returns_filed": 11200, "taxable_returns": 5500, "gross_estate_billions": 62.0, "tax_liability_billions": 8.4},
-    }
-    summary = estate_tax_summary.get(year, {})
+def get_tax_burden(state: str, year: Optional[int] = None) -> Dict:
+    """Federal tax liability as a share of adjusted gross income, by income class. State and local taxes are
+    not in the IRS figures."""
+    found = _state_rows(state, year)
+    if isinstance(found, dict):
+        return found
+    tax_year, code, rows = found
     return {
-        "dataset": "IRS Estate Tax Returns (Form 706)",
+        "dataset": "Federal income tax burden, from IRS Historic Table 2",
+        "year": tax_year,
+        "state": code,
+        "state_name": US_STATES.get(code, "United States"),
+        "source": f"{FILES}/{tax_year % 100:02d}in55cmcsv.csv",
+        "note": "Federal tax only: total tax liability divided by adjusted gross income",
+        "data": [{"income_class": r["income_class"], "returns": r["returns"],
+                  "adjusted_gross_income": r["adjusted_gross_income"], "total_tax_liability": r["total_tax_liability"],
+                  "effective_rate_pct": round(100 * r["total_tax_liability"] / r["adjusted_gross_income"], 2)
+                  if r["total_tax_liability"] is not None and (r["adjusted_gross_income"] or 0) > 0 else None}
+                 for r in rows],
+    }
+
+
+def get_income_distribution(year: Optional[int] = None) -> Dict:
+    """Shares of adjusted gross income and of income tax of the top 1, 5, 10, 25 and 50 percent (Table 4.1).
+    The newest edition holds every year since 2001."""
+    import openpyxl
+
+    found = _newest("{yy}in41ts.xlsx", None, 2023)
+    if isinstance(found, dict):
+        return found
+    edition, content = found
+    sheet = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=True).worksheets[0]
+    columns: Dict[int, str] = {}
+    section, shares = "", {}
+    for r in sheet.iter_rows(values_only=True):
+        first = r[0] if r else None
+        if not columns:
+            columns = {i: " ".join(str(c).split()).lower() for i, c in enumerate(r) if str(c or "").startswith("Top")}
+        elif isinstance(first, str):
+            section = first.lower()
+        elif isinstance(first, int) and 2000 < first < 2100:
+            kind = "income_share_pct" if section.startswith("adjusted gross income share") else \
+                "tax_share_pct" if section.startswith("total income tax share") else None
+            if kind:
+                for i, group in columns.items():
+                    if i < len(r) and isinstance(r[i], (int, float)):
+                        shares.setdefault((first, group), {})[kind] = r[i]
+    years = sorted({y for y, _ in shares})
+    if not years:
+        return {"error": f"The layout of IRS Table 4.1 ({edition}) is not the expected one: open it at {SOI_URL}",
+                "code": "upstream_down"}
+    year = year or years[-1]
+    if year not in years:
+        return {"error": f"IRS Table 4.1 has the years {years[0]} to {years[-1]}, not {year}", "code": "no_data"}
+    return {
+        "dataset": "IRS Table 4.1: shares by percentile of returns, by adjusted gross income",
         "year": year,
-        "access_url": "https://www.irs.gov/statistics/soi-tax-stats-estate-tax-statistics-filing-year-table",
-        "summary": summary,
-        "exemption_amount": {
-            2021: 11700000,
-            2022: 12060000,
-            2023: 12920000,
-            2024: 13610000,
-            2025: 13990000,
-            2026: 7000000,
-        }.get(year, 12920000),
+        "available_years": years,
+        "source": f"{FILES}/{edition % 100:02d}in41ts.xlsx",
+        "data": [{"group": group, **values} for (y, group), values in shares.items() if y == year],
+    }
+
+
+def get_estate_tax(year: Optional[int] = None) -> Dict:
+    year = year or date.today().year
+    page = "https://www.irs.gov/businesses/small-businesses-self-employed/whats-new-estate-and-gift-tax"
+    if year not in ESTATE_TAX_EXEMPTION:
+        return {"error": f"The exemption for {year} is not known here: see {page}", "code": "no_data"}
+    return {
+        "dataset": "Federal estate tax",
+        "year": year,
+        "exemption_amount": ESTATE_TAX_EXEMPTION[year],
+        "exemption_by_year": ESTATE_TAX_EXEMPTION,
         "top_rate_pct": 40,
-        "key_metrics": [
-            "Number of returns", "Gross estate", "Charitable deductions",
-            "Marital deduction", "Taxable estate", "Tax before credits", "Tax liability",
-        ],
-        "note": "Estate tax only applies to estates exceeding the exemption threshold.",
+        "unit": "US dollars per person",
+        "source": page,
+        "returns_url": IRS_DATASETS_CATALOG["estate_tax"]["irs_url"],
     }
 
 
-def get_tax_burden(state: str, year: int = 2023) -> Dict:
-    state_upper = state.upper()
-    burden = TAX_BURDEN_BY_STATE.get(state_upper, {})
-    return {
-        "state": state_upper,
-        "state_name": US_STATES.get(state_upper, state),
-        "year": year,
-        "tax_burden": burden,
-        "federal_income_tax_brackets_2024": {
-            "10%": "Up to $11,600 (single)",
-            "12%": "$11,601 - $47,150",
-            "22%": "$47,151 - $100,525",
-            "24%": "$100,526 - $191,950",
-            "32%": "$191,951 - $243,725",
-            "35%": "$243,726 - $609,350",
-            "37%": "Over $609,350",
-        },
-        "access_url": "https://www.irs.gov/statistics/soi-tax-stats-individual-statistical-tables-by-state",
-        "note": "State tax rates vary. Data sourced from IRS SOI and Tax Foundation.",
-    }
-
-
-def get_income_distribution(year: int = 2021) -> Dict:
-    income_shares = {
-        2021: {
-            "top_1pct_share_of_agi": 22.4,
-            "top_5pct_share_of_agi": 38.1,
-            "top_10pct_share_of_agi": 50.0,
-            "top_25pct_share_of_agi": 70.0,
-            "top_50pct_share_of_agi": 88.7,
-            "bottom_50pct_share_of_agi": 11.3,
-            "top_1pct_tax_share": 45.8,
-            "top_10pct_tax_share": 74.0,
-            "gini_coefficient": 0.614,
-        },
-        2020: {
-            "top_1pct_share_of_agi": 22.2,
-            "top_5pct_share_of_agi": 37.8,
-            "top_10pct_share_of_agi": 49.5,
-            "top_1pct_tax_share": 42.3,
-            "top_10pct_tax_share": 71.8,
-            "gini_coefficient": 0.610,
-        },
-    }
-    dist = income_shares.get(year, income_shares[2021])
-    return {
-        "dataset": "IRS Statistics of Income — Income Distribution",
-        "year": year,
-        "income_shares": dist,
-        "access_url": "https://www.irs.gov/statistics/soi-tax-stats-individual-statistical-tables-by-size-of-adjusted-gross-income",
-        "available_years": list(income_shares.keys()),
-        "income_brackets": INCOME_BRACKETS,
-        "note": "Shares based on Adjusted Gross Income (AGI). Source: IRS SOI Division.",
-    }
+def get_corporate_returns(industry: str = "", year: Optional[int] = None) -> Dict:
+    return {"error": "The IRS publishes corporation tax statistics only as separate workbooks by table: open them at "
+                     + IRS_DATASETS_CATALOG["corporate_returns"]["irs_url"], "code": "not_supported"}
 
 
 def get_available_datasets() -> Dict:
     return {
         "total_datasets": len(IRS_DATASETS_CATALOG),
         "datasets": IRS_DATASETS_CATALOG,
-        "base_url": "https://www.irs.gov/statistics",
-        "soi_url": "https://www.irs.gov/statistics/soi-tax-stats",
-        "bulk_data": "https://www.irs.gov/statistics/soi-tax-stats-microsample-files",
-        "publication_lag": "~2 years after tax year",
-        "formats": ["XLS", "CSV", "PDF"],
+        "soi_url": SOI_URL,
+        "publication_lag": "about two and a half years after the tax year",
     }
+
+
+def _arg(args, index, default=None):
+    """One argument; the default when it is missing or empty."""
+    return args[index] if len(args) > index and args[index] else default
 
 
 def main(args=None):
@@ -311,24 +273,24 @@ def main(args=None):
     command = args[0]
     result = {"error": f"Unknown command: {command}"}
     if command == "individual":
-        state = args[1] if len(args) > 1 else ""
-        year = int(args[2]) if len(args) > 2 else 2021
-        income_bracket = args[3] if len(args) > 3 else ""
-        result = get_individual_returns(state, year, income_bracket)
+        state = _arg(args, 1, "")
+        year = _arg(args, 2)
+        income_bracket = _arg(args, 3, "")
+        result = get_individual_returns(state, int(year) if year else None, income_bracket)
     elif command == "corporate":
-        industry = args[1] if len(args) > 1 else ""
-        year = int(args[2]) if len(args) > 2 else 2020
-        result = get_corporate_returns(industry, year)
+        industry = _arg(args, 1, "")
+        year = _arg(args, 2)
+        result = get_corporate_returns(industry, int(year) if year else None)
     elif command == "estate":
-        year = int(args[1]) if len(args) > 1 else 2021
-        result = get_estate_tax(year)
+        year = _arg(args, 1)
+        result = get_estate_tax(int(year) if year else None)
     elif command == "burden":
-        state = args[1] if len(args) > 1 else "CA"
-        year = int(args[2]) if len(args) > 2 else 2023
-        result = get_tax_burden(state, year)
+        state = _arg(args, 1, "CA")
+        year = _arg(args, 2)
+        result = get_tax_burden(state, int(year) if year else None)
     elif command == "distribution":
-        year = int(args[1]) if len(args) > 1 else 2021
-        result = get_income_distribution(year)
+        year = _arg(args, 1)
+        result = get_income_distribution(int(year) if year else None)
     elif command == "datasets":
         result = get_available_datasets()
     print(json.dumps(result))

@@ -12,7 +12,7 @@ from datetime import datetime
 # safe_call: one akshare call -> {success, data, columns, count} or a plain-English error.
 # run_endpoint_table: the CLI (get_all_endpoints / <endpoint> [field=value ...]) printing one
 # JSON line through fincept_json (NaN -> null) with akshare's own prints kept off stdout.
-from akshare_screen_args import between_dates, run_endpoint_table, safe_call
+from akshare_screen_args import between_dates, days_ago, run_endpoint_table, safe_call
 
 try:
     import akshare as ak
@@ -28,7 +28,7 @@ except ImportError as e:
 
 # ==================== CHINESE INDEX DATA ====================
 
-def get_index_zh_a_hist(symbol="000001", period="daily", start_date="20200101", end_date="20261231"):
+def get_index_zh_a_hist(symbol="000001", period="daily", start_date="20200101", end_date=days_ago()):
     """Get Chinese A-share index historical data"""
     return safe_call(ak.index_zh_a_hist, symbol=symbol, period=period, start_date=start_date, end_date=end_date)
 
@@ -75,7 +75,7 @@ def get_index_component_sw(symbol="801010"):
     """Get Shenwan index components"""
     return safe_call(ak.index_component_sw, symbol=symbol)
 
-def get_index_analysis_daily_sw(symbol="801010", start_date="20200101", end_date="20261231"):
+def get_index_analysis_daily_sw(symbol="801010", start_date="20200101", end_date=days_ago()):
     """Get Shenwan index daily analysis"""
     return safe_call(ak.index_analysis_daily_sw, symbol=symbol, start_date=start_date, end_date=end_date)
 

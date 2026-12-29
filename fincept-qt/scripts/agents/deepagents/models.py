@@ -9,36 +9,38 @@ Single responsibility:
 
 from __future__ import annotations
 
+import importlib.util
 import logging
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# Providers that support LangChain tool calling (bind_tools / tool_calls in AIMessage).
-# Only these can use the deepagents library path.
-TOOL_CALLING_PROVIDERS = {
-    "anthropic",
-    "openai",
-    "google",
-    "groq",
-    "deepseek",
-    "openrouter",
-    "azure",
-    "mistral",
-    "cohere",
-    "fireworks",
-    "together",
-}
 
-# OpenAI-compatible providers (use ChatOpenAI with custom base_url)
-_OPENAI_COMPAT = {
+def _load_model_facts():
+    """finagent_core/model_facts.py by path: with scripts/agents on sys.path the folder
+    this file is in would shadow the `deepagents` library."""
+    path = Path(__file__).resolve().parent.parent / "finagent_core" / "model_facts.py"
+    spec = importlib.util.spec_from_file_location("fincept_model_facts", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_facts = _load_model_facts()
+
+# Anthropic, OpenAI, Google and Groq have a LangChain class of their own (create_model).
+# Every other provider speaks the OpenAI chat format: ChatOpenAI at its address, which the
+# terminal sends with the config. These are the ones it leaves out, being the only one.
+_DEFAULT_ADDRESS = {
     "deepseek":   "https://api.deepseek.com/v1",
     "openrouter": "https://openrouter.ai/api/v1",
-    "fireworks":  "https://api.fireworks.ai/inference/v1",
-    "together":   "https://api.together.xyz/v1",
-    "mistral":    "https://api.mistral.ai/v1",
-    "azure":      None,  # base_url must be supplied by caller
+    "xai":        "https://api.x.ai/v1",
 }
+
+# Sent to a server that asks for no key. Without one ChatOpenAI takes OPENAI_API_KEY from
+# the environment: the user's OpenAI key would go to another server.
+_NO_KEY = "not-needed"
 
 
 def create_model(config: dict[str, Any]):
@@ -55,10 +57,10 @@ def create_model(config: dict[str, Any]):
         BaseChatModel instance.
 
     Raises:
-        ValueError  if provider is unknown or required packages are missing.
+        ValueError  if the address or the model of the provider is missing.
         ImportError if the required langchain-* package is not installed.
     """
-    provider = config.get("llm_provider", "").lower().strip()
+    provider = _facts.normalize_provider(config.get("llm_provider"))
     api_key  = config.get("llm_api_key", "")
     model    = config.get("llm_model", "")
     base_url = config.get("llm_base_url") or None
@@ -68,9 +70,13 @@ def create_model(config: dict[str, Any]):
 
     if provider == "anthropic":
         from langchain_anthropic import ChatAnthropic
+        model = model or "claude-opus-5-6"
         kwargs: dict[str, Any] = {
             "api_key":    api_key,
-            "model_name": model or "claude-sonnet-4-5-20250514",
+            "model_name": model,
+            # LangChain asks for 4096 tokens from a model it does not know yet, and the
+            # model's thinking counts toward them.
+            "max_tokens": _facts.output_cap(provider, model) or _facts.reply_limit(provider, model, None),
         }
         if base_url:
             kwargs["anthropic_api_url"] = base_url
@@ -78,7 +84,7 @@ def create_model(config: dict[str, Any]):
 
     if provider == "openai":
         from langchain_openai import ChatOpenAI
-        kwargs = {"api_key": api_key, "model": model or "gpt-4o-mini"}
+        kwargs = {"api_key": api_key, "model": model or "gpt-6.2-sol"}
         if base_url:
             kwargs["base_url"] = base_url
         return ChatOpenAI(**kwargs)
@@ -87,44 +93,31 @@ def create_model(config: dict[str, Any]):
         from langchain_google_genai import ChatGoogleGenerativeAI
         return ChatGoogleGenerativeAI(
             google_api_key=api_key,
-            model=model or "gemini-2.0-flash",
+            model=model or "gemini-3.8-flash",
         )
 
     if provider == "groq":
         from langchain_groq import ChatGroq
         return ChatGroq(
             api_key=api_key,
-            model_name=model or "llama-3.3-70b-versatile",
+            model_name=model or "openai/gpt-oss-120b",
         )
 
-    if provider == "cohere":
-        from langchain_cohere import ChatCohere
-        return ChatCohere(
-            cohere_api_key=api_key,
-            model=model or "command-r-plus",
-        )
-
-    if provider in _OPENAI_COMPAT:
-        from langchain_openai import ChatOpenAI
-        url = base_url or _OPENAI_COMPAT[provider]
-        if url is None:
-            raise ValueError(f"llm_base_url is required for provider '{provider}'")
-        return ChatOpenAI(
-            api_key=api_key,
-            model=model or "default",
-            base_url=url,
-        )
-
-    raise ValueError(
-        f"Unknown llm_provider '{provider}'. "
-        f"Supported: {sorted(TOOL_CALLING_PROVIDERS)}"
-    )
+    from langchain_openai import ChatOpenAI
+    url = base_url or _DEFAULT_ADDRESS.get(provider)
+    if not url:
+        raise ValueError(f"llm_base_url is required for provider '{provider}'")
+    if not model:
+        raise ValueError(f"llm_model is required for provider '{provider}'")
+    if provider == "ollama" and not url.rstrip("/").endswith("/v1"):
+        url = url.rstrip("/") + "/v1"  # its OpenAI-compatible API sits below the server's root
+    return ChatOpenAI(api_key=api_key or _NO_KEY, model=model, base_url=url)
 
 
 def supports_tool_calling(config: dict[str, Any]) -> bool:
-    """Return True if the configured provider supports LangChain tool calling."""
-    provider = config.get("llm_provider", "").lower().strip()
-    return provider in TOOL_CALLING_PROVIDERS
+    """Whether the deepagents library path (bind_tools / tool_calls) can be used: everywhere
+    but with Fincept's own API, which takes no tools."""
+    return _facts.normalize_provider(config.get("llm_provider")) not in ("", "fincept")
 
 
 def extract_text(content: Any) -> str:

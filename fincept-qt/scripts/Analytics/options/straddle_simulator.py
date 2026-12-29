@@ -175,7 +175,7 @@ def simulate(args: Dict[str, Any]) -> Dict[str, Any]:
             })
         else:
             # ── ADJUSTMENT ──
-            if abs(atm - entry_strike) >= adjustment_points:
+            if atm != entry_strike and abs(spot - entry_strike) >= adjustment_points:
                 old_ce = _leg_price(options, entry_strike, "ce")
                 old_pe = _leg_price(options, entry_strike, "pe")
                 new_ce = _leg_price(options, atm, "ce")

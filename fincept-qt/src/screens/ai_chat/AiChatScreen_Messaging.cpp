@@ -14,15 +14,21 @@
 #include "core/session/ScreenStateManager.h"
 #include "screens/ai_chat/AiChatComposer.h"
 #include "screens/ai_chat/AiChatContextRail.h"
+#include "screens/ai_chat/AiChatNote.h"
 #include "screens/ai_chat/AiChatScreen.h"
 #include "screens/ai_chat/AiChatSessionRail.h"
 #include "screens/ai_chat/AiChatStartPage.h"
 #include "screens/ai_chat/AiChatTranscript.h"
+#include "services/llm/LlmCostLedger.h"
 #include "services/llm/LlmErrors.h"
+#include "services/llm/LlmHistoryBudget.h"
+#include "services/llm/LlmReplyEnd.h"
 #include "services/llm/LlmService.h"
 #include "services/llm/ModelCatalog.h"
 #include "services/llm/ModelRouter.h"
 #include "storage/repositories/ChatRepository.h"
+#include "storage/repositories/NotesRepository.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/widgets/EnterprisePromo.h"
 #include "ui/widgets/ModelBadge.h"
 #include "ui/widgets/PlanHint.h"
@@ -89,6 +95,26 @@ void AiChatScreen::on_send() {
                        QStringLiteral(")"));
         return;
     }
+    if (!send_when_read_) // once per SEND: what cannot be read anew goes out as it is
+        read_old_data_again();
+    if (attachments_pending()) {
+        send_when_read_ = true; // send_if_read() sends it
+        status_->show_notice(tr("Reading what you attached first. The message goes out by itself in a moment."),
+                             QString(), {}, 6000);
+        return;
+    }
+    send_when_read_ = false;
+    const QVector<aichat::Attachment> files = files_as_sent();
+    for (const auto& file : files) {
+        if (file.problem.isEmpty())
+            continue;
+        // Nothing was sent — the typed message and the attachments stay.
+        show_start_page(false);
+        add_notice(aichat::NoticeKind::Error,
+                   tr("“%1” cannot be sent. %2 Remove it, or choose another model, and send the message again.")
+                       .arg(file.name, file.problem));
+        return;
+    }
     if (active_session_id_.isEmpty())
         create_new_session();
     if (active_session_id_.isEmpty()) {
@@ -99,8 +125,14 @@ void AiChatScreen::on_send() {
 
     // Attached files are read now — only the files the user attached, only on Send.
     QVector<aichat::FilePayload> payloads;
+    QVector<ai_chat::ChatMedia> media;
     QVector<aichat::Attachment> file_chips;
-    for (const auto& file : std::as_const(files_)) {
+    for (const auto& file : files) {
+        if (file.is_media()) {
+            media.append(aichat::media_of(file));
+            file_chips.append(file);
+            continue;
+        }
         const QFileInfo fi(file.ref);
         QString attach_error;
         aichat::FilePayload p;
@@ -114,9 +146,9 @@ void AiChatScreen::on_send() {
             p.truncated = !f.atEnd();
             f.close();
             if (raw.contains('\0')) {
-                // A binary file (PDF, image, archive…) decoded as text is garbage to the model.
-                attach_error = tr("\"%1\" looks like a binary file (PDF, image, archive…) and can't be sent as text. "
-                                  "Attach a text-based file such as .txt, .md, .csv, .json or .ipynb.")
+                // A binary file (Word, Excel, archive…) decoded as text is garbage to the model.
+                attach_error = tr("\"%1\" is neither text nor a PDF nor a picture that can be read, so it can't be "
+                                  "sent. Save it as a PDF or as text (.txt, .md, .csv …) and attach that.")
                                    .arg(fi.fileName());
             } else {
                 p.content = QString::fromUtf8(raw);
@@ -137,6 +169,7 @@ void AiChatScreen::on_send() {
         aichat::Attachment chip = file;
         chip.truncated = p.truncated;
         chip.bytes = p.content.size();
+        chip.content = p.content;
         file_chips.append(chip);
         payloads.append(p);
     }
@@ -144,40 +177,48 @@ void AiChatScreen::on_send() {
     // Context items (the linked symbol when attached, mentions, references) — exactly what
     // the context rail lists. One-shot: the history carries them from here on.
     const QVector<aichat::Attachment> ctx = outgoing_context();
-    const QString text = aichat::build_user_wire(ctx, payloads, raw_text);
+    const QString text = aichat::build_user_wire(ctx, payloads, raw_text, media);
     linked_context_pending_ = false;
     context_.clear();
     files_.clear();
+    media_.clear();
+    own_data_.clear();
+    screens_.clear();
+    own_data_loading_.clear();
     refresh_context_ui();
     ScreenStateManager::instance().notify_changed(this);
 
     composer_->clear_text();
+    LOG_INFO(kAicMsgTag, QString("Sending a message (%1 characters typed, %2 file(s), %3 context item(s))")
+                             .arg(raw_text.size())
+                             .arg(files.size())
+                             .arg(ctx.size()));
+    post_user_message(raw_text, text, ctx + file_chips);
+}
+
+void AiChatScreen::post_user_message(const QString& typed, const QString& wire,
+                                     const QVector<aichat::Attachment>& attachments) {
     show_start_page(false);
     transcript_->set_live_turn(0);
     aichat::Turn u;
     u.role = aichat::TurnRole::User;
-    u.text = raw_text;
-    u.attachments = ctx;
-    u.attachments += file_chips;
+    u.text = typed;
+    u.attachments = attachments;
     u.when = QDateTime::currentDateTime();
     transcript_->append_turn(u);
     transcript_->scroll_to_bottom();
     total_messages_++;
     last_failed_ = false;
     auto& llm = ai_chat::LlmService::instance();
-    ChatRepository::instance().add_message(active_session_id_, "user", text, llm.active_provider(), llm.active_model());
-    snippets_[active_session_id_] = aichat::snippet_of(QStringLiteral("user"), text);
+    ChatRepository::instance().add_message(active_session_id_, "user", wire, llm.active_provider(), llm.active_model());
+    snippets_[active_session_id_] = aichat::snippet_of(QStringLiteral("user"), wire);
     if (sessions_)
         sessions_->set_snippet(active_session_id_, snippets_.value(active_session_id_));
-    LOG_INFO(kAicMsgTag, QString("Sending a message (%1 characters typed, %2 file(s), %3 context item(s))")
-                             .arg(raw_text.size())
-                             .arg(payloads.size())
-                             .arg(ctx.size()));
-    // Snapshot BEFORE appending the new turn: every request builder appends `text` as the
+    // Snapshot BEFORE appending the new turn: every request builder appends `wire` as the
     // trailing user message itself.
     std::vector<ai_chat::ConversationMessage> hist_copy = history_;
-    history_.push_back({"user", text});
-    start_request(text, std::move(hist_copy));
+    history_.push_back({"user", wire});
+    start_request(wire, std::move(hist_copy));
 }
 
 // The history the model sees. Two cleanups the stored transcript needs:
@@ -191,7 +232,7 @@ AiChatScreen::wire_history(const std::vector<ai_chat::ConversationMessage>& h) {
     out.reserve(h.size());
     for (const auto& m : h) {
         if (!out.empty() && out.back().role == m.role) {
-            out.back().content += QStringLiteral("\n\n") + m.content;
+            out.back().content = ai_chat::join_messages(out.back().content, m.content);
             continue;
         }
         out.push_back(m);
@@ -233,7 +274,7 @@ void AiChatScreen::start_request(const QString& wire_text, std::vector<ai_chat::
 
     // The streaming entry point is cancellable (session lane); the blocking chat() fallback
     // is used only for providers that cannot stream.
-    stoppable_ = ai_chat::provider_supports_streaming(pending_req_provider_);
+    stoppable_ = !pending_req_provider_.isEmpty();
 
     // The answer's block exists from the start: its header names the model and says
     // STREAMING (it replaces the old typing indicator).
@@ -253,7 +294,7 @@ void AiChatScreen::start_request(const QString& wire_text, std::vector<ai_chat::
     // put two user turns back to back. Fold the unanswered message into this one instead.
     QString outgoing = wire_text;
     if (!wire.empty() && wire.back().role == QLatin1String("user")) {
-        outgoing = wire.back().content + QStringLiteral("\n\n") + wire_text;
+        outgoing = ai_chat::join_messages(wire.back().content, wire_text);
         wire.pop_back();
     }
     const auto policy = !tools_on_ ? ai_chat::LlmService::ToolPolicy::None
@@ -277,9 +318,8 @@ void AiChatScreen::start_request(const QString& wire_text, std::vector<ai_chat::
             },
             policy, req_session, route);
     } else {
-        const bool use_tools = tools_on_;
-        (void)QtConcurrent::run([self, outgoing, wire, req_session, gen, route, use_tools]() {
-            auto resp = ai_chat::LlmService::instance().chat(outgoing, wire, use_tools, route);
+        (void)QtConcurrent::run([self, outgoing, wire, req_session, gen, route, policy]() {
+            auto resp = ai_chat::LlmService::instance().chat(outgoing, wire, policy, route);
             // on_streaming_done() only accepts a response that carries this request's
             // session id (the signal path stamps it itself; this direct path must too).
             resp.origin_session_id = req_session;
@@ -394,12 +434,30 @@ void AiChatScreen::finish_turn(const ai_chat::LlmResponse& response) {
         t.route_label = response.route_label;
     t.duration_ms = duration;
     t.tools = tool_steps_;
+    // What the turn used counts whatever became of it: a tool loop that failed in its tenth
+    // round was billed for ten.
+    t.tokens = response.total_tokens;
+    t.prompt_tokens = response.prompt_tokens > 0 ? response.prompt_tokens : -1;
+    t.completion_tokens = response.completion_tokens > 0 ? response.completion_tokens : -1;
+    t.cost_usd = response.cost_usd;
+    t.cost_partial = response.cost_partial;
+    total_tokens_ += response.total_tokens;
+    if (response.prompt_tokens > 0)
+        run_prompt_tokens_ = std::max<qint64>(run_prompt_tokens_, 0) + response.prompt_tokens;
+    if (response.completion_tokens > 0)
+        run_completion_tokens_ = std::max<qint64>(run_completion_tokens_, 0) + response.completion_tokens;
     const QString partial = transcript_->stream_text(turn_id).trimmed();
 
     // The non-streaming path has no early announcement: say it now.
     if (!response.fallback_notice.isEmpty() && !route_notice_shown_)
         add_notice(aichat::NoticeKind::Route, response.fallback_notice);
     route_notice_shown_ = false;
+    // The model did not get the whole conversation: said once, and again when the reason changes.
+    if (const QString said = ai_chat::notice_without_figures(response.history_notice);
+        !said.isEmpty() && said != history_notice_shown_ && !response.cancelled) {
+        history_notice_shown_ = said;
+        add_notice(aichat::NoticeKind::Info, response.history_notice);
+    }
 
     auto done = [this, session]() {
         streaming_turn_ = 0;
@@ -450,11 +508,9 @@ void AiChatScreen::finish_turn(const ai_chat::LlmResponse& response) {
                 // on the next turn) so reloading the session shows what the user saw.
                 const QString saved = partial + QStringLiteral("\n\n*(stopped)*");
                 t.text = saved;
-                t.tokens = response.total_tokens;
                 transcript_->update_turn(turn_id, t);
                 history_.push_back({"assistant", saved});
                 total_messages_++;
-                total_tokens_ += response.total_tokens;
                 ChatRepository::instance().add_message(session, "assistant", saved + trailer, provider, model,
                                                        response.total_tokens);
                 last_answer_turn_ = turn_id;
@@ -503,40 +559,44 @@ void AiChatScreen::finish_turn(const ai_chat::LlmResponse& response) {
     }
 
     note_symbols_from_tools(); // tickers the tools looked up become chips in the answer
+    // An answer that is not whole carries a mark, on screen and in the database, so that it
+    // still says so when the conversation is reopened — and so that the model knows it.
+    const bool cut_off = ai_chat::reply_is_partial(response.ended);
+    const QString answer = cut_off ? ai_chat::mark_cut_off(content) : content;
     t.state = aichat::TurnState::Done;
-    t.text = content;
-    t.tokens = response.total_tokens;
-    t.prompt_tokens = response.prompt_tokens > 0 ? response.prompt_tokens : -1;
-    t.completion_tokens = response.completion_tokens > 0 ? response.completion_tokens : -1;
-    t.cost_usd = response.cost_usd;
+    t.text = answer;
     if (ai_chat::provider_is_harness(provider))
         t.billing_note = response.billing_note; // a harness answer never touches Fincept credits
     transcript_->update_turn(turn_id, t);
-    history_.push_back({"assistant", content});
+    history_.push_back({"assistant", answer});
     total_messages_++;
-    total_tokens_ += response.total_tokens;
-    if (response.prompt_tokens > 0)
-        run_prompt_tokens_ = std::max<qint64>(run_prompt_tokens_, 0) + response.prompt_tokens;
-    if (response.completion_tokens > 0)
-        run_completion_tokens_ = std::max<qint64>(run_completion_tokens_, 0) + response.completion_tokens;
-    if (response.cost_usd >= 0.0)
-        run_cost_usd_ = std::max(run_cost_usd_, 0.0) + response.cost_usd;
     last_answer_ms_ = duration;
     last_answer_at_ = QDateTime::currentDateTime();
     conv_provider_ = provider;
     conv_model_ = model;
     // Request-time context: the provider/model that actually produced this answer.
-    ChatRepository::instance().add_message(session, "assistant", content + trailer, provider, model,
+    ChatRepository::instance().add_message(session, "assistant", answer + trailer, provider, model,
                                            response.total_tokens);
     snippets_[session] = aichat::snippet_of(QStringLiteral("assistant"), content);
     if (sessions_)
         sessions_->set_snippet(session, snippets_.value(session));
     last_answer_turn_ = turn_id;
     transcript_->set_live_turn(turn_id); // REGENERATE
-    LOG_INFO(kAicMsgTag, QString("Answer received (%1 characters, %2 tokens, %3 ms)")
+    if (cut_off) {
+        aichat::Turn n;
+        n.role = aichat::TurnRole::Notice;
+        n.notice = aichat::NoticeKind::CutOff;
+        n.text = ai_chat::reply_end_notice(response.ended, response.stop_reason, response.output_limit);
+        n.can_continue = ai_chat::reply_can_continue(response.ended);
+        n.when = QDateTime::currentDateTime();
+        transcript_->set_live_turn(transcript_->append_turn(n)); // CONTINUE, REGENERATE
+        transcript_->scroll_to_bottom();
+    }
+    LOG_INFO(kAicMsgTag, QString("Answer received (%1 characters, %2 tokens, %3 ms%4)")
                              .arg(content.size())
                              .arg(response.total_tokens)
-                             .arg(duration));
+                             .arg(duration)
+                             .arg(cut_off ? QStringLiteral(", cut off: ") + response.stop_reason : QString()));
     done();
     if (isVisible())
         composer_->focus_editor();
@@ -605,6 +665,18 @@ void AiChatScreen::on_regenerate() {
     start_request(text, std::move(snapshot));
 }
 
+// The rest of a cut-off answer: a normal question of its own, the cut-off answer staying in the
+// conversation above it.
+void AiChatScreen::on_continue() {
+    if (streaming_ || active_session_id_.isEmpty() || history_.empty() ||
+        history_.back().role != QLatin1String("assistant"))
+        return;
+    if (!ai_chat::LlmService::instance().is_configured())
+        return;
+    const QString text = ai_chat::continue_request();
+    post_user_message(text, text, {});
+}
+
 void AiChatScreen::on_answer_with(quint64 turn_id) {
     const aichat::Turn* t = transcript_->turn(turn_id);
     if (!t || streaming_ || history_.empty() || history_.back().role != QLatin1String("user") ||
@@ -630,11 +702,31 @@ void AiChatScreen::on_turn_action(quint64 turn_id, aichat::TurnAction action) {
         case A::AnswerWith:
             on_answer_with(turn_id);
             return;
+        case A::Continue:
+            on_continue();
+            return;
         case A::EditResend:
             if (const aichat::Turn* t = transcript_->turn(turn_id)) {
+                const QVector<aichat::Attachment> attached = t->attachments;
                 composer_->set_text(t->text); // fills only — the user presses Send
+                for (aichat::Attachment a : attached) {
+                    if (a.is_media()) {
+                        attach_again(a);
+                        continue;
+                    }
+                    // Its portfolios and symbols go along again, read anew. Text files are not kept.
+                    if (a.kind == aichat::Attachment::Kind::File || a.ref.isEmpty())
+                        continue;
+                    a.content.clear();
+                    a.bytes = -1;
+                    a.linked = false;
+                    add_context(a);
+                }
                 composer_->focus_editor();
             }
+            return;
+        case A::SaveNote:
+            save_as_note(turn_id);
             return;
         case A::Quote:
             if (const aichat::Turn* t = transcript_->turn(turn_id)) {
@@ -664,6 +756,57 @@ void AiChatScreen::on_turn_action(quint64 turn_id, aichat::TurnAction action) {
             return;
         }
     }
+}
+
+void AiChatScreen::save_as_note(quint64 turn_id) {
+    const aichat::Turn* answer = transcript_->turn(turn_id);
+    if (!answer || answer->role != aichat::TurnRole::Assistant || answer->text.trimmed().isEmpty())
+        return;
+    const auto open_note = [](int id) {
+        EventBus::instance().publish(
+            QStringLiteral("nav.switch_screen"),
+            QVariantMap{{"screen_id", QStringLiteral("notes")}, {"section", QStringLiteral("note:%1").arg(id)}});
+    };
+    if (const int id = saved_notes_.value(turn_id); id > 0 && NotesRepository::instance().get(id).is_ok()) {
+        status_->show_notice(tr("This answer is in Notes already."), tr("OPEN"), [open_note, id]() { open_note(id); });
+        return;
+    }
+    const aichat::Turn* question = nullptr;
+    const QVector<quint64> ids = transcript_->turn_ids();
+    for (const quint64 id : ids) {
+        if (id == turn_id)
+            break;
+        if (const aichat::Turn* t = transcript_->turn(id); t && t->role == aichat::TurnRole::User)
+            question = t;
+    }
+    const QDateTime when = answer->when.isValid() ? answer->when : QDateTime::currentDateTime();
+    const aichat::AnswerNote made = aichat::note_of_answer(
+        *answer, question, active_session_title_, aichat::turn_speaker(*answer), ui::formatting::date_time(when));
+    FinancialNote note;
+    note.title = made.title;
+    note.content = made.content;
+    note.category = QStringLiteral("RESEARCH");
+    note.priority = QStringLiteral("MEDIUM");
+    note.sentiment = QStringLiteral("NEUTRAL");
+    note.tags = QStringLiteral("ai-chat");
+    note.tickers = made.tickers.join(QLatin1Char(','));
+    note.color_code = QStringLiteral(""); // the columns take no NULL
+    note.reminder_date = QStringLiteral("");
+    note.word_count = made.words;
+    const auto r = NotesRepository::instance().create(note);
+    if (r.is_err()) {
+        const QString reason = QString::fromStdString(r.error());
+        LOG_ERROR(kAicMsgTag, logf("An answer could not be saved as a note", {{"error", reason}}));
+        status_->show_notice(tr("The note could not be saved: %1").arg(reason), {}, {}, 9000,
+                             ui::ScreenStatusBar::Tone::Danger);
+        return;
+    }
+    const int id = int(r.value());
+    saved_notes_.insert(turn_id, id);
+    // The Notes screen and the dashboard tile read again on this.
+    EventBus::instance().publish(QStringLiteral("notes.created"),
+                                 QVariantMap{{"id", id}, {"source", QStringLiteral("ai_chat")}});
+    status_->show_notice(tr("Saved in Notes: %1").arg(made.title), tr("OPEN"), [open_note, id]() { open_note(id); });
 }
 
 // ── Fincept credits / sign-in notice ─────────────────────────────────────────
@@ -752,11 +895,7 @@ void AiChatScreen::update_model_hint() {
         return;
     const ai_chat::ModelChoice route =
         ai_chat::ModelRouter::instance().resolve(QString::fromLatin1(ai_chat::kFeatureAiChat));
-    int cap = 0;
-    if (route.is_fincept())
-        cap = ai_chat::ModelCatalog::kFinceptMaxOutputTokens;
-    else if (!route.is_harness())
-        cap = ai_chat::ModelCatalog::output_cap(route.provider.toLower(), route.model);
+    const int cap = ai_chat::LlmService::instance().reply_limit_for(route);
     QStringList parts;
     if (cap > 0)
         parts << tr("REPLY ≤ %1").arg(aichat::format_count(cap));
@@ -764,10 +903,12 @@ void AiChatScreen::update_model_hint() {
     if (!billing.isEmpty())
         parts << billing;
     model_hint_->setText(parts.join(QStringLiteral(" · ")));
-    model_hint_->setToolTip(tr("Largest reply this model accepts (output tokens) and who pays for it. The context "
-                               "window is not reported by the model catalogue."));
+    model_hint_->setToolTip(tr("The longest reply this chat can get, in output tokens (the model's thinking "
+                               "included), and who pays for it."));
     model_hint_->setVisible(!parts.isEmpty());
     composer_->set_reply_cap(cap);
+    if (!own_data_.isEmpty() || !screens_.isEmpty() || !files_.isEmpty())
+        refresh_context_ui(); // another model may take them in another way
 }
 
 void AiChatScreen::update_status() {
@@ -785,8 +926,15 @@ void AiChatScreen::update_status() {
         probe.model = route.model;
         probe.route_label = route.label;
         status_->set_text(QStringLiteral("route"), aichat::turn_speaker(probe).toUpper());
-        status_->set_tooltip(QStringLiteral("route"), tr("The model that answers AI Chat (change it with the model "
-                                                         "badge in the command bar)"));
+        QString tip = tr("The model that answers AI Chat (change it with the model badge in the command bar)");
+        if (!route.is_harness() && !route.is_fincept()) {
+            const auto takes = ai_chat::ModelCatalog::takes_temperature(route.provider_id(), route.model);
+            tip += QLatin1Char('\n') +
+                   (!takes   ? tr("Its temperature is its own default until you change the one in Settings.")
+                    : *takes ? tr("Its temperature is the one in Settings > LLM Configuration.")
+                             : tr("It takes no temperature: the one in Settings is not sent."));
+        }
+        status_->set_tooltip(QStringLiteral("route"), tip);
     } else {
         status_->set_text(QStringLiteral("route"), tr("NO MODEL"));
     }
@@ -821,14 +969,14 @@ void AiChatScreen::update_status() {
     } else {
         status_->set_item_visible(QStringLiteral("tokens"), false);
     }
-    if (run_cost_usd_ >= 0.0) {
-        status_->set_text(QStringLiteral("cost"),
-                          QStringLiteral("$%1").arg(run_cost_usd_, 0, 'f', run_cost_usd_ < 0.01 ? 4 : 2));
-        status_->set_tooltip(QStringLiteral("cost"), tr("Cost reported by the harness for answers of this run"));
-        status_->set_item_visible(QStringLiteral("cost"), true);
-    } else {
-        status_->set_item_visible(QStringLiteral("cost"), false);
-    }
+    const aichat::CostView cost = cost_of_chat();
+    status_->set_text(QStringLiteral("cost"), tr("COST %1").arg(cost.text));
+    status_->set_tooltip(QStringLiteral("cost"), cost.tip);
+    status_->set_item_visible(QStringLiteral("cost"), !cost.text.isEmpty());
+    const aichat::CostView today = cost_of_today();
+    status_->set_text(QStringLiteral("today"), tr("TODAY %1").arg(today.text));
+    status_->set_tooltip(QStringLiteral("today"), today.tip);
+    status_->set_item_visible(QStringLiteral("today"), !today.text.isEmpty());
     if (last_answer_ms_ >= 0) {
         status_->set_text(QStringLiteral("last"), tr("LAST %1").arg(aichat::format_ms(last_answer_ms_)));
         status_->set_item_visible(QStringLiteral("last"), true);
@@ -841,6 +989,17 @@ void AiChatScreen::update_status() {
     } else {
         status_->set_item_visible(QStringLiteral("asof"), false);
     }
+}
+
+aichat::CostView AiChatScreen::cost_of_chat() const {
+    auto& ledger = ai_chat::LlmCostLedger::instance();
+    const QDateTime since = ledger.since();
+    const bool uncounted = oldest_dollar_answer_.isValid() && (!since.isValid() || oldest_dollar_answer_ < since);
+    return aichat::chat_cost_view(ledger.chat(active_session_id_), uncounted, since, ai_chat::model_prices().read_on());
+}
+
+aichat::CostView AiChatScreen::cost_of_today() const {
+    return aichat::day_cost_view(ai_chat::LlmCostLedger::instance().today(), ai_chat::model_prices().read_on());
 }
 
 void AiChatScreen::update_stats() {
@@ -861,7 +1020,8 @@ void AiChatScreen::update_stats() {
     s.tokens = total_tokens_;
     s.prompt_tokens = run_prompt_tokens_;
     s.completion_tokens = run_completion_tokens_;
-    s.cost_usd = run_cost_usd_;
+    s.cost = cost_of_chat();
+    s.today = cost_of_today();
     s.last_ms = last_answer_ms_;
     s.as_of = last_answer_at_;
     if (!conv_provider_.isEmpty()) {

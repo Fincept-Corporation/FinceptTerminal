@@ -52,11 +52,8 @@ bool pt_is_future(const QString& symbol);
 double pt_calculate_required_margin(const QString& portfolio_id, const QString& symbol, const QString& exchange,
                                     const QString& product, double quantity, double price, const QString& side);
 
-// --- Exchange hours (Phase 3 §4) ---
-// IST-aware (UTC+5:30) market-open check. NSE/BSE/NFO/BFO 09:15–15:30,
-// MCX 09:00–23:30, CDS 09:00–17:00; all other/unknown exchanges (incl. crypto)
-// are treated as always open. This is a free function — enforcement is opt-in
-// per portfolio via pt_set_enforce_market_hours().
+// Is the exchange in its regular session (core/market/MarketSessions)? One it does not know, and
+// crypto, are always open. Enforced only for portfolios with pt_set_enforce_market_hours().
 bool pt_is_market_open(const QString& exchange);
 
 // --- Orders ---
@@ -77,10 +74,18 @@ bool pt_is_market_open(const QString& exchange);
 // `source`: who created the order (UnifiedOrder::source format: ticket, basket,
 // algo:<id>, workflow:<id>, agent:<client>, …) — written as field "source" on the
 // order's audit lines (accepted / rejected), omitted when empty. Not stored.
+//
+// `leverage`: chosen for this order (crypto); 0 = the portfolio's rules for the product. A position
+// opened with one has a liquidation price (isolated margin, pt_liquidate()).
 PtOrder pt_place_order(const QString& portfolio_id, const QString& symbol, const QString& side,
                        const QString& order_type, double quantity, std::optional<double> price = std::nullopt,
                        std::optional<double> stop_price = std::nullopt, bool reduce_only = false,
-                       const QString& exchange = "", const QString& product = "", const QString& source = "");
+                       const QString& exchange = "", const QString& product = "", const QString& source = "",
+                       double leverage = 0.0);
+/// Close the leveraged positions of `symbol` whose margin is used up at `price`. Returns how many;
+/// each is announced as EventBus "paper_trading.liquidated". Call it with every new mark, outside a
+/// database transaction.
+int pt_liquidate(const QString& portfolio_id, const QString& symbol, double price);
 void pt_cancel_order(const QString& order_id);
 QVector<PtOrder> pt_get_orders(const QString& portfolio_id, const QString& status = "");
 
@@ -88,26 +93,16 @@ QVector<PtOrder> pt_get_orders(const QString& portfolio_id, const QString& statu
 // Orders / executions whose timestamp falls on the given IST calendar day. Backs
 // the order book's per-day view (default today, date-selector for history), so the
 // book starts empty each session instead of accumulating every past order.
-QVector<PtOrder> pt_get_orders_for_day(const QString& portfolio_id, const QDate& ist_day);
-QVector<PtTrade> pt_get_trades_for_day(const QString& portfolio_id, const QDate& ist_day);
+QVector<PtOrder> pt_get_orders_for_day(const QString& portfolio_id, const QDate& day);
+QVector<PtTrade> pt_get_trades_for_day(const QString& portfolio_id, const QDate& day);
 
 // --- Product conversion (v040) ---
 // Convert an open position's broker product in place (e.g. MIS -> CNC). Re-prices
 // the locked margin to the new product (CNC/delivery needs full notional vs MIS
 // notional/leverage) and locks the extra from available balance; throws
-// std::runtime_error if the balance is insufficient. After an MIS->CNC convert the
-// position carries overnight (skipped by the 15:30 auto-square) and the Equity
-// screen renders it in the Holdings tab.
+// std::runtime_error if the balance is insufficient, or for a short position to
+// delivery. Joins the position there may be in the new product already.
 void pt_convert_position_product(const QString& position_id, const QString& new_product);
-
-// --- Intraday settlement / auto square-off (v040) ---
-// Square off every open MIS (intraday) position at its last known price when the
-// IST clock is at/after 15:30, OR when the position was opened on an earlier IST
-// day (catch-up for when the app was closed at the cutoff). Also cancels stale
-// pending DAY orders left from prior sessions. CNC/NRML carry-forward positions are
-// untouched. Returns the number of positions squared off.
-int pt_settle_intraday(const QString& portfolio_id);
-int pt_settle_intraday_all();
 
 // --- Fill (core engine logic) ---
 // `fill_time` (ISO UTC) overrides the trade/fill timestamp; empty = now. Used by
@@ -142,10 +137,12 @@ PtStats pt_get_stats(const QString& portfolio_id);
 void pt_set_symbol_fx(const QString& portfolio_id, const QString& symbol, double fx_to_portfolio_ccy);
 double pt_get_symbol_fx(const QString& portfolio_id, const QString& symbol); // 1.0 when unset
 bool pt_has_symbol_fx(const QString& portfolio_id, const QString& symbol);
+// Money per 1.00 of price for one unit of `symbol`, where its name does not say it (a lot of crude oil
+// at a broker that counts lots: 100). Taken over by the orders placed from then on; a position keeps
+// the one it was opened with. A US option contract counts 100 without it.
+void pt_set_contract_worth(const QString& portfolio_id, const QString& symbol, double worth);
 
-// True for portfolios settled per venue (the built-in paper account): the IST
-// 15:30 intraday sweep (pt_settle_intraday) skips them; pt_settle_delayed_sessions
-// settles them at each instrument's own session close instead.
+// The built-in paper account: its symbols are canonical (Yahoo) ones of any venue.
 bool pt_portfolio_settles_by_venue(const PtPortfolio& portfolio);
 
 // --- Delayed-price simulation ---
@@ -155,6 +152,10 @@ struct PtDelayedQuote {
     qint64 received_ms = 0;    // when this app received it (epoch ms)
     qint64 printed_ms = 0;     // exchange time of that last trade (epoch ms); 0 = unknown
     bool session_open = false; // the instrument's venue is in its regular session now
+    // For the exchange's price limits of the day; 0 = unknown.
+    double previous_close = 0.0;
+    double day_low = 0.0;
+    double day_high = 0.0;
     bool valid() const;
 };
 
@@ -212,18 +213,19 @@ PtSimResult pt_submit_delayed_order(const PtSimRequest& request, const PtDelayed
 // mark positions (callers coalesce pt_update_position_price).
 int pt_match_delayed_quote(const QString& portfolio_id, const QString& symbol, const PtDelayedQuote& quote);
 
-// Session-close settlement for a venue-settled portfolio. `close_after(symbol, t)`
-// returns the close (UTC) of the first regular session of the symbol's venue that
-// ends after `t`, or an invalid QDateTime for a venue that never closes (crypto).
+// The close (UTC) of the first regular session of an instrument that ends after `after_utc`; an
+// invalid QDateTime for one that never closes (crypto) or cannot be settled yet.
+using PtCloseAfter =
+    std::function<QDateTime(const QString& symbol, const QString& exchange, const QDateTime& after_utc)>;
+
+// Session-close settlement:
 //   * an intraday (MIS) position is squared off at its last mark, stamped at the
 //     close of the session it was opened in, once that close has passed;
 //   * a resting DAY order expires (cancelled, margin released) at the close of the
 //     first session ending after it was placed — so an order queued while the market
 //     was closed lives through the next session.
 // Returns the number of positions squared off + orders expired.
-int pt_settle_delayed_sessions(const QString& portfolio_id,
-                               const std::function<QDateTime(const QString& symbol, const QDateTime& after_utc)>& close_after,
-                               const QDateTime& now_utc);
+int pt_settle_sessions(const QString& portfolio_id, const PtCloseAfter& close_after, const QDateTime& now_utc);
 
 // Change a resting paper order's quantity and/or limit price (and trigger, when
 // > 0): the order is cancelled and re-placed with the new values (paper has no
@@ -232,8 +234,10 @@ int pt_settle_delayed_sessions(const QString& portfolio_id,
 // time priority). Throws std::runtime_error when the order is not resting, or when
 // the replacement is refused (e.g. insufficient margin) — the original is then
 // re-placed unchanged and the message says so. For an SL-M ("stop") order
-// `new_price` is its trigger.
-PtOrder pt_modify_order(const QString& order_id, double new_quantity, double new_price, double new_stop_price = 0.0);
+// `new_price` is its trigger. `new_type` turns it into another type (empty = as it is); the prices
+// that type needs must be there. A stop and target attached to the order stay with it.
+PtOrder pt_modify_order(const QString& order_id, double new_quantity, double new_price, double new_stop_price = 0.0,
+                        const QString& new_type = {});
 
 // --- Paper GTT (Good-Till-Triggered) orders (v068) ---
 // Persists Single (1 leg) and OCO (2 legs) triggers in pt_gtt_orders without
@@ -241,9 +245,10 @@ PtOrder pt_modify_order(const QString& order_id, double new_quantity, double new
 // legs fill immediately at the trigger price; Limit legs enter OrderMatcher.
 // Trigger direction uses last_price when > 0 (trigger >= last_price fires on
 // upward touch, < last_price on downward touch); for OCO without last_price,
-// upper fires >= and lower fires <=; for Single without last_price, Sell fires
-// <= and Buy fires >=. A triggered GTT never re-fires even if the order fails
-// margin checks (the rejection is persisted/audited on the order).
+// upper fires >= and lower fires <=; for Single without last_price, the first
+// price seen after placing becomes last_price. A triggered GTT never re-fires
+// even if the order fails margin checks (the rejection is persisted/audited on
+// the order).
 GttPlaceResponse pt_gtt_place(const QString& portfolio_id, const GttOrder& order);
 std::optional<GttOrder> pt_gtt_get(const QString& portfolio_id, const QString& gtt_id);
 QVector<GttOrder> pt_gtt_list(const QString& portfolio_id, const QString& status = {});

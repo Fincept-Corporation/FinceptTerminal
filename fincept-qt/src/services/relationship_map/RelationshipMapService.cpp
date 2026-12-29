@@ -252,8 +252,9 @@ void RelationshipMapService::on_run_line(const QString& key, quint64 seq, const 
     apply_stream_event(it->snapshot, ev);
     const QList<quint64> ids = it->requests.values();
     if (ev.kind == QLatin1String("plan")) {
+        const QString ticker = it->ticker; // a listener may start another run, which moves runs_
         for (quint64 id : ids)
-            emit request_planned(id, it->ticker, ev.planned);
+            emit request_planned(id, ticker, ev.planned);
         return;
     }
     const RelationshipData snap = it->snapshot;
@@ -380,6 +381,8 @@ void RelationshipMapService::ensure_registered_with_hub() {
     fincept::datahub::TopicPolicy policy;
     policy.ttl_ms = 6 * 3600 * 1000;
     policy.min_interval_ms = 2 * 60 * 1000;
+    // The script's own limit, plus the wait for a free process.
+    policy.refresh_timeout_ms = kRmsScriptTimeoutMs + 60 * 1000;
     hub.set_policy_pattern(QStringLiteral("geopolitics:relationship_graph:*"), policy);
     hub_registered_ = true;
     LOG_DEBUG("RelMapService", "Registered with DataHub (geopolitics:relationship_graph:*)");

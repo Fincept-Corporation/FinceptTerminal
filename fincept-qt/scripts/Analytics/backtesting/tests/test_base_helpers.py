@@ -15,6 +15,18 @@ IDENT = EngineIdentity('vectorbt', 'Fincept reference simulator (base.simulator)
                        fill_mode='next_open', slippage_itemised=True)
 
 
+@pytest.mark.parametrize('unit', ['s', 'ms', 'us'])
+def test_dates_of_any_resolution_read_like_nanoseconds(unit):
+    """pandas 3 builds date indexes in microseconds or seconds; the day counts read asi8 as nanoseconds."""
+    from base import metrics as M
+    from base.execution import year_fractions
+    d = pd.bdate_range('2024-01-01', periods=60).as_unit('ns')
+    assert np.array_equal(year_fractions(d.as_unit(unit)), year_fractions(d))
+    assert M.infer_periods_per_year(d.as_unit(unit)) == M.infer_periods_per_year(d) == 252.0
+    h = pd.date_range('2024-01-01', periods=240, freq='h')
+    assert M.infer_periods_per_year(h.as_unit(unit)) == M.infer_periods_per_year(h)
+
+
 def test_scaled_multiplies_trading_costs_only():
     m = CostModel.preset_named('us_equity_ibkr_fixed')
     s = m.scaled(2)

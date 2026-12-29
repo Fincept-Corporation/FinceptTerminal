@@ -10,7 +10,10 @@
 #include <QJsonParseError>
 #include <QJsonValue>
 #include <QLatin1String>
+#include <QRegularExpression>
 
+#include <algorithm>
+#include <cmath>
 #include <initializer_list>
 
 namespace fincept::notifications {
@@ -110,7 +113,31 @@ QString delivery_plain_text(const QByteArray& content_type, const QByteArray& bo
 }
 
 DeliveryOutcome delivery_failed(const QString& reason) {
-    return DeliveryOutcome{false, delivery_clean(reason, kMaxDeliveryReasonChars)};
+    DeliveryOutcome o;
+    o.reason = delivery_clean(reason, kMaxDeliveryReasonChars);
+    return o;
+}
+
+/// A failure that the next attempt may not see.
+DeliveryOutcome delivery_failed_for_now(const QString& reason, int retry_after_s = 0) {
+    DeliveryOutcome o = delivery_failed(reason);
+    o.temporary = true;
+    o.retry_after_s = std::max(0, retry_after_s);
+    return o;
+}
+
+/// The service was busy or broken, not the message: request timeout, too early,
+/// rate limit, any server error.
+bool delivery_status_is_temporary(int status) {
+    return status == 408 || status == 425 || status == 429 || status >= 500;
+}
+
+/// Telegram states the wait of a 429 in its sentence only: "Too Many Requests: retry after 35".
+int delivery_wait_in_text(const QString& text) {
+    static const QRegularExpression rx(QStringLiteral("retry after (\\d{1,5})"),
+                                       QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch m = rx.match(text);
+    return m.hasMatch() ? m.capturedView(1).toInt() : 0;
 }
 
 /// A 2xx whose body says the message was not delivered.
@@ -127,17 +154,17 @@ DeliveryOutcome delivery_no_answer(const QString& client_message) {
     const QString msg = client_message.trimmed();
     const QLatin1String network_prefix("Network error:");
     if (msg.isEmpty())
-        return delivery_failed(delivery_tr("Could not reach the service"));
+        return delivery_failed_for_now(delivery_tr("Could not reach the service"));
     if (!msg.startsWith(network_prefix))
-        return delivery_failed(msg);
+        return delivery_failed(msg); // the client refused the address: it stays wrong
     QString detail = msg.mid(network_prefix.size()).trimmed();
     // A transfer timeout aborts the reply: Qt says only "Operation canceled".
     if (detail.compare(QLatin1String("Operation canceled"), Qt::CaseInsensitive) == 0)
         detail = delivery_tr("the request timed out");
     if (detail.isEmpty())
-        return delivery_failed(delivery_tr("Could not reach the service"));
-    return delivery_failed(delivery_tr("Could not reach the service: %1")
-                               .arg(delivery_clean(detail, kDeliveryServerTextChars)));
+        return delivery_failed_for_now(delivery_tr("Could not reach the service"));
+    return delivery_failed_for_now(
+        delivery_tr("Could not reach the service: %1").arg(delivery_clean(detail, kDeliveryServerTextChars)));
 }
 
 } // namespace
@@ -159,6 +186,25 @@ QString delivery_server_text(const QByteArray& content_type, const QByteArray& b
     return delivery_clean(text, kDeliveryServerTextChars);
 }
 
+int delivery_retry_after_seconds(const QByteArray& header, const QDateTime& now_utc) {
+    const QByteArray v = header.trimmed();
+    if (v.isEmpty())
+        return 0;
+    bool ok = false;
+    const double s = v.toDouble(&ok); // Discord sends fractions of a second
+    if (ok)
+        return s > 0 && s < 1e9 ? static_cast<int>(std::ceil(s)) : 0;
+    // "Wed, 21 Oct 2026 07:28:00 GMT": always GMT, which Qt reads only as an offset.
+    QByteArray date = v;
+    if (date.endsWith("GMT"))
+        date.replace(date.size() - 3, 3, "+0000");
+    const QDateTime at = QDateTime::fromString(QString::fromLatin1(date), Qt::RFC2822Date);
+    if (!at.isValid() || !now_utc.isValid())
+        return 0;
+    const qint64 left = now_utc.secsTo(at);
+    return left > 0 ? static_cast<int>(std::min<qint64>(left, 1'000'000'000)) : 0;
+}
+
 DeliveryOutcome classify_delivery(DeliveryService service, const DeliveryReply& reply) {
     const int status = reply.status;
     if (status <= 0)
@@ -177,14 +223,25 @@ DeliveryOutcome classify_delivery(DeliveryService service, const DeliveryReply& 
             head = delivery_tr("Unexpected answer (HTTP %1)").arg(status);
         else
             head = delivery_tr("Rejected (HTTP %1)").arg(status);
-        return delivery_failed(says.isEmpty() ? head : head + QStringLiteral(": ") + says);
+        const QString reason = says.isEmpty() ? head : head + QStringLiteral(": ") + says;
+        if (!delivery_status_is_temporary(status))
+            return delivery_failed(reason);
+        int wait_s = delivery_retry_after_seconds(reply.retry_after, QDateTime::currentDateTimeUtc());
+        if (wait_s == 0 && status == 429) {
+            wait_s = delivery_wait_in_text(says);
+            if (wait_s == 0)
+                wait_s = kDefaultRateLimitWaitS;
+        }
+        return delivery_failed_for_now(reason, wait_s);
     }
 
     // 2xx: delivered, unless this service's API reports a failure in the body.
     // A body the client could not hand over (a non-JSON 2xx on post_form's JSON
     // path) can carry none of the JSON conventions below.
+    DeliveryOutcome delivered;
+    delivered.delivered = true;
     if (!reply.body_known || !delivery_reads_success_body(service))
-        return DeliveryOutcome{true, {}};
+        return delivered;
 
     bool is_object = false;
     const QJsonObject o = delivery_json_object(reply.content_type, reply.body, &is_object);
@@ -220,8 +277,17 @@ DeliveryOutcome classify_delivery(DeliveryService service, const DeliveryReply& 
                 break;
             const QString text = delivery_plain_text(reply.content_type, reply.body);
             if (text.contains(QLatin1String("delivery failed"), Qt::CaseInsensitive) ||
-                text.contains(QLatin1String("returned HTTP error"), Qt::CaseInsensitive))
-                return delivery_failed_in_2xx(text);
+                text.contains(QLatin1String("returned HTTP error"), Qt::CaseInsensitive)) {
+                DeliveryOutcome o = delivery_failed_in_2xx(text);
+                // The text names the status Teams itself answered with; its throttling
+                // ("returned HTTP error 429") arrives this way, inside a 200.
+                static const QRegularExpression rx(QStringLiteral("HTTP error (\\d{3})"),
+                                                   QRegularExpression::CaseInsensitiveOption);
+                const int inner = rx.match(text).capturedView(1).toInt();
+                o.temporary = delivery_status_is_temporary(inner);
+                o.retry_after_s = inner == 429 ? kDefaultRateLimitWaitS : 0;
+                return o;
+            }
             break;
         }
         case DeliveryService::Generic:
@@ -232,7 +298,7 @@ DeliveryOutcome classify_delivery(DeliveryService service, const DeliveryReply& 
         case DeliveryService::Opsgenie: // 202 = accepted; its errors are 4xx (and carry "requestId" too)
             break;
     }
-    return DeliveryOutcome{true, {}};
+    return delivered;
 }
 
 bool delivery_reads_success_body(DeliveryService service) {

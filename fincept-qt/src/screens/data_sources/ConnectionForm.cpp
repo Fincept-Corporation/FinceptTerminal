@@ -2,6 +2,7 @@
 
 #include "screens/data_sources/ConnectionForm.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "screens/data_sources/DataWorkspace.h"
 
 #include <QCheckBox>
@@ -45,7 +46,7 @@ QString cf_file_filter(const QString& connector_id) {
         {"xml", QStringLiteral("XML (*.xml)")},
         {"sqlite", QStringLiteral("SQLite databases (*.db *.sqlite *.sqlite3 *.db3)")},
     };
-    const QString specific = kFilters.value(connector_id);
+    const QString specific = i18n::catalog_text(kFilters.value(connector_id));
     return specific.isEmpty() ? QObject::tr("All files (*)") : specific + QStringLiteral(";;") + QObject::tr("All files (*)");
 }
 
@@ -96,8 +97,10 @@ void ConnectionForm::set_connector(const ConnectorConfig* connector) {
 
     bool has_secret = false;
     if (connector_) {
-        name_->setPlaceholderText(tr("%1 connection").arg(connector_->name));
+        name_->setPlaceholderText(tr("%1 connection").arg(i18n::catalog_text(connector_->name)));
         for (const FieldDef& f : connector_->fields) {
+            const QString label = i18n::catalog_text(f.label);
+            const QString placeholder = i18n::catalog_text(f.placeholder);
             QWidget* input = nullptr;
             QWidget* cell = nullptr;
             if (f.type == FieldType::Checkbox) {
@@ -107,12 +110,12 @@ void ConnectionForm::set_connector(const ConnectorConfig* connector) {
             } else if (f.type == FieldType::Select) {
                 auto* combo = new QComboBox(body_);
                 for (const SelectOption& o : f.options)
-                    combo->addItem(o.label, o.value);
+                    combo->addItem(i18n::catalog_text(o.label), o.value);
                 connect(combo, &QComboBox::activated, this, &ConnectionForm::touch);
                 input = combo;
             } else if (f.type == FieldType::Textarea) {
                 auto* edit = new QPlainTextEdit(body_);
-                edit->setPlaceholderText(f.placeholder);
+                edit->setPlaceholderText(placeholder);
                 edit->setMaximumHeight(fontMetrics().lineSpacing() * 5 + 12);
                 connect(edit, &QPlainTextEdit::textChanged, this, &ConnectionForm::touch);
                 input = edit;
@@ -123,10 +126,10 @@ void ConnectionForm::set_connector(const ConnectorConfig* connector) {
                 const bool is_file = f.type == FieldType::File || f.name == QLatin1String("filepath");
                 QWidget* row = is_file ? new QWidget(body_) : nullptr;
                 auto* edit = new QLineEdit(row ? row : body_);
-                edit->setPlaceholderText(f.placeholder);
+                edit->setPlaceholderText(placeholder);
                 if (f.type == FieldType::Password) {
                     edit->setEchoMode(QLineEdit::Password);
-                    edit->setAccessibleName(tr("%1 (secret)").arg(f.label));
+                    edit->setAccessibleName(tr("%1 (secret)").arg(label));
                     has_secret = true;
                 }
                 if (f.type == FieldType::Number)
@@ -154,9 +157,9 @@ void ConnectionForm::set_connector(const ConnectorConfig* connector) {
                 }
             }
             if (!f.placeholder.isEmpty() && f.type != FieldType::Password)
-                input->setToolTip(tr("Example: %1").arg(f.placeholder));
+                input->setToolTip(tr("Example: %1").arg(placeholder));
             inputs_.insert(f.name, input);
-            add_row(f.label, cell ? cell : input, f.required);
+            add_row(label, cell ? cell : input, f.required);
         }
     }
     tags_ = new QLineEdit(body_);
@@ -254,6 +257,7 @@ bool ConnectionForm::collect(QJsonObject* config, QString* name, bool* enabled, 
     const QJsonObject cfg = current_config();
     for (const FieldDef& f : connector_->fields) {
         QWidget* w = inputs_.value(f.name);
+        const QString label = i18n::catalog_text(f.label);
         const QString text = cfg.value(f.name).toVariant().toString();
         auto fail = [&](const QString& msg) {
             *error = msg;
@@ -262,18 +266,18 @@ bool ConnectionForm::collect(QJsonObject* config, QString* name, bool* enabled, 
             return false;
         };
         if (f.required && f.type != FieldType::Checkbox && text.isEmpty())
-            return fail(tr("%1 is required").arg(f.label));
+            return fail(tr("%1 is required").arg(label));
         if (f.type == FieldType::Url && !text.isEmpty() && !cf_is_full_url(text))
             return fail(tr("%1 must be a full URL including the scheme, e.g. %2")
-                            .arg(f.label, f.placeholder.isEmpty() ? QStringLiteral("https://host") : f.placeholder));
+                            .arg(label, f.placeholder.isEmpty() ? QStringLiteral("https://host") : f.placeholder));
         if (f.type == FieldType::Number && cf_is_port_field(f.name) && !text.isEmpty()) {
             const int port = text.toInt();
             if (port < 1 || port > 65535)
-                return fail(tr("%1 must be between 1 and 65535").arg(f.label));
+                return fail(tr("%1 must be between 1 and 65535").arg(label));
         }
         if (f.type == FieldType::Textarea && f.label.contains(QLatin1String("JSON"), Qt::CaseInsensitive) &&
             !text.isEmpty() && !QJsonDocument::fromJson(text.toUtf8()).isObject())
-            return fail(tr("%1 must be a valid JSON object").arg(f.label));
+            return fail(tr("%1 must be a valid JSON object").arg(label));
     }
     *config = cfg;
     *name = current_name();

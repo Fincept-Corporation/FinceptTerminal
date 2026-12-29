@@ -17,6 +17,7 @@
 #include "ui/widgets/KeySortProxy.h"
 #include "ui/widgets/KpiStrip.h"
 #include "ui/widgets/StatTile.h"
+#include "ui/widgets/algo/TradeEvidencePanel.h"
 
 #include <QApplication>
 #include <QClipboard>
@@ -111,7 +112,16 @@ enum BrpCol { kBrpIdx, kBrpSide, kBrpEntry, kBrpExit, kBrpEntryPx, kBrpExitPx, k
 // Pages of the stack, in the order the constructor adds them.
 enum RpPage { kRpPageState = 0, kRpPageReport = 1, kRpPageIdle = 2 };
 // Result tabs.
-enum RpTab { kRpTabTrades, kRpTabMonthly, kRpTabCosts, kRpTabAssumptions, kRpTabPrice, kRpTabDistribution, kRpTabCount };
+enum RpTab {
+    kRpTabTrades,
+    kRpTabMonthly,
+    kRpTabCosts,
+    kRpTabAssumptions,
+    kRpTabPrice,
+    kRpTabDistribution,
+    kRpTabEvidence,
+    kRpTabCount
+};
 
 /// Key / value rows into a 2 x `columns` grid of labels (#algoKey / #algoValue); rebuilt each render.
 struct BrpKv {
@@ -341,6 +351,16 @@ QWidget* BacktestReportPanel::build_report_page() {
     price_chart_->set_export_name(QStringLiteral("backtest_price"));
     pages_->addWidget(price_chart_);
     pages_->addWidget(build_distribution_page(pages_));           // kRpTabDistribution
+    evidence_ = new TradeEvidencePanel(pages_);                   // kRpTabEvidence
+    pages_->addWidget(evidence_);
+    connect(evidence_, &TradeEvidencePanel::trade_clicked, this, [this](int i) {
+        const QModelIndex at = trades_proxy_->mapFromSource(trades_model_->index(i, 0));
+        if (!at.isValid())
+            return;
+        show_tab(kRpTabTrades);
+        trades_->selectRow(at.row());
+        trades_->scrollTo(at, QAbstractItemView::PositionAtCenter);
+    });
     // Every page may shrink to the splitter's share: the stack must not take the tallest page.
     for (int i = 0; i < pages_->count(); ++i)
         pages_->widget(i)->setMinimumHeight(0);
@@ -613,7 +633,7 @@ QString BacktestReportPanel::time_text(double epoch_ms) const {
     // Daily bars: the exchange's calendar date; intraday: date + time in the exchange's zone.
     if (daily_bars_)
         return fmt::calendar_date(dt.date(), fmt::DateStyle::Short);
-    return fmt::calendar_date(dt.date(), fmt::DateStyle::Short) + QLatin1Char(' ') + dt.time().toString(QStringLiteral("HH:mm"));
+    return fmt::calendar_date(dt.date(), fmt::DateStyle::Short) + QLatin1Char(' ') + fmt::clock_time(dt.time());
 }
 
 QString BacktestReportPanel::reason_text(const QString& r) const {
@@ -674,6 +694,7 @@ void BacktestReportPanel::render_result() {
     populate_assumptions();
     populate_price();
     populate_distribution();
+    populate_evidence();
     stack_->setCurrentIndex(kRpPageReport);
 }
 
@@ -982,6 +1003,31 @@ void BacktestReportPanel::populate_distribution() {
         dist_->add_marker(var95, tr("5th pct"), DistributionChart::MarkerRole::VaR);
 }
 
+void BacktestReportPanel::populate_evidence() {
+    using services::analytics::trades::TradeOutcome;
+    const QJsonArray trades = last_payload_.value(QStringLiteral("trades")).toArray();
+    QVector<TradeOutcome> out;
+    out.reserve(trades.size());
+    for (const auto& v : trades) {
+        const QJsonObject t = v.toObject();
+        TradeOutcome o;
+        o.net = t.value(QStringLiteral("pnl")).toDouble();
+        o.percent = t.value(QStringLiteral("pnl_pct")).toDouble();
+        o.value = t.value(QStringLiteral("shares")).toDouble() * t.value(QStringLiteral("entry_price")).toDouble();
+        o.worst = t.value(QStringLiteral("mae_pct")).toDouble();
+        o.best = t.value(QStringLiteral("mfe_pct")).toDouble();
+        o.costs = t.value(QStringLiteral("fees")).toDouble() + t.value(QStringLiteral("slippage")).toDouble() +
+                  t.value(QStringLiteral("borrow")).toDouble();
+        o.bars = t.value(QStringLiteral("bars_held")).toInt(-1);
+        o.is_short = t.value(QStringLiteral("side")).toString() == QLatin1String("SHORT");
+        o.exit = t.value(QStringLiteral("reason")).toString();
+        out.append(o);
+    }
+    const double ms = last_payload_.value(QStringLiteral("end_time")).toDouble() -
+                      last_payload_.value(QStringLiteral("start_time")).toDouble();
+    evidence_->set_trades(out, ms / (365.25 * 86'400'000.0), currency_);
+}
+
 void BacktestReportPanel::populate_trades() {
     auto* model = static_cast<BrpModel*>(trades_model_);
     // One run = one currency: the price columns name it in the header; P&L / cost cells carry it.
@@ -1270,8 +1316,9 @@ void BacktestReportPanel::retranslateUi() {
     export_btn_->setText(tr("EXPORT CSV…"));
     export_btn_->setAccessibleName(tr("Export the trades as CSV"));
     export_btn_->setToolTip(tr("Plain numbers, ISO times in the exchange's zone and a currency column"));
-    const QString tabs[kRpTabCount] = {tr("TRADES"), tr("MONTHLY"), tr("COSTS"), tr("ASSUMPTIONS / WARNINGS"),
-                                       tr("PRICE && TRADES"), tr("DISTRIBUTION")};
+    const QString tabs[kRpTabCount] = {
+        tr("TRADES"),          tr("MONTHLY"),      tr("COSTS"),   tr("ASSUMPTIONS / WARNINGS"),
+        tr("PRICE && TRADES"), tr("DISTRIBUTION"), tr("EVIDENCE")};
     for (int i = 0; i < kRpTabCount && i < tabs_->count(); ++i)
         tabs_->setTabText(i, tabs[i]);
     const QString labels[] = {tr("NET RETURN"), tr("CAGR"),     tr("SHARPE"),   tr("MAX DRAWDOWN"),

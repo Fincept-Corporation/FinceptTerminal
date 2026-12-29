@@ -28,6 +28,8 @@ class CftcPanel : public EconPanelBase {
 
   private:
     void show_sentiment(const QJsonObject& sentiment);
+    /// The words of the sentiment page from last_sentiment_ (again after a language change).
+    void fill_sentiment();
     /// Built the first time the sentiment view is shown (or restored), not with the panel.
     void build_sentiment_widget();
     void retranslateUi() override;
@@ -36,16 +38,23 @@ class CftcPanel : public EconPanelBase {
     QComboBox* report_type_combo_ = nullptr;
     QComboBox* view_combo_ = nullptr;
 
+    /// One side of the sentiment page: a trader class of the report under its own name.
+    struct SideCard {
+        QLabel* title = nullptr;
+        QLabel* bias = nullptr;
+        QLabel* net = nullptr;
+        QLabel* desc = nullptr;
+    };
+    void fill_side(const SideCard& card, const QJsonObject& position, const QString& previous_report);
+
     // Sentiment view widgets
     QWidget* sentiment_widget_ = nullptr;
     QLabel* sent_market_lbl_ = nullptr;
     QLabel* sent_date_lbl_ = nullptr;
     QLabel* sent_oi_lbl_ = nullptr;
-    QLabel* sent_comm_bias_ = nullptr;
-    QLabel* sent_noncomm_bias_ = nullptr;
     QLabel* sent_oi_trend_ = nullptr;
-    QLabel* sent_comm_net_ = nullptr;
-    QLabel* sent_noncomm_net_ = nullptr;
+    SideCard hedgers_;
+    SideCard speculators_;
 
     // Index of the sentiment page inside EconPanelBase's shared content stack
     // (-1 until build_sentiment_widget() registers it).
@@ -59,10 +68,6 @@ class CftcPanel : public EconPanelBase {
 
     // Cached for retranslateUi — sentiment widget static labels
     QLabel* sent_title_lbl_ = nullptr;
-    QLabel* sent_comm_card_lbl_ = nullptr;
-    QLabel* sent_comm_card_desc_ = nullptr;
-    QLabel* sent_noncomm_card_lbl_ = nullptr;
-    QLabel* sent_noncomm_card_desc_ = nullptr;
     QLabel* sent_oi_caption_ = nullptr;
     QLabel* sent_oi_trend_caption_ = nullptr;
 };

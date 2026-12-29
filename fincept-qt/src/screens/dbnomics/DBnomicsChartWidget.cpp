@@ -7,6 +7,7 @@
 
 #include <QAreaSeries>
 #include <QBarCategoryAxis>
+#include <QBarLegendMarker>
 #include <QBarSeries>
 #include <QBarSet>
 #include <QChart>
@@ -21,6 +22,7 @@
 #include <QScatterSeries>
 #include <QSet>
 #include <QStackedWidget>
+#include <QStringList>
 #include <QTimeZone>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -29,6 +31,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <utility>
 
 namespace fincept::screens {
 
@@ -96,6 +99,51 @@ static DbnYScale dbn_y_scale(double y_min, double y_max) {
         sc.format = QStringLiteral("%.4f");
     }
     return sc;
+}
+
+// One vertical axis per unit: the figures of its series and the scale they are drawn in. Percent and
+// billions of dollars on one axis would turn one of them into a flat line.
+struct DbnUnitAxis {
+    QString unit;
+    double lowest = std::numeric_limits<double>::max();
+    double highest = -std::numeric_limits<double>::max();
+    DbnYScale scale;
+    QValueAxis* axis = nullptr;
+
+    void add(double value) {
+        lowest = std::min(lowest, value);
+        highest = std::max(highest, value);
+    }
+    [[nodiscard]] bool empty() const { return lowest > highest; }
+    /// "Percent change", "US dollars, billions".
+    [[nodiscard]] QString title() const {
+        const QString name = unit.size() > 40 ? unit.left(39) + QChar(0x2026) : unit;
+        return name.isEmpty() ? scale.title : scale.title.isEmpty() ? name : name + QStringLiteral(", ") + scale.title;
+    }
+};
+
+static QVector<DbnUnitAxis> dbn_unit_axes(const QVector<services::DbnDataPoint>& series) {
+    QVector<DbnUnitAxis> axes;
+    for (const QString& unit : services::dbn_units(series)) {
+        DbnUnitAxis ax;
+        ax.unit = unit;
+        axes.append(ax);
+    }
+    return axes;
+}
+
+static qsizetype dbn_axis_index(const QVector<DbnUnitAxis>& axes, const services::DbnDataPoint& dp) {
+    const QString unit = dp.unit.simplified();
+    for (qsizetype i = 0; i < axes.size(); ++i)
+        if (axes[i].unit.compare(unit, Qt::CaseInsensitive) == 0)
+            return i;
+    return 0;
+}
+
+/// A series' legend text; it names its unit when there are several on the chart.
+static QString dbn_legend_name(const services::DbnDataPoint& dp, bool units_differ) {
+    const QString unit = dp.unit.simplified();
+    return units_differ && !unit.isEmpty() ? QStringLiteral("%1 (%2)").arg(dp.series_name, unit) : dp.series_name;
 }
 
 /// Midnight UTC of `d` in ms since the epoch — arithmetic on the Julian day (a QDateTime per
@@ -342,36 +390,41 @@ void DBnomicsChartWidget::resample() {
 // the full points are kept for resizes.
 void DBnomicsChartWidget::render_time_series(const QVector<services::DbnDataPoint>& series, bool area, bool scatter) {
     QChart* chart = chart_view_->chart();
-    double y_min = std::numeric_limits<double>::max();
-    double y_max = -std::numeric_limits<double>::max();
+    QVector<DbnUnitAxis> axes = dbn_unit_axes(series);
     qint64 x_min = std::numeric_limits<qint64>::max();
     qint64 x_max = std::numeric_limits<qint64>::min();
     for (const auto& dp : series) {
+        DbnUnitAxis& ax = axes[dbn_axis_index(axes, dp)];
         for (const auto& obs : dp.observations) {
             if (!obs.valid || !obs.start.isValid())
                 continue;
-            y_min = std::min(y_min, obs.value);
-            y_max = std::max(y_max, obs.value);
+            ax.add(obs.value);
             const qint64 x = dbn_msecs(obs.start);
             x_min = std::min(x_min, x);
             x_max = std::max(x_max, x);
         }
     }
-    if (y_min > y_max)
+    if (x_min > x_max)
         return; // nothing plottable
-
-    const DbnYScale sc = dbn_y_scale(y_min, y_max);
-    const double lo = y_min / sc.divisor;
-    const double hi = y_max / sc.divisor;
-    double margin = (hi - lo) * 0.1;
-    if (margin == 0.0)
-        margin = std::abs(lo) * 0.1 + 1.0;
 
     auto* x_axis = make_time_axis(x_min, x_max, x_tick_count(12), dbn_date_format(series));
     chart->addAxis(x_axis, Qt::AlignBottom);
-    auto* y_axis = make_y_axis(lo - margin, hi + margin, y_tick_count(), sc.format);
-    y_axis->setTitleText(sc.title);
-    chart->addAxis(y_axis, Qt::AlignLeft);
+    QValueAxis* any_axis = nullptr; // a series without a figure keeps its place in the legend
+    for (DbnUnitAxis& ax : axes) {
+        if (ax.empty())
+            continue;
+        ax.scale = dbn_y_scale(ax.lowest, ax.highest);
+        const double lo = ax.lowest / ax.scale.divisor;
+        const double hi = ax.highest / ax.scale.divisor;
+        double margin = (hi - lo) * 0.1;
+        if (margin == 0.0)
+            margin = std::abs(lo) * 0.1 + 1.0;
+        ax.axis = make_y_axis(lo - margin, hi + margin, y_tick_count(), ax.scale.format);
+        ax.axis->setTitleText(ax.title());
+        chart->addAxis(ax.axis, any_axis ? Qt::AlignRight : Qt::AlignLeft);
+        if (!any_axis)
+            any_axis = ax.axis;
+    }
 
     plot_x_min_ = static_cast<double>(x_min);
     plot_x_max_ = static_cast<double>(std::max(x_max, x_min + 86400000LL)); // the axis' range
@@ -379,54 +432,93 @@ void DBnomicsChartWidget::render_time_series(const QVector<services::DbnDataPoin
     sampled_buckets_ = buckets;
 
     for (const auto& dp : series) {
-        QList<QPointF> full;
-        full.reserve(dp.observations.size());
-        for (const auto& obs : dp.observations)
-            if (obs.valid && obs.start.isValid())
-                full.append(QPointF(static_cast<qreal>(dbn_msecs(obs.start)), obs.value / sc.divisor));
-        const bool sampled = full.size() > 2 * qsizetype(buckets) + 2;
-        const QList<QPointF> points = sampled ? dbn_downsample(full, plot_x_min_, plot_x_max_, buckets) : full;
+        const DbnUnitAxis& ax = axes.at(dbn_axis_index(axes, dp));
+        QValueAxis* y_axis = ax.axis ? ax.axis : any_axis;
+        const auto attach = [chart, x_axis, y_axis](QAbstractSeries* s) {
+            chart->addSeries(s);
+            s->attachAxis(x_axis);
+            s->attachAxis(y_axis);
+        };
+        QList<QPointF> reported;
+        QList<QPointF> projected;
+        QString first_projected;
+        reported.reserve(dp.observations.size());
+        for (const auto& obs : dp.observations) {
+            if (!obs.valid || !obs.start.isValid())
+                continue;
+            const QPointF p(static_cast<qreal>(dbn_msecs(obs.start)), obs.value / ax.scale.divisor);
+            if (dp.projected_from.isValid() && obs.start >= dp.projected_from) {
+                if (projected.isEmpty())
+                    first_projected = obs.period;
+                projected.append(p);
+            } else {
+                reported.append(p);
+            }
+        }
+        const QString projected_name = tr("projections from %1").arg(first_projected);
+        const auto sample = [this, buckets](const QList<QPointF>& full) {
+            return full.size() > 2 * qsizetype(buckets) + 2 ? dbn_downsample(full, plot_x_min_, plot_x_max_, buckets)
+                                                            : full;
+        };
+        const auto keep = [this, buckets](QXYSeries* s, const QList<QPointF>& full) {
+            plotted_.append({QPointer<QXYSeries>(s), full, full.size() > 2 * qsizetype(buckets) + 2});
+        };
 
         if (scatter) {
-            auto* dots = new QScatterSeries();
-            dots->setName(dp.series_name);
-            dots->setColor(dp.color);
-            dots->setMarkerSize(compact_ ? 4.0 : 6.0);
-            dots->replace(points);
-            chart->addSeries(dots);
-            dots->attachAxis(x_axis);
-            dots->attachAxis(y_axis);
-            plotted_.append({QPointer<QXYSeries>(dots), std::move(full), sampled});
+            const auto add_dots = [&](const QList<QPointF>& full, const QString& name, bool hollow) {
+                auto* dots = new QScatterSeries();
+                dots->setName(name);
+                dots->setColor(hollow ? QColor(Qt::transparent) : dp.color);
+                if (hollow)
+                    dots->setBorderColor(dp.color);
+                dots->setMarkerSize(compact_ ? 4.0 : 6.0);
+                dots->replace(sample(full));
+                attach(dots);
+                keep(dots, full);
+            };
+            add_dots(reported, dbn_legend_name(dp, axes.size() > 1), false);
+            if (!projected.isEmpty())
+                add_dots(projected, projected_name, true);
             continue;
         }
 
         auto* line = new QLineSeries();
-        line->setName(dp.series_name);
+        line->setName(dbn_legend_name(dp, axes.size() > 1));
         line->setColor(dp.color);
         QPen pen(dp.color);
         pen.setWidth(2);
         line->setPen(pen);
+        const QList<QPointF> points = sample(reported);
         line->replace(points);
-        plotted_.append({QPointer<QXYSeries>(line), std::move(full), sampled});
+        keep(line, reported);
 
         if (area && !points.isEmpty()) {
             // Fill down to zero, or to the axis floor when the whole series sits away from zero.
             auto* base = new QLineSeries();
-            const double base_y = std::clamp(0.0, lo - margin, hi + margin);
+            const double base_y = std::clamp(0.0, y_axis->min(), y_axis->max());
             base->replace(QList<QPointF>{QPointF(points.first().x(), base_y), QPointF(points.last().x(), base_y)});
             auto* fill = new QAreaSeries(line, base);
-            fill->setName(dp.series_name);
+            fill->setName(line->name());
             QColor c = dp.color;
             c.setAlpha(40);
             fill->setBrush(c);
             fill->setPen(pen);
-            chart->addSeries(fill);
-            fill->attachAxis(x_axis);
-            fill->attachAxis(y_axis);
+            attach(fill);
         } else {
-            chart->addSeries(line);
-            line->attachAxis(x_axis);
-            line->attachAxis(y_axis);
+            attach(line);
+        }
+
+        // What the source projects: dashed, from the last reported figure on.
+        if (!projected.isEmpty()) {
+            if (!reported.isEmpty())
+                projected.prepend(reported.constLast());
+            auto* ahead = new QLineSeries();
+            ahead->setName(projected_name);
+            pen.setStyle(Qt::DashLine);
+            ahead->setPen(pen);
+            ahead->replace(sample(projected));
+            attach(ahead);
+            keep(ahead, projected);
         }
     }
 }
@@ -481,70 +573,91 @@ void DBnomicsChartWidget::render_bar(const QVector<services::DbnDataPoint>& seri
 
     // Explicit Y range computed from the *valid* observations only, so the NaN
     // gap markers below can never poison the auto-domain.
-    double y_min = 0.0; // bars are measured from zero
-    double y_max = 0.0;
-    bool any = false;
+    QVector<DbnUnitAxis> axes = dbn_unit_axes(series);
+    QSet<QString> reported; // periods with at least one figure that is no projection
     for (const auto& dp : series) {
+        DbnUnitAxis& ax = axes[dbn_axis_index(axes, dp)];
         for (auto it = dp.observations.crbegin(); it != dp.observations.crend(); ++it) {
             const services::DbnObservation& obs = *it;
             if (before_shown(obs))
                 break;
             if (!obs.valid || !shown.contains(obs.period))
                 continue;
-            y_min = any ? std::min(y_min, obs.value) : std::min(0.0, obs.value);
-            y_max = any ? std::max(y_max, obs.value) : std::max(0.0, obs.value);
-            any = true;
+            ax.add(obs.value);
+            if (!dp.projected_from.isValid() || obs.start < dp.projected_from)
+                reported.insert(obs.period);
         }
     }
-    if (!any) {
-        y_min = 0.0;
-        y_max = 1.0;
-    }
-    const DbnYScale sc = dbn_y_scale(y_min, y_max);
-    y_min /= sc.divisor;
-    y_max /= sc.divisor;
-    double bar_margin = (y_max - y_min) * 0.1;
-    if (bar_margin == 0.0)
-        bar_margin = std::abs(y_max) * 0.1 + 1.0;
-
-    auto* bar_series = new QBarSeries();
-    for (const auto& dp : series) {
-        auto* bar_set = new QBarSet(dp.series_name);
-        bar_set->setColor(dp.color);
-        QHash<QString, double> pv; // only the periods on the chart; the latest observation of a period wins
-        for (auto it = dp.observations.crbegin(); it != dp.observations.crend(); ++it) {
-            if (before_shown(*it))
-                break;
-            if (it->valid && shown.contains(it->period) && !pv.contains(it->period))
-                pv.insert(it->period, it->value);
-        }
-        QList<qreal> values;
-        values.reserve(periods.size());
-        // A period this series does not report is a GAP (NaN), not a zero — zero-filling made every
-        // missing observation look like a real "0" reading.
-        for (const auto& p : periods) {
-            const auto v = pv.constFind(p);
-            values.append(v != pv.cend() ? v.value() / sc.divisor : std::numeric_limits<double>::quiet_NaN());
-        }
-        bar_set->append(values); // one call, not one signal per bar
-        bar_series->append(bar_set);
-    }
-    chart->addSeries(bar_series);
 
     auto* x_axis = new QBarCategoryAxis();
-    x_axis->append(QList<QString>(periods.begin(), periods.end()));
+    QStringList labels;
+    labels.reserve(periods.size());
+    for (const QString& p : std::as_const(periods))
+        labels << (reported.contains(p) ? p : tr("%1 proj.").arg(p));
+    x_axis->append(labels);
     style_axis(x_axis);
     // Rotate labels if many periods to avoid overlap
     if (periods.size() > 10)
         x_axis->setLabelsAngle(-45);
     chart->addAxis(x_axis, Qt::AlignBottom);
-    bar_series->attachAxis(x_axis);
 
-    auto* y_axis =
-        make_y_axis(y_min - (y_min < 0.0 ? bar_margin : 0.0), y_max + bar_margin, y_tick_count(), sc.format);
-    y_axis->setTitleText(sc.title);
-    chart->addAxis(y_axis, Qt::AlignLeft);
-    bar_series->attachAxis(y_axis);
+    for (qsizetype a = 0; a < axes.size(); ++a) {
+        DbnUnitAxis& ax = axes[a];
+        ax.add(0.0); // bars are measured from zero
+        ax.scale = dbn_y_scale(ax.lowest, ax.highest);
+        const double lo = ax.lowest / ax.scale.divisor;
+        const double hi = ax.highest / ax.scale.divisor;
+        double bar_margin = (hi - lo) * 0.1;
+        if (bar_margin == 0.0)
+            bar_margin = std::abs(hi) * 0.1 + 1.0;
+
+        // Bars of another unit belong to another axis, and so to another QBarSeries: this one keeps an empty
+        // set in their place, or the bars of both would stand on top of each other.
+        auto* bar_series = new QBarSeries();
+        QSet<const QBarSet*> placeholders;
+        for (const auto& dp : series) {
+            auto* bar_set = new QBarSet(dbn_legend_name(dp, axes.size() > 1));
+            bar_set->setColor(dp.color);
+            const bool mine = dbn_axis_index(axes, dp) == a;
+            QHash<QString, double> pv; // only the periods on the chart; the latest observation of a period wins
+            for (auto it = dp.observations.crbegin(); mine && it != dp.observations.crend(); ++it) {
+                if (before_shown(*it))
+                    break;
+                if (it->valid && shown.contains(it->period) && !pv.contains(it->period))
+                    pv.insert(it->period, it->value);
+            }
+            QList<qreal> values;
+            values.reserve(periods.size());
+            QList<int> projected;
+            // A period this series does not report is a GAP (NaN), not a zero — zero-filling made every
+            // missing observation look like a real "0" reading.
+            for (int i = 0; i < periods.size(); ++i) {
+                const auto v = pv.constFind(periods[i]);
+                values.append(v != pv.cend() ? v.value() / ax.scale.divisor : std::numeric_limits<double>::quiet_NaN());
+                if (dp.projected_from.isValid() && period_start.value(periods[i]) >= dp.projected_from)
+                    projected << i;
+            }
+            bar_set->append(values); // one call, not one signal per bar
+            // Projections are paler than what was reported.
+            QColor pale = dp.color;
+            pale.setAlpha(90);
+            bar_set->setSelectedColor(pale);
+            bar_set->selectBars(projected);
+            if (!mine)
+                placeholders.insert(bar_set);
+            bar_series->append(bar_set);
+        }
+        chart->addSeries(bar_series);
+        bar_series->attachAxis(x_axis);
+        ax.axis = make_y_axis(lo - (lo < 0.0 ? bar_margin : 0.0), hi + bar_margin, y_tick_count(), ax.scale.format);
+        ax.axis->setTitleText(ax.title());
+        chart->addAxis(ax.axis, a == 0 ? Qt::AlignLeft : Qt::AlignRight);
+        bar_series->attachAxis(ax.axis);
+        const auto markers = chart->legend()->markers(bar_series);
+        for (QLegendMarker* marker : markers)
+            if (auto* m = qobject_cast<QBarLegendMarker*>(marker); m && placeholders.contains(m->barset()))
+                m->setVisible(false);
+    }
 }
 
 } // namespace fincept::screens

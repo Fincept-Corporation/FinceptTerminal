@@ -2,22 +2,27 @@
 // BIS SDMX API — statistical domains (dataflows), no API key required.
 // Command: fetch_series <dataflow> <country> [start_year] [end_year]
 //          (WS_CBPOL, WS_EER, WS_XRU, WS_TC, WS_DSR, WS_CREDIT_GAP, WS_SPP, WS_LONG_CPI)
-// Response: { "success": true, "data": [...], "metadata": {...} }
-// data[] rows: { "date": "YYYY-MM", "value": 1.23, "series": "" } — `series` is empty when the
-// dataflow holds a single series, otherwise the series key (several series are never averaged).
+// Response: { "success": true, "data": [...], "metadata": { "unit", "note", … } }
+// data[] rows: { "date": "YYYY-MM", "value": 1.23, "series": "P.A.C", "name": "Credit-to-GDP gaps…" } —
+// `series` is empty when the dataflow holds a single series, otherwise what is left of its key: the
+// table then has a column per series and the cards describe the one the dataset is called after.
 // The older get_* commands return raw SDMX-JSON (no flat rows) and some target dataflows BIS has
 // retired (WS_LTINT / WS_STINT / WS_CRD / WS_HP), so they are not used here.
 #include "screens/economics/panels/BisPanel.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
+#include "core/market/MarketProfile.h"
+#include "screens/economics/panels/EconTableAnalysis.h"
 #include "services/economics/EconomicsService.h"
 
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QLabel>
-#include <QSet>
 #include <QVBoxLayout>
+
+#include <utility>
 
 namespace fincept::screens {
 namespace {
@@ -27,24 +32,49 @@ static constexpr const char* kBisSourceId = "bis";
 static constexpr const char* kBisColor = "#9D4EDD"; // purple
 } // namespace
 
-// Dataset combo entries: { display label, BIS dataflow, placeholder country hint, default country }
 struct BisDataset {
     QString label;
-    QString flow;
+    QString flow; ///< BIS dataflow
     QString country_hint;
-    QString default_country;
+    /// Of a dataflow with several series: the one the cards describe, then those drawn with it (same
+    /// unit). Written as the end of the series key: "A" is the average rate of any currency.
+    QStringList series;
+    QString unit; ///< of those series, where the dataflow mixes units; empty: what the answer says
 };
 
 static const QList<BisDataset> kBisDatasets = {
-    {"Central Bank Policy Rates", "WS_CBPOL", "e.g. US, GB, JP, DE", "US"},
-    {"Effective Exchange Rates (nominal, broad)", "WS_EER", "e.g. US, GB, JP", "US"},
-    {"Exchange Rates vs USD", "WS_XRU", "e.g. GB, JP, DE, AU", "GB"},
-    {"Total Credit to Non-Financial Sector", "WS_TC", "e.g. US, CN, JP", "US"},
-    {"Debt Service Ratios", "WS_DSR", "e.g. US, GB, DE", "US"},
-    {"Credit-to-GDP Gaps", "WS_CREDIT_GAP", "e.g. US, CN, JP", "US"},
-    {"Selected Property Prices", "WS_SPP", "e.g. US, GB, DE, AU", "US"},
-    {"Long Consumer Price Series", "WS_LONG_CPI", "e.g. US, GB, DE", "US"},
+    {"Central Bank Policy Rates", "WS_CBPOL", "e.g. US, GB, JP, XM", {}, {}},
+    {"Effective Exchange Rates (nominal, broad)", "WS_EER", "e.g. US, GB, JP", {}, {}},
+    {"Exchange Rates vs USD", "WS_XRU", "e.g. GB, JP, DE, AU", {"A", "E"}, {}},
+    // Total credit, market value, adjusted for breaks: all non-financial borrowers, then households,
+    // companies and government.
+    {"Total Credit to Non-Financial Sector",
+     "WS_TC",
+     "e.g. US, CN, JP",
+     {"C.A.M.770.A", "H.A.M.770.A", "N.A.M.770.A", "G.A.M.770.A"},
+     "% of GDP"},
+    // The private non-financial sector, then households and companies.
+    {"Debt Service Ratios", "WS_DSR", "e.g. US, GB, DE", {"P", "H", "N"}, {}},
+    {"Credit-to-GDP Gaps", "WS_CREDIT_GAP", "e.g. US, CN, JP", {"C"}, "Percentage points of GDP"},
+    // Change from a year earlier, nominal then real.
+    {"Selected Property Prices",
+     "WS_SPP",
+     "e.g. US, GB, DE, AU",
+     {"N.771", "R.771"},
+     "Percent, change from a year earlier"},
+    {"Long Consumer Price Series", "WS_LONG_CPI", "e.g. US, GB, DE", {"771"}, "Percent, change from a year earlier"},
 };
+
+/// The country a dataset opens on: the user's own. The euro area has one policy rate ("XM", the
+/// ECB's), and the dollar has no rate against itself.
+static QString bis_default_country(const QString& flow) {
+    const QString home = core::market::data_country();
+    if (flow == QLatin1String("WS_CBPOL") && core::market::currency_of_country(home) == QLatin1String("EUR"))
+        return QStringLiteral("XM");
+    if (flow == QLatin1String("WS_XRU") && home == QLatin1String("US"))
+        return QStringLiteral("GB");
+    return home;
+}
 
 // ── Constructor ───────────────────────────────────────────────────────────────
 
@@ -69,14 +99,14 @@ void BisPanel::build_controls(QHBoxLayout* thl) {
 
     dataset_combo_ = new QComboBox;
     for (const auto& d : kBisDatasets)
-        dataset_combo_->addItem(d.label);
+        add_choice(dataset_combo_, d.label);
     dataset_combo_->setMinimumHeight(26);
     dataset_combo_->setMinimumWidth(230);
     connect(dataset_combo_, &QComboBox::currentIndexChanged, this, &BisPanel::on_dataset_changed);
 
     country_input_ = new QLineEdit;
     country_input_->setPlaceholderText(tr("Country code"));
-    country_input_->setText("US");
+    country_input_->setText(country_default_ = bis_default_country(kBisDatasets.first().flow));
     country_input_->setMinimumHeight(26);
     set_text_width(country_input_, 70);
 
@@ -104,12 +134,12 @@ void BisPanel::on_dataset_changed(int index) {
     if (index < 0 || index >= kBisDatasets.size())
         return;
     const auto& ds = kBisDatasets[index];
-    country_input_->setPlaceholderText(ds.country_hint);
+    country_input_->setPlaceholderText(shown_text(ds.country_hint));
     // If user hasn't typed anything custom, fill in default
-    if (country_input_->text().isEmpty() ||
-        country_input_->text() == kBisDatasets[qMax(0, index - 1)].default_country) {
-        country_input_->setText(ds.default_country);
-    }
+    const bool untouched = country_input_->text().isEmpty() || country_input_->text() == country_default_;
+    country_default_ = bis_default_country(ds.flow);
+    if (untouched)
+        country_input_->setText(country_default_);
 }
 
 // ── Fetch ─────────────────────────────────────────────────────────────────────
@@ -141,9 +171,10 @@ void BisPanel::on_fetch() {
     if (!start.isEmpty() && !end.isEmpty())
         args << end;
 
-    show_loading(tr("Fetching BIS %1…").arg(ds.label));
+    show_loading(tr("Fetching BIS %1…").arg(shown_text(ds.label)));
+    // Dataflow names hold underscores, so the parts are set apart by colons.
     execute_query(kBisSourceId, kBisScript, "fetch_series", args,
-                  "bis_" + ds.flow + "_" + country);
+                  QStringLiteral("bis_%1:%2:%3").arg(ds.flow, country, end));
 }
 
 // ── Result ────────────────────────────────────────────────────────────────────
@@ -157,36 +188,64 @@ void BisPanel::on_result(const QString& request_id, const services::EconomicsRes
         return;
     }
 
-    // BIS response: { "success": true, "data": [...], "metadata": {...} }
-    // data[] rows: { "date": "YYYY-MM", "value": 1.23, "series": "" }
+    // What was asked for ("bis_<dataflow>:<country>:<end>"), whatever the controls say by now.
+    const QStringList asked = request_id.mid(4).split(QLatin1Char(':'));
+    const BisDataset* found = nullptr;
+    for (const auto& d : kBisDatasets)
+        if (d.flow == asked.value(0))
+            found = &d;
+    if (!found)
+        return;
+
     const QJsonArray raw = result.data["data"].toArray();
-
-    // `series` is empty for single-series dataflows — drop the blank column. When a
-    // dataflow carries several series (different units/sectors), LATEST/CHANGE/MIN/MAX/AVG
-    // would mix unrelated series, so the stat cards are hidden in that case.
-    QJsonArray rows;
-    QSet<QString> distinct_series;
-    for (const auto& rv : raw) {
-        QJsonObject row = rv.toObject();
-        const QString series = row.value("series").toString();
-        if (series.isEmpty())
-            row.remove("series");
-        else
-            distinct_series.insert(series);
-        rows.append(row);
-    }
-
-    if (rows.isEmpty()) {
+    if (raw.isEmpty()) {
         show_empty(tr("No data returned — try a different country or date range"));
         return;
     }
 
-    // Build title from metadata
-    const QString title = "BIS: " + dataset_combo_->currentText() + " — " + country_input_->text().trimmed().toUpper();
+    const QJsonObject about = result.data["metadata"].toObject();
+    SeriesMeta meta;
+    meta.units = found->unit.isEmpty() ? about["unit"].toString() : found->unit;
+    meta.note = about["note"].toString();
+    meta.requested_to = econ_table::period_end(asked.value(2));
+    const QString title = QStringLiteral("BIS: %1 — %2").arg(found->label, asked.value(1));
 
-    set_stats_visible(distinct_series.size() <= 1);
-    display(rows, title);
-    LOG_DEBUG("BisPanel", QString("Displayed %1 rows for %2").arg(rows.size()).arg(request_id));
+    // A column per series: total credit alone is 25 series of 300 quarters.
+    offload(
+        [raw]() {
+            return econ_table::columns_per_series(raw, QStringLiteral("date"), QStringLiteral("series"),
+                                                  QStringLiteral("name"), QStringLiteral("value"));
+        },
+        [this, raw, meta, title, wanted = found->series, request_id](const econ_table::Columns& columns) {
+            SeriesMeta described = meta;
+            QJsonArray rows = columns.rows;
+            QStringList order{QStringLiteral("date")};
+            const bool one_series = columns.keys.isEmpty(); // no row names its series
+            if (one_series) {
+                for (const auto& rv : raw) {
+                    const QJsonObject r = rv.toObject();
+                    rows.append(QJsonObject{{"date", r["date"]}, {"value", r["value"]}});
+                }
+            } else if (rows.isEmpty()) {
+                rows = raw; // two figures for one date and series: shown as they came
+            } else {
+                const QStringList together = columns.pick(wanted);
+                if (!together.isEmpty()) {
+                    described.value_column = together.first();
+                    if (together.size() > 1)
+                        described.chart_columns = together;
+                    order << together;
+                }
+                for (const auto& key : columns.keys)
+                    if (const QString column = columns.names.value(key); !order.contains(column))
+                        order << column;
+            }
+            // Without the dataset's own series the cards would describe any of the others.
+            set_stats_visible(one_series || !described.value_column.isEmpty());
+            set_series_meta(described);
+            display(rows, title, order);
+            LOG_DEBUG("BisPanel", QString("Displayed %1 rows for %2").arg(rows.size()).arg(request_id));
+        });
 }
 
 // ── i18n ──────────────────────────────────────────────────────────────────────

@@ -8,6 +8,8 @@
 #include <QDialog>
 #include <QEvent>
 
+class QDialogButtonBox;
+class QLabel;
 class QListWidget;
 
 namespace fincept::ui {
@@ -15,7 +17,9 @@ namespace fincept::ui {
 class LayoutOpenDialog : public QDialog {
     Q_OBJECT
   public:
-    explicit LayoutOpenDialog(QWidget* parent = nullptr);
+    enum class Purpose { Open, Export };
+
+    explicit LayoutOpenDialog(QWidget* parent = nullptr, Purpose purpose = Purpose::Open);
 
     /// Selected layout id. Null until exec() returns Accepted.
     LayoutId selected_id() const { return selected_id_; }
@@ -30,7 +34,10 @@ class LayoutOpenDialog : public QDialog {
     /// Called from changeEvent() on QEvent::LanguageChange.
     void retranslateUi();
 
+    const Purpose purpose_;
     QListWidget* list_ = nullptr;
+    QLabel* note_ = nullptr; ///< why the list is empty
+    QDialogButtonBox* buttons_ = nullptr;
     LayoutId selected_id_;
 };
 

@@ -1,11 +1,13 @@
 // src/services/portfolio/PortfolioPerformance.cpp — see the header for the rules.
 #include "services/portfolio/PortfolioPerformance.h"
 
+#include <QCoreApplication>
+#include <QHash>
 #include <QMap>
 
 #include <algorithm>
 #include <cmath>
-#include <numeric>
+#include <limits>
 
 namespace fincept::portfolio {
 
@@ -38,25 +40,175 @@ std::optional<double> perf_level_as_of(const QStringList& dates, const QVector<d
     return v;
 }
 
-double perf_mean(const QVector<double>& v) {
-    return v.isEmpty() ? 0.0 : std::accumulate(v.begin(), v.end(), 0.0) / v.size();
+bool perf_weekday(const QDate& d) {
+    return d.dayOfWeek() <= 5;
 }
 
-double perf_sd(const QVector<double>& v) {
-    if (v.size() < 2)
-        return 0.0;
-    const double m = perf_mean(v);
-    double ss = 0;
-    for (double x : v)
-        ss += (x - m) * (x - m);
-    return std::sqrt(ss / (v.size() - 1));
+/// Amounts below this are rounding, in any currency.
+constexpr double kMoneyEps = 1e-9;
+
+/// Return on the book, not capital moving in or out of it.
+bool perf_is_income(const QString& type) {
+    return type == txn::kDividend || type == txn::kInterest || type == txn::kFee || type == txn::kTax;
 }
 
-struct Obs {
-    QDate start; // previous observation (or the base date)
-    QDate end;
-    double ret = 0;
+/// External money of one date.
+struct DayFlows {
+    double in = 0;        // capital paid in
+    double out = 0;       // capital taken out, positive
+    double income = 0;    // dividends and interest paid out, less stand-alone fees and taxes
+    double net = 0;       // Σ of the signed amounts (+ = into the book)
+    bool traded = false;  // a BUY or SELL: the book had prices that day
+    bool unknown = false; // an amount without an FX rate
 };
+
+QMap<QDate, DayFlows> perf_flows_by_day(const QVector<ExternalFlow>& flows) {
+    QMap<QDate, DayFlows> by_day;
+    for (const auto& f : flows) {
+        if (!f.date.isValid())
+            continue;
+        DayFlows& d = by_day[f.date];
+        d.traded = d.traded || f.type == txn::kBuy || f.type == txn::kSell;
+        if (!perf_finite(f.amount_base)) {
+            d.unknown = true;
+            continue;
+        }
+        d.net += f.amount_base;
+        if (perf_is_income(f.type))
+            d.income -= f.amount_base;
+        else if (f.amount_base >= 0)
+            d.in += f.amount_base;
+        else
+            d.out -= f.amount_base;
+    }
+    return by_day;
+}
+
+/// One day of the period between two stored NAVs.
+struct PeriodDay {
+    QDate date;
+    bool trading = false;
+    double open = 0; // what was in the book when the day began
+    double in = 0;
+    double out = 0;
+    double income = 0;
+    /// Money at work that day when the period returned `ret`: a sale of the opening book
+    /// brings in at most what it was worth (gain included), and pays for the purchases first.
+    double capital(double ret) const {
+        const double worth = open > 0 ? open * (1.0 + std::max(0.0, ret)) : 0.0;
+        return open + in - std::min({in, out, worth});
+    }
+};
+
+struct PeriodResult {
+    std::optional<double> ret; // nullopt: undefined
+    QDate from;
+    int days = 0;
+    int idle_days = 0;
+    double net = 0;
+    double unattributed = 0;
+    bool unknown = false;
+    bool estimate = false;
+};
+
+/// The return of (d0, d1] under the rules of the header.
+PeriodResult perf_period(double v0, double v1, const QDate& d0, const QDate& d1, const QMap<QDate, DayFlows>& flows,
+                         const TradingDayFn& trading_day) {
+    PeriodResult out;
+    QVector<PeriodDay> days;
+    double open = std::max(0.0, v0);
+    double carried_income = 0; // of dates that are not days of the period
+    for (QDate d = d0.addDays(1); d <= d1; d = d.addDays(1)) {
+        const DayFlows f = flows.value(d);
+        out.net += f.net;
+        out.unknown = out.unknown || f.unknown;
+        PeriodDay day;
+        day.trading = trading_day(d);
+        if (day.trading || f.traded || d == d1) {
+            day.date = d;
+            day.open = open;
+            day.in = f.in;
+            day.out = f.out;
+            day.income = f.income + carried_income;
+            carried_income = 0;
+            days.append(day);
+        } else {
+            carried_income += f.income;
+        }
+        open = std::max(0.0, open + f.in - f.out);
+    }
+
+    const double pnl = v1 - v0 - out.net;
+    // The capital of a day with both sales and purchases depends on the return itself. Start
+    // with the sales paying for all they can and iterate: it settles at once without such a
+    // day, and after a few steps with one.
+    double ret = std::numeric_limits<double>::infinity();
+    double average = 0;
+    for (int step = 0; step < 60; ++step) {
+        double top = 0, low = 0;
+        for (const auto& d : days)
+            top = std::max(top, d.capital(ret));
+        low = top;
+        double sum = 0;
+        int active = 0, idle = 0;
+        QDate previous = d0;
+        out.from = {};
+        out.days = 0;
+        out.unattributed = 0;
+        bool thin = false;
+        for (const auto& d : days) {
+            const double c = d.capital(ret);
+            if (top > kMoneyEps && c >= top * kPerfThinShare) {
+                if (active == 0)
+                    out.from = previous;
+                ++active;
+                sum += c;
+                low = std::min(low, c);
+                out.days += d.trading ? 1 : 0;
+            } else if (c <= top * kPerfEmptyShare || top <= kMoneyEps) {
+                out.unattributed += d.income;
+                idle += d.trading ? 1 : 0;
+            } else {
+                thin = true;
+            }
+            previous = d.date;
+        }
+        out.idle_days = idle;
+        out.estimate = active > 1 ? (thin || top - low > top * 0.01) : thin;
+        if (active > 0) {
+            average = sum / active;
+        } else if (v0 > kMoneyEps) {
+            // Everything was taken out before the first day of the period opened.
+            average = v0;
+            out.from = d0;
+            out.unattributed = 0;
+        }
+        if (out.unknown) {
+            out.idle_days = 0; // a flow of unknown size: what was invested is not known either
+            out.unattributed = 0;
+            return out;
+        }
+        if (average <= kMoneyEps || !perf_finite(pnl))
+            return out;
+        const double next = (pnl - out.unattributed) / average;
+        const bool settled = std::abs(next - ret) < 1e-13 * std::max(1.0, std::abs(next));
+        ret = next;
+        if (settled)
+            break;
+    }
+    // Losing more than the capital at work takes borrowed money: no return describes it.
+    if (perf_finite(ret) && ret >= -1.0 - 1e-9)
+        out.ret = std::max(-1.0, ret);
+    return out;
+}
+
+/// Trading days in (from, to].
+int perf_trading_days(const QDate& from, const QDate& to, const TradingDayFn& trading_day) {
+    int n = 0;
+    for (QDate d = from.addDays(1); d <= to; d = d.addDays(1))
+        n += trading_day(d) ? 1 : 0;
+    return n;
+}
 
 } // namespace portfolio_perf_detail
 
@@ -123,7 +275,9 @@ QDate perf_window_base_date(PerfWindow w, const QDate& as_of) {
     return {};
 }
 
-QVector<TwrPoint> build_twr(const QVector<PortfolioSnapshot>& snapshots, const QVector<ExternalFlow>& flows) {
+QVector<TwrPoint> build_twr(const QVector<PortfolioSnapshot>& snapshots, const QVector<ExternalFlow>& flows,
+                            const TradingDayFn& is_trading_day) {
+    const TradingDayFn trading_day = is_trading_day ? is_trading_day : TradingDayFn(ppd::perf_weekday);
     // One snapshot per date, ascending (last write for a date wins).
     QMap<QDate, double> nav;
     for (const auto& s : snapshots) {
@@ -131,26 +285,7 @@ QVector<TwrPoint> build_twr(const QVector<PortfolioSnapshot>& snapshots, const Q
         if (d.isValid() && ppd::perf_finite(s.total_value))
             nav.insert(d, s.total_value);
     }
-    // Flows by date: inflows and outflows kept apart (different timing).
-    struct DayFlows {
-        double in = 0;
-        double out = 0; // negative
-        bool unknown = false;
-    };
-    QMap<QDate, DayFlows> by_day;
-    for (const auto& f : flows) {
-        if (!f.date.isValid())
-            continue;
-        DayFlows& df = by_day[f.date];
-        if (!ppd::perf_finite(f.amount_base)) {
-            df.unknown = true;
-            continue;
-        }
-        if (f.amount_base >= 0)
-            df.in += f.amount_base;
-        else
-            df.out += f.amount_base;
-    }
+    const QMap<QDate, ppd::DayFlows> by_day = ppd::perf_flows_by_day(flows);
 
     QVector<TwrPoint> out;
     out.reserve(nav.size());
@@ -168,43 +303,152 @@ QVector<TwrPoint> build_twr(const QVector<PortfolioSnapshot>& snapshots, const Q
             prev_nav = it.value();
             continue;
         }
-        const QDate d0 = prev, d1 = it.key();
-        const double L = static_cast<double>(std::max<qint64>(1, d0.daysTo(d1)));
-        double net = 0, weighted = 0;
-        bool unknown = false;
-        for (auto fit = by_day.upperBound(d0); fit != by_day.end() && fit.key() <= d1; ++fit) {
-            const double days_left = static_cast<double>(fit.key().daysTo(d1));
-            const DayFlows& df = fit.value();
-            unknown = unknown || df.unknown;
-            net += df.in + df.out;
-            weighted += df.in * std::min(1.0, (days_left + 1.0) / L);
-            weighted += df.out * (days_left / L);
-        }
-        p.net_flow = net;
-        const double denom = prev_nav + weighted;
-        if (unknown) {
-            p.valid = false; // a flow of unknown size: the period's return cannot be measured
-        } else if (denom > 1e-9 && ppd::perf_finite(p.nav)) {
-            const double r = (p.nav - prev_nav - net) / denom;
-            if (ppd::perf_finite(r) && r > -1.0 + 1e-12) {
-                p.period_return = r;
-                p.suspect = std::abs(r) > kPerfSuspectReturn;
-                cum = (1.0 + cum) * (1.0 + r) - 1.0;
-            } else {
-                p.valid = false;
-            }
-        } else {
-            p.valid = false; // no capital at risk
+        const ppd::PeriodResult r = ppd::perf_period(prev_nav, p.nav, prev, it.key(), by_day, trading_day);
+        p.net_flow = r.net;
+        p.idle_days = r.idle_days;
+        p.unattributed = r.unattributed;
+        p.flow_unknown = r.unknown;
+        p.valid = r.ret.has_value();
+        if (r.ret) {
+            p.period_return = *r.ret;
+            p.from = r.from;
+            p.days = r.days;
+            p.estimate = r.estimate;
+            p.suspect = std::abs(*r.ret) > kPerfSuspectReturn * std::sqrt(std::max(1, r.days));
+            cum = (1.0 + cum) * (1.0 + *r.ret) - 1.0;
         }
         p.cumulative = cum;
         out.append(p);
-        prev = d1;
+        prev = it.key();
         prev_nav = p.nav;
     }
     return out;
 }
 
-std::optional<double> xirr(const QVector<QPair<QDate, double>>& flows_in) {
+QVector<PortfolioSnapshot> nav_from_inception(const QVector<PortfolioSnapshot>& snapshots,
+                                              const QVector<ExternalFlow>& flows, const TradingDayFn& is_trading_day) {
+    QDate first;
+    for (const auto& f : flows) {
+        const bool pays_in = !ppd::perf_is_income(f.type) && !(ppd::perf_finite(f.amount_base) && f.amount_base <= 0);
+        if (pays_in && f.date.isValid() && (!first.isValid() || f.date < first))
+            first = f.date;
+    }
+    if (!first.isValid())
+        return snapshots;
+    QDate base = first.addDays(-1);
+    for (int i = 0; i < 10 && !(is_trading_day ? is_trading_day(base) : ppd::perf_weekday(base)); ++i)
+        base = base.addDays(-1);
+    QVector<PortfolioSnapshot> out;
+    out.reserve(snapshots.size() + 1);
+    PortfolioSnapshot empty_book;
+    empty_book.snapshot_date = base.toString(Qt::ISODate);
+    if (!snapshots.isEmpty())
+        empty_book.portfolio_id = snapshots.first().portfolio_id;
+    out.append(empty_book);
+    for (const auto& s : snapshots) {
+        if (ppd::perf_date(s.snapshot_date) >= first)
+            out.append(s);
+    }
+    return out;
+}
+
+PerfMoments perf_moments(const PerfObservation* obs, int n, double floor_per_day) {
+    PerfMoments m;
+    if (n <= 0)
+        return m;
+    double sum = 0, days = 0;
+    for (int i = 0; i < n; ++i) {
+        sum += obs[i].ret;
+        days += std::max(1, obs[i].days);
+    }
+    m.mean = sum / days;
+    double ss = 0, below = 0;
+    for (int i = 0; i < n; ++i) {
+        const double k = std::max(1, obs[i].days);
+        const double dev = obs[i].ret - k * m.mean;
+        const double shortfall = std::min(obs[i].ret - k * floor_per_day, 0.0);
+        ss += dev * dev / k;
+        below += shortfall * shortfall / k;
+    }
+    m.sd = n > 1 ? std::sqrt(ss / (n - 1)) : 0.0;
+    m.downside = std::sqrt(below / n);
+    return m;
+}
+
+std::optional<LevelStats> level_stats(const QStringList& dates, const QVector<double>& levels, const QDate& from,
+                                      double risk_free, double periods_per_year) {
+    LevelStats out;
+    double first = 0, last = 0, peak = 0;
+    QVector<double> rets;
+    const qsizetype n = std::min(dates.size(), levels.size());
+    for (qsizetype i = 0; i < n; ++i) {
+        const QDate d = ppd::perf_date(dates[i]);
+        const double v = levels[i];
+        if (!d.isValid() || !ppd::perf_finite(v) || v <= 0 || (from.isValid() && d < from))
+            continue;
+        if (!out.start.isValid()) {
+            out.start = d;
+            first = peak = v;
+        } else {
+            rets.append(v / last - 1.0);
+            peak = std::max(peak, v);
+            out.max_drawdown = std::min(out.max_drawdown, v / peak - 1.0);
+        }
+        last = v;
+        out.end = d;
+    }
+    if (rets.size() < 2 || !(periods_per_year > 0))
+        return std::nullopt;
+    out.total_return = last / first - 1.0;
+    const qint64 span = out.start.daysTo(out.end);
+    if (span >= kLevelMinCagrDays)
+        out.cagr = std::pow(last / first, 365.25 / static_cast<double>(span)) - 1.0;
+    double mean = 0, ss = 0;
+    for (const double r : rets)
+        mean += r;
+    mean /= static_cast<double>(rets.size());
+    for (const double r : rets)
+        ss += (r - mean) * (r - mean);
+    const double sd = std::sqrt(ss / static_cast<double>(rets.size() - 1));
+    out.volatility = sd * std::sqrt(periods_per_year);
+    if (sd > 1e-12)
+        out.sharpe =
+            (mean - (std::pow(1.0 + risk_free, 1.0 / periods_per_year) - 1.0)) / sd * std::sqrt(periods_per_year);
+    return out;
+}
+
+std::optional<double> perf_beta(const PerfObservation* obs, const double* benchmark, int n, int min_pairs) {
+    double sum_p = 0, sum_b = 0, days = 0;
+    int pairs = 0;
+    for (int i = 0; i < n; ++i) {
+        if (!ppd::perf_finite(benchmark[i]))
+            continue;
+        sum_p += obs[i].ret;
+        sum_b += benchmark[i];
+        days += std::max(1, obs[i].days);
+        ++pairs;
+    }
+    if (pairs < std::max(2, min_pairs))
+        return std::nullopt;
+    double cov = 0, var = 0;
+    for (int i = 0; i < n; ++i) {
+        if (!ppd::perf_finite(benchmark[i]))
+            continue;
+        const double k = std::max(1, obs[i].days);
+        const double p = obs[i].ret - k * sum_p / days;
+        const double b = benchmark[i] - k * sum_b / days;
+        cov += p * b / k;
+        var += b * b / k;
+    }
+    if (var <= 1e-14)
+        return std::nullopt;
+    return cov / var;
+}
+
+namespace portfolio_perf_detail {
+
+/// Rate at which the flows discount to 0, compounding once per `unit_days` calendar days.
+std::optional<double> perf_irr(const QVector<QPair<QDate, double>>& flows_in, double unit_days) {
     QVector<QPair<QDate, double>> flows;
     for (const auto& f : flows_in)
         if (f.first.isValid() && ppd::perf_finite(f.second) && std::abs(f.second) > 0)
@@ -224,13 +468,13 @@ std::optional<double> xirr(const QVector<QPair<QDate, double>>& flows_in) {
     auto npv = [&](double r) {
         double s = 0;
         for (const auto& f : flows)
-            s += f.second / std::pow(1.0 + r, t0.daysTo(f.first) / 365.25);
+            s += f.second / std::pow(1.0 + r, t0.daysTo(f.first) / unit_days);
         return s;
     };
     auto dnpv = [&](double r) {
         double s = 0;
         for (const auto& f : flows) {
-            const double t = t0.daysTo(f.first) / 365.25;
+            const double t = t0.daysTo(f.first) / unit_days;
             s += -t * f.second / std::pow(1.0 + r, t + 1.0);
         }
         return s;
@@ -276,23 +520,39 @@ std::optional<double> xirr(const QVector<QPair<QDate, double>>& flows_in) {
     return 0.5 * (lo + hi);
 }
 
+} // namespace portfolio_perf_detail
+
+std::optional<double> xirr(const QVector<QPair<QDate, double>>& flows) {
+    return ppd::perf_irr(flows, 365.25);
+}
+
 void compute_realised_metrics(const PerfInputs& in, ComputedMetrics& m) {
     m.window = perf_window_key(in.window);
     m.periods_per_year = in.periods_per_year > 0 ? in.periods_per_year : 252.0;
     m.calendar = in.calendar_id;
     const double ppy = m.periods_per_year;
-    auto is_obs_day = in.is_trading_day ? in.is_trading_day : [](const QDate& d) { return d.dayOfWeek() <= 5; };
+    // The calendar is asked about the same dates over and over: remember its answers.
+    QHash<QDate, bool> known_days;
+    const TradingDayFn is_obs_day = [&in, &known_days](const QDate& d) {
+        const auto it = known_days.constFind(d);
+        if (it != known_days.constEnd())
+            return *it;
+        const bool trading = in.is_trading_day ? in.is_trading_day(d) : ppd::perf_weekday(d);
+        known_days.insert(d, trading);
+        return trading;
+    };
 
-    const QVector<TwrPoint> all = build_twr(in.snapshots, in.flows);
+    const QVector<TwrPoint> all =
+        build_twr(in.from_inception ? nav_from_inception(in.snapshots, in.flows, is_obs_day) : in.snapshots, in.flows,
+                  is_obs_day);
     if (all.isEmpty())
         return;
     const QDate last_date = ppd::perf_date(all.last().date);
     const QDate as_of = in.as_of.isValid() ? std::min(in.as_of, last_date) : last_date;
     const QDate base_date = perf_window_base_date(in.window, as_of);
 
-    // Base point: last snapshot on/before base_date; otherwise the first one.
+    // Base point: last stored day on/before base_date; otherwise the first one.
     int base_idx = 0;
-    bool truncated = false;
     if (base_date.isValid()) {
         int found = -1;
         for (int i = 0; i < all.size(); ++i) {
@@ -301,59 +561,80 @@ void compute_realised_metrics(const PerfInputs& in, ComputedMetrics& m) {
             else
                 break;
         }
-        if (found >= 0) {
-            base_idx = found;
+        if (found < 0) {
+            m.notes << QCoreApplication::translate("PortfolioPerformance",
+                                                   "History starts %1: shorter than the %2 window")
+                           .arg(all.first().date, m.window);
         } else {
-            truncated = true;
+            base_idx = found;
+            // A base point well before the window's start would count older returns into it: take
+            // the stored day nearest to the start, and say so. An empty book has no such gap.
+            const int early = all[found].nav > ppd::kMoneyEps
+                                  ? ppd::perf_trading_days(ppd::perf_date(all[found].date), base_date, is_obs_day)
+                                  : 0;
+            if (early > kPerfMaxBaseDrift) {
+                if (found + 1 < all.size() &&
+                    ppd::perf_trading_days(base_date, ppd::perf_date(all[found + 1].date), is_obs_day) < early)
+                    base_idx = found + 1;
+                m.notes << QCoreApplication::translate("PortfolioPerformance",
+                                                       "No value is stored for %1, the start of the %2 window: it is "
+                                                       "measured from %3")
+                               .arg(base_date.toString(Qt::ISODate), m.window, all[base_idx].date);
+            }
         }
     }
-    int end_idx = all.size() - 1;
+    int end_idx = static_cast<int>(all.size()) - 1;
     while (end_idx > base_idx && ppd::perf_date(all[end_idx].date) > as_of)
         --end_idx;
-    if (truncated)
-        m.notes << QStringLiteral("History starts %1 — shorter than the %2 window").arg(all[base_idx].date, m.window);
 
     // Window series, cumulative rebased to the base point.
     QVector<TwrPoint> win;
-    double cum = 0;
+    double cum = 0, unattributed = 0;
+    int unknown_fx = 0, unmeasured = 0, estimates = 0;
+    qint64 invested_days = 0; // calendar days with money at work, for annualising
+    QDate start;              // close the first return of the window is measured from
+    QString lost_on;
     for (int i = base_idx; i <= end_idx; ++i) {
         TwrPoint p = all[i];
         if (i == base_idx) {
-            p.valid = false;
-            p.period_return = 0;
-            p.net_flow = 0;
-        } else if (p.valid) {
+            TwrPoint base; // carries no return, whatever came before the window
+            base.date = p.date;
+            base.nav = p.nav;
+            base.valid = false;
+            win.append(base);
+            continue;
+        }
+        if (p.valid) {
             cum = (1.0 + cum) * (1.0 + p.period_return) - 1.0;
+            if (!start.isValid())
+                start = p.from;
+            invested_days += p.from.daysTo(ppd::perf_date(p.date));
+            m.perf_suspect += p.suspect ? 1 : 0;
+            estimates += p.estimate ? 1 : 0;
+            if (p.period_return <= -1.0 && lost_on.isEmpty())
+                lost_on = p.date;
+        } else {
+            ++m.perf_excluded;
+            if (p.flow_unknown)
+                ++unknown_fx;
+            else if (p.nav > ppd::kMoneyEps || win.last().nav > ppd::kMoneyEps)
+                ++unmeasured;
         }
+        m.perf_idle_days += p.idle_days;
+        unattributed += p.unattributed;
         p.cumulative = cum;
-        if (i > base_idx) {
-            if (!p.valid)
-                ++m.perf_excluded;
-            if (p.valid && p.suspect)
-                ++m.perf_suspect;
-        }
         win.append(p);
     }
     m.twr_series = win;
-    if (win.isEmpty())
-        return;
-    m.perf_start = win.first().date;
+    const QDate d0 = ppd::perf_date(win.first().date);
+    const QDate d1 = ppd::perf_date(win.last().date);
+    m.perf_start = (start.isValid() ? start : d0).toString(Qt::ISODate);
     m.perf_end = win.last().date;
-    if (m.perf_suspect > 0)
-        m.notes << QStringLiteral("%1 period(s) moved more than 25 % — kept; check for unrecorded deposits, "
-                                  "withdrawals or bad prices")
-                       .arg(m.perf_suspect);
-    if (m.perf_excluded > 0)
-        m.notes << QStringLiteral("%1 period(s) had no capital at risk or a flow of unknown FX — return undefined")
-                       .arg(m.perf_excluded);
 
     // ── Compound the periods onto the calendar's trading days ────────────────
-    QVector<ppd::Obs> obs;
+    QVector<PerfObservation> obs;
+    int longest = 1;
     {
-        QDate obs_start = ppd::perf_date(win.first().date);
-        QDate pending_end;
-        double pending = 0;
-        bool have_pending = false;
         auto next_obs_day = [&is_obs_day](QDate d) {
             for (int k = 0; k < 10 && !is_obs_day(d); ++k)
                 d = d.addDays(1);
@@ -364,105 +645,161 @@ void compute_realised_metrics(const PerfInputs& in, ComputedMetrics& m) {
             if (!p.valid)
                 continue;
             const QDate od = next_obs_day(ppd::perf_date(p.date));
-            if (have_pending && od != pending_end) {
-                obs.append({obs_start, pending_end, pending});
-                obs_start = pending_end;
-                pending = 0;
-                have_pending = false;
+            if (!obs.isEmpty() && obs.last().end == od) {
+                PerfObservation& o = obs.last();
+                o.ret = (1.0 + o.ret) * (1.0 + p.period_return) - 1.0;
+                o.days += p.days;
+            } else {
+                PerfObservation o;
+                o.start = p.from;
+                o.end = od;
+                o.ret = p.period_return;
+                o.days = p.days;
+                obs.append(o);
             }
-            pending = (1.0 + pending) * (1.0 + p.period_return) - 1.0;
-            pending_end = od;
-            have_pending = true;
         }
-        if (have_pending)
-            obs.append({obs_start, pending_end, pending});
+        for (auto& o : obs) {
+            o.days = std::max(1, o.days);
+            m.perf_multi_day += o.days > 1 ? 1 : 0;
+            longest = std::max(longest, o.days);
+        }
     }
     const int n = static_cast<int>(obs.size());
+    m.observations = obs;
     m.perf_observations = n;
 
-    QVector<double> rets;
-    rets.reserve(n);
-    for (const auto& o : obs)
-        rets.append(o.ret);
+    // ── What the reader must know about the figures ──────────────────────────
+    if (!lost_on.isEmpty())
+        m.notes << QCoreApplication::translate("PortfolioPerformance",
+                                               "The book lost its whole value on %1: the time-weighted return is "
+                                               "-100 % from then on. The money-weighted return and windows that start "
+                                               "later show what came after.")
+                       .arg(lost_on);
+    if (m.perf_suspect > 0)
+        m.notes << QCoreApplication::translate("PortfolioPerformance",
+                                               "%n period(s) moved more than 25 % a day: kept, but check for "
+                                               "unrecorded deposits, withdrawals or bad prices",
+                                               nullptr, m.perf_suspect);
+    if (unknown_fx > 0)
+        m.notes << QCoreApplication::translate("PortfolioPerformance",
+                                               "%n period(s) contain a flow without an FX rate: their return is not "
+                                               "known and is left out",
+                                               nullptr, unknown_fx);
+    if (unmeasured > 0)
+        m.notes << QCoreApplication::translate("PortfolioPerformance",
+                                               "%n period(s) have no measurable return (value without a recorded "
+                                               "purchase, or a loss larger than the money invested) and are left out",
+                                               nullptr, unmeasured);
+    if (m.perf_idle_days > 0)
+        m.notes << QCoreApplication::translate("PortfolioPerformance",
+                                               "Nothing was invested on %n trading day(s) of the window: they are left "
+                                               "out, and annualised figures cover the invested time only",
+                                               nullptr, m.perf_idle_days);
+    if (estimates > 0)
+        m.notes << QCoreApplication::translate("PortfolioPerformance",
+                                               "%n period(s) span several trading days in which money moved in or out: "
+                                               "their return is an estimate, no value is stored for those days",
+                                               nullptr, estimates);
+    if (longest > 5 || m.perf_multi_day * 10 > n)
+        m.notes << QCoreApplication::translate("PortfolioPerformance",
+                                               "%1 of %2 observations cover several trading days (up to %3) because no "
+                                               "value is stored in between: volatility, Sharpe and beta allow for it, "
+                                               "falls inside those spans are not seen")
+                       .arg(m.perf_multi_day)
+                       .arg(n)
+                       .arg(longest);
+    if (std::abs(unattributed) >= 0.005)
+        m.notes << QCoreApplication::translate("PortfolioPerformance",
+                                               "Income or costs of %1 fell on days with nothing invested: they are in "
+                                               "the money-weighted return, not in the time-weighted one")
+                       .arg(QString::number(unattributed, 'f', 2));
 
-    const QDate d0 = ppd::perf_date(win.first().date);
-    const QDate d1 = ppd::perf_date(win.last().date);
-    const qint64 span_days = (d0.isValid() && d1.isValid()) ? d0.daysTo(d1) : 0;
-    const double years = span_days / 365.25;
-
-    if (win.size() >= 2) {
-        m.total_return = win.last().cumulative * 100.0;
-        if (span_days >= kPerfMinAnnualiseDays && years > 0)
-            m.annualized_return = (std::pow(1.0 + win.last().cumulative, 1.0 / years) - 1.0) * 100.0;
+    // ── Total and annualised return ──────────────────────────────────────────
+    if (start.isValid()) {
+        m.total_return = cum * 100.0;
+        if (invested_days >= kPerfMinAnnualiseDays)
+            m.annualized_return = (std::pow(1.0 + cum, 365.25 / static_cast<double>(invested_days)) - 1.0) * 100.0;
     }
 
     if (n >= kPerfMinDrawdownObservations) {
         double idx = 1.0, peak = 1.0, mdd = 0.0;
-        int wins = 0;
-        double best = rets.first(), worst = rets.first();
-        for (double r : rets) {
-            idx *= (1.0 + r);
+        int single = 0, wins = 0;
+        double best = 0, worst = 0;
+        for (const auto& o : obs) {
+            idx *= (1.0 + o.ret);
             peak = std::max(peak, idx);
             mdd = std::min(mdd, idx / peak - 1.0);
-            if (r > 0.0)
-                ++wins;
-            best = std::max(best, r);
-            worst = std::min(worst, r);
+            if (o.days > 1)
+                continue; // "best" / "worst" / "share of days up" compare single days
+            best = single == 0 ? o.ret : std::max(best, o.ret);
+            worst = single == 0 ? o.ret : std::min(worst, o.ret);
+            wins += o.ret > 0.0 ? 1 : 0;
+            ++single;
         }
         m.max_drawdown = mdd * 100.0;
         m.current_drawdown = (idx / peak - 1.0) * 100.0;
-        m.win_rate = 100.0 * wins / n;
-        m.best_period = best * 100.0;
-        m.worst_period = worst * 100.0;
+        if (single >= kPerfMinDrawdownObservations) {
+            m.win_rate = 100.0 * wins / single;
+            m.best_period = best * 100.0;
+            m.worst_period = worst * 100.0;
+        }
     }
 
     const double rf_p = std::pow(1.0 + in.risk_free, 1.0 / ppy) - 1.0;
     if (n >= kPerfMinObservations) {
-        const double mean = ppd::perf_mean(rets);
-        const double sd = ppd::perf_sd(rets);
-        m.realised_volatility = sd * std::sqrt(ppy) * 100.0;
-        if (sd > 1e-12)
-            m.sharpe = (mean - rf_p) / sd * std::sqrt(ppy);
-        double dss = 0;
-        for (double r : rets) {
-            const double shortfall = std::min(r - rf_p, 0.0);
-            dss += shortfall * shortfall;
-        }
-        const double dd = std::sqrt(dss / n);
-        if (dd > 1e-12)
-            m.sortino = (mean - rf_p) / dd * std::sqrt(ppy);
+        const PerfMoments pm = perf_moments(obs.constData(), n, rf_p);
+        m.realised_volatility = pm.sd * std::sqrt(ppy) * 100.0;
+        if (pm.sd > 1e-12)
+            m.sharpe = (pm.mean - rf_p) / pm.sd * std::sqrt(ppy);
+        if (pm.downside > 1e-12)
+            m.sortino = (pm.mean - rf_p) / pm.downside * std::sqrt(ppy);
         if (m.annualized_return && m.max_drawdown && *m.max_drawdown < -0.1)
             m.calmar = *m.annualized_return / std::abs(*m.max_drawdown);
     }
 
     // ── Benchmark-relative, same observations ─────────────────────────────────
     if (n >= 2 && in.benchmark_dates.size() >= 2 && in.benchmark_dates.size() == in.benchmark_levels.size()) {
-        QVector<double> pr, br;
+        QVector<PerfObservation> po;
+        QVector<double> br;
+        double sum_p = 0, sum_b = 0, days = 0;
         for (const auto& o : obs) {
             const auto b0 = ppd::perf_level_as_of(in.benchmark_dates, in.benchmark_levels, o.start);
             const auto b1 = ppd::perf_level_as_of(in.benchmark_dates, in.benchmark_levels, o.end);
             if (!b0 || !b1)
                 continue;
-            pr.append(o.ret);
+            po.append(o);
             br.append(*b1 / *b0 - 1.0);
+            sum_p += o.ret;
+            sum_b += br.last();
+            days += o.days;
         }
-        const int mc = static_cast<int>(pr.size());
+        const int mc = static_cast<int>(po.size());
         if (mc >= 2) {
             double grow_p = 1.0, grow_b = 1.0;
             for (int i = 0; i < mc; ++i) {
-                grow_p *= 1.0 + pr[i];
+                grow_p *= 1.0 + po[i].ret;
                 grow_b *= 1.0 + br[i];
             }
             m.benchmark_return = (grow_b - 1.0) * 100.0;
             m.excess_return = (grow_p - grow_b) * 100.0;
+            if (mc < n)
+                m.notes << QCoreApplication::translate("PortfolioPerformance",
+                                                       "Benchmark figures cover %1 of %2 observations: there is no "
+                                                       "benchmark price for the others")
+                               .arg(mc)
+                               .arg(n);
         }
         if (mc >= kPerfMinObservations) {
-            const double pm = ppd::perf_mean(pr), bm = ppd::perf_mean(br);
-            double cov = 0, var_b = 0, var_p = 0;
+            const double pm = sum_p / days, bm = sum_b / days; // per trading day
+            double cov = 0, var_b = 0, var_p = 0, active = 0;
             for (int i = 0; i < mc; ++i) {
-                cov += (pr[i] - pm) * (br[i] - bm);
-                var_b += (br[i] - bm) * (br[i] - bm);
-                var_p += (pr[i] - pm) * (pr[i] - pm);
+                const double k = po[i].days;
+                const double dp = po[i].ret - k * pm;
+                const double db = br[i] - k * bm;
+                cov += dp * db / k;
+                var_b += db * db / k;
+                var_p += dp * dp / k;
+                active += (dp - db) * (dp - db) / k;
             }
             if (var_b > 1e-14) {
                 const double beta = cov / var_b;
@@ -473,35 +810,27 @@ void compute_realised_metrics(const PerfInputs& in, ComputedMetrics& m) {
                 if (std::abs(beta) > 0.1)
                     m.treynor = (pm - rf_p) * ppy / beta * 100.0;
             }
-            double am = 0.0;
-            for (int i = 0; i < mc; ++i)
-                am += pr[i] - br[i];
-            am /= mc;
-            double ass = 0.0;
-            for (int i = 0; i < mc; ++i) {
-                const double d = (pr[i] - br[i]) - am;
-                ass += d * d;
-            }
-            const double te = std::sqrt(ass / (mc - 1)) * std::sqrt(ppy);
+            const double te = std::sqrt(active / (mc - 1)) * std::sqrt(ppy);
             if (te > 1e-9) {
                 m.tracking_error = te * 100.0;
-                m.information_ratio = am * ppy / te;
+                m.information_ratio = (pm - bm) * ppy / te;
             }
-            // Capture ratios on geometric means of the up / down benchmark periods.
+            // Capture ratios on the geometric mean per trading day of the benchmark's up / down periods.
             auto capture = [&](bool up) -> std::optional<double> {
-                double gp = 1.0, gb = 1.0;
-                int k = 0;
+                double gp = 1.0, gb = 1.0, span = 0;
+                int count = 0;
                 for (int i = 0; i < mc; ++i) {
                     if ((up && br[i] > 0) || (!up && br[i] < 0)) {
-                        gp *= 1.0 + pr[i];
+                        gp *= 1.0 + po[i].ret;
                         gb *= 1.0 + br[i];
-                        ++k;
+                        span += po[i].days;
+                        ++count;
                     }
                 }
-                if (k < 3 || gp <= 0 || gb <= 0)
+                if (count < 3 || gp <= 0 || gb <= 0)
                     return std::nullopt;
-                const double mp = std::pow(gp, 1.0 / k) - 1.0;
-                const double mb = std::pow(gb, 1.0 / k) - 1.0;
+                const double mp = std::pow(gp, 1.0 / span) - 1.0;
+                const double mb = std::pow(gb, 1.0 / span) - 1.0;
                 if (std::abs(mb) < 1e-12)
                     return std::nullopt;
                 return mp / mb * 100.0;
@@ -514,9 +843,8 @@ void compute_realised_metrics(const PerfInputs& in, ComputedMetrics& m) {
     // ── Money-weighted return over the window ─────────────────────────────────
     {
         QVector<QPair<QDate, double>> cf;
-        const double v_start = win.first().nav;
-        if (v_start > 0)
-            cf.append({d0, -v_start});
+        if (win.first().nav > 0)
+            cf.append({d0, -win.first().nav});
         bool unknown = false;
         for (const auto& f : in.flows) {
             if (!f.date.isValid() || f.date <= d0 || f.date > d1)
@@ -527,17 +855,34 @@ void compute_realised_metrics(const PerfInputs& in, ComputedMetrics& m) {
             }
             cf.append({f.date, -f.amount_base});
         }
-        if (!unknown && ppd::perf_finite(win.last().nav))
-            cf.append({d1, win.last().nav});
-        if (!unknown && span_days > 0) {
-            if (auto irr = xirr(cf)) {
-                m.mwr_period = (std::pow(1.0 + *irr, span_days / 365.25) - 1.0) * 100.0;
-                if (span_days >= kPerfMinAnnualiseDays)
-                    m.mwr = *irr * 100.0;
+        cf.append({d1, win.last().nav});
+        // Calendar days the money was in the book. The rate below is earned only while it is:
+        // compounding it over the empty weeks as well would turn 2 % made in a day into 100 %.
+        qint64 money_days = 0;
+        for (int i = 1; i < win.size(); ++i) {
+            const QDate from = ppd::perf_date(win[i - 1].date), to = ppd::perf_date(win[i].date);
+            if (win[i - 1].nav > ppd::kMoneyEps) {
+                money_days += from.daysTo(to);
+                continue;
+            }
+            QDate paid_in;
+            for (const auto& f : in.flows)
+                if (f.date > from && f.date <= to && f.amount_base > 0 && (!paid_in.isValid() || f.date < paid_in))
+                    paid_in = f.date;
+            if (paid_in.isValid())
+                money_days += paid_in.daysTo(to);
+        }
+        if (!unknown && money_days > 0) {
+            if (const auto r = ppd::perf_irr(cf, static_cast<double>(money_days))) {
+                m.mwr_period = *r * 100.0;
+                if (money_days >= kPerfMinAnnualiseDays)
+                    m.mwr = (std::pow(1.0 + *r, 365.25 / static_cast<double>(money_days)) - 1.0) * 100.0;
             }
         }
         if (unknown)
-            m.notes << QStringLiteral("Money-weighted return not computed: a flow in the window has no FX rate");
+            m.notes << QCoreApplication::translate("PortfolioPerformance",
+                                                   "Money-weighted return not computed: a flow in the window has no FX "
+                                                   "rate");
     }
 }
 

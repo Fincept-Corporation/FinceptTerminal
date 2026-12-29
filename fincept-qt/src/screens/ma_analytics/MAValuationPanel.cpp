@@ -2,16 +2,17 @@
 // Method definition split from MAModulePanel.cpp; class declaration in
 // MAModulePanel.h is unchanged.
 
+#include "core/market/MarketProfile.h"
 #include "screens/ma_analytics/MAModulePanel.h"
 #include "screens/ma_analytics/MaDealGrid.h"
 #include "services/instruments/InstrumentResolver.h"
 #include "services/ma_analytics/MAAnalyticsService.h"
+#include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/AutoLoadPane.h"
 #include "ui/widgets/symbol/SymbolSearchBox.h"
 
 #include <QComboBox>
-#include <QRegularExpression>
 #include <QDoubleSpinBox>
 #include <QHBoxLayout>
 #include <QJsonArray>
@@ -20,6 +21,7 @@
 #include <QJsonParseError>
 #include <QLabel>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QTextEdit>
@@ -31,6 +33,38 @@ using namespace fincept::services::ma;
 namespace fincept::screens {
 
 using namespace fincept::services::ma;
+
+namespace {
+
+/// A sentence that explains the form below it.
+QLabel* ma_val_hint(const QString& text, QWidget* parent) {
+    auto* l = new QLabel(text, parent);
+    l->setWordWrap(true);
+    l->setStyleSheet(QString("color:%1; font-size:%2px; font-family:%3;")
+                         .arg(ui::colors::TEXT_SECONDARY())
+                         .arg(ui::fonts::SMALL.get())
+                         .arg(ui::fonts::DATA_FAMILY));
+    return l;
+}
+
+/// A heading over a group of inputs, in the module's colour.
+QLabel* ma_val_heading(const QString& text, const QColor& color, QWidget* parent) {
+    auto* l = new QLabel(text, parent);
+    l->setStyleSheet(QString("color:%1; font-size:%2px; font-weight:700; letter-spacing:1px;")
+                         .arg(ui::colors::legible(color))
+                         .arg(ui::fonts::px(-3)));
+    return l;
+}
+
+/// The large caps after the sample target, until SUGGEST PEERS finds the industry's own.
+QString ma_sample_peers() {
+    QStringList list =
+        core::market::home_symbol_list(QStringLiteral("AAPL,MSFT,GOOGL,AMZN,META")).split(QLatin1Char(','));
+    list.removeFirst();
+    return list.join(QLatin1Char(','));
+}
+
+} // namespace
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // MODULE 1: VALUATION TOOLKIT
@@ -58,7 +92,7 @@ QWidget* MAModulePanel::build_valuation_panel() {
         double_inputs_["dcf_ebit"] = dcf_ebit;
         dcf_vl->addWidget(build_input_row(tr("EBIT") + " ($)", dcf_ebit, dcf));
 
-        auto* dcf_tax = make_double_spin(0, 100, 21, 1, "%", dcf);
+        auto* dcf_tax = make_double_spin(0, 100, ma_home_tax_pct(), 1, "%", dcf);
         double_inputs_["dcf_tax"] = dcf_tax;
         dcf_vl->addWidget(build_input_row(tr("Tax Rate"), dcf_tax, dcf));
 
@@ -97,11 +131,7 @@ QWidget* MAModulePanel::build_valuation_panel() {
         // The model's drivers, shown instead of assumed (the defaults are the values the model used to apply
         // silently: 5% growth fading to the terminal rate over 5 years, a 5.5% equity risk premium, no D&A,
         // capex or working-capital change).
-        auto* drivers = new QLabel(tr("FORECAST DRIVERS"), dcf);
-        drivers->setStyleSheet(QString("color:%1; font-size:%2px; font-weight:700; letter-spacing:1px;")
-                                   .arg(ui::colors::legible(module_.color))
-                                   .arg(ui::fonts::px(-3)));
-        dcf_vl->addWidget(drivers);
+        dcf_vl->addWidget(ma_val_heading(tr("FORECAST DRIVERS"), module_.color, dcf));
         auto* dcf_growth = make_double_spin(-50, 100, 5, 1, "%", dcf);
         dcf_growth->setToolTip(tr("Free-cash-flow growth in year 1, fading in a straight line to the terminal "
                                   "growth by the last projected year"));
@@ -123,9 +153,7 @@ QWidget* MAModulePanel::build_valuation_panel() {
         double_inputs_["dcf_nwc"] = dcf_nwc;
         dcf_vl->addWidget(build_input_row(tr("Increase in Working Capital") + " ($)", dcf_nwc, dcf));
 
-        auto* sens = new QLabel(tr("SENSITIVITY GRID"), dcf);
-        sens->setStyleSheet(drivers->styleSheet());
-        dcf_vl->addWidget(sens);
+        dcf_vl->addWidget(ma_val_heading(tr("SENSITIVITY GRID"), module_.color, dcf));
         auto* sens_w = make_double_spin(0.1, 5, 1, 2, "%", dcf);
         double_inputs_["dcf_sens_wacc_step"] = sens_w;
         dcf_vl->addWidget(build_input_row(tr("WACC Step"), sens_w, dcf));
@@ -229,6 +257,11 @@ QWidget* MAModulePanel::build_valuation_panel() {
         lbof_vl->setContentsMargins(12, 12, 12, 12);
         lbof_vl->setSpacing(8);
 
+        lbof_vl->addWidget(
+            ma_val_hint(tr("The debt and its interest rates are those of the LBO Returns tab; the equity is "
+                           "the entry price less that debt."),
+                        lbo_full));
+
         auto* lbof_ebitda = make_double_spin(0, 1e15, 200e6, 0, "", lbo_full);
         double_inputs_["lbof_ebitda"] = lbof_ebitda;
         lbof_vl->addWidget(build_input_row(tr("EBITDA") + " ($)", lbof_ebitda, lbo_full));
@@ -253,6 +286,33 @@ QWidget* MAModulePanel::build_valuation_panel() {
         int_inputs_["lbof_years"] = lbof_years;
         lbof_vl->addWidget(build_input_row(tr("Hold Period (yrs)"), lbof_years, lbo_full));
 
+        // The defaults are the values the model used to apply without showing them.
+        lbof_vl->addWidget(ma_val_heading(tr("FORECAST DRIVERS"), module_.color, lbo_full));
+        auto* lbof_da = make_double_spin(0, 100, 3, 1, "%", lbo_full);
+        lbof_da->setToolTip(
+            tr("Depreciation and amortisation as a share of revenue. It lowers the tax, not the cash."));
+        double_inputs_["lbof_da"] = lbof_da;
+        lbof_vl->addWidget(build_input_row(tr("Depreciation % of Revenue"), lbof_da, lbo_full));
+
+        auto* lbof_capex = make_double_spin(0, 100, 3, 1, "%", lbo_full);
+        lbof_capex->setToolTip(tr("Capital expenditure as a share of revenue"));
+        double_inputs_["lbof_capex"] = lbof_capex;
+        lbof_vl->addWidget(build_input_row(tr("Capex % of Revenue"), lbof_capex, lbo_full));
+
+        auto* lbof_nwc = make_double_spin(-100, 100, 5, 1, "%", lbo_full);
+        lbof_nwc->setToolTip(tr("Working capital that each year's growth ties up, as a share of the revenue added"));
+        double_inputs_["lbof_nwc"] = lbof_nwc;
+        lbof_vl->addWidget(build_input_row(tr("Working Capital % of Growth"), lbof_nwc, lbo_full));
+
+        auto* lbof_tax = make_double_spin(0, 100, ma_home_tax_pct(), 1, "%", lbo_full);
+        double_inputs_["lbof_tax"] = lbof_tax;
+        lbof_vl->addWidget(build_input_row(tr("Tax Rate"), lbof_tax, lbo_full));
+
+        auto* lbof_hurdle = make_double_spin(0, 200, 20, 1, "%", lbo_full);
+        lbof_hurdle->setToolTip(tr("The return the result is compared with"));
+        double_inputs_["lbof_hurdle"] = lbof_hurdle;
+        lbof_vl->addWidget(build_input_row(tr("Target IRR"), lbof_hurdle, lbo_full));
+
         auto* lbof_run = make_run_button(tr("BUILD LBO MODEL"), lbo_full);
         connect(lbof_run, &QPushButton::clicked, this, [this]() {
             status_label_->setText(tr("Building LBO Model..."));
@@ -267,6 +327,11 @@ QWidget* MAModulePanel::build_valuation_panel() {
             params["senior_rate"] = double_inputs_["lbo_sr_rate"]->value() / 100.0;
             params["sub_debt"] = double_inputs_["lbo_sub_debt"]->value();
             params["sub_rate"] = double_inputs_["lbo_sub_rate"]->value() / 100.0;
+            params["da_pct_revenue"] = double_inputs_["lbof_da"]->value() / 100.0;
+            params["capex_pct_revenue"] = double_inputs_["lbof_capex"]->value() / 100.0;
+            params["nwc_pct_revenue"] = double_inputs_["lbof_nwc"]->value() / 100.0;
+            params["tax_rate"] = double_inputs_["lbof_tax"]->value() / 100.0;
+            params["hurdle_irr"] = double_inputs_["lbof_hurdle"]->value() / 100.0;
             MAAnalyticsService::instance().build_lbo_model(params);
         });
         lbof_vl->addWidget(lbof_run);
@@ -278,6 +343,11 @@ QWidget* MAModulePanel::build_valuation_panel() {
         auto* ds_vl = new QVBoxLayout(lbo_ds);
         ds_vl->setContentsMargins(12, 12, 12, 12);
         ds_vl->setSpacing(8);
+
+        ds_vl->addWidget(
+            ma_val_hint(tr("The senior and subordinated debt and their interest rates are those of the LBO "
+                           "Returns tab; the hold period and the tax rate those of the LBO Model tab."),
+                        lbo_ds));
 
         auto* ds_revolver = make_double_spin(0, 1e15, 50e6, 0, "", lbo_ds);
         double_inputs_["ds_revolver"] = ds_revolver;
@@ -292,12 +362,25 @@ QWidget* MAModulePanel::build_valuation_panel() {
         ds_vl->addWidget(build_input_row(tr("Annual CapEx") + " ($)", ds_capex, lbo_ds));
 
         auto* ds_sweep = make_double_spin(0, 100, 75, 0, "%", lbo_ds);
+        ds_sweep->setToolTip(
+            tr("Share of the cash left after capex, tax, interest and the scheduled repayment that repays "
+               "the senior debt. The rest stays in the company."));
         double_inputs_["ds_sweep_pct"] = ds_sweep;
         ds_vl->addWidget(build_input_row(tr("Debt Sweep %"), ds_sweep, lbo_ds));
 
         auto* ds_ebitda = make_double_spin(0, 1e15, 200e6, 0, "", lbo_ds);
         double_inputs_["ds_ebitda"] = ds_ebitda;
         ds_vl->addWidget(build_input_row(tr("EBITDA") + " ($)", ds_ebitda, lbo_ds));
+
+        auto* ds_growth = make_double_spin(-50, 200, 0, 1, "%", lbo_ds);
+        ds_growth->setToolTip(tr("Yearly growth from year 2; year 1 earns the EBITDA above"));
+        double_inputs_["ds_growth"] = ds_growth;
+        ds_vl->addWidget(build_input_row(tr("EBITDA Growth"), ds_growth, lbo_ds));
+
+        auto* ds_amort = make_double_spin(0, 100, 1, 1, "%", lbo_ds);
+        ds_amort->setToolTip(tr("Scheduled repayment of the senior debt each year, as a share of the original amount"));
+        double_inputs_["ds_amort"] = ds_amort;
+        ds_vl->addWidget(build_input_row(tr("Senior Repayment a Year"), ds_amort, lbo_ds));
 
         auto* ds_run = make_run_button(tr("ANALYZE DEBT SCHEDULE"), lbo_ds);
         connect(ds_run, &QPushButton::clicked, this, [this]() {
@@ -312,8 +395,11 @@ QWidget* MAModulePanel::build_valuation_panel() {
             params["ebitda"] = double_inputs_["ds_ebitda"]->value();
             params["capex"] = double_inputs_["ds_capex"]->value();
             params["sweep_pct"] = double_inputs_["ds_sweep_pct"]->value() / 100.0;
-            // The schedule runs over the hold period set on the LBO Model tab (it used to be 7 years always).
+            params["ebitda_growth"] = double_inputs_["ds_growth"]->value() / 100.0;
+            params["senior_amortization"] = double_inputs_["ds_amort"]->value() / 100.0;
+            // One hold period and one tax rate for the LBO tabs: those of the LBO Model tab.
             params["holding_period"] = int_inputs_["lbof_years"]->value();
+            params["tax_rate"] = double_inputs_["lbof_tax"]->value() / 100.0;
             MAAnalyticsService::instance().analyze_lbo_debt_schedule(params);
         });
         ds_vl->addWidget(ds_run);
@@ -326,14 +412,10 @@ QWidget* MAModulePanel::build_valuation_panel() {
         sens_vl->setContentsMargins(12, 12, 12, 12);
         sens_vl->setSpacing(8);
 
-        auto* sens_hint =
-            new QLabel(tr("Sensitivity analysis varies entry multiple and exit multiple around base case."), lbo_sens);
-        sens_hint->setWordWrap(true);
-        sens_hint->setStyleSheet(QString("color:%1; font-size:%2px; font-family:%3;")
-                                     .arg(ui::colors::TEXT_SECONDARY())
-                                     .arg(ui::fonts::SMALL.get())
-                                     .arg(ui::fonts::DATA_FAMILY));
-        sens_vl->addWidget(sens_hint);
+        sens_vl->addWidget(ma_val_hint(
+            tr("Sensitivity analysis varies entry multiple and exit multiple around base case.") + QLatin1Char(' ') +
+                tr("Everything else comes from the LBO Model tab, the debt from the LBO Returns tab."),
+            lbo_sens));
 
         auto* sens_entry_base = make_double_spin(0, 50, 8, 1, "x", lbo_sens);
         double_inputs_["sens_entry_base"] = sens_entry_base;
@@ -368,6 +450,11 @@ QWidget* MAModulePanel::build_valuation_panel() {
             params["senior_rate"] = double_inputs_["lbo_sr_rate"]->value() / 100.0;
             params["sub_debt"] = double_inputs_["lbo_sub_debt"]->value();
             params["sub_rate"] = double_inputs_["lbo_sub_rate"]->value() / 100.0;
+            params["da_pct_revenue"] = double_inputs_["lbof_da"]->value() / 100.0;
+            params["capex_pct_revenue"] = double_inputs_["lbof_capex"]->value() / 100.0;
+            params["nwc_pct_revenue"] = double_inputs_["lbof_nwc"]->value() / 100.0;
+            params["tax_rate"] = double_inputs_["lbof_tax"]->value() / 100.0;
+            params["hurdle_irr"] = double_inputs_["lbof_hurdle"]->value() / 100.0;
             MAAnalyticsService::instance().calculate_lbo_sensitivity(params);
         });
         sens_vl->addWidget(sens_run);
@@ -380,13 +467,8 @@ QWidget* MAModulePanel::build_valuation_panel() {
         comps_vl->setContentsMargins(12, 12, 12, 12);
         comps_vl->setSpacing(8);
 
-        auto* comps_hint = new QLabel(tr("Pick the target company and enter comparable tickers (comma-separated):"),
-                                      comps);
-        comps_hint->setStyleSheet(QString("color:%1; font-size:%2px; font-family:%3;")
-                                      .arg(ui::colors::TEXT_SECONDARY())
-                                      .arg(ui::fonts::SMALL.get())
-                                      .arg(ui::fonts::DATA_FAMILY));
-        comps_vl->addWidget(comps_hint);
+        comps_vl->addWidget(
+            ma_val_hint(tr("Pick the target company and enter comparable tickers (comma-separated):"), comps));
 
         // The shared symbol picker (companies only). Its object name is the InputMemory /
         // preview key (MAModulePanel::attach_memory, configure_preview) — a new key: the old
@@ -402,18 +484,19 @@ QWidget* MAModulePanel::build_valuation_panel() {
         comps_target->set_placeholder(tr("Target: ticker, company name or ISIN"));
         // Sample tickers, editable: the preview's RUN works at once. Not run automatically (each run
         // fetches every ticker's market data from a rate-limited source).
-        comps_target->set_text(QStringLiteral("AAPL"));
+        comps_target->set_text(core::market::home_symbol_list(QStringLiteral("AAPL")));
         comps_vl->addWidget(build_input_row(tr("Target Ticker"), comps_target, comps));
 
         auto* comps_peers = new QComboBox(comps);
         comps_peers->setEditable(true);
-        comps_peers->setPlaceholderText("MSFT,GOOG,AMZN");
+        const QString sample_peers = ma_sample_peers();
+        comps_peers->setPlaceholderText(sample_peers);
         comps_peers->setStyleSheet(QString("QComboBox { background:%1; color:%2; border:1px solid %3;"
                                            "font-family:%4; font-size:%5px; padding:4px 6px; }")
                                        .arg(ui::colors::BG_RAISED(), ui::colors::TEXT_PRIMARY(), ui::colors::BORDER_MED())
                                        .arg(ui::fonts::DATA_FAMILY)
                                        .arg(ui::fonts::SMALL.get()));
-        comps_peers->setEditText(QStringLiteral("MSFT,GOOGL,AMZN,META"));
+        comps_peers->setEditText(sample_peers);
         combo_inputs_["comps_peers"] = comps_peers;
         comps_vl->addWidget(build_input_row(tr("Comp Tickers"), comps_peers, comps));
         auto* suggest = new QPushButton(tr("SUGGEST PEERS"), comps);
@@ -479,6 +562,8 @@ QWidget* MAModulePanel::build_valuation_panel() {
                     QJsonObject params;
                     params["target_ticker"] = symbols.first();
                     params["comp_tickers"] = symbols.mid(1).join(QStringLiteral(","));
+                    // The target's implied values, in the currency of every other amount of this module.
+                    params["currency"] = ui::formatting::display_currency();
                     MAAnalyticsService::instance().calculate_trading_comps(params);
                 });
         });

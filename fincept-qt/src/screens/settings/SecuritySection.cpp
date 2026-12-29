@@ -10,6 +10,7 @@
 #include "screens/settings/SettingsRowHelpers.h"
 #include "screens/settings/SettingsStyles.h"
 #include "storage/repositories/SettingsRepository.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/theme/Theme.h"
 
 #include <QHBoxLayout>
@@ -493,7 +494,7 @@ void SecuritySection::refresh_audit_log() {
     sec_audit_list_->clear();
     const auto events = auth::SecurityAuditLog::instance().recent(100);
     for (const auto& e : events) {
-        const QString ts = e.timestamp.toString("yyyy-MM-dd hh:mm:ss");
+        const QString ts = ui::formatting::date_time(e.timestamp, ui::formatting::DateStyle::Medium, true);
         const QString line = e.detail.isEmpty() ? QString("%1  %2").arg(ts, e.event)
                                                 : QString("%1  %2  (%3)").arg(ts, e.event, e.detail);
         sec_audit_list_->addItem(line);

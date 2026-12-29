@@ -84,22 +84,23 @@ quint64 BacktestingService::execute(const QString& provider, const QString& comm
     const QString interval = args.value("interval").toString(QStringLiteral("1d"));
 
     QPointer<BacktestingService> self = this;
-    BacktestBrokerData::fetch(this, syms, start, end, interval,
-                              [self, run_id, provider, command, run_args](QJsonObject candles, QString broker_id) {
-                                  if (!self || !self->runs_.contains(run_id))
-                                      return; // cancelled while the broker fetch was in flight
-                                  QJsonObject enriched = run_args;
-                                  if (!candles.isEmpty()) {
-                                      enriched["brokerCandles"] = candles;
-                                      enriched["brokerDataSource"] = broker_id;
-                                      LOG_DEBUG("Backtesting", QString("Using %1 broker data for %2 symbol(s)")
-                                                                   .arg(broker_id)
-                                                                   .arg(candles.size()));
-                                  } else {
-                                      LOG_DEBUG("Backtesting", "No broker candles resolved — using yfinance");
-                                  }
-                                  self->dispatch_python(run_id, provider, command, enriched);
-                              });
+    BacktestBrokerData::fetch(
+        this, syms, start, end, interval,
+        [self, run_id, provider, command, run_args](QJsonObject candles, QJsonObject errors, QString broker_id) {
+            if (!self || !self->runs_.contains(run_id))
+                return; // cancelled while the broker fetch was in flight
+            QJsonObject enriched = run_args;
+            if (!candles.isEmpty() || !errors.isEmpty()) {
+                enriched["brokerDataSource"] = broker_id;
+                enriched["brokerCandles"] = candles;
+                enriched["brokerErrors"] = errors; // the run says where these symbols' bars came from
+                LOG_DEBUG("Backtesting", QString("%1: bars of %2 symbol(s), none of %3")
+                                             .arg(broker_id)
+                                             .arg(candles.size())
+                                             .arg(errors.size()));
+            }
+            self->dispatch_python(run_id, provider, command, enriched);
+        });
     return run_id;
 }
 
@@ -259,9 +260,12 @@ void BacktestingService::finish_run(quint64 run_id, const QString& provider, con
     emit result_ready(provider, command, outcome.data);
 }
 
-void BacktestingService::load_strategies(const QString& provider) {
-    // v3: the request lists every strategy (includeUnsupported) with its reason.
-    const QString cache_key = "backtest:strategies:v3:" + provider;
+void BacktestingService::load_strategies(const QString& provider, bool fresh) {
+    // v4: the request lists every strategy (includeUnsupported) with its reason, without the Fincept
+    // engine's own test programs.
+    const QString cache_key = "backtest:strategies:v4:" + provider;
+    if (fresh)
+        fincept::CacheManager::instance().remove_prefix("backtest:strategies:v4:");
     const QVariant cached = fincept::CacheManager::instance().get(cache_key);
     if (!cached.isNull()) {
         auto doc = QJsonDocument::fromJson(cached.toString().toUtf8());
@@ -285,12 +289,17 @@ void BacktestingService::load_strategies(const QString& provider) {
                 return;
             }
             auto doc = QJsonDocument::fromJson(python::extract_json(result.output).toUtf8());
-            if (!doc.isNull()) {
-                fincept::CacheManager::instance().put(cache_key,
-                                                      QVariant(QString::fromUtf8(doc.toJson(QJsonDocument::Compact))),
-                                                      kStrategiesTtlSec, "backtesting");
-                emit self->result_ready(provider, "get_strategies", doc.object());
+            const QJsonValue data = doc.object().value("data");
+            if (data.toArray().isEmpty() && data.toObject().value("strategies").toObject().isEmpty()) {
+                // Not a list: said, and not cached (the screen waited for it without an end).
+                LOG_WARN("Backtesting", logf("Strategy catalogue is empty", {{"engine", provider}}));
+                emit self->error_occurred("load_strategies/" + provider, tr("The engine returned no strategies."));
+                return;
             }
+            fincept::CacheManager::instance().put(cache_key,
+                                                  QVariant(QString::fromUtf8(doc.toJson(QJsonDocument::Compact))),
+                                                  kStrategiesTtlSec, "backtesting");
+            emit self->result_ready(provider, "get_strategies", doc.object());
         });
 }
 

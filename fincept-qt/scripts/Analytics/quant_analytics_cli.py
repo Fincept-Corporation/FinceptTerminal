@@ -358,6 +358,12 @@ class CFAQuantEngine:
         info = {'features': f'{n_lags} lagged values', 'target': 'the next value'}
         return X, y, info
 
+    @staticmethod
+    def _last_value(X: np.ndarray, problem_type: Optional[str], feature_info: Optional[Dict[str, Any]]):
+        """The value before each target when X holds the lags of a series (the newest lag is the
+        last column), else None: explicit X / y have no such column."""
+        return X[:, -1] if feature_info and problem_type != 'classification' else None
+
     def supervised_learning(self, params: Dict[str, Any]) -> Dict[str, Any]:
         if self.analyzer is None:
             return {'success': False, 'error': f'Module not loaded: {getattr(self, "import_error", "unknown")}'}
@@ -372,7 +378,8 @@ class CFAQuantEngine:
         except ValueError as e:
             return {'success': False, 'error': str(e)}
 
-        result = self.analyzer.supervised_learning_analysis(X, y, problem_type=problem_type, algorithms=algorithms)
+        result = self.analyzer.supervised_learning_analysis(X, y, problem_type=problem_type, algorithms=algorithms,
+                                                            last_value=self._last_value(X, problem_type, feature_info))
         result = self._convert_numpy_types(result)
         if feature_info:
             result.setdefault('metadata', {}).update(feature_info)
@@ -426,7 +433,8 @@ class CFAQuantEngine:
         cv_folds = params.get('cv_folds', 5)
 
         result = self.analyzer.evaluate_model_performance(X, y, model_type=model_type, cv_folds=cv_folds,
-                                                          problem_type=problem_type)
+                                                          problem_type=problem_type,
+                                                          last_value=self._last_value(X, problem_type, feature_info))
         result = self._convert_numpy_types(result)
         if feature_info:
             result.setdefault('metadata', {}).update(feature_info)
@@ -597,4 +605,6 @@ def main():
 
 
 if __name__ == '__main__':
+    if sys.argv[2:3] == ["--stdin"]:  # the terminal's way: a Windows command line ends at 32,767 characters
+        sys.argv[2] = sys.stdin.read()
     main()

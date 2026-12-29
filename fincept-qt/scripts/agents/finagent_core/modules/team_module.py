@@ -151,7 +151,9 @@ class TeamModule:
                 # Default: leader delegates to chosen members
                 pass
             elif self.mode == "route":
-                team_kwargs["respond_directly"] = False
+                # The chosen member's answer is the answer. False is agno's default, so
+                # "route" used to do exactly what "coordinate" does.
+                team_kwargs["respond_directly"] = True
             elif self.mode == "collaborate":
                 team_kwargs["delegate_to_all_members"] = True
                 team_kwargs["share_member_interactions"] = True

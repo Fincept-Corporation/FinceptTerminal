@@ -71,7 +71,10 @@ QString ccp_style() {
                "#chatContextPage QFrame#ccpChip{background:%5;border:1px solid %6;}"
                "#chatContextPage QFrame#ccpChip QLabel{color:%4;}"
                "#chatContextPage QFrame#ccpChip[sent=\"true\"]{background:transparent;}"
-               "#chatContextPage QToolButton#ccpDetach{background:transparent;border:none;color:%2;padding:0 3px;}"
+               "#chatContextPage QToolButton#ccpDetach,#chatContextPage QToolButton#ccpView"
+               "{background:transparent;border:none;color:%2;padding:0 3px;}"
+               "#chatContextPage QToolButton#ccpView:hover{color:%4;}"
+               "#chatContextPage QToolButton#ccpView:focus{color:%4;border:1px solid %7;}"
                "#chatContextPage QToolButton#ccpDetach:hover{color:%12;}"
                "#chatContextPage QToolButton#ccpDetach:focus{color:%12;border:1px solid %7;}"
                "#chatContextPage QPushButton#ccpAction{background:%5;color:%2;border:1px solid %6;padding:2px 8px;"
@@ -85,7 +88,8 @@ QString ccp_style() {
                "#chatContextPage QPushButton#ccpFile:focus{border:1px solid %7;}"
                "#chatContextPage QScrollBar:vertical{background:transparent;width:6px;}"
                "#chatContextPage QScrollBar::handle:vertical{background:%6;min-height:20px;}"
-               "#chatContextPage QScrollBar::add-line:vertical,#chatContextPage QScrollBar::sub-line:vertical{height:0;}")
+               "#chatContextPage QScrollBar::add-line:vertical,#chatContextPage "
+               "QScrollBar::sub-line:vertical{height:0;}")
         .arg(ui::colors::BG_SURFACE(), ui::colors::TEXT_SECONDARY(), ui::colors::TEXT_TERTIARY(),
              ui::colors::TEXT_PRIMARY(), ui::colors::BG_RAISED(), ui::colors::BORDER_DIM(), ui::colors::AMBER(),
              ui::fonts::px(-3), ui::fonts::px(-4))
@@ -335,7 +339,7 @@ struct ChatContextPage::Impl {
     QWidget* section_body(QVBoxLayout* content, ui::PanelHeader* header, QVBoxLayout** body_layout);
     void clear_flow(rv::RvFlowLayout* flow);
     void add_chip(rv::RvFlowLayout* flow, QWidget* host, const QString& text, const QString& tip,
-                  std::function<void()> detach);
+                  std::function<void()> detach, std::function<void()> view = {});
     void refresh_all();
     void refresh_context();
     void refresh_tools();
@@ -578,8 +582,8 @@ void ChatContextPage::Impl::retranslate() {
     add_symbol->setToolTip(ChatContextPage::tr("Add a symbol the agent should focus on (the composer's picker)"));
     add_symbol->setAccessibleName(ChatContextPage::tr("Attach a symbol"));
     add_file->setText(ChatContextPage::tr("+ FILE"));
-    add_file->setToolTip(ChatContextPage::tr("Attach a text file to your next message"));
-    add_file->setAccessibleName(ChatContextPage::tr("Attach a text file"));
+    add_file->setToolTip(ChatContextPage::tr("Attach a text file or a PDF to your next message"));
+    add_file->setAccessibleName(ChatContextPage::tr("Attach a text file or PDF"));
     add_more->setText(ChatContextPage::tr("+ MORE"));
     add_more->setToolTip(ChatContextPage::tr("Portfolio, investment profile, clipboard text…"));
     add_more->setAccessibleName(ChatContextPage::tr("More context to attach"));
@@ -621,7 +625,7 @@ void ChatContextPage::Impl::clear_flow(rv::RvFlowLayout* flow) {
 }
 
 void ChatContextPage::Impl::add_chip(rv::RvFlowLayout* flow, QWidget* host, const QString& text, const QString& tip,
-                                     std::function<void()> detach) {
+                                     std::function<void()> detach, std::function<void()> view) {
     auto* chip = new QFrame(host);
     chip->setObjectName(QStringLiteral("ccpChip"));
     if (!detach)
@@ -632,6 +636,16 @@ void ChatContextPage::Impl::add_chip(rv::RvFlowLayout* flow, QWidget* host, cons
     auto* label = ccp_label(chip);
     label->setText(text);
     hl->addWidget(label);
+    if (view) {
+        auto* v = new QToolButton(chip);
+        v->setObjectName(QStringLiteral("ccpView"));
+        v->setText(ChatContextPage::tr("VIEW"));
+        v->setCursor(Qt::PointingHandCursor);
+        v->setToolTip(ChatContextPage::tr("Show the table exactly as it is sent"));
+        v->setAccessibleName(ChatContextPage::tr("Show what is sent: %1").arg(text));
+        hl->addWidget(v);
+        QObject::connect(v, &QToolButton::clicked, q, [fn = std::move(view)]() { fn(); });
+    }
     if (detach) {
         auto* x = new QToolButton(chip);
         x->setObjectName(QStringLiteral("ccpDetach"));
@@ -670,11 +684,34 @@ void ChatContextPage::Impl::refresh_context() {
         }
         if (!bar->portfolio_name().isEmpty()) {
             QPointer<ComposerContextBar> b = bar;
-            add_chip(chips_flow, chips, ChatContextPage::tr("Portfolio: %1").arg(bar->portfolio_name()),
-                     ChatContextPage::tr("The portfolio's name goes with every message"), [b]() {
-                         if (b)
-                             b->clear_portfolio();
-                     });
+            add_chip(
+                chips_flow, chips, ChatContextPage::tr("Portfolio: %1").arg(bar->portfolio_name()),
+                ChatContextPage::tr("Goes with every message: %1").arg(bar->portfolio_note()),
+                [b]() {
+                    if (b)
+                        b->clear_portfolio();
+                },
+                bar->has_portfolio_table() ? std::function<void()>([b]() {
+                    if (b)
+                        b->view_portfolio();
+                })
+                                           : std::function<void()>());
+            ++n;
+        }
+        if (!bar->watchlist_name().isEmpty()) {
+            QPointer<ComposerContextBar> b = bar;
+            add_chip(
+                chips_flow, chips, ChatContextPage::tr("Watchlist: %1").arg(bar->watchlist_name()),
+                ChatContextPage::tr("Goes with every message: %1").arg(bar->watchlist_note()),
+                [b]() {
+                    if (b)
+                        b->clear_watchlist();
+                },
+                bar->has_watchlist_table() ? std::function<void()>([b]() {
+                    if (b)
+                        b->view_watchlist();
+                })
+                                           : std::function<void()>());
             ++n;
         }
         if (!bar->profile_name().isEmpty()) {
@@ -733,6 +770,13 @@ void ChatContextPage::Impl::refresh_context() {
                                : c.value(QStringLiteral("portfolio_name")).toString();
         if (!pf.isEmpty()) {
             add_chip(sent_flow, sent_chips, ChatContextPage::tr("Portfolio: %1").arg(pf), {}, {});
+            ++sent;
+        }
+        const QString wl = c.value(QStringLiteral("watchlist_name")).toString().isEmpty()
+                               ? c.value(QStringLiteral("watchlist_id")).toVariant().toString()
+                               : c.value(QStringLiteral("watchlist_name")).toString();
+        if (!wl.isEmpty()) {
+            add_chip(sent_flow, sent_chips, ChatContextPage::tr("Watchlist: %1").arg(wl), {}, {});
             ++sent;
         }
         const QString prof = c.value(QStringLiteral("profile_name")).toString();

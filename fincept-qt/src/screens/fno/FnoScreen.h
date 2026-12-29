@@ -1,12 +1,12 @@
 #pragma once
 // FnoScreen — Sensibull-style F&O analytics tab.
 //
-// Top-level shell. Seven sub-tabs hosted in a QStackedWidget; each sub-tab
+// Top-level shell. Eight sub-tabs hosted in a QStackedWidget; each sub-tab
 // is lazy-constructed on first reveal (P2 spirit — chain assembly + WS
 // subscriptions for the OI sub-tab don't fire until the user navigates
 // there). Only Chain is built eagerly, so the screen shows data immediately.
 //
-// All seven are implemented: Chain, Builder, OI Analytics, Multi-Straddle,
+// All are implemented: Chain, Builder, OI Analytics, Volatility, Multi-Straddle,
 // FII/DII, Screener, Positions. The QStackedWidget is seeded with placeholder
 // widgets purely so slot indices map 1:1 onto SubTab values; each is swapped
 // for the real widget before it can ever be shown.
@@ -48,7 +48,7 @@ class FnoScreen : public QWidget,
   public:
     explicit FnoScreen(QWidget* parent = nullptr);
 
-    /// ISectionLinked — chain | builder | oi | multi_straddle | fii_dii | screener | positions (also
+    /// ISectionLinked — chain | builder | oi | volatility | multi_straddle | fii_dii | screener | positions (also
     /// "tab:<id>"): the tab bar's click path (on_tab_clicked). focus = underlying ("NIFTY",
     /// "RELIANCE.NS", "SPX"): applied as a linked symbol (the Chain's underlying, validated by its
     /// picker). Nothing is placed or squared off.
@@ -75,11 +75,12 @@ class FnoScreen : public QWidget,
     enum SubTab : int {
         TabChain = 0,
         TabBuilder = 1,
-        TabOI = 2,
-        TabMultiStraddle = 3,
-        TabFiiDii = 4,
-        TabScreener = 5,
-        TabPositions = 6,
+        TabOI,
+        TabVolatility,
+        TabMultiStraddle,
+        TabFiiDii,
+        TabScreener,
+        TabPositions,
         TabCount
     };
 
@@ -130,6 +131,7 @@ class FnoScreen : public QWidget,
     QPointer<ChainSubTab> chain_tab_;
     QPointer<BuilderSubTab> builder_tab_;
     QPointer<class OISubTab> oi_tab_;
+    QPointer<class VolatilitySubTab> volatility_tab_;
     QPointer<class FiiDiiSubTab> fii_dii_tab_;
     QPointer<class MultiStraddleSubTab> multi_straddle_tab_;
     QPointer<class ScreenerSubTab> screener_tab_;

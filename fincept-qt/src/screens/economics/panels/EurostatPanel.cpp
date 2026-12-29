@@ -12,9 +12,12 @@
 //     }
 //   }
 // Flatten: value index i -> time position = i % time_size -> period string via index map.
+// A dimension with several categories (net turnover and volume of sales, the items of the energy balance)
+// becomes a column per category; the cards describe the one the dataset is called after.
 #include "screens/economics/panels/EurostatPanel.h"
 
 #include "core/logging/Logger.h"
+#include "screens/economics/panels/EconTableAnalysis.h"
 #include "services/economics/EconomicsService.h"
 
 #include <QHBoxLayout>
@@ -24,6 +27,7 @@
 #include <QMap>
 
 #include <algorithm>
+#include <utility>
 
 namespace fincept::screens {
 namespace {
@@ -36,22 +40,24 @@ struct EurostatDataset {
     QString label;
     QString command;
     bool has_country; // whether this command takes a country arg
+    /// Of a dataset with several items: the one the cards describe, then those drawn with it (their codes).
+    QStringList items;
 };
 
 static const QList<EurostatDataset> kEurostatDatasets = {
-    {"Industrial Production", "industrial", true},
-    {"Retail Trade", "retail", true},
-    {"Energy Balance", "energy", true},
-    {"Trade in Goods", "trade", true},
-    {"Construction Output", "construction", true},
-    {"Tourism Statistics", "tourism", true},
+    {"Industrial Production", "industrial", true, {}},
+    {"Retail Trade", "retail", true, {"VOL_SLS", "NETTUR"}},
+    {"Energy Balance", "energy", true, {"GAE", "FC_E", "PPRD", "IMP", "EXP"}},
+    {"Trade in Goods", "trade", true, {}},
+    {"Construction Output", "construction", true, {}},
+    {"Tourism Statistics", "tourism", true, {}},
 };
 
 static const QList<QPair<QString, QString>> kEurostatCountries = {
-    {"Germany", "DE"},     {"France", "FR"},      {"Italy", "IT"},          {"Spain", "ES"},   {"Netherlands", "NL"},
-    {"Poland", "PL"},      {"Belgium", "BE"},     {"Sweden", "SE"},         {"Austria", "AT"}, {"Denmark", "DK"},
-    {"Finland", "FI"},     {"Portugal", "PT"},    {"Czech Republic", "CZ"}, {"Romania", "RO"}, {"Hungary", "HU"},
-    {"EU27", "EU27_2020"}, {"Euro Area", "EA20"},
+    {"Germany", "DE"},     {"France", "FR"},    {"Italy", "IT"},          {"Spain", "ES"},   {"Netherlands", "NL"},
+    {"Poland", "PL"},      {"Belgium", "BE"},   {"Sweden", "SE"},         {"Austria", "AT"}, {"Denmark", "DK"},
+    {"Finland", "FI"},     {"Portugal", "PT"},  {"Czech Republic", "CZ"}, {"Romania", "RO"}, {"Hungary", "HU"},
+    {"EU27", "EU27_2020"}, {"Euro Area", "EA"}, // the euro area as it is now, whatever its members
 };
 
 } // namespace
@@ -147,13 +153,13 @@ void EurostatPanel::build_controls(QHBoxLayout* thl) {
 
     dataset_combo_ = new QComboBox;
     for (const auto& d : kEurostatDatasets)
-        dataset_combo_->addItem(d.label, d.command);
+        add_choice(dataset_combo_, d.label, d.command);
     dataset_combo_->setMinimumHeight(26);
     dataset_combo_->setMinimumWidth(180);
 
     country_combo_ = new QComboBox;
     for (const auto& c : kEurostatCountries)
-        country_combo_->addItem(c.first, c.second);
+        add_choice(country_combo_, c.first, c.second);
     country_combo_->setMinimumHeight(26);
 
     thl->addWidget(dataset_lbl_ = lbl(tr("DATASET")));
@@ -167,7 +173,7 @@ void EurostatPanel::on_fetch() {
     const auto& dataset = kEurostatDatasets[ds_idx];
     const QString country = country_combo_->currentData().toString();
 
-    show_loading(tr("Fetching Eurostat: %1 — %2…").arg(dataset.label, country_combo_->currentText()));
+    show_loading(tr("Fetching Eurostat: %1 — %2…").arg(shown_text(dataset.label), country_combo_->currentText()));
 
     // EconomicsService::execute() prepends `command` to the argv itself. Passing
     // the command again here made the script read the command name as the
@@ -224,15 +230,53 @@ void EurostatPanel::on_result(const QString& request_id, const services::Economi
     };
     SeriesMeta meta;
     meta.units = single_label("unit");
+    if (meta.units.isEmpty() && single_label("indicators") == QLatin1String("VALUE_EUR"))
+        meta.units = QStringLiteral("EUR"); // the trade dataset names its unit there
     meta.seasonal_adj = single_label("s_adj");
     meta.frequency = single_label("freq");
     meta.last_updated = result.data["updated"].toString().left(10);
-    const QString geo = single_label("geo");
-    const QString ds_label = result.data["label"].toString();
+
+    // The place: as the answer names it (the euro area with its number of members), else as asked.
+    QString place = single_label("geo");
+    if (place.isEmpty())
+        place = single_label("reporter").section(QStringLiteral(" ("), 0, 0);
+    if (place.isEmpty()) {
+        place = request_id.mid(QStringLiteral("eurostat__").size() + dataset.command.size());
+        for (const auto& c : kEurostatCountries)
+            if (c.second == place)
+                place = c.first;
+    }
+
+    // Several items for each period: a column each instead of rows that repeat the period.
+    QStringList order{QStringLiteral("period"), QStringLiteral("value")};
+    QStringList several; // dimensions with more than one category
+    for (auto d = dims.begin(); d != dims.end(); ++d)
+        if (d.key() != QLatin1String("time") &&
+            d.value().toObject()["category"].toObject()["index"].toObject().size() > 1)
+            several << d.key();
+    if (several.size() == 1) {
+        QStringList names;
+        const QJsonArray wide =
+            econ_table::pivot(rows, QStringLiteral("period"), several.first(), QStringLiteral("value"), &names);
+        if (!wide.isEmpty()) {
+            rows = wide;
+            const QJsonObject labels = dims[several.first()].toObject()["category"].toObject()["label"].toObject();
+            for (const auto& code : dataset.items)
+                if (const QString name = labels.value(code).toString(); names.contains(name))
+                    meta.chart_columns << name;
+            meta.value_column = meta.chart_columns.value(0);
+            order = QStringList{QStringLiteral("period")} + meta.chart_columns;
+            for (const auto& name : std::as_const(names))
+                if (!order.contains(name))
+                    order << name;
+        }
+    }
+    // Rows of several series under one period have no single latest value.
+    set_stats_visible(several.isEmpty() || !meta.value_column.isEmpty());
     set_series_meta(meta);
-    const QString title = "Eurostat: " + (ds_label.isEmpty() ? dataset.label : ds_label) + " — " +
-                          (geo.isEmpty() ? country_combo_->currentText() : geo);
-    display(rows, title);
+    const QString ds_label = result.data["label"].toString();
+    const QString title = "Eurostat: " + (ds_label.isEmpty() ? dataset.label : ds_label) + " — " + place;
+    display(rows, title, order);
     LOG_DEBUG("EurostatPanel", QString("Displayed %1 rows for %2").arg(rows.size()).arg(title));
 }
 

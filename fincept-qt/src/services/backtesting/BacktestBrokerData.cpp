@@ -1,16 +1,13 @@
 // src/services/backtesting/BacktestBrokerData.cpp
 #include "services/backtesting/BacktestBrokerData.h"
 
-#include "core/logging/Logger.h"
+#include "algo_engine/AlgoMarket.h"
 #include "trading/AccountManager.h"
 #include "trading/BrokerAccount.h"
 #include "trading/BrokerInterface.h"
 #include "trading/BrokerRegistry.h"
-#include "trading/TradingTypes.h"
-#include "trading/instruments/InstrumentService.h"
+#include "trading/brokers/BrokerTokenUtil.h"
 
-#include <QDateTime>
-#include <QJsonArray>
 #include <QPointer>
 #include <QSet>
 #include <QtConcurrent>
@@ -38,16 +35,6 @@ const QSet<QString>& bt_indian_brokers() {
     return s;
 }
 
-const QSet<QString>& bt_brokers_needing_token() {
-    static const QSet<QString> s = {
-        QStringLiteral("motilal"),
-        QStringLiteral("aliceblue"),
-        QStringLiteral("fivepaisa"),
-        QStringLiteral("iifl"),
-    };
-    return s;
-}
-
 // Mirror of CandleDataFetcher::timeframe_to_broker_resolution. Returns "" for
 // intervals we deliberately don't source from brokers in v1 (weekly/monthly) so
 // the caller skips broker fetch and Python uses yfinance.
@@ -69,57 +56,6 @@ QString bt_timeframe_to_resolution(const QString& tf) {
     if (tf == "1d")
         return QStringLiteral("D");
     return {}; // 1wk, 1mo, unknown → yfinance
-}
-
-// Worker-thread-safe instrument-master load (private named connection inside svc).
-bool bt_ensure_instruments_loaded(const QString& broker_id) {
-    auto& svc = fincept::trading::InstrumentService::instance();
-    if (svc.is_loaded(broker_id))
-        return true;
-    svc.load_from_db_worker(broker_id);
-    return svc.is_loaded(broker_id);
-}
-
-// Build the symbol string get_history expects. Empty = token broker we couldn't
-// resolve (caller skips that symbol → yfinance).
-QString bt_resolve_broker_symbol(const QString& broker_id, const QString& bare_symbol) {
-    using fincept::trading::InstrumentService;
-    if (bare_symbol.contains(':'))
-        return bare_symbol;
-    const QString sym = bare_symbol.trimmed().toUpper();
-    const QString exch = QStringLiteral("NSE");
-
-    if (bt_brokers_needing_token().contains(broker_id)) {
-        if (!bt_ensure_instruments_loaded(broker_id))
-            return {};
-        auto tok = InstrumentService::instance().instrument_token(sym, exch, broker_id);
-        if (!tok.has_value() || tok.value() <= 0)
-            return {};
-        return exch + ":" + sym + ":" + QString::number(tok.value());
-    }
-    static const QSet<QString> kInternalResolvers = {
-        QStringLiteral("zerodha"),
-        QStringLiteral("angelone"),
-        QStringLiteral("dhan"),
-        QStringLiteral("upstox"),
-    };
-    if (kInternalResolvers.contains(broker_id))
-        bt_ensure_instruments_loaded(broker_id);
-    return sym;
-}
-
-// Canonical symbol key matching the Python guard's _canon_symbol.
-QString bt_canon_symbol(const QString& sym) {
-    QString s = sym.trimmed().toUpper();
-    if (s.contains(':')) {
-        const auto parts = s.split(':');
-        s = (parts.size() > 1 && !parts[1].isEmpty()) ? parts[1] : parts[0];
-    }
-    for (const auto& suf : {QStringLiteral(".NS"), QStringLiteral(".BO")}) {
-        if (s.endsWith(suf))
-            s.chop(suf.size());
-    }
-    return s;
 }
 
 // First active account that belongs to an Indian broker, preferring Connected.
@@ -146,54 +82,46 @@ bool BacktestBrokerData::has_active_indian_broker() {
 
 void BacktestBrokerData::fetch(QObject* context, const QStringList& symbols, const QString& start_date,
                                const QString& end_date, const QString& interval, Callback cb) {
+    struct Asked {
+        QString symbol;  // as it was given
+        QString listing; // as the broker knows it: "NSE:RELIANCE"
+    };
+    const QString resolution = bt_timeframe_to_resolution(interval);
+    const auto account = bt_first_active_indian_account();
+    QVector<Asked> asked;
+    if (account && !resolution.isEmpty()) {
+        const QStringList exchanges = trading::AccountManager::instance().account_exchanges(account->account_id);
+        for (const QString& symbol : symbols)
+            if (const auto listing = fincept::algo::broker_symbol_for(symbol, {}, exchanges))
+                asked.append({symbol, listing->asked()});
+    }
     QPointer<QObject> ctx = context;
-    (void)QtConcurrent::run([ctx, symbols, start_date, end_date, interval, cb]() {
-        QJsonObject out;
-        QString broker_id;
+    if (asked.isEmpty()) {
+        QMetaObject::invokeMethod(context, [cb]() { cb({}, {}, {}); }, Qt::QueuedConnection);
+        return;
+    }
 
-        const QString resolution = bt_timeframe_to_resolution(interval);
-        auto acct = bt_first_active_indian_account();
-
-        if (acct.has_value() && !resolution.isEmpty()) {
-            broker_id = acct->broker_id;
-            auto* broker = fincept::trading::BrokerRegistry::instance().get(broker_id);
-            const auto creds = fincept::trading::AccountManager::instance().load_credentials(acct->account_id);
-
-            auto has_data = [](const fincept::trading::ApiResponse<QVector<fincept::trading::BrokerCandle>>& r) {
-                return r.success && r.data.value_or(QVector<fincept::trading::BrokerCandle>{}).size() > 0;
-            };
-
-            if (broker && !creds.api_key.isEmpty()) {
-                for (const QString& symbol : symbols) {
-                    const QString resolved = bt_resolve_broker_symbol(broker_id, symbol);
-                    if (resolved.isEmpty())
-                        continue; // unresolved token broker → yfinance for this symbol
-
-                    auto r = broker->get_history(creds, resolved, resolution, start_date, end_date);
-                    if (!has_data(r) && resolved != symbol)
-                        r = broker->get_history(creds, symbol, resolution, start_date, end_date);
-                    if (!has_data(r))
-                        continue;
-
-                    QJsonArray arr;
-                    for (const auto& c : r.data.value()) {
-                        QJsonObject o;
-                        o["t"] = static_cast<double>(c.timestamp);
-                        o["o"] = c.open;
-                        o["h"] = c.high;
-                        o["l"] = c.low;
-                        o["c"] = c.close;
-                        o["v"] = c.volume;
-                        arr.append(o);
-                    }
-                    out[bt_canon_symbol(symbol)] = arr;
-                }
+    (void)QtConcurrent::run([ctx, asked, account = *account, resolution, start_date, end_date, cb]() {
+        QJsonObject candles, errors;
+        auto* broker = trading::BrokerRegistry::instance().get(account.broker_id);
+        const auto creds = trading::AccountManager::instance().load_credentials(account.account_id);
+        const bool daily = resolution == QLatin1String("D");
+        for (const Asked& a : asked) {
+            if (!broker || creds.api_key.isEmpty()) {
+                errors[a.symbol] = QStringLiteral("not signed in");
+                continue;
             }
+            const auto answer = broker->get_history(creds, a.listing, resolution, start_date, end_date);
+            const auto bars = answer.data.value_or(QVector<trading::BrokerCandle>{});
+            if (answer.success && !bars.isEmpty())
+                candles[a.symbol] = bt_engine_bars(bars, daily, trading::ist_zone());
+            else
+                errors[a.symbol] = answer.error.isEmpty() ? QStringLiteral("none in this period") : answer.error;
         }
-
         if (!ctx)
             return;
-        QMetaObject::invokeMethod(ctx, [cb, out, broker_id]() { cb(out, broker_id); }, Qt::QueuedConnection);
+        QMetaObject::invokeMethod(
+            ctx, [cb, candles, errors, id = account.broker_id]() { cb(candles, errors, id); }, Qt::QueuedConnection);
     });
 }
 

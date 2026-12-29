@@ -182,6 +182,13 @@ class Logger {
     /// repeated" line first.
     void flush();
 
+    /// For the crash handler, both without allocating anything. The first makes a FATAL line of `msg` in the
+    /// format in force, end of line included, and returns its length. The second writes the lines that wait
+    /// for the writer, then `text`, straight to the file; it waits a moment at most and is false when the
+    /// file is not open or out of reach (the thread that crashed may hold it).
+    qsizetype crash_line(char* buf, qsizetype size, const char* msg) const;
+    bool last_words(const char* text, qsizetype size);
+
     // Drains every queued line to disk, stops the writer thread and closes the
     // file. Called automatically via qAddPostRoutine and atexit(); safe to call
     // manually and more than once. Lines logged afterwards are dropped (as they

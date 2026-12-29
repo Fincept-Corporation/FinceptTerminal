@@ -743,10 +743,7 @@ void ui_workspace(const QJsonObject& args, const QString& origin, Reply reply) {
             return;
         }
         if (action == QLatin1String("focus_window")) {
-            if (f->isMinimized())
-                f->showNormal();
-            f->raise();
-            f->activateWindow();
+            f->bring_to_front();
             reply(ToolResult::ok(QStringLiteral("Window %1 is in front.").arg(f->window_id())));
             return;
         }

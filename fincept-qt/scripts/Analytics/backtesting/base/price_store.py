@@ -107,6 +107,14 @@ _WIN_RESERVED = {'CON', 'PRN', 'AUX', 'NUL', *(f'COM{i}' for i in range(10)), *(
 _yf_lock = threading.RLock()
 
 
+def _max_wait_s() -> float:
+    """How long this process lets a request wait for Yahoo or for another process: fincept_yahoo's
+    MAX_WAIT_S, 90 s, or 8 s in the terminal's quote daemon. The daemon answers one request at a time
+    and gives up on one after 90 s, so a wait of a minute there holds back every price on screen."""
+    mod = sys.modules.get('fincept_yahoo')
+    return float(getattr(mod, 'MAX_WAIT_S', 90.0))
+
+
 def _log(msg: str) -> None:
     try:
         print(f'[price_store] {msg}', file=sys.stderr, flush=True)
@@ -191,7 +199,7 @@ _CCY_SUFFIX = {
     '.BR': 'EUR', '.VI': 'EUR', '.HE': 'EUR', '.LS': 'EUR', '.IR': 'EUR', '.SW': 'CHF', '.SS': 'CNY', '.SZ': 'CNY',
     '.KS': 'KRW', '.KQ': 'KRW', '.TW': 'TWD', '.TWO': 'TWD', '.SA': 'BRL', '.MX': 'MXN', '.SI': 'SGD',
     '.ST': 'SEK', '.OL': 'NOK', '.CO': 'DKK', '.JK': 'IDR', '.KL': 'MYR', '.IS': 'TRY', '.TA': 'ILA',
-    '.JO': 'ZAc', '.BK': 'THB', '.WA': 'PLN', '.SR': 'SAR', '.QA': 'QAR',
+    '.JO': 'ZAc', '.BK': 'THB', '.WA': 'PLN', '.SR': 'SAR', '.QA': 'QAR', '.VN': 'VND', '.ME': 'RUB',
 }
 _CCY_INDEX = {'^NSEI': 'INR', '^BSESN': 'INR', '^N225': 'JPY', '^FTSE': 'GBP', '^GDAXI': 'EUR', '^FCHI': 'EUR',
               '^STOXX50E': 'EUR', '^HSI': 'HKD', '^GSPTSE': 'CAD', '^AXJO': 'AUD', '^KS11': 'KRW',
@@ -451,7 +459,8 @@ class YahooFetcher:
                     time.sleep(_PAUSE_S)
             if type(last_exc).__name__ == 'YahooRateLimited':
                 break  # no request was sent: the shared circuit breaker / limiter decides when
-            if _is_rate_limit(last_exc) and attempt < len(_RATE_LIMIT_DELAYS):
+            if _is_rate_limit(last_exc) and attempt < len(_RATE_LIMIT_DELAYS) \
+                    and _RATE_LIMIT_DELAYS[attempt] <= _max_wait_s():
                 _log(f'{symbol}: Yahoo rate limit, retrying in {_RATE_LIMIT_DELAYS[attempt]:.0f} s')
                 time.sleep(_RATE_LIMIT_DELAYS[attempt])
                 continue
@@ -554,6 +563,7 @@ def yahoo_frame_to_raw(df, interval: str) -> Tuple[np.ndarray, Dict[str, np.ndar
         idx = idx.tz_localize(None)
     if not is_intraday(interval):
         idx = idx.normalize()
+    idx = idx.as_unit('ns')  # asi8 below is stored as nanoseconds
 
     def col(name, default=np.nan):
         if name in df.columns:
@@ -735,13 +745,13 @@ class PriceStore:
         period = _PERIOD_DAYS.get(interval, 1)
         last_day_over = datetime(last.year, last.month, last.day, tzinfo=timezone.utc) + timedelta(days=period, hours=14)
         return {
-            'symbol': symbol, 'interval': interval, 'source': 'yahoo', 'version': STORE_VERSION,
+            'symbol': symbol, 'interval': interval, 'source': fmeta.get('source') or 'yahoo', 'version': STORE_VERSION,
             'historyStart': hist_start.isoformat(), 'listingKnown': bool(listing_known),
             'firstBar': _fmt_bar(_ts(t[0]), intraday), 'lastBar': _fmt_bar(last, intraday), 'rows': int(len(t)),
             'fetchedAt': now.strftime('%Y-%m-%dT%H:%M:%SZ'), 'fetchedTs': now.timestamp(),
             'lastBarProvisional': bool(now < last_day_over),
             'currency': fmeta.get('currency') or currency_for_symbol(symbol),
-            'currencySource': 'yahoo' if fmeta.get('currency') else 'symbol suffix',
+            'currencySource': (fmeta.get('source') or 'yahoo') if fmeta.get('currency') else 'symbol suffix',
             'exchangeTz': fmeta.get('exchangeTz'), 'firstTradeDate': fmeta.get('firstTradeDate'),
             'instrumentType': fmeta.get('instrumentType'), 'exchange': fmeta.get('exchange'),
             'name': fmeta.get('name'), 'regularMarketTime': fmeta.get('regularMarketTime'),
@@ -871,10 +881,11 @@ class PriceStore:
                     res.errors[s] = PriceDataError(s, 'NETWORK', f'Could not reach Yahoo Finance for {s} (the previous '
                                                                  f'requests failed too). Check the connection.')
                 continue
-            lock = FileLock(self.path(s, store_iv).with_suffix('.lock'))
+            lock_wait = min(_LOCK_TIMEOUT_S, 2 * _max_wait_s())
+            lock = FileLock(self.path(s, store_iv).with_suffix('.lock'), timeout=lock_wait)
             if not lock.acquire():
                 res.errors[s] = PriceDataError(s, 'NETWORK', f'{s}: another process has been downloading it for '
-                                                             f'{_LOCK_TIMEOUT_S:.0f} s; try again.')
+                                                             f'{lock_wait:.0f} s; try again.')
                 continue
             try:
                 try:

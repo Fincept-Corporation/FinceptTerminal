@@ -1,0 +1,111 @@
+{
+ "about": "List prices of the model providers, US dollars per million tokens. Read by finagent_core/model_facts.py (budget of the agents) and by the terminal (cost of a chat, src/services/llm/LlmCost.h). A model that is not listed has no known price. Tiers: the first whose up_to (prompt tokens, cached ones included) holds for the whole request. cache_read / cache_write: prompt tokens served from or written to the provider's prompt cache; without one they cost what the prompt costs. off_peak: outside the peak hours (UTC, weekdays with Monday = 1) every price is multiplied by share.",
+ "read_on": "2026-12-28",
+ "providers": {
+  "anthropic": {
+   "host": "api.anthropic.com",
+   "models": {
+    "claude-fable-5-2": [{"prompt": 8, "reply": 40, "cache_read": 0.2, "cache_write": 10}],
+    "claude-mythos-5-2": [{"prompt": 8, "reply": 40, "cache_read": 0.2, "cache_write": 10}],
+    "claude-fable-5-1": [{"prompt": 10, "reply": 50, "cache_read": 0.25, "cache_write": 12.5}],
+    "claude-mythos-5-1": [{"prompt": 10, "reply": 50, "cache_read": 0.25, "cache_write": 12.5}],
+    "claude-fable-5": [{"prompt": 10, "reply": 50, "cache_read": 1, "cache_write": 12.5}],
+    "claude-mythos-5": [{"prompt": 10, "reply": 50, "cache_read": 1, "cache_write": 12.5}],
+    "claude-opus-5-6": [{"prompt": 4, "reply": 20, "cache_read": 0.2, "cache_write": 5}],
+    "claude-opus-5-5": [{"prompt": 4, "reply": 20, "cache_read": 0.2, "cache_write": 5}],
+    "claude-opus-5": [{"prompt": 5, "reply": 25, "cache_read": 0.5, "cache_write": 6.25}],
+    "claude-opus-4-8": [{"prompt": 5, "reply": 25, "cache_read": 0.5, "cache_write": 6.25}],
+    "claude-opus-4-7": [{"prompt": 5, "reply": 25, "cache_read": 0.5, "cache_write": 6.25}],
+    "claude-opus-4-6": [{"prompt": 5, "reply": 25, "cache_read": 0.5, "cache_write": 6.25}],
+    "claude-opus-4-5": [{"prompt": 5, "reply": 25, "cache_read": 0.5, "cache_write": 6.25}],
+    "claude-opus-4-1": [{"prompt": 15, "reply": 75, "cache_read": 1.5, "cache_write": 18.75}],
+    "claude-opus-4": [{"prompt": 15, "reply": 75, "cache_read": 1.5, "cache_write": 18.75}],
+    "claude-sonnet-5-6": [{"prompt": 2, "reply": 10, "cache_read": 0.1, "cache_write": 2.5}],
+    "claude-sonnet-5-5": [{"prompt": 2, "reply": 10, "cache_read": 0.1, "cache_write": 2.5}],
+    "claude-sonnet-5": [{"prompt": 2, "reply": 10, "cache_read": 0.2, "cache_write": 2.5}],
+    "claude-sonnet-4-6": [{"prompt": 3, "reply": 15, "cache_read": 0.3, "cache_write": 3.75}],
+    "claude-sonnet-4-5": [{"prompt": 3, "reply": 15, "cache_read": 0.3, "cache_write": 3.75}],
+    "claude-sonnet-4": [{"prompt": 3, "reply": 15, "cache_read": 0.3, "cache_write": 3.75}],
+    "claude-haiku-5-5": [{"up_to": 100000, "prompt": 0.1, "reply": 0.5, "cache_read": 0.01, "cache_write": 0.125}, {"prompt": 0.5, "reply": 2.5, "cache_read": 0.05, "cache_write": 0.625}],
+    "claude-haiku-4-5": [{"prompt": 1, "reply": 5, "cache_read": 0.1, "cache_write": 1.25}]
+   }
+  },
+  "openai": {
+   "host": "api.openai.com",
+   "models": {
+    "gpt-6.3-astra": [{"up_to": 272000, "prompt": 8, "reply": 40, "cache_read": 0.4, "cache_write": 10}, {"prompt": 16, "reply": 60, "cache_read": 0.8, "cache_write": 20}],
+    "gpt-6.2-astra": [{"up_to": 272000, "prompt": 8, "reply": 40, "cache_read": 0.4, "cache_write": 10}, {"prompt": 16, "reply": 60, "cache_read": 0.8, "cache_write": 20}],
+    "gpt-6-astra": [{"up_to": 272000, "prompt": 10, "reply": 50, "cache_read": 1, "cache_write": 12.5}, {"prompt": 20, "reply": 75, "cache_read": 2, "cache_write": 25}],
+    "gpt-6.2-sol": [{"up_to": 272000, "prompt": 2, "reply": 10, "cache_read": 0.1, "cache_write": 2.5}, {"prompt": 4, "reply": 15, "cache_read": 0.2, "cache_write": 5}],
+    "gpt-6.1-sol": [{"up_to": 272000, "prompt": 2, "reply": 10, "cache_read": 0.1, "cache_write": 2.5}, {"prompt": 4, "reply": 15, "cache_read": 0.2, "cache_write": 5}],
+    "gpt-6-sol": [{"up_to": 272000, "prompt": 2, "reply": 10, "cache_read": 0.2, "cache_write": 2.5}, {"prompt": 4, "reply": 15, "cache_read": 0.4, "cache_write": 5}],
+    "gpt-6.1-terra": [{"up_to": 272000, "prompt": 1, "reply": 5, "cache_read": 0.05, "cache_write": 1.25}, {"prompt": 2, "reply": 7.5, "cache_read": 0.1, "cache_write": 2.5}],
+    "gpt-6-luna": [{"up_to": 272000, "prompt": 0.1, "reply": 0.5, "cache_read": 0.01, "cache_write": 0.125}, {"prompt": 0.2, "reply": 0.75, "cache_read": 0.02, "cache_write": 0.25}],
+    "gpt-5.6-sol": [{"up_to": 272000, "prompt": 5, "reply": 30, "cache_read": 0.5, "cache_write": 6.25}, {"prompt": 10, "reply": 45, "cache_read": 1, "cache_write": 12.5}],
+    "gpt-5.6-terra": [{"up_to": 272000, "prompt": 2, "reply": 12, "cache_read": 0.2, "cache_write": 2.5}, {"prompt": 4, "reply": 18, "cache_read": 0.4, "cache_write": 5}],
+    "gpt-5.6-luna": [{"up_to": 272000, "prompt": 0.2, "reply": 1.2, "cache_read": 0.02, "cache_write": 0.25}, {"prompt": 0.4, "reply": 1.8, "cache_read": 0.04, "cache_write": 0.5}],
+    "gpt-5.5": [{"up_to": 272000, "prompt": 5, "reply": 30, "cache_read": 0.5}, {"prompt": 10, "reply": 45, "cache_read": 1}],
+    "gpt-5.5-pro": [{"up_to": 272000, "prompt": 30, "reply": 180}, {"prompt": 60, "reply": 270}],
+    "gpt-5.4": [{"up_to": 272000, "prompt": 2.5, "reply": 15, "cache_read": 0.25}, {"prompt": 5, "reply": 22.5, "cache_read": 0.5}],
+    "gpt-5.4-pro": [{"up_to": 272000, "prompt": 30, "reply": 180}, {"prompt": 60, "reply": 270}],
+    "gpt-5.4-mini": [{"prompt": 0.75, "reply": 4.5, "cache_read": 0.075}],
+    "gpt-5.4-nano": [{"prompt": 0.2, "reply": 1.25, "cache_read": 0.02}],
+    "gpt-5.2": [{"prompt": 1.75, "reply": 14, "cache_read": 0.175}],
+    "gpt-5.2-pro": [{"prompt": 21, "reply": 168}],
+    "gpt-5.1": [{"prompt": 1.25, "reply": 10, "cache_read": 0.125}],
+    "gpt-4.1": [{"prompt": 2, "reply": 8, "cache_read": 0.5}],
+    "gpt-4.1-mini": [{"prompt": 0.4, "reply": 1.6, "cache_read": 0.1}],
+    "gpt-4o": [{"prompt": 2.5, "reply": 10, "cache_read": 1.25}],
+    "gpt-4o-2024-05-13": [{"prompt": 5, "reply": 15}],
+    "gpt-4o-mini": [{"prompt": 0.15, "reply": 0.6, "cache_read": 0.075}]
+   }
+  },
+  "google": {
+   "host": "generativelanguage.googleapis.com",
+   "note": "gemini-3.8-flash and gemini-3.6-flash cost half of this until 31 December 2026. From 12 January 2027 cache writes on Gemini 4 cost 1.25 times the prompt price.",
+   "models": {
+    "gemini-4-carbon": [{"prompt": 4, "reply": 20, "cache_read": 0.2}],
+    "gemini-4-neon": [{"prompt": 3, "reply": 15, "cache_read": 0.15}],
+    "gemini-4-hydrogen": [{"prompt": 1.5, "reply": 7.5, "cache_read": 0.075}],
+    "gemini-helium": [{"prompt": 1.5, "reply": 7.5, "cache_read": 0.075}],
+    "gemini-3.8-flash": [{"prompt": 1.5, "reply": 7.5, "cache_read": 0.15}],
+    "gemini-3.6-flash": [{"prompt": 1.5, "reply": 7.5, "cache_read": 0.15}],
+    "gemini-3.5-flash-lite": [{"prompt": 0.3, "reply": 2.5, "cache_read": 0.03}],
+    "gemini-3.1-pro-preview": [{"up_to": 200000, "prompt": 2, "reply": 12, "cache_read": 0.2}, {"prompt": 4, "reply": 18, "cache_read": 0.4}],
+    "gemini-3.1-flash-lite": [{"prompt": 0.25, "reply": 1.5, "cache_read": 0.025}],
+    "gemini-3-flash-preview": [{"prompt": 0.5, "reply": 3, "cache_read": 0.05}],
+    "gemini-2.5-flash-lite": [{"prompt": 0.1, "reply": 0.4, "cache_read": 0.01}]
+   }
+  },
+  "groq": {
+   "host": "api.groq.com",
+   "models": {
+    "gpt-oss-120b": [{"prompt": 0.33, "reply": 0.71, "cache_read": 0.165}],
+    "gpt-oss-20b": [{"prompt": 0.17, "reply": 0.36, "cache_read": 0.085}],
+    "qwen3.8-27b": [{"prompt": 0.8, "reply": 4}]
+   }
+  },
+  "deepseek": {
+   "host": "api.deepseek.com",
+   "note": "Peak hours do not count on Chinese public holidays, which off_peak does not know: on those days the price is too high.",
+   "off_peak": {"share": 0.5, "peak_utc_hours": [[1, 4], [6, 10]], "peak_weekdays": [1, 2, 3, 4, 5]},
+   "models": {
+    "deepseek-flash": [{"prompt": 0.3, "reply": 1.2, "cache_read": 0.006}],
+    "deepseek-v4-flash": [{"prompt": 0.3, "reply": 1.2, "cache_read": 0.006}],
+    "deepseek-v4-pro": [{"prompt": 1.32, "reply": 3.96, "cache_read": 0.044}]
+   }
+  },
+  "xai": {
+   "host": "api.x.ai",
+   "models": {
+    "grok-4.7": [{"up_to": 199999, "prompt": 2, "reply": 6, "cache_read": 0.5}, {"prompt": 4, "reply": 12, "cache_read": 1}],
+    "grok-4.6": [{"up_to": 199999, "prompt": 2, "reply": 6, "cache_read": 0.5}, {"prompt": 4, "reply": 12, "cache_read": 1}],
+    "grok-4.5": [{"up_to": 199999, "prompt": 2, "reply": 6, "cache_read": 0.3}, {"prompt": 4, "reply": 12, "cache_read": 0.6}],
+    "grok-4.3": [{"up_to": 199999, "prompt": 1.25, "reply": 2.5, "cache_read": 0.2}, {"prompt": 2.5, "reply": 5, "cache_read": 0.4}],
+    "grok-4.20-multi-agent-0309": [{"up_to": 199999, "prompt": 1.25, "reply": 2.5, "cache_read": 0.2}, {"prompt": 2.5, "reply": 5, "cache_read": 0.4}],
+    "grok-4.20-0309-reasoning": [{"up_to": 199999, "prompt": 1.25, "reply": 2.5, "cache_read": 0.2}, {"prompt": 2.5, "reply": 5, "cache_read": 0.4}],
+    "grok-4.20-0309-non-reasoning": [{"up_to": 199999, "prompt": 1.25, "reply": 2.5, "cache_read": 0.2}, {"prompt": 2.5, "reply": 5, "cache_read": 0.4}]
+   }
+  }
+ }
+}

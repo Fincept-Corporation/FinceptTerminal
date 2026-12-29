@@ -17,12 +17,11 @@
 #include "screens/crypto_trading/CryptoTickerBar.h"
 #include "screens/crypto_trading/CryptoTradingScreen.h"
 #include "screens/crypto_trading/CryptoWatchlist.h"
+#include "services/crypto/Perpetuals.h"
 #include "storage/repositories/PaperTradingRepository.h"
-#include "trading/ExchangeService.h"
 #include "trading/ExchangeSession.h"
 #include "trading/ExchangeSessionManager.h"
-#include "trading/ExchangeSession.h"
-#include "trading/ExchangeSessionManager.h"
+#include "trading/ExitPlans.h"
 #include "trading/OrderMatcher.h"
 #include "trading/PaperMarkService.h"
 #include "trading/PaperTrading.h"
@@ -45,6 +44,7 @@
 #include <QtConcurrent/QtConcurrent>
 
 #include <algorithm>
+#include <cmath>
 
 namespace fincept::screens {
 
@@ -158,6 +158,7 @@ void CryptoTradingScreen::flush_ws_updates() {
         }
         pending_candles_.clear();
         chart_->append_candles(bars);
+        bottom_panel_->set_flow_candles(bars, false);
     }
 
     // Flush buffered trade entries — one loop instead of one invokeMethod per trade
@@ -191,7 +192,13 @@ void CryptoTradingScreen::flush_ws_updates() {
         // Feed WS prices into paper trading engine on a worker thread — every tick
         // would otherwise do 3N+ SQLite ops on the UI thread (price update, order
         // match, SL/TP check) plus 1-5 queries for UI refresh at 10Hz.
-        if (trading_mode_ == TradingMode::Paper && !portfolio_id_.isEmpty()) {
+        // Only prices of now: a subscription starts with the last ticker the hub holds,
+        // which is as old as the time the screen was away. Shown above, but it must not
+        // fill an order or trigger a stop.
+        const auto* stream = session();
+        batch.removeIf(
+            [stream](const TickerData& t) { return !stream_price_fills_paper(stream->cached_price_age_ms(t.symbol)); });
+        if (trading_mode_ == TradingMode::Paper && !portfolio_id_.isEmpty() && !batch.isEmpty()) {
             // Drop this tick if the previous batch is still running — keeps us
             // from queueing work faster than the DB can drain it.
             bool expected = false;
@@ -246,6 +253,7 @@ void CryptoTradingScreen::flush_ws_updates() {
                             pd.ask = ticker.ask;
                             pd.timestamp = ticker.timestamp;
                             OrderMatcher::instance().check_orders(ticker.symbol, pd, pid);
+                            pt_liquidate(pid, ticker.symbol, ticker.last); // first: a stop past it cannot save more
                             OrderMatcher::instance().check_sl_tp_triggers(pid, ticker.symbol, ticker.last);
                         }
                         r.positions = pt_get_positions(pid);
@@ -266,18 +274,20 @@ void CryptoTradingScreen::flush_ws_updates() {
                         return; // widget destroyed — nothing to reset
                     QMetaObject::invokeMethod(
                         self,
-                        [self, r]() {
+                        [self, r, pid]() {
                             if (!self)
                                 return;
                             self->paper_bookkeeping_in_flight_.store(false);
-                            // Switched to LIVE while this ran: paper rows must not land
-                            // in the live account views.
-                            if (self->trading_mode_ != TradingMode::Paper)
+                            // Switched to LIVE (or to another exchange's paper account)
+                            // while this ran: these rows must not land in the new view.
+                            if (self->trading_mode_ != TradingMode::Paper || self->portfolio_id_ != pid)
                                 return;
                             self->bottom_panel_->set_positions(r.positions);
+                            self->push_paper_holdings(r.positions);
                             if (r.fill_occurred) {
                                 self->portfolio_ = r.portfolio;
                                 self->order_entry_->set_balance(r.portfolio.balance, r.portfolio.currency);
+                                self->bottom_panel_->set_exit_plans(ExitPlans::instance().plans_of(pid));
                                 self->bottom_panel_->set_orders(r.orders);
                                 self->bottom_panel_->set_trades(r.trades, r.portfolio.currency);
                                 self->bottom_panel_->set_stats(r.stats, r.portfolio.currency, r.quote_assets);
@@ -299,8 +309,6 @@ void CryptoTradingScreen::flush_ws_updates() {
 void CryptoTradingScreen::refresh_ticker() {
     if (!initialized_)
         return;
-    // This screen's own exchange session — never ExchangeService's process-wide
-    // "current exchange", which another window may have switched.
     auto* es = session();
     const auto cached = es->get_cached_price(selected_symbol_);
     if (cached.last > 0) {
@@ -404,14 +412,17 @@ void CryptoTradingScreen::refresh_portfolio() {
             return;
         QMetaObject::invokeMethod(
             self,
-            [self, s]() {
+            [self, s, pid]() {
                 if (!self)
                     return;
-                if (self->trading_mode_ != TradingMode::Paper)
-                    return; // switched to LIVE while the read ran — keep paper rows out of live views
+                if (self->trading_mode_ != TradingMode::Paper || self->portfolio_id_ != pid)
+                    return; // LIVE, or another exchange's paper account, while the read ran
                 self->portfolio_ = s.portfolio;
                 self->order_entry_->set_balance(s.portfolio.balance, s.portfolio.currency);
+                self->order_entry_->set_fee_rate(s.portfolio.fee_rate, tr("the paper account's own"));
+                self->push_paper_holdings(s.positions);
                 self->bottom_panel_->set_positions(s.positions);
+                self->bottom_panel_->set_exit_plans(ExitPlans::instance().plans_of(pid));
                 self->bottom_panel_->set_orders(s.orders);
                 self->bottom_panel_->set_trades(s.trades, s.portfolio.currency);
                 self->bottom_panel_->set_stats(s.stats, s.portfolio.currency, s.quote_assets);
@@ -465,7 +476,8 @@ void CryptoTradingScreen::refresh_market_info() {
     (void)QtConcurrent::run([self, symbol, ex]() {
         if (!self)
             return;
-        auto fr = ExchangeSessionManager::instance().session(ex)->fetch_funding_rate(symbol);
+        const auto fr = services::crypto::read_perpetual(ExchangeSessionManager::instance().session(ex)->request(
+            QStringLiteral("fetch_funding_rate"), {{"symbol", symbol}}));
         QMetaObject::invokeMethod(
             self,
             [self, symbol, ex, fr]() {
@@ -473,8 +485,8 @@ void CryptoTradingScreen::refresh_market_info() {
                     return;
                 if (self->selected_symbol_ != symbol || self->exchange_id_ != ex)
                     return; // user switched symbols — discard stale result
-                if (fr.symbol.isEmpty() || (fr.mark_price <= 0.0 && fr.funding_rate == 0.0 &&
-                                            fr.next_funding_timestamp <= 0)) {
+                if (fr.symbol.isEmpty() ||
+                    (!(fr.price > 0.0) && !std::isfinite(fr.funding) && fr.next_funding_ms <= 0)) {
                     // Daemon error / venue without funding (spot): no fabricated 0.0000 % /
                     // $0 mark — hide the ribbon's mark/index chips and let the MARKET tiles
                     // say why instead of loading forever.
@@ -486,12 +498,14 @@ void CryptoTradingScreen::refresh_market_info() {
                 }
                 // Mark / index prices are in the quote asset of the market they come from.
                 self->market_info_cache_.symbol = self->market_.valid() ? self->market_.symbol : symbol;
-                self->market_info_cache_.funding_rate = fr.funding_rate;
-                self->market_info_cache_.mark_price = fr.mark_price;
-                self->market_info_cache_.index_price = fr.index_price;
-                self->market_info_cache_.next_funding_time = fr.next_funding_timestamp;
+                const auto or_none = [](double price) { return price > 0.0 ? price : 0.0; };
+                self->market_info_cache_.funding_rate = fr.funding;
+                self->market_info_cache_.funding_hours = fr.funding_hours;
+                self->market_info_cache_.mark_price = or_none(fr.price);
+                self->market_info_cache_.index_price = or_none(fr.index);
+                self->market_info_cache_.next_funding_time = fr.next_funding_ms;
                 self->market_info_cache_.has_data = true;
-                self->ticker_bar_->update_mark_price(fr.mark_price, fr.index_price);
+                self->ticker_bar_->update_mark_price(or_none(fr.price), or_none(fr.index));
                 self->bottom_panel_->set_market_info(self->market_info_cache_);
             },
             Qt::QueuedConnection);
@@ -508,14 +522,14 @@ void CryptoTradingScreen::refresh_market_info() {
                     return;
                 if (self->selected_symbol_ != symbol || self->exchange_id_ != ex)
                     return; // user switched symbols — discard stale result
-                if (oi.symbol.isEmpty() || oi.open_interest_value <= 0.0) {
+                if (oi.symbol.isEmpty() || (oi.open_interest_value <= 0.0 && oi.open_interest <= 0.0)) {
                     // Daemon error / unsupported — say so rather than a fake $0 OI.
                     self->bottom_panel_->set_open_interest_unavailable(
                         self->is_perp_market() ? tr("not reported by %1").arg(ex.toUpper())
                                                : tr("spot market — no open interest"));
                     return;
                 }
-                // The OI value is in the quote asset of the market it comes from.
+                // In coins and in the market's quote asset; many venues report only one of them.
                 self->market_info_cache_.symbol = self->market_.valid() ? self->market_.symbol : symbol;
                 self->market_info_cache_.open_interest = oi.open_interest;
                 self->market_info_cache_.open_interest_value = oi.open_interest_value;
@@ -528,6 +542,11 @@ void CryptoTradingScreen::refresh_market_info() {
 
 void CryptoTradingScreen::refresh_candles() {
     async_fetch_candles(selected_symbol_, chart_->current_timeframe());
+}
+
+void CryptoTradingScreen::refresh_live_account() {
+    account_orders_.at_ms = 0;
+    refresh_live_data();
 }
 
 void CryptoTradingScreen::refresh_live_data() {

@@ -9,6 +9,8 @@ import os
 import requests
 from typing import Dict, Any
 
+import bis_bulk
+import fincept_connector as fc
 from sdmx_json import flatten, compact
 
 BASE_URL = "https://stats.bis.org/api/v1"
@@ -20,7 +22,7 @@ session = requests.Session()
 adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=3)
 session.mount('https://', adapter)
 session.mount('http://', adapter)
-session.headers.update({"User-Agent": "FinceptTerminal/4.5 (+https://fincept.in)"})
+session.headers.update({"User-Agent": "FinceptTerminal/4.5 (+https://finceptterminal.ai)"})
 
 
 def _make_request(endpoint: str, params: Dict = None, accept: str = DATA_ACCEPT) -> Any:
@@ -29,26 +31,36 @@ def _make_request(endpoint: str, params: Dict = None, accept: str = DATA_ACCEPT)
     try:
         response = session.get(url, params=params, headers={"Accept": accept}, timeout=60)
         if response.status_code == 404:
-            return {"error": "No data for this query (HTTP 404) - check the country/series codes"}
+            return {"error": "No data for this query (HTTP 404) - check the country/series codes", "code": "no_data"}
         response.raise_for_status()
         return response.json()
-    except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}: {e.response.text[:200] or str(e)}"}
     except requests.exceptions.RequestException as e:
-        return {"error": f"Request failed: {str(e)}"}
-    except (json.JSONDecodeError, ValueError) as e:
-        return {"error": f"JSON decode error: {str(e)}"}
+        message = fc.request_error("The BIS statistics service", e)
+        code = fc.classify_error(message)
+        if code == "upstream_down":
+            message += f". The same statistics are at {bis_bulk.PORTAL}"
+        return {"error": message, "code": code}
+    except ValueError:
+        return {"error": "The BIS statistics service returned a response that is not JSON", "code": "upstream_down"}
 
 
 def _fetch(flow: str, key: str, last_n: int, label: str) -> Any:
     """Fetch one BIS dataflow slice and flatten it to {label: [series...], count}."""
     data = _make_request(f"data/{flow}/{key}", params={"lastNObservations": last_n})
-    if isinstance(data, dict) and "error" in data:
+    note = {}
+    if data.get("code") == "upstream_down" and flow in bis_bulk.FLOWS:
+        # The API does not answer: the same series are in the bulk files
+        try:
+            data = bis_bulk.fetch(flow, key, last_n=last_n)
+            note = {"note": "The BIS API did not answer: read from the bulk files of data.bis.org"}
+        except (requests.exceptions.RequestException, ValueError):
+            pass
+    if "error" in data:
         return data
     series = compact(flatten(data))
     if not series:
-        return {"error": "No series returned", "flow": flow, "key": key}
-    return {label: series, "count": len(series), "flow": flow, "key": key}
+        return {"error": "No series returned: check the country/series codes", "code": "no_data", "flow": flow, "key": key}
+    return {label: series, "count": len(series), "flow": flow, "key": key, **note}
 
 
 def get_total_credit(country: str = "US", sector: str = "P") -> Any:

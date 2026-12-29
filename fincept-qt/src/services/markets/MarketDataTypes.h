@@ -94,6 +94,17 @@ struct QuoteData {
     /// use MarketDataService::quote_fetched_ms() for the quote's real age.
     /// 0 = unknown (older script / cache row).
     qint64 fetched_at = 0;
+    /// True when this is a saved quote handed out because Yahoo could not be asked
+    /// for a newer one (throttling us, or unreachable); fetched_at says how old it
+    /// is, and market_state describes THAT moment. Better shown, marked as old, than
+    /// nothing, but it is not the current price: do not trigger an alert or fill an
+    /// order on it. It is asked for again every minute until Yahoo answers.
+    bool stale = false;
+    /// Who quoted the price when it was not Yahoo Finance: a connected broker ("Zerodha")
+    /// or a data provider ("Finnhub") that stood in for it (MarketFallback.h). Empty =
+    /// Yahoo Finance. exchange_delay_min is then that source's delay, and `volume` 0 when
+    /// it does not count the whole market's. For the user: quote_source_text().
+    QString source{};
 };
 
 /// Company / instrument fundamentals.
@@ -166,6 +177,8 @@ struct InfoData {
     double recommendation_mean = kMarketDataAbsent; ///< 1 = strong buy ... 5 = sell
 };
 
+/// Open to close are adjusted for splits and dividends: right for a return over time, too low
+/// for a price once a dividend has been paid since. Show as_traded() wherever a bar is a price.
 struct HistoryPoint {
     qint64 timestamp = 0; // seconds since epoch
     double open = 0;
@@ -173,6 +186,25 @@ struct HistoryPoint {
     double low = 0;
     double close = 0;
     qint64 volume = 0;
+    double price_close = 0; // close as traded; 0 = same as close
+
+    /// The whole bar at the prices it traded at (0 stays 0: not reported).
+    /// services/equity/AsTradedBars.h does the same for the script's JSON bars.
+    HistoryPoint as_traded() const {
+        HistoryPoint p = *this;
+        if (!(price_close > 0) || !(close > 0))
+            return p;
+        const double factor = price_close / close;
+        p.open *= factor;
+        // A close at the day's high or low stays there whatever the rounding of the factor.
+        if (high > 0)
+            p.high = qMax(high * factor, price_close);
+        if (low > 0)
+            p.low = qMin(low * factor, price_close);
+        p.close = price_close;
+        p.price_close = 0;
+        return p;
+    }
 };
 
 struct TickerDef {

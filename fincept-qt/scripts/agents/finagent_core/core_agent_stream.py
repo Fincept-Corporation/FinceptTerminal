@@ -1,56 +1,29 @@
 """
-Core Agent Streaming - Real-time streaming responses via named pipes
+Core Agent Streaming - the live output of an agent or team run.
 
-Supports:
-- Token-by-token streaming
-- Thinking/reasoning step streaming
-- Tool call notifications
-- Progress updates
+Emits, through a callback, what the terminal shows while a run is going on: the
+answer as it is written (token), what the run is doing (thinking), each tool call
+(tool, tool_result), and the end (done or error). main.py prints them as one line
+each; the generators also yield tokens, warnings and errors for the final result.
 """
 
-from typing import Dict, Any, Optional, Generator, Callable
+from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
 import logging
-import json
-import sys
-import os
-import re as _re
 
-# Strip all emoji and non-BMP characters from text before emitting.
-# This avoids cp1252 encoding errors on Windows and keeps terminal output clean.
-_EMOJI_RE = _re.compile(
-    "["
-    "\U0001F600-\U0001F64F"  # emoticons
-    "\U0001F300-\U0001F5FF"  # symbols & pictographs
-    "\U0001F680-\U0001F6FF"  # transport & map
-    "\U0001F700-\U0001F77F"  # alchemical
-    "\U0001F780-\U0001F7FF"  # geometric extended
-    "\U0001F800-\U0001F8FF"  # supplemental arrows
-    "\U0001F900-\U0001F9FF"  # supplemental symbols
-    "\U0001FA00-\U0001FA6F"  # chess symbols
-    "\U0001FA70-\U0001FAFF"  # symbols extended-A
-    "\U00002702-\U000027B0"  # dingbats
-    "\U000024C2-\U0001F251"  # enclosed characters
-    "]+",
-    flags=_re.UNICODE
-)
-
-def _strip_emoji(text: str) -> str:
-    return _EMOJI_RE.sub("", text)
-
-# Add parent directory to path for imports
-from pathlib import Path
-parent_dir = str(Path(__file__).parent.parent)
-if parent_dir not in sys.path:
-    sys.path.insert(0, parent_dir)
+from finagent_core.stream_text import ThinkFilter, chunk_text, pieces, strip_emoji, tool_finished, tool_started
 
 logger = logging.getLogger(__name__)
 
+Chunk = Dict[str, Any]
+
+# Providers known to stream. An address of the user's own may not: a run that fails
+# there before it did anything is repeated without streaming.
+_KNOWN_TO_STREAM = {"openai", "anthropic", "groq", "together", "fireworks", "ollama",
+                    "fincept", "google", "deepseek", "openrouter"}
+
 
 class StreamingCoreAgent:
-    """
-    Streaming version of CoreAgent.
-    Yields chunks for real-time UI updates.
-    """
+    """Streaming version of CoreAgent."""
 
     def __init__(
         self,
@@ -60,69 +33,54 @@ class StreamingCoreAgent:
     ):
         self.api_keys = api_keys or {}
         self.user_id = user_id
-        self.stream_callback = stream_callback or self._default_callback
-        self._agent = None
-        self._current_config = None
-
-    def _default_callback(self, chunk_type: str, content: str, metadata: Optional[Dict] = None):
-        """Default callback - print to stdout as JSON lines"""
-        chunk = {
-            "type": chunk_type,
-            "content": content,
-            "metadata": metadata
-        }
-        print(json.dumps(chunk), flush=True)
+        self.stream_callback = stream_callback or (lambda chunk_type, content, metadata=None: None)
 
     def emit(self, chunk_type: str, content: str, metadata: Optional[Dict] = None):
         """Emit a stream chunk"""
         self.stream_callback(chunk_type, content, metadata)
 
-    def _resolve_provider_from_keys(self) -> str:
-        """Derive provider from api_keys instead of defaulting to openai."""
-        keys = self.api_keys or {}
-        preferred = ["fincept", "ollama", "anthropic", "google", "groq",
-                     "deepseek", "openai", "openrouter"]
-        for provider in preferred:
-            if keys.get(provider) or keys.get(f"{provider.upper()}_API_KEY"):
-                return provider
-        for k, v in keys.items():
-            if k.endswith("_API_KEY") and v:
-                return k[:-8].lower()
-        return "openai"
+    def _token(self, text: str) -> Chunk:
+        self.emit("token", text)
+        return {"type": "token", "content": text}
+
+    def _error(self, text: str) -> Chunk:
+        self.emit("error", text)
+        return {"type": "error", "content": text}
+
+    def _done(self, text: str) -> Chunk:
+        self.emit("done", text)
+        return {"type": "done", "content": text}
+
+    def _warnings(self, notes: List[str]) -> Generator[Chunk, None, None]:
+        """Requested features that are not in effect (a tool whose package is
+        missing, ...): said in the stream and passed on for the final result."""
+        for note in notes:
+            self.emit("thinking", f"Note: {note}")
+            yield {"type": "warning", "content": note}
+
+    def _show_tool(self, event: Any, kind: str, who: str = "") -> None:
+        """Status line for a tool event; `kind` is the event's name."""
+        tool = getattr(event, "tool", None)
+        prefix = f"{who}: " if who else ""
+        if kind == "ToolCallStarted":
+            self.emit("tool", prefix + tool_started(tool))
+        else:
+            self.emit("tool_result", prefix + tool_finished(tool))
+
+    # ── One agent ─────────────────────────────────────────────────────────────
 
     def run_streaming(
         self,
         query: str,
         config: Dict[str, Any],
         session_id: Optional[str] = None
-    ) -> Generator[Dict[str, Any], None, None]:
+    ) -> Generator[Chunk, None, None]:
         """Execute agent with streaming output."""
-        try:
-            from finagent_core.core_agent import CoreAgent
-        except ImportError:
-            from core_agent import CoreAgent
+        from finagent_core.core_agent import CoreAgent
 
-        # Emit thinking indicator
         self.emit("thinking", "Analyzing your request...")
-
-        # Create or reuse agent
         core = CoreAgent(api_keys=self.api_keys, user_id=self.user_id)
-
-        # Check if model supports streaming
-        model_config = config.get("model", {})
-        # Resolve provider from api_keys if not explicitly set in config
-        provider = model_config.get("provider") or self._resolve_provider_from_keys()
-
-        # Providers that support native streaming
-        streaming_providers = ["openai", "anthropic", "groq", "together", "fireworks", "ollama",
-                               "fincept", "google", "deepseek", "openrouter"]
-
-        if provider in streaming_providers:
-            # Use native streaming
-            yield from self._stream_native(core, query, config, session_id)
-        else:
-            # Simulate streaming for non-streaming providers
-            yield from self._stream_simulated(core, query, config, session_id)
+        yield from self._stream_native(core, query, config, session_id)
 
     def _stream_native(
         self,
@@ -130,124 +88,54 @@ class StreamingCoreAgent:
         query: str,
         config: Dict[str, Any],
         session_id: Optional[str]
-    ) -> Generator[Dict[str, Any], None, None]:
-        """Stream using native provider streaming support."""
+    ) -> Generator[Chunk, None, None]:
+        """Stream the run of the persona `config` describes. It is the persona a run
+        without streaming uses: an agent of its own here kept every persona's
+        memories in one shared store, readable by all of them."""
+        started = False  # text shown or a tool called: the run cannot be repeated unseen
         try:
-            # Enable streaming in config
-            config = config.copy()
-            config["stream"] = True
-
-            # Create agent with streaming
-            agent = core._create_agent(config)
-            # Requested features that are not in effect (e.g. a tool whose
-            # package is missing): say so in the stream rather than nowhere.
-            for note in core.build_warnings:
-                self.emit("thinking", f"Note: {note}")
-                yield {"type": "warning", "content": note}
-
-            # Check guardrails first
-            if core._guardrails:
-                self.emit("thinking", "Checking input guardrails...")
-                guard_result = core.check_input(query)
-                if not guard_result["passed"]:
-                    self.emit("error", f"Input rejected: {guard_result['violations']}")
-                    return
-                query = guard_result["text"]
-
+            runtime = core.runtime_for(config, session_id)
+            yield from self._warnings(core.last_warnings)
             self.emit("thinking", "Generating response...")
 
-            # Run with streaming
-            run_kwargs = {"input": query, "stream": True}
-            if session_id:
-                run_kwargs["session_id"] = session_id
-
-            response = agent.run(**run_kwargs)
-
-            # Handle streaming response
-            full_content = ""
-            # Think-block filter state: skip tokens inside <think>...</think>
-            in_think = False
-            think_buf = ""
-
-            if hasattr(response, '__iter__') and not isinstance(response, str):
-                # Iterable response (true streaming)
-                for chunk in response:
-                    # A failed run (bad/missing API key, provider error) arrives as a
-                    # RunErrorEvent whose `content` is the error text. It used to be
-                    # emitted as an ordinary TOKEN and the run reported as successful,
-                    # so the UI showed the error message as the agent's answer.
-                    if getattr(chunk, 'event', None) == 'RunError':
-                        from finagent_core.run_errors import explain_llm_error
-                        err_text = explain_llm_error(str(getattr(chunk, 'content', None) or 'Agent run failed'))
-                        self.emit("error", err_text)
-                        yield {"type": "error", "content": err_text}
-                        return
-                    if hasattr(chunk, 'content'):
-                        content = chunk.content
-                    elif isinstance(chunk, dict):
-                        content = chunk.get('content', str(chunk))
-                    else:
-                        content = str(chunk)
-
-                    full_content += content
-
-                    # Filter <think>...</think> blocks from streamed tokens
-                    think_buf += content
-                    visible = ""
-                    while think_buf:
-                        if in_think:
-                            end = think_buf.find("</think>")
-                            if end == -1:
-                                think_buf = ""  # still inside think block, discard
-                                break
-                            else:
-                                in_think = False
-                                think_buf = think_buf[end + len("</think>"):]
-                        else:
-                            start = think_buf.find("<think>")
-                            if start == -1:
-                                visible += think_buf
-                                think_buf = ""
-                                break
-                            else:
-                                visible += think_buf[:start]
-                                in_think = True
-                                think_buf = think_buf[start + len("<think>"):]
-
-                    if visible:
-                        visible = _strip_emoji(visible)
-                        self.emit("token", visible)
-                        yield {"type": "token", "content": visible}
-            else:
-                # Non-streaming response - strip think blocks then chunk-emit
-                from finagent_core.run_errors import run_error_text
-                run_err = run_error_text(response)
-                if run_err:
-                    self.emit("error", run_err)
-                    yield {"type": "error", "content": run_err}
-                    return
-                content = core.get_response_content(response)
-                full_content = content
-                visible_content = _strip_emoji(
-                    _re.sub(r'<think>.*?</think>', '', content, flags=_re.DOTALL).strip()
-                )
-                for i in range(0, len(visible_content), 50):
-                    chunk = visible_content[i:i+50]
-                    self.emit("token", chunk)
-                    yield {"type": "token", "content": chunk}
-
-            # Strip think blocks and emojis from final content
-            clean_content = _strip_emoji(
-                _re.sub(r'<think>.*?</think>', '', full_content, flags=_re.DOTALL).strip()
-            )
-
-            # Emit completion
-            self.emit("done", clean_content, {"total_tokens": len(clean_content)})
-            yield {"type": "done", "content": clean_content}
-
+            think, shown, error = ThinkFilter(), "", None
+            for event in runtime.run(query, session_id=session_id, stream=True, stream_events=True):
+                kind = getattr(event, "event", None)
+                if kind == "RunError":
+                    # A failed run (bad/missing API key, provider error): its content is
+                    # the error text, never part of the answer.
+                    error = str(getattr(event, "content", None) or "Agent run failed")
+                    break
+                if kind in ("ToolCallStarted", "ToolCallCompleted", "ToolCallError"):
+                    started = True
+                    self._show_tool(event, kind)
+                    continue
+                if kind not in (None, "RunContent"):
+                    continue  # the other events repeat the answer or describe the run
+                visible = strip_emoji(think.feed(chunk_text(event)))
+                if visible:
+                    started = True
+                    shown += visible
+                    yield self._token(visible)
         except Exception as e:
-            self.emit("error", str(e))
-            yield {"type": "error", "content": str(e)}
+            error = str(e) or type(e).__name__
+
+        if error is None:
+            rest = strip_emoji(think.flush())
+            if rest:
+                shown += rest
+                yield self._token(rest)
+            yield self._done(shown.strip())
+            return
+
+        from finagent_core.run_errors import NO_MODEL_MESSAGE, explain_llm_error
+        error = explain_llm_error(error)
+        provider = str((config.get("model") or {}).get("provider") or "").lower()
+        if started or provider in _KNOWN_TO_STREAM or error.startswith(NO_MODEL_MESSAGE):
+            yield self._error(error)
+            return
+        logger.warning("Streaming run failed, running without streaming provider=%s", provider)
+        yield from self._stream_simulated(core, query, config, session_id)
 
     def _stream_simulated(
         self,
@@ -255,191 +143,105 @@ class StreamingCoreAgent:
         query: str,
         config: Dict[str, Any],
         session_id: Optional[str]
-    ) -> Generator[Dict[str, Any], None, None]:
-        """Simulate streaming for non-streaming providers."""
+    ) -> Generator[Chunk, None, None]:
+        """The whole answer at once, for an address that does not stream."""
+        from finagent_core.run_errors import run_error_text
         try:
             self.emit("thinking", "Processing (non-streaming provider)...")
-
-            # Run without streaming
             response = core.run(query, config, session_id)
-            for note in core.last_warnings:
-                self.emit("thinking", f"Note: {note}")
-                yield {"type": "warning", "content": note}
-            from finagent_core.run_errors import run_error_text
             run_err = run_error_text(response)
             if run_err:
-                # A failed run's content is the error text — never stream it
-                # as the answer.
-                self.emit("error", run_err)
-                yield {"type": "error", "content": run_err}
+                yield self._error(run_err)
                 return
-            content = core.get_response_content(response)
-
-            # Simulate streaming by chunking output
-            chunk_size = 30  # Characters per chunk
-            for i in range(0, len(content), chunk_size):
-                chunk = content[i:i+chunk_size]
-                self.emit("token", chunk)
-                yield {"type": "token", "content": chunk}
-
-            self.emit("done", content)
-            yield {"type": "done", "content": content}
-
+            think = ThinkFilter()
+            content = strip_emoji(think.feed(core.get_response_content(response)) + think.flush()).strip()
+            for piece in pieces(content):
+                yield self._token(piece)
+            yield self._done(content)
         except Exception as e:
-            self.emit("error", str(e))
-            yield {"type": "error", "content": str(e)}
+            yield self._error(str(e))
+
+    # ── A team ────────────────────────────────────────────────────────────────
 
     def run_team_streaming(
         self,
         query: str,
         team_config: Dict[str, Any],
         session_id: Optional[str] = None
-    ) -> Generator[Dict[str, Any], None, None]:
-        """Stream team execution using CoreAgent.run_team (Agno Team orchestration)."""
+    ) -> Generator[Chunk, None, None]:
+        """Run a team and show who is working on what. Members' answers are part of
+        the text only when the team asks for them ("Show member responses")."""
+        from finagent_core.core_agent import CoreAgent
+        from finagent_core.run_errors import explain_llm_error, run_error_text
+
+        show_members = bool(team_config.get("show_members_responses", False))
         try:
-            try:
-                from finagent_core.core_agent import CoreAgent
-            except ImportError:
-                from core_agent import CoreAgent
-
-            members = team_config.get("agents", team_config.get("members", []))
-            mode = team_config.get("mode", "coordinate")
-
-            self.emit("thinking", f"Initializing team ({mode} mode, {len(members)} agents)...")
-
             core = CoreAgent(api_keys=self.api_keys, user_id=self.user_id)
+            team = core.build_team(team_config)
+            yield from self._warnings(core.last_warnings)
+            members = [m["agent"] for m in team.get_agents()]
+            self.emit("thinking", f"Team of {len(members)}: the leader is reading the request...")
 
-            self.emit("thinking", "Running team via Agno Team orchestration...")
+            response, streamed, think = None, "", ThinkFilter()
+            speaker: Optional[Tuple[str, bool]] = None
+            for event in team.stream(query, session_id=session_id, stream_events=True, yield_run_output=True):
+                kind = getattr(event, "event", None)
+                if kind is None:
+                    response = event  # the finished run
+                    continue
+                of_leader = kind.startswith("Team")
+                kind = kind.removeprefix("Team")
+                who = "" if of_leader else (getattr(event, "agent_name", None) or "A member")
+                if kind == "RunError":
+                    text = str(getattr(event, "content", None) or "Team run failed")
+                    if of_leader:
+                        yield self._error(explain_llm_error(text))
+                        return
+                    self.emit("thinking", f"{who} failed: {explain_llm_error(text)}")
+                elif kind == "ToolCallStarted" and self._delegation(event, members):
+                    self.emit("thinking", self._delegation(event, members))
+                elif kind in ("ToolCallStarted", "ToolCallCompleted", "ToolCallError"):
+                    if not self._delegation(event, members):
+                        self._show_tool(event, kind, who)
+                elif kind == "RunCompleted" and not of_leader:
+                    self.emit("thinking", f"{who} finished")
+                elif kind == "RunContent" and (of_leader or show_members):
+                    if speaker != (who, of_leader):
+                        think = ThinkFilter()
+                    text = strip_emoji(think.feed(chunk_text(event)))
+                    if not text:
+                        continue
+                    if speaker != (who, of_leader) and show_members:
+                        text = ("\n\n---\n\n" if streamed else "") + f"### {who or 'Summary'}\n" + text
+                    speaker = (who, of_leader)
+                    streamed += text
+                    yield self._token(text)
 
-            # run_team returns an Agno TeamRunOutput object (not a dict).
-            # Use get_response_content() to safely extract text — same as main.py does.
-            team_response = core.run_team(query, team_config, session_id)
-            from finagent_core.run_errors import run_error_text
-            run_err = run_error_text(team_response)
+            run_err = run_error_text(response)
             if run_err:
-                self.emit("error", run_err)
-                yield {"type": "error", "content": run_err}
+                yield self._error(run_err)
                 return
-            content = core.get_response_content(team_response)
-
-            if content:
-                # Chunk the response for smoother streaming UI
-                chunk_size = 50
-                for i in range(0, len(content), chunk_size):
-                    piece = content[i:i + chunk_size]
-                    self.emit("token", piece)
-                    yield {"type": "token", "content": piece}
-
-                self.emit("done", content, {"agents": len(members)})
-                yield {"type": "done", "content": content}
-            else:
-                self.emit("done", "", {"agents": len(members)})
-                yield {"type": "done", "content": ""}
-
+            answer = core.get_response_content(response, show_members) if response is not None else streamed
+            if not streamed.strip():
+                for piece in pieces(answer):
+                    yield self._token(piece)
+            yield self._done(answer)
         except Exception as e:
-            self.emit("error", str(e))
-            yield {"type": "error", "content": str(e)}
+            yield self._error(explain_llm_error(str(e) or type(e).__name__))
 
-
-def main(args=None):
-    """Entry point for streaming agent execution."""
-    if args is None:
-        args = sys.argv[1:]
-
-    try:
-        if len(args) == 0:
-            return json.dumps({"success": False, "error": "No payload provided"})
-
-        # Parse payload
-        payload = json.loads(args[0])
-        action = payload.get("action", "run")
-        api_keys = payload.get("api_keys", {})
-        user_id = payload.get("user_id")
-        config = payload.get("config", {})
-        params = payload.get("params", {})
-        stream_id = payload.get("stream_id")
-
-        # Collected output for final response
-        full_response = ""
-        chunks = []
-
-        def collect_callback(chunk_type: str, content: str, metadata: Optional[Dict] = None):
-            """Collect chunks and print with prefixes the host execute_with_stream_callback expects."""
-            nonlocal full_response
-            chunk = {
-                "stream_id": stream_id,
-                "type": chunk_type,
-                "content": content,
-                "metadata": metadata
-            }
-            chunks.append(chunk)
-            # Escape backslashes first, then newlines so each printed line is
-            # one logical chunk. The host unescapes "\\n" -> newline after
-            # stripping the TOKEN:/THINKING:/... prefix.
-            safe = content.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "")
-            if chunk_type in ["token", "agent_token"]:
-                full_response += content
-                # Host recognises TOKEN: prefix -> "token" chunk type
-                print(f"TOKEN:{safe}", flush=True)
-            elif chunk_type == "thinking":
-                print(f"THINKING:{safe}", flush=True)
-            elif chunk_type == "tool_call":
-                print(f"TOOL:{safe}", flush=True)
-            elif chunk_type == "tool_result":
-                print(f"TOOL_RESULT:{safe}", flush=True)
-            elif chunk_type in ["done", "agent_done"]:
-                print(f"DONE:{safe}", flush=True)
-            elif chunk_type == "error":
-                print(f"ERROR:{safe}", flush=True)
-            else:
-                # Fallback: emit as token so the host forwards it
-                print(f"TOKEN:{safe}", flush=True)
-
-        agent = StreamingCoreAgent(
-            api_keys=api_keys,
-            user_id=user_id,
-            stream_callback=collect_callback
-        )
-
-        if action == "run":
-            query = params.get("query")
-            if not query:
-                return json.dumps({"success": False, "error": "Missing query"})
-
-            # Consume the generator
-            for _ in agent.run_streaming(query, config, params.get("session_id")):
-                pass
-
-        elif action == "run_team":
-            query = params.get("query")
-            team_config = params.get("team_config", config)
-            if not query:
-                return json.dumps({"success": False, "error": "Missing query"})
-
-            for _ in agent.run_team_streaming(query, team_config, params.get("session_id")):
-                pass
-
-        else:
-            # Fallback to non-streaming core_agent
-            try:
-                from finagent_core.core_agent import main as core_main
-            except ImportError:
-                from core_agent import main as core_main
-            return core_main(args)
-
-        return json.dumps({
-            "success": True,
-            "response": full_response,
-            "stream_id": stream_id,
-            "chunk_count": len(chunks)
-        })
-
-    except json.JSONDecodeError as e:
-        return json.dumps({"success": False, "error": f"Invalid JSON: {str(e)}"})
-    except Exception as e:
-        return json.dumps({"success": False, "error": str(e)})
-
-
-if __name__ == "__main__":
-    result = main()
-    print(result)
+    @staticmethod
+    def _delegation(event: Any, members: List[Any]) -> str:
+        """"Alpha is working on: ..." when the leader's tool call hands work to a
+        member, "" for any other tool."""
+        tool = getattr(event, "tool", None)
+        name = getattr(tool, "tool_name", None) or ""
+        if not name.startswith("delegate_task_to_member"):
+            return ""
+        arguments = getattr(tool, "tool_args", None) or {}
+        member_id = arguments.get("member_id")
+        who = "Every member"
+        if member_id:
+            from agno.utils.team import get_member_id
+            who = next((m.name for m in members if m.name and get_member_id(m) == member_id), member_id)
+        task = " ".join(str(arguments.get("task") or "").split())
+        return f"{who} is working on: {task[:120]}" if task else f"{who} is working"

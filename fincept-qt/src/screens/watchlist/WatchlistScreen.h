@@ -52,11 +52,13 @@ class EmptyState;
 
 namespace fincept::screens {
 
+class WatchlistAlertDialog;
 class WatchlistView;
 class WatchlistFooter;
 class WatchlistDetailPane;
 class WatchlistMapView;
 class WatchlistCorrelationView;
+class WatchlistInsightsView;
 struct WatchlistImportEntry;
 
 /// One ADD / import / drop whose symbols are being looked up (WatchlistScreen_Actions.cpp).
@@ -70,9 +72,10 @@ class WatchlistScreen : public QWidget, public IStatefulScreen, public IGroupLin
     ~WatchlistScreen() override;
 
     /// ISectionLinked — "list:<id>" (selects that list as a click does) | "table" | "map" |
-    /// "correlation" (the view buttons) | "new" (the + dialog; nothing is created without its OK) |
+    /// "correlation" | "insights" (the view buttons) | "new" (the + dialog; nothing is created without its OK) |
     /// "alerts" (the Alerts… dialog of the focus symbol, else the current row; with an empty list the
-    /// ADD box takes the focus). focus = a listed symbol: that row is selected.
+    /// ADD box takes the focus) | "all_alerts" (the ALERTS button). focus = a listed symbol: that row is
+    /// selected.
     bool open_section(const QString& section, const QString& focus) override;
 
     void restore_state(const QVariantMap& state) override;
@@ -127,7 +130,7 @@ class WatchlistScreen : public QWidget, public IStatefulScreen, public IGroupLin
     /// Non-modal message under the toolbars. `ms` = 0 keeps it until replaced / closed.
     void show_feedback(const QString& text, FeedbackTone tone, int ms = 7000, const QString& details = {});
     void clear_feedback();
-    /// "table" | "map" | "correlation".
+    /// "table" | "map" | "correlation" | "insights".
     void set_view_mode(const QString& view, bool user = true);
     void set_detail_visible(bool on, bool user = true);
     void style_view_buttons();
@@ -159,10 +162,15 @@ class WatchlistScreen : public QWidget, public IStatefulScreen, public IGroupLin
     void update_last_updated();
     void schedule_footer();
     void update_footer();
+    /// The ALERT column and the ALERTS button.
     void refresh_alert_summaries();
+    void update_alerts_button();
     void schedule_views();
     void refresh_map_view();
     void refresh_correlation_view();
+    /// The INSIGHTS page, built when it is first shown.
+    WatchlistInsightsView* insights_page();
+    void refresh_insights_view();
     void sync_fx();
     void set_display_currency(const QString& ccy);
     void on_current_row_changed();
@@ -200,6 +208,12 @@ class WatchlistScreen : public QWidget, public IStatefulScreen, public IGroupLin
     void edit_notes(const QString& symbol);
     void set_group_for(const QStringList& symbols);
     void open_alerts(const QString& symbol);
+    void open_all_alerts();
+    /// Alerts of symbols that are on no list once `leaving` left the current one; empty when
+    /// none of them is on.
+    QVector<fincept::WatchlistAlert> alerts_left_behind(const QStringList& leaving) const;
+    /// Deletes the alerts and returns those that could not be.
+    QVector<fincept::WatchlistAlert> delete_alerts(const QVector<fincept::WatchlistAlert>& alerts);
     void copy_symbols_to(const QStringList& symbols, const QString& target_id, bool move);
     void move_rows(const QStringList& moved, const QString& anchor, bool after, const QString& group_key,
                    bool has_group);
@@ -279,7 +293,10 @@ class WatchlistScreen : public QWidget, public IStatefulScreen, public IGroupLin
     QPushButton* view_table_btn_ = nullptr;
     QPushButton* view_map_btn_ = nullptr;
     QPushButton* view_corr_btn_ = nullptr;
+    QPushButton* view_insights_btn_ = nullptr;
     QPushButton* detail_btn_ = nullptr;
+    QPushButton* alerts_btn_ = nullptr;
+    QPointer<WatchlistAlertDialog> all_alerts_;
     QPushButton* refresh_btn_ = nullptr;
     QPushButton* list_menu_btn_ = nullptr;
 
@@ -313,6 +330,7 @@ class WatchlistScreen : public QWidget, public IStatefulScreen, public IGroupLin
     fincept::ui::EmptyState* empty_state_ = nullptr;
     WatchlistMapView* map_view_ = nullptr;
     WatchlistCorrelationView* corr_view_ = nullptr;
+    WatchlistInsightsView* insights_view_ = nullptr;
     WatchlistDetailPane* detail_ = nullptr;
 
     // ── Timers ──────────────────────────────────────────────────────────────

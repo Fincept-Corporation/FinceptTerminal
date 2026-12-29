@@ -23,8 +23,10 @@ constexpr const char* kFmtStoreDisplayCurrencyKey = "appearance.display_currency
 /// What Automatic resolves to right now (region / system locale / USD).
 QString fmtstore_auto_currency() {
     auto& profiles = core::market::MarketProfileStore::instance();
-    return FormatSettings::resolve_auto_display_currency(profiles.is_user_choice(), profiles.current().base_currency,
-                                                         QLocale::system());
+    // A known home country counts like a chosen region: the system's number format is often
+    // "English (United States)" elsewhere and says nothing about the user's money.
+    const bool known = profiles.is_user_choice() || !profiles.home_country().isEmpty();
+    return FormatSettings::resolve_auto_display_currency(known, profiles.home_currency(), QLocale::system());
 }
 
 /// One-time migration of the Settings > General display currency. Returns the

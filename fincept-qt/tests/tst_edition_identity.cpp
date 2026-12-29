@@ -10,6 +10,7 @@
 // purpose: they are facts about another program, not derived names.
 
 #include "app/InstanceKey.h"
+#include "core/config/Brand.h"
 #include "core/config/EditionIdentity.h"
 #include "core/config/EditionNames.h"
 
@@ -44,7 +45,16 @@ class TstEditionIdentity : public QObject {
     void instance_key_other_root_is_its_own_instance();
     void instance_key_root_spellings_meet();
     void instance_key_canonical_root_resolves_the_folder();
+    // core/config/Brand.h — installs older than the present web address.
+    void a_stored_address_on_the_old_api_host_is_dropped();
 };
+
+void TstEditionIdentity::a_stored_address_on_the_old_api_host_is_dropped() {
+    // Empty = the address this build uses.
+    QVERIFY(brand::without_retired_host(QStringLiteral("https://api.fincept.example/v1")).isEmpty());
+    for (const char* kept : {"https://api.finceptterminal.ai/v1", "http://localhost:11434", "https://api.openai.com/v1", ""})
+        QCOMPARE(brand::without_retired_host(QString::fromLatin1(kept)), QString::fromLatin1(kept));
+}
 
 void TstEditionIdentity::derived_names_carry_the_edition() {
     const QString id = QLatin1String(edition::kId);

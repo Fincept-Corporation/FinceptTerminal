@@ -4,11 +4,14 @@
 // Commands: get_gdp, get_population, get_financial, get_trade,
 //           get_multiple_indicators
 // Response: { "data": [...], "metadata": {...}, "error": null }
-// data[] rows (SDMX parsed): { "date": "YYYY", "value": 1.23, "time_period": "YYYY", "series_key": "0.0.0",
-//                              "indicator": "NGDP_XDC", "indicator_name": "GDP at current prices", "economy": "PHI" }
+// data[] rows (SDMX parsed): { "date": "YYYY", "value": 1.23, "unit": "Philippine Peso, billions",
+//                              "status": "Provisional value" (when it is), "time_period": "YYYY", "series_key":
+//                              "0.0.0", "indicator": "NGDP_XDC", "indicator_name": "GDP at current prices", "economy":
+//                              "PHI", "economy_name": "Philippines" }
 #include "screens/economics/panels/AdbPanel.h"
 
 #include "core/logging/Logger.h"
+#include "screens/economics/panels/EconTableAnalysis.h"
 #include "services/economics/EconomicsService.h"
 
 #include <QCompleter>
@@ -33,13 +36,14 @@ struct AdbCategory {
     QString default_indicator;
     QString indicator_hint;
     bool uses_indicator;
+    QString headline; ///< of a category with all its indicators: the one the cards describe
 };
 
 static const QList<AdbCategory> kAdbCategories = {
-    {"GDP / National Accounts", "get_gdp", "NGDP_XDC", "e.g. NGDP_XDC, NGDPPC_XDC", true},
-    {"Population", "get_population", "LP_PE_NUM_MOP", "e.g. LP_PE_NUM_MOP", true},
-    {"Financial Indicators", "get_financial", "", "(all indicators)", false},
-    {"Trade Data", "get_trade", "", "(all indicators)", false},
+    {"GDP / National Accounts", "get_gdp", "NGDP_XDC", "e.g. NGDP_XDC, NGDPPC_XDC", true, {}},
+    {"Population", "get_population", "LP_PE_NUM_MOP", "e.g. LP_PE_NUM_MOP", true, {}},
+    {"Financial Indicators", "get_financial", "", "(all indicators)", false, {}},
+    {"Trade Data", "get_trade", "", "(all indicators)", false, "TGB_XDC"}, // the trade balance
 };
 
 static const QList<QPair<QString, QString>> kEconomies = {
@@ -86,19 +90,19 @@ void AdbPanel::build_controls(QHBoxLayout* thl) {
 
     economy_combo_ = new QComboBox;
     for (const auto& e : kEconomies)
-        economy_combo_->addItem(e.first, e.second);
+        add_choice(economy_combo_, e.first, e.second);
     economy_combo_->setMinimumHeight(26);
     economy_combo_->setMinimumWidth(165);
 
     category_combo_ = new QComboBox;
     for (const auto& c : kAdbCategories)
-        category_combo_->addItem(c.label);
+        add_choice(category_combo_, c.label);
     category_combo_->setMinimumHeight(26);
     category_combo_->setMinimumWidth(185);
     connect(category_combo_, &QComboBox::currentIndexChanged, this, &AdbPanel::on_category_changed);
 
     indicator_input_ = new QLineEdit;
-    indicator_input_->setPlaceholderText(kAdbCategories[0].indicator_hint);
+    indicator_input_->setPlaceholderText(shown_text(kAdbCategories[0].indicator_hint));
     indicator_input_->setText(kAdbCategories[0].default_indicator);
     indicator_input_->setMinimumHeight(26);
     set_text_width(indicator_input_, 130);
@@ -111,7 +115,7 @@ void AdbPanel::build_controls(QHBoxLayout* thl) {
         QString tips;
         for (const auto& gi : kAdbGdpIndicators) {
             completions << gi.second;
-            tips += gi.first + "\n";
+            tips += shown_text(gi.first) + "\n";
         }
         auto* completer = new QCompleter(completions, indicator_input_);
         completer->setCaseSensitivity(Qt::CaseInsensitive);
@@ -147,7 +151,7 @@ void AdbPanel::on_category_changed(int index) {
     if (index < 0 || index >= kAdbCategories.size())
         return;
     const auto& cat = kAdbCategories[index];
-    indicator_input_->setPlaceholderText(cat.indicator_hint);
+    indicator_input_->setPlaceholderText(shown_text(cat.indicator_hint));
     indicator_input_->setText(cat.default_indicator);
     indicator_input_->setEnabled(cat.uses_indicator);
 }
@@ -189,7 +193,7 @@ void AdbPanel::on_fetch() {
     if (!start.isEmpty() && !end.isEmpty())
         args << end;
 
-    show_loading(tr("Fetching ADB %1 for %2…").arg(cat.label, economy));
+    show_loading(tr("Fetching ADB %1 for %2…").arg(shown_text(cat.label), economy));
     execute_query(kAdbSourceId, kAdbScript, cat.command, args,
                   "adb_" + cat.command + "_" + economy + "_" + indicator);
 }
@@ -207,34 +211,44 @@ void AdbPanel::on_result(const QString& request_id, const services::EconomicsRes
         return;
     }
 
-    // ADB response: { "data": [...], "metadata": {...}, "error": null }
-    // rows: { "date"/"time_period": "YYYY", "value": 1.23, "series_key": "..." }
     const QJsonArray raw = result.data["data"].toArray();
 
     // Tidy the SDMX rows: `time_period` duplicates `date` and `series_key` is a positional index
-    // ("0.2.0") that means nothing to a user. Keep the indicator / economy columns only when the
-    // response carries several of them (Financial / Trade categories, "All Economies") — their
-    // LATEST/CHANGE/MIN/MAX/AVG would mix unrelated series, so the stat cards are hidden then.
-    QJsonArray rows;
+    // ("0.2.0") that means nothing to a user. One economy with several indicators (Financial / Trade)
+    // gets a column per indicator, named with its unit; several economies keep a row each.
     QSet<QString> distinct_indicators;
     QSet<QString> distinct_economies;
+    QSet<QString> distinct_units;
+    bool has_status = false;
     for (const auto& rv : raw) {
         const QJsonObject r = rv.toObject();
         distinct_indicators.insert(r.value("indicator").toString());
         distinct_economies.insert(r.value("economy").toString());
+        distinct_units.insert(r.value("unit").toString());
+        has_status = has_status || r.contains("status");
     }
     const bool multi_indicator = distinct_indicators.size() > 1;
     const bool multi_economy = distinct_economies.size() > 1;
-    const bool multi = multi_indicator || multi_economy;
+    const bool multi_unit = distinct_units.size() > 1;
+    QJsonArray rows;
     for (const auto& rv : raw) {
         const QJsonObject r = rv.toObject();
+        const QString name = r.value("indicator_name").toString(r.value("indicator").toString()).simplified();
+        const QString unit = r.value("unit").toString();
         QJsonObject row;
         row["date"] = r.value("date");
         row["value"] = r.value("value");
         if (multi_economy)
-            row["economy"] = r.value("economy");
-        if (multi_indicator)
-            row["indicator"] = r.value("indicator_name").toString(r.value("indicator").toString());
+            row["economy"] = r.value("economy_name").toString(r.value("economy").toString());
+        if (multi_indicator) {
+            row["indicator"] = name + (unit.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(unit));
+            row["indicator_code"] = r.value("indicator"); // tells the series apart, not shown
+        } else {
+            if (multi_unit)
+                row["unit"] = unit; // GDP of several economies: each in its own currency
+            if (has_status)
+                row["status"] = r.value("status").toString();
+        }
         rows.append(row);
     }
 
@@ -249,12 +263,54 @@ void AdbPanel::on_result(const QString& request_id, const services::EconomicsRes
         return;
     }
 
-    const QString economy_label = economy_combo_->currentText();
-    const QString cat_label = category_combo_->currentText();
-    const QString title = "ADB: " + cat_label + " — " + economy_label;
+    // What was asked for ("adb_<command>_<economy>_<indicator>"), whatever the controls say by now.
+    const AdbCategory* cat = nullptr;
+    QString economy;
+    for (const auto& c : kAdbCategories) {
+        const QString prefix = "adb_" + c.command + "_";
+        if (request_id.startsWith(prefix)) {
+            cat = &c;
+            economy = request_id.mid(prefix.size()).section(QLatin1Char('_'), 0, 0);
+        }
+    }
+    if (!cat)
+        return;
+    const QJsonObject first = raw.first().toObject();
+    if (!multi_economy) {
+        economy = first.value("economy_name").toString(economy);
+    } else {
+        for (const auto& e : kEconomies)
+            if (e.second == economy)
+                economy = e.first;
+    }
+    const QString indicator = first.value("indicator_name").toString().simplified();
+    const QString title = "ADB: " + (multi_indicator || indicator.isEmpty() ? cat->label : indicator) + " — " + economy;
 
-    set_stats_visible(!multi);
-    display(rows, title);
+    SeriesMeta meta;
+    meta.mixed_units = multi_unit;
+    if (!multi_unit)
+        meta.units = first.value("unit").toString();
+    meta.requested_to = econ_table::period_end(result.data["metadata"].toObject().value("end_period").toString());
+    QStringList order{QStringLiteral("date"), QStringLiteral("value")};
+    if (multi_indicator && !multi_economy) {
+        const auto columns =
+            econ_table::columns_per_series(rows, QStringLiteral("date"), QStringLiteral("indicator_code"),
+                                           QStringLiteral("indicator"), QStringLiteral("value"));
+        if (!columns.rows.isEmpty()) {
+            rows = columns.rows;
+            order = {QStringLiteral("date")};
+            meta.value_column = columns.names.value(cat->headline);
+            if (!meta.value_column.isEmpty())
+                order << meta.value_column;
+            for (const auto& key : columns.keys)
+                if (const QString column = columns.names.value(key); !order.contains(column))
+                    order << column;
+        }
+    }
+    // Cards need one series: a single indicator, or the one its category is known for.
+    set_stats_visible((!multi_indicator && !multi_economy) || !meta.value_column.isEmpty());
+    set_series_meta(meta);
+    display(rows, title, order);
     LOG_DEBUG("AdbPanel", QString("Displayed %1 rows for %2").arg(rows.size()).arg(request_id));
 }
 

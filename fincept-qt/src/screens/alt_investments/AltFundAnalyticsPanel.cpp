@@ -2,6 +2,7 @@
 #include "screens/alt_investments/AltFundAnalyticsPanel.h"
 
 #include "core/instrument/Instrument.h"
+#include "core/market/MarketProfile.h"
 #include "screens/alt_investments/AltPanels.h"
 #include "services/alt_investments/AltInvestmentsService.h"
 #include "services/instruments/InstrumentResolver.h"
@@ -135,7 +136,7 @@ void AltFundAnalyticsPanel::build_ui() {
     benchmark_->set_compact(true);
     benchmark_->set_clear_on_pick(false);
     benchmark_->set_recent_key(QStringLiteral("alt_fa_benchmark"));
-    benchmark_->set_placeholder(tr("Optional: SPY, AGG, ACWI… (downloads prices)"));
+    benchmark_->set_placeholder(core::market::with_home_symbols(tr("Optional: SPY, AGG, ACWI… (downloads prices)")));
     rf_ = new QDoubleSpinBox(form);
     rf_->setRange(0, 20);
     rf_->setDecimals(2);
@@ -475,8 +476,10 @@ void AltFundAnalyticsPanel::render(const QJsonValue& payload) {
                             : tr("unsmoothed %1").arg(alt_wb_pct(
                                   alt_wb_num(us.value(QStringLiteral("stats")).toObject().value(
                                       QStringLiteral("annualized_volatility"))))));
-    alt_fa_set(kpis_, "sharpe", alt_wb_number(sv("sharpe_ratio"), 2));
-    alt_fa_set(kpis_, "sortino", alt_wb_number(sv("sortino_ratio"), 2));
+    const double rf = alt_wb_num(d.value(QStringLiteral("rf_annual")));
+    const QString over_rf = std::isfinite(rf) ? tr("risk-free %1").arg(alt_wb_pct(rf)) : QString();
+    alt_fa_set(kpis_, "sharpe", alt_wb_number(sv("sharpe_ratio"), 2), over_rf);
+    alt_fa_set(kpis_, "sortino", alt_wb_number(sv("sortino_ratio"), 2), over_rf);
     alt_fa_set(kpis_, "mdd", alt_wb_pct(-sv("max_drawdown"), 1));
     alt_fa_set(kpis_, "var", alt_wb_pct(sv("var_95"), 1), tr("CVaR %1").arg(alt_wb_pct(sv("cvar_95"), 1)));
     const QString vs = bench.isEmpty() ? tr("no benchmark") : tr("vs %1").arg(bench);
@@ -490,6 +493,10 @@ void AltFundAnalyticsPanel::render(const QJsonValue& payload) {
     if (!us.isEmpty())
         notes << tr("Unsmoothed with rho = %1 (lag-1 autocorrelation).")
                      .arg(alt_wb_number(alt_wb_num(us.value(QStringLiteral("rho"))), 2));
+    if (rf == 0.0)
+        notes << tr(
+            "Sharpe, Sortino and alpha are measured against a risk-free rate of 0%, which makes them look better "
+            "than against a real one. Set RISK-FREE to the short-term rate of the fund's currency.");
     notes_->setText(notes.join(QLatin1Char('\n')));
     notes_->setVisible(!notes.isEmpty());
 
@@ -629,6 +636,10 @@ void AltFundAnalyticsPanel::render(const QJsonValue& payload) {
             line << cell(uss, r);
         rows << line;
     }
+    QStringList rate_line{tr("Risk-free rate used (annual)")};
+    while (rate_line.size() < headers.size()) // one rate for every column
+        rate_line << alt_wb_pct(rf);
+    rows << rate_line;
     if (!rel.isEmpty()) {
         auto rel_row = [&](const QString& name, const QString& value) {
             QStringList line{name, value};

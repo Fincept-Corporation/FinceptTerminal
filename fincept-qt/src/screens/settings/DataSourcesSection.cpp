@@ -4,6 +4,9 @@
 
 #include "core/events/EventBus.h"
 #include "core/logging/Logger.h"
+#include "screens/data_sources/DataSourcesHelpers.h"
+#include "screens/settings/MarketSourcesPanel.h"
+#include "screens/settings/ProxyPanel.h"
 #include "screens/settings/SettingsRowHelpers.h"
 #include "screens/settings/SettingsStyles.h"
 #include "storage/repositories/DataSourceRepository.h"
@@ -270,7 +273,8 @@ QWidget* DataSourcesSection::build_content() {
                                    .arg(ui::colors::BG_RAISED(), ui::colors::BORDER_DIM()));
             auto* ghl = new QHBoxLayout(grp);
             ghl->setContentsMargins(12, 0, 12, 0);
-            auto* glbl = new QLabel(it.key().toUpper() + QString("  (%1)").arg(it.value().size()));
+            const QString cat_text = datasources::category_id_text(it.key());
+            auto* glbl = new QLabel(cat_text.toUpper() + QString("  (%1)").arg(it.value().size()));
             glbl->setStyleSheet(QString("color:%1;font-weight:700;letter-spacing:0.5px;background:transparent;")
                                     .arg(ui::colors::AMBER_DIM()));
             ghl->addWidget(glbl);
@@ -302,8 +306,8 @@ QWidget* DataSourcesSection::build_content() {
                         .arg(ui::colors::TEXT_SECONDARY(), ui::colors::BG_RAISED(), ui::colors::BORDER_DIM()));
                 rhl->addWidget(badge);
 
-                auto* cat_lbl = new QLabel(ds.category.isEmpty() ? "—" : ds.category);
-                cat_lbl->setFixedWidth(col_w(80));
+                auto* cat_lbl = new QLabel(ds.category.isEmpty() ? QStringLiteral("—") : cat_text);
+                cat_lbl->setMinimumWidth(col_w(80)); // one group, one text: the column stays aligned
                 cat_lbl->setAlignment(Qt::AlignCenter);
                 cat_lbl->setStyleSheet(QString("color:%1;background:transparent;").arg(ui::colors::TEXT_TERTIARY()));
                 rhl->addWidget(cat_lbl);
@@ -371,6 +375,10 @@ QWidget* DataSourcesSection::build_content() {
         vl->addWidget(panel);
     }
 
+    vl->addSpacing(10);
+    vl->addWidget(new MarketSourcesPanel(page));
+    vl->addSpacing(10);
+    vl->addWidget(new ProxyPanel(page));
     vl->addSpacing(10);
 
     // Bulk actions

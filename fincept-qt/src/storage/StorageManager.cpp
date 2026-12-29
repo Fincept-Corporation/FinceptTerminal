@@ -3,20 +3,23 @@
 #include "core/config/AppPaths.h"
 #include "core/config/AppSettings.h"
 #include "core/logging/Logger.h"
+#include "storage/LocalBackups.h"
 #include "storage/cache/CacheManager.h"
 #include "storage/sqlite/CacheDatabase.h"
 #include "storage/sqlite/Database.h"
+#include "storage/sqlite/SqliteSupport.h"
 #include "storage/sync/SyncOutbox.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QPointer>
 #include <QSettings>
 #include <QSqlQuery>
 #include <QTimer>
 #include <QtConcurrent>
-#include <QPointer>
 
 namespace fincept {
 
@@ -553,8 +556,11 @@ Result<void> StorageManager::clear_workspace_files() {
 // ── Retention ────────────────────────────────────────────────────────────────
 
 namespace {
-// Retention windows. Deliberately generous — these tables exist for forensics.
-constexpr int kAuditLogRetentionDays = 90;
+/// Old records are looked for this often, the first time some minutes after the start: other work goes first.
+constexpr qint64 stm_kRetentionEveryMs = 6LL * 3600 * 1000;
+constexpr qint64 stm_kRetentionFirstMs = 10LL * 60 * 1000;
+/// Free pages that stay in the files for the next rows.
+constexpr qint64 stm_kKeepFreeBytes = 16LL * 1024 * 1024;
 } // namespace
 
 int StorageManager::prune_main_db(const QString& table, const QString& where, const QVariantList& params) {
@@ -607,18 +613,7 @@ void StorageManager::prune_off_thread() {
 
 Result<void> StorageManager::prune_all() {
     int total = 0;
-
-    // workflow_audit_log — one row per node execution, written by AuditLogger and
-    // read by nothing outside it. `timestamp` is stored via datetime('now'), so
-    // the same 'YYYY-MM-DD HH:MM:SS' form compares lexicographically.
-    const int audit = prune_main_db("workflow_audit_log", QString("timestamp < datetime('now', '-%1 days')")
-                                                              .arg(kAuditLogRetentionDays));
-    if (audit > 0) {
-        total += audit;
-        LOG_DEBUG("StorageManager", QString("Retention: removed %1 workflow_audit_log rows older than %2 days")
-                                       .arg(audit)
-                                       .arg(kAuditLogRetentionDays));
-    }
+    const auto stop = [this]() { return stop_pruning_.load(); };
 
     // sync_outbox — rows leave only via mark_done(); a permanently failing push
     // was retried forever with no ceiling. Past SyncOutbox::kMaxPushAttempts a
@@ -647,7 +642,46 @@ Result<void> StorageManager::prune_all() {
 
     if (total > 0)
         LOG_DEBUG("StorageManager", QString("Retention sweep removed %1 rows in total").arg(total));
+
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (retention_due_ms_ == 0)
+        retention_due_ms_ = now + stm_kRetentionFirstMs;
+    if (now < retention_due_ms_ || !Database::instance().is_open())
+        return Result<void>::ok();
+    retention_due_ms_ = now + stm_kRetentionEveryMs;
+    for (const Retention::Removed& r : retention_.sweep(Database::instance(), now, stop))
+        LOG_INFO("StorageManager", logf(QStringLiteral("Old records removed"), {{"what", r.what}, {"rows", r.rows}}));
+    QSqlDatabase main = Database::instance().connection();
+    qint64 freed = db::shrink(main, stm_kKeepFreeBytes, stop);
+    if (CacheDatabase::instance().is_open()) {
+        QSqlDatabase cache = CacheDatabase::instance().connection();
+        freed += db::shrink(cache, stm_kKeepFreeBytes, stop);
+    }
+    if (freed > 0)
+        LOG_INFO("StorageManager", logf(QStringLiteral("Space given back"), {{"mb", freed / (1024LL * 1024)}}));
     return Result<void>::ok();
+}
+
+Result<void> StorageManager::clear_copies() {
+    auto& backups = LocalBackups::instance();
+    if (backups.busy())
+        return Result<void>::err("A backup is being written at this moment.");
+    const QString db_path = Database::instance().path();
+    LocalBackups::cancel_restore(db_path);
+    QStringList left;
+    for (const LocalBackup& b : LocalBackups::list(db_path)) {
+        if (backups.remove(b.path).is_err())
+            left << QFileInfo(b.path).fileName();
+    }
+    // Memory dumps can hold anything that was in memory.
+    const QDir crashes(AppPaths::crashdumps());
+    for (const QString& name : crashes.entryList({QStringLiteral("*.dmp"), QStringLiteral("*.txt")}, QDir::Files)) {
+        if (!QFile::remove(crashes.filePath(name)))
+            left << name;
+    }
+    LOG_INFO("StorageManager", logf(QStringLiteral("Backups and crash files deleted"), {{"left", left.size()}}));
+    return left.isEmpty() ? Result<void>::ok()
+                          : Result<void>::err("Could not be deleted: " + left.join(QStringLiteral(", ")).toStdString());
 }
 
 void StorageManager::start_retention_sweeper(int interval_ms) {
@@ -672,6 +706,7 @@ void StorageManager::start_retention_sweeper(int interval_ms) {
         connect(app, &QCoreApplication::aboutToQuit, this, [this]() {
             if (retention_timer_)
                 retention_timer_->stop();
+            stop_pruning_.store(true);
             if (prune_future_.isRunning()) {
                 LOG_INFO("StorageManager", "Waiting for in-flight retention sweep before shutdown");
                 prune_future_.waitForFinished();

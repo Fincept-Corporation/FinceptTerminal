@@ -9,6 +9,7 @@
 #include "screens/economics/panels/EconDbPanel.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
 #include "services/economics/EconomicsService.h"
 
 #include <QHBoxLayout>
@@ -105,13 +106,14 @@ void EconDbPanel::build_controls(QHBoxLayout* thl) {
 
     indicator_combo_ = new QComboBox;
     for (const auto& p : kEconDbIndicators)
-        indicator_combo_->addItem(p.first, p.second);
+        add_choice(indicator_combo_, p.first, p.second);
     indicator_combo_->setMinimumHeight(26);
     indicator_combo_->setMinimumWidth(180);
 
     country_combo_ = new QComboBox;
     for (const auto& c : kEconDbCountries)
-        country_combo_->addItem(c.first, c.second);
+        add_choice(country_combo_, c.first, c.second);
+    country_combo_->setCurrentIndex(qMax(0, country_combo_->findData(core::market::data_country())));
     country_combo_->setMinimumHeight(26);
     country_combo_->setMinimumWidth(130);
 

@@ -12,6 +12,7 @@
 #include "core/instrument/Instrument.h"
 #include "core/instrument/SymbolInput.h"
 #include "core/instrument/VenueSymbols.h"
+#include "core/market/MarketProfile.h"
 #include "screens/markets/MarketsStyle.h"
 #include "services/instruments/InstrumentIndex.h"
 #include "ui/theme/Theme.h"
@@ -38,6 +39,16 @@ namespace fincept::screens {
 namespace inst = fincept::core::instrument;
 
 namespace {
+
+/// Symbols with an exchange: the user's own, where theirs need one.
+/// Only the entry without the shared search box asks for it (MARKETS_USE_SYMBOL_SEARCH_BOX 0).
+[[maybe_unused]] QString mse_exchange_hint() {
+    const auto& home = core::market::MarketProfileStore::instance().current();
+    const bool bare = home.movers.isEmpty() || !home.movers.constFirst().contains(QLatin1Char('.'));
+    return bare || home.id == QLatin1String("IN")
+               ? QCoreApplication::translate("MarketsSymbolEntry", "e.g. RELIANCE.NS, 7203.T")
+               : core::market::symbol_hint();
+}
 
 MarketsSymbolPick mse_pick(const inst::Instrument& i) {
     MarketsSymbolPick p;
@@ -199,11 +210,12 @@ class MarketsFallbackEntry : public QLineEdit {
                              ? QString()
                              : QCoreApplication::translate("MarketsSymbolEntry",
                                                            "No instrument found for: %1. Check the spelling or add an "
-                                                           "exchange (e.g. RELIANCE.NS, 7203.T).")
-                                   .arg(batch->unresolved.join(QStringLiteral(", "))));
+                                                           "exchange (%2).")
+                                   .arg(batch->unresolved.join(QStringLiteral(", ")), mse_exchange_hint()));
         };
         for (const QString& item : std::as_const(items)) {
-            const inst::ParsedInput parsed = inst::parse_symbol_input(item);
+            const inst::ParsedInput parsed =
+                inst::parse_symbol_input(item, {}, core::market::MarketProfileStore::instance().current().country);
             if (!parsed.canonical.isEmpty()) { // fully specified: RELIANCE.NS, USDJPY, ^NSEI, BTC/USD
                 batch->picks.append(mse_pick_symbol(parsed.canonical));
                 done();

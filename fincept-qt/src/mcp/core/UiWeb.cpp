@@ -258,6 +258,7 @@ const char* const kWebChartJs = R"JS((function (off, lim) {
       res.to = vr.realTo != null ? vr.realTo : vr.to;
     } catch (e1) {}
     try { res.type = c.getStyles().candle.type; } catch (e2) {}
+    try { res.zone = c.getTimezone(); } catch (e4) {}
     var inds = [];
     try {
       var all = c.getIndicatorByPaneId();

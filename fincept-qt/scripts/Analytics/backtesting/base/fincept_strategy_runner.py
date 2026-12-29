@@ -341,9 +341,12 @@ class FinceptStrategyRunner:
                 setattr(algorithm, snake, getattr(algorithm, pascal))
 
     def list_strategies(self) -> List[Dict[str, Any]]:
-        """All registry entries with their catalogue status (supported / reason / requires)."""
+        """The registry's strategies with their catalogue status (supported / reason / requires). Its test
+        programs of the engine are left out; execute_strategy still runs them by id."""
         strategies = []
         for strategy_id, info in self.strategy_registry.items():
+            if info.get('test'):
+                continue
             row = {'id': strategy_id, 'name': info['name'], 'category': info['category'], 'path': info['path']}
             for k in ('supported', 'reason', 'requires'):
                 if k in info:

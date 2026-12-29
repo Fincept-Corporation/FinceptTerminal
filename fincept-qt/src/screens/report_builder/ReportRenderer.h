@@ -77,6 +77,8 @@ struct RenderContext {
     QVector<int> heading_ids;      ///< ids of the headings, in toc_headings order
     QVector<int> heading_levels;   ///< their levels (TOC indent)
     std::function<BlockNote(int component_id)> note_of; ///< screen only
+    /// Screen only: the block's data is out of date (null: by its age alone).
+    std::function<bool(const ReportComponent&)> out_of_date;
 
     QMap<QString, QString> vars;          ///< {{variables}} (core/report/ReportVariables.h)
     QHash<int, QString> heading_numbers;  ///< "2.1" per heading id when the report numbers headings

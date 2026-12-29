@@ -1,5 +1,9 @@
 #include "screens/screener/ScreenerCriteriaBuilder.h"
 
+#include "core/i18n/CatalogTexts.h"
+#include "core/i18n/MessageTexts.h"
+#include "core/market/MarketProfile.h"
+#include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
 
@@ -21,13 +25,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace fincept::screens {
 
 namespace {
 
-const QString kDefaultRegion = QStringLiteral("us");
-const QString kDefaultExchanges = QStringLiteral("NMS,NGM,NCM,NYQ,ASE"); // US majors, OTC excluded
 const QString kDefaultField = QStringLiteral("market_cap");
 const QString kBetweenOp = QStringLiteral("btwn");
 
@@ -181,8 +184,7 @@ void ScreenerCriteriaBuilder::retranslate() {
     criteria_lbl_->setText(tr("CRITERIA"));
     output_lbl_->setText(tr("SORT"));
     add_btn_->setText(tr("+ ADD CRITERION"));
-    hint_lbl_->setText(tr("Values accept K / M / B / T (10B = 10 billion). Percent fields take percent "
-                          "points (25 = 25%). Price and market cap compare in the listing's quote currency."));
+    update_hint();
 
     const auto set_form_label = [](QFormLayout* form, QWidget* field, const QString& text) {
         if (auto* lbl = qobject_cast<QLabel*>(form->labelForField(field)))
@@ -215,11 +217,25 @@ void ScreenerCriteriaBuilder::retranslate() {
         industry_->setItemText(0, tr("Any industry"));
     if (peer_->count() > 0)
         peer_->setItemText(0, tr("Any peer group"));
+    // Their entries keep the English name as data.
+    for (QComboBox* c : {sector_, industry_, peer_})
+        for (int i = 1; i < c->count(); ++i)
+            c->setItemText(i, i18n::catalog_text(c->itemData(i).toString()));
+    const QJsonArray regions = catalog_.value("regions").toArray();
+    for (int i = 0; i < regions.size() && i + 1 < region_->count(); ++i)
+        region_->setItemText(i + 1, i18n::catalog_text(regions.at(i).toObject().value("name").toString()));
+    const auto relabel_fields = [this](QComboBox* c) {
+        for (int i = 0; i < c->count(); ++i)
+            if (const QString id = c->itemData(i).toString(); !id.isEmpty())
+                c->setItemText(i, QStringLiteral("  ") + field_label(id));
+    };
+    relabel_fields(sort_field_);
     for (const auto& row : std::as_const(rows_)) {
         const int b = row.op->findData(kBetweenOp);
         if (b >= 0)
             row.op->setItemText(b, tr("between"));
         row.remove->setToolTip(tr("Remove this criterion"));
+        relabel_fields(row.field);
         update_row(row);
     }
 }
@@ -250,17 +266,17 @@ void ScreenerCriteriaBuilder::set_catalog(const QJsonObject& catalog) {
         region_->addItem(tr("Any region"), QString());
         for (const auto& v : catalog.value("regions").toArray()) {
             const QJsonObject r = v.toObject();
-            region_->addItem(r.value("name").toString(), r.value("code").toString());
+            region_->addItem(i18n::catalog_text(r.value("name").toString()), r.value("code").toString());
         }
         sector_->clear();
         sector_->addItem(tr("Any sector"), QString());
         for (const auto& v : catalog.value("sectors").toArray())
-            sector_->addItem(v.toString(), v.toString());
+            sector_->addItem(i18n::catalog_text(v.toString()), v.toString());
         peer_->clear();
         peer_->addItem(tr("Any peer group"), QString());
         for (const auto& v : catalog.value("peer_groups").toArray())
-            peer_->addItem(v.toString(), v.toString());
-        populate_field_combo(sort_field_);
+            peer_->addItem(i18n::catalog_text(v.toString()), v.toString());
+        populate_field_combo(sort_field_, /*to_sort=*/true);
     }
     loading_ = false;
     reset_to_default();
@@ -268,22 +284,26 @@ void ScreenerCriteriaBuilder::set_catalog(const QJsonObject& catalog) {
 
 QString ScreenerCriteriaBuilder::field_label(const QString& id) const {
     const auto it = fields_by_id_.constFind(id);
-    return it == fields_by_id_.constEnd() ? id : it->value("label").toString(id);
+    return it == fields_by_id_.constEnd() ? id : i18n::catalog_text(it->value("label").toString(id));
 }
 
-void ScreenerCriteriaBuilder::populate_field_combo(QComboBox* combo) const {
+void ScreenerCriteriaBuilder::populate_field_combo(QComboBox* combo, bool to_sort) const {
     const QSignalBlocker block(combo);
     combo->clear();
     const QJsonArray fields = catalog_.value("fields").toArray();
     for (const auto& cat : catalog_.value("categories").toArray()) {
         const QString category = cat.toString();
-        add_combo_header(combo, category.toUpper());
+        bool titled = false;
         for (const auto& v : fields) {
             const QJsonObject f = v.toObject();
-            if (f.value("category").toString() != category)
+            if (f.value("category").toString() != category || (to_sort && !f.value("sortable").toBool(true)))
                 continue;
-            combo->addItem(QStringLiteral("  ") + f.value("label").toString(), f.value("id").toString());
-            combo->setItemData(combo->count() - 1, f.value("description").toString(), Qt::ToolTipRole);
+            if (!std::exchange(titled, true))
+                add_combo_header(combo, i18n::catalog_text(category).toUpper());
+            combo->addItem(QStringLiteral("  ") + i18n::catalog_text(f.value("label").toString()),
+                           f.value("id").toString());
+            combo->setItemData(combo->count() - 1, i18n::message_text(f.value("description").toString()),
+                               Qt::ToolTipRole);
         }
     }
 }
@@ -308,7 +328,7 @@ void ScreenerCriteriaBuilder::populate_exchanges() {
         QStringList codes;
         for (const auto& c : g.value("codes").toArray())
             codes.append(c.toString());
-        exchange_->addItem(g.value("label").toString(), codes.join(QLatin1Char(',')));
+        exchange_->addItem(i18n::catalog_text(g.value("label").toString()), codes.join(QLatin1Char(',')));
         exchange_->setItemData(exchange_->count() - 1, codes.join(QStringLiteral(", ")), Qt::ToolTipRole);
     }
     exchange_->setEnabled(!region.isEmpty() && !groups.isEmpty());
@@ -333,7 +353,7 @@ void ScreenerCriteriaBuilder::populate_industries() {
     industry_->clear();
     industry_->addItem(tr("Any industry"), QString());
     for (const auto& n : std::as_const(names))
-        industry_->addItem(n, n);
+        industry_->addItem(i18n::catalog_text(n), n);
     industry_->setEnabled(!names.isEmpty());
     select_data(industry_, keep);
 }
@@ -419,6 +439,7 @@ void ScreenerCriteriaBuilder::remove_criterion(QWidget* box) {
             rows_.removeAt(i);
             box->hide();
             box->deleteLater(); // we may be inside the remove button's clicked() handler
+            update_hint();
             emit edited();
             return;
         }
@@ -431,14 +452,33 @@ void ScreenerCriteriaBuilder::clear_criteria() {
         r.box->deleteLater();
     }
     rows_.clear();
+    update_hint();
+}
+
+void ScreenerCriteriaBuilder::update_hint() {
+    QString text = tr("Values accept K / M / B / T (10B = 10 billion). Percent fields take percent "
+                      "points (25 = 25%). Price and market cap compare in the listing's quote currency.");
+    const bool technical = std::any_of(rows_.cbegin(), rows_.cend(), [this](const CriterionRow& row) {
+        return !fields_by_id_.value(row.field->currentData().toString()).value("sortable").toBool(true);
+    });
+    if (technical) {
+        const QJsonObject caps = catalog_.value("technical_caps").toObject();
+        text += QLatin1Char('\n') +
+                tr("Technical criteria are checked on the first %1 matches of the other criteria, in the order "
+                   "below; RSI and the 20-day average on the first %2 that pass everything else. A note under the "
+                   "results says when that left matches out.")
+                    .arg(ui::formatting::number(caps.value("matches").toInt(), 0),
+                         ui::formatting::number(caps.value("closes").toInt(), 0));
+    }
+    hint_lbl_->setText(text);
 }
 
 void ScreenerCriteriaBuilder::update_row(const CriterionRow& row) {
     const QJsonObject f = fields_by_id_.value(row.field->currentData().toString());
     const QString unit = f.value("unit").toString();
     const bool between = row.op->currentData().toString() == kBetweenOp;
-    row.unit->setText(f.value("unit_label").toString());
-    row.field->setToolTip(f.value("description").toString());
+    row.unit->setText(i18n::catalog_text(f.value("unit_label").toString()));
+    row.field->setToolTip(i18n::message_text(f.value("description").toString()));
     row.hi->setVisible(between);
     const bool large = unit == QLatin1String("mcap") || unit == QLatin1String("money") ||
                        unit == QLatin1String("shares");
@@ -448,6 +488,7 @@ void ScreenerCriteriaBuilder::update_row(const CriterionRow& row) {
     } else {
         row.lo->setPlaceholderText(large ? tr("e.g. 10B") : tr("value"));
     }
+    update_hint();
 }
 
 void ScreenerCriteriaBuilder::set_invalid(QWidget* w, bool invalid) {
@@ -611,16 +652,18 @@ void ScreenerCriteriaBuilder::load_query(const services::ScreenerQuery& q) {
 void ScreenerCriteriaBuilder::reset_to_default() {
     if (!has_catalog())
         return;
+    // The large caps on the main exchanges of the user's own market, in its currency. The form
+    // edits one region: Germany stands for the euro area. A market Yahoo does not screen (Vietnam,
+    // Russia) starts with any region, never with the US.
+    const auto& current = core::market::MarketProfileStore::instance().current();
+    const auto& home = current.id == QLatin1String("EU") ? core::market::market_profile(QStringLiteral("DE")) : current;
     services::ScreenerQuery q;
-    q.criteria["region"] = QJsonArray{kDefaultRegion};
-    QJsonArray exchanges;
-    for (const auto& code : kDefaultExchanges.split(QLatin1Char(',')))
-        exchanges.append(code);
-    q.criteria["exchange"] = exchanges;
+    q.criteria["region"] = QJsonArray::fromStringList(home.screener_regions.mid(0, 1));
+    q.criteria["exchange"] = QJsonArray::fromStringList(home.primary_exchanges);
     QJsonObject f;
     f["field"] = kDefaultField;
     f["op"] = QStringLiteral("gte");
-    f["value"] = 2e9;
+    f["value"] = home.screener_regions.isEmpty() ? 2e9 : home.large_cap_floor;
     q.criteria["filters"] = QJsonArray{f};
     q.sort_field = kDefaultField;
     q.sort_asc = false;

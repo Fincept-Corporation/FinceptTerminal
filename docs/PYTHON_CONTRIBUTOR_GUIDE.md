@@ -1,4 +1,4 @@
-# Python Contributor Guide
+# Python contributor guide: market data connectors, analytics, AI agents
 
 How to write and change the Python scripts in `fincept-qt/scripts/` — the
 terminal's data connectors (~200), analytics modules, AI agents and

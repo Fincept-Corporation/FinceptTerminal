@@ -10,6 +10,7 @@
 #include "screens/economics/panels/WorldBankHealthPanel.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
 #include "services/economics/EconomicsService.h"
 
 #include <QHBoxLayout>
@@ -60,11 +61,13 @@ static const QList<WbHealthIndicator> kWbHealthIndicators = {
 };
 
 static const QList<QPair<QString, QString>> kWbHealthCountries = {
-    {"United States", "US"}, {"China", "CN"},       {"Germany", "DE"}, {"Japan", "JP"},        {"United Kingdom", "GB"},
-    {"France", "FR"},        {"India", "IN"},       {"Brazil", "BR"},  {"Canada", "CA"},       {"South Korea", "KR"},
-    {"Australia", "AU"},     {"Russia", "RU"},      {"Mexico", "MX"},  {"Indonesia", "ID"},    {"Spain", "ES"},
-    {"Italy", "IT"},         {"Netherlands", "NL"}, {"Turkey", "TR"},  {"Saudi Arabia", "SA"}, {"South Africa", "ZA"},
-    {"Nigeria", "NG"},       {"World", "WLD"},
+    {"United States", "US"},  {"China", "CN"},       {"Germany", "DE"},      {"Japan", "JP"},
+    {"United Kingdom", "GB"}, {"France", "FR"},      {"India", "IN"},        {"Brazil", "BR"},
+    {"Canada", "CA"},         {"South Korea", "KR"}, {"Australia", "AU"},    {"Russia", "RU"},
+    {"Mexico", "MX"},         {"Indonesia", "ID"},   {"Spain", "ES"},        {"Italy", "IT"},
+    {"Netherlands", "NL"},    {"Turkey", "TR"},      {"Saudi Arabia", "SA"}, {"South Africa", "ZA"},
+    {"Nigeria", "NG"},        {"World", "WLD"},      {"Hong Kong", "HK"},    {"Vietnam", "VN"},
+    {"Singapore", "SG"},      {"Malaysia", "MY"},
 };
 
 QJsonArray WorldBankHealthPanel::flatten_wb(const QJsonObject& response) {
@@ -116,13 +119,18 @@ void WorldBankHealthPanel::build_controls(QHBoxLayout* thl) {
 
     indicator_combo_ = new QComboBox;
     for (const auto& ind : kWbHealthIndicators)
-        indicator_combo_->addItem(ind.label, ind.command);
+        add_choice(indicator_combo_, ind.label, ind.command);
     indicator_combo_->setMinimumHeight(26);
     indicator_combo_->setMinimumWidth(200);
 
     country_combo_ = new QComboBox;
     for (const auto& c : kWbHealthCountries)
-        country_combo_->addItem(c.first, c.second);
+        add_choice(country_combo_, c.first, c.second);
+    // The user's own country; the world for one the World Bank leaves out (Taiwan) or this list does.
+    const int home = country_combo_->findData(core::market::data_country());
+    country_combo_->setCurrentIndex(home >= 0 ? home : country_combo_->findData(QStringLiteral("WLD")));
+    if (core::market::data_country() == QLatin1String("TW"))
+        country_combo_->setToolTip(tr("The World Bank publishes no data for Taiwan."));
     country_combo_->setMinimumHeight(26);
     country_combo_->setMinimumWidth(130);
 
@@ -163,17 +171,30 @@ void WorldBankHealthPanel::on_result(const QString& request_id, const services::
         return;
     }
 
-    const int idx = indicator_combo_->currentIndex();
-    const QString unit =
-        (idx >= 0 && idx < kWbHealthIndicators.size()) ? " (" + kWbHealthIndicators[idx].unit + ")" : "";
-    // The World Bank's own name for the indicator (it carries the current definition, e.g. the
-    // poverty line in force); the combo label is the fallback.
-    const QJsonArray records = result.data["records"].toArray();
-    const QString wb_name =
-        records.isEmpty() ? QString() : records.first().toObject()["indicator"].toObject()["value"].toString();
-    const QString title = "WB Health: " + (wb_name.isEmpty() ? indicator_combo_->currentText() + unit : wb_name) +
-                          " — " + country_combo_->currentText();
+    // What was asked for ("wbhealth_<command>_<country>"), whatever the controls say by now.
+    const WbHealthIndicator* found = nullptr;
+    for (const auto& ind : kWbHealthIndicators)
+        if (request_id.startsWith("wbhealth_" + ind.command + "_"))
+            found = &ind;
+    if (!found)
+        return;
+    QString country = request_id.section(QLatin1Char('_'), -1);
+    for (const auto& c : kWbHealthCountries)
+        if (c.second == country)
+            country = c.first;
 
+    // The World Bank's own name for the indicator (it carries the current definition, e.g. the
+    // poverty line in force); the label here is the fallback.
+    const QString wb_name = result.data["records"][0]["indicator"]["value"].toString();
+    const QString title =
+        "WB Health: " + (wb_name.isEmpty() ? found->label + " (" + found->unit + ")" : wb_name) + " — " + country;
+
+    SeriesMeta meta;
+    meta.units = found->unit;
+    meta.frequency = QStringLiteral("Annual");
+    if (found->unit == QLatin1String("index"))
+        meta.percent = 2; // the Gini index runs from 0 to 100: its changes are points
+    set_series_meta(meta);
     display(rows, title);
     LOG_DEBUG("WorldBankHealthPanel", QString("Displayed %1 records: %2").arg(rows.size()).arg(title));
 }

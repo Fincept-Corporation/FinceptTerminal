@@ -216,20 +216,18 @@ void TodayPnLWidget::populate(const QVector<trading::BrokerPosition>& rows) {
     double total_pnl = 0.0;
     double day_pnl = 0.0;
     int open_positions = 0;
-    bool any_day_pnl = false;
-    bool any_pnl = false;
+    bool day_unreported = false;
     for (const auto& p : rows) {
         total_pnl += p.pnl;
-        day_pnl += p.day_pnl;
-        any_day_pnl = any_day_pnl || p.day_pnl != 0.0;
-        any_pnl = any_pnl || p.pnl != 0.0;
+        // Without the previous close a carried position's part of today cannot be told; a sum
+        // without it would state a day nobody measured.
+        if (const auto today = trading::position_day_result(p, 0.0))
+            day_pnl += *today;
+        else
+            day_unreported = true;
         if (std::abs(p.quantity) > 0.0)
             ++open_positions;
     }
-    // Most broker adapters never fill BrokerPosition::day_pnl, so it arrives
-    // as an exact 0 on every row. Printing "+0.00" then states a flat day that
-    // nobody measured — show "n/a" when every row has P&L but none a day P&L.
-    const bool day_unreported = !any_day_pnl && any_pnl;
     // Realized ≈ total P&L on zero-quantity rows (closed intraday)
     double realized = 0.0;
     for (const auto& p : rows) {

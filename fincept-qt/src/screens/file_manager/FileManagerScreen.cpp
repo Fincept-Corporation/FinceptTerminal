@@ -7,6 +7,8 @@
 #include "screens/common/CommandRows.h"
 #include "screens/excel/ExcelScreen.h"
 #include "services/report_builder/ReportBuilderService.h"
+#include "ui/formatting/DateFormat.h"
+#include "ui/formatting/FormatWidgets.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/EmptyState.h"
 
@@ -142,10 +144,12 @@ class FileManagerFilterProxy : public QSortFilterProxyModel {
 
 FileManagerScreen::FileManagerScreen(QWidget* parent) : QWidget(parent) {
     build_ui();
-    connect(&FileManagerService::instance(), &FileManagerService::files_changed, this, [this]() {
+    const auto reload = [this]() {
         if (loaded_)
             reload_model();
-    });
+    };
+    connect(&FileManagerService::instance(), &FileManagerService::files_changed, this, reload);
+    ui::formatting::on_format_changed(this, reload); // the time a file was added
 }
 
 // ── UI ────────────────────────────────────────────────────────────────────────
@@ -542,7 +546,7 @@ void FileManagerScreen::reload_model() {
         const QString mime = f["type"].toString();
         const QString source = f["sourceScreen"].toString();
         const qint64 size = f["size"].toInteger();
-        const QDateTime added = QDateTime::fromString(f["uploadedAt"].toString(), Qt::ISODate).toLocalTime();
+        const QDateTime added = QDateTime::fromString(f["uploadedAt"].toString(), Qt::ISODate);
         const QString name = f["originalName"].toString();
 
         auto* name_item = new QStandardItem(name);
@@ -558,7 +562,7 @@ void FileManagerScreen::reload_model() {
         auto* size_item = new QStandardItem(format_size(size));
         size_item->setData(size, kFmSortRole);
         size_item->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        auto* added_item = new QStandardItem(added.toString(QStringLiteral("yyyy-MM-dd HH:mm")));
+        auto* added_item = new QStandardItem(ui::formatting::date_time(added, ui::formatting::DateStyle::Short));
         added_item->setData(added.toMSecsSinceEpoch(), kFmSortRole);
         model_->setItem(row, kFmName, name_item);
         model_->setItem(row, kFmType, type_item);
@@ -845,8 +849,7 @@ void FileManagerScreen::show_preview(const QString& file_id) {
     }
 
     preview_title_->setText(f.original_name);
-    const QString date_str =
-        QDateTime::fromString(f.uploaded_at, Qt::ISODate).toLocalTime().toString(QStringLiteral("yyyy-MM-dd HH:mm"));
+    const QString date_str = ui::formatting::date_time(QDateTime::fromString(f.uploaded_at, Qt::ISODate));
     preview_meta_->setText(format_size(f.size) + "  |  " + f.mime_type + "  |  " + fm_screen_label(f.source_screen) +
                            "  |  " + date_str);
     preview_text_->setVisible(false);
@@ -988,7 +991,7 @@ void FileManagerScreen::update_bulk_bar() {
 QString FileManagerScreen::format_size(qint64 bytes) {
     if (bytes < 1024)
         return QString("%1 B").arg(bytes);
-    if (bytes < 1024 * 1024)
+    if (bytes < 1024LL * 1024)
         return QString("%1 KB").arg(bytes / 1024.0, 0, 'f', 1);
     if (bytes < 1024LL * 1024 * 1024)
         return QString("%1 MB").arg(bytes / (1024.0 * 1024.0), 0, 'f', 1);

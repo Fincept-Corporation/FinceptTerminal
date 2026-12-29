@@ -46,6 +46,8 @@ class TimeSeriesChart;
 
 namespace fincept::screens::alt {
 
+class BookValueView;
+
 class AltPrivateMarketsPanel : public QWidget {
     Q_OBJECT
   public:
@@ -180,6 +182,7 @@ class AltPrivateMarketsPanel : public QWidget {
     fincept::ui::KpiStrip* book_kpis_ = nullptr;
     fincept::ui::DonutChart* book_strategy_ = nullptr;
     fincept::ui::DonutChart* book_vintage_ = nullptr;
+    BookValueView* book_value_ = nullptr;
     AltWbRowsModel* book_model_ = nullptr;
     QTableView* book_table_ = nullptr;
     QLabel* book_notes_ = nullptr;

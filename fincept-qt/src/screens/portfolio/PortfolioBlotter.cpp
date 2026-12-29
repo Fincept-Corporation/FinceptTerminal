@@ -5,9 +5,12 @@
 #include "datahub/DataHubMetaTypes.h"
 #include "screens/portfolio/PortfolioFormat.h"
 #include "services/markets/MarketDataService.h"
+#include "services/portfolio/PortfolioBrokerQuotes.h"
 #include "services/portfolio/PortfolioClassify.h"
 #include "storage/repositories/SettingsRepository.h"
 #include "trading/AccountManager.h"
+#include "trading/BrokerInterface.h"
+#include "trading/BrokerRegistry.h"
 #include "trading/BrokerTopic.h"
 #include "ui/charts/ChartExport.h"
 #include "ui/formatting/FormatWidgets.h"
@@ -87,39 +90,109 @@ struct PfBlotterColDef {
 
 // QT_TRANSLATE_NOOP under the PortfolioBlotter context; tr() resolves them at runtime.
 static const PfBlotterColDef kPbCols[kPbColCount] = {
-    {"symbol", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "SYMBOL"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Ticker. ⚠ = no live price or no FX rate (excluded from totals); ◷ = price from an earlier session."), false, true},
-    {"name", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "NAME"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Instrument name."), false, false},
-    {"qty", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "QTY"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Units held."), true, true},
-    {"last", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "LAST"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Last price in the instrument's quote currency."), true, true},
-    {"ccy", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "CCY"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Quote currency (minor units such as GBp are pence)."), false, false},
-    {"fx", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "FX"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Spot rate: base-currency units per one unit of the holding's currency."), true, false},
-    {"avg_cost", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "AVG COST"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Average cost per unit (fees included when the ledger explains the position), quote currency."), true, true},
-    {"value_local", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "VALUE (LOCAL)"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Market value in the holding's own currency."), true, false},
-    {"value", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "VALUE"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Market value in the portfolio's base currency."), true, true},
-    {"cost", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "COST"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Cost basis in the base currency (trade-date FX when recorded)."), true, false},
-    {"pnl", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "P&L"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Unrealised P&L in the base currency."), true, true},
-    {"pnl_pct", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "P&L %"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Unrealised P&L as % of cost."), true, true},
-    {"price_pnl", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "PRICE P&L"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Part of the unrealised P&L from the price move in its own currency."), true, false},
-    {"fx_pnl", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "FX P&L"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Part of the unrealised P&L from the currency move since purchase (needs trade-date FX)."), true, false},
-    {"day_pct", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "DAY %"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Price change since the previous close."), true, true},
-    {"day_pnl", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "DAY P&L"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Today's change of the position in the base currency."), true, true},
-    {"trend", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "TREND"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Recent closes."), false, true},
-    {"weight", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "WEIGHT"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Share of the valued holdings (cash excluded)."), true, true},
-    {"risk_share", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "RISK SHARE"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Share of the portfolio's variance this holding contributes (ex-ante)."), true, false},
-    {"beta", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "BETA"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Beta vs the portfolio's benchmark (trailing daily returns, base currency)."), true, false},
-    {"vol", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "VOL"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Annualised volatility in the base currency (currency risk included)."), true, false},
-    {"comp_var", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "COMP. VaR"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Component VaR: this holding's part of the parametric portfolio VaR, % of NAV."), true, false},
-    {"realized", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "REALISED"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Realised P&L on this symbol (portfolio lot method), base currency."), true, false},
-    {"dividends", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "DIVIDENDS"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Net dividends received, base currency."), true, false},
-    {"yield", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "YIELD"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Trailing dividend yield reported by the market data source."), true, false},
-    {"sector", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "SECTOR"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Sector."), false, false},
-    {"industry", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "INDUSTRY"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Industry."), false, false},
-    {"asset_class", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "CLASS"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Asset class (from the quote type; * = guessed from the ticker)."), false, false},
-    {"country", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "COUNTRY"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Country of the issuer."), false, false},
-    {"exchange", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "EXCHANGE"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Listing exchange."), false, false},
-    {"range52", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "52W RANGE"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Last price within the 52-week low–high range."), false, false},
-    {"status", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "MARKET"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Market session and the date of the price."), false, false},
-    {"lots", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "LOTS"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Open tax lots (long-term units in the tooltip)."), true, false},
+    {"symbol", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "SYMBOL"),
+     QT_TRANSLATE_NOOP(
+         "fincept::screens::PortfolioBlotter",
+         "Ticker. ⚠ = no live price or no FX rate (excluded from totals); ◷ = price from an earlier session."),
+     false, true},
+    {"name", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "NAME"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Instrument name."), false, false},
+    {"qty", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "QTY"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Units held."), true, true},
+    {"last", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "LAST"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Last price in the instrument's quote currency."), true,
+     true},
+    {"ccy", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "CCY"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Quote currency (minor units such as GBp are pence)."),
+     false, false},
+    {"fx", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "FX"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter",
+                       "Spot rate: base-currency units per one unit of the holding's currency."),
+     true, false},
+    {"avg_cost", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "AVG COST"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter",
+                       "Average cost per unit (fees included when the ledger explains the position), quote currency."),
+     true, true},
+    {"value_local", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "VALUE (LOCAL)"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Market value in the holding's own currency."), true,
+     false},
+    {"value", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "VALUE"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Market value in the portfolio's base currency."), true,
+     true},
+    {"cost", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "COST"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter",
+                       "Cost basis in the base currency, at the FX rate of each purchase day when known (or at today's "
+                       "rate: Portfolio Settings)."),
+     true, false},
+    {"pnl", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "P&L"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Unrealised P&L in the base currency."), true, true},
+    {"pnl_pct", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "P&L %"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Unrealised P&L as % of cost."), true, true},
+    {"price_pnl", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "PRICE P&L"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter",
+                       "Part of the unrealised P&L from the price move in its own currency."),
+     true, false},
+    {"fx_pnl", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "FX P&L"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter",
+                       "Part of the unrealised P&L from the currency move since purchase (needs trade-date FX)."),
+     true, false},
+    {"day_pct", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "DAY %"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Price change since the previous close."), true, true},
+    {"day_pnl", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "DAY P&L"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Today's change of the position in the base currency."),
+     true, true},
+    {"trend", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "TREND"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Recent closes."), false, true},
+    {"weight", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "WEIGHT"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Share of the valued holdings (cash excluded)."), true,
+     true},
+    {"risk_share", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "RISK SHARE"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter",
+                       "Share of the portfolio's variance this holding contributes (ex-ante)."),
+     true, false},
+    {"beta", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "BETA"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter",
+                       "Beta vs the portfolio's benchmark (trailing daily returns, base currency)."),
+     true, false},
+    {"vol", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "VOL"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter",
+                       "Annualised volatility in the base currency (currency risk included)."),
+     true, false},
+    {"comp_var", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "COMP. VaR"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter",
+                       "Component VaR: this holding's part of the parametric portfolio VaR, % of NAV."),
+     true, false},
+    {"realized", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "REALISED"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter",
+                       "Realised P&L on this symbol (portfolio lot method), base currency."),
+     true, false},
+    {"dividends", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "DIVIDENDS"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Net dividends received, base currency."), true, false},
+    {"yield", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "YIELD"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter",
+                       "Trailing dividend yield reported by the market data source."),
+     true, false},
+    {"sector", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "SECTOR"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Sector."), false, false},
+    {"industry", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "INDUSTRY"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Industry."), false, false},
+    {"asset_class", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "CLASS"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter",
+                       "Asset class (from the quote type; * = guessed from the ticker)."),
+     false, false},
+    {"country", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "COUNTRY"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Country of the issuer."), false, false},
+    {"exchange", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "EXCHANGE"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Listing exchange."), false, false},
+    {"range52", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "52W RANGE"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Last price within the 52-week low–high range."), false,
+     false},
+    {"status", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "MARKET"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Market session and the date of the price."), false,
+     false},
+    {"lots", QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "LOTS"),
+     QT_TRANSLATE_NOOP("fincept::screens::PortfolioBlotter", "Open tax lots (long-term units in the tooltip)."), true,
+     false},
 };
 
 static constexpr int kPbSortRole = Qt::UserRole + 1;
@@ -187,11 +260,12 @@ class PfBlotterModel : public QAbstractTableModel {
         if (r >= 0)
             emit dataChanged(index(r, kPbTrend), index(r, kPbTrend));
     }
-    void set_live(const QString& sym, double ltp, double chg_pct) {
+    void set_live(const QString& sym, const trading::BrokerQuote& quote) {
         const int r = row_of(sym);
-        if (r < 0 || !(ltp > 0))
+        if (r < 0 || !(quote.ltp > 0))
             return;
-        live_[sym] = Live{ltp, chg_pct};
+        const auto& h = summary_.holdings[r];
+        live_[sym] = Live{quote.ltp, portfolio::live_change_pct(quote, h.previous_close, h.as_of)};
         emit dataChanged(index(r, 0), index(r, kPbColCount - 1));
     }
 
@@ -336,22 +410,36 @@ class PfBlotterModel : public QAbstractTableModel {
         const double v = value(h);
         return std::isfinite(v) ? v - h.cost_basis : portfolio::kAbsent;
     }
+    /// The cost and P&L of `h` are shown at today's FX rate and that makes a difference.
+    bool spot_cost(const portfolio::HoldingWithQuote& h) const {
+        return summary_.cost_at_spot && h.paid_in.isEmpty() && h.currency.compare(base(), Qt::CaseInsensitive) != 0;
+    }
+    QString spot_cost_tip(double shown_cost, double recorded_cost, double market_value) const {
+        QString t = pfmt::cost_at_spot_line(summary_);
+        if (std::isfinite(market_value) && std::abs(recorded_cost - shown_cost) > 0.005)
+            t += QLatin1Char('\n') +
+                 PortfolioBlotter::tr("At the purchase days' rates, where known: cost %1, P&L %2.")
+                     .arg(pfmt::money(recorded_cost, base()), pfmt::smoney(market_value - recorded_cost, base()));
+        return t;
+    }
     double pnl_pct(const portfolio::HoldingWithQuote& h) const {
         if (!live_.contains(h.symbol))
             return h.unrealized_pnl_percent;
         const double p = pnl(h);
         return std::isfinite(p) && h.cost_basis > 0 ? p / h.cost_basis * 100.0 : portfolio::kAbsent;
     }
+    // A live price whose day change is not known shows none: the change of the last valuation belongs to its price.
     double day_pct(const portfolio::HoldingWithQuote& h) const {
         const auto it = live_.constFind(h.symbol);
-        return it != live_.constEnd() && std::isfinite(it->change_pct) ? it->change_pct : h.day_change_percent;
+        return it != live_.constEnd() ? it->change_pct : h.day_change_percent;
     }
     double day_pnl(const portfolio::HoldingWithQuote& h) const {
         const auto it = live_.constFind(h.symbol);
-        if (it == live_.constEnd() || !std::isfinite(it->change_pct) || it->change_pct <= -100.0)
+        if (it == live_.constEnd())
             return h.day_change_value;
         const double v = value(h);
-        return std::isfinite(v) ? v - v / (1.0 + it->change_pct / 100.0) : portfolio::kAbsent;
+        return std::isfinite(v) && it->change_pct > -100.0 ? v - v / (1.0 + it->change_pct / 100.0)
+                                                           : portfolio::kAbsent;
     }
     const portfolio::HoldingRisk* risk(const QString& sym) const {
         const auto it = risk_.constFind(sym);
@@ -407,7 +495,7 @@ class PfBlotterModel : public QAbstractTableModel {
             case kPbPricePnl:
                 return h.price_pnl;
             case kPbFxPnl:
-                return h.fx_pnl;
+                return spot_cost(h) ? portfolio::kAbsent : h.fx_pnl; // left out of this P&L, not zero
             case kPbDayPct:
                 return day_pct(h);
             case kPbDayPnl:
@@ -471,6 +559,30 @@ class PfBlotterModel : public QAbstractTableModel {
         }
     }
 
+    /// text_attr() as the table shows it; the export keeps the names of the data source.
+    QString shown_attr(const portfolio::HoldingWithQuote& h, int col) const {
+        const QString t = text_attr(h, col);
+        using AD = portfolio::AllocationDimension;
+        switch (col) {
+            case kPbSector:
+                return t.isEmpty() ? t : pfmt::slice_label(AD::Sector, t);
+            case kPbIndustry:
+                return t.isEmpty() ? t : pfmt::slice_label(AD::Industry, t);
+            case kPbCountry:
+                return t.isEmpty() ? t : pfmt::slice_label(AD::Country, t);
+            case kPbAssetClass:
+                return t.isEmpty() ? t : pfmt::slice_label(AD::AssetClass, t);
+            case kPbStatus:
+                return t == QLatin1String("REGULAR")         ? PortfolioBlotter::tr("Open", "the market is open")
+                       : t.startsWith(QLatin1String("PRE"))  ? PortfolioBlotter::tr("Pre-market")
+                       : t.startsWith(QLatin1String("POST")) ? PortfolioBlotter::tr("After hours")
+                       : t == QLatin1String("CLOSED")        ? PortfolioBlotter::tr("Closed", "the market is closed")
+                                                             : t;
+            default:
+                return t;
+        }
+    }
+
     QVariant display(const portfolio::HoldingWithQuote& h, int col) const {
         const QString base_c = base();
         const QString qccy = h.price_currency.isEmpty() ? h.currency : h.price_currency;
@@ -488,11 +600,11 @@ class PfBlotterModel : public QAbstractTableModel {
             case kPbIndustry:
             case kPbCountry:
             case kPbExchange: {
-                const QString t = text_attr(h, col);
+                const QString t = shown_attr(h, col);
                 return t.isEmpty() ? pfmt::dash() : t;
             }
             case kPbAssetClass: {
-                const QString t = text_attr(h, col);
+                const QString t = shown_attr(h, col);
                 return t.isEmpty() ? pfmt::dash() : (class_guessed_.contains(h.symbol) ? t + QStringLiteral(" *") : t);
             }
             case kPbCcy:
@@ -547,7 +659,7 @@ class PfBlotterModel : public QAbstractTableModel {
             case kPbStatus: {
                 QStringList parts;
                 if (!h.market_state.isEmpty())
-                    parts << h.market_state;
+                    parts << shown_attr(h, col);
                 if (!h.as_of.isEmpty())
                     parts << pfmt::date(h.as_of, ui::formatting::DateStyle::Short);
                 return parts.isEmpty() ? pfmt::dash() : parts.join(QStringLiteral(" · "));
@@ -561,7 +673,7 @@ class PfBlotterModel : public QAbstractTableModel {
 
     QVariant sort_value(const portfolio::HoldingWithQuote& h, int col) const {
         if (!kPbCols[col].numeric && col != kPbRange52)
-            return text_attr(h, col);
+            return shown_attr(h, col);
         return numeric(h, col);
     }
 
@@ -632,7 +744,7 @@ class PfBlotterModel : public QAbstractTableModel {
             else if (!h.fx_ok)
                 lines << PortfolioBlotter::tr("No %1→%2 rate yet: base-currency figures are unknown and the position "
                                               "is left out of the totals.")
-                             .arg(h.currency, base());
+                             .arg(std::isfinite(h.fx_rate) ? h.paid_in : h.currency, base());
             if (stale(h))
                 lines << PortfolioBlotter::tr("Price from the %1 session (others are from %2).")
                              .arg(pfmt::date(h.as_of), pfmt::date(summary_.as_of));
@@ -649,23 +761,25 @@ class PfBlotterModel : public QAbstractTableModel {
             return PortfolioBlotter::tr("%1 open lot(s); %2 units held long-term.")
                 .arg(h.open_lots)
                 .arg(pfmt::qty(h.long_term_quantity));
-        if (col == kPbFxPnl && !std::isfinite(h.fx_pnl) && h.valued())
-            return pfmt::fx_pnl_unknown_reason();
-        if (col == kPbPricePnl && !std::isfinite(h.fx_pnl) && h.valued())
-            return PortfolioBlotter::tr("The whole unrealised P&L, currency move included.") + QLatin1Char('\n') +
-                   pfmt::fx_pnl_unknown_reason();
+        if (col == kPbAvgCost && !h.paid_in.isEmpty())
+            return PortfolioBlotter::tr("Paid for in %1: this is what that is worth in %2 today.")
+                .arg(h.paid_in, h.currency);
+        if ((col == kPbFxPnl || col == kPbPricePnl) && !std::isfinite(h.fx_pnl) && h.valued())
+            return pfmt::fx_pnl_unknown_reason(h);
         if (col == kPbValue || col == kPbPnl) {
             if (!h.valued())
                 return PortfolioBlotter::tr("Not valued — see the symbol's tooltip.");
         }
+        if (h.valued() && spot_cost(h) && (col == kPbCost || col == kPbPnl || col == kPbPnlPct || col == kPbFxPnl))
+            return spot_cost_tip(h.cost_basis, h.recorded_cost_basis, value(h));
         if (col == kPbPnl && h.currency.compare(base(), Qt::CaseInsensitive) != 0 && pfmt::fx_split_shown(summary_)) {
             // Both parts of a foreign holding's P&L (Settings > Currency & Number Format > split).
-            QString t = std::isfinite(h.fx_pnl)
-                            ? PortfolioBlotter::tr("Price move: %1\nFX move (%2→%3 since purchase): %4")
-                                  .arg(pfmt::smoney(h.price_pnl, base()), h.currency, base(),
-                                       pfmt::smoney(h.fx_pnl, base()))
-                            : PortfolioBlotter::tr("FX move: %1").arg(pfmt::dash()) + QLatin1Char('\n') +
-                                  pfmt::fx_pnl_unknown_reason();
+            QString t =
+                std::isfinite(h.fx_pnl)
+                    ? PortfolioBlotter::tr("Price move: %1\nFX move (%2→%3 since purchase): %4")
+                          .arg(pfmt::smoney(h.price_pnl, base()), h.currency, base(), pfmt::smoney(h.fx_pnl, base()))
+                    : PortfolioBlotter::tr("FX move: %1").arg(pfmt::dash()) + QLatin1Char('\n') +
+                          pfmt::fx_pnl_unknown_reason(h);
             if (live_.contains(h.symbol))
                 t += QLatin1Char('\n') + PortfolioBlotter::tr("Split as of the last valuation; live ticks move the "
                                                               "total only.");
@@ -735,9 +849,13 @@ class PfBlotterModel : public QAbstractTableModel {
                         tip << pfmt::fx_stale_line(s);
                     return tip.join(QLatin1Char('\n'));
                 }
+                if (s.cost_at_spot && pfmt::has_foreign_holdings(s) &&
+                    (col == kPbCost || col == kPbPnl || col == kPbPnlPct || col == kPbFxPnl))
+                    return spot_cost_tip(s.total_cost_basis, s.recorded_cost_basis, pfmt::holdings_value(s)) +
+                           (s.fx_stale.isEmpty() ? QString() : QLatin1Char('\n') + pfmt::fx_stale_line(s));
                 if (col == kPbFxPnl && !std::isfinite(s.total_fx_pnl) && s.valued_positions > 0)
-                    return PortfolioBlotter::tr("Not every foreign-currency holding has a trade-date FX rate for its "
-                                                "cost, so the total cannot be split.");
+                    return PortfolioBlotter::tr("The total cannot be split: some holdings have no FX rate for their "
+                                                "purchase days, or were paid for in another currency.");
                 if ((col == kPbValue || col == kPbPnl) && !s.fx_stale.isEmpty())
                     return pfmt::fx_stale_line(s);
                 return {};
@@ -1226,6 +1344,8 @@ void PortfolioBlotter::export_csv() {
         if (c == kPbWeight || c == kPbRiskShare || c == kPbPnlPct || c == kPbDayPct || c == kPbVol || c == kPbYield ||
             c == kPbCompVar)
             h += QStringLiteral("_pct");
+        if ((c == kPbCost || c == kPbPnl || c == kPbPnlPct) && !pfmt::cost_at_spot_line(model_->summary()).isEmpty())
+            h += QStringLiteral("_at_spot_fx");
         headers << h;
     }
     // Prices (LAST, AVG COST) are in the quote currency and VALUE (LOCAL) in its major
@@ -1389,28 +1509,26 @@ void PortfolioBlotter::subscribe_broker_quotes() {
     const auto& holdings = model_->summary().holdings;
     if (broker_account_id_.isEmpty() || holdings.isEmpty())
         return;
-    auto account = trading::AccountManager::instance().get_account(broker_account_id_);
-    if (account.broker_id.isEmpty() || account.state != trading::ConnectionState::Connected)
+    // Asking is enough: the account's stream signs in and keeps the subscriptions over a new login.
+    const auto account = trading::AccountManager::instance().get_account(broker_account_id_);
+    if (account.broker_id.isEmpty() || !account.is_active)
+        return;
+    // Elsewhere the same ticker is another company (TCS on the NSE and on the NYSE).
+    const auto* broker = trading::BrokerRegistry::instance().get(account.broker_id);
+    if (!broker || broker->profile().region != QLatin1String("IN"))
         return;
     auto& hub = datahub::DataHub::instance();
-    const QString bid = account.broker_id;
-    const QString aid = broker_account_id_;
     for (const auto& h : holdings) {
-        // Broker-native ticker: the stored pair when the import recorded one, else
-        // the yfinance symbol without its exchange suffix for NSE / BSE listings.
-        QString broker_sym;
-        if (h.symbol.endsWith(QStringLiteral(".NS")) || h.symbol.endsWith(QStringLiteral(".BO")))
-            broker_sym = h.symbol.left(h.symbol.length() - 3);
-        else
+        const QString listing = portfolio::broker_listing(h.symbol);
+        if (listing.isEmpty())
             continue;
-        const QString topic = trading::broker_topic(bid, aid, QStringLiteral("quote"), broker_sym);
-        const QString yf_sym = h.symbol;
-        hub.subscribe(this, topic, [this, yf_sym](const QVariant& v) {
-            if (!v.canConvert<trading::BrokerQuote>())
-                return;
-            const auto quote = v.value<trading::BrokerQuote>();
-            model_->set_live(yf_sym, quote.ltp, quote.change_pct);
-        });
+        const QString symbol = h.symbol;
+        hub.subscribe(this,
+                      trading::broker_topic(account.broker_id, broker_account_id_, QStringLiteral("quote"), listing),
+                      [this, symbol](const QVariant& v) {
+                          if (v.canConvert<trading::BrokerQuote>())
+                              model_->set_live(symbol, v.value<trading::BrokerQuote>());
+                      });
     }
 }
 

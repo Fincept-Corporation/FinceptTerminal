@@ -44,10 +44,9 @@ class PortfolioFFNView : public QWidget {
 
     void set_data(const portfolio::PortfolioSummary& summary, const QString& currency);
 
-    /// Benchmark daily closes (the portfolio currency's index, e.g. SPY / ^NSEI)
-    /// and the live annual risk-free rate — feed the BENCHMARK figures (shown at
-    /// once, before the ffn run lands) and every benchmark comparison on this view.
-    void set_benchmark(const QString& symbol, const QVector<double>& closes, double risk_free_rate);
+    /// The benchmark's daily levels: the BENCHMARK tiles show its last year at once. Every
+    /// comparison waits for the ffn run, which measures book and benchmark over the same days.
+    void set_benchmark(const portfolio::MarketAnalytics& analytics);
 
   signals:
     void back_requested();
@@ -83,14 +82,17 @@ class PortfolioFFNView : public QWidget {
     // Per-tab renderers — read ffn_data_
     void update_overview();
     void update_benchmark();
-    void update_bench_strip(); ///< benchmark-only figures from the local closes (no run needed)
+    void update_bench_strip(); ///< the benchmark's own figures: from the run, until it lands from the local levels
     void update_optimization();
     void update_rebased();
     void update_drawdowns();
     void update_rolling();
 
     void launch_ffn(quint64 run_id);
+    /// The BENCHMARK tab's remembered result; empty until a run has landed for this book.
+    QJsonObject benchmark_result() const;
     QString benchmark_info_text() const;
+    QString optimization_note_text() const;
 
     // ── Header ────────────────────────────────────────────────────────────────
     QPushButton* back_btn_ = nullptr;
@@ -114,13 +116,14 @@ class PortfolioFFNView : public QWidget {
     QLabel* optimization_hdr_ = nullptr;
     QLabel* weights_hdr_ = nullptr;
     QLabel* stats_hdr_ = nullptr;
+    QLabel* opt_note_ = nullptr; ///< what a past year says about weights computed from it
 
     // ── Overview tab ──────────────────────────────────────────────────────────
     ui::KpiStrip* overview_kpis_ = nullptr;
     QTableWidget* overview_table_ = nullptr;
 
     // ── Benchmark tab ─────────────────────────────────────────────────────────
-    ui::KpiStrip* bench_kpis_ = nullptr; ///< benchmark-only, from set_benchmark()
+    ui::KpiStrip* bench_kpis_ = nullptr; ///< the benchmark alone, see update_bench_strip()
     QTableWidget* benchmark_table_ = nullptr;
     QLabel* benchmark_info_label_ = nullptr;
 
@@ -145,9 +148,8 @@ class PortfolioFFNView : public QWidget {
     portfolio::PortfolioSummary summary_;
     QString currency_;
     QJsonObject ffn_data_;             // the ffn_analysis.py result being rendered
-    QVector<double> benchmark_closes_; // benchmark daily closes (1y), via set_benchmark()
-    QString benchmark_symbol_ = QStringLiteral("SPY");
-    double risk_free_rate_ = 0.04; // replaced by the live rate via set_benchmark()
+    portfolio::MarketAnalytics analytics_; ///< benchmark levels, via set_benchmark()
+    QString benchmark_symbol_;             ///< the default of the user's currency until set_data()
     bool has_data_ = false;
     bool empty_book_ = false;
 };

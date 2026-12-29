@@ -3,6 +3,8 @@
 
 #include "core/instrument/Instrument.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
+#include "screens/alt_investments/AltInsightViews.h"
 #include "screens/alt_investments/AltPanels.h"
 #include "services/alt_investments/AltInvestmentsService.h"
 #include "services/instruments/InstrumentResolver.h"
@@ -189,11 +191,13 @@ QJsonArray alt_pm_example_flows() {
         {"2023-12-31", "nav", "1150000"},        {"2024-12-31", "nav", "1300000"},
         {"2025-12-31", "nav", "1350000"},        {"2026-06-30", "nav", "1400000"},
     };
+    // Dollar-sized, in the user's currency.
+    const double scale = core::market::currency_scale(core::market::MarketProfileStore::instance().home_currency());
     QJsonArray out;
     for (const auto& r : rows)
         out.append(QJsonObject{{QStringLiteral("date"), QString::fromLatin1(r[0])},
                                {QStringLiteral("kind"), QString::fromLatin1(r[1])},
-                               {QStringLiteral("amount"), QString::fromLatin1(r[2]).toDouble()}});
+                               {QStringLiteral("amount"), QString::fromLatin1(r[2]).toDouble() * scale}});
     return out;
 }
 
@@ -277,7 +281,7 @@ void AltPrivateMarketsPanel::showEvent(QShowEvent* e) {
 
 QString AltPrivateMarketsPanel::currency() const {
     const AltFund* f = current_fund();
-    return f ? f->currency : QStringLiteral("USD");
+    return f ? f->currency : core::market::MarketProfileStore::instance().home_currency();
 }
 
 // ── Build ────────────────────────────────────────────────────────────────────
@@ -452,7 +456,7 @@ QWidget* AltPrivateMarketsPanel::build_performance_page(QWidget* parent) {
 
     perf_pane_->skeleton()->set_shape(ui::LoadingSkeleton::Shape::Result);
     perf_pane_->set_loading_text(tr("Computing the fund's performance…"));
-    perf_pane_->set_cache_key(QStringLiteral("alt_investments/pm_performance"));
+    perf_pane_->set_cache_key(QStringLiteral("alt_investments/pm_performance/v2"));
     perf_pane_->set_max_age(ui::autoload::kNeverRefresh);
     perf_pane_->set_status_label(perf_actions_.status);
     perf_pane_->set_timeout(120);
@@ -493,8 +497,8 @@ QWidget* AltPrivateMarketsPanel::build_pme_page(QWidget* parent) {
     pme_index_->set_compact(true);
     pme_index_->set_clear_on_pick(false);
     pme_index_->set_recent_key(QStringLiteral("alt_pme_index"));
-    pme_index_->set_placeholder(tr("Index or ETF: SPY, ^GSPC, IWM, ACWI…"));
-    pme_index_->set_text(QStringLiteral("SPY"));
+    pme_index_->set_placeholder(tr("Index or ETF: %1, ACWI…").arg(core::market::home_benchmark_symbol()));
+    pme_index_->set_text(core::market::home_benchmark_symbol());
     pme_index_->setMinimumWidth(QFontMetrics(ui::fonts::font(-1)).averageCharWidth() * 28);
     cl->addWidget(pme_index_);
     pme_run_ = alt_wb_button(tr("RUN PME"), true, ctl);
@@ -568,7 +572,7 @@ QWidget* AltPrivateMarketsPanel::build_pme_page(QWidget* parent) {
 
     pme_pane_->skeleton()->set_shape(ui::LoadingSkeleton::Shape::Result);
     pme_pane_->set_loading_text(tr("Downloading index prices and computing the PME…"));
-    pme_pane_->set_cache_key(QStringLiteral("alt_investments/pm_pme"), 60);
+    pme_pane_->set_cache_key(QStringLiteral("alt_investments/pm_pme/v2"), 60);
     pme_pane_->set_max_age(ui::autoload::kDefaultMaxAgeSeconds);
     pme_pane_->set_status_label(pme_actions_.status);
     pme_pane_->set_timeout(120);
@@ -755,6 +759,9 @@ QWidget* AltPrivateMarketsPanel::build_book_page(QWidget* parent) {
     dl->addWidget(sbox, 1);
     dl->addWidget(vbox, 1);
     rl->addWidget(donuts);
+    rl->addWidget(alt_wb_label(tr("WORTH PER UNIT PAID IN"), "altWbSection", res));
+    book_value_ = new BookValueView(alt_pm_strategy_label, res);
+    rl->addWidget(book_value_);
     book_model_ = new AltWbRowsModel(this);
     book_table_ = alt_wb_make_table(res, book_model_, QStringLiteral("fund_book_summary"));
     rl->addWidget(book_table_);
@@ -763,7 +770,7 @@ QWidget* AltPrivateMarketsPanel::build_book_page(QWidget* parent) {
 
     book_pane_->skeleton()->set_shape(ui::LoadingSkeleton::Shape::Result);
     book_pane_->set_loading_text(tr("Pooling every fund in the book…"));
-    book_pane_->set_cache_key(QStringLiteral("alt_investments/pm_book"));
+    book_pane_->set_cache_key(QStringLiteral("alt_investments/pm_book/v3"));
     book_pane_->set_max_age(ui::autoload::kNeverRefresh);
     book_pane_->set_status_label(book_actions_.status);
     book_pane_->set_timeout(120);
@@ -778,7 +785,9 @@ QWidget* AltPrivateMarketsPanel::build_book_page(QWidget* parent) {
     connect(book_actions_.image, &QPushButton::clicked, this,
             [this]() { ui::ChartExport::save_png(book_stack_, QStringLiteral("fund_book")); });
     book_actions_.report->set_payload_provider([this]() {
-        return alt_wb_payload(book_export_, {{tr("By strategy"), book_strategy_}, {tr("By vintage"), book_vintage_}});
+        return alt_wb_payload(book_export_, {{tr("By strategy"), book_strategy_},
+                                             {tr("By vintage"), book_vintage_},
+                                             {tr("Worth per unit paid in"), book_value_}});
     });
     return page;
 }
@@ -867,7 +876,7 @@ void AltPrivateMarketsPanel::select_fund(const QString& id) {
     ledger_title_->setText(tr("CASH FLOWS · %1").arg(f->name.toUpper()));
     set_ledger_status(tr("Loading…"));
     ledger_->setEnabled(false);
-    pme_index_->set_text(f->benchmark.isEmpty() ? QStringLiteral("SPY") : f->benchmark);
+    pme_index_->set_text(f->benchmark.isEmpty() ? core::market::home_benchmark_symbol() : f->benchmark);
     const quint64 req = ++ledger_request_;
     AltFundStore::instance().load_flows(id, this, [this, req](const QString& fund_id, const QJsonArray& rows,
                                                               const QString& error) {
@@ -903,7 +912,8 @@ bool AltPrivateMarketsPanel::edit_fund_dialog(AltFund* fund, const QString& titl
     vintage->setRange(1980, QDate::currentDate().year() + 2);
     vintage->setValue(fund->vintage_year > 0 ? fund->vintage_year : QDate::currentDate().year());
     auto* commitment = alt_pm_spin(&dlg, 0, 1e13, fund->commitment, 0, QString());
-    auto* ccy = new QLineEdit(fund->currency.isEmpty() ? QStringLiteral("USD") : fund->currency, &dlg);
+    auto* ccy = new QLineEdit(
+        fund->currency.isEmpty() ? core::market::MarketProfileStore::instance().home_currency() : fund->currency, &dlg);
     ccy->setMaxLength(3);
     ccy->setInputMask(QStringLiteral(">AAA"));
     auto* notes = new QLineEdit(fund->notes, &dlg);
@@ -960,9 +970,9 @@ void AltPrivateMarketsPanel::add_example_fund() {
     f.name = tr("Example Buyout Fund (illustrative)");
     f.strategy = QStringLiteral("buyout");
     f.vintage_year = 2020;
-    f.commitment = 2000000;
-    f.currency = QStringLiteral("USD");
-    f.benchmark = QStringLiteral("SPY");
+    f.currency = core::market::MarketProfileStore::instance().home_currency();
+    f.commitment = 2000000 * core::market::currency_scale(f.currency);
+    f.benchmark = core::market::home_benchmark_symbol();
     f.notes = tr("Illustrative sample cash flows - replace them with a real fund's, or delete this fund.");
     AltFundStore::instance().save_fund(f, this, [this](const AltFund& saved, const QString& error) {
         if (!error.isEmpty()) {
@@ -1076,7 +1086,7 @@ QString AltPrivateMarketsPanel::ledger_signature() const {
 
 QString AltPrivateMarketsPanel::pme_symbol() const {
     QString s = pme_index_ ? pme_index_->text().trimmed().toUpper() : QString();
-    return s.isEmpty() ? QStringLiteral("SPY") : s;
+    return s.isEmpty() ? core::market::home_benchmark_symbol() : s;
 }
 
 void AltPrivateMarketsPanel::update_views() {
@@ -1343,21 +1353,21 @@ void AltPrivateMarketsPanel::render_pme(const QJsonValue& payload) {
                                   d.value(QStringLiteral("valuation_date")).toString()));
     QStringList notes = alt_pm_notes(d.value(QStringLiteral("notes")));
     notes.prepend(tr("Index: %1, %2.").arg(index, d.value(QStringLiteral("index_source")).toString()));
+    notes << tr(
+        "Chart: both lines count the distributions paid so far, so the gap between them is what the fund is ahead "
+        "of or behind the index with the same cash flows.");
     pme_notes_->setText(notes.join(QLatin1Char('\n')));
 
     pme_chart_->clear();
-    QVector<double> xs, fund, eq, dist;
+    QVector<double> xs, fund, eq;
     for (const QJsonValue& v : d.value(QStringLiteral("series")).toArray()) {
         const QJsonObject p = v.toObject();
         const double x = alt_wb_date_ms(p.value(QStringLiteral("date")).toString());
         if (!std::isfinite(x))
             continue;
         xs << x;
-        const double nav = alt_wb_num(p.value(QStringLiteral("fund_nav")));
-        const double dd = alt_wb_num(p.value(QStringLiteral("distributed")));
-        fund << (std::isfinite(nav) ? nav + (std::isfinite(dd) ? dd : 0.0) : kAltWbNaN);
-        eq << alt_wb_num(p.value(QStringLiteral("index_equivalent")));
-        dist << dd;
+        fund << alt_wb_num(p.value(QStringLiteral("fund_total")));
+        eq << alt_wb_num(p.value(QStringLiteral("index_total")));
     }
     ui::TimeSeriesChart::SeriesSpec a;
     a.name = tr("Fund: NAV + distributions to date");
@@ -1366,7 +1376,7 @@ void AltPrivateMarketsPanel::render_pme(const QJsonValue& payload) {
     a.rebase = false;
     pme_chart_->add_series(a);
     ui::TimeSeriesChart::SeriesSpec b;
-    b.name = tr("Same calls in %1, net of distributions").arg(index);
+    b.name = tr("Same cash flows in %1: index position + distributions to date").arg(index);
     b.xs = xs;
     b.ys = eq;
     b.rebase = false;
@@ -1450,7 +1460,8 @@ void AltPrivateMarketsPanel::start_pacing(quint64 id) {
 void AltPrivateMarketsPanel::render_pacing(const QJsonValue& payload) {
     const QJsonObject d = payload.toObject();
     const QString ccy; // pacing amounts are in the display currency the user typed them in
-    auto money = [&ccy](double v) { return alt_wb_money(v, ccy); };
+    // By value: the chart keeps this for later paints.
+    auto money = [ccy](double v) { return alt_wb_money(v, ccy); };
     const QJsonValue peak_year = d.value(QStringLiteral("peak_year"));
     const QJsonValue be = d.value(QStringLiteral("breakeven_year"));
     alt_pm_set(pace_kpis_, "peak", money(alt_wb_num(d.value(QStringLiteral("peak_net_outflow")))),
@@ -1579,11 +1590,23 @@ void AltPrivateMarketsPanel::render_book(const QJsonValue& payload) {
     const QJsonArray pooled = d.value(QStringLiteral("pooled")).toArray();
     const QJsonObject p = pooled.isEmpty() ? QJsonObject() : pooled.first().toObject();
     const QString ccy = p.value(QStringLiteral("currency")).toString();
+    // How many funds a figure covers, when not all: the ratios need a NAV statement and money paid in.
+    auto covered = [&p](const char* count) {
+        const int n = p.value(QLatin1String(count)).toInt();
+        const int all = p.value(QStringLiteral("funds")).toInt();
+        return n < all ? tr("%1 of %2 funds").arg(n).arg(all) : QString();
+    };
+    const QString measured = covered("measured");
+    QStringList irr_scope;
+    if (pooled.size() > 1)
+        irr_scope << tr("%1 funds only").arg(ccy);
+    if (!measured.isEmpty())
+        irr_scope << measured;
     alt_pm_set(book_kpis_, "irr", alt_wb_pct(alt_wb_num(p.value(QStringLiteral("irr")))),
-               pooled.size() > 1 ? tr("%1 funds only").arg(ccy) : QString());
-    alt_pm_set(book_kpis_, "tvpi", alt_wb_multiple(alt_wb_num(p.value(QStringLiteral("tvpi")))));
-    alt_pm_set(book_kpis_, "dpi", alt_wb_multiple(alt_wb_num(p.value(QStringLiteral("dpi")))));
-    alt_pm_set(book_kpis_, "nav", alt_wb_money(alt_wb_num(p.value(QStringLiteral("nav"))), ccy));
+               irr_scope.join(QStringLiteral(" · ")));
+    alt_pm_set(book_kpis_, "tvpi", alt_wb_multiple(alt_wb_num(p.value(QStringLiteral("tvpi")))), measured);
+    alt_pm_set(book_kpis_, "dpi", alt_wb_multiple(alt_wb_num(p.value(QStringLiteral("dpi")))), measured);
+    alt_pm_set(book_kpis_, "nav", alt_wb_money(alt_wb_num(p.value(QStringLiteral("nav"))), ccy), covered("with_nav"));
     alt_pm_set(book_kpis_, "unfunded", alt_wb_money(alt_wb_num(p.value(QStringLiteral("unfunded"))), ccy));
     alt_pm_set(book_kpis_, "commitment", alt_wb_money(alt_wb_num(p.value(QStringLiteral("commitment"))), ccy),
                tr("%n fund(s)", nullptr, p.value(QStringLiteral("funds")).toInt()));
@@ -1628,6 +1651,7 @@ void AltPrivateMarketsPanel::render_book(const QJsonValue& payload) {
     book_vintage_->set_center_text(ccy);
     book_strategy_->set_slices(slices(d.value(QStringLiteral("by_strategy")).toArray(), "strategy", true));
     book_vintage_->set_slices(slices(d.value(QStringLiteral("by_vintage")).toArray(), "vintage", false));
+    book_value_->set_book(fincept::services::alt::book_value(d));
 
     QVector<QStringList> rows;
     QVector<QStringList> tones;
@@ -1644,17 +1668,19 @@ void AltPrivateMarketsPanel::render_book(const QJsonValue& payload) {
                             alt_wb_money(alt_wb_num(f.value(QStringLiteral("commitment"))), c),
                             alt_wb_money(alt_wb_num(f.value(QStringLiteral("paid_in"))), c),
                             alt_wb_money(alt_wb_num(f.value(QStringLiteral("nav"))), c),
+                            f.value(QStringLiteral("nav_date")).toString(QStringLiteral("-")),
                             alt_wb_pct(irr),
                             alt_wb_multiple(alt_wb_num(f.value(QStringLiteral("tvpi")))),
                             alt_wb_multiple(alt_wb_num(f.value(QStringLiteral("dpi")))),
                             alt_wb_money(alt_wb_num(f.value(QStringLiteral("unfunded"))), c)};
-        QStringList t(11);
-        t[7] = std::isfinite(irr) && irr < 0 ? QStringLiteral("bad") : QString();
+        QStringList t(12);
+        t[8] = std::isfinite(irr) && irr < 0 ? QStringLiteral("bad") : QString();
         tones << t;
     }
-    const QStringList headers = {tr("Fund"), tr("Strategy"), tr("Vintage"), tr("Ccy"),   tr("Commitment"), tr("Paid-in"),
-                                 tr("NAV"),  tr("IRR"),      tr("TVPI"),    tr("DPI"),   tr("Unfunded")};
-    book_model_->set_rows(headers, rows, {2, 4, 5, 6, 7, 8, 9, 10}, tones);
+    const QStringList headers = {tr("Fund"),       tr("Strategy"), tr("Vintage"), tr("Ccy"),
+                                 tr("Commitment"), tr("Paid-in"),  tr("NAV"),     tr("NAV date"),
+                                 tr("IRR"),        tr("TVPI"),     tr("DPI"),     tr("Unfunded")};
+    book_model_->set_rows(headers, rows, {2, 4, 5, 6, 7, 8, 9, 10, 11}, tones);
     alt_wb_fit_table(book_table_, 16);
 
     book_export_ = AltWbExport{};

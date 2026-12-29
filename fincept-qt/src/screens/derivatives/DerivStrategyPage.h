@@ -105,6 +105,9 @@ class DerivStrategyPage : public QWidget {
     services::options::strategy::Market market() const;
     double horizon_vol() const;
     QString ccy() const;
+    double multiplier() const; ///< units per contract of the chain
+    void open_home();          ///< no underlying yet, in a market outside the US and India
+    void take_symbol(const QString& symbol);
     ui::ChartExport::Table export_table() const;
     report::ReportPayload report_payload() const;
 

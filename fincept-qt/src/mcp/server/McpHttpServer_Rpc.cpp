@@ -9,6 +9,7 @@
 
 #include "core/components/ComponentCatalog.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "mcp/server/McpHttpServer_p.h"
 #include "mcp/server/ToolApprovalDialog.h"
 
@@ -183,6 +184,8 @@ QString server_instructions() {
                             "ui_overview before you retry anything that changes state.");
     lines << QStringLiteral("- Quote figures from what the terminal shows (ui_read / tool results); never guess prices "
                             "or numbers. Results over the size budget end with a res_… id: ui_read(ref) pages it.");
+    if (const QString home = core::market::home_market_note(); !home.isEmpty())
+        lines << QStringLiteral("- ") + home;
     return lines.join(QLatin1Char('\n'));
 }
 

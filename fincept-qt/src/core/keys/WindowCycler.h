@@ -27,8 +27,8 @@ class WindowCycler : public QObject {
     void register_window(WindowFrame* w);
     void unregister_window(WindowFrame* w);
 
-    /// Focus the Nth window (0-based) in window_id order. No-op if N is out
-    /// of range. Activates, raises, and gives keyboard focus to the window.
+    /// Bring the Nth window (0-based, in window_id order) to the front as it is, maximised
+    /// ones included. No-op if N is out of range.
     void focus_window_by_index(int n);
 
     /// Cycle focus forward/back through MainWindows in window_id order. No-op
@@ -43,18 +43,19 @@ class WindowCycler : public QObject {
     /// decision 5.6: prefer the first monitor with no frames at all; fall
     /// back to the first monitor that doesn't contain the focused window's
     /// centre; final fallback is primary screen.
-    void new_window_on_next_monitor();
+    /// `empty`: a window for a panel that is about to arrive. It brings back no
+    /// panels of an earlier window and opens no Dashboard. Null when the user
+    /// picked no monitor.
+    WindowFrame* new_window_on_next_monitor(bool empty = false);
 
     /// Move the currently-focused WindowFrame to monitor N (0-based index
     /// into QGuiApplication::screens()). No-op if N is out of range or
     /// the window is already there.
     void move_current_window_to_monitor(int monitor_index);
 
-    /// The frame that currently holds focus (active window), or the first
-    /// registered frame if focus has wandered to a non-frame top-level
-    /// (e.g. a modal dialog). Returns nullptr only when no frames exist.
-    /// Phase 4 ActionRegistry handlers use this to resolve `focused_frame`
-    /// live at action invocation time.
+    /// The window in use (WindowRegistry::frame_in_use()). Returns nullptr only when no
+    /// frames exist. ActionRegistry handlers use this to resolve `focused_frame` live at
+    /// action invocation time.
     WindowFrame* focused_frame() const { return current_focused(); }
 
   private:

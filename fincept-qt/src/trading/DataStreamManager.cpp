@@ -76,17 +76,9 @@ QStringList dsm_position_pnl_currencies(const QVector<BrokerPosition>& positions
 // the clock aggressively.
 constexpr int DSM_EXPIRY_CHECK_MS = 60 * 60 * 1000;
 
-// Per-(account, channel) floors between hub-driven fetches. Positions / orders /
-// quotes are what users watch tick over; holdings and balance move slowly.
-constexpr qint64 DSM_REFRESH_FLOOR_FAST_MS = 3000;
-constexpr qint64 DSM_REFRESH_FLOOR_SLOW_MS = 10000;
-
-// "<account_id>|<channel>" -> wall-clock ms of the last hub-driven fetch. Touched
-// only from DataStreamManager::refresh(), which the hub invokes on the main thread.
-QHash<QString, qint64>& dsm_last_channel_refresh() {
-    static QHash<QString, qint64> last;
-    return last;
-}
+// The consumer under which a stream is asked for the symbols of its quote topics.
+constexpr const char* DSM_HUB_CONSUMER = "hub";
+constexpr qint64 kOldQuoteMs = 10'000;
 } // namespace
 
 DataStreamManager& DataStreamManager::instance() {
@@ -102,6 +94,9 @@ DataStreamManager::DataStreamManager() {
     expiry_check_timer_->setInterval(DSM_EXPIRY_CHECK_MS);
     connect(expiry_check_timer_, &QTimer::timeout, this, &DataStreamManager::check_indian_token_expiry);
     expiry_check_timer_->start();
+
+    hub_symbols_timer_.setSingleShot(true);
+    connect(&hub_symbols_timer_, &QTimer::timeout, this, &DataStreamManager::sync_hub_symbols);
 
     // When an account's token is re-authenticated or silently refreshed, rebuild
     // its live stream so the WebSocket adapter (which captures the token at
@@ -174,8 +169,10 @@ void DataStreamManager::start_stream(const QString& account_id) {
 
     auto* stream = new AccountDataStream(account_id, this);
     wire_stream_signals(stream);
+    set_topic_policies(*stream);
     streams_.insert(account_id, stream);
     stream->start();
+    stream->subscribe_symbols(QString::fromLatin1(DSM_HUB_CONSUMER), hub_symbols_.value(account_id));
 
     LOG_DEBUG(DSM_TAG, QString("Started data stream for account %1").arg(account_id));
 }
@@ -257,26 +254,16 @@ QStringList DataStreamManager::active_stream_ids() const {
 // ── Signal wiring ───────────────────────────────────────────────────────────
 
 void DataStreamManager::wire_stream_signals(AccountDataStream* stream) {
-    // On-demand / one-shot signals — relayed directly (no hub topic)
-    connect(stream, &AccountDataStream::candles_fetched, this, &DataStreamManager::candles_fetched);
-    connect(stream, &AccountDataStream::orderbook_fetched, this, &DataStreamManager::orderbook_fetched);
-    connect(stream, &AccountDataStream::time_sales_fetched, this, &DataStreamManager::time_sales_fetched);
-    connect(stream, &AccountDataStream::latest_trade_fetched, this, &DataStreamManager::latest_trade_fetched);
+    // Relayed directly: these have no hub topic
     connect(stream, &AccountDataStream::calendar_fetched, this, &DataStreamManager::calendar_fetched);
     connect(stream, &AccountDataStream::clock_fetched, this, &DataStreamManager::clock_fetched);
-    connect(stream, &AccountDataStream::connection_state_changed, this, &DataStreamManager::connection_state_changed);
-    connect(stream, &AccountDataStream::connection_state_changed, this,
-            [](const QString& account_id, ConnectionState state) {
-                AccountManager::instance().set_connection_state(account_id, state);
-            });
+    connect(stream, &AccountDataStream::live_feed_changed, this, &DataStreamManager::live_feed_changed);
     connect(stream, &AccountDataStream::token_expired, this, &DataStreamManager::token_expired);
-    // Symbol-tagged twins + the auction / condition-code results (additive relays).
     connect(stream, &AccountDataStream::orderbook_for_symbol, this, &DataStreamManager::orderbook_for_symbol);
     connect(stream, &AccountDataStream::time_sales_for_symbol, this, &DataStreamManager::time_sales_for_symbol);
     connect(stream, &AccountDataStream::latest_trade_for_symbol, this, &DataStreamManager::latest_trade_for_symbol);
     connect(stream, &AccountDataStream::auctions_fetched, this, &DataStreamManager::auctions_fetched);
     connect(stream, &AccountDataStream::condition_codes_fetched, this, &DataStreamManager::condition_codes_fetched);
-    // Tagged chart history + on-demand fetch failures (additive relays).
     connect(stream, &AccountDataStream::candles_for_symbol, this, &DataStreamManager::candles_for_symbol);
     connect(stream, &AccountDataStream::candles_failed, this, &DataStreamManager::candles_failed);
     connect(stream, &AccountDataStream::orderbook_failed, this, &DataStreamManager::orderbook_failed);
@@ -291,79 +278,66 @@ void DataStreamManager::wire_stream_signals(AccountDataStream* stream) {
         OrderValidator::note_funds(account_id, f.available_balance, dsm_funds_currency(account_id, f));
     });
     connect(stream, &AccountDataStream::positions_updated, this,
-            [](const QString& account_id, const QVector<BrokerPosition>& positions) {
+            [](const QString& account_id, QVector<BrokerPosition> positions) {
+                // The gate compares products; some words mean another one at another broker.
+                if (const IBroker* broker = AccountManager::instance().broker_for(account_id)) {
+                    for (BrokerPosition& p : positions) {
+                        if (!p.product_type.isEmpty())
+                            p.product_type = product_to_broker_str(broker->product_from_wire(p.product_type));
+                    }
+                }
                 OrderValidator::note_positions(account_id, positions, dsm_position_pnl_currencies(positions));
             });
+    connect(stream, &AccountDataStream::holdings_updated, this, &OrderValidator::note_holdings);
     connect(stream, &AccountDataStream::quote_updated, this,
-            [](const QString& account_id, const QString& symbol, const BrokerQuote& q) {
-                OrderValidator::note_quote(account_id, symbol, q.ltp);
+            [](const QString& account_id, const QString&, const BrokerQuote& q) {
+                OrderValidator::note_quote(account_id, q);
             });
 
-    // Dual-fire: publish the same per-account data onto hub topics so
-    // consumers subscribed to broker:<id>:<account>:<channel> see it.
-    // Only attach after register_producer() has run — no subscribers
-    // otherwise, and publishing does nothing useful.
-    if (hub_registered_) {
-        connect(stream, &AccountDataStream::positions_updated, this, &DataStreamManager::on_positions_for_hub);
-        connect(stream, &AccountDataStream::holdings_updated, this, &DataStreamManager::on_holdings_for_hub);
-        connect(stream, &AccountDataStream::orders_updated, this, &DataStreamManager::on_orders_for_hub);
-        connect(stream, &AccountDataStream::funds_updated, this, &DataStreamManager::on_funds_for_hub);
-        connect(stream, &AccountDataStream::quote_updated, this, &DataStreamManager::on_quote_for_hub);
-    }
+    // The same data on hub topics: broker:<id>:<account>:<channel>. The handlers do
+    // nothing until ensure_registered_with_hub() has run.
+    connect(stream, &AccountDataStream::positions_updated, this, &DataStreamManager::on_positions_for_hub);
+    connect(stream, &AccountDataStream::holdings_updated, this, &DataStreamManager::on_holdings_for_hub);
+    connect(stream, &AccountDataStream::orders_updated, this, &DataStreamManager::on_orders_for_hub);
+    connect(stream, &AccountDataStream::funds_updated, this, &DataStreamManager::on_funds_for_hub);
+    connect(stream, &AccountDataStream::quote_updated, this, &DataStreamManager::on_quote_for_hub);
+    connect(stream, &AccountDataStream::channel_failed, this, &DataStreamManager::on_channel_failed);
+    connect(stream, &AccountDataStream::quote_failed, this,
+            [this](const QString& account_id, const QString& symbol, const QString& reason) {
+                on_channel_failed(account_id, QStringLiteral("quote:") + symbol, reason);
+            });
 }
 
-// ── DataHub producer wiring (Phase 7) ───────────────────────────────────────
+// ── DataHub producer wiring ─────────────────────────────────────────────────
 //
 // DataStreamManager is the single Producer for all broker:* topics.
-// Per-broker tick-feed subclasses land in follow-up PRs per the
-// Phase 7 plan's migrate-brokers-one-by-one note.
 
 QStringList DataStreamManager::topic_patterns() const {
     return {QStringLiteral("broker:*")};
 }
 
 void DataStreamManager::refresh(const QStringList& topics) {
-    // This used to be advisory ("the stream polls every 3 s anyway") — but the
-    // streams' own portfolio / quote timers run on a 5-MINUTE cadence, so a forced
-    // hub request (a widget's refresh button, a cold-start fetch) did nothing for
-    // up to five minutes. Serve it for real: ask the owning stream to pull exactly
-    // the requested channel now.
-    //
-    // Broker REST limits are respected two ways: the hub paces refresh() calls to
-    // max_requests_per_sec(), and each (account, channel) is additionally floored
-    // here so a burst of topics / repeated clicks collapses into one fetch.
-    // Hub refresh() runs on the main thread, like every other member of this class.
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    // broker:<broker_id>:<account_id>:<channel>[:<symbol>], on the main thread. A stream
+    // asked again while it is still waiting for the broker answers once.
+    auto& hub = fincept::datahub::DataHub::instance();
     for (const auto& topic : topics) {
-        // broker:<broker_id>:<account_id>:<channel>[:<symbol>]
-        const QStringList parts = topic.split(QLatin1Char(':'));
-        if (parts.size() < 4) {
-            LOG_DEBUG(DSM_TAG, "refresh: ignoring malformed topic: " + topic);
-            continue;
-        }
-        const QString& account_id = parts[2];
-        const QString& channel = parts[3];
-        if (channel == QLatin1String("ticks"))
-            continue; // push-only
-
-        auto* stream = stream_for(account_id);
+        const QString account_id = topic.section(QLatin1Char(':'), 2, 2);
+        const QString channel = topic.section(QLatin1Char(':'), 3, 3);
+        if (!stream_for(account_id) && AccountManager::instance().has_account(account_id))
+            start_stream(account_id); // someone looks at an account no screen has opened yet
+        AccountDataStream* const stream = stream_for(account_id);
         if (!stream) {
-            LOG_DEBUG(DSM_TAG, "refresh: no stream for " + topic);
+            hub.publish_error(topic, tr("This broker account no longer exists."));
             continue;
         }
-
-        // Holdings / balance change slowly; positions / orders / quotes are the ones
-        // users watch tick over.
-        const qint64 floor_ms = (channel == QLatin1String("holdings") || channel == QLatin1String("balance"))
-                                    ? DSM_REFRESH_FLOOR_SLOW_MS
-                                    : DSM_REFRESH_FLOOR_FAST_MS;
-        qint64& last = dsm_last_channel_refresh()[account_id + QLatin1Char('|') + channel];
-        if (last != 0 && now - last < floor_ms) {
-            LOG_DEBUG(DSM_TAG, "refresh: throttled " + topic);
-            continue;
+        if (channel == QLatin1String("quote")) {
+            // The stream delivers these by itself (on_quote_topic). What it has already will do.
+            const BrokerQuote known = stream->cached_quote(topic.section(QLatin1Char(':'), 4));
+            if (known.ltp > 0)
+                hub.publish(topic, QVariant::fromValue(known));
+        } else if (!stream->refresh_channel(channel)) {
+            hub.publish_error(topic, tr("The account is not signed in to its broker."));
         }
-        last = now;
-        stream->refresh_channel(channel);
     }
 }
 
@@ -376,61 +350,76 @@ int DataStreamManager::max_requests_per_sec() const {
 void DataStreamManager::ensure_registered_with_hub() {
     if (hub_registered_)
         return;
+    hub_registered_ = true;
     auto& hub = fincept::datahub::DataHub::instance();
     hub.register_producer(this);
-
-    // broker:<id>:<account>:positions — TTL 5s
-    // broker:<id>:<account>:orders    — TTL 5s
-    // broker:<id>:<account>:balance   — TTL 30s
-    // broker:<id>:<account>:ticks:*   — push-only, coalesce 100ms
-    fincept::datahub::TopicPolicy positions_policy;
-    positions_policy.ttl_ms = 5 * 1000;
-    positions_policy.min_interval_ms = 3 * 1000; // portfolio_timer cadence
-    hub.set_policy_pattern(QStringLiteral("broker:*:*:positions"), positions_policy);
-
-    fincept::datahub::TopicPolicy orders_policy;
-    orders_policy.ttl_ms = 5 * 1000;
-    orders_policy.min_interval_ms = 3 * 1000;
-    hub.set_policy_pattern(QStringLiteral("broker:*:*:orders"), orders_policy);
-
-    fincept::datahub::TopicPolicy balance_policy;
-    balance_policy.ttl_ms = 30 * 1000;
-    balance_policy.min_interval_ms = 10 * 1000;
-    hub.set_policy_pattern(QStringLiteral("broker:*:*:balance"), balance_policy);
-
-    fincept::datahub::TopicPolicy ticks_policy;
-    ticks_policy.push_only = true;
-    ticks_policy.coalesce_within_ms = 100;
-    hub.set_policy_pattern(QStringLiteral("broker:*:*:ticks:*"), ticks_policy);
-
-    // Also cover holdings + single-symbol quote snapshots.
-    fincept::datahub::TopicPolicy holdings_policy;
-    holdings_policy.ttl_ms = 30 * 1000;
-    holdings_policy.min_interval_ms = 10 * 1000;
-    hub.set_policy_pattern(QStringLiteral("broker:*:*:holdings"), holdings_policy);
-
-    fincept::datahub::TopicPolicy quote_policy;
-    quote_policy.ttl_ms = 5 * 1000;
-    quote_policy.min_interval_ms = 1 * 1000;
-    hub.set_policy_pattern(QStringLiteral("broker:*:*:quote:*"), quote_policy);
-
-    hub_registered_ = true;
-
-    // Back-wire any streams that were created before registration.
-    for (auto* s : streams_) {
-        if (!s)
-            continue;
-        connect(s, &AccountDataStream::positions_updated, this, &DataStreamManager::on_positions_for_hub);
-        connect(s, &AccountDataStream::holdings_updated, this, &DataStreamManager::on_holdings_for_hub);
-        connect(s, &AccountDataStream::orders_updated, this, &DataStreamManager::on_orders_for_hub);
-        connect(s, &AccountDataStream::funds_updated, this, &DataStreamManager::on_funds_for_hub);
-        connect(s, &AccountDataStream::quote_updated, this, &DataStreamManager::on_quote_for_hub);
-    }
-
+    connect(&hub, &fincept::datahub::DataHub::topic_active, this,
+            [this](const QString& topic) { on_quote_topic(topic, true); });
+    connect(&hub, &fincept::datahub::DataHub::topic_idle, this,
+            [this](const QString& topic) { on_quote_topic(topic, false); });
+    for (const auto* stream : std::as_const(streams_))
+        set_topic_policies(*stream);
     LOG_DEBUG(DSM_TAG, "Registered with DataHub (broker:*)");
 }
 
-// ── Dual-fire hub publishers ────────────────────────────────────────────────
+void DataStreamManager::set_topic_policies(const AccountDataStream& stream) {
+    if (!hub_registered_)
+        return;
+    // ICICI counts every call against a daily allowance that its orders need too.
+    const IBroker* const broker = BrokerRegistry::instance().get(stream.broker_id());
+    const bool rationed = broker && broker->profile().quotes_per_minute > 0;
+
+    auto& hub = fincept::datahub::DataHub::instance();
+    const auto topic = [&stream](const char* channel) {
+        return broker_topic(stream.broker_id(), stream.account_id(), QString::fromLatin1(channel));
+    };
+    fincept::datahub::TopicPolicy moving; // what a trader watches after an order
+    moving.ttl_ms = rationed ? 60'000 : 5'000;
+    moving.min_interval_ms = rationed ? 30'000 : 3'000;
+    hub.set_policy(topic("positions"), moving);
+    hub.set_policy(topic("orders"), moving);
+
+    fincept::datahub::TopicPolicy slow;
+    slow.ttl_ms = rationed ? 300'000 : 30'000;
+    slow.min_interval_ms = rationed ? 60'000 : 10'000;
+    hub.set_policy(topic("holdings"), slow);
+    hub.set_policy(topic("balance"), slow);
+
+    fincept::datahub::TopicPolicy pushed; // by the stream, live or polled
+    pushed.push_only = true;
+    hub.set_policy_pattern(topic("quote") + QStringLiteral(":*"), pushed);
+}
+
+void DataStreamManager::on_quote_topic(const QString& topic, bool active) {
+    if (!topic.startsWith(QLatin1String("broker:")) || topic.section(QLatin1Char(':'), 3, 3) != QLatin1String("quote"))
+        return;
+    QStringList& symbols = hub_symbols_[topic.section(QLatin1Char(':'), 2, 2)];
+    const QString symbol = topic.section(QLatin1Char(':'), 4);
+    symbols.removeAll(symbol);
+    if (active)
+        symbols.append(symbol);
+    if (!hub_symbols_timer_.isActive())
+        hub_symbols_timer_.start(0);
+}
+
+void DataStreamManager::sync_hub_symbols() {
+    for (auto it = hub_symbols_.cbegin(); it != hub_symbols_.cend(); ++it) {
+        if (!it->isEmpty() && !has_stream(it.key()) && AccountManager::instance().has_account(it.key()))
+            start_stream(it.key());
+        if (auto* stream = stream_for(it.key()))
+            stream->subscribe_symbols(QString::fromLatin1(DSM_HUB_CONSUMER), it.value());
+    }
+    hub_symbols_.removeIf([](const auto& it) { return it->isEmpty(); });
+}
+
+// ── Hub publishers ──────────────────────────────────────────────────────────
+
+void DataStreamManager::on_channel_failed(const QString& account_id, const QString& channel, const QString& reason) {
+    auto* stream = stream_for(account_id);
+    if (hub_registered_ && stream)
+        fincept::datahub::DataHub::instance().publish_error(broker_topic(stream->broker_id(), account_id, channel),
+                                                            reason);
+}
 
 void DataStreamManager::on_positions_for_hub(const QString& account_id, const QVector<BrokerPosition>& positions) {
     if (!hub_registered_)
@@ -485,13 +474,17 @@ void DataStreamManager::on_quote_for_hub(const QString& account_id, const QStrin
 // ── Shared quote feed (Stage 2) ─────────────────────────────────────────────
 
 void DataStreamManager::open_quote_feed(QObject* owner, const QString& consumer_id, const QString& account_id,
-                                        const QString& symbol, std::function<void(const BrokerQuote&)> cb) {
+                                        const QString& symbol, std::function<void(const BrokerQuote&)> cb,
+                                        const QString& exchange) {
     // This singleton + DataHub live on the main thread; callers (DeploymentRunner)
     // run on the algo engine thread. Marshal all stream/DataHub mutation here.
     QPointer<QObject> guard(owner);
+    const QString asked = exchange.isEmpty() || symbol.contains(QLatin1Char(':'))
+                              ? symbol
+                              : exchange.toUpper() + QLatin1Char(':') + symbol;
     QMetaObject::invokeMethod(
         this,
-        [this, guard, consumer_id, account_id, symbol, cb]() {
+        [this, guard, consumer_id, account_id, symbol, asked, cb]() {
             if (!guard)
                 return;
             ensure_registered_with_hub();
@@ -503,32 +496,35 @@ void DataStreamManager::open_quote_feed(QObject* owner, const QString& consumer_
                                        {{"consumer", consumer_id}, {"symbol", symbol}, {"account", log_mask(account_id)}}));
                 return;
             }
-            // Join the account stream as an independent consumer + request fast (3s)
-            // polling on non-WS brokers so the feed stays timely for algos.
-            stream->subscribe_symbols(consumer_id, {symbol});
-            stream->set_active_feed(consumer_id, {symbol});
+            // Seconds old at most, also without a live feed and with no screen open.
+            stream->set_active_feed(consumer_id, {asked});
 
-            // Replace any prior feed registered under this consumer id.
-            if (auto old = quote_feeds_.find(consumer_id); old != quote_feeds_.end()) {
-                if (old->owner)
-                    fincept::datahub::DataHub::instance().unsubscribe(old->owner, old->topic);
-                quote_feeds_.erase(old);
-            }
+            // Each feed has a subscriber of its own: two for the same symbol may have one owner, and
+            // the one that closes must not silence the other. It replaces an earlier feed of this consumer.
+            delete quote_feeds_.take(consumer_id);
+            auto* subscriber = new QObject(this);
+            quote_feeds_.insert(consumer_id, subscriber);
+            connect(guard, &QObject::destroyed, subscriber, // while it is still this feed
+                    [this, consumer_id, account_id]() { close_quote_feed(consumer_id, account_id); });
 
-            const QString topic = broker_topic(stream->broker_id(), account_id, QStringLiteral("quote"), symbol);
+            const QString topic = broker_topic(stream->broker_id(), account_id, QStringLiteral("quote"), asked);
+            auto& hub = fincept::datahub::DataHub::instance();
             // DataHub fans out on the MAIN thread; marshal each quote to the owner's
             // (engine) thread before invoking cb so on_tick_data runs there.
-            fincept::datahub::DataHub::instance().subscribe<BrokerQuote>(guard, topic,
-                                                                         [guard, cb](const BrokerQuote& q) {
-                                                                             QMetaObject::invokeMethod(
-                                                                                 guard,
-                                                                                 [guard, cb, q]() {
-                                                                                     if (guard)
-                                                                                         cb(q);
-                                                                                 },
-                                                                                 Qt::QueuedConnection);
-                                                                         });
-            quote_feeds_.insert(consumer_id, QuoteFeed{account_id, topic, guard});
+            hub.subscribe<BrokerQuote>(subscriber, topic, [&hub, topic, guard, cb, symbol](BrokerQuote q) {
+                // A new subscriber is handed the last value first, however old. Orders follow from these
+                // quotes: yesterday's price is none.
+                if (!guard || QDateTime::currentMSecsSinceEpoch() - hub.last_publish_ms(topic) > kOldQuoteMs)
+                    return;
+                q.symbol = symbol;
+                QMetaObject::invokeMethod(
+                    guard,
+                    [guard, cb, q]() {
+                        if (guard)
+                            cb(q);
+                    },
+                    Qt::QueuedConnection);
+            });
             LOG_DEBUG(DSM_TAG,
                       QString("Opened quote feed '%1' for %2 on account %3").arg(consumer_id, symbol, account_id));
         },
@@ -539,15 +535,9 @@ void DataStreamManager::close_quote_feed(const QString& consumer_id, const QStri
     QMetaObject::invokeMethod(
         this,
         [this, consumer_id, account_id]() {
-            if (auto it = quote_feeds_.find(consumer_id); it != quote_feeds_.end()) {
-                if (it->owner)
-                    fincept::datahub::DataHub::instance().unsubscribe(it->owner, it->topic);
-                quote_feeds_.erase(it);
-            }
-            if (auto* stream = stream_for(account_id)) {
-                stream->unsubscribe_consumer(consumer_id);
+            delete quote_feeds_.take(consumer_id); // which ends its subscription
+            if (auto* stream = stream_for(account_id))
                 stream->set_active_feed(consumer_id, {});
-            }
         },
         Qt::QueuedConnection);
 }

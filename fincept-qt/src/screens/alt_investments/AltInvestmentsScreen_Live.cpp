@@ -74,7 +74,7 @@ AltLiveSpec alt_live_spec(const QString& id, const QList<AltField>& fields) {
             s.actions << QStringLiteral("treasury");
             s.fixed_years = 5.0;
         }
-    } else if (id == QLatin1String("hedge-funds")) {
+    } else if (id == QLatin1String("hedge-funds") || id == QLatin1String("leveraged-funds")) {
         if (alt_live_has(fields, "risk_free_rate"))
             s.actions << QStringLiteral("tbill");
     } else if (id == QLatin1String("natural-resources")) {

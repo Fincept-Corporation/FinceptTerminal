@@ -91,9 +91,10 @@ class CommodityAnalyzer(AlternativeInvestmentBase):
         if days_to_roll <= 0:
             return {"error": "Invalid roll period"}
 
-        # Roll yield calculation
+        # What a long position earns by selling the front contract and buying the next one: a loss in
+        # contango (the next one costs more), a gain in backwardation.
         price_difference = next_month_price - front_month_price
-        roll_yield = price_difference / front_month_price
+        roll_yield = -price_difference / front_month_price
 
         # Annualized roll yield
         days_in_year = float(Constants.DAYS_IN_YEAR)

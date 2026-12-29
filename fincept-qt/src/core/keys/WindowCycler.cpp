@@ -6,7 +6,6 @@
 #include "core/logging/Logger.h"
 #include "core/window/WindowRegistry.h"
 
-#include <QApplication>
 #include <QGuiApplication>
 #include <QScreen>
 
@@ -28,24 +27,14 @@ void WindowCycler::unregister_window(WindowFrame* w) {
 }
 
 WindowFrame* WindowCycler::current_focused() const {
-    auto* aw = QApplication::activeWindow();
-    if (auto* mw = qobject_cast<WindowFrame*>(aw))
-        return mw;
-    // Fallback: first sorted window. Useful when activeWindow() is a modal
-    // dialog or the OS just handed focus to another app.
-    const auto list = WindowRegistry::instance().frames();
-    return list.isEmpty() ? nullptr : list.first();
+    return WindowRegistry::instance().frame_in_use();
 }
 
 void WindowCycler::focus_window_by_index(int n) {
     const auto list = WindowRegistry::instance().frames();
     if (n < 0 || n >= list.size())
         return;
-    auto* w = list.at(n);
-    w->showNormal(); // de-minimise if needed
-    w->raise();
-    w->activateWindow();
-    w->setFocus(Qt::ShortcutFocusReason);
+    list.at(n)->bring_to_front();
 }
 
 void WindowCycler::cycle_windows(bool forward) {
@@ -58,11 +47,7 @@ void WindowCycler::cycle_windows(bool forward) {
         idx = 0;
     else
         idx = (idx + (forward ? 1 : -1) + list.size()) % list.size();
-    auto* next = list.at(idx);
-    next->showNormal();
-    next->raise();
-    next->activateWindow();
-    next->setFocus(Qt::ShortcutFocusReason);
+    list.at(idx)->bring_to_front();
 }
 
 void WindowCycler::cycle_panels_in_current_window(bool forward) {
@@ -73,7 +58,7 @@ void WindowCycler::cycle_panels_in_current_window(bool forward) {
         router->cycle_focused_panel(forward);
 }
 
-void WindowCycler::new_window_on_next_monitor() {
+WindowFrame* WindowCycler::new_window_on_next_monitor(bool empty) {
     // When more than one monitor is connected, ask the user which one. If
     // they cancel, no window is created. With a single monitor the picker
     // short-circuits and returns it directly. (Used by the toolbar action,
@@ -82,9 +67,10 @@ void WindowCycler::new_window_on_next_monitor() {
     auto* src = current_focused();
     QScreen* target = MonitorPickerDialog::pick(src, src ? src->screen() : nullptr);
     if (!target)
-        return;
+        return nullptr;
 
-    auto* w = new WindowFrame(WindowFrame::next_window_id());
+    // A window that is given its identity leaves its panels to whoever opened it.
+    auto* w = new WindowFrame(WindowFrame::next_window_id(), nullptr, empty ? WindowId::generate() : WindowId{});
     w->setAttribute(Qt::WA_DeleteOnClose);
 
     const QRect sg = target->availableGeometry();
@@ -94,6 +80,7 @@ void WindowCycler::new_window_on_next_monitor() {
     w->show();
     w->raise();
     w->activateWindow();
+    return w;
 }
 
 void WindowCycler::move_current_window_to_monitor(int monitor_index) {

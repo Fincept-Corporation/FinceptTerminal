@@ -15,8 +15,10 @@
 #include "SurfaceDataInspector.h"
 #include "SurfaceDefaults.h"
 #include "SurfaceLineWidget.h"
+#include "SurfaceReadView.h"
 #include "SurfaceTableWidget.h"
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
 #include "core/session/ScreenStateManager.h"
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
@@ -72,7 +74,6 @@ static QString btn_inactive() {
 
 // ── Constructor ──────────────────────────────────────────────────────────────
 SurfaceAnalyticsScreen::SurfaceAnalyticsScreen(QWidget* parent) : QWidget(parent) {
-    srand((unsigned)time(nullptr));
     setup_ui();
     // Default to the seeded equity underlyings on first open so demo data fills.
     if (!control_panel_->state().basket.isEmpty())
@@ -155,7 +156,14 @@ void SurfaceAnalyticsScreen::setup_ui() {
     // underlying (show_free_failure_page) — BACK TO the last one that loaded, RETRY.
     chain_state_ = new fincept::ui::EmptyState(view_stack_);
     view_stack_->addWidget(chain_state_);
+    read_view_ = new SurfaceReadView(view_stack_);
+    view_stack_->addWidget(read_view_); // 4
     connect(chain_state_, &fincept::ui::EmptyState::primary_clicked, this, [this]() {
+        if (!us_options_ok_ && !core::market::uncovered_option_market().isEmpty()) {
+            us_options_ok_ = true;
+            start_free_chain(true);
+            return;
+        }
         if (!chain_state_back_.isEmpty() && control_panel_)
             control_panel_->choose_symbol(chain_state_back_);
         else
@@ -257,6 +265,12 @@ QWidget* SurfaceAnalyticsScreen::build_category_bar() {
     btn_table_->setChecked(view_mode_ == ViewMode::Table);
     btn_line_->setChecked(view_mode_ == ViewMode::Line);
 
+    btn_read_ = new QPushButton(tr("READ"), bar);
+    btn_read_->setMinimumHeight(20);
+    btn_read_->setCheckable(true);
+    btn_read_->setToolTip(tr("What this surface says"));
+    connect(btn_read_, &QPushButton::clicked, this, &SurfaceAnalyticsScreen::on_view_read);
+
     apply_view_mode_buttons();
 
     connect(btn_3d_, &QPushButton::clicked, this, &SurfaceAnalyticsScreen::on_view_3d);
@@ -265,6 +279,7 @@ QWidget* SurfaceAnalyticsScreen::build_category_bar() {
     hl->addWidget(btn_3d_);
     hl->addWidget(btn_table_);
     hl->addWidget(btn_line_);
+    hl->addWidget(btn_read_);
 
     hl->addSpacing(4);
     hl->addWidget(make_sep(bar));
@@ -363,6 +378,10 @@ void SurfaceAnalyticsScreen::apply_view_mode_buttons() {
     if (btn_line_) {
         btn_line_->setChecked(view_mode_ == ViewMode::Line);
         btn_line_->setStyleSheet(view_mode_ == ViewMode::Line ? active() : btn_inactive());
+    }
+    if (btn_read_) {
+        btn_read_->setChecked(view_mode_ == ViewMode::Read);
+        btn_read_->setStyleSheet(view_mode_ == ViewMode::Read ? active() : btn_inactive());
     }
 }
 

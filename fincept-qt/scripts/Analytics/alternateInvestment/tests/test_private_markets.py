@@ -119,6 +119,29 @@ def test_nav_roll_forward():
     assert any("rolled forward for 2" in n for n in m["notes"])
 
 
+# The same ledger as tst_alt_allocation_math.cpp::fund_ledger_rules: both tabs must show one unfunded figure.
+def test_fee_uses_commitment_but_is_no_asset():
+    rows = [
+        {"date": "2024-01-10", "kind": "call", "amount": 40},
+        {"date": "2024-01-10", "kind": "fee", "amount": 2},
+        {"date": "2024-06-30", "kind": "nav", "amount": 55},  # contains that day's call
+        {"date": "2024-06-30", "kind": "call", "amount": 10},
+        {"date": "2024-09-01", "kind": "call", "amount": 20},
+        {"date": "2024-09-01", "kind": "fee", "amount": 1},
+        {"date": "2024-12-01", "kind": "distribution", "amount": 5},
+    ]
+    m = pm.fund_metrics(_flows(rows), 100)
+    assert (m["called"], m["fees"], m["paid_in"], m["distributed"]) == (70, 3, 73, 5)
+    assert m["nav"] == 70  # 55 + 20 - 5: the fee of 1 bought nothing
+    assert m["unfunded"] == 27
+    assert any("rolled forward for 2 later" in n for n in m["notes"])
+    rows += [{"date": "2025-01-01", "kind": "distribution", "amount": 90}]
+    assert pm.fund_metrics(_flows(rows), 100)["nav"] == 0
+    rows += [{"date": "2025-02-01", "kind": "call", "amount": 40}]
+    m = pm.fund_metrics(_flows(rows), 100)
+    assert m["nav"] == 40 and m["unfunded"] == 0
+
+
 def test_kind_synonyms_and_bad_rows():
     flows, ignored = pm.parse_flows([
         {"date": "2020-01-01", "kind": "Capital Call", "amount": "-100"},
@@ -164,6 +187,25 @@ def test_ks_pme_hand_case():
     assert abs(-100 + 60 / (1 + f) ** t1 + 80 / (1 + f) ** t2) < 1e-8
     assert abs(out["irr_spread_ln"] - (f - r)) < 1e-12
     assert out["series"] and out["series"][-1]["index_equivalent"] == 75.0
+
+
+def test_fund_and_index_lines_count_the_same_distributions():
+    out = pm.pme(_flows(PME_FLOWS), "TEST", PME_PRICES)
+    last = out["series"][-1]
+    assert abs(last["fund_total"] - 140.0) < 1e-12  # NAV 80 + 60 paid out
+    assert abs(last["index_total"] - 135.0) < 1e-12  # index position 75 + the same 60
+    # The gap is the NAV less the index position, with the sign of KS-PME - 1.
+    assert abs((last["fund_total"] - last["index_total"]) - (80.0 - out["ln_index_nav"])) < 1e-12
+    assert (last["fund_total"] > last["index_total"]) == (out["ks_pme"] > 1)
+    # A fund that did exactly as well as the index: one line on top of the other from the first statement on.
+    same = [{"date": "2020-01-01", "kind": "call", "amount": 100}, {"date": "2020-01-01", "kind": "nav", "amount": 100},
+            {"date": "2021-01-01", "kind": "distribution", "amount": 60}, {"date": "2021-01-01", "kind": "nav", "amount": 60},
+            {"date": "2022-01-01", "kind": "nav", "amount": 75}]
+    out = pm.pme(_flows(same), "TEST", PME_PRICES)
+    assert abs(out["ks_pme"] - 1.0) < 1e-12
+    by_date = {r["date"]: r for r in out["series"]}
+    for day in ("2020-01-01", "2021-01-01", "2022-01-01"):
+        assert abs(by_date[day]["fund_total"] - by_date[day]["index_total"]) < 1e-9
 
 
 def test_pme_index_starts_too_late():
@@ -215,13 +257,87 @@ def test_book_pools_and_groups():
                     {"date": "2026-06-30", "kind": "nav", "amount": 1400000}]}
     f2 = {"id": "b", "name": "B", "strategy": "venture", "vintage": 2021, "commitment": 1000000, "currency": "USD",
           "flows": [{"date": "2021-01-31", "kind": "call", "amount": 500000},
-                    {"date": "2025-01-31", "kind": "distribution", "amount": 700000}]}
+                    {"date": "2025-01-31", "kind": "distribution", "amount": 700000},
+                    {"date": "2025-01-31", "kind": "nav", "amount": 0}]}  # wound up
     out = pm.book([f1, f2])
     p = out["pooled"][0]
-    assert p["funds"] == 2 and abs(p["tvpi"] - (1400000 + 700000) / 1500000) < 1e-12
+    assert p["funds"] == p["measured"] == p["with_nav"] == 2 and out["notes"] == []
+    assert abs(p["tvpi"] - (1400000 + 700000) / 1500000) < 1e-12
+    assert abs(p["dpi"] - 700000 / 1500000) < 1e-12 and abs(p["tvpi"] - p["dpi"] - p["rvpi"]) < 1e-12
     assert p["commitment"] == 3000000 and p["unfunded"] == 1000000 + 500000
     assert {r["strategy"] for r in out["by_strategy"]} == {"buyout", "venture"}
     assert p["irr"] is not None
+
+
+def _fund(name, flows, strategy="buyout", vintage=2020, currency="USD", commitment=1000000):
+    return {"id": name.lower(), "name": name, "strategy": strategy, "vintage": vintage, "commitment": commitment,
+            "currency": currency, "flows": [{"date": d, "kind": k, "amount": a} for d, k, a in flows]}
+
+
+GROWN = _fund("Grown", [("2020-01-01", "call", 1000000), ("2024-12-31", "nav", 1500000)])
+YOUNG = [("2024-03-01", "call", 400000), ("2024-06-01", "fee", 20000), ("2024-09-01", "distribution", 42000)]
+
+
+def test_book_leaves_a_fund_without_a_nav_out_of_the_ratios():
+    young = _fund("Young", YOUNG, strategy="venture", vintage=2024)
+    out = pm.book([GROWN, young])
+    p, alone = out["pooled"][0], pm.book([GROWN])["pooled"][0]
+    # Counted as worth nothing, Young would make it 1.542 / 1.42 = 1.09x instead of 1.5x.
+    assert (p["funds"], p["with_nav"], p["measured"]) == (2, 1, 1)
+    assert p["tvpi"] == p["rvpi"] == 1.5 and p["dpi"] == 0
+    assert p["irr"] == alone["irr"] and abs(p["irr"] - (1.5 ** (365 / 1826) - 1)) < 1e-9  # 1826 days
+    # Its money is in the amounts all the same.
+    assert p["paid_in"] == 1420000 and p["distributed"] == 42000 and p["nav"] == 1500000
+    assert p["commitment"] == 2000000 and p["unfunded"] == 580000
+    assert len(out["notes"]) == 1 and out["notes"][0].startswith("1 fund without a NAV statement is left out")
+    assert ": Young." in out["notes"][0]
+    row = out["funds"][1]
+    assert row["nav"] is None and row["nav_date"] is None and row["tvpi"] is None and row["irr"] is None
+    assert abs(row["dpi"] - 0.1) < 1e-12
+    by = {r["strategy"]: r for r in out["by_strategy"]}
+    assert by["buyout"]["tvpi"] == 1.5
+    assert by["venture"]["tvpi"] is None and by["venture"]["nav"] is None and by["venture"]["paid_in"] == 420000
+    assert {r["vintage"]: r["tvpi"] for r in out["by_vintage"]} == {"2020": 1.5, "2024": None}
+
+
+def test_book_counts_a_wound_up_fund_with_a_nav_of_zero():
+    p = pm.book([GROWN, _fund("Closed", YOUNG + [("2024-12-31", "nav", 0)])])["pooled"][0]
+    assert p["measured"] == 2 and abs(p["tvpi"] - 1542000 / 1420000) < 1e-12
+    assert abs(p["dpi"] - 42000 / 1420000) < 1e-12 and abs(p["rvpi"] - 1500000 / 1420000) < 1e-12
+
+
+def test_book_rolls_the_last_nav_forward_and_names_its_date():
+    f = _fund("Rolled", [("2020-01-01", "call", 1000000), ("2023-12-31", "nav", 1300000),
+                         ("2024-06-30", "call", 100000), ("2024-12-31", "distribution", 250000)])
+    out = pm.book([f])
+    assert out["funds"][0]["nav_date"] == "2023-12-31" and out["funds"][0]["nav"] == 1150000
+    assert abs(out["pooled"][0]["tvpi"] - 1400000 / 1100000) < 1e-12
+
+
+def test_book_without_any_nav_has_no_ratios():
+    out = pm.book([_fund("One", YOUNG), _fund("Two", YOUNG), _fund("Uncalled", [])])
+    p = out["pooled"][0]
+    assert (p["funds"], p["with_nav"], p["measured"]) == (3, 0, 0)
+    assert all(p[k] is None for k in ("irr", "tvpi", "dpi", "rvpi", "nav"))
+    assert p["paid_in"] == 840000 and p["unfunded"] == 2 * 580000 + 1000000
+    # Nothing is missing from a fund that has not called anything yet.
+    assert out["notes"] == ["2 funds without a NAV statement are left out of the pooled IRR and multiples, because "
+                            "their value is not known: One, Two. For a fund that is wound up, enter a NAV of 0."]
+
+
+def test_book_leaves_out_a_value_nobody_paid_for():
+    out = pm.book([GROWN, _fund("Bare", [("2024-12-31", "nav", 900000)])])
+    p = out["pooled"][0]
+    assert p["tvpi"] == 1.5 and (p["with_nav"], p["measured"]) == (2, 1) and p["nav"] == 2400000
+    assert out["notes"] == ["1 fund is left out of the pooled IRR and multiples, because no capital call is entered: "
+                            "Bare."]
+
+
+def test_book_pools_each_currency_alone():
+    out = pm.book([GROWN, _fund("Euro", YOUNG, currency="EUR")])
+    assert [(p["currency"], p["funds"], p["measured"], p["tvpi"]) for p in out["pooled"]] == [
+        ("EUR", 1, 0, None), ("USD", 1, 1, 1.5)]
+    assert len(out["notes"]) == 2
 
 
 def test_timeline_year_end_rows():

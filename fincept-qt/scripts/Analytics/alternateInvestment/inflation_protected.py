@@ -11,7 +11,7 @@ from config import (
     MarketData, CashFlow, Performance, AssetParameters, AssetClass,
     Constants, Config
 )
-from base_analytics import AlternativeInvestmentBase, FinancialMath
+from base_analytics import AlternativeInvestmentBase, FinancialMath, YIELD_CONVENTION
 
 logger = logging.getLogger(__name__)
 
@@ -100,25 +100,22 @@ class TIPSAnalyzer(AlternativeInvestmentBase):
         if current_price is None:
             current_price = self.current_price
 
-        # Simplified YTM calculation (assume no inflation for approximation)
+        # Coupons and principal in today's money: inflation raises both, so it does not enter a real yield
         annual_coupon = self.coupon_rate * self.principal
 
         # Current yield
         current_yield = annual_coupon / current_price
 
-        # Approximate YTM using bond pricing formula
-        # YTM ≈ [Annual Coupon + (Face Value - Price) / Years] / [(Face Value + Price) / 2]
         years_to_maturity = Decimal(str(self.maturity_years))
-        capital_gain_per_year = (self.principal - current_price) / years_to_maturity
-        average_price = (self.principal + current_price) / Decimal('2')
-
-        approximate_ytm = (annual_coupon + capital_gain_per_year) / average_price
 
         return {
             'current_yield': current_yield,
-            'yield_to_maturity': approximate_ytm,
+            'yield_to_maturity': FinancialMath.redemption_yield(current_price, annual_coupon, self.principal,
+                                                                years_to_maturity),
             'coupon_rate': self.coupon_rate,
-            'years_to_maturity': years_to_maturity
+            'years_to_maturity': years_to_maturity,
+            'yield_convention': YIELD_CONVENTION + ', before inflation',
+            'price_basis': 'Price and face value either both without or both with the inflation adjustment so far'
         }
 
     def compare_real_vs_nominal(self, nominal_bond_yield: Decimal, expected_inflation: Decimal) -> Dict[str, Any]:
@@ -158,45 +155,47 @@ class TIPSAnalyzer(AlternativeInvestmentBase):
 
     def calculate_inflation_protection_value(self, inflation_scenarios: List[Decimal]) -> Dict[str, Any]:
         """
-        Value TIPS protection across inflation scenarios
+        Return of a TIPS bought at the current price and held to maturity, across inflation scenarios
+
+        Each coupon is paid on the principal as adjusted to its day. At maturity the holder gets the adjusted
+        principal, or the face value when deflation has pulled the adjusted principal below it.
 
         Args:
-            inflation_scenarios: List of potential inflation rates
+            inflation_scenarios: List of potential inflation rates (a year, the same every year)
 
         Returns:
-            Protection value analysis
+            Per scenario the principal repaid, all payments added up, and the nominal and real return a year
         """
         results = []
+        years = Decimal(str(self.maturity_years))
+        annual_coupon = self.coupon_rate * self.principal
 
         for inflation_rate in inflation_scenarios:
-            # Assume reference CPI = 100, calculate adjusted CPI
-            years = Decimal(str(self.maturity_years))
-            adjusted_cpi = Decimal('100') * ((Decimal('1') + inflation_rate) ** years)
+            growth = Decimal('1') + inflation_rate
+            if growth <= 0:
+                raise ValueError('Inflation must be above -100 %')
+            repaid = max(self.principal * growth ** years, self.principal)
 
-            adjusted_principal = self.calculate_inflation_adjusted_principal(
-                Decimal('100'), adjusted_cpi
-            )
+            # In today's money the coupons are level and the repayment is worth repaid / growth^years.
+            real_repaid = repaid / growth ** years
+            real_return = FinancialMath.redemption_yield(self.current_price, annual_coupon, real_repaid, years)
+            nominal_return = (Decimal('1') + real_return) * growth - Decimal('1')
 
-            total_coupons = Decimal('0')
-            for year in range(int(self.maturity_years)):
-                year_cpi = Decimal('100') * ((Decimal('1') + inflation_rate) ** Decimal(str(year)))
-                year_principal = self.calculate_inflation_adjusted_principal(Decimal('100'), year_cpi)
-                annual_coupon = self.coupon_rate * year_principal
-                total_coupons += annual_coupon
-
-            total_value = adjusted_principal + total_coupons
-            real_return = ((total_value / self.principal) ** (Decimal('1') / years)) - Decimal('1')
+            total_value = sum(Decimal(str(amount)) * growth ** Decimal(str(at)) for at, amount in
+                              FinancialMath.bond_payments(float(annual_coupon), float(real_repaid), float(years)))
 
             results.append({
                 'inflation_rate': float(inflation_rate),
-                'adjusted_principal': float(adjusted_principal),
+                'adjusted_principal': float(repaid),
                 'total_value': float(total_value),
+                'nominal_return': float(nominal_return),
                 'real_return': float(real_return)
             })
 
         return {
             'scenarios': results,
-            'protection_summary': 'TIPS maintain purchasing power across all inflation scenarios'
+            'protection_summary': 'Held to maturity, the return above inflation stays the same whatever inflation '
+                                  'is; in deflation the face value is still repaid'
         }
 
     def calculate_duration(self, yield_change: Decimal = Decimal('0.01')) -> Dict[str, Decimal]:
@@ -213,24 +212,10 @@ class TIPSAnalyzer(AlternativeInvestmentBase):
         """
         ytm = self.calculate_real_yield()['yield_to_maturity']
 
-        # Macaulay Duration (simplified for coupon bond)
+        # Macaulay Duration
         # Weighted average time to receive cash flows
-        total_pv = Decimal('0')
-        weighted_time = Decimal('0')
-
-        for t in range(1, self.maturity_years + 1):
-            t_decimal = Decimal(str(t))
-            coupon = self.coupon_rate * self.principal
-            if t == self.maturity_years:
-                cash_flow = coupon + self.principal
-            else:
-                cash_flow = coupon
-
-            pv = cash_flow / ((Decimal('1') + ytm) ** t_decimal)
-            total_pv += pv
-            weighted_time += t_decimal * pv
-
-        macaulay_duration = weighted_time / total_pv if total_pv > 0 else Decimal('0')
+        macaulay_duration, convexity = FinancialMath.bond_duration(self.coupon_rate * self.principal, self.principal,
+                                                                   self.maturity_years, ytm)
 
         # Modified Duration
         modified_duration = macaulay_duration / (Decimal('1') + ytm)
@@ -242,10 +227,11 @@ class TIPSAnalyzer(AlternativeInvestmentBase):
             'macaulay_duration': macaulay_duration,
             'modified_duration': modified_duration,
             'dollar_duration': dollar_duration,
-            'convexity_approx': macaulay_duration * (macaulay_duration + Decimal('1'))  # Approximate
+            'convexity_approx': convexity
         }
 
-    def tax_efficiency_analysis(self, tax_rate_ordinary: Decimal, tax_rate_capital_gains: Decimal) -> Dict[str, Any]:
+    def tax_efficiency_analysis(self, tax_rate_ordinary: Decimal, tax_rate_capital_gains: Decimal,
+                                inflation_rate: Decimal = Decimal('0.02')) -> Dict[str, Any]:
         """
         Analyze tax implications of TIPS
 
@@ -256,14 +242,13 @@ class TIPSAnalyzer(AlternativeInvestmentBase):
         Args:
             tax_rate_ordinary: Ordinary income tax rate
             tax_rate_capital_gains: Capital gains tax rate
+            inflation_rate: Inflation a year; the tax on the adjustment grows with it
 
         Returns:
             Tax analysis
         """
         annual_coupon = self.coupon_rate * self.principal
 
-        # Assume 2% inflation
-        inflation_rate = Decimal('0.02')
         inflation_adjustment = self.principal * inflation_rate
 
         # Tax on coupon (ordinary income)
@@ -279,6 +264,7 @@ class TIPSAnalyzer(AlternativeInvestmentBase):
         after_tax_real_yield = self.coupon_rate - (total_annual_tax / self.principal)
 
         return {
+            'assumed_inflation': float(inflation_rate),
             'annual_coupon': float(annual_coupon),
             'inflation_adjustment': float(inflation_adjustment),
             'tax_on_coupon': float(tax_on_coupon),
@@ -286,7 +272,7 @@ class TIPSAnalyzer(AlternativeInvestmentBase):
             'total_annual_tax': float(total_annual_tax),
             'pre_tax_real_yield': float(self.coupon_rate),
             'after_tax_real_yield': float(after_tax_real_yield),
-            'tax_efficiency_ratio': float(after_tax_real_yield / self.coupon_rate),
+            'tax_efficiency_ratio': float(after_tax_real_yield / self.coupon_rate) if self.coupon_rate else None,
             'recommendation': 'Hold in tax-deferred account (IRA, 401k) to avoid phantom income tax'
         }
 
@@ -513,8 +499,8 @@ class IBondAnalyzer(AlternativeInvestmentBase):
 
         # 3 months of interest penalty
         rate = self.calculate_composite_rate()
-        penalty_rate = rate / Decimal('4')
-        current_value = self.face_value * ((Decimal('1') + rate) ** Decimal(str(self.years_held)))
+        penalty_rate = Decimal('1') - (Decimal('1') + rate / 2) ** Decimal('-0.5')
+        current_value = self.calculate_nav()
         penalty = current_value * penalty_rate
 
         return {
@@ -530,11 +516,13 @@ class IBondAnalyzer(AlternativeInvestmentBase):
     def compare_to_tips(self, tips_yield: Decimal) -> Dict[str, Any]:
         """Compare I Bonds vs TIPS"""
         i_rate = float(self.calculate_composite_rate())
+        i_real = float(self.fixed_rate)  # the composite rate includes inflation, a TIPS yield does not
 
         return {
             'i_bond_rate': i_rate,
+            'i_bond_real_rate': i_real,
             'tips_yield': float(tips_yield),
-            'rate_advantage': 'I Bonds' if i_rate > float(tips_yield) else 'TIPS',
+            'rate_advantage': 'I Bonds' if i_real > float(tips_yield) else 'TIPS',
             'i_bond_pros': [
                 'No market price risk',
                 'Tax-deferred until redemption',
@@ -587,9 +575,9 @@ class IBondAnalyzer(AlternativeInvestmentBase):
         }
 
     def calculate_nav(self) -> Decimal:
-        """Current accrued value"""
+        """Current accrued value: I Bonds compound twice a year."""
         rate = self.calculate_composite_rate()
-        return self.face_value * ((Decimal('1') + rate) ** Decimal(str(self.years_held)))
+        return self.face_value * ((Decimal('1') + rate / 2) ** (2 * Decimal(str(self.years_held))))
 
     def calculate_key_metrics(self) -> Dict[str, Any]:
         """Key I Bond metrics"""

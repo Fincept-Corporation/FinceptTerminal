@@ -396,6 +396,8 @@ QJsonObject DerivPricerPage::compute_equity(QString* error) const {
                 g = md::bachelier_full(call, s, K, T, r, sigma_n);
             else
                 g = md::bsm_full(call, discrete ? s - md::pv_dividends(divs, T, r) : s, K, T, r, q, vol);
+            if (discrete && g.price > 1e-300)
+                g.lambda = g.delta * s / g.price; // per 1 % of the share, not of the share less its dividends
             return g;
         }
         g.price = price_of(s, T, v0, r, tree_steps);
@@ -458,24 +460,26 @@ QJsonObject DerivPricerPage::compute_equity(QString* error) const {
     res["american"] = american;
     res["analytic"] = analytic;
     res["normal_model"] = model == 4 && payoff == 0;
+    // Volatility moves by a point of a percentage, or by 1.00 of price a year in the normal model.
+    const double vol_unit = model == 4 && payoff == 0 ? 1.0 : 100.0;
     QJsonObject gr;
     gr["delta"] = g.delta;
     gr["gamma"] = g.gamma;
-    gr["vega_pt"] = g.vega / 100.0;
+    gr["vega_pt"] = g.vega / vol_unit;
     gr["theta_day"] = g.theta / 365.0;
     gr["rho_pct"] = g.rho / 100.0;
     gr["lambda"] = g.lambda;
     res["greeks"] = gr;
     if (analytic) {
         QJsonObject h;
-        h["vanna"] = g.vanna / 100.0;  // Δ per vol point
-        h["volga"] = g.volga / 1e4;    // vega (per pt) per vol point
+        h["vanna"] = g.vanna / vol_unit;              // Δ per vol point
+        h["volga"] = g.volga / (vol_unit * vol_unit); // vega (per pt) per vol point
         h["charm_day"] = g.charm / 365.0;
         h["speed"] = g.speed;
         h["colour_day"] = g.colour / 365.0;
-        h["zomma"] = g.zomma / 100.0;
-        h["ultima"] = g.ultima / 1e6;
-        h["veta_day"] = g.veta / 100.0 / 365.0;
+        h["zomma"] = g.zomma / vol_unit;
+        h["ultima"] = g.ultima / (vol_unit * vol_unit * vol_unit);
+        h["veta_day"] = g.veta / vol_unit / 365.0;
         h["dual_delta"] = g.dual_delta;
         h["dual_gamma"] = g.dual_gamma;
         res["higher"] = h;
@@ -485,7 +489,7 @@ QJsonObject DerivPricerPage::compute_equity(QString* error) const {
     dol["value"] = g.price * units;
     dol["delta"] = g.delta * S * units;
     dol["gamma_1pct"] = 0.5 * g.gamma * (0.01 * S) * (0.01 * S) * units;
-    dol["vega_pt"] = g.vega / 100.0 * units;
+    dol["vega_pt"] = g.vega / vol_unit * units;
     dol["theta_day"] = g.theta / 365.0 * units;
     res["dollar"] = dol;
 
@@ -501,10 +505,10 @@ QJsonObject DerivPricerPage::compute_equity(QString* error) const {
         intr.append(payoff == 0 ? (on_forward ? df : 1.0) * std::max(call ? s - K : K - s, 0.0) : std::nan(""));
         dl.append(gk.delta);
         gm.append(gk.gamma);
-        vg.append(gk.vega / 100.0);
+        vg.append(gk.vega / vol_unit);
         th.append(gk.theta / 365.0);
-        va.append(gk.vanna / 100.0);
-        vo.append(gk.volga / 1e4);
+        va.append(gk.vanna / vol_unit);
+        vo.append(gk.volga / (vol_unit * vol_unit));
         ch.append(gk.charm / 365.0);
     }
     QVector<double> tx, tv;
@@ -753,7 +757,8 @@ void DerivPricerPage::display_results(const QJsonObject& result, const QJsonObje
                     d.value(QStringLiteral("value")).toDouble(), tr("%1 units").arg(num(units, 0)));
         tile(tr("DOLLAR DELTA"), money(d.value(QStringLiteral("delta")).toDouble(), ccy), tr("delta × spot × units"));
         tile(tr("GAMMA P&L, 1% MOVE"), money(d.value(QStringLiteral("gamma_1pct")).toDouble(), ccy));
-        tile(tr("VEGA"), money(d.value(QStringLiteral("vega_pt")).toDouble(), ccy), tr("per vol point"));
+        tile(tr("VEGA"), money(d.value(QStringLiteral("vega_pt")).toDouble(), ccy),
+             normal ? tr("per 1.0 normal vol") : tr("per vol point"));
         tile(tr("THETA"), money(d.value(QStringLiteral("theta_day")).toDouble(), ccy), tr("per day"));
 
         // Chart picker: value / any Greek against spot, or value against time.
@@ -1054,10 +1059,11 @@ void DerivPricerPage::run_quantlib_cross_check(QPushButton* button, QLabel* out)
                 return;
             if (!r.success) {
                 const auto f = services::classify_quantlib_failure(r);
-                o->setText(f.kind == services::QuantLibFailureKind::NeedsPro
-                               ? DerivPricerPage::tr("This cross-check needs a Pro plan - your local result is unaffected.")
-                               : DerivPricerPage::tr("QuantLib did not answer (%1) - your local result is unaffected.")
-                                     .arg(f.message));
+                o->setText(
+                    f.kind == services::QuantLibFailureKind::NeedsPro
+                        ? DerivPricerPage::tr("This cross-check needs a Pro plan - your local result is unaffected.")
+                        : DerivPricerPage::tr("QuantLib did not answer (%1) - your local result is unaffected.")
+                              .arg(data_text(f.message)));
                 return;
             }
             // Find the price in whatever shape the route answers.

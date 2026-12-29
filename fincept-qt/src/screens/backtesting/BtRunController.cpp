@@ -142,7 +142,7 @@ void BtRunController::dispatch(Job job) {
     if (is_heavy(job))
         heavy_running_ = job.token;
     const quint64 token = job.token;
-    running_.insert(token, std::move(job));
+    running_.emplace(token, std::move(job));
     emit started(token);
     emit state_changed();
 }
@@ -388,6 +388,11 @@ void BtRunController::load_saved(qint64 store_id, std::function<void(BtBundlePtr
 
 SavedRun BtRunController::latest_saved(const QString& command, const QString& engine, const QString& strategy) const {
     auto r = BacktestRunStore::instance().latest(command, engine, strategy);
+    return r.is_ok() ? r.value() : SavedRun{};
+}
+
+SavedRun BtRunController::saved_row(qint64 store_id) const {
+    auto r = BacktestRunStore::instance().row(store_id);
     return r.is_ok() ? r.value() : SavedRun{};
 }
 

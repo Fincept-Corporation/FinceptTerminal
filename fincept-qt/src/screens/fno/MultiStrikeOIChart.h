@@ -8,9 +8,9 @@
 //   └──────────────┴─┴──────────────┘
 //
 // CE bars extend leftward (green tint), PE bars rightward (red tint). The
-// ATM strike row gets an amber category label. The chart uses two
-// QHorizontalBarSeries with mirrored signs — CE values are negated so they
-// render to the left of zero on a single value axis.
+// highest strike is on top. The chart uses two QHorizontalBarSeries with
+// mirrored signs — CE values are negated so they render to the left of zero on
+// one axis, whose labels count up from zero to both sides.
 //
 // Limited to ±10 strikes around ATM by default to keep the chart readable
 // (a deep NIFTY chain can have 80+ strikes). Caller can override the
@@ -24,7 +24,7 @@
 class QBarSet;
 class QHorizontalBarSeries;
 class QBarCategoryAxis;
-class QValueAxis;
+class QCategoryAxis;
 
 namespace fincept::screens::fno {
 
@@ -54,7 +54,7 @@ class MultiStrikeOIChart : public QChartView {
     QBarSet* ce_set_ = nullptr;
     QBarSet* pe_set_ = nullptr;
     QBarCategoryAxis* axis_y_ = nullptr;
-    QValueAxis* axis_x_ = nullptr;
+    QCategoryAxis* axis_x_ = nullptr;
     int strike_window_ = 10;
 };
 

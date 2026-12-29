@@ -51,6 +51,8 @@
 namespace fincept::screens::deriv {
 
 namespace md = services::options::models;
+
+static constexpr double kDppMinYears = 0.00001; ///< five minutes: an option can be priced on its last day
 using services::options::CurveDataService;
 using services::options::FreeOptionChainService;
 
@@ -386,7 +388,7 @@ QWidget* DerivPricerPage::build_equity(QWidget* parent) {
                               QT_TR_NOOP("Spread on two forwards (Kirk)")});
     opt_spot_ = make_spin(gh, 105.0, 0, 1e8, 2);
     opt_strike_ = make_spin(gh, 100.0, -1e8, 1e8, 2);
-    opt_time_ = make_spin(gh, 1.0, 0.001, 30, 4);
+    opt_time_ = make_spin(gh, 1.0, kDppMinYears, 30, 6);
     opt_vol_ = make_spin(gh, 25.0, 0, 500, 2, QStringLiteral("%"));
     opt_rate_ = make_spin(gh, 5.0, -20, 100, 2, QStringLiteral("%"));
     field(g, 0, 0, QT_TR_NOOP("OPTION TYPE"), opt_type_);
@@ -516,7 +518,7 @@ QWidget* DerivPricerPage::build_equity(QWidget* parent) {
     iv_spot_ = make_spin(gh, 105.0, -1e8, 1e8, 2);
     iv_strike_ = make_spin(gh, 100.0, -1e8, 1e8, 2);
     iv_price_ = make_spin(gh, 15.0, 0, 1e8, 4);
-    iv_time_ = make_spin(gh, 1.0, 0.001, 30, 4);
+    iv_time_ = make_spin(gh, 1.0, kDppMinYears, 30, 6);
     iv_rate_ = make_spin(gh, 5.0, -20, 100, 2, QStringLiteral("%"));
     iv_div_ = make_spin(gh, 2.0, -50, 100, 2, QStringLiteral("%"));
     iv_model_ = make_combo(gh, {tr("Black-Scholes-Merton (European)"), tr("American: binomial"),
@@ -565,7 +567,8 @@ QWidget* DerivPricerPage::build_fx(QWidget* parent) {
     fx_notional_ = make_spin(gh, 1000000, 0, 1e12, 0);
     fx_type_ = make_combo(gh, {tr("Call"), tr("Put")});
     book_.combo(fx_type_, {QT_TR_NOOP("Call"), QT_TR_NOOP("Put")});
-    fx_ccy_ = make_combo(gh, kPricerCurrencies);
+    fx_ccy_ = make_combo(gh, with_market_currencies(kPricerCurrencies));
+    select_home_currency(fx_ccy_);
     fx_spot_->setToolTip(tr("Domestic currency per 1 unit of foreign currency (e.g. EURUSD: USD per EUR)."));
     fx_notional_->setToolTip(tr("Foreign-currency notional (units of the base currency)."));
     fx_ccy_->setToolTip(tr("Domestic currency: the premium and the desk Greeks are amounts in it."));
@@ -608,7 +611,8 @@ QWidget* DerivPricerPage::build_swaps(QWidget* parent) {
     swap_fixed_ = make_spin(gh, 3.0, -20, 100, 2, QStringLiteral("%"));
     swap_disc_ = make_spin(gh, 3.5, -20, 100, 2, QStringLiteral("%"));
     swap_notional_ = make_spin(gh, 1000000, 0, 1e12, 0);
-    swap_ccy_ = make_combo(gh, kPricerCurrencies);
+    swap_ccy_ = make_combo(gh, with_market_currencies(kPricerCurrencies));
+    select_home_currency(swap_ccy_);
     swap_eff_->setToolTip(tr("Start of the swap. The swap is valued AS OF this date (spot-starting): "
                              "the floating leg is worth par minus the discounted notional."));
     swap_disc_->setToolTip(tr("Flat, continuously-compounded discount rate used for every cash flow."));
@@ -641,7 +645,8 @@ QWidget* DerivPricerPage::build_credit(QWidget* parent) {
     QGridLayout* g = grid_in(card.body, &gh);
     cds_val_ = make_date(gh, QDate::currentDate());
     cds_mat_ = make_date(gh, QDate::currentDate().addYears(5));
-    cds_ccy_ = make_combo(gh, kPricerCurrencies);
+    cds_ccy_ = make_combo(gh, with_market_currencies(kPricerCurrencies));
+    select_home_currency(cds_ccy_);
     cds_recovery_ = make_spin(gh, 40.0, 0, 100, 2, QStringLiteral("%"));
     cds_spread_ = make_spin(gh, 150.0, 0, 10000, 1);
     cds_coupon_ = make_spin(gh, 100.0, 0, 10000, 1);
@@ -1119,6 +1124,12 @@ void DerivPricerPage::on_symbol_picked(const core::instrument::Instrument& inst)
 }
 
 void DerivPricerPage::apply_rate_for_tenor() {
+    if (market_ccy_ != QLatin1String("USD")) { // the curve at hand is the US Treasury's
+        const QString hint = tr("No risk-free curve for %1 yet: enter the interest rate yourself.").arg(market_ccy_);
+        opt_rate_->setToolTip(hint);
+        set_market_status(market_status_->text() + QStringLiteral(" · ") + hint);
+        return;
+    }
     auto& curves = CurveDataService::instance();
     if (!curves.treasury_now()) {
         QPointer<DerivPricerPage> self(this);
@@ -1147,16 +1158,15 @@ void DerivPricerPage::apply_chain_iv(const DerivContext::ChainPtr& chain) {
     if (!(x.forward > 0))
         return;
     const double k = std::log(std::max(opt_strike_->value(), 1e-9) / x.forward);
-    double iv = 0;
-    if (x.svi.ok && k >= x.k_lo - 0.05 && k <= x.k_hi + 0.05)
-        iv = services::options::vol::svi_vol(x.svi.params, k, x.years);
+    double iv = mk::SmileCurve(*chain, best).nearest(k);
     if (!(iv > 0))
         iv = x.smile.atm_iv;
     if (!(iv > 0))
         return;
     opt_vol_->setValue(iv * 100.0);
     set_market_status(market_status_->text() + QLatin1String(" · ") +
-                      tr("IV %1 from the %2 smile (%3)").arg(vol_pct(iv), x.date.toString(Qt::ISODate), chain->source_label));
+                      tr("IV %1 from the %2 smile (%3)")
+                          .arg(vol_pct(iv), x.date.toString(Qt::ISODate), data_text(chain->source_label)));
 }
 
 void DerivPricerPage::load_contract(const ContractRef& c) {
@@ -1165,20 +1175,21 @@ void DerivPricerPage::load_contract(const ContractRef& c) {
     if (sym_box_)
         sym_box_->set_text(c.symbol);
     opt_payoff_->setCurrentIndex(0);
-    opt_exercise_->setCurrentIndex(1); // US listed equity options are American
-    opt_model_->setCurrentIndex(1);
+    // Options on shares and funds are American: the tree. Those on most indices are not: the closed form.
+    opt_exercise_->setCurrentIndex(c.european ? 0 : 1);
+    opt_model_->setCurrentIndex(c.european ? 0 : 1);
     opt_div_mode_->setCurrentIndex(0);
     opt_type_->setCurrentIndex(c.is_call ? 0 : 1);
     opt_spot_->setValue(c.spot);
     opt_strike_->setValue(c.strike);
-    opt_time_->setValue(std::max(c.years, 0.001));
+    opt_time_->setValue(std::max(c.years, kDppMinYears));
     if (c.iv > 0)
         opt_vol_->setValue(c.iv * 100.0);
     opt_rate_->setValue(c.rate * 100.0);
     opt_div_->setValue(c.q * 100.0);
     iv_spot_->setValue(c.spot);
     iv_strike_->setValue(c.strike);
-    iv_time_->setValue(std::max(c.years, 0.001));
+    iv_time_->setValue(std::max(c.years, kDppMinYears));
     iv_rate_->setValue(c.rate * 100.0);
     iv_div_->setValue(c.q * 100.0);
     iv_type_->setCurrentIndex(c.is_call ? 0 : 1);

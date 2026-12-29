@@ -6,12 +6,18 @@
 // number so header-click sorting is numeric, and missing values carry an invalid QVariant that
 // the screen's ui::KeySortProxy always places last.
 //
+// Amounts name their currency: in the header when the whole column is in one, else in each cell,
+// and then the column is ranked by value at the rates of set_rates() (ScreenerMoney.h).
+//
 // No Q_OBJECT (LiveTableModel is a template and declares no signals), so user-visible base header
 // strings are translated by the owning screen and passed in via set_base_headers().
 
-#include "services/screener/ScreenerService.h"
+#include "services/screener/ScreenerMoney.h"
+#include "services/screener/ScreenerTypes.h"
 #include "ui/tables/LiveTableModel.h"
 
+#include <QHash>
+#include <QSet>
 #include <QSortFilterProxyModel>
 #include <QStringList>
 #include <QVector>
@@ -43,6 +49,16 @@ class ScreenerResultsModel : public ui::LiveTableModel<services::ScreenerRow> {
     /// Replace rows and extra columns. A different column set resets the model.
     void set_result(const QVector<services::ScreenerRow>& rows, const QVector<services::ScreenerColumn>& extra);
     const QVector<services::ScreenerColumn>& extra_columns() const { return extra_; }
+    /// Currencies of the columns whose figures are in several: what set_rates() is needed for.
+    QStringList currencies_to_compare() const;
+    /// Worth of one unit of each currency in one common one.
+    void set_rates(const QHash<QString, double>& rates);
+    /// The column that shows a catalogue field ("market_cap", "revenue"), -1 = none.
+    int column_of(const QString& field) const;
+    /// Whether the figures of a column are in several currencies.
+    bool is_mixed(int col) const;
+    /// Rows to mark as new, and what the mark's tooltip says.
+    void set_new_symbols(const QSet<QString>& symbols, const QString& tooltip);
 
     QVariant headerData(int section, Qt::Orientation o, int role = Qt::DisplayRole) const override;
 
@@ -52,12 +68,22 @@ class ScreenerResultsModel : public ui::LiveTableModel<services::ScreenerRow> {
   private:
     QVariant cell(const services::ScreenerRow& r, int col, int role) const;
     QVariant base_cell(const services::ScreenerRow& r, int col, int role) const;
-    QVariant extra_cell(const services::ScreenerRow& r, const services::ScreenerColumn& c, int role) const;
+    QVariant extra_cell(const services::ScreenerRow& r, int col, int role) const;
     void apply_headers();
+    /// The catalogue unit of a column ("" for text and plain numbers).
+    QString unit_of(int col) const;
+    double value_of(const services::ScreenerRow& r, int col) const;
+    /// An amount: with its currency in a column of several, else bare (the header names it).
+    QString money_text(const services::ScreenerRow& r, int col) const;
+    QVariant money_key(const services::ScreenerRow& r, int col) const;
 
     QVector<services::ScreenerColumn> extra_;
     QStringList base_headers_;
     QStringList base_tooltips_;
+    QVector<services::screener_money::Currencies> currencies_; ///< by column
+    QHash<QString, double> rates_;
+    QSet<QString> new_symbols_;
+    QString new_tooltip_;
 };
 
 // Sorting: ui::KeySortProxy on SortRole (numbers numerically, text with a collator, missing values

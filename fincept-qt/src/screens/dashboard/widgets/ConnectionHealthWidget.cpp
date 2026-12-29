@@ -1,5 +1,6 @@
 #include "screens/dashboard/widgets/ConnectionHealthWidget.h"
 
+#include "core/HealthMonitor.h"
 #include "core/events/EventBus.h"
 #include "datahub/DataHub.h"
 #include "python/PythonSetupManager.h"
@@ -9,7 +10,10 @@
 #include "trading/DataStreamManager.h"
 #include "trading/ExchangeSession.h"
 #include "trading/ExchangeSessionManager.h"
+#include "ui/formatting/DateFormat.h"
+#include "ui/formatting/FormatWidgets.h"
 #include "ui/theme/Theme.h"
+#include "ui/widgets/HealthFix.h"
 
 #include <QAbstractItemView>
 #include <QColor>
@@ -34,11 +38,13 @@ constexpr int kConnHealthColDetail = 2;
 constexpr int kConnHealthRowHeight = 22;
 // Source-cell role carrying Row::retry_exchange (KEYS UNREADABLE rows).
 constexpr int kConnHealthRetryRole = Qt::UserRole + 1;
+// ... and Row::issue_id.
+constexpr int kConnHealthIssueRole = Qt::UserRole + 2;
 // A failed Python run carries a uv log tail; the tooltip keeps its head.
 constexpr int kConnHealthMaxErrorChars = 600;
 
 QString connhealth_clock(qint64 ms) {
-    return ms > 0 ? QDateTime::fromMSecsSinceEpoch(ms).toString(QStringLiteral("HH:mm:ss")) : QString();
+    return ms > 0 ? ui::formatting::when(QDateTime::fromMSecsSinceEpoch(ms), true) : QString();
 }
 
 /// Newest publish across an account's broker:* portfolio channels, 0 when none
@@ -118,6 +124,8 @@ ConnectionHealthWidget::ConnectionHealthWidget(const QJsonObject& /*cfg*/, QWidg
     // State-change notifications from the services that own each status. They
     // are cheap no-ops while the tile is hidden; showEvent() re-reads everything.
     const auto on_change = [this]() { request_render(); };
+    ui::formatting::on_format_changed(this, on_change);
+    connect(&fincept::HealthMonitor::instance(), &fincept::HealthMonitor::changed, this, on_change);
     auto& am = fincept::trading::AccountManager::instance();
     connect(&am, &fincept::trading::AccountManager::account_added, this, on_change);
     connect(&am, &fincept::trading::AccountManager::account_removed, this, on_change);
@@ -184,6 +192,42 @@ void ConnectionHealthWidget::request_render() {
 
 // ── Rows ────────────────────────────────────────────────────────────────────
 
+void ConnectionHealthWidget::append_issue_rows(QVector<Row>& rows) const {
+    const auto& monitor = fincept::HealthMonitor::instance();
+    bool market_told = false;
+    for (const fincept::HealthIssue& i : monitor.issues()) {
+        const QString kind = i.id.section(QLatin1Char(':'), 0, 0);
+        market_told = market_told || kind == QLatin1String("offline") || kind == QLatin1String("market") ||
+                      kind == QLatin1String("prices");
+        if (kind == QLatin1String("python") || kind == QLatin1String("broker"))
+            continue; // these have rows of their own
+        Row r;
+        r.source = i.what;
+        r.state = i.state;
+        r.detail = i.title;
+        r.tooltip = i.detail;
+        r.tone = i.level == fincept::HealthIssue::Level::Problem ? Tone::Neg : Tone::Warn;
+        if (i.fix != fincept::HealthIssue::Fix::None) {
+            r.issue_id = i.id;
+            r.tooltip += QLatin1Char('\n') + tr("Double-click: %1").arg(i.fix_label);
+        }
+        rows.append(r);
+    }
+    if (market_told)
+        return;
+    const fincept::HealthFacts& f = monitor.facts();
+    Row r;
+    r.source = tr("MARKET DATA");
+    r.state = f.prices > 0 ? tr("CURRENT") : tr("NOT IN USE");
+    r.tone = f.prices > 0 ? Tone::Pos : Tone::Dim;
+    r.detail = f.prices == 0            ? tr("no screen shows prices")
+               : f.elsewhere_prices > 0 ? tr("%1 prices · %2 from other sources").arg(f.prices).arg(f.elsewhere_prices)
+                                        : tr("%1 prices · Yahoo Finance").arg(f.prices);
+    r.tooltip = tr("Prices in use now, on all screens. Where Yahoo Finance has none, a connected broker or a data "
+                   "provider is asked (Settings › Data Sources).");
+    rows.append(r);
+}
+
 void ConnectionHealthWidget::append_api_row(QVector<Row>& rows) const {
     Row r;
     r.source = tr("FINCEPT API");
@@ -229,6 +273,12 @@ void ConnectionHealthWidget::append_python_row(QVector<Row>& rows) const {
         r.tone = Tone::Warn;
         r.detail = tr("%1% · %2").arg(psm.overall_percent()).arg(full ? tr("full library set") : tr("essentials"));
         r.tooltip = tr("The Python environment is being installed — features that need it wait until it is ready.");
+    } else if (const auto health = psm.health(); health.state == fincept::python::EnvironmentHealth::State::Damaged) {
+        r.state = tr("DAMAGED");
+        r.tone = Tone::Neg;
+        r.detail = health.problem;
+        r.tooltip = health.problem + QLatin1Char('\n') + tr("Double-click: %1").arg(tr("REPAIR"));
+        r.issue_id = QStringLiteral("python");
     } else if (!psm.is_core_ready()) {
         r.state = last_run_failed ? tr("FAILED") : tr("NOT SET UP");
         r.tone = Tone::Neg;
@@ -312,10 +362,10 @@ void ConnectionHealthWidget::append_broker_rows(QVector<Row>& rows) const {
         QStringList tip{tr("%1 (%2) — %3").arg(r.source, acct.broker_id, r.state)};
         if (!acct.error_message.isEmpty())
             tip << acct.error_message;
-        tip << (data_ms > 0
-                    ? tr("Last broker data: %1")
-                          .arg(QDateTime::fromMSecsSinceEpoch(data_ms).toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")))
-                    : tr("No broker data received this session"));
+        tip << (data_ms > 0 ? tr("Last broker data: %1")
+                                  .arg(ui::formatting::date_time(QDateTime::fromMSecsSinceEpoch(data_ms),
+                                                                 ui::formatting::DateStyle::Medium, true))
+                            : tr("No broker data received this session"));
         r.tooltip = tip.join(QLatin1Char('\n'));
         rows.append(r);
     }
@@ -393,6 +443,7 @@ void ConnectionHealthWidget::append_exchange_rows(QVector<Row>& rows) const {
 
 void ConnectionHealthWidget::render() {
     QVector<Row> rows;
+    append_issue_rows(rows);
     append_api_row(rows);
     append_python_row(rows);
     append_broker_rows(rows);
@@ -417,6 +468,7 @@ void ConnectionHealthWidget::render() {
         src->setForeground(primary);
         src->setData(Qt::UserRole, r.screen_id);
         src->setData(kConnHealthRetryRole, r.retry_exchange);
+        src->setData(kConnHealthIssueRole, r.issue_id);
         src->setToolTip(r.tooltip);
 
         QTableWidgetItem* state = connhealth_cell(table_, i, kConnHealthColState);
@@ -463,6 +515,16 @@ void ConnectionHealthWidget::set_summary(const QString& text, const QString& ton
 
 void ConnectionHealthWidget::on_row_double_clicked(int row) {
     const QTableWidgetItem* item = table_->item(row, kConnHealthColSource);
+    if (const QString id = item ? item->data(kConnHealthIssueRole).toString() : QString(); !id.isEmpty()) {
+        for (const fincept::HealthIssue& i : fincept::HealthMonitor::instance().issues()) {
+            if (i.id == id) {
+                const fincept::HealthIssue issue = i; // the list may change while a dialog is open
+                fincept::ui::fix_health_issue(issue, this);
+                return;
+            }
+        }
+        return; // solved meanwhile
+    }
     // KEYS UNREADABLE row: read the stored keys again (only for a session that
     // already exists — never create one), then show the outcome.
     const QString retry = item ? item->data(kConnHealthRetryRole).toString() : QString();

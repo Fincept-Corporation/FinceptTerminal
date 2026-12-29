@@ -107,13 +107,18 @@ PortfolioScreen::PortfolioScreen(QWidget* parent) : QWidget(parent) {
             });
     connect(&svc, &services::PortfolioService::portfolios_load_failed, this,
             [this](QString message, QString details) { set_storage_failure(message, details); });
-    // After yfinance backfill lands, refresh snapshots and metrics so Beta/MDD
-    // populate without requiring a manual refresh.
+    // After a history rebuild, refresh snapshots and metrics so Beta/MDD populate without
+    // requiring a manual refresh. One that changed no value may still have changed the notes.
     connect(&svc, &services::PortfolioService::history_backfilled, this, [this](QString portfolio_id, int point_count) {
-        if (point_count <= 0 || !summary_loaded_ || portfolio_id != selected_id_)
+        if (!summary_loaded_ || portfolio_id != selected_id_)
             return;
-        services::PortfolioService::instance().load_snapshots(portfolio_id, kSnapshotHistoryDays);
+        if (point_count > 0)
+            services::PortfolioService::instance().load_snapshots(portfolio_id, kSnapshotHistoryDays);
         request_metrics();
+    });
+    connect(&svc, &services::PortfolioService::split_findings_changed, this, [this](QString portfolio_id) {
+        if (portfolio_id == selected_id_)
+            update_split_notice();
     });
 
     // Restore persisted refresh interval (P17)
@@ -204,6 +209,14 @@ void PortfolioScreen::retranslateUi() {
         positions_filter_edit_->setPlaceholderText(tr("Filter positions…"));
     if (sector_filter_btn_)
         sector_filter_btn_->setToolTip(tr("Showing one sector only - click to show all positions"));
+    if (record_split_btn_)
+        record_split_btn_->setText(tr("RECORD SPLIT"));
+    if (settle_split_btn_) {
+        settle_split_btn_->setText(tr("UNITS ARE RIGHT"));
+        settle_split_btn_->setToolTip(
+            tr("The quantity already is what I hold today: do not ask again about this split"));
+    }
+    update_split_notice();
     if (!storage_error_message_.isEmpty())
         set_storage_failure(storage_error_message_, storage_error_details_); // keeps its title / card state
 }
@@ -350,12 +363,19 @@ struct PfSectionView {
 };
 
 const PfSectionView kPfSectionViews[] = {
-    {"sectors", portfolio::DetailView::AnalyticsSectors}, {"perf_risk", portfolio::DetailView::PerfRisk},
-    {"optimization", portfolio::DetailView::Optimization}, {"quantstats", portfolio::DetailView::QuantStats},
-    {"reports", portfolio::DetailView::ReportsPme},        {"indices", portfolio::DetailView::Indices},
-    {"risk", portfolio::DetailView::RiskMgmt},             {"tax_lots", portfolio::DetailView::TaxLots},
-    {"income", portfolio::DetailView::Income},             {"planning", portfolio::DetailView::Planning},
+    {"sectors", portfolio::DetailView::AnalyticsSectors},
+    {"perf_risk", portfolio::DetailView::PerfRisk},
+    {"optimization", portfolio::DetailView::Optimization},
+    {"quantstats", portfolio::DetailView::QuantStats},
+    {"reports", portfolio::DetailView::ReportsPme},
+    {"indices", portfolio::DetailView::Indices},
+    {"risk", portfolio::DetailView::RiskMgmt},
+    {"tax_lots", portfolio::DetailView::TaxLots},
+    {"income", portfolio::DetailView::Income},
+    {"planning", portfolio::DetailView::Planning},
     {"economics", portfolio::DetailView::Economics},
+    {"decisions", portfolio::DetailView::Decisions},
+    {"fundamentals", portfolio::DetailView::Fundamentals},
 };
 
 } // namespace
@@ -458,12 +478,23 @@ QList<command::CommandItem> pf_command_rows() {
                       {QStringLiteral("performance"), QStringLiteral("returns"), QStringLiteral("volatility"),
                        QStringLiteral("drawdown"), QStringLiteral("sharpe"), QStringLiteral("benchmark")},
                       where),
+        rows::section(screen, QStringLiteral("decisions"), PortfolioScreen::tr("My decisions"),
+                      {QStringLiteral("decisions"), QStringLiteral("skill"), QStringLiteral("luck"),
+                       QStringLiteral("win rate"), QStringLiteral("trim"), QStringLiteral("habits"),
+                       QStringLiteral("drawdown")},
+                      where),
+        rows::section(screen, QStringLiteral("fundamentals"), PortfolioScreen::tr("What I own"),
+                      {QStringLiteral("fundamentals"), QStringLiteral("p/e"), QStringLiteral("earnings yield"),
+                       QStringLiteral("growth"), QStringLiteral("margin"), QStringLiteral("debt"),
+                       QStringLiteral("liquidity")},
+                      where),
         rows::section(screen, QStringLiteral("optimization"), PortfolioScreen::tr("Portfolio optimization"),
                       {QStringLiteral("optimize"), QStringLiteral("optimise"), QStringLiteral("efficient frontier"),
                        QStringLiteral("rebalance"), QStringLiteral("weights")},
                       where),
         rows::section(screen, QStringLiteral("quantstats"), PortfolioScreen::tr("QuantStats"),
-                      {QStringLiteral("tearsheet"), QStringLiteral("quant stats"), QStringLiteral("statistics")}, where),
+                      {QStringLiteral("tearsheet"), QStringLiteral("quant stats"), QStringLiteral("statistics")},
+                      where),
         rows::section(screen, QStringLiteral("reports"), PortfolioScreen::tr("Portfolio reports"),
                       {QStringLiteral("reports"), QStringLiteral("pme"), QStringLiteral("public market equivalent")},
                       where),

@@ -13,6 +13,7 @@
 #include "mcp/McpProvider.h"
 #include "mcp/McpService.h"
 #include "mcp/ResultStore.h"
+#include "services/llm/ChatMedia.h"
 #include "services/llm/LlmContentExtractors.h"
 #include "services/llm/LlmRequestPolicy.h"
 #include "services/llm/LlmService.h"
@@ -32,15 +33,6 @@ namespace fincept::ai_chat {
 
 namespace {
 constexpr const char* kLlmToolLoopTag = "LlmService";
-
-// Every round of a tool loop is billed: the whole transcript is re-posted each
-// time. Reporting only the final round's usage (the old behaviour) under-counted
-// a 10-round turn by roughly 10x in the chat's token counter.
-void llm_tool_loop_add_usage(LlmResponse& total, const LlmResponse& round) {
-    total.prompt_tokens += round.prompt_tokens;
-    total.completion_tokens += round.completion_tokens;
-    total.total_tokens += round.total_tokens > 0 ? round.total_tokens : round.prompt_tokens + round.completion_tokens;
-}
 } // namespace
 
 void emit_tool_done(const QString& display, const QJsonObject& args, const mcp::ToolResult& tr, qint64 elapsed_ms,
@@ -63,8 +55,8 @@ void emit_tool_done(const QString& display, const QJsonObject& args, const mcp::
 
 LlmResponse LlmService::do_tool_loop(QJsonArray loop_messages, const QString& url,
                                      const QMap<QString, QString>& headers) {
-    LlmResponse resp;
-    LlmResponse usage; // summed over every round of this loop
+    LlmResponse resp; // carries the tokens of every round of this loop, also when it fails
+    const ToolScope scope = detail::request_tool_scope(tools_enabled_, tool_filter_);
     // Operating the terminal takes a few rounds per task (look, open, act,
     // read), and ui_act batches up to ten steps per round.
     const int MAX_ROUNDS = active_max_tool_rounds();
@@ -93,17 +85,21 @@ LlmResponse LlmService::do_tool_loop(QJsonArray loop_messages, const QString& ur
         QJsonObject fu;
         fu["model"] = model_;
         fu["messages"] = loop_messages;
-        // Temperature intentionally omitted — provider default.
         apply_openai_token_limit(fu);
+        apply_temperature(fu);
 
-        QJsonArray tools =
-            mcp::McpService::instance().format_tools_for_openai(detail::apply_request_policy(tool_filter_));
-        if (!tools.isEmpty())
-            fu["tools"] = tools;
+        if (scope.enabled) {
+            const QJsonArray tools =
+                mcp::McpService::instance().format_tools_for_openai(detail::apply_request_policy(tool_filter_));
+            if (!tools.isEmpty())
+                fu["tools"] = tools;
+        }
 
         auto http = blocking_post(url, fu, headers);
         if (!http.success) {
             resp.error = "Tool follow-up failed: " + http.error;
+            if (http.given_up)
+                detail::note_given_up(resp);
             return resp;
         }
 
@@ -121,8 +117,9 @@ LlmResponse LlmService::do_tool_loop(QJsonArray loop_messages, const QString& ur
         {
             LlmResponse round_usage;
             parse_usage(round_usage, rj, provider_);
-            llm_tool_loop_add_usage(usage, round_usage);
+            detail::add_usage(resp, round_usage);
         }
+        detail::note_reply_end(resp, rj, fu);
 
         QJsonArray choices = rj["choices"].toArray();
         if (choices.isEmpty()) {
@@ -135,7 +132,7 @@ LlmResponse LlmService::do_tool_loop(QJsonArray loop_messages, const QString& ur
 
         if (!tcs.isEmpty()) {
             // Another round
-            loop_messages.append(msg);
+            loop_messages.append(repaired_tool_call_turn(msg));
             // Collect the whole round before executing any of it: the calls in
             // one assistant turn are independent by construction, so they are
             // dispatched together (read-only ones concurrently, writes as
@@ -147,8 +144,8 @@ LlmResponse LlmService::do_tool_loop(QJsonArray loop_messages, const QString& ur
                 detail::PendingToolCall c;
                 c.call_id = tc["id"].toString();
                 c.wire_name = tc["function"].toObject()["name"].toString();
-                c.args =
-                    QJsonDocument::fromJson(tc["function"].toObject()["arguments"].toString("{}").toUtf8()).object();
+                if (!parse_tool_arguments(tc["function"].toObject()["arguments"], c.args))
+                    c.refusal = broken_arguments_refusal(c.wire_name);
                 // Strip "<server>__" prefix for user-visible label; decode any wire encoding.
                 c.display = c.wire_name;
                 const int sep = c.display.indexOf(QStringLiteral("__"));
@@ -170,7 +167,7 @@ LlmResponse LlmService::do_tool_loop(QJsonArray loop_messages, const QString& ur
 
             QElapsedTimer round_clock;
             round_clock.start();
-            const auto results = detail::execute_tool_calls(calls);
+            const auto results = detail::execute_tool_calls(calls, scope);
             const qint64 round_ms = round_clock.elapsed();
             for (std::size_t k = 0; k < calls.size(); ++k) {
                 const auto& c = calls[k];
@@ -187,7 +184,7 @@ LlmResponse LlmService::do_tool_loop(QJsonArray loop_messages, const QString& ur
         }
 
         // Final text response
-        resp.content = strip_think_blocks(extract_openai_message_text(msg));
+        resp.content = strip_think_blocks(extract_openai_message_text(msg, !reply_is_partial(resp.ended)));
 
         // An announcement is not an answer. "I'll look for a script that…" with no tool
         // call ends the turn on a promise; send it back (bounded) so the model either
@@ -205,14 +202,7 @@ LlmResponse LlmService::do_tool_loop(QJsonArray loop_messages, const QString& ur
             continue;
         }
 
-        resp.prompt_tokens = usage.prompt_tokens;
-        resp.completion_tokens = usage.completion_tokens;
-        resp.total_tokens = usage.total_tokens;
-        resp.success = !resp.content.isEmpty();
-        // An empty final turn used to come back as a failure with NO message, which
-        // the Quick Chat bubble rendered as a bare "Error: ".
-        if (!resp.success)
-            resp.error = "The model returned an empty reply after using tools";
+        detail::close_reply(resp);
         LOG_DEBUG(kLlmToolLoopTag, QString("TOOL LOOP: finished after %1 round(s) — %2 chars of text")
                                        .arg(round + 1)
                                        .arg(resp.content.length()));
@@ -237,8 +227,8 @@ LlmResponse LlmService::do_tool_loop(QJsonArray loop_messages, const QString& ur
                 }
             }
             auto text_result = try_extract_and_execute_text_tool_calls(resp.content, user_msg, url, headers);
-            if (text_result.has_value() && (text_result->success || text_result->cancelled)) {
-                llm_tool_loop_add_usage(*text_result, usage);
+            if (text_result.has_value()) {
+                detail::add_usage(*text_result, resp);
                 return text_result.value();
             }
         }
@@ -263,29 +253,32 @@ LlmResponse LlmService::do_tool_loop(QJsonArray loop_messages, const QString& ur
         fu["model"] = model_;
         fu["messages"] = loop_messages;
         apply_openai_token_limit(fu);
+        apply_temperature(fu);
         // Keep tools available so structured tool_calls still work. Stripping
         // them used to force text-markup mode (raw <minimax:tool_call> blobs)
         // which leaked into the chat bubble.
-        QJsonArray tools =
-            mcp::McpService::instance().format_tools_for_openai(detail::apply_request_policy(tool_filter_));
-        if (!tools.isEmpty())
-            fu["tools"] = tools;
+        if (scope.enabled) {
+            const QJsonArray tools =
+                mcp::McpService::instance().format_tools_for_openai(detail::apply_request_policy(tool_filter_));
+            if (!tools.isEmpty())
+                fu["tools"] = tools;
+        }
 
         auto http = blocking_post(url, fu, headers);
         if (http.success) {
             auto doc = QJsonDocument::fromJson(http.body);
             if (!doc.isNull()) {
                 QJsonObject rj = doc.object();
+                {
+                    LlmResponse round_usage;
+                    parse_usage(round_usage, rj, provider_);
+                    detail::add_usage(resp, round_usage);
+                }
+                detail::note_reply_end(resp, rj, fu);
                 QJsonArray choices = rj["choices"].toArray();
                 if (!choices.isEmpty()) {
                     QJsonObject msg = choices[0].toObject()["message"].toObject();
-                    resp.content = strip_think_blocks(extract_openai_message_text(msg));
-                    LlmResponse round_usage;
-                    parse_usage(round_usage, rj, provider_);
-                    llm_tool_loop_add_usage(usage, round_usage);
-                    resp.prompt_tokens = usage.prompt_tokens;
-                    resp.completion_tokens = usage.completion_tokens;
-                    resp.total_tokens = usage.total_tokens;
+                    resp.content = strip_think_blocks(extract_openai_message_text(msg, !reply_is_partial(resp.ended)));
                     resp.success = !resp.content.isEmpty();
                     LOG_DEBUG(kLlmToolLoopTag,
                               QString("TOOL LOOP: summary fallback produced %1 chars").arg(resp.content.length()));
@@ -308,8 +301,8 @@ LlmResponse LlmService::do_tool_loop(QJsonArray loop_messages, const QString& ur
                         }
                         auto text_result =
                             try_extract_and_execute_text_tool_calls(resp.content, user_msg, url, headers);
-                        if (text_result.has_value() && (text_result->success || text_result->cancelled)) {
-                            llm_tool_loop_add_usage(*text_result, usage);
+                        if (text_result.has_value()) {
+                            detail::add_usage(*text_result, resp);
                             return text_result.value();
                         }
                     }
@@ -317,9 +310,17 @@ LlmResponse LlmService::do_tool_loop(QJsonArray loop_messages, const QString& ur
                         return resp;
                 }
             }
+        } else {
+            if (http.given_up)
+                detail::note_given_up(resp);
+            if (http.cancelled) {
+                resp.cancelled = true;
+                resp.error = "Request cancelled";
+                return resp;
+            }
         }
     }
-    resp.error = "Tool call loop exceeded maximum rounds";
+    resp.error = "The tool loop ended without an answer — " + exhaustion;
     return resp;
 }
 
@@ -334,11 +335,10 @@ std::optional<LlmResponse> LlmService::try_extract_and_execute_text_tool_calls(c
                                                                                const QString& user_message,
                                                                                const QString& url,
                                                                                const QMap<QString, QString>& headers) {
-    // ── Pattern 1: <tool_call>{"name":"...", "arguments":{...}}</tool_call>
-    // ── Pattern 2: <invoke name="..." args='{"key":"val"}'>
-    // ── Pattern 3: minimax:tool_call  CONTENT /minimax:tool_call
-    // ── Pattern 4: ```tool_call\n{"name":"...", "arguments":{...}}\n```
-    // ── Pattern 5: function_name(arg1, arg2) style calls embedded in text
+    // With tools off, markup in a reply is text and stays text.
+    const ToolScope scope = detail::request_tool_scope(tools_enabled_, tool_filter_);
+    if (!scope.enabled)
+        return std::nullopt;
 
     LOG_DEBUG(kLlmToolLoopTag,
               "Checking for text-based tool calls in response (" + QString::number(content.length()) + " chars)");
@@ -347,44 +347,22 @@ std::optional<LlmResponse> LlmService::try_extract_and_execute_text_tool_calls(c
     // async path, which is prompt-injected and therefore always text-mode).
     QStringList raw_blocks;
     std::vector<TextToolCall> calls = extract_text_tool_calls(content, &raw_blocks);
-
-    // A `[ns:]tool_call` block whose body isn't JSON is a raw command (the case
-    // that motivated this: the model emitting bare SQL inside minimax tags).
-    // Map it onto the first external tool with a query/sql/statement parameter.
-    if (calls.empty() && !raw_blocks.isEmpty()) {
-        auto all_tools = mcp::McpService::instance().get_all_tools();
-        for (const auto& body : raw_blocks) {
-            for (const auto& tool : all_tools) {
-                if (tool.is_internal)
-                    continue;
-                const QJsonObject props = tool.input_schema["properties"].toObject();
-                bool matched = false;
-                for (auto pit = props.constBegin(); pit != props.constEnd(); ++pit) {
-                    const QString key = pit.key().toLower();
-                    if (key == "query" || key == "sql" || key == "statement") {
-                        QJsonObject args;
-                        args[pit.key()] = body;
-                        calls.push_back(
-                            {tool.server_id + "__" + mcp::McpProvider::encode_tool_name_for_wire(tool.name), args});
-                        matched = true;
-                        break;
-                    }
-                }
-                if (matched)
-                    break;
-            }
-            if (!calls.empty())
-                break;
-        }
-    }
-
-    if (calls.empty())
+    // Markup the reply only repeats from what it was given is a quotation, not a call.
+    detail::t_given_markup.drop_quoted(calls, &raw_blocks);
+    if (calls.empty() && raw_blocks.isEmpty())
         return std::nullopt;
 
     LOG_DEBUG(kLlmToolLoopTag, QString("Detected %1 text-based tool call(s) in response").arg(calls.size()));
 
     // Execute each detected tool call
     QString tool_results;
+    if (calls.empty()) {
+        // Blocks that name no tool (bare SQL inside the tags, for example). Nothing says which
+        // tool was meant, so nothing runs and the model is told.
+        LOG_WARN(kLlmToolLoopTag, logf("Tool markup without a tool name, nothing was run",
+                                       {{"blocks", static_cast<qint64>(raw_blocks.size())}}));
+        tool_results = QStringLiteral("\nNothing was run: your tool call block did not name a tool.\n");
+    }
     for (const auto& tc : calls) {
         if (detail::cancel_requested())
             break;
@@ -395,7 +373,8 @@ std::optional<LlmResponse> LlmService::try_extract_and_execute_text_tool_calls(c
         detail::emit_tool_progress(display, tc.args);
         QElapsedTimer call_clock;
         call_clock.start();
-        auto tr = mcp::McpService::instance().execute_openai_function(tc.name, tc.args);
+        auto tr = tc.args_broken ? mcp::ToolResult::fail(broken_arguments_refusal(tc.name))
+                                 : detail::execute_tool_call(tc.name, tc.args, scope);
         emit_tool_done(display, tc.args, tr, call_clock.elapsed());
 
         // Shaped rather than clipped at a byte offset. Two reasons: `.left(4000)`
@@ -439,12 +418,13 @@ std::optional<LlmResponse> LlmService::try_extract_and_execute_text_tool_calls(c
 
     // Build follow-up request asking the LLM to summarize the tool results
     LlmResponse resp;
-    QString follow_prompt = "The user asked: \"" + user_message +
+    QString follow_prompt = "The user asked: \"" + split_media(user_message).text +
                             "\"\n\n"
-                            "I executed the requested tool(s) and obtained these results:\n" +
+                            "These are the outcomes of the tool call(s) in your reply:\n" +
                             tool_results +
-                            "\n\nPlease provide a clear, concise summary of this data in natural language. "
-                            "Do NOT emit any tool calls or XML markup in your response.";
+                            "\n\nPlease answer the user in clear, concise natural language, from these outcomes. "
+                            "Where one says that something failed or was not run, say so plainly and report nothing "
+                            "from it. Do NOT emit any tool calls or XML markup in your response.";
 
     QJsonObject follow_body;
     if (provider_ == "anthropic") {
@@ -453,7 +433,7 @@ std::optional<LlmResponse> LlmService::try_extract_and_execute_text_tool_calls(c
         follow_body["model"] = model_;
         follow_body["messages"] = msgs;
         follow_body["max_tokens"] = resolved_max_tokens();
-        // Temperature intentionally omitted — Anthropic default.
+        apply_temperature(follow_body);
         if (!system_prompt_.isEmpty())
             follow_body["system"] = system_prompt_;
     } else if (provider_ == "gemini" || provider_ == "google") {
@@ -464,7 +444,8 @@ std::optional<LlmResponse> LlmService::try_extract_and_execute_text_tool_calls(c
         // of an answer.
         follow_body["contents"] =
             QJsonArray{QJsonObject{{"role", "user"}, {"parts", QJsonArray{QJsonObject{{"text", follow_prompt}}}}}};
-        follow_body["generationConfig"] = QJsonObject{{"maxOutputTokens", resolved_max_tokens()}};
+        apply_gemini_token_limit(follow_body);
+        apply_temperature(follow_body);
         if (!system_prompt_.isEmpty())
             follow_body["systemInstruction"] = QJsonObject{{"parts", QJsonArray{QJsonObject{{"text", system_prompt_}}}}};
     } else {
@@ -476,8 +457,8 @@ std::optional<LlmResponse> LlmService::try_extract_and_execute_text_tool_calls(c
         msgs.append(QJsonObject{{"role", "user"}, {"content", follow_prompt}});
         follow_body["model"] = model_;
         follow_body["messages"] = msgs;
-        // Temperature intentionally omitted — provider default.
         apply_openai_token_limit(follow_body);
+        apply_temperature(follow_body);
     }
 
     // Last-resort rendering when the summarisation turn can't be obtained.
@@ -486,12 +467,20 @@ std::optional<LlmResponse> LlmService::try_extract_and_execute_text_tool_calls(c
     auto raw_fallback = [&](const QString& reason) -> LlmResponse {
         LOG_WARN(kLlmToolLoopTag, "Text-tool follow-up unavailable (" + reason + ") — returning raw tool output");
         resp.content = "*(could not summarise — " + reason + ". Raw tool output below.)*\n" + tool_results;
+        resp.ended = ReplyEnd::Unknown; // this text is not a cut-off reply
         resp.success = true;
         return resp;
     };
 
     // No tools in follow-up to prevent infinite loop
     auto fu = blocking_post(url, follow_body, headers);
+    if (fu.given_up)
+        detail::note_given_up(resp);
+    if (fu.cancelled) {
+        resp.cancelled = true;
+        resp.error = "Request cancelled";
+        return resp;
+    }
     if (!fu.success)
         return raw_fallback(fu.error.isEmpty() ? QStringLiteral("follow-up request failed") : fu.error);
 
@@ -500,25 +489,28 @@ std::optional<LlmResponse> LlmService::try_extract_and_execute_text_tool_calls(c
         return raw_fallback(QStringLiteral("follow-up response was not JSON"));
 
     QJsonObject fu_rj = fu_doc.object();
+    parse_usage(resp, fu_rj, provider_);
+    detail::note_reply_end(resp, fu_rj, follow_body);
 
     // Extract text from follow-up response (provider-aware)
+    const bool whole = !reply_is_partial(resp.ended);
     if (provider_ == "anthropic") {
-        resp.content = extract_anthropic_content_text(fu_rj["content"].toArray());
+        resp.content = extract_anthropic_content_text(fu_rj["content"].toArray(), whole);
     } else if (provider_ == "gemini" || provider_ == "google") {
         const QJsonArray cands = fu_rj["candidates"].toArray();
         if (!cands.isEmpty())
-            resp.content = extract_gemini_parts_text(cands[0].toObject()["content"].toObject()["parts"].toArray());
+            resp.content =
+                extract_gemini_parts_text(cands[0].toObject()["content"].toObject()["parts"].toArray(), whole);
     } else {
         QJsonArray choices = fu_rj["choices"].toArray();
         if (!choices.isEmpty())
-            resp.content = extract_openai_message_text(choices[0].toObject()["message"].toObject());
+            resp.content = extract_openai_message_text(choices[0].toObject()["message"].toObject(), whole);
     }
 
     if (resp.content.isEmpty())
         return raw_fallback(QStringLiteral("follow-up returned no text"));
 
     resp.success = true;
-    parse_usage(resp, fu_rj, provider_);
     return resp;
 }
 

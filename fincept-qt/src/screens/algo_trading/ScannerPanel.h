@@ -32,8 +32,10 @@ class ScannerPanel : public QWidget {
     explicit ScannerPanel(QWidget* parent = nullptr);
 
   signals:
+    /// `exchange` = the listing venue of the bare symbols when the loaded list names it, else empty.
     void create_alert_requested(const QJsonArray& conditions, const QString& logic, const QStringList& symbols,
-                                const QString& timeframe, const QString& data_source, const QString& account_id);
+                                const QString& exchange, const QString& timeframe, const QString& data_source,
+                                const QString& account_id);
     /// A result was opened (double click / Enter / OPEN IN BUILDER): the screen routes it to
     /// the Builder's backtest symbol.
     void symbol_activated(const QString& symbol);
@@ -60,6 +62,10 @@ class ScannerPanel : public QWidget {
     void export_results();
     /// Quote currency of a scanned symbol on the scan's exchange / broker; empty = unknown.
     QString result_currency(const QString& symbol) const;
+    /// The exchange whose bars a result was found on.
+    QString listed_on(const QString& symbol) const;
+    /// A result as the Builder is given it.
+    QString builder_symbol(const QString& symbol) const;
     void on_action(const QString& action);
     void on_scan_result(const QJsonObject& data);
     void on_scan_error(const QString& msg);
@@ -87,6 +93,7 @@ class ScannerPanel : public QWidget {
     // The last scan's payload and the exchange hint / broker / bars / source it ran with
     // (prices in each symbol's currency, the format-change re-render, the export, the chart).
     QJsonObject last_scan_;
+    QHash<QString, QString> scan_listings_; ///< result symbol → its venue id
     QString scan_hint_;
     QString scan_broker_id_;
     QString scan_account_id_;

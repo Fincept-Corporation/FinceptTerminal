@@ -125,8 +125,8 @@ TypeSupport cp_type(const char* id, DriverKind d, const char* profile, bool list
     t.supported = d != DriverKind::None;
     t.can_list = list;
     t.can_fetch = fetch;
-    t.entity_label = QCoreApplication::translate("ConnectionProfiles", entity);
-    t.query_label = QCoreApplication::translate("ConnectionProfiles", qlabel);
+    t.entity_label = QString::fromUtf8(entity); // type_support() translates it
+    t.query_label = QString::fromUtf8(qlabel);
     t.query_hint = QString::fromUtf8(qhint);
     t.parity = QString::fromUtf8(parity);
     return t;
@@ -137,8 +137,8 @@ TypeSupport cp_none(const char* id, const char* reason, const char* fix) {
     t.type_id = QString::fromLatin1(id);
     t.driver = DriverKind::None;
     t.supported = false;
-    t.reason = QCoreApplication::translate("ConnectionProfiles", reason);
-    t.fix = QCoreApplication::translate("ConnectionProfiles", fix);
+    t.reason = QString::fromUtf8(reason); // type_support() translates it
+    t.fix = QString::fromUtf8(fix);
     return t;
 }
 
@@ -159,7 +159,10 @@ const char* const kArrowFix = "Convert the file to Parquet or CSV, e.g. python -
 QHash<QString, TypeSupport> cp_build_table() {
     using D = DriverKind;
     QHash<QString, TypeSupport> m;
-    auto add = [&m](TypeSupport t) { m.insert(t.type_id, std::move(t)); };
+    auto add = [&m](TypeSupport t) {
+        const QString id = t.type_id;
+        m.emplace(id, std::move(t));
+    };
 
     // ── APIs & streams ──
     add(cp_type("rest-api", D::Http, "rest", false, true, "Path", "Query string", "symbol=AAPL&limit=100",
@@ -446,8 +449,13 @@ QByteArray cp_strip_influx_annotations(const QByteArray& body) {
 
 TypeSupport type_support(const QString& type_id) {
     const auto it = cp_table().constFind(type_id);
-    if (it != cp_table().constEnd())
-        return it.value();
+    if (it != cp_table().constEnd()) {
+        TypeSupport t = it.value();
+        for (QString* text : {&t.entity_label, &t.query_label, &t.reason, &t.fix})
+            if (!text->isEmpty())
+                *text = cp_tr(text->toUtf8().constData());
+        return t;
+    }
     TypeSupport t;
     t.type_id = type_id;
     t.reason = cp_tr("Unknown connection type \"%1\".").arg(type_id);

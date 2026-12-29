@@ -1,6 +1,7 @@
 #include "services/notifications/NotificationService.h"
 
 #include "core/logging/Logger.h"
+#include "services/notifications/NotificationOutbox.h"
 #include "storage/repositories/SettingsRepository.h"
 
 // Provider includes
@@ -20,12 +21,26 @@
 #include "services/notifications/providers/WebhookProvider.h"
 #include "services/notifications/providers/WhatsAppProvider.h"
 
+#include <QCoreApplication>
 #include <QMetaObject>
 #include <QThread>
-
-#include <algorithm>
+#include <QUuid>
 
 namespace fincept::notifications {
+
+namespace {
+
+/// Where the history is stored. Not under "notifications.": those settings are synced to
+/// the user's cloud account, and order and alert texts stay on this computer.
+constexpr const char* kNotifHistoryKey = "notification_history";
+
+NotificationRequest notif_with_dedup_key(NotificationRequest req) {
+    if (req.dedup_key.isEmpty())
+        req.dedup_key = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    return req;
+}
+
+} // namespace
 
 // ── Singleton ─────────────────────────────────────────────────────────────────
 
@@ -36,6 +51,23 @@ NotificationService& NotificationService::instance() {
 
 NotificationService::NotificationService() {
     register_providers();
+    outbox_ = std::make_unique<NotificationOutbox>(NotificationOutbox::Environment{
+        [this](const QString& id) { return provider(id); },
+        [] { return SettingsRepository::instance().get(QLatin1String(kNotifHistoryKey)); },
+        [](const QString& json) {
+            return SettingsRepository::instance().set(QLatin1String(kNotifHistoryKey), json,
+                                                      QLatin1String(kNotifHistoryKey));
+        }});
+    connect(outbox_.get(), &NotificationOutbox::delivery_changed, this, &NotificationService::delivery_changed);
+    // The database is still open while aboutToQuit runs.
+    if (auto* app = QCoreApplication::instance())
+        connect(app, &QCoreApplication::aboutToQuit, this, [this]() { outbox_->close(); });
+}
+
+NotificationService::~NotificationService() = default;
+
+void NotificationService::start() {
+    outbox_->resume();
 }
 
 void NotificationService::register_providers() {
@@ -65,7 +97,7 @@ void NotificationService::register_providers() {
 // ── Send ──────────────────────────────────────────────────────────────────────
 
 void NotificationService::send(const NotificationRequest& req) {
-    // history_/unread_ and every provider's HttpClient call (a QNetworkAccessManager
+    // The history (SQLite) and every provider's HttpClient call (a QNetworkAccessManager
     // owned by the main thread) belong to this object's thread. Callers such as
     // workflow nodes and background services can be on a worker — hop over rather
     // than touch them from there.
@@ -89,6 +121,7 @@ void NotificationService::send(const NotificationRequest& req) {
     const bool price_on = get_bool("notifications.price_alerts", true);
     const bool orders_on = get_bool("notifications.order_fills", true);
     const bool news_on = get_bool("notifications.news_alerts", false);
+    const bool news_rules_on = get_bool("notifications.news_monitors", true);
 
     bool trigger_allowed = true;
     switch (req.trigger) {
@@ -100,6 +133,9 @@ void NotificationService::send(const NotificationRequest& req) {
             break;
         case NotifTrigger::NewsAlert:
             trigger_allowed = news_on;
+            break;
+        case NotifTrigger::NewsRule:
+            trigger_allowed = news_rules_on;
             break;
         case NotifTrigger::Manual:
         case NotifTrigger::WorkflowNode:
@@ -113,35 +149,19 @@ void NotificationService::send(const NotificationRequest& req) {
         return;
     }
 
-    // Always record in-app history
-    NotificationRecord record;
-    record.id = next_id_++;
-    record.request = req;
-    record.read = false;
-    record.received_at = QDateTime::currentDateTime();
-    history_.prepend(record);
-    if (history_.size() > 200)
-        history_.removeLast();
-
-    if (inapp_on) {
-        ++unread_;
-        emit notification_received(record);
-        emit unread_count_changed(unread_);
+    // Every channel the user switched on, configured or not: one that lacks its credentials
+    // leaves a failed delivery with that reason in the history instead of nothing at all.
+    QVector<INotificationProvider*> channels;
+    for (const auto& p : providers_) {
+        if (p->is_enabled())
+            channels.append(p.get());
     }
 
-    // Dispatch to external providers
-    for (auto& p : providers_) {
-        if (!p->is_enabled() || !p->is_configured())
-            continue;
-        const QString pid = p->provider_id();
-        p->send(req, [pid](bool ok, const QString& err) {
-            if (ok) {
-                LOG_DEBUG("NotificationService", QString("Delivered via %1").arg(pid));
-            } else {
-                LOG_WARN("NotificationService",
-                         QString("Delivery failed via %1: %2").arg(pid, err).toStdString().c_str());
-            }
-        });
+    // Always recorded; with in-app notifications off it does not count as unread.
+    const NotificationRecord record = outbox_->add(notif_with_dedup_key(req), channels, /*read=*/!inapp_on);
+    if (inapp_on) {
+        emit notification_received(record);
+        emit unread_count_changed(outbox_->unread_count());
     }
 }
 
@@ -158,37 +178,35 @@ void NotificationService::send_to(const QString& provider_id, const Notification
         cb(false, QString("Provider '%1' not found").arg(provider_id));
         return;
     }
-    p->send(req, std::move(cb));
+    p->send(notif_with_dedup_key(req),
+            [cb = std::move(cb)](const DeliveryOutcome& outcome) { cb(outcome.delivered, outcome.reason); });
 }
 
 // ── History ───────────────────────────────────────────────────────────────────
 
 const QVector<NotificationRecord>& NotificationService::history() const {
-    return history_;
+    return outbox_->history();
 }
 
 int NotificationService::unread_count() const {
-    return unread_;
+    return outbox_->unread_count();
 }
 
 void NotificationService::mark_read(int id) {
-    for (auto& r : history_) {
-        if (r.id == id && !r.read) {
-            r.read = true;
-            --unread_;
-            if (unread_ < 0)
-                unread_ = 0;
-            emit unread_count_changed(unread_);
-            return;
-        }
-    }
+    if (outbox_->mark_read(id))
+        emit unread_count_changed(outbox_->unread_count());
 }
 
 void NotificationService::mark_all_read() {
-    for (auto& r : history_)
-        r.read = true;
-    unread_ = 0;
+    outbox_->mark_all_read();
     emit unread_count_changed(0);
+}
+
+void NotificationService::clear_history() {
+    if (!outbox_->clear())
+        return;
+    emit history_cleared();
+    emit unread_count_changed(outbox_->unread_count());
 }
 
 // ── Provider access ───────────────────────────────────────────────────────────

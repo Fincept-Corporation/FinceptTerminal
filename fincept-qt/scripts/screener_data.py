@@ -6,7 +6,7 @@ built here so the screen can ask for the fields a professional screen needs.
 CLI — JSON on stdout; on failure ``{"error": "..."}`` on stdout and exit code 1; diagnostics on
 stderr only:
 
-    python screener_data.py predefined <screen_id> [count] [offset]
+    python screener_data.py predefined <screen_id> [count] [offset] [fresh_since]
     python screener_data.py custom <criteria-json | -> [count] [sort_field] [asc|desc] [offset]
     python screener_data.py fields
 
@@ -22,7 +22,8 @@ stderr only:
         {"field": "market_cap", "op": "gte",  "value": 2e9},
         {"field": "pe",         "op": "btwn", "value": [0, 20]}
       ],
-      "count": 50, "offset": 0, "sort_field": "market_cap", "sort_asc": false   # optional; argv wins
+      "count": 50, "offset": 0, "sort_field": "market_cap", "sort_asc": false,  # optional; argv wins
+      "fresh_since": 1798200000              # optional, see below
     }
 
 Each run makes two Yahoo calls:
@@ -32,9 +33,17 @@ Each run makes two Yahoo calls:
      criteria fields, which the quote format does not carry.
 Yahoo evaluates criteria on its screener snapshot, which lags the live quote. A row's current
 price / % change can therefore sit slightly outside a price or % change bound; the output says so.
+
+Technical filters (`technical` category in `fields`) are not Yahoo criteria. They are checked here,
+on the matches of the other criteria: moving averages, 52-week distance and relative volume come
+with each match's quote; the 20-day average and the RSI need daily closes, asked for 20 symbols at
+a time. Both steps are capped (TECH_MATCH_CAP, TECH_CLOSES_CAP, in the sort order of the screen);
+``complete`` is false and a warning says so when a cap or a missing answer left matches unchecked.
 Both calls go through fincept_yahoo's shared session (limiter, back-off, persisted crumb), and the
 answer to an identical screen (same screen / criteria, count, sort and offset) is reused for 10
 minutes by every process; when Yahoo does not answer, an older answer is shown with a warning.
+``fetched_at`` is when Yahoo was asked. With ``fresh_since`` (epoch seconds) nothing kept from before
+that moment is used: a refresh passes the time it was asked for.
 
 Units (verified against live responses, Oct 2026):
   * percent fields are percent points (25 = 25 %);
@@ -42,7 +51,8 @@ Units (verified against live responses, Oct 2026):
     a minor unit (LSE GBp, JSE ZAc, TASE ILA, Kuwait KWF) Yahoo compares in that minor unit;
   * fundamentals (revenue, EBITDA, debt, FCF, ...) are in the company's REPORTING currency;
   * the market cap returned per row is in the major unit (GBP for a GBp listing), reported as
-    ``market_cap_currency``.
+    ``market_cap_currency``; the forward dividend per share is in that currency too (TSM: dollars,
+    where its revenue and EPS are in Taiwan dollars). A column's ``unit`` says which one applies.
 """
 
 import hashlib
@@ -65,6 +75,8 @@ MAX_COUNT = 250  # Yahoo's hard limit per request
 DEFAULT_COUNT = 50
 DEFAULT_SORT = "market_cap"
 SCREEN_TTL_S = 600  # an identical screen is answered from the shared cache for 10 minutes
+TECH_MATCH_CAP = 1000  # matches of the other criteria whose technicals are checked (250 per request)
+TECH_CLOSES_CAP = 300  # of these, how many get daily closes loaded (20 per request)
 
 try:
     NET_TIMEOUT = float(os.environ.get("FINCEPT_YF_TIMEOUT", "20"))
@@ -141,7 +153,8 @@ FIELDS = [
     ("dividend_yield", "Fwd Dividend Yield %", "forward_dividend_yield", "forwardDividendYieldPercent",
      "Dividends", "pct", "Forward annual dividend / price, in percent."),
     ("dividend_ps", "Fwd Dividend / Share", "forward_dividend_per_share", "forwardDividendPerShare", "Dividends",
-     "per_share", "Forward annual dividend per share."),
+     "listing_per_share", "Forward annual dividend per share, in the listing's major currency (pounds for a pence "
+     "quote), also where the company reports in another."),
     ("dividend_growth_years", "Dividend Growth Streak (yrs)", "consecutive_years_of_dividend_growth_count",
      "consecutiveYearsOfDividendGrowthCount", "Dividends", "years", "Consecutive years of dividend growth."),
     # Profitability
@@ -248,6 +261,28 @@ FIELDS = [
 FIELD_BY_ID = {f[0]: f for f in FIELDS}
 FIELD_BY_YAHOO = {f[2]: f for f in FIELDS}
 CATEGORIES = list(dict.fromkeys(f[4] for f in FIELDS))
+
+# (id, label, needs, unit, description). Checked by this script, not by Yahoo (module docstring).
+TECH_FIELDS = [
+    ("vs_sma20_pct", "Price vs 20-Day Average %", "closes", "pct",
+     "How far the price is above (+) or below (-) the average of its last 20 daily closes."),
+    ("vs_sma50_pct", "Price vs 50-Day Average %", "quote", "pct",
+     "How far the price is above (+) or below (-) its 50-day average."),
+    ("vs_sma200_pct", "Price vs 200-Day Average %", "quote", "pct",
+     "How far the price is above (+) or below (-) its 200-day average."),
+    ("sma50_vs_sma200_pct", "50-Day vs 200-Day Average %", "quote", "pct",
+     "How far the 50-day average is above (+) or below (-) the 200-day average."),
+    ("rsi14", "RSI (14 Days)", "closes", "score",
+     "Relative strength index over 14 daily closes (Wilder), 0 to 100."),
+    ("from_52w_high_pct", "From 52W High %", "quote", "pct",
+     "Distance of the price from the highest price of the last 52 weeks: -10 = 10 % below it."),
+    ("from_52w_low_pct", "From 52W Low %", "quote", "pct",
+     "Distance of the price from the lowest price of the last 52 weeks: 10 = 10 % above it."),
+    ("rel_volume", "Volume vs 3M Average", "quote", "ratio",
+     "Volume of the current or last session / average daily volume of 3 months. Low until the session is over."),
+]
+TECH_BY_ID = {f[0]: f for f in TECH_FIELDS}
+TECH_CATEGORY = "Technical"
 
 # Always shown by the UI; their values come from the live quote, so they are never "extra" columns.
 BASE_COLUMNS = ("price", "change_pct", "volume", "market_cap", "pe")
@@ -433,13 +468,11 @@ PREDEFINED = [
 ]
 PREDEFINED_BY_ID = {p[0]: p for p in PREDEFINED}
 
-# Quote currencies expressed in a minor unit -> the major unit Yahoo uses for `marketCap`
-# (verified: HSBA.L GBp -> GBP, BHG.JO ZAc -> ZAR, CYBR.TA ILA -> ILS, KFH.KW KWF -> KWD).
-MINOR_TO_MAJOR = {"GBp": "GBP", "GBX": "GBP", "ZAc": "ZAR", "ZAC": "ZAR", "ILA": "ILS", "KWF": "KWD"}
-
 CRITERIA_NOTE = ("Criteria are evaluated by Yahoo on its screener snapshot; price, change %, volume, "
                  "market cap and P/E shown are the current (exchange-delayed) quote, so a row can sit "
-                 "slightly outside a price or % change bound.")
+                 "slightly outside a price or % change bound. A bound on an amount is compared with the bare "
+                 "number in each company's own currency: the one its price is quoted in (pence in London) for "
+                 "price and market cap, the one it reports in for figures of the accounts.")
 
 
 class ScreenerError(Exception):
@@ -546,27 +579,40 @@ def _resolve_field(name):
     return f
 
 
-def _numeric_clause(flt, index):
-    if not isinstance(flt, dict):
-        raise ScreenerError(f"Filter {index} must be an object with field, op and value")
-    f = _resolve_field(flt.get("field"))
+def _bound(flt, index, label):
+    """The operator and the one or two numbers of a filter."""
     op = _OP_ALIASES.get(str(flt.get("op", "")).strip().lower())
     if not op or op == "EQ":
-        raise ScreenerError(f"Filter {index} ({f[1]}): operator must be one of gt, gte, lt, lte, btwn")
+        raise ScreenerError(f"Filter {index} ({label}): operator must be one of gt, gte, lt, lte, btwn")
     value = flt.get("value")
     if op == "BTWN":
         if not isinstance(value, (list, tuple)) or len(value) != 2:
-            raise ScreenerError(f"Filter {index} ({f[1]}): 'between' needs two values [min, max]")
+            raise ScreenerError(f"Filter {index} ({label}): 'between' needs two values [min, max]")
         lo, hi = _num(value[0]), _num(value[1])
         if lo is None or hi is None:
-            raise ScreenerError(f"Filter {index} ({f[1]}): 'between' values must be numbers")
-        if lo > hi:
-            lo, hi = hi, lo
-        return f, {"operator": "BTWN", "operands": [f[2], lo, hi]}
+            raise ScreenerError(f"Filter {index} ({label}): 'between' values must be numbers")
+        return op, sorted((lo, hi))
     v = _num(value)
     if v is None:
-        raise ScreenerError(f"Filter {index} ({f[1]}): value must be a number")
-    return f, {"operator": op, "operands": [f[2], v]}
+        raise ScreenerError(f"Filter {index} ({label}): value must be a number")
+    return op, [v]
+
+
+def _numeric_clause(flt, index):
+    f = _resolve_field(flt.get("field"))
+    op, bounds = _bound(flt, index, f[1])
+    return f, {"operator": op, "operands": [f[2], *bounds]}
+
+
+def _technical_filters(criteria):
+    """[(field id, operator, bounds)] of the filters this script checks itself."""
+    out = []
+    filters = criteria.get("filters") if isinstance(criteria, dict) else None
+    for i, flt in enumerate(filters if isinstance(filters, list) else [], start=1):
+        f = TECH_BY_ID.get(str(flt.get("field") or "").strip()) if isinstance(flt, dict) else None
+        if f:
+            out.append((f[0], *_bound(flt, i, f[1])))
+    return out
 
 
 def build_custom_query(criteria):
@@ -620,13 +666,19 @@ def build_custom_query(criteria):
     if not isinstance(filters, list):
         raise ScreenerError("'filters' must be a list")
     for i, flt in enumerate(filters, start=1):
+        if not isinstance(flt, dict):
+            raise ScreenerError(f"Filter {i} must be an object with field, op and value")
+        if str(flt.get("field") or "").strip() in TECH_BY_ID:
+            continue  # not Yahoo's: _technical_filters()
         f, clause = _numeric_clause(flt, i)
         clauses.append(clause)
         if f[0] not in used:
             used.append(f[0])
 
     if not clauses:
-        raise ScreenerError("Add at least one criterion (a region, sector or numeric filter) before running.")
+        raise ScreenerError("Add at least one criterion (a region, sector or numeric filter) before running."
+                            + (" Technical filters are checked on the matches of the others."
+                               if _technical_filters(criteria) else ""))
     query = clauses[0] if len(clauses) == 1 else {"operator": "AND", "operands": clauses}
     return query, used
 
@@ -656,6 +708,12 @@ def _describe(node):
     return f"{label} {op.lower()} {', '.join(_fmt_val(v) for v in vals)}"
 
 
+def _describe_technical(filters):
+    sym = {"GT": ">", "GTE": ">=", "LT": "<", "LTE": "<="}
+    return [f"{TECH_BY_ID[fid][1]} " + (f"{_fmt_val(b[0])} to {_fmt_val(b[1])}" if op == "BTWN"
+                                        else f"{sym[op]} {_fmt_val(b[0])}") for fid, op, b in filters]
+
+
 def _fmt_val(v):
     n = _num(v)
     if n is None:
@@ -670,6 +728,7 @@ def _fmt_val(v):
 # ── Result assembly ──────────────────────────────────────────────────────────
 
 def _row_from_quote(q):
+    import fincept_yahoo as fy  # lazy, as in _session(); already loaded by the time rows exist
     cur = q.get("currency")
     return {
         "symbol": q.get("symbol"),
@@ -685,7 +744,8 @@ def _row_from_quote(q):
         "exchange": q.get("exchange"),
         "exchange_name": q.get("fullExchangeName") or q.get("exchange"),
         "currency": cur,
-        "market_cap_currency": MINOR_TO_MAJOR.get(cur, cur),
+        # Yahoo's marketCap is in the major unit (HSBA.L: price in GBp, market cap in GBP).
+        "market_cap_currency": fy.major_currency(cur)[0] or None,
         "financial_currency": q.get("financialCurrency"),
         "market_time": q.get("regularMarketTime"),
         "delay_min": q.get("exchangeDataDelayedBy"),
@@ -696,12 +756,135 @@ def _row_from_quote(q):
     }
 
 
+# ── Technicals ───────────────────────────────────────────────────────────────
+
+def _pct_over(value, base):
+    return (value / base - 1.0) * 100.0 if value and base and value > 0 and base > 0 else None
+
+
+def technicals_from_quote(q):
+    """What a match's own quote says about its trend; None where Yahoo sends no figure."""
+    price, high, low = (_num(q.get(k)) for k in ("regularMarketPrice", "fiftyTwoWeekHigh", "fiftyTwoWeekLow"))
+    sma50, sma200 = _num(q.get("fiftyDayAverage")), _num(q.get("twoHundredDayAverage"))
+    volume, usual = _num(q.get("regularMarketVolume")), _num(q.get("averageDailyVolume3Month"))
+    return {
+        "vs_sma50_pct": _pct_over(price, sma50),
+        "vs_sma200_pct": _pct_over(price, sma200),
+        "sma50_vs_sma200_pct": _pct_over(sma50, sma200),
+        "from_52w_high_pct": _pct_over(price, high),
+        "from_52w_low_pct": _pct_over(price, low),
+        "rel_volume": volume / usual if volume is not None and usual and usual > 0 else None,
+    }
+
+
+def rsi(closes, period=14):
+    """Wilder's RSI of the last close, None with fewer than period + 1 closes. A price that has not
+    moved at all is neither strong nor weak: 50."""
+    if len(closes) <= period:
+        return None
+    moves = [b - a for a, b in zip(closes, closes[1:])]
+    up = sum(m for m in moves[:period] if m > 0) / period
+    down = -sum(m for m in moves[:period] if m < 0) / period
+    for m in moves[period:]:
+        up = (up * (period - 1) + max(m, 0.0)) / period
+        down = (down * (period - 1) + max(-m, 0.0)) / period
+    return 50.0 if up + down == 0 else 100.0 * up / (up + down)
+
+
+def technicals_from_closes(closes):
+    """From daily closes, oldest first, the last one being the current price."""
+    closes = [c for c in closes or [] if c and c > 0]
+    average = sum(closes[-20:]) / 20.0 if len(closes) >= 20 else None
+    return {"vs_sma20_pct": _pct_over(closes[-1], average) if average else None, "rsi14": rsi(closes)}
+
+
+def _passes(value, op, bounds):
+    if value is None:
+        return False
+    return {"GT": value > bounds[0], "GTE": value >= bounds[0], "LT": value < bounds[0], "LTE": value <= bounds[0],
+            "BTWN": bounds[0] <= value <= bounds[-1]}[op]
+
+
+def _daily_closes(symbols):
+    """({symbol: closes of a year}, symbols whose request failed). 20 symbols per request."""
+    import fincept_yahoo as fy
+    out, failed = {}, []
+    for i in range(0, len(symbols), 20):
+        chunk = symbols[i:i + 20]
+        try:
+            out.update(fy.spark(chunk, "1y", "1d"))
+        except Exception as exc:
+            _log(f"closes of {len(chunk)} symbols failed: {type(exc).__name__}")
+            failed += chunk
+    return out, failed
+
+
+def scan_technicals(fetch_page, filters, sort_label):
+    """The matches that pass the technical `filters`, in the order of the screen.
+
+    fetch_page(size, offset) -> (quotes, total). Returns {"rows", "complete", "partial", "warnings", "fetched_at"}:
+    rows as _row_from_quote() plus the technical values in "fields"; "complete" says every match was checked,
+    "partial" that Yahoo left a request unanswered; "fetched_at" is when the check began."""
+    started = int(time.time())
+    on_quote = [f for f in filters if TECH_BY_ID[f[0]][2] == "quote"]
+    on_closes = [f for f in filters if TECH_BY_ID[f[0]][2] == "closes"]
+    warnings, rows, seen, failed = [], [], set(), []
+    checked = matched = unknown = 0
+    while checked < TECH_MATCH_CAP:
+        quotes, total = fetch_page(min(MAX_COUNT, TECH_MATCH_CAP - checked), checked)
+        matched = int(total) if isinstance(total, (int, float)) else checked + len(quotes)
+        if not quotes:
+            break
+        checked += len(quotes)
+        for q in quotes:
+            if not isinstance(q, dict) or not q.get("symbol") or q["symbol"] in seen:
+                continue
+            seen.add(q["symbol"])
+            values = technicals_from_quote(q)
+            if any(values[fid] is None for fid, _, _ in on_quote):
+                unknown += 1
+            elif all(_passes(values[fid], op, b) for fid, op, b in on_quote):
+                row = _row_from_quote(q)
+                row["fields"] = {fid: values[fid] for fid, _, _ in on_quote}
+                rows.append(row)
+        if checked >= matched:
+            break
+    complete = checked >= matched
+    if not complete:
+        warnings.append(f"The other criteria match {matched:,} companies; the technical filters were checked on the "
+                        f"first {checked:,} by {sort_label}.")
+    if on_closes and rows:
+        if len(rows) > TECH_CLOSES_CAP:
+            warnings.append(f"RSI and the 20-day average need daily closes: checked on the first {TECH_CLOSES_CAP} of "
+                            f"{len(rows):,} candidates by {sort_label}.")
+            rows, complete = rows[:TECH_CLOSES_CAP], False
+        closes, failed = _daily_closes([r["symbol"] for r in rows])
+        if failed:
+            complete = False
+            warnings.append(f"Yahoo did not send the daily closes of {len(failed)} companies; they are left out.")
+        kept = []
+        for row in rows:
+            values = technicals_from_closes(closes.get(row["symbol"]))
+            if any(values[fid] is None for fid, _, _ in on_closes):
+                unknown += row["symbol"] not in failed
+            elif all(_passes(values[fid], op, b) for fid, op, b in on_closes):
+                row["fields"].update({fid: values[fid] for fid, _, _ in on_closes})
+                kept.append(row)
+        rows = kept
+    if unknown:
+        warnings.append(f"{unknown} companies are left out because Yahoo has no such figure for them "
+                        "(a recent listing, no trading).")
+    return {"rows": rows, "complete": complete, "partial": bool(failed), "warnings": warnings, "fetched_at": started}
+
+
 def _records_for(session, symbols, columns):
     """Ticker -> records-format row (sector, industry, beta + the columns' fields), one Yahoo call."""
     if not symbols:
         return {}
     include = ["ticker", "sector", "industry", "beta", "peratio.lasttwelvemonths"]
     for col in columns:
+        if col["field"] not in FIELD_BY_ID:
+            continue  # a technical: not Yahoo's
         yahoo = FIELD_BY_ID[col["field"]][2]
         if yahoo not in include:
             include.append(yahoo)
@@ -713,8 +896,7 @@ def _records_for(session, symbols, columns):
     return {r.get("ticker"): r for r in (res.get("records") or []) if isinstance(r, dict)}
 
 
-def _assemble(session, kind, quotes, total, offset, columns, sort_field, sort_asc, meta):
-    rows = [_row_from_quote(q) for q in quotes if isinstance(q, dict) and q.get("symbol")]
+def _assemble(session, kind, rows, total, offset, columns, sort_field, sort_asc, meta):
     warnings = list(meta.pop("warnings", []))
     symbols = [r["symbol"] for r in rows]
     records_failed = False
@@ -734,7 +916,8 @@ def _assemble(session, kind, quotes, total, offset, columns, sort_field, sort_as
         if row["pe"] is None:  # the quote omits trailingPE for some listings; fall back to the snapshot's
             row["pe"] = _num(rec.get("peRatioLtm"))
         for col in columns:
-            row["fields"][col["id"]] = _num(rec.get(FIELD_BY_ID[col["field"]][3]))
+            if col["field"] in FIELD_BY_ID:
+                row["fields"][col["id"]] = _num(rec.get(FIELD_BY_ID[col["field"]][3]))
     if records and len(records) < len(rows):
         warnings.append(f"Yahoo returned fundamentals for {len(records)} of {len(rows)} rows.")
 
@@ -754,6 +937,7 @@ def _assemble(session, kind, quotes, total, offset, columns, sort_field, sort_as
         "max_delay_min": max(delays) if delays else None,
         "fetched_at": int(time.time()),
         "criteria_note": CRITERIA_NOTE,
+        "complete": True,  # `total` counts every match
         "warnings": warnings,
     }
     out.update(meta)
@@ -762,25 +946,36 @@ def _assemble(session, kind, quotes, total, offset, columns, sort_field, sort_as
     return out
 
 
-def _cached_screen(kind, request, run):
+def _max_age(fresh_since):
+    """How old a kept answer may be, in seconds. `fresh_since` (epoch seconds): nothing from before that moment,
+    when somebody asked for new figures."""
+    return SCREEN_TTL_S if fresh_since is None else max(0.0, min(SCREEN_TTL_S, time.time() - fresh_since))
+
+
+def _cached_screen(kind, request, run, fresh_since=None):
     """run() at most once per SCREEN_TTL_S for an identical `request`, shared by every process
-    (fincept_yahoo's JSON cache). A run whose records lookup failed is kept a minute only; when
-    Yahoo does not answer (network / rate limit), an older answer is returned with a warning."""
+    (fincept_yahoo's JSON cache), or again when what is kept is from before `fresh_since`. A run whose
+    records lookup failed is kept a minute only; when Yahoo does not answer (network / rate limit), an
+    older answer is returned with a warning."""
     import fincept_yahoo as fy
 
     key = kind + "-" + hashlib.sha1(json.dumps(request, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
     def fetch():
         res = run()
+        # A page cut from an earlier check of the matches is as old as that check, and is kept no longer.
+        keep = SCREEN_TTL_S - max(0.0, time.time() - res["fetched_at"])
         if res.pop("_records_failed", False):
-            return fy.Partial(res, 60)
-        return res
+            keep = min(keep, 60)
+        return res if keep > SCREEN_TTL_S - 5 else fy.Partial(res, max(1.0, keep))
 
-    out = dict(fy.cached("screen", key, fetch, max_age=SCREEN_TTL_S))
+    out = dict(fy.cached("screen", key, fetch, max_age=_max_age(fresh_since)))
     out.pop("_records_failed", None)
     fetched = out.get("fetched_at")
-    if isinstance(fetched, (int, float)) and time.time() - fetched > SCREEN_TTL_S + 5:
+    if isinstance(fetched, (int, float)) and (time.time() - fetched > SCREEN_TTL_S + 5 or
+                                              (fresh_since is not None and fetched < int(fresh_since))):
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(fetched))
+        out["stale"] = True
         out["warnings"] = list(out.get("warnings") or []) + [
             f"Yahoo Finance did not answer; showing this screen as fetched at {when}."]
     return out
@@ -815,19 +1010,52 @@ def _extra_columns(field_ids, sort_field_id):
     return cols
 
 
-def run_custom(criteria, count, sort_field, sort_asc, offset):
+def run_custom(criteria, count, sort_field, sort_asc, offset, fresh_since=None):
     query, used = build_custom_query(criteria)
+    if str(sort_field or "").strip() in TECH_BY_ID:
+        raise ScreenerError(f"Yahoo cannot sort by {TECH_BY_ID[str(sort_field).strip()][1]}: "
+                            "sort the table by its column instead.")
     sort_f = _resolve_field(sort_field or DEFAULT_SORT)
+    technical = _technical_filters(criteria)
     session = _session()
-    body = {
-        "offset": offset, "size": count, "sortField": sort_f[2], "sortType": "ASC" if sort_asc else "DESC",
-        "quoteType": "EQUITY", "query": query, "userId": "", "userIdType": "guid",
-    }
-    _log(f"custom screen: {json.dumps(query)[:400]} sort={sort_f[2]} asc={sort_asc} count={count} offset={offset}")
-    res = _post(session, body, records=False, what="screen")
+
+    def page(size, start):
+        body = {
+            "offset": start, "size": size, "sortField": sort_f[2], "sortType": "ASC" if sort_asc else "DESC",
+            "quoteType": "EQUITY", "query": query, "userId": "", "userIdType": "guid",
+        }
+        res = _post(session, body, records=False, what="screen")
+        return [q for q in res.get("quotes") or [] if isinstance(q, dict) and q.get("symbol")], res.get("total")
+
+    _log(f"custom screen: {json.dumps(query)[:400]} sort={sort_f[2]} asc={sort_asc} count={count} offset={offset} "
+         f"technical={technical}")
+    columns = _extra_columns(used, sort_f[0])
     meta = {"screen_id": None, "title": "Custom screen", "description": "", "criteria_text": _describe(query)}
-    return _assemble(session, "custom", res.get("quotes") or [], res.get("total"), offset,
-                     _extra_columns(used, sort_f[0]), sort_f[0], sort_asc, meta)
+    if not technical:
+        quotes, total = page(count, offset)
+        rows = [_row_from_quote(q) for q in quotes]
+    else:
+        import fincept_yahoo as fy
+        # Every page of the result is cut from one check of all the matches.
+        key = "tech-" + hashlib.sha1(json.dumps([query, technical, sort_f[2], bool(sort_asc)],
+                                                sort_keys=True).encode("utf-8")).hexdigest()
+
+        def scan():
+            res = scan_technicals(page, technical, sort_f[1])
+            return fy.Partial(res, 60) if res["partial"] else res  # what is missing is asked for again soon
+
+        found = fy.cached("screen", key, scan, max_age=_max_age(fresh_since), stale_on_error=False)
+        total = len(found["rows"])
+        rows = [dict(r, fields=dict(r["fields"])) for r in found["rows"][offset:offset + count]]
+        for fid in dict.fromkeys(f[0] for f in technical):
+            t = TECH_BY_ID[fid]
+            columns.append({"id": fid, "field": fid, "label": t[1], "unit": t[3], "description": t[4]})
+        meta["criteria_text"] = " AND ".join([meta["criteria_text"], *_describe_technical(technical)])
+        meta["complete"] = found["complete"]
+        meta["warnings"] = list(found["warnings"])
+        if found.get("fetched_at"):
+            meta["fetched_at"] = found["fetched_at"]
+    return _assemble(session, "custom", rows, total, offset, columns, sort_f[0], sort_asc, meta)
 
 
 def run_predefined(screen_id, count, offset):
@@ -872,22 +1100,28 @@ def run_predefined(screen_id, count, offset):
         "criteria_text": _describe(query) if query else "",
         "warnings": warnings,
     }
-    return _assemble(session, "predefined", quotes, total, offset, _extra_columns(crit_fields, sort_id), sort_id,
+    rows = [_row_from_quote(q) for q in quotes if isinstance(q, dict) and q.get("symbol")]
+    return _assemble(session, "predefined", rows, total, offset, _extra_columns(crit_fields, sort_id), sort_id,
                      sort_asc, meta)
 
 
 def cmd_fields():
     def unit_label(unit):
         return {"pct": "%", "ratio": "x", "price": "quote ccy", "mcap": "quote ccy", "money": "reporting ccy",
-                "per_share": "reporting ccy / share", "shares": "shares", "days": "days", "years": "years",
+                "per_share": "reporting ccy / share", "listing_per_share": "listing ccy / share",
+                "shares": "shares", "days": "days", "years": "years",
                 "score": ""}.get(unit, "")
 
     return {
         "source": SOURCE,
         "operators": OPERATORS,
-        "categories": CATEGORIES,
+        "categories": [*CATEGORIES, TECH_CATEGORY],
         "fields": [{"id": f[0], "label": f[1], "yahoo": f[2], "category": f[4], "unit": f[5],
-                    "unit_label": unit_label(f[5]), "description": f[6]} for f in FIELDS],
+                    "unit_label": unit_label(f[5]), "description": f[6]} for f in FIELDS]
+                  # Filters only: Yahoo cannot sort by them.
+                  + [{"id": f[0], "label": f[1], "category": TECH_CATEGORY, "unit": f[3], "sortable": False,
+                      "unit_label": unit_label(f[3]), "description": f[4]} for f in TECH_FIELDS],
+        "technical_caps": {"matches": TECH_MATCH_CAP, "closes": TECH_CLOSES_CAP},
         "base_columns": list(BASE_COLUMNS),
         "default_sort": DEFAULT_SORT,
         "default_count": DEFAULT_COUNT,
@@ -921,9 +1155,22 @@ def _arg(argv, i):
     return argv[i].strip() if len(argv) > i and argv[i] and argv[i].strip() else None
 
 
+def _fresh_since(value):
+    """Epoch seconds before which no kept answer will do, or None: one of the last SCREEN_TTL_S will."""
+    if value is None:
+        return None
+    try:
+        since = float(value)  # text on the command line, a number in the criteria document
+    except (TypeError, ValueError):
+        since = math.nan
+    if not since > 0 or math.isinf(since):
+        raise ScreenerError(f"fresh_since must be a time in epoch seconds, got '{value}'")
+    return since
+
+
 def main(argv):
     if not argv:
-        raise ScreenerError("Usage: screener_data.py predefined <id> [count] [offset] | "
+        raise ScreenerError("Usage: screener_data.py predefined <id> [count] [offset] [fresh_since] | "
                             "custom <criteria-json|-> [count] [sort_field] [asc|desc] [offset] | fields")
     cmd = argv[0]
     if cmd == "fields":
@@ -931,11 +1178,11 @@ def main(argv):
     if cmd == "predefined":
         screen_id = _arg(argv, 1)
         if not screen_id:
-            raise ScreenerError("Usage: screener_data.py predefined <screen_id> [count] [offset]")
+            raise ScreenerError("Usage: screener_data.py predefined <screen_id> [count] [offset] [fresh_since]")
         count = _int_arg(_arg(argv, 2) or DEFAULT_COUNT, "count", 1, MAX_COUNT)
         offset = _int_arg(_arg(argv, 3) or 0, "offset", 0, 100_000)
         return _cached_screen("predefined", {"id": screen_id, "count": count, "offset": offset},
-                              lambda: run_predefined(screen_id, count, offset))
+                              lambda: run_predefined(screen_id, count, offset), _fresh_since(_arg(argv, 4)))
     if cmd == "custom":
         if _arg(argv, 1) is None:
             raise ScreenerError("Usage: screener_data.py custom <criteria-json|-> [count] [sort_field] "
@@ -951,10 +1198,12 @@ def main(argv):
         else:
             sort_asc = bool(criteria.get("sort_asc", False))
         offset = _int_arg(_arg(argv, 5) or criteria.get("offset", 0), "offset", 0, 100_000)
+        fresh_since = _fresh_since(criteria.get("fresh_since"))
         request = {"criteria": {k: v for k, v in criteria.items()
-                                if k not in ("count", "offset", "sort_field", "sort_asc")},
+                                if k not in ("count", "offset", "sort_field", "sort_asc", "fresh_since")},
                    "count": count, "sort_field": sort_field, "sort_asc": sort_asc, "offset": offset}
-        return _cached_screen("custom", request, lambda: run_custom(criteria, count, sort_field, sort_asc, offset))
+        return _cached_screen("custom", request,
+                              lambda: run_custom(criteria, count, sort_field, sort_asc, offset, fresh_since), fresh_since)
     raise ScreenerError(f"Unknown command '{cmd}'. Use predefined, custom or fields.")
 
 

@@ -7,6 +7,7 @@
 
 #include <QDateTime>
 #include <QJsonDocument>
+#include <QMetaObject>
 #include <QPointer>
 #include <QRegularExpression>
 
@@ -17,6 +18,7 @@ namespace {
 constexpr const char* kSecFilingsServiceTag = "SecFilingsService";
 constexpr const char* kSecSvcScript = "fincept_mcp/edgar/main.py";
 constexpr int kSecSvcLkgTtlSec = 30 * 24 * 3600; // last-known-good copy shown while refreshing
+constexpr int kSecSvcDocumentsKept = 8;          // a long annual report is a few megabytes
 
 QString sec_svc_section_tag(SecSection s) {
     switch (s) {
@@ -186,6 +188,37 @@ void SecFilingsService::fetch(const QString& symbol, SecSection section, bool fo
                    d.fetched_at_ms = now;
                    emit section_loaded(d);
                });
+}
+
+QString SecFilingsService::read_document(const QString& url, const QString& form, const QString& old_url) {
+    const QString key = old_url.isEmpty() ? url : url + QLatin1Char('|') + old_url;
+    if (documents_.contains(key)) {
+        // Queued like every other answer: the caller stores the key first.
+        QMetaObject::invokeMethod(
+            this,
+            [this, key]() {
+                if (documents_.contains(key))
+                    emit document_ready(key, documents_.value(key));
+            },
+            Qt::QueuedConnection);
+        return key;
+    }
+    const QStringList argv = old_url.isEmpty() ? QStringList{QStringLiteral("research_document"), url, form}
+                                               : QStringList{QStringLiteral("research_compare"), url, old_url, form};
+    run_shared(key, argv, [this, key](bool ok, const QJsonObject& payload, const QString& error) {
+        if (!ok) {
+            LOG_WARN(kSecFilingsServiceTag, logf("SEC document could not be read", {{"error", error}}));
+            emit document_failed(key, error);
+            return;
+        }
+        const QJsonObject data = payload.value(QStringLiteral("data")).toObject();
+        documents_.insert(key, data);
+        documents_order_.append(key);
+        while (documents_order_.size() > kSecSvcDocumentsKept)
+            documents_.remove(documents_order_.takeFirst());
+        emit document_ready(key, data);
+    });
+    return key;
 }
 
 void SecFilingsService::run_shared(const QString& key, const QStringList& argv, CommandCallback done) {

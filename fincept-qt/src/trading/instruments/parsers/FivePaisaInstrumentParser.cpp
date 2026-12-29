@@ -43,87 +43,36 @@ QString canon_exchange(const QString& exch, const QString& exch_type) {
 
 QVector<Instrument> parse_fivepaisa(const QByteArray& payload) {
     QVector<Instrument> out;
-    if (payload.isEmpty())
-        return out;
-
-    const QString text = QString::fromUtf8(payload);
-    const QList<QStringView> lines = QStringView(text).split(u'\n');
-    if (lines.isEmpty())
-        return out;
-
-    const QHash<QString, int> idx = csv::header_index(lines.first());
-    for (int i = 1; i < lines.size(); ++i) {
-        const QString line = lines[i].trimmed().toString();
-        if (line.isEmpty())
-            continue;
-        // FullName may contain commas — always use the quoting-aware splitter.
-        const QStringList row = csv::split_csv_line(line);
-
-        const QString token = csv::field(row, idx, "ScripCode");
-        if (token.isEmpty() || token.toLongLong() == 0)
-            continue;
-
-        const QString rawExch = csv::field(row, idx, "Exch");
-        const QString rawExchType = csv::field(row, idx, "ExchType");
-        QString canonExch = canon_exchange(rawExch, rawExchType);
-        if (canonExch.isEmpty())
-            continue;
-
-        const QString brsym = csv::field(row, idx, "Name").toUpper();
-        const QString fullName = csv::field(row, idx, "FullName");
-        QString symbolRoot = csv::field(row, idx, "SymbolRoot");
-        QString underlyingName = symbolRoot.isEmpty() ? (fullName.isEmpty() ? brsym : fullName) : symbolRoot;
-
-        // INDEX override: pseudo-scrip codes above 999900 are indices.
-        const qint64 scripCode = token.toLongLong();
-        const QString eUp = rawExch.trimmed().toUpper();
-        const QString tUp = rawExchType.trimmed().toUpper();
-        if (eUp == "N" && tUp == "C" && scripCode > 999900)
-            canonExch = "NSE_INDEX";
-        else if (eUp == "B" && tUp == "C" && scripCode > 999900)
-            canonExch = "BSE_INDEX";
-
-        const bool is_index = (canonExch == "NSE_INDEX" || canonExch == "BSE_INDEX");
-        const bool is_deriv = (canonExch == "NFO" || canonExch == "BFO" || canonExch == "CDS" || canonExch == "BCD" ||
-                               canonExch == "MCX");
-
-        InstrumentType t;
-        if (is_index)
-            t = InstrumentType::INDEX;
-        else if (is_deriv) {
-            if (brsym.endsWith("CE"))
-                t = InstrumentType::CE;
-            else if (brsym.endsWith("PE"))
-                t = InstrumentType::PE;
-            else
-                t = InstrumentType::FUT;
-        } else
-            t = InstrumentType::EQ;
-
+    csv::for_each_row(payload, [&out](const csv::Row& row) {
+        const QString exch = canon_exchange(row.text("Exch"), row.text("ExchType"));
         Instrument inst;
         inst.broker_id = "fivepaisa";
-        inst.instrument_token = token.toLongLong();
+        inst.instrument_token = row.text("ScripCode").toLongLong();
         inst.exchange_token = inst.instrument_token;
-        inst.brsymbol = brsym;
-        inst.name = underlyingName.toUpper();
-        inst.brexchange = canonExch;
-        inst.instrument_type = t;
-        inst.exchange = norm::normalise_exchange(canonExch, t);
-        inst.strike = csv::field(row, idx, "StrikeRate").toDouble();
-        inst.lot_size = qMax(1, csv::field(row, idx, "LotSize").toInt());
-        const double tick = csv::field(row, idx, "TickSize").toDouble();
+        inst.brsymbol = row.text("Name").toUpper();
+        if (exch.isEmpty() || inst.instrument_token <= 0 || inst.brsymbol.isEmpty())
+            return;
+        inst.lot_size = qMax(1, row.text("LotSize").toInt());
+        const double tick = row.number("TickSize");
         inst.tick_size = tick > 0.0 ? tick : 0.05;
 
-        const QString exp_nd = norm::expiry_to_nodash(csv::field(row, idx, "Expiry"));
-        inst.expiry = norm::nodash_to_display(exp_nd);
-
-        const QString fallback = (t == InstrumentType::EQ) ? brsym : underlyingName;
-        inst.symbol = norm::synthesize_symbol(inst.name, t, exp_nd, inst.strike, fallback);
-        if (inst.symbol.isEmpty())
-            continue;
+        if (exch != "NSE" && exch != "BSE") {
+            inst.instrument_type = norm::contract_type(row.text("ScripType"));
+            if (inst.instrument_type != InstrumentType::FUT)
+                inst.strike = row.number("StrikeRate");
+            inst.name = row.text("SymbolRoot").toUpper();
+            norm::complete(inst, exch, norm::expiry_date(row.text("Expiry")));
+        } else if (inst.instrument_token > 999900) { // codes no share has
+            inst.instrument_type = InstrumentType::INDEX;
+            inst.name = inst.brsymbol;
+            norm::complete(inst, exch, {}, inst.brsymbol);
+        } else {
+            inst.name = row.text("FullName").toUpper();
+            norm::complete_cash(inst, exch, inst.brsymbol, row.text("Series"));
+        }
+        inst.brexchange = inst.exchange;
         out.append(inst);
-    }
-
+    });
     LOG_DEBUG("FivePaisaSource", QString("Parsed %1 FivePaisa instruments").arg(out.size()));
     return out;
 }

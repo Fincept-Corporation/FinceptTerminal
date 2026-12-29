@@ -10,7 +10,7 @@ class PagerDutyProvider final : public BaseProvider {
     QString icon() const override { return ""; }
     bool is_configured() const override { return !routing_key_.isEmpty(); }
 
-    void send(const NotificationRequest& req, std::function<void(bool, QString)> cb) override;
+    void send(const NotificationRequest& req, DeliveryCallback cb) override;
 
   protected:
     void load_fields(SettingsRepository& r, const QString& cat) override;

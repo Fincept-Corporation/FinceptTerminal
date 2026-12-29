@@ -255,6 +255,10 @@ void SurfaceAnalyticsScreen::retranslateUi() {
         btn_table_->setText(tr("TABLE"));
     if (btn_line_)
         btn_line_->setText(tr("LINE"));
+    if (btn_read_) {
+        btn_read_->setText(tr("READ"));
+        btn_read_->setToolTip(tr("What this surface says"));
+    }
     update_source_banner();
 }
 
@@ -266,12 +270,15 @@ QVariantMap SurfaceAnalyticsScreen::save_state() const {
         {"chart", static_cast<int>(active_chart_)},
         {"view_mode", static_cast<int>(view_mode_)},
     };
+    if (us_options_ok_)
+        s["us_options"] = true;
     if (control_panel_) {
         const auto& cs = control_panel_->state();
         s["symbol"] = cs.symbol;
         s["dataset"] = cs.dataset;
         s["start_date"] = cs.start_date.toString(Qt::ISODate);
         s["end_date"] = cs.end_date.toString(Qt::ISODate);
+        s["saved_on"] = QDate::currentDate().toString(Qt::ISODate);
         s["strike_window_pct"] = cs.strike_window_pct;
         s["dte_min"] = cs.dte_min;
         s["dte_max"] = cs.dte_max;
@@ -282,6 +289,7 @@ QVariantMap SurfaceAnalyticsScreen::save_state() const {
 }
 
 void SurfaceAnalyticsScreen::restore_state(const QVariantMap& state) {
+    us_options_ok_ = us_options_ok_ || state.value("us_options").toBool();
     const int cat = state.value("category", 0).toInt();
     if (cat != active_category_)
         on_category_clicked(cat);
@@ -307,7 +315,7 @@ void SurfaceAnalyticsScreen::restore_state(const QVariantMap& state) {
         SurfaceControlsState cs = control_panel_->state();
         // The remembered underlying; a caret index from older sessions ("^SPX") is the
         // plain root the option sources list ("SPX").
-        cs.symbol = surface_us_chain_symbol(state.value("symbol", cs.symbol).toString());
+        cs.symbol = surface_chain_symbol(state.value("symbol", cs.symbol).toString());
         cs.dataset = state.value("dataset", cs.dataset).toString();
         QString sd = state.value("start_date").toString();
         QString ed = state.value("end_date").toString();
@@ -315,6 +323,15 @@ void SurfaceAnalyticsScreen::restore_state(const QVariantMap& state) {
             cs.start_date = QDate::fromString(sd, Qt::ISODate);
         if (!ed.isEmpty())
             cs.end_date = QDate::fromString(ed, Qt::ISODate);
+        // A range that ran up to the latest data when it was saved still does: its length is
+        // remembered, not last week's session.
+        const QDate saved_on = QDate::fromString(state.value("saved_on").toString(), Qt::ISODate);
+        if (cs.start_date.isValid() && cs.end_date.isValid() &&
+            (!saved_on.isValid() || cs.end_date.daysTo(saved_on) <= 4)) {
+            const qint64 length = cs.start_date.daysTo(cs.end_date);
+            cs.end_date = QDate::currentDate().addDays(-1);
+            cs.start_date = cs.end_date.addDays(-length);
+        }
         cs.strike_window_pct = state.value("strike_window_pct", cs.strike_window_pct).toInt();
         cs.dte_min = state.value("dte_min", cs.dte_min).toInt();
         cs.dte_max = state.value("dte_max", cs.dte_max).toInt();
@@ -337,7 +354,7 @@ void SurfaceAnalyticsScreen::on_group_symbol_changed(const fincept::SymbolRef& r
     // happen via on_control_symbol_changed.
     SurfaceControlsState cs = control_panel_->state();
     // A linked Yahoo index ("^GSPC") is the option root the surfaces take ("SPX").
-    const QString linked = surface_us_chain_symbol(ref.symbol);
+    const QString linked = surface_chain_symbol(ref.symbol);
     if (linked.isEmpty() || cs.symbol.compare(linked, Qt::CaseInsensitive) == 0)
         return;
     cs.symbol = linked;
@@ -358,7 +375,8 @@ fincept::SymbolRef SurfaceAnalyticsScreen::current_symbol() const {
         fincept::SymbolRef ref;
         ref.symbol = surface_link_symbol(s);
         ref.asset_class = QStringLiteral("index");
-        ref.exchange = QStringLiteral("US");
+        if (fincept::services::options::ExchangeOptionsService::instance().country_of(s).isEmpty())
+            ref.exchange = QStringLiteral("US");
         return ref;
     }
     return fincept::SymbolRef::equity(s);

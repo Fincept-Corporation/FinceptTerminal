@@ -294,7 +294,7 @@ void PaperBlotterPanel::refresh() {
                 set_cell(positions_, r, 5, fmt::number(p.entry_price, 2), QColor(), true);
                 set_cell(positions_, r, 6, fmt::number(p.current_price, 2), QColor(), true);
                 set_cell(positions_, r, 7, fmt::signed_money(p.unrealized_pnl, acct.ccy), pc, true);
-                const double notional = p.entry_price * p.quantity;
+                const double notional = p.cost();
                 const double pct = notional != 0.0 ? (p.unrealized_pnl / notional) * 100.0 : 0.0;
                 set_cell(positions_, r, 8, fmt::pct(pct, 2), pc, true);
 

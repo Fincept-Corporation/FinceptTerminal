@@ -19,7 +19,7 @@ import reference as ref  # noqa: E402
 from base.base_provider import json_response  # noqa: E402
 from base.contract import validate_envelope  # noqa: E402
 from base.price_store import PriceStore  # noqa: E402
-from helpers import FakeYahoo, yahoo_layout  # noqa: E402
+from helpers import FakeYahoo, flat_bars_per_window, yahoo_layout  # noqa: E402
 
 import vbt_engine as E  # noqa: E402
 import vbt_evaluate as VE  # noqa: E402
@@ -290,6 +290,17 @@ def test_t8_walk_forward_tiles_and_degradation():
     assert 'warm-up' in short['error'] or 'too few' in short['error']
 
 
+@pytest.mark.parametrize('fill', ['next_open', 'next_close', 'same_close'])
+@pytest.mark.parametrize('period', [150, 'yearly'])
+def test_walk_forward_windows_of_a_rebalance_start_invested(fill, period):
+    """A test window used to sit in cash until the next rebalance date (whole windows with a 150-bar or yearly
+    schedule): it trades the target decided before it on its first bar."""
+    d = call('walk_forward', req('rebalance_periodic', {}, symbols=('SPY', 'QQQ'), start='2020-01-01', fillTiming=fill,
+                                 paramRanges={'rebalancePeriod': [period]}, wfSplits=4, wfTrainRatio=0.6))['data']
+    flat = flat_bars_per_window(d)
+    assert len(flat) == 4 and max(flat) <= 3, flat        # 2-3: the first bar and unchanged closes
+
+
 # ── T9: degenerate inputs are flagged; zero trades are null, not 0 ───────────
 
 def test_t9_warnings_and_zero_trades():
@@ -477,6 +488,27 @@ def test_labels_splits_generators():
     a = call('generate_signals', dict(base, generatorType='RPROBX', params={'entry_prob': 0.05, 'exit_prob': 0.1}))
     b = call('generate_signals', dict(base, generatorType='RPROBX', params={'entry_prob': 0.05, 'exit_prob': 0.1}))
     assert a['data']['entries'] == b['data']['entries'] and a['data']['seed'] == 42
+
+
+def test_ohlc_stops_ignore_the_entry_bars_own_range():
+    """The entry is at the close: that bar's high and low were traded before it."""
+    import vbt_signals as SG
+    idx = pd.bdate_range('2024-01-01', periods=4)
+    o, c = pd.Series(100.0, index=idx), pd.Series(100.0, index=idx)
+    h, lo = pd.Series([120, 101, 101, 101.0], index=idx), pd.Series([80, 99, 99, 90.0], index=idx)
+    e = pd.Series([True, False, False, False], index=idx)
+    exits, kind = SG.OHLCSTX(o, h, lo, c, e, stop_loss=0.05, take_profit=0.05)
+    assert exits.tolist() == [False, False, False, True] and kind.iloc[3] == 'sl'
+    # trailing: the peak starts at the entry price, not at the entry bar's earlier high of 120
+    exits, kind = SG.OHLCSTCX(o, h, lo, c, e, trailing_stop=0.05)
+    assert exits.tolist() == [False, False, False, True] and kind.iloc[3] == 'ts'
+
+
+def test_average_recovery_skips_an_open_drawdown():
+    import vbt_generic as G
+    d = G.Drawdowns.from_ts(pd.Series([100, 80, 100, 90, 100, 95, 70.0], index=pd.bdate_range('2024-01-01', periods=7)))
+    assert d.count == 3 and d.recovery_return() == pytest.approx([0.25, 1 / 9])
+    assert d.avg_recovery_return() == pytest.approx((0.25 + 1 / 9) / 2)
 
 
 # ── cancel (exit code 3 + the cancelled envelope) ────────────────────────────

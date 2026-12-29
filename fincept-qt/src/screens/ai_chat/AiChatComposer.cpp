@@ -14,8 +14,7 @@
 #include "core/config/AppConfig.h"
 #include "core/instrument/Instrument.h"
 #include "screens/ai_chat/AiChatStyle.h"
-#include "storage/repositories/PortfolioRepository.h"
-#include "storage/repositories/WatchlistRepository.h"
+#include "screens/ai_chat/AttachmentMenu.h"
 #include "ui/theme/ThemeManager.h"
 #include "ui/widgets/FlowLayout.h"
 #include "ui/widgets/MnemonicText.h"
@@ -106,15 +105,6 @@ bool cp_inside(const QWidget* root, const QWidget* w) {
     return false;
 }
 
-bool cp_is_image(const QString& suffix) {
-    static const QStringList kImages = {
-        QStringLiteral("png"),  QStringLiteral("jpg"),  QStringLiteral("jpeg"), QStringLiteral("gif"),
-        QStringLiteral("bmp"),  QStringLiteral("webp"), QStringLiteral("tif"),  QStringLiteral("tiff"),
-        QStringLiteral("heic"), QStringLiteral("heif"), QStringLiteral("ico"),  QStringLiteral("svg"),
-        QStringLiteral("avif")};
-    return kImages.contains(suffix.toLower());
-}
-
 QString cp_glyph(Attachment::Kind kind) {
     switch (kind) {
         case Attachment::Kind::Symbol:
@@ -123,9 +113,12 @@ QString cp_glyph(Attachment::Kind kind) {
             return QStringLiteral("▦");
         case Attachment::Kind::Watchlist:
             return QStringLiteral("≡");
+        case Attachment::Kind::Screen:
+            return QStringLiteral("▥");
         case Attachment::Kind::Image:
             return QStringLiteral("▣");
         case Attachment::Kind::File:
+        case Attachment::Kind::Pdf:
             break;
     }
     return QStringLiteral("▤");
@@ -135,7 +128,7 @@ QString cp_size(qint64 bytes) {
     const QLocale loc;
     if (bytes < 1024)
         return AicComposer::tr("%1 B").arg(loc.toString(bytes));
-    if (bytes < 1024 * 1024)
+    if (bytes < 1024LL * 1024)
         return AicComposer::tr("%1 KB").arg(loc.toString(double(bytes) / 1024.0, 'f', 0));
     return AicComposer::tr("%1 MB").arg(loc.toString(double(bytes) / (1024.0 * 1024.0), 'f', 1));
 }
@@ -154,41 +147,6 @@ QString cp_tip(const QString& plain) {
 QString cp_preview(const QString& text) {
     constexpr int kMax = 400;
     return text.size() > kMax ? text.left(kMax).trimmed() + QStringLiteral("…") : text;
-}
-
-/// A menu of the user's portfolios or watchlists under `anchor` (small reads, only when asked).
-void cp_reference_menu(QWidget* anchor, bool portfolios, const std::function<void(const Attachment&)>& chosen) {
-    auto* menu = new QMenu(anchor);
-    menu->setAttribute(Qt::WA_DeleteOnClose);
-    menu->setStyleSheet(style::menu_sheet());
-    auto add_ref = [menu, chosen](Attachment::Kind kind, const QString& name, const QString& id) {
-        Attachment a;
-        a.kind = kind;
-        a.name = name;
-        a.ref = id;
-        QObject::connect(menu->addAction(ui::literal_ampersands(name)), &QAction::triggered, menu,
-                         [chosen, a]() { chosen(a); });
-    };
-    if (portfolios) {
-        const auto r = PortfolioRepository::instance().list_portfolios();
-        if (r.is_err())
-            menu->addAction(AicComposer::tr("Could not read the portfolios"))->setEnabled(false);
-        else if (r.value().isEmpty())
-            menu->addAction(AicComposer::tr("No portfolios yet"))->setEnabled(false);
-        else
-            for (const auto& pf : r.value())
-                add_ref(Attachment::Kind::Portfolio, pf.name, pf.id);
-    } else {
-        const auto r = WatchlistRepository::instance().list_all();
-        if (r.is_err())
-            menu->addAction(AicComposer::tr("Could not read the watchlists"))->setEnabled(false);
-        else if (r.value().isEmpty())
-            menu->addAction(AicComposer::tr("No watchlists yet"))->setEnabled(false);
-        else
-            for (const auto& wl : r.value())
-                add_ref(Attachment::Kind::Watchlist, wl.name, wl.id);
-    }
-    menu->popup(anchor->mapToGlobal(QPoint(0, anchor->height())));
 }
 
 } // namespace
@@ -286,11 +244,7 @@ class AicComposerEdit : public QPlainTextEdit {
                     continue;
                 local = true;
                 const QFileInfo fi(url.toLocalFile()); // metadata only
-                if (!fi.isFile())
-                    continue; // folders are not attached
-                if (cp_is_image(fi.suffix()))
-                    emit owner_->image_rejected(fi.fileName());
-                else
+                if (fi.isFile())                       // folders are not attached
                     files.append(fi.absoluteFilePath());
             }
             if (local) {
@@ -300,7 +254,7 @@ class AicComposerEdit : public QPlainTextEdit {
             }
         }
         if (!source->hasText() && source->hasImage()) {
-            emit owner_->image_rejected(AicComposer::tr("pasted image"));
+            emit owner_->picture_pasted(qvariant_cast<QImage>(source->imageData()));
             return;
         }
         if (!source->hasText() && source->hasUrls()) {
@@ -411,7 +365,7 @@ AicComposer::AicComposer(QWidget* parent) : QFrame(parent) {
     bottom->addWidget(send_btn_);
     vl->addLayout(bottom);
 
-    connect(attach_btn_, &QPushButton::clicked, this, &AicComposer::attach_file_requested);
+    connect(attach_btn_, &QPushButton::clicked, this, &AicComposer::open_attach_menu);
     connect(send_btn_, &QPushButton::clicked, this, [this]() {
         if (busy_) {
             if (!stopping_)
@@ -522,9 +476,9 @@ void AicComposer::retranslate() {
         tr("Enter sends · Shift+Enter starts a new line · / opens saved prompts and research templates · @ mentions a "
            "symbol, a portfolio, a watchlist or a file · Esc stops a streaming answer · Ctrl+R regenerates the last "
            "answer"));
-    attach_btn_->setText(tr("ATTACH"));
-    attach_btn_->setToolTip(tr("Attach files to this message — their contents are read only when you send"));
-    attach_btn_->setAccessibleName(tr("Attach file"));
+    attach_btn_->setText(tr("ATTACH ▾"));
+    attach_btn_->setToolTip(tr("Attach files, PDFs, pictures, another screen or your own data to this message"));
+    attach_btn_->setAccessibleName(tr("Attach to this message"));
     update_effort_button();
     update_hint();
     update_meter();
@@ -633,8 +587,8 @@ void AicComposer::update_meter() {
     const QLocale loc;
     const int n = estimate_tokens(edit_->toPlainText()) + std::max(0, attachment_tokens_);
     QString text = tr("≈ %1 tok").arg(format_count(n));
-    QString tip = tr("About %1 tokens: your text (about 4 characters per token) and the attached files")
-                      .arg(loc.toString(n));
+    QString tip =
+        tr("About %1 tokens: your text (about 4 characters per token) and what is attached").arg(loc.toString(n));
     if (reply_cap_ > 0) {
         text += QStringLiteral(" · ") + tr("reply ≤ %1").arg(loc.toString(reply_cap_));
         tip += QLatin1Char('\n') + tr("The answer is limited to %1 tokens").arg(loc.toString(reply_cap_));
@@ -710,12 +664,21 @@ void AicComposer::rebuild_chips() {
                 label += QStringLiteral(" · ") + cp_size(a.bytes);
             tip = tr("%1 — attached; its contents are read when you send. Click to remove it.")
                       .arg(a.ref.isEmpty() ? a.name : a.ref);
+        } else if (a.is_media()) {
+            if (a.pages > 0)
+                label += QStringLiteral(" · ") + tr("%n page(s)", nullptr, a.pages);
+            tip = tr("%1 — goes with your next message. Click to remove it.").arg(a.name) + QLatin1Char('\n') +
+                  (a.problem.isEmpty() ? a.detail : a.problem);
+            if (!a.problem.isEmpty())
+                chip->setProperty("tone", QStringLiteral("warn"));
         } else if (a.kind == Attachment::Kind::Symbol && a.linked) {
             label += QStringLiteral(" · ") + tr("linked");
             tip = tr("%1 — the linked symbol, sent as context with your next message. Click to stop sending it.")
                       .arg(a.name);
         } else {
             tip = tr("%1 — sent as context with your next message. Click to remove it.").arg(a.name);
+            if (!a.detail.isEmpty() && a.kind != Attachment::Kind::Symbol)
+                tip += QLatin1Char('\n') + a.detail;
         }
         chip->setText(ui::literal_ampersands(label + QStringLiteral("  ×")));
         chip->setToolTip(cp_tip(tip));
@@ -802,6 +765,17 @@ void AicComposer::open_prompt_menu() {
         menu->setActiveAction(first);
 }
 
+void AicComposer::open_attach_menu() {
+    auto* menu = new QMenu(attach_btn_);
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    menu->setStyleSheet(style::menu_sheet());
+    QAction* file = menu->addAction(tr("File, PDF or picture…"));
+    file->setToolTip(tr("You can also drop files here, or paste a screenshot"));
+    connect(file, &QAction::triggered, this, &AicComposer::attach_file_requested);
+    add_attachment_submenus(menu, this, [this](const Attachment& a) { emit context_attach_requested(a); });
+    menu->popup(attach_btn_->mapToGlobal(QPoint(0, attach_btn_->height())));
+}
+
 void AicComposer::open_mention_menu() {
     const int at_pos = trigger_pos_;
     auto* pop = new AicMentionPopup(this);
@@ -809,7 +783,8 @@ void AicComposer::open_mention_menu() {
     pop->setAttribute(Qt::WA_DeleteOnClose);
     pop->setAttribute(Qt::WA_StyledBackground, true);
     pop->setAccessibleName(tr("Mention"));
-    pop->setAccessibleDescription(tr("Pick a symbol, a portfolio, a watchlist or a file for your next message"));
+    pop->setAccessibleDescription(
+        tr("Pick a symbol, a portfolio, a watchlist, an open screen or a file for your next message"));
 
     auto* vl = new QVBoxLayout(pop);
     vl->setContentsMargins(style::u(3), style::u(2), style::u(3), style::u(3));
@@ -845,13 +820,17 @@ void AicComposer::open_mention_menu() {
         b->setAccessibleName(name);
         return b;
     };
-    auto* pf_btn = make_btn(tr("PORTFOLIO ▸"), tr("Mention one of your portfolios — the model looks it up with its tools"),
-                            tr("Mention a portfolio"));
-    auto* wl_btn = make_btn(tr("WATCHLIST ▸"), tr("Mention one of your watchlists — the model looks it up with its tools"),
+    auto* pf_btn =
+        make_btn(tr("PORTFOLIO ▸"), tr("Send one of your portfolios along: its positions, values and results"),
+                 tr("Mention a portfolio"));
+    auto* wl_btn = make_btn(tr("WATCHLIST ▸"), tr("Send one of your watchlists along, with the latest prices"),
                             tr("Mention a watchlist"));
+    auto* sc_btn = make_btn(tr("SCREEN ▸"), tr("Send along what another open screen shows, as text"),
+                            tr("Mention an open screen"));
     auto* file_btn = make_btn(tr("ATTACH FILE…"), tr("Attach a file to this message"), tr("Attach file"));
     row->addWidget(pf_btn);
     row->addWidget(wl_btn);
+    row->addWidget(sc_btn);
     row->addStretch(1);
     row->addWidget(file_btn);
     vl->addLayout(row);
@@ -896,17 +875,24 @@ void AicComposer::open_mention_menu() {
                                : core::instrument::asset_class_slug(inst.asset_class);
                 emit context_attach_requested(a);
             });
-    auto reference = [this, pop, at_pos, back_to_editor, spacer](QPushButton* anchor, bool portfolios) {
-        cp_reference_menu(anchor, portfolios, [this, pop, at_pos, back_to_editor, spacer](const Attachment& a) {
+    const auto reference = [this, pop, at_pos, back_to_editor, spacer](QPushButton* anchor, Attachment::Kind kind) {
+        auto* menu = new QMenu(anchor);
+        menu->setAttribute(Qt::WA_DeleteOnClose);
+        menu->setStyleSheet(style::menu_sheet());
+        fill_attachment_menu(menu, kind, this, [this, pop, at_pos, back_to_editor, spacer](const Attachment& a) {
             const QString sp = spacer();
             pop->close();
             replace_trigger(at_pos, QLatin1Char('@'), a.name + sp);
             back_to_editor();
             emit context_attach_requested(a);
         });
+        menu->popup(anchor->mapToGlobal(QPoint(0, anchor->height())));
     };
-    connect(pf_btn, &QPushButton::clicked, pop, [reference, pf_btn]() { reference(pf_btn, true); });
-    connect(wl_btn, &QPushButton::clicked, pop, [reference, wl_btn]() { reference(wl_btn, false); });
+    connect(pf_btn, &QPushButton::clicked, pop,
+            [reference, pf_btn]() { reference(pf_btn, Attachment::Kind::Portfolio); });
+    connect(wl_btn, &QPushButton::clicked, pop,
+            [reference, wl_btn]() { reference(wl_btn, Attachment::Kind::Watchlist); });
+    connect(sc_btn, &QPushButton::clicked, pop, [reference, sc_btn]() { reference(sc_btn, Attachment::Kind::Screen); });
     connect(file_btn, &QPushButton::clicked, pop, [this, pop, at_pos, back_to_editor]() {
         pop->close();
         replace_trigger(at_pos, QLatin1Char('@'), QString());
@@ -924,7 +910,7 @@ void AicComposer::open_mention_menu() {
             pop->close();
     });
 
-    pop->setFixedWidth(std::max(style::u(80), 40 * style::avg_char(0)));
+    pop->setFixedWidth(std::max({style::u(80), 40 * style::avg_char(0), pop->sizeHint().width()}));
     pop->adjustSize();
     // Above the cursor (the composer sits at the bottom); below it when there is no room.
     const QRect cr = edit_->cursorRect();

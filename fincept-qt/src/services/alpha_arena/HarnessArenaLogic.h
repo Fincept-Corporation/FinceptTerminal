@@ -43,7 +43,7 @@ inline QString decision_schema() {
 
 /// One harness call for one arena decision: no terminal tools, the arena's
 /// prompts, JSON by schema where the harness supports it, `timeout_ms` for the
-/// whole call (the arena's 60 s — also the time to the first event).
+/// whole call (also the time to the first event).
 inline harness::HarnessChatRequest build_request(const QString& harness_id, const QString& model_id,
                                                  const QString& effort, const QString& system_prompt,
                                                  const QString& user_prompt, int timeout_ms, bool json_schema) {

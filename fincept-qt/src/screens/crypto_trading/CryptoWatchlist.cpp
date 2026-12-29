@@ -383,8 +383,11 @@ void CryptoWatchlist::rebuild_table() {
     if (showing_search_ && !search_results_.isEmpty()) {
         QVector<trading::MarketInfo> filtered;
         filtered.reserve(50);
+        // The results of an earlier keystroke, until the ones for this text arrive. "BTCUSDT" finds "BTC/USDT".
+        static const QRegularExpression kSigns(QStringLiteral("[^A-Z0-9]"));
+        const QString wanted = QString(filter).remove(kSigns);
         for (const auto& m : search_results_) {
-            if (m.symbol.toUpper().contains(filter)) {
+            if (m.symbol.toUpper().remove(kSigns).contains(wanted)) {
                 filtered.append(m);
                 if (filtered.size() >= 50)
                     break;
@@ -411,7 +414,7 @@ void CryptoWatchlist::rebuild_table() {
                 it->setTextAlignment(align);
             };
             ensure(0, filtered[i].symbol, kColorPrimary());
-            ensure(1, filtered[i].type, kColorSecondary());
+            ensure(1, filtered[i].type == QLatin1String("swap") ? tr("perpetual") : tr("spot"), kColorSecondary());
             ensure(2, "--", kColorDim(), Qt::AlignRight | Qt::AlignVCenter);
         }
         table_->setUpdatesEnabled(true);

@@ -23,6 +23,10 @@ These helpers keep those messages uniform and safe:
     iso_date(text, fmt) / epoch_iso(value)
         ISO dates at the source: strptime-format text -> YYYY-MM-DD (or YYYY-MM-DDTHH:MM:SSZ when the
         format has a time); Unix seconds/milliseconds -> YYYY-MM-DDTHH:MM:SSZ.
+    ago(days=0, months=0, years=0, fmt="%Y-%m-%d")
+        Today minus the given time, as text: a default period that moves with the calendar. Read the
+        argument as `args[1] if len(args) > 1 and args[1] else fc.ago(days=90)`, so an empty argument
+        also means "not given".
 
 Envelope mode (one uniform result shape for every connector, opt-in per call):
 
@@ -35,7 +39,9 @@ environment and stdin) and prints ONE JSON object:
               "data": [row objects], "columns": [...], "types": {column: kind}      # one table
               -- or, when the result holds two or more tables --
               "data": <the object>, "tables": {name: {"columns", "types", "rows"}},
-              "meta": {"source", "script", "command", "as_of" (ISO-8601 UTC), "count",
+              "meta": {"source", "script", "command", "as_of" (when it was fetched, ISO-8601 UTC),
+                       "data_to"? (the latest period in the rows that has begun: "2026-12-24",
+                       "2026-11", "2026-Q3" or "2025"), "count",
                        "truncated", "next"?, "extra": {"shape": <what was done to make rows —
                        see _tabulate()>, "rows_key"?, <the connector's other top-level fields>,
                        "omitted"?: [names of fields over 2 KB left out of meta - a raw pivot
@@ -70,8 +76,8 @@ from __future__ import annotations
 import json
 import re
 
-__all__ = ["missing_key", "scrub", "http_error", "request_error", "http_session", "parallel_map",
-           "number", "numeric_columns", "iso_date", "epoch_iso",
+__all__ = ["missing_key", "scrub", "http_error", "request_error", "plain_failure", "http_session", "parallel_map",
+           "number", "numeric_columns", "iso_date", "epoch_iso", "ago",
            "ERROR_CODES", "classify_error", "envelope", "run_enveloped"]
 
 # The closed set of failure codes an enveloped result can carry.
@@ -130,6 +136,8 @@ def _upstream_detail(response, secrets) -> str:
         text = (getattr(response, "text", "") or "").strip()
         if text and not text.startswith("<") and len(text) < 300:
             msg = text
+        elif text.startswith("<") and (getattr(response, "status_code", 0) or 0) >= 500:
+            msg = _page_notice(text)
     if not msg:
         return ""
     # Upstream text may carry useful links (a signup page); key values are masked by scrub(), and
@@ -138,24 +146,48 @@ def _upstream_detail(response, secrets) -> str:
     return msg[:200]
 
 
+_NOTICE = re.compile(r"(?i)unavailable|maintenance|back online|be back|offline|outage|suspended|closed|moved to|retired")
+
+
+def _page_notice(page: str) -> str:
+    """The sentences of a service's HTML error page that say why it is closed and until when, or ''."""
+    import html
+
+    page = re.sub(r"(?is)<(script|style|head)\b.*?</\1>", " ", page)
+    text = html.unescape(re.sub(r"<[^>]+>", "\n", page)).replace("<", "").replace(">", "")
+    seen: list = []
+    for part in re.split(r"\n\s*|(?<=[.!?])\s+", text):
+        part = " ".join(part.split())
+        if 15 <= len(part) <= 160 and _NOTICE.search(part) and part not in seen:
+            seen.append(part)
+    # When it reopens, or where it went, matters most
+    seen.sort(key=lambda s: not re.search(r"(?i)\bback\b|until|expected|moved to|retired", s))
+    return " ".join(s if s[-1] in ".!?" else s + "." for s in seen[:2])
+
+
+def _status_message(service: str, code: int, env_var: str | None = None) -> str:
+    """What an HTTP status means for the user."""
+    if code == 401 and env_var:
+        return f"{service} rejected the API key (HTTP 401): check {env_var} in Settings > Credentials"
+    if code == 403 and env_var:
+        return (f"{service} refused the request (HTTP 403): the key saved as {env_var} in "
+                f"Settings > Credentials is invalid or its plan does not include this data")
+    if code == 403:
+        return f"{service} refused access (HTTP 403) - it may block this network; try again later"
+    if code == 401:
+        return f"{service} refused access (HTTP 401)"
+    if code == 404:
+        return f"{service}: not found (HTTP 404) - check the symbol / parameters"
+    if code == 429:
+        return f"{service} is rate-limiting requests (HTTP 429) - wait a minute and try again"
+    if code >= 500:
+        return f"{service} is down or overloaded (HTTP {code}) - try again later"
+    return f"{service} returned HTTP {code}"
+
+
 def http_error(service: str, response, env_var: str | None = None, secret: str | None = None) -> str:
     """Plain message for a non-2xx response. Never includes the request URL."""
-    code = getattr(response, "status_code", 0) or 0
-    if code == 401 and env_var:
-        msg = f"{service} rejected the API key (HTTP 401): check {env_var} in Settings > Credentials"
-    elif code == 403 and env_var:
-        msg = (f"{service} refused the request (HTTP 403): the key saved as {env_var} in "
-               f"Settings > Credentials is invalid or its plan does not include this data")
-    elif code in (401, 403):
-        msg = f"{service} refused access (HTTP {code})"
-    elif code == 404:
-        msg = f"{service}: not found (HTTP 404) - check the symbol / parameters"
-    elif code == 429:
-        msg = f"{service} is rate-limiting requests (HTTP 429) - wait a minute and try again"
-    elif code >= 500:
-        msg = f"{service} is down or overloaded (HTTP {code}) - try again later"
-    else:
-        msg = f"{service} returned HTTP {code}"
+    msg = _status_message(service, getattr(response, "status_code", 0) or 0, env_var)
     detail = _upstream_detail(response, (secret,))
     return f"{msg}: {detail}" if detail else msg
 
@@ -177,11 +209,72 @@ def request_error(service: str, exc, env_var: str | None = None, secret: str | N
         reason = str(exc)
         m = re.search(r"Caused by \w+\((.*)\)\)?\s*$", reason)
         reason = m.group(1) if m else reason
-        reason = re.sub(r"<[^>]+>:?\s*", "", reason)
+        reason = re.sub(r"<[^>]+>:?\s*|\w*Connection\([^)]*\):\s*", "", reason)
         reason = _URL.sub("", scrub(reason, secret)).strip(" '\"()")
         reason += ")" * max(0, reason.count("(") - reason.count(")"))
-        return f"Could not connect to {service}" + (f": {reason[:160]}" if reason else "")
+        return (f"Could not connect to {service} - check the internet connection or try again later"
+                + (f": {reason[:160]}" if reason else ""))
     return f"{service} request failed: {_URL.sub('', scrub(exc, secret)).strip()[:200]}"
+
+
+# How the HTTP libraries word a failure (requests / urllib3, urllib, httpx, aiohttp), and the scripts that
+# only report the status. Many connectors pass that text on as it is.
+_STATUS_TEXT = re.compile(
+    r"(?is)(?:^HTTP (?:error )?[45]\d\d[:.]? )?\b(?P<code>[45]\d\d) (?:client|server) error:(?P<reason>.*?)"
+    r"(?: for url: \S*|$)"
+    r"|(?:client|server) error '(?P<code2>[45]\d\d)(?P<reason2>[^']*)' for url '[^']*'(?:\s*For more information.*)?"
+    r"|\bHTTP Error (?P<code3>[45]\d\d):(?P<reason3>.*)|^HTTP (?P<code4>[45]\d\d)\b(?P<reason4>.*)")
+_LINK_TEXT = re.compile(
+    r"(?s)HTTPS?ConnectionPool\(host=.*|Cannot connect to host .*|<urlopen error .*"
+    r"|\[Errno -?\d+\] (?:getaddrinfo failed|Name or service not known|Temporary failure in name).*"
+    r"|\('Connection (?:aborted|broken).*|Remote end closed connection.*|Server disconnected.*"
+    r"|The read operation timed out.*")
+_NOT_JSON_TEXT = re.compile(r"Expecting value: line \d+ column \d+ \(char \d+\)")
+# Words that only repeat "the request failed": such a lead-in is dropped, "GDP: " is kept.
+_LEAD_IN = frozenset("a an and api call connection could data decode decoding error exception execution command failed "
+                     "failure fetch fetching for from http https json network not occurred of or parse parsing process "
+                     "request requests response the to unexpected url while with".split())
+
+
+def plain_failure(text, service: str = "") -> str:
+    """`text` with the wording of an HTTP library replaced by what happened and what to do; any other
+    text unchanged. `service` names the source."""
+    from http.client import responses
+
+    text = "" if text is None else str(text)
+    who = service or "the data source"
+    m = _STATUS_TEXT.search(text) or _LINK_TEXT.search(text) or _NOT_JSON_TEXT.search(text)
+    if not m:
+        return text
+    lead = text[:m.start()].strip()
+    if set(re.findall(r"\w+", lead.lower())) <= _LEAD_IN:
+        lead = ""
+    rest = ""
+    if m.re is _STATUS_TEXT:
+        code, reason = next((int(m["code" + n]), m["reason" + n]) for n in ("", "2", "3", "4") if m["code" + n])
+        said = _status_message(who, code)
+        # What the source itself adds ("Not Found - no data"), unless it is a web page
+        reason = re.sub(r"(?i) for url: \S*", "", reason).strip(" .:;-")
+        if reason.lower().startswith(responses.get(code, "?").lower()):
+            reason = reason[len(responses[code]):].strip(" .:;-")
+        rest = "; ".join(t for t in (reason if "<" not in reason else "",
+                                     plain_failure(text[m.end():].strip(" .;"), service)) if t)[:200]
+    elif m.re is _NOT_JSON_TEXT:
+        if lead:
+            return text  # "Invalid JSON payload: Expecting value ..." is about the user's own input
+        said = f"{who} sent an answer that is not JSON - it may be down; try again later"
+    elif re.search(r"(?i)timed out|timeouterror", m[0]):
+        said = f"{who} did not answer in time - it may be down or overloaded; try again later"
+    elif re.search(r"(?i)certificate.verify.failed", m[0]):
+        said = f"Could not connect to {who}: its certificate was not accepted - try again later or from another network"
+    elif re.match(r"\('Connection|Remote end|Server disc", m[0]):
+        said = f"{who} closed the connection before it had answered - try again later"
+    else:
+        said = f"Could not connect to {who} - check the internet connection or try again later"
+    if said.startswith("the data source") and not lead:
+        said = "T" + said[1:]
+    said = f"{lead} {said}" if lead else said
+    return f"{said}: {rest}" if rest else said
 
 
 def http_session(retries: int = 1, backoff: float = 0.5, pool: int = 10):
@@ -278,6 +371,17 @@ def epoch_iso(value):
     if ms and int(v) % 1000:
         return d.strftime("%Y-%m-%dT%H:%M:%S.") + f"{int(v) % 1000:03d}Z"
     return d.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def ago(days: int = 0, months: int = 0, years: int = 0, fmt: str = "%Y-%m-%d") -> str:
+    """Today (UTC) minus the given time as text (31 March minus a month is the end of February)."""
+    from calendar import monthrange
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    year, month = divmod(now.year * 12 + now.month - 1 - months - 12 * years, 12)
+    day = min(now.day, monthrange(year, month + 1)[1])
+    return (now.replace(year=year, month=month + 1, day=day) - timedelta(days=days)).strftime(fmt)
 
 
 def parallel_map(fn, items: dict, workers: int = 8) -> dict:
@@ -382,6 +486,50 @@ _TABLE_KEYS = ("data", "rows", "records", "observations", "results", "items", "v
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _DATETIME = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$")
 _PERIOD_KEY = re.compile(r"^\d{4}(?:-?(?:Q[1-4]|\d{2})(?:-\d{2})?)?$")
+
+
+# Columns that say which period a row is about - never when it was released, updated or falls due.
+_PERIOD_COLUMN = re.compile(
+    r"(?i)^(?:(?:obs|observation|ref|reference|record|report|reporting|effective|trade|trading|price|value|data)[_ ]?)?"
+    r"(?:date|period|time|day|week|month|quarter|year|timestamp|datetime)$|"
+    r"^(?:time[_ ]?period|refper|as_of|(?:period|week)_end(?:ing)?|report_date_as_yyyy_mm_dd)$")
+_PERIOD_TEXT = re.compile(r"^(\d{4})(?:-?Q([1-4])|-(\d{2})(?:-(\d{2})(?:[T ].*)?)?|(0[1-9]|1[0-2]))?$")
+
+
+def _period(value):
+    """(last day, text, first day) of a year, quarter, month or date, the days as (y, m, d); None for
+    anything else."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    m = _PERIOD_TEXT.match(str(value).strip()) if isinstance(value, (str, int)) else None
+    if not m or not 1500 <= int(m[1]) <= 2200:
+        return None
+    month = int(m[3] or m[5] or (int(m[2]) * 3 if m[2] else 12))
+    day = int(m[4] or 31)
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        return None
+    text = m[1] + (f"-Q{m[2]}" if m[2] else f"-{month:02d}" if m[3] or m[5] else "") + (f"-{m[4]}" if m[4] else "")
+    first = month - 2 if m[2] else month if m[3] or m[5] else 1
+    return (int(m[1]), month, day), text, (int(m[1]), first, int(m[4] or 1))
+
+
+def _last_period(rows):
+    """The latest period the rows are about, or None when no column names one. Rows for days to come
+    (projections, rates published ahead) say nothing about how recent the data is and do not count."""
+    from datetime import datetime, timezone
+
+    today = max(datetime.now(timezone.utc).date(), datetime.now().date())
+    today = (today.year, today.month, today.day)
+    for name in _column_names(rows[:50]):
+        if not _PERIOD_COLUMN.match(str(name)):
+            continue
+        values = [r.get(name) for r in rows if r.get(name) not in (None, "")]
+        found = [p for p in map(_period, values) if p]
+        if found and len(found) >= 0.8 * len(values):
+            return max((p for p in found if p[2] <= today), default=(None, None))[1]
+    return None
 
 
 def _is_scalar(value) -> bool:
@@ -597,10 +745,14 @@ def _tabulate(data, nested=False):
 def _failure(message, hint=None, payload=None, entry=None) -> dict:
     payload = payload if isinstance(payload, dict) else {}
     entry = entry or {}
+    raw = scrub(message)
     # Drop an echoed request URL ("... for url: https://...") before anything else sees it.
-    message = re.sub(r"(?i)\s*(?:for|with) url: \S+", "", scrub(message)).strip()
+    message = re.sub(r"(?i)\s*(?:for|with) url: \S+", "", plain_failure(raw, entry.get("title") or "")).strip()
     message = message or "The connector failed without a message"
-    code = classify_error(message, hint or payload.get("code"))
+    hint = hint or payload.get("code")
+    code = classify_error(raw, hint)
+    if code == "auth_failed" and code != hint and entry.get("env_keys") == []:
+        code = "upstream_down"  # the source takes no key: it refused this network, not the credentials
     broken = entry.get("broken")
     if broken and code not in ("missing_key", "bad_args"):
         # The catalogue records why this upstream cannot be reached; that is the real answer,
@@ -694,7 +846,8 @@ def envelope(payload, *, script="", command="", entry=None, parsed=True, exit_co
                 parts = _nested_errors(payload)
                 if parts:
                     message = "Every part of the request failed - " + "; ".join(
-                        f"{k}: {v}" for k, v in parts[:3]) + (f"; and {len(parts) - 3} more" if len(parts) > 3 else "")
+                        f"{k}: {plain_failure(v, entry.get('title') or '')}" for k, v in parts[:3]) + (
+                            f"; and {len(parts) - 3} more" if len(parts) > 3 else "")
                     hint = classify_error(parts[0][1])
             return _failure(str(message or "The connector reported a failure"), hint=hint, payload=payload,
                             entry=entry)
@@ -723,6 +876,10 @@ def envelope(payload, *, script="", command="", entry=None, parsed=True, exit_co
                 extra["omitted"] = omitted
             data = data["data"]
 
+    if isinstance(data, dict) and isinstance(data.get("error"), str) and data["error"].strip():
+        # {"series_id": "X", "data": {"error": ...}}: the failure sits where the rows belong
+        return _failure(data["error"], hint=data.get("code"), payload=data, entry=entry)
+
     if data is None or data == [] or data == {}:
         return _failure("The connector returned no data for this request", hint="no_data", entry=entry)
 
@@ -735,12 +892,14 @@ def envelope(payload, *, script="", command="", entry=None, parsed=True, exit_co
         out["data"] = data
         out["tables"] = {name: _table(rows) for name, rows in result.items()}
         count = sum(len(rows) for rows in result.values())
+        data_to = max(filter(None, map(_last_period, result.values())), key=_period, default=None)
     else:
         table = _table(result)
         out["data"] = result
         out["columns"] = table["columns"]
         out["types"] = table["types"]
         count = len(result)
+        data_to = _last_period(result)
     extra["shape"] = shape
     for k, v in info.items():
         if k == "fields":
@@ -760,6 +919,8 @@ def envelope(payload, *, script="", command="", entry=None, parsed=True, exit_co
         "count": count,
         "truncated": truncated,
     }
+    if data_to:
+        meta["data_to"] = data_to
     if cursor is not None:
         meta["next"] = cursor
     meta["extra"] = extra
@@ -1073,11 +1234,44 @@ def _selftest() -> None:  # pragma: no cover - `python fincept_connector.py` run
     assert iso_date("bad", "%d/%m/%Y") == "bad" and iso_date("2021-11-17 10:30", "%Y-%m-%d %H:%M") == "2021-11-17T10:30:00Z"
     assert epoch_iso(1700000000) == "2023-11-14T22:13:20Z" and epoch_iso("1700000000123") == "2023-11-14T22:13:20.123Z"
     assert epoch_iso(None) is None and epoch_iso("x") == "x"
+    assert ok["meta"]["data_to"] == "2026-01-02" and "data_to" not in wrapped["meta"]
+    assert _last_period([{"TIME_PERIOD": "2026-Q2", "v": 1}, {"TIME_PERIOD": "2026-Q3", "v": 2}]) == "2026-Q3"
+    assert _last_period([{"year": 2024}, {"year": 2025.0}, {"year": None}]) == "2025"
+    assert _last_period([{"period": "202611"}, {"period": "202609"}]) == "2026-11"
+    assert _last_period([{"date": "2026-12-24T00:00:00", "updated": "2027-01-01"}]) == "2026-12-24"
+    assert _last_period([{"time": "10:30"}, {"time": "11:00"}]) is None and _last_period([{"x": 2025}]) is None
+    this_year = int(ago(fmt="%Y"))
+    assert _last_period([{"date": ago(days=1)}, {"date": ago(days=-20)}]) == ago(days=1)
+    assert _last_period([{"year": this_year}, {"year": this_year + 3}]) == str(this_year)
+    assert _last_period([{"year": this_year + 1}]) is None
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", ago(days=1)) and len(ago(months=14, fmt="%Y-%m")) == 7
+    nested = envelope({"series_id": "X", "start": None, "data": {"error": "EIA has no data", "code": "no_data"}})
+    assert nested["ok"] is False and nested["error"] == "EIA has no data" and nested["code"] == "no_data", nested
     # a failed composite result names its failed parts and is classified by them
     parts = envelope({"success": False, "country": "x", "endpoints": {
         "gdp": {"success": False, "error": "HTTP error: 503 Server Error: Service Unavailable"},
         "cpi": {"success": False, "error": "Failed to process data"}}})
-    assert parts["code"] == "upstream_down" and "gdp: HTTP error: 503" in parts["error"], parts
+    assert parts["code"] == "upstream_down" and "gdp: The data source is down" in parts["error"], parts
+    # an HTTP library's text in plain words; what a script says itself stays
+    for raw, want in {
+        "Request failed: 404 Client Error: Not Found - no such table for url: https://x.io/a": "Bank X: not found "
+        "(HTTP 404) - check the symbol / parameters: no such table",
+        "HTTP 400: 400 Client Error: Bad Request": "Bank X returned HTTP 400",
+        "GDP: 503 Server Error:  for url: https://x.io/a": "GDP: Bank X is down or overloaded (HTTP 503) - try again later",
+        "HTTPSConnectionPool(host='x.io', port=443): Read timed out. (read timeout=9)": "Bank X did not answer in time - "
+        "it may be down or overloaded; try again later",
+        "Network error: HTTPSConnectionPool(host='x.io', port=443): Max retries exceeded with url: /a (Caused by X('y'))":
+        "Could not connect to Bank X - check the internet connection or try again later",
+        "JSON decode error: Expecting value: line 1 column 1 (char 0)": "Bank X sent an answer that is not JSON - it may "
+        "be down; try again later",
+        "Invalid JSON payload: Expecting value: line 1 column 1 (char 0)": "Invalid JSON payload: Expecting value: line 1 "
+        "column 1 (char 0)",
+        "No observations for X": "No observations for X",
+    }.items():
+        assert plain_failure(raw, "Bank X") == want, plain_failure(raw, "Bank X")
+    refused = {"error": "403 Client Error: Forbidden for url: https://x.io/a"}
+    assert envelope(refused, entry={"env_keys": []})["code"] == "upstream_down"
+    assert envelope(refused, entry={"env_keys": ["X_KEY"]})["code"] == "auth_failed"
     assert envelope({"success": False})["error"] == "The connector reported a failure"
     flag = envelope({"error": True, "endpoint": "ipo", "message": "Nasdaq did not answer in time"})
     assert flag["error"] == "Nasdaq did not answer in time" and flag["code"] == "upstream_down", flag

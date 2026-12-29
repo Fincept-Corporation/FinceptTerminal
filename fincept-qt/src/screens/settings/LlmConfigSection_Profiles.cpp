@@ -31,6 +31,7 @@ constexpr int kLlmProfilesTokensMax = 128000;
 #include <QInputDialog>
 #include <QMessageBox>
 #include <QScrollArea>
+#include <QSignalBlocker>
 #include <QSplitter>
 #include <QTimer>
 #include <QUrl>
@@ -341,9 +342,11 @@ QWidget* LlmConfigSection::build_profile_form_panel() {
     profile_tokens_field_lbl_ = lbl(tr("MAX TOKENS"));
     tok_col->addWidget(profile_tokens_field_lbl_);
     profile_tokens_spin_ = new QSpinBox;
-    profile_tokens_spin_->setRange(256, kLlmProfilesTokensMax); // per provider: llm_profiles_apply_tokens_cap
+    // 0 = Auto (the model's own output cap). The ceiling is per provider: llm_profiles_apply_tokens_cap.
+    profile_tokens_spin_->setRange(0, kLlmProfilesTokensMax);
+    profile_tokens_spin_->setSpecialValueText(tr("Auto"));
     profile_tokens_spin_->setSingleStep(256);
-    profile_tokens_spin_->setValue(4096);
+    profile_tokens_spin_->setValue(0);
     profile_tokens_spin_->setStyleSheet(field_style());
     tok_col->addWidget(profile_tokens_spin_);
     param_row->addLayout(tok_col);
@@ -483,7 +486,7 @@ void LlmConfigSection::clear_profile_form() {
     profile_api_key_edit_->clear();
     profile_base_url_edit_->clear();
     profile_temp_spin_->setValue(0.7);
-    profile_tokens_spin_->setValue(4096);
+    profile_tokens_spin_->setValue(0);
     profile_prompt_edit_->clear();
     profile_list_->clearSelection();
     profile_delete_btn_->setEnabled(false);
@@ -553,56 +556,73 @@ void LlmConfigSection::on_profile_provider_changed(const QString& provider) {
         return;
     }
 
-    const bool is_ollama = (provider.toLower() == "ollama");
     llm_profiles_apply_tokens_cap(profile_tokens_spin_, provider);
+
+    // The provider's own row: its key belongs to its address (another region, the user's own server).
+    LlmConfig row;
+    if (const auto rows = LlmConfigRepository::instance().list_providers(); rows.is_ok())
+        for (const auto& p : rows.value())
+            if (p.provider.toLower() == provider.toLower()) {
+                row = p;
+                break;
+            }
 
     profile_model_combo_->clear();
     profile_model_combo_->addItems(fallback_models(provider));
-    profile_base_url_edit_->setText(default_base_url(provider));
+    if (profile_model_combo_->count() == 0 && !row.model.isEmpty())
+        profile_model_combo_->addItem(row.model);
+    profile_base_url_edit_->setText(row.base_url.isEmpty() ? default_base_url(provider) : row.base_url);
+    profile_base_url_edit_->setPlaceholderText(base_url_example(provider));
 
-    if (is_ollama) {
-        // Local provider — no API key needed. One-shot listener pulls live models
-        // from the local Ollama server into the profile combo. Receiver is `this`,
-        // so the connection is auto-severed if the section is destroyed.
-        profile_api_key_edit_->clear();
-        profile_api_key_edit_->setEnabled(false);
-        profile_api_key_edit_->setPlaceholderText(tr("Not required — local provider"));
-
-        auto conn = std::make_shared<QMetaObject::Connection>();
-        *conn =
-            connect(&ai_chat::LlmService::instance(), &ai_chat::LlmService::models_fetched, this,
-                    [this, conn](const QString& p, const QStringList& models, const QString& err) {
-                        if (p.toLower() != "ollama")
-                            return;
-                        disconnect(*conn);
-                        if (!err.isEmpty()) {
-                            show_profile_status(tr("Cannot reach Ollama — is `ollama serve` running locally?"), true);
-                            return;
-                        }
-                        const QString current = profile_model_combo_->currentText();
-                        profile_model_combo_->clear();
-                        profile_model_combo_->addItems(models);
-                        if (!current.isEmpty())
-                            profile_model_combo_->setCurrentText(current);
-                    });
-        ai_chat::LlmService::instance().fetch_models("ollama", {}, profile_base_url_edit_->text().trimmed());
-        return;
-    }
-
+    const bool needs_key = ai_chat::ProviderCatalog::requires_api_key(provider);
     profile_api_key_edit_->setEnabled(true);
-    profile_api_key_edit_->setPlaceholderText(tr("Leave blank to inherit from provider"));
+    profile_api_key_edit_->setPlaceholderText(needs_key ? tr("Leave blank to inherit from provider")
+                                                        : tr("Only if your server asks for one"));
+    // Always this provider's key: the one of the provider shown before would be sent to this one.
+    profile_api_key_edit_->setText(row.api_key);
 
-    // Pre-fill api_key from saved provider if present and field is empty
-    if (profile_api_key_edit_->text().isEmpty()) {
-        auto providers = LlmConfigRepository::instance().list_providers();
-        if (providers.is_ok()) {
-            for (const auto& p : providers.value()) {
-                if (p.provider.toLower() == provider.toLower() && !p.api_key.isEmpty()) {
-                    profile_api_key_edit_->setText(p.api_key);
-                    break;
-                }
-            }
-        }
+    if (!ai_chat::ProviderCatalog::is_local(provider))
+        return;
+    // What is installed on the user's own server. One-shot listener; the receiver is `this`, so the
+    // connection is auto-severed if the section is destroyed.
+    auto conn = std::make_shared<QMetaObject::Connection>();
+    *conn =
+        connect(&ai_chat::LlmService::instance(), &ai_chat::LlmService::models_fetched, this,
+                [this, conn, provider](const QString& p, const QStringList& models, const QString& err) {
+                    if (p.compare(provider, Qt::CaseInsensitive) != 0)
+                        return;
+                    disconnect(*conn);
+                    if (profile_provider_combo_->currentData().toString().compare(p, Qt::CaseInsensitive) != 0)
+                        return; // another provider was picked meanwhile
+                    if (!err.isEmpty()) {
+                        show_profile_status(
+                            tr("Cannot reach %1 — is it running? %2").arg(provider_display_name(provider), err), true);
+                        return;
+                    }
+                    const QString current = profile_model_combo_->currentText();
+                    profile_model_combo_->clear();
+                    profile_model_combo_->addItems(models);
+                    if (!current.isEmpty())
+                        profile_model_combo_->setCurrentText(current);
+                });
+    ai_chat::LlmService::instance().fetch_models(provider, profile_api_key_edit_->text().trimmed(),
+                                                 profile_base_url_edit_->text().trimmed());
+}
+
+void LlmConfigSection::add_custom_profile_providers() {
+    if (!profile_provider_combo_)
+        return;
+    const auto rows = LlmConfigRepository::instance().list_providers();
+    if (rows.is_err())
+        return;
+    const QSignalBlocker quiet(profile_provider_combo_);
+    int at = static_cast<int>(KNOWN_PROVIDERS.size()); // after the terminal's own, before the harnesses
+    for (const auto& p : rows.value()) {
+        if (!ai_chat::ProviderCatalog::is_custom(p.provider))
+            continue;
+        if (profile_provider_combo_->findData(p.provider, Qt::UserRole, Qt::MatchFixedString) < 0)
+            profile_provider_combo_->insertItem(at, provider_display_name(p.provider), p.provider);
+        ++at;
     }
 }
 
@@ -636,16 +656,12 @@ void LlmConfigSection::on_save_profile() {
         }
     }
 
-    // A custom endpoint must be a real http(s) URL — a typo otherwise only surfaces
-    // as an opaque connection error the first time an agent uses the profile.
+    // A typo otherwise only surfaces as an opaque connection error the first time an agent
+    // uses the profile.
     const QString base_url = is_harness ? QString() : profile_base_url_edit_->text().trimmed();
-    if (!base_url.isEmpty()) {
-        const QUrl u(base_url, QUrl::StrictMode);
-        const QString scheme = u.scheme().toLower();
-        if (!u.isValid() || u.host().isEmpty() || (scheme != QLatin1String("http") && scheme != QLatin1String("https"))) {
-            show_profile_status(tr("Base URL must be a full http:// or https:// address"), true);
-            return;
-        }
+    if (const QString problem = is_harness ? QString() : base_url_problem(provider, base_url); !problem.isEmpty()) {
+        show_profile_status(problem, true);
+        return;
     }
 
     // save_profile() is INSERT OR REPLACE, so is_default has to be carried over

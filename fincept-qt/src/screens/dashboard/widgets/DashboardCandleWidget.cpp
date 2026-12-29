@@ -237,7 +237,8 @@ void DashboardCandleWidget::hub_resubscribe() {
             }
             QVector<ui::CandleChart::Bar> bars;
             bars.reserve(pts.size());
-            for (const auto& p : pts) {
+            for (const auto& bar : pts) {
+                const services::HistoryPoint p = bar.as_traded();
                 if (!(p.close > 0) || !(p.high > 0) || !(p.low > 0) || !(p.open > 0))
                     continue;
                 bars.append({double(p.timestamp) * 1000.0, p.open, p.high, p.low, p.close, double(p.volume)});

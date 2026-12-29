@@ -1,8 +1,8 @@
 #include "screens/alpha_arena/LeaderboardCards.h"
-#include "ui/theme/Theme.h"
-#include "ui/theme/ThemeManager.h"
 
 #include "services/alpha_arena/ArenaMetrics.h"
+#include "ui/theme/Theme.h"
+#include "ui/theme/ThemeManager.h"
 
 #include <QFontMetrics>
 #include <QHBoxLayout>
@@ -11,6 +11,8 @@
 #include <QPushButton>
 #include <QTableWidget>
 #include <QVBoxLayout>
+
+#include <cmath>
 
 namespace fincept::screens::alpha_arena {
 namespace {
@@ -73,8 +75,8 @@ LeaderboardCards::LeaderboardCards(QWidget* parent) : QWidget(parent) {
 
     table_ = new QTableWidget(0, ColCount);
     table_->setHorizontalHeaderLabels({QStringLiteral("#"), QStringLiteral("●"), tr("MODEL"), tr("EQUITY $"),
-                                       tr("RET %"), tr("MAX DD %"), tr("SHARPE"), tr("uPnL $"), tr("POS"), tr("TOK"),
-                                       tr("ST"), tr("ACT")});
+                                       tr("RET %"), tr("MAX DD %"), tr("SHARPE / ROUND"), tr("uPnL $"), tr("POS"),
+                                       tr("TOK"), tr("ST"), tr("ACT")});
     // Say what each figure is — a professional reads "Sharpe" and asks "of what?".
     const QStringList header_tips = {
         tr("Rank by equity"),
@@ -83,8 +85,10 @@ LeaderboardCards::LeaderboardCards(QWidget* parent) : QWidget(parent) {
         tr("Account equity: free balance + margin + unrealised PnL (net of funding)"),
         tr("Return on starting capital, fees and funding included"),
         tr("Largest peak-to-trough fall of equity, as % of the peak (starting capital counts as the first peak)"),
-        tr("Annualised Sharpe ratio of per-round returns (risk-free rate 0, 365-day year). Shown once %1 rounds "
-           "have settled.")
+        tr("Average return of a round divided by how much the returns vary, with its error. For comparing the models "
+           "of "
+           "one competition: it is not scaled to a year. Coloured only once it is further from zero than luck usually "
+           "gets. Shown after %1 rounds.")
             .arg(fincept::arena::kArenaMinSharpeReturns + 1),
         tr("Unrealised PnL of open positions, net of accrued funding"),
         tr("Open positions"),
@@ -176,34 +180,59 @@ void LeaderboardCards::rebuild() {
         const bool selected = d.agent_id == selected_;
         const QColor up(POSITIVE());
         const QColor down(NEGATIVE());
-        const QColor pnl_fg = d.pnl_pct >= 0 ? up : down;
-        const QColor upnl_fg = d.upnl >= 0 ? up : down;
+        // A figure that reads 0.00 is neither a gain nor a loss: no sign, no colour.
+        const auto sign_of = [](double v) { return v >= 0.005 ? 1 : v <= -0.005 ? -1 : 0; };
+        const auto signed_text = [sign_of](double v) {
+            const int s = sign_of(v);
+            return (s > 0   ? QStringLiteral("+")
+                    : s < 0 ? QStringLiteral("-")
+                            : QString()) +
+                   QString::number(std::abs(v), 'f', 2);
+        };
+        const auto sign_color = [sign_of, up, down](double v) {
+            const int s = sign_of(v);
+            return s > 0 ? up : s < 0 ? down : QColor(TEXT_SECONDARY());
+        };
 
         table_->setItem(i, ColRank, cell(QString::number(i + 1), QColor(TEXT_TERTIARY()), Qt::AlignCenter));
         // The agent's provider brand colour, made legible on the theme.
         table_->setItem(i, ColChip, cell(QStringLiteral("●"), legible_color(d.color), Qt::AlignCenter));
         table_->setItem(i, ColModel,
                         cell(d.name, selected ? QColor(AMBER()) : QColor(TEXT_PRIMARY()), Qt::AlignLeft | Qt::AlignVCenter));
-        table_->setItem(i, ColEquity, cell(fmt_usd(d.equity), QColor(TEXT_PRIMARY())));
-        table_->setItem(
-            i, ColPnlPct,
-            cell(QStringLiteral("%1%2%").arg(d.pnl_pct >= 0 ? "+" : "").arg(QString::number(d.pnl_pct, 'f', 2)),
-                 pnl_fg));
+        // "≈": valued at an earlier price, because the feed has not sent a current one (yet).
+        const QString about = d.not_current.isEmpty() && !d.as_of_last_round ? QString() : QStringLiteral("≈ ");
+        const QString about_tip =
+            d.as_of_last_round        ? tr("This competition is not running: as of its last settled round.")
+            : d.not_current.isEmpty() ? QString()
+                                      : tr("No current price for %1. Shown at the last known price.")
+                                            .arg(d.not_current.join(QStringLiteral(", ")));
+        auto* equity_cell = cell(about + fmt_usd(d.equity), QColor(TEXT_PRIMARY()));
+        equity_cell->setToolTip(about_tip);
+        table_->setItem(i, ColEquity, equity_cell);
+        table_->setItem(i, ColPnlPct, cell(signed_text(d.pnl_pct) + QLatin1Char('%'), sign_color(d.pnl_pct)));
         table_->setItem(i, ColDd,
                         cell(d.max_dd_pct > 0.005 ? QStringLiteral("-%1%").arg(QString::number(d.max_dd_pct, 'f', 2))
                                                   : QStringLiteral("0.00%"),
                              d.max_dd_pct > 0.005 ? down : QColor(TEXT_SECONDARY())));
-        auto* sh = cell(d.sharpe_valid ? QString::number(d.sharpe, 'f', 2) : QStringLiteral("—"),
-                        !d.sharpe_valid ? QColor(TEXT_TERTIARY()) : d.sharpe >= 0 ? up : down);
-        sh->setToolTip(d.sharpe_valid
-                           ? tr("From %n per-round return(s)", "", d.sharpe_returns)
-                           : tr("Needs at least %1 per-round returns (%2 so far)")
-                                 .arg(fincept::arena::kArenaMinSharpeReturns)
-                                 .arg(d.sharpe_returns));
+        auto* sh =
+            cell(d.sharpe_valid ? QStringLiteral("%1 ±%2").arg(d.sharpe, 0, 'f', 2).arg(d.sharpe_error, 0, 'f', 2)
+                                : QStringLiteral("—"),
+                 !d.sharpe_valid        ? QColor(TEXT_TERTIARY())
+                 : !d.sharpe_stands_out ? QColor(TEXT_SECONDARY())
+                 : d.sharpe >= 0        ? up
+                                        : down);
+        sh->setToolTip(d.sharpe_valid ? tr("From %1 rounds. The true ratio lies most likely between %2 and %3.")
+                                            .arg(d.sharpe_returns)
+                                            .arg(d.sharpe - 2 * d.sharpe_error, 0, 'f', 2)
+                                            .arg(d.sharpe + 2 * d.sharpe_error, 0, 'f', 2)
+                                      : tr("Needs at least %1 per-round returns (%2 so far)")
+                                            .arg(fincept::arena::kArenaMinSharpeReturns)
+                                            .arg(d.sharpe_returns));
         table_->setItem(i, ColSharpe, sh);
-        table_->setItem(
-            i, ColUpnl,
-            cell(QStringLiteral("%1%2").arg(d.upnl >= 0 ? "+" : "").arg(QString::number(d.upnl, 'f', 2)), upnl_fg));
+        auto* upnl_cell = cell(d.upnl ? about + signed_text(*d.upnl) : QStringLiteral("—"),
+                               d.upnl ? sign_color(*d.upnl) : QColor(TEXT_TERTIARY()));
+        upnl_cell->setToolTip(d.upnl ? about_tip : tr("Not known: no round of this competition has settled."));
+        table_->setItem(i, ColUpnl, upnl_cell);
         table_->setItem(i, ColPos, cell(QString::number(d.open_positions), QColor(TEXT_PRIMARY()), Qt::AlignCenter));
         table_->setItem(i, ColTok,
                         cell(d.tokens >= 1000 ? QStringLiteral("%1k").arg(QString::number(d.tokens / 1000.0, 'f', 1))

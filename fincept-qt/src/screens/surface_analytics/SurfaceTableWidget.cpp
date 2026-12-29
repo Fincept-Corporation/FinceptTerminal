@@ -1,5 +1,6 @@
 #include "SurfaceTableWidget.h"
 
+#include "SurfaceScale.h"
 #include "ui/theme/Theme.h"
 
 #include <QColor>
@@ -9,7 +10,6 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <sstream>
 
 namespace fincept::surface {
 
@@ -105,12 +105,9 @@ void SurfaceTableWidget::paint_cell(QTableWidgetItem* item) {
 }
 
 void SurfaceTableWidget::apply_heatmap(float value, float min_val, float max_val, bool diverging, int row, int col) {
-    float range = (max_val > min_val) ? (max_val - min_val) : 1.0f;
-    float t = (value - min_val) / range;
-
     auto* item = table_->item(row, col);
     if (item) {
-        item->setData(kHeatPosRole, t);
+        item->setData(kHeatPosRole, surface_scale_pos(value, min_val, max_val, diverging));
         item->setData(kHeatDivRole, diverging);
         paint_cell(item);
     }
@@ -132,9 +129,9 @@ void SurfaceTableWidget::show_generic_matrix(const std::vector<std::string>& row
     int nr = (int)z.size();
     int nc = z.empty() ? 0 : (int)z[0].size();
 
-    // Drop the previous surface's cells first: a ragged row below only fills the columns
-    // it has, so the rest would otherwise keep showing the old surface's values.
-    table_->clearContents();
+    // Drop the previous surface's cells and headers first: a ragged row below only fills the
+    // columns it has, and a surface without labels must not keep the old one's.
+    table_->clear();
     table_->setRowCount(nr);
     table_->setColumnCount(nc);
 
@@ -148,14 +145,17 @@ void SurfaceTableWidget::show_generic_matrix(const std::vector<std::string>& row
     if (v_headers.size() == nr)
         table_->setVerticalHeaderLabels(v_headers);
 
+    const int decimals = surface_decimals(std::max(std::fabs(min_val), std::fabs(max_val)) / 10.0, 2);
     for (int r = 0; r < nr; r++) {
         for (int c = 0; c < (int)z[r].size() && c < nc; c++) {
             float v = z[r][c];
-            QString text = QString::number((double)v, 'f', 2);
-            auto* item = new QTableWidgetItem(text);
+            const bool has_value = std::isfinite(v);
+            auto* item =
+                new QTableWidgetItem(has_value ? QString::number((double)v, 'f', decimals) : QStringLiteral("—"));
             item->setTextAlignment(Qt::AlignCenter);
             table_->setItem(r, c, item);
-            apply_heatmap(v, min_val, max_val, diverging, r, c);
+            if (has_value)
+                apply_heatmap(v, min_val, max_val, diverging, r, c);
         }
     }
     table_->resizeColumnsToContents();
@@ -167,15 +167,10 @@ void SurfaceTableWidget::show_vol(const VolatilitySurfaceData& d) {
     float mn = 0.0f, mx = 1.0f;
     surface_table_minmax(d.z, mn, mx);
 
-    std::vector<std::string> r_labels, c_labels;
+    std::vector<std::string> r_labels;
     for (int e : d.expirations)
         r_labels.push_back(std::to_string(e) + "D");
-    for (float s : d.strikes) {
-        std::ostringstream ss;
-        ss << "$" << (int)s;
-        c_labels.push_back(ss.str());
-    }
-    show_generic_matrix(r_labels, c_labels, d.z, mn, mx, false);
+    show_generic_matrix(r_labels, surface_strike_labels(d.strikes, "$"), d.z, mn, mx, false);
 }
 
 void SurfaceTableWidget::show_greeks(const GreeksSurfaceData& d) {
@@ -184,12 +179,10 @@ void SurfaceTableWidget::show_greeks(const GreeksSurfaceData& d) {
     float mn = 0.0f, mx = 1.0f;
     surface_table_minmax(d.z, mn, mx);
     bool div = (d.greek_name == "Theta");
-    std::vector<std::string> r_labels, c_labels;
+    std::vector<std::string> r_labels;
     for (int e : d.expirations)
         r_labels.push_back(std::to_string(e) + "D");
-    for (float s : d.strikes)
-        c_labels.push_back(std::to_string((int)s));
-    show_generic_matrix(r_labels, c_labels, d.z, mn, mx, div);
+    show_generic_matrix(r_labels, surface_strike_labels(d.strikes, "$"), d.z, mn, mx, div);
 }
 
 void SurfaceTableWidget::show_correlation(const CorrelationMatrixData& d) {

@@ -33,6 +33,8 @@ class NotificationsSection : public QWidget {
         QHash<QString, QLineEdit*> fields;    // field_key → input widget
         QHash<QString, QLabel*> field_labels; // field_key → row label (for retranslateUi)
         QPushButton* test_btn = nullptr;
+        QPushButton* head_btn = nullptr; // the header: expands / collapses the card
+        QLabel* arrow = nullptr;
         QFrame* body_frame = nullptr;     // collapsible config area
         QLabel* status_lbl = nullptr;     // inline test result / read problem
         QPushButton* retry_btn = nullptr; // shown while its stored settings cannot be read
@@ -48,6 +50,13 @@ class NotificationsSection : public QWidget {
     /// Validates then persists one provider. Returns false (and, for invalid input,
     /// fills *error_out) when nothing was written.
     bool save_provider_fields(const QString& provider_id, const ProviderWidgets& pw, QString* error_out = nullptr);
+    /// Stores a switch the user just clicked. The box goes back when that fails.
+    bool save_switch(QCheckBox* box, const QString& key, const QString& category);
+    /// The user switched a channel on or off: takes effect at once.
+    void on_provider_switched(const QString& provider_id);
+    static void set_card_expanded(const ProviderWidgets& pw, bool expanded);
+    /// The switches carry no text of their own: their row's label is their name.
+    void name_switches();
 
     /// Re-apply tr() lookups to every widget whose text we keep a handle to.
     /// Called from changeEvent() on QEvent::LanguageChange.
@@ -60,9 +69,11 @@ class NotificationsSection : public QWidget {
     QCheckBox* trigger_news_ = nullptr;
     QCheckBox* trigger_orders_ = nullptr;
 
-    // News alert sub-options (visible only when trigger_news_ is checked)
-    QCheckBox* news_breaking_ = nullptr;
+    // The user's own news monitors and saved alerts: a switch of their own.
     QCheckBox* news_monitors_ = nullptr;
+
+    // Kinds of headline the terminal picks (visible only when trigger_news_ is checked)
+    QCheckBox* news_breaking_ = nullptr;
     QCheckBox* news_deviations_ = nullptr;
     QCheckBox* news_flash_ = nullptr;
     QFrame* news_subopts_frame_ = nullptr;

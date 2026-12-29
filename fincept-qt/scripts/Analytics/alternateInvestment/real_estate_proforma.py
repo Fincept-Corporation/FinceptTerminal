@@ -23,14 +23,14 @@ proforma - an annual property model held `hold_years` and sold at the end of the
 reit_compare - {tickers: [...] (<= 10), ffo_per_share: {TICKER: number}} -> one row per ticker from Yahoo Finance
   (yfinance): price, dividend yield (annual dividend rate / price), market cap, debt / equity (total debt / book
   equity), price / book, 1-year total return (adjusted close, dividends reinvested). P/FFO only for tickers
-  whose FFO per share you entered - FFO is not in Yahoo's data and is never estimated here.
+  whose FFO per share you entered - FFO is not in Yahoo's data and is never estimated here. Price and FFO per
+  share are in `currency`, the unit of the quote (pence for London: "GBp"), amounts in `amount_currency` ("GBP").
 """
 
 import json
 import math
 import os
 import sys
-import time
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _SCRIPTS_DIR = os.path.abspath(os.path.join(_HERE, "..", ".."))
@@ -201,6 +201,7 @@ def proforma(inp):
     lev_irr, l_note = periodic_irr(m["levered_flows"])
     inflows = sum(x for x in m["levered_flows"][1:] if x > 0)
     equity = m["equity"]
+    paid_in = equity - sum(x for x in m["levered_flows"][1:] if x < 0)  # shortfalls are paid in as well
     dscrs = [r["dscr"] for r in years if r["dscr"] is not None]
     noi1 = years[0]["noi"]
     notes = [n for n in (u_note, l_note) if n]
@@ -237,7 +238,7 @@ def proforma(inp):
             "going_in_cap": noi1 / p["price"],
             "unlevered_irr": unlev_irr,
             "levered_irr": lev_irr,
-            "equity_multiple": inflows / equity if equity > 0 else None,
+            "equity_multiple": inflows / paid_in if paid_in > 0 else None,
             "equity": equity,
             "loan": p["loan"],
             "ltv": p["loan"] / p["price"],
@@ -280,38 +281,71 @@ def _num(info, *keys):
     return None
 
 
-def reit_row(symbol, ffo_per_share=None):
-    import yfinance as yf
-    t = yf.Ticker(symbol)
+def reit_row(symbol, ffo_per_share=None, rates=None):
+    """One row of the comparison; `rates` keeps the exchange rates of one run."""
+    import fincept_yahoo as fy
+    rates = {} if rates is None else rates
     try:
         with quiet_stdout():  # yfinance prints failures to stdout, which carries only the JSON reply
-            info = t.info or {}
+            info = fy.info(symbol)
+            totals = {}
+            if info:
+                info = fy.with_quote(info, fy.quotes([symbol]).get(symbol))
+                info.update(fy.company_multiples(symbol, info, rates))
+                totals = fy.balance_totals(symbol)
     except Exception as e:
         return {"ticker": symbol, "error": "No data from Yahoo Finance (%s)." % (str(e).splitlines()[0][:100] if str(e) else type(e).__name__)}
     price = _num(info, "currentPrice", "regularMarketPrice", "previousClose")
     if price is None:
         return {"ticker": symbol, "error": "Yahoo Finance has no price for %s." % symbol}
+    amount_currency, quoted_units = fy.major_currency(info.get("currency"))
+    reported = fy.major_currency(info.get("financialCurrency"))[0] or amount_currency
+
+    def converted(amount, currency):
+        """An amount of `currency` in the currency of the price; None without an exchange rate."""
+        currency = currency or amount_currency
+        if amount is None or currency == amount_currency:
+            return amount
+        pair = (currency, amount_currency)
+        if pair not in rates:
+            with quiet_stdout():
+                rates[pair] = fy.fx_rate(*pair)
+        return amount * rates[pair] if rates[pair] else None
+
     row = {"ticker": symbol, "name": info.get("shortName") or info.get("longName") or symbol,
-           "currency": info.get("currency") or "", "price": price,
+           "currency": info.get("currency") or "", "amount_currency": amount_currency, "price": price,
            "quote_type": info.get("quoteType") or "", "industry": info.get("industry") or ""}
-    div_rate = _num(info, "dividendRate", "trailingAnnualDividendRate")
+    # Yahoo gives dividends per share in pounds for a price in pence.
+    major_price = price / quoted_units
+    # The past year's payments are per ordinary share in the company's own currency: not a depositary receipt's.
+    paid = _num(info, "trailingAnnualDividendRate") if reported == amount_currency else None
+    div_rate = _num(info, "dividendRate") or paid
     row["dividend_rate"] = div_rate
-    row["dividend_yield"] = (div_rate / price) if div_rate else None
+    div_yield = div_rate / major_price if div_rate else None
+    stated_yield = _num(info, "dividendYield")  # percent
+    if div_yield and stated_yield and not 0.5 < div_yield / (stated_yield / 100.0) < 2.0:
+        div_yield = stated_yield / 100.0  # the rate is not in the unit of the price
+    row["dividend_yield"] = div_yield
+    row["paid_1y"] = paid
+    row["paid_1y_yield"] = paid / major_price if paid else None
     row["market_cap"] = _num(info, "marketCap")
     debt = _num(info, "totalDebt")
-    bvps = _num(info, "bookValue")
-    shares = _num(info, "sharesOutstanding")
-    book_equity = bvps * shares if (bvps and shares) else None
-    row["total_debt"] = debt
+    book_equity = converted(_num(totals, "common"), fy.major_currency(totals.get("currency"))[0] or reported)
+    if book_equity is None:
+        bvps, shares = _num(info, "bookValue"), fy.quoted_shares(info)
+        book_equity = bvps * shares if (bvps and shares) else None
+    row["total_debt"] = converted(debt, reported)
     row["book_equity"] = book_equity
-    row["debt_to_equity"] = (debt / book_equity) if (debt and book_equity and book_equity > 0) else None
-    row["price_to_book"] = (price / bvps) if (bvps and bvps > 0) else None
+    row["debt_to_equity"] = (row["total_debt"] / book_equity
+                             if (row["total_debt"] and book_equity and book_equity > 0) else None)
+    book_multiple = _num(info, "priceToBook")
+    row["price_to_book"] = book_multiple if book_multiple and book_multiple > 0 else None
     cash = _num(info, "totalCash")
     ebitda = _num(info, "ebitda")
     row["net_debt_to_ebitda"] = ((debt - (cash or 0.0)) / ebitda) if (debt and ebitda and ebitda > 0) else None
     try:
         with quiet_stdout():
-            hist = t.history(period="1y", interval="1d", auto_adjust=True)
+            hist = fy.ticker_history(symbol, period="1y", interval="1d", auto_adjust=True, actions=False)
         closes = [float(c) for c in hist["Close"] if c == c and float(c) > 0] if hist is not None and len(hist) else []
     except Exception:
         closes = []
@@ -342,19 +376,18 @@ def reit_compare(inp):
         raise InputError("At most %d tickers per comparison." % MAX_REITS)
     ffo = {str(k).upper(): v for k, v in (inp.get("ffo_per_share") or {}).items()}
     try:
-        import yfinance  # noqa: F401
+        import yfinance  # noqa: F401 - fincept_yahoo works through it, and spaces the requests
     except ImportError:
         raise InputError("The yfinance package is missing, so REIT data cannot be loaded.")
     rows = []
-    for i, s in enumerate(tickers):
-        if i:
-            time.sleep(0.3)  # polite to the free source
+    rates = {}
+    for s in tickers:
         f = ffo.get(s)
         try:
             f = float(f) if f not in (None, "") else None
         except (TypeError, ValueError):
             f = None
-        rows.append(reit_row(s, f if f and f > 0 else None))
+        rows.append(reit_row(s, f if f and f > 0 else None, rates))
     ok = [r for r in rows if "error" not in r]
     if not ok:
         raise InputError("Yahoo Finance returned no data for %s. Check the tickers or try again later."
@@ -362,6 +395,15 @@ def reit_compare(inp):
     notes = ["FFO / AFFO are not in Yahoo Finance's data: P/FFO is shown only where you entered FFO per share.",
              "Dividend yield = annual dividend rate / price; debt / equity = total debt / book equity; "
              "1-year total return from adjusted closes (dividends reinvested)."]
+    for r in ok:
+        if r["currency"] and r["currency"] != r["amount_currency"]:
+            notes.append("%s: price and FFO per share are in %s, the market cap is in %s."
+                         % (r["ticker"], r["currency"], r["amount_currency"]))
+        # The annual rate can repeat one payment of an uneven year (a larger final dividend).
+        if r["paid_1y"] and r["dividend_rate"] and abs(r["dividend_rate"] / r["paid_1y"] - 1.0) > 0.25:
+            notes.append("%s paid %.4g per share over the past 12 months, a yield of %.1f%%; the annual rate Yahoo "
+                         "Finance states is %.4g."
+                         % (r["ticker"], r["paid_1y"], r["paid_1y_yield"] * 100.0, r["dividend_rate"]))
     return {"rows": rows, "source": "Yahoo Finance (yfinance)", "notes": notes}
 
 

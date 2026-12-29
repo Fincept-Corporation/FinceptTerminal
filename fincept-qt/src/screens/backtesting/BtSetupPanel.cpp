@@ -26,6 +26,7 @@
 #include <QLayout>
 #include <QLineEdit>
 #include <QListView>
+#include <QMouseEvent>
 #include <QPushButton>
 #include <QScreen>
 #include <QScrollBar>
@@ -51,6 +52,26 @@ constexpr int kPickerIdRole = Qt::UserRole + 1;
 constexpr int kPickerSearchRole = Qt::UserRole + 2;
 
 /// Wheel over an unfocused spin box / combo scrolls the panel instead of changing the value.
+/// The text of a check box that is too long for one line: it wraps, and a click on it counts.
+class BtCheckText : public QLabel {
+  public:
+    BtCheckText(QCheckBox* check, const QString& text, QWidget* parent) : QLabel(text, parent), check_(check) {
+        setWordWrap(true);
+        setBuddy(check);
+        check->setAccessibleName(text);
+    }
+
+  protected:
+    void mousePressEvent(QMouseEvent* event) override { event->accept(); }
+    void mouseReleaseEvent(QMouseEvent* event) override {
+        if (event->button() == Qt::LeftButton && rect().contains(event->position().toPoint()))
+            check_->toggle();
+    }
+
+  private:
+    QCheckBox* check_;
+};
+
 class BtWheelGuard : public QObject {
   public:
     explicit BtWheelGuard(QScrollArea* scroll) : QObject(scroll), scroll_(scroll) {}
@@ -364,8 +385,8 @@ BtInputStrip::BtInputStrip(ui::InputMemory* memory, QWidget* parent) : QWidget(p
     sh->setSpacing(8);
     flow->addWidget(state_area_);
 
-    // Defaults: the locale's index, 5 years to yesterday.
-    symbols_ = {btview::default_symbol_for_locale()};
+    // Defaults: the index of the user's market, 5 years to yesterday.
+    symbols_ = {btview::default_symbol_for_market()};
     apply_range_preset(QStringLiteral("5Y"));
 
     // Remembered inputs.
@@ -776,10 +797,17 @@ BtSetupPanel::BtSetupPanel(ui::InputMemory* memory, QWidget* parent) : QScrollAr
                               "actually used (ASSUMPTIONS)."),
                            body_);
     dv->addWidget(data_note_);
-    synthetic_check_ = new QCheckBox(tr("Allow synthetic data when real prices cannot be loaded"), body_);
+    synthetic_check_ = new QCheckBox(body_);
     synthetic_check_->setProperty("inputMemoryIgnore", true); // never remembered: an explicit, per-session choice
     synthetic_check_->setToolTip(tr("Off by default. A run on random-walk prices is marked SYNTHETIC everywhere."));
-    dv->addWidget(synthetic_check_);
+    auto* synthetic_row = new QHBoxLayout;
+    synthetic_row->setSpacing(6);
+    synthetic_row->addWidget(synthetic_check_, 0, Qt::AlignTop);
+    auto* synthetic_text =
+        new BtCheckText(synthetic_check_, tr("Allow synthetic data when real prices cannot be loaded"), body_);
+    synthetic_text->setToolTip(synthetic_check_->toolTip());
+    synthetic_row->addWidget(synthetic_text, 1);
+    dv->addLayout(synthetic_row);
 
     // ── footer ──
     auto* foot = new QWidget(body_);
@@ -877,6 +905,15 @@ BtSetupPanel::BtSetupPanel(ui::InputMemory* memory, QWidget* parent) : QScrollAr
 
 BtSetupPanel::~BtSetupPanel() = default;
 
+bool BtSetupPanel::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == widget() && event->type() == QEvent::LayoutRequest) {
+        const int unit = QFontMetrics(font()).averageCharWidth();
+        const int need = widget()->minimumSizeHint().width() + verticalScrollBar()->sizeHint().width();
+        setMinimumWidth(std::clamp(need, unit * 34, unit * 60));
+    }
+    return QScrollArea::eventFilter(watched, event);
+}
+
 QWidget* BtSetupPanel::add_section(const QString& id, const QString& title, QVBoxLayout** body) {
     auto* head = new QToolButton(body_);
     head->setObjectName(QStringLiteral("btSectionHead"));
@@ -921,6 +958,10 @@ QWidget* BtSetupPanel::field_row(QWidget* parent, const QString& label, QWidget*
     l->setBuddy(editor);
     editor->setParent(row);
     editor->setAccessibleName(label);
+    // Room for its longest choice or largest number is not needed: the panel is narrow.
+    editor->setMinimumWidth(QFontMetrics(editor->font()).averageCharWidth() * 11);
+    if (auto* combo = qobject_cast<QComboBox*>(editor))
+        combo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     h->addWidget(l);
     h->addStretch(1);
     h->addWidget(editor, 2);
@@ -936,6 +977,7 @@ void BtSetupPanel::set_engine(const QString& slug, const QString& display_name) 
     if (changed_engine) {
         engine_caps_ = QJsonObject(); // the previous engine's; the host sends this one's when known
         catalog_ready_ = false;
+        catalog_error_.clear();
         catalog_ = StrategyCatalog{};
         strategy_id_.clear();
         editors_.clear();
@@ -954,9 +996,17 @@ void BtSetupPanel::set_engine_capabilities(const QJsonObject& caps) {
     update_support();
 }
 
+void BtSetupPanel::set_catalog_error(const QString& why) {
+    if (catalog_ready_)
+        return; // the list on screen stays
+    catalog_error_ = why;
+    update_strategy_header();
+}
+
 void BtSetupPanel::set_catalog(const StrategyCatalog& catalog) {
     catalog_ = catalog;
     catalog_ready_ = true;
+    catalog_error_.clear();
     QString want = engine_memory_ ? engine_memory_->value(QStringLiteral("strategy")).toString() : QString();
     const Strategy* found = nullptr;
     for (const Strategy& s : catalog_.strategies)
@@ -984,12 +1034,19 @@ void BtSetupPanel::set_catalog(const StrategyCatalog& catalog) {
 }
 
 void BtSetupPanel::select_strategy(const QString& id) {
+    if (!catalog_ready_) {
+        if (engine_memory_)
+            engine_memory_->set_value(QStringLiteral("strategy"), id); // set_catalog() selects it
+        return;
+    }
     const Strategy* s = nullptr;
     for (const Strategy& x : catalog_.strategies)
         if (x.id == id)
             s = &x;
-    if (!s)
+    if (!s) {
+        pending_params_ = QJsonObject(); // they were for that strategy
         return;
+    }
     const bool same = id == strategy_id_;
     strategy_id_ = id;
     if (engine_memory_)
@@ -1016,7 +1073,10 @@ QVector<StrategyParam> BtSetupPanel::params_schema() const {
 void BtSetupPanel::update_strategy_header() {
     const Strategy* s = strategy();
     if (!s) {
-        strategy_btn_->setText(catalog_ready_ ? tr("Pick a strategy  ▾") : tr("Loading strategies…"));
+        strategy_btn_->setText(catalog_ready_             ? tr("Pick a strategy  ▾")
+                               : catalog_error_.isEmpty() ? tr("Loading strategies…")
+                                                          : tr("Strategy list failed: click to load it again"));
+        strategy_btn_->setToolTip(catalog_error_.isEmpty() ? tr("Pick a strategy (F4)") : catalog_error_);
         strategy_desc_->clear();
         strategy_desc_->hide();
         strategy_note_->hide();
@@ -1488,12 +1548,13 @@ void BtSetupPanel::set_venue_cost_default(const QString& preset_id) {
 QString BtSetupPanel::validation_error() const {
     const Strategy* s = strategy();
     if (!catalog_ready_)
-        return tr("The strategy list is still loading.");
+        return catalog_error_.isEmpty() ? tr("The strategy list is still loading.")
+                                        : tr("The strategy list could not be loaded: %1").arg(catalog_error_);
     if (!s)
         return tr("Pick a strategy.");
     if (!s->supported)
         return tr("%1 cannot run here: %2").arg(s->name, s->reason.isEmpty() ? tr("not supported") : s->reason);
-    if (params_error_->isVisible() && !params_error_->text().isEmpty())
+    if (!params_error_->text().isEmpty()) // whether or not the section showing it is open
         return params_error_->text();
     return {};
 }
@@ -1548,8 +1609,11 @@ int BtSetupPanel::changed_count() const {
 }
 
 void BtSetupPanel::open_picker(QWidget* anchor) {
-    if (!catalog_ready_)
+    if (!catalog_ready_) {
+        if (!catalog_error_.isEmpty())
+            emit reload_requested();
         return;
+    }
     picker_->popup_at(anchor ? anchor : strategy_btn_);
 }
 

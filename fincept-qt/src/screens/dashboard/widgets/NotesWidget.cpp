@@ -1,50 +1,44 @@
 #include "screens/dashboard/widgets/NotesWidget.h"
 
 #include "screens/dashboard/canvas/DashboardTemplates.h"
+#include "screens/notes/NotesLogic.h"
 #include "storage/repositories/NotesRepository.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/theme/Theme.h"
 
 #include <QComboBox>
-#include <QPlainTextEdit>
-#include <QPushButton>
+#include <QDateTime>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QFontMetrics>
+#include <QFormLayout>
+#include <QHBoxLayout>
+#include <QJsonObject>
 #include <QKeyEvent>
+#include <QLabel>
+#include <QMouseEvent>
+#include <QPlainTextEdit>
+#include <QPointer>
+#include <QPushButton>
+#include <QSpinBox>
 #include <QTextBlock>
 #include <QTextBrowser>
 #include <QTextCursor>
 #include <QTextDocument>
-#include <QDateTime>
-#include <QDialog>
-#include <QDialogButtonBox>
-#include <QFormLayout>
-#include <QHBoxLayout>
-#include <QJsonObject>
-#include <QLabel>
-#include <QMouseEvent>
-#include <QPointer>
-#include <QSpinBox>
 
 #include <algorithm>
 
 namespace fincept::screens::widgets {
 
 namespace {
-QString notes_format_relative(const QString& iso) {
-    if (iso.isEmpty())
+QString notes_format_relative(const QString& db_time) {
+    if (db_time.isEmpty())
         return QStringLiteral("--");
-    const QDateTime dt = QDateTime::fromString(iso, Qt::ISODate);
+    const QDateTime dt = notes::parse_db_time(db_time); // the database keeps UTC, without saying so
     if (!dt.isValid())
-        return iso.left(10);
-    const qint64 secs = dt.secsTo(QDateTime::currentDateTime());
-    if (secs < 60)
-        return QStringLiteral("now");
-    if (secs < 3600)
-        return QString::number(secs / 60) + QStringLiteral("m");
-    if (secs < 86400)
-        return QString::number(secs / 3600) + QStringLiteral("h");
-    if (secs < qint64{7} * 86400)
-        return QString::number(secs / 86400) + QStringLiteral("d");
-    return dt.toString("MMM d");
+        return db_time.left(10);
+    return notes::relative_time(dt.toMSecsSinceEpoch(), QDateTime::currentMSecsSinceEpoch(),
+                                ui::formatting::display_zone());
 }
 
 QString priority_color(const QString& p) {
@@ -460,7 +454,7 @@ QJsonObject DeskNoteWidget::config() const {
 void DeskNoteWidget::apply_config(const QJsonObject& cfg) {
     seed_ = cfg.value("seed").toString().trimmed();
     edited_ = cfg.contains(QStringLiteral("text"));
-    text_ = edited_ ? cfg.value("text").toString().left(64 * 1024) : QString();
+    text_ = edited_ ? cfg.value("text").toString().left(64LL * 1024) : QString();
     if (editing_) {
         editing_ = false;
         editor_->hide();
@@ -530,7 +524,7 @@ void DeskNoteWidget::finish_edit(bool save) {
         return;
     editing_ = false;
     if (save) {
-        const QString t = editor_->toPlainText().left(64 * 1024);
+        const QString t = editor_->toPlainText().left(64LL * 1024);
         const QString seed_text = seed_.isEmpty() ? QString() : template_note_seed(seed_);
         // Saving the seed unchanged keeps the note "unedited" (it then follows
         // the seed of later versions).

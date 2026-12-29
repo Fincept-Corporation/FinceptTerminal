@@ -10,10 +10,9 @@
 #include "core/market/MarketSessions.h"
 #include "services/algo_trading/AlgoRuleLogic.h"
 #include "services/algo_trading/AlgoStrategyLibrary.h"
+#include "services/markets/MarketDataService.h"
 #include "storage/sqlite/Database.h"
 #include "trading/AccountManager.h"
-#include "trading/BrokerInterface.h"
-#include "trading/BrokerRegistry.h"
 
 #include <QDate>
 #include <QDateTime>
@@ -26,6 +25,7 @@
 #include <QtConcurrent>
 
 #include <cmath>
+#include <utility>
 
 namespace fincept::services::algo {
 
@@ -255,7 +255,7 @@ void AlgoTradingService::delete_strategy(const QString& id) {
 
 // ── Backtesting (native C++ engine) ────────────────────────────────────────────
 
-QString AlgoTradingService::default_exchange_hint(const QString& symbol) {
+QString AlgoTradingService::default_exchange_hint(const QString& symbol, const QString& account_id) {
     const QString s = symbol.trimmed().toUpper();
     const int colon = s.indexOf(QLatin1Char(':'));
     if (colon > 0)
@@ -263,19 +263,35 @@ QString AlgoTradingService::default_exchange_hint(const QString& symbol) {
     // A connected broker lists the exchanges it trades; its first one is where a
     // bare symbol typed for it lives.
     auto& accts = trading::AccountManager::instance();
-    for (const auto& acc : accts.active_accounts()) {
-        if (accts.connection_state(acc.account_id) != trading::ConnectionState::Connected)
-            continue;
-        if (auto* broker = trading::BrokerRegistry::instance().get(acc.broker_id)) {
-            const auto ex = broker->profile().exchanges;
-            if (!ex.isEmpty())
-                return ex.first();
+    QString account = account_id;
+    if (account.isEmpty()) {
+        for (const auto& acc : accts.active_accounts()) {
+            if (accts.connection_state(acc.account_id) == trading::ConnectionState::Connected) {
+                account = acc.account_id;
+                break;
+            }
         }
-        break;
     }
+    if (const QStringList traded = accts.account_exchanges(account); !traded.isEmpty())
+        return traded.first();
     // Otherwise the user's market region (Settings → market), primary venue first.
     const auto& prof = fincept::core::market::MarketProfileStore::instance().current();
     return prof.venues.isEmpty() ? QString() : prof.venues.first();
+}
+
+void AlgoTradingService::lookup_public_prices(const QStringList& tickers, PricesCallback done) {
+    MarketDataService::instance().fetch_quotes(
+        tickers, [tickers, done = std::move(done)](bool ok, const QVector<QuoteData>& quotes) {
+            QHash<QString, double> prices;
+            for (const auto& q : quotes) {
+                if (!std::isfinite(q.price) || q.price <= 0)
+                    continue;
+                for (const QString& t : tickers)
+                    if (t.compare(q.symbol, Qt::CaseInsensitive) == 0)
+                        prices.insert(t, q.price);
+            }
+            done(ok, prices);
+        });
 }
 
 QJsonObject AlgoTradingService::backtest_summary(const QJsonObject& r) {
@@ -293,6 +309,22 @@ QJsonObject AlgoTradingService::backtest_summary(const QJsonObject& r) {
             s[QLatin1String(k)] = v;
     }
     s["cost_preset"] = r.value("cost_model").toObject().value("preset");
+    // What a trade brought on average and how much the trades differ, in percent of the entry value: a
+    // deployment of the strategy is compared with these (DeploymentCheck.h).
+    const QJsonArray trades = r.value("trades").toArray();
+    if (trades.size() >= 2) {
+        double sum = 0;
+        for (const auto& v : trades)
+            sum += v.toObject().value("pnl_pct").toDouble();
+        const double average = sum / static_cast<double>(trades.size());
+        double squares = 0;
+        for (const auto& v : trades) {
+            const double d = v.toObject().value("pnl_pct").toDouble() - average;
+            squares += d * d;
+        }
+        s["trade_avg_pct"] = average;
+        s["trade_sd_pct"] = std::sqrt(squares / static_cast<double>(trades.size() - 1));
+    }
     // Thinned equity curve for sparklines (keeps the last point).
     const QJsonArray eq = r.value("equity_curve").toArray();
     QJsonArray thin;
@@ -349,9 +381,42 @@ struct AlgoSvcRun {
     int lookback_days = 365;
     bool have_range = false;
     bool live_tf = false;
+    bool preset_costs = false; // no cost model chosen: the exchange's own
+    QDate from;
+    QDate to;
     qint64 range_start_ms = 0;
     qint64 range_end_ms = 0;
 };
+
+// All that depends on the exchange whose bars are tested.
+void algo_svc_set_venue(AlgoSvcRun& run, const fincept::core::market::Venue* venue) {
+    namespace fa = fincept::algo;
+    const int tf_secs = fa::bar_seconds_for(run.timeframe);
+    // The From / To dates are the exchange's calendar dates.
+    const QTimeZone tz = venue ? fincept::core::market::venue_timezone(*venue) : QTimeZone(QTimeZone::UTC);
+    run.range_start_ms = run.have_range ? QDateTime(run.from, QTime(0, 0), tz).toMSecsSinceEpoch() : 0;
+    run.range_end_ms = run.have_range ? QDateTime(run.to.addDays(1), QTime(0, 0), tz).toMSecsSinceEpoch() : 0;
+    run.cfg.venue = fa::venue_id_of(venue);
+    run.cfg.currency = fa::venue_currency_of(venue);
+    run.cfg.periods_per_year = fa::algo_periods_per_year(venue, tf_secs);
+    run.cfg.trading_days_per_year = venue ? fincept::core::market::trading_days_per_year(*venue) : 252.0;
+    if (run.preset_costs) {
+        // The venue's approximate preset rather than a silent zero-cost run (the report names
+        // the preset and says it is approximate).
+        run.cfg.costs = fa::execution::model_or_default({}, fa::venue_country_of(venue), tf_secs < 86400);
+    }
+}
+
+// A ticker that is not on the exchange it was read on was answered by its US listing (AAPL typed by
+// a user at home on the NSE): the run is that listing's, and the text says so. Empty otherwise.
+QString algo_svc_use_listing(AlgoSvcRun& run, const fincept::algo::FetchedBars& bars) {
+    const QString expected = run.cfg.venue;
+    if (fincept::algo::venue_id_of(bars.venue) == expected)
+        return {};
+    algo_svc_set_venue(run, bars.venue);
+    return AlgoTradingService::tr("%1 is not listed on %2: these are the bars of its US listing, in %3.")
+        .arg(run.cfg.symbol, expected.isEmpty() ? run.exchange_hint : expected, run.cfg.currency);
+}
 
 AlgoSvcRun algo_svc_prepare(const AlgoStrategy& strategy, const QString& symbol, const QString& start_date,
                             const QString& end_date, double capital, const QString& exchange_hint_in) {
@@ -359,9 +424,9 @@ AlgoSvcRun algo_svc_prepare(const AlgoStrategy& strategy, const QString& symbol,
     AlgoSvcRun run;
     // CandleDataFetcher only knows "the last N days, ending now". Fetch from (From -
     // indicator warm-up) up to today, then trim to [From, To] once the candles are in.
-    const QDate d1 = QDate::fromString(start_date, "yyyy-MM-dd");
-    const QDate d2 = QDate::fromString(end_date, "yyyy-MM-dd");
-    run.have_range = d1.isValid() && d2.isValid() && d1 < d2;
+    run.from = QDate::fromString(start_date, "yyyy-MM-dd");
+    run.to = QDate::fromString(end_date, "yyyy-MM-dd");
+    run.have_range = run.from.isValid() && run.to.isValid() && run.from < run.to;
 
     // "live" evaluates per tick when deployed; its warm-up / backtest bars are the
     // bars the runner aggregates (live_bar_timeframe), so indicator periods mean
@@ -386,13 +451,9 @@ AlgoSvcRun algo_svc_prepare(const AlgoStrategy& strategy, const QString& symbol,
                                                                         strategy.exit_conditions, kAlgoSvcBtWarmupBars);
     const int warm_days = qMax(3, static_cast<int>(std::ceil(warmup_bars / bars_per_day * 1.6)) + 2);
     if (run.have_range)
-        run.lookback_days = static_cast<int>(d1.daysTo(QDate::currentDate())) + warm_days + 1;
+        run.lookback_days = static_cast<int>(run.from.daysTo(QDate::currentDate())) + warm_days + 1;
     if (run.lookback_days < 1)
         run.lookback_days = 365;
-    // The From / To dates are the exchange's calendar dates.
-    const QTimeZone tz = venue ? fincept::core::market::venue_timezone(*venue) : QTimeZone(QTimeZone::UTC);
-    run.range_start_ms = run.have_range ? QDateTime(d1, QTime(0, 0), tz).toMSecsSinceEpoch() : 0;
-    run.range_end_ms = run.have_range ? QDateTime(d2.addDays(1), QTime(0, 0), tz).toMSecsSinceEpoch() : 0;
 
     // Data source: a connected broker if one exists, otherwise native Yahoo.
     auto& accts = trading::AccountManager::instance();
@@ -419,20 +480,11 @@ AlgoSvcRun algo_svc_prepare(const AlgoStrategy& strategy, const QString& symbol,
     cfg.side = strategy.entry_side.isEmpty() ? QStringLiteral("BUY") : strategy.entry_side;
     cfg.risk_free_pct = strategy.risk_free_pct;
     cfg.symbol = symbol.trimmed().toUpper();
-    cfg.venue = fa::venue_id_of(venue);
-    cfg.currency = fa::venue_currency_of(venue);
-    cfg.periods_per_year = fa::algo_periods_per_year(venue, tf_secs);
-    cfg.trading_days_per_year = venue ? fincept::core::market::trading_days_per_year(*venue) : 252.0;
     cfg.warmup_bars = warmup_bars;
-    if (strategy.cost_model.isEmpty()) {
-        // No model chosen yet: the venue's approximate preset rather than a silent
-        // zero-cost run (the report names the preset and says it is approximate).
-        cfg.costs = fa::execution::preset(fa::execution::default_preset_for(fa::venue_country_of(venue),
-                                                                            tf_secs < 86400))
-                        .model;
-    } else {
+    run.preset_costs = strategy.cost_model.isEmpty();
+    if (!run.preset_costs)
         cfg.costs = fa::CostModel::from_json(strategy.cost_model);
-    }
+    algo_svc_set_venue(run, venue);
     run.yahoo = fa::yahoo_symbol_for(symbol, run.exchange_hint);
     return run;
 }
@@ -496,18 +548,17 @@ void AlgoTradingService::run_backtest(const AlgoStrategy& strategy, const QStrin
     QPointer<AlgoTradingService> self = this;
     fa::CandleDataFetcher::instance().fetch(
         symbol, run.timeframe, run.lookback_days, run.source, run.broker_id, run.account_id,
-        [self, run, my_seq, cancel, strategy_id](bool ok, const QVector<fa::OhlcvCandle>& fetched,
-                                                 const QString& err) mutable {
+        [self, run, my_seq, cancel, strategy_id](bool ok, const fa::FetchedBars& fetched, const QString& err) mutable {
             if (!self || my_seq != self->backtest_seq_ || cancel->load())
                 return; // superseded or cancelled
-            if (!ok || fetched.isEmpty()) {
+            if (!ok) {
                 self->backtest_running_ = false;
-                emit self->error_occurred("backtest",
-                                          err.isEmpty() ? tr("No price data for %1").arg(run.cfg.symbol) : err);
+                emit self->error_occurred("backtest", tr("No price data for %1: %2").arg(run.cfg.symbol, err));
                 return;
             }
+            const QString other_listing = algo_svc_use_listing(run, fetched);
             QString trim_err;
-            const QVector<fa::OhlcvCandle> candles = algo_svc_trim(fetched, run, &trim_err);
+            const QVector<fa::OhlcvCandle> candles = algo_svc_trim(fetched.candles, run, &trim_err);
             if (candles.isEmpty()) {
                 self->backtest_running_ = false;
                 emit self->error_occurred("backtest", trim_err);
@@ -531,10 +582,15 @@ void AlgoTradingService::run_backtest(const AlgoStrategy& strategy, const QStrin
                     },
                     Qt::QueuedConnection);
             };
-            (void)QtConcurrent::run([worker_self, cfg, candles, cancel, my_seq, strategy_id]() {
-                const QJsonObject result = fa::BacktestEngine::run(candles, cfg);
+            (void)QtConcurrent::run([worker_self, cfg, candles, cancel, my_seq, strategy_id, other_listing]() {
+                QJsonObject result = fa::BacktestEngine::run(candles, cfg);
                 if (!worker_self)
                     return;
+                if (!other_listing.isEmpty()) {
+                    QJsonArray warnings = result.value("warnings").toArray();
+                    warnings.prepend(other_listing);
+                    result["warnings"] = warnings;
+                }
                 QMetaObject::invokeMethod(
                     worker_self.data(),
                     [worker_self, result, cancel, my_seq, strategy_id]() {
@@ -552,7 +608,7 @@ void AlgoTradingService::run_backtest(const AlgoStrategy& strategy, const QStrin
                     Qt::QueuedConnection);
             });
         },
-        run.exchange_hint);
+        run.exchange_hint, /*this_listing_only=*/!exchange_hint_in.isEmpty());
 }
 
 void AlgoTradingService::cancel_optimization() {
@@ -582,16 +638,17 @@ void AlgoTradingService::run_optimization(const AlgoStrategy& strategy, const QS
     QPointer<AlgoTradingService> self = this;
     fa::CandleDataFetcher::instance().fetch(
         symbol, run.timeframe, run.lookback_days, run.source, run.broker_id, run.account_id,
-        [self, run, my_seq, cancel, stop_losses, take_profits, oos_fraction](
-            bool ok, const QVector<fa::OhlcvCandle>& fetched, const QString& err) mutable {
+        [self, run, my_seq, cancel, stop_losses, take_profits, oos_fraction](bool ok, const fa::FetchedBars& fetched,
+                                                                             const QString& err) mutable {
             if (!self || my_seq != self->optimize_seq_ || cancel->load())
                 return;
-            if (!ok || fetched.isEmpty()) {
-                emit self->optimization_failed(err.isEmpty() ? tr("No price data for %1").arg(run.cfg.symbol) : err);
+            if (!ok) {
+                emit self->optimization_failed(tr("No price data for %1: %2").arg(run.cfg.symbol, err));
                 return;
             }
+            const QString other_listing = algo_svc_use_listing(run, fetched);
             QString trim_err;
-            const QVector<fa::OhlcvCandle> candles = algo_svc_trim(fetched, run, &trim_err);
+            const QVector<fa::OhlcvCandle> candles = algo_svc_trim(fetched.candles, run, &trim_err);
             if (candles.isEmpty()) {
                 emit self->optimization_failed(trim_err);
                 return;
@@ -608,7 +665,7 @@ void AlgoTradingService::run_optimization(const AlgoStrategy& strategy, const QS
             QPointer<AlgoTradingService> worker_self = self;
             const fa::BacktestConfig base = run.cfg;
             (void)QtConcurrent::run([worker_self, base, candles, warm, is_end, oos_bars, stop_losses, take_profits,
-                                     cancel, my_seq]() {
+                                     cancel, my_seq, other_listing]() {
                 const QVector<fa::OhlcvCandle> in_sample = candles.mid(0, is_end);
                 QJsonArray ret_rows, sharpe_rows, dd_rows, trades_rows;
                 double best_sharpe = -1e300;
@@ -682,6 +739,7 @@ void AlgoTradingService::run_optimization(const AlgoStrategy& strategy, const QS
                 out["symbol"] = base.symbol;
                 out["currency"] = base.currency;
                 out["costs_applied"] = !base.costs.is_zero();
+                out["warnings"] = other_listing.isEmpty() ? QJsonArray() : QJsonArray{other_listing};
 
                 if (best_i >= 0) {
                     QJsonObject best;

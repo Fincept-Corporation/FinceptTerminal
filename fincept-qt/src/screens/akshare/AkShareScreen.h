@@ -39,6 +39,8 @@ struct QueryResult;
 
 namespace fincept::screens {
 
+class AsiaAnalysisPage;
+
 /// Data source descriptor for AkShare scripts.
 struct AkShareSource {
     QString id;
@@ -96,6 +98,7 @@ class AkShareScreen : public QWidget, public IStatefulScreen, public fincept::IG
     void on_search_changed(const QString& text);
     void on_execute();
     void on_view_toggle();
+    void show_analysis(bool on);
     void on_refresh();
 
   private:
@@ -145,6 +148,9 @@ class AkShareScreen : public QWidget, public IStatefulScreen, public fincept::IG
 
     /// Status text after a query: the endpoint, plus the parameter boxes it does not use (the
     /// script reports them as "ignored_params").
+    /// The source's name in the user's language ("" for no source) and its button text.
+    QString source_name(int index) const;
+    static QString source_button_text(const AkShareSource& source);
     static QString query_status_text(const QString& endpoint, const QStringList& ignored);
 
     // Symbol linking (see class comment)
@@ -202,10 +208,12 @@ class AkShareScreen : public QWidget, public IStatefulScreen, public fincept::IG
     QTableView* data_table_ = nullptr;
     asia_links::ResultModel* model_ = nullptr;
     QPlainTextEdit* json_view_ = nullptr;
+    AsiaAnalysisPage* analysis_ = nullptr;
     QJsonArray json_rows_; // rows of the result on screen, for the JSON view (filled when shown)
     bool json_dirty_ = false;
     quint64 json_seq_ = 0; // the JSON document build whose answer is still wanted (built off the GUI thread)
     QPushButton* view_toggle_btn_ = nullptr;
+    QPushButton* analysis_btn_ = nullptr;
     QPushButton* exec_btn_ = nullptr;
     QPushButton* refresh_btn_ = nullptr;
     QLabel* data_status_ = nullptr;

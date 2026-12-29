@@ -285,12 +285,15 @@ Result<void> CacheDatabase::open(const QString& path) {
         db_.setDatabaseName(path);
         if (!db_.open())
             return gate_error(db::classify(db_.lastError()), "cannot open: " + db_.lastError().text());
+        db::prepare_new_file(db_);
         GateResult g =
             run_open_gate(db_, kSchemaVersion, expected, [this](int from) { return create_tables(from); });
         // WAL (with read-back and fallback), mmap off, busy timeout — only once
         // the file is known to be ours.
-        if (g.verdict == GateVerdict::Ok)
+        if (g.verdict == GateVerdict::Ok) {
             journal_mode_ = db::apply_pragmas(db_, kCachePragmas, /*set_journal_mode=*/true);
+            db::rewrite_if_worth(db_);
+        }
         return g;
     };
 

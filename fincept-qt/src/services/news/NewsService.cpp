@@ -188,7 +188,7 @@ void NewsService::record_volume_history() {
         return;
     const qint64 now = QDateTime::currentSecsSinceEpoch();
     const qint64 to = now - (now % 3600); // start of the current (partial) hour
-    const qint64 from = to - 6 * 3600;
+    const qint64 from = to - 6LL * 3600;
     auto counts = fincept::NewsArticleRepository::instance().hourly_counts(from, to);
     if (counts.is_err())
         return;
@@ -330,6 +330,14 @@ int NewsService::feeds_backing_off() const {
         if (it->retry_after > now)
             ++n;
     return n;
+}
+
+QHash<QString, qint64> NewsService::known_since() const {
+    QHash<QString, qint64> out;
+    for (const RSSFeed& feed : effective_feeds_snapshot_)
+        if (const qint64 since = feed_reach_.value(feed.id).since(); since > 0)
+            out[feed.source] = std::max(out.value(feed.source), since);
+    return out;
 }
 
 void NewsService::reset_feed_health(const QString& feed_id) {
@@ -495,7 +503,10 @@ void NewsService::pump_feed_queue(const std::shared_ptr<FeedQueue>& queue) {
         req.setHeader(QNetworkRequest::UserAgentHeader, kBrowserUserAgent);
         req.setRawHeader("Accept",
                          "application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.9, */*;q=0.8");
-        req.setRawHeader("Accept-Language", "en-US,en;q=0.9");
+        // The outlet's own language: a feed that negotiates must not answer in another one.
+        req.setRawHeader("Accept-Language", feed.lang.isEmpty() || feed.lang == QLatin1String("en")
+                                                ? QByteArrayLiteral("en-US,en;q=0.9")
+                                                : feed.lang.toLatin1() + ",en;q=0.5");
         req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
         req.setTransferTimeout(kFeedTransferTimeoutMs);
 
@@ -538,6 +549,11 @@ void NewsService::pump_feed_queue(const std::shared_ptr<FeedQueue>& queue) {
                         else if (batch.isEmpty())
                             why = problem.isEmpty() ? QStringLiteral("no items") : problem;
                         self->note_feed_result(feed, why.isEmpty(), http_code, why, static_cast<int>(batch.size()));
+                        QVector<qint64> times;
+                        for (const NewsArticle& a : std::as_const(batch))
+                            if (!a.undated)
+                                times.append(a.sort_ts);
+                        self->feed_reach_[feed.id].add(times);
                         queue->on_done(feed, std::move(batch));
                     },
                     Qt::QueuedConnection);
@@ -621,6 +637,7 @@ void NewsService::run_fetch(bool force, bool progressive, ArticlesCallback cb) {
 }
 
 void NewsService::start_network_fetch(bool progressive, ArticlesCallback cb) {
+    ++running_fetches_; // until finish_fetch(), or below when no feed is enabled
     // The feed list comes from the database (rss_feeds overlay): read it on a
     // worker, then start the requests from the GUI thread (the NAM lives here).
     QPointer<NewsService> self = this;
@@ -636,6 +653,7 @@ void NewsService::start_network_fetch(bool progressive, ArticlesCallback cb) {
                 self->effective_feeds_snapshot_ = feeds;
                 self->feed_count_ = static_cast<int>(feeds.size());
                 if (feeds.isEmpty()) {
+                    --self->running_fetches_;
                     LOG_INFO("NewsService", "No news feeds are enabled — nothing to fetch");
                     cb(true, {});
                     if (progressive)
@@ -700,6 +718,7 @@ void NewsService::emit_partial(const std::shared_ptr<FetchState>& state) {
 }
 
 void NewsService::finish_fetch(const std::shared_ptr<FetchState>& state) {
+    --running_fetches_;
     const QVector<NewsArticle>& all = state->all; // already in canonical order
     if (state->progressive)
         emit articles_partial(all, state->done, state->total);
@@ -752,7 +771,7 @@ void NewsService::load_recent_from_db(qint64 since_ts, int limit, ArticlesCallba
                                   }),
                    rows.end());
         for (auto& a : rows) {
-            if (a.time.isEmpty())
+            if (a.time.isEmpty() && !a.undated)
                 a.time = QLocale().toString(QDateTime::fromSecsSinceEpoch(a.sort_ts).toLocalTime(), QLocale::ShortFormat);
             // Stored labels follow the current rules (a row classified by an
             // older build kept e.g. URGENT for a road-safety story).

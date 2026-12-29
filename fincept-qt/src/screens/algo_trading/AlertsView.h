@@ -60,6 +60,9 @@ struct AlertsWatchRow {
     QString timeframe;
     QString rule_text;     ///< plain-language rules
     QString status;        ///< idle | watching | fired | error …
+    int symbols_decided = 0; ///< how many its last check could decide, of `symbols_checked`
+    int symbols_checked = 0;
+    QString note;          ///< why the others were not; empty = all were
     QString data_source;   ///< Broker | Auto | YFinance
     bool active = true;
     int interval_sec = 60;
@@ -122,7 +125,8 @@ class AlertsView : public QWidget {
     void test_requested(const QString& watch_id);
     void active_toggle_requested(const QString& watch_id, bool on);
     void delete_requested(const QString& watch_id);
-    void quick_symbols_requested(const QStringList& symbols);
+    /// `exchange` = where the list's bare names are listed.
+    void quick_symbols_requested(const QStringList& symbols, const QString& exchange);
     void retry_watches_requested();
     void retry_history_requested();
 
@@ -184,7 +188,8 @@ class AlertsView : public QWidget {
     QSpinBox* interval_spin_ = nullptr;
     QSpinBox* cooldown_spin_ = nullptr;
     QCheckBox* providers_check_ = nullptr;
-    QPushButton* nifty_btn_ = nullptr;
+    void label_quick_lists();
+    QPushButton* nifty_btn_ = nullptr; ///< the first quick list: NIFTY in India, else the home large caps
     QPushButton* bank_btn_ = nullptr;
     QLabel* message_ = nullptr;
     QLabel* name_lbl_ = nullptr;

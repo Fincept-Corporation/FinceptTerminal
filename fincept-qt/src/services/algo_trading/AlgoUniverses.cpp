@@ -97,7 +97,8 @@ QVector<AlgoUniverse> algo_universes() {
         u.id = QStringLiteral("region:") + p.id;
         u.name = au_tr("%1 — large caps (%2)").arg(fincept::core::market::market_profile_name(p)).arg(p.movers.size());
         u.region = p.id;
-        u.symbols = p.movers; // Yahoo tickers with suffixes
+        u.exchange_hint = p.venues.value(0); // for the US names, which carry no suffix
+        u.symbols = p.movers;                // Yahoo tickers with suffixes
         u.source = au_tr("Region large-cap list from the market profile (a short list, not an index).");
         if (p.id == current)
             regions.prepend(u);

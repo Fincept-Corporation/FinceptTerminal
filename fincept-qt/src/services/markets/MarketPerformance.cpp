@@ -12,17 +12,19 @@ namespace {
 
 struct MperfBar {
     QDate date;
-    double close = 0;
+    double close = 0; // dividends included: for changes and volatility
+    double price = 0; // this and the range as traded: levels to compare a quote with
     double high = 0;
     double low = 0;
 };
 
-// A daily bar is stamped at the session's local midnight. Shifting by 12 h
+// A daily bar is stamped at the session's local midnight. Shifting by 13 h
 // before taking the UTC calendar day lands inside the session's own date for
-// every UTC offset in (-12 h, +12 h] — Tokyo's 15:00Z-the-day-before included.
+// every UTC offset in (-11 h, +13 h] — Tokyo's 15:00Z-the-day-before and New
+// Zealand's summer time included (as equity::tmath::daily_utc_midnight()).
 QDate mperf_session_date(qint64 ts) {
     constexpr qint64 kDay = 86'400;
-    const qint64 shifted = ts + kDay / 2;
+    const qint64 shifted = ts + 13 * 3'600;
     qint64 days = shifted / kDay;
     if (shifted % kDay < 0)
         --days; // floor division for pre-1970 stamps
@@ -57,11 +59,13 @@ PerformanceStats compute_performance(const QVector<HistoryPoint>& daily, double 
     for (const HistoryPoint& p : daily) {
         if (p.timestamp <= 0 || !std::isfinite(p.close) || p.close <= 0)
             continue;
+        const HistoryPoint traded = p.as_traded();
         MperfBar b;
         b.date = mperf_session_date(p.timestamp);
         b.close = p.close;
-        b.high = (std::isfinite(p.high) && p.high > 0) ? p.high : p.close;
-        b.low = (std::isfinite(p.low) && p.low > 0) ? p.low : p.close;
+        b.price = traded.close;
+        b.high = (std::isfinite(traded.high) && traded.high > 0) ? traded.high : traded.close;
+        b.low = (std::isfinite(traded.low) && traded.low > 0) ? traded.low : traded.close;
         bars.append(b);
     }
     if (bars.isEmpty())
@@ -80,16 +84,18 @@ PerformanceStats compute_performance(const QVector<HistoryPoint>& daily, double 
     bars = std::move(uniq);
 
     s.as_of = bars.last().date;
-    s.last = (std::isfinite(live_price) && live_price > 0) ? live_price : bars.last().close;
+    const bool live = std::isfinite(live_price) && live_price > 0;
+    s.last = live ? live_price : bars.last().price;
+    // Where the changes run to, on the same basis as the closes they start from.
+    const double to = live ? live_price : bars.last().close;
 
     constexpr int kBoundaryToleranceDays = 4;
-    s.change_1w_pct = mperf_pct(s.last, mperf_base_close(bars, s.as_of.addDays(-7), 0));
-    s.change_1m_pct = mperf_pct(s.last, mperf_base_close(bars, s.as_of.addMonths(-1), 0));
-    s.change_3m_pct = mperf_pct(s.last, mperf_base_close(bars, s.as_of.addMonths(-3), 0));
-    s.change_6m_pct = mperf_pct(s.last, mperf_base_close(bars, s.as_of.addMonths(-6), 0));
-    s.change_ytd_pct =
-        mperf_pct(s.last, mperf_base_close(bars, QDate(s.as_of.year() - 1, 12, 31), kBoundaryToleranceDays));
-    s.change_1y_pct = mperf_pct(s.last, mperf_base_close(bars, s.as_of.addYears(-1), kBoundaryToleranceDays));
+    s.change_1w_pct = mperf_pct(to, mperf_base_close(bars, s.as_of.addDays(-7), 0));
+    s.change_1m_pct = mperf_pct(to, mperf_base_close(bars, s.as_of.addMonths(-1), 0));
+    s.change_3m_pct = mperf_pct(to, mperf_base_close(bars, s.as_of.addMonths(-3), 0));
+    s.change_6m_pct = mperf_pct(to, mperf_base_close(bars, s.as_of.addMonths(-6), 0));
+    s.change_ytd_pct = mperf_pct(to, mperf_base_close(bars, QDate(s.as_of.year() - 1, 12, 31), kBoundaryToleranceDays));
+    s.change_1y_pct = mperf_pct(to, mperf_base_close(bars, s.as_of.addYears(-1), kBoundaryToleranceDays));
 
     // 52-week range: bars dated after the one-year anchor, plus the live price.
     const QDate year_ago = s.as_of.addYears(-1);
@@ -101,7 +107,7 @@ PerformanceStats compute_performance(const QVector<HistoryPoint>& daily, double 
         hi = (hi < 0) ? b.high : std::max(hi, b.high);
         lo = (lo < 0) ? b.low : std::min(lo, b.low);
     }
-    if (std::isfinite(live_price) && live_price > 0 && hi > 0) {
+    if (live && hi > 0) {
         hi = std::max(hi, live_price);
         lo = std::min(lo, live_price);
     }
@@ -130,6 +136,14 @@ PerformanceStats compute_performance(const QVector<HistoryPoint>& daily, double 
         s.volatility_20d_pct = sd * std::sqrt(static_cast<double>(periods_per_year)) * 100.0;
     }
     return s;
+}
+
+bool rose_since(const QVector<double>& xs, const QVector<double>& ys, double from_ms) {
+    const qsizetype n = std::min(xs.size(), ys.size());
+    if (n == 0)
+        return true;
+    const qsizetype first = std::lower_bound(xs.cbegin(), xs.cbegin() + n, from_ms) - xs.cbegin();
+    return ys.at(n - 1) >= ys.at(std::min(first, n - 1));
 }
 
 } // namespace fincept::services

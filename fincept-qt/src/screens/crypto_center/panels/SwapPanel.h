@@ -98,6 +98,8 @@ class SwapPanel : public QWidget {
     /// confirmed, errored, or the attempt cap is reached. Owned by a parented
     /// QTimer; auto-cleans on destruction.
     void start_status_poll(const QString& sig);
+    /// The transaction does something else than what was typed: say so and stop.
+    void refuse_swap(const QString& reason);
 
     /// Find a holding by mint in `latest_balance_.tokens`, returning nullopt
     /// if not held. Native SOL (sol_lamports) is surfaced as a synthetic

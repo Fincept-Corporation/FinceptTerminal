@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Insert brand-new translated strings into all 11 Qt .ts files under their
+"""Insert brand-new translated strings into all 14 Qt .ts files under their
 correct (namespace-qualified) contexts. Surgical text insertion — existing
 content is untouched; new <message> blocks are appended to an existing context
 (before its </context>) or a fresh <context> is created (before </TS>).
@@ -21,8 +21,8 @@ import json
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
 
-LANGS = ["de_DE", "es_ES", "fr_FR", "id_ID", "it_IT", "pt_BR",
-         "tr_TR", "vi_VN", "zh_CN", "zh_HK", "zh_TW"]
+LANGS = ["de_DE", "es_ES", "fr_FR", "id_ID", "it_IT", "ko_KR", "ms_MY", "pt_BR",
+         "ru_RU", "tr_TR", "vi_VN", "zh_CN", "zh_HK", "zh_TW"]
 
 
 def message_block(source, translation):

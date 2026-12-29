@@ -1,6 +1,6 @@
 // src/screens/economics/panels/BisPanel.h
 // BIS (Bank for International Settlements) — SDMX API, no API key required.
-// 13 statistical domains: exchange rates, central bank rates, credit, house prices, etc.
+// 8 statistical domains: policy rates, exchange rates, credit, debt service, property and consumer prices.
 // Script: bis_data.py
 #pragma once
 
@@ -29,6 +29,7 @@ class BisPanel : public EconPanelBase {
 
     QComboBox* dataset_combo_ = nullptr;
     QLineEdit* country_input_ = nullptr;
+    QString country_default_; ///< what the dataset filled in: replaced with the next dataset's
     QLineEdit* start_input_ = nullptr;
     QLineEdit* end_input_ = nullptr;
 

@@ -25,7 +25,8 @@
 // Event conventions TaskRunService understands
 //   * Status event whose data carries "session_uuid" / "remote_task_id": binds
 //     that id to the run (first value wins).
-//   * Usage event with data "turn_end": true counts one agent turn (TaskRun::turns).
+//   * Usage event with data "turn_end": true counts one agent turn (TaskRun::turns);
+//     with "credits_unreported": true too, a turn whose bill never came.
 //   * data "verbose": true marks detail rows a transcript may leave out.
 //   * Error event data "code": machine-readable reason ("insufficient_credits",
 //     "not_waiting", "agent_busy", …).

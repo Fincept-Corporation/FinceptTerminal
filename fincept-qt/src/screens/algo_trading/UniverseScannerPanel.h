@@ -43,6 +43,10 @@ class UniverseScannerPanel : public QWidget {
     /// cash exchange its broker lists, your saved lists, NIFTY top 20, custom.
     void populate_universes();
     void deploy_symbol(const QString& symbol);
+    /// How many of the scan's symbols are being decided, in the status line.
+    void show_coverage();
+    bool strategy_by_id(const QString& id, fincept::services::algo::AlgoStrategy* out) const;
+    /// The one picked above.
     bool current_strategy(fincept::services::algo::AlgoStrategy* out) const;
     /// The strategy pane (what the scan runs).
     void update_strategy_summary();
@@ -62,10 +66,13 @@ class UniverseScannerPanel : public QWidget {
     QVector<fincept::services::algo::AlgoStrategy> strategies_;
     QString watch_id_; // non-empty while a scan is running
     bool running_ = false;
-    // The running scan's exchange (from the universe; empty = per symbol) and broker:
-    // a match's price is shown in its listing's currency.
-    QString scan_exchange_hint_;
+    // What the matches on screen were found with, whatever the controls above say now: the
+    // exchange of their bare symbols, the account, the strategy and whether it sells first.
+    QString scan_exchange_;
+    QString scan_account_id_;
     QString scan_broker_id_;
+    QString scan_strategy_id_;
+    bool scan_short_ = false;
 };
 
 } // namespace fincept::screens

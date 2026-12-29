@@ -6,9 +6,7 @@
 //
 // Config (persisted): { "account_id": "<uuid>" }
 //
-// Only NON-terminal orders are displayed — the terminal-status list mirrors
-// the Equity Trading blotter's (complete/filled/traded/executed/cancelled/
-// rejected/expired/closed/replaced/done_for_day/stopped/suspended). Widget
+// Only orders that are not done (trading::order_is_done) are displayed. Widget
 // does not filter by symbol; users can open a per-symbol view from Equity
 // Trading.
 
@@ -51,7 +49,6 @@ class OrderBookMiniWidget : public BaseWidget {
     void hub_resubscribe();
     void hub_unsubscribe_all();
     QString resolve_account_id() const;
-    static bool is_working(const QString& status);
 
     QString account_id_;
     QString broker_id_;

@@ -45,9 +45,9 @@ constexpr int kAuditRotateKeep = 10;
 // Writer thread: a TRACE..INFO line reaches the OS at most this long after it was
 // logged (WARN / ERROR / AUDIT wake the writer at once).
 constexpr int kFlushIntervalMs = 250;
-constexpr qsizetype kWakeBytes = 8 * 1024;
+constexpr qsizetype kWakeBytes = 8LL * 1024;
 // Queue bound (only reached when the disk stalls) and what a full queue does.
-constexpr qsizetype kQueueMaxBytes = 4 * 1024 * 1024;
+constexpr qsizetype kQueueMaxBytes = 4LL * 1024 * 1024;
 constexpr int kQueueFullWaitMs = 200;     // non-GUI WARN/ERROR wait this long for room
 constexpr int kAuditQueueMaxLines = 10000; // GUI-thread audit lines waiting for the writer
 constexpr int kAuditSyncWaitMs = 1000;     // non-GUI audit: bounded wait for the file
@@ -57,7 +57,7 @@ constexpr qint64 kWriteRetryMs = 1000; // after a failed write, retry this much 
 constexpr int kRateLimitMaxKeys = 1024;
 constexpr int kTransitionMaxKeys = 1024;
 constexpr int kRecentProblemsMax = 200;
-constexpr qsizetype kMaxMessageChars = 16 * 1024; // safety net; the policy budget is 500
+constexpr qsizetype kMaxMessageChars = 16LL * 1024; // safety net; the policy budget is 500
 
 constexpr int kAuditLevel = 6; // level index of AUDIT lines (not a LogLevel: it has no threshold)
 constexpr std::array<const char*, 7> kLoggerLevelNames = {"TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL", "AUDIT"};
@@ -147,8 +147,7 @@ constexpr qsizetype kLoggerTimestampChars = 29;
 // P1.5 + P1.6 — `utc_ms` rendered at the local offset: the same text as
 // QDateTime::toString("yyyy-MM-dd HH:mm:ss.zzz") + "+HH:MM", e.g.
 // 2026-04-18 03:12:08.123+05:30. Writes 29 chars into `buf`, returns the length.
-int logger_put_timestamp(char* buf, qint64 utc_ms) {
-    const int offset_sec = logger_utc_offset_sec(utc_ms);
+int logger_put_timestamp(char* buf, qint64 utc_ms, int offset_sec) {
     const qint64 local_ms = utc_ms + qint64(offset_sec) * 1000;
     qint64 days = local_ms / 86400000;
     qint64 ms_of_day = local_ms % 86400000;
@@ -179,6 +178,10 @@ int logger_put_timestamp(char* buf, qint64 utc_ms) {
     *p++ = ':';
     p = logger_put_digits(p, (abs_off % 3600) / 60, 2);
     return static_cast<int>(p - buf);
+}
+
+int logger_put_timestamp(char* buf, qint64 utc_ms) {
+    return logger_put_timestamp(buf, utc_ms, logger_utc_offset_sec(utc_ms));
 }
 
 // ── Thread label (policy C.8) ───────────────────────────────────────────────
@@ -430,7 +433,7 @@ struct LoggerRedactRoots {
     bool app_explicit = false;
     QString home;
     bool home_known = false;
-    QStringList first_party{QStringLiteral("api.finceptterminal.ai"), QStringLiteral("api.fincept.in")};
+    QStringList first_party{QStringLiteral("api.finceptterminal.ai")};
 };
 
 LoggerRedactRoots& logger_roots() {
@@ -1606,6 +1609,61 @@ void Logger::flush() {
     }
     QMutexLocker f(&s.file_mutex);
     s.drain_locked(false);
+}
+
+qsizetype Logger::crash_line(char* buf, qsizetype size, const char* msg) const {
+    qsizetype n = 0;
+    const auto put = [&](const char* text, bool escape = false) {
+        for (; *text && n + 2 < size; ++text) {
+            if (escape && (*text == '"' || *text == '\\'))
+                buf[n++] = '\\';
+            buf[n++] = static_cast<unsigned char>(*text) < 0x20 ? ' ' : *text;
+        }
+    };
+    // The local offset of the line before: asking Qt for it could allocate.
+    const qint64 packed = g_logger_offset_cache.load(std::memory_order_acquire);
+    const qint64 wall =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    char stamp[kLoggerTimestampChars + 1];
+    stamp[logger_put_timestamp(stamp, wall, packed >= 0 ? static_cast<int>(packed & 0xFFFFF) - (1 << 19) : 0)] = 0;
+    if (json_mode_.load(std::memory_order_relaxed)) {
+        put("{\"level\":\"FATAL\",\"msg\":\"");
+        put(msg, true);
+        put("\",\"tag\":\"Crash\",\"ts\":\"");
+        put(stamp);
+        put("\"}");
+    } else {
+        put("[");
+        put(stamp);
+        put("] [FATAL] [Crash] ");
+        put(msg);
+    }
+    if (n < size)
+        buf[n++] = '\n';
+    return n;
+}
+
+bool Logger::last_words(const char* text, qsizetype size) {
+    State& s = *s_;
+    if (!s.file_mutex.tryLock(100))
+        return false;
+    // Through the open file, not a second handle: on Windows this one keeps its own position and would
+    // write the next lines over whatever another handle has added.
+    const bool open = s.log_file.isOpen();
+    if (open) {
+        if (s.queue_mutex.tryLock(100)) {
+            if (!s.pending.isEmpty()) {
+                s.bytes_written += qMax<qint64>(0, s.log_file.write(s.pending));
+                s.pending.resize(0); // keeps its memory: nothing is freed either
+                s.pending_lines = 0;
+            }
+            s.queue_mutex.unlock();
+        }
+        s.bytes_written += qMax<qint64>(0, s.log_file.write(text, size));
+    }
+    s.file_mutex.unlock();
+    return open;
 }
 
 void Logger::flush_and_close() {

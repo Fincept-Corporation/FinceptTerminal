@@ -2,6 +2,14 @@
 Open Exchange Rates Data Fetcher
 Open Exchange Rates free tier: 170+ currency rates, historical rates,
 time-series, and OHLC data.
+
+Commands (without dates: yesterday, or the last 30 days):
+  latest [base=USD] [symbols]
+  historical [date] [base=USD] [symbols]
+  series [start] [end] [base=USD] [symbols]
+  ohlc [start_time] [period=1m] [base=USD] [symbols]
+  convert [from_currency=USD] [to_currency=EUR] [amount=1]
+  currencies
 """
 import sys
 import json
@@ -82,6 +90,11 @@ def convert(from_currency: str, to_currency: str, amount: str = "1") -> Any:
     return _make_request("convert.json", params)
 
 
+def _arg(args, index, default=None):
+    """One argument; the default when it is missing or empty."""
+    return args[index] if len(args) > index and args[index] else default
+
+
 def main(args=None):
     if args is None:
         args = sys.argv[1:]
@@ -96,23 +109,23 @@ def main(args=None):
         symbols = args[2] if len(args) > 2 else None
         result = get_latest(base, symbols)
     elif command == "historical":
-        date = args[1] if len(args) > 1 else "2024-01-01"
-        base = args[2] if len(args) > 2 else "USD"
-        symbols = args[3] if len(args) > 3 else None
+        date = _arg(args, 1, fc.ago(days=1))
+        base = _arg(args, 2, "USD")
+        symbols = _arg(args, 3)
         result = get_historical(date, base, symbols)
     elif command == "currencies":
         result = get_currencies()
     elif command == "series":
-        start = args[1] if len(args) > 1 else "2024-01-01"
-        end = args[2] if len(args) > 2 else "2024-12-31"
-        base = args[3] if len(args) > 3 else "USD"
-        symbols = args[4] if len(args) > 4 else None
+        start = _arg(args, 1, fc.ago(days=30))
+        end = _arg(args, 2, fc.ago())
+        base = _arg(args, 3, "USD")
+        symbols = _arg(args, 4)
         result = get_time_series(start, end, base, symbols)
     elif command == "ohlc":
-        start_time = args[1] if len(args) > 1 else "2024-01-01T00:00:00Z"
-        period = args[2] if len(args) > 2 else "1m"
-        base = args[3] if len(args) > 3 else "USD"
-        symbols = args[4] if len(args) > 4 else None
+        start_time = _arg(args, 1, fc.ago(days=1) + "T00:00:00Z")
+        period = _arg(args, 2, "1m")
+        base = _arg(args, 3, "USD")
+        symbols = _arg(args, 4)
         result = get_ohlc(start_time, period, base, symbols)
     elif command == "convert":
         from_currency = args[1] if len(args) > 1 else "USD"

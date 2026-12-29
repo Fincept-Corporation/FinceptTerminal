@@ -177,13 +177,11 @@ class Drawdowns:
         return float(np.mean([r.depth for r in self._records]))
 
     def recovery_return(self) -> List[float]:
-        """Recovery return for each drawdown (valley to recovery)."""
+        """Valley-to-recovery return of each RECOVERED drawdown (one still open has none)."""
         results = []
         for r in self._records:
             if r.recovery_idx >= 0 and r.valley_val > 0:
                 results.append(float(r.recovery_val / r.valley_val - 1))
-            else:
-                results.append(0.0)
         return results
 
     def avg_recovery_return(self) -> float:

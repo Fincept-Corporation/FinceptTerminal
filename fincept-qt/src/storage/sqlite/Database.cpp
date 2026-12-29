@@ -1,10 +1,10 @@
 #include "storage/sqlite/Database.h"
-#include <QCoreApplication>
 
 #include "core/logging/Logger.h"
 #include "core/privacy/LogRedact.h"
 #include "storage/sqlite/migrations/MigrationRunner.h"
 
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
@@ -16,11 +16,16 @@
 #include <QSqlError>
 #include <QThread>
 
+#include <utility>
+
 namespace fincept {
 
 namespace {
 constexpr const char* kMainConnectionName = "fincept_main";
 constexpr const char* kDbTag = "DB";
+
+/// This thread's last commit() failed and has undone the transaction itself.
+thread_local bool db_commit_undone = false;
 
 // fincept.db connection settings: 20 MB page cache, 5 s lock wait, cascades
 // on, -wal truncated back to 64 MB after checkpoints (a bulk instrument
@@ -71,7 +76,7 @@ QString fincept_db_library_version(QString* error_out) {
 // schema mismatch inside a poll) is written once per minute per statement and
 // kind, with the number of lines held back.
 
-constexpr qint64 kDbRepeatWindowMs = 60 * 1000;
+constexpr qint64 kDbRepeatWindowMs = 60LL * 1000;
 constexpr qint64 kDbSlowGuiMs = 500;     // a statement on the GUI thread
 constexpr qint64 kDbSlowWorkerMs = 2000; // on any other thread
 
@@ -244,6 +249,7 @@ Result<void> Database::open(const QString& path) {
     // Connection settings only — the journal mode is a property of the FILE and
     // is not changed until the inspection below accepts the file.
     db::apply_pragmas(db_, kFinceptDbPragmas, /*set_journal_mode=*/false);
+    db::prepare_new_file(db_); // the first transaction settles it, also one that is rolled back
 
     {
         // Write access, without writing: a RESERVED lock is refused with
@@ -295,6 +301,9 @@ Result<void> Database::open(const QString& path) {
         drop_main_connection();
         return migrated;
     }
+
+    // Nobody else uses the file yet: the time to give back what old rows have left behind.
+    db::rewrite_if_worth(db_);
 
     // Converge the optional news search index with this SQLite library.
     auto fts = ensure_news_fts(db_, fts5);
@@ -510,6 +519,7 @@ Result<void> Database::begin_transaction() {
         db_log_statement_failure("begin", QStringLiteral("BEGIN"), q.lastError(), thread_label(QThread::currentThread()));
         return Result<void>::err(q.lastError().text().toStdString());
     }
+    db_commit_undone = false;
     return Result<void>::ok();
 }
 
@@ -519,14 +529,20 @@ Result<void> Database::commit() {
         return Result<void>::err("DB connection unavailable on this thread");
     QSqlQuery q(conn);
     if (!q.exec("COMMIT")) {
-        db_log_statement_failure("commit", QStringLiteral("COMMIT"), q.lastError(),
-                                 thread_label(QThread::currentThread()));
-        return Result<void>::err(q.lastError().text().toStdString());
+        const QSqlError error = q.lastError();
+        db_log_statement_failure("commit", QStringLiteral("COMMIT"), error, thread_label(QThread::currentThread()));
+        // After some errors SQLite has rolled back by itself; this one then fails, harmlessly.
+        QSqlQuery undo(conn);
+        undo.exec(QStringLiteral("ROLLBACK"));
+        db_commit_undone = true;
+        return Result<void>::err(error.text().toStdString());
     }
     return Result<void>::ok();
 }
 
 Result<void> Database::rollback() {
+    if (std::exchange(db_commit_undone, false))
+        return Result<void>::ok();
     QSqlDatabase conn = connection();
     if (!conn.isOpen())
         return Result<void>::err("DB connection unavailable on this thread");

@@ -1,10 +1,12 @@
 // src/screens/equity_research/EquityPeersTab.cpp
 #include "screens/equity_research/EquityPeersTab.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "screens/equity_research/EquityResearchFormat.h"
 #include "screens/equity_research/EquityResearchLinks.h"
 #include "screens/equity_research/EquityResearchUi.h"
 #include "services/equity/EquityResearchService.h"
+#include "services/equity/EquityValuationModels.h"
 #include "services/markets/FxRateService.h"
 #include "ui/formatting/FormatWidgets.h"
 #include "ui/formatting/NumberFormat.h"
@@ -81,8 +83,8 @@ const PeerMetric kPeerMetrics[] = {
     {"gm", QT_TRANSLATE_NOOP("EquityPeersTab", "GROSS MGN"), pm_gm, PeerMetric::Percent, true},
     {"om", QT_TRANSLATE_NOOP("EquityPeersTab", "OP MGN"), pm_om, PeerMetric::Percent, true},
     {"nm", QT_TRANSLATE_NOOP("EquityPeersTab", "NET MGN"), pm_nm, PeerMetric::Percent, true},
-    {"rg", QT_TRANSLATE_NOOP("EquityPeersTab", "REV GR"), pm_rg, PeerMetric::Percent, true},
-    {"eg", QT_TRANSLATE_NOOP("EquityPeersTab", "EPS GR"), pm_eg, PeerMetric::Percent, false},
+    {"rg", QT_TRANSLATE_NOOP("EquityPeersTab", "REV GR (QTR)"), pm_rg, PeerMetric::Percent, true},
+    {"eg", QT_TRANSLATE_NOOP("EquityPeersTab", "EPS GR (QTR)"), pm_eg, PeerMetric::Percent, false},
     {"de", QT_TRANSLATE_NOOP("EquityPeersTab", "D/E"), pm_de, PeerMetric::Ratio, true},
     {"cr", QT_TRANSLATE_NOOP("EquityPeersTab", "CURRENT"), pm_cr, PeerMetric::Ratio, false},
     {"qr", QT_TRANSLATE_NOOP("EquityPeersTab", "QUICK"), pm_qr, PeerMetric::Ratio, false},
@@ -483,10 +485,9 @@ void EquityPeersTab::on_load_clicked() {
     services::equity::EquityResearchService::instance().fetch_peers(current_symbol_, peers);
 }
 
-void EquityPeersTab::on_peers_loaded(QVector<services::equity::PeerData> peers) {
-    for (const auto& p : peers)
-        if (!requested_symbols_.contains(p.symbol, Qt::CaseInsensitive))
-            return; // another request's answer (Valuation's peer medians, an older list)
+void EquityPeersTab::on_peers_loaded(QVector<services::equity::PeerData> peers, QStringList requested) {
+    if (requested != requested_symbols_)
+        return; // another request's answer (Valuation's shorter list, an older one)
     loading_overlay_->hide_loading();
     cached_peers_ = peers;
     peers_loaded_ = true;
@@ -545,7 +546,9 @@ void EquityPeersTab::populate_table(const QVector<services::equity::PeerData>& p
         sym_item->setForeground(subject ? QColor(ui::colors::AMBER()) : QColor(ui::colors::CYAN()));
         sym_item->setFont(bold);
         sym_item->setData(kPeerSymbolRole, p.symbol);
-        sym_item->setToolTip(QStringLiteral("%1\n%2 · %3 · %4").arg(p.name, p.industry, p.country, p.exchange));
+        sym_item->setToolTip(
+            QStringLiteral("%1\n%2 · %3 · %4")
+                .arg(p.name, i18n::catalog_text(p.industry), i18n::catalog_text(p.country), p.exchange));
         peer_table_->setItem(r, 0, sym_item);
         auto* name = new QTableWidgetItem(p.name);
         name->setToolTip(p.name);
@@ -636,25 +639,31 @@ void EquityPeersTab::update_relative_summary(const QVector<services::equity::Pee
     multiple(tr("P/B"), pm_pb);
     rate(tr("ROE"), pm_roe);
     rate(tr("Net margin"), pm_nm);
-    rate(tr("Rev growth"), pm_rg);
+    rate(tr("Rev growth (qtr)"), pm_rg);
 
-    // Implied price on the peers' median multiples (each scales the price linearly), in the
-    // subject's own quote currency.
+    // Implied price on the peers' median multiples, in the subject's own quote currency. A P/E
+    // scales the price itself; EV/EBITDA scales the enterprise value, and what is left after the
+    // same net debt is the market cap.
     QStringList implied;
     double sum = 0.0;
     int n = 0;
-    auto implied_at = [&](const QString& label, double (*get)(const PD&)) {
-        const double m = med(get, PeerMetric::Multiple), own = get(*subj);
-        if (!std::isfinite(m) || own <= 0.0 || subj->price <= 0.0)
+    auto add_implied = [&](const QString& label, double px) {
+        if (!std::isfinite(px))
             return;
-        const double px = subj->price * m / own;
         implied << QStringLiteral("%1 %2").arg(label, equity_fmt::price(px, subj->currency));
         sum += px;
         ++n;
     };
+    auto implied_at = [&](const QString& label, double (*get)(const PD&)) {
+        const double m = med(get, PeerMetric::Multiple), own = get(*subj);
+        if (std::isfinite(m) && own > 0.0 && subj->price > 0.0)
+            add_implied(label, subj->price * m / own);
+    };
     implied_at(tr("P/E"), pm_pe);
     implied_at(tr("Fwd P/E"), pm_fpe);
-    implied_at(tr("EV/EBITDA"), pm_eve);
+    add_implied(tr("EV/EBITDA"), services::equity::valuation::price_at_ev_multiple(
+                                     subj->price, subj->market_cap, subj->enterprise_value, subj->ev_to_ebitda,
+                                     med(pm_eve, PeerMetric::Multiple)));
     QString text = tr("<b>%1 vs peer median</b> (%n peer(s)): ", "", static_cast<int>(others.size()))
                        .arg(subj->symbol.toHtmlEscaped()) +
                    parts.join(QStringLiteral(" · "));
@@ -664,7 +673,7 @@ void EquityPeersTab::update_relative_summary(const QVector<services::equity::Pee
                    "<span style='color:%3'>(%4 vs %5)</span>")
                     .arg(implied.join(QStringLiteral(" · ")), equity_fmt::price(avg, subj->currency), gap >= 0 ? good : bad,
                          equity_fmt::pct(gap, 1, true), equity_fmt::price(subj->price, subj->currency));
-        text += tr("<br><i>EV/EBITDA scales the price only approximately (net debt is held fixed).</i>");
+        text += tr("<br><i>EV/EBITDA: the enterprise value at the peers' multiple less today's net debt.</i>");
     }
     relative_lbl_->setText(text);
     relative_lbl_->setVisible(!parts.isEmpty() || n > 0);
@@ -753,10 +762,13 @@ void EquityPeersTab::retranslateUi() {
     find_btn_->setText(tr("FIND INDUSTRY PEERS"));
     find_btn_->setToolTip(tr("Same industry on this company's own market first, then the industry's global leaders"));
     export_btn_->setText(tr("EXPORT CSV"));
-    units_lbl_->setText(tr("Trailing ratios from Yahoo Finance. Market caps compare in your display currency (local "
-                           "figure on hover); "
-                           "prices stay in each listing's own currency. Bars show each company's rank within this group "
-                           "(longest = highest value), not a judgement."));
+    units_lbl_->setText(
+        tr("Trailing ratios from Yahoo Finance; REV GR and EPS GR compare the latest quarter with the same quarter a "
+           "year before; P/B, P/S and EV multiples of companies that report in "
+           "another currency or trade as receipts are worked out from company totals. Market caps "
+           "compare in your display currency (local figure on hover); "
+           "prices stay in each listing's own currency. Bars show each company's rank within this group "
+           "(longest = highest value), not a judgement."));
     for (QComboBox* box : {scatter_x_, scatter_y_}) {
         const QSignalBlocker block(box);
         const int keep = box->currentIndex();

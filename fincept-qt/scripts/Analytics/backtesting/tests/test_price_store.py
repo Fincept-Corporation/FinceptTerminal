@@ -2,14 +2,17 @@
 adjustment changes, session dates, inclusive end, errors, concurrency, corruption, LRU cap."""
 import multiprocessing as mp
 import os
+import sys
 import time
+import types
 from datetime import date, timedelta
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from base.price_store import (FileLock, PriceDataError, PriceStore, _encode_entry, currency_for_symbol,
+from base import price_store
+from base.price_store import (FileLock, PriceDataError, PriceStore, YahooFetcher, _encode_entry, currency_for_symbol,
                               normalize_symbol, yahoo_frame_to_raw)
 from helpers import FakeYahoo, child_get_bars, raw_to_yahoo, yahoo_layout
 
@@ -185,6 +188,55 @@ def test_file_lock_excludes_other_holders(tmp_path):
     a.release()
     out = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=60)
     assert out.stdout.strip() == 'True'
+
+
+class _Throttled(YahooFetcher):
+    """Yahoo answering every request with HTTP 429."""
+
+    def _yf(self):
+        def ticker(symbol):
+            raise RuntimeError('Too Many Requests. Rate limited. Try after a while.')
+        return types.SimpleNamespace(Ticker=ticker)
+
+
+@pytest.mark.parametrize('max_wait_s, delays', [
+    (None, [5.0, 15.0, 45.0]),   # a backtest in its own process: fincept_yahoo not loaded yet
+    (90.0, [5.0, 15.0, 45.0]),
+    (8.0, [5.0]),                # the terminal's quote daemon: every price on screen waits behind this one
+    (0.0, []),
+])
+def test_rate_limit_waits_no_longer_than_the_process_allows(monkeypatch, max_wait_s, delays):
+    if max_wait_s is None:
+        monkeypatch.delitem(sys.modules, 'fincept_yahoo', raising=False)
+    else:
+        monkeypatch.setitem(sys.modules, 'fincept_yahoo', types.SimpleNamespace(MAX_WAIT_S=max_wait_s))
+    slept = []
+    monkeypatch.setattr(price_store.time, 'sleep', slept.append)
+    fetch = _Throttled()
+    with pytest.raises(PriceDataError) as err:
+        fetch('SPY', '1d', date(2024, 1, 1), date(2024, 12, 31))
+    assert err.value.code == 'RATE_LIMITED'
+    assert [s for s in slept if s != price_store._PAUSE_S] == delays
+    assert fetch.calls == len(delays) + 1
+
+
+@pytest.mark.parametrize('max_wait_s, lock_s', [(None, 180), (90.0, 180), (8.0, 16)])
+def test_wait_for_another_download_is_bounded_too(tmp_path, monkeypatch, max_wait_s, lock_s):
+    if max_wait_s is None:
+        monkeypatch.delitem(sys.modules, 'fincept_yahoo', raising=False)
+    else:
+        monkeypatch.setitem(sys.modules, 'fincept_yahoo', types.SimpleNamespace(MAX_WAIT_S=max_wait_s))
+    asked = []
+
+    class Busy(FileLock):
+        def acquire(self, blocking=True):
+            asked.append(self.timeout)
+            return False
+    monkeypatch.setattr(price_store, 'FileLock', Busy)
+    st = PriceStore(root=tmp_path / 'p', fetcher=lambda *a: pytest.fail('no download without the lock'), offline=False)
+    res = st.get(['SPY'], '2024-01-01', '2024-12-31', progress=False)
+    assert asked[0] == lock_s
+    assert f'for {lock_s} s' in str(res.errors['SPY'])   # the message names the wait that really happened
 
 
 def test_lru_size_cap(tmp_path, spy):

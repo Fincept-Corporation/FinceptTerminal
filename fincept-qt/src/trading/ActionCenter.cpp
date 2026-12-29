@@ -7,12 +7,10 @@
 #include "storage/sqlite/Database.h"
 #include "trading/AccountManager.h"
 #include "trading/BrokerRegistry.h"
+#include "trading/ExitPlans.h"
 #include "trading/OrderThreadPool.h"
-#include "trading/OrderValidator.h"
-#include "trading/PaperMarkService.h"
-#include "trading/PaperTrading.h"
-#include "trading/TradingEvents.h"
 #include "trading/UnifiedTrading.h"
+#include "trading/instruments/InstrumentService.h"
 
 #include <QCoreApplication>
 #include <QJsonArray>
@@ -98,6 +96,7 @@ QDateTime from_iso(const QString& s) {
 constexpr int kAcExpirySweepMs = 5000;
 constexpr const char* kAcTtlKey = "action_center.pending_ttl_minutes";
 constexpr const char* kAcOneClickPrefix = "action_center.one_click.";
+constexpr const char* kAcTradingLock = "action_center.trading_lock";
 
 // Cached approval-window length (0 = not loaded yet). map_row() needs it for
 // every legacy row, and get_stats() maps up to 100k rows — one settings query
@@ -279,20 +278,106 @@ QStringList ActionCenter::kill_switch_target_labels() const {
     for (const auto& a : AccountManager::instance().list_accounts()) {
         if (!a.is_active || a.trading_mode != QLatin1String("live"))
             continue;
-        out << QString("%1  [%2]").arg(a.display_name.isEmpty() ? a.account_id : a.display_name, a.broker_id);
+        // Where a broker has no separate list of holdings, the shares one keeps are positions too.
+        const bool sells_all = !InstrumentService::instance().has_list(a.broker_id);
+        out << QString("%1  [%2]").arg(a.display_name.isEmpty() ? a.account_id : a.display_name, a.broker_id) +
+                   (sells_all ? tr(": sells the shares you hold there as well") : QString());
     }
     return out;
 }
 
-bool ActionCenter::run_kill_switch() {
+namespace {
+
+// One account's part of the kill switch.
+void ac_flatten(ActionCenter::KillSwitchAccountResult& r) {
+    if (r.skipped)
+        return;
+    const auto detail = [](const QString& error) { return error.isEmpty() ? QStringLiteral("no detail") : error; };
+    auto& trading = UnifiedTrading::instance();
+    try {
+        // Orders FIRST: a resting stop-loss or trigger order left behind after the square-off
+        // would fire later and open a fresh position in the other direction.
+        const auto c = trading.cancel_all_orders(r.account_id);
+        if (c.success && c.data) {
+            r.orders_cancelled = int(c.data->canceled_order_ids.size());
+            r.orders_cancel_failed = int(c.data->failed.size());
+            for (const auto& f : c.data->failed)
+                r.errors << QString("cancel %1: %2").arg(f.first, f.second);
+        } else {
+            r.errors << QString("cancel-all failed: %1").arg(detail(c.error));
+        }
+        const IBroker* broker = BrokerRegistry::instance().get(r.broker_id);
+        if (broker && broker->profile().trigger_orders) {
+            const auto triggers = trading.list_gtts(r.account_id);
+            if (!triggers.success)
+                r.errors << QString("trigger orders could not be read: %1").arg(detail(triggers.error));
+            // Those that protect a position go with it below; those of holdings stay, as the holdings do.
+            const QSet<QString> exits = ExitPlans::instance().exit_orders_of(r.account_id);
+            for (const GttOrder& order : triggers.data.value_or(QVector<GttOrder>{})) {
+                if (order.status.compare(QLatin1String("active"), Qt::CaseInsensitive) != 0 ||
+                    exits.contains(order.gtt_id))
+                    continue;
+                if (const auto gone = trading.cancel_gtt(r.account_id, order.gtt_id); gone.success) {
+                    ++r.orders_cancelled;
+                } else {
+                    ++r.orders_cancel_failed;
+                    r.errors << QString("cancel trigger order %1: %2").arg(order.gtt_id, detail(gone.error));
+                }
+            }
+        }
+        const auto p = trading.close_all_positions(r.account_id);
+        if (p.success && p.data) {
+            r.positions_closed = int(p.data->closed_symbols.size());
+            r.positions_close_failed = int(p.data->failed.size());
+            for (const auto& f : p.data->failed)
+                r.errors << QString("close %1: %2").arg(f.first, f.second);
+        } else {
+            r.errors << QString("square-off failed: %1").arg(detail(p.error));
+        }
+    } catch (const std::exception& e) {
+        r.errors << QString("unexpected error: %1 — check the broker terminal").arg(QString::fromUtf8(e.what()));
+    } catch (...) {
+        r.errors << QStringLiteral("unexpected error — check the broker terminal");
+    }
+    LOG_AUDIT(kAcAudit, "Kill switch finished",
+              {{"venue", r.broker_id},
+               {"account", log_mask(r.account_id)},
+               {"cancelled", r.orders_cancelled},
+               {"cancel_failed", r.orders_cancel_failed},
+               {"closed", r.positions_closed},
+               {"close_failed", r.positions_close_failed},
+               {"error", r.errors.join("; ")}});
+}
+
+} // namespace
+
+bool ActionCenter::trading_locked() const {
+    const auto r = SettingsRepository::instance().get(QString::fromLatin1(kAcTradingLock), "0");
+    return r.is_err() || r.value() == QLatin1String("1"); // a lock that cannot be read is locked
+}
+
+void ActionCenter::set_trading_lock(bool on) {
+    auto r = SettingsRepository::instance().set(QString::fromLatin1(kAcTradingLock), on ? "1" : "0", "action_center");
+    if (r.is_err())
+        LOG_ERROR(kLog,
+                  logf("Trading lock could not be saved", {{"on", on}, {"error", QString::fromStdString(r.error())}}));
+    LOG_AUDIT(kAcAudit, on ? "Trading locked" : "Trading unlocked", {{"scope", "every live account"}});
+    emit trading_lock_changed(on);
+}
+
+bool ActionCenter::run_kill_switch(bool lock_afterwards) {
     bool expected = false;
     if (!kill_switch_running_.compare_exchange_strong(expected, true)) {
         LOG_WARN(kLog, "Kill switch already running — ignoring a second trigger");
         return false;
     }
-    LOG_AUDIT(kAcAudit, "Kill switch engaged",
-              {{"scope", "every active live account"},
-               {"actions", "reject queued orders, stop live algos, cancel open orders, square off positions"}});
+    LOG_AUDIT(
+        kAcAudit, "Kill switch engaged",
+        {{"scope", "every active live account"},
+         {"lock", lock_afterwards},
+         {"actions", "reject queued orders, stop live algos, cancel open and trigger orders, square off positions"}});
+    if (lock_afterwards)
+        set_trading_lock(true); // first: nothing may open a position while the others are closed
 
     QVector<KillSwitchAccountResult> plan;
 
@@ -334,46 +419,10 @@ bool ActionCenter::run_kill_switch() {
 
     QPointer<ActionCenter> self(this);
     (void)QtConcurrent::run(&order_thread_pool(), [self, plan]() mutable {
-        for (auto& r : plan) {
-            if (r.skipped)
-                continue;
-            try {
-                // Cancel FIRST: a resting stop-loss left behind after the square-off
-                // would trigger later and open a fresh position in the other direction.
-                const auto c = UnifiedTrading::instance().cancel_all_orders(r.account_id);
-                if (c.success && c.data.has_value()) {
-                    r.orders_cancelled = int(c.data->canceled_order_ids.size());
-                    r.orders_cancel_failed = int(c.data->failed.size());
-                    for (const auto& f : c.data->failed)
-                        r.errors << QString("cancel %1: %2").arg(f.first, f.second);
-                } else {
-                    r.errors << QString("cancel-all failed: %1").arg(c.error.isEmpty() ? QStringLiteral("no detail")
-                                                                                        : c.error);
-                }
-                const auto p = UnifiedTrading::instance().close_all_positions(r.account_id);
-                if (p.success && p.data.has_value()) {
-                    r.positions_closed = int(p.data->closed_symbols.size());
-                    r.positions_close_failed = int(p.data->failed.size());
-                    for (const auto& f : p.data->failed)
-                        r.errors << QString("close %1: %2").arg(f.first, f.second);
-                } else {
-                    r.errors << QString("square-off failed: %1").arg(p.error.isEmpty() ? QStringLiteral("no detail")
-                                                                                       : p.error);
-                }
-            } catch (const std::exception& e) {
-                r.errors << QString("unexpected error: %1 — check the broker terminal").arg(QString::fromUtf8(e.what()));
-            } catch (...) {
-                r.errors << QStringLiteral("unexpected error — check the broker terminal");
-            }
-            LOG_AUDIT(kAcAudit, "Kill switch finished",
-                      {{"venue", r.broker_id},
-                       {"account", log_mask(r.account_id)},
-                       {"cancelled", r.orders_cancelled},
-                       {"cancel_failed", r.orders_cancel_failed},
-                       {"closed", r.positions_closed},
-                       {"close_failed", r.positions_close_failed},
-                       {"error", r.errors.join("; ")}});
-        }
+        // Every account at once: a broker that does not answer must not hold up the others.
+        QThreadPool pool;
+        pool.setMaxThreadCount(std::max(1, int(plan.size())));
+        QtConcurrent::blockingMap(&pool, plan, &ac_flatten);
         if (!self)
             return;
         QMetaObject::invokeMethod(
@@ -470,6 +519,7 @@ QJsonObject ActionCenter::serialize_unified_order(const UnifiedOrder& order) {
     j["validity"] = order.validity;
     j["stop_loss"] = order.stop_loss;
     j["take_profit"] = order.take_profit;
+    j["trail"] = order.trail;
     j["amo"] = order.amo;
     j["instrument_token"] = order.instrument_token;
     if (!order.source.isEmpty())
@@ -484,7 +534,51 @@ QJsonObject ActionCenter::serialize_basket_order(const BasketOrderRequest& baske
     for (const auto& o : basket.orders)
         orders.append(serialize_unified_order(o));
     j["orders"] = orders;
+    j["legs_belong_together"] = basket.legs_belong_together;
     return j;
+}
+
+QJsonObject ActionCenter::serialize_gtt_order(const GttOrder& order, const QString& source) {
+    QJsonArray legs;
+    for (const GttTrigger& leg : order.triggers) {
+        UnifiedOrder as_order;
+        as_order.symbol = order.symbol;
+        as_order.exchange = order.exchange;
+        as_order.side = leg.side;
+        as_order.quantity = leg.quantity;
+        as_order.product_type = leg.product;
+        as_order.order_type = leg.limit_price > 0 ? OrderType::StopLossLimit : OrderType::StopLoss;
+        as_order.price = leg.limit_price;
+        as_order.stop_price = leg.trigger_price;
+        legs.append(serialize_unified_order(as_order));
+    }
+    const QJsonObject first = legs.first().toObject();
+    return {{"symbol", order.symbol},
+            {"exchange", order.exchange},
+            {"action", first["action"]},
+            {"quantity", first["quantity"]},
+            {"pricetype", order.type == GttOrderType::OCO ? "GTT OCO" : "GTT"},
+            {"last_price", order.last_price},
+            {"legs", legs},
+            {"source", source}};
+}
+
+GttOrder ActionCenter::deserialize_gtt_order(const QJsonObject& json) {
+    GttOrder order;
+    order.symbol = json["symbol"].toString();
+    order.exchange = json["exchange"].toString();
+    order.last_price = json["last_price"].toDouble();
+    for (const QJsonValue& value : json["legs"].toArray()) {
+        const UnifiedOrder leg = deserialize_unified_order(value.toObject());
+        order.triggers.append({.trigger_price = leg.stop_price,
+                               .limit_price = leg.price,
+                               .quantity = leg.quantity,
+                               .side = leg.side,
+                               .order_type = leg.price > 0 ? OrderType::Limit : OrderType::Market,
+                               .product = leg.product_type});
+    }
+    order.type = order.triggers.size() == 2 ? GttOrderType::OCO : GttOrderType::Single;
+    return order;
 }
 
 UnifiedOrder ActionCenter::deserialize_unified_order(const QJsonObject& json) {
@@ -524,6 +618,7 @@ UnifiedOrder ActionCenter::deserialize_unified_order(const QJsonObject& json) {
     o.validity = json.value("validity").toString("DAY");
     o.stop_loss = json.value("stop_loss").toDouble();
     o.take_profit = json.value("take_profit").toDouble();
+    o.trail = json.value("trail").toDouble();
     o.amo = json.value("amo").toBool();
     o.instrument_token = json.value("instrument_token").toString();
     o.source = json.value("source").toString();
@@ -576,7 +671,8 @@ void ActionCenter::populate_display_fields(PendingOrder& po) {
     po.symbol = d.value("symbol").toString();
     po.exchange = d.value("exchange").toString();
     po.action = d.value("action").toString();
-    po.quantity = qty_str(d.value("quantity"));
+    po.quantity = d.contains("position_size") ? QString("to %1").arg(qty_str(d.value("position_size")))
+                                              : qty_str(d.value("quantity"));
     po.price_type = d.value("pricetype").toString(d.value("price_type").toString("MARKET"));
 }
 
@@ -757,113 +853,37 @@ QString ActionCenter::execute_pending(const PendingOrder& po, bool& ok, QString&
         err = QStringLiteral("Kill switch engaged — order not sent");
         return {};
     }
-    if (po.order_type == "placeorder" || po.order_type == "smartorder") {
-        // Smart collapses to a standard place via UnifiedTrading for now —
-        // the serialized order carries the same fields. (place_smart_order
-        // routing can be wired here later without changing the queue/approve
-        // contract.)
-        UnifiedOrder order = deserialize_unified_order(po.order_data);
-        UnifiedOrderResponse resp = UnifiedTrading::instance().place_order(po.account_id, order);
+    auto& trading = UnifiedTrading::instance();
+    if (po.order_type == "placeorder") {
+        const UnifiedOrderResponse resp = trading.place_order(po.account_id, deserialize_unified_order(po.order_data));
         ok = resp.success;
         err = resp.message;
         return resp.order_id;
     }
 
-    if (po.order_type == "placegttorder") {
-        // A GTT is a RESTING trigger — it must NEVER collapse into an immediate
-        // place_order. Route local paper accounts to pt_gtt_place and broker /
-        // native-paper accounts to the broker's native GTT API.
-        auto account = AccountManager::instance().get_account(po.account_id);
-        if (account.account_id.isEmpty()) {
-            err = "Account not found: " + po.account_id;
-            return {};
-        }
-        auto* broker = BrokerRegistry::instance().get(account.broker_id);
-        const auto creds = AccountManager::instance().load_credentials(po.account_id);
-        const bool native_paper = (account.trading_mode == QLatin1String("paper")) && broker &&
-                                  !creds.api_key.isEmpty() && broker->is_paper_environment(creds);
-        const bool is_local_paper = (account.trading_mode == QLatin1String("paper")) && !native_paper;
-        if (!is_local_paper && !broker) {
-            err = "Broker not found: " + account.broker_id;
-            return {};
-        }
+    if (po.order_type == "smartorder") {
         const UnifiedOrder base = deserialize_unified_order(po.order_data);
-        if (base.stop_price <= 0.0) {
-            err = "GTT order missing trigger_price";
-            return {};
-        }
-        // GTTs bypass UnifiedTrading::place_order, so they take the same
-        // validation + settings-driven risk gate here.
-        if (const auto vr = OrderValidator::validate(base); !vr.valid) {
-            err = "Validation failed: " + vr.errors.join("; ");
-            return {};
-        }
-        if (const auto gate = OrderValidator::pre_trade_risk(po.account_id, base, /*broker_routed=*/!is_local_paper);
-            !gate.valid) {
-            err = "Risk check failed: " + gate.errors.join("; ");
-            return {};
-        }
-        GttOrder gtt;
-        gtt.symbol = base.symbol;
-        gtt.exchange = base.exchange;
-        gtt.type = GttOrderType::Single;
-        gtt.last_price = po.order_data.value("last_price").toDouble();
-        GttTrigger trig;
-        trig.trigger_price = base.stop_price; // deserialize maps trigger_price/stop_price here
-        trig.limit_price = base.price;
-        trig.quantity = base.quantity;
-        trig.side = base.side;
-        // GTT legs are Market or Limit only: SL-M fires at market on trigger,
-        // Limit / SL carry their limit price.
-        trig.order_type = (base.order_type == OrderType::Market || base.order_type == OrderType::StopLoss)
-                              ? OrderType::Market
-                              : OrderType::Limit;
-        trig.product = base.product_type;
-        gtt.triggers.append(trig);
+        SmartOrder order;
+        order.symbol = base.symbol;
+        order.exchange = base.exchange;
+        order.action = base.side;
+        order.quantity = base.quantity;
+        order.position_size = po.order_data.value("position_size").toDouble();
+        order.order_type = base.order_type;
+        order.price = base.price;
+        order.trigger_price = base.stop_price;
+        order.product_type = base.product_type;
+        order.source = base.source;
+        const auto resp = trading.place_smart_order(po.account_id, order);
+        ok = resp.success;
+        err = resp.success ? QString() : resp.error;
+        return resp.data ? resp.data->order_id : QString();
+    }
 
-        const QList<LogField> gtt_fields{{"venue", is_local_paper ? QStringLiteral("paper") : account.broker_id},
-                                         {"account", log_mask(po.account_id)},
-                                         {"mode", account.trading_mode},
-                                         {"symbol", base.symbol},
-                                         {"exchange", base.exchange},
-                                         {"side", order_side_str(base.side)},
-                                         {"type", "gtt"},
-                                         {"qty", base.quantity},
-                                         {"trigger", base.stop_price},
-                                         {"price", base.price},
-                                         {"pending_id", po.id}};
-        GttPlaceResponse resp;
-        if (is_local_paper) {
-            if (account.paper_portfolio_id.isEmpty()) {
-                err = "No paper portfolio for this account";
-                return {};
-            }
-            QString fx_reason;
-            if (!PaperMarkService::prepare_symbol_fx(account.paper_portfolio_id, gtt.symbol, gtt.exchange,
-                                                     &fx_reason)) {
-                err = fx_reason;
-                return {};
-            }
-            LOG_AUDIT(kAcAudit, logf("Order submitted", gtt_fields));
-            resp = pt_gtt_place(account.paper_portfolio_id, gtt);
-            if (resp.success) {
-                QMetaObject::invokeMethod(&PaperMarkService::instance(), &PaperMarkService::resync,
-                                          Qt::QueuedConnection);
-            }
-        } else {
-            // Brokers without a gtt_place override return the base-class
-            // "GTT not supported for this broker" — surfaced as a rejection.
-            LOG_AUDIT(kAcAudit, logf("Order submitted", gtt_fields));
-            resp = broker->gtt_place(creds, gtt);
-        }
-        {
-            auto f = gtt_fields;
-            if (resp.success)
-                f.append(LogField("order_id", resp.gtt_id));
-            else
-                f.append(LogField("reason", resp.error));
-            LOG_AUDIT(kAcAudit, logf(resp.success ? QStringLiteral("Order accepted") : QStringLiteral("Order rejected"), f));
-        }
+    if (po.order_type == "placegttorder") {
+        // A resting trigger: it never becomes an immediate order.
+        const GttPlaceResponse resp =
+            trading.place_gtt(po.account_id, deserialize_gtt_order(po.order_data), po.order_data["source"].toString());
         ok = resp.success;
         err = resp.error;
         return resp.gtt_id;
@@ -872,6 +892,7 @@ QString ActionCenter::execute_pending(const PendingOrder& po, bool& ok, QString&
     if (po.order_type == "basketorder") {
         BasketOrderRequest basket;
         basket.strategy_name = po.order_data.value("strategy").toString();
+        basket.legs_belong_together = po.order_data.value("legs_belong_together").toBool();
         const QJsonArray arr = po.order_data.value("orders").toArray();
         for (const auto& v : arr)
             basket.orders.append(deserialize_unified_order(v.toObject()));

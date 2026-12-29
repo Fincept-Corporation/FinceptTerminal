@@ -59,8 +59,10 @@ class PortfolioOptimizationService:
         Args:
             market_caps: Market capitalizations (proxy for equilibrium weights)
             cov_matrix: Covariance matrix of returns
-            views: Dict of asset -> expected return view
-            view_confidences: Dict of asset -> confidence (0-1)
+            views: Dict of asset -> expected total return
+            view_confidences: Dict of asset -> confidence, 0 (ignore the view) to 1
+                (certain): the share of the way from the equilibrium estimate to the
+                view that the view moves it on its own
             risk_free_rate: Risk-free rate
             tau: Scaling factor for uncertainty in prior (typically 0.01-0.05)
             risk_aversion: Market risk aversion coefficient
@@ -72,48 +74,47 @@ class PortfolioOptimizationService:
             return {"success": False, "error": "SciPy not available"}
 
         try:
-            # Step 1: Calculate market equilibrium returns (reverse optimization)
+            # Step 1: Calculate market equilibrium returns (reverse optimization).
+            # delta * Sigma * w is the return ABOVE the risk-free rate; the views are total
+            # returns, so the rate is added before the two are blended.
             market_weights = market_caps / market_caps.sum()
-            equilibrium_returns = risk_aversion * cov_matrix @ market_weights
+            equilibrium_returns = risk_free_rate + risk_aversion * cov_matrix @ market_weights
 
             # Step 2: Prepare views
             assets = list(cov_matrix.columns)
             n_assets = len(assets)
-            n_views = len(views)
+            tau_cov = tau * cov_matrix.values
 
-            # View matrix P (n_views x n_assets)
-            P = np.zeros((n_views, n_assets))
-            Q = np.zeros(n_views)  # View returns
+            # A view on asset i with uncertainty omega moves its estimate by the share
+            #     tau*s_ii / (tau*s_ii + omega)
+            # of the way from the equilibrium to the view. That share is the confidence c, so
+            #     omega = tau*s_ii * (1 - c) / c
+            # c = 0: omega is infinite, the view says nothing and is left out. c = 1: omega is
+            # zero, the estimate is the view.
+            active = []
+            for asset, view_return in views.items():
+                if asset not in assets:
+                    raise ValueError(f"the view on {asset} is not about one of the assets")
+                confidence = float(view_confidences[asset]) if asset in view_confidences else float("nan")
+                if not 0.0 <= confidence <= 1.0:
+                    raise ValueError(f"the view on {asset} needs a confidence between 0 and 1")
+                if confidence > 0:
+                    active.append((assets.index(asset), float(view_return), confidence))
 
-            for i, (asset, view_return) in enumerate(views.items()):
-                if asset in assets:
-                    asset_idx = assets.index(asset)
-                    P[i, asset_idx] = 1.0
-                    Q[i] = view_return
+            P = np.zeros((len(active), n_assets))  # one row per view
+            Q = np.zeros(len(active))              # view returns
+            omega = np.zeros(len(active))
+            for i, (idx, view_return, confidence) in enumerate(active):
+                P[i, idx] = 1.0
+                Q[i] = view_return
+                omega[i] = tau_cov[idx, idx] * (1 - confidence) / confidence
 
-            # Uncertainty in views (Omega matrix)
-            Omega = np.zeros((n_views, n_views))
-            for i, (asset, confidence) in enumerate(view_confidences.items()):
-                if asset in assets:
-                    asset_idx = assets.index(asset)
-                    # Lower confidence = higher uncertainty
-                    view_var = (1 - confidence) * tau * cov_matrix.iloc[asset_idx, asset_idx]
-                    # confidence == 1 would make Omega singular (np.linalg.inv raises)
-                    Omega[i, i] = max(view_var, 1e-12)
-
-            # Step 3: Black-Litterman formula
-            # Posterior returns = equilibrium + adjustment from views
-            tau_cov = tau * cov_matrix
-
-            # M matrix
-            M_inv = np.linalg.inv(tau_cov) + P.T @ np.linalg.inv(Omega) @ P
-            M = np.linalg.inv(M_inv)
-
-            # Posterior expected returns
-            posterior_returns = M @ (
-                np.linalg.inv(tau_cov) @ equilibrium_returns.values +
-                P.T @ np.linalg.inv(Omega) @ Q
-            )
+            # Step 3: Black-Litterman formula, in the form that inverts the view block only
+            # (a certain view has omega = 0, which has no inverse)
+            prior = equilibrium_returns.values
+            gain = tau_cov @ P.T @ np.linalg.inv(P @ tau_cov @ P.T + np.diag(omega))
+            posterior_returns = prior + gain @ (Q - P @ prior)
+            M = tau_cov - gain @ P @ tau_cov  # uncertainty left in the estimate
 
             # Posterior covariance
             posterior_cov = cov_matrix + M
@@ -154,7 +155,10 @@ class PortfolioOptimizationService:
                 "sharpe_ratio": float(sharpe),
                 "equilibrium_returns": dict(zip(assets, equilibrium_returns)),
                 "posterior_returns": dict(zip(assets, posterior_returns)),
-                "views_incorporated": len(views),
+                "risk_free_rate": float(risk_free_rate),
+                "views_incorporated": len(active),
+                "market_weights": {asset: float(market_weights[asset]) for asset in assets},
+                "views": {assets[idx]: view_return for idx, view_return, _ in active},
                 "description": "Black-Litterman combines market equilibrium with investor views"
             }
 
@@ -605,4 +609,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[2:3] == ["--stdin"]:  # the terminal's way: a Windows command line ends at 32,767 characters
+        sys.argv[2] = sys.stdin.read()
     main()

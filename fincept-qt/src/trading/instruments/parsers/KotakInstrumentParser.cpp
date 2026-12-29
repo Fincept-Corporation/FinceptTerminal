@@ -14,6 +14,7 @@
 #include <QJsonObject>
 #include <QStringList>
 #include <QStringView>
+#include <QTimeZone>
 
 namespace fincept::trading {
 namespace {
@@ -60,119 +61,68 @@ QByteArray download_kotak(const BrokerCredentials& creds) {
     const QJsonArray files =
         QJsonDocument::fromJson(paths_resp).object().value("data").toObject().value("filesPaths").toArray();
 
-    QByteArray combined;
-    for (const QJsonValue& fv : files) {
-        const QString url = fv.toString();
+    QVector<ListFile> lists;
+    for (const QJsonValue& file : files) {
+        const QString url = file.toString();
         const QString seg = segment_for_file(url);
-        if (seg.isEmpty())
-            continue; // skip nse_com etc.
-        const QByteArray csv = http_get_blocking(url, {}, 30000);
-        if (csv.isEmpty())
-            continue;
-        combined += (kMarker + seg + "\n").toUtf8();
-        combined += csv;
-        if (!csv.endsWith('\n'))
-            combined += '\n';
+        if (!seg.isEmpty()) // not nse_com and the like
+            lists.append({kMarker + seg, url, seg != QLatin1String("CDE_FO")});
     }
-    return combined;
+    return http_get_files_blocking(lists);
 }
 
 QVector<Instrument> parse_kotak(const QByteArray& payload) {
     QVector<Instrument> out;
-    if (payload.isEmpty())
-        return out;
-
-    const QString text = QString::fromUtf8(payload);
-    const QList<QStringView> lines = QStringView(text).split(u'\n');
-
-    QString seg;
-    QHash<QString, int> idx;
-    bool want_header = false;
-    for (const QStringView lv : lines) {
-        const QString line = lv.trimmed().toString();
-        if (line.isEmpty())
-            continue;
-        if (line.startsWith(kMarker)) {
-            seg = line.mid(kMarker.size());
-            want_header = true;
-            continue;
-        }
-        if (want_header) {
-            // Kotak headers carry stray ';' and spaces (e.g. "dStrikePrice;", "dTickSize ").
-            QString clean = line;
-            clean.remove(';');
-            idx = csv::header_index(clean);
-            want_header = false;
-            continue;
-        }
-        const QStringList row = csv::split_csv_line(line);
-        const bool is_fo = (seg == "NSE_FO" || seg == "BSE_FO" || seg == "CDE_FO" || seg == "MCX_FO");
-
-        const QString token = csv::field(row, idx, "pSymbol");
-        if (token.isEmpty() || token.toLongLong() == 0)
-            continue;
-
+    csv::for_each_section_row(payload, kMarker, [&out](const QString& seg, const csv::Row& row) {
         Instrument inst;
         inst.broker_id = "kotak";
-        inst.instrument_token = token.toLongLong();
+        inst.instrument_token = row.text("pSymbol").toLongLong();
         inst.exchange_token = inst.instrument_token;
-        inst.brsymbol = csv::field(row, idx, "pTrdSymbol");
-        inst.lot_size = qMax(1, csv::field(row, idx, "lLotSize").toInt());
-        const double tick = csv::field(row, idx, "dTickSize").toDouble();
-        inst.tick_size = tick > 0.0 ? tick / 100.0 : 0.05;
+        inst.brsymbol = row.text("pTrdSymbol");
+        inst.name = row.text("pSymbolName").toUpper();
+        if (inst.instrument_token <= 0)
+            return;
+        inst.lot_size = qMax(1, row.text("lLotSize").toInt());
+        inst.freeze_quantity = row.text("lFreezeQty").toInt();
+        // Prices are in paise, those of currencies in ten-millionths of a rupee.
+        const double unit = seg == "CDE_FO" ? 1e7 : 100.0;
+        const double tick = row.number("dTickSize") / unit;
+        inst.tick_size = tick > 0.0 ? tick : 0.05;
 
-        if (!is_fo) {
-            // Equity / index: NSE_CM, BSE_CM
-            const bool is_nse = (seg == "NSE_CM");
-            const QString isin = csv::field(row, idx, "pISIN");
-            const QString name = csv::field(row, idx, "pSymbolName");
-            inst.name = name.toUpper();
-            if (isin.trimmed().isEmpty()) { // no ISIN → index
+        if (seg == "NSE_CM" || seg == "BSE_CM") {
+            inst.brexchange = seg == "NSE_CM" ? "NSE" : "BSE";
+            if (row.text("pISIN").isEmpty()) {
                 inst.instrument_type = InstrumentType::INDEX;
-                inst.brexchange = is_nse ? "NSE" : "BSE";
-                inst.exchange = is_nse ? "NSE_INDEX" : "BSE_INDEX";
-                inst.symbol = norm::normalise_index_symbol(name);
+                norm::complete(inst, inst.brexchange, {}, inst.name);
             } else {
-                inst.instrument_type = InstrumentType::EQ;
-                inst.brexchange = is_nse ? "NSE" : "BSE";
-                inst.exchange = inst.brexchange;
-                inst.symbol = norm::strip_eq_suffix(name);
+                norm::complete_cash(inst, inst.brexchange, inst.name, row.text("pGroup"));
             }
-            if (inst.symbol.isEmpty())
-                continue;
+        } else {
+            // Unix seconds, on NSE counted from 1980. Without one, it is a spot rate.
+            const qint64 seconds = row.text("lExpiryDate").toLongLong();
+            if (seconds <= 0)
+                return;
+            const qint64 epoch = seg == "NSE_FO" || seg == "CDE_FO" ? 315513000 : 0;
+            const QDate expiry = QDateTime::fromSecsSinceEpoch(seconds + epoch, QTimeZone::UTC).date();
+            inst.brexchange = row.text("pExchSeg");
+            inst.instrument_type = norm::contract_type(row.text("pOptionType").toUpper());
+            if (inst.instrument_type != InstrumentType::FUT)
+                inst.strike = row.number("dStrikePrice") / unit;
+            if (seg == "BSE_FO") { // BSE's own list has internal codes as names ("BSXOPT")
+                const QString underlying = norm::parse_contract_name(inst.brsymbol, expiry).underlying;
+                if (!underlying.isEmpty())
+                    inst.name = underlying;
+            }
+            norm::complete(inst,
+                           seg == "NSE_FO"   ? "NFO"
+                           : seg == "BSE_FO" ? "BFO"
+                           : seg == "CDE_FO" ? "CDS"
+                                             : "MCX",
+                           expiry);
+        }
+        if (!inst.symbol.isEmpty())
             out.append(inst);
-            continue;
-        }
-
-        // F&O segments.
-        const QString opt = csv::field(row, idx, "pOptionType").toUpper();
-        InstrumentType t = (opt == "CE")   ? InstrumentType::CE
-                           : (opt == "PE") ? InstrumentType::PE
-                                           : InstrumentType::FUT; // XX
-        inst.instrument_type = t;
-        inst.name = csv::field(row, idx, "pSymbolName").toUpper();
-        inst.strike = csv::field(row, idx, "dStrikePrice").toDouble() / 100.0;
-        inst.brexchange = csv::field(row, idx, "pExchSeg");
-
-        QString canon_exch = (seg == "NSE_FO") ? "NFO" : (seg == "BSE_FO") ? "BFO" : (seg == "CDE_FO") ? "CDS" : "MCX";
-        inst.exchange = norm::normalise_exchange(canon_exch, t);
-
-        // Expiry: unix seconds; NSE_FO & CDE_FO carry a +315513000 epoch offset.
-        qint64 esec = csv::field(row, idx, "lExpiryDate").toLongLong();
-        QString exp_nd;
-        if (esec > 0) {
-            if (seg == "NSE_FO" || seg == "CDE_FO")
-                esec += 315513000;
-            const QDate d = QDateTime::fromSecsSinceEpoch(esec, QTimeZone::UTC).date();
-            exp_nd = norm::expiry_to_nodash(d.toString("yyyy-MM-dd"));
-            inst.expiry = norm::nodash_to_display(exp_nd);
-        }
-        inst.symbol = norm::synthesize_symbol(inst.name, t, exp_nd, inst.strike, inst.name);
-        if (inst.symbol.isEmpty())
-            continue;
-        out.append(inst);
-    }
-
+    });
     LOG_DEBUG("KotakSource", QString("Parsed %1 Kotak instruments").arg(out.size()));
     return out;
 }

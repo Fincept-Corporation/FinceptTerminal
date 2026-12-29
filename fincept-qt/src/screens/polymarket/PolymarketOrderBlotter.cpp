@@ -1,8 +1,10 @@
 #include "screens/polymarket/PolymarketOrderBlotter.h"
 
 #include "core/agent/AgentRiskMarkers.h"
+#include "services/prediction/OrderReply.h"
 #include "ui/formatting/FormatWidgets.h"
 #include "ui/formatting/NumberFormat.h"
+#include "ui/tables/NumericTableWidgetItem.h"
 #include "ui/theme/Theme.h"
 
 #include <QCoreApplication>
@@ -14,9 +16,12 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QStyle>
+#include <QTimeZone>
 #include <QVBoxLayout>
 
 #include <cmath>
+#include <limits>
+#include <utility>
 
 namespace pm_fmt = fincept::ui::formatting;
 
@@ -68,6 +73,8 @@ QString col_label(int c) {
             return t("STATUS");
         case ColActions:
             return t("ACTIONS");
+        default:
+            break;
     }
     return {};
 }
@@ -164,27 +171,21 @@ PolymarketOrderBlotter::PolymarketOrderBlotter(QWidget* parent) : QWidget(parent
     hhl->setContentsMargins(12, 0, 8, 0);
     hhl->setSpacing(8);
 
-    title_label_ = new QLabel(tr("OPEN ORDERS"), header_bar);
-    title_label_->setStyleSheet(QString("color: %1; font-size: " + fincept::ui::fonts::px(-5) + "px; font-weight: 700; background: transparent; "
-                                        "letter-spacing: 0.8px;")
-                                    .arg(colors::TEXT_SECONDARY()));
-    hhl->addWidget(title_label_);
-
-    // OPEN ORDERS / ACCOUNT HISTORY tabs — replace the plain title where the
-    // adapter has account history (set_history_supported).
     orders_tab_btn_ = new QPushButton(tr("OPEN ORDERS"), header_bar);
+    positions_tab_btn_ = new QPushButton(tr("POSITIONS"), header_bar);
     history_tab_btn_ = new QPushButton(tr("ACCOUNT HISTORY"), header_bar);
-    for (auto* btn : {orders_tab_btn_, history_tab_btn_}) {
+    for (auto* btn : {orders_tab_btn_, positions_tab_btn_, history_tab_btn_}) {
         btn->setObjectName(QStringLiteral("blotterModeTab"));
         btn->setCursor(Qt::PointingHandCursor);
-        btn->setVisible(false);
         hhl->addWidget(btn);
     }
+    positions_tab_btn_->setAccessibleName(tr("Positions"));
     orders_tab_btn_->setAccessibleName(tr("Open orders"));
     history_tab_btn_->setAccessibleName(tr("Account history"));
     history_tab_btn_->setToolTip(tr("Settlements, archived fills and archived orders of the connected account"));
-    connect(orders_tab_btn_, &QPushButton::clicked, this, [this]() { show_history(false); });
-    connect(history_tab_btn_, &QPushButton::clicked, this, [this]() { show_history(true); });
+    connect(orders_tab_btn_, &QPushButton::clicked, this, [this]() { show_page(Page::Orders); });
+    connect(positions_tab_btn_, &QPushButton::clicked, this, [this]() { show_page(Page::Positions); });
+    connect(history_tab_btn_, &QPushButton::clicked, this, [this]() { show_page(Page::History); });
 
     history_kinds_ = new QWidget(header_bar);
     auto* khl = new QHBoxLayout(history_kinds_);
@@ -226,10 +227,12 @@ PolymarketOrderBlotter::PolymarketOrderBlotter(QWidget* parent) : QWidget(parent
     history_refresh_btn_->setObjectName(QStringLiteral("blotterHistoryRefresh"));
     history_refresh_btn_->setCursor(Qt::PointingHandCursor);
     history_refresh_btn_->setMinimumSize(22, 20);
-    history_refresh_btn_->setToolTip(tr("Reload from the first page"));
-    history_refresh_btn_->setAccessibleName(tr("Reload account history"));
-    history_refresh_btn_->setVisible(false);
-    connect(history_refresh_btn_, &QPushButton::clicked, this, [this]() { request_history(history_kind_, QString()); });
+    connect(history_refresh_btn_, &QPushButton::clicked, this, [this]() {
+        if (history_shown())
+            request_history(history_kind_, QString());
+        else
+            emit refresh_requested();
+    });
     hhl->addWidget(history_refresh_btn_);
 
     cancel_all_btn_ = new QPushButton(tr("CANCEL ALL"), header_bar);
@@ -265,7 +268,21 @@ PolymarketOrderBlotter::PolymarketOrderBlotter(QWidget* parent) : QWidget(parent
     table_->setShowGrid(false);
     table_->setAccessibleName(tr("Open orders"));
     connect(table_, &QTableWidget::cellDoubleClicked, this, &PolymarketOrderBlotter::on_cell_double_clicked);
-    stack_->addWidget(table_); // 0
+    stack_->addWidget(table_);
+
+    positions_table_ = new QTableWidget(stack_);
+    positions_table_->verticalHeader()->setVisible(false);
+    positions_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    positions_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    positions_table_->setSelectionMode(QAbstractItemView::SingleSelection);
+    positions_table_->horizontalHeader()->setStretchLastSection(false);
+    positions_table_->setShowGrid(false);
+    positions_table_->setAccessibleName(tr("Positions"));
+    connect(positions_table_, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
+        if (auto* item = positions_table_->item(row, 0); item && item->data(Qt::UserRole).isValid())
+            emit market_requested(item->data(Qt::UserRole).toString());
+    });
+    stack_->addWidget(positions_table_);
 
     // Account history: one table, its columns swapped per list (rebuild_history).
     history_table_ = new QTableWidget(stack_);
@@ -276,16 +293,17 @@ PolymarketOrderBlotter::PolymarketOrderBlotter(QWidget* parent) : QWidget(parent
     history_table_->horizontalHeader()->setStretchLastSection(false);
     history_table_->setShowGrid(false);
     history_table_->setAccessibleName(tr("Account history"));
-    stack_->addWidget(history_table_); // 1
+    stack_->addWidget(history_table_);
 
     apply_table_style();
     apply_header_style();
     sync_header();
 
-    // A number / currency format change re-renders the history amounts from the
-    // pages already loaded (no re-fetch); the open-orders table prints no money.
+    // A number / currency format change re-renders the amounts from what is loaded
+    // already (no re-fetch); the open-orders table prints no money.
     pm_fmt::on_format_changed(this, [this]() {
-        if (history_shown_)
+        rebuild_positions();
+        if (history_shown())
             rebuild_history();
     });
 }
@@ -354,8 +372,9 @@ void PolymarketOrderBlotter::apply_table_style() {
     // Only when the text changed: re-run on every presentation / appearance change.
     if (table_->styleSheet() != css)
         table_->setStyleSheet(css);
-    if (history_table_ && history_table_->styleSheet() != css)
-        history_table_->setStyleSheet(css);
+    for (QTableWidget* t : {positions_table_, history_table_})
+        if (t && t->styleSheet() != css)
+            t->setStyleSheet(css);
 }
 
 void PolymarketOrderBlotter::set_orders(const QVector<OpenOrder>& orders) {
@@ -411,12 +430,25 @@ void PolymarketOrderBlotter::update_order(const OpenOrder& order) {
     rebuild_rows();
 }
 
+void PolymarketOrderBlotter::set_positions(const QVector<PredictionPosition>& positions) {
+    positions_.clear();
+    for (const PredictionPosition& p : positions)
+        if (p.size > 0)
+            positions_.append(p);
+    positions_known_ = true;
+    rebuild_positions();
+    sync_header();
+}
+
 void PolymarketOrderBlotter::clear() {
+    positions_.clear();
+    positions_known_ = false;
+    rebuild_positions();
     orders_.clear();
     cancelling_.clear();
     rebuild_rows();
     history_.clear();
-    if (history_shown_)
+    if (history_shown())
         rebuild_history();
     sync_header();
 }
@@ -426,7 +458,8 @@ void PolymarketOrderBlotter::set_presentation(const ExchangePresentation& p) {
     apply_table_style(); // accent drives the row refresh-button hover colour
     apply_header_style();
     rebuild_rows();
-    if (history_shown_)
+    rebuild_positions();
+    if (history_shown())
         rebuild_history(); // item colours are theme tokens resolved at build time
 }
 
@@ -434,23 +467,25 @@ void PolymarketOrderBlotter::set_presentation(const ExchangePresentation& p) {
 
 void PolymarketOrderBlotter::set_history_supported(bool supported) {
     history_supported_ = supported;
-    if (!supported && history_shown_)
-        show_history(false);
+    if (!supported && history_shown())
+        show_page(Page::Orders);
     sync_header();
 }
 
 void PolymarketOrderBlotter::reset_history() {
     history_.clear();
-    if (history_shown_)
+    if (history_shown())
         select_history_kind(history_kind_); // reloads the list on screen
     else
         sync_header();
 }
 
-void PolymarketOrderBlotter::show_history(bool on) {
-    history_shown_ = on && history_supported_;
-    stack_->setCurrentIndex(history_shown_ ? 1 : 0);
-    if (history_shown_)
+void PolymarketOrderBlotter::show_page(Page page) {
+    page_ = page;
+    stack_->setCurrentWidget(page == Page::Orders      ? table_
+                             : page == Page::Positions ? positions_table_
+                                                       : history_table_);
+    if (history_shown())
         select_history_kind(history_kind_); // first view of a list loads it
     else
         sync_header();
@@ -472,7 +507,7 @@ void PolymarketOrderBlotter::request_history(const QString& kind, const QString&
     list.loading = true;
     list.error.clear();
     list.pending_cursor = cursor;
-    if (history_shown_ && kind == history_kind_)
+    if (history_shown() && kind == history_kind_)
         rebuild_history();
     // Emitted last: a request refused on the spot (no credentials) comes straight
     // back through set_history_error and must find the loading state set.
@@ -496,7 +531,7 @@ void PolymarketOrderBlotter::set_history_page(const QString& kind, const QVarian
         list.rows += rows;
     // An empty page or a cursor that does not move ends the paging.
     list.next_cursor = (rows.isEmpty() || next_cursor == request_cursor) ? QString() : next_cursor;
-    if (history_shown_ && kind == history_kind_)
+    if (history_shown() && kind == history_kind_)
         rebuild_history();
     else
         sync_header();
@@ -509,7 +544,7 @@ void PolymarketOrderBlotter::set_history_error(const QString& kind, const QStrin
     it->loading = false;
     it->error = message.isEmpty() ? tr("Request failed") : message;
     // rows / next_cursor are kept: a failed "load more" can be retried.
-    if (history_shown_ && kind == history_kind_)
+    if (history_shown() && kind == history_kind_)
         rebuild_history();
     else
         sync_header();
@@ -652,20 +687,38 @@ void PolymarketOrderBlotter::sync_header() {
         w->style()->unpolish(w);
         w->style()->polish(w);
     };
-    title_label_->setVisible(!history_supported_);
-    orders_tab_btn_->setVisible(history_supported_);
     history_tab_btn_->setVisible(history_supported_);
-    orders_tab_btn_->setProperty("active", !history_shown_);
-    history_tab_btn_->setProperty("active", history_shown_);
-    repolish(orders_tab_btn_);
-    repolish(history_tab_btn_);
+    orders_tab_btn_->setText(orders_.isEmpty() ? tr("OPEN ORDERS") : tr("OPEN ORDERS · %1").arg(orders_.size()));
+    positions_tab_btn_->setText(positions_.isEmpty() ? tr("POSITIONS") : tr("POSITIONS · %1").arg(positions_.size()));
+    for (const auto& [btn, page] :
+         {std::pair{orders_tab_btn_, Page::Orders}, std::pair{positions_tab_btn_, Page::Positions},
+          std::pair{history_tab_btn_, Page::History}}) {
+        btn->setProperty("active", page_ == page);
+        repolish(btn);
+    }
 
-    history_kinds_->setVisible(history_shown_);
-    history_count_lbl_->setVisible(history_shown_);
-    load_more_btn_->setVisible(history_shown_);
-    history_refresh_btn_->setVisible(history_shown_);
-    cancel_all_btn_->setVisible(!history_shown_);
-    if (!history_shown_)
+    history_kinds_->setVisible(history_shown());
+    history_count_lbl_->setVisible(page_ != Page::Orders);
+    load_more_btn_->setVisible(history_shown());
+    cancel_all_btn_->setVisible(page_ == Page::Orders);
+    history_refresh_btn_->setToolTip(history_shown() ? tr("Reload from the first page")
+                                                     : tr("Ask the exchange for the orders and positions again"));
+    history_refresh_btn_->setAccessibleName(history_shown() ? tr("Reload account history")
+                                                            : tr("Reload orders and positions"));
+    if (!history_shown())
+        history_refresh_btn_->setEnabled(true);
+    if (page_ == Page::Positions) {
+        const PositionTotals t = position_totals(positions_);
+        const QString ccy = presentation_.currency.isEmpty() ? QStringLiteral("USD") : presentation_.currency;
+        QStringList text;
+        if (t.unpriced < positions_.size())
+            text << tr("worth %1 · %2 not realised")
+                        .arg(pm_fmt::money(t.value, ccy), pm_fmt::signed_money(t.profit, ccy));
+        if (t.unpriced > 0)
+            text << tr("%1 without a price").arg(t.unpriced);
+        history_count_lbl_->setText(text.join(QStringLiteral(" · ")));
+    }
+    if (!history_shown())
         return;
 
     for (auto* pill : history_kind_btns_) {
@@ -682,6 +735,83 @@ void PolymarketOrderBlotter::sync_header() {
                                          : tr("%1 rows · all loaded").arg(list.rows.size()));
     else
         history_count_lbl_->clear();
+}
+
+void PolymarketOrderBlotter::rebuild_positions() {
+    if (!positions_table_)
+        return;
+    // One contract pays 1.00 of this currency if its outcome is right, else nothing.
+    const QString ccy = presentation_.currency.isEmpty() ? QStringLiteral("USD") : presentation_.currency;
+    const QStringList headers{tr("MARKET"),    tr("OUTCOME"),       tr("CONTRACTS"), tr("AVG PRICE"),
+                              tr("PRICE NOW"), tr("COST"),          tr("VALUE"),     tr("P&L"),
+                              tr("P&L %"),     tr("PAYS IF RIGHT"), tr("ENDS")};
+    auto* t = positions_table_;
+    // Sorted, a row would move while its cells are being filled.
+    t->setSortingEnabled(false);
+    t->clearSpans();
+    t->setRowCount(0);
+    t->setColumnCount(int(headers.size()));
+    t->setHorizontalHeaderLabels(headers);
+    t->horizontalHeaderItem(6)->setToolTip(
+        tr("At the current price, before fees: Polymarket's own figure, on Kalshi the "
+           "middle of bid and ask, or the last trade"));
+    t->setRowCount(int(positions_.size()));
+    const QString dash = QStringLiteral("—");
+    for (int i = 0; i < positions_.size(); ++i) {
+        const PredictionPosition& p = positions_[i];
+        const auto num = [&](int col, double value, const QString& text, const QColor& color = {}) {
+            auto* item =
+                new NumericTableWidgetItem(std::isfinite(value) ? text : dash, std::isfinite(value) ? value : -1e18);
+            item->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            if (color.isValid() && std::isfinite(value))
+                item->setForeground(color);
+            t->setItem(i, col, item);
+            return item;
+        };
+        const double cost = p.size * p.avg_price;
+        const double profit = p.unrealized_pnl;
+        const QColor tone(profit > 0 ? colors::POSITIVE() : profit < 0 ? colors::NEGATIVE() : colors::TEXT_SECONDARY());
+        auto* market = new QTableWidgetItem(p.title.isEmpty() ? p.market_id : p.title);
+        market->setData(Qt::UserRole, p.market_id);
+        market->setToolTip(tr("%1\nDouble-click to open the market").arg(market->text()));
+        t->setItem(i, 0, market);
+        t->setItem(i, 1, new QTableWidgetItem(p.outcome));
+        num(2, p.size, count_text(p.size));
+        num(3, p.avg_price, presentation_.format_price(p.avg_price));
+        num(4, p.price, presentation_.format_price(p.price), presentation_.accent);
+        num(5, cost, money_text(cost, ccy));
+        num(6, p.current_value, money_text(p.current_value, ccy));
+        num(7, profit, pm_fmt::signed_money(profit, ccy), tone)
+            ->setToolTip(tr("Not realised. Realised so far: %1 · fees paid: %2")
+                             .arg(pm_fmt::signed_money(p.realized_pnl, ccy), money_text(p.fees, ccy)));
+        const double percent = cost > 0 ? 100 * profit / cost : std::numeric_limits<double>::quiet_NaN();
+        num(8, percent, pm_fmt::pct(percent, 1), tone);
+        num(9, p.size, money_text(p.size, ccy))
+            ->setToolTip(tr("A profit of %1 if it turns out right; if not, the %2 paid are lost.")
+                             .arg(money_text(p.size - cost, ccy), money_text(cost, ccy)));
+        const QString when =
+            p.ends_ms > 0
+                ? QDateTime::fromMSecsSinceEpoch(p.ends_ms, QTimeZone::UTC).toString(QStringLiteral("yyyy-MM-dd"))
+                : dash;
+        auto* ends = num(10, double(p.ends_ms), p.decided ? tr("DECIDED") : when);
+        if (p.decided)
+            ends->setToolTip(
+                tr("The outcome is known. Kalshi pays by itself; on Polymarket a winning position is collected "
+                   "on polymarket.com."));
+    }
+    t->resizeColumnsToContents();
+    t->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    if (positions_.isEmpty()) {
+        t->setRowCount(1);
+        t->setSpan(0, 0, 1, t->columnCount());
+        auto* item = new QTableWidgetItem(positions_known_ ? tr("This account holds no positions.") : tr("Loading…"));
+        item->setTextAlignment(Qt::AlignCenter);
+        item->setForeground(QColor(colors::TEXT_DIM()));
+        item->setFlags(Qt::ItemIsEnabled);
+        t->setItem(0, 0, item);
+    } else {
+        t->setSortingEnabled(true);
+    }
 }
 
 void PolymarketOrderBlotter::set_capabilities(bool supports_amend, bool supports_batch_cancel) {
@@ -711,10 +841,11 @@ void PolymarketOrderBlotter::rebuild_rows() {
                                   : tr("No expiry (good-till-cancelled)"));
         table_->setItem(i, ColTime, time_item);
 
-        auto* market_item = new QTableWidgetItem(o.market_id);
+        auto* market_item = new QTableWidgetItem(o.title.isEmpty() ? o.market_id : o.title);
         // The cancel button targets order_id — surface it so the user can
         // verify which order a row's ✕ will actually cancel.
-        market_item->setToolTip(tr("Order ID: %1").arg(o.order_id));
+        market_item->setToolTip(tr("%1\nMarket: %2\nOrder ID: %3\nDouble-click to open the market")
+                                    .arg(market_item->text(), o.market_id, o.order_id));
         table_->setItem(i, ColMarket, market_item);
 
         auto* side_item = new QTableWidgetItem(o.side);
@@ -780,6 +911,7 @@ void PolymarketOrderBlotter::rebuild_rows() {
     if (auto* btn = findChild<QPushButton*>(QStringLiteral("orderBlotterCancelAll"))) {
         btn->setEnabled(!orders_.isEmpty());
     }
+    sync_header();
 }
 
 void PolymarketOrderBlotter::install_row_controls(int row, const OpenOrder& order) {
@@ -825,9 +957,11 @@ void PolymarketOrderBlotter::install_row_controls(int row, const OpenOrder& orde
 }
 
 void PolymarketOrderBlotter::on_cell_double_clicked(int row, int column) {
-    if (column != ColPrice || !supports_amend_)
-        return;
     if (row < 0 || row >= orders_.size())
+        return;
+    if (column == ColMarket)
+        emit market_requested(orders_[row].market_id);
+    if (column != ColPrice || !supports_amend_)
         return;
     // Copy: the blocking dialog below runs an event loop, and a refresh landing
     // meanwhile rebuilds orders_ (a reference into it would dangle).
@@ -886,8 +1020,6 @@ void PolymarketOrderBlotter::changeEvent(QEvent* event) {
 }
 
 void PolymarketOrderBlotter::retranslateUi() {
-    if (title_label_)
-        title_label_->setText(tr("OPEN ORDERS"));
     if (cancel_all_btn_)
         cancel_all_btn_->setText(tr("CANCEL ALL"));
     if (table_) {
@@ -899,11 +1031,14 @@ void PolymarketOrderBlotter::retranslateUi() {
     // Per-row tooltips re-apply on the next rebuild_rows(); row data is
     // exchange data (side / status / outcome) and is not translated.
     rebuild_rows();
+    rebuild_positions();
 
-    if (orders_tab_btn_) {
-        orders_tab_btn_->setText(tr("OPEN ORDERS"));
+    if (orders_tab_btn_)
         orders_tab_btn_->setAccessibleName(tr("Open orders"));
-    }
+    if (positions_tab_btn_)
+        positions_tab_btn_->setAccessibleName(tr("Positions"));
+    if (positions_table_)
+        positions_table_->setAccessibleName(tr("Positions"));
     if (history_tab_btn_) {
         history_tab_btn_->setText(tr("ACCOUNT HISTORY"));
         history_tab_btn_->setAccessibleName(tr("Account history"));
@@ -919,13 +1054,9 @@ void PolymarketOrderBlotter::retranslateUi() {
         load_more_btn_->setText(tr("LOAD MORE"));
         load_more_btn_->setAccessibleName(tr("Load the next page"));
     }
-    if (history_refresh_btn_) {
-        history_refresh_btn_->setToolTip(tr("Reload from the first page"));
-        history_refresh_btn_->setAccessibleName(tr("Reload account history"));
-    }
     if (history_table_)
         history_table_->setAccessibleName(tr("Account history"));
-    if (history_shown_)
+    if (history_shown())
         rebuild_history(); // headers, state rows and the row count
     else
         sync_header();

@@ -146,7 +146,8 @@ def test_hyperliquid_market_order_is_slippage_bounded_without_builder(venue):
     assert p["create_order"]["price"] == "50000" and p["create_order"]["params"]["slippage"] == "0.02"
     assert p["market_bound"] == "51000"
     assert ex.options["approvedBuilderFee"] is False and ex.options["refSet"] is True
-    assert ex.handle_builder_fee_approval() is True and ex.options["approvedBuilderFee"] is False
+    # The order itself (after ccxt's own client setup): see test_account_requests.py.
+    assert ex.handle_builder_fee_approval() is False
     # A Hyperliquid spot token is never an order target: by symbol it resolves to the perpetual
     # (refused as a substitute), and its market is flagged untradable.
     with pytest.raises(C.OrderRefused, match="BTC/USDC:USDC"):

@@ -31,7 +31,7 @@ UNEMPLOYMENT = "SL.UEM.TOTL.ZS"
 POPULATION = "SP.POP.TOTL"
 LIFE_EXPECTANCY = "SP.DYN.LE00.IN"
 
-# Commodity Indicator Codes (Pink Sheet)
+# Commodity Indicator Codes (Pink Sheet; see PINK_SHEET below)
 CRUDE_OIL_BRENT = "PCRUDE_BRENT"
 CRUDE_OIL_DUBAI = "PCRUDE_DUBAI"
 CRUDE_OIL_WTI = "PCRUDE_WTI"
@@ -42,6 +42,14 @@ COFFEE_ARABICA = "PCOFF_ARABICA"
 WHEAT = "PWHEAMT"
 CORN = "PMAIZMT"
 RICE = "PRICENPQ"
+
+# The indicators API refuses these codes: the Pink Sheet is only published as a workbook, which
+# world_bank_commodity_data.py reads. code -> its name there
+PINK_SHEET = {
+    CRUDE_OIL_BRENT: "crude_oil_brent", CRUDE_OIL_DUBAI: "crude_oil_dubai", CRUDE_OIL_WTI: "crude_oil_wti",
+    COPPER: "copper", GOLD: "gold", COFFEE_ROBUSTA: "coffee_robusta", COFFEE_ARABICA: "coffee_arabica",
+    WHEAT: "wheat", CORN: "corn", RICE: "rice",
+}
 
 # Region Codes
 AFRICA = "AFR"
@@ -106,18 +114,18 @@ def _make_request(endpoint: str, params: Optional[Dict[str, Any]] = None) -> Dic
             if isinstance(data[0], dict) and "message" in data[0]:
                 return {
                     "data": [],
-                    "metadata": {"source": "World Bank", "last_updated": datetime.now().isoformat()},
+                    "metadata": {"source": "World Bank", "last_updated": None},
                     "error": f"API message: {data[0].get('message', [{}])[0].get('value', 'No data available')}"
                 }
             return {
                 "data": [],
-                "metadata": {"source": "World Bank", "last_updated": datetime.now().isoformat()},
+                "metadata": {"source": "World Bank", "last_updated": None},
                 "error": None
             }
         else:
             return {
                 "data": data if data is not None else [],
-                "metadata": {"source": "World Bank", "last_updated": datetime.now().isoformat()},
+                "metadata": {"source": "World Bank", "last_updated": None},
                 "error": None
             }
 
@@ -390,6 +398,44 @@ def get_indicators(country_code: str = "all", indicator: str = GDP_PER_CAPITA,
             "error": f"Error fetching indicator data: {str(e)}"
         }
 
+def rank_countries(indicator: str, year: Optional[int] = None, source: int = 2) -> Dict[str, Any]:
+    """
+    Every country's value of an indicator in one year, highest first
+
+    Args:
+        indicator: World Bank indicator code
+        year: The year; without it the newest one most countries have a value for (the very newest year
+              often holds a few countries only)
+        source: World Bank data source (2 = World Development Indicators, 3 = Governance Indicators)
+
+    Returns:
+        {"data": [{rank, country, iso3, year, value}], "year", "name", "error"}. Regions and income groups
+        are left out: they are not countries.
+    """
+    countries = get_countries()
+    if countries["error"]:
+        return {"data": [], "error": countries["error"]}
+    names = {c["id"]: c["name"] for c in countries["data"] if c["region"] != "Aggregates"}
+    now = datetime.now().year
+    result = _make_request(f"country/all/indicator/{indicator}",
+                           {"date": str(year) if year else f"{now - 8}:{now}", "per_page": 5000, "source": source})
+    if result["error"]:
+        return {"data": [], "error": result["error"]}
+    rows = [r for r in result["data"] if r.get("value") is not None and r.get("countryiso3code") in names]
+    if not rows:
+        return {"data": [], "error": "No World Bank data for this indicator" + (f" in {year}" if year else "")}
+    if not year:
+        counts: Dict[str, int] = {}
+        for r in rows:
+            counts[r["date"]] = counts.get(r["date"], 0) + 1
+        year = int(max(d for d, n in counts.items() if n >= 0.8 * max(counts.values())))
+    rows = sorted((r for r in rows if r["date"] == str(year)), key=lambda r: r["value"], reverse=True)
+    return {
+        "data": [{"rank": i + 1, "country": names[r["countryiso3code"]], "iso3": r["countryiso3code"], "year": year,
+                  "value": r["value"]} for i, r in enumerate(rows)],
+        "year": year, "name": rows[0]["indicator"]["value"], "error": None
+    }
+
 def get_gdp_per_capita(countries: str = "USA,CHN,IND", years: int = 20) -> Dict[str, Any]:
     """
     Get GDP per capita data for specified countries
@@ -418,46 +464,38 @@ def get_gdp_per_capita(countries: str = "USA,CHN,IND", years: int = 20) -> Dict[
 
 def get_commodity_prices(commodity_code: str = CRUDE_OIL_BRENT, years: int = 10) -> Dict[str, Any]:
     """
-    Get commodity price data (Pink Sheet)
+    Get monthly commodity prices (Pink Sheet), newest first
 
     Args:
-        commodity_code: World Bank commodity indicator code
+        commodity_code: One of PINK_SHEET, or a name such as "gold" or "natural_gas_us"
         years: Number of years to look back
 
     Returns:
         JSON response with commodity price data
     """
     try:
-        # Calculate date range
-        current_year = datetime.now().year
-        start_year = current_year - years
-        date_range = f"{start_year}:{current_year}"
+        import world_bank_commodity_data as pink
 
-        # Commodity data uses a different endpoint format
-        endpoint = f"country/all/indicator/{commodity_code}"
-        params = {
-            "date": date_range,
-            "per_page": 1000,
-            "frequency": "M"  # Monthly data for commodities
-        }
-
-        result = _make_request(endpoint, params)
-
-        if result["error"]:
-            return result
-
-        # Enhance commodity data
-        enhanced_data = []
-        for item in result.get("data", []):
-            enhanced_item = {
-                "commodity_code": commodity_code,
-                "date": item.get("date"),
-                "value": item.get("value"),
-                "unit": item.get("unit", "USD"),
-                "obs_status": item.get("obs_status"),
-                "decimal": item.get("decimal")
+        name = PINK_SHEET.get(commodity_code.upper(), commodity_code.lower())
+        if name not in pink.COMMODITIES:
+            return {
+                "data": [],
+                "metadata": {},
+                "error": f"Unknown commodity {commodity_code!r}. Choose one of: {', '.join(PINK_SHEET)}, "
+                         f"{', '.join(pink.COMMODITIES)}"
             }
-            enhanced_data.append(enhanced_item)
+        current_year = datetime.now().year
+        answer = pink._many([name], current_year - years, current_year, {})
+        series = answer.get("data", {}).get(name, answer)
+        if "error" in series:
+            return {"data": [], "metadata": {}, "error": series["error"]}
+
+        enhanced_data = [
+            {"commodity_code": commodity_code, "date": row["date"], "value": row["value"], "unit": series["unit"]}
+            for row in reversed(series["data"])
+        ]
+        result = {"metadata": {"source": "World Bank Pink Sheet", "title": series["title"],
+                               "last_updated": answer["updated"]}, "error": None}
 
         result["data"] = enhanced_data
         result["metadata"]["commodity"] = commodity_code
@@ -507,10 +545,10 @@ def get_economic_snapshot(country_code: str = "USA") -> Dict[str, Any]:
                 if result["error"]:
                     errors.append(f"{indicator}: {result['error']}")
                 else:
-                    # Get the most recent value
-                    data = result.get("data", [])
+                    # The most recent year with a value: the newest year is listed before it is published
+                    data = [d for d in result.get("data", []) if d.get("value") is not None]
                     if data:
-                        latest = data[0]  # Data is typically returned in descending date order
+                        latest = max(data, key=lambda d: str(d.get("date")))
                         snapshot_data[indicator] = {
                             "name": latest.get("indicator_name"),
                             "value": latest.get("value"),
@@ -526,8 +564,7 @@ def get_economic_snapshot(country_code: str = "USA") -> Dict[str, Any]:
                 "country_code": country_code,
                 "date_range": date_range,
                 "indicators_requested": len(indicators),
-                "indicators_success": len(snapshot_data),
-                "last_updated": datetime.now().isoformat()
+                "indicators_success": len(snapshot_data)
             },
             "error": "; ".join(errors) if errors else None
         }
@@ -661,7 +698,7 @@ def main():
             result = get_commodity_prices(commodity, years)
 
         elif command == "economic_snapshot":
-            country = sys.argv[2] if len(sys.argv) > 2 else "USA"
+            country = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("FINCEPT_HOME_ISO3") or "USA"
             result = get_economic_snapshot(country)
 
         elif command == "regional_comparison":

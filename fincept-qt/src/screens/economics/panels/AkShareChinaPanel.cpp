@@ -1,12 +1,13 @@
 // src/screens/economics/panels/AkShareChinaPanel.cpp
 // AkShare China macroeconomic data panel. No API key required.
 //
-// Response shape: { success:true, data:[{...}], count, timestamp, source }
-// Column names are in Chinese — displayed as-is in the table.
+// Response shape: { success:true, columns:[...], data:[{...}], count, timestamp }; the column names are
+// Chinese, ChinaMacroAnswer.h puts them into words.
 // Working commands: cpi, ppi, gdp, pmi
 #include "screens/economics/panels/AkShareChinaPanel.h"
 
 #include "core/logging/Logger.h"
+#include "screens/economics/panels/ChinaMacroAnswer.h"
 #include "services/economics/EconomicsService.h"
 
 #include <QHBoxLayout>
@@ -25,14 +26,13 @@ static constexpr const char* kAkShareChinaColor = "#DC2626"; // China red
 struct AkCnSeries {
     QString label;
     QString command;
-    QString description;
 };
 
 static const QList<AkCnSeries> kAkShareSeries = {
-    {"CPI (Consumer Price Index)", "cpi", "Monthly CPI year-on-year & month-on-month"},
-    {"PPI (Producer Price Index)", "ppi", "Monthly PPI change rates"},
-    {"GDP (Gross Domestic Product)", "gdp", "Quarterly GDP by expenditure approach"},
-    {"PMI (Manufacturing & Services)", "pmi", "Monthly PMI — official NBS data"},
+    {"CPI (Consumer Price Index)", "cpi"},
+    {"PPI (Producer Price Index)", "ppi"},
+    {"GDP (Gross Domestic Product)", "gdp"},
+    {"PMI (Manufacturing & Services)", "pmi"},
 };
 
 AkShareChinaPanel::AkShareChinaPanel(QWidget* parent)
@@ -52,7 +52,7 @@ void AkShareChinaPanel::build_controls(QHBoxLayout* thl) {
 
     series_combo_ = new QComboBox;
     for (const auto& s : kAkShareSeries)
-        series_combo_->addItem(s.label, s.command);
+        add_choice(series_combo_, s.label, s.command);
     series_combo_->setMinimumHeight(26);
     series_combo_->setMinimumWidth(260);
     series_combo_->setToolTip(tr("Data from China National Bureau of Statistics via AkShare"));
@@ -65,7 +65,7 @@ void AkShareChinaPanel::on_fetch() {
     const int idx = series_combo_->currentIndex();
     const auto& series = kAkShareSeries[idx];
 
-    show_loading(tr("Fetching AkShare China: %1…").arg(series.label));
+    show_loading(tr("Fetching AkShare China: %1…").arg(shown_text(series.label)));
     execute_query(kAkShareChinaSourceId, kAkShareChinaScript, series.command, {},
                   "akcn_" + series.command);
 }
@@ -80,21 +80,31 @@ void AkShareChinaPanel::on_result(const QString& request_id, const services::Eco
         return;
     }
 
-    // Response: {success, data:[{...}], count}
-    QJsonArray rows = result.data["data"].toArray();
-
-    if (rows.isEmpty()) {
+    // The command asked for, whatever the box says by now.
+    const QString command = request_id.mid(5);
+    const china_macro::Answer answer = china_macro::shape(command, result.data);
+    if (answer.rows.isEmpty()) {
         const QString err = result.data["error"].toString();
         show_error(err.isEmpty() ? tr("No data returned") : err);
         return;
     }
 
-    const int idx = series_combo_->currentIndex();
-    const QString title =
-        "AkShare China: " + (idx >= 0 && idx < kAkShareSeries.size() ? kAkShareSeries[idx].label : request_id.mid(6));
+    QString title = command.toUpper();
+    for (const auto& s : kAkShareSeries)
+        if (s.command == command)
+            title = s.label;
+    title = QStringLiteral("China: ") + title;
 
-    display(rows, title);
-    LOG_DEBUG("AkShareChinaPanel", QString("Displayed %1 rows: %2").arg(rows.size()).arg(title));
+    SeriesMeta meta;
+    meta.units = answer.units;
+    meta.percent = answer.percent;
+    meta.value_column = answer.value_column;
+    meta.chart_columns = answer.chart_columns;
+    if (command == QLatin1String("gdp"))
+        meta.note = tr("Each quarter's figures cover the year so far");
+    set_series_meta(meta);
+    display(answer.rows, title, answer.order);
+    LOG_DEBUG("AkShareChinaPanel", QString("Displayed %1 rows: %2").arg(answer.rows.size()).arg(title));
 }
 
 // ── i18n ──────────────────────────────────────────────────────────────────────

@@ -49,6 +49,7 @@ QString AddWidgetDialog::icon_for_widget(const QString& type_id) {
         {"watchlist", QString(QChar(0x2606))},          // ☆
         {"performance", QString(QChar(0x2191))},        // ↑
         {"portfolio_summary", QString(QChar(0x25A3))},  // ▣
+        {"portfolio_day", QString(QChar(0x25E9))},      // ◩
         {"risk_metrics", QString(QChar(0x26A0))},       // ⚠
         {"quick_trade", QString(QChar(0x26A1))},        // ⚡
         {"video_player", QString(QChar(0x25B6))},       // ▶
@@ -87,9 +88,10 @@ QString AddWidgetDialog::icon_for_widget(const QString& type_id) {
         {"volatility", QString(QChar(0x223F))},         // ∿
         {"crypto_overview", QString(QChar(0x25D4))},    // ◔
         {"fx_matrix", QString(QChar(0x25A6))},          // ▦
+        {"currency_strength", QString(QChar(0x25E8))},  // ◨
         {"market_breadth", QString(QChar(0x2261))},     // ≡
         {"earnings_calendar", QString(QChar(0x25F4))},  // ◴
-        {"kalshi_prices", QString(QChar(0x25D2))},     // ◒
+        {"kalshi_prices", QString(QChar(0x25D2))},      // ◒
     };
     return icons.value(type_id, QString(QChar(0x25CF))); // ● default
 }

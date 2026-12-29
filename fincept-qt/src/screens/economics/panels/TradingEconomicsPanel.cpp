@@ -9,6 +9,7 @@
 #include "screens/economics/panels/TradingEconomicsPanel.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
 #include "services/economics/EconomicsService.h"
 
 #include <QHBoxLayout>
@@ -52,6 +53,15 @@ static const QList<QPair<QString, QString>> kTECountries = {
     {"Australia", "australia"},
     {"Canada", "canada"},
     {"Spain", "spain"},
+    {"Indonesia", "indonesia"},
+    {"Hong Kong", "hong kong"},
+    {"Turkey", "turkey"},
+    {"South Korea", "south korea"},
+    {"Vietnam", "vietnam"},
+    {"Taiwan", "taiwan"},
+    {"Singapore", "singapore"},
+    {"Russia", "russia"},
+    {"Malaysia", "malaysia"},
 };
 
 TradingEconomicsPanel::TradingEconomicsPanel(QWidget* parent)
@@ -90,13 +100,14 @@ void TradingEconomicsPanel::build_controls(QHBoxLayout* thl) {
 
     dataset_combo_ = new QComboBox;
     for (const auto& d : kTEDatasets)
-        dataset_combo_->addItem(d.label, d.command);
+        add_choice(dataset_combo_, d.label, d.command);
     dataset_combo_->setMinimumHeight(26);
     dataset_combo_->setMinimumWidth(200);
 
     country_combo_ = new QComboBox;
     for (const auto& c : kTECountries)
-        country_combo_->addItem(c.first, c.second);
+        add_choice(country_combo_, c.first, c.second);
+    country_combo_->setCurrentIndex(qMax(0, country_combo_->findData(core::market::data_country_name().toLower())));
     country_combo_->setMinimumHeight(26);
     country_combo_->setMinimumWidth(130);
     country_combo_->setToolTip(tr("Required for yield_curve and country_data"));
@@ -112,7 +123,7 @@ void TradingEconomicsPanel::on_fetch() {
     const auto& dataset = kTEDatasets[idx];
     const QString country = country_combo_->currentData().toString();
 
-    show_loading(tr("Fetching Trading Economics: %1…").arg(dataset.label));
+    show_loading(tr("Fetching Trading Economics: %1…").arg(shown_text(dataset.label)));
 
     // EconomicsService::execute() prepends `command` to the argv. Repeating it
     // here made the script read the command name as the country
@@ -218,8 +229,10 @@ void TradingEconomicsPanel::on_result(const QString& request_id, const services:
     for (const auto& d : kTEDatasets) {
         if (request_id == "te_" + d.command || request_id.startsWith("te_" + d.command + "_")) {
             title = "Trading Economics: " + d.label;
-            if (request_id.size() > QString("te_" + d.command + "_").size())
-                title += " — " + request_id.mid(QString("te_" + d.command + "_").size());
+            const QString country = request_id.mid(QString("te_" + d.command + "_").size());
+            for (const auto& c : kTECountries)
+                if (c.second == country)
+                    title += " — " + c.first;
         }
     }
     display(rows, title);

@@ -97,18 +97,27 @@ ExchangeSession* ExchangeSessionManager::session(const QString& exchange_id) {
     // (dashboard ticker, trade tape) would wait on a loading state forever. Report
     // the reason on every topic that currently has demand; the next successful
     // publish clears it.
-    connect(s, &ExchangeSession::ws_failed, this, [this](const QString& exchange, const QString& message) {
-        const auto it = hub_demand_.constFind(exchange);
-        if (it == hub_demand_.constEnd())
-            return;
-        auto& hub = fincept::datahub::DataHub::instance();
-        const QSet<QString> topics = it->topics; // publish_error runs subscriber slots, which may change demand
-        for (const auto& topic : topics)
-            hub.publish_error(topic, message);
+    connect(s, &ExchangeSession::ws_failed, this, &ExchangeSessionManager::publish_stream_error);
+    // The same for a stream that runs but delivers nothing: a tile keeps its last
+    // price and says that it is not updating.
+    connect(s, &ExchangeSession::ws_state_changed, this, [this, s](const QString& exchange) {
+        const QString stalled = s->ws_stall_text();
+        if (!stalled.isEmpty())
+            publish_stream_error(exchange, stalled);
     });
     sessions_.insert(exchange_id, s);
     LOG_DEBUG(kMgrTag, "Created ExchangeSession for " + exchange_id);
     return s;
+}
+
+void ExchangeSessionManager::publish_stream_error(const QString& exchange_id, const QString& message) {
+    const auto it = hub_demand_.constFind(exchange_id);
+    if (it == hub_demand_.constEnd())
+        return;
+    auto& hub = fincept::datahub::DataHub::instance();
+    const QSet<QString> topics = it->topics; // publish_error runs subscriber slots, which may change demand
+    for (const auto& topic : topics)
+        hub.publish_error(topic, message);
 }
 
 QStringList ExchangeSessionManager::active_exchange_ids() const {

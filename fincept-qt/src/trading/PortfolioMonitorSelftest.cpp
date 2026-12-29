@@ -10,6 +10,7 @@
 
 #include <QString>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 
@@ -40,13 +41,12 @@ int run_portfolio_monitor_selftest() {
     svc.test_clear();
     svc.test_register_account("acct-fyers", "Fyers — T", "INR");
     svc.test_register_account("acct-dhan", "Dhan — T", "INR");
-    svc.test_register_account("acct-alpaca", "Alpaca — US", "USD"); // must be excluded
-
-    check("non-INR account excluded", svc.accounts().size() == 2);
+    svc.test_register_account("acct-alpaca", "Alpaca — US", "USD"); // its own rows
 
     // The default mode is Paper; the live-merge assertions below need Live.
     svc.set_mode(UnifiedPortfolioService::Mode::Live);
     check("mode switched to live", svc.mode() == UnifiedPortfolioService::Mode::Live);
+    check("every account belongs to the view", svc.accounts().size() == 3);
 
     // ── Positions: same symbol in two accounts ───────────────────────────────
     BrokerPosition p1; // long 10 @ 1280 on Fyers
@@ -80,11 +80,24 @@ int run_portfolio_monitor_selftest() {
 
     svc.ingest_positions("acct-fyers", {p1});
     svc.ingest_positions("acct-dhan", {p2, p3});
+    BrokerPosition us; // the same name in another market stays a row of its own
+    us.symbol = "TCS";
+    us.exchange = "NYSE";
+    us.quantity = 1;
+    us.avg_price = 10;
+    us.ltp = 11;
+    us.pnl = 1;
+    us.side = "LONG";
+    svc.ingest_positions("acct-alpaca", {us});
     // Ingest for an untracked account must be ignored.
-    svc.ingest_positions("acct-alpaca", {p3});
+    svc.ingest_positions("acct-nobody", {p3});
 
     const auto positions = svc.positions();
-    check("two merged position rows", positions.size() == 2);
+    check("three merged position rows", positions.size() == 3);
+    check("a US row is in dollars", std::any_of(positions.cbegin(), positions.cend(), [](const AggRow& r) {
+              return r.exchange == QLatin1String("NYSE") && r.currency == QLatin1String("USD");
+          }));
+    svc.ingest_positions("acct-alpaca", {});
 
     const AggRow* rel = find_row(positions, "RELIANCE");
     check("RELIANCE row exists", rel != nullptr);
@@ -118,7 +131,10 @@ int run_portfolio_monitor_selftest() {
     // ── Quote patch updates LTP + recomputes P&L ────────────────────────────
     BrokerQuote q;
     q.ltp = 1310;
-    svc.ingest_quote("acct-fyers", "RELIANCE", q);
+    svc.ingest_quote("acct-fyers", "BSE:RELIANCE", q); // the same share on the other exchange: not ours
+    rel = find_row(svc.positions(), "RELIANCE");
+    check("another exchange's price is ignored", rel && approx(rel->ltp, 1300));
+    svc.ingest_quote("acct-fyers", "NSE:RELIANCE", q);
     rel = find_row(svc.positions(), "RELIANCE");
     if (rel) {
         check("patched parent LTP", approx(rel->ltp, 1310));
@@ -157,21 +173,20 @@ int run_portfolio_monitor_selftest() {
     if (itc) {
         check("ITC qty 150", approx(itc->total_qty, 150));
         check("ITC invested 59000", approx(itc->invested, 59000));
-        // current: 41000 + 0 (no LTP for child 2 yet)
-        check("ITC current 41000 pre-tick", approx(itc->current, 41000));
-        // day pnl: (410-405)*100 = 500 from child 1 only
-        check("ITC day pnl 500", approx(itc->day_pnl, 500));
+        // the second account's broker sends no price: it is the same share, so the first one's counts
+        check("ITC current from the known price", approx(itc->current, 150 * 410.0));
+        check("ITC day pnl of both", approx(itc->day_pnl, 150 * 5.0));
     }
 
     // A quote tick for the Dhan account hydrates child 2.
     BrokerQuote q2;
     q2.ltp = 410;
     q2.close = 405;
-    svc.ingest_quote("acct-dhan", "ITC", q2);
+    svc.ingest_quote("acct-dhan", "NSE:ITC", q2);
     itc = find_row(svc.holdings(), "ITC");
     if (itc) {
-        check("ITC current hydrated by tick", approx(itc->current, 41000 + 50 * 410.0));
-        check("ITC day pnl includes child 2", approx(itc->day_pnl, 500 + 50 * 5.0));
+        check("ITC current hydrated by tick", approx(itc->current, 150 * 410.0));
+        check("ITC day pnl includes child 2", approx(itc->day_pnl, 150 * 5.0));
     }
 
     // ── Paper/live separation: switching to Paper must NOT show live rows ───

@@ -2,6 +2,7 @@
 
 #include "screens/settings/ProfilesSection.h"
 
+#include "app/LeaveTerminal.h"
 #include "core/config/ProfileManager.h"
 #include "core/logging/Logger.h"
 #include "screens/settings/SettingsRowHelpers.h"
@@ -31,6 +32,8 @@ namespace {
 /// failed launch (exe moved/locked, blocked by security software) still quit the app
 /// and left the user with no terminal at all.
 void profiles_relaunch_and_quit(QWidget* parent, const QString& profile) {
+    if (!may_leave_terminal(parent))
+        return;
     const QString exe = QCoreApplication::applicationFilePath();
     if (!QProcess::startDetached(exe, {"--profile", profile})) {
         LOG_ERROR("ProfilesSection", logf("Profile switch could not relaunch the app", {{"profile", profile}}));

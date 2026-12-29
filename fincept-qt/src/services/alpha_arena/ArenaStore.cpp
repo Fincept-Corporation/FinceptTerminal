@@ -3,6 +3,8 @@
 
 #include "services/alpha_arena/ArenaStore.h"
 
+#include "services/alpha_arena/ArenaAccounting.h"
+
 #include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -348,6 +350,43 @@ Result<int> ArenaStore::last_round_seq(const QString& competition_id) {
     if (!q.next())
         return Result<int>::ok(0);
     return Result<int>::ok(q.value(0).toInt());
+}
+
+Result<QHash<QString, double>> ArenaStore::last_round_mids(const QString& competition_id) {
+    auto r = db().execute("SELECT market_snapshot_json FROM arena_rounds WHERE competition_id = ?"
+                          " ORDER BY seq DESC LIMIT 1",
+                          {competition_id});
+    if (r.is_err())
+        return Result<QHash<QString, double>>::err(r.error());
+    auto& q = r.value();
+    return Result<QHash<QString, double>>::ok(q.next() ? arena_mids_from_snapshot(q.value(0).toString())
+                                                       : QHash<QString, double>{});
+}
+
+Result<QVector<RoundMarket>> ArenaStore::round_markets(const QString& competition_id, int after_seq) {
+    auto r = db().execute("SELECT seq, started_at, market_snapshot_json FROM arena_rounds WHERE competition_id = ?"
+                          " AND seq > ? ORDER BY seq ASC",
+                          {competition_id, after_seq});
+    if (r.is_err())
+        return Result<QVector<RoundMarket>>::err(r.error());
+    QVector<RoundMarket> out;
+    auto& q = r.value();
+    while (q.next())
+        out.append(round_market(q.value(0).toInt(), q.value(1).toLongLong(), q.value(2).toString()));
+    return Result<QVector<RoundMarket>>::ok(out);
+}
+
+Result<QHash<QString, OrderTotals>> ArenaStore::order_totals(const QString& competition_id) {
+    auto r = db().execute("SELECT agent_id, SUM(fee), SUM(notional_usd), COUNT(*) FROM arena_orders"
+                          " WHERE competition_id = ? AND status NOT LIKE 'rejected%' GROUP BY agent_id",
+                          {competition_id});
+    if (r.is_err())
+        return Result<QHash<QString, OrderTotals>>::err(r.error());
+    QHash<QString, OrderTotals> out;
+    auto& q = r.value();
+    while (q.next())
+        out.insert(q.value(0).toString(), {q.value(1).toDouble(), q.value(2).toDouble(), q.value(3).toInt()});
+    return Result<QHash<QString, OrderTotals>>::ok(out);
 }
 
 Result<QString> ArenaStore::insert_decision(DecisionRow d) {

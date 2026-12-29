@@ -25,6 +25,8 @@
 //   <span class="m">x^2</span>         inline math (\( … \) or $$ … $$ on one line)
 //   <b> <i> <s> <br>                    emphasis, strike, line break
 
+#include "services/llm/ChatMedia.h"
+
 #include <QDate>
 #include <QDateTime>
 #include <QJsonArray>
@@ -91,20 +93,40 @@ QString format_count(qint64 n);
 // ── Attachments / the user envelope ───────────────────────────────────────────
 
 struct Attachment {
-    enum class Kind { File, Image, Symbol, Portfolio, Watchlist };
+    enum class Kind { File, Image, Symbol, Portfolio, Watchlist, Pdf, Screen };
     Kind kind = Kind::File;
     QString name;          ///< file name, "AAPL", portfolio / watchlist name
-    QString ref;           ///< absolute path, symbol, portfolio / watchlist id
+    QString ref;           ///< absolute path, symbol, portfolio / watchlist / screen id
     QString detail;        ///< asset class ("equity"), venue, …
+    QString content{};     ///< the text sent for it: a portfolio's table, a sent file's text. Empty: none (yet)
+    qsizetype tokens = 0;  ///< about how much of the model's context it takes; 0 = not known
     qint64 bytes = -1;     ///< file size from the file system (metadata, not contents); -1 = unknown
     bool truncated = false;///< the file was cut to kAttachMaxChars when sent
     bool linked = false;   ///< Symbol: arrived through symbol-group linking (not typed by the user)
 
+    // Pdf and Image (services/llm/ChatMedia.h)
+    QString stored{};         ///< the copy in ChatMediaStore; empty while it is being made
+    int pages = 0;            ///< of a PDF; 0 = not known
+    qsizetype text_chars = 0; ///< a PDF that goes as text: the characters of it that are sent
+    bool as_text = false;     ///< the user wants its text sent, not its pages
+    bool can_choose = false;  ///< the chosen model takes a PDF either way
+    QString problem{};        ///< why it cannot be sent to the chosen model, for the user
+
+    bool is_media() const { return kind == Kind::Pdf || kind == Kind::Image; }
+    /// The user's own data, read from the terminal and sent as text: what `content` holds.
+    bool is_own_data() const { return kind == Kind::Portfolio || kind == Kind::Watchlist || kind == Kind::Screen; }
+
     bool operator==(const Attachment& o) const {
         return kind == o.kind && name == o.name && ref == o.ref && detail == o.detail && bytes == o.bytes &&
-               truncated == o.truncated && linked == o.linked;
+               truncated == o.truncated && linked == o.linked && content == o.content && tokens == o.tokens &&
+               stored == o.stored && pages == o.pages && text_chars == o.text_chars && as_text == o.as_text &&
+               can_choose == o.can_choose && problem == o.problem;
     }
 };
+
+/// A PDF or picture as the service layer knows it, and back.
+ai_chat::ChatMedia media_of(const Attachment& a);
+Attachment attachment_of(const ai_chat::ChatMedia& m);
 
 /// Characters of one attached text file that are sent (the rest is cut and the model is told).
 inline constexpr qsizetype kAttachMaxChars = 32000;
@@ -119,22 +141,27 @@ struct FilePayload {
 /// The exact lines context attachments add in front of a message — what the context rail
 /// shows under "WHAT WILL BE SENT". Symbols: "[Context: AAPL (equity)]" (the line the tab has
 /// always sent for a linked symbol); portfolios / watchlists: a reference the model can look
-/// up with its tools, never their contents. Files are not part of this (see build_user_wire).
+/// up with its tools. Their tables and files are not part of this (see build_user_wire).
 QString context_lines(const QVector<Attachment>& context);
-/// The stored / sent text of a user turn:
+/// The header lines of the attached texts, as build_user_wire() writes them, without the texts.
+QString block_heads(const QVector<Attachment>& attachments);
+/// The stored / sent text of a user turn (AiChatWire.cpp):
+///   per PDF and picture: its line (ChatMedia.h), which each request turns into the file or its text
 ///   context lines + "\n\n"  (when any)
-///   per file: "[Attached file: NAME]" (or "… — truncated to the first N characters]")
-///             + "\n\n" + CONTENT + "\n\n---\n\n"
+///   per portfolio / watchlist table and per file:
+///     "[Attached data: portfolio "Growth", N characters]" or
+///     "[Attached file: NAME, N characters]" (a cut one: "NAME (only its beginning), N …")
+///     + "\n\n" + CONTENT + "\n\n---\n\n"
 ///   + what the user typed.
-/// Built with single multi-argument QString::arg() calls (names and contents are outside text).
-QString build_user_wire(const QVector<Attachment>& context, const QVector<FilePayload>& files, const QString& typed);
+QString build_user_wire(const QVector<Attachment>& context, const QVector<FilePayload>& files, const QString& typed,
+                        const QVector<ai_chat::ChatMedia>& media = {});
 
 struct UserEnvelope {
     QString typed;                  ///< what the user typed (shown in the transcript)
-    QVector<Attachment> chips;      ///< files (name, chars sent) and context symbols / refs
+    QVector<Attachment> chips;      ///< context symbols / refs, tables and files with the text sent
 };
-/// Inverse of build_user_wire for display: a stored user message → typed text + chips. Old
-/// messages (single "[Attached file: …]" header, "[Context: …]" prefix) parse the same way.
+/// Inverse of build_user_wire for display: a stored user message → typed text + chips. Messages
+/// from before the headers stated a length ("[Attached file: NAME]") are read too.
 UserEnvelope parse_user_wire(const QString& stored);
 
 /// ≈ tokens of `text` (4 characters per token; CJK one per character). An estimate, shown as "≈".
@@ -159,19 +186,22 @@ enum class NoticeKind {
     SignIn,     ///< Fincept refused the sign-in (LLM SETTINGS · RETRY)
     Route,      ///< a harness was unavailable — answered by the next model (MODEL SETTINGS)
     RouteOffer, ///< "ask": ANSWER WITH <offer_label> · MODEL SETTINGS
-    Setup       ///< no AI model configured (OPEN SETTINGS)
+    Setup,      ///< no AI model configured (OPEN SETTINGS)
+    CutOff      ///< the answer above is not whole, and why (CONTINUE · REGENERATE)
 };
 
 /// Hover / menu actions of a turn (AicTranscriptView::action_requested). Copy and Quote are
 /// handled by the transcript itself and also reported.
 enum class TurnAction {
     Copy,
-    Regenerate,   ///< newest answer — spends
-    Retry,        ///< newest failed / stopped / notice turn — spends
-    EditResend,   ///< user turn: its text into the composer (nothing is sent)
+    Regenerate, ///< newest answer — spends
+    Retry,      ///< newest failed / stopped / notice turn — spends
+    EditResend, ///< user turn: its text into the composer (nothing is sent)
     AddToReport,
-    Quote,        ///< "> …" into the composer
-    AnswerWith,   ///< RouteOffer: answer without the unavailable harness — spends
+    SaveNote,   ///< the answer into Notes
+    Quote,      ///< "> …" into the composer
+    AnswerWith, ///< RouteOffer: answer without the unavailable harness — spends
+    Continue,   ///< CutOff: ask for the rest of the answer — spends
     ModelSettings,
     LlmSettings,
     ViewPlans,
@@ -195,11 +225,13 @@ struct Turn {
     int prompt_tokens = -1;          ///< this run only (-1 = not known)
     int completion_tokens = -1;
     qint64 duration_ms = -1;         ///< request → final answer (this run only)
-    double cost_usd = -1.0;          ///< reported by a harness; < 0 = not reported
+    double cost_usd = -1.0;          ///< dollars (this run only); < 0 = not known, or it cost none
+    bool cost_partial = false;       ///< a part of the cost is not known: cost_usd is the least it was
     QString billing_note;            ///< "0 credits · billed to your Anthropic API key"
     QString error;                   ///< plain reason (Failed, Error notice)
     QString offer_label;             ///< RouteOffer: the model that would answer
     QString skip_harness;            ///< RouteOffer: the harness to leave out
+    bool can_continue = false;       ///< CutOff: asking the model to go on can bring the rest
 };
 
 /// "YOU", "Claude Code · sonnet", "OpenAI / gpt-4o", "Fincept LLM" — the header name of a turn.

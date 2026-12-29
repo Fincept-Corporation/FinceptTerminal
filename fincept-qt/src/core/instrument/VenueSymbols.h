@@ -73,7 +73,8 @@ struct VenueInfo {
     QString currency;        ///< trading currency as quoted (minor units kept: GBp, ZAc, ILA, KWF)
     QStringList suffixes;    ///< Yahoo suffixes (upper case, no dot); the first is what to_yahoo writes
     VenueRole role = VenueRole::Listing;
-    bool yahoo_covered = true;  ///< false: Yahoo carries no data for the venue -> to_yahoo() returns ""
+    bool yahoo_covered = true;  ///< false: the terminal has no prices for the venue -> to_yahoo() returns "".
+                                ///< Moscow and Beijing have some, though not from Yahoo (scripts/local_prices.py)
     bool approximate = false;   ///< codes are quoted through another listing of the same share
                                 ///< (gettex / Tradegate / L&S -> Xetra .DE, BIVA -> .MX, BX -> .SW)
     bool session_model = false; ///< `venue` is a MarketSessions venue

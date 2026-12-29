@@ -4,7 +4,7 @@
 
 #include <QDateTime>
 
-#include <optional>
+#include <vector>
 
 namespace fincept::trading {
 
@@ -14,34 +14,16 @@ class InstrumentRepository : public fincept::BaseRepository<Instrument> {
 
     // ── Write ────────────────────────────────────────────────────────────────
 
-    /// Bulk insert instruments for one broker, replacing all existing rows for that broker.
-    /// Runs inside a single transaction for performance.
-    fincept::Result<void> replace_all(const QString& broker_id, const QVector<Instrument>& instruments);
-
-    /// Clear all instruments for a broker.
-    fincept::Result<void> clear(const QString& broker_id);
+    /// Make `instruments`, one row per token and exchange, this broker's list. Call it off the
+    /// GUI thread: it takes some seconds, but holds the database's write lock for a tenth of one
+    /// at a time. Cut short, the table has rows of both lists and counts as outdated.
+    fincept::Result<void> replace_all(const QString& broker_id, const std::vector<Instrument>& instruments);
 
     // ── Read ─────────────────────────────────────────────────────────────────
 
-    /// Exact lookup: (symbol, exchange, broker_id) → Instrument
-    std::optional<Instrument> find(const QString& symbol, const QString& exchange, const QString& broker_id) const;
-
-    /// Lookup by instrument_token + broker_id
-    std::optional<Instrument> find_by_token(qint64 instrument_token, const QString& broker_id) const;
-
-    /// Lookup by brsymbol + brexchange + broker_id  (used when mapping order responses)
-    std::optional<Instrument> find_by_brsymbol(const QString& brsymbol, const QString& brexchange,
-                                               const QString& broker_id) const;
-
-    /// Full-text search for symbol picker UI.
-    /// Returns up to `limit` rows matching query against symbol, brsymbol, or name.
-    QVector<Instrument> search(const QString& query, const QString& exchange, const QString& broker_id,
-                               int limit = 50) const;
-
-    /// Cross-broker search for the unified symbol picker. Searches the union of
-    /// `broker_ids` (empty = all brokers), one row per (broker, instrument),
-    /// with the first broker in the list sorted first. Same match semantics as
-    /// `search` (symbol/brsymbol/name LIKE).
+    /// Cross-broker search for the unified symbol picker. Searches symbol, brsymbol
+    /// and name over the union of `broker_ids` (empty = all brokers), one row per
+    /// (broker, instrument), with the first broker in the list sorted first.
     QVector<Instrument> search_all(const QString& query, const QString& exchange, const QStringList& broker_ids,
                                    int limit = 50) const;
 

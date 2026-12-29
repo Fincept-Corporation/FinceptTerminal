@@ -10,16 +10,16 @@ API Reference:
 
 Endpoints:
   GET /tecajn-eur/v3                         — Latest EUR-based exchange rate list
-    ?broj_tecajnice=N                         — Specific bulletin number
-    ?broj_tecajnice_od=N&broj_tecajnice_do=M  — Range of bulletins
     ?valuta=XXX                               — Filter by currency code (ISO 4217)
-    ?datum_primjene=YYYY-MM-DD                — Rates valid on date
+    ?datum-primjene=YYYY-MM-DD                — Rates valid on date
+    ?datum-primjene-od=...&datum-primjene-do=... — Rates valid on each day of a range (ignored
+                                                when a currency is given in the same request)
 
 Notes:
   - Croatia joined the Eurozone on 1 Jan 2023; EUR is the base currency.
   - HRK (Kuna) rates available via /tecajn/v2 (legacy endpoint, EUR fixed at 7.5345).
   - "tecajnica" = rate bulletin; numbered sequentially per year starting from 1.
-  - Rates are EUR per foreign currency unit.
+  - Rates are units of foreign currency per 1 EUR (USD 1.0695: 1 EUR = 1.0695 USD).
   - Published every business day; 13 currencies:
       AUD, CAD, CZK, DKK, HUF, JPY, NOK, SEK, CHF, GBP, USD, BAM, PLN
 
@@ -41,7 +41,8 @@ import sys
 import json
 import requests
 import traceback
-from concurrent.futures import ThreadPoolExecutor
+
+import fincept_connector as fc
 from typing import Dict, Any, List, Optional
 from datetime import datetime, date, timedelta, timezone
 
@@ -53,6 +54,9 @@ ALL_CURRENCIES = ["AUD", "CAD", "CZK", "DKK", "HUF", "JPY", "NOK",
                   "SEK", "CHF", "GBP", "USD", "BAM", "PLN"]
 MAJOR_CURRENCIES = ["USD", "GBP", "CHF", "JPY", "CAD", "AUD", "NOK",
                     "SEK", "DKK", "CZK", "PLN", "HUF"]
+
+QUOTE_NOTE = "Units of foreign currency per 1 EUR"
+_KINDS     = {"mid": "middle rate", "buy": "buying rate", "sell": "selling rate"}
 
 
 # ---------------------------------------------------------------------------
@@ -92,9 +96,8 @@ class HNBWrapper:
     """
     Wrapper for the Hrvatska Narodna Banka (HNB) public REST API.
 
-    All exchange rates are EUR per 1 unit of foreign currency
-    (e.g. USD = 1.1767 means 1 USD = 1.1767 EUR, or equivalently
-    1 EUR ≈ 0.8498 USD).
+    All exchange rates are units of foreign currency per 1 EUR
+    (e.g. USD = 1.0695 means 1 EUR = 1.0695 USD).
     Decimal separator in raw JSON is a comma; wrapper converts to float.
     Data is published every Croatian business day.
     """
@@ -159,43 +162,49 @@ class HNBWrapper:
             })
         return sorted(rows, key=lambda r: r["date"])
 
+    def _bulletins(self, first: date, last: date, currency: Optional[str] = None) -> List[Dict]:
+        """
+        Raw items of the rates valid on the weekdays from `first` to `last`. The currency is picked
+        out here: with a currency in the request the API ignores the dates and answers with the
+        latest rate only. On weekends the last bulletin stays valid; those days are left out.
+        """
+        items = self._get("tecajn-eur/v3", {"datum-primjene-od": first.isoformat(),
+                                            "datum-primjene-do": last.isoformat()})
+        return [i for i in items if (not currency or i.get("valuta") == currency)
+                and date.fromisoformat(i["datum_primjene"]).weekday() < 5]
+
     def _recent_bulletins(self, count: int, currency: Optional[str] = None) -> List[Dict]:
+        """Raw items of the last `count` weekdays."""
+        today = date.today()
+        items = self._bulletins(today - timedelta(days=count * 7 // 5 + 4), today, currency)
+        days  = set(sorted({i["datum_primjene"] for i in items})[-count:])
+        return [i for i in items if i["datum_primjene"] in days]
+
+    def _numbered_bulletins(self, from_num: int, to_num: int, currency: Optional[str] = None) -> List[Dict]:
         """
-        Raw items of the last `count` published bulletins (oldest first).
-
-        api.hnb.hr/tecajn-eur/v3 only honours a single `datum-primjene=YYYY-MM-DD` filter - the
-        bulletin-number and date-range parameters are silently ignored and always return just
-        the latest bulletin. So walk back over business days and fetch each one (in parallel).
+        Raw items of the current year's bulletins from_num to to_num. Bulletin n is that of about the
+        n-th business day of the year; public holidays (some 14 a year) push it back.
         """
-        candidates: List[date] = []
-        day = date.today()
-        while len(candidates) < count + 12:  # headroom for public holidays
-            if day.weekday() < 5:
-                candidates.append(day)
-            day -= timedelta(days=1)
+        today = date.today()
+        new_year = date(today.year, 1, 1)
+        first = max(new_year, new_year + timedelta(days=(from_num - 1) * 7 // 5 - 5))
+        last  = min(today, new_year + timedelta(days=to_num * 7 // 5 + 35))
+        if first > last:
+            return []
+        return [i for i in self._bulletins(first, last, currency)
+                if from_num <= int(i.get("broj_tecajnice") or 0) <= to_num]
 
-        def fetch(d: date) -> List[Dict]:
-            params: Dict[str, Any] = {"datum-primjene": d.isoformat()}
-            if currency:
-                params["valuta"] = currency
-            try:
-                return self._get("tecajn-eur/v3", params)
-            except Exception:
-                return []
-
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            per_day = list(pool.map(fetch, candidates))
-
-        items: List[Dict] = []
-        taken = 0
-        for day_items in per_day:  # newest first
-            if not day_items:
-                continue
-            items.extend(day_items)
-            taken += 1
-            if taken >= count:
-                break
-        return items
+    @staticmethod
+    def _names(rows: List[Dict[str, Any]], currency: str = "") -> Dict[str, str]:
+        """Plain names for the columns of either row form ("USD_mid", or "mid" of one currency)."""
+        names = {"broj_tecajnice": "Bulletin number"}
+        for column in {c: None for row in rows for c in row}:
+            code, _, kind = column.rpartition("_")
+            if column in _KINDS and currency:
+                code, kind = currency, column
+            if code and kind in _KINDS:
+                names[column] = f"{code} per 1 EUR, {_KINDS[kind]}"
+        return names
 
     # ------------------------------------------------------------------
     # Public methods
@@ -221,14 +230,14 @@ class HNBWrapper:
                 "data":           _per_currency(flat, latest.get("date", "")),
                 "rates":          flat,
                 "full_data":      latest,
-                "note":           "EUR per 1 unit of foreign currency",
+                "note":           QUOTE_NOTE,
                 "source":         "Hrvatska Narodna Banka",
                 "url":            f"{BASE_URL}/tecajn-eur/v3",
                 "timestamp":      int(datetime.now(timezone.utc).timestamp()),
             }
-        except requests.exceptions.HTTPError as e:
+        except requests.exceptions.RequestException as e:
             sc = e.response.status_code if e.response is not None else None
-            return HNBError("tecajn-eur/v3", str(e), sc).to_dict()
+            return HNBError("tecajn-eur/v3", fc.request_error("The Croatian National Bank", e), sc).to_dict()
         except Exception as e:
             return HNBError("tecajn-eur/v3", str(e)).to_dict()
 
@@ -237,17 +246,15 @@ class HNBWrapper:
                      end_bulletin: Optional[int] = None,
                      date_from: Optional[str] = None) -> Dict[str, Any]:
         """
-        Historical rates for a single currency.
-        Use bulletin numbers (1 = most recent, higher = older within year)
-        or date_from for approximate date filtering.
-        Default: last 30 bulletins.
+        Historical rates for a single currency: a span of the current year's bulletin numbers
+        (1 = the first of the year), everything since date_from, or the last 20 weekdays.
         """
         currency = currency.upper()
         try:
             if start_bulletin and end_bulletin:
-                # bulletin numbers restart every year: serve the requested span of the current year
-                items = [i for i in self._recent_bulletins(max(end_bulletin, 30) + 30, currency)
-                         if start_bulletin <= int(i.get("broj_tecajnice") or 0) <= end_bulletin]
+                items = self._numbered_bulletins(start_bulletin, end_bulletin, currency)
+            elif date_from and not (start_bulletin or end_bulletin):
+                items = self._bulletins(date.fromisoformat(date_from), date.today(), currency)
             else:
                 # no usable range given (or only a count, as usd/gbp pass): last N bulletins
                 # (this used to return only today's single bulletin)
@@ -256,30 +263,35 @@ class HNBWrapper:
             rows  = self._normalise_single(items)
             if date_from:
                 rows = [r for r in rows if r["date"] >= date_from]
+            if not rows:
+                error, code = (("The Croatian National Bank has no rates for that period", "no_data")
+                               if currency in ALL_CURRENCIES else
+                               (f"The Croatian National Bank has no rate for {currency}. It has: "
+                                f"{', '.join(sorted(ALL_CURRENCIES))}", "bad_args"))
+                return {**HNBError(f"currency/{currency}", error).to_dict(), "code": code}
             return {
                 "success":    True,
                 "currency":   currency,
                 "data":       rows,
                 "count":      len(rows),
-                "note":       f"EUR per 1 {currency}",
+                "note":       f"{currency} per 1 EUR",
+                "series_names": self._names(rows, currency),
                 "source":     "Hrvatska Narodna Banka",
                 "timestamp":  int(datetime.now(timezone.utc).timestamp()),
             }
-        except requests.exceptions.HTTPError as e:
+        except requests.exceptions.RequestException as e:
             sc = e.response.status_code if e.response is not None else None
-            return HNBError(f"currency/{currency}", str(e), sc).to_dict()
+            return HNBError(f"currency/{currency}", fc.request_error("The Croatian National Bank", e), sc).to_dict()
         except Exception as e:
             return HNBError(f"currency/{currency}", str(e)).to_dict()
 
     def get_bulletin_range(self, from_num: int, to_num: int) -> Dict[str, Any]:
         """
-        All currencies for a range of bulletin numbers.
+        All currencies for a range of the current year's bulletin numbers.
         Returns wide-format rows keyed by date.
-        Each bulletin covers one business day.
         """
         try:
-            items = [i for i in self._recent_bulletins(max(to_num, 30) + 30)
-                     if from_num <= int(i.get("broj_tecajnice") or 0) <= to_num]
+            items = self._numbered_bulletins(from_num, to_num)
             rows  = self._normalise(items)
             return {
                 "success":    True,
@@ -287,22 +299,23 @@ class HNBWrapper:
                 "to_num":     to_num,
                 "data":       rows,
                 "count":      len(rows),
-                "note":       "EUR per 1 unit of foreign currency",
+                "note":       QUOTE_NOTE,
+                "series_names": self._names(rows),
                 "source":     "Hrvatska Narodna Banka",
                 "timestamp":  int(datetime.now(timezone.utc).timestamp()),
             }
-        except requests.exceptions.HTTPError as e:
+        except requests.exceptions.RequestException as e:
             sc = e.response.status_code if e.response is not None else None
-            return HNBError("bulletin_range", str(e), sc).to_dict()
+            return HNBError("bulletin_range", fc.request_error("The Croatian National Bank", e), sc).to_dict()
         except Exception as e:
             return HNBError("bulletin_range", str(e)).to_dict()
 
     def get_usd_eur(self, bulletins: int = 20) -> Dict[str, Any]:
-        """USD/EUR rate history — last N bulletins."""
+        """USD per 1 EUR — last N weekdays."""
         return self.get_currency("USD", end_bulletin=bulletins)
 
     def get_gbp_eur(self, bulletins: int = 20) -> Dict[str, Any]:
-        """GBP/EUR rate history — last N bulletins."""
+        """GBP per 1 EUR — last N weekdays."""
         return self.get_currency("GBP", end_bulletin=bulletins)
 
     def get_overview(self) -> Dict[str, Any]:
@@ -316,7 +329,7 @@ class HNBWrapper:
             "currencies":       ALL_CURRENCIES,
             "major_currencies": MAJOR_CURRENCIES,
             "base_currency":    "EUR",
-            "note":             "Rates expressed as EUR per 1 unit of foreign currency",
+            "note":             QUOTE_NOTE,
             "source":           "Hrvatska Narodna Banka",
             "timestamp":        int(datetime.now(timezone.utc).timestamp()),
         }
@@ -328,10 +341,10 @@ class HNBWrapper:
 
 COMMANDS = {
     "today":    "                               — Latest bulletin (all currencies vs EUR)",
-    "currency": "<CCY> [from_bulletin] [to_bul] [date_from] — Single currency history",
-    "range":    "[from_bulletin] [to_bulletin]  — Bulletin range (wide format); default last 20",
-    "usd":      "[bulletins=20]                 — USD/EUR last N bulletins",
-    "gbp":      "[bulletins=20]                 — GBP/EUR last N bulletins",
+    "currency": "<CCY> [from_bulletin] [to_bul] [date_from] — Single currency history (bulletins of this year)",
+    "range":    "[from_bulletin] [to_bulletin]  — This year's bulletins (wide format); default last 20 days",
+    "usd":      "[bulletins=20]                 — USD per 1 EUR, last N weekdays",
+    "gbp":      "[bulletins=20]                 — GBP per 1 EUR, last N weekdays",
     "overview": "                               — Today's rates snapshot",
     "available":"                               — List available currencies",
 }
@@ -369,7 +382,7 @@ def main() -> None:
                 items = wrapper._recent_bulletins(20)
                 rows = wrapper._normalise(items)
                 result = {"success": True, "data": rows, "count": len(rows),
-                          "note": "EUR per 1 unit of foreign currency (last 20 bulletins)",
+                          "note": QUOTE_NOTE, "series_names": wrapper._names(rows),
                           "source": "Hrvatska Narodna Banka",
                           "timestamp": int(datetime.now(timezone.utc).timestamp())}
             else:

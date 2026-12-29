@@ -15,7 +15,10 @@
 // no answer, 3xx, 4xx, 5xx — is not delivered, with one plain sentence why.
 
 #include <QByteArray>
+#include <QDateTime>
 #include <QString>
+
+#include <functional>
 
 namespace fincept::notifications {
 
@@ -53,6 +56,8 @@ struct DeliveryReply {
     /// ("Network error: …", URL already scrubbed by HttpClient), or the server's
     /// sentence it extracted from an error answer. Used only when the body says nothing.
     QString client_message;
+    /// Retry-After header as sent ("" when absent): seconds or an HTTP date.
+    QByteArray retry_after;
 };
 
 struct DeliveryOutcome {
@@ -60,13 +65,30 @@ struct DeliveryOutcome {
     /// Empty when delivered; otherwise one plain sentence, scrubbed (no URL path,
     /// token, key, e-mail address) and at most kMaxDeliveryReasonChars long.
     QString reason;
+    /// Not delivered, but the same message may well go through later: no answer,
+    /// HTTP 408 / 425 / 429 / 5xx, a mail server that is busy. False for a refusal
+    /// (wrong token, unknown chat, bad URL, not configured): repeating it cannot help.
+    bool temporary = false;
+    /// Seconds the service asked to wait before the next message; 0 = it did not say.
+    /// Set only when `temporary`.
+    int retry_after_s = 0;
 };
+
+/// How a provider answers one send(): exactly once.
+using DeliveryCallback = std::function<void(const DeliveryOutcome& outcome)>;
+
+/// Wait after an HTTP 429 that does not say how long.
+inline constexpr int kDefaultRateLimitWaitS = 30;
 
 /// Longest reason handed to the UI / log.
 inline constexpr int kMaxDeliveryReasonChars = 200;
 
-/// delivered, or failed with the reason. Pure; any thread.
+/// delivered, or failed with the reason and whether trying again can help. Pure; any thread.
 DeliveryOutcome classify_delivery(DeliveryService service, const DeliveryReply& reply);
+
+/// Seconds a Retry-After header asks for: "120", or the time left until an HTTP date.
+/// 0 for an absent, past or unreadable value. Pure; any thread.
+int delivery_retry_after_seconds(const QByteArray& header, const QDateTime& now_utc);
 
 /// True for the services whose 2xx body classify_delivery() reads (for every
 /// other service the status alone decides, so the body need not be handed over).

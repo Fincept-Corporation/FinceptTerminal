@@ -1,19 +1,22 @@
 #include "screens/fno/FnoScreen.h"
 
+#include "core/i18n/MessageTexts.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "core/session/ScreenStateManager.h"
 #include "screens/common/CommandRows.h"
 #include "screens/common/PaperBlotterPanel.h"
 #include "screens/fno/BuilderSubTab.h"
-#include "screens/fno/FnoFormat.h"
 #include "screens/fno/ChainSubTab.h"
 #include "screens/fno/FiiDiiSubTab.h"
+#include "screens/fno/FnoFormat.h"
 #include "screens/fno/LegEditorTable.h"
 #include "screens/fno/MultiStraddleSubTab.h"
 #include "screens/fno/OISubTab.h"
 #include "screens/fno/OptionChainModel.h"
 #include "screens/fno/OptionChainTable.h"
 #include "screens/fno/ScreenerSubTab.h"
+#include "screens/fno/VolatilitySubTab.h"
 #include "services/options/OptionChainService.h"
 #include "trading/instruments/InstrumentService.h"
 #include "ui/notifications/NotificationService.h"
@@ -21,13 +24,12 @@
 #include "ui/widgets/Requirements.h"
 
 #include <QCoreApplication>
-#include <QHBoxLayout>
 #include <QDateTime>
+#include <QHBoxLayout>
 #include <QHash>
 #include <QHideEvent>
 #include <QLabel>
 #include <QLocale>
-#include <QSet>
 #include <QShowEvent>
 #include <QString>
 #include <QVBoxLayout>
@@ -93,10 +95,14 @@ QString FnoScreen::tab_label_for(int index) {
             return tr("Builder");
         case TabOI:
             return tr("OI");
+        case TabVolatility:
+            return tr("Volatility");
         case TabMultiStraddle:
             return tr("Multi-Straddle");
-        case TabFiiDii:
-            return tr("FII / DII");
+        case TabFiiDii: // flows on the National Stock Exchange of India: said where it is not obvious
+            return fincept::core::market::MarketProfileStore::instance().current_id() == QLatin1String("IN")
+                       ? tr("FII / DII")
+                       : tr("FII / DII (India)");
         case TabScreener:
             return tr("Screener");
         case TabPositions:
@@ -118,6 +124,8 @@ QString FnoScreen::tab_detail_for(int index) {
             return tr("Strategy builder + payoff");
         case TabOI:
             return tr("Open Interest analytics");
+        case TabVolatility:
+            return tr("Expected move, skew, IV rank and gamma exposure");
         case TabMultiStraddle:
             return tr("Multi straddle / strangle charts");
         case TabFiiDii:
@@ -133,21 +141,35 @@ QString FnoScreen::tab_detail_for(int index) {
 
 FnoScreen::FnoScreen(QWidget* parent) : QWidget(parent) {
     setObjectName("fnoScreen");
-    setStyleSheet(QString("#fnoScreen { background:%1; }"
-                                 "#fnoTabBar { background:%1; border-bottom:1px solid %2; }"
-                                 "#fnoTabBtn { background:transparent; color:%3; border:none; padding:8px 18px; "
-                                 "             font-size:" + fincept::ui::fonts::px(-4) + "px; font-weight:700; letter-spacing:0.5px; }"
-                                 "#fnoTabBtn:hover { background:%4; color:%5; }"
-                                 "#fnoTabBtn[active=\"true\"] { color:%6; border-bottom:2px solid %6; }"
-                                 "#fnoComingSoon { color:%3; font-size:" + fincept::ui::fonts::px(0) + "px; background:transparent; }"
-                                 "#fnoComingSoonHint { color:%7; font-size:" + fincept::ui::fonts::px(-3) + "px; background:transparent; }"
-                                 "#fnoSourceStrip { background:%1; border-bottom:1px solid %2; }"
-                                 "#fnoSourceStripText { color:%8; font-size:" + fincept::ui::fonts::px(-4) + "px; font-weight:700; background:transparent; }"
-                                 "#fnoSourceStripBtn { background:transparent; color:%6; border:1px solid %2; padding:3px 10px; "
-                                 "                     font-size:" + fincept::ui::fonts::px(-5) + "px; font-weight:700; letter-spacing:0.4px; }"
-                                 "#fnoSourceStripBtn:hover { border-color:%6; }")
-                      .arg(colors::BG_BASE(), colors::BORDER_DIM(), colors::TEXT_SECONDARY(), colors::BG_HOVER(),
-                           colors::TEXT_PRIMARY(), colors::AMBER(), colors::TEXT_DIM(), colors::WARNING()));
+    setStyleSheet(
+        QString("#fnoScreen { background:%1; }"
+                "#fnoTabBar { background:%1; border-bottom:1px solid %2; }"
+                "#fnoTabBtn { background:transparent; color:%3; border:none; padding:8px 18px; "
+                "             font-size:" +
+                fincept::ui::fonts::px(-4) +
+                "px; font-weight:700; letter-spacing:0.5px; }"
+                "#fnoTabBtn:hover { background:%4; color:%5; }"
+                "#fnoTabBtn[active=\"true\"] { color:%6; border-bottom:2px solid %6; }"
+                "#fnoComingSoon { color:%3; font-size:" +
+                fincept::ui::fonts::px(0) +
+                "px; background:transparent; }"
+                "#fnoComingSoonHint { color:%7; font-size:" +
+                fincept::ui::fonts::px(-3) +
+                "px; background:transparent; }"
+                "#fnoSourceStrip { background:%1; border-bottom:1px solid %2; }"
+                "#fnoSourceStripText { color:%8; font-size:" +
+                fincept::ui::fonts::px(-4) +
+                "px; font-weight:700; background:transparent; }"
+                "#fnoSourceStripBtn { background:transparent; color:%6; border:1px solid %2; padding:3px 10px; "
+                "                     font-size:" +
+                fincept::ui::fonts::px(-5) +
+                "px; font-weight:700; letter-spacing:0.4px; }"
+                "#fnoSourceStripBtn:hover { border-color:%6; }"
+                "#fnoVolTab { background:%1; }"
+                "#fnoVolNote { color:%3; font-size:" +
+                fincept::ui::fonts::px(-4) + "px; background:transparent; }")
+            .arg(colors::BG_BASE(), colors::BORDER_DIM(), colors::TEXT_SECONDARY(), colors::BG_HOVER(),
+                 colors::TEXT_PRIMARY(), colors::AMBER(), colors::TEXT_DIM(), colors::WARNING()));
 
     setup_ui();
     LOG_DEBUG("FnoScreen", "Constructed");
@@ -200,6 +222,16 @@ void FnoScreen::setup_ui() {
     if (chain_tab_) {
         connect(chain_tab_, &ChainSubTab::chain_status_changed, this, &FnoScreen::on_chain_status);
         connect(chain_tab_, &ChainSubTab::free_chain_changed, this, &FnoScreen::on_free_chain);
+        // The strategy put together on the chain is the Builder's: its line is shown once it has legs.
+        connect(chain_tab_, &ChainSubTab::basket_open_requested, this, [this]() { on_tab_clicked(TabBuilder); });
+        connect(chain_tab_, &ChainSubTab::basket_trade_requested, this, [this]() {
+            if (builder_tab_)
+                builder_tab_->trade_all();
+        });
+        connect(chain_tab_, &ChainSubTab::basket_clear_requested, this, [this]() {
+            if (builder_tab_)
+                builder_tab_->clear_legs();
+        });
         chain_status_ = chain_tab_->chain_status();
         chain_reason_ = chain_tab_->chain_status_reason();
     }
@@ -246,13 +278,13 @@ void FnoScreen::on_chain_leg_clicked(qint64 token, double strike, bool is_call, 
     }
     if (leg.lot_size <= 0 && !leg.symbol.isEmpty()) {
         auto& insts = fincept::trading::InstrumentService::instance();
-        if (auto inst = insts.find(leg.symbol, QStringLiteral("NFO"), chain.broker_id))
+        if (auto inst = insts.resolve(leg.symbol, chain.broker_id))
             leg.lot_size = inst->lot_size;
         if (leg.lot_size <= 0) {
             // All options on one underlying/expiry share a lot size — borrow it from
             // any sibling contract.
             const auto siblings =
-                insts.find_options_for_underlying(chain.broker_id, chain.underlying, chain.expiry, QStringLiteral("NFO"));
+                insts.find_options_for_underlying(chain.broker_id, chain.underlying, chain.expiry, chain.exchange);
             for (const auto& in : siblings) {
                 if (in.lot_size > 0) {
                     leg.lot_size = in.lot_size;
@@ -328,12 +360,20 @@ void FnoScreen::ensure_tab_built(SubTab which) {
         replace_placeholder<BuilderSubTab>(stack_, tabs_, TabBuilder, p, this);
         builder_tab_ = p;
         attach_chain_reader(p);
+        connect(p, &BuilderSubTab::basket_changed, chain_tab_, &ChainSubTab::set_basket);
+        chain_tab_->set_basket(p->basket_text());
         // Chain → Builder leg clicks are wired once in setup_ui (on_chain_leg_clicked).
     }
     if (which == TabOI && !oi_tab_) {
         OISubTab* p = nullptr;
         replace_placeholder<OISubTab>(stack_, tabs_, TabOI, p, this);
         oi_tab_ = p;
+        attach_chain_reader(p);
+    }
+    if (which == TabVolatility && !volatility_tab_) {
+        VolatilitySubTab* p = nullptr;
+        replace_placeholder<VolatilitySubTab>(stack_, tabs_, TabVolatility, p, this);
+        volatility_tab_ = p;
         attach_chain_reader(p);
     }
     if (which == TabFiiDii && !fii_dii_tab_) {
@@ -361,7 +401,6 @@ void FnoScreen::ensure_tab_built(SubTab which) {
         replace_placeholder<common::PaperBlotterPanel>(stack_, tabs_, TabPositions, p, this);
         positions_tab_ = p;
     }
-    // Phase 9: all six F&O sub-tabs are real (no more placeholders).
 }
 
 template <typename Sub>
@@ -381,6 +420,8 @@ void FnoScreen::on_chain_status(FnoChainStatus status, const QString& reason) {
         builder_tab_->set_chain_status(status, reason);
     if (oi_tab_)
         oi_tab_->set_chain_status(status, reason);
+    if (volatility_tab_)
+        volatility_tab_->set_chain_status(status, reason);
     if (multi_straddle_tab_)
         multi_straddle_tab_->set_chain_status(status, reason);
     if (screener_tab_)
@@ -393,6 +434,8 @@ void FnoScreen::on_free_chain(const fincept::services::options::OptionChain& cha
         builder_tab_->set_external_chain(chain);
     if (oi_tab_)
         oi_tab_->set_external_chain(chain);
+    if (volatility_tab_)
+        volatility_tab_->set_external_chain(chain);
     if (multi_straddle_tab_)
         multi_straddle_tab_->set_external_chain(chain);
     if (screener_tab_)
@@ -408,16 +451,16 @@ void FnoScreen::update_source_strip() {
     if (!source_strip_)
         return;
     const bool chain_tab = active_tab_ == TabChain || active_tab_ == TabBuilder || active_tab_ == TabOI ||
-                           active_tab_ == TabMultiStraddle || active_tab_ == TabScreener;
+                           active_tab_ == TabVolatility || active_tab_ == TabMultiStraddle ||
+                           active_tab_ == TabScreener;
     const bool show = chain_tab && !free_chain_.rows.isEmpty();
     if (show) {
         const QDateTime at = QDateTime::fromMSecsSinceEpoch(free_chain_.timestamp_ms);
         const QString when = at.date() == QDate::currentDate() ? at.toString(QStringLiteral("HH:mm"))
                                                                 : QLocale().toString(at, QLocale::ShortFormat);
         const QString text =
-            tr("DELAYED US OPTIONS · %1 %2 · Cboe quotes as of %3 (about 15 min behind) — free source, no broker "
-               "needed; analysis only, no orders.")
-                .arg(free_chain_.underlying, free_chain_.expiry, when);
+            tr("DELAYED US OPTIONS · %1 %2 · %3, as of %4 — free source, no broker needed; analysis only, no orders.")
+                .arg(free_chain_.underlying, free_chain_.expiry, i18n::message_text(free_chain_.source_label), when);
         if (source_strip_label_->text() != text)
             source_strip_label_->setText(text);
     }
@@ -445,9 +488,25 @@ void FnoScreen::refresh_tab_button_styles() {
     }
 }
 
+namespace {
+
+// Link ids of the sub-tabs, in SubTab order.
+const char* const kFnoLinkTabs[] = {"chain",          "builder", "oi",       "volatility",
+                                    "multi_straddle", "fii_dii", "screener", "positions"};
+static_assert(std::size(kFnoLinkTabs) == FnoScreen::TabCount);
+
+int fno_tab_index(const QString& id) {
+    for (int i = 0; i < int(std::size(kFnoLinkTabs)); ++i)
+        if (id.compare(QLatin1String(kFnoLinkTabs[i]), Qt::CaseInsensitive) == 0)
+            return i;
+    return -1;
+}
+
+} // namespace
+
 QVariantMap FnoScreen::save_state() const {
     QVariantMap m;
-    m["active_tab"] = int(active_tab_);
+    m["tab"] = QString::fromLatin1(kFnoLinkTabs[active_tab_]);
     if (chain_tab_)
         m["chain"] = chain_tab_->save_state();
     if (builder_tab_)
@@ -464,16 +523,13 @@ QVariantMap FnoScreen::save_state() const {
 }
 
 void FnoScreen::restore_state(const QVariantMap& state) {
-    if (state.contains("active_tab")) {
-        const int idx = state.value("active_tab").toInt();
-        if (idx >= 0 && idx < TabCount) {
-            active_tab_ = SubTab(idx);
-            ensure_tab_built(active_tab_);
-            if (stack_)
-                stack_->setCurrentIndex(idx);
-            refresh_tab_button_styles();
-            update_source_strip();
-        }
+    if (const int idx = fno_tab_index(state.value("tab").toString()); idx >= 0) {
+        active_tab_ = SubTab(idx);
+        ensure_tab_built(active_tab_);
+        if (stack_)
+            stack_->setCurrentIndex(idx);
+        refresh_tab_button_styles();
+        update_source_strip();
     }
     if (state.contains("chain")) {
         ensure_tab_built(TabChain);
@@ -528,12 +584,6 @@ fincept::SymbolRef FnoScreen::current_symbol() const {
         return {};
     fincept::SymbolRef ref;
     ref.symbol = underlying;
-    static const QSet<QString> kIndexNames = {
-        QStringLiteral("NIFTY"),
-        QStringLiteral("BANKNIFTY"),
-        QStringLiteral("FINNIFTY"),
-        QStringLiteral("MIDCPNIFTY"),
-    };
     if (fno_is_us_source(chain_tab_->active_source())) {
         // An index root ("SPX") is the Yahoo index the other screens read ("^SPX").
         const bool index = fno_is_us_index_root(underlying);
@@ -543,8 +593,11 @@ fincept::SymbolRef FnoScreen::current_symbol() const {
         ref.exchange = QStringLiteral("US");
         return ref;
     }
-    ref.asset_class = kIndexNames.contains(underlying) ? QStringLiteral("index") : QStringLiteral("equity");
-    ref.exchange = QStringLiteral("NSE");
+    const QString own =
+        fincept::services::options::OptionChainService::underlying_symbol(chain_tab_->active_source(),
+                                                                          underlying); // "BSE_INDEX:SENSEX"
+    ref.asset_class = own.contains(QLatin1String("_INDEX:")) ? QStringLiteral("index") : QStringLiteral("equity");
+    ref.exchange = own.left(3); // NSE, BSE
     return ref;
 }
 
@@ -576,23 +629,13 @@ void FnoScreen::retranslateUi() {
             tab_btns_.at(i)->setText(tab_label_for(i).toUpper());
 }
 
-namespace {
-
-// Link ids of the sub-tabs, in SubTab order.
-const char* const kFnoLinkTabs[] = {"chain", "builder", "oi", "multi_straddle", "fii_dii", "screener", "positions"};
-
-} // namespace
-
 bool FnoScreen::open_section(const QString& section, const QString& focus) {
     QString key = section.trimmed();
     if (!key.isEmpty()) {
         QString rest;
         if (command_rows::split_kind(key, "tab", &rest))
             key = rest;
-        int index = -1;
-        for (int i = 0; i < int(std::size(kFnoLinkTabs)) && i < TabCount && index < 0; ++i)
-            if (key.compare(QLatin1String(kFnoLinkTabs[i]), Qt::CaseInsensitive) == 0)
-                index = i;
+        const int index = fno_tab_index(key);
         if (index < 0)
             return false;
         on_tab_clicked(index); // the tab button's click path
@@ -621,10 +664,15 @@ QList<command::CommandItem> fno_command_rows() {
              QStringLiteral("calls puts"), QStringLiteral("nifty options"), QStringLiteral("banknifty options")}),
         row("builder", FnoScreen::tr("Options strategy builder"),
             {QStringLiteral("strategy builder"), QStringLiteral("payoff"), QStringLiteral("payoff chart"),
-             QStringLiteral("iron condor"), QStringLiteral("straddle"), QStringLiteral("spread"), QStringLiteral("legs")}),
+             QStringLiteral("iron condor"), QStringLiteral("straddle"), QStringLiteral("spread"),
+             QStringLiteral("legs")}),
         row("oi", FnoScreen::tr("Open interest"),
             {QStringLiteral("oi"), QStringLiteral("open interest"), QStringLiteral("oi buildup"),
              QStringLiteral("max pain"), QStringLiteral("pcr"), QStringLiteral("put call ratio")}),
+        row("volatility", FnoScreen::tr("Option volatility and gamma exposure"),
+            {QStringLiteral("iv rank"), QStringLiteral("iv percentile"), QStringLiteral("expected move"),
+             QStringLiteral("skew"), QStringLiteral("term structure"), QStringLiteral("gamma exposure"),
+             QStringLiteral("gex"), QStringLiteral("gamma flip")}),
         row("multi_straddle", FnoScreen::tr("Multi-straddle charts"),
             {QStringLiteral("straddle"), QStringLiteral("strangle"), QStringLiteral("straddle chart"),
              QStringLiteral("premium chart")}),

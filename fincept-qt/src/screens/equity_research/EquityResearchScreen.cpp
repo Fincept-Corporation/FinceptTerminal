@@ -2,6 +2,7 @@
 #include "screens/equity_research/EquityResearchScreen.h"
 
 #include "core/events/EventBus.h"
+#include "core/market/MarketProfile.h"
 #include "core/session/ScreenStateManager.h"
 #include "core/symbol/SymbolContext.h"
 #include "core/symbol/SymbolDragSource.h"
@@ -19,6 +20,7 @@
 #include "screens/equity_research/EquityOverviewTab.h"
 #include "screens/equity_research/EquityOwnershipTab.h"
 #include "screens/equity_research/EquityPeersTab.h"
+#include "screens/equity_research/EquityReportSource.h"
 #include "screens/equity_research/EquityResearchFormat.h"
 #include "screens/equity_research/EquityResearchLinks.h"
 #include "screens/equity_research/EquitySentimentTab.h"
@@ -26,11 +28,14 @@
 #include "screens/equity_research/EquityValuationTab.h"
 #include "services/backtesting/BacktestingService.h"
 #include "services/equity/EquityResearchService.h"
+#include "services/equity/LiveQuoteOverlay.h"
+#include "services/equity/StreamQuote.h"
 #include "trading/AccountManager.h"
 #include "trading/BrokerRegistry.h"
 #include "trading/BrokerTopic.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
+#include "ui/widgets/report/AddToReportButton.h"
 
 #include <QApplication>
 #include <QClipboard>
@@ -41,6 +46,7 @@
 #include <QEvent>
 #include <QFile>
 #include <QFileDialog>
+#include <QFontMetrics>
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -60,6 +66,7 @@
 
 #include <cmath>
 #include <iterator>
+#include <utility>
 
 namespace fincept::screens {
 
@@ -122,6 +129,9 @@ static const ResearchTabSpec kResearchTabs[] = {
 static const char* const kLegacyTabOrder[] = {"overview", "financials", "analysis",  "technicals",
                                               "peers",    "news",       "sentiment", "valuation"};
 static constexpr const char* kResearchTabKeyProp = "er_tab_key";
+static constexpr qint64 kErProfileMaxAgeMs = 60LL * 60 * 1000; // as long as the service keeps a profile
+static constexpr qint64 kErModelFeedMs = 25LL * 1000;
+static constexpr qint64 kErStreamSilentMs = 60LL * 1000; // then the poll takes over again
 
 static void er_repolish(QWidget* w) {
     w->style()->unpolish(w);
@@ -170,9 +180,16 @@ EquityResearchScreen::EquityResearchScreen(QWidget* parent) : QWidget(parent) {
     connect(refresh_timer_, &QTimer::timeout, this, [this]() {
         // Quote only — re-running info/candles every 30 s reset the Overview chart period.
         // A symbol Yahoo said it does not have is not polled again.
-        if (!current_symbol_.isEmpty() && !symbol_not_found_)
-            services::equity::EquityResearchService::instance().load_quote_only(current_symbol_);
+        if (!current_symbol_.isEmpty() && !symbol_not_found_) {
+            if (!stream_heard_.isValid() || stream_heard_.hasExpired(kErStreamSilentMs))
+                services::equity::EquityResearchService::instance().load_quote_only(current_symbol_);
+            refresh_old_profile();
+        }
     });
+    stream_timer_ = new QTimer(this);
+    stream_timer_->setSingleShot(true);
+    stream_timer_->setInterval(1000);
+    connect(stream_timer_, &QTimer::timeout, this, &EquityResearchScreen::tell_stream_quote);
 
     auto& svc = services::equity::EquityResearchService::instance();
     connect(&svc, &services::equity::EquityResearchService::quote_loaded, this, &EquityResearchScreen::on_quote_loaded);
@@ -189,7 +206,11 @@ EquityResearchScreen::EquityResearchScreen(QWidget* parent) : QWidget(parent) {
     // Keep the BUY/SELL buttons in sync as broker accounts connect/disconnect or are added/removed.
     auto& am = trading::AccountManager::instance();
     connect(&am, &trading::AccountManager::connection_state_changed, this,
-            [this](const QString&, trading::ConnectionState) { update_trade_buttons(); });
+            [this](const QString&, trading::ConnectionState) {
+                update_trade_buttons();
+                if (isVisible())
+                    hub_subscribe_broker_quote();
+            });
     connect(&am, &trading::AccountManager::account_added, this, [this](const QString&) { update_trade_buttons(); });
     connect(&am, &trading::AccountManager::account_removed, this, [this](const QString&) { update_trade_buttons(); });
     connect(&am, &trading::AccountManager::account_updated, this, [this](const QString&) { update_trade_buttons(); });
@@ -221,10 +242,11 @@ EquityResearchScreen::EquityResearchScreen(QWidget* parent) : QWidget(parent) {
     });
 
     // Default symbol — deferred one turn so a saved session restored right after
-    // construction does not first fetch AAPL and then its own symbol.
+    // construction does not first fetch the default and then its own symbol. The default is the best
+    // known share of the user's market.
     QTimer::singleShot(0, this, [this]() {
         if (current_symbol_.isEmpty())
-            load_symbol(QStringLiteral("AAPL"));
+            load_symbol(core::market::default_symbol(core::market::MarketProfileStore::instance().current()));
     });
 
     // Drop a symbol dragged from another panel to research it.
@@ -271,9 +293,10 @@ void EquityResearchScreen::build_ui() {
     tab_widget_->setStyleSheet(QString(R"(
         QTabWidget::pane { border:0; background:%1; }
         QTabBar::tab {
-            background:%2; color:%3; padding:8px 18px;
+            background:%2; color:%3; padding:5px 14px;
             border:0; border-bottom:2px solid transparent;
-            font-size:)" + fincept::ui::fonts::px(-2) + R"(px; text-transform:uppercase; letter-spacing:1px;
+            font-size:)" + fincept::ui::fonts::px(-2) +
+                                       R"(px; text-transform:uppercase; letter-spacing:1px;
         }
         QTabBar::tab:selected { color:%4; border-bottom:2px solid %4; }
         QTabBar::tab:hover    { color:%5; }
@@ -372,26 +395,37 @@ void EquityResearchScreen::build_ui() {
 
 QWidget* EquityResearchScreen::build_title_bar() {
     auto* container = new QWidget(this);
-    // 48px at the default font size; grows with larger fonts instead of clipping its controls.
-    container->setMinimumHeight(48);
+    container->setObjectName(QStringLiteral("erTitleBar"));
+    container->setAttribute(Qt::WA_StyledBackground, true);
+    // As high as its controls, at every font size.
     container->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
-    // `*` keeps the bar's background/border on every child (the original bare-declaration
-    // look); the named rules below style the individual controls — one stylesheet for the bar.
+    // `*` gives every child the bar's background; the line below belongs to the bar alone (it used to
+    // underline each label). The named rules style the individual controls: one stylesheet for the bar.
     container->setStyleSheet(
-        QString("* { background:%1; border-bottom:1px solid %2; }"
-                "QLabel#erTitle { color:%5; font-size:" + fincept::ui::fonts::px(0) + "px; font-weight:700; letter-spacing:2px; }"
-                "QLabel#erSymbol { color:%4; font-size:" + fincept::ui::fonts::px(0) + "px; font-weight:600; }"
-                "QLabel#erHint { color:%9; font-size:" + fincept::ui::fonts::px(-2) + "px; }"
+        QString("* { background:%1; } QWidget#erTitleBar { border-bottom:1px solid %2; }"
+                "QLabel#erTitle { color:%5; font-size:" +
+                fincept::ui::fonts::px(0) +
+                "px; font-weight:700; letter-spacing:2px; }"
+                "QLabel#erSymbol { color:%4; font-size:" +
+                fincept::ui::fonts::px(0) +
+                "px; font-weight:600; }"
+                "QLabel#erHint { color:%9; font-size:" +
+                fincept::ui::fonts::px(-2) +
+                "px; }"
                 "QLineEdit#equitySymbolEdit { background:%3; color:%4; border:1px solid %2; padding:2px 8px;"
-                " font-size:" + fincept::ui::fonts::px(-2) + "px; font-weight:600; }"
+                " font-size:" +
+                fincept::ui::fonts::px(-2) +
+                "px; font-weight:600; }"
                 "QLineEdit#equitySymbolEdit:focus { border-color:%5; }"
                 "QPushButton#equityAmberBtn { background:transparent; color:%5; border:1px solid %6;"
                 " padding:0 10px; font-size:%7px; font-family:%8; font-weight:700; letter-spacing:0.5px; }"
                 "QPushButton#equityAmberBtn:hover { background:%5; color:%12; }"
                 "QPushButton#erBuy, QPushButton#erSell { background:transparent; padding:0 14px; font-size:%7px;"
                 " font-family:%8; font-weight:700; letter-spacing:1px; }"
-                "QPushButton#erBuy { color:%10; border:1px solid %10; } QPushButton#erBuy:hover { background:%10; color:%12; }"
-                "QPushButton#erSell { color:%11; border:1px solid %11; } QPushButton#erSell:hover { background:%11; color:%12; }")
+                "QPushButton#erBuy { color:%10; border:1px solid %10; } QPushButton#erBuy:hover { background:%10; "
+                "color:%12; }"
+                "QPushButton#erSell { color:%11; border:1px solid %11; } QPushButton#erSell:hover { background:%11; "
+                "color:%12; }")
             .arg(ui::colors::BG_SURFACE(), ui::colors::BORDER_DIM(), ui::colors::BG_BASE(), ui::colors::TEXT_PRIMARY(),
                  ui::colors::AMBER(), ui::colors::AMBER_DIM())
             .arg(ui::fonts::TINY.get())
@@ -400,8 +434,8 @@ QWidget* EquityResearchScreen::build_title_bar() {
                  ui::colors::TEXT_ON_ACCENT()));
 
     auto* hl = new QHBoxLayout(container);
-    hl->setContentsMargins(16, 8, 16, 8);
-    hl->setSpacing(12);
+    hl->setContentsMargins(12, 3, 12, 3);
+    hl->setSpacing(10);
 
     title_label_ = new QLabel(container);
     title_label_->setObjectName(QStringLiteral("erTitle"));
@@ -494,6 +528,12 @@ QWidget* EquityResearchScreen::build_title_bar() {
     open_in_btn_ = make_amber_btn();
     connect(open_in_btn_, &QPushButton::clicked, this, [this]() { show_open_in_menu(open_in_btn_); });
 
+    // Add to report: what the sub-tab on screen shows, as it is.
+    auto* report = new ui::AddToReportButton(QStringLiteral("Equity Research"), container);
+    report->set_show_result(false); // no room here: a toast says how it went
+    report->set_payload_provider([this]() { return report_payload(); });
+    hl->addWidget(report);
+
     hint_label_ = new QLabel(container);
     hint_label_->setObjectName(QStringLiteral("erHint"));
     // The hint takes whatever width is left and never sets a minimum: at its natural width
@@ -507,25 +547,28 @@ QWidget* EquityResearchScreen::build_title_bar() {
 QWidget* EquityResearchScreen::build_quote_bar() {
     auto* bar = new QFrame(this); // under its final parent: no re-style when the layout takes it
     bar->setObjectName(QStringLiteral("erQuoteBar"));
-    bar->setFixedHeight(44);
+    bar->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed); // as high as its text, at every font size
     // One stylesheet; the change label's colour flips through its "tone" property instead of a
     // fresh setStyleSheet() on every quote — a CSS re-parse per tick while a broker stream runs.
     bar->setStyleSheet(QString("QFrame#erQuoteBar { background:%1; border-bottom:1px solid %2; }"
-                               "QFrame#erQuoteBar QLabel { background:transparent; border:0; font-size:" + fincept::ui::fonts::px(-1) + "px;"
+                               "QFrame#erQuoteBar QLabel { background:transparent; border:0; font-size:" +
+                               fincept::ui::fonts::px(-1) +
+                               "px;"
                                " font-weight:600; color:%3; }"
                                "QLabel#erQuoteSym { color:%4; } QLabel#erQuotePrice { color:%5; }"
                                "QLabel#erQuoteChange[tone=\"up\"] { color:%6; }"
                                "QLabel#erQuoteChange[tone=\"down\"] { color:%7; }"
+                               "QLabel#erQuoteTime { color:%8; font-weight:400; }"
                                // no price for this symbol / last price kept after a failed refresh
                                "QLabel#erQuotePrice[tone=\"error\"] { color:%7; }"
                                "QLabel#erQuotePrice[tone=\"stale\"] { color:%3; }")
                            .arg(ui::colors::BG_RAISED(), ui::colors::BORDER_DIM(), ui::colors::TEXT_SECONDARY(),
                                 ui::colors::AMBER(), ui::colors::TEXT_PRIMARY(), ui::colors::POSITIVE(),
-                                ui::colors::NEGATIVE()));
+                                ui::colors::NEGATIVE(), ui::colors::TEXT_TERTIARY()));
 
     auto* hl = new QHBoxLayout(bar);
-    hl->setContentsMargins(16, 0, 16, 0);
-    hl->setSpacing(24);
+    hl->setContentsMargins(12, 3, 12, 3);
+    hl->setSpacing(20);
     auto make_label = [&](const QString& txt, const char* object_name = nullptr) -> QLabel* {
         auto* l = new QLabel(txt, bar);
         if (object_name)
@@ -540,7 +583,11 @@ QWidget* EquityResearchScreen::build_quote_bar() {
     hl_label_ = make_label(QString());
     mktcap_label_ = make_label(QString());
     rec_label_ = make_label(equity_fmt::dash());
-    hl->addStretch();
+    // Like the hint above: takes what width is left and never sets a minimum.
+    time_label_ = make_label(QString(), "erQuoteTime");
+    time_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    time_label_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    hl->setStretchFactor(time_label_, 1);
     return bar;
 }
 
@@ -569,7 +616,7 @@ void EquityResearchScreen::show_open_in_menu(QWidget* anchor) {
 // ═══════════════════════════════════════════════════════════════════════════════
 void EquityResearchScreen::on_quote_loaded(services::equity::QuoteData q) {
     // A late quote for a symbol the user already left must not flash over the new one.
-    if (q.symbol != current_symbol_)
+    if (q.symbol != current_symbol_ || services::equity::is_older_quote(q, last_quote_))
         return;
     update_quote_bar(q);
 }
@@ -584,13 +631,44 @@ void EquityResearchScreen::on_info_loaded(services::equity::StockInfo info) {
     if (currency_changed && last_quote_.symbol == current_symbol_)
         update_quote_bar(last_quote_);
 
-    last_info_ = info;
-    update_info_labels(info);
+    // The profile is up to an hour old, the quote bar's price seconds: one price on the screen.
+    last_info_ = services::equity::with_live_quote(info, last_quote_);
+    profile_age_.start();
+    update_info_labels(last_info_);
     if (valuation_tab_)
-        valuation_tab_->set_stock_info(info);
+        valuation_tab_->set_stock_info(last_info_);
+}
+
+void EquityResearchScreen::follow_price(const services::equity::QuoteData& q) {
+    const double before = last_info_.current_price, cap = last_info_.market_cap;
+    last_info_ = services::equity::with_live_quote(last_info_, q);
+    if (last_info_.current_price == before)
+        return;
+    update_info_labels(last_info_);
+    const bool new_shares = cap > 0.0 && !(last_info_.market_cap > 0.0); // a jump as after a split
+    if (new_shares)
+        services::equity::EquityResearchService::instance().load_info_only(current_symbol_, /*force=*/true);
+    // A broker's stream is told once a second; the model need not follow that closely.
+    if (valuation_tab_ && (new_shares || !model_fed_.isValid() || model_fed_.hasExpired(kErModelFeedMs))) {
+        model_fed_.start();
+        valuation_tab_->set_live_price(last_info_);
+    }
+}
+
+void EquityResearchScreen::refresh_old_profile() {
+    if (!profile_age_.isValid() || !profile_age_.hasExpired(kErProfileMaxAgeMs))
+        return;
+    profile_age_.restart(); // one try an hour, also when it fails
+    services::equity::EquityResearchService::instance().load_info_only(current_symbol_);
 }
 
 void EquityResearchScreen::update_info_labels(const services::equity::StockInfo& info) {
+    // The bar above names the symbol; this one the company.
+    if (!info.company_name.isEmpty()) {
+        const QFontMetrics fm(sym_label_->font());
+        sym_label_->setText(fm.elidedText(info.company_name, Qt::ElideRight, fm.averageCharWidth() * 36));
+        sym_label_->setToolTip(info.company_name);
+    }
     if (mktcap_label_) {
         // Yahoo reports market cap in the quote's MAJOR currency (pounds for a pence quote).
         mktcap_label_->setText(tr("MKT CAP: %1")
@@ -604,6 +682,22 @@ void EquityResearchScreen::update_info_labels(const services::equity::StockInfo&
         rec_label_->setToolTip(info.analyst_count > 0 ? tr("Consensus of %n analyst(s)", "", info.analyst_count)
                                                       : QString());
     }
+}
+
+report::ReportPayload EquityResearchScreen::report_payload() const {
+    QWidget* page = tab_widget_->currentWidget();
+    const auto lazy = lazy_tabs_.constFind(page);
+    const QWidget* tab = lazy != lazy_tabs_.constEnd() ? lazy->content : page;
+    if (current_symbol_.isEmpty() || !tab)
+        return {};
+    const auto* own = dynamic_cast<const er_ui::ReportSource*>(tab);
+    report::ReportPayload p = own ? own->report_payload() : er_ui::shown_payload(tab);
+    if (p.kpis.isEmpty() && p.tables.isEmpty() && p.charts.isEmpty())
+        return {};
+    const QString company = last_info_.symbol == current_symbol_ ? last_info_.company_name : QString();
+    p.title = tr("%1: %2").arg(company.isEmpty() ? current_symbol_ : tr("%1 (%2)").arg(company, current_symbol_),
+                               p.title.isEmpty() ? tab_widget_->tabText(tab_widget_->currentIndex()) : p.title);
+    return p;
 }
 
 void EquityResearchScreen::on_tab_changed(int index) {
@@ -706,6 +800,7 @@ void EquityResearchScreen::load_symbol(const QString& requested, bool publish_to
 
     symbol_label_->setText(symbol);
     sym_label_->setText(symbol);
+    sym_label_->setToolTip(QString());
     price_label_->setText(tr("Loading…"));
     set_price_tone(QString(), QString());
     reset_quote_bar(); // don't leave the previous symbol's change/volume/H-L/mkt-cap on show
@@ -915,14 +1010,16 @@ void EquityResearchScreen::update_quote_bar(const services::equity::QuoteData& q
     const QString ccy = current_currency_;
     const QString kDash = equity_fmt::dash();
 
-    sym_label_->setText(q.symbol);
+    if (last_info_.symbol != q.symbol || last_info_.company_name.isEmpty())
+        sym_label_->setText(q.symbol);
     price_label_->setText(q.price > 0.0 ? equity_fmt::price(q.price, ccy) : kDash);
     set_price_tone(QString(), QString()); // a fresh quote clears any stale / error marking
 
     if (q.price > 0.0) {
         // An unchanged price (RELIANCE.NS before the open: 0.00, 0.00%) is neither up nor
         // down: no arrow and no direction colour — it used to read "▲0.00%" in green.
-        const bool flat = q.change == 0.0 && q.change_pct == 0.0;
+        // An unknown change (a broker that sends no previous close) is a dash, not "unchanged".
+        const bool flat = !std::isfinite(q.change) || (q.change == 0.0 && q.change_pct == 0.0);
         const bool up = q.change >= 0.0;
         ui::formatting::InstrumentFmt inst;
         inst.currency = ccy;
@@ -940,6 +1037,7 @@ void EquityResearchScreen::update_quote_bar(const services::equity::QuoteData& q
     }
 
     update_quote_details(q);
+    follow_price(q);
 }
 
 void EquityResearchScreen::update_quote_details(const services::equity::QuoteData& q) {
@@ -947,6 +1045,12 @@ void EquityResearchScreen::update_quote_details(const services::equity::QuoteDat
         return;
     const QString ccy = current_currency_;
     const QString kDash = equity_fmt::dash();
+    const QString at = q.price > 0.0 ? equity_fmt::price_time(q.market_time) : QString();
+    time_label_->setText(at.isEmpty() ? QString() : tr("as of %1").arg(at));
+    time_label_->setToolTip(at.isEmpty()
+                                ? QString()
+                                : tr("When this price traded (%1)")
+                                      .arg(ui::formatting::zone_label(QDateTime::fromSecsSinceEpoch(q.market_time))));
     // Zero = the source sent nothing (halted/thin instruments, indices) — a dash, not "VOL: 0".
     vol_label_->setText(tr("VOL: %1").arg(q.volume > 0.0 ? ui::formatting::volume(q.volume) : kDash));
     hl_label_->setText(q.high > 0.0 && q.low > 0.0
@@ -958,6 +1062,12 @@ void EquityResearchScreen::reset_quote_bar() {
     const QString dash = equity_fmt::dash();
     last_quote_ = {};
     last_info_ = {};
+    profile_age_.invalidate();
+    model_fed_.invalidate();
+    if (time_label_) {
+        time_label_->clear();
+        time_label_->setToolTip(QString());
+    }
     if (change_label_) {
         change_label_->setText(dash);
         if (!change_label_->property("tone").toString().isEmpty()) {
@@ -1016,7 +1126,8 @@ void EquityResearchScreen::on_download_csv_clicked() {
     root->addLayout(form);
 
     auto* note = new QLabel(tr("Intraday intervals (below 1d) are only available for roughly the last 60 days. "
-                               "Times are UTC; prices are as Yahoo reports them (split-adjusted)."),
+                               "Times are UTC. Prices are as traded, adjusted for splits; the adj_close column is "
+                               "also adjusted for dividends (total return)."),
                             dlg);
     note->setObjectName(QStringLiteral("erCsvNote"));
     note->setWordWrap(true);
@@ -1095,13 +1206,13 @@ void EquityResearchScreen::on_download_csv_clicked() {
                         }
                         QTextStream out(&file);
                         out.setEncoding(QStringConverter::Utf8);
-                        out << "datetime_utc,timestamp,open,high,low,close,volume\n";
+                        out << "datetime_utc,timestamp,open,high,low,close,volume,adj_close\n";
                         for (const auto& c : candles) {
                             out << QDateTime::fromSecsSinceEpoch(c.timestamp, QTimeZone::UTC)
                                        .toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"))
                                 << ',' << c.timestamp << ',' << er_csv_number(c.open) << ',' << er_csv_number(c.high)
                                 << ',' << er_csv_number(c.low) << ',' << er_csv_number(c.close) << ',' << c.volume
-                                << '\n';
+                                << ',' << er_csv_number(c.adj_close) << '\n';
                         }
                         out.flush();
                         const bool write_ok = out.status() == QTextStream::Ok && file.error() == QFile::NoError;
@@ -1138,7 +1249,8 @@ void EquityResearchScreen::retranslateUi() {
     if (auto* symbol_edit = findChild<QLineEdit*>(QStringLiteral("equitySymbolEdit"))) {
         symbol_edit->setPlaceholderText(tr("Symbol…"));
         symbol_edit->setAccessibleName(tr("Research a symbol"));
-        symbol_edit->setToolTip(tr("Type a ticker (AAPL, RELIANCE.NS, BRK-B) and press Enter"));
+        symbol_edit->setToolTip(
+            core::market::with_home_symbols(tr("Type a ticker (AAPL, RELIANCE.NS, BRK-B) and press Enter")));
     }
     if (buy_btn_)
         buy_btn_->setText(tr("BUY"));
@@ -1262,28 +1374,32 @@ void EquityResearchScreen::hub_subscribe_broker_quote() {
     if (quote_account_id.isEmpty())
         return;
 
-    const QString broker_sym = current_symbol_.left(current_symbol_.length() - 3);
+    // With its exchange: a bare name is the NSE's, and a BSE share has a price of its own.
+    const QString broker_sym =
+        (current_symbol_.endsWith(QLatin1String(".BO")) ? QStringLiteral("BSE:") : QStringLiteral("NSE:")) +
+        current_symbol_.left(current_symbol_.length() - 3);
     const QString topic = trading::broker_topic(quote_broker_id, quote_account_id, QStringLiteral("quote"), broker_sym);
     const QString sym = current_symbol_;
 
     datahub::DataHub::instance().subscribe(this, topic, [this, sym](const QVariant& v) {
-        if (!v.canConvert<trading::BrokerQuote>())
+        if (!v.canConvert<trading::BrokerQuote>() || sym != current_symbol_)
             return;
         const auto bq = v.value<trading::BrokerQuote>();
-        services::equity::QuoteData qd;
-        qd.symbol = sym;
-        qd.price = bq.ltp;
-        qd.change = bq.change;
-        qd.change_pct = bq.change_pct;
-        qd.high = bq.high;
-        qd.low = bq.low;
-        qd.volume = bq.volume;
-        qd.timestamp = bq.timestamp;
-        update_quote_bar(qd);
+        if (!(bq.ltp > 0.0))
+            return;
+        stream_heard_.start();
+        stream_quote_ = services::equity::quote_from_broker(sym, bq, last_quote_, QDateTime::currentSecsSinceEpoch());
+        if (!stream_timer_->isActive())
+            tell_stream_quote();
     });
-
-    refresh_timer_->stop(); // broker stream replaces polling
     hub_broker_active_ = true;
+}
+
+void EquityResearchScreen::tell_stream_quote() {
+    if (stream_quote_.symbol.isEmpty() || stream_quote_.symbol != current_symbol_)
+        return; // nothing new since the last time
+    stream_timer_->start();
+    services::equity::EquityResearchService::instance().offer_quote(std::exchange(stream_quote_, {}));
 }
 
 void EquityResearchScreen::hub_unsubscribe_broker_quote() {
@@ -1291,8 +1407,9 @@ void EquityResearchScreen::hub_unsubscribe_broker_quote() {
         return;
     datahub::DataHub::instance().unsubscribe(this);
     hub_broker_active_ = false;
-    if (isVisible())
-        refresh_timer_->start();
+    stream_timer_->stop();
+    stream_quote_ = {};
+    stream_heard_.invalidate();
 }
 
 void EquityResearchScreen::on_financials_loaded(services::equity::FinancialsData data) {
@@ -1366,6 +1483,8 @@ static QString er_fin_part(const QString& text) {
     k.replace(QLatin1Char('-'), QLatin1Char('_'));
     if (k == QLatin1String("overview") || k == QLatin1String("summary"))
         return QStringLiteral("overview");
+    if (k == QLatin1String("flow") || k == QLatin1String("income_flow"))
+        return QStringLiteral("flow");
     if (k == QLatin1String("income") || k == QLatin1String("income_statement") || k == QLatin1String("p&l"))
         return QStringLiteral("income");
     if (k == QLatin1String("balance") || k == QLatin1String("balance_sheet"))
@@ -1376,6 +1495,8 @@ static QString er_fin_part(const QString& text) {
         return QStringLiteral("ratios");
     if (k == QLatin1String("peers"))
         return QStringLiteral("peers");
+    if (k == QLatin1String("compare") || k == QLatin1String("side_by_side"))
+        return QStringLiteral("compare");
     return {};
 }
 
@@ -1447,6 +1568,8 @@ QList<command::CommandItem> er_command_rows() {
          "analyst, ratings, price targets, recommendations, upgrades, downgrades"},
         {"ownership", QT_TRANSLATE_NOOP("fincept::screens::EquityResearchScreen", "Ownership"),
          "ownership, institutional holders, insiders, insider trading, major holders"},
+        {"financials/flow", QT_TRANSLATE_NOOP("fincept::screens::EquityResearchScreen", "Income flow"),
+         "income flow, where revenue goes, margins, costs, earnings per share, eps growth, financials"},
         {"financials/income", QT_TRANSLATE_NOOP("fincept::screens::EquityResearchScreen", "Income statement"),
          "income statement, p&l, profit and loss, revenue, net income, financials"},
         {"financials/balance", QT_TRANSLATE_NOOP("fincept::screens::EquityResearchScreen", "Balance sheet"),

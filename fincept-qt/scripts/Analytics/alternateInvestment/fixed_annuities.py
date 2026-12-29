@@ -1,5 +1,7 @@
 """fixed_annuities Module"""
 
+import math
+
 import numpy as np
 import pandas as pd
 from decimal import Decimal, getcontext
@@ -79,6 +81,11 @@ class FixedAnnuityAnalyzer(AlternativeInvestmentBase):
 
         # Breakeven year (when total payouts = premium)
         breakeven_years = self.premium / annual_payout if annual_payout > 0 else Decimal('0')
+        if total_payouts < self.premium:
+            interpretation = (f'The {self.payout_years} years of payouts return {float(total_payouts / self.premium):.0%} '
+                              'of the premium: it is not recovered')
+        else:
+            interpretation = f'Must live {float(breakeven_years):.1f} years to recover premium'
 
         return {
             'premium_paid': float(self.premium),
@@ -87,7 +94,7 @@ class FixedAnnuityAnalyzer(AlternativeInvestmentBase):
             'total_payouts': float(total_payouts),
             'total_return': float(total_return),
             'breakeven_years': float(breakeven_years),
-            'interpretation': f'Must live {float(breakeven_years):.1f} years to recover premium'
+            'interpretation': interpretation
         }
 
     def calculate_internal_rate_return(self) -> Decimal:
@@ -276,6 +283,9 @@ class FixedAnnuityAnalyzer(AlternativeInvestmentBase):
         Key insight: Most investors better off with self-insurance using TIPS/bonds
         Maintains flexibility, bequest option, inflation protection
 
+        The self-managed money can run out: from then on it pays nothing, while the annuity goes on to
+        the end of its term.
+
         Args:
             alternative_return: Return on bond portfolio (e.g., TIPS yield)
             withdrawal_rate: Safe withdrawal rate (default 4%)
@@ -287,32 +297,30 @@ class FixedAnnuityAnalyzer(AlternativeInvestmentBase):
         annuity_payout = self.calculate_annual_payout()
         annuity_irr = self.calculate_internal_rate_return()
 
-        # Self-insurance option
+        # Self-insurance option: each year the return, then the withdrawal, for as long as the money lasts
         self_insurance_withdrawal = self.premium * withdrawal_rate
-        self_insurance_balance = self.premium
-
-        # Track portfolio over time
-        balances = []
+        balance = self.premium
+        self_insurance_total = Decimal('0')
+        runs_out_in = None  # the first year that cannot pay the full withdrawal
         for year in range(1, self.payout_years + 1):
-            # Earn return
-            self_insurance_balance = self_insurance_balance * (Decimal('1') + alternative_return)
-            # Withdraw
-            self_insurance_balance -= self_insurance_withdrawal
+            balance *= Decimal('1') + alternative_return
+            paid = min(self_insurance_withdrawal, balance)
+            if runs_out_in is None and self_insurance_withdrawal - paid > Decimal('0.01'):
+                runs_out_in = year
+            balance -= paid
+            self_insurance_total += paid
+        bequest_value = balance
+        annuity_total = annuity_payout * Decimal(str(self.payout_years))
 
-            balances.append({
-                'year': year,
-                'balance': float(self_insurance_balance),
-                'annuity_cumulative': float(annuity_payout * Decimal(str(year))),
-                'self_insurance_cumulative': float(self_insurance_withdrawal * Decimal(str(year)))
-            })
-
-        # Final bequest value (self-insurance only)
-        bequest_value = max(Decimal('0'), self_insurance_balance)
+        def winner(annuity: Decimal, self_managed: Decimal) -> str:
+            if annuity == self_managed:
+                return 'Equal'
+            return 'Annuity' if annuity > self_managed else 'Self-Insurance'
 
         return {
             'annuity_option': {
                 'annual_income': float(annuity_payout),
-                'total_income': float(annuity_payout * Decimal(str(self.payout_years))),
+                'total_income': float(annuity_total),
                 'irr': float(annuity_irr) if annuity_irr is not None else None,
                 'bequest_value': 0.0,
                 'inflation_protection': 'None',
@@ -320,26 +328,34 @@ class FixedAnnuityAnalyzer(AlternativeInvestmentBase):
             },
             'self_insurance_option': {
                 'annual_income': float(self_insurance_withdrawal),
-                'total_income': float(self_insurance_withdrawal * Decimal(str(self.payout_years))),
+                'years_of_full_income': self.payout_years if runs_out_in is None else runs_out_in - 1,
+                'runs_out_in_year': runs_out_in,
+                'total_income': float(self_insurance_total),
                 'expected_return': float(alternative_return),
                 'bequest_value': float(bequest_value),
                 'inflation_protection': 'Yes (if TIPS-based)',
                 'liquidity': 'High (access anytime)'
             },
             'winner_by_metric': {
-                'annual_income': 'Annuity' if annuity_payout > self_insurance_withdrawal else 'Self-Insurance',
+                'annual_income': winner(annuity_payout, self_insurance_withdrawal),
+                'total_income': winner(annuity_total, self_insurance_total),
                 'flexibility': 'Self-Insurance',
                 'bequest_option': 'Self-Insurance',
                 'inflation_protection': 'Self-Insurance (if TIPS)',
                 'longevity_insurance': 'Annuity'
             },
-            'analysis_recommendation': self._determine_annuity_suitability(annuity_payout, self_insurance_withdrawal, bequest_value)
+            'analysis_recommendation': self._determine_annuity_suitability(annuity_payout, self_insurance_withdrawal,
+                                                                           bequest_value, runs_out_in)
         }
 
     def _determine_annuity_suitability(self, annuity_payout: Decimal,
                                       self_insurance: Decimal,
-                                      bequest: Decimal) -> str:
+                                      bequest: Decimal,
+                                      runs_out_in: Optional[int] = None) -> str:
         """Determine annuity suitability"""
+        if runs_out_in is not None:
+            return (f'At this withdrawal the self-managed money runs out in year {runs_out_in} of {self.payout_years}, '
+                    'while the annuity keeps paying: withdraw less, or cover the late years with an annuity')
         if bequest > self.premium * Decimal('0.50'):
             return 'Self-Insurance preferred - significant bequest value remains'
         elif annuity_payout > self_insurance * Decimal('1.25'):
@@ -601,6 +617,9 @@ class InflationIndexedAnnuityAnalyzer(AlternativeInvestmentBase):
 
         Fixed annuity: Higher initial payout, eroded by inflation
         Inflation-indexed: Lower initial, protected from inflation
+
+        The crossover is the first year in which the indexed payment is the larger one, in money of that
+        year. None when that does not happen within the payout term.
         """
         # Inflation-indexed
         inflation_initial = float(self.calculate_initial_payout())
@@ -608,22 +627,43 @@ class InflationIndexedAnnuityAnalyzer(AlternativeInvestmentBase):
         # Fixed annuity
         fixed_initial = float(self.premium * fixed_payout_rate)
 
-        # Crossover year (when inflation-indexed exceeds fixed in nominal terms)
-        crossover_year = 0
-        for year in range(1, 40):
-            inflation_payout = inflation_initial * ((1 + float(self.inflation_rate)) ** (year - 1))
-            if inflation_payout > fixed_initial:
-                crossover_year = year
+        inflation = float(self.inflation_rate)
+        first_larger = None
+        for year in range(1, 101):
+            if inflation_initial * (1 + inflation) ** (year - 1) > fixed_initial:
+                first_larger = year
                 break
+        within_term = first_larger is not None and first_larger <= self.payout_years
+        age = int(self.age)
+
+        first_payments = f'{inflation_initial:,.0f} against {fixed_initial:,.0f} a year'
+        start = 'starts level' if inflation_initial == fixed_initial else 'starts lower'
+        if first_larger == 1:
+            note = f'The indexed annuity pays more from the first year ({first_payments})'
+        elif within_term:
+            note = (f'The indexed annuity {start} ({first_payments}) and pays more from year {first_larger}, '
+                    f'at age {age + first_larger}')
+        elif first_larger is not None:
+            note = (f'The indexed annuity {start} ({first_payments}) and does not overtake within {self.payout_years} '
+                    f'years: at {inflation:.1%} inflation that takes until year {first_larger}')
+        else:
+            note = f'The indexed annuity {start} ({first_payments}) and does not overtake at {inflation:.1%} inflation'
 
         return {
             'inflation_indexed_initial': inflation_initial,
             'fixed_annuity_initial': fixed_initial,
-            'initial_payout_ratio': inflation_initial / fixed_initial if fixed_initial > 0 else 0,
-            'crossover_year': crossover_year,
-            'crossover_age': self.age + crossover_year,
-            'analysis_note': f'Inflation annuity pays less initially ({inflation_initial:.0f} vs {fixed_initial:.0f}), but catches up at year {crossover_year}'
+            'initial_payout_ratio': inflation_initial / fixed_initial if fixed_initial > 0 else None,
+            'crossover_year': first_larger if within_term else None,
+            'crossover_age': age + first_larger if within_term else None,
+            'analysis_note': note
         }
+
+    def _ladder_income(self, real_yield: Decimal) -> Decimal:
+        """Level income in today's money of a TIPS ladder used up, interest and principal, over the payout term."""
+        years = Decimal(self.payout_years)
+        if real_yield == 0:
+            return self.premium / years
+        return self.premium * real_yield / (Decimal('1') - (Decimal('1') + real_yield) ** -years)
 
     def compare_to_tips_ladder(self, tips_real_yield: Decimal = Decimal('0.02')) -> Dict[str, Any]:
         """
@@ -631,23 +671,30 @@ class InflationIndexedAnnuityAnalyzer(AlternativeInvestmentBase):
 
         TIPS ladder: More flexible, lower cost, same inflation protection
         Inflation annuity: Mortality credits, guaranteed for life
+
+        An annuity pays back the premium too, so it is set against a ladder that does the same over the
+        payout term, not against one that pays interest only and leaves the premium whole.
         """
-        # TIPS ladder: self-managed
-        tips_annual_income = self.premium * tips_real_yield
-
-        # Annuity: includes mortality credits
-        annuity_annual_income = float(self.calculate_initial_payout())
-
-        # Mortality credit estimate (varies by age)
-        mortality_credit = self.real_payout_rate - tips_real_yield
+        ladder_income = self._ladder_income(tips_real_yield)
+        annuity_income = self.calculate_initial_payout()
+        advantage = annuity_income - ladder_income
+        incomes = f'{float(annuity_income):,.0f} against {float(ladder_income):,.0f} a year in today\'s money'
+        if advantage > 0:
+            verdict = (f'Over {self.payout_years} years the annuity pays more than a TIPS ladder ({incomes}), but nothing '
+                       'is left if you die early')
+        else:
+            verdict = (f'Over {self.payout_years} years a TIPS ladder pays at least as much as the annuity ({incomes}), and '
+                       'what is not used up stays yours: the annuity is only worth it if you live well beyond that')
 
         return {
-            'tips_ladder_income': float(tips_annual_income),
-            'inflation_annuity_income': annuity_annual_income,
-            'mortality_credit': float(mortality_credit),
-            'mortality_credit_pct': float(mortality_credit / tips_real_yield) if tips_real_yield > 0 else 0,
-            'annuity_advantage': annuity_annual_income - float(tips_annual_income),
-            'analysis_verdict': 'TIPS ladder preferred unless longevity insurance needed',
+            'horizon_years': self.payout_years,
+            'tips_ladder_income': float(ladder_income),
+            'inflation_annuity_income': float(annuity_income),
+            'annuity_advantage': float(advantage),
+            # What the annuity pays beyond the ladder, per year: of the premium, and of the ladder's income
+            'mortality_credit': float(advantage / self.premium),
+            'mortality_credit_pct': float(advantage / ladder_income),
+            'analysis_verdict': verdict,
             'tips_ladder_pros': [
                 'Lower cost (no insurance fees)',
                 'More flexible',
@@ -661,33 +708,37 @@ class InflationIndexedAnnuityAnalyzer(AlternativeInvestmentBase):
             ]
         }
 
-    def longevity_break_even(self) -> Dict[str, Any]:
+    def longevity_break_even(self, tips_real_yield: Decimal = Decimal('0.02')) -> Dict[str, Any]:
         """
         Calculate break-even age vs TIPS ladder
 
-        When do mortality credits make annuity worthwhile?
+        How long a TIPS ladder bought with the premium could pay the annuity's income itself, in today's
+        money: only a life longer than that makes the annuity the better deal. None when the ladder's
+        interest alone pays the income, so it never runs out.
         """
-        # Assume TIPS ladder depletes at life expectancy (age 85)
-        tips_depletion_age = 85
-        annuity_pays_for_life = True
-
-        # Value if live to 90
-        years_to_90 = 90 - self.age
-        total_payouts_to_90 = self.calculate_initial_payout() * Decimal(str(years_to_90))
-
-        # Break-even
-        total_cost = self.premium
-        break_even_years = total_cost / self.calculate_initial_payout() if self.calculate_initial_payout() > 0 else Decimal('0')
-        break_even_age = self.age + int(break_even_years)
+        income = self.calculate_initial_payout()
+        interest = self.premium * tips_real_yield
+        years = None
+        if income > interest:
+            if tips_real_yield == 0:
+                years = float(self.premium / income)
+            else:
+                years = -math.log(1 - float(interest / income)) / math.log(1 + float(tips_real_yield))
+        age = None if years is None else round(int(self.age) + years, 1)
+        if years is None:
+            recommendation = 'The interest of a TIPS ladder alone pays this income: the annuity never gets ahead'
+        else:
+            recommendation = (f'A TIPS ladder can pay the same income for {years:.1f} years, to age {age:.0f}: only a longer '
+                              'life makes the annuity the better deal, and it leaves nothing to heirs')
 
         return {
             'premium_paid': float(self.premium),
-            'break_even_years': float(break_even_years),
-            'break_even_age': break_even_age,
-            'typical_life_expectancy': 85,
-            'tips_ladder_depletion_age': tips_depletion_age,
-            'annuity_advantage_if_live_to_90': 'Significant - continues paying after TIPS depleted',
-            'analysis_recommendation': 'Only if expect to live past 90 AND no bequest motive'
+            'annual_income': float(income),
+            'tips_real_yield': float(tips_real_yield),
+            'break_even_years': years,
+            'break_even_age': age,
+            'payback_years': float(self.premium / income) if income > 0 else None,  # payments = premium, no interest
+            'analysis_recommendation': recommendation
         }
 
     def inflation_protection_value(self, inflation_rate: Decimal = None, years: int = None) -> Dict[str, Any]:

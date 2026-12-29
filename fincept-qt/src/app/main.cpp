@@ -1,4 +1,5 @@
 ﻿#include "algo_engine/AlgoEngineProducer.h"
+#include "algo_engine/AlgoPaperSelftest.h"
 #include "algo_engine/ScanMonitor.h"
 #include "algo_engine/UniverseScanSelftest.h"
 #include "algo_engine/fno/FnoAlgoSelftest.h"
@@ -27,6 +28,8 @@
 #include "core/keys/KeyConfigManager.h"
 #include "core/layout/DockLayoutSelftest.h"
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
+#include "core/market/MarketProfile.h"
 #include "core/market/MarketSessions.h"
 #include "core/privacy/LogRedact.h"
 #include "core/session/ScreenStateManager.h"
@@ -69,10 +72,16 @@
 #include "services/cloud/WatchlistCloudAdapter.h"
 #include "services/cloud/WorkflowCloudAdapter.h"
 #include "services/coding_agents/CodingAgentService.h"
+#include "services/connectivity/NetworkMonitor.h"
+#include "services/connectivity/ProxyService.h"
+#include "services/connectors/ConnectorCatalog.h"
 #include "services/connectors/ConnectorService.h"
+#include "services/crypto/PerpetualsProducer.h"
 #include "services/dbnomics/DBnomicsService.h"
 #include "services/economics/EconomicsService.h"
 #include "services/economics/MacroCalendarService.h"
+#include "services/equity/CalendarReminderService.h"
+#include "services/equity/CompanyDatesService.h"
 #include "services/feeds/FeedSelfTest.h"
 #include "services/geopolitics/GeopoliticsService.h"
 #include "services/gov_data/GovDataService.h"
@@ -81,10 +90,13 @@
 #include "services/ma_analytics/MAAnalyticsService.h"
 #include "services/maritime/MaritimeService.h"
 #include "services/maritime/PortsCatalog.h"
+#include "services/markets/ExchangeListings.h"
 #include "services/markets/MarketDataService.h"
 #include "services/markets/WatchlistAlertService.h"
+#include "services/news/NewsRuleService.h"
 #include "services/news/NewsService.h"
 #include "services/notebooks/NotebookLibraryService.h"
+#include "services/notifications/NotificationService.h"
 #include "services/options/FiiDiiService.h"
 #include "services/options/OISnapshotter.h"
 #include "services/options/OptionChainService.h"
@@ -96,6 +108,8 @@
 #include "services/prediction/polymarket/PolymarketAdapter.h"
 #include "services/relationship_map/RelationshipMapService.h"
 #include "services/report_builder/ReportBuilderService.h"
+#include "services/screener/ScreenWatchService.h"
+#include "services/trade_journal/TradeJournalService.h"
 #include "services/updater/UpdateService.h"
 #include "services/wallet/BuybackBurnService.h"
 #include "services/wallet/RealYieldService.h"
@@ -103,8 +117,11 @@
 #include "services/wallet/TokenMetadataService.h"
 #include "services/wallet/TreasuryService.h"
 #include "services/wallet/WalletService.h"
+#include "services/workflow/adapters/WorkflowPaperBook.h"
 #include "storage/HistoricalDataStore.h"
+#include "storage/LocalBackups.h"
 #include "storage/StorageManager.h"
+#include "storage/repositories/LlmProfileRepository.h"
 #include "storage/repositories/NewsArticleRepository.h"
 #include "storage/repositories/SettingsRepository.h"
 #include "storage/sqlite/CacheDatabase.h"
@@ -117,10 +134,13 @@
 #include "trading/DataStreamManager.h"
 #include "trading/ExchangeService.h"
 #include "trading/ExchangeSessionManager.h"
+#include "trading/ExitPlans.h"
 #include "trading/LatencyTracker.h"
 #include "trading/OrderThreadPool.h"
+#include "trading/OrderWatch.h"
 #include "trading/PaperMarkService.h"
 #include "trading/PaperTradingSelftest.h"
+#include "trading/PaperVenueRules.h"
 #include "trading/UnifiedPortfolioService.h"
 #include "trading/replication/PortfolioReplicationSelftest.h"
 #include "ui/charts/ChartKitSelftest.h"
@@ -130,6 +150,7 @@
 #include "ui/tables/LiveTableSelftest.h"
 #include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
+#include "ui/widgets/DiagnosticsDialog.h"
 #include "ui/widgets/UpdateDialog.h"
 
 #include <QCoreApplication>
@@ -355,11 +376,7 @@ static void wire_app_lifecycle(QApplication& app, fincept::InstanceLock& lock) {
             // Lowest window_id (the primary) is the predictable
             // target. Activating one window pulls the whole app
             // forward on every platform we support.
-            fincept::WindowFrame* target = frames.first();
-            if (target->isMinimized())
-                target->showNormal();
-            target->raise();
-            target->activateWindow();
+            frames.first()->bring_to_front();
             LOG_INFO("App", "Secondary instance request — raised existing window");
         } else {
             // No live frames (e.g. the user closed to the
@@ -549,12 +566,12 @@ int main(int argc, char* argv[]) {
         QDir().mkpath(fincept::AppPaths::root());
     }
 
-    // Install the unhandled-exception filter BEFORE any Qt object is
-    // constructed. On Windows this writes a minidump to AppPaths::crashdumps()
-    // when the process dies from an access violation, stack overflow, or GS
-    // cookie check failure (STATUS_STACK_BUFFER_OVERRUN — see issue #215).
-    // Do it early so a crash in Qt's own startup still produces a dump.
-    fincept::crash::install();
+    // Install the crash handler BEFORE any Qt object is constructed. When the
+    // process dies from an access violation, a stack overflow, heap corruption,
+    // an exception nobody catches or an abort (qFatal, see issue #215), it leaves
+    // the last log lines and a note there, on Windows also a minidump. Do it
+    // early so a crash in Qt's own startup still produces them.
+    fincept::crash::install(fincept::AppPaths::crashdumps());
 
     // Required before QApplication when any dock panel contains an OpenGL widget
     // (Qt Charts, QOpenGLWidget) — prevents black rendering in floating windows.
@@ -714,6 +731,8 @@ int main(int argc, char* argv[]) {
                             .arg(fincept::shutdown::describe(fincept::shutdown::Reason::Quit))
                             .arg(fincept::shutdown::uptime_s()));
         fincept::Logger::instance().flush(); // the reason is on disk even if teardown hangs
+        // A stop order that is on its way to a broker: its answer is waited for and written down.
+        fincept::trading::ExitPlans::instance().stop();
         // MCP first, shell second — deliberate ordering.
         //
         // shutdown_mcp() stops TerminalMcpBridge and then every external MCP
@@ -829,6 +848,7 @@ int main(int argc, char* argv[]) {
         "resources/component_catalog.json",
     });
     fincept::services::MarketDataService::instance().ensure_registered_with_hub();
+    fincept::services::NetworkMonitor::instance().start();
 
     // ── Sync services needed by the default dashboard ─────────────────────────
     // Anything a default dashboard widget subscribes to during its first show
@@ -837,6 +857,7 @@ int main(int argc, char* argv[]) {
     // loop runs that batch immediately after the first paint, so cold-start
     // perceived latency drops without changing functional behavior.
     fincept::services::NewsService::instance().ensure_registered_with_hub();
+    fincept::services::equity::CompanyDatesService::instance().ensure_registered_with_hub();
     fincept::services::EconomicsService::instance().ensure_registered_with_hub();
     fincept::services::MacroCalendarService::instance().ensure_registered_with_hub();
     fincept::trading::DataStreamManager::instance().ensure_registered_with_hub();
@@ -882,9 +903,11 @@ int main(int argc, char* argv[]) {
         add_quotes(fincept::services::MarketDataService::forex_symbols());
         add_quotes(fincept::services::MarketDataService::crypto_symbols());
         add_quotes(fincept::services::MarketDataService::commodity_symbols());
-        add_quotes({"^GSPC", "^IXIC", "^DJI", "^RUT", "^VIX", "GC=F"});                                  // performance
-        add_quotes({"^VIX", "SPY", "QQQ", "IWM", "TLT", "NVDA", "TSLA", "AMD", "META", "PLTR", "COIN"}); // risk_metrics
-        add_quotes({"AAPL", "MSFT", "GOOGL", "AMZN", "NVDA", "TSLA", "META", "JPM"}); // watchlist default
+        // The tiles of the default template show the user's own market.
+        const auto& home = fincept::core::market::MarketProfileStore::instance().current();
+        for (const auto* list : {&home.indices, &home.fx, &home.commodities, &home.crypto, &home.sectors})
+            add_quotes(fincept::core::market::profile_symbols(*list));
+        add_quotes(home.volatility + home.movers);
 
         // Non-quote topics used by the default template — the free ones (its
         // economic calendar is billed: the tile offers LOAD CALENDAR instead).
@@ -936,8 +959,26 @@ int main(int argc, char* argv[]) {
         fincept::services::options::OISnapshotter::instance().ensure_registered_with_hub();
         // F&O FII/DII flows — daily NSE cash-market institutional buy/sell.
         fincept::services::options::FiiDiiService::instance().ensure_registered_with_hub();
+        // The share and fund lists of the exchanges in the user's country — `market:listings:*`.
+        fincept::services::ExchangeListings::instance().ensure_registered_with_hub();
+        // ... and each share's own lot, price step and tax for the paper account.
+        fincept::trading::paper_venue::set_listing_source([](const QString& symbol, const QString& exchange) {
+            auto share = fincept::services::ExchangeListings::instance().rules_for(symbol, exchange);
+            if (share.kind == fincept::core::market::Listing::Kind::Unknown) { // the newest quote says which it is
+                const QVariant quote = fincept::datahub::DataHub::instance().peek_raw(
+                    fincept::services::MarketDataService::quote_topic(symbol));
+                const QString type = quote.value<fincept::services::QuoteData>().quote_type;
+                if (type == QLatin1String("EQUITY"))
+                    share.kind = fincept::core::market::Listing::Kind::Share;
+                else if (type == QLatin1String("ETF"))
+                    share.kind = fincept::core::market::Listing::Kind::Fund;
+            }
+            return share;
+        });
         // Multi-broker session manager — `ws:kraken:*` / `ws:hyperliquid:*`.
         fincept::trading::ExchangeSessionManager::instance().ensure_registered_with_hub();
+        // Funding and open interest of all perpetuals of an exchange — `crypto:perpetuals:*`.
+        fincept::services::crypto::PerpetualsProducer::instance().ensure_registered_with_hub();
         // Prediction Markets — `prediction:polymarket:*`.
         fincept::services::polymarket::PolymarketWebSocket::instance().ensure_registered_with_hub();
         // Alpha Arena engine — init() is idempotent and only scans for
@@ -1165,6 +1206,7 @@ int main(int argc, char* argv[]) {
     // uncheckpointed transactions (see the note above). It is only read, below.
 
     fincept::Logger::instance().set_file(fincept::AppPaths::logs() + "/fincept.log");
+    fincept::crash::set_log_file(fincept::AppPaths::logs() + "/fincept.log");
 
     // Seed the prebuilt Fincept Notebook library into the File Manager on first
     // run (idempotent — guarded by a marker file). Makes the curated notebooks
@@ -1224,6 +1266,7 @@ int main(int argc, char* argv[]) {
                 break;
             case QtFatalMsg:
                 fincept::shutdown::note_fatal(QStringLiteral("source=qt_fatal"));
+                fincept::crash::set_reason(QStringLiteral("Qt gave up: ") + fincept::privacy::redact_text(msg));
                 log.error(tag, fincept::privacy::redact_text(msg));
                 log.error("App", QStringLiteral("Shutting down %1 uptime_s=%2")
                                      .arg(fincept::shutdown::describe())
@@ -1369,6 +1412,11 @@ int main(int argc, char* argv[]) {
     fincept::register_migration_v066(); // Notes board (v065 is the Derivatives position book)
     fincept::register_migration_v067(); // Order/data latency tracking logs (LatencyTracker)
     fincept::register_migration_v068(); // Paper trading GTT orders
+    fincept::register_migration_v069(); // Watched screens, saved valuations, calendar reminders
+    fincept::register_migration_v072(); // Algo deployments: strategy snapshot, paused flag, saved state
+    fincept::register_migration_v073(); // ATM IV history per expiry
+    fincept::register_migration_v075(); // Stops and targets, paper leverage, fresh instrument lists
+    fincept::register_migration_v077(); // Trade journal: recorded executions, notes on trades
 
     // ── Open the main database ────────────────────────────────────────────────
     // The terminal never runs without its database. Every failure ends in a
@@ -1432,6 +1480,16 @@ int main(int argc, char* argv[]) {
         if (db_path == lineage_path)
             LOG_INFO("App", "Using this build's own database path=" + fincept::privacy::redact_home(lineage_path));
         QStringList tried_backups; // a backup that turned out damaged is not offered again
+
+        // A backup chosen in Settings › Storage takes the database's place before that is opened.
+        if (!db_headless) {
+            const auto restored = fincept::LocalBackups::finish_restore(db_path);
+            if (restored.is_err())
+                ask(QMessageBox::Warning, QObject::tr("The backup could not be restored."),
+                    QObject::tr("%1.\n\nNothing was changed: the terminal starts with the data it had.")
+                        .arg(QString::fromStdString(restored.error())),
+                    {QObject::tr("Continue")});
+        }
 
         for (;;) {
             auto opened = database.open(db_path);
@@ -1550,9 +1608,11 @@ int main(int argc, char* argv[]) {
                                                     .arg(shown_path));
                 }
                 QString backup;
-                for (const QString& b : fincept::MigrationRunner::list_backups(db_path)) {
-                    if (!tried_backups.contains(b)) {
-                        backup = b;
+                QDateTime backup_made;
+                for (const fincept::LocalBackup& b : fincept::LocalBackups::list(db_path)) {
+                    if (!tried_backups.contains(b.path)) {
+                        backup = b.path;
+                        backup_made = b.made;
                         break;
                     }
                 }
@@ -1565,7 +1625,7 @@ int main(int argc, char* argv[]) {
                 if (!backup.isEmpty()) {
                     info += QObject::tr("\n\nThe latest backup was saved on %1:\n%2\nRestoring it brings your data "
                                         "back as it was at that time.")
-                                .arg(QFileInfo(backup).lastModified().toString(QStringLiteral("d MMM yyyy, hh:mm")),
+                                .arg(backup_made.toString(QStringLiteral("d MMM yyyy, hh:mm")),
                                      QDir::toNativeSeparators(backup));
                     buttons << QObject::tr("Restore latest backup");
                 }
@@ -1672,6 +1732,14 @@ int main(int argc, char* argv[]) {
         // survive restarts instead of vanishing.
         fincept::trading::AccountManager::instance().reload_from_db();
 
+        // Before anything asks a model: the provider the user set active is the one that answers.
+        if (const auto r = fincept::LlmProfileRepository::instance().repair_built_in_default(); r.is_err())
+            LOG_WARN("App",
+                     QString("The default AI profile could not be checked: %1").arg(QString::fromStdString(r.error())));
+
+        // The user's proxy, before anything goes out or starts a program that does.
+        fincept::services::ProxyService::instance().start();
+
         // Start background SQLite persistence for order/data latency records.
         // Inherits Database::open()'s negotiated journal mode (set_journal_mode=false).
         fincept::trading::LatencyTracker::instance().start_persistence(
@@ -1723,8 +1791,10 @@ int main(int argc, char* argv[]) {
             }
             return false;
         }();
-        if (!headless_run)
+        if (!headless_run) {
             fincept::StorageManager::instance().start_retention_sweeper();
+            fincept::LocalBackups::instance().start();
+        }
 
         // Load the persisted appearance (theme, font, density) and apply it
         // before any window is shown — eliminates a flash of the wrong theme
@@ -1732,6 +1802,18 @@ int main(int argc, char* argv[]) {
         {
             auto& repo = fincept::SettingsRepository::instance();
             auto& tm = fincept::ui::ThemeManager::instance();
+            // Red or green for a rise as the user's market shows it, until they choose in Settings.
+            auto& market = fincept::core::market::MarketProfileStore::instance();
+            const auto follow_market_colours = [&market, &tm]() {
+                using Palette = fincept::ui::ThemeManager::DirectionPalette;
+                tm.set_market_direction(market.current().red_up ? Palette::RedUp : Palette::GreenUp);
+            };
+            follow_market_colours();
+            QObject::connect(&market, &fincept::core::market::MarketProfileStore::profile_changed, &tm,
+                             follow_market_colours);
+            fincept::services::connectors::ConnectorCatalog::instance().set_home(
+                {fincept::core::market::data_country(), fincept::core::market::data_country_iso3(),
+                 fincept::core::market::data_country_name(), market.current().movers.value(0)});
             auto r_theme = repo.get("appearance.theme");
             auto r_family = repo.get("appearance.font_family");
             auto r_size = repo.get("appearance.font_size");
@@ -1916,6 +1998,7 @@ int main(int argc, char* argv[]) {
         {"--selftest-chart-kit", &fincept::ui::run_chart_kit_selftest},
         {"--selftest-fno-algo", &fincept::algo::fno::run_fno_algo_selftest},
         {"--selftest-universe-scan", &fincept::algo::run_universe_scan_selftest},
+        {"--selftest-algo-paper", &fincept::algo::run_algo_paper_selftest},
         {"--selftest-paper", &fincept::trading::run_paper_trading_selftest},
         {"--selftest-portfolio-monitor", &fincept::trading::run_portfolio_monitor_selftest},
         {"--selftest-portfolio-replication", &fincept::trading::replication::run_portfolio_replication_selftest},
@@ -1986,9 +2069,27 @@ int main(int argc, char* argv[]) {
     // (SQLite) once per active paper account — pre-window main-thread work with
     // nothing on the first frame depending on it. The singleShot still sits
     // after the self-test early-returns, so the headless guard is preserved.
-    QTimer::singleShot(0, qApp, []() { fincept::trading::PaperMarkService::instance().start(); });
+    QTimer::singleShot(0, qApp, []() {
+        // The stops and targets first: settling the paper books already ends some of them.
+        fincept::trading::OrderWatch::instance().start();
+        fincept::trading::ExitPlans::instance().start();
+        fincept::services::TradeJournalService::instance().start();
+        fincept::trading::PaperMarkService::instance().start();
+        fincept::trading::ExchangeService::instance().start_price_feed(); // the crypto paper accounts
+        // Paper positions and resting orders of workflows go on without the node editor.
+        fincept::workflow::paper_book::resume();
+    });
+    // Before the services below, which report through it: sends what an earlier run could
+    // not deliver, and keeps the history of what was raised.
+    QTimer::singleShot(0, qApp, []() { fincept::notifications::NotificationService::instance().start(); });
     // Watchlist price/volume alerts keep evaluating while the screen is closed.
     QTimer::singleShot(0, qApp, []() { fincept::services::WatchlistAlertService::instance().start(); });
+    // So do the news monitors and saved news alerts.
+    QTimer::singleShot(0, qApp, []() { fincept::services::NewsRuleService::instance().start(); });
+    // And the saved screens that are watched.
+    QTimer::singleShot(0, qApp, []() { fincept::services::ScreenWatchService::instance().start(); });
+    // Reminders before the events the user has asked for (Calendars screen).
+    QTimer::singleShot(0, qApp, []() { fincept::services::equity::CalendarReminderService::instance().start(); });
 
     // Native desktop notifications (Win toast / macOS Notification Center / Linux
     // libnotify) via a tray icon — also surfaces every in-app ToastService toast.
@@ -2110,6 +2211,7 @@ int main(int argc, char* argv[]) {
                 wire_app_lifecycle(app, instance_lock);
                 // Update check + restart hook (this path never runs --smoke-test).
                 wire_updater();
+                fincept::ui::tell_about_last_crash();
 
                 if (!fincept::ai_chat::LlmService::instance().is_configured())
                     LOG_INFO("App", "LLM provider not configured — AI chat will ask the user to set one up");
@@ -2180,8 +2282,10 @@ int main(int argc, char* argv[]) {
     // at the top of this file for the contract.
     wire_app_lifecycle(app, instance_lock);
     // Update check + restart hook — interactive runs only.
-    if (!smoke_mode)
+    if (!smoke_mode) {
         wire_updater();
+        fincept::ui::tell_about_last_crash();
+    }
 
     // The terminal is usable but some Python libraries need installing or
     // verifying (app update changed a requirements file, an early launch last

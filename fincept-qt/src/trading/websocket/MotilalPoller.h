@@ -4,14 +4,15 @@
 // Motilal Oswal's market-data WebSocket uses an opaque binary protocol that the
 // OpenAlgo reference can only partially decode, and it provides no reliable
 // real-time push for most field types. OpenAlgo's adapter therefore polls the
-// REST quote endpoint on a fixed cadence. We replicate that here: a QTimer ticks
-// every kPollIntervalMs and triggers a (background) REST fetch via the registered
-// MotilalBroker, emitting tick_received(BrokerQuote) for each quote.
+// REST quote endpoint. We do the same: kPollPauseMs after a round of (background)
+// REST calls through the registered MotilalBroker the next one starts, and each
+// quote is emitted as tick_received(BrokerQuote). Motilal takes one call per symbol,
+// so a round lasts as long as the list is. With the markets shut a round a minute is
+// enough.
 //
 // This subclasses BrokerWebSocketBase so AccountDataStream can treat it like any
 // other streaming adapter (same tick_received / depth_received / connected
-// signals), even though no socket is involved. is_connected() reflects whether
-// the poll timer is running.
+// signals), even though no socket is involved.
 //
 // Threading: the REST call is wrapped in QtConcurrent::run with a QPointer guard
 // (P8) so a slow/blocking broker call never freezes the UI thread, and results
@@ -20,14 +21,9 @@
 #include "trading/TradingTypes.h"
 #include "trading/websocket/BrokerWebSocketBase.h"
 
-#include <QPointer>
-#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QTimer>
-#include <QVector>
-
-#include <atomic>
 
 namespace fincept::trading {
 
@@ -37,31 +33,27 @@ class MotilalPoller : public BrokerWebSocketBase {
     /// creds: stored so the poller can call MotilalBroker::get_quotes itself.
     explicit MotilalPoller(const BrokerCredentials& creds, QObject* parent = nullptr);
 
-    void open() override;  // starts the poll timer
-    void close() override; // stops the poll timer
-    bool is_connected() const override;
+    void open() override;  // starts polling
+    void close() override; // stops it
+    bool is_connected() const override { return polling_; }
 
-    /// Token-based subscribe is part of the base contract but Motilal quotes are
-    /// keyed by symbol, so this is a no-op kept for interface compatibility.
-    void subscribe(const QVector<qint64>& tokens) override;
-    void unsubscribe() override;
-
-    /// Symbol-based subscription — this is the API callers should use.
-    void subscribe(const QStringList& symbols);
+  protected:
+    // "NSE:RELIANCE": what get_quotes() is asked for and answers under.
+    QString feed_key(const fincept::trading::Instrument& inst) const override { return inst.canonical_topic_id(); }
+    void send_feed_request(const QStringList& feed_keys, bool subscribe) override;
 
   private slots:
     void poll_once();
 
   private:
     BrokerCredentials creds_;
-    QTimer poll_timer_;
+    QTimer poll_timer_; // single shot, armed when a round is over
     QStringList symbols_;
+    bool polling_ = false;
+    bool fetching_ = false; // a round is under way on a worker thread
 
-    // Guards against overlapping fetches when a poll takes longer than the
-    // interval (set true while a background fetch is in flight).
-    std::atomic<bool> fetching_{false};
-
-    static constexpr int kPollIntervalMs = 200;
+    static constexpr int kPollPauseMs = 1500;
+    static constexpr int kPollPauseClosedMs = 60'000;
 };
 
 } // namespace fincept::trading

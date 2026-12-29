@@ -1,6 +1,7 @@
 // src/screens/portfolio/PortfolioSectorPanel.cpp
 #include "screens/portfolio/PortfolioSectorPanel.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "screens/portfolio/PortfolioCorrelation.h"
 #include "screens/portfolio/PortfolioFormat.h"
 #include "services/portfolio/PortfolioService.h"
@@ -13,8 +14,8 @@
 
 #include <QComboBox>
 #include <QEvent>
-#include <QLabel>
 #include <QHBoxLayout>
+#include <QLabel>
 #include <QMap>
 #include <QPushButton>
 #include <QScrollArea>
@@ -185,8 +186,10 @@ void PortfolioSectorPanel::update_donut() {
         for (auto it = by.constBegin(); it != by.constEnd(); ++it)
             v.append({it.key(), it.value()});
         std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
-        for (const auto& [name, value] : v)
-            slices.append({name, name == selected_sector_ ? QStringLiteral("▶ %1").arg(name) : name, value, {}});
+        for (const auto& [name, value] : v) {
+            const QString shown = i18n::catalog_text(name);
+            slices.append({name, name == selected_sector_ ? QStringLiteral("▶ %1").arg(shown) : shown, value, {}});
+        }
     } else {
         for (const auto& b : report_.breakdowns) {
             if (b.dimension != dim)

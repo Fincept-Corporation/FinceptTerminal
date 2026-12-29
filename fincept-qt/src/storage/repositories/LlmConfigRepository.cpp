@@ -1,5 +1,6 @@
 #include "storage/repositories/LlmConfigRepository.h"
 
+#include "core/config/Brand.h"
 #include "storage/secure/SecureStorage.h"
 
 namespace fincept {
@@ -45,8 +46,9 @@ LlmConfigRepository& LlmConfigRepository::instance() {
 }
 
 LlmConfig LlmConfigRepository::map_config(QSqlQuery& q) {
-    return {q.value(0).toString(), q.value(1).toString(), q.value(2).toString(), q.value(3).toString(),
-            q.value(4).toBool(),   q.value(5).toBool(),   q.value(6).toString(), q.value(7).toString()};
+    return {q.value(0).toString(), q.value(1).toString(), brand::without_retired_host(q.value(2).toString()),
+            q.value(3).toString(), q.value(4).toBool(),   q.value(5).toBool(),
+            q.value(6).toString(), q.value(7).toString()};
 }
 
 LlmModelConfig LlmConfigRepository::map_model(QSqlQuery& q) {
@@ -89,7 +91,15 @@ Result<void> LlmConfigRepository::save_provider(const LlmConfig& c) {
     return exec_write(
         "INSERT OR REPLACE INTO llm_configs (provider, api_key, base_url, model, is_active, tools_enabled, updated_at) "
         "VALUES (?, ?, ?, ?, ?, ?, datetime('now'))",
-        {c.provider, column_key, c.base_url, c.model, c.is_active ? 1 : 0, c.tools_enabled ? 1 : 0});
+        {c.provider, column_key, c.base_url,
+         c.model.isNull() ? QStringLiteral("") : c.model, // NOT NULL, and a new row has no model yet
+         c.is_active ? 1 : 0, c.tools_enabled ? 1 : 0});
+}
+
+Result<void> LlmConfigRepository::clear_provider_key(const QString& provider) {
+    if (const auto r = SecureStorage::instance().remove(provider_secret_key(provider)); r.is_err())
+        return r;
+    return exec_write("UPDATE llm_configs SET api_key = '' WHERE provider = ?", {provider});
 }
 
 Result<void> LlmConfigRepository::set_active(const QString& provider) {

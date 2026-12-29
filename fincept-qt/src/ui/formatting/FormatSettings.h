@@ -34,9 +34,10 @@ enum class Compact {
     FromSettings, ///< whatever FormatSettings::compact_scheme() says
     KMB,          ///< K / M / B / T
     LakhCrore,    ///< K / L / Cr / L Cr (South-Asian numbering)
-    Auto,         ///< the user's scheme when they chose one; otherwise LakhCrore for
-                  ///< INR/PKR/BDT/NPR/LKR (or, with no currency, a South-Asian
-                  ///< number locale) and KMB for everything else
+    Auto,         ///< the user's scheme when they chose one; otherwise Myriad in a Chinese,
+                  ///< Japanese or Korean interface, LakhCrore for INR/PKR/BDT/NPR/LKR (or,
+                  ///< with no currency, a South-Asian number locale) and KMB for everything else
+    Myriad,       ///< 10^4 / 10^8 / 10^12: 万 / 亿 / 万亿 in the words of the interface language
 };
 
 /// Which zone timestamps are shown in.
@@ -322,6 +323,8 @@ class FormatSettings : public QObject {
 
     mutable QMutex mutex_;
     Values v_;
+    mutable QTimeZone fixed_zone_; ///< the zone of the id below, looked up once
+    mutable QByteArray fixed_zone_id_;
     QString auto_display_ = QStringLiteral("USD");
     mutable QLocale grouped_src_ = QLocale::c();
     mutable QLocale grouped_ = QLocale::c();

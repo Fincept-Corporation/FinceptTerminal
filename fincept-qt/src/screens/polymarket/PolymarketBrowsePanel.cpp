@@ -1,6 +1,8 @@
 #include "screens/polymarket/PolymarketBrowsePanel.h"
 
+#include "screens/polymarket/ExchangePresentation.h"
 #include "screens/polymarket/PolymarketMarketCard.h"
+#include "services/prediction/MarketFigures.h"
 #include "ui/formatting/FormatWidgets.h"
 #include "ui/theme/Theme.h"
 
@@ -305,8 +307,12 @@ bool PolymarketBrowsePanel::pick_default(const QString& market_id, PredictionMar
             chosen = m;
         } else if (const auto* e = model_->event_at(r)) {
             if (!e->markets.isEmpty()) {
+                // The question its card shows first.
+                namespace pred = fincept::services::prediction;
+                const auto look = ExchangePresentation::for_id(e->key.exchange_id);
+                const auto chance = [&look](const pred::PredictionMarket& m) { return look.display_probability(m, 0); };
                 pick = r;
-                chosen = &e->markets.first();
+                chosen = &e->markets[pred::likeliest_markets(*e, chance).first()];
             }
         }
     }

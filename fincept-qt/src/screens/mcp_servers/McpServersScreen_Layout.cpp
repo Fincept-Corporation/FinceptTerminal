@@ -2,6 +2,7 @@
 // UI construction: create_* views, populate_marketplace, build_server_card.
 // Part of the partial-class split of McpServersScreen.cpp.
 
+#include "core/i18n/CatalogTexts.h"
 #include "core/logging/Logger.h"
 #include "core/session/ScreenStateManager.h"
 #include "mcp/McpManager.h"
@@ -319,7 +320,9 @@ void McpServersScreen::populate_marketplace() {
         if (!filter.isEmpty() && e.category != filter)
             continue;
         if (!search.isEmpty() && !e.name.contains(search, Qt::CaseInsensitive) &&
-            !e.description.contains(search, Qt::CaseInsensitive) && !e.category.contains(search, Qt::CaseInsensitive))
+            !e.description.contains(search, Qt::CaseInsensitive) &&
+            !i18n::catalog_text(e.description).contains(search, Qt::CaseInsensitive) &&
+            !e.category.contains(search, Qt::CaseInsensitive))
             continue;
         matched.append(i);
     }
@@ -388,11 +391,12 @@ void McpServersScreen::populate_marketplace() {
             name_lbl->setObjectName("mktCardName");
             vl->addWidget(name_lbl);
 
-            // Description (2 lines max via elide)
-            auto* desc_lbl = new QLabel(e.description);
+            // Description (3 lines at most; in full in the tooltip)
+            auto* desc_lbl = new QLabel(i18n::catalog_text(e.description));
+            desc_lbl->setToolTip(i18n::catalog_text(e.description));
             desc_lbl->setObjectName("mktCardDesc");
             desc_lbl->setWordWrap(true);
-            desc_lbl->setMaximumHeight(2 * QFontMetrics(ui::fonts::font()).lineSpacing() + 8); // ~2 lines
+            desc_lbl->setMaximumHeight(3 * QFontMetrics(ui::fonts::font()).lineSpacing() + 8);
             vl->addWidget(desc_lbl);
 
             vl->addStretch(1);
@@ -567,7 +571,7 @@ QWidget* McpServersScreen::build_server_card(const McpServerConfig& s) {
             toggle_btn->setText(tr("⟳ STARTING..."));
             toggle_btn->setEnabled(false);
             (void)QtConcurrent::run([sid, self]() {
-                const auto r = McpManager::instance().start_server(sid);
+                auto r = McpManager::instance().start_server(sid);
                 if (!self)
                     return;
                 QMetaObject::invokeMethod(
@@ -592,7 +596,7 @@ QWidget* McpServersScreen::build_server_card(const McpServerConfig& s) {
 
     // ── Row 2: description ──
     if (!s.description.isEmpty()) {
-        auto* desc = new QLabel(s.description);
+        auto* desc = new QLabel(i18n::catalog_text(s.description)); // the marketplace's own texts
         desc->setObjectName("srvCardDesc");
         desc->setWordWrap(true);
         vl->addWidget(desc);
@@ -718,7 +722,7 @@ QWidget* McpServersScreen::build_server_card(const McpServerConfig& s) {
             restart_btn->setEnabled(false);
             // stop + start block for seconds (process launch, JSON-RPC handshake) — off the UI thread.
             (void)QtConcurrent::run([sid, self]() {
-                const auto r = McpManager::instance().restart_server(sid);
+                auto r = McpManager::instance().restart_server(sid);
                 if (!self)
                     return;
                 QMetaObject::invokeMethod(
@@ -764,7 +768,7 @@ QWidget* McpServersScreen::build_server_card(const McpServerConfig& s) {
         // remove_server() stops the server first (a multi-second join, see the toggle
         // above), so it must not run on the UI thread either.
         (void)QtConcurrent::run([sid, self]() {
-            const auto r = McpManager::instance().remove_server(sid);
+            auto r = McpManager::instance().remove_server(sid);
             if (!self)
                 return;
             QMetaObject::invokeMethod(

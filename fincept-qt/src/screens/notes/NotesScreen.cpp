@@ -5,6 +5,7 @@
 
 #include "auth/InactivityGuard.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "core/session/ScreenStateManager.h"
 #include "screens/notes/NotesBoardView.h"
 #include "screens/notes/NotesDetailPane.h"
@@ -12,6 +13,7 @@
 #include "screens/notes/NotesModels.h"
 #include "screens/notes/NotesWallView.h"
 #include "services/cloud/CloudSyncEngine.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/tables/FlashCellDelegate.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/KpiStrip.h"
@@ -803,7 +805,7 @@ void NotesScreen::install_shortcuts() {
             return;
         if (editor_ && open_id() > 0 && editor_->revision() == queued_revision_ && saves_in_flight_ == 0)
             editor_->set_save_state(notes::NotesEditor::SaveState::Saved,
-                                    QTime::currentTime().toString(QStringLiteral("HH:mm")));
+                                    fincept::ui::formatting::time(QDateTime::currentDateTime()));
         save_editor_async();
     });
     add_sc(QKeySequence(Qt::CTRL | Qt::Key_D), [this]() {
@@ -858,7 +860,8 @@ void NotesScreen::changeEvent(QEvent* event) {
 }
 
 void NotesScreen::retranslateUi() {
-    bar_->set_command_field(tr("Search or command   $TICKER  #tag   new trade idea AAPL   group by ticker   ? help"),
+    bar_->set_command_field(core::market::with_home_symbols(tr(
+                                "Search or command   $TICKER  #tag   new trade idea AAPL   group by ticker   ? help")),
                             QStringLiteral("/"));
     bar_->set_overflow_text(tr("More"));
     bar_->set_action_text(QStringLiteral("new"), tr("NEW"));

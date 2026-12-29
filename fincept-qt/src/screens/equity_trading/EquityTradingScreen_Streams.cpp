@@ -17,19 +17,21 @@
 #include "screens/equity_trading/EquityCommandBar.h"
 #include "screens/equity_trading/EquityOrderBook.h"
 #include "screens/equity_trading/EquityOrderEntry.h"
+#include "screens/equity_trading/EquityQuoteSnapshot.h"
 #include "screens/equity_trading/EquityTickerBar.h"
 #include "screens/equity_trading/EquityTradingScreen.h"
 #include "screens/equity_trading/EquityWatchlist.h"
+#include "services/trade_journal/TradeJournalService.h"
 #include "trading/AccountManager.h"
+#include "trading/ActionCenter.h"
 #include "trading/BrokerRegistry.h"
 #include "trading/BrokerTopic.h"
 #include "trading/DataStreamManager.h"
 #include "trading/MarketDataRequests.h"
-#include "screens/equity_trading/EquityQuoteSnapshot.h"
 #include "trading/OrderMatcher.h"
 #include "trading/PaperMarkService.h"
 #include "trading/PaperTrading.h"
-#include "trading/websocket/FyersTickTypes.h"
+#include "trading/websocket/BrokerWebSocketBase.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/ScreenCommandBar.h"
 
@@ -119,7 +121,9 @@ void EquityTradingScreen::hub_subscribe_streaming() {
         hub.subscribe(this, broker_topic(bid, aid, QStringLiteral("orders")), [this](const QVariant& v) {
             if (!v.canConvert<QVector<BrokerOrderInfo>>())
                 return;
-            bottom_panel_->set_orders(v.value<QVector<BrokerOrderInfo>>());
+            const auto orders = v.value<QVector<BrokerOrderInfo>>();
+            bottom_panel_->set_orders(orders);
+            set_working_orders(orders);
         });
 
         // ── Balance / Funds ──
@@ -192,7 +196,18 @@ void EquityTradingScreen::hub_subscribe_quotes() {
                 return;
             apply_market_quote(sym, v.value<BrokerQuote>(), /*from_broker=*/true);
         });
+        // Why a row stays empty: the broker does not know the symbol, or gave no price.
+        hub.subscribe_errors(this, topic, [this, sym](const QString& reason) {
+            if (!public_mode_)
+                watchlist_->set_quote_error(sym, reason);
+        });
     }
+}
+
+void EquityTradingScreen::point_stream_at_screen(AccountDataStream& stream) {
+    stream.set_selected_symbol(selected_symbol_, selected_exchange_);
+    stream.subscribe_symbols(QString::fromLatin1(AccountDataStream::kScreenConsumer), stream_symbols(),
+                             watchlist_exchanges_);
 }
 
 void EquityTradingScreen::apply_market_quote(const QString& sym, BrokerQuote quote, bool from_broker) {
@@ -284,71 +299,6 @@ void EquityTradingScreen::apply_market_quote(const QString& sym, BrokerQuote quo
     }
 }
 
-void EquityTradingScreen::route_option_quote(const QString& account_id, const QString& symbol,
-                                             const BrokerQuote& quote) {
-    // The live tick arrives in Fyers' HSM/brsymbol spelling ("NIFTY09JUN26C23200")
-    // which carries a parseable strike; equity ticks (e.g. "RELIANCE") don't parse
-    // as options and are ignored here.
-    const auto tick = trading::fyers_parse_option(symbol);
-    if (tick.valid) {
-        // [posdbg] throttled — confirm the router fires for option ticks, on which
-        // account, and what it tries to match. Remove once F&O pricing is verified.
-        static qint64 s_last = 0;
-        const qint64 now = QDateTime::currentMSecsSinceEpoch();
-        if (now - s_last > 3000) {
-            s_last = now;
-            LOG_DEBUG(TAG, QString("route_option_quote tick='%1' acct=%2 focused=%3 pos=[%4]")
-                                   .arg(symbol, account_id, focused_account_id_, position_symbols_.join(',')));
-        }
-    }
-    if (account_id != focused_account_id_ || quote.ltp <= 0.0)
-        return;
-    if (!tick.valid || tick.strike <= 0.0)
-        return;
-    const QString strike_str = QString::number(qRound64(tick.strike));
-
-    // Reconcile to a held position by (underlying, side, strike). The position
-    // symbol uses the REST "…<strike>CE" spelling, which never string-matches the
-    // tick's "…C<strike>" spelling — so match on the format-independent identity:
-    // same underlying root, same call/put, and the position's strike (trailing
-    // digits before CE/PE) equals the tick's strike.
-    for (const QString& pos_sym : position_symbols_) {
-        const auto leg = trading::fyers_parse_option(pos_sym);
-        if (!leg.valid || leg.is_call != tick.is_call || leg.underlying != tick.underlying)
-            continue;
-        QString core = pos_sym.section(QLatin1Char(':'), -1);
-        if (core.endsWith(QLatin1String("CE")) || core.endsWith(QLatin1String("PE")))
-            core.chop(2);
-        if (!core.endsWith(strike_str))
-            continue;
-
-        // Mark the position/holding row to market. Passing the position's OWN
-        // symbol lets update_quote's existing string match find the row.
-        bottom_panel_->update_quote(pos_sym, quote);
-
-        // Paper engine: buffer the option's price so funds/stats mark to market
-        // too, and run limit + SL/TP matching — the same coalesced-flush path the
-        // equity quote handler uses, keyed by the position's own symbol.
-        if (focused_is_paper_ && !focused_paper_portfolio_id_.isEmpty()) {
-            pending_paper_prices_[pos_sym] = quote.ltp;
-            if (!paper_flush_armed_) {
-                paper_flush_armed_ = true;
-                QTimer::singleShot(kPaperPriceFlushMs, this, [this]() { flush_paper_prices(); });
-            }
-            PriceData pd;
-            pd.last = quote.ltp;
-            pd.bid = quote.bid;
-            pd.ask = quote.ask;
-            pd.timestamp = quote.timestamp;
-            if (PaperMarkService::fill_fx_ready(focused_paper_portfolio_id_, pos_sym)) { // never filled at 1:1
-                OrderMatcher::instance().check_orders(pos_sym, pd, focused_paper_portfolio_id_);
-                OrderMatcher::instance().check_sl_tp_triggers(focused_paper_portfolio_id_, pos_sym, quote.ltp);
-            }
-        }
-        return;
-    }
-}
-
 void EquityTradingScreen::hub_unsubscribe_all() {
     if (!hub_active_)
         return;
@@ -357,7 +307,25 @@ void EquityTradingScreen::hub_unsubscribe_all() {
     LOG_DEBUG(TAG, "Hub unsubscribed");
 }
 
+void EquityTradingScreen::refresh_live_fills() {
+    if (bottom_panel_->is_paper() || focused_account_id_.isEmpty())
+        return;
+    const auto* broker =
+        BrokerRegistry::instance().get(AccountManager::instance().get_account(focused_account_id_).broker_id);
+    if (!broker)
+        return;
+    const QDateTime today = broker_day_start(broker->profile().default_exchange, QDateTime::currentDateTimeUtc());
+    const auto listed =
+        services::TradeJournalService::instance().fills_since(focused_account_id_, today.toMSecsSinceEpoch());
+    bottom_panel_->set_live_fills(listed.fills, listed.costs);
+}
+
 void EquityTradingScreen::update_chart_position() {
+    show_chart_position();
+    update_chart_orders(); // their results are counted from the position's price
+}
+
+void EquityTradingScreen::show_chart_position() {
     if (!chart_)
         return;
     const auto account = AccountManager::instance().get_account(focused_account_id_);
@@ -376,7 +344,7 @@ void EquityTradingScreen::update_chart_position() {
                 if (ccy.isEmpty() && canonical_mode())
                     ccy = instrument_of(selected_symbol_).currency;
                 chart_->set_position(selected_symbol_, p.side, qAbs(p.quantity), p.entry_price, selected_exchange_,
-                                     p.product, ccy);
+                                     p.product, ccy, p.worth);
                 if (current_price_ > 0.0)
                     chart_->update_pnl(current_price_);
                 return;
@@ -400,7 +368,7 @@ void EquityTradingScreen::update_chart_position() {
             // (venue table), else the broker account's.
             const QString pos_exchange = p.exchange.isEmpty() ? selected_exchange_ : p.exchange;
             chart_->set_position(selected_symbol_, side, qAbs(p.quantity), p.avg_price, pos_exchange, p.product_type,
-                                 exchange_currency(pos_exchange, ccy));
+                                 exchange_currency(pos_exchange, ccy), p.multiplier);
             if (current_price_ > 0.0)
                 chart_->update_pnl(current_price_);
             return;
@@ -774,8 +742,7 @@ void EquityTradingScreen::reset_market_views() {
 void EquityTradingScreen::refetch_broker_market_data() {
     auto* stream = DataStreamManager::instance().stream_for(focused_account_id_);
     if (stream) {
-        stream->set_selected_symbol(selected_symbol_, selected_exchange_);
-        stream->subscribe_symbols(QStringLiteral("equity:watchlist"), stream_symbols());
+        point_stream_at_screen(*stream);
         stream->fetch_orderbook(selected_symbol_);
         if (focused_is_us_market_) {
             stream->fetch_time_sales(selected_symbol_);
@@ -928,6 +895,11 @@ void EquityTradingScreen::update_feed_notices() {
             tr("NO ACCOUNT"),
             tr("Pick the paper account in the account menu (no broker needed), or add a broker in ACCOUNTS."),
             /*blocking=*/true);
+    } else if (!local_paper && ActionCenter::instance().trading_locked()) {
+        order_entry_->set_broker_notice(tr("TRADING LOCKED"),
+                                        tr("Only orders that close a position go out. Unlock trading in the Action "
+                                           "Center (status bar)."),
+                                        /*blocking=*/false);
     } else if (!public_mode_) {
         order_entry_->set_broker_notice(QString(), QString(), false);
     } else if (local_paper) {

@@ -10,46 +10,59 @@
 #include "core/logging/Logger.h"
 #include "core/market/InstrumentCurrency.h"
 #include "core/market/MarketSessions.h"
-#include "python/PythonRunner.h"
 #include "services/markets/FxRateService.h"
+#include "services/portfolio/PortfolioBrokerQuotes.h"
+#include "services/portfolio/PortfolioIndexLevel.h"
 #include "services/portfolio/PortfolioService.h"
 #include "services/portfolio/PortfolioValuation.h"
 #include "services/sectors/SectorResolver.h"
 #include "storage/repositories/CustomIndexRepository.h"
 #include "storage/repositories/PortfolioRepository.h"
-#include "storage/repositories/SettingsRepository.h"
 #include "trading/AccountManager.h"
 #include "trading/BrokerInterface.h"
 #include "trading/BrokerRegistry.h"
 
 #include <QDateTime>
-#include <QDir>
-#include <QFile>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QMutexLocker>
-#include <QStandardPaths>
 #include <QtConcurrent>
 
 #include <algorithm>
 #include <cmath>
 #include <memory>
-#include <numeric>
 
 namespace fincept::services {
+
+namespace portfolio_summary_detail {
+
+/// The session a price without a date of its own belongs to: today's of `venue` once it has begun,
+/// else the one before. Never a weekend or a holiday.
+QDate latest_session(const core::market::Venue* venue, const QDateTime& now) {
+    if (!venue)
+        return {};
+    QDate d = core::market::trading_date(*venue, now);
+    for (int i = 0; i < 20 && d.isValid(); ++i, d = d.addDays(-1)) {
+        const QDateTime open = core::market::session_open_utc(*venue, d);
+        if (open.isValid() && open <= now)
+            return d;
+    }
+    return {};
+}
+
+/// Pause before rates that could not be loaded are asked for again.
+constexpr int kFxHistoryRetrySecs = 10 * 60;
+
+} // namespace portfolio_summary_detail
 
 void PortfolioService::load_summary(const QString& portfolio_id) {
     // Check cache first (P11)
     {
         QMutexLocker lock(&cache_mutex_);
-        auto it = summary_cache_.find(portfolio_id);
-        if (it != summary_cache_.end()) {
-            qint64 now = QDateTime::currentSecsSinceEpoch();
-            if (now - it->timestamp < kCacheTtlSec) {
-                emit summary_loaded(it->summary);
-                return;
-            }
+        const auto it = summary_cache_.constFind(portfolio_id);
+        if (it != summary_cache_.constEnd() && QDateTime::currentSecsSinceEpoch() - it->timestamp < kCacheTtlSec) {
+            const auto summary = it->summary;
+            lock.unlock(); // a listener may ask for another portfolio
+            emit summary_loaded(summary);
+            return;
         }
     }
 
@@ -72,13 +85,13 @@ void PortfolioService::load_summary(const QString& portfolio_id) {
         return;
     }
 
-    if (assets_r.value().isEmpty()) {
-        // No positions: still value the cash / ledger totals (a cash-only book is a book).
-        finalize_summary(portfolio_id, {}, portfolio_r.value(), {});
-        return;
-    }
-
-    build_summary(portfolio_id, assets_r.value(), portfolio_r.value());
+    // Routing decision: broker-first when the portfolio is linked to a connected broker
+    // account (broker_account_id non-empty + creds present + broker exposes get_quotes).
+    // The market-data service prices everything else. No positions: still value the cash /
+    // ledger totals (a cash-only book is a book).
+    const SummaryJob job{portfolio_id, assets_r.value(), portfolio_r.value(), ledger_revision_.value(portfolio_id), {}};
+    if (job.assets.isEmpty() || !try_broker_quotes(job))
+        complete_quotes(job);
 }
 
 void PortfolioService::refresh_summary(const QString& portfolio_id) {
@@ -86,36 +99,37 @@ void PortfolioService::refresh_summary(const QString& portfolio_id) {
     load_summary(portfolio_id);
 }
 
-void PortfolioService::build_summary(const QString& portfolio_id, const QVector<portfolio::PortfolioAsset>& assets,
-                                     const portfolio::Portfolio& portfolio) {
-    // Routing decision: broker-first when the portfolio is linked to a
-    // connected broker account (broker_account_id non-empty + creds present
-    // + broker exposes get_quotes). yfinance is the universal fallback.
-    if (try_broker_quotes(portfolio_id, assets, portfolio))
-        return;
-
-    // ── yfinance path (legacy / unlinked portfolios) ─────────────────────────
-    QStringList symbols;
-    symbols.reserve(assets.size());
-    for (const auto& a : assets)
-        symbols.append(a.symbol);
-
-    QPointer<PortfolioService> self = this;
-    MarketDataService::instance().fetch_quotes(
-        symbols, [self, portfolio_id, assets, portfolio](bool ok, QVector<QuoteData> quotes) {
-            if (!self)
-                return;
-            QHash<QString, QuoteData> quote_map;
-            if (ok) {
-                for (const auto& q : quotes)
-                    quote_map[q.symbol] = q;
-            }
-            self->finalize_summary(portfolio_id, assets, portfolio, quote_map);
-        });
+bool PortfolioService::restart_if_outdated(const SummaryJob& job) {
+    if (ledger_revision_.value(job.portfolio_id) == job.revision)
+        return false;
+    load_summary(job.portfolio_id);
+    return true;
 }
 
-bool PortfolioService::try_broker_quotes(const QString& portfolio_id, const QVector<portfolio::PortfolioAsset>& assets,
-                                         const portfolio::Portfolio& portfolio) {
+void PortfolioService::complete_quotes(const SummaryJob& job) {
+    QStringList unpriced;
+    for (const auto& a : job.assets)
+        if (!(job.quotes.value(a.symbol).price > 0) && !unpriced.contains(a.symbol))
+            unpriced.append(a.symbol);
+    if (unpriced.isEmpty()) {
+        finalize_summary(job);
+        return;
+    }
+    QPointer<PortfolioService> self = this;
+    MarketDataService::instance().fetch_quotes(unpriced, [self, job](bool ok, QVector<QuoteData> quotes) {
+        if (!self)
+            return;
+        SummaryJob priced = job;
+        if (ok)
+            for (const auto& q : quotes)
+                priced.quotes.insert(q.symbol, q);
+        self->finalize_summary(priced);
+    });
+}
+
+bool PortfolioService::try_broker_quotes(const SummaryJob& job) {
+    const portfolio::Portfolio& portfolio = job.portfolio;
+    const QString& portfolio_id = job.portfolio_id;
     if (portfolio.broker_account_id.isEmpty())
         return false; // unlinked portfolio — yfinance owns it.
 
@@ -143,20 +157,14 @@ bool PortfolioService::try_broker_quotes(const QString& portfolio_id, const QVec
     }
 
     // Build the broker-native key list. Each asset stores broker_symbol +
-    // exchange (populated at import time). Skip assets without a broker
-    // pair — those slipped in before the v022 link or are non-broker rows
-    // mixed into a broker-linked portfolio. They get no quote from the broker,
-    // so they are reported unpriced (summary incomplete) — never valued at cost.
+    // exchange (populated at import time). Assets without a broker pair — those
+    // slipped in before the v022 link or are non-broker rows mixed into a
+    // broker-linked portfolio — are priced by the market-data service.
     QVector<QString> broker_keys;
-    QHash<QString, QString> key_to_yf; // EXCHANGE:SYMBOL → asset.symbol (yfinance)
-    broker_keys.reserve(assets.size());
-    for (const auto& a : assets) {
-        if (a.broker_symbol.isEmpty() || a.exchange.isEmpty())
-            continue;
-        const QString key = a.exchange + ":" + a.broker_symbol;
-        broker_keys.append(key);
-        key_to_yf.insert(key, a.symbol);
-    }
+    broker_keys.reserve(job.assets.size());
+    for (const auto& a : job.assets)
+        if (!a.broker_symbol.isEmpty() && !a.exchange.isEmpty())
+            broker_keys.append(a.exchange + ":" + a.broker_symbol);
     if (broker_keys.isEmpty()) {
         // Linked portfolio but no asset has a broker pair — nothing to fetch
         // via broker. Fall back to yfinance so the portfolio still renders.
@@ -172,7 +180,7 @@ bool PortfolioService::try_broker_quotes(const QString& portfolio_id, const QVec
     // The QFuture return value is intentionally discarded — we don't need to
     // wait or cancel; lifetime is governed by the captured QPointer guards.
     QPointer<PortfolioService> self = this;
-    (void)QtConcurrent::run([self, portfolio_id, assets, portfolio, broker, creds, broker_keys, key_to_yf]() {
+    (void)QtConcurrent::run([self, job, broker, creds, broker_keys]() {
         const auto resp = broker->get_quotes(creds, broker_keys);
 
         // Hop back to the UI thread (the one that owns *self) before touching
@@ -180,59 +188,28 @@ bool PortfolioService::try_broker_quotes(const QString& portfolio_id, const QVec
         // emits a signal that drives UI updates.
         QMetaObject::invokeMethod(
             self,
-            [self, portfolio_id, assets, portfolio, resp, key_to_yf]() {
+            [self, job, resp, asked = broker_keys.size()]() {
                 if (!self)
                     return;
-
-                QHash<QString, QuoteData> quote_map;
+                SummaryJob priced = job;
                 if (resp.success && resp.data.has_value()) {
                     for (const auto& bq : resp.data.value()) {
-                        // bq.symbol is the EXCHANGE:SYMBOL key (Zerodha echoes the
-                        // request key in its response). Translate back to the
-                        // canonical yfinance key the rest of the pipeline uses.
-                        const QString yf_key = key_to_yf.value(bq.symbol);
-                        if (yf_key.isEmpty())
-                            continue; // unknown key — broker returned a row we didn't ask for, skip.
-
-                        QuoteData q;
-                        q.symbol = yf_key;
-                        q.name = yf_key; // brokers don't return a friendly name on /quote.
-                        q.price = bq.ltp;
-                        q.change = bq.change;
-                        q.change_pct = bq.change_pct;
-                        q.high = bq.high;
-                        q.low = bq.low;
-                        q.volume = bq.volume;
-                        quote_map.insert(yf_key, q);
+                        if (!(bq.ltp > 0))
+                            continue;
+                        for (const QString& symbol : portfolio::quoted_holdings(job.assets, bq.symbol, bq.exchange))
+                            priced.quotes.insert(symbol, portfolio::broker_quote_data(bq, symbol));
                     }
                     LOG_DEBUG("PortfolioSvc", QString("Broker quotes: %1 of %2 for portfolio %3")
-                                                 .arg(quote_map.size())
-                                                 .arg(key_to_yf.size())
-                                                 .arg(portfolio_id));
+                                                  .arg(priced.quotes.size())
+                                                  .arg(asked)
+                                                  .arg(job.portfolio_id));
                 } else {
-                    // Broker call failed — log and fall back to yfinance for
-                    // _this_ refresh. The portfolio stays linked; next refresh
-                    // will retry the broker.
+                    // The portfolio stays linked; the next refresh asks the broker again.
                     LOG_WARN("PortfolioSvc", QString("broker get_quotes failed for %1: %2 — falling back to yfinance")
-                                                 .arg(portfolio_id, resp.error.left(200)));
-                    QStringList symbols;
-                    symbols.reserve(assets.size());
-                    for (const auto& a : assets)
-                        symbols.append(a.symbol);
-                    MarketDataService::instance().fetch_quotes(
-                        symbols, [self, portfolio_id, assets, portfolio](bool ok, QVector<QuoteData> quotes) {
-                            if (!self)
-                                return;
-                            QHash<QString, QuoteData> qm;
-                            if (ok)
-                                for (const auto& q : quotes)
-                                    qm.insert(q.symbol, q);
-                            self->finalize_summary(portfolio_id, assets, portfolio, qm);
-                        });
-                    return;
+                                                 .arg(job.portfolio_id, resp.error.left(200)));
                 }
-
-                self->finalize_summary(portfolio_id, assets, portfolio, quote_map);
+                // Whatever the broker did not price, the market-data service does.
+                self->complete_quotes(priced);
             },
             Qt::QueuedConnection);
     });
@@ -248,124 +225,98 @@ std::optional<double> PortfolioService::historical_fx(const QString& ccy, const 
     if (c == b)
         return 1.0;
     const auto it = fx_history_.constFind(c + QLatin1Char('>') + b);
-    if (it == fx_history_.constEnd() || it->isEmpty())
-        return std::nullopt;
-    auto ub = it->upperBound(date);
-    if (ub == it->constBegin())
-        return std::nullopt;
-    --ub;
-    if (ub.key().daysTo(date) > 5)
-        return std::nullopt;
-    return ub.value();
+    return it == fx_history_.constEnd() ? std::nullopt : portfolio::fx_rate_on(*it, date);
 }
 
-void PortfolioService::request_fx_history(const QString& portfolio_id, const QStringList& ccys, const QString& base,
-                                          const QDate& from) {
-    Q_UNUSED(portfolio_id)
+void PortfolioService::request_fx_history(const QHash<QString, portfolio::FxSpan>& needs, const QString& base) {
     const QDate today = QDate::currentDate();
-    for (const QString& ccy : ccys) {
-        const QString key = ccy + QLatin1Char('>') + base;
-        if (fx_history_.contains(key) || fx_history_requested_.contains(key))
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    for (auto it = needs.constBegin(); it != needs.constEnd(); ++it) {
+        const QString key = it.key() + QLatin1Char('>') + base;
+        const portfolio::FxHistorySeries have = fx_history_.value(key);
+        if (fx_history_requested_.contains(key) || portfolio::fx_series_covers(have, *it, today) ||
+            (have.retry_at.isValid() && now < have.retry_at))
             continue;
         fx_history_requested_.insert(key);
+        const QDate from = have.from.isValid() ? std::min(have.from, it->from) : it->from;
         QPointer<PortfolioService> self = this;
         FxRateService::instance().historical_rates(
-            ccy, base, from.addDays(-7), today,
-            [self, key](bool ok, const QMap<QDate, double>& rates, const QString& error) {
+            it.key(), base, from.addDays(-7), today,
+            [self, key, from, today](bool ok, const QMap<QDate, double>& rates, const QString& error) {
                 if (!self)
                     return;
                 self->fx_history_requested_.remove(key);
-                // A failure is cached as "no history" so the lookup stops waiting; the
-                // trade-date FX of those rows stays unknown (fx_pnl absent), never invented.
-                self->fx_history_.insert(key, ok ? rates : QMap<QDate, double>{});
-                if (!ok)
+                if (ok && !rates.isEmpty()) {
+                    self->fx_history_.insert(key, {rates, from, today, {}});
+                } else {
+                    // Rates loaded before stay in use; the trade-date FX of the other rows stays
+                    // unknown (fx_pnl absent), never invented, until a later summary asks again.
+                    self->fx_history_[key].retry_at =
+                        QDateTime::currentDateTimeUtc().addSecs(portfolio_summary_detail::kFxHistoryRetrySecs);
                     LOG_WARN("PortfolioSvc", QString("FX history %1 unavailable: %2").arg(key, error.left(200)));
-                if (self->fx_pending_.isEmpty())
-                    return;
+                }
                 QTimer::singleShot(200, self, [self]() {
-                    if (self)
-                        self->revalue_pending(/*history_arrived=*/true);
+                    if (!self)
+                        return;
+                    self->revalue_pending(/*history_arrived=*/true);
+                    emit self->fx_history_loaded();
                 });
             });
     }
 }
 
-void PortfolioService::finalize_summary(const QString& portfolio_id, const QVector<portfolio::PortfolioAsset>& assets,
-                                        const portfolio::Portfolio& portfolio,
-                                        const QHash<QString, QuoteData>& quote_map) {
+void PortfolioService::finalize_summary(const SummaryJob& job) {
+    if (restart_if_outdated(job))
+        return;
     // Quote currencies tell the ledger which currency its legacy (currency-less) rows were in.
     QHash<QString, QString> quote_ccy;
-    for (auto it = quote_map.constBegin(); it != quote_map.constEnd(); ++it)
+    for (auto it = job.quotes.constBegin(); it != job.quotes.constEnd(); ++it)
         if (!it->currency.isEmpty())
             quote_ccy.insert(it.key().toUpper(), it->currency);
     // Thread-safe snapshot (the FX-history lookup copies the cache).
-    const portfolio::LedgerOptions opt = ledger_options(portfolio, quote_ccy);
+    const portfolio::LedgerOptions opt = ledger_options(job.portfolio, quote_ccy);
 
     // Reading the whole ledger and replaying it ran on the GUI thread on every
     // refresh (each quote tick, FX leg, demo / import burst), stalling the UI for
     // large books: read + replay on a worker, value and emit back on this thread.
     // A newer request for the same portfolio supersedes one still running.
-    const quint64 seq = ++summary_seq_[portfolio_id];
+    const quint64 seq = ++summary_seq_[job.portfolio_id];
     QPointer<PortfolioService> self = this;
-    (void)QtConcurrent::run([self, portfolio_id, assets, portfolio, quote_map, opt, seq]() {
+    (void)QtConcurrent::run([self, job, opt, seq]() {
         auto txns = std::make_shared<QVector<portfolio::Transaction>>();
-        if (auto r = PortfolioRepository::instance().get_transactions(portfolio_id, /*limit=*/1000000); r.is_ok())
+        if (auto r = PortfolioRepository::instance().get_transactions(job.portfolio_id, /*limit=*/1000000); r.is_ok())
             *txns = r.value();
         auto ledger = std::make_shared<portfolio::LedgerResult>(portfolio::replay_ledger(*txns, opt));
         QMetaObject::invokeMethod(
             self,
-            [self, portfolio_id, assets, portfolio, quote_map, opt, seq, txns, ledger]() {
-                if (!self || self->summary_seq_.value(portfolio_id) != seq)
+            [self, job, opt, seq, txns, ledger]() {
+                if (!self || self->summary_seq_.value(job.portfolio_id) != seq)
                     return; // superseded by a newer refresh
-                self->finish_summary(portfolio_id, assets, portfolio, quote_map, opt, *txns, *ledger);
+                if (!self->restart_if_outdated(job)) // the ledger may be newer than the holdings
+                    self->finish_summary(job, opt, *txns, *ledger);
             },
             Qt::QueuedConnection);
     });
 }
 
-void PortfolioService::finish_summary(const QString& portfolio_id, const QVector<portfolio::PortfolioAsset>& assets,
-                                      const portfolio::Portfolio& portfolio, const QHash<QString, QuoteData>& quote_map,
-                                      const portfolio::LedgerOptions& opt,
+void PortfolioService::finish_summary(const SummaryJob& job, const portfolio::LedgerOptions& opt,
                                       const QVector<portfolio::Transaction>& txns,
                                       const portfolio::LedgerResult& ledger) {
     auto& repo = PortfolioRepository::instance();
+    const portfolio::Portfolio& portfolio = job.portfolio;
+    const QString& portfolio_id = job.portfolio_id;
     const QString base = portfolio::base_currency_of(portfolio);
 
     // Rows in a foreign currency without their own trade FX need the daily history.
-    QStringList missing_hist;
-    QDate earliest;
-    for (const auto& t : txns) {
-        if (t.fx_rate > 0)
-            continue;
-        const QString type = t.transaction_type.toUpper();
-        const QString quoted = !t.currency.isEmpty() ? t.currency
-                               : (portfolio::txn::is_cash_only(type) || t.symbol.isEmpty())
-                                   ? base
-                                   : opt.instrument_currency(t.symbol);
-        const QString ccy = core::market::major_currency(quoted);
-        if (ccy.isEmpty() || ccy == base)
-            continue;
-        const QDate d = portfolio::ledger_row_date(t);
-        if (d.isValid() && (!earliest.isValid() || d < earliest))
-            earliest = d;
-        if (!fx_history_.contains(ccy + QLatin1Char('>') + base) && !missing_hist.contains(ccy))
-            missing_hist.append(ccy);
-    }
-    const auto cost_fx_setting = SettingsRepository::instance().get(QStringLiteral("portfolio.cost_fx_basis"));
-    const portfolio::CostFxBasis cost_fx_basis = cost_fx_setting.is_ok()
-                                                     ? portfolio::cost_fx_basis_from_string(cost_fx_setting.value())
-                                                     : portfolio::CostFxBasis::PurchaseDate;
-    const bool use_historical_fx = (cost_fx_basis == portfolio::CostFxBasis::PurchaseDate);
-
-    if (use_historical_fx && !missing_hist.isEmpty() && earliest.isValid())
-        request_fx_history(portfolio_id, missing_hist, base, earliest);
+    const auto fx_needs = portfolio::fx_history_needs(txns, opt);
+    request_fx_history(fx_needs, base);
 
     portfolio::ValuationInputs in;
     in.portfolio = portfolio;
-    in.assets = assets;
-    in.quotes = quote_map;
+    in.assets = job.assets;
+    in.quotes = job.quotes;
     in.ledger = &ledger;
-    in.cost_fx_basis = cost_fx_basis;
+    in.cost_fx_basis = cost_fx_basis();
     auto& fx = FxRateService::instance();
     // The quotes behind each conversion are kept: a rate older than the user's "FX stale
     // after" setting is still used (never dropped or replaced by 1.0) but named in the
@@ -395,16 +346,14 @@ void PortfolioService::finish_summary(const QString& portfolio_id, const QVector
     if (!ccys.isEmpty())
         fx.ensure_currencies(ccys, base);
     bool history_pending = false;
-    if (use_historical_fx) {
-        for (const QString& c : missing_hist)
-            history_pending = history_pending || fx_history_requested_.contains(c + QLatin1Char('>') + base);
-    }
+    for (auto it = fx_needs.constBegin(); it != fx_needs.constEnd(); ++it)
+        history_pending = history_pending || fx_history_requested_.contains(it.key() + QLatin1Char('>') + base);
     QStringList waiting_spot;
     for (const QString& c : ccys)
         if (!fx.rate(c, base).has_value())
             waiting_spot.append(c);
     if (!waiting_spot.isEmpty() || history_pending)
-        fx_pending_.insert(portfolio_id, {assets, portfolio, quote_map, waiting_spot, history_pending});
+        fx_pending_.insert(portfolio_id, {job, waiting_spot, history_pending});
     else
         fx_pending_.remove(portfolio_id);
 
@@ -427,6 +376,7 @@ void PortfolioService::finish_summary(const QString& portfolio_id, const QVector
                                      .arg(summary.unpriced.join(QLatin1Char(',')).left(200),
                                           summary.fx_missing.join(QLatin1Char(',')).left(200)));
         emit summary_loaded(summary);
+        ensure_history(portfolio_id); // rebuilt from daily closes, not from these quotes
         return;
     }
 
@@ -435,105 +385,83 @@ void PortfolioService::finish_summary(const QString& portfolio_id, const QVector
         summary_cache_[portfolio_id] = {summary, QDateTime::currentSecsSinceEpoch()};
     }
 
-    if (!assets.isEmpty() || (portfolio.track_cash && !summary.cash_balances.isEmpty())) {
+    if (!job.assets.isEmpty() || (portfolio.track_cash && !summary.cash_balances.isEmpty())) {
         // Snapshot under the session date the prices belong to (the quotes' own
         // market date) — the NAV replay writes exchange dates too, so a late-evening
-        // refresh no longer files today's prices under tomorrow's local date.
-        QString snap_date = summary.as_of;
-        if (snap_date.isEmpty()) {
+        // refresh no longer files today's prices under tomorrow's local date. Broker
+        // quotes carry none: theirs is the session of the portfolio's calendar.
+        QDate day = QDate::fromString(summary.as_of, Qt::ISODate);
+        if (!day.isValid()) {
             const auto legs = parse_benchmark(benchmark_for(portfolio));
-            const auto* venue = core::market::venue_for_symbol(legs.isEmpty() ? QStringLiteral("SPY") : legs.first().first);
-            snap_date = venue ? core::market::trading_date(*venue, QDateTime::currentDateTimeUtc()).toString(Qt::ISODate)
-                              : QDate::currentDate().toString(Qt::ISODate);
+            day = portfolio_summary_detail::latest_session(
+                core::market::venue_for_symbol(legs.isEmpty() ? QStringLiteral("SPY") : legs.first().first),
+                QDateTime::currentDateTimeUtc());
         }
-        const double cost = summary.total_cost_basis + (summary.cash_in_nav ? summary.cash_value : 0.0);
-        const double pnl = summary.total_market_value - cost;
-        const double pnl_pct = cost > 0 ? pnl / cost * 100.0 : 0.0;
-        if (repo.save_snapshot(portfolio_id, summary.total_market_value, cost, pnl, pnl_pct, snap_date).is_ok())
-            summary.snapshot_date = snap_date;
-        record_custom_index_values(summary);
+        const QString snap_date = day.toString(Qt::ISODate);
+        note_history_basis(portfolio);
+        // Saved quotes (the source could not be asked) may be from the middle of a session that is over:
+        // the row of that day is better than they are.
+        const bool saved_quotes =
+            std::any_of(job.quotes.cbegin(), job.quotes.cend(), [](const QuoteData& q) { return q.stale; });
+        if (day.isValid() && !saved_quotes && portfolio::nav_storable(txns, day, history_state(portfolio_id))) {
+            const double cost = summary.recorded_cost_basis + (summary.cash_in_nav ? summary.cash_value : 0.0);
+            const double pnl = summary.total_market_value - cost;
+            const double pnl_pct = cost > 0 ? pnl / cost * 100.0 : 0.0;
+            if (repo.save_snapshot(portfolio_id, summary.total_market_value, cost, pnl, pnl_pct, snap_date).is_ok())
+                summary.snapshot_date = snap_date;
+        }
+        if (day.isValid() && !saved_quotes)
+            record_custom_index_values(summary, txns, snap_date);
     }
 
     emit summary_loaded(summary);
+    ensure_history(portfolio_id);
 }
 
 // ── Custom indices ───────────────────────────────────────────────────────────
 
-double PortfolioService::compute_custom_index_value(const fincept::CustomIndex& idx,
-                                                    const portfolio::PortfolioSummary& summary) {
-    if (idx.constituents.isEmpty())
-        return idx.base_value;
-
-    // symbol → live price (quoted units, the same units price_at_create was taken in).
-    QHash<QString, double> price_map;
-    for (const auto& h : summary.holdings)
-        if (h.priced && std::isfinite(h.current_price) && h.current_price > 0)
-            price_map.insert(h.symbol, h.current_price);
-
-    // Every constituent needs a live price: a level built from stale creation prices
-    // would be recorded as if it were real.
-    for (const auto& c : idx.constituents)
-        if (!price_map.contains(c.symbol) || !(c.price_at_create > 0.0))
-            return portfolio::kAbsent;
-
-    const int n = static_cast<int>(idx.constituents.size());
-    const QString& method = idx.method;
-
-    if (method == QLatin1String("Price Weighted")) {
-        // Sum of current prices / sum of creation prices × base (Dow-style divisor).
-        double sum_cur = 0.0, sum_base = 0.0;
-        for (const auto& c : idx.constituents) {
-            sum_cur += price_map.value(c.symbol);
-            sum_base += c.price_at_create;
-        }
-        return sum_base > 0.0 ? sum_cur / sum_base * idx.base_value : portfolio::kAbsent;
-    }
-    if (method == QLatin1String("Equal Weighted")) {
-        double ratio_sum = 0.0;
-        for (const auto& c : idx.constituents)
-            ratio_sum += price_map.value(c.symbol) / c.price_at_create;
-        return ratio_sum / n * idx.base_value;
-    }
-    if (method == QLatin1String("Geometric Mean")) {
-        double log_sum = 0.0;
-        for (const auto& c : idx.constituents)
-            log_sum += std::log(price_map.value(c.symbol) / c.price_at_create);
-        return std::exp(log_sum / n) * idx.base_value;
-    }
-
-    // "Portfolio Weighted": Σ wᵢ·(Pᵢ/P₀ᵢ) / Σ wᵢ × base, wᵢ = the constituent's weight
-    // when the index was created (a buy-and-hold basket). Indices stored under the
-    // retired names (Market Cap Weighted, Float Adjusted, Fundamental Weighted,
-    // Modified Market Cap, Factor Weighted, Risk Parity, Capped Weighted) were always
-    // this computation; they keep it, and the view labels them as such.
-    double weighted_ratio = 0.0, total_weight = 0.0;
-    for (const auto& c : idx.constituents) {
-        if (c.weight > 0.0) {
-            weighted_ratio += c.weight * (price_map.value(c.symbol) / c.price_at_create);
-            total_weight += c.weight;
-        }
-    }
-    return total_weight > 0.0 ? weighted_ratio / total_weight * idx.base_value : portfolio::kAbsent;
-}
-
-void PortfolioService::record_custom_index_values(const portfolio::PortfolioSummary& summary) {
+void PortfolioService::record_custom_index_values(const portfolio::PortfolioSummary& summary,
+                                                  const QVector<portfolio::Transaction>& ledger, const QString& day) {
     if (summary.holdings.isEmpty() || !summary.complete)
         return;
-    auto indices = CustomIndexRepository::instance().list_all();
+    auto& repo = CustomIndexRepository::instance();
+    const auto indices = repo.list_all();
     if (indices.is_err())
         return;
-
     // Prices in `summary` describe THIS portfolio only — an index built on a
     // different one would be scored against the wrong prices.
-    const QString day = summary.snapshot_date.isEmpty() ? summary.as_of : summary.snapshot_date;
-    const QString today = day.isEmpty() ? QDate::currentDate().toString(Qt::ISODate) : day;
-    for (const auto& idx : indices.value()) {
-        if (idx.portfolio_id != summary.portfolio.id)
+    QVector<fincept::CustomIndex> own = indices.value();
+    own.removeIf([&summary](const fincept::CustomIndex& idx) { return idx.portfolio_id != summary.portfolio.id; });
+    if (own.isEmpty())
+        return;
+    const auto splits = portfolio::all_splits(history_state(summary.portfolio.id).market_splits, ledger);
+    if (history_unreadable_.contains(summary.portfolio.id))
+        return; // which splits there were is not known this session
+
+    QHash<QString, double> prices;
+    for (const auto& h : summary.holdings)
+        if (h.priced && std::isfinite(h.current_price) && h.current_price > 0)
+            prices.insert(h.symbol, h.current_price);
+
+    for (auto& idx : own) {
+        const QDate created = QDate::fromString(idx.created_at.left(10), Qt::ISODate);
+        QDate wrong_from;
+        bool changed = false;
+        for (auto& c : idx.constituents) {
+            const QStringList now = portfolio::splits_since(splits, c.symbol, created);
+            const QDate from = portfolio::levels_wrong_from(c.splits, now);
+            if (from.isValid() && (!wrong_from.isValid() || from < wrong_from))
+                wrong_from = from;
+            changed = changed || c.splits != now;
+            c.splits = now;
+        }
+        if (wrong_from.isValid() && repo.remove_values(idx.id, wrong_from.toString(Qt::ISODate)).is_err())
+            continue; // the next refresh tries again
+        if (changed && repo.update_constituents(idx.id, idx.constituents).is_err())
             continue;
-        const double level = compute_custom_index_value(idx, summary);
-        if (!std::isfinite(level) || level <= 0.0)
-            continue;
-        CustomIndexRepository::instance().save_value(idx.id, today, level);
+        const double level = portfolio::custom_index_level(idx, prices);
+        if (std::isfinite(level) && level > 0.0)
+            repo.save_value(idx.id, day, level);
     }
 }
 

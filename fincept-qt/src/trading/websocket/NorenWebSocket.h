@@ -3,12 +3,11 @@
 #include "trading/websocket/BrokerWebSocketBase.h"
 
 #include <QHash>
+#include <QJsonObject>
 #include <QObject>
-#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QTimer>
-#include <QVector>
 
 namespace fincept::trading {
 
@@ -35,7 +34,7 @@ namespace fincept::trading {
 /// Usage:
 ///   auto* ws = new AliceBlueWebSocket(uid, actid, jwt, this);  // or ShoonyaWebSocket
 ///   connect(ws, &NorenWebSocket::tick_received, this, &MyWidget::on_tick);
-///   ws->subscribe({"NSE|22", "NSE|2885"});
+///   ws->set_instruments(listings);
 ///   ws->open();
 class NorenWebSocket : public BrokerWebSocketBase {
     Q_OBJECT
@@ -51,26 +50,11 @@ class NorenWebSocket : public BrokerWebSocketBase {
     void close() override;
     bool is_connected() const override;
 
-    // Symbol-based subscribe — scrips are "EXCHANGE|TOKEN" strings (Noren native form).
-    // Subscribes both touchline and depth so consumers get quotes + order book.
-    void subscribe(const QStringList& scrips);
-
-    // Token-based subscribe (BrokerWebSocketBase contract). Tokens are mapped to
-    // scrips via the exchange supplied with set_exchange_for_tokens(); when no
-    // mapping exists they default to the exchange set by set_default_exchange().
-    void subscribe(const QVector<qint64>& tokens) override;
-
-    void unsubscribe() override;
-    void unsubscribe(const QStringList& scrips);
-
-    /// Default exchange used when a token-based subscribe has no per-token mapping.
-    void set_default_exchange(const QString& exchange) { default_exchange_ = exchange; }
-
-    /// Provide the exchange for specific tokens so subscribe(QVector<qint64>) can
-    /// build "EXCHANGE|TOKEN" scrips.
-    void set_exchange_for_token(qint64 token, const QString& exchange);
-
   protected:
+    // "NSE|2885", the scrip form the broker subscribes by; ticks repeat both halves.
+    QString feed_key(const fincept::trading::Instrument& inst) const override;
+    void send_feed_request(const QStringList& feed_keys, bool subscribe) override;
+
     /// Derive the susertoken sent in the connect frame from the raw session
     /// token. Default is identity (Shoonya). AliceBlue overrides with double
     /// SHA256 of the JWT.
@@ -82,8 +66,14 @@ class NorenWebSocket : public BrokerWebSocketBase {
     /// actid value for the connect frame. AliceBlue overrides to append "_API".
     virtual QString connect_actid() const { return account_id_; }
 
+    /// The platform's newer addresses take {"t": "a", …, "accesstoken": …}, the older ones
+    /// {"t": "c", …, "susertoken": …}.
+    virtual bool signs_in_with_access_token() const { return false; }
+
+    /// Order updates ("om") come only when asked for.
+    virtual bool asks_for_order_updates() const { return false; }
+
     void on_data_stall() override;
-    void flush_subscribe_queue() override;
 
   private slots:
     void on_ws_connected();
@@ -93,23 +83,20 @@ class NorenWebSocket : public BrokerWebSocketBase {
   private:
     void send_connect_frame();
     void send_heartbeat();
-    void resubscribe_all();
-    void handle_touchline(const QJsonObject& obj, bool full);
+    void send_json(const QJsonObject& msg);
+    void handle_touchline(const QJsonObject& obj);
     void handle_depth(const QJsonObject& obj, bool full);
-    QString scrip_for_token(qint64 token) const;
 
     QString ws_url_;
     QString user_id_;
     QString account_id_;
     QString susertoken_raw_;
-    QString default_exchange_ = "NSE";
 
     WebSocketClient* ws_ = nullptr;
     QTimer heartbeat_timer_;
     bool auth_ok_ = false;
 
-    QSet<QString> subscribed_scrips_;       // all "EXCHANGE|TOKEN" we want active
-    QHash<qint64, QString> token_exchange_; // token → exchange override
+    QHash<QString, QJsonObject> books_; // scrip → its last full depth frame, updates laid over it
 
     static constexpr int kHeartbeatMs = 30000;  // send {"t":"h"} every 30s
     static constexpr int kSubscribeBatch = 100; // # scrips per touchline/depth frame

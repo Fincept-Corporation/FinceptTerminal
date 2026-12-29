@@ -1,10 +1,14 @@
 // Trade Visualization — Trade Flow style
 #include "screens/trade_viz/TradeVizScreen.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "core/session/ScreenStateManager.h"
 #include "screens/common/CommandRows.h"
+#include "screens/trade_viz/TradeDependencePanel.h"
 #include "services/economics/EconomicsService.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/AutoLoadGate.h"
 #include "ui/widgets/AutoLoadPane.h"
@@ -84,12 +88,30 @@ struct TvReporter {
     const char* label;
 };
 static const TvReporter kTvReporters[] = {
-    {"United States", 842, "US"}, {"China", 156, "CN"},     {"Germany", 276, "DE"},     {"Japan", 392, "JP"},
-    {"United Kingdom", 826, "UK"}, {"France", 251, "FR"},   {"India", 699, "IN"},       {"Italy", 380, "IT"},
-    {"Canada", 124, "CA"},         {"South Korea", 410, "KR"}, {"Mexico", 484, "MX"},   {"Brazil", 76, "BR"},
-    {"Australia", 36, "AU"},       {"Netherlands", 528, "NL"}, {"Switzerland", 757, "CH"},
+    {"United States", 842, "US"},  {"China", 156, "CN"},
+    {"Germany", 276, "DE"},        {"Japan", 392, "JP"},
+    {"United Kingdom", 826, "UK"}, {"France", 251, "FR"},
+    {"India", 699, "IN"},          {"Italy", 380, "IT"},
+    {"Canada", 124, "CA"},         {"South Korea", 410, "KR"},
+    {"Mexico", 484, "MX"},         {"Brazil", 76, "BR"},
+    {"Australia", 36, "AU"},       {"Netherlands", 528, "NL"},
+    {"Switzerland", 757, "CH"},    {"Indonesia", 360, "ID"},
+    {"Hong Kong", 344, "HK"},      {"Turkey", 792, "TR"},
+    {"Vietnam", 704, "VN"},        {"Spain", 724, "ES"},
+    {"Singapore", 702, "SG"},      {"Russia", 643, "RU"},
+    {"Malaysia", 458, "MY"},       {"Taiwan", 490, "TW"}, // Comtrade reports it as "Other Asia, nes"
 };
 static constexpr int kTvReporterCount = static_cast<int>(sizeof(kTvReporters) / sizeof(kTvReporters[0]));
+
+/// The user's country in the list above, else the United States (the largest importer).
+static int tv_home_reporter() {
+    const QString home = core::market::MarketProfileStore::instance().home_country();
+    const QString label = home == QLatin1String("GB") ? QStringLiteral("UK") : home;
+    for (int i = 0; i < kTvReporterCount; ++i)
+        if (label == QLatin1String(kTvReporters[i].label))
+            return i;
+    return 0;
+}
 
 // How many partners the chord / table show.
 static constexpr int kTvMaxPartners = 15;
@@ -101,27 +123,44 @@ static constexpr const char* kTvSourceId = "trade_viz";
 // "Order by" combo indices (the "% of GDP" entry is not backed by any data and is disabled).
 enum TvOrder { TvTotal = 0, TvImports, TvExports, TvBalance, TvGdp };
 
-// Static US bilateral trade snapshot (2024 estimates, $M) — the offline fallback.
-struct TvStaticRow {
+// US goods trade of 2024 by partner in USD millions (imports CIF, exports FOB), as UN Comtrade had it on
+// 28 December 2026: shown when Comtrade cannot be reached. Enough partners for the first
+// kTvMaxPartners of every order.
+struct TvStoredRow {
     const char* name;
-    const char* abbrev;
+    const char* code;
     double imports;
     double exports;
 };
-static const TvStaticRow kTvStaticUs2024[] = {
-    {"Mexico", "Mex.", 437898.0, 345098.0},     {"Canada", "Can.", 406282.0, 297329.0},
-    {"China", "China", 427230.0, 177093.0},     {"Germany", "Ger.", 145632.0, 90342.5},
-    {"Japan", "Jpn.", 138420.0, 94699.0},       {"South Korea", "S.Kor.", 115210.0, 88830.2},
-    {"Vietnam", "Viet.", 109450.0, 42081.8},    {"United Kingdom", "UK", 67342.0, 73428.6},
-    {"India", "India", 87120.0, 45012.1},       {"Ireland", "Ire.", 82340.0, 44515.1},
-    {"Netherlands", "Neth.", 56120.0, 52126.2}, {"France", "Fr.", 62340.0, 45550.2},
-    {"Italy", "Itl.", 67230.0, 37358.7},        {"Singapore", "Sing.", 48120.0, 51015.2},
-    {"Switzerland", "Switz.", 54230.0, 38722.6},
+static const TvStoredRow kTvStoredUs2024[] = {
+    {"Mexico", "MEX", 509963.3, 334041.3},
+    {"Canada", "CAN", 421206.3, 348414.0},
+    {"China", "CHN", 462620.3, 143545.7},
+    {"Germany", "DEU", 163392.1, 75381.8},
+    {"Japan", "JPN", 152065.9, 79715.1},
+    {"South Korea", "KOR", 135455.7, 65541.5},
+    {"Taiwan (Other Asia, nes)", "TWN", 118730.5, 42333.3},
+    {"Vietnam", "VNM", 142476.0, 13098.2},
+    {"United Kingdom", "GBR", 68830.7, 79887.5},
+    {"India", "IND", 91229.6, 41752.4},
+    {"Netherlands", "NLD", 35029.7, 89643.3},
+    {"Ireland", "IRL", 103755.1, 16533.3},
+    {"Italy", "ITA", 78416.7, 32400.6},
+    {"France", "FRA", 61138.3, 44391.8},
+    {"Brazil", "BRA", 44183.1, 49667.0},
+    {"Singapore", "SGP", 43553.3, 46017.2},
+    {"Switzerland", "CHE", 64001.2, 24964.7},
+    {"Thailand", "THA", 66011.3, 17719.0},
+    {"Malaysia", "MYS", 53849.5, 27700.2},
+    {"Belgium", "BEL", 28274.0, 34177.4},
+    {"Australia", "AUS", 16566.6, 34582.9},
+    {"China, Hong Kong SAR", "HKG", 6052.1, 27869.9},
 };
 
 // Fold UN Comtrade "X" (exports) and "M" (imports) row sets into per-partner USD-million
-// totals. Real countries only: Comtrade also returns World (W00) and "nes" areas (S19, ...)
-// as partners, and none of those has an ISO code of three plain letters.
+// totals. Real countries only: Comtrade also returns World (W00) and "nes" areas as partners,
+// and none of those has an ISO code of three plain letters. The one exception is code 490,
+// "Other Asia, nes" (S19): that is where Comtrade files the trade with Taiwan.
 static QVector<TradePartner> tv_aggregate(const QJsonArray& export_rows, const QJsonArray& import_rows) {
     QHash<QString, TradePartner> by_iso;
     auto fold = [&by_iso](const QJsonArray& rows, bool is_export) {
@@ -135,7 +174,8 @@ static QVector<TradePartner> tv_aggregate(const QJsonArray& export_rows, const Q
             const QString customs = o.value(QStringLiteral("customsCode")).toString(QStringLiteral("C00"));
             if (customs != QLatin1String("C00"))
                 continue;
-            const QString iso = o.value(QStringLiteral("partnerISO")).toString();
+            const bool taiwan = o.value(QStringLiteral("partnerCode")).toInt() == 490;
+            const QString iso = taiwan ? QStringLiteral("TWN") : o.value(QStringLiteral("partnerISO")).toString();
             bool alpha = iso.size() == 3;
             for (const QChar ch : iso)
                 alpha = alpha && ch.isLetter();
@@ -147,7 +187,8 @@ static QVector<TradePartner> tv_aggregate(const QJsonArray& export_rows, const Q
             TradePartner& partner = by_iso[iso];
             if (partner.code.isEmpty()) {
                 partner.code = iso;
-                partner.name = o.value(QStringLiteral("partnerDesc")).toString(iso);
+                partner.name = taiwan ? QStringLiteral("Taiwan (Other Asia, nes)")
+                                      : o.value(QStringLiteral("partnerDesc")).toString(iso);
             }
             (is_export ? partner.exports : partner.imports) += usd / 1.0e6;
         }
@@ -232,7 +273,7 @@ class TradeFlowChordWidget : public QWidget {
         const int cy = h / 2;
 
         // ── Provenance note ──────────────────────────────────────────────────
-        // Always say where the numbers come from (UN Comtrade vs the static offline snapshot).
+        // Always say where the numbers come from (UN Comtrade now, or the copy kept in the app).
         {
             const QFont nf = ui::fonts::font(-3, QFont::Bold);
             p.setFont(nf);
@@ -281,78 +322,31 @@ class TradeFlowChordWidget : public QWidget {
         if (max_val < 1.0)
             max_val = 1.0;
 
-        // ── Import arcs (partner → reporter centre) — amber/orange bundles ───
-        // Draw back-to-front so top partners render on top
+        // ── Arcs between the reporter and each partner ───────────────────────
+        // One per direction, bent to either side, as wide as the flow is large. The key below draws
+        // its samples with the same function, so it reads like the arcs.
+        auto flow_pen = [max_val](double usd_millions, const QColor& colour) {
+            QColor col = colour;
+            col.setAlpha(170);
+            return QPen(col, std::max(1.0, kWidestArc * usd_millions / max_val), Qt::SolidLine, Qt::FlatCap);
+        };
+        // Back to front so the top partners lie on top.
         for (int i = n - 1; i >= 0; --i) {
-            double angle = 2.0 * M_PI * i / n - M_PI / 2.0;
-            int px = cx + static_cast<int>(radius * std::cos(angle));
-            int py = cy + static_cast<int>(radius * std::sin(angle));
-
-            double mid_x = (cx + px) / 2.0;
-            double mid_y = (cy + py) / 2.0;
-            double dx = px - cx;
-            double dy = py - cy;
-            double len = std::sqrt(dx * dx + dy * dy);
-            if (len < 1.0)
-                continue;
-            double nx = -dy / len;
-            double ny = dx / len;
-
-            double strength = partners_[i].imports / max_val;
-
-            // Draw multiple sub-arcs for thick "bundle" effect
-            int num_strands = 2 + static_cast<int>(4 * strength);
-            for (int s = 0; s < num_strands; ++s) {
-                double offset = (s - num_strands / 2.0) * 3.0;
-                double curve = 25.0 + 20.0 * strength + offset * 2.0;
-
-                int alpha = 100 + static_cast<int>(120 * strength);
-                // Accent colour with slight variation per strand
-                QColor col = import_col.lighter(100 + s * 4);
-                col.setAlpha(alpha);
-                p.setPen(QPen(col, 1.5));
-
-                QPainterPath path;
-                path.moveTo(px, py);
-                path.quadTo(mid_x + nx * curve, mid_y + ny * curve, cx, cy);
+            const double angle = 2.0 * M_PI * i / n - M_PI / 2.0;
+            const QPointF centre(cx, cy);
+            const QPointF edge(cx + radius * std::cos(angle), cy + radius * std::sin(angle));
+            const QPointF normal(-std::sin(angle), std::cos(angle));
+            const QPointF mid = (centre + edge) / 2.0;
+            auto arc = [&](double usd_millions, double side, const QColor& colour) {
+                if (!(usd_millions > 0.0)) // none reported: no line
+                    return;
+                QPainterPath path(edge);
+                path.quadTo(mid + normal * side * 40.0, centre);
+                p.setPen(flow_pen(usd_millions, colour));
                 p.drawPath(path);
-            }
-        }
-
-        // ── Export arcs (reporter → partner) — magenta/purple bundles (top 5) ─
-        for (int i = std::min(5, n) - 1; i >= 0; --i) {
-            double angle = 2.0 * M_PI * i / n - M_PI / 2.0;
-            int px = cx + static_cast<int>(radius * std::cos(angle));
-            int py = cy + static_cast<int>(radius * std::sin(angle));
-
-            double mid_x = (cx + px) / 2.0;
-            double mid_y = (cy + py) / 2.0;
-            double dx = px - cx;
-            double dy = py - cy;
-            double len = std::sqrt(dx * dx + dy * dy);
-            if (len < 1.0)
-                continue;
-            double nx = -dy / len;
-            double ny = dx / len;
-
-            double strength = partners_[i].exports / max_val;
-
-            int num_strands = 2 + static_cast<int>(4 * strength);
-            for (int s = 0; s < num_strands; ++s) {
-                double offset = (s - num_strands / 2.0) * 3.0;
-                double curve = -(25.0 + 20.0 * strength + offset * 2.0);
-
-                int alpha = 100 + static_cast<int>(130 * strength);
-                // Export colour, a touch lighter for weaker flows and per strand
-                QColor col = export_col.lighter(100 + static_cast<int>(15 * (1.0 - strength)) + s * 3);
-                col.setAlpha(alpha);
-                p.setPen(QPen(col, 1.5));
-
-                QPainterPath path;
-                path.moveTo(cx, cy);
-                path.quadTo(mid_x + nx * curve, mid_y + ny * curve, px, py);
-                p.drawPath(path);
-            }
+            };
+            arc(partners_[i].exports, -1.0, export_col);
+            arc(partners_[i].imports, 1.0, import_col);
         }
 
         // ── Country nodes — small gray rectangles at circle edge ─────────────
@@ -396,50 +390,35 @@ class TradeFlowChordWidget : public QWidget {
         p.setPen(QColor(ui::colors::AMBER()));
         p.drawText(us_rect, Qt::AlignCenter, center_label_);
 
-        // ── Scale axis labels (values are USD millions → shown in $B) ────────
+        // ── Key (bottom-left): the two colours, and what a width stands for ──
         const QFont sf = ui::fonts::font(-4);
         const QFontMetrics sfm(sf);
         p.setFont(sf);
-        p.setPen(QColor(ui::colors::TEXT_DIM()));
-
-        // Import scale — above center
-        int sx = cx - 50;
-        int sy = cy - radius / 5;
-        const int tick_step = std::max(26, sfm.horizontalAdvance(QStringLiteral("000.0B")) + 4);
-        p.drawText(sx, sy - 2, QCoreApplication::translate("TradeFlowChordWidget", "Imports ($B)"));
-        for (int i = 0; i <= 4; ++i) {
-            const double billions = max_val * i / 4.0 / 1000.0;
-            int tx = sx + i * tick_step;
-            p.drawText(tx, sy + std::max(10, sfm.ascent() + 2),
-                       QString("%1B").arg(billions, 0, 'f', billions < 10.0 ? 1 : 0));
+        const int row_h = std::max(static_cast<int>(kWidestArc), sfm.height()) + 4;
+        const int base = h - 8 - row_h / 2; // middle of the lower row
+        auto sample = [&](int x, int y, double usd_millions, const QColor& colour, const QString& text) {
+            constexpr int kSample = 22;
+            p.setPen(flow_pen(usd_millions, colour));
+            p.drawLine(QPointF(x, y), QPointF(x + kSample, y));
+            p.setPen(QColor(ui::colors::TEXT_SECONDARY()));
+            p.drawText(x + kSample + 5, y + sfm.ascent() / 2 - 1, text);
+            return x + kSample + 5 + sfm.horizontalAdvance(text) + 12; // where the next one starts
+        };
+        int x = sample(10, base - row_h, max_val * 0.5, import_col,
+                       QCoreApplication::translate("TradeFlowChordWidget", "Imports"));
+        sample(x, base - row_h, max_val * 0.5, export_col,
+               QCoreApplication::translate("TradeFlowChordWidget", "Exports"));
+        x = 10;
+        for (const double share : {0.1, 0.5, 1.0}) {
+            const double billions = max_val * share / 1000.0;
+            x = sample(x, base, max_val * share, QColor(ui::colors::TEXT_SECONDARY()),
+                       QStringLiteral("$%1B").arg(QLocale().toString(billions, 'f', billions < 10.0 ? 1 : 0)));
         }
-
-        // Export scale — below center
-        sy = cy + radius / 5;
-        p.drawText(sx, sy + std::max(14, sfm.height() + 2), QCoreApplication::translate("TradeFlowChordWidget", "Exports ($B)"));
-
-        // ── Color legend bar (bottom-left): page background → import colour ──
-        const int bar_w = std::max(90, 3 * (sfm.horizontalAdvance(QStringLiteral("000.0B")) + 6));
-        int bx = 10;
-        int by = h - 18;
-        const QColor bar_lo(ui::colors::BG_BASE());
-        for (int i = 0; i < bar_w; ++i) {
-            const double t = static_cast<double>(i) / bar_w;
-            p.fillRect(bx + i, by, 1, 8,
-                       QColor::fromRgbF(bar_lo.redF() + (import_col.redF() - bar_lo.redF()) * t,
-                                        bar_lo.greenF() + (import_col.greenF() - bar_lo.greenF()) * t,
-                                        bar_lo.blueF() + (import_col.blueF() - bar_lo.blueF()) * t));
-        }
-        p.setPen(QColor(ui::colors::TEXT_SECONDARY()));
-        double lo = max_val * 0.1;
-        double mid = max_val * 0.5;
-        double hi = max_val;
-        p.drawText(bx, by - 2, QString("%1B").arg(lo / 1000.0, 0, 'f', 1));
-        p.drawText(bx + bar_w * 38 / 90, by - 2, QString("%1B").arg(mid / 1000.0, 0, 'f', 1));
-        p.drawText(bx + bar_w * 72 / 90, by - 2, QString("%1B").arg(hi / 1000.0, 0, 'f', 1));
     }
 
   private:
+    static constexpr double kWidestArc = 14.0; ///< px of the largest flow on screen
+
     QVector<TradePartner> partners_;
     QString center_label_;
     QString note_;
@@ -456,19 +435,24 @@ QWidget* TradeVizScreen::build_tab_bar() {
     // One sheet for the whole bar (P7). The first rule is the bar's original bare declaration
     // block written as a selector rule (it applied to the bar and every descendant); the rest
     // style the function-number labels, the view label and the Export button by object name.
-    bar->setStyleSheet(
-        QString("#tvTabBar, #tvTabBar * { background: %1; border-bottom: 1px solid %2; }"
-                "QLabel#tvTabNum { color: %3; font-size: " + fincept::ui::fonts::px(-3) + "px; background: transparent;"
-                " }"
-                "QLabel#tvTabName { color: %4; font-size: " + fincept::ui::fonts::px(-1) + "px; font-weight: bold; background: transparent;"
-                " }"
-                "QPushButton#tvTabExport { color: %4; font-size: " + fincept::ui::fonts::px(-1) + "px; font-weight: bold;"
-                " background: transparent; border: none; padding: 0;"
-                " }"
-                "QPushButton#tvTabExport:hover { color: %5; }"
-                "QPushButton#tvTabExport:disabled { color: %6; }")
-            .arg(ui::colors::BG_BASE(), ui::colors::BORDER_BRIGHT(), ui::colors::TEXT_SECONDARY(),
-                 ui::colors::TEXT_PRIMARY(), ui::colors::AMBER(), ui::colors::TEXT_DIM()));
+    bar->setStyleSheet(QString("#tvTabBar, #tvTabBar * { background: %1; border-bottom: 1px solid %2; }"
+                               "QLabel#tvTabNum { color: %3; font-size: " +
+                               fincept::ui::fonts::px(-3) +
+                               "px; background: transparent;"
+                               " }"
+                               "QLabel#tvTabName { color: %4; font-size: " +
+                               fincept::ui::fonts::px(-1) +
+                               "px; font-weight: bold; background: transparent;"
+                               " }"
+                               "QPushButton#tvTabExport { color: %4; font-size: " +
+                               fincept::ui::fonts::px(-1) +
+                               "px; font-weight: bold;"
+                               " background: transparent; border: none; padding: 0;"
+                               " }"
+                               "QPushButton#tvTabExport:hover, QPushButton#tvTabExport:checked { color: %5; }"
+                               "QPushButton#tvTabExport:disabled { color: %6; }")
+                           .arg(ui::colors::BG_BASE(), ui::colors::BORDER_BRIGHT(), ui::colors::TEXT_SECONDARY(),
+                                ui::colors::TEXT_PRIMARY(), ui::colors::AMBER(), ui::colors::TEXT_DIM()));
     bar->setMinimumHeight(28);
     auto* hl = new QHBoxLayout(bar);
     hl->setContentsMargins(0, 0, 0, 0);
@@ -513,6 +497,19 @@ QWidget* TradeVizScreen::build_tab_bar() {
         bl->addWidget(export_btn_);
     }
 
+    // 23) Dependence — the same dataset, read for how much hangs on few partners.
+    {
+        auto* bl = make_cell("23)");
+        dependence_btn_ = new QPushButton(tr("Dependence"));
+        dependence_btn_->setObjectName(QStringLiteral("tvTabExport"));
+        dependence_btn_->setFlat(true);
+        dependence_btn_->setCheckable(true);
+        dependence_btn_->setCursor(Qt::PointingHandCursor);
+        dependence_btn_->setToolTip(tr("How dependent this country is on few partners"));
+        connect(dependence_btn_, &QPushButton::toggled, this, [this](bool on) { views_->setCurrentIndex(on ? 1 : 0); });
+        bl->addWidget(dependence_btn_);
+    }
+
     hl->addStretch();
 
     // Right side: "Trade Flow" title
@@ -538,12 +535,12 @@ QWidget* TradeVizScreen::build_filter_bar() {
     hl->setContentsMargins(10, 0, 10, 0);
     hl->setSpacing(10);
 
-    // Country selector — items are country data names (selector keys), not translated.
+    // Country selector — the selection is read by index (kTvReporters), never by text.
     country_combo_ = new QComboBox;
     country_combo_->setStyleSheet(combo_ss());
     for (const TvReporter& reporter : kTvReporters)
-        country_combo_->addItem(QString::fromLatin1(reporter.name));
-    country_combo_->setCurrentIndex(0);
+        country_combo_->addItem(i18n::catalog_text(QString::fromLatin1(reporter.name)));
+    country_combo_->setCurrentIndex(tv_home_reporter());
     hl->addWidget(country_combo_);
 
     // Browse button
@@ -638,7 +635,7 @@ QWidget* TradeVizScreen::build_filter_bar() {
     hl->addStretch();
 
     // Clock
-    clock_label_ = new QLabel(QDateTime::currentDateTime().toString("HH:mm:ss"));
+    clock_label_ = new QLabel(ui::formatting::time(QDateTime::currentDateTime(), true));
     clock_label_->setStyleSheet(QString("color: %1; font-size: " + fincept::ui::fonts::px(-3) + "px; background: transparent;"
                                         "")
                                     .arg(ui::colors::TEXT_SECONDARY()));
@@ -673,7 +670,7 @@ QWidget* TradeVizScreen::build_partner_table() {
     vl->setSpacing(0);
 
     // Provenance above the table too: the chord's note is easy to miss, and the
-    // static snapshot's numbers must never read as live data in the table.
+    // copy kept in the app must never read as live data in the table.
     source_note_ = new QLabel(panel);
     source_note_->setObjectName(QStringLiteral("tvSourceNote"));
     source_note_->setWordWrap(true);
@@ -714,15 +711,15 @@ QWidget* TradeVizScreen::build_partner_table() {
 
 void TradeVizScreen::show_message(const QString& note, const QString& message) {
     partners_.clear();
-    illustrative_ = false;
+    stored_copy_ = false;
     dataset_note_ = note;
     empty_message_ = message;
     rebuild_views();
 }
 
-void TradeVizScreen::set_dataset(const QVector<TradePartner>& all, const QString& note, bool illustrative) {
+void TradeVizScreen::set_dataset(const QVector<TradePartner>& all, const QString& note, bool stored_copy) {
     partners_ = all;
-    illustrative_ = illustrative;
+    stored_copy_ = stored_copy;
     dataset_note_ = note;
     empty_message_.clear();
     rebuild_views();
@@ -750,7 +747,7 @@ void TradeVizScreen::rebuild_views() {
         rank->setFont(ui::fonts::font(1));
         partner_table_->setItem(i, 0, rank);
 
-        auto* name = new QTableWidgetItem(partner.name);
+        auto* name = new QTableWidgetItem(i18n::catalog_text(partner.name));
         name->setForeground(QColor(ui::colors::CYAN()));
         name->setFont(ui::fonts::font(2, QFont::Bold));
         name->setToolTip(partner.code);
@@ -773,15 +770,14 @@ void TradeVizScreen::rebuild_views() {
     partner_table_->setUpdatesEnabled(true);
 
     if (export_btn_) {
-        export_btn_->setEnabled(!shown_.isEmpty() && !illustrative_);
-        export_btn_->setToolTip(illustrative_ ? tr("Export is disabled for the illustrative static snapshot — "
-                                                   "load live UN Comtrade data first")
-                                              : tr("Save the partner table as a CSV file"));
+        export_btn_->setEnabled(!shown_.isEmpty() && !stored_copy_);
+        export_btn_->setToolTip(stored_copy_ ? tr("Export is disabled for the copy kept in the app — "
+                                                  "load UN Comtrade's data first")
+                                             : tr("Save the partner table as a CSV file"));
     }
     if (source_note_) {
-        source_note_->setText(illustrative_ ? tr("ILLUSTRATIVE — not live data. %1").arg(dataset_note_)
-                                            : dataset_note_);
-        source_note_->setProperty("illustrative", illustrative_);
+        source_note_->setText(stored_copy_ ? tr("NOT LIVE. %1").arg(dataset_note_) : dataset_note_);
+        source_note_->setProperty("storedCopy", stored_copy_);
         source_note_->style()->unpolish(source_note_);
         source_note_->style()->polish(source_note_);
     }
@@ -792,21 +788,41 @@ void TradeVizScreen::rebuild_views() {
                                                                     : QString();
         chord->set_data(shown_, label, dataset_note_, empty_message_);
     }
+    feed_dependence();
 }
 
-void TradeVizScreen::show_static_fallback(const QString& why) {
+void TradeVizScreen::feed_dependence() {
+    if (!dependence_)
+        return;
+    if (partners_.isEmpty() || stored_copy_) {
+        dependence_->set_unavailable(
+            stored_copy_ ? tr("The copy kept in the app has only the largest partners; shares need all of them.")
+                         : empty_message_);
+        return;
+    }
+    if (shown_key_.isEmpty())
+        return; // another country or year is loading, and the boxes already name that one
+    QVector<services::trade_flows::Partner> rows;
+    rows.reserve(partners_.size());
+    for (const TradePartner& p : partners_)
+        rows.append({i18n::catalog_text(p.name), p.code, p.imports, p.exports});
+    dependence_->set_data(country_combo_->currentText(), shown_key_.section(QLatin1Char('_'), 1).toInt(), rows);
+}
+
+void TradeVizScreen::show_stored_copy(const QString& why) {
     QVector<TradePartner> rows;
-    rows.reserve(static_cast<qsizetype>(sizeof(kTvStaticUs2024) / sizeof(kTvStaticUs2024[0])));
-    for (const TvStaticRow& r : kTvStaticUs2024) {
+    rows.reserve(static_cast<qsizetype>(sizeof(kTvStoredUs2024) / sizeof(kTvStoredUs2024[0])));
+    for (const TvStoredRow& r : kTvStoredUs2024) {
         TradePartner partner;
         partner.name = QString::fromLatin1(r.name);
-        partner.code = QString::fromLatin1(r.abbrev);
+        partner.code = QString::fromLatin1(r.code);
         partner.imports = r.imports;
         partner.exports = r.exports;
         rows.append(partner);
     }
-    set_dataset(rows, tr("Illustrative — US bilateral trade, 2024 estimates (static). %1").arg(why),
-                /*illustrative=*/true);
+    set_dataset(rows,
+                tr("US goods trade 2024, USD millions, UN Comtrade as of 28 Dec 2026 (kept in the app). %1").arg(why),
+                /*stored_copy=*/true);
 }
 
 // ============================================================================
@@ -931,9 +947,9 @@ void TradeVizScreen::on_econ_result(const QString& request_id, const services::E
     if (!result.success) {
         cancel_fetch(); // ends the load (the other flow is stopped / ignored) and frees the gate
         LOG_WARN("TradeViz", QString("UN Comtrade fetch failed for %1: %2").arg(key, result.error));
-        // Offline / rate-limited: the only offline data we have is the US snapshot.
+        // Offline / rate-limited: the only data kept in the app is the US copy.
         if (key == QStringLiteral("842_2024")) {
-            show_static_fallback(tr("(live data unavailable: %1)").arg(result.error));
+            show_stored_copy(tr("(UN Comtrade could not be reached: %1)").arg(result.error));
             body_stack_->setCurrentIndex(0);
             return;
         }
@@ -967,16 +983,18 @@ void TradeVizScreen::on_econ_result(const QString& request_id, const services::E
     }
     shown_key_ = key;
     const QDateTime at = result.fetched_at.isValid() ? result.fetched_at : QDateTime::currentDateTimeUtc();
-    set_dataset(all, tr("%1 · goods, USD millions · %2%3")
-                         .arg(title, ui::AutoLoadPane::as_of_text(at.toLocalTime()),
-                              result.from_cache ? tr(" (cached)") : QString()));
+    set_dataset(all,
+                tr("%1 · goods, USD millions · %2%3")
+                    .arg(title, ui::AutoLoadPane::as_of_text(at), result.from_cache ? tr(" (cached)") : QString()));
     body_stack_->setCurrentIndex(0);
 }
 
 void TradeVizScreen::export_csv() {
-    if (shown_.isEmpty() || illustrative_)
+    if (shown_.isEmpty() || stored_copy_)
         return;
-    const QString country = country_combo_ ? country_combo_->currentText() : QString();
+    const int reporter = country_combo_ ? country_combo_->currentIndex() : -1;
+    const QString country =
+        reporter >= 0 && reporter < kTvReporterCount ? QString::fromLatin1(kTvReporters[reporter].name) : QString();
     const QString year = year_combo_ ? year_combo_->currentText() : QString();
     QString suggested = QStringLiteral("trade_partners_%1_%2.csv").arg(country, year);
     suggested.replace(QLatin1Char(' '), QLatin1Char('_'));
@@ -1017,7 +1035,7 @@ void TradeVizScreen::export_csv() {
 
 void TradeVizScreen::update_clock() {
     if (clock_label_) {
-        clock_label_->setText(QDateTime::currentDateTime().toString("HH:mm:ss"));
+        clock_label_->setText(ui::formatting::time(QDateTime::currentDateTime(), true));
     }
 }
 
@@ -1076,12 +1094,14 @@ TradeVizScreen::TradeVizScreen(QWidget* parent) : QWidget(parent) {
 
 void TradeVizScreen::setup_ui() {
     setObjectName("tradeVizScreen");
-    setStyleSheet(QString("QWidget#tradeVizScreen { background: %1; }"
-                          "QLabel#tvSourceNote { color: %2; background: %1; font-size: " + fincept::ui::fonts::px(-3) + "px; padding: 4px 10px;"
-                          " border-bottom: 1px solid %3; }"
-                          "QLabel#tvSourceNote[illustrative=\"true\"] { color: %4; font-weight: bold; }")
-                      .arg(ui::colors::BG_BASE(), ui::colors::TEXT_SECONDARY(), ui::colors::BORDER_DIM(),
-                           ui::colors::WARNING()));
+    setStyleSheet(
+        QString("QWidget#tradeVizScreen { background: %1; }"
+                "QLabel#tvSourceNote { color: %2; background: %1; font-size: " +
+                fincept::ui::fonts::px(-3) +
+                "px; padding: 4px 10px;"
+                " border-bottom: 1px solid %3; }"
+                "QLabel#tvSourceNote[storedCopy=\"true\"] { color: %4; font-weight: bold; }")
+            .arg(ui::colors::BG_BASE(), ui::colors::TEXT_SECONDARY(), ui::colors::BORDER_DIM(), ui::colors::WARNING()));
 
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(0, 0, 0, 0);
@@ -1106,7 +1126,11 @@ void TradeVizScreen::setup_ui() {
     splitter->addWidget(build_partner_table());
     splitter->setStretchFactor(0, 3);
     splitter->setStretchFactor(1, 2);
-    body_stack_->addWidget(splitter); // 0
+    views_ = new QStackedWidget(body_stack_);
+    views_->addWidget(splitter);
+    dependence_ = new TradeDependencePanel(views_);
+    views_->addWidget(dependence_);
+    body_stack_->addWidget(views_); // 0
 
     // 1 — while a country / year loads: the shape of the chord + ranking that is coming.
     loading_ = new ui::LoadingSkeleton(ui::LoadingSkeleton::Shape::Result, body_stack_);
@@ -1148,6 +1172,10 @@ void TradeVizScreen::retranslateUi() {
         export_btn_->setText(tr("Export"));
         export_btn_->setToolTip(tr("Save the partner table as a CSV file"));
     }
+    if (dependence_btn_) {
+        dependence_btn_->setText(tr("Dependence"));
+        dependence_btn_->setToolTip(tr("How dependent this country is on few partners"));
+    }
     if (prev_year_btn_)
         prev_year_btn_->setToolTip(tr("Previous year"));
     if (next_year_btn_)
@@ -1162,6 +1190,8 @@ void TradeVizScreen::retranslateUi() {
         period_caption_->setText(tr("Periodicity"));
 
     // Combo option labels — re-set by index (selection index drives logic, not text).
+    for (int i = 0; country_combo_ && i < country_combo_->count() && i < kTvReporterCount; ++i)
+        country_combo_->setItemText(i, i18n::catalog_text(QString::fromLatin1(kTvReporters[i].name)));
     if (order_combo_ && order_combo_->count() >= 5) {
         order_combo_->setItemText(0, tr("Total Trade"));
         order_combo_->setItemText(1, tr("Imports"));
@@ -1182,9 +1212,9 @@ void TradeVizScreen::retranslateUi() {
         partner_table_->setHorizontalHeaderLabels({QString(), tr("Trading Partner"), tr("Total ($M)"),
                                                    tr("Imports ($M)"), tr("Exports ($M)"), tr("Balance ($M)")});
 
-    // Chord diagram draws translatable axis labels in paintEvent — force a repaint.
-    if (chord_widget_)
-        chord_widget_->update();
+    // Partner names and the chord's labels.
+    if (partner_table_)
+        rebuild_views();
 }
 
 // ── IStatefulScreen ──────────────────────────────────────────────────────────
@@ -1274,9 +1304,10 @@ QList<command::CommandItem> tv_command_rows() {
     for (const TvReporter& r : kTvReporters) {
         const QString name = QString::fromLatin1(r.name);
         out.append(rows::section(QStringLiteral("trade_viz"), QStringLiteral("country:") + QString::fromLatin1(r.label),
-                                 TradeVizScreen::tr("Trade flows: %1").arg(name),
-                                 {name, QString::fromLatin1(r.label), QStringLiteral("trade partners"),
-                                  QStringLiteral("imports"), QStringLiteral("exports"), QStringLiteral("comtrade")},
+                                 TradeVizScreen::tr("Trade flows: %1").arg(i18n::catalog_text(name)),
+                                 {name, i18n::catalog_text(name), QString::fromLatin1(r.label),
+                                  QStringLiteral("trade partners"), QStringLiteral("imports"),
+                                  QStringLiteral("exports"), QStringLiteral("comtrade")},
                                  where));
     }
     return out;

@@ -2,6 +2,14 @@
 Metals Prices Data Fetcher
 Gold, silver, platinum, palladium, and copper real-time and historical prices
 via the Metals.dev API.
+
+Commands (without dates: yesterday, or the last 30 days, the longest span Metals.dev gives):
+  latest [currencies=USD] [metals=gold,silver,platinum,palladium]
+  historical [date] [currencies=USD] [metals=gold,silver]
+  timeframe [start] [end] [currencies=USD] [metals=gold]
+  convert [from_metal=gold] [to_currency=USD] [amount=1]
+  metals
+  currencies
 """
 import sys
 import json
@@ -111,6 +119,11 @@ def get_supported_currencies() -> Any:
     return _make_request("currencies", {})
 
 
+def _arg(args, index, default=None):
+    """One argument; the default when it is missing or empty."""
+    return args[index] if len(args) > index and args[index] else default
+
+
 def main(args=None):
     if args is None:
         args = sys.argv[1:]
@@ -125,15 +138,15 @@ def main(args=None):
         metals = args[2] if len(args) > 2 else "gold,silver,platinum,palladium"
         result = get_latest(currencies, metals)
     elif command == "historical":
-        date = args[1] if len(args) > 1 else "2024-01-01"
-        currencies = args[2] if len(args) > 2 else "USD"
-        metals = args[3] if len(args) > 3 else "gold,silver"
+        date = _arg(args, 1, fc.ago(days=1))
+        currencies = _arg(args, 2, "USD")
+        metals = _arg(args, 3, "gold,silver")
         result = get_historical(date, currencies, metals)
     elif command == "timeframe":
-        start = args[1] if len(args) > 1 else "2024-12-01"
-        end = args[2] if len(args) > 2 else "2024-12-31"
-        currencies = args[3] if len(args) > 3 else "USD"
-        metals = args[4] if len(args) > 4 else "gold"
+        start = _arg(args, 1, fc.ago(days=29))
+        end = _arg(args, 2, fc.ago())
+        currencies = _arg(args, 3, "USD")
+        metals = _arg(args, 4, "gold")
         result = get_timeframe(start, end, currencies, metals)
     elif command == "convert":
         from_metal = args[1] if len(args) > 1 else "gold"

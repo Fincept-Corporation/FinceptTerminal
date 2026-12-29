@@ -1,101 +1,64 @@
-> [!IMPORTANT]
-> ## 🔒 Fincept Terminal **Enterprise** — 私有版本现已推出。
-> 实时数据 · 多智能体 AI 研究 · 实时券商、回测与算法执行 · 优先支持 ·
-> 股票研究 · 投资组合管理 · 金融工作流 · 量化研究实验室 · 海事 · 地缘政治
->
-> | 方案 | 价格 |
-> |:--|:--:|
-> | **Exclusive** | **15 美元** /用户/月 |
-> | **Exclusive+** | **30 美元** /用户/月 |
-> | **Exclusive Pro** ⭐ 最受欢迎 | **45 美元** /用户/月 |
->
-> [![获取 Enterprise →](https://img.shields.io/badge/%E8%8E%B7%E5%8F%96_Enterprise_%E2%86%92-C06524?style=for-the-badge)](https://finceptterminal.ai/enterprise/signup) &nbsp; [![比较方案](https://img.shields.io/badge/%E6%AF%94%E8%BE%83%E6%96%B9%E6%A1%88-1F2328?style=for-the-badge)](https://finceptterminal.ai/pricing)
->
-> <sub>无年度绑定，随时取消 · 本开源仓库继续以 AGPL-3.0 免费提供</sub>
+# Fincept Terminal：彭博终端的免费开源替代品
 
-# Fincept Terminal
+**Fincept Terminal** 是一款免费开源的金融终端，支持 Windows、macOS 和 Linux。一个桌面应用就能完成股票分析、AI 研究、策略回测、模拟交易和实盘交易、期权定价、投资组合风险管理，还能查经济数据。
 
-<div align="center">
+[**下载**](https://github.com/Fincept-Corporation/FinceptTerminal/releases/latest) · [安装指南](../guides/install-fincept-terminal-windows-mac-linux.md) · [Enterprise](https://finceptterminal.ai/enterprise) · [Discord](https://discord.gg/ae87a8ygbN) · [English](../../README.md)
 
-[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-C06524)](https://github.com/Fincept-Corporation/FinceptTerminal/blob/main/LICENSE)
-[![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus)](https://isocpp.org/)
-[![Qt6](https://img.shields.io/badge/Qt-6-41CD52?logo=qt&logoColor=white)](https://www.qt.io/)
-[![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+![开源股票分析软件 Fincept Terminal 的仪表盘界面](../../images/Dashboard.png)
 
-### **唯一的上限是你的思考，而不是数据。**
+## 它能做什么
 
-面向机构级金融分析、AI 自动化与无限数据接入的前沿金融智能平台。
-
-[📥 下载](https://github.com/Fincept-Corporation/FinceptTerminal/releases) · [🏢 Enterprise](https://finceptterminal.ai/enterprise) · [💳 价格](https://finceptterminal.ai/pricing) · [📖 手册](https://finceptterminal.ai/manual) · [💬 Discord](https://discord.gg/ae87a8ygbN)
-
-https://github.com/user-attachments/assets/f8fbabf2-400b-4d66-9e9c-565c8bda5a50
-
-</div>
-
----
-
-## 关于
-
-**Fincept Terminal** 是一款用于金融研究的原生 C++20 桌面终端 —— Qt6 界面、内嵌 Python 3.11 分析引擎、单一二进制文件，不依赖 Electron。它是一个开源研究项目，也是封闭付费金融终端的免费替代方案。
-
-两个版本运行在同一数据内核之上。**[Enterprise](https://finceptterminal.ai/enterprise)** 是团队日常开发的私有闭源版本，面向基金、家族办公室和研究部门。**本仓库**是免费的 AGPL-3.0 版本 —— 学习、个人使用、学术研究 —— 每月发布一次。
-
-如果你是学生、爱好者或学术研究者，用开源版。如果你是机构，或者靠终端赚钱，用 Enterprise：AGPL 的传染性条款不适用，而开源版的真实成本是你自己的数据与 LLM 账单，按 token 计费且没有上限。
-
-| | 开源版 | **Enterprise** |
+| 任务 | 包含功能 | 指南 |
 |---|---|---|
-| **许可证** | AGPL-3.0 —— 强传染性 | 专有 —— 无 copyleft 义务 |
-| **成本** | 免费，另加自付的数据与 LLM 账单 | 每用户每月 **15 / 30 / 45 美元** |
-| **数据** | 在你的设备上获取，来自你自己的数据源和密钥 | 专有数据集、更长历史、时点数据 |
-| **AI** | 自备 LLM 密钥 | 含 400–5,000 积分 · 多智能体研究 · 私有数据室 |
-| **交易** | 模拟交易 + 通过你的券商实盘交易 | 托管实时路由、执行分析、优先 SLA |
-| **管控** | — | SSO/SAML、审计日志、RBAC、SLA 保障支持 |
+| 股票分析 | 公司财务数据、DCF 估值、选股器、图表、新闻 | [Bloomberg Terminal alternative](../guides/bloomberg-terminal-alternative.md) |
+| AI 股票分析 | 37 个 AI 智能体、对话、使用自己的大模型密钥或通过 Ollama 运行本地模型 | [AI stock analysis](../guides/ai-stock-analysis-agents.md) |
+| 量化交易 | 无需写代码的策略生成器、扫描器、券商 API | [Algo trading software](../guides/algorithmic-trading-software-broker-api.md) |
+| 回测与模拟交易 | 五个回测引擎、滚动前推检验、蒙特卡罗模拟、虚拟账户 | [Backtesting software](../guides/backtesting-paper-trading-software.md) |
+| 期权与投资组合 | 期权定价、希腊字母、波动率曲面、VaR、组合优化 | [Options pricing and DCF](../guides/options-pricing-dcf-portfolio-optimization.md) |
+| 加密货币 | 14 家交易所、订单簿、Polymarket 和 Kalshi | [Crypto trading terminal](../guides/crypto-trading-terminal-prediction-markets.md) |
+| 行情与经济数据 | 204 个数据连接器，其中 145 个不需要 API 密钥 | [Stock data](../guides/free-stock-market-data-api-python.md) · [Economic data](../guides/free-economic-data-api-fred-imf-world-bank.md) |
+| Claude Code、Codex、Cursor | 内置 MCP 服务器，运行在你自己的电脑上 | [MCP server](../guides/mcp-server-stock-market-data.md) |
 
-[**了解 Enterprise →**](https://finceptterminal.ai/enterprise) · [完整对比](https://finceptterminal.ai/comparison) · [价格](https://finceptterminal.ai/pricing) · [常见问题](https://finceptterminal.ai/faq)
+<sub>以上指南均为英文。</sub>
 
----
+## 用它研究 A股和港股
 
-## Enterprise
-
-六大业务台、41 个模块 —— 智能体研究、量化实验室与回测、深度基本面研究、市场与执行、宏观与全球情报，以及你的专属工作区。全部收录于一本 [700 页手册](https://finceptterminal.ai/manual)。
-
-| | **Exclusive** | **Exclusive+** | **Exclusive Pro** ★ |
-|---|---|---|---|
-| | **15 美元**/用户/月 | **30 美元**/用户/月 | **45 美元**/用户/月 |
-| AI 积分 / 月 | 400 | 2,000 | 5,000 |
-| 深度研究 + 智能体团队 | — | ✓ | ✓ |
-| 实时交易 + 算法 | — | — | ✓ |
-
-按月付费、无年度绑定、无最低席位数 —— 折合**每用户每年 180–540 美元**，而一个彭博终端席位约为 27,000 美元。按季付费与高校条款见[价格页面](https://finceptterminal.ai/pricing)。没有议价报价，也没有单独出售的商业许可证。
-
-Enterprise 需要独立账号 —— 免费 Fincept 账号无法登录。
-
-[**创建账号**](https://finceptterminal.ai/enterprise/signup) · [**预约演示**](https://calendly.com/nikultilak/fincept-terminal-demo)
-
----
+- 股票代码：上海加 `.SS`（如 `600519.SS`），深圳加 `.SZ`，香港加 `.HK`（如 `0700.HK`）。
+- 内置 AkShare 和 BaoStock 脚本，可获取 A股、基金、期货和宏观数据。详见 [AkShare A股数据指南](../guides/china-a-share-data-akshare.md)。
+- 目前没有接入任何 A股券商。研究、回测和模拟交易（用虚拟资金练习）可以正常使用。
+- 在中国大陆可能无法访问 Yahoo Finance。
 
 ## 安装
 
-**Windows x64**、**Linux x64**（`.run` / `.deb` / `.rpm`）与 **macOS（Apple 芯片）**的安装包见 [Releases 页面](https://github.com/Fincept-Corporation/FinceptTerminal/releases/latest)。
+| 系统 | 安装文件 |
+|---|---|
+| Windows 10 / 11（x64） | `.exe` |
+| macOS（Apple 芯片） | `.dmg` |
+| Ubuntu 22.04+、Debian 12+ | `.deb` |
+| 其他 Linux 发行版 | Flatpak |
 
-**从源码构建** —— Linux/macOS：`git clone … && ./setup.sh`。Windows、手动构建、锁定的工具链（**CMake 3.27.7 · Ninja 1.11.1 · Qt 6.8.3 · Python 3.11.9**）与故障排查见 **[docs/GETTING_STARTED.md](../GETTING_STARTED.md)**。版本已锁定，更新或更旧的版本均不受支持。
+所有安装文件都在 [Releases 页面](https://github.com/Fincept-Corporation/FinceptTerminal/releases/latest)。首次启动时，注册一个免费的 Fincept 账号并登录，应用会自动安装它自带的 Python。开发者如需从源码构建，请看 [GETTING_STARTED.md](../GETTING_STARTED.md)。
 
-> 在找 Enterprise 版本？它有面向 Windows、macOS 与 Linux 的独立签名安装包，需通过 Enterprise 账号登录获取 —— [在此获取](https://finceptterminal.ai/enterprise)。
+## 开源版还是 Enterprise？
 
----
+本仓库是免费的 AGPL-3.0 版本，适合学习、个人使用和学术研究，每月发布一次。[Fincept Terminal Enterprise](https://finceptterminal.ai/enterprise) 是面向机构和专业人士的私有版本，提供自有数据、AI 积分和优先支持。最新价格见[价格页面](https://finceptterminal.ai/pricing)。
 
-## 开源版包含什么
+## 常见问题
 
-- **分析** —— DCF、组合优化、VaR/夏普比率、衍生品定价、固定收益、另类资产，外加 18 个模块的 QuantLib 套件
-- **AI** —— 覆盖交易员/投资人、经济与地缘政治的 37 个智能体；需自备密钥（OpenAI、Anthropic、Gemini、Groq、DeepSeek、OpenRouter、Ollama）
-- **数据** —— 100 多个连接器：FRED、IMF、世界银行、DBnomics、AkShare、Polygon、Kraken、Yahoo Finance、政府 API
-- **交易** —— 加密货币与股票行情、模拟交易引擎、16 家券商接入
-- **自动化** —— 可视化节点编辑器、MCP 工具、AI Quant Lab（机器学习、因子挖掘、强化学习）
-- **全球情报** —— 海运追踪、地缘政治分析、关系图谱
+**Fincept Terminal 免费吗？**
+免费。只有当你自己选择接入某些数据或 AI 服务时，才需要为这些服务付费。
 
-原生 C++20 · Qt6 · 内嵌 Python 3.11 · 单一二进制 · 无 Node.js、无浏览器运行时。
+**它是真正的彭博终端吗？**
+不是。它是一个独立项目，没有彭博的数据，也没有彭博的聊天功能，但可以用来做研究、分析和交易。
 
----
+**需要会编程吗？**
+不需要。如果你会 Python，可以添加自己的脚本。
+
+**它是开源量化交易平台吗？**
+是开源的。它带有无需写代码的策略生成器和五个回测引擎，可以当作量化交易软件和股票回测工具使用，但没有接入 A股券商。
+
+**能用它做 AI 炒股吗？**
+它提供 37 个 AI 智能体和对话功能，帮你做分析，可用自己的大模型密钥或本地模型。它没有接入 A股券商，A股部分只能做研究、回测和模拟交易。
 
 ## 数据从哪里来
 
@@ -105,53 +68,14 @@ Enterprise 需要独立账号 —— 免费 Fincept 账号无法登录。
 - **各来源的数据受其自身规则约束。** 交易所和券商通常只允许数据供你本人使用。公开展示或转给他人，通常需要获得交易所的许可（NSE 的数据需向 NSE Data & Analytics 申请）。Kite Connect 等券商 API 仅供个人使用。
 - **Fincept 账户功能**——登录、使用 Fincept 额度的 AI，以及（如你开启）同步你自己的自选列表和投资组合——会使用 Fincept 的服务器。
 
----
-
-## 本仓库的维护方式
-
-本仓库**将持续公开，不会被删除**。已经发布的内容会一直保留。
-
-现在改为**每月发布一次**，而非持续开发，因为团队的日常工作在 Enterprise 上。Issue 与 Pull Request 仍会审阅，修复按月度周期发布。安全问题请报告至 [support@fincept.in](mailto:support@fincept.in)。
-
----
-
-## 参与贡献
-
-欢迎提交新的数据连接器、AI 智能体、分析模块、C++ 界面与文档。
-
-[贡献指南](../CONTRIBUTING.md) · [C++ 指南](../CPP_CONTRIBUTOR_GUIDE.md) · [Python 指南](../PYTHON_CONTRIBUTOR_GUIDE.md) · [架构说明](../ARCHITECTURE.md) · [报告缺陷](https://github.com/Fincept-Corporation/FinceptTerminal/issues) · [提出需求](https://github.com/Fincept-Corporation/FinceptTerminal/discussions)
-
----
-
-## Fincept 的其他产品
-
-- **[Fincept Data API](https://docs.fincept.in)** —— 500 多个 REST 接口、423,000 多个标的、2,000 多个数据源。任何账号均含免费额度。
-- **[Quantcept](https://quantcept.io)** —— 面向市场的 AI 研究工作台：一手数据、回测、投资组合、文档与全天候监控。免费起步；Alpha 14 美元 / Apex 24 美元（30 天）。
-
----
-
 ## 许可证
 
-**AGPL-3.0-or-later** —— 全文见 [LICENSE](https://github.com/Fincept-Corporation/FinceptTerminal/blob/main/LICENSE)。
+**AGPL-3.0-or-later**，全文见 [LICENSE](https://github.com/Fincept-Corporation/FinceptTerminal/blob/main/LICENSE)。
 
 个人使用、学习与学术研究免费。AGPL-3.0 是**强传染性许可证，而非宽松许可证**：如果你分发修改过的版本，或将其作为他人可访问的服务运行，就必须以相同许可证公开你的修改。对大多数法务团队而言，讨论到这一条就结束了 —— 这也是企业选择 **[Enterprise](https://finceptterminal.ai/enterprise)** 的原因：它是专有软件，没有任何 copyleft 义务需要处理。不涉及分发的个人使用则没有任何义务。
 
-对于本仓库，Fincept 不再出售单独的商业或学术许可证。商业、企业与高校需求由 **[Fincept Terminal Enterprise](https://finceptterminal.ai/enterprise)** 按上述公开价格提供。
+对于本仓库，Fincept 不再出售单独的商业或学术许可证。商业、企业与高校需求由 **[Fincept Terminal Enterprise](https://finceptterminal.ai/enterprise)** 提供。
 
 **商标。** “Fincept”、“Fincept Terminal” 及 Fincept 标识均为 Fincept Corporation 的商标。在任何分叉、衍生、改名或商业产品中使用，均须事先获得书面许可。
 
-咨询：[support@fincept.in](mailto:support@fincept.in) · [服务条款](https://finceptterminal.ai/terms) · [隐私政策](https://finceptterminal.ai/privacy)
-
-© 2025–2026 Fincept Corporation. 保留所有权利。
-
----
-
-<div align="center">
-
-### **唯一的上限是你的思考，而不是数据。**
-
-⭐ **点星** · 🔄 **分享** · 🤝 **贡献**
-
-<sub>英文原版：<a href="../../README.md">README.md</a></sub>
-
-</div>
+<sub>Bloomberg 和 Bloomberg Terminal 是 Bloomberg Finance L.P. 的商标。Fincept 与 Bloomberg 无任何关联。本页内容不构成投资建议。 · 英文原版：[README.md](../../README.md)</sub>

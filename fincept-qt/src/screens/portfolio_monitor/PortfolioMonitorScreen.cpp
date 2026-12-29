@@ -3,7 +3,9 @@
 
 #include "core/events/EventBus.h"
 #include "core/logging/Logger.h"
+#include "screens/equity_trading/EquityTypes.h"
 #include "storage/repositories/SettingsRepository.h"
+#include "trading/BrokerRegistry.h"
 #include "trading/TradingTypes.h"
 #include "trading/UnifiedPortfolioService.h"
 #include "ui/formatting/FormatWidgets.h"
@@ -26,13 +28,13 @@
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QHideEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QScrollArea>
-#include <QHideEvent>
 #include <QShowEvent>
 #include <QSignalBlocker>
 #include <QSpinBox>
@@ -46,6 +48,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace fincept::screens {
 
@@ -65,21 +68,15 @@ enum Col { ColSymbol = 0, ColProduct, ColQty, ColAvg, ColLtp, ColPnl, ColPnlPct,
 /// transient DB error cannot demote a LIVE user to paper on disk.
 constexpr const char* kModePersistSuppressedProp = "fincept_mode_persist_suppressed";
 
-/// Currency of every amount and price on this screen: UnifiedPortfolioService merges
-/// only the broker accounts of one currency (no FX), and names it. Formatting follows
-/// the user's settings (FormatSettings) — it used to force Indian lakh grouping on
-/// everyone regardless of them.
-QString monitor_ccy() {
-    return UnifiedPortfolioService::aggregate_currency();
+/// Money in the row's currency; "—" while it is not known.
+QString fmt_money(double v, const QString& currency, bool signed_pfx = false) {
+    return signed_pfx ? ui::formatting::signed_money(v, currency) : ui::formatting::money(v, currency);
 }
 
-QString fmt_money(double v, bool signed_pfx = false) {
-    return signed_pfx ? ui::formatting::signed_money(v, monitor_ccy()) : ui::formatting::money(v, monitor_ccy());
-}
-
-/// A price (average cost, LTP, limit) in the instrument's own currency, at price precision.
-QString fmt_price(double v, const QString& symbol) {
-    return ui::formatting::price_with_symbol(v, ui::formatting::instrument_for_symbol(symbol, monitor_ccy()));
+/// A price as its exchange quotes it (pence in London), at price precision.
+QString fmt_price(double v, const AggRow& row) {
+    return ui::formatting::price_with_symbol(
+        v, ui::formatting::instrument_for_symbol(row.symbol, equity::exchange_currency(row.exchange, row.currency)));
 }
 
 /// P&L as a percentage of the cost, signed ("+1.23%"): the sign, not only the colour.
@@ -98,8 +95,12 @@ void set_pnl_cell(QTreeWidgetItem* item, int col, double pnl, const QString& tex
                                        : QColor(fincept::ui::colors::TEXT_SECONDARY()));
 }
 
-QString row_key(const QString& symbol, const QString& exchange) {
-    return symbol + QLatin1Char('|') + exchange;
+QString row_key(const AggRow& row) {
+    return row.symbol + QLatin1Char('|') + row.exchange + QLatin1Char('|') + row.currency;
+}
+
+double line_pct(const AggChild& c) {
+    return c.invested > 0 ? c.pnl / c.invested * 100.0 : std::numeric_limits<double>::quiet_NaN();
 }
 
 /// Side of the square float / dock button: 24px at the default font size, growing with it.
@@ -266,9 +267,7 @@ void PortfolioMonitorScreen::update_tree_state(bool holdings) {
                 spec.glyph = QStringLiteral("+");
                 spec.glyph_tone = ui::EmptyState::Tone::Accent;
                 spec.title = tr("No trading account");
-                spec.message = tr("Positions and holdings of every connected %1 broker account — paper trading "
-                                  "included — appear here.")
-                                   .arg(monitor_ccy());
+                spec.message = tr("Positions and holdings of all your broker accounts and paper books appear here.");
                 spec.primary = tr("OPEN ACCOUNTS");
                 break;
             case TreeState::Disconnected:
@@ -470,6 +469,11 @@ QWidget* PortfolioMonitorScreen::build_summary_bar() {
     sum_return_ = add_stat(tr("RETURN %"));
     sum_accounts_ = add_stat(tr("ACCOUNTS"));
 
+    sum_note_ = new QLabel;
+    sum_note_->setObjectName(QStringLiteral("pmToast"));
+    sum_note_->hide();
+    h->addWidget(sum_note_);
+
     h->addStretch(1);
 
     toast_ = new QLabel;
@@ -498,7 +502,9 @@ QWidget* PortfolioMonitorScreen::build_summary_bar() {
     connect(new_order, &QPushButton::clicked, this, &PortfolioMonitorScreen::on_new_order);
     connect(square_all, &QPushButton::clicked, this, [this]() {
         const auto ret = QMessageBox::question(this, tr("Square Off All"),
-                                               tr("Square off ALL intraday positions across EVERY connected account?"),
+                                               tr("Square off ALL open positions, overnight futures and options "
+                                                  "included, on EVERY account shown here?\n\nWhat is carried as "
+                                                  "delivery is not sold."),
                                                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
         if (ret == QMessageBox::Yes)
             UnifiedPortfolioService::instance().square_off_all_positions();
@@ -603,19 +609,18 @@ QTreeWidget* PortfolioMonitorScreen::make_tree(bool holdings, QWidget* parent) {
 void PortfolioMonitorScreen::fill_parent(QTreeWidgetItem* item, const AggRow& row, bool holdings) {
     item->setText(ColSymbol, row.exchange.isEmpty() ? row.symbol : QString("%1  ·  %2").arg(row.symbol, row.exchange));
     if (holdings) {
-        set_pnl_cell(item, ColProduct, row.day_pnl, fmt_money(row.day_pnl, true));
+        set_pnl_cell(item, ColProduct, row.day_pnl, fmt_money(row.day_pnl, row.currency, true));
         item->setToolTip(ColSymbol,
-                         tr("Invested %1   Current %2").arg(fmt_money(row.invested), fmt_money(row.current)));
+                         tr("Invested %1   Current %2")
+                             .arg(fmt_money(row.invested, row.currency), fmt_money(row.current, row.currency)));
     } else {
         item->setText(ColProduct, QString::number(row.children.size()) + tr(" acct"));
     }
     item->setText(ColQty, fmt_qty(row.total_qty));
-    item->setText(ColAvg, row.w_avg_price > 0 ? fmt_price(row.w_avg_price, row.symbol) : QStringLiteral("—"));
-    item->setText(ColLtp, row.ltp > 0 ? fmt_price(row.ltp, row.symbol) : QStringLiteral("—"));
-    set_pnl_cell(item, ColPnl, row.pnl, fmt_money(row.pnl, true));
-    const double base = row.w_avg_price * std::fabs(row.total_qty);
-    const double pct = base > 0 ? row.pnl / base * 100.0 : 0.0;
-    set_pnl_cell(item, ColPnlPct, row.pnl, fmt_pct(pct));
+    item->setText(ColAvg, row.w_avg_price > 0 ? fmt_price(row.w_avg_price, row) : QStringLiteral("—"));
+    item->setText(ColLtp, row.ltp > 0 ? fmt_price(row.ltp, row) : QStringLiteral("—"));
+    set_pnl_cell(item, ColPnl, row.pnl, fmt_money(row.pnl, row.currency, true));
+    set_pnl_cell(item, ColPnlPct, row.pnl, fmt_pct(row.pnl_pct()));
 }
 
 void PortfolioMonitorScreen::rebuild_tree(QTreeWidget* tree, const QVector<AggRow>& rows, bool holdings,
@@ -636,7 +641,7 @@ void PortfolioMonitorScreen::rebuild_tree(QTreeWidget* tree, const QVector<AggRo
         fill_parent(parent, row, holdings);
         parent->setData(ColSymbol, Qt::UserRole, row.symbol);
         parent->setData(ColSymbol, Qt::UserRole + 1, row.exchange);
-        const QString key = row_key(row.symbol, row.exchange);
+        const QString key = row_key(row);
         index.insert(key, parent);
 
         // Parent-level EXIT ALL (only meaningful with >1 child; single-child
@@ -646,10 +651,7 @@ void PortfolioMonitorScreen::rebuild_tree(QTreeWidget* tree, const QVector<AggRo
             exit_all->setCursor(Qt::PointingHandCursor);
             exit_all->setObjectName("pmExitBtn");
             exit_all->setProperty("fincept_agent_risk", "order");
-            const QString sym = row.symbol, exch = row.exchange;
-            const int n = int(row.children.size());
-            connect(exit_all, &QPushButton::clicked, this,
-                    [this, sym, exch, holdings, n]() { confirm_exit_symbol(sym, exch, holdings, n); });
+            connect(exit_all, &QPushButton::clicked, this, [this, row, holdings]() { confirm_exit(row, holdings); });
             tree->setItemWidget(parent, ColAction, exit_all);
         }
 
@@ -658,29 +660,22 @@ void PortfolioMonitorScreen::rebuild_tree(QTreeWidget* tree, const QVector<AggRo
             child->setText(ColSymbol, c.broker_label);
             child->setForeground(ColSymbol, QColor(fincept::ui::colors::TEXT_SECONDARY()));
             if (holdings)
-                set_pnl_cell(child, ColProduct, c.day_pnl, fmt_money(c.day_pnl, true));
+                set_pnl_cell(child, ColProduct, c.day_pnl, fmt_money(c.day_pnl, row.currency, true));
             else
                 child->setText(ColProduct, c.product + (c.side.isEmpty() ? QString() : "·" + c.side));
             child->setText(ColQty, fmt_qty(c.qty));
-            child->setText(ColAvg, fmt_price(c.avg_price, row.symbol));
-            child->setText(ColLtp, c.ltp > 0 ? fmt_price(c.ltp, row.symbol) : QStringLiteral("—"));
-            set_pnl_cell(child, ColPnl, c.pnl, fmt_money(c.pnl, true));
-            const double notional = c.avg_price * std::fabs(c.qty);
-            set_pnl_cell(child, ColPnlPct, c.pnl, fmt_pct(notional > 0 ? c.pnl / notional * 100.0 : 0.0));
+            child->setText(ColAvg, fmt_price(c.avg_price, row));
+            child->setText(ColLtp, c.ltp > 0 ? fmt_price(c.ltp, row) : QStringLiteral("—"));
+            set_pnl_cell(child, ColPnl, c.pnl, fmt_money(c.pnl, row.currency, true));
+            set_pnl_cell(child, ColPnlPct, c.pnl, fmt_pct(line_pct(c)));
 
             auto* exit_btn = new QPushButton(tr("EXIT"));
             exit_btn->setCursor(Qt::PointingHandCursor);
             exit_btn->setObjectName("pmExitBtn");
             exit_btn->setProperty("fincept_agent_risk", "order");
-            const QString acct = c.account_id, label = c.broker_label, sym = row.symbol, exch = row.exchange,
-                          product = c.product;
-            const double qty = c.qty;
-            connect(exit_btn, &QPushButton::clicked, this, [this, acct, label, sym, exch, product, qty, holdings]() {
-                if (holdings && UnifiedPortfolioService::instance().mode() == UnifiedPortfolioService::Mode::Live)
-                    confirm_sell_holding(acct, label, sym, exch, qty);
-                else
-                    confirm_exit_child(acct, label, sym, exch, product, qty);
-            });
+            AggRow one = row;
+            one.children = {c};
+            connect(exit_btn, &QPushButton::clicked, this, [this, one, holdings]() { confirm_exit(one, holdings); });
             tree->setItemWidget(child, ColAction, exit_btn);
         }
 
@@ -713,11 +708,10 @@ void patch_row_items(QTreeWidgetItem* parent, const AggRow& row, bool holdings) 
         QTreeWidgetItem* child = parent->child(i);
         const AggChild& c = row.children[i];
         if (holdings)
-            set_pnl_cell(child, ColProduct, c.day_pnl, fmt_money(c.day_pnl, true));
-        child->setText(ColLtp, c.ltp > 0 ? fmt_price(c.ltp, row.symbol) : QStringLiteral("—"));
-        set_pnl_cell(child, ColPnl, c.pnl, fmt_money(c.pnl, true));
-        const double notional = c.avg_price * std::fabs(c.qty);
-        set_pnl_cell(child, ColPnlPct, c.pnl, fmt_pct(notional > 0 ? c.pnl / notional * 100.0 : 0.0));
+            set_pnl_cell(child, ColProduct, c.day_pnl, fmt_money(c.day_pnl, row.currency, true));
+        child->setText(ColLtp, c.ltp > 0 ? fmt_price(c.ltp, row) : QStringLiteral("—"));
+        set_pnl_cell(child, ColPnl, c.pnl, fmt_money(c.pnl, row.currency, true));
+        set_pnl_cell(child, ColPnlPct, c.pnl, fmt_pct(line_pct(c)));
     }
 }
 } // namespace
@@ -726,7 +720,7 @@ void PortfolioMonitorScreen::patch_position(const QString& symbol) {
     for (const AggRow& row : UnifiedPortfolioService::instance().positions()) {
         if (row.symbol != symbol)
             continue;
-        if (auto* item = pos_index_.value(row_key(row.symbol, row.exchange))) {
+        if (auto* item = pos_index_.value(row_key(row))) {
             fill_parent(item, row, /*holdings=*/false);
             patch_row_items(item, row, /*holdings=*/false);
         }
@@ -737,7 +731,7 @@ void PortfolioMonitorScreen::patch_holding(const QString& symbol) {
     for (const AggRow& row : UnifiedPortfolioService::instance().holdings()) {
         if (row.symbol != symbol)
             continue;
-        if (auto* item = hold_index_.value(row_key(row.symbol, row.exchange))) {
+        if (auto* item = hold_index_.value(row_key(row))) {
             fill_parent(item, row, /*holdings=*/true);
             patch_row_items(item, row, /*holdings=*/true);
         }
@@ -755,8 +749,8 @@ void PortfolioMonitorScreen::update_summary() {
         l->style()->unpolish(l);
         l->style()->polish(l);
     };
-    auto set = [&set_sign](QLabel* l, double v, bool color, bool signed_pfx = true) {
-        l->setText(fmt_money(v, signed_pfx));
+    auto set = [&set_sign, &s](QLabel* l, double v, bool color, bool signed_pfx = true) {
+        l->setText(fmt_money(v, s.currency, signed_pfx));
         if (color)
             set_sign(l, v);
     };
@@ -768,6 +762,17 @@ void PortfolioMonitorScreen::update_summary() {
     sum_return_->setText(fmt_pct(s.return_pct));
     set_sign(sum_return_, s.return_pct);
     sum_accounts_->setText(tr("%1/%2 LIVE").arg(s.accounts_live).arg(s.accounts_total));
+    QStringList left_out;
+    if (s.unpriced > 0)
+        left_out << tr("%n row(s) without a price", nullptr, s.unpriced);
+    if (s.unconverted > 0)
+        left_out << tr("%n row(s) without an exchange rate to %1", nullptr, s.unconverted).arg(s.currency);
+    const QString note =
+        left_out.isEmpty() ? QString() : tr("Not in the totals: %1").arg(left_out.join(QStringLiteral(", ")));
+    if (sum_note_->text() != note) {
+        sum_note_->setText(note);
+        sum_note_->setVisible(!note.isEmpty());
+    }
     // The account set / live count decides between "no account", "broker not
     // connected" and "nothing open" for an empty tree.
     update_tree_state(/*holdings=*/false);
@@ -864,17 +869,16 @@ void PortfolioMonitorScreen::export_csv(bool holdings) {
     QTextStream out(&f);
     out.setEncoding(QStringConverter::Utf8);
     out.setGenerateByteOrderMark(true);
-    // Machine-readable numbers (C locale, no grouping); every price and amount is in
-    // the aggregate currency, named in the appended ISO code column.
+    // Machine-readable numbers (C locale, no grouping): prices as quoted, results in `currency`.
     namespace fmt = ui::formatting;
-    const QString ccy = monitor_ccy();
     out << "symbol,exchange,account,product,side,quantity,avg_price,ltp,pnl,day_pnl,currency\n";
     for (const AggRow& row : rows_src) {
         for (const AggChild& c : row.children) {
-            out << esc(row.symbol) << ',' << esc(row.exchange) << ',' << esc(c.broker_label) << ','
-                << esc(c.product) << ',' << esc(c.side) << ',' << fmt::export_number(c.qty, 4) << ','
+            out << esc(row.symbol) << ',' << esc(row.exchange) << ',' << esc(c.broker_label) << ',' << esc(c.product)
+                << ',' << esc(c.side) << ',' << fmt::export_number(c.qty, 4) << ','
                 << fmt::export_number(c.avg_price, 4) << ',' << fmt::export_number(c.ltp, 4) << ','
-                << fmt::export_number(c.pnl, 2) << ',' << fmt::export_number(c.day_pnl, 2) << ',' << ccy << '\n';
+                << fmt::export_number(c.pnl, 2) << ',' << fmt::export_number(c.day_pnl, 2) << ',' << row.currency
+                << '\n';
         }
     }
     out.flush();
@@ -884,87 +888,29 @@ void PortfolioMonitorScreen::export_csv(bool holdings) {
 
 // ── Actions ──────────────────────────────────────────────────────────────────
 
-void PortfolioMonitorScreen::confirm_exit_child(const QString& account_id, const QString& broker_label,
-                                                const QString& symbol, const QString& exchange, const QString& product,
-                                                double qty) {
-    const auto ret =
-        QMessageBox::question(this, tr("Exit Position"),
-                              tr("Square off %1 × %2 on %3 (%4)?").arg(fmt_qty(qty), symbol, broker_label, product),
-                              QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (ret == QMessageBox::Yes)
-        UnifiedPortfolioService::instance().exit_child(account_id, symbol, exchange, product);
-}
-
-void PortfolioMonitorScreen::confirm_sell_holding(const QString& account_id, const QString& broker_label,
-                                                  const QString& symbol, const QString& exchange, double qty) {
-    if (!(qty > 0.0))
+void PortfolioMonitorScreen::confirm_exit(const AggRow& row, bool holdings) {
+    auto& svc = UnifiedPortfolioService::instance();
+    const auto mode = svc.mode();
+    QStringList lines;
+    for (const AggChild& c : row.children)
+        lines << QStringLiteral("• %1 × %2 — %3 (%4)")
+                     .arg(fmt_qty(std::abs(c.qty)), row.symbol, c.broker_label, c.product);
+    const QString text = mode != UnifiedPortfolioService::Mode::Live
+                             ? tr("Close this at the last price?\n\n%1")
+                             : tr("Send REAL market orders that close this?\n\n%1");
+    if (QMessageBox::question(this, holdings ? tr("Sell Holding") : tr("Exit Position"),
+                              text.arg(lines.join(QLatin1Char('\n'))), QMessageBox::Yes | QMessageBox::No,
+                              QMessageBox::No) != QMessageBox::Yes ||
+        svc.mode() != mode) // the question named the other kind of money
         return;
-    const auto ret = QMessageBox::question(
-        this, tr("Sell Holding"),
-        tr("Place a REAL delivery SELL of %1 × %2 (%3) at MARKET on %4?").arg(fmt_qty(qty), symbol, exchange, broker_label),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (ret != QMessageBox::Yes)
-        return;
-    if (UnifiedPortfolioService::instance().mode() != UnifiedPortfolioService::Mode::Live)
-        return; // mode changed meanwhile — the confirmation named a REAL order
-    trading::UnifiedOrder order;
-    order.symbol = symbol;
-    order.exchange = exchange;
-    order.side = trading::OrderSide::Sell;
-    order.order_type = trading::OrderType::Market;
-    order.quantity = qty;
-    order.product_type = trading::ProductType::Delivery;
-    UnifiedPortfolioService::instance().place_new_order(account_id, order);
-}
-
-void PortfolioMonitorScreen::confirm_exit_symbol(const QString& symbol, const QString& exchange, bool holdings,
-                                                 int n_accounts) {
-    if (holdings && UnifiedPortfolioService::instance().mode() == UnifiedPortfolioService::Mode::Live) {
-        // Same reason as confirm_sell_holding(): close_position() only searches the
-        // positions book, so EXIT ALL on a LIVE holding failed for every account.
-        QVector<AggChild> children;
-        for (const AggRow& r : UnifiedPortfolioService::instance().holdings())
-            if (r.symbol == symbol && r.exchange == exchange)
-                children = r.children;
-        if (children.isEmpty())
-            return;
-        const auto sell_ret = QMessageBox::question(
-            this, tr("Sell Holding"),
-            tr("Place REAL delivery SELL orders at MARKET for the whole %1 holding across %2 account(s)?")
-                .arg(symbol)
-                .arg(children.size()),
-            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-        if (sell_ret != QMessageBox::Yes ||
-            UnifiedPortfolioService::instance().mode() != UnifiedPortfolioService::Mode::Live)
-            return;
-        for (const AggChild& c : children) {
-            if (!(c.qty > 0.0))
-                continue;
-            trading::UnifiedOrder order;
-            order.symbol = symbol;
-            order.exchange = exchange;
-            order.side = trading::OrderSide::Sell;
-            order.order_type = trading::OrderType::Market;
-            order.quantity = c.qty;
-            order.product_type = trading::ProductType::Delivery;
-            UnifiedPortfolioService::instance().place_new_order(c.account_id, order);
-        }
-        return;
-    }
-    const auto ret = QMessageBox::question(this, tr("Exit All"),
-                                           tr("Square off %1 across %2 account(s)?").arg(symbol).arg(n_accounts),
-                                           QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (ret == QMessageBox::Yes)
-        UnifiedPortfolioService::instance().exit_symbol(symbol, exchange, holdings);
+    svc.exit_row(row, holdings);
 }
 
 void PortfolioMonitorScreen::on_new_order() {
     const auto accounts = UnifiedPortfolioService::instance().accounts();
     if (accounts.isEmpty()) {
         QMessageBox::information(this, tr("New Order"),
-                                 tr("No active broker account in %1. The monitor aggregates connected broker accounts "
-                                    "that trade in %1.")
-                                     .arg(monitor_ccy()));
+                                 tr("There is no active account. Add one in Equity Trading > Accounts."));
         return;
     }
 
@@ -988,9 +934,7 @@ void PortfolioMonitorScreen::on_new_order() {
     for (const auto& a : accounts)
         acct_combo->addItem(a.label + (a.live ? "" : tr(" (offline)")), a.account_id);
     auto* symbol_edit = new QLineEdit;
-    symbol_edit->setPlaceholderText(tr("e.g. RELIANCE"));
     auto* exch_combo = new QComboBox;
-    exch_combo->addItems({"NSE", "BSE", "NFO", "BFO", "MCX", "CDS"});
     auto* side_combo = new QComboBox;
     side_combo->addItems({tr("BUY"), tr("SELL")});
     auto* qty_spin = new QSpinBox;
@@ -1001,11 +945,29 @@ void PortfolioMonitorScreen::on_new_order() {
     price_spin->setRange(0.0, 10'000'000.0);
     price_spin->setDecimals(2);
     price_spin->setEnabled(false);
-    ui::formatting::bind_currency_affix(price_spin, monitor_ccy()); // a price in the accounts' currency
     connect(type_combo, &QComboBox::currentIndexChanged, price_spin,
             [price_spin](int idx) { price_spin->setEnabled(idx == 1); });
     auto* product_combo = new QComboBox;
-    product_combo->addItems({tr("INTRADAY"), tr("DELIVERY"), tr("MARGIN")});
+    // What the chosen account's broker trades, and in which currency.
+    const auto fill_account = [&accounts, acct_combo, exch_combo, product_combo, price_spin]() {
+        const auto account = accounts.value(acct_combo->currentIndex());
+        exch_combo->clear();
+        product_combo->clear();
+        if (const auto* broker = trading::BrokerRegistry::instance().get(account.broker_id)) {
+            const auto profile = broker->profile();
+            exch_combo->addItems(profile.exchanges);
+            for (const auto& product : profile.product_types) {
+                if (product.value != trading::ProductType::CoverOrder &&
+                    product.value != trading::ProductType::BracketOrder)
+                    product_combo->addItem(product.label, int(product.value));
+            }
+            exch_combo->setCurrentText(profile.default_exchange);
+        }
+        price_spin->setPrefix(QString());
+        price_spin->setSuffix(QLatin1Char(' ') + account.currency);
+    };
+    connect(acct_combo, &QComboBox::currentIndexChanged, &dlg, fill_account);
+    fill_account();
 
     form->addRow(tr("Account"), acct_combo);
     form->addRow(tr("Symbol"), symbol_edit);
@@ -1061,8 +1023,7 @@ void PortfolioMonitorScreen::on_new_order() {
         return;
     }
     if (live) {
-        const QString type_text =
-            is_limit ? tr("LIMIT @ %1").arg(fmt_price(price_spin->value(), symbol)) : tr("MARKET");
+        const QString type_text = is_limit ? tr("LIMIT @ %1").arg(price_spin->text()) : tr("MARKET");
         const auto ret = QMessageBox::question(
             this, tr("Confirm LIVE Order"),
             tr("Place a REAL %1 order for %2 × %3 (%4, %5, %6) on %7?")
@@ -1080,9 +1041,7 @@ void PortfolioMonitorScreen::on_new_order() {
     order.order_type = type_combo->currentIndex() == 0 ? trading::OrderType::Market : trading::OrderType::Limit;
     order.quantity = qty_spin->value();
     order.price = type_combo->currentIndex() == 1 ? price_spin->value() : 0.0;
-    order.product_type = product_combo->currentIndex() == 0   ? trading::ProductType::Intraday
-                         : product_combo->currentIndex() == 1 ? trading::ProductType::Delivery
-                                                              : trading::ProductType::Margin;
+    order.product_type = trading::ProductType(product_combo->currentData().toInt());
 
     UnifiedPortfolioService::instance().place_new_order(acct_combo->currentData().toString(), order);
 }

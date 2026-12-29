@@ -9,13 +9,14 @@
 // Part of the partial-class split of MaritimeScreen.cpp.
 
 #include "auth/AuthManager.h"
-#include "services/billing/PlanAccess.h"
 #include "auth/AuthTypes.h"
 #include "core/logging/Logger.h"
 #include "core/session/ScreenStateManager.h"
 #include "network/http/HttpClient.h"
 #include "screens/maritime/MaritimeScreen.h"
 #include "screens/maritime/MaritimeScreen_internal.h"
+#include "services/billing/PlanAccess.h"
+#include "services/maritime/FleetSpeed.h"
 #include "services/maritime/MaritimeService.h"
 #include "services/maritime/PortsCatalog.h"
 #include "ui/charts/RangeBar.h"
@@ -94,13 +95,13 @@ QString age_text(const PositionAge& a) {
         return QCoreApplication::translate("MaritimeScreen", "just now");
     if (a.minutes < 60)
         return QCoreApplication::translate("MaritimeScreen", "%n min old", "", static_cast<int>(a.minutes));
-    if (a.minutes < 60 * 48)
+    if (a.minutes < 60LL * 48)
         return QCoreApplication::translate("MaritimeScreen", "%n hour(s) old", "", static_cast<int>(a.minutes / 60));
     return QCoreApplication::translate("MaritimeScreen", "%n day(s) old", "", static_cast<int>(a.minutes / 1440));
 }
 
 /// Anything older than this is flagged so the user doesn't trust the fix.
-constexpr qint64 kStaleMinutes = 6 * 60;
+constexpr qint64 kStaleMinutes = 6LL * 60;
 /// Below this balance the credit counter turns red and PLANS appears.
 constexpr double kMaritimeLowCredits = 20.0;
 /// Most vessels rendered as table rows from one load.
@@ -513,7 +514,8 @@ void MaritimeScreen::apply_vessels_page(VesselsPage page, bool global_sample) {
     // union bbox; narrow the result to vessels actually inside one of the
     // drawn shapes (true circle / multi-shape selection). total_count is reset
     // to the in-shape count so the badge reflects what's shown.
-    if (filter_to_shapes_ && map_widget_ && !map_widget_->shapes().isEmpty()) {
+    const bool in_shapes = filter_to_shapes_ && map_widget_ && !map_widget_->shapes().isEmpty();
+    if (in_shapes) {
         const auto& shapes = map_widget_->shapes();
         QVector<VesselData> in_shape;
         in_shape.reserve(page.vessels.size());
@@ -565,6 +567,7 @@ void MaritimeScreen::apply_vessels_page(VesselsPage page, bool global_sample) {
     // run it before update_intelligence so LOADED = actual pins on the map.
     update_map(page.vessels.mid(0, kMtMapLimit), /*fit_camera=*/!auto_refresh_pending_);
     auto_refresh_pending_ = false;
+    stat_scope_ = global_sample ? StatScope::WorldSpread : (in_shapes ? StatScope::Shapes : StatScope::Area);
     update_intelligence(region_total, rendered_vessels_.size());
     if (map_widget_)
         map_widget_->set_overlay_message(rendered_vessels_.isEmpty() ? tr("No vessel positions reported in this area")
@@ -873,15 +876,11 @@ void MaritimeScreen::on_route_selected(int row) {
         if (!v.from_port.isEmpty() && !v.to_port.isEmpty() && v.from_port + " -> " + v.to_port == r.name)
             on_route.append(v);
     }
-    int under_way = 0;
-    double speed_sum = 0.0;
+    FleetSpeed speed;
     double progress_sum = 0.0;
     int progress_n = 0;
     for (const auto& v : std::as_const(on_route)) {
-        if (v.speed > 0.5) {
-            ++under_way;
-            speed_sum += v.speed;
-        }
+        speed.add(v.speed);
         if (v.route_progress > 0) {
             progress_sum += v.route_progress;
             ++progress_n;
@@ -891,12 +890,12 @@ void MaritimeScreen::on_route_selected(int row) {
     route_detail_->setVisible(true);
     rd_name_->setText(r.name);
     rd_vessels_->setText(tr("Vessels on corridor: %1").arg(QLocale().toString(on_route.size())));
-    rd_value_->setText(tr("Under way (> 0.5 kn): %1 of %2").arg(under_way).arg(on_route.size()));
-    mt_set_tone(rd_value_, under_way > 0 ? "positive" : "muted");
-    rd_status_->setText(tr("Avg speed: %1  ·  Avg progress: %2")
-                            .arg(under_way > 0 ? tr("%1 kn").arg(fmt::number(speed_sum / under_way, 1))
-                                               : fmt::placeholder(),
-                                 progress_n > 0 ? fmt::pct(progress_sum / progress_n, 0, false) : fmt::placeholder()));
+    rd_value_->setText(tr("Under way (> 0.5 kn): %1 of %2").arg(speed.under_way).arg(on_route.size()));
+    mt_set_tone(rd_value_, speed.any_under_way() ? "positive" : "muted");
+    rd_status_->setText(
+        tr("Avg speed under way: %1  ·  Avg progress: %2")
+            .arg(speed.any_under_way() ? tr("%1 kn").arg(fmt::number(speed.average(), 1)) : fmt::placeholder(),
+                 progress_n > 0 ? fmt::pct(progress_sum / progress_n, 0, false) : fmt::placeholder()));
     mt_set_tone(rd_status_, "muted");
 
     // Narrow the table and the map to this corridor's vessels.
@@ -942,6 +941,36 @@ void MaritimeScreen::update_intelligence(int region_total, int loaded) {
         stat_displayed_->setText(region_total > 0 ? fmt(region_total) : QStringLiteral("—"));
     if (stat_routes_)
         stat_routes_->setText(QString::number(routes_.size()));
+    stat_loaded_ = loaded;
+    stat_region_total_ = region_total;
+    update_stat_scope();
+}
+
+void MaritimeScreen::update_stat_scope() {
+    if (!stat_scope_lbl_)
+        return;
+    const QLocale loc;
+    QString text;
+    if (stat_loaded_ > 0) {
+        switch (stat_scope_) {
+            case StatScope::WorldSpread:
+                text = tr("World view: at most two ships per map cell. The figures and corridors describe these %1 "
+                          "ships, not the world fleet.")
+                           .arg(loc.toString(stat_loaded_));
+                break;
+            case StatScope::Shapes:
+                text = tr("Figures of the %1 ships inside the drawn areas.").arg(loc.toString(stat_loaded_));
+                break;
+            case StatScope::Area:
+                text = stat_region_total_ > stat_loaded_
+                           ? tr("Figures of the %1 ships on the map, the latest reported of %2 in the area.")
+                                 .arg(loc.toString(stat_loaded_), loc.toString(stat_region_total_))
+                           : tr("Figures of the %1 ships on the map.").arg(loc.toString(stat_loaded_));
+                break;
+        }
+    }
+    stat_scope_lbl_->setText(text);
+    stat_scope_lbl_->setVisible(!text.isEmpty());
 }
 
 void MaritimeScreen::update_credits(double remaining) {
@@ -960,9 +989,7 @@ void MaritimeScreen::update_map(const QVector<VesselData>& vessels, bool fit_cam
     QVector<fincept::ui::MapPin> pins;
     pins.reserve(vessels.size());
     QSet<QString> port_seen;
-    int moving = 0;
-    double speed_sum = 0.0;
-    int speed_n = 0;
+    FleetSpeed speed;
     for (const auto& v : vessels) {
         if (v.latitude == 0.0 && v.longitude == 0.0)
             continue;
@@ -980,21 +1007,16 @@ void MaritimeScreen::update_map(const QVector<VesselData>& vessels, bool fit_cam
         // Track unique destination ports for the DEST PORTS stat.
         if (!v.to_port.isEmpty())
             port_seen.insert(v.to_port);
-        // Fleet motion stats — under-way vessels report speed > ~0.5 kn.
-        if (v.speed > 0.5) {
-            ++moving;
-            speed_sum += v.speed;
-            ++speed_n;
-        }
+        speed.add(v.speed);
     }
     if (update_stats) {
         if (stat_ports_)
             stat_ports_->setText(QString::number(port_seen.size()));
         if (stat_moving_)
-            stat_moving_->setText(QString::number(moving));
+            stat_moving_->setText(QString::number(speed.under_way));
         if (stat_speed_)
-            stat_speed_->setText(speed_n > 0 ? QString("%1 kn").arg(speed_sum / speed_n, 0, 'f', 1)
-                                             : QStringLiteral("—"));
+            stat_speed_->setText(speed.any_under_way() ? QString("%1 kn").arg(speed.average(), 0, 'f', 1)
+                                                       : QStringLiteral("—"));
     }
     map_widget_->set_pins(pins);
     if (fit_camera)
@@ -1019,8 +1041,8 @@ void MaritimeScreen::show_vessel_card(const VesselData& v) {
         using Tone = ui::StatTile::Tone;
         if (auto* t = sr_kpis_->tile(QStringLiteral("speed"))) {
             t->set_value(fmt::number(v.speed, 1));
-            t->set_tone(v.speed > 0.5 ? Tone::Positive : Tone::Neutral);
-            t->set_sub_label(v.speed > 0.5 ? tr("under way") : tr("stationary"));
+            t->set_tone(v.speed > kUnderWayKnots ? Tone::Positive : Tone::Neutral);
+            t->set_sub_label(v.speed > kUnderWayKnots ? tr("under way") : tr("stationary"));
         }
         if (auto* t = sr_kpis_->tile(QStringLiteral("heading")))
             t->set_value(QStringLiteral("%1°").arg(QLocale().toString(std::fmod(v.angle + 360.0, 360.0), 'f', 0)));
@@ -1239,8 +1261,7 @@ void MaritimeScreen::on_vessel_history(VesselHistoryPage page) {
     vessels_table_->setRowCount(history.size());
     QVector<QPointF> speed_points;
     speed_points.reserve(history.size());
-    double speed_sum = 0.0;
-    double speed_max = 0.0;
+    FleetSpeed speed;
     QDateTime first_fix, last_fix;
     for (int i = 0; i < history.size(); ++i) {
         const auto& v = history[i];
@@ -1264,8 +1285,7 @@ void MaritimeScreen::on_vessel_history(VesselHistoryPage page) {
                                 mt_num_item(age.known ? fmt::date_time(age.when, fmt::DateStyle::Short) : v.last_updated,
                                             age.known ? static_cast<double>(age.when.toMSecsSinceEpoch()) : 0.0));
 
-        speed_sum += v.speed;
-        speed_max = std::max(speed_max, v.speed);
+        speed.add(v.speed);
         if (age.known) {
             speed_points.append(QPointF(static_cast<double>(age.when.toMSecsSinceEpoch()), v.speed));
             if (!first_fix.isValid() || age.when < first_fix)
@@ -1288,10 +1308,13 @@ void MaritimeScreen::on_vessel_history(VesselHistoryPage page) {
             t->set_value(last_fix.isValid() ? fmt::date_time(last_fix, fmt::DateStyle::Short) : fmt::placeholder());
             t->set_sub_label(last_fix.isValid() ? fmt::relative(last_fix) : QString());
         }
-        if (auto* t = history_kpis_->tile(QStringLiteral("avg")))
-            t->set_value(fmt::number(speed_sum / std::max(1, total), 1));
+        if (auto* t = history_kpis_->tile(QStringLiteral("avg"))) {
+            t->set_value(speed.any_under_way() ? fmt::number(speed.average(), 1) : fmt::placeholder());
+            t->set_sub_label(tr("under way in %1 of %2 positions")
+                                 .arg(QLocale().toString(speed.under_way), QLocale().toString(speed.reports)));
+        }
         if (auto* t = history_kpis_->tile(QStringLiteral("max")))
-            t->set_value(fmt::number(speed_max, 1));
+            t->set_value(speed.reports > 0 ? fmt::number(speed.fastest, 1) : fmt::placeholder());
     }
     if (history_chart_) {
         history_chart_->show();

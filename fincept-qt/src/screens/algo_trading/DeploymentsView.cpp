@@ -1,7 +1,9 @@
 // src/screens/algo_trading/DeploymentsView.cpp
 #include "screens/algo_trading/DeploymentsView.h"
 
+#include "algo_engine/OrderSizing.h"
 #include "algo_engine/RiskLimits.h"
+#include "screens/algo_trading/DeploymentCheckPanel.h"
 #include "ui/charts/TimeSeriesChart.h"
 #include "ui/formatting/DateFormat.h"
 #include "ui/formatting/FormatWidgets.h"
@@ -57,11 +59,9 @@ enum DvFillCol { kDvFillTime, kDvFillSide, kDvFillQty, kDvFillPrice, kDvFillSlip
                  kDvFillReason, kDvFillCount };
 enum DvLogCol { kDvLogTime, kDvLogKind, kDvLogMessage, kDvLogCount };
 enum DvCondCol { kDvCondStatus, kDvCondSide, kDvCondRule, kDvCondNow, kDvCondTarget, kDvCondNote, kDvCondCount };
-enum DvTab { kDvTabEquity, kDvTabFills, kDvTabLog, kDvTabConditions, kDvTabRisk, kDvTabCount };
+enum DvTab { kDvTabEquity, kDvTabFills, kDvTabLog, kDvTabConditions, kDvTabRisk, kDvTabCheck, kDvTabCount };
 enum DvPage { kDvPageWork = 0, kDvPageLoading = 1, kDvPageEmpty = 2 };
 
-constexpr int kDvStaleSecs = 30;
-constexpr int kDvDeadSecs = 120;
 constexpr int kDvMaxChartSeries = 12;
 
 QString dv_tr(const char* text, const char* disambiguation = nullptr, int n = -1) {
@@ -101,36 +101,57 @@ struct DvState {
 };
 
 DvState dv_state(const DeploymentsViewRow& r, qint64 now_ms) {
-    if (r.stop_pending)
-        return {dv_tr("STOPPING…"), kit::Tone::Warn, dv_tr("Stop requested — waiting for the engine to confirm")};
-    if (r.active()) {
-        if (r.paused)
-            return {dv_tr("PAUSED"), kit::Tone::Warn, dv_tr("Rules, stop-loss and take-profit are NOT monitored")};
-        if (r.risk_halted)
-            return {dv_tr("HALTED"), kit::Tone::Warn,
+    using kit::Tone;
+    switch (deployment_shown(r, now_ms)) {
+        case DeploymentShown::Stopping:
+            return {dv_tr("STOPPING…"), Tone::Warn, dv_tr("Stop requested — waiting for the engine to confirm")};
+        case DeploymentShown::Settling:
+            return {dv_tr("STOPPING…"), Tone::Warn,
+                    dv_tr("No further order is sent. The outcome of its last live order is not known yet; a fill is "
+                          "still recorded.")};
+        case DeploymentShown::Ended:
+            return {r.status.isEmpty() ? kit::dash() : r.status.toUpper(), Tone::Dim, QString()};
+        case DeploymentShown::Failed:
+            return {r.status.toUpper(), Tone::Danger, r.alert};
+        case DeploymentShown::Silent: {
+            const QString silent = dv_tr("The engine has not reported for %1: this deployment may not be running.")
+                                       .arg(dv_span((now_ms - r.heard_ms) / 1000));
+            return {dv_tr("NO ANSWER"), Tone::Danger,
+                    r.mode == QLatin1String("live") ? silent + QLatin1Char(' ') + dv_tr("Check it at your broker.")
+                                                    : silent};
+        }
+        case DeploymentShown::Paused:
+            return {dv_tr("PAUSED"), Tone::Warn, dv_tr("Rules, stop-loss and take-profit are NOT monitored")};
+        case DeploymentShown::Blocked:
+            return {dv_tr("BLOCKED"), Tone::Danger, r.hold_reason};
+        case DeploymentShown::NoPrice:
+            return {dv_tr("NO PRICE"), position_unwatched(r, now_ms) ? Tone::Danger : Tone::Warn, r.hold_reason};
+        case DeploymentShown::Halted:
+            return {dv_tr("HALTED"), Tone::Warn,
                     r.halt_reason == QLatin1String("max_drawdown_limit")
                         ? dv_tr("Max drawdown limit hit; RESUME to trade again")
                         : dv_tr("Daily loss limit hit; resets on the next trading day")};
-        if (r.status == QLatin1String("starting"))
-            return {dv_tr("STARTING"), kit::Tone::Warn, QString()};
-        if (r.last_update_ms > 0) {
-            const qint64 secs = (now_ms - r.last_update_ms) / 1000;
-            if (secs >= kDvDeadSecs)
-                return {dv_tr("NO DATA"), kit::Tone::Danger,
-                        dv_tr("No update for %1 — this deployment may not be running. Verify at your broker.")
-                            .arg(dv_span(secs))};
-            if (secs >= kDvStaleSecs)
-                return {dv_tr("STALE"), kit::Tone::Warn, dv_tr("Last update %1 ago").arg(dv_span(secs))};
-        }
-        return {dv_tr("● RUNNING"), kit::Tone::Ok, QString()};
+        case DeploymentShown::MarketClosed:
+            return {dv_tr("MARKET CLOSED"), Tone::Dim, r.hold_reason};
+        case DeploymentShown::LoadingHistory:
+            return {dv_tr("LOADING"), Tone::Warn, r.hold_reason};
+        case DeploymentShown::Starting:
+            return {dv_tr("STARTING"), Tone::Warn, QString()};
+        case DeploymentShown::Running:
+            break;
     }
-    if (r.status == QLatin1String("error") || r.status == QLatin1String("crashed"))
-        return {r.status.toUpper(), kit::Tone::Danger, r.alert};
-    return {r.status.isEmpty() ? kit::dash() : r.status.toUpper(), kit::Tone::Dim, QString()};
+    return {dv_tr("● RUNNING"), Tone::Ok, QString()};
+}
+
+/// The colour of "3 min ago": red or amber only when that price is the problem.
+kit::Tone dv_age_tone(const DeploymentsViewRow& r, qint64 now_ms) {
+    const DeploymentShown shown = deployment_shown(r, now_ms);
+    return shown == DeploymentShown::NoPrice || shown == DeploymentShown::Silent ? dv_state(r, now_ms).tone
+                                                                                 : kit::Tone::None;
 }
 
 QString dv_updated_text(const DeploymentsViewRow& r, qint64 now_ms) {
-    if (r.stop_pending)
+    if (r.stop_pending || r.settling)
         return dv_tr("stop requested");
     if (r.paused)
         return dv_tr("paused");
@@ -147,6 +168,25 @@ QString dv_position(const DeploymentsViewRow& r) {
         return dv_tr("FLAT");
     return QStringLiteral("%1 %2 @ %3")
         .arg(fmt::quantity(r.pos_qty), r.pos_side.toUpper(), dv_price(r.pos_entry, r.symbol, r.currency));
+}
+
+/// How large an entry is: "10", "25 % of $10,000", ...
+QString dv_size(const DeploymentsViewRow& r) {
+    using fincept::algo::SizeMode;
+    const auto s = fincept::algo::OrderSizing::from_risk_limits(r.risk_limits);
+    switch (s.mode) {
+        case SizeMode::Amount:
+            return dv_tr("%1 per trade").arg(fmt::money(s.value, r.currency));
+        case SizeMode::Capital:
+            return dv_tr("%1 of %2, profits and losses included")
+                .arg(fmt::pct(s.value, 1, false), fmt::money(s.capital, r.currency));
+        case SizeMode::Risk:
+            return dv_tr("a stop-loss costs %1 of %2")
+                .arg(fmt::pct(s.value, 1, false), fmt::money(s.capital, r.currency));
+        case SizeMode::Quantity:
+            break;
+    }
+    return r.quantity > 0 ? fmt::quantity(r.quantity) : kit::dash();
 }
 
 QWidget* dv_kv_cell(QWidget* parent, QLabel** key, QLabel** value) {
@@ -203,7 +243,8 @@ void DeploymentsView::build_ui() {
     auto* ribbon_box = new QWidget(this);
     ribbon_box->setObjectName(QStringLiteral("algoRibbon"));
     ribbon_box->setAttribute(Qt::WA_StyledBackground, true);
-    ribbon_box->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
+    // Never QSizePolicy::Maximum here: it limits the height to one row and cuts off the rows that wrap.
+    ribbon_box->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
     auto* rh = new QHBoxLayout(ribbon_box);
     rh->setContentsMargins(6, 4, 6, 4);
     ribbon_ = new ui::KpiStrip(ribbon_box);
@@ -313,13 +354,9 @@ void DeploymentsView::build_ui() {
                 return r.net_pnl != 0 ? QVariant(kit::tone_color(kit::sign_tone(r.net_pnl))) : QVariant();
             if (col == kDvColToday)
                 return r.today_pnl != 0 ? QVariant(kit::tone_color(kit::sign_tone(r.today_pnl))) : QVariant();
-            if (col == kDvColUpdated && r.active() && r.last_update_ms > 0) {
-                const qint64 secs = (now - r.last_update_ms) / 1000;
-                if (secs >= kDvDeadSecs)
-                    return kit::tone_color(kit::Tone::Danger);
-                if (secs >= kDvStaleSecs)
-                    return kit::tone_color(kit::Tone::Warn);
-            }
+            if (col == kDvColUpdated)
+                if (const kit::Tone tone = dv_age_tone(r, now); tone != kit::Tone::None)
+                    return kit::tone_color(tone);
             return {};
         }
         if (role == Qt::ToolTipRole) {
@@ -332,6 +369,8 @@ void DeploymentsView::build_ui() {
                                                                                                          : QString());
             if (col == kDvColTrend)
                 return dv_tr("Net P&L over the last 30 days");
+            if (col == kDvColUpdated)
+                return dv_tr("When the last price arrived");
             return {};
         }
         if (role == Qt::TextAlignmentRole && (money_col || col == kDvColLtp || col == kDvColTrades ||
@@ -382,21 +421,32 @@ void DeploymentsView::build_ui() {
     status_bar_ = kit::make_status_bar(this);
     root->addWidget(status_bar_);
 
-    kit::set_column_chars(table_, {11, 18, 11, 6, 13, 12, 18, 11, 6, 6, 9, 10, 10, 12});
+    kit::set_column_chars(table_, {14, 18, 11, 6, 13, 12, 18, 11, 6, 6, 9, 10, 10, 12});
     table_->sortByColumn(kDvColStrategy, Qt::AscendingOrder);
 }
 
 QWidget* DeploymentsView::build_detail(QWidget* parent) {
     auto dp = kit::make_panel(QString(), parent, 0);
     detail_header_ = dp.header;
+    resume_btn_ = kit::make_tool_button(QString(), QString(), dp.header);
+    kit::set_tone(resume_btn_, kit::Tone::Warn);
     pause_btn_ = kit::make_tool_button(QString(), QString(), dp.header);
     stop_btn_ = kit::make_tool_button(QString(), QString(), dp.header);
     kit::set_tone(stop_btn_, kit::Tone::Warn);
     remove_btn_ = kit::make_tool_button(QString(), QString(), dp.header);
     kit::set_tone(remove_btn_, kit::Tone::Danger);
+    again_btn_ = kit::make_tool_button(QString(), QString(), dp.header);
     log_btn_ = kit::make_tool_button(QString(), QString(), dp.header);
-    for (QPushButton* b : {pause_btn_, stop_btn_, remove_btn_, log_btn_})
+    for (QPushButton* b : {resume_btn_, pause_btn_, stop_btn_, again_btn_, remove_btn_, log_btn_})
         dp.header->add_control(b);
+    connect(again_btn_, &QPushButton::clicked, this, [this]() {
+        if (const QString id = selected_id(); !id.isEmpty())
+            emit deploy_again_requested(id);
+    });
+    connect(resume_btn_, &QPushButton::clicked, this, [this]() {
+        if (const QString id = selected_id(); !id.isEmpty())
+            emit resume_requested(id);
+    });
     connect(pause_btn_, &QPushButton::clicked, this, [this]() {
         if (const QString id = selected_id(); !id.isEmpty())
             emit pause_toggle_requested(id);
@@ -531,7 +581,7 @@ QWidget* DeploymentsView::build_detail(QWidget* parent) {
                 case kDvFillPnl:
                     return t.is_exit() ? fmt::signed_money(t.pnl, detail_ccy_) : kit::dash();
                 case kDvFillReason:
-                    return t.reason;
+                    return DeploymentsView::fill_reason(t.reason);
                 default:
                     break;
             }
@@ -569,6 +619,11 @@ QWidget* DeploymentsView::build_detail(QWidget* parent) {
         }
         if (role == Qt::TextAlignmentRole && col != kDvFillSide && col != kDvFillReason && col != kDvFillTime)
             return int(Qt::AlignRight | Qt::AlignVCenter);
+        if (role == Qt::ToolTipRole && col == kDvFillSlip)
+            return detail_live_ ? dv_tr("Fill price against the signal's price (positive = worse)")
+                                : dv_tr("An assumption, not a measurement: paper orders fill at the next price, moved "
+                                        "against you by the cost model's slippage; option legs at the last price of "
+                                        "their chain");
         return {};
     });
     fills_proxy_ = new ui::KeySortProxy(fills_table_);
@@ -644,7 +699,9 @@ QWidget* DeploymentsView::build_detail(QWidget* parent) {
     cond_model_->set_cell([](const DeploymentsCondRow& c, int col, int role) -> QVariant {
         const bool green = c.met || c.executed;
         QString hint;
-        if (!green) {
+        if (!green && c.unknown) {
+            hint = c.why;
+        } else if (!green && !c.negated) {
             if (c.op == QLatin1String("crosses_above") && c.computed >= c.target)
                 hint = dv_tr("already above — can't cross up");
             else if (c.op == QLatin1String("crosses_below") && c.computed <= c.target)
@@ -653,15 +710,17 @@ QWidget* DeploymentsView::build_detail(QWidget* parent) {
         if (role == Qt::DisplayRole) {
             switch (col) {
                 case kDvCondStatus:
-                    return green ? (c.executed && !c.met ? dv_tr("✓ EXECUTED") : dv_tr("✓ MET")) : dv_tr("✗ NOT MET");
+                    if (green)
+                        return c.executed && !c.met ? dv_tr("✓ EXECUTED") : dv_tr("✓ MET");
+                    return c.unknown ? dv_tr("? NO DATA") : dv_tr("✗ NOT MET");
                 case kDvCondSide:
                     return c.section.toUpper();
                 case kDvCondRule:
                     return c.label;
                 case kDvCondNow:
-                    return fmt::number(c.computed, std::abs(c.computed) < 10 ? 4 : 2);
+                    return c.unknown ? kit::dash() : fmt::number(c.computed, std::abs(c.computed) < 10 ? 4 : 2);
                 case kDvCondTarget:
-                    return fmt::number(c.target, std::abs(c.target) < 10 ? 4 : 2);
+                    return c.unknown ? kit::dash() : fmt::number(c.target, std::abs(c.target) < 10 ? 4 : 2);
                 case kDvCondNote:
                     return hint;
                 default:
@@ -673,6 +732,8 @@ QWidget* DeploymentsView::build_detail(QWidget* parent) {
             return kit::tone_color(green ? kit::Tone::Ok : (hint.isEmpty() ? kit::Tone::Dim : kit::Tone::Warn));
         if (role == Qt::ToolTipRole && col == kDvCondRule)
             return c.label;
+        if (role == Qt::ToolTipRole && col == kDvCondNote && !hint.isEmpty())
+            return hint;
         if (role == Qt::TextAlignmentRole && (col == kDvCondNow || col == kDvCondTarget))
             return int(Qt::AlignRight | Qt::AlignVCenter);
         return {};
@@ -697,7 +758,8 @@ QWidget* DeploymentsView::build_detail(QWidget* parent) {
     rgrid->setHorizontalSpacing(12);
     rgrid->setVerticalSpacing(4);
     int r = 0;
-    for (const char* key : {"qty", "maxorder", "maxloss", "maxdd", "maxtrades", "window", "session", "flatten"}) {
+    for (const char* key :
+         {"qty", "book", "maxorder", "maxloss", "maxdd", "maxtrades", "window", "session", "flatten"}) {
         auto* k = new QLabel(rpg);
         k->setObjectName(QStringLiteral("algoKey"));
         auto* val = new QLabel(kit::dash(), rpg);
@@ -712,12 +774,14 @@ QWidget* DeploymentsView::build_detail(QWidget* parent) {
     rgrid->setColumnStretch(1, 1);
     rgrid->setRowStretch(r, 1);
     tab_pages_->addWidget(rpg); // kDvTabRisk
+    check_ = new DeploymentCheckPanel(tab_pages_);
+    tab_pages_->addWidget(check_); // kDvTabCheck
 
     v->addWidget(tab_pages_, 1);
     detail_stack_->addWidget(content);
     dp.body->addWidget(detail_stack_, 1);
 
-    kit::set_column_chars(fills_table_, {15, 8, 8, 10, 8, 9, 11, 12});
+    kit::set_column_chars(fills_table_, {15, 8, 8, 10, 15, 9, 11, 12});
     kit::set_column_chars(log_table_, {15, 7, 40});
     kit::set_column_chars(cond_table_, {11, 6, 26, 10, 10, 20});
     fills_table_->sortByColumn(kDvFillTime, Qt::DescendingOrder);
@@ -746,7 +810,9 @@ void DeploymentsView::retranslate() {
         {"paper", tr("PAPER P&L"), tr("Realized + unrealized, net of simulated fees")},
         {"paper_today", tr("PAPER TODAY"), tr("Realized P&L of paper deployments on the current exchange day")},
         {"positions", tr("OPEN POSITIONS"), tr("Deployments holding a position now")},
-        {"orders", tr("ORDERS TODAY"), tr("Fills today, from the running deployments' live snapshots")},
+        {"orders", tr("ORDERS TODAY"),
+         tr("Orders of the running deployments filled on the current exchange day: entries and exits, every option leg "
+            "on its own")},
         {"winrate", tr("WIN RATE"), tr("Winning trades over all closed trades, across deployments (trade-weighted)")},
         {"fees", tr("FEES"), tr("Paper: simulated fees. Live: ESTIMATED from the cost model.")},
         {"halted", tr("HALTED"), tr("Running deployments whose entries are halted by a risk limit")},
@@ -764,22 +830,33 @@ void DeploymentsView::retranslate() {
     model_->set_headers({tr("STATE"), tr("STRATEGY"), tr("SYMBOL"), tr("MODE"), tr("NET P&L"), tr("TODAY"),
                          tr("POSITION"), tr("LTP"), tr("TRADES"), tr("WIN %"), tr("LAST SIGNAL"), tr("UPDATED"),
                          tr("UPTIME"), tr("TREND")});
+    set_fill_headers();
+    log_model_->set_headers({tr("TIME"), tr("KIND"), tr("MESSAGE")});
+    cond_model_->set_headers({tr("STATUS"), tr("RULES"), tr("CONDITION"), tr("NOW"), tr("TARGET"), tr("NOTE")});
     table_->setToolTip(tr("Double-click a row (or Enter) for its full log and P&L history"));
 
     pause_btn_->setToolTip(tr("Pause stops evaluating rules AND protective exits until you resume. Resume also clears a "
                               "daily-loss or drawdown halt."));
+    resume_btn_->setText(tr("RESUME"));
+    resume_btn_->setToolTip(tr("Trade again: ends a loss or drawdown halt, or goes on with what the broker holds (asks "
+                               "first)"));
+    resume_btn_->setAccessibleName(tr("Resume trading of the selected deployment"));
     stop_btn_->setText(tr("STOP"));
     stop_btn_->setToolTip(tr("Stop the selected deployment (asks first; can close its open position)"));
     stop_btn_->setAccessibleName(tr("Stop the selected deployment"));
     remove_btn_->setText(tr("REMOVE"));
     remove_btn_->setToolTip(tr("Delete the stopped deployment's record (asks first)"));
     remove_btn_->setAccessibleName(tr("Remove the selected deployment"));
+    again_btn_->setText(tr("DEPLOY AGAIN…"));
+    again_btn_->setToolTip(tr("Open the deploy dialog with the rules and terms of this deployment"));
+    again_btn_->setAccessibleName(tr("Deploy again with the terms of the selected deployment"));
     log_btn_->setText(tr("LOG…"));
     log_btn_->setToolTip(tr("Fills, signal & risk log, P&L history and statistics in a window"));
     log_btn_->setAccessibleName(tr("Open the full log of the selected deployment"));
     detail_none_->setText(tr("Select a deployment to see its figures, fills, log and rule status."));
 
-    const QStringList tab_names = {tr("EQUITY"), tr("FILLS"), tr("LOG"), tr("CONDITIONS"), tr("RISK")};
+    const QStringList tab_names = {tr("EQUITY"),     tr("FILLS"), tr("LOG"),
+                                   tr("CONDITIONS"), tr("RISK"),  tr("VS BACKTEST")};
     for (int i = 0; i < tab_names.size() && i < tabs_->count(); ++i)
         tabs_->setTabText(i, tab_names[i]);
     const auto segs = equity_mode_->findChildren<QPushButton*>(QString(), Qt::FindDirectChildrenOnly);
@@ -800,14 +877,12 @@ void DeploymentsView::retranslate() {
     for (const auto& p : kv)
         if (QLabel* k = kv_keys_.value(QLatin1String(p.first)))
             k->setText(p.second);
-    const QPair<const char*, QString> rk[] = {{"qty", tr("Quantity per entry")},
-                                              {"maxorder", tr("Max order value")},
-                                              {"maxloss", tr("Max daily loss")},
-                                              {"maxdd", tr("Max drawdown (halt)")},
-                                              {"maxtrades", tr("Max trades per day")},
-                                              {"window", tr("Entry window")},
-                                              {"session", tr("Regular session only")},
-                                              {"flatten", tr("Close position on STOP")}};
+    const QPair<const char*, QString> rk[] = {
+        {"qty", tr("Size of an entry")},          {"book", tr("Trades in")},
+        {"maxorder", tr("Max order value")},      {"maxloss", tr("Max daily loss")},
+        {"maxdd", tr("Max drawdown (halt)")},     {"maxtrades", tr("Max trades per day")},
+        {"window", tr("Entry window")},           {"session", tr("Trading hours")},
+        {"flatten", tr("Close position on STOP")}};
     for (const auto& p : rk)
         if (QLabel* k = risk_keys_.value(QLatin1String(p.first)))
             k->setText(p.second);
@@ -957,6 +1032,28 @@ void DeploymentsView::tick() {
     render_detail();
 }
 
+QString DeploymentsView::fill_reason(const QString& code) {
+    if (code == QLatin1String("entry_signal"))
+        return tr("Entry rule");
+    if (code == QLatin1String("exit_signal"))
+        return tr("Exit rule");
+    if (code == QLatin1String("stop_loss"))
+        return tr("Stop-loss");
+    if (code == QLatin1String("trailing_stop"))
+        return tr("Trailing stop");
+    if (code == QLatin1String("take_profit"))
+        return tr("Take-profit");
+    if (code == QLatin1String("daily_loss_limit"))
+        return tr("Daily loss limit");
+    if (code == QLatin1String("max_drawdown_limit"))
+        return tr("Max drawdown");
+    if (code == QLatin1String("flatten_on_stop"))
+        return tr("Closed by STOP");
+    if (code == QLatin1String("closed_in_account"))
+        return tr("Closed by hand in the account");
+    return code;
+}
+
 void DeploymentsView::set_kv(const QString& key, const QString& value, kit::Tone tone, const QString& tip) {
     QLabel* l = kv_values_.value(key);
     if (!l)
@@ -967,13 +1064,24 @@ void DeploymentsView::set_kv(const QString& key, const QString& value, kit::Tone
     kit::set_tone(l, tone);
 }
 
+void DeploymentsView::set_fill_headers() {
+    const QStringList heads = {
+        tr("TIME"), tr("SIDE"),    tr("QTY"),   tr("PRICE"), detail_live_ ? tr("SLIPPAGE") : tr("SLIPPAGE (SIM.)"),
+        tr("FEES"), tr("NET P&L"), tr("REASON")};
+    bool same = fills_model_->columnCount() == heads.size(); // this runs on every live tick
+    for (int i = 0; same && i < heads.size(); ++i)
+        same = fills_model_->headerData(i, Qt::Horizontal).toString() == heads.at(i);
+    if (!same)
+        fills_model_->set_headers(heads);
+}
+
 void DeploymentsView::render_detail() {
     const DeploymentsViewRow* r = row(selected_id());
     if (!r) {
         detail_stack_->setCurrentIndex(0);
         detail_header_->set_title(tr("Detail"));
         detail_header_->set_badge(QString());
-        for (QPushButton* b : {pause_btn_, stop_btn_, remove_btn_, log_btn_})
+        for (QPushButton* b : {resume_btn_, pause_btn_, stop_btn_, again_btn_, remove_btn_, log_btn_})
             b->setVisible(false);
         return;
     }
@@ -984,11 +1092,16 @@ void DeploymentsView::render_detail() {
     detail_header_->set_title(QStringLiteral("%1 · %2").arg(r->strategy, r->symbol));
     detail_header_->set_badge(r->mode.toUpper());
 
-    // Actions: a running deployment pauses / resumes and stops; a stopped one is removed.
+    // Actions: a running deployment pauses / resumes and stops; a stopped one is removed. A failed
+    // one would be started again with the terminal, so it has both.
     const bool active = r->active();
+    const DeploymentShown shown = deployment_shown(*r, now);
+    resume_btn_->setVisible(r->can_resume_trading());
+    resume_btn_->setEnabled(!r->pause_pending && !r->stop_pending);
     pause_btn_->setVisible(active);
-    stop_btn_->setVisible(active);
+    stop_btn_->setVisible(active || shown == DeploymentShown::Failed);
     remove_btn_->setVisible(!active);
+    again_btn_->setVisible(!active);
     log_btn_->setVisible(true);
     pause_btn_->setText(r->paused ? tr("RESUME") : tr("PAUSE"));
     pause_btn_->setAccessibleName(r->paused ? tr("Resume the selected deployment") : tr("Pause the selected deployment"));
@@ -1001,15 +1114,24 @@ void DeploymentsView::render_detail() {
     state_chip_->setToolTip(st.tip);
     kit::set_tone(state_chip_, st.tone);
     const bool live = r->mode == QLatin1String("live");
+    detail_live_ = live;
+    set_fill_headers();
     mode_chip_->setText(live ? tr("LIVE") : tr("PAPER"));
-    mode_chip_->setToolTip(live ? tr("Real money at the broker") : tr("Simulated fills on live prices"));
+    mode_chip_->setToolTip(live               ? tr("Real money at the broker")
+                           : r->public_prices ? tr("Simulated fills on public prices")
+                                              : tr("Simulated fills on live prices"));
     kit::set_tone(mode_chip_, live ? kit::Tone::Danger : kit::Tone::Ok);
     side_chip_->setText(r->side == QLatin1String("SELL") ? tr("SHORT") : tr("LONG"));
     side_chip_->setToolTip(tr("Entry side"));
     tf_chip_->setText(r->timeframe.toUpper());
     tf_chip_->setToolTip(tr("Bar timeframe the rules evaluate on"));
     broker_chip_->setVisible(!r->broker_id.isEmpty());
-    if (!r->broker_id.isEmpty()) {
+    if (r->public_prices) {
+        broker_chip_->setText(tr("PUBLIC PRICES"));
+        broker_chip_->setToolTip(tr("No broker is involved. The prices are renewed about every 30 seconds, and some "
+                                    "exchanges deliver them 15 minutes late."));
+        kit::set_tone(broker_chip_, kit::Tone::Dim);
+    } else if (!r->broker_id.isEmpty()) {
         broker_chip_->setText(r->broker_id.toUpper() +
                               (r->broker_connected ? tr("  ● CONNECTED") : tr("  ○ OFFLINE")));
         broker_chip_->setToolTip(r->broker_connected
@@ -1017,17 +1139,27 @@ void DeploymentsView::render_detail() {
                                      : tr("Broker not connected — connect it in Equity Trading to get live data"));
         kit::set_tone(broker_chip_, r->broker_connected ? kit::Tone::Ok : kit::Tone::Danger);
     }
-    alert_->setText(r->alert);
-    alert_->setVisible(!r->alert.isEmpty());
-    QString halt;
-    if (r->paused)
-        halt = tr("PAUSED — rules, stop-loss and take-profit are NOT monitored");
-    else if (r->risk_halted)
-        halt = r->halt_reason == QLatin1String("max_drawdown_limit")
-                   ? tr("HALTED — max drawdown limit hit; RESUME to trade again")
-                   : tr("HALTED — daily loss limit hit; resets on the next trading day");
-    halt_->setText(halt);
-    halt_->setVisible(!halt.isEmpty());
+    // Why it does not trade, in red when an open position is left to itself.
+    QStringList alerts, notes;
+    if (!r->alert.isEmpty())
+        alerts << r->alert;
+    if (shown == DeploymentShown::Paused)
+        notes << tr("PAUSED — rules, stop-loss and take-profit are NOT monitored");
+    else if (shown == DeploymentShown::Silent || shown == DeploymentShown::Blocked)
+        alerts << st.tip;
+    else if (shown == DeploymentShown::NoPrice)
+        (position_unwatched(*r, now) ? alerts : notes) << st.tip;
+    else if (shown == DeploymentShown::Settling || shown == DeploymentShown::MarketClosed ||
+             shown == DeploymentShown::LoadingHistory)
+        notes << st.tip;
+    if (active && r->risk_halted && !r->paused)
+        notes << (r->halt_reason == QLatin1String("max_drawdown_limit")
+                      ? tr("HALTED — max drawdown limit hit; RESUME to trade again")
+                      : tr("HALTED — daily loss limit hit; resets on the next trading day"));
+    alert_->setText(alerts.join(QLatin1Char('\n')));
+    alert_->setVisible(!alerts.isEmpty());
+    halt_->setText(notes.join(QLatin1Char('\n')));
+    halt_->setVisible(!notes.isEmpty());
 
     set_kv(QStringLiteral("ltp"), dv_price(r->ltp, r->symbol, r->currency));
     set_kv(QStringLiteral("pnl"), fmt::signed_money(r->net_pnl, r->currency), kit::sign_tone(r->net_pnl),
@@ -1037,7 +1169,9 @@ void DeploymentsView::render_detail() {
     set_kv(QStringLiteral("unreal"), fmt::signed_money(r->unrealized, r->currency), kit::sign_tone(r->unrealized));
     set_kv(QStringLiteral("position"), dv_position(*r));
     set_kv(QStringLiteral("trades"),
-           r->trades_today > 0 ? tr("%1 (%2 today)").arg(r->trades).arg(r->trades_today) : QString::number(r->trades));
+           r->trades_today > 0 ? tr("%1 (%2 opened today)").arg(r->trades).arg(r->trades_today)
+                               : QString::number(r->trades),
+           kit::Tone::None, tr("Closed trades, and the positions opened on the current exchange day"));
     set_kv(QStringLiteral("win"), r->trades > 0 ? fmt::pct(r->win_rate, 1, false) : kit::dash());
     set_kv(QStringLiteral("maxdd"), fmt::money(-std::abs(r->max_dd), r->currency), kit::Tone::None,
            tr("Largest fall of realized + unrealized P&L from its peak"));
@@ -1045,12 +1179,8 @@ void DeploymentsView::render_detail() {
            live ? tr("Estimated from the cost model") : tr("Simulated"));
     set_kv(QStringLiteral("uptime"), active && r->started_ms > 0 ? dv_span((now - r->started_ms) / 1000) : kit::dash());
     set_kv(QStringLiteral("signal"), dv_clock(r->last_signal_ms));
-    kit::Tone age_tone = kit::Tone::None;
-    if (active && r->last_update_ms > 0) {
-        const qint64 secs = (now - r->last_update_ms) / 1000;
-        age_tone = secs >= kDvDeadSecs ? kit::Tone::Danger : (secs >= kDvStaleSecs ? kit::Tone::Warn : kit::Tone::None);
-    }
-    set_kv(QStringLiteral("updated"), dv_updated_text(*r, now), age_tone, st.tip);
+    set_kv(QStringLiteral("updated"), dv_updated_text(*r, now), dv_age_tone(*r, now),
+           tr("When the last price arrived"));
 
     // RISK page: the deployment's limits.
     const auto limits = fincept::algo::DeploymentRiskLimits::from_json(r->risk_limits);
@@ -1059,14 +1189,17 @@ void DeploymentsView::render_detail() {
             l->setText(value);
     };
     const QString off = tr("off");
-    risk("qty", r->quantity > 0 ? fmt::quantity(r->quantity) : kit::dash());
+    risk("qty", dv_size(*r));
+    risk("book", live               ? tr("the broker account")
+                 : r->paper_account ? tr("the paper account: its cash, its fees")
+                                    : tr("a book of its own, without a cash limit"));
     risk("maxorder", r->max_order_value > 0 ? fmt::money(r->max_order_value, r->currency) : tr("no limit"));
     risk("maxloss", r->max_daily_loss > 0 ? fmt::money(r->max_daily_loss, r->currency) : tr("no limit"));
     risk("maxdd", limits.max_drawdown > 0 ? fmt::money(limits.max_drawdown, r->currency) : off);
     risk("maxtrades", limits.max_trades_per_day > 0 ? QString::number(limits.max_trades_per_day) : tr("unlimited"));
     risk("window", limits.has_window() ? tr("%1 – %2 (exchange time)").arg(limits.window_start, limits.window_end)
                                        : tr("any time"));
-    risk("session", limits.regular_session_only ? tr("yes") : tr("no"));
+    risk("session", tr("the exchange's regular session"));
     risk("flatten", limits.flatten_on_stop ? tr("yes (pre-ticked in the STOP confirmation)") : tr("no"));
 }
 
@@ -1169,6 +1302,7 @@ void DeploymentsView::set_history(const QString& id, const QVector<AlgoTradeRow>
     if (id != history_id_) {
         fills_model_->clear();
         log_model_->clear();
+        check_->set_loading();
     }
     history_id_ = id;
     if (loading) {
@@ -1180,10 +1314,22 @@ void DeploymentsView::set_history(const QString& id, const QVector<AlgoTradeRow>
     log_model_->upsert(events);
     fills_proxy_->resort();
     log_proxy_->resort();
-    fills_note_->setText(trades.isEmpty() ? tr("No fills yet.")
-                                          : tr("%1 fills, newest first (Price in the instrument's currency).")
-                                                .arg(trades.size()));
-    log_note_->setText(events.isEmpty() ? tr("Nothing logged yet.") : tr("%1 log lines, newest first.").arg(events.size()));
+    fills_note_->setText(trades.isEmpty()                ? tr("No fills yet.")
+                         : trades.size() < kHistoryLimit ? tr("%1 fills, newest first (Price in the instrument's "
+                                                              "currency).")
+                                                               .arg(trades.size())
+                                                         : tr("The newest %1 fills (Price in the instrument's "
+                                                              "currency). LOG… lists more.")
+                                                               .arg(trades.size()));
+    log_note_->setText(events.isEmpty() ? tr("Nothing logged yet.")
+                       : events.size() < kHistoryLimit
+                           ? tr("%1 log lines, newest first.").arg(events.size())
+                           : tr("The newest %1 log lines. LOG… lists more.").arg(events.size()));
+}
+
+void DeploymentsView::set_check(const QString& id, const DeploymentCheckData& data) {
+    if (id == history_id_)
+        check_->set_data(data);
 }
 
 void DeploymentsView::set_conditions(const QString& id, const QVector<DeploymentsCondRow>& rows, qint64 as_of_ms,
@@ -1193,7 +1339,7 @@ void DeploymentsView::set_conditions(const QString& id, const QVector<Deployment
     cond_id_ = id;
     cond_model_->upsert(rows);
     if (rows.isEmpty())
-        cond_note_->setText(tr("No rule status yet — it arrives with the deployment's first live update."));
+        cond_note_->setText(tr("No rule status yet: it needs the price history or two bars of live prices."));
     else
         cond_note_->setText(as_of_ms > 0 ? tr("As evaluated %1 (bar strategies: the last closed bar).")
                                                .arg(QDateTime::fromMSecsSinceEpoch(as_of_ms).toString(QStringLiteral("HH:mm:ss")))

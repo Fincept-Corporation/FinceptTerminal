@@ -40,6 +40,16 @@ Public API (stable; every call is safe from threads; nothing is printed to stdou
         yf.Ticker(sym).info as a plain dict, fetched at most once a day per symbol and shared
         by every script and process (disk JSON). {} when Yahoo has nothing for the symbol.
 
+    info = fy.with_quote(fy.info("AAPL"), fy.quotes(["AAPL"]).get("AAPL"))
+        The day's profile with the current quote laid over it: price, market cap and every ratio
+        built on them are of the quote's time.
+
+    info.update(fy.company_multiples("HSBC", info))
+        Replaces the price-vs-statement figures Yahoo gets wrong when the quote and the
+        statements are in different currencies or count different shares (depositary receipts,
+        Berkshire B). {} when Yahoo's own figures hold. fy.quoted_shares(info) is the whole
+        company counted in quoted shares - not sharesOutstanding, which is one class only.
+
     value = fy.cached("holders", "AAPL", lambda: fetch(...), max_age=86400)
         Any JSON-able payload, cached on disk per (kind, key) for max_age seconds; concurrent
         identical requests (threads or processes) wait for the one fetch. Return
@@ -52,7 +62,13 @@ Public API (stable; every call is safe from threads; nothing is printed to stdou
 
     rate = fy.fx_rate("EUR", "USD")
         Spot rate from the quote cache (EURUSD=X), None when unknown. 1.0 only for the same
-        currency - a missing rate is never 1.0.
+        currency - a missing rate is never 1.0. A minor-unit code stands for its currency
+        ("GBp" is taken as GBP); fy.major_currency("GBp") gives ("GBP", 100.0).
+
+    fy.not_from_yahoo("SBER.ME")
+        Name of the source that serves a symbol instead of Yahoo for this user (local_prices.py:
+        Moscow always, a user in mainland China for most symbols), else None. quotes(), bars(),
+        frame(), info() and the rest ask it by themselves; a quote row says so in "_source".
 
     fy.status()   {"breaker_open", "retry_at", "message", "backoff_until"}
     fy.stats(reset=False)   this process's counters (requests sent by kind, served from
@@ -106,6 +122,7 @@ import re
 import sys
 import threading
 import time
+import urllib.parse
 from datetime import date, datetime, timedelta, timezone
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -113,6 +130,8 @@ if _HERE not in sys.path:
     sys.path.append(_HERE)
 
 import fincept_paths  # noqa: E402
+import local_prices  # noqa: E402
+from local_prices import first as not_from_yahoo  # noqa: E402
 
 
 def _env_float(name, default):
@@ -143,6 +162,7 @@ NET_TIMEOUT = _env_float("FINCEPT_YF_TIMEOUT", 15)
 _V7_URL = "https://query1.finance.yahoo.com/v7/finance/quote"
 _SPARK_URL = "https://query1.finance.yahoo.com/v7/finance/spark"
 _SEARCH_URL = "https://query2.finance.yahoo.com/v1/finance/search"
+_TIMESERIES_URL = "https://query2.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/"
 _V7_CHUNK = 50
 _QUOTE_MEM_MAX = 5000
 _QUOTE_DISK_MAX = 3000
@@ -746,6 +766,12 @@ def get_json(url, params=None, timeout=None):
     return session().get_raw_json(url, params=params or {}, timeout=timeout or NET_TIMEOUT)
 
 
+def no_such_data(exc):
+    """True when get_json() failed because Yahoo has no such series for the symbol (a fund's
+    balance sheet), False when it did not answer."""
+    return getattr(getattr(exc, "response", None), "status_code", None) in (400, 404, 422)
+
+
 # ════════════════════════════════════════════════════════════════════════════
 # Exchange sessions (estimates from the exchange time zone Yahoo reports)
 # ════════════════════════════════════════════════════════════════════════════
@@ -908,7 +934,7 @@ def quote_expires(row, fetched):
     qt = str(row.get("quoteType") or "").upper()
     state = str(row.get("marketState") or "").upper()
     if qt == "CRYPTOCURRENCY" or state in ("REGULAR", "PRE", "POST", ""):
-        return fetched + QUOTE_LIVE_TTL_S
+        return fetched + max(QUOTE_LIVE_TTL_S, float(row.get("_ttl") or 0))
     tz = row.get("exchangeTimezoneName")
     # Just after the close a delayed feed (15-20 min on most non-US venues) still moves the
     # last price: keep re-checking every minute until delay + 20 min after the last trade.
@@ -1064,6 +1090,15 @@ def peek(kind, key):
     return None
 
 
+def fetched_at(kind, key):
+    """Epoch seconds at which the cached value for (kind, key) was fetched, None when nothing is
+    cached: what a payload built from the cache is stamped with."""
+    entry, _src = _get_entry(kind, key, float("inf"))
+    if isinstance(entry, dict) and not entry.get("negative"):
+        return _finite_num(entry.get("fetched"))
+    return None
+
+
 def cached(kind, key, fetch, max_age=INFO_TTL_S, stale_on_error=True):
     """fetch() at most once per max_age per (kind, key) across threads and processes. Keys are
     case-insensitive (hash a key whose case matters).
@@ -1135,6 +1170,11 @@ def cached(kind, key, fetch, max_age=INFO_TTL_S, stale_on_error=True):
         with _inflight_lock:
             _inflight.pop(k, None)
         ev.set()
+
+
+def yahoo_out():
+    """True while Yahoo has just left requests unanswered. The quote daemon, which counts them, replaces this."""
+    return False
 
 
 def _transient(e):
@@ -1282,7 +1322,7 @@ def ensure_tz(symbols):
     missing = []
     for s in symbols:
         u = str(s or "").strip().upper()
-        if not u or u in _tz_known:
+        if not u or u in _tz_known or not_from_yahoo(u):
             continue
         try:
             if c.lookup(u):
@@ -1296,6 +1336,29 @@ def ensure_tz(symbols):
             quote_entries(missing)
         except Exception:
             pass
+
+
+def _take_local(symbols, out):
+    """Quote `symbols` from local_prices into `out`; what it cannot be asked for is answered with an older row."""
+    global _quote_dirty
+    if not symbols:
+        return
+    try:
+        rows = local_prices.quotes(symbols)
+        failed = False
+    except Exception as e:
+        rows, failed = {}, True
+        _diag(f"local prices: {type(e).__name__}")
+    t = time.time()
+    with _quote_lock:
+        for s in symbols:
+            if s in rows:
+                out[s] = _quote_mem[s] = {"row": rows[s], "t": t, "src": "network"}
+                _quote_dirty = True
+            elif failed and s in _quote_mem:
+                out[s] = dict(_quote_mem[s], src="stale")
+            elif not failed:
+                _quote_miss[s] = t + 900
 
 
 def quote_entries(symbols, refresh=False):
@@ -1326,7 +1389,11 @@ def quote_entries(symbols, refresh=False):
                 _count("served_memory")
                 continue
             need.append(s)
+    local = [] if OFFLINE else [s for s in need if not_from_yahoo(s)]
+    _take_local(local, out)
+    need = [s for s in need if s not in local]
     if not need:
+        flush_quotes()
         return out
     failed = False
     session()
@@ -1369,6 +1436,8 @@ def quote_entries(symbols, refresh=False):
                 for s, _e in sorted(_quote_mem.items(), key=lambda kv: kv[1]["t"])[:len(_quote_mem) - _QUOTE_MEM_MAX]:
                     _quote_mem.pop(s, None)
             _quote_dirty = True
+    if failed and not OFFLINE:
+        _take_local([s for s in need if local_prices.stand_in(s) and (s not in out or out[s]["src"] == "stale")], out)
     if not failed:
         flush_quotes()
     return out
@@ -1391,10 +1460,60 @@ def quotes(symbols, refresh=False):
     return out
 
 
+# Markets Yahoo quotes in a minor unit: {code: (ISO currency, quoted units in one of it)}. Case
+# matters ("GBp" is pence, "GBP" pounds). Kept in step with src/core/market/InstrumentCurrency.cpp.
+MINOR_UNITS = {
+    "GBp": ("GBP", 100.0), "GBX": ("GBP", 100.0), "GBx": ("GBP", 100.0),
+    "ZAc": ("ZAR", 100.0), "ZAC": ("ZAR", 100.0),
+    "ILA": ("ILS", 100.0), "ILa": ("ILS", 100.0),
+    "KWF": ("KWD", 1000.0),
+    "USX": ("USD", 100.0), "USc": ("USD", 100.0),
+}
+
+
+# Currency a listing is quoted in, by its Yahoo suffix: search hits never say it, and some quotes do
+# not either. Mirror of src/core/market/InstrumentCurrency.
+_SUFFIX_CURRENCY = {
+    "NS": "INR", "BO": "INR", "L": "GBp", "TO": "CAD", "V": "CAD", "CN": "CAD", "NE": "CAD",
+    "AX": "AUD", "NZ": "NZD", "HK": "HKD", "T": "JPY", "KS": "KRW", "KQ": "KRW", "TW": "TWD", "TWO": "TWD",
+    "SS": "CNY", "SZ": "CNY", "SI": "SGD", "DE": "EUR", "F": "EUR", "BE": "EUR", "DU": "EUR", "HM": "EUR",
+    "HA": "EUR", "MU": "EUR", "SG": "EUR", "PA": "EUR", "AS": "EUR", "BR": "EUR", "LS": "EUR", "MC": "EUR",
+    "MI": "EUR", "IR": "EUR", "VI": "EUR", "HE": "EUR", "AT": "EUR", "SW": "CHF", "ST": "SEK", "OL": "NOK",
+    "CO": "DKK", "IC": "ISK", "SA": "BRL", "MX": "MXN", "JO": "ZAc", "TA": "ILA", "KL": "MYR", "BK": "THB",
+    "JK": "IDR", "IS": "TRY", "SR": "SAR", "WA": "PLN", "PR": "CZK", "BD": "HUF", "CA": "EGP", "QA": "QAR",
+    "VN": "VND", "ME": "RUB", "PS": "PHP", "AE": "AED", "KW": "KWF", "BA": "ARS", "SN": "CLP", "LM": "PEN",
+    "CL": "COP",
+}
+
+
+def listing_currency(symbol):
+    """"GBp" for VOD.L, "IDR" for BBCA.JK, "USD" for a bare ticker; None when it cannot be told
+    (indices, futures, options, an unknown suffix)."""
+    s = str(symbol or "").strip().upper()
+    if s.endswith("=X"):
+        pair = s[:-2]
+        return pair[-3:] if len(pair) in (3, 6) else None
+    if not s or s[0] == "^" or "=" in s or re.search(r"\d{6}[CP]\d{8}$", s):
+        return None
+    if "." in s:
+        return _SUFFIX_CURRENCY.get(s.rsplit(".", 1)[1])
+    coin = re.fullmatch(r"[A-Z0-9]{2,}-(USD|EUR|GBP|JPY|INR|CAD|AUD|KRW|BTC|ETH)", s)
+    return coin.group(1) if coin else "USD"
+
+
+def major_currency(code):
+    """(ISO currency, quoted units in one of it) of a currency code as Yahoo reports it:
+    "GBp" -> ("GBP", 100.0), "KWF" -> ("KWD", 1000.0), "eur" -> ("EUR", 1.0), None -> ("", 1.0)."""
+    c = str(code or "").strip()
+    return MINOR_UNITS.get(c) or (c.upper(), 1.0)
+
+
 def fx_rate(base, quote):
     """Spot rate converting `base` amounts into `quote` (EUR -> USD: EURUSD=X), from the quote
-    cache. None when unknown - never 1.0 unless the currencies are the same."""
-    b, q = str(base or "").strip().upper(), str(quote or "").strip().upper()
+    cache. None when unknown - never 1.0 unless the currencies are the same. A minor-unit code
+    stands for its currency: the rate is per pound, not per penny, as Yahoo's market caps and
+    statement figures are."""
+    b, q = major_currency(base)[0], major_currency(quote)[0]
     if not b or not q:
         return None
     if b == q:
@@ -1461,6 +1580,8 @@ def info(symbol, max_age=None):
         return {}
 
     def fetch():
+        if not_from_yahoo(sym):
+            return local_prices.profile(sym) or Negative(f"{not_from_yahoo(sym)} has no data for {sym}", 3600)
         yfm = yf()
         with _yf_errors() as errs:
             val = dict(yfm.Ticker(sym).info or {})
@@ -1480,6 +1601,242 @@ def info(symbol, max_age=None):
         return cached("info", sym, fetch, max_age=INFO_TTL_S if max_age is None else max_age)
     except NotAvailable:
         return {}
+
+
+def _finite_num(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def with_quote(profile, row):
+    """A copy of `profile` (info()) with a quotes() row laid over it.
+
+    The profile is kept for a day while the quote moves: after an earnings gap yesterday's price,
+    market cap, P/E and P/B would stand next to today's price. The row carries Yahoo's current
+    value of most of them; what it leaves out (EV, its multiples, P/S) moves with the market cap.
+    `row` None (Yahoo's quote does not know the symbol) or older than the profile's own quote (an
+    old row served while Yahoo throttles): the profile unchanged."""
+    out = dict(profile or {})
+    if not out or not row:
+        return out
+    row_time, own_time = _finite_num(row.get("regularMarketTime")), _finite_num(out.get("regularMarketTime"))
+    if row_time and own_time and row_time < own_time:
+        return out
+    old_cap = _finite_num(out.get("marketCap"))
+    symbol = out.get("symbol")
+    out.update({k: v for k, v in row.items() if v is not None and not k.startswith("_")})
+    if symbol:
+        out["symbol"] = symbol
+    price = _finite_num(row.get("regularMarketPrice"))
+    if price:
+        out["currentPrice"] = price
+    cap = _finite_num(out.get("marketCap"))
+    if not old_cap or not cap or cap == old_cap:
+        return out
+    for key in ("priceToSalesTrailing12Months", "priceToBook", "trailingPE", "forwardPE"):
+        multiple = _finite_num(out.get(key)) if row.get(key) is None else None
+        if multiple is not None:
+            out[key] = multiple * cap / old_cap
+    ev = _finite_num(out.get("enterpriseValue"))
+    if ev:
+        out["enterpriseValue"] = ev + cap - old_cap
+        for key in ("enterpriseToRevenue", "enterpriseToEbitda"):
+            multiple = _finite_num(out.get(key))
+            if multiple is not None:
+                out[key] = multiple * out["enterpriseValue"] / ev
+    return out
+
+
+def quoted_shares(info):
+    """The whole company counted in shares of the quoted line: market cap / price.
+
+    Yahoo's sharesOutstanding is one share class only (Alphabet: 5.9 of 12.3 billion); a value
+    per share or a deal size built on it is off by the other classes. None when it cannot be
+    told - never the one-class count."""
+    cap = _finite_num(info.get("marketCap"))
+    price = _finite_num(info.get("regularMarketPrice")) or _finite_num(info.get("currentPrice"))
+    implied = _finite_num(info.get("impliedSharesOutstanding"))
+    if implied is not None and implied <= 0:
+        implied = None
+    if not cap or not price or cap <= 0 or price <= 0:
+        return implied
+    shares = cap / (price / major_currency(info.get("currency"))[1])
+    # The same count without the rounding of the price; a stale one (before a split) is not used.
+    return implied if implied and abs(implied / shares - 1.0) <= 0.02 else shares
+
+
+def _latest_balance_totals(balance):
+    """{"common", "minority", "preferred", "period"} of the newest period of a {period: {line:
+    value}} balance sheet that reports shareholders' equity; None when none does.
+
+    Common equity comes first: "Stockholders Equity" includes the preferred stock, which does
+    not belong to the shareholders a price or a market cap stands for."""
+    for period in sorted(balance or {}, reverse=True):
+        lines = balance[period] or {}
+        minority = _finite_num(lines.get("Minority Interest")) or 0.0
+        preferred = _finite_num(lines.get("Preferred Stock Equity"))
+        if preferred is None:
+            preferred = _finite_num(lines.get("Preferred Stock")) or 0.0
+        common = _finite_num(lines.get("Common Stock Equity"))
+        if common is None:
+            total = _finite_num(lines.get("Stockholders Equity"))
+            if total is None:
+                gross = _finite_num(lines.get("Total Equity Gross Minority Interest"))
+                total = gross - minority if gross is not None else None
+            if total is None:
+                continue
+            common = total - preferred
+        return {"common": common, "minority": minority, "preferred": preferred, "period": str(period)[:10]}
+    return None
+
+
+# Statement lines balance_totals() asks for: Yahoo's series name -> yfinance's line name.
+_BALANCE_LINES = {
+    "CommonStockEquity": "Common Stock Equity",
+    "StockholdersEquity": "Stockholders Equity",
+    "TotalEquityGrossMinorityInterest": "Total Equity Gross Minority Interest",
+    "MinorityInterest": "Minority Interest",
+    "PreferredStockEquity": "Preferred Stock Equity",
+    "PreferredStock": "Preferred Stock",
+}
+
+
+def balance_totals(symbol):
+    """_latest_balance_totals() of a company's last balance sheet (quarterly or annual) plus its
+    "currency", a day per symbol. {} when Yahoo has none or does not answer.
+
+    The currency is the statements' own: Yahoo's profile says Vale reports in reais while its
+    statement figures are in dollars. yfinance's statement frames leave it out, so the few lines
+    are asked for directly (one small request)."""
+    def fetch():
+        sym = str(symbol).strip().upper()
+        now = int(time.time())
+        types = [span + line for span in ("quarterly", "annual") for line in _BALANCE_LINES]
+        try:
+            data = get_json(_TIMESERIES_URL + urllib.parse.quote(sym, safe=""),
+                            {"symbol": sym, "type": ",".join(types),
+                             "period1": now - 3 * 366 * 86400, "period2": now + 86400})
+        except Exception as e:
+            if no_such_data(e):
+                return Partial({}, 6 * 3600)
+            raise
+        tables = {"quarterly": {}, "annual": {}}
+        currency = {"quarterly": {}, "annual": {}}
+        for series in ((data or {}).get("timeseries") or {}).get("result") or []:
+            name = (((series or {}).get("meta") or {}).get("type") or [""])[0]
+            span = "quarterly" if name.startswith("quarterly") else "annual"
+            line = _BALANCE_LINES.get(name[len(span):])
+            for point in (series.get(name) or []) if line else []:
+                if not isinstance(point, dict) or not point.get("asOfDate"):
+                    continue
+                day = str(point["asOfDate"])
+                tables[span].setdefault(day, {})[line] = (point.get("reportedValue") or {}).get("raw")
+                if point.get("currencyCode"):
+                    currency[span][day] = str(point["currencyCode"])
+        found = [dict(t, currency=currency[span].get(t["period"]))
+                 for span in ("quarterly", "annual") for t in [_latest_balance_totals(tables[span])] if t]
+        if not found:
+            return Partial({}, 6 * 3600)
+        return max(found, key=lambda t: t["period"])  # the quarterly one of two equally new
+
+    try:
+        return cached("balance_totals", symbol, fetch) or {}
+    except Exception as e:
+        _diag(f"WARNING Balance sheet unavailable symbol={symbol} error={type(e).__name__}")
+        return {}
+
+
+def _per_share_basis(info, shares):
+    """How many of the shares behind Yahoo's per-share statement figures (book value, cash,
+    revenue per share) make one quoted share: about 1 for an ordinary listing, far from it when
+    those figures are per ordinary share and the quote is not. None when Yahoo gives neither."""
+    for total, per_share in (("totalCash", "totalCashPerShare"), ("totalRevenue", "revenuePerShare")):
+        t, p = _finite_num(info.get(total)), _finite_num(info.get(per_share))
+        if shares and t and p and t > 0 and p > 0:
+            return t / p / shares
+    return None
+
+
+def company_multiples(symbol, info, rates=None):
+    """{Yahoo info key: corrected value} for the price-vs-statement figures of `info`; {} when
+    Yahoo's own hold.
+
+    Yahoo divides the quote by a per-share statement figure without looking at the units of
+    either. That fails when
+      * the statements are in another currency (ASML: dollars over euros, a P/B of 1,154;
+        TSMC: dollars over Taiwan dollars, a P/S of 0.37), or
+      * the figure is per ordinary share and the quote is not (one HSBC receipt is five shares,
+        so its P/B reads 6.2 instead of 1.4; Berkshire's book value is per A share, the B quote
+        is 1/1500 of it).
+    Company totals have neither problem: market cap against common equity, revenue and EBITDA,
+    converted into the quote's currency at the spot rate. The per-share figures are then per
+    quoted share, in the quote's currency (pounds, not pence). What cannot be computed - no rate,
+    no balance sheet - is None, never Yahoo's mixed figure.
+
+    `rates` (optional dict) keeps the exchange rates of one batch."""
+    def rate_from(currency):
+        if currency == trade:
+            return 1.0
+        pair = (currency, trade)
+        if pair not in rates:
+            try:
+                rates[pair] = fx_rate(currency, trade)
+            except Exception as e:
+                _diag(f"WARNING FX rate lookup failed pair={currency}{trade} error={type(e).__name__}")
+                rates[pair] = None
+        return rates[pair]
+
+    rates = {} if rates is None else rates
+    trade = major_currency(info.get("currency"))[0]
+    reported = major_currency(info.get("financialCurrency"))[0]
+    shares = quoted_shares(info)
+    cross = bool(trade and reported and trade != reported)
+    if not cross:
+        if all(info.get(k) is None for k in ("bookValue", "priceToBook", "enterpriseValue")):
+            return {}  # an index, a currency, most funds: nothing here to correct
+        basis = _per_share_basis(info, shares)
+        if basis is not None:
+            if 0.8 <= basis <= 1.25:  # share issues and buybacks since the last report
+                return {}
+        elif trade != "USD" or "." in str(symbol) or info.get("country") in (None, "", "United States"):
+            return {}  # not a foreign company listed in New York, so not a depositary receipt
+    out = dict.fromkeys(("priceToBook", "bookValue", "enterpriseValue", "priceToSalesTrailing12Months",
+                         "enterpriseToRevenue", "enterpriseToEbitda", "revenuePerShare", "totalCashPerShare"))
+    rate = rate_from(reported) if cross else 1.0  # the profile's revenue, EBITDA, cash and debt
+    if cross:
+        out["fx_rate_statement_to_price"] = rate
+    cap = _finite_num(info.get("marketCap"))
+    totals = balance_totals(symbol)
+    book_rate = rate_from(major_currency(totals.get("currency"))[0] or reported or trade)  # the balance sheet's
+    common = totals.get("common")
+    if common is not None and book_rate:
+        if cap and common > 0:
+            out["priceToBook"] = cap / (common * book_rate)
+        if shares:
+            out["bookValue"] = common * book_rate / shares
+    if not rate:
+        return out
+    revenue, ebitda = _finite_num(info.get("totalRevenue")), _finite_num(info.get("ebitda"))
+    if cap and revenue and revenue > 0:
+        out["priceToSalesTrailing12Months"] = cap / (revenue * rate)
+    debt, cash = _finite_num(info.get("totalDebt")), _finite_num(info.get("totalCash"))
+    for key, total in (("revenuePerShare", revenue), ("totalCashPerShare", cash)):
+        if total is not None and shares:
+            out[key] = total * rate / shares
+    if cap and common is not None and book_rate and not (debt is None and cash is None):
+        # Yahoo's definition: market cap + debt + preferred stock + minority interest - cash.
+        ev = cap + ((debt or 0.0) - (cash or 0.0)) * rate + (totals["preferred"] + totals["minority"]) * book_rate
+        out["enterpriseValue"] = ev
+        if revenue and revenue > 0:
+            out["enterpriseToRevenue"] = ev / (revenue * rate)
+        if ebitda:
+            out["enterpriseToEbitda"] = ev / (ebitda * rate)
+    return out
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -1517,7 +1874,7 @@ def search(query, limit=10):
             continue
         out.append({"symbol": sym, "name": q.get("longname") or q.get("shortname", ""),
                     "exchange": q.get("exchange", ""), "type": q.get("quoteType", "EQUITY"),
-                    "currency": q.get("currency", "USD"), "industry": q.get("industry", "")})
+                    "currency": q.get("currency") or listing_currency(sym), "industry": q.get("industry", "")})
     return out
 
 
@@ -1601,7 +1958,37 @@ def store():
         if _store_obj is None:
             ps = _price_store_module()
 
+            class _Fetcher(ps.YahooFetcher):
+                """Yahoo, or whoever has the symbol instead (local_prices)."""
+
+                def _elsewhere(self, symbol, interval, start, end):
+                    try:
+                        df, meta = local_prices.history(symbol, "1h" if interval == "4h" else interval, start, end)
+                    except local_prices.NotFound as e:
+                        raise ps.PriceDataError(symbol, "UNKNOWN_SYMBOL" if "no symbol" in str(e)
+                                                else "NO_DATA_IN_RANGE", str(e))
+                    except Exception as e:
+                        raise ps.PriceDataError(symbol, "NETWORK", f"Could not reach the price source of {symbol} "
+                                                                   f"({type(e).__name__}). Check the connection.")
+                    row = (_quote_mem.get(symbol) or {}).get("row") or {}
+                    meta.setdefault("name", row.get("longName"))
+                    meta["instrumentType"] = meta.get("instrumentType") or row.get("quoteType")
+                    return ps.FetchResult(df, meta)
+
+                def __call__(self, symbol, interval, start, end):
+                    if not_from_yahoo(symbol) or (yahoo_out() and local_prices.stand_in(symbol)):
+                        return self._elsewhere(symbol, interval, start, end)
+                    try:
+                        return super().__call__(symbol, interval, start, end)
+                    except ps.PriceDataError as e:
+                        if e.code not in ("NETWORK", "RATE_LIMITED") or not local_prices.stand_in(symbol):
+                            raise
+                        return self._elsewhere(symbol, interval, start, end)
+
             class _Store(ps.PriceStore):
+                def __init__(self):
+                    super().__init__(fetcher=_Fetcher())
+
                 def ttl_for(self, meta, interval):
                     return bar_ttl(meta, interval)
 
@@ -1685,13 +2072,16 @@ def frame(symbol, period=None, interval="1d", start=None, end=None, adjust="spli
     index; columns Open High Low Close Volume (+ Dividends Splits for adjust='none').
     Raises price_store.PriceDataError."""
     ps = _price_store_module()
-    today = datetime.now(timezone.utc).date()
+    now = datetime.now(timezone.utc)
     sessions = None
     if start is None:
-        s, sessions = period_start(period or "1mo", interval, today)
+        s, sessions = period_start(period or "1mo", interval, now.date())
     else:
         s = start if isinstance(start, date) else date.fromisoformat(str(start)[:10])
-    e = today if end is None else (end if isinstance(end, date) else date.fromisoformat(str(end)[:10]))
+    # Up to the newest day anywhere: Sydney and Auckland trade tomorrow's date (UTC) for their
+    # first hours, and ending at today's would cut the running session off the chart.
+    newest = (now + timedelta(hours=14)).date()
+    e = newest if end is None else (end if isinstance(end, date) else date.fromisoformat(str(end)[:10]))
     if e < s:
         e = s
     res = bars([symbol], s, e, interval=interval, adjust=adjust, max_age=max_age)
@@ -1851,8 +2241,8 @@ _SPARK_MEM_MAX = 2000
 
 
 def spark(symbols, range_="5d", interval="1h", max_age=300):
-    """{symbol: [close, ...]} from Yahoo's spark endpoint (20 symbols per request), cached in
-    memory max_age seconds per symbol. Symbols Yahoo has no series for are absent. Raises
+    """{symbol: [close, ...]} from Yahoo's spark endpoint (20 symbols per request), or from the bars
+    of a symbol Yahoo is not asked for, cached in memory max_age seconds per symbol. Symbols Yahoo has no series for are absent. Raises
     when a request fails (the caller falls back to the bar cache)."""
     syms = list(dict.fromkeys(str(s).strip() for s in symbols if s and str(s).strip()))
     out = {}
@@ -1866,6 +2256,15 @@ def spark(symbols, range_="5d", interval="1h", max_age=300):
                 out[s] = hit[1]
             else:
                 need.append(s)
+    for s in [s for s in need if not_from_yahoo(s)]:
+        need.remove(s)
+        try:
+            closes = frame(s, range_, interval, adjust="split")[0]["Close"]
+        except Exception:
+            continue
+        out[s] = [round(float(v), 4) for v in closes if math.isfinite(float(v))]
+        with _json_lock:
+            _spark_mem[(s.upper(), range_, interval)] = (time.time(), out[s])
     for i in range(0, len(need), 20):
         chunk = need[i:i + 20]
         res = get_json(_SPARK_URL, {"symbols": ",".join(chunk), "range": range_, "interval": interval,

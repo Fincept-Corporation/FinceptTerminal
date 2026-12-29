@@ -125,6 +125,7 @@ class AiChatBubble : public QWidget {
     /// In-memory only — never written to ChatRepository. The whole point of the bubble is
     /// to stay separate from the AI Chat tab.
     std::vector<ai_chat::ConversationMessage> chat_history_;
+    QString history_notice_shown_; ///< what this chat was already told about unsent history
 
     // Mirror: a turn sent from the AI Chat tab that starts operating the terminal (opening a
     // screen, working its controls) takes the user away from the chat. From that moment the
@@ -178,6 +179,7 @@ class AiChatBubble : public QWidget {
     void refresh_welcome_setup();
     void add_turn(screens::aichat::TurnRole role, const QString& text,
                   screens::aichat::NoticeKind notice = screens::aichat::NoticeKind::None);
+    void send_message(const QString& text);
     void add_fincept_notice(const QString& error); // out of credits / sign-in rejected
     void add_route_notice(const QString& text);    // a harness was unavailable (fallback / ask / fail)
     void append_tool_chunk(const QString& text);

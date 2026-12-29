@@ -9,15 +9,16 @@
 // at the alpha tail, per period (negative = loss) in every op; `sharpe_ratio` is
 // annualised (× √252) and `sharpe_ratio_daily` the per-period one; values that
 // cannot be computed are null and shown as "—".
+#include "core/market/MarketProfile.h"
 #include "screens/ai_quant_lab/QuantModulePanel.h"
 #include "screens/ai_quant_lab/QuantModulePanel_AdvancedHelpers.h"
 #include "screens/ai_quant_lab/QuantModulePanel_Common.h"
 #include "screens/ai_quant_lab/QuantModulePanel_GsHelpers.h"
 #include "screens/ai_quant_lab/QuantModulePanel_ResultCharts.h"
 #include "screens/ai_quant_lab/QuantModulePanel_Styles.h"
+#include "services/ai_quant_lab/AIQuantLabService.h"
 #include "ui/charts/MatrixHeatmap.h"
 #include "ui/tables/BarCellDelegate.h"
-#include "services/ai_quant_lab/AIQuantLabService.h"
 #include "ui/theme/Theme.h"
 
 #include <QAbstractItemView>
@@ -101,7 +102,7 @@ struct FortAssetInputs {
 
 FortAssetInputs build_fort_asset_row(const QString& key_prefix, QWidget* parent,
                                      QHash<QString, QLineEdit*>& text_inputs, QHash<QString, QComboBox*>& combo_inputs,
-                                     const QString& default_tickers = "AAPL,MSFT,GOOG,TSLA,AMZN") {
+                                     const QString& us_tickers = "AAPL,MSFT,GOOG,TSLA,AMZN") {
     auto* row = new QWidget(parent);
     auto* hl = new QHBoxLayout(row);
     hl->setContentsMargins(0, 0, 0, 0);
@@ -110,7 +111,7 @@ FortAssetInputs build_fort_asset_row(const QString& key_prefix, QWidget* parent,
     auto* tk = new QLineEdit(row);
     tk->setPlaceholderText(QCoreApplication::translate(
         "QuantModulePanel", "Tickers (comma-separated, >= 2). Returns fetched via Yahoo Finance."));
-    tk->setText(default_tickers);
+    tk->setText(core::market::home_symbol_list(us_tickers));
     tk->setStyleSheet(input_ss());
     text_inputs[key_prefix + "_tickers"] = tk;
 
@@ -211,7 +212,8 @@ QWidget* QuantModulePanel::build_fortitudo_panel() {
         set_action(pm_run, [this]() {
             const QString tk = text_inputs_["ft_pm_tickers"]->text().trimmed();
             if (tk.isEmpty()) {
-                display_error(tr("Enter at least 2 tickers (e.g. AAPL,MSFT,GOOG)."));
+                display_error(tr("Enter at least 2 tickers (e.g. %1).")
+                                  .arg(core::market::home_symbol_list(QStringLiteral("AAPL,MSFT,GOOG"))));
                 return;
             }
             QJsonObject params;

@@ -20,9 +20,9 @@ void NtfyProvider::save_fields(SettingsRepository& r, const QString& cat) {
     set_secret(r, cat + ".token", token_, cat);
 }
 
-void NtfyProvider::send(const NotificationRequest& req, std::function<void(bool, QString)> cb) {
+void NtfyProvider::send(const NotificationRequest& req, DeliveryCallback cb) {
     if (!is_configured()) {
-        cb(false, "Not configured");
+        cb(not_configured());
         return;
     }
 

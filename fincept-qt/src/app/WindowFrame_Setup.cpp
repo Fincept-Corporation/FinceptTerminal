@@ -73,15 +73,18 @@
 #include "screens/settings/SettingsScreen.h"
 #include "screens/support/SupportScreen.h"
 #include "screens/surface_analytics/SurfaceAnalyticsScreen.h"
+#include "screens/trade_journal/TradeJournalScreen.h"
 #include "screens/trade_viz/TradeVizScreen.h"
 #include "screens/watchlist/WatchlistScreen.h"
 #include "ui/navigation/DockStatusBar.h"
 #include "ui/navigation/DockToolBar.h"
 #include "ui/navigation/FKeyBar.h"
+#include "ui/navigation/KeyRouting.h"
 #include "ui/pushpins/PushpinBar.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/PythonSetupBanner.h"
 
+#include <QShortcut>
 #include <QStackedWidget>
 #include <QVBoxLayout>
 
@@ -266,9 +269,19 @@ void WindowFrame::setup_dock_screens() {
     dock_router_->register_factory("asia_markets", [](QWidget* parent) { return new screens::AsiaMarketsScreen(parent); });
     dock_router_->register_factory("relationship_map", [](QWidget* parent) { return new screens::RelationshipMapScreen(parent); });
     dock_router_->register_factory("equity_trading", [](QWidget* parent) { return new screens::EquityTradingScreen(parent); });
+    dock_router_->register_factory("trade_journal",
+                                   [](QWidget* parent) { return new screens::TradeJournalScreen(parent); });
     dock_router_->register_factory("alpha_arena", [](QWidget* parent) { return new screens::AlphaArenaScreen(parent); });
     dock_router_->register_factory("polymarket", [](QWidget* parent) { return new screens::PolymarketScreen(parent); });
-    dock_router_->register_factory("derivatives", [](QWidget* parent) { return new screens::DerivativesScreen(parent); });
+    dock_router_->register_factory("derivatives", [](QWidget* parent) {
+        auto* screen = new screens::DerivativesScreen(parent);
+        // Its page keys (Ctrl+1, Ctrl+2 …) work while the keyboard is in it. Everywhere else they switch windows.
+        QList<QKeySequence> own_keys;
+        for (const auto* shortcut : screen->findChildren<QShortcut*>(QString(), Qt::FindDirectChildrenOnly))
+            own_keys << shortcut->key();
+        ui::claim_keys(screen, own_keys);
+        return screen;
+    });
     dock_router_->register_factory("fno", [](QWidget* parent) { return new screens::fno::FnoScreen(parent); });
     dock_router_->register_factory("equity_research", [](QWidget* parent) { return new screens::EquityResearchScreen(parent); });
     dock_router_->register_factory("screener", [](QWidget* parent) { return new screens::ScreenerScreen(parent); });

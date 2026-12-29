@@ -14,7 +14,7 @@ Command-line entry points in this directory (each prints one JSON object):
 
 __version__ = "1.0.0"
 __author__ = "Fincept Corporation"
-__email__ = "support@fincept.in"
+__email__ = "support@finceptterminal.ai"
 
 # Module metadata
 __all__ = [

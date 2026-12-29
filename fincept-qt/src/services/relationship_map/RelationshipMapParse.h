@@ -18,12 +18,16 @@
 //       "insider_transactions": [{date, insider, position, text, kind, shares, value, price,
 //                                 currency, ownership}]                     newest first
 //       "insider_summary": {window, purchases_shares, purchases_count, sales_shares,
-//                           sales_count, net_shares, net_pct, total_insider_shares,
-//                           buy_value, sell_value, currency}
+//                           sales_count, net_shares, net_pct, total_insider_shares,   (Yahoo's
+//                           table: "purchases" include awards and option exercises)
+//                           open_buys, open_sells, open_unpriced, buy_value, sell_value,
+//                           currency}                              (open-market trades only)
 //       "peers": [{… v1 fields …, industry, country, operating_margins, revenue,
 //                  financial_currency}],  "peer_source"
 //       "correlation": {window, interval, as_of, observations, symbols[], labels{}, roles{},
-//                       matrix[[…]] (null = n/a), returns{}, beta{}, spark{sym: [..]}}
+//                       matrix[[…]] (null = n/a), returns{}, company_returns{} (the company
+//                       over the same dates), since{sym: the first of those dates}, beta{},
+//                       spark{sym: [..]} (null before the first trade)}
 //       "fund": {family, category, legal_type, total_assets,
 //                holdings: [{symbol, name, weight}], sector_weights: [{sector, weight}],
 //                asset_classes: {…}}
@@ -109,7 +113,10 @@ QString section_state_text(RelSectionState s);
 /// Section ids whose last run failed (timeout / skipped / error) — what RETRY re-fetches.
 QStringList failed_sections(const RelationshipData& d);
 
-/// The relative-value heuristic (company P/E vs the median of same-currency peers).
+/// The median of fewer peers is one company's P/E, or the middle of two.
+inline constexpr int kMinValuationPeers = 3;
+/// The relative-value heuristic (company P/E vs the median of same-currency peers). Fewer than
+/// kMinValuationPeers comparable P/Es: "INSUFFICIENT DATA", with peer_count saying how many there are.
 ValuationSignal compute_valuation(const CompanyInfo& co, const QVector<PeerCompany>& peers);
 
 } // namespace fincept::relmap

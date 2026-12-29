@@ -25,12 +25,15 @@
 #include "screens/code_editor/NotebookInspector.h"
 #include "screens/common/ISectionLinked.h"
 #include "screens/common/IStatefulScreen.h"
+#include "screens/common/RecoveryStore.h"
 
 #include <QDateTime>
 #include <QHash>
 #include <QSet>
 #include <QVector>
 #include <QWidget>
+
+#include <memory>
 
 class QKeyEvent;
 class QPushButton;
@@ -73,6 +76,7 @@ class CodeEditorScreen : public QWidget, public IStatefulScreen, public ISection
     QString state_key() const override { return "code_editor"; }
     int state_version() const override { return 1; }
     void flush_pending_state() override;
+    bool hand_over() override;
 
   protected:
     void hideEvent(QHideEvent* event) override;
@@ -100,7 +104,7 @@ class CodeEditorScreen : public QWidget, public IStatefulScreen, public ISection
     void close_notebook();
     void open_dialog();
     void open_template(int catalog_index);
-    void recover_unsaved();
+    void show_kept_copies();
     bool save();
     bool save_as();
     bool write_to(const QString& path, bool quiet);
@@ -174,9 +178,16 @@ class CodeEditorScreen : public QWidget, public IStatefulScreen, public ISection
     void run_find(bool restart, bool backwards);
     void clear_find();
     void add_recent(const QString& path);
-    void autosave_tick();
-    QString recovery_path() const;
+    /// Puts unsaved changes where they survive: into the file when autosave may write it, else
+    /// into the recovery copy. False when neither took them.
+    bool keep_changes();
     bool write_recovery();
+    /// The changes in the copy are saved or given up.
+    void drop_recovery();
+    /// Shows a recovery copy as the open notebook; false when it is gone or another panel has it.
+    bool open_recovery(const QString& id);
+    /// Another notebook panel that has this file open: with autosave they would overwrite each other.
+    bool open_elsewhere(const QString& path) const;
     void on_theme_refresh();
     void on_appearance_settled();
     void retranslate();
@@ -237,7 +248,11 @@ class CodeEditorScreen : public QWidget, public IStatefulScreen, public ISection
     QVector<RecentNotebook> recent_;
     QDateTime saved_at_;
     QDateTime autosaved_at_;
+    QDateTime recovered_at_; ///< when the recovery copy was last written
     QString save_error_;
+    std::shared_ptr<RecoveryWriter> recovery_;
+    quint64 recovery_revision_ = 0;
+    bool handed_over_ = false; ///< another window's panel continues with this notebook
     bool theme_refresh_pending_ = false;
 
     // ── Widgets ──────────────────────────────────────────────────────────────

@@ -194,8 +194,16 @@ class TestEquityFinancialsAnalytics : public QObject {
     void quarterly_annualises_and_averages();
     void ttm_sums_flows_and_takes_latest_stocks();
     void bank_template_and_ratios();
+    void a_bank_that_names_no_total_revenue();
+    void costs_that_are_filed_in_part();
+    void a_provision_whatever_its_sign();
+    void every_bridge_adds_up();
     void negative_earnings();
     void missing_lines_say_why();
+    void preferred_stock_is_not_common();
+    void a_running_total_counts_no_month_twice();
+    void every_fiscal_year_has_its_scores();
+    void piotroski_bands();
 };
 
 void TestEquityFinancialsAnalytics::helpers() {
@@ -367,6 +375,123 @@ void TestEquityFinancialsAnalytics::industrial_altman_variants() {
     QVERIFY(a.altman.variant.startsWith(QStringLiteral("Z''")));
 }
 
+void TestEquityFinancialsAnalytics::a_running_total_counts_no_month_twice() {
+    const FinancialsData fd = fx_acme();
+    const auto total = [](const FinancialsData& data, fin_model::Period basis) {
+        return fin_an::analyse(data, basis).line(QStringLiteral("fcf_cum"));
+    };
+    QCOMPARE(total(fd, fin_model::Period::Annual).v, (QVector<double>{120, 260, 430}));
+    // Operating cash flow less capex of the quarters: 40, 40, 42, 48, 43.
+    QCOMPARE(total(fd, fin_model::Period::Quarterly).v, (QVector<double>{40, 80, 122, 170, 213}));
+    // Three fiscal years, then the twelve months to March 2025 (173). Nine of them are in fiscal 2024
+    // already: only the March quarter is new, 430 + 43. Adding the 173 gave 603.
+    const fin_an::Analysis ttm = fin_an::analyse(fd, fin_model::Period::Ttm);
+    QCOMPARE(ttm.count(), 4);
+    QVERIFY(fx_near(ttm.line(QStringLiteral("fcf")).at(3), 173.0));
+    QCOMPARE(ttm.line(QStringLiteral("fcf_cum")).v, (QVector<double>{120, 260, 430, 473}));
+
+    // A year without a cash-flow statement is left out, and said to be.
+    FinancialsData gap = fd;
+    gap.cash_flow.removeAt(1); // fiscal 2023
+    const fin_an::Series with_gap = total(gap, fin_model::Period::Annual);
+    QCOMPARE(with_gap.at(2), 290.0);
+    QVERIFY(with_gap.note_at(0).isEmpty());
+    QVERIFY(with_gap.note_at(2).contains(QStringLiteral("FY2023")));
+
+    // The March quarter is not on file: no total for those twelve months rather than one that lacks it.
+    FinancialsData no_quarter = fd;
+    no_quarter.q_cash_flow.removeFirst();
+    const fin_an::Series short_of_one = total(no_quarter, fin_model::Period::Ttm);
+    QCOMPARE(short_of_one.at(2), 430.0);
+    QVERIFY(std::isnan(short_of_one.at(3)));
+    QVERIFY(short_of_one.note_at(3).startsWith(QStringLiteral("n/a")));
+}
+
+void TestEquityFinancialsAnalytics::every_fiscal_year_has_its_scores() {
+    fin_an::Context ctx;
+    ctx.sector = QStringLiteral("Industrials");
+    ctx.market_cap = 3000;
+    const auto years = fin_an::yearly_scores(fx_acme(), ctx);
+    QCOMPARE(years.size(), 3);
+    QCOMPARE(years[0].label, QStringLiteral("FY2024"));
+    QCOMPARE(years[0].end, QDate(2024, 12, 31));
+    QCOMPARE(years[2].label, QStringLiteral("FY2022"));
+    // The latest year is what the Financials sections show.
+    const fin_an::Analysis a = fin_an::analyse(fx_acme(), fin_model::Period::Annual, ctx);
+    QCOMPARE(years[0].piotroski.passed, a.piotroski.passed);
+    QCOMPARE(years[0].altman.value, a.altman.value);
+    QCOMPARE(years[0].beneish.value, a.beneish.value);
+    QCOMPARE(years[0].altman.value, years[0].altman_z.value); // a manufacturer: Z fits
+    QVERIFY(fx_near(years[0].altman_zpp.value, 4.046128, 1e-4));
+
+    // Fiscal 2023 against 2022: all nine tests pass.
+    QCOMPARE(years[1].piotroski.passed, 9);
+    QCOMPARE(years[1].piotroski.period_label, QStringLiteral("FY2023 vs FY2022"));
+    const double zpp = 6.56 * (480.0 / 2200) + 3.26 * (500.0 / 2200) + 6.72 * (247.0 / 2200) + 1.05 * (950.0 / 1250);
+    QVERIFY(fx_near(years[1].altman_zpp.value, zpp));
+    // Today's market value says nothing about 2023.
+    QVERIFY(std::isnan(years[1].altman_z.value));
+    QVERIFY(years[1].altman_z.note.contains(QStringLiteral("today")));
+    QCOMPARE(years[1].altman.value, years[1].altman_zpp.value);
+
+    // The first year has none before it.
+    QVERIFY(std::isnan(years[2].piotroski.value));
+    QVERIFY(std::isnan(years[2].beneish.value));
+    QVERIFY(years[2].piotroski.note.contains(QStringLiteral("two fiscal years")));
+    QVERIFY(std::isfinite(years[2].altman_zpp.value));
+    QVERIFY(fin_an::yearly_scores(fx_sparse(), ctx).isEmpty()); // no balance sheet at all
+}
+
+void TestEquityFinancialsAnalytics::piotroski_bands() {
+    const auto score = [](const FinancialsData& fd) { return fin_an::yearly_scores(fd, {}).first().piotroski; };
+    // 8 of 9: strong. New shares on top of that make 7: average, as 8-9 is what the paper calls high.
+    QCOMPARE(fin_an::zone_label(score(fx_acme())), QStringLiteral("STRONG"));
+    FinancialsData diluted = fx_acme();
+    diluted.balance_sheet.first().second.insert(QStringLiteral("Ordinary Shares Number"), 110);
+    QCOMPARE(score(diluted).passed, 7);
+    QCOMPARE(score(diluted).zone, fin_an::Zone::Grey);
+    QCOMPARE(fin_an::zone_label(score(diluted)), QStringLiteral("AVERAGE"));
+
+    // A bank has seven tests: 5 of 7.
+    const fin_an::Score bank = score(fx_bank());
+    QCOMPARE(bank.available, 7);
+    QCOMPARE(bank.passed, 5);
+    QCOMPARE(bank.zone, fin_an::Zone::Grey);
+
+    // Everything got worse; only profit and operating cash flow are still above zero: 2 of 9.
+    FinancialsData worse;
+    fx_add(worse.income_statement, "2023-12-31", {{"Total Revenue", 1000}, {"Gross Profit", 500}, {"Net Income", 100}});
+    fx_add(worse.income_statement, "2024-12-31", {{"Total Revenue", 900}, {"Gross Profit", 360}, {"Net Income", 10}});
+    fx_add(worse.cash_flow, "2023-12-31", {{"Operating Cash Flow", 120}});
+    fx_add(worse.cash_flow, "2024-12-31", {{"Operating Cash Flow", 5}});
+    fx_add(worse.balance_sheet, "2023-12-31",
+           {{"Total Assets", 1000},
+            {"Current Assets", 500},
+            {"Current Liabilities", 200},
+            {"Long Term Debt", 100},
+            {"Ordinary Shares Number", 100}});
+    fx_add(worse.balance_sheet, "2024-12-31",
+           {{"Total Assets", 1200},
+            {"Current Assets", 400},
+            {"Current Liabilities", 300},
+            {"Long Term Debt", 400},
+            {"Ordinary Shares Number", 120}});
+    QCOMPARE(score(worse).available, 9);
+    QCOMPARE(score(worse).passed, 2);
+    QCOMPARE(fin_an::zone_label(score(worse)), QStringLiteral("WEAK"));
+
+    // Four tests, all passed: too few to call it anything. It was "weak" for having no more than three points.
+    FinancialsData few;
+    fx_add(few.income_statement, "2023-12-31", {{"Total Revenue", 50}, {"Net Income", 5}});
+    fx_add(few.income_statement, "2024-12-31", {{"Total Revenue", 60}, {"Net Income", 8}});
+    fx_add(few.balance_sheet, "2023-12-31", {{"Total Assets", 100}});
+    fx_add(few.balance_sheet, "2024-12-31", {{"Total Assets", 100}});
+    QVERIFY(score(few).available < fin_an::kFewestFTests);
+    QCOMPARE(score(few).passed, score(few).available);
+    QCOMPARE(score(few).zone, fin_an::Zone::NotAvailable);
+    QCOMPARE(fin_an::zone_label(score(few)), QStringLiteral("TOO FEW TESTS"));
+}
+
 void TestEquityFinancialsAnalytics::industrial_waterfall_and_bridge() {
     const fin_an::Analysis a = fin_an::analyse(fx_acme(), fin_model::Period::Annual);
     const auto wf = fin_an::income_waterfall(a, 2);
@@ -520,6 +645,202 @@ void TestEquityFinancialsAnalytics::bank_template_and_ratios() {
                                 "equity"}));
 }
 
+namespace {
+
+/// JPMorgan's fiscal 2024 and 2025 as Yahoo sends them, millions; `more` goes into 2024.
+FinancialsData fx_jpm(std::initializer_list<QPair<const char*, double>> more = {}) {
+    FinancialsData fd;
+    fd.symbol = QStringLiteral("JPM");
+    fx_add(fd.income_statement, "2024-12-31",
+           {{"Operating Revenue", 169439},
+            {"Net Interest Income", 92583},
+            {"Interest Income", 193933},
+            {"Interest Expense", 101350},
+            {"Selling General And Administration", 56331},
+            {"Salaries And Wages", 51357},
+            {"Occupancy And Equipment", 14857},
+            {"Professional Expense And Contract Services Expense", 11057},
+            {"Other Non Interest Expense", 7310},
+            {"Special Income Charges", 5851},
+            {"Pretax Income", 75081},
+            {"Tax Provision", 16610},
+            {"Net Income", 58471},
+            {"Net Income Common Stockholders", 56868}});
+    for (const auto& line : more)
+        fd.income_statement.last().second.insert(QLatin1String(line.first), line.second);
+    fx_add(fd.income_statement, "2025-12-31",
+           {{"Operating Revenue", 181847},
+            {"Net Interest Income", 95443},
+            {"Interest Income", 193341},
+            {"Interest Expense", 97898},
+            {"Selling General And Administration", 60018},
+            {"Salaries And Wages", 54487},
+            {"Occupancy And Equipment", 16490},
+            {"Professional Expense And Contract Services Expense", 12356},
+            {"Other Non Interest Expense", 7178},
+            {"Special Income Charges", 1030},
+            {"Pretax Income", 72595},
+            {"Tax Provision", 15547},
+            {"Net Income", 57048},
+            {"Net Income Common Stockholders", 55681}});
+    fx_add(fd.balance_sheet, "2024-12-31", {{"Total Assets", 4002814}, {"Stockholders Equity", 344758}});
+    fx_add(fd.balance_sheet, "2025-12-31", {{"Total Assets", 4424900}, {"Stockholders Equity", 362438}});
+    return fd;
+}
+
+const fin_an::Step* fx_step(const QVector<fin_an::Step>& steps, const char* id) {
+    for (const auto& s : steps)
+        if (s.id == QLatin1String(id))
+            return &s;
+    return nullptr;
+}
+
+/// Where the steps lead to at each total they name; the largest gap.
+double fx_gap(const QVector<fin_an::Step>& steps) {
+    double level = 0.0, gap = 0.0;
+    for (const auto& s : steps) {
+        if (s.kind == fin_an::Step::Kind::Delta) {
+            level += s.value;
+            continue;
+        }
+        if (s.kind != fin_an::Step::Kind::Start)
+            gap = std::max(gap, std::fabs(s.value - level));
+        level = s.value;
+    }
+    return gap;
+}
+
+} // namespace
+
+void TestEquityFinancialsAnalytics::a_bank_that_names_no_total_revenue() {
+    const auto fd = fx_jpm();
+    const fin_an::Analysis a = fin_an::analyse(fd, fin_model::Period::Annual);
+    QCOMPARE(a.tmpl, fin_model::Template::Bank);
+    const int t = 1;
+    // Every figure on revenue says which one it is.
+    QVERIFY(fx_near(fx_metric(a, "net_margin", t), 55681.0 / 181847));
+    QVERIFY(fx_near(fx_metric(a, "efficiency_ratio", t), 96042.0 / 181847));
+    for (const char* id : {"net_margin", "efficiency_ratio", "nii_share", "asset_turnover"})
+        QVERIFY2(fx_note(a, id, t).contains(QStringLiteral("names no total revenue")), id);
+    const auto tiles = fin_an::kpis(a, t);
+    QCOMPARE(tiles.first().label, QStringLiteral("OPERATING REVENUE"));
+    QVERIFY(tiles.first().note.contains(QStringLiteral("one-off gains are not in it")));
+    QVERIFY(fx_near(tiles.first().change, 181847.0 / 169439 - 1));
+
+    const auto wf = fin_an::income_waterfall(a, t);
+    QCOMPARE(fx_step(wf, "revenue")->label, QStringLiteral("Operating revenue"));
+    QCOMPARE(fx_step(wf, "non_interest_income")->value, 86404.0);
+    QCOMPARE(fx_step(wf, "non_interest_expense")->value, -96042.0);
+    QVERIFY(!fx_step(wf, "provisions")); // it is not filed: no figure of that name
+    QCOMPARE(fx_step(wf, "other")->label, QStringLiteral("Provisions, one-offs & other"));
+    QCOMPARE(fx_step(wf, "other")->value, -13210.0);
+    QVERIFY(fx_step(wf, "other")->note.contains(QStringLiteral("names no provision")));
+    QVERIFY(std::isnan(fx_metric(a, "provisions_to_revenue", t)));
+
+    // The statement table calls the line what it is, and does not take the administration for all costs.
+    const auto table =
+        fin_model::build(fd, fin_model::Statement::Income, fin_model::Period::Annual, fin_model::Template::Bank);
+    const int revenue = fin_model::find_row(table.rows, QStringLiteral("Operating Revenue"));
+    QVERIFY(revenue >= 0);
+    QCOMPARE(table.rows[revenue].label, QStringLiteral("Operating revenue"));
+    const int admin = fin_model::find_row(table.rows, QStringLiteral("Selling General And Administration"));
+    QCOMPARE(table.rows[admin].label, QStringLiteral("Selling, general & administrative"));
+    QCOMPARE(table.common_base.last(), 181847.0);
+
+    // A year with a total and one without are not compared.
+    auto mixed = fd;
+    mixed.income_statement.first().second.insert(QStringLiteral("Total Revenue"), 177556);
+    const fin_an::Analysis m = fin_an::analyse(mixed, fin_model::Period::Annual);
+    QVERIFY(std::isnan(fx_metric(m, "revenue_growth", t)));
+    QVERIFY(fx_note(m, "revenue_growth", t).contains(QStringLiteral("another kind of revenue")));
+    QVERIFY(std::isnan(fin_an::kpis(m, t).first().change));
+    // With a total everywhere it is the revenue, without a word.
+    const fin_an::Analysis plain = fin_an::analyse(fx_bank(), fin_model::Period::Annual);
+    QCOMPARE(fin_an::kpis(plain, t).first().label, QStringLiteral("REVENUE"));
+    QVERIFY(fx_note(plain, "net_margin", t).isEmpty());
+}
+
+void TestEquityFinancialsAnalytics::costs_that_are_filed_in_part() {
+    // HSBC: administration and a total for 2025; for 2024 the total is left out here.
+    FinancialsData fd;
+    fd.symbol = QStringLiteral("HSBA.L");
+    fx_add(fd.income_statement, "2024-12-31",
+           {{"Operating Revenue", 67396},
+            {"Net Interest Income", 32733},
+            {"Interest Income", 108631},
+            {"Interest Expense", 75898},
+            {"Selling General And Administration", 10498},
+            {"Special Income Charges", -1653},
+            {"Pretax Income", 32309},
+            {"Tax Provision", 7310},
+            {"Net Income", 23979},
+            {"Net Income Common Stockholders", 22917}});
+    fx_add(fd.income_statement, "2025-12-31",
+           {{"Operating Revenue", 71020},
+            {"Net Interest Income", 34794},
+            {"Interest Income", 97872},
+            {"Interest Expense", 63078},
+            {"Selling General And Administration", 11959},
+            {"Operating Expense", 33059},
+            {"Special Income Charges", -7115},
+            {"Pretax Income", 29907},
+            {"Tax Provision", 6776},
+            {"Net Income", 22285},
+            {"Net Income Common Stockholders", 21102}});
+    const fin_an::Analysis a = fin_an::analyse(fd, fin_model::Period::Annual);
+    QCOMPARE(a.tmpl, fin_model::Template::Bank);
+    QVERIFY(fx_near(fx_metric(a, "efficiency_ratio", 1), 33059.0 / 71020)); // was 16.8 %
+    QVERIFY(std::isnan(fx_metric(a, "efficiency_ratio", 0)));
+    QVERIFY(fx_note(a, "efficiency_ratio", 0).contains(QStringLiteral("only some of the costs")));
+    const auto wf = fin_an::income_waterfall(a, 0);
+    QVERIFY(!fx_step(wf, "non_interest_expense"));
+    QCOMPARE(fx_step(wf, "other")->label, QStringLiteral("Costs, provisions & other"));
+    QCOMPARE(fx_step(wf, "other")->value, 32309.0 - 67396);
+}
+
+void TestEquityFinancialsAnalytics::a_provision_whatever_its_sign() {
+    // JPMorgan charged 10,678 in 2024. Filed as a cost or as a negative income, it is a cost.
+    for (const double filed : {10678.0, -10678.0}) {
+        const fin_an::Analysis a =
+            fin_an::analyse(fx_jpm({{"Credit Losses Provision", filed}}), fin_model::Period::Annual);
+        const auto wf = fin_an::income_waterfall(a, 0);
+        QCOMPARE(fx_step(wf, "provisions")->value, -10678.0);
+        QCOMPARE(fx_step(wf, "provisions")->label, QStringLiteral("Credit-loss provisions"));
+        QCOMPARE(fx_step(wf, "other")->label, QStringLiteral("One-off items")); // 5,875 against 5,851 filed
+        QCOMPARE(fx_step(wf, "other")->value, 5875.0);
+        QVERIFY(fx_near(fx_metric(a, "provisions_to_revenue", 0), 10678.0 / 169439));
+    }
+    // One the rest of the statement does not bear out is no figure.
+    const fin_an::Analysis a = fin_an::analyse(fx_jpm({{"Credit Losses Provision", 40000}}), fin_model::Period::Annual);
+    QVERIFY(std::isnan(fx_metric(a, "provisions_to_revenue", 0)));
+    QVERIFY(fx_note(a, "provisions_to_revenue", 0).contains(QStringLiteral("charged or released")));
+    const auto wf = fin_an::income_waterfall(a, 0);
+    QVERIFY(!fx_step(wf, "provisions"));
+    QVERIFY(fx_step(wf, "other")->note.contains(QStringLiteral("charged or released")));
+}
+
+void TestEquityFinancialsAnalytics::every_bridge_adds_up() {
+    // Interest lines on another basis than the net interest income: the bridge starts at the revenue.
+    const auto odd = fx_jpm({{"Net Interest Income", 95000}});
+    const auto wf = fin_an::income_waterfall(fin_an::analyse(odd, fin_model::Period::Annual), 0);
+    QCOMPARE(wf.first().id, QStringLiteral("revenue"));
+    QCOMPARE(wf.first().kind, fin_an::Step::Kind::Start);
+    // The same when the filed non-interest income does not lead there.
+    const auto part = fx_jpm({{"Non Interest Income", 50000}});
+    QCOMPARE(fin_an::income_waterfall(fin_an::analyse(part, fin_model::Period::Annual), 0).first().id,
+             QStringLiteral("revenue"));
+    for (const auto& fd :
+         {fx_jpm(), odd, part, fx_jpm({{"Credit Losses Provision", 10678}}), fx_bank(), fx_loss(), fx_sparse()}) {
+        const fin_an::Analysis a = fin_an::analyse(fd, fin_model::Period::Annual);
+        for (int p = 0; p < a.count(); ++p) {
+            const auto steps = fin_an::income_waterfall(a, p);
+            QVERIFY(!steps.isEmpty());
+            QVERIFY2(fx_gap(steps) <= std::fabs(a.line(QStringLiteral("revenue")).at(p)) * 0.0005,
+                     qPrintable(fd.symbol));
+        }
+    }
+}
+
 void TestEquityFinancialsAnalytics::negative_earnings() {
     const fin_an::Analysis a = fin_an::analyse(fx_loss(), fin_model::Period::Annual);
     const int t = 1;
@@ -571,6 +892,84 @@ void TestEquityFinancialsAnalytics::missing_lines_say_why() {
     // Out-of-range periods are safe.
     QVERIFY(fin_an::income_waterfall(a, 7).isEmpty());
     QVERIFY(fin_an::kpis(a, -1).isEmpty());
+}
+
+void TestEquityFinancialsAnalytics::preferred_stock_is_not_common() {
+    // JPMorgan's fiscal 2025, billions: 20 of its 362 of equity is preferred stock, 1.1 of the
+    // 16.6 paid out were preferred dividends, and earnings to common are already after them.
+    FinancialsData fd;
+    fd.symbol = QStringLiteral("JPM");
+    fx_add(fd.income_statement, "2024-12-31",
+           {{"Total Revenue", 177},
+            {"Net Interest Income", 92},
+            {"Interest Income", 193},
+            {"Net Income", 58.471},
+            {"Net Income Common Stockholders", 56.868}});
+    fx_add(fd.income_statement, "2025-12-31",
+           {{"Total Revenue", 182},
+            {"Net Interest Income", 95},
+            {"Interest Income", 190},
+            {"Net Income", 57.048},
+            {"Net Income Common Stockholders", 55.681},
+            {"Preferred Stock Dividends", 1.099},
+            {"Diluted Average Shares", 2.78}});
+    fx_add(fd.balance_sheet, "2024-12-31",
+           {{"Total Assets", 4000},
+            {"Stockholders Equity", 344.758},
+            {"Common Stock Equity", 324.708},
+            {"Preferred Stock Equity", 20.05},
+            {"Ordinary Shares Number", 2.797620401}});
+    fx_add(fd.balance_sheet, "2025-12-31",
+           {{"Total Assets", 4400},
+            {"Total Debt", 500},
+            {"Stockholders Equity", 362.438},
+            {"Common Stock Equity", 342.393},
+            {"Preferred Stock Equity", 20.045},
+            {"Ordinary Shares Number", 2.696272576}});
+    fx_add(fd.cash_flow, "2025-12-31", {{"Cash Dividends Paid", -16.625}, {"Repurchase Of Capital Stock", -30}});
+
+    const fin_an::Analysis a = fin_an::analyse(fd, fin_model::Period::Annual);
+    const int t = 1;
+    // Average common equity (324.708 + 342.393) / 2 = 333.5505; with the preferred it was 353.598
+    // and the return 15.7 %.
+    QVERIFY(fx_near(fx_metric(a, "roe", t), 55.681 / 333.5505));
+    QVERIFY(fx_near(fx_metric(a, "roe", t), 0.166934));
+    QVERIFY(fx_near(fx_metric(a, "equity_multiplier", t), 4200.0 / 333.5505));
+    QVERIFY(fx_near(fx_metric(a, "net_margin", t) * fx_metric(a, "asset_turnover", t) *
+                        fx_metric(a, "equity_multiplier", t),
+                    fx_metric(a, "roe", t)));
+    QVERIFY(fx_near(fx_metric(a, "bvps", t), 126.98753));           // 342.393 / 2.696272576
+    QVERIFY(fx_near(fx_metric(a, "dps", t), 5.584892));             // (16.625 − 1.099) / 2.78
+    QVERIFY(fx_near(fx_metric(a, "payout_ratio", t), 0.278838));    // 15.526 / 55.681
+    QVERIFY(fx_near(fx_metric(a, "total_payout_ni", t), 0.817622)); // (15.526 + 30) / 55.681
+    // Leverage and the cash that left the company count everything.
+    QVERIFY(fx_near(fx_metric(a, "debt_to_equity", t), 500.0 / 362.438));
+    QVERIFY(fx_near(fx_metric(a, "equity_to_assets", t), 362.438 / 4400));
+    QCOMPARE(fx_metric(a, "dividends_paid", t), 16.625);
+
+    // The ratio table behind the Valuation tab says the same.
+    const auto rt = fin_model::ratios(fd, fin_model::Period::Annual, fin_model::Template::Bank);
+    const int roe = fin_model::find_row(rt.rows, QStringLiteral("roe"));
+    QVERIFY(roe >= 0);
+    QVERIFY(fx_near(rt.rows[roe].values.last(), 0.166934));
+
+    // Filers that name only the total, or only part of it.
+    QCOMPARE(fin_model::common_equity(fx_obj({{"Stockholders Equity", 100}, {"Preferred Stock", 10}})), 90.0);
+    QCOMPARE(fin_model::common_equity(fx_obj({{"Stockholders Equity", 100}})), 100.0);
+    QCOMPARE(fin_model::common_equity(fx_obj({{"Common Stock Equity", -5}, {"Stockholders Equity", 1}})), -5.0);
+    QVERIFY(std::isnan(fin_model::common_equity({})));
+    QCOMPARE(
+        fin_model::common_dividends(fx_obj({{"Common Stock Dividend Paid", -30}, {"Cash Dividends Paid", -35}}), {}),
+        30.0);
+    QCOMPARE(
+        fin_model::common_dividends(fx_obj({{"Cash Dividends Paid", -40}, {"Preferred Stock Dividend Paid", -5}}), {}),
+        35.0);
+    QCOMPARE(fin_model::common_dividends(fx_obj({{"Cash Dividends Paid", -40}}), {}), 40.0);
+    QCOMPARE(
+        fin_model::common_dividends(fx_obj({{"Cash Dividends Paid", -4}}), fx_obj({{"Preferred Stock Dividends", 6}})),
+        0.0);
+    QVERIFY(std::isnan(fin_model::common_dividends({}, fx_obj({{"Preferred Stock Dividends", 6}}))));
+    QCOMPARE(fin_model::ordinary_shares(fx_obj({{"Ordinary Shares Number", 7}, {"Share Issued", 9}})), 7.0);
 }
 
 QTEST_GUILESS_MAIN(TestEquityFinancialsAnalytics)

@@ -3,6 +3,7 @@
 #include "algo_engine/fno/FnoAlgoTypes.h"
 #include "services/options/OptionChainTypes.h"
 
+#include <QCoreApplication> // Q_DECLARE_TR_FUNCTIONS
 #include <QString>
 #include <QVector>
 
@@ -24,6 +25,7 @@ struct ResolvedLeg {
 // No I/O, no globals. FUT legs are out of scope here (they resolve from the
 // futures instrument, not the option chain) and return valid=false.
 class FnoLegResolver {
+    Q_DECLARE_TR_FUNCTIONS(FnoLegResolver)
   public:
     static ResolvedLeg resolve_one(const AlgoFnoLeg& leg, const fincept::services::options::OptionChain& chain);
     static QVector<ResolvedLeg> resolve(const QVector<AlgoFnoLeg>& legs,

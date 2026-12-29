@@ -1,6 +1,7 @@
 #include "services/polymarket/PolymarketService.h"
 
 #include "core/logging/Logger.h"
+#include "services/prediction/TicketMoney.h"
 #include "storage/cache/CacheManager.h"
 
 #include <QDateTime>
@@ -72,6 +73,7 @@ Market Market::from_json(const QJsonObject& obj) {
     const QJsonValue id_val = obj["id"];
     m.id = id_val.isString() ? id_val.toString().toInt() : id_val.toInt();
     m.question = obj["question"].toString();
+    m.group_title = obj["groupItemTitle"].toString();
     m.slug = obj["slug"].toString();
     m.description = obj["description"].toString();
     m.condition_id = obj["conditionId"].toString();
@@ -83,6 +85,7 @@ Market Market::from_json(const QJsonObject& obj) {
     m.closed = obj["closed"].toBool();
     m.end_date = obj["endDate"].toString();
     m.category = obj["category"].toString();
+    m.fee = prediction::polymarket_trading_fee(obj);
     const QJsonValue eid_val = obj["eventId"];
     m.event_id = eid_val.isString() ? eid_val.toString().toInt() : eid_val.toInt();
     // Gamma's /markets rows carry no "eventId" — the parent event is the first entry of
@@ -159,6 +162,7 @@ Event Event::from_json(const QJsonObject& obj) {
     auto markets_arr = obj["markets"].toArray();
     for (const auto& m : markets_arr) {
         e.markets.append(Market::from_json(m.toObject()));
+        e.markets.last().event_id = e.id; // the nested rows do not name their event
     }
 
     return e;
@@ -511,6 +515,22 @@ void PolymarketService::fetch_market_by_id(int id) {
         "FetchMarketById");
 }
 
+void PolymarketService::fetch_market_by_condition(const QString& condition_id, bool closed) {
+    // Closed markets are listed only when asked for.
+    get_gamma(
+        "/markets?condition_ids=" + QString::fromLatin1(QUrl::toPercentEncoding(condition_id)) +
+            (closed ? "&closed=true" : ""),
+        [this, condition_id, closed](const QJsonDocument& doc) {
+            if (!doc.array().isEmpty())
+                emit market_detail_ready(Market::from_json(doc.array()[0].toObject()));
+            else if (!closed)
+                fetch_market_by_condition(condition_id, true);
+            else
+                emit request_error("FetchMarketByCondition", tr("Polymarket does not list this market any more."));
+        },
+        "FetchMarketByCondition");
+}
+
 void PolymarketService::search_markets(const QString& query, int limit) {
     // Gamma's /markets silently ignores `_q` (a search for "bitcoin" came back with
     // unrelated rows such as "Xi Jinping out before 2027?"), and /search answers 401.
@@ -634,14 +654,14 @@ void PolymarketService::fetch_event_by_id(int id) {
 void PolymarketService::fetch_related_markets(int event_id) {
     get_gamma(
         "/events/" + QString::number(event_id),
-        [this](const QJsonDocument& doc) {
+        [this, event_id](const QJsonDocument& doc) {
             QVector<Market> result;
             if (doc.isObject()) {
                 auto markets_arr = doc.object()["markets"].toArray();
                 for (const auto& m : markets_arr)
                     result.append(Market::from_json(m.toObject()));
             }
-            emit related_markets_ready(result);
+            emit related_markets_ready(event_id, result);
         },
         "FetchRelatedMarkets");
 }
@@ -727,13 +747,13 @@ void PolymarketService::fetch_comments(int event_id, int limit) {
 
     get_gamma(
         path,
-        [this](const QJsonDocument& doc) {
+        [this, event_id](const QJsonDocument& doc) {
             QVector<Comment> result;
             QJsonArray arr = doc.isArray() ? doc.array() : QJsonArray();
             for (const auto& v : arr)
                 result.append(Comment::from_json(v.toObject()));
             LOG_DEBUG("Polymarket", "Fetched " + QString::number(result.size()) + " comments");
-            emit comments_ready(result);
+            emit comments_ready(event_id, result);
         },
         "FetchComments");
 }
@@ -794,9 +814,9 @@ void PolymarketService::fetch_price_summary(const QString& token_id) {
     auto acc = std::make_shared<Accumulator>();
     QPointer<PolymarketService> self = this;
 
-    auto maybe_emit = [self, acc]() {
+    auto maybe_emit = [self, acc, token_id]() {
         if (--acc->pending == 0 && self) {
-            emit self->price_summary_ready(acc->summary);
+            emit self->price_summary_ready(token_id, acc->summary);
         }
     };
 
@@ -857,7 +877,7 @@ void PolymarketService::fetch_top_holders(const QString& condition_id, int limit
 
     get_data(
         path,
-        [this](const QJsonDocument& doc) {
+        [this, condition_id](const QJsonDocument& doc) {
             QVector<TopHolder> result;
             // `data` shape: [{ token_id, holders:[ { proxy_wallet, amount, avg_price, ... } ] }, ...]
             // One entry per asset/outcome (YES/NO). Flatten and rank by amount.
@@ -873,7 +893,7 @@ void PolymarketService::fetch_top_holders(const QString& condition_id, int limit
                 }
             }
             LOG_DEBUG("Polymarket", "Fetched " + QString::number(result.size()) + " top holders");
-            emit top_holders_ready(result);
+            emit top_holders_ready(condition_id, result);
         },
         "FetchTopHolders");
 }

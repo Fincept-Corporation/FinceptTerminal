@@ -39,6 +39,7 @@ class SurfaceTableWidget;
 class SurfaceLineWidget;
 class SurfaceControlPanel;
 class SurfaceDataInspector;
+class SurfaceReadView;
 
 class SurfaceAnalyticsScreen : public QWidget,
                                public fincept::screens::IStatefulScreen,
@@ -75,6 +76,7 @@ class SurfaceAnalyticsScreen : public QWidget,
     void on_view_3d();
     void on_view_table();
     void on_view_line();
+    void on_view_read();
     void on_import_csv();
     void on_refresh();
     void on_controls_changed();
@@ -95,7 +97,7 @@ class SurfaceAnalyticsScreen : public QWidget,
     void changeEvent(QEvent* e) override;
 
   private:
-    enum class ViewMode { Surface3D = 0, Table = 1, Line = 2 };
+    enum class ViewMode { Surface3D = 0, Table = 1, Line = 2, Read = 3 };
 
     void setup_ui();
     /// Re-apply tr() lookups to the fixed-label toolbar buttons.
@@ -110,6 +112,8 @@ class SurfaceAnalyticsScreen : public QWidget,
     void dispatch_csv(const QString& path);
     void apply_view_mode_buttons();
     void update_line_view();
+    /// READ: hands the surface on screen to the page that says what it means.
+    void update_read_view();
     void refresh_provider_status();
     /// Fill the control panel's dataset picker from Databento's dataset listing
     /// (needs the API key; one Python call per session, then served from the cache).
@@ -130,21 +134,26 @@ class SurfaceAnalyticsScreen : public QWidget,
     void sync_synthetic_badge();
 
     // ── Free delayed option chain (class B: public Cboe quotes, Yahoo fallback) ──
-    // The six option surfaces (Volatility, Delta, Gamma, Vega, Theta, Skew) open on
-    // the underlying's delayed listed chain instead of the synthetic sample:
-    // FreeOptionChainService (cached in memory and on disk, "as of" = the quote
-    // time) through the app-wide AutoLoadGate, visible screen only, cancelled on
-    // hide. The banner says DELAYED with the source and time. Databento (FETCH)
-    // stays the paid, fuller source.
+    // The option surfaces (is_option_chain_chart: volatility, Greeks, skew, local
+    // volatility, liquidity, implied dividend) open on the underlying's delayed listed
+    // chain instead of the synthetic sample: FreeOptionChainService (cached in memory
+    // and on disk, "as of" = the quote time) through the app-wide AutoLoadGate, visible
+    // screen only, cancelled on hide. The banner says DELAYED with the source and time.
+    // Databento (FETCH) is the paid source: the consolidated market at a session's close.
     /// Next turn: maybe_load_free_chain() (after the surface / symbol settles).
     void schedule_free_chain();
     void maybe_load_free_chain();
     /// `user_run` (REFRESH) bypasses the gate and the 5-minute memory copy.
     void start_free_chain(bool user_run);
-    void apply_free_chain(const std::shared_ptr<const fincept::services::options::market::FreeChain>& chain);
+    /// The user's own market has no option chains here: say so, and offer the US ones. False when
+    /// that does not apply (they asked for US options, the surface needs none, it is on screen).
+    bool show_not_covered_page();
+    /// Draws every option surface from an analysed chain, whichever source it is from.
+    void apply_option_chain(const std::shared_ptr<const fincept::services::options::market::FreeChain>& chain);
     void release_free_gate();
-    /// The strip above the chart: DELAYED (free chain) / loading / SAMPLE (+ why and
-    /// where real data comes from) / hidden (Databento or CSV data on screen).
+    /// The strip above the chart: DELAYED (free chain) / CLOSING QUOTES (Databento chain) /
+    /// loading / SAMPLE (+ why and where real data comes from) / hidden (other fetched or
+    /// CSV data on screen).
     void update_source_banner();
     /// True when the option surface on screen is still sample data because the free
     /// delayed feed has no chain for the current underlying (free_failed_symbol_).
@@ -156,8 +165,7 @@ class SurfaceAnalyticsScreen : public QWidget,
     QString current_symbol_or_default() const;
     float spot_for(const QString& sym) const;
     /// True when `sym` has a REAL quote (subscribed cache or hub) - i.e. spot_for()
-    /// is not returning its 100.0 placeholder. Fetches for option surfaces must not
-    /// run on the placeholder: the spot sets the strike window and the IV solve.
+    /// is not returning its 100.0 placeholder, which must never reach a data provider.
     bool has_live_spot(const QString& sym) const;
     /// (Re)subscribe to the current symbol's `market:quote:<sym>` while visible so
     /// spot_cache_ holds a live price. Nothing else ever populated it, so spot_for()
@@ -172,6 +180,7 @@ class SurfaceAnalyticsScreen : public QWidget,
     QPushButton* btn_3d_ = nullptr;
     QPushButton* btn_table_ = nullptr;
     QPushButton* btn_line_ = nullptr;
+    QPushButton* btn_read_ = nullptr;
     QPushButton* import_btn_ = nullptr;  // fixed-label, cached for retranslateUi
     QPushButton* refresh_btn_ = nullptr; // fixed-label, cached for retranslateUi
 
@@ -181,13 +190,18 @@ class SurfaceAnalyticsScreen : public QWidget,
     Surface3DWidget* surface_3d_ = nullptr;
     SurfaceTableWidget* surface_table_ = nullptr;
     SurfaceLineWidget* surface_line_ = nullptr;
+    SurfaceReadView* read_view_ = nullptr;
     QStackedWidget* view_stack_ = nullptr;
     /// Page 3 of view_stack_: no free delayed chain for the underlying (show_free_failure_page).
     fincept::ui::EmptyState* chain_state_ = nullptr;
     /// Underlying its primary button opens (BACK TO / OPEN); empty = the button retries.
     QString chain_state_back_;
+    /// The user asked for US options although their own market has none here (saved with the state).
+    bool us_options_ok_ = false;
+    bool home_options_asked_ = false; ///< the list of the home exchange's options is on its way
+    QString home_options_why_;        ///< why the home exchange's options cannot be had, once it is known
     /// Always-visible banner directly above the chart, shown whenever the
-    /// surface on screen is SurfaceDemoData's rand() output. The control
+    /// surface on screen is SurfaceDemoData's random output. The control
     /// panel's DEMO badge lives inside the ASSET group box, which
     /// apply_capability_visibility() *hides* for the 12 surfaces that need no
     /// underlying — precisely the always-synthetic ones. Those users saw
@@ -234,12 +248,17 @@ class SurfaceAnalyticsScreen : public QWidget,
     MonetaryPolicyData monetary_data_;
 
     /// ChartTypes (as int) whose z-grid currently holds real fetched/imported
-    /// data rather than SurfaceDemoData's rand() output. Everything not in here
+    /// data rather than SurfaceDemoData's random output. Everything not in here
     /// is synthetic and must be badged DEMO. Cleared by load_demo_data().
     QSet<int> real_data_charts_;
-    /// The subset of real_data_charts_ filled from the free delayed chain (free_chain_).
-    QSet<int> free_charts_;
-    std::shared_ptr<const fincept::services::options::market::FreeChain> free_chain_;
+    /// The subset of real_data_charts_ drawn from option_chain_ (the free delayed chain or
+    /// Databento's: FreeChain::source).
+    QSet<int> chain_charts_;
+    /// The subset worked out from the basket's daily closes, and those closes as returns.
+    QSet<int> history_charts_;
+    QStringList history_names_;
+    QVector<QVector<double>> history_returns_;
+    std::shared_ptr<const fincept::services::options::market::FreeChain> option_chain_;
     quint64 free_req_ = 0;          ///< FreeOptionChainService request in flight (0 = none)
     quint64 free_ticket_ = 0;       ///< AutoLoadGate ticket of the automatic load (0 = none)
     bool free_queued_ = false;      ///< waiting for a gate slot

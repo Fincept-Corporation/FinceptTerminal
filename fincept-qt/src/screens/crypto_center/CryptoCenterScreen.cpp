@@ -411,29 +411,49 @@ void CryptoCenterScreen::apply_theme() {
 
                            // Header bar
                            "QWidget#cryptoCenterHeader { background:%2; border-bottom:1px solid %3; }"
-                           "QLabel#cryptoCenterBrand { color:%4; font-family:%5; font-size:" + fincept::ui::fonts::px(-3) + "px;"
+                           "QLabel#cryptoCenterBrand { color:%4; font-family:%5; font-size:" +
+                           fincept::ui::fonts::px(-3) +
+                           "px;"
                            "  font-weight:700; letter-spacing:1.5px; background:transparent; }"
-                           "QLabel#cryptoCenterSep { color:%6; font-family:%5; font-size:" + fincept::ui::fonts::px(-3) + "px;"
+                           "QLabel#cryptoCenterSep { color:%6; font-family:%5; font-size:" +
+                           fincept::ui::fonts::px(-3) +
+                           "px;"
                            "  background:transparent; }"
-                           "QLabel#cryptoCenterRoute { color:%7; font-family:%5; font-size:" + fincept::ui::fonts::px(-3) + "px;"
+                           "QLabel#cryptoCenterRoute { color:%7; font-family:%5; font-size:" +
+                           fincept::ui::fonts::px(-3) +
+                           "px;"
                            "  font-weight:600; letter-spacing:1.2px; background:transparent; }"
-                           "QLabel#cryptoCenterHeaderStatusOff { color:%8; font-family:%5; font-size:" + fincept::ui::fonts::px(-4) + "px;"
+                           "QLabel#cryptoCenterHeaderStatusOff { color:%8; font-family:%5; font-size:" +
+                           fincept::ui::fonts::px(-4) +
+                           "px;"
                            "  font-weight:700; letter-spacing:1.2px; background:transparent; }"
-                           "QLabel#cryptoCenterHeaderStatusOn { color:%9; font-family:%5; font-size:" + fincept::ui::fonts::px(-4) + "px;"
+                           "QLabel#cryptoCenterHeaderStatusOn { color:%9; font-family:%5; font-size:" +
+                           fincept::ui::fonts::px(-4) +
+                           "px;"
                            "  font-weight:700; letter-spacing:1.2px; background:transparent; }"
 
                            // No-wallet strip (in place of the holdings bar)
                            "QWidget#cryptoCenterWalletStrip { background:%2; border-bottom:1px solid %3; }"
-                           "QLabel#cryptoCenterWalletStripText { color:%11; font-family:%5; font-size:" + fincept::ui::fonts::px(-3) + "px;"
+                           "QLabel#cryptoCenterWalletStripText { color:%11; font-family:%5; font-size:" +
+                           fincept::ui::fonts::px(-3) +
+                           "px;"
                            "  background:transparent; }"
 
                            // Primary (connect) and secondary (retry) buttons
-                           "QPushButton#cryptoCenterPrimaryButton { background:" + ui::colors::alpha(AMBER, 0.10) + "; color:%4;"
-                           "  border:1px solid %12; font-family:%5; font-size:" + fincept::ui::fonts::px(-3) + "px; font-weight:700;"
+                           "QPushButton#cryptoCenterPrimaryButton { background:" +
+                           ui::colors::alpha(AMBER, 0.10) +
+                           "; color:%4;"
+                           "  border:1px solid %12; font-family:%5; font-size:" +
+                           fincept::ui::fonts::px(-3) +
+                           "px; font-weight:700;"
                            "  letter-spacing:1.5px; padding:0 14px; }"
-                           "QPushButton#cryptoCenterPrimaryButton:hover { background:%4; color:" + QString(TEXT_ON_ACCENT()) + "; }"
+                           "QPushButton#cryptoCenterPrimaryButton:hover { background:%4; color:" +
+                           QString(TEXT_ON_ACCENT()) +
+                           "; }"
                            "QPushButton#cryptoCenterSecondaryButton { background:transparent; color:%7;"
-                           "  border:1px solid %6; font-family:%5; font-size:" + fincept::ui::fonts::px(-3) + "px; font-weight:700;"
+                           "  border:1px solid %6; font-family:%5; font-size:" +
+                           fincept::ui::fonts::px(-3) +
+                           "px; font-weight:700;"
                            "  letter-spacing:1.5px; padding:0 14px; }"
                            "QPushButton#cryptoCenterSecondaryButton:hover { color:%4; border-color:%4; }"
 
@@ -441,24 +461,26 @@ void CryptoCenterScreen::apply_theme() {
                            "QTabWidget#cryptoCenterTabs::pane { background:%1; border:none;"
                            "  border-top:1px solid %3; }"
                            "QTabWidget#cryptoCenterTabs QTabBar::tab { background:%2; color:%8;"
-                           "  font-family:%5; font-size:" + fincept::ui::fonts::px(-4) + "px; font-weight:700; letter-spacing:1.4px;"
-                           "  padding:8px 14px; border-right:1px solid %3; }"
+                           "  font-family:%5; font-size:" +
+                           fincept::ui::fonts::px(-4) +
+                           "px; font-weight:700; letter-spacing:1.4px;"
+                           "  padding:5px 14px; border-right:1px solid %3; }"
                            "QTabWidget#cryptoCenterTabs QTabBar::tab:hover { background:%10; color:%7; }"
                            "QTabWidget#cryptoCenterTabs QTabBar::tab:selected { background:%1; color:%4;"
                            "  border-bottom:2px solid %4; }"
                            "QTabWidget#cryptoCenterTabs QTabBar { background:%2; border-bottom:1px solid %3; }")
-                           .arg(BG_BASE(),                  // %1
-                                BG_SURFACE(),               // %2
-                                BORDER_DIM(),               // %3
-                                AMBER(),                    // %4
-                                font,                       // %5
-                                BORDER_BRIGHT(),            // %6
-                                TEXT_PRIMARY(),             // %7
-                                TEXT_TERTIARY(),            // %8
-                                SUCCESS())                  // %9
-                           .arg(BG_RAISED(),                // %10
-                                TEXT_SECONDARY(),           // %11
-                                AMBER_DIM());               // %12 darker amber
+                           .arg(BG_BASE(),        // %1
+                                BG_SURFACE(),     // %2
+                                BORDER_DIM(),     // %3
+                                AMBER(),          // %4
+                                font,             // %5
+                                BORDER_BRIGHT(),  // %6
+                                TEXT_PRIMARY(),   // %7
+                                TEXT_TERTIARY(),  // %8
+                                SUCCESS())        // %9
+                           .arg(BG_RAISED(),      // %10
+                                TEXT_SECONDARY(), // %11
+                                AMBER_DIM());     // %12 darker amber
 
     setStyleSheet(ss);
 }

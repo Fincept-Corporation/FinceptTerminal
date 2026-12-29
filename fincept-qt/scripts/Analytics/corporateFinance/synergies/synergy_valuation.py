@@ -1,4 +1,13 @@
-"""Comprehensive Synergy Valuation"""
+"""Comprehensive Synergy Valuation
+
+CLI: python synergy_valuation.py value <json>   revenue_synergy_pct (extra revenue, fraction of target_revenue),
+     revenue_synergy_margin (profit margin on that extra revenue, fraction - required with it), cost_synergy_pct
+     (fraction of the target's cash costs: target_revenue - target_ebitda, or 80% of target_revenue when no EBITDA is
+     given), target_revenue, target_ebitda, integration_cost, discount_rate, tax_rate, ramp_years; or absolute run-rates
+     annual_revenue_synergies (revenue, with revenue_synergy_margin), annual_synergies (profit), annual_cost_synergies.
+     Native form: dcf <revenue_synergies> <cost_synergies> <integration_costs> [discount_rate], each a list or a yearly
+     amount; there the revenue synergies are profit, not sales.
+"""
 from typing import Dict, Any, List, Optional
 import numpy as np
 
@@ -15,19 +24,25 @@ class SynergyValuation:
     def value_synergies_dcf(self, annual_revenue_synergies: List[float],
                            annual_cost_synergies: List[float],
                            integration_costs_by_year: List[float],
-                           projection_years: int = 10) -> Dict[str, Any]:
-        """Value synergies using DCF methodology"""
+                           projection_years: int = 10,
+                           revenue_synergy_margin: float = 1.0) -> Dict[str, Any]:
+        """Value synergies using DCF methodology.
 
-        if len(annual_revenue_synergies) < projection_years:
-            last_revenue = annual_revenue_synergies[-1] if annual_revenue_synergies else 0
-            annual_revenue_synergies.extend([last_revenue] * (projection_years - len(annual_revenue_synergies)))
+        Extra revenue adds only `revenue_synergy_margin` of itself to profit (1.0: the amounts are profit already).
+        Integration costs reduce taxable profit, as in the accretion / dilution model.
+        """
 
-        if len(annual_cost_synergies) < projection_years:
-            last_cost = annual_cost_synergies[-1] if annual_cost_synergies else 0
-            annual_cost_synergies.extend([last_cost] * (projection_years - len(annual_cost_synergies)))
+        if self.wacc <= self.terminal_growth_rate:
+            raise ValueError("The discount rate must be above %.1f%%, the yearly growth assumed after year %d."
+                             % (self.terminal_growth_rate * 100, projection_years))
 
-        if len(integration_costs_by_year) < projection_years:
-            integration_costs_by_year.extend([0] * (projection_years - len(integration_costs_by_year)))
+        def padded(values, fill):
+            return list(values) + [fill] * max(0, projection_years - len(values))
+
+        annual_revenue_synergies = padded(annual_revenue_synergies,
+                                          annual_revenue_synergies[-1] if annual_revenue_synergies else 0)
+        annual_cost_synergies = padded(annual_cost_synergies, annual_cost_synergies[-1] if annual_cost_synergies else 0)
+        integration_costs_by_year = padded(integration_costs_by_year, 0)
 
         yearly_cash_flows = []
         total_pv = 0
@@ -39,9 +54,10 @@ class SynergyValuation:
             cost_synergy = annual_cost_synergies[idx]
             integration_cost = integration_costs_by_year[idx]
 
-            gross_synergy = revenue_synergy + cost_synergy
+            revenue_synergy_profit = revenue_synergy * revenue_synergy_margin
+            gross_synergy = revenue_synergy_profit + cost_synergy
             after_tax_synergy = gross_synergy * (1 - self.tax_rate)
-            net_cash_flow = after_tax_synergy - integration_cost
+            net_cash_flow = after_tax_synergy - integration_cost * (1 - self.tax_rate)
 
             discount_factor = (1 + self.wacc) ** year
             pv = net_cash_flow / discount_factor
@@ -51,6 +67,7 @@ class SynergyValuation:
             yearly_cash_flows.append({
                 'year': year,
                 'revenue_synergy': revenue_synergy,
+                'revenue_synergy_profit': revenue_synergy_profit,
                 'cost_synergy': cost_synergy,
                 'integration_cost': integration_cost,
                 'gross_synergy': gross_synergy,
@@ -77,6 +94,7 @@ class SynergyValuation:
                 'wacc': self.wacc * 100,
                 'terminal_growth_rate': self.terminal_growth_rate * 100,
                 'tax_rate': self.tax_rate * 100,
+                'revenue_synergy_margin': revenue_synergy_margin * 100,
                 'projection_years': projection_years
             }
         }
@@ -289,11 +307,19 @@ class SynergyValuation:
         }
 
 # ---- service ABI shim (MAAnalyticsService) BEGIN ----
-# The Qt MAAnalyticsService calls `synergy_valuation.py value <flat-params-json>` (argv length 3). The native form is
-# `dcf revenue_synergies cost_synergies integration_costs [discount_rate]` (each a list or a scalar), so a
-# service-style call is translated here and then falls through to the native dispatch. Any other argv shape is
-# untouched.
+# The Qt MAAnalyticsService calls `synergy_valuation.py value <flat-params-json>` (argv length 3); it is answered here.
+# Any other argv shape goes to the native dispatch.
 _SERVICE_COMMANDS = ("value",)
+_SVC_TERMINAL_GROWTH = 0.02
+_SVC_COST_BASE = 0.80  # of the target's revenue, when its EBITDA is not given
+
+
+class SynergyInputError(ValueError):
+    """The valuation needs inputs it was not given; `missing` names them."""
+
+    def __init__(self, message: str, missing: List[str]):
+        super().__init__(message)
+        self.missing = missing
 
 
 def _svc_num(p, *keys, default=None):
@@ -310,31 +336,88 @@ def _svc_ramp(annual, ramp_years, years=10):
     return [annual * min((i + 1) / ramp_years, 1.0) for i in range(years)]
 
 
-def _service_argv(argv):
+def _svc_value(p):
+    """Value the synergies of a flat parameter dict; every rule used is listed under `assumptions`."""
+    ramp = max(int(_svc_num(p, "ramp_years", default=4.0)), 1)
+    base_revenue = _svc_num(p, "target_revenue", "combined_revenue")
+    revenue_pct = _svc_num(p, "revenue_synergy_pct", "synergy_pct", default=0.0)
+    cost_pct = _svc_num(p, "cost_synergy_pct", default=0.0)
+    margin = _svc_num(p, "revenue_synergy_margin")
+    if margin is not None and margin > 1.0:
+        margin /= 100.0
+    assumptions = []
+
+    # Absolute run-rates win; otherwise the percentages apply to the target's own figures.
+    profit_run_rate = _svc_num(p, "annual_synergies")  # profit already: no margin to apply
+    revenue_run_rate = _svc_num(p, "annual_revenue_synergies")
+    cost_run_rate = _svc_num(p, "annual_cost_synergies")
+    if revenue_run_rate is None and profit_run_rate is not None:
+        revenue_run_rate, margin = profit_run_rate, 1.0
+    needs_revenue = (revenue_run_rate is None and revenue_pct) or (cost_run_rate is None and cost_pct)
+    if needs_revenue and not base_revenue:
+        raise SynergyInputError("Enter the target's revenue: the synergy percentages are a share of it.",
+                                ["target_revenue"])
+    if revenue_run_rate is None:
+        revenue_run_rate = revenue_pct * (base_revenue or 0.0)
+    if revenue_run_rate and margin is None:
+        raise SynergyInputError("Enter the profit margin on the extra revenue: only that part of it is a gain.",
+                                ["revenue_synergy_margin"])
+    if revenue_run_rate and margin < 1.0:
+        assumptions.append("Extra revenue adds %.1f%% of itself to profit, the margin entered; the rest is the cost of "
+                           "serving it." % (margin * 100))
+    if cost_run_rate is None:
+        ebitda = _svc_num(p, "target_ebitda")
+        if ebitda is not None and 0.0 < ebitda < (base_revenue or 0.0):
+            cost_base = base_revenue - ebitda
+            base_text = "the target's cash costs (revenue less EBITDA)"
+        else:
+            cost_base = (base_revenue or 0.0) * _SVC_COST_BASE
+            base_text = "%.0f%% of the target's revenue, an assumed cost base" % (_SVC_COST_BASE * 100)
+        cost_run_rate = cost_pct * cost_base
+        if cost_pct:
+            assumptions.append("Cost synergies are %.1f%% of %s." % (cost_pct * 100, base_text))
+
+    integration = _svc_num(p, "integration_cost", "integration_costs", default=0.0)
+    tax_rate = min(max(_svc_num(p, "tax_rate", default=0.25), 0.0), 0.99)
+    if _svc_num(p, "tax_rate") is None:
+        assumptions.append("Tax at 25%: no tax rate was given.")
+    if ramp > 1:
+        assumptions.append("Synergies build up evenly over %d years." % ramp)
+    if integration:
+        assumptions.append("Integration costs fall 60% in year 1 and 40% in year 2 and reduce taxable profit.")
+    assumptions.append("Valued over 10 years; after that the synergies grow %.1f%% a year for ever."
+                       % (_SVC_TERMINAL_GROWTH * 100))
+    valuator = SynergyValuation(wacc=_svc_num(p, "discount_rate", default=0.10),
+                                terminal_growth_rate=_SVC_TERMINAL_GROWTH, tax_rate=tax_rate)
+    analysis = valuator.value_synergies_dcf(_svc_ramp(revenue_run_rate, ramp), _svc_ramp(cost_run_rate, ramp),
+                                            [integration * 0.6, integration * 0.4], projection_years=10,
+                                            revenue_synergy_margin=1.0 if margin is None else margin)
+    if margin is None:  # no revenue synergies: there is no margin to report
+        analysis["valuation_assumptions"].pop("revenue_synergy_margin")
+    analysis["assumptions"] = assumptions
+    return analysis
+
+
+def _service_dispatch(argv):
     import json
+    import sys
     if len(argv) != 3 or argv[1] not in _SERVICE_COMMANDS:
-        return argv
+        return False
     try:
         p = json.loads(argv[2])
     except ValueError:
-        return argv
+        return False
     if not isinstance(p, dict):
-        return argv
-    ramp = _svc_num(p, "ramp_years", default=4.0)
-    # Absolute run-rates win; otherwise percentages are applied to the target's revenue (cost synergies to an
-    # assumed 80% cost base). The panel passes `target_revenue` alongside the percentages.
-    base_revenue = _svc_num(p, "target_revenue", "combined_revenue", default=300e6)
-    revenue_run_rate = _svc_num(p, "annual_revenue_synergies", "annual_synergies", default=None)
-    if revenue_run_rate is None:
-        revenue_run_rate = _svc_num(p, "revenue_synergy_pct", "synergy_pct", default=0.0) * base_revenue
-    cost_run_rate = _svc_num(p, "annual_cost_synergies", default=None)
-    if cost_run_rate is None:
-        cost_run_rate = _svc_num(p, "cost_synergy_pct", default=0.0) * base_revenue * 0.8
-    integration = _svc_num(p, "integration_cost", "integration_costs", default=0.0)
-    # One-time integration costs fall 60 / 40 over the first two years.
-    integration_by_year = [integration * 0.6, integration * 0.4] + [0.0] * 8
-    return [argv[0], "dcf", json.dumps(_svc_ramp(revenue_run_rate, ramp)), json.dumps(_svc_ramp(cost_run_rate, ramp)),
-            json.dumps(integration_by_year), repr(_svc_num(p, "discount_rate", default=0.10))]
+        return False
+    try:
+        print(json.dumps({"success": True, "data": _svc_value(p)}))
+    except SynergyInputError as e:
+        print(json.dumps({"success": False, "error": str(e), "missing_inputs": e.missing}))
+        sys.exit(1)
+    except Exception as e:
+        print(json.dumps({"success": False, "error": str(e)}))
+        sys.exit(1)
+    return True
 # ---- service ABI shim (MAAnalyticsService) END ----
 
 
@@ -343,7 +426,8 @@ def main():
     import sys
     import json
 
-    sys.argv = _service_argv(sys.argv)
+    if _service_dispatch(sys.argv):
+        return
     if len(sys.argv) < 2:
         result = {"success": False, "error": "No command specified"}
         print(json.dumps(result))

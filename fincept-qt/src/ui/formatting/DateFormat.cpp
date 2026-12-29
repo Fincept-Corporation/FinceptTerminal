@@ -3,10 +3,13 @@
 #include "ui/formatting/NumberFormat.h"
 
 #include <QCoreApplication>
+#include <QHash>
 #include <QLocale>
 #include <QRegularExpression>
 
 #include <algorithm>
+#include <cstdlib>
+#include <iterator>
 
 namespace fincept::ui::formatting {
 
@@ -150,7 +153,7 @@ QString datefmt_axis_pattern(qint64 span_secs, HourCycle cycle, const QLocale& l
         return p.day_month + QLatin1Char(' ') + datefmt_time_pattern(cycle, false, loc);
     if (span <= 180 * kDay)
         return p.day_month;
-    if (span <= 4 * 366 * kDay)
+    if (span <= 4LL * 366 * kDay)
         return p.month_year;
     return QStringLiteral("yyyy");
 }
@@ -161,7 +164,7 @@ QString datefmt_daily_axis_pattern(qint64 span_secs, const QLocale& loc) {
     const DatefmtPatterns p = datefmt_patterns(loc);
     if (span <= 180 * kDay)
         return p.day_month;
-    if (span <= 4 * 366 * kDay)
+    if (span <= 4LL * 366 * kDay)
         return p.month_year;
     return QStringLiteral("yyyy");
 }
@@ -190,6 +193,77 @@ QString zone_label(const QDateTime& dt, const QTimeZone& exchange_tz) {
     return to_display_zone(dt, exchange_tz).timeZoneAbbreviation();
 }
 
+QByteArray current_zone_id(const QByteArray& iana_id) {
+    static const QHash<QByteArray, QByteArray> kDatefmtRenamedZones{
+        {"Africa/Asmera", "Africa/Asmara"},
+        {"America/Buenos_Aires", "America/Argentina/Buenos_Aires"},
+        {"America/Catamarca", "America/Argentina/Catamarca"},
+        {"America/Coral_Harbour", "America/Atikokan"},
+        {"America/Cordoba", "America/Argentina/Cordoba"},
+        {"America/Godthab", "America/Nuuk"},
+        {"America/Indianapolis", "America/Indiana/Indianapolis"},
+        {"America/Jujuy", "America/Argentina/Jujuy"},
+        {"America/Louisville", "America/Kentucky/Louisville"},
+        {"America/Mendoza", "America/Argentina/Mendoza"},
+        {"Asia/Calcutta", "Asia/Kolkata"},
+        {"Asia/Katmandu", "Asia/Kathmandu"},
+        {"Asia/Rangoon", "Asia/Yangon"},
+        {"Asia/Saigon", "Asia/Ho_Chi_Minh"},
+        {"Atlantic/Faeroe", "Atlantic/Faroe"},
+        {"Europe/Kiev", "Europe/Kyiv"},
+        {"Pacific/Enderbury", "Pacific/Kanton"},
+        {"Pacific/Ponape", "Pacific/Pohnpei"},
+        {"Pacific/Truk", "Pacific/Chuuk"},
+    };
+    return kDatefmtRenamedZones.value(iana_id, iana_id);
+}
+
+QString zone_city(const QTimeZone& zone) {
+    if (!zone.isValid())
+        return {};
+    const QByteArray id = current_zone_id(zone.id());
+    if (id == "Etc/UTC" || id == "Etc/GMT")
+        return QStringLiteral("UTC");
+    return QString::fromUtf8(id.mid(id.lastIndexOf('/') + 1)).replace(QLatin1Char('_'), QLatin1Char(' '));
+}
+
+QString zone_name(const QTimeZone& zone, const QDateTime& at) {
+    if (!zone.isValid())
+        return {};
+    const QByteArray id = current_zone_id(zone.id());
+    if (!id.contains('/') || id.startsWith("Etc/"))
+        return zone_city(zone); // "UTC", "UTC+05:30": the offset is the name
+    const int minutes = zone.offsetFromUtc(at.isValid() ? at : QDateTime::currentDateTimeUtc()) / 60;
+    const int a = std::abs(minutes);
+    return QStringLiteral("%1 (UTC%2%3:%4)")
+        .arg(QString::fromUtf8(id).replace(QLatin1Char('_'), QLatin1Char(' ')),
+             minutes < 0 ? QStringLiteral("-") : QStringLiteral("+"))
+        .arg(a / 60, 2, 10, QLatin1Char('0'))
+        .arg(a % 60, 2, 10, QLatin1Char('0'));
+}
+
+QStringList zone_ids_to_pick() {
+    static const QStringList kDatefmtZoneIds = [] {
+        // The tz database's regions. The rest are bare offsets and the zones of a country under
+        // a second name ("US/Eastern", "Japan", "Etc/GMT+5").
+        static constexpr const char* kRegions[] = {"Africa/",   "America/",   "Antarctica/", "Arctic/", "Asia/",
+                                                   "Atlantic/", "Australia/", "Europe/",     "Indian/", "Pacific/"};
+        const QList<QByteArray> known = QTimeZone::availableTimeZoneIds();
+        QStringList out;
+        for (const QByteArray& id : known) {
+            if (std::none_of(std::begin(kRegions), std::end(kRegions),
+                             [&id](const char* region) { return id.startsWith(region); }))
+                continue;
+            const QByteArray current = current_zone_id(id);
+            out.append(QString::fromLatin1(QTimeZone::isTimeZoneIdAvailable(current) ? current : id));
+        }
+        out.sort();
+        out.removeDuplicates();
+        return out;
+    }();
+    return kDatefmtZoneIds;
+}
+
 // ── Dates and times ─────────────────────────────────────────────────────────
 
 QString date(const QDateTime& dt, DateStyle style, const QTimeZone& exchange_tz) {
@@ -203,12 +277,15 @@ QString date(qint64 epoch_secs, DateStyle style, const QTimeZone& exchange_tz) {
     return date(datefmt_detail::datefmt_from_epoch(epoch_secs), style, exchange_tz);
 }
 
-QString time(const QDateTime& dt, bool with_seconds, const QTimeZone& exchange_tz) {
-    if (!dt.isValid())
+QString clock_time(const QTime& t, bool with_seconds) {
+    if (!t.isValid())
         return placeholder();
     const FormatSettings::Snapshot s = FormatSettings::instance().snapshot();
-    return s.locale.toString(to_display_zone(dt, exchange_tz).time(),
-                             datefmt_detail::datefmt_time_pattern(s.hour_cycle, with_seconds, s.locale));
+    return s.locale.toString(t, datefmt_detail::datefmt_time_pattern(s.hour_cycle, with_seconds, s.locale));
+}
+
+QString time(const QDateTime& dt, bool with_seconds, const QTimeZone& exchange_tz) {
+    return clock_time(to_display_zone(dt, exchange_tz).time(), with_seconds); // an invalid one has no time
 }
 
 QString time(qint64 epoch_secs, bool with_seconds, const QTimeZone& exchange_tz) {
@@ -226,6 +303,17 @@ QString date_time(const QDateTime& dt, DateStyle style, bool with_seconds, const
 
 QString date_time(qint64 epoch_secs, DateStyle style, bool with_seconds, const QTimeZone& exchange_tz) {
     return date_time(datefmt_detail::datefmt_from_epoch(epoch_secs), style, with_seconds, exchange_tz);
+}
+
+QString when(const QDateTime& dt, bool with_seconds) {
+    return when(dt, QDateTime::currentDateTimeUtc(), with_seconds);
+}
+
+QString when(const QDateTime& dt, const QDateTime& now, bool with_seconds) {
+    if (!dt.isValid())
+        return placeholder();
+    return to_display_zone(dt).date() == to_display_zone(now).date() ? time(dt, with_seconds)
+                                                                     : date_time(dt, DateStyle::Short);
 }
 
 // ── Relative ────────────────────────────────────────────────────────────────
@@ -264,7 +352,7 @@ QString relative(qint64 epoch_secs, qint64 now_epoch_secs) {
                       : QCoreApplication::translate("fincept::ui::formatting::DateFormat", "%nh ago",
                                                     "relative time, hours ago", n);
     }
-    if (a < 7 * 86400) {
+    if (a < 7LL * 86400) {
         const int n = int(a / 86400);
         return future ? QCoreApplication::translate("fincept::ui::formatting::DateFormat", "in %nd",
                                                     "relative time, days ahead", n)

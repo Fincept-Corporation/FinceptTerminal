@@ -2,17 +2,22 @@
 
 #include "auth/AuthManager.h"
 #include "auth/UserApi.h"
+#include "core/config/Brand.h"
 #include "core/currency/Currency.h"
 #include "core/logging/Logger.h"
 #include "screens/common/CommandRows.h"
+#include "services/analytics/CreditOutlook.h"
 #include "services/billing/PlanAccess.h"
 #include "ui/charts/BarChart.h"
+#include "ui/formatting/DateFormat.h"
+#include "ui/formatting/NumberFormat.h"
 #include "ui/tables/NumericTableWidgetItem.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/EmptyState.h"
 #include "ui/widgets/EnterprisePromo.h"
-#include "ui/widgets/PlanHint.h"
+#include "ui/widgets/InsightList.h"
 #include "ui/widgets/LoadingSkeleton.h"
+#include "ui/widgets/PlanHint.h"
 #include "ui/widgets/Requirements.h"
 
 #include <QApplication>
@@ -79,11 +84,98 @@ static QString profile_phone_digits(const QString& raw) {
     return digits;
 }
 
+// The status code of a payment as the user reads it; an unknown one comes as it is.
+static QString profile_payment_status(const QString& code) {
+    const QString l = code.toLower();
+    if (l == QLatin1String("completed"))
+        return ProfileScreen::tr("COMPLETED");
+    if (l == QLatin1String("success") || l == QLatin1String("succeeded"))
+        return ProfileScreen::tr("SUCCESS");
+    if (l == QLatin1String("pending"))
+        return ProfileScreen::tr("PENDING");
+    if (l == QLatin1String("failed"))
+        return ProfileScreen::tr("FAILED");
+    if (l == QLatin1String("refunded"))
+        return ProfileScreen::tr("REFUNDED");
+    return code.toUpper();
+}
+
 // The API serialises its timestamps as naive UTC; shown in the user's zone.
 // Shared with Plans & Pricing (auth::format_local_stamp), so both screens show
 // the same date for the same expiry.
 static QString profile_local_stamp(const QString& iso, bool with_time) {
     return auth::format_local_stamp(iso, with_time);
+}
+
+// How long the balance lasts, in sentences, from the loaded usage answer.
+static void profile_fill_outlook(ui::InsightList* list, const QJsonObject& usage, double balance,
+                                 const QString& expires_iso) {
+    namespace an = fincept::services::analytics;
+    namespace fmt = fincept::ui::formatting;
+    using Tone = ui::Insight::Tone;
+    QVector<an::CreditDay> days;
+    for (const auto& v : usage.value("daily_usage").toArray()) {
+        const auto o = v.toObject();
+        days.append(
+            {QDate::fromString(o.value("date").toString().left(10), Qt::ISODate), o.value("credits_used").toDouble()});
+    }
+    QVector<an::CreditUse> services;
+    for (const auto& v : usage.value("endpoint_breakdown").toArray()) {
+        const auto o = v.toObject();
+        services.append({o.value("endpoint").toString(), o.value("credits_used").toDouble()});
+    }
+    const QDate today = QDateTime::currentDateTimeUtc().date(); // the days of the answer are UTC days
+    const an::CreditOutlook o =
+        an::credit_outlook(days, 30, balance, today, QDate::fromString(expires_iso.left(10), Qt::ISODate), services);
+
+    QVector<ui::Insight> found;
+    const auto say = [&found](double weight, Tone tone, const QString& headline, const QString& detail) {
+        ui::Insight i;
+        i.weight = weight;
+        i.tone = tone;
+        i.headline = headline;
+        i.detail = detail;
+        found.append(i);
+    };
+    const auto lasts = [&today](double left) {
+        const int n = static_cast<int>(std::min(left, 1e6));
+        return n > 365 ? ProfileScreen::tr("more than a year")
+               : n < 1 ? ProfileScreen::tr("less than a day")
+                       : ProfileScreen::tr("about %1 days, to %2").arg(n).arg(fmt::calendar_date(today.addDays(n)));
+    };
+    if (std::isfinite(o.days_left)) {
+        say(5, o.days_left < 7 ? Tone::Caution : Tone::Neutral,
+            ProfileScreen::tr("At the pace of the last %1 days the balance lasts %2.")
+                .arg(o.days)
+                .arg(lasts(o.days_left)),
+            ProfileScreen::tr("Credits used a day: %1, days without use included.")
+                .arg(auth::format_credits(o.per_day)));
+        const double busier = o.week_per_day / o.per_day;
+        if (busier > 1.5 || busier < 1 / 1.5)
+            say(4, busier > 1.5 ? Tone::Caution : Tone::Neutral,
+                ProfileScreen::tr("At the pace of the last 7 days it lasts %1.").arg(lasts(o.week_days_left)),
+                ProfileScreen::tr("Credits used a day in that week: %1.").arg(auth::format_credits(o.week_per_day)));
+        if (o.expiring > 0.01 * std::max(1.0, balance))
+            say(4.5, Tone::Caution,
+                ProfileScreen::tr("About %1 credits expire unused on %2.")
+                    .arg(auth::format_credits(o.expiring), fmt::calendar_date(today.addDays(o.days_to_expiry))),
+                ProfileScreen::tr("At the same pace; days until then: %1.").arg(o.days_to_expiry));
+    }
+    if (o.largest_share >= 0.4)
+        say(2, Tone::Neutral,
+            ProfileScreen::tr("%1 of the credits went to one service: %2.")
+                .arg(fmt::pct(100 * o.largest_share, 0, false), o.largest.name),
+            ProfileScreen::tr("Of the services listed below."));
+    if (o.used_days >= 5 && o.busiest_share >= 0.25)
+        say(1, Tone::Neutral,
+            ProfileScreen::tr("The busiest day, %1, took %2 of them.")
+                .arg(fmt::calendar_date(o.busiest.day), fmt::pct(100 * o.busiest_share, 0, false)),
+            QString());
+    list->set_empty_text(o.used_days == 0
+                             ? ProfileScreen::tr("No credits used in the last 30 days.")
+                             : ProfileScreen::tr("Too little use so far to say how long they last. Needs %1 days.")
+                                   .arg(an::kMinPaceDays));
+    list->set_insights(found);
 }
 
 // Plan label from an API payload: account_type in caps (FREE when absent), with
@@ -587,8 +679,9 @@ void ProfileScreen::build_tab_nav(QVBoxLayout* root) {
     // Keep English source keys aligned with nav_buttons_ so retranslateUi
     // can reapply tr() without rebuilding the nav bar (preserves the
     // currently-active highlight).
-    nav_source_keys_ = {QStringLiteral("OVERVIEW"), QStringLiteral("USAGE"), QStringLiteral("SECURITY"),
-                        QStringLiteral("BILLING"), QStringLiteral("SUPPORT")};
+    nav_source_keys_ = {QStringLiteral(QT_TR_NOOP("OVERVIEW")), QStringLiteral(QT_TR_NOOP("USAGE")),
+                        QStringLiteral(QT_TR_NOOP("SECURITY")), QStringLiteral(QT_TR_NOOP("BILLING")),
+                        QStringLiteral(QT_TR_NOOP("SUPPORT"))};
     for (int i = 0; i < nav_source_keys_.size(); i++) {
         auto* btn = new QPushButton(tr(nav_source_keys_[i].toUtf8().constData()));
         btn->setObjectName(QStringLiteral("profNavBtn"));
@@ -724,6 +817,12 @@ QWidget* ProfileScreen::build_usage() {
     smrl->addWidget(make_stat_box(tr("AVG RESP (ms)"), usg_avg_resp_, ""));
     svl->addLayout(smrl);
     vl->addWidget(sp);
+    auto* op = make_panel(tr("HOW LONG THE CREDITS LAST"));
+    usg_outlook_ = new ui::InsightList(op);
+    usg_outlook_->setAccessibleName(tr("How long the credits last"));
+    usg_outlook_->set_empty_text(tr("Loading…"));
+    qobject_cast<QVBoxLayout*>(op->layout())->addWidget(usg_outlook_);
+    vl->addWidget(op);
     auto* dp = make_panel(tr("DAILY USAGE"));
     // The 30-day credit burn as bars: a spike or a steady climb shows at a glance.
     usg_daily_chart_ = new ui::BarChart(dp);
@@ -917,10 +1016,10 @@ QWidget* ProfileScreen::build_support() {
         wl->addWidget(em);
         cg->addLayout(wl, r, c2);
     };
-    add_c(tr("GENERAL SUPPORT"), "support@fincept.in", 0, 0);
-    add_c(tr("COMMERCIAL"), "support@fincept.in", 0, 1);
-    add_c(tr("SECURITY"), "support@fincept.in", 1, 0);
-    add_c(tr("LEGAL"), "support@fincept.in", 1, 1);
+    add_c(tr("GENERAL SUPPORT"), brand::kSupportEmail, 0, 0);
+    add_c(tr("COMMERCIAL"), brand::kSupportEmail, 0, 1);
+    add_c(tr("SECURITY"), brand::kSupportEmail, 1, 0);
+    add_c(tr("LEGAL"), brand::kSupportEmail, 1, 1);
     cvl2->addLayout(cg);
     vl->addWidget(cp);
     auto* lp = make_panel(tr("RESOURCES"));
@@ -1050,6 +1149,8 @@ void ProfileScreen::fetch_usage_data() {
                                     retry);
                 if (self->usg_daily_chart_)
                     self->usg_daily_chart_->set_state(ui::BarChart::Error, msg);
+                if (self->usg_outlook_ && self->usg_outlook_->insights().isEmpty())
+                    self->usg_outlook_->set_empty_text(msg);
                 return;
             }
             auto payload = r.data.contains("data") ? r.data["data"].toObject() : r.data;
@@ -1071,6 +1172,12 @@ void ProfileScreen::fetch_usage_data() {
                 self->usg_cred_used_->setText(auth::format_credits(s["total_credits_used"].toDouble()));
                 self->usg_avg_cred_->setText(auth::format_credits(s["avg_credits_per_request"].toDouble()));
                 self->usg_avg_resp_->setText(QString::number(s["avg_response_time_ms"].toDouble(), 'f', 0));
+            }
+            if (self->usg_outlook_) {
+                const auto& user = auth::AuthManager::instance().session().user_info;
+                const auto account = payload["account"].toObject();
+                profile_fill_outlook(self->usg_outlook_, payload,
+                                     account["credit_balance"].toDouble(user.credit_balance), user.credits_expire_at);
             }
             {
                 // A payload without the key means "no rows", not "keep whatever was
@@ -1212,7 +1319,8 @@ void ProfileScreen::fetch_billing_data() {
                     row, 3,
                     profile_num_item(no_credits ? dash : auth::format_credits(credits.toDouble()),
                                      no_credits ? -1.0 : credits.toDouble()));
-                self->bill_history_->setItem(row, 4, new QTableWidgetItem(e["status"].toString().toUpper()));
+                self->bill_history_->setItem(row, 4,
+                                             new QTableWidgetItem(profile_payment_status(e["status"].toString())));
             }
             if (self->bill_history_->rowCount() == 0) {
                 profile_table_state(self->bill_history_,
@@ -1778,8 +1886,9 @@ void ProfileScreen::show_delete_account_dialog() {
                                          .arg(r.error.isEmpty() ? tr("the confirmation was not accepted.") : r.error));
                 return;
             }
-            QMessageBox::critical(self, tr("Delete Failed"),
-                                  tr("Account deletion failed: %1\n\nPlease contact support@fincept.in").arg(r.error));
+            QMessageBox::critical(
+                self, tr("Delete Failed"),
+                tr("Account deletion failed: %1\n\nPlease contact %2").arg(r.error, QString(brand::kSupportEmail)));
         });
     });
     brl->addWidget(confirm);

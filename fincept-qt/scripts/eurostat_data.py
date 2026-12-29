@@ -18,7 +18,7 @@ session = requests.Session()
 adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=3)
 session.mount('https://', adapter)
 session.mount('http://', adapter)
-session.headers.update({"Accept": "application/json", "User-Agent": "FinceptTerminal/4.5 (+https://fincept.in)"})
+session.headers.update({"Accept": "application/json", "User-Agent": "FinceptTerminal/4.5 (+https://finceptterminal.ai)"})
 
 
 def _make_request(endpoint: str, params: Dict = None, base: str = None) -> Any:
@@ -166,10 +166,12 @@ def get_unemployment(country: str = "DE", freq: str = "M") -> Any:
         "geo": country.upper(),
         "unit": "PC_ACT",
         "sex": "T",
-        "age": "TOTAL",
-        "s_adj": "SA" if freq != "A" else "NSA",
+        # The quarterly and annual tables (labour force survey) have no "TOTAL", only the ages 15 to 74.
+        "age": "TOTAL" if freq == "M" else "Y15-74",
         "lastTimePeriod": 60,
     }
+    if freq != "A":  # the annual table has no seasonal adjustment dimension: naming it is refused
+        params["s_adj"] = "SA"
     dataset = "une_rt_m" if freq == "M" else ("une_rt_q" if freq == "Q" else "une_rt_a")
     data = _make_request(dataset, params=params)
     result = _parse_jsonstat(data, "unemployment_series")

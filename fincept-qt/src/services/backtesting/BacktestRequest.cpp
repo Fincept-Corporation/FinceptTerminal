@@ -1,6 +1,8 @@
 // src/services/backtesting/BacktestRequest.cpp
 #include "services/backtesting/BacktestRequest.h"
 
+#include "core/market/MarketSessions.h"
+
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QJsonDocument>
@@ -71,6 +73,10 @@ QString default_cost_preset_for(const QString& symbol) {
     if (s.endsWith(QLatin1String(".NS")) || s.endsWith(QLatin1String(".BO")) || s.startsWith(QLatin1String("NSE:")) ||
         s.startsWith(QLatin1String("BSE:")))
         return QStringLiteral("india_equity_delivery");
+    // The US preset (no commission) is a US broker's: another exchange gets the general one.
+    const core::market::Venue* v = core::market::venue_for_symbol(s);
+    if (v && v->kind == core::market::VenueKind::Equity && v->country != QLatin1String("US"))
+        return QStringLiteral("generic_bps");
     return QStringLiteral("us_equity_retail");
 }
 

@@ -407,9 +407,9 @@ Result<qint64> WatchlistRepository::save_alert(const WatchlistAlert& a) {
         return Result<qint64>::err("The database has not been upgraded for watchlist alerts yet (migration v054).");
     if (a.id == 0) {
         return exec_insert("INSERT INTO watchlist_alerts (symbol, watchlist_id, kind, threshold, ma_period, enabled, "
-                           "repeat, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                           "repeat, note, last_triggered_at, trigger_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                            {a.symbol.toUpper(), a.watchlist_id, a.kind, a.threshold, a.ma_period, a.enabled ? 1 : 0,
-                            a.repeat ? 1 : 0, a.note});
+                            a.repeat ? 1 : 0, a.note, a.last_triggered_at, a.trigger_count});
     }
     auto r = exec_write("UPDATE watchlist_alerts SET symbol = ?, kind = ?, threshold = ?, ma_period = ?, enabled = ?, "
                         "repeat = ?, note = ?, updated_at = datetime('now') WHERE id = ?",

@@ -9,14 +9,15 @@
 
 #include "core/logging/Logger.h"
 #include "network/websocket/WebSocketClient.h"
-#include "trading/instruments/InstrumentService.h"
 
 #include <QDateTime>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QtEndian>
 
+#include <algorithm>
 #include <cstring>
 
 namespace fincept::trading {
@@ -60,55 +61,44 @@ float DhanWebSocket::read_f32(const uchar* p) {
     return f;
 }
 
-QString DhanWebSocket::inst_key(const Instrument& i) {
-    return i.exchange_segment + QLatin1Char('|') + i.security_id;
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
-// Segment ↔ exchange mapping (dhan_mapping.py SEGMENT_TO_EXCHANGE / EXCHANGE_MAP)
+// Segments (dhan_mapping.py SEGMENT_TO_EXCHANGE / EXCHANGE_MAP)
 // ─────────────────────────────────────────────────────────────────────────────
 
-QString DhanWebSocket::segment_code_to_exchange(int code) {
+QString DhanWebSocket::segment_name(int code) {
     switch (code) {
         case 0:
-            return QStringLiteral("NSE_INDEX"); // IDX_I (both NSE/BSE index → default NSE)
+            return QStringLiteral("IDX_I");
         case 1:
-            return QStringLiteral("NSE"); // NSE_EQ
+            return QStringLiteral("NSE_EQ");
         case 2:
-            return QStringLiteral("NFO"); // NSE_FNO
+            return QStringLiteral("NSE_FNO");
         case 3:
-            return QStringLiteral("CDS"); // NSE_CURRENCY
+            return QStringLiteral("NSE_CURRENCY");
         case 4:
-            return QStringLiteral("BSE"); // BSE_EQ
+            return QStringLiteral("BSE_EQ");
         case 5:
-            return QStringLiteral("MCX"); // MCX_COMM
+            return QStringLiteral("MCX_COMM");
         case 7:
-            return QStringLiteral("BCD"); // BSE_CURRENCY
+            return QStringLiteral("BSE_CURRENCY");
         case 8:
-            return QStringLiteral("BFO"); // BSE_FNO
+            return QStringLiteral("BSE_FNO");
         default:
             return QString();
     }
 }
 
-QString DhanWebSocket::exchange_to_segment_string(const QString& exchange) {
-    if (exchange == "NSE")
-        return QStringLiteral("NSE_EQ");
-    if (exchange == "BSE")
-        return QStringLiteral("BSE_EQ");
-    if (exchange == "NFO")
-        return QStringLiteral("NSE_FNO");
-    if (exchange == "BFO")
-        return QStringLiteral("BSE_FNO");
-    if (exchange == "MCX")
-        return QStringLiteral("MCX_COMM");
-    if (exchange == "CDS")
-        return QStringLiteral("NSE_CURRENCY");
-    if (exchange == "BCD")
-        return QStringLiteral("BSE_CURRENCY");
-    if (exchange == "NSE_INDEX" || exchange == "BSE_INDEX")
-        return QStringLiteral("IDX_I");
-    return QStringLiteral("NSE_EQ"); // safe default
+QString DhanWebSocket::segment_for_exchange(const QString& exchange) {
+    static const QHash<QString, QString> kSegments{{QStringLiteral("NSE"), QStringLiteral("NSE_EQ")},
+                                                   {QStringLiteral("BSE"), QStringLiteral("BSE_EQ")},
+                                                   {QStringLiteral("NFO"), QStringLiteral("NSE_FNO")},
+                                                   {QStringLiteral("BFO"), QStringLiteral("BSE_FNO")},
+                                                   {QStringLiteral("MCX"), QStringLiteral("MCX_COMM")},
+                                                   {QStringLiteral("CDS"), QStringLiteral("NSE_CURRENCY")},
+                                                   {QStringLiteral("BCD"), QStringLiteral("BSE_CURRENCY")},
+                                                   {QStringLiteral("NSE_INDEX"), QStringLiteral("IDX_I")},
+                                                   {QStringLiteral("BSE_INDEX"), QStringLiteral("IDX_I")}};
+    return kSegments.value(exchange.toUpper());
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -153,86 +143,42 @@ bool DhanWebSocket::is_connected() const {
     return ws_->is_connected();
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Public subscribe API
-// ─────────────────────────────────────────────────────────────────────────────
-
-void DhanWebSocket::subscribe(const QVector<Instrument>& instruments) {
-    QVector<Instrument> fresh;
-    for (const Instrument& inst : instruments) {
-        if (inst.security_id.isEmpty())
-            continue;
-        const QString key = inst_key(inst);
-        if (!subscribed_.contains(key)) {
-            subscribed_.insert(key, inst);
-            fresh.append(inst);
-        }
-    }
-    if (fresh.isEmpty())
-        return;
-
-    // Coalesce rapid subscribe calls via the base-class debounce; the wire send
-    // happens in flush_subscribe_queue(). We can't push Instrument structs
-    // through the qint64 queue, so we just arm the debounce with the security
-    // ids and rebuild the pending set from subscribed_ on flush.
-    QVector<qint64> token_hint;
-    token_hint.reserve(fresh.size());
-    for (const Instrument& inst : fresh)
-        token_hint.append(inst.security_id.toLongLong());
-    enqueue_subscribe(token_hint);
-}
-
-void DhanWebSocket::subscribe(const QVector<qint64>& tokens) {
-    auto& svc = InstrumentService::instance();
-    QVector<Instrument> instruments;
-    instruments.reserve(tokens.size());
-    for (qint64 token : tokens) {
-        Instrument inst;
-        inst.security_id = QString::number(token);
-        inst.exchange_segment = default_segment_;
-        auto found = svc.find_by_token(static_cast<quint32>(token), "dhan");
-        if (found.has_value()) {
-            const QString& ex = found->exchange.isEmpty() ? found->brexchange : found->exchange;
-            if (!ex.isEmpty())
-                inst.exchange_segment = exchange_to_segment_string(ex);
-        }
-        instruments.append(inst);
-    }
-    subscribe(instruments);
-}
-
-void DhanWebSocket::unsubscribe() {
-    // Dhan has no real unsubscribe — sending the subscribe request again with a
-    // different RequestCode does not retire a feed. We mirror the OpenAlgo
-    // adapter: drop local tracking and clear the merge cache. The upstream feed
-    // stops when the socket closes.
-    subscribed_.clear();
-    clear_tick_cache();
-}
-
-void DhanWebSocket::unsubscribe(const QVector<Instrument>& instruments) {
-    for (const Instrument& inst : instruments)
-        subscribed_.remove(inst_key(inst));
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Base-class hooks
-// ─────────────────────────────────────────────────────────────────────────────
-
-void DhanWebSocket::flush_subscribe_queue() {
-    // The qint64 queue is only used to drive the debounce timer; the source of
-    // truth is subscribed_. Drain the queue and (re)send the full set so a
-    // burst of subscribe() calls collapses into batched FULL requests.
-    take_subscribe_queue();
-    if (subscribed_.isEmpty() || !is_connected())
-        return;
-    send_subscribe(subscribed_.values().toVector(), /*subscribe=*/true);
-}
-
 void DhanWebSocket::on_data_stall() {
     LOG_WARN(TAG_DHAN_WS, "Data stall — forcing reconnect");
     ws_->disconnect();
     open();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Subscriptions
+// ─────────────────────────────────────────────────────────────────────────────
+
+QString DhanWebSocket::feed_key(const Instrument& inst) const {
+    const QString segment = segment_for_exchange(inst.exchange);
+    if (segment.isEmpty() || inst.instrument_token <= 0)
+        return QString();
+    return segment + QLatin1Char('|') + QString::number(inst.instrument_token);
+}
+
+void DhanWebSocket::send_feed_request(const QStringList& feed_keys, bool subscribe) {
+    const int total = static_cast<int>(feed_keys.size());
+    for (int start = 0; start < total; start += kBatchSize) {
+        const int end = std::min(start + kBatchSize, total);
+        QJsonArray list;
+        for (int j = start; j < end; ++j) {
+            QJsonObject entry;
+            entry["ExchangeSegment"] = feed_keys[j].section(QLatin1Char('|'), 0, 0);
+            entry["SecurityId"] = feed_keys[j].section(QLatin1Char('|'), 1);
+            list.append(entry);
+        }
+        QJsonObject msg;
+        msg["RequestCode"] = subscribe ? kReqSubscribeFull : kReqUnsubscribeFull;
+        msg["InstrumentCount"] = end - start;
+        msg["InstrumentList"] = list;
+        ws_->send(QJsonDocument(msg).toJson(QJsonDocument::Compact));
+    }
+    LOG_DEBUG(TAG_DHAN_WS,
+              QString("%1 %2 instruments (FULL)").arg(subscribe ? "Subscribed" : "Unsubscribed").arg(total));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -251,24 +197,11 @@ void DhanWebSocket::on_disconnected() {
     emit disconnected();
 }
 
-void DhanWebSocket::emit_tick(BrokerQuote merged) {
-    if (merged.timestamp == 0)
-        merged.timestamp = QDateTime::currentMSecsSinceEpoch();
-    // Dhan's quote/full packets carry the *previous* close in the close field but
-    // never send day change pre-computed — derive it here so the watchlist shows a
-    // real CHG/CHG% instead of +0.00 for every symbol. (mirrors get_quotes REST.)
-    if (merged.close > 0.0) {
-        merged.change = merged.ltp - merged.close;
-        merged.change_pct = (merged.ltp - merged.close) / merged.close * 100.0;
-    }
-    emit tick_received(merged);
-}
-
 void DhanWebSocket::on_binary_message(const QByteArray& data) {
     note_tick(); // any inbound frame (even a heartbeat) keeps the watchdog happy
 
     const uchar* buf = reinterpret_cast<const uchar*>(data.constData());
-    const int total = data.size();
+    const int total = static_cast<int>(data.size());
     int offset = 0;
 
     // A single frame may pack multiple response packets back-to-back.
@@ -276,8 +209,6 @@ void DhanWebSocket::on_binary_message(const QByteArray& data) {
         const uchar* hdr = buf + offset;
         const int response_code = int(hdr[0]);
         const int message_length = int(read_u16(hdr + 1)); // total incl. 8-byte header
-        const int exchange_segment = int(hdr[3]);
-        const quint32 security_id = read_u32(hdr + 4);
 
         if (message_length < 8 || offset + message_length > total) {
             // Truncated / malformed packet — stop to avoid reading past the buffer.
@@ -290,165 +221,108 @@ void DhanWebSocket::on_binary_message(const QByteArray& data) {
 
         const uchar* payload = hdr + 8;
         const int payload_len = message_length - 8;
-        const QString fallback = QString::number(security_id);
-        // Dhan securityIds are only unique per exchange segment (the same id can
-        // be an NSE equity and a CDS option). Scope the merge-cache key by the
-        // header's segment so colliding instruments never blend into one quote.
-        const QString merge_key = QString::number(exchange_segment) + QLatin1Char('|') + fallback;
+        offset += message_length;
 
+        if (response_code == 50) { // DISCONNECT
+            handle_disconnect(payload, payload_len);
+            continue;
+        }
+
+        BrokerQuote q;
+        MarketDepth depth;
+        bool has_depth = false;
         switch (response_code) {
-            case 2: { // TICKER (8B payload: ltp f32, ltt u32)
-                BrokerQuote q = parse_ticker(payload, payload_len, exchange_segment, security_id);
-                emit_tick(merge_tick(merge_key, q));
+            case 2: // TICKER (8B payload: ltp f32, ltt u32)
+                q = parse_ticker(payload, payload_len);
                 break;
-            }
-            case 4: { // QUOTE (42B payload)
-                BrokerQuote q = parse_quote(payload, payload_len, exchange_segment, security_id);
-                emit_tick(merge_tick(merge_key, q));
+            case 4: // QUOTE (42B payload)
+                q = parse_quote(payload, payload_len);
                 break;
-            }
-            case 5: { // OI (4B payload: oi u32)
-                if (payload_len >= 4) {
-                    BrokerQuote q;
-                    q.symbol = symbol_for_security(security_id, exchange_segment, fallback);
+            case 5: // OI (4B payload: oi u32)
+                if (payload_len >= 4)
                     q.oi = qint64(read_u32(payload));
-                    emit_tick(merge_tick(merge_key, q));
-                }
                 break;
-            }
-            case 6: { // PREV_CLOSE (8B payload: prev_close f32, prev_oi u32)
-                if (payload_len >= 4) {
-                    BrokerQuote q;
-                    q.symbol = symbol_for_security(security_id, exchange_segment, fallback);
-                    q.close = read_f32(payload); // previous close carried into close field
-                    emit_tick(merge_tick(merge_key, q));
-                }
+            case 6: // PREV_CLOSE (8B payload: prev_close f32, prev_oi u32), sent once per subscription
+                if (payload_len >= 4)
+                    q.close = read_f32(payload);
                 break;
-            }
-            case 8: { // FULL (154B payload: quote + 5-level depth)
-                MarketDepth depth;
-                bool has_depth = false;
-                BrokerQuote q = parse_full(payload, payload_len, exchange_segment, security_id, depth, has_depth);
-                emit_tick(merge_tick(merge_key, q));
-                if (has_depth)
-                    emit depth_received(depth);
+            case 8: // FULL (154B payload: quote + 5-level depth)
+                q = parse_full(payload, payload_len, depth, has_depth);
                 break;
-            }
-            case 50: // DISCONNECT
-                handle_disconnect(payload, payload_len);
-                break;
-            case 0: // heartbeat / ack — silently ignore
-                break;
+            case 0: // heartbeat / ack
+                continue;
             default:
                 LOG_DEBUG(TAG_DHAN_WS, QString("Unknown response code: %1").arg(response_code));
-                break;
+                continue;
         }
 
-        offset += message_length;
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Wire senders
-// ─────────────────────────────────────────────────────────────────────────────
-
-void DhanWebSocket::send_subscribe(const QVector<Instrument>& instruments, bool subscribe) {
-    if (instruments.isEmpty() || !is_connected())
-        return;
-
-    // Dhan has no real unsubscribe; a "false" request is a no-op upstream. We
-    // still gate on it so callers can express intent without spamming the wire.
-    if (!subscribe)
-        return;
-
-    // Batch into <=100 instruments per FULL subscribe message.
-    for (int start = 0; start < instruments.size(); start += kBatchSize) {
-        const int end = std::min(start + kBatchSize, int(instruments.size()));
-        QJsonArray list;
-        for (int j = start; j < end; ++j) {
-            QJsonObject entry;
-            entry["ExchangeSegment"] = instruments[j].exchange_segment;
-            entry["SecurityId"] = instruments[j].security_id;
-            list.append(entry);
+        const QString key = segment_name(int(hdr[3])) + QLatin1Char('|') + QString::number(read_u32(hdr + 4));
+        const auto inst = listing(key);
+        if (!inst)
+            continue; // dropped a moment ago
+        q.symbol = inst->symbol;
+        q.exchange = inst->exchange;
+        const BrokerQuote merged = merge_tick(key, q);
+        if (merged.ltp <= 0.0)
+            continue; // the previous close arrives before the first price
+        emit tick_received(merged);
+        if (has_depth) {
+            depth.symbol = inst->symbol;
+            depth.exchange = inst->exchange;
+            emit depth_received(depth);
         }
-        QJsonObject msg;
-        msg["RequestCode"] = kReqMode; // FULL (21)
-        msg["InstrumentCount"] = end - start;
-        msg["InstrumentList"] = list;
-        ws_->send(QJsonDocument(msg).toJson(QJsonDocument::Compact));
-        LOG_DEBUG(TAG_DHAN_WS, QString("Subscribed %1 instruments (FULL)").arg(end - start));
     }
-}
-
-void DhanWebSocket::resubscribe_all() {
-    if (subscribed_.isEmpty())
-        return;
-    send_subscribe(subscribed_.values().toVector(), /*subscribe=*/true);
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Symbol enrichment
-// ─────────────────────────────────────────────────────────────────────────────
-
-QString DhanWebSocket::symbol_for_security(quint32 security_id, int segment, const QString& fallback) const {
-    auto inst = InstrumentService::instance().find_by_token(security_id, "dhan");
-    if (!inst.has_value() || inst->symbol.isEmpty())
-        return fallback;
-    // find_by_token is segment-blind while Dhan securityIds collide across
-    // segments (the master keys on token+exchange; the in-memory index keeps
-    // the collision-ranked winner, usually the equity). Only trust the lookup
-    // when the resolved instrument's exchange matches the tick's segment — else
-    // return the numeric fallback instead of a colliding symbol.
-    const QString ex = segment_code_to_exchange(segment);
-    const bool matches = (segment == 0) ? inst->exchange.endsWith(QLatin1String("_INDEX"))
-                                        : inst->exchange.compare(ex, Qt::CaseInsensitive) == 0;
-    return matches ? inst->symbol : fallback;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Binary packet parsers — offsets per dhan_websocket.py
+//
+// The "close" of a quote / full packet is the day's own close, sent only after the
+// market has closed. The previous close comes in its own packet (code 6); reading this
+// one in its place made every day change drop to zero at 15:30.
 // ─────────────────────────────────────────────────────────────────────────────
 
-BrokerQuote DhanWebSocket::parse_ticker(const uchar* payload, int len, int segment, quint32 security_id) const {
+qint64 DhanWebSocket::trade_time_ms(quint32 ltt) {
+    if (ltt == 0)
+        return 0;
+    // Documented as "EPOCH", but counted in the Indian wall clock: Dhan's own SDK prints
+    // it as UTC to show market time. A stamp from the future is the proof; from then on
+    // take the 5:30 h off, so that an older trade is not mistaken for a recent one.
+    constexpr qint64 kIstOffsetMs = (5 * 60 + 30) * 60'000LL;
+    const qint64 ms = qint64(ltt) * 1000;
+    if (!ist_stamps_ && ms > QDateTime::currentMSecsSinceEpoch() + 120'000)
+        ist_stamps_ = true;
+    return ist_stamps_ ? ms - kIstOffsetMs : ms;
+}
+
+BrokerQuote DhanWebSocket::parse_ticker(const uchar* payload, int len) {
     // _parse_ticker_packet: ltp f32 @0, ltt u32 @4 (epoch seconds).
     BrokerQuote q;
-    q.symbol = symbol_for_security(security_id, segment, QString::number(security_id));
     if (len < 8)
         return q;
     q.ltp = read_f32(payload + 0);
-    const quint32 ltt = read_u32(payload + 4);
-    if (ltt != 0)
-        q.timestamp = qint64(ltt) * 1000; // seconds → ms
+    q.timestamp = trade_time_ms(read_u32(payload + 4));
     return q;
 }
 
-BrokerQuote DhanWebSocket::parse_quote(const uchar* payload, int len, int segment, quint32 security_id) const {
+BrokerQuote DhanWebSocket::parse_quote(const uchar* payload, int len) {
     // _parse_quote_packet (42 bytes):
     //   ltp f32 @0, ltq u16 @4, ltt u32 @6, atp f32 @10, volume u32 @14,
     //   total_sell_qty u32 @18, total_buy_qty u32 @22,
     //   open f32 @26, close f32 @30, high f32 @34, low f32 @38.
     BrokerQuote q;
-    q.symbol = symbol_for_security(security_id, segment, QString::number(security_id));
     if (len < 42)
         return q;
     q.ltp = read_f32(payload + 0);
-    // ltq u16 @4 — no dedicated BrokerQuote field; skip.
-    const quint32 ltt = read_u32(payload + 6);
-    if (ltt != 0)
-        q.timestamp = qint64(ltt) * 1000;
-    // atp f32 @10 — average traded price; no BrokerQuote field; skip.
+    q.timestamp = trade_time_ms(read_u32(payload + 6));
     q.volume = read_u32(payload + 14);
-    q.ask_size = read_u32(payload + 18); // total_sell_qty
-    q.bid_size = read_u32(payload + 22); // total_buy_qty
     q.open = read_f32(payload + 26);
-    q.close = read_f32(payload + 30);
     q.high = read_f32(payload + 34);
     q.low = read_f32(payload + 38);
     return q;
 }
 
-BrokerQuote DhanWebSocket::parse_full(const uchar* payload, int len, int segment, quint32 security_id,
-                                      MarketDepth& depth_out, bool& has_depth) const {
+BrokerQuote DhanWebSocket::parse_full(const uchar* payload, int len, MarketDepth& depth_out, bool& has_depth) {
     // _parse_full_packet (154 bytes):
     //   ltp f32 @0, ltq u16 @4, ltt u32 @6, atp f32 @10, volume u32 @14,
     //   total_sell_qty u32 @18, total_buy_qty u32 @22, oi u32 @26,
@@ -458,63 +332,46 @@ BrokerQuote DhanWebSocket::parse_full(const uchar* payload, int len, int segment
     //   ask_orders u16, bid_price f32, ask_price f32.
     has_depth = false;
     BrokerQuote q;
-    q.symbol = symbol_for_security(security_id, segment, QString::number(security_id));
     if (len < 154)
         return q;
 
     q.ltp = read_f32(payload + 0);
-    // ltq u16 @4 — skip.
-    const quint32 ltt = read_u32(payload + 6);
-    if (ltt != 0)
-        q.timestamp = qint64(ltt) * 1000;
-    // atp f32 @10 — skip.
+    q.timestamp = trade_time_ms(read_u32(payload + 6));
     q.volume = read_u32(payload + 14);
-    q.ask_size = read_u32(payload + 18); // total_sell_qty
-    q.bid_size = read_u32(payload + 22); // total_buy_qty
     q.oi = qint64(read_u32(payload + 26));
-    // oi_high u32 @30, oi_low u32 @34 — no BrokerQuote field; skip.
     q.open = read_f32(payload + 38);
-    q.close = read_f32(payload + 42);
     q.high = read_f32(payload + 46);
     q.low = read_f32(payload + 50);
 
-    // 5-level depth at offset 54, 20 bytes per level.
-    depth_out.symbol = q.symbol;
-    depth_out.exchange = segment_code_to_exchange(segment);
     depth_out.ltp = q.ltp;
     depth_out.volume = q.volume;
     depth_out.oi = double(q.oi);
-    depth_out.bids.clear();
-    depth_out.asks.clear();
     for (int i = 0; i < 5; ++i) {
         const uchar* lvl = payload + 54 + i * 20;
-        const quint32 bid_qty = read_u32(lvl + 0);
-        const quint32 ask_qty = read_u32(lvl + 4);
-        const quint16 bid_orders = read_u16(lvl + 8);
-        const quint16 ask_orders = read_u16(lvl + 10);
-        const float bid_price = read_f32(lvl + 12);
-        const float ask_price = read_f32(lvl + 16);
-
         DepthLevel bid;
-        bid.price = bid_price;
-        bid.quantity = int(bid_qty);
-        bid.orders = int(bid_orders);
-        depth_out.bids.append(bid);
+        bid.quantity = int(read_u32(lvl + 0));
+        bid.orders = int(read_u16(lvl + 8));
+        bid.price = read_f32(lvl + 12);
+        if (bid.price > 0.0)
+            depth_out.bids.append(bid);
 
         DepthLevel ask;
-        ask.price = ask_price;
-        ask.quantity = int(ask_qty);
-        ask.orders = int(ask_orders);
-        depth_out.asks.append(ask);
+        ask.quantity = int(read_u32(lvl + 4));
+        ask.orders = int(read_u16(lvl + 10));
+        ask.price = read_f32(lvl + 16);
+        if (ask.price > 0.0)
+            depth_out.asks.append(ask);
     }
     has_depth = true;
 
-    // Surface best bid/ask on the quote too (level 0 of the book).
+    // Best bid / ask on the quote too (level 0 of the book).
     if (!depth_out.bids.isEmpty()) {
         q.bid = depth_out.bids.first().price;
+        q.bid_size = depth_out.bids.first().quantity;
     }
     if (!depth_out.asks.isEmpty()) {
         q.ask = depth_out.asks.first().price;
+        q.ask_size = depth_out.asks.first().quantity;
     }
     return q;
 }

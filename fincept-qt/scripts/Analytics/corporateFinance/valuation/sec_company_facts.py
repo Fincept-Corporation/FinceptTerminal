@@ -16,7 +16,7 @@ CLI:
     python sec_company_facts.py selftest     (offline checks of the period arithmetic)
 
 SEC fair-access policy: a User-Agent that identifies the requester and at most 10 requests per
-second. This script sends "Fincept Terminal support@fincept.in", spaces its own requests at least
+second. This script sends "Fincept Terminal support@finceptterminal.ai", spaces its own requests at least
 125 ms apart (<= 8 per second) and makes two requests for an uncached company (ticker map, company
 facts). The ticker map is cached for 7 days and each company's extracted snapshot for 12 hours in
 <FINCEPT_DATA_DIR>/sec_cache/.
@@ -38,7 +38,7 @@ if _SCRIPTS_ROOT not in sys.path:
 
 import fincept_json  # noqa: E402
 
-USER_AGENT = "Fincept Terminal support@fincept.in"
+USER_AGENT = "Fincept Terminal support@finceptterminal.ai"
 TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
 MIN_INTERVAL_S = 0.125  # <= 8 requests per second

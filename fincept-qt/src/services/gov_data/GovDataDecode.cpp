@@ -4,6 +4,7 @@
 #include "services/gov_data/GovDataDecode.h"
 
 #include "python/PythonRunner.h"
+#include "services/data_sources/SourceError.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -245,6 +246,13 @@ GovDataResult decode_reply(const python::PythonResult& py) {
         result.error = redact_secrets(message);
         const GovDecFailure why = gov_dec_classify(doc.isObject() ? doc.object() : QJsonObject(), result.error, py.error);
         result.error_code = why.code;
+        // The text of an HTTP library ("404 Client Error: …") in plain words.
+        const datasources::SourceError library = datasources::explain_library_error(result.error);
+        if (library.code != datasources::ErrorCode::None) {
+            result.error = library.message;
+            if (result.error_code.isEmpty())
+                result.error_code = gov_dec_known_code(datasources::error_code_name(library.code));
+        }
         result.missing_key = why.key;
         result.retry_after_s = why.retry_after_s;
         result.data = QJsonObject();

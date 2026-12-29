@@ -2,12 +2,15 @@
 #include "screens/dbnomics/DBnomicsScreen.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
 #include "core/session/ScreenStateManager.h"
 #include "datahub/DataHub.h"
 #include "screens/common/CommandRows.h"
+#include "screens/common/SeriesInsightView.h"
 #include "screens/dbnomics/DBnomicsChartWidget.h"
 #include "screens/dbnomics/DBnomicsDataTable.h"
 #include "screens/dbnomics/DBnomicsSelectionPanel.h"
+#include "screens/dbnomics/DbnSeriesContext.h"
 #include "services/dbnomics/DBnomicsService.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/EmptyState.h"
@@ -42,9 +45,9 @@
 namespace fincept::screens {
 
 namespace {
-// The example a first-ever open shows (and LOAD EXAMPLE SERIES loads): US real GDP growth from the
-// IMF World Economic Outlook — keyless, one ~10 KB request (~0.7 s, measured 2026-11-17; WEO:latest
-// redirects to the newest vintage DBnomics holds).
+// The example a first-ever open shows (and LOAD EXAMPLE SERIES loads): real GDP growth of the user's
+// own country from the IMF World Economic Outlook — keyless, one ~10 KB request (~0.7 s, measured 2026-11-17;
+// WEO:latest redirects to the newest vintage DBnomics holds).
 QString dbn_example_provider() {
     return QStringLiteral("IMF");
 }
@@ -52,7 +55,7 @@ QString dbn_example_dataset() {
     return QStringLiteral("WEO:latest");
 }
 QString dbn_example_series() {
-    return QStringLiteral("USA.NGDP_RPCH.pcent_change");
+    return core::market::data_country_iso3() + QStringLiteral(".NGDP_RPCH.pcent_change");
 }
 
 /// The CSV export's worker (one thread: exports are written in the order they were asked for). A
@@ -100,10 +103,18 @@ bool dbn_write_csv(const QString& path, const QVector<fincept::services::DbnData
 
     // Provenance banner — a macro export without its source and series ids is not reproducible.
     out << "# source=DBnomics (https://db.nomics.world)  exported=" << exported_at << "\n";
-    out << "# series=";
-    for (int i = 0; i < export_series.size(); ++i)
-        out << (i ? "|" : "") << export_series[i].series_id;
-    out << "\n";
+    const auto facts = [&out, &export_series](const char* name, auto&& fact) {
+        out << "# " << name << "=";
+        for (int i = 0; i < export_series.size(); ++i)
+            out << (i ? "|" : "") << fact(export_series[i]);
+        out << "\n";
+    };
+    using Series = fincept::services::DbnDataPoint;
+    facts("series", [](const Series& s) { return s.series_id; });
+    facts("units", [](const Series& s) { return s.unit; });
+    if (std::any_of(export_series.cbegin(), export_series.cend(),
+                    [](const Series& s) { return s.projected_from.isValid(); }))
+        facts("projected_from", [](const Series& s) { return s.projected_from.toString(Qt::ISODate); });
 
     // Header row
     out << "Period";
@@ -299,7 +310,8 @@ void DBnomicsScreen::load_example_series() {
     on_provider_selected(prov);
     on_dataset_selected(ds);
     on_series_selected(prov, ds, code);
-    set_status(tr("Loading the example: US real GDP growth (IMF World Economic Outlook)…"));
+    set_status(tr("Loading the example: real GDP growth, %1 (IMF World Economic Outlook)…")
+                   .arg(core::market::data_country_name()));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -482,6 +494,8 @@ void DBnomicsScreen::build_ui() {
     single_splitter->setStretchFactor(1, 2); // table ~35 %
 
     single_vl->addWidget(single_splitter);
+    insight_ = new SeriesInsightView(single_content_, single_stack_);
+    single_content_ = insight_;
     single_stack_->addWidget(single_content_);
 
     single_skeleton_ = new ui::LoadingSkeleton(ui::LoadingSkeleton::Shape::Chart, single_stack_);
@@ -609,13 +623,13 @@ void DBnomicsScreen::build_ui() {
 // ─────────────────────────────────────────────────────────────────────────────
 QWidget* DBnomicsScreen::build_toolbar() {
     auto* toolbar = new QWidget(this);
-    toolbar->setMinimumHeight(44);
+    toolbar->setMinimumHeight(30);
     toolbar->setStyleSheet(QString("background:%1; border-bottom:1px solid %2;")
                                .arg(ui::colors::BG_RAISED())
                                .arg(ui::colors::BORDER_MED()));
 
     auto* hl = new QHBoxLayout(toolbar);
-    hl->setContentsMargins(12, 0, 12, 0);
+    hl->setContentsMargins(12, 3, 12, 3);
     hl->setSpacing(8);
 
     toolbar_title_ = new QLabel(tr("DBNOMICS TERMINAL"), toolbar);
@@ -760,6 +774,8 @@ void DBnomicsScreen::render_single_view() {
         chart_widget_->set_data(shown, single_chart_type_);
         data_table_->set_data(shown);
     }
+    insight_->set_series(dbn::context_series(shown, QDate::currentDate()),
+                         has_preview_ ? preview_.series_id : QString());
     update_single_page();
 }
 
@@ -788,7 +804,7 @@ void DBnomicsScreen::update_single_page() {
                                             tr("LOAD EXAMPLE SERIES"));
         spec.details = {{tr("Provider"), dbn_example_provider()},
                         {tr("Dataset"), tr("World Economic Outlook (latest)")},
-                        {tr("Series"), tr("United States · real GDP growth")}};
+                        {tr("Series"), tr("%1 · real GDP growth").arg(core::market::data_country_name())}};
         spec.details_heading = tr("THE EXAMPLE");
         spec.illustration = true;
         spec.illustration_shape = ui::LoadingSkeleton::Shape::Chart;
@@ -929,21 +945,33 @@ void DBnomicsScreen::on_observations_loaded(const services::DbnDataPoint& point)
     if (!is_selection)
         return;
 
-    // Say what arrived (vintage included) and how to keep it.
+    // Say what arrived (vintage included) and how to keep it. The latest figure is the last one reported:
+    // an outlook runs years past it.
     QString latest;
+    QString projected;
     for (auto it = point.observations.crbegin(); it != point.observations.crend(); ++it) {
-        if (it->valid) {
+        if (!it->valid)
+            continue;
+        if (!point.projected_from.isValid() || it->start < point.projected_from) {
             latest = it->period;
             break;
         }
+        projected = it->period; // ends as the first projected period
     }
     const bool kept = std::any_of(single_series_.cbegin(), single_series_.cend(),
                                   [&point](const services::DbnDataPoint& s) { return s.series_id == point.series_id; });
-    const QString facts = tr("%1  •  %2 obs, latest %3  •  DBnomics indexed %4")
-                              .arg(point.series_name)
-                              .arg(point.observations.size())
-                              .arg(latest.isEmpty() ? QStringLiteral("—") : latest,
-                                   point.indexed_at.isEmpty() ? QStringLiteral("—") : point.indexed_at.left(10));
+    QString facts = tr("%1  •  %2 obs, latest %3")
+                        .arg(point.series_name)
+                        .arg(point.observations.size())
+                        .arg(latest.isEmpty() ? QStringLiteral("—") : latest);
+    if (!projected.isEmpty())
+        facts += tr(", projections from %1 on").arg(projected);
+    // "WEO:latest" is answered with the newest edition DBnomics has, which can be an old one.
+    if (!point.dataset_code.isEmpty() &&
+        !point.series_id.contains(QLatin1Char('/') + point.dataset_code + QLatin1Char('/')))
+        facts += tr("  •  edition %1").arg(point.dataset_code);
+    facts += tr("  •  DBnomics indexed %1")
+                 .arg(point.indexed_at.isEmpty() ? QStringLiteral("—") : point.indexed_at.left(10));
     set_status(kept ? tr("Loaded: %1").arg(facts)
                     : tr("Showing: %1  •  ADD TO SINGLE VIEW keeps it on the chart").arg(facts));
     LOG_DEBUG("DBnomicsScreen", QString("Observations loaded for: %1").arg(point.series_id));

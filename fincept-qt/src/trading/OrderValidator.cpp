@@ -4,6 +4,8 @@
 // logging, the per-account snapshot and pre_trade_risk() live in OrderRiskGate.cpp.
 #include "trading/OrderValidator.h"
 
+#include "trading/ExitPlan.h"
+
 #include <QLocale>
 
 #include <algorithm>
@@ -117,19 +119,28 @@ constexpr const char* ovr_kKeyLimitsCcy = "risk.limits_currency";
 
 } // namespace
 
-const QSet<QString>& OrderValidator::valid_exchanges() {
-    static const QSet<QString> kExchanges = {
-        // India
-        "NSE", "BSE", "NFO", "BFO", "MCX", "CDS", "BCD", "NCDEX", "NSE_INDEX", "BSE_INDEX", "MCX_INDEX",
-        // US / global
-        "NYSE", "NASDAQ", "AMEX", "ARCA", "BATS", "CBOE", "LSE", "TSX", "XETRA", "EURONEXT", "XNYS", "XNAS",
-        // crypto / forex
-        "CRYPTO", "FOREX"};
-    return kExchanges;
+bool OrderValidator::is_valid_exchange(const QString& exchange) {
+    return exchange.size() >= 2 && exchange.size() <= 16 && exchange.front().isLetter() &&
+           std::all_of(exchange.begin(), exchange.end(), [](QChar c) {
+               return c.unicode() < 128 && (c.isLetterOrNumber() || c == QLatin1Char('_') || c == QLatin1Char('.'));
+           });
 }
 
-bool OrderValidator::is_valid_exchange(const QString& exchange) {
-    return valid_exchanges().contains(exchange.toUpper());
+QStringList OrderValidator::instrument_errors(const QString& symbol, const QString& exchange, double quantity) {
+    static const QSet<QString> kIndia{"NSE", "BSE", "NFO", "BFO", "MCX", "CDS", "BCD", "NCDEX", "NCO"};
+    QStringList errors;
+    if (symbol.trimmed().isEmpty())
+        errors.append("Symbol is required");
+    const QString code = exchange.toUpper();
+    if (exchange.trimmed().isEmpty())
+        errors.append("Exchange is required");
+    else if (!is_valid_exchange(exchange))
+        errors.append("Invalid exchange: " + exchange);
+    else if (code.endsWith(QLatin1String("_INDEX")))
+        errors.append(symbol + " is an index, which cannot be bought or sold itself. Trade its futures or options.");
+    else if (kIndia.contains(code) && std::isfinite(quantity) && quantity != std::floor(quantity))
+        errors.append("Quantity must be a whole number on " + code);
+    return errors;
 }
 
 bool OrderValidator::requires_price(OrderType type) {
@@ -142,13 +153,7 @@ bool OrderValidator::requires_trigger_price(OrderType type) {
 
 OrderValidator::ValidationResult OrderValidator::validate(const UnifiedOrder& order) {
     ValidationResult r;
-
-    if (order.symbol.trimmed().isEmpty())
-        r.errors.append("Symbol is required");
-    if (order.exchange.trimmed().isEmpty())
-        r.errors.append("Exchange is required");
-    else if (!is_valid_exchange(order.exchange))
-        r.errors.append("Invalid exchange: " + order.exchange);
+    r.errors = instrument_errors(order.symbol, order.exchange, order.quantity);
 
     // NaN compares false against everything, so a NaN quantity used to slip past
     // "quantity <= 0" and reach the broker serializer. Reject non-finite numbers.
@@ -164,19 +169,25 @@ OrderValidator::ValidationResult OrderValidator::validate(const UnifiedOrder& or
     if (requires_trigger_price(order.order_type) && order.stop_price <= 0)
         r.errors.append("Trigger price is required for SL / SL-M orders");
 
+    // A stop on the wrong side of the entry would sell at once what has just been bought.
+    if (!std::isfinite(order.stop_loss) || order.stop_loss < 0 || !std::isfinite(order.take_profit) ||
+        order.take_profit < 0)
+        r.errors.append("Stop-loss / target must be finite and not negative");
+    else if (!std::isfinite(order.trail) || order.trail < 0 || (order.trail > 0 && order.stop_loss <= 0))
+        r.errors.append("A stop that follows the price needs a stop-loss to start from and a distance");
+    else if (!exit_levels_fit(order.side, order.order_type == OrderType::StopLoss ? order.stop_price : order.price,
+                              order.stop_loss, order.take_profit))
+        r.errors.append(order.side == OrderSide::Buy
+                            ? "A buy order needs its stop-loss below the entry price and its target above it"
+                            : "A sell order needs its stop-loss above the entry price and its target below it");
+
     r.valid = r.errors.isEmpty();
     return r;
 }
 
 OrderValidator::ValidationResult OrderValidator::validate_smart(const SmartOrder& order) {
     ValidationResult r;
-
-    if (order.symbol.trimmed().isEmpty())
-        r.errors.append("Symbol is required");
-    if (order.exchange.trimmed().isEmpty())
-        r.errors.append("Exchange is required");
-    else if (!is_valid_exchange(order.exchange))
-        r.errors.append("Invalid exchange: " + order.exchange);
+    r.errors = instrument_errors(order.symbol, order.exchange, order.position_size + order.quantity);
 
     // Non-finite numbers are rejected exactly as validate() rejects them. They used
     // to pass here: a NaN position_size made place_smart_order's risk quantity NaN,
@@ -234,7 +245,7 @@ OrderValidator::ValidationResult OrderValidator::validate_basket(const BasketOrd
 // ── Pre-trade risk rules (pure) ───────────────────────────────────────────────
 
 bool OrderValidator::is_derivative_exchange(const QString& exchange) {
-    static const QSet<QString> kDerivative = {"NFO", "BFO", "MCX", "CDS", "BCD", "NCDEX", "MCX_INDEX"};
+    static const QSet<QString> kDerivative = {"NFO", "BFO", "MCX", "CDS", "BCD", "NCDEX", "NCO"};
     return kDerivative.contains(exchange.trimmed().toUpper());
 }
 
@@ -406,24 +417,32 @@ OrderValidator::RiskContext OrderValidator::build_risk_context(const UnifiedOrde
     if (!snapshot)
         return ctx;
 
+    const auto price_of = [](const QHash<QString, double>& prices, const QString& symbol, const QString& exchange) {
+        const QString name = symbol.trimmed().toUpper();
+        const double exact = prices.value(exchange.trimmed().toUpper() + QLatin1Char(':') + name);
+        return exact > 0.0 ? exact : prices.value(name);
+    };
     if (snapshot->funds_known) {
         ctx.buying_power = snapshot->available;
         ctx.funds_currency = snapshot->funds_currency.trimmed();
     }
     if (ctx.ref_price <= 0.0)
-        ctx.ref_price = snapshot->ltp.value(sym, 0.0);
+        ctx.ref_price = price_of(snapshot->ltp, sym, exch);
     if (snapshot->positions_known) {
         ctx.day_pnl_known = true;
         bool any_row_ccy = false;
         for (int i = 0; i < snapshot->positions.size(); ++i) {
             const auto& p = snapshot->positions.at(i);
-            ctx.day_pnl += p.pnl;
+            // Not known which part is today's: all of it, as a limit must not count too little.
+            const double today =
+                position_day_result(p, price_of(snapshot->prev_close, p.symbol, p.exchange)).value_or(p.pnl);
+            ctx.day_pnl += today;
             // A row without its own currency is in the funds' (else the account's) currency.
             QString row_ccy = snapshot->position_currencies.value(i).trimmed();
             any_row_ccy = any_row_ccy || !row_ccy.isEmpty();
             if (row_ccy.isEmpty())
                 row_ccy = snapshot->funds_currency.trimmed();
-            ctx.day_pnl_by_currency[row_ccy] += p.pnl;
+            ctx.day_pnl_by_currency[row_ccy] += today;
             const bool same_instrument =
                 p.symbol.trimmed().toUpper() == sym &&
                 (exch.isEmpty() || p.exchange.isEmpty() || p.exchange.trimmed().toUpper() == exch);
@@ -432,15 +451,32 @@ OrderValidator::RiskContext OrderValidator::build_risk_context(const UnifiedOrde
             if (ctx.ref_price <= 0.0 && p.ltp > 0.0)
                 ctx.ref_price = p.ltp;
             // Reduces only when it is the closing side, in the SAME product
-            // (Indian brokers net per product) and no larger than the position.
-            if (closing_side_for_position(p.side, p.quantity) == order.side &&
-                product_from_broker_str(p.product_type) == order.product_type &&
-                order.quantity <= std::abs(p.quantity) + 1e-9)
-                ctx.reduces_position = true;
+            // (Indian brokers net per product; others report none) and no larger than the position.
+            const bool same_product =
+                p.product_type.trimmed().isEmpty() || product_from_broker_str(p.product_type) == order.product_type;
+            if (closing_side_for_position(p.side, p.quantity) == order.side && same_product) {
+                ctx.closes = std::max(ctx.closes, std::min(order.quantity, std::abs(p.quantity)));
+                ctx.reduces_position = ctx.reduces_position || order.quantity <= std::abs(p.quantity) + 1e-9;
+            }
         }
         // Nothing said which currency: all of day_pnl is the account's (the documented fallback).
         if (!any_row_ccy && snapshot->funds_currency.trimmed().isEmpty())
             ctx.day_pnl_by_currency.clear();
+    }
+    // Selling shares that are held is an exit too. They lie in the depository, so an Indian share
+    // held on NSE can be sold on BSE, but only as delivery: intraday it would open a short.
+    const bool indian = exch == QLatin1String("NSE") || exch == QLatin1String("BSE");
+    const bool sells_shares =
+        order.side == OrderSide::Sell &&
+        (!indian || order.product_type == ProductType::Delivery || order.product_type == ProductType::MTF);
+    for (const BrokerHolding& h : snapshot->holdings) {
+        const QString listed = h.exchange.trimmed().toUpper();
+        const bool same_market = exch.isEmpty() || listed.isEmpty() || listed == exch ||
+                                 (indian && (listed == QLatin1String("NSE") || listed == QLatin1String("BSE")));
+        if (sells_shares && same_market && h.symbol.trimmed().toUpper() == sym) {
+            ctx.closes = std::max(ctx.closes, std::min(order.quantity, h.quantity));
+            ctx.reduces_position = ctx.reduces_position || order.quantity <= h.quantity + 1e-9;
+        }
     }
     return ctx;
 }

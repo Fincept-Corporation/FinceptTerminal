@@ -44,8 +44,6 @@ class TestLogRedact : public QObject {
                  QStringLiteral("https://api.example.com:8443/<redacted>"));
         QCOMPARE(redact_url(QStringLiteral("https://api.finceptterminal.ai/market/quote?apikey=k")),
                  QStringLiteral("https://api.finceptterminal.ai/market/quote?<redacted>"));
-        QCOMPARE(redact_url(QStringLiteral("https://api.fincept.in/market/quote?apikey=k")),
-                 QStringLiteral("https://api.fincept.in/market/quote?<redacted>"));
         QCOMPARE(redact_url(QStringLiteral("http://example.com")), QStringLiteral("http://example.com"));
         QCOMPARE(redact_url(QStringLiteral("not a url")), QStringLiteral("<invalid url>"));
         // A relative API path keeps its path, never its query.

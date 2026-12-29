@@ -1,8 +1,11 @@
 // src/screens/equity_research/EquityTechnicalsTab.cpp
 #include "screens/equity_research/EquityTechnicalsTab.h"
 
+#include "core/i18n/CatalogTexts.h"
+#include "screens/equity_research/EquityPriceBehaviourPanel.h"
 #include "screens/equity_research/EquityResearchFormat.h"
 #include "screens/equity_research/EquityResearchUi.h"
+#include "screens/equity_research/EquityStrengthPanel.h"
 #include "services/equity/EquityResearchService.h"
 #include "ui/charts/Gauge.h"
 #include "ui/charts/RangeBar.h"
@@ -91,7 +94,10 @@ EquityTechnicalsTab::EquityTechnicalsTab(QWidget* parent) : QWidget(parent) {
             [this](const QString& s, const QString& p, const QVector<services::equity::Candle>& c) { on_history(s, p, c); });
     connect(&svc, &services::equity::EquityResearchService::info_loaded, this,
             [this](const services::equity::StockInfo& info) {
-                if (info.symbol != current_symbol_ || info.currency == currency_)
+                if (info.symbol != current_symbol_)
+                    return;
+                set_sector(info);
+                if (info.currency == currency_)
                     return;
                 currency_ = info.currency;
                 if (daily_loaded_)
@@ -117,9 +123,52 @@ void EquityTechnicalsTab::set_symbol(const QString& symbol) {
     daily_.clear();
     hourly_.clear();
     bench_.clear();
+    sector_ = {};
+    sector_bars_.clear();
+    sector_name_.clear();
+    bench_failure_.clear();
+    sector_failure_.clear();
+    profile_loaded_ = false;
     daily_loaded_ = false;
     render();
     request(false);
+}
+
+void EquityTechnicalsTab::set_sector(const services::equity::StockInfo& info) {
+    const auto sector = services::equity::sector_benchmark(info.symbol, info.currency, info.sector, info.industry);
+    if (profile_loaded_ && sector.symbol == sector_.symbol && info.sector == sector_name_)
+        return;
+    profile_loaded_ = true;
+    sector_name_ = info.sector;
+    if (sector.symbol != sector_.symbol) {
+        sector_ = sector;
+        sector_bars_.clear();
+        sector_failure_.clear();
+        if (!sector_.symbol.isEmpty())
+            services::equity::EquityResearchService::instance().load_historical_only(sector_.symbol,
+                                                                                     QStringLiteral("max"));
+    }
+    if (daily_loaded_)
+        render_performance();
+}
+
+QString EquityTechnicalsTab::benchmark_note() const {
+    const auto bench = er_ui::benchmark_for(current_symbol_);
+    QStringList notes;
+    if (!bench_failure_.isEmpty())
+        notes << tr("The prices of %1 could not be loaded: %2").arg(bench.name, bench_failure_);
+    if (!sector_failure_.isEmpty())
+        notes << tr("The prices of %1 could not be loaded: %2").arg(sector_.name(), sector_failure_);
+    else if (!sector_.symbol.isEmpty())
+        notes << (sector_bars_.isEmpty()
+                      ? tr("The prices of %1 are loading.").arg(sector_.name())
+                      : tr("The sector is %1, from the %2.").arg(sector_.name(), sector_.set_name()));
+    else if (profile_loaded_ && sector_name_.isEmpty())
+        notes << tr("The source names no sector for %1.").arg(current_symbol_);
+    else if (profile_loaded_)
+        notes << tr("No sector series in this currency is known for this kind of company (%1).")
+                     .arg(i18n::catalog_text(sector_name_));
+    return notes.join(QLatin1Char(' '));
 }
 
 void EquityTechnicalsTab::request(bool force) {
@@ -129,12 +178,13 @@ void EquityTechnicalsTab::request(bool force) {
     if (loading_overlay_ && !daily_loaded_)
         loading_overlay_->show_loading(tr("COMPUTING INDICATORS…"));
     status_->show_loading(tr("Loading price history for %1…").arg(current_symbol_));
-    Q_UNUSED(force);
     svc.load_info_only(current_symbol_);
-    svc.load_historical_only(current_symbol_, QStringLiteral("max"));
+    svc.load_historical_only(current_symbol_, QStringLiteral("max"), force);
     const auto bench = er_ui::benchmark_for(current_symbol_);
     if (!bench.symbol.isEmpty())
-        svc.load_historical_only(bench.symbol, QStringLiteral("max"));
+        svc.load_historical_only(bench.symbol, QStringLiteral("max"), force);
+    if (!sector_.symbol.isEmpty())
+        svc.load_historical_only(sector_.symbol, QStringLiteral("max"), force);
     if (frame_ == Frame::Hourly)
         load_hourly();
 }
@@ -152,14 +202,29 @@ void EquityTechnicalsTab::on_history(const QString& symbol, const QString& perio
         render();
     } else if (symbol == er_ui::benchmark_for(current_symbol_).symbol) {
         bench_ = tt_tm::normalize_daily(candles);
+        bench_failure_.clear();
+        if (daily_loaded_)
+            render_performance();
+    } else if (!sector_.symbol.isEmpty() && symbol == sector_.symbol) {
+        sector_bars_ = tt_tm::normalize_daily(candles);
+        sector_failure_.clear();
         if (daily_loaded_)
             render_performance();
     }
 }
 
 void EquityTechnicalsTab::on_load_failed(const services::equity::LoadFailure& f) {
-    if (f.symbol != current_symbol_ || f.leg != QLatin1String("Historical") || f.period != QLatin1String("max") ||
-        daily_loaded_)
+    if (f.leg != QLatin1String("Historical") || f.period != QLatin1String("max"))
+        return;
+    const bool bench = f.symbol == er_ui::benchmark_for(current_symbol_).symbol && bench_.isEmpty();
+    const bool sector = f.symbol == sector_.symbol && sector_bars_.isEmpty();
+    if (!f.symbol.isEmpty() && (bench || sector)) {
+        (bench ? bench_failure_ : sector_failure_) = f.message.left(160);
+        if (daily_loaded_)
+            render_performance();
+        return;
+    }
+    if (f.symbol != current_symbol_ || daily_loaded_)
         return;
     if (loading_overlay_)
         loading_overlay_->hide_loading();
@@ -353,6 +418,11 @@ void EquityTechnicalsTab::build_ui() {
         auto* p = er_ui::panel(QString(), &body, &perf_title_, content);
         perf_table_ = tt_table(p, 4);
         body->addWidget(perf_table_);
+        perf_note_ = new QLabel(p);
+        perf_note_->setObjectName(QStringLiteral("erNote"));
+        perf_note_->setWordWrap(true);
+        body->addWidget(perf_note_);
+        body->addStretch();
         perf->addWidget(p, 1);
     }
     {
@@ -368,6 +438,10 @@ void EquityTechnicalsTab::build_ui() {
         perf->addWidget(p, 1);
     }
     vl->addLayout(perf);
+    strength_ = new EquityStrengthPanel(content);
+    vl->addWidget(strength_);
+    behaviour_ = new EquityPriceBehaviourPanel(content);
+    vl->addWidget(behaviour_);
     vl->addStretch();
     scroll->setWidget(content);
     loading_overlay_ = new ui::LoadingOverlay(this);
@@ -538,16 +612,30 @@ void EquityTechnicalsTab::render_rating(const tt_tm::Bars& b) {
 void EquityTechnicalsTab::render_performance() {
     perf_table_->setRowCount(0);
     risk_table_->setRowCount(0);
+    perf_note_->clear();
     if (daily_.size() < 2) {
         range52_->set_data({});
         range52_->set_state(ui::PaintedChart::Empty);
+        strength_->set_data(current_symbol_, {}, {}, {});
+        behaviour_->set_prices(current_symbol_, {}, currency_);
         return;
     }
     const auto b = tt_tm::bars_from_candles(daily_);
     const auto bb = tt_tm::bars_from_candles(bench_);
     const auto bench = er_ui::benchmark_for(current_symbol_);
-    perf_table_->setHorizontalHeaderLabels({tr("PERIOD"), current_symbol_, bench.name.isEmpty() ? tr("BENCHMARK") : bench.name,
-                                            tr("RELATIVE")});
+    const auto sb = tt_tm::bars_from_candles(sector_bars_);
+    const bool with_sector = !sector_.symbol.isEmpty();
+    strength_->set_data(current_symbol_, b, {bench.name, bb}, {with_sector ? sector_.name() : QString(), sb});
+    behaviour_->set_prices(current_symbol_, b, currency_);
+    perf_note_->setText(benchmark_note());
+    perf_table_->setColumnCount(with_sector ? 6 : 4);
+    QStringList heads{tr("PERIOD"), current_symbol_, bench.name.isEmpty() ? tr("BENCHMARK") : bench.name,
+                      tr("RELATIVE")};
+    if (with_sector)
+        heads << tr("SECTOR") << tr("VS SECTOR");
+    perf_table_->setHorizontalHeaderLabels(heads);
+    if (with_sector)
+        perf_table_->horizontalHeaderItem(4)->setToolTip(sector_.name());
     const QDate last = QDateTime::fromSecsSinceEpoch(b.time.last(), QTimeZone::UTC).date();
     struct Win {
         const char* label;
@@ -578,6 +666,11 @@ void EquityTechnicalsTab::render_performance() {
         perf_table_->setItem(row, 1, signed_cell(r, false));
         perf_table_->setItem(row, 2, signed_cell(br, false));
         perf_table_->setItem(row, 3, signed_cell(tt_ok(br) ? r - br : std::nan(""), true));
+        if (with_sector) {
+            const double sr = sb.size() > 1 ? tt_tm::return_since(sb, from) : std::nan("");
+            perf_table_->setItem(row, 4, signed_cell(sr, false));
+            perf_table_->setItem(row, 5, signed_cell(tt_ok(sr) ? r - sr : std::nan(""), true));
+        }
     }
     perf_table_->setFixedHeight(perf_table_->horizontalHeader()->height() +
                                 ui::metrics::height(22) * std::max(1, perf_table_->rowCount()) + 4);
@@ -605,6 +698,8 @@ void EquityTechnicalsTab::render_performance() {
     if (bb.size() > 30)
         add(tr("Beta vs %1 (1 year)").arg(bench.name), tt_uf::number(tt_tm::beta_vs(b, bb, 252), 2),
             tr("OLS slope of daily log returns against the benchmark"));
+    if (sb.size() > 30)
+        add(tr("Beta vs the sector (1 year)"), tt_uf::number(tt_tm::beta_vs(b, sb, 252), 2), sector_.name());
     const double atr = tt_last(tt_tm::atr(b, 14));
     add(tr("ATR (14) / price"), tt_ok(atr) ? tt_uf::fraction_pct(atr / b.close.last(), 2, false) : equity_fmt::dash(),
         tr("Average true range as a share of the last close: %1").arg(fmt_price(atr)));

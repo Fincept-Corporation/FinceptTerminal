@@ -2,11 +2,13 @@
 #include "algo_engine/AlgoMarket.h"
 
 #include "algo_engine/PerformanceMetrics.h"
+#include "core/instrument/VenueSymbols.h"
 #include "core/market/MarketSessions.h"
 
 #include <QDateTime>
 #include <QTimeZone>
 
+#include <algorithm>
 #include <cmath>
 
 namespace fincept::algo {
@@ -28,50 +30,79 @@ int bar_seconds_for(const QString& tf) {
 
 namespace {
 
-// "NSE:RELIANCE-EQ" → ("NSE", "RELIANCE"); broker series suffixes dropped.
-void algo_split_broker_symbol(const QString& in, QString& symbol, QString& hint) {
-    symbol = in.trimmed().toUpper();
-    const int colon = symbol.indexOf(QLatin1Char(':'));
-    if (colon > 0) {
-        if (hint.isEmpty())
-            hint = symbol.left(colon);
-        symbol = symbol.mid(colon + 1);
-    }
-    for (const char* series : {"-EQ", "-BE", "-BZ", "-SM"}) {
-        if (symbol.endsWith(QLatin1String(series))) {
-            symbol.chop(3);
-            break;
-        }
-    }
+struct AlgoSymbolParts {
+    QString name;
+    QString exchange; // the symbol's own, else the hint
+};
+
+// "NSE:RELIANCE-EQ" → ("RELIANCE-EQ", "NSE"), "NASDAQ:AAPL:265598" (with a broker's number) →
+// ("AAPL", "NASDAQ"). What stands before the colon of "BTC/USDC:USDC" is not an exchange.
+AlgoSymbolParts algo_symbol_parts(const QString& symbol, const QString& exchange_hint) {
+    const QString text = symbol.trimmed().toUpper();
+    const QString own = text.section(QLatin1Char(':'), 0, 0).trimmed();
+    const bool has_own = text.size() > own.size() + 1 && std::all_of(own.cbegin(), own.cend(), [](QChar c) {
+                             return c.isLetterOrNumber() || c == QLatin1Char('_');
+                         });
+    if (has_own && !own.isEmpty())
+        return {text.section(QLatin1Char(':'), 1, 1).trimmed(), own};
+    return {text, exchange_hint.trimmed().toUpper()};
 }
 
 } // namespace
 
 const mkt::Venue* algo_venue(const QString& symbol, const QString& exchange_hint) {
-    QString sym;
-    QString hint = exchange_hint.trimmed().toUpper();
-    algo_split_broker_symbol(symbol, sym, hint);
-    if (sym.isEmpty())
-        return hint.isEmpty() ? nullptr : mkt::venue_by_code(hint);
-    return mkt::venue_for_symbol(sym, hint);
+    const AlgoSymbolParts parts = algo_symbol_parts(symbol, exchange_hint);
+    return parts.name.isEmpty() ? mkt::venue_by_code(parts.exchange)
+                                : mkt::venue_for_symbol(parts.name, parts.exchange);
 }
 
 QString yahoo_symbol_for(const QString& symbol, const QString& exchange_hint) {
-    QString s;
-    QString hint = exchange_hint.trimmed().toUpper();
-    algo_split_broker_symbol(symbol, s, hint);
-    if (s.isEmpty())
-        return s;
-    // Already Yahoo syntax: suffix, FX pair, index, futures, crypto pair.
-    if (s.contains(QLatin1Char('.')) || s.contains(QLatin1Char('=')) || s.startsWith(QLatin1Char('^')) ||
-        s.contains(QLatin1Char('-')) || s.contains(QLatin1Char('/')))
-        return s;
-    if (hint.isEmpty())
-        return s;
-    const mkt::Venue* v = mkt::venue_by_code(hint);
-    if (!v || v->suffixes.isEmpty())
-        return s;
-    return s + QLatin1Char('.') + v->suffixes.first();
+    const AlgoSymbolParts parts = algo_symbol_parts(symbol, exchange_hint);
+    const QString yahoo = core::instrument::to_yahoo(parts.name, parts.exchange);
+    // For spot gold it answers with the future, which has other prices.
+    const mkt::Venue* venue = mkt::venue_by_code(parts.exchange);
+    const bool spot = venue && venue->kind == mkt::VenueKind::Fx;
+    return spot && yahoo.endsWith(QLatin1String("=F")) ? QString() : yahoo;
+}
+
+std::optional<BrokerSymbol> broker_symbol_for(const QString& symbol, const QString& exchange_hint,
+                                              const QStringList& broker_exchanges) {
+    auto [name, exchange] = algo_symbol_parts(symbol, exchange_hint);
+    // Yahoo's names for indices, currencies and futures are nobody else's.
+    if (name.isEmpty() || name.startsWith(QLatin1Char('^')) || name.contains(QLatin1Char('=')))
+        return std::nullopt;
+
+    const mkt::Venue* venue = mkt::venue_for_symbol(name, exchange);
+    if (!venue && exchange.isEmpty())
+        venue = mkt::venue_by_code(QStringLiteral("NYSE")); // BRK.B: a US share like every bare name
+    const qsizetype dot = name.lastIndexOf(QLatin1Char('.'));
+    const bool has_suffix = dot > 0 && mkt::venue_for_suffix(name.mid(dot + 1));
+    if (venue && (has_suffix || venue != mkt::venue_by_code(exchange)))
+        exchange = venue->id; // its own form says where it trades: VOD.L, BTC-USD
+    if (has_suffix)
+        name.truncate(dot);
+
+    const auto us_shares = [](const mkt::Venue* v) {
+        return v && v->country == QLatin1String("US") && v->kind == mkt::VenueKind::Equity;
+    };
+    if (us_shares(venue)) {
+        const bool traded = std::any_of(broker_exchanges.cbegin(), broker_exchanges.cend(),
+                                        [&](const QString& code) { return us_shares(mkt::venue_by_code(code)); });
+        if (!traded)
+            return std::nullopt;
+        return BrokerSymbol{name, {}};
+    }
+    if (broker_exchanges.contains(exchange, Qt::CaseInsensitive))
+        return BrokerSymbol{name, exchange};
+    for (const QString& code : broker_exchanges) {
+        // "EURONEXT" is Paris for a French share.
+        const auto* info =
+            venue ? core::instrument::venue_info_for_code(code, core::instrument::CodeSpace::Any, venue->country)
+                  : nullptr;
+        if (info && info->venue == venue->id)
+            return BrokerSymbol{name, venue->id};
+    }
+    return std::nullopt;
 }
 
 int trading_day_key(const mkt::Venue* venue, int64_t utc_ms) {
@@ -122,6 +153,13 @@ int64_t session_bar_start_ms(const mkt::Venue* venue, int64_t ts_ms, int bar_sec
     if (!start.isValid())
         return (ts_ms / period) * period;
     return start.toMSecsSinceEpoch();
+}
+
+bool regular_session_open(const mkt::Venue* venue, int64_t utc_ms) {
+    if (!venue || venue->is_24x7())
+        return true;
+    return mkt::session_status(*venue, QDateTime::fromMSecsSinceEpoch(utc_ms, QTimeZone::UTC)).state ==
+           mkt::SessionState::Open;
 }
 
 QString venue_id_of(const mkt::Venue* venue) {

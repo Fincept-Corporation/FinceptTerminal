@@ -30,7 +30,7 @@ QModelIndex NotesBoardModel::index(int row, int column, const QModelIndex& paren
     const int lane = parent.row();
     if (lane < 0 || lane >= lanes_.size() || row >= lanes_.at(lane).cards.size())
         return {};
-    return createIndex(row, 0, quintptr(lane + 1));
+    return createIndex(row, 0, quintptr(lane) + 1);
 }
 
 QModelIndex NotesBoardModel::parent(const QModelIndex& child) const {
@@ -210,7 +210,7 @@ QModelIndex NotesBoardModel::card_index(int id) const {
     const auto it = pos_.constFind(id);
     if (it == pos_.constEnd())
         return {};
-    return createIndex(it->second, 0, quintptr(it->first + 1));
+    return createIndex(it->second, 0, quintptr(it->first) + 1);
 }
 
 QPair<int, int> NotesBoardModel::position_of(int id) const {
@@ -222,7 +222,7 @@ bool NotesBoardModel::update_entry(const NoteEntry& e) {
     if (it == pos_.constEnd())
         return false;
     lanes_[it->first].cards[it->second] = e;
-    const QModelIndex i = createIndex(it->second, 0, quintptr(it->first + 1));
+    const QModelIndex i = createIndex(it->second, 0, quintptr(it->first) + 1);
     emit dataChanged(i, i);
     return true;
 }
@@ -304,7 +304,7 @@ void NotesBoardModel::refresh_cards() {
     for (int l = 0; l < lanes_.size(); ++l) {
         const int n = static_cast<int>(lanes_.at(l).cards.size());
         if (n > 0)
-            emit dataChanged(createIndex(0, 0, quintptr(l + 1)), createIndex(n - 1, 0, quintptr(l + 1)));
+            emit dataChanged(createIndex(0, 0, quintptr(l) + 1), createIndex(n - 1, 0, quintptr(l) + 1));
     }
 }
 
@@ -321,9 +321,7 @@ void NotesBoardModel::reindex() {
 
 // ── Delegate ─────────────────────────────────────────────────────────────────
 
-NotesCardDelegate::NotesCardDelegate(QObject* parent) : QStyledItemDelegate(parent) {
-    metrics_ = CardMetrics::compute();
-}
+NotesCardDelegate::NotesCardDelegate(QObject* parent) : QStyledItemDelegate(parent), metrics_(CardMetrics::compute()) {}
 
 QSize NotesCardDelegate::sizeHint(const QStyleOptionViewItem& option, const QModelIndex&) const {
     return {option.rect.width() > 0 ? option.rect.width() : metrics_.card_w, metrics_.card_h};

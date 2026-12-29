@@ -64,9 +64,14 @@ class KpiStrip;
 class MonthlyReturnsHeatmap;
 class StatTile;
 class TimeSeriesChart;
+namespace algo {
+class TradeEvidencePanel;
+}
 } // namespace fincept::ui
 
 namespace fincept::screens::bt {
+
+class BtLuckView;
 
 /// True when `origin` is `view` or one of its descendants (a bus signal's own echo).
 inline bool bt_view_owns_origin(const QObject* view, const QObject* origin) {
@@ -78,8 +83,8 @@ inline bool bt_view_owns_origin(const QObject* view, const QObject* origin) {
 
 // ── OVERVIEW ────────────────────────────────────────────────────────────────
 /// Notice strip, equity vs benchmark (drawdown pane, top-5 drawdown bands, trade markers), snapshot
-/// panels (returns, risk, trades, vs benchmark, exposure / costs) and the monthly / top drawdowns /
-/// last trades row. The snapshot column moves under the chart when the view is narrow.
+/// panels (returns, risk, trades, vs benchmark, exposure / costs), the monthly / top drawdowns /
+/// last trades row and SKILL OR LUCK. The snapshot column moves under the chart when the view is narrow.
 class BtOverviewView : public BtRunView {
     Q_OBJECT
   public:
@@ -114,6 +119,8 @@ class BtOverviewView : public BtRunView {
     QPushButton* trades_btn_ = nullptr;
     int dd_pane_ = 1;
     int eq_series_ = -1;
+    BtPanel luck_panel_;
+    BtLuckView* luck_ = nullptr;
     QWidget* snapshot_ = nullptr;
     QGridLayout* snapshot_grid_ = nullptr;
     QVector<BtPanel> snap_panels_;
@@ -261,6 +268,7 @@ class BtTradesView : public BtRunView {
     void render();
     void refresh_filter();
     void render_attribution();
+    void feed_evidence();
     void render_distribution();
     void render_scatter();
     void theme_scatter();
@@ -346,7 +354,9 @@ class BtTradesView : public BtRunView {
     QSortFilterProxyModel* attr_proxy_ = nullptr;
     ui::BarCellDelegate* attr_pnl_delegate_ = nullptr;
     ui::EmptyState* empty_ = nullptr;
-    int page_ = 0; ///< 0 trades, 1 by symbol
+    ui::algo::TradeEvidencePanel* evidence_ = nullptr;
+    QStringList evidence_ids_; ///< of the trades it was given, in their order
+    int page_ = 0;             ///< 0 trades, 1 by symbol, 2 evidence
 
     QString ccy_;
     QString sel_trade_;

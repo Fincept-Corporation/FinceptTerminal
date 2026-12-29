@@ -4,7 +4,10 @@
 #include <QStringList>
 #include <QTextStream>
 
-#include <cstdlib>
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 
@@ -57,6 +60,20 @@ static float to_f(const std::string& s) {
         return 0.0f;
     }
 }
+/// A value of the surface: text that is no number is "no value", never 0.
+static float to_value(const std::string& s) {
+    try {
+        return std::stof(s);
+    } catch (...) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+}
+/// The value at `key`; a combination the file does not have has none.
+template <typename Map>
+static float value_at(const Map& values, const typename Map::key_type& key) {
+    const auto it = values.find(key);
+    return it == values.end() ? std::numeric_limits<float>::quiet_NaN() : it->second;
+}
 static int to_i(const std::string& s) {
     try {
         return std::stoi(s);
@@ -78,7 +95,7 @@ bool load_vol_surface(const std::vector<std::vector<std::string>>& rows, Volatil
     for (const auto& r : rows) {
         float strike = to_f(r[0]);
         int dte = to_i(r[1]);
-        float iv = to_f(r[2]);
+        float iv = to_value(r[2]);
         if (std::find(strikes_seen.begin(), strikes_seen.end(), strike) == strikes_seen.end())
             strikes_seen.push_back(strike);
         if (std::find(dtes_seen.begin(), dtes_seen.end(), dte) == dtes_seen.end())
@@ -92,7 +109,7 @@ bool load_vol_surface(const std::vector<std::vector<std::string>>& rows, Volatil
     for (int dte : out.expirations) {
         std::vector<float> row;
         for (float s : out.strikes)
-            row.push_back(data_map[{dte, s}]);
+            row.push_back(value_at(data_map, {dte, s}));
         out.z.push_back(row);
     }
     return true;
@@ -124,7 +141,7 @@ bool load_skew_surface(const std::vector<std::vector<std::string>>& rows, SkewSu
     for (const auto& r : rows) {
         float delta = to_f(r[0]);
         int dte = to_i(r[1]);
-        float skew = to_f(r[2]);
+        float skew = to_value(r[2]);
         if (std::find(deltas_seen.begin(), deltas_seen.end(), delta) == deltas_seen.end())
             deltas_seen.push_back(delta);
         if (std::find(dtes_seen.begin(), dtes_seen.end(), dte) == dtes_seen.end())
@@ -138,7 +155,7 @@ bool load_skew_surface(const std::vector<std::vector<std::string>>& rows, SkewSu
     for (int dte : out.expirations) {
         std::vector<float> row;
         for (float d : out.deltas)
-            row.push_back(data_map[{dte, (int)d}]);
+            row.push_back(value_at(data_map, {dte, (int)d}));
         out.z.push_back(row);
     }
     return true;
@@ -176,7 +193,7 @@ static bool load_generic_matrix(const std::vector<std::vector<std::string>>& row
             ck = to_i(r[1]);
         else
             ck = r[1];
-        float v = to_f(r[2]);
+        float v = to_value(r[2]);
         if (std::find(row_keys.begin(), row_keys.end(), rk) == row_keys.end())
             row_keys.push_back(rk);
         if (std::find(col_keys.begin(), col_keys.end(), ck) == col_keys.end())
@@ -188,7 +205,7 @@ static bool load_generic_matrix(const std::vector<std::vector<std::string>>& row
     for (const auto& rk : out_rows) {
         std::vector<float> row;
         for (const auto& ck : out_cols)
-            row.push_back(data_map[{rk, ck}]);
+            row.push_back(value_at(data_map, {rk, ck}));
         out_z.push_back(row);
     }
     return true;
@@ -214,7 +231,7 @@ bool load_capfloor_vol(const std::vector<std::vector<std::string>>& rows, CapFlo
     for (const auto& r : rows) {
         int m = to_i(r[0]);
         float s = to_f(r[1]);
-        float v = to_f(r[2]);
+        float v = to_value(r[2]);
         if (std::find(mats.begin(), mats.end(), m) == mats.end())
             mats.push_back(m);
         if (std::find(strikes.begin(), strikes.end(), s) == strikes.end())
@@ -228,7 +245,7 @@ bool load_capfloor_vol(const std::vector<std::vector<std::string>>& rows, CapFlo
     for (int m : out.maturities) {
         std::vector<float> row;
         for (float s : out.strikes)
-            row.push_back(dm[{m, s}]);
+            row.push_back(value_at(dm, {m, s}));
         out.z.push_back(row);
     }
     return true;
@@ -261,7 +278,7 @@ bool load_fx_vol(const std::vector<std::vector<std::string>>& rows, FXVolData& o
     for (const auto& r : rows) {
         int t = to_i(r[0]);
         float d = to_f(r[1]);
-        float v = to_f(r[2]);
+        float v = to_value(r[2]);
         if (std::find(tenors.begin(), tenors.end(), t) == tenors.end())
             tenors.push_back(t);
         if (std::find(deltas.begin(), deltas.end(), d) == deltas.end())
@@ -275,7 +292,7 @@ bool load_fx_vol(const std::vector<std::vector<std::string>>& rows, FXVolData& o
     for (int t : out.tenors) {
         std::vector<float> row;
         for (float d : out.deltas)
-            row.push_back(dm[{t, (int)d}]);
+            row.push_back(value_at(dm, {t, (int)d}));
         out.z.push_back(row);
     }
     return true;
@@ -332,7 +349,7 @@ bool load_correlation(const std::vector<std::vector<std::string>>& rows, Correla
     std::map<std::pair<std::string, std::string>, float> dm;
     for (const auto& r : rows) {
         std::string a = r[0], b = r[1];
-        float v = to_f(r[2]);
+        float v = to_value(r[2]);
         if (std::find(assets.begin(), assets.end(), a) == assets.end())
             assets.push_back(a);
         if (std::find(assets.begin(), assets.end(), b) == assets.end())
@@ -342,8 +359,11 @@ bool load_correlation(const std::vector<std::vector<std::string>>& rows, Correla
     out.assets = assets;
     std::vector<float> row;
     for (const auto& a : assets)
-        for (const auto& b : assets)
-            row.push_back(dm[{a, b}]);
+        for (const auto& b : assets) {
+            // One half of the matrix is enough, and every asset is fully correlated with itself.
+            const float given = value_at(dm, {a, b});
+            row.push_back(std::isfinite(given) ? given : a == b ? 1.0f : value_at(dm, {b, a}));
+        }
     out.z.push_back(row);
     return true;
 }
@@ -363,7 +383,7 @@ bool load_var(const std::vector<std::vector<std::string>>& rows, VaRData& out, s
     for (const auto& r : rows) {
         float c = to_f(r[0]);
         int h = to_i(r[1]);
-        float v = to_f(r[2]);
+        float v = to_value(r[2]);
         if (std::find(confs.begin(), confs.end(), c) == confs.end())
             confs.push_back(c);
         if (std::find(horizons.begin(), horizons.end(), h) == horizons.end())
@@ -377,7 +397,7 @@ bool load_var(const std::vector<std::vector<std::string>>& rows, VaRData& out, s
     for (float c : out.confidence_levels) {
         std::vector<float> row;
         for (int h : out.horizons)
-            row.push_back(dm[{c, h}]);
+            row.push_back(value_at(dm, {c, h}));
         out.z.push_back(row);
     }
     return true;

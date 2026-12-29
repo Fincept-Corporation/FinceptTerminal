@@ -4,14 +4,19 @@
 // figure the sources do not have is listed and the field keeps its value. A field the user edits afterwards keeps
 // the user's value when the same company is loaded again. Everything is asynchronous; a reply is applied only if
 // it answers the latest request of its role.
-#include "screens/ma_analytics/MAModulePanel.h"
-
+//
+// The fields, their "($)" labels and the results are amounts in the user's display currency, so that is what a
+// company is filled in: a price quoted in pence, a market cap in pounds and accounts in euros are three units.
 #include "core/logging/Logger.h"
+#include "core/market/InstrumentCurrency.h"
+#include "screens/ma_analytics/MAModulePanel.h"
 #include "services/company_snapshot/CompanySnapshotService.h"
 #include "services/equity/EquityResearchService.h"
 #include "services/instruments/InstrumentResolver.h"
+#include "services/markets/FxRateService.h"
 #include "storage/cache/CacheManager.h"
 #include "ui/formatting/DateFormat.h"
+#include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/InputMemory.h"
 #include "ui/widgets/symbol/SymbolSearchBox.h"
@@ -30,7 +35,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
+#include <memory>
 #include <numeric>
+#include <utility>
 
 namespace fincept::screens {
 
@@ -51,6 +59,95 @@ QString ma_pf_caption(const CompanySnapshot& s, const char* field) {
     return who + QStringLiteral(", ") +
            fincept::ui::formatting::date(s.as_of.isValid() ? s.as_of : QDateTime::currentDateTime(),
                                          fincept::ui::formatting::DateStyle::Short);
+}
+
+/// Run `then` once every currency of `codes` converts into the display currency: at once, or when the rate
+/// arrives. Without an answer after 15 s it runs all the same (what cannot be converted is then left out).
+void ma_pf_with_rates(QObject* ctx, const QStringList& codes, std::function<void()> then) {
+    auto known = [codes]() {
+        return std::all_of(codes.cbegin(), codes.cend(), [](const QString& c) {
+            return c.isEmpty() || services::fx::convert_for_display(1.0, c).ok(); // asks for a missing rate
+        });
+    };
+    if (known()) {
+        then();
+        return;
+    }
+    auto conn = std::make_shared<QMetaObject::Connection>();
+    auto finish = [conn, then = std::move(then)]() {
+        if (QObject::disconnect(*conn)) // once: the rate or the deadline, whichever is first
+            then();
+    };
+    *conn = QObject::connect(&services::FxRateService::instance(), &services::FxRateService::rates_changed, ctx,
+                             [known, finish]() {
+                                 if (known())
+                                     finish();
+                             });
+    QTimer::singleShot(15000, ctx, finish);
+}
+
+/// `s` with every amount in the display currency. An amount without a rate is taken out and listed as missing,
+/// never passed on in another unit.
+CompanySnapshot ma_pf_in_display_currency(CompanySnapshot s) {
+    using S = CompanySnapshot;
+    const QString display = ui::formatting::display_currency();
+    const QString quoted = core::market::major_currency(s.currency);
+    const QString filed = s.financial_currency.isEmpty() ? quoted : core::market::major_currency(s.financial_currency);
+    using Field = std::pair<const char*, double S::*>;
+    const std::pair<QString, QVector<Field>> sides[] = {
+        // as quoted: pence for London
+        {s.currency,
+         {{S::kPrice, &S::price},
+          {S::kWeek52Low, &S::week52_low},
+          {S::kWeek52High, &S::week52_high},
+          {S::kDividendPerShare, &S::dividend_per_share}}},
+        {quoted,
+         {{S::kMarketCap, &S::market_cap},
+          {S::kEnterpriseValue, &S::enterprise_value},
+          {S::kBookValue, &S::book_value_per_share}}},
+        {filed,
+         {{S::kTotalDebt, &S::total_debt},
+          {S::kCash, &S::cash},
+          {S::kNetDebt, &S::net_debt},
+          {S::kRevenue, &S::revenue_ltm},
+          {S::kEbitda, &S::ebitda_ltm},
+          {S::kEbit, &S::ebit_ltm},
+          {S::kNetIncome, &S::net_income_ltm},
+          {S::kEps, &S::eps_ltm},
+          {S::kDepreciation, &S::depreciation_ltm},
+          {S::kInterestExpense, &S::interest_expense_ltm}}},
+    };
+    QStringList from, no_rate;
+    for (const auto& [code, fields] : sides) {
+        if (code.isEmpty())
+            continue;
+        const auto one = services::fx::convert_for_display(1.0, code); // the price's code scales pence too
+        const QString major = core::market::major_currency(code);
+        if (one.ok() && one.converted && !from.contains(major))
+            from << major;
+        for (const auto& [key, member] : fields) {
+            if (!std::isfinite(s.*member))
+                continue;
+            if (one.ok()) {
+                s.*member *= one.amount;
+                continue;
+            }
+            s.*member = S::kNaN;
+            s.field_source.remove(QString::fromLatin1(key));
+            s.missing << QString::fromLatin1(key);
+            if (!no_rate.contains(major))
+                no_rate << major;
+        }
+    }
+    if (!no_rate.isEmpty())
+        s.notes.prepend(
+            QCoreApplication::translate("MAModulePanel", "no exchange rate for %1 yet: those amounts were left out")
+                .arg(no_rate.join(QStringLiteral(", "))));
+    else if (!from.isEmpty())
+        s.notes.prepend(QCoreApplication::translate("MAModulePanel", "converted from %1 to %2 at today's rate")
+                            .arg(from.join(QStringLiteral(", ")), display));
+    s.currency = s.financial_currency = display;
+    return s;
 }
 
 } // namespace
@@ -87,7 +184,9 @@ QWidget* MAModulePanel::build_company_strip(QWidget* parent) {
         hl->setSpacing(8);
         auto* tag = new QLabel(ma_pf_role_title(role), line);
         tag->setObjectName(QStringLiteral("maStripRole"));
-        tag->setFixedWidth(QFontMetrics(ui::fonts::font(-3, QFont::Bold)).horizontalAdvance(QStringLiteral("ACQUIRER")) + 12);
+        tag->setFixedWidth(QFontMetrics(ui::fonts::font(-3, QFont::Bold))
+                               .horizontalAdvance(ma_pf_role_title(QStringLiteral("acquirer"))) +
+                           12);
         hl->addWidget(tag);
 
         services::ResolveOptions opts;
@@ -157,7 +256,10 @@ void MAModulePanel::load_company(const QString& role) {
                                 .arg(symbol, s.error.isEmpty() ? QString() : QStringLiteral(" (") + s.error + QLatin1Char(')')));
             return;
         }
-        self->apply_snapshot(role, s);
+        ma_pf_with_rates(self, {s.currency, s.financial_currency}, [self, role, seq, s]() {
+            if (self && self->company_requests_.value(role) == seq)
+                self->apply_snapshot(role, ma_pf_in_display_currency(s));
+        });
     });
 }
 
@@ -236,6 +338,7 @@ void MAModulePanel::apply_snapshot(const QString& role, const CompanySnapshot& s
         case services::ma::ModuleId::Valuation: {
             fill(QStringLiteral("dcf_ebit"), CompanySnapshot::kEbit);
             fill(QStringLiteral("dcf_tax"), CompanySnapshot::kTaxRate, 100.0);
+            fill(QStringLiteral("lbof_tax"), CompanySnapshot::kTaxRate, 100.0);
             fill(QStringLiteral("dcf_beta"), CompanySnapshot::kBeta);
             fill(QStringLiteral("dcf_shares"), CompanySnapshot::kShares);
             fill(QStringLiteral("dcf_mktcap"), CompanySnapshot::kMarketCap);
@@ -254,7 +357,8 @@ void MAModulePanel::apply_snapshot(const QString& role, const CompanySnapshot& s
                 ++filled;
             if (auto* t = findChild<ui::SymbolSearchBox*>(QStringLiteral("comps_target_symbol")))
                 t->set_text(s.symbol);
-            // Risk-free rate for the DCF: the 10-year government yield of the company's currency, live only.
+            // Risk-free rate for the DCF: the 10-year government yield of the currency the amounts are in (the
+            // display currency, see ma_pf_in_display_currency), live only.
             const QString ccy = s.financial_currency.isEmpty() ? s.currency : s.financial_currency;
             if (!ccy.isEmpty()) {
                 QPointer<MAModulePanel> self = this;
@@ -285,6 +389,7 @@ void MAModulePanel::apply_snapshot(const QString& role, const CompanySnapshot& s
                 fill(QStringLiteral("pay_acq_shares"), CompanySnapshot::kShares);
                 fill(QStringLiteral("collar_announce_price"), CompanySnapshot::kPrice);
             } else {
+                fill(QStringLiteral("tgt_ebitda"), CompanySnapshot::kEbitda);
                 fill(QStringLiteral("exch_tgt_price"), CompanySnapshot::kPrice);
                 fill(QStringLiteral("pay_tgt_shares"), CompanySnapshot::kShares);
                 fill(QStringLiteral("collar_tgt_shares"), CompanySnapshot::kShares);
@@ -325,11 +430,18 @@ void MAModulePanel::apply_snapshot(const QString& role, const CompanySnapshot& s
 void MAModulePanel::fetch_reference_prices(const QString& symbol, const QString& source_caption) {
     const quint64 seq = ++history_request_;
     QPointer<MAModulePanel> self = this;
+    // The closes are in the listing's own unit; the snapshot kept by the service still names it.
+    QString quoted = CompanySnapshotService::instance().cached(symbol).currency;
+    if (quoted.isEmpty())
+        quoted = core::market::currency_for_symbol(symbol);
     services::equity::EquityResearchService::instance().fetch_price_history(
         symbol, QStringLiteral("1y"), QStringLiteral("1d"),
-        [self, seq, symbol, source_caption](bool ok, QVector<services::equity::Candle> candles, QString) {
+        [self, seq, quoted, source_caption](bool ok, QVector<services::equity::Candle> candles, QString) {
             if (!self || self->history_request_ != seq || !ok || candles.isEmpty())
                 return;
+            // NaN without a rate: the fields then keep their values.
+            const double unit =
+                quoted.isEmpty() ? CompanySnapshot::kNaN : services::fx::convert_for_display(1.0, quoted).amount;
             // 1 day prior = the last close; 4-week average = the mean of the last 20 closes; 52-week high = the
             // highest close of the year (the snapshot's intraday high is used when it came first).
             const double last = candles.last().close;
@@ -345,10 +457,10 @@ void MAModulePanel::fetch_reference_prices(const QString& symbol, const QString&
             const QString cap = QStringLiteral("Yahoo, ") +
                                 fincept::ui::formatting::date(secs, fincept::ui::formatting::DateStyle::Short);
             Q_UNUSED(source_caption);
-            self->prefill(QStringLiteral("pa_price_1d"), last, cap);
-            self->prefill(QStringLiteral("pa_price_4w"), sum / n, cap + QStringLiteral(" (20-day avg)"));
+            self->prefill(QStringLiteral("pa_price_1d"), last * unit, cap);
+            self->prefill(QStringLiteral("pa_price_4w"), sum / n * unit, tr("%1 (20-day avg)").arg(cap));
             if (!self->snapshots_.value(QStringLiteral("target")).has(CompanySnapshot::kWeek52High))
-                self->prefill(QStringLiteral("pa_price_52w"), hi, cap + QStringLiteral(" (closes)"));
+                self->prefill(QStringLiteral("pa_price_52w"), hi * unit, tr("%1 (closes)").arg(cap));
         });
 }
 

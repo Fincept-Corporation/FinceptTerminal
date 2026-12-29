@@ -6,9 +6,10 @@
 //   ┌ multi-line input (grows to ~8 lines; Enter / Ctrl+Enter send, Shift+Enter new line;
 //   │ "/" at the start of a line opens the prompt-template menu, "@" the symbol / file mention)
 //   └ activity line while a run goes ("thinking…  ·  1:05")
-//   LITE|DEEP  PROFILE ▾  MAY: read · tools · propose (you approve)   meter 1,234 / 20,000 · ~5 cr   OPTIMIZE  [SEND ⏎ | STOP]
+//   LITE|DEEP  PROFILE ▾  MAY: read · tools · propose (you approve)   meter 1,234 / 20,000 · ~5 cr   OPTIMIZE  [SEND ⏎
+//   | STOP]
 //
-// Files dropped or pasted onto it become the attachment chip (text files, read on a
+// Files dropped or pasted onto it become the attachment chip (text files and PDFs, read on a
 // worker). Nothing here sends by itself: submit_requested() carries the text to
 // ChatMessagePanel, which validates (length, the costly-task confirmation) and sends.
 // SEND and STOP are ONE button: in SEND state it carries fincept_agent_risk "spend",

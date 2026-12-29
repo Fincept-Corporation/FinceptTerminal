@@ -107,14 +107,23 @@ def get_exchange_rates(currency: str = "USD", freq: str = "D") -> Any:
 def get_hicp_inflation(country: str = "U2", freq: str = "M") -> Any:
     """Get HICP inflation data.
     country: U2=Eurozone, DE, FR, IT, ES, NL, etc.
-    freq: M=monthly, A=annual.
+    freq: M=monthly (change on the same month a year earlier), A=annual (average rate of the year).
     """
+    # Dataset HICP; its predecessor ICP stopped at December 2025. Annual figures are published as an
+    # average rate of change (AVR), not as ANR.
+    measure = {"M": "ANR", "A": "AVR"}.get(str(freq).upper())
+    if measure is None:
+        return {"error": f"Unknown frequency {freq!r}: use M (monthly) or A (annual)", "code": "bad_args"}
     params = {"format": "jsondata", "detail": "dataonly", "lastNObservations": 60}
-    key = f"ICP/{freq}.{country.upper()}.N.000000.4.ANR"
+    key = f"HICP/{str(freq).upper()}.{country.upper()}.N.000000.4D0.{measure}"
     data = _make_request(key, params=params)
+    if isinstance(data, dict) and "error" in data and "404" in str(data["error"]):
+        return {"error": f"The ECB has no HICP inflation series for {country.upper()!r}: use U2 for the euro "
+                         f"area or the code of an EU country (DE, FR, IT, ES, ...)", "code": "bad_args"}
     result = _parse_sdmx_json(data, "inflation")
     result["country"] = country.upper()
-    result["frequency"] = freq
+    result["frequency"] = str(freq).upper()
+    result["unit"] = "Annual rate of change, %" if measure == "ANR" else "Annual average rate of change, %"
     return result
 
 
@@ -182,18 +191,23 @@ def get_money_supply(aggregate: str = "M3") -> Any:
 def get_interest_rates(rate_type: str = "MRO") -> Any:
     """Get ECB key interest rates.
     rate_type: MRO (main refinancing), DFR (deposit facility), MLF (marginal lending).
+    One observation per change: a rate stays in force until the next date.
     """
+    # Frequency B is the only one these series exist at (F answers 404).
     rate_map = {
-        "MRO": "F.U2.EUR.4F.KR.MRR_FR.LEV",
-        "DFR": "F.U2.EUR.4F.KR.DFR.LEV",
-        "MLF": "F.U2.EUR.4F.KR.MLFR.LEV",
+        "MRO": "B.U2.EUR.4F.KR.MRR_FR.LEV",
+        "DFR": "B.U2.EUR.4F.KR.DFR.LEV",
+        "MLF": "B.U2.EUR.4F.KR.MLFR.LEV",
     }
-    series_key = rate_map.get(rate_type.upper(), rate_map["MRO"])
+    series_key = rate_map.get(rate_type.upper())
+    if series_key is None:
+        return {"error": f"Unknown rate {rate_type!r}: use MRO, DFR or MLF", "code": "bad_args"}
     params = {"format": "jsondata", "detail": "dataonly", "lastNObservations": 200}
     key = f"FM/{series_key}"
     data = _make_request(key, params=params)
     result = _parse_sdmx_json(data, "interest_rates")
     result["rate_type"] = rate_type.upper()
+    result["unit"] = "% per annum"
     return result
 
 

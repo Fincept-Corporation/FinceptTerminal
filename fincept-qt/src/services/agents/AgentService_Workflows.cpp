@@ -15,6 +15,7 @@
 #include "mcp/TerminalMcpBridge.h"
 #include "python/PythonRunner.h"
 #include "services/agents/AgentService.h"
+#include "services/agents/AgentStreamText.h"
 #include "services/llm/LlmService.h"
 #include "storage/cache/CacheManager.h"
 #include "storage/repositories/LlmConfigRepository.h"
@@ -125,6 +126,7 @@ QString AgentService::run_workflow(const QString& workflow_type, const QJsonObje
         r.request_id = req_id;
         r.success = ok && result["success"].toBool(ok);
         r.execution_time_ms = result["execution_time_ms"].toInt();
+        r.limitations = agent_result_limitations(result);
         r.response = result.contains("response") ? result["response"].toString()
                                                  : QJsonDocument(result).toJson(QJsonDocument::Indented);
         r.error = result["error"].toString();

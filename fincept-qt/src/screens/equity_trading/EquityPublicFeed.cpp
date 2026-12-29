@@ -107,18 +107,7 @@ EquityPublicFeed::BrokerAssessment EquityPublicFeed::assess_broker_feed(const QS
 // Lifecycle
 // ============================================================================
 
-EquityPublicFeed::EquityPublicFeed(QObject* parent) : QObject(parent) {
-    // A producer that never answers is timed out by the hub scheduler, which only
-    // emits this hub-wide signal (no publish_error), so subscribe_errors() never
-    // hears about it. Without this a hung Python worker would leave rows at "--"
-    // and the chart on "loading" with no reason given. Every other failure arrives
-    // through subscribe_errors() with the producer's own text.
-    connect(&datahub::DataHub::instance(), &datahub::DataHub::topic_error, this,
-            [this](const QString& topic, const QString& error) {
-                if (active_ && error == QLatin1String("refresh_timeout"))
-                    on_topic_timeout(topic);
-            });
-}
+EquityPublicFeed::EquityPublicFeed(QObject* parent) : QObject(parent) {}
 
 EquityPublicFeed::~EquityPublicFeed() {
     stop();
@@ -407,7 +396,8 @@ void EquityPublicFeed::on_history(const QVariant& value) {
 
     QVector<trading::BrokerCandle> candles;
     candles.reserve(points.size());
-    for (const auto& p : points) {
+    for (const auto& bar : points) {
+        const services::HistoryPoint p = bar.as_traded(); // the prices the order ticket works with
         if (p.timestamp <= 0 || !(p.close > 0.0))
             continue;
         trading::BrokerCandle c;
@@ -447,20 +437,6 @@ void EquityPublicFeed::on_chart_error(const QString& error) {
                   .arg(chart_yahoo_)
             : error.trimmed();
     sinks_.chart_error(chart_symbol_, chart_tf_, reason);
-}
-
-void EquityPublicFeed::on_topic_timeout(const QString& topic) {
-    const QString reason = QCoreApplication::translate(
-        "EquityPublicFeed", "Yahoo Finance did not answer in time - retrying automatically.");
-    static const QString kQuote = QStringLiteral("market:quote:");
-    if (topic.startsWith(kQuote)) {
-        const QString yahoo = topic.mid(kQuote.size());
-        if (quote_subs_.contains(yahoo))
-            on_quote_error(yahoo, reason);
-        return;
-    }
-    if (chart_bound_ && topic == chart_topic_)
-        on_chart_error(reason);
 }
 
 } // namespace fincept::screens::equity

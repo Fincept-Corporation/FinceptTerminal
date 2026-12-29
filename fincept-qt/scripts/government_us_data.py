@@ -95,15 +95,16 @@ class GovernmentUSWrapper:
             has_header = first_line.startswith("cusip") or first_line.startswith('"cusip')
             results = pd.read_csv(StringIO(content), header=0 if has_header else None)
 
-            # Set column names to match OpenBB exactly
+            # The source's columns are CUSIP, SECURITY TYPE, RATE, MATURITY DATE, CALL DATE, BUY, SELL and
+            # END OF DAY. BUY is what an investor pays, never below SELL: the offer, not the bid.
             results.columns = pd.Index([
                 "cusip",
                 "security_type",
                 "rate",
                 "maturity_date",
                 "call_date",
-                "bid",
                 "offer",
+                "bid",
                 "eod_price",
             ])
 
@@ -285,19 +286,59 @@ class GovernmentUSWrapper:
 
     # ===== TREASURY AUCTIONS ENDPOINT =====
 
+    # The service returns at most this many auctions per request, and this module that many in one answer.
+    AUCTION_PAGE = 250
+    AUCTION_LIMIT = 1000
+
+    def _auctions_issued(self, start: Optional[date], end: Optional[date], security_type: Optional[str],
+                         limit: int) -> Dict[str, Any]:
+        """Auctions by issue date (the date the service filters on), newest first: {"rows", "more"} or {"error"}."""
+        rows: List[Dict[str, Any]] = []
+        for page in range(max(1, -(-limit // self.AUCTION_PAGE))):
+            params = {"pagesize": min(limit, self.AUCTION_PAGE), "pagenum": page, "format": "json"}
+            if start:
+                params["startDate"] = start.strftime('%m/%d/%Y')
+            if end:
+                params["endDate"] = end.strftime('%m/%d/%Y')
+            if security_type:
+                params["type"] = security_type
+            result = self._make_request(url=f"{self.treasury_base_url}/TA_WS/securities/search", params=params)
+            if "error" in result:
+                return result
+            try:
+                batch = result['data'].json()
+            except ValueError as e:
+                return {"error": f"Failed to parse JSON response: {e}"}
+            if not isinstance(batch, list):
+                return {"error": "Invalid JSON response format"}
+            rows.extend(batch)
+            if len(batch) < params["pagesize"]:
+                return {"rows": rows, "more": False}
+        return {"rows": rows, "more": True}
+
+    @staticmethod
+    def _auction_day(item: Dict[str, Any]) -> str:
+        """The day the bids closed. The records carry an empty auctionDate."""
+        for key in ("competitiveAuctionCloseDate", "auctionDate", "issueDate"):
+            day = str(item.get(key) or "")[:10]
+            if day:
+                return day
+        return ""
+
     def get_treasury_auctions(self, start_date: Optional[str] = None,
                              end_date: Optional[str] = None,
                              security_type: Optional[str] = None,
-                             page_size: int = 100,
-                             page_num: int = 1) -> Dict[str, Any]:
+                             page_size: Optional[int] = None,
+                             page_num: Optional[int] = None) -> Dict[str, Any]:
         """
         Get US Treasury auction data
         Args:
-            start_date: Start date in MM/DD/YYYY format
-            end_date: End date in MM/DD/YYYY format
+            start_date: First auction day, YYYY-MM-DD or MM/DD/YYYY
+            end_date: Last auction day, the same
             security_type: Security type (Bill, Note, Bond, CMB, TIPS, FRN)
-            page_size: Number of results per page (max 100)
-            page_num: Page number
+            page_size: Number of results per page; without it every auction of the range
+                (100 without a range), up to AUCTION_LIMIT
+            page_num: Page number, from 1
         """
         try:
             # Security type mapping
@@ -310,70 +351,43 @@ class GovernmentUSWrapper:
                 "frn": "FRN"
             }
 
-            # Format dates
-            formatted_start_date = None
-            formatted_end_date = None
-
-            if start_date:
+            def _day(text, name):
+                if not text:
+                    return None
                 try:
-                    # Convert YYYY-MM-DD to MM/DD/YYYY if needed
-                    if '-' in start_date:
-                        date_obj = datetime.strptime(start_date, '%Y-%m-%d')
-                        formatted_start_date = date_obj.strftime('%m/%d/%Y')
-                    else:
-                        formatted_start_date = start_date
+                    return datetime.strptime(text, '%Y-%m-%d' if '-' in text else '%m/%d/%Y').date()
                 except ValueError:
-                    return GovernmentUSError('treasury_auctions', 'Invalid start_date format. Use YYYY-MM-DD or MM/DD/YYYY').to_dict()
+                    raise ValueError(f'Invalid {name} format. Use YYYY-MM-DD or MM/DD/YYYY') from None
 
-            if end_date:
-                try:
-                    if '-' in end_date:
-                        date_obj = datetime.strptime(end_date, '%Y-%m-%d')
-                        formatted_end_date = date_obj.strftime('%m/%d/%Y')
-                    else:
-                        formatted_end_date = end_date
-                except ValueError:
-                    return GovernmentUSError('treasury_auctions', 'Invalid end_date format. Use YYYY-MM-DD or MM/DD/YYYY').to_dict()
+            first_day = _day(start_date, 'start_date')
+            last_day = _day(end_date, 'end_date')
 
             # Map security type
             mapped_security_type = security_mapping.get(security_type.lower(), security_type) if security_type else None
 
-            # Build query parameters. TA_WS "pagenum" is zero-based (pagenum=1 is the SECOND page and
-            # comes back empty for any range with fewer than page_size auctions); the CLI page_num
-            # stays 1-based.
-            try:
-                api_page = max(int(page_num) - 1, 0)
-            except (TypeError, ValueError):
-                api_page = 0
-            params = {
-                "pagesize": min(page_size, 100),  # Max 100 per page
-                "pagenum": api_page,
-                "format": "json"
-            }
-
-            if formatted_start_date:
-                params["startDate"] = formatted_start_date
-            if formatted_end_date:
-                params["endDate"] = formatted_end_date
-            if mapped_security_type:
-                params["type"] = mapped_security_type
-
-            # Make request
-            url = f"{self.treasury_base_url}/TA_WS/securities/search"
-            result = self._make_request(url=url, params=params)
-
-            if "error" in result:
-                return GovernmentUSError('treasury_auctions', result['error']).to_dict()
-
-            response = result['data']
-            if response.status_code != 200:
-                return GovernmentUSError('treasury_auctions', f'HTTP {response.status_code}', response.status_code).to_dict()
+            page_size = max(int(page_size), 1) if page_size else None
+            page_num = max(int(page_num or 1), 1)
+            wanted = page_size * page_num if page_size else None
+            if not first_day and not last_day:  # the newest ones
+                limit = min(wanted or 100, self.AUCTION_LIMIT)
+                found = self._auctions_issued(None, None, mapped_security_type, limit)
+            else:
+                # The service filters by issue date, which is up to two weeks after the auction: the newest
+                # auctions of the range were missing, and some from before it were in.
+                found = self._auctions_issued(first_day, last_day + timedelta(days=21) if last_day else None,
+                                              mapped_security_type, self.AUCTION_LIMIT)
+            if "error" in found:
+                return GovernmentUSError('treasury_auctions', found['error'], found.get('status_code')).to_dict()
 
             try:
-                json_data = response.json()
-
-                if not isinstance(json_data, list):
-                    return GovernmentUSError('treasury_auctions', 'Invalid JSON response format').to_dict()
+                json_data = [r for r in found["rows"]
+                             if (not first_day or self._auction_day(r) >= first_day.isoformat())
+                             and (not last_day or self._auction_day(r) <= last_day.isoformat())]
+                json_data.sort(key=self._auction_day, reverse=True)
+                available = len(json_data)
+                if page_size:
+                    json_data = json_data[page_size * (page_num - 1):wanted]
+                truncated = found["more"] or (page_size is not None and available > wanted)
 
                 # Convert to DataFrame and process exactly like OpenBB
                 data = pd.DataFrame(json_data)
@@ -395,7 +409,7 @@ class GovernmentUSWrapper:
                             or "spread" in k.lower()
                         ):
                             if v not in ["Yes", "No", None, ""]:
-                                processed_item[k] = float(v) / 100 if v else None
+                                processed_item[k] = round(float(v) / 100, 12) if v else None
                             else:
                                 processed_item[k] = v if v in ["Yes", "No"] else None
                         elif v in ['', 'N/A', None]:
@@ -423,8 +437,10 @@ class GovernmentUSWrapper:
                     "success": True,
                     "endpoint": "treasury_auctions",
                     "page_num": page_num,
-                    "page_size": min(page_size, 100),
+                    "page_size": page_size,
                     "total_records": len(processed_data),
+                    # More auctions match than are listed here.
+                    "truncated": truncated,
                     "filters": {
                         "start_date": start_date,
                         "end_date": end_date,
@@ -434,8 +450,6 @@ class GovernmentUSWrapper:
                     "timestamp": int(datetime.now().timestamp())
                 }
 
-            except json.JSONDecodeError as e:
-                return GovernmentUSError('treasury_auctions', f'Failed to parse JSON response: {str(e)}').to_dict()
             except Exception as e:
                 return GovernmentUSError('treasury_auctions', f'Failed to process data: {str(e)}').to_dict()
 
@@ -505,29 +519,44 @@ class GovernmentUSWrapper:
                 "security_types": {},
                 "yield_summary": {},
                 "price_summary": {},
+                "by_type": {},
+                "note": "yield_summary (coupons) and price_summary cover notes and bonds with a fixed nominal "
+                        "coupon. Bills pay none, the coupon of TIPS is a real rate and that of FRNs floats: "
+                        "by_type has them each on their own.",
                 "timestamp": int(datetime.now().timestamp())
             }
 
             # Group by security type
-            security_counts = {}
-            all_rates = []
-            all_prices = []
+            groups: Dict[str, Dict[str, List[float]]] = {}
+            security_counts: Dict[str, int] = {}
 
             for item in data:
                 sec_type = item.get('security_type', 'Unknown')
                 security_counts[sec_type] = security_counts.get(sec_type, 0) + 1
+                group = groups.setdefault(sec_type, {"rate": [], "price": []})
 
                 # 'rate' is the coupon column; bills carry none (0), so they would pin MIN at 0%.
                 rate = item.get('rate')
                 if rate is not None and rate > 0:
-                    all_rates.append(rate)
+                    group["rate"].append(rate)
 
                 # EOD price when published, else the offer / bid quote; missing quotes are None.
                 price = item.get('eod_price') or item.get('offer') or item.get('bid')
                 if price is not None:
-                    all_prices.append(price)
+                    group["price"].append(price)
 
             summary["security_types"] = security_counts
+            nominal = [g for name, g in groups.items() if name.upper().endswith(("NOTE", "BOND"))]
+            all_rates = [v for g in nominal for v in g["rate"]]
+            all_prices = [v for g in nominal for v in g["price"]]
+            for name, g in groups.items():
+                row: Dict[str, Any] = {"count": security_counts[name]}
+                for key in ("rate", "price"):
+                    values = g[key]
+                    row[f"min_{key}"] = min(values) if values else None
+                    row[f"max_{key}"] = max(values) if values else None
+                    row[f"avg_{key}"] = sum(values) / len(values) if values else None
+                summary["by_type"][name] = row
 
             # Calculate yield statistics
             if all_rates:
@@ -590,8 +619,8 @@ def main():
             start_date_arg = sys.argv[2] if len(sys.argv) > 2 else None
             end_date_arg = sys.argv[3] if len(sys.argv) > 3 else None
             security_type_arg = sys.argv[4] if len(sys.argv) > 4 else None
-            page_size_arg = int(sys.argv[5]) if len(sys.argv) > 5 else 100
-            page_num_arg = int(sys.argv[6]) if len(sys.argv) > 6 else 1
+            page_size_arg = int(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] else None
+            page_num_arg = int(sys.argv[6]) if len(sys.argv) > 6 and sys.argv[6] else None
 
             result = wrapper.get_treasury_auctions(
                 start_date=start_date_arg,

@@ -2,10 +2,12 @@
 // ILO ILOSTAT — unemployment rate, labour force participation, employment-to-population.
 // Script: ilostat_data.py  |  No API key required.
 //
-// Response shape: { success, indicator, dataflow, key, data:[{TIME_PERIOD, OBS_VALUE, REF_AREA, ...}] }
+// Response shape: { success, indicator, source, note, parameters:{end_period},
+//   data:[{TIME_PERIOD, OBS_VALUE, REF_AREA, COUNTRY, OBS_STATUS ("Projection", "Break in series"), SOURCE}] }
 #include "screens/economics/panels/IlostatPanel.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
 #include "services/economics/EconomicsService.h"
 
 #include <QDate>
@@ -13,6 +15,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QLabel>
+#include <QSet>
 
 namespace fincept::screens {
 namespace {
@@ -53,22 +56,22 @@ void IlostatPanel::build_controls(QHBoxLayout* thl) {
 
     series_combo_ = new QComboBox;
     for (const auto& s : kIlostatSeries)
-        series_combo_->addItem(s.label, s.command);
+        add_choice(series_combo_, s.label, s.command);
     series_combo_->setMinimumHeight(26);
     series_combo_->setMinimumWidth(220);
 
     for (int i = 0; i < kIlostatSeries.size(); ++i)
         series_combo_->setItemData(i, kIlostatSeries[i].description, Qt::ToolTipRole);
 
-    country_edit_ = new QLineEdit("USA");
+    country_edit_ = new QLineEdit(core::market::data_country_iso3());
     country_edit_->setMinimumHeight(26);
     set_text_width(country_edit_, 120);
-    // ILOSTAT SDMX uses ISO-3166 alpha-3 (USA/GBR/DEU) — the field was
+    // ILOSTAT uses ISO-3166 alpha-3 (USA/GBR/DEU) — the field was
     // mislabelled "ISO-2" while every example it gave was alpha-3.
     country_edit_->setPlaceholderText(tr("ISO-3 code…"));
     country_edit_->setToolTip(tr("ISO-3 country code, e.g. USA, GBR, DEU\n"
                                  "Multiple: CAN+USA+GBR\n"
-                                 "All countries: ALL"));
+                                 "World: X01 · All countries: ALL"));
     country_edit_->setAccessibleName(tr("ILOSTAT country code"));
 
     start_edit_ = new QLineEdit("2010");
@@ -101,15 +104,19 @@ void IlostatPanel::on_fetch() {
     const QString end = end_edit_->text().trimmed();
 
     if (country.isEmpty()) {
-        show_empty(tr("Please enter a country code (e.g. USA)"));
+        show_empty(tr("Please enter a country code (e.g. %1)").arg(core::market::data_country_iso3()));
+        return;
+    }
+    if (country == QLatin1String("TWN")) {
+        show_empty(tr("The ILO publishes no data for Taiwan. Enter another country code."));
         return;
     }
 
-    show_loading(tr("Fetching ILO: %1 — %2…").arg(series.label, country));
+    show_loading(tr("Fetching ILO: %1 — %2…").arg(shown_text(series.label), country));
 
     execute_query(kIlostatSourceId, kIlostatScript, series.command,
                   {country, "A", "SEX_T", "AGE_YTHADULT_YGE15", start, end},
-                  "ilostat_" + series.command);
+                  "ilostat_" + series.command + ":" + country);
 }
 
 void IlostatPanel::on_result(const QString& request_id, const services::EconomicsResult& result) {
@@ -128,33 +135,55 @@ void IlostatPanel::on_result(const QString& request_id, const services::Economic
         return;
     }
 
-    // Response: { success, indicator, dataflow, key, data:[{TIME_PERIOD, OBS_VALUE, REF_AREA, ...}] }
-    QJsonArray rows = result.data["data"].toArray();
+    // "ilostat_<command>:<countries>" — what was asked for, not what the controls show by now.
+    const QString asked = request_id.mid(8);
+    const QString cmd = asked.section(QLatin1Char(':'), 0, 0);
+    QString label = cmd;
+    for (const auto& s : kIlostatSeries)
+        if (s.command == cmd)
+            label = s.label;
 
+    QJsonArray rows;
+    QSet<QString> countries;
+    int first_projected = 0; // the first year ILO projects; 0: none
+    const QJsonArray data = result.data["data"].toArray();
+    for (const auto& rv : data) {
+        const QJsonObject r = rv.toObject();
+        const QString country = r["COUNTRY"].toString(r["REF_AREA"].toString());
+        const QString status = r["OBS_STATUS"].toString();
+        const int year = r["TIME_PERIOD"].toString().toInt();
+        if (status.contains(QLatin1String("Projection")) && (first_projected == 0 || year < first_projected))
+            first_projected = year;
+        countries.insert(country);
+        rows.append(QJsonObject{{"date", r["TIME_PERIOD"]},
+                                {"country", country},
+                                {label, r["OBS_VALUE"]},
+                                {"status", status},
+                                {"source", r["SOURCE"]}});
+    }
     if (rows.isEmpty()) {
         show_error(tr("No data returned — try a different country code or year range"));
         return;
     }
+    const QString title =
+        "ILO: " + label + " — " + (countries.size() == 1 ? *countries.cbegin() : asked.section(QLatin1Char(':'), 1));
 
-    // Build title
-    const QString cmd = request_id.mid(8); // strip "ilostat_"
-    QString label;
-    for (const auto& s : kIlostatSeries) {
-        if (s.command == cmd) {
-            label = s.label;
-            break;
-        }
-    }
-    const QString country = country_edit_->text().trimmed().toUpper();
-    const QString title = "ILO: " + (label.isEmpty() ? cmd : label) + (country.isEmpty() ? "" : " — " + country);
-
-    // All three ILOSTAT series are annual, both sexes, age 15+, modelled estimates in percent.
+    // Most countries report their own survey; for the world, regions and some countries ILO estimates.
     SeriesMeta meta;
     meta.units = tr("Percent");
     meta.frequency = tr("Annual");
-    meta.note = tr("ILO modelled estimates, both sexes, age 15+");
+    meta.value_column = label;
+    if (first_projected > 0)
+        meta.stats_cutoff = QDate(first_projected, 1, 1).addDays(-1);
+    if (const int end = result.data["parameters"]["end_period"].toString().left(4).toInt(); end > 0)
+        meta.requested_to = QDate(end, 12, 31);
+    QStringList note{tr("Both sexes, age 15+")};
+    for (const char* key : {"source", "note"})
+        if (const QString text = result.data[QLatin1String(key)].toString(); !text.isEmpty())
+            note << text;
+    meta.note = note.join(QStringLiteral(" · "));
     set_series_meta(meta);
-    display(rows, title);
+    display(rows, title, {"date", "country", label, "status", "source"});
     LOG_DEBUG("IlostatPanel", QString("Displayed %1 rows: %2").arg(rows.size()).arg(title));
 }
 
@@ -179,7 +208,7 @@ void IlostatPanel::retranslateUi() {
         country_edit_->setPlaceholderText(tr("ISO-3 code…"));
         country_edit_->setToolTip(tr("ISO-3 country code, e.g. USA, GBR, DEU\n"
                                      "Multiple: CAN+USA+GBR\n"
-                                     "All countries: ALL"));
+                                     "World: X01 · All countries: ALL"));
     }
     EconPanelBase::retranslateUi();
 }

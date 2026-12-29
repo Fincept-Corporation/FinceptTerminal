@@ -2,6 +2,7 @@
 #include "screens/economics/panels/UnComtradePanel.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
 #include "services/economics/EconomicsService.h"
 
 #include <QDate>
@@ -10,6 +11,8 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QVBoxLayout>
+
+#include <algorithm>
 
 namespace fincept::screens {
 namespace {
@@ -20,10 +23,15 @@ static constexpr const char* kUnComtradeColor = "#0891B2"; // cyan
 } // namespace
 
 // ISO numeric reporter codes for major economies
-static const QList<QPair<QString, QString>> kReporters = {
-    {"United States", "842"}, {"China", "156"},  {"Germany", "276"}, {"Japan", "392"},  {"United Kingdom", "826"},
-    {"France", "251"},        {"India", "699"},  {"Brazil", "76"},   {"Canada", "124"}, {"South Korea", "410"},
-    {"Australia", "36"},      {"Russia", "643"}, {"Mexico", "484"},  {"World", "0"},
+static const QList<QPair<QString, QString>> kReporters =
+    {
+        {"United States", "842"},  {"China", "156"},       {"Germany", "276"},   {"Japan", "392"},
+        {"United Kingdom", "826"}, {"France", "251"},      {"India", "699"},     {"Brazil", "76"},
+        {"Canada", "124"},         {"South Korea", "410"}, {"Australia", "36"},  {"Russia", "643"},
+        {"Mexico", "484"}, // the world is a partner, it does not report
+        {"Indonesia", "360"},      {"Hong Kong", "344"},   {"Turkey", "792"},    {"Vietnam", "704"},
+        {"Italy", "380"},          {"Spain", "724"},       {"Singapore", "702"}, {"Malaysia", "458"},
+        {"Taiwan", "490"}, // Comtrade reports it as "Other Asia, nes"
 };
 
 UnComtradePanel::UnComtradePanel(QWidget* parent) : EconPanelBase(kUnComtradeSourceId, kUnComtradeColor, parent) {
@@ -51,8 +59,12 @@ void UnComtradePanel::build_controls(QHBoxLayout* thl) {
     };
 
     reporter_combo_ = new QComboBox;
-    for (const auto& p : kReporters)
-        reporter_combo_->addItem(p.first, p.second);
+    const QString home = core::market::data_country_name();
+    for (const auto& p : kReporters) {
+        add_choice(reporter_combo_, p.first, p.second);
+        if (p.first == home)
+            reporter_combo_->setCurrentIndex(reporter_combo_->count() - 1);
+    }
     reporter_combo_->setMinimumHeight(26);
 
     flow_combo_ = new QComboBox;
@@ -100,11 +112,15 @@ void UnComtradePanel::on_fetch() {
     // and it requires a UN_COMTRADE_API_KEY, so the key-free default path
     // always errored. `trade_data` honours flow + commodity and works on the
     // free preview tier.
-    // CLI: trade_data <reporter_code> <period> [flow_code] [cmd_code]
+    // CLI: trade_data <reporter> <period> [flow] [cmd] [freq] [classification] [max_records] [partner]
+    // Chapters are asked for trade with the world (partner 0): 97 chapters times 200 partners would stop
+    // at the 500 rows of the free preview, a few partners in.
     show_loading(tr("Fetching UN Comtrade: %1 %2 %3…")
                      .arg(reporter_combo_->currentText(), flow_combo_->currentText(), period));
-    execute_query(kUnComtradeSourceId, kUnComtradeScript, "trade_data",
-                  {reporter, period, flow, cmd_code},
+    QStringList args{reporter, period, flow, cmd_code};
+    if (cmd_code == QLatin1String("AG2"))
+        args << QString() << QString() << QString() << QStringLiteral("0");
+    execute_query(kUnComtradeSourceId, kUnComtradeScript, "trade_data", args,
                   "comtrade_" + reporter + "_" + period + "_" + flow + "_" + cmd_code);
 }
 
@@ -119,17 +135,45 @@ void UnComtradePanel::on_result(const QString& request_id, const services::Econo
     if (request_id.startsWith("comtrade_")) {
         const QJsonArray arr = result.data["data"].toArray();
         if (arr.isEmpty()) {
-            show_empty(tr("No trade records returned for this reporter/flow/year.\n"
-                          "Free tier is capped at 500 records — set UN_COMTRADE_API_KEY for full access."));
+            show_empty(tr("Nothing reported for this selection. Countries report a year up to 18 months after "
+                          "it ends: try an earlier year."));
             return;
         }
-        // One row per commodity line for a single year is a cross-section, not a
-        // time series — the aggregate stat cards would be meaningless.
-        set_stats_visible(cmd_combo_->currentData().toString() == QLatin1String("TOTAL"));
-        const QString title = "UN Comtrade: " + reporter_combo_->currentText() + " — " +
-                              flow_combo_->currentText() + " " + period_combo_->currentText() + " (" +
-                              cmd_combo_->currentText() + ")";
-        display(arr, title);
+        // Largest first: the trade with the world, then the partners (or chapters) it is made of.
+        QList<QJsonValue> sorted(arr.begin(), arr.end());
+        std::stable_sort(sorted.begin(), sorted.end(), [](const QJsonValue& a, const QJsonValue& b) {
+            return a["primaryValue"].toDouble() > b["primaryValue"].toDouble();
+        });
+        QJsonArray rows;
+        for (const auto& r : sorted)
+            rows.append(r);
+
+        // What was asked for ("comtrade_<reporter>_<year>_<flow>_<commodity>"), whatever the controls say.
+        const QStringList asked = request_id.split(QLatin1Char('_'));
+        const auto label_of = [](const QComboBox* combo, const QString& code) {
+            const int at = combo->findData(code);
+            return at < 0 ? code : combo->itemText(at);
+        };
+        QString reporter = asked.value(1);
+        for (const auto& p : kReporters)
+            if (p.second == reporter)
+                reporter = p.first;
+        const bool chapters = asked.value(4) == QLatin1String("AG2");
+        const QString title = QStringLiteral("UN Comtrade: %1 — %2 %3 (%4)")
+                                  .arg(reporter, label_of(flow_combo_, asked.value(3)), asked.value(2),
+                                       label_of(cmd_combo_, asked.value(4)));
+        SeriesMeta meta;
+        meta.units = tr("US dollars");
+        meta.note = chapters ? tr("Trade with the world, by chapter") : tr("\"World\" is the total of all partners");
+        set_stats_visible(false); // one year by partner or chapter: there is no latest or previous value
+        set_series_meta(meta);
+        display(rows, title,
+                {QStringLiteral("partnerDesc"), QStringLiteral("cmdCode"), QStringLiteral("cmdDesc"),
+                 QStringLiteral("primaryValue"), QStringLiteral("fobvalue"), QStringLiteral("cifvalue"),
+                 QStringLiteral("netWgt")},
+                /*keep_row_order=*/true);
+        if (result.data["truncated"].toBool()) // after display(), which clears the banner
+            set_banner(result.data["note"].toString());
         LOG_DEBUG("UnComtradePanel", QString("Displayed %1 rows").arg(arr.size()));
     }
 }

@@ -62,7 +62,6 @@ class AssetLocationAnalyzer:
         self.tax_bracket = tax_bracket
         self.ltcg_rate = Decimal('0.15')  # Long-term capital gains rate (15% typical)
         self.qualified_dividend_rate = Decimal('0.15')  # Qualified dividend rate
-        self.state_tax_rate = Decimal('0.05')  # Average state tax (5%)
 
     def tax_efficiency_score(self, asset_class: str) -> Tuple[AssetTaxProfile, Decimal]:
         """
@@ -75,11 +74,11 @@ class AssetLocationAnalyzer:
             # Very Tax-Efficient (0-0.3% tax drag)
             'tax_managed_equity': (AssetTaxProfile.VERY_TAX_EFFICIENT, Decimal('0.002')),
             'i_bonds': (AssetTaxProfile.VERY_TAX_EFFICIENT, Decimal('0.001')),
-            'tips': (AssetTaxProfile.VERY_TAX_EFFICIENT, Decimal('0.003')),
             'municipal_bonds': (AssetTaxProfile.VERY_TAX_EFFICIENT, Decimal('0.0')),
 
             # Tax-Efficient (0.3-0.8% tax drag)
             'equity_index_fund': (AssetTaxProfile.TAX_EFFICIENT, Decimal('0.005')),
+            'stocks': (AssetTaxProfile.TAX_EFFICIENT, Decimal('0.005')),
             'total_market_index': (AssetTaxProfile.TAX_EFFICIENT, Decimal('0.006')),
             'international_equity': (AssetTaxProfile.TAX_EFFICIENT, Decimal('0.007')),
 
@@ -89,6 +88,8 @@ class AssetLocationAnalyzer:
 
             # Tax-Inefficient (1.5-2.5% tax drag)
             'taxable_bonds': (AssetTaxProfile.TAX_INEFFICIENT, Decimal('0.020')),
+            # The coupon and each year's inflation adjustment are taxed as income, the latter before it is paid.
+            'tips': (AssetTaxProfile.TAX_INEFFICIENT, Decimal('0.015')),
             'corporate_bonds': (AssetTaxProfile.TAX_INEFFICIENT, Decimal('0.022')),
             'active_equity': (AssetTaxProfile.TAX_INEFFICIENT, Decimal('0.018')),
 
@@ -164,12 +165,13 @@ class AssetLocationAnalyzer:
         profile, tax_drag = self.tax_efficiency_score(asset_class)
         annual_return = Decimal('0.08')  # 8% baseline return
 
-        # Optimal location: shelter tax-inefficient assets
-        if profile in [AssetTaxProfile.TAX_INEFFICIENT, AssetTaxProfile.VERY_TAX_INEFFICIENT]:
+        # Optimal location: shelter what optimal_location() puts into a tax-deferred account
+        if self.optimal_location(asset_class)['optimal_account'] == AccountType.TAX_DEFERRED.value:
             # Tax-deferred growth
             optimal_value = asset_value * ((Decimal('1') + annual_return) ** years)
-            # Tax on withdrawal at ordinary income rate
-            after_tax_optimal = optimal_value * (Decimal('1') - self.tax_bracket)
+            # Both accounts start with the same after-tax money: a tax-deferred account holds
+            # value / (1 - tax) for it, and the tax on withdrawal takes exactly that surplus away again.
+            after_tax_optimal = optimal_value
         else:
             # Tax-efficient in taxable
             after_tax_return = annual_return - tax_drag
@@ -273,7 +275,7 @@ class AssetLocationAnalyzer:
 
         Tax-equivalent yield = Muni Yield / (1 - Tax Rate)
         """
-        total_tax_rate = self.tax_bracket + self.state_tax_rate
+        total_tax_rate = self.tax_bracket  # as entered: a state tax added here flipped the answer unseen
         tax_equivalent_yield = municipal_yield / (Decimal('1') - total_tax_rate)
 
         recommendation = 'Municipal' if tax_equivalent_yield > taxable_yield else 'Taxable'

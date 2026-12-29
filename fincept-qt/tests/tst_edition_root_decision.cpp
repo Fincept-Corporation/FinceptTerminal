@@ -63,7 +63,7 @@ class TstEditionRootDecision : public QObject {
     void fingerprints_come_from_edition_identity();
     void holds_no_data_rules();
     void fresh_when_there_is_no_legacy_root();
-    void existing_when_own_root_holds_data();
+    void existing_when_own_root_is_in_use();
     void undetermined_when_legacy_is_not_a_folder();
     void undetermined_when_legacy_is_a_link();
     void every_private_fingerprint_keeps_the_folder();
@@ -110,7 +110,7 @@ void TstEditionRootDecision::fresh_when_there_is_no_legacy_root() {
     QCOMPARE(v.outcome, Outcome::Fresh);
 }
 
-void TstEditionRootDecision::existing_when_own_root_holds_data() {
+void TstEditionRootDecision::existing_when_own_root_is_in_use() {
     QTemporaryDir tmp;
     const QString own = tmp.filePath(QStringLiteral("own"));
     const QString legacy = tmp.filePath(QStringLiteral("legacy"));

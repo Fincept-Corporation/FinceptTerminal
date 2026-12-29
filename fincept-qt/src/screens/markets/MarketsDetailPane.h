@@ -31,6 +31,7 @@ class TimeSeriesChart;
 namespace fincept::screens {
 
 class MarketsQuoteStore;
+class MoveCheckStrip;
 
 class MarketsDetailPane : public QWidget {
     Q_OBJECT
@@ -65,6 +66,8 @@ class MarketsDetailPane : public QWidget {
     void load_histories();
     void drop_subscriptions();
     void apply_history(const QString& topic, const QVariant& value);
+    /// The loaded history in the chosen range, green or red by what happened within that range.
+    void draw_series();
     void apply_perf(const QVariant& value);
     /// The chart's price-axis formatter for the current symbol's quote (decimals, locale).
     void apply_chart_formatter();
@@ -77,6 +80,7 @@ class MarketsDetailPane : public QWidget {
     QString chart_topic_;
     QString perf_topic_;
     int series_ = -1;
+    QVector<double> chart_xs_, chart_ys_; ///< what is loaded; epoch ms and price
     bool listed_ = true;
     QStringList panel_titles_;
 
@@ -94,6 +98,7 @@ class MarketsDetailPane : public QWidget {
     QLabel* change_label_ = nullptr;
     QLabel* session_label_ = nullptr;
     ui::TimeSeriesChart* chart_ = nullptr;
+    MoveCheckStrip* move_check_ = nullptr;
     ui::KpiStrip* tiles_ = nullptr;
     QPushButton* research_btn_ = nullptr;
     QPushButton* trade_btn_ = nullptr;

@@ -2,8 +2,10 @@
 #include "screens/algo_trading/UniverseScannerPanel.h"
 
 #include "algo_engine/AlgoEngine.h"
+#include "algo_engine/AlgoMarket.h"
 #include "algo_engine/ScanMonitor.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "screens/algo_trading/AlgoDeployDialog.h"
 #include "screens/algo_trading/AlgoTabKit.h"
 #include "screens/algo_trading/UniverseView.h"
@@ -98,19 +100,29 @@ UniverseScannerPanel::UniverseScannerPanel(QWidget* parent) : QWidget(parent) {
     connect(&fincept::algo::ScanMonitor::instance(), &fincept::algo::ScanMonitor::realtime_match, this,
             &UniverseScannerPanel::on_match);
     // ScanMonitor reports "error" when the universe resolves to nothing (instrument master not
-    // loaded for this broker). Nothing was listening, so the panel stayed on STOP SCAN /
-    // "Scanning live…" for a scan that never started.
+    // loaded for this broker, or none of its symbols traded there). Nothing was listening, so the
+    // panel stayed on STOP SCAN / "Scanning live…" for a scan that never started.
     connect(&fincept::algo::ScanMonitor::instance(), &fincept::algo::ScanMonitor::watch_status_changed, this,
             [this](const QString& id, const QString& status) {
                 if (!running_ || watch_id_.isEmpty() || id != watch_id_ || status != QLatin1String("error"))
                     return;
+                auto& monitor = fincept::algo::ScanMonitor::instance();
+                const bool elsewhere = monitor.coverage(id).elsewhere > 0;
+                monitor.stop_watch(id);
                 fincept::ScanWatchRepository::instance().remove(watch_id_);
                 watch_id_.clear();
                 set_running(false);
-                view_->set_status(tr("Could not start the scan: the selected universe is empty. Load this broker's "
-                                     "instrument list (connect the broker in Equity Trading) or pick another universe."),
-                                  kit::Tone::Danger);
+                view_->set_status(
+                    elsewhere ? tr("Could not start the scan: this account's broker trades none of these symbols.")
+                              : tr("Could not start the scan: the selected universe is empty. Load this broker's "
+                                   "instrument list (connect the broker in Equity Trading) or pick another universe."),
+                    kit::Tone::Danger);
                 update_matches_state();
+            });
+    connect(&fincept::algo::ScanMonitor::instance(), &fincept::algo::ScanMonitor::coverage_changed, this,
+            [this](const QString& id) {
+                if (running_ && id == watch_id_)
+                    show_coverage();
             });
     // Currency / number format changed: the PRICE cells re-render from each row's raw values.
     fincept::ui::formatting::on_format_changed(this, [this]() { view_->refresh_text(); });
@@ -179,7 +191,16 @@ void UniverseScannerPanel::populate_universes() {
             continue;
         combo->addItem(tr("List: %1 (%2)").arg(u.name).arg(u.symbols.size()), QStringLiteral("LIST:") + u.name);
     }
-    combo->addItem(tr("NSE — largest NIFTY 50 names (20, partial)"), "NIFTY50");
+    // The large caps of the user's own market, before the built-in Indian list (first in India).
+    const auto& home = fincept::core::market::MarketProfileStore::instance().current();
+    const bool india = home.id == QLatin1String("IN");
+    if (india)
+        combo->addItem(tr("NSE — largest NIFTY 50 names (20, partial)"), "NIFTY50");
+    combo->addItem(
+        tr("%1 — large caps (%2)").arg(fincept::core::market::market_profile_name(home)).arg(home.movers.size()),
+        QStringLiteral("HOME"));
+    if (!india)
+        combo->addItem(tr("NSE — largest NIFTY 50 names (20, partial)"), "NIFTY50");
     combo->addItem(tr("Custom symbols"), "CUSTOM");
     const int idx = combo->findData(keep);
     combo->setCurrentIndex(idx >= 0 ? idx : 0);
@@ -215,7 +236,10 @@ void UniverseScannerPanel::on_strategies_loaded(const QVector<AlgoStrategy>& str
 }
 
 bool UniverseScannerPanel::current_strategy(AlgoStrategy* out) const {
-    const QString id = view_->strategy_combo()->currentData().toString();
+    return strategy_by_id(view_->strategy_combo()->currentData().toString(), out);
+}
+
+bool UniverseScannerPanel::strategy_by_id(const QString& id, AlgoStrategy* out) const {
     for (const auto& s : strategies_) {
         if (s.id == id) {
             *out = s;
@@ -291,25 +315,28 @@ void UniverseScannerPanel::on_start_stop() {
     w.logic = strat.entry_logic;
     w.universe = universe;
     w.symbols = (universe == "CUSTOM") ? view_->symbols_input()->symbols() : QStringList();
+    QString exchange; // of the list's bare symbols, when the list names it
     if (universe.startsWith(QLatin1String("LIST:"))) {
         // A saved list runs as a custom symbol set.
         const QString name = universe.mid(5);
-        for (const auto& u : algo_universes())
-            if (u.user && u.name == name)
+        for (const auto& u : algo_universes()) {
+            if (u.user && u.name == name) {
                 w.symbols = u.symbols;
+                exchange = u.exchange_hint;
+            }
+        }
+        w.universe = QStringLiteral("CUSTOM");
+    } else if (universe == QLatin1String("HOME")) {
+        const auto& home = fincept::core::market::MarketProfileStore::instance().current();
+        w.symbols = home.movers;
+        exchange = home.venues.value(0);
         w.universe = QStringLiteral("CUSTOM");
     }
     w.timeframe = tf;
-    w.lookback_days = algo_default_lookback_days(tf == "live" ? QStringLiteral("1m") : tf);
+    w.lookback_days = 0; // the scan takes the bars its rules need
     w.data_source = QStringLiteral("Broker");
     w.account_id = account_id;
     w.broker_id = fincept::trading::AccountManager::instance().get_account(account_id).broker_id;
-    // Match prices are shown in the listing's currency: "NSE_EQ" -> NSE, the NIFTY list -> NSE;
-    // saved / custom lists are resolved per symbol.
-    scan_broker_id_ = w.broker_id;
-    scan_exchange_hint_ = universe.endsWith(QLatin1String("_EQ")) ? universe.chopped(3)
-                          : universe == QLatin1String("NIFTY50") ? QStringLiteral("NSE")
-                                                                 : QString();
     w.mode = QStringLiteral("realtime");
     w.cooldown_min = view_->cooldown_spin()->value();
     QJsonObject actions;
@@ -317,6 +344,8 @@ void UniverseScannerPanel::on_start_stop() {
     actions["providers"] = false;
     actions["sweep_ms"] = view_->sweep_spin()->value();
     actions["strategy_id"] = strat.id;
+    if (!exchange.isEmpty())
+        actions["exchange"] = exchange;
     w.actions = actions;
     w.active = true;
 
@@ -331,6 +360,11 @@ void UniverseScannerPanel::on_start_stop() {
         return;
     }
     watch_id_ = r.value().id;
+    scan_exchange_ = fincept::algo::ScanMonitor::exchange_of(w);
+    scan_account_id_ = w.account_id;
+    scan_broker_id_ = w.broker_id;
+    scan_strategy_id_ = strat.id;
+    scan_short_ = strat.entry_side == QLatin1String("SELL");
     view_->clear_matches();
 
     // Flip the UI state BEFORE starting the monitor: it can report "error" synchronously
@@ -339,6 +373,14 @@ void UniverseScannerPanel::on_start_stop() {
     view_->set_status(tr("Scanning live — warming history; matches appear in LIVE MATCHES."), kit::Tone::Accent);
     update_matches_state();
     fincept::algo::ScanMonitor::instance().reload(watch_id_);
+}
+
+void UniverseScannerPanel::show_coverage() {
+    const auto coverage = fincept::algo::ScanMonitor::instance().coverage(watch_id_);
+    view_->set_status(tr("Scanning live: %1").arg(fincept::algo::scan::coverage_text(coverage)),
+                      coverage.complete()    ? kit::Tone::Ok
+                      : coverage.loading > 0 ? kit::Tone::Accent
+                                             : kit::Tone::Warn);
 }
 
 void UniverseScannerPanel::update_matches_state() {
@@ -415,23 +457,16 @@ void UniverseScannerPanel::on_match(const QString& watch_id, const QString& symb
                                     const QString& detail) {
     if (watch_id != watch_id_ || watch_id_.isEmpty())
         return;
-    // Bullish / bearish from the detail's operators (best-effort).
-    int dir = 0;
-    if (detail.contains('>') || detail.contains("crosses_above"))
-        dir = 1;
-    else if (detail.contains('<') || detail.contains("crosses_below"))
-        dir = -1;
-    // The price in the listing's own currency.
-    const QString hint =
-        scan_exchange_hint_.isEmpty() ? AlgoTradingService::default_exchange_hint(symbol) : scan_exchange_hint_;
-    view_->add_match(QDateTime::currentMSecsSinceEpoch(), symbol, dir, price,
-                     fincept::ui::algo::algo_currency_for(symbol, hint, scan_broker_id_), detail);
+    // A match is an entry of the scanned strategy, so its direction is the strategy's: "RSI < 30"
+    // buys as often as "Close > SMA" does. The price is in the listing's own currency.
+    view_->add_match(QDateTime::currentMSecsSinceEpoch(), symbol, scan_short_ ? -1 : 1, price,
+                     fincept::ui::algo::algo_currency_for(symbol, scan_exchange_, scan_broker_id_), detail);
 }
 
 void UniverseScannerPanel::deploy_symbol(const QString& symbol) {
     AlgoStrategy strat;
-    if (!current_strategy(&strat)) {
-        view_->set_status(tr("Strategy no longer selected — cannot deploy."), kit::Tone::Danger);
+    if (!strategy_by_id(scan_strategy_id_, &strat)) {
+        view_->set_status(tr("The scanned strategy no longer exists — cannot deploy."), kit::Tone::Danger);
         return;
     }
     // Same guard as My Strategies: an F&O strategy must not be deployed as a plain
@@ -444,12 +479,19 @@ void UniverseScannerPanel::deploy_symbol(const QString& symbol) {
         return;
     }
     auto* dlg = new AlgoDeployDialog(strat, this);
-    dlg->set_symbol(symbol);
+    // The share that matched, not one of the same name on the first exchange of the broker's list.
+    const auto listing = fincept::algo::broker_symbol_for(
+        symbol, scan_exchange_, fincept::trading::AccountManager::instance().account_exchanges(scan_account_id_));
+    dlg->set_symbol(listing ? listing->name : symbol);
+    dlg->set_market(scan_account_id_, listing ? listing->exchange : QString());
     if (dlg->exec() == QDialog::Accepted) {
-        auto dep = dlg->deployment();
         AlgoTradingService::instance().save_strategy(strat);
-        fincept::algo::AlgoEngine::instance().start_deployment(dep, strat);
-        view_->set_status(tr("Deployed %1.").arg(symbol), kit::Tone::Ok);
+        QStringList names;
+        const auto deployments = dlg->deployments();
+        for (const auto& d : deployments)
+            names << d.symbol;
+        if (AlgoDeployDialog::start_deployments(this, deployments, strat) > 0)
+            view_->set_status(tr("Deployed %1.").arg(names.join(QStringLiteral(", "))), kit::Tone::Ok);
     }
     dlg->deleteLater();
 }

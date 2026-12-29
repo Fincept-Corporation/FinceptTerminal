@@ -1,5 +1,7 @@
 #include "screens/equity_research/EquitySentimentTab.h"
 
+#include "core/i18n/CatalogTexts.h"
+#include "core/i18n/MessageTexts.h"
 #include "services/equity/EquitySentimentService.h"
 #include "ui/theme/Theme.h"
 
@@ -43,6 +45,15 @@ QString sentiment_label_color(const QString& label) {
     if (label == "BEARISH")
         return ui::colors::NEGATIVE();
     return ui::colors::TEXT_TERTIARY();
+}
+
+/// The tone in the user's language; `chip`: the short form on a headline.
+QString sentiment_word(const QString& label, bool chip = false) {
+    if (label == QLatin1String("BULLISH"))
+        return chip ? EquitySentimentTab::tr("BULL", "short for bullish") : EquitySentimentTab::tr("BULLISH");
+    if (label == QLatin1String("BEARISH"))
+        return chip ? EquitySentimentTab::tr("BEAR", "short for bearish") : EquitySentimentTab::tr("BEARISH");
+    return chip ? EquitySentimentTab::tr("NEUT", "short for neutral") : EquitySentimentTab::tr("NEUTRAL");
 }
 
 QString sentiment_fmt_score(double score) {
@@ -258,7 +269,7 @@ void EquitySentimentTab::clear_layout(QLayout* layout) {
 
 void EquitySentimentTab::populate(const services::equity::EquitySentimentSnapshot& snapshot) {
     // ── Net badge ──────────────────────────────────────────────────────────────
-    net_label_->setText(snapshot.label);
+    net_label_->setText(sentiment_word(snapshot.label));
     net_label_->setStyleSheet(QString("color:%1; font-size:" + fincept::ui::fonts::px(12) + "px; font-weight:800; background:transparent; border:0;")
                                   .arg(sentiment_label_color(snapshot.label)));
     net_score_label_->setText(sentiment_fmt_score(snapshot.overall_score));
@@ -283,11 +294,14 @@ void EquitySentimentTab::populate(const services::equity::EquitySentimentSnapsho
     } else {
         add_segment(1, "");
     }
-    dist_counts_label_->setText(tr("%1 bullish · %2 neutral · %3 bearish  (%4 headlines)")
-                                    .arg(snapshot.bullish)
-                                    .arg(snapshot.neutral)
-                                    .arg(snapshot.bearish)
-                                    .arg(snapshot.article_count));
+    dist_counts_label_->setText(
+        tr("%1 bullish · %2 neutral · %3 bearish  (%4 headlines)")
+            .arg(snapshot.bullish)
+            .arg(snapshot.neutral)
+            .arg(snapshot.bearish)
+            .arg(snapshot.article_count) +
+        (snapshot.not_scored > 0 ? QStringLiteral(" · ") + tr("%1 not scored (not in English)").arg(snapshot.not_scored)
+                                 : QString()));
 
     // ── Signal sources ─────────────────────────────────────────────────────────
     clear_layout(sources_layout_);
@@ -298,7 +312,7 @@ void EquitySentimentTab::populate(const services::equity::EquitySentimentSnapsho
         row_layout->setContentsMargins(0, 0, 0, 0);
         row_layout->setSpacing(8);
 
-        auto* name = new QLabel(src.label);
+        auto* name = new QLabel(i18n::catalog_text(src.label));
         name->setObjectName(QStringLiteral("sentSrcName"));
         row_layout->addWidget(name);
         row_layout->addStretch();
@@ -334,15 +348,20 @@ void EquitySentimentTab::populate(const services::equity::EquitySentimentSnapsho
         row_layout->setContentsMargins(8, 6, 8, 6);
         row_layout->setSpacing(8);
 
-        auto* chip = new QLabel(article.label.left(4));
+        auto* chip = new QLabel(article.label.isEmpty() ? tr("n/s") : sentiment_word(article.label, true));
+        if (article.label.isEmpty())
+            chip->setToolTip(tr("Not scored: the tone model reads English only"));
         chip->setObjectName(QStringLiteral("sentChip"));
         chip->setProperty("tone", article.label == QLatin1String("BULLISH")   ? QStringLiteral("up")
                                   : article.label == QLatin1String("BEARISH") ? QStringLiteral("down")
                                                                               : QString());
         chip->setAlignment(Qt::AlignCenter);
-        // 46px at the default font size; wide enough for the 4-letter label at any size.
-        chip->setFixedWidth(
-            qMax(46, QFontMetrics(ui::fonts::font(-5, QFont::Bold)).horizontalAdvance(QStringLiteral("BEAR")) + 16));
+        // 46px at the default font size; wide enough for the widest of the short labels at any size.
+        const QFontMetrics chip_fm(ui::fonts::font(-5, QFont::Bold));
+        int chip_w = 46;
+        for (const char* tone : {"BULLISH", "BEARISH", "NEUTRAL"})
+            chip_w = qMax(chip_w, chip_fm.horizontalAdvance(sentiment_word(QLatin1String(tone), true)) + 16);
+        chip->setFixedWidth(chip_w);
         row_layout->addWidget(chip, 0, Qt::AlignTop);
 
         auto* text_col = new QVBoxLayout;
@@ -399,7 +418,7 @@ void EquitySentimentTab::on_sentiment_loaded(QString symbol,
     if (!snapshot.available) {
         content_widget_->hide();
         status_label_->setText(snapshot.message.isEmpty() ? tr("No sentiment is available for this symbol.")
-                                                          : snapshot.message);
+                                                          : i18n::message_text(snapshot.message));
         status_label_->show();
         return;
     }

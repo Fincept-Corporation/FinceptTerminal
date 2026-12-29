@@ -6,7 +6,8 @@
 //   ▌CONTEXT · sent with your next message
 //     LINKED  AAPL · equity                 [ATTACHED] / [ATTACH]
 //     $  MSFT · mentioned                                   ×
-//     ▤  Growth portfolio · reference                       ×
+//     ▤  Growth · 12 positions · $8,100.00 · as of 15:42     ×
+//        VIEW  UPDATE                    (VIEW: the table exactly as it is sent)
 //     📄 notes.csv · 12.4 KB · ≈ 3.1k tok                    ×
 //     [+ ADD ▾]   Symbol… · Portfolio ▸ · Watchlist ▸ · File…
 //     SENT AS   [Context: AAPL (equity)] …  (the exact lines, monospace, dim)
@@ -22,6 +23,7 @@
 // from the file system; their contents are read only when the message is sent.
 // Figures that the services do not report are not shown (no estimates dressed as data).
 
+#include "screens/ai_chat/AiChatCost.h"
 #include "screens/ai_chat/AiChatTypes.h"
 
 #include <QDateTime>
@@ -33,7 +35,6 @@
 #include <memory>
 
 class QLabel;
-class QMenu;
 class QPushButton;
 class QToolButton;
 class QVBoxLayout;
@@ -52,7 +53,8 @@ struct SessionStats {
     qint64 tokens = 0;          ///< stored total (0 = none reported)
     qint64 prompt_tokens = -1;  ///< answers of this run only; -1 = not reported
     qint64 completion_tokens = -1;
-    double cost_usd = -1.0;     ///< sum of reported costs; < 0 = none reported
+    CostView cost;              ///< this chat (LlmCostLedger)
+    CostView today;             ///< every AI feature with the user's own keys, today
     qint64 last_ms = -1;        ///< duration of the last answer (this run)
     QStringList models;         ///< distinct "provider / model" that answered
     QDateTime as_of;            ///< time of the last answer
@@ -94,6 +96,11 @@ class AicContextRail : public QWidget {
     void linked_attach_toggled(bool attached);
     /// × on a context item or file.
     void detach_requested(const fincept::screens::aichat::Attachment& item);
+    /// VIEW / UPDATE on a portfolio or watchlist: show the text it sends / read it again.
+    void view_requested(const fincept::screens::aichat::Attachment& item);
+    void update_requested(const fincept::screens::aichat::Attachment& item);
+    /// SEND TEXT ONLY / SEND PAGES on a PDF the chosen model takes either way.
+    void as_text_toggled(const fincept::screens::aichat::Attachment& item);
     /// + ADD ▾ entries — the host opens the picker (Symbol / File) or attaches directly.
     void add_symbol_requested();
     void add_file_requested();
@@ -132,7 +139,6 @@ class AicContextRail : public QWidget {
     void update_icons();
     void fit_metrics();
     void open_add_menu();
-    void fill_reference_menu(QMenu* menu, bool portfolios);
 };
 
 } // namespace fincept::screens::aichat

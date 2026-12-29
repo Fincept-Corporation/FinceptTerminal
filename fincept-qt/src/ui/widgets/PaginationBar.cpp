@@ -106,7 +106,7 @@ PaginationBar::PaginationBar(QWidget* parent) : QWidget(parent) {
     });
     layout->addWidget(size_combo_);
 
-    auto* rows_lbl = new QLabel(QStringLiteral("rows"));
+    auto* rows_lbl = new QLabel(tr("rows"));
     rows_lbl->setStyleSheet(QString("color:%1; font-size:%2px; font-family:%3; background:transparent;")
                                 .arg(colors::TEXT_DIM())
                                 .arg(fonts::TINY.get())
@@ -135,9 +135,8 @@ void PaginationBar::update_controls() {
     const int start = offset() + 1;
     const int end = std::min(offset() + page_size_, total_rows_);
 
-    status_label_->setText(total_rows_ > 0 ? QString("%1-%2 of %3").arg(start).arg(end).arg(total_rows_)
-                                           : QStringLiteral("0 rows"));
-    page_label_->setText(QString("Page %1 / %2").arg(current_page_).arg(tp));
+    status_label_->setText(total_rows_ > 0 ? tr("%1-%2 of %3").arg(start).arg(end).arg(total_rows_) : tr("0 rows"));
+    page_label_->setText(tr("Page %1 / %2").arg(current_page_).arg(tp));
 
     btn_first_->setEnabled(current_page_ > 1);
     btn_prev_->setEnabled(current_page_ > 1);

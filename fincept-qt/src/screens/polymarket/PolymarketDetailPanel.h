@@ -3,8 +3,10 @@
 #include "screens/polymarket/ExchangePresentation.h"
 #include "screens/polymarket/PolymarketViewState.h"
 #include "services/polymarket/PolymarketTypes.h"
+#include "services/prediction/PredictionEdge.h"
 #include "services/prediction/PredictionTypes.h"
 
+#include <QColor>
 #include <QComboBox>
 #include <QEvent>
 #include <QLabel>
@@ -17,6 +19,8 @@
 #include <QTimer>
 #include <QWidget>
 
+#include <optional>
+
 namespace fincept::ui {
 class AutoLoadPane;
 } // namespace fincept::ui
@@ -26,6 +30,7 @@ namespace fincept::screens::polymarket {
 class PolymarketOrderBook;
 class PolymarketPriceChart;
 class PolymarketActivityFeed;
+class PolymarketEdgePanel;
 
 /// Right detail panel: 7-tab stacked widget with embedded sub-widgets.
 ///
@@ -74,7 +79,11 @@ class PolymarketDetailPanel : public QWidget {
     // Trading ticket setters — wired from adapter balance_ready / positions_ready.
     void set_balance(const fincept::services::prediction::AccountBalance& balance);
     void set_positions(const QVector<fincept::services::prediction::PredictionPosition>& positions);
+    /// What the selected market charges for a trade (a default one: not known).
+    void set_trading_fee(const QString& market_id, const fincept::services::prediction::TradingFee& fee);
     void on_order_result(const fincept::services::prediction::OrderResult& result);
+    /// The adapter's order without an answer, or none. While there is one the ticket sends nothing.
+    void set_pending_order(const std::optional<fincept::services::prediction::PendingOrder>& order);
 
     /// Called when credentials state changes so ticket can show/hide the
     /// "connect account" placeholder vs the actual ticket form.
@@ -90,10 +99,19 @@ class PolymarketDetailPanel : public QWidget {
 
     // Polymarket-only enrichment setters — guarded by active_id at the caller.
     void set_price_summary(const fincept::services::polymarket::PriceSummary& summary);
+    /// The price of a trade that was just made in the first outcome.
+    void set_last_trade(double price);
     void set_top_holders(const QVector<fincept::services::polymarket::TopHolder>& holders);
     void set_comments(const QVector<fincept::services::polymarket::Comment>& comments);
     void set_related_markets(const QVector<fincept::services::prediction::PredictionMarket>& markets);
     void set_open_interest(double oi);
+    /// ANALYSIS: every question of the selected market's event, and whether only one of them can come true.
+    /// The two arrive apart, in any order.
+    void set_event_markets(const QString& title,
+                           const QVector<fincept::services::prediction::PredictionMarket>& markets);
+    void set_event_exclusivity(fincept::services::prediction::Exclusivity exclusivity);
+    /// The questions will not come (no event, or its request failed). Ignored once they are there.
+    void event_unavailable();
 
     /// Attach a long-form tooltip (e.g. series fee info) to the market
     /// question label. Pass an empty string to clear. Used by Kalshi to
@@ -116,6 +134,10 @@ class PolymarketDetailPanel : public QWidget {
     void outcome_changed(int index);
     void related_market_clicked(const fincept::services::prediction::PredictionMarket& market);
     void place_order(const fincept::services::prediction::OrderRequest& req);
+    /// The user wants the unconfirmed order looked up again.
+    void check_order_requested();
+    /// The user says that the unconfirmed order is not at the exchange.
+    void dismiss_order_requested();
     /// RETRY on a failed tab: re-request the selected market's data.
     void reload_requested();
     /// CONNECT ACCOUNT on the TRADE tab.
@@ -142,9 +164,20 @@ class PolymarketDetailPanel : public QWidget {
     /// needs + CONNECT ACCOUNT, or the unreadable-credential page + RETRY.
     void refresh_account_page();
 
-    /// Recompute the "≈ COST" readout under the ticket from the current
-    /// price × size. Shows "—" when either field is blank/invalid.
+    /// Recompute the cost readout under the ticket from the current price, size, fee
+    /// and position. Shows "—" when either field is blank/invalid.
     void refresh_ticket_cost();
+    /// What the ticket costs or brings with the exchange's fee, in one sentence.
+    QString ticket_money_text(double price, double size) const;
+    void refresh_ticket_position();
+    /// The submit button and the status line while an order has no answer.
+    void refresh_ticket_state();
+    void set_ticket_status(const QString& text, const QColor& color);
+    /// "BUY 10.00 Yes at 0.5200"
+    static QString order_text(const fincept::services::prediction::OrderRequest& req);
+    QString accepted_text(const fincept::services::prediction::OrderResult& result) const;
+    /// Size held of `asset_id`; < 0 while the positions have not been read.
+    double held(const QString& asset_id) const;
     /// Fill the ticket price from an order-book level click and surface the
     /// TRADE tab so the effect is visible. No-op when trading is disabled.
     void on_book_price_clicked(double price);
@@ -193,6 +226,12 @@ class PolymarketDetailPanel : public QWidget {
     PolymarketOrderBook* orderbook_ = nullptr;
     PolymarketPriceChart* price_chart_ = nullptr;
     PolymarketActivityFeed* activity_feed_ = nullptr;
+    PolymarketEdgePanel* edge_ = nullptr; // ANALYSIS
+    QString event_title_;
+    QVector<fincept::services::prediction::PredictionMarket> event_markets_; ///< of the selected market's event
+    fincept::services::prediction::Exclusivity event_exclusivity_ = fincept::services::prediction::Exclusivity::Unknown;
+    void feed_edge_market(const fincept::services::prediction::PredictionMarket& market, bool same_market);
+    void feed_edge_event();
 
     // Trade ticket
     QStackedWidget* ticket_stack_ = nullptr; // 0=no-account, 1=ticket
@@ -205,16 +244,19 @@ class PolymarketDetailPanel : public QWidget {
     QLineEdit* ticket_size_edit_ = nullptr;
     QComboBox* ticket_type_cb_ = nullptr;
     QPushButton* ticket_submit_btn_ = nullptr;
+    QPushButton* ticket_dismiss_btn_ = nullptr; // shown while an order is unconfirmed
     QLabel* ticket_status_lbl_ = nullptr;
-    QLabel* ticket_cost_lbl_ = nullptr; // "≈ $12.50 max cost" readout
+    QLabel* ticket_cost_lbl_ = nullptr; // "At most $53.75: …" readout
     QString ticket_side_ = "BUY";
     /// Outcome names currently loaded into ticket_outcome_cb_. Lets a
     /// same-market refresh skip the rebuild (and so keep the selection).
     QStringList ticket_outcome_names_;
-    /// True between emit place_order() and the matching on_order_result().
-    /// Guards against double-submit and stops an incoming price refresh from
-    /// re-enabling the submit button mid-flight.
-    bool submit_in_flight_ = false;
+    /// The adapter's order without an answer. It outlives the selected market: another market's
+    /// ticket must not send while this one may still be placed.
+    std::optional<fincept::services::prediction::PendingOrder> pending_order_;
+    fincept::services::prediction::TradingFee fee_; ///< of the selected market
+    /// Positions of the connected account; empty optional = not read yet.
+    std::optional<QVector<fincept::services::prediction::PredictionPosition>> positions_;
     /// Exchange constraints captured from the last order book for the
     /// selected market. Used to validate/round the ticket price and size so
     /// the exchange doesn't silently reject the order.
@@ -257,7 +299,8 @@ class PolymarketDetailPanel : public QWidget {
     // change re-renders it without a fetch (ui::formatting::on_format_changed).
     fincept::services::prediction::AccountBalance last_balance_;
     bool has_last_balance_ = false;
-    double last_open_interest_ = -1.0; ///< set_open_interest() figure on screen; < 0 = none
+    double last_open_interest_ = -1.0; ///< open interest on screen, in the venue's unit; < 0 = none
+    bool has_book_ = false;            ///< midpoint and spread are from the book on screen
 
     // Tab indices.
     static constexpr int kTabTrade = 3;

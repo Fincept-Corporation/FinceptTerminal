@@ -1,7 +1,9 @@
 // src/screens/notes/NotesDetailPane.cpp
 #include "screens/notes/NotesDetailPane.h"
 
+#include "core/market/MarketProfile.h"
 #include "screens/notes/NotesEditor.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/EmptyState.h"
@@ -601,8 +603,8 @@ void NotesDetailPane::set_history(const QVector<nb::NoteBoardEvent>& events, con
                                   const QString& updated_at) {
     history_model_->clear();
     const auto add = [this](qint64 ms, const QString& text) {
-        const QString when = ms > 0 ? QDateTime::fromMSecsSinceEpoch(ms).toLocalTime().toString(QStringLiteral(
-                                          "yyyy-MM-dd HH:mm"))
+        const QString when = ms > 0 ? fincept::ui::formatting::date_time(QDateTime::fromMSecsSinceEpoch(ms),
+                                                                         fincept::ui::formatting::DateStyle::Short)
                                     : QString();
         // No cached colour: the list's stylesheet colours the text (theme changes follow).
         history_model_->appendRow(new QStandardItem(when.isEmpty() ? text : when + QStringLiteral("   ") + text));
@@ -699,7 +701,8 @@ void NotesDetailPane::retranslate() {
         action_btns_.at(i)->setToolTip(primary_symbol_.isEmpty() ? tr("Link a ticker to this note first")
                                                                  : tips.at(i).arg(QLatin1Char('$') + primary_symbol_));
     }
-    quotes_->set_empty_text(tr("No ticker linked — add one below or type $AAPL in the note"));
+    quotes_->set_empty_text(
+        core::market::with_home_symbols(tr("No ticker linked — add one below or type $AAPL in the note")));
     history_header_->set_title(tr("HISTORY"));
     history_header_->set_badge(history_model_->rowCount() > 0 ? QString::number(history_model_->rowCount())
                                                               : QString());

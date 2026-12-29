@@ -82,6 +82,8 @@ class BtAnalysisTab : public QWidget {
     void run();
     /// Cancel this tab's run (queued or running).
     void cancel();
+    /// Show a saved run of this analysis (RUNS ▸ OPEN); nothing is run.
+    void open_saved(qint64 store_id);
     bool is_running() const;
     quint64 token() const { return token_; }
     BtKind kind() const { return kind_; }
@@ -99,7 +101,6 @@ class BtAnalysisTab : public QWidget {
     virtual ui::EmptyState::Spec preview_spec(const services::backtest::BtSetup& s) const = 0;
     /// Why this analysis cannot run now in addition to the setup's own problems (empty = fine).
     virtual QString prerequisite_problem() const { return {}; }
-    virtual int timeout_seconds() const { return 1800; }
     /// Settings changed: signature + note refresh.
     void settings_changed();
 
@@ -113,6 +114,7 @@ class BtAnalysisTab : public QWidget {
 
   private:
     void start(quint64 pane_request);
+    void update_timeout();
     void show_bundle(const BtBundlePtr& b);
     void update_note();
     QString run_text() const;
@@ -122,6 +124,7 @@ class BtAnalysisTab : public QWidget {
     QLabel* as_of_ = nullptr;
     quint64 token_ = 0;
     quint64 pane_request_ = 0;
+    qint64 pending_open_id_ = 0; ///< open_saved(): delivered through the pane
     BtBundlePtr current_;
     QString view_key_;
 };
@@ -182,7 +185,6 @@ class BtMonteCarloTab : public BtAnalysisTab {
     QString work_note(const services::backtest::BtSetup& s) const override;
     ui::EmptyState::Spec preview_spec(const services::backtest::BtSetup& s) const override;
     QString prerequisite_problem() const override;
-    int timeout_seconds() const override { return 300; }
 
   private:
     QComboBox* method_ = nullptr;

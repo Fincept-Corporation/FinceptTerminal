@@ -19,6 +19,8 @@
 #include "screens/ai_chat/AiChatStyle.h"
 #include "screens/ai_chat/AiChatTranscript.h"
 #include "services/llm/LlmErrors.h"
+#include "services/llm/LlmHistoryBudget.h"
+#include "services/llm/LlmReplyEnd.h"
 #include "services/llm/LlmToolActivity.h"
 #include "services/llm/ModelRouter.h"
 #include "services/stt/SpeechService.h"
@@ -33,17 +35,17 @@
 #include "ui/widgets/Requirements.h"
 
 #include <QAbstractButton>
+#include <QApplication>
 #include <QComboBox>
 #include <QDateTime>
 #include <QEvent>
 #include <QFontMetrics>
-#include <QApplication>
 #include <QFrame>
 #include <QGraphicsOpacityEffect>
-#include <QPropertyAnimation>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPropertyAnimation>
 #include <QRegularExpression>
 #include <QResizeEvent>
 #include <QStyle>
@@ -367,6 +369,11 @@ void AiChatBubble::build_chat_panel() {
                             ui::open_llm_settings();
                         break;
                     }
+                    case aic::TurnAction::Continue: // under a cut-off answer
+                        if (!streaming_ && !chat_history_.empty() &&
+                            chat_history_.back().role == QLatin1String("assistant"))
+                            send_message(ai_chat::continue_request());
+                        break;
                     default:
                         break; // COPY is done by the transcript; nothing else is offered here
                 }
@@ -640,6 +647,7 @@ void AiChatBubble::on_clear_chat() {
         stop_tts();
     transcript_->clear();
     chat_history_.clear();
+    history_notice_shown_.clear();
     streaming_turn_ = 0;
     tool_steps_.clear();
     streaming_ = false;
@@ -677,6 +685,11 @@ void AiChatBubble::on_send() {
     }
 
     input_box_->clear();
+    send_message(text);
+}
+
+void AiChatBubble::send_message(const QString& text) {
+    transcript_->set_live_turn(0);
     add_turn(aic::TurnRole::User, text);
     tool_steps_.clear();
     // Snapshot the PRIOR turns — chat_streaming appends `text` as the trailing user message
@@ -746,7 +759,16 @@ void AiChatBubble::on_ui_operating(const QString& chat_session_id) {
     if (QWidget* active = QApplication::activeWindow(); active && active != window())
         return;
     mirror_engaged_ = true;
-    add_turn(aic::TurnRole::User, mirror_user_text_);
+    transcript_->set_live_turn(0);
+    // What the user typed; the tables and files that went with it are chips, as in the tab.
+    const aic::UserEnvelope sent = aic::parse_user_wire(mirror_user_text_);
+    aic::Turn u;
+    u.role = aic::TurnRole::User;
+    u.text = sent.typed;
+    u.attachments = sent.chips;
+    u.when = QDateTime::currentDateTime();
+    hide_welcome();
+    transcript_->append_turn(u);
     tool_steps_.clear();
     chat_history_.push_back({"user", mirror_user_text_}); // a follow-up typed here continues it
 
@@ -905,6 +927,9 @@ void AiChatBubble::on_streaming_done(ai_chat::LlmResponse response) {
     }
     if (!response.route_label.isEmpty())
         t.route_label = response.route_label;
+    t.tokens = response.total_tokens; // used, whatever became of the turn
+    t.cost_usd = response.cost_usd;
+    t.cost_partial = response.cost_partial;
     const QString partial = transcript_->stream_text(turn_id).trimmed();
 
     // The harness was unavailable and the setting is "ask" / "fail": say so, with the way
@@ -946,16 +971,17 @@ void AiChatBubble::on_streaming_done(ai_chat::LlmResponse response) {
     }
 
     const QString content = !response.content.trimmed().isEmpty() ? response.content : partial;
+    // An answer that is not whole carries a mark: on screen, and for the model next time.
+    const bool cut_off = response.success && !content.trimmed().isEmpty() && ai_chat::reply_is_partial(response.ended);
+    const QString answer = cut_off ? ai_chat::mark_cut_off(content) : content;
     if (response.success) {
         if (content.trimmed().isEmpty()) {
             t.state = aic::TurnState::Empty;
             t.text.clear();
         } else {
             t.state = aic::TurnState::Done;
-            t.text = content;
+            t.text = answer;
         }
-        t.tokens = response.total_tokens;
-        t.cost_usd = response.cost_usd;
         // A harness answer: who answered and who pays (never Fincept credits).
         if (ai_chat::provider_is_harness(response.provider))
             t.billing_note = response.billing_note;
@@ -965,12 +991,28 @@ void AiChatBubble::on_streaming_done(ai_chat::LlmResponse response) {
         t.error = response.error.isEmpty() ? tr("The request failed with no reason given.") : response.error;
     }
     transcript_->update_turn(turn_id, t);
+
+    // The model did not get the whole chat: said once, and again when the reason changes.
+    if (const QString said = ai_chat::notice_without_figures(response.history_notice);
+        !said.isEmpty() && said != history_notice_shown_ && !response.cancelled) {
+        history_notice_shown_ = said;
+        add_turn(aic::TurnRole::Notice, response.history_notice, aic::NoticeKind::Info);
+    }
+    if (cut_off) {
+        aic::Turn n;
+        n.role = aic::TurnRole::Notice;
+        n.notice = aic::NoticeKind::CutOff;
+        n.text = ai_chat::reply_end_notice(response.ended, response.stop_reason, response.output_limit);
+        n.can_continue = ai_chat::reply_can_continue(response.ended);
+        n.when = QDateTime::currentDateTime();
+        transcript_->set_live_turn(transcript_->append_turn(n)); // CONTINUE
+    }
     transcript_->scroll_to_bottom();
 
     // Only a real answer belongs in the history that is re-sent with the next question —
     // "Error: HTTP 401…" is not something the model said.
     if (response.success && !content.trimmed().isEmpty())
-        chat_history_.push_back({"assistant", content});
+        chat_history_.push_back({"assistant", answer});
 
     if (!is_open_)
         update_unread(1);

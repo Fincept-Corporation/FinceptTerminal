@@ -8,6 +8,7 @@
 #include <QString>
 #include <QStringList>
 
+#include <functional>
 #include <optional>
 
 namespace fincept::services::polymarket {
@@ -52,6 +53,7 @@ class PolymarketAdapter : public fincept::services::prediction::PredictionExchan
     void fetch_order_book(const QString& asset_id) override;
     void fetch_price_history(const QString& asset_id, const QString& interval, int fidelity) override;
     void fetch_recent_trades(const fincept::services::prediction::MarketKey& key, int limit) override;
+    void fetch_trading_fee(const fincept::services::prediction::PredictionMarket& market) override;
     void fetch_top_holders(const fincept::services::prediction::MarketKey& key, int limit) override;
     void fetch_leaderboard(int limit) override;
 
@@ -67,7 +69,6 @@ class PolymarketAdapter : public fincept::services::prediction::PredictionExchan
     void fetch_positions() override;
     void fetch_open_orders() override;
     void fetch_user_activity(int limit) override;
-    void place_order(const fincept::services::prediction::OrderRequest& req) override;
     void cancel_order(const QString& order_id) override;
     void cancel_all_for_market(const fincept::services::prediction::MarketKey& key, const QString& asset_id) override;
 
@@ -76,6 +77,12 @@ class PolymarketAdapter : public fincept::services::prediction::PredictionExchan
     /// Reload creds from SecureStorage — screens call this after the
     /// account dialog saves.
     void reload_credentials();
+
+  protected:
+    void send_order(const fincept::services::prediction::OrderRequest& req) override;
+    void find_order(const fincept::services::prediction::PendingOrder& order,
+                    std::function<void(const fincept::services::prediction::OrderLookup&)> done) override;
+    QString account_key() const override;
 
   private slots:
     // From PolymarketService
@@ -98,14 +105,16 @@ class PolymarketAdapter : public fincept::services::prediction::PredictionExchan
     void wire_ws();
     void stub_unsupported(const QString& ctx);
 
+    /// A failed command: what to tell the user, the bridge's reply (may be empty), and for place_order
+    /// whether the order had left.
+    using FailureHandler = std::function<void(const QString& message, const QJsonObject& reply, bool sending)>;
     /// Ensure we have L2 api_key/secret/passphrase cached; derive from L1
-    /// if not. Returns the creds (with api_key populated) or nullopt on
-    /// failure. `then` fires on the main thread with the creds or the
-    /// error emitted via error_occurred().
+    /// if not. `then` fires on the main thread with the creds (api_key
+    /// populated); a failure goes to `on_fail`, or without one to error_occurred().
     void ensure_api_creds(std::function<void(const fincept::services::prediction::PolymarketCredentials&)> then,
-                          const QString& ctx);
+                          const QString& ctx, FailureHandler on_fail = {});
     void run_py(const QString& command, const QJsonObject& payload, std::function<void(const QJsonObject&)> on_ok,
-                const QString& ctx);
+                const QString& ctx, FailureHandler on_fail = {});
     QJsonObject creds_to_json(const fincept::services::prediction::PolymarketCredentials& c) const;
 
     fincept::services::polymarket::PolymarketService* service_ = nullptr; // singleton ptr, not owned

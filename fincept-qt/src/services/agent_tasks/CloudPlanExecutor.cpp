@@ -104,7 +104,7 @@ struct CloudPlanExecutor::Impl final : ICloudTurnListener {
         CloudTurnRequest last_request;  ///< for the one retry
         int retries = 0;                ///< retries of the current turn
         double credits = 0;             ///< run.credits_spent at start + credits reported since
-        double assumed_credits = 0;     ///< adopted turns: charged by the server, bill never streamed
+        double assumed_credits = 0;     ///< turns the server took whose bill never streamed, at the nominal price
         bool pause_requested = false;
         bool cancel_requested = false;
         bool resumed = false;       ///< a paused / interrupted run: adopt stored answers before re-sending
@@ -148,6 +148,7 @@ struct CloudPlanExecutor::Impl final : ICloudTurnListener {
         r->session_uuid = run.session_uuid;
         r->steps = steps;
         r->credits = run.credits_spent;
+        r->assumed_credits = run.credits_unreported * kCloudTurnCredits;
         Run* raw = r.get();
         runs.emplace(run.id, std::move(r));
         return raw;
@@ -282,7 +283,8 @@ struct CloudPlanExecutor::Impl final : ICloudTurnListener {
         d["max_steps"] = cap;
         emit q->event(id, cpe_event(RunEventKind::Status, tr("Planning the task"),
                                     tr("Asking the agent for a plan of at most %1 step(s).").arg(cap), d));
-        if (!(r = find(id)) || r->ended)
+        r = find(id);
+        if (!r || r->ended)
             return;
         log(id, QStringLiteral("plan turn (at most %1 steps)").arg(cap));
         CloudTurnRequest req;
@@ -302,7 +304,8 @@ struct CloudPlanExecutor::Impl final : ICloudTurnListener {
         s.status = StepStatus::Running;
         ++s.attempts;
         emit q->step_changed(id, idx, StepStatus::Running, {});
-        if (!(r = find(id)) || r->ended)
+        r = find(id);
+        if (!r || r->ended)
             return; // cancelled meanwhile (a budget check on the step's start)
         const int n = static_cast<int>(r->steps.size());
         QJsonObject d;
@@ -310,7 +313,8 @@ struct CloudPlanExecutor::Impl final : ICloudTurnListener {
         d["turn"] = QStringLiteral("step"); // the transcript starts a new turn here
         emit q->event(id, cpe_event(RunEventKind::Status,
                                     tr("Step %1 of %2: %3").arg(idx + 1).arg(n).arg(r->steps.at(idx).title), {}, d));
-        if (!(r = find(id)) || r->ended)
+        r = find(id);
+        if (!r || r->ended)
             return;
         log(id, QStringLiteral("step %1/%2%3")
                     .arg(idx + 1)
@@ -330,7 +334,8 @@ struct CloudPlanExecutor::Impl final : ICloudTurnListener {
         QJsonObject d;
         d["turn"] = QStringLiteral("synthesis"); // the transcript starts a new turn here
         emit q->event(id, cpe_event(RunEventKind::Status, tr("Writing the final report"), {}, d));
-        if (!(r = find(id)) || r->ended)
+        r = find(id);
+        if (!r || r->ended)
             return;
         log(id, QStringLiteral("synthesis turn"));
         CloudTurnRequest req;
@@ -391,7 +396,8 @@ struct CloudPlanExecutor::Impl final : ICloudTurnListener {
         log(id, why.isEmpty() ? QStringLiteral("plan ready: %1 step(s)").arg(n)
                               : QStringLiteral("plan not readable (%1): one step").arg(why));
         emit q->plan_ready(id, steps);
-        if (!(r = find(id)) || r->ended)
+        r = find(id);
+        if (!r || r->ended)
             return;
 
         QStringList lines;
@@ -406,7 +412,8 @@ struct CloudPlanExecutor::Impl final : ICloudTurnListener {
         d["source"] = why.isEmpty() ? QStringLiteral("agent") : QStringLiteral("fallback");
         emit q->event(id, cpe_event(RunEventKind::Plan, n == 1 ? tr("Plan: 1 step") : tr("Plan: %1 steps").arg(n),
                                     lines.join(QLatin1Char('\n')), d));
-        if (!(r = find(id)) || r->ended)
+        r = find(id);
+        if (!r || r->ended)
             return;
         if (!why.isEmpty()) {
             emit q->event(id, cpe_event(RunEventKind::Note,
@@ -418,7 +425,8 @@ struct CloudPlanExecutor::Impl final : ICloudTurnListener {
                                             .arg(proposed)
                                             .arg(n)));
         }
-        if (!(r = find(id)) || r->ended)
+        r = find(id);
+        if (!r || r->ended)
             return;
         QJsonObject est;
         est["estimate_credits"] = estimate_cloud_plan_credits(n);
@@ -429,7 +437,8 @@ struct CloudPlanExecutor::Impl final : ICloudTurnListener {
                                         .arg(n)
                                         .arg(cpe_number(kCloudTurnCredits)),
                                     {}, est));
-        if (!(r = find(id)) || r->ended)
+        r = find(id);
+        if (!r || r->ended)
             return;
         after_turn(r);
     }
@@ -452,7 +461,8 @@ struct CloudPlanExecutor::Impl final : ICloudTurnListener {
                     .arg(summary.size())
                     .arg(o.adopted ? QStringLiteral(", recovered") : QString()));
         emit q->step_changed(id, idx, StepStatus::Done, summary);
-        if (!(r = find(id)) || r->ended)
+        r = find(id);
+        if (!r || r->ended)
             return;
         after_turn(r);
     }
@@ -467,7 +477,8 @@ struct CloudPlanExecutor::Impl final : ICloudTurnListener {
         if (is_step) {
             r->steps[idx].status = StepStatus::Failed;
             emit q->step_changed(id, idx, StepStatus::Failed, text);
-            if (!(r = find(id)) || r->ended)
+            r = find(id);
+            if (!r || r->ended)
                 return;
         }
         if (r->cancel_requested) {
@@ -492,7 +503,8 @@ struct CloudPlanExecutor::Impl final : ICloudTurnListener {
             const int token = ++r->retry_token;
             emit q->event(id, cpe_event(RunEventKind::Note, title,
                                         text + QLatin1Char(' ') + tr("Retrying in %1 s.").arg(delay / 1000), d));
-            if (!(r = find(id)) || r->ended)
+            r = find(id);
+            if (!r || r->ended)
                 return;
             QTimer::singleShot(delay, q, [this, id, token]() { retry(id, token); });
             return;
@@ -507,7 +519,8 @@ struct CloudPlanExecutor::Impl final : ICloudTurnListener {
             if (!o.code.isEmpty())
                 e.data["code"] = o.code;
             emit q->event(id, e);
-            if (!(r = find(id)) || r->ended)
+            r = find(id);
+            if (!r || r->ended)
                 return;
         }
         QString error;
@@ -539,7 +552,8 @@ struct CloudPlanExecutor::Impl final : ICloudTurnListener {
             s.status = StepStatus::Running;
             ++s.attempts;
             emit q->step_changed(id, r->step, StepStatus::Running, {});
-            if (!(r = find(id)) || r->ended)
+            r = find(id);
+            if (!r || r->ended)
                 return;
         }
         log(id, QStringLiteral("retrying the failed turn"));
@@ -583,7 +597,8 @@ struct CloudPlanExecutor::Impl final : ICloudTurnListener {
         RunEvent e = cpe_event(RunEventKind::Status, tr("Budget reached — stopping before the next turn"), reason);
         e.is_error = true;
         emit q->event(id, e);
-        if (!(r = find(id)) || r->ended)
+        r = find(id);
+        if (!r || r->ended)
             return;
         end_run(r, RunStatus::BudgetStopped, partial_results(r), reason);
     }
@@ -613,8 +628,19 @@ struct CloudPlanExecutor::Impl final : ICloudTurnListener {
     // ── ICloudTurnListener ───────────────────────────────────────────────────
 
     void cloud_turn_event(const QString& run_id, const RunEvent& e) override {
-        if (find(run_id))
-            emit q->event(run_id, e);
+        Run* r = find(run_id);
+        if (!r)
+            return;
+        if (e.kind == RunEventKind::Usage && e.data.value(QStringLiteral("credits_unreported")).toBool())
+            r->assumed_credits += kCloudTurnCredits; // for the budget only; usage() reports what streamed
+        emit q->event(run_id, e);
+        r = find(run_id);
+        if (!e.data.value(QStringLiteral("resending")).toBool() || !r || r->ended)
+            return;
+        // A resumed turn is about to be paid for a second time: only within the budget.
+        const QString blocked = budget_block(r, false);
+        if (!blocked.isEmpty())
+            budget_stop(r, blocked); // releases the turn, which then sends nothing
     }
 
     void cloud_turn_text(const QString& run_id, int step, const QString& chunk) override {
@@ -638,8 +664,6 @@ struct CloudPlanExecutor::Impl final : ICloudTurnListener {
         if (!r || r->ended || !r->turn_live)
             return;
         r->turn_live = false;
-        if (o.adopted)
-            r->assumed_credits += kCloudTurnCredits; // for the budget only; usage() reports what streamed
         switch (o.kind) {
             case CloudTurnOutcome::Kind::Answered:
                 if (o.question && o.resumable) {
@@ -726,7 +750,8 @@ void CloudPlanExecutor::start(const TaskRun& run, const QVector<RunStep>& steps)
                                      .arg(cap)
                                      .arg(cpe_number(kCloudTurnCredits)),
                                  {}, est));
-        if (!(r = d_->find(id)) || r->ended)
+        r = d_->find(id);
+        if (!r || r->ended)
             return;
     }
 
@@ -747,7 +772,8 @@ void CloudPlanExecutor::start(const TaskRun& run, const QVector<RunStep>& steps)
             e.is_error = true;
             e.data["code"] = QStringLiteral("session_create");
             emit event(id, e);
-            if ((rr = d_->find(id)) && !rr->ended)
+            rr = d_->find(id);
+            if (rr && !rr->ended)
                 d_->end_run(rr, RunStatus::Failed, {}, text);
             return;
         }

@@ -10,6 +10,8 @@
 #include "core/events/EventBus.h"
 #include "core/instrument/Instrument.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
+#include "core/market/MarketSessions.h"
 #include "datahub/DataHub.h"
 #include "screens/algo_trading/AlgoDeployDialog.h"
 #include "screens/algo_trading/AlgoTabKit.h"
@@ -20,6 +22,7 @@
 #include "services/algo_trading/AlgoRuleLogic.h"
 #include "services/algo_trading/AlgoTradingService.h"
 #include "services/instruments/InstrumentResolver.h"
+#include "services/options/ChainMath.h"
 #include "services/options/OptionChainService.h"
 #include "services/options/StrategyAnalytics.h"
 #include "trading/AccountManager.h"
@@ -41,6 +44,7 @@
 #include <QCoreApplication>
 #include <QDate>
 #include <QDateEdit>
+#include <QDateTime>
 #include <QFontMetrics>
 #include <QFrame>
 #include <QFutureWatcher>
@@ -63,6 +67,7 @@
 #include <QSignalBlocker>
 #include <QSplitter>
 #include <QStandardItemModel>
+#include <QTimeZone>
 #include <QTimer>
 #include <QUuid>
 #include <QVBoxLayout>
@@ -194,24 +199,10 @@ QString sbp_definition_key(const services::algo::AlgoStrategy& s) {
     return QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact));
 }
 
-/// The symbol a brand-new draft is first backtested on: a broad, liquid fund of the
-/// market the user's number-format locale points to (Yahoo tickers the native
-/// engine resolves to a venue and currency), else SPY.
+/// The symbol a brand-new draft is first backtested on: the broad, liquid fund on the index of
+/// the user's own market (a Yahoo ticker the native engine resolves to a venue and currency).
 QString sbp_default_backtest_symbol() {
-    const QString cc =
-        QLocale::territoryToCode(fincept::ui::formatting::FormatSettings::instance().locale().territory());
-    struct Row {
-        const char* territory;
-        const char* symbol;
-    };
-    static constexpr Row kRows[] = {
-        {"IN", "NIFTYBEES.NS"}, {"GB", "ISF.L"},  {"DE", "EXS1.DE"}, {"JP", "1321.T"}, {"HK", "2800.HK"},
-        {"CA", "XIU.TO"},       {"AU", "STW.AX"},
-    };
-    for (const auto& r : kRows)
-        if (cc == QLatin1String(r.territory))
-            return QString::fromLatin1(r.symbol);
-    return QStringLiteral("SPY");
+    return core::market::home_benchmark_symbol();
 }
 
 /// The summary kept as a strategy's last backtest, stamped with when the result on
@@ -226,8 +217,8 @@ QJsonObject sbp_report_summary(const ui::algo::BacktestReportPanel* panel) {
 // Remembered results live in the draft (screen state, cache.db): a few drafts, a few MB.
 // A result larger than one entry's budget is not remembered (the draft runs again on reopen).
 constexpr int kSbpMemoryMaxEntries = 4;
-constexpr qsizetype kSbpMemoryMaxPayloadChars = 3 * 1024 * 1024;
-constexpr qsizetype kSbpMemoryMaxTotalChars = 6 * 1024 * 1024;
+constexpr qsizetype kSbpMemoryMaxPayloadChars = 3LL * 1024 * 1024;
+constexpr qsizetype kSbpMemoryMaxTotalChars = 6LL * 1024 * 1024;
 
 /// Keeps the newest entries (by ran_at) within the entry and size budgets.
 void sbp_trim_backtest_memory(QVariantMap& memory) {
@@ -248,6 +239,12 @@ void sbp_trim_backtest_memory(QVariantMap& memory) {
         total += size;
         ++kept;
     }
+}
+
+// Today where the contracts trade, so that the preview's expiry is the deployment's.
+QDate sbp_exchange_today() {
+    const auto* venue = core::market::venue_by_code(QStringLiteral("NFO"));
+    return venue ? core::market::trading_date(*venue, QDateTime::currentDateTimeUtc()) : QDate::currentDate();
 }
 
 QLabel* sbp_caption(const QString& text, QWidget* parent) {
@@ -842,11 +839,11 @@ QString StrategyBuilderPanel::expiry_rule_label() const {
     else
         label = tr("nearest expiry");
     if (m != QLatin1String("ABSOLUTE") && underlying_combo_) {
-        const QString now = fincept::algo::fno::resolve_expiry(
-            m, expiry_value(),
-            fincept::services::options::OptionChainService::instance().list_expiries(fno_broker_id(),
-                                                                                      underlying_combo_->currentText()),
-            QDate::currentDate());
+        const QString now =
+            fincept::algo::fno::resolve_expiry(m, expiry_value(),
+                                               fincept::services::options::OptionChainService::instance().list_expiries(
+                                                   fno_broker_id(), underlying_combo_->currentText()),
+                                               sbp_exchange_today());
         if (!now.isEmpty())
             label += tr(" (today: %1)").arg(now);
     }
@@ -907,8 +904,8 @@ void StrategyBuilderPanel::ensure_preview_chain() {
     auto& svc = fincept::services::options::OptionChainService::instance();
     const QString broker = fno_broker_id();
     const QString underlying = underlying_combo_->currentText();
-    const QString expiry = fincept::algo::fno::resolve_expiry(expiry_mode(), expiry_value(),
-                                                              svc.list_expiries(broker, underlying), QDate::currentDate());
+    const QString expiry = fincept::algo::fno::resolve_expiry(
+        expiry_mode(), expiry_value(), svc.list_expiries(broker, underlying), sbp_exchange_today());
     preview_broker_ = broker;
     preview_underlying_ = underlying;
     preview_expiry_ = expiry;
@@ -959,6 +956,12 @@ void StrategyBuilderPanel::refresh_fno_preview() {
     // the service-wide last publish.
     const auto& chain = preview_chain_;
     const auto legs = leg_editor_->legs();
+    // The engine trades all legs or none: the payoff of those that do resolve would show a
+    // position nobody gets, a sold option without its hedge for one.
+    QString refused;
+    const bool tradable =
+        !legs.isEmpty() && !chain.rows.isEmpty() &&
+        !fincept::algo::fno::resolve_entry_legs(chain, fincept::algo::fno::fno_legs_to_json(legs), &refused).isEmpty();
     if (fno_preview_note_) {
         QString note;
         const QString underlying = underlying_combo_ ? underlying_combo_->currentText() : QString();
@@ -970,10 +973,13 @@ void StrategyBuilderPanel::refresh_fno_preview() {
             note = tr("Loading %1 %2 option chain…").arg(underlying, preview_expiry_);
         else if (legs.isEmpty())
             note = tr("Add a leg to see the payoff (%1 %2).").arg(underlying, preview_expiry_);
+        else if (!tradable)
+            note = tr("These legs cannot be traded with the %1 %2 option chain as it is now: %3.")
+                       .arg(underlying, preview_expiry_, refused);
         fno_preview_note_->setText(note);
         fno_preview_note_->setVisible(!note.isEmpty());
     }
-    if (legs.isEmpty() || chain.rows.isEmpty()) {
+    if (!tradable) {
         analytics_ribbon_->clear();
         payoff_chart_->clear_payoff();
         return;
@@ -981,15 +987,20 @@ void StrategyBuilderPanel::refresh_fno_preview() {
     fincept::services::options::Strategy s = fincept::algo::fno::build_preview_strategy(legs, chain);
     an::PayoffComputeOptions opts;
     opts.current_spot = chain.spot;
+    opts.risk_free_rate =
+        fincept::services::options::OptionChainService::instance().risk_free_rate_for(chain.broker_id);
+    opts.fallback_iv = fincept::services::options::chain_math::atm_iv(chain);
+    opts.venue = fincept::screens::fno::fno_expiry_venue(chain.broker_id);
+    if (chain.timestamp_ms > 0) // in the evening the chain still holds the closing prices
+        opts.now = QDateTime::fromMSecsSinceEpoch(chain.timestamp_ms, QTimeZone::UTC);
     const auto curve = an::compute_payoff(s, opts);
-    const auto bes = an::compute_breakevens(curve);
     const auto a = an::compute_all(s, chain, opts);
     // Premiums, P&L and margin are in the chain's currency, by its source (the F&O
     // screen's rule). Both widgets ignore an unchanged currency.
     const QString chain_ccy = fincept::screens::fno::fno_chain_ccy(chain.broker_id);
     payoff_chart_->set_currency(chain_ccy);
     analytics_ribbon_->set_currency(chain_ccy);
-    payoff_chart_->set_payoff(curve, chain.spot, bes);
+    payoff_chart_->set_payoff(curve, chain.spot, a.breakevens);
     analytics_ribbon_->update_from(s, a);
 }
 
@@ -1169,7 +1180,8 @@ void StrategyBuilderPanel::start_backtest(bool automatic) {
     // No implicit default symbol for a click (the default run picks one for an empty draft).
     const QString symbol = symbol_text();
     if (symbol.isEmpty()) {
-        show_validation(tr("INSTRUMENT: pick a symbol to backtest (e.g. AAPL, RELIANCE.NS, VOD.L, BTC-USD)."));
+        show_validation(core::market::with_home_symbols(
+            tr("INSTRUMENT: pick a symbol to backtest (e.g. AAPL, RELIANCE.NS, VOD.L, BTC-USD).")));
         notify(tr("Cannot run: pick an instrument."), static_cast<int>(SbpSB::Tone::Danger));
         symbol_box_->focus_and_select();
         if (automatic)
@@ -1529,8 +1541,11 @@ void StrategyBuilderPanel::on_deploy() {
         dialog->deleteLater();
         return;
     }
-    auto deployment = dialog->deployment();
+    const auto deployments = dialog->deployments();
     dialog->deleteLater(); // nothing below reads the dialog again
+    if (deployments.isEmpty())
+        return;
+    const auto deployment = deployments.first(); // the rules are checked at the first symbol's price
 
     // Sanity check (non-blocking, bounded): warn if a rule can't fire at the current price.
     deploy_guard.armed = false; // the continuation owns the release from here
@@ -1548,7 +1563,7 @@ void StrategyBuilderPanel::on_deploy() {
     QPointer<StrategyBuilderPanel> self = this;
     fetch_quote_ltp_async(
         deployment.broker_id, deployment.broker_account_id, deployment.symbol, 2500, this,
-        [self, strat, deployment](double cur_price) {
+        [self, strat, deployment, deployments](double cur_price) {
             if (!self)
                 return;
             ReleaseGate release_gate{self};
@@ -1572,30 +1587,11 @@ void StrategyBuilderPanel::on_deploy() {
                 }
             }
 
-            // Confirm before deploying an exact duplicate of an already-running setup.
-            if (algo_ns::AlgoEngine::instance().has_active_duplicate(deployment.strategy_id, deployment.symbol,
-                                                                     deployment.mode, deployment.entry_side)) {
-                const auto btn =
-                    QMessageBox::question(self.data(), tr("Already deployed"),
-                                          tr("An identical deployment is already running:\n\n%1 · %2 · %3 · %4\n\n"
-                                             "Deploy another copy anyway?")
-                                              .arg(deployment.strategy_name, deployment.symbol,
-                                                   deployment.mode.toUpper(), deployment.entry_side),
-                                          QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
-                if (!self || btn != QMessageBox::Yes)
-                    return;
-            }
-
             services::algo::AlgoTradingService::instance().save_strategy(strat);
 
-            LOG_INFO("AlgoTrading", QString("Deploy requested: id=%1 strategy='%2' symbol=%3 mode=%4 backend=%5 "
-                                            "broker=%6 acct=%7 qty=%8")
-                                        .arg(deployment.id, strat.name, deployment.symbol, deployment.mode,
-                                             deployment.backend, deployment.broker_id, deployment.broker_account_id)
-                                        .arg(deployment.quantity));
-
-            // Persists the row, then starts the runner. Feedback is the jump to the Dashboard.
-            algo_ns::AlgoEngine::instance().start_deployment(deployment, strat);
+            // Persists the rows, then starts the runners. Feedback is the jump to the Dashboard.
+            if (AlgoDeployDialog::start_deployments(self.data(), deployments, strat) == 0 || !self)
+                return;
             emit self->deployed();
         });
 }

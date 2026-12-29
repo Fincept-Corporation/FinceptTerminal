@@ -20,7 +20,7 @@ static constexpr const char* kEcbSourceId = "ecb";
 static constexpr const char* kEcbColor = "#2563EB"; // ECB blue
 
 // Series: display name -> {command, arg, result key} + what the numbers ARE (the ECB series key
-// decides it: EXR …SP00.A = daily reference rate, ICP …N…ANR = annual rate of change, not seasonally
+// decides it: EXR …SP00.A = daily reference rate, HICP …N…ANR = annual rate of change, not seasonally
 // adjusted; BSI …Y…M10/M20/M30 = outstanding stocks, EUR millions, working-day & seasonally adjusted).
 struct EcbSeries {
     QString label;
@@ -75,7 +75,7 @@ void EcbPanel::build_controls(QHBoxLayout* thl) {
 
     series_combo_ = new QComboBox;
     for (const auto& s : kEcbSeries)
-        series_combo_->addItem(s.label, s.command + "|" + s.arg);
+        add_choice(series_combo_, s.label, s.command + "|" + s.arg);
     series_combo_->setMinimumHeight(26);
     series_combo_->setMinimumWidth(220);
 
@@ -87,7 +87,7 @@ void EcbPanel::on_fetch() {
     const int idx = series_combo_->currentIndex();
     const auto& series = kEcbSeries[idx];
 
-    show_loading(tr("Fetching ECB data: %1…").arg(series.label));
+    show_loading(tr("Fetching ECB data: %1…").arg(shown_text(series.label)));
 
     // EconomicsService::execute() already prepends `command` to the argv, so
     // args must carry ONLY the extra positional arguments. Repeating the
@@ -149,7 +149,7 @@ void EcbPanel::on_result(const QString& request_id, const services::EconomicsRes
     }
 
     if (obs.isEmpty()) {
-        show_error(tr("No observations returned for %1").arg(series.label));
+        show_error(tr("No observations returned for %1").arg(shown_text(series.label)));
         return;
     }
 

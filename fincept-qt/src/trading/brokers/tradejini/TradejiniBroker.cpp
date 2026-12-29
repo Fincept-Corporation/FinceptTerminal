@@ -1,714 +1,839 @@
+// TradejiniBroker — Tradejini's API, https://developer.tradejini.com/docs
+//
+// BrokerCredentials: api_key of the app, api_secret = the account's password, access_token = the
+// session of 24 hours, additional_data = JSON {token_expires_at, totp: the authenticator's secret, if given}.
+
 #include "trading/brokers/tradejini/TradejiniBroker.h"
-#include "trading/brokers/BrokerModifyFields.h"
 
+#include "core/logging/Logger.h"
+#include "trading/brokers/BrokerClientOrderId.h"
 #include "trading/brokers/BrokerHttp.h"
+#include "trading/brokers/BrokerListing.h"
 #include "trading/brokers/BrokerTokenUtil.h"
+#include "trading/brokers/LostAnswer.h"
+#include "trading/brokers/MarketProtection.h"
+#include "trading/brokers/TotpEntry.h"
+#include "trading/brokers/angelone/BrokerBars.h"
 
-#include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QUrlQuery>
+#include <QJsonObject>
+#include <QMutexLocker>
+#include <QThread>
+#include <QUrl>
 
 #include <algorithm>
 
 namespace fincept::trading {
+namespace {
 
-static constexpr const char* BASE = "https://api.tradejini.com/v2";
+constexpr const char* kTradejiniTag = "TradejiniBroker";
+const QString kTradejiniId = QStringLiteral("tradejini");
+const QString kTradejiniName = QStringLiteral("Tradejini");
+const QString kTradejiniOrders = QStringLiteral("/api/oms/orders?symDetails=true");
+const QString kTradejiniTriggers = QStringLiteral("/api/oms/orders/gtt");
+constexpr int kTradejiniDaysPerRequest = 30;
 
-static int64_t now_ts() {
-    return QDateTime::currentSecsSinceEpoch();
+QString tradejini_text(const QJsonObject& row, const char* key) {
+    return row.value(QLatin1String(key)).toVariant().toString().trimmed();
 }
 
-// Pick the first present key from an object and return it as a QJsonValue.
-static QJsonValue tj_first(const QJsonObject& o, const QString& a, const QString& b) {
-    return o.contains(a) ? o.value(a) : o.value(b);
+double tradejini_num(const QJsonObject& row, const char* key) {
+    return tradejini_text(row, key).toDouble();
 }
 
-// ---------- Static helpers ----------
-
-QString TradejiniBroker::bearer(const BrokerCredentials& creds) {
-    // Header format: "Bearer <api_key>:<access_token>".
-    return QString("Bearer %1:%2").arg(creds.api_key, creds.access_token);
+// QUrlQuery leaves a "+" as it is, which a server reads as a space. Passwords have them.
+QByteArray tradejini_form(const QMap<QString, QString>& fields) {
+    QByteArrayList pairs;
+    for (auto it = fields.begin(); it != fields.end(); ++it)
+        pairs << it.key().toLatin1() + '=' + QUrl::toPercentEncoding(it.value());
+    return pairs.join('&');
 }
 
-const BrokerEnumMap<QString>& TradejiniBroker::tj_enum_map() {
-    static const auto m = [] {
-        BrokerEnumMap<QString> x;
-        x.set(OrderType::Market, "market");
-        x.set(OrderType::Limit, "limit");
-        x.set(OrderType::StopLoss, "stopmarket"); // SL-M
-        x.set(OrderType::StopLossLimit, "stoplimit");
-        x.set(ProductType::Intraday, "intraday");
-        x.set(ProductType::Delivery, "delivery");
-        x.set(ProductType::Margin, "normal");
-        return x;
-    }();
-    return m;
+QString tradejini_query(const char* path, const QMap<QString, QString>& fields) {
+    return QLatin1String(path) + QLatin1Char('?') + QString::fromLatin1(tradejini_form(fields));
 }
 
-QString TradejiniBroker::tj_status(const QString& s) {
-    QString sl = s.toLower();
-    if (sl == "complete" || sl == "completed" || sl == "executed" || sl == "filled" || sl == "traded")
-        return "filled";
-    if (sl == "open" || sl == "pending" || sl == "trigger pending" || sl == "modified")
-        return "open";
-    if (sl == "cancelled" || sl == "canceled")
-        return "cancelled";
-    if (sl == "rejected")
-        return "rejected";
-    return "open";
-}
-
-bool TradejiniBroker::is_token_expired(const BrokerHttpResponse& resp) {
-    if (resp.status_code == 401 || resp.status_code == 403)
-        return true;
-    QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    if (!doc.isObject())
-        return false;
-    QJsonObject obj = doc.object();
-    QString msg = obj.value("message").toString().toLower();
-    if (msg.isEmpty() && obj.value("d").isObject())
-        msg = obj.value("d").toObject().value("msg").toString().toLower();
-    return msg.contains("unauthorized") || msg.contains("invalid token") || msg.contains("session") ||
-           msg.contains("expired") || msg.contains("token");
-}
-
-QString TradejiniBroker::checked_error(const BrokerHttpResponse& resp, const QString& fallback) {
-    if (is_token_expired(resp))
-        return "[TOKEN_EXPIRED] Session expired, please re-login";
-    if (!resp.success && resp.status_code == 0)
-        return resp.error.isEmpty() ? fallback : resp.error;
-    QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    if (doc.isObject()) {
-        QJsonObject obj = doc.object();
-        QString msg = obj.value("message").toString();
-        if (msg.isEmpty() && obj.value("d").isObject())
-            msg = obj.value("d").toObject().value("msg").toString();
-        if (!msg.isEmpty())
-            return msg;
+QString tradejini_reason(const BrokerHttpResponse& resp) {
+    switch (resp.status_code) { // its own words are "Unauthorized" and "Forbidden"
+        case 401:
+            return "Tradejini: the session has ended, or your internet address is not the one registered with your app "
+                   "at developer.tradejini.com.";
+        case 403:
+            return "Tradejini does not allow this. Is your internet address registered with your app at "
+                   "developer.tradejini.com?";
+        case 429:
+            return kTradejiniName + ": too many requests at once. Try again in a minute.";
+        default:
+            break;
     }
-    return fallback;
+    for (const QString& text :
+         {tradejini_text(resp.json, "msg"), tradejini_text(resp.json.value("d").toObject(), "msg")}) {
+        if (!text.isEmpty())
+            return text;
+    }
+    return resp.error.isEmpty() ? kTradejiniName + " gave no readable answer: outcome unknown." : resp.error;
 }
 
-// ---------- Auth headers ----------
+// Whatever is asked next fails alike: it is not about the one instrument.
+bool tradejini_ask_no_more(const QString& error) {
+    return error.startsWith(QLatin1String("[TOKEN_EXPIRED]")) || error.contains(QLatin1String("too many requests")) ||
+           answer_lost(error);
+}
+
+bool tradejini_is_contract(const Instrument& listing) {
+    return listing.instrument_type == InstrumentType::FUT || listing.instrument_type == InstrumentType::CE ||
+           listing.instrument_type == InstrumentType::PE;
+}
+
+// What a row of one of its books is about.
+struct TradejiniSubject {
+    QString symbol;
+    QString exchange;
+    double lot = 1; // its books count commodities in lots
+};
+
+TradejiniSubject tradejini_subject(const QJsonObject& row) {
+    const QString id = tradejini_text(row, "symId");
+    if (const auto listing = broker_listing(id, {}, kTradejiniId))
+        return {listing->symbol, listing->exchange,
+                listing->exchange == QLatin1String("MCX") ? static_cast<double>(listing->lot_size) : 1.0};
+    const QJsonObject sym = row.value("sym").toObject(); // no longer in the list
+    const QString symbol = tradejini_text(sym, "tradSymbol");
+    return {symbol.isEmpty() ? id : symbol, app_exchange(tradejini_text(sym, "exchange")),
+            tradejini_text(sym, "exchange") == QLatin1String("MCX") ? std::max(1.0, tradejini_num(sym, "lot")) : 1.0};
+}
+
+QString tradejini_iso_time(const QString& text) {
+    return ist_iso_time(text, QStringLiteral("dd-MM-yyyy HH:mm:ss"));
+}
+
+QString tradejini_product(ProductType product) {
+    return product == ProductType::Delivery ? QStringLiteral("delivery")
+           : product == ProductType::Margin ? QStringLiteral("normal")
+                                            : QStringLiteral("intraday");
+}
+
+QString tradejini_product_name(const QString& word) {
+    static const QHash<QString, QString> kNames{
+        {"delivery", "CNC"}, {"intraday", "MIS"}, {"normal", "NRML"}, {"cover", "CO"}, {"bracket", "BO"}};
+    return kNames.value(word, word);
+}
+
+// Why Tradejini trades no such thing here; empty when it does.
+QString tradejini_trade_problem(const Instrument& listing, ProductType product) {
+    if (listing.instrument_type == InstrumentType::INDEX)
+        return listing.symbol + QStringLiteral(" is an index. Trade its futures or options.");
+    if (product != ProductType::Intraday && product != ProductType::Delivery && product != ProductType::Margin)
+        return QStringLiteral("Tradejini takes MIS, CNC and NRML orders here, but no MTF, bracket or cover orders.");
+    if (product == ProductType::Delivery && tradejini_is_contract(listing))
+        return QStringLiteral("Derivatives are traded as Intraday (MIS) or Margin (NRML).");
+    if (product == ProductType::Margin && !tradejini_is_contract(listing))
+        return QStringLiteral("Margin (NRML) is for futures and options. Shares are Delivery (CNC) or Intraday (MIS).");
+    // Its order call wants units, its position book counts lots: the wrong one is an order of 100 lots.
+    if (listing.exchange == QLatin1String("MCX") && listing.lot_size > 1)
+        return QStringLiteral("Tradejini does not say clearly whether its orders count %1 in lots or in units, and the "
+                              "wrong one would be a far bigger order. Trade it in CubePlus.")
+            .arg(listing.symbol);
+    return {};
+}
+
+// The type, the quantity and the prices of an order.
+QMap<QString, QString> tradejini_terms(const Instrument& listing, OrderType type, double quantity, double price,
+                                       double stop_price) {
+    const bool stop = type == OrderType::StopLoss || type == OrderType::StopLossLimit;
+    const bool limit = type == OrderType::Limit || type == OrderType::StopLossLimit;
+    QMap<QString, QString> terms{{"symId", listing.brsymbol},
+                                 {"qty", QString::number(qRound64(quantity))},
+                                 {"type", stop ? (limit ? "stoplimit" : "stopmarket") : (limit ? "limit" : "market")}};
+    if (limit)
+        terms["limitPrice"] = tick_price_text(price, listing.tick_size);
+    else
+        terms["mktProt"] = "2"; // per cent beyond the last price: how far a market order may go
+    if (stop)
+        terms["trigPrice"] = tick_price_text(stop_price, listing.tick_size);
+    return terms;
+}
+
+QString tradejini_order_state(const QJsonObject& order) {
+    const QString state = order_state(tradejini_text(order, "status"));
+    if (order_is_done(state))
+        return state;
+    if (tradejini_num(order, "fillQty") > 0)
+        return QStringLiteral("partial");
+    const bool waits = order.value("amo").toVariant().toBool() && tradejini_text(order, "exchOrderId").isEmpty();
+    return waits ? QStringLiteral("pending") : state;
+}
+
+} // namespace
 
 QMap<QString, QString> TradejiniBroker::auth_headers(const BrokerCredentials& creds) const {
-    return {{"Authorization", bearer(creds)}};
+    return {{"Authorization", "Bearer " + creds.api_key + ':' + creds.access_token}};
 }
 
-// ---------- exchange_token ----------
-// ApiKey    = api_key (bearer prefix / app secret)
-// ApiSecret = password
-// AuthCode  = totp
-// POST /api-gw/oauth/individual-token-v2  (Bearer <api_key>, form: password, twoFa, twoFaTyp=totp)
+ApiResponse<QJsonValue> TradejiniBroker::ask(const BrokerCredentials& creds, const char* method, const QString& path,
+                                             const QByteArray& body, const QString& kind) const {
+    const auto send = [&] {
+        return BrokerHttp::instance().send(QLatin1String(method), QLatin1String(base_url()) + path, body,
+                                           body.isEmpty() ? QString() : kind, auth_headers(creds));
+    };
+    BrokerHttpResponse resp = send();
+    for (int pause = 1; pause <= 2 && resp.status_code == 429; ++pause) { // turned away, not carried out
+        QThread::sleep(pause);
+        resp = send();
+    }
+    const QString state = tradejini_text(resp.json, "s");
+    if (state == QLatin1String("no-data"))
+        return {true, QJsonValue()};
+    if (resp.success && state == QLatin1String("ok"))
+        return {true, resp.json.value("d")};
+    const QString reason = tradejini_reason(resp);
+    return {false, std::nullopt, resp.status_code == 401 ? "[TOKEN_EXPIRED] " + reason : http_failure(resp, reason)};
+}
+
+ApiResponse<QJsonArray> TradejiniBroker::rows(const BrokerCredentials& creds, const QString& path) const {
+    const auto answer = ask(creds, "GET", path);
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
+    return {true, answer.data->toArray()};
+}
+
+ApiResponse<QJsonObject> TradejiniBroker::entry(const BrokerCredentials& creds, const QString& path,
+                                                const QString& order_id) const {
+    const auto book = rows(creds, path);
+    if (!book.success)
+        return {false, std::nullopt, book.error};
+    for (const QJsonValue& row : *book.data) {
+        if (tradejini_text(row.toObject(), "orderId") == order_id)
+            return {true, row.toObject()};
+    }
+    return {false, std::nullopt,
+            path == kTradejiniTriggers ? "Tradejini has no trigger order " + order_id + " waiting."
+                                       : "Tradejini has no order " + order_id + " today."};
+}
+
+// ── Session ─────────────────────────────────────────────────────────────────
 
 TokenExchangeResponse TradejiniBroker::exchange_token(const QString& api_key, const QString& api_secret,
                                                       const QString& auth_code) {
-    if (api_key.isEmpty() || api_secret.isEmpty() || auth_code.isEmpty())
-        return {.success = false, .error = "Tradejini login: api_key, password and TOTP are required"};
-
-    QMap<QString, QString> params;
-    params["password"] = api_secret;
-    params["twoFa"] = auth_code.trimmed();
-    params["twoFaTyp"] = "totp";
-
-    auto& http = BrokerHttp::instance();
-    auto resp = http.post_form(QString("%1/api-gw/oauth/individual-token-v2").arg(BASE), params,
-                               {{"Authorization", QString("Bearer %1").arg(api_key)}});
-
-    if (!resp.success && resp.status_code == 0)
-        return {.success = false, .error = "Login failed: " + resp.error};
-
-    QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    if (!doc.isObject())
-        return {.success = false, .error = "Login: invalid response"};
-
-    QJsonObject obj = doc.object();
-    QString token = obj.value("access_token").toString();
-    if (token.isEmpty())
-        return {.success = false, .error = obj.value("message").toString("Login failed: no access token")};
-
-    // Tradejini tokens expire at the daily reset; the TOTP is a one-time code we
-    // can't replay, so detect-only. Startup hint.
-    const QString extra = with_token_expiry({}, next_ist_flush_epoch(6, 0));
-    return {.success = true, .access_token = token, .additional_data = extra};
+    const TotpEntry totp = totp_entry(auth_code);
+    if (totp.code.isEmpty())
+        return {.success = false,
+                .error = "Enter the six digits your authenticator app shows now, or the secret it was set up with."};
+    const auto resp = BrokerHttp::instance().send(
+        "POST", QLatin1String(base_url()) + "/api-gw/oauth/individual-token-v2",
+        tradejini_form({{"password", api_secret}, {"twoFa", totp.code}, {"twoFaTyp", "totp"}}),
+        "application/x-www-form-urlencoded", {{"Authorization", "Bearer " + api_key.trimmed()}});
+    const QString token = tradejini_text(resp.json, "access_token");
+    if (token.isEmpty()) {
+        const QString reason =
+            resp.status_code == 401
+                ? QStringLiteral("Tradejini did not accept the API key, the password or the code, or "
+                                 "your internet address is not registered with your app.")
+                : tradejini_reason(resp);
+        LOG_ERROR(kTradejiniTag, logf("Broker sign-in failed", {{"broker", kTradejiniId}, {"error", reason}}));
+        return {.success = false, .error = reason};
+    }
+    LOG_INFO(kTradejiniTag, logf("Broker sign-in succeeded", {{"broker", kTradejiniId}}));
+    const double seconds = tradejini_num(resp.json, "expires_in");
+    const QJsonObject extra = totp.from_secret ? QJsonObject{{"totp", auth_code.trimmed()}} : QJsonObject();
+    return {.success = true,
+            .access_token = token,
+            .additional_data = with_token_expiry(QString::fromUtf8(QJsonDocument(extra).toJson(QJsonDocument::Compact)),
+                                                 rolling_expiry_epoch(seconds > 0 ? seconds / 3600.0 : 24.0))};
 }
 
-// ---------- place_order ----------
-// POST /oms/place-order  (form-urlencoded)
+TokenExchangeResponse TradejiniBroker::refresh_session(const BrokerCredentials& creds) {
+    const QString secret = tradejini_text(QJsonDocument::fromJson(creds.additional_data.toUtf8()).object(), "totp");
+    if (secret.isEmpty())
+        return {.success = false, .error = "Tradejini's sessions last a day. Sign in with a new code."};
+    return exchange_token(creds.api_key, creds.api_secret, secret);
+}
+
+// ── Orders ──────────────────────────────────────────────────────────────────
 
 OrderPlaceResponse TradejiniBroker::place_order(const BrokerCredentials& creds, const UnifiedOrder& order) {
-    const QString order_type = tj_enum_map().order_type_or(order.order_type, "market");
-
-    QMap<QString, QString> params;
-    params["symId"] = order.symbol; // broker symbol id, e.g. "RELIANCE-EQ" / token id
-    params["qty"] = QString::number(static_cast<int>(order.quantity));
-    params["side"] = (order.side == OrderSide::Buy) ? "buy" : "sell";
-    params["type"] = order_type;
-    params["product"] = tj_enum_map().product_or(order.product_type, "intraday");
-    params["validity"] = (order.validity.compare("IOC", Qt::CaseInsensitive) == 0) ? "ioc" : "day";
-
-    if (order_type == "limit" || order_type == "stoplimit")
-        params["limitPrice"] = QString::number(order.price, 'f', 2);
-    if (order_type == "stoplimit" || order_type == "stopmarket")
-        params["trigPrice"] = QString::number(order.stop_price, 'f', 2);
-    if (order_type == "market" || order_type == "stopmarket")
-        params["mktProt"] = "2";
-
-    auto& http = BrokerHttp::instance();
-    auto resp = http.post_form(QString("%1/oms/place-order").arg(BASE), params, {{"Authorization", bearer(creds)}});
-
-    if (!resp.success && resp.status_code == 0)
-        return {false, "", checked_error(resp, "place_order failed")};
-
-    QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    if (!doc.isObject())
-        return {false, "", "place_order: invalid response"};
-
-    QJsonObject obj = doc.object();
-    if (obj.value("s").toString() != "ok")
-        return {false, "", checked_error(resp, "place_order failed")};
-
-    // orderId may be a string or a number — toVariant().toString() handles both.
-    QString order_id = obj.value("d").toObject().value("orderId").toVariant().toString();
-    if (order_id.isEmpty())
-        return {false, "", "place_order: no orderId in response"};
-    return {true, order_id, ""};
-}
-
-// ---------- modify_order ----------
-// PUT /api/oms/modify-order  (form-urlencoded)
-
-ApiResponse<QJsonObject> TradejiniBroker::modify_order(const BrokerCredentials& creds, const QString& order_id,
-                                                       const QJsonObject& mods) {
-    int64_t ts = now_ts();
-
-    // Tradejini's modify endpoint is a full replace, not a patch: every field
-    // below overwrites the resting order. All of them are caller-owned and each
-    // used to fall back to a hard-coded default, so a caller that sent only
-    // {quantity, price} silently rewrote the rest. The worst case was `side`,
-    // which defaulted to "buy": modifying the price of a resting SELL or
-    // stop-loss converted it into a BUY, turning an exit into a new long entry.
-    // Never transmit a guess for a caller-owned field.
-    static const QStringList required_keys = {"side", "symbol", "orderType"};
-    for (const QString& key : required_keys) {
-        if (mods.value(key).toString().trimmed().isEmpty())
-            return {false, std::nullopt, QString("Cannot modify: order %1 unknown").arg(key), ts};
-    }
-
-    // Tradejini's wire form is "buy"/"sell"; accept the short forms too, and
-    // reject anything else rather than guessing a direction.
-    const QString side_in = mods.value("side").toString().trimmed().toLower();
-    QString tj_side;
-    if (side_in == "b" || side_in == "buy")
-        tj_side = "buy";
-    else if (side_in == "s" || side_in == "sell")
-        tj_side = "sell";
-    else
-        return {false, std::nullopt, QString("Cannot modify: unrecognised order side '%1'").arg(side_in), ts};
-
-    const QString price_type = mods.value("orderType").toString().toLower();
-    QString tj_type = "limit";
-    if (price_type.contains("market") && price_type.contains("stop"))
-        tj_type = "stopmarket";
-    else if (price_type.contains("stop") || price_type == "sl")
-        tj_type = "stoplimit";
-    else if (price_type.contains("market"))
-        tj_type = "market";
-
-    QMap<QString, QString> params;
-    params["symId"] = mods.value("symbol").toString();
-    params["orderId"] = order_id;
-    params["qty"] = QString::number(mods.value("quantity").toInt(0));
-    params["type"] = tj_type;
-    params["validity"] = "day";
-    params["side"] = tj_side;
-    if (tj_type == "limit" || tj_type == "stoplimit")
-        params["limitPrice"] = QString::number(modify_fields::number(mods, modify_fields::kPrice), 'f', 2);
-    if (tj_type == "stoplimit" || tj_type == "stopmarket")
-        params["trigPrice"] = QString::number(modify_fields::number(mods, modify_fields::kTrigger), 'f', 2);
-
-    auto& http = BrokerHttp::instance();
-    auto resp = http.put_form(QString("%1/api/oms/modify-order").arg(BASE), params, {{"Authorization", bearer(creds)}});
-
-    if (!resp.success && resp.status_code == 0)
-        return {false, std::nullopt, checked_error(resp, "modify_order failed"), ts};
-
-    QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    if (!doc.isObject())
-        return {false, std::nullopt, "modify_order: invalid response", ts};
-
-    QJsonObject obj = doc.object();
-    if (obj.value("s").toString() != "ok")
-        return {false, std::nullopt, checked_error(resp, "modify_order failed"), ts};
-
-    return {true, obj.value("d").toObject(), "", ts};
-}
-
-// ---------- cancel_order ----------
-// DELETE /api/oms/cancel-order?orderId=<id>
-
-ApiResponse<QJsonObject> TradejiniBroker::cancel_order(const BrokerCredentials& creds, const QString& order_id) {
-    int64_t ts = now_ts();
-
-    QUrlQuery q;
-    q.addQueryItem("orderId", order_id);
-    QString url = QString("%1/api/oms/cancel-order?%2").arg(BASE, q.toString(QUrl::FullyEncoded));
-
-    auto& http = BrokerHttp::instance();
-    auto resp = http.del(url, {{"Authorization", bearer(creds)}});
-
-    if (!resp.success && resp.status_code == 0)
-        return {false, std::nullopt, checked_error(resp, "cancel_order failed"), ts};
-
-    QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    if (!doc.isObject())
-        return {false, std::nullopt, "cancel_order: invalid response", ts};
-
-    QJsonObject obj = doc.object();
-    if (obj.value("s").toString() != "ok")
-        return {false, std::nullopt, checked_error(resp, "cancel_order failed"), ts};
-
-    return {true, obj.value("d").toObject(), "", ts};
-}
-
-// ---------- get_orders ----------
-// GET /api/oms/orders?symDetails=true
-
-ApiResponse<QVector<BrokerOrderInfo>> TradejiniBroker::get_orders(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-
-    auto& http = BrokerHttp::instance();
-    auto resp = http.get(QString("%1/api/oms/orders?symDetails=true").arg(BASE), {{"Authorization", bearer(creds)}});
-
-    if (!resp.success && resp.status_code == 0)
-        return {false, std::nullopt, checked_error(resp, "get_orders failed"), ts};
-
-    QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    if (!doc.isObject())
-        return {false, std::nullopt, "get_orders: invalid response", ts};
-
-    QJsonObject obj = doc.object();
-    QString s = obj.value("s").toString();
-    if (s == "no-data")
-        return {true, QVector<BrokerOrderInfo>{}, "", ts};
-    if (s != "ok")
-        return {false, std::nullopt, checked_error(resp, "get_orders failed"), ts};
-
-    QVector<BrokerOrderInfo> orders;
-    for (const QJsonValue& v : obj.value("d").toArray()) {
-        QJsonObject o = v.toObject();
-        QJsonObject sym = o.value("sym").toObject();
-        BrokerOrderInfo info;
-        info.order_id = o.value("orderId").toVariant().toString();
-        info.symbol = sym.value("trdSym").toString(sym.value("sym").toString());
-        info.exchange = sym.value("exch").toString();
-        info.quantity = o.value("qty").toVariant().toInt();
-        info.filled_qty = o.value("fillQty").toVariant().toInt();
-        info.price = o.value("limitPrice").toVariant().toDouble();
-        info.stop_price = o.value("trigPrice").toVariant().toDouble();
-        info.avg_price = o.value("avgPrice").toVariant().toDouble();
-        info.status = tj_status(o.value("status").toString());
-        info.side = o.value("side").toString().toLower();
-        info.order_type = o.value("type").toString();
-        info.product_type = o.value("product").toString();
-        info.timestamp = o.value("orderTime").toString();
-        orders.append(info);
-    }
-
-    return {true, orders, "", ts};
-}
-
-// ---------- get_trade_book ----------
-// GET /api/oms/trades?symDetails=true
-
-ApiResponse<QJsonObject> TradejiniBroker::get_trade_book(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-
-    auto& http = BrokerHttp::instance();
-    auto resp = http.get(QString("%1/api/oms/trades?symDetails=true").arg(BASE), {{"Authorization", bearer(creds)}});
-
-    if (!resp.success && resp.status_code == 0)
-        return {false, std::nullopt, checked_error(resp, "get_trade_book failed"), ts};
-
-    QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    if (!doc.isObject())
-        return {false, std::nullopt, "get_trade_book: invalid response", ts};
-
-    QJsonObject obj = doc.object();
-    QString s = obj.value("s").toString();
-    if (s != "ok" && s != "no-data")
-        return {false, std::nullopt, checked_error(resp, "get_trade_book failed"), ts};
-
-    QJsonObject wrapper;
-    wrapper["trades"] = obj.value("d").toArray();
-    return {true, wrapper, "", ts};
-}
-
-// ---------- get_positions ----------
-// GET /api/oms/positions?symDetails=true
-
-ApiResponse<QVector<BrokerPosition>> TradejiniBroker::get_positions(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-
-    auto& http = BrokerHttp::instance();
-    auto resp = http.get(QString("%1/api/oms/positions?symDetails=true").arg(BASE), {{"Authorization", bearer(creds)}});
-
-    if (!resp.success && resp.status_code == 0)
-        return {false, std::nullopt, checked_error(resp, "get_positions failed"), ts};
-
-    QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    if (!doc.isObject())
-        return {false, std::nullopt, "get_positions: invalid response", ts};
-
-    QJsonObject obj = doc.object();
-    QString s = obj.value("s").toString();
-    if (s == "no-data")
-        return {true, QVector<BrokerPosition>{}, "", ts};
-    if (s != "ok")
-        return {false, std::nullopt, checked_error(resp, "get_positions failed"), ts};
-
-    QVector<BrokerPosition> positions;
-    for (const QJsonValue& v : obj.value("d").toArray()) {
-        QJsonObject o = v.toObject();
-        int net_qty = o.value("netQty").toVariant().toInt();
-        if (net_qty == 0)
-            continue;
-        QJsonObject sym = o.value("sym").toObject();
-        BrokerPosition pos;
-        pos.symbol = sym.value("trdSym").toString(sym.value("sym").toString());
-        pos.exchange = sym.value("exch").toString();
-        QString product = o.value("product").toString().toLower();
-        pos.product_type = (product == "delivery") ? "CNC" : (product == "intraday" ? "MIS" : "NRML");
-        pos.quantity = net_qty;
-        pos.avg_price = o.value("netAvgPrice").toVariant().toDouble();
-        pos.ltp = o.value("ltp").toVariant().toDouble();
-        pos.pnl = o.value("realizedPnl").toVariant().toDouble() + o.value("unrealizedPnl").toVariant().toDouble();
-        pos.pnl_pct = (pos.avg_price > 0.0) ? ((pos.ltp - pos.avg_price) / pos.avg_price) * 100.0 : 0.0;
-        pos.side = net_qty > 0 ? "LONG" : "SHORT";
-        positions.append(pos);
-    }
-
-    return {true, positions, "", ts};
-}
-
-// ---------- get_holdings ----------
-// GET /api/oms/holdings?symDetails=true
-
-ApiResponse<QVector<BrokerHolding>> TradejiniBroker::get_holdings(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-
-    auto& http = BrokerHttp::instance();
-    auto resp = http.get(QString("%1/api/oms/holdings?symDetails=true").arg(BASE), {{"Authorization", bearer(creds)}});
-
-    if (!resp.success && resp.status_code == 0)
-        return {false, std::nullopt, checked_error(resp, "get_holdings failed"), ts};
-
-    QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    if (!doc.isObject())
-        return {false, std::nullopt, "get_holdings: invalid response", ts};
-
-    QJsonObject obj = doc.object();
-    QString s = obj.value("s").toString();
-    if (s == "no-data")
-        return {true, QVector<BrokerHolding>{}, "", ts};
-    if (s != "ok")
-        return {false, std::nullopt, checked_error(resp, "get_holdings failed"), ts};
-
-    // Holdings payload may be an array under "d" or a "holdings" array inside "d".
-    QJsonValue d = obj.value("d");
-    QJsonArray arr;
-    if (d.isArray())
-        arr = d.toArray();
-    else if (d.isObject())
-        arr = d.toObject().value("holdings").toArray();
-
-    QVector<BrokerHolding> holdings;
-    for (const QJsonValue& v : arr) {
-        QJsonObject o = v.toObject();
-        QJsonObject sym = o.value("sym").toObject();
-        BrokerHolding h;
-        h.symbol = sym.value("trdSym").toString(sym.value("sym").toString(o.value("symbol").toString()));
-        h.exchange = sym.value("exch").toString(o.value("exchange").toString());
-        h.quantity = tj_first(o, "qty", "quantity").toVariant().toDouble();
-        h.avg_price = o.value("avgPrice").toVariant().toDouble();
-        h.ltp = o.value("ltp").toVariant().toDouble();
-        h.pnl = o.value("pnl").toVariant().toDouble();
-        h.pnl_pct = tj_first(o, "pnlPercent", "pnlpercent").toVariant().toDouble();
-        h.invested_value = h.quantity * h.avg_price;
-        h.current_value = h.quantity * h.ltp;
-        if (h.pnl_pct == 0.0 && h.invested_value > 0.0)
-            h.pnl_pct = (h.pnl / h.invested_value) * 100.0;
-        holdings.append(h);
-    }
-
-    return {true, holdings, "", ts};
-}
-
-// ---------- get_funds ----------
-// GET /api/oms/limits
-
-ApiResponse<BrokerFunds> TradejiniBroker::get_funds(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-
-    auto& http = BrokerHttp::instance();
-    auto resp = http.get(QString("%1/api/oms/limits").arg(BASE), {{"Authorization", bearer(creds)}});
-
-    if (!resp.success && resp.status_code == 0)
-        return {false, std::nullopt, checked_error(resp, "get_funds failed"), ts};
-
-    QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-    if (!doc.isObject())
-        return {false, std::nullopt, "get_funds: invalid response", ts};
-
-    QJsonObject obj = doc.object();
-    if (obj.value("s").toString() != "ok")
-        return {false, std::nullopt, checked_error(resp, "get_funds failed"), ts};
-
-    QJsonObject m = obj.value("d").toObject();
-    BrokerFunds funds;
-    funds.available_balance = m.value("availMargin").toVariant().toDouble();
-    funds.used_margin = m.value("marginUsed").toVariant().toDouble();
-    funds.collateral = m.value("stockCollateral").toVariant().toDouble();
-    funds.total_balance = funds.available_balance + funds.used_margin + m.value("realizedPnl").toVariant().toDouble();
-    funds.raw_data = m;
-
-    return {true, funds, "", ts};
-}
-
-// ---------- get_quotes ----------
-// Tradejini exposes real-time quotes only through its WebSocket SDK (NxtradStream),
-// not a REST endpoint, and this build has no Tradejini stream adapter. The error
-// text is user-facing: the order book panel shows it verbatim (AccountDataStream::
-// fetch_orderbook → market_data_failure_reason), so it must say plainly that this
-// broker supplies no prices here rather than point at a stream that doesn't exist.
-
-ApiResponse<QVector<BrokerQuote>> TradejiniBroker::get_quotes(const BrokerCredentials& /*creds*/,
-                                                              const QVector<QString>& /*symbols*/) {
-    return {false, std::nullopt,
-            "Tradejini provides no live quotes in this build (its prices are streaming-only and no Tradejini "
-            "stream is available): watchlist prices, the ticker and the order book stay empty for this broker. "
-            "Orders, positions, holdings and charts still work.",
-            now_ts()};
-}
-
-// Roll up intraday OHLCV bars into one bar per IST civil day. Input must be
-// sorted ascending by timestamp (ms). Used to synthesise daily candles, since
-// Tradejini's chart API has no native daily endpoint.
-static QVector<BrokerCandle> tj_aggregate_to_daily(const QVector<BrokerCandle>& bars) {
-    QVector<BrokerCandle> out;
-    constexpr qint64 kIstOffsetSecs = 19800; // +5:30
-    qint64 cur_day = 0;
-    bool started = false;
-    for (const auto& b : bars) {
-        const qint64 day = (b.timestamp / 1000 + kIstOffsetSecs) / 86400;
-        if (!started || day != cur_day) {
-            BrokerCandle d = b;
-            // Stamp the daily bar at IST midnight, expressed back as UTC ms.
-            d.timestamp = (day * 86400 - kIstOffsetSecs) * 1000LL;
-            out.append(d);
-            cur_day = day;
-            started = true;
-        } else {
-            BrokerCandle& d = out.last();
-            d.high = std::max(d.high, b.high);
-            d.low = std::min(d.low, b.low);
-            d.close = b.close;    // last bar of the day
-            d.volume += b.volume; // summed
-            d.oi = b.oi;          // last
+    const auto listing = broker_listing(order.symbol, order.exchange, kTradejiniId);
+    if (!listing)
+        return {false, {}, no_listing_reason(order.symbol, order.exchange, kTradejiniId, kTradejiniName)};
+    if (const QString problem = tradejini_trade_problem(*listing, order.product_type); !problem.isEmpty())
+        return {false, {}, problem};
+    const QString validity = order.validity.isEmpty() ? QStringLiteral("day") : order.validity.toLower();
+    if (validity != QLatin1String("day") && validity != QLatin1String("ioc"))
+        return {false, {}, "Tradejini takes DAY and IOC orders here, not " + validity.toUpper() + '.'};
+
+    const QString remark = client_order_ref_for(order, 10); // it keeps 10 characters
+    Form form = tradejini_terms(*listing, order.order_type, order.quantity, order.price, order.stop_price);
+    form["side"] = QLatin1String(order_side_str(order.side));
+    form["product"] = tradejini_product(order.product_type);
+    form["validity"] = validity;
+    form["remarks"] = remark;
+    if (order.amo)
+        form["amo"] = "true";
+    const auto answer = ask(creds, "POST", "/api/oms/place-order", tradejini_form(form));
+    QString order_id = tradejini_text(answer.data.value_or(QJsonValue()).toObject(), "orderId");
+    // No answer in time says nothing about the order: look whether it is there.
+    if (order_id.isEmpty() && (answer.success || answer_lost(answer.error))) {
+        const QJsonArray book = rows(creds, kTradejiniOrders).data.value_or(QJsonArray());
+        for (const QJsonValue& row : book) {
+            if (tradejini_text(row.toObject(), "remarks") == remark)
+                order_id = tradejini_text(row.toObject(), "orderId");
         }
     }
-    return out;
+    if (order_id.isEmpty())
+        return {false,
+                {},
+                answer.success ? "Tradejini gave no number for the order: outcome unknown. Look in the order book."
+                               : answer.error};
+    return {true, order_id};
 }
 
-// ---------- get_history ----------
-// GET /api/mkt-data/chart/interval-data?id=<symId>&interval=<min>&from=<sec>&to=<sec>
-// Native intervals are minutes (1/5/15/30). Daily ("D") is synthesised by
-// fetching 1-minute bars and aggregating client-side — note Tradejini retains
-// only ~30 days of 1-minute history, so synthesised daily history is limited.
+OrderPlaceResponse TradejiniBroker::change_order(const BrokerCredentials& creds, const OrderChange& change) {
+    const auto refuse = [&change](const QString& why) { return OrderPlaceResponse{false, change.now.order_id, why}; };
+    const auto listing = broker_listing(change.now.symbol, change.now.exchange, kTradejiniId);
+    if (!listing)
+        return refuse(no_listing_reason(change.now.symbol, change.now.exchange, kTradejiniId, kTradejiniName));
+    const auto now = entry(creds, kTradejiniOrders, change.now.order_id);
+    if (!now.success)
+        return refuse(now.error);
+    // An order placed elsewhere may be of a kind that this call is not for.
+    const QString product = tradejini_product_name(tradejini_text(*now.data, "product"));
+    if (product == QLatin1String("CO") || product == QLatin1String("BO"))
+        return refuse(QStringLiteral("Change a cover or bracket order in CubePlus."));
+    const QString problem = tradejini_trade_problem(*listing, product_from_broker_str(product));
+    if (!problem.isEmpty())
+        return refuse(problem);
+    Form form = tradejini_terms(*listing, change.type, change.quantity, change.price, change.stop_price);
+    form["orderId"] = change.now.order_id;
+    form["side"] = tradejini_text(*now.data, "side");
+    form["validity"] = tradejini_text(*now.data, "validity");
+    const auto answer = ask(creds, "PUT", "/api/oms/modify-order", tradejini_form(form));
+    if (!answer.success || !answer.data)
+        return refuse(answer.error);
+    const QString order_id = tradejini_text(answer.data->toObject(), "orderId");
+    return {true, order_id.isEmpty() ? change.now.order_id : order_id};
+}
+
+ApiResponse<QJsonObject> TradejiniBroker::cancel_order(const BrokerCredentials& creds, const QString& order_id) {
+    const auto answer = ask(creds, "DELETE", tradejini_query("/api/oms/cancel-order", {{"orderId", order_id}}));
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
+    return {true, answer.data->toObject()};
+}
+
+ApiResponse<QVector<BrokerOrderInfo>> TradejiniBroker::get_orders(const BrokerCredentials& creds) {
+    const auto book = rows(creds, kTradejiniOrders);
+    if (!book.success)
+        return {false, std::nullopt, book.error};
+    QVector<BrokerOrderInfo> orders;
+    for (const QJsonValue& row : *book.data) {
+        const QJsonObject o = row.toObject();
+        const TradejiniSubject subject = tradejini_subject(o);
+        const QString type = tradejini_text(o, "type");
+        const auto known_type = order_type_from_str(type);
+        BrokerOrderInfo info;
+        info.order_id = tradejini_text(o, "orderId");
+        info.exchange_order_id = tradejini_text(o, "exchOrderId");
+        info.symbol = subject.symbol;
+        info.exchange = subject.exchange;
+        info.side = tradejini_text(o, "side");
+        info.order_type = known_type ? QLatin1String(order_type_str(*known_type)) : type;
+        info.product_type = tradejini_product_name(tradejini_text(o, "product"));
+        info.quantity = tradejini_num(o, "qty") * subject.lot;
+        info.price = tradejini_num(o, "limitPrice");
+        info.trigger_price = info.stop_price = tradejini_num(o, "trigPrice");
+        info.filled_qty = tradejini_num(o, "fillQty") * subject.lot;
+        info.avg_price = tradejini_num(o, "avgPrice");
+        info.status = tradejini_order_state(o);
+        info.timestamp = tradejini_iso_time(tradejini_text(o, "orderTime"));
+        info.message = tradejini_text(o, "reason");
+        orders.append(info);
+    }
+    return {true, orders};
+}
+
+ApiResponse<QVector<BrokerFill>> TradejiniBroker::get_fills(const BrokerCredentials& creds) {
+    const auto book = rows(creds, "/api/oms/trades?symDetails=true");
+    if (!book.success)
+        return {false, std::nullopt, book.error};
+    QVector<BrokerFill> fills;
+    for (const QJsonValue& row : *book.data) {
+        const QJsonObject o = row.toObject();
+        const auto side = order_side_from_str(tradejini_text(o, "side"));
+        if (!side)
+            continue;
+        const TradejiniSubject subject = tradejini_subject(o);
+        BrokerFill fill;
+        fill.fill_id = tradejini_text(o, "fillId");
+        fill.order_id = tradejini_text(o, "orderId");
+        fill.symbol = subject.symbol;
+        fill.exchange = subject.exchange;
+        fill.product_type = tradejini_product_name(tradejini_text(o, "product"));
+        fill.side = *side;
+        fill.quantity = tradejini_num(o, "fillQty") * subject.lot;
+        fill.price = tradejini_num(o, "fillPrice");
+        fill.timestamp = tradejini_iso_time(tradejini_text(o, "time"));
+        fills.append(fill);
+    }
+    return {true, fills};
+}
+
+// ── Portfolio ───────────────────────────────────────────────────────────────
+
+ApiResponse<QVector<BrokerPosition>> TradejiniBroker::get_positions(const BrokerCredentials& creds) {
+    const auto list = rows(creds, "/api/oms/positions?symDetails=true");
+    if (!list.success)
+        return {false, std::nullopt, list.error};
+    QVector<BrokerPosition> positions;
+    bool prices = true;
+    for (const QJsonValue& row : *list.data) {
+        const QJsonObject o = row.toObject();
+        const TradejiniSubject subject = tradejini_subject(o);
+        BrokerPosition p;
+        p.quantity = tradejini_num(o, "netQty") * subject.lot;
+        // Realised: since the purchase, and since yesterday's settlement
+        p.pnl = tradejini_num(o, "realizedOrgPnl");
+        double today = tradejini_num(o, "realizedPnl");
+        if (p.quantity == 0 && p.pnl == 0 && today == 0)
+            continue;
+        p.symbol = subject.symbol;
+        p.exchange = subject.exchange;
+        p.product_type = tradejini_product_name(tradejini_text(o, "product"));
+        p.side = p.quantity > 0 ? "LONG" : p.quantity < 0 ? "SHORT" : "";
+        p.avg_price = tradejini_num(o, "netOrgAvgPrice");
+        if (p.quantity != 0 && prices) { // it leaves the open part to whoever has the price
+            const auto session = session_of(creds, tradejini_text(o, "symId"));
+            prices = session.success || !tradejini_ask_no_more(session.error);
+            p.ltp = session.success ? session.data->last : 0.0;
+            const auto factor = [&o](const char* key) {
+                const double value = tradejini_num(o, key);
+                return value > 0 ? value : 1.0;
+            };
+            p.multiplier = factor("multiplier") * factor("priceFactor");
+            const double worth = p.quantity * p.multiplier;
+            if (p.ltp > 0 && p.avg_price > 0) {
+                p.pnl += (p.ltp - p.avg_price) * worth;
+                p.pnl_pct = (p.ltp - p.avg_price) / p.avg_price * (p.quantity > 0 ? 100.0 : -100.0);
+            }
+            today += (p.ltp - tradejini_num(o, "netAvgPrice")) * worth;
+        }
+        if ((p.quantity == 0 || p.ltp > 0) && o.contains("realizedPnl")) // else it is not known, which is not zero
+            p.day_pnl = today;
+        positions.append(p);
+    }
+    return {true, positions};
+}
+
+ApiResponse<QVector<BrokerHolding>> TradejiniBroker::get_holdings(const BrokerCredentials& creds) {
+    constexpr int kPrices = 50; // at most: they are asked for one by one
+    const auto answer = ask(creds, "GET", "/api/oms/holdings?symDetails=true");
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
+    const QJsonArray list = answer.data->toObject().value("holdings").toArray();
+    QVector<BrokerHolding> holdings;
+    bool prices = true;
+    for (const QJsonValue& row : list) {
+        const QJsonObject o = row.toObject();
+        BrokerHolding h;
+        // Without the shares sold today, which are a negative position as well: they are added again
+        // (api-service-spec.yaml, Holdings: "minus tradedQuantity").
+        h.quantity = tradejini_num(o, "qty") + tradejini_num(o, "tradedQty");
+        if (h.quantity <= 0)
+            continue;
+        const TradejiniSubject subject = tradejini_subject(o);
+        h.symbol = subject.symbol;
+        h.exchange = subject.exchange;
+        h.avg_price = tradejini_num(o, "avgPrice");
+        h.invested_value = h.quantity * h.avg_price;
+        if (prices && holdings.size() < kPrices) {
+            const auto session = session_of(creds, tradejini_text(o, "symId"));
+            prices = session.success || !tradejini_ask_no_more(session.error);
+            if (session.success && session.data) { // without its price a holding is still one
+                h.ltp = session.data->last;
+                h.prev_close = session.data->previous_close;
+            }
+        }
+        h.current_value = h.quantity * h.ltp;
+        if (h.ltp > 0 && h.invested_value > 0) { // shares that were given have no cost price
+            h.pnl = h.current_value - h.invested_value;
+            h.pnl_pct = h.pnl / h.invested_value * 100.0;
+        }
+        holdings.append(h);
+    }
+    return {true, holdings};
+}
+
+ApiResponse<BrokerFunds> TradejiniBroker::get_funds(const BrokerCredentials& creds) {
+    const auto answer = ask(creds, "GET", "/api/oms/limits");
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
+    const QJsonObject o = answer.data->toObject();
+    if (o.isEmpty())
+        return {false, std::nullopt, "Tradejini gave no funds."};
+    BrokerFunds funds;
+    funds.available_balance = tradejini_num(o, "availMargin");
+    funds.used_margin = tradejini_num(o, "marginUsed");
+    funds.total_balance = tradejini_num(o, "totalCredits");
+    funds.collateral = tradejini_num(o, "stockCollateral");
+    funds.raw_data = o;
+    return {true, funds};
+}
+
+// ── Prices ──────────────────────────────────────────────────────────────────
+
+QString TradejiniBroker::minutes(const BrokerCredentials& creds, const QString& id, qint64 from_seconds,
+                                 qint64 to_seconds, QVector<BrokerCandle>& bars) const {
+    const auto answer =
+        ask(creds, "GET",
+            tradejini_query("/api/mkt-data/chart/interval-data", {{"id", id},
+                                                                  {"interval", "1"},
+                                                                  {"from", QString::number(from_seconds)},
+                                                                  {"to", QString::number(to_seconds)}}));
+    if (!answer.success || !answer.data)
+        return answer.error;
+    const QJsonArray list = answer.data->toObject().value("bars").toArray();
+    const qsizetype before = bars.size();
+    for (const QJsonValue& row : list) { // [time, open, high, low, close, volume]; its schema also has names for them
+        const auto at = [&row](int i, const char* name) {
+            const QJsonValue value = row.isArray() ? row.toArray().at(i) : row.toObject().value(QLatin1String(name));
+            return value.toVariant().toDouble();
+        };
+        BrokerCandle bar;
+        bar.timestamp = static_cast<int64_t>(at(0, "time")) * 1000;
+        bar.open = at(1, "open");
+        bar.close = at(4, "close");
+        // The first minute of a day may have traded outside the range it gives.
+        bar.high = std::max({at(2, "high"), bar.open, bar.close});
+        bar.low = std::min({at(3, "low"), bar.open, bar.close});
+        bar.volume = at(5, "volume");
+        if (bar.timestamp > 0 && bar.low > 0)
+            bars.append(bar);
+    }
+    return bars.size() > before || list.isEmpty() ? QString() : "Tradejini gave no readable prices.";
+}
+
+ApiResponse<TradejiniBroker::Session> TradejiniBroker::session_of(const BrokerCredentials& creds, const QString& id) {
+    Session known;
+    {
+        QMutexLocker lock(&mutex_);
+        known = sessions_.value(id);
+    }
+    // The first time a week, which has two sessions in it; then from the bar that was still running.
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    QVector<BrokerCandle> bars;
+    const QString error = minutes(creds, id, known.newest > 0 ? known.newest / 1000 : now - 7LL * 86400, now, bars);
+    if (!error.isEmpty())
+        return {false, std::nullopt, error};
+    sort_bars(bars);
+
+    QMutexLocker lock(&mutex_);
+    Session& s = sessions_[id];
+    for (const BrokerCandle& bar : std::as_const(bars)) {
+        if (bar.timestamp < s.newest)
+            continue;
+        const QDate day = QDateTime::fromMSecsSinceEpoch(bar.timestamp, ist_zone()).date();
+        if (day != s.day)
+            s = {.day = day, .open = bar.open, .high = bar.high, .low = bar.low, .previous_close = s.last};
+        if (bar.timestamp != s.newest)
+            s.volume += s.newest_volume;
+        s.high = std::max(s.high, bar.high);
+        s.low = std::min(s.low, bar.low);
+        s.last = bar.close;
+        s.newest_volume = bar.volume;
+        s.newest = bar.timestamp;
+    }
+    if (!(s.last > 0))
+        return {false, std::nullopt, "Tradejini has no price of it from the last week."};
+    return {true, s};
+}
+
+ApiResponse<QVector<BrokerQuote>> TradejiniBroker::get_quotes(const BrokerCredentials& creds,
+                                                              const QVector<QString>& symbols) {
+    QVector<BrokerQuote> quotes;
+    QString error;
+    for (const QuoteTarget& target : quote_targets(symbols, kTradejiniId)) {
+        const auto session = session_of(creds, target.listing.brsymbol);
+        if (!session.success || !session.data) {
+            error = session.error;
+            if (tradejini_ask_no_more(error))
+                break;
+            continue;
+        }
+        BrokerQuote quote;
+        quote.ltp = session.data->last;
+        quote.open = session.data->open;
+        quote.high = session.data->high;
+        quote.low = session.data->low;
+        quote.close = session.data->previous_close;
+        quote.volume = session.data->volume + session.data->newest_volume;
+        quote.timestamp = session.data->newest;
+        quotes.append(target.named(quote));
+    }
+    if (quotes.isEmpty() && !error.isEmpty())
+        return {false, std::nullopt, error};
+    return {true, quotes};
+}
 
 ApiResponse<QVector<BrokerCandle>> TradejiniBroker::get_history(const BrokerCredentials& creds, const QString& symbol,
                                                                 const QString& resolution, const QString& from_date,
                                                                 const QString& to_date) {
-    int64_t ts = now_ts();
-
-    // Symbol format: "EXCHANGE:SYMID" or just the broker symbol id.
-    QStringList parts = symbol.split(":");
-    QString sym_id = (parts.size() >= 2) ? parts[1] : symbol;
-
-    QDate from = QDate::fromString(from_date, "yyyy-MM-dd");
-    QDate to = QDate::fromString(to_date, "yyyy-MM-dd");
-    if (!from.isValid())
-        from = QDate::currentDate().addYears(-1);
-    if (!to.isValid())
-        to = QDate::currentDate();
-
-    // Session bounds are IST wall-clock (the daily roll-up below is IST too): anchor them in IST,
-    // not the machine's zone, or the requested window slides by the zone offset on a non-IST PC.
-    int64_t from_epoch = QDateTime(from, QTime(9, 15, 0), ist_zone()).toSecsSinceEpoch();
-    int64_t to_epoch = QDateTime(to, QTime(23, 59, 59), ist_zone()).toSecsSinceEpoch();
-
-    // Native intervals are integer minutes. Daily ("D"/"1D"/"DAY") has no native
-    // endpoint, so fetch 1-minute bars and aggregate to daily after collection.
-    static const QMap<QString, QString> interval_map = {
-        {"1", "1"},
-        {"5", "5"},
-        {"15", "15"},
-        {"30", "30"},
+    const auto listing = broker_listing(symbol, {}, kTradejiniId);
+    if (!listing)
+        return {false, std::nullopt, no_listing_reason(symbol, {}, kTradejiniId, kTradejiniName)};
+    const auto fetch = [&](const QString&, const QDateTime& from, const QDateTime& to,
+                           QVector<BrokerCandle>& bars) -> QString {
+        return minutes(creds, listing->brsymbol, from.toSecsSinceEpoch(), to.toSecsSinceEpoch(), bars);
     };
-    const QString res_upper = resolution.toUpper();
-    const bool want_daily = (res_upper == "D" || res_upper == "1D" || res_upper == "DAY");
-    QString interval;
-    if (want_daily)
-        interval = "1"; // fetch minute bars, roll up below
-    else if (interval_map.contains(resolution))
-        interval = interval_map.value(resolution);
-    else
-        return {false, std::nullopt,
-                QString("Tradejini chart supports minute intervals (1,5,15,30) and synthesised daily (D); "
-                        "resolution '%1' is not supported")
-                    .arg(resolution),
-                ts};
+    const QString size = bar_size(resolution);
+    if (size.toInt() > 0)
+        return fetch_bars({kTradejiniName, resolution, from_date, to_date, listing->exchange},
+                          {{"1", kTradejiniDaysPerRequest}}, fetch);
+    if (size.isEmpty())
+        return {false, std::nullopt, no_such_bars(kTradejiniName, resolution)};
 
-    auto& http = BrokerHttp::instance();
-
-    // Tradejini's chart endpoint caps each request to ~30 days. Fetch one
-    // <=30-day window at a time, keeping the IST 09:15/15:30 session clamp.
-    // Returns parsed candles on success; on failure, `ok` is false and `err`
-    // carries the upstream error.
-    struct WindowResult {
-        bool ok = false;
-        QVector<BrokerCandle> candles;
-        QString err;
-    };
-    auto fetch_window = [&](int64_t win_from, int64_t win_to) -> WindowResult {
-        WindowResult wr;
-
-        QUrlQuery q;
-        q.addQueryItem("id", sym_id);
-        q.addQueryItem("interval", interval);
-        q.addQueryItem("from", QString::number(win_from));
-        q.addQueryItem("to", QString::number(win_to));
-        QString url = QString("%1/api/mkt-data/chart/interval-data?%2").arg(BASE, q.toString(QUrl::FullyEncoded));
-
-        auto resp = http.get(url, {{"Authorization", bearer(creds)}});
-
-        if (!resp.success && resp.status_code == 0) {
-            wr.err = checked_error(resp, "get_history failed");
-            return wr;
-        }
-
-        QJsonDocument doc = QJsonDocument::fromJson(resp.raw_body.toUtf8());
-        if (!doc.isObject()) {
-            wr.err = "get_history: invalid response";
-            return wr;
-        }
-
-        QJsonObject obj = doc.object();
-        if (obj.value("s").toString() != "ok") {
-            wr.err = checked_error(resp, "get_history failed");
-            return wr;
-        }
-
-        // Payload "d" is typically an array of candle rows; support both object-rows
-        // and column arrays [t, o, h, l, c, v].
-        for (const QJsonValue& v : obj.value("d").toArray()) {
-            BrokerCandle c;
-            if (v.isObject()) {
-                QJsonObject o = v.toObject();
-                QJsonValue tv = o.contains("timestamp") ? o.value("timestamp") : o.value("time");
-                int64_t t = static_cast<int64_t>(tv.toVariant().toLongLong());
-                c.timestamp = (t > 1000000000000LL) ? t : t * 1000LL;
-                c.open = o.value("open").toVariant().toDouble();
-                c.high = o.value("high").toVariant().toDouble();
-                c.low = o.value("low").toVariant().toDouble();
-                c.close = o.value("close").toVariant().toDouble();
-                c.volume = o.value("volume").toVariant().toDouble();
-            } else if (v.isArray()) {
-                QJsonArray row = v.toArray();
-                if (row.size() < 6)
-                    continue;
-                int64_t t = row[0].toVariant().toLongLong();
-                c.timestamp = (t > 1000000000000LL) ? t : t * 1000LL;
-                c.open = row[1].toVariant().toDouble();
-                c.high = row[2].toVariant().toDouble();
-                c.low = row[3].toVariant().toDouble();
-                c.close = row[4].toVariant().toDouble();
-                c.volume = row[5].toVariant().toDouble();
-            } else {
-                continue;
-            }
-            wr.candles.append(c);
-        }
-
-        wr.ok = true;
-        return wr;
-    };
-
-    // Window cap: <= 30 days per request for all supported intervals.
-    static constexpr int64_t kMaxWindowSecs = 30LL * 24 * 60 * 60;
-    static constexpr int kMaxIterations = 60;
-
-    QVector<BrokerCandle> candles;
-
-    if (to_epoch - from_epoch <= kMaxWindowSecs) {
-        // Range fits in a single request: behaves exactly as before.
-        WindowResult wr = fetch_window(from_epoch, to_epoch);
-        if (!wr.ok)
-            return {false, std::nullopt, wr.err, ts};
-        candles = wr.candles;
-    } else {
-        // Chunk into consecutive <=30-day sub-windows, re-clamping each window's
-        // day boundaries to the IST 09:15/15:30 session.
-        bool any_data = false;
-        int iterations = 0;
-        int64_t cursor = from_epoch;
-
-        while (cursor < to_epoch && iterations < kMaxIterations) {
-            ++iterations;
-
-            QDate win_from_date = QDateTime::fromSecsSinceEpoch(cursor, ist_zone()).date();
-            int64_t win_from = QDateTime(win_from_date, QTime(9, 15, 0), ist_zone()).toSecsSinceEpoch();
-
-            int64_t tentative_to = cursor + kMaxWindowSecs;
-            int64_t win_end = qMin(tentative_to, to_epoch);
-            QDate win_to_date = QDateTime::fromSecsSinceEpoch(win_end, ist_zone()).date();
-            int64_t win_to = QDateTime(win_to_date, QTime(15, 30, 0), ist_zone()).toSecsSinceEpoch();
-            if (win_to > to_epoch)
-                win_to = to_epoch;
-
-            WindowResult wr = fetch_window(win_from, win_to);
-            if (!wr.ok) {
-                // First-window failure surfaces the error; a later failure after we
-                // already have data returns the partial result.
-                if (!any_data)
-                    return {false, std::nullopt, wr.err, ts};
-                break;
-            }
-
-            if (!wr.candles.isEmpty()) {
-                candles += wr.candles;
-                any_data = true;
-            }
-
-            // Advance one day past this window's end to avoid re-requesting the
-            // boundary day.
-            cursor = win_end + 24 * 60 * 60;
-        }
+    // It has one-minute bars alone, so days are made of these: a year at most, and only as far back as it
+    // keeps them. That is why the newest are asked for first.
+    BarRange range = bar_range(from_date, to_date);
+    if (!range.from.isValid())
+        return {false, std::nullopt, "The history has no start date."};
+    const QDate first = std::max(range.from.date(), range.to.date().addDays(-365));
+    range.from = QDateTime(first_day_of_bar(first, size), QTime(0, 0), ist_zone());
+    QVector<BrokerCandle> bars;
+    for (QDateTime to = range.to; to > range.from; to = to.addDays(-kTradejiniDaysPerRequest)) {
+        const QDateTime from = std::max(range.from, to.addDays(-kTradejiniDaysPerRequest).addSecs(60));
+        const qsizetype before = bars.size();
+        if (const QString error = fetch({}, from, to, bars); !error.isEmpty())
+            return {false, std::nullopt, error};
+        if (bars.size() == before)
+            break;
     }
+    sort_bars(bars);
+    return {true, longer_bars(bars, size)};
+}
 
-    // Sort ascending by timestamp and dedupe (windows may overlap at boundaries).
-    std::sort(candles.begin(), candles.end(),
-              [](const BrokerCandle& a, const BrokerCandle& b) { return a.timestamp < b.timestamp; });
-    candles.erase(std::unique(candles.begin(), candles.end(),
-                              [](const BrokerCandle& a, const BrokerCandle& b) { return a.timestamp == b.timestamp; }),
-                  candles.end());
+// ── Margin calculator ───────────────────────────────────────────────────────
 
-    // Synthesise daily candles from the collected 1-minute bars when requested.
-    if (want_daily)
-        candles = tj_aggregate_to_daily(candles);
+ApiResponse<OrderMargin> TradejiniBroker::get_order_margins(const BrokerCredentials& creds, const UnifiedOrder& order) {
+    const auto listing = broker_listing(order.symbol, order.exchange, kTradejiniId);
+    if (!listing)
+        return {false, std::nullopt, no_listing_reason(order.symbol, order.exchange, kTradejiniId, kTradejiniName)};
+    if (const QString problem = tradejini_trade_problem(*listing, order.product_type); !problem.isEmpty())
+        return {false, std::nullopt, problem};
+    Form form = tradejini_terms(*listing, order.order_type, order.quantity, order.price, order.stop_price);
+    form.remove("mktProt");
+    form["side"] = QLatin1String(order_side_str(order.side));
+    form["product"] = tradejini_product(order.product_type);
+    const auto answer = ask(creds, "POST", "/api/oms/margin", tradejini_form(form));
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
+    const QJsonObject o = answer.data->toObject();
+    OrderMargin margin;
+    margin.symbol = order.symbol;
+    margin.exchange = order.exchange;
+    margin.side = order.side == OrderSide::Buy ? "BUY" : "SELL";
+    margin.quantity = order.quantity;
+    margin.price = order.price;
+    margin.total = tradejini_num(o, "requiredMargin");
+    if (!(margin.total > 0)) {
+        const QString remarks = tradejini_text(o, "remarks");
+        return {false, std::nullopt, remarks.isEmpty() ? QStringLiteral("Tradejini gave no margin.") : remarks};
+    }
+    margin.leverage = order.price * order.quantity / margin.total;
+    return {true, margin};
+}
 
-    return {true, candles, "", ts};
+ApiResponse<BasketMargin> TradejiniBroker::get_basket_margins(const BrokerCredentials& creds,
+                                                              const QVector<UnifiedOrder>& orders) {
+    QJsonArray legs;
+    for (const UnifiedOrder& order : orders) {
+        const auto listing = broker_listing(order.symbol, order.exchange, kTradejiniId);
+        if (!listing)
+            return {false, std::nullopt, no_listing_reason(order.symbol, order.exchange, kTradejiniId, kTradejiniName)};
+        if (const QString problem = tradejini_trade_problem(*listing, order.product_type); !problem.isEmpty())
+            return {false, std::nullopt, problem};
+        const Form terms = tradejini_terms(*listing, order.order_type, order.quantity, order.price, order.stop_price);
+        QJsonObject leg{{"symId", terms.value("symId")},
+                        {"qty", qRound64(order.quantity)},
+                        {"side", order_side_str(order.side)},
+                        {"type", terms.value("type")},
+                        {"product", tradejini_product(order.product_type)}};
+        for (const QString& price : {QStringLiteral("limitPrice"), QStringLiteral("trigPrice")}) {
+            if (terms.contains(price))
+                leg[price] = terms.value(price).toDouble();
+        }
+        legs.append(leg);
+    }
+    const auto answer =
+        ask(creds, "POST", "/api/oms/basket-margin",
+            QJsonDocument(QJsonObject{{"basketOrders", legs}}).toJson(QJsonDocument::Compact), "application/json");
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
+    BasketMargin basket;
+    basket.initial_margin = tradejini_num(answer.data->toObject(), "requiredMargin");
+    basket.final_margin = tradejini_num(answer.data->toObject(), "finalMargin");
+    if (!(basket.initial_margin > 0))
+        return {false, std::nullopt, "Tradejini gave no margin."};
+    return {true, basket};
+}
+
+// ── Trigger orders ──────────────────────────────────────────────────────────
+
+static GttOrder tradejini_trigger_order(const QJsonObject& o) {
+    const TradejiniSubject subject = tradejini_subject(o);
+    GttOrder order;
+    order.gtt_id = tradejini_text(o, "orderId");
+    order.symbol = subject.symbol;
+    order.exchange = subject.exchange;
+    order.type = tradejini_text(o, "triggerType") == QLatin1String("OCO") ? GttOrderType::OCO : GttOrderType::Single;
+    order.status = QStringLiteral("active"); // it lists those that wait
+    for (const char* name : {"single", "stopLoss", "target"}) {
+        const QJsonObject leg = o.value(QLatin1String(name)).toObject();
+        if (leg.isEmpty())
+            continue;
+        GttTrigger trigger;
+        trigger.trigger_price = tradejini_num(leg, "trigPrice");
+        trigger.limit_price = tradejini_num(leg, "price");
+        trigger.quantity = tradejini_num(leg, "qty") * subject.lot;
+        trigger.side = order_side_from_str(tradejini_text(o, "side")).value_or(OrderSide::Buy);
+        trigger.order_type = OrderType::Limit;
+        trigger.product = product_from_broker_str(tradejini_product_name(tradejini_text(leg, "product")));
+        order.triggers.append(trigger);
+    }
+    return order;
+}
+
+TradejiniBroker::Form TradejiniBroker::trigger_terms(const BrokerCredentials& creds, const GttOrder& order,
+                                                     QString& problem) {
+    const auto listing = broker_listing(order.symbol, order.exchange, kTradejiniId);
+    if (!listing) {
+        problem = no_listing_reason(order.symbol, order.exchange, kTradejiniId, kTradejiniName);
+        return {};
+    }
+    const bool pair = order.type == GttOrderType::OCO;
+    if (order.triggers.size() != (pair ? 2 : 1)) {
+        problem = QStringLiteral("A trigger order has one leg, a pair has two.");
+        return {};
+    }
+    const GttTrigger& first = order.triggers.first();
+    const GttTrigger& last = order.triggers.last();
+    problem = first.product == ProductType::Intraday
+                  ? QStringLiteral("Tradejini's trigger orders are for CNC and NRML. Use a stop-loss order for MIS.")
+                  : tradejini_trade_problem(*listing, first.product);
+    if (problem.isEmpty() && !(first.limit_price > 0 && last.limit_price > 0))
+        problem = QStringLiteral("Tradejini's trigger orders are limit orders: give a limit price.");
+    if (problem.isEmpty() && first.side != last.side)
+        problem = QStringLiteral("Both legs of a pair buy, or both sell.");
+    if (!problem.isEmpty())
+        return {};
+
+    const auto price = [&listing](double value) { return tick_price_text(value, listing->tick_size); };
+    const auto quantity = [](const GttTrigger& leg) { return QString::number(qRound64(leg.quantity)); };
+    const QString product = tradejini_product(first.product);
+    Form form{{"symId", listing->brsymbol}, {"side", QLatin1String(order_side_str(first.side))}};
+    if (pair) { // the stop of a sale is below its target, that of a purchase above
+        const bool in_order = (first.trigger_price < last.trigger_price) == (first.side == OrderSide::Sell);
+        const GttTrigger& stop = in_order ? first : last;
+        const GttTrigger& target = in_order ? last : first;
+        form.insert(Form{{"stopLossType", "limit"},
+                         {"stopLossProduct", product},
+                         {"stopTrigPrice", price(stop.trigger_price)},
+                         {"stopPrice", price(stop.limit_price)},
+                         {"stopQty", quantity(stop)},
+                         {"targetType", "limit"},
+                         {"targetProduct", product},
+                         {"targetTrigPrice", price(target.trigger_price)},
+                         {"targetPrice", price(target.limit_price)},
+                         {"targetQty", quantity(target)}});
+        return form;
+    }
+    double last_price = order.last_price;
+    if (!(last_price > 0)) {
+        const auto session = session_of(creds, listing->brsymbol);
+        if (!session.success) {
+            problem = session.error;
+            return {};
+        }
+        last_price = session.data->last;
+    }
+    const double distance = (first.trigger_price - last_price) / last_price * 100.0;
+    form.insert(Form{{"type", "limit"},
+                     {"product", product},
+                     {"trigPrice", price(first.trigger_price)},
+                     {"trigPricePer", QString::number(distance, 'f', 2)},
+                     {"limitPrice", price(first.limit_price)},
+                     {"qty", quantity(first)}});
+    return form;
+}
+
+static QString tradejini_trigger_path(const char* call, GttOrderType type) {
+    return QStringLiteral("/api/oms/%1-order/%2")
+        .arg(QLatin1String(call), QLatin1String(type == GttOrderType::OCO ? "oco" : "gtt"));
+}
+
+GttPlaceResponse TradejiniBroker::gtt_place(const BrokerCredentials& creds, const GttOrder& order) {
+    QString problem;
+    const Form form = trigger_terms(creds, order, problem);
+    if (!problem.isEmpty())
+        return {false, {}, problem};
+    const auto answer = ask(creds, "POST", tradejini_trigger_path("place", order.type), tradejini_form(form));
+    if (!answer.success || !answer.data)
+        return {false, {}, answer.error};
+    const QString id = tradejini_text(answer.data->toObject(), "orderId");
+    if (id.isEmpty())
+        return {false, {}, "Tradejini gave no number for the trigger order: outcome unknown. Look in CubePlus."};
+    return {true, id, {}};
+}
+
+ApiResponse<GttOrder> TradejiniBroker::gtt_get(const BrokerCredentials& creds, const QString& gtt_id) {
+    const auto row = entry(creds, kTradejiniTriggers, gtt_id);
+    if (!row.success)
+        return {false, std::nullopt, row.error};
+    return {true, tradejini_trigger_order(*row.data)};
+}
+
+ApiResponse<QVector<GttOrder>> TradejiniBroker::gtt_list(const BrokerCredentials& creds) {
+    const auto list = rows(creds, kTradejiniTriggers);
+    if (!list.success)
+        return {false, std::nullopt, list.error};
+    QVector<GttOrder> orders;
+    for (const QJsonValue& row : *list.data)
+        orders.append(tradejini_trigger_order(row.toObject()));
+    return {true, orders};
+}
+
+ApiResponse<GttOrder> TradejiniBroker::gtt_modify(const BrokerCredentials& creds, const QString& gtt_id,
+                                                  const GttOrder& updated) {
+    const auto now = gtt_get(creds, gtt_id);
+    if (!now.success || !now.data)
+        return now;
+    if (now.data->type != updated.type)
+        return {false, std::nullopt,
+                "A trigger order stays what it is, single or a pair. Cancel it and place another."};
+    QString problem;
+    Form form = trigger_terms(creds, updated, problem);
+    if (!problem.isEmpty())
+        return {false, std::nullopt, problem};
+    form["orderId"] = gtt_id;
+    const auto answer = ask(creds, "PUT", tradejini_trigger_path("modify", updated.type), tradejini_form(form));
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
+    GttOrder order = updated;
+    const QString id = tradejini_text(answer.data->toObject(), "orderId");
+    order.gtt_id = id.isEmpty() ? gtt_id : id;
+    order.status = QStringLiteral("active");
+    return {true, order};
+}
+
+ApiResponse<QJsonObject> TradejiniBroker::gtt_cancel(const BrokerCredentials& creds, const QString& gtt_id) {
+    const auto now = gtt_get(creds, gtt_id); // there is one call for single orders and one for pairs
+    if (!now.success || !now.data)
+        return {false, std::nullopt, now.error};
+    const auto answer = ask(creds, "DELETE",
+                            tradejini_trigger_path("cancel", now.data->type) + QLatin1Char('?') +
+                                QString::fromLatin1(tradejini_form({{"orderNo", gtt_id}})));
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
+    return {true, answer.data->toObject()};
 }
 
 } // namespace fincept::trading

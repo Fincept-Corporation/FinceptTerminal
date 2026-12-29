@@ -4,6 +4,7 @@
 #include "screens/equity_research/EquityResearchFormat.h"
 #include "screens/equity_research/EquityResearchUi.h"
 #include "screens/equity_research/EquityStatementModel.h"
+#include "services/equity/DividendHistory.h"
 #include "services/equity/EquityResearchService.h"
 #include "services/equity/EquityTechnicalMath.h"
 #include "ui/charts/BarChart.h"
@@ -204,34 +205,31 @@ void EquityDividendsTab::render() {
         note_->setText(tr("%1 has paid no dividend that Yahoo Finance records.").arg(current_symbol_));
         return;
     }
-    // Calendar-year totals (the current year is partial).
+    // Calendar-year totals (the current year is partial): everything with an ex-date in the year.
     QMap<int, double> by_year;
-    QMap<int, int> count_year;
-    for (const auto& d : divs) {
-        by_year[d.date.year()] += d.amount;
-        ++count_year[d.date.year()];
-    }
-    const int this_year = QDate::currentDate().year();
-    const QDate today = QDate::currentDate();
-    double ttm = 0.0;
     for (const auto& d : divs)
-        if (d.date > today.addYears(-1))
-            ttm += d.amount;
+        by_year[d.date.year()] += d.amount;
+    const QDate today = QDate::currentDate();
+    const int this_year = today.year();
+    // Yield, growth and streak are those of the regular dividend.
+    namespace dh = services::equity::dividends;
+    const dh::Record record = dh::split_specials(divs);
+    const double ttm = dh::trailing(record, today);
+    const QVector<double> yearly = dh::yearly(record, today);
+    const dh::Streaks streak = dh::streaks(yearly);
+    const auto is_special = [&record](const services::equity::DividendEvent& d) {
+        return std::any_of(record.special.cbegin(), record.special.cend(),
+                           [&d](const auto& s) { return s.date == d.date && s.amount == d.amount; });
+    };
+    double recent_special = 0.0;
+    for (const auto& d : record.special)
+        if (d.date > today.addYears(-1) && d.date <= today)
+            recent_special += d.amount;
     const double last_price = daily_.isEmpty() ? std::nan("") : daily_.last().close;
 
-    // Growth streak: consecutive complete years with total >= the year before.
-    int streak = 0;
-    {
-        int y = this_year - 1;
-        while (by_year.contains(y) && by_year.contains(y - 1) && by_year.value(y) >= by_year.value(y - 1) * 0.999) {
-            ++streak;
-            --y;
-        }
-    }
-    auto cagr_n = [&](int n) {
-        const int last = this_year - 1, first = last - n;
-        return by_year.contains(first) && by_year.contains(last) ? dv_cagr(by_year.value(first), by_year.value(last), n)
-                                                                 : std::nan("");
+    const auto cagr_n = [&yearly](int n) {
+        const int last = static_cast<int>(yearly.size()) - 1;
+        return last >= n ? dv_cagr(yearly[last - n], yearly[last], n) : std::nan("");
     };
 
     auto tile = [&](const QString& label, const QString& value, const QString& sub = {}, const QString& tip = {}) {
@@ -244,9 +242,15 @@ void EquityDividendsTab::render() {
             t->set_tooltip_text(tip);
         return t;
     };
-    tile(tr("TRAILING 12M"), equity_fmt::price(ttm, qccy),
-         dv_ok(last_price) && last_price > 0 ? tr("yield %1").arg(dv_uf::fraction_pct(ttm / last_price, 2, false)) : QString(),
-         tr("Dividends with an ex-date in the last 12 months, in the quote's units"));
+    QStringList ttm_sub;
+    if (dv_ok(last_price) && last_price > 0)
+        ttm_sub << tr("yield %1").arg(dv_uf::fraction_pct(ttm / last_price, 2, false));
+    if (recent_special > 0.0)
+        ttm_sub << tr("+ special %1").arg(equity_fmt::price(recent_special, qccy));
+    tile(
+        tr("TRAILING 12M"), equity_fmt::price(ttm, qccy), ttm_sub.join(QStringLiteral(" · ")),
+        tr("The regular dividends of the last 12 months by ex-date, in the quote's units; a year's number of payments, "
+           "also when an ex-date moved. Special dividends are named apart and are not in the yield."));
     if (dv_ok(events_.dividend_rate) && events_.dividend_rate > 0)
         // Yahoo's dividendRate is in the quote's MAJOR currency (VOD.L: £0.04 = 3.4 % of 117.8p),
         // not the reporting currency (it was labelled "€0.0400").
@@ -273,14 +277,21 @@ void EquityDividendsTab::render() {
         }
     }
     const double c3 = cagr_n(3), c5 = cagr_n(5), c10 = cagr_n(10);
-    tile(tr("GROWTH (CAGR)"), dv_ok(c5) ? dv_uf::fraction_pct(c5, 1, true) : dv_ok(c3) ? dv_uf::fraction_pct(c3, 1, true) : equity_fmt::dash(),
-         tr("3y %1 · 5y %2 · 10y %3")
-             .arg(dv_ok(c3) ? dv_uf::fraction_pct(c3, 1, true) : equity_fmt::dash(),
-                  dv_ok(c5) ? dv_uf::fraction_pct(c5, 1, true) : equity_fmt::dash(),
-                  dv_ok(c10) ? dv_uf::fraction_pct(c10, 1, true) : equity_fmt::dash()),
-         tr("Compound growth of calendar-year totals to the last complete year"));
-    tile(tr("GROWTH STREAK"), tr("%n year(s)", "", streak), QString(),
-         tr("Consecutive complete calendar years with no cut in the total dividend"));
+    tile(
+        tr("GROWTH (CAGR)"),
+        dv_ok(c5)   ? dv_uf::fraction_pct(c5, 1, true)
+        : dv_ok(c3) ? dv_uf::fraction_pct(c3, 1, true)
+                    : equity_fmt::dash(),
+        tr("3y %1 · 5y %2 · 10y %3")
+            .arg(dv_ok(c3) ? dv_uf::fraction_pct(c3, 1, true) : equity_fmt::dash(),
+                 dv_ok(c5) ? dv_uf::fraction_pct(c5, 1, true) : equity_fmt::dash(),
+                 dv_ok(c10) ? dv_uf::fraction_pct(c10, 1, true) : equity_fmt::dash()),
+        tr("Compound growth of the regular dividend, year for year back from the latest payment; special dividends are "
+           "left out"));
+    tile(tr("GROWTH STREAK"), tr("%n year(s)", "", streak.raised),
+         streak.kept > streak.raised ? tr("not cut for %n year(s)", "", streak.kept) : QString(),
+         tr("Years in a row, counted back from the latest payment, whose regular dividend was higher than the year "
+            "before; a year that paid the same ends it. None when nothing was paid for a year"));
     if (events_.ex_dividend_date.isValid()) {
         const bool upcoming = events_.ex_dividend_date >= today;
         tile(upcoming ? tr("NEXT EX-DATE") : tr("LAST EX-DATE"), dv_uf::calendar_date(events_.ex_dividend_date),
@@ -309,18 +320,12 @@ void EquityDividendsTab::render() {
     if (daily_.size() > 260) {
         QVector<QPointF> pts;
         QVector<double> vals;
-        int j0 = 0;
-        double acc = 0.0;
-        int j1 = 0;
+        const QDate first_full_year = record.regular.isEmpty() ? QDate() : record.regular.first().date.addYears(1);
         for (int i = 0; i < daily_.size(); i += 5) {
             const QDate d = QDateTime::fromSecsSinceEpoch(daily_[i].timestamp, QTimeZone::UTC).date();
-            while (j1 < divs.size() && divs[j1].date <= d)
-                acc += divs[j1++].amount;
-            while (j0 < j1 && divs[j0].date <= d.addYears(-1))
-                acc -= divs[j0++].amount;
-            if (d < divs.first().date.addYears(1) || !(daily_[i].close > 0))
+            if (!first_full_year.isValid() || d < first_full_year || !(daily_[i].close > 0))
                 continue;
-            const double y = acc / daily_[i].close;
+            const double y = dh::trailing(record, d) / daily_[i].close;
             pts << QPointF(static_cast<double>(daily_[i].timestamp) * 1000.0, y);
             vals << y;
         }
@@ -342,7 +347,11 @@ void EquityDividendsTab::render() {
             yield_chart_->set_time_formatter([](double x) { return dv_uf::bar_date(static_cast<qint64>(x / 1000.0)); });
             yield_chart_->set_state(ui::TimeSeriesChart::State::Ready);
             yield_chart_->set_active_preset(QStringLiteral("10Y"));
+        } else {
+            yield_chart_->set_state(ui::TimeSeriesChart::State::Empty, tr("Less than a year of dividends on record"));
         }
+    } else if (!daily_.isEmpty()) {
+        yield_chart_->set_state(ui::TimeSeriesChart::State::Empty, tr("Less than a year of prices"));
     } else {
         yield_chart_->set_state(ui::TimeSeriesChart::State::Loading, tr("Waiting for price history…"));
     }
@@ -355,15 +364,18 @@ void EquityDividendsTab::render() {
     for (int r = 0; r < rows; ++r) {
         const auto& d = divs[divs.size() - 1 - r];
         table_->setItem(r, 0, dv_cell(dv_uf::calendar_date(d.date), Qt::AlignLeft | Qt::AlignVCenter));
-        table_->setItem(r, 1, dv_cell(equity_fmt::price(d.amount, qccy)));
+        const bool special = is_special(d);
+        table_->setItem(r, 1,
+                        dv_cell(special ? tr("%1 (special)").arg(equity_fmt::price(d.amount, qccy))
+                                        : equity_fmt::price(d.amount, qccy)));
         table_->setItem(r, 2, dv_cell(by_year.contains(d.date.year()) ? equity_fmt::price(by_year.value(d.date.year()), qccy)
                                                                        : equity_fmt::dash()));
         // The payment closest to a year before.
         double prev = std::nan("");
         qint64 best = 60;
-        for (const auto& e : divs) {
+        for (const auto& e : record.regular) {
             const qint64 gap = qAbs(e.date.daysTo(d.date.addYears(-1)));
-            if (gap < best) {
+            if (!special && gap < best) {
                 best = gap;
                 prev = e.amount;
             }
@@ -375,7 +387,15 @@ void EquityDividendsTab::render() {
     note << tr("Per-share amounts as Yahoo Finance quotes them (%1), split-adjusted").arg(qccy.isEmpty() ? tr("quote units") : qccy);
     if (listing.minor_quote())
         note << tr("%1 is 1/%2 of a %3").arg(qccy).arg(dv_uf::minor_unit_divisor(qccy)).arg(listing.quote_major());
-    note << tr("the yield history divides by dividend-adjusted closes, so older yields read slightly high");
+    note << tr(
+        "the yield history divides the regular dividends of twelve months by the closing price as traded, adjusted "
+        "for splits only");
+    note << tr("the bars and YEAR TOTAL count every ex-date of the calendar year, which can hold one payment more or "
+               "less than usual");
+    if (!record.special.isEmpty())
+        note << tr("taken for special, as Yahoo does not mark them: a payment of more than %1 times the usual one that "
+                   "was neither kept up nor paid every year")
+                    .arg(static_cast<int>(dh::kSpecialTimes));
     note_->setText(note.join(QStringLiteral(" · ")));
 }
 

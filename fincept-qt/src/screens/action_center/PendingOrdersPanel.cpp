@@ -5,6 +5,9 @@
 #include "ui/theme/Theme.h"
 #include "ui/widgets/EmptyState.h"
 
+#include <QCheckBox>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QFontMetrics>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -185,6 +188,13 @@ void PendingOrdersPanel::build_ui() {
     kill_btn_->setAccessibleName(tr("Kill switch: cancel all orders and square off all positions on live accounts"));
     hlay->addWidget(kill_btn_);
 
+    lock_btn_ = new QPushButton;
+    lock_btn_->setObjectName("acKillSwitch");
+    lock_btn_->setProperty("fincept_agent_risk", "order");
+    lock_btn_->setCursor(Qt::PointingHandCursor);
+    hlay->addWidget(lock_btn_);
+    show_lock();
+
     root->addWidget(header);
 
     // ── Stats bar ─────────────────────────────────────────────────────────────
@@ -278,6 +288,11 @@ void PendingOrdersPanel::build_ui() {
                 if (kill_btn_)
                     kill_btn_->setEnabled(true);
             });
+    connect(lock_btn_, &QPushButton::clicked, this, []() {
+        auto& ac = ActionCenter::instance();
+        ac.set_trading_lock(!ac.trading_locked());
+    });
+    connect(&ActionCenter::instance(), &ActionCenter::trading_lock_changed, this, &PendingOrdersPanel::show_lock);
     approve_all_btn_->setAccessibleName(tr("Approve all pending orders"));
     reject_all_btn_->setAccessibleName(tr("Reject all pending orders"));
     connect(approve_all_btn_, &QPushButton::clicked, this, [this]() {
@@ -432,6 +447,7 @@ void PendingOrdersPanel::retranslateUi() {
         ttl_spin_->setSuffix(tr(" min"));
     if (kill_btn_)
         kill_btn_->setText(tr("KILL SWITCH"));
+    show_lock();
 
     if (table_) {
         table_->setHorizontalHeaderLabels({tr("Time"), tr("Expires"), tr("Account"), tr("Type"), tr("Symbol"),
@@ -786,7 +802,48 @@ bool PendingOrdersPanel::reject_row(const QString& pending_id) {
     return true;
 }
 
-// ── Kill switch ─────────────────────────────────────────────────────────────
+// ── Kill switch and trading lock ────────────────────────────────────────────
+
+void PendingOrdersPanel::show_lock() {
+    const bool locked = ActionCenter::instance().trading_locked();
+    lock_btn_->setText(locked ? tr("UNLOCK TRADING") : tr("LOCK TRADING"));
+    lock_btn_->setToolTip(locked ? tr("Trading is locked: on LIVE accounts only orders that close a position go out")
+                                 : tr("Let no order open a position on any LIVE account until you unlock it. Exits "
+                                      "still work"));
+}
+
+namespace {
+
+/// True when the user typed KILL. `lock`: they also want trading locked afterwards.
+bool ask_for_kill(QWidget* parent, const QString& body, bool& lock) {
+    QDialog dialog(parent);
+    dialog.setWindowTitle(PendingOrdersPanel::tr("Kill Switch"));
+    auto* text = new QLabel(body);
+    text->setWordWrap(true);
+    auto* lock_box = new QCheckBox(PendingOrdersPanel::tr("Then lock trading: no new position until I unlock it"));
+    auto* word = new QLineEdit;
+    word->setAccessibleName(PendingOrdersPanel::tr("Type KILL to confirm"));
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel);
+    auto* go = buttons->addButton(PendingOrdersPanel::tr("KILL SWITCH"), QDialogButtonBox::AcceptRole);
+    go->setProperty("fincept_agent_risk", "order");
+    go->setEnabled(false);
+    auto* layout = new QVBoxLayout(&dialog);
+    layout->addWidget(text);
+    layout->addWidget(lock_box);
+    layout->addWidget(word);
+    layout->addWidget(buttons);
+    QObject::connect(word, &QLineEdit::textChanged, go,
+                     [go](const QString& typed) { go->setEnabled(typed.trimmed() == QLatin1String("KILL")); });
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    word->setFocus();
+    if (dialog.exec() != QDialog::Accepted)
+        return false;
+    lock = lock_box->isChecked();
+    return true;
+}
+
+} // namespace
 
 bool PendingOrdersPanel::confirm_and_run_kill_switch(QWidget* parent) {
     auto& ac = ActionCenter::instance();
@@ -809,23 +866,18 @@ bool PendingOrdersPanel::confirm_and_run_kill_switch(QWidget* parent) {
     const QString body =
         tr("KILL SWITCH — real money.\n\n"
            "On EVERY active LIVE account below this will:\n"
-           "  1. reject every order still waiting for approval here\n"
-           "  2. cancel ALL open / pending orders at the broker\n"
+           "  1. stop every LIVE algo and reject every order still waiting for approval here\n"
+           "  2. cancel ALL open orders and trigger orders at the broker (stops of holdings stay)\n"
            "  3. square off ALL open positions with MARKET orders\n\n"
            "Holdings (delivery stock already in your demat) are NOT sold. Paper accounts are skipped.\n"
-           "Algo deployments and agents are NOT stopped by this — pause them separately.\n\n"
+           "Workflows and agents are NOT stopped: lock trading below to keep them from opening anything new.\n\n"
            "Accounts (%1):\n%2\n\n"
            "Type KILL to confirm.")
             .arg(targets.size())
             .arg(QStringLiteral("  • ") + targets.join(QStringLiteral("\n  • ")));
-    bool ok = false;
-    const QString typed =
-        QInputDialog::getText(parent, tr("Kill Switch"), body, QLineEdit::Normal, QString(), &ok).trimmed();
-    if (!ok || typed != QLatin1String("KILL")) {
-        if (ok)
-            QMessageBox::information(parent, tr("Kill Switch"), tr("Not confirmed — nothing was done."));
+    bool lock = false;
+    if (!ask_for_kill(parent, body, lock))
         return false;
-    }
 
     // One-shot result report against the caller's window.
     QPointer<QWidget> host(parent);
@@ -868,7 +920,7 @@ bool PendingOrdersPanel::confirm_and_run_kill_switch(QWidget* parent) {
             box.exec();
         });
 
-    if (!ac.run_kill_switch()) {
+    if (!ac.run_kill_switch(lock)) {
         QObject::disconnect(*conn);
         QMessageBox::information(parent, tr("Kill Switch"), tr("The kill switch is already running."));
         return false;

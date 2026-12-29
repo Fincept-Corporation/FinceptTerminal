@@ -9,10 +9,12 @@
 
 #include "auth/AuthManager.h"
 #include "auth/UserApi.h"
+#include "core/config/Brand.h"
 #include "screens/common/CommandRows.h"
 #include "screens/support/SupportScreen_internal.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/EmptyState.h"
+#include "ui/widgets/EnterprisePromo.h"
 #include "ui/widgets/LoadingSkeleton.h"
 #include "ui/widgets/Requirements.h"
 
@@ -87,6 +89,32 @@ QString SupportScreen::status_label(const QString& s) {
     if (l == "pending")
         return tr("PENDING");
     return s.toUpper();
+}
+
+QString SupportScreen::category_label(const QString& code) {
+    const QString l = code.toLower();
+    if (l == "technical")
+        return tr("Technical");
+    if (l == "billing")
+        return tr("Billing");
+    if (l == "general")
+        return tr("General");
+    if (l == "bug_report")
+        return tr("Bug Report");
+    return code.left(1).toUpper() + QString(code.mid(1)).replace('_', ' ');
+}
+
+QString SupportScreen::priority_label(const QString& code) {
+    const QString l = code.toLower();
+    if (l == "low")
+        return tr("Low");
+    if (l == "medium")
+        return tr("Medium");
+    if (l == "high")
+        return tr("High");
+    if (l == "urgent")
+        return tr("Urgent");
+    return l;
 }
 
 // ── Constructor ───────────────────────────────────────────────────────────────
@@ -221,18 +249,7 @@ void SupportScreen::start_initial_load() {
                         const QString cat = v.isString() ? v.toString() : v.toObject()["name"].toString();
                         if (cat.isEmpty())
                             continue;
-                        QString display;
-                        if (cat == QLatin1String("technical"))
-                            display = tr("Technical");
-                        else if (cat == QLatin1String("billing"))
-                            display = tr("Billing");
-                        else if (cat == QLatin1String("general"))
-                            display = tr("General");
-                        else if (cat == QLatin1String("bug_report"))
-                            display = tr("Bug Report");
-                        else
-                            display = cat.at(0).toUpper() + QString(cat.mid(1)).replace('_', ' ');
-                        server_categories_.append({display, cat});
+                        server_categories_.append({category_label(cat), cat});
                     }
                     populate_category_combo();
                 }
@@ -335,17 +352,17 @@ void SupportScreen::apply_auth_gate() {
             if (!now.ok && now.link.valid())
                 ui::open_setup_link(now.link, this);
         });
-        connect(signin_state_, &ui::EmptyState::secondary_clicked, this, []() {
-            QDesktopServices::openUrl(QUrl(QStringLiteral("mailto:support@fincept.in")));
-        });
+        connect(signin_state_, &ui::EmptyState::secondary_clicked, this,
+                []() { QDesktopServices::openUrl(QUrl(brand::support_mailto())); });
         if (root)
             root->addWidget(signin_state_, 1);
     }
     ui::EmptyState::Spec spec = ui::EmptyState::needs_setup_spec(st);
     spec.message += QLatin1Char(' ') + tr("Support tickets belong to your Fincept account. Without an account you "
-                                          "can e-mail support@fincept.in.");
+                                          "can e-mail %1.")
+                                           .arg(brand::kSupportEmail);
     spec.secondary = tr("E-MAIL SUPPORT");
-    spec.secondary_tooltip = QStringLiteral("support@fincept.in");
+    spec.secondary_tooltip = brand::kSupportEmail;
     signin_state_->apply(spec);
     if (signin_skeleton_)
         signin_skeleton_->hide();
@@ -377,7 +394,7 @@ void SupportScreen::showEvent(QShowEvent* event) {
         return;
     // The first load starts with the sign-in; this only covers returning to a
     // panel that has been sitting in the background.
-    constexpr qint64 kStaleAfterMs = 60 * 1000;
+    constexpr qint64 kStaleAfterMs = 60LL * 1000;
     if (!list_in_flight_ && last_load_ms_ > 0 && QDateTime::currentMSecsSinceEpoch() - last_load_ms_ > kStaleAfterMs)
         load_tickets();
 }
@@ -460,6 +477,10 @@ void SupportScreen::retranslateUi() {
         stat_open_caption_->setText(tr("Open"));
     if (stat_resolved_caption_)
         stat_resolved_caption_->setText(tr("Done"));
+    if (auto* ent_hint = findChild<QLabel*>(QStringLiteral("supportEnterpriseHint")))
+        ui::enterprise::set_mention_text(
+            ent_hint, tr("Fincept Terminal Enterprise has its own account and support:"), tr("Contact page ↗"),
+            ui::enterprise::url_with_ref(ui::enterprise::contact_url(), QStringLiteral("support")));
 
     // ── Content pages: rebuild from build_*() so every label/button/placeholder
     //     picks up the new language. Snapshot form text first so a language

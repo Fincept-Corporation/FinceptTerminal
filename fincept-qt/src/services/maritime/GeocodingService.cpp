@@ -1,6 +1,7 @@
 // src/services/maritime/GeocodingService.cpp
 #include "services/maritime/GeocodingService.h"
 
+#include "core/config/Brand.h"
 #include "core/logging/Logger.h"
 #include "storage/cache/CacheManager.h"
 
@@ -24,7 +25,7 @@ namespace fincept::services::maritime {
 namespace {
 
 // NOTE: unity builds merge this TU with PortsCatalog.cpp, whose anonymous
-// namespace defines identically-named helpers (kUserAgent, kCacheTtlSec,
+// namespace defines identically-named helpers (kCacheTtlSec,
 // from_json, deserialize_results, ...). Anonymous namespaces don't isolate
 // across a unity merge, so every symbol here is prefixed `geo_` to avoid the
 // ODR collision (same reason PortsCatalog renamed its publish helper).
@@ -33,7 +34,9 @@ constexpr const char* kNominatimEndpoint = "https://nominatim.openstreetmap.org/
 // Nominatim's usage policy mandates a valid identifying User-Agent with
 // contact info; anonymous/library-default UAs are blocked. Matches the
 // convention already used by PortsCatalog for Wikidata.
-constexpr const char* kGeoUserAgent = "FinceptTerminal/4.0 (https://finceptterminal.ai; support@fincept.in)";
+QByteArray geo_user_agent() {
+    return QStringLiteral("%1 (%2; %3)").arg(brand::user_agent(), brand::kWebsiteUrl, brand::kSupportEmail).toLatin1();
+}
 
 // Place geometry is stable; a week keeps repeat searches instant across
 // launches without going stale. Mirrors PortsCatalog's cache horizon.
@@ -170,7 +173,7 @@ void GeocodingService::search(const QString& query, int limit) {
     url.setQuery(params);
 
     QNetworkRequest req(url);
-    req.setRawHeader("User-Agent", kGeoUserAgent);
+    req.setRawHeader("User-Agent", geo_user_agent());
     req.setRawHeader("Accept", "application/json");
 
     QPointer<GeocodingService> self = this;

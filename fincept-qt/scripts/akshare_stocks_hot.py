@@ -13,8 +13,8 @@ from datetime import datetime, timedelta
 # safe_call: one akshare call -> {success, data, columns, count} or a plain-English error.
 # run_endpoint_table: the CLI (get_all_endpoints / <endpoint> [field=value ...]) printing one
 # JSON line through fincept_json (NaN -> null) with akshare's own prints kept off stdout.
-from akshare_screen_args import (XUEQIU_LOGIN, call_first_with_rows, china_today, recent_period_ends,
-                                 recent_weekdays, run_endpoint_table, safe_call)
+from akshare_screen_args import (XUEQIU_LOGIN, call_first_with_rows, china_today, days_ago, last_session,
+                                 recent_period_ends, recent_weekdays, run_endpoint_table, safe_call)
 
 
 def _month_end(day):
@@ -66,7 +66,7 @@ def get_stock_hot_keyword_em(symbol="A股"):
     """Get hot keywords (EastMoney)"""
     return safe_call(ak.stock_hot_keyword_em, symbol=symbol)
 
-def get_stock_hot_search_baidu(date="20240101"):
+def get_stock_hot_search_baidu(date=last_session()):
     """Get hot search (Baidu)"""
     return safe_call(ak.stock_hot_search_baidu, date=date)
 
@@ -193,14 +193,14 @@ def get_stock_zh_a_disclosure_relation_cninfo(symbol="000001"):
     """Get disclosure relation (CNINFO)"""
     return safe_call(ak.stock_zh_a_disclosure_relation_cninfo, symbol=symbol)
 
-def get_stock_zh_a_disclosure_report_cninfo(symbol="000001", start_date="2024-01-01", end_date="2024-12-31"):
+def get_stock_zh_a_disclosure_report_cninfo(symbol="000001", start_date=days_ago(365, "%Y-%m-%d"), end_date=days_ago(fmt="%Y-%m-%d")):
     """Get disclosure report (CNINFO)"""
     return safe_call(ak.stock_zh_a_disclosure_report_cninfo, symbol=symbol, start_date=start_date, end_date=end_date)
 
 
 # ==================== SPECIAL DATA ====================
 
-def get_stock_yysj_em(date="20241231"):
+def get_stock_yysj_em(date=recent_period_ends(count=1)[0]):
     """Get appointment date (EastMoney)"""
     return safe_call(ak.stock_yysj_em, date=date)
 

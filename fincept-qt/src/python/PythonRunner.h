@@ -1,12 +1,15 @@
 #pragma once
+#include "python/PythonRunLanes.h"
+
 #include <QByteArray>
+#include <QElapsedTimer>
 #include <QHash>
 #include <QObject>
 #include <QProcess>
 #include <QProcessEnvironment>
-#include <QQueue>
 #include <QString>
 #include <QStringList>
+#include <QTimer>
 
 #include <atomic>
 #include <functional>
@@ -24,7 +27,10 @@ struct PythonResult {
 
 /// Runs Python scripts as subprocesses and returns JSON output.
 /// Locates python from venv or system PATH.
-/// Limits concurrent processes to avoid overwhelming the system.
+/// Limits concurrent processes to avoid overwhelming the system: three at a time,
+/// of which long runs (training, backtests, agents) may hold two. So a screen, an
+/// order or an alert e-mail never waits an hour for a slot. The rest wait in two
+/// lanes, first come, first served in each (PythonRunLanes.h, RunOptions::length).
 class PythonRunner : public QObject {
     Q_OBJECT
   public:
@@ -33,6 +39,9 @@ class PythonRunner : public QObject {
     /// (main thread in practice) as each complete `\n`-terminated line arrives.
     /// `is_stderr` is true for stderr lines, false for stdout.
     using StreamCallback = std::function<void(QString line, bool is_stderr)>;
+
+    /// Which lane a request waits in: see RunOptions::length.
+    enum class RunLength { Auto, Short, Long };
 
     /// Per-request policy. Every field defaults to the behaviour every existing
     /// caller of run() already gets, so opting in is always explicit.
@@ -66,8 +75,8 @@ class PythonRunner : public QObject {
         QByteArray stdin_data{};
 
         /// Optional cancellation token. Raising it (from any thread) fails a
-        /// request that is still queued without spawning it, and kills a running
-        /// process within ~250 ms; the callback then receives
+        /// request that is still queued without spawning it (within a second), and
+        /// kills a running process within ~250 ms; the callback then receives
         /// `success=false, error="Cancelled"`. Null = not cancellable (default).
         std::shared_ptr<std::atomic<bool>> cancel_token{};
 
@@ -91,6 +100,13 @@ class PythonRunner : public QObject {
         /// Use it when the script reports progress on stderr and prints one
         /// large result on stdout. No effect without a stream callback.
         bool stream_stdout = true;
+
+        /// Whether the run may hold its process for minutes. Long runs never take
+        /// the last slot. Auto = long when the caller allows it more than the usual
+        /// five minutes (`timeout_ms`), or when its command is known to train,
+        /// backtest or optimise (known_long_run()). Say Short or Long when the
+        /// caller knows better.
+        RunLength length = RunLength::Auto;
     };
 
     /// Sentinel for RunOptions::timeout_ms — resolve the budget from the script
@@ -167,10 +183,23 @@ class PythonRunner : public QObject {
 
     /// Running + queued script requests. Owner thread (the GUI thread) only —
     /// used by the UI automation layer to tell "still loading" from "idle".
-    int pending_count() const { return active_count_ + static_cast<int>(queue_.size()); }
+    int pending_count() const { return static_cast<int>(active_.size()) + lanes_.waiting(); }
+
+    /// How busy the runner is, for a status display. Owner thread only.
+    struct QueueState {
+        int running = 0;      ///< processes at work, at most `max_running`
+        int running_long = 0; ///< of those, long runs
+        int waiting = 0;      ///< requests that have not started
+        int waiting_long = 0; ///< of those, long runs; `waiting - waiting_long` short ones
+        int max_running = 0;
+        bool operator==(const QueueState&) const = default;
+    };
+    QueueState queue_state() const;
 
   signals:
     void python_ready();
+    /// A request was queued, started, ended or given up: read queue_state().
+    void queue_changed();
 
   private:
     PythonRunner();
@@ -182,6 +211,10 @@ class PythonRunner : public QObject {
     void refresh_interpreter();
     QString find_scripts_dir() const;
     void start_next();
+    void start_waiting();
+    /// Active runs that count as long: known ones, and any that has already taken
+    /// longer than a short run is allowed to.
+    int running_long() const;
     void shutdown_now();
 
     QString python_path_;
@@ -192,7 +225,13 @@ class PythonRunner : public QObject {
     // Concurrency limiter
     static constexpr int DEFAULT_MAX_CONCURRENT = 3;
     int max_concurrent_ = DEFAULT_MAX_CONCURRENT;
-    int active_count_ = 0;
+    struct ActiveRun {
+        bool long_run = false;
+        QElapsedTimer started;
+    };
+    /// Runs holding a slot, by run number: from the spawn until the callback has returned.
+    QHash<quint64, ActiveRun> active_;
+    quint64 last_run_ = 0;
 
     struct QueuedRequest {
         QString script;
@@ -220,8 +259,14 @@ class PythonRunner : public QObject {
         qint64 max_output_bytes = 0;
         /// See RunOptions::stream_stdout.
         bool stream_stdout = true;
+        /// RunOptions::length, resolved.
+        bool long_run = false;
     };
-    QQueue<QueuedRequest> queue_;
+    void enqueue(QueuedRequest request);
+
+    RunLanes<QueuedRequest> lanes_;
+    QTimer queue_check_{this}; ///< answers waiting requests whose token was raised
+    QueueState last_state_{};  ///< as of the last queue_changed()
 
     // Incremental output buffering per process
     struct ProcessBuffers {

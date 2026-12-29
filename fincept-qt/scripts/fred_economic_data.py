@@ -6,17 +6,12 @@ financial stress, consumer sentiment, PCE inflation, and more.
 import sys
 import json
 import os
-import re
-import requests
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any
+
+import fincept_connector as fc
+import fred_data
 
 API_KEY = os.environ.get('FRED_API_KEY', '')
-BASE_URL = "https://api.stlouisfed.org/fred"
-
-session = requests.Session()
-adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=3)
-session.mount('https://', adapter)
-session.mount('http://', adapter)
 
 YIELD_CURVE_SERIES = {
     "1m": "DGS1MO",
@@ -44,7 +39,7 @@ MONEY_SUPPLY_SERIES = {
 }
 
 CREDIT_CONDITION_SERIES = {
-    "commercial_credit": "DPSACBW027SBOG",
+    "commercial_credit": "TOTCI",  # commercial and industrial loans; DPSACBW027SBOG is bank deposits
     "consumer_credit": "TOTALSL",
     "mortgage_rate_30y": "MORTGAGE30US",
     "mortgage_rate_15y": "MORTGAGE15US",
@@ -67,14 +62,15 @@ FINANCIAL_STRESS_SERIES = {
     "anfci": "ANFCI",
 }
 
-# CONCCONF is not a FRED series (it never returned data).
+# FRED has no Conference Board index. The OECD's confidence figure for the US is another measure.
 CONSUMER_SENTIMENT_SERIES = {
     "umich_sentiment": "UMCSENT",
-    "conference_board": "CSCICP03USM665S",
+    "oecd_consumer_confidence": "USACSCICP02STSAM",
 }
 
 # Keys say what each series is: PCEPI / PCEPILFE are price-index LEVELS (2017=100), not
-# year-over-year rates, and CPILFESL is core CPI, not core PCE.
+# year-over-year rates, and CPILFESL is core CPI, not core PCE. "pce" is spending in dollars; the
+# four parts at the end are price indices like PCEPI.
 PCE_SERIES = {
     "pce": "PCE",
     "pce_price_index": "PCEPI",
@@ -82,91 +78,56 @@ PCE_SERIES = {
     "core_cpi_index": "CPILFESL",
     "pce_services": "DSERRG3M086SBEA",
     "pce_goods": "DGDSRG3M086SBEA",
-    "pce_energy": "DENERRG3M086SBEA",
-    "pce_food": "DFXARRG3M086SBEA",
+    "pce_energy": "DNRGRG3M086SBEA",
+    "pce_food": "DFXARG3M086SBEA",
 }
 
 
-def _redact_key(message: Any) -> str:
-    """Mask the API key that requests echoes back in HTTPError text
-    ("... for url: https://api.stlouisfed.org/...&api_key=<KEY>&...") so it never
-    reaches the UI or the logs."""
-    return re.sub(r'(api_key=)[^&\s]+', r'\1***', str(message))
-
-
-def _make_request(endpoint: str, params: Dict = None) -> Any:
-    if not API_KEY:
-        return {
-            "error": "FRED API key not configured. Save it as FRED_API_KEY in Settings > Credentials.",
-            "error_code": "MISSING_API_KEY",
-        }
-    url = f"{BASE_URL}/{endpoint}" if not endpoint.startswith('http') else endpoint
-    if params is None:
-        params = {}
-    params["api_key"] = API_KEY
-    params["file_type"] = "json"
-    try:
-        response = session.get(url, params=params, timeout=30)
-        if response.status_code in (401, 403):
-            return {
-                "error": f"FRED rejected the API key (HTTP {response.status_code}).",
-                "error_code": "INVALID_API_KEY",
-            }
-        if response.status_code == 429:
-            retry_after = response.headers.get("Retry-After", "")
-            try:
-                retry_seconds = int(retry_after)
-            except (TypeError, ValueError):
-                retry_seconds = 60
-            return {
-                "error": f"FRED rate limit hit. Retry in ~{retry_seconds}s.",
-                "error_code": "RATE_LIMITED",
-                "retry_after": retry_seconds,
-            }
-        response.raise_for_status()
-        return response.json()
-    except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}: {_redact_key(e)}", "error_code": "HTTP_ERROR"}
-    except requests.exceptions.Timeout:
-        return {"error": "FRED request timed out.", "error_code": "TIMEOUT"}
-    except requests.exceptions.RequestException as e:
-        return {"error": f"Request failed: {_redact_key(e)}", "error_code": "REQUEST_FAILED"}
-    except (json.JSONDecodeError, ValueError) as e:
-        return {"error": f"JSON decode error: {str(e)}", "error_code": "PARSE_ERROR"}
-
-
 def _get_series_observations(series_id: str, start_date: str = "", end_date: str = "") -> Dict:
+    """One series with its title, units and frequency; missing values are left out."""
     params = {"series_id": series_id}
     if start_date:
         params["observation_start"] = start_date
     if end_date:
         params["observation_end"] = end_date
-    data = _make_request("series/observations", params)
+    data = fred_data.make_fred_request("series/observations", params)
     if "error" in data:
         return data
-    obs = data.get("observations", [])
+    # The observations say "units": "lin" (no transformation), not what the numbers are.
+    info = (fred_data.make_fred_request("series", {"series_id": series_id}).get("seriess") or [{}])[0]
+    obs = [{"date": o["date"], "value": float(o["value"])} for o in data.get("observations", []) if o["value"] != "."]
     return {
         "series_id": series_id,
-        "count": data.get("count", len(obs)),
+        "title": info.get("title", ""),
+        "count": len(obs),
         "start": data.get("observation_start", ""),
         "end": data.get("observation_end", ""),
-        "units": data.get("units", ""),
-        "observations": [{"date": o["date"], "value": o["value"]} for o in obs],
+        "units": info.get("units", ""),
+        "frequency": info.get("frequency", ""),
+        "seasonal_adjustment": info.get("seasonal_adjustment", ""),
+        "observations": obs,
     }
+
+
+def _get_group(table: Dict[str, str], start_date: str = "", end_date: str = "") -> Dict[str, Any]:
+    """{name: series} for every entry of `table`."""
+    return fc.parallel_map(lambda series_id: _get_series_observations(series_id, start_date, end_date), table, 5)
+
+
+def _all_failed(group: Dict[str, Any]) -> bool:
+    """No series came: the answer is then the failure itself, not a table without rows."""
+    return all("error" in v for v in group.values())
 
 
 def get_yield_curve(start_date: str = "", end_date: str = "") -> Dict:
     if not API_KEY:
         return {"error": "FRED_API_KEY is not set: save it in Settings > Credentials", "error_code": "MISSING_API_KEY"}
-    result = {"yield_curve": {}, "spreads": {}, "start_date": start_date, "end_date": end_date}
-    tenor_series = {k: v for k, v in YIELD_CURVE_SERIES.items() if "spread" not in k}
-    spread_series = {k: v for k, v in YIELD_CURVE_SERIES.items() if "spread" in k}
-    for tenor, series_id in tenor_series.items():
-        obs_data = _get_series_observations(series_id, start_date, end_date)
-        result["yield_curve"][tenor] = obs_data
-    for spread_name, series_id in spread_series.items():
-        obs_data = _get_series_observations(series_id, start_date, end_date)
-        result["spreads"][spread_name] = obs_data
+    series = _get_group(YIELD_CURVE_SERIES, start_date, end_date)
+    if _all_failed(series):
+        return next(iter(series.values()))
+    result = {"yield_curve": {k: v for k, v in series.items() if "spread" not in k},
+              "spreads": {k: v for k, v in series.items() if "spread" in k},
+              "start_date": start_date, "end_date": end_date}
     result["available_tenors"] = list(YIELD_CURVE_SERIES.keys())
     return result
 
@@ -176,8 +137,9 @@ def get_money_supply(measure: str = "m2", start_date: str = "", end_date: str = 
         return {"error": "FRED_API_KEY is not set: save it in Settings > Credentials", "error_code": "MISSING_API_KEY"}
     if measure == "all":
         result = {"money_supply": {}}
-        for name, series_id in MONEY_SUPPLY_SERIES.items():
-            result["money_supply"][name] = _get_series_observations(series_id, start_date, end_date)
+        result["money_supply"] = _get_group(MONEY_SUPPLY_SERIES, start_date, end_date)
+        if _all_failed(result["money_supply"]):
+            return next(iter(result["money_supply"].values()))
         result["available_measures"] = list(MONEY_SUPPLY_SERIES.keys())
         return result
     series_id = MONEY_SUPPLY_SERIES.get(measure, measure)
@@ -201,8 +163,9 @@ def get_financial_stress_index(start_date: str = "", end_date: str = "") -> Dict
     if not API_KEY:
         return {"error": "FRED_API_KEY is not set: save it in Settings > Credentials", "error_code": "MISSING_API_KEY"}
     result = {"stress_indices": {}, "start_date": start_date, "end_date": end_date}
-    for name, series_id in FINANCIAL_STRESS_SERIES.items():
-        result["stress_indices"][name] = _get_series_observations(series_id, start_date, end_date)
+    result["stress_indices"] = _get_group(FINANCIAL_STRESS_SERIES, start_date, end_date)
+    if _all_failed(result["stress_indices"]):
+        return next(iter(result["stress_indices"].values()))
     result["available_indices"] = list(FINANCIAL_STRESS_SERIES.keys())
     return result
 
@@ -211,8 +174,9 @@ def get_consumer_sentiment(start_date: str = "", end_date: str = "") -> Dict:
     if not API_KEY:
         return {"error": "FRED_API_KEY is not set: save it in Settings > Credentials", "error_code": "MISSING_API_KEY"}
     result = {"sentiment": {}, "start_date": start_date, "end_date": end_date}
-    for name, series_id in CONSUMER_SENTIMENT_SERIES.items():
-        result["sentiment"][name] = _get_series_observations(series_id, start_date, end_date)
+    result["sentiment"] = _get_group(CONSUMER_SENTIMENT_SERIES, start_date, end_date)
+    if _all_failed(result["sentiment"]):
+        return next(iter(result["sentiment"].values()))
     result["available_series"] = list(CONSUMER_SENTIMENT_SERIES.keys())
     return result
 
@@ -221,8 +185,9 @@ def get_pce_inflation(start_date: str = "", end_date: str = "") -> Dict:
     if not API_KEY:
         return {"error": "FRED_API_KEY is not set: save it in Settings > Credentials", "error_code": "MISSING_API_KEY"}
     result = {"pce": {}, "start_date": start_date, "end_date": end_date}
-    for name, series_id in PCE_SERIES.items():
-        result["pce"][name] = _get_series_observations(series_id, start_date, end_date)
+    result["pce"] = _get_group(PCE_SERIES, start_date, end_date)
+    if _all_failed(result["pce"]):
+        return next(iter(result["pce"].values()))
     result["available_series"] = list(PCE_SERIES.keys())
     return result
 

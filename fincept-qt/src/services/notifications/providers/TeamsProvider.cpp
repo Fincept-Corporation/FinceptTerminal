@@ -17,9 +17,9 @@ void TeamsProvider::save_fields(SettingsRepository& r, const QString& cat) {
     set_secret(r, cat + ".webhook_url", webhook_url_, cat);
 }
 
-void TeamsProvider::send(const NotificationRequest& req, std::function<void(bool, QString)> cb) {
+void TeamsProvider::send(const NotificationRequest& req, DeliveryCallback cb) {
     if (!is_configured()) {
-        cb(false, "Not configured");
+        cb(not_configured());
         return;
     }
 

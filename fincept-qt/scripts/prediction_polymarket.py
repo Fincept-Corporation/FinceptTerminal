@@ -13,6 +13,7 @@ Commands:
     activity          — trade / split / merge / redeem / reward history
                         (raw Data API v2 rows, snake_case keys)
     place_order       — sign + submit a limit/market order
+    find_order        — what became of an order: by its id, else by token, side and price since `sent_ms`
     cancel_order      — cancel a single order by id
     cancel_market     — cancel all user orders in a (market, asset_id) pair
 
@@ -38,9 +39,16 @@ Payload shape for `place_order`:
         "expiration":      0                // 0=GTC; unix seconds for GTD
     }
 
-All responses are a single-line JSON object on stdout. Errors come back as
+All responses are JSON objects on stdout, one per line; the last line is the answer. Errors come back as
   {"ok": false, "error": "..."}
 Success responses are {"ok": true, ...command-specific fields...}.
+
+What became of a request that places or cancels is in "outcome":
+    "accepted" — the exchange took it;
+    "rejected" — nothing happened: it was refused, or it never left;
+    "unknown"  — it left, and no answer says what became of it. Look the order up; never send it again.
+place_order prints an "unknown" line with "sending": true and the order's id right before it sends the
+order, so that whoever started the bridge knows how far it got when it dies on the way.
 
 The script deliberately avoids raising uncaught exceptions — anything that
 slips through is turned into a stderr trace + `ok:false` stdout line so the
@@ -74,6 +82,34 @@ def _require_pyclob():
             detail=str(exc),
         )
         return False
+
+
+def _refuse(msg: str, **extra) -> None:
+    _fail(msg, outcome="rejected", **extra)
+
+
+# Refusals that come with a 5xx status (docs.polymarket.com, Error Codes). Any other 5xx says nothing
+# about the order.
+_REFUSALS_5XX = ("order timed out", "no matching orders", "filled or killed", "rounding issues",
+                 "discrepancy greater than allowed", "trading is currently", "post-only mode")
+
+
+def _outcome_of(exc):
+    """(outcome, sentence) of a request that changes orders and failed with a PolyApiException."""
+    message = exc.error_msg
+    if isinstance(message, dict):
+        message = message.get("error") or message.get("errorMsg") or json.dumps(message)
+    message = str(message).strip()
+    if message.startswith("<"):  # a gateway's page, not the exchange's words
+        message = ""
+    if exc.status_code is None:  # no answer; httpx knows why
+        cause = type(exc.__context__).__name__
+        if cause in ("ConnectError", "ConnectTimeout", "PoolTimeout"):
+            return "rejected", f"Polymarket could not be reached, nothing was sent ({cause})"
+        return "unknown", f"no answer from Polymarket ({cause})"
+    sure = exc.status_code not in (408,) and exc.status_code < 500 and "could not process order" not in message \
+        or any(text in message.lower() for text in _REFUSALS_5XX)
+    return ("rejected" if sure else "unknown"), message or f"HTTP {exc.status_code}"
 
 
 def _build_client(payload: dict):
@@ -210,35 +246,72 @@ def cmd_positions(payload: dict) -> None:
             "asset_id": p.get("token_id"),
             "market_id": p.get("condition_id"),
             "outcome": p.get("outcome") or "",
+            "title": p.get("title") or "",
             "size": _num(p.get("current_size")),
             "avg_price": _num(p.get("avg_price")),
+            # null = the exchange has no price for it: not zero.
+            "price": p.get("current_price"),
+            "current_value": p.get("current_value"),
+            "unrealized_pnl": p.get("unrealized_pnl"),
             "realized_pnl": _num(p.get("realized_pnl")),
-            "unrealized_pnl": _num(p.get("unrealized_pnl")),
-            "current_value": _num(p.get("current_value")),
+            "fees": _num(p.get("entry_fees_usdc")),
+            "ends_ms": _day_ms(p.get("end_date")),
+            "decided": bool(p.get("redeemable")),
         })
     _emit({"ok": True, "positions": positions})
+
+
+def _day_ms(day) -> int:
+    """The start of a day ("2028-11-08") in epoch milliseconds, UTC; 0 without one."""
+    from datetime import datetime, timezone
+    try:
+        return int(datetime.strptime(str(day)[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000)
+    except ValueError:
+        return 0
+
+
+def _titles(condition_ids) -> dict:
+    """condition id -> the market's question. One that could not be read is missing."""
+    import requests
+
+    found, wanted = {}, sorted({c for c in condition_ids if c})
+    try:
+        for i in range(0, len(wanted), 50):
+            part = wanted[i:i + 50]
+            r = requests.get("https://gamma-api.polymarket.com/markets", timeout=30,
+                             params=[("condition_ids", c) for c in part] + [("limit", len(part))])
+            r.raise_for_status()
+            found.update((m.get("conditionId"), m.get("question") or "") for m in r.json() or [])
+    except Exception as exc:  # the orders are worth showing without their questions
+        sys.stderr.write(f"prediction_polymarket: market titles not read ({exc})\n")
+    return found
 
 
 def cmd_open_orders(payload: dict) -> None:
     client = _build_client(payload)
     orders = client.get_open_orders() or []  # walks every cursor page
-    normalized = []
-    for o in orders:
-        normalized.append({
-            "order_id": o.get("id"),
-            "asset_id": o.get("asset_id"),
-            "market_id": o.get("market"),
-            "outcome": o.get("outcome"),
-            "side": o.get("side"),
-            "order_type": o.get("order_type") or "GTC",
-            "price": _num(o.get("price")),
-            "size": _num(o.get("original_size")),
-            "filled": _num(o.get("size_matched")),
-            "status": o.get("status") or "",
-            "created_ms": int(o.get("created_at") or 0) * 1000,
-            "expires_ms": int(o.get("expiration") or 0) * 1000,
-        })
-    _emit({"ok": True, "orders": normalized})
+    titles = _titles([o.get("market") for o in orders])
+    _emit({"ok": True, "orders": [{**_order_row(o), "title": titles.get(o.get("market"), "")} for o in orders]})
+
+
+def _order_row(o: dict) -> dict:
+    size, filled = _num(o.get("original_size")), _num(o.get("size_matched"))
+    live = str(o.get("status") or "").upper() == "LIVE"
+    return {
+        "order_id": o.get("id"),
+        "asset_id": o.get("asset_id"),
+        "market_id": o.get("market"),
+        "outcome": o.get("outcome"),
+        "side": o.get("side"),
+        "order_type": o.get("order_type") or "GTC",
+        "price": _num(o.get("price")),
+        "size": size,
+        "filled": filled,
+        "remaining": max(0.0, size - filled) if live else 0.0,
+        "status": o.get("status") or "",
+        "created_ms": int(o.get("created_at") or 0) * 1000,
+        "expires_ms": int(o.get("expiration") or 0) * 1000,
+    }
 
 
 def cmd_activity(payload: dict) -> None:
@@ -317,29 +390,49 @@ def _normalize_price(price, tick: str) -> float:
     return float(snapped)
 
 
+def _order_hash(client, signed, protocol_v2: bool, neg_risk: bool) -> str:
+    """The id the exchange gives a signed order: its hash (docs.polymarket.com, Get single order by ID), so
+    it can be looked up although no answer came. "" when this version of the client cannot tell."""
+    try:
+        from py_clob_client_v2.config import get_contract_config
+        from py_clob_client_v2.order_utils import ExchangeOrderBuilderV2
+
+        contracts = get_contract_config(client.chain_id)
+        # As OrderBuilder.build_order picks the contract an order is signed for.
+        contract = contracts.exchange_v3 if protocol_v2 else \
+            contracts.neg_risk_exchange_v2 if neg_risk else contracts.exchange_v2
+        builder = ExchangeOrderBuilderV2(contract, client.chain_id, client.signer,
+                                         domain_version="3" if protocol_v2 else "2")
+        return str(builder.build_order_hash(builder.build_order_typed_data(signed)))
+    except Exception as exc:
+        sys.stderr.write(f"prediction_polymarket: the order's id is not known before the answer: {exc}\n")
+        return ""
+
+
 def cmd_place_order(payload: dict) -> None:
     from py_clob_client_v2 import OrderArgs, OrderType, PartialCreateOrderOptions
+    from py_clob_client_v2.exceptions import PolyApiException
 
     token_id = str(payload.get("token_id") or "").strip()
     if not token_id:
-        _fail("token_id is required")
+        _refuse("token_id is required")
         return
     if int(payload.get("signature_type", 1)) != 0 and not payload.get("funder"):
-        _fail("funder is required for proxy / safe / deposit wallets — enter your Polymarket "
-              "wallet address (shown in the polymarket.com profile menu) in the account settings")
+        _refuse("funder is required for proxy / safe / deposit wallets — enter your Polymarket "
+                "wallet address (shown in the polymarket.com profile menu) in the account settings")
         return
 
     client = _build_client(payload)
     try:
         size = float(payload["size"])
     except (KeyError, TypeError, ValueError):
-        _fail("size must be a number")
+        _refuse("size must be a number")
         return
     import math
 
-    # The order builder truncates size to 2 decimals; below 0.01 that is a 0-share order.
-    if not math.isfinite(size) or size < 0.01:
-        _fail(f"size must be at least 0.01 shares (got {payload.get('size')!r})")
+    # The order builder cuts the size off after 2 decimals: a different order than the one confirmed.
+    if not math.isfinite(size) or size < 0.01 or abs(size * 100 - round(size * 100)) > 1e-6:
+        _refuse(f"size must be at least 0.01 shares and in hundredths (got {payload.get('size')!r})")
         return
 
     # The MARKET's minimum tick is authoritative (GET /tick-size); the caller's value
@@ -348,7 +441,7 @@ def cmd_place_order(payload: dict) -> None:
     try:
         market_tick = _normalize_tick(client.get_tick_size(token_id))
     except Exception as exc:  # network / unknown token / unsupported tick
-        _fail(f"could not read the market's tick size: {exc}")
+        _refuse(f"could not read the market's tick size: {exc}")
         return
     hint = payload.get("tick_size")
     if hint not in (None, "") and str(hint) != market_tick:
@@ -356,7 +449,7 @@ def cmd_place_order(payload: dict) -> None:
     try:
         price = _normalize_price(payload.get("price"), market_tick)
     except (TypeError, ValueError) as exc:
-        _fail(str(exc), tick_size=market_tick)
+        _refuse(str(exc), tick_size=market_tick)
         return
 
     order_type_map = {
@@ -369,10 +462,11 @@ def cmd_place_order(payload: dict) -> None:
 
     side = str(payload.get("side", "BUY")).upper()
     if side not in ("BUY", "SELL"):
-        _fail(f"side must be BUY or SELL (got {payload.get('side')!r})")
+        _refuse(f"side must be BUY or SELL (got {payload.get('side')!r})")
         return
     protocol_v2 = _is_protocol_v2_asset(token_id) is True
     expiration = int(payload.get("expiration") or 0)
+    neg_risk = False
     if protocol_v2:
         # position_id selects ExchangeV3 signing; neg_risk does not apply.
         args = OrderArgs(position_id=token_id, price=price, size=size, side=side, expiration=expiration)
@@ -383,7 +477,7 @@ def cmd_place_order(payload: dict) -> None:
         try:
             neg_risk = bool(client.get_neg_risk(token_id))
         except Exception as exc:
-            _fail(f"could not read the market's neg-risk flag: {exc}")
+            _refuse(f"could not read the market's neg-risk flag: {exc}")
             return
         hint_nr = payload.get("neg_risk")
         if hint_nr is not None and bool(hint_nr) != neg_risk:
@@ -393,27 +487,100 @@ def cmd_place_order(payload: dict) -> None:
 
     # Sign with create_order(), then publish with post_order() so the caller's
     # FOK/FAK/GTD/GTC time-in-force is honored.
+    client.assert_level_2_auth()
     signed = client.create_order(args, options)
-    result = client.post_order(signed, order_type)
-    _emit({
-        "ok": bool(result.get("success", False)),
-        "order_id": result.get("orderID") or result.get("order_id") or "",
-        "status": result.get("status", ""),
-        "error": result.get("errorMsg", ""),
-        "price": price,
-        "tick_size": market_tick,
-        "raw": result,
-    })
+    known_id = _order_hash(client, signed, protocol_v2, neg_risk)
+    _fail("sending the order: no answer yet", outcome="unknown", sending=True, order_id=known_id)
+    try:
+        result = client.post_order(signed, order_type)
+    except PolyApiException as exc:
+        outcome, reason = _outcome_of(exc)
+        _fail(reason, outcome=outcome, order_id=known_id if outcome == "unknown" else "")
+        return
+    except Exception as exc:
+        traceback.print_exc(file=sys.stderr)
+        _fail(f"no readable answer from Polymarket ({type(exc).__name__})", outcome="unknown", order_id=known_id)
+        return
+    if not isinstance(result, dict):
+        _fail("no readable answer from Polymarket", outcome="unknown", order_id=known_id)
+        return
+    order_id = str(result.get("orderID") or "")
+    if not order_id or not result.get("success", False):
+        reason = str(result.get("errorMsg") or result.get("error") or "")
+        # A refusal gives its reason; a reply with neither an order nor a reason decides nothing.
+        _fail(reason or "Polymarket's answer names no order", outcome="rejected" if reason else "unknown",
+              order_id="" if reason else known_id, raw=result)
+        return
+    if known_id and order_id.lower() != known_id.lower():
+        sys.stderr.write("prediction_polymarket: the exchange's order id is not the hash computed here\n")
+    status = str(result.get("status") or "")
+    out = {"ok": True, "outcome": "accepted", "order_id": order_id, "status": status, "price": price, "size": size,
+           "tick_size": market_tick, "raw": result}
+    if status == "live":
+        out.update(filled=0.0, remaining=size)
+    elif status == "matched":  # some or all of it: the order itself says how much
+        try:
+            row = _order_row(client.get_order(order_id))
+            out.update(filled=row["filled"], remaining=row["remaining"])
+        except Exception as exc:
+            sys.stderr.write(f"prediction_polymarket: the filled size could not be read: {exc}\n")
+    _emit(out)
+
+
+def cmd_find_order(payload: dict) -> None:
+    """The order `order_id`, open or not. Without that id, or when the exchange does not know it: an order
+    or fill of the same token, side and price since `sent_ms`. "found": false means there is neither."""
+    from py_clob_client_v2 import OpenOrderParams, TradeParams
+    from py_clob_client_v2.exceptions import PolyApiException
+
+    client = _build_client(payload)
+    order_id = str(payload.get("order_id") or "")
+    if order_id:
+        try:
+            order = client.get_order(order_id)
+        except PolyApiException as exc:
+            if exc.status_code != 404:
+                raise
+            order = None
+        if isinstance(order, dict) and order.get("id"):
+            _emit({"ok": True, "found": True, "order": _order_row(order)})
+            return
+
+    token_id, side = str(payload["token_id"]), str(payload["side"]).upper()
+    price = float(payload["price"])
+    since = int(payload["sent_ms"]) // 1000 - 5  # the two clocks may differ a little
+    for o in client.get_open_orders(OpenOrderParams(asset_id=token_id)) or []:
+        row = _order_row(o)
+        if row["created_ms"] >= since * 1000 and row["side"] == side and abs(row["price"] - price) < 1e-9:
+            _emit({"ok": True, "found": True, "order": row})
+            return
+    fills = [t for t in client.get_trades(TradeParams(asset_id=token_id, after=since)) or []
+             if t.get("trader_side") == "TAKER" and str(t.get("side")).upper() == side
+             and int(_num(t.get("match_time"))) >= since]
+    if fills:
+        first = fills[-1].get("taker_order_id")
+        filled = sum(_num(t.get("size")) for t in fills if t.get("taker_order_id") == first)
+        _emit({"ok": True, "found": True, "order": {
+            "order_id": first, "asset_id": token_id, "side": side, "price": price, "size": filled,
+            "filled": filled, "remaining": 0.0, "status": "MATCHED"}})
+        return
+    _emit({"ok": True, "found": False})
 
 
 def cmd_cancel_order(payload: dict) -> None:
     from py_clob_client_v2 import OrderPayload
+    from py_clob_client_v2.exceptions import PolyApiException
 
     client = _build_client(payload)
     oid = str(payload["order_id"])
-    result = client.cancel_order(OrderPayload(orderID=oid)) or {}
+    try:
+        result = client.cancel_order(OrderPayload(orderID=oid)) or {}
+    except PolyApiException as exc:
+        outcome, reason = _outcome_of(exc)
+        _fail(reason, outcome=outcome, order_id=oid)
+        return
     ok = bool(result.get("canceled"))
-    out = {"ok": ok, "order_id": oid, "raw": result}
+    out = {"ok": ok, "outcome": "accepted" if ok else "rejected", "order_id": oid, "raw": result}
     if not ok:
         # The CLOB explains a refusal in not_canceled ({order_id: reason}). Without an
         # "error" key the terminal could only say "Python command failed".
@@ -429,7 +596,12 @@ def cmd_cancel_market(payload: dict) -> None:
     client = _build_client(payload)
     market = str(payload["market_id"])
     asset_id = str(payload["asset_id"])
-    result = client.cancel_market_orders(OrderMarketCancelParams(market=market, asset_id=asset_id))
+    result = client.cancel_market_orders(OrderMarketCancelParams(market=market, asset_id=asset_id)) or {}
+    left = result.get("not_canceled") or {}
+    if left:
+        _fail(f"{len(left)} order(s) could not be cancelled: {next(iter(left.values()))}"
+              if isinstance(left, dict) else str(left), raw=result)
+        return
     _emit({"ok": True, "raw": result})
 
 
@@ -440,6 +612,7 @@ COMMANDS = {
     "open_orders": cmd_open_orders,
     "activity": cmd_activity,
     "place_order": cmd_place_order,
+    "find_order": cmd_find_order,
     "cancel_order": cmd_cancel_order,
     "cancel_market": cmd_cancel_market,
 }

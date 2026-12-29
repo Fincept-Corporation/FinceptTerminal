@@ -3,6 +3,7 @@
 #include "screens/portfolio/PortfolioTypes.h"
 #include "storage/repositories/BaseRepository.h"
 
+#include <functional>
 #include <optional>
 
 namespace fincept {
@@ -11,14 +12,19 @@ class PortfolioRepository : public BaseRepository<portfolio::Portfolio> {
   public:
     static PortfolioRepository& instance();
 
+    /// Runs `work` in one database transaction: all of its writes are stored, or none when it
+    /// returns an error. A ledger row and the position it changes belong together. Not nestable.
+    Result<void> atomically(const std::function<Result<void>()>& work);
+
     // ── Portfolios CRUD ──────────────────────────────────────────────────────
     Result<QVector<portfolio::Portfolio>> list_portfolios();
     Result<portfolio::Portfolio> get_portfolio(const QString& id);
     /// `broker_account_id` ties this portfolio to a broker account so live
     /// quotes can be sourced from the broker instead of yfinance. Empty for
-    /// manually-created / JSON-imported portfolios. See migration v022.
+    /// manually-created / JSON-imported portfolios. See migration v022. `id`: empty = a new one.
     Result<QString> create_portfolio(const QString& name, const QString& owner, const QString& currency,
-                                     const QString& description = {}, const QString& broker_account_id = {});
+                                     const QString& description = {}, const QString& broker_account_id = {},
+                                     const QString& id = {});
     Result<void> update_portfolio(const QString& id, const QString& name, const QString& owner, const QString& currency,
                                   const QString& description = {});
     /// Analytics settings (v055): benchmark spec ('' = default), risk-free override
@@ -39,16 +45,25 @@ class PortfolioRepository : public BaseRepository<portfolio::Portfolio> {
                              const QString& exchange = {});
     Result<void> update_asset(const QString& portfolio_id, const QString& symbol, double qty, double avg_price);
     Result<void> set_asset_sector(const QString& portfolio_id, const QString& symbol, const QString& sector);
+    /// The broker's own ticker and exchange of a holding (see add_asset).
+    Result<void> set_asset_broker(const QString& portfolio_id, const QString& symbol, const QString& broker_symbol,
+                                  const QString& exchange);
     Result<void> remove_asset(const QString& portfolio_id, const QString& symbol);
 
     // ── Transactions ─────────────────────────────────────────────────────────
+    /// Newest first: by trade date, then by entry.
     Result<QVector<portfolio::Transaction>> get_transactions(const QString& portfolio_id, int limit = 50);
     Result<QVector<portfolio::Transaction>> get_symbol_transactions(const QString& portfolio_id, const QString& symbol);
+    /// Whether the ledger of any portfolio has a row with this id.
+    Result<bool> has_transaction(const QString& id);
     Result<QString> add_transaction(const QString& portfolio_id, const QString& symbol, const QString& type, double qty,
                                     double price, const QString& date, const QString& notes = {});
     /// Full row (v055 fields included). `id`, `total_value` and `created_at` are
     /// assigned here; symbol / type are upper-cased.
     Result<QString> add_transaction(const portfolio::Transaction& t);
+    /// Rows that bring their own `id` and `created_at` (imports: see PortfolioLedgerRules.h).
+    /// Stops at the first failure: call it inside atomically().
+    Result<void> insert_transactions(const QVector<portfolio::Transaction>& rows);
     Result<void> update_transaction(const QString& id, double qty, double price, const QString& date,
                                     const QString& notes = {});
     /// v055 cost fields of an existing row.
@@ -60,6 +75,11 @@ class PortfolioRepository : public BaseRepository<portfolio::Portfolio> {
     /// Refuses (error) non-finite values: an unknown NAV is never stored.
     Result<void> save_snapshot(const QString& portfolio_id, double value, double cost_basis, double pnl, double pnl_pct,
                                const QString& date);
+    /// Writes `rows` (one per day, replacing that day's row) and deletes the days in
+    /// `remove_dates`, in ONE transaction: either all of it is stored or nothing changes.
+    /// Same rule for non-finite values as save_snapshot().
+    Result<void> replace_snapshots(const QString& portfolio_id, const QVector<portfolio::PortfolioSnapshot>& rows,
+                                   const QStringList& remove_dates);
     /// `days` <= 0: the whole history.
     Result<QVector<portfolio::PortfolioSnapshot>> get_snapshots(const QString& portfolio_id, int days = 365);
 

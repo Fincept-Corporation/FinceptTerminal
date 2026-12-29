@@ -4,18 +4,11 @@
 // Contract: execute()/close_all() must only run after mark_all() at the current
 // round's marks — the liquidation sweep is what keeps close credits non-negative.
 #include "core/result/Result.h"
+#include "services/alpha_arena/ArenaAccounting.h"
 #include "services/alpha_arena/ArenaStore.h"
 #include "services/alpha_arena/ArenaTypes.h"
 
 namespace fincept::arena {
-
-struct AccountView {
-    double balance = 0; // free collateral
-    double equity = 0;  // balance + Σ(position margin + uPnL − funding)
-    double margin_used = 0;
-    QVector<PositionRow> positions;
-    QHash<QString, double> upnl; // per coin (net of funding)
-};
 
 class PaperExchange {
   public:
@@ -40,15 +33,17 @@ class PaperExchange {
     QHash<QString, double> marks() const { return marks_; } // current mids (ticker/UI)
 
   private:
+    /// Current price, 0 = none yet. Only for trading and liquidating, which need one; the value of
+    /// a position without one is arena_account_view()'s business.
     double mark(const QString& coin) const { return marks_.value(coin, 0.0); }
-    double position_upnl(const PositionRow& p, double mk) const;
     OrderRow close_position(const QString& agent_id, PositionRow& p, double fraction, int round_seq,
                             const QString& status, const QString& reason);
     void persist(const QString& agent_id);
 
     ArenaStore& store_;
     QString competition_id_;
-    QHash<QString, double> marks_;
+    QHash<QString, double> marks_;      // received since load()
+    QHash<QString, double> last_known_; // the last stored round's prices, from before load()
     QHash<QString, double> funding_rates_;
     QHash<QString, double> balances_;                // agent_id → free balance
     QHash<QString, QVector<PositionRow>> positions_; // agent_id → open positions

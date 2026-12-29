@@ -5,6 +5,7 @@
 #include "storage/sqlite/Database.h"
 
 #include <QDateTime>
+#include <QJsonDocument>
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QSqlRecord>
@@ -71,11 +72,23 @@ QHash<QString, QVector<AlgoEquityPoint>> equity_curves(const QStringList& ids, q
     return out;
 }
 
+QJsonObject last_backtest(const QString& strategy_id) {
+    auto db = fincept::Database::instance().connection();
+    QSqlQuery q(db);
+    q.prepare(QStringLiteral("SELECT last_backtest_json FROM algo_strategies WHERE id = ?"));
+    q.addBindValue(strategy_id);
+    if (!q.exec() || !q.next())
+        return {}; // no such column before v057: nothing to compare with
+    return QJsonDocument::fromJson(q.value(0).toString().toUtf8()).object();
+}
+
 QVector<AlgoTradeRow> trades(const QString& deployment_id, int limit) {
     QVector<AlgoTradeRow> out;
     auto db = fincept::Database::instance().connection();
     QSqlQuery q(db);
-    q.prepare(QStringLiteral("SELECT * FROM algo_trades WHERE deployment_id = ? ORDER BY created_at DESC LIMIT ?"));
+    // created_at has whole seconds; rowid keeps the fills of one second in their order.
+    q.prepare(QStringLiteral("SELECT * FROM algo_trades WHERE deployment_id = ? "
+                             "ORDER BY created_at DESC, rowid DESC LIMIT ?"));
     q.addBindValue(deployment_id);
     q.addBindValue(limit);
     if (!q.exec()) {

@@ -9,6 +9,7 @@
 
 #include "services/equity/EquityResearchModels.h"
 
+#include <QDate>
 #include <QString>
 #include <QVector>
 
@@ -103,5 +104,45 @@ QVector<double> drawdown(const QVector<double>& close);
 double max_drawdown_since(const Bars& b, qint64 from_secs);
 /// OLS beta of daily log returns of `b` against `bench` over the last `window` common days.
 double beta_vs(const Bars& b, const Bars& bench, int window = 252);
+/// Simple return between the closes of two days (UTC midnights). On a day without a bar the close of
+/// up to a week before stands, but only inside the series: one that ends before a day has no answer
+/// for it (NaN), never its last price.
+double return_between(const Bars& b, qint64 from_secs, qint64 to_secs);
+
+/// The closes around an event: from `before` trading days ahead of `day` to `after` days past it (the
+/// first bar on or after `day` is day 0, so a release before the open and one after the close both
+/// lie inside a −1/+1 window). NaN when the series does not hold both ends.
+struct EventMove {
+    qint64 from = 0;
+    qint64 to = 0;
+    double move = kNaN;
+};
+EventMove move_around(const Bars& daily, const QDate& day, int before, int after);
+
+/// Relative strength: price ÷ benchmark on every day both have since `from_secs`, 100 on the first.
+struct StrengthLine {
+    QVector<qint64> time;
+    QVector<double> value;
+};
+StrengthLine relative_strength(const Bars& b, const Bars& bench, qint64 from_secs);
+
+/// What the price did in one calendar month over the years.
+struct MonthSeason {
+    int years = 0; ///< months counted
+    int up = 0;    ///< of them with a gain
+    double mean = kNaN;
+    double median = kNaN;
+    double worst = kNaN;
+    double best = kNaN;
+};
+struct Seasonality {
+    QVector<MonthSeason> months; ///< January first; empty = no complete month
+    int first_year = 0;
+    int last_year = 0;
+};
+/// The change of every complete month (from the last close of the month before to its own last
+/// close) over the last `max_years` years. The month of the last bar is still running and does
+/// not count.
+Seasonality seasonality(const Bars& daily, int max_years = 20);
 
 } // namespace fincept::services::equity::tmath

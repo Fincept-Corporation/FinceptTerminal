@@ -33,7 +33,11 @@
 //    net_margin = net income to common ÷ revenue; fcf_margin = FCF ÷ revenue;
 //    rnd_ratio = R&D ÷ revenue; sga_ratio = SG&A ÷ revenue; tax_rate = tax ÷ pretax income.
 //    (revenue must be > 0; tax_rate needs pretax income > 0)
-//  RETURNS  roe = NI × a ÷ avg equity; roa = NI × a ÷ avg total assets;
+//  Equity: NI is net income to common, so what stands next to it is COMMON equity (without
+//    preferred stock) and the dividends on ordinary shares: roe, equity_multiplier, bvps, dps,
+//    payout_ratio, total_payout_ni. Leverage, equity_to_assets and invested capital use all
+//    shareholders' equity; dividends_paid and total_payout_fcf all dividends.
+//  RETURNS  roe = NI × a ÷ avg common equity; roa = NI × a ÷ avg total assets;
 //    roic = EBIT × (1 − t) × a ÷ avg invested capital, invested capital = total debt + equity −
 //    cash & short-term investments, t = effective tax rate clamped to 0–50 % (Yahoo's
 //    "Tax Rate For Calcs" when present); roce = EBIT × a ÷ avg (total assets − current
@@ -41,7 +45,7 @@
 //    Denominators must be > 0.
 //  DUPONT  net_margin × asset_turnover × equity_multiplier = roe (identical by construction):
 //    asset_turnover = revenue × a ÷ avg total assets; equity_multiplier = avg total assets ÷
-//    avg equity.
+//    avg common equity.
 //  GROWTH  *_growth = (|x_t| − |x_t−1y|) ÷ |x_t−1y| against the same period a year earlier,
 //    only when both share a sign (a sign change has no meaningful percentage); two negative
 //    readings (a loss in both periods) are "NM" with the direction in the note. The statement
@@ -62,29 +66,34 @@
 //    |capex| ÷ D&A; capex_to_revenue = |capex| ÷ revenue; sbc_to_revenue = SBC ÷ revenue;
 //    ar_vs_revenue = receivables growth − revenue growth (pp; > 0 = receivables outgrow sales).
 //  PER SHARE  eps_diluted (as filed); revenue_ps = revenue ÷ diluted shares; fcf_ps = FCF ÷
-//    diluted shares; bvps = equity ÷ shares outstanding; dps = |dividends paid| ÷ diluted shares;
-//    shares_diluted; share_change = diluted shares YoY.
-//  CAPITAL RETURN  payout_ratio = |dividends| ÷ NI; total_payout_fcf = (|dividends| +
-//    |buybacks|) ÷ FCF (FCF > 0); total_payout_ni = (|dividends| + |buybacks|) ÷ NI.
+//    diluted shares; bvps = common equity ÷ shares outstanding; dps = dividends on ordinary
+//    shares ÷ diluted shares; shares_diluted; share_change = diluted shares YoY.
+//  CAPITAL RETURN  payout_ratio = dividends on ordinary shares ÷ NI; total_payout_fcf =
+//    (|dividends| + |buybacks|) ÷ FCF (FCF > 0); total_payout_ni = (dividends on ordinary
+//    shares + |buybacks|) ÷ NI.
 //  BANK  nii_share = net interest income ÷ revenue; nii_to_assets = NII × a ÷ avg total assets
 //    (a margin proxy); efficiency_ratio = non-interest expense ÷ revenue; loans_to_deposits
 //    when both lines are filed; provisions_to_revenue.
-//  SCORES (fiscal years, latest vs the one before):
+//  CASH  fcf_cum = free cash flow added up since the first period on file. The months of an LTM
+//    column overlap the fiscal year before it, so there it is the fiscal years' total plus the
+//    single quarters since (NaN when one of them is not on file).
+//  SCORES (fiscal years, each vs the one before; the Financials and Valuation sections both show
+//  yearly_scores(), the only place they are computed):
 //    Piotroski F — nine binary tests (ROA > 0, CFO > 0, ΔROA > 0, CFO > NI, Δ long-term debt ÷
 //      avg assets < 0, Δ current ratio > 0, no new shares, Δ gross margin > 0, Δ asset
 //      turnover > 0); ROA and turnover on beginning-of-year total assets; the net income of
 //      ROA / CFO > NI is income from continuing operations BEFORE preferred dividends (the
 //      paper's "net income before extraordinary items"), unlike the ratio families, which use
-//      net income to common. Score = tests passed out of those computable.
+//      net income to common. Score = tests passed out of those computable. Strong = 8-9 of nine,
+//      i.e. at most one test failed; weak = 0-2 passed; neither is said of fewer than 7 tests.
 //    Altman Z — Z (1968, public manufacturers: 1.2·X1 + 1.4·X2 + 3.3·X3 + 0.6·X4 + 1.0·X5,
 //      X4 = market value of equity ÷ total liabilities; safe > 2.99, distress < 1.81) when the
 //      company is in a manufacturing sector (Technology, Industrials, Basic Materials, Energy,
 //      Consumer Cyclical / Defensive, Healthcare), carries inventory, and its market value is
-//      known in the reporting currency (the listing trades in the currency it reports in);
-//      otherwise Z'' (1995, non-manufacturers: 6.56·X1 + 3.26·X2 + 6.72·X3 + 1.05·X4,
-//      X4 = book equity ÷ total liabilities; safe > 2.60, distress < 1.10). X1 = working
-//      capital ÷ TA, X2 = retained earnings ÷ TA, X3 = EBIT ÷ TA, X5 = revenue ÷ TA.
-//      Not defined for banks and insurers.
+//      known in the reporting currency (converted at today's rate where the listing trades in
+//      another; a past year's market value is not known); otherwise Z'' (1995, non-manufacturers: 6.56·X1 + 3.26·X2
+//      + 6.72·X3 + 1.05·X4, X4 = book equity ÷ total liabilities; safe > 2.60, distress < 1.10). X1 = working capital ÷
+//      TA, X2 = retained earnings ÷ TA, X3 = EBIT ÷ TA, X5 = revenue ÷ TA. Not defined for banks and insurers.
 //    Beneish M (8 variables, 1999) — −4.84 + 0.920·DSRI + 0.528·GMI + 0.404·AQI + 0.892·SGI +
 //      0.115·DEPI − 0.172·SGAI + 4.679·TATA − 0.327·LVGI; M > −1.78 flags likely earnings
 //      manipulation (−2.22 the conservative cut); securities = long-term investments (0 when
@@ -94,6 +103,7 @@
 
 #include "screens/equity_research/EquityStatementModel.h"
 #include "services/equity/EquityResearchModels.h"
+#include "services/equity/IncomeReadings.h"
 
 #include <QDate>
 #include <QHash>
@@ -168,6 +178,9 @@ struct Check {
 
 enum class Zone { NotAvailable, Safe, Grey, Distress };
 
+/// The least number of computable Piotroski tests that can call a company strong or weak.
+inline constexpr int kFewestFTests = 7;
+
 struct Score {
     QString id;      ///< "piotroski" | "altman" | "beneish"
     QString label;   ///< "Piotroski F-score"
@@ -236,6 +249,8 @@ struct Analysis {
     int fy_end_month = 12;
     QVector<PeriodInfo> periods;
     QHash<QString, Series> lines; ///< canonical lines by id (see lines() in the .cpp)
+    /// Which revenue each period's statement names; the note of the line "revenue" says it in words.
+    QVector<services::equity::income::RevenueKind> revenue_kind;
     QVector<Metric> metrics;      ///< ratio families in display order
     QVector<GrowthRow> growth;    ///< heat-map rows
     QVector<Segment> assets_mix;  ///< balance-sheet structure: asset side
@@ -246,6 +261,9 @@ struct Analysis {
     QStringList notes; ///< analysis-wide caveats (no quarterly statements, …)
 
     bool financial() const { return tmpl != Template::Industrial; }
+    bool operating_revenue(int p) const {
+        return revenue_kind.value(p) == services::equity::income::RevenueKind::Operating;
+    }
     int count() const { return static_cast<int>(periods.size()); }
     /// Index of the latest period with revenue (or total assets), -1 when empty.
     int latest() const;
@@ -255,10 +273,24 @@ struct Analysis {
     Series metric_series(const QString& id) const;
 };
 
+/// The scores of one fiscal year against the year before it.
+struct YearScores {
+    QDate end;
+    QString label; ///< "FY2025"
+    Score piotroski;
+    Score altman;     ///< the variant that fits the company, see Context
+    Score altman_z;   ///< Z (1968); needs the market value, which only the latest year has
+    Score altman_zpp; ///< Z'' (1995)
+    Score beneish;
+};
+/// Every fiscal year with revenue and total assets, the latest first.
+QVector<YearScores> yearly_scores(const services::equity::FinancialsData& fd, const Context& ctx);
+
 /// Everything for one period basis.
 Analysis analyse(const services::equity::FinancialsData& fd, Period basis, const Context& ctx = {});
 
-/// Revenue → … → net income for period `period` (bank: interest income → … → net income).
+/// Revenue → … → net income for period `period` (bank: interest income → … → net income). Lines that do
+/// not lead to the next total are left out, and what the statement does not name is one step, called so.
 /// Empty when revenue or net income is missing.
 QVector<Step> income_waterfall(const Analysis& a, int period);
 /// Opening cash → CFO → capex → acquisitions → dividends → buybacks → net debt → other →
@@ -275,7 +307,7 @@ double yoy_change(double cur, double prev, QString* why = nullptr);
 /// last finite), over at least ~2 years. NaN (and *why) otherwise.
 double cagr(const QVector<double>& v, const QVector<PeriodInfo>& periods, int last = -1, QString* why = nullptr);
 
-/// "Altman Z", "Safe" … for the UI (translated).
-QString zone_text(Zone zone);
+/// What a score's reading is called: "STRONG", "GREY ZONE", "FLAG: LIKELY MANIPULATOR" (translated).
+QString zone_label(const Score& s);
 
 } // namespace fincept::screens::fin_an

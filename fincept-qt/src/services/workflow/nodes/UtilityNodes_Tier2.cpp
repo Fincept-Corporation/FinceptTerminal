@@ -8,6 +8,7 @@
 #include "services/workflow/ExpressionEngine.h"
 #include "services/workflow/NodeRegistry.h"
 #include "services/workflow/WorkflowCache.h"
+#include "services/workflow/nodes/PriceSeries.h"
 #include "services/workflow/nodes/UtilityNodes.h"
 
 #include <QCryptographicHash>
@@ -66,7 +67,7 @@ qint64 t2_bucket(qint64 epoch, const QString& freq) {
     if (step <= 0)
         return -1;
     // Weeks start on Monday: day 0 of the Unix epoch is a Thursday, so shift by 3 days.
-    return freq == "1w" ? (epoch + 3 * 86400) / step : epoch / step;
+    return freq == "1w" ? (epoch + 3LL * 86400) / step : epoch / step;
 }
 
 // Aggregate time-ordered rows into coarser bars. ohlc_mode: first open / max high / min low /
@@ -81,6 +82,7 @@ QJsonArray t2_resample(const QJsonArray& rows, const QString& freq, bool ohlc_mo
     };
     QVector<qint64> order;
     QHash<qint64, Bar> bars;
+    const bool daily = !(price_series::interval_of_rows(rows).bars_per_day > 1);
     for (const QJsonValue& rv : rows) {
         if (!rv.isObject())
             continue;
@@ -88,7 +90,7 @@ QJsonArray t2_resample(const QJsonArray& rows, const QString& freq, bool ohlc_mo
         qint64 epoch = 0;
         if (!t2_row_epoch(row, &epoch))
             continue;
-        const qint64 b = t2_bucket(epoch, freq);
+        const qint64 b = t2_bucket(daily ? price_series::day_number(epoch, true) * 86400 : epoch, freq);
         if (b < 0)
             continue;
         const bool has_ohlc = row.value("open").isDouble() && row.value("high").isDouble() &&
@@ -210,14 +212,20 @@ void register_utility_tier2(NodeRegistry& registry) {
                     const QString row = ExpressionEngine::value_to_string(rec.value(index_field));
                     const QString col = ExpressionEngine::value_to_string(rec.value(column_field));
                     const QJsonValue raw = rec.value(value_field);
-                    const double v = raw.isDouble() ? raw.toDouble() : raw.toString().toDouble();
+                    bool numeric = raw.isDouble();
+                    double v = raw.toDouble();
+                    if (raw.isString())
+                        v = raw.toString().trimmed().toDouble(&numeric);
 
                     if (!row_order.contains(row))
                         row_order << row;
                     if (!col_order.contains(col))
                         col_order << col;
 
-                    PivotCell& cell = cells[row][col];
+                    auto& in_row = cells[row];
+                    if (!numeric && agg != "count")
+                        continue; // a missing value is not a 0
+                    PivotCell& cell = in_row[col];
                     if (cell.n == 0)
                         cell.first = v;
                     cell.last = v;
@@ -344,7 +352,7 @@ void register_utility_tier2(NodeRegistry& registry) {
                         else if (method == "z_score")
                             norm = std_v > 0 ? (vals[i] - mean_v) / std_v : 0.0;
                         else if (method == "log")
-                            norm = vals[i] > 0 ? std::log(vals[i]) : 0.0;
+                            norm = vals[i] > 0 ? QJsonValue(std::log(vals[i])) : QJsonValue(QJsonValue::Null);
                         else // robust
                             norm = iqr_v > 0 ? (vals[i] - median_v) / iqr_v : 0.0;
                     }

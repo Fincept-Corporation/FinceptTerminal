@@ -5,12 +5,16 @@
 // row, one filter and one order.
 //
 // Header-only, Qt Core only (no widgets, no services): the model in
-// AgentRunsPanel.cpp feeds it snapshots; tests can use it as is.
+// AgentRunsPanel.cpp feeds it snapshots; tested in tests/tst_agent_run_list.cpp.
 
+#include <QCoreApplication>
 #include <QDateTime>
+#include <QJsonObject>
 #include <QString>
 #include <QStringList>
 #include <QTimeZone>
+
+#include <algorithm>
 
 namespace fincept::screens::agent_runs {
 
@@ -164,22 +168,59 @@ struct RunRow {
     qint64 created_ms = 0;
     qint64 started_ms = 0;
     qint64 finished_ms = 0;
+    /// Working time so far, without pauses and waits; < 0 where the engine does not measure it.
+    qint64 worked_ms = -1;
+    qint64 working_since_ms = 0; ///< start of the stretch still running (not in worked_ms); 0 = standing still
     qint64 tokens_in = -1; ///< -1 = not reported
     qint64 tokens_out = -1;
     double cost = -1.0;    ///< < 0 = not reported
     bool cost_in_credits = false;
+    bool cost_partial = false; ///< some calls had no known price or were not reported: `cost` is a lower bound
 
     QString key() const { return run_key(engine, id); }
     /// When the run started, else when it was created (the list's time column).
     qint64 when_ms() const { return started_ms > 0 ? started_ms : created_ms; }
-    /// Wall-clock duration so far (or in total once finished); 0 if never started.
+    bool has_duration() const { return worked_ms >= 0 || started_ms > 0; }
+    /// How long it has worked. Where that is not measured (worked_ms < 0): from its start to its
+    /// end or to now, waiting included.
     qint64 duration_ms(qint64 now_ms) const {
+        if (worked_ms >= 0)
+            return worked_ms + (working_since_ms > 0 ? std::max<qint64>(0, now_ms - working_since_ms) : 0);
         if (started_ms <= 0)
             return 0;
         const qint64 end = finished_ms > 0 ? finished_ms : now_ms;
         return end > started_ms ? end - started_ms : 0;
     }
 };
+
+/// The dollars of an agent_tasks budget snapshot. A call without a known price (Fincept credits, a
+/// gateway, a new model) is in no figure: what is left is a lower bound, or nothing at all.
+inline void set_agentic_cost(RunRow& row, const QJsonObject& budget) {
+    const QJsonValue used = budget.value(QStringLiteral("cost_used"));
+    row.cost = -1.0;
+    row.cost_in_credits = false;
+    row.cost_partial = !budget.value(QStringLiteral("cost_known")).toBool(true);
+    if (used.isDouble() && used.toDouble() >= 0 && !(row.cost_partial && used.toDouble() == 0))
+        row.cost = used.toDouble();
+}
+
+/// "$0.0123", "≥ $0.0123", "12.50 cr"; empty when the cost is not known.
+inline QString cost_text(const RunRow& r) {
+    if (r.cost < 0)
+        return {};
+    const QString amount =
+        r.cost_in_credits
+            ? QCoreApplication::translate("fincept::screens::AgentRunsTableModel", "%1 cr").arg(r.cost, 0, 'f', 2)
+            : QStringLiteral("$%1").arg(r.cost, 0, 'f', 4);
+    return r.cost_partial ? QStringLiteral("≥ ") + amount : amount;
+}
+
+/// Order of the cost column. Dollars and credits have no common scale: each unit is sorted by
+/// itself, dollars above credits, runs without a known cost below both.
+inline bool cheaper(const RunRow& a, const RunRow& b) {
+    const auto unit = [](const RunRow& r) { return r.cost < 0 ? 0 : r.cost_in_credits ? 1 : 2; };
+    return unit(a) != unit(b) ? unit(a) < unit(b) : a.cost < b.cost;
+}
 
 /// The filter of the list. status: "" all, "active" (queued / running / waiting), or a
 /// status of the vocabulary. engine: "" all, "harness", "harness:<harness id>",

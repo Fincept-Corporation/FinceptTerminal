@@ -22,9 +22,9 @@ void SMSProvider::save_fields(SettingsRepository& r, const QString& cat) {
     r.set(cat + ".to_number", to_number_, cat);
 }
 
-void SMSProvider::send(const NotificationRequest& req, std::function<void(bool, QString)> cb) {
+void SMSProvider::send(const NotificationRequest& req, DeliveryCallback cb) {
     if (!is_configured()) {
-        cb(false, "Not configured");
+        cb(not_configured());
         return;
     }
 

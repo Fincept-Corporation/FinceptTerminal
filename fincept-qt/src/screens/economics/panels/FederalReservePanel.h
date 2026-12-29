@@ -25,6 +25,7 @@ class FederalReservePanel : public EconPanelBase {
     void retranslateUi() override;
 
     QComboBox* series_combo_ = nullptr;
+    int curve_page_ = -1; ///< CURVE, offered for the daily yields of all maturities
 
     // Cached for retranslateUi
     QLabel* series_lbl_ = nullptr;

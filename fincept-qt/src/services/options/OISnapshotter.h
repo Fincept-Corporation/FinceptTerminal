@@ -14,7 +14,7 @@
 //                   └─ DELETE WHERE ts_minute < (now − 7 days)
 //
 // The snapshotter is also the Producer for `oi:history:<broker>:<token>:<window>`
-// (window = "1d" | "5d"). `refresh()` queries the SQLite repo and publishes
+// (window = "1d", the session on screen | "5d" | "7d"). `refresh()` queries the SQLite repo and publishes
 // `QVector<OISample>` ordered ascending by ts_minute.
 //
 // Lifecycle
@@ -71,8 +71,9 @@ class OISnapshotter : public QObject, public fincept::datahub::Producer {
     /// Parse `oi:history:<broker>:<token>:<window>` into its parts.
     static bool parse_history_topic(const QString& topic, QString& broker, qint64& token, QString& window);
 
-    /// Days covered by a window string (`"1d"` / `"5d"` …). Defaults to 1.
-    static int days_for_window(const QString& window);
+    /// Where a window that ends at `now_secs` begins (epoch seconds). "1d" is the session the broker's quotes
+    /// belong to, from its opening: today's, or the last one while the market is closed.
+    static qint64 window_start(const QString& broker, const QString& window, qint64 now_secs);
 
     bool registered_ = false;
 
@@ -81,6 +82,7 @@ class OISnapshotter : public QObject, public fincept::datahub::Producer {
     /// minute bucket.
     struct LastTick {
         OISample sample;
+        OISample stored; ///< the last one written (ts_minute 0: none)
         bool dirty = false;
     };
     QHash<qint64, LastTick> last_tick_;

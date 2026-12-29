@@ -8,6 +8,8 @@ struct CustomIndexConstituent {
     QString symbol;
     double weight = 0.0; // 0–100 percentage
     double price_at_create = 0.0;
+    double fx_at_create = 0.0; ///< of one unit of that price, in the portfolio's currency; 0: not kept (an older index)
+    QStringList splits;        ///< since then, as the recorded levels account for them (PortfolioIndexLevel.h)
 };
 
 struct CustomIndex {
@@ -37,9 +39,12 @@ class CustomIndexRepository : public BaseRepository<CustomIndex> {
     Result<QVector<CustomIndex>> list_all();
     Result<CustomIndex> get(const QString& id);
     Result<void> remove(const QString& id);
+    Result<void> update_constituents(const QString& id, const QVector<CustomIndexConstituent>& constituents);
 
     // ── Index values ──────────────────────────────────────────────────────────
     Result<void> save_value(const QString& index_id, const QString& date, double value);
+    /// Deletes the levels of `from` (YYYY-MM-DD) and later.
+    Result<void> remove_values(const QString& index_id, const QString& from);
     /// The most recent `limit` recorded levels (all when limit <= 0), oldest first.
     Result<QVector<CustomIndexValue>> get_values(const QString& index_id, int limit = 365);
 

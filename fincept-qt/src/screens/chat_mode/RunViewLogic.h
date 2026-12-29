@@ -820,6 +820,10 @@ struct ComposerContextData {
     QStringList symbols;
     QString portfolio_id;
     QString portfolio_name;
+    QString portfolio_table; ///< its positions as text (OwnDataTable.h); empty: only the name is sent
+    QString watchlist_id;
+    QString watchlist_name;
+    QString watchlist_table; ///< its symbols and prices as text; empty: only the name is sent
     int profile_id = 0;
     QString profile_name;
     QString attachment_name;
@@ -832,7 +836,18 @@ struct ComposedPrompt {
     int attachment_chars_sent = 0;
 };
 
-/// `user_text` followed by the context lines and the attachment, as sent to the
+/// Characters for each of `tables` tables that go with a message. Fixed while the message is
+/// written, so that what the user looks at beforehand is what is sent; the longest message of
+/// the composer still fits beside them. `model_limit`: what the engine's model has room for.
+inline int own_table_budget(int attachment_chars, int tables, qsizetype model_limit) {
+    if (tables <= 0)
+        return 0;
+    const int whole = agent_tasks::kRunPromptMaxChars - agent_tasks::kChatMessageMaxChars - 4000;
+    const int room = std::clamp(whole - std::max(0, attachment_chars) / 2, 8000, whole);
+    return std::max(1500, static_cast<int>(std::min<qsizetype>(room, model_limit)) / tables);
+}
+
+/// `user_text` followed by the context lines, the tables and the attachment, as sent to the
 /// agent. The attachment gets at most `max_attachment_chars` and never more than
 /// what keeps the whole prompt within `max_total_chars` (TaskRunService refuses
 /// longer prompts); a cut attachment ends with a note saying how much is missing.
@@ -846,6 +861,8 @@ inline ComposedPrompt compose_run_prompt(const QString& user_text, const Compose
         lines << rv_tr("Symbols: %1").arg(c.symbols.join(QStringLiteral(", ")));
     if (!c.portfolio_name.isEmpty() || !c.portfolio_id.isEmpty())
         lines << rv_tr("Portfolio: %1").arg(c.portfolio_name.isEmpty() ? c.portfolio_id : c.portfolio_name);
+    if (!c.watchlist_name.isEmpty() || !c.watchlist_id.isEmpty())
+        lines << rv_tr("Watchlist: %1").arg(c.watchlist_name.isEmpty() ? c.watchlist_id : c.watchlist_name);
     if (!c.profile_name.isEmpty())
         lines << rv_tr("Investment profile: %1").arg(c.profile_name);
     if (lines.isEmpty() && c.attachment_text.isEmpty()) {
@@ -856,6 +873,9 @@ inline ComposedPrompt compose_run_prompt(const QString& user_text, const Compose
     if (!lines.isEmpty())
         text += QStringLiteral("\n\n") + rv_tr("Context from the terminal:") + QStringLiteral("\n- ") +
                 lines.join(QStringLiteral("\n- "));
+    for (const QString& table : {c.portfolio_table, c.watchlist_table}) // each says itself what it is
+        if (!table.isEmpty())
+            text += QStringLiteral("\n\n<<<\n") + table + QStringLiteral("\n>>>");
     if (c.attachment_text.isEmpty()) {
         out.text = text;
         return out;
@@ -921,6 +941,39 @@ inline SplitPrompt split_composed_prompt(const QString& stored) {
         out.context.clear();
     }
     return out;
+}
+
+/// The context block of a message in one line, "Symbols: AAPL · Portfolio: Growth · Attached text
+/// "notes.txt"": without the tables and the attached text themselves.
+inline QString sent_with_line(const QString& context, int max_chars = 200) {
+    const QString att_head = rv_tr("Attached text \"%1\":").section(QStringLiteral("%1"), 0, 0);
+    QString heads;
+    qsizetype from = 0;
+    while (from < context.size()) {
+        const qsizetype open = context.indexOf(QStringLiteral("<<<\n"), from);
+        const QString head = context.mid(from, open < 0 ? -1 : open - from);
+        heads += head + QLatin1Char('\n');
+        // The attached text comes last and may hold anything, these marks too.
+        if (open < 0 || head.trimmed().section(QLatin1Char('\n'), -1).startsWith(att_head))
+            break;
+        const qsizetype close = context.indexOf(QStringLiteral("\n>>>"), open);
+        if (close < 0)
+            break;
+        from = close + 4;
+    }
+    QStringList parts;
+    for (const QString& raw : heads.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+        QString part = raw.simplified();
+        if (part.isEmpty() || part == rv_tr("Context from the terminal:"))
+            continue;
+        if (part.startsWith(QLatin1String("- ")))
+            part.remove(0, 2);
+        else if (part.startsWith(att_head) && part.endsWith(QLatin1Char(':')))
+            part.chop(1);
+        parts << part;
+    }
+    const QString line = parts.join(QStringLiteral(" · "));
+    return line.size() > max_chars ? line.left(max_chars - 1) + QChar(0x2026) : line;
 }
 
 } // namespace fincept::chat_mode::run_view

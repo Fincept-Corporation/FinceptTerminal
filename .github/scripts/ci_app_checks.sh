@@ -45,6 +45,7 @@ FALLBACK_SELFTESTS="
 --selftest-live-table
 --selftest-fno-algo
 --selftest-universe-scan
+--selftest-algo-paper
 --selftest-paper
 --selftest-portfolio-monitor
 --selftest-portfolio-replication

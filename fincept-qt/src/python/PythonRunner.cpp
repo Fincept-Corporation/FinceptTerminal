@@ -1,7 +1,9 @@
 #include "python/PythonRunner.h"
 
 #include "core/config/AppPaths.h"
+#include "core/i18n/LanguageManager.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "core/privacy/LogRedact.h"
 #include "core/process/ProcessTree.h"
 #include "core/telemetry/UsageReporter.h"
@@ -32,6 +34,7 @@
 #include <QUuid>
 #include <QtConcurrent/QtConcurrentRun>
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 
@@ -287,8 +290,9 @@ void PythonRunner::shutdown_now() {
     if (shutting_down_)
         return;
     shutting_down_ = true;
-    const qsizetype queued = queue_.size();
-    queue_.clear(); // dropped: no callback runs during teardown
+    const int queued = lanes_.waiting();
+    lanes_.clear(); // dropped: no callback runs during teardown
+    queue_check_.stop();
     const QList<QProcess*> running = proc_buffers_.keys();
     for (QProcess* p : running) {
         p->disconnect(this); // finished / errorOccurred / readyRead no longer reach the runner
@@ -302,7 +306,7 @@ void PythonRunner::shutdown_now() {
         delete p;
     }
     proc_buffers_.clear();
-    active_count_ = 0;
+    active_.clear();
     if (!running.isEmpty() || queued > 0)
         LOG_INFO("Python", QString("Scripts stopped for shutdown running=%1 queued=%2").arg(running.size()).arg(queued));
 }
@@ -496,8 +500,12 @@ static QString pyrunner_not_set_up_message() {
 }
 
 QString PythonRunner::python_unavailable_message() {
-    return PythonSetupManager::instance().is_running() ? pyrunner_setup_pending_message()
-                                                       : pyrunner_not_set_up_message();
+    auto& setup = PythonSetupManager::instance();
+    if (setup.is_running())
+        return pyrunner_setup_pending_message();
+    if (setup.is_repairing())
+        return tr("The Python environment is being repaired. This feature will work when that is done.");
+    return pyrunner_not_set_up_message();
 }
 
 // Install on demand. First run installs only the essentials, so an import
@@ -584,7 +592,7 @@ static PythonResult pyrunner_decode_output(const QByteArray& stdout_bytes, const
 }
 
 /// Output up to this size is decoded inline — the thread hop would cost more.
-static constexpr qsizetype kPyRunnerInlineDecodeBytes = 64 * 1024;
+static constexpr qsizetype kPyRunnerInlineDecodeBytes = 64LL * 1024;
 /// Off-thread decodes not yet delivered. Runner thread only. While non-zero a
 /// small result takes the pool too, so completions keep their finish order.
 static int g_pyrunner_decodes_in_flight = 0;
@@ -624,6 +632,14 @@ static void pyrunner_decode_then(QObject* runner, QByteArray out, QByteArray err
     });
 }
 
+/// Why a run was ended on purpose — by its caller or by a repair of the environment — which is
+/// then its error text. Empty when it ended by itself, timed out or crashed.
+static QString pyrunner_ended_because(const QProcess* proc) {
+    if (proc->property(kPyRunnerCancelledProp).toBool())
+        return QStringLiteral("Cancelled");
+    return process::stop_reason(proc);
+}
+
 // Scripts that require NumPy 1.x environment
 static const QStringList kNumpy1Scripts = {
     // gluonts_wrapper / functime_wrapper are not listed: they use scikit-learn and
@@ -639,6 +655,8 @@ PythonRunner& PythonRunner::instance() {
 PythonRunner::PythonRunner() {
     g_runner.store(this);
     scripts_dir_ = find_scripts_dir();
+    queue_check_.setInterval(1000);
+    connect(&queue_check_, &QTimer::timeout, this, &PythonRunner::start_next);
 
     // Try fast, non-blocking venv detection first
     python_path_ = find_python_sync();
@@ -661,6 +679,14 @@ PythonRunner::PythonRunner() {
     connect(&setup, &PythonSetupManager::setup_complete, this, [this](bool success, const QString&) {
         if (success)
             refresh_interpreter();
+    });
+    // A repair has moved the environment away and installs it anew: until core_ready() there is
+    // no interpreter, and requests are answered with the progress instead of a failed start.
+    connect(&setup, &PythonSetupManager::running_changed, this, [this](bool running) {
+        if (running && QFileInfo(python_path_).isAbsolute() && !QFileInfo::exists(python_path_)) {
+            python_path_.clear();
+            start_next();
+        }
     });
 }
 
@@ -714,6 +740,12 @@ QProcessEnvironment PythonRunner::build_python_env() const {
         if (!env.contains(QLatin1String(var)))
             env.insert(QLatin1String(var), numeric_threads);
     }
+
+    // The user's own market, for scripts whose default would otherwise be American.
+    for (const auto& [name, value] : fincept::core::market::home_market_environment())
+        env.insert(name, value);
+    // Some sources name a company in the local script and in English.
+    env.insert(QStringLiteral("FINCEPT_UI_LANGUAGE"), fincept::i18n::LanguageManager::instance().current_language());
 
     const QString install_dir = PythonSetupManager::instance().install_dir();
     env.insert("FINCEPT_DATA_DIR", install_dir);
@@ -933,11 +965,7 @@ void PythonRunner::run_with_options(const QString& script, const QStringList& ar
     }
 
     if (python_init_done_ && python_path_.isEmpty()) {
-        cb({false,
-            {},
-            PythonSetupManager::instance().is_running() ? pyrunner_setup_pending_message()
-                                                        : pyrunner_not_set_up_message(),
-            -1});
+        cb({false, {}, python_unavailable_message(), -1});
         return;
     }
 
@@ -961,13 +989,33 @@ void PythonRunner::run_with_options(const QString& script, const QStringList& ar
     // Queue the request and start if under concurrency limit.
     // kTimeoutFromScript defers to the per-tree table; an explicit 0 disables the
     // watchdog, which is why the sentinel is negative rather than 0.
-    const int resolved_timeout =
-        (opts.timeout_ms == kTimeoutFromScript) ? default_timeout_for_script(script) : opts.timeout_ms;
+    const bool budget_from_script = opts.timeout_ms == kTimeoutFromScript;
+    const int resolved_timeout = budget_from_script ? default_timeout_for_script(script) : opts.timeout_ms;
+    // The budget of a whole script folder says how long its longest command may take,
+    // not how long this one will: there the command decides. A caller's own budget does.
+    const bool long_run = opts.length != RunLength::Auto ? opts.length == RunLength::Long
+                          : budget_from_script           ? known_long_run(script, args)
+                                               : resolved_timeout <= 0 || resolved_timeout > kDefaultTimeoutMs;
 
-    queue_.enqueue({script, args, std::move(cb), std::move(on_line), opts.stdin_data,
-                    script_supports_arg_spill(script, args), opts.expect_json, resolved_timeout, opts.cancel_token,
-                    opts.credential_allowlist, opts.max_output_bytes, opts.stream_stdout});
+    enqueue({script, args, std::move(cb), std::move(on_line), opts.stdin_data, script_supports_arg_spill(script, args),
+             opts.expect_json, resolved_timeout, opts.cancel_token, opts.credential_allowlist, opts.max_output_bytes,
+             opts.stream_stdout, long_run});
+}
+
+void PythonRunner::enqueue(QueuedRequest request) {
+    const bool long_run = request.long_run;
+    lanes_.add(std::move(request), long_run);
     start_next();
+}
+
+int PythonRunner::running_long() const {
+    return static_cast<int>(std::count_if(active_.cbegin(), active_.cend(), [](const ActiveRun& run) {
+        return run.long_run || run.started.hasExpired(kDefaultTimeoutMs);
+    }));
+}
+
+PythonRunner::QueueState PythonRunner::queue_state() const {
+    return {static_cast<int>(active_.size()), running_long(), lanes_.waiting(), lanes_.waiting_long(), max_concurrent_};
 }
 
 /// Run arbitrary Python code (for notebook/colab cells).
@@ -983,11 +1031,7 @@ void PythonRunner::run_code(const QString& code, Callback cb) {
     }
 
     if (python_init_done_ && python_path_.isEmpty()) {
-        cb({false,
-            {},
-            PythonSetupManager::instance().is_running() ? pyrunner_setup_pending_message()
-                                                        : pyrunner_not_set_up_message(),
-            -1});
+        cb({false, {}, python_unavailable_message(), -1});
         return;
     }
 
@@ -1017,42 +1061,73 @@ void PythonRunner::run_code(const QString& code, Callback cb) {
     // A watchdog floor here too: an endless cell would otherwise hold one of the
     // three concurrency slots forever. A notebook cell may legitimately train for
     // a long time, so use the long-run budget rather than the 5-minute default.
-    queue_.enqueue(
-        {"__code__:" + temp_path, {}, std::move(cb), {}, {}, false, true, kLongRunTimeoutMs, nullptr, std::nullopt, 0,
-         true});
-    start_next();
+    // Nothing says how long this code takes, and a workflow step usually takes
+    // seconds: it waits as a short run, and counts as a long one once it proves to be.
+    enqueue({"__code__:" + temp_path,
+             {},
+             std::move(cb),
+             {},
+             {},
+             false,
+             true,
+             kLongRunTimeoutMs,
+             nullptr,
+             std::nullopt,
+             0,
+             true,
+             false});
 }
 
 void PythonRunner::start_next() {
     // After shutdown() nothing is spawned; queued requests are dropped.
     if (shutting_down_) {
-        queue_.clear();
+        lanes_.clear();
         return;
     }
-    // Don't start if Python detection is still in progress
-    if (!python_init_done_)
-        return;
+    // Cancelled while it waited: answered now, not when its turn would have come.
+    const auto cancelled =
+        lanes_.take_if([](const QueuedRequest& r) { return r.cancel_token && r.cancel_token->load(); });
+    for (const QueuedRequest& r : cancelled)
+        r.cb({false, {}, QStringLiteral("Cancelled"), -1});
 
-    while (active_count_ < max_concurrent_ && !queue_.isEmpty()) {
-        auto req = queue_.dequeue();
+    // Not while Python detection is still in progress, and not while a repair looks at the
+    // environments or moves them (queue_check_ goes on asking).
+    if (python_init_done_ && !PythonSetupManager::instance().holds_programs())
+        start_waiting();
+
+    // A callback above may have shut the runner down or changed the queue.
+    if (shutting_down_)
+        return;
+    if (lanes_.is_empty())
+        queue_check_.stop();
+    else if (!queue_check_.isActive())
+        queue_check_.start();
+    if (const QueueState now = queue_state(); now != last_state_) {
+        last_state_ = now;
+        emit queue_changed();
+    }
+}
+
+void PythonRunner::start_waiting() {
+    while (auto next = lanes_.take(static_cast<int>(active_.size()), running_long(), max_concurrent_)) {
+        QueuedRequest req = std::move(*next);
 
         if (python_path_.isEmpty()) {
             // Python became unavailable — fail the request
-            req.cb({false,
-                    {},
-                    PythonSetupManager::instance().is_running() ? pyrunner_setup_pending_message()
-                                                                : pyrunner_not_set_up_message(),
-                    -1});
+            req.cb({false, {}, python_unavailable_message(), -1});
             continue;
         }
 
-        // Cancelled while it waited in the queue: never spawn it, never take a slot.
+        // Raised since the queue was looked through: never spawn it, never take a slot.
         if (req.cancel_token && req.cancel_token->load()) {
             req.cb({false, {}, QStringLiteral("Cancelled"), -1});
             continue;
         }
 
-        ++active_count_;
+        const quint64 run_no = ++last_run_;
+        ActiveRun& active = active_[run_no];
+        active.long_run = req.long_run;
+        active.started.start();
 
         // Determine if this is inline code or a script file
         bool is_code = req.script.startsWith("__code__:");
@@ -1313,18 +1388,21 @@ void PythonRunner::start_next() {
         auto script_name = std::move(req.script);
 
         connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-                [this, proc, cb, handled, timed_out, budget_ms, script_name, is_code, temp_file,
+                [this, run_no, proc, cb, handled, timed_out, budget_ms, script_name, is_code, temp_file,
                  expect_json = req.expect_json](int exit_code, QProcess::ExitStatus exit_status) {
                     if (handled->exchange(true))
                         return; // errorOccurred already handled this proc
+                    // Why it ended, read now: `proc` is gone by the time an
+                    // off-thread decode of its output comes back.
+                    const bool was_timed_out = timed_out->load();
+                    const QString ended_because = pyrunner_ended_because(proc);
+                    const bool was_capped = proc->property(kPyRunnerOutputCappedProp).toBool();
                     // Ended by itself (not by the watchdog, a cancel or the output
                     // cap): what it started on purpose — rdagents' log viewer, the
                     // MCP server mcp_tools.py launches — keeps running. Any other
                     // end leaves the rest of the tree to its job's kill-on-close
                     // (Windows), which reaps it when `proc` is deleted below.
-                    if (exit_status == QProcess::NormalExit && !timed_out->load() &&
-                        !proc->property(kPyRunnerCancelledProp).toBool() &&
-                        !proc->property(kPyRunnerOutputCappedProp).toBool())
+                    if (exit_status == QProcess::NormalExit && !was_timed_out && ended_because.isEmpty() && !was_capped)
                         process::release_tree(proc);
                     // Collect any remaining buffered data
                     auto& bufs = proc_buffers_[proc];
@@ -1356,14 +1434,8 @@ void PythonRunner::start_next() {
                         QFile::remove(temp_file);
                     }
 
-                    // Why it ended, read now: `proc` is gone by the time an
-                    // off-thread decode of its output comes back.
-                    const bool was_timed_out = timed_out->load();
-                    const bool was_cancelled = proc->property(kPyRunnerCancelledProp).toBool();
-                    const bool was_capped = proc->property(kPyRunnerOutputCappedProp).toBool();
-
-                    auto finish = [this, cb, budget_ms, script_name, is_code, exit_code, duration_ms, was_timed_out,
-                                   was_cancelled, was_capped](PythonResult result) {
+                    auto finish = [this, run_no, cb, budget_ms, script_name, is_code, exit_code, duration_ms,
+                                   was_timed_out, ended_because, was_capped](PythonResult result) {
                         if (shutting_down_)
                             return; // decoded after shutdown(): nobody is waiting any more
                         if (was_timed_out) {
@@ -1372,9 +1444,9 @@ void PythonRunner::start_next() {
                                 result.error =
                                     QString("Script timed out after %1 s and was killed").arg(budget_ms / 1000);
                         }
-                        if (was_cancelled) {
+                        if (!ended_because.isEmpty()) {
                             result.success = false;
-                            result.error = QStringLiteral("Cancelled");
+                            result.error = ended_because;
                         }
                         if (was_capped) {
                             result.success = false;
@@ -1396,15 +1468,15 @@ void PythonRunner::start_next() {
                                                         .arg(script_name)
                                                         .arg(exit_code)
                                                         .arg(duration_ms));
-                            else if (!was_timed_out && !was_cancelled)
+                            else if (!was_timed_out && ended_because.isEmpty())
                                 LOG_ERROR("Python", QString("Script failed script=%1 exit=%2 duration_ms=%3 reason=error "
                                                             "error=\"%4\"")
                                                         .arg(script_name)
                                                         .arg(exit_code)
                                                         .arg(duration_ms)
                                                         .arg(privacy::redact_text(first_line)));
-                            // A timeout was counted by the watchdog; a cancel is not a failure.
-                            if (!was_timed_out && !was_cancelled)
+                            // A timeout was counted by the watchdog; ended on purpose is not a failure.
+                            if (!was_timed_out && ended_because.isEmpty())
                                 telemetry::UsageReporter::note_python_error(
                                     script_name, QStringLiteral("exit=%1").arg(exit_code), result.error);
                         } else if (!is_code) {
@@ -1420,7 +1492,7 @@ void PythonRunner::start_next() {
 
                         (*cb)(std::move(result));
 
-                        --active_count_;
+                        active_.remove(run_no);
                         start_next(); // drain queue
                     };
                     // Decoding the output (UTF-8, JSON extraction, the validating
@@ -1430,7 +1502,7 @@ void PythonRunner::start_next() {
                 });
 
         connect(proc, &QProcess::errorOccurred, this,
-                [this, proc, cb, handled, timed_out, budget_ms, is_code, temp_file,
+                [this, run_no, proc, cb, handled, timed_out, budget_ms, is_code, temp_file,
                  error_script = script_name](QProcess::ProcessError err) {
                     // WriteError (the script exited without reading stdin) and ReadError
                     // are not fatal: the process is alive or about to emit finished()
@@ -1463,8 +1535,9 @@ void PythonRunner::start_next() {
                     if (is_code && !temp_file.isEmpty())
                         QFile::remove(temp_file);
                     QString message = "Process error: " + error_msg;
-                    if (proc->property(kPyRunnerCancelledProp).toBool())
-                        message = QStringLiteral("Cancelled");
+                    const QString ended_because = pyrunner_ended_because(proc);
+                    if (!ended_because.isEmpty())
+                        message = ended_because;
                     else if (proc->property(kPyRunnerOutputCappedProp).toBool())
                         message = pyrunner_output_capped_message();
                     else if (timed_out->load())
@@ -1474,7 +1547,7 @@ void PythonRunner::start_next() {
                     else if (err == QProcess::Crashed && !stderr_tail.isEmpty())
                         message += "\n" + stderr_tail;
                     // Timeout / cancel / output cap were logged where they happened.
-                    if (!is_code && !timed_out->load() && !proc->property(kPyRunnerCancelledProp).toBool() &&
+                    if (!is_code && !timed_out->load() && ended_because.isEmpty() &&
                         !proc->property(kPyRunnerOutputCappedProp).toBool())
                         LOG_ERROR("Python", QString("Script failed script=%1 reason=%2 error=\"%3\"")
                                                 .arg(error_script,
@@ -1483,7 +1556,7 @@ void PythonRunner::start_next() {
                                                      privacy::redact_text(error_msg.left(200))));
                     (*cb)({false, {}, message, -1});
 
-                    --active_count_;
+                    active_.remove(run_no);
                     start_next(); // drain queue
                 });
 
@@ -1492,17 +1565,17 @@ void PythonRunner::start_next() {
         // GUI-thread cost of this spawn: the environment (credential reads on a
         // cache miss) plus CreateProcess / fork+exec. Over 50 ms is a visible hitch.
         const qint64 spawn_ms = spawn_clock.elapsed();
-        const QString started_line = QString("Script started script=%1 active=%2 max=%3 queued=%4 timeout_s=%5 "
-                                             "env_ms=%6 spawn_ms=%7 tree=%8")
-                                         .arg(started_name)
-                                         .arg(active_count_)
-                                         .arg(max_concurrent_)
-                                         .arg(queue_.size())
-                                         .arg(req.timeout_ms / 1000)
-                                         .arg(env_ms)
-                                         .arg(spawn_ms)
-                                         .arg(process::tree_owned(proc) ? QStringLiteral("owned")
-                                                                        : QStringLiteral("none"));
+        const QString started_line =
+            QString("Script started script=%1 lane=%2 active=%3 max=%4 queued=%5 "
+                    "timeout_s=%6 env_ms=%7 spawn_ms=%8 tree=%9")
+                .arg(started_name, req.long_run ? QStringLiteral("long") : QStringLiteral("short"))
+                .arg(active_.size())
+                .arg(max_concurrent_)
+                .arg(lanes_.waiting())
+                .arg(req.timeout_ms / 1000)
+                .arg(env_ms)
+                .arg(spawn_ms)
+                .arg(process::tree_owned(proc) ? QStringLiteral("owned") : QStringLiteral("none"));
         if (spawn_ms >= 50)
             LOG_WARN("Python", "Slow script spawn on the GUI thread: " + started_line);
         else

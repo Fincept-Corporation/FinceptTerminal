@@ -44,7 +44,7 @@ class RealEstateAnalyzer(AlternativeInvestmentBase):
         operating_expenses = self.operating_expenses or Decimal('0')
 
         noi = effective_gross_income - operating_expenses
-        return max(noi, Decimal('0'))
+        return noi  # below zero when the costs exceed the rent
 
     def calculate_cap_rate(self, market_value: Decimal = None) -> Optional[Decimal]:
         """

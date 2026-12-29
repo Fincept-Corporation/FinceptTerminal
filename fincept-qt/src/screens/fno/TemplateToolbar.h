@@ -29,6 +29,8 @@ class TemplateToolbar : public QWidget {
   private:
     void retranslateUi();
 
+    void name_templates();
+
     QLabel* template_label_ = nullptr;
     QLabel* width_label_ = nullptr;
     QLabel* shift_label_ = nullptr;

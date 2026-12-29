@@ -89,6 +89,28 @@ void MarketsScreen::create_panels() {
             create_panel(cfg, grid_host_);
 }
 
+void MarketsScreen::show_panel_set(const QVector<MarketPanelConfig>& set) {
+    if (!maximised_id_.isEmpty())
+        restore_maximised();
+    if (set != configs_) {
+        configs_ = set;
+        for (const QString& id : panels_.keys()) {
+            if (config_by_id(id))
+                continue;
+            MarketPanel* p = panels_.take(id);
+            p->hide();
+            p->deleteLater();
+        }
+        for (const auto& cfg : std::as_const(configs_))
+            if (MarketPanel* p = panel_by_id(cfg.id); p && p->config() != cfg)
+                p->update_config(cfg);
+        create_panels();
+        undo_ = Undo{}; // what it would bring back belonged to the other set
+    }
+    build_grid(false);
+    push_panel_symbols();
+}
+
 void MarketsScreen::wire_panel(MarketPanel* p) {
     connect(p, &MarketPanel::edit_requested, this, &MarketsScreen::open_editor);
     connect(p, &MarketPanel::delete_requested, this, &MarketsScreen::on_panel_delete);
@@ -201,10 +223,10 @@ void MarketsScreen::apply_reflow() {
         build_grid();
 }
 
-void MarketsScreen::build_grid() {
+void MarketsScreen::build_grid(bool keep_sizes) {
     if (!maximised_id_.isEmpty())
         restore_maximised();
-    if (h_splitter_ && grid_columns_ == kSavedColumns) {
+    if (keep_sizes && h_splitter_ && grid_columns_ == kSavedColumns) {
         save_vsplit_state();
         save_splitter_state();
     }
@@ -302,18 +324,31 @@ void MarketsScreen::save_splitter_state() {
     if (!h_splitter_ || grid_columns_ != kSavedColumns || h_splitter_->count() != kSavedColumns)
         return;
     const QString state = QString::fromLatin1(h_splitter_->saveState().toBase64());
+    if (state == h_sizes_)
+        return;
+    h_sizes_ = state;
+    state_changed();
     (void)QtConcurrent::run([state]() { SettingsRepository::instance().set("markets_splitter_state", state); });
+}
+
+void MarketsScreen::save_body_sizes() {
+    if (!detail_ || body_split_->count() < 2)
+        return;
+    const QString state = QString::fromLatin1(body_split_->saveState().toBase64());
+    if (state == body_sizes_)
+        return;
+    body_sizes_ = state;
+    save_pref(QStringLiteral("markets_body_split"), state);
 }
 
 void MarketsScreen::restore_splitter_state() {
     if (!h_splitter_ || h_splitter_->count() != kSavedColumns)
         return;
-    const auto res = SettingsRepository::instance().get("markets_splitter_state");
     bool restored = false;
-    if (res.is_ok() && !res.value().isEmpty()) {
-        const QString saved = res.value();
-        const int sep = static_cast<int>(saved.indexOf(QLatin1Char('|'))); // legacy "h|v" form
-        restored = h_splitter_->restoreState(QByteArray::fromBase64((sep < 0 ? saved : saved.left(sep)).toLatin1()));
+    if (!h_sizes_.isEmpty()) {
+        const int sep = static_cast<int>(h_sizes_.indexOf(QLatin1Char('|'))); // legacy "h|v" form
+        restored =
+            h_splitter_->restoreState(QByteArray::fromBase64((sep < 0 ? h_sizes_ : h_sizes_.left(sep)).toLatin1()));
     }
     if (!restored)
         h_splitter_->setSizes(QList<int>(kSavedColumns, 1000));
@@ -336,15 +371,16 @@ void MarketsScreen::save_vsplit_state() {
     QJsonObject root;
     root["cols"] = cols;
     const QString json = QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
-    (void)QtConcurrent::run(
-        [json]() { SettingsRepository::instance().set("markets_vsplit_state", json, "market_data"); });
+    if (json == v_sizes_)
+        return;
+    v_sizes_ = json;
+    save_pref(QStringLiteral("markets_vsplit_state"), json);
 }
 
 bool MarketsScreen::restore_vsplit_state() {
-    const auto res = SettingsRepository::instance().get("markets_vsplit_state");
-    if (!res.is_ok() || res.value().isEmpty())
+    if (v_sizes_.isEmpty())
         return false;
-    const QJsonArray cols = QJsonDocument::fromJson(res.value().toUtf8()).object().value("cols").toArray();
+    const QJsonArray cols = QJsonDocument::fromJson(v_sizes_.toUtf8()).object().value("cols").toArray();
     if (cols.size() != col_splitters_.size())
         return false;
     bool all = true;
@@ -697,20 +733,11 @@ void MarketsScreen::reset_panels() {
     if (QMessageBox::question(this, tr("Reset Panels"), tr("Reset all panels to defaults?"),
                               QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
         return;
-    if (!maximised_id_.isEmpty())
-        restore_maximised();
-    MarketPanelStore::instance().reset_to_defaults();
-    configs_ = MarketPanelStore::instance().load();
-    for (MarketPanel* p : std::as_const(panels_)) {
-        p->hide();
-        p->deleteLater();
-    }
-    panels_.clear();
-    undo_ = Undo{};
-    create_panels();
-    (void)QtConcurrent::run([]() { SettingsRepository::instance().set("markets_vsplit_state", QString(), "market_data"); });
-    build_grid();
-    push_panel_symbols();
+    stand_in_ = false; // asked for: these may replace panels that could not be read
+    v_sizes_.clear();
+    save_pref(QStringLiteral("markets_vsplit_state"), QString());
+    show_panel_set(MarketPanelStore::build_defaults());
+    flush_config_save();
     update_banner();
 }
 

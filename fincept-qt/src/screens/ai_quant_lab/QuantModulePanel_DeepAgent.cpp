@@ -2,6 +2,7 @@
 //
 // Deep Agent panel — tabbed: LangGraph Deep Analysis + RD-Agent Research.
 // Extracted from QuantModulePanel.cpp to keep that file maintainable.
+#include "core/market/MarketProfile.h"
 #include "screens/ai_quant_lab/QuantModulePanel.h"
 #include "screens/ai_quant_lab/QuantModulePanel_Common.h"
 #include "screens/ai_quant_lab/QuantModulePanel_GsHelpers.h"
@@ -10,8 +11,8 @@
 #include "services/billing/PlanAccess.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/AutoLoadPane.h"
-#include "ui/widgets/Requirements.h"
 #include "ui/widgets/EmptyState.h"
+#include "ui/widgets/Requirements.h"
 
 #include <QAbstractItemView>
 #include <QCheckBox>
@@ -27,9 +28,9 @@
 #include <QSpinBox>
 #include <QString>
 #include <QTabWidget>
-#include <QTimer>
 #include <QTableWidget>
 #include <QTextEdit>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -89,6 +90,22 @@ QString deep_llm_cost_note(const QJsonObject& llm_cfg, const QString& fallback, 
     return fallback;
 }
 
+/// "US" / "Indonesia" / "global": the market named in the sample tasks.
+QString quant_home_market() {
+    const auto& home = core::market::MarketProfileStore::instance().current();
+    if (home.id == QLatin1String("US"))
+        return QStringLiteral("US");
+    return home.id == QLatin1String("GLOBAL") ? QuantModulePanel::tr("global")
+                                              : core::market::market_profile_name(home);
+}
+
+/// The markets a research run can target, the user's own first shown.
+void fill_quant_markets(QComboBox* box) {
+    for (const auto& p : core::market::all_market_profiles())
+        box->addItem(p.id);
+    box->setCurrentText(core::market::MarketProfileStore::instance().current_id());
+}
+
 } // namespace
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -146,10 +163,12 @@ QWidget* QuantModulePanel::build_deep_agent_panel() {
 
         auto* task_edit = new QTextEdit(da_w);
         task_edit->setPlaceholderText(tr("Describe your analysis task...\n"
-                                         "e.g. \"Conduct a full investment analysis of NVDA: research fundamentals, "
-                                         "assess risks, and give a buy/sell/hold recommendation with price target\""));
-        task_edit->setPlainText(tr("Conduct a full investment analysis of NVDA: research fundamentals, assess risks, "
-                                   "and give a buy/sell/hold recommendation with a price target."));
+                                         "e.g. \"Conduct a full investment analysis of %1: research fundamentals, "
+                                         "assess risks, and give a buy/sell/hold recommendation with price target\"")
+                                          .arg(core::market::home_symbol_list(QStringLiteral("NVDA"))));
+        task_edit->setPlainText(tr("Conduct a full investment analysis of %1: research fundamentals, assess risks, "
+                                   "and give a buy/sell/hold recommendation with a price target.")
+                                    .arg(core::market::home_symbol_list(QStringLiteral("NVDA"))));
         task_edit->setFixedHeight(90);
         task_edit->setStyleSheet(QString("QTextEdit { background:%1; color:%2; border:1px solid %3;"
                                          "font-family:%4; font-size:%5px; padding:6px; }")
@@ -506,14 +525,15 @@ QWidget* QuantModulePanel::build_rd_agent_tab(QComboBox* llm_combo) {
 
     auto* fm_task = new QTextEdit(fm_w);
     fm_task->setPlaceholderText(
-        tr("Describe the factor hypothesis...\ne.g. \"Discover momentum-based alpha factors for US equities\""));
-    fm_task->setPlainText(tr("Discover momentum-based alpha factors for US equities"));
+        tr("Describe the factor hypothesis...\ne.g. \"Discover momentum-based alpha factors for %1 equities\"")
+            .arg(quant_home_market()));
+    fm_task->setPlainText(tr("Discover momentum-based alpha factors for %1 equities").arg(quant_home_market()));
     fm_task->setFixedHeight(70);
     fm_task->setStyleSheet(input_ss());
     fm_vl->addWidget(build_input_row(tr("Task Description"), fm_task, fm_w));
 
     auto* fm_market = new QComboBox(fm_w);
-    fm_market->addItems({"US", "CN", "EU", "IN", "JP", "HK", "GLOBAL"});
+    fill_quant_markets(fm_market);
     fm_market->setStyleSheet(combo_ss());
     fm_vl->addWidget(build_input_row(tr("Target Market"), fm_market, fm_w));
 
@@ -635,14 +655,15 @@ QWidget* QuantModulePanel::build_rd_agent_tab(QComboBox* llm_combo) {
 
     auto* qr_goal = new QTextEdit(qr_w);
     qr_goal->setPlaceholderText(
-        tr("Research goal...\ne.g. \"Build a quantitative equity strategy for mid-cap US stocks\""));
-    qr_goal->setPlainText(tr("Build a quantitative equity strategy for mid-cap US stocks"));
+        tr("Research goal...\ne.g. \"Build a quantitative equity strategy for mid-cap %1 stocks\"")
+            .arg(quant_home_market()));
+    qr_goal->setPlainText(tr("Build a quantitative equity strategy for mid-cap %1 stocks").arg(quant_home_market()));
     qr_goal->setFixedHeight(70);
     qr_goal->setStyleSheet(input_ss());
     qr_vl->addWidget(build_input_row(tr("Research Goal"), qr_goal, qr_w));
 
     auto* qr_market = new QComboBox(qr_w);
-    qr_market->addItems({"US", "CN", "EU", "IN", "JP", "HK", "GLOBAL"});
+    fill_quant_markets(qr_market);
     qr_market->setStyleSheet(combo_ss());
     qr_vl->addWidget(build_input_row(tr("Target Market"), qr_market, qr_w));
 

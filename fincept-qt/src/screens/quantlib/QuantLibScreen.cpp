@@ -18,6 +18,7 @@
 #include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
 #include "ui/widgets/EnterprisePromo.h"
+#include "ui/widgets/symbol/SymbolSearchBox.h"
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
@@ -289,6 +290,7 @@ inline QString kStyle() {
                           "#qlAccess[tier=\"pro\"] { color: %3; }"
                           "#qlFieldLabel { color: %4; background: transparent; }"
                           "#qlFieldHint { color: %11; background: transparent; }"
+                          "#qlFieldHint[market=\"true\"] { color: %13; }"
                           "#qlFormWarn { color: %15; background: transparent; }"
                           "#qlFormBtn { background: %7; color: %5; border: 1px solid %8; padding: 2px 10px; "
                           "  font-weight: 700; }"
@@ -852,6 +854,7 @@ QWidget* QuantLibScreen::create_center_panel() {
     auto [param_panel, pbl] = make_panel(&params_title_, tr("REQUEST"));
     param_form_ = new QuantLibParamForm(this);
     connect(param_form_, &QuantLibParamForm::run_requested, this, &QuantLibScreen::on_execute);
+    pbl->addWidget(create_market_row());
     pbl->addWidget(param_form_);
 
     exec_btn_ = new QPushButton(tr("EXECUTE"));
@@ -951,6 +954,10 @@ void QuantLibScreen::retranslateUi() {
         params_title_->setText(tr("REQUEST"));
     if (param_form_)
         param_form_->retranslate();
+    if (market_row_) {
+        retranslate_market_row();
+        update_market_row();
+    }
     if (result_view_) {
         result_view_->retranslate();
         if (!result_view_->has_result()) {
@@ -1195,7 +1202,9 @@ void QuantLibScreen::on_endpoint_changed(int index) {
     if (ep != form_endpoint_) {
         form_endpoint_ = ep;
         param_form_->set_endpoint(ep, endpoint_examples().value(ep), last_bodies_.value(ep),
-                                  !services::QuantLibClient::is_get_endpoint(ep));
+                                  !services::QuantLibClient::is_get_endpoint(ep), last_marks_.value(ep));
+        market_filled_.clear();
+        update_market_row();
     }
     update_access_label();
 
@@ -1344,10 +1353,14 @@ void QuantLibScreen::populate_panels(int module_index) {
 
 void QuantLibScreen::remember_body(const QString& endpoint, const QJsonObject& body) {
     last_bodies_.insert(endpoint, body);
+    last_marks_.insert(endpoint, param_form_->marks());
     body_order_.removeAll(endpoint);
     body_order_.append(endpoint);
-    while (body_order_.size() > kQlRememberedBodies)
-        last_bodies_.remove(body_order_.takeFirst());
+    while (body_order_.size() > kQlRememberedBodies) {
+        const QString oldest = body_order_.takeFirst();
+        last_bodies_.remove(oldest);
+        last_marks_.remove(oldest);
+    }
     ScreenStateManager::instance().notify_changed(this);
 }
 
@@ -1490,6 +1503,8 @@ void QuantLibScreen::hideEvent(QHideEvent* event) {
         abandon_request();
         view_endpoint_.clear();
     }
+    if (std::exchange(run_when_filled_, false))
+        view_endpoint_.clear();
     QWidget::hideEvent(event);
 }
 
@@ -1511,6 +1526,7 @@ void QuantLibScreen::show_default_view(bool force) {
         view_endpoint_.clear(); // built when the screen is shown
         return;
     }
+    fill_from_market(/*by_user=*/false);
     if (!force && view_endpoint_ == ep)
         return;
     view_endpoint_ = ep;
@@ -1553,6 +1569,10 @@ void QuantLibScreen::start_default_run() {
     const QString ep = current_endpoint();
     if (ep.isEmpty() || ep != auto_endpoint_ || !isVisible())
         return;
+    if (market_pending_ == ep) { // the values of the symbol are on their way: one run, with them
+        run_when_filled_ = true;
+        return;
+    }
     if (loading_) {
         // The user's run of another endpoint keeps the single slot.
         if (loading_endpoint_ != ep) {
@@ -1589,8 +1609,9 @@ void QuantLibScreen::show_preview_for(const QString& endpoint, const QString& st
     if (body.isEmpty())
         body = QJsonDocument::fromJson(endpoint_examples().value(endpoint).toUtf8()).object();
     pv.inputs = ql_preview_inputs(body);
-    pv.inputs_heading = last_bodies_.contains(endpoint) ? tr("YOUR LAST INPUTS — EDIT THEM ON THE LEFT")
-                                                        : tr("SAMPLE INPUTS — EDIT THEM ON THE LEFT");
+    pv.inputs_heading = last_bodies_.contains(endpoint)  ? tr("YOUR LAST INPUTS — EDIT THEM ON THE LEFT")
+                        : param_form_->marks().isEmpty() ? tr("SAMPLE INPUTS — EDIT THEM ON THE LEFT")
+                                                         : tr("INPUTS FROM THE MARKET — EDIT THEM ON THE LEFT");
 
     const bool signed_in = auth::AuthManager::instance().is_authenticated();
     QString status;
@@ -1709,11 +1730,17 @@ void QuantLibScreen::select_landing_endpoint() {
 // ── IStatefulScreen ───────────────────────────────────────────────────────────
 
 QVariantMap QuantLibScreen::save_state() const {
-    QVariantMap bodies;
+    QVariantMap bodies, marks;
     for (const QString& ep : body_order_) {
         const auto it = last_bodies_.constFind(ep);
         if (it != last_bodies_.constEnd())
             bodies.insert(ep, QString::fromUtf8(QJsonDocument(it.value()).toJson(QJsonDocument::Compact)));
+        QJsonObject from_market;
+        const auto marked = last_marks_.value(ep);
+        for (auto m = marked.cbegin(); m != marked.cend(); ++m)
+            from_market.insert(m.key(), m.value().to_json());
+        if (!from_market.isEmpty())
+            marks.insert(ep, QString::fromUtf8(QJsonDocument(from_market).toJson(QJsonDocument::Compact)));
     }
     // Remembered results small enough to keep (most recent last).
     QVariantMap results;
@@ -1736,7 +1763,9 @@ QVariantMap QuantLibScreen::save_state() const {
         {"panel", active_panel_},
         {"endpoint", current_endpoint()},
         {"bodies", bodies},
+        {"marks", marks},
         {"body_order", body_order_},
+        {"market_symbol", market_symbol_own_ ? market_symbol_ : QString()},
         {"examples_rev", kQlExamplesRevision},
         {"results", results},
         {"result_order", result_order},
@@ -1774,7 +1803,13 @@ void QuantLibScreen::restore_state(const QVariantMap& state) {
     view_endpoint_.clear();
 
     // Remembered inputs first, so the form shows them for the restored endpoint.
+    if (const QString symbol = state.value("market_symbol").toString(); !symbol.isEmpty()) {
+        market_symbol_ = symbol;
+        market_symbol_own_ = true;
+        market_box_->set_text(symbol);
+    }
     const QVariantMap bodies = state.value("bodies").toMap();
+    const QVariantMap marks = state.value("marks").toMap();
     const QStringList order = state.value("body_order").toStringList();
     const int examples_rev = state.value("examples_rev", 1).toInt();
     for (const QString& ep : order) {
@@ -1783,6 +1818,9 @@ void QuantLibScreen::restore_state(const QVariantMap& state) {
         const QJsonDocument doc = QJsonDocument::fromJson(bodies.value(ep).toString().toUtf8());
         if (doc.isObject() && body_order_.size() < kQlRememberedBodies) {
             last_bodies_.insert(ep, doc.object());
+            const QJsonObject from_market = QJsonDocument::fromJson(marks.value(ep).toString().toUtf8()).object();
+            for (auto m = from_market.begin(); m != from_market.end(); ++m)
+                last_marks_[ep].insert(m.key(), services::MarketMark::from_json(m.value().toObject()));
             body_order_.removeAll(ep);
             body_order_.append(ep);
         }

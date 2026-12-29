@@ -1,6 +1,7 @@
 #include "SmartOrderEngine.h"
 
-#include "../core/logging/Logger.h"
+#include "core/logging/Logger.h"
+#include "trading/instruments/InstrumentService.h"
 
 #include <cmath>
 
@@ -11,13 +12,12 @@ SmartOrderEngine& SmartOrderEngine::instance() {
     return engine;
 }
 
-QMutex* SmartOrderEngine::get_symbol_lock(const QString& symbol, const QString& exchange, const QString& product) {
-    std::string key = (symbol + ":" + exchange + ":" + product).toStdString();
+QMutex* SmartOrderEngine::lock_for(const QString& key) {
     QMutexLocker locker(&lock_registry_mutex_);
-    auto it = symbol_locks_.find(key);
-    if (it == symbol_locks_.end())
-        it = symbol_locks_.emplace(key, std::make_unique<QMutex>()).first;
-    return it->second.get();
+    auto& lock = symbol_locks_[key.toStdString()];
+    if (!lock)
+        lock = std::make_unique<QMutex>();
+    return lock.get();
 }
 
 ApiResponse<QVector<BrokerPosition>> SmartOrderEngine::get_positions_cached(IBroker* broker,
@@ -56,27 +56,30 @@ void SmartOrderEngine::clear_all_caches() {
     position_cache_.clear();
 }
 
-double SmartOrderEngine::find_current_position(const QVector<BrokerPosition>& positions, const QString& symbol,
-                                               const QString& exchange, const QString& product) {
-    // Normalize both sides through product_from_broker_str: `product` is the
-    // lowercase enum string ("intraday"/"delivery"/"margin") while p.product_type
-    // is broker-native ("MIS"/"CNC"/"NRML" or "INTRADAY"/...), so a raw string ==
-    // never matched → current always read as 0 → "adjust to N" bought N more and
-    // "flatten to 0" silently no-op'd.
-    const ProductType want = product_from_broker_str(product);
-    for (const auto& p : positions) {
-        if (p.symbol == symbol && p.exchange == exchange &&
-            (product.isEmpty() || product_from_broker_str(p.product_type) == want)) {
-            return p.quantity;
-        }
-    }
-    return 0.0;
-}
-
 ApiResponse<SmartOrderResult> SmartOrderEngine::execute(IBroker* broker, const BrokerCredentials& creds,
                                                         const SmartOrder& order) {
-    auto* lock = get_symbol_lock(order.symbol, order.exchange, product_type_str(order.product_type));
-    QMutexLocker locker(lock);
+    UnifiedOrder unified;
+    unified.symbol = order.symbol;
+    unified.exchange = order.exchange;
+    unified.order_type = order.order_type;
+    unified.price = order.price;
+    unified.stop_price = order.trigger_price;
+    unified.product_type = order.product_type;
+    unified.source = order.source;
+    // Positions carry the listing's name; a strategy may spell it "NSE:RELIANCE" or "RELIANCE-EQ".
+    const QString broker_id = broker->profile().id;
+    auto& names = InstrumentService::instance();
+    if (names.has_list(broker_id)) {
+        names.load_from_db_worker(broker_id);
+        if (const auto listing = names.resolve(order.symbol, broker_id, order.exchange)) {
+            unified.symbol = listing->symbol;
+            unified.exchange = listing->exchange;
+        }
+    }
+    const QString key = QStringList{creds.access_token, creds.user_id, unified.exchange, unified.symbol,
+                                    product_type_str(order.product_type)}
+                            .join(QLatin1Char('|'));
+    QMutexLocker locker(lock_for(key));
 
     // Never trade off an unverified book: a smart order is a DELTA against the
     // current position, so an unknown position must abort before any delta is
@@ -89,70 +92,65 @@ ApiResponse<SmartOrderResult> SmartOrderEngine::execute(IBroker* broker, const B
                                     .arg(order.symbol, order.exchange, err));
         return {false, std::nullopt, "Cannot verify current position — order not sent: " + err};
     }
-    const QVector<BrokerPosition>& positions = pos_resp.data.value();
-    double current =
-        find_current_position(positions, order.symbol, order.exchange, product_type_str(order.product_type));
-
-    double target = order.position_size;
-    OrderSide action;
-    double quantity;
-
-    if (target == 0 && current == 0) {
-        action = order.action;
-        quantity = order.quantity;
-        if (quantity <= 0) {
-            return {true,
-                    SmartOrderResult{false, {}, {}, 0, "No action needed. Position is zero and no quantity specified."},
-                    {}};
-        }
-    } else if (target == 0 && current > 0) {
-        action = OrderSide::Sell;
-        quantity = std::abs(current);
-    } else if (target == 0 && current < 0) {
-        action = OrderSide::Buy;
-        quantity = std::abs(current);
-    } else if (current == 0) {
-        action = (target > 0) ? OrderSide::Buy : OrderSide::Sell;
-        quantity = std::abs(target);
-    } else if (target > current) {
-        action = OrderSide::Buy;
-        quantity = target - current;
-    } else if (target < current) {
-        action = OrderSide::Sell;
-        quantity = current - target;
-    } else {
-        return {true, SmartOrderResult{false, {}, {}, 0, "No action needed. Position already at target."}, {}};
+    double current = 0; // several rows: hedged tickets, or lots of one instrument
+    for (const BrokerPosition& p : std::as_const(*pos_resp.data)) {
+        const bool same_product =
+            p.product_type.isEmpty() || broker->product_from_wire(p.product_type) == order.product_type;
+        if (!same_product || p.symbol != unified.symbol ||
+            (p.exchange != unified.exchange && !p.exchange.isEmpty() && !unified.exchange.isEmpty()))
+            continue;
+        current += signed_quantity(p);
+        if (p.quantity != 0)
+            unified.instrument_token = p.instrument_token;
     }
 
+    const auto adjust = target_adjustment(current, order.position_size, order.action, order.quantity);
+    if (!adjust)
+        return {true,
+                SmartOrderResult{false,
+                                 {},
+                                 {},
+                                 0,
+                                 current == 0 ? "No action needed. Position is zero and no quantity specified."
+                                              : "No action needed. Position already at target."},
+                {}};
+    {
+        // The same book again right after an accepted order is the old one: acting on it would
+        // make the same adjustment twice.
+        QMutexLocker lock(&cache_mutex_);
+        const auto last = sent_.constFind(key);
+        if (last != sent_.cend() && last->position == current &&
+            QDateTime::currentMSecsSinceEpoch() - last->at_ms < kSettleMs)
+            return {true,
+                    SmartOrderResult{
+                        false, {}, {}, 0, "The previous order for this position is not in the broker's book yet."},
+                    {}};
+    }
+    unified.side = adjust->side;
+    unified.quantity = adjust->quantity;
+
     // The order itself is audited by UnifiedTrading (Smart order submitted / accepted).
-    LOG_DEBUG("SmartOrder", logf("Smart order adjusting position", {{"symbol", order.symbol},
-                                                                    {"exchange", order.exchange},
+    LOG_DEBUG("SmartOrder", logf("Smart order adjusting position", {{"symbol", unified.symbol},
+                                                                    {"exchange", unified.exchange},
                                                                     {"current", current},
-                                                                    {"target", target},
-                                                                    {"side", action == OrderSide::Buy ? "buy" : "sell"},
-                                                                    {"qty", quantity}}));
-
-    UnifiedOrder unified;
-    unified.symbol = order.symbol;
-    unified.exchange = order.exchange;
-    unified.side = action;
-    unified.quantity = quantity;
-    unified.order_type = order.order_type;
-    unified.price = order.price;
-    unified.stop_price = order.trigger_price;
-    unified.product_type = order.product_type;
-
-    auto resp = broker->place_order(creds, unified);
-
+                                                                    {"target", order.position_size},
+                                                                    {"side", order_side_str(unified.side)},
+                                                                    {"qty", unified.quantity}}));
+    const auto resp = broker->place_order(creds, unified);
     invalidate_cache(creds.access_token);
+    // Unless the broker clearly refused it, the order may be on its way (a timeout says nothing).
+    if (resp.success || resp.error.contains(QLatin1String("timed out"), Qt::CaseInsensitive)) {
+        QMutexLocker lock(&cache_mutex_);
+        sent_.insert(key, {current, QDateTime::currentMSecsSinceEpoch()});
+    }
 
     SmartOrderResult result;
     result.action_taken = true;
     result.order_id = resp.success ? resp.order_id : QString();
-    result.executed_action = action;
-    result.executed_quantity = quantity;
-    result.message = resp.success ? QString("Adjusted position from %1 to %2").arg(current).arg(target) : resp.error;
-
+    result.executed_action = unified.side;
+    result.executed_quantity = unified.quantity;
+    result.message =
+        resp.success ? QString("Adjusted position from %1 to %2").arg(current).arg(order.position_size) : resp.error;
     return {resp.success, result, resp.error};
 }
 

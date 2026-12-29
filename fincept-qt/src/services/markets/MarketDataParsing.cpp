@@ -80,6 +80,9 @@ void mdp_read_quote_extras(const QJsonObject& o, QuoteData& d) {
     d.fetched_at = mdp_epoch(o, "timestamp");
     if (d.fetched_at > 100'000'000'000LL)
         d.fetched_at /= 1000;
+    // Reply rows say where they came from ("served_from"), the cache just the flag.
+    d.stale = o.value(QLatin1String("stale")).toBool() || mdp_str(o, "served_from") == QLatin1String("stale");
+    d.source = mdp_str(o, "quoted_by");
 }
 
 void mdp_put_str(QJsonObject& o, const char* key, const QString& v) {
@@ -125,6 +128,9 @@ void mdp_write_quote_extras(const QuoteData& q, QJsonObject& o) {
     mdp_put_num(o, "fifty_day_average", q.fifty_day_average);
     mdp_put_num(o, "two_hundred_day_average", q.two_hundred_day_average);
     mdp_put_epoch(o, "timestamp", q.fetched_at);
+    if (q.stale)
+        o.insert(QLatin1String("stale"), true);
+    mdp_put_str(o, "quoted_by", q.source);
 }
 
 } // namespace
@@ -168,11 +174,16 @@ QJsonObject quote_to_cache_json(const QuoteData& q) {
 }
 
 QuoteData quote_from_cache_json(const QJsonObject& o) {
+    // A change that was not known (NaN) is stored as null, and must not come back as "unchanged".
+    const auto change = [&o](const char* key) {
+        const QJsonValue v = o.value(QLatin1String(key));
+        return v.isNull() ? kMarketDataAbsent : v.toDouble();
+    };
     QuoteData d{o.value(QLatin1String("symbol")).toString(),
                 o.value(QLatin1String("name")).toString(),
                 o.value(QLatin1String("price")).toDouble(),
-                o.value(QLatin1String("change")).toDouble(),
-                o.value(QLatin1String("change_pct")).toDouble(),
+                change("change"),
+                change("change_pct"),
                 o.value(QLatin1String("high")).toDouble(),
                 o.value(QLatin1String("low")).toDouble(),
                 o.value(QLatin1String("volume")).toDouble()};

@@ -117,6 +117,12 @@ class TestKeyRouting : public QObject {
         QCOMPARE(route_key(in), KeyRoute::Broadest);
         in.narrow_matches = 0;
         QCOMPARE(route_key(in), KeyRoute::Qt);
+        // A key the shell does not use: the screen with the focus gets it.
+        in.narrow_matches = 1;
+        in.broad_matches = 0;
+        QCOMPARE(route_key(in), KeyRoute::Narrowest);
+        in.narrow_matches = 0;
+        QCOMPARE(route_key(in), KeyRoute::Qt); // nobody on the focus chain: Qt decides as usual
     }
 
     void rule_popup_owns_navigation() {
@@ -161,6 +167,30 @@ class TestKeyRouting : public QObject {
     }
 
     // ── The router with real widgets ─────────────────────────────────────────
+    void two_panels_with_the_same_ctrl_key() {
+        Rig rig;
+        QVERIFY(QTest::qWaitForWindowActive(&rig.window));
+        auto* other = new QWidget(rig.window.centralWidget());
+        auto* other_edit = new QLineEdit(other);
+        rig.window.centralWidget()->layout()->addWidget(other);
+        other->show();
+        int here = 0;
+        int there = 0;
+        auto* a = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_S), rig.screen);
+        a->setContext(Qt::WidgetWithChildrenShortcut);
+        connect(a, &QShortcut::activated, [&]() { ++here; });
+        auto* b = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_S), other); // whole window by default
+        connect(b, &QShortcut::activated, [&]() { ++there; });
+        rig.edit->setFocus();
+        QTest::keyClick(rig.edit, Qt::Key_S, Qt::ControlModifier);
+        QCOMPARE(here, 1); // Qt alone: ambiguous, neither fired
+        QCOMPARE(there, 0);
+        other_edit->setFocus();
+        QTest::keyClick(other_edit, Qt::Key_S, Qt::ControlModifier);
+        QCOMPARE(here, 1);
+        QCOMPARE(there, 1);
+    }
+
     void f9_is_chat_even_with_a_screen_f9() {
         Rig rig;
         QVERIFY(QTest::qWaitForWindowActive(&rig.window));

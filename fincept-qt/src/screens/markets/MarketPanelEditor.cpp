@@ -1,6 +1,7 @@
 #include "screens/markets/MarketPanelEditor.h"
 
 #include "core/instrument/VenueSymbols.h"
+#include "core/market/MarketProfile.h"
 #include "screens/markets/MarketsLogic.h"
 #include "screens/markets/MarketsSymbolEntry.h"
 #include "ui/theme/Theme.h"
@@ -122,7 +123,7 @@ void MarketPanelEditor::build_ui() {
     entry_opts.compact = false;
     entry_opts.clear_on_pick = true;
     entry_opts.recent_key = QStringLiteral("markets");
-    entry_opts.placeholder = tr("Search symbol or name: AAPL, Reliance, Bitcoin ...");
+    entry_opts.placeholder = core::market::with_home_symbols(tr("Search symbol or name: AAPL, Reliance, Bitcoin ..."));
     entry_ = markets_make_symbol_entry(
         this, entry_opts,
         [this](const QVector<MarketsSymbolPick>& picks) {
@@ -277,7 +278,8 @@ void MarketPanelEditor::retranslateUi() {
     if (search_lbl_)
         search_lbl_->setText(tr("ADD TICKERS  ·  ticker, name or ISIN; several separated by commas"));
     if (entry_)
-        markets_symbol_entry_set_placeholder(entry_, tr("Search symbol or name: AAPL, Reliance, Bitcoin ..."));
+        markets_symbol_entry_set_placeholder(
+            entry_, core::market::with_home_symbols(tr("Search symbol or name: AAPL, Reliance, Bitcoin ...")));
 }
 
 } // namespace fincept::screens

@@ -148,6 +148,12 @@ class ChatMessagePanel : public QWidget {
     QString session_title_;
     double last_credits_ = 0;
     bool send_confirmed_ = false;
+    // SEND was pressed while something attached is being read: it goes out after that, unless the
+    // draft, the chips or the conversation change first.
+    bool send_when_read_ = false;
+    int read_for_revision_ = 0;       ///< ComposerContextBar::revision() of that SEND
+    bool read_was_confirmed_ = false; ///< send_confirmed_ of that SEND
+    bool own_data_read_ = false;      ///< sending now, after the read: not a second one
     QString awaiting_question_;
     QString turn_answers_question_;
     QString turn_answer_text_;

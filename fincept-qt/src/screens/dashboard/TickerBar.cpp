@@ -1,5 +1,6 @@
 #include "screens/dashboard/TickerBar.h"
 
+#include "core/market/MarketProfile.h"
 #include "screens/dashboard/widgets/DashboardFormat.h"
 #include "services/markets/MarketDataService.h"
 #include "storage/repositories/SettingsRepository.h"
@@ -45,7 +46,7 @@ static QList<QGlyphRun> ticker_bar_layout_runs(const QString& text, const QFont&
     QTextLine line = layout.createLine();
     qreal ascent = 0;
     if (line.isValid()) {
-        line.setLineWidth(std::numeric_limits<int>::max() / 128);
+        line.setLineWidth(std::numeric_limits<int>::max() / 128.0);
         line.setPosition(QPointF(0, 0));
         ascent = line.ascent();
     }
@@ -113,7 +114,7 @@ TickerBar::TickerBar(QWidget* parent)
 
     edit_input_ = new QLineEdit(edit_bar_);
     edit_input_->setAccessibleName(tr("Ticker symbols"));
-    edit_input_->setPlaceholderText(tr("AAPL, MSFT, ^GSPC, BTC-USD ..."));
+    edit_input_->setPlaceholderText(core::market::symbol_hint(3));
     edit_input_->setStyleSheet(
         QString("QLineEdit { background:%1; color:%2; border:1px solid %3;"
                 " font-size:" + fincept::ui::fonts::px(-4) + "px; padding:1px 6px; }"
@@ -147,6 +148,12 @@ TickerBar::TickerBar(QWidget* parent)
 
     // Load persisted symbols (falls back to defaults if nothing saved yet).
     load_symbols();
+    connect(&core::market::MarketProfileStore::instance(), &core::market::MarketProfileStore::profile_changed, this,
+            [this](const QString&) {
+                edit_input_->setPlaceholderText(core::market::symbol_hint(3));
+                if (default_list_)
+                    load_symbols();
+            });
 }
 
 void TickerBar::fit_height() {
@@ -189,6 +196,7 @@ void TickerBar::load_symbols() {
             [self, loaded, defaults]() {
                 if (!self)
                     return;
+                self->default_list_ = loaded.isEmpty();
                 self->symbols_ = loaded.isEmpty() ? defaults : loaded;
                 emit self->symbols_changed(self->symbols_);
             },
@@ -206,8 +214,10 @@ void TickerBar::set_symbols(const QStringList& symbols, bool persist) {
     if (cleaned == symbols_)
         return;
     symbols_ = cleaned;
-    if (persist)
+    if (persist) {
+        default_list_ = false;
         save_symbols();
+    }
     emit symbols_changed(symbols_);
 }
 
@@ -260,7 +270,7 @@ void TickerBar::rebuild_entry_cache() {
         // grouping): EURUSD=X printed "1.08", DOGE-USD "0.12", the Dow "42512.34".
         e.price_text = widgets::dash_fmt::price(e.price, e.symbol);
         e.change_text = QString("%1%2%").arg(e.change >= 0 ? "+" : "").arg(e.change, 0, 'f', 2);
-        e.change_col = QColor(ui::change_color(e.change));
+        e.change_col = QColor(e.saved ? ui::colors::TEXT_TERTIARY() : ui::change_color(e.change));
 
         e.symbol_width = ticker_fm_.horizontalAdvance(e.symbol);
         e.price_width = ticker_fm_.horizontalAdvance(e.price_text);
@@ -370,7 +380,7 @@ void TickerBar::retranslateUi() {
     if (edit_label_)
         edit_label_->setText(tr("SYMBOLS:"));
     if (edit_input_)
-        edit_input_->setPlaceholderText(tr("AAPL, MSFT, ^GSPC, BTC-USD ..."));
+        edit_input_->setPlaceholderText(core::market::symbol_hint(3));
     if (edit_ok_)
         edit_ok_->setText(tr("OK"));
 }
@@ -453,7 +463,7 @@ void TickerBar::paintEvent(QPaintEvent*) {
             draw_runs(x, e.symbol_runs);
             x += e.symbol_width + kSegmentGap;
 
-            p.setPen(price_color_);
+            p.setPen(e.saved ? e.change_col : price_color_);
             draw_runs(x, e.price_runs);
             x += e.price_width + kSegmentGap;
 

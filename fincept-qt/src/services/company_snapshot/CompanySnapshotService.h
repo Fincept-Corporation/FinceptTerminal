@@ -14,13 +14,15 @@
 // Sources, in order, with nothing invented: (1) the terminal's existing Yahoo Finance path
 // (EquityResearchService: company info + financial statements, both cached there); (2) for US
 // SEC filers only, SEC EDGAR company facts (scripts/Analytics/corporateFinance/valuation/
-// sec_company_facts.py: declared User-Agent "Fincept Terminal support@fincept.in", at most 8
+// sec_company_facts.py: declared User-Agent "Fincept Terminal support@finceptterminal.ai", at most 8
 // requests per second) fills the fields Yahoo did not give. A field neither source has stays NaN and
 // is listed in `missing`. Each filled field records its source.
 //
 // Asynchronous throughout (signals and a Python process; nothing on the GUI thread waits); a result
 // is cached 10 minutes (memory and CacheManager), partial results are delivered as ok = true with
 // `missing` set, and a fetch for a symbol already in flight joins it.
+
+#include "services/equity/EquityResearchModels.h"
 
 #include <QDateTime>
 #include <QHash>
@@ -64,8 +66,11 @@ struct CompanySnapshot {
 
     QString symbol;             ///< as requested (upper case)
     QString name;
-    QString currency;           ///< trading currency of the price
-    QString financial_currency; ///< currency of the statements (differs for ADRs / dual listings)
+    QString currency; ///< trading currency of the price as quoted ("GBp": pence)
+    /// Currency of the statement figures, debt and cash (differs for ADRs / dual listings). The
+    /// market cap, the enterprise value and the book value per share are in the MAJOR currency of
+    /// the quote (pounds).
+    QString financial_currency;
     QString exchange;
     QString sector;
     QString industry;
@@ -96,7 +101,8 @@ struct CompanySnapshot {
 
     /// What the flow figures cover: "TTM to 2026-09-30", "FY ending 2025-12-31".
     QString ltm_label;
-    QDateTime as_of; ///< when the data was fetched
+    QDateTime as_of;      ///< when the data was fetched
+    QDateTime price_time; ///< when `price` traded (invalid = the source did not say)
     /// "Yahoo Finance", "SEC EDGAR company facts" or both joined with " + ".
     QString source;
     /// field key -> "yahoo" | "sec" (only for fields that have a value).
@@ -112,7 +118,7 @@ struct CompanySnapshot {
 
     bool has(const char* field) const;
     double value(const char* field) const;
-    /// "Yahoo Finance · TTM to 30 Sep 2026 · as of 14:02"
+    /// "Yahoo Finance · TTM to 30 Sep 2026 · price of 13:58 · as of 14:02"
     QString caption() const;
     /// Human labels of `missing` ("EBITDA (last 12 months)", "Total debt").
     QStringList missing_labels() const;
@@ -168,6 +174,10 @@ class CompanySnapshotService : public QObject {
         CompanySnapshot snap;
         bool info_done = false;
         bool financials_done = false;
+        /// The statements to use. An old copy (FinancialsData::stale) waits here while the
+        /// refresh runs, and is used only when that fails or does not come in time.
+        equity::FinancialsData statements;
+        bool statements_applied = false;
         bool sec_started = false;
         bool sec_done = false;
         QString info_error;
@@ -180,6 +190,8 @@ class CompanySnapshotService : public QObject {
     void maybe_continue(const QString& symbol);
     void start_sec(const QString& symbol);
     void finish(const QString& symbol, bool timed_out = false);
+    /// Fill the statement figures of the job's snapshot from `statements`, once.
+    static void apply_statements(Job& job);
     static void deliver(const Waiter& w, const CompanySnapshot& s);
 
     QHash<QString, Job> jobs_; ///< by symbol

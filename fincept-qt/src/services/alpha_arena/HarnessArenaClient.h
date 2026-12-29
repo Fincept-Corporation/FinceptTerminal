@@ -4,8 +4,8 @@
 // model = the harness's model. ArenaLlmClient forwards such requests here.
 //
 // One decision = one harness process through HarnessChatBackend: no terminal
-// tools, JSON by the decision schema where the harness supports it, 60 s for
-// the whole call. Only by explicit choice in the arena wizard (never an
+// tools, JSON by the decision schema where the harness supports it, one time
+// budget for the whole call. Only by explicit choice in the arena wizard (never an
 // automatic default): at the default 3-minute cadence that is about 480 calls
 // per agent per day, billed to the user's own API key with its rate limits.
 //

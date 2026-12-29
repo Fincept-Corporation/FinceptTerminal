@@ -4,6 +4,8 @@
 #include "core/result/Result.h"
 #include "mcp/McpTypes.h"
 #include "services/harness/HarnessTypes.h"
+#include "services/llm/LlmCost.h"
+#include "services/llm/LlmReplyEnd.h"
 #include "storage/repositories/LlmProfileRepository.h"
 
 #include <QHash>
@@ -29,19 +31,6 @@ struct ModelChoice; // services/llm/ModelRouter.h
 /// An agent harness answering terminal AI ("harness:claude"); see ModelRouter.
 inline bool provider_is_harness(const QString& provider) {
     return provider.startsWith(QLatin1String("harness:"));
-}
-
-inline bool provider_supports_streaming(const QString& provider) {
-    return provider == "openai" || provider == "anthropic" || provider == "gemini" || provider == "google" ||
-           provider == "groq" || provider == "deepseek" || provider == "openrouter" || provider == "minimax" ||
-           provider == "kimi" || provider == "ollama" || provider == "xai" || provider == "fincept" ||
-           provider == "astraflow" || provider == "astraflow_cn" || provider == "aihubmix" ||
-           provider_is_harness(provider);
-}
-
-/// A harness authenticates with the user's own CLI setup — never a key stored here.
-inline bool provider_requires_api_key(const QString& provider) {
-    return provider != "ollama" && provider != "fincept" && !provider_is_harness(provider);
 }
 
 /// In-band sentinel prefixed onto a streamed chunk to mark it as chain-of-thought
@@ -70,7 +59,10 @@ inline QString tool_stream_prefix() {
 
 struct ConversationMessage {
     QString role; // system | user | assistant
+    /// The text. A user's message may begin with the lines of its PDFs and pictures (ChatMedia.h).
     QString content;
+    /// Characters of `content` that are the text of its PDFs. Set on the way to a model.
+    qsizetype attached = 0;
 };
 
 struct LlmResponse {
@@ -90,6 +82,16 @@ struct LlmResponse {
     /// finished_streaming() signal is global, so each consumer uses this to tell
     /// its own response from another consumer's (tab vs. floating Quick Chat).
     QString origin_session_id = {};
+
+    // ── How the reply ended (LlmReplyEnd.h) ──
+    /// A reply that is not whole (reply_is_partial) is still a success: show its text with
+    /// reply_end_notice(ended, stop_reason, output_limit) under it.
+    ReplyEnd ended = ReplyEnd::Unknown;
+    QString stop_reason = {}; ///< the provider's own word for it
+    int output_limit = 0;     ///< tokens per reply the request allowed; 0 = the model's own limit
+    int history_dropped = 0;  ///< oldest messages of the chat that were not sent: it is too long
+    /// Set when the model did not get the whole conversation, for the user.
+    QString history_notice = {};
 
     // ── Route (ModelRouter) — who answered ──
     /// "harness:claude", "openai", "fincept": stored with the message.
@@ -111,8 +113,15 @@ struct LlmResponse {
     QString unavailable_harness = {};
     /// "0 credits · billed to your Anthropic API key" (empty for Fincept LLM).
     QString billing_note = {};
-    /// Reported by a harness; < 0 = not reported.
+    /// The model's server takes no tools, so it was asked without them (LlmService::answer).
+    bool without_tools = false;
+    /// Every request of the turn (each tool round is one), with what the provider said it used:
+    /// prices depend on the length of the single prompt.
+    QList<TokenUse> requests = {};
+    /// Dollars: as a harness reported them, or `requests` at the provider's list price (LlmCost.h).
+    /// < 0 = not known, or the answer cost none (Fincept's credits, a model on this computer).
     double cost_usd = -1.0;
+    bool cost_partial = false; ///< a part of it is not known: `cost_usd` is the least it was
 
     // ── Harness attempt (internal: the fallback decision) ──
     harness::FailureKind harness_failure = harness::FailureKind::None;
@@ -147,6 +156,10 @@ class LlmService : public QObject {
     /// Per-request tool scope. NoNavigation lets the floating bubble keep benign tools
     /// without yanking the user away. None drops tools entirely.
     enum class ToolPolicy { All, NoNavigation, None };
+
+    /// The blocking call with that scope.
+    LlmResponse chat(const QString& user_message, const std::vector<ConversationMessage>& history, ToolPolicy policy,
+                     const ChatRoute& route);
 
     /// Spawns a background thread. on_chunk runs on that thread; finished_streaming() lands on UI thread.
     /// `chat_session_id` lets per-chat MCP tools (e.g. report_session_context) scope state to
@@ -190,6 +203,9 @@ class LlmService : public QObject {
     QString active_base_url() const;
     double active_temperature() const;
     int active_max_tokens() const;
+    /// Longest reply, in tokens, that a request on this route can bring back: the limit it is
+    /// sent with, else the model's own. 0 = not known (always for a harness).
+    int reply_limit_for(const ModelChoice& choice);
     /// Tool-call rounds ceiling used by do_tool_loop. Clamped to [1, 200].
     int active_max_tool_rounds() const;
     bool tools_enabled() const;
@@ -199,11 +215,20 @@ class LlmService : public QObject {
     /// context_id is the agent/team id; empty for type-level queries.
     ResolvedLlmProfile resolve_profile(const QString& context_type, const QString& context_id = {}) const;
 
+    /// What answers an agent run that names no model: the default profile for agents, else the
+    /// global default profile, else the active provider row, key and address included. Never a
+    /// harness, and not always what AI Chat uses (active_provider()). Main thread only.
+    ResolvedLlmProfile agent_model() const;
+
     /// JSON shape for embedding in AgentService payloads.
     static QJsonObject profile_to_json(const ResolvedLlmProfile& p);
 
     /// Async — emits models_fetched.
     void fetch_models(const QString& provider, const QString& api_key, const QString& base_url = {});
+    /// Ask the model for one word, the way a chat would: only that proves address, key and model
+    /// together (several providers list their models without a key). Async — emits connection_tested.
+    void test_connection(const QString& provider, const QString& api_key, const QString& base_url,
+                         const QString& model);
 
     LlmService(const LlmService&) = delete;
     LlmService& operator=(const LlmService&) = delete;
@@ -212,6 +237,8 @@ class LlmService : public QObject {
     void finished_streaming(LlmResponse response);
     void config_changed();
     void models_fetched(const QString& provider, const QStringList& models, const QString& error);
+    /// `error` is empty when the model answered.
+    void connection_tested(const QString& provider, const QString& model, const QString& error);
     /// A streaming request's harness was unavailable before any output and the
     /// next model of the route answers instead (GUI thread). `notice` reads
     /// "Claude Code is rate limited — answered by Fincept LLM".
@@ -277,6 +304,7 @@ class LlmService : public QObject {
     mutable int max_tokens_ = 4096;
     mutable int max_tool_rounds_ = 40;
     mutable QString system_prompt_;
+    mutable bool default_system_prompt_ = false; ///< the built-in one: a request adds the user's home market
     mutable bool tools_enabled_ = true;
     mutable bool config_loaded_ = false;
     // Harness route (provider_ "harness:<id>"); per-request instances only.
@@ -321,6 +349,8 @@ class LlmService : public QObject {
     /// Fill the route fields of `resp` (who answered, the notice, the billing note).
     static void stamp_route(LlmResponse& resp, const ModelChoice& choice, const ConfigSnapshot& cfg,
                             const QString& fallback_notice);
+    /// Works out what the answer cost and enters it in the LlmCostLedger, under the running chat.
+    static void enter_cost(LlmResponse& resp, const ModelChoice& choice, const ConfigSnapshot& cfg);
     /// A harness route: HarnessChatBackend::complete() with the chat's channels
     /// (text, thinking, tool cards) mapped onto `on_chunk` (may be empty).
     /// LlmHarnessBridge.cpp.
@@ -354,18 +384,67 @@ class LlmService : public QObject {
     /// `max_tokens` unconditionally, so on a reasoning model the first turn
     /// succeeded and every follow-up 400'd — the model called a tool once and
     /// the answer never came back.
+    ///
+    /// Sends no field when nothing limits the reply (resolved_max_tokens() == 0). Set
+    /// body["stream"] first: a streamed reply may be longer.
     void apply_openai_token_limit(QJsonObject& body) const;
+    /// The same for a Gemini body (generationConfig.maxOutputTokens).
+    void apply_gemini_token_limit(QJsonObject& body) const;
+    /// Puts the temperature of Settings into a request body of any provider's shape, where the model takes one
+    /// (ModelCatalog::temperature_to_send). For every body, the follow-ups of a tool loop included, and after
+    /// the token limit.
+    void apply_temperature(QJsonObject& body) const;
 
     QString get_endpoint_url() const;
     QMap<QString, QString> get_headers() const;
 
-    /// Resolution order: user max_tokens (clamped to model cap) → model cap → 8192. Called with mutex_ held.
-    int resolved_max_tokens() const;
+    /// The output limit to send (ModelCatalog::reply_limit); 0 = send none, the provider's
+    /// own default applies. Called with mutex_ held.
+    int resolved_max_tokens(bool streamed = false) const;
+
+    /// Ask the provider how long a reply of this model may be, once per model and session,
+    /// when the request must state a limit (Anthropic) and the model is not a known one.
+    /// Request thread; a failure only means the limit stays unknown.
+    void learn_output_cap() const;
+
+    /// A chat with its PDFs and pictures turned into what this model takes.
+    struct PreparedChat {
+        QString user_message;
+        std::vector<ConversationMessage> history;
+        QString notice; ///< which of them could not be sent, for the user
+    };
+    /// Request thread. `model_label`: as the user knows the model.
+    PreparedChat prepare_media(const QString& user_message, const std::vector<ConversationMessage>& history,
+                               const QString& model_label) const;
+    /// Ask Ollama once whether this model looks at pictures: one that does not may answer all the
+    /// same, about a picture it never saw.
+    void learn_ollama_vision() const;
+    /// The conversation as this provider's request takes it: `messages` (OpenAI, with the
+    /// instructions first; Anthropic, without) or `contents` (Gemini). The first request and
+    /// every round of tools use this.
+    QJsonArray messages_json(const QString& user_message, const std::vector<ConversationMessage>& history) const;
+
+    /// What a request sends of a chat's history.
+    struct HistoryToSend {
+        std::vector<ConversationMessage> turns;
+        int dropped = 0;        ///< oldest turns left out
+        QString context_notice; ///< set when even without them a local model has no room, for the user
+    };
+    /// Drops the oldest turns that do not fit. Request thread.
+    HistoryToSend history_to_send(const QString& user_message, const std::vector<ConversationMessage>& history) const;
+    /// Tell the user, on the finished response, what the model did not get.
+    static void note_history(LlmResponse& resp, const HistoryToSend& sent, const QString& media_notice);
+    /// Tokens of context the local Ollama server runs this model with; 0 = unknown.
+    int ollama_context_tokens() const;
 
     // Sync HTTP helpers (QNAM + QEventLoop) — call from background thread only.
     LlmResponse do_request(const QString& user_message, const std::vector<ConversationMessage>& history);
     LlmResponse do_streaming_request(const QString& user_message, const std::vector<ConversationMessage>& history,
                                      StreamCallback on_chunk);
+    /// One attempt at an answer, in one piece when `on_chunk` is empty. A model that takes no tools
+    /// is asked again without them: it can still answer from what it knows.
+    LlmResponse answer(const QString& user_message, const std::vector<ConversationMessage>& history,
+                       const StreamCallback& on_chunk);
 
     // Structured OpenAI-compatible follow-up rounds after the first round of
     // tool calls (executed by the caller). The full tool set is declared on
@@ -378,8 +457,9 @@ class LlmService : public QObject {
                                                                        const QString& user_message, const QString& url,
                                                                        const QMap<QString, QString>& headers);
 
-    static QString get_models_url(const QString& provider, const QString& api_key, const QString& base_url);
     static QMap<QString, QString> get_models_headers(const QString& provider, const QString& api_key);
+    /// Root of an Ollama server (no "/v1", no trailing slash) from its configured base URL.
+    static QString ollama_root(const QString& base_url);
     static QStringList parse_models_response(const QString& provider, const QByteArray& body);
 
     /// One parsed SSE delta. `is_reasoning` is true for chain-of-thought text
@@ -400,6 +480,7 @@ class LlmService : public QObject {
         QByteArray body;
         QString error;
         bool cancelled = false; // aborted by cancel_active_request()
+        bool given_up = false;  // sent, and left (timeout, cancel) before the reply was here: it may be billed
         int retry_after_s = 0;  // Retry-After header (seconds), 0 when absent
         bool session_expired = false; // non-2xx carrying `X-Session-Expired: true` (Fincept API)
     };
@@ -427,8 +508,8 @@ class LlmService : public QObject {
     /// jar use — a per-request QNAM never had one to replay).
     static void prepare_thread_nam_request(QNetworkRequest& req);
 
-    static HttpResult blocking_post(const QString& url, const QJsonObject& body, const QMap<QString, QString>& headers,
-                                    int timeout_ms = 120000);
+    /// A model request answered in one piece; waits detail::reply_timeout_ms(body).
+    static HttpResult blocking_post(const QString& url, const QJsonObject& body, const QMap<QString, QString>& headers);
     static HttpResult blocking_get(const QString& url, const QMap<QString, QString>& headers, int timeout_ms = 30000);
 
     /// QEventLoop-based path used for Cloudflare-protected Fincept endpoints.

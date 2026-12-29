@@ -12,9 +12,11 @@
 // Part of the partial-class split of AltInvestmentsScreen.cpp.
 
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "core/session/ScreenStateManager.h"
 #include "screens/alt_investments/AltInvestmentsScreen.h"
 #include "ui/formatting/AmountInput.h"
+#include "ui/formatting/CurrencyTable.h"
 #include "ui/formatting/FormatWidgets.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
@@ -115,7 +117,7 @@ static AltField alt_series(const char* key, const QString& label, const char* ro
 // The last argument lists the methods a field feeds (none = every method). A method shows only its
 // fields; values carry over between methods because they are stored per analyzer.
 
-static QList<AltField> alt_fields_for(const QString& id) {
+static QList<AltField> alt_dollar_fields(const QString& id) {
     if (id == "high-yield")
         return {
             alt_text("name", alt_tr("BOND NAME"), "HY Corp Bond"),
@@ -123,8 +125,10 @@ static QList<AltField> alt_fields_for(const QString& id) {
             alt_num("price", alt_tr("MARKET PRICE ($)"), 950, 1, 1e9, 2, "$", "", false, "credit_analysis"),
             alt_num("coupon_rate", alt_tr("COUPON RATE (%)"), 8.5, 0, 30, 2, "", "%", true, "credit_analysis"),
             alt_num("maturity_years", alt_tr("MATURITY (years)"), 5, 0.5, 30, 1, "", "", false, "credit_analysis"),
-            alt_num("treasury_yield", alt_tr("TREASURY YIELD, SAME TENOR (%)"), 4.0, 0, 20, 2, "", "%", true, "credit_analysis"),
+            alt_num("treasury_yield", alt_tr("TREASURY YIELD, SAME TENOR (%)"), 4.0, 0, 20, 2, "", "%", true,
+                    "credit_analysis"),
             alt_combo("credit_rating", alt_tr("CREDIT RATING"), "BB|BB+|BB-|B|B+|B-|CCC|CCC+|BBB"),
+            alt_num("recovery_rate", alt_tr("RECOVERY IN DEFAULT (%)"), 40, 0, 100, 1, "", "%", true, "default_prob"),
         };
     if (id == "em-bonds")
         return {
@@ -230,13 +234,18 @@ static QList<AltField> alt_fields_for(const QString& id) {
             alt_text("name", alt_tr("ANNUITY NAME"), "Variable Annuity"),
             alt_num("premium", alt_tr("PREMIUM ($)"), 100000, 1000, 1e9, 0, "$", "", false, "fees,tax,surrender"),
             alt_num("me_fee", alt_tr("M&E FEE (%/yr)"), 1.25, 0, 5, 2, "", "%", true, "fees,tax,alternatives"),
-            alt_num("investment_fee", alt_tr("INVESTMENT FEE (%/yr)"), 0.75, 0, 5, 2, "", "%", true, "fees,tax,alternatives"),
+            alt_num("investment_fee", alt_tr("INVESTMENT FEE (%/yr)"), 0.75, 0, 5, 2, "", "%", true,
+                    "fees,tax,alternatives"),
             alt_num("admin_fee", alt_tr("ADMIN FEE (%/yr)"), 0.15, 0, 3, 2, "", "%", true, "fees,tax,alternatives"),
-            alt_num("surrender_period", alt_tr("SURRENDER PERIOD (years)"), 7, 0, 20, 0, "", "", false, "surrender,alternatives"),
-            alt_num("initial_surrender_charge", alt_tr("FIRST-YEAR SURRENDER CHARGE (%)"), 7.0, 0, 20, 2, "", "%", true, "surrender"),
+            alt_num("surrender_period", alt_tr("SURRENDER PERIOD (years)"), 7, 0, 20, 0, "", "", false,
+                    "surrender,alternatives"),
+            alt_num("initial_surrender_charge", alt_tr("FIRST-YEAR SURRENDER CHARGE (%)"), 7.0, 0, 20, 2, "", "%", true,
+                    "surrender"),
             alt_num("years", alt_tr("HORIZON (years)"), 20, 1, 50, 0, "", "", false, "tax"),
             alt_num("gross_return", alt_tr("GROSS RETURN (%/yr)"), 8.0, -20, 30, 2, "", "%", true, "tax"),
             alt_num("ordinary_tax_rate", alt_tr("ORDINARY INCOME TAX RATE (%)"), 37.0, 0, 60, 1, "", "%", true, "tax"),
+            alt_num("ltcg_rate", alt_tr("CAPITAL GAINS TAX RATE (%)"), 20.0, 0, 60, 1, "", "%", true, "tax"),
+            alt_num("dividend_yield", alt_tr("INDEX FUND DIVIDENDS (%/yr)"), 2.0, 0, 15, 2, "", "%", true, "tax"),
         };
     if (id == "eia")
         return {
@@ -252,13 +261,17 @@ static QList<AltField> alt_fields_for(const QString& id) {
     if (id == "inflation-annuity")
         return {
             alt_text("name", alt_tr("ANNUITY NAME"), "Inflation-Indexed Annuity"),
-            alt_num("acquisition_price", alt_tr("PREMIUM ($)"), 100000, 1000, 1e9, 0, "$", "", false, "compare_fixed,compare_tips,inflation_value"),
+            alt_num("acquisition_price", alt_tr("PREMIUM ($)"), 100000, 1000, 1e9, 0, "$", "", false),
             alt_num("real_payout_rate", alt_tr("REAL PAYOUT RATE (%)"), 4.0, 0.1, 15, 2, "", "%", true),
             alt_num("age", alt_tr("PURCHASE AGE (years)"), 65, 40, 90, 0, "", "", false, "compare_fixed,longevity"),
-            alt_num("inflation_rate", alt_tr("ASSUMED INFLATION (%/yr)"), 3.0, 0, 15, 2, "", "%", true, "compare_fixed,inflation_value"),
-            alt_num("payout_years", alt_tr("PAYOUT TERM (years)"), 20, 1, 50, 0, "", "", false, "compare_fixed,inflation_value"),
-            alt_num("fixed_payout_rate", alt_tr("FIXED ANNUITY PAYOUT RATE (%)"), 5.5, 0, 15, 2, "", "%", true, "compare_fixed"),
-            alt_num("tips_real_yield", alt_tr("TIPS REAL YIELD (%)"), 2.0, 0.01, 10, 2, "", "%", true, "compare_tips"),
+            alt_num("inflation_rate", alt_tr("ASSUMED INFLATION (%/yr)"), 3.0, 0, 15, 2, "", "%", true,
+                    "compare_fixed,inflation_value"),
+            alt_num("payout_years", alt_tr("PAYOUT TERM (years)"), 20, 1, 50, 0, "", "", false,
+                    "compare_fixed,compare_tips,inflation_value"),
+            alt_num("fixed_payout_rate", alt_tr("FIXED ANNUITY PAYOUT RATE (%)"), 5.5, 0, 15, 2, "", "%", true,
+                    "compare_fixed"),
+            alt_num("tips_real_yield", alt_tr("TIPS REAL YIELD (%)"), 2.0, 0.01, 10, 2, "", "%", true,
+                    "compare_tips,longevity"),
         };
     if (id == "structured-products")
         return {
@@ -273,15 +286,22 @@ static QList<AltField> alt_fields_for(const QString& id) {
             alt_num("index_volatility", alt_tr("INDEX VOLATILITY (%/yr)"), 18.0, 1, 150, 1, "", "%", true, "decay"),
             alt_num("holding_years", alt_tr("HOLDING PERIOD (years)"), 1, 1, 30, 1, "", "", false, "decay"),
             alt_num("expense_ratio", alt_tr("EXPENSE RATIO (%/yr)"), 0.95, 0, 5, 2, "", "%", true, "decay"),
+            // What the fund pays on the money it borrows.
+            alt_num("risk_free_rate", alt_tr("RISK-FREE RATE (%/yr)"), 4.0, 0, 20, 2, "", "%", true, "decay"),
         };
     if (id == "tips")
         return {
             alt_text("name", alt_tr("SECURITY NAME"), "TIPS 2031"),
             alt_num("face_value", alt_tr("FACE VALUE ($)"), 10000, 100, 1e9, 0, "$", "", false),
-            alt_num("current_market_value", alt_tr("MARKET PRICE ($)"), 10200, 100, 1e9, 2, "$", "", false, "real_yield"),
+            alt_num("current_market_value", alt_tr("MARKET PRICE ($)"), 10200, 100, 1e9, 2, "$", "", false,
+                    "real_yield,inflation_scenarios"),
             alt_num("coupon_rate", alt_tr("REAL COUPON (%)"), 2.5, 0, 10, 2, "", "%", true),
-            alt_num("maturity_years", alt_tr("MATURITY (years)"), 7, 1, 30, 1, "", "", false, "real_yield,inflation_scenarios"),
-            alt_num("tax_rate_ordinary", alt_tr("ORDINARY INCOME TAX RATE (%)"), 30.0, 0, 60, 1, "", "%", true, "tax_efficiency"),
+            alt_num("maturity_years", alt_tr("MATURITY (years)"), 7, 1, 30, 1, "", "", false,
+                    "real_yield,inflation_scenarios"),
+            alt_num("tax_rate_ordinary", alt_tr("ORDINARY INCOME TAX RATE (%)"), 30.0, 0, 60, 1, "", "%", true,
+                    "tax_efficiency"),
+            alt_num("inflation_rate", alt_tr("ASSUMED INFLATION (%/yr)"), 2.0, 0, 20, 2, "", "%", true,
+                    "tax_efficiency"),
         };
     if (id == "ibonds")
         return {
@@ -350,6 +370,34 @@ static QList<AltField> alt_fields_for(const QString& id) {
             alt_num("max_supply", alt_tr("MAX SUPPLY (M)"), 21.0, 0, 1e9, 2, "", "M", false),
         };
     return {alt_text("name", alt_tr("NAME"), "")};
+}
+
+/// The forms are written in dollars. Outside the US (and India, which keeps them as they are) the
+/// amounts carry the user's own currency, except where the product or its market is a dollar one.
+static QList<AltField> alt_fields_for(const QString& id) {
+    QList<AltField> fields = alt_dollar_fields(id);
+    static const QStringList kDollar = {QStringLiteral("em-bonds"),
+                                        QStringLiteral("natural-resources"),
+                                        QStringLiteral("digital-assets"),
+                                        QStringLiteral("variable-annuities"),
+                                        QStringLiteral("eia"),
+                                        QStringLiteral("tips"),
+                                        QStringLiteral("ibonds"),
+                                        QStringLiteral("stable-value"),
+                                        QStringLiteral("asset-location")};
+    const QString ccy = core::market::MarketProfileStore::instance().current().base_currency;
+    if (ccy == QLatin1String("USD") || ccy == QLatin1String("INR") || kDollar.contains(id))
+        return fields;
+    const QString unit = ui::formatting::currency_symbol(ccy);
+    const QString prefix = unit.isEmpty() || !unit.back().isLetter() ? unit : unit + QLatin1Char(' ');
+    for (AltField& f : fields) {
+        f.label.replace(QLatin1String("($)"), QLatin1Char('(') + unit + QLatin1Char(')'));
+        if (f.prefix == QLatin1String("$"))
+            f.prefix = prefix;
+        if (f.key == QLatin1String("treasury_yield"))
+            f.label = alt_tr("GOVERNMENT YIELD, SAME TENOR (%)");
+    }
+    return fields;
 }
 
 // ── Analysis methods (cli.py --method) ───────────────────────────────────────

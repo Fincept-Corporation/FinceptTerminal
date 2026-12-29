@@ -1,12 +1,14 @@
 // src/screens/ma_analytics/MaDealsWorkspace.cpp
 #include "screens/ma_analytics/MaDealsWorkspace.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "core/logging/Logger.h"
+#include "screens/ma_analytics/MaDealInsightViews.h"
 #include "screens/ma_analytics/MaDealsModel.h"
 #include "services/ma_analytics/MAAnalyticsService.h"
-#include "ui/formatting/FormatWidgets.h"
 #include "ui/charts/ChartExport.h"
 #include "ui/formatting/AmountInput.h"
+#include "ui/formatting/FormatWidgets.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
@@ -37,8 +39,8 @@
 #include <QSortFilterProxyModel>
 #include <QSpinBox>
 #include <QStandardPaths>
-#include <QTabWidget>
 #include <QStyle>
+#include <QTabWidget>
 #include <QTableView>
 #include <QTimer>
 #include <QUrl>
@@ -84,6 +86,13 @@ class MaDealsProxy : public QSortFilterProxyModel {
         for (int c = 0; c < m->columnCount(parent); ++c)
             if (m->index(row, c, parent).data(Qt::DisplayRole).toString().contains(text_, Qt::CaseInsensitive))
                 return true;
+        // The stored English words too, where the table shows a translation.
+        if (const auto* deals = qobject_cast<const MaDealsModel*>(m)) {
+            const QJsonObject o = deals->row_at(row);
+            for (const char* key : {"industry", "deal_status"})
+                if (o.value(QLatin1String(key)).toString().contains(text_, Qt::CaseInsensitive))
+                    return true;
+        }
         return false;
     }
 
@@ -141,7 +150,7 @@ QString ma_ws_plain(const QJsonValue& v) {
 // ── Construction / styling ───────────────────────────────────────────────────
 
 MaDealsWorkspace::MaDealsWorkspace(QColor accent, std::function<void(const QString&)> set_status, QWidget* host)
-    : QObject(host), accent_(std::move(accent)), set_status_(std::move(set_status)), host_(host) {
+    : QObject(host), accent_(accent), set_status_(std::move(set_status)), host_(host) {
     auto& svc = MAAnalyticsService::instance();
     connect(&svc, &MAAnalyticsService::deals_loaded, this, &MaDealsWorkspace::on_deals_loaded);
     connect(&svc, &MAAnalyticsService::filings_loaded, this, &MaDealsWorkspace::on_filings_loaded);
@@ -294,6 +303,10 @@ void MaDealsWorkspace::build_deals_page(QWidget* page) {
     show_combo_->addItem(tr("Unverified only"), MaDealsProxy::Unverified);
     show_combo_->addItem(tr("Verified only"), MaDealsProxy::Verified);
     hl->addWidget(show_combo_);
+    prices_btn_ = ma_ws_button(tr("PRICES PAID"), bar);
+    prices_btn_->setCheckable(true);
+    prices_btn_->setToolTip(tr("Premium and EV / EBITDA paid in the deals on show, by industry and by year"));
+    hl->addWidget(prices_btn_);
     auto* add_btn = ma_ws_button(tr("ADD DEAL"), bar, true);
     edit_btn_ = ma_ws_button(tr("EDIT"), bar);
     verify_btn_ = ma_ws_button(tr("MARK VERIFIED"), bar);
@@ -335,6 +348,11 @@ void MaDealsWorkspace::build_deals_page(QWidget* page) {
     deals_view_->setColumnWidth(2, ui::metrics::width(200));
     deals_view_->setColumnWidth(3, ui::metrics::width(200));
     vl->addWidget(deals_view_, 1);
+    prices_view_ = new DealPricesView(page);
+    prices_view_->hide();
+    vl->addWidget(prices_view_, 1);
+    connect(prices_btn_, &QPushButton::toggled, this, &MaDealsWorkspace::update_deals_info);
+    connect(prices_view_, &DealPricesView::industry_clicked, filter_edit_, &QLineEdit::setText);
 
     // While the database loads: the shape of the table, not an empty grid.
     deals_loading_ = new ui::LoadingSkeleton(ui::LoadingSkeleton::Shape::Table, page);
@@ -474,7 +492,22 @@ void MaDealsWorkspace::update_deals_info() {
         deals_loading_->setVisible(loading);
     if (deals_empty_)
         deals_empty_->setVisible(!loading && total == 0);
-    deals_view_->setVisible(!loading && total > 0);
+    const bool prices = prices_btn_ && prices_btn_->isChecked();
+    deals_view_->setVisible(!loading && total > 0 && !prices);
+    if (!prices_btn_ || !prices_view_)
+        return;
+    prices_btn_->setText(prices ? tr("TABLE") : tr("PRICES PAID"));
+    prices_view_->setVisible(!loading && total > 0 && prices);
+    if (prices)
+        feed_prices();
+}
+
+void MaDealsWorkspace::feed_prices() {
+    QVector<fincept::services::ma::PaidDeal> deals;
+    for (int r = 0; r < deals_proxy_->rowCount(); ++r)
+        deals.append(fincept::services::ma::paid_deal(
+            deals_model_->row_at(deals_proxy_->mapToSource(deals_proxy_->index(r, 0)).row())));
+    prices_view_->set_deals(deals);
 }
 
 QJsonObject MaDealsWorkspace::selected_deal() const {
@@ -697,16 +730,17 @@ void MaDealsWorkspace::open_deal_dialog(const QJsonObject& deal, const QString& 
         if (f.kind == FieldKind::Choice) {
             auto* cb = new QComboBox(dlg);
             cb->setEditable(key == QLatin1String("industry"));
-            cb->addItems(f.choices);
+            for (const QString& choice : f.choices)
+                cb->addItem(i18n::catalog_text(choice), choice);
             const QString cur = v.toString();
             if (!cur.isEmpty()) {
-                const int i = cb->findText(cur);
+                const int i = cb->findData(cur);
                 if (i >= 0)
                     cb->setCurrentIndex(i);
                 else if (cb->isEditable())
                     cb->setEditText(cur);
                 else {
-                    cb->addItem(cur);
+                    cb->addItem(i18n::catalog_text(cur), cur);
                     cb->setCurrentIndex(cb->count() - 1);
                 }
             }
@@ -816,7 +850,12 @@ void MaDealsWorkspace::open_deal_dialog(const QJsonObject& deal, const QString& 
             }
         }
         for (auto it = combos->constBegin(); it != combos->constEnd(); ++it) {
-            const QString text = it.value()->currentText().trimmed();
+            // A picked choice is stored in English, a typed industry as it was typed.
+            const QComboBox* cb = it.value();
+            QString text = cb->currentText().trimmed();
+            const int picked = cb->isEditable() ? cb->findText(text) : cb->currentIndex();
+            if (picked >= 0)
+                text = cb->itemData(picked).toString();
             if (!text.isEmpty())
                 fields.insert(it.key(), text);
             else if (!deal_id.isEmpty() && original.contains(it.key()))

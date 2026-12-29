@@ -3,12 +3,15 @@
 
 #include "core/logging/Logger.h"
 #include "core/market/InstrumentCurrency.h"
+#include "core/market/MarketProfile.h"
+#include "screens/portfolio/PortfolioFormat.h"
 #include "screens/portfolio/PortfolioLedgerDialogs.h"
 #include "services/file_manager/FileManagerService.h"
+#include "services/markets/MarketSearchService.h"
+#include "services/portfolio/DemoHoldings.h"
 #include "services/portfolio/PortfolioLots.h"
 #include "ui/formatting/DateFormat.h"
 #include "ui/formatting/NumberFormat.h"
-#include "services/markets/MarketSearchService.h"
 #include "ui/theme/Theme.h"
 
 #include <QApplication>
@@ -361,7 +364,7 @@ AddAssetDialog::AddAssetDialog(QWidget* parent) : QDialog(parent) {
     form->setSpacing(8);
 
     symbol_edit_ = new QLineEdit;
-    symbol_edit_->setPlaceholderText(tr("e.g. AAPL, Apple, Reliance…"));
+    symbol_edit_->setPlaceholderText(core::market::with_home_symbols(tr("e.g. AAPL, Apple, Reliance…")));
     symbol_edit_->installEventFilter(this);
     symbol_row_label_ = new QLabel(tr("Symbol:"));
     form->addRow(symbol_row_label_, symbol_edit_);
@@ -565,8 +568,8 @@ void AddAssetDialog::fire_search(const QString& query) {
                     const QString my_rid = QString::number(reinterpret_cast<quintptr>(this), 16);
                     if (request_id != my_rid || pending_query_ != q)
                         return;
-                    hint_label_->setText(
-                        tr("Search unavailable - type the exact ticker (e.g. AAPL, RELIANCE.NS) and press ADD"));
+                    hint_label_->setText(core::market::with_home_symbols(
+                        tr("Search unavailable - type the exact ticker (e.g. AAPL, RELIANCE.NS) and press ADD")));
                     hint_label_->setStyleSheet(QString("color:%1; font-size:" + fincept::ui::fonts::px(-5) + "px;")
                                                    .arg(ui::colors::WARNING()));
                     search_frame_->hide();
@@ -606,17 +609,12 @@ void AddAssetDialog::show_results(const QList<fincept::services::MarketSearchSer
         if (sym.isEmpty())
             continue;
 
-        // Resolve yfinance-compatible ticker (same logic as CommandBar)
-        QString yf_sym = sym;
-        static const QHash<QString, QString> suffix_map = {
-            {"NSE", ".NS"}, {"BSE", ".BO"},        {"HKEX", ".HK"}, {"TSE", ".T"},  {"KRX", ".KS"}, {"SGX", ".SI"},
-            {"ASX", ".AX"}, {"IDX", ".JK"},        {"MYX", ".KL"},  {"SET", ".BK"}, {"PSE", ".PS"}, {"XETR", ".DE"},
-            {"FWB", ".F"},  {"LSE", ".L"},         {"BME", ".MC"},  {"MIL", ".MI"}, {"SIX", ".SW"}, {"TSX", ".TO"},
-            {"TSXV", ".V"}, {"BMFBOVESPA", ".SA"}, {"BIST", ".IS"}, {"EGX", ".CA"},
-        };
-        const auto it = suffix_map.find(exch.toUpper());
-        if (it != suffix_map.end())
-            yf_sym = sym + it.value();
+        // The form its prices are kept under: 0700.HK, 600519.SS, RELIANCE.NS.
+        const QString exchange_code = exch.toUpper();
+        const QString yf_sym = exchange_code == QLatin1String("NSE")   ? sym + QLatin1String(".NS")
+                               : exchange_code == QLatin1String("BSE") ? sym + QLatin1String(".BO")
+                               : entry.country == QLatin1String("US")  ? sym
+                                                                       : entry.yf_symbol;
 
         auto* item = new QListWidgetItem(search_list_);
         item->setData(Qt::UserRole, yf_sym);
@@ -764,7 +762,7 @@ void AddAssetDialog::retranslateUi() {
     if (date_row_label_)
         date_row_label_->setText(tr("Trade date:"));
     if (symbol_edit_)
-        symbol_edit_->setPlaceholderText(tr("e.g. AAPL, Apple, Reliance…"));
+        symbol_edit_->setPlaceholderText(core::market::with_home_symbols(tr("e.g. AAPL, Apple, Reliance…")));
     if (quantity_edit_)
         quantity_edit_->setPlaceholderText(tr("e.g. 10"));
     if (price_edit_)
@@ -1034,42 +1032,23 @@ ImportPortfolioDialog::ImportPortfolioDialog(const QVector<portfolio::Portfolio>
             return;
 
         QJsonArray txns;
-        struct H {
-            const char* symbol;
-            double qty;
-            double price;
-            const char* sector;
-        };
-        static const H demo[] = {
-            {"AAPL", 15, 178.50, "Technology"},
-            {"MSFT", 12, 375.20, "Technology"},
-            {"GOOGL", 8, 141.80, "Technology"},
-            {"NVDA", 10, 480.00, "Technology"},
-            {"AMZN", 6, 178.25, "Consumer Discretionary"},
-            {"TSLA", 5, 245.00, "Consumer Discretionary"},
-            {"JPM", 20, 195.50, "Financials"},
-            {"JNJ", 15, 155.75, "Healthcare"},
-            {"XOM", 25, 105.30, "Energy"},
-            {"V", 10, 280.00, "Financials"},
-            {"UNH", 4, 525.60, "Healthcare"},
-            {"PG", 12, 158.90, "Consumer Staples"},
-        };
         // The template MUST be the terminal's own export format - 'portfolio_name' plus
         // a 'transactions' array - because that is all PortfolioService::import_json()
         // accepts. This used to write a holdings-only file ('name' + 'holdings'), which
         // the importer rejects outright ("Holdings-only snapshots are not supported"),
         // so the template offered right here could never be imported. Each holding
-        // becomes a BUY a year ago (which also gives the charts a year of history to
+        // becomes a BUY in the past (which also gives the charts a year of history to
         // backfill); the per-transaction 'sector' is honoured by the importer.
-        const QString buy_date = QDate::currentDate().addYears(-1).toString("yyyy-MM-dd");
-        for (const auto& h : demo) {
+        namespace demo = services::portfolio_demo;
+        for (const auto& h : demo::demo_holdings(core::market::MarketProfileStore::instance().current_id())) {
             QJsonObject o;
-            o["date"] = buy_date;
+            o["date"] = demo::demo_buy_date(h);
             o["symbol"] = h.symbol;
             o["type"] = "BUY";
             o["quantity"] = h.qty;
             o["price"] = h.price;
-            o["currency"] = "USD"; // the sample prices are US-dollar prices (US listings)
+            const QString ccy = core::market::currency_for_symbol(h.symbol);
+            o["currency"] = ccy.isEmpty() ? QStringLiteral("USD") : ccy; // the listing's own, as the price
             o["sector"] = h.sector;
             txns.append(o);
         }
@@ -1078,7 +1057,7 @@ ImportPortfolioDialog::ImportPortfolioDialog(const QVector<portfolio::Portfolio>
         root["format_version"] = "1.0";
         root["portfolio_name"] = "Demo Portfolio";
         root["owner"] = "Fincept User";
-        // Reported in the user's own currency; the USD holdings convert at the daily FX.
+        // Reported in the user's own currency; holdings in another one convert at the daily FX.
         root["currency"] = ui::formatting::display_currency();
         root["transactions"] = txns;
 
@@ -1244,7 +1223,7 @@ EditTransactionDialog::EditTransactionDialog(const portfolio::Transaction& txn, 
     layout->setSpacing(10);
     layout->setContentsMargins(20, 16, 20, 16);
 
-    title_label_ = new QLabel(tr("EDIT %1 — %2").arg(txn_type_, txn_symbol_));
+    title_label_ = new QLabel(tr("EDIT %1 — %2").arg(pfmt::txn_label(txn_type_), txn_symbol_));
     title_label_->setStyleSheet(
         QString("color:%1; font-size:" + fincept::ui::fonts::px(-1) + "px; font-weight:700; letter-spacing:1px;").arg(ui::colors::AMBER()));
     layout->addWidget(title_label_);
@@ -1389,7 +1368,7 @@ void EditTransactionDialog::changeEvent(QEvent* event) {
 void EditTransactionDialog::retranslateUi() {
     setWindowTitle(tr("Edit Transaction"));
     if (title_label_)
-        title_label_->setText(tr("EDIT %1 — %2").arg(txn_type_, txn_symbol_));
+        title_label_->setText(tr("EDIT %1 — %2").arg(pfmt::txn_label(txn_type_), txn_symbol_));
     if (quantity_row_label_)
         quantity_row_label_->setText(txn_type_ == portfolio::txn::kSplit ? tr("Factor (new per old):")
                                      : portfolio::txn::is_cash_only(txn_type_) ? tr("Amount:")

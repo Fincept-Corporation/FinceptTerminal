@@ -4,6 +4,7 @@
 
 #include "core/config/AppPaths.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "screens/ai_quant_lab/QuantModulePanel.h"
 #include "screens/ai_quant_lab/QuantModulePanel_Common.h"
 #include "screens/ai_quant_lab/QuantModulePanel_GsHelpers.h"
@@ -607,7 +608,8 @@ QWidget* QuantModulePanel::build_meta_learning_panel() {
                                  .arg(ui::fonts::DATA_FAMILY));
     dvl->addWidget(data_info);
     auto* ml_ticker = new QLineEdit(series_default_symbol(), data_box); // the user's first watchlist symbol
-    ml_ticker->setPlaceholderText(tr("Ticker (Yahoo Finance symbol, e.g. AAPL, MSFT, SPY)"));
+    ml_ticker->setPlaceholderText(tr("Ticker (Yahoo Finance symbol, e.g. %1)")
+                                      .arg(core::market::home_symbol_list(QStringLiteral("AAPL,MSFT,SPY"))));
     ml_ticker->setStyleSheet(input_ss());
     text_inputs_["ml_ticker"] = ml_ticker;
     dvl->addWidget(build_input_row(tr("Ticker"), ml_ticker, data_box));

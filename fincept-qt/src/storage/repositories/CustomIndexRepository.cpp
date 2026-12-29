@@ -23,6 +23,10 @@ QString CustomIndexRepository::constituents_to_json(const QVector<CustomIndexCon
         obj["symbol"] = c.symbol;
         obj["weight"] = c.weight;
         obj["price_at_create"] = c.price_at_create;
+        if (c.fx_at_create > 0)
+            obj["fx_at_create"] = c.fx_at_create;
+        if (!c.splits.isEmpty())
+            obj["splits"] = QJsonArray::fromStringList(c.splits);
         arr.append(obj);
     }
     return QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact));
@@ -39,6 +43,9 @@ QVector<CustomIndexConstituent> CustomIndexRepository::json_to_constituents(cons
         c.symbol = obj["symbol"].toString();
         c.weight = obj["weight"].toDouble();
         c.price_at_create = obj["price_at_create"].toDouble();
+        c.fx_at_create = obj["fx_at_create"].toDouble();
+        for (const auto& split : obj["splits"].toArray())
+            c.splits.append(split.toString());
         out.append(c);
     }
     return out;
@@ -98,11 +105,21 @@ Result<void> CustomIndexRepository::remove(const QString& id) {
     return exec_write("DELETE FROM custom_indices WHERE id = ?", {id});
 }
 
+Result<void> CustomIndexRepository::update_constituents(const QString& id,
+                                                        const QVector<CustomIndexConstituent>& constituents) {
+    return exec_write("UPDATE custom_indices SET constituents_json = ?, updated_at = datetime('now') WHERE id = ?",
+                      {constituents_to_json(constituents), id});
+}
+
 // ── Index values ──────────────────────────────────────────────────────────────
 
 Result<void> CustomIndexRepository::save_value(const QString& index_id, const QString& date, double value) {
     return exec_write("INSERT OR REPLACE INTO custom_index_values (index_id, date, value) VALUES (?, ?, ?)",
                       {index_id, date, value});
+}
+
+Result<void> CustomIndexRepository::remove_values(const QString& index_id, const QString& from) {
+    return exec_write("DELETE FROM custom_index_values WHERE index_id = ? AND date >= ?", {index_id, from});
 }
 
 Result<QVector<CustomIndexValue>> CustomIndexRepository::get_values(const QString& index_id, int limit) {

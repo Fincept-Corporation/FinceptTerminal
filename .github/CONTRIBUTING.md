@@ -106,4 +106,4 @@ By contributing to Fincept Terminal (via pull request, patch, comment, issue, or
 ## Questions before you code?
 
 - Ask on the issue before writing code. Maintainers are happy to scope-approve early.
-- [support@fincept.in](mailto:support@fincept.in) · [Discord](https://discord.gg/ae87a8ygbN)
+- [support@finceptterminal.ai](mailto:support@finceptterminal.ai) · [Discord](https://discord.gg/ae87a8ygbN)

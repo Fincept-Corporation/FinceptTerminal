@@ -92,6 +92,7 @@ QString sheet() {
                  "QWidget#aicRailLeft{background:%2;border:none;border-right:1px solid %3;}"
                  "QWidget#aicRailRight{background:%2;border:none;border-left:1px solid %3;}"
                  "QWidget#aicDrawer{background:%2;border:1px solid %4;}"
+                 "QDialog#aicRoot{background:%1;}"
                  "QFrame#aicHairline{background:%3;border:none;min-height:1px;max-height:1px;}")
              .arg(col::BG_BASE(), col::BG_SURFACE(), col::BORDER_DIM(), col::BORDER_MED());
     // Labels
@@ -158,7 +159,8 @@ QString sheet() {
              .arg(fincept::ui::fonts::px(-3));
     s += QString("QPushButton#aicChip[tone=\"warn\"],QLabel#aicChip[tone=\"warn\"]{color:%1;border-color:%1;}"
                  "QPushButton#aicChip[tone=\"danger\"],QLabel#aicChip[tone=\"danger\"]{color:%2;border-color:%2;}"
-                 "QPushButton#aicChip[tone=\"ok\"],QLabel#aicChip[tone=\"ok\"]{color:%3;border-color:%3;}")
+                 "QPushButton#aicChip[tone=\"ok\"],QLabel#aicChip[tone=\"ok\"]{color:%3;border-color:%3;}"
+                 "QLabel#aicDim[tone=\"warn\"]{color:%1;}")
              .arg(col::WARNING(), col::DANGER(), col::SUCCESS());
     // Inputs
     s += QString("QLineEdit#aicSearch{background:%1;color:%2;border:1px solid %3;padding:2px 6px;"
@@ -178,6 +180,11 @@ QString sheet() {
                   col::ACCENT_BG(), col::TEXT_TERTIARY())
              .arg(fincept::ui::fonts::px(0))
              .arg(fincept::ui::fonts::px(-3));
+    s += QString("QScrollArea#aicPreview{background:%1;border:1px solid %3;}"
+                 "QTextBrowser#aicPreview{background:%1;color:%2;border:1px solid %3;padding:4px 8px;"
+                 "selection-background-color:%4;font-size:%5px;}")
+             .arg(col::BG_SURFACE(), col::TEXT_PRIMARY(), col::BORDER_DIM(), col::ACCENT_BG())
+             .arg(fincept::ui::fonts::px(-1));
     // Lists in rails
     s += QString("QListView#aicList,QListWidget#aicList{background:transparent;border:none;outline:none;"
                  "color:%1;font-size:%6px;}"

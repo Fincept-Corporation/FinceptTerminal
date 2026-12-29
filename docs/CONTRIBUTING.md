@@ -37,12 +37,12 @@ Fincept Terminal is an open-source native C++20/Qt6 financial intelligence platf
 
 | Layer         | Technology                                                                           |
 |---------------|--------------------------------------------------------------------------------------|
-| Language      | **C++20** — MSVC 19.38 (VS 2022 17.8) / GCC 12.3 / Apple Clang 15.0                  |
+| Language      | **C++20** — MSVC 19.40+ (VS 2022 17.10+) / GCC 12.3 / Apple Clang 15.0                  |
 | UI            | **Qt 6.8.3 EXACT** Widgets (pinned)                                                  |
 | Charts        | Qt6 Charts                                                                           |
 | Networking    | Qt6 Network + Qt6 WebSockets                                                         |
 | Database      | Qt6 Sql (SQLite)                                                                     |
-| Analytics     | Embedded **Python 3.11.9** (4000+ scripts)                                           |
+| Analytics     | Embedded **Python 3.11.9** (1,200+ scripts)                                           |
 | Excel I/O     | QXlsx v1.4.9 (FetchContent, pinned commit)                                           |
 | Mapping       | QGeoView (pinned commit)                                                             |
 | Build         | **CMake 3.27.7 + Ninja 1.11.1** (pinned, unity build)                                |
@@ -55,7 +55,7 @@ Pinned toolchain versions — enforced by CMake. Mismatch produces a clear fail-
 
 | Tool          | Version                                                                                 |
 |---------------|-----------------------------------------------------------------------------------------|
-| C++ compiler  | MSVC 19.38 (VS 2022 17.8) / GCC 12.3 / Apple Clang 15.0 (Xcode 15.2)                    |
+| C++ compiler  | MSVC 19.40+ (VS 2022 17.10+) / GCC 12.3 / Apple Clang 15.0 (Xcode 15.2)                    |
 | CMake         | **3.27.7** — [cmake.org](https://cmake.org/download/)                                   |
 | Ninja         | **1.11.1** — [releases](https://github.com/ninja-build/ninja/releases)                  |
 | Qt            | **6.8.3** — [Qt Online Installer](https://www.qt.io/download-qt-installer)              |
@@ -128,7 +128,7 @@ cmake --build build/win-release
 finceptTerminal/
 ├── fincept-qt/                 # Main C++ application (all development happens here)
 │   ├── src/                    # C++ source
-│   ├── scripts/                # Embedded Python analytics (4000+ files)
+│   ├── scripts/                # Embedded Python analytics (1,200+ files)
 │   ├── resources/              # Icons, assets, Qt resources
 │   ├── CMakeLists.txt
 │   ├── CMakePresets.json
@@ -150,9 +150,9 @@ src/
 ├── storage/          # SQLite, cache, secure storage, 16 repositories
 ├── auth/             # Guest + registered auth, JWT
 ├── python/           # Embedded Python bridge, PythonRunner
-├── datahub/          # DataHub producers/consumers (see DATAHUB_ARCHITECTURE.md)
+├── datahub/          # DataHub producers/consumers (see docs/DATAHUB_TOPICS.md)
 ├── services/         # 18 service domains — market data, news, agents, workflow, etc.
-├── trading/          # Trading core + 18 broker integrations
+├── trading/          # Trading core + 23 broker integrations
 ├── mcp/              # Model Context Protocol infrastructure (24 tool modules)
 ├── ai_chat/          # AI chat UI + LlmService
 └── screens/          # 50+ terminal screens, one subdirectory each
@@ -208,7 +208,7 @@ Full detail in `fincept-qt/CLAUDE.md`. These are **non-negotiable** — PRs that
 - **P4.** Python subprocesses go through `PythonRunner` (max 3 concurrent).
 - **P6.** Screens render UI only; services do all fetching, caching, processing.
 - **P14.** Logs use the `LOG_*` macros (C++) or `logger` (Python). Never `printf` / `print` / `std::cout`.
-- **D1–D5.** Streaming data flows through the DataHub — never spawn Python directly from a screen. See `fincept-qt/DATAHUB_ARCHITECTURE.md`.
+- **D1–D5.** Streaming data flows through the DataHub — never spawn Python directly from a screen. See `fincept-qt/docs/DATAHUB_TOPICS.md`.
 
 ---
 
@@ -264,7 +264,7 @@ Review process, scope gate, and close-on-sight list are in [`.github/CONTRIBUTIN
 | Issues       | [GitHub Issues](https://github.com/Fincept-Corporation/FinceptTerminal/issues) |
 | Discussions  | [GitHub Discussions](https://github.com/Fincept-Corporation/FinceptTerminal/discussions) |
 | Discord      | [discord.gg/ae87a8ygbN](https://discord.gg/ae87a8ygbN)                         |
-| Email        | support@fincept.in                                                             |
+| Email        | support@finceptterminal.ai                                                             |
 
 Good first issues carry the `good-first-issue` label — those are the right starting point for new contributors.
 

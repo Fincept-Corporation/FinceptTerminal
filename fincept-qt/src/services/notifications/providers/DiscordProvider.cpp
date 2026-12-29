@@ -17,9 +17,9 @@ void DiscordProvider::save_fields(SettingsRepository& r, const QString& cat) {
     set_secret(r, cat + ".webhook_url", webhook_url_, cat);
 }
 
-void DiscordProvider::send(const NotificationRequest& req, std::function<void(bool, QString)> cb) {
+void DiscordProvider::send(const NotificationRequest& req, DeliveryCallback cb) {
     if (!is_configured()) {
-        cb(false, "Not configured");
+        cb(not_configured());
         return;
     }
 

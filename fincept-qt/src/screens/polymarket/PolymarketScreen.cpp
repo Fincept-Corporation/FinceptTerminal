@@ -13,6 +13,7 @@
 #include "screens/polymarket/PolymarketStatusBar.h"
 #include "screens/polymarket/PredictionAccountDialog.h"
 #include "services/polymarket/PolymarketService.h"
+#include "services/prediction/MarketFigures.h"
 #include "services/prediction/PredictionCredentialStore.h"
 #include "services/prediction/PredictionExchangeAdapter.h"
 #include "services/prediction/PredictionExchangeRegistry.h"
@@ -236,6 +237,14 @@ void PolymarketScreen::build_ui() {
             &PolymarketScreen::on_orders_cancel_all_requested);
     connect(order_blotter_, &PolymarketOrderBlotter::history_requested, this,
             &PolymarketScreen::on_account_history_requested);
+    connect(order_blotter_, &PolymarketOrderBlotter::refresh_requested, this, &PolymarketScreen::refresh_account_rows);
+    connect(order_blotter_, &PolymarketOrderBlotter::market_requested, this, [this](const QString& market_id) {
+        opening_market_id_ = market_id;
+        pred::MarketKey key;
+        key.market_id = market_id;
+        if (auto* a = active_adapter())
+            a->fetch_market(key); // -> market_detail_ready
+    });
 
     status_bar_ = new PolymarketStatusBar;
     root->addWidget(status_bar_);
@@ -278,8 +287,28 @@ void PolymarketScreen::build_ui() {
     connect(detail_panel_, &PolymarketDetailPanel::outcome_changed, this, &PolymarketScreen::on_outcome_changed);
     connect(detail_panel_, &PolymarketDetailPanel::related_market_clicked, this,
             &PolymarketScreen::on_related_market_clicked);
+    connect(detail_panel_, &PolymarketDetailPanel::check_order_requested, this, [this]() {
+        if (auto* a = active_adapter())
+            a->check_pending_order();
+    });
+    connect(detail_panel_, &PolymarketDetailPanel::dismiss_order_requested, this, [this]() {
+        auto* a = active_adapter();
+        if (!a || !a->pending_order())
+            return;
+        LOG_AUDIT("Orders", "Unanswered order dismissed by the user",
+                  {{"venue", a->id()}, {"client_id", a->pending_order()->request.client_order_id}});
+        a->dismiss_pending_order();
+    });
     connect(detail_panel_, &PolymarketDetailPanel::place_order, this, [this](const pred::OrderRequest& req) {
-        if (auto* a = active_adapter()) {
+        auto* a = active_adapter();
+        if (a && a->id() != req.key.exchange_id) {
+            // The confirmation dialog runs an event loop, in which the exchange was changed.
+            pred::OrderResult refused;
+            refused.error_message = tr("Not sent: the exchange was changed while the order was being confirmed.");
+            detail_panel_->on_order_result(refused);
+            return;
+        }
+        if (a) {
             // Who placed it (audit "source"), captured here on the GUI thread right after
             // the panel's confirmation — the adapter answers later (credentials, network):
             // the agent's while an agent confirmed it, else the ticket.
@@ -461,15 +490,35 @@ void PolymarketScreen::connect_active_adapter() {
                                     [this](const QVector<pred::PredictionPosition>& p) {
                                         if (detail_panel_)
                                             detail_panel_->set_positions(p);
+                                        if (order_blotter_)
+                                            order_blotter_->set_positions(p);
+                                    });
+    // A market opened from the account's own rows, which the list on the left may not hold.
+    adapter_connections_ << connect(a, &pred::PredictionExchangeAdapter::market_detail_ready, this,
+                                    [this](const pred::PredictionMarket& m) {
+                                        if (opening_market_id_.isEmpty() || m.key.market_id != opening_market_id_)
+                                            return;
+                                        on_market_selected(m);
                                     });
     adapter_connections_ << connect(a, &pred::PredictionExchangeAdapter::order_placed, this,
                                     [this, a](const pred::OrderResult& r) {
                                         if (detail_panel_)
                                             detail_panel_->on_order_result(r);
-                                        if (r.ok) {
+                                        // Also when nobody can say: what is there is the best evidence.
+                                        if (r.outcome != pred::OrderOutcome::Rejected || r.looked_up) {
                                             a->fetch_balance();
+                                            a->fetch_positions();
                                             a->fetch_open_orders();
                                         }
+                                    });
+    adapter_connections_ << connect(a, &pred::PredictionExchangeAdapter::pending_order_changed, this, [this, a]() {
+        if (detail_panel_)
+            detail_panel_->set_pending_order(a->pending_order());
+    });
+    adapter_connections_ << connect(a, &pred::PredictionExchangeAdapter::trading_fee_ready, this,
+                                    [this](const QString& market_id, const pred::TradingFee& fee) {
+                                        if (detail_panel_)
+                                            detail_panel_->set_trading_fee(market_id, fee);
                                     });
     adapter_connections_ << connect(a, &pred::PredictionExchangeAdapter::ws_price_updated, this,
                                     &PolymarketScreen::on_ws_price_updated);
@@ -498,6 +547,17 @@ void PolymarketScreen::connect_active_adapter() {
                                                const QString& /*cursor*/) { on_markets_ready(markets); });
         adapter_connections_ << connect(ks, &pred::kalshi_ns::KalshiAdapter::market_detail_ready, this,
                                         &PolymarketScreen::on_kalshi_market_detail);
+        // The event is loaded for its fee anyway; its questions feed the ANALYSIS tab.
+        adapter_connections_ << connect(
+            ks, &pred::PredictionExchangeAdapter::event_detail_ready, this, [this](const pred::PredictionEvent& event) {
+                if (!detail_panel_ || !has_selection_ || event.key.event_id != selected_market_.key.event_id)
+                    return;
+                const QVariant one = event.extras.value(QStringLiteral("mutually_exclusive"));
+                detail_panel_->set_event_exclusivity(!one.isValid() ? pred::Exclusivity::Unknown
+                                                     : one.toBool() ? pred::Exclusivity::OnlyOne
+                                                                    : pred::Exclusivity::Several);
+                detail_panel_->set_event_markets(event.title, event.markets);
+            });
         adapter_connections_ << connect(ks, &pred::kalshi_ns::KalshiAdapter::series_detail_ready, this,
                                         &PolymarketScreen::on_kalshi_series_detail);
         adapter_connections_ << connect(ks, &pred::kalshi_ns::KalshiAdapter::single_order_ready, this,
@@ -509,9 +569,8 @@ void PolymarketScreen::connect_active_adapter() {
                                                 if (status_bar_)
                                                     status_bar_->set_selected(
                                                         tr("Amend failed (%1): %2").arg(oid.left(10), err));
-                                                return;
                                             }
-                                            ks->fetch_order(oid);
+                                            ks->fetch_order(oid); // what the order is now, either way
                                         });
         adapter_connections_ << connect(ks, &pred::kalshi_ns::KalshiAdapter::orders_batch_cancelled, this,
                                         [this, ks](const QStringList&, bool ok, const QString& err) {
@@ -543,6 +602,10 @@ void PolymarketScreen::connect_active_adapter() {
     // consistent. Done before `list_tags()` so the command bar's category
     // row is built in the right mode before tags arrive.
     install_presentation(polymarket::ExchangePresentation::for_adapter(a));
+    if (detail_panel_)
+        detail_panel_->set_pending_order(a->pending_order());
+    if (const auto& order = a->pending_order(); order && order->from_last_run)
+        a->check_pending_order();
 
     // Leaderboard panel is currently Polymarket-only (Kalshi has no public
     // leaderboard endpoint). Show it only when the adapter advertises it.
@@ -597,8 +660,7 @@ void PolymarketScreen::install_presentation(const polymarket::ExchangePresentati
         if (detail_panel_)
             detail_panel_->set_trading_enabled(has_creds);
         if (detail_panel_ && a) {
-            // GTC is the baseline; FOK / FAK only where the adapter can actually place them
-            // (Kalshi's bridge has no time-in-force field — those were rejected by the API).
+            // GTC is the baseline; FOK / FAK only where the adapter can actually place them.
             const auto caps = a->capabilities();
             QStringList types{QStringLiteral("GTC")};
             if (caps.supports_fok)
@@ -682,6 +744,14 @@ void PolymarketScreen::refresh_presentation_colors() {
         status_bar_->set_brand(p.display_name, p.accent);
 }
 
+void PolymarketScreen::refresh_account_rows() {
+    auto* a = active_adapter();
+    if (!a || !a->has_credentials())
+        return;
+    a->fetch_positions();
+    a->fetch_open_orders();
+}
+
 void PolymarketScreen::refresh_trading_state() {
     auto* a = active_adapter();
     const bool has_creds = a && a->has_credentials();
@@ -761,6 +831,14 @@ void PolymarketScreen::connect_polymarket_extras() {
                                               &PolymarketScreen::on_top_holders_received);
     polymarket_extras_connections_ << connect(&svc, &pmx::PolymarketService::comments_ready, this,
                                               &PolymarketScreen::on_comments_received);
+    // Whether only one of an event's questions can come true stands in the book of each of them. Without the mark
+    // it is not known: some events that exclude each other were set up without it.
+    polymarket_extras_connections_ << connect(
+        &svc, &pmx::PolymarketService::order_book_ready, this, [this](const pmx::OrderBook& book) {
+            if (detail_panel_ && active_is_polymarket() && is_primary_asset(book.asset_id))
+                detail_panel_->set_event_exclusivity(book.neg_risk ? pred::Exclusivity::OnlyOne
+                                                                   : pred::Exclusivity::Unknown);
+        });
     polymarket_extras_connections_ << connect(&svc, &pmx::PolymarketService::related_markets_ready, this,
                                               &PolymarketScreen::on_related_markets_received);
     // OPEN INT on the overview: select_market() requests it, but nothing listened,
@@ -853,16 +931,16 @@ void PolymarketScreen::on_refresh() {
     // Set after the call (both loaders clear it): the reply re-renders the same
     // list, so the browse panel keeps the user's page / scroll / highlighted card.
     refresh_reload_pending_ = true;
+    refresh_account_rows(); // what the positions are worth moves with the prices
     // Cached 5 min in the service, so this is cheap on most ticks.
     if (auto* a = active_adapter()) {
         if (a->capabilities().has_leaderboard)
             a->fetch_leaderboard(50);
-        // The selected market's book, tape, chart and quotes were a one-time
-        // snapshot whenever nothing streams them (Kalshi's socket never connects;
-        // Polymarket's can drop): the timer and the refresh button only reloaded
-        // the browse list. Re-poll them here. Each reply is matched to the
-        // still-selected market by its handler.
-        if (has_selection_ && !a->is_ws_connected()) {
+        // The selected market's figures too, with a live feed as well: Polymarket's
+        // streams the book and the last price, Kalshi's the prices and trades, and
+        // neither the chart or the rest. Each reply is matched to the still-selected
+        // market by its handler.
+        if (has_selection_) {
             if (!selected_market_.outcomes.isEmpty())
                 a->fetch_order_book(selected_market_.outcomes.first().asset_id);
             a->fetch_recent_trades(selected_market_.key, 100);
@@ -917,17 +995,13 @@ void PolymarketScreen::on_market_selected(const pred::PredictionMarket& market) 
 }
 
 void PolymarketScreen::on_event_selected(const pred::PredictionEvent& event) {
-    if (!event.markets.isEmpty()) {
-        select_market(event.markets.first());
-        ScreenStateManager::instance().notify_changed(this);
-    }
-    // Polymarket-only: event-level related markets.
-    if (active_is_polymarket()) {
-        bool ok = false;
-        const int event_id = event.key.event_id.toInt(&ok);
-        if (ok && event_id > 0)
-            pmx::PolymarketService::instance().fetch_related_markets(event_id);
-    }
+    if (event.markets.isEmpty())
+        return;
+    // The question its card shows first.
+    const auto look = polymarket::ExchangePresentation::for_id(event.key.exchange_id);
+    const auto chance = [&look](const pred::PredictionMarket& m) { return look.display_probability(m, 0); };
+    select_market(event.markets[pred::likeliest_markets(event, chance).first()]);
+    ScreenStateManager::instance().notify_changed(this);
 }
 
 // ── Detail Panel Slots ──────────────────────────────────────────────────────
@@ -1033,6 +1107,7 @@ void PolymarketScreen::load_current_view() {
 }
 
 void PolymarketScreen::select_market(const pred::PredictionMarket& market) {
+    opening_market_id_.clear(); // one asked for before must not replace this choice when it arrives
     unsubscribe_current();
     selected_market_ = market;
     has_selection_ = true;
@@ -1062,6 +1137,7 @@ void PolymarketScreen::select_market(const pred::PredictionMarket& market) {
     detail_panel_->set_loading(Load::Trades);
     a->fetch_recent_trades(market.key, 100);
 
+    a->fetch_trading_fee(market);
     // Refresh positions for the newly-selected market (only if credentialed).
     if (a->has_credentials())
         a->fetch_positions();
@@ -1100,6 +1176,7 @@ void PolymarketScreen::select_market(const pred::PredictionMarket& market) {
         } else {
             detail_panel_->set_comments({});
             detail_panel_->set_related_markets({});
+            detail_panel_->event_unavailable();
         }
     }
 
@@ -1372,6 +1449,9 @@ void PolymarketScreen::on_adapter_error(const QString& ctx, const QString& msg) 
     } else if (Load which = Load::Book; feed_of(ctx, &which)) {
         if (has_selection_ && detail_panel_)
             detail_panel_->set_load_error(which, msg);
+    } else if (ctx == QStringLiteral("Kalshi.fetch_event")) {
+        if (detail_panel_)
+            detail_panel_->event_unavailable();
     } else if (ctx == QStringLiteral("credentials")) {
         // A stored account that could not be read (PolymarketAdapter::reload_credentials).
         refresh_account_state();
@@ -1379,15 +1459,6 @@ void PolymarketScreen::on_adapter_error(const QString& ctx, const QString& msg) 
     // A failed leaderboard fetch would otherwise leave the panel on "Loading…".
     if (ctx == QStringLiteral("FetchLeaderboard") && leaderboard_)
         leaderboard_->set_unavailable(msg);
-    // A place_order failure/rejection lands here because run_py's error path emits
-    // error_occurred and skips the order_placed signal. Reset the order ticket from
-    // "Submitting…" and surface the reason, else the submit button stays disabled.
-    if (ctx == QStringLiteral("place_order") && detail_panel_) {
-        pred::OrderResult r;
-        r.ok = false;
-        r.error_message = msg;
-        detail_panel_->on_order_result(r);
-    }
 }
 
 // ── WebSocket handlers ──────────────────────────────────────────────────────
@@ -1398,7 +1469,17 @@ void PolymarketScreen::on_ws_price_updated(const QString& asset_id, double price
     for (int i = 0; i < selected_market_.outcomes.size(); ++i) {
         if (selected_market_.outcomes[i].asset_id == asset_id) {
             selected_market_.outcomes[i].price = price;
+            if (selected_market_.key.exchange_id == QStringLiteral("kalshi")) {
+                // A side's best bid; the other side's ask is what is left of the dollar.
+                const bool yes = i == 0;
+                selected_market_.extras[yes ? QStringLiteral("yes_bid_dollars") : QStringLiteral("no_bid_dollars")] =
+                    price;
+                selected_market_.extras[yes ? QStringLiteral("no_ask_dollars") : QStringLiteral("yes_ask_dollars")] =
+                    1.0 - price;
+            }
             detail_panel_->set_market(selected_market_);
+            if (i == 0 && active_is_polymarket()) // there it is the price of a trade
+                detail_panel_->set_last_trade(price);
             return;
         }
     }
@@ -1418,26 +1499,28 @@ void PolymarketScreen::on_ws_connection_changed(bool connected) {
 
 // ── Polymarket-only enrichment handlers ─────────────────────────────────────
 
-void PolymarketScreen::on_price_summary_received(const pmx::PriceSummary& summary) {
-    if (!active_is_polymarket() || !detail_panel_)
+void PolymarketScreen::on_price_summary_received(const QString& token_id, const pmx::PriceSummary& summary) {
+    if (!active_is_polymarket() || !detail_panel_ || !is_primary_asset(token_id))
         return;
     detail_panel_->set_price_summary(summary);
 }
 
-void PolymarketScreen::on_top_holders_received(const QVector<pmx::TopHolder>& holders) {
-    if (!active_is_polymarket() || !detail_panel_)
+void PolymarketScreen::on_top_holders_received(const QString& condition_id, const QVector<pmx::TopHolder>& holders) {
+    if (!active_is_polymarket() || !detail_panel_ || !has_selection_ || condition_id != selected_market_.key.market_id)
         return;
     detail_panel_->set_top_holders(holders);
 }
 
-void PolymarketScreen::on_comments_received(const QVector<pmx::Comment>& comments) {
-    if (!active_is_polymarket() || !detail_panel_)
+void PolymarketScreen::on_comments_received(int event_id, const QVector<pmx::Comment>& comments) {
+    if (!active_is_polymarket() || !detail_panel_ || !has_selection_ ||
+        QString::number(event_id) != selected_market_.key.event_id)
         return;
     detail_panel_->set_comments(comments);
 }
 
-void PolymarketScreen::on_related_markets_received(const QVector<pmx::Market>& markets) {
-    if (!active_is_polymarket() || !detail_panel_)
+void PolymarketScreen::on_related_markets_received(int event_id, const QVector<pmx::Market>& markets) {
+    if (!active_is_polymarket() || !detail_panel_ || !has_selection_ ||
+        QString::number(event_id) != selected_market_.key.event_id)
         return;
     // Legacy polymarket::Market → prediction::PredictionMarket shim. The
     // detail panel only cares about question + volume for the related-market
@@ -1464,10 +1547,15 @@ void PolymarketScreen::on_related_markets_received(const QVector<pmx::Market>& m
         for (int i = 0; i < m.clob_token_ids.size() && i < pm.outcomes.size(); ++i)
             pm.outcomes[i].asset_id = m.clob_token_ids[i];
         pm.extras["slug"] = m.slug;
-        pm.key.event_id = QString::number(m.event_id);
+        // What selecting it from the list needs as well.
+        pm.extras["group_title"] = m.group_title;
+        pm.extras["trading_fee"] = QVariant::fromValue(m.fee);
+        pm.end_date_iso = m.end_date;
+        pm.key.event_id = QString::number(event_id);
         out.push_back(pm);
     }
     detail_panel_->set_related_markets(out);
+    detail_panel_->set_event_markets(QString(), out);
 }
 
 // ── Kalshi-specific handlers ────────────────────────────────────────────────
@@ -1550,6 +1638,8 @@ void PolymarketScreen::on_kalshi_ws_trade(const pred::PredictionTrade& trade) {
         return;
     if (auto* feed = detail_panel_->findChild<polymarket::PolymarketActivityFeed*>())
         feed->append_trade(trade);
+    selected_market_.extras[QStringLiteral("last_price_dollars")] = trade.price; // in YES terms, as Kalshi quotes
+    detail_panel_->set_last_trade(trade.price);
 }
 
 void PolymarketScreen::on_kalshi_market_lifecycle(const QString& ticker, const QString& status) {
@@ -1664,28 +1754,9 @@ void PolymarketScreen::on_orders_cancel_all_requested(const QStringList& order_i
     }
 }
 
-void PolymarketScreen::on_kalshi_single_order(const QJsonObject& order) {
-    if (!order_blotter_)
-        return;
-    // Translate the raw Kalshi order JSON into the unified OpenOrder shape
-    // the blotter expects. Field names match the Python bridge's
-    // cmd_open_orders normalization so the two paths produce identical
-    // rows.
-    pred::OpenOrder o;
-    o.order_id = order.value("order_id").toString();
-    const QString side = order.value("side").toString().toLower();
-    o.outcome = side.toUpper();
-    o.asset_id = order.value("ticker").toString() + ":" + side;
-    o.market_id = order.value("ticker").toString();
-    o.side = order.value("action").toString().toUpper();
-    o.order_type = order.value("type").toString().toUpper();
-    const QString price_key = (side == "yes") ? "yes_price_dollars" : "no_price_dollars";
-    o.price = order.value(price_key).toString().toDouble();
-    o.size = order.value("remaining_count_fp").toString().toDouble();
-    const double initial = order.value("initial_count_fp").toString().toDouble();
-    o.filled = qMax(0.0, initial - o.size);
-    o.status = order.value("status").toString().toUpper();
-    order_blotter_->update_order(o);
+void PolymarketScreen::on_kalshi_single_order(const pred::OpenOrder& order) {
+    if (order_blotter_)
+        order_blotter_->update_order(order);
 }
 
 void PolymarketScreen::on_account_history_requested(const QString& kind, const QString& cursor) {

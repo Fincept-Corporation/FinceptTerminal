@@ -2,10 +2,10 @@
 
 #include "services/equity/EquityResearchService.h"
 #include "services/equity/MarketSentimentService.h"
-#include "services/news/NewsNlpService.h"
+#include "services/equity/NewsTone.h"
+#include "services/news/NewsNlpEngine.h"
 
 #include <QDateTime>
-#include <QHash>
 #include <QTimer>
 
 #include <algorithm>
@@ -29,9 +29,6 @@ constexpr int kTimeoutMs = 15000;
 constexpr int kMaxArticles = 40;
 // Indicator period of the price-momentum leg (the Technicals tab's default too).
 constexpr const char* kTechnicalsPeriod = "1y";
-// Recency weighting of the news leg: an article's weight halves every N days (undated
-// articles count as one half-life old).
-constexpr double kNewsHalfLifeDays = 3.0;
 
 QString sentiment_label(double score) {
     if (score >= kLabelThreshold)
@@ -98,6 +95,7 @@ void EquitySentimentService::fetch_sentiment(const QString& symbol, bool force) 
     bullish_ = 0;
     bearish_ = 0;
     neutral_ = 0;
+    not_scored_ = 0;
     engine_.clear();
     articles_.clear();
     failures_.clear();
@@ -142,88 +140,36 @@ void EquitySentimentService::on_news_loaded(const QString& symbol, const QVector
     if (symbol != active_symbol_ || news_consumed_)
         return;
     news_consumed_ = true;
-    const quint64 rid = active_request_id_;
 
-    if (articles.isEmpty()) {
-        news_.available = false;
-        news_.done = true;
-        try_finalize();
-        return;
+    // The articles arrive with their tone: parse_news() scored them.
+    const NewsTone tone = news_tone(articles, QDateTime::currentSecsSinceEpoch());
+    bullish_ = tone.bullish;
+    bearish_ = tone.bearish;
+    neutral_ = tone.neutral;
+    not_scored_ = tone.not_scored;
+    articles_.clear();
+    for (const NewsArticle& n : articles) {
+        if (articles_.size() >= kMaxArticles)
+            break;
+        ArticleSentiment a;
+        a.title = n.title;
+        a.publisher = n.publisher;
+        a.published_date = n.published_date;
+        a.url = n.url;
+        a.label = n.scored ? n.sentiment : QString();
+        a.score = n.sentiment_score;
+        articles_.append(a);
     }
-
-    // NewsNlpService reads headline/summary; equity articles use title/description.
-    // Map across, tagging a stable id so we can rejoin scores for display.
-    QVector<fincept::services::NewsArticle> mapped;
-    mapped.reserve(articles.size());
-    for (int i = 0; i < articles.size(); ++i) {
-        fincept::services::NewsArticle n;
-        n.id = QString::number(i);
-        n.headline = articles[i].title;
-        n.summary = articles[i].description;
-        mapped.append(n);
+    news_.available = tone.scored() > 0;
+    if (news_.available) {
+        engine_ = news_nlp::analyze_sentiment({}).engine;
+        news_.score = tone.by_recency;
+        news_.confidence = tone.confidence;
+    } else if (tone.not_scored > 0) {
+        failures_.append(tr("News: none of the headlines is in English, the only language whose tone is scored"));
     }
-    const QVector<NewsArticle> source_articles = articles;
-
-    NewsNlpService::instance().analyze_sentiment(
-        mapped, [this, rid, source_articles](bool ok, const NewsSentimentResult& result) {
-            if (rid != active_request_id_)
-                return; // superseded by a newer request
-            if (!ok) {
-                news_.available = false;
-                news_.done = true;
-                try_finalize();
-                return;
-            }
-
-            engine_ = result.engine;
-            bullish_ = result.bullish;
-            bearish_ = result.bearish;
-            neutral_ = result.neutral;
-
-            QHash<QString, ArticleSentimentResult> by_id;
-            by_id.reserve(result.per_article.size());
-            for (const auto& ar : result.per_article)
-                by_id.insert(ar.id, ar);
-
-            articles_.clear();
-            const int limit = std::min<int>(source_articles.size(), kMaxArticles);
-            for (int i = 0; i < limit; ++i) {
-                ArticleSentiment a;
-                a.title = source_articles[i].title;
-                a.publisher = source_articles[i].publisher;
-                a.published_date = source_articles[i].published_date;
-                a.url = source_articles[i].url;
-                const auto res = by_id.value(QString::number(i));
-                a.label = res.label.isEmpty() ? QStringLiteral("NEUTRAL") : res.label;
-                a.score = res.score;
-                articles_.append(a);
-            }
-
-            const int scored = result.bullish + result.bearish + result.neutral;
-            const int non_neutral = result.bullish + result.bearish;
-            // Recency-weighted tone: a headline's weight halves every kNewsHalfLifeDays, so
-            // this week's news is not outvoted by a fortnight-old story. The plain mean
-            // (overall_score) weighted a 14-day-old headline the same as today's.
-            {
-                const qint64 now = QDateTime::currentSecsSinceEpoch();
-                double wsum = 0.0, acc = 0.0;
-                for (int i = 0; i < source_articles.size(); ++i) {
-                    const auto it = by_id.constFind(QString::number(i));
-                    if (it == by_id.constEnd())
-                        continue;
-                    const qint64 ts = news_timestamp(source_articles[i].published_date);
-                    const double age_days = ts > 0 ? std::max<qint64>(0, now - ts) / 86400.0 : kNewsHalfLifeDays;
-                    const double w = std::pow(0.5, age_days / kNewsHalfLifeDays);
-                    wsum += w;
-                    acc += w * it->score;
-                }
-                news_.score = wsum > 0.0 ? acc / wsum : result.overall_score;
-            }
-            news_.confidence = scored > 0 ? static_cast<double>(non_neutral) / scored : 0.0;
-            news_.available = scored > 0;
-            news_.done = true;
-            try_finalize();
-        });
+    news_.done = true;
+    try_finalize();
 }
 
 void EquitySentimentService::on_technicals_loaded(const TechnicalsData& data) {
@@ -291,6 +237,7 @@ void EquitySentimentService::finalize() {
     snap.bearish = bearish_;
     snap.neutral = neutral_;
     snap.article_count = bullish_ + bearish_ + neutral_;
+    snap.not_scored = not_scored_;
     snap.articles = articles_;
     snap.fetched_at = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
 

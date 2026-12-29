@@ -472,8 +472,8 @@ QWidget* make_strip(QWidget* parent, ui::FlowLayout** flow_out) {
     auto* strip = new QWidget(parent);
     strip->setObjectName(QStringLiteral("algoStrip"));
     strip->setAttribute(Qt::WA_StyledBackground, true);
-    // A band never grows taller than its (wrapped) rows: no blank band under it.
-    strip->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
+    // Never QSizePolicy::Maximum here: it limits the height to one row and cuts off the rows that wrap.
+    strip->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
     auto* flow = new ui::FlowLayout(strip);
     flow->setContentsMargins(8, 4, 8, 4);
     if (flow_out)
@@ -653,6 +653,11 @@ void setup_table(QTableView* view, const QString& export_name) {
     QObject::connect(&ui::ThemeManager::instance(), &ui::ThemeManager::appearance_settled, view, [view]() {
         view->verticalHeader()->setDefaultSectionSize(atk_row_height(view));
         atk_apply_column_chars(view);
+    });
+    // The widths are usually set before the model has its headers, that is before there are columns.
+    QObject::connect(view->horizontalHeader(), &QHeaderView::sectionCountChanged, view, [view](int before, int) {
+        if (before == 0)
+            atk_apply_column_chars(view);
     });
 }
 

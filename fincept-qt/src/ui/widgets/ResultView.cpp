@@ -14,6 +14,8 @@
 #include "ui/charts/Gauge.h"
 #include "ui/charts/MatrixHeatmap.h"
 #include "ui/charts/TimeSeriesChart.h"
+#include "ui/formatting/NumberFormat.h"
+#include "ui/tables/BarCellDelegate.h"
 #include "ui/tables/DataTable.h"
 #include "ui/tables/NumericTableWidgetItem.h"
 #include "ui/theme/Theme.h"
@@ -382,6 +384,9 @@ void ResultView::show_error(const QString& message) {
 void ResultView::show_result(const QJsonValue& payload, const QJsonValue& raw) {
     stop_loading();
     drop_custom_widgets();
+    change_ = has_result_ ? result::compare_runs(shown_request_, payload_, options_.request, payload)
+                          : result::RunComparison();
+    shown_request_ = options_.request;
     payload_ = payload;
     raw_ = raw.isUndefined() ? payload : raw;
     has_result_ = true;
@@ -471,6 +476,13 @@ void ResultView::rebuild() {
         return;
     const Block root = result::build(payload_, options_);
     render_children(root, content_layout_, 0);
+    QString headline;
+    for (const Block& b : root.children) {
+        if (b.kind == Kind::Kpis && !b.fields.isEmpty() && headline.isEmpty())
+            headline = b.fields.first().path;
+    }
+    if (QWidget* card = render_change(headline))
+        content_layout_->insertWidget(custom_index_++, card);
     if (content_layout_->count() == 0 && custom_top_.isEmpty() && custom_end_.isEmpty()) {
         auto* empty = new QLabel(tr("The calculation returned no data."), content_);
         empty->setObjectName(QStringLiteral("rvEmpty"));
@@ -593,6 +605,103 @@ QWidget* ResultView::render_fields(const Block& b) {
     rv_finish_table(t, 18);
     vl->addWidget(t);
     return box;
+}
+
+QWidget* ResultView::render_change(const QString& headline) {
+    namespace fmt = fincept::ui::formatting;
+    if (!change_.worth_showing())
+        return nullptr;
+    const auto key_of = [](const QString& path) { return path.section(QLatin1Char('.'), -1); };
+    const auto unit_of = [&](const QString& path, double v) {
+        return result::unit_for(options_, path, key_of(path), v);
+    };
+    const auto name_of = [&](const QString& path) {
+        return path.isEmpty() ? tr("Result") : result::humanize(key_of(path));
+    };
+    // The difference of two percentages is in percentage points.
+    const auto difference = [&](double d, Unit unit) {
+        if (unit == Unit::Fraction || unit == Unit::Percent)
+            return fmt::pp(unit == Unit::Fraction ? d * 100 : d);
+        const QString text = result::format_number(d, unit, options_, true);
+        return d > 0 && !text.startsWith(QLatin1Char('+')) ? QLatin1Char('+') + text : text;
+    };
+
+    QStringList inputs;
+    for (const result::InputChange& in : std::as_const(change_.inputs)) {
+        if (inputs.size() == 3) {
+            inputs.append(tr("and %1 more").arg(change_.inputs.size() - 3));
+            break;
+        }
+        const auto shown = [&](const QJsonValue& v) {
+            return v.isUndefined() || v.isNull() ? tr("not set")
+                   : v.isDouble() ? result::format_number(v.toDouble(), unit_of(in.path, v.toDouble()), options_)
+                                  : v.toVariant().toString();
+        };
+        // Only numbers and short words are written out: no lists, no long texts.
+        const auto plain = [&](const QJsonValue& v) { return !v.isArray() && !v.isObject() && shown(v).size() <= 40; };
+        inputs.append(plain(in.before) && plain(in.after)
+                          ? QStringLiteral("%1 %2 → %3").arg(name_of(in.path), shown(in.before), shown(in.after))
+                          : tr("%1 changed").arg(name_of(in.path)));
+    }
+
+    constexpr int kRows = 12;
+    const int rows = static_cast<int>(std::min<qsizetype>(kRows, change_.figures.size()));
+    DataTable* t = rv_table({tr("Figure"), tr("Before"), tr("Now"), tr("Change"), tr("Change in %")});
+    t->setAccessibleName(tr("What your change did"));
+    t->setRowCount(rows);
+    int main = 0;
+    for (int r = 0; r < rows; ++r) {
+        const result::FigureChange& f = change_.figures.at(r);
+        const Unit unit = unit_of(f.path, f.after);
+        auto* name = new QTableWidgetItem(name_of(f.path));
+        name->setForeground(QColor(colors::TEXT_SECONDARY()));
+        name->setToolTip(f.path);
+        t->setItem(r, 0, name);
+        t->setItem(r, 1, rv_cell(f.before, unit, options_, false));
+        t->setItem(r, 2, rv_cell(f.after, unit, options_, false));
+        QTableWidgetItem* moved = rv_cell(f.change(), unit, options_, false);
+        moved->setText(difference(f.change(), unit));
+        t->setItem(r, 3, moved);
+        const double percent = f.percent();
+        auto* share = new NumericTableWidgetItem(std::isfinite(percent) ? fmt::pct(percent, 1) : fmt::placeholder(),
+                                                 std::isfinite(percent) ? percent : 0);
+        share->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        t->setItem(r, 4, share);
+    }
+    for (int i = 0; i < change_.figures.size(); ++i) {
+        if (change_.figures.at(i).path == headline)
+            main = i;
+    }
+    t->setItemDelegateForColumn(4, new BarCellDelegate(BarCellDelegate::Mode::SignedBar, t));
+    rv_finish_table(t, kRows);
+
+    QHBoxLayout* header = nullptr;
+    QVBoxLayout* body = nullptr;
+    QFrame* card = rv_card(tr("What your change did"), inputs.join(QStringLiteral(" · ")), &header, &body);
+    body->addWidget(t);
+    QStringList notes;
+    const double step = change_.round_step();
+    if (std::isfinite(step)) {
+        const result::FigureChange& f = change_.figures.at(main);
+        const QString input = change_.inputs.first().path;
+        notes.append(tr("Near these inputs, %1 on %2 moves %3 by about %4.")
+                         .arg(difference(step, unit_of(input, change_.inputs.first().after.toDouble())), name_of(input),
+                              name_of(f.path), difference(change_.per(main, step), unit_of(f.path, f.after))));
+    }
+    if (change_.figures.size() > rows)
+        notes.append(tr("Moved less: %1 more.").arg(change_.figures.size() - rows));
+    if (change_.unmoved > 0)
+        notes.append(tr("Unchanged figures: %1.").arg(change_.unmoved));
+    if (!notes.isEmpty()) {
+        auto* note = new QLabel(notes.join(QLatin1Char(' ')), card);
+        note->setWordWrap(true);
+        note->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        note->setStyleSheet(QStringLiteral("color:%1; background:transparent; font-size:%2px;")
+                                .arg(colors::TEXT_SECONDARY())
+                                .arg(fonts::px(-2)));
+        body->addWidget(note);
+    }
+    return card;
 }
 
 QWidget* ResultView::render_table(const Block& b) {
@@ -791,7 +900,7 @@ QWidget* ResultView::render_chart_card(const Block& b) {
         QPushButton* toggle = rv_toggle_button(tr("TABLE"), card);
         toggle->setToolTip(tr("Show the numbers behind this chart"));
         header->addWidget(toggle);
-        const Block copy = b;
+        Block copy = b;
         connect(toggle, &QPushButton::toggled, card, [this, copy, card, body](bool on) {
             auto* table = card->findChild<QWidget*>(QStringLiteral("rvChartTable"));
             if (!table && on) {

@@ -46,7 +46,7 @@ class EquityPeersTab : public QWidget {
     void changeEvent(QEvent* event) override;
 
   private slots:
-    void on_peers_loaded(QVector<services::equity::PeerData> peers);
+    void on_peers_loaded(QVector<services::equity::PeerData> peers, QStringList requested);
     void on_load_clicked();
 
   private:

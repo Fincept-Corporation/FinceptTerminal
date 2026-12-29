@@ -364,7 +364,7 @@ IndicatorResult IndicatorEngine::compute_rsi(const QVector<double>& close, int p
 
     QVector<double> rsi_vals(n, std::numeric_limits<double>::quiet_NaN());
     auto calc_rsi = [](double ag, double al) -> double {
-        if (al < 1e-10)
+        if (al <= 0.0) // not "small": a loss of 1e-11 is a real one for a coin at 0.0000000012
             return 100.0;
         return 100.0 - 100.0 / (1.0 + ag / al);
     };
@@ -423,7 +423,7 @@ IndicatorResult IndicatorEngine::compute_stochastic(const QVector<double>& high,
             ll = std::min(ll, low[i - j]);
         }
         double range = hh - ll;
-        k_vals[i] = range > 1e-10 ? (close[i] - ll) / range * 100.0 : 50.0;
+        k_vals[i] = range > 0.0 ? (close[i] - ll) / range * 100.0 : 50.0;
     }
 
     auto d_vals = sma_series(k_vals, d_period);
@@ -431,10 +431,13 @@ IndicatorResult IndicatorEngine::compute_stochastic(const QVector<double>& high,
     IndicatorResult r;
     r.valid = true;
     r.current[QStringLiteral("k")] = k_vals[n - 1];
-    r.current[QStringLiteral("d")] = std::isnan(d_vals[n - 1]) ? k_vals[n - 1] : d_vals[n - 1];
+    // Left out until it exists: with %K in its place the first %D of all looked like a cross.
+    if (!std::isnan(d_vals[n - 1]))
+        r.current[QStringLiteral("d")] = d_vals[n - 1];
     if (n >= 2 && !std::isnan(k_vals[n - 2])) {
         r.previous[QStringLiteral("k")] = k_vals[n - 2];
-        r.previous[QStringLiteral("d")] = std::isnan(d_vals[n - 2]) ? k_vals[n - 2] : d_vals[n - 2];
+        if (!std::isnan(d_vals[n - 2]))
+            r.previous[QStringLiteral("d")] = d_vals[n - 2];
     }
     return r;
 }
@@ -458,7 +461,7 @@ IndicatorResult IndicatorEngine::compute_cci(const QVector<double>& high, const 
         for (int j = 0; j < period; ++j)
             mean_dev += std::abs(tp[idx - j] - sma[idx]);
         mean_dev /= period;
-        return mean_dev > 1e-10 ? (tp[idx] - sma[idx]) / (0.015 * mean_dev) : 0;
+        return mean_dev > 1e-12 * std::abs(sma[idx]) ? (tp[idx] - sma[idx]) / (0.015 * mean_dev) : 0;
     };
 
     double curr = calc_cci(n - 1);
@@ -479,7 +482,7 @@ IndicatorResult IndicatorEngine::compute_williams_r(const QVector<double>& high,
             ll = std::min(ll, low[idx - j]);
         }
         double range = hh - ll;
-        return range > 1e-10 ? (hh - close[idx]) / range * -100.0 : -50.0;
+        return range > 0.0 ? (hh - close[idx]) / range * -100.0 : -50.0;
     };
 
     double curr = calc(n - 1);
@@ -506,7 +509,7 @@ IndicatorResult IndicatorEngine::compute_mfi(const QVector<double>& high, const 
             else if (tp[i] < tp[i - 1])
                 neg += mf;
         }
-        return neg > 1e-10 ? 100.0 - 100.0 / (1.0 + pos / neg) : 100.0;
+        return neg > 0.0 ? 100.0 - 100.0 / (1.0 + pos / neg) : 100.0;
     };
 
     double curr = calc(n - 1);
@@ -541,7 +544,7 @@ IndicatorResult IndicatorEngine::compute_roc(const QVector<double>& close, int p
 IndicatorResult IndicatorEngine::compute_adx(const QVector<double>& high, const QVector<double>& low,
                                              const QVector<double>& close, int period) {
     int n = close.size();
-    if (n < period * 2 + 1)
+    if (n < period * 2) // the first bar has no movement, then `period` bars for the DI and as many DX
         return make_error(QStringLiteral("Insufficient data for ADX"));
 
     auto tr = true_range_series(high, low, close);
@@ -565,14 +568,18 @@ IndicatorResult IndicatorEngine::compute_adx(const QVector<double>& high, const 
 
     QVector<double> dx_vals;
     auto calc_dx = [&]() -> double {
-        double pdi = atr_smooth > 1e-10 ? plus_smooth / atr_smooth * 100.0 : 0;
-        double mdi = atr_smooth > 1e-10 ? minus_smooth / atr_smooth * 100.0 : 0;
+        double pdi = atr_smooth > 0.0 ? plus_smooth / atr_smooth * 100.0 : 0;
+        double mdi = atr_smooth > 0.0 ? minus_smooth / atr_smooth * 100.0 : 0;
         double sum = pdi + mdi;
         return sum > 1e-10 ? std::abs(pdi - mdi) / sum * 100.0 : 0;
     };
 
+    const auto di = [&](double smooth) { return atr_smooth > 0.0 ? smooth / atr_smooth * 100.0 : 0.0; };
+    double pdi_prev = 0, mdi_prev = 0;
     dx_vals.append(calc_dx());
     for (int i = period + 1; i < n; ++i) {
+        pdi_prev = di(plus_smooth);
+        mdi_prev = di(minus_smooth);
         atr_smooth = atr_smooth - atr_smooth / period + tr[i];
         plus_smooth = plus_smooth - plus_smooth / period + plus_dm[i];
         minus_smooth = minus_smooth - minus_smooth / period + minus_dm[i];
@@ -603,61 +610,56 @@ IndicatorResult IndicatorEngine::compute_adx(const QVector<double>& high, const 
 
     IndicatorResult r;
     r.valid = true;
-    double pdi_curr = atr_smooth > 1e-10 ? plus_smooth / atr_smooth * 100.0 : 0;
-    double mdi_curr = atr_smooth > 1e-10 ? minus_smooth / atr_smooth * 100.0 : 0;
     r.current[QStringLiteral("value")] = adx;
-    r.current[QStringLiteral("plus_di")] = pdi_curr;
-    r.current[QStringLiteral("minus_di")] = mdi_curr;
+    r.current[QStringLiteral("plus_di")] = di(plus_smooth);
+    r.current[QStringLiteral("minus_di")] = di(minus_smooth);
     r.previous[QStringLiteral("value")] = prev_adx;
-    r.previous[QStringLiteral("plus_di")] = pdi_curr;
-    r.previous[QStringLiteral("minus_di")] = mdi_curr;
+    r.previous[QStringLiteral("plus_di")] = pdi_prev;
+    r.previous[QStringLiteral("minus_di")] = mdi_prev;
     return r;
 }
 
 IndicatorResult IndicatorEngine::compute_supertrend(const QVector<double>& high, const QVector<double>& low,
                                                     const QVector<double>& close, int period, double multiplier) {
-    int n = close.size();
-    auto atr_s = true_range_series(high, low, close);
-    auto atr_ema = ema_series(atr_s, period);
-
-    if (n < period + 1 || std::isnan(atr_ema[n - 1]))
+    const int n = close.size();
+    if (n < period + 1)
         return make_error(QStringLiteral("Insufficient data for SuperTrend"));
 
-    QVector<double> upper(n), lower(n), st(n);
-    QVector<int> dir(n, 1);
+    // Wilder's ATR, seeded as in compute_atr.
+    const auto tr = true_range_series(high, low, close);
+    double atr = 0;
+    for (int i = 1; i <= period; ++i)
+        atr += tr[i] / period;
 
-    int start = period - 1;
-    for (int i = start; i < n; ++i) {
-        if (std::isnan(atr_ema[i]))
-            continue;
-        double hl2 = (high[i] + low[i]) / 2.0;
-        upper[i] = hl2 + multiplier * atr_ema[i];
-        lower[i] = hl2 - multiplier * atr_ema[i];
-    }
-
-    for (int i = start + 1; i < n; ++i) {
-        if (close[i - 1] > upper[i - 1])
-            lower[i] = std::max(lower[i], lower[i - 1]);
-        if (close[i - 1] < lower[i - 1])
-            upper[i] = std::min(upper[i], upper[i - 1]);
-
-        if (close[i] > upper[i])
-            dir[i] = 1;
-        else if (close[i] < lower[i])
-            dir[i] = -1;
-        else
-            dir[i] = dir[i - 1];
-
-        st[i] = dir[i] == 1 ? lower[i] : upper[i];
-    }
-
+    // The standard recursion. A band only moves towards the price; it starts afresh once a close has
+    // passed it. The line is the lower band while the trend is up and the upper one while it is down,
+    // and the trend turns when a close passes the line. Charts start it in a downtrend, so do we.
+    double upper = 0;
+    double lower = 0;
+    int direction = -1;
     IndicatorResult r;
     r.valid = true;
-    r.current[QStringLiteral("value")] = st[n - 1];
-    r.current[QStringLiteral("direction")] = dir[n - 1];
-    if (n >= 2) {
-        r.previous[QStringLiteral("value")] = st[n - 2];
-        r.previous[QStringLiteral("direction")] = dir[n - 2];
+    for (int i = period; i < n; ++i) {
+        if (i > period)
+            atr = (atr * (period - 1) + tr[i]) / period;
+        const double mid = (high[i] + low[i]) / 2.0;
+        const double basic_upper = mid + multiplier * atr;
+        const double basic_lower = mid - multiplier * atr;
+        if (i == period || basic_upper < upper || close[i - 1] > upper)
+            upper = basic_upper;
+        if (i == period || basic_lower > lower || close[i - 1] < lower)
+            lower = basic_lower;
+        if (i > period) {
+            if (direction < 0 && close[i] > upper)
+                direction = 1;
+            else if (direction > 0 && close[i] < lower)
+                direction = -1;
+        }
+        if (i >= n - 2) {
+            auto& bar = i == n - 1 ? r.current : r.previous;
+            bar[QStringLiteral("value")] = direction > 0 ? lower : upper;
+            bar[QStringLiteral("direction")] = direction;
+        }
     }
     return r;
 }
@@ -700,7 +702,12 @@ IndicatorResult IndicatorEngine::compute_aroon(const QVector<double>& high, cons
 IndicatorResult IndicatorEngine::compute_ichimoku(const QVector<double>& high, const QVector<double>& low, int tenkan,
                                                   int kijun, int senkou) {
     int n = high.size();
-    if (n < senkou)
+    // The cloud over a bar is the one projected `kijun` bars ahead, so today's was worked out
+    // that many bars ago. (Charts that count the current bar as the first shift it by one less.)
+    // The two lines are there much earlier than the cloud.
+    const int lines_need = std::max(tenkan, kijun);
+    const int cloud_need = std::max(lines_need, senkou) + kijun;
+    if (n < lines_need)
         return make_error(QStringLiteral("Insufficient data for Ichimoku"));
 
     auto midpoint = [&](int end, int period) -> double {
@@ -712,27 +719,22 @@ IndicatorResult IndicatorEngine::compute_ichimoku(const QVector<double>& high, c
         return (hh + ll) / 2.0;
     };
 
-    int i = n - 1;
-    double ts = midpoint(i, tenkan);
-    double ks = midpoint(i, kijun);
-    double sa = (ts + ks) / 2.0;
-    double sb = midpoint(i, senkou);
-
+    const auto at = [&](int bar) {
+        QHash<QString, double> values;
+        if (bar + 1 >= lines_need) {
+            values[QStringLiteral("tenkan_sen")] = midpoint(bar, tenkan);
+            values[QStringLiteral("kijun_sen")] = midpoint(bar, kijun);
+        }
+        if (bar + 1 >= cloud_need) {
+            values[QStringLiteral("senkou_a")] = (midpoint(bar - kijun, tenkan) + midpoint(bar - kijun, kijun)) / 2.0;
+            values[QStringLiteral("senkou_b")] = midpoint(bar - kijun, senkou);
+        }
+        return values;
+    };
     IndicatorResult r;
     r.valid = true;
-    r.current[QStringLiteral("tenkan_sen")] = ts;
-    r.current[QStringLiteral("kijun_sen")] = ks;
-    r.current[QStringLiteral("senkou_a")] = sa;
-    r.current[QStringLiteral("senkou_b")] = sb;
-
-    if (n > senkou) {
-        int p = n - 2;
-        r.previous[QStringLiteral("tenkan_sen")] = midpoint(p, tenkan);
-        r.previous[QStringLiteral("kijun_sen")] = midpoint(p, kijun);
-        double pts = midpoint(p, tenkan), pks = midpoint(p, kijun);
-        r.previous[QStringLiteral("senkou_a")] = (pts + pks) / 2.0;
-        r.previous[QStringLiteral("senkou_b")] = midpoint(p, senkou);
-    }
+    r.current = at(n - 1);
+    r.previous = at(n - 2);
     return r;
 }
 
@@ -783,8 +785,8 @@ IndicatorResult IndicatorEngine::compute_bollinger(const QVector<double>& close,
         double sd = std::sqrt(sum_sq / period);
         double upper = mid + std_dev_mult * sd;
         double lower = mid - std_dev_mult * sd;
-        double width = mid > 1e-10 ? (upper - lower) / mid : 0;
-        double pct_b = (upper - lower) > 1e-10 ? (close[idx] - lower) / (upper - lower) : 0.5;
+        double width = mid > 0.0 ? (upper - lower) / mid : 0;
+        double pct_b = (upper - lower) > 1e-12 * std::abs(mid) ? (close[idx] - lower) / (upper - lower) : 0.5;
         return {upper, mid, lower, width, pct_b};
     };
 
@@ -911,7 +913,7 @@ IndicatorResult IndicatorEngine::compute_cmf(const QVector<double>& high, const 
         for (int j = 0; j < period; ++j) {
             int idx = end - j;
             double hl = high[idx] - low[idx];
-            double mf_mult = hl > 1e-10 ? ((close[idx] - low[idx]) - (high[idx] - close[idx])) / hl : 0;
+            double mf_mult = hl > 0.0 ? ((close[idx] - low[idx]) - (high[idx] - close[idx])) / hl : 0;
             mfv_sum += mf_mult * volume[idx];
             vol_sum += volume[idx];
         }

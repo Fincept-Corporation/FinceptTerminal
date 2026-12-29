@@ -1,5 +1,6 @@
 #include "ui/components/ComponentCard.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/ThemeHelpers.h"
 
@@ -90,18 +91,18 @@ void ComponentCard::build_ui() {
     auto* cat_row = new QHBoxLayout;
     cat_row->setContentsMargins(0, 0, 0, 0);
     cat_row->setSpacing(0);
-    auto* cat = new QLabel(meta_.category.toUpper(), body);
+    auto* cat = new QLabel(i18n::catalog_text(meta_.category).toUpper(), body);
     cat->setStyleSheet(
         QString("color:%1;font-size:" + fincept::ui::fonts::px(-4) + "px;letter-spacing:1.5px;font-weight:700;").arg(category_color(meta_.category)));
     cat_row->addWidget(cat);
     cat_row->addStretch(1);
     auto* stars = new QLabel(popularity_stars(meta_.popularity), body);
     stars->setStyleSheet(QString("color:%1;font-size:" + fincept::ui::fonts::px(-2) + "px;").arg(colors::AMBER()));
-    stars->setToolTip(QString("Use count: %1").arg(meta_.popularity));
+    stars->setToolTip(tr("Use count: %1").arg(meta_.popularity));
     cat_row->addWidget(stars);
     bl->addLayout(cat_row);
 
-    auto* title = new QLabel(meta_.title, body);
+    auto* title = new QLabel(i18n::catalog_text(meta_.title), body);
     title->setStyleSheet(QString("color:%1;font-size:" + fincept::ui::fonts::px(0) + "px;font-weight:700;").arg(colors::TEXT_PRIMARY()));
     bl->addWidget(title);
 
@@ -109,7 +110,7 @@ void ComponentCard::build_ui() {
     desc->setObjectName(QStringLiteral("componentCardDesc"));
     desc->setWordWrap(true);
     desc->setStyleSheet(QString("color:%1;font-size:" + fincept::ui::fonts::px(-3) + "px;").arg(colors::TEXT_SECONDARY()));
-    const QString text = meta_.description.isEmpty() ? QStringLiteral(" ") : meta_.description;
+    const QString text = meta_.description.isEmpty() ? QStringLiteral(" ") : i18n::catalog_text(meta_.description);
     desc->setText(text);
     bl->addWidget(desc);
     bl->addStretch(1);

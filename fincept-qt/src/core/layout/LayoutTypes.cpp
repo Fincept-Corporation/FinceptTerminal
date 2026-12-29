@@ -43,6 +43,8 @@ QJsonObject PanelState::to_json() const {
     o["schema_version"] = schema_version;
     if (!dock_id.isEmpty())
         o["dock_id"] = dock_id;
+    if (contents_pending)
+        o["contents_pending"] = true;
     return o;
 }
 
@@ -56,6 +58,7 @@ PanelState PanelState::from_json(const QJsonObject& obj) {
     s.state_version = obj.value("state_version").toInt();
     s.schema_version = obj.value("schema_version").toInt(kPanelStateVersion);
     s.dock_id = obj.value("dock_id").toString();
+    s.contents_pending = obj.value("contents_pending").toBool();
     return s;
 }
 
@@ -173,6 +176,8 @@ QJsonObject Workspace::to_json() const {
         link_arr.append(entry);
     }
     o["link_state"] = link_arr;
+    if (based_on)
+        o["based_on"] = based_on->is_null() ? QString() : based_on->to_string();
 
     o["schema_version"] = schema_version;
     return o;
@@ -205,6 +210,8 @@ Workspace Workspace::from_json(const QJsonObject& obj) {
             continue;
         w.link_state.insert(group, QByteArray::fromBase64(entry.value("payload_b64").toString().toLatin1()));
     }
+    if (obj.contains("based_on"))
+        w.based_on = LayoutId::from_string(obj.value("based_on").toString());
 
     w.schema_version = obj.value("schema_version").toInt(kWorkspaceVersion);
     return w;

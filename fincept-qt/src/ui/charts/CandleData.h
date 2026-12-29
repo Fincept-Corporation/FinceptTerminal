@@ -15,6 +15,9 @@ struct CandleData {
     double low = 0.0;
     double close = 0.0;
     double volume = 0.0;
+    int64_t open_ms = 0; ///< when the bar opened, where `timestamp` is only its place on a gap-free axis
+
+    int64_t opened() const { return open_ms > 0 ? open_ms : timestamp; }
 
     static CandleData from(const trading::Candle& c) { return {c.timestamp, c.open, c.high, c.low, c.close, c.volume}; }
 

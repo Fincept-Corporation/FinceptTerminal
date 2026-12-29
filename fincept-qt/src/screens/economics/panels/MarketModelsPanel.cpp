@@ -12,8 +12,9 @@
 //     erp_estimates {historical_<N>y | implied_earnings_yield | supply_side: {erp | null, components…,
 //     method | reason}}, consensus_erp_estimate, consensus_method, erp_range_low / _high,
 //     real_risk_free_rate_10y, inputs {name: {value, source, as_of}}, units, notes?, as_of.
-//   federal_reserve_data.py yield_curve — {data: [{date, maturity: "month_1" … "year_30", rate (decimal)}]}:
-//     the H.15 constant-maturity Treasury yields, i.e. the Treasury par curve, latest date. No API key.
+//   federal_reserve_data.py yield_curve — {source, data: [{date, maturity: "month_1" … "year_30",
+//     rate (decimal)}]}: the Treasury's daily par yield curve, latest date. "source" says who delivered
+//     it: Treasury.gov, or the Fed's H.15 release when that fails. No API key.
 //   fixedIncome/cli.py — yields as DECIMALS (percent input is rejected):
 //     curve_shape {maturities, yields} → curve_shape, slope_regime, short/mid/long rate + maturity,
 //         slope_bps, butterfly_bps, spread_2s10s, spread_3m10y (bp), market_signal, notes?
@@ -27,6 +28,7 @@
 #include "screens/economics/panels/MarketModelsPanel.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
 #include "services/economics/EconomicsService.h"
 #include "ui/charts/TimeSeriesChart.h"
 #include "ui/formatting/NumberFormat.h"
@@ -165,7 +167,7 @@ double tenor_years(const QString& text) {
     }
 }
 
-/// H.15 column names ("month_3", "year_10") → years.
+/// Maturity names of the Treasury curve ("month_3", "year_10") → years.
 double h15_years(const QString& key) {
     static const QRegularExpression kKey(QStringLiteral("^(week|month|year)_([0-9]+)$"));
     const QRegularExpressionMatch m = kKey.match(key);
@@ -528,6 +530,7 @@ QJsonObject MarketModelsPanel::curve_run_json(const CurveRun& run) {
                        {QStringLiteral("y"), y},
                        {QStringLiteral("freq"), run.freq},
                        {QStringLiteral("source"), run.source},
+                       {QStringLiteral("provider"), run.provider},
                        {QStringLiteral("as_of"), run.as_of},
                        {QStringLiteral("fetched_at"), run.fetched_at.toString(Qt::ISODate)},
                        {QStringLiteral("from_cache"), run.from_cache},
@@ -544,6 +547,7 @@ MarketModelsPanel::CurveRun MarketModelsPanel::curve_run_from_json(const QJsonOb
         run.y.append(v.toDouble());
     run.freq = o.value(QStringLiteral("freq")).toInt(2);
     run.source = o.value(QStringLiteral("source")).toString();
+    run.provider = o.value(QStringLiteral("provider")).toString();
     run.as_of = o.value(QStringLiteral("as_of")).toString();
     run.fetched_at = QDateTime::fromString(o.value(QStringLiteral("fetched_at")).toString(), Qt::ISODate);
     run.from_cache = o.value(QStringLiteral("from_cache")).toBool();
@@ -618,6 +622,7 @@ bool MarketModelsPanel::restore_page(int /*page*/, const QJsonValue& payload) {
                                         {QStringLiteral("yield"), shown_run_.y.at(i) * 100.0}});
             fill_curve_grid(rows);
             curve_source_ = shown_run_.source;
+            curve_provider_ = shown_run_.provider;
             curve_as_of_ = shown_run_.as_of;
             curve_fetched_at_ = shown_run_.fetched_at;
             curve_from_cache_ = shown_run_.from_cache;
@@ -939,9 +944,13 @@ void MarketModelsPanel::apply_texts() {
     if (view_lbl_)
         view_lbl_->setText(tr("VIEW"));
     if (view_combo_ && view_combo_->count() == kViewCount) {
-        view_combo_->setItemText(kCycle, tr("Business cycle"));
-        view_combo_->setItemText(kErp, tr("Equity risk premium"));
-        view_combo_->setItemText(kCurve, tr("Yield curve analytics"));
+        // US data only (a curve can also be typed in): say so to everybody else.
+        const auto named = [](const QString& view) {
+            return core::market::data_country() == QLatin1String("US") ? view : tr("%1 (US)").arg(view);
+        };
+        view_combo_->setItemText(kCycle, named(tr("Business cycle")));
+        view_combo_->setItemText(kErp, named(tr("Equity risk premium")));
+        view_combo_->setItemText(kCurve, named(tr("Yield curve analytics")));
         view_combo_->setItemData(kCycle,
                                  tr("S&P 500, VIX, Treasuries, gold, oil and the dollar index with curve spreads "
                                     "and S&P 500 trend statistics (Yahoo Finance, no key)"),
@@ -1017,7 +1026,7 @@ void MarketModelsPanel::apply_curve_texts() {
                                      "US Treasuries and gilts pay twice a year, Bunds and OATs once."));
     curve_load_btn_->setText(tr("LOAD US TREASURY"));
     curve_load_btn_->setToolTip(tr("Replace the input with the latest US Treasury par yield curve "
-                                   "(Federal Reserve H.15, no API key) and analyse it"));
+                                   "(no API key) and analyse it"));
     curve_run_btn_->setText(tr("RUN"));
     curve_run_btn_->setToolTip(tr("Analyse the input curve: shape, spreads, zero and forward curves, "
                                   "Nelson–Siegel fit"));
@@ -1920,8 +1929,7 @@ void MarketModelsPanel::show_erp_inputs(const QString& note, bool error) {
 
 void MarketModelsPanel::load_treasury(bool force) {
     curve_msg_->hide();
-    set_loading(kCurve, tr("Loading the latest US Treasury par yield curve (Federal Reserve H.15)…"),
-                QString::fromLatin1(mmd::kUstRequest));
+    set_loading(kCurve, tr("Loading the latest US Treasury par yield curve…"), QString::fromLatin1(mmd::kUstRequest));
     run_script(QString::fromLatin1(mmd::kUstScript), QStringLiteral("yield_curve"), QString(),
                QString::fromLatin1(mmd::kUstRequest), force);
 }
@@ -1950,7 +1958,7 @@ void MarketModelsPanel::on_treasury_result(const services::EconomicsResult& r) {
         for (const auto& p : std::as_const(pts))
             points.append(QJsonObject{{QStringLiteral("maturity"), p.first}, {QStringLiteral("yield"), p.second}});
         if (points.size() < 2)
-            err = tr("the Federal Reserve answer held no usable curve points");
+            err = tr("the answer held no usable curve points");
     }
     if (!err.isEmpty()) {
         set_error(kCurve, tr("Could not load the US Treasury curve: %1").arg(err));
@@ -1960,6 +1968,7 @@ void MarketModelsPanel::on_treasury_result(const services::EconomicsResult& r) {
     curve_from_cache_ = r.from_cache;
     fill_curve_grid(points);
     curve_source_ = QString::fromLatin1(mmd::kSrcTreasury);
+    curve_provider_ = r.data.value(QStringLiteral("source")).toString();
     curve_as_of_ = date;
     const int semi = curve_freq_combo_->findData(2);
     if (semi >= 0)
@@ -1979,7 +1988,9 @@ void MarketModelsPanel::update_curve_source_label() {
     if (!curve_src_lbl_)
         return;
     if (curve_source_ == QLatin1String(mmd::kSrcTreasury))
-        curve_src_lbl_->setText(tr("US Treasury par yields · Federal Reserve H.15 · %1").arg(curve_as_of_));
+        curve_src_lbl_->setText(curve_provider_.isEmpty()
+                                    ? tr("US Treasury par yields · %1").arg(curve_as_of_)
+                                    : tr("US Treasury par yields · %1 · %2").arg(curve_provider_, curve_as_of_));
     else if (curve_source_ == QLatin1String(mmd::kSrcManual))
         curve_src_lbl_->setText(tr("Custom curve — press RUN to analyse it"));
     else
@@ -2053,6 +2064,7 @@ void MarketModelsPanel::run_curve() {
     }
     run.freq = curve_freq_combo_->currentData().toInt();
     run.source = curve_source_;
+    run.provider = curve_provider_;
     run.as_of = curve_as_of_;
     const bool treasury = run.source == QLatin1String(mmd::kSrcTreasury);
     run.fetched_at = treasury ? curve_fetched_at_ : QDateTime();
@@ -2386,8 +2398,8 @@ void MarketModelsPanel::populate_curve() {
     SeriesMeta meta;
     meta.percent = 0;
     meta.units = tr("Percent; zero and forward rates annually compounded");
-    meta.source = treasury ? tr("Federal Reserve H.15 Treasury constant-maturity (par) yields; analytics: "
-                                "fixedIncome/cli.py")
+    meta.source = treasury ? tr("US Treasury par yields (%1); analytics: fixedIncome/cli.py")
+                                 .arg(run.provider.isEmpty() ? tr("U.S. Treasury") : run.provider)
                            : tr("Curve entered by the user; analytics: fixedIncome/cli.py");
     meta.note = run.note;
     tb.meta = meta;

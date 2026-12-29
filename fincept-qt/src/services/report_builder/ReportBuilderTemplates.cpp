@@ -6,6 +6,7 @@
 
 #include "services/report_builder/ReportBuilderTemplates.h"
 
+#include "core/market/MarketProfile.h"
 #include "core/report/ReportBinding.h"
 #include "core/report/ReportBlocks.h"
 #include "core/report/ReportDocument.h"
@@ -101,9 +102,19 @@ void rbt_weekly_wrap(rep::ReportDocument& doc) {
     };
     rbt_add(doc, b::heading(QStringLiteral("Major indices"), 1));
     rbt_add(doc, b::bound(universe(QStringLiteral("indices"), {}, 0), QStringLiteral("Indices")));
-    rbt_add(doc, b::bound(rep::history_binding({QStringLiteral("^GSPC"), QStringLiteral("^IXIC"), QStringLiteral("^STOXX50E")},
-                                               QStringLiteral("1mo"), QStringLiteral("1d"), QStringLiteral("rebased")),
-                          QStringLiteral("S&P 500, Nasdaq, Euro Stoxx 50 — 1 month, rebased to 100")));
+    // The US and Europe, and outside the US the headline index of the user's own market first.
+    QStringList lines{QStringLiteral("^GSPC"), QStringLiteral("^IXIC"), QStringLiteral("^STOXX50E")};
+    QString names = QStringLiteral("S&P 500, Nasdaq, Euro Stoxx 50");
+    const auto& home = core::market::MarketProfileStore::instance().current();
+    if (home.id != QLatin1String("US") && home.id != QLatin1String("GLOBAL")) {
+        lines = {home.benchmark, QStringLiteral("^GSPC"), QStringLiteral("^STOXX50E")};
+        names = core::market::profile_label_for(home, home.benchmark) + QStringLiteral(", S&P 500, Euro Stoxx 50");
+        if (lines.removeDuplicates() > 0)
+            names = core::market::profile_label_for(home, home.benchmark) + QStringLiteral(", S&P 500");
+    }
+    rbt_add(doc, b::bound(rep::history_binding(lines, QStringLiteral("1mo"), QStringLiteral("1d"),
+                                               QStringLiteral("rebased")),
+                          names + QStringLiteral(" — 1 month, rebased to 100")));
     rbt_add(doc, b::heading(QStringLiteral("Rates, currencies and commodities"), 1));
     rbt_add(doc, b::bound(universe(QStringLiteral("macro"), {}, 0), QStringLiteral("Cross-asset")));
     rbt_add(doc, b::heading(QStringLiteral("Movers"), 1));
@@ -355,6 +366,12 @@ rep::ReportDocument build(const QString& name, const rep::ReportTheme& theme, co
     // Dark Corporate / Midnight Blue report back to white.
     doc.theme = theme;
 
+    // Sample shares: the user's own market's large caps, the US ones in the US.
+    const auto& home = core::market::MarketProfileStore::instance().current();
+    const bool us_market = home.id == QLatin1String("US") || home.id == QLatin1String("GLOBAL");
+    const QStringList shares =
+        core::market::home_symbol_list(QStringLiteral("AAPL,MSFT,GOOGL,AMZN,TSLA")).split(QLatin1Char(','));
+
     auto add = [&](const QString& type, const QString& content = {}, const QMap<QString, QString>& cfg = {}) {
         rep::ReportComponent c;
         c.id = doc.allocate_id();
@@ -434,7 +451,7 @@ rep::ReportDocument build(const QString& name, const rep::ReportTheme& theme, co
         add("toc");
         add("heading", "Company Overview");
         add("text", "Describe the company, its business model, products/services, and competitive position.");
-        add("market_data", {}, {{"symbol", "AAPL"}});
+        add("market_data", {}, {{"symbol", shares.first()}});
         add("heading", "Financial Highlights");
         add("table", {}, {{"rows", "6"}, {"cols", "4"}});
         add("heading", "Earnings History");
@@ -482,11 +499,8 @@ rep::ReportDocument build(const QString& name, const rep::ReportTheme& theme, co
     } else if (name == "Watchlist Report") {
         doc.metadata.title = "Watchlist Report";
         add("heading", "Watchlist Snapshot");
-        add("market_data", {}, {{"symbol", "AAPL"}});
-        add("market_data", {}, {{"symbol", "MSFT"}});
-        add("market_data", {}, {{"symbol", "GOOGL"}});
-        add("market_data", {}, {{"symbol", "AMZN"}});
-        add("market_data", {}, {{"symbol", "TSLA"}});
+        for (const QString& s : shares)
+            add("market_data", {}, {{"symbol", s}});
         add("divider");
         add("heading", "Watchlist Detail");
         add("table", {}, {{"rows", "8"}, {"cols", "6"}});
@@ -509,7 +523,7 @@ rep::ReportDocument build(const QString& name, const rep::ReportTheme& theme, co
             {{"chart_type", "pie"},
              {"title", "Income Contribution"},
              {"data", "30,25,20,15,10"},
-             {"labels", "VZ,T,PFE,KO,MO"}});
+             {"labels", core::market::home_symbol_list(QStringLiteral("VZ,T,PFE,KO,MO"))}});
         add("heading", "Dividend Calendar");
         add("table", {}, {{"rows", "8"}, {"cols", "4"}});
         add("heading", "Growth Targets");
@@ -518,18 +532,30 @@ rep::ReportDocument build(const QString& name, const rep::ReportTheme& theme, co
     } else if (name == "Daily Market Brief") {
         doc.metadata.title = "Daily Market Brief";
         add("heading", "Market Overview");
-        add("market_data", {}, {{"symbol", "^GSPC"}});
-        add("market_data", {}, {{"symbol", "^DJI"}});
-        add("market_data", {}, {{"symbol", "^IXIC"}});
-        add("market_data", {}, {{"symbol", "^VIX"}});
-        add("market_data", {}, {{"symbol", "DX-Y.NYB"}});
+        if (us_market) {
+            for (const char* s : {"^GSPC", "^DJI", "^IXIC", "^VIX", "DX-Y.NYB"})
+                add("market_data", {}, {{"symbol", QString::fromLatin1(s)}});
+        } else {
+            QStringList brief = core::market::profile_symbols(home.indices.mid(0, 3));
+            brief << home.volatility.value(0, QStringLiteral("^VIX")) << home.fx.first().symbol;
+            for (const QString& s : std::as_const(brief))
+                add("market_data", {}, {{"symbol", s}});
+        }
         add("divider");
         add("heading", "Sector Performance");
+        QStringList sector_names;
+        QStringList sector_sample =
+            QStringLiteral("0.5,-0.3,1.2,-0.8,0.4,0.9,-0.2,1.1,0.3,-0.5,0.7").split(QLatin1Char(','));
+        if (!us_market)
+            for (const auto& s : home.sectors.mid(0, sector_sample.size()))
+                sector_names.append(s.label);
+        if (sector_names.isEmpty())
+            sector_names = QStringLiteral("XLK,XLF,XLV,XLE,XLI,XLY,XLP,XLC,XLB,XLU,XLRE").split(QLatin1Char(','));
         add("chart", {},
             {{"chart_type", "bar"},
              {"title", "Sector Returns Today"},
-             {"data", "0.5,-0.3,1.2,-0.8,0.4,0.9,-0.2,1.1,0.3,-0.5,0.7"},
-             {"labels", "XLK,XLF,XLV,XLE,XLI,XLY,XLP,XLC,XLB,XLU,XLRE"}});
+             {"data", sector_sample.mid(0, sector_names.size()).join(QLatin1Char(','))},
+             {"labels", sector_names.join(QLatin1Char(','))}});
         add("heading", "Top Movers");
         add("table", {}, {{"rows", "7"}, {"cols", "4"}});
         add("heading", "Key Events & News");
@@ -565,7 +591,7 @@ rep::ReportDocument build(const QString& name, const rep::ReportTheme& theme, co
     } else if (name == "Technical Analysis") {
         doc.metadata.title = "Technical Analysis";
         add("heading", "Instrument");
-        add("market_data", {}, {{"symbol", "AAPL"}});
+        add("market_data", {}, {{"symbol", shares.first()}});
         add("heading", "Price Chart");
         add("image", {}, {{"width", "700"}, {"caption", "Daily chart — add screenshot here"}, {"align", "center"}});
         add("heading", "Key Levels");
@@ -582,6 +608,8 @@ rep::ReportDocument build(const QString& name, const rep::ReportTheme& theme, co
     } else if (name == "Pre-Market Checklist") {
         doc.metadata.title = "Pre-Market Checklist";
         add("heading", "Overnight Summary");
+        if (!us_market)
+            add("market_data", {}, {{"symbol", home.benchmark}});
         add("market_data", {}, {{"symbol", "ES=F"}});
         add("market_data", {}, {{"symbol", "NQ=F"}});
         add("market_data", {}, {{"symbol", "CL=F"}});
@@ -606,7 +634,7 @@ rep::ReportDocument build(const QString& name, const rep::ReportTheme& theme, co
         add("toc");
         add("heading", "Company Overview");
         add("text", "Business description, history, products/services, and competitive moat.");
-        add("market_data", {}, {{"symbol", "AAPL"}});
+        add("market_data", {}, {{"symbol", shares.first()}});
         add("heading", "Industry & Market");
         add("text", "Industry dynamics, total addressable market, and competitive landscape.");
         add("heading", "Financial Analysis");
@@ -622,7 +650,7 @@ rep::ReportDocument build(const QString& name, const rep::ReportTheme& theme, co
             {{"chart_type", "bar"},
              {"title", "Valuation vs Peers"},
              {"data", "22,18,25,19,28"},
-             {"labels", "AAPL,MSFT,GOOGL,META,AMZN"}});
+             {"labels", core::market::home_symbol_list(QStringLiteral("AAPL,MSFT,GOOGL,META,AMZN"))}});
         add("heading", "Investment Thesis");
         add("list", "Catalyst 1\nCatalyst 2\nCatalyst 3");
         add("heading", "Risks");
@@ -634,7 +662,7 @@ rep::ReportDocument build(const QString& name, const rep::ReportTheme& theme, co
 
     } else if (name == "Earnings Review") {
         doc.metadata.title = "Earnings Review";
-        add("market_data", {}, {{"symbol", "AAPL"}});
+        add("market_data", {}, {{"symbol", shares.first()}});
         add("heading", "Results vs Estimates");
         add("table", {}, {{"rows", "5"}, {"cols", "4"}});
         add("heading", "Revenue Breakdown");
@@ -642,7 +670,8 @@ rep::ReportDocument build(const QString& name, const rep::ReportTheme& theme, co
             {{"chart_type", "bar"},
              {"title", "Revenue by Segment"},
              {"data", "42,18,10,8,6"},
-             {"labels", "iPhone,Services,Mac,iPad,Wearables"}});
+             {"labels",
+              us_market ? "iPhone,Services,Mac,iPad,Wearables" : "Segment A,Segment B,Segment C,Segment D,Segment E"}});
         add("heading", "Margin Analysis");
         add("table", {}, {{"rows", "4"}, {"cols", "3"}});
         add("heading", "Guidance");
@@ -881,7 +910,7 @@ rep::ReportDocument build(const QString& name, const rep::ReportTheme& theme, co
         add("heading", "Yield Curve Shape");
         add("chart", {},
             {{"chart_type", "line"},
-             {"title", "US Treasury Yield Curve"},
+             {"title", us_market ? "US Treasury Yield Curve" : "Government Yield Curve (sample figures)"},
              {"data", "5.3,5.1,4.9,4.7,4.6,4.5,4.4,4.3"},
              {"labels", "3M,6M,1Y,2Y,3Y,5Y,10Y,30Y"}});
         add("heading", "Key Spreads");

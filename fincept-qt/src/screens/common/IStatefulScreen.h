@@ -47,6 +47,21 @@ class IStatefulScreen {
     /// this hook covers the *screen-side* "flush in-memory edits to the
     /// state map" part that happens before save_state() is called.
     virtual void flush_pending_state() {}
+
+    /// False while save_state() would not be what the user set up: the screen is not filled
+    /// yet, or shows a stand-in because the stored copy could not be read. The stored copy
+    /// is then left as it is.
+    virtual bool state_is_current() const { return true; }
+
+    /// Asked before the panel's window closes. A screen with unsaved work offers to
+    /// save it here (a dialog is fine); false keeps the window open.
+    virtual bool confirm_close() { return true; }
+
+    /// The panel moves to another window: a new screen is about to start from this
+    /// one's saved state, while this one still exists until it is deleted. Let go of
+    /// what only one screen can have. False (its changes could not be written, or it
+    /// is busy) leaves the panel where it is.
+    virtual bool hand_over() { return true; }
 };
 
 } // namespace fincept::screens

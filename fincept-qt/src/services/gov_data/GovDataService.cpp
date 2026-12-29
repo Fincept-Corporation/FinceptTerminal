@@ -265,6 +265,10 @@ void GovDataService::refresh(const QStringList& topics) {
         auto it = dispatch_records_.constFind(topic);
         if (it == dispatch_records_.constEnd()) {
             LOG_DEBUG("GovDataService", "refresh() for unknown topic (no prior execute): " + topic);
+            // Answered at once: a topic left "in flight" refuses every request until the timeout.
+            fincept::datahub::DataHub::instance().publish_error(
+                topic,
+                tr("This list has not been loaded since the terminal started. Open it in Government Data once."));
             continue;
         }
         const DispatchRecord rec = it.value();
@@ -291,6 +295,9 @@ void GovDataService::ensure_registered_with_hub() {
     fincept::datahub::TopicPolicy policy;
     policy.ttl_ms = 60 * 60 * 1000;
     policy.min_interval_ms = 60 * 1000;
+    // A script may run for 5 minutes (PythonRunner's limit) after waiting for a free process; its own
+    // message about that must come before the hub's.
+    policy.refresh_timeout_ms = 6 * 60 * 1000;
     policy.push_only = false;
     hub.set_policy_pattern(QStringLiteral("govdata:*"), policy);
 

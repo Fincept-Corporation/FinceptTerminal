@@ -1,5 +1,6 @@
 #pragma once
 #include "datahub/Producer.h"
+#include "services/news/NewsFeedReach.h"
 
 #include <QHash>
 #include <QJsonArray>
@@ -214,6 +215,12 @@ class NewsService : public QObject, public fincept::datahub::Producer {
     int max_requests_per_sec() const override; // RSS — cap at 2/s
 
     void fetch_all_news(bool force, ArticlesCallback cb);
+    /// True while feeds are being requested: what news:general carries meanwhile is a
+    /// partial list, the complete one is published when this has turned false. GUI thread.
+    bool fetch_running() const { return running_fetches_ > 0; }
+    /// False until this session has a list of its own: what news:general carries before
+    /// that are stored articles of the last day. GUI thread.
+    bool has_current_list() const { return !latest_articles_.isEmpty(); }
     /// POST /news/analyze. `headline` / `text` (the feed item's title and summary) are
     /// sent when non-empty: newer servers analyse them — and say so — when the
     /// article page itself cannot be read, instead of answering 422
@@ -285,6 +292,10 @@ class NewsService : public QObject, public fincept::datahub::Producer {
     QVector<FeedHealth> feed_health() const;
     /// Feeds currently skipped because they kept failing (retried later).
     int feeds_backing_off() const;
+    /// By source: since when all its articles are known, from what its feeds
+    /// answered in this session (unix seconds; NewsFeedReach.h). A source whose
+    /// feeds have not answered yet is absent. GUI thread.
+    QHash<QString, qint64> known_since() const;
     /// Forget a feed's failures so the next refresh fetches it again.
     void reset_feed_health(const QString& feed_id);
 
@@ -423,6 +434,7 @@ class NewsService : public QObject, public fincept::datahub::Producer {
     /// back a sixth of the whole refresh.
     static constexpr int kMaxConcurrentFeedRequests = 10;
     QHash<QString, FeedHealth> feed_health_;
+    QHash<QString, news_feed::FeedReach> feed_reach_; ///< by feed id
     QVector<RSSFeed> effective_feeds_snapshot_;
     QSet<QString> feed_health_dirty_;
     bool feed_health_loaded_ = false;
@@ -475,6 +487,7 @@ class NewsService : public QObject, public fincept::datahub::Producer {
 
     QNetworkAccessManager* nam_ = nullptr;
     QTimer* refresh_timer_ = nullptr;
+    int running_fetches_ = 0;                       ///< network fetches started and not finished
     static constexpr int kArticleCacheTtlSec = 600; // 10 min
     int feed_count_ = 0;
     QStringList active_sources_;
@@ -507,6 +520,10 @@ class NewsService : public QObject, public fincept::datahub::Producer {
 QString priority_string(Priority p);
 QString sentiment_string(Sentiment s);
 QString impact_string(Impact i);
+/// The name of a news code (priority, tone, level, category, region, event) in the user's language, for
+/// the screen only: the *_string() texts and the feeds' codes are what is stored and compared. A code
+/// without a translation comes back as it is.
+QString news_label(const QString& code);
 // The *_color() helpers return the active theme's colour, read on every call.
 QString priority_color(Priority p);
 QString sentiment_color(Sentiment s);

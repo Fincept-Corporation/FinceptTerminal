@@ -1,16 +1,17 @@
 #include "screens/dashboard/DashboardToolBar.h"
-#include "screens/dashboard/DashboardPaint.h"
 
 #include "core/market/MarketProfile.h"
+#include "screens/dashboard/DashboardPaint.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
 #include "ui/widgets/ProAnalytics.h"
 
 #include <QHBoxLayout>
-
-#include <algorithm>
 #include <QPalette>
 #include <QStyle>
+
+#include <algorithm>
 
 namespace fincept::screens {
 
@@ -59,7 +60,7 @@ DashboardToolBar::DashboardToolBar(QWidget* parent) : QWidget(parent) {
     clock_btn_->setObjectName("dtBtn");
     clock_btn_->setFlat(true);
     clock_btn_->setCursor(Qt::PointingHandCursor);
-    clock_btn_->setToolTip(tr("Click to toggle UTC / local time"));
+    clock_btn_->setToolTip(tr("Click to switch between UTC and your time zone"));
     connect(clock_btn_, &QPushButton::clicked, this, [this]() {
         clock_is_utc_ = !clock_is_utc_;
         update_clock();
@@ -217,7 +218,7 @@ void DashboardToolBar::apply_accessibility() {
         QString name;
     };
     const Named named[] = {
-        {clock_btn_, tr("Clock — click to toggle UTC / local time")},
+        {clock_btn_, tr("Clock — click to switch between UTC and your time zone")},
         {status_text_, tr("Feed status")},
         {widget_count_, tr("Widget count")},
         {compact_btn_, tr("Compact density")},
@@ -313,9 +314,16 @@ void DashboardToolBar::showEvent(QShowEvent* event) {
 }
 
 void DashboardToolBar::update_clock() {
-    const QString suffix = clock_is_utc_ ? tr(" UTC") : tr(" LOC");
-    const QDateTime now = clock_is_utc_ ? QDateTime::currentDateTimeUtc() : QDateTime::currentDateTime();
-    clock_btn_->setText(now.toString("yyyy-MM-dd HH:mm:ss") + suffix);
+    namespace fmt = ui::formatting;
+    const QTimeZone utc(QTimeZone::UTC), local(QTimeZone::LocalTime);
+    // Beside UTC, the zone times are shown in; this computer's when that is UTC too.
+    const QTimeZone shown = fmt::display_zone();
+    const QTimeZone zone = clock_is_utc_ ? utc : shown == utc ? local : shown;
+    const QString suffix = clock_is_utc_   ? tr(" UTC")
+                           : zone == local ? tr(" LOC")
+                                           : QLatin1Char(' ') + fmt::zone_city(zone);
+    const QDateTime now = QDateTime::currentDateTimeUtc().toTimeZone(zone);
+    clock_btn_->setText(now.toString("yyyy-MM-dd ") + fmt::clock_time(now.time(), true) + suffix);
 }
 
 void DashboardToolBar::resizeEvent(QResizeEvent* event) {
@@ -368,7 +376,7 @@ void DashboardToolBar::retranslateUi() {
     if (status_text_)
         status_text_->setText(connected_ ? tr("LIVE") : tr("OFFLINE"));
     if (clock_btn_)
-        clock_btn_->setToolTip(tr("Click to toggle UTC / local time"));
+        clock_btn_->setToolTip(tr("Click to switch between UTC and your time zone"));
     if (widget_count_)
         widget_count_->setText(tr("%1 WIDGETS").arg(widget_count_value_));
     if (compact_btn_)

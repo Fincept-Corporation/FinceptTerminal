@@ -19,7 +19,7 @@ session = requests.Session()
 adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=3)
 session.mount('https://', adapter)
 session.mount('http://', adapter)
-session.headers.update({"User-Agent": "FinceptTerminal/4.5 (+https://fincept.in)"})
+session.headers.update({"User-Agent": "FinceptTerminal/4.5 (+https://finceptterminal.ai)"})
 
 
 def _iso(country: str) -> str:

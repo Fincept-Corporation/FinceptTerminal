@@ -1,15 +1,19 @@
 #include "screens/dashboard/widgets/OptionsSnapshotWidget.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
+#include "core/market/MarketProfile.h"
 #include "datahub/DataHub.h"
 #include "screens/dashboard/widgets/DashboardFormat.h"
 #include "services/databento/DatabentoService.h"
+#include "services/options/ExchangeOptionsService.h"
 #include "services/options/OptionChainService.h"
 #include "services/options/OptionChainTypes.h"
 #include "trading/AccountManager.h"
 #include "trading/BrokerInterface.h"
 #include "trading/BrokerRegistry.h"
 #include "trading/instruments/InstrumentService.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/theme/Theme.h"
 
 #include <QComboBox>
@@ -28,11 +32,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace fincept::screens::widgets {
 
 namespace {
 
+using fincept::services::options::ExchangeOptionsService;
+using fincept::services::options::FreeOptionChainService;
 using fincept::services::options::OptionChain;
 using fincept::services::options::OptionChainService;
 using fincept::trading::AccountManager;
@@ -41,13 +48,26 @@ using fincept::trading::InstrumentService;
 
 const QString kOptSnapDatabento = QStringLiteral("databento");
 const QString kOptSnapFnoScreen = QStringLiteral("fno");
-const QString kOptSnapDefaultUnderlying = QStringLiteral("NIFTY");
+const QString kOptSnapDerivScreen = QStringLiteral("derivatives");
 constexpr const char* kOptSnapTag = "OptionsSnapshot";
 constexpr const char* kOptSnapStaleProp = "optSnapStale";
 
+/// The user's own option market decides; empty where the terminal has no chains, or does not know yet
+/// what the home exchange lists.
 QString opt_snap_normalize_underlying(const QString& s) {
     const QString t = s.trimmed().toUpper();
-    return t.isEmpty() ? kOptSnapDefaultUnderlying : t;
+    if (!t.isEmpty())
+        return t;
+    if (const QString home = ExchangeOptionsService::home_country(); !home.isEmpty()) {
+        const auto list = ExchangeOptionsService::instance().underlyings_now(home);
+        return list ? fincept::services::options::exchange::default_underlying(*list) : QString();
+    }
+    return core::market::MarketProfileStore::instance().current().option_underlyings.value(0);
+}
+
+QString opt_snap_title(const QString& underlying) {
+    return underlying.isEmpty() ? OptionsSnapshotWidget::tr("OPTIONS")
+                                : OptionsSnapshotWidget::tr("OPTIONS · %1").arg(underlying);
 }
 
 /// Expiry strings are "DD-MMM-YY" (broker instrument masters) or "YYYY-MM-DD"
@@ -156,7 +176,7 @@ void opt_snap_set_flag(QWidget* w, const char* prop, bool on) {
 } // namespace
 
 OptionsSnapshotWidget::OptionsSnapshotWidget(const QJsonObject& cfg, QWidget* parent)
-    : BaseWidget(tr("OPTIONS · %1").arg(opt_snap_normalize_underlying(cfg.value("underlying").toString())), parent),
+    : BaseWidget(opt_snap_title(opt_snap_normalize_underlying(cfg.value("underlying").toString())), parent),
       underlying_(opt_snap_normalize_underlying(cfg.value("underlying").toString())),
       broker_cfg_(cfg.value("broker").toString().trimmed()) {
     auto* vl = content_layout();
@@ -255,7 +275,7 @@ OptionsSnapshotWidget::OptionsSnapshotWidget(const QJsonObject& cfg, QWidget* pa
             });
 
     set_configurable(true);
-    set_title(tr("OPTIONS · %1").arg(underlying_));
+    set_title(opt_snap_title(underlying_));
     apply_texts();
     apply_styles();
     update_header();
@@ -277,7 +297,7 @@ void OptionsSnapshotWidget::apply_config(const QJsonObject& cfg) {
         return;
     underlying_ = under;
     broker_cfg_ = broker;
-    set_title(tr("OPTIONS · %1").arg(underlying_));
+    set_title(opt_snap_title(underlying_));
 
     drop_series();
     ++gen_; // drop any in-flight expiry / instrument lookup for the old selection
@@ -321,7 +341,69 @@ QString OptionsSnapshotWidget::pick_auto_broker() const {
     return {};
 }
 
-void OptionsSnapshotWidget::resolve_and_subscribe() {
+void OptionsSnapshotWidget::load_exchange_chain(const QString& country, bool force) {
+    const int gen = gen_;
+    set_loading(!have_values_);
+    QPointer<OptionsSnapshotWidget> self = this;
+    if (underlying_.isEmpty()) {
+        pending_async_ = true;
+        ExchangeOptionsService::instance().underlyings(
+            country, this, [self, gen, country](const ExchangeOptionsService::UnderlyingsPtr& list) {
+                if (!self || gen != self->gen_)
+                    return;
+                self->pending_async_ = false;
+                if (!list->ok()) {
+                    self->set_error(OptionsSnapshotWidget::tr("Options of %1 are not covered yet.\n%2")
+                                        .arg(core::market::english_country_name(country), list->message));
+                    return;
+                }
+                self->underlying_ = services::options::exchange::default_underlying(*list);
+                self->set_title(opt_snap_title(self->underlying_));
+                if (self->live_)
+                    self->load_exchange_chain(country, false);
+            });
+        return;
+    }
+    pending_async_ = true;
+    exchange_req_ = FreeOptionChainService::instance().fetch(
+        underlying_, QStringLiteral("auto"), force, this, [self, gen](const FreeOptionChainService::Reply& r) {
+            if (!self || gen != self->gen_)
+                return;
+            if (r.stage != FreeOptionChainService::Stage::Saved) {
+                self->exchange_req_ = 0;
+                self->pending_async_ = false;
+            }
+            if (r.chain) {
+                self->show_exchange_chain(*r.chain);
+            } else if (self->have_values_) {
+                self->refresh_failed_ = true; // the last good values stay, with their own date
+                self->render();
+            } else {
+                self->set_error(r.message);
+            }
+        });
+}
+
+void OptionsSnapshotWidget::show_exchange_chain(const services::options::market::FreeChain& chain) {
+    if (chain.expiries.isEmpty())
+        return;
+    const auto& x = chain.expiries.first(); // the nearest: those that are over are not in the reply
+    clear_values();
+    pcr_ = x.call_oi > 0 ? x.put_oi / x.call_oi : 0;
+    max_pain_ = std::isfinite(x.max_pain) ? x.max_pain : 0;
+    atm_iv_ = x.smile.atm_iv;
+    spot_ = chain.spot;
+    atm_strike_ = x.atm_strike;
+    have_values_ = true;
+    expiry_ = x.date.toString(Qt::ISODate);
+    exchange_note_ =
+        QStringLiteral("%1, %2, %3").arg(chain.source_label, chain.delay, ExchangeOptionsService::price_text(chain));
+    set_loading(false);
+    update_header();
+    render();
+}
+
+void OptionsSnapshotWidget::resolve_and_subscribe(bool force) {
     drop_series();
     const int gen = ++gen_;
     pending_async_ = false;
@@ -331,6 +413,20 @@ void OptionsSnapshotWidget::resolve_and_subscribe() {
         return;
 
     const QString broker = broker_cfg_.isEmpty() ? pick_auto_broker() : broker_cfg_;
+    // A listing outside the US and India: its own exchange answers, without a broker or a key.
+    const QString country = broker_cfg_.isEmpty() && (broker.isEmpty() || !underlying_.isEmpty())
+                                ? ExchangeOptionsService::instance().country_of(underlying_)
+                                : QString();
+    if (on_exchange_ == country.isEmpty()) {
+        on_exchange_ = !country.isEmpty();
+        apply_texts();
+    }
+    if (on_exchange_) {
+        set_agent_risk(nullptr);
+        load_exchange_chain(country, force);
+        return;
+    }
+    exchange_note_.clear();
     // Agents operating the UI: a Databento chain is billed to the user's own Databento key, so the
     // tile's refresh / reload spends money; a broker's chain does not. Re-decided on every resolution.
     set_agent_risk(broker == kOptSnapDatabento ? "spend" : nullptr);
@@ -339,9 +435,20 @@ void OptionsSnapshotWidget::resolve_and_subscribe() {
         broker_.clear();
         expiry_.clear();
         update_header();
-        set_error(tr("No F&O broker connected.\nConnect an Indian broker account in Equity Trading, or set a "
-                     "Databento key (Settings › Credentials) and pick a US underlying such as SPY via the gear icon."));
+        const auto& home = core::market::MarketProfileStore::instance().current();
+        set_error(home.option_underlyings.isEmpty()
+                      ? tr("Options of %1 are not covered yet.\nFor Indian options connect an Indian broker account in "
+                           "Equity Trading; for US options set a Databento key (Settings › Credentials) and pick an "
+                           "underlying via the gear icon.")
+                            .arg(core::market::market_profile_name(home))
+                      : tr("No F&O broker connected.\nConnect an Indian broker account in Equity Trading, or set a "
+                           "Databento key (Settings › Credentials) and pick a US underlying such as SPY via the gear "
+                           "icon."));
         return;
+    }
+    if (underlying_.isEmpty()) { // the connected account's market, not the user's home market
+        underlying_ = core::market::market_profile(QStringLiteral("IN")).option_underlyings.value(0);
+        set_title(opt_snap_title(underlying_));
     }
 
     const QString label = opt_snap_broker_label(broker);
@@ -517,6 +624,8 @@ void OptionsSnapshotWidget::drop_series() {
     // Drops data AND error subscriptions owned by this tile.
     datahub::DataHub::instance().unsubscribe(this);
     subscribed_ = false;
+    if (exchange_req_)
+        FreeOptionChainService::instance().cancel(std::exchange(exchange_req_, 0));
     chain_topic_.clear();
     pcr_topic_.clear();
     max_pain_topic_.clear();
@@ -605,7 +714,7 @@ void OptionsSnapshotWidget::on_refresh() {
     // Unresolved (no broker / instruments / expiry): start over and re-read the
     // expiry list rather than trusting the cached pick.
     cached_expiry_.clear();
-    resolve_and_subscribe();
+    resolve_and_subscribe(/*force=*/true);
 }
 
 // ── Rendering ───────────────────────────────────────────────────────────────
@@ -639,8 +748,10 @@ void OptionsSnapshotWidget::render() {
         auto& hub = datahub::DataHub::instance();
         const qint64 ms = std::max(hub.last_publish_ms(values_topic_), hub.last_publish_ms(pcr_topic_));
         if (ms > 0)
-            parts << tr("UPD %1").arg(QDateTime::fromMSecsSinceEpoch(ms).toString(QStringLiteral("HH:mm:ss")));
+            parts << tr("UPD %1").arg(ui::formatting::when(QDateTime::fromMSecsSinceEpoch(ms), true));
     }
+    if (on_exchange_ && !exchange_note_.isEmpty())
+        parts << exchange_note_;
     if (refresh_failed_)
         parts << tr("REFRESH FAILED — last good values shown");
     footer_label_->setText(parts.join(QStringLiteral(" · ")));
@@ -654,7 +765,10 @@ void OptionsSnapshotWidget::apply_texts() {
     pain_caption_->setToolTip(tr("Max Pain — the strike at which option writers pay out the least at expiry"));
     iv_caption_->setText(tr("ATM IV"));
     iv_caption_->setToolTip(tr("Implied volatility at the at-the-money strike (average of call and put)"));
-    link_screen(root_, kOptSnapFnoScreen, tr("Double-click to open F&O"));
+    if (on_exchange_)
+        link_screen(root_, kOptSnapDerivScreen, tr("Double-click to open Derivatives"));
+    else
+        link_screen(root_, kOptSnapFnoScreen, tr("Double-click to open F&O"));
 }
 
 void OptionsSnapshotWidget::apply_styles() {
@@ -681,7 +795,7 @@ void OptionsSnapshotWidget::on_theme_changed() {
 
 void OptionsSnapshotWidget::retranslateUi() {
     BaseWidget::retranslateUi();
-    set_title(tr("OPTIONS · %1").arg(underlying_));
+    set_title(opt_snap_title(underlying_));
     apply_texts();
     render();
 }
@@ -699,6 +813,8 @@ void OptionsSnapshotWidget::hideEvent(QHideEvent* e) {
     BaseWidget::hideEvent(e); // drops every hub subscription this tile owns
     live_ = false;
     subscribed_ = false;
+    if (on_exchange_)
+        pending_async_ = false; // the next show asks again, first of all the service's memory
     // An instrument load / expiry fetch still in flight is left to finish: its
     // callback sees live_ == false and stops, and the next show resolves against
     // the warmed cache instead of starting a second load.
@@ -712,9 +828,15 @@ QDialog* OptionsSnapshotWidget::make_config_dialog(QWidget* parent) {
     auto* form = new QFormLayout(dlg);
 
     // Underlying: the chosen broker's full NFO list when its instruments are in
-    // memory, else the index names every Indian broker lists.
-    QStringList choices = {QStringLiteral("NIFTY"), QStringLiteral("BANKNIFTY"), QStringLiteral("FINNIFTY"),
-                           QStringLiteral("MIDCPNIFTY")};
+    // memory, else the usual ones of the user's market, else of both markets that have chains.
+    QStringList choices = core::market::MarketProfileStore::instance().current().option_underlyings;
+    const QString home = ExchangeOptionsService::home_country();
+    if (const auto list = home.isEmpty() ? nullptr : ExchangeOptionsService::instance().underlyings_now(home))
+        for (const auto& u : list->rows)
+            choices.append(u.symbol);
+    if (choices.isEmpty())
+        choices = core::market::market_profile(QStringLiteral("IN")).option_underlyings +
+                  core::market::market_profile(QStringLiteral("US")).option_underlyings;
     const QString list_broker = !broker_cfg_.isEmpty() ? broker_cfg_ : broker_;
     if (list_broker == kOptSnapDatabento) {
         choices = OptionChainService::instance().list_underlyings(kOptSnapDatabento);
@@ -723,7 +845,7 @@ QDialog* OptionsSnapshotWidget::make_config_dialog(QWidget* parent) {
         if (!all.isEmpty())
             choices = all;
     }
-    if (!choices.contains(underlying_))
+    if (!underlying_.isEmpty() && !choices.contains(underlying_))
         choices.prepend(underlying_);
 
     auto* under = new QComboBox(dlg);

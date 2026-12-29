@@ -24,17 +24,18 @@ class TickerBar : public QWidget {
   public:
     explicit TickerBar(QWidget* parent = nullptr);
 
-    /// Callers fill only symbol/price/change; everything below is derived once
+    /// Callers fill only symbol/price/change/saved; everything below is derived once
     /// in set_data(). paintEvent runs 20×/s over every entry × every pass, so
     /// it must not format strings or measure text — see rebuild_entry_cache().
     struct Entry {
         QString symbol{};
         double price = 0;
         double change = 0;
+        bool saved = false; ///< an older price standing in for one that could not be fetched: drawn dim
 
         // ── Derived (do not set from outside) ──
-        // The `{}` are load-bearing: callers brace-init only the first three
-        // fields, and -Wmissing-field-initializers (fatal on Linux/macOS under
+        // The `{}` are load-bearing: callers brace-init only the first fields,
+        // and -Wmissing-field-initializers (fatal on Linux/macOS under
         // -Wextra -Werror) flags every omitted member that lacks an NSDMI.
         QString price_text{};
         QString change_text{};
@@ -117,6 +118,7 @@ class TickerBar : public QWidget {
 
     // ── Symbol list ──
     QStringList symbols_;
+    bool default_list_ = true; ///< the user saved no list of their own: follow the market region
 
     // ── Inline edit overlay ──
     QWidget* edit_bar_ = nullptr;

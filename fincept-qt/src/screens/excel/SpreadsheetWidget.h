@@ -5,6 +5,7 @@
 #pragma once
 
 #include "screens/excel/FormulaEngine.h"
+#include "screens/excel/SpreadsheetFile.h"
 
 #include <QAction>
 #include <QHash>
@@ -23,6 +24,17 @@ class QUndoStack;
 namespace fincept::screens {
 
 class SpreadsheetWidget;
+
+/// What the opened file says about one cell (SheetImportNotes). It counts only while the cell
+/// still holds the text it was read with, so undoing an edit brings it back.
+struct SheetCellNote {
+    QString text;
+    bool has_cached = false; ///< a formula the file stores a result for:
+    QString cached;          ///< written the way a person would type it
+    QString shown;
+    bool stored_only = false;
+};
+using SheetCellNotePtr = std::shared_ptr<const SheetCellNote>;
 
 // ── Formula-aware cell item ──────────────────────────────────────────────────
 
@@ -47,10 +59,14 @@ class SpreadsheetItem : public QTableWidgetItem {
     bool is_formula() const { return raw_text_.startsWith(QLatin1Char('=')); }
     /// Raw text before the most recent edit — lets an in-place edit be undone.
     QString previous_raw_text() const { return prev_raw_text_; }
-    /// The value an imported workbook stored for this formula. Shown (marked as
-    /// such) when the engine cannot evaluate the formula itself (#NAME?).
-    void set_import_cached(const QString& value) { import_cached_ = value; }
-    QString import_cached() const { return import_cached_; }
+    /// What the opened file says about this cell; null once its text is another.
+    const SheetCellNote* note() const { return note_ && note_->text == raw_text_ ? note_.get() : nullptr; }
+    SheetCellNotePtr note_ptr() const { return note() ? note_ : nullptr; }
+    void set_note(const SheetCellNotePtr& note) { note_ = note; }
+    /// True when the value the file stored stands in for `v`: the engine cannot evaluate the
+    /// formula itself (#NAME?).
+    bool shows_stored_value(const formula::Value& v) const;
+    formula::Value stored_value() const;
 
   private:
     friend class SpreadsheetWidget;
@@ -58,7 +74,7 @@ class SpreadsheetItem : public QTableWidgetItem {
 
     QString raw_text_;
     QString prev_raw_text_;
-    QString import_cached_;
+    SheetCellNotePtr note_;
     // Evaluation cache, valid while cached_gen_ matches the workbook generation.
     mutable std::shared_ptr<formula::Compiled> compiled_;
     mutable formula::Value cached_value_;
@@ -82,10 +98,16 @@ class SpreadsheetWidget : public QWidget {
     int used_rows() const;
     int used_cols() const;
 
-    /// Replace the sheet contents. `cached` (optional) carries the values an
-    /// imported workbook stored for its formulas, keyed by cache_key(row, col).
-    void set_data(const QVector<QVector<QString>>& data, const QHash<qint64, QString>& cached = {});
-    static qint64 cache_key(int row, int col) { return (static_cast<qint64>(row) << 20) | col; }
+    /// Replace the sheet: contents, name and its tie to the open file.
+    void set_state(const SheetState& state);
+    /// The used range with everything needed to put it back. Calculates nothing.
+    SheetState state() const;
+    /// The used range with every formula worked out, for a save.
+    xlsx::GridSheet snapshot() const;
+    /// The sheet was just saved as sheet `source` of the file, its rows and columns in these places.
+    void set_file_sheet(int source, const FilePlaces& rows, const FilePlaces& cols);
+    /// Takes over what is still being typed, in the cell or in the formula bar.
+    void finish_editing();
 
     /// Raw text of a cell.
     QString cell_text(int row, int col) const;
@@ -173,13 +195,15 @@ class SpreadsheetWidget : public QWidget {
     void setup_headers(int cols);
     /// Size each column to its widest value (clamped). Measured from the source
     /// text so formulas don't have to be evaluated just to lay the grid out.
-    void autofit_columns(const QVector<QVector<QString>>& cells);
+    void autofit_columns(const SheetState& state);
     void grow_column_for(int col, const QString& text);
     void install_shortcuts();
     static QString column_label(int col);
 
     /// Write raw text without touching the undo stack (commands use this).
     void write_raw(int row, int col, const QString& text);
+    /// The same formula after rows, columns or sheet names moved: what the file says about it stays.
+    void rewrite_formula(int row, int col, const QString& text);
     /// Apply a batch of edits as one undo step.
     void apply_edits(const QVector<CellEdit>& edits, const QString& label);
     /// Structural change (rows or cols) as one undo step.
@@ -200,6 +224,11 @@ class SpreadsheetWidget : public QWidget {
     QLabel* cell_ref_label_ = nullptr;
     QString sheet_name_;
     QUndoStack* undo_stack_ = nullptr;
+
+    int file_sheet_ = -1; // SheetState::source
+    FilePlaces file_rows_;
+    FilePlaces file_cols_;
+    int file_version_ = 0; // counts the saves, for undo commands that remember places in the file
 
     bool updating_formula_bar_ = false;
     bool applying_command_ = false; // writes from undo/redo commands are not re-recorded

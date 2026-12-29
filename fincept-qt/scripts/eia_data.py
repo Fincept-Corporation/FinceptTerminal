@@ -7,9 +7,10 @@ import sys
 import json
 import asyncio
 from typing import Dict, List, Optional, Union, Any, Literal
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from io import BytesIO
 import warnings
+import zipfile
 
 import requests
 import pandas as pd
@@ -23,13 +24,10 @@ except ImportError:  # scripts dir not on sys.path (unusual launcher)
     sys.path.append(os.path.dirname(os.path.abspath(__file__)))
     import fincept_json
 
+import eia_v2
+
 # Constants
-BASE_API_URL = "https://api.eia.gov/v2/"
-USER_AGENTS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
-]
+USER_AGENT = "Fincept-Terminal/1.0"  # www.eia.gov answers HTTP 403 to a program that calls itself a browser
 
 # Petroleum Status Report categories and tables
 WPSR_CATEGORY_CHOICES = [
@@ -48,17 +46,21 @@ WPSR_CATEGORY_CHOICES = [
     "retail_prices",
 ]
 
+# The weekly tables psw01-psw09 were withdrawn as single files on 9 December 2026. EIA publishes them
+# every week as one archive ("<archive>#<member>" here) next to the three workbooks that replace them.
+WPSR_LEGACY = "https://ir.eia.gov/wpsr/wpsr_legacy.zip"
+
 WPSR_FILE_MAP = {
-    "balance_sheet": "https://ir.eia.gov/wpsr/psw01.xls",
-    "inputs_and_production": "https://ir.eia.gov/wpsr/psw02.xls",
-    "refiner_blender_net_production": "https://ir.eia.gov/wpsr/psw03.xls",
-    "crude_petroleum_stocks": "https://ir.eia.gov/wpsr/psw04.xls",
-    "gasoline_fuel_stocks": "https://ir.eia.gov/wpsr/psw05.xls",
-    "total_gasoline_by_sub_padd": "https://ir.eia.gov/wpsr/psw05a.xls",
-    "distillate_fuel_oil_stocks": "https://ir.eia.gov/wpsr/psw06.xls",
-    "imports": "https://ir.eia.gov/wpsr/psw07.xls",
-    "imports_by_country": "https://ir.eia.gov/wpsr/psw08.xls",
-    "weekly_estimates": "https://ir.eia.gov/wpsr/psw09.xls",
+    "balance_sheet": f"{WPSR_LEGACY}#psw01.xls",
+    "inputs_and_production": f"{WPSR_LEGACY}#psw02.xls",
+    "refiner_blender_net_production": f"{WPSR_LEGACY}#psw03.xls",
+    "crude_petroleum_stocks": f"{WPSR_LEGACY}#psw04.xls",
+    "gasoline_fuel_stocks": f"{WPSR_LEGACY}#psw05.xls",
+    "total_gasoline_by_sub_padd": f"{WPSR_LEGACY}#psw05a.xls",
+    "distillate_fuel_oil_stocks": f"{WPSR_LEGACY}#psw06.xls",
+    "imports": f"{WPSR_LEGACY}#psw07.xls",
+    "imports_by_country": f"{WPSR_LEGACY}#psw08.xls",
+    "weekly_estimates": f"{WPSR_LEGACY}#psw09.xls",
     # psw11 / psw12 / psw14 answer HTTP 403 now (checked 2026-11-09). EIA's own history
     # workbooks carry the same series in the same layout: daily spot prices (sheets
     # Data 1-4 crude / gasoline / RBOB / heating oil, Data 5-7 ULSD / jet fuel / propane)
@@ -67,6 +69,24 @@ WPSR_FILE_MAP = {
     "spot_prices_diesel_jet_fuel_propane": "https://www.eia.gov/dnav/pet/xls/PET_PRI_SPT_S1_D.xls",
     "retail_prices": "https://www.eia.gov/dnav/pet/xls/PET_PRI_GND_DCUS_NUS_W.xls",
 }
+
+# The replacing workbooks, used when the archive is not there: they hold every series of the old tables
+# under the same ids. category -> (workbook, words of the sheet titles, words of the series names)
+WPSR_NEW_FILES = {
+    "balance_sheet": ("psw01.2.xlsx", (), ()),
+    "inputs_and_production": ("psw02.2.xlsx", ("inputs and utilization", "net production", "ethanol plant"), ()),
+    "refiner_blender_net_production": ("psw02.2.xlsx", ("refiner and blender net production",), ()),
+    "crude_petroleum_stocks": ("psw02.2.xlsx", ("stocks",), ("crude oil", "weekly u.s. ")),
+    "gasoline_fuel_stocks": ("psw02.2.xlsx", ("stocks",), ("gasoline", "ethanol")),
+    "total_gasoline_by_sub_padd": ("psw02.2.xlsx", ("stocks",), ("gasoline", "ethanol")),
+    "distillate_fuel_oil_stocks": ("psw02.2.xlsx", ("stocks",), ("distillate", "kerosene", "residual", "propane", "propylene")),
+    "imports": ("psw02.2.xlsx", ("imports", "exports"), ()),
+    "imports_by_country": ("psw03.2.xlsx", (), ()),
+    "weekly_estimates": ("psw02.2.xlsx", (), ()),
+}
+
+# Everything else is weekly.
+WPSR_DAILY = {"spot_prices_crude_gas_heating", "spot_prices_diesel_jet_fuel_propane"}
 
 # Categories that read only some sheets of a shared workbook
 WPSR_SHEETS = {
@@ -94,8 +114,11 @@ STEO_SYMBOLS_MAP = {
 }
 
 class EIAError(Exception):
-    """Custom exception for EIA API errors"""
-    pass
+    """An EIA failure. `fields` go into the answer next to its text ("code", "env_key", "docs_url")."""
+
+    def __init__(self, message: str, **fields):
+        super().__init__(message)
+        self.fields = fields
 
 def _redact_api_key(message: str) -> str:
     """Mask the api_key query parameter that requests echoes back in error text."""
@@ -108,24 +131,16 @@ class EIADataFetcher:
         self.api_key = api_key
         self.session = requests.Session()
         self.session.headers.update({
-            'User-Agent': USER_AGENTS[0],
+            'User-Agent': USER_AGENT,
             'Accept': 'application/json,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
             'Accept-Language': 'en-US,en;q=0.5',
             'Accept-Encoding': 'gzip, deflate',
             'Connection': 'keep-alive',
         })
 
-    def _get_random_user_agent(self) -> str:
-        """Get a random user agent"""
-        import random
-        return random.choice(USER_AGENTS)
-
     def _make_request(self, url: str, timeout: int = 60) -> Optional[Union[Dict, bytes]]:
         """Make HTTP request with error handling"""
         try:
-            # Rotate user agent
-            self.session.headers['User-Agent'] = self._get_random_user_agent()
-
             response = self.session.get(url, timeout=timeout)
             response.raise_for_status()
 
@@ -143,7 +158,24 @@ class EIADataFetcher:
         except Exception as e:
             raise EIAError(_redact_api_key(f"Unexpected error fetching {url}: {str(e)}"))
 
-    def _parse_petroleum_excel(self, excel_data: bytes, category: str, tables: List[str]) -> List[Dict]:
+    def _petroleum_workbook(self, category: str) -> tuple:
+        """(workbook, its address, words of the sheet titles, words of the series names) of a category."""
+        url, _, member = WPSR_FILE_MAP[category].partition("#")
+        if not member:
+            return self._make_request(url), url, (), ()
+        try:
+            with zipfile.ZipFile(BytesIO(self._make_request(url))) as archive:
+                return archive.read(member), url, (), ()
+        except (EIAError, zipfile.BadZipFile, KeyError) as e:
+            name, sheets, series = WPSR_NEW_FILES[category]
+            new_url = url.rsplit("/", 1)[0] + "/" + name
+            try:
+                return self._make_request(new_url), new_url, sheets, series
+            except EIAError as new_error:
+                raise EIAError(f"{e}; {new_error}")
+
+    def _parse_petroleum_excel(self, excel_data: bytes, category: str, tables: List[str],
+                               sheet_words: tuple = (), series_words: tuple = ()) -> List[Dict]:
         """Parse an EIA petroleum workbook into long rows.
 
         Every "Data N" sheet has a title row ("Data 1: Stocks of Crude Oil ..."), a "Sourcekey" row
@@ -153,6 +185,10 @@ class EIADataFetcher:
 
         `tables` keeps only the series whose sheet name, sheet title or series name contains one of
         the given words ("conventional_gas" matches "Conventional Gasoline"); "all" keeps all.
+        `sheet_words` / `series_words` keep only the sheets / series named with one of those words.
+
+        A weekly series and its 4-week average carry the same Sourcekey. The average gets the suffix
+        ".4", as in the ids of EIA's API (PET.WCRFPUS2.W / PET.WCRFPUS2.4).
         """
         try:
             xls = pd.ExcelFile(BytesIO(excel_data))
@@ -178,6 +214,8 @@ class EIADataFetcher:
                 names = raw.iloc[header].tolist()
                 keys = raw.iloc[key_rows[0]].tolist() if key_rows else names
                 sheet_title = str(raw.iloc[0, 1]).strip() if header > 0 and pd.notna(raw.iloc[0, 1]) else sheet_name
+                if sheet_words and not any(w in sheet_title.lower() for w in sheet_words):
+                    continue
 
                 data = raw.iloc[header + 1:]
                 dates = pd.to_datetime(data.iloc[:, 0], errors="coerce")
@@ -190,6 +228,11 @@ class EIADataFetcher:
                     haystack = f"{sheet_name} {sheet_title} {title}".lower()
                     if words and not any(w in haystack for w in words):
                         continue
+                    if series_words and not any(w in title.lower() for w in series_words):
+                        continue
+                    if symbol and title.lower().startswith("4-week avg"):
+                        symbol += ".4"
+                    unit = re.search(r"\(([^()]+)\)$", title)
                     values = pd.to_numeric(data.iloc[:, col], errors="coerce")
                     for day, value in zip(dates, values):
                         if pd.isna(day) or pd.isna(value):
@@ -201,6 +244,7 @@ class EIADataFetcher:
                             "symbol": symbol or title,
                             "title": title,
                             "value": float(value),
+                            "units": unit.group(1) if unit else "",
                             "source": "petroleum_status_report"
                         })
 
@@ -225,7 +269,8 @@ class EIADataFetcher:
                     "symbol": item.get('seriesId', ''),
                     "title": item.get('seriesDescription', ''),
                     "value": item.get('value', None),
-                    "units": item.get('unitsofmeasure', ''),
+                    "units": item.get('unit') or item.get('units') or item.get('unitsofmeasure') or '',
+                    "forecast": bool(item.get('forecast')),
                     "table": f"STEO-{table}: {STEO_TABLE_NAMES.get(table, table)}",
                     "source": "short_term_energy_outlook"
                 })
@@ -248,12 +293,8 @@ class EIADataFetcher:
             if category not in WPSR_CATEGORY_CHOICES:
                 raise EIAError(f"Invalid category: {category}. Valid choices: {WPSR_CATEGORY_CHOICES}")
 
-            url = WPSR_FILE_MAP.get(category)
-            if not url:
-                raise EIAError(f"No URL found for category: {category}")
-
             # Get Excel data
-            excel_data = self._make_request(url)
+            excel_data, url, sheet_words, series_words = self._petroleum_workbook(category)
             if not excel_data:
                 raise EIAError(f"No data received from {url}")
 
@@ -262,7 +303,7 @@ class EIADataFetcher:
                 tables = ["all"]  # Default to get all tables
 
             # Parse the data
-            results = self._parse_petroleum_excel(excel_data, category, tables)
+            results = self._parse_petroleum_excel(excel_data, category, tables, sheet_words, series_words)
 
             # Filter by date range if provided
             if start_date:
@@ -277,6 +318,7 @@ class EIADataFetcher:
                 "success": True,
                 "category": category,
                 "tables": tables,
+                "frequency": "Daily" if category in WPSR_DAILY else "Weekly",
                 "data": results,
                 "count": len(results),
                 "url": url
@@ -301,11 +343,8 @@ class EIADataFetcher:
     ) -> Dict[str, Any]:
         """Get short term energy outlook data"""
         try:
-            if not self.api_key:
-                raise EIAError("API key required for STEO data")
-
             if table not in STEO_TABLE_NAMES:
-                raise EIAError(f"Invalid table: {table}. Valid choices: {list(STEO_TABLE_NAMES.keys())}")
+                raise EIAError(f"Invalid table: {table}. Valid choices: {', '.join(STEO_TABLE_NAMES)}", code="bad_args")
 
             # Get symbols for the table
             if not symbols:
@@ -314,51 +353,24 @@ class EIADataFetcher:
             if not symbols:
                 raise EIAError(f"No symbols available for table: {table}")
 
-            # Build API URL
             frequency_map = {
                 "month": "monthly",
                 "quarter": "quarterly",
                 "annual": "annual"
             }
+            frequency = {"monthly": "month", "quarterly": "quarter"}.get(frequency, frequency)
+            if frequency not in frequency_map:
+                raise EIAError(f"Invalid frequency: {frequency}. Valid choices: {', '.join(frequency_map)}",
+                               code="bad_args")
 
-            base_url = f"{BASE_API_URL}steo/data/?api_key={self.api_key}&frequency={frequency_map[frequency]}&data[0]=value"
-
-            # Add symbols to URL (limit to 10 per request)
             results = []
             for i in range(0, len(symbols), 10):
-                symbol_chunk = symbols[i:i+10]
-                url_symbols = ""
-                for symbol in symbol_chunk:
-                    url_symbols += f"&facets[seriesId][]={symbol}"
-
-                # Add date filters
-                if start_date:
-                    if frequency == "monthly":
-                        url_date = f"&start={datetime.strptime(start_date, '%Y-%m-%d').strftime('%Y-%m')}"
-                    elif frequency == "quarterly":
-                        quarter = (datetime.strptime(start_date, '%Y-%m-%d').month - 1) // 3 + 1
-                        url_date = f"&start={datetime.strptime(start_date, '%Y-%m-%d').year}-Q{quarter}"
-                    else:  # annual
-                        url_date = f"&start={datetime.strptime(start_date, '%Y-%m-%d').year}"
-                    url_symbols += url_date
-
-                if end_date:
-                    if frequency == "monthly":
-                        url_date = f"&end={datetime.strptime(end_date, '%Y-%m-%d').strftime('%Y-%m')}"
-                    elif frequency == "quarterly":
-                        quarter = (datetime.strptime(end_date, '%Y-%m-%d').month - 1) // 3 + 1
-                        url_date = f"&end={datetime.strptime(end_date, '%Y-%m-%d').year}-Q{quarter}"
-                    else:  # annual
-                        url_date = f"&end={datetime.strptime(end_date, '%Y-%m-%d').year}"
-                    url_symbols += url_date
-
-                url = f"{base_url}{url_symbols}&offset=0&length=5000"
-
-                # Make API request
-                api_data = self._make_request(url)
-                if api_data and isinstance(api_data, dict):
-                    chunk_results = self._parse_steo_data(api_data, table)
-                    results.extend(chunk_results)
+                # Without a start date: the whole history, as well as the forecast
+                answer = eia_v2.steo(self.api_key, symbols[i:i+10], frequency_map[frequency],
+                                     start_date or "1970-01-01", end_date)
+                if "error" in answer:
+                    raise EIAError(answer.pop("error"), **answer)
+                results.extend(self._parse_steo_data(answer, table))
 
             # Sort results by date
             results.sort(key=lambda x: x['date'])
@@ -368,6 +380,7 @@ class EIADataFetcher:
                 "table": table,
                 "table_name": STEO_TABLE_NAMES[table],
                 "frequency": frequency,
+                "first_forecast": eia_v2.steo_first_forecast(),
                 "symbols": symbols,
                 "data": results,
                 "count": len(results)
@@ -440,6 +453,11 @@ class EIADataFetcher:
             overview["error"] = "; ".join(f"{name}: {msg}" for name, msg in errors) or "No EIA data fetched"
         return overview
 
+def _arg(args, index, default=None):
+    """One argument; the default when it is missing or empty."""
+    return args[index] if len(args) > index and args[index] else default
+
+
 def main(args=None):
     
     if args is None:
@@ -454,7 +472,7 @@ def main(args=None):
 
     command = args[0]
     # EIA_API_KEY is injected from Settings > Credentials (or the shell). Without it the key-free
-    # WPSR commands still work; get_steo reports "API key required".
+    # WPSR commands still work; get_steo says which key is missing.
     api_key = os.environ.get("EIA_API_KEY") or None
 
     try:
@@ -471,14 +489,15 @@ def main(args=None):
 
             category = args[1]
             # An empty positional means "not set".
-            tables = ([t for t in args[2].split(',') if t.strip()] or None) if len(args) + 1 > 3 else None
-            start_date = (args[3] or None) if len(args) + 1 > 4 else None
-            end_date = (args[4] or None) if len(args) + 1 > 5 else None
-            symbol = (args[5] or None) if len(args) + 1 > 6 else None
-            # latest_weeks: keep only the last N report weeks of the answer (a panel's default view:
+            tables_csv = _arg(args, 2, "")
+            tables = [t for t in tables_csv.split(',') if t.strip()] or None
+            start_date = _arg(args, 3)
+            end_date = _arg(args, 4)
+            symbol = _arg(args, 5)
+            # latest_weeks: keep only the last N weeks of the answer (a panel's default view:
             # balance_sheet over five years is ~23,500 rows / 7.6 MB, its last 8 weeks ~700 rows).
-            # Blank / absent = every week in the window, as before.
-            latest_weeks = (args[6] or None) if len(args) + 1 > 7 else None
+            # Weeks, not dates: spot prices are daily. Blank / absent = every week in the window.
+            latest_weeks = _arg(args, 6)
             if latest_weeks is not None:
                 try:
                     latest_weeks = int(latest_weeks)
@@ -499,9 +518,10 @@ def main(args=None):
                 result["data"] = [r for r in result["data"] if r.get("symbol") in wanted]
                 result["count"] = len(result["data"])
             if latest_weeks and isinstance(result, dict) and isinstance(result.get("data"), list):
-                weeks = sorted({r["date"] for r in result["data"]})[-latest_weeks:]
-                if weeks:
-                    result["data"] = [r for r in result["data"] if r["date"] >= weeks[0]]
+                if result["data"]:
+                    last = date.fromisoformat(max(r["date"] for r in result["data"]))
+                    before = (last - timedelta(weeks=latest_weeks)).isoformat()
+                    result["data"] = [r for r in result["data"] if r["date"] > before]
                     result["count"] = len(result["data"])
                 result["latest_weeks"] = latest_weeks
             if isinstance(result, dict):
@@ -519,10 +539,11 @@ def main(args=None):
                 sys.exit(1)
 
             table = args[1]
-            symbols = args[2].split(',') if len(args) + 1 > 3 and args[2] else None
-            frequency = args[3] if len(args) + 1 > 4 else "month"
-            start_date = args[4] if len(args) + 1 > 5 else None
-            end_date = sys.argv[6] if len(args) + 1 > 6 else None
+            symbols = _arg(args, 2, "").split(',')
+            symbols = [s.strip() for s in symbols if s.strip()] or None
+            frequency = _arg(args, 3, "month")
+            start_date = _arg(args, 4)
+            end_date = _arg(args, 5)
 
             result = fetcher.get_short_term_energy_outlook(table, symbols, frequency, start_date, end_date)
             print(fincept_json.dumps(result, indent=2, ensure_ascii=True))
@@ -579,6 +600,9 @@ def main(args=None):
             }))
             sys.exit(1)
 
+    except EIAError as e:
+        print(json.dumps({"success": False, "error": str(e), **e.fields}))
+        sys.exit(1)
     except Exception as e:
         print(json.dumps({
             "success": False,

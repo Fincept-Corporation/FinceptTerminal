@@ -43,7 +43,7 @@ import sys
 import json
 import requests
 import traceback
-from typing import Dict, Any, List, Optional
+from typing import Callable, Dict, Any, List, Optional
 from datetime import datetime, date, timedelta, timezone
 
 
@@ -61,6 +61,18 @@ PRIBOR_TERMS = ["ONE_DAY", "ONE_WEEK", "TWO_WEEKS", "ONE_MONTH",
 PRIBOR_PERIOD_API = {
     "THREE_MONTHS": "THREE_MONTH", "SIX_MONTHS": "SIX_MONTH", "TWELVE_MONTHS": "ONE_YEAR",
 }
+
+PRIBOR_NAMES = {
+    "ONE_DAY": "PRIBOR, 1 day", "ONE_WEEK": "PRIBOR, 1 week", "TWO_WEEKS": "PRIBOR, 2 weeks",
+    "ONE_MONTH": "PRIBOR, 1 month", "THREE_MONTH": "PRIBOR, 3 months",
+    "SIX_MONTH": "PRIBOR, 6 months", "ONE_YEAR": "PRIBOR, 1 year",
+}
+
+CZEONIA_NAMES = {"rate": "CZEONIA", "volumeInCZKmio": "Volume in CZK million"}
+
+MONTHS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
+
+FX_NOTE = "CZK per 1 unit of foreign currency (adjusted for amount)"
 
 # Main fixing currencies (Table A equivalent)
 FIXING_CURRENCIES = [
@@ -185,7 +197,7 @@ class CNBWrapper:
                 "rates":     {k: v for k, v in (rows[0] if rows else {}).items() if k != "date"},
                 "all_rates": rates,
                 "count":     len(rates),
-                "note":      "CZK per 1 unit of foreign currency (adjusted for amount)",
+                "note":      FX_NOTE,
                 "source":    "Czech National Bank",
                 "timestamp": int(datetime.now(timezone.utc).timestamp()),
             }
@@ -195,9 +207,21 @@ class CNBWrapper:
         except Exception as e:
             return CNBError("exrates/daily", str(e)).to_dict()
 
+    @staticmethod
+    def _this_year(call: Callable[..., Dict[str, Any]], *args: Any) -> Dict[str, Any]:
+        """`call` for the current year; for the last one while the new year has no figures yet."""
+        year   = datetime.now(timezone.utc).year
+        result = call(year, *args)
+        rows   = result.get("data")
+        if result.get("success") and not (any(rows.values()) if isinstance(rows, dict) else rows):
+            return call(year - 1, *args)
+        return result
+
     def get_exchange_rates_year(self, year: Optional[int] = None) -> Dict[str, Any]:
-        """All daily CZK fixings for a year."""
-        y = year or datetime.now(timezone.utc).year
+        """All daily CZK fixings for a year (this year's when none is given)."""
+        if not year:
+            return self._this_year(self.get_exchange_rates_year)
+        y = year
         try:
             raw   = self._get("exrates/daily-year", {"year": y})
             rates = raw.get("rates", [])
@@ -206,7 +230,8 @@ class CNBWrapper:
                 "success":   True,
                 "year":      y,
                 "data":      rows,
-                "count":     len(rates),
+                "count":     len(rows),
+                "note":      FX_NOTE,
                 "source":    "Czech National Bank",
                 "timestamp": int(datetime.now(timezone.utc).timestamp()),
             }
@@ -217,8 +242,10 @@ class CNBWrapper:
             return CNBError("exrates/daily-year", str(e)).to_dict()
 
     def get_exchange_rates_monthly_avg(self, year: Optional[int] = None) -> Dict[str, Any]:
-        """Monthly average CZK rates for a year."""
-        y = year or datetime.now(timezone.utc).year
+        """Monthly average CZK rates for a year (this year's when none is given)."""
+        if not year:
+            return self._this_year(self.get_exchange_rates_monthly_avg)
+        y = year
         try:
             raw = self._get("exrates/monthly-averages-year", {"year": y})
             avgs = raw.get("averages", [])
@@ -229,9 +256,9 @@ class CNBWrapper:
                 code  = r.get("currencyCode", "")
                 val   = r.get("average")
                 amt   = r.get("amount", 1)
-                if not month or not code:
+                if month not in MONTHS or not code:
                     continue
-                key = f"{y}-{month}"
+                key = f"{y}-{MONTHS.index(month) + 1:02d}"
                 by_month.setdefault(key, {"date": key})
                 if val is not None and amt:
                     by_month[key][code] = round(val / amt, 6) if amt != 1 else val
@@ -241,6 +268,7 @@ class CNBWrapper:
                 "year":      y,
                 "data":      rows,
                 "count":     len(rows),
+                "note":      f"{FX_NOTE}, monthly average",
                 "source":    "Czech National Bank",
                 "timestamp": int(datetime.now(timezone.utc).timestamp()),
             }
@@ -274,19 +302,23 @@ class CNBWrapper:
                 data[holder] = self._date_first(val, key, rename)
         return result
 
+    def _czeonia(self, result: Dict[str, Any]) -> Dict[str, Any]:
+        if result.get("success"):
+            result.update(unit="%", series_names=CZEONIA_NAMES)
+        return self._normalise_dates(result, "validFor", rename=True)
+
     def get_czeonia(self, rate_date: Optional[str] = None) -> Dict[str, Any]:
         """CZEONIA overnight rate (latest or specific date)."""
         params = {}
         if rate_date:
             params["date"] = rate_date
-        return self._normalise_dates(self._safe("czeonia/daily", "czeonia/daily", params),
-                                     "validFor", rename=True)
+        return self._czeonia(self._safe("czeonia/daily", "czeonia/daily", params))
 
     def get_czeonia_year(self, year: Optional[int] = None) -> Dict[str, Any]:
-        """CZEONIA for full year."""
-        y = year or datetime.now(timezone.utc).year
-        return self._normalise_dates(self._safe("czeonia/daily-year", "czeonia/daily-year", {"year": y}),
-                                     "validFor", rename=True)
+        """CZEONIA for a full year (this year's when none is given)."""
+        if not year:
+            return self._this_year(self.get_czeonia_year)
+        return self._czeonia(self._safe("czeonia/daily-year", "czeonia/daily-year", {"year": year}))
 
     def get_pribor(self, rate_date: Optional[str] = None) -> Dict[str, Any]:
         """PRIBOR fixing — all tenors (1D to 12M)."""
@@ -309,6 +341,8 @@ class CNBWrapper:
             return {
                 "success":   True,
                 "data":      entry,
+                "unit":      "%",
+                "series_names": PRIBOR_NAMES,
                 "source":    "Czech National Bank",
                 "timestamp": int(datetime.now(timezone.utc).timestamp()),
             }
@@ -320,9 +354,12 @@ class CNBWrapper:
 
     def get_pribor_year(self, year: Optional[int] = None,
                         term: str = "THREE_MONTHS") -> Dict[str, Any]:
-        """PRIBOR for a specific term and year. term: ONE_DAY, THREE_MONTHS, etc."""
-        y      = year or datetime.now(timezone.utc).year
-        params = {"year": y, "period": PRIBOR_PERIOD_API.get(term, term)}
+        """PRIBOR for a specific term and year (this year when none is given). term: ONE_DAY, THREE_MONTHS, etc."""
+        if not year:
+            return self._this_year(self.get_pribor_year, term)
+        y      = year
+        period = PRIBOR_PERIOD_API.get(term, term)
+        params = {"year": y, "period": period}
         try:
             raw   = self._get("pribor/daily-year-term", params)
             pribs = raw.get("pribs", [])
@@ -334,6 +371,8 @@ class CNBWrapper:
                 "term":      term,
                 "data":      rows,
                 "count":     len(rows),
+                "unit":      "%",
+                "series_names": {"pribor": PRIBOR_NAMES.get(period, f"PRIBOR, {term}")},
                 "source":    "Czech National Bank",
                 "timestamp": int(datetime.now(timezone.utc).timestamp()),
             }
@@ -382,6 +421,12 @@ class CNBWrapper:
                 # the fixing stays a {CODE: rate} map here (the snapshot's own "data" is now rows)
                 "data":    r.get("rates", r.get("data")),
             }
+            if r.get("date"):
+                results[name]["date"] = r["date"]
+            if not r.get("success"):
+                results[name]["error"] = r.get("error")
+        if not any(part["success"] for part in results.values()):
+            return CNBError("overview", str(results["exchange_rates"]["error"])).to_dict()
         return {
             "success":   True,
             "data":      results,
@@ -409,6 +454,8 @@ class CNBWrapper:
             "years":     years,
             "data":      sorted(all_rows, key=lambda x: x["date"]),
             "count":     len(all_rows),
+            "unit":      "%",
+            "series_names": {"pribor": PRIBOR_NAMES.get(PRIBOR_PERIOD_API.get(term, term), f"PRIBOR, {term}")},
             "source":    "Czech National Bank",
             "timestamp": int(datetime.now(timezone.utc).timestamp()),
         }
@@ -486,19 +533,19 @@ def main() -> None:
         if cmd == "exchange_rates":
             result = wrapper.get_exchange_rates(_a(2))
         elif cmd == "exchange_rates_y":
-            result = wrapper.get_exchange_rates_year(int(_a(2, datetime.now().year)))
+            result = wrapper.get_exchange_rates_year(int(_a(2) or 0))
         elif cmd == "monthly_avg":
-            result = wrapper.get_exchange_rates_monthly_avg(int(_a(2, datetime.now().year)))
+            result = wrapper.get_exchange_rates_monthly_avg(int(_a(2) or 0))
         elif cmd == "pribor":
             result = wrapper.get_pribor(_a(2))
         elif cmd == "pribor_year":
-            result = wrapper.get_pribor_year(int(_a(2, datetime.now().year)), _a(3, "THREE_MONTHS"))
+            result = wrapper.get_pribor_year(int(_a(2) or 0), _a(3, "THREE_MONTHS"))
         elif cmd == "pribor_history":
             result = wrapper.get_pribor_history(int(_a(2, 2)), _a(3, "THREE_MONTHS"))
         elif cmd == "czeonia":
             result = wrapper.get_czeonia(_a(2))
         elif cmd == "czeonia_year":
-            result = wrapper.get_czeonia_year(int(_a(2, datetime.now().year)))
+            result = wrapper.get_czeonia_year(int(_a(2) or 0))
         elif cmd == "omo":
             result = wrapper.get_omo(_a(2))
         elif cmd == "forward":

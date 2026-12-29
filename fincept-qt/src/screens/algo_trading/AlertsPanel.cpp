@@ -58,6 +58,10 @@ AlertsPanel::AlertsPanel(QWidget* parent) : QWidget(parent) {
     view_->symbols_slot()->layout()->addWidget(symbols_input_);
     connect(symbols_input_, &fincept::ui::algo::SymbolChipInput::price_resolved, this,
             [this](const QString& s, double px) { prefill_close_from_price(s, px); });
+    connect(symbols_input_, &fincept::ui::algo::SymbolChipInput::symbols_changed, this, [this]() {
+        if (symbols_input_->symbols().isEmpty())
+            exchange_.clear(); // of the list that is gone, not of what is typed next
+    });
 
     connect(view_, &AlertsView::save_requested, this, &AlertsPanel::on_save_watch);
     connect(view_, &AlertsView::new_requested, this, &AlertsPanel::new_watch);
@@ -65,8 +69,7 @@ AlertsPanel::AlertsPanel(QWidget* parent) : QWidget(parent) {
     connect(view_, &AlertsView::retry_watches_requested, this, &AlertsPanel::on_refresh_watches);
     connect(view_, &AlertsView::retry_history_requested, this, &AlertsPanel::refresh_history);
     connect(view_, &AlertsView::open_scanner_requested, this, &AlertsPanel::open_scanner_requested);
-    connect(view_, &AlertsView::quick_symbols_requested, this,
-            [this](const QStringList& syms) { symbols_input_->set_symbols(syms); });
+    connect(view_, &AlertsView::quick_symbols_requested, this, &AlertsPanel::set_symbols);
     connect(view_, &AlertsView::edit_requested, this, [this](const QString& id) {
         const auto it = watches_.constFind(id);
         if (it != watches_.constEnd())
@@ -182,6 +185,11 @@ void AlertsPanel::apply_watches(const QVector<fincept::ScanWatch>& watches, cons
         r.timeframe = w.timeframe;
         r.rule_text = algo_rules::rules_sentence(w.conditions, w.logic, algo_rules::Side::Alert);
         r.status = w.status;
+        if (const auto coverage = fincept::algo::ScanMonitor::instance().coverage(w.id); !coverage.complete()) {
+            r.symbols_decided = coverage.decided;
+            r.symbols_checked = coverage.total();
+            r.note = fincept::algo::scan::coverage_text(coverage);
+        }
         r.data_source = w.data_source;
         r.active = w.active;
         r.interval_sec = w.interval_sec;
@@ -248,6 +256,8 @@ fincept::ScanWatch AlertsPanel::watch_from_form(const QString& name) const {
     QJsonObject actions;
     actions["toast"] = true;
     actions["providers"] = view_->providers_check()->isChecked();
+    if (!exchange_.isEmpty())
+        actions["exchange"] = exchange_;
     w.actions = actions;
     w.active = true;
     return w;
@@ -380,7 +390,7 @@ void AlertsPanel::request_delete(const QString& id) {
 
 void AlertsPanel::load_watch(const fincept::ScanWatch& w) {
     view_->rules()->set_conditions(w.conditions, w.logic);
-    symbols_input_->set_symbols(w.symbols);
+    set_symbols(w.symbols, w.actions.value("exchange").toString());
     if (int i = view_->timeframe_combo()->findText(w.timeframe); i >= 0)
         view_->timeframe_combo()->setCurrentIndex(i);
     if (int i = view_->data_source_combo()->findData(w.data_source); i >= 0)
@@ -433,10 +443,16 @@ void AlertsPanel::prefill_close_from_price(const QString& /*symbol*/, double pri
         view_->rules()->set_conditions(conds, view_->rules()->combined_logic());
 }
 
-void AlertsPanel::prefill(const QJsonArray& conditions, const QString& logic, const QStringList& symbols,
-                          const QString& timeframe, const QString& data_source, const QString& account_id) {
-    view_->rules()->set_conditions(conditions, logic);
+void AlertsPanel::set_symbols(const QStringList& symbols, const QString& exchange) {
     symbols_input_->set_symbols(symbols);
+    exchange_ = exchange;
+}
+
+void AlertsPanel::prefill(const QJsonArray& conditions, const QString& logic, const QStringList& symbols,
+                          const QString& exchange, const QString& timeframe, const QString& data_source,
+                          const QString& account_id) {
+    view_->rules()->set_conditions(conditions, logic);
+    set_symbols(symbols, exchange);
     if (int i = view_->timeframe_combo()->findText(timeframe); i >= 0)
         view_->timeframe_combo()->setCurrentIndex(i);
     if (int i = view_->data_source_combo()->findData(data_source); i >= 0)

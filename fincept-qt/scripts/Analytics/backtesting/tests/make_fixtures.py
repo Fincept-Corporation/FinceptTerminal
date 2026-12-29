@@ -47,6 +47,7 @@ def main():
         parts.append(f)
     pd.concat(parts).round(4).to_csv(OUT / 'CAL_1d.csv', index_label='Date', float_format='%.4f')
     meta = {s: {'tz': res.provenance[s].get('exchangeTz'), 'currency': res.provenance[s].get('currency')} for s in cal}
+    get_bars(['AAPL'], '2020-06-01', '2020-12-31', store=store, progress=False)  # read_entry only reads the cache
     e = store.read_entry('AAPL', '1d')
     import numpy as np
     t = pd.DatetimeIndex(e.t)

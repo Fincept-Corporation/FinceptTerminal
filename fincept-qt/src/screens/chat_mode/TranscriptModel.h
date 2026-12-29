@@ -23,7 +23,7 @@ namespace fincept::chat_mode::transcript {
 
 enum class ItemKind {
     Header,        ///< a turn's slim header (who · time · tokens · duration · actions); added by add_turn()
-    UserText,      ///< what the user typed (text) + "sent with" context (text2)
+    UserText,      ///< what the user typed (text) + "sent with" context (text2; sent = all of it)
     Markdown,      ///< one Markdown block of an agent reply (block)
     Activity,      ///< one tool call / delegation / check row (data), expandable
     ActivityGroup, ///< "ACTIVITY · 12 tool calls" — folds its children (hidden rows)
@@ -71,6 +71,7 @@ struct Item {
     // ── Payload ──
     QString text;
     QString text2;
+    QString sent;             ///< UserText: everything that went with the message, as the agent got it
     md::Block block;          ///< Markdown
     QJsonObject data;         ///< Activity: {tool, args, kind, running, success, duration_ms, preview, result, step,
                               ///<   run_id}; Approval: the proposal; Plan: {title, steps:[{title, status, ms}]};
@@ -99,7 +100,8 @@ using ItemPtr = std::shared_ptr<Item>;
 /// Something the user asked for in the transcript that the panel performs.
 struct Action {
     QString kind;     ///< "quote" | "use_again" | "notes" | "retry_step" | "approve" | "deny" | "follow_up" |
-                      ///< "symbol" | "error_action" | "get_pro" | "save_artefact" | "open_code" (value = code)
+                      ///< "symbol" | "error_action" | "get_pro" | "save_artefact" | "open_code" (value = code) |
+                      ///< "show_sent"
     quint64 item = 0; ///< the item it came from (0: a turn header)
     int turn = -1;
     QString value;    ///< the symbol, follow-up text, error action id …

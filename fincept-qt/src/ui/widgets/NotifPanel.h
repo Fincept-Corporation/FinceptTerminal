@@ -1,48 +1,42 @@
 #pragma once
-#include "services/notifications/NotificationService.h"
-
-#include <QEvent>
 #include <QFrame>
-#include <QLabel>
-#include <QPushButton>
-#include <QScrollArea>
-#include <QVBoxLayout>
-#include <QWidget>
+#include <QPointer>
+
+class QLabel;
+class QPushButton;
+class QScrollArea;
 
 namespace fincept::ui {
 
-/// Dropdown notification history panel.
-/// Shown/hidden by DashboardStatusBar when the bell is clicked.
-/// Anchored just above the status bar, right-aligned.
+/// The list of notifications that NotifBell opens: what happened, when, and what became of
+/// it on each channel it was sent to. It follows NotificationService while it is open.
 class NotifPanel : public QFrame {
     Q_OBJECT
   public:
     explicit NotifPanel(QWidget* parent = nullptr);
 
-    /// Repopulate the list from NotificationService::history().
-    void refresh();
-
-    /// Position relative to a reference widget (the bell button).
-    void anchor_to(QWidget* ref_widget);
+    /// Show the current list above `bell`, whole on the bell's screen.
+    void open_at(QWidget* bell);
 
   protected:
-    void showEvent(QShowEvent* e) override;
+    void mousePressEvent(QMouseEvent* event) override;
     void changeEvent(QEvent* event) override;
 
   private:
-    /// Re-apply tr() lookups to header + empty-state text after a language switch.
+    void rebuild();
+    /// rebuild() once, after everything that is happening now has happened.
+    void rebuild_soon();
+    void ask_to_clear();
+    void refresh_theme();
     void retranslateUi();
-    /// PANEL_W x PANEL_H at the default font size, scaled with the user's font.
-    void apply_size();
 
+    QPointer<QWidget> bell_;
     QLabel* title_lbl_ = nullptr;
     QPushButton* mark_all_btn_ = nullptr;
-    QWidget* list_container_ = nullptr;
-    QVBoxLayout* list_layout_ = nullptr;
+    QPushButton* clear_btn_ = nullptr;
     QScrollArea* scroll_ = nullptr;
-
-    static constexpr int PANEL_W = 380;
-    static constexpr int PANEL_H = 400;
+    bool show_all_ = false;
+    bool rebuild_queued_ = false;
 };
 
 } // namespace fincept::ui

@@ -10,6 +10,7 @@ from typing import List, Optional, Dict, Any, Tuple, Union
 from datetime import datetime, timedelta
 from abc import ABC, abstractmethod
 import logging
+import math
 
 from config import (
     MarketData, CashFlow, Performance, AssetParameters, AssetClass,
@@ -24,57 +25,124 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+# Share of issuers that defaulted within five years, by their rating at the start. Long-run averages over
+# good and bad years, not a forecast. The studies have one class for everything from CCC down to C.
+CORPORATE_DEFAULT_5Y = {
+    'AAA': Decimal('0.0034'), 'AA': Decimal('0.0030'), 'A': Decimal('0.0046'), 'BBB': Decimal('0.0154'),
+    'BB': Decimal('0.0643'), 'B': Decimal('0.1735'),
+    'CCC': Decimal('0.4858'), 'CC': Decimal('0.4858'), 'C': Decimal('0.4858'),
+}
+CORPORATE_DEFAULT_SOURCE = ('S&P Global Ratings, 2020 Annual Global Corporate Default And Rating Transition Study, '
+                            'average cumulative default rates 1981-2020')
+SOVEREIGN_DEFAULT_5Y = {
+    'AAA': Decimal('0'), 'AA': Decimal('0'), 'A': Decimal('0.013'), 'BBB': Decimal('0.022'),
+    'BB': Decimal('0.041'), 'B': Decimal('0.167'),
+    'CCC': Decimal('0.691'), 'CC': Decimal('0.691'), 'C': Decimal('0.691'),
+}
+SOVEREIGN_DEFAULT_SOURCE = ('S&P Global Ratings, 2020 Annual Sovereign Default And Rating Transition Study, '
+                            'foreign-currency average cumulative default rates 1975-2020')
+
+YIELD_CONVENTION = 'One coupon a year, effective annual yield'
+
 
 class FinancialMath:
     """Core financial mathematics functions following CFA standards"""
 
     @staticmethod
-    def irr(cash_flows: List[CashFlow], guess: Decimal = Decimal('0.10')) -> Optional[Decimal]:
+    def bond_payments(coupon: float, redemption: float, years: float) -> List[Tuple[float, float]]:
+        """(years from now, amount) of the payments a bond still makes: one coupon a year, counted back
+        from the end, and the redemption together with the last one"""
+        count = max(1, math.ceil(years - 1e-9))
+        first = years - (count - 1)
+        payments = [(first + k, coupon) for k in range(count)]
+        payments[-1] = (years, coupon + redemption)
+        return payments
+
+    @staticmethod
+    def redemption_yield(price, coupon, redemption, years) -> Decimal:
         """
-        Calculate Internal Rate of Return using Newton-Raphson method
-        CFA Standard: IRR is the discount rate that makes NPV = 0
+        Effective annual yield of a bond: the rate at which its remaining payments are worth its price.
+
+        Solved, not approximated. The shortcut [C + (F - P) / n] / [(F + P) / 2] is 2 points too low for a
+        9 % five-year bond at 60 and 8 points for an 8 % three-year bond at 45.
+
+        Args:
+            price: Price per bond, without accrued coupon
+            coupon: Amount paid once a year, counted back from the end; 0 for a zero-coupon bond
+            redemption: Amount paid with the last coupon
+            years: Remaining life. With an odd part of a year the first coupon comes after that part, and the
+                buyer pays the coupon accrued since the previous one on top of the price
+
+        Returns:
+            Yield as a decimal fraction; negative when less is paid back than the bond costs
+
+        Raises:
+            ValueError: when there is no price, no remaining life or nothing to be paid
+        """
+        p, c, f, t = (float(x) for x in (price, coupon, redemption, years))
+        if not all(math.isfinite(x) for x in (p, c, f, t)) or p <= 0 or t <= 0 or c < 0 or f < 0 or c + f <= 0:
+            raise ValueError('A yield needs a price above 0, a remaining life and at least one payment')
+        payments = FinancialMath.bond_payments(c, f, t)
+        paid = p + c * (1.0 - payments[0][0])
+
+        def surplus(rate):  # what the payments are worth less what is paid; falls as the rate rises
+            v = 1.0 / (1.0 + rate)
+            try:
+                return sum(amount * v ** at for at, amount in payments) - paid
+            except OverflowError:
+                return math.inf
+
+        low, high = -0.99, 1.0
+        while surplus(low) < 0 and 1.0 + low > 1e-9:
+            low = -1.0 + (1.0 + low) / 10.0
+        while surplus(high) > 0 and high < 1e12:
+            high *= 2.0
+        for _ in range(200):
+            mid = 0.5 * (low + high)
+            if mid in (low, high):
+                break
+            if surplus(mid) > 0:
+                low = mid
+            else:
+                high = mid
+        return Decimal(repr(0.5 * (low + high)))
+
+    @staticmethod
+    def bond_duration(coupon, redemption, years, annual_yield) -> Tuple[Decimal, Decimal]:
+        """
+        (Macaulay duration in years, convexity) of a bond at an effective annual yield
+
+        Raises:
+            ValueError: when there is no remaining life, no payment or the yield is -100 % or less
+        """
+        c, f, t, y = (float(x) for x in (coupon, redemption, years, annual_yield))
+        if not all(math.isfinite(x) for x in (c, f, t, y)) or t <= 0 or y <= -1 or c < 0 or f < 0 or c + f <= 0:
+            raise ValueError('A duration needs a remaining life, a yield above -100 % and at least one payment')
+        v = 1.0 / (1.0 + y)
+        worth = [(at, amount * v ** at) for at, amount in FinancialMath.bond_payments(c, f, t)]
+        total = sum(value for _, value in worth)
+        macaulay = sum(at * value for at, value in worth) / total
+        convexity = sum(at * (at + 1.0) * value for at, value in worth) / total * v * v
+        return Decimal(repr(macaulay)), Decimal(repr(convexity))
+
+    @staticmethod
+    def irr(cash_flows: List[CashFlow]) -> Optional[Decimal]:
+        """
+        Internal Rate of Return: the discount rate that makes NPV = 0 (actual/365)
+
+        Solved by private_markets.xirr, which brackets the root. The Newton steps used here before
+        left the valid range (rate < -100 %) for a fund that has lost most of its money.
 
         Args:
             cash_flows: List of CashFlow objects
-            guess: Initial guess for IRR
 
         Returns:
-            IRR as decimal (e.g., 0.15 for 15%)
+            IRR as decimal (e.g., 0.15 for 15%), None when no rate fits
         """
-        if not cash_flows:
-            return None
-
-        # Sort cash flows by date
-        sorted_cfs = sorted(cash_flows, key=lambda x: x.date)
-
-        # Convert to numpy arrays for calculation
-        dates = [datetime.strptime(cf.date, '%Y-%m-%d') for cf in sorted_cfs]
-        amounts = [float(cf.amount) for cf in sorted_cfs]
-
-        # Calculate days from first cash flow
-        base_date = dates[0]
-        days = [(d - base_date).days for d in dates]
-
-        def npv(rate):
-            return sum(amount / (1 + rate) ** (day / 365.25) for amount, day in zip(amounts, days))
-
-        def npv_derivative(rate):
-            return sum(-amount * (day / 365.25) / (1 + rate) ** ((day / 365.25) + 1)
-                       for amount, day in zip(amounts, days))
-
-        rate = float(guess)
-        for _ in range(Config.PE_IRR_MAX_ITERATIONS):
-            npv_val = npv(rate)
-            if abs(npv_val) < float(Config.PE_IRR_TOLERANCE):
-                return Decimal(str(rate))
-
-            npv_deriv = npv_derivative(rate)
-            if abs(npv_deriv) < 1e-12:
-                break
-
-            rate = rate - npv_val / npv_deriv
-
-        return None  # Convergence failed
+        from private_markets import xirr
+        rate, _ = xirr([datetime.strptime(cf.date, '%Y-%m-%d') for cf in cash_flows],
+                       [float(cf.amount) for cf in cash_flows])
+        return None if rate is None else Decimal(str(rate))
 
     @staticmethod
     def npv(cash_flows: List[CashFlow], discount_rate: Decimal) -> Decimal:
@@ -291,18 +359,16 @@ class FinancialMath:
             confidence_level: Confidence level (e.g., 0.05 for 95% VaR)
 
         Returns:
-            VaR value (positive number representing loss)
+            VaR value (positive number representing loss, negative when even the tail is a gain)
         """
         if not returns:
             return Decimal('0')
 
         sorted_returns = sorted(returns)
-        index = int(len(sorted_returns) * confidence_level)
+        # The 5th worst of 100 at 5 %, not the 6th (as portfolioManagement/math_engine.py)
+        index = max(0, math.ceil(round(len(sorted_returns) * float(confidence_level), 9)) - 1)
 
-        if index >= len(sorted_returns):
-            index = len(sorted_returns) - 1
-
-        return abs(sorted_returns[index])
+        return -sorted_returns[min(index, len(sorted_returns) - 1)]
 
     @staticmethod
     def calmar_ratio(annual_return: Decimal, max_drawdown: Decimal) -> Decimal:

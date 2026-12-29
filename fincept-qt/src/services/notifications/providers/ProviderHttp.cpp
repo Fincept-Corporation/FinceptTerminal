@@ -16,6 +16,7 @@ DeliveryReply delivery_reply_from_error(const std::string& error) {
     DeliveryReply r;
     r.status = HttpClient::response_status();
     r.content_type = HttpClient::response_header("Content-Type");
+    r.retry_after = HttpClient::response_header("Retry-After");
     r.body_known = false;
     const int http_status = HttpClient::status_from_error(error);
     if (http_status > 0) {
@@ -66,7 +67,7 @@ DeliveryReply delivery_reply_from_json(DeliveryService service, const Result<QJs
 
 } // namespace
 
-void send_delivery(const DeliveryRequest& request, std::function<void(bool, QString)> done) {
+void send_delivery(const DeliveryRequest& request, DeliveryCallback done) {
     const DeliveryService service = request.service;
     // No context object: the providers are not QObjects, and the callbacks hold
     // nothing but the caller's callback (NotificationService outlives every reply).
@@ -76,8 +77,7 @@ void send_delivery(const DeliveryRequest& request, std::function<void(bool, QStr
         http.post_form(
             request.url, request.form,
             [service, done = std::move(done)](Result<QJsonDocument> res) {
-                const DeliveryOutcome o = classify_delivery(service, delivery_reply_from_json(service, res));
-                done(o.delivered, o.reason);
+                done(classify_delivery(service, delivery_reply_from_json(service, res)));
             },
             nullptr, request.headers);
         return;
@@ -86,8 +86,7 @@ void send_delivery(const DeliveryRequest& request, std::function<void(bool, QStr
     // JSON bodies: the raw forms hand any 2xx body over unparsed — nothing is
     // parsed on this thread, and a body that is not JSON is not an error.
     HttpClient::BytesCallback on_reply = [service, done = std::move(done)](Result<QByteArray> res) {
-        const DeliveryOutcome o = classify_delivery(service, delivery_reply_from_bytes(res));
-        done(o.delivered, o.reason);
+        done(classify_delivery(service, delivery_reply_from_bytes(res)));
     };
     if (request.verb == DeliveryRequest::Verb::PutJson)
         http.put_raw(request.url, request.json, std::move(on_reply), nullptr, request.headers);

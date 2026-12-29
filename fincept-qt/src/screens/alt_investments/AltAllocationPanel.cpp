@@ -375,6 +375,7 @@ void AltAllocationPanel::recompute() {
     out.insert(QStringLiteral("liquidity_ladder"), lad);
 
     QJsonArray stresses;
+    QStringList shortfalls;
     struct Case {
         const char* name;
         double shock;
@@ -388,15 +389,23 @@ void AltAllocationPanel::recompute() {
                         {QStringLiteral("total_value"), r.total},
                         {QStringLiteral("alternatives_weight_pct"), r.alt_weight_pct},
                         {QStringLiteral("liquid_within_90_days"), r.liquid_90d},
+                        {QStringLiteral("calls_due"), r.calls_due},
+                        {QStringLiteral("calls_not_covered"), r.calls_unpaid},
                         {QStringLiteral("unfunded_commitments"), r.unfunded}};
         if (std::isfinite(r.cover))
             row.insert(QStringLiteral("cover_multiple"), r.cover);
         stresses.append(row);
+        // A cent of rounding is not a shortfall.
+        if (r.calls_unpaid > 0.005)
+            shortfalls << tr("%1: %2 of the %3 called cannot be paid from what can be sold within a day.")
+                              .arg(QCoreApplication::translate("AltAllocation", c.name),
+                                   fmt::money(r.calls_unpaid, ccy, fmt::Compact::FromSettings),
+                                   fmt::money(r.calls_due, ccy, fmt::Compact::FromSettings));
     }
     out.insert(QStringLiteral("stress_denominator_effect"), stresses);
     last_ = out;
 
-    QStringList notes;
+    QStringList notes = shortfalls;
     if (portfolio_id_.isEmpty())
         notes << tr("No portfolio chosen: alternatives only.");
     if (unpriced_ > 0)
@@ -405,9 +414,11 @@ void AltAllocationPanel::recompute() {
         notes << tr("Funds in another currency are left out (no conversion here): %1.").arg(left_out.join(QStringLiteral(", ")));
     if (!no_nav.isEmpty())
         notes << tr("No NAV statement yet, counted at zero value: %1.").arg(no_nav.join(QStringLiteral(", ")));
-    notes << tr("Amounts in %1. Stress: listed assets move, private NAVs are held (they lag), calls are paid from "
-                "listed assets, no distributions.")
-                 .arg(ccy);
+    notes
+        << tr("Amounts in %1. Stress: listed assets move, alternatives keep their value (private NAVs lag), calls are "
+              "paid from listed assets first and then from alternatives that can be sold within a day, no "
+              "distributions.")
+               .arg(ccy);
     source_note_->setText(notes.join(QLatin1Char(' ')));
     grid_note_->setText(tr("Values in %1, the portfolio's base currency. %2 row(s) used.")
                             .arg(ccy)
@@ -424,7 +435,7 @@ void AltAllocationPanel::recompute() {
         if (key.contains(QLatin1String("multiple")))
             return ui::result::Unit::Multiple;
         if (key.contains(QLatin1String("value")) || key.contains(QLatin1String("unfunded")) ||
-            key.contains(QLatin1String("liquid")))
+            key.contains(QLatin1String("liquid")) || key.startsWith(QLatin1String("calls_")))
             return ui::result::Unit::Money;
         return ui::result::Unit::Auto;
     };
@@ -465,17 +476,25 @@ fincept::report::ReportPayload AltAllocationPanel::report_payload() const {
     p.tables << ladder_t;
     fincept::report::PayloadTable st;
     st.title = tr("Stress: the denominator effect");
-    st.columns = {tr("Scenario"), tr("Alternatives weight %"), fmt::header(tr("Liquid within 90 days"), ccy),
-                  fmt::header(tr("Unfunded"), ccy), tr("Cover (x)")};
+    st.columns = {tr("Scenario"),
+                  tr("Alternatives weight %"),
+                  fmt::header(tr("Liquid within 90 days"), ccy),
+                  fmt::header(tr("Calls due"), ccy),
+                  fmt::header(tr("Calls not covered"), ccy),
+                  fmt::header(tr("Unfunded"), ccy),
+                  tr("Cover (x)")};
     for (const QJsonValue& v : last_.value(QStringLiteral("stress_denominator_effect")).toArray()) {
         const QJsonObject o = v.toObject();
-        st.rows << QStringList{o.value(QStringLiteral("scenario")).toString(),
-                               QLocale().toString(o.value(QStringLiteral("alternatives_weight_pct")).toDouble(), 'f', 1),
-                               money(o.value(QStringLiteral("liquid_within_90_days")).toDouble()),
-                               money(o.value(QStringLiteral("unfunded_commitments")).toDouble()),
-                               o.contains(QStringLiteral("cover_multiple"))
-                                   ? QLocale().toString(o.value(QStringLiteral("cover_multiple")).toDouble(), 'f', 2)
-                                   : QStringLiteral("-")};
+        st.rows << QStringList{
+            o.value(QStringLiteral("scenario")).toString(),
+            QLocale().toString(o.value(QStringLiteral("alternatives_weight_pct")).toDouble(), 'f', 1),
+            money(o.value(QStringLiteral("liquid_within_90_days")).toDouble()),
+            money(o.value(QStringLiteral("calls_due")).toDouble()),
+            money(o.value(QStringLiteral("calls_not_covered")).toDouble()),
+            money(o.value(QStringLiteral("unfunded_commitments")).toDouble()),
+            o.contains(QStringLiteral("cover_multiple"))
+                ? QLocale().toString(o.value(QStringLiteral("cover_multiple")).toDouble(), 'f', 2)
+                : QStringLiteral("-")};
     }
     p.tables << st;
     p.notes = source_note_->text();

@@ -31,13 +31,12 @@ inline QString chat_display_session_title(const QString& title) {
     return title.simplified();
 }
 
-/// A server timestamp (ISO 8601, UTC; with or without fraction / offset) in the
-/// user's local time and short locale format, or "-" when empty / unparseable.
-/// The raw text used to be shown ("2026-11-16T09:41", UTC, with the literal T).
-inline QString chat_local_time(const QString& iso) {
+/// A server timestamp: ISO 8601, with or without fraction / offset, UTC when it names
+/// no offset. Invalid when empty / unparseable.
+inline QDateTime chat_parse_time(const QString& iso) {
     const QString s = iso.trimmed();
     if (s.isEmpty())
-        return QStringLiteral("-");
+        return {};
     QDateTime dt = QDateTime::fromString(s, Qt::ISODateWithMs);
     if (!dt.isValid())
         dt = QDateTime::fromString(s, Qt::ISODate);
@@ -48,11 +47,17 @@ inline QString chat_local_time(const QString& iso) {
         trimmed.replace(kMicros, QStringLiteral("\\1"));
         dt = QDateTime::fromString(trimmed, Qt::ISODateWithMs);
     }
-    if (!dt.isValid())
-        return QStringLiteral("-");
-    if (dt.timeSpec() == Qt::LocalTime) // no offset in the text: the server writes UTC
+    if (dt.isValid() && dt.timeSpec() == Qt::LocalTime) // no offset in the text: the server writes UTC
         dt.setTimeZone(QTimeZone::utc());
-    return QLocale().toString(dt.toLocalTime(), QLocale::ShortFormat);
+    return dt;
+}
+
+/// A server timestamp in the user's local time and short locale format, or "-" when
+/// empty / unparseable. The raw text used to be shown ("2026-11-16T09:41", UTC, with
+/// the literal T).
+inline QString chat_local_time(const QString& iso) {
+    const QDateTime dt = chat_parse_time(iso);
+    return dt.isValid() ? QLocale().toString(dt.toLocalTime(), QLocale::ShortFormat) : QStringLiteral("-");
 }
 
 // ── Session ───────────────────────────────────────────────────────────────────

@@ -1,6 +1,8 @@
 #include "screens/dashboard/widgets/AgentErrorsWidget.h"
 
 #include "datahub/DataHub.h"
+#include "ui/formatting/DateFormat.h"
+#include "ui/formatting/FormatWidgets.h"
 #include "ui/theme/Theme.h"
 
 #include <QDialog>
@@ -34,6 +36,7 @@ AgentErrorsWidget::AgentErrorsWidget(const QJsonObject& cfg, QWidget* parent) : 
     // Push-only: errors arrive as agents publish them and there is nothing to
     // re-request, so the title-bar refresh button (wired to nothing) is hidden.
     set_refreshable(false);
+    ui::formatting::on_format_changed(this, [this]() { render(); });
     apply_styles();
     AgentErrorsWidget::apply_config(cfg); // qualified: no dynamic dispatch inside a constructor
 }
@@ -95,7 +98,7 @@ void AgentErrorsWidget::render() {
     table_->setRowCount(entries_.size());
     for (int i = 0; i < entries_.size(); ++i) {
         const auto& e = entries_[i];
-        auto* tm = new QTableWidgetItem(e.when.toString("HH:mm:ss"));
+        auto* tm = new QTableWidgetItem(ui::formatting::when(e.when, true));
         auto* ctx = new QTableWidgetItem(e.context);
         auto* msg = new QTableWidgetItem(e.message);
         msg->setForeground(QColor(ui::colors::DANGER()));

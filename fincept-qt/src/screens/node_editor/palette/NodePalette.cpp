@@ -1,5 +1,6 @@
 #include "screens/node_editor/palette/NodePalette.h"
 
+#include "screens/node_editor/NodeTexts.h"
 #include "services/workflow/NodeRegistry.h"
 #include "ui/theme/Theme.h"
 
@@ -156,7 +157,9 @@ void NodePalette::rebuild_categories(const QString& filter) {
         for (const auto& n : nodes) {
             if (filter.isEmpty() || n.display_name.contains(filter, Qt::CaseInsensitive) ||
                 n.description.contains(filter, Qt::CaseInsensitive) ||
-                n.type_id.contains(filter, Qt::CaseInsensitive)) {
+                n.type_id.contains(filter, Qt::CaseInsensitive) ||
+                node_name_text(n).contains(filter, Qt::CaseInsensitive) ||
+                node_description_text(n).contains(filter, Qt::CaseInsensitive)) {
                 filtered.append(n);
             }
         }
@@ -174,7 +177,7 @@ void NodePalette::rebuild_categories(const QString& filter) {
         cat_header->setStyleSheet(QString("background: %1;").arg(ui::colors::BG_RAISED()));
         auto* chl = new QHBoxLayout(cat_header);
         chl->setContentsMargins(10, 0, 10, 0);
-        auto* cat_label = new QLabel(cat.toUpper(), cat_header);
+        auto* cat_label = new QLabel(node_category_text(cat).toUpper(), cat_header);
         // Node-type colours are chosen for the dark theme; legible() keeps them readable on light.
         const QString accent = ui::colors::legible(QColor(filtered.first().accent_color));
         cat_label->setStyleSheet(QString("color: %1; font-size: " + fincept::ui::fonts::px(-3) + "px;"
@@ -196,8 +199,8 @@ void NodePalette::rebuild_categories(const QString& filter) {
             btn->setObjectName(QStringLiteral("npNodeBtn"));
             btn->setFixedHeight(qMax(32, QFontMetrics(ui::fonts::font(-3)).height() + 12));
             btn->setCursor(Qt::OpenHandCursor);
-            btn->setToolTip(n.description);
-            btn->setAccessibleName(tr("Add %1 node — drag onto the canvas").arg(n.display_name));
+            btn->setToolTip(node_description_text(n));
+            btn->setAccessibleName(tr("Add %1 node — drag onto the canvas").arg(node_name_text(n)));
 
             // Layout inside button: icon + name
             auto* bl = new QHBoxLayout(btn);
@@ -212,7 +215,7 @@ void NodePalette::rebuild_categories(const QString& filter) {
             icon->setAttribute(Qt::WA_TransparentForMouseEvents);
             bl->addWidget(icon);
 
-            auto* name = new QLabel(n.display_name, btn);
+            auto* name = new QLabel(node_name_text(n), btn);
             name->setObjectName(QStringLiteral("npNodeName"));
             name->setAttribute(Qt::WA_TransparentForMouseEvents);
             bl->addWidget(name, 1);
@@ -221,8 +224,8 @@ void NodePalette::rebuild_categories(const QString& filter) {
                 // Cannot run in this build: listed so it can be found, but not draggable.
                 btn->setEnabled(false);
                 btn->setCursor(Qt::ForbiddenCursor);
-                btn->setToolTip(tr("Unavailable — %1").arg(n.unavailable_reason));
-                btn->setAccessibleName(tr("%1 node (unavailable)").arg(n.display_name));
+                btn->setToolTip(tr("Unavailable — %1").arg(node_unavailable_text(n)));
+                btn->setAccessibleName(tr("%1 node (unavailable)").arg(node_name_text(n)));
                 icon->setStyleSheet(QString("color: %1; font-size: " + fincept::ui::fonts::px(-4) + "px;"
                                             "font-weight: bold;")
                                         .arg(ui::colors::TEXT_DIM()));
@@ -248,7 +251,7 @@ void NodePalette::start_drag(const QString& type_id) {
     drag->setMimeData(mime);
 
     // Create drag preview pixmap
-    QString label = type_def ? type_def->display_name : type_id;
+    QString label = type_def ? node_name_text(*type_def) : type_id;
     const QFont font = ui::fonts::font(-1, QFont::Bold);
     QFontMetrics fm(font);
     int text_w = fm.horizontalAdvance(label) + 20;
@@ -295,8 +298,7 @@ void NodePalette::retranslateUi() {
         header_title_->setText(tr("NODES"));
     if (search_input_)
         search_input_->setPlaceholderText(tr("Search nodes..."));
-    // Category headers and node buttons are rebuilt from NodeRegistry data
-    // (display names are data, not UI labels) — refresh to pick up any changes.
+    // Category headers and node buttons show NodeRegistry texts in the current language.
     rebuild_categories(search_input_ ? search_input_->text() : QString());
 }
 

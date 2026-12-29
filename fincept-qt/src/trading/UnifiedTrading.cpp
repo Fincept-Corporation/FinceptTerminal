@@ -5,15 +5,18 @@
 #include "core/agent/AgentActionScope.h"
 #include "core/logging/Logger.h"
 #include "core/market/MarketSessions.h"
+#include "core/privacy/LogRedact.h"
 #include "datahub/DataHub.h"
 #include "services/workflow/RiskManager.h"
-#include "storage/sqlite/Database.h"
+#include "storage/repositories/SentOrderRepository.h"
 #include "trading/AccountManager.h"
 #include "trading/ActionCenter.h"
 #include "trading/BrokerTopic.h"
-#include "trading/DataStreamManager.h"
+#include "trading/ExitPlans.h"
+#include "trading/LatencyTracker.h"
 #include "trading/MarketDataRequests.h"
 #include "trading/OrderApprovalRule.h"
+#include "trading/OrderEvents.h"
 #include "trading/OrderMatcher.h"
 #include "trading/OrderThreadPool.h"
 #include "trading/OrderValidator.h"
@@ -23,9 +26,11 @@
 #include "trading/RateLimiter.h"
 #include "trading/SmartOrderEngine.h"
 #include "trading/StrategyPortfolio.h"
+#include "trading/TradeSizing.h"
 #include "trading/TradingEvents.h"
 #include "trading/brokers/BrokerClientOrderId.h"
-#include "trading/brokers/BrokerModifyFields.h"
+#include "trading/instruments/ContractWorth.h"
+#include "trading/instruments/InstrumentService.h"
 #include "ui/formatting/FormatSettings.h"
 #include "ui/formatting/NumberFormat.h"
 
@@ -35,7 +40,6 @@
 #include <QJsonObject>
 #include <QMutexLocker>
 #include <QPointer>
-#include <QSqlQuery>
 #include <QThread>
 #include <QTimer>
 #include <QtConcurrent/QtConcurrentRun>
@@ -122,99 +126,6 @@ void stamp_client_order_id(UnifiedOrder& order) {
         order.client_order_id = make_client_order_ref(20);
 }
 
-/// Fill the caller-owned identity fields of a modify request from the RESTING
-/// order, then return an empty string. On failure, returns the reason the modify
-/// must be refused.
-///
-/// Why this exists: Kotak and Tradejini implement modify as a FULL REPLACE —
-/// every field they transmit overwrites the resting order. They used to default
-/// the missing ones, and the worst of those defaults was `side` ("B" / "buy"):
-/// re-pricing a resting SELL or stop-loss rewrote it as a BUY, turning an exit
-/// into a new long. Both now hard-fail instead of guessing. Every caller in the
-/// terminal (order blotter, workflow node) sends only {quantity, price}, so
-/// without this hydration those two brokers can no longer modify anything.
-///
-/// Caller-supplied values ALWAYS win — this only fills gaps.
-///
-/// The same concept is read under different key names across the 22 brokers, so
-/// each value is written under every spelling some broker reads. Brokers ignore
-/// keys they don't read, so the duplicate spellings are inert:
-///   side       -> "side"                              (kotak, tradejini)
-///   symbol     -> "symbol"                            (flattrade, kotak, shoonya, tradejini)
-///   exchange   -> "exchange", "exchange_code"         (flattrade/groww/kotak/shoonya, icicidirect)
-///   product    -> "product", "productType"            (kotak, iifl)
-///   order type -> "order_type", "orderType", "type"   (see the three families below)
-///
-/// Deliberately NOT written:
-///   "variety" — it looks like a product slot but is the Kite / AngelOne order
-///     VARIETY (regular|amo|co, NORMAL|STOPLOSS|AMO). Zerodha puts it in the
-///     request path, so writing a product there would issue
-///     PUT /orders/MIS/<id>; AngelOne already recovers the real variety from its
-///     own order book.
-///   "segment" — Groww's CASH/FNO segment, not an exchange. Groww already
-///     derives it from "exchange" when absent, which this does supply.
-QString hydrate_modify_fields(IBroker& broker, const BrokerCredentials& creds, const QString& order_id,
-                              QJsonObject& mods) {
-    // Every key some broker reads for one of the five hydratable concepts.
-    static const char* const kHydratedKeys[] = {"side",    "symbol",      "exchange",   "exchange_code",
-                                                "product", "productType", "order_type", "orderType",
-                                                "type"};
-    auto blank = [&mods](const char* key) {
-        return mods.value(QString::fromLatin1(key)).toString().trimmed().isEmpty();
-    };
-
-    // If the caller already supplied everything, skip the round trip entirely.
-    bool needs_fill = false;
-    for (const char* k : kHydratedKeys) {
-        if (blank(k)) {
-            needs_fill = true;
-            break;
-        }
-    }
-    if (!needs_fill)
-        return {};
-
-    const QString broker_name = QString::fromLatin1(broker.name());
-    auto resp = broker.get_orders(creds);
-    if (!resp.success || !resp.data.has_value()) {
-        // Refuse rather than dispatch a half-populated map — a partially
-        // populated full-replace modify is the exact failure mode this guards.
-        return QString("Cannot modify order %1: %2's order book could not be read (%3)")
-            .arg(order_id, broker_name, resp.error.isEmpty() ? QStringLiteral("no detail") : resp.error);
-    }
-
-    const BrokerOrderInfo* resting = nullptr;
-    for (const auto& o : *resp.data) {
-        if (o.order_id == order_id || (!o.exchange_order_id.isEmpty() && o.exchange_order_id == order_id)) {
-            resting = &o;
-            break;
-        }
-    }
-    if (!resting) {
-        return QString("Cannot modify order %1: it is not in %2's order book (already filled or cancelled?)")
-            .arg(order_id, broker_name);
-    }
-
-    auto fill = [&mods, &blank](const char* key, const QString& value) {
-        if (!value.trimmed().isEmpty() && blank(key))
-            mods[QString::fromLatin1(key)] = value;
-    };
-    fill("side", resting->side);
-    fill("symbol", resting->symbol);
-    fill("exchange", resting->exchange);
-    fill("exchange_code", resting->exchange);
-    fill("product", resting->product_type);
-    fill("productType", resting->product_type);
-    fill("order_type", resting->order_type);
-    fill("orderType", resting->order_type);
-    fill("type", resting->order_type);
-
-    LOG_DEBUG(kUtLog, QString("Modify %1 on %2 hydrated from the resting order: %3 %4 %5 %6/%7")
-                          .arg(order_id, broker_name, resting->side, resting->symbol, resting->exchange,
-                               resting->product_type, resting->order_type));
-    return {};
-}
-
 /// The broker adapter of an account-aware call. Every broker-bound path below
 /// (orders, cancels, modifies, closes, holdings exits, smart / basket / split /
 /// unwind orders, quotes, depth, native-paper detection) resolves its broker HERE.
@@ -273,48 +184,79 @@ QString broker_mode_tag(const BrokerAccount& account) {
     return account.trading_mode == "paper" ? QStringLiteral("paper") : QStringLiteral("live");
 }
 
-/// Live LTP for a LOCAL-paper MARKET fill whose caller supplied no price (basket builders,
-/// the BROKERS multi-select / ALL broadcast, Semi-Auto approvals all leave price = 0).
-/// 0 when no usable quote is known — the caller then keeps its "No live price" refusal.
-/// The account stream's quote cache is GUI-thread-only, so it is read only on the GUI
-/// thread; from a worker (broadcast_order runs on the order pool) the DataHub quote
-/// snapshot for the same account is read instead — DataHub::peek() is mutex-guarded and
-/// TTL-checked, so a stale quote is never used as a fill price.
-double ut_paper_market_ltp(const QString& account_id, const QString& broker_id, const QString& symbol) {
-    if (symbol.isEmpty())
-        return 0.0;
-    auto* app = QCoreApplication::instance();
-    if (app && QThread::currentThread() == app->thread()) {
-        if (auto* stream = DataStreamManager::instance().stream_for(account_id)) {
-            const double ltp = stream->cached_quote(symbol).ltp;
-            if (std::isfinite(ltp) && ltp > 0.0)
-                return ltp;
-        }
-        return 0.0;
-    }
-    if (broker_id.isEmpty())
-        return 0.0;
-    const QVariant v =
-        datahub::DataHub::instance().peek(broker_topic(broker_id, account_id, QStringLiteral("quote"), symbol));
-    if (!v.isValid() || !v.canConvert<BrokerQuote>())
-        return 0.0;
-    const double ltp = v.value<BrokerQuote>().ltp;
-    return (std::isfinite(ltp) && ltp > 0.0) ? ltp : 0.0;
+/// What a call to an account's broker needs; `refusal` says why there can be none.
+/// Do both names mean the same market? "US" stands for all of the US exchanges.
+bool ut_same_place(const QString& a, const QString& b) {
+    const auto american = [](const QString& name) {
+        namespace mk = fincept::core::market;
+        const mk::Venue* venue = mk::venue_by_code(name);
+        return name.compare(QLatin1String("US"), Qt::CaseInsensitive) == 0 ||
+               (venue && venue->country == QLatin1String("US"));
+    };
+    return a.isEmpty() || b.isEmpty() || a.compare(b, Qt::CaseInsensitive) == 0 ||
+           ((a.compare(QLatin1String("US"), Qt::CaseInsensitive) == 0 ||
+             b.compare(QLatin1String("US"), Qt::CaseInsensitive) == 0) &&
+            american(a) && american(b));
 }
 
-/// Cash currency of a new legacy-session paper book: the broker's account currency
-/// (its profile); for a broker id the registry does not know, the user's display
-/// currency (Settings > Currency & Number Format) — never a hard-coded code.
-QString ut_session_book_currency(const QString& broker_id) {
-    if (IBroker* b = BrokerRegistry::instance().get(broker_id)) {
-        const QString ccy = b->profile().currency.trimmed().toUpper();
-        if (!ccy.isEmpty())
-            return ccy;
+struct UtBrokerCall {
+    IBroker* broker = nullptr;
+    BrokerCredentials creds;
+    QString refusal;
+};
+
+UtBrokerCall ut_broker_call(const BrokerAccount& account) {
+    UtBrokerCall call;
+    call.broker = ut_broker_for(account);
+    if (!call.broker) {
+        call.refusal = "Broker not found: " + account.broker_id;
+        return call;
     }
-    const QString ccy = fincept::ui::formatting::FormatSettings::instance().display_currency();
-    LOG_WARN(kUtLog, QString("Paper book for unknown broker '%1': cash currency taken from the display currency (%2)")
-                         .arg(broker_id, ccy));
-    return ccy;
+    call.creds = AccountManager::instance().load_credentials(account.account_id);
+    call.refusal = paper_venue_refusal(account, *call.broker, call.creds);
+    return call;
+}
+
+/// The account's own last quote of the order's instrument, if it is a current one; else 0.
+double ut_last_quote(const BrokerAccount& account, const UnifiedOrder& order) {
+    // Without a live feed quotes are polled; with one, no news for a while means no trade.
+    const bool connected = account.state == ConnectionState::Connected;
+    const QString listing = order.exchange.isEmpty() ? order.symbol : order.exchange + QLatin1Char(':') + order.symbol;
+    auto& hub = datahub::DataHub::instance();
+    double newest = 0.0;
+    qint64 newest_ms = QDateTime::currentMSecsSinceEpoch() - (connected ? 600'000 : 60'000);
+    for (const QString& name : {listing, order.symbol}) {
+        const QString topic = broker_topic(account.broker_id, account.account_id, QStringLiteral("quote"), name);
+        const qint64 received = hub.last_publish_ms(topic);
+        const QVariant value = hub.peek(topic);
+        if (received <= newest_ms || !value.canConvert<BrokerQuote>())
+            continue;
+        const double ltp = value.value<BrokerQuote>().ltp;
+        if (std::isfinite(ltp) && ltp > 0.0) {
+            newest = ltp;
+            newest_ms = received;
+        }
+    }
+    return newest;
+}
+
+/// The price a paper MARKET order fills at when its caller named none (baskets, broadcasts, approved
+/// orders): the last quote, else a fresh one from the broker; 0 when there is neither. Any thread, but
+/// the GUI thread never waits for the broker.
+double ut_paper_market_price(const BrokerAccount& account, const UnifiedOrder& order) {
+    const double last = ut_last_quote(account, order);
+    const auto* app = QCoreApplication::instance();
+    if (last > 0.0 || account.state != ConnectionState::Connected || (app && QThread::currentThread() == app->thread()))
+        return last;
+    IBroker* broker = ut_broker_for(account);
+    const QString listing = order.exchange.isEmpty() ? order.symbol : order.exchange + QLatin1Char(':') + order.symbol;
+    if (!broker)
+        return 0.0;
+    const auto quotes = broker->get_quotes(AccountManager::instance().load_credentials(account.account_id), {listing});
+    if (!quotes.success || !quotes.data || quotes.data->isEmpty())
+        return 0.0;
+    const double ltp = quotes.data->first().ltp;
+    return std::isfinite(ltp) && ltp > 0.0 ? ltp : 0.0;
 }
 
 /// Closes / reversals of a batch share one FX wait budget: the first symbol whose
@@ -394,13 +336,6 @@ void ut_audit_submitted(const QString& venue, const QString& account_id, const Q
     LOG_AUDIT(kUtAudit, logf("Order submitted", ut_order_fields(venue, account_id, mode, o)));
 }
 
-/// True when a broker error means the request may have reached the broker (client-side
-/// timeout — BrokerHttp says "outcome unknown").
-bool ut_outcome_unknown(const QString& error) {
-    return error.contains(QLatin1String("outcome unknown"), Qt::CaseInsensitive) ||
-           error.contains(QLatin1String("timed out"), Qt::CaseInsensitive);
-}
-
 void ut_audit_outcome(const QString& venue, const QString& account_id, const QString& mode, const UnifiedOrder& o,
                       bool ok, const QString& order_id, const QString& error, qint64 elapsed_ms) {
     QList<LogField> f{{"venue", venue},
@@ -419,10 +354,25 @@ void ut_audit_outcome(const QString& venue, const QString& account_id, const QSt
     } else {
         f.append(LogField("reason", error));
         f.append(LogField("elapsed_ms", elapsed_ms));
-        LOG_AUDIT(kUtAudit, logf(ut_outcome_unknown(error) ? QStringLiteral("Order outcome unknown")
-                                                           : QStringLiteral("Order rejected"),
+        LOG_AUDIT(kUtAudit, logf(outcome_unknown(error) ? QStringLiteral("Order outcome unknown")
+                                                        : QStringLiteral("Order rejected"),
                                  f));
     }
+}
+
+void ut_record_latency(const BrokerAccount& account, const char* kind, const QString& symbol,
+                       const OrderPlaceResponse& result, qint64 elapsed_ms) {
+    LatencyTracker::OrderLatency timing;
+    timing.order_id = result.order_id;
+    timing.account_id = account.account_id;
+    timing.broker = account.broker_id;
+    timing.symbol = symbol;
+    timing.order_type = QString::fromLatin1(kind);
+    timing.broker_rtt_ms = static_cast<double>(elapsed_ms);
+    timing.total_ms = static_cast<double>(elapsed_ms);
+    timing.status = result.success ? QStringLiteral("SUCCESS") : QStringLiteral("FAILED");
+    timing.error = privacy::redact_text(result.error).left(300);
+    LatencyTracker::instance().record_entry(timing);
 }
 
 /// One live cancel / modify / bulk action: the request line, then its outcome.
@@ -431,17 +381,6 @@ void ut_audit_action(const char* sentence, const QString& venue, const QString& 
     QList<LogField> f{{"venue", venue}, {"account", ut_audit_account(account_id)}, {"mode", mode}};
     f.append(extra);
     LOG_AUDIT(kUtAudit, logf(QLatin1StringView(sentence), f));
-}
-
-/// Quantity / price of a modify request, whichever spelling the caller used.
-QList<LogField> ut_modify_fields(const QString& order_id, const QJsonObject& mods) {
-    QList<LogField> f{{"order_id", order_id}};
-    for (const char* k : {"quantity", "qty", "price", "trigger_price", "stop_price"}) {
-        const QJsonValue v = mods.value(QLatin1String(k));
-        if (!v.isUndefined() && !v.isNull())
-            f.append(LogField(k, v.toVariant().toString()));
-    }
-    return f;
 }
 
 // ── Approval gate (defence in depth; trading/OrderApprovalRule.h) ────────────
@@ -517,9 +456,9 @@ UtReduceOnlyCheck ut_check_reduce_only(const BrokerAccount& account, const Unifi
         const PtPosition* other_spelling = nullptr;
         const auto book = pt_get_positions(account.paper_portfolio_id); // {} when unreadable (logged)
         for (const auto& p : book) {
-            if (!(std::abs(p.quantity) > 0.0))
+            if (!(std::abs(p.quantity) > 0.0) || product_from_broker_str(p.product) != order.product_type)
                 continue;
-            // This order is booked under exactly its own symbol (place_paper_order_for_account)
+            // This order is booked under exactly its own symbol (send_to_simulator)
             // and the engine nets it only against the row stored under that symbol. A row the
             // close / flatten rule reaches in the other spelling ("NSE:X" for an order "X",
             // paper_book::symbol_matches) is NOT reduced by it — the order would open a second
@@ -648,6 +587,88 @@ std::optional<UnifiedOrderResponse> ut_approval_gate(const QString& account_id, 
 }
 } // namespace
 
+namespace {
+
+/// Why `order` must not go out, or nothing: validity, the workflow risk limits, the user's risk
+/// settings and the exchange's largest order. Refusals are audited here.
+/// While trading is locked, only what closes a position goes out to a broker. Every order passes this
+/// right before it goes: the lock also stops the rest of a split that is under way.
+QString ut_lock_objection(const QString& account_id, const UnifiedOrder& order) {
+    if (!ActionCenter::instance().trading_locked() || order_source_kind(order.source) == QLatin1String("exit_plan") ||
+        OrderValidator::closing_quantity(account_id, order) >= order.quantity - 1e-9)
+        return {};
+    return QStringLiteral("Trading is locked: only orders that close a position go out. Unlock it in the Action "
+                          "Center.");
+}
+
+/// Must the terminal see to the stop and target of this entry (ExitPlans)? Else the broker takes them.
+bool ut_needs_plan(const IBroker& broker, const UnifiedOrder& order) {
+    const bool stop = order.stop_loss > 0.0, target = order.take_profit > 0.0;
+    return (stop || target) &&
+           (order.trail > 0.0 || !entry_sl_tp_honoured(broker.profile(), order.product_type, stop, target));
+}
+
+/// What is wrong with the stop and target of an entry, or nothing.
+QString ut_protection_objection(const BrokerAccount& account, const UnifiedOrder& order) {
+    const IBroker* broker = ut_broker_for(account);
+    if (!broker || !(order.stop_loss > 0.0 || order.take_profit > 0.0))
+        return {};
+    if (ut_needs_plan(*broker, order) &&
+        OrderValidator::closing_quantity(account.account_id, order) >= order.quantity - 1e-9)
+        return QStringLiteral("This order closes a position, so there is nothing for its stop-loss and target to "
+                              "protect. Clear them, or change the ones of the position.");
+    // A market order fills at about the last price: with its stop on the wrong side of that it would be
+    // bought and sold again at once.
+    const double last = order.order_type == OrderType::Market ? ut_last_quote(account, order) : 0.0;
+    if (last > 0.0 && !exit_levels_fit(order.side, last, order.stop_loss, order.take_profit))
+        return QStringLiteral("The last price is %1: a %2 order needs its stop-loss %3 that and its target on the "
+                              "other side")
+            .arg(last)
+            .arg(QLatin1String(order.side == OrderSide::Buy ? "buy" : "sell"),
+                 QLatin1String(order.side == OrderSide::Buy ? "below" : "above"));
+    return {};
+}
+
+QString ut_objection(const BrokerAccount& account, const UnifiedOrder& order, bool broker_routed,
+                     bool check_freeze = true) {
+    const QString& mode = account.trading_mode;
+    const QString venue = broker_routed ? account.broker_id : QStringLiteral("paper");
+    if (const auto valid = OrderValidator::validate(order); !valid.valid) {
+        const QString why = "Validation failed: " + valid.errors.join("; ");
+        ut_audit_rejected(venue, account.account_id, mode, order, why);
+        return why;
+    }
+    if (const QString why = risk_block_reason(order.symbol, order.side, order.quantity, order.price,
+                                              mode == QLatin1String("paper"), order.exchange);
+        !why.isEmpty()) {
+        ut_audit_risk_rejected(account.account_id, mode, order.symbol, order.side, order.quantity, why);
+        return "Risk check failed: " + why;
+    }
+    if (const auto gate = OrderValidator::pre_trade_risk(account.account_id, order, broker_routed); !gate.valid)
+        return "Risk check failed: " + gate.errors.join("; "); // audited there
+    if (broker_routed) {
+        QString why = ut_lock_objection(account.account_id, order);
+        if (why.isEmpty())
+            why = ut_protection_objection(account, order);
+        if (!why.isEmpty()) {
+            ut_audit_rejected(venue, account.account_id, mode, order, why);
+            return why;
+        }
+    }
+    const double most = broker_routed && check_freeze ? UnifiedTrading::largest_order(order.symbol, order.exchange) : 0;
+    if (most > 0 && order.quantity > most + 1e-9) {
+        ut_audit_rejected(venue, account.account_id, mode, order,
+                          QStringLiteral("quantity above the exchange's limit of %1 for one order").arg(most));
+        return QStringLiteral("%1 takes at most %2 of %3 in one order: use a split order")
+            .arg(order.exchange)
+            .arg(most)
+            .arg(order.symbol);
+    }
+    return {};
+}
+
+} // namespace
+
 ApprovedOrderScope::ApprovedOrderScope() {
     ++ut_approved_depth;
 }
@@ -666,220 +687,7 @@ UnifiedTrading& UnifiedTrading::instance() {
 }
 
 // ============================================================================
-// Session Management
-// ============================================================================
-
-TradingSession UnifiedTrading::init_session(const QString& broker, const QString& mode,
-                                            const QString& paper_portfolio_id) {
-    QMutexLocker lock(&mutex_);
-
-    TradingSession session;
-    session.broker = broker;
-    session.mode = (mode == "live") ? "live" : "paper";
-    session.is_connected = false;
-
-    if (session.mode == "paper") {
-        if (!paper_portfolio_id.isEmpty()) {
-            session.paper_portfolio_id = paper_portfolio_id;
-        } else {
-            auto portfolio = pt_create_portfolio(broker + " Paper Trading", 1000000.0, ut_session_book_currency(broker),
-                                                 1.0, "cross", 0.0003);
-            session.paper_portfolio_id = portfolio.id;
-        }
-    }
-
-    session_ = session;
-    return session;
-}
-
-std::optional<TradingSession> UnifiedTrading::get_session() const {
-    QMutexLocker lock(&mutex_);
-    return session_;
-}
-
-TradingSession UnifiedTrading::switch_mode(const QString& mode) {
-    QMutexLocker lock(&mutex_);
-
-    if (!session_) {
-        session_ = TradingSession{};
-        session_->broker = "fyers";
-    }
-
-    session_->mode = (mode == "live") ? "live" : "paper";
-
-    if (session_->mode == "paper" && session_->paper_portfolio_id.isEmpty()) {
-        auto portfolio = pt_create_portfolio(session_->broker + " Paper Trading", 1000000.0,
-                                             ut_session_book_currency(session_->broker), 1.0, "cross", 0.0003);
-        session_->paper_portfolio_id = portfolio.id;
-    }
-
-    return *session_;
-}
-
-// ============================================================================
 // Order Routing
-// ============================================================================
-
-UnifiedOrderResponse UnifiedTrading::place_order(const UnifiedOrder& order) {
-    QMutexLocker lock(&mutex_);
-
-    if (!session_) {
-        return {false, "", "No active trading session. Call init_session first.", ""};
-    }
-
-    UnifiedOrder routed = order;
-    routed.source = ut_effective_source(order.source);
-    // No account on the legacy session path: an automated order cannot have its
-    // approval mode read here and is refused (OrderApprovalRule: REFUSE). An exit-kind
-    // order is not verified reduce-only here either (no account to read positions for).
-    if (auto gated = ut_approval_gate(
-            QString(), QStringLiteral("placeorder"), routed.source, session_->mode,
-            [&routed]() { return ActionCenter::serialize_unified_order(routed); },
-            []() {
-                return UtReduceOnlyCheck{approval_rule::ReduceOnly::Unknown,
-                                         QStringLiteral("no account (legacy session path): positions are not read")};
-            }))
-        return *gated;
-    stamp_client_order_id(routed);
-
-    if (session_->mode == "paper") {
-        return place_paper_order(*session_, routed);
-    }
-    return place_live_order(*session_, routed);
-}
-
-UnifiedOrderResponse UnifiedTrading::place_paper_order(const TradingSession& session, const UnifiedOrder& order) {
-    if (session.paper_portfolio_id.isEmpty()) {
-        ut_audit_rejected(QStringLiteral("paper"), QString(), QStringLiteral("paper"), order,
-                          QStringLiteral("No paper portfolio configured"));
-        return {false, "", "No paper portfolio configured", "paper"};
-    }
-
-    QString symbol = order.exchange.isEmpty() ? order.symbol : order.exchange + ":" + order.symbol;
-
-    QString side_str = order_side_str(order.side);
-    QString type_str = order_type_str(order.order_type);
-
-    // Fill/reference price = caller-supplied LTP (order.price). The old code used
-    // a hardcoded 1000.0 for market orders, fabricating P&L. Reject a market fill
-    // with no usable price instead, matching the account-based place_order path.
-    std::optional<double> price_opt;
-    if (order.price > 0)
-        price_opt = order.price;
-
-    std::optional<double> stop_opt;
-    if (order.stop_price > 0)
-        stop_opt = order.stop_price;
-
-    if (order.order_type == OrderType::Market && !price_opt) {
-        ut_audit_rejected(QStringLiteral("paper"), QString(), QStringLiteral("paper"), order,
-                          QStringLiteral("no live price for a market fill"));
-        return {false, "", "No live price yet for a market fill — wait for quotes to load", "paper"};
-    }
-
-    // Cash is booked in the paper book's currency at the per-symbol factor (1.0 until
-    // set): a symbol quoted in another currency needs a real rate first, never 1:1.
-    QString fx_reason;
-    if (!PaperMarkService::prepare_symbol_fx(session.paper_portfolio_id, symbol, order.exchange, &fx_reason))
-        return {false, "", fx_reason, "paper"}; // audited by PaperMarkService (missing rate)
-
-    try {
-        auto paper_order = pt_place_order(session.paper_portfolio_id, symbol, side_str, type_str, order.quantity,
-                                          price_opt, stop_opt, false, QString(), QString(), order.source);
-
-        if (order.order_type == OrderType::Market)
-            pt_fill_order(paper_order.id, *price_opt);
-
-        return {true, paper_order.id, "Paper order placed", "paper"};
-    } catch (const std::exception& e) {
-        // An engine refusal (margin, market hours) is already in the audit trail; this
-        // line adds where it came from and covers a failed fill.
-        LOG_WARN(kUtLog, logf("Paper order failed", {{"portfolio", log_mask(session.paper_portfolio_id)},
-                                                     {"symbol", symbol},
-                                                     {"side", side_str},
-                                                     {"qty", order.quantity},
-                                                     {"error", e.what()}}));
-        return {false, "", QString("Paper order failed: %1").arg(e.what()), "paper"};
-    }
-}
-
-UnifiedOrderResponse UnifiedTrading::place_live_order(const TradingSession& session, const UnifiedOrder& order) {
-    const QString live = QStringLiteral("live");
-    auto* broker = BrokerRegistry::instance().get(session.broker);
-    if (!broker) {
-        ut_audit_rejected(session.broker, QString(), live, order, QStringLiteral("broker not found"));
-        return {false, "", "Broker not found: " + session.broker, "live"};
-    }
-
-    auto creds = broker->load_credentials();
-    if (creds.access_token.isEmpty()) {
-        ut_audit_rejected(session.broker, QString(), live, order, QStringLiteral("no access token; not signed in"));
-        return {false, "", "No credentials for " + session.broker + ". Please authenticate.", "live"};
-    }
-
-    // Legacy session path bypasses the account-aware place_order, so it carries
-    // its own risk gate — this reaches a real broker.
-    const QString blocked = risk_block_reason(order.symbol, order.side, order.quantity, order.price, /*paper=*/false,
-                                              order.exchange);
-    if (!blocked.isEmpty()) {
-        ut_audit_risk_rejected(QString(), live, order.symbol, order.side, order.quantity, blocked);
-        return {false, "", "Risk check failed: " + blocked, "live"};
-    }
-    // No account id on the legacy path: user limits + sanity check without the
-    // per-account snapshot (unknown P&L fails a configured daily-loss limit closed).
-    // A refusal is audited by pre_trade_risk itself.
-    if (const auto gate = OrderValidator::pre_trade_risk(QString(), order, /*broker_routed=*/true); !gate.valid)
-        return {false, "", "Risk check failed: " + gate.errors.join("; "), "live"};
-
-    rate_limit_broker(session.broker);
-    ut_audit_submitted(session.broker, QString(), live, order);
-    QElapsedTimer sent;
-    sent.start();
-    auto result = broker->place_order(creds, order);
-    ut_audit_outcome(session.broker, QString(), live, order, result.success, result.order_id, result.error,
-                     sent.elapsed());
-    return {result.success, result.order_id, result.error, "live"};
-}
-
-UnifiedOrderResponse UnifiedTrading::cancel_order(const QString& order_id) {
-    QMutexLocker lock(&mutex_);
-
-    if (!session_) {
-        return {false, "", "No active trading session", ""};
-    }
-
-    if (session_->mode == "paper") {
-        try {
-            pt_cancel_order(order_id);
-            return {true, order_id, "Paper order cancelled", "paper"};
-        } catch (const std::exception& e) {
-            LOG_WARN(kUtLog, logf("Paper order cancel failed", {{"order_id", order_id}, {"error", e.what()}}));
-            return {false, "", QString("Cancel failed: %1").arg(e.what()), "paper"};
-        }
-    }
-
-    const QString live = QStringLiteral("live");
-    auto* broker = BrokerRegistry::instance().get(session_->broker);
-    if (!broker) {
-        ut_audit_action("Order cancel rejected", session_->broker, QString(), live,
-                        {{"order_id", order_id}, {"reason", "broker not found"}});
-        return {false, "", "Broker not found", "live"};
-    }
-
-    auto creds = broker->load_credentials();
-    rate_limit_broker(session_->broker);
-    ut_audit_action("Order cancel requested", session_->broker, QString(), live, {{"order_id", order_id}});
-    auto result = broker->cancel_order(creds, order_id);
-    if (result.success)
-        ut_audit_action("Order cancelled", session_->broker, QString(), live, {{"order_id", order_id}});
-    else
-        ut_audit_action(ut_outcome_unknown(result.error) ? "Order cancel outcome unknown" : "Order cancel rejected",
-                        session_->broker, QString(), live, {{"order_id", order_id}, {"reason", result.error}});
-    return {result.success, order_id, result.error, "live"};
-}
-
-// ============================================================================
-// Account-Aware Order Routing (new multi-account API)
 // ============================================================================
 
 bool UnifiedTrading::uses_native_paper(const QString& account_id) const {
@@ -907,109 +715,89 @@ UnifiedOrderResponse UnifiedTrading::place_order(const QString& account_id, cons
             [&order]() { return ActionCenter::serialize_unified_order(order); },
             [&account, &order]() { return ut_check_reduce_only(account, order); }))
         return *gated;
-    // Venue of the audit lines: the local simulator is "paper", anything else the broker.
-    const auto audit_venue = [&account](bool local) {
-        return local ? QStringLiteral("paper") : account.broker_id;
-    };
+    // What a person sends goes out in as many orders as the exchange needs. An automation follows one
+    // order by its number: it is told, and cuts it up itself.
+    const bool broker_routed = !local_paper(account);
+    const double most = broker_routed && order_source_kind(order.source) == QLatin1String("ticket")
+                            ? largest_order(order.symbol, order.exchange)
+                            : 0;
+    if (const QString why = ut_objection(account, order, broker_routed, most <= 0); !why.isEmpty())
+        return {false, "", why, account.trading_mode};
+    const QVector<double> pieces = order_pieces(order.quantity, most);
+    return pieces.size() == 1 ? send(account, order) : send_in_pieces(account, order, pieces);
+}
 
-    // Pre-flight validation (Phase 3 §9).
-    auto vr = OrderValidator::validate(order);
-    if (!vr.valid) {
-        const QString err = vr.errors.join("; ");
-        ut_audit_rejected(audit_venue(account.trading_mode == "paper"), account_id, account.trading_mode, order,
-                          "Validation failed: " + err);
-        publish(OrderFailedEvent{account_id, "PLACE", order.symbol, err, account.trading_mode});
-        return {false, "", "Validation failed: " + err, account.trading_mode};
+double UnifiedTrading::largest_order(const QString& symbol, const QString& exchange) {
+    static const QSet<QString> kInUnits{"NSE", "BSE", "NFO", "BFO"}; // elsewhere the lists count lots, or grams
+    if (!kInUnits.contains(exchange))
+        return 0;
+    const auto listing = InstrumentService::instance().find_in_any_list(symbol, exchange);
+    if (!listing)
+        return 0;
+    const int limit =
+        listing->freeze_quantity > 0 ? listing->freeze_quantity : qty_freeze_limit(listing->name, exchange);
+    return limit_in_lots(limit, listing->lot_size);
+}
+
+UnifiedOrderResponse UnifiedTrading::send_in_pieces(const BrokerAccount& account, const UnifiedOrder& order,
+                                                    const QVector<double>& pieces) {
+    UnifiedOrderResponse all{true, {}, {}, account.trading_mode};
+    double sent = 0;
+    int count = 0;
+    double closes = OrderValidator::closing_quantity(account.account_id, order); // of the whole: once
+    for (const double quantity : pieces) {
+        UnifiedOrder piece = order;
+        piece.quantity = quantity;
+        piece.client_order_id.clear(); // with the same reference the broker would take it for a copy
+        const double part = std::min(closes, quantity);
+        closes -= part;
+        const auto answer = send(account, piece, part);
+        if (!answer.success) {
+            all.success = false;
+            all.message = QStringLiteral("Only %1 of %2 went out, in %3 orders. The next one: %4")
+                              .arg(sent)
+                              .arg(order.quantity)
+                              .arg(count)
+                              .arg(answer.message);
+            return all;
+        }
+        if (all.order_id.isEmpty())
+            all.order_id = answer.order_id;
+        if (!answer.message.isEmpty())
+            all.message = answer.message + QLatin1Char(' ');
+        sent += quantity;
+        ++count;
     }
+    all.message += QStringLiteral("Sent as %1 orders: %2 takes at most %3 in one.")
+                       .arg(count)
+                       .arg(order.exchange)
+                       .arg(pieces.first());
+    return all;
+}
 
-    // Risk limits. This is the terminal's single order choke point — every
-    // broadcast, approval and workflow order funnels through here — so the gate
-    // lives here rather than in each caller. Defaults are wide open (see
-    // RiskLimits), so nothing that works today starts failing; a rejection only
-    // happens when an operator has actually configured a limit, and is logged so
-    // they can see which one bit.
-    const QString risk_err =
-        risk_block_reason(order.symbol, order.side, order.quantity, order.price, account.trading_mode == "paper",
-                          order.exchange);
-    if (!risk_err.isEmpty()) {
-        ut_audit_risk_rejected(account_id, account.trading_mode, order.symbol, order.side, order.quantity, risk_err);
-        publish(OrderFailedEvent{account_id, "PLACE", order.symbol, risk_err, account.trading_mode});
-        return {false, "", "Risk check failed: " + risk_err, account.trading_mode};
-    }
-
-    // Settings-driven pre-trade gate (OrderValidator): user risk limits + the
-    // absurd-order sanity check. Same choke point, so it covers the order ticket,
-    // broadcasts, approvals, MCP tools, workflows, algos and the F&O screen.
-    // A refusal is audited by pre_trade_risk itself.
-    const bool is_local_paper = local_paper(account);
-    const auto gate = OrderValidator::pre_trade_risk(account_id, order, /*broker_routed=*/!is_local_paper);
-    if (!gate.valid) {
-        const QString err = gate.errors.join("; ");
-        publish(OrderFailedEvent{account_id, "PLACE", order.symbol, err, account.trading_mode});
-        return {false, "", "Risk check failed: " + err, account.trading_mode};
-    }
-
-    // Quantity freeze check (Phase 3 §17). Exchanges cap the max quantity per
-    // single order (e.g. NSE NIFTY futures = 1800). place_order is synchronous;
-    // an auto-split is inherently async (place_split_orders runs on a worker
-    // thread with a callback). To keep place_order's sync contract, we REJECT
-    // over-limit orders here with an actionable message rather than silently
-    // turning into an async split. Callers that want the split should use
-    // place_order_auto_split() instead.
-    const int freeze = qty_freeze_limit(order.symbol, order.exchange);
-    if (freeze > 0 && order.quantity > freeze) {
-        const QString err = QString("Quantity %1 exceeds freeze limit %2 for %3 on %4 — "
-                                    "use Split Order (split size %2) or place_order_auto_split().")
-                                .arg(static_cast<qint64>(order.quantity))
-                                .arg(freeze)
-                                .arg(order.symbol, order.exchange);
-        ut_audit_rejected(audit_venue(is_local_paper), account_id, account.trading_mode, order,
-                          QStringLiteral("quantity above the exchange freeze limit %1").arg(freeze));
-        publish(OrderFailedEvent{account_id, "PLACE", order.symbol, err, account.trading_mode});
-        return {false, "", err, account.trading_mode};
-    }
-
-    // Stamp the idempotency reference here — this is the terminal's single order
-    // choke point, so every routed order carries one exactly once. Re-submitting
-    // the same UnifiedOrder (a retry after an 8 s BrokerHttp timeout) keeps the
-    // original reference; a freshly built order gets a new one.
+UnifiedOrderResponse UnifiedTrading::send(const BrokerAccount& account, const UnifiedOrder& order,
+                                          std::optional<double> closes) {
+    // One reference per order, given here: sent again after a timeout it is still the same order, so
+    // the broker refuses the copy instead of opening a second position.
     UnifiedOrder routed = order;
     stamp_client_order_id(routed);
-
-    // A local-paper MARKET order fills at a price the caller must supply (order.price =
-    // LTP). The order ticket does; the BROKERS multi-select / ALL broadcast and Semi-Auto
-    // approvals send price 0, so every paper target of those failed with "No live price"
-    // however long the user waited. Backfill from this account's live quote — the same
-    // source the basket path uses. Broker-routed orders are never touched.
-    if (is_local_paper && routed.order_type == OrderType::Market && !(routed.price > 0.0)) {
-        const double ltp = ut_paper_market_ltp(account_id, account.broker_id, routed.symbol);
-        if (ltp > 0.0)
-            routed.price = ltp;
-    }
-
-    // PAPER mode normally means the local simulator; for a broker with a verified native
-    // paper venue it means that venue, reached through the same adapter as a live order
-    // (the mode tag stays "paper"). See native_paper_venue().
-    UnifiedOrderResponse resp = is_local_paper ? place_paper_order_for_account(account_id, routed)
-                                               : place_live_order_for_account(account_id, routed);
-
-    if (resp.success) {
-        publish(OrderPlacedEvent{account_id, resp.order_id, order.symbol, order.exchange, order.side, order.quantity,
-                                 "PLACE", account.trading_mode});
-    } else {
-        publish(OrderFailedEvent{account_id, "PLACE", order.symbol, resp.message, account.trading_mode});
-    }
-    return resp;
+    // PAPER normally means the local simulator; for a broker with a verified paper venue of its own
+    // (native_paper_venue) it means that venue, through the same adapter as a live order.
+    const auto answer =
+        local_paper(account) ? send_to_simulator(account, routed) : send_to_broker(account, routed, closes);
+    publish_orders_sent(account.account_id);
+    return answer;
 }
 
 UnifiedOrderResponse UnifiedTrading::cancel_order(const QString& account_id, const QString& order_id) {
-    auto account = AccountManager::instance().get_account(account_id);
+    const auto account = AccountManager::instance().get_account(account_id);
     if (account.account_id.isEmpty())
         return {false, "", "Account not found: " + account_id, ""};
 
     if (local_paper(account)) {
         try {
             pt_cancel_order(order_id);
+            publish_orders_sent(account_id);
             return {true, order_id, "Paper order cancelled", "paper"};
         } catch (const std::exception& e) {
             LOG_WARN(kUtLog, logf("Paper order cancel failed", {{"account", ut_audit_account(account_id)},
@@ -1020,280 +808,462 @@ UnifiedOrderResponse UnifiedTrading::cancel_order(const QString& account_id, con
     }
 
     const QString mode = broker_mode_tag(account);
-    auto* broker = ut_broker_for(account);
-    if (!broker) {
-        ut_audit_action("Order cancel rejected", account.broker_id, account_id, mode,
-                        {{"order_id", order_id}, {"reason", "broker not found"}});
-        return {false, "", "Broker not found: " + account.broker_id, broker_mode_tag(account)};
+    const UtBrokerCall call = ut_broker_call(account);
+    ApiResponse<QJsonObject> result{false, std::nullopt, call.refusal};
+    if (call.refusal.isEmpty()) {
+        rate_limit_broker(account.broker_id);
+        ut_audit_action("Order cancel requested", account.broker_id, account_id, mode, {{"order_id", order_id}});
+        result = call.broker->cancel_order(call.creds, order_id);
+        publish_orders_sent(account_id);
     }
-
-    auto creds = AccountManager::instance().load_credentials(account_id);
-    if (const QString refusal = paper_venue_refusal(account, *broker, creds); !refusal.isEmpty()) {
-        ut_audit_action("Order cancel rejected", account.broker_id, account_id, mode,
-                        {{"order_id", order_id}, {"reason", refusal}});
-        return {false, order_id, refusal, "paper"};
-    }
-    rate_limit_broker(account.broker_id);
-    ut_audit_action("Order cancel requested", account.broker_id, account_id, mode, {{"order_id", order_id}});
-    auto result = broker->cancel_order(creds, order_id);
     if (result.success)
         ut_audit_action("Order cancelled", account.broker_id, account_id, mode, {{"order_id", order_id}});
     else
-        ut_audit_action(ut_outcome_unknown(result.error) ? "Order cancel outcome unknown" : "Order cancel rejected",
+        ut_audit_action(outcome_unknown(result.error) ? "Order cancel outcome unknown" : "Order cancel rejected",
                         account.broker_id, account_id, mode, {{"order_id", order_id}, {"reason", result.error}});
-    return {result.success, order_id, result.error, broker_mode_tag(account)};
+    return {result.success, order_id, result.error, mode};
 }
 
-UnifiedOrderResponse UnifiedTrading::modify_order(const QString& account_id, const QString& order_id,
-                                                  const QJsonObject& modifications) {
-    auto account = AccountManager::instance().get_account(account_id);
+UnifiedOrderResponse UnifiedTrading::change_order(const QString& account_id, const QString& order_id,
+                                                  const OrderEdit& edit) {
+    const auto account = AccountManager::instance().get_account(account_id);
     if (account.account_id.isEmpty())
-        return {false, "", "Account not found: " + account_id, ""};
+        return {false, order_id, "Account not found: " + account_id, ""};
+    const bool paper = local_paper(account);
+    const QString venue = paper ? QStringLiteral("paper") : account.broker_id;
+    const QString mode = paper ? QStringLiteral("paper") : broker_mode_tag(account);
 
-    if (local_paper(account)) {
-        namespace mf = fincept::trading::modify_fields;
+    QList<LogField> fields{{"order_id", order_id}};
+    if (edit.type)
+        fields.append(LogField("type", order_type_str(*edit.type)));
+    if (edit.quantity)
+        fields.append(LogField("qty", *edit.quantity));
+    if (edit.price)
+        fields.append(LogField("price", *edit.price));
+    if (edit.stop_price)
+        fields.append(LogField("trigger", *edit.stop_price));
+    if (!edit.source.isEmpty())
+        fields.append(LogField("source", edit.source));
+    const auto refused = [&](const QString& reason) -> UnifiedOrderResponse {
+        ut_audit_action("Order modify rejected", venue, account_id, mode, fields + QList<LogField>{{"reason", reason}});
+        return {false, order_id, reason, mode};
+    };
+    for (const auto& number : {edit.quantity, edit.price, edit.stop_price}) {
+        if (number && (!std::isfinite(*number) || *number < 0.0))
+            return refused(QStringLiteral("Invalid quantity or price"));
+    }
+    if (!edit.type && !edit.quantity && !edit.price && !edit.stop_price)
+        return refused(QStringLiteral("Nothing to change"));
 
-        const auto reject_paper_modify = [&](const QString& reason, const QString& resp_msg) {
-            auto f = ut_modify_fields(order_id, modifications);
-            f.append(LogField("reason", reason));
-            ut_audit_action("Order modify rejected", QStringLiteral("paper"), account_id, QStringLiteral("paper"), f);
-            return UnifiedOrderResponse{false, order_id, resp_msg, QStringLiteral("paper")};
-        };
-
-        if (account.paper_portfolio_id.isEmpty())
-            return reject_paper_modify(QStringLiteral("no paper portfolio for this account"),
-                                       QStringLiteral("No paper portfolio for this account"));
-
-        // Scope modifies to this account's own paper portfolio.
-        bool owned = false;
-        PtOrder existing;
-        for (const auto& po : pt_get_orders(account.paper_portfolio_id)) {
-            if (po.id == order_id) {
-                existing = po;
-                owned = true;
-                break;
-            }
-        }
-        if (!owned)
-            return reject_paper_modify(QStringLiteral("order not found in this paper account"),
-                                       QStringLiteral("Paper order not found: ") + order_id);
-        if (existing.status != QLatin1String("pending"))
-            return reject_paper_modify(QStringLiteral("order is no longer resting"),
-                                       QStringLiteral("This order is no longer resting and cannot be modified"));
-
-        auto read_opt_number = [&](mf::KeySet keys, double* out) -> bool {
-            *out = 0.0;
-            const QJsonValue v = mf::first_present(modifications, keys);
-            if (v.isUndefined())
-                return true;
-            bool ok = false;
-            const double d = v.toVariant().toDouble(&ok);
-            if (!ok || !std::isfinite(d) || d < 0.0)
-                return false;
-            *out = d;
-            return true;
-        };
-
-        double new_qty = 0.0;
-        double new_price = 0.0;
-        double new_stop = 0.0;
-        if (!read_opt_number(mf::kQuantity, &new_qty) || !read_opt_number(mf::kPrice, &new_price) ||
-            !read_opt_number(mf::kTrigger, &new_stop)) {
-            return reject_paper_modify(QStringLiteral("invalid quantity or price"),
-                                       QStringLiteral("Invalid quantity or price"));
-        }
-        if (new_qty <= 0.0 && new_price <= 0.0 && new_stop <= 0.0) {
-            return reject_paper_modify(QStringLiteral("no quantity, price, or trigger modification provided"),
-                                       QStringLiteral("No quantity, price, or trigger modification provided"));
-        }
-
-        // Ensure cross-currency FX factor is ready before pt_modify_order cancels and re-places.
+    if (paper) {
+        const auto orders = pt_get_orders(account.paper_portfolio_id);
+        const auto now =
+            std::find_if(orders.cbegin(), orders.cend(), [&](const PtOrder& o) { return o.id == order_id; });
+        if (now == orders.cend())
+            return refused(QStringLiteral("Paper order not found: ") + order_id);
         QString fx_reason;
-        if (!PaperMarkService::prepare_symbol_fx(account.paper_portfolio_id, existing.symbol, existing.exchange,
-                                                 &fx_reason)) {
-            return reject_paper_modify(fx_reason, fx_reason);
-        }
-
-        ut_audit_action("Order modify requested", QStringLiteral("paper"), account_id, QStringLiteral("paper"),
-                        ut_modify_fields(order_id, modifications));
-        try {
-            const PtOrder repl = pt_modify_order(order_id, new_qty, new_price, new_stop);
-            auto f = ut_modify_fields(order_id, modifications);
-            f.append(LogField("new_order_id", repl.id));
-            ut_audit_action("Order modified", QStringLiteral("paper"), account_id, QStringLiteral("paper"), f);
-            return {true, repl.id, QStringLiteral("Paper order modified"), QStringLiteral("paper")};
+        if (!PaperMarkService::prepare_symbol_fx(account.paper_portfolio_id, now->symbol, now->exchange, &fx_reason))
+            return refused(fx_reason);
+        ut_audit_action("Order modify requested", venue, account_id, mode, fields);
+        try { // audited by the paper engine from here
+            const PtOrder changed =
+                pt_modify_order(order_id, edit.quantity.value_or(0.0), edit.price.value_or(0.0),
+                                edit.stop_price.value_or(0.0), edit.type ? order_type_str(*edit.type) : "");
+            return {true, changed.id, {}, mode};
         } catch (const std::exception& e) {
-            const QString reason = QString::fromUtf8(e.what());
-            return reject_paper_modify(reason, QStringLiteral("Modify failed: ") + reason);
+            return {false, order_id, QString::fromUtf8(e.what()), mode};
         }
     }
 
-    const QString mode = broker_mode_tag(account);
-    auto* broker = ut_broker_for(account);
-    if (!broker) {
-        auto f = ut_modify_fields(order_id, modifications);
-        f.append(LogField("reason", "broker not found"));
-        ut_audit_action("Order modify rejected", account.broker_id, account_id, mode, f);
-        return {false, "", "Broker not found: " + account.broker_id, broker_mode_tag(account)};
-    }
+    const UtBrokerCall call = ut_broker_call(account);
+    if (!call.refusal.isEmpty())
+        return refused(call.refusal);
+    // Many brokers replace the whole order: they need the parts that stay as well, and those come
+    // from the broker's own book, never from a default.
+    const QString broker_name = QString::fromLatin1(call.broker->name());
+    const auto book = call.broker->get_orders(call.creds);
+    if (!book.success || !book.data)
+        return refused(
+            QStringLiteral("Order %1 was not changed: %2's order book could not be read (%3)")
+                .arg(order_id, broker_name, book.error.isEmpty() ? QStringLiteral("no detail") : book.error));
+    const auto resting = std::find_if(book.data->cbegin(), book.data->cend(), [&](const BrokerOrderInfo& o) {
+        return o.order_id == order_id || (!o.exchange_order_id.isEmpty() && o.exchange_order_id == order_id);
+    });
+    if (resting == book.data->cend())
+        return refused(QStringLiteral("Order %1 is not in %2's order book any more").arg(order_id, broker_name));
+    if (order_is_done(resting->status))
+        return refused(
+            QStringLiteral("Order %1 cannot be changed: it is %2").arg(order_id, order_state(resting->status)));
 
-    auto creds = AccountManager::instance().load_credentials(account_id);
-    if (const QString refusal = paper_venue_refusal(account, *broker, creds); !refusal.isEmpty()) {
-        auto f = ut_modify_fields(order_id, modifications);
-        f.append(LogField("reason", refusal));
-        ut_audit_action("Order modify rejected", account.broker_id, account_id, mode, f);
-        return {false, order_id, refusal, "paper"};
-    }
+    OrderChange change;
+    change.now = *resting;
+    const auto type = edit.type ? edit.type : order_type_from_str(resting->order_type);
+    if (!type)
+        return refused(QStringLiteral("Order %1 is of a type (%2) that cannot be changed here")
+                           .arg(order_id, resting->order_type));
+    change.type = *type;
+    change.quantity = edit.quantity.value_or(resting->quantity);
+    const bool has_limit = change.type == OrderType::Limit || change.type == OrderType::StopLossLimit;
+    const bool has_stop = change.type == OrderType::StopLoss || change.type == OrderType::StopLossLimit;
+    if (has_limit)
+        change.price = edit.price.value_or(resting->price);
+    if (has_stop)
+        change.stop_price = edit.stop_price.value_or(resting->trigger_price);
+    if (change.quantity <= resting->filled_qty)
+        return refused(QStringLiteral("%1 of this order has filled already: the new quantity must be larger")
+                           .arg(resting->filled_qty));
 
-    // Hydrate side/symbol/exchange/product/order_type from the resting order
-    // before dispatching. Several brokers replace the whole order on modify, so
-    // a map carrying only {quantity, price} either gets rejected (Kotak,
-    // Tradejini) or silently rewrites the fields the caller never touched
-    // (IIFL's MIS/MARKET defaults, AliceBlue's LIMIT default).
-    //
-    // This costs one extra broker round trip per modify. Both call sites
-    // (EquityTradingScreen::async_modify_order, the workflow modify-order node)
-    // already run under QtConcurrent::run, so it never blocks the GUI thread.
-    QJsonObject mods = modifications;
-    const QString hydrate_err = hydrate_modify_fields(*broker, creds, order_id, mods);
-    if (!hydrate_err.isEmpty()) {
-        auto f = ut_modify_fields(order_id, modifications);
-        f.append(LogField("reason", hydrate_err));
-        ut_audit_action("Order modify rejected", account.broker_id, account_id, mode, f);
-        return {false, order_id, hydrate_err, broker_mode_tag(account)};
-    }
+    // What is still open must pass the same checks as a new order of that size.
+    UnifiedOrder open;
+    open.symbol = resting->symbol;
+    open.exchange = resting->exchange;
+    open.side = order_side_from_str(resting->side).value_or(OrderSide::Buy);
+    open.order_type = change.type;
+    open.quantity = change.quantity - resting->filled_qty;
+    open.price = change.price;
+    open.stop_price = change.stop_price;
+    open.product_type = call.broker->product_from_wire(resting->product_type);
+    open.source = ut_effective_source(edit.source);
+    if (const auto valid = OrderValidator::validate(open); !valid.valid)
+        return refused(valid.errors.join("; "));
+    if (const auto gate = OrderValidator::pre_trade_risk(account_id, open, /*broker_routed=*/true); !gate.valid)
+        return refused("Risk check failed: " + gate.errors.join("; "));
+    if (const QString why = ut_lock_objection(account_id, open); !why.isEmpty())
+        return refused(why);
 
     rate_limit_broker(account.broker_id);
-    ut_audit_action("Order modify requested", account.broker_id, account_id, mode,
-                    ut_modify_fields(order_id, modifications));
-    auto result = broker->modify_order(creds, order_id, mods);
-    {
-        auto f = ut_modify_fields(order_id, modifications);
-        if (!result.success)
-            f.append(LogField("reason", result.error));
-        ut_audit_action(result.success                        ? "Order modified"
-                        : ut_outcome_unknown(result.error) ? "Order modify outcome unknown"
-                                                           : "Order modify rejected",
-                        account.broker_id, account_id, mode, f);
-    }
-    return {result.success, order_id, result.error, broker_mode_tag(account)};
+    ut_audit_action("Order modify requested", venue, account_id, mode, fields);
+    QElapsedTimer sent;
+    sent.start();
+    const auto result = call.broker->change_order(call.creds, change);
+    ut_record_latency(account, "MODIFY", open.symbol, result, sent.elapsed());
+    if (!result.success)
+        fields.append(LogField("reason", result.error));
+    ut_audit_action(result.success                  ? "Order modified"
+                    : outcome_unknown(result.error) ? "Order modify outcome unknown"
+                                                    : "Order modify rejected",
+                    venue, account_id, mode, fields);
+    const QString id_now = result.success && !result.order_id.isEmpty() ? result.order_id : order_id;
+    ExitPlans::instance().order_replaced(account_id, order_id, id_now); // its stop waits for the new one
+    publish_orders_sent(account_id);
+    return {result.success, id_now, result.success ? result.note : result.error, mode};
 }
 
-UnifiedOrderResponse UnifiedTrading::place_paper_order_for_account(const QString& account_id,
-                                                                   const UnifiedOrder& order) {
-    auto account = AccountManager::instance().get_account(account_id);
+// ============================================================================
+// Trigger orders (GTT)
+// ============================================================================
+
+namespace {
+
+QList<LogField> ut_gtt_fields(const GttOrder& order, const QString& source) {
+    QList<LogField> f{{"symbol", order.symbol},
+                      {"exchange", order.exchange},
+                      {"type", order.type == GttOrderType::OCO ? "gtt_oco" : "gtt"}};
+    for (const GttTrigger& leg : order.triggers) {
+        f.append(LogField("side", order_side_str(leg.side)));
+        f.append(LogField("qty", leg.quantity));
+        f.append(LogField("trigger", leg.trigger_price));
+        f.append(LogField("price", leg.limit_price));
+    }
+    if (!source.isEmpty())
+        f.append(LogField("source", source));
+    return f;
+}
+
+/// Every leg passes the checks of an order; the reason why not, or nothing.
+QString ut_gtt_objection(const QString& account_id, const GttOrder& order, const QString& source, bool broker_routed) {
+    if (order.triggers.size() != (order.type == GttOrderType::OCO ? 2 : 1))
+        return QStringLiteral("A trigger order needs one trigger, or two of which one cancels the other");
+    for (const GttTrigger& leg : order.triggers) {
+        UnifiedOrder as_order;
+        as_order.symbol = order.symbol;
+        as_order.exchange = order.exchange;
+        as_order.side = leg.side;
+        as_order.quantity = leg.quantity;
+        as_order.product_type = leg.product;
+        as_order.order_type = leg.limit_price > 0.0 ? OrderType::StopLossLimit : OrderType::StopLoss;
+        as_order.price = leg.limit_price;
+        as_order.stop_price = leg.trigger_price;
+        as_order.source = source;
+        if (const auto valid = OrderValidator::validate(as_order); !valid.valid)
+            return valid.errors.join("; ");
+        if (const auto gate = OrderValidator::pre_trade_risk(account_id, as_order, broker_routed); !gate.valid)
+            return "Risk check failed: " + gate.errors.join("; ");
+        if (const QString why = broker_routed ? ut_lock_objection(account_id, as_order) : QString(); !why.isEmpty())
+            return why;
+    }
+    return {};
+}
+
+} // namespace
+
+GttPlaceResponse UnifiedTrading::place_gtt(const QString& account_id, const GttOrder& order, const QString& source_in) {
+    const QString source = ut_effective_source(source_in);
+    const auto account = AccountManager::instance().get_account(account_id);
+    if (account.account_id.isEmpty())
+        return {false, {}, "Account not found: " + account_id};
+    if (auto gated = ut_approval_gate(account_id, QStringLiteral("placegttorder"), source, account.trading_mode,
+                                      [&]() { return ActionCenter::serialize_gtt_order(order, source); }))
+        return {false, {}, gated->message};
+
+    const bool paper = local_paper(account);
+    const QString venue = paper ? QStringLiteral("paper") : account.broker_id;
+    const QString mode = paper ? QStringLiteral("paper") : broker_mode_tag(account);
+    const QList<LogField> fields = ut_gtt_fields(order, source);
+    const auto refused = [&](const QString& reason) -> GttPlaceResponse {
+        ut_audit_action("Order rejected", venue, account_id, mode, fields + QList<LogField>{{"reason", reason}});
+        return {false, {}, reason};
+    };
+    if (const QString why = ut_gtt_objection(account_id, order, source, !paper); !why.isEmpty())
+        return refused(why);
+    if (paper) {
+        QString fx_reason;
+        if (!PaperMarkService::prepare_symbol_fx(account.paper_portfolio_id, order.symbol, order.exchange, &fx_reason))
+            return refused(fx_reason);
+        const auto placed = pt_gtt_place(account.paper_portfolio_id, order); // audited there
+        if (placed.success)                                                  // so that its symbol is priced from now on
+            QMetaObject::invokeMethod(&PaperMarkService::instance(), &PaperMarkService::resync, Qt::QueuedConnection);
+        return placed;
+    }
+    const UtBrokerCall call = ut_broker_call(account);
+    if (!call.refusal.isEmpty())
+        return refused(call.refusal);
+    rate_limit_broker(account.broker_id);
+    ut_audit_action("Order submitted", venue, account_id, mode, fields);
+    const auto result = call.broker->gtt_place(call.creds, order);
+    ut_audit_action(result.success                  ? "Order accepted"
+                    : outcome_unknown(result.error) ? "Order outcome unknown"
+                                                    : "Order rejected",
+                    venue, account_id, mode,
+                    fields + QList<LogField>{result.success ? LogField("order_id", result.gtt_id)
+                                                            : LogField("reason", result.error)});
+    return result;
+}
+
+ApiResponse<GttOrder> UnifiedTrading::modify_gtt(const QString& account_id, const QString& gtt_id,
+                                                 const GttOrder& order, const QString& source_in) {
+    const auto account = AccountManager::instance().get_account(account_id);
+    if (account.account_id.isEmpty())
+        return {false, std::nullopt, "Account not found: " + account_id};
+    const bool paper = local_paper(account);
+    const QString venue = paper ? QStringLiteral("paper") : account.broker_id;
+    const QString mode = paper ? QStringLiteral("paper") : broker_mode_tag(account);
+    const QString source = ut_effective_source(source_in);
+    const QList<LogField> fields = QList<LogField>{{"order_id", gtt_id}} + ut_gtt_fields(order, source);
+    const auto refused = [&](const QString& reason) -> ApiResponse<GttOrder> {
+        ut_audit_action("Order modify rejected", venue, account_id, mode, fields + QList<LogField>{{"reason", reason}});
+        return {false, std::nullopt, reason};
+    };
+    if (const QString why = ut_gtt_objection(account_id, order, source, !paper); !why.isEmpty())
+        return refused(why);
+    if (paper) {
+        try {
+            return {true, pt_gtt_modify(account.paper_portfolio_id, gtt_id, order), {}};
+        } catch (const std::exception& e) {
+            return refused(QString::fromUtf8(e.what()));
+        }
+    }
+    const UtBrokerCall call = ut_broker_call(account);
+    if (!call.refusal.isEmpty())
+        return refused(call.refusal);
+    rate_limit_broker(account.broker_id);
+    ut_audit_action("Order modify requested", venue, account_id, mode, fields);
+    auto result = call.broker->gtt_modify(call.creds, gtt_id, order);
+    if (!result.success)
+        return refused(result.error);
+    ut_audit_action("Order modified", venue, account_id, mode, fields);
+    return result;
+}
+
+ApiResponse<QJsonObject> UnifiedTrading::cancel_gtt(const QString& account_id, const QString& gtt_id) {
+    const auto account = AccountManager::instance().get_account(account_id);
+    if (account.account_id.isEmpty())
+        return {false, std::nullopt, "Account not found: " + account_id};
+    if (local_paper(account)) {
+        try {
+            pt_gtt_cancel(account.paper_portfolio_id, gtt_id);
+            return {true, QJsonObject{}, {}};
+        } catch (const std::exception& e) {
+            return {false, std::nullopt, QString::fromUtf8(e.what())};
+        }
+    }
+    const QString mode = broker_mode_tag(account);
+    const UtBrokerCall call = ut_broker_call(account);
+    const QList<LogField> fields{{"order_id", gtt_id}, {"type", "gtt"}};
+    ApiResponse<QJsonObject> result{false, std::nullopt, call.refusal};
+    if (call.refusal.isEmpty()) {
+        rate_limit_broker(account.broker_id);
+        ut_audit_action("Order cancel requested", account.broker_id, account_id, mode, fields);
+        result = call.broker->gtt_cancel(call.creds, gtt_id);
+    }
+    ut_audit_action(result.success                  ? "Order cancelled"
+                    : outcome_unknown(result.error) ? "Order cancel outcome unknown"
+                                                    : "Order cancel rejected",
+                    account.broker_id, account_id, mode,
+                    result.success ? fields : fields + QList<LogField>{{"reason", result.error}});
+    return result;
+}
+
+ApiResponse<QVector<BrokerOrderInfo>> UnifiedTrading::order_book(const QString& account_id) {
+    const UtBrokerCall call = ut_broker_call(AccountManager::instance().get_account(account_id));
+    if (!call.refusal.isEmpty())
+        return {false, std::nullopt, call.refusal};
+    return call.broker->get_orders(call.creds);
+}
+
+ApiResponse<double> UnifiedTrading::quantity_held(const QString& account_id, const QString& symbol,
+                                                  const QString& exchange, const QString& product) {
+    const UtBrokerCall call = ut_broker_call(AccountManager::instance().get_account(account_id));
+    if (!call.refusal.isEmpty())
+        return {false, std::nullopt, call.refusal};
+    const auto positions = call.broker->get_positions(call.creds);
+    if (!positions.success || !positions.data)
+        return {false, std::nullopt, positions.error};
+    double held = 0;
+    for (const BrokerPosition& p : *positions.data) {
+        // A share is the same on either exchange, as among the holdings below.
+        const bool same_place = ut_same_place(p.exchange, exchange) || product_is_delivery(product);
+        const bool same_product = p.product_type.isEmpty() || product.isEmpty() ||
+                                  call.broker->product_from_wire(p.product_type) == product_from_broker_str(product);
+        if (p.symbol == symbol && same_place && same_product)
+            held += signed_quantity(p);
+    }
+    if (product.isEmpty() || product_is_delivery(product)) {
+        const auto holdings = call.broker->get_holdings(call.creds);
+        if (!holdings.success || !holdings.data)
+            return {false, std::nullopt, holdings.error};
+        for (const BrokerHolding& h : *holdings.data)
+            held += h.symbol == symbol ? h.quantity : 0; // a share is the same on either exchange
+    }
+    return {true, held, {}};
+}
+
+ApiResponse<QVector<GttOrder>> UnifiedTrading::list_gtts(const QString& account_id) {
+    const auto account = AccountManager::instance().get_account(account_id);
+    if (account.account_id.isEmpty())
+        return {false, std::nullopt, "Account not found: " + account_id};
+    if (local_paper(account))
+        return {true, pt_gtt_list(account.paper_portfolio_id), {}};
+    const UtBrokerCall call = ut_broker_call(account);
+    if (!call.refusal.isEmpty())
+        return {false, std::nullopt, call.refusal};
+    return call.broker->gtt_list(call.creds);
+}
+
+UnifiedOrderResponse UnifiedTrading::send_to_simulator(const BrokerAccount& account, const UnifiedOrder& order) {
     const QString paper = QStringLiteral("paper");
-    if (account.paper_portfolio_id.isEmpty()) {
-        ut_audit_rejected(paper, account_id, paper, order, QStringLiteral("no paper portfolio for this account"));
-        return {false, "", "No paper portfolio for this account", "paper"};
+    const QString& portfolio_id = account.paper_portfolio_id;
+    if (portfolio_id.isEmpty()) {
+        ut_audit_rejected(paper, account.account_id, paper, order,
+                          QStringLiteral("no paper portfolio for this account"));
+        return {false, "", "No paper portfolio for this account", paper};
+    }
+    const bool is_market = order.order_type == OrderType::Market;
+    const double price = is_market && !(order.price > 0.0) ? ut_paper_market_price(account, order) : order.price;
+    if (is_market && !(price > 0.0)) {
+        ut_audit_rejected(paper, account.account_id, paper, order,
+                          QStringLiteral("no current price for a market fill"));
+        return {false, "",
+                QStringLiteral("There is no current price of %1 to fill a market order at. Wait for quotes, or use a "
+                               "limit order.")
+                    .arg(order.symbol),
+                paper};
     }
 
-    // Store the BARE symbol (no exchange prefix). Positions mark to market against
-    // the live quote feed published under the bare symbol (broker:<id>:<acct>:quote:
-    // <bare>), and this matches the Equity screen's convention. Re-prefixing here as
-    // "NFO:NIFTY…" was why F&O positions never marked (the prefix never matched a
-    // quote topic) and showed a frozen/garbage price.
-    const QString symbol = order.symbol;
-    const QString side_str = order_side_str(order.side);
-    const QString type_str = order_type_str(order.order_type);
-
-    // Forward the broker product (MIS/CNC/NRML) and exchange so the engine applies
-    // per-product leverage and TAGS the position with its real product. Without it
-    // the product defaulted to CNC (delivery), which made square-off-all skip the
-    // position entirely (it filters to intraday) — the "doesn't exit" bug.
+    // Cash is booked in the book's currency at the symbol's rate, never at 1:1: an entry waits for a
+    // rate, an exit may use the last one known.
     const QString product = product_to_broker_str(order.product_type);
-
-    // Resolve the order's reference / fill price. Limit & stop-limit carry their own
-    // trigger; market and plain-stop fill at the caller-supplied live price
-    // (order.price = LTP at click time). A market order with no usable price is
-    // rejected with a clear message rather than the old hardcoded 1000.0 sentinel.
-    std::optional<double> price_opt;
-    if (order.order_type == OrderType::Limit || order.order_type == OrderType::StopLossLimit) {
-        if (order.price > 0)
-            price_opt = order.price;
-    } else if (order.price > 0) {
-        price_opt = order.price;
-    }
-    std::optional<double> stop_opt;
-    if (order.stop_price > 0)
-        stop_opt = order.stop_price;
-
-    const bool is_market = (order.order_type == OrderType::Market);
-    if (is_market && !price_opt) {
-        ut_audit_rejected(paper, account_id, paper, order, QStringLiteral("no live price for a market fill"));
-        return {false, "", "No live price yet for a market fill — wait for quotes to load", "paper"};
-    }
-
-    // Cash is booked in the paper portfolio's currency at the engine's per-symbol
-    // factor, which is 1.0 until set. An instrument quoted in another currency (an
-    // LSE share in pence on a USD book) needs a real rate first — never 1:1.
+    bool only_closes = false;
+    for (const PtPosition& p : pt_get_positions(portfolio_id))
+        only_closes =
+            only_closes || (p.symbol == order.symbol && product_from_broker_str(p.product) == order.product_type &&
+                            closing_side_for_position(p.side, p.quantity) == order.side &&
+                            order.quantity <= std::abs(p.quantity) + 1e-9);
     QString fx_reason;
-    if (!PaperMarkService::prepare_symbol_fx(account.paper_portfolio_id, symbol, order.exchange, &fx_reason))
-        return {false, "", fx_reason, "paper"}; // audited by PaperMarkService (missing rate)
+    if (!(only_closes ? PaperMarkService::prepare_close_fx(portfolio_id, order.symbol, order.exchange,
+                                                           PaperMarkService::kCloseFxWaitMs, &fx_reason)
+                      : PaperMarkService::prepare_symbol_fx(portfolio_id, order.symbol, order.exchange, &fx_reason)))
+        return {false, "", fx_reason, paper}; // audited there
+
+    if (!only_closes) {
+        const auto worth = contract_worth(account.broker_id, order.exchange, order.symbol);
+        if (!worth)
+            return {false, "",
+                    QStringLiteral("The contract size of %1 is not known, so its result cannot be simulated.")
+                        .arg(order.symbol),
+                    paper};
+        pt_set_contract_worth(portfolio_id, order.symbol, *worth);
+    }
 
     try {
-        auto paper_order = pt_place_order(account.paper_portfolio_id, symbol, side_str, type_str, order.quantity,
-                                          price_opt, stop_opt, /*reduce_only=*/false, order.exchange, product,
-                                          order.source);
-        if (is_market) {
-            pt_fill_order(paper_order.id, *price_opt);
-        } else {
-            // Limit / stop / stop-limit: hand to the matcher so it fills on a real
-            // market touch (driven centrally off the quote feed). Previously these
-            // were placed and then left "pending" forever — never filled.
-            OrderMatcher::instance().add_order(paper_order);
-        }
-        return {true, paper_order.id, "Paper order placed", "paper"};
+        const auto positive = [](double v) { return v > 0.0 ? std::optional(v) : std::nullopt; };
+        // The bare symbol: positions are priced under it (PaperMarkService), the exchange beside it.
+        const PtOrder placed = pt_place_order(
+            portfolio_id, order.symbol, order_side_str(order.side), order_type_str(order.order_type), order.quantity,
+            positive(price), positive(order.stop_price), /*reduce_only=*/false, order.exchange, product, order.source);
+        if (is_market)
+            pt_fill_order(placed.id, price);
+        else
+            OrderMatcher::instance().add_order(placed);
+        if (order.stop_loss > 0.0 || order.take_profit > 0.0)
+            ExitPlans::instance().add_paper(portfolio_id, placed.id, order.stop_loss, order.take_profit, order.trail);
+        // Its symbol needs prices from now on.
+        QMetaObject::invokeMethod(&PaperMarkService::instance(), &PaperMarkService::resync, Qt::QueuedConnection);
+        return {true, placed.id, {}, paper};
     } catch (const std::exception& e) {
         // An engine refusal (margin, market hours) is already in the audit trail; this
         // line adds the account and covers a failed fill.
-        LOG_WARN(kUtLog, logf("Paper order failed", {{"account", ut_audit_account(account_id)},
-                                                     {"symbol", symbol},
-                                                     {"side", side_str},
+        LOG_WARN(kUtLog, logf("Paper order failed", {{"account", ut_audit_account(account.account_id)},
+                                                     {"symbol", order.symbol},
+                                                     {"side", order_side_str(order.side)},
                                                      {"qty", order.quantity},
                                                      {"error", e.what()}}));
-        return {false, "", QString("Paper order failed: %1").arg(e.what()), "paper"};
+        return {false, "", QString("Paper order failed: %1").arg(e.what()), paper};
     }
 }
 
-UnifiedOrderResponse UnifiedTrading::place_live_order_for_account(const QString& account_id,
-                                                                  const UnifiedOrder& order) {
-    auto account = AccountManager::instance().get_account(account_id);
+UnifiedOrderResponse UnifiedTrading::send_to_broker(const BrokerAccount& account, const UnifiedOrder& order,
+                                                    std::optional<double> closes) {
+    const QString& account_id = account.account_id;
     const QString mode = broker_mode_tag(account);
-    auto* broker = ut_broker_for(account);
-    if (!broker) {
-        ut_audit_rejected(account.broker_id, account_id, mode, order, QStringLiteral("broker not found"));
-        return {false, "", "Broker not found: " + account.broker_id, mode};
-    }
+    const UtBrokerCall call = ut_broker_call(account);
+    const auto refused = [&](const QString& reason, const QString& text) -> UnifiedOrderResponse {
+        ut_audit_rejected(account.broker_id, account_id, mode, order, reason);
+        return {false, "", text, mode};
+    };
+    if (!call.refusal.isEmpty())
+        return refused(call.refusal, call.refusal);
+    if (call.creds.access_token.isEmpty())
+        return refused(QStringLiteral("no access token; the account is not signed in"),
+                       "No credentials for account " + account.display_name + ". Please authenticate.");
+    if (const QString why = ut_lock_objection(account_id, order); !why.isEmpty())
+        return refused(why, why);
 
-    auto creds = AccountManager::instance().load_credentials(account_id);
-    if (creds.access_token.isEmpty()) {
-        ut_audit_rejected(account.broker_id, account_id, mode, order,
-                          QStringLiteral("no access token; the account is not signed in"));
-        return {false, "", "No credentials for account " + account.display_name + ". Please authenticate.", mode};
-    }
-
-    // The one place a single order reaches a broker. A PAPER-mode account only gets here
-    // via a verified native paper venue — re-check on the exact credentials about to be used.
-    if (const QString refusal = paper_venue_refusal(account, *broker, creds); !refusal.isEmpty()) {
-        ut_audit_rejected(account.broker_id, account_id, mode, order, refusal);
-        return {false, "", refusal, mode};
-    }
-
-    // Protective SL / TP ride on the entry order only where the adapter actually sends
-    // them and the broker honours them for this product (entry_sl_tp_honoured). Everywhere
-    // else they used to be dropped silently: the order went out and the trader believed
-    // the position was protected. Refuse instead of sending it stripped.
-    if (order.stop_loss > 0.0 || order.take_profit > 0.0) {
-        const BrokerProfile prof = broker->profile();
-        if (!entry_sl_tp_honoured(prof, order.product_type, order.stop_loss > 0.0, order.take_profit > 0.0)) {
-            const QString err = QString("%1 does not accept this stop-loss / take-profit on a %2 entry order — "
-                                        "nothing was sent. Clear SL/TP and place a separate SL order (or a GTT) to "
-                                        "protect the position.")
-                                    .arg(prof.display_name, QString::fromLatin1(product_to_broker_str(order.product_type)));
-            ut_audit_rejected(account.broker_id, account_id, mode, order,
-                              QStringLiteral("stop-loss / take-profit not honoured by the broker for this product"));
-            return {false, "", err, mode};
+    // A stop and target the broker does not take with the entry follow when it has filled; so does a
+    // stop that is to move. They are stored first: whatever happens now, the position is not forgotten.
+    UnifiedOrder sent = order;
+    qint64 plan_id = 0;
+    if (ut_needs_plan(*call.broker, order)) {
+        sent.stop_loss = sent.take_profit = sent.trail = 0.0;
+        ExitPlan plan;
+        plan.account_id = account_id;
+        plan.symbol = order.symbol;
+        plan.exchange = order.exchange;
+        plan.product = product_to_broker_str(order.product_type);
+        plan.instrument_token = order.instrument_token;
+        plan.entry_side = order.side;
+        plan.stop = order.stop_loss;
+        plan.target = order.take_profit;
+        plan.trail = order.trail;
+        plan.method = exit_method(ExitPlans::means_for(account_id, plan.product), plan.stop, plan.target);
+        plan.ordered = order.quantity;
+        plan.netted = closes.value_or(OrderValidator::closing_quantity(account_id, order));
+        if (plan.netted < order.quantity - 1e-9) { // else this piece only closes
+            plan_id = ExitPlans::instance().expect(plan);
+            if (plan_id == 0)
+                return refused(QStringLiteral("its stop and target could not be stored"),
+                               QStringLiteral("The order was not sent, because its stop-loss and target could not be "
+                                              "saved. Check the free space on your disk."));
         }
     }
 
@@ -1302,12 +1272,34 @@ UnifiedOrderResponse UnifiedTrading::place_live_order_for_account(const QString&
     // API key gets throttled or banned mid-batch.
     rate_limit_broker(account.broker_id);
     ut_audit_submitted(account.broker_id, account_id, mode, order);
-    QElapsedTimer sent;
-    sent.start();
-    auto result = broker->place_order(creds, order);
+    const double arrival = ut_last_quote(account, order);
+    const qint64 sent_ms = QDateTime::currentMSecsSinceEpoch();
+    QElapsedTimer clock;
+    clock.start();
+    const auto result = call.broker->place_order(call.creds, sent);
     ut_audit_outcome(account.broker_id, account_id, mode, order, result.success, result.order_id, result.error,
-                     sent.elapsed());
-    return {result.success, result.order_id, result.error, mode};
+                     clock.elapsed());
+    ut_record_latency(account, "PLACE", order.symbol, result, clock.elapsed());
+    if (plan_id > 0) {
+        auto& exits = ExitPlans::instance();
+        if (result.success)
+            exits.entry_accepted(plan_id, result.order_id);
+        else if (outcome_unknown(result.error))
+            exits.entry_unanswered(plan_id);
+        else
+            exits.entry_refused(plan_id);
+    }
+    if (result.success && arrival > 0.0) {
+        const auto kept = SentOrderRepository::instance().insert(
+            {account_id, result.order_id, sent_ms, arrival, order.price, order.stop_price});
+        if (kept.is_err())
+            LOG_WARN(kUtLog, logf("The price an order went out at was not kept",
+                                  {{"order_id", result.order_id}, {"error", QString::fromStdString(kept.error())}}));
+    }
+    QString message = result.success ? result.note : result.error;
+    if (!result.success && plan_id > 0 && outcome_unknown(result.error))
+        message += QStringLiteral(" If the order is there, its stop-loss and target follow by themselves.");
+    return {result.success, result.order_id, message, mode};
 }
 
 // ============================================================================
@@ -1336,237 +1328,377 @@ QVector<UnifiedTrading::BroadcastResult> UnifiedTrading::broadcast_order(const Q
 // Phase 1: Bulk Operations (OpenAlgo bridge)
 // ============================================================================
 
+namespace {
+
+/// Every order that is not done yet, but for these.
+ApiResponse<CancelAllResult> ut_cancel_all_but(const UtBrokerCall& call, const QSet<QString>& keep) {
+    const auto book = call.broker->get_orders(call.creds);
+    if (!book.success || !book.data)
+        return {false, std::nullopt, book.error};
+    CancelAllResult result;
+    for (const BrokerOrderInfo& order : *book.data) {
+        if (order_is_done(order.status))
+            continue;
+        if (keep.contains(order.order_id)) {
+            ++result.kept;
+            continue;
+        }
+        ++result.total_attempted;
+        rate_limit_broker(call.broker->profile().id);
+        const auto answer = call.broker->cancel_order(call.creds, order.order_id);
+        if (answer.success)
+            result.canceled_order_ids.append(order.order_id);
+        else
+            result.failed.append({order.order_id, answer.error});
+    }
+    return {true, result, {}};
+}
+
+} // namespace
+
 ApiResponse<CancelAllResult> UnifiedTrading::cancel_all_orders(const QString& account_id) {
-    auto account = AccountManager::instance().get_account(account_id);
+    const auto account = AccountManager::instance().get_account(account_id);
     if (account.account_id.isEmpty())
         return {false, std::nullopt, "Account not found: " + account_id};
 
-    if (local_paper(account)) {
+    const bool paper = local_paper(account);
+    const QString venue = paper ? QStringLiteral("paper") : account.broker_id;
+    const QString mode = paper ? QStringLiteral("paper") : broker_mode_tag(account);
+    ApiResponse<CancelAllResult> done;
+    if (paper) {
         CancelAllResult result;
-        auto pending = pt_get_orders(account.paper_portfolio_id, "pending");
-        for (const auto& order : pending) {
+        for (const auto& order : pt_get_orders(account.paper_portfolio_id, "pending")) {
+            result.total_attempted++;
             try {
                 pt_cancel_order(order.id);
                 result.canceled_order_ids.append(order.id);
-            } catch (...) {
-                result.failed.append({order.id, "Cancel failed"});
+            } catch (const std::exception& e) {
+                result.failed.append({order.id, QString::fromUtf8(e.what())});
                 LOG_WARN(kUtLog, logf("Cancel-all could not cancel a paper order",
                                       {{"account", ut_audit_account(account_id)}, {"order_id", order.id}}));
             }
-            result.total_attempted++;
         }
-        // Each cancelled order is in the audit trail (PaperTrading); this is the summary.
-        ut_audit_action("Cancel all orders finished", QStringLiteral("paper"), account_id, QStringLiteral("paper"),
-                        {{"cancelled", static_cast<int>(result.canceled_order_ids.size())},
-                         {"cancel_failed", static_cast<int>(result.failed.size())}});
-        publish(AllOrdersCancelledEvent{account_id, (int)result.canceled_order_ids.size(), (int)result.failed.size(),
-                                        "paper"});
-        return {true, result, {}};
+        done = {true, result, {}};
+    } else {
+        const UtBrokerCall call = ut_broker_call(account);
+        if (!call.refusal.isEmpty()) {
+            done = {false, std::nullopt, call.refusal};
+        } else {
+            ut_audit_action("Cancel all orders requested", venue, account_id, mode, {});
+            const QSet<QString> exits = ExitPlans::instance().exit_orders_of(account_id);
+            done = exits.isEmpty() ? call.broker->cancel_all_orders(call.creds) : ut_cancel_all_but(call, exits);
+        }
     }
-
-    const QString mode = broker_mode_tag(account);
-    auto* broker = ut_broker_for(account);
-    if (!broker) {
-        ut_audit_action("Cancel all orders rejected", account.broker_id, account_id, mode,
-                        {{"reason", "broker not found"}});
-        return {false, std::nullopt, "Broker not found: " + account.broker_id};
-    }
-
-    auto creds = AccountManager::instance().load_credentials(account_id);
-    if (const QString refusal = paper_venue_refusal(account, *broker, creds); !refusal.isEmpty()) {
-        ut_audit_action("Cancel all orders rejected", account.broker_id, account_id, mode, {{"reason", refusal}});
-        return {false, std::nullopt, refusal};
-    }
-    ut_audit_action("Cancel all orders requested", account.broker_id, account_id, mode, {});
-    auto resp = broker->cancel_all_orders(creds);
-    if (resp.success && resp.data.has_value())
-        ut_audit_action("Cancel all orders finished", account.broker_id, account_id, mode,
-                        {{"cancelled", static_cast<int>(resp.data->canceled_order_ids.size())},
-                         {"cancel_failed", static_cast<int>(resp.data->failed.size())}});
+    publish_orders_sent(account_id);
+    if (done.success && done.data)
+        ut_audit_action("Cancel all orders finished", venue, account_id, mode,
+                        {{"cancelled", static_cast<int>(done.data->canceled_order_ids.size())},
+                         {"cancel_failed", static_cast<int>(done.data->failed.size())},
+                         {"stops_kept", done.data->kept}});
     else
-        ut_audit_action("Cancel all orders failed", account.broker_id, account_id, mode, {{"reason", resp.error}});
-    if (resp.success && resp.data.has_value()) {
-        publish(AllOrdersCancelledEvent{account_id, (int)resp.data->canceled_order_ids.size(),
-                                        (int)resp.data->failed.size(), broker_mode_tag(account)});
-    }
-    return resp;
+        ut_audit_action("Cancel all orders failed", venue, account_id, mode, {{"reason", done.error}});
+    return done;
 }
 
-ApiResponse<CloseAllResult> UnifiedTrading::close_all_positions(const QString& account_id) {
-    auto account = AccountManager::instance().get_account(account_id);
+namespace {
+
+/// Close one position of the simulator at its last price.
+ApiResponse<OrderPlaceResponse> ut_close_paper(const BrokerAccount& account, const PtPosition& pos,
+                                               const QString& source, int fx_wait_ms) {
+    // Shorts are stored with a positive quantity: `side` says which way to go.
+    const QString side = position_is_short(pos.side, pos.quantity) ? QStringLiteral("buy") : QStringLiteral("sell");
+    const double fill = pos.current_price > 0.0 ? pos.current_price : pos.entry_price;
+    // The cash factor of a foreign-currency position lives in memory only (unset after a
+    // restart). With no rate the exit is refused with the reason, never booked at 1:1.
+    QString fx_reason;
+    if (!PaperMarkService::prepare_close_fx(account.paper_portfolio_id, pos.symbol, pos.exchange, fx_wait_ms,
+                                            &fx_reason))
+        return {false, std::nullopt, fx_reason}; // audited there
+    try {
+        const auto order =
+            pt_place_order(account.paper_portfolio_id, pos.symbol, side, "market", std::abs(pos.quantity), fill,
+                           std::nullopt, /*reduce_only=*/true, pos.exchange, pos.product, source);
+        pt_fill_order(order.id, fill);
+        return {true, OrderPlaceResponse{true, order.id, {}}, {}};
+    } catch (const std::exception& e) {
+        LOG_WARN(kUtLog, logf("Paper position close failed", {{"account", ut_audit_account(account.account_id)},
+                                                              {"symbol", pos.symbol},
+                                                              {"qty", std::abs(pos.quantity)},
+                                                              {"error", e.what()}}));
+        return {false, std::nullopt, QString("Close failed: %1").arg(e.what())};
+    }
+}
+
+/// `row` as the broker lists it now; with a quantity of 0 when it is gone.
+ApiResponse<BrokerPosition> ut_read_again(const UtBrokerCall& call, const BrokerPosition& row) {
+    const auto book = call.broker->get_positions(call.creds);
+    if (!book.success || !book.data)
+        return {false, std::nullopt, book.error.isEmpty() ? QStringLiteral("no detail") : book.error};
+    for (const BrokerPosition& now : *book.data) {
+        if (now.symbol == row.symbol && now.exchange == row.exchange && now.product_type == row.product_type &&
+            now.instrument_token == row.instrument_token &&
+            position_is_short(now.side, now.quantity) == position_is_short(row.side, row.quantity))
+            return {true, now, {}};
+    }
+    BrokerPosition gone = row;
+    gone.quantity = 0;
+    return {true, gone, {}};
+}
+
+/// Closing orders this terminal has sent for a position, until the broker's book says they are done: with a
+/// second one beside them the position would be turned around.
+class UtClosingOrders {
+  public:
+    static UtClosingOrders& instance() {
+        static UtClosingOrders orders;
+        return orders;
+    }
+    void sent(const QString& position, const QStringList& order_ids) {
+        QMutexLocker lock(&mutex_);
+        for (const QString& id : order_ids) {
+            if (!id.isEmpty())
+                open_[position] << id;
+        }
+    }
+    /// Why nothing may go out now, or nothing. BLOCKING.
+    QString objection(const QString& position, const UtBrokerCall& call) {
+        QStringList ids;
+        {
+            QMutexLocker lock(&mutex_);
+            ids = open_.value(position);
+        }
+        if (ids.isEmpty())
+            return {};
+        const auto book = call.broker->get_orders(call.creds);
+        if (!book.success || !book.data)
+            return QStringLiteral(
+                       "An order that closes it has gone out already, and the order book cannot be read (%1). "
+                       "Look at your orders at the broker.")
+                .arg(book.error);
+        QStringList waiting;
+        for (const BrokerOrderInfo& order : *book.data) {
+            if (ids.contains(order.order_id) && !order_is_done(order.status))
+                waiting << order.order_id;
+        }
+        QMutexLocker lock(&mutex_);
+        if (waiting.isEmpty())
+            open_.remove(position);
+        return waiting.isEmpty()
+                   ? QString()
+                   : QStringLiteral("Order %1 that closes it is still open. Cancel that one first, or wait "
+                                    "until it has filled.")
+                         .arg(waiting.join(QStringLiteral(", ")));
+    }
+
+  private:
+    QMutex mutex_;
+    QHash<QString, QStringList> open_;
+};
+
+QString ut_position_name(const BrokerAccount& account, const QString& symbol, const QString& exchange,
+                         ProductType product) {
+    return QStringList{account.account_id, exchange.toUpper(), symbol.toUpper(),
+                       QString::fromLatin1(product_to_broker_str(product))}
+        .join(QLatin1Char('|'));
+}
+
+/// Close one position just read from the broker. Its own stop and target go first, and come back when
+/// the close does not come about.
+ApiResponse<OrderPlaceResponse> ut_close_at_broker(const BrokerAccount& account, const UtBrokerCall& call,
+                                                   BrokerPosition row, const QString& source) {
+    auto& exits = ExitPlans::instance();
+    UnifiedOrder order = call.broker->closing_order(row); // for the audit trail
+    order.source = source;
+    const auto plans =
+        exits.make_way(account.account_id, row.symbol, row.exchange, product_to_broker_str(order.product_type));
+    const QString position = ut_position_name(account, row.symbol, row.exchange, order.product_type);
+    if (const QString why = UtClosingOrders::instance().objection(position, call); !why.isEmpty()) {
+        exits.put_back(plans, why);
+        return {false, std::nullopt, why};
+    }
+    const QString mode = broker_mode_tag(account);
+    if (!plans.isEmpty()) { // one of them may have filled at the last moment
+        const auto now = ut_read_again(call, row);
+        if (!now.success || !now.data) {
+            exits.put_back(plans, QStringLiteral("The position could not be read: %1").arg(now.error));
+            return {false, std::nullopt,
+                    QStringLiteral("The position could not be read again (%1): nothing was closed, and its stop-loss "
+                                   "and target go in again.")
+                        .arg(now.error)};
+        }
+        if (now.data->quantity == 0) {
+            exits.closed_already(plans);
+            return {true,
+                    OrderPlaceResponse{true, {}, {}, QStringLiteral("Its stop-loss or target has just closed it.")},
+                    {}};
+        }
+        row = *now.data;
+        order.quantity = std::abs(row.quantity);
+    }
+    OrderPlaceResponse result;
+    QStringList accepted;
+    double closed = 0;
+    for (const double quantity :
+         order_pieces(order.quantity, UnifiedTrading::largest_order(row.symbol, row.exchange))) {
+        BrokerPosition part = row;
+        part.quantity = row.quantity < 0 ? -quantity : quantity;
+        order.quantity = quantity;
+        rate_limit_broker(account.broker_id);
+        ut_audit_submitted(account.broker_id, account.account_id, mode, order);
+        QElapsedTimer clock;
+        clock.start();
+        result = call.broker->close(call.creds, part);
+        ut_audit_outcome(account.broker_id, account.account_id, mode, order, result.success, result.order_id,
+                         result.error, clock.elapsed());
+        ut_record_latency(account, "CLOSE", row.symbol, result, clock.elapsed());
+        if (!result.success)
+            break;
+        accepted << result.order_id;
+        closed += quantity;
+    }
+    UtClosingOrders::instance().sent(position, accepted);
+    if (result.success) {
+        exits.closing_by(plans, accepted);
+        return {true, result, {}};
+    }
+    const bool unanswered = outcome_unknown(result.error);
+    if (accepted.isEmpty() && !unanswered)
+        exits.put_back(plans, result.error);
+    else
+        exits.closing_by(plans, accepted, unanswered ? ExitPlans::Closes::Unanswered : ExitPlans::Closes::Part);
+    QString error = result.error;
+    if (closed > 0)
+        error = QStringLiteral("Only %1 of %2 closed. The rest: %3").arg(closed).arg(std::abs(row.quantity)).arg(error);
+    if (!plans.isEmpty())
+        error += QStringLiteral(" Its stop-loss and target go in again for what is left.");
+    return {false, std::nullopt, error};
+}
+
+/// In India nobody is short in the delivery product: such a row is shares sold from the holdings today,
+/// and buying them back is not closing.
+bool ut_sold_from_holdings(const BrokerAccount& account, const UtBrokerCall& call, const BrokerPosition& row) {
+    return position_is_short(row.side, row.quantity) && InstrumentService::instance().has_list(account.broker_id) &&
+           call.broker->product_from_wire(row.product_type) == ProductType::Delivery;
+}
+
+} // namespace
+
+ApiResponse<CloseAllResult> UnifiedTrading::close_all_positions(const QString& account_id, Positions which) {
+    const auto account = AccountManager::instance().get_account(account_id);
     if (account.account_id.isEmpty())
         return {false, std::nullopt, "Account not found: " + account_id};
 
-    if (local_paper(account)) {
-        CloseAllResult result;
+    const bool paper = local_paper(account);
+    const QString venue = paper ? QStringLiteral("paper") : account.broker_id;
+    const QString mode = paper ? QStringLiteral("paper") : broker_mode_tag(account);
+    CloseAllResult result;
+    const auto count = [&result](const QString& symbol, const ApiResponse<OrderPlaceResponse>& answer) {
+        result.total_positions++;
+        if (answer.success)
+            result.closed_symbols.append(symbol);
+        else
+            result.failed.append({symbol, answer.error});
+    };
+    // A sold option goes before the bought one that covers it.
+    const auto shorts_first = [](const auto& a, const auto& b) {
+        return position_is_short(a.side, a.quantity) && !position_is_short(b.side, b.quantity);
+    };
+
+    if (paper) {
         auto positions = pt_get_positions(account.paper_portfolio_id);
+        std::stable_sort(positions.begin(), positions.end(), shorts_first);
         const UtCloseFxBudget fx_budget;
-        for (const auto& pos : positions) {
-            if (pos.quantity == 0)
-                continue;
-            result.total_positions++;
-            // Close with the OPPOSITE side. Paper positions store quantity as a
-            // positive magnitude with side="long"/"short", so the quantity sign is
-            // unreliable (shorts are +) — derive the direction from `side`. Using
-            // the sign sold a short instead of buying it back, so it never closed.
-            const QString side_str =
-                position_is_short(pos.side, pos.quantity) ? QStringLiteral("buy") : QStringLiteral("sell");
-            const double fill = pos.current_price > 0.0 ? pos.current_price : pos.entry_price;
-            // A foreign-currency position books its P&L at the per-symbol factor, which
-            // is unset after a restart: refresh it from a real rate first (see
-            // PaperMarkService::prepare_close_fx). No rate -> this one is left open and
-            // reported; the others still close.
-            QString fx_reason;
-            if (!PaperMarkService::prepare_close_fx(account.paper_portfolio_id, pos.symbol, QString(),
-                                                    fx_budget.remaining_ms(), &fx_reason)) {
-                result.failed.append({pos.symbol, fx_reason}); // audited by PaperMarkService (missing rate)
-                continue;
-            }
-            try {
-                // reduce_only: a close may only shrink the position, never flip it.
-                auto paper_order = pt_place_order(account.paper_portfolio_id, pos.symbol, side_str, "market",
-                                                  std::abs(pos.quantity), fill, std::nullopt, /*reduce_only=*/true,
-                                                  QString(), pos.product);
-                pt_fill_order(paper_order.id, fill);
-                result.closed_symbols.append(pos.symbol);
-                // The order and its fill are in the audit trail (PaperTrading).
-                LOG_DEBUG("UnifiedTrading", QString("close_all paper: %1 %2 x%3 @ %4 (was %5)")
-                                                .arg(side_str, pos.symbol)
-                                                .arg(std::abs(pos.quantity))
-                                                .arg(fill)
-                                                .arg(pos.side));
-            } catch (const std::exception& e) {
-                result.failed.append({pos.symbol, e.what()});
-                LOG_WARN("UnifiedTrading", logf("Paper position close failed", {{"account", ut_audit_account(account_id)},
-                                                                                {"symbol", pos.symbol},
-                                                                                {"qty", std::abs(pos.quantity)},
-                                                                                {"error", e.what()}}));
-            }
+        for (const auto& pos : std::as_const(positions)) {
+            if (pos.quantity != 0 && (which == Positions::All || !product_is_delivery(pos.product)))
+                count(pos.symbol, ut_close_paper(account, pos, {}, fx_budget.remaining_ms()));
         }
-        ut_audit_action("Close all positions finished", QStringLiteral("paper"), account_id, QStringLiteral("paper"),
-                        {{"closed", static_cast<int>(result.closed_symbols.size())},
-                         {"close_failed", static_cast<int>(result.failed.size())}});
-        publish(
-            AllPositionsClosedEvent{account_id, (int)result.closed_symbols.size(), (int)result.failed.size(), "paper"});
-        return {true, result, {}};
+    } else {
+        const UtBrokerCall call = ut_broker_call(account);
+        auto book = call.refusal.isEmpty() ? call.broker->get_positions(call.creds)
+                                           : ApiResponse<QVector<BrokerPosition>>{false, std::nullopt, call.refusal};
+        if (!book.success || !book.data) {
+            const QString why = book.error.isEmpty() ? QStringLiteral("the positions could not be read") : book.error;
+            ut_audit_action("Close all positions rejected", venue, account_id, mode, {{"reason", why}});
+            return {false, std::nullopt, why};
+        }
+        ut_audit_action("Close all positions requested", venue, account_id, mode, {});
+        std::stable_sort(book.data->begin(), book.data->end(), shorts_first);
+        for (const auto& row : std::as_const(*book.data)) {
+            if (row.quantity != 0 && !ut_sold_from_holdings(account, call, row) &&
+                (which == Positions::All || call.broker->product_from_wire(row.product_type) != ProductType::Delivery))
+                count(row.symbol, ut_close_at_broker(account, call, row, {}));
+        }
     }
-
-    const QString mode = broker_mode_tag(account);
-    auto* broker = ut_broker_for(account);
-    if (!broker) {
-        ut_audit_action("Close all positions rejected", account.broker_id, account_id, mode,
-                        {{"reason", "broker not found"}});
-        return {false, std::nullopt, "Broker not found: " + account.broker_id};
-    }
-
-    auto creds = AccountManager::instance().load_credentials(account_id);
-    if (const QString refusal = paper_venue_refusal(account, *broker, creds); !refusal.isEmpty()) {
-        ut_audit_action("Close all positions rejected", account.broker_id, account_id, mode, {{"reason", refusal}});
-        return {false, std::nullopt, refusal};
-    }
-    ut_audit_action("Close all positions requested", account.broker_id, account_id, mode, {});
-    auto resp = broker->close_all_positions(creds);
-    if (resp.success && resp.data.has_value())
-        ut_audit_action("Close all positions finished", account.broker_id, account_id, mode,
-                        {{"closed", static_cast<int>(resp.data->closed_symbols.size())},
-                         {"close_failed", static_cast<int>(resp.data->failed.size())}});
-    else
-        ut_audit_action("Close all positions failed", account.broker_id, account_id, mode, {{"reason", resp.error}});
-    if (resp.success && resp.data.has_value()) {
-        publish(AllPositionsClosedEvent{account_id, (int)resp.data->closed_symbols.size(),
-                                        (int)resp.data->failed.size(), broker_mode_tag(account)});
-    }
-    return resp;
+    publish_orders_sent(account_id);
+    ut_audit_action("Close all positions finished", venue, account_id, mode,
+                    {{"closed", static_cast<int>(result.closed_symbols.size())},
+                     {"close_failed", static_cast<int>(result.failed.size())}});
+    return {true, result, {}};
 }
 
 ApiResponse<OrderPlaceResponse> UnifiedTrading::close_position(const QString& account_id, const QString& symbol,
                                                                const QString& exchange, const QString& product_type,
                                                                const QString& source) {
-    auto account = AccountManager::instance().get_account(account_id);
+    const auto account = AccountManager::instance().get_account(account_id);
     if (account.account_id.isEmpty())
         return {false, std::nullopt, "Account not found: " + account_id};
 
     // No approval gate: this is the engine's own close path — the whole position, on the
-    // opposite side (local paper: a reduce_only order; a broker: IBroker::close_position
-    // reads its book and sends the counter order), so an exit-kind source is reduce-only
-    // by construction (OrderApprovalRule.h) and "closeposition" is an immediate op
-    // (ActionCenter::immediate_ops). `source` is provenance: on every audit line below
-    // and on the paper order's own lines (PaperTrading).
-    const auto close_fields = [&source](QList<LogField> f) {
-        if (!source.isEmpty())
-            f.append(LogField("source", source));
-        return f;
-    };
-
+    // opposite side, so an exit-kind source is reduce-only by construction
+    // (OrderApprovalRule.h) and "closeposition" is an immediate op
+    // (ActionCenter::immediate_ops).
     if (local_paper(account)) {
-        auto positions = pt_get_positions(account.paper_portfolio_id);
-        for (const auto& pos : positions) {
-            QString pos_sym = pos.symbol;
-            // The bare symbol or "EXCH:SYM" (paper_book::symbol_matches); the close then
-            // goes on the row's own symbol string so it nets against that row.
-            if (paper_book::symbol_matches(pos_sym, symbol, exchange)) {
-                if (pos.quantity == 0)
-                    continue;
-                // Close by the OPPOSITE of the position's `side` (quantity is a
-                // positive magnitude; shorts are +, so the sign is unreliable).
-                const QString side_str =
-                    position_is_short(pos.side, pos.quantity) ? QStringLiteral("buy") : QStringLiteral("sell");
-                const double fill = pos.current_price > 0.0 ? pos.current_price : pos.entry_price;
-                // The cash factor of a foreign-currency position lives in memory only
-                // (unset after a restart). Refresh it from a real rate; with none, the
-                // exit waits briefly off the GUI thread and is otherwise refused with
-                // the reason — never booked at 1:1 (PaperMarkService::prepare_close_fx).
-                QString fx_reason;
-                if (!PaperMarkService::prepare_close_fx(account.paper_portfolio_id, pos.symbol, exchange,
-                                                        PaperMarkService::kCloseFxWaitMs, &fx_reason))
-                    return {false, std::nullopt, fx_reason}; // audited by PaperMarkService (missing rate)
-                try {
-                    // reduce_only: a close may only shrink the position, never flip it.
-                    auto paper_order = pt_place_order(account.paper_portfolio_id, pos.symbol, side_str, "market",
-                                                      std::abs(pos.quantity), fill, std::nullopt,
-                                                      /*reduce_only=*/true, QString(), pos.product, source);
-                    pt_fill_order(paper_order.id, fill);
-                    return {true, OrderPlaceResponse{true, paper_order.id, {}}, {}};
-                } catch (const std::exception& e) {
-                    LOG_WARN(kUtLog, logf("Paper position close failed", {{"account", ut_audit_account(account_id)},
-                                                                          {"symbol", pos.symbol},
-                                                                          {"qty", std::abs(pos.quantity)},
-                                                                          {"error", e.what()}}));
-                    return {false, std::nullopt, QString("Close failed: %1").arg(e.what())};
-                }
-            }
+        for (const auto& pos : pt_get_positions(account.paper_portfolio_id)) {
+            // The bare symbol or "EXCH:SYM"; the close goes on the row's own symbol, so it nets
+            // against that row.
+            if (pos.quantity == 0 || !paper_book::symbol_matches(pos.symbol, symbol, exchange) ||
+                (!product_type.isEmpty() &&
+                 product_from_broker_str(pos.product) != product_from_broker_str(product_type)))
+                continue;
+            const auto closed = ut_close_paper(account, pos, source, PaperMarkService::kCloseFxWaitMs);
+            publish_orders_sent(account_id);
+            return closed;
         }
         return {false, std::nullopt, "Position not found"};
     }
 
     const QString mode = broker_mode_tag(account);
-    auto* broker = ut_broker_for(account);
-    if (!broker) {
+    const auto refused = [&](const QString& reason) -> ApiResponse<OrderPlaceResponse> {
         ut_audit_action("Position close refused", account.broker_id, account_id, mode,
-                        close_fields({{"symbol", symbol}, {"exchange", exchange}, {"reason", "broker not found"}}));
-        return {false, std::nullopt, "Broker not found: " + account.broker_id};
+                        {{"symbol", symbol},
+                         {"exchange", exchange},
+                         {"product", product_type},
+                         {"source", source},
+                         {"reason", reason}});
+        return {false, std::nullopt, reason};
+    };
+    const UtBrokerCall call = ut_broker_call(account);
+    if (!call.refusal.isEmpty())
+        return refused(call.refusal);
+    const auto book = call.broker->get_positions(call.creds);
+    if (!book.success || !book.data)
+        return refused(QStringLiteral("The broker's positions could not be read (%1), nothing was closed")
+                           .arg(book.error.isEmpty() ? QStringLiteral("no detail") : book.error));
+    // The row with exactly this product first: MetaTrader's rows are told apart by the ticket in it.
+    QVector<BrokerPosition> rows = *book.data;
+    std::stable_partition(rows.begin(), rows.end(), [&](const BrokerPosition& row) {
+        return row.product_type.compare(product_type, Qt::CaseInsensitive) == 0;
+    });
+    for (const auto& row : std::as_const(rows)) {
+        const bool same_product =
+            product_type.isEmpty() || row.product_type.compare(product_type, Qt::CaseInsensitive) == 0 ||
+            call.broker->product_from_wire(row.product_type) == call.broker->product_from_wire(product_type);
+        if (row.quantity == 0 || row.symbol != symbol || !same_product || !ut_same_place(row.exchange, exchange))
+            continue;
+        if (ut_sold_from_holdings(account, call, row))
+            return refused(QStringLiteral("%1 %2 were sold from your holdings today: there is no position to close")
+                               .arg(std::abs(row.quantity))
+                               .arg(symbol));
+        const auto closed = ut_close_at_broker(account, call, row, source);
+        publish_orders_sent(account_id);
+        return closed;
     }
-
-    auto creds = AccountManager::instance().load_credentials(account_id);
-    if (const QString refusal = paper_venue_refusal(account, *broker, creds); !refusal.isEmpty()) {
-        ut_audit_action("Position close refused", account.broker_id, account_id, mode,
-                        close_fields({{"symbol", symbol}, {"exchange", exchange}, {"reason", refusal}}));
-        return {false, std::nullopt, refusal};
-    }
-    ut_audit_action("Position close submitted", account.broker_id, account_id, mode,
-                    close_fields({{"symbol", symbol}, {"exchange", exchange}, {"product", product_type}}));
-    QElapsedTimer sent;
-    sent.start();
-    auto closed = broker->close_position(creds, symbol, exchange, product_type);
-    if (closed.success && closed.data.has_value())
-        ut_audit_action(
-            "Position close accepted", account.broker_id, account_id, mode,
-            close_fields({{"symbol", symbol}, {"order_id", closed.data->order_id}, {"elapsed_ms", sent.elapsed()}}));
-    else
-        ut_audit_action(ut_outcome_unknown(closed.error) ? "Position close outcome unknown" : "Position close rejected",
-                        account.broker_id, account_id, mode,
-                        close_fields({{"symbol", symbol}, {"reason", closed.error}, {"elapsed_ms", sent.elapsed()}}));
-    return closed;
+    return refused(QStringLiteral("Position not found"));
 }
 
 ApiResponse<OrderPlaceResponse> UnifiedTrading::close_holding(const QString& account_id, const QString& symbol,
@@ -1632,6 +1764,17 @@ ApiResponse<OrderPlaceResponse> UnifiedTrading::close_holding(const QString& acc
                            .arg(held->quantity)
                            .arg(symbol)
                            .arg(quantity));
+    // The holdings are as of this morning (BrokerHolding::quantity): what was sold since is in the positions.
+    const auto day = broker->get_positions(creds);
+    if (!day.success || !day.data)
+        return refused(QString("Holding exit refused for %1: today's sales could not be read (%2)")
+                           .arg(symbol, day.error.isEmpty() ? QStringLiteral("no detail") : day.error));
+    const double sellable = holding_left(*held, *day.data);
+    if (quantity > sellable + 1e-9)
+        return refused(QString("Holding exit refused: %1 × %2 are left after today's sales, not the %3 you confirmed")
+                           .arg(sellable)
+                           .arg(symbol)
+                           .arg(quantity));
 
     UnifiedOrder order;
     order.symbol = symbol;
@@ -1641,10 +1784,45 @@ ApiResponse<OrderPlaceResponse> UnifiedTrading::close_holding(const QString& acc
     order.quantity = quantity;
     order.product_type = ProductType::Delivery;
     order.validity = QStringLiteral("DAY");
+    // Its own stop or target at the broker holds the shares: it goes first.
+    auto& exits = ExitPlans::instance();
+    const auto plans = exits.make_way(account_id, symbol, exchange, QStringLiteral("CNC"));
+    if (!plans.isEmpty()) { // one of them may have filled at the last moment
+        const auto left = quantity_held(account_id, symbol, exchange, QStringLiteral("CNC"));
+        if (!left.success || !left.data) {
+            exits.put_back(plans, QStringLiteral("The holding could not be read: %1").arg(left.error));
+            return refused(QStringLiteral("The holding could not be read again (%1): nothing was sold, and its "
+                                          "stop-loss and target go in again.")
+                               .arg(left.error));
+        }
+        if (*left.data <= 1e-9) {
+            exits.closed_already(plans);
+            return {true,
+                    OrderPlaceResponse{true, {}, {}, QStringLiteral("Its stop-loss or target has just sold it.")},
+                    {}};
+        }
+        order.quantity = std::min(quantity, *left.data);
+    }
+    const QString position = ut_position_name(account, symbol, exchange, ProductType::Delivery);
+    if (const QString why = UtClosingOrders::instance().objection(position, {broker, creds, {}}); !why.isEmpty()) {
+        exits.put_back(plans, why);
+        return refused(why);
+    }
     const UnifiedOrderResponse resp = place_order(account_id, order);
-    if (!resp.success)
-        return {false, std::nullopt, resp.message.isEmpty() ? QStringLiteral("Holding exit failed") : resp.message};
-    return {true, OrderPlaceResponse{true, resp.order_id, {}}, {}};
+    if (resp.success) {
+        UtClosingOrders::instance().sent(position, {resp.order_id});
+        exits.closing_by(plans, {resp.order_id},
+                         quantity < sellable - 1e-9 ? ExitPlans::Closes::Part : ExitPlans::Closes::All);
+        return {true, OrderPlaceResponse{true, resp.order_id, {}, resp.message}, {}};
+    }
+    if (outcome_unknown(resp.message))
+        exits.closing_by(plans, {}, ExitPlans::Closes::Unanswered);
+    else
+        exits.put_back(plans, resp.message);
+    QString error = resp.message.isEmpty() ? QStringLiteral("Holding exit failed") : resp.message;
+    if (!plans.isEmpty())
+        error += QStringLiteral(" Its stop-loss and target go in again for what is left.");
+    return {false, std::nullopt, error};
 }
 
 ApiResponse<SmartOrderResult> UnifiedTrading::place_smart_order(const QString& account_id, const SmartOrder& order_in) {
@@ -1748,100 +1926,56 @@ ApiResponse<SmartOrderResult> UnifiedTrading::place_smart_order(const QString& a
     }
 
     if (local_paper(account)) {
-        // Paper mode: get paper positions, calculate delta, place paper order
-        auto positions = pt_get_positions(account.paper_portfolio_id);
+        // An open position goes by the bare symbol, as every order is booked, or by "EXCH:SYM"; the
+        // adjustment goes on that row's own symbol, so that it nets against it.
+        QString booked = order.symbol;
         double current = 0;
-        // With no open position the order is booked as "EXCH:SYM", as before. An open one is
-        // found the way the Equity screen's exit finds it (close_position): under the bare
-        // symbol — how the account path books every order — or "EXCH:SYM"
-        // (paper_book::symbol_matches), and the adjustment then goes on that row's own
-        // symbol so it nets against it. Looking for "EXCH:SYM" alone missed every position
-        // the account path had opened: a workflow flatten answered "Position is zero" with
-        // the position still open.
-        QString paper_sym = order.exchange.isEmpty() ? order.symbol : order.exchange + ":" + order.symbol;
-        for (const auto& p : positions) {
-            if (p.quantity == 0 || !paper_book::symbol_matches(p.symbol, order.symbol, order.exchange))
+        for (const auto& p : pt_get_positions(account.paper_portfolio_id)) {
+            if (p.quantity == 0 || product_from_broker_str(p.product) != order.product_type ||
+                !paper_book::symbol_matches(p.symbol, order.symbol, order.exchange))
                 continue;
-            paper_sym = p.symbol;
-            // Paper positions store a positive magnitude with side "long"/"short":
-            // a short is a negative net position here.
-            current = position_is_short(p.side, p.quantity) ? -std::abs(p.quantity) : std::abs(p.quantity);
-            break;
+            booked = p.symbol;
+            current += position_is_short(p.side, p.quantity) ? -std::abs(p.quantity) : std::abs(p.quantity);
         }
-
-        double target = order.position_size;
-        OrderSide action;
-        double quantity;
-
-        if (target == 0 && current == 0) {
-            action = order.action;
-            quantity = order.quantity;
-            if (quantity <= 0)
-                return {true, SmartOrderResult{false, {}, {}, 0, "No action needed. Position is zero."}, {}};
-        } else if (target == 0 && current > 0) {
-            action = OrderSide::Sell;
-            quantity = std::abs(current);
-        } else if (target == 0 && current < 0) {
-            action = OrderSide::Buy;
-            quantity = std::abs(current);
-        } else if (current == 0) {
-            action = (target > 0) ? OrderSide::Buy : OrderSide::Sell;
-            quantity = std::abs(target);
-        } else if (target > current) {
-            action = OrderSide::Buy;
-            quantity = target - current;
-        } else if (target < current) {
-            action = OrderSide::Sell;
-            quantity = current - target;
-        } else {
-            return {true, SmartOrderResult{false, {}, {}, 0, "No action needed. Position already at target."}, {}};
-        }
-
-        // Fill at the caller-supplied live price (SmartOrder.price = LTP), NOT a
-        // hardcoded 1000.0 sentinel — that fabricated P&L (closing a 250-cost
-        // long booked (1000-250)·qty of phantom profit, and a net-new position
-        // opened at 1000). Reject a paper market fill with no usable price, the
-        // same way the regular paper place_order path does.
-        if (order.price <= 0.0) {
-            auto f = smart_fields(QStringLiteral("paper"), QStringLiteral("paper"));
-            f.append(LogField("reason", "no live price for a market fill"));
-            LOG_AUDIT(kUtAudit, logf("Smart order rejected", f));
-            return {false, std::nullopt,
-                    QString("No live price for a paper smart-order fill on %1 (supply SmartOrder.price = LTP)")
-                        .arg(paper_sym)};
-        }
-        const auto side_str = (action == OrderSide::Buy) ? QString("buy") : QString("sell");
-        // Cash is booked at the per-symbol factor: an adjustment that only shrinks the
-        // position follows the exit rule (prepare_close_fx), anything that adds
-        // exposure the entry rule (prepare_symbol_fx). Neither books at 1:1.
-        const bool only_reduces = current != 0 && quantity <= std::abs(current) + 1e-9 &&
-                                  ((current > 0) == (action == OrderSide::Sell));
-        QString fx_reason;
-        const bool fx_ok = only_reduces
-                               ? PaperMarkService::prepare_close_fx(account.paper_portfolio_id, paper_sym, order.exchange,
-                                                                    PaperMarkService::kCloseFxWaitMs, &fx_reason)
-                               : PaperMarkService::prepare_symbol_fx(account.paper_portfolio_id, paper_sym,
-                                                                     order.exchange, &fx_reason);
-        if (!fx_ok)
-            return {false, std::nullopt, fx_reason}; // audited by PaperMarkService (missing rate)
-        try {
-            auto paper_order = pt_place_order(account.paper_portfolio_id, paper_sym, side_str, "market", quantity,
-                                              order.price, std::nullopt, false, QString(), QString(), order.source);
-            pt_fill_order(paper_order.id, order.price);
+        const auto adjust = target_adjustment(current, order.position_size, order.action, order.quantity);
+        if (!adjust)
             return {true,
-                    SmartOrderResult{true, paper_order.id, action, quantity,
-                                     QString("Paper: adjusted from %1 to %2").arg(current).arg(target)},
+                    SmartOrderResult{false,
+                                     {},
+                                     {},
+                                     0,
+                                     current == 0 ? "No action needed. Position is zero."
+                                                  : "No action needed. Position already at target."},
                     {}};
-        } catch (const std::exception& e) {
-            LOG_WARN(kUtLog, logf("Paper smart order failed", {{"account", ut_audit_account(account_id)},
-                                                               {"symbol", paper_sym},
-                                                               {"target", target},
-                                                               {"error", e.what()}}));
-            return {false, std::nullopt, QString("Paper smart order failed: %1").arg(e.what())};
-        }
+        UnifiedOrder step;
+        step.symbol = booked;
+        step.exchange = order.exchange;
+        step.side = adjust->side;
+        step.quantity = adjust->quantity;
+        step.order_type = order.order_type;
+        step.price = order.price;
+        step.stop_price = order.trigger_price;
+        step.product_type = order.product_type;
+        step.source = order.source;
+        const auto sent = send(account, step);
+        if (!sent.success)
+            return {false, std::nullopt, sent.message};
+        return {true,
+                SmartOrderResult{true, sent.order_id, adjust->side, adjust->quantity,
+                                 QString("Paper: adjusted from %1 to %2").arg(current).arg(order.position_size)},
+                {}};
     }
 
     const QString mode = broker_mode_tag(account);
+    // Its size follows from the live position: only a target of nothing is sure to close.
+    if (ActionCenter::instance().trading_locked() && (order.position_size != 0.0 || order.quantity > 0.0)) {
+        const QString why = QStringLiteral("Trading is locked: only orders that close a position go out. Unlock it in "
+                                           "the Action Center.");
+        auto f = smart_fields(account.broker_id, mode);
+        f.append(LogField("reason", why));
+        LOG_AUDIT(kUtAudit, logf("Smart order rejected", f));
+        return {false, std::nullopt, why};
+    }
     auto* broker = ut_broker_for(account);
     if (!broker) {
         auto f = smart_fields(account.broker_id, mode);
@@ -1864,6 +1998,7 @@ ApiResponse<SmartOrderResult> UnifiedTrading::place_smart_order(const QString& a
     QElapsedTimer sent;
     sent.start();
     auto smart = SmartOrderEngine::instance().execute(broker, creds, order);
+    publish_orders_sent(account_id);
     {
         auto f = smart_fields(account.broker_id, mode);
         f.append(LogField("elapsed_ms", sent.elapsed()));
@@ -1879,8 +2014,8 @@ ApiResponse<SmartOrderResult> UnifiedTrading::place_smart_order(const QString& a
                                      f));
         } else {
             f.append(LogField("reason", smart.error));
-            LOG_AUDIT(kUtAudit, logf(ut_outcome_unknown(smart.error) ? QStringLiteral("Smart order outcome unknown")
-                                                                     : QStringLiteral("Smart order rejected"),
+            LOG_AUDIT(kUtAudit, logf(outcome_unknown(smart.error) ? QStringLiteral("Smart order outcome unknown")
+                                                                  : QStringLiteral("Smart order rejected"),
                                      f));
         }
     }
@@ -1918,6 +2053,37 @@ ApiResponse<MarketDepth> UnifiedTrading::get_market_depth(const QString& account
 // ============================================================================
 // Basket & Split Orders
 // ============================================================================
+
+namespace {
+const BrokerOrderInfo* ut_find_order(const QVector<BrokerOrderInfo>& book, const QString& id) {
+    for (const auto& o : book)
+        if (o.order_id == id || (!o.exchange_order_id.isEmpty() && o.exchange_order_id == id))
+            return &o;
+    return nullptr;
+}
+
+/// Some brokers take an order and refuse it a moment later. Waits up to five seconds for their word on
+/// these legs and names one that was refused, or nothing. BLOCKING.
+QString ut_refused_leg(const QString& account_id, const QVector<BasketOrderResult::OrderResult>& legs) {
+    for (int look = 0; look < 5; ++look) {
+        QThread::msleep(1000);
+        const auto book = UnifiedTrading::instance().order_book(account_id);
+        bool waiting = !book.success || !book.data;
+        for (const auto& leg : legs) {
+            const BrokerOrderInfo* order = book.data ? ut_find_order(*book.data, leg.order_id) : nullptr;
+            if (!order || !order_is_done(order->status)) {
+                waiting = true;
+                continue;
+            }
+            if (order_state(order->status) != QLatin1String("filled") && !(order->filled_qty > 0.0))
+                return leg.symbol;
+        }
+        if (!waiting)
+            break;
+    }
+    return {};
+}
+} // namespace
 
 void UnifiedTrading::place_basket_orders(const QString& account_id, const BasketOrderRequest& basket_in,
                                          std::function<void(const BasketOrderResult&)> callback) {
@@ -1985,243 +2151,57 @@ void UnifiedTrading::place_basket_orders(const QString& account_id, const Basket
             callback(result);
         return;
     }
-    const auto audit_basket_refused = [&](const QString& reason) {
-        LOG_AUDIT(kUtAudit, "Basket rejected",
-                  {{"venue", account.broker_id},
-                   {"account", ut_audit_account(account_id)},
-                   {"mode", account.trading_mode},
-                   {"strategy", basket.strategy_name},
-                   {"legs", static_cast<int>(basket.orders.size())},
-                   {"reason", reason}});
-    };
-
-    // is_paper = served by the LOCAL simulator. A PAPER account on a verified native broker
-    // paper venue goes through the broker like a live one, yet stays "paper" for the risk
-    // gate and the completion event (paper_mode).
-    const bool paper_mode = (account.trading_mode == "paper");
-    const bool is_paper = local_paper(account);
-
-    // Resolve broker + credentials up front on the calling thread (consistent
-    // with the existing place_live_order_for_account helper).
-    IBroker* broker = nullptr;
-    BrokerCredentials creds;
-    QString paper_portfolio_id = account.paper_portfolio_id;
-    if (!is_paper) {
-        broker = ut_broker_for(account);
-        if (!broker) {
-            audit_basket_refused(QStringLiteral("broker not found"));
-            BasketOrderResult result;
-            result.total = basket.orders.size();
-            for (const auto& order : basket.orders) {
-                result.results.append(
-                    {order.symbol, order.exchange, false, {}, "Broker not found: " + account.broker_id});
-                result.failed++;
-            }
-            if (callback)
-                callback(result);
-            return;
-        }
-        creds = AccountManager::instance().load_credentials(account_id);
-        if (creds.access_token.isEmpty()) {
-            audit_basket_refused(QStringLiteral("no access token; the account is not signed in"));
-            BasketOrderResult result;
-            result.total = basket.orders.size();
-            for (const auto& order : basket.orders) {
-                result.results.append(
-                    {order.symbol,
-                     order.exchange,
-                     false,
-                     {},
-                     "No credentials for account " + account.display_name + ". Please authenticate."});
-                result.failed++;
-            }
-            if (callback)
-                callback(result);
-            return;
-        }
-        if (const QString refusal = paper_venue_refusal(account, *broker, creds); !refusal.isEmpty()) {
-            audit_basket_refused(refusal);
-            BasketOrderResult result;
-            result.total = basket.orders.size();
-            for (const auto& order : basket.orders) {
-                result.results.append({order.symbol, order.exchange, false, {}, refusal});
-                result.failed++;
-            }
-            if (callback)
-                callback(result);
-            return;
-        }
-    }
-
-    // Order BUY legs first so that a basket which both buys and sells uses the
-    // bought collateral before selling. stable_partition keeps relative order.
+    // Buys first: they are the cover, and free the margin, of what is sold after them.
     QVector<UnifiedOrder> orders = basket.orders;
     std::stable_partition(orders.begin(), orders.end(), [](const UnifiedOrder& o) { return o.side == OrderSide::Buy; });
 
-    // Basket legs bypass place_order, so stamp each leg's idempotency reference
-    // here. Every leg is a distinct order and therefore gets its own reference —
-    // sharing one would make the broker dedupe legs 2..N away.
-    for (auto& o : orders)
-        stamp_client_order_id(o);
-
-    // Paper MARKET legs need a fill price, but basket builders (BasketOrdersDialog,
-    // options strategies) leave price = 0 on market legs. Backfill from the account
-    // stream's quote cache HERE on the calling (GUI) thread — cached_quote() is
-    // main-thread-only — mirroring how the single-order path injects the screen's
-    // live current_price_. Legs with no cached quote keep price 0 and fail with the
-    // existing "No live price for market fill" message.
-    if (is_paper) {
-        for (auto& o : orders) {
-            if (o.order_type == OrderType::Market && o.price <= 0.0) {
-                const double ltp = ut_paper_market_ltp(account_id, account.broker_id, o.symbol);
-                if (ltp > 0.0)
-                    o.price = ltp;
-            }
-        }
-    }
-
-    QPointer<UnifiedTrading> self = this;
-    const QString basket_strategy = basket.strategy_name;
-    const QString broker_id = account.broker_id;
-    // Audit: the basket as a whole, then each leg (paper legs by the engine, broker
-    // legs submitted / outcome below), then the summary.
-    const QString audit_venue = is_paper ? QStringLiteral("paper") : broker_id;
-    const QString audit_mode = paper_mode ? QStringLiteral("paper") : QStringLiteral("live");
-    LOG_AUDIT(kUtAudit, "Basket submitted",
-              {{"venue", audit_venue},
-               {"account", ut_audit_account(account_id)},
-               {"mode", audit_mode},
-               {"strategy", basket_strategy},
-               {"legs", static_cast<int>(orders.size())}});
+    const bool together = basket.legs_belong_together;
+    const QList<LogField> about{{"venue", local_paper(account) ? QStringLiteral("paper") : account.broker_id},
+                                {"account", ut_audit_account(account_id)},
+                                {"mode", account.trading_mode},
+                                {"strategy", basket.strategy_name},
+                                {"legs", static_cast<int>(orders.size())}};
+    LOG_AUDIT(kUtAudit, logf("Basket submitted", about));
     // The batch sleeps between legs (rate-limit spacing), so it runs on the
     // blocking-jobs pool: never queued behind the global pool, and never holding
     // an order-pool thread a single BUY/CANCEL needs.
-    (void)QtConcurrent::run(&blocking_thread_pool(), [self, account_id, basket_strategy, orders, is_paper, paper_mode,
-                                                      broker, broker_id, creds, paper_portfolio_id, callback,
-                                                      audit_venue, audit_mode]() {
+    (void)QtConcurrent::run(&blocking_thread_pool(), [this, account, orders, together, about, callback]() {
         BasketOrderResult result;
-        result.total = orders.size();
-
+        result.total = static_cast<int>(orders.size());
         constexpr int kBatchSize = 10;
+        QString failed_leg;
         for (int i = 0; i < orders.size(); ++i) {
-            // Pause between batches to respect broker rate limits.
-            if (i > 0 && (i % kBatchSize) == 0)
-                QThread::msleep(1000);
-
             const UnifiedOrder& order = orders.at(i);
+            // Nothing is sold before the broker has let its cover through.
+            if (together && failed_leg.isEmpty() && i > 0 && order.side == OrderSide::Sell &&
+                orders.at(i - 1).side == OrderSide::Buy && !local_paper(account))
+                failed_leg = ut_refused_leg(account.account_id, result.results);
             BasketOrderResult::OrderResult r;
             r.symbol = order.symbol;
             r.exchange = order.exchange;
-
-            // Basket legs bypass place_order, so the risk gate is applied per leg
-            // here. A blocked leg fails on its own; the rest of the basket still
-            // goes out, matching how a broker-rejected leg already behaves.
-            QString leg_risk = risk_block_reason(order.symbol, order.side, order.quantity, order.price, paper_mode,
-                                                 order.exchange);
-            const bool risk_manager_refused = !leg_risk.isEmpty(); // for the audit line only
-            if (leg_risk.isEmpty()) {
-                const auto gate = OrderValidator::pre_trade_risk(account_id, order, /*broker_routed=*/!is_paper);
-                if (!gate.valid)
-                    leg_risk = gate.errors.join("; ");
-            }
-            if (!leg_risk.isEmpty()) {
-                // A settings-gate refusal was audited by pre_trade_risk; audit RiskManager's here.
-                if (risk_manager_refused)
-                    ut_audit_risk_rejected(account_id, audit_mode, order.symbol, order.side, order.quantity, leg_risk);
-                r.success = false;
-                r.error = "Risk check failed: " + leg_risk;
-                result.failed++;
-                result.results.append(r);
-                continue;
-            }
-
-            if (is_paper) {
-                // Store the BARE symbol + forward exchange/product (same contract as
-                // place_paper_order_for_account) so each leg marks to market and
-                // squares off correctly. Market legs fill at the supplied price (no
-                // 1000.0 sentinel — a market leg with no price fails cleanly); limit/
-                // stop legs go to the matcher to fill on a real touch.
-                const QString side_str = order_side_str(order.side);
-                const QString type_str = order_type_str(order.order_type);
-                const QString product = product_to_broker_str(order.product_type);
-                const bool is_market = (order.order_type == OrderType::Market);
-                std::optional<double> price_opt;
-                if (order.price > 0)
-                    price_opt = order.price;
-                std::optional<double> stop_opt;
-                if (order.stop_price > 0)
-                    stop_opt = order.stop_price;
-                QString fx_reason;
-                if (is_market && !price_opt) {
-                    r.success = false;
-                    r.error = "No live price for market fill";
-                    ut_audit_rejected(audit_venue, account_id, audit_mode, order, r.error);
-                } else if (!PaperMarkService::prepare_symbol_fx(paper_portfolio_id, order.symbol, order.exchange,
-                                                                &fx_reason)) {
-                    // A leg priced in another currency than the paper book needs a real
-                    // rate before cash is booked (never 1:1); the other legs go on.
-                    r.success = false;
-                    r.error = fx_reason; // audited by PaperMarkService (missing rate)
-                } else {
-                    try {
-                        auto paper_order =
-                            pt_place_order(paper_portfolio_id, order.symbol, side_str, type_str, order.quantity,
-                                           price_opt, stop_opt, false, order.exchange, product, order.source);
-                        if (is_market)
-                            pt_fill_order(paper_order.id, *price_opt);
-                        else
-                            OrderMatcher::instance().add_order(paper_order);
-                        r.success = true;
-                        r.order_id = paper_order.id;
-                    } catch (const std::exception& e) {
-                        r.success = false;
-                        r.error = QString("Paper order failed: %1").arg(e.what());
-                        LOG_WARN(kUtLog, logf("Basket leg failed (paper)", {{"account", ut_audit_account(account_id)},
-                                                                           {"symbol", order.symbol},
-                                                                           {"side", side_str},
-                                                                           {"qty", order.quantity},
-                                                                           {"error", e.what()}}));
-                    }
-                }
+            if (together && !failed_leg.isEmpty()) {
+                r.error = QStringLiteral("not sent, because %1 was refused").arg(failed_leg);
             } else {
-                // Worker thread — safe to block on the broker's per-second cap.
-                rate_limit_broker(broker_id);
-                ut_audit_submitted(broker_id, account_id, audit_mode, order);
-                QElapsedTimer sent;
-                sent.start();
-                OrderPlaceResponse resp = broker->place_order(creds, order);
-                ut_audit_outcome(broker_id, account_id, audit_mode, order, resp.success, resp.order_id, resp.error,
-                                 sent.elapsed());
-                r.success = resp.success;
-                r.order_id = resp.order_id;
-                r.error = resp.error;
+                if (i > 0 && (i % kBatchSize) == 0)
+                    QThread::msleep(1000); // brokers limit orders per second and per minute
+                r.error = ut_objection(account, order, !local_paper(account));
+                if (r.error.isEmpty()) {
+                    const auto sent = send(account, order);
+                    r.success = sent.success;
+                    r.order_id = sent.order_id;
+                    r.error = sent.success ? QString() : sent.message;
+                }
+                if (!r.success)
+                    failed_leg = order.symbol;
             }
-
-            if (r.success)
-                result.successful++;
-            else
-                result.failed++;
+            ++(r.success ? result.successful : result.failed);
             result.results.append(r);
         }
-
-        LOG_AUDIT(kUtAudit, "Basket finished",
-                  {{"venue", audit_venue},
-                   {"account", ut_audit_account(account_id)},
-                   {"mode", audit_mode},
-                   {"strategy", basket_strategy},
-                   {"ok", result.successful},
-                   {"failed", result.failed},
-                   {"legs", result.total}});
-
-        if (!self)
-            return;
+        LOG_AUDIT(kUtAudit, logf("Basket finished",
+                                 about + QList<LogField>{{"ok", result.successful}, {"failed", result.failed}}));
         QMetaObject::invokeMethod(
-            self,
-            [self, account_id, basket_strategy, paper_mode, result, callback]() {
-                // Notify listeners (e.g. TradingNotificationBridge) that the basket finished.
-                publish(BasketCompletedEvent{account_id, basket_strategy, result.successful, result.failed,
-                                             result.total,
-                                             paper_mode ? QStringLiteral("paper") : QStringLiteral("live")});
+            this,
+            [result, callback]() {
                 if (callback)
                     callback(result);
             },
@@ -2301,27 +2281,11 @@ void UnifiedTrading::place_split_orders(const QString& account_id, const SplitOr
         return;
     }
 
-    // Risk gate on the FULL quantity (a split is one intent, not N independent
-    // orders) — split chunks bypass place_order entirely. Defaults are unlimited.
-    QString split_risk = risk_block_reason(request.base_order.symbol, request.base_order.side, raw_qty,
-                                           request.base_order.price, account.trading_mode == "paper",
-                                           request.base_order.exchange);
-    const bool risk_manager_refused = !split_risk.isEmpty(); // for the audit line only
-    if (split_risk.isEmpty()) {
-        // Settings-driven gate on the whole split (one intent). Sanity / value
-        // checks see the full quantity, not one chunk.
-        const auto gate = OrderValidator::pre_trade_risk(account_id, request.base_order, !local_paper(account));
-        if (!gate.valid)
-            split_risk = gate.errors.join("; ");
-    }
-    if (!split_risk.isEmpty()) {
-        // A settings-gate refusal was audited by pre_trade_risk; audit RiskManager's here.
-        if (risk_manager_refused)
-            ut_audit_risk_rejected(account_id, account.trading_mode, request.base_order.symbol,
-                                   request.base_order.side, raw_qty, split_risk);
+    // The checks see the full quantity: a split is one intent, not N small orders.
+    if (const QString why = ut_objection(account, request.base_order, !local_paper(account), /*check_freeze=*/false);
+        !why.isEmpty()) {
         SplitOrderResult result;
-        result.results.append({request.base_order.symbol, request.base_order.exchange, false, {},
-                               "Risk check failed: " + split_risk});
+        result.results.append({request.base_order.symbol, request.base_order.exchange, false, {}, why});
         result.chunks_failed++;
         if (callback)
             callback(result);
@@ -2329,11 +2293,7 @@ void UnifiedTrading::place_split_orders(const QString& account_id, const SplitOr
     }
 
     const int total = static_cast<int>(rounded_qty);
-    const int split_size = request.split_size;
-    const int num_full = total / split_size;
-    const int remainder = total % split_size;
-    const int total_orders = num_full + (remainder > 0 ? 1 : 0);
-
+    const int total_orders = (total + request.split_size - 1) / request.split_size;
     if (total_orders > 100) {
         audit_split_refused(QStringLiteral("too many chunks (%1, maximum 100)").arg(total_orders));
         SplitOrderResult result;
@@ -2348,221 +2308,54 @@ void UnifiedTrading::place_split_orders(const QString& account_id, const SplitOr
         return;
     }
 
-    // is_paper = served by the LOCAL simulator; a PAPER account on a verified native broker
-    // paper venue goes through the broker adapter like a live one (the risk gate above
-    // already used the account's actual mode).
-    const bool is_paper = local_paper(account);
-
-    IBroker* broker = nullptr;
-    BrokerCredentials creds;
-    QString paper_portfolio_id = account.paper_portfolio_id;
-    if (!is_paper) {
-        broker = ut_broker_for(account);
-        if (!broker) {
-            audit_split_refused(QStringLiteral("broker not found"));
-            SplitOrderResult result;
-            result.results.append({request.base_order.symbol,
-                                   request.base_order.exchange,
-                                   false,
-                                   {},
-                                   "Broker not found: " + account.broker_id});
-            result.chunks_failed++;
-            if (callback)
-                callback(result);
-            return;
-        }
-        creds = AccountManager::instance().load_credentials(account_id);
-        if (creds.access_token.isEmpty()) {
-            audit_split_refused(QStringLiteral("no access token; the account is not signed in"));
-            SplitOrderResult result;
-            result.results.append({request.base_order.symbol,
-                                   request.base_order.exchange,
-                                   false,
-                                   {},
-                                   "No credentials for account " + account.display_name + ". Please authenticate."});
-            result.chunks_failed++;
-            if (callback)
-                callback(result);
-            return;
-        }
-        if (const QString refusal = paper_venue_refusal(account, *broker, creds); !refusal.isEmpty()) {
-            audit_split_refused(refusal);
-            SplitOrderResult result;
-            result.results.append({request.base_order.symbol, request.base_order.exchange, false, {}, refusal});
-            result.chunks_failed++;
-            if (callback)
-                callback(result);
-            return;
-        }
-    }
-
-    // Build the per-chunk quantity list.
-    QVector<int> chunk_qtys;
-    chunk_qtys.reserve(total_orders);
-    for (int i = 0; i < num_full; ++i)
-        chunk_qtys.append(split_size);
-    if (remainder > 0)
-        chunk_qtys.append(remainder);
-
-    UnifiedOrder base = request.base_order;
-    // Same paper MARKET-leg price backfill as place_basket_orders: resolve the live
-    // LTP from the account stream's quote cache on the calling (GUI) thread; falls
-    // through to the existing "No live price" error if no quote is cached yet.
-    if (is_paper && base.order_type == OrderType::Market && base.price <= 0.0) {
-        if (auto* stream = DataStreamManager::instance().stream_for(account_id)) {
-            const double ltp = stream->cached_quote(base.symbol).ltp;
-            if (ltp > 0.0)
-                base.price = ltp;
-        }
-    }
-    const int delay_ms = request.delay_between_ms;
-    const QString broker_id = account.broker_id;
-
-    // Audit: the split as a whole, each chunk (paper chunks by the engine, broker chunks
-    // submitted / outcome below), then the summary.
-    const QString audit_venue = is_paper ? QStringLiteral("paper") : broker_id;
-    const QString audit_mode = account.trading_mode == "paper" ? QStringLiteral("paper") : QStringLiteral("live");
     {
-        auto f = ut_order_fields(audit_venue, account_id, audit_mode, base);
-        f.append(LogField("chunks", static_cast<int>(chunk_qtys.size())));
-        f.append(LogField("split_size", split_size));
+        auto f = ut_order_fields(local_paper(account) ? QStringLiteral("paper") : account.broker_id, account_id,
+                                 account.trading_mode, request.base_order);
+        f.append(LogField("chunks", total_orders));
+        f.append(LogField("split_size", request.split_size));
         LOG_AUDIT(kUtAudit, logf("Split order submitted", f));
     }
-
-    QPointer<UnifiedTrading> self = this;
-    // Sleeps delay_ms between chunks — blocking-jobs pool (see place_basket_orders).
-    (void)QtConcurrent::run(
-        &blocking_thread_pool(),
-        [self, base, chunk_qtys, delay_ms, is_paper, broker, broker_id, creds, paper_portfolio_id, callback,
-         account_id, audit_venue, audit_mode]() {
-            SplitOrderResult result;
-
-            for (int i = 0; i < chunk_qtys.size(); ++i) {
-                if (i > 0)
-                    QThread::msleep(delay_ms);
-
-                UnifiedOrder chunk = base;
-                chunk.quantity = chunk_qtys.at(i);
-                // Each chunk is a SEPARATE live order, so it needs its own
-                // idempotency reference. Inheriting the base order's would make
-                // the broker dedupe chunks 2..N and only the first would fill.
-                chunk.client_order_id = make_client_order_ref(20);
-
-                BasketOrderResult::OrderResult r;
-                r.symbol = chunk.symbol;
-                r.exchange = chunk.exchange;
-
-                if (is_paper) {
-                    // Bare symbol + forwarded exchange/product (same contract as the
-                    // keystone) so split chunks mark + square off; no 1000.0 sentinel.
-                    const QString side_str = order_side_str(chunk.side);
-                    const QString type_str = order_type_str(chunk.order_type);
-                    const QString product = product_to_broker_str(chunk.product_type);
-                    const bool is_market = (chunk.order_type == OrderType::Market);
-                    std::optional<double> price_opt;
-                    if (chunk.price > 0)
-                        price_opt = chunk.price;
-                    std::optional<double> stop_opt;
-                    if (chunk.stop_price > 0)
-                        stop_opt = chunk.stop_price;
-                    QString fx_reason;
-                    if (is_market && !price_opt) {
-                        r.success = false;
-                        r.error = "No live price for market fill";
-                        ut_audit_rejected(audit_venue, account_id, audit_mode, chunk, r.error);
-                    } else if (!PaperMarkService::prepare_symbol_fx(paper_portfolio_id, chunk.symbol, chunk.exchange,
-                                                                    &fx_reason)) {
-                        // Refreshed per chunk (the delay between chunks can be long);
-                        // no rate -> this chunk is not booked at 1:1.
-                        r.success = false;
-                        r.error = fx_reason; // audited by PaperMarkService (missing rate)
-                    } else {
-                        try {
-                            auto paper_order =
-                                pt_place_order(paper_portfolio_id, chunk.symbol, side_str, type_str, chunk.quantity,
-                                               price_opt, stop_opt, false, chunk.exchange, product, chunk.source);
-                            if (is_market)
-                                pt_fill_order(paper_order.id, *price_opt);
-                            else
-                                OrderMatcher::instance().add_order(paper_order);
-                            r.success = true;
-                            r.order_id = paper_order.id;
-                        } catch (const std::exception& e) {
-                            r.success = false;
-                            r.error = QString("Paper order failed: %1").arg(e.what());
-                            LOG_WARN(kUtLog,
-                                     logf("Split order chunk failed (paper)", {{"account", ut_audit_account(account_id)},
-                                                                               {"symbol", chunk.symbol},
-                                                                               {"qty", chunk.quantity},
-                                                                               {"error", e.what()}}));
-                        }
-                    }
-                } else {
-                    // Worker thread — safe to block on the broker's per-second cap.
-                    rate_limit_broker(broker_id);
-                    ut_audit_submitted(broker_id, account_id, audit_mode, chunk);
-                    QElapsedTimer sent;
-                    sent.start();
-                    OrderPlaceResponse resp = broker->place_order(creds, chunk);
-                    ut_audit_outcome(broker_id, account_id, audit_mode, chunk, resp.success, resp.order_id, resp.error,
-                                     sent.elapsed());
-                    r.success = resp.success;
-                    r.order_id = resp.order_id;
-                    r.error = resp.error;
-                }
-
-                if (r.success) {
-                    result.chunks_successful++;
-                    result.total_quantity_placed += static_cast<int>(chunk.quantity);
-                } else {
-                    result.chunks_failed++;
-                }
-                result.results.append(r);
-            }
-
-            LOG_AUDIT(kUtAudit, "Split order finished",
-                      {{"venue", audit_venue},
-                       {"account", ut_audit_account(account_id)},
-                       {"mode", audit_mode},
-                       {"symbol", base.symbol},
-                       {"ok", result.chunks_successful},
-                       {"failed", result.chunks_failed},
-                       {"qty_placed", result.total_quantity_placed}});
-
-            if (!self)
-                return;
-            QMetaObject::invokeMethod(
-                self,
-                [self, result, callback]() {
-                    if (callback)
-                        callback(result);
-                },
-                Qt::QueuedConnection);
-        });
+    // Sleeps between chunks — blocking-jobs pool (see place_basket_orders).
+    (void)QtConcurrent::run(&blocking_thread_pool(), [this, account, request, total, callback]() {
+        SplitOrderResult result;
+        double closes = OrderValidator::closing_quantity(account.account_id, request.base_order); // of the whole
+        for (int left = total; left > 0; left -= request.split_size) {
+            if (left < total)
+                QThread::msleep(request.delay_between_ms);
+            UnifiedOrder chunk = request.base_order;
+            chunk.quantity = std::min(left, request.split_size);
+            // Each chunk is an order of its own: with the same reference the broker would take the
+            // second for a copy of the first.
+            chunk.client_order_id.clear();
+            const double part = std::min(closes, chunk.quantity);
+            closes -= part;
+            const auto sent = send(account, chunk, part);
+            result.results.append(
+                {chunk.symbol, chunk.exchange, sent.success, sent.order_id, sent.success ? QString() : sent.message});
+            ++(sent.success ? result.chunks_successful : result.chunks_failed);
+            if (sent.success)
+                result.total_quantity_placed += static_cast<int>(chunk.quantity);
+        }
+        LOG_AUDIT(kUtAudit, "Split order finished",
+                  {{"account", ut_audit_account(account.account_id)},
+                   {"mode", account.trading_mode},
+                   {"symbol", request.base_order.symbol},
+                   {"ok", result.chunks_successful},
+                   {"failed", result.chunks_failed},
+                   {"qty_placed", result.total_quantity_placed}});
+        QMetaObject::invokeMethod(
+            this,
+            [result, callback]() {
+                if (callback)
+                    callback(result);
+            },
+            Qt::QueuedConnection);
+    });
 }
 
 // ============================================================================
 // Basket unwind
 // ============================================================================
-
-namespace {
-bool ut_status_is_open(const QString& raw) {
-    const QString s = raw.trimmed().toLower();
-    return s == "open" || s == "pending" || s == "new" || s == "trigger pending" || s == "trigger_pending" ||
-           s == "ordered" || s == "transit" || s == "accepted" || s == "partially_filled" || s == "partial" ||
-           s == "working" || s == "open pending";
-}
-bool ut_status_is_filled(const QString& raw) {
-    const QString s = raw.trimmed().toLower();
-    return s == "filled" || s == "complete" || s == "completed" || s == "executed" || s == "traded";
-}
-const BrokerOrderInfo* ut_find_order(const QVector<BrokerOrderInfo>& book, const QString& id) {
-    for (const auto& o : book)
-        if (o.order_id == id || (!o.exchange_order_id.isEmpty() && o.exchange_order_id == id))
-            return &o;
-    return nullptr;
-}
-} // namespace
 
 QVector<UnifiedTrading::UnwindLegResult>
 UnifiedTrading::unwind_basket_legs(const QString& account_id, const QVector<BasketOrderResult::OrderResult>& legs,
@@ -2604,7 +2397,6 @@ UnifiedTrading::unwind_basket_legs(const QString& account_id, const QVector<Bask
             try {
                 if (o->status == QLatin1String("pending") || o->status == QLatin1String("partial")) {
                     pt_cancel_order(o->id);
-                    OrderMatcher::instance().remove_order(o->id);
                     did << QStringLiteral("cancelled remainder");
                 }
                 if (o->filled_qty > 0.0) {
@@ -2618,7 +2410,7 @@ UnifiedTrading::unwind_basket_legs(const QString& account_id, const QVector<Bask
                         throw std::runtime_error(fx_reason.toStdString());
                     const QString opp = (o->side == QLatin1String("buy")) ? QStringLiteral("sell") : QStringLiteral("buy");
                     auto rev = pt_place_order(account.paper_portfolio_id, o->symbol, opp, "market", o->filled_qty, px,
-                                              std::nullopt, /*reduce_only=*/true, l.exchange, QString(), source);
+                                              std::nullopt, /*reduce_only=*/true, o->exchange, o->product, source);
                     pt_fill_order(rev.id, px);
                     did << QString("reversed %1 @ %2 (paper)").arg(o->filled_qty).arg(px);
                 }
@@ -2653,7 +2445,7 @@ UnifiedTrading::unwind_basket_legs(const QString& account_id, const QVector<Bask
     bool cancelled_any = false;
     for (const auto& l : placed) {
         const BrokerOrderInfo* info = ut_find_order(*book_resp.data, l.order_id);
-        if (info && ut_status_is_open(info->status)) {
+        if (info && !order_is_done(info->status)) {
             rate_limit_broker(account.broker_id);
             const QString unwind_mode = broker_mode_tag(account);
             ut_audit_action("Order cancel requested", account.broker_id, account_id, unwind_mode,
@@ -2663,7 +2455,7 @@ UnifiedTrading::unwind_basket_legs(const QString& account_id, const QVector<Bask
                 ut_audit_action("Order cancelled", account.broker_id, account_id, unwind_mode,
                                 {{"order_id", info->order_id}, {"source", "basket_unwind"}});
             else
-                ut_audit_action(ut_outcome_unknown(c.error) ? "Order cancel outcome unknown" : "Order cancel rejected",
+                ut_audit_action(outcome_unknown(c.error) ? "Order cancel outcome unknown" : "Order cancel rejected",
                                 account.broker_id, account_id, unwind_mode,
                                 {{"order_id", info->order_id}, {"source", "basket_unwind"}, {"reason", c.error}});
             cancel_note.insert(l.order_id, c.success ? QStringLiteral("cancelled remainder")
@@ -2683,18 +2475,36 @@ UnifiedTrading::unwind_basket_legs(const QString& account_id, const QVector<Bask
         book_resp = again;
     }
 
+    // What was sold is bought back first; what was bought covers it until then.
+    const auto was_sold = [&](const BasketOrderResult::OrderResult& leg) {
+        const BrokerOrderInfo* info = ut_find_order(*book_resp.data, leg.order_id);
+        return info && order_side_from_str(info->side) == OrderSide::Sell;
+    };
+    std::stable_partition(placed.begin(), placed.end(), was_sold);
+    const auto underlying = [](const QString& symbol) {
+        const auto contract = contract_parts(symbol);
+        return contract ? contract->underlying : symbol;
+    };
     for (const auto& l : placed) {
         UnwindLegResult r{l.symbol, l.order_id, false, cancel_note.value(l.order_id), {}};
         const BrokerOrderInfo* info = ut_find_order(*book_resp.data, l.order_id);
+        const auto open_short = std::find_if(out.cbegin(), out.cend(), [&](const UnwindLegResult& done) {
+            return !done.ok && underlying(done.symbol) == underlying(l.symbol);
+        });
+        if (open_short != out.cend() && !was_sold(l)) {
+            r.error = QString("kept, because it covers %1, which could not be bought back").arg(open_short->symbol);
+            out.append(r);
+            continue;
+        }
         if (!info) {
             r.error = "not in the broker order book — cannot verify the fill, NOT reversed";
             out.append(r);
             continue;
         }
         double filled = info->filled_qty;
-        if (filled <= 0.0 && ut_status_is_filled(info->status))
+        if (filled <= 0.0 && order_state(info->status) == QLatin1String("filled"))
             filled = info->quantity; // brokers that report status but not filled_qty
-        if (ut_status_is_open(info->status) && !cancel_note.value(l.order_id).startsWith("cancelled")) {
+        if (!order_is_done(info->status) && !cancel_note.value(l.order_id).startsWith("cancelled")) {
             r.error = "still open at the broker (cancel failed) — NOT reversed";
             out.append(r);
             continue;
@@ -2731,47 +2541,6 @@ UnifiedTrading::unwind_basket_legs(const QString& account_id, const QVector<Bask
         out.append(r);
     }
     return out;
-}
-
-void UnifiedTrading::place_order_auto_split(const QString& account_id, const UnifiedOrder& order,
-                                            std::function<void(const SplitOrderResult&)> callback) {
-    const int freeze = qty_freeze_limit(order.symbol, order.exchange);
-
-    if (freeze <= 0 || order.quantity <= freeze) {
-        // No freeze limit (or within it) — place a single order synchronously
-        // via the normal path, then deliver a one-element SplitOrderResult so
-        // callers see a uniform shape. place_order's own freeze check is a
-        // no-op here because quantity <= freeze.
-        UnifiedOrderResponse resp = place_order(account_id, order);
-        SplitOrderResult result;
-        BasketOrderResult::OrderResult r;
-        r.symbol = order.symbol;
-        r.exchange = order.exchange;
-        r.success = resp.success;
-        r.order_id = resp.order_id;
-        r.error = resp.success ? QString() : resp.message;
-        result.results.append(r);
-        if (resp.success) {
-            result.chunks_successful = 1;
-            result.total_quantity_placed = static_cast<int>(order.quantity);
-        } else {
-            result.chunks_failed = 1;
-        }
-        if (callback)
-            callback(result);
-        return;
-    }
-
-    // Over the freeze limit — auto-split into chunks of `freeze`.
-    LOG_INFO("UnifiedTrading", QString("Auto-splitting %1 %2 (qty %3 > freeze %4) into chunks of %4")
-                                   .arg(account_id, order.symbol)
-                                   .arg(static_cast<qint64>(order.quantity))
-                                   .arg(freeze));
-    SplitOrderRequest req;
-    req.base_order = order;
-    req.split_size = freeze;
-    req.delay_between_ms = 100;
-    place_split_orders(account_id, req, std::move(callback));
 }
 
 } // namespace fincept::trading

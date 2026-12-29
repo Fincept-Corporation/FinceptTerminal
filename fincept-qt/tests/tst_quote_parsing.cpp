@@ -74,7 +74,10 @@ class TstQuoteParsing : public QObject {
     void full_batch_row_parses_every_field();
     void old_script_row_leaves_new_fields_absent();
     void null_values_are_absent_not_zero();
+    void saved_quote_is_marked_stale();
+    void a_chart_has_the_direction_of_its_range();
     void cache_round_trip_keeps_every_field();
+    void an_unknown_change_is_not_stored_as_unchanged();
     void cache_written_by_old_build_still_reads();
     void info_row_parses_and_marks_absent_as_nan();
     void info_row_without_symbol_uses_requested_symbol();
@@ -86,6 +89,8 @@ class TstQuoteParsing : public QObject {
     void perf_short_series_gives_absent_long_horizons();
     void perf_live_price_moves_changes_and_range();
     void perf_52w_range_and_distance();
+    void perf_range_is_as_traded_and_changes_include_dividends();
+    void a_bar_as_traded_moves_as_a_whole();
     void perf_volatility_matches_closed_form();
     void perf_asian_midnight_stamps_keep_their_session_date();
     void perf_unsorted_and_bad_bars_are_handled();
@@ -190,6 +195,43 @@ void TstQuoteParsing::null_values_are_absent_not_zero() {
     QCOMPARE(q.currency, QStringLiteral("GBp")); // trimmed, case kept (pence != pounds)
 }
 
+void TstQuoteParsing::saved_quote_is_marked_stale() {
+    // "stale" = Yahoo could not be asked, the script handed out an older row.
+    QuoteData old = quote_from_reply_row(tqp_json(R"({"symbol": "AAPL", "price": 200, "timestamp": 1794603000,
+        "served_from": "stale", "market_state": "REGULAR"})"));
+    QVERIFY(old.stale);
+    QCOMPARE(old.fetched_at, qint64(1794603000)); // its real age, not the time it was handed out
+
+    // Through the quote cache and back: a cache hit must not look current either.
+    const QJsonObject cached = quote_to_cache_json(old);
+    QVERIFY(quote_from_cache_json(cached).stale);
+    old.stale = false;
+    QVERIFY(!quote_to_cache_json(old).contains(QStringLiteral("stale")));
+
+    // Every other origin is a current quote, and so is a row that does not say.
+    for (const char* origin : {"network", "memory", "disk", "bars"}) {
+        const QJsonObject row{{QStringLiteral("symbol"), QStringLiteral("AAPL")},
+                              {QStringLiteral("price"), 200},
+                              {QStringLiteral("served_from"), QString::fromLatin1(origin)}};
+        QVERIFY2(!quote_from_reply_row(row).stale, origin);
+    }
+    QVERIFY(!quote_from_reply_row(tqp_json(R"({"symbol": "AAPL", "price": 200, "served_from": null})")).stale);
+}
+
+void TstQuoteParsing::a_chart_has_the_direction_of_its_range() {
+    // Up over the year, down over the last month.
+    const QVector<double> xs{1, 2, 3, 4, 5, 6};
+    const QVector<double> ys{100, 120, 150, 160, 155, 140};
+    QVERIFY(rose_since(xs, ys, 0));
+    QVERIFY(rose_since(xs, ys, 1));
+    QVERIFY(!rose_since(xs, ys, 3.5)); // from the first bar on screen
+    QVERIFY(!rose_since(xs, ys, 5));
+    QVERIFY(rose_since(xs, ys, 6));
+    QVERIFY(rose_since(xs, ys, 99)); // nothing in the range
+    QVERIFY(rose_since(xs, ys, std::nan("")));
+    QVERIFY(rose_since({}, {}, 0));
+}
+
 void TstQuoteParsing::cache_round_trip_keeps_every_field() {
     QuoteData q{QStringLiteral("7203.T"), QStringLiteral("Toyota"), 3418, 10, 0.29, 3429, 3343, 19521200};
     q.market_date = QStringLiteral("2026-11-13");
@@ -213,6 +255,7 @@ void TstQuoteParsing::cache_round_trip_keeps_every_field() {
     q.fifty_two_week_low = 2686;
     q.fifty_day_average = 3073.15;
     q.two_hundred_day_average = 3129.8;
+    q.source = QStringLiteral("Finnhub");
 
     // Through text, as CacheManager stores it.
     const QByteArray text = QJsonDocument(quote_to_cache_json(q)).toJson(QJsonDocument::Compact);
@@ -251,6 +294,19 @@ void TstQuoteParsing::cache_round_trip_keeps_every_field() {
     QCOMPARE(r.fifty_two_week_low, q.fifty_two_week_low);
     QCOMPARE(r.fifty_day_average, q.fifty_day_average);
     QCOMPARE(r.two_hundred_day_average, q.two_hundred_day_average);
+    QCOMPARE(r.source, q.source);
+}
+
+void TstQuoteParsing::an_unknown_change_is_not_stored_as_unchanged() {
+    // A broker's or a provider's price can come without the close it moved from.
+    QuoteData q{QStringLiteral("TCS.NS"), QStringLiteral("TCS"), 3500, kMarketDataAbsent, kMarketDataAbsent, 0, 0, 0};
+    const QByteArray text = QJsonDocument(quote_to_cache_json(q)).toJson(QJsonDocument::Compact);
+    QVERIFY(!text.contains("nan"));
+    const QuoteData r = quote_from_cache_json(QJsonDocument::fromJson(text).object());
+    QCOMPARE(r.price, 3500.0);
+    QVERIFY(std::isnan(r.change));
+    QVERIFY(std::isnan(r.change_pct));
+    QVERIFY(r.source.isEmpty());
 }
 
 void TstQuoteParsing::cache_written_by_old_build_still_reads() {
@@ -409,6 +465,46 @@ void TstQuoteParsing::perf_52w_range_and_distance() {
     QVERIFY(p.from_52w_low_pct > 0);
 }
 
+void TstQuoteParsing::perf_range_is_as_traded_and_changes_include_dividends() {
+    // A share that stayed at 100 and paid 5 on Nov 2: the closes before read 95.
+    const QDate ex(2026, 11, 2);
+    auto s = tqp_series(QDate(2025, 11, 17), QDate(2026, 11, 13), -5,
+                        [&ex](int, const QDate& d) { return d < ex ? 95.0 : 100.0; });
+    for (HistoryPoint& p : s) {
+        if (p.close < 100.0)
+            p.price_close = 100.0;
+    }
+    const PerformanceStats p = compute_performance(s);
+    QCOMPARE(p.last, 100.0);
+    QVERIFY(qFuzzyCompare(p.high_52w, 101.0)); // tqp_series(): high = close + 1 %, low = close - 1 %
+    QVERIFY(qFuzzyCompare(p.low_52w, 99.0));   // no share was ever sold at 94.05
+    QVERIFY(qFuzzyCompare(p.change_3m_pct, (100.0 / 95.0 - 1.0) * 100.0));
+    // A dividend that went off after the last bar: the level is the price, the change a return.
+    s.removeIf([&ex](const HistoryPoint& b) { return tqp_bar_ts(ex, -5) <= b.timestamp; });
+    const PerformanceStats before = compute_performance(s);
+    QCOMPARE(before.last, 100.0);
+    QCOMPARE(before.change_1w_pct, 0.0);
+}
+
+void TstQuoteParsing::a_bar_as_traded_moves_as_a_whole() {
+    HistoryPoint p;
+    p.timestamp = 1;
+    p.open = 47.5;
+    p.high = 48.0;
+    p.low = 0; // not reported
+    p.close = 48.0;
+    p.volume = 7;
+    QCOMPARE(p.as_traded().open, 47.5); // nothing paid since: the same bar
+    p.price_close = 50.0;
+    const HistoryPoint t = p.as_traded();
+    QVERIFY(qFuzzyCompare(t.open, 47.5 * 50.0 / 48.0));
+    QCOMPARE(t.high, 50.0); // the close was the high
+    QCOMPARE(t.low, 0.0);
+    QCOMPARE(t.close, 50.0);
+    QCOMPARE(t.as_traded().close, 50.0); // converting twice changes nothing
+    QCOMPARE(t.volume, 7);
+}
+
 void TstQuoteParsing::perf_volatility_matches_closed_form() {
     // Alternating +r / -r log returns: mean ~0, sample sd known in closed form.
     const double r = 0.01;
@@ -434,12 +530,15 @@ void TstQuoteParsing::perf_volatility_matches_closed_form() {
 }
 
 void TstQuoteParsing::perf_asian_midnight_stamps_keep_their_session_date() {
-    // Tokyo bars are stamped 15:00 UTC the day before; Jan 5, 2026 must stay in 2026.
-    const auto s = tqp_series(QDate(2025, 12, 1), QDate(2026, 1, 9), +9,
-                              [](int, const QDate& d) { return d.year() == 2025 ? 10.0 : 12.0; });
-    const PerformanceStats p = compute_performance(s);
-    QCOMPARE(p.as_of, QDate(2026, 1, 9));
-    QVERIFY(qFuzzyCompare(p.change_ytd_pct, 20.0));
+    // Tokyo bars are stamped 15:00 UTC the day before; Jan 5, 2026 must stay in 2026. Auckland's
+    // in summer are stamped 11:00, Honolulu would be 10:00 of the day itself.
+    for (const int utc_offset_h : {+9, +13, -10}) {
+        const auto s = tqp_series(QDate(2025, 12, 1), QDate(2026, 1, 9), utc_offset_h,
+                                  [](int, const QDate& d) { return d.year() == 2025 ? 10.0 : 12.0; });
+        const PerformanceStats p = compute_performance(s);
+        QCOMPARE(p.as_of, QDate(2026, 1, 9));
+        QVERIFY(qFuzzyCompare(p.change_ytd_pct, 20.0));
+    }
 }
 
 void TstQuoteParsing::perf_unsorted_and_bad_bars_are_handled() {

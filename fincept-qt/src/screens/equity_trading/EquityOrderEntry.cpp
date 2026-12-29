@@ -1,30 +1,43 @@
 // EquityOrderEntry.cpp — BUY/SELL form configurable per broker profile
 #include "screens/equity_trading/EquityOrderEntry.h"
 
+#include "core/i18n/MessageTexts.h"
 #include "core/logging/Logger.h"
 #include "screens/equity_trading/BasketOrdersDialog.h"
 #include "screens/equity_trading/EquityTypes.h"
 #include "services/markets/FxRateService.h"
+#include "storage/repositories/SettingsRepository.h"
 #include "trading/AccountManager.h"
 #include "trading/BrokerRegistry.h"
+#include "trading/ExitPlans.h"
 #include "trading/OptionsStrategyBuilder.h"
+#include "trading/OrderWatch.h"
+#include "trading/TradeSizing.h"
+#include "trading/charges/BrokeragePlans.h"
+#include "trading/instruments/ContractWorth.h"
+#include "trading/instruments/InstrumentService.h"
+#include "ui/formatting/AmountInput.h"
 #include "ui/formatting/FormatWidgets.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/PanelHeader.h"
 
 #include <QCheckBox>
-#include <QSignalBlocker>
+#include <QDate>
 #include <QDateTime>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QHash>
+#include <QInputDialog>
 #include <QKeySequence>
+#include <QLocale>
 #include <QMenu>
 #include <QMetaObject>
 #include <QPointer>
 #include <QScrollArea>
 #include <QShortcut>
+#include <QSignalBlocker>
 #include <QStyle>
 #include <QTimer>
 #include <QToolButton>
@@ -47,6 +60,7 @@ constexpr qint64 kStaleQuoteMs = 12000;
 // Failsafe release for the send lock: if a placement result never comes back
 // (broker hang, dropped callback) the ticket must not stay disabled forever.
 constexpr int kSendUnlockFailsafeMs = 20000;
+constexpr const char* kEoeTemplatesKey = "equity_trading.order_templates";
 } // namespace
 
 EquityOrderEntry::EquityOrderEntry(QWidget* parent) : QWidget(parent) {
@@ -208,12 +222,11 @@ EquityOrderEntry::EquityOrderEntry(QWidget* parent) : QWidget(parent) {
     product_combo_->setObjectName("eqOeCombo");
     product_combo_->addItems({tr("Intraday (MIS)"), tr("Delivery (CNC)"), tr("Margin (NRML)")});
     product_combo_->setMinimumHeight(28);
-    // MIS / CNC / NRML change the margin the broker quotes — and, on brokers that carry
-    // SL / TP only on bracket products, whether the SL / TP boxes may be used at all.
+    // MIS / CNC / NRML change the margin the broker quotes, and how a stop and target are placed.
     connect(product_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
         if (margin_timer_)
             margin_timer_->start();
-        apply_sl_tp_availability();
+        update_protection();
     });
     params->addWidget(product_title_, prow, 0);
     params->addWidget(product_combo_, prow, 1);
@@ -314,21 +327,98 @@ EquityOrderEntry::EquityOrderEntry(QWidget* parent) : QWidget(parent) {
     sl_title_->setObjectName("eqOeLabel");
     sl_edit_ = new QLineEdit;
     sl_edit_->setObjectName("eqOeInput");
-    sl_edit_->setPlaceholderText(tr("Stop Loss"));
+    sl_edit_->setPlaceholderText(tr("Price or 1%"));
     sl_edit_->setMinimumHeight(26);
 
     tp_title_ = new QLabel(tr("TP"));
     tp_title_->setObjectName("eqOeLabel");
     tp_edit_ = new QLineEdit;
     tp_edit_->setObjectName("eqOeInput");
-    tp_edit_->setPlaceholderText(tr("Take Profit"));
+    tp_edit_->setPlaceholderText(tr("Price or 2%"));
     tp_edit_->setMinimumHeight(26);
 
-    adv_layout->addWidget(sl_title_);
-    adv_layout->addWidget(sl_edit_);
-    adv_layout->addWidget(tp_title_);
-    adv_layout->addWidget(tp_edit_);
+    trail_box_ = new QCheckBox(tr("The stop follows the price"));
+    trail_box_->setToolTip(
+        tr("As the price moves your way, the stop moves with it, always at the distance it has now"));
+
+    // The quantity from the loss one is ready to take: "1%" of the balance, or an amount.
+    risk_title_ = new QLabel(tr("RISK"));
+    risk_title_->setObjectName("eqOeLabel");
+    risk_edit_ = new QLineEdit;
+    risk_edit_->setObjectName("eqOeInput");
+    risk_edit_->setPlaceholderText(tr("1% or an amount"));
+    risk_edit_->setMinimumHeight(26);
+    size_btn_ = new QPushButton(tr("SET QTY"));
+    size_btn_->setObjectName("eqTableBtn");
+    size_btn_->setMinimumHeight(26);
+    size_btn_->setCursor(Qt::PointingHandCursor);
+    connect(size_btn_, &QPushButton::clicked, this, &EquityOrderEntry::size_from_risk);
+    connect(risk_edit_, &QLineEdit::returnPressed, this, &EquityOrderEntry::size_from_risk);
+
+    protection_label_ = new QLabel;
+    protection_label_->setObjectName("eqOeBrokerage");
+    protection_label_->setWordWrap(true);
+
+    validity_title_ = new QLabel(tr("VALIDITY"));
+    validity_title_->setObjectName("eqOeLabel");
+    validity_combo_ = new QComboBox;
+    validity_combo_->setObjectName("eqOeCombo");
+    validity_combo_->setMinimumHeight(26);
+    after_market_box_ = new QCheckBox;
+    show_after_market_text();
+
+    template_title_ = new QLabel(tr("TEMPLATE"));
+    template_title_->setObjectName("eqOeLabel");
+    template_combo_ = new QComboBox;
+    template_combo_->setObjectName("eqOeCombo");
+    template_combo_->setMinimumHeight(26);
+    template_save_btn_ = new QPushButton(tr("SAVE"));
+    template_delete_btn_ = new QPushButton(tr("DELETE"));
+    auto* template_row = new QHBoxLayout;
+    template_row->setSpacing(4);
+    template_row->addWidget(template_combo_, 1);
+    for (QPushButton* button : {template_save_btn_, template_delete_btn_}) {
+        button->setObjectName("eqTableBtn");
+        button->setMinimumHeight(26);
+        button->setCursor(Qt::PointingHandCursor);
+        template_row->addWidget(button);
+    }
+    connect(template_combo_, &QComboBox::activated, this, [this](int row) {
+        template_delete_btn_->setEnabled(row > 0);
+        if (row > 0)
+            apply_template(templates_[row - 1]);
+    });
+    connect(template_save_btn_, &QPushButton::clicked, this, &EquityOrderEntry::save_template);
+    connect(template_delete_btn_, &QPushButton::clicked, this, &EquityOrderEntry::delete_template);
+    adv_layout->addWidget(template_title_);
+    adv_layout->addLayout(template_row);
+    if (const auto stored = fincept::SettingsRepository::instance().get(QString::fromLatin1(kEoeTemplatesKey));
+        stored.is_ok())
+        templates_ = trading::templates_from_json(stored.value());
+    show_templates();
+
+    auto* levels = new QGridLayout;
+    levels->setHorizontalSpacing(8);
+    levels->setVerticalSpacing(4);
+    levels->addWidget(sl_title_, 0, 0);
+    levels->addWidget(tp_title_, 0, 1);
+    levels->addWidget(sl_edit_, 1, 0);
+    levels->addWidget(tp_edit_, 1, 1);
+    levels->addWidget(trail_box_, 2, 0, 1, 2);
+    levels->addWidget(risk_title_, 3, 0, 1, 2);
+    levels->addWidget(risk_edit_, 4, 0);
+    levels->addWidget(size_btn_, 4, 1);
+    adv_layout->addLayout(levels);
+    adv_layout->addWidget(protection_label_);
+    adv_layout->addWidget(validity_title_);
+    adv_layout->addWidget(validity_combo_);
+    adv_layout->addWidget(after_market_box_);
     form->addWidget(advanced_section_);
+    connect(sl_edit_, &QLineEdit::textChanged, this, &EquityOrderEntry::update_protection);
+    connect(tp_edit_, &QLineEdit::textChanged, this, &EquityOrderEntry::update_protection);
+    connect(trail_box_, &QCheckBox::toggled, this, &EquityOrderEntry::update_protection);
+    connect(sl_edit_, &QLineEdit::editingFinished, this, [this]() { resolve_percent(sl_edit_, true); });
+    connect(tp_edit_, &QLineEdit::editingFinished, this, [this]() { resolve_percent(tp_edit_, false); });
 
     connect(advanced_toggle_, &QPushButton::clicked, this, [this]() {
         const bool show = !advanced_section_->isVisible();
@@ -566,6 +656,7 @@ EquityOrderEntry::EquityOrderEntry(QWidget* parent) : QWidget(parent) {
     connect(submit_failsafe_, &QTimer::timeout, this, [this]() {
         if (submit_locked_) {
             set_send_locked(false);
+            trading::OrderWatch::instance().watch(account_id_); // so that ORDERS says whether it arrived
             status_label_->setText(tr("No confirmation from the broker — check the order book before retrying"));
             status_label_->setStyleSheet(QString("color: %1;").arg(colors::WARNING()));
         }
@@ -592,6 +683,12 @@ EquityOrderEntry::EquityOrderEntry(QWidget* parent) : QWidget(parent) {
     stop_price_edit_->setAccessibleName(tr("Trigger price"));
     sl_edit_->setAccessibleName(tr("Stop loss price"));
     tp_edit_->setAccessibleName(tr("Take profit price"));
+    template_combo_->setAccessibleName(tr("Order template"));
+    template_save_btn_->setAccessibleName(tr("Save this ticket as a template"));
+    template_delete_btn_->setAccessibleName(tr("Delete the chosen template"));
+    risk_edit_->setAccessibleName(tr("What this trade may lose"));
+    size_btn_->setAccessibleName(tr("Set the quantity from the risk"));
+    validity_combo_->setAccessibleName(tr("Order validity"));
     submit_btn_->setAccessibleName(tr("Submit order"));
     broadcast_btn_->setAccessibleName(tr("Broadcast order to multiple accounts"));
     brokers_btn_->setAccessibleName(tr("Target broker accounts"));
@@ -652,6 +749,7 @@ EquityOrderEntry::EquityOrderEntry(QWidget* parent) : QWidget(parent) {
                 sl_edit_->clear();
             if (tp_edit_)
                 tp_edit_->clear();
+            trail_box_->setChecked(false);
             status_label_->setText(tr("Ticket cleared"));
             status_label_->setStyleSheet(QString("color: %1;").arg(colors::TEXT_SECONDARY()));
             update_cost_preview();
@@ -710,7 +808,6 @@ void EquityOrderEntry::configure_for_broker(const trading::BrokerProfile& profil
     sync_price_currency();
 
     // Update brokerage label
-    brokerage_label_->setText(profile.brokerage_info.isEmpty() ? "" : tr("Fee: %1").arg(profile.brokerage_info));
 
     // Reset form state
     qty_edit_->clear();
@@ -720,6 +817,7 @@ void EquityOrderEntry::configure_for_broker(const trading::BrokerProfile& profil
         sl_edit_->clear();
     if (tp_edit_)
         tp_edit_->clear();
+    trail_box_->setChecked(false);
     status_label_->clear();
     current_price_ = 0;
     last_price_ms_ = 0;
@@ -728,8 +826,11 @@ void EquityOrderEntry::configure_for_broker(const trading::BrokerProfile& profil
     balance_set_ = false;
     render_balance_label(); // the previous account's balance, in its currency, must not stay up
     set_send_locked(false); // a broker switch must never leave the ticket wedged
-    sl_tp_profile_ = profile;
-    apply_sl_tp_availability();
+    profile_ = profile;
+    show_broker_note();
+    show_after_market_text();
+    set_validities(profile.validities, profile.after_market_orders);
+    update_protection();
     render_price_label();
     update_cost_preview();
 }
@@ -752,27 +853,262 @@ void EquityOrderEntry::set_exchanges(const QStringList& exchanges) {
     sync_price_currency();
 }
 
-void EquityOrderEntry::apply_sl_tp_availability() {
-    // Local paper honours SL / TP (OrderMatcher's bracket registry); a broker-routed order
-    // only where the adapter transmits them for the selected product. Anywhere else they
-    // used to be dropped silently after the confirm dialog had listed them — disable AND
-    // clear the box so a value can never ride along. (UnifiedTrading also refuses such an
-    // order at the broker boundary.)
-    const trading::ProductType product = selected_product_type();
-    const bool sl_ok = is_paper_ || trading::entry_sl_tp_honoured(sl_tp_profile_, product, true, false);
-    const bool tp_ok = is_paper_ || trading::entry_sl_tp_honoured(sl_tp_profile_, product, false, true);
-    const QString tip = tr("This broker does not accept SL/TP on the entry order for this product — place a "
-                           "separate SL order");
-    auto apply = [&tip](QLineEdit* edit, bool enabled) {
-        if (!edit)
-            return;
-        if (!enabled)
-            edit->clear();
-        edit->setEnabled(enabled);
-        edit->setToolTip(enabled ? QString() : tip);
+void EquityOrderEntry::set_validities(const QStringList& validities, bool after_market) {
+    static const QHash<QString, const char*> kNames{
+        {"DAY", QT_TR_NOOP("Today")},           {"IOC", QT_TR_NOOP("Immediate or cancel")},
+        {"GTC", QT_TR_NOOP("Until cancelled")}, {"OPG", QT_TR_NOOP("At the open")},
+        {"CLS", QT_TR_NOOP("At the close")},
     };
-    apply(sl_edit_, sl_ok);
-    apply(tp_edit_, tp_ok);
+    validity_combo_->clear();
+    for (const QString& code : validities)
+        validity_combo_->addItem(kNames.contains(code) ? tr(kNames.value(code)) : code, code);
+    validity_title_->setVisible(validities.size() > 1);
+    validity_combo_->setVisible(validities.size() > 1);
+    after_market_box_->setVisible(after_market);
+    after_market_box_->setChecked(false);
+}
+
+double EquityOrderEntry::entry_price() const {
+    const QLineEdit* typed = active_type_ == 1 || active_type_ == 3 ? price_edit_
+                             : active_type_ == 2                    ? stop_price_edit_
+                                                                    : nullptr;
+    const double price = typed ? typed->text().trimmed().toDouble() : 0.0;
+    return price > 0.0 ? price : current_price_;
+}
+
+void EquityOrderEntry::show_broker_note() {
+    if (builtin_mode_)
+        return; // says how its fills are simulated
+    QStringList lines;
+    if (!profile_.brokerage_info.isEmpty())
+        lines << tr("Fee: %1").arg(profile_.brokerage_info);
+    if (!is_paper_ && profile_.market_orders_as_limit && active_type_ == 0)
+        lines << tr("%1 takes no market orders from an app: it goes out as a limit order a little beyond the last "
+                    "price, and may stay open.")
+                     .arg(profile_.display_name);
+    else if (!is_paper_ && profile_.market_orders_as_limit && active_type_ == 2)
+        lines << tr("%1 takes no stop orders without a limit from an app: it goes out with a limit a little beyond the "
+                    "trigger, and may stay open once triggered.")
+                     .arg(profile_.display_name);
+    brokerage_label_->setText(lines.join(QLatin1Char('\n')));
+}
+
+double EquityOrderEntry::tick_size() const {
+    if (const auto listing =
+            trading::InstrumentService::instance().find_in_any_list(current_symbol_, exchange_combo_->currentText()))
+        return listing->tick_size;
+    return price_digits_ >= 0 ? std::pow(10.0, -price_digits_) : 0.01;
+}
+
+void EquityOrderEntry::resolve_percent(QLineEdit* edit, bool stop) {
+    const QString typed = edit->text().trimmed();
+    if (!typed.endsWith(QLatin1Char('%')))
+        return;
+    const auto percent = fmt::read_number_input(typed);
+    const auto side = is_buy_side_ ? trading::OrderSide::Buy : trading::OrderSide::Sell;
+    const double level =
+        percent.ok() ? trading::level_from_percent(side, entry_price(), *percent.value, stop, tick_size()) : 0.0;
+    if (level > 0.0)
+        edit->setText(QString::number(level, 'f', QLocale::FloatingPointShortest));
+}
+
+void EquityOrderEntry::fill_from(const trading::UnifiedOrder& order) {
+    const auto put = [](QLineEdit* edit, double value) {
+        edit->setText(value > 0.0 ? QString::number(value, 'f', QLocale::FloatingPointShortest) : QString());
+    };
+    static const QHash<int, int> kButtons{{int(trading::OrderType::Market), 0},
+                                          {int(trading::OrderType::Limit), 1},
+                                          {int(trading::OrderType::StopLoss), 2},
+                                          {int(trading::OrderType::StopLossLimit), 3}};
+    set_buy_side(order.side == trading::OrderSide::Buy);
+    set_order_type(kButtons.value(int(order.order_type)));
+    for (int i = 0; i < product_types_.size(); ++i) {
+        if (product_types_[i].value == order.product_type)
+            product_combo_->setCurrentIndex(i);
+    }
+    put(qty_edit_, order.quantity);
+    put(price_edit_, order.price);
+    put(stop_price_edit_, order.stop_price);
+    put(sl_edit_, order.stop_loss);
+    put(tp_edit_, order.take_profit);
+    trail_box_->setChecked(order.trail > 0.0);
+    if (const int row = validity_combo_->findData(order.validity); row >= 0)
+        validity_combo_->setCurrentIndex(row);
+    if ((order.stop_loss > 0.0 || order.take_profit > 0.0) && !advanced_section_->isVisibleTo(this))
+        advanced_toggle_->click(); // nothing is sent that is not on show
+}
+
+// ── Templates ───────────────────────────────────────────────────────────────
+
+void EquityOrderEntry::show_templates(const QString& chosen) {
+    template_combo_->clear();
+    template_combo_->addItem(templates_.isEmpty() ? tr("None saved yet") : tr("Choose a template"));
+    for (const auto& t : std::as_const(templates_))
+        template_combo_->addItem(t.name);
+    template_combo_->setCurrentIndex(std::max(0, template_combo_->findText(chosen)));
+    template_delete_btn_->setEnabled(template_combo_->currentIndex() > 0);
+}
+
+void EquityOrderEntry::apply_template(const trading::OrderTemplate& wanted) {
+    trading::UnifiedOrder order = build_order();
+    order.order_type = wanted.type;
+    order.product_type = wanted.product;
+    if (!wanted.validity.isEmpty())
+        order.validity = wanted.validity;
+    if (wanted.quantity > 0.0)
+        order.quantity = wanted.quantity;
+    const double entry = order.price > 0.0 ? order.price : current_price_;
+    if (wanted.type == trading::OrderType::Limit && order.price <= 0.0)
+        order.price = entry;
+    order.stop_loss = trading::level_from_percent(order.side, entry, wanted.stop_percent, true, tick_size());
+    order.take_profit = trading::level_from_percent(order.side, entry, wanted.target_percent, false, tick_size());
+    order.trail = wanted.trail && order.stop_loss > 0.0 ? 1.0 : 0.0;
+    fill_from(order);
+    risk_edit_->setText(wanted.risk);
+    if (!wanted.risk.isEmpty())
+        size_from_risk();
+}
+
+void EquityOrderEntry::save_template() {
+    bool ok = false;
+    const QString name =
+        QInputDialog::getText(this, tr("Save template"), tr("Name"), QLineEdit::Normal,
+                              template_combo_->currentIndex() > 0 ? template_combo_->currentText() : QString(), &ok)
+            .trimmed();
+    if (!ok || name.isEmpty())
+        return;
+    const trading::UnifiedOrder order = build_order();
+    trading::OrderTemplate t;
+    t.name = name;
+    t.type = order.order_type;
+    t.product = order.product_type;
+    t.validity = order.validity;
+    t.stop_percent = trading::percent_from_level(entry_price(), order.stop_loss);
+    t.target_percent = trading::percent_from_level(entry_price(), order.take_profit);
+    t.trail = order.trail > 0.0;
+    t.risk = risk_edit_->text().trimmed();
+    if (t.risk.isEmpty())
+        t.quantity = order.quantity;
+    templates_.removeIf([&name](const auto& other) { return other.name == name; });
+    templates_.append(t);
+    fincept::SettingsRepository::instance().set(QString::fromLatin1(kEoeTemplatesKey),
+                                                trading::templates_to_json(templates_), QStringLiteral("trading"));
+    show_templates(name);
+}
+
+void EquityOrderEntry::delete_template() {
+    const QString name = template_combo_->currentText();
+    templates_.removeIf([&name](const auto& t) { return t.name == name; });
+    fincept::SettingsRepository::instance().set(QString::fromLatin1(kEoeTemplatesKey),
+                                                trading::templates_to_json(templates_), QStringLiteral("trading"));
+    show_templates();
+}
+
+double EquityOrderEntry::trail_distance() const {
+    const double stop = sl_edit_->text().trimmed().toDouble();
+    const double entry = entry_price();
+    return trail_box_->isChecked() && stop > 0.0 && entry > 0.0 ? std::abs(entry - stop) : 0.0;
+}
+
+void EquityOrderEntry::update_protection() {
+    const double stop = sl_edit_->text().trimmed().toDouble();
+    const double target = tp_edit_->text().trimmed().toDouble();
+    trail_box_->setEnabled(stop > 0.0);
+    if (!(stop > 0.0) && !(target > 0.0)) {
+        protection_label_->hide();
+        return;
+    }
+    const auto side = is_buy_side_ ? trading::OrderSide::Buy : trading::OrderSide::Sell;
+    const double entry = entry_price();
+    QStringList lines;
+    if (!trading::exit_levels_fit(side, entry, stop, target)) {
+        lines << (is_buy_side_ ? tr("For a BUY the stop belongs below the entry price and the target above it.")
+                               : tr("For a SELL the stop belongs above the entry price and the target below it."));
+    } else {
+        const auto trade = trading::trade_outlook(side, qty_edit_->text().trimmed().toDouble(), entry, stop, target,
+                                                  contract_worth().value_or(0.0));
+        QStringList parts;
+        if (trade.risk > 0.0)
+            parts << tr("Risk %1").arg(fmt_value(trade.risk));
+        if (trade.reward > 0.0)
+            parts << tr("Reward %1").arg(fmt_value(trade.reward));
+        if (const auto ratio = trade.ratio())
+            parts << QStringLiteral("1 : %1").arg(fmt::number(*ratio, 1));
+        if (!parts.isEmpty())
+            lines << parts.join(QStringLiteral(" · "));
+        // Asked once per choice, not with every price: it reads the account's login.
+        const double trail = trail_distance();
+        const QString asked = QStringLiteral("%1|%2|%3|%4|%5|%6")
+                                  .arg(account_id_)
+                                  .arg(is_paper_)
+                                  .arg(int(selected_product_type()))
+                                  .arg(stop > 0.0)
+                                  .arg(target > 0.0)
+                                  .arg(trail > 0.0);
+        if (asked != protection_asked_) {
+            protection_asked_ = asked;
+            protection_how_ =
+                builtin_mode_ || account_id_.isEmpty()
+                    ? tr("Watched by the terminal, on the prices of this paper account.")
+                    : trading::ExitPlans::means_text(account_id_, selected_product_type(), stop, target, trail);
+        }
+        lines << protection_how_;
+    }
+    protection_label_->setText(lines.join(QLatin1Char('\n')));
+    protection_label_->show();
+}
+
+void EquityOrderEntry::show_after_market_text() {
+    // In India the order waits for the next session; elsewhere it trades before and after the regular one.
+    const bool waits = profile_.region.isEmpty() || profile_.region == QLatin1String("IN");
+    after_market_box_->setText(waits ? tr("After-market order") : tr("Extended hours"));
+    after_market_box_->setToolTip(waits ? tr("Sent now, it goes to the exchange when the next session opens")
+                                        : tr("May trade before the open and after the close as well"));
+}
+
+std::optional<double> EquityOrderEntry::contract_worth() const {
+    return trading::contract_worth(broker_id_, exchange_combo_->currentText(), current_symbol_);
+}
+
+void EquityOrderEntry::size_from_risk() {
+    const auto say = [this](const QString& text) {
+        status_label_->setText(text);
+        status_label_->setStyleSheet(QString("color: %1;").arg(colors::WARNING()));
+    };
+    const QString typed = risk_edit_->text().trimmed();
+    const auto amount = fmt::read_number_input(typed);
+    if (!amount.ok() || !(*amount.value > 0.0))
+        return say(typed.isEmpty() ? tr("Enter what this trade may lose: 1% of the balance, or an amount")
+                                   : amount.error);
+    const double stop = sl_edit_->text().trimmed().toDouble();
+    const double entry = entry_price();
+    if (!(entry > 0.0) || !(stop > 0.0))
+        return say(entry > 0.0 ? tr("Set the stop-loss first: the quantity follows from its distance")
+                               : tr("There is no price of %1 yet").arg(current_symbol_));
+    double risk = *amount.value;
+    if (typed.endsWith(QLatin1Char('%'))) {
+        if (!balance_set_ || !(balance_ > 0.0))
+            return say(tr("The balance is not known yet: enter an amount"));
+        risk = balance_ * risk / 100.0;
+    }
+    // The risk is meant in the account's currency, the stop's distance is in the price's (pence for
+    // an LSE share).
+    double rate = 1.0; // account currency per 1.00 of price
+    if (!balance_currency_.isEmpty() && !current_currency_.isEmpty()) {
+        const fmt::ConvertedMoney c = fx::convert_for_display(1.0, current_currency_, balance_currency_);
+        if (!c.ok())
+            return say(tr("There is no %1 to %2 exchange rate yet")
+                           .arg(fmt::major_currency(current_currency_), balance_currency_));
+        rate = c.amount;
+    }
+    const auto worth = contract_worth();
+    if (!worth)
+        return say(tr("The contract size of %1 is not known: enter the quantity yourself").arg(current_symbol_));
+    const double lot = lot_known_ ? lot_size_ : 1.0;
+    const double quantity = trading::quantity_for_risk(risk / rate, entry, stop, lot, *worth);
+    if (!(quantity > 0.0))
+        return say(tr("Even one lot would lose more than %1").arg(fmt::money(risk, balance_currency_)));
+    qty_edit_->setText(QString::number(quantity, 'f', QLocale::FloatingPointShortest));
 }
 
 void EquityOrderEntry::set_buy_side(bool is_buy) {
@@ -806,6 +1142,7 @@ void EquityOrderEntry::set_order_type(int idx) {
     }
     price_edit_->setEnabled(idx == 1 || idx == 3);      // Limit, SL-Limit
     stop_price_edit_->setEnabled(idx == 2 || idx == 3); // SL, SL-Limit
+    show_broker_note();
     update_cost_preview();
     if (margin_timer_)
         margin_timer_->start();
@@ -873,6 +1210,15 @@ void EquityOrderEntry::sync_price_currency() {
     update_cost_preview();
 }
 
+void EquityOrderEntry::set_simulated_costs(const QString& venue) {
+    if (!builtin_mode_)
+        return;
+    brokerage_label_->setText(
+        venue.isEmpty()
+            ? tr("Simulated: 0.05% fee per fill, no slippage model.")
+            : tr("Simulated: 0.05% commission plus the taxes and fees of %1, no slippage model.").arg(venue));
+}
+
 void EquityOrderEntry::set_builtin_mode(bool on, const QString& account_currency) {
     builtin_mode_ = on;
     if (!account_currency.isEmpty())
@@ -902,8 +1248,9 @@ void EquityOrderEntry::set_builtin_mode(bool on, const QString& account_currency
         last_price_ms_ = 0;
         price_is_stale_ = false;
         set_send_locked(false);
-        sl_tp_profile_ = trading::BrokerProfile{};
-        apply_sl_tp_availability();
+        profile_ = trading::BrokerProfile{};
+        set_validities({}, false);
+        update_protection();
     }
     exchange_title_->setVisible(!on);
     exchange_combo_->setVisible(!on);
@@ -1005,7 +1352,8 @@ void EquityOrderEntry::set_mode(bool is_paper) {
     apply_mode_tone();
     if (is_paper)
         margin_label_->hide();
-    apply_sl_tp_availability(); // SL/TP availability depends on paper vs broker routing
+    show_broker_note();
+    update_protection(); // it works differently on paper
 }
 
 void EquityOrderEntry::set_symbol(const QString& symbol) {
@@ -1018,6 +1366,10 @@ void EquityOrderEntry::set_symbol(const QString& symbol) {
     if (symbol_label_)
         symbol_label_->setText(QStringLiteral("%1 · %2").arg(symbol, current_exchange_));
     if (changed) {
+        // Prices typed for the previous symbol mean nothing for this one.
+        for (QLineEdit* edit : {price_edit_, stop_price_edit_, sl_edit_, tp_edit_})
+            edit->clear();
+        trail_box_->setChecked(false);
         // The cached LTP belongs to the PREVIOUS symbol. Showing it under the new
         // ticker is a wrong price on an order ticket — clear until the new
         // symbol's first quote arrives.
@@ -1159,8 +1511,12 @@ trading::UnifiedOrder EquityOrderEntry::build_order() const {
     order.stop_price = uses_trigger ? stop_price_edit_->text().trimmed().toDouble() : 0.0;
     order.stop_loss = sl_edit_ ? sl_edit_->text().trimmed().toDouble() : 0.0;
     order.take_profit = tp_edit_ ? tp_edit_->text().trimmed().toDouble() : 0.0;
+    order.trail = trail_distance();
     order.product_type = selected_product_type();
-    order.validity = QStringLiteral("DAY");
+    order.validity = validity_combo_->currentData().toString();
+    if (order.validity.isEmpty())
+        order.validity = QStringLiteral("DAY");
+    order.amo = after_market_box_->isVisibleTo(advanced_section_) && after_market_box_->isChecked();
     return order;
 }
 
@@ -1304,7 +1660,8 @@ void EquityOrderEntry::show_order_status(const QString& msg, bool success) {
     show_status_message(msg, success);
 }
 
-void EquityOrderEntry::show_status_message(const QString& msg, bool success) {
+void EquityOrderEntry::show_status_message(const QString& given, bool success) {
+    const QString msg = i18n::message_text(given); // brokers and the paper engine answer in English
     status_label_->setText(msg);
     status_label_->setStyleSheet(QString("color: %1;").arg(success ? colors::POSITIVE() : colors::NEGATIVE()));
     // Clear only if THIS message is still showing: an older result's timer must not wipe a
@@ -1394,6 +1751,7 @@ void EquityOrderEntry::set_broker_notice(const QString& title, const QString& de
 
 void EquityOrderEntry::showEvent(QShowEvent* event) {
     QWidget::showEvent(event);
+    plan_key_.clear(); // the brokerage plan may have been changed in the Trade Journal
     if (stale_timer_)
         stale_timer_->start(); // P3: cadence only while the ticket is on screen
     update_stale_state();
@@ -1463,7 +1821,37 @@ void EquityOrderEntry::update_stale_state() {
     render_price_label();
 }
 
+QString EquityOrderEntry::charges_text(double quantity, double price) {
+    namespace charges = fincept::trading::charges;
+    const QString exchange = exchange_combo_->currentText();
+    if (builtin_mode_ || broker_id_.isEmpty() || !charges::is_indian_exchange(exchange))
+        return {}; // elsewhere only the broker can say
+    if (const QString key = broker_id_ + QLatin1Char('|') + exchange; key != plan_key_) {
+        plan_key_ = key; // read once, not with every price
+        plan_ = charges::brokerage_plan(broker_id_, exchange);
+    }
+    const auto worth = contract_worth();
+    if (!worth)
+        return {};
+    charges::Order order;
+    order.exchange = exchange;
+    order.symbol = current_symbol_;
+    order.buy = is_buy_side_;
+    order.quantity = quantity;
+    order.price = price;
+    order.multiplier = *worth;
+    order.intraday_quantity = selected_product_type() == trading::ProductType::Intraday ? quantity : 0.0;
+    order.day = QDate::currentDate();
+    const auto cost = charges::order_charges(order, plan_);
+    if (!cost)
+        return {};
+    const QString text = tr("Charges about %1").arg(fmt::money(cost->total(), QStringLiteral("INR")));
+    const auto even = charges::break_even_price(order, plan_);
+    return even ? text + QStringLiteral(" · ") + tr("break-even %1").arg(fmt_px(*even)) : text;
+}
+
 void EquityOrderEntry::update_cost_preview() {
+    update_protection();
     const double qty = qty_edit_->text().toDouble();
     double price = current_price_;
     if (active_type_ == 1 || active_type_ == 3) {
@@ -1477,8 +1865,14 @@ void EquityOrderEntry::update_cost_preview() {
         cost_label_->setToolTip(QString());
         return;
     }
+    const auto worth = contract_worth();
+    if (!worth) {
+        cost_label_->setText(tr("Est: --"));
+        cost_label_->setToolTip(tr("The contract size of %1 is not known.").arg(current_symbol_));
+        return;
+    }
     // Order value in the price currency, major unit (100 x 117.70p -> £117.70).
-    const double value = qty * price;
+    const double value = qty * price * *worth;
     QString text = tr("Est: %1").arg(fmt_value(value));
     QString tip;
     double value_in_account = NAN; // the order value in the account currency, when known
@@ -1515,6 +1909,14 @@ void EquityOrderEntry::update_cost_preview() {
         text += QStringLiteral("\n") +
                 (after >= 0.0 ? tr("Buying power after: %1").arg(fmt::money(after, balance_currency_))
                               : tr("\xE2\x9A\xA0 Exceeds buying power by %1").arg(fmt::money(-after, balance_currency_)));
+    }
+    if (const QString costs = charges_text(qty, price); !costs.isEmpty()) {
+        text += QLatin1Char('\n') + costs;
+        tip =
+            QStringList{tip, tr("Estimated from the exchanges' rates and the brokerage plan in the Trade Journal; the "
+                                "contract note rounds some of them.")}
+                .join(QLatin1Char('\n'))
+                .trimmed();
     }
     cost_label_->setText(text);
     cost_label_->setToolTip(tip);
@@ -1830,9 +2232,20 @@ void EquityOrderEntry::retranslateUi() {
     if (stop_price_edit_)
         stop_price_edit_->setPlaceholderText(tr("Trigger price"));
     if (sl_edit_)
-        sl_edit_->setPlaceholderText(tr("Stop Loss"));
+        sl_edit_->setPlaceholderText(tr("Price or 1%"));
     if (tp_edit_)
-        tp_edit_->setPlaceholderText(tr("Take Profit"));
+        tp_edit_->setPlaceholderText(tr("Price or 2%"));
+    template_title_->setText(tr("TEMPLATE"));
+    template_save_btn_->setText(tr("SAVE"));
+    template_delete_btn_->setText(tr("DELETE"));
+    show_templates(template_combo_->currentText());
+    trail_box_->setText(tr("The stop follows the price"));
+    risk_title_->setText(tr("RISK"));
+    risk_edit_->setPlaceholderText(tr("1% or an amount"));
+    size_btn_->setText(tr("SET QTY"));
+    validity_title_->setText(tr("VALIDITY"));
+    show_after_market_text();
+    set_validities(builtin_mode_ ? QStringList() : profile_.validities, !builtin_mode_ && profile_.after_market_orders);
     if (strat_strike_edit_)
         strat_strike_edit_->setPlaceholderText(tr("e.g. 22500"));
     if (strat_expiry_edit_)

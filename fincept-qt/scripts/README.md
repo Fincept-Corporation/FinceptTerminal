@@ -1,4 +1,4 @@
-# Fincept Terminal — Python scripts
+# Fincept Terminal Python scripts: market data, analytics, AI agents
 
 The Python half of the terminal: data connectors, analytics, AI agents and
 backtesting providers. The C++ application (Qt) runs them as subprocesses; none
@@ -51,7 +51,7 @@ of them is imported by C++.
 
 | Path | What it holds |
 |---|---|
-| `*_data.py` (~200) | Data connectors: macro and central banks, government statistics, markets, crypto, energy and climate, shipping, geospatial. Per-category docs in the `*_DATA_SOURCES.md` files. |
+| `*_data.py` (~200) | Data connectors: macro and central banks, government statistics, markets, crypto, energy and climate, shipping, geospatial. Guides: [stock market data](../../docs/guides/free-stock-market-data-api-python.md), [economic data](../../docs/guides/free-economic-data-api-fred-imf-world-bank.md), [China](../../docs/guides/china-a-share-data-akshare.md), [satellite and maritime](../../docs/guides/satellite-maritime-geopolitical-data.md). |
 | `yfinance_data.py` | Market data: quotes, history, company info, financials, news, search; also the daemon above. |
 | `Analytics/` | Corporate finance (M&A, LBO, DCF, startup valuation, fairness opinions), economics, fixed income, alternative investments, portfolio management, options analytics, library wrappers (ffn, Fortitudo, functime, GluonTS, gs-quant, statsmodels, PyPortfolioOpt, pypme, py_vollib) and the backtesting providers (VectorBT, Backtesting.py, Zipline, BT, Fincept). |
 | `strategies/` | Strategy library run by the Fincept backtesting provider (`_registry.py`, engine in `fincept_engine/`). |

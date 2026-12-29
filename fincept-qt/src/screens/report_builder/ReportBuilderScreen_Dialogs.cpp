@@ -339,7 +339,7 @@ void ReportBuilderScreen::show_page_setup_dialog() {
     marks->addRow(tr("Confidentiality line"), confidential);
     vl->addLayout(marks);
     auto* hint = new QLabel(tr("The pages on screen, the print view and the PDF all use this setup. The watermark is "
-                               "drawn across every page of the PDF; the .odt puts it in the header."),
+                               "drawn across every page of the PDF and the Word file; the .odt puts it in the header."),
                             dlg);
     hint->setProperty("rbRole", QStringLiteral("hint"));
     hint->setWordWrap(true);

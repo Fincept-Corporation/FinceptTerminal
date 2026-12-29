@@ -1,6 +1,7 @@
 #include "screens/launchpad/OnboardingTour.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "storage/repositories/SettingsRepository.h"
 #include "ui/theme/Theme.h"
 
@@ -141,13 +142,15 @@ void OnboardingTour::retranslateUi() {
     setWindowTitle(tr("Welcome to Fincept Terminal"));
     if (heading_)
         heading_->setText(tr("A 30-second tour"));
+    const QString example = core::market::default_symbol(core::market::MarketProfileStore::instance().current());
 
     // Step text, indexed by step order. Guarded so partial construction is safe.
     if (step_labels_.size() > 0 && step_labels_[0].title) {
         step_labels_[0].title->setText(tr("Search (Ctrl+K)"));
         step_labels_[0].body->setText(tr("Press Ctrl+K and type anything — a symbol, a screen, an action: "
-                                         "e.g. \"AAPL\", \"backtest\" or \"theme light\". Enter opens it; "
-                                         "Ctrl+Enter opens it beside the current panel."));
+                                         "e.g. \"%1\", \"backtest\" or \"theme light\". Enter opens it; "
+                                         "Ctrl+Enter opens it beside the current panel.")
+                                          .arg(example));
         step_labels_[0].tip->setText(tr("Tip: the command bar (Ctrl+\\) still takes function codes and "
                                         "verbs such as \"link panel red\"."));
     }
@@ -155,8 +158,9 @@ void OnboardingTour::retranslateUi() {
         step_labels_[1].title->setText(tr("Link panels with a colour"));
         step_labels_[1].body->setText(tr("Click the coloured dot in any panel header to add it to a link "
                                          "group. Panels in the same group share their selected symbol "
-                                         "across windows — pick AAPL in a watchlist and your charts, "
-                                         "research, and trading panels all switch."));
+                                         "across windows — pick %1 in a watchlist and your charts, "
+                                         "research, and trading panels all switch.")
+                                          .arg(example));
         step_labels_[1].tip->setText(tr("Tip: groups are shared across windows, not just the active "
                                         "one."));
     }

@@ -1,635 +1,846 @@
+// AliceBlueBroker — Alice Blue's ANT API, https://ant.aliceblueonline.com/productdocumentation/
+//
+// BrokerCredentials: access_token = the day's session, user_id = the client id (the live feed signs in
+// with both), additional_data = JSON {token_expires_at}.
+
 #include "trading/brokers/aliceblue/AliceBlueBroker.h"
 
-#include "trading/adapter/BrokerEnumMap.h"
+#include "core/logging/Logger.h"
 #include "trading/brokers/BrokerClientOrderId.h"
 #include "trading/brokers/BrokerHttp.h"
+#include "trading/brokers/BrokerListing.h"
 #include "trading/brokers/BrokerTokenUtil.h"
-#include "trading/instruments/InstrumentService.h"
+#include "trading/brokers/LostAnswer.h"
+#include "trading/brokers/MarketProtection.h"
+#include "trading/brokers/angelone/BrokerBars.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QTimeZone>
+#include <QRegularExpression>
+#include <QThread>
+#include <QUrl>
+#include <QUrlQuery>
 
 namespace fincept::trading {
+namespace {
 
-// Auth endpoint is different from the trading API base
-static const char* AUTH_URL = "https://ant.aliceblueonline.com/open-api/od/v1/vendor/getUserDetails";
-static const char* API_BASE = "https://a3.aliceblueonline.com";
+constexpr const char* kAliceTag = "AliceBlueBroker";
+const QString kAliceId = QStringLiteral("aliceblue");
+const QString kAliceName = QStringLiteral("Alice Blue");
+const QString kAliceLimits = QStringLiteral("/v1/limits/");
+const QString kAlicePlace = QStringLiteral("/v1/orders/placeorder");
+constexpr int kAliceTokensPerCall = 100;
 
-static int64_t now_ts() {
-    return QDateTime::currentSecsSinceEpoch();
+double alice_num(const QJsonObject& row, const char* key) {
+    return row.value(QLatin1String(key)).toVariant().toDouble(); // some of its numbers are text
 }
 
-// The vendor API is not consistent about JSON number vs numeric-string between endpoints.
-// toInt()/toDouble() on the wrong one silently read 0 (a position skipped as flat, a 0 price);
-// toVariant().toDouble() accepts both.
-static double ab_num(const QJsonValue& v) {
-    return v.toVariant().toDouble();
+QString alice_text(const QJsonObject& row, const char* key) {
+    return row.value(QLatin1String(key)).toVariant().toString().trimmed();
 }
 
-// ============================================================================
-// Helpers
-// ============================================================================
+// Its refusals are often nothing but a code ("EC912"). From the table in its documentation:
+QString alice_meaning(const QString& code) {
+    static const QString kWrongSide = QStringLiteral("The limit price is on the wrong side of the trigger price.");
+    static const QString kUnknown = QStringLiteral("The order is not in the order book.");
+    static const QHash<QString, QString> kMeanings{
+        {"EC003", "An error occurred at Alice Blue. Try again later."},
+        {"EC086", "This user may look, but not trade."},
+        {"EC087", "Session expired."},
+        {"EC088", "The order would have to be cut into too many slices."},
+        {"EC092", "Alice Blue does not know this product."},
+        {"EC801", "An order on BSE or BFO cannot become a stop-loss order."},
+        {"EC819", "Only the trigger price of this order can be changed."},
+        {"EC822", kWrongSide},
+        {"EC823", kWrongSide},
+        {"EC829", "There are no after-market orders for this product."},
+        {"EC830", "There are no after-market orders of this type."},
+        {"EC831", "There are no after-market orders with this validity."},
+        {"EC832", "There are no after-market orders for this segment."},
+        {"EC837", "This product does not exist in this segment."},
+        {"EC838", "This order type is not allowed."},
+        {"EC843", "Only the price and the quantity of this order can be changed."},
+        {"EC844", "Only the price and the type of this order can be changed."},
+        {"EC848", kWrongSide},
+        {"EC849", kWrongSide},
+        {"EC852", "This product is not allowed."},
+        {"EC855", "This order cannot be changed."},
+        {"EC858", "The exchange takes no orders."},
+        {"EC865", "Derivatives are not traded as Delivery."},
+        {"EC912", "Alice Blue could not place the order."},
+        {"EC915", "Alice Blue could not read the order book."},
+        {"EC919", "Alice Blue could not read the positions."},
+        {"EC921", "Alice Blue could not read the holdings."},
+        {"EC924", "Alice Blue could not read the limits."},
+        {"EC927", "Alice Blue could not read the trade book."},
+        {"EC935", "Alice Blue could not work out the margin."},
+        {"EC947", "Alice Blue does not know this instrument."},
+        {"EC948", "The quantity is too large."},
+        {"EC954", "The quantity is not a multiple of the lot size."},
+        {"EC957", "Alice Blue does not accept this price."},
+        {"EC958", "The price has to be above zero."},
+        {"EC959", "Alice Blue does not accept this trigger price."},
+        {"EC960", "The trigger price has to be above zero."},
+        {"EC969", "Derivatives do not have this product."},
+        {"EC973", kWrongSide},
+        {"EC974", kWrongSide},
+        {"EC990", "The quantity is not a multiple of the lot size."},
+        {"EC992", kUnknown},
+        {"EC993", "The order can no longer be changed."},
+        {"EC994", kUnknown},
+        {"EC996", "An after-market order cannot be an IOC order."},
+        {"EC997", kUnknown},
+        {"EC999", kUnknown},
+    };
+    return kMeanings.value(code);
+}
 
-bool AliceBlueBroker::is_token_expired(const BrokerHttpResponse& resp) {
-    if (resp.status_code == 401 || resp.status_code == 403)
-        return true;
-    if (!resp.json.isEmpty()) {
-        // ANT API returns the status indicator as `stat` (not `status`); accept
-        // both so detection works against legacy and current endpoints.
-        const QString stat = resp.json["stat"].toString();
-        const QString status = resp.json["status"].toString();
-        const QString s = !stat.isEmpty() ? stat : status;
-        if (s == "Not_Ok" || s == "Not_ok" || s == "NOT_OK")
-            return true;
-        QString emsg = resp.json["emsg"].toString().toLower();
-        if (emsg.contains("session") || emsg.contains("token") || emsg.contains("unauthori"))
-            return true;
+QString alice_explained(const QString& message) {
+    static const QRegularExpression kCode(QStringLiteral("^(EC\\d{3})\\W*$"));
+    const QString code = kCode.match(message).captured(1);
+    if (code.isEmpty())
+        return message;
+    const QString meaning = alice_meaning(code);
+    return (meaning.isEmpty() ? QStringLiteral("Alice Blue refused it.") : meaning) + " (" + code + ')';
+}
+
+// "status" and "message" in most answers, "stat" and "emsg" in some
+bool alice_ok(const BrokerHttpResponse& resp) {
+    const QString status = alice_text(resp.json, "status") + alice_text(resp.json, "stat");
+    return resp.success && status.compare(QLatin1String("Ok"), Qt::CaseInsensitive) == 0;
+}
+
+QString alice_reason(const BrokerHttpResponse& resp) {
+    if (resp.status_code == 429)
+        return kAliceName + ": too many requests at once. Try again in a minute.";
+    for (const char* key : {"emsg", "message"}) {
+        if (const QString text = alice_text(resp.json, key); !text.isEmpty())
+            return alice_explained(text);
     }
-    return false;
+    return resp.error.isEmpty() ? kAliceName + " gave no readable answer: outcome unknown." : resp.error;
 }
 
-QString AliceBlueBroker::checked_error(const BrokerHttpResponse& resp, const QString& fallback) {
-    if (!resp.json.isEmpty()) {
-        QString msg = resp.json["message"].toString();
-        if (!msg.isEmpty())
-            return msg;
-        msg = resp.json["emsg"].toString();
-        if (!msg.isEmpty())
-            return msg;
-        QString status = resp.json["status"].toString();
-        if (!status.isEmpty() && status != "Ok")
-            return QString("AliceBlue error: status=%1").arg(status);
+bool alice_session_over(const QString& reason) {
+    static const QRegularExpression kOver(
+        QStringLiteral("session\\b.*(expired|invalid)|(expired|invalid)\\b.*session|does not login"),
+        QRegularExpression::CaseInsensitiveOption);
+    return kOver.match(reason).hasMatch();
+}
+
+bool alice_nothing_there(const QString& reason) {
+    static const QRegularExpression kNone(QStringLiteral("\\bEC9(16|20|22|26)\\b|(^|: )No \\w+ (found|available)"),
+                                          QRegularExpression::CaseInsensitiveOption);
+    return kNone.match(reason).hasMatch();
+}
+
+bool alice_wrong_product(const QString& reason) {
+    static const QRegularExpression kProduct(QStringLiteral("\\bEC(092|837|852|865|969)\\b|'product'"),
+                                             QRegularExpression::CaseInsensitiveOption);
+    return kProduct.match(reason).hasMatch();
+}
+
+// "2025-05-26 14:27:43", "04-03-2026 15:21:01", "16:37:17 25-06-2025", or "15:21:01" for today
+QString alice_iso_time(const QString& text) {
+    for (const char* format : {"yyyy-MM-dd HH:mm:ss", "dd-MM-yyyy HH:mm:ss", "HH:mm:ss dd-MM-yyyy"}) {
+        if (const QString time = ist_iso_time(text, QLatin1String(format)); !time.isEmpty())
+            return time;
     }
-    if (!resp.error.isEmpty())
-        return resp.error;
-    if (!resp.raw_body.isEmpty())
-        return resp.raw_body.left(200);
-    return fallback;
+    const QString today = QDateTime::currentDateTimeUtc().toTimeZone(ist_zone()).date().toString(Qt::ISODate);
+    return ist_iso_time(today + ' ' + text, QStringLiteral("yyyy-MM-dd HH:mm:ss"));
 }
 
-// Vendor API product enum: INTRADAY, LONGTERM, MTF. The legacy NRML token
-// is from the ANT-Web product line and isn't accepted on /open-api/od/v1/* —
-// map Margin → MTF (margin trading facility, the new equivalent).
-// Vendor API enums:
-//   Product: INTRADAY, LONGTERM, MTF. Legacy NRML is from ANT-Web and isn't
-//   accepted on /open-api/od/v1/* — Margin and MTF both map to MTF.
-//   OrderType: MARKET, LIMIT, SLM (trigger-only market), SL (trigger+limit).
-const BrokerEnumMap<QString>& AliceBlueBroker::ab_enum_map() {
-    static const auto m = [] {
-        BrokerEnumMap<QString> x;
-        x.set(OrderType::Market, "MARKET");
-        x.set(OrderType::Limit, "LIMIT");
-        x.set(OrderType::StopLoss, "SLM");
-        x.set(OrderType::StopLossLimit, "SL");
-        x.set(ProductType::Intraday, "INTRADAY");
-        x.set(ProductType::Delivery, "LONGTERM");
-        x.set(ProductType::Margin, "MTF");
-        x.set(ProductType::MTF, "MTF");
-        return x;
-    }();
-    return m;
+bool alice_is_contract(const Instrument& listing) {
+    return listing.instrument_type == InstrumentType::FUT || listing.instrument_type == InstrumentType::CE ||
+           listing.instrument_type == InstrumentType::PE;
 }
 
-// AliceBlue history API: "1" for intraday (all resolutions), "D" for daily
-QString AliceBlueBroker::ab_resolution(const QString& resolution) {
-    if (resolution == "D" || resolution == "1D" || resolution == "W" || resolution == "1W")
-        return "D";
-    return "1"; // 1m, 5m, 15m, 30m, 60m, 1h all use "1" (1-minute bars)
+// Its words for a product, the likelier one first. The documentation has none for a contract that is
+// carried overnight: other clients send NRML, one of its own examples says LONGTERM.
+QStringList alice_products(ProductType product, const Instrument& listing) {
+    if (listing.instrument_type == InstrumentType::INDEX)
+        return {};
+    const bool contract = alice_is_contract(listing);
+    switch (product) {
+        case ProductType::Intraday:
+            return {QStringLiteral("INTRADAY")};
+        case ProductType::Delivery:
+            return contract ? QStringList() : QStringList{QStringLiteral("LONGTERM")};
+        case ProductType::MTF:
+            return contract ? QStringList() : QStringList{QStringLiteral("MTF")};
+        case ProductType::Margin:
+            return contract ? QStringList{QStringLiteral("NRML"), QStringLiteral("LONGTERM")} : QStringList();
+        case ProductType::CoverOrder:
+        case ProductType::BracketOrder:
+            break;
+    }
+    return {};
 }
 
-// ============================================================================
-// Auth headers — Bearer session token only
-// ============================================================================
+QString alice_no_product(const Instrument& listing) {
+    if (listing.instrument_type == InstrumentType::INDEX)
+        return listing.symbol + QStringLiteral(" is an index. Trade its futures or options.");
+    return alice_is_contract(listing)
+               ? QStringLiteral("Alice Blue trades derivatives as Intraday (MIS) or Margin (NRML) only.")
+               : QStringLiteral("Alice Blue trades shares as Intraday (MIS), Delivery (CNC) or MTF only.");
+}
+
+QString alice_side(OrderSide side) {
+    return side == OrderSide::Buy ? QStringLiteral("BUY") : QStringLiteral("SELL");
+}
+
+double alice_price(double price, const Instrument& listing) {
+    return tick_price_text(price, listing.tick_size).toDouble();
+}
+
+QJsonObject alice_type_and_prices(const Instrument& listing, OrderType type, double price, double stop_price) {
+    const bool stop = type == OrderType::StopLoss || type == OrderType::StopLossLimit;
+    const bool limit = type == OrderType::Limit || type == OrderType::StopLossLimit;
+    return {{"orderType", stop ? (limit ? "SL" : "SLM") : (limit ? "LIMIT" : "MARKET")},
+            {"price", limit ? alice_price(price, listing) : 0.0},
+            {"slTriggerPrice", stop ? alice_price(stop_price, listing) : 0.0}};
+}
+
+QJsonObject alice_order_terms(const Instrument& listing, const UnifiedOrder& order) {
+    QJsonObject terms = alice_type_and_prices(listing, order.order_type, order.price, order.stop_price);
+    terms["exchange"] = listing.brexchange;
+    terms["instrumentId"] = QString::number(listing.instrument_token);
+    terms["transactionType"] = alice_side(order.side);
+    terms["quantity"] = qRound64(order.quantity);
+    terms["orderComplexity"] = order.amo ? "AMO" : "REGULAR";
+    terms["validity"] = order.validity.isEmpty() ? QStringLiteral("DAY") : order.validity.toUpper();
+    return terms;
+}
+
+QString alice_order_state(const QJsonObject& order) {
+    static const QHash<QString, QString> kOwnWords{
+        {"after market order req received", "pending"},
+        {"modify after market order req received", "pending"},
+        {"cancelled after market order", "cancelled"},
+    };
+    const QString word = alice_text(order, "orderStatus").toLower();
+    const QString state = kOwnWords.value(word, order_state(word));
+    return state == QLatin1String("open") && alice_num(order, "filledQuantity") > 0 ? QStringLiteral("partial") : state;
+}
+
+// A contract that is carried is NRML in the app, whatever it is called there.
+QString alice_app_product(const QJsonObject& row, const QString& exchange) {
+    const QString word = alice_text(row, "product");
+    const bool shares = exchange == QLatin1String("NSE") || exchange == QLatin1String("BSE");
+    return !shares && product_from_broker_str(word) == ProductType::Delivery ? QStringLiteral("NRML") : word;
+}
+
+ListingName alice_app_name(const QJsonObject& row) {
+    return app_name(alice_text(row, "tradingSymbol"), alice_text(row, "exchange"), kAliceId,
+                    alice_text(row, "instrumentId").toLongLong());
+}
+
+// The exchange of a price call: an index is "NSE::index" there.
+QString alice_price_exchange(const Instrument& listing) {
+    const QString exchange = listing.brexchange.toUpper();
+    return listing.instrument_type == InstrumentType::INDEX ? exchange + "::index" : exchange;
+}
+
+QString alice_price_key(const QString& exchange, const QString& token) {
+    return exchange.section(QLatin1String("::"), 0, 0) + '|' + token;
+}
+
+} // namespace
 
 QMap<QString, QString> AliceBlueBroker::auth_headers(const BrokerCredentials& creds) const {
-    return {
-        {"Authorization", "Bearer " + creds.access_token},
-        {"Content-Type", "application/json"},
-        {"Accept", "application/json"},
-    };
+    return {{"Authorization", "Bearer " + creds.access_token}};
 }
 
-// ============================================================================
-// Phase 2: exchange_token
-// Checksum = SHA256(userId + authCode + apiSecret) — hex digest
-// POST https://ant.aliceblueonline.com/open-api/od/v1/vendor/getUserDetails
-// No auth header needed — checksum is the credential
-// Response: { "stat": "Ok", "userSession": "...", "clientId": "..." }
-// ============================================================================
+ApiResponse<QJsonArray> AliceBlueBroker::ask(const BrokerCredentials& creds, const QString& path,
+                                             const QJsonValue& body) const {
+    const QString url = QLatin1String(base_url()) + path;
+    const QByteArray bytes = (body.isArray() ? QJsonDocument(body.toArray()) : QJsonDocument(body.toObject()))
+                                 .toJson(QJsonDocument::Compact);
+    const auto send = [&] {
+        auto& http = BrokerHttp::instance();
+        return body.isNull() ? http.get(url, auth_headers(creds))
+                             : http.send("POST", url, bytes, "application/json", auth_headers(creds));
+    };
+    BrokerHttpResponse resp = send();
+    for (int pause = 1; resp.status_code == 429 && pause <= 2; ++pause) { // turned away, not carried out
+        QThread::sleep(pause);
+        resp = send();
+    }
+    if (alice_ok(resp))
+        return {true, resp.json.value("result").toArray()};
+    // "Forbidden" may be about this one thing; an account that may not see its own limits has no session.
+    const QString reason = alice_reason(resp);
+    const bool over =
+        resp.status_code == 401 || (resp.status_code == 403 && path == kAliceLimits) || alice_session_over(reason);
+    return {false, std::nullopt, over ? "[TOKEN_EXPIRED] " + reason : http_failure(resp, reason)};
+}
+
+ApiResponse<QJsonArray> AliceBlueBroker::rows(const BrokerCredentials& creds, const QString& path) const {
+    const auto answer = ask(creds, path);
+    return answer.success || !alice_nothing_there(answer.error) ? answer : ApiResponse<QJsonArray>{true, QJsonArray()};
+}
+
+ApiResponse<QJsonObject> AliceBlueBroker::ask_about_order(const BrokerCredentials& creds, const QString& path,
+                                                          const QJsonValue& body) const {
+    const auto answer = ask(creds, path, body);
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
+    const QJsonObject entry = answer.data->at(0).toObject();
+    const QString status = alice_text(entry, "status").toLower();
+    if (status.isEmpty() || status == QLatin1String("ok") || status == QLatin1String("success"))
+        return {true, entry};
+    const QString why = alice_explained(alice_text(entry, "message"));
+    return {false, std::nullopt, why.isEmpty() ? QStringLiteral("Alice Blue refused it.") : why};
+}
+
+ApiResponse<QJsonObject> AliceBlueBroker::ask_in_product(const BrokerCredentials& creds, const QString& path,
+                                                         QJsonObject terms, const QStringList& products) const {
+    ApiResponse<QJsonObject> answer;
+    for (const QString& product : products) {
+        terms["product"] = product;
+        answer = ask_about_order(creds, path, path == kAlicePlace ? QJsonValue(QJsonArray{terms}) : QJsonValue(terms));
+        if (answer.success || !alice_wrong_product(answer.error))
+            break;
+    }
+    return answer;
+}
+
+// ── Session ─────────────────────────────────────────────────────────────────
 
 TokenExchangeResponse AliceBlueBroker::exchange_token(const QString& api_key, const QString& api_secret,
                                                       const QString& auth_code) {
-    // api_key = userId, api_secret = apiSecret, auth_code = request/auth token
-    QString checksum_input = api_key + auth_code + api_secret;
-    QString checksum = QString(QCryptographicHash::hash(checksum_input.toUtf8(), QCryptographicHash::Sha256).toHex());
+    // "https://…/?authCode=…&userId=…", or the code alone
+    const QUrlQuery address(QUrl(auth_code.trimmed()));
+    const bool pasted = address.hasQueryItem("authCode");
+    const QString code = pasted ? address.queryItemValue("authCode", QUrl::FullyDecoded) : auth_code.trimmed();
+    const QString user =
+        address.hasQueryItem("userId") ? address.queryItemValue("userId", QUrl::FullyDecoded) : api_key.trimmed();
+    const QByteArray checksum =
+        QCryptographicHash::hash((user + code + api_secret.trimmed()).toUtf8(), QCryptographicHash::Sha256).toHex();
+    const auto resp = BrokerHttp::instance().post_json(QLatin1String(base_url()) + "/v1/vendor/getUserDetails",
+                                                       {{"checkSum", QString::fromLatin1(checksum)}});
+    BrokerCredentials session;
+    session.access_token = resp.json.value("userSession").toString();
+    if (session.access_token.isEmpty()) {
+        const QString reason = alice_reason(resp);
+        LOG_ERROR(kAliceTag, logf("Broker sign-in failed", {{"broker", kAliceId}, {"error", reason}}));
+        return {.success = false,
+                .error = reason + QStringLiteral(" A code works once: sign in again at "
+                                                 "ant.aliceblueonline.com/?appcode=(your app code) and paste the "
+                                                 "address it ends at.")};
+    }
+    const QString client = resp.json.value("clientId").toString();
+    LOG_INFO(kAliceTag, logf("Broker sign-in succeeded", {{"broker", kAliceId}, {"account", log_mask(client)}}));
 
-    QJsonObject body;
-    body["checkSum"] = checksum;
-
-    QMap<QString, QString> headers = {
-        {"Content-Type", "application/json"},
-        {"Accept", "application/json"},
-    };
-
-    auto resp = BrokerHttp::instance().post_json(AUTH_URL, body, headers);
-
-    if (!resp.success)
-        return {.success = false, .error = checked_error(resp, "Network error")};
-
-    QString stat = resp.json["stat"].toString();
-    if (stat != "Ok")
-        return {.success = false, .error = checked_error(resp, "Authentication failed")};
-
-    QString session = resp.json["userSession"].toString();
-    QString client_id = resp.json["clientId"].toString();
-
-    if (session.isEmpty())
-        return {.success = false, .error = "No userSession in response"};
-
-    // AliceBlue session tokens are flushed at the daily reset; the live sweep is
-    // authoritative — this is only a startup hint. No silent refresh (re-auth
-    // needs a fresh web-login auth code).
-    const QString extra = with_token_expiry({}, next_ist_flush_epoch(6, 0));
-    // clientId is the account identifier, not a refresh token — it used to be
-    // passed positionally into the refresh_token slot, which left user_id empty
-    // everywhere the account is displayed or reconciled.
-    return {.success = true, .access_token = session, .user_id = client_id, .additional_data = extra};
+    // The live feed lets nobody in before this.
+    const QJsonObject feed{{"source", "API"}, {"userId", client}};
+    ask(session, "/v1/profile/invalidateWsSess", feed); // that of an earlier sign-in, if there is one
+    if (const auto opened = ask(session, "/v1/profile/createWsSess", feed); !opened.success)
+        LOG_WARN(kAliceTag, logf("No session for the live feed", {{"broker", kAliceId}, {"error", opened.error}}));
+    return {.success = true,
+            .access_token = session.access_token,
+            .user_id = client,
+            .additional_data = with_token_expiry({}, next_ist_flush_epoch(6, 0))};
 }
 
-// ============================================================================
-// Phase 3: Order operations
-// ============================================================================
+// ── Orders ──────────────────────────────────────────────────────────────────
 
 OrderPlaceResponse AliceBlueBroker::place_order(const BrokerCredentials& creds, const UnifiedOrder& order) {
-    auto hdrs = auth_headers(creds);
+    const auto listing = broker_listing(order.symbol, order.exchange, kAliceId);
+    if (!listing)
+        return {false, {}, no_listing_reason(order.symbol, order.exchange, kAliceId, kAliceName)};
+    const QStringList products = alice_products(order.product_type, *listing);
+    if (products.isEmpty())
+        return {false, {}, alice_no_product(*listing)};
+    const QString tag = client_order_ref_for(order, 20);
+    QJsonObject terms = alice_order_terms(*listing, order);
+    const QString validity = terms.value("validity").toString();
+    if (validity != QLatin1String("DAY") && validity != QLatin1String("IOC"))
+        return {false, {}, "Alice Blue takes DAY and IOC orders, not " + validity + '.'};
+    terms["orderTag"] = tag;
+    terms["slLegPrice"] = 0;
+    terms["targetLegPrice"] = 0;
+    terms["disclosedQuantity"] = 0;
+    terms["marketProtectionPercent"] = "";
+    terms["trailingSlAmount"] = "";
 
-    // instrumentId must be the numeric exchange token (string) — it is the ONLY symbol
-    // identifier in the vendor placeorder payload. The equity ticket does not carry one
-    // (only the F&O chain fills UnifiedOrder::instrument_token), so resolve it from the
-    // instrument master exactly as get_history() does. Sending the old "0" placeholder
-    // could never match a contract; refuse instead of transmitting it.
-    QString instrument_id = order.instrument_token;
-    if (instrument_id.isEmpty() || instrument_id == QLatin1String("0")) {
-        instrument_id.clear();
-        const QString bid = creds.broker_id.isEmpty() ? QStringLiteral("aliceblue") : creds.broker_id;
-        const auto tok = InstrumentService::instance().instrument_token(order.symbol, order.exchange, bid);
-        if (tok.has_value() && tok.value() > 0)
-            instrument_id = QString::number(static_cast<qlonglong>(tok.value()));
+    const auto answer = ask_in_product(creds, kAlicePlace, terms, products);
+    QString order_id = alice_text(answer.data.value_or(QJsonObject()), "brokerOrderId");
+    // No answer in time says nothing about the order: look whether it is there.
+    if (order_id.isEmpty() && (answer.success || answer_lost(answer.error))) {
+        const QJsonArray book = rows(creds, "/v1/orders/book").data.value_or(QJsonArray());
+        for (const QJsonValue& row : book) {
+            if (alice_text(row.toObject(), "orderTag") == tag)
+                order_id = alice_text(row.toObject(), "brokerOrderId");
+        }
     }
-    if (instrument_id.isEmpty())
-        return {false, "",
-                "AliceBlue place_order: instrument token not found for " + order.exchange + ":" + order.symbol +
-                    " (instrument master not loaded yet?)"};
-
-    QJsonObject item;
-    item["exchange"] = order.exchange;
-    item["instrumentId"] = instrument_id;
-    item["transactionType"] = (order.side == OrderSide::Buy) ? "BUY" : "SELL";
-    item["quantity"] = order.quantity;
-    item["product"] = ab_enum_map().product_or(order.product_type, "INTRADAY");
-    item["orderComplexity"] = "REGULAR";
-    item["orderType"] = ab_enum_map().order_type_or(order.order_type, "MARKET");
-    item["validity"] = "DAY";
-    item["price"] = (order.order_type == OrderType::Market) ? "0" : QString::number(order.price, 'f', 2);
-    item["slTriggerPrice"] = (order.order_type == OrderType::StopLoss || order.order_type == OrderType::StopLossLimit)
-                                 ? QString::number(order.stop_price, 'f', 2)
-                                 : "0";
-    item["slLegPrice"] = "";
-    item["targetLegPrice"] = "";
-    item["disclosedQuantity"] = "";
-    item["marketProtectionPercent"] = "";
-    item["deviceId"] = "";
-    item["trailingSlAmount"] = "";
-    item["apiOrderSource"] = "";
-    item["algoId"] = "";
-    // Stable per order intent (UnifiedOrder::client_order_id) so a retry after an 8s
-    // client-side timeout carries the same reference (see BrokerClientOrderId.h).
-    item["orderTag"] = client_order_ref_for(order, 20);
-
-    // API expects an array of one item
-    QJsonArray payload;
-    payload.append(item);
-
-    auto resp =
-        BrokerHttp::instance().post_json_array(QString(API_BASE) + "/open-api/od/v1/orders/placeorder", payload, hdrs);
-
-    if (!resp.success)
-        return {false, "", checked_error(resp, "Network error")};
-    if (is_token_expired(resp))
-        return {false, "", "[TOKEN_EXPIRED]"};
-
-    QString status = resp.json["status"].toString();
-    if (status != "Ok")
-        return {false, "", checked_error(resp, "Place order failed")};
-
-    QJsonArray results = resp.json["result"].toArray();
-    if (results.isEmpty())
-        return {false, "", "No result in response"};
-
-    QJsonObject result = results[0].toObject();
-    // Check for per-result error (AliceBlue may return top-level Ok but result error)
-    QString result_status = result["status"].toString();
-    if (!result_status.isEmpty() && result_status != "Ok" && result["brokerOrderId"].toString().isEmpty())
-        return {false, "", result["message"].toString()};
-
-    QString order_id = result["brokerOrderId"].toString();
     if (order_id.isEmpty())
-        return {false, "", "No brokerOrderId in response"};
-
-    return {true, order_id, ""};
+        return {false,
+                {},
+                answer.success ? "Alice Blue gave no number for the order: outcome unknown. Look in the order book."
+                               : answer.error};
+    return {true, order_id};
 }
 
-ApiResponse<QJsonObject> AliceBlueBroker::modify_order(const BrokerCredentials& creds, const QString& order_id,
-                                                       const QJsonObject& mods) {
-    int64_t ts = now_ts();
-    auto hdrs = auth_headers(creds);
-
-    QJsonObject body;
-    body["brokerOrderId"] = order_id;
-    body["quantity"] = mods.value("quantity").toInt(0);
-    body["orderType"] = mods.contains("order_type") ? mods["order_type"].toString() : "LIMIT";
-    body["slTriggerPrice"] =
-        mods.contains("trigger_price") ? QString::number(mods["trigger_price"].toDouble(), 'f', 2) : "0";
-    body["price"] = mods.contains("price") ? QString::number(mods["price"].toDouble(), 'f', 2) : "0";
-    body["slLegPrice"] = "";
-    body["trailingSlAmount"] = "";
-    body["targetLegPrice"] = "";
-    body["validity"] = "DAY";
-    body["disclosedQuantity"] = "0";
-    body["marketProtection"] = "";
-    body["deviceId"] = "";
-
-    auto resp = BrokerHttp::instance().post_json(QString(API_BASE) + "/open-api/od/v1/orders/modify", body, hdrs);
-
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Network error"), ts};
-    if (is_token_expired(resp))
-        return {false, std::nullopt, "[TOKEN_EXPIRED]", ts};
-
-    if (resp.json["status"].toString() != "Ok")
-        return {false, std::nullopt, checked_error(resp, "Modify failed"), ts};
-
-    return {true, resp.json, "", ts};
+OrderPlaceResponse AliceBlueBroker::change_order(const BrokerCredentials& creds, const OrderChange& change) {
+    const auto refuse = [&change](const QString& why) { return OrderPlaceResponse{false, change.now.order_id, why}; };
+    const auto listing = broker_listing(change.now.symbol, change.now.exchange, kAliceId);
+    if (!listing)
+        return refuse(no_listing_reason(change.now.symbol, change.now.exchange, kAliceId, kAliceName));
+    // It wants a quantity with every change; whether of the whole order or its open part, it does not say.
+    if (change.now.filled_qty > 0)
+        return refuse("This order is partly filled. Cancel what is left of it and place a new one.");
+    QJsonObject terms = alice_type_and_prices(*listing, change.type, change.price, change.stop_price);
+    terms["brokerOrderId"] = change.now.order_id;
+    terms["quantity"] = qRound64(change.quantity);
+    terms["validity"] = "DAY"; // an IOC order does not rest
+    terms["slLegPrice"] = 0;
+    terms["targetLegPrice"] = 0;
+    terms["disclosedQuantity"] = 0;
+    terms["marketProtectionPercent"] = "";
+    terms["trailingSlAmount"] = 0;
+    const auto answer = ask_about_order(creds, "/v1/orders/modify", terms);
+    if (!answer.success)
+        return refuse(answer.error);
+    const QString order_id = alice_text(*answer.data, "brokerOrderId");
+    return {true, order_id.isEmpty() ? change.now.order_id : order_id};
 }
 
 ApiResponse<QJsonObject> AliceBlueBroker::cancel_order(const BrokerCredentials& creds, const QString& order_id) {
-    int64_t ts = now_ts();
-    auto hdrs = auth_headers(creds);
-
-    QJsonObject body;
-    body["brokerOrderId"] = order_id;
-
-    auto resp = BrokerHttp::instance().post_json(QString(API_BASE) + "/open-api/od/v1/orders/cancel", body, hdrs);
-
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Network error"), ts};
-    if (is_token_expired(resp))
-        return {false, std::nullopt, "[TOKEN_EXPIRED]", ts};
-
-    if (resp.json["status"].toString() != "Ok")
-        return {false, std::nullopt, checked_error(resp, "Cancel failed"), ts};
-
-    return {true, resp.json, "", ts};
+    return ask_about_order(creds, "/v1/orders/cancel", QJsonObject{{"brokerOrderId", order_id}});
 }
-
-// ============================================================================
-// Phase 4: Read operations
-// ============================================================================
 
 ApiResponse<QVector<BrokerOrderInfo>> AliceBlueBroker::get_orders(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-    auto hdrs = auth_headers(creds);
-
-    auto resp = BrokerHttp::instance().get(QString(API_BASE) + "/open-api/od/v1/orders/book", hdrs);
-
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Network error"), ts};
-    if (is_token_expired(resp))
-        return {false, std::nullopt, "[TOKEN_EXPIRED]", ts};
-
-    // "No orders" returns status Ok with empty result or error message — treat as empty
-    if (resp.json["status"].toString() != "Ok") {
-        QString msg = resp.json["message"].toString();
-        if (msg.contains("Failed to retrieve") || msg.contains("No orders", Qt::CaseInsensitive))
-            return {true, QVector<BrokerOrderInfo>{}, "", ts};
-        return {false, std::nullopt, checked_error(resp, "Fetch orders failed"), ts};
-    }
-
-    QJsonArray results = resp.json["result"].toArray();
+    const auto book = rows(creds, "/v1/orders/book");
+    if (!book.success)
+        return {false, std::nullopt, book.error};
     QVector<BrokerOrderInfo> orders;
-    orders.reserve(results.size());
-
-    auto parse_status = [](const QString& s) -> QString {
-        QString ls = s.toLower();
-        if (ls == "complete")
-            return "filled";
-        if (ls == "open")
-            return "open";
-        if (ls == "cancelled")
-            return "cancelled";
-        if (ls == "rejected")
-            return "rejected";
-        return ls;
-    };
-
-    for (const auto& item : results) {
-        QJsonObject o = item.toObject();
+    for (const QJsonValue& row : *book.data) {
+        const QJsonObject o = row.toObject();
+        const ListingName name = alice_app_name(o);
+        const QString type = alice_text(o, "orderType");
+        const auto known_type = order_type_from_str(type);
         BrokerOrderInfo info;
-        info.order_id = o["brokerOrderId"].toString();
-        info.symbol = o["formattedInstrumentName"].toString().isEmpty() ? o["tradingSymbol"].toString()
-                                                                        : o["formattedInstrumentName"].toString();
-        info.exchange = o["exchange"].toString();
-        info.quantity = ab_num(o["quantity"]);
-        info.filled_qty = ab_num(o["filledQuantity"]);
-        info.price = ab_num(o["price"]);
-        info.trigger_price = ab_num(o["slTriggerPrice"]);
-        info.status = parse_status(o["orderStatus"].toString());
-        info.side = (o["transactionType"].toString() == "BUY") ? "buy" : "sell";
-        info.order_type = o["orderType"].toString();
-        info.product_type = o["product"].toString();
-        info.timestamp = o["orderTime"].toString();
+        info.order_id = alice_text(o, "brokerOrderId");
+        info.exchange_order_id = alice_text(o, "exchangeOrderId");
+        info.symbol = name.symbol;
+        info.exchange = name.exchange;
+        info.side = alice_text(o, "transactionType").toLower();
+        info.order_type = known_type ? QLatin1String(order_type_str(*known_type)) : type;
+        info.product_type = alice_app_product(o, name.exchange);
+        info.quantity = alice_num(o, "quantity");
+        info.price = alice_num(o, "price");
+        info.trigger_price = info.stop_price = alice_num(o, "slTriggerPrice");
+        info.filled_qty = alice_num(o, "filledQuantity");
+        info.avg_price = alice_num(o, "averageTradedPrice");
+        info.status = alice_order_state(o);
+        info.timestamp = alice_iso_time(alice_text(o, "orderTime"));
+        info.message = alice_text(o, "rejectionReason");
         orders.append(info);
     }
-
-    return {true, orders, "", ts};
+    return {true, orders};
 }
 
-ApiResponse<QJsonObject> AliceBlueBroker::get_trade_book(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-    auto hdrs = auth_headers(creds);
-
-    auto resp = BrokerHttp::instance().get(QString(API_BASE) + "/open-api/od/v1/orders/trades", hdrs);
-
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Network error"), ts};
-    if (is_token_expired(resp))
-        return {false, std::nullopt, "[TOKEN_EXPIRED]", ts};
-
-    return {true, resp.json, "", ts};
+ApiResponse<QVector<BrokerFill>> AliceBlueBroker::get_fills(const BrokerCredentials& creds) {
+    const auto book = rows(creds, "/v1/orders/trades");
+    if (!book.success)
+        return {false, std::nullopt, book.error};
+    QVector<BrokerFill> fills;
+    for (const QJsonValue& row : *book.data) {
+        const QJsonObject t = row.toObject();
+        const auto side = order_side_from_str(alice_text(t, "transactionType"));
+        if (!side)
+            continue;
+        const ListingName name = alice_app_name(t);
+        BrokerFill fill;
+        fill.fill_id = alice_text(t, "exchangeTradeId");
+        fill.order_id = alice_text(t, "brokerOrderId");
+        fill.symbol = name.symbol;
+        fill.exchange = name.exchange;
+        fill.product_type = alice_app_product(t, name.exchange);
+        fill.side = *side;
+        fill.quantity = alice_num(t, "filledQuantity");
+        fill.price = alice_num(t, "tradedPrice");
+        fill.timestamp = alice_iso_time(alice_text(t, "fillTimestamp"));
+        fills.append(fill);
+    }
+    return {true, fills};
 }
+
+// ── Portfolio ───────────────────────────────────────────────────────────────
 
 ApiResponse<QVector<BrokerPosition>> AliceBlueBroker::get_positions(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-    auto hdrs = auth_headers(creds);
-
-    auto resp = BrokerHttp::instance().get(QString(API_BASE) + "/open-api/od/v1/positions", hdrs);
-
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Network error"), ts};
-    if (is_token_expired(resp))
-        return {false, std::nullopt, "[TOKEN_EXPIRED]", ts};
-
-    if (resp.json["status"].toString() != "Ok") {
-        QString msg = resp.json["message"].toString();
-        if (msg.contains("No position") || msg.contains("not found", Qt::CaseInsensitive) ||
-            msg.contains("Failed to retrieve"))
-            return {true, QVector<BrokerPosition>{}, "", ts};
-        return {false, std::nullopt, checked_error(resp, "Fetch positions failed"), ts};
-    }
-
-    QJsonArray results = resp.json["result"].toArray();
-    QVector<BrokerPosition> positions;
-
-    for (const auto& item : results) {
-        QJsonObject p = item.toObject();
-        const double net_qty = ab_num(p["netQuantity"]);
-        if (net_qty == 0.0)
+    const auto list = rows(creds, "/v1/positions");
+    if (!list.success)
+        return {false, std::nullopt, list.error};
+    QVector<QJsonObject> held;
+    Tokens tokens;
+    for (const QJsonValue& row : *list.data) {
+        const QJsonObject o = row.toObject();
+        if (alice_num(o, "netQuantity") == 0 && alice_num(o, "realizedPnl") == 0)
             continue;
-
-        BrokerPosition pos;
-        pos.symbol = p["tradingSymbol"].toString().isEmpty() ? p["formattedInstrumentName"].toString()
-                                                             : p["tradingSymbol"].toString();
-        pos.exchange = p["exchange"].toString();
-        pos.quantity = net_qty;
-        pos.avg_price = ab_num(p["dayBuyPrice"]) > 0 ? ab_num(p["dayBuyPrice"]) : ab_num(p["netAveragePrice"]);
-        pos.ltp = ab_num(p["ltp"]);
-        pos.pnl = ab_num(p["unrealisedPnl"]);
-        pos.pnl_pct = (pos.avg_price > 0.0) ? ((pos.ltp - pos.avg_price) / pos.avg_price) * 100.0 : 0.0;
-        pos.product_type = p["product"].toString();
-        // netQuantity carries the sign, but PortfolioReplicationService takes
-        // fabs() of quantity and reads direction from `side` alone — leaving it
-        // empty replicated every short as a long and inverted its P&L.
-        pos.side = net_qty > 0 ? "LONG" : "SHORT";
-        positions.append(pos);
+        held.append(o);
+        tokens[alice_text(o, "exchange").toUpper()].append(alice_text(o, "instrumentId"));
     }
+    // It gives no last prices with them. Without one a position shows what was booked, and no price.
+    const auto last = prices(creds, tokens);
+    if (!last.success)
+        LOG_WARN(kAliceTag, logf("No last prices for the positions", {{"broker", kAliceId}, {"error", last.error}}));
 
-    return {true, positions, "", ts};
+    QVector<BrokerPosition> positions;
+    for (const QJsonObject& o : std::as_const(held)) {
+        const QJsonObject price =
+            last.data.value_or(QHash<QString, QJsonObject>())
+                .value(alice_price_key(alice_text(o, "exchange").toUpper(), alice_text(o, "instrumentId")));
+        const ListingName name = alice_app_name(o);
+        BrokerPosition p;
+        p.symbol = name.symbol;
+        p.exchange = name.exchange;
+        p.product_type = alice_app_product(o, name.exchange);
+        p.quantity = alice_num(o, "netQuantity");
+        p.side = p.quantity > 0 ? "LONG" : p.quantity < 0 ? "SHORT" : "";
+        p.avg_price = alice_num(o, "netAveragePrice");
+        p.ltp = alice_num(price, "ltp");
+        p.pnl = alice_num(o, "realizedPnl");
+        // A commodity is counted in lots, and a lot is worth so many times its price.
+        const double worth = p.multiplier = std::max(1.0, alice_num(o, "multiplier"));
+        const bool priced = p.quantity == 0 || p.ltp > 0;
+        if (p.quantity != 0 && p.ltp > 0 && p.avg_price > 0) {
+            p.pnl += (p.ltp - p.avg_price) * p.quantity * worth;
+            p.pnl_pct = (p.ltp - p.avg_price) / p.avg_price * (p.quantity > 0 ? 100.0 : -100.0);
+        }
+        const double carried = alice_num(o, "overnightQuantity");
+        const double before = price.isEmpty() ? alice_num(o, "previousDayClose") : alice_num(price, "close");
+        if (priced && (carried == 0 || before > 0))
+            p.day_pnl = worth * day_result(alice_num(o, "dayBuyQuantity") * alice_num(o, "dayBuyPrice"),
+                                           alice_num(o, "daySellQuantity") * alice_num(o, "daySellPrice"), p.quantity,
+                                           p.ltp, carried, before);
+        positions.append(p);
+    }
+    return {true, positions};
 }
 
 ApiResponse<QVector<BrokerHolding>> AliceBlueBroker::get_holdings(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-    auto hdrs = auth_headers(creds);
     QVector<BrokerHolding> holdings;
-
-    // /open-api/od/v1/holdings/{productType} only returns one product at a time.
-    // Call both CNC (delivery) and MTF (margin trading facility) and merge.
-    auto fetch = [&](const QString& product_type) -> std::optional<QString> {
-        auto resp = BrokerHttp::instance().get(QString(API_BASE) + "/open-api/od/v1/holdings/" + product_type, hdrs);
-
-        if (!resp.success)
-            return checked_error(resp, "Network error");
-        if (is_token_expired(resp))
-            return QString("[TOKEN_EXPIRED]");
-
-        if (resp.json["status"].toString() != "Ok") {
-            QString msg = resp.json["message"].toString();
-            if (msg.contains("No holding") || msg.contains("not found", Qt::CaseInsensitive) ||
-                msg.contains("Failed to retrieve"))
-                return std::nullopt; // empty bucket, not an error
-            return checked_error(resp, "Fetch holdings failed");
-        }
-
-        const QJsonArray results = resp.json["result"].toArray();
-        for (const auto& item : results) {
-            QJsonObject h = item.toObject();
-            QString nse_sym = h["nseTradingSymbol"].toString();
-            QString bse_sym = h["bseTradingSymbol"].toString();
-            QString symbol = nse_sym.isEmpty() ? bse_sym : nse_sym;
-            if (symbol.isEmpty())
+    for (const QString& product : {QStringLiteral("CNC"), QStringLiteral("MTF")}) {
+        const auto list = rows(creds, "/v1/holdings/" + product);
+        if (!list.success && product == QLatin1String("CNC"))
+            return {false, std::nullopt, list.error};
+        if (!list.success) // few accounts have the facility
+            LOG_WARN(kAliceTag, logf("No MTF holdings", {{"broker", kAliceId}, {"error", list.error}}));
+        for (const QJsonValue& row : list.data.value_or(QJsonArray())) {
+            const QJsonObject o = row.toObject();
+            const bool nse = !alice_text(o, "nseTradingSymbol").isEmpty();
+            const ListingName name =
+                app_name(alice_text(o, nse ? "nseTradingSymbol" : "bseTradingSymbol"), nse ? "NSE" : "BSE", kAliceId,
+                         alice_text(o, nse ? "nseInstrumentId" : "bseInstrumentId").toLongLong());
+            BrokerHolding h;
+            h.symbol = name.symbol;
+            h.exchange = name.exchange;
+            // The total is not always filled in; pledged shares are counted apart. Whether today's sales are
+            // still in it, its documentation leaves open.
+            h.quantity = alice_num(o, "totalQuantity");
+            if (h.quantity == 0)
+                h.quantity = alice_num(o, "dpQuantity") + alice_num(o, "t1Quantity");
+            if (h.quantity == 0)
+                h.quantity = alice_num(o, "collateralQuantity");
+            if (h.quantity == 0) // sold
                 continue;
-            QString exchange = nse_sym.isEmpty() ? "BSE" : "NSE";
-
-            // totalQuantity is the true total holding (settled + T1); dpQuantity is
-            // settled-only and would drop unsettled T1 quantity.
-            double qty = ab_num(h["totalQuantity"]);
-            if (qty == 0.0)
-                qty = ab_num(h["dpQuantity"]);
-            double avg_price = ab_num(h["averageTradedPrice"]);
-            if (avg_price == 0.0)
-                avg_price = ab_num(h["investedPrice"]);
-            double ltp = ab_num(h["ltp"]);
-
-            BrokerHolding holding;
-            holding.symbol = symbol;
-            holding.exchange = exchange;
-            holding.quantity = qty;
-            holding.avg_price = avg_price;
-            holding.ltp = ltp;
-            holding.invested_value = qty * avg_price;
-            holding.current_value = qty * ltp;
-            holding.pnl = (ltp - avg_price) * qty;
-            if (avg_price > 0)
-                holding.pnl_pct = ((ltp - avg_price) / avg_price) * 100.0;
-            holdings.append(holding);
+            h.avg_price = alice_num(o, "averageTradedPrice");
+            h.ltp = alice_num(o, "ltp");
+            h.prev_close = alice_num(o, "previousDayClose");
+            h.invested_value = h.quantity * h.avg_price;
+            h.current_value = h.quantity * h.ltp;
+            if (h.ltp > 0 && h.invested_value > 0) { // shares that were given have no cost price
+                h.pnl = h.current_value - h.invested_value;
+                h.pnl_pct = h.pnl / h.invested_value * 100.0;
+            }
+            holdings.append(h);
         }
-        return std::nullopt;
-    };
-
-    // CNC is the primary bucket; MTF is best-effort (account may not have it enabled).
-    if (auto err = fetch("CNC"); err.has_value() && !err->isEmpty())
-        return {false, std::nullopt, *err, ts};
-    fetch("MTF"); // ignore MTF errors — many accounts have no MTF holdings
-
-    return {true, holdings, "", ts};
+    }
+    return {true, holdings};
 }
 
 ApiResponse<BrokerFunds> AliceBlueBroker::get_funds(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-    auto hdrs = auth_headers(creds);
-
-    auto resp = BrokerHttp::instance().get(QString(API_BASE) + "/open-api/od/v1/limits/", hdrs);
-
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Network error"), ts};
-    if (is_token_expired(resp))
-        return {false, std::nullopt, "[TOKEN_EXPIRED]", ts};
-
-    if (resp.json["status"].toString() != "Ok")
-        return {false, std::nullopt, checked_error(resp, "Fetch funds failed"), ts};
-
-    QJsonArray results = resp.json["result"].toArray();
-    if (results.isEmpty())
-        return {false, std::nullopt, "Empty limits response", ts};
-
-    QJsonObject item = results[0].toObject();
-    double trading_limit = ab_num(item["tradingLimit"]);
-    double collateral = ab_num(item["collateralMargin"]);
-    double utilized = ab_num(item["utilizedMargin"]);
-
+    const auto answer = ask(creds, kAliceLimits);
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
+    if (answer.data->isEmpty())
+        return {false, std::nullopt, "Alice Blue gave no limits."};
+    const QJsonObject o = answer.data->at(0).toObject();
     BrokerFunds funds;
-    funds.available_balance = trading_limit + collateral;
-    funds.used_margin = utilized;
+    funds.used_margin = alice_num(o, "utilizedMargin");
+    funds.collateral = alice_num(o, "collateralMargin");
+    // "Maximum limit available for trading": zero as well where it is not filled in
+    funds.available_balance = alice_num(o, "tradingLimit");
+    if (funds.available_balance == 0)
+        funds.available_balance = alice_num(o, "openingCashLimit") + alice_num(o, "intradayPayin") +
+                                  alice_num(o, "adhocMargin") + funds.collateral - funds.used_margin -
+                                  alice_num(o, "blockedForPayout");
     funds.total_balance = funds.available_balance + funds.used_margin;
-    funds.collateral = collateral;
+    funds.raw_data = o;
+    return {true, funds};
+}
 
-    return {true, funds, "", ts};
+// ── Prices ──────────────────────────────────────────────────────────────────
+
+ApiResponse<QHash<QString, QJsonObject>> AliceBlueBroker::prices(const BrokerCredentials& creds,
+                                                                 const Tokens& tokens) const {
+    QHash<QString, QJsonObject> found;
+    QString error;
+    // Each exchange by itself: one that it has no prices of must not cost the others theirs.
+    const auto fetch = [&](const QString& exchange, const QStringList& wanted) {
+        for (qsizetype at = 0; at < wanted.size(); at += kAliceTokensPerCall) {
+            QJsonArray list;
+            for (const QString& token : wanted.mid(at, kAliceTokensPerCall))
+                list.append(QJsonObject{{"exchange", exchange}, {"token", token}});
+            const auto answer = ask(creds, "/ChartAPIService/chart/get/multi/ohlc", list);
+            if (!answer.success)
+                error = answer.error;
+            for (const QJsonValue& row : answer.data.value_or(QJsonArray())) {
+                const QJsonObject o = row.toObject();
+                if (alice_num(o, "ltp") > 0)
+                    found.insert(alice_price_key(exchange, alice_text(o, "tk")), o);
+            }
+        }
+    };
+    for (auto it = tokens.cbegin(); it != tokens.cend(); ++it) {
+        fetch(it.key(), it.value());
+        const QString plain = it.key().section(QLatin1String("::"), 0, 0);
+        if (plain == it.key())
+            continue;
+        // "::index" is how its history names an index; for its prices the documentation is silent.
+        QStringList missing = it.value();
+        missing.removeIf([&](const QString& token) { return found.contains(alice_price_key(plain, token)); });
+        fetch(plain, missing);
+    }
+    if (found.isEmpty() && !error.isEmpty())
+        return {false, std::nullopt, error};
+    return {true, found};
 }
 
 ApiResponse<QVector<BrokerQuote>> AliceBlueBroker::get_quotes(const BrokerCredentials& creds,
                                                               const QVector<QString>& symbols) {
-    // AliceBlue V2 REST API does not have a dedicated quote endpoint.
-    // Quotes require WebSocket subscription — not available in REST broker model.
-    // Return empty set; the UI should show last known prices from holdings/positions.
-    int64_t ts = now_ts();
-    (void)creds;
-    (void)symbols;
-    return {true, QVector<BrokerQuote>{}, "", ts};
+    const QVector<QuoteTarget> targets = quote_targets(symbols, kAliceId);
+    Tokens tokens;
+    for (const QuoteTarget& t : targets)
+        tokens[alice_price_exchange(t.listing)].append(QString::number(t.listing.instrument_token));
+    const auto found = prices(creds, tokens);
+    if (!found.success)
+        return {false, std::nullopt, found.error};
+    QVector<BrokerQuote> quotes;
+    for (const QuoteTarget& t : targets) {
+        const QJsonObject o = found.data->value(
+            alice_price_key(alice_price_exchange(t.listing), QString::number(t.listing.instrument_token)));
+        if (o.isEmpty())
+            continue;
+        BrokerQuote quote;
+        quote.ltp = alice_num(o, "ltp");
+        quote.open = alice_num(o, "open");
+        quote.high = alice_num(o, "high");
+        quote.low = alice_num(o, "low");
+        quote.close = alice_num(o, "close"); // of the previous session
+        quote.volume = alice_num(o, "volume");
+        quote.oi = qRound64(alice_num(o, "oi"));
+        if (const double before = alice_num(o, "poi"); before > 0)
+            quote.oi_change_pct = (alice_num(o, "oi") - before) / before * 100.0;
+        quotes.append(t.named(quote));
+    }
+    return {true, quotes};
 }
 
 ApiResponse<QVector<BrokerCandle>> AliceBlueBroker::get_history(const BrokerCredentials& creds, const QString& symbol,
                                                                 const QString& resolution, const QString& from_date,
                                                                 const QString& to_date) {
-    int64_t ts = now_ts();
-    auto hdrs = auth_headers(creds);
+    // Bars of a minute and of a day are all it has. An answer holds 8,191 of them at most, and one
+    // over three calendar years leaves the middle one out without a word.
+    static const QHash<QString, int> kShares{{"1", 28}, {"D", 365}};
+    static const QHash<QString, int> kLongDays{{"1", 10}, {"D", 365}}; // commodities, currencies
+    const auto listing = broker_listing(symbol, {}, kAliceId);
+    if (!listing)
+        return {false, std::nullopt, no_listing_reason(symbol, {}, kAliceId, kAliceName)};
+    const bool shares = day_opens_at(listing->exchange) == day_opens_at(QStringLiteral("NSE"));
 
-    // Parse "EXCHANGE:SYMBOL[:TOKEN]". Exchange defaults to NSE when omitted; an
-    // explicit third part is taken as the numeric instrument token.
-    QString exchange = "NSE";
-    QString trading_symbol = symbol;
-    QString instrument_token;
-    const QStringList parts = symbol.split(':');
-    if (parts.size() == 1) {
-        trading_symbol = parts[0];
-    } else if (parts.size() == 2) {
-        exchange = parts[0];
-        trading_symbol = parts[1];
-    } else if (parts.size() >= 3) {
-        exchange = parts[0];
-        trading_symbol = parts[1];
-        instrument_token = parts[2]; // explicit token overrides lookup
-    }
-
-    // AliceBlue's chart endpoint serves NSE/NFO/CDS/MCX only. BSE, BCD and BFO
-    // candle data are "added later" per the official ANT docs — reject early with
-    // a clear message rather than letting the server return stat:"Not_Ok".
-    if (exchange != "NSE" && exchange != "NFO" && exchange != "CDS" && exchange != "MCX")
-        return {false, std::nullopt,
-                "AliceBlue historical data is available only for NSE/NFO/CDS/MCX (got " + exchange + ")", ts};
-
-    // Resolve the numeric instrument token from InstrumentService when the caller
-    // didn't pass an explicit "EXCHANGE:SYMBOL:TOKEN" — parity with Zerodha so a
-    // plain "NSE:RELIANCE" works once instruments are loaded.
-    if (instrument_token.isEmpty()) {
-        auto tok = InstrumentService::instance().instrument_token(trading_symbol, exchange, creds.broker_id);
-        if (tok.has_value() && tok.value() > 0)
-            instrument_token = QString::number(static_cast<qlonglong>(tok.value()));
-    }
-    if (instrument_token.isEmpty())
-        return {false, std::nullopt,
-                "AliceBlue get_history: instrument token not found for " + symbol +
-                    " (load instruments first, or pass EXCHANGE:SYMBOL:TOKEN)",
-                ts};
-
-    // Convert YYYY-MM-DD to Unix milliseconds (IST 09:15 start, 23:59 end)
-    auto to_epoch_ms = [](const QString& date_str, bool is_end) -> QString {
-        QDateTime dt = QDateTime::fromString(date_str, "yyyy-MM-dd");
-        if (!dt.isValid())
-            return "0";
-        if (is_end)
-            dt.setTime(QTime(23, 59, 59));
-        else
-            dt.setTime(QTime(9, 15, 0));
-        dt.setTimeZone(QTimeZone(19800)); // interpret wall-clock as IST (+5:30)
-        return QString::number(dt.toMSecsSinceEpoch());
+    const auto fetch = [&](const QString& size, const QDateTime& from, const QDateTime& to,
+                           QVector<BrokerCandle>& bars) -> QString {
+        const bool days = size == QLatin1String("D");
+        // It finds no daily bars for a time within a day.
+        const QDateTime until = days ? QDateTime(to.date().addDays(1), QTime(5, 30), ist_zone()) : to;
+        const auto answer = ask(creds, "/ChartAPIService/api/chart/history",
+                                QJsonObject{{"token", QString::number(listing->instrument_token)},
+                                            {"exchange", alice_price_exchange(*listing)},
+                                            {"resolution", size},
+                                            {"from", QString::number(from.toMSecsSinceEpoch())},
+                                            {"to", QString::number(until.toMSecsSinceEpoch())}});
+        if (!answer.success)
+            return alice_nothing_there(answer.error) ? QString() : answer.error;
+        for (const QJsonValue& row : *answer.data) {
+            const QJsonObject o = row.toObject();
+            const QString time = alice_text(o, "time"); // of a bar's end: "2026-05-19 09:15:59"
+            const QDate date = QDate::fromString(time.left(10), Qt::ISODate);
+            const QTime minute = days ? QTime(0, 0) : QTime::fromString(time.mid(11, 5), QStringLiteral("HH:mm"));
+            const QDateTime start(date, minute, ist_zone());
+            if (!start.isValid() || !minute.isValid() || start > to)
+                continue;
+            bars.append({start.toMSecsSinceEpoch(), alice_num(o, "open"), alice_num(o, "high"), alice_num(o, "low"),
+                         alice_num(o, "close"), alice_num(o, "volume")});
+        }
+        return {};
     };
+    return fetch_bars({kAliceName, resolution, from_date, to_date, listing->exchange}, shares ? kShares : kLongDays,
+                      fetch);
+}
 
-    QString res = ab_resolution(resolution);
-    QString from_ms = to_epoch_ms(from_date, false);
-    QString to_ms = to_epoch_ms(to_date, true);
+// ── Margin calculator ───────────────────────────────────────────────────────
 
-    QJsonObject body;
-    body["token"] = instrument_token;
-    body["exchange"] = exchange;
-    body["from"] = from_ms;
-    body["to"] = to_ms;
-    body["resolution"] = res;
+ApiResponse<OrderMargin> AliceBlueBroker::get_order_margins(const BrokerCredentials& creds, const UnifiedOrder& order) {
+    const auto listing = broker_listing(order.symbol, order.exchange, kAliceId);
+    if (!listing)
+        return {false, std::nullopt, no_listing_reason(order.symbol, order.exchange, kAliceId, kAliceName)};
+    const QStringList products = alice_products(order.product_type, *listing);
+    if (products.isEmpty())
+        return {false, std::nullopt, alice_no_product(*listing)};
+    const auto answer = ask_in_product(creds, "/v1/orders/checkMargin", alice_order_terms(*listing, order), products);
+    if (!answer.success)
+        return {false, std::nullopt, answer.error};
+    OrderMargin margin;
+    margin.symbol = order.symbol;
+    margin.exchange = order.exchange;
+    margin.side = alice_side(order.side);
+    margin.quantity = order.quantity;
+    margin.price = order.price;
+    margin.total = alice_num(*answer.data, "currentOrderMargin");
+    if (margin.total > 0)
+        margin.leverage = order.price * order.quantity / margin.total;
+    return {true, margin};
+}
 
-    auto resp = BrokerHttp::instance().post_json(QString(API_BASE) + "/open-api/od/ChartAPIService/api/chart/history",
-                                                 body, hdrs);
+// ── Trigger orders ──────────────────────────────────────────────────────────
 
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Network error"), ts};
-    if (is_token_expired(resp))
-        return {false, std::nullopt, "[TOKEN_EXPIRED]", ts};
-
-    QString stat = resp.json["stat"].toString().toLower();
-    if (stat == "not_ok" || stat == "not ok" || !resp.json.contains("result"))
-        return {false, std::nullopt, checked_error(resp, "No historical data"), ts};
-
-    QJsonArray candles = resp.json["result"].toArray();
-    QVector<BrokerCandle> result;
-    result.reserve(candles.size());
-
-    for (const auto& item : candles) {
-        QJsonObject c = item.toObject();
-        BrokerCandle candle;
-        // Response fields: time (YYYY-MM-DD HH:MM:SS), open, high, low, close, volume
-        QDateTime dt = QDateTime::fromString(c["time"].toString(), "yyyy-MM-dd HH:mm:ss");
-        dt.setTimeZone(QTimeZone(19800)); // interpret wall-clock as IST (+5:30)
-        candle.timestamp = dt.toMSecsSinceEpoch();
-        candle.open = ab_num(c["open"]);
-        candle.high = ab_num(c["high"]);
-        candle.low = ab_num(c["low"]);
-        candle.close = ab_num(c["close"]);
-        candle.volume = ab_num(c["volume"]);
-        result.append(candle);
+ApiResponse<QJsonObject> AliceBlueBroker::trigger_terms(const BrokerCredentials& creds, const Instrument& listing,
+                                                        const GttOrder& order) const {
+    if (order.type == GttOrderType::OCO || order.triggers.size() != 1)
+        return {false, std::nullopt, "Alice Blue's API has no pairs of a stop and a target."};
+    const GttTrigger& trigger = order.triggers.first();
+    if (trigger.product == ProductType::Intraday)
+        return {false, std::nullopt,
+                "An intraday trigger order would still be waiting at Alice Blue the next day. Use a stop-loss order."};
+    if (alice_products(trigger.product, listing).isEmpty())
+        return {false, std::nullopt, alice_no_product(listing)};
+    // It has to be told from which side the price will come.
+    double last = order.last_price;
+    if (!(last > 0)) {
+        const QString token = QString::number(listing.instrument_token);
+        const auto price = prices(creds, {{alice_price_exchange(listing), {token}}});
+        last = alice_num(
+            price.data.value_or(QHash<QString, QJsonObject>()).value(alice_price_key(listing.brexchange, token)),
+            "ltp");
     }
+    if (!(last > 0))
+        return {false, std::nullopt, "There is no last price of " + listing.symbol + " to set the trigger order by."};
+    const bool limit = trigger.limit_price > 0;
+    return {true, QJsonObject{{"tradingSymbol", listing.brsymbol},
+                              {"exchange", listing.brexchange},
+                              {"instrumentId", QString::number(listing.instrument_token)},
+                              {"transactionType", alice_side(trigger.side)},
+                              {"orderType", limit ? "LIMIT" : "MARKET"},
+                              {"orderComplexity", "REGULAR"},
+                              {"validity", "GTT"},
+                              {"quantity", qRound64(trigger.quantity)},
+                              {"price", limit ? alice_price(trigger.limit_price, listing) : 0.0},
+                              {"gttType", trigger.trigger_price > last ? "LTP_A_O" : "LTP_B_O"}, // above, below
+                              {"gttValue", tick_price_text(trigger.trigger_price, listing.tick_size)}}};
+}
 
-    return {true, result, "", ts};
+GttPlaceResponse AliceBlueBroker::gtt_place(const BrokerCredentials& creds, const GttOrder& order) {
+    const auto listing = broker_listing(order.symbol, order.exchange, kAliceId);
+    if (!listing)
+        return {false, {}, no_listing_reason(order.symbol, order.exchange, kAliceId, kAliceName)};
+    const auto terms = trigger_terms(creds, *listing, order);
+    if (!terms.success)
+        return {false, {}, terms.error};
+    const auto answer = ask_in_product(creds, "/v1/orders/gtt/execute", *terms.data,
+                                       alice_products(order.triggers.first().product, *listing));
+    if (!answer.success)
+        return {false, {}, answer.error};
+    const QString id = alice_text(*answer.data, "orderNo");
+    if (id.isEmpty())
+        return {false, {}, "Alice Blue gave no number for the trigger order: outcome unknown. Look in its app."};
+    return {true, id, {}};
+}
+
+ApiResponse<QVector<GttOrder>> AliceBlueBroker::gtt_list(const BrokerCredentials& creds) {
+    const auto list = rows(creds, "/v1/orders/gtt/orderbook");
+    if (!list.success)
+        return {false, std::nullopt, list.error};
+    QVector<GttOrder> orders;
+    for (const QJsonValue& row : *list.data) {
+        const QJsonObject o = row.toObject();
+        const ListingName name = app_name(alice_text(o, "tradingSymbol"), alice_text(o, "exchange"), kAliceId,
+                                          alice_text(o, "token").toLongLong());
+        GttTrigger trigger;
+        trigger.trigger_price = alice_num(o, "gttValue");
+        trigger.limit_price = alice_num(o, "price");
+        trigger.quantity = alice_num(o, "qty");
+        trigger.side = order_side_from_str(alice_text(o, "transType")).value_or(OrderSide::Buy);
+        trigger.order_type = trigger.limit_price > 0 ? OrderType::Limit : OrderType::Market;
+        trigger.product = product_from_broker_str(alice_app_product(o, name.exchange));
+        GttOrder order;
+        order.gtt_id = alice_text(o, "orderNo");
+        order.symbol = name.symbol;
+        order.exchange = name.exchange;
+        order.status = QStringLiteral("active"); // it lists those that wait
+        order.created_at = alice_iso_time(alice_text(o, "orderTime"));
+        order.triggers = {trigger};
+        orders.append(order);
+    }
+    return {true, orders};
+}
+
+ApiResponse<GttOrder> AliceBlueBroker::gtt_get(const BrokerCredentials& creds, const QString& gtt_id) {
+    const auto list = gtt_list(creds); // it has no other way
+    if (!list.success)
+        return {false, std::nullopt, list.error};
+    for (const GttOrder& order : *list.data) {
+        if (order.gtt_id == gtt_id)
+            return {true, order};
+    }
+    return {false, std::nullopt, "No trigger order " + gtt_id + " is waiting at Alice Blue."};
+}
+
+ApiResponse<GttOrder> AliceBlueBroker::gtt_modify(const BrokerCredentials& creds, const QString& gtt_id,
+                                                  const GttOrder& updated) {
+    const auto now = gtt_get(creds, gtt_id);
+    if (!now.success || !now.data)
+        return now;
+    const auto listing = broker_listing(updated.symbol, updated.exchange, kAliceId);
+    if (!listing)
+        return {false, std::nullopt, no_listing_reason(updated.symbol, updated.exchange, kAliceId, kAliceName)};
+    auto terms = trigger_terms(creds, *listing, updated);
+    if (!terms.success || !terms.data)
+        return {false, std::nullopt, terms.error};
+    const GttTrigger& trigger = updated.triggers.first();
+    if (now.data->symbol != listing->symbol || now.data->exchange != listing->exchange ||
+        now.data->triggers.first().side != trigger.side)
+        return {false, std::nullopt,
+                "Alice Blue changes the prices and the quantity of a trigger order, nothing else."};
+    terms.data->remove("transactionType");
+    terms.data->insert("brokerOrderId", gtt_id);
+    const auto answer =
+        ask_in_product(creds, "/v1/orders/gtt/modify", *terms.data, alice_products(trigger.product, *listing));
+    if (!answer.success)
+        return {false, std::nullopt, answer.error};
+    GttOrder order = updated;
+    order.gtt_id = gtt_id;
+    order.status = now.data->status;
+    order.created_at = now.data->created_at;
+    return {true, order};
+}
+
+ApiResponse<QJsonObject> AliceBlueBroker::gtt_cancel(const BrokerCredentials& creds, const QString& gtt_id) {
+    return ask_about_order(creds, "/v1/orders/gtt/cancel", QJsonObject{{"brokerOrderId", gtt_id}});
 }
 
 } // namespace fincept::trading

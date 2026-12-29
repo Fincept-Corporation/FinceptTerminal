@@ -1,5 +1,6 @@
 #include "screens/fno/TemplateToolbar.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "services/options/StrategyTemplates.h"
 #include "ui/theme/Theme.h"
 
@@ -40,9 +41,9 @@ TemplateToolbar::TemplateToolbar(QWidget* parent) : QWidget(parent) {
                 template_combo_->insertSeparator(template_combo_->count());
             prev_cat = tpl.category;
         }
-        const QString text = QString("%1: %2").arg(strategy_category_str(tpl.category), tpl.name);
-        template_combo_->addItem(text, tpl.id);
+        template_combo_->addItem(QString(), tpl.id);
     }
+    name_templates();
     lay->addWidget(template_combo_);
 
     width_label_ = new QLabel(tr("W:"), this);
@@ -130,7 +131,19 @@ void TemplateToolbar::changeEvent(QEvent* event) {
     QWidget::changeEvent(event);
 }
 
+void TemplateToolbar::name_templates() {
+    for (const auto& tpl : catalog()) {
+        const int i = template_combo_->findData(tpl.id);
+        if (i >= 0)
+            template_combo_->setItemText(i, QStringLiteral("%1: %2").arg(i18n::catalog_text(QString::fromLatin1(
+                                                                             strategy_category_str(tpl.category))),
+                                                                         i18n::catalog_text(tpl.name)));
+    }
+}
+
 void TemplateToolbar::retranslateUi() {
+    if (template_combo_)
+        name_templates();
     if (template_label_)
         template_label_->setText(tr("TEMPLATE"));
     if (width_label_)

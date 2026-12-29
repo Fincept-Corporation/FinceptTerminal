@@ -40,15 +40,16 @@ inline QString base_type(const QString& dock_id) {
 /// the per-window hosts (dashboard, ai_chat, file_manager) and the static pages.
 inline const QStringList& multi_instance_types() {
     static const QStringList kTypes = {
-        QStringLiteral("markets"),          QStringLiteral("watchlist"),       QStringLiteral("news"),
-        QStringLiteral("equity_research"),  QStringLiteral("screener"),        QStringLiteral("portfolio"),
-        QStringLiteral("economics"),        QStringLiteral("dbnomics"),        QStringLiteral("akshare"),
-        QStringLiteral("asia_markets"),     QStringLiteral("gov_data"),        QStringLiteral("geopolitics"),
-        QStringLiteral("maritime"),         QStringLiteral("polymarket"),      QStringLiteral("relationship_map"),
-        QStringLiteral("derivatives"),      QStringLiteral("surface_analytics"), QStringLiteral("calendars"),
-        QStringLiteral("crypto_center"),    QStringLiteral("alt_investments"), QStringLiteral("ma_analytics"),
-        QStringLiteral("quantlib"),         QStringLiteral("ai_quant_lab"),    QStringLiteral("trade_viz"),
-        QStringLiteral("backtesting"),      QStringLiteral("code_editor"),     QStringLiteral("excel"),
+        QStringLiteral("markets"),         QStringLiteral("watchlist"),         QStringLiteral("news"),
+        QStringLiteral("equity_research"), QStringLiteral("screener"),          QStringLiteral("portfolio"),
+        QStringLiteral("economics"),       QStringLiteral("dbnomics"),          QStringLiteral("akshare"),
+        QStringLiteral("asia_markets"),    QStringLiteral("gov_data"),          QStringLiteral("geopolitics"),
+        QStringLiteral("maritime"),        QStringLiteral("polymarket"),        QStringLiteral("relationship_map"),
+        QStringLiteral("derivatives"),     QStringLiteral("surface_analytics"), QStringLiteral("calendars"),
+        QStringLiteral("crypto_center"),   QStringLiteral("alt_investments"),   QStringLiteral("ma_analytics"),
+        QStringLiteral("quantlib"),        QStringLiteral("ai_quant_lab"),      QStringLiteral("trade_viz"),
+        QStringLiteral("backtesting"),     QStringLiteral("code_editor"),       QStringLiteral("excel"),
+        QStringLiteral("trade_journal"), // live and paper side by side
     };
     return kTypes;
 }

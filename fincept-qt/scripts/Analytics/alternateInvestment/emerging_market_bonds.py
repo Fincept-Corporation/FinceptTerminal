@@ -11,7 +11,7 @@ from config import (
     MarketData, CashFlow, Performance, AssetParameters, AssetClass,
     Constants, Config
 )
-from base_analytics import AlternativeInvestmentBase, FinancialMath
+from base_analytics import AlternativeInvestmentBase, FinancialMath, YIELD_CONVENTION
 
 logger = logging.getLogger(__name__)
 
@@ -62,22 +62,18 @@ class EmergingMarketBondAnalyzer(AlternativeInvestmentBase):
         # Current yield
         current_yield = annual_coupon / self.current_price
 
-        # Approximate YTM using bond pricing formula
-        years_to_maturity = Decimal(str(self.maturity_years))
-        capital_gain_per_year = (self.face_value - self.current_price) / years_to_maturity
-        average_price = (self.face_value + self.current_price) / Decimal('2')
-
-        approximate_ytm = (annual_coupon + capital_gain_per_year) / average_price
+        ytm = FinancialMath.redemption_yield(self.current_price, annual_coupon, self.face_value, self.maturity_years)
 
         # Spread over Treasuries
         if treasury_yield is None:
             treasury_yield = self.config.RISK_FREE_RATE  # assumption when no input is given
-        spread_over_treasuries = approximate_ytm - treasury_yield
+        spread_over_treasuries = ytm - treasury_yield
 
         return {
             'coupon_rate': float(self.coupon_rate),
             'current_yield': float(current_yield),
-            'yield_to_maturity': float(approximate_ytm),
+            'yield_to_maturity': float(ytm),
+            'yield_convention': YIELD_CONVENTION,
             'treasury_yield': float(treasury_yield),
             'spread_over_treasuries': float(spread_over_treasuries),
             'spread_basis_points': float(spread_over_treasuries * Decimal('10000')),
@@ -139,15 +135,21 @@ class EmergingMarketBondAnalyzer(AlternativeInvestmentBase):
         }
 
     def _assess_sovereign_risk(self, rating: str, default_prob: Decimal) -> str:
-        """Assess sovereign risk level"""
+        """Assess sovereign risk level: how likely a default is, and the grade its rating stands for"""
         if default_prob < Decimal('0.005'):
-            return 'Low risk - Investment grade sovereign'
+            level = 'Low risk'
         elif default_prob < Decimal('0.02'):
-            return 'Moderate risk - Lower investment grade'
+            level = 'Moderate risk'
         elif default_prob < Decimal('0.05'):
-            return 'High risk - Speculative grade'
+            level = 'High risk'
         else:
-            return 'Very high risk - Distressed sovereign'
+            level = 'Very high risk'
+        letter = str(rating or '').strip().upper().rstrip('+-')
+        if letter in ('AAA', 'AA', 'A', 'BBB'):
+            return f'{level} - investment grade sovereign'
+        if letter in ('BB', 'B', 'CCC', 'CC', 'C', 'D', 'SD'):
+            return f'{level} - speculative grade sovereign'
+        return level
 
     def currency_risk_analysis(self, local_currency_volatility: Decimal,
                               fx_correlation_with_returns: Decimal = Decimal('-0.30')) -> Dict[str, Any]:

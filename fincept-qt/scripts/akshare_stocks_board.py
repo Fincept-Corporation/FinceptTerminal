@@ -13,7 +13,7 @@ from datetime import datetime
 # safe_call: one akshare call -> {success, data, columns, count} or a plain-English error.
 # run_endpoint_table: the CLI (get_all_endpoints / <endpoint> [field=value ...]) printing one
 # JSON line through fincept_json (NaN -> null) with akshare's own prints kept off stdout.
-from akshare_screen_args import run_endpoint_table, safe_call
+from akshare_screen_args import days_ago, last_session, run_endpoint_table, safe_call
 
 try:
     import akshare as ak
@@ -45,7 +45,7 @@ def get_stock_board_concept_cons_em(symbol="人工智能"):
     """Get concept board constituents (EastMoney)"""
     return safe_call(ak.stock_board_concept_cons_em, symbol=symbol)
 
-def get_stock_board_concept_hist_em(symbol="人工智能", period="daily", start_date="20200101", end_date="20261231", adjust=""):
+def get_stock_board_concept_hist_em(symbol="人工智能", period="daily", start_date="20200101", end_date=days_ago(), adjust=""):
     """Get concept board historical data (EastMoney)"""
     return safe_call(ak.stock_board_concept_hist_em, symbol=symbol, period=period, start_date=start_date, end_date=end_date, adjust=adjust)
 
@@ -88,7 +88,7 @@ def get_stock_board_industry_cons_em(symbol="小金属"):
     """Get industry board constituents (EastMoney)"""
     return safe_call(ak.stock_board_industry_cons_em, symbol=symbol)
 
-def get_stock_board_industry_hist_em(symbol="小金属", period="daily", start_date="20200101", end_date="20261231", adjust=""):
+def get_stock_board_industry_hist_em(symbol="小金属", period="daily", start_date="20200101", end_date=days_ago(), adjust=""):
     """Get industry board historical data (EastMoney)"""
     return safe_call(ak.stock_board_industry_hist_em, symbol=symbol, period=period, start_date=start_date, end_date=end_date, adjust=adjust)
 
@@ -130,34 +130,34 @@ def get_stock_industry_clf_hist_sw():
     """Shenwan industry classification history of every stock (akshare no longer filters by industry)"""
     return safe_call(ak.stock_industry_clf_hist_sw)
 
-def get_stock_industry_pe_ratio_cninfo(symbol="证监会行业分类", date="2024-01-01"):
+def get_stock_industry_pe_ratio_cninfo(symbol="证监会行业分类", date=last_session("%Y-%m-%d")):
     """Get industry PE ratio (CNINFO)"""
     return safe_call(ak.stock_industry_pe_ratio_cninfo, symbol=symbol, date=date)
 
 
 # ==================== ZT POOL (涨停板) ====================
 
-def get_stock_zt_pool_em(date="20240101"):
+def get_stock_zt_pool_em(date=last_session()):
     """Get limit-up pool (EastMoney)"""
     return safe_call(ak.stock_zt_pool_em, date=date)
 
-def get_stock_zt_pool_previous_em(date="20240101"):
+def get_stock_zt_pool_previous_em(date=last_session()):
     """Get previous limit-up pool (EastMoney)"""
     return safe_call(ak.stock_zt_pool_previous_em, date=date)
 
-def get_stock_zt_pool_strong_em(date="20240101"):
+def get_stock_zt_pool_strong_em(date=last_session()):
     """Get strong limit-up pool (EastMoney)"""
     return safe_call(ak.stock_zt_pool_strong_em, date=date)
 
-def get_stock_zt_pool_sub_new_em(date="20240101"):
+def get_stock_zt_pool_sub_new_em(date=last_session()):
     """Get sub-new limit-up pool (EastMoney)"""
     return safe_call(ak.stock_zt_pool_sub_new_em, date=date)
 
-def get_stock_zt_pool_zbgc_em(date="20240101"):
+def get_stock_zt_pool_zbgc_em(date=last_session()):
     """Get limit-up failure pool (EastMoney)"""
     return safe_call(ak.stock_zt_pool_zbgc_em, date=date)
 
-def get_stock_zt_pool_dtgc_em(date="20240101"):
+def get_stock_zt_pool_dtgc_em(date=last_session()):
     """Get limit-down pool (EastMoney)"""
     return safe_call(ak.stock_zt_pool_dtgc_em, date=date)
 
@@ -187,11 +187,11 @@ def get_stock_research_report_em(symbol="000001"):
     """Get research report (EastMoney)"""
     return safe_call(ak.stock_research_report_em, symbol=symbol)
 
-def get_stock_jgdy_tj_em(date="20240101"):
+def get_stock_jgdy_tj_em(date=last_session()):
     """Get institutional research statistics (EastMoney)"""
     return safe_call(ak.stock_jgdy_tj_em, date=date)
 
-def get_stock_jgdy_detail_em(date="20240101"):
+def get_stock_jgdy_detail_em(date=last_session()):
     """Get institutional research detail (EastMoney)"""
     return safe_call(ak.stock_jgdy_detail_em, date=date)
 
@@ -242,7 +242,7 @@ def get_stock_rank_xzjp_ths():
     """Get active trading ranking (THS)"""
     return safe_call(ak.stock_rank_xzjp_ths)
 
-def get_stock_rank_forecast_cninfo(date="2024-01-01"):
+def get_stock_rank_forecast_cninfo(date=last_session("%Y-%m-%d")):
     """Get forecast ranking (CNINFO)"""
     return safe_call(ak.stock_rank_forecast_cninfo, date=date)
 

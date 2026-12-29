@@ -6,7 +6,7 @@
 // baseline, best per row in bold) and WHAT DIFFERS (only the request inputs that differ).
 // Fewer than two runs: an EmptyState whose action emits add_requested().
 #include "screens/backtesting/BtAnalysisViews.h"
-
+#include "screens/backtesting/BtRunSetView.h"
 #include "ui/charts/TimeSeriesChart.h"
 #include "ui/formatting/FormatWidgets.h"
 #include "ui/formatting/NumberFormat.h"
@@ -446,6 +446,12 @@ void BtCompareView::build_ui() {
     equity_panel_.body->addWidget(equity_note_);
     page->addWidget(equity_panel_.frame);
 
+    // HOW DIFFERENT ARE THEY
+    set_panel_ = make_panel(tr("HOW DIFFERENT ARE THEY"), body);
+    set_ = new BtRunSetView(set_panel_.body_widget);
+    set_panel_.body->addWidget(set_);
+    page->addWidget(set_panel_.frame);
+
     // METRICS
     metrics_panel_ = make_panel(tr("METRICS"), body);
     metrics_view_ = new QTableView(metrics_panel_.body_widget);
@@ -590,6 +596,10 @@ void BtCompareView::show_runs(const QVector<BtCompareEntry>& runs) {
                      "cover its own period."),
                   Tone::Warn});
     notices_->set_notices(n);
+    QVector<BtRunSetView::Entry> compared;
+    for (const BtCompareEntry& e : std::as_const(runs_))
+        compared.append({e.label.isEmpty() ? tr("Run %1").arg(e.id) : e.label, e.run});
+    set_->show_runs(compared, baseline_);
     render();
 }
 

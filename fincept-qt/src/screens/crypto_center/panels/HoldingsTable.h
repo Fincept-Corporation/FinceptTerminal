@@ -42,6 +42,8 @@ class HoldingsTable : public QWidget {
     /// selected asset (or the wrapped-SOL mint for SOL). Wired to
     /// SwapPanel's FROM combo in 2A.5.10.
     void select_token(QString mint);
+    /// The balance or a price changed. The balance is the whole one: unverified tokens are in it, hidden or not.
+    void holdings_changed(const fincept::wallet::WalletBalance& balance, const QHash<QString, double>& price_usd);
 
   protected:
     void showEvent(QShowEvent* e) override;

@@ -69,20 +69,57 @@ static QString SIDEBAR_SS() {
 // SCROLL_SS lives in DocsScreen_internal.h so the page-builder TUs can reuse it.
 
 // Maps a documentation topic to the terminal screen it describes, or an empty
-// string for topics that are not a screen (Welcome, First Steps, Shortcuts).
+// string for topics that are not a screen (Welcome, What's New, First Steps, Shortcuts).
 // Every id returned here must be registered in WindowFrame::setup_dock_screens()
 // — nav.switch_screen silently ignores an unknown id.
 static QString docs_screen_target(const QString& topic) {
     static const QSet<QString> kScreenTopics = {
-        "dashboard",     "markets",         "news",          "watchlist",       "screener",
-        "crypto_trading", "crypto_center",  "equity_trading", "fno",            "algo_trading",
-        "backtesting",   "equity_research", "surface_analytics", "derivatives", "portfolio",
-        "ma_analytics",  "ai_quant_lab",    "quantlib",      "ai_chat",         "agent_config",
-        "alpha_arena",   "dbnomics",        "economics",     "akshare",         "gov_data",
-        "data_sources",  "asia_markets",    "trade_viz",     "geopolitics",     "maritime",
-        "polymarket",    "alt_investments", "relationship_map", "report_builder", "node_editor",
-        "code_editor",   "excel",           "notes",         "mcp_servers",     "data_mapping",
-        "file_manager",  "settings",      "profile",       "agent_workbench",
+        "dashboard",
+        "markets",
+        "news",
+        "watchlist",
+        "screener",
+        "crypto_trading",
+        "crypto_center",
+        "equity_trading",
+        "fno",
+        "algo_trading",
+        "backtesting",
+        "equity_research",
+        "surface_analytics",
+        "derivatives",
+        "portfolio",
+        "ma_analytics",
+        "ai_quant_lab",
+        "quantlib",
+        "ai_chat",
+        "agent_config",
+        "alpha_arena",
+        "dbnomics",
+        "economics",
+        "akshare",
+        "gov_data",
+        "data_sources",
+        "asia_markets",
+        "trade_viz",
+        "geopolitics",
+        "maritime",
+        "polymarket",
+        "alt_investments",
+        "relationship_map",
+        "report_builder",
+        "node_editor",
+        "code_editor",
+        "excel",
+        "notes",
+        "mcp_servers",
+        "data_mapping",
+        "file_manager",
+        "settings",
+        "profile",
+        "agent_workbench",
+        "trade_journal",
+        "calendars",
     };
     // Paper trading is a mode of the crypto terminal, not a screen of its own.
     if (topic == QLatin1String("paper_trading"))
@@ -271,6 +308,7 @@ void DocsScreen::build_sidebar() {
     // ── Getting Started ──────────────────────────────────────────────────────
     auto* start = add_category(tr("GETTING STARTED"));
     add_item(start, tr("Welcome"), "welcome");
+    add_item(start, tr("What's New"), "whats_new");
     add_item(start, tr("First Steps"), "getting_started");
     add_item(start, tr("Keyboard Shortcuts"), "shortcuts");
 
@@ -291,6 +329,7 @@ void DocsScreen::build_sidebar() {
     add_item(trading, tr("Paper Trading"), "paper_trading");
     add_item(trading, tr("Algo Trading"), "algo_trading");
     add_item(trading, tr("Backtesting"), "backtesting");
+    add_item(trading, tr("Trade Journal"), "trade_journal");
 
     // ── Research & Analytics ─────────────────────────────────────────────────
     auto* research = add_category(tr("RESEARCH & ANALYTICS"));
@@ -299,6 +338,7 @@ void DocsScreen::build_sidebar() {
     add_item(research, tr("Derivatives"), "derivatives");
     add_item(research, tr("Portfolio"), "portfolio");
     add_item(research, tr("M&A Analytics"), "ma_analytics");
+    add_item(research, tr("Calendars"), "calendars");
 
     // ── AI & Quantitative ────────────────────────────────────────────────────
     auto* ai = add_category(tr("AI & QUANTITATIVE"));
@@ -373,6 +413,7 @@ void DocsScreen::build_content_pages() {
 
     // Getting Started
     add("welcome", &DocsScreen::page_welcome);
+    add("whats_new", &DocsScreen::page_whats_new);
     add("getting_started", &DocsScreen::page_getting_started);
     add("shortcuts", &DocsScreen::page_keyboard_shortcuts);
 
@@ -391,6 +432,7 @@ void DocsScreen::build_content_pages() {
     add("paper_trading", &DocsScreen::page_paper_trading);
     add("algo_trading", &DocsScreen::page_algo_trading);
     add("backtesting", &DocsScreen::page_backtesting);
+    add("trade_journal", &DocsScreen::page_trade_journal);
 
     // Research
     add("equity_research", &DocsScreen::page_equity_research);
@@ -398,6 +440,7 @@ void DocsScreen::build_content_pages() {
     add("derivatives", &DocsScreen::page_derivatives);
     add("portfolio", &DocsScreen::page_portfolio);
     add("ma_analytics", &DocsScreen::page_ma_analytics);
+    add("calendars", &DocsScreen::page_calendars);
 
     // AI
     add("ai_quant_lab", &DocsScreen::page_ai_quant_lab);
@@ -725,7 +768,7 @@ DocsScreen::DocsScreen(QWidget* parent) : QWidget(parent) {
     cmd_hl->addWidget(breadcrumb_);
 
     // ── Search ────────────────────────────────────────────────────────────────
-    // 38 topics with no way to search them. Filters the sidebar tree live;
+    // Filters the sidebar tree live, by title and page text;
     // Ctrl+F focuses it.
     search_input_ = new QLineEdit;
     search_input_->setFixedWidth(220);
@@ -941,6 +984,8 @@ struct DocsLinkRow {
 // Every page of build_content_pages(); the seed's "docs.<topic>" rows are replaced (group help).
 const DocsLinkRow kDocsLinkRows[] = {
     {"welcome", QT_TRANSLATE_NOOP("fincept::screens::DocsScreen", "Welcome guide"), "introduction, start, overview"},
+    {"whats_new", QT_TRANSLATE_NOOP("fincept::screens::DocsScreen", "What's new in this version"),
+     "changes, release notes, changelog, new features, update"},
     {"getting_started", QT_TRANSLATE_NOOP("fincept::screens::DocsScreen", "First steps"),
      "getting started, beginner, tutorial, how to start"},
     {"shortcuts", QT_TRANSLATE_NOOP("fincept::screens::DocsScreen", "Keyboard shortcuts guide"),
@@ -961,6 +1006,10 @@ const DocsLinkRow kDocsLinkRows[] = {
     {"algo_trading", QT_TRANSLATE_NOOP("fincept::screens::DocsScreen", "Guide: Algo Trading"),
      "algorithmic, strategies, automation"},
     {"backtesting", QT_TRANSLATE_NOOP("fincept::screens::DocsScreen", "Guide: Backtesting"), "backtest, strategy test"},
+    {"trade_journal", QT_TRANSLATE_NOOP("fincept::screens::DocsScreen", "Guide: Trade Journal"),
+     "journal, executions, slippage, trade notes"},
+    {"calendars", QT_TRANSLATE_NOOP("fincept::screens::DocsScreen", "Guide: Calendars"),
+     "earnings, ipo, splits, dividends, economic calendar"},
     {"equity_research", QT_TRANSLATE_NOOP("fincept::screens::DocsScreen", "Guide: Equity Research"),
      "fundamentals, financials, company analysis"},
     {"surface_analytics", QT_TRANSLATE_NOOP("fincept::screens::DocsScreen", "Guide: Surface Analytics"),
@@ -971,7 +1020,8 @@ const DocsLinkRow kDocsLinkRows[] = {
      "mergers, acquisitions, valuation"},
     {"ai_quant_lab", QT_TRANSLATE_NOOP("fincept::screens::DocsScreen", "Guide: AI Quant Lab"),
      "quant, machine learning, factors"},
-    {"quantlib", QT_TRANSLATE_NOOP("fincept::screens::DocsScreen", "Guide: QuantLib Suite"), "quantlib, pricing models"},
+    {"quantlib", QT_TRANSLATE_NOOP("fincept::screens::DocsScreen", "Guide: QuantLib Suite"),
+     "quantlib, pricing models"},
     {"ai_chat", QT_TRANSLATE_NOOP("fincept::screens::DocsScreen", "Guide: AI Chat"), "assistant, ask ai"},
     {"agent_config", QT_TRANSLATE_NOOP("fincept::screens::DocsScreen", "Guide: Agent Config"),
      "agent studio, agents, teams, workflows"},
@@ -981,8 +1031,7 @@ const DocsLinkRow kDocsLinkRows[] = {
     {"dbnomics", QT_TRANSLATE_NOOP("fincept::screens::DocsScreen", "Guide: DBnomics"), "economic series"},
     {"economics", QT_TRANSLATE_NOOP("fincept::screens::DocsScreen", "Guide: Economics"), "macro, fred, world bank"},
     {"akshare", QT_TRANSLATE_NOOP("fincept::screens::DocsScreen", "Guide: AkShare Data"), "china data"},
-    {"gov_data", QT_TRANSLATE_NOOP("fincept::screens::DocsScreen", "Guide: Government Data"),
-     "treasury, open data"},
+    {"gov_data", QT_TRANSLATE_NOOP("fincept::screens::DocsScreen", "Guide: Government Data"), "treasury, open data"},
     {"asia_markets", QT_TRANSLATE_NOOP("fincept::screens::DocsScreen", "Guide: Asia Markets"),
      "china stocks, hong kong"},
     {"trade_viz", QT_TRANSLATE_NOOP("fincept::screens::DocsScreen", "Guide: Trade Visualization"),

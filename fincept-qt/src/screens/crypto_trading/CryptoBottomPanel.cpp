@@ -19,6 +19,9 @@
 #include "screens/crypto_trading/CryptoBottomPanel.h"
 
 #include "screens/crypto_trading/CryptoDepthChart.h"
+#include "screens/crypto_trading/CryptoFlowPanel.h"
+#include "screens/crypto_trading/CryptoOrderListing.h"
+#include "screens/crypto_trading/CryptoPerpetualsPanel.h"
 #include "screens/crypto_trading/CryptoTimeSales.h"
 #include "services/markets/FxRateService.h"
 #include "ui/formatting/DateFormat.h"
@@ -29,25 +32,26 @@
 #include "ui/widgets/EmptyState.h"
 #include "ui/widgets/KpiStrip.h"
 #include "ui/widgets/LoadingSkeleton.h"
-#include "ui/widgets/StatTile.h"
 #include "ui/widgets/MnemonicText.h"
+#include "ui/widgets/StatTile.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
-#include <QHash>
-#include <QLocale>
-#include <QScrollArea>
-#include <QShowEvent>
-#include <QTimeZone>
 #include <QFontMetrics>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QHash>
 #include <QHeaderView>
 #include <QJsonObject>
+#include <QLocale>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QResizeEvent>
+#include <QScrollArea>
+#include <QShowEvent>
 #include <QStackedWidget>
+#include <QTimeZone>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -56,6 +60,39 @@
 namespace fincept::screens::crypto {
 
 using namespace fincept::ui;
+
+/// A notice in a table's action bar: one line, shortened to the room it has; the tooltip
+/// holds all of it. Hidden while there is nothing to say.
+class CryptoNoteLabel : public QLabel {
+  public:
+    explicit CryptoNoteLabel(QWidget* parent) : QLabel(parent) {
+        setObjectName("cryptoOeStatus");
+        setProperty("severity", "warning");
+        setTextFormat(Qt::PlainText);
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        setVisible(false);
+    }
+    void set_note(const QStringList& sentences) {
+        full_ = sentences.join(QLatin1Char(' '));
+        setToolTip(sentences.join(QLatin1Char('\n')));
+        setAccessibleName(full_);
+        fit();
+        setVisible(!full_.isEmpty());
+    }
+
+  protected:
+    void resizeEvent(QResizeEvent* event) override {
+        QLabel::resizeEvent(event);
+        fit();
+    }
+
+  private:
+    void fit() {
+        constexpr int kPaddingPx = 24; // the style's padding and border, both sides
+        setText(fontMetrics().elidedText(full_, Qt::ElideRight, std::max(0, width() - kPaddingPx)));
+    }
+    QString full_;
+};
 
 namespace {
 
@@ -70,6 +107,9 @@ inline QColor kColorPos() {
 }
 inline QColor kColorNeg() {
     return QColor(colors::NEGATIVE());
+}
+inline QColor kColorWarn() {
+    return QColor(colors::WARNING());
 }
 inline QColor kColorSec() {
     return QColor(colors::TEXT_SECONDARY());
@@ -178,6 +218,18 @@ QTableWidget* make_table(const QList<ColSpec>& cols) {
 
     return t;
 }
+
+// Columns of the orders table.
+enum OrdersCol : int {
+    kOrdSymbol = 0,
+    kOrdSide,
+    kOrdType,
+    kOrdQty,
+    kOrdPrice,
+    kOrdTrigger, ///< the price a stop / take-profit waits for
+    kOrdStatus,
+    kOrdCancel,
+};
 
 // Pages of every table stack: the rows, the designed empty / unavailable state,
 // and a table skeleton while the first rows of the current mode load.
@@ -406,7 +458,14 @@ CryptoBottomPanel::CryptoBottomPanel(QWidget* parent) : QWidget(parent) {
     depth_chart_ = new CryptoDepthChart;
     depth_tab_idx_ = tabs_->addTab(depth_chart_, tr("DEPTH"));
 
+    // What trading here costs and who moves the price
+    flow_ = new CryptoFlowPanel;
+    flow_tab_idx_ = tabs_->addTab(flow_, tr("FLOW"));
+
     setup_market_info_tab();
+    perpetuals_ = new CryptoPerpetualsPanel;
+    funding_tab_idx_ = tabs_->addTab(perpetuals_, tr("FUNDING"));
+    connect(perpetuals_, &CryptoPerpetualsPanel::symbol_selected, this, &CryptoBottomPanel::symbol_requested);
     setup_stats_tab();
 
     // One connection per designed state; the action it runs is stored on it.
@@ -468,7 +527,7 @@ void CryptoBottomPanel::rerender_from_cache() {
     // "unavailable: …" reason that must stay).
     if (positions_live_ ? !live_positions_.isEmpty() : !paper_positions_.isEmpty()) {
         if (positions_live_)
-            set_live_positions(QJsonArray(live_positions_));
+            set_live_positions(QJsonArray(live_positions_), QStringList(positions_gaps_));
         else
             set_positions(QVector<trading::PtPosition>(paper_positions_));
         if (!last_marks_.isEmpty())
@@ -476,7 +535,7 @@ void CryptoBottomPanel::rerender_from_cache() {
     }
     if (orders_live_ ? !live_orders_.isEmpty() : !paper_orders_.isEmpty()) {
         if (orders_live_)
-            set_live_orders(QJsonArray(live_orders_));
+            set_live_orders(QJsonArray(live_orders_), QStringList(orders_gaps_));
         else
             set_orders(QVector<trading::PtOrder>(paper_orders_));
     }
@@ -516,23 +575,27 @@ void CryptoBottomPanel::retranslateUi() {
             tabs_->setTabText(time_sales_tab_idx_, fincept::ui::literal_ampersands(tr("T&S")));
         if (depth_tab_idx_ >= 0)
             tabs_->setTabText(depth_tab_idx_, tr("DEPTH"));
+        if (flow_tab_idx_ >= 0)
+            tabs_->setTabText(flow_tab_idx_, tr("FLOW"));
         if (market_tab_idx_ >= 0)
             tabs_->setTabText(market_tab_idx_, tr("MARKET"));
+        if (funding_tab_idx_ >= 0)
+            tabs_->setTabText(funding_tab_idx_, tr("FUNDING"));
         if (stats_tab_idx_ >= 0)
             tabs_->setTabText(stats_tab_idx_, tr("STATS"));
     }
 
     // Table headers
     if (positions_table_) {
-        positions_table_->setHorizontalHeaderLabels(
-            {tr("Symbol"), tr("Side"), tr("Qty"), tr("Entry"), tr("Mark"), tr("P&L"), tr("P&L %"), tr("Lev")});
-        if (auto* pct_hdr = positions_table_->horizontalHeaderItem(6))
-            pct_hdr->setToolTip(tr("Unrealised P&L as a percent of the margin posted (entry × qty ÷ leverage)"));
+        positions_table_->setHorizontalHeaderLabels({tr("Symbol"), tr("Side"), tr("Qty"), tr("Entry"), tr("Mark"),
+                                                     tr("P&L"), tr("P&L %"), tr("Lev"), tr("Liq. price"),
+                                                     tr("Margin ratio")});
+        label_positions_header();
         update_positions_pnl_header();
     }
     if (orders_table_)
         orders_table_->setHorizontalHeaderLabels(
-            {tr("Symbol"), tr("Side"), tr("Type"), tr("Qty"), tr("Price"), tr("Status"), QString()});
+            {tr("Symbol"), tr("Side"), tr("Type"), tr("Qty"), tr("Price"), tr("Trigger"), tr("Status"), QString()});
     if (trades_table_)
         trades_table_->setHorizontalHeaderLabels(
             {tr("Symbol"), tr("Side"), tr("Price"), tr("Qty"), tr("Fee"), tr("P&L"), tr("Time")});
@@ -599,11 +662,25 @@ void CryptoBottomPanel::apply_live_unavailable(ui::EmptyState* es, const QString
     cbp_apply(es, s, kCbpRetryLive, kCbpAddKey);
 }
 
+void CryptoBottomPanel::apply_live_incomplete(ui::EmptyState* es, const QString& what, const QStringList& gaps) {
+    if (!es)
+        return;
+    cbp_apply(es,
+              ui::EmptyState::error_spec(
+                  tr("The lists that did answer hold no %1. %2").arg(what, gaps.join(QLatin1Char(' '))),
+                  tr("Live %1 incomplete").arg(what), tr("RETRY")),
+              kCbpRetryLive);
+}
+
 void CryptoBottomPanel::apply_positions_empty() {
     if (!positions_empty_)
         return;
     if (!is_paper_ && !positions_reason_.isEmpty()) {
         apply_live_unavailable(positions_empty_, tr("positions"), positions_reason_);
+        return;
+    }
+    if (!is_paper_ && !positions_gaps_.isEmpty()) {
+        apply_live_incomplete(positions_empty_, tr("positions"), positions_gaps_);
         return;
     }
     if (is_paper_ && !paper_error_.isEmpty()) {
@@ -631,6 +708,10 @@ void CryptoBottomPanel::apply_orders_empty() {
         return;
     if (!is_paper_ && !orders_reason_.isEmpty()) {
         apply_live_unavailable(orders_empty_, tr("orders"), orders_reason_);
+        return;
+    }
+    if (!is_paper_ && !orders_gaps_.isEmpty()) {
+        apply_live_incomplete(orders_empty_, tr("orders"), orders_gaps_);
         return;
     }
     if (is_paper_ && !paper_error_.isEmpty()) {
@@ -853,7 +934,7 @@ bool CryptoBottomPanel::fee_view_visible() const {
     if (!tabs_)
         return false;
     const int idx = tabs_->currentIndex();
-    return idx >= 0 && (idx == fees_tab_idx_ || idx == market_tab_idx_);
+    return idx >= 0 && (idx == fees_tab_idx_ || idx == market_tab_idx_ || idx == flow_tab_idx_);
 }
 
 bool CryptoBottomPanel::market_view_visible() const {
@@ -877,12 +958,16 @@ bool CryptoBottomPanel::show_section(const QString& key) {
         idx = fees_tab_idx_;
     else if (k == QLatin1String("market"))
         idx = market_tab_idx_;
+    else if (k == QLatin1String("funding"))
+        idx = funding_tab_idx_;
     else if (k == QLatin1String("stats"))
         idx = stats_tab_idx_;
     else if (k == QLatin1String("tape") || k == QLatin1String("time_sales"))
         idx = time_sales_tab_idx_;
     else if (k == QLatin1String("depth"))
         idx = depth_tab_idx_;
+    else if (k == QLatin1String("flow"))
+        idx = flow_tab_idx_;
     if (idx < 0 || idx >= tabs_->count() || !tabs_->isTabVisible(idx))
         return false;
     tabs_->setCurrentIndex(idx); // currentChanged -> on_tab_changed, as on a click
@@ -897,10 +982,21 @@ void CryptoBottomPanel::set_live_feed_error(const QString& message) {
         depth_chart_->set_status_text(why);
 }
 
+void CryptoBottomPanel::set_channel_feed_error(const QString& channel, const QString& message) {
+    if (channel == QLatin1String("trades") && time_sales_)
+        time_sales_->set_status_text(message);
+    else if (channel == QLatin1String("orderbook") && depth_chart_)
+        depth_chart_->set_status_text(message);
+}
+
+void CryptoBottomPanel::set_exchange(const QString& exchange_id) {
+    perpetuals_->set_exchange(exchange_id);
+}
+
 void CryptoBottomPanel::on_tab_changed(int index) {
     if (index < 0)
         return;
-    if (index == fees_tab_idx_ || index == market_tab_idx_)
+    if (index == fees_tab_idx_ || index == market_tab_idx_ || index == flow_tab_idx_)
         emit fees_wanted(false);
     if (index == market_tab_idx_)
         emit market_info_wanted();
@@ -915,6 +1011,17 @@ void CryptoBottomPanel::showEvent(QShowEvent* event) {
         emit market_info_wanted();
 }
 
+void CryptoBottomPanel::label_positions_header() {
+    if (auto* pct_hdr = positions_table_->horizontalHeaderItem(6))
+        pct_hdr->setToolTip(tr("Unrealised P&L as a percent of the margin posted (entry × qty ÷ leverage)"));
+    if (auto* liq_hdr = positions_table_->horizontalHeaderItem(8))
+        liq_hdr->setToolTip(tr("Liquidation price: there the position is closed because its margin is used up. "
+                               "A dash: there is none, or the exchange does not report it."));
+    if (auto* ratio_hdr = positions_table_->horizontalHeaderItem(9))
+        ratio_hdr->setToolTip(tr("How much of the margin behind the position it must keep: at 100% it is liquidated. "
+                                 "A dash: the exchange does not report it."));
+}
+
 void CryptoBottomPanel::setup_positions_tab() {
     positions_table_ = make_table({
         {tr("Symbol"), ColMode::Stretch},
@@ -925,9 +1032,10 @@ void CryptoBottomPanel::setup_positions_tab() {
         {tr("P&L"), ColMode::Numeric, 11, 0, Qt::AlignRight | Qt::AlignVCenter},
         {tr("P&L %"), ColMode::Numeric, 8, 0, Qt::AlignRight | Qt::AlignVCenter},
         {tr("Lev"), ColMode::Compact},
+        {tr("Liq. price"), ColMode::Numeric, 10, 0, Qt::AlignRight | Qt::AlignVCenter},
+        {tr("Margin ratio"), ColMode::Numeric, 8, 0, Qt::AlignRight | Qt::AlignVCenter},
     });
-    if (auto* pct_hdr = positions_table_->horizontalHeaderItem(6))
-        pct_hdr->setToolTip(tr("Unrealised P&L as a percent of the margin posted (entry × qty ÷ leverage)"));
+    label_positions_header();
 
     // Wrap table + action bar in a container
     auto* container = new QWidget;
@@ -941,6 +1049,8 @@ void CryptoBottomPanel::setup_positions_tab() {
     auto* bar_layout = new QHBoxLayout(action_bar);
     bar_layout->setContentsMargins(10, 3, 10, 3);
     bar_layout->setSpacing(8);
+    positions_note_ = new CryptoNoteLabel(action_bar);
+    bar_layout->addWidget(positions_note_, 100);
     bar_layout->addStretch(1);
 
     close_all_btn_ = new QPushButton(tr("SQUARE OFF ALL"));
@@ -1015,9 +1125,10 @@ void CryptoBottomPanel::setup_orders_tab() {
     orders_table_ = make_table({
         {tr("Symbol"), ColMode::Stretch},
         {tr("Side"), ColMode::Compact},
-        {tr("Type"), ColMode::Compact},
+        {tr("Type"), ColMode::Numeric, 14}, // "TRIGGER MARKET" does not fit a compact column
         {tr("Qty"), ColMode::Numeric, 10, 0, Qt::AlignRight | Qt::AlignVCenter},
         {tr("Price"), ColMode::Numeric, 10, 0, Qt::AlignRight | Qt::AlignVCenter},
+        {tr("Trigger"), ColMode::Numeric, 10, 0, Qt::AlignRight | Qt::AlignVCenter},
         {tr("Status"), ColMode::Compact},
         {QString(), ColMode::Action, 0, 36}, // cancel button column
     });
@@ -1034,6 +1145,8 @@ void CryptoBottomPanel::setup_orders_tab() {
     auto* bar_layout = new QHBoxLayout(action_bar);
     bar_layout->setContentsMargins(10, 3, 10, 3);
     bar_layout->setSpacing(8);
+    orders_note_ = new CryptoNoteLabel(action_bar);
+    bar_layout->addWidget(orders_note_, 100);
     bar_layout->addStretch(1);
 
     cancel_all_btn_ = new QPushButton(tr("CANCEL ALL ORDERS"));
@@ -1215,11 +1328,14 @@ void CryptoBottomPanel::setup_stats_tab() {
 
 void CryptoBottomPanel::add_trade_entry(const TradeEntry& trade) {
     time_sales_->add_trade(trade);
+    add_flow_print(trade);
 }
 
 void CryptoBottomPanel::seed_trade_history(const QVector<TradeEntry>& trades) {
     if (time_sales_)
         time_sales_->merge_history(trades);
+    for (const TradeEntry& t : trades)
+        add_flow_print(t);
 }
 
 void CryptoBottomPanel::reset_market_data() {
@@ -1227,6 +1343,7 @@ void CryptoBottomPanel::reset_market_data() {
         time_sales_->set_trades({});
     if (depth_chart_)
         depth_chart_->set_data({}, {}, 0.0, 0.0);
+    flow_->reset();
     // The MARKET tiles and the fee schedule belong to the previous pair / venue:
     // back to loading until the new one's figures arrive.
     market_info_ = MarketInfoData{};
@@ -1256,6 +1373,8 @@ void CryptoBottomPanel::set_live_positions_unavailable(const QString& reason) {
     if (positions_table_)
         positions_table_->setRowCount(0);
     positions_reason_ = reason.isEmpty() ? tr("no reply") : reason;
+    positions_gaps_.clear();
+    positions_note_->set_note({});
     apply_positions_empty();
     update_empty_state(positions_table_, positions_stack_, 0);
 }
@@ -1266,6 +1385,8 @@ void CryptoBottomPanel::set_live_orders_unavailable(const QString& reason) {
     if (orders_table_)
         orders_table_->setRowCount(0);
     orders_reason_ = reason.isEmpty() ? tr("no reply") : reason;
+    orders_gaps_.clear();
+    orders_note_->set_note({});
     apply_orders_empty();
     update_empty_state(orders_table_, orders_stack_, 0);
 }
@@ -1273,6 +1394,53 @@ void CryptoBottomPanel::set_live_orders_unavailable(const QString& reason) {
 void CryptoBottomPanel::set_depth_data(const QVector<QPair<double, double>>& bids,
                                        const QVector<QPair<double, double>>& asks, double spread, double spread_pct) {
     depth_chart_->set_data(bids, asks, spread, spread_pct);
+    if (!flow_ready_)
+        return;
+    const auto in_base = [this](QVector<QPair<double, double>> side) {
+        for (auto& level : side)
+            level.second = flow_base_amount(level.second, level.first);
+        return side;
+    };
+    flow_->set_book(in_base(bids), in_base(asks), QDateTime::currentMSecsSinceEpoch());
+}
+
+double CryptoBottomPanel::flow_base_amount(double amount, double price) const {
+    if (!flow_market_.is_contract())
+        return amount;
+    const double size = amount * flow_market_.contract_size; // base units, or quote units when inverse
+    return !flow_market_.inverse ? size : price > 0.0 ? size / price : 0.0;
+}
+
+void CryptoBottomPanel::add_flow_print(const TradeEntry& trade) {
+    if (flow_ready_)
+        flow_->add_print({trade.timestamp, trade.price, flow_base_amount(trade.amount, trade.price),
+                          trade.side == QLatin1String("buy")},
+                         trade.id);
+}
+
+void CryptoBottomPanel::set_flow_market(const ResolvedMarket& market) {
+    flow_market_ = market;
+    flow_ready_ = market.valid() && market.kind != QLatin1String("option") &&
+                  (!market.is_contract() || market.contract_size > 0.0);
+    if (flow_ready_) {
+        flow_->set_notice(QString());
+        flow_->set_market(market.symbol, market.is_contract());
+    } else {
+        flow_->set_notice(market.loaded
+                              ? tr("The size unit of this pair's market is not known, so nothing is worked out here.")
+                              : tr("Checking which market this pair is…"));
+    }
+}
+
+void CryptoBottomPanel::set_flow_candles(const QVector<trading::Candle>& candles, bool all) {
+    QVector<FlowCandle> bars;
+    bars.reserve(candles.size());
+    for (const trading::Candle& c : candles)
+        bars.append({c.timestamp, c.open, c.high, c.low, c.close, c.volume});
+    if (all)
+        flow_->set_candles(bars);
+    else
+        flow_->add_candles(bars);
 }
 
 // ── Data setters ────────────────────────────────────────────────────────────
@@ -1326,6 +1494,9 @@ void CryptoBottomPanel::set_positions(const QVector<trading::PtPosition>& positi
         num(6, std::isfinite(pct) ? pct : 0.0, std::isfinite(pct) ? fmt::pct(pct, 2) : fmt::placeholder(),
             std::isfinite(pct) ? pnl_color(pct) : kColorSec());
         num(7, pos.leverage, fmt::ratio(pos.leverage, 1));
+        const double liq = pos.liquidation_price.value_or(0.0);
+        num(8, liq, liq > 0.0 ? pair_price(liq, pos.symbol) : fmt::placeholder());
+        num(9, 0.0, fmt::placeholder(), kColorSec());
 
         // Stash the exact values the live mark-to-market path needs so it
         // never has to re-parse rounded display text.
@@ -1414,6 +1585,35 @@ void CryptoBottomPanel::update_position_prices(const QHash<QString, double>& las
     positions_table_->setUpdatesEnabled(true);
 }
 
+void CryptoBottomPanel::put_cancel_button(int row, const QString& order_id, const QString& symbol, const QString& kind,
+                                          bool enabled) {
+    auto* btn = qobject_cast<QPushButton*>(orders_table_->cellWidget(row, kOrdCancel));
+    if (!btn) {
+        btn = new QPushButton(QStringLiteral("✕"));
+        btn->setObjectName("cryptoCancelBtn");
+        btn->setToolTip(tr("Cancel order"));
+        btn->setCursor(Qt::PointingHandCursor);
+        btn->setProperty("fincept_agent_risk", "order");
+        btn->setFocusPolicy(Qt::NoFocus);
+        connect(btn, &QPushButton::clicked, this, [this, btn]() {
+            emit cancel_order_requested(btn->property("order_id").toString(), btn->property("order_symbol").toString(),
+                                        btn->property("order_kind").toString());
+        });
+        orders_table_->setCellWidget(row, kOrdCancel, btn);
+    }
+    btn->setProperty("order_id", order_id);
+    btn->setProperty("order_symbol", symbol);
+    btn->setProperty("order_kind", kind);
+    btn->setEnabled(enabled);
+}
+
+void CryptoBottomPanel::set_exit_plans(const QVector<trading::ExitPlan>& plans) {
+    paper_plans_.clear();
+    for (const trading::ExitPlan& plan : plans)
+        if (trading::exit_is_open(plan))
+            paper_plans_.append(plan);
+}
+
 void CryptoBottomPanel::set_orders(const QVector<trading::PtOrder>& orders) {
     orders_live_ = false;
     paper_orders_ = orders;
@@ -1423,14 +1623,13 @@ void CryptoBottomPanel::set_orders(const QVector<trading::PtOrder>& orders) {
             active.append(o);
     }
 
-    const int n = active.size();
+    const int n = active.size() + paper_plans_.size();
     SortSuspend no_sort(orders_table_);
     orders_table_->setUpdatesEnabled(false);
     if (orders_table_->rowCount() != n)
         orders_table_->setRowCount(n);
 
     for (int i = 0; i < n; ++i) {
-        const auto& o = active[i];
         const QColor bg = (i % 2 == 0) ? kRowEven() : kRowOdd();
 
         auto set = [&](int col, const QString& text, const QColor& fg = QColor(),
@@ -1443,35 +1642,46 @@ void CryptoBottomPanel::set_orders(const QVector<trading::PtOrder>& orders) {
             it->setTextAlignment(align);
         };
 
-        set(0, o.symbol);
-        set(1, o.side.toUpper(), o.side == "buy" ? kColorPos() : kColorNeg());
-        set(2, o.order_type.toUpper());
-        style_item(put_num(orders_table_, i, 3, o.quantity, format_size(o.quantity)), QColor(), bg, kRight);
-        style_item(put_num(orders_table_, i, 4, o.price ? *o.price : 0.0,
+        if (i >= active.size()) {
+            // The stop and target of a position, or of an order that has not filled yet.
+            const trading::ExitPlan& plan = paper_plans_[i - active.size()];
+            const bool sells = plan.entry_side == trading::OrderSide::Buy;
+            const double size = plan.covered > 0.0 ? plan.covered : plan.ordered;
+            const auto level = [&](int col, double price) {
+                style_item(put_num(orders_table_, i, col, price,
+                                   price > 0.0 ? pair_price(price, plan.symbol) : fmt::placeholder()),
+                           QColor(), bg, kRight);
+            };
+            set(kOrdSymbol, plan.symbol);
+            set(kOrdSide, sells ? QStringLiteral("SELL") : QStringLiteral("BUY"), sells ? kColorNeg() : kColorPos());
+            set(kOrdType, plan.stop > 0.0 && plan.target > 0.0 ? tr("STOP + TARGET")
+                          : plan.stop > 0.0                    ? tr("STOP LOSS")
+                                                               : tr("TAKE PROFIT"));
+            auto* size_item = put_num(orders_table_, i, kOrdQty, size, format_size(size));
+            style_item(size_item, QColor(), bg, kRight);
+            size_item->setToolTip(QString());
+            level(kOrdPrice, plan.target);
+            level(kOrdTrigger, plan.stop);
+            set(kOrdStatus, plan.state == trading::ExitState::Waiting ? tr("WAITS FOR THE FILL") : tr("ARMED"),
+                kColorSec());
+            put_cancel_button(i, QString::number(plan.id), plan.symbol, QString::fromLatin1(kExitPlanKind), true);
+            continue;
+        }
+        const auto& o = active[i];
+        set(kOrdSymbol, o.symbol);
+        set(kOrdSide, o.side.toUpper(), o.side == "buy" ? kColorPos() : kColorNeg());
+        set(kOrdType, QString(o.order_type).replace(QLatin1Char('_'), QLatin1Char(' ')).toUpper());
+        auto* qty_item = put_num(orders_table_, i, kOrdQty, o.quantity, format_size(o.quantity));
+        style_item(qty_item, QColor(), bg, kRight);
+        qty_item->setToolTip(QString()); // a LIVE row may have left one
+        style_item(put_num(orders_table_, i, kOrdPrice, o.price ? *o.price : 0.0,
                            o.price ? pair_price(*o.price, o.symbol) : QStringLiteral("MKT")),
                    QColor(), bg, kRight);
-        set(5, o.status.toUpper(), kColorSec());
-
-        auto* existing = qobject_cast<QPushButton*>(orders_table_->cellWidget(i, 6));
-        if (existing) {
-            existing->setProperty("order_id", o.id);
-            existing->setProperty("order_symbol", o.symbol);
-            existing->setEnabled(true); // a LIVE row's in-flight cancel state never carries over
-        } else {
-            auto* cancel_btn = new QPushButton(QStringLiteral("✕"));
-            cancel_btn->setObjectName("cryptoCancelBtn");
-            cancel_btn->setToolTip(tr("Cancel order"));
-            cancel_btn->setCursor(Qt::PointingHandCursor);
-            cancel_btn->setProperty("order_id", o.id);
-            cancel_btn->setProperty("order_symbol", o.symbol);
-            cancel_btn->setProperty("fincept_agent_risk", "order");
-            cancel_btn->setFocusPolicy(Qt::NoFocus);
-            connect(cancel_btn, &QPushButton::clicked, this, [this, cancel_btn]() {
-                emit cancel_order_requested(cancel_btn->property("order_id").toString(),
-                                            cancel_btn->property("order_symbol").toString());
-            });
-            orders_table_->setCellWidget(i, 6, cancel_btn);
-        }
+        style_item(put_num(orders_table_, i, kOrdTrigger, o.stop_price ? *o.stop_price : 0.0,
+                           o.stop_price ? pair_price(*o.stop_price, o.symbol) : fmt::placeholder()),
+                   QColor(), bg, kRight);
+        set(kOrdStatus, o.status.toUpper(), kColorSec());
+        put_cancel_button(i, o.id, o.symbol, QString(), true); // a LIVE row's in-flight cancel never carries over
     }
     orders_table_->setUpdatesEnabled(true);
     if (n == 0)
@@ -1645,6 +1855,8 @@ void CryptoBottomPanel::set_market_info(const MarketInfoData& info) {
         return;
     market_info_ = info;
     render_market_info();
+    flow_->set_contract(
+        {info.funding_rate, info.mark_price, info.index_price, info.next_funding_time, info.funding_hours});
 }
 
 void CryptoBottomPanel::render_market_info() {
@@ -1674,7 +1886,12 @@ void CryptoBottomPanel::render_market_info() {
     const bool have_funding =
         info.has_data && (info.mark_price > 0.0 || info.funding_rate != 0.0 || info.next_funding_time > 0);
     if (have_funding) {
-        put("funding", fmt::pct(info.funding_rate * 100.0, 4));
+        const double yearly = info.funding_rate * 100.0 * 365.0 * 24.0 / info.funding_hours;
+        put("funding", fmt::pct(info.funding_rate * 100.0, 4),
+            std::isfinite(yearly) ? tr("every %1 h · %2 a year").arg(info.funding_hours).arg(fmt::pct(yearly, 1))
+                                  : tr("per payment"),
+            tr("The next payment, in percent of the position. Positive: longs pay shorts; negative: shorts pay longs. "
+               "A year is at this rate, not compounded."));
         // Mark / index prices are in the market's quote asset (USDT for BTC/USDT:USDT).
         put("mark", info.mark_price > 0.0 ? pair_price_with_unit(info.mark_price, info.symbol) : fmt::placeholder());
         put("index",
@@ -1704,6 +1921,10 @@ void CryptoBottomPanel::render_market_info() {
             info.open_interest > 0.0
                 ? tr("Open interest %1 (%2)").arg(fmt::quantity(info.open_interest, 4), info.symbol)
                 : QString());
+    } else if (info.open_interest > 0.0) { // the venue gives coins, not money
+        put("oi",
+            QStringLiteral("%1 %2").arg(fmt::compact(info.open_interest), info.symbol.section(QLatin1Char('/'), 0, 0)),
+            info.symbol);
     } else if (!oi_na_.isEmpty()) {
         not_available("oi", oi_na_);
     } else {
@@ -1760,10 +1981,16 @@ void CryptoBottomPanel::set_scope_market(const QString& market) {
     update_bulk_labels();
 }
 
+void CryptoBottomPanel::set_bulk_busy(BulkAction action, const QString& text) {
+    bulk_action_ = action;
+    bulk_text_ = text;
+    update_bulk_labels();
+}
+
 void CryptoBottomPanel::update_bulk_labels() {
-    // LIVE bulk actions are scoped to the market on screen (the tables show only
-    // it); the screen's confirmation lists what will be cancelled / closed and
-    // offers the whole account as a separate, explicit choice.
+    // LIVE bulk actions are scoped to the market on screen (the tables show the
+    // whole account); the screen's confirmation lists what will be cancelled /
+    // closed and offers the rest of the account as a separate, explicit choice.
     const bool scoped = !is_paper_ && !scope_market_.isEmpty();
     if (close_all_btn_) {
         close_all_btn_->setText(scoped ? tr("SQUARE OFF %1").arg(scope_market_)
@@ -1777,6 +2004,13 @@ void CryptoBottomPanel::update_bulk_labels() {
         cancel_all_btn_->setAccessibleName(scoped ? tr("Cancel the open orders in %1").arg(scope_market_)
                                                   : tr("Cancel every pending order"));
     }
+    if (close_all_btn_ && bulk_action_ == BulkAction::ClosePositions)
+        close_all_btn_->setText(bulk_text_);
+    if (cancel_all_btn_ && bulk_action_ == BulkAction::CancelOrders)
+        cancel_all_btn_->setText(bulk_text_);
+    for (QPushButton* b : {close_all_btn_, cancel_all_btn_})
+        if (b)
+            b->setEnabled(bulk_action_ == BulkAction::None);
 }
 
 void CryptoBottomPanel::clear_account_views() {
@@ -1804,6 +2038,10 @@ void CryptoBottomPanel::clear_account_views() {
     positions_reason_.clear();
     orders_reason_.clear();
     my_trades_reason_.clear();
+    positions_gaps_.clear();
+    orders_gaps_.clear();
+    positions_note_->set_note({});
+    orders_note_->set_note({});
     apply_all_empty_states();
     show_table_loading(positions_stack_);
     show_table_loading(orders_stack_);
@@ -1836,11 +2074,13 @@ void CryptoBottomPanel::set_account_id(const QString& account_id) {
     account_id_ = account_id;
 }
 
-void CryptoBottomPanel::set_live_positions(const QJsonArray& positions) {
+void CryptoBottomPanel::set_live_positions(const QJsonArray& positions, const QStringList& gaps) {
     if (!positions_live_)
         last_marks_.clear(); // marks of the other mode's rows
     positions_live_ = true;
     live_positions_ = positions;
+    positions_gaps_ = gaps;
+    positions_note_->set_note(positions.isEmpty() ? QStringList() : gaps); // without rows the empty state says it
     const int n = positions.size();
     // A live contract's unrealized P&L is in its settle asset as the exchange
     // reports it ("BTC/USDT:USDT" -> USDT, inverse "BTC/USD:BTC" -> BTC).
@@ -1878,7 +2118,11 @@ void CryptoBottomPanel::set_live_positions(const QJsonArray& positions) {
         const double mark_px = p.value("markPrice").toDouble();
         set(0, sym);
         set(1, side_str.toUpper(), side_str.contains("long") ? kColorPos() : kColorNeg());
-        num(2, contracts, format_size(contracts));
+        // In coins, as the ticket and the book count; the exchange may count contracts.
+        const double coins = p.value("base_amount").toDouble();
+        num(2, coins, coins > 0.0 ? format_size(coins) : fmt::placeholder());
+        ensure_item(positions_table_, i, 2)
+            ->setToolTip(coins == contracts ? QString() : tr("%1 contracts").arg(fmt::quantity(contracts, 8)));
         num(3, entry_px, pair_price(entry_px, sym));
         num(4, mark_px, pair_price(mark_px, sym));
         const double pnl = p.value("unrealizedPnl").toDouble();
@@ -1897,6 +2141,13 @@ void CryptoBottomPanel::set_live_positions(const QJsonArray& positions) {
         num(6, std::isfinite(pct) ? pct : 0.0, std::isfinite(pct) ? fmt::pct(pct, 2) : fmt::placeholder(),
             std::isfinite(pct) ? pnl_color(pct) : kColorSec());
         num(7, lev, lev > 0.0 ? fmt::ratio(lev, 0) : fmt::placeholder());
+        const double liq = p.value("liquidationPrice").toDouble();
+        num(8, liq, liq > 0.0 ? pair_price(liq, sym) : fmt::placeholder());
+        const double ratio = p.value("margin_ratio").toDouble();
+        num(9, ratio, ratio > 0.0 ? fmt::fraction_pct(ratio, 1, false) : fmt::placeholder(),
+            ratio >= 0.8   ? kColorNeg()
+            : ratio >= 0.5 ? kColorWarn()
+                           : kColorSec());
 
         ensure_item(positions_table_, i, 0)->setData(kPnlCcyRole, positions_ccys_.value(i));
         ensure_item(positions_table_, i, 2)->setData(kExactValueRole, contracts);
@@ -1912,9 +2163,11 @@ void CryptoBottomPanel::set_live_positions(const QJsonArray& positions) {
     update_empty_state(positions_table_, positions_stack_, n);
 }
 
-void CryptoBottomPanel::set_live_orders(const QJsonArray& orders) {
+void CryptoBottomPanel::set_live_orders(const QJsonArray& orders, const QStringList& gaps) {
     orders_live_ = true;
     live_orders_ = orders;
+    orders_gaps_ = gaps;
+    orders_note_->set_note(orders.isEmpty() ? QStringList() : gaps); // without rows the empty state says it
     const int n = orders.size();
     SortSuspend no_sort(orders_table_);
     orders_table_->setUpdatesEnabled(false);
@@ -1936,45 +2189,37 @@ void CryptoBottomPanel::set_live_orders(const QJsonArray& orders) {
         };
 
         const QString side_str = o.value("side").toString();
-        set(0, o.value("symbol").toString());
-        set(1, side_str.toUpper(), side_str == "buy" ? kColorPos() : kColorNeg());
-        set(2, o.value("type").toString().toUpper());
-        const double live_amt = o.value("amount").toDouble();
-        style_item(put_num(orders_table_, i, 3, live_amt, format_size(live_amt)), QColor(), bg, kRight);
-        // A market / plain-stop order has no limit price (ccxt: null) — show "MKT"
-        // like the paper table instead of a misleading "0.00".
-        const double live_px = o.value("price").toDouble();
-        style_item(put_num(orders_table_, i, 4, live_px > 0.0 ? live_px : 0.0,
-                           live_px > 0.0 ? pair_price(live_px, o.value("symbol").toString()) : QStringLiteral("MKT")),
-                   QColor(), bg, kRight);
-        // A cancel in flight keeps saying so until the exchange answers (set_order_cancelling).
-        const bool cancelling = cancelling_ids_.contains(o.value("id").toString());
-        set(5, cancelling ? tr("CANCELLING…") : o.value("status").toString().toUpper(), kColorSec());
-
+        const QString order_id = o.value("id").toVariant().toString();
         // The cancel must target the order's own market (its "symbol"), not the
         // screen's selected display pair — they differ on remapped venues.
         const QString order_symbol = o.value("symbol").toString();
-        auto* existing_btn = qobject_cast<QPushButton*>(orders_table_->cellWidget(i, 6));
-        if (existing_btn) {
-            existing_btn->setProperty("order_id", o.value("id").toString());
-            existing_btn->setProperty("order_symbol", order_symbol);
-            existing_btn->setEnabled(!cancelling);
-        } else {
-            auto* cancel_btn = new QPushButton(QStringLiteral("✕"));
-            cancel_btn->setObjectName("cryptoCancelBtn");
-            cancel_btn->setToolTip(tr("Cancel order"));
-            cancel_btn->setCursor(Qt::PointingHandCursor);
-            cancel_btn->setProperty("order_id", o.value("id").toString());
-            cancel_btn->setProperty("order_symbol", order_symbol);
-            cancel_btn->setProperty("fincept_agent_risk", "order");
-            cancel_btn->setFocusPolicy(Qt::NoFocus);
-            connect(cancel_btn, &QPushButton::clicked, this, [this, cancel_btn]() {
-                emit cancel_order_requested(cancel_btn->property("order_id").toString(),
-                                            cancel_btn->property("order_symbol").toString());
-            });
-            cancel_btn->setEnabled(!cancelling);
-            orders_table_->setCellWidget(i, 6, cancel_btn);
-        }
+        set(kOrdSymbol, order_symbol);
+        set(kOrdSide, side_str.toUpper(), side_str == "buy" ? kColorPos() : kColorNeg());
+        set(kOrdType, open_order_type_text(o));
+        // In coins, like the ticket; the exchange may count contracts ("amount").
+        const double own_amt = o.value("amount").toDouble();
+        const double live_amt = o.value("base_amount").toDouble();
+        auto* qty_item =
+            put_num(orders_table_, i, kOrdQty, live_amt, live_amt > 0.0 ? format_size(live_amt) : fmt::placeholder());
+        style_item(qty_item, QColor(), bg, kRight);
+        qty_item->setToolTip(own_amt <= 0.0        ? tr("The exchange gives no size for this order (for example a stop "
+                                                               "that closes the whole position).")
+                             : live_amt == own_amt ? QString()
+                                                   : tr("%1 contracts").arg(fmt::quantity(own_amt, 8)));
+        // A market / plain-stop order has no limit price (ccxt: null) — show "MKT"
+        // like the paper table instead of a misleading "0.00".
+        const double live_px = o.value("price").toDouble();
+        style_item(put_num(orders_table_, i, kOrdPrice, live_px > 0.0 ? live_px : 0.0,
+                           live_px > 0.0 ? pair_price(live_px, order_symbol) : QStringLiteral("MKT")),
+                   QColor(), bg, kRight);
+        const double trigger_px = o.value("trigger_price").toDouble();
+        style_item(put_num(orders_table_, i, kOrdTrigger, trigger_px > 0.0 ? trigger_px : 0.0,
+                           trigger_px > 0.0 ? pair_price(trigger_px, order_symbol) : fmt::placeholder()),
+                   QColor(), bg, kRight);
+        // A cancel in flight keeps saying so until the exchange answers (set_order_cancelling).
+        const bool cancelling = cancelling_ids_.contains(order_id);
+        set(kOrdStatus, cancelling ? tr("CANCELLING…") : o.value("status").toString().toUpper(), kColorSec());
+        put_cancel_button(i, order_id, order_symbol, open_order_kind(o), !cancelling);
     }
     orders_table_->setUpdatesEnabled(true);
     orders_reason_.clear(); // the live fetch answered
@@ -1994,16 +2239,16 @@ void CryptoBottomPanel::set_order_cancelling(const QString& order_id, bool on) {
         return;
     // Update just that row (the next refresh keeps the state while the id is in the set).
     for (int i = 0; i < orders_table_->rowCount(); ++i) {
-        auto* btn = qobject_cast<QPushButton*>(orders_table_->cellWidget(i, 6));
+        auto* btn = qobject_cast<QPushButton*>(orders_table_->cellWidget(i, kOrdCancel));
         if (!btn || btn->property("order_id").toString() != order_id)
             continue;
         btn->setEnabled(!on);
-        if (QTableWidgetItem* status = orders_table_->item(i, 5)) {
+        if (QTableWidgetItem* status = orders_table_->item(i, kOrdStatus)) {
             QString text = tr("CANCELLING…");
             if (!on) {
                 text.clear();
                 for (const auto& v : std::as_const(live_orders_))
-                    if (v.toObject().value("id").toString() == order_id)
+                    if (v.toObject().value("id").toVariant().toString() == order_id)
                         text = v.toObject().value("status").toString().toUpper();
             }
             status->setText(text);
@@ -2072,8 +2317,8 @@ void CryptoBottomPanel::update_my_trades(const QJsonObject& json) {
                                                             fmt::DateStyle::Short, true)
                                            : fmt::placeholder();
         const double price = t.value("price").toDouble();
-        const double amount = t.value("amount").toDouble();
-        const double cost = t.value("cost").toDouble();
+        const double amount = t.value("base_amount").toDouble(); // coins; "amount" may be contracts
+        const double cost = t.value("quote_cost").toDouble();
         const double fee = t.value("fee").toDouble();
 
         const QString sym = t.value("symbol").toString();
@@ -2147,6 +2392,7 @@ void CryptoBottomPanel::update_fees(const QJsonObject& json) {
         fees_known_ = true;
         fees_maker_ = json.value("maker").toDouble();
         fees_taker_ = json.value("taker").toDouble();
+        flow_->set_taker_fee(fees_taker_);
         update_empty_state(fees_table_, fees_stack_, 1);
         render_market_info();
         return;
@@ -2170,11 +2416,13 @@ void CryptoBottomPanel::update_fees(const QJsonObject& json) {
     render_market_info();
 }
 
-void CryptoBottomPanel::set_live_balance(double balance, double equity, double used_margin, const QString& ccy) {
+void CryptoBottomPanel::set_live_balance(double balance, double equity, double used_margin, const QString& ccy,
+                                         const QString& wallet) {
     live_balance_ = balance;
     live_equity_ = equity;
     live_used_margin_ = used_margin;
     live_balance_ccy_ = ccy.trimmed();
+    live_balance_wallet_ = wallet;
     has_live_balance_ = true;
     render_live_balance();
 }
@@ -2191,7 +2439,10 @@ void CryptoBottomPanel::render_live_balance() {
             // Normal state clears any error reason left by a prior unavailable fetch.
             t->set_state(ui::StatTile::State::Normal);
             t->set_value(fmt::money(values[i], c));
-            t->set_sub_label(c.isEmpty() ? QString() : (i == 0 ? tr("free %1").arg(c) : c));
+            QString sub = c.isEmpty() ? QString() : (i == 0 ? tr("free %1").arg(c) : c);
+            if (!live_balance_wallet_.isEmpty())
+                sub = sub.isEmpty() ? live_balance_wallet_ : tr("%1, %2").arg(sub, live_balance_wallet_);
+            t->set_sub_label(sub);
         }
     }
 }

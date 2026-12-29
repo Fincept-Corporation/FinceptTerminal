@@ -49,6 +49,7 @@ namespace {
 using PW = portfolio::PerfWindow;
 const PW kRvWindows[] = {PW::MTD, PW::QTD, PW::YTD, PW::Y1, PW::Y3, PW::Y5, PW::All};
 constexpr int kRvValueRole = Qt::UserRole + 41;
+constexpr int kRvExportRole = Qt::UserRole + 42; ///< what a CSV holds instead of the text shown
 
 QTableWidgetItem* rv_num(const QString& text, double v, const QColor& fg = {}) {
     auto* it = new ui::NumericTableWidgetItem(text, std::isfinite(v) ? v : -1e300);
@@ -57,6 +58,10 @@ QTableWidgetItem* rv_num(const QString& text, double v, const QColor& fg = {}) {
     if (fg.isValid())
         it->setForeground(fg);
     return it;
+}
+
+void rv_header_tip(QTableWidget* t, int column, const QString& tip) {
+    t->horizontalHeaderItem(column)->setToolTip(tip);
 }
 
 QTableWidget* rv_table(const QStringList& headers, QWidget* parent) {
@@ -113,6 +118,11 @@ ReportsView::ReportsView(QWidget* parent) : QWidget(parent) {
             ledger_.clear();
             recompute();
         }
+    });
+    // Rows without a rate of their own are converted with the daily rates once those arrive.
+    connect(&svc, &services::PortfolioService::fx_history_loaded, this, [this]() {
+        if (has_data_)
+            recompute();
     });
     // Table / chart colours are data: re-render them once an appearance change has settled
     // (never inside theme_changed). The stylesheet itself is kept in step by the theme
@@ -217,10 +227,22 @@ void ReportsView::build_ui() {
     contrib_chart_->set_show_legend(true);
     contrib_chart_->setMinimumHeight(ui::metrics::height(170));
     cpage->addWidget(contrib_chart_);
-    contrib_table_ = rv_table({tr("SYMBOL"), tr("REALISED"), tr("INCOME"), tr("COSTS"), tr("BOOKED"),
-                               tr("PERIOD MOVE"), tr("UNREALISED (PERIOD, EST.)"), tr("UNREALISED (SINCE COST)"),
-                               tr("TODAY'S CONTRIB.")},
+    contrib_table_ = rv_table({tr("SYMBOL"), tr("REALISED"), tr("INCOME"), tr("COSTS"), tr("BOOKED"), tr("PERIOD MOVE"),
+                               tr("UNREALISED (PERIOD, EST.)"), tr("UNREALISED (SINCE COST)"), tr("TODAY'S CONTRIB."),
+                               tr("TRADE COSTS (INCLUDED)")},
                               cpage);
+    rv_header_tip(contrib_table_, 1,
+                  tr("Gains of the lots sold in the period: proceeds after the sale's fees and taxes, less the cost "
+                     "including the purchase's."));
+    rv_header_tip(contrib_table_, 3,
+                  tr("Fees and taxes recorded as entries of their own. Those of purchases and sales are in TRADE COSTS "
+                     "and already part of the gains."));
+    rv_header_tip(contrib_table_, 4, tr("Realised + income − costs"));
+    rv_header_tip(contrib_table_, 5,
+                  tr("Price move over the period in base currency, without dividends (they are in INCOME)"));
+    rv_header_tip(contrib_table_, 9,
+                  tr("Fees and taxes of the period's purchases and sales. They are part of the lots' cost and of the "
+                     "sale proceeds, so they are not subtracted again."));
     for (int c : {1, 2, 4, 6, 8}) {
         auto* d = new ui::BarCellDelegate(ui::BarCellDelegate::Mode::SignedBar, contrib_table_);
         d->set_value_role(kRvValueRole);
@@ -334,72 +356,17 @@ void ReportsView::recompute() {
     }
     const QString base = pfmt::base_ccy(summary_);
     const QDate start = period_start(); // base point: rows AFTER it belong to the period
-    const QDate today = QDate::currentDate();
 
+    period_ = portfolio::period_contribution(
+        ledger_, replay_, start, QDate::currentDate(),
+        [&base](double amount, const portfolio::Transaction& t) { return rv_to_base(amount, t, base); });
     QHash<QString, Line> by;
-    realised_ = income_ = fees_ = taxes_ = 0;
-    unknown_fx_rows_ = 0;
+    for (const portfolio::ContributionLine& c : std::as_const(period_.lines))
+        static_cast<portfolio::ContributionLine&>(by[c.symbol]) = c;
     for (const auto& h : summary_.holdings) {
         Line& l = by[h.symbol];
         l.symbol = h.symbol;
-        l.unrealised = h.unrealized_pnl;
-    }
-    for (const auto& r : replay_.realized) {
-        if (!(r.close_date > start && r.close_date <= today))
-            continue;
-        Line& l = by[r.symbol];
-        l.symbol = r.symbol;
-        if (std::isfinite(r.gain_base)) {
-            l.realised += r.gain_base;
-            realised_ += r.gain_base;
-        } else {
-            l.unknown_fx = true;
-            ++unknown_fx_rows_;
-        }
-    }
-    namespace tx = portfolio::txn;
-    for (const auto& t : ledger_) {
-        const QDate d = portfolio::ledger_row_date(t);
-        if (!(d > start && d <= today))
-            continue;
-        const QString type = t.transaction_type.toUpper();
-        const double fees_b = t.fees > 0 ? rv_to_base(t.fees, t, base) : 0.0;
-        const double taxes_b = t.taxes > 0 ? rv_to_base(t.taxes, t, base) : 0.0;
-        if (!std::isfinite(fees_b) || !std::isfinite(taxes_b))
-            ++unknown_fx_rows_;
-        double income = 0, costs = 0;
-        if (type == tx::kDividend) {
-            income = rv_to_base(t.quantity * t.price - t.fees - t.taxes, t, base);
-            taxes_ += std::isfinite(taxes_b) ? taxes_b : 0;
-            fees_ += std::isfinite(fees_b) ? fees_b : 0;
-        } else if (type == tx::kInterest) {
-            income = rv_to_base(t.quantity - t.taxes, t, base);
-            taxes_ += std::isfinite(taxes_b) ? taxes_b : 0;
-        } else if (type == tx::kFee) {
-            costs = rv_to_base(t.quantity, t, base);
-            fees_ += std::isfinite(costs) ? costs : 0;
-        } else if (type == tx::kTax) {
-            costs = rv_to_base(t.quantity, t, base);
-            taxes_ += std::isfinite(costs) ? costs : 0;
-        } else if (type == tx::kBuy || type == tx::kSell) {
-            costs = (std::isfinite(fees_b) ? fees_b : 0) + (std::isfinite(taxes_b) ? taxes_b : 0);
-            fees_ += std::isfinite(fees_b) ? fees_b : 0;
-            taxes_ += std::isfinite(taxes_b) ? taxes_b : 0;
-        }
-        if (!std::isfinite(income)) {
-            ++unknown_fx_rows_;
-            income = 0;
-        }
-        if (!std::isfinite(costs)) {
-            ++unknown_fx_rows_;
-            costs = 0;
-        }
-        income_ += income;
-        const QString key = t.symbol.isEmpty() ? tr("(cash / account)") : t.symbol;
-        Line& l = by[key];
-        l.symbol = key;
-        l.income += income;
-        l.costs += costs;
+        l.unrealised = h.recorded_pnl();
     }
 
     // Today's contribution against the previous close NAV (the old view divided by today's).
@@ -408,34 +375,23 @@ void ReportsView::recompute() {
         Line& l = by[h.symbol];
         l.day_contrib_pct = std::isfinite(h.day_change_value) && prev_nav > 0 ? h.day_change_value / prev_nav * 100.0
                                                                               : portfolio::kAbsent;
-        // Period price moves (loaded on demand): lots older than the period move by the
-        // period return; lots bought inside it by their P&L since purchase.
+        // Period price moves (loaded on demand).
         const auto mv = moves_.constFind(h.symbol);
         if (moves_for_ == moves_key() && mv != moves_.constEnd() && h.valued()) {
             l.period_move = *mv;
             const auto pos = replay_.positions.constFind(h.symbol);
-            double old_q = h.quantity, new_unreal = 0;
-            bool explained = pos != replay_.positions.constEnd() && h.ledger_explained;
-            if (explained) {
-                old_q = 0;
-                const double unit = h.market_value / h.quantity;
-                for (const auto& lot : pos->lots) {
-                    if (lot.open_date <= start)
-                        old_q += lot.quantity;
-                    else if (std::isfinite(lot.cost_base))
-                        new_unreal += lot.quantity * unit - lot.cost_base;
-                }
-            }
-            const double old_value = h.quantity > 0 ? h.market_value * old_q / h.quantity : 0;
-            l.period_unrealised = (*mv > -1.0 ? old_value * *mv / (1.0 + *mv) : portfolio::kAbsent) + new_unreal;
+            const bool explained = pos != replay_.positions.constEnd() && h.ledger_explained;
+            const QVector<portfolio::TaxLot>* lots = explained ? &pos->lots : nullptr;
+            l.period_unrealised = portfolio::period_unrealised(h.market_value, h.quantity, lots, start, *mv);
+            l.taken_over = lots && std::any_of(lots->cbegin(), lots->cend(), [&start](const portfolio::TaxLot& lot) {
+                               return !lot.term_known && lot.open_date > start;
+                           });
         }
     }
     lines_.clear();
     for (auto it = by.constBegin(); it != by.constEnd(); ++it)
         lines_.append(it.value());
-    std::sort(lines_.begin(), lines_.end(), [](const Line& a, const Line& b) {
-        return (a.realised + a.income - a.costs) > (b.realised + b.income - b.costs);
-    });
+    std::sort(lines_.begin(), lines_.end(), [](const Line& a, const Line& b) { return a.booked() > b.booked(); });
 
     fill_txn_table();
     render();
@@ -461,7 +417,9 @@ void ReportsView::fill_txn_table() {
         const QString ccy = !t.currency.isEmpty() ? t.currency : cash ? base : core::market::currency_for_symbol(t.symbol);
         const double amount = cash ? t.quantity : t.quantity * t.price;
         txn_table_->setItem(r, 0, new ui::NumericTableWidgetItem(pfmt::date(d, ui::formatting::DateStyle::Short), d.toJulianDay()));
-        txn_table_->setItem(r, 1, new QTableWidgetItem(type));
+        auto* kind = new QTableWidgetItem(pfmt::txn_label(type));
+        kind->setData(kRvExportRole, type);
+        txn_table_->setItem(r, 1, kind);
         txn_table_->setItem(r, 2, new QTableWidgetItem(t.symbol));
         txn_table_->setItem(r, 3, rv_num(cash ? QString() : pfmt::qty(t.quantity), cash ? portfolio::kAbsent : t.quantity));
         txn_table_->setItem(r, 4, rv_num(cash || type == tx::kSplit ? QString() : pfmt::price(t.price, ccy, t.symbol),
@@ -513,23 +471,28 @@ void ReportsView::render() {
                                    : QString());
     tile("mwr")->set_value(m ? (m->mwr ? pfmt::opt_pct(m->mwr) : pfmt::opt_pct(m->mwr_period)) : pfmt::dash());
     tile("mwr")->set_sub_label(m && m->mwr ? tr("p.a.") : tr("period"));
-    tile("realised")->set_value(pfmt::smoney(realised_, base));
-    tile("realised")->set_tone(tone(realised_));
+    tile("realised")->set_value(pfmt::smoney(period_.realised, base));
+    tile("realised")->set_tone(tone(period_.realised));
     tile("realised")->set_sub_label(tr("booked vs cost"));
-    tile("income")->set_value(pfmt::money(income_, base));
+    tile("income")->set_value(pfmt::money(period_.income, base));
     tile("income")->set_sub_label(tr("dividends + interest, net"));
-    tile("costs")->set_value(pfmt::money(fees_ + taxes_, base));
-    tile("costs")->set_sub_label(tr("fees %1 · taxes %2").arg(pfmt::money_c(fees_, base), pfmt::money_c(taxes_, base)));
+    tile("costs")->set_value(pfmt::money(period_.fees + period_.taxes, base));
+    tile("costs")->set_sub_label(
+        tr("fees %1 · taxes %2").arg(pfmt::money_c(period_.fees, base), pfmt::money_c(period_.taxes, base)));
 
     QStringList notes;
     notes << tr("Realised = gains on lots sold in the period, measured against their cost (%1 relief). Income is net "
                 "of withholding. Unrealised (period) is an estimate from each holding's price move over the period "
                 "(downloaded while this view is open).")
                  .arg(summary_.portfolio.lot_method);
-    if (unknown_fx_rows_ > 0)
+    notes << tr(
+        "Price moves are without dividends, which are in Income. Fees and taxes of purchases and sales are part "
+        "of the gains already: FEES & TAXES names them for information.");
+    const int unknown_fx_rows = period_.unknown_fx_rows;
+    if (unknown_fx_rows > 0)
         notes << tr("%n ledger row(s) in a foreign currency have no FX rate recorded and are left out of the "
                     "base-currency totals.",
-                    "", unknown_fx_rows_);
+                    "", unknown_fx_rows);
     summary_note_->setText(notes.join(QLatin1Char(' ')));
     QStringList warn;
     if (!summary_.complete)
@@ -554,11 +517,12 @@ void ReportsView::render() {
     QVector<double> rv, iv, cv, uv;
     for (int r = 0; r < lines_.size(); ++r) {
         const auto& l = lines_[r];
-        const double booked = l.realised + l.income - l.costs;
-        contrib_table_->setItem(r, 0, new QTableWidgetItem(l.symbol));
+        const double booked = l.booked();
+        const QString name = l.symbol.isEmpty() ? tr("(cash / account)") : l.symbol;
+        contrib_table_->setItem(r, 0, new QTableWidgetItem(name));
         contrib_table_->setItem(r, 1, rv_num(pfmt::smoney(l.realised, base), l.realised, pfmt::dir_color(l.realised)));
         contrib_table_->setItem(r, 2, rv_num(pfmt::money(l.income, base), l.income));
-        contrib_table_->setItem(r, 3, rv_num(l.costs > 0 ? pfmt::money(l.costs, base) : QString(), l.costs));
+        contrib_table_->setItem(r, 3, rv_num(l.charges > 0 ? pfmt::money(l.charges, base) : QString(), l.charges));
         contrib_table_->setItem(r, 4, rv_num(pfmt::smoney(booked, base), booked, pfmt::dir_color(booked)));
         if (moves_loading) {
             for (int c : {5, 6}) {
@@ -571,16 +535,22 @@ void ReportsView::render() {
                                                  l.period_move, pfmt::dir_color(l.period_move)));
             contrib_table_->setItem(r, 6, rv_num(pfmt::smoney(l.period_unrealised, base), l.period_unrealised,
                                                  pfmt::dir_color(l.period_unrealised)));
+            if (l.taken_over)
+                contrib_table_->item(r, 6)->setToolTip(tr(
+                    "Part of this position was taken over during the period without the date of its purchase, so its "
+                    "gain in the period is not known."));
         }
         contrib_table_->setItem(r, 7, rv_num(pfmt::smoney(l.unrealised, base), l.unrealised, pfmt::dir_color(l.unrealised)));
         contrib_table_->setItem(r, 8, rv_num(pfmt::pct(l.day_contrib_pct, 2), l.day_contrib_pct,
                                              pfmt::dir_color(l.day_contrib_pct)));
+        contrib_table_->setItem(
+            r, 9, rv_num(l.trade_costs > 0 ? pfmt::money(l.trade_costs, base) : QString(), l.trade_costs));
         if (l.unknown_fx)
             contrib_table_->item(r, 1)->setToolTip(tr("Some sales of %1 have no FX rate: left out.").arg(l.symbol));
-        cats << l.symbol;
+        cats << name;
         rv << l.realised;
         iv << l.income;
-        cv << -l.costs;
+        cv << -l.charges;
         uv << l.period_unrealised;
     }
     contrib_table_->setSortingEnabled(true);
@@ -632,9 +602,10 @@ void ReportsView::load_period_moves() {
             }
             self->moves_.clear();
             const QJsonObject hold = res.data.value("holdings").toObject();
+            // Without dividends: those are in the income of the same report.
             for (auto it = hold.begin(); it != hold.end(); ++it)
-                if (it.value().toObject().value("return").isDouble())
-                    self->moves_.insert(it.key(), it.value().toObject().value("return").toDouble());
+                if (const QJsonValue move = it.value().toObject().value("price_return"); move.isDouble())
+                    self->moves_.insert(it.key(), move.toDouble());
             self->moves_for_ = key;
             self->recompute();
         });
@@ -663,7 +634,8 @@ void ReportsView::export_csv() {
                 continue;
             }
             const QVariant v = it->data(kRvValueRole);
-            row << (v.isValid() ? rv_csv(v.toDouble(), 4) : it->text());
+            const QVariant plain = it->data(kRvExportRole);
+            row << (v.isValid() ? rv_csv(v.toDouble(), 4) : plain.isValid() ? plain.toString() : it->text());
         }
         row << base;
         rows.append(row);

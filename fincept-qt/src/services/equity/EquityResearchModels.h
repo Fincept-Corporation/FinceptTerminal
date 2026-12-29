@@ -23,7 +23,8 @@ struct QuoteData {
     double prev_close = 0.0;
     double volume = 0.0;
     QString exchange;
-    qint64 timestamp = 0;
+    qint64 timestamp = 0;   ///< when the quote was fetched (epoch seconds)
+    qint64 market_time = 0; ///< when `price` traded (epoch seconds; 0 = the source did not say)
 };
 
 // ── Company fundamentals ──────────────────────────────────────────────────────
@@ -36,10 +37,11 @@ struct StockInfo {
     QString website;
     QString country;
     QString currency; ///< trading currency of the quote
-    /// Currency the financial statements are reported in (yfinance `financialCurrency`). Differs
-    /// from `currency` for ADRs and many dual listings (TSM: price USD, statements TWD) — any
-    /// per-share value derived from statements must not be compared with the price then.
-    /// Empty when the source did not say.
+    /// Currency of the statement totals in THIS profile (yfinance `financialCurrency`: revenue,
+    /// cash flow, cash, debt). Differs from `currency` for ADRs and many dual listings (TSM:
+    /// price USD, totals TWD) — any per-share value derived from statements must not be compared
+    /// with the price then. The statements themselves can be in yet another currency
+    /// (FinancialsData::currency). Empty when the source did not say.
     QString financial_currency;
     QString exchange;
     int employees = 0;
@@ -64,7 +66,7 @@ struct StockInfo {
     double gross_profits = 0.0;
 
     // Per share / cash
-    double book_value = 0.0;
+    double book_value = 0.0; ///< per quoted share, in the quote's MAJOR currency (pounds, not pence)
     double revenue_per_share = 0.0;
     double free_cashflow = 0.0;
     double operating_cashflow = 0.0;
@@ -77,6 +79,8 @@ struct StockInfo {
     double revenue_growth = 0.0;
 
     // Share data
+    /// The whole company counted in shares of the quoted line (market cap / price) — not the
+    /// ordinary shares of its accounts (see PerShareBasis.h). 0 = not known.
     double shares_outstanding = 0.0;
     double float_shares = 0.0;
     double held_insiders_pct = 0.0;
@@ -90,7 +94,9 @@ struct StockInfo {
     double avg_volume = 0.0;
     double beta = 0.0;
     double dividend_yield = 0.0;
-    double current_price = 0.0;
+    double current_price = 0.0; ///< as quoted (pence for London)
+    qint64 price_time = 0;      ///< when current_price traded (epoch seconds; 0 = not said)
+    qint64 fetched_at = 0;      ///< when the profile was pulled from the source (epoch seconds; 0 = not said)
 
     // Analyst targets
     double target_high = 0.0;
@@ -102,6 +108,7 @@ struct StockInfo {
 };
 
 // ── Historical OHLCV candle ───────────────────────────────────────────────────
+/// A bar as it traded: adjusted for splits, not for dividends (AsTradedBars.h).
 struct Candle {
     qint64 timestamp = 0;
     double open = 0.0;
@@ -109,6 +116,7 @@ struct Candle {
     double low = 0.0;
     double close = 0.0;
     qint64 volume = 0;
+    double adj_close = 0.0; ///< close adjusted for dividends too (total return); = close when nothing was paid since
 };
 
 // ── Financial statements ──────────────────────────────────────────────────────
@@ -116,6 +124,10 @@ struct Candle {
 // hundreds of heterogeneous line-item names that vary by company.
 struct FinancialsData {
     QString symbol;
+    /// Currency these statements are filed in. Not always the profile's `financialCurrency`
+    /// (Petrobras: profile BRL, statements USD). Empty when the source did not say.
+    QString currency;
+    QString source; ///< who the statements come from; empty = Yahoo Finance
     // Each entry: (period_string, QJsonObject of line items) — ANNUAL statements (fiscal
     // years), newest first.
     QVector<QPair<QString, QJsonObject>> income_statement;
@@ -211,9 +223,13 @@ struct EarningsEvent {
     QDate quarter;      ///< fiscal quarter end (invalid for an older calendar-only row)
     QDate report_date;  ///< invalid when unknown
     bool date_estimated = false; ///< report day inferred from the volume spike, not reported
+    /// The analysts' figures: adjusted EPS per quoted share, in EquityEvents::eps_currency.
     double eps_estimate = std::numeric_limits<double>::quiet_NaN();
     double eps_actual = std::numeric_limits<double>::quiet_NaN();
     double surprise_pct = std::numeric_limits<double>::quiet_NaN(); ///< percent units
+    /// Diluted EPS from the company's accounts: per ordinary share, in
+    /// EquityEvents::statement_currency. Another measure than the analysts' — never one minus the other.
+    double eps_reported = std::numeric_limits<double>::quiet_NaN();
 };
 struct PeriodEps {
     QDate period;
@@ -225,22 +241,26 @@ struct PeriodEps {
 struct EquityEvents {
     QString symbol;
     QString currency;           ///< trading currency as quoted ("GBp")
-    QString financial_currency; ///< statements / EPS / dividend-rate currency
+    QString financial_currency; ///< reporting currency per the profile
+    QString eps_currency;       ///< currency of the analysts' EPS (TSM: USD per ADR); empty = not said
+    QString statement_currency; ///< currency of the accounts' EPS (EarningsEvent::eps_reported, eps_quarterly)
     QString quote_type;
     QString exchange;
     QString full_exchange_name;
     QString exchange_tz;
     QString industry_key;
     QString sector_key;
-    double trailing_eps = std::numeric_limits<double>::quiet_NaN();   ///< reporting currency
-    double forward_eps = std::numeric_limits<double>::quiet_NaN();
-    double book_value = std::numeric_limits<double>::quiet_NaN();     ///< per share, reporting currency
-    double dividend_rate = std::numeric_limits<double>::quiet_NaN();  ///< forward annual, per share
-    double trailing_dividend_rate = std::numeric_limits<double>::quiet_NaN();
+    double trailing_eps = std::numeric_limits<double>::quiet_NaN(); ///< per quoted share, the quote's major currency
+    double forward_eps = std::numeric_limits<double>::quiet_NaN();  ///< same basis
+    double book_value = std::numeric_limits<double>::quiet_NaN();   ///< per quoted share, the quote's major currency
+    double dividend_rate =
+        std::numeric_limits<double>::quiet_NaN(); ///< forward annual, per quoted share, same currency
+    double trailing_dividend_rate =
+        std::numeric_limits<double>::quiet_NaN(); ///< per ordinary share, reporting currency
     double dividend_yield_pct = std::numeric_limits<double>::quiet_NaN();
     double five_year_avg_yield_pct = std::numeric_limits<double>::quiet_NaN();
     double payout_ratio = std::numeric_limits<double>::quiet_NaN();   ///< fraction of EPS
-    double shares_outstanding = std::numeric_limits<double>::quiet_NaN();
+    double shares_outstanding = std::numeric_limits<double>::quiet_NaN(); ///< whole company, in quoted shares
     QDate ex_dividend_date;
     QDate dividend_pay_date;
     QDate last_fiscal_year_end;
@@ -253,6 +273,7 @@ struct EquityEvents {
     double est_rev_avg = std::numeric_limits<double>::quiet_NaN();
     QVector<DividendEvent> dividends; ///< oldest first
     QVector<SplitEvent> splits;       ///< oldest first
+    bool actions_known = false;       ///< false: the two lists above could not be loaded
     QVector<EarningsEvent> earnings;  ///< oldest first
     QVector<PeriodEps> eps_quarterly; ///< oldest first
     QVector<PeriodEps> eps_annual;    ///< oldest first
@@ -303,6 +324,8 @@ struct NewsArticle {
     QString url;
     QString publisher;
     QString published_date;
+    QString language;    ///< ISO 639-1 of the text (NewsTone.h); empty = not known
+    bool scored = false; ///< the tone model reads that language; else the two below are empty and 0
     /// Finance-tuned VADER tone of title + description (the model the News tab and the
     /// Sentiment tab use): "BULLISH" | "BEARISH" | "NEUTRAL", score -1..1.
     QString sentiment;
@@ -364,7 +387,7 @@ struct ArticleSentiment {
     QString publisher;
     QString published_date;
     QString url;
-    QString label;      // "BULLISH" | "BEARISH" | "NEUTRAL"
+    QString label;      // "BULLISH" | "BEARISH" | "NEUTRAL"; empty = not scored (another language than English)
     double score = 0.0; // -1..1
 };
 
@@ -390,7 +413,8 @@ struct EquitySentimentSnapshot {
     int bullish = 0;
     int bearish = 0;
     int neutral = 0;
-    int article_count = 0;
+    int article_count = 0; // the scored ones
+    int not_scored = 0;    // headlines in a language the model does not read
     QVector<SentimentSource> sources;
     QVector<ArticleSentiment> articles;
     QString fetched_at;

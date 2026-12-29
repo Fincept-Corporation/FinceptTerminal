@@ -21,6 +21,7 @@
 #include <QTest>
 #include <QVector>
 
+#include <algorithm>
 #include <cmath>
 
 using fincept::algo::IndicatorEngine;
@@ -92,6 +93,13 @@ class TstIndicatorEngine : public QObject {
 
     // SMA of %K.
     void stochastic_d_is_the_average_of_the_last_k_values();
+
+    // Final bands with Wilder's ATR.
+    void supertrend_matches_a_hand_worked_series();
+    void supertrend_matches_the_textbook_on_a_random_walk();
+    void previous_is_the_value_one_bar_earlier();
+    void the_cloud_is_the_one_projected_to_this_bar();
+    void a_price_level_changes_no_percentage();
 
     // The clamp in compute() must keep holding.
     void unknown_indicator_is_reported_as_such();
@@ -191,6 +199,171 @@ void TstIndicatorEngine::stochastic_d_is_the_average_of_the_last_k_values() {
     // simply echoes %K cannot pass by coincidence.
     QVERIFY(std::abs(k[0] - k[1]) > 1e-6);
     QCOMPARE(d, (k[0] + k[1] + k[2]) / 3.0);
+}
+
+void TstIndicatorEngine::supertrend_matches_a_hand_worked_series() {
+    // Period 2, multiplier 1. Worked by hand: true range, ATR = (ATR + TR) / 2, bands around the middle
+    // of the bar, the band that only moves towards the price, and the close that passes it.
+    struct Row {
+        double high, low, close, line;
+        int direction;
+    };
+    const Row rows[] = {
+        {10, 8, 9, 0, 0},
+        {11, 9, 10, 0, 0},
+        {12, 10, 11, 13, -1},         // ATR 2: 11 + 2, the first line
+        {13, 11, 12.5, 13, -1},       // 12 + 2 = 14 is further away, 13 stays
+        {15, 12.5, 14.5, 11.5, 1},    // ATR 2.25; the close passes 13: up, on the lower band 13.75 - 2.25
+        {15, 13, 13.5, 11.875, 1},    // ATR 2.125; the band rises to 14 - 2.125
+        {13, 11, 11.5, 14.3125, -1},  // ATR 2.3125; the close falls below 11.875: down, on 12 + 2.3125
+        {12, 10, 10.5, 13.15625, -1}, // ATR 2.15625; the band falls to 11 + 2.15625
+    };
+    const QJsonObject params{{"period", 2}, {"multiplier", 1.0}};
+    QVector<OhlcvCandle> bars;
+    for (const Row& row : rows) {
+        OhlcvCandle c;
+        c.high = row.high;
+        c.low = row.low;
+        c.close = c.open = row.close;
+        bars.append(c);
+        const auto r = IndicatorEngine::compute(QStringLiteral("SUPERTREND"), bars, params, QStringLiteral("value"));
+        if (row.direction == 0) {
+            QVERIFY(!r.valid);
+            continue;
+        }
+        QVERIFY2(r.valid, qPrintable(why(r)));
+        QCOMPARE(r.current.value(QStringLiteral("value")), row.line);
+        QCOMPARE(int(r.current.value(QStringLiteral("direction"))), row.direction);
+        if (bars.size() == 3)
+            QVERIFY(!r.previous.contains(QStringLiteral("value"))); // no bar before the first line
+        else
+            QCOMPARE(r.previous.value(QStringLiteral("value")), rows[bars.size() - 2].line);
+    }
+}
+
+void TstIndicatorEngine::a_price_level_changes_no_percentage() {
+    // The same moves at a price of 100 and at one of 0.0000000005. A fixed "too small to divide by" of
+    // 1e-10 read the cheap coin as RSI 100 and Stochastic 50, whatever it did.
+    const QVector<OhlcvCandle> bars = oscillating_candles();
+    QVector<OhlcvCandle> cheap = bars;
+    for (OhlcvCandle& c : cheap)
+        for (double* v : {&c.open, &c.high, &c.low, &c.close})
+            *v *= 5e-12;
+    const QPair<const char*, const char*> figures[] = {
+        {"RSI", "value"},   {"STOCHASTIC", "k"},   {"CCI", "value"}, {"WILLIAMS_R", "value"},  {"MFI", "value"},
+        {"ADX", "plus_di"}, {"ADX", "minus_di"},   {"ADX", "value"}, {"BOLLINGER", "pct_b"},   {"CMF", "value"},
+        {"ROC", "value"},   {"BOLLINGER", "width"}};
+    for (const auto& [name, field] : figures) {
+        const auto dear = IndicatorEngine::compute(QLatin1String(name), bars, {}, QLatin1String(field));
+        const auto low = IndicatorEngine::compute(QLatin1String(name), cheap, {}, QLatin1String(field));
+        QVERIFY2(dear.valid && low.valid, name);
+        const double a = dear.current.value(QLatin1String(field)), b = low.current.value(QLatin1String(field));
+        QVERIFY2(std::abs(a - b) < 1e-6, qPrintable(QStringLiteral("%1: %2 and %3").arg(QLatin1String(name)).arg(a).arg(b)));
+    }
+}
+
+void TstIndicatorEngine::the_cloud_is_the_one_projected_to_this_bar() {
+    // Senkou A and B are drawn 26 bars ahead: over the last bar stands what was worked out then.
+    const QVector<OhlcvCandle> bars = oscillating_candles();
+    const auto now = IndicatorEngine::compute(QStringLiteral("ICHIMOKU"), bars, {}, QStringLiteral("senkou_a"));
+    const auto then = IndicatorEngine::compute(QStringLiteral("ICHIMOKU"), bars.mid(0, bars.size() - 26), {},
+                                               QStringLiteral("tenkan_sen"));
+    QVERIFY(now.valid && then.valid);
+    const double a = (then.current.value(QStringLiteral("tenkan_sen")) + then.current.value(QStringLiteral("kijun_sen"))) / 2;
+    QVERIFY(std::abs(now.current.value(QStringLiteral("senkou_a")) - a) < 1e-9);
+    // Not enough bars is an answer, reading past them is none.
+    const auto fields = [&bars](int n) {
+        return IndicatorEngine::compute(QStringLiteral("ICHIMOKU"), bars.mid(0, n), {}, QStringLiteral("senkou_a")).current;
+    };
+    QVERIFY(!fields(77).contains(QStringLiteral("senkou_a")));
+    QVERIFY(fields(78).contains(QStringLiteral("senkou_a")) && fields(78).contains(QStringLiteral("senkou_b")));
+    QVERIFY(fields(26).contains(QStringLiteral("kijun_sen"))); // the lines do not wait for the cloud
+    QVERIFY(fields(25).isEmpty());
+    QVERIFY(!IndicatorEngine::compute(QStringLiteral("ICHIMOKU"), bars.mid(0, 60),
+                                      QJsonObject{{"tenkan", 100}, {"kijun", 5}, {"senkou", 10}},
+                                      QStringLiteral("tenkan_sen"))
+                 .valid);
+}
+
+void TstIndicatorEngine::previous_is_the_value_one_bar_earlier() {
+    // ADX used to hand back the current +DI and -DI as those of the bar before.
+    const QVector<OhlcvCandle> bars = oscillating_candles();
+    const QVector<OhlcvCandle> before = bars.mid(0, bars.size() - 1);
+    for (const char* name : {"SMA", "EMA", "RSI", "MACD", "STOCHASTIC", "CCI", "ROC", "ADX", "SUPERTREND", "AROON",
+                             "ICHIMOKU", "ATR", "BOLLINGER", "KELTNER", "DONCHIAN"}) {
+        const auto now = IndicatorEngine::compute(QLatin1String(name), bars, {}, QStringLiteral("value"));
+        const auto earlier = IndicatorEngine::compute(QLatin1String(name), before, {}, QStringLiteral("value"));
+        QVERIFY2(now.valid && earlier.valid, name);
+        QVERIFY2(!now.previous.isEmpty(), name);
+        for (auto it = now.previous.cbegin(); it != now.previous.cend(); ++it)
+            QVERIFY2(std::abs(it.value() - earlier.current.value(it.key())) < 1e-9,
+                     qPrintable(QLatin1String(name) + QLatin1Char('.') + it.key()));
+    }
+}
+
+void TstIndicatorEngine::supertrend_matches_the_textbook_on_a_random_walk() {
+    // The definition written out over whole series, independent of the engine's running form.
+    const int n = 1500;
+    const int period = 10;
+    const double multiplier = 3.0;
+    QVector<OhlcvCandle> bars;
+    quint32 seed = 12345;
+    const auto uniform = [&seed]() {
+        seed = seed * 1664525u + 1013904223u;
+        return (seed >> 8) / 16777216.0;
+    };
+    double price = 100.0;
+    for (int i = 0; i < n; ++i) {
+        OhlcvCandle c;
+        c.open = price;
+        price += (uniform() - 0.5) * 2.0;
+        c.close = price;
+        c.high = std::max(c.open, c.close) + uniform() * 0.5;
+        c.low = std::min(c.open, c.close) - uniform() * 0.5;
+        bars.append(c);
+    }
+    QVector<double> atr(n), upper(n), lower(n), line(n);
+    QVector<int> direction(n, -1);
+    const auto range = [&bars](int i) {
+        return std::max({bars[i].high - bars[i].low, std::abs(bars[i].high - bars[i - 1].close),
+                         std::abs(bars[i].low - bars[i - 1].close)});
+    };
+    for (int i = 1; i <= period; ++i)
+        atr[period] += range(i) / period;
+    for (int i = period + 1; i < n; ++i)
+        atr[i] = atr[i - 1] + (range(i) - atr[i - 1]) / period;
+    int turns = 0;
+    for (int i = period; i < n; ++i) {
+        const double mid = (bars[i].high + bars[i].low) / 2;
+        const double up = mid + multiplier * atr[i];
+        const double low = mid - multiplier * atr[i];
+        const bool first = i == period;
+        const double before = first ? 0 : bars[i - 1].close;
+        upper[i] = first || before > upper[i - 1] ? up : std::min(up, upper[i - 1]);
+        lower[i] = first || before < lower[i - 1] ? low : std::max(low, lower[i - 1]);
+        if (!first)
+            direction[i] =
+                direction[i - 1] < 0 ? (bars[i].close > upper[i] ? 1 : -1) : (bars[i].close < lower[i] ? -1 : 1);
+        line[i] = direction[i] > 0 ? lower[i] : upper[i];
+        turns += !first && direction[i] != direction[i - 1];
+    }
+    QVERIFY2(turns > 20, qPrintable(QString::number(turns)));
+
+    const QJsonObject params{{"period", period}, {"multiplier", multiplier}};
+    for (int i = period; i < n; i += 7) {
+        const auto r =
+            IndicatorEngine::compute(QStringLiteral("SUPERTREND"), bars.mid(0, i + 1), params, QStringLiteral("value"));
+        QVERIFY(r.valid);
+        QVERIFY2(std::abs(r.current.value(QStringLiteral("value")) - line[i]) < 1e-9, qPrintable(QString::number(i)));
+        QCOMPARE(int(r.current.value(QStringLiteral("direction"))), direction[i]);
+    }
+
+    // Live evaluation sees the last 500 bars only: the start of the window must not show in the result.
+    for (int i = 600; i < n; i += 11) {
+        const auto r = IndicatorEngine::compute(QStringLiteral("SUPERTREND"), bars.mid(i - 499, 500), params,
+                                                QStringLiteral("value"));
+        QVERIFY2(std::abs(r.current.value(QStringLiteral("value")) - line[i]) < 1e-9, qPrintable(QString::number(i)));
+    }
 }
 
 void TstIndicatorEngine::unknown_indicator_is_reported_as_such() {

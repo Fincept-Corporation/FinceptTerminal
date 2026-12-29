@@ -1,5 +1,7 @@
 #pragma once
 
+#include "services/prediction/PredictionTypes.h"
+
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -19,6 +21,7 @@ struct Outcome {
 struct Market {
     int id = 0;
     QString question;
+    QString group_title; // its name among the event's questions ("Donald Trump"); empty for a single one
     QString slug;
     QString description;
     QString condition_id;
@@ -33,6 +36,7 @@ struct Market {
     QStringList clob_token_ids;
     QStringList tags;
     int event_id = 0;
+    prediction::TradingFee fee;
 
     static Market from_json(const QJsonObject& obj);
 };

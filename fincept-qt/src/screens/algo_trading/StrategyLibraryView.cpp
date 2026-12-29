@@ -186,7 +186,8 @@ void StrategyLibraryView::build_ui() {
     auto* ribbon_box = new QWidget(this);
     ribbon_box->setObjectName(QStringLiteral("algoRibbon"));
     ribbon_box->setAttribute(Qt::WA_StyledBackground, true);
-    ribbon_box->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
+    // Never QSizePolicy::Maximum here: it limits the height to one row and cuts off the rows that wrap.
+    ribbon_box->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
     auto* rh = new QHBoxLayout(ribbon_box);
     rh->setContentsMargins(6, 4, 6, 4);
     ribbon_ = new ui::KpiStrip(ribbon_box);

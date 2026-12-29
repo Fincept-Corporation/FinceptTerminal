@@ -172,7 +172,8 @@ QVector<double> StrategyOptimizeDialog::steps(double from, double to, double ste
     QVector<double> out;
     if (step <= 0 || to < from)
         return {from};
-    for (double v = from; v <= to + 1e-9 && out.size() < 100; v += step)
+    // One more than a sweep takes: run() then says that the steps are too fine.
+    for (double v = from; v <= to + 1e-9 && out.size() <= kOptMaxCells; v += step)
         out.append(std::round(v * 100.0) / 100.0);
     return out;
 }
@@ -204,11 +205,14 @@ void StrategyOptimizeDialog::on_result(const QJsonObject& result) {
     run_btn_->setText(tr("RUN SWEEP"));
     progress_->setVisible(false);
     result_ = result;
-    status_->setText(tr("%1 in-sample bars, %2 out-of-sample bars%3.")
-                         .arg(result.value(QStringLiteral("bars_in_sample")).toInt())
-                         .arg(result.value(QStringLiteral("bars_out_of_sample")).toInt())
-                         .arg(result.value(QStringLiteral("costs_applied")).toBool() ? tr(", net of costs")
-                                                                                     : tr(", GROSS (no costs)")));
+    QStringList status{tr("%1 in-sample bars, %2 out-of-sample bars%3.")
+                           .arg(result.value(QStringLiteral("bars_in_sample")).toInt())
+                           .arg(result.value(QStringLiteral("bars_out_of_sample")).toInt())
+                           .arg(result.value(QStringLiteral("costs_applied")).toBool() ? tr(", net of costs")
+                                                                                       : tr(", GROSS (no costs)"))};
+    for (const auto& warning : result.value(QStringLiteral("warnings")).toArray())
+        status << warning.toString();
+    status_->setText(status.join(QLatin1Char(' ')));
     show_metric();
 
     const QJsonObject b = result.value(QStringLiteral("best")).toObject();
@@ -228,7 +232,10 @@ void StrategyOptimizeDialog::on_result(const QJsonObject& result) {
     const QJsonObject is = b.value(QStringLiteral("in_sample")).toObject();
     const QJsonObject oos = b.value(QStringLiteral("out_of_sample")).toObject();
     QString verdict;
-    if (!oos.isEmpty()) {
+    if (!oos.isEmpty() && oos.value(QStringLiteral("total_trades")).toInt() == 0) {
+        verdict = QStringLiteral("<br><b style='color:%1'>%2</b>")
+                      .arg(ui::colors::WARNING(), tr("It did not trade out-of-sample: nothing confirms this cell."));
+    } else if (!oos.isEmpty()) {
         const double is_s = is.value(QStringLiteral("sharpe_ratio")).toDouble();
         const double oos_s = oos.value(QStringLiteral("sharpe_ratio")).toDouble();
         verdict = oos_s < 0 || (is_s > 0 && oos_s < is_s * 0.5)

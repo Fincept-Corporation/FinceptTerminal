@@ -13,12 +13,12 @@
 #include "screens/equity_trading/EquityTypes.h"
 #include "services/markets/MarketDataTypes.h"
 #include "trading/BrokerAccount.h"
+#include "trading/ExitPlan.h"
 #include "trading/PaperTrading.h"
 #include "trading/TradingTypes.h"
 
-#include <optional>
-
 #include <QDate>
+#include <QDateTime>
 #include <QEvent>
 #include <QHash>
 #include <QHideEvent>
@@ -33,6 +33,7 @@
 #include <QWidget>
 
 #include <atomic>
+#include <optional>
 
 class QCompleter;
 class QStringListModel;
@@ -44,6 +45,11 @@ class FeedPanel;
 
 namespace fincept::screens {
 class PortfolioMonitorScreen;
+class TriggerOrdersPanel;
+} // namespace fincept::screens
+
+namespace fincept::trading {
+class AccountDataStream;
 }
 
 namespace fincept::ui {
@@ -295,7 +301,10 @@ class EquityTradingScreen : public QWidget, public IGroupLinked, public IStatefu
     void on_watchlist_news(const QString& symbol);
     void on_watchlist_alert(const QString& symbol);
     void update_connection_status();
-    void async_modify_order(const QString& order_id, double qty, double price);
+    void on_change_order(const trading::BrokerOrderInfo& order); // EDIT on a resting order
+    /// The stop or target of a position whose order this is.
+    std::optional<trading::ExitPlan> plan_of_order(const QString& order_id) const;
+    void on_repeat_order(const trading::BrokerOrderInfo& order, bool opposite);
 
     // Chart right-click trading: pop a confirm ticket (qty + limit price) at the
     // clicked price, then route through on_order_submitted(). Watchlist-add reuses
@@ -385,13 +394,9 @@ class EquityTradingScreen : public QWidget, public IGroupLinked, public IStatefu
     QString exchange_for_symbol(const QString& symbol) const;
     QString public_feed_reason() const; // why the screen is on public data (sentence)
 
-    // Mark held F&O option positions to market. Fyers' live HSM tick feed spells
-    // an option ("NIFTY09JUN26C23200") differently from its REST position symbol
-    // ("NIFTY2660923200CE"), so option ticks never match the per-symbol quote
-    // topics. This router reconciles the two by (underlying, strike, side) and
-    // patches the position/holding row + paper P&L. Bound to the focused stream
-    // (opt_quote_conn_) only while an option position is actually held.
-    void route_option_quote(const QString& account_id, const QString& symbol, const trading::BrokerQuote& quote);
+    // Asks the focused account's stream for exactly the symbols this screen shows, the
+    // selected one first, each on the exchange its row names.
+    void point_stream_at_screen(trading::AccountDataStream& stream);
 
     // Named-watchlist controller (WatchlistRepository). load_watchlists() refreshes
     // the combo + seeds a default from the broker's default_watchlist on first run;
@@ -409,6 +414,18 @@ class EquityTradingScreen : public QWidget, public IGroupLinked, public IStatefu
     // card + entry line (from the live cache or the paper engine), or clear it
     // when the symbol is flat.
     void update_chart_position();
+    void show_chart_position();
+
+    // Today's executions of a broker account into the FILLS tab.
+    void refresh_live_fills();
+
+    // Orders, stops and targets as lines on the chart (EquityTradingScreen_ChartOrders.cpp).
+    void set_working_orders(const QVector<trading::BrokerOrderInfo>& orders);
+    void set_working_orders(const QVector<trading::PtOrder>& orders);
+    void update_chart_orders(bool redraw = false);
+    void on_order_line_moved(const QString& id, double price);
+    void send_order_edit(const QString& order_id, const trading::OrderEdit& edit);
+    QVector<trading::BrokerOrderInfo> working_orders_; // of the focused account
 
     // Ensure the broker instrument master for `account_id` is loaded into
     // InstrumentService (from SQLite cache or a fresh download). Market data
@@ -443,6 +460,7 @@ class EquityTradingScreen : public QWidget, public IGroupLinked, public IStatefu
     equity::EquityOrderEntry* order_entry_ = nullptr;
     equity::EquityOrderBook* orderbook_ = nullptr;
     equity::EquityBottomPanel* bottom_panel_ = nullptr;
+    TriggerOrdersPanel* trigger_panel_ = nullptr;     // a tab of bottom_panel_
     equity::EquityQuoteSnapshot* snapshot_ = nullptr; // right column when there is no depth
     QWidget* first_run_note_ = nullptr;               // dismissible "paper account ready" note
     QLabel* first_run_text_ = nullptr;
@@ -502,9 +520,6 @@ class EquityTradingScreen : public QWidget, public IGroupLinked, public IStatefu
     // UPDATE per tick. SL/TP + limit matching still run every tick (in-memory).
     QHash<QString, double> pending_paper_prices_;
     bool paper_flush_armed_ = false;
-    // Focused stream → route_option_quote, bound only while an F&O option position
-    // is held (Fyers' HSM tick symbol can't match the per-symbol quote topics).
-    QMetaObject::Connection opt_quote_conn_;
 
     // Async guards
     std::atomic<bool> token_expired_shown_{false};
@@ -570,6 +585,14 @@ class EquityTradingScreen : public QWidget, public IGroupLinked, public IStatefu
     QString public_tracked_portfolio_;                  // broker paper portfolio tracked on delayed prices
     bool skip_paper_confirm_ = false;                   // "don't ask again for paper orders"
     qint64 last_paper_refresh_ms_ = 0;                  // throttles prices_marked repaints
+    // The ticket's newest order at a broker, for as long as nobody knows whether it arrived: the
+    // same order once more needs a second yes, and carries the same reference.
+    struct Unanswered {
+        QString account_id;
+        trading::UnifiedOrder order;
+        QDateTime sent;
+    };
+    std::optional<Unanswered> unanswered_;
     QVariantMap pending_splitter_state_;                // restored after the first real layout
     QHash<QString, QString> row_block_reason_;          // broker mode: why the broker cannot trade a row
     equity::EquityFundsView last_funds_view_;           // newest funds figures (status bar)

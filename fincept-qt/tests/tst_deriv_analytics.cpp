@@ -67,6 +67,20 @@ class TestDerivAnalytics : public QObject {
     Q_OBJECT
 
   private slots:
+    void index_options_are_european() {
+        const auto european = [](const char* symbol, const char* style = "", const char* country = "") {
+            mk::FreeChain c;
+            c.symbol = QString::fromLatin1(symbol);
+            c.style = QString::fromLatin1(style);
+            c.country = QString::fromLatin1(country);
+            return c.european();
+        };
+        QVERIFY(european("SPX") && european("^VIX") && european("NDX") && european("RUT"));
+        QVERIFY(!european("SPY") && !european("OEX") && !european("AAPL"));
+        QVERIFY(european("ODAX", "european", "DE") && !european("SAP", "american", "DE"));
+        QVERIFY(!european("SPX", "american", "XX")); // what the exchange says comes first
+    }
+
     // ── SVI ──────────────────────────────────────────────────────────────────
     void svi_recovers_exact_parameters() {
         const vol::SviParams p{0.01, 0.1, -0.5, 0.0, 0.15};
@@ -220,6 +234,53 @@ class TestDerivAnalytics : public QObject {
         QVERIFY(near(g.dollar_delta, g.delta * 101, 1e-9));
     }
 
+    // A dividend before the first expiry is a large yield over four days and a small one over a month. Each leg
+    // is priced with its own, or a calendar shows a profit the moment it is bought.
+    void every_leg_with_its_own_carry() {
+        st::Market m{690, 0.05, 0.10};
+        m.terms = {{4 / 365.0, 0.040, 0.15}, {11 / 365.0, 0.041, 0.06}, {32 / 365.0, 0.042, 0.022}};
+        st::Spec cal;
+        cal.multiplier = 100;
+        double paid = 0;
+        for (const auto& [term, side, iv] : {std::tuple{m.terms[0], -1.0, 0.14}, std::tuple{m.terms[2], 1.0, 0.16}}) {
+            st::Leg l;
+            l.quantity = side;
+            l.strike = 690;
+            l.expiry_years = term.years;
+            l.iv = iv;
+            l.entry_price = models::bsm_price(true, 690, 690, term.years, term.r, term.q, iv);
+            paid += side * 100 * l.entry_price;
+            cal.legs.push_back(l);
+        }
+        QVERIFY(near(st::pnl_at(cal, m, 690, 0.0), 0.0, 1e-9));
+        QVERIFY(near(st::position_value(cal, m, 690), paid, 1e-9));
+        // The Greeks and the scenarios price with the same figures.
+        const auto later = models::bsm_full(true, 690, 690, 32 / 365.0, 0.042, 0.022, 0.16);
+        const auto sooner = models::bsm_full(true, 690, 690, 4 / 365.0, 0.040, 0.15, 0.14);
+        QVERIFY(near(st::greeks(cal, m).delta, 100 * (later.delta - sooner.delta), 1e-9));
+        QVERIFY(near(sc::evaluate(cal, m, {}).delta, st::greeks(cal, m).delta, 1e-9));
+        // One figure for all, the first expiry's, is what went wrong: money out of nothing.
+        const st::Market one{690, 0.040, 0.15};
+        QVERIFY(std::fabs(st::pnl_at(cal, one, 690, 0.0)) > 100);
+    }
+
+    void rate_and_carry_between_two_dates() {
+        st::Market m{100, 0.05, 0.01};
+        QCOMPARE(st::term_between(m, 0.1, 0.5).r, 0.05); // no terms: the same for all
+        QCOMPARE(st::term_between(m, 0.5, 0.5).q, 0.01);
+        m.terms = {{0.1, 0.04, 0.20}, {0.5, 0.05, 0.04}};
+        QVERIFY(near(st::term_between(m, 0, 0.1).q, 0.20, 1e-12));
+        QVERIFY(near(st::term_between(m, 0, 0.5).r, 0.05, 1e-12));
+        // The dividend (2 % of the price) has been paid by the first expiry: nothing is left for the second.
+        QVERIFY(near(st::term_between(m, 0.1, 0.5).q, 0.0, 1e-12));
+        QVERIFY(near(st::term_between(m, 0.1, 0.5).r, (0.05 * 0.5 - 0.04 * 0.1) / 0.4, 1e-12));
+        QVERIFY(near(st::term_between(m, 0, 0.05).q, 0.20, 1e-12));  // before the first expiry: its pace
+        QVERIFY(near(st::term_between(m, 0.5, 1.0).r, 0.05, 1e-12)); // past the last one: its pace
+        // The cone drifts with them, too.
+        const sc::Cone c = sc::probability_cone(m, 0.2, 0.5 * 365, 11);
+        QVERIFY(near(c.p50.back(), 100 * std::exp((0.05 - 0.04 - 0.02) * 0.5), 1e-9));
+    }
+
     void templates_instantiate() {
         st::ChainAccess ch;
         ch.expiry_count = 2;
@@ -271,7 +332,7 @@ class TestDerivAnalytics : public QObject {
         QVERIFY(sc::evaluate(s, m, {0, 0, 0, 7}).pnl < 0);
         QVERIFY(sc::evaluate(s, m, {-20, 25, 0, 0}).pnl > 0);
         QVERIFY(sc::stress_presets().size() >= 10);
-        const sc::Cone c = sc::probability_cone(100, 0.03, 0.0, 0.2, 90, 31);
+        const sc::Cone c = sc::probability_cone(m, 0.2, 90, 31);
         QCOMPARE(int(c.days.size()), 31);
         QVERIFY(near(c.p50.front(), 100, 1e-12));
         const double t = 90 / 365.0;
@@ -510,6 +571,31 @@ class TestDerivAnalytics : public QObject {
         // No spread reprices a negative price; the failure is a sentence, not NaN.
         const rates::SpreadSolve bad = rates::z_spread(flat, b, -5.0);
         QVERIFY(!bad.ok && !bad.message.empty());
+    }
+
+    void months_are_compared_on_one_day() {
+        // Copper on Monday 28 December 2026: the expiring month last traded on Thursday the 24th.
+        const mk::FuturesCurve c =
+            mk::parse_futures_curve(R"({"ok":true,"kind":"futures_curve","root":"HG","contracts":[
+            {"symbol":"HGZ26.CMX","month":"2026-12","last":5.455,"prev":5.40,"date":"2026-12-24","prev_date":"2026-12-23"},
+            {"symbol":"HGH27.CMX","month":"2027-03","last":5.70,"prev":5.4735,"date":"2026-12-28","prev_date":"2026-12-24"},
+            {"symbol":"HGK27.CMX","month":"2027-05","last":5.75,"prev":5.50,"date":"2026-12-28","prev_date":"2026-12-24"},
+            {"symbol":"HGN27.CMX","month":"2027-07","last":5.52,"prev":5.51,"date":"2026-12-22","prev_date":"2026-12-21"},
+            {"symbol":"HGU27.CMX","month":"2027-09","last":5.60,"date":"2026-12-28"}]})");
+        QCOMPARE(c.contracts.size(), 5);
+        double a = 0, b = 0;
+        QVERIFY(mk::same_session_prices(c.contracts[0], c.contracts[1], &a, &b));
+        QCOMPARE(a, 5.455);
+        QCOMPARE(b, 5.4735); // the 24th's close, not Monday's
+        QVERIFY(mk::same_session_prices(c.contracts[1], c.contracts[0], &a, &b));
+        QCOMPARE(a, 5.4735);
+        QCOMPARE(b, 5.455);
+        QVERIFY(mk::same_session_prices(c.contracts[1], c.contracts[2], &a, &b)); // both on Monday
+        QCOMPARE(a, 5.70);
+        QCOMPARE(b, 5.75);
+        QVERIFY(!mk::same_session_prices(c.contracts[2], c.contracts[3], &a, &b)); // no day in common
+        QVERIFY(!mk::same_session_prices(c.contracts[0], c.contracts[4], &a, &b)); // no earlier close known
+        QVERIFY(!mk::same_session_prices(mk::FuturesContract{}, c.contracts[0], &a, &b));
     }
 
     void futures_carry_hull() {

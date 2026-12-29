@@ -131,6 +131,15 @@ def normalize_ui_config(config: Any) -> Any:
     return out
 
 
+def _member_id(name: Any, taken: set) -> str:
+    """A persona id for a team member that has only a name; unique among `taken`."""
+    base = _ui_str(name) or "member"
+    out, n = base, 2
+    while out in taken:
+        out, n = f"{base} {n}", n + 1
+    return out
+
+
 class CoreAgent:
     """
     Single Agno agent that adapts based on configuration.
@@ -214,6 +223,18 @@ class CoreAgent:
         Returns:
             Agent response
         """
+        runtime = self.runtime_for(config, session_id, agent_id, user_id)
+        return runtime.run(query, session_id=session_id, stream=stream)
+
+    def runtime_for(
+        self,
+        config: Dict[str, Any],
+        session_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Any:
+        """The persona that answers for `config`: its model, tools, memory and
+        sessions. What it has to do without is in `last_warnings`."""
         config = normalize_ui_config(config)
         if session_id:
             config = {**config, "session_id": session_id}
@@ -239,7 +260,7 @@ class CoreAgent:
         )
         runtime_warnings = getattr(runtime, "warnings", None)
         self.last_warnings = list(runtime_warnings) if isinstance(runtime_warnings, list) else []
-        return runtime.run(query, session_id=session_id, stream=stream)
+        return runtime
 
     def run_team(
         self,
@@ -248,20 +269,30 @@ class CoreAgent:
         session_id: Optional[str] = None
     ) -> Any:
         """Execute a multi-agent team."""
+        return self.build_team(team_config).run(query, session_id=session_id)
+
+    def build_team(self, team_config: Dict[str, Any]) -> Any:
+        """The TeamModule for `team_config`, with every member's agent built. What
+        members have to do without is in `last_warnings`."""
         from finagent_core.modules import TeamModule
 
         agents = []
-        for agent_config in team_config.get("agents", team_config.get("members", [])):
-            agent = self._agno_for(agent_config)
-            agents.append(agent)
+        self.last_warnings = []
+        taken = set()
+        for member in team_config.get("agents", team_config.get("members", [])):
+            if not (member.get("agent_id") or member.get("id")):
+                # Personas are cached by id: members that only have a name all
+                # shared the id "unnamed", so every one of them was the first member.
+                member = {**member, "agent_id": _member_id(member.get("name"), taken)}
+            taken.add(member.get("agent_id") or member.get("id"))
+            agents.append(self._agno_for(member))
 
         # Create coordinator model from team_config if specified
         coordinator_model = None
         if team_config.get("model"):
             coordinator_model = self._create_model(team_config["model"])
 
-        team_module = TeamModule.from_config(team_config, agents, model=coordinator_model)
-        return team_module.run(query, session_id=session_id)
+        return TeamModule.from_config(team_config, agents, model=coordinator_model)
 
     def run_workflow(
         self,
@@ -298,6 +329,9 @@ class CoreAgent:
             config=member_config,
             api_keys=self.api_keys,
         )
+        for note in getattr(runtime, "warnings", None) or []:
+            if note not in self.last_warnings:
+                self.last_warnings.append(note)
         return runtime.agno_agent
 
     def run_with_output_model(
@@ -370,53 +404,33 @@ class CoreAgent:
                 return {"provider": k[:-8].lower()}
         return {"provider": "openai"}
 
-    def run_stock_analysis(self, symbol: str, config: Dict[str, Any] = None) -> Dict[str, Any]:
-        """Run stock analysis workflow."""
+    def _run_financial_workflow(self, template: str, subject: Any, config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Run one of the FinancialWorkflowTemplates on `subject`."""
         from finagent_core.modules import FinancialWorkflowTemplates
         cfg = config or {}
-        model_config = cfg.get("model") or self._resolve_model_config()
-        workflow = FinancialWorkflowTemplates.stock_analysis_pipeline(
+        workflow = getattr(FinancialWorkflowTemplates, template)(
             api_keys=self.api_keys,
-            model_config=model_config,
+            model_config=cfg.get("model") or self._resolve_model_config(),
             terminal_endpoint=cfg.get("terminal_mcp_endpoint"),
             terminal_tool_defs=cfg.get("terminal_tools", []),
             terminal_token=cfg.get("terminal_mcp_token"),
             terminal_destructive_token=cfg.get("terminal_mcp_destructive_token"),
             terminal_dry_run=bool(cfg.get("tools_dry_run", False)),
         )
-        return workflow.run(symbol)
+        self.last_warnings = list(workflow.warnings)
+        return workflow.run(subject)
+
+    def run_stock_analysis(self, symbol: str, config: Dict[str, Any] = None) -> Dict[str, Any]:
+        """Run stock analysis workflow."""
+        return self._run_financial_workflow("stock_analysis_pipeline", symbol, config)
 
     def run_portfolio_rebalancing(self, portfolio_data: Dict[str, Any], config: Dict[str, Any] = None) -> Dict[str, Any]:
         """Run portfolio rebalancing workflow."""
-        from finagent_core.modules import FinancialWorkflowTemplates
-        cfg = config or {}
-        model_config = cfg.get("model") or self._resolve_model_config()
-        workflow = FinancialWorkflowTemplates.portfolio_rebalancing(
-            api_keys=self.api_keys,
-            model_config=model_config,
-            terminal_endpoint=cfg.get("terminal_mcp_endpoint"),
-            terminal_tool_defs=cfg.get("terminal_tools", []),
-            terminal_token=cfg.get("terminal_mcp_token"),
-            terminal_destructive_token=cfg.get("terminal_mcp_destructive_token"),
-            terminal_dry_run=bool(cfg.get("tools_dry_run", False)),
-        )
-        return workflow.run(portfolio_data)
+        return self._run_financial_workflow("portfolio_rebalancing", portfolio_data, config)
 
     def run_risk_assessment(self, portfolio_data: Dict[str, Any], config: Dict[str, Any] = None) -> Dict[str, Any]:
         """Run risk assessment workflow."""
-        from finagent_core.modules import FinancialWorkflowTemplates
-        cfg = config or {}
-        model_config = cfg.get("model") or self._resolve_model_config()
-        workflow = FinancialWorkflowTemplates.risk_assessment(
-            api_keys=self.api_keys,
-            model_config=model_config,
-            terminal_endpoint=cfg.get("terminal_mcp_endpoint"),
-            terminal_tool_defs=cfg.get("terminal_tools", []),
-            terminal_token=cfg.get("terminal_mcp_token"),
-            terminal_destructive_token=cfg.get("terminal_mcp_destructive_token"),
-            terminal_dry_run=bool(cfg.get("tools_dry_run", False)),
-        )
-        return workflow.run(portfolio_data)
+        return self._run_financial_workflow("risk_assessment", portfolio_data, config)
 
     # ============================================================
     # Knowledge & Memory
@@ -629,11 +643,13 @@ class CoreAgent:
     # Helper Methods
     # ============================================================
 
-    def get_response_content(self, response) -> str:
+    def get_response_content(self, response, show_members: bool = True) -> str:
         """Extract text content from response.
 
         For TeamRunOutput, combines member responses with the coordinator summary
         so the user sees the full team output, not just the brief delegation message.
+        With show_members=False (the Teams tab's "Show member responses" is off) the
+        coordinator's own answer is enough when it has one.
         """
         # TeamRunOutput: prefer member_responses + coordinator summary
         if hasattr(response, 'member_responses') and response.member_responses:
@@ -664,7 +680,11 @@ class CoreAgent:
                     delegation_phrases = ['delegated', 'delegate', 'assigned', 'routed']
                     is_delegation = any(p in coord_str.lower() for p in delegation_phrases) and len(coord_str) < 300
                     if not is_delegation:
-                        parts.append(f"### Summary\n{coord_str}")
+                        if not show_members:
+                            return coord_str
+                        # Route mode hands the member's answer through unchanged.
+                        if not any(part.endswith(coord_str) for part in parts):
+                            parts.append(f"### Summary\n{coord_str}")
                 return "\n\n---\n\n".join(parts)
 
         # Standard RunResponse / single-agent: .content attribute. A run that
@@ -779,6 +799,14 @@ class CoreAgent:
         instructions = config.get("instructions", "You are a helpful AI assistant.")
         agent_kwargs["instructions"] = instructions
 
+        # The conversation so far, as the agent chat sends it ([{role, content}]):
+        # every message is a run of its own, so without it a follow-up question
+        # ("and its debt?") had nothing to refer to.
+        history = [{"role": m["role"], "content": m["content"]} for m in config.get("history") or []
+                   if isinstance(m, dict) and m.get("role") in ("user", "assistant") and m.get("content")]
+        if history:
+            agent_kwargs["additional_input"] = history
+
         # =================================================================
         # 4. Tools - Load and validate
         # =================================================================
@@ -807,10 +835,13 @@ class CoreAgent:
 
         # MCP servers — user-configured servers from the MCP tab
         # Format: [{"id", "name", "command", "args", "env", "transport"}]
-        mcp_servers = config.get("mcp_servers", [])
+        # A server the terminal already runs is reached through its bridge below:
+        # starting it again would offer the model every tool twice.
+        on_bridge = {d.get("serverId") for d in (config.get("terminal_tools") or []) if isinstance(d, dict)}
+        mcp_servers = [s for s in config.get("mcp_servers") or [] if s.get("id") not in on_bridge]
         if mcp_servers:
-            mcp_tools = self._connect_mcp_servers(mcp_servers)
-            all_tools.extend(mcp_tools)
+            from finagent_core.tools.mcp_servers import load_mcp_tools
+            all_tools.extend(load_mcp_tools(mcp_servers, self.build_warnings))
 
         # Terminal MCP bridge — internal tools (navigation, market data, portfolio, etc.)
         # endpoint + token are injected by AgentService when the bridge is running.
@@ -898,11 +929,15 @@ class CoreAgent:
 
                 # Create reasoning model if specified
                 if reasoning_config.get("model"):
+                    from finagent_core.model_facts import accepts_temperature
+                    reasoning_provider = reasoning_config["model"].get("provider", provider)
+                    reasoning_id = reasoning_config["model"].get("model_id")
                     reasoning_model = ModelsRegistry.create_model(
-                        provider=reasoning_config["model"].get("provider", model_config.get("provider", "openai")),
-                        model_id=reasoning_config["model"].get("model_id"),
+                        provider=reasoning_provider,
+                        model_id=reasoning_id,
                         api_keys=self.api_keys,
-                        temperature=0.3,  # Lower temperature for reasoning
+                        # Lower temperature for reasoning, where the model takes one
+                        temperature=0.3 if accepts_temperature(reasoning_provider, reasoning_id) else None,
                     )
                     agent_kwargs["reasoning_model"] = reasoning_model
 
@@ -921,13 +956,22 @@ class CoreAgent:
         #    allowing multi-step autonomous tool use.
         # =================================================================
         if all_tools:
-            # Cap tool call iterations — default 10, max 20
-            max_iter = min(int(config.get("max_iterations", 10)), 20)
+            # Cap tool call iterations — default 30, max 100
+            max_iter = min(int(config.get("max_iterations", 30)), 100)
             agent_kwargs["tool_call_limit"] = max_iter
+
+        # Compression: the model shortens the results of earlier tool calls, so a
+        # long run does not carry every table to the end.
+        if config.get("compression"):
+            agent_kwargs["compress_tool_results"] = True
 
         # =================================================================
         # 10. Output Settings
         # =================================================================
+        # A model does not know today's date: "the last 48 hours" or "latest
+        # earnings" were counted from the end of its training data.
+        agent_kwargs["add_datetime_to_context"] = True
+
         if config.get("markdown", True):
             agent_kwargs["markdown"] = True
 
@@ -967,104 +1011,6 @@ class CoreAgent:
         if not db_path or not os.path.isabs(db_path):
             db_path = str(agent_data_dir() / (db_path or "agent_memory.db"))
         return _build_memory_backend(db_path=db_path, table_name=mc.get("table_name") or "agent_memory")
-
-    def _connect_mcp_servers(self, mcp_servers: List[Dict[str, Any]]) -> List[Any]:
-        """
-        Connect to user-configured MCP servers from the MCP tab and return
-        initialized MCPTools instances ready for use by the agent.
-
-        Each entry in mcp_servers should have:
-          - command (str): executable + args as a single string, or
-          - cmd (str) + args (list): separate command and arguments
-          - env (dict, optional): environment variables
-          - transport ("stdio" | "sse" | "streamable-http", default "stdio")
-          - url (str): required for sse/streamable-http transport
-          - name (str, optional): server name for logging
-          - id (str, optional): server id for tool_name_prefix
-
-        Returns list of connected MCPTools instances (failures are skipped).
-        """
-        import asyncio
-        connected = []
-
-        for srv in mcp_servers:
-            srv_name = srv.get("name") or srv.get("id") or "mcp-server"
-            transport = srv.get("transport", "stdio")
-
-            try:
-                from agno.tools.mcp import MCPTools
-
-                env = srv.get("env") or {}
-                tool_prefix = (srv.get("id") or "").replace("-", "_") or None
-
-                if transport in ("sse", "streamable-http"):
-                    url = srv.get("url")
-                    if not url:
-                        logger.warning(f"MCP server '{srv_name}' missing url for {transport} transport — skipping")
-                        continue
-                    mcp_tool = MCPTools(
-                        url=url,
-                        transport=transport,
-                        env=env or None,
-                        tool_name_prefix=tool_prefix,
-                        timeout_seconds=30,
-                    )
-                else:
-                    # stdio — build full command string from command + args
-                    cmd_parts = []
-                    if srv.get("command"):
-                        cmd_parts.append(srv["command"])
-                    if srv.get("args"):
-                        args = srv["args"]
-                        if isinstance(args, list):
-                            cmd_parts.extend(args)
-                        elif isinstance(args, str):
-                            cmd_parts.extend(args.split())
-                    if not cmd_parts:
-                        logger.warning(f"MCP server '{srv_name}' has no command — skipping")
-                        continue
-                    full_command = " ".join(cmd_parts)
-                    mcp_tool = MCPTools(
-                        command=full_command,
-                        env=env or None,
-                        transport="stdio",
-                        tool_name_prefix=tool_prefix,
-                        timeout_seconds=30,
-                    )
-
-                # Connect synchronously using asyncio
-                async def _connect(tool):
-                    await tool.connect()
-
-                try:
-                    loop = asyncio.get_event_loop()
-                    if loop.is_running():
-                        # We're inside an event loop — use run_until_complete via thread
-                        import concurrent.futures
-                        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-                            future = ex.submit(asyncio.run, _connect(mcp_tool))
-                            future.result(timeout=35)
-                    else:
-                        loop.run_until_complete(_connect(mcp_tool))
-                except Exception as connect_err:
-                    logger.error(f"MCP server '{srv_name}' connect failed: {connect_err}")
-                    continue
-
-                if mcp_tool.initialized:
-                    fn_count = len(mcp_tool.functions) if mcp_tool.functions else 0
-                    logger.info(f"MCP server '{srv_name}' connected — {fn_count} tools available")
-                    connected.append(mcp_tool)
-                else:
-                    logger.warning(f"MCP server '{srv_name}' did not initialize properly")
-
-            except ImportError:
-                logger.warning("agno.tools.mcp not available — MCP servers cannot be used")
-                break
-            except Exception as e:
-                logger.error(f"MCP server '{srv_name}' setup error: {e}")
-                continue
-
-        return connected
 
     def _create_storage(self, config: Dict[str, Any]) -> Optional[Any]:
         """agno 2.x session store (Agent `db`) for agents built outside a
@@ -1113,7 +1059,7 @@ class CoreAgentBuilder:
 
     Usage:
         config = (CoreAgentBuilder()
-            .with_model("openai", "gpt-4o")
+            .with_model("openai", "gpt-6.2-sol")
             .with_tools(["yfinance", "duckduckgo"])
             .with_memory()
             .with_reasoning("chain_of_thought")

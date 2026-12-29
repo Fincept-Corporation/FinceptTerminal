@@ -402,11 +402,12 @@ void RunStatusBar::Impl::refresh() {
             credits_tip = RunStatusBar::tr("Credits this run spent (no budget limit)");
         }
         if (rv::run_uses_credits(*r) && r->credits_unreported > 0) {
-            // A turn recovered from the stored conversation: charged, but its bill never arrived.
+            // An answer recovered from the conversation, or one that never came: no bill arrived.
             credits += QStringLiteral(" +?");
-            credits_tip += QLatin1Char('\n') + RunStatusBar::tr("%n turn(s) recovered from the conversation: the server "
-                                                                "charged them but did not report the credits.",
-                                                                nullptr, r->credits_unreported);
+            credits_tip +=
+                QLatin1Char('\n') + RunStatusBar::tr("%n turn(s) not included: the connection ended before the "
+                                                     "server reported their credits.",
+                                                     nullptr, r->credits_unreported);
         }
         const bool stopped = r->status == agt::RunStatus::BudgetStopped;
         const bool near = r->budget.max_credits > 0 && r->credits_spent >= 0.8 * r->budget.max_credits;

@@ -1,6 +1,7 @@
 # ESSENTIALS — the subset of requirements-numpy2.txt a new user installs on
 # first run: yfinance (the market-data source behind the dashboard, Markets,
-# Watchlist and Equity Research) plus two small helpers. Nothing else.
+# Watchlist and Equity Research), ccxt (every price in Crypto Trading) and two
+# small helpers. Nothing else.
 #
 # PythonSetupManager installs this straight into venv-numpy2 on first run
 # (`uv pip install -r <this> -c requirements-numpy2.txt` — no lock compile),
@@ -40,6 +41,10 @@ websockets==15.0.1
 requests==2.32.5
 certifi==2025.11.12
 beautifulsoup4==4.14.2
+
+# Crypto Trading: exchange_daemon.py and ws_stream.py (ccxt.pro). About 13 MB with
+# its own dependencies.
+ccxt>=4.5.44,<5.0
 
 # Lets requests/urllib3 trust the OS certificate store — without it market data
 # fails behind TLS-inspecting corporate proxies

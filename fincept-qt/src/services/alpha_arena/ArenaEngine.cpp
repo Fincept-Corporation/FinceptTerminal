@@ -256,8 +256,10 @@ Result<void> ArenaEngine::kill_all(KillDone done) {
             // (crash-recovery reload + a marks refresh that timed out), close_all skips any
             // position with no mark and leaves it OPEN — surface that instead of a clean ok.
             int open_left = 0;
-            for (const auto& a : agents_)
+            for (const auto& a : agents_) {
                 open_left += venue_->account(a.id).positions.size();
+                save_equity(a.id, round_seq_); // the final standings: closing fees and moves included
+            }
             // Un-actioned HITL approvals are moot once we've closed out. Resolve them as
             // rejected orders (auditable, never silently dropped) and drop the persisted
             // rows so a later restart cannot resurrect them.
@@ -332,17 +334,8 @@ Result<void> ArenaEngine::kill_agent(const QString& agent_id, KillDone done) {
                                       .toJson(QJsonDocument::Compact)));
 
             // Final equity snapshot at the current round (PK (comp,agent,round) upserts).
+            save_equity(agent_id, round_seq_);
             const auto acct = venue_->account(agent_id);
-            EquitySnapshotRow s;
-            s.competition_id = active_id_;
-            s.agent_id = agent_id;
-            s.round_seq = round_seq_;
-            s.ts = QDateTime::currentMSecsSinceEpoch();
-            s.equity = acct.equity;
-            s.balance = acct.balance;
-            for (auto it = acct.upnl.begin(); it != acct.upnl.end(); ++it)
-                s.unrealized_pnl += it.value();
-            ArenaStore::instance().insert_equity_snapshot(s);
             // If the (post-close) book still holds positions, the marks were missing and
             // close_all left them OPEN — surface it instead of reporting a clean kill.
             if (!acct.positions.isEmpty()) {
@@ -558,11 +551,12 @@ void ArenaEngine::on_snapshot(quint64 epoch, int seq, Result<MarketSnapshot> r) 
     }
     for (const auto& a : agents_)
         if (a.status == QLatin1String("active"))
-            dispatch_agent(seq, a, last_snapshot_, false, {}, {});
+            dispatch_agent(seq, a, last_snapshot_);
 }
 
-void ArenaEngine::dispatch_agent(int seq, const AgentRow& agent, const MarketSnapshot& snap, bool is_retry,
-                                 const QString& prior_raw, const QString& prior_error) {
+void ArenaEngine::dispatch_agent(int seq, const AgentRow& agent, const MarketSnapshot& snap,
+                                 const ArenaLlmResult& first, const QString& first_error) {
+    const bool is_retry = !first_error.isEmpty();
     auto cred = ArenaModelRegistry::instance().resolve_credentials(agent.source_kind, agent.source_ref, agent.provider);
     if (cred.is_err()) {
         DecisionRow d;
@@ -583,7 +577,7 @@ void ArenaEngine::dispatch_agent(int seq, const AgentRow& agent, const MarketSna
     if (is_retry)
         user += QStringLiteral("\n\nYour previous reply was not valid: %1\nPrevious reply:\n%2\n"
                                "Reply again with ONLY the JSON object.")
-                    .arg(prior_error, prior_raw.left(2000));
+                    .arg(first_error, first.content.left(2000));
 
     ArenaLlmRequest req;
     req.provider = agent.provider;
@@ -592,12 +586,22 @@ void ArenaEngine::dispatch_agent(int seq, const AgentRow& agent, const MarketSna
     req.base_url = cred.value().base_url;
     req.system_prompt = sys;
     req.user_prompt = user;
+    if (cred.value().max_tokens > 0)
+        req.max_tokens = cred.value().max_tokens;
+    req.timeout_ms = is_retry ? arena_repair_timeout_ms(comp_.cadence_seconds, first.latency_ms)
+                              : arena_decision_timeout_ms(comp_.cadence_seconds);
 
     const AgentRow agent_copy = agent;
     const quint64 epoch = epoch_;
-    llm_->complete(req, [this, epoch, seq, agent_copy, sys, user, is_retry](ArenaLlmResult r) {
+    const int first_prompt_tokens = first.prompt_tokens;
+    const int first_completion_tokens = first.completion_tokens;
+    llm_->complete(req, [this, epoch, seq, agent_copy, sys, user, is_retry, first_prompt_tokens,
+                         first_completion_tokens](ArenaLlmResult r) {
         if (epoch != epoch_ || active_id_.isEmpty())
             return; // stopped/replaced mid-call
+        // One decision, one row: the reply that had to be repaired was paid for too.
+        r.prompt_tokens += first_prompt_tokens;
+        r.completion_tokens += first_completion_tokens;
         finish_agent(seq, agent_copy, r, sys, user, is_retry);
     });
 }
@@ -605,7 +609,7 @@ void ArenaEngine::dispatch_agent(int seq, const AgentRow& agent, const MarketSna
 void ArenaEngine::finish_agent(int seq, const AgentRow& agent, const ArenaLlmResult& llm, const QString& sys,
                                const QString& user, bool was_retry) {
     // Halt is immediate (user-reported bug): the user may have halted/killed this
-    // agent while its LLM call was in flight (up to 60s). `agent` is the row as
+    // agent while its LLM call was in flight (minutes). `agent` is the row as
     // of dispatch — re-check the CURRENT status and, if no longer active, persist
     // the decision with its real status but execute nothing (no venue calls, no
     // HITL queueing, no repair retry).
@@ -648,12 +652,17 @@ void ArenaEngine::finish_agent(int seq, const AgentRow& agent, const ArenaLlmRes
 
     auto parsed = parse_decision(llm.content, comp_.instruments, comp_.max_leverage);
     if (!parsed.ok()) {
+        // A reply that was cut off holds half a JSON object: name the cause, not the symptom.
+        const bool cut_off = !llm.partial.isEmpty();
         if (!was_retry && !halted) { // one repair retry (spec §5); none for a halted agent
-            dispatch_agent(seq, agent, last_snapshot_, true, llm.content, parsed.error);
+            dispatch_agent(
+                seq, agent, last_snapshot_, llm,
+                cut_off ? QStringLiteral("it ended before the JSON object was complete (%1)").arg(llm.stop_reason)
+                        : parsed.error);
             return;
         }
         d.status = "parse_error";
-        d.parse_error = parsed.error;
+        d.parse_error = cut_off ? llm.partial : parsed.error;
         auto id_r = ArenaStore::instance().insert_decision(d);
         emit decision_received(id_r.is_ok() ? id_r.value() : QString(), agent.id, d.status);
         if (halted) {
@@ -805,22 +814,30 @@ void ArenaEngine::agent_done(int seq) {
     settle_round(seq);
 }
 
-void ArenaEngine::settle_round(int seq) {
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    for (const auto& a : agents_) {
-        const auto acct = venue_->account(a.id);
-        EquitySnapshotRow s;
-        s.competition_id = active_id_;
-        s.agent_id = a.id;
-        s.round_seq = seq;
-        s.ts = now;
-        s.equity = acct.equity;
-        s.balance = acct.balance;
-        for (auto it = acct.upnl.begin(); it != acct.upnl.end(); ++it)
-            s.unrealized_pnl += it.value();
-        ArenaStore::instance().insert_equity_snapshot(s);
+void ArenaEngine::save_equity(const QString& agent_id, int seq) {
+    const auto acct = venue_->account(agent_id);
+    if (!acct.not_current.isEmpty()) {
+        LOG_WARN(TAG, QStringLiteral("Equity not stored: no current price for %1 agent=%2 round=%3")
+                          .arg(acct.not_current.join(QStringLiteral(", ")), agent_id)
+                          .arg(seq));
+        return;
     }
-    ArenaStore::instance().complete_round(active_id_, seq, now, "completed");
+    EquitySnapshotRow s;
+    s.competition_id = active_id_;
+    s.agent_id = agent_id;
+    s.round_seq = seq;
+    s.ts = QDateTime::currentMSecsSinceEpoch();
+    s.equity = acct.equity;
+    s.balance = acct.balance;
+    for (auto it = acct.upnl.begin(); it != acct.upnl.end(); ++it)
+        s.unrealized_pnl += it.value();
+    ArenaStore::instance().insert_equity_snapshot(s);
+}
+
+void ArenaEngine::settle_round(int seq) {
+    for (const auto& a : agents_)
+        save_equity(a.id, seq);
+    ArenaStore::instance().complete_round(active_id_, seq, QDateTime::currentMSecsSinceEpoch(), "completed");
     round_in_flight_ = false;
     emit round_completed(seq);
 }

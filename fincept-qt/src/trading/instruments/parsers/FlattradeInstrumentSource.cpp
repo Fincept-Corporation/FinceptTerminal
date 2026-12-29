@@ -12,29 +12,17 @@
 namespace fincept::trading {
 namespace {
 
-const QStringList kFiles = {
-    "NSE_Equity.csv",
-    "Nfo_Equity_Derivatives.csv",
-    "Nfo_Index_Derivatives.csv",
-    "Currency_Derivatives.csv",
-    "Commodity.csv",
-    "BSE_Equity.csv",
-    "Bfo_Index_Derivatives.csv",
-    "Bfo_Equity_Derivatives.csv",
-};
-
 QByteArray download_flattrade(const BrokerCredentials&) {
-    QByteArray combined;
-    for (const QString& f : kFiles) {
-        const QString url = QString("https://flattrade.s3.ap-south-1.amazonaws.com/scripmaster/%1").arg(f);
-        const QByteArray csv = http_get_blocking(url);
-        if (csv.isEmpty())
-            continue;
-        combined += csv;
-        if (!csv.endsWith('\n'))
-            combined += '\n';
-    }
-    return combined;
+    const auto file = [](const char* name, bool required) {
+        return ListFile{
+            {}, // every file has the same columns and says which exchange a row is on
+            QStringLiteral("https://flattrade.s3.ap-south-1.amazonaws.com/scripmaster/%1").arg(QLatin1String(name)),
+            required};
+    };
+    return http_get_files_blocking(
+        {file("NSE_Equity.csv", true), file("BSE_Equity.csv", true), file("Nfo_Equity_Derivatives.csv", true),
+         file("Nfo_Index_Derivatives.csv", true), file("Bfo_Index_Derivatives.csv", true), file("Commodity.csv", true),
+         file("Bfo_Equity_Derivatives.csv", false), file("Currency_Derivatives.csv", false)});
 }
 
 QVector<Instrument> parse_flattrade(const QByteArray& payload) {
@@ -53,11 +41,6 @@ QVector<Instrument> parse_flattrade(const QByteArray& payload) {
         const QStringList c = line.split(',');
         if (c.size() < 9)
             continue;
-        if (c[0].compare("Exchange", Qt::CaseInsensitive) == 0) // per-file header row
-            continue;
-        if (c[1].toLongLong() == 0)
-            continue;
-
         NorenRow r;
         r.brexchange = c[0].trimmed().toUpper();
         r.token = c[1];
@@ -69,7 +52,8 @@ QVector<Instrument> parse_flattrade(const QByteArray& payload) {
         r.strike = c[7].toDouble();
         r.option_type = c[8];
         r.tick_size = (r.brexchange == "CDS") ? 0.0025 : 0.05; // no tick column in master
-        out.append(noren_build(QStringLiteral("flattrade"), r));
+        if (auto inst = noren_build(QStringLiteral("flattrade"), r)) // no token in a file's header row
+            out.append(*std::move(inst));
     }
 
     LOG_DEBUG("FlattradeSource", QString("Parsed %1 Flattrade instruments").arg(out.size()));

@@ -94,6 +94,19 @@ Table apply_view(const Table& t, Statement st, View view);
 /// First matching line of a column (NaN when none).
 double line(const QJsonObject& o, std::initializer_list<const char*> keys);
 
+/// The equity that belongs to the ordinary shares: "Stockholders Equity" also counts preferred
+/// stock (JPMorgan: 20 of 362 billion), which has no part in earnings to common, book value per
+/// share or a payout to ordinary shareholders. NaN when the balance sheet has neither.
+double common_equity(const QJsonObject& balance);
+
+/// Dividends paid on the ordinary shares over the period, as a positive amount: without the
+/// preferred dividends inside "Cash Dividends Paid", which the cash-flow statement or else the
+/// income statement of the same period names. NaN when no dividend line is reported.
+double common_dividends(const QJsonObject& cash_flow, const QJsonObject& income);
+
+/// Ordinary shares at the balance sheet date (NaN when not reported).
+double ordinary_shares(const QJsonObject& balance);
+
 // ── Ratio series ─────────────────────────────────────────────────────────────
 
 /// One ratio over the columns of a RatioTable.

@@ -45,6 +45,13 @@ class AgentService : public QObject, public fincept::datahub::Producer {
     /// Agentic Mode switch (Settings › Developer). On by default.
     static bool agentic_mode_enabled();
 
+    /// Dollar cap of an agentic task whose own config names none (Agents › SETTINGS). Applies
+    /// from the next start or resume on.
+    static constexpr double kMinTaskCostUsd = 0.10;
+    static constexpr double kMaxTaskCostUsd = 1000.0;
+    static double max_task_cost_usd();
+    static void set_max_task_cost_usd(double usd);
+
     /// The Agents screen reports its visibility here so a run that finishes
     /// while the user is elsewhere raises a desktop notification. Counted, so
     /// several Agent Studio instances (multi-window) are handled.
@@ -204,10 +211,17 @@ class AgentService : public QObject, public fincept::datahub::Producer {
     void run_python_stdin(const QString& action, const QJsonObject& params, const QJsonObject& config,
                           std::function<void(bool, QJsonObject)> on_result);
     QJsonObject build_api_keys() const;
+    /// An agent's config as Python runs it: a saved agent named by id and its MCP
+    /// servers filled in, plus this run's access to the terminal's tools (bridge
+    /// address, a run token bound to the agent's own tool policy, the catalogue that
+    /// policy allows) unless the agent opted out. Retire its `terminal_mcp_token`
+    /// (TerminalMcpBridge::end_run) when the run ends.
+    QJsonObject prepare_agent_config(const QJsonObject& config) const;
     QJsonObject build_payload(const QString& action, const QJsonObject& params = {},
                               const QJsonObject& config = {}) const;
     /// PythonRunner's standard env plus FINCEPT_AGENT_DATA_DIR — used by every
-    /// finagent_core spawn so all of them agree on where agent state lives.
+    /// finagent_core spawn so all of them agree on where agent state lives — and the
+    /// cost cap (max_task_cost_usd()).
     QProcessEnvironment agent_process_env() const;
     /// Every finagent_core child: agent_process_env(), the scripts dir as cwd, no
     /// console window, and ONE process tree (core/process/ProcessTree.h) — cancel and

@@ -1,23 +1,23 @@
 // src/screens/equity_research/EquityOwnershipTab.cpp
 #include "screens/equity_research/EquityOwnershipTab.h"
 
+#include "core/i18n/CatalogTexts.h"
+#include "screens/equity_research/EquityResearchFormat.h"
 #include "screens/equity_research/EquityResearchUi.h"
+#include "services/fincept_data/FinceptDataService.h"
 #include "ui/charts/BarChart.h"
 #include "ui/charts/DonutChart.h"
 #include "ui/tables/BarCellDelegate.h"
-#include "ui/widgets/ThemeHelpers.h"
-
-#include <QHBoxLayout>
-#include <QLocale>
-#include <QMap>
-
-#include "screens/equity_research/EquityResearchFormat.h"
-#include "services/fincept_data/FinceptDataService.h"
 #include "ui/theme/Theme.h"
+#include "ui/widgets/ThemeHelpers.h"
 
 #include <QFrame>
 #include <QGridLayout>
+#include <QHBoxLayout>
 #include <QHeaderView>
+#include <QLocale>
+#include <QMap>
+#include <QRegularExpression>
 #include <QScrollArea>
 #include <QVBoxLayout>
 
@@ -35,6 +35,24 @@ enum OwnershipStat {
     kBuys, kSells, kNetShares, kNetPct,
     kOwnershipStatCount
 };
+
+/// What an insider did, as the source words it ("Sale at price 351.36 per share."), in the user's language.
+QString insider_action(const QString& english) {
+    static const QRegularExpression at(QStringLiteral("^(.+) at price (.+) per share\\.?$"));
+    const auto m = at.match(english.trimmed());
+    return m.hasMatch() ? EquityOwnershipTab::tr("%1 at price %2 per share.")
+                              .arg(i18n::catalog_text(m.captured(1)), m.captured(2))
+                        : i18n::catalog_text(english);
+}
+
+/// "direct" / "indirect"
+QString ownership_word(const QString& english) {
+    if (english.compare(QLatin1String("direct"), Qt::CaseInsensitive) == 0)
+        return EquityOwnershipTab::tr("direct");
+    if (english.compare(QLatin1String("indirect"), Qt::CaseInsensitive) == 0)
+        return EquityOwnershipTab::tr("indirect");
+    return english;
+}
 
 } // namespace equity_ownership_tab_detail
 
@@ -176,8 +194,8 @@ void EquityOwnershipTab::populate_stats() {
     stats_[kInstitutions].caption->setText(tr("INSTITUTIONS"));
     stats_[kInstitutionsFloat].caption->setText(tr("INSTITUTIONS, OF FLOAT"));
     stats_[kInstitutionsCount].caption->setText(tr("INSTITUTIONAL HOLDERS"));
-    stats_[kBuys].caption->setText(with_period(tr("INSIDER BUYS")));
-    stats_[kSells].caption->setText(with_period(tr("INSIDER SELLS")));
+    stats_[kBuys].caption->setText(with_period(tr("INSIDERS ACQUIRED")));
+    stats_[kSells].caption->setText(with_period(tr("INSIDERS DISPOSED OF")));
     stats_[kNetShares].caption->setText(with_period(tr("NET INSIDER SHARES")));
     stats_[kNetPct].caption->setText(with_period(tr("NET, OF INSIDER SHARES")));
 
@@ -199,7 +217,13 @@ void EquityOwnershipTab::populate_stats() {
     stats_[kNetShares].value->setStyleSheet(
         fd::has(a.net_shares) ? QStringLiteral("color:%1;").arg(sign_color(a.net_shares).name()) : QString());
     stats_[kNetPct].value->setText(percent(a.net_pct_insider_shares, 2, true));
-    stats_[kNetShares].caption->setToolTip(tr("Shares bought minus shares sold by insiders over the period"));
+    const QString counted =
+        tr("Yahoo counts every change of ownership: share awards, option exercises and shares withheld "
+           "for tax as well as trades on the market. The kind of each one is in the list below.");
+    for (const int i : {kBuys, kSells, kNetPct})
+        stats_[i].caption->setToolTip(counted);
+    stats_[kNetShares].caption->setToolTip(tr("Shares acquired minus shares disposed of by insiders over the period.") +
+                                           QLatin1Char('\n') + counted);
     stats_[kInstitutionsFloat].caption->setToolTip(tr("Institutional holdings as a share of the free float"));
 
     // Holder mix (percent of shares outstanding).
@@ -267,11 +291,11 @@ void EquityOwnershipTab::populate_transactions() {
             fg = QColor(ui::colors::POSITIVE());
         transactions_table_->setItem(r, 0, date_item(t.date));
         transactions_table_->setItem(r, 1, text_item(t.insider));
-        transactions_table_->setItem(r, 2, text_item(t.relation));
-        transactions_table_->setItem(r, 3, text_item(t.transaction, fg));
+        transactions_table_->setItem(r, 2, text_item(i18n::catalog_text(t.relation)));
+        transactions_table_->setItem(r, 3, text_item(insider_action(t.transaction), fg));
         transactions_table_->setItem(r, 4, number_item(t.shares, count(t.shares)));
         transactions_table_->setItem(r, 5, number_item(t.value, big(t.value)));
-        transactions_table_->setItem(r, 6, text_item(t.ownership));
+        transactions_table_->setItem(r, 6, text_item(ownership_word(t.ownership)));
     }
     transactions_table_->resizeColumnsToContents();
     transactions_table_->setSortingEnabled(true);
@@ -325,8 +349,8 @@ void EquityOwnershipTab::populate_roster() {
     for (int r = 0; r < data_.roster.size(); ++r) {
         const auto& e = data_.roster[r];
         roster_table_->setItem(r, 0, text_item(e.name));
-        roster_table_->setItem(r, 1, text_item(e.relation));
-        roster_table_->setItem(r, 2, text_item(e.latest_transaction));
+        roster_table_->setItem(r, 1, text_item(i18n::catalog_text(e.relation)));
+        roster_table_->setItem(r, 2, text_item(insider_action(e.latest_transaction)));
         roster_table_->setItem(r, 3, date_item(e.latest_transaction_date));
         roster_table_->setItem(r, 4, number_item(e.shares_direct, count(e.shares_direct)));
         roster_table_->setItem(r, 5, number_item(e.shares_indirect, count(e.shares_indirect)));

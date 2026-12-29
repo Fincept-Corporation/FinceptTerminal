@@ -4,6 +4,7 @@
 #include "datahub/DataHubMetaTypes.h"
 #include "services/prediction/PredictionTypes.h"
 #include "services/prediction/kalshi/KalshiMarketProducer.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/theme/Theme.h"
 
 #include <QDialog>
@@ -520,7 +521,7 @@ void KalshiPricesWidget::update_summary() {
 
     if (!status_label_)
         return;
-    const QString when = last_update_.isValid() ? last_update_.toString(QStringLiteral("HH:mm:ss")) : QString();
+    const QString when = last_update_.isValid() ? ui::formatting::when(last_update_, true) : QString();
     if (!failure.isEmpty()) {
         status_label_->setText(
             tr("Refresh failed \xe2\x80\x94 showing prices from %1. %2").arg(when, failure.left(120)));

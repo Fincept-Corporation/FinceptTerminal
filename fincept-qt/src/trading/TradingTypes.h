@@ -3,10 +3,12 @@
 // Trading Types — shared data types for paper trading, brokers, and exchange services.
 // Qt-adapted port from the ImGui codebase (portfolio_types.h + broker_types.h + exchange_service types).
 
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QString>
 
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -73,12 +75,14 @@ struct PtOrder {
     // existing pt_orders schema and row mapper are unchanged.
     double margin_blocked = 0.0;
 
-    // NEW (Phase 3 §4): product type used for leverage selection
-    // ("MIS"/"CNC"/"NRML"); empty = use portfolio default leverage. Not
-    // persisted (transient hint for the margin engine); existing call sites
-    // that don't set it default to the portfolio-level leverage.
+    // Broker product ("MIS" / "CNC" / "NRML"); empty where the venue has none (crypto). Positions
+    // of different products are separate, as at a broker.
     QString product;
     QString exchange; // exchange for market-hours / instrument-type detection
+
+    // Chosen for this order (crypto); 0 = the portfolio's rules for the product.
+    double leverage = 0.0;
+    double worth = 1.0; // money per 1.00 of price for one unit: 100 for a US option contract
 };
 
 struct PtPosition {
@@ -105,6 +109,11 @@ struct PtPosition {
     // MIS/NRML in the Positions tab (single source of truth, one fill path).
     QString product = "MIS";
     double held_margin = 0.0;
+    QString exchange;   // of the order that opened it; empty for positions of older versions
+    double worth = 1.0; // money per 1.00 of price for one unit (PtOrder::worth)
+
+    /// What it cost to open, in the price's currency.
+    double cost() const { return entry_price * quantity * worth; }
 };
 
 struct PtTrade {
@@ -118,6 +127,7 @@ struct PtTrade {
     double fee = 0.0;
     double pnl = 0.0;
     QString timestamp;
+    double value = 0.0; // of the fill, in the book's currency
 };
 
 struct PtStats {
@@ -185,6 +195,7 @@ struct OrderPlaceResponse {
     bool success = false;
     QString order_id{};
     QString error{};
+    QString note{}; // what the user should know about an accepted order ("Sent as a limit order at 102.35")
 };
 
 struct BrokerCredentials {
@@ -332,6 +343,7 @@ struct UnifiedOrder {
     QString validity = "DAY";
     double stop_loss = 0;
     double take_profit = 0;
+    double trail = 0; // > 0: stop_loss follows the price at this distance (ExitPlans)
     bool amo = false;
     QString instrument_token; // broker-specific numeric token (e.g. Zerodha/AliceBlue/Dhan)
 
@@ -357,7 +369,7 @@ struct UnifiedOrder {
     /// omitted when empty) and the approval rule (trading/OrderApprovalRule.h).
     /// Format: lower-case `<kind>` or `<kind>:<id>` —
     ///   ticket | basket | split | smart | replication | kill_switch |
-    ///   auto_square_off | session_close |
+    ///   auto_square_off | session_close | exit_plan:<plan id> (ExitPlan.h) |
     ///   algo:<deployment id> | workflow:<workflow id> |
     ///   algo_exit:<deployment id> | workflow_exit:<workflow id> |
     ///   agent:<client id> (core/agent/AgentActionScope.h) | script:<origin>.
@@ -377,22 +389,161 @@ inline QString order_source_kind(const QString& source) {
     return (colon < 0 ? s : s.left(colon)).trimmed().toLower();
 }
 
+/// An order type in any broker's words. nullopt for one this app has no form for (trailing
+/// stops, icebergs, …). Words that mean different things at different brokers are read as most
+/// use them; an adapter whose broker differs translates them itself.
+inline std::optional<OrderType> order_type_from_str(const QString& raw) {
+    static const QHash<QString, OrderType> kWords{
+        {"MARKET", OrderType::Market},
+        {"MKT", OrderType::Market},
+        {"LIMIT", OrderType::Limit},
+        {"LMT", OrderType::Limit},
+        {"STOPLOSSLIMIT", OrderType::StopLossLimit},
+        {"STOPLIMIT", OrderType::StopLossLimit},
+        {"SL", OrderType::StopLossLimit},
+        {"SLLMT", OrderType::StopLossLimit},
+        {"STPLMT", OrderType::StopLossLimit},
+        {"SLL", OrderType::StopLossLimit},
+        {"STOPLOSS", OrderType::StopLoss},
+        {"STOPLOSSMARKET", OrderType::StopLoss},
+        {"STOPMARKET", OrderType::StopLoss},
+        {"SLM", OrderType::StopLoss},
+        {"SLMKT", OrderType::StopLoss},
+        {"STOP", OrderType::StopLoss},
+        {"STP", OrderType::StopLoss},
+    };
+    QString word = raw.toUpper();
+    word.removeIf([](QChar c) { return !c.isLetter(); });
+    const auto it = kWords.constFind(word);
+    return it == kWords.cend() ? std::nullopt : std::optional(*it);
+}
+
+/// An order's state in one of the words BrokerOrderInfo::status allows, from any broker's word.
+/// One that is not known is "open": an order shown as working can be looked at and cancelled, one
+/// wrongly shown as done is forgotten.
+inline QString order_state(const QString& status) {
+    static const QHash<QString, QString> kWords{
+        {"filled", "filled"},
+        {"complete", "filled"},
+        {"completed", "filled"},
+        {"traded", "filled"},
+        {"executed", "filled"},
+        {"closed", "filled"},
+        {"cancelled", "cancelled"},
+        {"canceled", "cancelled"},
+        {"replaced", "cancelled"},
+        {"rejected", "rejected"},
+        {"expired", "expired"},
+        {"lapsed", "expired"},
+        {"done_for_day", "expired"},
+        {"stopped", "cancelled"},
+        {"suspended", "cancelled"},
+        {"partial", "partial"},
+        {"part_traded", "partial"},
+        {"partially_filled", "partial"},
+        {"pending", "pending"},
+        {"transit", "pending"},
+        {"pending_new", "pending"},
+        {"trigger_pending", "trigger_pending"},
+        {"successful", "filled"},
+        {"delivery_awaited", "filled"},
+        {"failed", "rejected"},
+        {"new", "pending"},
+        {"requested", "pending"},
+        {"queued", "pending"},
+        {"open_pending", "pending"},
+        {"validation_pending", "pending"},
+        {"put_order_req_received", "pending"},
+        {"after_market_order_req_received", "pending"},
+        {"modify_after_market_order_req_received", "pending"},
+        {"cancelled_after_market_order", "cancelled"},
+        {"cancelled_amo", "cancelled"},
+        {"partially_executed_and_cancelled", "cancelled"},
+        {"partially_executed_and_expired", "expired"},
+        {"partially_executed", "partial"},
+    };
+    QString word = status.trimmed().toLower();
+    word.replace(QLatin1Char(' '), QLatin1Char('_'));
+    return kWords.value(word, QStringLiteral("open"));
+}
+
+/// Has the order reached its last state?
+inline bool order_is_done(const QString& status) {
+    const QString state = order_state(status);
+    return state == QLatin1String("filled") || state == QLatin1String("cancelled") ||
+           state == QLatin1String("rejected") || state == QLatin1String("expired");
+}
+
 struct BrokerPosition {
     QString symbol;
     QString exchange;
     QString product_type;
-    double quantity = 0;
+    double quantity = 0; // negative = short
     double avg_price = 0;
     double ltp = 0;
     double pnl = 0;
     double pnl_pct = 0;
-    double day_pnl = 0;
+    std::optional<double> day_pnl; // today's result, booked part included; empty = the broker does not say
     QString side;
+    // Money per 1.00 of price for one unit of `quantity`: 100 for a US option, the lot where a broker
+    // counts lots. 0 = it does not say (AccountDataStream then fills in what the symbol tells).
+    double multiplier = 0;
+    // What UnifiedOrder::instrument_token needs to trade exactly this instrument again (IBKR's
+    // conid, Saxo's Uic and asset type); empty where symbol and exchange say enough.
+    QString instrument_token;
 };
+
+/// `position`'s quantity with its sign: negative = short.
+inline double signed_quantity(const BrokerPosition& position) {
+    const double size = std::abs(position.quantity);
+    return position_is_short(position.side, position.quantity) ? -size : size;
+}
+
+/// What the position gains when the price rises by 1.00.
+inline double gain_per_point(const BrokerPosition& position) {
+    return signed_quantity(position) * (position.multiplier > 0 ? position.multiplier : 1.0);
+}
+
+/// The position with a new last price. Its result moves with the price; what it has booked already
+/// stays in it.
+inline void mark_position(BrokerPosition& position, double price) {
+    const double per_point = gain_per_point(position);
+    if (position.ltp > 0) {
+        position.pnl += (price - position.ltp) * per_point;
+        if (position.day_pnl)
+            *position.day_pnl += (price - position.ltp) * per_point;
+    } else if (position.pnl == 0) {
+        position.pnl = (price - position.avg_price) * per_point;
+    }
+    position.ltp = price;
+    const double cost = position.avg_price * std::abs(per_point);
+    position.pnl_pct = cost > 0 ? position.pnl / cost * 100.0 : 0.0;
+}
+
+/// Today's result of a position from the day's trades (values = quantity x price): sold less
+/// bought, plus what is held now, less what came in from yesterday at its previous close.
+inline double day_result(double bought_value, double sold_value, double net_quantity, double ltp,
+                         double carried_quantity, double prev_close) {
+    return sold_value - bought_value + net_quantity * ltp - carried_quantity * prev_close;
+}
+
+/// Today's part of a position's result: the broker's own figure; all of it for an intraday or a
+/// closed one; else its move since the previous close (0 = not known, and then nothing).
+inline std::optional<double> position_day_result(const BrokerPosition& position, double prev_close) {
+    if (position.day_pnl)
+        return position.day_pnl;
+    if (position.quantity == 0 || product_is_intraday(position.product_type))
+        return position.pnl;
+    if (prev_close > 0 && position.ltp > 0)
+        return gain_per_point(position) * (position.ltp - prev_close);
+    return std::nullopt;
+}
 
 struct BrokerHolding {
     QString symbol;
     QString exchange;
+    // Owned as of this morning: bought yesterday (T1) and pledged shares included. What is sold today
+    // still counts here when the broker lists the sale among the positions as well.
     double quantity = 0;
     double avg_price = 0;
     double ltp = 0;
@@ -405,8 +556,26 @@ struct BrokerHolding {
     // works for every broker without per-broker holdings-parser changes; 0 until
     // the first tick (Today's P&L then shows 0 rather than a wrong number).
     double prev_close = 0;
+    QString instrument_token; // as BrokerPosition's
+    double worth = 1.0;       // money per 1.00 of price for one unit (a paper account keeps US options here)
 };
 
+/// What is left of `holding` once today's delivery sales among `positions` are taken off it: at most
+/// this can still be sold.
+inline double holding_left(const BrokerHolding& holding, const QVector<BrokerPosition>& positions) {
+    double left = holding.quantity;
+    for (const BrokerPosition& p : positions) {
+        if (p.symbol == holding.symbol && product_is_delivery(p.product_type)) // on either exchange
+            left += std::min(0.0, signed_quantity(p));
+    }
+    return std::max(0.0, left);
+}
+
+/// An order in the broker's book. `status` is one of
+///   pending (taken by the broker, not at the exchange yet) | trigger_pending (a stop waiting for
+///   its price) | open | partial | filled | cancelled | rejected | expired
+/// and `order_type` is order_type_str() of its type, or the broker's word for one this app has no
+/// form for. `timestamp` is ISO 8601 with its offset, empty when not known.
 struct BrokerOrderInfo {
     QString order_id;
     QString exchange_order_id;
@@ -426,15 +595,47 @@ struct BrokerOrderInfo {
     QString message;
 };
 
+/// One execution of an order: the fills list and the trade journal are made of these.
+struct BrokerFill {
+    QString fill_id; // the exchange's or the broker's trade number; empty when it gives none
+    QString order_id;
+    QString symbol;
+    QString exchange;
+    QString product_type;
+    OrderSide side = OrderSide::Buy;
+    double quantity = 0;
+    double price = 0;
+    QString timestamp; // ISO 8601 with its offset
+};
+
+/// What a user or an automation wants changed of a resting order; what is not set stays as it is.
+struct OrderEdit {
+    std::optional<OrderType> type{};
+    std::optional<double> quantity{}; // of the whole order, what has filled included
+    std::optional<double> price{};
+    std::optional<double> stop_price{};
+    QString source{}; // as UnifiedOrder::source
+};
+
+/// A resting order as it should become. Every field is set: what the user left alone holds what
+/// the order has now, because many brokers replace the whole order.
+struct OrderChange {
+    BrokerOrderInfo now;
+    OrderType type = OrderType::Limit;
+    double quantity = 0;   // of the whole order, what has filled included
+    double price = 0;      // the limit; 0 for a type without one
+    double stop_price = 0; // the trigger; 0 for a type without one
+};
+
 struct BrokerQuote {
     QString symbol;
     double ltp = 0;
     double open = 0;
     double high = 0;
     double low = 0;
-    double close = 0;
+    double close = 0; // of the PREVIOUS session; 0 = not known
     double volume = 0;
-    double change = 0;
+    double change = 0; // since that close
     double change_pct = 0;
     double bid = 0;
     double ask = 0;
@@ -446,6 +647,9 @@ struct BrokerQuote {
     // equity / spot quotes where OI is not applicable.
     qint64 oi = 0;
     double oi_change_pct = 0;
+    // The listing's exchange ("NSE", "BFO", …) when the adapter knows it, else empty.
+    // RELIANCE on NSE and RELIANCE on BSE share a symbol but not a price.
+    QString exchange;
 };
 
 struct BrokerCandle {
@@ -840,13 +1044,6 @@ struct EquitySymbol {
 // Unified Trading Types
 // ============================================================================
 
-struct TradingSession {
-    QString broker;
-    QString mode; // "live" or "paper"
-    QString paper_portfolio_id;
-    bool is_connected = false;
-};
-
 struct UnifiedOrderResponse {
     bool success = false;
     QString order_id;
@@ -862,6 +1059,7 @@ struct CancelAllResult {
     QStringList canceled_order_ids;
     QVector<QPair<QString, QString>> failed; // {order_id, error}
     int total_attempted = 0;
+    int kept = 0; // stops and targets of open positions, left in place
 };
 
 struct CloseAllResult {
@@ -934,9 +1132,11 @@ inline double calculate_synthetic_future(double atm_call_ltp, double atm_put_ltp
 // ============================================================================
 
 struct BasketOrderRequest {
-    QVector<UnifiedOrder> orders;
+    QVector<UnifiedOrder> orders; // buys go out first
     QString strategy_name;
-    bool pre_fetch_quotes = true;
+    // The legs hedge each other (an options strategy): when one is refused, the ones after it are
+    // not sent, or a sold option could be left without its cover.
+    bool legs_belong_together = false;
 };
 
 struct BasketOrderResult {

@@ -30,21 +30,46 @@ namespace {
 
 /// Region filter values (and their display labels, see ncb_region_label).
 const QStringList& ncb_regions() {
-    static const QStringList regions = {"ALL",   "US",   "EUROPE", "ASIA-PAC", "CHINA",  "JAPAN", "KOREA", "INDIA",
-                                        "SEA",   "ANZ",  "LATAM",  "MENA",     "AFRICA", "CIS",   "GLOBAL"};
+    static const QStringList regions = {"ALL",   "US",  "CANADA", "EUROPE", "ASIA-PAC", "CHINA",  "JAPAN", "KOREA",
+                                        "INDIA", "SEA", "ANZ",    "LATAM",  "MENA",     "AFRICA", "CIS",   "GLOBAL"};
     return regions;
 }
 
 QString ncb_region_label(const QString& code) {
     if (code == QLatin1String("ALL"))
         return QCoreApplication::translate("NewsCommandBar", "ALL REGIONS");
-    if (code == QLatin1String("SEA"))
-        return QCoreApplication::translate("NewsCommandBar", "SE ASIA");
-    if (code == QLatin1String("ANZ"))
-        return QCoreApplication::translate("NewsCommandBar", "AUS / NZ");
-    if (code == QLatin1String("CIS"))
-        return QCoreApplication::translate("NewsCommandBar", "RUSSIA / CIS");
-    return code;
+    return services::news_label(code);
+}
+
+/// The short text of a pill or a coverage entry; the code itself stays its value.
+QString ncb_pill_label(const QString& code) {
+    static const QHash<QString, const char*> kTexts = {
+        {QStringLiteral("ALL"), QT_TRANSLATE_NOOP("NewsCommandBar", "ALL")},
+        {QStringLiteral("MKT"), QT_TRANSLATE_NOOP("NewsCommandBar", "MKT")},
+        {QStringLiteral("EARN"), QT_TRANSLATE_NOOP("NewsCommandBar", "EARN")},
+        {QStringLiteral("ECO"), QT_TRANSLATE_NOOP("NewsCommandBar", "ECO")},
+        {QStringLiteral("REG"), QT_TRANSLATE_NOOP("NewsCommandBar", "REG")},
+        {QStringLiteral("TECH"), QT_TRANSLATE_NOOP("NewsCommandBar", "TECH")},
+        {QStringLiteral("NRG"), QT_TRANSLATE_NOOP("NewsCommandBar", "NRG")},
+        {QStringLiteral("CRPT"), QT_TRANSLATE_NOOP("NewsCommandBar", "CRPT")},
+        {QStringLiteral("GEO"), QT_TRANSLATE_NOOP("NewsCommandBar", "GEO")},
+        {QStringLiteral("DEF"), QT_TRANSLATE_NOOP("NewsCommandBar", "DEF")},
+        {QStringLiteral("1H"), QT_TRANSLATE_NOOP("NewsCommandBar", "1H")},
+        {QStringLiteral("6H"), QT_TRANSLATE_NOOP("NewsCommandBar", "6H")},
+        {QStringLiteral("24H"), QT_TRANSLATE_NOOP("NewsCommandBar", "24H")},
+        {QStringLiteral("48H"), QT_TRANSLATE_NOOP("NewsCommandBar", "48H")},
+        {QStringLiteral("7D"), QT_TRANSLATE_NOOP("NewsCommandBar", "7D")},
+        {QStringLiteral("30D"), QT_TRANSLATE_NOOP("NewsCommandBar", "30D")},
+        {QStringLiteral("RELEVANCE"), QT_TRANSLATE_NOOP("NewsCommandBar", "REL")},
+        {QStringLiteral("NEWEST"), QT_TRANSLATE_NOOP("NewsCommandBar", "NEW")},
+        {QStringLiteral("WIRE"), QT_TRANSLATE_NOOP("NewsCommandBar", "WIRE")},
+        {QStringLiteral("CLUSTERS"), QT_TRANSLATE_NOOP("NewsCommandBar", "CLST")},
+        {QStringLiteral("FULL"), QT_TRANSLATE_NOOP("NewsCommandBar", "FULL")},
+        {QStringLiteral("FINANCE"), QT_TRANSLATE_NOOP("NewsCommandBar", "FINANCE")},
+        {QStringLiteral("CRYPTO"), QT_TRANSLATE_NOOP("NewsCommandBar", "CRYPTO")},
+        {QStringLiteral("MACRO"), QT_TRANSLATE_NOOP("NewsCommandBar", "MACRO")}};
+    const char* text = kTexts.value(code, nullptr);
+    return text ? QCoreApplication::translate("NewsCommandBar", text) : code;
 }
 
 void ncb_select_data(QComboBox* combo, const QString& value) {
@@ -269,8 +294,14 @@ void NewsCommandBar::retranslateUi() {
         my_combo_->setToolTip(tr("Only news about your holdings and / or watchlists"));
         set_watchlists(watchlists_); // rebuilds the entries in the new language
     }
-    // Pills (category/time/sort/view) and combo entries carry logical code
-    // values used in filter logic — intentionally not retranslated.
+    // Pills and coverage entries: only their texts change, the codes are the values.
+    for (auto* b :
+         category_btns_ + time_btns_ + QVector<QPushButton*>{sort_relevance_, sort_newest_, view_wire_, view_clusters_})
+        if (b)
+            b->setText(ncb_pill_label(b->property("pillValue").toString()));
+    if (variant_combo_)
+        for (int i = 0; i < variant_combo_->count(); ++i)
+            variant_combo_->setItemText(i, ncb_pill_label(variant_combo_->itemData(i).toString()));
 
     // RTL toggle reflects its current checked state.
     if (rtl_btn_)
@@ -380,7 +411,7 @@ void NewsCommandBar::build_command_row(QVBoxLayout* root) {
     // Category pills — compact
     QStringList categories = {"ALL", "MKT", "EARN", "ECO", "REG", "TECH", "NRG", "CRPT", "GEO", "DEF"};
     for (const auto& cat : categories) {
-        auto* btn = make_pill(cat, cat, hl);
+        auto* btn = make_pill(ncb_pill_label(cat), cat, hl);
         btn->setAccessibleName(tr("Category %1").arg(cat));
         category_btns_.append(btn);
         connect(btn, &QPushButton::clicked, this, [this, cat]() {
@@ -401,7 +432,7 @@ void NewsCommandBar::build_command_row(QVBoxLayout* root) {
     // which shadows QObject::tr() inside the loop body.
     QStringList time_ranges = {"1H", "6H", "24H", "48H", "7D", "30D"};
     for (const auto& range : time_ranges) {
-        auto* btn = make_pill(range, range, hl);
+        auto* btn = make_pill(ncb_pill_label(range), range, hl);
         btn->setAccessibleName(tr("Time range %1").arg(range));
         time_btns_.append(btn);
         connect(btn, &QPushButton::clicked, this, [this, range]() {
@@ -415,8 +446,8 @@ void NewsCommandBar::build_command_row(QVBoxLayout* root) {
     hl->addSpacing(4);
 
     // Sort toggle
-    sort_relevance_ = make_pill("REL", "RELEVANCE", hl);
-    sort_newest_ = make_pill("NEW", "NEWEST", hl);
+    sort_relevance_ = make_pill(ncb_pill_label("RELEVANCE"), "RELEVANCE", hl);
+    sort_newest_ = make_pill(ncb_pill_label("NEWEST"), "NEWEST", hl);
     sort_relevance_->setToolTip(tr("Rank by importance: priority, market impact, source tier, threat, recency"));
     sort_newest_->setToolTip(tr("Newest first"));
     connect(sort_relevance_, &QPushButton::clicked, this, [this]() {
@@ -434,8 +465,8 @@ void NewsCommandBar::build_command_row(QVBoxLayout* root) {
     hl->addSpacing(2);
 
     // View mode toggle
-    view_wire_ = make_pill("WIRE", "WIRE", hl);
-    view_clusters_ = make_pill("CLST", "CLUSTERS", hl);
+    view_wire_ = make_pill(ncb_pill_label("WIRE"), "WIRE", hl);
+    view_clusters_ = make_pill(ncb_pill_label("CLUSTERS"), "CLUSTERS", hl);
     view_wire_->setToolTip(tr("Every headline, duplicates across sources collapsed"));
     view_clusters_->setToolTip(tr("Stories: headlines about the same event grouped, with momentum"));
     connect(view_wire_, &QPushButton::clicked, this, [this]() {
@@ -520,9 +551,12 @@ void NewsCommandBar::build_command_row(QVBoxLayout* root) {
 
     variant_combo_ = new QComboBox(right);
     variant_combo_->setObjectName("newsCommandBarCombo");
-    variant_combo_->addItems({"FULL", "FINANCE", "CRYPTO", "MACRO"});
+    for (const QString& code :
+         {QStringLiteral("FULL"), QStringLiteral("FINANCE"), QStringLiteral("CRYPTO"), QStringLiteral("MACRO")})
+        variant_combo_->addItem(ncb_pill_label(code), code);
     rl->addWidget(variant_combo_);
-    connect(variant_combo_, &QComboBox::currentTextChanged, this, &NewsCommandBar::variant_changed);
+    connect(variant_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this](int idx) { emit variant_changed(variant_combo_->itemData(idx).toString()); });
 
     charts_btn_ = make_pill(tr("CHARTS"), "CHARTS", rl);
     charts_btn_->setCheckable(true);
@@ -685,11 +719,10 @@ void NewsCommandBar::show_overflow_menu() {
         set_active_region(v);
         emit region_filter_changed(v);
     });
-    add_choice_menu(tr("Coverage"), combo_items(variant_combo_), variant_combo_->currentText(),
-                    [this](const QString& v) {
-                        set_active_variant(v);
-                        emit variant_changed(v);
-                    });
+    add_choice_menu(tr("Coverage"), combo_items(variant_combo_), combo_value(variant_combo_), [this](const QString& v) {
+        set_active_variant(v);
+        emit variant_changed(v);
+    });
     QVector<QPair<QString, QString>> cadence;
     for (int i = 0; i < refresh_combo_->count(); ++i)
         cadence.append({QString::number(refresh_combo_->itemData(i).toInt()), refresh_combo_->itemText(i)});
@@ -894,7 +927,7 @@ void NewsCommandBar::set_active_time_range(const QString& range) {
 void NewsCommandBar::set_active_variant(const QString& variant) {
     if (!variant_combo_)
         return;
-    const int idx = variant_combo_->findText(variant);
+    const int idx = variant_combo_->findData(variant);
     if (idx < 0)
         return;
     QSignalBlocker block(variant_combo_);
@@ -1058,7 +1091,7 @@ void NewsCommandBar::show_brief(const QVector<services::NewsArticle>& items) {
     cl->addWidget(kpis);
 
     for (const QString& cat : std::as_const(categories)) {
-        auto* head = new QLabel(cat, card);
+        auto* head = new QLabel(services::news_label(cat), card);
         head->setStyleSheet(QString("color:%1; font-weight:700; letter-spacing:1px; padding-top:4px; background:transparent;")
                                 .arg(ui::colors::TEXT_TERTIARY()));
         cl->addWidget(head);
@@ -1070,7 +1103,7 @@ void NewsCommandBar::show_brief(const QVector<services::NewsArticle>& items) {
             // Urgency / impact badge in the status colours.
             if (a.priority == services::Priority::FLASH || a.priority == services::Priority::URGENT) {
                 auto* badge = new ui::StatusBadge(row);
-                badge->set_custom(services::priority_string(a.priority), ui::colors::DANGER());
+                badge->set_custom(services::news_label(services::priority_string(a.priority)), ui::colors::DANGER());
                 hl->addWidget(badge);
             } else if (a.impact == services::Impact::HIGH) {
                 auto* badge = new ui::StatusBadge(row);

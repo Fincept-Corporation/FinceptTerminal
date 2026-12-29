@@ -1,5 +1,6 @@
 #include "screens/polymarket/PolymarketOrderBook.h"
 
+#include "services/prediction/MarketFigures.h"
 #include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
 
@@ -217,28 +218,19 @@ void PolymarketOrderBook::rebuild_cache() {
     int ask_rows = 0, bid_rows = 0;
     visible_row_counts(ask_rows, bid_rows);
 
-    // Find max cumulative size for depth bars
-    double max_depth = 0;
-    double cum = 0;
-    for (int i = 0; i < ask_rows; ++i) {
-        cum += asks_[i].size;
-        max_depth = qMax(max_depth, cum);
-    }
-    cum = 0;
-    for (int i = 0; i < bid_rows; ++i) {
-        cum += bids_[i].size;
-        max_depth = qMax(max_depth, cum);
-    }
-    if (max_depth == 0)
+    // Running totals, from the best price outwards on both sides; the larger side fills the row.
+    const QVector<double> ask_totals = running_totals(asks_, ask_rows);
+    const QVector<double> bid_totals = running_totals(bids_, bid_rows);
+    double max_depth = qMax(ask_totals.value(ask_rows - 1), bid_totals.value(bid_rows - 1));
+    if (max_depth <= 0)
         max_depth = 1;
 
     p.setFont(data_font);
     int y = header_h;
 
     // Asks (highest first → reversed)
-    cum = 0;
     for (int i = ask_rows - 1; i >= 0; --i) {
-        cum += asks_[i].size;
+        const double cum = ask_totals[i];
         double depth_pct = cum / max_depth;
         int bar_w = static_cast<int>(w * depth_pct);
 
@@ -269,9 +261,8 @@ void PolymarketOrderBook::rebuild_cache() {
 
     // Bids (highest first)
     p.setFont(data_font);
-    cum = 0;
     for (int i = 0; i < bid_rows; ++i) {
-        cum += bids_[i].size;
+        const double cum = bid_totals[i];
         double depth_pct = cum / max_depth;
         int bar_w = static_cast<int>(w * depth_pct);
 

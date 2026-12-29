@@ -65,8 +65,28 @@ QJsonObject dt_us_rates() {
     return o;
 }
 
+/// The rates tile of the macro templates: US yields in the US and the global view, elsewhere the
+/// market's own bond funds first and the US 10-year yield as the world's reference.
+QJsonObject dt_rates(const core::market::MarketProfile& home) {
+    if (home.id == QLatin1String("US") || home.id == QLatin1String("GLOBAL") || home.bonds.isEmpty())
+        return dt_us_rates();
+    QJsonArray arr;
+    for (const QString& s : home.bonds.mid(0, 6))
+        arr.append(QJsonObject{{"s", s}});
+    arr.append(QJsonObject{{"s", "^TNX"}, {"l", "US 10-year yield"}});
+    return QJsonObject{
+        {"symbols", arr},
+        {"list_label", dt_tr(QT_TRANSLATE_NOOP("fincept::screens::DashboardTemplates", "Bonds"))},
+        {"list_title", dt_tr(QT_TRANSLATE_NOOP("fincept::screens::DashboardTemplates", "BONDS & RATES"))}};
+}
+
 QJsonObject dt_note(const char* template_id) {
     return QJsonObject{{"seed", QString::fromLatin1(template_id)}};
+}
+
+/// The pair the FX templates open on: the user's currency, EUR/USD for the dollar regions.
+QString dt_home_pair(const core::market::MarketProfile& home) {
+    return home.base_currency == QLatin1String("USD") ? QStringLiteral("EURUSD=X") : home.fx.first().symbol;
 }
 
 // ── Seed notes ───────────────────────────────────────────────────────────────
@@ -420,38 +440,38 @@ QVector<DashboardTemplate> all_dashboard_templates() {
     }
 
     // ── Global Macro ─────────────────────────────────────────────────────────
-    out.append(
-        DashboardTemplate{"global_macro",
-         QT_TRANSLATE_NOOP("fincept::screens::DashboardTemplates", "Global Macro"),
-         QT_TRANSLATE_NOOP("fincept::screens::DashboardTemplates",
-                           "Cross-asset view: world indices by session, rates, FX, commodities, volatility and the "
-                           "macro calendar"),
-         {},
-         {},
-         {
-             dt_item("global_indices", 0, 0, 4, 17),
-             dt_item("yield_curve", 4, 0, 4, 9),
-             dt_item("sentiment", 8, 0, 4, 9),
-             dt_item("fx_matrix", 4, 9, 4, 8),
-             dt_item("indices", 8, 9, 4, 8, dt_us_rates()),
-             dt_item("commodities", 0, 17, 4, 10),
-             dt_item("volatility", 4, 17, 4, 10),
-             dt_item("desk_note", 8, 17, 4, 10, dt_note("global_macro")),
-             dt_item("econ_calendar", 0, 27, 4, 8, {{"country", ""}, {"importance", 3}}),
-             dt_item("market_performance", 4, 27, 4, 8,
-                     dt_list({{"^GSPC", "S&P 500"},
-                              {"^IXIC", "Nasdaq Comp."},
-                              {"^STOXX", "STOXX 600"},
-                              {"^FTSE", "FTSE 100"},
-                              {"^N225", "Nikkei 225"},
-                              {"^HSI", "Hang Seng"},
-                              {"000001.SS", "SSE Composite"},
-                              {"^NSEI", "Nifty 50"},
-                              {"^AXJO", "S&P/ASX 200"},
-                              {"^BVSP", "Ibovespa"}},
-                             dt_tr(QT_TRANSLATE_NOOP("fincept::screens::DashboardTemplates", "World")))),
-             dt_item("news", 8, 27, 4, 8),
-         }});
+    out.append(DashboardTemplate{
+        "global_macro",
+        QT_TRANSLATE_NOOP("fincept::screens::DashboardTemplates", "Global Macro"),
+        QT_TRANSLATE_NOOP("fincept::screens::DashboardTemplates",
+                          "Cross-asset view: world indices by session, rates, FX, commodities, volatility and the "
+                          "macro calendar"),
+        {},
+        {},
+        {
+            dt_item("global_indices", 0, 0, 4, 17),
+            dt_item("yield_curve", 4, 0, 4, 9),
+            dt_item("sentiment", 8, 0, 4, 9),
+            dt_item("fx_matrix", 4, 9, 4, 8),
+            dt_item("indices", 8, 9, 4, 8, dt_rates(prof)),
+            dt_item("commodities", 0, 17, 4, 10),
+            dt_item("volatility", 4, 17, 4, 10),
+            dt_item("desk_note", 8, 17, 4, 10, dt_note("global_macro")),
+            dt_item("econ_calendar", 0, 27, 4, 8, {{"country", ""}, {"importance", 3}}),
+            dt_item("market_performance", 4, 27, 4, 8,
+                    dt_list({{"^GSPC", "S&P 500"},
+                             {"^IXIC", "Nasdaq Comp."},
+                             {"^STOXX", "STOXX 600"},
+                             {"^FTSE", "FTSE 100"},
+                             {"^N225", "Nikkei 225"},
+                             {"^HSI", "Hang Seng"},
+                             {"000001.SS", "SSE Composite"},
+                             {"^NSEI", "Nifty 50"},
+                             {"^AXJO", "S&P/ASX 200"},
+                             {"^BVSP", "Ibovespa"}},
+                            dt_tr(QT_TRANSLATE_NOOP("fincept::screens::DashboardTemplates", "World")))),
+            dt_item("news", 8, 27, 4, 8),
+        }});
 
     // ── Equities Trader ──────────────────────────────────────────────────────
     out.append(DashboardTemplate{"equity_trader",
@@ -550,54 +570,57 @@ QVector<DashboardTemplate> all_dashboard_templates() {
                 }});
 
     // ── FX & Rates ───────────────────────────────────────────────────────────
-    out.append(DashboardTemplate{"fx_rates",
-                QT_TRANSLATE_NOOP("fincept::screens::DashboardTemplates", "FX & Rates"),
-                QT_TRANSLATE_NOOP("fincept::screens::DashboardTemplates",
-                                  "Currencies against rates: FX and the cross matrix, US yields and the curve, "
-                                  "EUR/USD candles, currency performance and the data calendar"),
-                {},
-                {},
-                {
-                    dt_item("forex", 0, 0, 4, 9),
-                    dt_item("fx_matrix", 4, 0, 4, 9),
-                    dt_item("indices", 8, 0, 4, 9, dt_us_rates()),
-                    dt_item("candle_chart", 0, 9, 8, 10, {{"symbol", "EURUSD=X"}, {"tf", "6M"}}),
-                    dt_item("econ_calendar", 8, 9, 4, 10, {{"country", ""}, {"importance", 2}}),
-                    dt_item("yield_curve", 0, 19, 4, 10),
-                    dt_item("market_performance", 4, 19, 4, 10,
-                            dt_list({{"DX-Y.NYB", "US Dollar Index"},
-                                     {"EURUSD=X", "EUR/USD"},
-                                     {"USDJPY=X", "USD/JPY"},
-                                     {"GBPUSD=X", "GBP/USD"},
-                                     {"AUDUSD=X", "AUD/USD"},
-                                     {"USDCAD=X", "USD/CAD"},
-                                     {"USDCHF=X", "USD/CHF"},
-                                     {"USDCNY=X", "USD/CNY"},
-                                     {"USDINR=X", "USD/INR"},
-                                     {"USDMXN=X", "USD/MXN"},
-                                     {"GC=F", "Gold"}},
-                                    dt_tr(QT_TRANSLATE_NOOP("fincept::screens::DashboardTemplates", "Currencies")))),
-                    dt_item("desk_note", 8, 19, 4, 10, dt_note("fx_rates")),
-                }});
+    out.append(DashboardTemplate{
+        "fx_rates",
+        QT_TRANSLATE_NOOP("fincept::screens::DashboardTemplates", "FX & Rates"),
+        QT_TRANSLATE_NOOP("fincept::screens::DashboardTemplates",
+                          "Currencies against rates: FX and the cross matrix, bonds and the yield curve, "
+                          "your currency's candles, currency performance and the data calendar"),
+        {},
+        {},
+        {
+            dt_item("forex", 0, 0, 4, 9),
+            dt_item("fx_matrix", 4, 0, 4, 9),
+            dt_item("indices", 8, 0, 4, 9, dt_rates(prof)),
+            dt_item("candle_chart", 0, 9, 8, 10, {{"symbol", dt_home_pair(prof)}, {"tf", "6M"}}),
+            dt_item("econ_calendar", 8, 9, 4, 10, {{"country", ""}, {"importance", 2}}),
+            dt_item("yield_curve", 0, 19, 4, 10),
+            dt_item("market_performance", 4, 19, 4, 10,
+                    dt_list({{"DX-Y.NYB", "US Dollar Index"},
+                             {"EURUSD=X", "EUR/USD"},
+                             {"USDJPY=X", "USD/JPY"},
+                             {"GBPUSD=X", "GBP/USD"},
+                             {"AUDUSD=X", "AUD/USD"},
+                             {"USDCAD=X", "USD/CAD"},
+                             {"USDCHF=X", "USD/CHF"},
+                             {"USDCNY=X", "USD/CNY"},
+                             {"USDINR=X", "USD/INR"},
+                             {"USDMXN=X", "USD/MXN"},
+                             {"GC=F", "Gold"}},
+                            dt_tr(QT_TRANSLATE_NOOP("fincept::screens::DashboardTemplates", "Currencies")))),
+            dt_item("desk_note", 8, 19, 4, 10, dt_note("fx_rates")),
+        }});
 
     // ── Volatility & Risk ────────────────────────────────────────────────────
-    out.append(DashboardTemplate{"volatility_risk",
-                QT_TRANSLATE_NOOP("fincept::screens::DashboardTemplates", "Volatility & Risk"),
-                QT_TRANSLATE_NOOP("fincept::screens::DashboardTemplates",
-                                  "The price of protection: VIX family and futures curve, market risk, risk regime, "
-                                  "breadth and sector rotation"),
-                {},
-                {},
-                {
-                    dt_item("volatility", 0, 0, 4, 10),
-                    dt_item("market_risk", 4, 0, 4, 10),
-                    dt_item("sentiment", 8, 0, 4, 10),
-                    dt_item("candle_chart", 0, 10, 6, 9, {{"symbol", "^VIX"}, {"tf", "1Y"}}),
-                    dt_item("sector_heatmap", 6, 10, 6, 9, {{"period", "1W"}}),
-                    dt_item("market_breadth", 0, 19, 4, 10),
-                    dt_item("news", 4, 19, 4, 10),
-                    dt_item("desk_note", 8, 19, 4, 10, dt_note("volatility_risk")),
-                }});
+    out.append(DashboardTemplate{
+        "volatility_risk",
+        QT_TRANSLATE_NOOP("fincept::screens::DashboardTemplates", "Volatility & Risk"),
+        QT_TRANSLATE_NOOP("fincept::screens::DashboardTemplates",
+                          "The price of protection: VIX family and futures curve, market risk, risk regime, "
+                          "breadth and sector rotation"),
+        {},
+        {},
+        {
+            dt_item("volatility", 0, 0, 4, 10),
+            dt_item("market_risk", 4, 0, 4, 10),
+            dt_item("sentiment", 8, 0, 4, 10),
+            dt_item("candle_chart", 0, 10, 6, 9,
+                    {{"symbol", prof.volatility.value(0, QStringLiteral("^VIX"))}, {"tf", "1Y"}}),
+            dt_item("sector_heatmap", 6, 10, 6, 9, {{"period", "1W"}}),
+            dt_item("market_breadth", 0, 19, 4, 10),
+            dt_item("news", 4, 19, 4, 10),
+            dt_item("desk_note", 8, 19, 4, 10, dt_note("volatility_risk")),
+        }});
 
     // ── News & Geopolitics ───────────────────────────────────────────────────
     out.append(DashboardTemplate{"news_geopolitics",

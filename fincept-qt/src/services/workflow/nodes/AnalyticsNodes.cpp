@@ -4,7 +4,9 @@
 #include "services/backtesting/BacktestingService.h"
 #include "services/equity/TechnicalIndicators.h"
 #include "services/workflow/NodeRegistry.h"
+#include "services/workflow/nodes/PriceSeries.h"
 
+#include <QCoreApplication>
 #include <QDate>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -61,7 +63,7 @@ void analytics_run_python_json(const QString& script, const QStringList& args,
 
 // Fetch daily closes for one symbol through the same yfinance_data.py command the market nodes use.
 void an_fetch_closes(const QString& symbol, const QString& period,
-                     std::function<void(bool, QVector<double>, QString)> done) {
+                     std::function<void(bool, price_series::Series, QString)> done) {
     PythonRunner::instance().run(
         "yfinance_data.py", {"historical_period", symbol, period, "1d"}, [done, symbol](const PythonResult& res) {
             if (!res.success) {
@@ -73,17 +75,12 @@ void an_fetch_closes(const QString& symbol, const QString& period,
                 done(false, {}, QString("No price history for %1").arg(symbol));
                 return;
             }
-            QVector<double> closes;
-            for (const QJsonValue& v : doc.array()) {
-                const double c = v.toObject().value("close").toDouble(0);
-                if (c > 0)
-                    closes.append(c);
-            }
-            if (closes.size() < 10) {
+            const price_series::Series history = price_series::read(doc.array());
+            if (history.closes.size() < 10) {
                 done(false, {}, QString("Not enough price history for %1").arg(symbol));
                 return;
             }
-            done(true, closes, {});
+            done(true, history, {});
         });
 }
 
@@ -248,6 +245,11 @@ QVector<QVector<double>> an_correlation_matrix(const QVector<QVector<double>>& s
     return m;
 }
 
+// Sample standard deviation (n - 1), as in the Risk Analysis node; 0 for fewer than two values.
+double an_stdev(double sum, double sum_sq, int n) {
+    return n > 1 ? std::sqrt(std::max(0.0, sum_sq - sum * sum / n) / (n - 1)) : 0.0;
+}
+
 // Price series -> simple returns. Non-positive prices are skipped, never divided by.
 QVector<double> an_returns(const QVector<double>& prices) {
     QVector<double> r;
@@ -260,22 +262,45 @@ QVector<double> an_returns(const QVector<double>& prices) {
     return r;
 }
 
-// Pull the close-price column out of a history row set (OHLCV objects, or bare numbers).
-QVector<double> an_closes(const QJsonValue& rows) {
-    QVector<double> out;
-    if (!rows.isArray())
-        return out;
-    for (const QJsonValue& v : rows.toArray()) {
-        if (v.isObject()) {
-            const QJsonObject o = v.toObject();
-            double p = o.value("close").toDouble(o.value("Close").toDouble(o.value("price").toDouble(0)));
-            if (p > 0)
-                out.append(p);
-        } else if (v.isDouble() && v.toDouble() > 0) {
-            out.append(v.toDouble());
-        }
+// Say what the yearly figures rest on when the rows do not tell how far apart they are.
+void an_note_interval(QJsonObject& out, const price_series::Interval& interval) {
+    if (interval.known || out.contains("note"))
+        return;
+    out["note"] =
+        QCoreApplication::translate("Workflow", "The rows carry no dates, so each one was taken as one trading day.");
+}
+
+// The information ratio needs the benchmark's own history over the same days.
+void an_information_ratio(const price_series::Series& series, const QString& benchmark, QJsonObject out,
+                          std::function<void(bool, QJsonValue, QString)> cb) {
+    const QString symbol = benchmark.trimmed().toUpper();
+    if (symbol.isEmpty() || !series.interval.known || series.interval.bars_per_day != 1.0) {
+        cb(false, {},
+           QCoreApplication::translate("Workflow", "The information ratio needs a Benchmark symbol and daily rows with "
+                                                   "dates (for example Historical Data at interval 1d)."));
+        return;
     }
-    return out;
+    const auto date = [](qint64 t, int days) {
+        return QDateTime::fromSecsSinceEpoch(t, QTimeZone::utc()).date().addDays(days).toString(Qt::ISODate);
+    };
+    analytics_run_python_json(
+        "yfinance_data.py", {"historical", symbol, date(series.times.first(), -1), date(series.times.last(), 2), "1d"},
+        [series, symbol, out, cb](bool ok, const QJsonValue& rows, const QString& error) mutable {
+            const std::optional<double> ratio =
+                ok ? price_series::information_ratio(series, price_series::read(rows)) : std::nullopt;
+            if (!ratio) {
+                cb(false, {},
+                   ok ? QCoreApplication::translate("Workflow",
+                                                    "The information ratio could not be computed: the prices "
+                                                    "and %1 share too few days.")
+                            .arg(symbol)
+                      : error);
+                return;
+            }
+            out["value"] = *ratio;
+            out["benchmark"] = symbol;
+            cb(true, out, {});
+        });
 }
 
 // Spread statistics for a pair: OLS hedge ratio of A on B over the last `lookback` closes and
@@ -722,39 +747,27 @@ void register_analytics_nodes(NodeRegistry& registry) {
             [](const QJsonObject& params, const QVector<QJsonValue>& inputs,
                std::function<void(bool, QJsonValue, QString)> cb) {
                 // Extract close prices from input data and compute basic metrics
-                QVector<double> prices;
-                if (!inputs.isEmpty()) {
-                    if (inputs[0].isArray()) {
-                        for (const QJsonValue& v : inputs[0].toArray()) {
-                            if (v.isObject()) {
-                                double p = v.toObject().value("Close").toDouble(
-                                    v.toObject().value("close").toDouble(v.toObject().value("price").toDouble(0)));
-                                if (p > 0)
-                                    prices.append(p);
-                            } else if (v.isDouble()) {
-                                prices.append(v.toDouble());
-                            }
-                        }
-                    }
-                }
+                const price_series::Series series = price_series::read(inputs.value(0));
+                const QVector<double>& prices = series.closes;
+                const double per_year = series.interval.bars_per_year();
 
                 if (prices.size() < 2) {
                     cb(false, {}, "Need at least 2 price points for performance metrics");
                     return;
                 }
 
-                // Compute daily returns
+                // Compute the return of every row
                 QVector<double> returns;
                 for (int i = 1; i < prices.size(); ++i)
                     returns.append((prices[i] - prices[i - 1]) / prices[i - 1]);
 
-                double rfr = params.value("risk_free_rate").toDouble(0.05) / 252.0;
+                double rfr = params.value("risk_free_rate").toDouble(0.05) / per_year;
                 double sum = 0, sum_sq = 0, max_dd = 0, peak = prices[0];
                 double down_sum_sq = 0;
                 for (double r : returns) {
                     sum += r;
                     sum_sq += r * r;
-                    // Downside measured against the same daily risk-free target as the numerator.
+                    // Downside measured against the same risk-free target as the numerator.
                     const double shortfall = std::min(r - rfr, 0.0);
                     down_sum_sq += shortfall * shortfall;
                 }
@@ -768,14 +781,14 @@ void register_analytics_nodes(NodeRegistry& registry) {
 
                 int n = returns.size();
                 double mean_return = sum / n;
-                double std_dev = std::sqrt(sum_sq / n - mean_return * mean_return);
-                double sharpe = std_dev > 0 ? (mean_return - rfr) / std_dev * std::sqrt(252.0) : 0;
+                double std_dev = an_stdev(sum, sum_sq, n);
+                double sharpe = std_dev > 0 ? (mean_return - rfr) / std_dev * std::sqrt(per_year) : 0;
                 // Downside deviation averages over ALL observations, not just the losing days
                 // (dividing by the losing-day count overstated it by ~sqrt(2) and understated Sortino).
                 double downside_dev = std::sqrt(down_sum_sq / n);
-                double sortino = downside_dev > 0 ? (mean_return - rfr) / downside_dev * std::sqrt(252.0) : 0;
+                double sortino = downside_dev > 0 ? (mean_return - rfr) / downside_dev * std::sqrt(per_year) : 0;
                 double total_return = (prices.back() - prices.front()) / prices.front();
-                double annualized = std::pow(1.0 + total_return, 252.0 / n) - 1.0;
+                double annualized = std::pow(1.0 + total_return, per_year / n) - 1.0;
 
                 QJsonObject out;
                 out["total_return"] = total_return;
@@ -783,9 +796,10 @@ void register_analytics_nodes(NodeRegistry& registry) {
                 out["sharpe_ratio"] = sharpe;
                 out["sortino_ratio"] = sortino;
                 out["max_drawdown"] = max_dd;
-                out["volatility"] = std_dev * std::sqrt(252.0);
-                out["mean_daily_return"] = mean_return;
+                out["volatility"] = std_dev * std::sqrt(per_year);
+                out["mean_daily_return"] = mean_return * series.interval.bars_per_day;
                 out["data_points"] = n;
+                an_note_interval(out, series.interval);
                 cb(true, out, {});
             },
     });
@@ -858,12 +872,13 @@ void register_analytics_nodes(NodeRegistry& registry) {
                 }
                 if (series.isEmpty()) {
                     int idx = 0;
+                    QVector<price_series::Series> histories;
                     for (const QJsonValue& g : groups) {
                         ++idx;
-                        const QVector<double> closes = an_closes(g);
-                        if (closes.size() < 3)
+                        const price_series::Series history = price_series::read(g);
+                        if (history.closes.size() < 3)
                             continue;
-                        series.append(an_returns(closes));
+                        histories.append(history);
                         QString label = QString("series_%1").arg(idx);
                         if (g.isArray() && !g.toArray().isEmpty() && g.toArray().first().isObject()) {
                             const QString sym = g.toArray().first().toObject().value("symbol").toString();
@@ -872,6 +887,10 @@ void register_analytics_nodes(NodeRegistry& registry) {
                         }
                         labels << label;
                     }
+                    // Lined up by day, not by position: markets close on different days.
+                    const auto common = price_series::common_closes(histories);
+                    for (qsizetype k = 0; k < histories.size(); ++k)
+                        series.append(an_returns(common ? common->at(k) : histories.at(k).closes));
                 }
 
                 if (series.size() < 2) {
@@ -943,6 +962,7 @@ void register_analytics_nodes(NodeRegistry& registry) {
                     if (r.isDouble())
                         returns.append(r.toDouble());
                 }
+                price_series::Interval interval = price_series::interval_of_rows(rows);
                 if (returns.isEmpty() && !rows.isEmpty()) {
                     bool bare_returns = true;
                     for (const QJsonValue& v : rows)
@@ -951,7 +971,9 @@ void register_analytics_nodes(NodeRegistry& registry) {
                         for (const QJsonValue& v : rows)
                             returns.append(v.toDouble());
                     } else {
-                        returns = an_returns(an_closes(rows));
+                        const price_series::Series series = price_series::read(rows);
+                        returns = an_returns(series.closes);
+                        interval = series.interval;
                     }
                 }
 
@@ -1010,8 +1032,9 @@ void register_analytics_nodes(NodeRegistry& registry) {
                         tail += sorted[i];
                     cvar = -(tail / (var_idx + 1));
                 }
-                // Square-root-of-time scaling for a multi-day horizon.
-                const double h_scale = std::sqrt(static_cast<double>(horizon));
+                // Square-root-of-time scaling from one row to the horizon, which is in days: a day of
+                // 5-minute rows has 78 of them, a week's row stands for five days.
+                const double h_scale = std::sqrt(horizon * interval.bars_per_day);
                 var_value *= h_scale;
                 cvar *= h_scale;
 
@@ -1026,8 +1049,9 @@ void register_analytics_nodes(NodeRegistry& registry) {
                 out["horizon_days"] = horizon;
                 out["var"] = var_value;
                 out["cvar"] = cvar;
-                out["annualized_volatility"] = sd * std::sqrt(252.0);
+                out["annualized_volatility"] = sd * std::sqrt(interval.bars_per_year());
                 out["data_points"] = n;
+                an_note_interval(out, interval);
                 cb(true, out, {});
             },
     });
@@ -1048,25 +1072,15 @@ void register_analytics_nodes(NodeRegistry& registry) {
             {
                 {"ratio", "Ratio", "select", "sharpe", {"sharpe", "sortino", "calmar", "information"}, ""},
                 {"risk_free_rate", "Risk-Free Rate", "number", 0.05, {}, ""},
-                {"benchmark", "Benchmark", "string", "SPY", {}, ""},
+                {"benchmark", "Benchmark", "string", "SPY", {}, "Symbol the information ratio compares with"},
             },
         .execute =
             [](const QJsonObject& params, const QVector<QJsonValue>& inputs,
                std::function<void(bool, QJsonValue, QString)> cb) {
                 // Extract returns from input
-                QVector<double> prices;
-                if (!inputs.isEmpty() && inputs[0].isArray()) {
-                    for (const QJsonValue& v : inputs[0].toArray()) {
-                        if (v.isObject()) {
-                            double p = v.toObject().value("Close").toDouble(
-                                v.toObject().value("close").toDouble(v.toObject().value("price").toDouble(0)));
-                            if (p > 0)
-                                prices.append(p);
-                        } else if (v.isDouble()) {
-                            prices.append(v.toDouble());
-                        }
-                    }
-                }
+                const price_series::Series series = price_series::read(inputs.value(0));
+                const QVector<double>& prices = series.closes;
+                const double per_year = series.interval.bars_per_year();
 
                 if (prices.size() < 2) {
                     cb(false, {}, "Need at least 2 data points for ratio calculation");
@@ -1077,14 +1091,14 @@ void register_analytics_nodes(NodeRegistry& registry) {
                 for (int i = 1; i < prices.size(); ++i)
                     returns.append((prices[i] - prices[i - 1]) / prices[i - 1]);
 
-                double rfr = params.value("risk_free_rate").toDouble(0.05) / 252.0;
+                double rfr = params.value("risk_free_rate").toDouble(0.05) / per_year;
                 double sum = 0, sum_sq = 0, down_sum_sq = 0;
                 double max_dd = 0, peak = prices[0];
 
                 for (double r : returns) {
                     sum += r;
                     sum_sq += r * r;
-                    // Downside against the daily risk-free target, as in the numerator.
+                    // Downside against the risk-free target, as in the numerator.
                     const double shortfall = std::min(r - rfr, 0.0);
                     down_sum_sq += shortfall * shortfall;
                 }
@@ -1098,30 +1112,31 @@ void register_analytics_nodes(NodeRegistry& registry) {
 
                 int n = returns.size();
                 double mean = sum / n;
-                double std_dev = std::sqrt(sum_sq / n - mean * mean);
+                double std_dev = an_stdev(sum, sum_sq, n);
                 // Averaged over all observations (standard downside deviation).
                 double downside_dev = std::sqrt(down_sum_sq / n);
-                double ann_return = mean * 252.0;
-                double ann_rfr = params.value("risk_free_rate").toDouble(0.05);
+                double ann_return = std::pow(prices.back() / prices.front(), per_year / n) - 1.0; // compound
 
                 QString ratio_type = params.value("ratio").toString("sharpe");
 
                 QJsonObject out;
                 out["ratio_type"] = ratio_type;
                 if (ratio_type == "sharpe")
-                    out["value"] = std_dev > 0 ? (mean - rfr) / std_dev * std::sqrt(252.0) : 0.0;
+                    out["value"] = std_dev > 0 ? (mean - rfr) / std_dev * std::sqrt(per_year) : 0.0;
                 else if (ratio_type == "sortino")
-                    out["value"] = downside_dev > 0 ? (mean - rfr) / downside_dev * std::sqrt(252.0) : 0.0;
+                    out["value"] = downside_dev > 0 ? (mean - rfr) / downside_dev * std::sqrt(per_year) : 0.0;
                 else if (ratio_type == "calmar")
                     out["value"] = max_dd > 0 ? ann_return / max_dd : 0.0;
-                else if (ratio_type == "information")
-                    out["value"] = std_dev > 0 ? (ann_return - ann_rfr) / (std_dev * std::sqrt(252.0)) : 0.0;
 
                 out["annualized_return"] = ann_return;
-                out["annualized_volatility"] = std_dev * std::sqrt(252.0);
+                out["annualized_volatility"] = std_dev * std::sqrt(per_year);
                 out["max_drawdown"] = max_dd;
                 out["data_points"] = n;
-                cb(true, out, {});
+                an_note_interval(out, series.interval);
+                if (ratio_type == "information")
+                    an_information_ratio(series, params.value("benchmark").toString("SPY"), out, cb);
+                else
+                    cb(true, out, {});
             },
     });
 
@@ -1228,19 +1243,8 @@ void register_analytics_nodes(NodeRegistry& registry) {
         .execute =
             [](const QJsonObject& params, const QVector<QJsonValue>& inputs,
                std::function<void(bool, QJsonValue, QString)> cb) {
-                QVector<double> prices;
-                if (!inputs.isEmpty() && inputs[0].isArray()) {
-                    for (const QJsonValue& v : inputs[0].toArray()) {
-                        if (v.isObject()) {
-                            double p = v.toObject().value("Close").toDouble(
-                                v.toObject().value("close").toDouble(v.toObject().value("price").toDouble(0)));
-                            if (p > 0)
-                                prices.append(p);
-                        } else if (v.isDouble()) {
-                            prices.append(v.toDouble());
-                        }
-                    }
-                }
+                const price_series::Series history = price_series::read(inputs.value(0));
+                QVector<double> prices = history.closes;
 
                 // Window: "all" or a number of observations (the parameter was ignored).
                 bool window_ok = false;
@@ -1289,7 +1293,7 @@ void register_analytics_nodes(NodeRegistry& registry) {
                 out["drawdown_start_idx"] = dd_start;
                 out["drawdown_end_idx"] = dd_end;
                 out["drawdown_duration"] = dd_end - dd_start;
-                out["max_drawdown_duration_days"] = max_dd_duration;
+                out["max_drawdown_duration_days"] = max_dd_duration / history.interval.bars_per_day; // trading days
                 out["data_points"] = prices.size();
                 cb(true, out, {});
             },
@@ -1315,18 +1319,8 @@ void register_analytics_nodes(NodeRegistry& registry) {
             [](const QJsonObject& params, const QVector<QJsonValue>& inputs,
                std::function<void(bool, QJsonValue, QString)> cb) {
                 // Extract prices and compute returns
-                QVector<double> prices;
-                if (!inputs.isEmpty() && inputs[0].isArray()) {
-                    for (const QJsonValue& v : inputs[0].toArray()) {
-                        if (v.isObject()) {
-                            double p = v.toObject().value("Close").toDouble(v.toObject().value("close").toDouble(0));
-                            if (p > 0)
-                                prices.append(p);
-                        } else if (v.isDouble()) {
-                            prices.append(v.toDouble());
-                        }
-                    }
-                }
+                const price_series::Series series = price_series::read(inputs.value(0));
+                const QVector<double>& prices = series.closes;
 
                 if (prices.size() < 10) {
                     cb(false, {}, "Need at least 10 data points for Monte Carlo simulation");
@@ -1344,7 +1338,9 @@ void register_analytics_nodes(NodeRegistry& registry) {
                 for (double r : returns)
                     var += (r - mean) * (r - mean);
                 var /= returns.size();
-                double std_dev = std::sqrt(var);
+                // The simulation steps day by day whatever the rows stand for.
+                mean *= series.interval.bars_per_day;
+                double std_dev = std::sqrt(var * series.interval.bars_per_day);
 
                 int n_sims = static_cast<int>(params.value("simulations").toDouble(1000));
                 int horizon = static_cast<int>(params.value("horizon_days").toDouble(252));
@@ -1425,6 +1421,7 @@ void register_analytics_nodes(NodeRegistry& registry) {
                     value_at_risk[QString::number(c, 'g', 4)] = start_price - final_prices[idx];
                 }
                 out["value_at_risk"] = value_at_risk;
+                an_note_interval(out, series.interval);
                 cb(true, out, {});
             },
     });
@@ -1472,18 +1469,19 @@ void register_analytics_nodes(NodeRegistry& registry) {
                 // The spread is computed here: OLS hedge ratio of A on B over the lookback window and
                 // the z-score of the latest residual. Both histories come from the same yfinance
                 // command the market-data nodes use.
-                an_fetch_closes(symbol_a, "2y", [=](bool ok_a, QVector<double> closes_a, QString err_a) {
+                an_fetch_closes(symbol_a, "2y", [=](bool ok_a, price_series::Series history_a, QString err_a) {
                     if (!ok_a) {
                         cb(false, {}, err_a);
                         return;
                     }
-                    an_fetch_closes(symbol_b, "2y", [=](bool ok_b, QVector<double> closes_b, QString err_b) {
+                    an_fetch_closes(symbol_b, "2y", [=](bool ok_b, price_series::Series history_b, QString err_b) {
                         if (!ok_b) {
                             cb(false, {}, err_b);
                             return;
                         }
                         AnPairStats st;
-                        if (!an_pair_stats(closes_a, closes_b, lookback, &st)) {
+                        const auto common = price_series::common_closes({history_a, history_b});
+                        if (!common || !an_pair_stats(common->at(0), common->at(1), lookback, &st)) {
                             cb(false, {}, "Not enough overlapping price history to compute the spread");
                             return;
                         }
@@ -1531,25 +1529,15 @@ void register_analytics_nodes(NodeRegistry& registry) {
             [](const QJsonObject& params, const QVector<QJsonValue>& inputs,
                std::function<void(bool, QJsonValue, QString)> cb) {
                 // Simple rolling volatility-based regime detection
-                QVector<double> prices;
-                if (!inputs.isEmpty() && inputs[0].isArray()) {
-                    for (const QJsonValue& v : inputs[0].toArray()) {
-                        if (v.isObject()) {
-                            double p = v.toObject().value("Close").toDouble(v.toObject().value("close").toDouble(0));
-                            if (p > 0)
-                                prices.append(p);
-                        } else if (v.isDouble()) {
-                            prices.append(v.toDouble());
-                        }
-                    }
-                }
+                const price_series::Series series = price_series::read(inputs.value(0));
+                const QVector<double>& prices = series.closes;
 
                 if (prices.size() < 30) {
                     cb(false, {}, "Need at least 30 data points for regime detection");
                     return;
                 }
 
-                // Compute 20-day rolling volatility and trend
+                // Volatility and trend of the last 20 rows
                 int window = 20;
                 QVector<double> returns;
                 for (int i = 1; i < prices.size(); ++i)
@@ -1563,8 +1551,8 @@ void register_analytics_nodes(NodeRegistry& registry) {
                     sum_sq += returns[i] * returns[i];
                 }
                 double mean = sum / window;
-                double vol = std::sqrt(sum_sq / window - mean * mean);
-                double ann_vol = vol * std::sqrt(252.0);
+                double vol = an_stdev(sum, sum_sq, window);
+                double ann_vol = vol * std::sqrt(series.interval.bars_per_year());
 
                 // Trend: SMA50 vs SMA200 (or shorter if not enough data)
                 int sma_short = std::min(50, static_cast<int>(prices.size()) / 3);
@@ -1598,9 +1586,10 @@ void register_analytics_nodes(NodeRegistry& registry) {
                 out["annualized_volatility"] = ann_vol;
                 out["short_ma"] = sma_s;
                 out["long_ma"] = sma_l;
-                out["avg_daily_return"] = mean;
+                out["avg_daily_return"] = mean * series.interval.bars_per_day;
                 out["current_price"] = prices.last();
                 out["data_points"] = prices.size();
+                an_note_interval(out, series.interval);
                 cb(true, out, {});
             },
     });

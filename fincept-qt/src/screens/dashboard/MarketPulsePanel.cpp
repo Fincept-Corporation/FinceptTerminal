@@ -9,6 +9,7 @@
 #include "screens/dashboard/widgets/LoadingOverlay.h"
 #include "services/markets/MarketDataService.h"
 #include "services/markets/RiskCompositeService.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
 
@@ -40,8 +41,14 @@ static QVector<PulseGroup> pulse_breadth_groups() {
     for (const auto& g : core::market::global_index_universe())
         world << g.symbol;
     const QStringList sectors = core::market::profile_symbols(p.sectors);
+    // A country without sector indices of its own shows Europe's or the world's: name those.
+    const QString first = sectors.value(0);
+    const QString sector_region = first.startsWith(QLatin1String("EXV")) || first.startsWith(QLatin1String("EXH"))
+                                      ? MarketPulsePanel::tr("EUROPE")
+                                  : first == QLatin1String("IXN") ? MarketPulsePanel::tr("GLOBAL")
+                                                                  : region;
     return {{MarketPulsePanel::tr("%1 LARGE CAPS · %2").arg(region).arg(p.movers.size()), p.movers},
-            {MarketPulsePanel::tr("%1 SECTORS · %2").arg(region).arg(sectors.size()), sectors},
+            {MarketPulsePanel::tr("%1 SECTORS · %2").arg(sector_region).arg(sectors.size()), sectors},
             {MarketPulsePanel::tr("WORLD INDICES · %1").arg(world.size()), world}};
 }
 
@@ -246,8 +253,11 @@ void MarketPulsePanel::refresh_theme() {
         if (row.dec)
             pulse_set_css_cached(row.dec, 
                 QString("color: %1; font-size: " + fincept::ui::fonts::px(-6) + "px; background: transparent;").arg(ui::colors::NEGATIVE()));
-        if (row.green)
+        if (row.green) {
+            // The track behind both halves: all there is to see while nothing is up or down.
+            pulse_set_css_cached(row.green->parentWidget(), QString("background: %1;").arg(ui::colors::BORDER_DIM()));
             pulse_set_css_cached(row.green, QString("background: %1; border-radius: 0;").arg(ui::colors::POSITIVE()));
+        }
         if (row.red)
             pulse_set_css_cached(row.red, QString("background: %1; border-radius: 0;").arg(ui::colors::NEGATIVE()));
     };
@@ -521,11 +531,14 @@ QWidget* MarketPulsePanel::build_breadth_section() {
         bar_layout->setContentsMargins(0, 0, 0, 0);
         bar_layout->setSpacing(0);
 
+        // Hidden until quotes say how much of the bar is whose (rebuild_breadth_from_cache()).
         auto* green = new QFrame;
+        green->hide();
         bar_layout->addWidget(green, 1);
         row.green = green;
 
         auto* red = new QFrame;
+        red->hide();
         bar_layout->addWidget(red, 1);
         row.red = red;
         // Bar styling applied by refresh_theme() via style_breadth lambda
@@ -857,7 +870,7 @@ void MarketPulsePanel::refresh_market_hours() {
             text += QStringLiteral(" · ") + pulse_countdown(now.secsTo(st.next_change_utc));
         hr.status->setText(text);
         QString tip = core::market::venue_display_name(*v) + QStringLiteral("\n") +
-                      tr("Local time %1").arg(st.venue_local_now.toString(QStringLiteral("HH:mm")));
+                      tr("Local time %1").arg(ui::formatting::clock_time(st.venue_local_now.time()));
         if (st.next_change_utc.isValid())
             tip += QStringLiteral("\n") + tr("%1 in %2").arg(core::market::session_state_label(st.next_state),
                                                              pulse_countdown(now.secsTo(st.next_change_utc)));
@@ -874,33 +887,38 @@ void MarketPulsePanel::rebuild_breadth_from_cache() {
 
     // Advancers / decliners (up / down today) per named basket.
     const auto groups = pulse_breadth_groups();
+    // Returns whether any of them has a quote at all.
     auto count = [this](const QStringList& syms, int* adv, int* dec) {
         *adv = *dec = 0;
+        bool quoted = false;
         for (const auto& s : syms) {
             const auto it = breadth_cache_.constFind(s);
             if (it == breadth_cache_.constEnd())
                 continue;
+            quoted = true;
             if (it->change_pct > 0)
                 ++*adv;
             else if (it->change_pct < 0)
                 ++*dec;
         }
+        return quoted;
     };
     BreadthRow* rows[] = {&nyse_row_, &nasdaq_row_, &sp500_row_};
     for (int g = 0; g < 3 && g < groups.size(); ++g) {
         int adv = 0, dec = 0;
-        count(groups[g].symbols, &adv, &dec);
+        const bool quoted = count(groups[g].symbols, &adv, &dec);
         if (rows[g]->name)
             rows[g]->name->setText(groups[g].label);
         if (!rows[g]->adv)
             continue;
-        rows[g]->adv->setText(QString::number(adv));
-        rows[g]->dec->setText(QString::number(dec));
-        const int total = std::max(1, adv + dec);
-        const int adv_pct = static_cast<int>((double(adv) / total) * 100);
+        rows[g]->adv->setText(quoted ? QString::number(adv) : QStringLiteral("--"));
+        rows[g]->dec->setText(quoted ? QString::number(dec) : QStringLiteral("--"));
+        // No quotes yet, or a market that has not moved: neither colour, not "everything is down".
+        rows[g]->green->setVisible(adv > 0);
+        rows[g]->red->setVisible(dec > 0);
         if (auto* layout = qobject_cast<QHBoxLayout*>(rows[g]->green->parentWidget()->layout())) {
-            layout->setStretch(0, adv_pct);
-            layout->setStretch(1, 100 - adv_pct);
+            layout->setStretch(0, adv);
+            layout->setStretch(1, dec);
         }
     }
 }
@@ -1091,9 +1109,17 @@ void MarketPulsePanel::apply_live_dot() {
     if (!header_live_dot_)
         return;
     const bool has_data = !breadth_cache_.isEmpty() || !movers_cache_.isEmpty() || !snapshot_cache_.isEmpty();
+    // A saved quote stands in for one the source could not be asked for.
+    bool saved = false;
+    for (const auto* cache : {&breadth_cache_, &movers_cache_, &snapshot_cache_})
+        saved =
+            saved || std::any_of(cache->cbegin(), cache->cend(), [](const services::QuoteData& q) { return q.stale; });
     QString color;
     QString tip;
-    if (has_data && pulse_errors_.isEmpty()) {
+    if (has_data && pulse_errors_.isEmpty() && saved) {
+        color = ui::colors::WARNING();
+        tip = tr("Some prices are saved ones: the source could not be asked for newer ones");
+    } else if (has_data && pulse_errors_.isEmpty()) {
         color = ui::colors::SUCCESS();
         tip = tr("Market data live");
     } else if (has_data) {

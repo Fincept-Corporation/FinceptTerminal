@@ -763,8 +763,8 @@ void ChatComposer::Impl::retranslate() {
     mention_box->setToolTip(ChatComposer::tr("Pick a symbol (Enter): it goes into your message and into the context "
                                              "chips. Esc closes."));
     mention_file->setText(ChatComposer::tr("ATTACH A TEXT FILE…"));
-    mention_file->setToolTip(ChatComposer::tr("Inline a text file into your next message"));
-    mention_file->setAccessibleName(ChatComposer::tr("Attach a text file"));
+    mention_file->setToolTip(ChatComposer::tr("Put the text of a file or PDF into your next message"));
+    mention_file->setAccessibleName(ChatComposer::tr("Attach a text file or PDF"));
     mention_close->setToolTip(ChatComposer::tr("Close (Esc)"));
     mention_close->setAccessibleName(ChatComposer::tr("Close the mention bar"));
 

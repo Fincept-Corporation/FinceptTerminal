@@ -104,6 +104,24 @@ struct BrokerProfile {
     // CoverOrder carries the stop-loss only (Fyers). See entry_sl_tp_honoured().
     bool sl_tp_on_bracket_products = false;
 
+    // How long an order may be asked to stand (UnifiedOrder::validity): what place_order() really
+    // transmits. The ticket offers a choice when there is one. "DAY", "IOC", "GTC", "OPG", "CLS".
+    QStringList validities{QStringLiteral("DAY")};
+    // Orders outside trading hours, for the next session (UnifiedOrder::amo).
+    bool after_market_orders = false;
+
+    // Trigger orders that wait at the broker, for weeks if need be (gtt_place and the other gtt_
+    // calls): whether there are any, whether one can have two legs of which the first to fill
+    // cancels the other, and whether they are allowed for the intraday product too. The stop and
+    // target of an order rest there when they can (ExitPlan.h).
+    bool trigger_orders = false;
+    bool trigger_orders_oco = false;
+    bool trigger_orders_intraday = false;
+
+    // This broker takes no market orders from an API: place_order() sends one as a limit order a
+    // little beyond the last price (MarketProtection.h), which may stay open. The ticket says so.
+    bool market_orders_as_limit = false;
+
     // Paper trading
     bool has_native_paper = false; // broker provides its own paper trading (Alpaca)
     double default_paper_balance = 1000000.0;
@@ -112,6 +130,11 @@ struct BrokerProfile {
     QStringList default_watchlist; // symbols to show on first switch
     QString default_symbol;        // first selected symbol
     QString default_exchange;      // first selected exchange
+
+    // Quotes we may ask for per minute, for a broker that rations every API call and counts
+    // orders against the same allowance (ICICI: 5,000 calls a day, one per quote). 0 = the
+    // usual pace.
+    int quotes_per_minute = 0;
 
     // Brokerage info (for display only)
     QString brokerage_info; // e.g. "₹20/order or 0.03%"
@@ -233,12 +256,58 @@ class IBroker {
     }
 
     // --- Orders ---
+    // Instruments go by the app's names in both directions: `symbol` and `exchange` of an order,
+    // position, holding or fill are InstrumentService's ("NIFTY28DEC2625000CE" on "NFO"), whatever
+    // the broker writes. Positions are matched to orders and to other brokers' by them. A broker
+    // without an instrument list keeps its own.
+    //
+    // An order for an instrument the broker does not know, or of a kind it does not take, is
+    // refused here with the reason; it never goes out as something else.
     virtual OrderPlaceResponse place_order(const BrokerCredentials& creds, const UnifiedOrder& order) = 0;
+    /// Change a resting order. `order_id` of the answer is the order's id from now on (some
+    /// brokers replace the order and give it a new one). What cannot be changed is refused, never
+    /// left out.
+    virtual OrderPlaceResponse change_order(const BrokerCredentials& creds, const OrderChange& change) {
+        if (order_type_from_str(change.now.order_type) != change.type)
+            return {false, {}, "The type of an order cannot be changed here: cancel it and place a new one"};
+        QJsonObject mods;
+        const auto put = [&mods](std::initializer_list<const char*> names, const QJsonValue& value) {
+            for (const char* name : names)
+                mods.insert(QLatin1String(name), value);
+        };
+        put({"symbol"}, change.now.symbol);
+        put({"exchange", "exchange_code"}, change.now.exchange);
+        put({"side"}, change.now.side);
+        put({"product", "productType"}, change.now.product_type);
+        put({"order_type", "orderType", "type"}, change.now.order_type);
+        put({"quantity"}, change.quantity);
+        if (change.price > 0)
+            put({"price"}, change.price);
+        if (change.stop_price > 0)
+            put({"trigger_price", "triggerPrice", "stop_price"}, change.stop_price);
+        const auto answer = modify_order(creds, change.now.order_id, mods);
+        return {answer.success, change.now.order_id, answer.error};
+    }
+    /// The older form of change_order(), for adapters that do not have that yet.
     virtual ApiResponse<QJsonObject> modify_order(const BrokerCredentials& creds, const QString& order_id,
-                                                  const QJsonObject& modifications) = 0;
+                                                  const QJsonObject& modifications) {
+        Q_UNUSED(creds);
+        Q_UNUSED(order_id);
+        Q_UNUSED(modifications);
+        return {false, std::nullopt, "Orders cannot be changed through this broker's API"};
+    }
     virtual ApiResponse<QJsonObject> cancel_order(const BrokerCredentials& creds, const QString& order_id) = 0;
     virtual ApiResponse<QVector<BrokerOrderInfo>> get_orders(const BrokerCredentials& creds) = 0;
-    virtual ApiResponse<QJsonObject> get_trade_book(const BrokerCredentials& creds) = 0;
+    /// Today's executions.
+    virtual ApiResponse<QVector<BrokerFill>> get_fills(const BrokerCredentials& creds) {
+        Q_UNUSED(creds);
+        return {false, std::nullopt, "This broker's API does not list executions"};
+    }
+    /// The older, raw form of get_fills(); nothing calls it.
+    virtual ApiResponse<QJsonObject> get_trade_book(const BrokerCredentials& creds) {
+        Q_UNUSED(creds);
+        return {false, std::nullopt, "Not supported"};
+    }
 
     // --- Portfolio ---
     virtual ApiResponse<QVector<BrokerPosition>> get_positions(const BrokerCredentials& creds) = 0;
@@ -246,6 +315,10 @@ class IBroker {
     virtual ApiResponse<BrokerFunds> get_funds(const BrokerCredentials& creds) = 0;
 
     // --- Market Data ---
+    // Prices of `symbols`, each in any spelling InstrumentService::resolve() understands
+    // ("RELIANCE", "NFO:NIFTY28MAR2422000CE"). BrokerQuote::symbol is exactly the string asked
+    // with; a symbol without a price is left out. `close` is the previous session's close, and
+    // with it unknown (0) so are `change` and `change_pct`. Fails only when the whole request did.
     virtual ApiResponse<QVector<BrokerQuote>> get_quotes(const BrokerCredentials& creds,
                                                          const QVector<QString>& symbols) = 0;
     virtual ApiResponse<QVector<BrokerCandle>> get_history(const BrokerCredentials& creds, const QString& symbol,
@@ -427,28 +500,45 @@ class IBroker {
 
     // --- Bulk Operations (Phase 1: OpenAlgo bridge) ---
 
-    /// Cancel all open/pending orders. Default: fetch order book, cancel each open order.
+    /// Cancel every order that is not done yet.
     virtual ApiResponse<CancelAllResult> cancel_all_orders(const BrokerCredentials& creds) {
         CancelAllResult result;
         auto orders_resp = get_orders(creds);
         if (!orders_resp.success)
             return {false, std::nullopt, orders_resp.error};
         for (const auto& o : orders_resp.data.value_or(QVector<BrokerOrderInfo>{})) {
-            auto s = o.status.toLower();
-            if (s == "open" || s == "pending" || s == "new" || s == "trigger pending" || s == "trigger_pending" ||
-                s == "ordered" || s == "transit" || s == "accepted" || s == "partially_filled" || s == "working") {
-                result.total_attempted++;
-                auto r = cancel_order(creds, o.order_id);
-                if (r.success)
-                    result.canceled_order_ids.append(o.order_id);
-                else
-                    result.failed.append({o.order_id, r.error});
-            }
+            if (order_is_done(o.status))
+                continue;
+            result.total_attempted++;
+            auto r = cancel_order(creds, o.order_id);
+            if (r.success)
+                result.canceled_order_ids.append(o.order_id);
+            else
+                result.failed.append({o.order_id, r.error});
         }
         return {true, result, {}};
     }
 
-    /// Close all open positions by placing market counter-orders.
+    /// The market order that closes `position`: the same instrument, size and product, the
+    /// other side. In another product it would open a second position instead.
+    UnifiedOrder closing_order(const BrokerPosition& position) const {
+        UnifiedOrder order;
+        order.symbol = position.symbol;
+        order.exchange = position.exchange;
+        order.instrument_token = position.instrument_token;
+        order.side = closing_side_for_position(position.side, position.quantity);
+        order.quantity = std::abs(position.quantity);
+        order.order_type = OrderType::Market;
+        order.product_type = product_from_wire(position.product_type);
+        return order;
+    }
+
+    /// Close `position`, a row get_positions() has just returned, at the market.
+    virtual OrderPlaceResponse close(const BrokerCredentials& creds, const BrokerPosition& position) {
+        return place_order(creds, closing_order(position));
+    }
+
+    /// The older form of close(), for adapters that do not have that yet; nothing calls it.
     virtual ApiResponse<CloseAllResult> close_all_positions(const BrokerCredentials& creds) {
         CloseAllResult result;
         auto pos_resp = get_positions(creds);
@@ -458,21 +548,7 @@ class IBroker {
             if (p.quantity == 0)
                 continue;
             result.total_positions++;
-            UnifiedOrder counter;
-            counter.symbol = p.symbol;
-            counter.exchange = p.exchange;
-            // Direction comes from `side` FIRST, sign only as a fallback. MetaAPI and
-            // ICICI Direct report an UNSIGNED quantity plus a separate side, so
-            // sign(quantity) alone reads a short as a long and "close all" places
-            // ANOTHER sell — doubling the short at market.
-            counter.side = closing_side_for_position(p.side, p.quantity);
-            counter.quantity = std::abs(p.quantity);
-            counter.order_type = OrderType::Market;
-            // Preserve the position's product (CNC/NRML/MTF) — otherwise the close
-            // goes out as the default Intraday(MIS) and opens a NEW intraday position
-            // instead of closing the delivery/carry-forward holding.
-            counter.product_type = product_from_wire(p.product_type);
-            auto r = place_order(creds, counter);
+            auto r = place_order(creds, closing_order(p));
             if (r.success)
                 result.closed_symbols.append(p.symbol);
             else
@@ -481,7 +557,7 @@ class IBroker {
         return {true, result, {}};
     }
 
-    /// Close a single position by symbol/exchange/product.
+    /// The older form of close(); nothing calls it.
     virtual ApiResponse<OrderPlaceResponse> close_position(const BrokerCredentials& creds, const QString& symbol,
                                                            const QString& exchange, const QString& product_type) {
         auto pos_resp = get_positions(creds);
@@ -508,19 +584,7 @@ class IBroker {
             }
         }
         if (target) {
-            const BrokerPosition& p = *target;
-            UnifiedOrder counter;
-            counter.symbol = p.symbol;
-            counter.exchange = p.exchange;
-            // Direction from `side` first (unsigned-quantity brokers like MetaAPI /
-            // ICICI Direct), sign only as a fallback — see close_all_positions.
-            counter.side = closing_side_for_position(p.side, p.quantity);
-            counter.quantity = std::abs(p.quantity);
-            counter.order_type = OrderType::Market;
-            // Preserve the position's product (CNC/NRML/MTF) — else the close
-            // goes out as default Intraday(MIS) and opens a new intraday position.
-            counter.product_type = product_from_wire(p.product_type);
-            auto opr = place_order(creds, counter);
+            auto opr = place_order(creds, closing_order(*target));
             if (!opr.success)
                 return {false, std::nullopt, opr.error};
             return {true, opr, ""};
@@ -528,16 +592,22 @@ class IBroker {
         return {false, std::nullopt, "Position not found"};
     }
 
-    /// Batch quotes for multiple symbols. Default: sequential fallback.
+    /// get_quotes() for (symbol, exchange) pairs; each quote comes back under its pair's symbol.
     virtual ApiResponse<QVector<BrokerQuote>> get_multi_quotes(const BrokerCredentials& creds,
                                                                const QVector<QPair<QString, QString>>& symbols) {
-        QVector<BrokerQuote> results;
-        for (const auto& [sym, exch] : symbols) {
-            auto r = get_quotes(creds, {sym});
-            if (r.success && r.data.has_value() && !r.data->isEmpty())
-                results.append(r.data->first());
+        QVector<QString> names;
+        QHash<QString, QString> given;
+        for (const auto& [symbol, exchange] : symbols) {
+            const bool plain = exchange.isEmpty() || symbol.contains(QLatin1Char(':'));
+            names.append(plain ? symbol : exchange + QLatin1Char(':') + symbol);
+            given.insert(names.last(), symbol);
         }
-        return {true, results, {}};
+        auto quotes = get_quotes(creds, names);
+        if (quotes.data) {
+            for (BrokerQuote& quote : *quotes.data)
+                quote.symbol = given.value(quote.symbol, quote.symbol);
+        }
+        return quotes;
     }
 
     /// Market depth (Level 2 bid/ask). Default: not supported.

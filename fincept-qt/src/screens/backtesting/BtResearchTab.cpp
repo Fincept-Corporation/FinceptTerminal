@@ -331,6 +331,7 @@ struct BtResearchTab::Impl {
     void update_fields();
     void update_tools();
     void apply_view();
+    void update_timeout();
     void inputs_changed();
     void fill_indicators(const QVector<QPair<QString, QString>>& list);
     void request_indicators();
@@ -352,8 +353,8 @@ BtResearchTab::~BtResearchTab() {
         d->pane->set_cancel({});
         d->pane->set_render({});
     }
-    if (d && d->token && d->host && d->host->controller())
-        d->host->controller()->cancel(d->token);
+    // No call into the host: this tab dies in the screen's ~QWidget, after the screen's own parts (its
+    // controller has cancelled every run by then).
 }
 
 QWidget* BtResearchTab::Impl::add_field(const QString& caption, QWidget* editor,
@@ -745,6 +746,10 @@ void BtResearchTab::Impl::build() {
         emit q->running_changed(running);
     });
     QObject::connect(pane, &ui::AutoLoadPane::notice_action, q, [this]() { q->run(); });
+    // The last result stays on screen after a failed run: the pane says that it failed, this says why.
+    QObject::connect(pane, &ui::AutoLoadPane::refresh_failed, q, [this](const QString& why) {
+        pane->set_notice(BtResearchTab::tr("The last run failed: %1").arg(why), ui::EmptyState::Tone::Danger);
+    });
     QObject::connect(run_btn, &QPushButton::clicked, q, [this]() {
         if (q->is_running())
             q->cancel();
@@ -754,6 +759,7 @@ void BtResearchTab::Impl::build() {
 
     if (host && host->controller()) {
         BtRunController* ctl = host->controller();
+        QObject::connect(ctl, &BtRunController::state_changed, q, [this]() { update_timeout(); });
         QObject::connect(ctl, &BtRunController::progress, q, [this](quint64 t, const BtProgress& p) {
             if (t == token) // NaN fraction (no counts yet) = text only
                 pane->set_progress(pane_request, p.fraction(), services::backtest::progress_text(p));
@@ -1079,8 +1085,10 @@ void BtResearchTab::Impl::apply_view() {
     const QString key = host->engine_slug() + QLatin1Char('/') + t;
     const bool offered = host->engine_offers(t);
     const QString sig = signature();
+    update_timeout();
     if (key != view_key) {
         view_key = key;
+        pane->clear_notice(); // it was about the view being left
         if (!offered) {
             pane->set_view_preview(key, ui::EmptyState::no_data_spec(
                                             res_tool_label(t),
@@ -1102,6 +1110,13 @@ void BtResearchTab::Impl::apply_view() {
         pane->set_signature(sig);
     }
     update_tools();
+}
+
+void BtResearchTab::Impl::update_timeout() {
+    // The sweep queues with the heavy runs: a wait behind one of them does not count.
+    const bool waits = current_tool() == QLatin1String("indicator_sweep") && host && host->controller() &&
+                       host->controller()->heavy_busy();
+    pane->set_timeout(waits ? 0 : kResTimeoutSec);
 }
 
 void BtResearchTab::Impl::inputs_changed() {
@@ -1133,6 +1148,7 @@ void BtResearchTab::Impl::start(quint64 request_id) {
         return;
     }
     const QString sig = services::backtest::run_signature(engine, t, req);
+    pane->clear_notice(); // the previous run's failure
     pane->set_signature(sig);
     QString why;
     token = host->controller()->start(BtKind::Research, engine, t, req, sig, host->setup_currency(), &why);

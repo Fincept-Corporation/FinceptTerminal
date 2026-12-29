@@ -396,7 +396,8 @@ class OptimizationEngine:
     def efficient_frontier(expected_returns: np.ndarray,
                            cov_matrix: np.ndarray,
                            num_points: int = 100,
-                           constraints: Optional[Dict] = None) -> Dict:
+                           constraints: Optional[Dict] = None,
+                           risk_free_rate: float = MathConstants.DEFAULT_RISK_FREE_RATE) -> Dict:
         """Minimum-variance portfolios for targets between the min-variance and max-return points"""
         expected_returns = np.asarray(expected_returns, dtype=float)
         cov_matrix = np.atleast_2d(np.asarray(cov_matrix, dtype=float))
@@ -445,7 +446,7 @@ class OptimizationEngine:
                 weights = weights / weights.sum()
                 portfolio_return = float(weights @ expected_returns)
                 portfolio_std = float(np.sqrt(max(weights @ cov_matrix @ weights, 0.0)))
-                sharpe = ((portfolio_return - MathConstants.DEFAULT_RISK_FREE_RATE) / portfolio_std
+                sharpe = ((portfolio_return - risk_free_rate) / portfolio_std
                           if portfolio_std > 0 else float("nan"))
 
                 frontier_weights.append(weights)

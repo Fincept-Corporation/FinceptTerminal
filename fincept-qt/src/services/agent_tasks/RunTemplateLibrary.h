@@ -4,7 +4,8 @@
 // and the last step before a run starts from a form or a schedule:
 // prepare_request() expands relative periods for today, fills the template's
 // placeholders again and appends what the cloud agent cannot read itself — the
-// holdings of a terminal portfolio, the symbols of a terminal watchlist.
+// table of a terminal portfolio or watchlist, with current prices
+// (services/llm/OwnDataTable.h).
 //
 // GUI-thread singleton; database reads / writes on a private worker thread;
 // callbacks on the GUI thread, dropped when `ctx` died.
@@ -22,6 +23,10 @@
 #include <optional>
 
 namespace fincept::agent_tasks {
+
+/// Characters of attached text the model behind `engine` has room for. Only the local engine may
+/// run on a small model; the others take the longest prompt.
+qsizetype attached_text_room(const QString& engine);
 
 class RunTemplateLibrary : public QObject {
     Q_OBJECT
@@ -54,7 +59,7 @@ class RunTemplateLibrary : public QObject {
     /// Make `request` ready to start: relative dates of its context expanded for
     /// today; with `refill_template_id` naming a template its prompt and title are
     /// filled from it again, otherwise the prompt's own placeholders are filled; a
-    /// portfolio's holdings / a watchlist's symbols appended (read off the GUI thread).
+    /// portfolio's / watchlist's table appended (its prices can take some seconds).
     void prepare_request(const RunRequest& request, const QString& refill_template_id, QObject* ctx,
                          PrepareCallback cb);
 

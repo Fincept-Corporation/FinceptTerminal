@@ -2,40 +2,48 @@
 Wikipedia Pageviews Data Fetcher
 Daily/monthly page traffic for any article, top-1000 lists, project-level stats.
 No API key required.
+
+Commands (without dates: the last twelve complete months, the last month, or the day before yesterday):
+  article <title> <start YYYYMMDD> <end YYYYMMDD> [project] [granularity]
+  top [project] [year] [month]
+  project [project] [start] [end] [granularity]
+  top_by_country <country_iso2> [year] [month] [day]
+  editors [project] [start] [end]
 """
 import sys
 import json
-import os
 import requests
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any
+
+import fincept_connector as fc
 
 BASE_URL = "https://wikimedia.org/api/rest_v1/metrics/pageviews"
-LEGACY_URL = "https://wikimedia.org/api/rest_v1/metrics/legacy/pagecounts"
 
 session = requests.Session()
 adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=3)
 session.mount('https://', adapter)
 session.mount('http://', adapter)
 session.headers.update({
-    "User-Agent": "FinceptTerminal/4.0 (https://fincept.in) python-requests",
+    "User-Agent": "FinceptTerminal/4.5 (https://finceptterminal.ai) python-requests",
     "Accept": "application/json",
 })
 
 
-def _make_request(endpoint: str, params: Dict = None, base: str = None) -> Any:
+def _make_request(endpoint: str, params: Dict = None) -> Any:
     """Make HTTP request with error handling."""
-    base_url = base if base else BASE_URL
-    url = f"{base_url}/{endpoint}" if not endpoint.startswith('http') else endpoint
+    url = f"{BASE_URL}/{endpoint}" if not endpoint.startswith('http') else endpoint
     try:
         response = session.get(url, params=params, timeout=30)
         response.raise_for_status()
         return response.json()
-    except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}: {str(e)}"}
     except requests.exceptions.RequestException as e:
-        return {"error": f"Request failed: {str(e)}"}
-    except (json.JSONDecodeError, ValueError) as e:
-        return {"error": f"JSON decode error: {str(e)}"}
+        return {"error": fc.request_error("Wikimedia", e)}
+    except ValueError:
+        return {"error": "Wikimedia returned a response that is not JSON"}
+
+
+def _last_month(fmt: str) -> str:
+    return fc.ago(months=1, fmt=fmt)
 
 
 def get_article_views(article: str, start: str, end: str, project: str = "en.wikipedia",
@@ -65,13 +73,16 @@ def get_article_views(article: str, start: str, end: str, project: str = "en.wik
     return data
 
 
-def get_top_articles(project: str = "en.wikipedia", year: str = "2024", month: str = "01",
+def get_top_articles(project: str = "en.wikipedia", year: str = None, month: str = None,
                      access: str = "all-access") -> Any:
     """Get top 1000 most viewed articles for a project in a given month.
     project: e.g. en.wikipedia, de.wikipedia.
     year: 4-digit year string.
-    month: 2-digit month string (01-12).
+    month: 2-digit month string (01-12). Without them: the last complete month.
     """
+    if not year:
+        year, month = _last_month("%Y"), _last_month("%m")
+    month = (month or "01").zfill(2)
     endpoint = f"top/{project}/{access}/{year}/{month}/all-days"
     data = _make_request(endpoint)
     if isinstance(data, dict) and "items" in data:
@@ -88,11 +99,12 @@ def get_top_articles(project: str = "en.wikipedia", year: str = "2024", month: s
     return data
 
 
-def get_project_views(project: str = "en.wikipedia", start: str = "20240101", end: str = "20241231",
+def get_project_views(project: str = "en.wikipedia", start: str = None, end: str = None,
                       granularity: str = "monthly", access: str = "all-access") -> Any:
-    """Get total pageview counts for an entire Wikimedia project.
+    """Get total pageview counts for an entire Wikimedia project (without dates: the last twelve complete months).
     granularity: daily or monthly.
     """
+    start, end = start or fc.ago(months=12, fmt="%Y%m01"), end or fc.ago(fmt="%Y%m01")
     endpoint = f"aggregate/{project}/{access}/all-agents/{granularity}/{start}/{end}"
     data = _make_request(endpoint)
     if isinstance(data, dict) and "items" in data:
@@ -109,52 +121,48 @@ def get_project_views(project: str = "en.wikipedia", start: str = "20240101", en
     return data
 
 
-def get_top_by_country(country: str, project: str = "en.wikipedia", year: str = "2024",
-                       month: str = "01", access: str = "all-access") -> Any:
-    """Get top articles viewed from a specific country.
-    country: ISO 3166-1 alpha-2 code (e.g. US, DE, JP, CN).
+def get_top_by_country(country: str, year: str = None, month: str = None, day: str = None,
+                       access: str = "all-access") -> Any:
+    """Get the articles most viewed from a specific country on one day, over all Wikimedia projects.
+    country: ISO 3166-1 alpha-2 code (e.g. US, DE, JP, CN). Without a date: the day before yesterday.
     """
-    endpoint = f"top-by-country/{country.upper()}/{access}/{project}/{year}/{month}/all-days"
+    if not (year and month and day):
+        year, month, day = fc.ago(days=2).split("-")
+    endpoint = f"top-per-country/{country.upper()}/{access}/{year}/{month.zfill(2)}/{day.zfill(2)}"
     data = _make_request(endpoint)
-    if isinstance(data, dict) and "items" in data:
+    if isinstance(data, dict) and data.get("items"):
         return {
             "country": country.upper(),
-            "project": project,
-            "year": year,
-            "month": month,
-            "data": data["items"],
+            "date": f"{year}-{month.zfill(2)}-{day.zfill(2)}",
+            "note": "Views are rounded up to the next hundred by Wikimedia.",
+            "data": data["items"][0].get("articles", []),
         }
     return data
 
 
-def get_legacy_counts(article: str, project: str = "en.wikipedia",
-                      start: str = "2015010100", end: str = "2016010100") -> Any:
-    """Get legacy pagecounts for an article (pre-2016 traffic estimates).
-    start/end: YYYYMMDDHH format.
-    """
-    article_enc = article.replace(" ", "_")
-    endpoint = f"per-article/{project}/all-sites/spider/{article_enc}/monthly/{start}/{end}"
-    data = _make_request(endpoint, base=LEGACY_URL)
-    if isinstance(data, dict) and "items" in data:
-        return {"article": article, "legacy_data": data["items"], "count": len(data["items"])}
-    return data
-
-
-def get_editors(project: str = "en.wikipedia", start: str = "20240101",
-                end: str = "20241231", granularity: str = "monthly") -> Any:
-    """Get active editor counts for a Wikimedia project."""
-    url = f"https://wikimedia.org/api/rest_v1/metrics/editors/aggregate/{project}/all-editor-types/all-page-types/{granularity}/{start}/{end}"
+def get_editors(project: str = "en.wikipedia", start: str = None, end: str = None,
+                granularity: str = "monthly") -> Any:
+    """Get active editor counts for a Wikimedia project (without dates: the last twelve complete months)."""
+    start, end = start or fc.ago(months=12, fmt="%Y%m01"), end or fc.ago(fmt="%Y%m01")
+    url = ("https://wikimedia.org/api/rest_v1/metrics/editors/aggregate/"
+           f"{project}/all-editor-types/all-page-types/all-activity-levels/{granularity}/{start}/{end}")
     data = _make_request(url)
-    if isinstance(data, dict) and "items" in data:
-        return {"project": project, "editors": data["items"], "granularity": granularity}
+    if isinstance(data, dict) and data.get("items"):
+        return {"project": project, "granularity": granularity,
+                "editors": [{"date": r["timestamp"][:10], "editors": r["editors"]} for r in data["items"][0]["results"]]}
     return data
+
+
+def _arg(args, index, default=None):
+    """One argument; the default when it is missing or empty."""
+    return args[index] if len(args) > index and args[index] else default
 
 
 def main(args=None):
     if args is None:
         args = sys.argv[1:]
     if not args:
-        print(json.dumps({"error": "No command provided. Available: article, top, project, top_by_country, legacy, editors"}))
+        print(json.dumps({"error": "No command provided. Available: article, top, project, top_by_country, editors"}))
         return
 
     command = args[0]
@@ -163,43 +171,38 @@ def main(args=None):
         if len(args) < 4:
             result = {"error": "Usage: article <title> <start YYYYMMDD> <end YYYYMMDD> [project] [granularity]"}
         else:
-            project = args[4] if len(args) > 4 else "en.wikipedia"
-            granularity = args[5] if len(args) > 5 else "daily"
+            project = _arg(args, 4, "en.wikipedia")
+            granularity = _arg(args, 5, "daily")
             result = get_article_views(args[1], args[2], args[3], project=project, granularity=granularity)
     elif command == "top":
-        project = args[1] if len(args) > 1 else "en.wikipedia"
-        year = args[2] if len(args) > 2 else "2024"
-        month = args[3] if len(args) > 3 else "01"
+        project = _arg(args, 1, "en.wikipedia")
+        year = _arg(args, 2)
+        month = _arg(args, 3)
         result = get_top_articles(project, year, month)
     elif command == "project":
-        project = args[1] if len(args) > 1 else "en.wikipedia"
-        start = args[2] if len(args) > 2 else "20240101"
-        end = args[3] if len(args) > 3 else "20241231"
-        granularity = args[4] if len(args) > 4 else "monthly"
+        project = _arg(args, 1, "en.wikipedia")
+        start = _arg(args, 2)
+        end = _arg(args, 3)
+        granularity = _arg(args, 4, "monthly")
         result = get_project_views(project, start, end, granularity)
     elif command == "top_by_country":
         if len(args) < 2:
-            result = {"error": "Usage: top_by_country <country_iso2> [project] [year] [month]"}
+            result = {"error": "Usage: top_by_country <country_iso2> [year] [month] [day]"}
         else:
-            project = args[2] if len(args) > 2 else "en.wikipedia"
-            year = args[3] if len(args) > 3 else "2024"
-            month = args[4] if len(args) > 4 else "01"
-            result = get_top_by_country(args[1], project, year, month)
+            year = _arg(args, 2)
+            month = _arg(args, 3)
+            day = _arg(args, 4)
+            result = get_top_by_country(args[1], year, month, day)
     elif command == "legacy":
-        if len(args) < 2:
-            result = {"error": "Usage: legacy <article_title> [project] [start YYYYMMDDHH] [end YYYYMMDDHH]"}
-        else:
-            project = args[2] if len(args) > 2 else "en.wikipedia"
-            start = args[3] if len(args) > 3 else "2015010100"
-            end = args[4] if len(args) > 4 else "2016010100"
-            result = get_legacy_counts(args[1], project, start, end)
+        result = {"error": "Wikimedia publishes no page counts of single articles from before July 2015: use article",
+                  "code": "not_supported"}
     elif command == "editors":
-        project = args[1] if len(args) > 1 else "en.wikipedia"
-        start = args[2] if len(args) > 2 else "20240101"
-        end = args[3] if len(args) > 3 else "20241231"
+        project = _arg(args, 1, "en.wikipedia")
+        start = _arg(args, 2)
+        end = _arg(args, 3)
         result = get_editors(project, start, end)
     else:
-        result = {"error": f"Unknown command: {command}. Available: article, top, project, top_by_country, legacy, editors"}
+        result = {"error": f"Unknown command: {command}. Available: article, top, project, top_by_country, editors"}
 
     print(json.dumps(result))
 

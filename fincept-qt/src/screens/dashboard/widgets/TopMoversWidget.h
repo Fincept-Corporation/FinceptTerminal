@@ -21,7 +21,9 @@ namespace fincept::screens::widgets {
 /// Default ("region" universe): the user's MarketProfile region large caps from
 /// the Yahoo screener (ScreenerService, sorted server-side), refreshed every
 /// 5 minutes while visible. "List" universe (legacy {"symbols": [...]} configs
-/// keep it): the tile's own symbols ranked from their live quotes. The number of
+/// keep it): the tile's own symbols ranked from their live quotes. A market that
+/// Yahoo's screener does not cover (Vietnam, Russia) is ranked the same way, from
+/// the region's large caps, and the footer says so. The number of
 /// rows follows the tile height. Config: {"universe": "region"|"list",
 /// "symbols": [...], "tab": 0..2}.
 class TopMoversWidget : public BaseWidget {
@@ -53,6 +55,11 @@ class TopMoversWidget : public BaseWidget {
         double market_cap = services::kMarketDataAbsent;
         QString mcap_currency;
     };
+    /// Ranked from live quotes instead of a screener: the user's list, or a region without one.
+    bool from_quotes() const;
+    QStringList quote_universe() const;
+    /// Start whatever feeds the tile now (quotes or the screener with its refresh timer).
+    void load();
     void run_screen(bool force);
     void apply_result(const services::ScreenerResult& r);
     void subscribe_list();

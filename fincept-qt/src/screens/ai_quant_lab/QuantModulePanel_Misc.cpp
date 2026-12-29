@@ -10,6 +10,7 @@
 // RL Trading in QuantModulePanel_RL.cpp.
 #include "core/config/AppPaths.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "screens/ai_quant_lab/QuantModulePanel.h"
 #include "screens/ai_quant_lab/QuantModulePanel_Common.h"
 #include "screens/ai_quant_lab/QuantModulePanel_GsHelpers.h"
@@ -130,7 +131,8 @@ QWidget* QuantModulePanel::build_advanced_models_panel() {
                             w));
     // The user's context first (first watchlist symbol, else SPY), as the series views.
     auto* adv_ticker = new QLineEdit(series_default_symbol(), w);
-    adv_ticker->setPlaceholderText(tr("Ticker (Yahoo Finance symbol, e.g. AAPL, MSFT, SPY)"));
+    adv_ticker->setPlaceholderText(tr("Ticker (Yahoo Finance symbol, e.g. %1)")
+                                       .arg(core::market::home_symbol_list(QStringLiteral("AAPL,MSFT,SPY"))));
     adv_ticker->setStyleSheet(input_ss());
     text_inputs_["adv_ticker"] = adv_ticker;
     vl->addWidget(build_input_row(tr("Ticker"), adv_ticker, w));
@@ -510,7 +512,8 @@ QWidget* QuantModulePanel::build_portfolio_opt_panel() {
                      [this, method_id, btn_label, needs_returns](QWidget* t, QVBoxLayout* tvl) {
         add_series_source(t, tvl, SeriesShape::List);
         auto* assets_in = new QLineEdit(t);
-        assets_in->setPlaceholderText(tr("Asset names (comma-separated, e.g. AAPL,GOOG,MSFT)"));
+        assets_in->setPlaceholderText(tr("Asset names (comma-separated, e.g. %1)")
+                                          .arg(core::market::home_symbol_list(QStringLiteral("AAPL,GOOG,MSFT"))));
         assets_in->setStyleSheet(input_ss());
         text_inputs_[method_id + "_assets"] = assets_in;
         mark_series_input(assets_in, SeriesKind::Assets);
@@ -574,7 +577,8 @@ QWidget* QuantModulePanel::build_portfolio_opt_panel() {
             // nonsense and returned an unrelated Python error.
             const QJsonArray assets_arr = parse_csv_strings(series_text(method_id + "_assets"));
             if (assets_arr.isEmpty()) {
-                display_error(tr("Enter at least two asset names, e.g. AAPL,GOOG,MSFT."));
+                display_error(tr("Enter at least two asset names, e.g. %1.")
+                                  .arg(core::market::home_symbol_list(QStringLiteral("AAPL,GOOG,MSFT"))));
                 return;
             }
             QJsonParseError perr{};
@@ -638,9 +642,10 @@ QWidget* QuantModulePanel::build_portfolio_opt_panel() {
         // Real data by default (D1): the symbols, the annualised covariance of their daily returns and
         // EQUAL market caps (an equal-weight equilibrium prior); the views stay ordinary inputs.
         add_series_source(bl, blvl, SeriesShape::List);
-        blvl->addWidget(misc_hint(tr("Ticker source: equal market caps (an equal-weight prior) and the covariance of "
-                                     "the symbols' daily returns. View i is an absolute annual return for symbol i, "
-                                     "in the order listed. Custom series: enter real caps."),
+        mark_series_order_matters(); // view i belongs to symbol i
+        blvl->addWidget(misc_hint(tr("The covariance is that of the symbols' daily returns. The prior is equal market "
+                                     "caps; a portfolio brings its own weights instead. View i is an absolute annual "
+                                     "return for symbol i, in the order listed. Custom series: enter real caps."),
                                   bl));
         auto* bl_assets = new QLineEdit(bl);
         bl_assets->setPlaceholderText(tr("Asset names (comma-separated)"));
@@ -672,8 +677,15 @@ QWidget* QuantModulePanel::build_portfolio_opt_panel() {
         bl_conf->setPlaceholderText(tr("Confidence per view, 0–1 (e.g. 0.8,0.6)"));
         bl_conf->setText(QStringLiteral("0.8,0.6"));
         bl_conf->setStyleSheet(input_ss());
+        bl_conf->setToolTip(tr("How far a view moves its asset's estimate from the market equilibrium to your number: "
+                               "0 ignores the view, 0.6 goes 60% of the way, 1 takes it as certain."));
         text_inputs_["bl_conf"] = bl_conf;
         blvl->addWidget(build_input_row(tr("View Confidences"), bl_conf, bl));
+        auto* bl_rf = make_double_spin(0, 20, 2.0, 2, "%", bl);
+        bl_rf->setToolTip(tr("Part of the equilibrium return, so that it compares with your views, which are total "
+                             "returns. Also used for the Sharpe ratio."));
+        double_inputs_["bl_rf"] = bl_rf;
+        blvl->addWidget(build_input_row(tr("Risk-Free Rate"), bl_rf, bl));
         auto* bl_run = make_run_button(tr("RUN BLACK-LITTERMAN"), bl);
         set_action(bl_run, [this]() {
             const QJsonArray assets = parse_csv_strings(series_text(QStringLiteral("bl_assets")));
@@ -734,6 +746,7 @@ QWidget* QuantModulePanel::build_portfolio_opt_panel() {
             params["market_caps"] = caps;
             params["views"] = views;
             params["view_confidences"] = confs;
+            params["risk_free_rate"] = double_inputs_["bl_rf"]->value() / 100.0;
             params["assets"] = assets;
             params["cov_matrix"] = cov_doc.array();
             show_loading(tr("Blending %1 view(s) into the equilibrium prior...").arg(views.size()));
@@ -1111,7 +1124,8 @@ QWidget* QuantModulePanel::build_strategy_builder_panel() {
         tkvl->addWidget(build_input_row(tr("Signal"), tk_signal, topk));
         // The names of the scores, in the same order (shown in the book instead of "Asset 1…").
         auto* tk_assets = new QLineEdit(topk);
-        tk_assets->setPlaceholderText(tr("Optional names, one per signal value (e.g. AAPL,MSFT,GOOG)"));
+        tk_assets->setPlaceholderText(tr("Optional names, one per signal value (e.g. %1)")
+                                          .arg(core::market::home_symbol_list(QStringLiteral("AAPL,MSFT,GOOG"))));
         tk_assets->setStyleSheet(input_ss());
         text_inputs_["st_tk_assets"] = tk_assets;
         mark_series_input(tk_assets, SeriesKind::Assets);

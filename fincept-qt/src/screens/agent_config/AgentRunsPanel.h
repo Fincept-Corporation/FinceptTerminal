@@ -106,6 +106,7 @@ class AgentRunsFilterProxy : public QSortFilterProxyModel {
 
   protected:
     bool filterAcceptsRow(int source_row, const QModelIndex& source_parent) const override;
+    bool lessThan(const QModelIndex& left, const QModelIndex& right) const override;
 
   private:
     agent_runs::RunFilter filter_;
@@ -118,6 +119,8 @@ class AgentRunStatusDelegate : public QStyledItemDelegate {
     explicit AgentRunStatusDelegate(QObject* parent = nullptr);
     void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override;
 };
+
+class AgentRunCostsView;
 
 class AgentRunsPanel : public QWidget {
     Q_OBJECT
@@ -161,6 +164,8 @@ class AgentRunsPanel : public QWidget {
     void unsubscribe();
     void apply_filters();
     void update_count();
+    /// Hands the listed runs to the COSTS page while it is shown.
+    void feed_costs();
     void rebuild_engine_filter();
     void fit_rows();
     QStringList selected_keys() const;
@@ -178,6 +183,8 @@ class AgentRunsPanel : public QWidget {
     QPushButton* delete_btn_ = nullptr;
     QPushButton* clear_btn_ = nullptr;
     QPushButton* refresh_btn_ = nullptr;
+    QPushButton* costs_btn_ = nullptr; // the list, or what its runs cost
+    AgentRunCostsView* costs_ = nullptr;
     QPushButton* schedule_task_btn_ = nullptr;
     QPushButton* task_schedules_btn_ = nullptr;
     QPushButton* libraries_btn_ = nullptr;

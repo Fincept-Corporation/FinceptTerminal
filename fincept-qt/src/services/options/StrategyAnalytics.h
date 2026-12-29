@@ -1,87 +1,79 @@
 #pragma once
-// StrategyAnalytics — pure functions that turn a `Strategy` (+ a live chain
-// snapshot for current Greeks) into the numbers the F&O Builder ribbon and
-// payoff chart need to render.
+// StrategyAnalytics — pure functions that turn a `Strategy` (+ the chain on screen) into the
+// numbers the F&O Builder's ribbon and payoff chart show.
 //
-// All math is synchronous and in-process. The async Greeks worker is only
-// involved at chain refresh time, when individual leg row.ce_greeks / .pe_greeks
-// get filled in; this module reads those, sums them by signed lot_size, and
-// computes the rest (target-day curve via OptionPricing, POP via lognormal
-// CDF, breakevens via sign-change interpolation).
+// The maths is StrategyMath's: each leg with its own expiry, breakevens and bounds over all
+// prices, a lognormal probability of profit. This module speaks the F&O tab's terms: lots,
+// lot sizes, expiry texts, a chain's quotes and the moment they are from.
 //
-// Pricing model — Phase 5 ships BSM with q=0 for both index and stock
-// legs. Calendar / diagonal strategies are out of scope (single-expiry
-// only, see StrategyTemplates).
+// Model: Black-Scholes at the rate and carry the chain was priced with. "At expiry" is the first
+// expiry among the active legs; a leg that expires later is valued with the model at that
+// moment. A futures leg follows the underlying one to one.
+//
+// What cannot be computed is NaN ("—" on screen), never a stand-in figure: no time to an
+// expiry that cannot be read, no probability without the chain's own volatility.
 
 #include "services/options/OptionChainTypes.h"
+#include "services/options/OptionExpiry.h"
 
+#include <QDateTime>
 #include <QVector>
 
 namespace fincept::services::options::analytics {
 
 /// Knobs the caller can tune. All defaults are picker-friendly.
 struct PayoffComputeOptions {
-    /// Number of curve sample points across [spot_min, spot_max].
+    /// Evenly spaced curve points across [spot_min, spot_max]; the strikes in between are
+    /// added, so that the curve bends where the payoff does.
     int n_points = 201;
 
-    /// Lower / upper bounds for the spot axis. 0 = auto: `current_spot ± 30%`.
+    /// Lower / upper bounds for the spot axis. 0 = auto: what the underlying can move by the
+    /// first expiry (5 to 30 % around `current_spot`), wide enough for every strike and breakeven.
     double spot_min = 0.0;
     double spot_max = 0.0;
 
-    /// Target date for the dashed pre-expiry curve, expressed as calendar
-    /// days from "today". 0 = T+0 (today's curve). When this equals or
-    /// exceeds days-to-expiry, the target curve collapses onto the expiry
-    /// curve.
+    /// Target date for the dashed pre-expiry curve, in calendar days from `now`. 0 = T+0
+    /// (today's curve). From the first expiry on it is the expiry curve.
     int days_to_target = 0;
 
     /// Risk-free rate (decimal). Default mirrors fno.risk_free_rate.
     double risk_free_rate = 0.067;
+    /// Dividend yield (decimal), as OptionChain::carry.
+    double carry = 0.0;
 
-    /// IV used to price legs whose `iv_at_entry == 0` (Greeks worker hadn't
-    /// solved them by the time they were captured). Decimal.
-    double fallback_iv = 0.20;
+    /// Volatility (decimal) for a leg without one of its own: a strike the chain does not
+    /// carry, a price that implies none. 0 = none; such a leg then leaves no target curve.
+    double fallback_iv = 0.0;
 
-    /// Current spot — ignored when spot_min/spot_max are explicit, used for
-    /// auto-bounds otherwise. Drives breakeven crosshair positioning.
+    /// Current spot: the middle of the auto bounds, and where the probability starts from.
     double current_spot = 0.0;
+
+    /// Where the legs expire, and the moment their premiums and volatilities are from
+    /// (invalid = the current time).
+    ExpiryVenue venue = ExpiryVenue::India;
+    QDateTime now;
 };
 
-struct MaxPnL {
-    double max_profit = 0.0;
-    double max_loss = 0.0; // negative for losing strategies
-    bool profit_unbounded = false;
-    bool loss_unbounded = false;
-};
+/// The strategy with each leg's volatility as `chain` implies it now. Legs the chain does
+/// not carry keep the volatility captured when they were added.
+Strategy with_chain_ivs(Strategy s, const OptionChain& chain);
 
-/// Net premium (₹). Positive = net debit (paid); negative = net credit (received).
-double net_premium(const Strategy& s);
-
-/// Sample the payoff curve across `[spot_min, spot_max]` with `n_points`
-/// linearly-spaced spots. Each point carries pnl_expiry (intrinsic) and
-/// pnl_target (BSM at the target date).
+/// The payoff over the spot axis, ascending: P&L at the first expiry and at the target date
+/// (NaN when it cannot be valued there). Empty when no leg is on, or one of them has no lot
+/// size or strike yet.
 QVector<PayoffPoint> compute_payoff(const Strategy& s, const PayoffComputeOptions& opts);
 
-/// Spots where pnl_expiry crosses zero (sorted ascending). Linear
-/// interpolation between consecutive samples.
+/// Spots within a curve where pnl_expiry reaches or leaves zero, ascending, interpolated
+/// between its points. compute_all() has those of the whole price range.
 QVector<double> compute_breakevens(const QVector<PayoffPoint>& curve);
 
-/// Min / max of pnl_expiry across the curve, plus tail-direction flags
-/// derived from the strategy's net CE position (calls dominate the
-/// asymptotic behaviour on the upside).
-MaxPnL compute_max_pnl(const QVector<PayoffPoint>& curve, const Strategy& s);
-
-/// Probability of profit under a GBM model with current spot, time t,
-/// risk-free r, and volatility sigma. Integrates the lognormal density
-/// over the profitable regions between (and outside) breakevens.
-double compute_pop(const Strategy& s, double current_spot, double t, double r, double sigma);
-
-/// Sum each active leg's live Greeks × signed (lots × lot_size). Looks up
-/// each leg in `chain` by token; legs with no match contribute 0. Vega
-/// and rho remain in the C++ struct's "per 1.00 σ / r" convention.
+/// Sum of the active legs' live Greeks × signed (lots × lot_size). Not valid when a leg has
+/// none (not in `chain`, or without a usable price): a sum of the others would be the Greeks
+/// of another position. Vega and rho stay in the struct's "per 1.00 σ / r" convention.
 OptionGreeks combined_greeks(const Strategy& s, const OptionChain& chain);
 
-/// One-shot bundle — fills in everything `StrategyAnalytics` carries.
-/// Margin stays 0 in Phase 5 (Phase 6 wires IBroker::get_basket_margins).
+/// Everything `StrategyAnalytics` carries, from the chain's quotes, spot, volatility and time.
+/// Margin stays 0: it is the broker's (IBroker::get_basket_margins).
 StrategyAnalytics compute_all(const Strategy& s, const OptionChain& chain, const PayoffComputeOptions& opts);
 
 } // namespace fincept::services::options::analytics

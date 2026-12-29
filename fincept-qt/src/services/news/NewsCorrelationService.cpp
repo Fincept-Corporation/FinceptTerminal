@@ -1,5 +1,6 @@
 #include "services/news/NewsCorrelationService.h"
 
+#include "core/config/Brand.h"
 #include "core/logging/Logger.h"
 #include "network/http/HttpClient.h"
 
@@ -8,8 +9,10 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPointer>
 #include <QSet>
 #include <QUrl>
+#include <QtConcurrent/QtConcurrent>
 
 #include <algorithm>
 #include <cmath>
@@ -92,14 +95,21 @@ NewsCorrelationService& NewsCorrelationService::instance() {
 
 NewsCorrelationService::NewsCorrelationService() = default;
 
-void NewsCorrelationService::detect_signals(const QVector<NewsArticle>& articles, const SignalsCallback& cb) {
+void NewsCorrelationService::detect_signals(const QVector<NewsArticle>& articles, SignalsCallback cb) {
+    if (!cb)
+        return;
     QVector<NewsSignalInput> inputs;
     inputs.reserve(articles.size());
     for (const auto& a : articles)
-        inputs.append({a.category, a.headline, a.source, a.sort_ts});
-    const auto detected = detect_news_signals(inputs, QDateTime::currentSecsSinceEpoch());
-    if (cb)
-        cb(true, detected);
+        inputs.append({a.category, a.headline, a.source, a.sort_ts, a.undated});
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    const auto known_since = NewsService::instance().known_since();
+    QPointer<NewsCorrelationService> self = this;
+    (void)QtConcurrent::run([self, inputs, now, known_since, cb = std::move(cb)]() {
+        const auto detected = detect_news_signals(inputs, now, known_since);
+        if (self)
+            QMetaObject::invokeMethod(self, [cb, detected]() { cb(true, detected); }, Qt::QueuedConnection);
+    });
 }
 
 void NewsCorrelationService::fetch_predictions_for(const QStringList& terms_in, PredictionCallback cb) {
@@ -151,7 +161,7 @@ void NewsCorrelationService::fetch_predictions_for(const QStringList& terms_in, 
     };
 
     const qint64 now = QDateTime::currentSecsSinceEpoch();
-    const HttpClient::Headers headers{{"Accept", "application/json"}, {"User-Agent", "FinceptTerminal/4.0.2"}};
+    const HttpClient::Headers headers{{"Accept", "application/json"}, {"User-Agent", brand::user_agent().toLatin1()}};
     for (const QString& term : terms) {
         TermCache& tc = term_cache_[term.toLower()];
         const bool fresh = tc.fetched_at > 0 && now - tc.fetched_at < kPredictionsTtlSec;
@@ -219,7 +229,7 @@ void NewsCorrelationService::fetch_predictions(PredictionCallback cb) {
         return; // the running fetch answers every waiter
     predictions_inflight_ = true;
 
-    const HttpClient::Headers headers{{"Accept", "application/json"}, {"User-Agent", "FinceptTerminal/4.0.2"}};
+    const HttpClient::Headers headers{{"Accept", "application/json"}, {"User-Agent", brand::user_agent().toLatin1()}};
     // `this` as the context: the reply cannot outlive the service it answers.
     HttpClient::instance().get(
         news_correlation_detail::manifold_markets_url(),

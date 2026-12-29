@@ -8,13 +8,14 @@
 //                 starting capital is the first peak, so an agent that only
 //                 ever lost money shows its full loss as drawdown. Reported ≥ 0.
 //   • Sharpe    = mean / sample-stdev of the per-round simple returns between
-//                 consecutive snapshots, annualised by sqrt(rounds per year)
-//                 with rounds per year taken from the snapshots' ACTUAL average
-//                 spacing (cadence changes and pauses included), 365-day year
-//                 (crypto perps trade around the clock), risk-free rate 0.
-//                 Undefined — shown as "—" — until kArenaMinSharpeReturns
-//                 returns exist or when returns have zero dispersion: a Sharpe
-//                 from three data points is noise presented as a statistic.
+//                 consecutive snapshots, PER ROUND and with its sampling error,
+//                 risk-free rate 0. Not annualised: a year has 175,200 rounds of
+//                 three minutes, which multiplies the ratio and its error by 419;
+//                 after ten rounds the error alone would be ±132. Undefined —
+//                 shown as "—" — until kArenaMinSharpeReturns returns exist or
+//                 when the returns do not vary.
+
+#include "services/analytics/SeriesStats.h"
 
 #include <QPointF>
 #include <QVector>
@@ -24,14 +25,18 @@
 
 namespace fincept::arena {
 
-inline constexpr int kArenaMinSharpeReturns = 10;
+inline constexpr int kArenaMinSharpeReturns = 20; ///< what sharpe_evidence() asks for
 
 struct ArenaPerformance {
     double return_pct = 0;
     double max_drawdown_pct = 0;
-    double sharpe = 0;
+    double sharpe = 0;       // per round
+    double sharpe_error = 0; // the true ratio is most likely within two of these
     bool sharpe_valid = false;
     int returns_used = 0; // per-round returns behind the Sharpe estimate
+
+    /// Further from zero than luck usually gets.
+    bool sharpe_stands_out() const { return sharpe_valid && std::abs(sharpe) >= 2.0 * sharpe_error; }
 };
 
 /// `snapshots`: x = timestamp (ms since epoch), y = equity, oldest first.
@@ -75,24 +80,13 @@ inline ArenaPerformance compute_arena_performance(const QVector<QPointF>& snapsh
             rets.append(snapshots[i].y() / prev - 1.0);
     }
     p.returns_used = int(rets.size());
-    if (rets.size() < kArenaMinSharpeReturns)
-        return p;
-    double mean = 0;
-    for (double r : rets)
-        mean += r;
-    mean /= double(rets.size());
-    double var = 0;
-    for (double r : rets)
-        var += (r - mean) * (r - mean);
-    var /= double(rets.size() - 1);
-    const double sd = std::sqrt(var);
-    const double span_ms = snapshots.last().x() - snapshots.first().x();
-    if (sd <= 1e-12 || span_ms <= 0)
-        return p;
-    const double avg_interval_ms = span_ms / double(snapshots.size() - 1);
-    const double periods_per_year = 365.0 * 24.0 * 3600.0 * 1000.0 / avg_interval_ms;
-    p.sharpe = mean / sd * std::sqrt(periods_per_year);
-    p.sharpe_valid = std::isfinite(p.sharpe);
+    const auto evidence = services::analytics::sharpe_evidence(rets, 1.0); // one period = one round
+    p.sharpe_valid =
+        evidence.n >= kArenaMinSharpeReturns && std::isfinite(evidence.sharpe) && std::isfinite(evidence.error);
+    if (p.sharpe_valid) {
+        p.sharpe = evidence.sharpe;
+        p.sharpe_error = evidence.error;
+    }
     return p;
 }
 

@@ -1,10 +1,13 @@
 // src/screens/portfolio/PortfolioFFNView.cpp
 #include "screens/portfolio/PortfolioFFNView.h"
 
+#include "core/i18n/MessageTexts.h"
 #include "core/logging/Logger.h"
+#include "screens/portfolio/PortfolioFormat.h"
 #include "screens/portfolio/PortfolioSectorPanel.h"
 #include "screens/portfolio/PortfolioSharedRun.h"
 #include "services/portfolio/PortfolioAnalyticsService.h"
+#include "services/portfolio/PortfolioPerformance.h"
 #include "services/portfolio/PortfolioService.h"
 #include "ui/charts/BarChart.h"
 #include "ui/charts/TimeSeriesChart.h"
@@ -44,8 +47,11 @@ namespace fincept::screens {
 
 /// A run that has not answered after this long shows "Timed out" + RETRY.
 static constexpr int kFfnTimeoutS = 120;
-/// Inputs of the run besides the holdings (in the view key): fixed today.
-static const char* const kFfnSignature = "ffn-1y";
+/// Inputs of the run that the view key does not hold: the period, and a risk-free rate the user has set.
+static QString ffn_signature(const portfolio::Portfolio& p) {
+    return QStringLiteral("ffn-1y|") +
+           (p.risk_free_override ? QString::number(*p.risk_free_override, 'g', 8) : QString());
+}
 
 // ── Palette for multi-series charts ──────────────────────────────────────────
 // The theme's six series colours, then two more hues of the portfolio category
@@ -156,62 +162,37 @@ static ui::TimeSeriesChart* ffn_time_chart(QWidget* parent, const QString& expor
     return chart;
 }
 
-// ── Benchmark stats ───────────────────────────────────────────────────────────
-// Computed natively from the benchmark daily closes routed in via
-// set_benchmark() (same 1-year series the perf-chart overlay uses). All values
-// are fractions. Sharpe here is (CAGR − rf) / vol, the same definition
-// ffn_analysis.py uses for the portfolio column, so the two are comparable.
-struct BenchStats {
-    bool valid = false;
-    double total_return = 0, cagr = 0, volatility = 0, sharpe = 0, max_drawdown = 0;
+// ── Figures of the book and of its benchmark ──────────────────────────────────
+/// Fractions; what could not be computed is absent. The run's `book` and `benchmark` blocks cover
+/// the same days and follow one definition (level_stats() in ffn_analysis.py), so only those two are
+/// ever set against each other.
+struct FfnStats {
+    std::optional<double> total_return, cagr, volatility, sharpe, max_drawdown;
 };
 
-static BenchStats compute_bench_stats(const QVector<double>& closes, double rf_rate) {
-    BenchStats s;
-    if (closes.size() < 3 || closes.first() <= 0.0 || closes.last() <= 0.0)
-        return s;
+static FfnStats ffn_stats(const QJsonObject& block) {
+    const auto figure = [&block](const char* key) -> std::optional<double> {
+        const QJsonValue v = block.value(QLatin1String(key));
+        return v.isDouble() ? std::optional<double>(v.toDouble()) : std::nullopt;
+    };
+    return {figure("total_return"), figure("cagr"), figure("volatility"), figure("sharpe"), figure("max_drawdown")};
+}
 
-    const int n = closes.size() - 1; // daily return periods
-    s.total_return = closes.last() / closes.first() - 1.0;
-    s.cagr = std::pow(closes.last() / closes.first(), 252.0 / n) - 1.0;
-
-    // Annualized volatility from daily simple returns (sample stdev × √252)
-    QVector<double> rets;
-    rets.reserve(n);
-    double mean = 0;
-    for (int i = 1; i < closes.size(); ++i) {
-        if (closes[i - 1] <= 0.0)
-            continue;
-        const double r = closes[i] / closes[i - 1] - 1.0;
-        rets.append(r);
-        mean += r;
-    }
-    if (rets.size() < 2)
-        return s;
-    mean /= rets.size();
-    double var = 0;
-    for (double r : rets)
-        var += (r - mean) * (r - mean);
-    var /= (rets.size() - 1);
-    s.volatility = std::sqrt(var) * std::sqrt(252.0);
-
-    s.sharpe = s.volatility > 1e-9 ? (s.cagr - rf_rate) / s.volatility : 0.0;
-
-    // Max drawdown: worst peak-to-trough decline
-    double peak = closes.first();
-    for (double c : closes) {
-        peak = std::max(peak, c);
-        if (peak > 0.0)
-            s.max_drawdown = std::min(s.max_drawdown, c / peak - 1.0);
-    }
-
-    s.valid = true;
-    return s;
+/// "--" when absent.
+static QString ffn_opt_pct(const std::optional<double>& v) {
+    return v ? ffn_pct_str(*v) : QStringLiteral("--");
+}
+static QString ffn_opt_upct(const std::optional<double>& v) {
+    return v ? ffn_upct_str(*v) : QStringLiteral("--");
+}
+static QString ffn_opt_number(const std::optional<double>& v) {
+    return v ? fmt(*v) : QStringLiteral("--");
 }
 
 // ── Constructor / build_ui ────────────────────────────────────────────────────
 
 PortfolioFFNView::PortfolioFFNView(QWidget* parent) : QWidget(parent) {
+    benchmark_symbol_ = services::PortfolioService::default_benchmark_for_currency(ui::formatting::display_currency());
     build_ui();
     connect(&ui::ThemeManager::instance(), &ui::ThemeManager::appearance_settled, this,
             &PortfolioFFNView::on_appearance_settled);
@@ -459,6 +440,10 @@ void PortfolioFFNView::build_ui() {
             make_table(w, 5, {tr("STRATEGY"), tr("TOTAL RETURN"), tr("VOLATILITY"), tr("SHARPE"), tr("MAX DRAWDOWN")});
         opt_stats_table_->setColumnWidth(0, 120);
         vl->addWidget(opt_stats_table_);
+        opt_note_ = new QLabel(optimization_note_text(), w);
+        opt_note_->setWordWrap(true);
+        opt_note_->setStyleSheet(benchmark_info_label_->styleSheet());
+        vl->addWidget(opt_note_);
         vl->addStretch();
 
         scroll->setWidget(w);
@@ -532,7 +517,7 @@ PortfolioFFNView::ResultTab& PortfolioFFNView::new_tab(ResultTab& tab, QWidget* 
     ui::AutoLoadPane* pane = tab.pane;
     pane->skeleton()->set_shape(static_cast<ui::LoadingSkeleton::Shape>(shape));
     pane->set_loading_text(tr("Downloading 1 year of prices…"));
-    pane->set_cache_key(QStringLiteral("portfolio/ffn"), kPortfolioResultTtlDays);
+    pane->set_cache_key(QStringLiteral("portfolio/ffn/v2"), kPortfolioResultTtlDays);
     pane->set_persist_limit(1024 * 1024); // per-symbol stats + rebased / drawdown / rolling series (~480 KB)
     pane->set_max_age(kPortfolioScriptMaxAgeS);
     pane->set_timeout(kFfnTimeoutS);
@@ -620,11 +605,37 @@ void PortfolioFFNView::rerender_if_stale(ResultTab& tab) {
     }
 }
 
+QJsonObject PortfolioFFNView::benchmark_result() const {
+    const ui::AutoLoadPane* pane = benchmark_tab_.pane;
+    return pane && pane->has_result() ? pane->payload().toObject() : QJsonObject();
+}
+
 QString PortfolioFFNView::benchmark_info_text() const {
-    return tr("Portfolio column: the CURRENT weights applied to 1-year daily price history (a back-test of today's "
-              "mix, not your realised performance).\nBenchmark: %1, 1-year daily closes. "
-              "Sharpe = (CAGR − risk-free %2%) / volatility.")
-        .arg(benchmark_symbol_, ui::formatting::number(risk_free_rate_ * 100.0, 2));
+    QStringList lines{
+        tr("Portfolio column: the CURRENT weights applied to the last year's daily prices (a back-test of "
+           "today's mix, not your realised performance).")};
+    const QJsonObject meta = benchmark_result().value(QStringLiteral("meta")).toObject();
+    if (!meta.isEmpty()) {
+        const double rate = meta.value(QStringLiteral("risk_free_rate")).toDouble();
+        lines << tr("Both columns cover %1 to %2 and follow the same rules. Sharpe = average daily return above the "
+                    "risk-free rate, divided by the daily volatility, for a year.")
+                     .arg(pfmt::date(meta.value(QStringLiteral("start")).toString()),
+                          pfmt::date(meta.value(QStringLiteral("end")).toString()));
+        lines << (meta.value(QStringLiteral("risk_free_known")).toBool()
+                      ? tr("Risk-free rate: %1 a year.").arg(ffn_upct_str(rate))
+                      : tr("No risk-free rate is known for this currency: 0% is used. You can set one in the portfolio "
+                           "settings."));
+        for (const QJsonValue& w : meta.value(QStringLiteral("warnings")).toArray())
+            lines << i18n::message_text(w.toString());
+    }
+    return lines.join(QLatin1Char('\n'));
+}
+
+QString PortfolioFFNView::optimization_note_text() const {
+    return tr(
+        "A look back, not a forecast: the ERC and inverse-volatility weights are computed from the same year that "
+        "measures them here, and today's weights already contain that year's price moves. Only EQUAL could have been "
+        "chosen beforehand.");
 }
 
 // ── set_data ──────────────────────────────────────────────────────────────────
@@ -640,11 +651,15 @@ void PortfolioFFNView::set_data(const portfolio::PortfolioSummary& summary, cons
     run_btn_->setToolTip(has_holdings ? QString() : tr("Add a position first"));
     set_empty_book(!has_holdings);
 
+    benchmark_symbol_ = services::PortfolioService::benchmark_for(summary_.portfolio);
+
     // Results are kept per portfolio and holdings: a switch or a trade selects
     // another remembered result (or runs ffn once for it); a price tick keeps the
     // key, so nothing re-runs before the result's max age.
     if (has_holdings)
-        shared_->set_view(portfolio_run_key(summary_), QString::fromLatin1(kFfnSignature));
+        shared_->set_view(portfolio_run_key(summary_), ffn_signature(summary_.portfolio));
+    update_bench_strip();
+    benchmark_info_label_->setText(benchmark_info_text());
 
     // The OVERVIEW carries live rows of the book (value, cost, P&L): they follow every refresh.
     if (overview_tab_.pane->has_result()) {
@@ -653,22 +668,9 @@ void PortfolioFFNView::set_data(const portfolio::PortfolioSummary& summary, cons
     }
 }
 
-void PortfolioFFNView::set_benchmark(const QString& symbol, const QVector<double>& closes, double risk_free_rate) {
-    benchmark_closes_ = closes;
-    if (!symbol.isEmpty())
-        benchmark_symbol_ = symbol;
-    if (std::isfinite(risk_free_rate))
-        risk_free_rate_ = risk_free_rate;
-    if (benchmark_info_label_)
-        benchmark_info_label_->setText(benchmark_info_text());
+void PortfolioFFNView::set_benchmark(const portfolio::MarketAnalytics& analytics) {
+    analytics_ = analytics;
     update_bench_strip();
-    // Refresh the result tabs that compare with the benchmark.
-    for (ResultTab* t : {&overview_tab_, &benchmark_tab_}) {
-        if (t->pane->has_result() && t->render) {
-            ffn_data_ = t->pane->payload().toObject();
-            t->render();
-        }
-    }
 }
 
 // ── update_bench_strip ────────────────────────────────────────────────────────
@@ -676,23 +678,42 @@ void PortfolioFFNView::set_benchmark(const QString& symbol, const QVector<double
 void PortfolioFFNView::update_bench_strip() {
     if (!bench_kpis_)
         return;
-    const BenchStats b = compute_bench_stats(benchmark_closes_, risk_free_rate_);
+    const QJsonObject run = benchmark_result();
+    const QJsonObject block = run.value(QStringLiteral("benchmark")).toObject();
+    const QJsonObject meta = run.value(QStringLiteral("meta")).toObject();
+    FfnStats b = ffn_stats(block);
+    QString sub;
+    const auto period = [](const QString& symbol, const QDate& from, const QDate& to) {
+        return QStringLiteral("%1 · %2 – %3")
+            .arg(symbol, pfmt::date(from, ui::formatting::DateStyle::Short),
+                 pfmt::date(to, ui::formatting::DateStyle::Short));
+    };
+    if (b.total_return) {
+        sub = period(block.value(QStringLiteral("symbol")).toString(),
+                     pfmt::iso_date(meta.value(QStringLiteral("start")).toString()),
+                     pfmt::iso_date(meta.value(QStringLiteral("end")).toString()));
+    } else if (has_data_ && analytics_.portfolio_id == summary_.portfolio.id && !analytics_.benchmark_dates.isEmpty()) {
+        // No run yet: the last year of the levels the screen already holds, by the same definitions.
+        const double rate = services::PortfolioService::instance().risk_free_for(summary_.portfolio).rate;
+        if (const auto s =
+                portfolio::level_stats(analytics_.benchmark_dates, analytics_.benchmark_closes,
+                                       QDate::currentDate().addYears(-1), rate, analytics_.periods_per_year)) {
+            b = {s->total_return, s->cagr, s->volatility, s->sharpe, s->max_drawdown};
+            sub = period(analytics_.benchmark, s->start, s->end);
+        }
+    }
+    if (sub.isEmpty())
+        sub = tr("%1 · history arrives with the risk data").arg(benchmark_symbol_);
     struct T {
         const char* key;
         QString value;
         std::optional<double> signed_value;
     };
     const T tiles[] = {
-        {"total", b.valid ? ffn_pct_str(b.total_return) : QStringLiteral("--"),
-         b.valid ? std::optional<double>(b.total_return) : std::nullopt},
-        {"cagr", b.valid ? ffn_pct_str(b.cagr) : QStringLiteral("--"), b.valid ? std::optional<double>(b.cagr) : std::nullopt},
-        {"vol", b.valid ? ffn_upct_str(b.volatility) : QStringLiteral("--"), std::nullopt},
-        {"sharpe", b.valid ? fmt(b.sharpe) : QStringLiteral("--"), std::nullopt},
-        {"dd", b.valid ? ffn_pct_str(b.max_drawdown) : QStringLiteral("--"),
-         b.valid ? std::optional<double>(b.max_drawdown) : std::nullopt},
+        {"total", ffn_opt_pct(b.total_return), b.total_return}, {"cagr", ffn_opt_pct(b.cagr), b.cagr},
+        {"vol", ffn_opt_upct(b.volatility), std::nullopt},      {"sharpe", ffn_opt_number(b.sharpe), std::nullopt},
+        {"dd", ffn_opt_pct(b.max_drawdown), b.max_drawdown},
     };
-    const QString sub = b.valid ? tr("%1 · 1 year").arg(benchmark_symbol_)
-                                : tr("%1 · history arrives with the risk data").arg(benchmark_symbol_);
     for (const auto& t : tiles) {
         if (ui::StatTile* tile = bench_kpis_->tile(QLatin1String(t.key))) {
             tile->set_value(t.value);
@@ -708,12 +729,9 @@ void PortfolioFFNView::update_overview() {
     if (!overview_table_ || !overview_kpis_)
         return;
 
-    // Portfolio-level return/vol/Sharpe/drawdown come ONLY from the optimiser's
-    // "current" block (a real weighted return series). The old fallback summed
-    // per-symbol weighted vols, Sharpes and drawdowns — none of which are linear
-    // in the weights — and summed every holding's up/down day counts into
-    // meaningless totals.
-    std::optional<double> total_ann_ret, total_ann_vol, total_sharpe, total_max_dd;
+    // Portfolio-level return/vol/Sharpe/drawdown come ONLY from the run's `book` block
+    // (a real weighted return series): volatilities, Sharpes and drawdowns of the holdings
+    // are not linear in the weights and must not be summed.
     double total_best_day = 0, total_worst_day = 0;
     QString best_sym, worst_sym;
     double best_ret = -1e9, worst_ret = 1e9;
@@ -734,39 +752,35 @@ void PortfolioFFNView::update_overview() {
             worst_sym = h.symbol;
         }
     }
-    const auto cur_stats = ffn_data_["optimization"].toObject()["stats"].toObject()["current"].toObject();
-    auto num = [&cur_stats](const char* k) -> std::optional<double> {
-        const QJsonValue v = cur_stats.value(QLatin1String(k));
-        return v.isDouble() ? std::optional<double>(v.toDouble()) : std::nullopt;
-    };
-    total_ann_ret = num("cagr");
-    total_ann_vol = num("volatility");
-    total_sharpe = num("sharpe");
-    total_max_dd = num("max_drawdown");
 
-    // ── Headline tiles, each against the benchmark ────────────────────────────
-    const BenchStats bench = compute_bench_stats(benchmark_closes_, risk_free_rate_);
+    // ── Headline tiles, each against the benchmark over the same days ─────────
+    const FfnStats book = ffn_stats(ffn_data_["book"].toObject());
+    const QJsonObject bench_block = ffn_data_["benchmark"].toObject();
+    const FfnStats bench = ffn_stats(bench_block);
+    const QString bench_name = bench_block.value(QStringLiteral("symbol")).toString();
     const QString vs = tr("1Y, current weights");
     auto fill = [&](const char* key, const std::optional<double>& v, const QString& text, bool signed_tone,
-                    double bench_value, bool as_points) {
+                    const std::optional<double>& against, bool as_points) {
         ui::StatTile* t = overview_kpis_->tile(QLatin1String(key));
         if (!t)
             return;
-        t->set_value(v ? text : QStringLiteral("--"));
+        t->set_value(text);
         t->set_tone(signed_tone ? ffn_tone(v) : ui::StatTile::Tone::Neutral);
         t->set_sub_label(vs);
-        if (v && bench.valid) {
-            const double diff = as_points ? (*v - bench_value) * 100.0 : *v - bench_value;
+        if (v && against) {
+            const double diff = as_points ? (*v - *against) * 100.0 : *v - *against;
             const QString d = as_points ? ui::formatting::pp(diff, 1) : ui::formatting::signed_number(diff, 2);
-            t->set_delta(diff, tr("%1 vs %2").arg(d, benchmark_symbol_));
+            t->set_delta(diff, tr("%1 vs %2").arg(d, bench_name));
         } else {
             t->clear_delta();
         }
     };
-    fill("ret", total_ann_ret, total_ann_ret ? ffn_pct_str(*total_ann_ret) : QString(), true, bench.cagr, true);
-    fill("vol", total_ann_vol, total_ann_vol ? ffn_upct_str(*total_ann_vol) : QString(), false, bench.volatility, true);
-    fill("sharpe", total_sharpe, total_sharpe ? fmt(*total_sharpe) : QString(), false, bench.sharpe, false);
-    fill("dd", total_max_dd, total_max_dd ? ffn_pct_str(*total_max_dd) : QString(), true, bench.max_drawdown, true);
+    fill("ret", book.cagr, ffn_opt_pct(book.cagr), true, bench.cagr, true);
+    fill("vol", book.volatility, ffn_opt_upct(book.volatility), false, bench.volatility, true);
+    fill("sharpe", book.sharpe, ffn_opt_number(book.sharpe), false, bench.sharpe, false);
+    fill("dd", book.max_drawdown, ffn_opt_pct(book.max_drawdown), true, bench.max_drawdown, true);
+    if (ui::StatTile* t = overview_kpis_->tile(QStringLiteral("ret")); t && !book.cagr && book.total_return)
+        t->set_sub_label(tr("%1 in total: too short to annualise").arg(ffn_pct_str(*book.total_return)));
 
     // ── The rest ──────────────────────────────────────────────────────────────
     const double pnl_pct = summary_.total_unrealized_pnl_percent;
@@ -789,7 +803,8 @@ void PortfolioFFNView::update_overview() {
         {tr("Holdings in Profit"), fmt(win_rate) + "%", neutral},
         {tr("Positions"), QString::number(summary_.total_positions), neutral},
         {tr("Total Value"), ui::formatting::money(summary_.total_market_value, currency_), neutral},
-        {tr("Cost Basis"), ui::formatting::money(summary_.total_cost_basis, currency_), neutral},
+        {pfmt::cost_at_spot_line(summary_).isEmpty() ? tr("Cost Basis") : tr("Cost Basis (at today's FX rates)"),
+         ui::formatting::money(summary_.total_cost_basis, currency_), neutral},
     };
 
     overview_table_->setUpdatesEnabled(false);
@@ -809,31 +824,23 @@ void PortfolioFFNView::update_overview() {
 void PortfolioFFNView::update_benchmark() {
     if (!benchmark_table_)
         return;
-    // Populate from optimization.stats.current which gives real portfolio perf.
-    const auto cur_stats = ffn_data_["optimization"].toObject()["stats"].toObject()["current"].toObject();
-
-    // Benchmark column — "--" until set_benchmark() has delivered closes.
-    const BenchStats bench = compute_bench_stats(benchmark_closes_, risk_free_rate_);
-    const QStringList bench_vals =
-        bench.valid ? QStringList{ffn_pct_str(bench.total_return), ffn_pct_str(bench.cagr), ffn_upct_str(bench.volatility),
-                                  fmt(bench.sharpe), ffn_pct_str(bench.max_drawdown)}
-                    : QStringList{"--", "--", "--", "--", "--"};
-
-    auto cell = [&cur_stats](const char* k, int kind) {
-        const QJsonValue v = cur_stats.value(QLatin1String(k));
-        if (!v.isDouble())
-            return QStringLiteral("--");
-        return kind == 0 ? ffn_pct_str(v.toDouble()) : kind == 1 ? ffn_upct_str(v.toDouble()) : fmt(v.toDouble());
-    };
+    // Both columns come from the run: the same days, the same definitions.
+    const FfnStats book = ffn_stats(ffn_data_["book"].toObject());
+    const FfnStats bench = ffn_stats(ffn_data_["benchmark"].toObject());
     struct BRow {
         QString metric;
         QString portfolio;
+        QString benchmark;
     };
     const QVector<BRow> rows = {
-        {tr("Total Return"), cell("total_return", 0)}, {tr("CAGR"), cell("cagr", 0)},
-        {tr("Volatility"), cell("volatility", 1)},     {tr("Sharpe Ratio"), cell("sharpe", 2)},
-        {tr("Max Drawdown"), cell("max_drawdown", 0)},
+        {tr("Total Return"), ffn_opt_pct(book.total_return), ffn_opt_pct(bench.total_return)},
+        {tr("CAGR"), ffn_opt_pct(book.cagr), ffn_opt_pct(bench.cagr)},
+        {tr("Volatility"), ffn_opt_upct(book.volatility), ffn_opt_upct(bench.volatility)},
+        {tr("Sharpe Ratio"), ffn_opt_number(book.sharpe), ffn_opt_number(bench.sharpe)},
+        {tr("Max Drawdown"), ffn_opt_pct(book.max_drawdown), ffn_opt_pct(bench.max_drawdown)},
     };
+    update_bench_strip();
+    benchmark_info_label_->setText(benchmark_info_text());
 
     benchmark_table_->setHorizontalHeaderLabels({tr("METRIC"), tr("PORTFOLIO"), tr("BENCHMARK (%1)").arg(benchmark_symbol_)});
     benchmark_table_->setUpdatesEnabled(false);
@@ -847,8 +854,8 @@ void PortfolioFFNView::update_benchmark() {
             r, 1, ffn_make_item(row.portfolio, Qt::AlignRight | Qt::AlignVCenter, QColor(ui::colors::TEXT_PRIMARY())));
         benchmark_table_->setItem(
             r, 2,
-            ffn_make_item(bench_vals.value(r, QStringLiteral("--")), Qt::AlignRight | Qt::AlignVCenter,
-                      QColor(bench.valid ? ui::colors::TEXT_PRIMARY() : ui::colors::TEXT_TERTIARY())));
+            ffn_make_item(row.benchmark, Qt::AlignRight | Qt::AlignVCenter,
+                          QColor(bench.total_return ? ui::colors::TEXT_PRIMARY() : ui::colors::TEXT_TERTIARY())));
     }
     benchmark_table_->setUpdatesEnabled(true);
 }
@@ -1099,12 +1106,13 @@ void PortfolioFFNView::launch_ffn(quint64 run_id) {
         shared_->fail(run_id, tr("No position can be valued yet — there is nothing to analyse."));
         return;
     }
-    // Same base currency, quoted currencies, benchmark calendar as the other analytics.
+    // Same base currency, quoted currencies, benchmark calendar and risk-free rate (when one is known)
+    // as the other analytics.
     const QJsonObject context = services::PortfolioService::instance().analytics_context(summary_);
 
     QPointer<PortfolioFFNView> self = this;
     const services::AnalyticsRequest req = PortfolioAnalyticsService::instance().run_ffn(
-        symbols, weights_obj, risk_free_rate_,
+        symbols, weights_obj, std::numeric_limits<double>::quiet_NaN(),
         [self, run_id](const AnalyticsResult& r) {
             if (!self)
                 return;
@@ -1124,8 +1132,8 @@ void PortfolioFFNView::launch_ffn(quint64 run_id) {
                     }
 
                     // Count only per-symbol keys (exclude the section keys)
-                    static const QStringList k_section_keys = {"rebased", "drawdown_series", "rolling_corr",
-                                                               "optimization", "meta", "error"};
+                    static const QStringList k_section_keys = {"rebased",   "drawdown_series", "rolling_corr", "book",
+                                                               "benchmark", "optimization",    "meta",         "error"};
                     int sym_count = 0;
                     for (const auto& k : r.data.keys())
                         if (!k_section_keys.contains(k))
@@ -1180,6 +1188,8 @@ void PortfolioFFNView::retranslateUi() {
         stats_hdr_->setText(tr("STRATEGY PERFORMANCE STATS"));
     if (benchmark_info_label_)
         benchmark_info_label_->setText(benchmark_info_text());
+    if (opt_note_)
+        opt_note_->setText(optimization_note_text());
 
     // Tabs were added in known order in build_ui(): OVERVIEW, BENCHMARK,
     // OPTIMISATION, REBASED, DRAWDOWNS, ROLLING.

@@ -4,53 +4,50 @@
 #include "core/events/EventBus.h"
 #include "core/keys/KeyConfigManager.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
+#include "core/session/ScreenStateManager.h"
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
 #include "screens/common/CommandRows.h"
 #include "screens/dashboard/canvas/AddWidgetDialog.h"
 #include "screens/dashboard/canvas/DashboardTemplates.h"
+#include "screens/dashboard/canvas/GridLayoutCodec.h"
 #include "screens/dashboard/canvas/TemplatePicker.h"
 #include "screens/dashboard/canvas/WidgetRegistry.h"
 #include "screens/dashboard/widgets/BaseWidget.h"
 #include "services/markets/MarketDataService.h"
-#include "services/notifications/NotificationService.h"
 #include "storage/repositories/SettingsRepository.h"
+#include "ui/notifications/NotificationService.h"
 #include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
 #include "ui/widgets/EmptyState.h"
 #include "ui/widgets/EnterprisePromo.h"
-#include "ui/widgets/NotifToast.h"
-
-#include "core/market/MarketProfile.h"
 
 #include <QAbstractButton>
 #include <QCoreApplication>
 #include <QCursor>
-#include <QDataStream>
-#include <QLocale>
+#include <QDateTime>
+#include <QEvent>
 #include <QFile>
 #include <QFileDialog>
-#include <QInputDialog>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QLineEdit>
-#include <QMenu>
-#include <QMessageBox>
-#include <QUuid>
-#include <QEvent>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QHideEvent>
-#include <QLabel>
-#include <QPushButton>
+#include <QInputDialog>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QKeySequence>
+#include <QLabel>
+#include <QLineEdit>
+#include <QLocale>
+#include <QMenu>
+#include <QMessageBox>
 #include <QPalette>
-#include <QPointer>
+#include <QPushButton>
+#include <QSaveFile>
 #include <QShortcut>
 #include <QShowEvent>
 #include <QVBoxLayout>
-#include <QtConcurrent/QtConcurrent>
 
 namespace {
 
@@ -192,12 +189,6 @@ DashboardScreen::DashboardScreen(QWidget* parent) : QWidget(parent) {
     status_bar_ = new DashboardStatusBar(this);
     vl->addWidget(status_bar_);
 
-    // ── In-app notification toast (overlay, not in layout) ────────────────────
-    notif_toast_ = new fincept::ui::NotifToast(this);
-    connect(&fincept::notifications::NotificationService::instance(),
-            &fincept::notifications::NotificationService::notification_received, notif_toast_,
-            &fincept::ui::NotifToast::show_notification);
-
     // ── Debounced save timer (P3: not started in constructor) ──
     save_timer_ = new QTimer(this);
     save_timer_->setSingleShot(true);
@@ -220,6 +211,7 @@ DashboardScreen::DashboardScreen(QWidget* parent) : QWidget(parent) {
     auto toggle_pulse = [this]() {
         pulse_visible_ = !pulse_visible_;
         market_pulse_->setVisible(pulse_visible_);
+        save_timer_->start(); // part of the panel's state
     };
     auto open_add_widget = [this]() { open_add_widget_dialog(); };
 
@@ -229,7 +221,7 @@ DashboardScreen::DashboardScreen(QWidget* parent) : QWidget(parent) {
 
     connect(toolbar_, &DashboardToolBar::reset_layout_clicked, this, [this]() { open_template_picker(); });
 
-    connect(toolbar_, &DashboardToolBar::save_layout_clicked, this, &DashboardScreen::save_layout);
+    connect(toolbar_, &DashboardToolBar::save_layout_clicked, this, &DashboardScreen::on_save_clicked);
     connect(toolbar_, &DashboardToolBar::layouts_menu_requested, this, &DashboardScreen::show_layouts_menu);
 
     connect(toolbar_, &DashboardToolBar::refresh_clicked, this, &DashboardScreen::on_refresh_clicked);
@@ -249,18 +241,19 @@ DashboardScreen::DashboardScreen(QWidget* parent) : QWidget(parent) {
 
     // ── Keyboard shortcuts ────────────────────────────────────────────────────
     // The dashboard had zero keyboard affordances; every action needed a mouse
-    // trip to the toolbar. WindowShortcut scope so they fire while any child
-    // of the dashboard has focus, but not while another screen is active.
+    // trip to the toolbar. They work while the keyboard is in the dashboard. Bound to
+    // the whole window they cancelled the same keys of a screen beside it: with the
+    // spreadsheet next to the dashboard Ctrl+S saved neither.
     auto add_shortcut = [this](QKeySequence seq, auto&& handler) {
         auto* sc = new QShortcut(seq, this);
-        sc->setContext(Qt::WindowShortcut);
+        sc->setContext(Qt::WidgetWithChildrenShortcut);
         connect(sc, &QShortcut::activated, this, handler);
     };
     // No local F5 / Ctrl+P: those are the global Refresh and Screenshot actions in
     // the same window, and two window-scoped shortcuts on one key are ambiguous to
     // Qt, so neither fired. F5 still refreshes the dashboard — the frame's Refresh
     // action invokes the focused panel's on_refresh_clicked() slot.
-    add_shortcut(QKeySequence(QKeySequence::Save), [this]() { save_layout(); });
+    add_shortcut(QKeySequence(QKeySequence::Save), [this]() { on_save_clicked(); });
     add_shortcut(QKeySequence(Qt::CTRL | Qt::Key_N), open_add_widget);
 
     // Agents: the frame's Refresh key (F5 by default) runs on_refresh_clicked(), which also
@@ -407,10 +400,10 @@ void DashboardScreen::showEvent(QShowEvent* event) {
         }
     }
 
-    if (!layout_restored_) {
-        layout_restored_ = true;
-        restore_layout();
-    }
+    // On the next turn: the router shows a new screen first and hands it its saved state
+    // right after, in the same call.
+    if (!layout_loaded_)
+        QMetaObject::invokeMethod(this, &DashboardScreen::start_layout, Qt::QueuedConnection);
 }
 
 void DashboardScreen::hideEvent(QHideEvent* event) {
@@ -481,7 +474,7 @@ void DashboardScreen::rebuild_ticker_from_cache() {
         // TickerBar renders this value with a trailing "%", so it must be the
         // percent change — q.change is the absolute price move (e.g. +2.35 on a
         // 190 stock showed as "+2.35%" instead of "+1.25%").
-        entries.append({q.symbol, q.price, q.change_pct});
+        entries.append({q.symbol, q.price, q.change_pct, q.stale});
     }
     if (!entries.isEmpty())
         ticker_bar_->set_data(entries);
@@ -586,9 +579,7 @@ QWidget* DashboardScreen::build_enterprise_strip() {
     head->setObjectName("dashEntStripHead");
     hl->addWidget(head);
 
-    ent_strip_text_ = new QLabel(tr("— the private edition for funds and research desks: private datasets, "
-                                    "multi-agent research, SSO and SLA."),
-                                 strip);
+    ent_strip_text_ = new QLabel(ui::enterprise::pitch_line(), strip);
     ent_strip_text_->setObjectName("dashEntStripText");
     // Size hint ignored: the sentence must never impose a minimum width on the
     // dashboard panel (ADS splits). eventFilter() hides it when it won't fit.
@@ -625,269 +616,146 @@ QWidget* DashboardScreen::build_enterprise_strip() {
     return strip;
 }
 
-// ── Save / Restore layout via SettingsRepository ──────────────────────────────
+// ── Keeping the layout ────────────────────────────────────────────────────────
+//
+// A dashboard's tiles are part of its panel's state, so every window has its own. The
+// settings row holds the dashboard edited last in any window: what a window starts from
+// that has none of its own yet, and what is left when the panel state is gone.
 
 namespace {
-// Magic + version prefix for the serialized dashboard layout blob. Distinguishes
-// the current config-carrying format from the legacy one (which packed items
-// with no per-item config). `cols` (a small int) never collides with the magic,
-// so legacy blobs are still decoded (with empty per-item config).
-constexpr quint32 kDashLayoutMagic = 0xDA58A101u;
-// v2 appends the template id and the "pristine" flag after the items. A v1
-// reader stops after the items, so older builds still load a v2 blob.
-constexpr quint32 kDashLayoutVersion = 2;
-
-/// Dynamic-property guard: set when restore_layout() could not *read* the
-/// stored blob (as opposed to reading a genuinely absent/corrupt one). While
-/// it is set, save_layout() refuses to write, because the layout on screen is
-/// the built-in default rather than anything the user arranged — persisting it
-/// would replace their real dashboard. Cleared by the next successful load.
-constexpr const char* kDashLayoutLoadFailedProp = "fincept_dash_layout_load_failed";
-/// The read error behind kDashLayoutLoadFailedProp, for the skipped-save log line.
-constexpr const char* kDashLayoutLoadErrorProp = "fincept_dash_layout_load_error";
-/// SettingsRepository key of the current dashboard layout.
 constexpr const char* kDashLayoutKey = "dashboard_canvas_layout";
+constexpr const char* kDashNamedLayoutsKey = "dashboard.named_layouts";
+constexpr const char* kDashLayoutFileFormat = "fincept.dashboard.layout";
+
+/// Read the named layouts, let `change` edit them, store them again. Nothing is written when
+/// they cannot be read: that would erase the ones that are there.
+Result<void> dash_change_named_layouts(const std::function<void(QJsonObject&)>& change) {
+    auto& settings = fincept::SettingsRepository::instance();
+    const QString key = QString::fromLatin1(kDashNamedLayoutsKey);
+    const auto stored = settings.get(key);
+    if (stored.is_err())
+        return Result<void>::err(stored.error());
+    grid_codec::NamedLayouts named = grid_codec::parse_named(stored.value());
+    if (named.damaged) {
+        // The text there is not a set of layouts: keep it aside before it is replaced.
+        const QString aside = key + QStringLiteral(".damaged.") +
+                              QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyyMMdd-HHmmss"));
+        const auto kept = settings.set(aside, stored.value(), QStringLiteral("dashboard"));
+        if (kept.is_err())
+            return kept;
+        LOG_WARN("Dashboard", logf("The saved layouts are not readable, their text was kept aside", {{"key", aside}}));
+    }
+    change(named.all);
+    return settings.set(key, grid_codec::named_to_text(named.all), QStringLiteral("dashboard"));
+}
 } // namespace
+
+bool DashboardScreen::state_is_current() const {
+    return layout_read_error_.isEmpty() && (layout_loaded_ || start_layout_.has_value());
+}
+
+QVariantMap DashboardScreen::save_state() const {
+    QVariantMap state =
+        grid_codec::to_state(layout_loaded_ ? canvas_->current_layout() : start_layout_.value_or(GridLayout{}));
+    state.insert(QStringLiteral("pulse"), pulse_visible_);
+    return state;
+}
+
+void DashboardScreen::restore_state(const QVariantMap& state) {
+    if (const QVariant pulse = state.value(QStringLiteral("pulse")); pulse.isValid()) {
+        pulse_visible_ = pulse.toBool();
+        market_pulse_->setVisible(pulse_visible_);
+    }
+    const std::optional<GridLayout> layout = grid_codec::from_state(state);
+    if (!layout)
+        return; // nothing usable in it: start_layout() takes the dashboard edited last
+    if (!layout_loaded_) {
+        start_layout_ = layout;
+        return;
+    }
+    // A saved workspace layout brings its tiles back. Tiles that are there already stay.
+    if (layout_read_error_.isEmpty() && grid_codec::to_json(*layout) == grid_codec::to_json(canvas_->current_layout()))
+        return;
+    layout_read_error_.clear(); // the user's own dashboard is on screen again
+    show_layout(*layout);
+    save_timer_->start();
+}
+
+void DashboardScreen::flush_pending_state() {
+    if (save_timer_->isActive())
+        save_layout();
+}
 
 void DashboardScreen::save_layout() {
     save_timer_->stop();
+    if (!state_is_current()) {
+        LOG_WARN("Dashboard", logf("Dashboard not stored, the one on screen stands in for one that could not be read",
+                                   {{"key", kDashLayoutKey}, {"error", layout_read_error_}}));
+        return;
+    }
+    ScreenStateManager::instance().notify_changed(this);
+    // An error is logged by the repository; the panel's own copy above does not depend on it.
+    (void)fincept::SettingsRepository::instance().set(QString::fromLatin1(kDashLayoutKey),
+                                                      grid_codec::to_blob(canvas_->current_layout()),
+                                                      QStringLiteral("dashboard"));
+}
 
-    if (property(kDashLayoutLoadFailedProp).toBool()) {
-        LOG_WARN("Dashboard", logf("Skipping layout save — the stored layout could not be read this session, so the "
-                                   "on-screen default must not overwrite it",
-                                   {{"key", kDashLayoutKey},
-                                    {"error", property(kDashLayoutLoadErrorProp).toString()}}));
+void DashboardScreen::on_save_clicked() {
+    if (!layout_read_error_.isEmpty()) {
+        fincept::ui::ToastService::instance().post(
+            fincept::ui::ToastService::Severity::Warning,
+            tr("Not saved: your saved dashboard could not be read, and saving now would replace it. Restart the "
+               "terminal to try again."),
+            QStringLiteral("dashboard"));
+        return;
+    }
+    save_layout();
+}
+
+void DashboardScreen::show_layout(const GridLayout& layout) {
+    // Tiles stream in one per event-loop turn (visible ones first) instead of blocking
+    // the UI thread for the whole dashboard.
+    canvas_->load_layout(layout, DashboardCanvas::TileBuild::Progressive);
+    sync_compact_button();
+}
+
+void DashboardScreen::start_layout() {
+    if (layout_loaded_)
+        return;
+    layout_loaded_ = true;
+    if (start_layout_) {
+        const GridLayout own = *start_layout_;
+        start_layout_.reset();
+        show_layout(own);
         return;
     }
 
-    GridLayout layout = canvas_->current_layout();
-
-    // Serialize: magic+version, cols, row_h, margin, item count, then each item
-    // (including its per-instance config — dropping it reverted every configured
-    // widget to defaults on restart).
-    QByteArray buf;
-    QDataStream stream(&buf, QIODevice::WriteOnly);
-    stream << kDashLayoutMagic << kDashLayoutVersion;
-    stream << layout.cols << layout.row_h << layout.margin;
-    stream << static_cast<int>(layout.items.size());
-    for (const auto& item : layout.items) {
-        stream << item.id << item.instance_id;
-        stream << item.cell.x << item.cell.y << item.cell.w << item.cell.h;
-        stream << item.cell.min_w << item.cell.min_h;
-        stream << QJsonDocument(item.config).toJson(QJsonDocument::Compact);
+    const auto stored = fincept::SettingsRepository::instance().get(QString::fromLatin1(kDashLayoutKey));
+    if (stored.is_err()) {
+        // Not "never saved": the dashboard is there and could not be read. The default is
+        // shown so the screen is usable, and nothing is stored over the real one.
+        layout_read_error_ = QString::fromStdString(stored.error());
+        LOG_ERROR("Dashboard", logf("The saved dashboard could not be read, a default stands in for it",
+                                    {{"key", kDashLayoutKey}, {"error", layout_read_error_}}));
+        build_default_layout();
+        fincept::ui::ToastService::instance().post(fincept::ui::ToastService::Severity::Warning,
+                                                   tr("Your saved dashboard could not be read, so a default is shown. "
+                                                      "Changes will not be saved this session — restart to retry."),
+                                                   QStringLiteral("dashboard"));
+        return;
     }
-    stream << layout.template_id << layout.pristine;
-
-    QString encoded = buf.toBase64();
-    (void)QtConcurrent::run(
-        [encoded]() { fincept::SettingsRepository::instance().set("dashboard_canvas_layout", encoded, "dashboard"); });
-}
-
-void DashboardScreen::restore_layout() {
-    QPointer<DashboardScreen> self = this;
-    (void)QtConcurrent::run([self]() {
-        auto result = fincept::SettingsRepository::instance().get("dashboard_canvas_layout");
-
-        QMetaObject::invokeMethod(
-            self,
-            [self, result]() {
-                if (!self)
-                    return;
-
-                if (result.is_err()) {
-                    LOG_ERROR("Dashboard",
-                              QString("settings read failed for 'dashboard_canvas_layout' — rendering the default "
-                                      "layout read-only, leaving the stored layout untouched: %1")
-                                  .arg(QString::fromStdString(result.error())));
-                    // Degrade read-only: the user still gets a usable dashboard,
-                    // but the layout_changed → save_timer_ → set() chain that
-                    // apply_template() is about to trigger is disarmed.
-                    self->setProperty(kDashLayoutLoadFailedProp, true);
-                    self->setProperty(kDashLayoutLoadErrorProp, QString::fromStdString(result.error()));
-                    self->build_default_layout();
-
-                    // Say so. Suppressing the write stops the saved layout being
-                    // destroyed, but on its own it just swaps one silent failure
-                    // for another: the user sees a default dashboard, rearranges
-                    // it, and none of it persists — with only a LOG_WARN to
-                    // explain why. Reuse the toast this screen already owns.
-                    if (self->notif_toast_) {
-                        fincept::notifications::NotificationRecord rec;
-                        rec.request.title = tr("Dashboard layout unavailable");
-                        rec.request.message = tr("Your saved layout could not be read, so a default is shown. "
-                                                 "Changes will not be saved this session — restart to retry.");
-                        rec.request.level = fincept::notifications::NotifLevel::Warning;
-                        self->notif_toast_->show_notification(rec);
-                    }
-                    return;
-                }
-
-                // The read succeeded, so anything below this point is a genuine
-                // "unset or corrupt" case where writing the default back is the
-                // correct behaviour.
-                self->setProperty(kDashLayoutLoadFailedProp, false);
-
-                if (result.value().isEmpty()) {
-                    self->build_default_layout();
-                    return;
-                }
-
-                QByteArray payload = QByteArray::fromBase64(result.value().toUtf8());
-                QDataStream stream(&payload, QIODevice::ReadOnly);
-
-                GridLayout layout;
-                int count = 0;
-                // Detect the format: a leading magic means the config-carrying
-                // blob; otherwise the 4 bytes we read were the legacy `cols`.
-                quint32 lead = 0;
-                stream >> lead;
-                const bool has_config = (lead == kDashLayoutMagic);
-                quint32 version = 0;
-                if (has_config) {
-                    stream >> version;
-                    stream >> layout.cols >> layout.row_h >> layout.margin >> count;
-                } else {
-                    layout.cols = static_cast<int>(lead);
-                    stream >> layout.row_h >> layout.margin >> count;
-                }
-
-                if (count <= 0 || count > 100) {
-                    self->build_default_layout();
-                    return;
-                }
-
-                // Clamp the grid geometry before anything downstream uses it.
-                // A truncated / corrupted blob previously produced items with
-                // cols == 0 or w == 0, which grid_to_rect() turns into
-                // zero-width tiles and compact_vertical() spins over.
-                layout.cols = qBound(1, layout.cols, 48);
-                layout.row_h = qBound(10, layout.row_h, 400);
-                layout.margin = qBound(0, layout.margin, 64);
-
-                for (int i = 0; i < count; ++i) {
-                    GridItem item;
-                    stream >> item.id >> item.instance_id;
-                    stream >> item.cell.x >> item.cell.y >> item.cell.w >> item.cell.h;
-                    stream >> item.cell.min_w >> item.cell.min_h;
-                    if (has_config) {
-                        QByteArray cfg_bytes;
-                        stream >> cfg_bytes;
-                        const auto doc = QJsonDocument::fromJson(cfg_bytes);
-                        if (doc.isObject())
-                            item.config = doc.object();
-                    }
-                    // Stop at the first short read rather than appending
-                    // default-constructed garbage for the remaining items.
-                    if (stream.status() != QDataStream::Ok)
-                        break;
-                    if (item.id.isEmpty() || item.instance_id.isEmpty())
-                        continue;
-                    item.cell.min_w = qBound(1, item.cell.min_w, layout.cols);
-                    item.cell.min_h = qBound(1, item.cell.min_h, 64);
-                    item.cell.w = qBound(item.cell.min_w, item.cell.w, layout.cols);
-                    item.cell.h = qBound(item.cell.min_h, item.cell.h, 64);
-                    item.cell.x = qBound(0, item.cell.x, layout.cols - item.cell.w);
-                    item.cell.y = qBound(0, item.cell.y, 999);
-                    layout.items.append(item);
-                }
-
-                if (layout.items.isEmpty()) {
-                    self->build_default_layout();
-                    return;
-                }
-                // v2: which template the layout came from, and whether it is
-                // still exactly that (or a saved named layout).
-                if (version >= 2 && stream.status() == QDataStream::Ok) {
-                    QString tid;
-                    bool pristine = false;
-                    stream >> tid >> pristine;
-                    if (stream.status() == QDataStream::Ok) {
-                        layout.template_id = tid.left(64);
-                        layout.pristine = pristine;
-                    }
-                }
-
-                // Tiles stream in one per event-loop turn (visible ones first)
-                // instead of blocking the UI thread for the whole dashboard.
-                self->canvas_->load_layout(layout, DashboardCanvas::TileBuild::Progressive);
-                self->sync_compact_button();
-            },
-            Qt::QueuedConnection);
-    });
+    if (const std::optional<GridLayout> last = grid_codec::from_blob(stored.value()))
+        show_layout(*last);
+    else
+        build_default_layout(); // never saved, or no tile in it
 }
 
 // ── Named layouts, export / import ────────────────────────────────────────────
 
-namespace {
-constexpr const char* kDashNamedLayoutsKey = "dashboard.named_layouts";
-constexpr const char* kDashLayoutFileFormat = "fincept.dashboard.layout";
-
-QJsonObject dash_layout_to_json(const GridLayout& l) {
-    QJsonArray items;
-    for (const auto& it : l.items)
-        items.append(QJsonObject{{"id", it.id},
-                                 {"instance_id", it.instance_id},
-                                 {"x", it.cell.x},
-                                 {"y", it.cell.y},
-                                 {"w", it.cell.w},
-                                 {"h", it.cell.h},
-                                 {"min_w", it.cell.min_w},
-                                 {"min_h", it.cell.min_h},
-                                 {"config", it.config}});
-    QJsonObject o{{"cols", l.cols}, {"row_h", l.row_h}, {"margin", l.margin}, {"items", items}};
-    if (!l.template_id.isEmpty())
-        o.insert("template", l.template_id);
-    return o;
-}
-
-/// Parse + clamp exactly like restore_layout(); unknown widget ids are dropped
-/// by the canvas. `fresh_ids`: give every tile a new instance id (imports).
-bool dash_layout_from_json(const QJsonObject& o, bool fresh_ids, GridLayout* out) {
-    GridLayout l;
-    l.cols = qBound(1, o.value("cols").toInt(12), 48);
-    l.row_h = qBound(10, o.value("row_h").toInt(60), 400);
-    l.margin = qBound(0, o.value("margin").toInt(4), 64);
-    l.template_id = o.value("template").toString().left(64);
-    for (const auto& v : o.value("items").toArray()) {
-        const QJsonObject j = v.toObject();
-        GridItem it;
-        it.id = j.value("id").toString();
-        it.instance_id = fresh_ids ? QUuid::createUuid().toString(QUuid::WithoutBraces) : j.value("instance_id").toString();
-        if (it.id.isEmpty() || it.instance_id.isEmpty())
-            continue;
-        it.cell.min_w = qBound(1, j.value("min_w").toInt(2), l.cols);
-        it.cell.min_h = qBound(1, j.value("min_h").toInt(3), 64);
-        it.cell.w = qBound(it.cell.min_w, j.value("w").toInt(4), l.cols);
-        it.cell.h = qBound(it.cell.min_h, j.value("h").toInt(4), 64);
-        it.cell.x = qBound(0, j.value("x").toInt(0), l.cols - it.cell.w);
-        it.cell.y = qBound(0, j.value("y").toInt(0), 999);
-        it.config = j.value("config").toObject();
-        l.items.append(it);
-        if (l.items.size() >= 100)
-            break;
-    }
-    if (l.items.isEmpty())
-        return false;
-    *out = l;
-    return true;
-}
-
-QJsonObject dash_read_named_layouts() {
-    const auto r = fincept::SettingsRepository::instance().get(QString::fromLatin1(kDashNamedLayoutsKey));
-    if (r.is_err() || r.value().isEmpty())
-        return {};
-    return QJsonDocument::fromJson(r.value().toUtf8()).object();
-}
-} // namespace
-
-bool DashboardScreen::save_named_layout(const QString& name) {
-    QJsonObject all = dash_read_named_layouts();
-    QJsonObject entry = dash_layout_to_json(canvas_->current_layout());
+bool DashboardScreen::store_named_layout(const QString& name) {
+    QJsonObject entry = grid_codec::to_json(canvas_->current_layout());
     entry.insert("saved_at", QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
-    all.insert(name, entry);
-    const auto w = fincept::SettingsRepository::instance().set(
-        QString::fromLatin1(kDashNamedLayoutsKey), QString::fromUtf8(QJsonDocument(all).toJson(QJsonDocument::Compact)),
-        "dashboard");
+    const auto w = dash_change_named_layouts([&](QJsonObject& all) { all.insert(name, entry); });
     if (w.is_err()) {
         LOG_WARN("Dashboard", QString("could not save named layout: %1").arg(QString::fromStdString(w.error())));
         QMessageBox::warning(this, tr("Save failed"),
@@ -898,6 +766,55 @@ bool DashboardScreen::save_named_layout(const QString& name) {
     canvas_->mark_saved();
     save_timer_->start();
     return true;
+}
+
+void DashboardScreen::save_named_layout(const QString& name, std::function<void()> then) {
+    const auto store = [this, name, then = std::move(then)]() {
+        if (store_named_layout(name) && then)
+            then();
+    };
+    const auto stored = fincept::SettingsRepository::instance().get(QString::fromLatin1(kDashNamedLayoutsKey));
+    if (stored.is_err() || !grid_codec::parse_named(stored.value()).all.contains(name)) {
+        store(); // reports a read error itself
+        return;
+    }
+    auto* box = new QMessageBox(QMessageBox::Question, tr("Replace the saved layout?"),
+                                tr("There is a saved layout named “%1” already. Replace it with the dashboard on "
+                                   "screen?")
+                                    .arg(name),
+                                QMessageBox::NoButton, this);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    auto* replace = box->addButton(tr("Replace"), QMessageBox::AcceptRole);
+    replace->setProperty("fincept_agent_risk", "destructive"); // the layout under that name is gone
+    box->setDefaultButton(box->addButton(QMessageBox::Cancel));
+    connect(box, &QMessageBox::buttonClicked, this, [replace, store](QAbstractButton* b) {
+        if (b == replace)
+            store();
+    });
+    box->open();
+}
+
+void DashboardScreen::delete_named_layout(const QString& name) {
+    auto* box = new QMessageBox(QMessageBox::Question, tr("Delete the saved layout?"),
+                                tr("Delete the saved layout “%1”? This cannot be undone. The dashboard on screen "
+                                   "stays as it is.")
+                                    .arg(name),
+                                QMessageBox::NoButton, this);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    auto* remove = box->addButton(tr("Delete"), QMessageBox::DestructiveRole);
+    remove->setProperty("fincept_agent_risk", "delete");
+    box->setDefaultButton(box->addButton(QMessageBox::Cancel));
+    connect(box, &QMessageBox::buttonClicked, this, [this, remove, name](QAbstractButton* b) {
+        if (b != remove)
+            return;
+        const auto w = dash_change_named_layouts([&](QJsonObject& all) { all.remove(name); });
+        if (w.is_err()) {
+            LOG_WARN("Dashboard", QString("could not delete named layout: %1").arg(QString::fromStdString(w.error())));
+            QMessageBox::warning(this, tr("Delete failed"),
+                                 tr("The layout could not be deleted: %1").arg(QString::fromStdString(w.error())));
+        }
+    });
+    box->open();
 }
 
 void DashboardScreen::prompt_layout_name(const QString& suggestion, std::function<void(const QString&)> on_name) {
@@ -941,10 +858,7 @@ void DashboardScreen::confirm_replace(const QString& what, std::function<void()>
         } else if (b == save_btn) {
             const QString suggestion =
                 tr("My layout %1").arg(QLocale().toString(QDateTime::currentDateTime(), QLocale::ShortFormat));
-            prompt_layout_name(suggestion, [this, replace](const QString& name) {
-                if (save_named_layout(name))
-                    replace();
-            });
+            prompt_layout_name(suggestion, [this, replace](const QString& name) { save_named_layout(name, replace); });
         }
         Q_UNUSED(box);
     });
@@ -969,26 +883,39 @@ void DashboardScreen::sync_compact_button() {
 void DashboardScreen::show_layouts_menu(QWidget* anchor) {
     auto* menu = new QMenu(this);
     menu->setAttribute(Qt::WA_DeleteOnClose);
-    const QJsonObject named = dash_read_named_layouts();
+    const auto stored = fincept::SettingsRepository::instance().get(QString::fromLatin1(kDashNamedLayoutsKey));
+    const grid_codec::NamedLayouts read =
+        stored.is_ok() ? grid_codec::parse_named(stored.value()) : grid_codec::NamedLayouts{};
+    const QJsonObject& named = read.all;
 
     connect(menu->addAction(tr("Save current layout as…")), &QAction::triggered, this, [this]() {
         QString suggestion = template_display_name_for(canvas_->template_id());
         prompt_layout_name(suggestion, [this](const QString& name) { save_named_layout(name); });
     });
 
+    if (stored.is_err() || read.damaged) {
+        // An unreadable list is not an empty one.
+        auto* note = menu->addAction(tr("Your saved layouts could not be read"));
+        note->setEnabled(false);
+        note->setToolTip(stored.is_err() ? QString::fromStdString(stored.error())
+                                         : tr("The stored text is damaged. It is kept when you save a layout."));
+        menu->setToolTipsVisible(true);
+    }
     if (!named.isEmpty()) {
         menu->addSection(tr("Switch to"));
         for (auto it = named.constBegin(); it != named.constEnd(); ++it) {
             const QString name = it.key();
             const QJsonObject entry = it.value().toObject();
             connect(menu->addAction(name), &QAction::triggered, this, [this, entry, name]() {
-                GridLayout l;
-                if (!dash_layout_from_json(entry, /*fresh_ids=*/false, &l))
+                std::optional<GridLayout> l = grid_codec::from_json(entry, grid_codec::TileIds::Keep);
+                if (!l) {
+                    QMessageBox::warning(this, tr("Layout not opened"),
+                                         tr("The saved layout “%1” holds no usable tile.").arg(name));
                     return;
-                confirm_replace(tr("Switching to “%1”").arg(name), [this, l]() mutable {
-                    l.pristine = true; // it is saved under its name
-                    canvas_->load_layout(l, DashboardCanvas::TileBuild::Progressive);
-                    sync_compact_button();
+                }
+                l->pristine = true; // it is saved under its name
+                confirm_replace(tr("Switching to “%1”").arg(name), [this, layout = *l]() {
+                    show_layout(layout);
                     save_timer_->start(); // it is now the current layout
                 });
             });
@@ -996,13 +923,7 @@ void DashboardScreen::show_layouts_menu(QWidget* anchor) {
         auto* del = menu->addMenu(tr("Delete saved layout"));
         for (auto it = named.constBegin(); it != named.constEnd(); ++it) {
             const QString name = it.key();
-            connect(del->addAction(name), &QAction::triggered, this, [name]() {
-                QJsonObject all = dash_read_named_layouts();
-                all.remove(name);
-                (void)fincept::SettingsRepository::instance().set(
-                    QString::fromLatin1(kDashNamedLayoutsKey),
-                    QString::fromUtf8(QJsonDocument(all).toJson(QJsonDocument::Compact)), "dashboard");
-            });
+            connect(del->addAction(name), &QAction::triggered, this, [this, name]() { delete_named_layout(name); });
             del->actions().constLast()->setProperty("fincept_agent_risk", "delete");
         }
     }
@@ -1017,12 +938,11 @@ void DashboardScreen::show_layouts_menu(QWidget* anchor) {
         QJsonObject doc{{"format", QString::fromLatin1(kDashLayoutFileFormat)},
                         {"version", 1},
                         {"region", core::market::MarketProfileStore::instance().current_id()},
-                        {"layout", dash_layout_to_json(canvas_->current_layout())}};
-        QFile f(path);
-        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
-            f.write(QJsonDocument(doc).toJson(QJsonDocument::Indented)) < 0) {
+                        {"layout", grid_codec::to_json(canvas_->current_layout())}};
+        const QByteArray text = QJsonDocument(doc).toJson(QJsonDocument::Indented);
+        QSaveFile f(path); // an existing file is replaced only by a complete one
+        if (!f.open(QIODevice::WriteOnly) || f.write(text) != text.size() || !f.commit())
             QMessageBox::warning(this, tr("Export failed"), tr("Could not write %1: %2").arg(path, f.errorString()));
-        }
     });
     connect(menu->addAction(tr("Import layout…")), &QAction::triggered, this, [this]() {
         const QString path = QFileDialog::getOpenFileName(this, tr("Import dashboard layout"), QString(),
@@ -1030,20 +950,21 @@ void DashboardScreen::show_layouts_menu(QWidget* anchor) {
         if (path.isEmpty())
             return;
         QFile f(path);
-        if (!f.open(QIODevice::ReadOnly) || f.size() > 4 * 1024 * 1024) {
+        if (!f.open(QIODevice::ReadOnly) || f.size() > 4LL * 1024 * 1024) {
             QMessageBox::warning(this, tr("Import failed"), tr("Could not read %1").arg(path));
             return;
         }
         const QJsonObject doc = QJsonDocument::fromJson(f.readAll()).object();
-        GridLayout l;
-        if (doc.value("format").toString() != QLatin1String(kDashLayoutFileFormat) ||
-            !dash_layout_from_json(doc.value("layout").toObject(), /*fresh_ids=*/true, &l)) {
+        const std::optional<GridLayout> l =
+            doc.value("format").toString() == QLatin1String(kDashLayoutFileFormat)
+                ? grid_codec::from_json(doc.value("layout").toObject(), grid_codec::TileIds::Fresh)
+                : std::nullopt;
+        if (!l) {
             QMessageBox::warning(this, tr("Import failed"), tr("%1 is not a Fincept dashboard layout.").arg(path));
             return;
         }
-        confirm_replace(tr("Importing the layout"), [this, l]() {
-            canvas_->load_layout(l, DashboardCanvas::TileBuild::Progressive);
-            sync_compact_button();
+        confirm_replace(tr("Importing the layout"), [this, layout = *l]() {
+            show_layout(layout);
             save_timer_->start(); // it is now the current layout
         });
     });

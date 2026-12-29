@@ -19,6 +19,13 @@ KEY_ENV = "POLYGON_API_KEY"
 
 session = fc.http_session()
 
+def _day(days_ago: int) -> str:
+    """The date that many days before today (UTC); a weekend goes back to the Friday."""
+    from datetime import datetime, timedelta, timezone
+
+    day = datetime.now(timezone.utc).date() - timedelta(days=days_ago)
+    return (day - timedelta(days=max(0, day.weekday() - 4))).isoformat()
+
 
 def _make_request(endpoint: str, params: Dict = None) -> Any:
     """GET `endpoint` (relative to /v2, or an absolute URL) with the API key."""
@@ -46,8 +53,9 @@ def _make_request_v3(endpoint: str, params: Dict = None) -> Any:
     return _make_request(f"https://api.polygon.io/v3/{endpoint}", params)
 
 
-def get_aggregates(ticker: str, multiplier: str = "1", timespan: str = "day", from_date: str = "2024-01-01", to_date: str = "2024-12-31") -> Any:
-    endpoint = f"aggs/ticker/{ticker.upper()}/range/{multiplier}/{timespan}/{from_date}/{to_date}"
+def get_aggregates(ticker: str, multiplier: str = "1", timespan: str = "day", from_date: str = "", to_date: str = "") -> Any:
+    span = f"{from_date or _day(365)}/{to_date or _day(0)}"
+    endpoint = f"aggs/ticker/{ticker.upper()}/range/{multiplier}/{timespan}/{span}"
     return _make_request(endpoint, {"adjusted": "true", "sort": "asc", "limit": 5000})
 
 
@@ -87,15 +95,15 @@ def main(args=None):
         ticker = args[1] if len(args) > 1 else "AAPL"
         multiplier = args[2] if len(args) > 2 else "1"
         timespan = args[3] if len(args) > 3 else "day"
-        from_date = args[4] if len(args) > 4 else "2024-01-01"
-        to_date = args[5] if len(args) > 5 else "2024-12-31"
+        from_date = args[4] if len(args) > 4 else _day(365)
+        to_date = args[5] if len(args) > 5 else _day(0)
         result = get_aggregates(ticker, multiplier, timespan, from_date, to_date)
     elif command == "daily":
         ticker = args[1] if len(args) > 1 else "AAPL"
-        date = args[2] if len(args) > 2 else "2024-01-02"
+        date = args[2] if len(args) > 2 else _day(1)
         result = get_daily_open_close(ticker, date)
     elif command == "grouped":
-        date = args[1] if len(args) > 1 else "2024-01-02"
+        date = args[1] if len(args) > 1 else _day(1)
         result = get_grouped_daily(date)
     elif command == "details":
         ticker = args[1] if len(args) > 1 else "AAPL"
@@ -104,7 +112,7 @@ def main(args=None):
         result = get_market_status()
     elif command == "crypto":
         ticker = args[1] if len(args) > 1 else "BTC-USD"
-        date = args[2] if len(args) > 2 else "2024-01-02"
+        date = args[2] if len(args) > 2 else _day(1)
         result = get_crypto_daily(ticker, date)
 
     print(json.dumps(result))

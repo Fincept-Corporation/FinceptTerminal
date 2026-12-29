@@ -46,6 +46,8 @@
   .tb-btn { background: transparent; border: 1px solid transparent; color: var(--text-secondary); font-family: var(--font-family); font-size: var(--fs-sm); padding: 2px 6px; cursor: pointer; border-radius: 2px; white-space: nowrap; }
   .tb-btn:hover { background: var(--hover); color: var(--text-primary); border-color: var(--border-med); }
   .tb-btn.active { background: var(--raised); color: var(--accent); border-color: var(--accent); }
+  .tb-btn:disabled { background: transparent; color: var(--text-dim); border-color: transparent; cursor: default; }
+  .tb-note { color: var(--text-secondary); font-size: var(--fs-sm); padding: 2px 4px; }
   #activeInds { display: flex; align-items: center; gap: 3px; flex-wrap: wrap; }
   .ind-chip { display: inline-flex; align-items: center; background: var(--raised); color: var(--accent); border: 1px solid var(--accent); border-radius: 2px; font-family: var(--font-family); font-size: var(--fs-sm); padding: 1px 2px 1px 7px; }
   .ind-x { background: transparent; border: none; color: var(--accent); font-family: var(--font-family); font-size: var(--fs-md); line-height: 1; cursor: pointer; padding: 0 4px; }
@@ -163,7 +165,7 @@
     <!-- Scale + navigation -->
     <div class="tb-group">
       <div class="tb-dropdown">
-        <button class="tb-btn" title="Y-axis scale">Scale ▾</button>
+        <button class="tb-btn" id="scaleBtn" title="Y-axis scale">Scale ▾</button>
         <div class="tb-dropdown-content">
           <button class="tb-btn" onclick="setScale('normal')">Normal</button>
           <button class="tb-btn" onclick="setScale('percentage')">Percentage</button>
@@ -176,11 +178,13 @@
 
     <!-- Utilities -->
     <div class="tb-group">
+      <button class="tb-btn" id="removeDrawingBtn" onclick="removeSelectedDrawing()" disabled>Remove Drawing</button>
       <button class="tb-btn" onclick="removeAllOverlays()" title="Clear drawings">Clear Draw</button>
       <button class="tb-btn" onclick="removeAllIndicators()" title="Clear indicators">Clear Ind</button>
-      <button class="tb-btn" onclick="chart.zoomAtCoordinate(0.8)" title="Zoom In">+</button>
-      <button class="tb-btn" onclick="chart.zoomAtCoordinate(1.2)" title="Zoom Out">−</button>
+      <button class="tb-btn" onclick="chart.zoomAtCoordinate(1.25)" title="Zoom In">+</button>
+      <button class="tb-btn" onclick="chart.zoomAtCoordinate(0.8)" title="Zoom Out">−</button>
     </div>
+    <span class="tb-note" id="drawingNote"></span>
   </div>
 
   <div id="chart"></div>
@@ -336,9 +340,21 @@
     root.setProperty('--fs-md', Math.max(11, (t.fontPx || 14) - 1) + 'px');
   }
 
+  // Length of the loaded bars in seconds (0 = not said).
+  var barSeconds = 0;
+  function dayBars() { return barSeconds >= 86400; }
+
   var chart;
   try {
-    chart = klinecharts.init('chart', { styles: buildStyles(themeFromCss()) });
+    chart = klinecharts.init('chart', {
+      styles: buildStyles(themeFromCss()),
+      customApi: {
+        // A bar of a day or longer has a date and no time of day.
+        formatDate: function(format, timestamp, pattern) {
+          return klinecharts.utils.formatDate(format, timestamp, dayBars() ? pattern.replace(' HH:mm', '') : pattern);
+        }
+      }
+    });
     chart.setStyles({ candle: { type: 'candle_solid' } });
     window.chart = chart;
     // The time zone and price precision are set by the host (system time zone
@@ -359,34 +375,94 @@
     } catch (e) { log('theme err: ' + e.message); }
   };
 
-  // Host API: price / volume decimal places.
+  // Host API: price / volume decimal places. setStyles redraws: the precision alone does not.
   window.setPrecision = function(price, volume) {
-    try { chart.setPriceVolumePrecision(price, volume); } catch (e) { log('precision err: ' + e.message); }
+    try {
+      chart.setPriceVolumePrecision(price, volume);
+      chart.setStyles({});
+    } catch (e) { log('precision err: ' + e.message); }
   };
 
-  // VWAP — volume-weighted average price, intraday (resets each session/day).
+  // Host API: the page's own sentences in the user's language (see KLineChartWidget::page_texts_js).
+  var texts = {
+    removeDrawing: 'Remove Drawing',
+    removeDrawingTip: 'Remove the selected drawing (Delete). Click a drawing to select it.',
+    clearDrawings: 'Remove all drawings shown on this chart (%1)?',
+    annotationText: 'Text of the annotation:',
+    indicatorNumbers: 'Parameters for %1 (comma-separated):',
+    params: '%1 takes numbers above zero, separated by commas.',
+    paramCount: '%1 takes numbers above zero, separated by commas, as many as before: %2.'
+  };
+  window.setTexts = function(t) {
+    Object.keys(t || {}).forEach(function(k) { if (t[k]) texts[k] = t[k]; });
+    var b = document.getElementById('removeDrawingBtn');
+    b.textContent = texts.removeDrawing;
+    b.title = texts.removeDrawingTip;
+  };
+
+  // VWAP — volume-weighted average price since the start of the trading session.
   // A staple for execution desks/PMS; KLineChart has no built-in VWAP, so we
-  // register a custom price-series overlay.
+  // register a custom price-series overlay. The host numbers the session of every
+  // intraday bar (`session`): sessions do not follow the UTC day, which stands in
+  // only where the market is unknown. Bars of a day or longer have no VWAP, and
+  // without volume there is none to show.
   try {
     klinecharts.registerIndicator({
       name: 'VWAP', shortName: 'VWAP', series: 'price', precision: 2,
       figures: [{ key: 'vwap', title: 'VWAP: ', type: 'line' }],
       calc: function(dataList) {
-        var out = [], cumPV = 0, cumV = 0, curDay = null;
+        var out = [], cumPV = 0, cumV = 0, current = null;
         for (var i = 0; i < dataList.length; i++) {
           var k = dataList[i];
-          var dt = new Date(k.timestamp);
-          var day = dt.getUTCFullYear() + '-' + dt.getUTCMonth() + '-' + dt.getUTCDate();
-          if (day !== curDay) { cumPV = 0; cumV = 0; curDay = day; }
+          var session = k.session != null ? k.session : Math.floor(k.timestamp / 86400000);
+          if (session !== current) { cumPV = 0; cumV = 0; current = session; }
           var v = k.volume || 0;
           cumPV += ((k.high + k.low + k.close) / 3) * v;
           cumV += v;
-          out.push({ vwap: cumV > 0 ? cumPV / cumV : k.close });
+          out.push(!dayBars() && cumV > 0 ? { vwap: cumPV / cumV } : {});
         }
         return out;
       }
     });
   } catch (e) { log('vwap reg err: ' + e.message); }
+
+  // The library can paint these figures but has no such drawing tools.
+  function registerShape(name, totalStep, figure) {
+    klinecharts.registerOverlay({
+      name: name, totalStep: totalStep,
+      needDefaultPointFigure: true, needDefaultXAxisFigure: true, needDefaultYAxisFigure: true,
+      createPointFigures: function(p) {
+        if (p.coordinates.length < 2) return [];
+        var f = figure(p.coordinates);
+        f.styles = { style: 'stroke_fill' };
+        return [f];
+      }
+    });
+  }
+  try {
+    registerShape('rect', 3, function(c) {
+      return { type: 'rect', attrs: { x: Math.min(c[0].x, c[1].x), y: Math.min(c[0].y, c[1].y),
+                                      width: Math.abs(c[1].x - c[0].x), height: Math.abs(c[1].y - c[0].y) } };
+    });
+    registerShape('circle', 3, function(c) {
+      var dx = c[1].x - c[0].x, dy = c[1].y - c[0].y;
+      return { type: 'circle', attrs: { x: c[0].x, y: c[0].y, r: Math.sqrt(dx * dx + dy * dy) } };
+    });
+    registerShape('triangle', 4, function(c) { return { type: 'polygon', attrs: { coordinates: c } }; });
+  } catch (e) { log('shape reg err: ' + e.message); }
+
+  // ── What the user changed, for the host ──────────────────────────────────
+  // The host keeps the chart's settings and the drawings over a restart. It hears of a
+  // change through the page's title and then asks for chartState().
+  var revision = 0;      // counts the changes
+  var unseen = false;    // a change the host has not asked for yet
+  var applying = false;  // the host is putting its own state in place
+  function changed() {
+    if (applying) return;
+    unseen = true;
+    revision += 1;
+    document.title = 'KLineChart #' + revision;
+  }
 
   window.addEventListener('resize', function() { chart.resize(); });
 
@@ -394,8 +470,14 @@
   window.setTimezone = function(tz) { try { chart.setTimezone(tz); } catch (e) {} };
 
   // Y-axis scale: 'normal' | 'percentage' | 'log'.
+  var SCALES = { normal: 'Scale', percentage: 'Scale %', log: 'Scale log' };
+  var scaleType = 'normal';
   window.setScale = function(type) {
-    try { chart.setStyles({ yAxis: { type: type } }); } catch (e) { log('scale err: ' + e.message); }
+    if (!SCALES[type]) return;
+    try { chart.setStyles({ yAxis: { type: type } }); } catch (e) { log('scale err: ' + e.message); return; }
+    scaleType = type;
+    document.getElementById('scaleBtn').textContent = SCALES[type] + ' ▾';
+    changed();
   };
 
   // Price under a vertical viewport coordinate (used by chart right-click
@@ -413,23 +495,34 @@
     } catch (e) { return null; }
   };
 
+  // The indicator as the chart has it now; null when it is off.
+  function indicatorOf(name) {
+    if (activeIndicators[name] == null) return null;
+    return chart.getIndicatorByPaneId(activeIndicators[name], name) || null;
+  }
+  function paramsOf(name) {
+    var ind = indicatorOf(name);
+    return ind && ind.calcParams ? ind.calcParams.slice() : [];
+  }
+
   // Edit an active indicator's calc params (e.g. MA periods "5,10,20,60").
   window.editIndicatorParams = function(name) {
-    var paneId = activeIndicators[name];
-    if (paneId == null) return;
-    var cur = '';
-    try {
-      if (typeof chart.getIndicators === 'function') {
-        var inds = chart.getIndicators({ name: name, paneId: paneId });
-        if (inds && inds.length && inds[0].calcParams) cur = inds[0].calcParams.join(',');
-      }
-    } catch (e) {}
-    var input = window.prompt('Parameters for ' + name + ' (comma-separated):', cur);
+    var ind = indicatorOf(name);
+    if (!ind) return;
+    var cur = paramsOf(name);
+    var input = window.prompt(texts.indicatorNumbers.replace('%1', name), cur.join(','));
     if (input == null) return;
-    var params = input.split(',').map(function(s) { return parseFloat(s.trim()); })
-                      .filter(function(n) { return !isNaN(n); });
-    try { chart.overrideIndicator({ name: name, paneId: paneId, calcParams: params }); }
-    catch (e) { log('param err: ' + e.message); }
+    var params = input.split(',').map(function(s) { return Number(s.trim()); });
+    // An indicator that draws one line per number (MA, RSI, …) takes any count, the others their own.
+    var anyCount = typeof ind.regenerateFigures === 'function';
+    var usable = params.every(function(n) { return isFinite(n) && n > 0; });
+    if (!usable || (!anyCount && params.length !== cur.length)) {
+      window.alert((anyCount ? texts.params : texts.paramCount).replace('%1', name).replace('%2', cur.join(',')));
+      return;
+    }
+    try { chart.overrideIndicator({ name: name, calcParams: params }, activeIndicators[name]); }
+    catch (e) { log('param err: ' + e.message); return; }
+    changed();
   };
 
   // Indicators that draw ON the main candle pane (price-series overlays) rather
@@ -455,12 +548,14 @@
       var chip = document.createElement('span');
       chip.className = 'ind-chip';
       chip.appendChild(document.createTextNode(name));
-      var ed = document.createElement('button');
-      ed.className = 'ind-x';
-      ed.textContent = '✎';
-      ed.title = 'Edit ' + name + ' parameters';
-      ed.onclick = function() { editIndicatorParams(name); };
-      chip.appendChild(ed);
+      if (paramsOf(name).length) {
+        var ed = document.createElement('button');
+        ed.className = 'ind-x';
+        ed.textContent = '✎';
+        ed.title = 'Edit ' + name + ' parameters';
+        ed.onclick = function() { editIndicatorParams(name); };
+        chip.appendChild(ed);
+      }
       var x = document.createElement('button');
       x.className = 'ind-x';
       x.textContent = '×';
@@ -471,75 +566,306 @@
     });
   }
 
-  function createIndicatorFor(name) {
+  function createIndicatorFor(name, params) {
+    var spec = { name: name };
+    if (params && params.length) spec.calcParams = params;
     // v9.8 signature: createIndicator(value, isStack, paneOptions) -> paneId.
-    var paneId;
-    if (OVERLAY_INDICATORS[name]) {
-      // Draw on the main candle pane (overlay), stacking over the candles.
-      paneId = chart.createIndicator(name, true, { id: 'candle_pane' });
-    } else {
-      // New bounded-height sub-pane so stacking several doesn't squeeze candles.
-      paneId = chart.createIndicator(name, false, { height: 90, minHeight: 40 });
-    }
-    activeIndicators[name] = paneId || (OVERLAY_INDICATORS[name] ? 'candle_pane' : name);
+    // Overlay ones draw on the main candle pane, stacking over the candles; the others
+    // get a bounded-height sub-pane so stacking several doesn't squeeze the candles. A
+    // sub-pane's id is fixed, so a drawing made on it finds it again (see paneIdOf).
+    var paneId = OVERLAY_INDICATORS[name]
+        ? chart.createIndicator(spec, true, { id: 'candle_pane' })
+        : chart.createIndicator(spec, false, { id: 'pane_' + name, height: 90, minHeight: 40 });
+    if (!paneId) return; // not an indicator this chart has
+    activeIndicators[name] = paneId;
+    showDrawings();
+  }
+
+  function removeIndicatorOf(name) {
+    if (activeIndicators[name] == null) return;
+    drawings.forEach(function(d) { if (d.pane === name) hideDrawing(d); });
+    chart.removeIndicator(activeIndicators[name], name); // (paneId, name)
+    delete activeIndicators[name];
   }
 
   function removeOneIndicator(name) {
     if (activeIndicators[name] == null) return;
-    chart.removeIndicator(activeIndicators[name], name); // (paneId, name)
-    delete activeIndicators[name];
+    removeIndicatorOf(name);
     refreshIndicatorUi();
+    changed();
   }
   window.removeOneIndicator = removeOneIndicator;
 
   window.toggleIndicator = function(name) {
     if (activeIndicators[name] != null) removeOneIndicator(name);
-    else { createIndicatorFor(name); refreshIndicatorUi(); }
-  };
-
-  window.addOverlay = function(name) {
-    chart.createOverlay(name);
-  };
-
-  window.removeAllOverlays = function() {
-    chart.removeOverlay();
+    else window.addIndicator(name);
   };
 
   window.removeAllIndicators = function() {
-    Object.keys(activeIndicators).forEach(function(name) {
-      chart.removeIndicator(activeIndicators[name], name);
-    });
-    activeIndicators = {};
+    Object.keys(activeIndicators).forEach(removeIndicatorOf);
     refreshIndicatorUi(); // truly clears everything (including volume)
+    changed();
   };
 
-  // Default: one volume sub-pane.
-  (function() {
-    var p = chart.createIndicator('VOL', false, { height: 90, minHeight: 40 });
-    activeIndicators['VOL'] = p || 'VOL';
-    refreshIndicatorUi();
-  })();
-
+  var CHART_TYPES = {
+    'candle_solid': 'Candle', 'candle_stroke': 'Stroke', 'candle_up_stroke': 'Up Stroke',
+    'ohlc': 'OHLC', 'area': 'Area'
+  };
+  var chartType = 'candle_solid';
   window.setChartType = function(type) {
+    if (!CHART_TYPES[type]) return;
     chart.setStyles({ candle: { type: type } });
-    var labels = {
-      'candle_solid': 'Candle', 'candle_stroke': 'Stroke', 'candle_up_stroke': 'Up Stroke',
-      'ohlc': 'OHLC', 'area': 'Area'
-    };
-    document.getElementById('chartTypeBtn').textContent = (labels[type] || type) + ' ▾';
+    chartType = type;
+    document.getElementById('chartTypeBtn').textContent = CHART_TYPES[type] + ' ▾';
+    changed();
   };
+
+  // ── The user's drawings ──────────────────────────────────────────────────
+  // {id, name, pane, text, points, shown}, oldest first. `points` are positions on the
+  // loaded bars ({i: position, t: the bar's time, v: price}); while a drawing is shown the
+  // chart has the current ones. `pane` is '' for the price pane, else the indicator it was
+  // drawn on: such a drawing waits while the indicator is off. The position line is none of
+  // these.
+  var drawings = [];
+  var seriesId = 0;        // the host's name for the loaded bars; positions mean nothing without it
+  var drawingId = null;    // being drawn right now
+  var selectedId = null;
+  var ownRemoval = false;  // the page takes an overlay away itself, not the user
+
+  function drawingById(id) {
+    for (var i = 0; i < drawings.length; i++) if (drawings[i].id === id) return drawings[i];
+    return null;
+  }
+
+  function paneIdOf(d) {
+    if (!d.pane) return 'candle_pane';
+    var id = activeIndicators[d.pane];
+    return id && id !== 'candle_pane' ? id : null;
+  }
+  function paneNameOf(paneId) {
+    return paneId && paneId !== 'candle_pane' ? String(paneId).replace(/^pane_/, '') : '';
+  }
+
+  function refreshDrawingUi() {
+    document.getElementById('removeDrawingBtn').disabled = !drawingById(selectedId);
+  }
+
+  function removeOverlay(id) {
+    ownRemoval = true;
+    try { chart.removeOverlay(id); } finally { ownRemoval = false; }
+    if (selectedId === id) selectedId = null;
+  }
+
+  function pointsOf(d) {
+    var o = d.shown ? chart.getOverlayById(d.id) : null;
+    if (!o || !o.points || !o.points.length) return d.points || [];
+    return o.points.map(function(p) {
+      var out = { v: p.value };
+      if (p.timestamp != null) out.t = p.timestamp;
+      if (p.dataIndex != null) out.i = p.dataIndex;
+      return out;
+    });
+  }
+
+  function forgetDrawing(id) {
+    drawings = drawings.filter(function(d) { return d.id !== id; });
+    if (selectedId === id) selectedId = null;
+    refreshDrawingUi();
+  }
+
+  function overlayFor(d) {
+    var spec = {
+      id: d.id,
+      name: d.name,
+      onDrawEnd: function() {
+        drawingId = null;
+        var o = chart.getOverlayById(d.id), first = o.points[0];
+        // A double click ends a drawing early or puts every point in one place: nothing to see.
+        if (o.points.length < o.totalStep - 1 || (o.points.length > 1 && o.points.every(function(p) {
+              return p.dataIndex === first.dataIndex && p.value === first.value; }))) {
+          removeOverlay(d.id);
+          return;
+        }
+        d.shown = true;
+        d.pane = paneNameOf(o.paneId);
+        drawings.push(d);
+        refreshDrawingUi();
+        changed();
+      },
+      onPressedMoveEnd: function() { changed(); },
+      onSelected: function() { selectedId = d.id; refreshDrawingUi(); },
+      onDeselected: function() { if (selectedId === d.id) { selectedId = null; refreshDrawingUi(); } },
+      onRemoved: function() {
+        if (ownRemoval || !drawingById(d.id)) return;
+        forgetDrawing(d.id);
+        changed();
+      }
+    };
+    if (d.text) spec.extendData = d.text;
+    if (d.points) {
+      spec.points = d.points.map(function(p) {
+        var out = {};
+        if (p.t != null) out.timestamp = p.t;
+        if (p.i != null) out.dataIndex = p.i;
+        if (p.v != null) out.value = p.v;
+        return out;
+      });
+    }
+    return spec;
+  }
+
+  // Puts every drawing on the chart that can be there now.
+  function showDrawings() {
+    drawings.forEach(function(d) {
+      var paneId = d.shown ? null : paneIdOf(d);
+      if (!paneId || !chart.createOverlay(overlayFor(d), paneId)) return;
+      d.shown = true;
+      // Fewer points than the tool needs would wait for the mouse as a drawing just begun.
+      if (chart.getOverlayById(d.id).currentStep !== -1) hideDrawing(d);
+    });
+  }
+
+  function hideDrawing(d) {
+    if (!d.shown) return;
+    d.points = pointsOf(d);
+    d.shown = false;
+    removeOverlay(d.id);
+  }
+
+  function cancelDrawing() {
+    if (drawingId) removeOverlay(drawingId);
+    drawingId = null;
+  }
+
+  window.addOverlay = function(name) {
+    var text = '';
+    if (name === 'simpleAnnotation') {
+      text = (window.prompt(texts.annotationText, '') || '').trim();
+      if (!text) return;
+    }
+    cancelDrawing();
+    var id = 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    drawingId = chart.createOverlay(overlayFor({ id: id, name: name, pane: '', text: text, points: null, shown: false })) || null;
+  };
+
+  window.removeSelectedDrawing = function() {
+    var d = drawingById(selectedId);
+    if (!d) return;
+    removeOverlay(d.id);
+    forgetDrawing(d.id);
+    changed();
+  };
+
+  // The drawings on this chart: not the ones waiting for their indicator, nor the position line.
+  window.removeAllOverlays = function() {
+    cancelDrawing();
+    var shown = drawings.filter(function(d) { return d.shown; });
+    if (!shown.length) return;
+    if (shown.length > 1 && !window.confirm(texts.clearDrawings.replace('%1', shown.length))) return;
+    shown.forEach(function(d) { removeOverlay(d.id); forgetDrawing(d.id); });
+    changed();
+  };
+
+  document.addEventListener('keydown', function(e) {
+    if (e.key === 'Escape' && drawingId) cancelDrawing();
+    else if ((e.key === 'Delete' || e.key === 'Backspace') && drawingById(selectedId)) window.removeSelectedDrawing();
+    else return;
+    e.preventDefault();
+  });
+
+  // A drawing's points against the host's, which may leave out the bar (a price level has none).
+  function samePoints(now, wanted) {
+    return now.length === wanted.length && wanted.every(function(p, k) {
+      return (p.t == null || p.t === now[k].t) && (p.i == null || p.i === now[k].i) && p.v === now[k].v;
+    });
+  }
+
+  // Host API: the saved drawings placed on the bars just loaded, whose name is `seq`; `note` says
+  // what is not shown. `otherSymbol` also ends a drawing the user has begun. Returns the state
+  // before when it holds a change the host has not seen, so that a line finished in the last
+  // moment is not lost.
+  window.setDrawings = function(seq, list, note, otherSymbol) {
+    var before = unseen ? window.chartState() : '';
+    try {
+      if (otherSymbol) cancelDrawing();
+      seriesId = seq;
+      var old = {};
+      drawings.forEach(function(d) { old[d.id] = d; });
+      drawings = (list || []).map(function(d) {
+        var o = old[d.id];
+        delete old[d.id];
+        if (o && o.shown && o.text === d.text && o.pane === d.pane && samePoints(pointsOf(o), d.points)) return o;
+        if (o) hideDrawing(o);
+        return { id: d.id, name: d.name, pane: d.pane, text: d.text, points: d.points, shown: false };
+      });
+      Object.keys(old).forEach(function(id) { hideDrawing(old[id]); });
+      showDrawings();
+      document.getElementById('drawingNote').textContent = note || '';
+      refreshDrawingUi();
+    } catch (e) { log('drawings err: ' + e.message); }
+    return before;
+  };
+
+  // Host API: everything the user can change on this page.
+  window.chartState = function() {
+    unseen = false;
+    return JSON.stringify({
+      seq: seriesId,
+      type: chartType,
+      scale: scaleType,
+      indicators: Object.keys(activeIndicators).map(function(n) { return { name: n, params: paramsOf(n) }; }),
+      drawings: drawings.map(function(d) {
+        return { id: d.id, name: d.name, pane: d.pane, text: d.text, points: pointsOf(d) };
+      })
+    });
+  };
+
+  // Host API: chart type, scale and indicators as this chart had them last (chartState()'s names).
+  // What is not given gets its default: candles, the plain scale, one volume sub-pane.
+  window.applySettings = function(s) {
+    applying = true;
+    try {
+      window.setChartType(s.type || 'candle_solid');
+      window.setScale(s.scale || 'normal');
+      Object.keys(activeIndicators).forEach(removeIndicatorOf);
+      (Array.isArray(s.indicators) ? s.indicators : [{ name: 'VOL' }]).forEach(function(ind) {
+        if (ind && ind.name && activeIndicators[ind.name] == null) createIndicatorFor(ind.name, ind.params);
+      });
+      refreshIndicatorUi();
+    } catch (e) { log('settings err: ' + e.message); }
+    applying = false;
+  };
+  window.applySettings({});
 
   // --- API exposed to C++ via runJavaScript() ---
 
-  window.setCandles = function(data) {
+  // Where the user has scrolled to: the last bar's distance from the right edge, or the
+  // bar at that edge when later ones are out of sight.
+  function currentView() {
+    var list = chart.getDataList(), to = chart.getVisibleRange().realTo;
+    if (!list.length) return null;
+    return to > list.length ? { right: chart.getOffsetRightDistance() }
+                            : { edge: list[Math.max(0, to - 2)].timestamp };
+  }
+  function restoreView(v) {
+    if (v.edge != null) chart.scrollToTimestamp(v.edge);
+    else chart.scrollByDistance(chart.getOffsetRightDistance() - v.right);
+  }
+
+  // `info.bar` is the bars' length in seconds; `info.refresh` says that they are the series on
+  // screen with newer bars: zoom and position stay. setDrawings() follows every call.
+  window.setCandles = function(data, info) {
     try {
       if (!Array.isArray(data) || data.length === 0) {
         log('no data');
         return;
       }
+      var view = info && info.refresh ? currentView() : null;
+      barSeconds = (info && info.bar) || 0;
       chart.applyNewData(data);
+      if (view) restoreView(view);
       // Narrower bars → more candles visible at once (range 1-50, default ~8).
-      try { chart.setBarSpace(6); } catch (e) {}
+      else try { chart.setBarSpace(6); } catch (e) {}
       log(data.length + ' bars loaded');
     } catch (e) {
       log('ERROR: ' + e.message);
@@ -560,6 +886,7 @@
       window.__posOverlayId = chart.createOverlay({
         name: 'horizontalStraightLine',
         lock: true,
+        onRightClick: function() { return true; }, // else the library takes the line away
         points: [{ value: price }],
         styles: { line: { color: color, style: 'dashed', size: 1 } }
       });
@@ -571,9 +898,107 @@
     } catch (e) {}
   };
 
+  // ── Working orders, stops and targets ─────────────────────────────────────
+  // Lines of the host: { id, price, text, color, ink, movable, entry, worth, unit }. A movable one can be
+  // dragged. The host hears of it through the title, fetches takeMovedLine(), asks the user, changes
+  // the order and sends the lines again; when nothing was changed they go back.
+  var givenLines = [];    // the host's newest list
+  var orderLines = {};    // id → line on the chart
+  var heldLine = null;    // under the mouse button now: the host's updates leave it alone
+  var movedLine = null;   // dropped, not fetched by the host yet
+  var lineMoves = 0;
+  var numbers = { decimal: '.', group: ',', indian: false }; // how the host writes them
+
+  function amountText(value, unit) {
+    var parts = Math.abs(value).toFixed(2).split('.');
+    var whole = numbers.group ? parts[0].replace(numbers.indian ? /\B(?=(?:\d\d)*\d\d\d$)/g : /\B(?=(?:\d{3})+$)/g,
+                                                 numbers.group) : parts[0];
+    return (value < 0 ? '\u2212' : '+') + whole + numbers.decimal + parts[1] + (unit ? ' ' + unit : '');
+  }
+  function lineTag(d) {
+    return { style: 'fill', color: d.ink, backgroundColor: d.color, borderColor: d.color, borderRadius: 2,
+             size: 11, family: 'Consolas, monospace', weight: 'bold',
+             paddingLeft: 5, paddingRight: 5, paddingTop: 3, paddingBottom: 3 };
+  }
+  try {
+    klinecharts.registerOverlay({
+      name: 'orderLine', totalStep: 2,
+      createPointFigures: function(p) {
+        var d = p.overlay.extendData, price = p.overlay.points[0].value;
+        if (!d || !p.coordinates.length) return [];
+        var y = p.coordinates[0].y, right = p.bounding.width;
+        var text = d.text + (d.worth ? '  ' + amountText((price - d.entry) * d.worth, d.unit) : '');
+        return [
+          { type: 'line', attrs: { coordinates: [{ x: 0, y: y }, { x: right, y: y }] },
+            styles: { style: 'dashed', dashedValue: [6, 3], size: 1, color: d.color } },
+          { type: 'text', attrs: { x: right - 6, y: y, text: text, align: 'right', baseline: 'middle' },
+            styles: lineTag(d) }
+        ];
+      },
+      createYAxisFigures: function(p) {
+        var d = p.overlay.extendData, price = p.overlay.points[0].value;
+        if (!d || !p.coordinates.length) return [];
+        var left = p.yAxis && p.yAxis.isFromZero && p.yAxis.isFromZero();
+        return [{ type: 'text', ignoreEvent: true, styles: lineTag(d),
+                  attrs: { x: left ? 0 : p.bounding.width, y: p.coordinates[0].y, align: left ? 'left' : 'right',
+                           baseline: 'middle', text: price.toFixed(p.precision.price) } }];
+      }
+    });
+  } catch (e) { log('order line reg err: ' + e.message); }
+
+  window.setNumberStyle = function(decimal, group, indian) {
+    numbers = { decimal: decimal, group: group, indian: indian };
+  };
+
+  window.setOrderLines = function(list) {
+    try {
+      var wanted = {};
+      givenLines = list || [];
+      givenLines.forEach(function(d) { wanted[d.id] = d; });
+      Object.keys(orderLines).forEach(function(id) {
+        if (wanted[id] || id === heldLine) return;
+        removeOverlay('order:' + id);
+        delete orderLines[id];
+      });
+      Object.keys(wanted).forEach(function(id) {
+        if (id === heldLine) return;
+        var d = wanted[id], known = !!orderLines[id];
+        var spec = { id: 'order:' + id, points: [{ value: d.price }], extendData: d, lock: !d.movable };
+        orderLines[id] = d;
+        if (known) { chart.overrideOverlay(spec); return; }
+        spec.name = 'orderLine';
+        spec.zLevel = 1;
+        spec.onRightClick = function() { return true; }; // else the library takes the line away
+        spec.onPressedMoveStart = function() { heldLine = id; };
+        spec.onPressedMoveEnd = function(e) {
+          heldLine = null;
+          var price = e.overlay.points[0].value;
+          if (!orderLines[id].movable || price === orderLines[id].price) {
+            window.setOrderLines(givenLines); // it may have changed while it was held
+            return;
+          }
+          movedLine = { id: id, price: price };
+          document.title = 'KLineOrder #' + (++lineMoves);
+        };
+        chart.createOverlay(spec, 'candle_pane');
+      });
+    } catch (e) { log('order lines err: ' + e.message); }
+  };
+
+  window.takeMovedLine = function() {
+    var moved = movedLine;
+    movedLine = null;
+    return moved ? JSON.stringify(moved) : '';
+  };
+
   window.addIndicator = function(name) {
-    try { if (activeIndicators[name] == null) { createIndicatorFor(name); refreshIndicatorUi(); } }
-    catch (e) { log('ind err: ' + e.message); }
+    try {
+      if (activeIndicators[name] != null) return;
+      createIndicatorFor(name);
+      if (activeIndicators[name] == null) return;
+      refreshIndicatorUi();
+      changed();
+    } catch (e) { log('ind err: ' + e.message); }
   };
 
   window.removeIndicator = function(name) {

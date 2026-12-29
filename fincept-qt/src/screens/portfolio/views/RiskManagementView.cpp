@@ -1,6 +1,7 @@
 // src/screens/portfolio/views/RiskManagementView.cpp
 #include "screens/portfolio/views/RiskManagementView.h"
 
+#include "core/i18n/MessageTexts.h"
 #include "screens/portfolio/PortfolioFormat.h"
 #include "screens/portfolio/views/RiskWhatIfPanel.h"
 #include "screens/portfolio/views/StressTestPanel.h"
@@ -385,8 +386,9 @@ void RiskManagementView::render_notice() {
         lines << tr("No price history (left out, coverage %1): %2")
                      .arg(pfmt::fpct(analytics_.coverage, 0, false), analytics_.missing.join(QStringLiteral(", ")));
     }
-    if (have && !analytics_.warnings.isEmpty())
-        lines << analytics_.warnings;
+    if (have)
+        for (const QString& w : analytics_.warnings)
+            lines << i18n::message_text(w);
     if (kind == pfmt::PortfolioNoticeBar::Kind::Hidden && !lines.isEmpty())
         kind = pfmt::PortfolioNoticeBar::Kind::Info;
     notice_->set_notice(kind, lines.join(QLatin1Char('\n')), retry);
@@ -397,7 +399,8 @@ void RiskManagementView::render_overview() {
     using State = ui::StatTile::State;
     const bool have = !analytics_.portfolio_id.isEmpty();
     const QString ccy = currency_;
-    const double nav = pfmt::holdings_value(summary_);
+    const double valued = pfmt::holdings_value(summary_);
+    const double nav = analytics_.covered_value(valued); // what the loss fractions are fractions of
     auto tile = [this](const char* k) { return kpis_->tile(QString::fromLatin1(k)); };
     auto set = [&](const char* k, const QString& v, const QString& sub, const QString& tip) {
         auto* t = tile(k);
@@ -461,20 +464,26 @@ void RiskManagementView::render_overview() {
     var_chart_->set_series(series);
     var_chart_->set_value_formatter([ccy](double v) { return pfmt::money_c(v, ccy); });
     var_chart_->set_state(series.isEmpty() ? ui::PaintedChart::Loading : ui::PaintedChart::Ready);
-    var_note_->setText(have ? tr("Losses as a share of the valued book (%1) and in %2. Historical = empirical quantile "
-                                 "of overlapping %3-day returns (√h = scaled from 1-day: too few windows); parametric = "
-                                 "normal; Monte Carlo = %4 simulated paths of the holdings. CVaR = average loss beyond "
-                                 "the VaR.")
-                                  .arg(pfmt::money(nav, ccy), ccy)
-                                  .arg(analytics_.var_horizon_days)
-                                  .arg(analytics_.mc_paths > 0 ? ui::formatting::number(analytics_.mc_paths, 0)
-                                                               : tr("no"))
-                            : QString());
+    const QString of_what =
+        analytics_.coverage < 0.999
+            ? tr("Losses as a share of the holdings with price history (worth %1 of %2) and in %3. The other holdings "
+                 "can "
+                 "lose money too: that is not in these figures.")
+                  .arg(pfmt::money(nav, ccy), pfmt::money(valued, ccy), ccy)
+            : tr("Losses as a share of the valued book (%1) and in %2.").arg(pfmt::money(nav, ccy), ccy);
+    var_note_->setText(
+        have ? of_what + QLatin1Char(' ') +
+                   tr("Historical = empirical quantile of overlapping %1-day returns (√h = scaled from 1-day: "
+                      "too few windows); parametric = normal; Monte Carlo = %2 simulated paths of the "
+                      "holdings. CVaR = average loss beyond the VaR.")
+                       .arg(analytics_.var_horizon_days)
+                       .arg(analytics_.mc_paths > 0 ? ui::formatting::number(analytics_.mc_paths, 0) : tr("no"))
+             : QString());
 }
 
 void RiskManagementView::render_contribution() {
     const QString ccy = currency_;
-    const double nav = pfmt::holdings_value(summary_);
+    const double nav = analytics_.covered_value(pfmt::holdings_value(summary_));
     const bool have = !analytics_.portfolio_id.isEmpty();
     contrib_table_->setHorizontalHeaderItem(7, new QTableWidgetItem(tr("COMPONENT VaR (%1)").arg(ccy)));
     QVector<const portfolio::HoldingWithQuote*> rows;

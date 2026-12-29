@@ -15,6 +15,28 @@ from datetime import datetime
 YF_CALL_DEADLINE = 60
 
 
+def wilder_rsi(close, period=14):
+    """Wilder's RSI, the one on the terminal's charts and in its algo rules.
+
+    50 for the first `period` bars and while the price has not moved at all. No small number is added
+    to the average loss: 1e-8 is more than a day's move of a coin priced at 0.000001.
+    """
+    close = np.asarray(close, dtype=float)
+    out = np.full(len(close), 50.0)
+    if len(close) <= period:
+        return out
+    moves = np.diff(close)
+    gains, losses = np.maximum(moves, 0.0), np.maximum(-moves, 0.0)
+    gain, loss = gains[:period].mean(), losses[:period].mean()
+    for i in range(period, len(close)):
+        if i > period:
+            gain = (gain * (period - 1) + gains[i - 1]) / period
+            loss = (loss * (period - 1) + losses[i - 1]) / period
+        if gain + loss > 0:
+            out[i] = 100.0 * gain / (gain + loss)
+    return out
+
+
 def with_deadline(fn, seconds=YF_CALL_DEADLINE, what="request"):
     """Run fn() and return its result, or raise TimeoutError after `seconds`.
 

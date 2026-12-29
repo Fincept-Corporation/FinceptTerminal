@@ -13,7 +13,11 @@
 
 #include <QPointer>
 #include <QString>
+#include <QVector>
 #include <QWidget>
+
+#include <functional>
+#include <optional>
 
 class QLabel;
 class QListWidget;
@@ -28,6 +32,8 @@ class TimeSeriesChart;
 
 namespace fincept::screens {
 
+class MoveCheckStrip;
+
 class WatchlistDetailPane : public QWidget {
     Q_OBJECT
   public:
@@ -40,6 +46,11 @@ class WatchlistDetailPane : public QWidget {
     QString symbol() const { return symbol_; }
     /// The model supplies the session (venue) state for the header.
     void set_model(const WatchlistModel* model) { model_ = model; }
+    /// Where the pane finds a symbol's year of daily bars; no value = still on its way.
+    using YearSource = std::function<std::optional<QVector<services::HistoryPoint>>(const QString& symbol)>;
+    void set_year_source(YearSource source) { year_source_ = std::move(source); }
+    /// The bars of the shown symbol arrived, or turned out not to exist.
+    void refresh_year();
     void refresh_theme();
     void retranslate();
 
@@ -60,6 +71,8 @@ class WatchlistDetailPane : public QWidget {
     void update_tiles(const WatchlistRowState& row);
     void load_chart();
     void apply_history(const QString& topic, const QVariant& value);
+    /// The loaded history in the chosen range, green or red by what happened within that range.
+    void draw_series();
     void load_news();
     void set_news_status(const QString& text);
 
@@ -83,6 +96,9 @@ class WatchlistDetailPane : public QWidget {
     QPushButton* close_btn_ = nullptr;
     ui::TimeSeriesChart* chart_ = nullptr;
     int series_ = -1;
+    QVector<double> chart_xs_, chart_ys_; ///< what is loaded; epoch ms and price
+    YearSource year_source_;
+    MoveCheckStrip* move_check_ = nullptr;
     ui::KpiStrip* tiles_ = nullptr;
     QLabel* notes_title_ = nullptr;
     QPlainTextEdit* notes_ = nullptr;

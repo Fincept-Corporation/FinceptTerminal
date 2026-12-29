@@ -8,10 +8,10 @@
 
 #include "core/logging/Logger.h"
 #include "network/websocket/WebSocketClient.h"
-#include "trading/instruments/InstrumentService.h"
 
 #include <QByteArray>
 #include <QDateTime>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -80,22 +80,6 @@ QString FivePaisaWebSocket::feed_url_for_token(const QString& access_token) {
     return host_for_server(decode_redirect_server(access_token));
 }
 
-QString FivePaisaWebSocket::fp_exchange(const QString& exchange) {
-    if (exchange == "BSE" || exchange == "BFO" || exchange == "BCD")
-        return QStringLiteral("B");
-    if (exchange == "MCX")
-        return QStringLiteral("M");
-    return QStringLiteral("N"); // NSE, NFO, CDS
-}
-
-QString FivePaisaWebSocket::fp_exchange_type(const QString& exchange) {
-    if (exchange == "NFO" || exchange == "BFO" || exchange == "MCX")
-        return QStringLiteral("D");
-    if (exchange == "CDS" || exchange == "BCD")
-        return QStringLiteral("U");
-    return QStringLiteral("C"); // NSE, BSE
-}
-
 int64_t FivePaisaWebSocket::parse_fp_time(const QString& s) {
     if (s.isEmpty())
         return 0;
@@ -140,49 +124,36 @@ bool FivePaisaWebSocket::is_connected() const {
     return ws_->is_connected();
 }
 
-void FivePaisaWebSocket::subscribe(const QVector<qint64>& tokens) {
-    QVector<qint64> new_tokens;
-    for (qint64 t : tokens) {
-        if (!subscribed_tokens_.contains(t)) {
-            subscribed_tokens_.insert(t);
-            new_tokens.append(t);
+QString FivePaisaWebSocket::feed_key(const Instrument& inst) const {
+    // "Exch|ExchType": N / B / M, and C(ash) / D(erivatives) / U (currency).
+    static const QHash<QString, QString> kSegments{
+        {QStringLiteral("NSE"), QStringLiteral("N|C")}, {QStringLiteral("NSE_INDEX"), QStringLiteral("N|C")},
+        {QStringLiteral("BSE"), QStringLiteral("B|C")}, {QStringLiteral("BSE_INDEX"), QStringLiteral("B|C")},
+        {QStringLiteral("NFO"), QStringLiteral("N|D")}, {QStringLiteral("BFO"), QStringLiteral("B|D")},
+        {QStringLiteral("CDS"), QStringLiteral("N|U")}, {QStringLiteral("BCD"), QStringLiteral("B|U")},
+        {QStringLiteral("MCX"), QStringLiteral("M|D")}};
+    const QString segment = kSegments.value(inst.exchange.toUpper());
+    const QString id = numeric_id(inst);
+    return segment.isEmpty() || id.isEmpty() ? QString() : segment + QLatin1Char('|') + id;
+}
+
+void FivePaisaWebSocket::send_feed_request(const QStringList& feed_keys, bool subscribe) {
+    for (int start = 0; start < feed_keys.size(); start += kSubscribeBatch) {
+        QJsonArray scrips;
+        for (const QString& key : feed_keys.mid(start, kSubscribeBatch))
+            scrips.append(QJsonObject{{"Exch", key.section(QLatin1Char('|'), 0, 0)},
+                                      {"ExchType", key.section(QLatin1Char('|'), 1, 1)},
+                                      {"ScripCode", key.section(QLatin1Char('|'), 2).toLongLong()}});
+        // Quotes and the order book are separate feeds.
+        for (const char* method : {kMethodMarketFeed, kMethodMarketDepth}) {
+            const QJsonObject req{{"Method", QString::fromLatin1(method)},
+                                  {"Operation", subscribe ? "Subscribe" : "Unsubscribe"},
+                                  {"ClientCode", client_code_},
+                                  {"MarketFeedData", scrips}};
+            ws_->send(QString::fromUtf8(QJsonDocument(req).toJson(QJsonDocument::Compact)));
         }
     }
-    // Coalesce rapid subscribe calls via the base-class debounce. The actual
-    // wire send happens in flush_subscribe_queue().
-    if (!new_tokens.isEmpty())
-        enqueue_subscribe(new_tokens);
-}
-
-void FivePaisaWebSocket::unsubscribe() {
-    if (subscribed_tokens_.isEmpty())
-        return;
-    QVector<qint64> all(subscribed_tokens_.begin(), subscribed_tokens_.end());
-    if (is_connected())
-        send_subscribe(all, /*subscribe=*/false);
-    subscribed_tokens_.clear();
-    clear_tick_cache();
-}
-
-void FivePaisaWebSocket::unsubscribe(const QVector<qint64>& tokens) {
-    QVector<qint64> to_remove;
-    for (qint64 t : tokens) {
-        if (subscribed_tokens_.remove(t))
-            to_remove.append(t);
-    }
-    if (!to_remove.isEmpty() && is_connected())
-        send_subscribe(to_remove, /*subscribe=*/false);
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Base-class hooks
-// ─────────────────────────────────────────────────────────────────────────────
-
-void FivePaisaWebSocket::flush_subscribe_queue() {
-    QVector<qint64> tokens = take_subscribe_queue();
-    if (tokens.isEmpty() || !is_connected())
-        return;
-    send_subscribe(tokens, /*subscribe=*/true);
+    LOG_DEBUG(TAG_FP_WS, QString("%1 %2 scrips").arg(subscribe ? "Subscribed" : "Unsubscribed").arg(feed_keys.size()));
 }
 
 void FivePaisaWebSocket::on_data_stall() {
@@ -219,74 +190,58 @@ void FivePaisaWebSocket::on_text_message(const QString& msg) {
     if (doc.isArray()) {
         for (const QJsonValue& v : doc.array()) {
             if (v.isObject())
-                handle_tick(v.toObject());
+                handle_frame(v.toObject());
         }
     } else if (doc.isObject()) {
-        handle_tick(doc.object());
+        handle_frame(doc.object());
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Wire senders
+// Frame handling
 // ─────────────────────────────────────────────────────────────────────────────
 
-void FivePaisaWebSocket::send_subscribe(const QVector<qint64>& tokens, bool subscribe) {
-    if (tokens.isEmpty())
-        return;
-
-    auto& svc = InstrumentService::instance();
-
-    // Build MarketFeedData: one {Exch, ExchType, ScripCode} entry per token.
-    QJsonArray feed_data;
-    for (qint64 token : tokens) {
-        QString exch = QStringLiteral("N");
-        QString exch_type = QStringLiteral("C");
-        auto inst = svc.find_by_token(static_cast<quint32>(token), "fivepaisa");
-        if (inst.has_value()) {
-            const QString& ex = inst->exchange.isEmpty() ? inst->brexchange : inst->exchange;
-            exch = fp_exchange(ex);
-            exch_type = fp_exchange_type(ex);
-        }
-        QJsonObject scrip;
-        scrip["Exch"] = exch;
-        scrip["ExchType"] = exch_type;
-        scrip["ScripCode"] = static_cast<double>(token);
-        feed_data.append(scrip);
-    }
-
-    QJsonObject req;
-    req["Method"] = QString(kMethodMarketFeed);
-    req["Operation"] = subscribe ? QStringLiteral("Subscribe") : QStringLiteral("Unsubscribe");
-    req["ClientCode"] = client_code_;
-    req["MarketFeedData"] = feed_data;
-
-    ws_->send(QJsonDocument(req).toJson(QJsonDocument::Compact));
-    LOG_DEBUG(TAG_FP_WS, QString("%1 %2 scrips").arg(subscribe ? "Subscribed" : "Unsubscribed").arg(tokens.size()));
-}
-
-void FivePaisaWebSocket::resubscribe_all() {
-    if (subscribed_tokens_.isEmpty())
-        return;
-    QVector<qint64> all(subscribed_tokens_.begin(), subscribed_tokens_.end());
-    send_subscribe(all, /*subscribe=*/true);
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tick handling
-// ─────────────────────────────────────────────────────────────────────────────
-
-void FivePaisaWebSocket::handle_tick(const QJsonObject& obj) {
+void FivePaisaWebSocket::handle_frame(const QJsonObject& obj) {
     if (!obj.contains("Token"))
-        return; // not a market-data tick (could be an ack/control message)
+        return; // not market data (could be an ack/control message)
 
     note_tick();
 
-    const qint64 token = static_cast<qint64>(obj.value("Token").toDouble());
-    const QString key = QString::number(token);
+    const QString key = obj.value("Exch").toString().toUpper() + QLatin1Char('|') +
+                        obj.value("ExchType").toString().toUpper() + QLatin1Char('|') +
+                        QString::number(obj.value("Token").toVariant().toLongLong());
+    const auto inst = listing(key);
+    if (!inst)
+        return;
+
+    if (obj.value("Details").isArray()) {
+        MarketDepth depth;
+        depth.symbol = inst->symbol;
+        depth.exchange = inst->exchange;
+        for (const QJsonValue& v : obj.value("Details").toArray()) {
+            const QJsonObject row = v.toObject();
+            DepthLevel lvl;
+            lvl.price = row.value("Price").toDouble();
+            lvl.quantity = row.value("Quantity").toInt();
+            lvl.orders = row.value("NumberOfOrders").toInt();
+            if (lvl.price <= 0.0)
+                continue;
+            // BbBuySellFlag: 66 ('B') = buy, 83 ('S') = sell.
+            const int flag = row.value("BbBuySellFlag").toInt();
+            if (flag == 66 && depth.bids.size() < 5)
+                depth.bids.append(lvl);
+            else if (flag == 83 && depth.asks.size() < 5)
+                depth.asks.append(lvl);
+        }
+        emit depth_received(depth);
+        return;
+    }
 
     // Build a partial BrokerQuote from this tick. Fields that are 0 will be
     // back-filled from the cached last-known-good values in merge_tick().
     BrokerQuote partial;
+    partial.symbol = inst->symbol;
+    partial.exchange = inst->exchange;
     partial.ltp = obj.value("LastRate").toDouble();
     partial.open = obj.value("OpenRate").toDouble();
     partial.high = obj.value("High").toDouble();
@@ -299,43 +254,11 @@ void FivePaisaWebSocket::handle_tick(const QJsonObject& obj) {
     partial.ask_size = obj.value("OffQty").toDouble();
     partial.timestamp = parse_fp_time(obj.value("TickDt").toString());
 
-    // Enrich with the normalised symbol (fall back to numeric token).
-    auto& svc = InstrumentService::instance();
-    auto inst = svc.find_by_token(static_cast<quint32>(token), "fivepaisa");
-    partial.symbol = inst.has_value() ? inst->symbol : key;
-
-    // OHLC carryforward — merge against cached non-zero values.
     BrokerQuote merged = merge_tick(key, partial);
     if (merged.timestamp == 0)
         merged.timestamp = QDateTime::currentMSecsSinceEpoch();
-
-    emit tick_received(merged);
-
-    // 5-level depth (present in MarketDepthService payloads under "Details").
-    if (obj.contains("Details") && obj.value("Details").isArray()) {
-        MarketDepth depth;
-        depth.symbol = merged.symbol;
-        depth.exchange = inst.has_value() ? inst->exchange : QString();
-        depth.ltp = merged.ltp;
-        depth.volume = merged.volume;
-
-        for (const QJsonValue& dv : obj.value("Details").toArray()) {
-            if (!dv.isObject())
-                continue;
-            QJsonObject d = dv.toObject();
-            DepthLevel lvl;
-            lvl.price = d.value("Price").toDouble();
-            lvl.quantity = d.value("Quantity").toInt();
-            lvl.orders = d.value("NumberOfOrders").toInt();
-            // BbBuySellFlag: 66 ('B') = buy, 83 ('S') = sell.
-            const int flag = d.value("BbBuySellFlag").toInt();
-            if (flag == 66 && depth.bids.size() < 5)
-                depth.bids.append(lvl);
-            else if (flag == 83 && depth.asks.size() < 5)
-                depth.asks.append(lvl);
-        }
-        emit depth_received(depth);
-    }
+    if (merged.ltp > 0.0)
+        emit tick_received(merged);
 }
 
 } // namespace fincept::trading

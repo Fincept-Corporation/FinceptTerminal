@@ -29,7 +29,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from utils import fetch_ohlcv, json_response, output_json, parse_args, with_deadline
+from utils import fetch_ohlcv, json_response, output_json, parse_args, wilder_rsi, with_deadline
 
 
 def parse_win_rate(value):
@@ -238,13 +238,7 @@ def compute_technical_score(symbol: str, date_str: str = None, config: dict = No
         ma_score = 0.0
 
     # 2. RSI (14-period)
-    deltas = np.diff(close[-15:])
-    gains = np.where(deltas > 0, deltas, 0)
-    losses = np.where(deltas < 0, -deltas, 0)
-    avg_gain = np.mean(gains) if len(gains) > 0 else 0
-    avg_loss = np.mean(losses) if len(losses) > 0 else 1e-8
-    rs = avg_gain / (avg_loss + 1e-8)
-    rsi = 100 - (100 / (1 + rs))
+    rsi = float(wilder_rsi(close)[-1])
 
     if rsi_ranges[1] <= rsi <= rsi_ranges[2]:
         rsi_score = 0.5  # neutral

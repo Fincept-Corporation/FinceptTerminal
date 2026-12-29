@@ -61,19 +61,8 @@ class StrategyPortfolio {
     StrategyPortfolio() = default;
 };
 
-// ----------------------------------------------------------------------------
-// Quantity freeze limits (§17).
-//
-// Exchanges cap the max quantity per single order (e.g. NSE NIFTY futures 1800).
-// These free functions read the qty_freeze table seeded/edited via migration
-// v034. Returns 0 when no limit is configured for (symbol, exchange) — callers
-// treat 0 as "no freeze limit, place as-is".
-// ----------------------------------------------------------------------------
-
-// Look up the freeze limit for (symbol, exchange). Returns 0 if none.
-int qty_freeze_limit(const QString& symbol, const QString& exchange);
-
-// Set / overwrite a freeze limit. Pass freeze_qty <= 0 to clear it.
-bool set_qty_freeze_limit(const QString& symbol, const QString& exchange, int freeze_qty);
+/// The most an exchange takes in one order of a contract on `underlying` ("NIFTY"), for brokers whose
+/// instrument lists do not say it (table qty_freeze); 0 = not known.
+int qty_freeze_limit(const QString& underlying, const QString& exchange);
 
 } // namespace fincept::trading

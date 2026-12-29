@@ -5,6 +5,7 @@
 #include "core/command/CommandRegistry.h"
 #include "core/command/CommandSeed.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "services/instruments/InstrumentResolver.h"
 #include "ui/navigation/search/SearchInstruments.h"
 #include "ui/navigation/search/SearchSources.h"
@@ -840,8 +841,10 @@ void SearchController::rebuild() {
         SearchRow n;
         n.kind = SearchRow::Kind::Hint;
         n.key = QStringLiteral("n:none");
-        n.title = inst_offline_ ? sc_tr("No matches — symbol search is offline right now")
-                                : sc_tr("No matches. Try a ticker (AAPL), a screen (portfolio) or what to do (dark theme)");
+        n.title = inst_offline_
+                      ? sc_tr("No matches — symbol search is offline right now")
+                      : sc_tr("No matches. Try a ticker (%1), a screen (portfolio) or what to do (dark theme)")
+                            .arg(core::market::default_symbol(core::market::MarketProfileStore::instance().current()));
         rows.append(n);
     }
     previous_ = next;
@@ -903,30 +906,33 @@ void SearchController::build_empty_state() {
     }
     if (recent.size() < 3) {
         struct Suggestion {
-            const char* text;
+            QString text;
             const char* what;
         };
-        static const Suggestion kSuggestions[] = {
-            {"AAPL", QT_TRANSLATE_NOOP("CommandBar", "See a stock: quote, chart, news")},
+        // Examples from the user's own market.
+        const auto& home = core::market::MarketProfileStore::instance().current();
+        const Suggestion kSuggestions[] = {
+            {core::market::default_symbol(home), QT_TRANSLATE_NOOP("CommandBar", "See a stock: quote, chart, news")},
             {"backtest", QT_TRANSLATE_NOOP("CommandBar", "Test a trading idea on history")},
             {"dark theme", QT_TRANSLATE_NOOP("CommandBar", "Change how the terminal looks")},
             {"connect broker", QT_TRANSLATE_NOOP("CommandBar", "Trade with your own account")},
-            {"buy 10 msft", QT_TRANSLATE_NOOP("CommandBar", "Opens an order ticket to check — nothing is sent")},
+            {QStringLiteral("buy 100 ") + home.movers.value(1).toLower(),
+             QT_TRANSLATE_NOOP("CommandBar", "Opens an order ticket to check — nothing is sent")},
         };
         add_heading(QString::fromLatin1(kGroupSuggested), 0);
         for (const Suggestion& s : kSuggestions) {
             SearchRow r;
             r.kind = SearchRow::Kind::Item;
-            r.key = QStringLiteral("t:") + QString::fromLatin1(s.text);
+            r.key = QStringLiteral("t:") + s.text;
             r.group = QString::fromLatin1(kGroupSuggested);
-            r.lead = QString::fromLatin1(s.text);
+            r.lead = s.text;
             r.subtitle = QCoreApplication::translate("CommandBar", s.what);
             r.chip = sc_tr("TRY");
             r.hint = sc_tr("Enter types it");
             rows.append(r);
             Entry e;
             e.kind = Entry::Kind::Suggestion;
-            e.text = QString::fromLatin1(s.text);
+            e.text = s.text;
             entries_.insert(r.key, e);
         }
     }

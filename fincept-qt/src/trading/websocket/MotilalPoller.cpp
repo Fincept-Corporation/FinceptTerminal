@@ -1,17 +1,15 @@
 // MotilalPoller — periodic REST-quote poller masquerading as a streaming adapter.
 //
-// Reference: broker/motilal/streaming/motilal_adapter.py (which polls the
-// MotilalWebSocket client's internal quote dictionaries on a 500ms cadence).
-// Here there is no usable real-time feed, so we poll MotilalBroker::get_quotes
-// directly and fan each BrokerQuote out via tick_received.
+// There is no usable real-time feed, so we poll MotilalBroker::get_quotes directly and
+// fan each BrokerQuote out via tick_received.
 
 #include "trading/websocket/MotilalPoller.h"
 
 #include "core/logging/Logger.h"
 #include "trading/BrokerRegistry.h"
 
-#include <QDateTime>
 #include <QMetaObject>
+#include <QPointer>
 #include <QtConcurrent/QtConcurrent>
 
 namespace fincept::trading {
@@ -22,7 +20,7 @@ MotilalPoller::MotilalPoller(const BrokerCredentials& creds, QObject* parent)
     : BrokerWebSocketBase(parent), creds_(creds) {
     // P3: never start the timer in the constructor — only configure it. open()
     // starts it; close() stops it.
-    poll_timer_.setInterval(kPollIntervalMs);
+    poll_timer_.setSingleShot(true);
     connect(&poll_timer_, &QTimer::timeout, this, &MotilalPoller::poll_once);
 }
 
@@ -31,53 +29,32 @@ MotilalPoller::MotilalPoller(const BrokerCredentials& creds, QObject* parent)
 // ─────────────────────────────────────────────────────────────────────────────
 
 void MotilalPoller::open() {
-    if (poll_timer_.isActive())
+    if (polling_)
         return;
     LOG_DEBUG(TAG_MO_POLL, "Starting Motilal quote polling");
-    poll_timer_.start();
-    start_health_check();
+    polling_ = true;
+    resubscribe_all();
     emit connected();
-    // Kick an immediate first poll so consumers don't wait a full interval.
-    if (!symbols_.isEmpty())
-        poll_once();
 }
 
 void MotilalPoller::close() {
-    if (!poll_timer_.isActive())
+    if (!polling_)
         return;
     LOG_DEBUG(TAG_MO_POLL, "Stopping Motilal quote polling");
+    polling_ = false;
     poll_timer_.stop();
-    stop_health_check();
+    symbols_.clear();
     emit disconnected();
 }
 
-bool MotilalPoller::is_connected() const {
-    return poll_timer_.isActive();
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Subscription
-// ─────────────────────────────────────────────────────────────────────────────
-
-void MotilalPoller::subscribe(const QVector<qint64>& tokens) {
-    // Motilal quotes are symbol-keyed, so numeric tokens carry no meaning here.
-    Q_UNUSED(tokens);
-    LOG_DEBUG(TAG_MO_POLL, "Token-based subscribe ignored — use subscribe(QStringList)");
-}
-
-void MotilalPoller::subscribe(const QStringList& symbols) {
-    QSet<QString> set(symbols_.begin(), symbols_.end());
-    for (const QString& s : symbols) {
-        if (!s.isEmpty())
-            set.insert(s);
+void MotilalPoller::send_feed_request(const QStringList& feed_keys, bool subscribe) {
+    for (const QString& key : feed_keys) {
+        symbols_.removeAll(key);
+        if (subscribe)
+            symbols_.append(key);
     }
-    symbols_ = QStringList(set.begin(), set.end());
-    LOG_DEBUG(TAG_MO_POLL, QString("Subscribed %1 symbols").arg(symbols_.size()));
-}
-
-void MotilalPoller::unsubscribe() {
-    symbols_.clear();
-    clear_tick_cache();
+    LOG_DEBUG(TAG_MO_POLL, QString("Polling %1 symbols").arg(symbols_.size()));
+    poll_once(); // at once: do not wait a full pause for what was just asked for
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -85,22 +62,15 @@ void MotilalPoller::unsubscribe() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 void MotilalPoller::poll_once() {
-    if (symbols_.isEmpty())
+    if (!polling_ || fetching_ || symbols_.isEmpty())
         return;
-
-    // Skip if a previous fetch is still running — Motilal's REST endpoint can be
-    // slower than the 200ms cadence, and we must not stack overlapping calls.
-    bool expected = false;
-    if (!fetching_.compare_exchange_strong(expected, true))
-        return;
-
-    const BrokerCredentials creds = creds_;
-    const QVector<QString> symbols(symbols_.begin(), symbols_.end());
+    fetching_ = true;
+    poll_timer_.stop();
 
     // P8: QPointer guard — the poller may be destroyed before the worker
     // lambda runs; bail out instead of dereferencing a dangling this.
     QPointer<MotilalPoller> self = this;
-    (void)QtConcurrent::run([self, creds, symbols]() {
+    (void)QtConcurrent::run([self, creds = creds_, symbols = QVector<QString>(symbols_)]() {
         IBroker* broker = BrokerRegistry::instance().get("motilal");
         ApiResponse<QVector<BrokerQuote>> resp;
         if (broker)
@@ -108,19 +78,22 @@ void MotilalPoller::poll_once() {
         else
             resp.error = QStringLiteral("motilal broker not registered");
 
-        if (!self) {
+        if (!self)
             return; // poller gone — nothing to deliver
-        }
 
         QMetaObject::invokeMethod(
             self,
             [self, resp]() {
                 if (!self)
                     return;
-                self->fetching_.store(false);
+                self->fetching_ = false;
+                if (!self->polling_)
+                    return; // closed meanwhile
+                self->poll_timer_.start(self->ticks_due(QDateTime::currentDateTimeUtc()) ? kPollPauseMs
+                                                                                         : kPollPauseClosedMs);
 
-                // Polls run every 200 ms: log the state once per change (WARN when polling
-                // starts failing, DEBUG while it keeps failing, INFO when it works again).
+                // Log the state once per change (WARN when polling starts failing, DEBUG
+                // while it keeps failing, INFO when it works again).
                 const QString state_key =
                     QStringLiteral("poll@") + QString::number(reinterpret_cast<quintptr>(self.data()), 16);
                 if (!resp.success || !resp.data.has_value()) {
@@ -140,13 +113,18 @@ void MotilalPoller::poll_once() {
                                                {{"failed_polls", recovered.observations_in_previous},
                                                 {"duration_ms", recovered.ms_in_previous}}));
 
-                for (BrokerQuote q : resp.data.value()) {
-                    self->note_tick();
-                    // OHLC carryforward — preserve last non-zero values.
-                    BrokerQuote merged = self->merge_tick(q.symbol, q);
-                    if (merged.timestamp == 0)
-                        merged.timestamp = QDateTime::currentMSecsSinceEpoch();
-                    emit self->tick_received(merged);
+                for (const BrokerQuote& answered : resp.data.value()) {
+                    const auto inst = self->listing(answered.symbol);
+                    if (!inst)
+                        continue; // dropped while the round was running
+                    BrokerQuote q = answered;
+                    q.symbol = inst->symbol;
+                    q.exchange = inst->exchange;
+                    const BrokerQuote merged = self->merge_tick(answered.symbol, q);
+                    if (merged.ltp > 0.0)
+                        emit self->tick_received(merged);
+                    if (!self)
+                        return; // a slot closed the account
                 }
             },
             Qt::QueuedConnection);

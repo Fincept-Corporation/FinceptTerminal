@@ -532,9 +532,21 @@ void WalletBalanceProducer::start_stream_for(const QString& pubkey) {
         if (!self) {
             return;
         }
+        // Not an error of the balance: the heartbeat goes on reading it over REST and reports
+        // its own failures.
         LOG_TRANSITION("WalletBalanceProducer", QStringLiteral("ws|") + pubkey, 1, LogLevel::Warn,
                        logf("Wallet balance stream failed, reconnecting", {{"wallet", log_mask(pubkey)}, {"error", err}}));
-        fincept::datahub::DataHub::instance().publish_error(self->topic_for_pubkey(pubkey), err);
+    });
+
+    QObject::connect(s->ws, &WebSocketClient::gave_up, this, [self, pubkey](const QString& reason) {
+        if (!self) {
+            return;
+        }
+        // HomeTab tells a notice from a failed fetch by its first two words.
+        fincept::datahub::DataHub::instance().publish_error(
+            self->topic_for_pubkey(pubkey),
+            QStringLiteral("STREAM unavailable: ") +
+                tr("%1. The balance is read every %2 seconds instead.").arg(reason).arg(kFncptHeartbeatMs / 1000));
     });
 
     QObject::connect(s->ws, &WebSocketClient::message_received, this, [self, pubkey](const QString& msg) {

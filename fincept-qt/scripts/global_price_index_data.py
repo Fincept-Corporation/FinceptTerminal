@@ -74,91 +74,93 @@ def get_big_mac_index(year: int = None) -> Any:
             "year_filter": year, "count": len(records), "data": records}
 
 
+# type -> column of the World Bank Pink Sheet's index table (2010=100)
+COMMODITY_INDICES = {
+    "energy": "Energy",
+    "non_energy": "Non-energy",
+    "agriculture": "Agriculture",
+    "metals": "Metals & Minerals",
+    "food": "Food",
+    "precious_metals": "Precious Metals",
+    "total": "Total Index",
+}
+
+
 def get_economist_commodity_index(type_: str = "energy",
                                     start_date: str = None, end_date: str = None) -> Any:
-    # Use World Bank commodity indices as proxy for Economist indices
-    indicator_map = {
-        "energy": "PENERGYINDEXM",
-        "non_energy": "PNRGINDEXM",
-        "agriculture": "PAGRIINDEXM",
-        "metals": "PMETALSINDEXM",
-        "food": "PFOODINDEXM"
-    }
-    indicator = indicator_map.get(type_.lower(), "PENERGYINDEXM")
-    url = f"{WB_API_BASE}/en/indicator/{indicator}"
-    params = {"format": "json", "per_page": 500}
-    if start_date:
-        params["date"] = f"{start_date}:{end_date or '2024'}"
+    """Monthly World Bank commodity price index (the Economist's own index is not public)."""
+    import world_bank_commodity_data as pink
+
+    name = COMMODITY_INDICES.get(type_.lower())
+    if name is None:
+        return {"error": f"Unknown index {type_!r}. Choose one of: {', '.join(COMMODITY_INDICES)}", "code": "bad_args"}
     try:
-        resp = session.get(url, params=params, timeout=30)
-        resp.raise_for_status()
-        data = resp.json()
-        if isinstance(data, list) and len(data) > 1:
-            records = [{"date": r.get("date"), "value": r.get("value")}
-                       for r in (data[1] or []) if r.get("value") is not None]
-            return {"index_type": type_, "indicator": indicator,
-                    "source": "World Bank / Pink Sheet", "data": records}
-        return data
-    except Exception as e:
-        return {"error": f"Request failed: {str(e)}"}
+        start_year = int(start_date[:4]) if start_date else 2000
+        end_year = int(end_date[:4]) if end_date else None
+    except ValueError:
+        return {"error": "start_date and end_date must begin with a year, such as 2020-01", "code": "bad_args"}
+    answer = pink.get_commodity_index(start_year, end_year)
+    if "error" in answer:
+        return answer
+    # The workbook writes "Metals  & Minerals" with two blanks
+    series = {" ".join(k.split()): v for k, v in answer["data"].items()}.get(name)
+    if not series:
+        return {"error": f"The World Bank has no index named {name!r} in this period", "code": "no_data"}
+    return {"index_type": type_, "indicator": name, "unit": f"Index, {answer['base']}", "updated": answer["updated"],
+            "source": "World Bank Pink Sheet", "data": series}
 
 
-def get_cpi_comparison(countries: str = "US,GB,DE,JP", year: int = 2023) -> Any:
-    country_list = [c.strip().upper() for c in countries.split(',')]
+def _wb_values(country: str, indicator: str, date: str = None) -> Any:
+    """[{year, value}, ...] newest first (without `date` only the latest value), or {"error": ...}."""
+    url = f"{WB_API_BASE}/country/{country}/indicator/{indicator}"
+    params = {"format": "json", "per_page": 200, **({"date": date} if date else {"mrnev": 1})}
+    try:
+        response = session.get(url, params=params, timeout=30)
+        response.raise_for_status()
+        data = response.json()
+    except requests.exceptions.RequestException as e:
+        message = fc.request_error("World Bank API", e)
+        return {"error": message, "code": fc.classify_error(message)}
+    except ValueError:
+        return {"error": "World Bank API returned a response that is not JSON", "code": "upstream_down"}
+    rows = [{"country": (r.get("country") or {}).get("value"), "year": r.get("date"), "value": r["value"]}
+            for r in (data[1] if isinstance(data, list) and len(data) > 1 and data[1] else []) if r.get("value") is not None]
+    return rows or {"error": f"The World Bank has no data for {country}", "code": "no_data"}
+
+
+def get_cpi_comparison(countries: str = "US,GB,DE,JP", year: int = None) -> Any:
+    """The CPI of each country in a year; without one its latest, and the row says which year that is."""
+    country_list = [c.strip().upper() for c in countries.split(',') if c.strip()]
     results = {}
     for country in country_list:
-        url = f"{WB_API_BASE}/country/{country}/indicator/FP.CPI.TOTL"
-        params = {"format": "json", "date": str(year), "per_page": 5}
-        try:
-            resp = session.get(url, params=params, timeout=30)
-            resp.raise_for_status()
-            data = resp.json()
-            if isinstance(data, list) and len(data) > 1 and data[1]:
-                val = data[1][0]
-                results[country] = {
-                    "country": val.get("country", {}).get("value"),
-                    "year": val.get("date"),
-                    "cpi": val.get("value")
-                }
-        except Exception as e:
-            results[country] = {"error": str(e)}
-    return {"indicator": "CPI (2010=100)", "year": year, "countries": results}
+        rows = _wb_values(country, "FP.CPI.TOTL", str(year) if year else None)
+        results[country] = rows if isinstance(rows, dict) else {"country": rows[0]["country"], "year": rows[0]["year"],
+                                                                "cpi": rows[0]["value"]}
+    return {"indicator": "CPI (2010=100)", "year": year or "latest", "countries": results}
 
 
-def get_ppp_rates(country: str = "US", year: int = 2023) -> Any:
-    url = f"{WB_API_BASE}/country/{country}/indicator/PA.NUS.PPP"
-    params = {"format": "json", "date": f"2015:{year}", "per_page": 20}
-    try:
-        resp = session.get(url, params=params, timeout=30)
-        resp.raise_for_status()
-        data = resp.json()
-        if isinstance(data, list) and len(data) > 1:
-            records = [{"year": r.get("date"), "ppp_rate": r.get("value")}
-                       for r in (data[1] or []) if r.get("value") is not None]
-            return {"country": country, "indicator": "PPP conversion factor (LCU per intl $)",
-                    "data": records}
-        return data
-    except Exception as e:
-        return {"error": f"Request failed: {str(e)}"}
+def get_ppp_rates(country: str = "US", year: int = None) -> Any:
+    rows = _wb_values(country, "PA.NUS.PPP", f"2015:{year or fc.ago(fmt='%Y')}")
+    if isinstance(rows, dict):
+        return rows
+    return {"country": country, "indicator": "PPP conversion factor (LCU per intl $)",
+            "data": [{"year": r["year"], "ppp_rate": r["value"]} for r in rows]}
 
 
-def get_price_level_index(country: str = "US", year: int = 2023) -> Any:
-    url = f"{WB_API_BASE}/country/{country}/indicator/PA.NUS.PRVT.PP"
-    params = {"format": "json", "date": f"2015:{year}", "per_page": 20}
-    try:
-        resp = session.get(url, params=params, timeout=30)
-        resp.raise_for_status()
-        data = resp.json()
-        if isinstance(data, list) and len(data) > 1:
-            records = [{"year": r.get("date"), "price_level": r.get("value")}
-                       for r in (data[1] or []) if r.get("value") is not None]
-            country_name = data[1][0].get("country", {}).get("value") if data[1] else country
-            return {"country": country, "country_name": country_name,
-                    "indicator": "Price level ratio of PPP conversion factor to market exchange rate",
-                    "data": records}
-        return data
-    except Exception as e:
-        return {"error": f"Request failed: {str(e)}"}
+def get_price_level_index(country: str = "US", year: int = None) -> Any:
+    """The price level against the United States: PPP conversion factor over market exchange rate (0.25 = a
+    dollar changed at the bank buys four times as much). Both are published; their ratio no longer is."""
+    period = f"2015:{year or fc.ago(fmt='%Y')}"
+    ppp = _wb_values(country, "PA.NUS.PPP", period)
+    rate = _wb_values(country, "PA.NUS.FCRF", period)
+    for rows in (ppp, rate):
+        if isinstance(rows, dict):
+            return rows
+    by_year = {r["year"]: r["value"] for r in rate}
+    return {"country": country, "country_name": ppp[0]["country"],
+            "indicator": "Price level ratio of PPP conversion factor (GDP) to market exchange rate",
+            "data": [{"year": r["year"], "price_level": round(r["value"] / by_year[r["year"]], 4)}
+                     for r in ppp if by_year.get(r["year"])]}
 
 
 def main(args=None):
@@ -170,24 +172,24 @@ def main(args=None):
     command = args[0]
     result = {"error": f"Unknown command: {command}"}
     if command == "big_mac":
-        year = int(args[1]) if len(args) > 1 else None
+        year = int(args[1]) if len(args) > 1 and args[1] else None
         result = get_big_mac_index(year)
     elif command == "commodity_index":
         type_ = args[1] if len(args) > 1 else "energy"
-        start_date = args[2] if len(args) > 2 else None
-        end_date = args[3] if len(args) > 3 else None
+        start_date = args[2] if len(args) > 2 and args[2] else None
+        end_date = args[3] if len(args) > 3 and args[3] else None
         result = get_economist_commodity_index(type_, start_date, end_date)
     elif command == "cpi_comparison":
         countries = args[1] if len(args) > 1 else "US,GB,DE,JP"
-        year = int(args[2]) if len(args) > 2 else 2023
+        year = int(args[2]) if len(args) > 2 and args[2] else None
         result = get_cpi_comparison(countries, year)
     elif command == "ppp":
         country = args[1] if len(args) > 1 else "US"
-        year = int(args[2]) if len(args) > 2 else 2023
+        year = int(args[2]) if len(args) > 2 and args[2] else None
         result = get_ppp_rates(country, year)
     elif command == "price_level":
         country = args[1] if len(args) > 1 else "US"
-        year = int(args[2]) if len(args) > 2 else 2023
+        year = int(args[2]) if len(args) > 2 and args[2] else None
         result = get_price_level_index(country, year)
     print(json.dumps(result))
 

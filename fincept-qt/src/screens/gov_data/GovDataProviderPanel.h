@@ -148,6 +148,7 @@ class GovDataProviderPanel : public QWidget {
 
     // Optional portal selector bar (CKAN universal panel only)
     QLabel* portal_label_ = nullptr;
+    QLabel* portal_note_ = nullptr; ///< said when the user's own country has no portal here
     QComboBox* portal_combo_ = nullptr;
     QString portal_;            // code of the selected portal ("" until the list has loaded)
     bool portals_loaded_ = false;

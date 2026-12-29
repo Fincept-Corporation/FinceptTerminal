@@ -72,6 +72,8 @@ class ExchangeSessionManager : public QObject, public fincept::datahub::Producer
     // Publisher callbacks injected into each session. Applies per-topic policy
     // gating so unsupported exchanges simply drop to the floor.
     SessionPublisher build_publisher();
+    /// Why live prices are down, on every topic of this exchange that has a subscriber.
+    void publish_stream_error(const QString& exchange_id, const QString& message);
 
     bool hub_registered_ = false;
 

@@ -1,9 +1,8 @@
-// MaCases.cpp — MA-8: named cases. SAVE CASE stores the visible analysis's inputs (and the module's company /
-// deal-grid inputs) with the result on screen; CASES lists the module's saved cases to reopen (inputs restored, the
-// analysis re-run), to compare with the result on screen (headline figures side by side with the difference), or to
-// delete. Storage: services::ma::MaCaseStore (SQL on a worker thread).
+// MaCases.cpp — MA-8: named cases. SAVE CASE stores the visible analysis's inputs (those it reads from other sub-tabs
+// and the module's company / deal-grid inputs included) with the result on screen; CASES lists the module's saved cases
+// to reopen (inputs restored, the analysis re-run), to compare with the result on screen (headline figures side by side
+// with the difference), or to delete. Storage: services::ma::MaCaseStore (SQL on a worker thread).
 #include "screens/ma_analytics/MAModulePanel.h"
-
 #include "screens/ma_analytics/MaResultFormat.h"
 #include "services/ma_analytics/MaCaseStore.h"
 #include "ui/theme/Theme.h"
@@ -11,6 +10,7 @@
 #include "ui/widgets/InputMemory.h"
 #include "ui/widgets/symbol/SymbolSearchBox.h"
 
+#include <QComboBox>
 #include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -42,6 +42,22 @@ QJsonValue ma_case_at(const QJsonObject& root, const QString& path) {
         v = v.toObject().value(part);
     }
     return v;
+}
+
+/// Puts a drop-down's saved choice back: {"d": item data, "t": text}, as ui::InputMemory keeps it. Entries that had
+/// no data of their own when the case was saved hold today's data as their text ("ev_revenue").
+void ma_case_restore_choice(QComboBox* cb, const QJsonValue& saved) {
+    const QVariant data = saved.toObject().value(QStringLiteral("d")).toVariant();
+    const QString text = saved.isString() ? saved.toString() : saved.toObject().value(QStringLiteral("t")).toString();
+    int index = data.isNull() || data.toString().isEmpty() ? -1 : cb->findData(data);
+    if (index < 0 && !text.isEmpty())
+        index = cb->findText(text);
+    if (index < 0 && !text.isEmpty())
+        index = cb->findData(text);
+    if (index >= 0)
+        cb->setCurrentIndex(index);
+    else if (cb->isEditable() && !text.isEmpty())
+        cb->setEditText(text);
 }
 
 } // namespace
@@ -90,6 +106,12 @@ void MAModulePanel::save_case() {
     c.module = module_.key;
     c.context = context;
     c.inputs.insert(QStringLiteral("view"), QJsonObject::fromVariantMap(mem->values()));
+    QJsonObject sources;
+    for (const QString& source : input_sources(context))
+        if (ui::InputMemory* m = memories_.value(source))
+            sources.insert(source, QJsonObject::fromVariantMap(m->values()));
+    if (!sources.isEmpty())
+        c.inputs.insert(QStringLiteral("sources"), sources);
     if (module_memory_)
         c.inputs.insert(QStringLiteral("module"), QJsonObject::fromVariantMap(module_memory_->values()));
     if (pane_->has_result())
@@ -157,11 +179,7 @@ void MAModulePanel::load_case(const MaCase& c) {
             } else if (auto* i = int_inputs_.value(key, nullptr)) {
                 i->setValue(it.value().toVariant().toInt());
             } else if (auto* cb = combo_inputs_.value(key, nullptr)) {
-                const QString t = it.value().toVariant().toString();
-                if (cb->isEditable())
-                    cb->setEditText(t);
-                else if (cb->findText(t) >= 0)
-                    cb->setCurrentText(t);
+                ma_case_restore_choice(cb, it.value());
             } else if (auto* box = findChild<ui::SymbolSearchBox*>(key)) {
                 box->set_text(it.value().toVariant().toString());
             } else if (auto* mirror = findChild<QPlainTextEdit*>(key)) {
@@ -170,9 +188,17 @@ void MAModulePanel::load_case(const MaCase& c) {
         }
     };
     apply(c.inputs.value(QStringLiteral("module")).toObject());
+    const QJsonObject sources = c.inputs.value(QStringLiteral("sources")).toObject();
+    for (auto it = sources.begin(); it != sources.end(); ++it)
+        apply(it.value().toObject());
     apply(c.inputs.value(QStringLiteral("view")).toObject());
     sub_tabs_->setCurrentIndex(index);
-    status_label_->setText(tr("Case \"%1\" opened").arg(c.name));
+    // Cases of earlier versions hold only the inputs of their own sub-tab.
+    status_label_->setText(sources.isEmpty() && !input_sources(c.context).isEmpty()
+                               ? tr("Case \"%1\" opened. It was saved without the inputs of the other tabs: the "
+                                    "current ones are used.")
+                                     .arg(c.name)
+                               : tr("Case \"%1\" opened").arg(c.name));
     if (pane_ && pane_->view() == c.context)
         pane_->run(); // the inputs are restored; the result is computed again from them
 }
@@ -185,6 +211,10 @@ void MAModulePanel::compare_case(const MaCase& c) {
     const QJsonObject then = ma_fmt::ma_flatten_result(c.result);
     const QString intrinsic = module_.id == services::ma::ModuleId::Deals ? QStringLiteral("USD") : QString();
     const fincept::ui::result::Options o = ma_fmt::ma_result_options(context, now, intrinsic);
+    const fincept::ui::result::Options o_then = ma_fmt::ma_result_options(context, then, intrinsic);
+    // Two amounts in different currencies have no difference worth showing.
+    const bool one_currency =
+        now.value(QStringLiteral("currency")).toString() == then.value(QStringLiteral("currency")).toString();
     QStringList paths = ma_fmt::ma_headline_paths(context, now);
     for (const QString& p : ma_fmt::ma_headline_paths(context, then))
         if (!paths.contains(p))
@@ -204,8 +234,10 @@ void MAModulePanel::compare_case(const MaCase& c) {
         QList<QStandardItem*> row;
         row << new QStandardItem(fincept::ui::result::humanize(key));
         row << new QStandardItem(a.isUndefined() ? QStringLiteral("-") : fincept::ui::result::format_value(a, unit, o));
-        row << new QStandardItem(b.isUndefined() ? QStringLiteral("-") : fincept::ui::result::format_value(b, unit, o));
-        row << new QStandardItem(std::isfinite(av) && std::isfinite(bv)
+        row << new QStandardItem(b.isUndefined() ? QStringLiteral("-")
+                                                 : fincept::ui::result::format_value(b, unit, o_then));
+        const bool comparable = one_currency || unit != fincept::ui::result::Unit::Money;
+        row << new QStandardItem(std::isfinite(av) && std::isfinite(bv) && comparable
                                      ? fincept::ui::result::format_number(av - bv, unit, o, /*sign=*/true)
                                      : QString());
         for (int i = 1; i < row.size(); ++i)

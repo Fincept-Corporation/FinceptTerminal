@@ -222,6 +222,7 @@ QWidget* MaritimeScreen::build_left_panel() {
         bvl->setContentsMargins(10, 8, 10, 8);
         bvl->setSpacing(3);
         auto* lbl = new QLabel(label, box);
+        lbl->setWordWrap(true);
         mt_set_role(lbl, "statCap");
         auto* val = new QLabel(value, box);
         mt_set_role(val, "statVal");
@@ -250,14 +251,21 @@ QWidget* MaritimeScreen::build_left_panel() {
     grid->addWidget(make_stat(tr("MOVING"), QStringLiteral("stat_moving"), "—", "positive", &stat_moving_cap_,
                               &stat_moving_),
                     1, 0);
-    grid->addWidget(make_stat(tr("AVG SPEED"), QStringLiteral("stat_speed"), "—", nullptr, &stat_speed_cap_, &stat_speed_),
-                    1, 1);
+    grid->addWidget(
+        make_stat(tr("AVG SPEED, MOVING"), QStringLiteral("stat_speed"), "—", nullptr, &stat_speed_cap_, &stat_speed_),
+        1, 1);
     grid->addWidget(make_stat(tr("ROUTES"), QStringLiteral("stat_routes"), "—", nullptr, &stat_routes_cap_, &stat_routes_),
                     2, 0);
     grid->addWidget(make_stat(tr("DEST PORTS"), QStringLiteral("stat_ports"), "—", nullptr, &stat_ports_cap_, &stat_ports_),
                     2, 1);
 
     vl->addLayout(grid);
+
+    stat_scope_lbl_ = new QLabel(panel);
+    stat_scope_lbl_->setWordWrap(true);
+    mt_set_role(stat_scope_lbl_, "hint");
+    stat_scope_lbl_->hide();
+    vl->addWidget(stat_scope_lbl_);
 
     vl->addSpacing(8);
     routes_title_ = new QLabel(tr("TRADE CORRIDORS"), panel);
@@ -458,7 +466,7 @@ QWidget* MaritimeScreen::build_center_panel() {
     const std::pair<const char*, QString> history_tiles[] = {{"positions", tr("POSITIONS")},
                                                              {"first", tr("FIRST FIX")},
                                                              {"last", tr("LAST FIX")},
-                                                             {"avg", tr("AVG SPEED (KN)")},
+                                                             {"avg", tr("AVG SPEED, MOVING (KN)")},
                                                              {"max", tr("MAX SPEED (KN)")}};
     for (const auto& [key, label] : history_tiles)
         history_kpis_->add_tile(QString::fromLatin1(key), label)->set_compact(true);

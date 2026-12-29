@@ -11,8 +11,10 @@
 #include "services/workflow/NodeRegistry.h"
 #include "services/workflow/RiskManager.h"
 #include "services/workflow/WorkflowExecutor.h"
+#include "services/workflow/WorkflowGate.h"
 #include "services/workflow/adapters/TradingBridgeLogic.h"
 #include "services/workflow/adapters/WorkflowDbQuery.h"
+#include "services/workflow/adapters/WorkflowPaperBook.h"
 #include "storage/repositories/WorkflowRepository.h"
 #include "storage/sqlite/Database.h"
 #include "trading/AccountManager.h"
@@ -21,18 +23,24 @@
 #include "trading/ExchangeService.h"
 #include "trading/ExchangeSession.h"
 #include "trading/ExchangeSessionManager.h"
+#include "trading/ExitPlans.h"
+#include "trading/OrderMatcher.h"
 #include "trading/OrderThreadPool.h"
+#include "trading/OrderValidator.h"
 #include "trading/PaperMarkService.h"
 #include "trading/PaperTrading.h"
+#include "trading/TradeSizing.h"
 #include "trading/TradingTypes.h"
 #include "trading/UnifiedTrading.h"
-#include "ui/formatting/NumberFormat.h"
+#include "trading/instruments/InstrumentService.h"
 
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QNetworkReply>
@@ -52,7 +60,11 @@
 #include <QXmlStreamReader>
 #include <QtConcurrent/QtConcurrent>
 
+#include <algorithm>
+#include <cmath>
+#include <memory>
 #include <optional>
+#include <utility>
 
 using fincept::python::extract_json;
 using fincept::python::PythonResult;
@@ -73,9 +85,9 @@ static QString bridge_csv_cell(const QJsonValue& v) {
     return s;
 }
 
-// Rows -> CSV text. The header is the union of every row's keys (first-seen order) — taking
-// it from row 0 alone dropped any column that first appears later.
-static QString bridge_csv_from_rows(const QJsonArray& rows) {
+// The columns of a table: the union of every row's keys (first-seen order) — taking them
+// from row 0 alone dropped any column that first appears later.
+static QStringList bridge_row_headers(const QJsonArray& rows) {
     QStringList headers;
     for (const QJsonValue& row : rows) {
         if (!row.isObject())
@@ -85,6 +97,12 @@ static QString bridge_csv_from_rows(const QJsonArray& rows) {
                 headers << key;
         }
     }
+    return headers;
+}
+
+// Rows -> CSV text.
+static QString bridge_csv_from_rows(const QJsonArray& rows) {
+    const QStringList headers = bridge_row_headers(rows);
     QString csv;
     if (headers.isEmpty())
         return csv;
@@ -104,6 +122,60 @@ static QString bridge_csv_from_rows(const QJsonArray& rows) {
     return csv;
 }
 
+// One value in a PDF report. A value that is missing prints as "-": it used to print as 0.0000,
+// a price or a P&L of zero that nobody measured.
+static QString bridge_pdf_text(const QJsonValue& v) {
+    if (v.isDouble())
+        return QString::number(v.toDouble(), 'f', 4);
+    if (v.isNull() || v.isUndefined())
+        return QStringLiteral("-");
+    return ExpressionEngine::value_to_string(v);
+}
+
+// What a file node writes for a value: tables and objects as JSON, anything else as its text (a
+// number used to be written as an empty list).
+static QString bridge_file_text(const QJsonValue& v, QJsonDocument::JsonFormat format) {
+    if (v.isObject())
+        return QString::fromUtf8(QJsonDocument(v.toObject()).toJson(format));
+    if (v.isArray())
+        return QString::fromUtf8(QJsonDocument(v.toArray()).toJson(format));
+    return ExpressionEngine::value_to_string(v);
+}
+
+// Writes `bytes` to the open `file` and closes it. False with the reason in `error` when they
+// did not all reach the disk (full, unplugged, no permission): that used to be logged only,
+// and the node reported success with the full size.
+static bool bridge_write_all(QFile& file, const QByteArray& bytes, QString* error) {
+    bool ok = file.write(bytes) == bytes.size() && file.flush();
+    QString why = file.errorString();
+    file.close();
+    if (ok && file.error() != QFileDevice::NoError) {
+        ok = false;
+        why = file.errorString();
+    }
+    if (ok)
+        return true;
+    LOG_ERROR("ServiceBridges", logf("Workflow file node could not write",
+                                     {{"path", log_path(file.fileName())}, {"bytes", bytes.size()}, {"error", why}}));
+    *error = QCoreApplication::translate("ServiceBridges", "The file was not written completely: %1").arg(why);
+    return false;
+}
+
+// Whether an account's orders go to the terminal's simulator: it is in PAPER mode, and its broker
+// has no paper venue of its own.
+static bool wfb_is_simulated(const fincept::trading::BrokerAccount& account) {
+    return account.trading_mode == QLatin1String("paper") &&
+           !fincept::trading::UnifiedTrading::instance().uses_native_paper(account.account_id);
+}
+
+// The most the exchange takes of `order`'s instrument in one order; 0 = there is no limit.
+static double wfb_largest_order(const QString& account_id, const fincept::trading::UnifiedOrder& order) {
+    using namespace fincept::trading;
+    return wfb_is_simulated(AccountManager::instance().get_account(account_id))
+               ? 0
+               : UnifiedTrading::largest_order(order.symbol, order.exchange);
+}
+
 // Semi-Auto gate for headless workflow order nodes. When the account is in
 // Semi-Auto mode, queue the (entry) order for manual approval — it surfaces in
 // the status-bar Pending Orders popover — report a "queued" result via cb, and
@@ -112,10 +184,16 @@ static QString bridge_csv_from_rows(const QJsonArray& rows) {
 // ops (close position, protective stops) must stay immediate.
 static bool gate_or_queue(const QString& account_id, const fincept::trading::UnifiedOrder& order,
                           const std::function<void(bool, QJsonValue, QString)>& cb) {
-    if (!fincept::trading::ActionCenter::instance().should_queue(account_id, "placeorder"))
+    using fincept::trading::ActionCenter;
+    if (!ActionCenter::instance().should_queue(account_id, "placeorder"))
         return false;
-    const QString pid = fincept::trading::ActionCenter::instance().queue_order(
-        account_id, "placeorder", fincept::trading::ActionCenter::serialize_unified_order(order));
+    QString kind = QStringLiteral("placeorder");
+    QJsonObject request = ActionCenter::serialize_unified_order(order);
+    if (const double most = wfb_largest_order(account_id, order); most > 0 && order.quantity > most) {
+        kind = QStringLiteral("splitorder"); // approved, it goes out in orders the exchange takes
+        request[QStringLiteral("splitsize")] = most;
+    }
+    const QString pid = ActionCenter::instance().queue_order(account_id, kind, request);
     QJsonObject out;
     out["status"] = pid.isEmpty() ? "queue_failed" : "queued_for_approval";
     out["pending_id"] = pid;
@@ -216,36 +294,24 @@ static QString find_account_for_broker(const QString& broker_id) {
     return accounts.isEmpty() ? QString{} : accounts[0].account_id;
 }
 
-static QString ensure_paper_portfolio() {
-    using namespace fincept::trading;
-    auto existing = pt_find_portfolio("workflow_default", "");
-    if (existing.has_value())
-        return existing->id;
-    // A new book's cash is in the user's display currency (Settings > Currency &
-    // Number Format); orders in other currencies convert at a real rate.
-    auto p = pt_create_portfolio("workflow_default", 1000000.0, fincept::ui::formatting::display_currency());
-    return p.id;
+static QString wfb_tr(const char* text) {
+    return QCoreApplication::translate("ServiceBridges", text);
+}
+
+// Whether the run a node belongs to may still place orders. A node that waited for a price or
+// for its next tranche asks again before it sends anything: STOP may have come in between.
+static bool wfb_run_alive(const QString& run_token) {
+    return run_token.isEmpty() || WorkflowExecutor::is_run_active(run_token);
 }
 
 // A paper order of the workflow paper portfolio, by id (the paper engine has no by-id accessor).
 static std::optional<fincept::trading::PtOrder> wfb_find_paper_order(const QString& order_id) {
     using namespace fincept::trading;
-    for (const auto& o : pt_get_orders(ensure_paper_portfolio())) {
+    for (const auto& o : pt_get_orders(paper_book::portfolio_id())) {
         if (o.id == order_id)
             return o;
     }
     return std::nullopt;
-}
-
-// Resolve an account_id for a trading node: prefer the explicit account_id param,
-// otherwise fall back to the first active account for the given broker. Returns
-// empty when neither resolves (caller reports a friendly "no account" error).
-static QString resolve_account_id(const QString& account_id_param, const QString& broker_id) {
-    using namespace fincept::trading;
-    QString aid = account_id_param.trimmed();
-    if (!aid.isEmpty() && AccountManager::instance().has_account(aid))
-        return aid;
-    return find_account_for_broker(broker_id);
 }
 
 // Map a node's product param ("delivery"/"intraday"/"margin"/"mtf", or "CNC"/"MIS"/"NRML"/...)
@@ -260,38 +326,696 @@ static fincept::trading::ProductType parse_product(const QString& p) {
     return product_from_broker_str(p);
 }
 
-// The open position a close / protective-stop node acts on: exact symbol match
-// (normalised — never a substring, so RELIANCE cannot hit RELIANCEPP), narrowed by
-// product when several products hold the same symbol. `error` explains a miss.
-static bool wfb_pick_position(const QVector<fincept::trading::BrokerPosition>& positions, const QString& symbol,
-                              const QString& product_hint, fincept::trading::BrokerPosition& out, QString& error) {
-    QVector<fincept::trading::BrokerPosition> matches;
-    for (const auto& p : positions) {
-        if (bridge_logic::position_direction(p.quantity, p.side) != 0 && bridge_logic::symbols_match(p.symbol, symbol))
-            matches.append(p);
-    }
-    if (matches.size() > 1 && !product_hint.isEmpty()) {
-        QVector<fincept::trading::BrokerPosition> by_product;
-        for (const auto& p : matches) {
-            if (parse_product(p.product_type) == parse_product(product_hint))
-                by_product.append(p);
-        }
-        if (!by_product.isEmpty())
-            matches = by_product;
-    }
-    if (matches.isEmpty()) {
-        error = QString("No open position in %1 — nothing to act on").arg(symbol);
-        return false;
-    }
-    if (matches.size() > 1) {
-        error = QString("%1 has %2 open positions in different products — set Product Type to choose one")
-                    .arg(symbol)
-                    .arg(matches.size());
-        return false;
-    }
-    out = matches.first();
-    return true;
+// Why a node that acts on a position has none to act on, for bridge_logic::pick_position().
+static QString wfb_pick_problem(int picked, const QString& symbol) {
+    return picked == bridge_logic::kSeveralPositions
+               ? wfb_tr("There is more than one open position in %1. Set Product Type and Exchange to choose one.")
+                     .arg(symbol)
+               : wfb_tr("There is no open position in %1").arg(symbol);
 }
+
+// The exchange of what the workflow paper book has in `symbol`: a position, else a resting order.
+// Empty when there is nothing, or when it is not known.
+static QString wfb_paper_venue(const QString& symbol) {
+    using namespace fincept::trading;
+    const QString book = paper_book::portfolio_id();
+    for (const auto& p : pt_get_positions(book)) {
+        if (p.quantity > 0 && bridge_logic::symbols_match(p.symbol, symbol))
+            return paper_book::exchange_of(p.symbol);
+    }
+    for (const auto& o : pt_get_orders(book, QStringLiteral("pending"))) {
+        if (bridge_logic::symbols_match(o.symbol, symbol))
+            return o.exchange;
+    }
+    return {};
+}
+
+// The open position of the workflow paper book a node acts on; nullopt with `error` when there is
+// none, or when the node does not say which.
+static std::optional<fincept::trading::PtPosition>
+wfb_pick_paper_position(const QString& symbol, const QString& exchange, const QString& product, QString* error) {
+    using namespace fincept::trading;
+    const auto book = pt_get_positions(paper_book::portfolio_id());
+    QVector<bridge_logic::PositionLine> lines;
+    for (const auto& p : book)
+        lines.append({p.quantity > 0 && bridge_logic::symbols_match(p.symbol, symbol),
+                      product_from_broker_str(p.product) == parse_product(product),
+                      paper_book::exchange_of(p.symbol).compare(exchange, Qt::CaseInsensitive) == 0});
+    const int picked = bridge_logic::pick_position(lines);
+    if (picked >= 0)
+        return book[picked];
+    *error = wfb_pick_problem(picked, symbol);
+    return std::nullopt;
+}
+
+// An order for the workflow paper book.
+struct WfbPaperOrder {
+    QString symbol;
+    QString exchange;
+    QString side; // "buy" | "sell"
+    QString type; // "market" | "limit" | "stop" | "stop_limit"
+    double quantity = 0;
+    std::optional<double> price;
+    std::optional<double> stop_price;
+    double stop_loss = 0; // of the position it opens; 0 = none
+    double take_profit = 0;
+    double trail = 0; // > 0: the stop loss follows the price at this distance
+    QString product;
+    bool reduce_only = false;
+    QString source;
+};
+
+// Why the stop loss and take profit of a paper order would protect nothing; empty when they would.
+// Only the delayed public prices can reach them.
+static QString wfb_paper_exits_problem(const WfbPaperOrder& o, double market_price,
+                                       const fincept::trading::PtDelayedQuote& quote) {
+    using namespace fincept::trading;
+    if (!(o.stop_loss > 0) && !(o.take_profit > 0) && !(o.trail > 0))
+        return {};
+    const bool buy = o.side != QLatin1String("sell");
+    double entry = o.type == QLatin1String("market") ? market_price : o.price.value_or(o.stop_price.value_or(0));
+    if (o.type == QLatin1String("limit") && quote.valid()) // it may fill at a better price at once
+        entry = buy ? std::min(entry, quote.price) : std::max(entry, quote.price);
+    if (const QString problem = bridge_logic::exit_levels_problem(buy, entry, o.stop_loss, o.take_profit, o.trail);
+        !problem.isEmpty())
+        return problem;
+    if (paper_book::price_symbol(o.symbol, o.exchange).isEmpty())
+        return wfb_tr("There is no public price for %1 on %2, so its paper stop loss or take profit could never be "
+                      "reached.")
+            .arg(o.symbol, o.exchange);
+    for (const auto& p : pt_get_positions(paper_book::portfolio_id())) {
+        if (p.symbol == o.symbol && product_from_broker_str(p.product) == product_from_broker_str(o.product) &&
+            (p.side == QLatin1String("short")) == buy && p.quantity >= o.quantity)
+            return wfb_tr("This order only closes a position in %1, so there is nothing for its stop loss and take "
+                          "profit to protect. Clear them.")
+                .arg(o.symbol);
+    }
+    return {};
+}
+
+// Books a paper order. A market order fills at once at `market_price`. Any other order rests in
+// the order matcher, which the delayed public prices feed (paper_book); it fills at once only
+// when `quote`, the newest of them if there is one, already crosses it. nullopt with `error`
+// when nothing was booked.
+static std::optional<fincept::trading::PtOrder> wfb_book_paper_order(const WfbPaperOrder& o, double market_price,
+                                                                     const fincept::trading::PtDelayedQuote& quote,
+                                                                     QString* error) {
+    using namespace fincept::trading;
+    try {
+        const QString book = paper_book::portfolio_id();
+        // The book follows one price per symbol: the same name on another exchange is another
+        // instrument, often in another currency, and the two cannot be kept apart.
+        if (const QString venue = o.reduce_only ? QString() : wfb_paper_venue(o.symbol);
+            !venue.isEmpty() &&
+            paper_book::price_symbol(o.symbol, venue) != paper_book::price_symbol(o.symbol, o.exchange)) {
+            *error =
+                wfb_tr("The paper book already has %1 on %2. Close that position and cancel its open orders before "
+                       "trading %1 on %3.")
+                    .arg(o.symbol, venue, o.exchange);
+            return std::nullopt;
+        }
+        if (const QString problem = wfb_paper_exits_problem(o, market_price, quote); !problem.isEmpty()) {
+            *error = problem;
+            return std::nullopt;
+        }
+        // Cash is booked in the book's currency at the per-symbol factor: a symbol priced in
+        // another currency needs a real rate first — never 1:1.
+        if (!paper_book::prepare_fx(o.symbol, o.exchange, o.reduce_only, error))
+            return std::nullopt;
+
+        PtOrder order;
+        if (o.type == QLatin1String("market")) {
+            // The fill price is the margin reference too: the engine refuses a market order without
+            // one, so every order priced from the node's input was rejected.
+            order = pt_place_order(book, o.symbol, o.side, o.type, o.quantity, market_price, std::nullopt,
+                                   o.reduce_only, o.exchange, o.product, o.source);
+            try {
+                pt_fill_order(order.id, market_price);
+            } catch (...) {
+                pt_cancel_order(order.id); // releases its margin
+                throw;
+            }
+            order.status = QStringLiteral("filled");
+            order.filled_qty = o.quantity;
+            order.avg_price = market_price;
+        } else {
+            PtSimRequest request;
+            request.portfolio_id = book;
+            request.symbol = o.symbol;
+            request.side = o.side;
+            request.order_type = o.type;
+            request.quantity = o.quantity;
+            request.price = o.price;
+            request.stop_price = o.stop_price;
+            request.exchange = o.exchange;
+            request.product = o.product;
+            request.reduce_only = o.reduce_only;
+            request.fx_to_account = pt_get_symbol_fx(book, o.symbol); // as prepared above
+            request.source = o.source;
+            const PtSimResult placed = pt_submit_delayed_order(request, quote, QDateTime::currentMSecsSinceEpoch());
+            if (placed.outcome == PtSimOutcome::Rejected) {
+                *error = placed.message;
+                return std::nullopt;
+            }
+            order = placed.order;
+        }
+        if (o.stop_loss > 0 || o.take_profit > 0)
+            ExitPlans::instance().add_paper(book, order.id, o.stop_loss, o.take_profit, o.trail);
+        paper_book::placed(o.symbol, o.exchange);
+        return order;
+    } catch (const std::exception& ex) {
+        LOG_ERROR(
+            "ServiceBridges",
+            logf(
+                "Workflow paper order failed",
+                {{"symbol", o.symbol}, {"side", o.side}, {"type", o.type}, {"qty", o.quantity}, {"error", ex.what()}}));
+        *error = wfb_tr("Paper trading error: %1").arg(QString::fromUtf8(ex.what()));
+        return std::nullopt;
+    }
+}
+
+// The output of a node that booked `asked` as the paper order `order`.
+static QJsonObject wfb_paper_output(const WfbPaperOrder& asked, const fincept::trading::PtOrder& order) {
+    QJsonObject out;
+    out["order_id"] = order.id;
+    out["symbol"] = order.symbol;
+    out["side"] = order.side;
+    out["quantity"] = order.quantity;
+    out["status"] = order.status;
+    out["state"] = fincept::trading::order_state(order.status);
+    if (order.status == QLatin1String("filled") && order.avg_price)
+        out["fill_price"] = *order.avg_price;
+    if (asked.stop_loss > 0)
+        out["stop_loss"] = asked.stop_loss;
+    if (asked.take_profit > 0)
+        out["take_profit"] = asked.take_profit;
+    if (asked.trail > 0)
+        out["trail"] = asked.trail;
+    out["mode"] = "paper";
+    return out;
+}
+
+// An order of a node as it went out: the exchange may take less in one order than the node asks for.
+struct WfbSent {
+    // For all of them; `order_id` is the first one's. A success only when everything went out.
+    fincept::trading::UnifiedOrderResponse answer;
+    QStringList ids;
+    double quantity = 0; // of what was accepted
+
+    QJsonArray id_array() const { return QJsonArray::fromStringList(ids); }
+};
+
+// Sends `order`, in as many orders as its quantity needs. BLOCKING.
+static WfbSent wfb_send(const QString& account_id, const fincept::trading::UnifiedOrder& order) {
+    using namespace fincept::trading;
+    const double most = wfb_largest_order(account_id, order);
+    const auto pieces = order_pieces(order.quantity, most);
+    WfbSent sent;
+    if (pieces.size() > 1) {
+        // The user's limits for one order are for the whole of it. The hub asks about each part.
+        if (const auto gate = OrderValidator::pre_trade_risk(account_id, order, /*broker_routed=*/true); !gate.valid) {
+            sent.answer.message = wfb_tr("Risk check failed: %1").arg(gate.errors.join(QStringLiteral("; ")));
+            return sent;
+        }
+    }
+    for (const double quantity : pieces) {
+        UnifiedOrder piece = order;
+        piece.quantity = quantity;
+        const auto answer = UnifiedTrading::instance().place_order(account_id, piece);
+        if (!answer.success) {
+            const QString first = sent.answer.order_id;
+            sent.answer = answer;
+            if (!sent.ids.isEmpty()) {
+                sent.answer.order_id = first;
+                sent.answer.message =
+                    wfb_tr("Only %1 of %2 %3 went out. The next order was not accepted: %4")
+                        .arg(ExpressionEngine::value_to_string(sent.quantity),
+                             ExpressionEngine::value_to_string(order.quantity), order.symbol, answer.message);
+            }
+            return sent;
+        }
+        if (sent.ids.isEmpty())
+            sent.answer = answer;
+        sent.ids << answer.order_id;
+        sent.quantity += quantity;
+    }
+    if (pieces.size() > 1) {
+        if (!sent.answer.message.isEmpty())
+            sent.answer.message += QLatin1Char(' ');
+        sent.answer.message +=
+            wfb_tr("Sent as %1 orders: %2 takes at most %3 in one.")
+                .arg(QString::number(pieces.size()), order.exchange, ExpressionEngine::value_to_string(most));
+    }
+    return sent;
+}
+
+// The output of a node that sent `order` to an account.
+static QJsonObject wfb_live_output(const QString& account_id, const QString& broker,
+                                   const fincept::trading::UnifiedOrder& order, const WfbSent& sent) {
+    using namespace fincept::trading;
+    const UnifiedOrderResponse& answer = sent.answer;
+    QJsonObject out;
+    out["order_id"] = answer.order_id;
+    if (sent.ids.size() > 1)
+        out["order_ids"] = sent.id_array();
+    out["symbol"] = order.symbol;
+    out["exchange"] = order.exchange;
+    out["side"] = QString::fromLatin1(order_side_str(order.side));
+    out["quantity"] = order.quantity;
+    out["broker"] = broker;
+    out["mode"] = answer.mode; // "paper" when the account itself is switched to PAPER
+    if (order.stop_loss > 0)
+        out["stop_loss"] = order.stop_loss;
+    if (order.take_profit > 0)
+        out["take_profit"] = order.take_profit;
+    if (order.trail > 0)
+        out["trail"] = order.trail;
+    if (!answer.success) {
+        out["error"] = answer.message;
+        if (!sent.ids.isEmpty())
+            out["quantity_ordered"] = sent.quantity;
+        return out;
+    }
+    QStringList notes;
+    if (!answer.message.isEmpty())
+        notes << answer.message; // "Sent as a limit order at ..."
+    if (order.stop_loss > 0 || order.take_profit > 0)
+        notes << ExitPlans::means_text(account_id, order.product_type, order.stop_loss, order.take_profit, order.trail);
+    if (!notes.isEmpty())
+        out["note"] = notes.join(QLatin1Char(' '));
+    return out;
+}
+
+// Why a paper order that waits for a price would wait for ever; empty when it would not.
+static QString wfb_no_feed_reason(const QString& symbol, const QString& exchange) {
+    if (!paper_book::price_symbol(symbol, exchange).isEmpty())
+        return {};
+    return wfb_tr("There is no public price for %1 on %2, so this paper order could never fill. Use a market order "
+                  "with a price from the data, or an exchange with public prices.")
+        .arg(symbol, exchange);
+}
+
+// Resolve an account_id for a trading node: prefer the explicit account_id param,
+// otherwise fall back to the first active account for the given broker. Returns
+// empty when neither resolves (caller reports a friendly "no account" error).
+static QString resolve_account_id(const QString& account_id_param, const QString& broker_id) {
+    using namespace fincept::trading;
+    QString aid = account_id_param.trimmed();
+    if (!aid.isEmpty() && AccountManager::instance().has_account(aid))
+        return aid;
+    return find_account_for_broker(broker_id);
+}
+
+// "paper" when the account itself is switched to PAPER, whatever the node's mode says.
+static QString wfb_account_mode(const QString& account_id) {
+    const auto account = fincept::trading::AccountManager::instance().get_account(account_id);
+    return account.trading_mode == QLatin1String("paper") ? QStringLiteral("paper") : QStringLiteral("live");
+}
+
+// An account's positions, from the book its orders go to. A close sized from the other one, the
+// broker's while the account is in PAPER mode, would open a position there. BLOCKING.
+static fincept::trading::ApiResponse<QVector<fincept::trading::BrokerPosition>>
+wfb_account_positions(const QString& account_id) {
+    using namespace fincept::trading;
+    const auto account = AccountManager::instance().get_account(account_id);
+    if (!wfb_is_simulated(account)) {
+        auto* broker = AccountManager::instance().broker_for(account_id);
+        return broker ? broker->get_positions(AccountManager::instance().load_credentials(account_id))
+                      : ApiResponse<QVector<BrokerPosition>>{false, std::nullopt, "Broker not found in registry"};
+    }
+    QVector<BrokerPosition> rows;
+    for (const auto& p : pt_get_positions(account.paper_portfolio_id)) {
+        BrokerPosition row;
+        row.symbol = p.symbol;
+        row.exchange = p.exchange;
+        row.product_type = p.product;
+        row.side = p.side;
+        row.quantity = p.quantity;
+        row.avg_price = p.entry_price;
+        row.ltp = p.current_price;
+        row.pnl = p.unrealized_pnl;
+        row.multiplier = p.worth;
+        const double cost = p.cost();
+        row.pnl_pct = cost > 0 ? p.unrealized_pnl / cost * 100.0 : 0.0;
+        rows.append(row);
+    }
+    return {true, rows, {}};
+}
+
+// An account's orders, from the book they are in (see wfb_account_positions). BLOCKING.
+static fincept::trading::ApiResponse<QVector<fincept::trading::BrokerOrderInfo>>
+wfb_account_orders(const QString& account_id) {
+    using namespace fincept::trading;
+    const auto account = AccountManager::instance().get_account(account_id);
+    if (!wfb_is_simulated(account)) {
+        auto* broker = AccountManager::instance().broker_for(account_id);
+        return broker ? broker->get_orders(AccountManager::instance().load_credentials(account_id))
+                      : ApiResponse<QVector<BrokerOrderInfo>>{false, std::nullopt, "Broker not found in registry"};
+    }
+    QVector<BrokerOrderInfo> rows;
+    for (const auto& o : pt_get_orders(account.paper_portfolio_id)) {
+        BrokerOrderInfo row;
+        row.order_id = o.id;
+        row.symbol = o.symbol;
+        row.exchange = o.exchange;
+        row.side = o.side;
+        row.order_type = o.order_type;
+        row.product_type = o.product;
+        row.quantity = o.quantity;
+        row.price = o.price.value_or(0);
+        row.trigger_price = row.stop_price = o.stop_price.value_or(0);
+        row.filled_qty = o.filled_qty;
+        row.avg_price = o.avg_price.value_or(0);
+        row.status = o.status;
+        row.timestamp = o.created_at;
+        rows.append(row);
+    }
+    return {true, rows, {}};
+}
+
+// The price step of an instrument by the broker's own list; 0 when that does not say. Worker thread.
+static double wfb_tick(const QString& broker_id, const QString& symbol, const QString& exchange) {
+    auto& names = fincept::trading::InstrumentService::instance();
+    if (!names.has_list(broker_id))
+        return 0;
+    names.load_from_db_worker(broker_id);
+    const auto listing = names.resolve(symbol, broker_id, exchange);
+    return listing ? listing->tick_size : 0;
+}
+
+// The open position of `book` a node acts on: exact symbol match (normalised — never a substring,
+// so RELIANCE cannot hit RELIANCEPP). nullopt with `error` when there is none, or when the node
+// does not say which.
+static std::optional<fincept::trading::BrokerPosition>
+wfb_pick_position(const fincept::trading::IBroker& broker, const QVector<fincept::trading::BrokerPosition>& book,
+                  const QString& symbol, const QString& exchange, const QString& product, QString* error) {
+    QVector<bridge_logic::PositionLine> lines;
+    for (const auto& p : book)
+        lines.append(
+            {bridge_logic::position_direction(p.quantity, p.side) != 0 && bridge_logic::symbols_match(p.symbol, symbol),
+             broker.product_from_wire(p.product_type) == parse_product(product),
+             p.exchange.compare(exchange, Qt::CaseInsensitive) == 0});
+    const int picked = bridge_logic::pick_position(lines);
+    if (picked >= 0)
+        return book[picked];
+    *error = wfb_pick_problem(picked, symbol);
+    return std::nullopt;
+}
+
+// The order that closes `position`, or a part of it, at the market.
+static fincept::trading::UnifiedOrder wfb_closing_order(const fincept::trading::IBroker& broker,
+                                                        const fincept::trading::BrokerPosition& position,
+                                                        const QString& exchange, const QString& product) {
+    fincept::trading::UnifiedOrder order = broker.closing_order(position);
+    if (order.exchange.isEmpty())
+        order.exchange = exchange;
+    if (position.product_type.isEmpty())
+        order.product_type = parse_product(product);
+    order.validity = QStringLiteral("DAY");
+    return order;
+}
+
+// What an "all" node could not do, for its output and its error text.
+static QJsonArray wfb_failures(const QVector<QPair<QString, QString>>& failed, const QString& key) {
+    QJsonArray arr;
+    for (const auto& f : failed)
+        arr.append(QJsonObject{{key, f.first}, {QStringLiteral("error"), f.second}});
+    return arr;
+}
+
+static QString wfb_failures_text(const QVector<QPair<QString, QString>>& failed) {
+    QStringList parts;
+    for (const auto& f : failed.first(std::min<qsizetype>(3, failed.size())))
+        parts << (f.second.isEmpty() ? f.first : QStringLiteral("%1 (%2)").arg(f.first, f.second));
+    return parts.join(QStringLiteral(", ")) + (failed.size() > 3 ? QStringLiteral(", …") : QString());
+}
+
+namespace {
+// The paper side of a scale-in: one market order per tranche, `interval_sec` apart, each at the
+// price of its own moment, as the live side sends them. Runs on the GUI thread's event loop and
+// deletes itself when it has answered.
+class WfbPaperScaleIn : public QObject {
+  public:
+    using Done = std::function<void(bool, QJsonValue, QString)>;
+
+    static void start(const WfbPaperOrder& order, double total, const QVector<double>& sizes, int interval_sec,
+                      const QString& run_token, Done done) {
+        auto* run = new WfbPaperScaleIn(order, total, sizes, interval_sec, run_token, std::move(done));
+        run->next();
+    }
+
+  private:
+    WfbPaperScaleIn(const WfbPaperOrder& order, double total, const QVector<double>& sizes, int interval_sec,
+                    const QString& run_token, Done done)
+        : QObject(QCoreApplication::instance()),
+          order_(order),
+          journal_(total, sizes),
+          interval_sec_(interval_sec),
+          run_token_(run_token),
+          done_(std::move(done)) {
+        // Every second, so that a stopped workflow ends the wait at once.
+        wait_.setInterval(1000);
+        connect(&wait_, &QTimer::timeout, this, [this]() {
+            if (wfb_run_alive(run_token_) && ++waited_ < interval_sec_)
+                return;
+            wait_.stop();
+            next();
+        });
+    }
+
+    void next() {
+        if (!wfb_run_alive(run_token_)) {
+            journal_.stop();
+            finish();
+            return;
+        }
+        QPointer<WfbPaperScaleIn> self = this;
+        paper_book::fetch_price(order_.symbol, order_.exchange,
+                                [self](const fincept::trading::PtDelayedQuote& quote, const QString& why) {
+                                    if (self)
+                                        self->book(quote, why);
+                                });
+    }
+
+    void book(const fincept::trading::PtDelayedQuote& quote, const QString& why) {
+        if (!wfb_run_alive(run_token_)) {
+            journal_.stop();
+            finish();
+            return;
+        }
+        order_.quantity = journal_.next_size();
+        QString error = why;
+        std::optional<fincept::trading::PtOrder> placed;
+        if (quote.valid())
+            placed = wfb_book_paper_order(order_, quote.price, quote, &error);
+        journal_.add(placed ? wfb_paper_output(order_, *placed) : QJsonObject{{"status", "failed"}, {"error", error}},
+                     placed.has_value(), error);
+        if (journal_.finished()) {
+            finish();
+            return;
+        }
+        waited_ = 0;
+        if (interval_sec_ > 0)
+            wait_.start();
+        else
+            next();
+    }
+
+    void finish() {
+        const QString problem = journal_.problem();
+        done_(problem.isEmpty(),
+              journal_.output(order_.symbol, order_.side, QStringLiteral("paper"), QStringLiteral("paper")), problem);
+        deleteLater();
+    }
+
+    WfbPaperOrder order_;
+    bridge_logic::ScaleInJournal journal_;
+    int interval_sec_ = 0;
+    QString run_token_;
+    Done done_;
+    QTimer wait_;
+    int waited_ = 0;
+};
+
+// Gives a position that is held a stop that follows the price. trading::ExitPlans keeps it: it is
+// moved with the price, cut down when the position shrinks and taken back when that is closed. (The
+// node used to leave a stop order in the market. Every run added another one for the whole position,
+// and one that was left when the position had been closed opened the opposite position.) GUI thread;
+// deletes itself when the stop is in place or has been refused.
+class WfbTrailingStop : public QObject {
+  public:
+    struct Request {
+        fincept::trading::ExitPlan plan; // whose position; its stop is worked out here
+        double quantity = 0;             // of the position, to protect
+        double last = 0;                 // the price now
+        double tick = 0;                 // of the instrument; 0 = not known
+        QString trail_type;
+        double trail_value = 0;
+    };
+    using Done = std::function<void(bool, QJsonValue, QString)>;
+
+    /// `out`: what the node's output says already.
+    static void start(const Request& request, const QJsonObject& out, const Done& done) {
+        auto* self = new WfbTrailingStop(request, out, done);
+        self->begin();
+    }
+
+  private:
+    WfbTrailingStop(const Request& request, const QJsonObject& out, const Done& done)
+        : QObject(QCoreApplication::instance()), asked_(request), out_(out), done_(done) {
+        wait_.setInterval(250);
+        connect(&wait_, &QTimer::timeout, this, &WfbTrailingStop::check);
+    }
+
+    int direction() const { return asked_.plan.entry_side == fincept::trading::OrderSide::Buy ? 1 : -1; }
+
+    /// The exits this position has, the ones on their way to the broker (covering nothing yet) too.
+    QVector<fincept::trading::ExitPlan> exits() const {
+        using namespace fincept::trading;
+        const ExitPlan& mine = asked_.plan;
+        const qint64 just_now = QDateTime::currentMSecsSinceEpoch() - 60'000;
+        QVector<ExitPlan> found;
+        for (const ExitPlan& plan :
+             ExitPlans::instance().plans_of(mine.portfolio_id.isEmpty() ? mine.account_id : mine.portfolio_id)) {
+            const bool held = exit_covers(plan) > 0 || (plan.entry_order_id.isEmpty() && plan.created_ms > just_now);
+            if (held && bridge_logic::symbols_match(plan.symbol, mine.symbol) && plan.entry_side == mine.entry_side &&
+                (plan.exchange.isEmpty() || plan.exchange.compare(mine.exchange, Qt::CaseInsensitive) == 0) &&
+                product_from_broker_str(plan.product) == product_from_broker_str(mine.product))
+                found.append(plan);
+        }
+        std::sort(found.begin(), found.end(), [](const ExitPlan& a, const ExitPlan& b) { return a.id < b.id; });
+        return found;
+    }
+
+    bool in_place(const fincept::trading::ExitPlan& plan) const {
+        // Taking: its order is at the target already, and leaves the position there.
+        return plan.covered > 0 && (plan.state == fincept::trading::ExitState::Taking ||
+                                    bridge_logic::trail_in_place({plan.stop, plan.trail, plan.covered}, direction(),
+                                                                 asked_.plan.stop, asked_.plan.trail));
+    }
+
+    void begin() {
+        using namespace fincept::trading;
+        const QString& symbol = asked_.plan.symbol;
+        double stop =
+            bridge_logic::trailing_stop_price(asked_.last, direction(), asked_.trail_type, asked_.trail_value);
+        if (stop > 0)
+            stop = bridge_logic::round_to_tick(stop, asked_.plan.exchange, direction(), asked_.tick);
+        if (!(stop > 0)) {
+            finish(asked_.last > 0
+                       ? wfb_tr("No stop was placed for %1: the trail is wider than the price").arg(symbol)
+                       : wfb_tr("No stop was placed for %1: there is no price to place it from").arg(symbol));
+            return;
+        }
+        asked_.plan.stop = stop;
+        asked_.plan.trail = std::abs(asked_.last - stop);
+        if (!asked_.plan.account_id.isEmpty())
+            asked_.plan.method =
+                exit_method(ExitPlans::means_for(asked_.plan.account_id, asked_.plan.product), stop, 0);
+
+        const QVector<ExitPlan> before = exits();
+        QVector<bridge_logic::KeptStop> kept;
+        for (const ExitPlan& plan : before) {
+            const bool leaving = plan.state == ExitState::Taking;
+            // One on its way to the broker (from a run a moment ago) covers what it was made for.
+            kept.append({leaving ? stop : plan.stop, leaving ? asked_.plan.trail : plan.trail,
+                         exit_covers(plan) > 0 ? exit_covers(plan) : asked_.quantity});
+        }
+        const auto steps = bridge_logic::trail_steps(kept, direction(), asked_.quantity, stop, asked_.plan.trail);
+        double covered = 0;
+        for (int i = 0; i < before.size() && covered < asked_.quantity - 1e-9; ++i) {
+            covered += kept[i].covered;
+            watched_.insert(before[i].id, 0);
+        }
+        for (const auto& [index, price] : steps.move)
+            watched_[before[index].id] = price;
+        if (steps.uncovered > 0) {
+            ExitPlans::instance().add(asked_.plan, steps.uncovered);
+            // It is there at once, whatever the broker will say to its order.
+            for (const ExitPlan& plan : exits()) {
+                if (std::none_of(before.cbegin(), before.cend(), [&](const ExitPlan& b) { return b.id == plan.id; }))
+                    watched_.insert(plan.id, 0);
+            }
+        }
+        if (watched_.isEmpty()) {
+            finish(wfb_tr("The stop for %1 could not be stored, so none was placed. Place one yourself.").arg(symbol));
+            return;
+        }
+        wait_.start();
+        check();
+    }
+
+    void check() {
+        using namespace fincept::trading;
+        const QVector<ExitPlan> now = exits();
+        QVector<ExitPlan> done;
+        for (auto it = watched_.begin(); it != watched_.end(); ++it) {
+            const auto plan =
+                std::find_if(now.cbegin(), now.cend(), [&](const ExitPlan& p) { return p.id == it.key(); });
+            if (plan == now.cend()) {
+                finish(
+                    wfb_tr("The stop for %1 is NOT in place: it was refused, or the position was closed meanwhile. The "
+                           "terminal's notification says which.")
+                        .arg(asked_.plan.symbol));
+                return;
+            }
+            if (in_place(*plan)) {
+                done.append(*plan);
+            } else if (it.value() > 0 &&
+                       ExitPlans::instance().change(plan->id, it.value(), plan->target, asked_.plan.trail)) {
+                it.value() = 0; // asked for; false while an earlier step of this stop is under way
+            }
+        }
+        if (done.size() == watched_.size())
+            succeed(done);
+        else if (++checks_ > kChecks)
+            finish(wfb_tr("The broker has not confirmed the stop for %1. Check its orders there.")
+                       .arg(asked_.plan.symbol));
+    }
+
+    void succeed(const QVector<fincept::trading::ExitPlan>& plans) {
+        using namespace fincept::trading;
+        double covered = 0;
+        QStringList orders;
+        for (const ExitPlan& plan : plans) {
+            covered += plan.covered;
+            orders << plan.orders;
+        }
+        const ExitPlan& plan = plans.last();
+        if (!orders.isEmpty())
+            out_[plan.method == ExitMethod::Trigger ? "trigger_order_id" : "order_id"] = orders.join(QLatin1Char(','));
+        out_["quantity"] = covered;
+        out_["stop_price"] = plan.stop;
+        if (plan.target > 0)
+            out_["take_profit"] = plan.target;
+        out_["note"] = ExitPlans::means_text(plan.account_id, product_from_broker_str(plan.product), plan.stop,
+                                             plan.target, plan.trail, /*held=*/true);
+        finish({});
+    }
+
+    void finish(const QString& problem) {
+        wait_.stop();
+        out_["side"] = direction() > 0 ? "sell" : "buy";
+        out_["reference_price"] = asked_.last;
+        out_["trail_type"] = asked_.trail_type;
+        out_["trail_value"] = asked_.trail_value;
+        out_["status"] = problem.isEmpty() ? "active" : "failed";
+        if (!problem.isEmpty())
+            out_["error"] = problem;
+        done_(problem.isEmpty(), out_, problem);
+        deleteLater();
+    }
+
+    static constexpr int kChecks = 120; // 30 seconds: a refused trigger order is followed by a second try
+
+    Request asked_;
+    QJsonObject out_;
+    Done done_;
+    QHash<qint64, double> watched_; // plan -> the stop it still has to be asked for; 0 = none
+    QTimer wait_;
+    int checks_ = 0;
+};
+} // namespace
 
 void wire_trading_bridges(NodeRegistry& registry) {
     using namespace fincept::trading;
@@ -304,13 +1028,16 @@ void wire_trading_bridges(NodeRegistry& registry) {
             QString mode = params.value("mode").toString("paper");
             QString broker = params.value("broker").toString("fyers");
             QString symbol = params.value("symbol").toString();
-            QString exchange = params.value("exchange").toString("NSE");
+            QString exchange = params.value("exchange").toString(wf_gate::default_exchange());
             QString side = params.value("side").toString("buy");
             QString product_str = params.value("product_type").toString("delivery");
             QString order_type_str = params.value("order_type").toString("market");
             double qty = params.value("quantity").toDouble(1);
             double price = params.value("price").toDouble(0);
             const double stop_price = params.value("stop_price").toDouble(0);
+            const double stop_loss = params.value("stop_loss").toDouble(0);
+            const double take_profit = params.value("take_profit").toDouble(0);
+            const double trail = params.value("trail").toDouble(0);
             QString validity = params.value("validity").toString("DAY");
             bool paper = (mode == "paper");
 
@@ -331,6 +1058,15 @@ void wire_trading_bridges(NodeRegistry& registry) {
                 cb(false, {}, QString("Limit Price is required for %1 orders").arg(order_type_str));
                 return;
             }
+            if (const QString problem = bridge_logic::exit_levels_problem(side != "sell",
+                                                                          needs_limit ? price
+                                                                          : is_stop   ? stop_price
+                                                                                      : 0,
+                                                                          stop_loss, take_profit, trail);
+                !problem.isEmpty()) {
+                cb(false, {}, problem);
+                return;
+            }
 
             AuditLogger::instance().log(
                 AuditAction::OrderPlaced, {}, {}, symbol,
@@ -338,65 +1074,69 @@ void wire_trading_bridges(NodeRegistry& registry) {
                 params, paper);
 
             if (paper) {
-                try {
-                    // A paper MARKET order fills at a real reference price: the node's
-                    // price, else the price carried by its input (quote / risk-check
-                    // payload). It used to fill at a made-up 100.00 when neither existed.
-                    const double ref_price = price > 0 ? price : bridge_logic::reference_price(inputs);
-                    if (order_type_str == "market" && ref_price <= 0) {
-                        cb(false, {},
-                           QString("Paper market order for %1 has no reference price to fill at — connect a quote "
-                                   "node upstream or set Limit Price")
-                               .arg(symbol));
-                        return;
-                    }
-                    QString portfolio_id = ensure_paper_portfolio();
-                    // A plain stop is a stop-MARKET order: no limit price, only the trigger.
-                    std::optional<double> opt_price =
-                        (price > 0 && order_type_str != "stop") ? std::optional(price) : std::nullopt;
-                    std::optional<double> opt_stop = is_stop ? std::optional(stop_price) : std::nullopt;
-                    // The product goes with the order (it used to be dropped, so every workflow
-                    // paper position was intraday/MIS — auto-squared at the close — whatever
-                    // Product Type said, and never a holding).
-                    const QString paper_product = QString::fromLatin1(product_to_broker_str(parse_product(product_str)));
-                    // Cash is booked in the workflow book's currency at the per-symbol
-                    // factor: a symbol priced in another currency needs a real rate
-                    // first — never 1:1.
-                    QString fx_reason;
-                    if (!trading::PaperMarkService::prepare_symbol_fx(portfolio_id, symbol, exchange, &fx_reason)) {
-                        cb(false, {}, fx_reason);
-                        return;
-                    }
-                    auto pt_order = pt_place_order(portfolio_id, symbol, side, order_type_str, qty, opt_price, opt_stop,
-                                                   /*reduce_only=*/false, exchange, paper_product,
-                                                   bridge_order_source(params));
+                WfbPaperOrder order;
+                order.symbol = symbol;
+                order.exchange = exchange;
+                order.side = side;
+                order.type = order_type_str;
+                order.quantity = qty;
+                // A plain stop is a stop-MARKET order: no limit price, only the trigger.
+                if (needs_limit)
+                    order.price = price;
+                if (is_stop)
+                    order.stop_price = stop_price;
+                order.stop_loss = stop_loss;
+                order.take_profit = take_profit;
+                order.trail = trail;
+                // The product goes with the order (it used to be dropped, so every workflow
+                // paper position was intraday/MIS — auto-squared at the close — whatever
+                // Product Type said, and never a holding).
+                order.product = QString::fromLatin1(product_to_broker_str(parse_product(product_str)));
+                order.source = bridge_order_source(params);
+                auto book = [cb, order](double market_price, const PtDelayedQuote& quote) {
+                    QString error;
+                    const auto placed = wfb_book_paper_order(order, market_price, quote, &error);
+                    cb(placed.has_value(), placed ? QJsonValue(wfb_paper_output(order, *placed)) : QJsonValue(), error);
+                };
 
-                    if (order_type_str == "market")
-                        pt_fill_order(pt_order.id, ref_price);
-
-                    QJsonObject out;
-                    out["order_id"] = pt_order.id;
-                    out["symbol"] = symbol;
-                    out["side"] = side;
-                    out["quantity"] = qty;
-                    out["status"] = order_type_str == "market" ? QString("filled") : pt_order.status;
-                    if (order_type_str == "market")
-                        out["fill_price"] = ref_price;
-                    out["mode"] = "paper";
-                    cb(true, out, {});
-                } catch (const std::exception& ex) {
-                    LOG_ERROR("ServiceBridges", logf("Workflow paper order failed", {{"symbol", symbol},
-                                                                                     {"side", side},
-                                                                                     {"qty", qty},
-                                                                                     {"error", ex.what()}}));
-                    cb(false, {}, QString("Paper trading error: %1").arg(ex.what()));
+                // A paper MARKET order fills at a real price: the node's own, else the one its
+                // input carries for this symbol, else the newest public one.
+                const bool market = order_type_str == "market";
+                const double known = !market ? 0 : price > 0 ? price : bridge_logic::reference_price(inputs, symbol);
+                if (known > 0) {
+                    book(known, {});
+                    return;
                 }
+                if (!market) {
+                    if (const QString reason = wfb_no_feed_reason(symbol, exchange); !reason.isEmpty()) {
+                        cb(false, {}, reason);
+                        return;
+                    }
+                }
+                const QString run_token = params.value("_run_token").toString();
+                paper_book::fetch_price(
+                    symbol, exchange,
+                    [cb, book, market, symbol, run_token](const PtDelayedQuote& quote, const QString& why) {
+                        if (!wfb_run_alive(run_token)) {
+                            cb(false, {}, wfb_tr("The workflow was stopped before the order was placed"));
+                            return;
+                        }
+                        if (market && !quote.valid()) {
+                            cb(false, {},
+                               wfb_tr("Paper market order for %1 has no price to fill at: %2. Connect a quote for %1 "
+                                      "in front of it, or set Limit Price.")
+                                   .arg(symbol, why));
+                            return;
+                        }
+                        book(quote.price, quote);
+                    });
                 return;
             }
 
             const QString order_source = bridge_order_source(params);
             (void)QtConcurrent::run(&order_thread_pool(), [cb, symbol, exchange, side, product_str, order_type_str, qty,
-                                                           price, stop_price, validity, broker, order_source]() {
+                                                           price, stop_price, stop_loss, take_profit, trail, validity,
+                                                           broker, order_source]() {
                 QString account_id = find_account_for_broker(broker);
                 if (account_id.isEmpty()) {
                     cb(false, {}, QString("No account configured for broker: %1").arg(broker));
@@ -416,10 +1156,15 @@ void wire_trading_bridges(NodeRegistry& registry) {
                 else
                     order.order_type = OrderType::Market;
                 order.quantity = qty;
-                // SL-M (stop) carries only the trigger; SL (stop_limit) carries both.
-                order.price = order_type_str == "stop" ? 0.0 : price;
+                // SL-M (stop) carries only the trigger; SL (stop_limit) carries both. A market order
+                // has no price: an account in PAPER mode would fill it at a number left in that field.
+                if (order_type_str == "limit" || order_type_str == "stop_limit")
+                    order.price = price;
                 if (order_type_str == "stop" || order_type_str == "stop_limit")
                     order.stop_price = stop_price;
+                order.stop_loss = stop_loss;
+                order.take_profit = take_profit;
+                order.trail = trail;
                 order.validity = validity;
                 order.product_type = parse_product(product_str);
                 order.source = order_source;
@@ -427,58 +1172,51 @@ void wire_trading_bridges(NodeRegistry& registry) {
                 if (gate_or_queue(account_id, order, cb))
                     return;
 
-                auto response = UnifiedTrading::instance().place_order(account_id, order);
+                const WfbSent sent = wfb_send(account_id, order);
 
-                if (!response.success) {
-                    QString friendly = response.message;
+                if (!sent.answer.success) {
+                    QString friendly = sent.answer.message;
                     if (friendly.contains("Margin Shortfall", Qt::CaseInsensitive))
                         friendly += "\n→ Insufficient margin. Add funds or reduce order size.";
                     else if (friendly.contains("No Holdings uploaded", Qt::CaseInsensitive))
                         friendly += "\n→ Authorize TPIN via your broker app, then retry.";
-                    cb(false, {}, friendly);
+                    cb(false, sent.ids.isEmpty() ? QJsonValue() : wfb_live_output(account_id, broker, order, sent),
+                       friendly);
                     return;
                 }
 
                 // Poll order status to catch async rejections (TPIN, risk checks).
                 // The order is already out, so the 2 s wait + poll hops to the
                 // blocking-jobs pool and this order-pool thread is free at once.
-                (void)QtConcurrent::run(&blocking_thread_pool(), [cb, response, account_id, symbol, exchange, side,
-                                                                  product_str, qty, broker]() {
+                (void)QtConcurrent::run(&blocking_thread_pool(), [cb, order, sent, account_id, product_str, broker]() {
                     QThread::msleep(2000);
 
-                    auto creds = AccountManager::instance().load_credentials(account_id);
-                    auto* ibk = AccountManager::instance().broker_for(account_id);
-                    QString final_status = "submitted";
-                    QString reject_reason;
-
-                    if (ibk) {
-                        auto orders_result = ibk->get_orders(creds);
-                        if (orders_result.success) {
-                            for (const auto& o : orders_result.data.value()) {
-                                if (o.order_id == response.order_id) {
-                                    final_status = o.status.toLower();
-                                    if (final_status == "rejected" || final_status == "cancelled") {
-                                        reject_reason = o.message;
-                                    }
-                                    break;
-                                }
-                            }
+                    QVector<bridge_logic::OrderLine> lines(sent.ids.size(), {"submitted", "pending", 0, {}, false});
+                    if (const auto orders = wfb_account_orders(account_id); orders.success && orders.data) {
+                        for (const auto& o : *orders.data) {
+                            if (const auto i = sent.ids.indexOf(o.order_id); i >= 0)
+                                lines[i] = {o.status.toLower(), order_state(o.status), o.filled_qty, o.message,
+                                            order_is_done(o.status)};
                         }
                     }
+                    const bridge_logic::OrderLine now = bridge_logic::combined_line(lines);
 
-                    QJsonObject out;
-                    out["order_id"] = response.order_id;
-                    out["symbol"] = symbol;
-                    out["exchange"] = exchange;
-                    out["side"] = side;
+                    QJsonObject out = wfb_live_output(account_id, broker, order, sent);
                     out["product_type"] = product_str;
-                    out["quantity"] = qty;
-                    out["broker"] = broker;
-                    out["status"] = final_status;
-                    out["mode"] = "live";
+                    out["status"] = now.status; // in the broker's words
+                    out["state"] = now.state;   // in the words of a paper order
+                    if (now.filled > 0)
+                        out["filled_qty"] = now.filled;
 
-                    if (final_status == "rejected" || final_status == "cancelled") {
-                        QString friendly = reject_reason;
+                    if (now.over && now.state != "filled") {
+                        const QString& reject_reason = now.message;
+                        out.remove("note"); // about an order that is still there
+                        QString friendly =
+                            reject_reason.isEmpty() ? wfb_tr("The order is %1.").arg(now.state) : reject_reason;
+                        if (now.filled > 0)
+                            friendly += "\n→ " + wfb_tr("%1 of %2 were executed before that.")
+                                                     .arg(ExpressionEngine::value_to_string(now.filled),
+                                                          ExpressionEngine::value_to_string(order.quantity));
                         if (reject_reason.contains("Margin Shortfall", Qt::CaseInsensitive))
                             friendly += "\n→ Insufficient margin. Add funds or reduce order size.";
                         else if (reject_reason.contains("No Holdings uploaded", Qt::CaseInsensitive) ||
@@ -508,9 +1246,13 @@ void wire_trading_bridges(NodeRegistry& registry) {
             QString order_id = params.value("order_id").toString();
             QString mode = params.value("mode").toString("paper");
             QString broker = params.value("broker").toString("fyers");
+            QStringList order_ids; // an order may have gone out as several (WfbSent)
 
-            if (order_id.isEmpty() && !inputs.isEmpty() && inputs[0].isObject())
+            if (order_id.isEmpty() && !inputs.isEmpty() && inputs[0].isObject()) {
                 order_id = inputs[0].toObject().value("order_id").toString();
+                for (const QJsonValue& id : inputs[0].toObject().value("order_ids").toArray())
+                    order_ids << id.toString();
+            }
             if (order_id.isEmpty()) {
                 cb(false, {}, "Order ID is required");
                 return;
@@ -529,6 +1271,8 @@ void wire_trading_bridges(NodeRegistry& registry) {
                         cb(false, {}, QString("Paper order %1 is %2 — nothing to cancel").arg(order_id, order->status));
                         return;
                     }
+                    // Out of the matcher first: a cancelled order must not fill on the next price.
+                    OrderMatcher::instance().remove_order(order_id);
                     pt_cancel_order(order_id);
                     QJsonObject out;
                     out["order_id"] = order_id;
@@ -547,21 +1291,30 @@ void wire_trading_bridges(NodeRegistry& registry) {
                 return;
             }
 
-            (void)QtConcurrent::run(&order_thread_pool(), [cb, order_id, broker]() {
+            (void)QtConcurrent::run(&order_thread_pool(), [cb, order_id, order_ids, broker]() {
                 QString account_id = find_account_for_broker(broker);
                 if (account_id.isEmpty()) {
                     cb(false, {}, QString("No account configured for broker: %1").arg(broker));
                     return;
                 }
 
-                auto response = UnifiedTrading::instance().cancel_order(account_id, order_id);
                 QJsonObject out;
                 out["order_id"] = order_id;
                 out["broker"] = broker;
-                out["status"] = response.success ? "cancelled" : "failed";
-                if (!response.success)
-                    out["error"] = response.message;
-                cb(response.success, out, response.success ? QString{} : response.message);
+                QVector<QPair<QString, QString>> failed;
+                for (const QString& id : order_ids.size() > 1 ? order_ids : QStringList{order_id}) {
+                    if (const auto r = UnifiedTrading::instance().cancel_order(account_id, id); !r.success)
+                        failed.append({order_ids.size() > 1 ? id : QString(), r.message});
+                }
+                if (order_ids.size() > 1)
+                    out["order_ids"] = QJsonArray::fromStringList(order_ids);
+                out["status"] = failed.isEmpty() ? "cancelled" : "failed";
+                const QString problem = failed.isEmpty()       ? QString()
+                                        : order_ids.size() > 1 ? wfb_failures_text(failed)
+                                                               : failed.first().second;
+                if (!failed.isEmpty())
+                    out["error"] = problem;
+                cb(failed.isEmpty(), out, problem);
             });
         };
     }
@@ -576,22 +1329,30 @@ void wire_trading_bridges(NodeRegistry& registry) {
             QString broker = params.value("broker").toString("fyers");
             double new_qty = params.value("quantity").toDouble(0);
             double new_price = params.value("price").toDouble(0);
+            const double new_trigger = params.value("stop_price").toDouble(0);
 
-            if (order_id.isEmpty() && !inputs.isEmpty() && inputs[0].isObject())
-                order_id = inputs[0].toObject().value("order_id").toString();
+            if (order_id.isEmpty() && !inputs.isEmpty() && inputs[0].isObject()) {
+                const QJsonObject from = inputs[0].toObject();
+                order_id = from.value("order_id").toString();
+                if (const auto ids = from.value("order_ids").toArray().toVariantList(); ids.size() > 1) {
+                    cb(false, {},
+                       wfb_tr("The order went out as %1 orders (%2). Name the one to modify in Order ID.")
+                           .arg(QString::number(ids.size()), QVariant(ids).toStringList().join(QStringLiteral(", "))));
+                    return;
+                }
+            }
             if (order_id.isEmpty()) {
                 cb(false, {}, "Order ID is required");
                 return;
             }
+            if (!(new_qty > 0) && !(new_price > 0) && !(new_trigger > 0)) {
+                cb(false, {}, wfb_tr("Set New Quantity, New Price or New Trigger Price to modify the order"));
+                return;
+            }
 
             if (mode == "paper") {
-                // The paper engine has no modify: cancel the resting order and place its
-                // replacement with the new quantity / price (same symbol, side and type). This
-                // used to answer "modified" and change nothing.
-                if (!(new_qty > 0) && !(new_price > 0)) {
-                    cb(false, {}, "Set New Quantity or New Price to modify the order");
-                    return;
-                }
+                // A modify in the paper engine is a cancel and a replacement with the new
+                // quantity / price / trigger (same symbol, side and type).
                 try {
                     const std::optional<PtOrder> order = wfb_find_paper_order(order_id);
                     if (!order) {
@@ -603,59 +1364,24 @@ void wire_trading_bridges(NodeRegistry& registry) {
                            QString("Paper order %1 is %2 — only a pending order can be modified").arg(order_id, order->status));
                         return;
                     }
-                    const double qty = new_qty > 0 ? new_qty : order->quantity;
-                    std::optional<double> price = order->price;
-                    if (new_price > 0) {
-                        if (order->order_type == "stop") {
-                            cb(false, {}, "A stop (market) order has no limit price to modify");
-                            return;
-                        }
-                        price = new_price;
+                    if (new_price > 0 && order->order_type == "stop") {
+                        cb(false, {}, "A stop (market) order has no limit price to modify");
+                        return;
+                    }
+                    if (new_trigger > 0 && !order->stop_price) {
+                        cb(false, {}, wfb_tr("A %1 order has no trigger price to modify").arg(order->order_type));
+                        return;
                     }
                     // The replacement blocks margin at the per-symbol factor: check the
                     // rate BEFORE the original is cancelled, so a missing rate leaves it intact.
-                    if (QString fx_reason; !trading::PaperMarkService::prepare_symbol_fx(order->portfolio_id, order->symbol,
-                                                                                order->exchange, &fx_reason)) {
+                    if (QString fx_reason;
+                        !paper_book::prepare_fx(order->symbol, order->exchange, order->reduce_only, &fx_reason)) {
                         cb(false, {}, fx_reason);
                         return;
                     }
-                    pt_cancel_order(order->id);
-                    PtOrder replacement;
-                    try {
-                        replacement = pt_place_order(order->portfolio_id, order->symbol, order->side, order->order_type,
-                                                     qty, price, order->stop_price, order->reduce_only, order->exchange,
-                                                     order->product);
-                    } catch (const std::exception& ex) {
-                        // Put the original back so a refused modify does not silently drop the order.
-                        QString restored;
-                        try {
-                            restored = pt_place_order(order->portfolio_id, order->symbol, order->side,
-                                                      order->order_type, order->quantity, order->price,
-                                                      order->stop_price, order->reduce_only, order->exchange,
-                                                      order->product)
-                                           .id;
-                        } catch (const std::exception& restore_ex) {
-                            LOG_ERROR("ServiceBridges",
-                                      logf("Paper modify refused and the original order could not be restored",
-                                           {{"order_id", order_id},
-                                            {"symbol", order->symbol},
-                                            {"reason", ex.what()},
-                                            {"error", restore_ex.what()}}));
-                        }
-                        if (!restored.isEmpty())
-                            LOG_WARN("ServiceBridges", logf("Paper modify refused, original order re-placed",
-                                                            {{"order_id", order_id},
-                                                             {"new_order_id", restored},
-                                                             {"symbol", order->symbol},
-                                                             {"reason", ex.what()}}));
-                        cb(false, {},
-                           restored.isEmpty()
-                               ? QString("Paper modify refused (%1); the original order %2 was cancelled")
-                                     .arg(ex.what(), order_id)
-                               : QString("Paper modify refused (%1); the original order was re-placed as %2")
-                                     .arg(ex.what(), restored));
-                        return;
-                    }
+                    // Replaces the order in the matcher too, and puts the original back when the
+                    // new one is refused (its message says which happened).
+                    const PtOrder replacement = pt_modify_order(order_id, new_qty, new_price, new_trigger);
                     QJsonObject out;
                     out["order_id"] = replacement.id;
                     out["replaced_order_id"] = order_id;
@@ -664,6 +1390,8 @@ void wire_trading_bridges(NodeRegistry& registry) {
                     out["quantity"] = replacement.quantity;
                     if (replacement.price)
                         out["price"] = *replacement.price;
+                    if (replacement.stop_price)
+                        out["stop_price"] = *replacement.stop_price;
                     out["status"] = "modified";
                     out["note"] = "Paper modify = cancel + replace: the order has a new id";
                     out["mode"] = "paper";
@@ -676,26 +1404,33 @@ void wire_trading_bridges(NodeRegistry& registry) {
                 return;
             }
 
-            (void)QtConcurrent::run(&order_thread_pool(), [cb, order_id, broker, new_qty, new_price]() {
+            (void)QtConcurrent::run(&order_thread_pool(), [cb, order_id, broker, new_qty, new_price, new_trigger,
+                                                           source = bridge_order_source(params)]() {
                 QString account_id = find_account_for_broker(broker);
                 if (account_id.isEmpty()) {
                     cb(false, {}, QString("No account configured for broker: %1").arg(broker));
                     return;
                 }
 
-                QJsonObject mods;
+                OrderEdit edit;
                 if (new_qty > 0)
-                    mods["quantity"] = new_qty;
+                    edit.quantity = new_qty;
                 if (new_price > 0)
-                    mods["price"] = new_price;
+                    edit.price = new_price;
+                if (new_trigger > 0)
+                    edit.stop_price = new_trigger;
+                edit.source = source;
 
-                auto response = UnifiedTrading::instance().modify_order(account_id, order_id, mods);
+                auto response = UnifiedTrading::instance().change_order(account_id, order_id, edit);
                 QJsonObject out;
-                out["order_id"] = order_id;
+                out["order_id"] = response.order_id;
+                if (response.order_id != order_id)
+                    out["replaced_order_id"] = order_id;
                 out["broker"] = broker;
+                out["mode"] = response.mode;
                 out["status"] = response.success ? "modified" : "failed";
-                if (!response.success)
-                    out["error"] = response.message;
+                if (!response.message.isEmpty())
+                    out[response.success ? "note" : "error"] = response.message;
                 cb(response.success, out, response.success ? QString{} : response.message);
             });
         };
@@ -711,7 +1446,7 @@ void wire_trading_bridges(NodeRegistry& registry) {
             QString status_filter = params.value("status").toString("all");
 
             if (mode == "paper") {
-                QString portfolio_id = ensure_paper_portfolio();
+                QString portfolio_id = paper_book::portfolio_id();
                 // Filter in C++ with the paper engine's own statuses: "open" was passed straight
                 // to SQL ("AND status = 'open'") and matched nothing — resting paper orders are
                 // "pending" / "partial".
@@ -732,12 +1467,16 @@ void wire_trading_bridges(NodeRegistry& registry) {
                     obj["symbol"] = o.symbol;
                     obj["side"] = o.side;
                     obj["order_type"] = o.order_type;
+                    obj["product_type"] = o.product;
                     obj["quantity"] = o.quantity;
                     obj["filled_qty"] = o.filled_qty;
                     obj["status"] = o.status;
+                    obj["state"] = order_state(o.status);
                     obj["mode"] = "paper";
                     if (o.price)
                         obj["price"] = *o.price;
+                    if (o.stop_price)
+                        obj["stop_price"] = *o.stop_price;
                     if (o.avg_price)
                         obj["avg_price"] = *o.avg_price;
                     arr.append(obj);
@@ -753,42 +1492,37 @@ void wire_trading_bridges(NodeRegistry& registry) {
                     return;
                 }
 
-                auto creds = AccountManager::instance().load_credentials(account_id);
-                auto* ibk = AccountManager::instance().broker_for(account_id);
-                if (!ibk) {
-                    cb(false, {}, "Broker not found in registry");
-                    return;
-                }
-
-                auto result = ibk->get_orders(creds);
-                if (!result.success) {
-                    cb(false, {}, result.error);
+                const auto result = wfb_account_orders(account_id);
+                if (!result.success || !result.data) {
+                    cb(false, {}, result.error.isEmpty() ? wfb_tr("The orders could not be read") : result.error);
                     return;
                 }
 
                 QJsonArray arr;
-                for (const auto& o : result.data.value()) {
-                    if (status_filter != "all") {
-                        QString s = o.status.toLower();
-                        if (status_filter == "open" && s != "pending" && s != "open" && s != "trigger_pending")
-                            continue;
-                        if (status_filter == "filled" && s != "complete" && s != "filled" && s != "traded")
-                            continue;
-                        if (status_filter == "cancelled" && s != "cancelled" && s != "rejected")
-                            continue;
-                    }
+                for (const auto& o : *result.data) {
+                    // "open" is every order that can still fill, a partly filled one too.
+                    const bool filled = order_state(o.status) == QLatin1String("filled");
+                    if ((status_filter == "open" && order_is_done(o.status)) ||
+                        (status_filter == "filled" && !filled) ||
+                        (status_filter == "cancelled" && (filled || !order_is_done(o.status))))
+                        continue;
                     QJsonObject obj;
                     obj["order_id"] = o.order_id;
                     obj["symbol"] = o.symbol;
                     obj["exchange"] = o.exchange;
                     obj["side"] = o.side;
                     obj["order_type"] = o.order_type;
+                    obj["product_type"] = o.product_type;
                     obj["quantity"] = o.quantity;
                     obj["price"] = o.price;
+                    if (o.trigger_price > 0)
+                        obj["stop_price"] = o.trigger_price;
                     obj["filled_qty"] = o.filled_qty;
                     obj["avg_price"] = o.avg_price;
                     obj["status"] = o.status;
+                    obj["state"] = order_state(o.status);
                     obj["timestamp"] = o.timestamp;
+                    obj["mode"] = wfb_account_mode(account_id);
                     arr.append(obj);
                 }
                 cb(true, arr, {});
@@ -805,17 +1539,27 @@ void wire_trading_bridges(NodeRegistry& registry) {
             QString broker = params.value("broker").toString("fyers");
 
             if (mode == "paper") {
-                QString portfolio_id = ensure_paper_portfolio();
+                QString portfolio_id = paper_book::portfolio_id();
                 auto positions = pt_get_positions(portfolio_id);
                 QJsonArray arr;
                 for (const auto& p : positions) {
                     QJsonObject obj;
                     obj["symbol"] = p.symbol;
+                    obj["exchange"] = paper_book::exchange_of(p.symbol);
+                    // What the prices and the P&L below are in: the instrument's currency, not the book's.
+                    if (const QString ccy = paper_book::currency_of(p.symbol); !ccy.isEmpty())
+                        obj["currency"] = ccy;
                     obj["side"] = p.side;
+                    obj["product_type"] = p.product;
                     obj["quantity"] = p.quantity;
                     obj["entry_price"] = p.entry_price;
-                    obj["current_price"] = p.current_price;
-                    obj["unrealized_pnl"] = p.unrealized_pnl;
+                    // Blank, not the entry price and a P&L of zero, when nothing prices the symbol.
+                    const bool priced = paper_book::is_priced(p.symbol);
+                    obj["current_price"] = priced ? QJsonValue(p.current_price) : QJsonValue();
+                    obj["unrealized_pnl"] = priced ? QJsonValue(p.unrealized_pnl) : QJsonValue();
+                    if (!priced)
+                        obj["note"] =
+                            wfb_tr("There is no public price for this symbol, so its value now is not known.");
                     obj["realized_pnl"] = p.realized_pnl;
                     obj["mode"] = "paper";
                     arr.append(obj);
@@ -831,21 +1575,14 @@ void wire_trading_bridges(NodeRegistry& registry) {
                     return;
                 }
 
-                auto creds = AccountManager::instance().load_credentials(account_id);
-                auto* ibk = AccountManager::instance().broker_for(account_id);
-                if (!ibk) {
-                    cb(false, {}, "Broker not found in registry");
-                    return;
-                }
-
-                auto result = ibk->get_positions(creds);
-                if (!result.success) {
-                    cb(false, {}, result.error);
+                const auto result = wfb_account_positions(account_id);
+                if (!result.success || !result.data) {
+                    cb(false, {}, result.error.isEmpty() ? wfb_tr("The positions could not be read") : result.error);
                     return;
                 }
 
                 QJsonArray arr;
-                for (const auto& p : result.data.value()) {
+                for (const auto& p : *result.data) {
                     QJsonObject obj;
                     obj["symbol"] = p.symbol;
                     obj["exchange"] = p.exchange;
@@ -856,7 +1593,7 @@ void wire_trading_bridges(NodeRegistry& registry) {
                     obj["pnl"] = p.pnl;
                     obj["pnl_pct"] = p.pnl_pct;
                     obj["product_type"] = p.product_type;
-                    obj["mode"] = "live";
+                    obj["mode"] = wfb_account_mode(account_id);
                     arr.append(obj);
                 }
                 cb(true, arr, {});
@@ -877,7 +1614,7 @@ void wire_trading_bridges(NodeRegistry& registry) {
                 // screen. This used to return an empty list whatever the paper book held.
                 try {
                     QJsonArray arr;
-                    for (const auto& p : pt_get_positions(ensure_paper_portfolio())) {
+                    for (const auto& p : pt_get_positions(paper_book::portfolio_id())) {
                         if (!product_is_delivery(p.product))
                             continue;
                         const double ltp = p.current_price > 0.0 ? p.current_price : p.entry_price;
@@ -887,13 +1624,22 @@ void wire_trading_bridges(NodeRegistry& registry) {
                                                                                               : current - invested;
                         QJsonObject obj;
                         obj["symbol"] = p.symbol;
+                        obj["exchange"] = paper_book::exchange_of(p.symbol);
+                        if (const QString ccy = paper_book::currency_of(p.symbol); !ccy.isEmpty())
+                            obj["currency"] = ccy; // of the prices and values below
                         obj["quantity"] = p.quantity;
                         obj["avg_price"] = p.entry_price;
-                        obj["ltp"] = ltp;
-                        obj["pnl"] = pnl;
-                        obj["pnl_pct"] = invested > 0.0 ? pnl / invested * 100.0 : 0.0;
                         obj["invested_value"] = invested;
-                        obj["current_value"] = current;
+                        // Blank, not the entry price and a P&L of zero, when nothing prices the symbol.
+                        const bool priced = paper_book::is_priced(p.symbol);
+                        obj["ltp"] = priced ? QJsonValue(ltp) : QJsonValue();
+                        obj["pnl"] = priced ? QJsonValue(pnl) : QJsonValue();
+                        obj["pnl_pct"] =
+                            priced ? QJsonValue(invested > 0.0 ? pnl / invested * 100.0 : 0.0) : QJsonValue();
+                        obj["current_value"] = priced ? QJsonValue(current) : QJsonValue();
+                        if (!priced)
+                            obj["note"] =
+                                wfb_tr("There is no public price for this symbol, so its value now is not known.");
                         obj["mode"] = "paper";
                         arr.append(obj);
                     }
@@ -956,22 +1702,37 @@ void wire_trading_bridges(NodeRegistry& registry) {
                 // The workflow paper portfolio's real funds (computed as the Equity Trading
                 // screen's paper funds card does) — not a constant 1,000,000.
                 try {
-                    const QString portfolio_id = ensure_paper_portfolio();
+                    const QString portfolio_id = paper_book::portfolio_id();
                     const PtPortfolio portfolio = pt_get_portfolio(portfolio_id);
                     double used_margin = 0.0, intraday_unrealized = 0.0;
                     double holdings_value = 0.0, holdings_unrealized = 0.0;
+                    QStringList at_cost;
                     for (const auto& p : pt_get_positions(portfolio_id)) {
+                        if (!paper_book::is_priced(p.symbol))
+                            at_cost << p.symbol;
+                        // Values are in the instrument's currency, the cash is in the book's: adding
+                        // dollars to rupees gave a total that was neither.
+                        const QString ccy = paper_book::currency_of(p.symbol);
+                        const double fx =
+                            trading::PaperMarkService::display_fx(portfolio_id, p.symbol, ccy, portfolio.currency);
+                        if (!std::isfinite(fx)) {
+                            cb(false, {},
+                               wfb_tr("The balance cannot be added up yet: the %1 to %2 exchange rate for %3 has not "
+                                      "arrived. Try again in a few seconds.")
+                                   .arg(ccy, portfolio.currency, p.symbol));
+                            return;
+                        }
                         if (product_is_delivery(p.product)) {
                             const double ltp = p.current_price > 0.0 ? p.current_price : p.entry_price;
-                            const double invested = p.entry_price * p.quantity;
-                            const double current = ltp * p.quantity;
+                            const double invested = p.entry_price * p.quantity * fx;
+                            const double current = ltp * p.quantity * fx;
                             holdings_value += current;
                             holdings_unrealized += p.side.compare("short", Qt::CaseInsensitive) == 0
                                                        ? invested - current
                                                        : current - invested;
                         } else {
-                            used_margin += p.held_margin;
-                            intraday_unrealized += p.unrealized_pnl;
+                            used_margin += p.held_margin; // cash, already in the book's currency
+                            intraday_unrealized += p.unrealized_pnl * fx;
                         }
                     }
                     QJsonObject out;
@@ -982,6 +1743,11 @@ void wire_trading_bridges(NodeRegistry& registry) {
                     out["total_balance"] = portfolio.balance + used_margin + holdings_value + intraday_unrealized;
                     out["opening_balance"] = portfolio.initial_balance;
                     out["currency"] = portfolio.currency;
+                    if (!at_cost.isEmpty())
+                        out["note"] =
+                            wfb_tr("Counted at the price they were bought at, because there is no public price "
+                                   "for them: %1")
+                                .arg(at_cost.join(QStringLiteral(", ")));
                     out["broker"] = "paper";
                     out["mode"] = "paper";
                     cb(true, out, {});
@@ -1027,12 +1793,12 @@ void wire_trading_bridges(NodeRegistry& registry) {
     // ── Close Position ────────────────────────────────────────────
     auto* close_def = const_cast<NodeTypeDef*>(registry.find("trading.close_position"));
     if (close_def) {
-        close_def->execute = [](const QJsonObject& params, const QVector<QJsonValue>&,
+        close_def->execute = [](const QJsonObject& params, const QVector<QJsonValue>& inputs,
                                 std::function<void(bool, QJsonValue, QString)> cb) {
             QString mode = params.value("mode").toString("paper");
             QString broker = params.value("broker").toString("fyers");
             QString symbol = params.value("symbol").toString();
-            QString exchange = params.value("exchange").toString("NSE");
+            QString exchange = params.value("exchange").toString(wf_gate::default_exchange());
             QString product_str = params.value("product_type").toString();
             double qty = params.value("quantity").toDouble(0);
 
@@ -1042,52 +1808,63 @@ void wire_trading_bridges(NodeRegistry& registry) {
             }
 
             if (mode == "paper") {
-                // Close the paper position for real (opposite side, capped at its size)
-                // instead of reporting "closed" without touching the paper book.
-                try {
-                    const QString portfolio_id = ensure_paper_portfolio();
-                    const PtPosition* found = nullptr;
-                    const auto positions = pt_get_positions(portfolio_id);
-                    for (const auto& p : positions) {
-                        if (p.quantity > 0 && bridge_logic::symbols_match(p.symbol, symbol)) {
-                            found = &p;
-                            break;
-                        }
-                    }
-                    if (!found) {
-                        cb(false, {}, QString("No open paper position in %1 — nothing to close").arg(symbol));
-                        return;
-                    }
-                    const double close_qty = bridge_logic::close_quantity(qty, found->quantity);
-                    const QString close_side = found->side == QLatin1String("short") ? "buy" : "sell";
-                    const double px = found->current_price > 0 ? found->current_price : found->entry_price;
-                    // Realized P&L is booked at the per-symbol factor (unset after a
-                    // restart): the exit rule — never 1:1 (trading::PaperMarkService::prepare_close_fx).
-                    QString fx_reason;
-                    if (!trading::PaperMarkService::prepare_close_fx(portfolio_id, found->symbol, QString(),
-                                                            trading::PaperMarkService::kCloseFxWaitMs, &fx_reason)) {
-                        cb(false, {}, fx_reason);
-                        return;
-                    }
-                    auto order = pt_place_order(portfolio_id, found->symbol, close_side, "market", close_qty, std::nullopt,
-                                                std::nullopt, /*reduce_only=*/true, QString(), QString(),
-                                                bridge_exit_order_source(params)); // paper: audit provenance only
-                    pt_fill_order(order.id, px);
-                    QJsonObject out;
-                    out["symbol"] = found->symbol;
-                    out["side"] = close_side;
-                    out["quantity_closed"] = close_qty;
-                    out["position_quantity"] = found->quantity;
-                    out["fill_price"] = px;
-                    out["order_id"] = order.id;
-                    out["status"] = close_qty < found->quantity ? "partially_closed" : "closed";
-                    out["mode"] = "paper";
-                    cb(true, out, {});
-                } catch (const std::exception& ex) {
-                    LOG_ERROR("ServiceBridges", logf("Workflow paper close failed",
-                                                     {{"symbol", symbol}, {"qty", qty}, {"error", ex.what()}}));
-                    cb(false, {}, QString("Paper trading error: %1").arg(ex.what()));
+                // Close the paper position for real (opposite side, capped at its size) at the
+                // newest public price. It used to close at the position's last mark, which for a
+                // book nothing marked was its entry price: every trade ended at a P&L of zero.
+                QString no_position;
+                const auto held = wfb_pick_paper_position(symbol, exchange, product_str, &no_position);
+                if (!held) {
+                    cb(false, {}, no_position);
+                    return;
                 }
+                const QString booked_on = paper_book::exchange_of(held->symbol);
+                const QString venue = booked_on.isEmpty() ? exchange : booked_on;
+                const double carried = bridge_logic::reference_price(inputs, symbol);
+                const QString source = bridge_exit_order_source(params); // paper: audit provenance only
+                const QString run_token = params.value("_run_token").toString();
+                paper_book::fetch_price(
+                    held->symbol, venue,
+                    [cb, symbol, exchange, product_str, venue, qty, carried, source,
+                     run_token](const PtDelayedQuote& quote, const QString& why) {
+                        if (!wfb_run_alive(run_token)) {
+                            cb(false, {}, wfb_tr("The workflow was stopped before the position was closed"));
+                            return;
+                        }
+                        const double px = quote.valid() ? quote.price : carried;
+                        if (!(px > 0)) {
+                            cb(false, {},
+                               wfb_tr("The paper position in %1 was not closed, there is no price to close it at: %2")
+                                   .arg(symbol, why));
+                            return;
+                        }
+                        QString error;
+                        const auto pos = wfb_pick_paper_position(symbol, exchange, product_str, &error);
+                        if (!pos) { // closed meanwhile
+                            cb(false, {}, error);
+                            return;
+                        }
+                        WfbPaperOrder order;
+                        order.symbol = pos->symbol;
+                        order.exchange = venue;
+                        order.side =
+                            pos->side == QLatin1String("short") ? QStringLiteral("buy") : QStringLiteral("sell");
+                        order.type = QStringLiteral("market");
+                        order.quantity = bridge_logic::close_quantity(qty, pos->quantity);
+                        order.product = pos->product;
+                        order.reduce_only = true;
+                        order.source = source;
+                        const auto placed = wfb_book_paper_order(order, px, quote, &error);
+                        if (!placed) {
+                            cb(false, {}, error);
+                            return;
+                        }
+                        QJsonObject out = wfb_paper_output(order, *placed);
+                        out["product_type"] = order.product;
+                        out["quantity_closed"] = order.quantity;
+                        out["position_quantity"] = pos->quantity;
+                        out["status"] = order.quantity < pos->quantity ? "partially_closed" : "closed";
+                        cb(true, out, {});
+                    });
                 return;
             }
 
@@ -1100,7 +1877,6 @@ void wire_trading_bridges(NodeRegistry& registry) {
                     return;
                 }
 
-                auto creds = AccountManager::instance().load_credentials(account_id);
                 auto* ibk = AccountManager::instance().broker_for(account_id);
                 if (!ibk) {
                     cb(false, {}, "Broker not found in registry");
@@ -1111,49 +1887,46 @@ void wire_trading_bridges(NodeRegistry& registry) {
                 // of what is actually held (a short is bought back), in the position's
                 // own product, and never for more than is held — the old code always
                 // SOLD, so closing a short added to it.
-                auto pos_result = ibk->get_positions(creds);
-                if (!pos_result.success || !pos_result.data.has_value()) {
-                    cb(false, {}, QString("Could not read positions to close %1: %2").arg(symbol, pos_result.error));
+                const auto book = wfb_account_positions(account_id);
+                if (!book.success || !book.data) {
+                    cb(false, {}, QString("Could not read positions to close %1: %2").arg(symbol, book.error));
                     return;
                 }
-                BrokerPosition pos;
                 QString pick_error;
-                if (!wfb_pick_position(pos_result.data.value(), symbol, product_str, pos, pick_error)) {
+                const auto pos = wfb_pick_position(*ibk, *book.data, symbol, exchange, product_str, &pick_error);
+                if (!pos) {
                     cb(false, {}, pick_error);
                     return;
                 }
-                const int direction = bridge_logic::position_direction(pos.quantity, pos.side);
-                const double held = std::abs(pos.quantity);
-                const double close_qty = bridge_logic::close_quantity(qty, held);
-
-                UnifiedOrder order;
-                order.symbol = symbol;
-                order.exchange = pos.exchange.isEmpty() ? exchange : pos.exchange;
-                order.side = direction > 0 ? OrderSide::Sell : OrderSide::Buy;
-                order.order_type = OrderType::Market;
-                order.quantity = close_qty;
-                order.validity = "DAY";
-                // The position's product as THIS broker means it (as the equity screen's close does).
-                order.product_type = pos.product_type.isEmpty() ? parse_product(product_str)
-                                                                : ibk->product_from_wire(pos.product_type);
-                // Risk-reducing: "workflow_exit:<id>". UnifiedTrading places it without
-                // approval only after re-reading the account's positions and verifying it
-                // reduces one; otherwise it is treated like an entry (Semi-Auto: queued).
+                const double held = std::abs(pos->quantity);
+                UnifiedOrder order = wfb_closing_order(*ibk, *pos, exchange, product_str);
+                order.quantity = bridge_logic::close_quantity(qty, held);
                 order.source = exit_source;
 
-                auto response = UnifiedTrading::instance().place_order(account_id, order);
-                QJsonObject out;
+                WfbSent sent;
+                UnifiedOrderResponse& answer = sent.answer;
+                if (order.quantity < held) {
+                    // Risk-reducing: "workflow_exit:<id>". UnifiedTrading places it without
+                    // approval only after re-reading the account's positions and verifying it
+                    // reduces one; otherwise it is treated like an entry (Semi-Auto: queued).
+                    sent = wfb_send(account_id, order);
+                } else {
+                    // The whole of it, the way every screen closes one: its stop and target orders
+                    // are taken back first, or they would sell it a second time.
+                    const auto closed = UnifiedTrading::instance().close_position(
+                        account_id, pos->symbol, pos->exchange, pos->product_type, exit_source);
+                    answer.success = closed.success;
+                    answer.order_id = closed.data ? closed.data->order_id : QString();
+                    answer.message = !closed.success ? closed.error : closed.data ? closed.data->note : QString();
+                    answer.mode = wfb_account_mode(account_id);
+                }
+                QJsonObject out = wfb_live_output(account_id, broker, order, sent);
                 out["symbol"] = symbol;
-                out["side"] = direction > 0 ? "sell" : "buy";
+                out["product_type"] = QString::fromLatin1(product_to_broker_str(order.product_type));
                 out["position_quantity"] = held;
-                out["quantity_closed"] = close_qty;
-                out["order_id"] = response.order_id;
-                out["broker"] = broker;
-                out["mode"] = "live";
-                out["status"] = response.success ? (close_qty < held ? "partially_closed" : "closed") : "failed";
-                if (!response.success)
-                    out["error"] = response.message;
-                cb(response.success, out, response.success ? QString{} : response.message);
+                out["quantity_closed"] = answer.success ? order.quantity : sent.quantity;
+                out["status"] = answer.success ? (order.quantity < held ? "partially_closed" : "closed") : "failed";
+                cb(answer.success, out, answer.success ? QString{} : answer.message);
             });
         };
     }
@@ -1166,12 +1939,13 @@ void wire_trading_bridges(NodeRegistry& registry) {
             QString mode = params.value("mode").toString("paper");
             QString broker = params.value("broker").toString("fyers");
             QString symbol = params.value("symbol").toString();
-            QString exchange = params.value("exchange").toString("NSE");
+            QString exchange = params.value("exchange").toString(wf_gate::default_exchange());
             QString side = params.value("side").toString("buy");
             double qty = params.value("quantity").toDouble(1);
             double entry = params.value("entry_price").toDouble(0);
             double sl = params.value("stop_loss").toDouble(0);
             double tp = params.value("take_profit").toDouble(0);
+            const double trail = params.value("trail").toDouble(0);
 
             if (symbol.isEmpty()) {
                 cb(false, {}, "Symbol is required");
@@ -1185,65 +1959,90 @@ void wire_trading_bridges(NodeRegistry& registry) {
                 cb(false, {}, "Take profit is required for bracket orders");
                 return;
             }
+            if (const QString problem = bridge_logic::exit_levels_problem(side != "sell", entry, sl, tp, trail);
+                !problem.isEmpty()) {
+                cb(false, {}, problem);
+                return;
+            }
 
             if (mode == "paper") {
-                QJsonObject out;
-                // Not booked in the paper portfolio — say so instead of looking like a real fill.
-                out["simulated_only"] = true;
-                out["mode"] = "paper";
-                out["order_id"] = "PAPER-BKT-" + QString::number(QDateTime::currentMSecsSinceEpoch());
-                out["symbol"] = symbol;
-                out["side"] = side;
-                out["quantity"] = qty;
-                out["entry_price"] = entry;
-                out["stop_loss"] = sl;
-                out["take_profit"] = tp;
-                out["status"] = "submitted";
-                out["broker"] = "paper";
-                cb(true, out, {});
+                // A real paper bracket: the entry is booked, and the paper engine closes the
+                // position when a delayed price reaches the stop loss or the target.
+                WfbPaperOrder order;
+                order.symbol = symbol;
+                order.exchange = exchange;
+                order.side = side;
+                order.type = entry > 0 ? QStringLiteral("limit") : QStringLiteral("market");
+                order.quantity = qty;
+                if (entry > 0)
+                    order.price = entry;
+                order.stop_loss = sl;
+                order.take_profit = tp;
+                order.trail = trail;
+                // Intraday, as a bracket is at the brokers.
+                order.product = QString::fromLatin1(product_to_broker_str(ProductType::Intraday));
+                order.source = bridge_order_source(params);
+                const QString run_token = params.value("_run_token").toString();
+                paper_book::fetch_price(
+                    symbol, exchange, [cb, order, entry, run_token](const PtDelayedQuote& quote, const QString& why) {
+                        if (!wfb_run_alive(run_token)) {
+                            cb(false, {}, wfb_tr("The workflow was stopped before the order was placed"));
+                            return;
+                        }
+                        if (!(entry > 0) && !quote.valid()) {
+                            cb(false, {},
+                               wfb_tr("Paper bracket for %1 has no price to enter at: %2").arg(order.symbol, why));
+                            return;
+                        }
+                        QString error;
+                        const auto placed = wfb_book_paper_order(order, quote.price, quote, &error);
+                        if (!placed) {
+                            cb(false, {}, error);
+                            return;
+                        }
+                        QJsonObject out = wfb_paper_output(order, *placed);
+                        out["entry_price"] = placed->avg_price.value_or(entry);
+                        out["broker"] = "paper";
+                        cb(true, out, {});
+                    });
                 return;
             }
 
             const QString order_source = bridge_order_source(params);
-            (void)QtConcurrent::run(&order_thread_pool(), [cb, symbol, exchange, side, qty, entry, sl, tp, broker,
-                                                           order_source]() {
-                QString account_id = find_account_for_broker(broker);
-                if (account_id.isEmpty()) {
-                    cb(false, {}, QString("No account configured for broker: %1").arg(broker));
-                    return;
-                }
+            (void)QtConcurrent::run(
+                &order_thread_pool(), [cb, symbol, exchange, side, qty, entry, sl, tp, trail, broker, order_source]() {
+                    QString account_id = find_account_for_broker(broker);
+                    if (account_id.isEmpty()) {
+                        cb(false, {}, QString("No account configured for broker: %1").arg(broker));
+                        return;
+                    }
 
-                UnifiedOrder order;
-                order.symbol = symbol;
-                order.exchange = exchange; // was never set — the order went out with no exchange
-                order.side = (side == "sell") ? OrderSide::Sell : OrderSide::Buy;
-                order.order_type = entry > 0 ? OrderType::Limit : OrderType::Market;
-                order.quantity = qty;
-                order.price = entry;
-                order.stop_loss = sl;
-                order.take_profit = tp;
-                order.product_type = ProductType::BracketOrder;
-                order.validity = "DAY";
-                order.source = order_source; // an entry order: under the approval rule
+                    UnifiedOrder order;
+                    order.symbol = symbol;
+                    order.exchange = exchange; // was never set — the order went out with no exchange
+                    order.side = (side == "sell") ? OrderSide::Sell : OrderSide::Buy;
+                    order.order_type = entry > 0 ? OrderType::Limit : OrderType::Market;
+                    order.quantity = qty;
+                    order.price = entry;
+                    order.stop_loss = sl;
+                    order.take_profit = tp;
+                    order.trail = trail;
+                    // An ordinary intraday order: most brokers have given up their "bracket" product. Its
+                    // stop and target go out with it or, where the broker does not take them, once it fills.
+                    order.product_type = ProductType::Intraday;
+                    order.validity = "DAY";
+                    order.source = order_source; // an entry order: under the approval rule
 
-                if (gate_or_queue(account_id, order, cb))
-                    return;
+                    if (gate_or_queue(account_id, order, cb))
+                        return;
 
-                auto response = UnifiedTrading::instance().place_order(account_id, order);
-                QJsonObject out;
-                out["order_id"] = response.order_id;
-                out["symbol"] = symbol;
-                out["side"] = side;
-                out["quantity"] = qty;
-                out["entry_price"] = entry;
-                out["stop_loss"] = sl;
-                out["take_profit"] = tp;
-                out["broker"] = broker;
-                out["status"] = response.success ? "submitted" : "failed";
-                if (!response.success)
-                    out["error"] = response.message;
-                cb(response.success, out, response.success ? QString{} : response.message);
-            });
+                    const WfbSent sent = wfb_send(account_id, order);
+                    QJsonObject out = wfb_live_output(account_id, broker, order, sent);
+                    if (entry > 0) // a market entry has no price yet
+                        out["entry_price"] = entry;
+                    out["status"] = sent.answer.success ? "submitted" : "failed";
+                    cb(sent.answer.success, out, sent.answer.success ? QString{} : sent.answer.message);
+                });
         };
     }
 
@@ -1255,7 +2054,7 @@ void wire_trading_bridges(NodeRegistry& registry) {
             QString mode = params.value("mode").toString("paper");
             QString broker = params.value("broker").toString("fyers");
             QString symbol = params.value("symbol").toString();
-            QString exchange = params.value("exchange").toString("NSE");
+            QString exchange = params.value("exchange").toString(wf_gate::default_exchange());
             QString product_str = params.value("product_type").toString();
             QString trail_type = params.value("trail_type").toString("percent");
             double trail_value = params.value("trail_value").toDouble(5.0);
@@ -1271,66 +2070,66 @@ void wire_trading_bridges(NodeRegistry& registry) {
             }
 
             if (mode == "paper") {
-                // A real paper stop order on the paper position, priced from its last
-                // price — not a fake "active" id that protected nothing.
-                try {
-                    const QString portfolio_id = ensure_paper_portfolio();
-                    const auto positions = pt_get_positions(portfolio_id);
-                    const PtPosition* found = nullptr;
-                    for (const auto& p : positions) {
-                        if (p.quantity > 0 && bridge_logic::symbols_match(p.symbol, symbol)) {
-                            found = &p;
-                            break;
-                        }
-                    }
-                    if (!found) {
-                        cb(false, {}, QString("No open paper position in %1 to protect").arg(symbol));
-                        return;
-                    }
-                    const int direction = found->side == QLatin1String("short") ? -1 : 1;
-                    const double last = found->current_price > 0 ? found->current_price : found->entry_price;
-                    double stop = bridge_logic::trailing_stop_price(last, direction, trail_type, trail_value);
-                    if (stop <= 0) {
-                        cb(false, {}, QString("Cannot place a stop for %1: no usable price / trail").arg(symbol));
-                        return;
-                    }
-                    stop = bridge_logic::round_to_tick(stop, exchange, direction);
-                    const double stop_qty = bridge_logic::close_quantity(qty, found->quantity);
-                    const QString stop_side = direction > 0 ? "sell" : "buy";
-                    auto order = pt_place_order(portfolio_id, found->symbol, stop_side, "stop", stop_qty, std::nullopt,
-                                                stop, /*reduce_only=*/true, QString(), QString(),
-                                                bridge_exit_order_source(params)); // paper: audit provenance only
-                    QJsonObject out;
-                    out["order_id"] = order.id;
-                    out["symbol"] = found->symbol;
-                    out["side"] = stop_side;
-                    out["quantity"] = stop_qty;
-                    out["reference_price"] = last;
-                    out["stop_price"] = stop;
-                    out["trail_type"] = trail_type;
-                    out["trail_value"] = trail_value;
-                    out["status"] = order.status;
-                    out["note"] = "Static stop placed from the last price; it does not move with the market";
-                    out["mode"] = "paper";
-                    cb(true, out, {});
-                } catch (const std::exception& ex) {
-                    LOG_ERROR("ServiceBridges",
-                              logf("Workflow paper stop order failed", {{"symbol", symbol}, {"error", ex.what()}}));
-                    cb(false, {}, QString("Paper trading error: %1").arg(ex.what()));
+                // A real paper stop order on the paper position, a trail away from the newest
+                // public price; the same prices trigger it.
+                QString no_position;
+                const auto held = wfb_pick_paper_position(symbol, exchange, product_str, &no_position);
+                if (!held) {
+                    cb(false, {}, no_position);
+                    return;
                 }
+                const QString booked_on = paper_book::exchange_of(held->symbol);
+                const QString venue = booked_on.isEmpty() ? exchange : booked_on;
+                if (const QString reason = wfb_no_feed_reason(held->symbol, venue); !reason.isEmpty()) {
+                    cb(false, {}, reason);
+                    return;
+                }
+                const QString run_token = params.value("_run_token").toString();
+                paper_book::fetch_price(
+                    held->symbol, venue,
+                    [cb, symbol, exchange, product_str, venue, trail_type, trail_value, qty,
+                     run_token](const PtDelayedQuote& quote, const QString& why) {
+                        if (!wfb_run_alive(run_token)) {
+                            cb(false, {}, wfb_tr("The workflow was stopped before the order was placed"));
+                            return;
+                        }
+                        QString error;
+                        const auto pos = wfb_pick_paper_position(symbol, exchange, product_str, &error);
+                        if (!pos) { // closed meanwhile
+                            cb(false, {}, error);
+                            return;
+                        }
+                        if (!quote.valid()) {
+                            cb(false, {},
+                               wfb_tr("No stop was placed for %1, there is no price to place it from: %2")
+                                   .arg(symbol, why));
+                            return;
+                        }
+                        ExitPlan plan;
+                        plan.portfolio_id = paper_book::portfolio_id();
+                        plan.symbol = pos->symbol;
+                        plan.exchange = venue;
+                        plan.product = pos->product;
+                        plan.entry_side = pos->side == QLatin1String("short") ? OrderSide::Sell : OrderSide::Buy;
+                        WfbTrailingStop::start({.plan = plan,
+                                                .quantity = bridge_logic::close_quantity(qty, pos->quantity),
+                                                .last = quote.price,
+                                                .trail_type = trail_type,
+                                                .trail_value = trail_value},
+                                               QJsonObject{{"symbol", symbol}, {"broker", "paper"}, {"mode", "paper"}},
+                                               cb);
+                    });
                 return;
             }
 
-            QThreadPool* const pool = &order_thread_pool();
-            const QString exit_source = bridge_exit_order_source(params);
-            (void)QtConcurrent::run(pool, [cb, symbol, exchange, product_str, trail_type, trail_value, qty, broker,
-                                           exit_source]() {
+            const QString source = bridge_exit_order_source(params);
+            (void)QtConcurrent::run(&order_thread_pool(), [cb, symbol, exchange, product_str, trail_type, trail_value,
+                                                           qty, broker, source]() {
                 QString account_id = find_account_for_broker(broker);
                 if (account_id.isEmpty()) {
                     cb(false, {}, QString("No account configured for broker: %1").arg(broker));
                     return;
                 }
-                auto creds = AccountManager::instance().load_credentials(account_id);
                 auto* ibk = AccountManager::instance().broker_for(account_id);
                 if (!ibk) {
                     cb(false, {}, "Broker not found in registry");
@@ -1341,69 +2140,53 @@ void wire_trading_bridges(NodeRegistry& registry) {
                 // stop at 5.00), with quantity 0 and always on the SELL side. Now: read the
                 // position (side + size), read the last price, and place the stop the trail
                 // away from it on the protective side.
-                auto pos_result = ibk->get_positions(creds);
-                if (!pos_result.success || !pos_result.data.has_value()) {
-                    cb(false, {}, QString("Could not read positions for %1: %2").arg(symbol, pos_result.error));
+                const auto book = wfb_account_positions(account_id);
+                if (!book.success || !book.data) {
+                    cb(false, {}, QString("Could not read positions for %1: %2").arg(symbol, book.error));
                     return;
                 }
-                BrokerPosition pos;
                 QString pick_error;
-                if (!wfb_pick_position(pos_result.data.value(), symbol, product_str, pos, pick_error)) {
+                const auto pos = wfb_pick_position(*ibk, *book.data, symbol, exchange, product_str, &pick_error);
+                if (!pos) {
                     cb(false, {}, pick_error);
                     return;
                 }
-                const int direction = bridge_logic::position_direction(pos.quantity, pos.side);
-                const double held = std::abs(pos.quantity);
-                const QString venue = pos.exchange.isEmpty() ? exchange : pos.exchange;
+                const UnifiedOrder close = wfb_closing_order(*ibk, *pos, exchange, product_str);
 
                 double last = 0;
-                QVector<QPair<QString, QString>> syms{{symbol, venue}};
-                auto quote = UnifiedTrading::instance().get_multi_quotes(account_id, syms);
+                const auto quote =
+                    UnifiedTrading::instance().get_multi_quotes(account_id, {{close.symbol, close.exchange}});
                 if (quote.success && quote.data.has_value() && !quote.data->isEmpty())
                     last = quote.data->first().ltp;
                 if (!(last > 0))
-                    last = pos.ltp;
-                double stop = bridge_logic::trailing_stop_price(last, direction, trail_type, trail_value);
-                if (stop <= 0) {
-                    cb(false, {}, QString("Cannot place a stop for %1: no live price (or the trail is too wide)")
-                                      .arg(symbol));
-                    return;
-                }
-                stop = bridge_logic::round_to_tick(stop, venue, direction);
+                    last = pos->ltp;
 
-                UnifiedOrder order;
-                order.symbol = symbol;
-                order.exchange = venue;
-                order.side = direction > 0 ? OrderSide::Sell : OrderSide::Buy;
-                order.order_type = OrderType::StopLoss;
-                order.quantity = bridge_logic::close_quantity(qty, held);
-                order.stop_price = stop;
-                order.validity = "DAY";
-                // The position's product as THIS broker means it (as the equity screen's close does).
-                order.product_type = pos.product_type.isEmpty() ? parse_product(product_str)
-                                                                : ibk->product_from_wire(pos.product_type);
-                // Protective stop: "workflow_exit:<id>". UnifiedTrading places it without
-                // approval only after re-reading the account's positions and verifying it
-                // reduces one; otherwise it is treated like an entry (Semi-Auto: queued).
-                order.source = exit_source;
-
-                auto response = UnifiedTrading::instance().place_order(account_id, order);
-                QJsonObject out;
-                out["order_id"] = response.order_id;
-                out["symbol"] = symbol;
-                out["side"] = direction > 0 ? "sell" : "buy";
-                out["quantity"] = order.quantity;
-                out["reference_price"] = last;
-                out["stop_price"] = stop;
-                out["trail_type"] = trail_type;
-                out["trail_value"] = trail_value;
-                out["broker"] = broker;
-                out["mode"] = "live";
-                out["note"] = "Static stop placed from the last price; the broker does not trail it";
-                out["status"] = response.success ? "active" : "failed";
-                if (!response.success)
-                    out["error"] = response.message;
-                cb(response.success, out, response.success ? QString{} : response.message);
+                const auto account = AccountManager::instance().get_account(account_id);
+                const bool simulated = wfb_is_simulated(account);
+                ExitPlan plan;
+                (simulated ? plan.portfolio_id : plan.account_id) = simulated ? account.paper_portfolio_id : account_id;
+                plan.symbol = close.symbol;
+                plan.exchange = close.exchange;
+                plan.product = QString::fromLatin1(product_to_broker_str(close.product_type));
+                plan.instrument_token = close.instrument_token;
+                plan.entry_side = close.side == OrderSide::Sell ? OrderSide::Buy : OrderSide::Sell;
+                const WfbTrailingStop::Request request{.plan = plan,
+                                                       .quantity = bridge_logic::close_quantity(qty, close.quantity),
+                                                       .last = last,
+                                                       .tick = wfb_tick(account.broker_id, plan.symbol, plan.exchange),
+                                                       .trail_type = trail_type,
+                                                       .trail_value = trail_value};
+                LOG_AUDIT(
+                    "Orders",
+                    logf("Trailing stop asked for by a workflow",
+                         {{"source", source}, {"symbol", plan.symbol}, {"qty", request.quantity}, {"last", last}}));
+                const QJsonObject out{{"symbol", symbol},
+                                      {"exchange", plan.exchange},
+                                      {"broker", broker},
+                                      {"mode", wfb_account_mode(account_id)}};
+                QMetaObject::invokeMethod(
+                    QCoreApplication::instance(), [request, out, cb]() { WfbTrailingStop::start(request, out, cb); },
+                    Qt::QueuedConnection);
             });
         };
     }
@@ -1416,137 +2199,121 @@ void wire_trading_bridges(NodeRegistry& registry) {
             QString mode = params.value("mode").toString("paper");
             QString broker = params.value("broker").toString("fyers");
             QString symbol = params.value("symbol").toString();
-            QString exchange = params.value("exchange").toString("NSE");
+            QString exchange = params.value("exchange").toString(wf_gate::default_exchange());
             QString product_str = params.value("product_type").toString("delivery");
             QString side = params.value("side").toString("buy");
-            double total_qty = params.value("total_quantity").toDouble(100);
-            int tranches = static_cast<int>(params.value("tranches").toDouble(4));
-            int interval_sec = static_cast<int>(params.value("interval_sec").toDouble(60));
+            const double total_qty = params.value("total_quantity").toDouble(100);
+            const int tranches = static_cast<int>(std::clamp(params.value("tranches").toDouble(4), 1.0, 10000.0));
+            const int interval_sec =
+                static_cast<int>(std::clamp(params.value("interval_sec").toDouble(60), 0.0, 86400.0));
+            const double stop_loss = params.value("stop_loss").toDouble(0);
+            const double take_profit = params.value("take_profit").toDouble(0);
+            const double trail = params.value("trail").toDouble(0);
             const QString run_token = params.value("_run_token").toString();
 
             if (symbol.isEmpty()) {
                 cb(false, {}, "Symbol is required");
                 return;
             }
-            if (tranches < 1)
-                tranches = 1;
+            if (const QString problem =
+                    bridge_logic::exit_levels_problem(side != "sell", 0, stop_loss, take_profit, trail);
+                !problem.isEmpty()) {
+                cb(false, {}, problem);
+                return;
+            }
+            const QVector<double> sizes = bridge_logic::split_tranches(total_qty, tranches);
+            if (sizes.isEmpty()) {
+                cb(false, {},
+                   wfb_tr("%1 cannot be split into %2 orders of at least 1 each. Lower Tranches or raise Total Qty.")
+                       .arg(ExpressionEngine::value_to_string(total_qty))
+                       .arg(tranches));
+                return;
+            }
 
-            double per_tranche = std::floor(total_qty / tranches);
-            double remainder = total_qty - (per_tranche * tranches);
-
+            const QString order_source = bridge_order_source(params);
             if (mode == "paper") {
-                QJsonArray orders;
-                for (int i = 0; i < tranches; ++i) {
-                    double q = per_tranche + (i == tranches - 1 ? remainder : 0);
-                    QJsonObject o;
-                    o["order_id"] = QString("PAPER-SCALE-%1-%2").arg(QDateTime::currentMSecsSinceEpoch()).arg(i);
-                    o["tranche"] = i + 1;
-                    o["quantity"] = q;
-                    o["scheduled_sec"] = i * interval_sec;
-                    o["status"] = "scheduled";
-                    orders.append(o);
-                }
-                QJsonObject out;
-                out["symbol"] = symbol;
-                out["side"] = side;
-                out["total_quantity"] = total_qty;
-                out["tranches"] = tranches;
-                out["orders"] = orders;
-                out["broker"] = "paper";
-                out["mode"] = "paper";
-                out["simulated_only"] = true; // tranches are a schedule, not paper orders
-                cb(true, out, {});
+                WfbPaperOrder order;
+                order.symbol = symbol;
+                order.exchange = exchange;
+                order.side = side;
+                order.type = QStringLiteral("market");
+                order.stop_loss = stop_loss;
+                order.take_profit = take_profit;
+                order.trail = trail;
+                order.product = QString::fromLatin1(product_to_broker_str(parse_product(product_str)));
+                order.source = order_source;
+                WfbPaperScaleIn::start(order, total_qty, sizes, interval_sec, run_token, std::move(cb));
                 return;
             }
 
             // Sleeps interval_sec between tranches (minutes by default), so it
             // lives on the blocking-jobs pool, never the global or order pool.
-            const QString order_source = bridge_order_source(params);
-            (void)QtConcurrent::run(&blocking_thread_pool(), [cb, symbol, exchange, product_str, side, per_tranche,
-                                                              remainder, tranches, interval_sec, broker, run_token,
-                                                              order_source]() {
+            (void)QtConcurrent::run(&blocking_thread_pool(), [cb, symbol, exchange, product_str, side, sizes, total_qty,
+                                                              stop_loss, take_profit, trail, interval_sec, broker,
+                                                              run_token, order_source]() {
                 QString account_id = find_account_for_broker(broker);
                 if (account_id.isEmpty()) {
                     cb(false, {}, QString("No account configured for broker: %1").arg(broker));
                     return;
                 }
 
+                UnifiedOrder order; // of every tranche; each has a stop and target for its own size
+                order.symbol = symbol;
+                order.exchange = exchange;
+                order.side = (side == "sell") ? OrderSide::Sell : OrderSide::Buy;
+                order.order_type = OrderType::Market;
+                order.quantity = total_qty;
+                order.stop_loss = stop_loss;
+                order.take_profit = take_profit;
+                order.trail = trail;
+                order.validity = "DAY";
+                // Same mapping as Place Order: "mtf" used to fall through to Delivery.
+                order.product_type = parse_product(product_str);
+                order.source = order_source;
+
                 // Semi-Auto gate (headless entry): scale-in adds to a position,
                 // so queue the full size for one-shot approval rather than placing
                 // individual tranches. Auto mode falls through to the loop below.
-                {
-                    UnifiedOrder gate_order;
-                    gate_order.symbol = symbol;
-                    gate_order.exchange = exchange;
-                    gate_order.side = (side == "sell") ? OrderSide::Sell : OrderSide::Buy;
-                    gate_order.order_type = OrderType::Market;
-                    gate_order.quantity = per_tranche * tranches + remainder;
-                    gate_order.validity = "DAY";
-                    // Same mapping as Place Order: "mtf" used to fall through to Delivery.
-                    gate_order.product_type = parse_product(product_str);
-                    gate_order.source = order_source;
-                    if (gate_or_queue(account_id, gate_order, cb))
-                        return;
-                }
+                if (gate_or_queue(account_id, order, cb))
+                    return;
 
                 // Stop / abort of the workflow must halt the tranches: check the run before
                 // every order and wake up every second while waiting between tranches.
-                auto run_alive = [&run_token]() {
-                    return run_token.isEmpty() || WorkflowExecutor::is_run_active(run_token);
-                };
-                QJsonArray results;
-                bool stopped = false;
-                for (int i = 0; i < tranches; ++i) {
+                bridge_logic::ScaleInJournal journal(total_qty, sizes);
+                for (qsizetype i = 0; i < sizes.size(); ++i) {
                     if (i > 0) {
-                        for (int waited = 0; waited < interval_sec && run_alive(); ++waited)
+                        for (int waited = 0; waited < interval_sec && wfb_run_alive(run_token); ++waited)
                             QThread::sleep(1);
                     }
-                    if (!run_alive()) {
-                        stopped = true;
+                    if (!wfb_run_alive(run_token)) {
+                        journal.stop();
                         break;
                     }
 
-                    double q = per_tranche + (i == tranches - 1 ? remainder : 0);
-                    UnifiedOrder order;
-                    order.symbol = symbol;
-                    order.exchange = exchange;
-                    order.side = (side == "sell") ? OrderSide::Sell : OrderSide::Buy;
-                    order.order_type = OrderType::Market;
-                    order.quantity = q;
-                    order.validity = "DAY";
-                    order.product_type = parse_product(product_str);
-                    order.source = order_source;
-
-                    auto response = UnifiedTrading::instance().place_order(account_id, order);
+                    order.quantity = journal.next_size();
+                    const WfbSent sent = wfb_send(account_id, order);
+                    const UnifiedOrderResponse& response = sent.answer;
                     QJsonObject r;
-                    r["tranche"] = i + 1;
-                    r["quantity"] = q;
                     r["order_id"] = response.order_id;
+                    if (sent.ids.size() > 1)
+                        r["order_ids"] = sent.id_array();
                     r["status"] = response.success ? "submitted" : "failed";
-                    if (!response.success)
-                        r["error"] = response.message;
-                    results.append(r);
-
+                    if (!response.message.isEmpty())
+                        r[response.success ? "note" : "error"] = response.message;
+                    journal.add(r, response.success, response.message, sent.quantity);
                     if (!response.success)
                         break;
                 }
 
-                QJsonObject out;
-                out["symbol"] = symbol;
-                out["side"] = side;
-                out["total_quantity"] = per_tranche * tranches + remainder;
-                out["tranches_executed"] = results.size();
-                out["orders"] = results;
-                out["broker"] = broker;
-                out["mode"] = "live";
-                if (stopped) {
-                    out["stopped_early"] = true;
-                    LOG_WARN("ServiceBridges", QString("Scale-in %1 stopped after %2 of %3 tranches (workflow stopped)")
-                                                   .arg(symbol)
-                                                   .arg(results.size())
-                                                   .arg(tranches));
-                }
-                cb(true, out, {});
+                // Before, a rejected tranche ended the loop and the node still reported success, so
+                // the nodes after it acted on a position that was never built.
+                const QString problem = journal.problem();
+                if (!problem.isEmpty())
+                    LOG_WARN("ServiceBridges", QString("Scale-in %1: %2").arg(symbol, problem));
+                QJsonObject out = journal.output(symbol, side, broker, QStringLiteral("live"));
+                if (stop_loss > 0 || take_profit > 0)
+                    out["note"] = ExitPlans::means_text(account_id, order.product_type, stop_loss, take_profit, trail);
+                cb(problem.isEmpty(), out, problem);
             });
         };
     }
@@ -1559,7 +2326,7 @@ void wire_trading_bridges(NodeRegistry& registry) {
             QString account_id_param = params.value("account_id").toString();
             QString broker = params.value("broker").toString("fyers");
             QString symbol = params.value("symbol").toString();
-            QString exchange = params.value("exchange").toString("NSE");
+            QString exchange = params.value("exchange").toString(wf_gate::default_exchange());
             if (symbol.isEmpty()) {
                 cb(false, {}, "Symbol is required");
                 return;
@@ -1621,16 +2388,15 @@ void wire_trading_bridges(NodeRegistry& registry) {
                     return;
                 }
 
-                auto creds = AccountManager::instance().load_credentials(account_id);
                 auto* ibk = AccountManager::instance().broker_for(account_id);
                 if (!ibk) {
                     cb(false, {}, "Broker not found in registry");
                     return;
                 }
 
-                auto result = ibk->get_positions(creds);
-                if (!result.success) {
-                    cb(false, {}, result.error);
+                const auto result = wfb_account_positions(account_id);
+                if (!result.success || !result.data) {
+                    cb(false, {}, result.error.isEmpty() ? wfb_tr("The positions could not be read") : result.error);
                     return;
                 }
 
@@ -1639,33 +2405,20 @@ void wire_trading_bridges(NodeRegistry& registry) {
                 // option, "NIFTY" any NIFTY contract, and a closed (quantity 0) row win.
                 // Product is a filter, read as this broker means it; Exchange narrows several
                 // hits (it is not a hard filter: the select always holds a value, NSE by default).
-                QVector<BrokerPosition> open;
-                for (const auto& p : result.data.value()) {
-                    if (bridge_logic::position_direction(p.quantity, p.side) == 0 ||
-                        !bridge_logic::symbols_match(p.symbol, symbol))
-                        continue;
-                    if (!product.isEmpty() && ibk->product_from_wire(p.product_type) != parse_product(product))
-                        continue;
-                    open.append(p);
-                }
-                if (open.size() > 1 && !exchange.isEmpty()) {
-                    QVector<BrokerPosition> same_venue;
-                    for (const auto& p : open) {
-                        if (p.exchange.compare(exchange, Qt::CaseInsensitive) == 0)
-                            same_venue.append(p);
-                    }
-                    if (!same_venue.isEmpty())
-                        open = same_venue;
-                }
-                if (open.size() > 1) {
-                    cb(false, {},
-                       QString("%1 has %2 open positions in different products — set Product to choose one")
-                           .arg(symbol)
-                           .arg(open.size()));
+                QVector<bridge_logic::PositionLine> lines;
+                for (const auto& p : *result.data)
+                    lines.append(
+                        {bridge_logic::position_direction(p.quantity, p.side) != 0 &&
+                             bridge_logic::symbols_match(p.symbol, symbol) &&
+                             (product.isEmpty() || ibk->product_from_wire(p.product_type) == parse_product(product)),
+                         true, p.exchange.compare(exchange, Qt::CaseInsensitive) == 0});
+                const int picked = bridge_logic::pick_position(lines);
+                if (picked == bridge_logic::kSeveralPositions) {
+                    cb(false, {}, wfb_pick_problem(picked, symbol));
                     return;
                 }
-                if (open.size() == 1) {
-                    const BrokerPosition& p = open.first();
+                if (picked >= 0) {
+                    const BrokerPosition& p = result.data->at(picked);
                     QJsonObject out;
                     out["symbol"] = p.symbol;
                     out["exchange"] = p.exchange;
@@ -1699,7 +2452,7 @@ void wire_trading_bridges(NodeRegistry& registry) {
             QString account_id_param = params.value("account_id").toString();
             QString broker = params.value("broker").toString("fyers");
             QString symbol = params.value("symbol").toString();
-            QString exchange = params.value("exchange").toString("NSE");
+            QString exchange = params.value("exchange").toString(wf_gate::default_exchange());
             double position_size = params.value("position_size").toDouble(0);
             QString order_type_str = params.value("order_type").toString("market");
             double price = params.value("price").toDouble(0);
@@ -1786,6 +2539,15 @@ void wire_trading_bridges(NodeRegistry& registry) {
                     ids.append(id);
                 out["canceled_ids"] = ids;
                 out["broker"] = broker;
+                // An order that is still working at the broker is not "all cancelled".
+                if (!r.failed.isEmpty()) {
+                    out["failed"] = wfb_failures(r.failed, QStringLiteral("order_id"));
+                    cb(false, out,
+                       wfb_tr("%1 of %2 orders were not cancelled: %3")
+                           .arg(QString::number(r.failed.size()), QString::number(r.total_attempted),
+                                wfb_failures_text(r.failed)));
+                    return;
+                }
                 cb(true, out, {});
             });
         };
@@ -1822,6 +2584,15 @@ void wire_trading_bridges(NodeRegistry& registry) {
                     syms.append(s);
                 out["closed_symbols"] = syms;
                 out["broker"] = broker;
+                // A position that is still open is not "all closed".
+                if (!r.failed.isEmpty()) {
+                    out["failed"] = wfb_failures(r.failed, QStringLiteral("symbol"));
+                    cb(false, out,
+                       wfb_tr("%1 of %2 positions were not closed: %3")
+                           .arg(QString::number(r.failed.size()), QString::number(r.total_positions),
+                                wfb_failures_text(r.failed)));
+                    return;
+                }
                 cb(true, out, {});
             });
         };
@@ -2026,6 +2797,11 @@ static void wire_utility_bridges(NodeRegistry& registry) {
                 out["size"] = file.size();
                 cb(true, out, {});
             } else if (operation == "write" || operation == "append") {
+                // Without data there is nothing to write, and opening the file would empty it.
+                if (inputs.isEmpty() || inputs[0].isUndefined()) {
+                    cb(false, {}, QCoreApplication::translate("ServiceBridges", "No input data to write"));
+                    return;
+                }
                 QDir().mkpath(QFileInfo(path).absolutePath()); // "output/x.csv" used to fail when output/ was missing
                 QFile file(path);
                 auto mode = QIODevice::WriteOnly | QIODevice::Text;
@@ -2035,24 +2811,15 @@ static void wire_utility_bridges(NodeRegistry& registry) {
                     cb(false, {}, QString("Cannot open file for writing: %1").arg(file.errorString()));
                     return;
                 }
-                QString content;
-                if (!inputs.isEmpty()) {
-                    if (inputs[0].isString())
-                        content = inputs[0].toString();
-                    else
-                        content =
-                            QString::fromUtf8(QJsonDocument(inputs[0].isObject() ? QJsonDocument(inputs[0].toObject())
-                                                                                 : QJsonDocument(inputs[0].toArray()))
-                                                  .toJson(QJsonDocument::Indented));
+                const QByteArray bytes_out = bridge_file_text(inputs[0], QJsonDocument::Indented).toUtf8();
+                if (QString error; !bridge_write_all(file, bytes_out, &error)) {
+                    cb(false, {}, error);
+                    return;
                 }
-                if (const QByteArray bytes_out = content.toUtf8(); file.write(bytes_out) != bytes_out.size())
-                    LOG_ERROR("ServiceBridges", logf("Workflow file node could not write", {{"path", log_path(path)},
-                                                                                           {"bytes", bytes_out.size()},
-                                                                                           {"error", file.errorString()}}));
                 QJsonObject out;
                 out["path"] = path;
                 out["operation"] = operation;
-                out["bytes_written"] = content.toUtf8().size();
+                out["bytes_written"] = bytes_out.size();
                 cb(true, out, {});
             } else if (operation == "delete") {
                 bool ok = QFile::remove(path);
@@ -2098,30 +2865,39 @@ static void wire_utility_bridges(NodeRegistry& registry) {
                 return;
             }
 
+            // Anything the format cannot hold is refused before the file is touched: a single
+            // object gave an empty CSV and a number an empty JSON list, both reported as success.
+            QByteArray bytes_out;
+            if (format == "json") {
+                if (!inputs[0].isObject() && !inputs[0].isArray()) {
+                    cb(false, {},
+                       QCoreApplication::translate("ServiceBridges", "The input is neither a table nor an object. Use "
+                                                                     "File Operations to write plain text."));
+                    return;
+                }
+                bytes_out = bridge_file_text(inputs[0], QJsonDocument::Indented).toUtf8();
+            } else {
+                const QJsonArray rows = inputs[0].isObject() ? QJsonArray{inputs[0]} : inputs[0].toArray();
+                if (!inputs[0].isObject() &&
+                    (!inputs[0].isArray() || (!rows.isEmpty() && bridge_row_headers(rows).isEmpty()))) {
+                    cb(false, {},
+                       QCoreApplication::translate(
+                           "ServiceBridges", "A CSV file needs rows with named columns, and the input has none."));
+                    return;
+                }
+                bytes_out = bridge_csv_from_rows(rows).toUtf8();
+            }
+
             QDir().mkpath(QFileInfo(path).absolutePath());
             QFile file(path);
             if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
                 cb(false, {}, QString("Cannot open: %1").arg(file.errorString()));
                 return;
             }
-
-            if (format == "json") {
-                QJsonDocument doc =
-                    inputs[0].isObject() ? QJsonDocument(inputs[0].toObject()) : QJsonDocument(inputs[0].toArray());
-                if (const QByteArray bytes_out = doc.toJson(QJsonDocument::Indented);
-                    file.write(bytes_out) != bytes_out.size())
-                    LOG_ERROR("ServiceBridges", logf("Workflow file node could not write", {{"path", log_path(path)},
-                                                                                           {"bytes", bytes_out.size()},
-                                                                                           {"error", file.errorString()}}));
-            } else {
-                // CSV from an array of objects
-                if (const QByteArray bytes_out = bridge_csv_from_rows(inputs[0].toArray()).toUtf8();
-                    file.write(bytes_out) != bytes_out.size())
-                    LOG_ERROR("ServiceBridges", logf("Workflow file node could not write", {{"path", log_path(path)},
-                                                                                           {"bytes", bytes_out.size()},
-                                                                                           {"error", file.errorString()}}));
+            if (QString error; !bridge_write_all(file, bytes_out, &error)) {
+                cb(false, {}, error);
+                return;
             }
-            file.close();
 
             QJsonObject out;
             out["path"] = path;
@@ -2181,11 +2957,10 @@ static void wire_utility_bridges(NodeRegistry& registry) {
                     cb(false, {}, "Cannot open file for writing: " + file.errorString());
                     return;
                 }
-                if (file.write(bytes) != bytes.size())
-                    LOG_ERROR("ServiceBridges", logf("Workflow file node could not write", {{"path", log_path(path)},
-                                                                                           {"bytes", bytes.size()},
-                                                                                           {"error", file.errorString()}}));
-                file.close();
+                if (QString error; !bridge_write_all(file, bytes, &error)) {
+                    cb(false, {}, error);
+                    return;
+                }
 
                 QJsonObject out;
                 out["path"] = path;
@@ -2228,10 +3003,10 @@ static void wire_utility_bridges(NodeRegistry& registry) {
                     cb(false, {}, "Cannot write decompressed file: " + out_file.errorString());
                     return;
                 }
-                if (out_file.write(decompressed) != decompressed.size())
-                    LOG_ERROR("ServiceBridges", logf("Workflow file node could not write", {{"path", log_path(out_path)},
-                                                                                           {"bytes", decompressed.size()},
-                                                                                           {"error", out_file.errorString()}}));
+                if (QString error; !bridge_write_all(out_file, decompressed, &error)) {
+                    cb(false, {}, error);
+                    return;
+                }
 
                 QJsonObject out;
                 out["input_path"] = path;
@@ -2249,10 +3024,10 @@ static void wire_utility_bridges(NodeRegistry& registry) {
                     cb(false, {}, "Cannot write compressed file: " + out_file.errorString());
                     return;
                 }
-                if (out_file.write(compressed) != compressed.size())
-                    LOG_ERROR("ServiceBridges", logf("Workflow file node could not write", {{"path", log_path(out_path)},
-                                                                                           {"bytes", compressed.size()},
-                                                                                           {"error", out_file.errorString()}}));
+                if (QString error; !bridge_write_all(out_file, compressed, &error)) {
+                    cb(false, {}, error);
+                    return;
+                }
 
                 QJsonObject out;
                 out["input_path"] = path;
@@ -2419,6 +3194,10 @@ static void wire_utility_bridges(NodeRegistry& registry) {
                 QXmlStreamReader xml(xml_data);
                 QJsonArray items;
                 bool is_atom = false;
+                // Titles, texts and authors may carry markup of their own (Atom's <author><name>):
+                // read without its child elements such a field is a parse error, and that ended the
+                // feed after its first entry.
+                constexpr auto kWithChildren = QXmlStreamReader::IncludeChildElements;
 
                 while (!xml.atEnd() && !xml.hasError()) {
                     xml.readNext();
@@ -2438,24 +3217,24 @@ static void wire_utility_bridges(NodeRegistry& registry) {
                                 if (xml.isStartElement()) {
                                     QString tag = xml.name().toString();
                                     if (tag == "title") {
-                                        item["title"] = xml.readElementText();
+                                        item["title"] = xml.readElementText(kWithChildren).trimmed();
                                     } else if (tag == "link") {
                                         if (is_atom) {
                                             item["link"] = xml.attributes().value("href").toString();
                                             xml.skipCurrentElement();
                                         } else {
-                                            item["link"] = xml.readElementText();
+                                            item["link"] = xml.readElementText(kWithChildren).trimmed();
                                         }
                                     } else if (tag == "description" || tag == "summary" || tag == "content") {
-                                        item["description"] = xml.readElementText();
+                                        item["description"] = xml.readElementText(kWithChildren);
                                     } else if (tag == "pubDate" || tag == "published" || tag == "updated") {
-                                        item["pubDate"] = xml.readElementText();
+                                        item["pubDate"] = xml.readElementText(kWithChildren);
                                     } else if (tag == "author" || tag == "creator") {
-                                        item["author"] = xml.readElementText();
+                                        item["author"] = xml.readElementText(kWithChildren).simplified();
                                     } else if (tag == "category") {
                                         QString cat = xml.attributes().value("term").toString();
                                         if (cat.isEmpty())
-                                            cat = xml.readElementText();
+                                            cat = xml.readElementText(kWithChildren);
                                         else
                                             xml.skipCurrentElement();
                                         if (!cat.isEmpty())
@@ -2495,16 +3274,8 @@ static void wire_utility_bridges(NodeRegistry& registry) {
         crypto_def->execute = [](const QJsonObject& params, const QVector<QJsonValue>& inputs,
                                  std::function<void(bool, QJsonValue, QString)> cb) {
             QString op = params.value("operation").toString("sha256");
-            QString input_str;
-            if (!inputs.isEmpty()) {
-                if (inputs[0].isString())
-                    input_str = inputs[0].toString();
-                else
-                    input_str =
-                        QString::fromUtf8(QJsonDocument(inputs[0].isObject() ? QJsonDocument(inputs[0].toObject())
-                                                                             : QJsonDocument(inputs[0].toArray()))
-                                              .toJson(QJsonDocument::Compact));
-            }
+            const QString input_str =
+                inputs.isEmpty() ? QString() : bridge_file_text(inputs[0], QJsonDocument::Compact);
 
             QCryptographicHash::Algorithm algo = QCryptographicHash::Sha256;
             if (op == "md5")
@@ -2587,6 +3358,7 @@ static void wire_utility_bridges(NodeRegistry& registry) {
             QString method;
             QString url;
             int retries_left;
+            int retries_made = 0;
             std::function<void(bool, QJsonValue, QString)> cb;
         };
 
@@ -2615,7 +3387,11 @@ static void wire_utility_bridges(NodeRegistry& registry) {
                 if (reply->error() != QNetworkReply::NoError) {
                     if (state->retries_left > 0) {
                         state->retries_left--;
-                        QTimer::singleShot(1000 * (3 - state->retries_left), [state]() { execute_request(state); });
+                        state->retries_made++;
+                        // 1 s, 2 s, 3 s ... up to 10 s. Counted from the retries left, the wait went
+                        // negative with more than three of them.
+                        QTimer::singleShot(1000 * std::min(state->retries_made, 10),
+                                           [state]() { execute_request(state); });
                         return;
                     }
                     state->cb(
@@ -2772,9 +3548,8 @@ static void wire_utility_bridges(NodeRegistry& registry) {
 
             if (!inputs.isEmpty() && inputs[0].isArray()) {
                 QJsonArray arr = inputs[0].toArray();
-                // Table header from first object's keys
-                if (!arr.isEmpty() && arr[0].isObject()) {
-                    QStringList headers = arr[0].toObject().keys();
+                const QStringList headers = bridge_row_headers(arr);
+                if (!headers.isEmpty()) {
                     int col_w = (page_w - 2 * margin) / qMax(1, headers.size());
 
                     // Header row
@@ -2792,11 +3567,9 @@ static void wire_utility_bridges(NodeRegistry& registry) {
                         if (y + line_h > page_h - margin)
                             new_page();
                         QJsonObject row = row_val.toObject();
-                        for (int c = 0; c < headers.size(); ++c) {
-                            QJsonValue v = row.value(headers[c]);
-                            QString text = v.isString() ? v.toString() : QString::number(v.toDouble(), 'f', 4);
-                            painter.drawText(margin + c * col_w, y, col_w - 8, line_h, Qt::AlignLeft, text);
-                        }
+                        for (int c = 0; c < headers.size(); ++c)
+                            painter.drawText(margin + c * col_w, y, col_w - 8, line_h, Qt::AlignLeft,
+                                             bridge_pdf_text(row.value(headers[c])));
                         y += line_h;
                     }
                 }
@@ -2806,9 +3579,7 @@ static void wire_utility_bridges(NodeRegistry& registry) {
                 for (auto it = obj.begin(); it != obj.end(); ++it) {
                     if (y + line_h > page_h - margin)
                         new_page();
-                    QString val =
-                        it.value().isString() ? it.value().toString() : QString::number(it.value().toDouble(), 'f', 4);
-                    painter.drawText(margin, y, it.key() + ": " + val);
+                    painter.drawText(margin, y, it.key() + ": " + bridge_pdf_text(it.value()));
                     y += line_h;
                 }
             } else if (!inputs.isEmpty() && inputs[0].isString()) {
@@ -2822,13 +3593,18 @@ static void wire_utility_bridges(NodeRegistry& registry) {
                 }
             }
 
-            painter.end();
+            const bool written = painter.end();
+            const qint64 pdf_size = QFileInfo(path).size();
+            if (!written || pdf_size <= 0) {
+                cb(false, {}, QCoreApplication::translate("ServiceBridges", "The PDF file could not be written"));
+                return;
+            }
 
             QJsonObject out;
             out["path"] = path;
             out["title"] = title;
             out["template"] = tmpl;
-            out["size"] = QFileInfo(path).size();
+            out["size"] = pdf_size;
             cb(true, out, {});
         };
     }
@@ -2880,6 +3656,10 @@ path = _b64.b64decode('%6').decode('utf-8')
 
 os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
 
+def num(v):
+    # A missing value is a gap in the chart, not a zero.
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else float('nan')
+
 fig, ax = plt.subplots(figsize=(width/100, height/100), dpi=100)
 fig.patch.set_facecolor('#1a1a2e')
 ax.set_facecolor('#16213e')
@@ -2893,7 +3673,7 @@ if isinstance(data, list) and len(data) > 0:
     if isinstance(data[0], dict):
         keys = list(data[0].keys())
         x_key = keys[0]
-        y_keys = [k for k in keys[1:] if isinstance(data[0].get(k), (int, float))]
+        y_keys = [k for k in keys[1:] if any(num(row.get(k)) == num(row.get(k)) for row in data)]
         x_vals = [row.get(x_key, i) for i, row in enumerate(data)]
         if not y_keys:
             y_keys = [x_key]
@@ -2904,28 +3684,30 @@ if isinstance(data, list) and len(data) > 0:
             x_pos = np.arange(len(x_vals))
             bar_w = 0.8 / max(1, len(y_keys))
             for i, yk in enumerate(y_keys):
-                vals = [row.get(yk, 0) for row in data]
+                vals = [num(row.get(yk)) for row in data]
                 ax.bar(x_pos + i * bar_w, vals, bar_w, label=yk, alpha=0.85)
             ax.set_xticks(x_pos + bar_w * (len(y_keys)-1) / 2)
             ax.set_xticklabels([str(v)[:12] for v in x_vals], rotation=45, ha='right', fontsize=7)
         elif chart_type == 'scatter':
             if len(y_keys) >= 2:
-                xs = [row.get(y_keys[0], 0) for row in data]
-                ys = [row.get(y_keys[1], 0) for row in data]
+                xs = [num(row.get(y_keys[0])) for row in data]
+                ys = [num(row.get(y_keys[1])) for row in data]
                 ax.scatter(xs, ys, alpha=0.7, c='#00d4aa', s=30)
                 ax.set_xlabel(y_keys[0], color='#a0a0a0')
                 ax.set_ylabel(y_keys[1], color='#a0a0a0')
             else:
-                vals = [row.get(y_keys[0], 0) for row in data]
+                vals = [num(row.get(y_keys[0])) for row in data]
                 ax.scatter(range(len(vals)), vals, alpha=0.7, c='#00d4aa', s=30)
         elif chart_type == 'pie':
-            vals = [row.get(y_keys[0], 0) for row in data]
-            labels = [str(v)[:15] for v in x_vals]
+            slices = [(num(row.get(y_keys[0])), str(v)[:15]) for row, v in zip(data, x_vals)]
+            slices = [(v, label) for v, label in slices if v == v]
+            vals = [v for v, _ in slices]
+            labels = [label for _, label in slices]
             ax.set_facecolor('#1a1a2e')
             ax.pie(vals, labels=labels, autopct=lambda pct: '{:.1f}%'.format(pct), textprops={'color': '#d0d0d0', 'fontsize': 8})
         elif chart_type == 'heatmap':
             import numpy as np
-            matrix = [[row.get(k, 0) for k in y_keys] for row in data]
+            matrix = [[num(row.get(k)) for k in y_keys] for row in data]
             im = ax.imshow(matrix, aspect='auto', cmap='viridis')
             ax.set_xticks(range(len(y_keys)))
             ax.set_xticklabels(y_keys, rotation=45, ha='right', fontsize=7)
@@ -2941,24 +3723,23 @@ if isinstance(data, list) and len(data) > 0:
                         ohlc_keys[ok] = k
             if all(ohlc_keys.values()):
                 for i, row in enumerate(data):
-                    o = row.get(ohlc_keys['open'], 0)
-                    h = row.get(ohlc_keys['high'], 0)
-                    l = row.get(ohlc_keys['low'], 0)
-                    c = row.get(ohlc_keys['close'], 0)
+                    o, h, l, c = (num(row.get(ohlc_keys[k])) for k in ('open', 'high', 'low', 'close'))
+                    if o + h + l + c != o + h + l + c:
+                        continue  # a bar without all four prices cannot be drawn
                     color = '#00d4aa' if c >= o else '#ff6b6b'
                     ax.plot([i, i], [l, h], color=color, linewidth=0.8)
                     ax.plot([i, i], [o, c], color=color, linewidth=3.5)
             else:
-                vals = [row.get(y_keys[0], 0) for row in data]
+                vals = [num(row.get(y_keys[0])) for row in data]
                 ax.plot(vals, color='#00d4aa', linewidth=1.2)
         else:  # line
             for yk in y_keys:
-                vals = [row.get(yk, 0) for row in data]
+                vals = [num(row.get(yk)) for row in data]
                 ax.plot(vals, label=yk, linewidth=1.2)
             if len(y_keys) > 1:
                 ax.legend(fontsize=8, facecolor='#1a1a2e', edgecolor='#404060', labelcolor='#d0d0d0')
     else:
-        ax.plot(data, color='#00d4aa', linewidth=1.2)
+        ax.plot([num(v) for v in data], color='#00d4aa', linewidth=1.2)
 
 if title:
     ax.set_title(title, color='#e0e0e0', fontsize=12, pad=10)
@@ -3013,11 +3794,10 @@ print(json.dumps({"path": path, "chart_type": chart_type, "size": os.path.getsiz
                 return;
             }
 
-            // Recursion / cycle guard across nested execute_workflow nodes. Runs on the
-            // UI thread; executors are signal-driven on the same thread, so a plain set
-            // is sufficient. Blocks A→A and A→B→A; A→B→C is allowed.
-            static QSet<QString> in_flight;
-            if (in_flight.contains(wf_id)) {
+            // A workflow must not run inside itself (A→A, A→B→A). Two nodes that run the
+            // same one side by side are fine, so only the runs above this one count.
+            const WorkflowExecutor* parent = WorkflowExecutor::launching_executor();
+            if (parent && parent->is_within(wf_id)) {
                 cb(false, {}, QString("Cyclic sub-workflow execution detected for '%1'").arg(wf_id));
                 return;
             }
@@ -3042,12 +3822,9 @@ print(json.dumps({"path": path, "chart_type": chart_type, "size": os.path.getsiz
                 sub.static_data = sd;
             }
 
-            in_flight.insert(wf_id);
             auto* exec = new WorkflowExecutor();
             QObject::connect(exec, &WorkflowExecutor::execution_finished, exec,
-                             [cb, wf_id, exec](const WorkflowExecutionResult& result) {
-                                 in_flight.remove(wf_id);
-
+                             [cb, exec](const WorkflowExecutionResult& result) {
                                  QJsonObject out;
                                  out["workflow_id"] = result.workflow_id;
                                  out["success"] = result.success;

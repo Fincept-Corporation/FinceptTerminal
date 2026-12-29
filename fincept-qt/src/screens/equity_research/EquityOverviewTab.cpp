@@ -1,10 +1,14 @@
 // src/screens/equity_research/EquityOverviewTab.cpp
 #include "screens/equity_research/EquityOverviewTab.h"
 
+#include "core/i18n/CatalogTexts.h"
+#include "core/market/MarketProfile.h"
 #include "core/market/MarketSessions.h"
 #include "screens/equity_research/EquityResearchFormat.h"
 #include "screens/equity_research/EquityResearchUi.h"
+#include "screens/equity_research/EquityReturnSourcesPanel.h"
 #include "services/equity/EquityResearchService.h"
+#include "services/equity/LiveQuoteOverlay.h"
 #include "ui/charts/CandleChart.h"
 #include "ui/charts/RangeBar.h"
 #include "ui/charts/TimeSeriesChart.h"
@@ -204,6 +208,8 @@ void EquityOverviewTab::build_ui() {
     auto* left = new QVBoxLayout;
     left->setSpacing(6);
     left->addWidget(build_chart_panel(), 1);
+    sources_ = new EquityReturnSourcesPanel(content);
+    left->addWidget(sources_);
 
     QVBoxLayout* desc_body = nullptr;
     QLabel* desc_title = nullptr;
@@ -316,6 +322,7 @@ QLabel* EquityOverviewTab::add_stat(QGridLayout* grid, int row, const char* key)
     grid->addWidget(k, row, 0);
     grid->addWidget(v, row, 1);
     stats_.insert(QString::fromLatin1(key), v);
+    stat_rows_.append(qMakePair(k, v));
     return v;
 }
 
@@ -388,13 +395,15 @@ QWidget* EquityOverviewTab::build_side_panels() {
 // ═════════════════════════════════════════════════════════════════════════════
 
 void EquityOverviewTab::on_quote_loaded(services::equity::QuoteData q) {
-    if (q.symbol != current_symbol_)
+    if (q.symbol != current_symbol_ || services::equity::is_older_quote(q, quote_))
         return;
     quote_ = q;
     quote_loaded_ = true;
     leg_errors_.remove(QStringLiteral("Quote"));
     if (info_loaded_ && history_loaded_ && loading_overlay_)
         loading_overlay_->hide_loading();
+    info_ = services::equity::with_live_quote(info_, q); // market cap and multiples at this price
+    render_info();
     render_quote();
     render_ranges();
 }
@@ -402,7 +411,10 @@ void EquityOverviewTab::on_quote_loaded(services::equity::QuoteData q) {
 void EquityOverviewTab::on_info_loaded(services::equity::StockInfo info) {
     if (info.symbol != current_symbol_)
         return;
-    info_ = info;
+    // Price formatting follows the currency, the intraday axis the exchange. A profile that only
+    // refreshes its figures leaves the chart and its zoom alone.
+    const bool redraw = !info_loaded_ || info.currency != info_.currency || info.exchange != info_.exchange;
+    info_ = services::equity::with_live_quote(info, quote_);
     info_loaded_ = true;
     leg_errors_.remove(QStringLiteral("Info"));
     if (quote_loaded_ && history_loaded_ && loading_overlay_)
@@ -412,7 +424,10 @@ void EquityOverviewTab::on_info_loaded(services::equity::StockInfo info) {
     render_info();
     render_quote();
     render_ranges();
-    schedule_rebuild(); // price formatting follows the currency
+    if (redraw) {
+        feed_sources(); // the currency of the price
+        schedule_rebuild();
+    }
 }
 
 void EquityOverviewTab::schedule_rebuild() {
@@ -430,6 +445,7 @@ void EquityOverviewTab::on_events_loaded(services::equity::EquityEvents events) 
         return;
     events_ = events;
     events_loaded_ = true;
+    feed_sources();
     render_company();
     if (show_events_)
         schedule_rebuild();
@@ -495,6 +511,49 @@ QString EquityOverviewTab::fmt_quote_price(double v) const {
 
 // ── Rendering ────────────────────────────────────────────────────────────────
 
+report::ReportPayload EquityOverviewTab::report_payload() const {
+    auto p = er_ui::shown_payload(this);
+    if (!info_loaded_ && p.kpis.isEmpty())
+        return {};
+    p.title = tr("Overview");
+    p.markdown = meta_lbl_->text();
+    if (!dates_lbl_->text().isEmpty())
+        p.markdown += QStringLiteral("\n\n") + dates_lbl_->text();
+    p.kpi_title = tr("Price returns, dividends excluded");
+    if (quote_.price > 0) {
+        report::PayloadKpi last;
+        last.label = tr("Price");
+        last.value = fmt_quote_price(quote_.price);
+        p.kpis.prepend(last);
+        p.as_of = QDateTime::fromSecsSinceEpoch(quote_.market_time > 0 ? quote_.market_time : quote_.timestamp);
+    }
+    report::PayloadTable stats;
+    stats.title = tr("Key statistics");
+    stats.columns = {tr("Figure"), tr("Value")};
+    for (const auto& [name, value] : stat_rows_)
+        if (value->text() != equity_fmt::dash())
+            stats.rows << QStringList{name->text(), value->text()};
+    stats.note = ccy_lbl_->text();
+    if (!stats.rows.isEmpty())
+        p.tables << stats;
+    if (daily_.size() > 1) {
+        report::PayloadChart chart;
+        chart.title = tr("%1, closing prices of twelve months").arg(current_symbol_);
+        report::PayloadSeries closes;
+        closes.name = current_symbol_;
+        const qint64 from = daily_.last().timestamp - 365LL * 86400;
+        for (const auto& c : daily_)
+            if (c.timestamp >= from) {
+                closes.x << QDateTime::fromSecsSinceEpoch(c.timestamp, QTimeZone::UTC).date().toString(Qt::ISODate);
+                closes.y << c.close;
+            }
+        chart.series << closes;
+        chart.bind = report::history_binding({current_symbol_}, QStringLiteral("1y"), QStringLiteral("1d"));
+        p.charts << chart;
+    }
+    return p;
+}
+
 void EquityOverviewTab::render_company() {
     const auto& s = info_;
     name_lbl_->setText(s.company_name.isEmpty() || s.company_name == QLatin1String("N/A")
@@ -513,9 +572,11 @@ void EquityOverviewTab::render_company() {
     if (!exch.isEmpty())
         meta << exch;
     if (!clean(s.country).isEmpty())
-        meta << clean(s.country);
+        meta << i18n::catalog_text(clean(s.country));
     if (!clean(s.sector).isEmpty())
-        meta << (clean(s.industry).isEmpty() ? clean(s.sector) : tr("%1 › %2").arg(clean(s.sector), clean(s.industry)));
+        meta << (clean(s.industry).isEmpty()
+                     ? i18n::catalog_text(s.sector)
+                     : tr("%1 › %2").arg(i18n::catalog_text(s.sector), i18n::catalog_text(s.industry)));
     if (s.employees > 0)
         meta << tr("%1 employees").arg(ov_uf::number(s.employees, 0));
     if (!clean(s.website).isEmpty())
@@ -542,7 +603,8 @@ void EquityOverviewTab::render_company() {
         if (!past && events_.next_earnings_end.isValid() && events_.next_earnings_end != events_.next_earnings)
             e += QStringLiteral(" – ") + ov_uf::calendar_date(events_.next_earnings_end);
         if (!past && ov_ok(events_.est_eps_avg))
-            e += tr(" (EPS est. %1)").arg(ov_uf::number(events_.est_eps_avg, 2));
+            e += tr(" (EPS est. %1)")
+                     .arg(equity_fmt::eps(events_.est_eps_avg, equity_fmt::analyst_eps_currency(events_)));
         dates << (past ? tr("Last earnings: %1") : tr("Next earnings: %1")).arg(e);
     }
     if (events_.ex_dividend_date.isValid()) {
@@ -627,8 +689,21 @@ void EquityOverviewTab::render_info() {
     set("Free cash flow (TTM)", equity_fmt::money(ov_nz(s.free_cashflow), rep_ccy));
     set("Operating cash flow (TTM)", equity_fmt::money(ov_nz(s.operating_cashflow), rep_ccy));
     set("Revenue (TTM)", equity_fmt::money(ov_pos(s.total_revenue), rep_ccy));
-    if (auto* l = stats_.value(QStringLiteral("Market cap")))
-        l->setToolTip(tr("In %1 (the quote's major currency)").arg(equity_fmt::listing_of(s).quote_major()));
+    const QString at = equity_fmt::price_time(s.price_time);
+    const QString at_line = at.isEmpty() ? QString() : tr("At the price of %1").arg(at);
+    for (const char* k : {"Market cap", "Enterprise value"})
+        if (auto* l = stats_.value(QString::fromLatin1(k))) {
+            const QString unit = tr("In %1 (the quote's major currency)").arg(equity_fmt::listing_of(s).quote_major());
+            l->setToolTip(at_line.isEmpty() ? unit : unit + QLatin1Char('\n') + at_line);
+        }
+    for (const char* k :
+         {"P/E (TTM)", "Forward P/E", "PEG", "Price / book", "EV / EBITDA", "EV / revenue", "Dividend yield"})
+        if (auto* l = stats_.value(QString::fromLatin1(k)))
+            l->setToolTip(at_line);
+    if (auto* l = stats_.value(QStringLiteral("Shares outstanding")))
+        l->setToolTip(
+            tr("The whole company in shares of this listing: market cap ÷ price. A company with several share "
+               "classes, or a depositary receipt, has another number in its accounts."));
     for (const char* k : {"Cash", "Debt", "Net cash", "Free cash flow (TTM)", "Operating cash flow (TTM)", "Revenue (TTM)"})
         if (auto* l = stats_.value(QString::fromLatin1(k)))
             l->setToolTip(tr("Reporting currency: %1").arg(rep_ccy));
@@ -697,7 +772,20 @@ void EquityOverviewTab::render_ranges() {
     }
 }
 
+void EquityOverviewTab::feed_sources() {
+    const equity_fmt::Listing listing{info_.currency, QString()};
+    services::equity::ReturnInputs in;
+    in.daily = daily_;
+    in.reports = events_.earnings;
+    in.dividends = events_.dividends;
+    in.splits = events_.splits;
+    in.unit = listing.to_major(1.0);
+    in.earnings_in_currency = equity_fmt::analyst_eps_currency(events_) == listing.quote_major();
+    sources_->set_inputs(in, info_.currency);
+}
+
 void EquityOverviewTab::render_returns() {
+    feed_sources();
     returns_->clear();
     if (daily_.size() < 2)
         return;
@@ -726,7 +814,7 @@ void EquityOverviewTab::render_returns() {
         t->set_compact(true);
         t->set_value(ov_uf::fraction_pct(r, 1, true));
         t->set_tone(r > 0 ? ui::StatTile::Tone::Positive : r < 0 ? ui::StatTile::Tone::Negative : ui::StatTile::Tone::Neutral);
-        // Price returns (not total return): dividends are not reinvested.
+        // Price returns (not total return): the bars are as traded, dividends are not reinvested.
         QString tip = tr("Price return since %1 (dividends excluded)").arg(ov_uf::calendar_date(w.from));
         if (has_bench) {
             const double br = ov_tm::return_since(bb, from);
@@ -925,6 +1013,7 @@ void EquityOverviewTab::rebuild_chart() {
             return static_cast<double>(QDateTime(d, QTime(0, 0), QTimeZone::UTC).toMSecsSinceEpoch());
         };
         const QString qccy = events_.currency.isEmpty() ? ccy : events_.currency;
+        const QString eps_ccy = equity_fmt::analyst_eps_currency(events_);
         for (const auto& d : events_.dividends) {
             const double x = ms(d.date);
             if (x >= x0 && x <= x1)
@@ -949,12 +1038,17 @@ void EquityOverviewTab::rebuild_chart() {
             QString tip = tr("Earnings %1").arg(ov_uf::calendar_date(e.report_date));
             if (e.date_estimated)
                 tip += tr(" (date estimated from the trading volume)");
-            if (ov_ok(e.eps_actual))
-                tip += tr("\nEPS %1").arg(ov_uf::number(e.eps_actual, 2));
-            if (ov_ok(e.eps_estimate))
-                tip += tr(" vs %1 est.").arg(ov_uf::number(e.eps_estimate, 2));
-            if (ov_ok(e.surprise_pct))
-                tip += tr(" (%1)").arg(ov_uf::pct(e.surprise_pct, 1, true));
+            if (ov_ok(e.eps_actual)) {
+                tip += tr("\nEPS %1").arg(equity_fmt::eps(e.eps_actual, eps_ccy));
+                if (ov_ok(e.eps_estimate))
+                    tip += tr(" vs %1 est.").arg(equity_fmt::eps(e.eps_estimate, eps_ccy));
+                if (ov_ok(e.surprise_pct))
+                    tip += tr(" (%1)").arg(ov_uf::pct(e.surprise_pct, 1, true));
+            } else if (ov_ok(e.eps_reported)) {
+                // Another measure than the analysts' figure: no estimate beside it.
+                tip += tr("\nDiluted EPS in the accounts %1")
+                           .arg(equity_fmt::eps(e.eps_reported, events_.statement_currency));
+            }
             chart_->add_marker(x, price_id, ui::ChartMarkerKind::Earnings, QString(), tip);
         }
     }
@@ -1076,8 +1170,10 @@ void EquityOverviewTab::show_compare_menu() {
     }
     connect(menu.addAction(tr("Add symbol…")), &QAction::triggered, this, [this]() {
         bool ok = false;
-        const QString s = QInputDialog::getText(this, tr("Compare"), tr("Symbol to compare (Yahoo form, e.g. MSFT, BT-A.L):"),
-                                                QLineEdit::Normal, QString(), &ok);
+        const QString s = QInputDialog::getText(
+            this, tr("Compare"),
+            core::market::with_home_symbols(tr("Symbol to compare (Yahoo form, e.g. MSFT, BT-A.L):")),
+            QLineEdit::Normal, QString(), &ok);
         if (ok)
             add_comparison(s);
     });

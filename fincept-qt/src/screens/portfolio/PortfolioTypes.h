@@ -1,5 +1,6 @@
 // src/screens/portfolio/PortfolioTypes.h
 #pragma once
+#include <QDate>
 #include <QDateTime>
 #include <QHash>
 #include <QLocale>
@@ -7,6 +8,7 @@
 #include <QStringList>
 #include <QVector>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <optional>
@@ -96,7 +98,8 @@ struct Portfolio {
     bool track_cash = false;
     /// Tax-lot relief method: "FIFO", "LIFO", "HIFO", "AVERAGE" or "SPECIFIC".
     QString lot_method = QStringLiteral("FIFO");
-    /// Holding period (days) from which a lot counts as long-term. 365 = US rule.
+    /// Long-term threshold in days, as earlier versions kept it (365 was its default). The
+    /// rule in force is PortfolioService::tax_rules().
     int long_term_days = 365;
 };
 
@@ -163,12 +166,23 @@ struct HoldingWithQuote {
     QString symbol;
     double quantity = 0;
     double avg_buy_price = 0; ///< per unit, price_currency units (cost incl. fees when the ledger explains the position)
+    /// The currencies open lots were paid for in, when not the holding's own ("INR" for a US share bought
+    /// in rupees). avg_buy_price and cost_basis_local are then today's equivalent of what was paid,
+    /// and the P&L has no price / FX split.
+    QString paid_in;
     QString sector;
 
     // Live market data (see the units / absent-value notes above)
     double current_price = kAbsent;
     double market_value = kAbsent; ///< base currency
-    double cost_basis = 0;         ///< base currency (trade-date FX when known, else spot — see cost_fx_historical)
+    /// base currency, the cost the P&L below is measured against: at the FX rate of each purchase
+    /// day when known, else spot (see cost_fx_historical); at spot when the user wants that for
+    /// every holding (PortfolioSummary::cost_at_spot).
+    double cost_basis = 0;
+    /// The same at the purchase days' rates whatever the user wants shown. Everything that is
+    /// kept, or compared with money paid, uses this one.
+    double recorded_cost_basis = 0;
+    double recorded_pnl() const { return market_value - recorded_cost_basis; } ///< NaN when not valued
     double unrealized_pnl = kAbsent;
     double unrealized_pnl_percent = kAbsent;
     double day_change = kAbsent; ///< per unit, price_currency units
@@ -186,7 +200,8 @@ struct HoldingWithQuote {
 
     // ── Valuation state ──────────────────────────────────────────────────────
     bool priced = false; ///< a live quote with a positive price was received
-    bool fx_ok = false;  ///< a spot rate currency → base was available (always true for the base currency)
+    bool fx_ok =
+        false; ///< the spot rates price and cost need → base were available (always true for the base currency)
     bool valued() const { return priced && fx_ok; }
 
     // ── Currency decomposition ───────────────────────────────────────────────
@@ -194,12 +209,14 @@ struct HoldingWithQuote {
     double market_value_local = kAbsent; ///< quantity × price, major units of `currency`
     double cost_basis_local = 0;         ///< major units of `currency`
     double price_pnl = kAbsent;          ///< base: (market_value_local − cost_basis_local) × spot FX
-    /// base: cost_basis_local × spot FX − cost_basis; 0 for a base-currency holding;
+    /// base: cost_basis_local × spot FX − cost_basis; 0 for a base-currency holding (and, with
+    /// PortfolioSummary::cost_at_spot, for every one: no currency move is in the P&L shown);
     /// NaN for a foreign one unless cost_fx_historical.
     double fx_pnl = kAbsent;
     /// true: cost_basis used the FX rate of each purchase date (from the trade row or
-    /// the daily FX history). false: cost was converted at today's spot, so the P&L
-    /// cannot be split into price and FX parts (fx_pnl NaN, price_pnl = unrealized).
+    /// the daily FX history). false: cost was converted at today's spot, for some lots at
+    /// least, or paid in another currency, so the P&L cannot be split into price and FX
+    /// parts (fx_pnl NaN, price_pnl the part the move of the price explains at today's rate).
     bool cost_fx_historical = false;
     double day_change_value = kAbsent; ///< base: quantity × day_change in major units × spot FX
     double previous_close = kAbsent;   ///< price_currency units
@@ -208,7 +225,7 @@ struct HoldingWithQuote {
     double realized_pnl = 0;            ///< base, realised on this symbol (lots with known FX only)
     double dividends = 0;               ///< base, net dividends received on this symbol
     int open_lots = 0;                  ///< number of open tax lots
-    double long_term_quantity = 0;      ///< units held longer than Portfolio::long_term_days
+    double long_term_quantity = 0;      ///< units held long enough to be long-term (PortfolioService::tax_rules)
     bool ledger_explained = false;      ///< the ledger reproduces the stored position (lots/costs come from it)
 };
 
@@ -219,6 +236,7 @@ struct PortfolioSummary {
     // Totals in the BASE currency over VALUED holdings only (see `complete`).
     double total_market_value = 0;
     double total_cost_basis = 0; ///< cost of the valued holdings
+    double recorded_cost_basis = 0; ///< of the same holdings: HoldingWithQuote::recorded_cost_basis
     double total_unrealized_pnl = 0;
     double total_unrealized_pnl_percent = 0;
     double total_day_change = 0;
@@ -226,6 +244,9 @@ struct PortfolioSummary {
     int total_positions = 0;
     int gainers = 0; ///< valued holdings with unrealized P&L > 0
     int losers = 0;  ///< valued holdings with unrealized P&L < 0 (flat and unpriced count in neither)
+    /// The cost of every holding is shown at today's FX rate (PortfolioService::cost_fx_basis()): the
+    /// unrealised P&L leaves out what currencies did since the purchases.
+    bool cost_at_spot = false;
     QString last_updated;
 
     // From the transaction ledger, replayed with the portfolio's lot method, in
@@ -257,9 +278,11 @@ struct PortfolioSummary {
 
     // ── P&L decomposition (base) ─────────────────────────────────────────────
     double total_price_pnl = kAbsent; ///< NaN when no holding is valued
-    double total_fx_pnl = kAbsent;    ///< NaN unless every valued holding has a finite fx_pnl
-    double realized_short_term = 0;   ///< base, lots held < long_term_days
+    double total_fx_pnl =
+        kAbsent; ///< NaN unless every valued holding has a finite fx_pnl, and for a foreign one with cost_at_spot
+    double realized_short_term = 0;   ///< base, under PortfolioService::tax_rules()
     double realized_long_term = 0;    ///< base
+    double realized_undated = 0;      ///< base, lots whose purchase date is not known: neither of the two
     double total_fees = 0;            ///< base, all fees in the ledger (known FX)
     double total_taxes = 0;           ///< base, all taxes incl. withholding (known FX)
     double total_interest = 0;        ///< base, net interest received
@@ -337,6 +360,10 @@ struct MarketAnalytics {
     QHash<QString, HoldingRisk> holdings;
     QStringList missing;  // holdings with no price history
     QStringList warnings; // non-fatal notes from the run
+
+    /// The part of a book worth `valued` that the figures above describe. Every loss is a fraction of the
+    /// holdings with price history: an amount of money is that fraction of THIS value, not of the whole book.
+    double covered_value(double valued) const { return valued * std::clamp(coverage, 0.0, 1.0); }
 };
 
 /// Options for fetch_market_analytics().
@@ -350,18 +377,32 @@ struct RiskOptions {
 // ── Time-weighted performance ────────────────────────────────────────────────
 
 /// One point of the flow-adjusted (time-weighted) return series built from
-/// NAV snapshots and the transaction ledger. External flows (see
-/// PortfolioPerformance.h): inflows are assumed at the START of their day (trade
-/// price), outflows at its END; a gap of several days between snapshots uses
-/// Modified Dietz day weights. No period is silently dropped.
+/// NAV snapshots and the transaction ledger (rules in PortfolioPerformance.h).
+/// No period is silently dropped.
 struct TwrPoint {
     QString date;             // snapshot date (YYYY-MM-DD)
     double nav = 0;           // market value on that date (base)
     double net_flow = 0;      // external money in (+) / out (−) since the previous point (base)
     double period_return = 0; // flow-adjusted return since the previous point (fraction)
     double cumulative = 0;    // cumulative TWR since the first point (fraction)
-    bool valid = true;        // false = no capital at risk in the period (return undefined), or the base point
-    bool suspect = false;     // |return| > 25 % in one period: kept, but likely an unrecorded flow or bad print
+    bool valid = true;        // false = return undefined (nothing invested, a flow without FX), or the base point
+    bool suspect = false;     // |return| > 25 % per √day: kept, but likely an unrecorded flow or bad print
+    QDate from;               // close the return is measured from: the previous point, or the last one before money
+                              // went (back) into an empty book; invalid when `valid` is false
+    int days = 0;             // trading days with money at work behind the return (0 = a weekend / holiday move)
+    int idle_days = 0;        // trading days of the period on which nothing was invested
+    bool flow_unknown = false; // a flow in the period has no FX rate: the return cannot be measured
+    bool estimate = false;     // money moved inside a period of several days: Modified Dietz estimate
+    double unattributed = 0;   // income (+) / costs (−) of days with nothing invested: not in any return (base)
+};
+
+/// One observation behind the performance statistics: the time-weighted return
+/// between two trading days of the calendar.
+struct PerfObservation {
+    QDate start;    // close the return is measured from
+    QDate end;      // trading day it is observed on
+    double ret = 0; // fraction
+    int days = 1;   // trading days it covers (> 1: no NAV was stored in between)
 };
 
 // ── Computed analytics ───────────────────────────────────────────────────────
@@ -436,14 +477,17 @@ struct ComputedMetrics {
     bool risk_ex_ante = false;  // VaR/CVaR = current weights × trailing daily returns
     int risk_observations = 0;  // daily observations behind the ex-ante figures
     int perf_observations = 0;  // observations behind Sharpe/Sortino/MDD/alpha
-    int perf_excluded = 0;      // periods with no capital at risk (return undefined)
-    int perf_suspect = 0;       // periods kept but flagged |r| > 25 % (likely an unrecorded flow)
+    int perf_multi_day = 0;     // of which cover several trading days (no NAV stored in between)
+    int perf_excluded = 0;      // periods whose return is undefined (nothing invested, a flow without FX)
+    int perf_idle_days = 0;     // trading days of the window on which nothing was invested
+    int perf_suspect = 0;       // periods kept but flagged as too large to be plausible (likely an unrecorded flow)
     double periods_per_year = 252; // annualisation factor (calendar venue's trading days per year)
     QString calendar;           // venue id whose trading days define the observations ("NYSE", "LSE", ...)
-    QString perf_start;         // first date of the TWR window
+    QString perf_start;         // close the window's return is measured from
     QString perf_end;           // last date of the TWR window
     QStringList notes;          // human-readable caveats (short history, suspect periods, ...)
     QVector<TwrPoint> twr_series;
+    QVector<PerfObservation> observations; // what sharpe, volatility, beta, drawdown ... are computed from
     QString portfolio_id;       // the book these metrics describe
     QString base_currency;      // currency of var_95 / cvar_95 / twr_series NAVs
 };
@@ -458,6 +502,7 @@ struct PortfolioSnapshot {
     double total_pnl = 0;
     double total_pnl_percent = 0;
     QString snapshot_date;
+    QString created_at; ///< when the row was written (UTC); far later than snapshot_date = written by a replay
 };
 
 // ── Enums ────────────────────────────────────────────────────────────────────
@@ -478,8 +523,10 @@ enum class DetailView {
     RiskMgmt,
     Planning,
     Economics,
-    TaxLots, ///< open lots, realised gains (short / long term)
-    Income   ///< dividends / interest received, forward income, ex-dates
+    TaxLots,     ///< open lots, realised gains (short / long term)
+    Income,      ///< dividends / interest received, forward income, ex-dates
+    Decisions,   ///< against the same money in the benchmark, skill or luck, habits, falls
+    Fundamentals ///< what the holdings earn, grow, owe and cost
 };
 
 // ── Import/Export types ──────────────────────────────────────────────────────
@@ -505,12 +552,45 @@ struct PortfolioExportData {
 
 enum class ImportMode { New, Merge };
 
+/// Whose holdings a list (a broker account, a file) shows, for the symbols a portfolio holds already.
+enum class HoldingsSource {
+    Unknown,      ///< not known: ask before anything is recorded
+    SameAccount,  ///< the same account: the list is what is held now
+    OtherAccount, ///< another one: its holdings come on top
+};
+
+/// One position as a list states it: what is held, not how it was bought.
+struct HoldingRow {
+    QString symbol; ///< canonical (Yahoo) form
+    double quantity = 0;
+    double avg_price = 0;  ///< per unit, in the instrument's quoted units unless `currency` says otherwise
+    QString broker_symbol; ///< the broker's own ticker and exchange, for its quotes; may be empty
+    QString exchange;
+    QString date; ///< YYYY-MM-DD when the purchase date is known
+    QString currency;
+};
+
+/// What import_holdings() did. All texts are translated and user-facing.
+struct HoldingsImport {
+    int added = 0;       ///< new positions
+    int increased = 0;   ///< positions raised to the listed quantity
+    int unchanged = 0;   ///< positions that already were as listed
+    QStringList overlap; ///< not empty: nothing was recorded. These positions are held with other
+                         ///< figures; ask whether the list is of the same account, and call again
+    QStringList notes;   ///< positions left as they were and why, and what was worked out
+    QString error;       ///< not empty: nothing was recorded
+    QString details;     ///< raw database reason behind `error`
+};
+
 struct ImportResult {
     QString portfolio_id;
     QString portfolio_name;
-    int transactions_replayed = 0;
-    QStringList errors;  ///< user-facing (translated) problems
+    int transactions_replayed = 0; ///< rows added to the ledger
+    QStringList errors;            ///< user-facing (translated) problems; nothing was imported
     QString details;     ///< raw database reasons behind `errors`, for a "details" view
+    int already_there = 0; ///< rows (or positions) of the file the portfolio had already
+    QStringList notes;     ///< translated: what to know about an import that went through
+    QStringList overlap;   ///< see HoldingsImport::overlap: ask, then import_json() again
 };
 
 } // namespace fincept::portfolio

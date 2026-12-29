@@ -3,7 +3,9 @@
 
 #include "screens/settings/StorageSection.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "core/logging/Logger.h"
+#include "screens/settings/BackupsPanel.h"
 #include "screens/settings/SettingsRowHelpers.h"
 #include "screens/settings/StorageSqlConsoleGuard.h"
 #include "screens/settings/StorageSqlConsoleRunner.h"
@@ -418,10 +420,17 @@ void StorageSection::build_ui() {
         storage_count_ = new QLabel(QStringLiteral("—"));
         bvl->addWidget(storage_make_data_row(tr("Cache Entries"), storage_count_, &cache_entries_row_lbl_));
 
+        retention_lbl_ = new QLabel(retention_text());
+        retention_lbl_->setObjectName(QStringLiteral("storHint"));
+        retention_lbl_->setWordWrap(true);
+        bvl->addWidget(retention_lbl_);
+
         static_cast<QVBoxLayout*>(panel->layout())->addWidget(body);
         vl->addWidget(panel);
     }
 
+    vl->addSpacing(10);
+    vl->addWidget(new BackupsPanel(page));
     vl->addSpacing(10);
 
     // ── SECTION 2: DATA CATEGORIES ─────────────────────────────────────────────
@@ -447,7 +456,7 @@ void StorageSection::build_ui() {
         for (const auto& cat : stats) {
             if (cat.group != current_group) {
                 current_group = cat.group;
-                storage_categories_->addWidget(storage_make_group_header(cat.group.toUpper()));
+                storage_categories_->addWidget(storage_make_group_header(i18n::catalog_text(cat.group).toUpper()));
                 row_idx = 0;
             }
 
@@ -457,11 +466,14 @@ void StorageSection::build_ui() {
 
             QString cat_id = cat.id;
             QString cat_label = cat.label;
-            connect(clear_btn, &QPushButton::clicked, this, [this, cat_id, cat_label, count_lbl]() {
-                auto answer = QMessageBox::warning(
-                    this, tr("Clear %1").arg(cat_label),
-                    tr("Permanently delete all %1?\n\nThis cannot be undone.").arg(cat_label.toLower()),
-                    QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+            const QString cat_shown = i18n::catalog_text(cat.label);
+            connect(clear_btn, &QPushButton::clicked, this, [this, cat_id, cat_label, cat_shown, count_lbl]() {
+                // Lower case inside the English sentence only: a translation keeps its own (German nouns).
+                const QString in_sentence = cat_shown == cat_label ? cat_label.toLower() : cat_shown;
+                auto answer =
+                    QMessageBox::warning(this, tr("Clear %1").arg(cat_shown),
+                                         tr("Permanently delete all %1?\n\nThis cannot be undone.").arg(in_sentence),
+                                         QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
                 if (answer != QMessageBox::Yes)
                     return;
 
@@ -472,13 +484,13 @@ void StorageSection::build_ui() {
                 } else {
                     QMessageBox::critical(
                         this, tr("Error"),
-                        tr("Failed to clear %1:\n%2").arg(cat_label, QString::fromStdString(r.error())));
+                        tr("Failed to clear %1:\n%2").arg(cat_shown, QString::fromStdString(r.error())));
                 }
                 refresh_storage_stats();
             });
 
             storage_categories_->addWidget(
-                storage_make_category_row(cat.label, count_lbl, clear_btn, (row_idx % 2) == 1));
+                storage_make_category_row(cat_shown, count_lbl, clear_btn, (row_idx % 2) == 1));
             ++row_idx;
         }
 
@@ -800,8 +812,8 @@ void StorageSection::build_ui() {
         nuke_title_ = new QLabel(tr("Clear ALL User Data"));
         nuke_title_->setObjectName(QStringLiteral("storNukeTitle"));
         nd_vl->addWidget(nuke_title_);
-        nuke_desc_ = new QLabel(tr("Permanently delete all databases, files, cache, and UI state. Encrypted API "
-                                   "keys (Settings → Credentials) are kept."));
+        nuke_desc_ = new QLabel(tr("Permanently delete all databases, files, backups, cache, and UI state. Encrypted "
+                                   "API keys (Settings → Credentials) are kept."));
         nuke_desc_->setObjectName(QStringLiteral("storHint"));
         nuke_desc_->setWordWrap(true);
         nd_vl->addWidget(nuke_desc_);
@@ -821,7 +833,8 @@ void StorageSection::build_ui() {
                                                "  Data sources, MCP servers\n"
                                                "  Agent configs, LLM configs & profiles\n"
                                                "  App settings, credentials, key-value storage\n"
-                                               "  All cache, log files, workspaces, UI state\n\n"
+                                               "  All cache, log files, workspaces, UI state\n"
+                                               "  Every backup in the data folder, crash files\n\n"
                                                "Encrypted API keys (Settings → Credentials) are NOT deleted.\n"
                                                "This action CANNOT be undone."),
                                             QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
@@ -843,10 +856,11 @@ void StorageSection::build_ui() {
                 }
             };
             for (const auto& info : sm.all_stats())
-                note(info.label, sm.clear_category(info.id));
+                note(i18n::catalog_text(info.label), sm.clear_category(info.id));
             note(tr("Log files"), sm.clear_log_files());
             note(tr("Workspace files"), sm.clear_workspace_files());
             note(tr("Window & UI state"), sm.clear_qsettings());
+            note(tr("Backups and crash files"), sm.clear_copies());
             refresh_storage_stats();
             LOG_INFO("Settings", QString("ALL user data cleared (%1 item(s) failed)").arg(failures.size()));
 
@@ -1080,6 +1094,17 @@ void StorageSection::changeEvent(QEvent* event) {
     QWidget::changeEvent(event);
 }
 
+QString StorageSection::retention_text() {
+    return tr("The terminal removes some of its own records when they get old: what the models of an AI arena were "
+              "asked "
+              "and answered word for word, after %1 days (their decisions, orders and results stay); the arena's "
+              "activity log and the log of workflow steps, after %2 days; order timings and the log of locks and PIN "
+              "entries, after a year; option volatilities, after %3 years. Nothing that you have made is removed.")
+        .arg(Retention::kArenaTextDays)
+        .arg(Retention::kArenaEventDays)
+        .arg(Retention::kIvHistoryDays / 365);
+}
+
 void StorageSection::retranslateUi() {
     // Page header.
     if (page_title_)
@@ -1105,6 +1130,8 @@ void StorageSection::retranslateUi() {
         total_box_lbl_->setText(tr("TOTAL"));
     if (cache_entries_row_lbl_)
         cache_entries_row_lbl_->setText(tr("Cache Entries"));
+    if (retention_lbl_)
+        retention_lbl_->setText(retention_text());
 
     // Data categories panel.
     if (categories_panel_title_)
@@ -1166,9 +1193,8 @@ void StorageSection::retranslateUi() {
     if (nuke_title_)
         nuke_title_->setText(tr("Clear ALL User Data"));
     if (nuke_desc_)
-        nuke_desc_->setText(
-            tr("Permanently delete all databases, files, cache, and UI state. Encrypted API "
-               "keys (Settings → Credentials) are kept."));
+        nuke_desc_->setText(tr("Permanently delete all databases, files, backups, cache, and UI state. Encrypted "
+                               "API keys (Settings → Credentials) are kept."));
     if (nuke_btn_)
         nuke_btn_->setText(tr("DELETE ALL"));
 }

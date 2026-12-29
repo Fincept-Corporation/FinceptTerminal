@@ -1,5 +1,6 @@
 #include "services/web_scrape/WebScrapeService.h"
 
+#include "core/config/Brand.h"
 #include "core/logging/Logger.h"
 
 #include <QByteArray>
@@ -25,7 +26,9 @@ namespace fincept::services {
 namespace web_scrape_detail {
 
 constexpr const char* kWebScrapeTag = "WebScrape";
-constexpr const char* kWebScrapeDefaultUA = "FinceptTerminal/1.0 (compatible; WebScraperWidget)";
+static QString default_user_agent() {
+    return brand::user_agent() + QStringLiteral(" (compatible; WebScraperWidget)");
+}
 constexpr int kWebScrapeMaxRedirects = 5;
 
 // Compiled once per parse call and shared by every cell of that parse. Not
@@ -632,7 +635,7 @@ quint64 WebScrapeService::scrape(const WebScrapeRequest& req, QObject* context, 
     nr.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     nr.setMaximumRedirectsAllowed(wsd::kWebScrapeMaxRedirects);
     nr.setHeader(QNetworkRequest::UserAgentHeader,
-                 req.user_agent.isEmpty() ? QString::fromLatin1(wsd::kWebScrapeDefaultUA) : req.user_agent);
+                 req.user_agent.isEmpty() ? wsd::default_user_agent() : req.user_agent);
     nr.setRawHeader("Accept",
                     "text/html,application/xhtml+xml,application/json,text/csv,application/xml;q=0.9,*/*;q=0.8");
     nr.setRawHeader("Accept-Language", "en-US,en;q=0.9");
@@ -655,7 +658,7 @@ quint64 WebScrapeService::scrape(const WebScrapeRequest& req, QObject* context, 
     p.context = context;
     p.cb = std::move(cb);
     p.req = req;
-    pending_.insert(id, std::move(p));
+    pending_.emplace(id, std::move(p));
 
     // The whole body is buffered, and the URL is user-configured: abort as soon
     // as either the advertised or the received size crosses the cap.
@@ -716,7 +719,7 @@ void WebScrapeService::on_finished(quint64 id) {
         WebScrapeResult res;
         res.http_status = status;
         if (it->too_large)
-            res.error = tr("Response is larger than the %1 MB limit").arg(kMaxBodyBytes / (1024 * 1024));
+            res.error = tr("Response is larger than the %1 MB limit").arg(kMaxBodyBytes / (1024LL * 1024));
         else if (it->deadline_hit)
             res.error = tr("Timed out after %1 s").arg(kDeadlineMs / 1000);
         else if (reply->error() == QNetworkReply::OperationCanceledError ||

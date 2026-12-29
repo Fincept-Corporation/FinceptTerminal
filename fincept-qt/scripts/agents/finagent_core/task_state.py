@@ -26,12 +26,16 @@ Storage format (SQLite):
 """
 
 import json
+import logging
 import sqlite3
 import uuid
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from finagent_core.paths import agent_tasks_db_path
+
+# stderr only (main.py routes logging there) — stdout is the JSON result channel.
+logger = logging.getLogger(__name__)
 
 
 # ─── Schema ──────────────────────────────────────────────────────────────────
@@ -271,6 +275,17 @@ class ResumableTaskRunner:
         self.api_keys = api_keys
         self.state_mgr = TaskStateManager(db_path)
 
+    def _count_run(self, prompt: str, response: Any) -> None:
+        """Plans and the final answer are paid for like the steps: count them in the
+        budget of the runner, when it has one (AgenticRunner)."""
+        budget = getattr(self, "_budget", None)
+        if budget is None:
+            return
+        try:
+            budget.record_llm_call(prompt, response)
+        except Exception as exc:
+            logger.warning("LLM call could not be recorded in the budget error=%s", type(exc).__name__)
+
     def _plan_steps(self, query: str, config: Dict[str, Any]) -> Dict[str, Any]:
         """
         Generate a structured ExecutionPlan dict for the query via the shared
@@ -280,7 +295,8 @@ class ResumableTaskRunner:
         from finagent_core.execution_planner import generate_dynamic_plan
         from finagent_core.run_errors import RunFailed
 
-        result = generate_dynamic_plan(query, api_keys=self.api_keys, caller_config=config)
+        result = generate_dynamic_plan(query, api_keys=self.api_keys, caller_config=config,
+                                       on_run=self._count_run)
         if not result.get("success"):
             # No usable model (or planning failed outright): the task fails
             # with that reason. It used to continue on a canned plan and end
@@ -312,6 +328,28 @@ class ResumableTaskRunner:
             "status": "pending",
         }
 
+    @staticmethod
+    def _step_prompt(step: Dict[str, Any], original_query: str, step_index: int,
+                     prior_results: List[Any]) -> Tuple[str, str]:
+        """(description, prompt) of one step. The prompt carries the results so far;
+        each used to be cut to 500 characters, without a word that it was cut."""
+        from finagent_core.run_context import earlier_results
+
+        done = [(f"Step {j + 1} result", r["response"]) for j, r in enumerate(prior_results)
+                if isinstance(r, dict) and r.get("response")]
+        step_cfg = step.get("config") or {}
+        step_desc = step.get("name") or step_cfg.get("query") or original_query
+        step_query = step_cfg.get("query") or step_desc
+        return step_desc, f"""Original goal: {original_query}
+
+Prior steps completed:
+{earlier_results(done) if done else "(none)"}
+
+Current step {step_index + 1}: {step_desc}
+{step_query}
+
+Execute this step thoroughly using available tools."""
+
     def _execute_step(
         self,
         step: Dict[str, Any],
@@ -323,26 +361,7 @@ class ResumableTaskRunner:
         """Execute a single PlanStep with full tool access and prior context."""
         from finagent_core.core_agent import CoreAgent
 
-        # Build context from prior steps
-        context_parts = []
-        for j, r in enumerate(prior_results):
-            if isinstance(r, dict) and r.get("response"):
-                context_parts.append(f"Step {j+1} result: {r['response'][:500]}")
-        context = "\n".join(context_parts)
-
-        step_cfg = step.get("config") or {}
-        step_desc = step.get("name") or step_cfg.get("query") or original_query
-        step_query = step_cfg.get("query") or step_desc
-
-        step_prompt = f"""Original goal: {original_query}
-
-Prior steps completed:
-{context if context else "(none)"}
-
-Current step {step_index + 1}: {step_desc}
-{step_query}
-
-Execute this step thoroughly using available tools."""
+        step_desc, step_prompt = self._step_prompt(step, original_query, step_index, prior_results)
 
         agent = CoreAgent(api_keys=self.api_keys)
         response = agent.run(step_prompt, config)
@@ -367,21 +386,13 @@ Execute this step thoroughly using available tools."""
         """Synthesize all step results into a final coherent answer."""
         from finagent_core.core_agent import CoreAgent
 
-        # Per-step budget: keep total synthesis prompt under 35k chars
-        # (leaving room for system prompt, query, and synthesis instructions)
-        MAX_SYNTHESIS_CHARS = 30_000
-        per_step_budget = max(500, MAX_SYNTHESIS_CHARS // max(len(all_results), 1))
-
-        step_summaries = []
-        for i, r in enumerate(all_results):
-            step_text = str(r.get("response", ""))
-            if len(step_text) > per_step_budget:
-                step_text = step_text[:per_step_budget] + "\n... [truncated for length]"
-            step_summaries.append(
-                f"**Step {r.get('step', i+1)}: {r.get('description', '')}**\n{step_text}"
-            )
-
-        steps_summary = "\n\n".join(step_summaries)
+        # Leaves room for the system prompt, the query and the instructions
+        from finagent_core.run_context import earlier_results
+        steps_summary = earlier_results(
+            [(f"Step {r.get('step', i + 1)}: {r.get('description', '')}", str(r.get("response", "")))
+             for i, r in enumerate(all_results)],
+            max_chars=30_000,
+        )
 
         synthesis_config = {
             **config,
@@ -399,6 +410,7 @@ Synthesize all of the above into a single comprehensive, well-structured final a
 
         agent = CoreAgent(api_keys=self.api_keys)
         response = agent.run(prompt, synthesis_config)
+        self._count_run(prompt, response)
         from finagent_core.run_errors import content_or_raise
         return content_or_raise(response, agent.get_response_content)
 

@@ -203,10 +203,10 @@ class MADealTracker:
 
         if deals:
             values = [d['deal_value'] for d in deals if d.get('deal_value')]
-            premiums_1day = [d['premium_1day'] for d in deals if d.get('premium_1day')]
+            premiums_1day = [d['premium_1day'] for d in deals if d.get('premium_1day') is not None]
 
-            stats['median_deal_value'] = sorted(values)[len(values)//2] if values else 0
-            stats['median_premium_1day'] = sorted(premiums_1day)[len(premiums_1day)//2] if premiums_1day else 0
+            stats['median_deal_value'] = self._calculate_median(values)
+            stats['median_premium_1day'] = self._calculate_median(premiums_1day)
 
         return stats
 
@@ -229,23 +229,25 @@ class MADealTracker:
         }
 
     def calculate_deal_statistics(self, deals: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """Calculate statistical metrics for deals"""
+        """Averages and medians over the deals that state each figure; None when none does (a deal without a
+        premium has an unknown one, not 0 %)."""
         if not deals:
             return {}
 
         values = [d['deal_value'] for d in deals if d.get('deal_value')]
-        premiums_1day = [d['premium_1day'] for d in deals if d.get('premium_1day')]
-        premiums_4week = [d['premium_4week'] for d in deals if d.get('premium_4week')]
+        premiums_1day = [d['premium_1day'] for d in deals if d.get('premium_1day') is not None]
+        premiums_4week = [d['premium_4week'] for d in deals if d.get('premium_4week') is not None]
 
         return {
             'deal_count': len(deals),
             'total_value': sum(values),
-            'avg_value': sum(values) / len(values) if values else 0,
-            'median_value': sorted(values)[len(values)//2] if values else 0,
-            'avg_premium_1day': sum(premiums_1day) / len(premiums_1day) if premiums_1day else 0,
-            'median_premium_1day': sorted(premiums_1day)[len(premiums_1day)//2] if premiums_1day else 0,
-            'avg_premium_4week': sum(premiums_4week) / len(premiums_4week) if premiums_4week else 0,
-            'median_premium_4week': sorted(premiums_4week)[len(premiums_4week)//2] if premiums_4week else 0,
+            'avg_value': sum(values) / len(values) if values else None,
+            'median_value': self._calculate_median(values),
+            'avg_premium_1day': sum(premiums_1day) / len(premiums_1day) if premiums_1day else None,
+            'median_premium_1day': self._calculate_median(premiums_1day),
+            'premium_1day_count': len(premiums_1day),
+            'avg_premium_4week': sum(premiums_4week) / len(premiums_4week) if premiums_4week else None,
+            'median_premium_4week': self._calculate_median(premiums_4week),
             'cash_deals': len([d for d in deals if d.get('payment_method') == 'Cash']),
             'stock_deals': len([d for d in deals if d.get('payment_method') == 'Stock']),
             'mixed_deals': len([d for d in deals if d.get('payment_method') == 'Mixed'])
@@ -270,15 +272,15 @@ class MADealTracker:
             'valuation_multiples': {
                 'ev_revenue_median': self._calculate_median([c.get('ev_revenue') for c in comps if c.get('ev_revenue')]),
                 'ev_ebitda_median': self._calculate_median([c.get('ev_ebitda') for c in comps if c.get('ev_ebitda')]),
-                'premium_1day_median': stats.get('median_premium_1day', 0),
-                'premium_4week_median': stats.get('median_premium_4week', 0)
+                'premium_1day_median': stats.get('median_premium_1day'),
+                'premium_4week_median': stats.get('median_premium_4week')
             }
         }
 
-    def _calculate_median(self, values: List[float]) -> float:
-        """Calculate median of list"""
+    def _calculate_median(self, values: List[float]) -> Optional[float]:
+        """Median of the list, None when it is empty"""
         if not values:
-            return 0.0
+            return None
         sorted_vals = sorted(values)
         n = len(sorted_vals)
         if n % 2 == 0:
@@ -305,8 +307,8 @@ class MADealTracker:
         by_status = {}
 
         for deal in deals:
-            industry = deal.get('industry', 'Unknown')
-            status = deal.get('deal_status', 'Unknown')
+            industry = deal.get('industry') or 'Unknown'
+            status = deal.get('deal_status') or 'Unknown'
 
             by_industry[industry] = by_industry.get(industry, 0) + 1
             by_status[status] = by_status.get(status, 0) + 1
@@ -314,10 +316,10 @@ class MADealTracker:
         return {
             'period_days': days,
             'total_deals': len(deals),
-            'total_value': sum(d.get('deal_value', 0) for d in deals),
+            'total_value': sum(d.get('deal_value') or 0 for d in deals),
             'by_industry': by_industry,
             'by_status': by_status,
-            'top_deals': sorted(deals, key=lambda x: x.get('deal_value', 0), reverse=True)[:10],
+            'top_deals': sorted(deals, key=lambda x: x.get('deal_value') or 0, reverse=True)[:10],
             'statistics': self.calculate_deal_statistics(deals)
         }
 

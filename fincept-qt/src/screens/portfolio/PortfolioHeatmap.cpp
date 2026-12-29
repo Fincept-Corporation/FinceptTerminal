@@ -1,6 +1,7 @@
 // src/screens/portfolio/PortfolioHeatmap.cpp
 #include "screens/portfolio/PortfolioHeatmap.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "screens/portfolio/PortfolioFormat.h"
 #include "ui/charts/Treemap.h"
 #include "ui/formatting/FormatWidgets.h"
@@ -144,7 +145,7 @@ void PortfolioHeatmap::rebuild() {
         it.id = h.symbol;
         it.label = h.symbol;
         it.sublabel = h.name;
-        it.group = h.sector.isEmpty() ? tr("Unclassified") : h.sector;
+        it.group = h.sector.isEmpty() ? tr("Unclassified") : i18n::catalog_text(h.sector);
         it.weight = h.market_value;
         it.value = mode_ == portfolio::HeatmapMode::DayChange ? h.day_change_percent
                    : mode_ == portfolio::HeatmapMode::Pnl      ? h.unrealized_pnl_percent
@@ -173,11 +174,11 @@ void PortfolioHeatmap::rebuild() {
         QVector<QPair<QString, QString>> rows = {
             {PortfolioHeatmap::tr("Value"), pfmt::money(h->market_value, ccy)},
             {PortfolioHeatmap::tr("Weight"), pfmt::upct(h->weight, 1)},
-            {PortfolioHeatmap::tr("Today"), QStringLiteral("%1 (%2)").arg(pfmt::pct(h->day_change_percent),
-                                                                          pfmt::smoney(h->day_change_value, ccy))},
-            {PortfolioHeatmap::tr("Unrealised"), QStringLiteral("%1 (%2)").arg(pfmt::pct(h->unrealized_pnl_percent),
-                                                                               pfmt::smoney(h->unrealized_pnl, ccy))},
-            {PortfolioHeatmap::tr("Sector"), h->sector.isEmpty() ? pfmt::dash() : h->sector},
+            {PortfolioHeatmap::tr("Today"),
+             QStringLiteral("%1 (%2)").arg(pfmt::pct(h->day_change_percent), pfmt::smoney(h->day_change_value, ccy))},
+            {PortfolioHeatmap::tr("Unrealised"),
+             QStringLiteral("%1 (%2)").arg(pfmt::pct(h->unrealized_pnl_percent), pfmt::smoney(h->unrealized_pnl, ccy))},
+            {PortfolioHeatmap::tr("Sector"), h->sector.isEmpty() ? pfmt::dash() : i18n::catalog_text(h->sector)},
         };
         return ui::chart_style::tooltip_html(h->name.isEmpty() ? h->symbol : QStringLiteral("%1 — %2").arg(h->symbol, h->name),
                                              rows);

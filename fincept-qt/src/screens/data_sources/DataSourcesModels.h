@@ -35,7 +35,8 @@ struct SourceRow {
     SourceKind kind = SourceKind::Type;
     QString id;          ///< registry type id / catalogue connector name
     QString title;
-    QString category;
+    QString category;      ///< English, as filtered and stored
+    QString category_text; ///< in the user's language
     QString description;
     SourceHealth health = SourceHealth::Works;
     QString health_text; ///< "works here", "driver missing", "key missing", …
@@ -60,6 +61,7 @@ class SourceCatalogModel : public QAbstractTableModel {
     void set_saved_counts(const QVector<DataSource>& connections);
     const SourceRow* row_at(int row) const;
     int row_of(SourceKind kind, const QString& id) const;
+    /// English; show them through i18n::catalog_text().
     QStringList categories() const;
     void refresh_colours();
 

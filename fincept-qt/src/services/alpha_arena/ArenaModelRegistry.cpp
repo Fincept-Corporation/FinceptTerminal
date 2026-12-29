@@ -233,6 +233,7 @@ Result<ArenaCredentials> ArenaModelRegistry::resolve_credentials(const QString& 
                 if (p.id == source_ref) {
                     cred.api_key = p.api_key;
                     cred.base_url = p.base_url;
+                    cred.max_tokens = p.max_tokens;
                     break;
                 }
     } else if (source_kind == QLatin1String("model")) {
@@ -252,6 +253,10 @@ Result<ArenaCredentials> ArenaModelRegistry::resolve_credentials(const QString& 
                     break;
                 }
     }
+    // As in the chat: the general limit applies where the model has none of its own.
+    if (cred.max_tokens <= 0)
+        if (auto r = LlmConfigRepository::instance().get_global_settings(); r.is_ok())
+            cred.max_tokens = r.value().max_tokens;
     // The Fincept key lives in AuthManager (session → SecureStorage), not in the
     // llm_configs row — exactly how LlmService resolves it. Without this, Fincept
     // agents posted no X-API-Key and every decision came back 401.

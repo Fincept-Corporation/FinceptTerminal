@@ -1,14 +1,12 @@
 #pragma once
 // Unified Trading — routes orders to live broker or paper trading engine
 
+#include "trading/BrokerAccount.h"
 #include "trading/BrokerRegistry.h"
 #include "trading/TradingTypes.h"
 
-#include <QMutex>
-#include <QThread>
-#include <QTimer>
+#include <QObject>
 
-#include <atomic>
 #include <functional>
 #include <optional>
 
@@ -42,15 +40,6 @@ class UnifiedTrading : public QObject {
   public:
     static UnifiedTrading& instance();
 
-    // Session management (legacy single-session API — kept for backward compat)
-    TradingSession init_session(const QString& broker, const QString& mode, const QString& paper_portfolio_id = "");
-    std::optional<TradingSession> get_session() const;
-    TradingSession switch_mode(const QString& mode);
-
-    // Order routing (legacy — uses session_)
-    UnifiedOrderResponse place_order(const UnifiedOrder& order);
-    UnifiedOrderResponse cancel_order(const QString& order_id);
-
     // True when `account_id` is in PAPER mode AND that PAPER mode runs on the broker's own
     // paper venue (e.g. Alpaca paper-api) instead of the local pt_* simulator: the broker
     // offers native paper and the account's stored credentials are positively its paper
@@ -62,11 +51,36 @@ class UnifiedTrading : public QObject {
     // not per tick.
     bool uses_native_paper(const QString& account_id) const;
 
-    // Account-aware order routing (new — uses AccountManager for credentials)
+    /// `message` of a success is what the user should know about the order, mostly nothing. A stop and
+    /// target (UnifiedOrder::stop_loss / take_profit) go out with the entry where the broker takes
+    /// them, else they follow when it has filled (ExitPlans).
+    /// What a person sends (source "ticket") is cut up when the exchange does not take so much in one
+    /// order; `order_id` is the first one's then, and `message` says how many went out.
     UnifiedOrderResponse place_order(const QString& account_id, const UnifiedOrder& order);
+    /// The most the exchange takes of this instrument in one order, in whole lots; 0 = no limit known.
+    static double largest_order(const QString& symbol, const QString& exchange);
     UnifiedOrderResponse cancel_order(const QString& account_id, const QString& order_id);
-    UnifiedOrderResponse modify_order(const QString& account_id, const QString& order_id,
-                                      const QJsonObject& modifications);
+
+    /// `order_id` of the answer is the order's id from now on: some venues replace the order.
+    /// BLOCKING (broker round-trips): call from a worker.
+    UnifiedOrderResponse change_order(const QString& account_id, const QString& order_id, const OrderEdit& edit);
+
+    /// Trigger orders (GTT): they wait at the broker, or in the simulator of a paper account, until
+    /// the price reaches a trigger. Validated, risk-checked and audited like every order. `source` as
+    /// UnifiedOrder::source. BLOCKING for a broker account: call from a worker.
+    GttPlaceResponse place_gtt(const QString& account_id, const GttOrder& order, const QString& source = {});
+    ApiResponse<GttOrder> modify_gtt(const QString& account_id, const QString& gtt_id, const GttOrder& order,
+                                     const QString& source = QStringLiteral("ticket"));
+    ApiResponse<QJsonObject> cancel_gtt(const QString& account_id, const QString& gtt_id);
+    ApiResponse<QVector<GttOrder>> list_gtts(const QString& account_id);
+
+    /// The broker's order book right now. Broker accounts only. BLOCKING: call from a worker.
+    ApiResponse<QVector<BrokerOrderInfo>> order_book(const QString& account_id);
+
+    /// What the broker says is held of an instrument right now, negative for a short. For a delivery
+    /// product that includes the holdings. Broker accounts only. BLOCKING: call from a worker.
+    ApiResponse<double> quantity_held(const QString& account_id, const QString& symbol, const QString& exchange,
+                                      const QString& product);
 
     // Broadcast order to multiple accounts simultaneously
     // Each account gets an independent order — different credentials, different fills.
@@ -79,10 +93,18 @@ class UnifiedTrading : public QObject {
     QVector<BroadcastResult> broadcast_order(const QStringList& account_ids, const UnifiedOrder& order);
 
     // --- Phase 1: Bulk operations (OpenAlgo bridge) ---
+    /// The stops and targets of open positions (ExitPlans) stay: they go with their position.
     ApiResponse<CancelAllResult> cancel_all_orders(const QString& account_id);
-    ApiResponse<CloseAllResult> close_all_positions(const QString& account_id);
+    /// Close positions as they are at the broker right now, shorts first.
+    enum class Positions {
+        All,
+        NotDelivery, ///< what is carried as delivery stays
+    };
+    ApiResponse<CloseAllResult> close_all_positions(const QString& account_id, Positions which = Positions::All);
     // Close one whole position (opposite side, reduce-only by construction) — no approval
-    // gate. `source`: who asked (UnifiedOrder::source format, e.g. workflow_exit:<id>),
+    // gate. Its own stop and target (ExitPlans) are taken back first, and put back when the
+    // broker refuses the close. `exchange` / `product_type` empty = whichever there is.
+    // `source`: who asked (UnifiedOrder::source format, e.g. workflow_exit:<id>),
     // written to the close's audit lines; empty = not stated.
     ApiResponse<OrderPlaceResponse> close_position(const QString& account_id, const QString& symbol,
                                                    const QString& exchange, const QString& product_type = {},
@@ -113,17 +135,6 @@ class UnifiedTrading : public QObject {
     void place_split_orders(const QString& account_id, const SplitOrderRequest& request,
                             std::function<void(const SplitOrderResult&)> callback);
 
-    // Quantity-freeze-aware placement (Phase 3 §17). If the order quantity is
-    // within the freeze limit for (symbol, exchange) — or no limit is set — this
-    // places a single normal order and delivers a one-element SplitOrderResult.
-    // If it exceeds the limit, it auto-splits into chunks of `freeze_limit` via
-    // place_split_orders. Asynchronous in BOTH cases (background thread +
-    // callback) so callers get a uniform contract regardless of whether a split
-    // actually happened. Use this instead of place_order when you want
-    // transparent freeze handling; use place_order for the strict sync path.
-    void place_order_auto_split(const QString& account_id, const UnifiedOrder& order,
-                                std::function<void(const SplitOrderResult&)> callback);
-
     // --- Basket unwind (partial-failure recovery) ---
     // A multi-leg basket is NOT atomic: legs go out one by one, so a failure part
     // way leaves the placed legs as naked exposure (e.g. the short leg of a spread
@@ -153,15 +164,16 @@ class UnifiedTrading : public QObject {
   private:
     UnifiedTrading() = default;
 
-    UnifiedOrderResponse place_paper_order(const TradingSession& session, const UnifiedOrder& order);
-    UnifiedOrderResponse place_live_order(const TradingSession& session, const UnifiedOrder& order);
-
-    // Account-aware helpers
-    UnifiedOrderResponse place_paper_order_for_account(const QString& account_id, const UnifiedOrder& order);
-    UnifiedOrderResponse place_live_order_for_account(const QString& account_id, const UnifiedOrder& order);
-
-    std::optional<TradingSession> session_;
-    mutable QMutex mutex_;
+    /// Send one order that has passed the checks, to the simulator or the broker: audited, paced to
+    /// the broker's rate limit, timed, its stop and target attached. Any thread.
+    /// `closes`: how much of it closes an older position; not given = looked up.
+    UnifiedOrderResponse send(const BrokerAccount& account, const UnifiedOrder& order,
+                              std::optional<double> closes = std::nullopt);
+    UnifiedOrderResponse send_in_pieces(const BrokerAccount& account, const UnifiedOrder& order,
+                                        const QVector<double>& pieces);
+    UnifiedOrderResponse send_to_simulator(const BrokerAccount& account, const UnifiedOrder& order);
+    UnifiedOrderResponse send_to_broker(const BrokerAccount& account, const UnifiedOrder& order,
+                                        std::optional<double> closes);
 };
 
 } // namespace fincept::trading

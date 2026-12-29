@@ -172,6 +172,8 @@ std::optional<Prepared> prepare_web(const Step& s, const Target& t, QString* err
                 return;
             if (click_first)
                 web_mouse(vg, pos, Qt::LeftButton, false);
+            // The click can close the page, which clears the QPointer.
+            // cppcheck-suppress identicalConditionAfterEarlyExit
             if (!vg)
                 return;
             QWidget* w = web_input_widget(vg);

@@ -68,7 +68,7 @@ std::optional<double> opt_double(const QJsonValue& v) {
 /// yfinance period covering the book's own history (earliest trade or stored NAV
 /// snapshot), so the benchmark overlay spans the 5Y / ALL windows. The script keeps
 /// its ex-ante risk statistics on a trailing one-year window whatever the period.
-QString benchmark_period_for(const QString& portfolio_id) {
+QString benchmark_period_for(const QString& portfolio_id, const portfolio::HistoryState& history) {
     auto& repo = PortfolioRepository::instance();
     const QDate today = QDate::currentDate();
     QDate earliest = today;
@@ -79,8 +79,9 @@ QString benchmark_period_for(const QString& portfolio_id) {
                 earliest = d;
         }
     }
-    if (auto r = repo.get_snapshots(portfolio_id, /*days=*/0); r.is_ok() && !r.value().isEmpty()) {
-        const QDate d = QDate::fromString(r.value().first().snapshot_date.left(10), Qt::ISODate);
+    if (auto r = repo.get_snapshots(portfolio_id, /*days=*/0); r.is_ok()) {
+        const auto rows = portfolio::current_snapshots(r.value(), history);
+        const QDate d = rows.isEmpty() ? QDate() : QDate::fromString(rows.first().snapshot_date.left(10), Qt::ISODate);
         if (d.isValid() && d < earliest)
             earliest = d;
     }
@@ -128,6 +129,39 @@ const core::market::Venue* calendar_venue_for(const QString& bench_spec) {
             return v;
     return core::market::venue_by_code(QStringLiteral("NYSE"));
 }
+
+/// Trading days of `venue`, for the return engine: it asks about the same dates over and over.
+portfolio::TradingDayFn trading_day_lookup(const core::market::Venue* venue) {
+    if (!venue)
+        return {};
+    auto known = std::make_shared<QHash<QDate, bool>>();
+    return [venue, known](const QDate& d) {
+        const auto it = known->constFind(d);
+        if (it != known->constEnd())
+            return *it;
+        const bool trading = core::market::is_trading_day(*venue, d);
+        known->insert(d, trading);
+        return trading;
+    };
+}
+
+/// Last trading day of `venue` whose session is over at `now`, and when it ended (UTC).
+QPair<QDate, QDateTime> last_closed_session(const core::market::Venue* venue, const QDateTime& now) {
+    if (!venue)
+        return {};
+    QDate d = core::market::trading_date(*venue, now);
+    for (int i = 0; i < 20 && d.isValid(); ++i, d = d.addDays(-1)) {
+        const QDateTime close = core::market::session_close_utc(*venue, d);
+        if (close.isValid() && close <= now)
+            return {d, close};
+    }
+    return {};
+}
+
+/// Pause before another automatic history rebuild: after a failure, and while the price
+/// source does not have the last session's bars yet.
+constexpr int kHistoryRetrySecs = 10 * 60;
+constexpr int kHistoryBarsRetrySecs = 30 * 60;
 
 /// Holdings block of the script payloads: symbols, weights (fractions of the valued
 /// total), quoted currencies.
@@ -457,7 +491,7 @@ void PortfolioService::fetch_market_analytics(const portfolio::PortfolioSummary&
     if (pid.isEmpty() || summary.holdings.isEmpty())
         return;
     const QString bench = benchmark_for(summary.portfolio);
-    const QString period = pmd::benchmark_period_for(pid);
+    const QString period = pmd::benchmark_period_for(pid, history_state(pid));
     const auto* venue = pmd::calendar_venue_for(bench);
     const double ppy = venue ? core::market::trading_days_per_year(*venue) : 252.0;
 
@@ -600,6 +634,7 @@ PortfolioService::build_twr_series(const QVector<portfolio::PortfolioSnapshot>& 
         return std::nullopt; // the flow's period is left unmeasured — never 1:1
     };
     const auto led = portfolio::replay_ledger(transactions, opt);
+    const auto flows = portfolio::flows_at_market(led.flows, instance().history_state(pid).off_market);
     if (!approx->isEmpty()) {
         QStringList list(approx->cbegin(), approx->cend());
         list.sort();
@@ -609,7 +644,19 @@ PortfolioService::build_twr_series(const QVector<portfolio::PortfolioSnapshot>& 
         if (approx_currencies)
             *approx_currencies = list;
     }
-    return portfolio::build_twr(snapshots, led.flows);
+    const auto trading_day = pmd::trading_day_lookup(pmd::calendar_venue_for(benchmark_for(port.value())));
+    // The purchase that opened the book is part of its return, when the snapshots reach back to it
+    // (a caller may hold the recent ones only) and the ledger explains the holdings.
+    constexpr int kReachesInceptionDays = 7;
+    const auto from_inception = portfolio::nav_from_inception(snapshots, flows, trading_day);
+    const QDate first = QDate::fromString(snapshots.first().snapshot_date.left(10), Qt::ISODate);
+    const QDate opened = QDate::fromString(from_inception.first().snapshot_date.left(10), Qt::ISODate);
+    if (first.isValid() && first <= opened.addDays(kReachesInceptionDays)) {
+        auto assets = PortfolioRepository::instance().get_assets(pid);
+        if (assets.is_ok() && portfolio::ledger_gaps(led, assets.value()).isEmpty())
+            return portfolio::build_twr(from_inception, flows, trading_day);
+    }
+    return portfolio::build_twr(snapshots, flows, trading_day);
 }
 
 // ── Metrics computation ───────────────────────────────────────────────────────
@@ -636,23 +683,30 @@ void PortfolioService::compute_metrics(const portfolio::PortfolioSummary& summar
     const QString job_key = pid + QLatin1Char('|') + portfolio::perf_window_key(window);
     const quint64 seq = ++metrics_seq_[job_key];
     const bool bench_matches = analytics.benchmark == bench && !analytics.benchmark_dates.isEmpty();
+    const portfolio::HistoryState history = history_state(pid);
 
     QPointer<PortfolioService> self = this;
     (void)QtConcurrent::run([self, pid, window, analytics, rf, bench, opt, venue, ppy, calendar, job_key, seq,
-                             bench_matches, summary]() {
+                             bench_matches, summary, history]() {
         // Worker thread: the repository hands this thread its own SQLite connection.
         auto& repo = PortfolioRepository::instance();
         QVector<portfolio::PortfolioSnapshot> snaps;
+        int left_out = 0;
         if (auto r = repo.get_snapshots(pid, /*days=*/0); r.is_ok())
-            snaps = r.value();
+            snaps = portfolio::current_snapshots(r.value(), history, &left_out);
         QVector<portfolio::Transaction> txns;
         if (auto r = repo.get_transactions(pid, /*limit=*/1000000); r.is_ok())
             txns = r.value();
         const portfolio::LedgerResult led = portfolio::replay_ledger(txns, opt);
+        QVector<portfolio::LedgerGap> gaps;
+        auto assets = repo.get_assets(pid);
+        if (assets.is_ok() && !txns.isEmpty())
+            gaps = portfolio::ledger_gaps(led, assets.value());
 
         portfolio::PerfInputs in;
         in.snapshots = snaps;
-        in.flows = led.flows;
+        in.flows = portfolio::flows_at_market(led.flows, history.off_market);
+        in.from_inception = assets.is_ok() && gaps.isEmpty();
         in.window = window;
         if (bench_matches) {
             in.benchmark_dates = analytics.benchmark_dates;
@@ -666,11 +720,15 @@ void PortfolioService::compute_metrics(const portfolio::PortfolioSummary& summar
 
         portfolio::ComputedMetrics m;
         portfolio::compute_realised_metrics(in, m);
-        const int snap_count = static_cast<int>(snaps.size());
+        // With tracked cash, what was spent without a recorded deposit is in the values as a debt.
+        QDate short_since;
+        if (opt.track_cash)
+            if (const auto missing = portfolio::review_cash(led.cash_moves).missing; !missing.isEmpty())
+                short_since = missing.first().date;
 
         QMetaObject::invokeMethod(
             self.data(),
-            [self, m, pid, analytics, rf, bench, job_key, seq, snap_count, summary]() mutable {
+            [self, m, pid, analytics, rf, bench, job_key, seq, gaps, left_out, short_since, summary]() mutable {
                 if (!self || self->metrics_seq_.value(job_key) != seq)
                     return; // superseded
                 m.portfolio_id = pid;
@@ -679,12 +737,13 @@ void PortfolioService::compute_metrics(const portfolio::PortfolioSummary& summar
                 m.risk_free_rate = rf.rate;
                 m.risk_free_source = rf.source;
                 m.risk_free_known = rf.known;
-
-                if (snap_count < 3 && !self->backfill_attempted_.contains(pid)) {
-                    // One-shot per process: reconstruct NAV history from the ledger.
-                    self->backfill_attempted_.insert(pid);
-                    self->backfill_history(pid);
-                }
+                m.notes << self->history_notes(pid, gaps, left_out);
+                if (short_since.isValid())
+                    m.notes
+                        << tr("From %1 on, more was spent than the ledger shows coming in. What is missing counts as "
+                              "borrowed money, which magnifies every return: Portfolio Settings can add the "
+                              "deposits.")
+                               .arg(short_since.toString(Qt::ISODate));
 
                 // ── Holdings-based figures ─────────────────────────────────
                 QVector<QPair<QString, double>> w;
@@ -709,7 +768,7 @@ void PortfolioService::compute_metrics(const portfolio::PortfolioSummary& summar
                     m.risk_ex_ante = true;
                     m.risk_observations = analytics.observations;
                     // VaR in currency on the part of the book the run had history for.
-                    const double covered = valued_mv * std::clamp(analytics.coverage, 0.0, 1.0);
+                    const double covered = analytics.covered_value(valued_mv);
                     if (analytics.var_95_1d && covered > 0)
                         m.var_95 = *analytics.var_95_1d * covered;
                     if (analytics.cvar_95_1d && covered > 0)
@@ -764,28 +823,229 @@ void PortfolioService::compute_metrics(const portfolio::PortfolioSummary& summar
 
 // ── Snapshots ─────────────────────────────────────────────────────────────────
 
+QVector<portfolio::PortfolioSnapshot> PortfolioService::daily_values(const QString& portfolio_id, int days) {
+    auto r = PortfolioRepository::instance().get_snapshots(portfolio_id, days);
+    return r.is_ok() ? portfolio::current_snapshots(r.value(), history_state(portfolio_id))
+                     : QVector<portfolio::PortfolioSnapshot>{};
+}
+
+Result<void> PortfolioService::add_daily_values(const QString& portfolio_id,
+                                                const QVector<portfolio::PortfolioSnapshot>& rows) {
+    const auto r = PortfolioRepository::instance().replace_snapshots(portfolio_id, rows, {});
+    if (r.is_ok()) {
+        analytics_cache_.remove(portfolio_id);
+        emit history_backfilled(portfolio_id, static_cast<int>(rows.size()));
+    }
+    return r;
+}
+
 void PortfolioService::load_snapshots(const QString& portfolio_id, int days) {
     auto r = PortfolioRepository::instance().get_snapshots(portfolio_id, days);
     if (r.is_ok()) {
-        emit snapshots_loaded(portfolio_id, r.value());
+        emit snapshots_loaded(portfolio_id, portfolio::current_snapshots(r.value(), history_state(portfolio_id)));
     } else {
         LOG_WARN("PortfolioSvc", "Failed to load snapshots: " + QString::fromStdString(r.error()));
     }
 }
 
-void PortfolioService::backfill_history(const QString& portfolio_id, const QString& /*period*/) {
-    if (portfolio_id.isEmpty())
-        return;
+portfolio::HistoryState& PortfolioService::history_state(const QString& portfolio_id) {
+    auto it = history_state_.find(portfolio_id);
+    if (it == history_state_.end()) {
+        auto r = SettingsRepository::instance().get(portfolio::history_settings_key(portfolio_id));
+        if (r.is_err())
+            history_unreadable_.insert(portfolio_id);
+        it = history_state_.insert(portfolio_id,
+                                   r.is_ok() ? portfolio::history_from_json(r.value()) : portfolio::HistoryState{});
+    }
+    return *it;
+}
 
+void PortfolioService::save_history_state(const QString& portfolio_id) {
+    if (history_unreadable_.contains(portfolio_id))
+        return;
+    auto r = SettingsRepository::instance().set(portfolio::history_settings_key(portfolio_id),
+                                                portfolio::history_to_json(history_state(portfolio_id)), "portfolio");
+    if (r.is_err())
+        LOG_WARN("PortfolioSvc", "NAV history state not saved: " + QString::fromStdString(r.error()).left(200));
+}
+
+void PortfolioService::note_history_basis(const portfolio::Portfolio& p) {
+    if (!portfolio::note_basis(history_state(p.id), {portfolio::base_currency_of(p), p.track_cash},
+                               portfolio::history_stamp(QDateTime::currentDateTimeUtc())))
+        return;
+    ++ledger_revision_[p.id];
+    history_retry_at_.remove(p.id);
+    save_history_state(p.id);
+}
+
+void PortfolioService::note_ledger_change(const QString& portfolio_id, const portfolio::Transaction* was,
+                                          const portfolio::Transaction* is) {
+    auto p = PortfolioRepository::instance().get_portfolio(portfolio_id);
+    if (p.is_err())
+        return;
+    const auto effect = portfolio::ledger_effect(was, is, p.value().track_cash);
+    if (effect == portfolio::LedgerEffect::None)
+        return;
+    ++ledger_revision_[portfolio_id];
+    history_retry_at_.remove(portfolio_id);
+    auto& st = history_state(portfolio_id);
+    if (effect == portfolio::LedgerEffect::Costs) {
+        st.through = {}; // the stored values stay in use, the rebuild renews the costs beside them
+    } else {
+        const QString now = portfolio::history_stamp(QDateTime::currentDateTimeUtc());
+        for (const auto* row : {was, is})
+            if (row)
+                portfolio::note_ledger_edit(st, portfolio::ledger_row_date(*row), now);
+    }
+    if (was) {
+        // What a purchase was worth on its day is worked out again. With another price or date it
+        // is a purchase someone knows, not a position that was taken over.
+        st.off_market.removeIf([was](const portfolio::OffMarketBuy& b) { return b.txn_id == was->id; });
+        if (!is || was->price != is->price || portfolio::ledger_row_date(*was) != portfolio::ledger_row_date(*is))
+            st.in_kind.removeAll(was->id);
+    }
+    // A split that has just been recorded is no longer missing; the rebuild checks the rest.
+    qsizetype answered = 0;
+    if (is && is->transaction_type.toUpper() == portfolio::txn::kSplit)
+        answered = st.splits.removeIf([is](const portfolio::SplitFinding& s) {
+            const QDate d = portfolio::ledger_row_date(*is);
+            return s.symbol == is->symbol && d.isValid() && std::abs(s.date.daysTo(d)) <= 5;
+        });
+    save_history_state(portfolio_id);
+    if (answered > 0)
+        emit split_findings_changed(portfolio_id);
+    schedule_history_replay(portfolio_id);
+}
+
+void PortfolioService::note_rows_added(const QString& portfolio_id, const QVector<portfolio::Transaction>& rows,
+                                       const QStringList& in_kind) {
+    auto p = PortfolioRepository::instance().get_portfolio(portfolio_id);
+    if (p.is_err())
+        return;
+    QDate from;
+    for (const auto& t : rows) {
+        const QDate d = portfolio::ledger_row_date(t);
+        if (portfolio::row_moves_nav(t.transaction_type, p.value().track_cash) && (!from.isValid() || d < from))
+            from = d;
+    }
+    if (!from.isValid())
+        return;
+    ++ledger_revision_[portfolio_id];
+    history_retry_at_.remove(portfolio_id);
+    auto& st = history_state(portfolio_id);
+    portfolio::note_ledger_edit(st, from, portfolio::history_stamp(QDateTime::currentDateTimeUtc()));
+    st.in_kind.append(in_kind);
+    save_history_state(portfolio_id);
+    schedule_history_replay(portfolio_id);
+}
+
+void PortfolioService::settle_split(const QString& portfolio_id, const portfolio::SplitFinding& finding) {
+    auto& st = history_state(portfolio_id);
+    st.splits.removeIf([&finding](const portfolio::SplitFinding& s) { return s.key() == finding.key(); });
+    if (!st.settled.contains(finding.key()))
+        st.settled.append(finding.key());
+    if (finding.kind == QLatin1String("missing")) {
+        // The replay multiplied the quantity at the split; the older purchases are in new units instead.
+        QDate first = finding.date;
+        for (const auto& t : ledger(portfolio_id))
+            if (t.symbol.compare(finding.symbol, Qt::CaseInsensitive) == 0 && portfolio::ledger_row_date(t).isValid())
+                first = std::min(first, portfolio::ledger_row_date(t));
+        ++ledger_revision_[portfolio_id];
+        history_retry_at_.remove(portfolio_id);
+        portfolio::note_ledger_edit(history_state(portfolio_id), first,
+                                    portfolio::history_stamp(QDateTime::currentDateTimeUtc()));
+        schedule_history_replay(portfolio_id);
+    }
+    save_history_state(portfolio_id);
+    emit split_findings_changed(portfolio_id);
+}
+
+QStringList PortfolioService::history_notes(const QString& portfolio_id, const QVector<portfolio::LedgerGap>& gaps,
+                                            int left_out) {
+    QStringList out;
+    const portfolio::HistoryState& st = history_state(portfolio_id);
+    if (!gaps.isEmpty()) {
+        QStringList items;
+        for (const auto& g : gaps)
+            items << tr("%1 (%2 in the ledger, %3 held)")
+                         .arg(g.symbol, QString::number(g.ledger_quantity, 'g', 8),
+                              QString::number(g.held_quantity, 'g', 8));
+        out << tr("The ledger does not explain every holding, so past values cannot be rebuilt from it: %1.")
+                   .arg(items.join(QStringLiteral(", ")));
+    }
+    if (left_out > 0) {
+        if (gaps.isEmpty() && (history_running_.contains(portfolio_id) || replay_pending_.contains(portfolio_id)))
+            out << tr("%n stored day(s) from before your last change are left out until the history has been rebuilt.",
+                      "", left_out);
+        else
+            out << tr("%n stored day(s) from before your last change to the ledger or the settings no longer fit the "
+                      "book and are left out: they could not be rebuilt.",
+                      "", left_out);
+    }
+    if (st.unvalued.days > 0) {
+        QStringList why;
+        if (!st.unvalued.unpriced.isEmpty())
+            why << tr("no price history for %1").arg(st.unvalued.unpriced.join(QStringLiteral(", ")));
+        if (!st.unvalued.no_fx.isEmpty())
+            why << tr("no exchange-rate history for %1").arg(st.unvalued.no_fx.join(QStringLiteral(", ")));
+        const QString text = tr("%n day(s) could not be valued from market prices; only values stored on the day "
+                                "itself are used for them.",
+                                "", st.unvalued.days);
+        out << (why.isEmpty() ? text : text + QLatin1Char(' ') + tr("Reason: %1.").arg(why.join(QStringLiteral(", "))));
+    }
+    if (!st.off_market.isEmpty()) {
+        constexpr qsizetype kNamed = 8;
+        QStringList items;
+        for (const auto& b : st.off_market.first(std::min(kNamed, st.off_market.size())))
+            items << QStringLiteral("%1 (%2)").arg(b.symbol, b.date.toString(Qt::ISODate));
+        if (st.off_market.size() > kNamed)
+            items << tr("and %n more", "", static_cast<int>(st.off_market.size() - kNamed));
+        out << tr("%n purchase(s) were not made at a market price of their date (a position taken over at its average "
+                  "cost, or a transfer). Returns count them from what they were worth on that date; what they had "
+                  "gained before is only in the profit figures: %1.",
+                  "", static_cast<int>(st.off_market.size()))
+                   .arg(items.join(QStringLiteral(", ")));
+    }
+    return out;
+}
+
+void PortfolioService::replay_history(const QString& portfolio_id, bool force) {
+    if (portfolio_id.isEmpty() || history_running_.contains(portfolio_id))
+        return; // the end of a running rebuild is announced to everyone
+
+    // Someone who asked is always answered.
+    auto nothing_to_do = [this, &portfolio_id, force]() {
+        if (force)
+            emit history_backfilled(portfolio_id, 0);
+    };
     auto& repo = PortfolioRepository::instance();
     auto port_r = repo.get_portfolio(portfolio_id);
-    auto txns_r = repo.get_transactions(portfolio_id, /*limit=*/1000000);
-    if (port_r.is_err() || txns_r.is_err() || txns_r.value().isEmpty()) {
-        emit history_backfilled(portfolio_id, 0);
-        return;
-    }
+    if (port_r.is_err())
+        return nothing_to_do();
     const portfolio::Portfolio port = port_r.value();
     const QString base = portfolio::base_currency_of(port);
+    note_history_basis(port);
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    const auto session = pmd::last_closed_session(pmd::calendar_venue_for(benchmark_for(port)), now);
+    if (!force && (!portfolio::history_due(history_state(portfolio_id), session.first) ||
+                   now < history_retry_at_.value(portfolio_id, now)))
+        return;
+
+    auto txns_r = repo.get_transactions(portfolio_id, /*limit=*/1000000);
+    auto assets_r = repo.get_assets(portfolio_id);
+    if (txns_r.is_err() || assets_r.is_err() || txns_r.value().isEmpty())
+        return nothing_to_do();
+    // A ledger that does not add up to the holdings describes another book: its values
+    // would replace the right ones. compute_metrics() tells the user which holdings.
+    const auto gaps =
+        portfolio::ledger_gaps(portfolio::replay_ledger(txns_r.value(), ledger_options(port)), assets_r.value());
+    if (!gaps.isEmpty()) {
+        LOG_INFO("PortfolioSvc", QString("NAV history of %1 not rebuilt: the ledger does not explain %2 holding(s)")
+                                     .arg(portfolio_id)
+                                     .arg(gaps.size()));
+        history_retry_at_[portfolio_id] = now.addSecs(pmd::kHistoryBarsRetrySecs);
+        return nothing_to_do();
+    }
 
     // The quote currency of each instrument tells the replay what unit its
     // currency-less (legacy) rows were in; the cached summary knows it best.
@@ -829,55 +1089,86 @@ void PortfolioService::backfill_history(const QString& portfolio_id, const QStri
     payload["base_currency"] = base;
     payload["track_cash"] = port.track_cash;
     payload["instrument_currencies"] = instr;
+    QJsonArray included;
+    for (const QString& key : history_state(portfolio_id).settled)
+        included.append(QJsonArray{key.section(QLatin1Char('|'), 0, 0), key.section(QLatin1Char('|'), 1, 1)});
+    payload["included_splits"] = included;
+    payload["in_kind"] = QJsonArray::fromStringList(history_state(portfolio_id).in_kind);
 
+    history_running_.insert(portfolio_id);
+    const quint64 revision = ledger_revision_.value(portfolio_id);
+    const QString started = portfolio::history_stamp(now);
     QPointer<PortfolioService> self = this;
-    pmd::run_metrics_command(
-        this, QStringLiteral("nav_replay"), payload, pmd::kReplayTimeoutMs,
-        [self, portfolio_id](const AnalyticsResult& r) {
-            if (!self)
-                return;
-            if (!r.success) {
-                LOG_WARN("PortfolioSvc", QString("backfill_history failed for %1: %2").arg(portfolio_id, r.error.left(200)));
-                emit self->history_backfilled(portfolio_id, 0);
-                return;
-            }
-            const auto& obj = r.data;
-            const auto dates = obj["dates"].toArray();
-            const auto navs = obj["navs"].toArray();
-            const auto costs = obj["costs"].toArray();
-            QStringList notes;
-            for (const auto& v : obj["warnings"].toArray())
-                notes << v.toString();
-            if (!notes.isEmpty())
-                emit self->history_notes(portfolio_id, notes);
-            if (dates.isEmpty() || dates.size() != navs.size()) {
-                emit self->history_backfilled(portfolio_id, 0);
-                return;
-            }
-            const bool have_costs = (costs.size() == dates.size());
+    pmd::run_metrics_command(this, QStringLiteral("nav_replay"), payload, pmd::kReplayTimeoutMs,
+                             [self, portfolio_id, revision, started, session](const AnalyticsResult& r) {
+                                 if (self)
+                                     self->finish_history_replay(portfolio_id, revision, started, session.first,
+                                                                 session.second, r);
+                             });
+}
 
-            // INSERT OR REPLACE keyed by (portfolio, date): a re-run corrects
-            // existing rows in place. Non-finite values are never written.
-            auto& repo = PortfolioRepository::instance();
-            int written = 0;
-            for (int i = 0; i < dates.size(); ++i) {
-                const QString d = dates[i].toString();
-                // A day whose NAV or cost the replay could not establish (missing FX) is
-                // skipped — the snapshot row has no "unknown" value to store.
-                if (!navs[i].isDouble() || (have_costs && !costs[i].isDouble()))
-                    continue;
-                const double nav = navs[i].toDouble();
-                const double cost_basis = have_costs ? costs[i].toDouble() : 0.0;
-                const double pnl = nav - cost_basis;
-                const double pnl_pct = cost_basis > 0 ? (pnl / cost_basis) * 100.0 : 0.0;
-                if (repo.save_snapshot(portfolio_id, nav, cost_basis, pnl, pnl_pct, d).is_ok())
-                    ++written;
-            }
+void PortfolioService::finish_history_replay(const QString& portfolio_id, quint64 revision, const QString& started,
+                                             const QDate& last_close, const QDateTime& close_utc,
+                                             const AnalyticsResult& r) {
+    if (!history_running_.remove(portfolio_id))
+        return; // the portfolio was deleted meanwhile
+    if (ledger_revision_.value(portfolio_id) != revision) {
+        // The ledger changed while its earlier state was replayed: that answer is about another book.
+        replay_history(portfolio_id, /*force=*/true);
+        return;
+    }
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    auto failed = [this, &portfolio_id, &now](const QString& why) {
+        LOG_WARN("PortfolioSvc", QString("NAV history of %1 not rebuilt: %2").arg(portfolio_id, why.left(200)));
+        history_retry_at_[portfolio_id] = now.addSecs(pmd::kHistoryRetrySecs);
+        emit history_backfilled(portfolio_id, 0);
+    };
+    if (!r.success)
+        return failed(r.error);
+    for (const auto& w : r.data["warnings"].toArray())
+        LOG_INFO("PortfolioSvc", QString("NAV replay of %1: %2").arg(portfolio_id, w.toString().left(300)));
 
-            LOG_DEBUG("PortfolioSvc", QString("Replayed %1 historical snapshots for %2").arg(written).arg(portfolio_id));
-            self->invalidate_cache(portfolio_id);
-            emit self->history_backfilled(portfolio_id, written);
-        });
+    auto& repo = PortfolioRepository::instance();
+    auto stored = repo.get_snapshots(portfolio_id, /*days=*/0);
+    if (stored.is_err())
+        return failed(QString::fromStdString(stored.error()));
+    const portfolio::HistoryReplay replay = portfolio::history_replay_from_json(r.data);
+    const portfolio::HistoryPlan plan =
+        portfolio::plan_history(stored.value(), replay, history_state(portfolio_id), last_close);
+    if (auto w = repo.replace_snapshots(portfolio_id, plan.write, plan.remove); w.is_err())
+        return failed(QString::fromStdString(w.error()));
+
+    auto& st = history_state(portfolio_id);
+    st.replayed_at = started;
+    st.through = portfolio::history_through(last_close, close_utc, now, replay.examined_to);
+    st.unvalued = replay.unvalued;
+    st.off_market = replay.off_market;
+    if (!plan.leaves_outdated) {
+        st.edits.clear();
+        st.past.clear();
+    }
+    QStringList before, after;
+    for (const auto& s : st.splits)
+        before << s.key() + s.kind;
+    st.splits = replay.splits;
+    st.splits.removeIf([&st](const portfolio::SplitFinding& s) { return st.settled.contains(s.key()); });
+    st.market_splits = portfolio::market_splits_after(st.market_splits, replay);
+    for (const auto& s : st.splits)
+        after << s.key() + s.kind;
+    if (portfolio::history_due(st, last_close))
+        history_retry_at_[portfolio_id] = now.addSecs(pmd::kHistoryBarsRetrySecs);
+    else
+        history_retry_at_.remove(portfolio_id);
+    save_history_state(portfolio_id);
+
+    LOG_INFO("PortfolioSvc", QString("NAV history of %1 rebuilt: %2 day(s) written, %3 removed, %4 kept as stored")
+                                 .arg(portfolio_id)
+                                 .arg(plan.write.size())
+                                 .arg(plan.remove.size())
+                                 .arg(plan.not_rebuilt));
+    if (before != after)
+        emit split_findings_changed(portfolio_id);
+    emit history_backfilled(portfolio_id, static_cast<int>(plan.write.size() + plan.remove.size()));
 }
 
 } // namespace fincept::services

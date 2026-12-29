@@ -220,7 +220,8 @@ def run_engine(spec: Spec, params: Optional[Dict[str, Any]] = None, start: Optio
     if exc == 'ValueError' and (low.startswith('this strategy trades') or 'subscribes to no symbol' in low
                                 or 'start date' in low or 'parameter' in low):
         raise EngineInputError(msg)
-    raise EngineRunError(msg, 'ENGINE', res.get('traceback'))
+    # The host adds where to install a missing library to this code.
+    raise EngineRunError(msg, 'MISSING_PACKAGE' if 'No module named' in msg else 'ENGINE', res.get('traceback'))
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -474,7 +475,8 @@ def _engine_warnings(inner: Dict[str, Any], spec: Spec, req: Dict[str, Any]) -> 
     n_fill = int(inner.get('orders_filled') or 0)
     if n_sub == 0:
         add('NO_ORDERS', 'The strategy placed NO orders in this period: the flat equity line is not a result (its '
-                         'entry conditions never triggered, or it needs data this engine does not provide).')
+                         'entry conditions never triggered, the capital does not buy one whole share, or it needs data '
+                         'this engine does not provide).')
     elif n_fill == 0:
         add('NO_FILLS', f'The strategy placed {n_sub} order(s) but none filled: the equity line is not a result.')
     if inner.get('orders_rejected'):
@@ -718,10 +720,16 @@ def _run_progress(req: Dict[str, Any]):
     """on_bar for run_backtest: 'run' progress lines (rate-limited) + the host's cancel flag."""
     from base.progress import CancelToken, Progress
     token = CancelToken(req)
-    state = {'p': None, 'w': None}
+    state = {'p': None, 'w': None, 't': time.monotonic()}
 
     def on_bar(i, n, day, warming):
         token.check()
+        now = time.monotonic()
+        stall, state['t'] = now - state['t'], now
+        if stall > 5.0 and state['p'] is not None:
+            # A bar that had to download prices (a universe: several hundred symbols) says nothing about the pace
+            # of the others; counted, it made the next line promise an ETA of days.
+            state['p'].t0 += stall
         if warming:
             if state['w'] is None:
                 state['w'] = Progress('run', total=n, message=f'Warm-up: {n} bars')

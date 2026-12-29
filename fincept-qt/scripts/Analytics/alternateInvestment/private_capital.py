@@ -97,7 +97,7 @@ class PrivateEquityAnalyzer(AlternativeInvestmentBase):
             ))
 
         irr = self.math.irr(cf_for_irr)
-        metrics['irr'] = float(irr) if irr else None
+        metrics['irr'] = None if irr is None else float(irr)
 
         # MOIC (Multiple of Invested Capital)
         moic = self.math.moic(cf_for_irr)
@@ -552,21 +552,17 @@ class PrivateDebtAnalyzer(AlternativeInvestmentBase):
         if not self.coupon_rate or self.current_price == 0:
             return Decimal('0')
 
-        annual_coupon = self.principal_amount * self.coupon_rate if self.principal_amount else self.coupon_rate
-        return annual_coupon / self.current_price
+        return self.coupon_rate * Decimal('100') / self.current_price  # the price is per 100 of face
 
     def calculate_yield_to_maturity(self, current_price: Decimal = None) -> Optional[Decimal]:
         """
-        Calculate Yield to Maturity using approximation method
+        Calculate Yield to Maturity: one coupon a year, effective annual yield
         CFA Standard: YTM calculation for bonds
         """
         if not all([self.coupon_rate, self.maturity_date, self.principal_amount]):
             return None
 
         price = current_price or self.current_price
-
-        # Simple approximation for YTM
-        # YTM ≈ [Annual Coupon + (Face Value - Price) / Years to Maturity] / [(Face Value + Price) / 2]
 
         maturity = datetime.strptime(self.maturity_date, '%Y-%m-%d')
         years_to_maturity = (maturity - datetime.now()).days / 365.25
@@ -575,13 +571,7 @@ class PrivateDebtAnalyzer(AlternativeInvestmentBase):
             return self.coupon_rate
 
         face_value = Decimal('100')  # Assuming par value of 100
-        annual_coupon = self.coupon_rate * face_value
-
-        numerator = annual_coupon + (face_value - price) / Decimal(str(years_to_maturity))
-        denominator = (face_value + price) / Decimal('2')
-
-        ytm = numerator / denominator
-        return ytm
+        return self.math.redemption_yield(price, self.coupon_rate * face_value, face_value, years_to_maturity)
 
     def calculate_duration(self, ytm: Decimal = None) -> Dict[str, Decimal]:
         """
@@ -602,25 +592,9 @@ class PrivateDebtAnalyzer(AlternativeInvestmentBase):
         if years_to_maturity <= 0:
             return {}
 
-        # Simplified duration calculation for annual payments
-        coupon_rate = self.coupon_rate
-        periods = int(years_to_maturity)
-
-        # Macaulay Duration
-        pv_weighted_time = Decimal('0')
-        total_pv = Decimal('0')
-
-        for t in range(1, periods + 1):
-            if t < periods:
-                cash_flow = coupon_rate * Decimal('100')  # Coupon payment
-            else:
-                cash_flow = (coupon_rate * Decimal('100')) + Decimal('100')  # Coupon + Principal
-
-            pv = cash_flow / ((Decimal('1') + ytm) ** t)
-            pv_weighted_time += pv * Decimal(str(t))
-            total_pv += pv
-
-        macaulay_duration = pv_weighted_time / total_pv if total_pv > 0 else Decimal('0')
+        # Annual payments, counted back from the maturity date
+        macaulay_duration, _ = self.math.bond_duration(self.coupon_rate * Decimal('100'), Decimal('100'),
+                                                       years_to_maturity, ytm)
 
         # Modified Duration
         modified_duration = macaulay_duration / (Decimal('1') + ytm)

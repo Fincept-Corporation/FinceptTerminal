@@ -1,6 +1,7 @@
 // src/screens/portfolio/PortfolioStatusBar.cpp
 #include "screens/portfolio/PortfolioStatusBar.h"
 
+#include "core/i18n/MessageTexts.h"
 #include "screens/portfolio/PortfolioFormat.h"
 #include "ui/formatting/DateFormat.h"
 #include "ui/formatting/FormatWidgets.h"
@@ -165,6 +166,7 @@ void PortfolioStatusBar::render_summary_text() {
     render_notes();
 
     pnl_label_->setText(tr("P&L %1").arg(pfmt::approx_prefix(s) + pfmt::smoney(s.total_unrealized_pnl, ccy)));
+    pnl_label_->setToolTip(pfmt::cost_at_spot_line(s));
 }
 
 void PortfolioStatusBar::set_analytics_note(const QString& text, const QString& tooltip, bool warn) {
@@ -197,7 +199,10 @@ void PortfolioStatusBar::render_notes() {
         // Ledger notes (unmatched sells, missing trade FX) explain why realised figures may be partial.
         if (text.isEmpty())
             text = tr("%n LEDGER NOTE(S)", "", static_cast<int>(last_summary_->ledger_warnings.size()));
-        tip = last_summary_->ledger_warnings.mid(0, 12).join(QLatin1Char('\n')) +
+        QStringList ledger_notes = last_summary_->ledger_warnings.mid(0, 12);
+        for (QString& note : ledger_notes)
+            note = i18n::message_text(note);
+        tip = ledger_notes.join(QLatin1Char('\n')) +
               (analytics_tip_.isEmpty() ? QString() : QStringLiteral("\n\n") + analytics_tip_);
     }
     notes_label_->setText(text);

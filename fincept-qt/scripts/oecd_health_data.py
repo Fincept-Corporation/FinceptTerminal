@@ -45,7 +45,7 @@ HOSPITAL_INDICATORS = {
 _CODE = re.compile(r"[A-Za-z0-9_+]{1,20}")
 
 session = fc.http_session()
-session.headers.update({"User-Agent": "Mozilla/5.0 (FinceptTerminal; +https://fincept.in)"})
+session.headers.update({"User-Agent": "Mozilla/5.0 (FinceptTerminal; +https://finceptterminal.ai)"})
 
 
 def _code(value: str, what: str) -> str:

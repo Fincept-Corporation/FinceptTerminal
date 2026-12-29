@@ -103,6 +103,11 @@ IncomeView::IncomeView(QWidget* parent) : QWidget(parent) {
         if (has_data_ && pid == summary_.portfolio.id)
             render();
     });
+    // The rates of the payment dates may arrive after the payments were read.
+    connect(&svc, &services::PortfolioService::fx_history_loaded, this, [this]() {
+        if (has_data_)
+            reload();
+    });
     // Currency / number format changed: re-format the payments and summary already held.
     ui::formatting::on_format_changed(this, [this]() {
         if (has_data_)
@@ -284,8 +289,8 @@ void IncomeView::render() {
     tile("fwd")->set_tooltip_text(tr("Annual dividend rate reported for each holding × units held × today's FX. An "
                                      "estimate: rates change and special dividends are not included."));
     tile("yield")->set_value(forward_known > 0 && hv > 0 ? pfmt::upct(forward / hv * 100.0, 2) : pfmt::dash());
-    tile("yoc")->set_value(forward_known > 0 && summary_.total_cost_basis > 0
-                               ? pfmt::upct(forward / summary_.total_cost_basis * 100.0, 2)
+    tile("yoc")->set_value(forward_known > 0 && summary_.recorded_cost_basis > 0
+                               ? pfmt::upct(forward / summary_.recorded_cost_basis * 100.0, 2)
                                : pfmt::dash());
     tile("wht")->set_value(pfmt::money(withheld, base));
     tile("wht")->set_sub_label(tr("on recorded payments"));
@@ -334,7 +339,8 @@ void IncomeView::render() {
         const auto& h = *r.h;
         const double rate = r.info ? r.info->dividend_rate : portfolio::kAbsent;
         const double yld = r.info ? r.info->dividend_yield : portfolio::kAbsent;
-        const double yoc = std::isfinite(r.fwd) && h.cost_basis > 0 ? r.fwd / h.cost_basis * 100.0 : portfolio::kAbsent;
+        const double yoc = std::isfinite(r.fwd) && h.recorded_cost_basis > 0 ? r.fwd / h.recorded_cost_basis * 100.0
+                                                                             : portfolio::kAbsent;
         holdings_table_->setItem(i, 0, inc_text(h.symbol, QColor(ui::colors::CYAN())));
         const double rec12 = ttm_by_sym.value(h.symbol, 0.0);
         holdings_table_->setItem(i, 1, inc_num(pfmt::money(rec12, base), rec12));

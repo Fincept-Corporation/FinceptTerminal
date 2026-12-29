@@ -10,10 +10,10 @@
 
 #include "core/logging/Logger.h"
 #include "network/websocket/WebSocketClient.h"
-#include "trading/instruments/InstrumentService.h"
 
 #include <QByteArray>
 #include <QDateTime>
+#include <QHash>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
@@ -38,22 +38,6 @@ static void log_icici_stream_state(const void* stream, bool up) {
 }
 
 namespace {
-
-// Breeze stock-token exchange prefix. The same number appears in inbound ticks'
-// data[0] ("<exch>.<type>!<token>").
-int breeze_exch_code(const QString& exchange) {
-    const QString ex = exchange.toUpper();
-    if (ex == "BSE")
-        return 1;
-    if (ex == "BFO")
-        return 8;
-    if (ex == "MCX")
-        return 13;
-    if (ex == "NDX")
-        return 6;
-    // NSE cash + NFO derivatives share segment 4.
-    return 4;
-}
 
 // Breeze tick list values arrive as JSON numbers OR numeric strings.
 double jval(const QJsonValue& v) {
@@ -102,11 +86,8 @@ void IciciDirectWebSocket::open() {
 void IciciDirectWebSocket::close() {
     stop_health_check();
     sio_connected_ = false;
-    if (ws_->is_connected()) {
-        if (!subscribed_tokens_.isEmpty())
-            send_leave(QVector<qint64>(subscribed_tokens_.begin(), subscribed_tokens_.end()));
+    if (ws_->is_connected())
         ws_->send(QStringLiteral("41")); // Socket.IO disconnect
-    }
     ws_->disconnect();
 }
 
@@ -118,35 +99,28 @@ bool IciciDirectWebSocket::is_connected() const {
 // Subscription
 // ─────────────────────────────────────────────────────────────────────────────
 
-void IciciDirectWebSocket::subscribe(const QVector<qint64>& tokens) {
-    QVector<qint64> new_tokens;
-    for (qint64 t : tokens) {
-        if (!subscribed_tokens_.contains(t)) {
-            subscribed_tokens_.insert(t);
-            new_tokens.append(t);
-        }
-    }
-    if (!new_tokens.isEmpty() && sio_connected_)
-        send_join(new_tokens);
+QString IciciDirectWebSocket::feed_key(const Instrument& inst) const {
+    // Breeze exchange codes, as in the official client. NSE shares and derivatives share one.
+    static const QHash<QString, int> kExchanges{{QStringLiteral("NSE"), 4},       {QStringLiteral("NSE_INDEX"), 4},
+                                                {QStringLiteral("NFO"), 4},       {QStringLiteral("BSE"), 1},
+                                                {QStringLiteral("BSE_INDEX"), 1}, {QStringLiteral("BFO"), 8},
+                                                {QStringLiteral("MCX"), 6},       {QStringLiteral("CDS"), 13}};
+    const int code = kExchanges.value(inst.exchange.toUpper(), 0);
+    // An index goes by its name ("4.1!NIFTY 50"), which the list has as its token.
+    const QString id = inst.broker_token.isEmpty() ? numeric_id(inst) : inst.broker_token;
+    return code == 0 || id.isEmpty() ? QString() : QStringLiteral("%1.1!%2").arg(code).arg(id);
 }
 
-void IciciDirectWebSocket::unsubscribe() {
-    if (subscribed_tokens_.isEmpty())
-        return;
-    if (sio_connected_)
-        send_leave(QVector<qint64>(subscribed_tokens_.begin(), subscribed_tokens_.end()));
-    subscribed_tokens_.clear();
-    clear_tick_cache();
-}
-
-void IciciDirectWebSocket::unsubscribe(const QVector<qint64>& tokens) {
-    QVector<qint64> to_remove;
-    for (qint64 t : tokens) {
-        if (subscribed_tokens_.remove(t))
-            to_remove.append(t);
+void IciciDirectWebSocket::send_feed_request(const QStringList& feed_keys, bool subscribe) {
+    QJsonArray tokens;
+    for (const QString& key : feed_keys) {
+        tokens.append(key);
+        tokens.append(QString(key).replace(QLatin1String(".1!"), QLatin1String(".2!"))); // its order book
     }
-    if (!to_remove.isEmpty() && sio_connected_)
-        send_leave(to_remove);
+    const QJsonArray event{subscribe ? QStringLiteral("join") : QStringLiteral("leave"), tokens};
+    ws_->send(QStringLiteral("42") + QString::fromUtf8(QJsonDocument(event).toJson(QJsonDocument::Compact)));
+    LOG_DEBUG(TAG_ICICI_WS,
+              QString("%1 %2 tokens").arg(subscribe ? "Subscribed" : "Unsubscribed").arg(feed_keys.size()));
 }
 
 void IciciDirectWebSocket::on_data_stall() {
@@ -154,39 +128,6 @@ void IciciDirectWebSocket::on_data_stall() {
     sio_connected_ = false;
     ws_->disconnect();
     open();
-}
-
-QString IciciDirectWebSocket::stock_token_for(qint64 token) const {
-    QString exchange = QStringLiteral("NSE");
-    auto inst = InstrumentService::instance().find_by_token(static_cast<quint32>(token), "icicidirect");
-    if (inst.has_value()) {
-        const QString& ex = inst->brexchange.isEmpty() ? inst->exchange : inst->brexchange;
-        if (!ex.isEmpty())
-            exchange = ex;
-    }
-    // ".1" selects the quotes feed (".2" would be market depth).
-    return QStringLiteral("%1.1!%2").arg(breeze_exch_code(exchange)).arg(token);
-}
-
-void IciciDirectWebSocket::send_join(const QVector<qint64>& tokens) {
-    if (tokens.isEmpty())
-        return;
-    QJsonArray toks;
-    for (qint64 t : tokens)
-        toks.append(stock_token_for(t));
-    const QJsonArray event{QStringLiteral("join"), toks};
-    ws_->send(QStringLiteral("42") + QString::fromUtf8(QJsonDocument(event).toJson(QJsonDocument::Compact)));
-    LOG_DEBUG(TAG_ICICI_WS, QString("Subscribed %1 tokens").arg(tokens.size()));
-}
-
-void IciciDirectWebSocket::send_leave(const QVector<qint64>& tokens) {
-    if (tokens.isEmpty())
-        return;
-    QJsonArray toks;
-    for (qint64 t : tokens)
-        toks.append(stock_token_for(t));
-    const QJsonArray event{QStringLiteral("leave"), toks};
-    ws_->send(QStringLiteral("42") + QString::fromUtf8(QJsonDocument(event).toJson(QJsonDocument::Compact)));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -233,9 +174,8 @@ void IciciDirectWebSocket::handle_engineio(const QString& packet) {
                     LOG_DEBUG(TAG_ICICI_WS, "Socket.IO connected");
                     sio_connected_ = true;
                     log_icici_stream_state(this, true);
+                    resubscribe_all();
                     emit connected();
-                    if (!subscribed_tokens_.isEmpty())
-                        send_join(QVector<qint64>(subscribed_tokens_.begin(), subscribed_tokens_.end()));
                     break;
                 case '1': // DISCONNECT
                     LOG_WARN(TAG_ICICI_WS, "Socket.IO disconnected");
@@ -287,47 +227,101 @@ void IciciDirectWebSocket::handle_tick(const QJsonArray& data) {
         return;
     note_tick();
 
-    // data[0] = "<exch>.<type>!<token>"
-    const QString tok_str = data.at(0).toString();
-    const int bang = tok_str.indexOf('!');
-    const qint64 token = bang >= 0 ? tok_str.mid(bang + 1).toLongLong() : 0;
-
-    QString symbol = tok_str;
-    auto inst = InstrumentService::instance().find_by_token(static_cast<quint32>(token), "icicidirect");
-    if (inst.has_value())
-        symbol = inst->symbol;
+    // data[0] = "<exch>.<1 = quotes, 2 = order book>!<token>"
+    QString key = data.at(0).toString();
+    const bool is_book = key.contains(QLatin1String(".2!"));
+    if (is_book)
+        key.replace(QLatin1String(".2!"), QLatin1String(".1!"));
+    const auto inst = listing(key);
+    if (!inst)
+        return;
+    if (is_book) { // [token, time, levels]
+        handle_book(key, *inst, data.at(2).toArray());
+        return;
+    }
 
     const int n = data.size();
     BrokerQuote q;
-    q.symbol = symbol;
-    q.open = jval(data.at(1));
-    q.ltp = jval(data.at(2));
-    q.high = jval(data.at(3));
-    q.low = jval(data.at(4));
-    q.bid = jval(data.at(6));
-    q.bid_size = jval(data.at(7));
-    q.ask = jval(data.at(8));
-    q.ask_size = jval(data.at(9));
-
-    // NSE/BSE cash = 21 fields (ttq@12, close@20); F&O = 23 fields (OI@12,
-    // CHNGOI@13, ttq@14, close@22).
-    if (n >= 23) {
-        q.oi = static_cast<qint64>(jval(data.at(12)));
-        q.volume = jval(data.at(14));
-        q.close = jval(data.at(22));
-    } else if (n >= 21) {
-        q.volume = jval(data.at(12));
-        q.close = jval(data.at(20));
+    q.symbol = inst->symbol;
+    q.exchange = inst->exchange;
+    double trade_time_s = 0.0;
+    if (n > 22 && data.at(22).isArray()) {
+        // Commodity layout: the levels follow in the same list, quantity before price.
+        q.volume = jval(data.at(4));
+        q.ltp = jval(data.at(5));
+        trade_time_s = jval(data.at(7));
+        q.close = jval(data.at(12));
+        q.open = jval(data.at(13));
+        q.high = jval(data.at(14));
+        q.low = jval(data.at(15));
+        q.oi = static_cast<qint64>(jval(data.at(17)));
+        const QJsonArray best = data.at(22).toArray();
+        q.bid_size = jval(best.at(0));
+        q.bid = jval(best.at(1));
+        q.ask_size = jval(best.at(4));
+        q.ask = jval(best.at(5));
+        QJsonArray rows;
+        for (int i = 22; i < n; ++i) {
+            const QJsonArray r = data.at(i).toArray();
+            rows.append(QJsonArray{r.at(1), r.at(0), r.at(2), r.at(3), r.at(5), r.at(4), r.at(6), r.at(7)});
+        }
+        handle_book(key, *inst, rows);
+    } else {
+        q.open = jval(data.at(1));
+        q.ltp = jval(data.at(2));
+        q.high = jval(data.at(3));
+        q.low = jval(data.at(4));
+        q.bid = jval(data.at(6));
+        q.bid_size = jval(data.at(7));
+        q.ask = jval(data.at(8));
+        q.ask_size = jval(data.at(9));
+        // Shares have 21 fields (volume@12, time@19, close@20), contracts 23 (OI@12,
+        // its change@13, volume@14, time@21, close@22).
+        if (n >= 23) {
+            q.oi = static_cast<qint64>(jval(data.at(12)));
+            q.volume = jval(data.at(14));
+            trade_time_s = jval(data.at(21));
+            q.close = jval(data.at(22));
+        } else if (n >= 21) {
+            q.volume = jval(data.at(12));
+            trade_time_s = jval(data.at(19));
+            q.close = jval(data.at(20));
+        }
     }
-
-    if (q.close > 0) {
-        q.change = q.ltp - q.close;
-        q.change_pct = (q.ltp - q.close) / q.close * 100.0;
-    }
-    q.timestamp = QDateTime::currentMSecsSinceEpoch();
+    q.timestamp = trade_time_s > 0.0 ? static_cast<qint64>(trade_time_s) * 1000 : QDateTime::currentMSecsSinceEpoch();
 
     // Partial frames omit unchanged fields → preserve via merge_tick.
-    emit tick_received(merge_tick(QString::number(token), q));
+    const BrokerQuote merged = merge_tick(key, q);
+    if (merged.ltp > 0.0)
+        emit tick_received(merged);
+}
+
+void IciciDirectWebSocket::handle_book(const QString& key, const Listing& inst, const QJsonArray& rows) {
+    // One row per level: buy price and quantity, then the sell side. BSE shares leave out
+    // the order counts, NSE and MCX add a flag after them.
+    const QString exch = key.section(QLatin1Char('.'), 0, 0);
+    const bool has_orders = exch != QLatin1String("1");
+    const int sell = exch == QLatin1String("1") ? 2 : exch == QLatin1String("8") ? 3 : 4;
+
+    MarketDepth depth;
+    depth.symbol = inst.symbol;
+    depth.exchange = inst.exchange;
+    for (const QJsonValue& v : rows) {
+        const QJsonArray row = v.toArray();
+        const auto level = [&row, has_orders](int at) {
+            DepthLevel lvl;
+            lvl.price = jval(row.at(at));
+            lvl.quantity = static_cast<int>(jval(row.at(at + 1)));
+            lvl.orders = has_orders ? static_cast<int>(jval(row.at(at + 2))) : 0;
+            return lvl;
+        };
+        if (const DepthLevel bid = level(0); bid.price > 0.0 && depth.bids.size() < 5)
+            depth.bids.append(bid);
+        if (const DepthLevel ask = level(sell); ask.price > 0.0 && depth.asks.size() < 5)
+            depth.asks.append(ask);
+    }
+    if (!depth.bids.isEmpty() || !depth.asks.isEmpty())
+        emit depth_received(depth);
 }
 
 } // namespace fincept::trading

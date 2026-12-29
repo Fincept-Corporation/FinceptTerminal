@@ -25,8 +25,8 @@ QStringList default_categories() {
 
 // The region codes the News screen's region filter understands.
 QStringList default_regions() {
-    return {"GLOBAL", "US", "UK",    "EU",   "ASIA",   "CHINA", "JAPAN", "KOREA",
-            "INDIA",  "SEA", "ANZ",  "LATAM", "MENA", "AFRICA", "CIS"};
+    return {"GLOBAL", "US",    "CANADA", "UK",  "EU",    "ASIA", "CHINA",  "JAPAN",
+            "KOREA",  "INDIA", "SEA",    "ANZ", "LATAM", "MENA", "AFRICA", "CIS"};
 }
 
 } // anonymous namespace

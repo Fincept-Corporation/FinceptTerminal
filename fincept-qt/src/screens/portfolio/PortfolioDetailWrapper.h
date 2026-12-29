@@ -1,7 +1,9 @@
 // src/screens/portfolio/PortfolioDetailWrapper.h
 #pragma once
 #include "screens/portfolio/PortfolioTypes.h"
+#include "services/markets/MarketDataTypes.h"
 
+#include <QHash>
 #include <QLabel>
 #include <QPushButton>
 #include <QStackedWidget>
@@ -22,6 +24,8 @@ class PortfolioDetailWrapper : public QWidget {
     void update_metrics(const portfolio::ComputedMetrics& metrics);
     /// Market analytics (correlation matrix + per-holding ex-ante risk).
     void update_analytics(const portfolio::MarketAnalytics& analytics);
+    /// The fundamentals the positions table shows, by symbol.
+    void update_info(const QHash<QString, services::InfoData>& info);
     /// Pre-select the Optimization view's "Target Return" method at
     /// @p annual_return (a fraction, e.g. 0.08). Creates the view if needed.
     void set_optimization_target(double annual_return);
@@ -61,6 +65,7 @@ class PortfolioDetailWrapper : public QWidget {
     QString current_currency_;
     QVector<portfolio::PortfolioSnapshot> current_snapshots_;
     portfolio::MarketAnalytics current_analytics_; // correlation keyed "SYM_A|SYM_B"
+    QHash<QString, services::InfoData> current_info_;
 };
 
 } // namespace fincept::screens

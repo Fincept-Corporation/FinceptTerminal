@@ -346,8 +346,14 @@ void FinceptInternalAdapter::fetch_user_activity(int) {
     emit_demo_unavailable(QStringLiteral("fetch_user_activity"));
 }
 
-void FinceptInternalAdapter::place_order(const OrderRequest& /*req*/) {
-    emit_demo_unavailable(QStringLiteral("place_order"));
+void FinceptInternalAdapter::send_order(const OrderRequest& /*req*/) {
+    OrderResult refused;
+    refused.error_message = tr("Trading is not available on this exchange yet — order not sent");
+    finish_order(refused);
+}
+
+void FinceptInternalAdapter::find_order(const PendingOrder& /*order*/, std::function<void(const OrderLookup&)> done) {
+    done({}); // no order ever leaves, so there is none to ask for
 }
 
 void FinceptInternalAdapter::cancel_order(const QString& order_id) {

@@ -1,5 +1,6 @@
 #include "screens/node_editor/properties/NodePropertiesPanel.h"
 
+#include "screens/node_editor/NodeTexts.h"
 #include "screens/node_editor/properties/ParameterWidgets.h"
 #include "services/workflow/WorkflowExecutor.h"
 #include "ui/theme/Theme.h"
@@ -165,7 +166,7 @@ void NodePropertiesPanel::build_editor(const NodeDef& node, const NodeTypeDef& t
     editor_layout_->insertWidget(pos++, name_section);
 
     // ── Type info ──────────────────────────────────────────────────
-    auto* type_label = new QLabel(QString("%1  |  %2").arg(type_def.category, type_def.type_id));
+    auto* type_label = new QLabel(QString("%1  |  %2").arg(node_category_text(type_def.category), type_def.type_id));
     type_label->setStyleSheet(QString("color: %1; font-size: " + fincept::ui::fonts::px(-4) + "px; padding: 0 0 6px 0;")
                                   .arg(ui::colors::TEXT_TERTIARY()));
     editor_layout_->insertWidget(pos++, type_label);

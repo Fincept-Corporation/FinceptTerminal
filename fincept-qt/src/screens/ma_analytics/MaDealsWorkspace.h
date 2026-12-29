@@ -41,6 +41,7 @@ class LoadingSkeleton;
 
 namespace fincept::screens {
 
+class DealPricesView;
 class MaDealsModel;
 class MaDealsProxy;
 
@@ -63,6 +64,8 @@ class MaDealsWorkspace : public QObject {
     void update_deal_buttons();
     /// The info line and which of table / loading skeleton / empty state shows.
     void update_deals_info();
+    /// The rows on show, for the prices paid.
+    void feed_prices();
     /// The deals empty state: "nothing yet" (ADD DEAL / SCAN SEC FILINGS) or a load failure (RELOAD).
     void set_deals_empty(bool failed, const QString& message);
     /// Bring the Filings sub-tab forward (from the deals empty state).
@@ -118,6 +121,8 @@ class MaDealsWorkspace : public QObject {
     QPushButton* verify_btn_ = nullptr;
     QPushButton* delete_btn_ = nullptr;
     QPushButton* export_btn_ = nullptr;
+    QPushButton* prices_btn_ = nullptr; ///< the prices paid in place of the table
+    DealPricesView* prices_view_ = nullptr;
 
     // Filings page
     QPointer<QWidget> filings_page_;

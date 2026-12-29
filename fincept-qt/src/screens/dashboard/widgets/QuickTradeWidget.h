@@ -12,9 +12,10 @@ namespace fincept::screens::widgets {
 
 /// Quick Trade Widget — symbol lookup + order estimate.
 /// Fetches live quote via yfinance on symbol search.
-/// The OPEN BUY / SELL TICKET button hands off to the Equity Trading order
-/// ticket (`equity.open_order_ticket`), which owns account selection,
-/// paper/live routing and the confirmation; this tile never places an order.
+/// The OPEN BUY / SELL TICKET button hands symbol, side, quantity, order type
+/// and limit price to the Equity Trading order ticket
+/// (`equity.open_order_ticket`), which owns account selection, paper/live
+/// routing and the confirmation; this tile never places an order.
 ///
 /// The LOOKUP action re-subscribes to `market:quote:<sym>` on the DataHub;
 /// push updates keep the price/change labels live without polling.
@@ -41,7 +42,7 @@ class QuickTradeWidget : public BaseWidget {
     void lookup_symbol();
     void on_side_changed(int idx);
     void submit_order();
-    /// EST. TOTAL = qty x (limit/stop price when one is entered, else last).
+    /// EST. TOTAL = qty x (limit price when one is entered, else last).
     void update_estimate();
 
     /// Render the current_symbol_ quote card from a QuoteData snapshot.
@@ -62,13 +63,15 @@ class QuickTradeWidget : public BaseWidget {
 
     // Order form
     QComboBox* side_combo_ = nullptr; // BUY / SELL
-    QComboBox* order_type_ = nullptr; // MARKET / LIMIT / STOP
+    QComboBox* order_type_ = nullptr; // MARKET / LIMIT
     QLineEdit* qty_input_ = nullptr;
-    QLineEdit* price_input_ = nullptr; // for LIMIT/STOP
+    QLineEdit* price_input_ = nullptr; // for LIMIT
     QLabel* est_total_ = nullptr;
     QPushButton* submit_btn_ = nullptr;
 
     double current_price_ = 0;
+    bool price_is_saved_ = false; ///< current_price_ is an old one: the source could not be asked (QuoteData::stale)
+    QString currency_;            ///< of current_price_, as quoted ("GBp" = pence); empty = not known
     QString current_symbol_;
 
     // Widgets needing theme-aware restyling

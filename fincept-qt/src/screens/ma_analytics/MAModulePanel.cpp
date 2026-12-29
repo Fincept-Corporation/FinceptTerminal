@@ -1,22 +1,25 @@
 // src/screens/ma_analytics/MAModulePanel.cpp
 #include "screens/ma_analytics/MAModulePanel.h"
+
+#include "core/i18n/CatalogTexts.h"
+#include "core/logging/Logger.h"
 #include "screens/ma_analytics/MaDealGrid.h"
+#include "screens/ma_analytics/MaDealInsightViews.h"
 #include "screens/ma_analytics/MaFootballField.h"
 #include "screens/ma_analytics/MaResultFormat.h"
-
-#include "core/logging/Logger.h"
 #include "services/ma_analytics/MAAnalyticsService.h"
 #include "storage/cache/CacheManager.h"
 #include "ui/charts/BarChart.h"
-#include "ui/formatting/FormatWidgets.h"
 #include "ui/charts/Gauge.h"
 #include "ui/charts/RangeBar.h"
+#include "ui/formatting/FormatWidgets.h"
+#include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
 #include "ui/widgets/AutoLoadPane.h"
 #include "ui/widgets/AutoLoadPolicy.h"
-#include "ui/widgets/InputMemory.h"
 #include "ui/widgets/EmptyState.h"
+#include "ui/widgets/InputMemory.h"
 #include "ui/widgets/ResultLayout.h"
 #include "ui/widgets/ResultView.h"
 #include "ui/widgets/SensitivityTable.h"
@@ -188,7 +191,7 @@ void MAModulePanel::build_ui() {
     header_bar_->setMinimumHeight(36);
     auto* hhl = new QHBoxLayout(header_bar_);
     hhl->setContentsMargins(16, 0, 16, 0);
-    header_title_ = new QLabel(module_.label.toUpper(), header_bar_);
+    header_title_ = new QLabel(i18n::catalog_text(module_.label).toUpper(), header_bar_);
     hhl->addWidget(header_title_);
 
     auto* div = new QWidget(header_bar_);
@@ -196,7 +199,7 @@ void MAModulePanel::build_ui() {
     div->setObjectName("maPanelDivider");
     hhl->addWidget(div);
 
-    header_category_ = new QLabel(module_.category.toUpper(), header_bar_);
+    header_category_ = new QLabel(i18n::catalog_text(module_.category).toUpper(), header_bar_);
     hhl->addWidget(header_category_);
     hhl->addStretch();
 
@@ -350,6 +353,24 @@ bool ma_panel_no_auto(const QString& context) {
 
 } // namespace
 
+QStringList MAModulePanel::input_sources(const QString& context) {
+    static const QStringList kDeal = {QStringLiteral("accretion_dilution")};
+    static const QStringList kLbo = {QStringLiteral("lbo_returns"), QStringLiteral("lbo_model")};
+    static const QHash<QString, QStringList> kFrom = {
+        {QStringLiteral("pro_forma"), kDeal},
+        {QStringLiteral("synergy_dcf"), kDeal},
+        {QStringLiteral("sources_uses"), kDeal},
+        {QStringLiteral("contribution"), kDeal},
+        {QStringLiteral("earnout"), kDeal},
+        {QStringLiteral("lbo_model"), {QStringLiteral("lbo_returns")}},
+        {QStringLiteral("lbo_debt_schedule"), kLbo},
+        {QStringLiteral("lbo_sensitivity"), kLbo},
+        {QStringLiteral("startup_comprehensive"),
+         {QStringLiteral("berkus"), QStringLiteral("scorecard"), QStringLiteral("vc_method"),
+          QStringLiteral("first_chicago"), QStringLiteral("risk_factor")}}};
+    return kFrom.value(context);
+}
+
 void MAModulePanel::ensure_result_view() {
     if (pane_ || !results_layout_)
         return;
@@ -386,7 +407,9 @@ void MAModulePanel::ensure_result_view() {
             [this]() { emit open_module_requested(static_cast<int>(ModuleId::Deals)); });
     pane_->set_content(content);
 
-    pane_->set_cache_key(QStringLiteral("ma_analytics/") + module_.key);
+    // "v2": a remembered calculation is never refreshed by itself, so figures of the earlier formulas (pro forma EPS,
+    // synergies valued as pure profit) would otherwise stay on screen for the 30 days they are kept.
+    pane_->set_cache_key(QStringLiteral("ma_analytics/v2/") + module_.key);
     pane_->set_auto_delay(300); // sub-tabs are flicked through
     // Deterministic local calculations: a remembered result whose inputs match (set_signature, from
     // the sub-tab's InputMemory) needs no re-run; changed inputs show "Inputs changed — RUN AGAIN".
@@ -481,6 +504,19 @@ void MAModulePanel::add_context_widgets(const QString& context, const QJsonObjec
         return;
     }
 
+    if (context == QLatin1String("lbo_model")) {
+        const auto bridge = fincept::services::ma::lbo_bridge(payload);
+        if (!bridge.ok)
+            return; // the result's own figures stand alone
+        auto* view = new LboBridgeView;
+        view->set_bridge(bridge, intrinsic);
+        shown_charts_.append({tr("Where the gain comes from"), view});
+        result_view_->add_custom_widget(ui::ResultView::make_card(
+            tr("Where the gain comes from"), view,
+            tr("EBITDA growth at the multiple paid, the change of the multiple on the EBITDA sold, net debt repaid")));
+        return;
+    }
+
     if (context == QLatin1String("contribution")) {
         // Each side's share of the combined company vs the ownership it gets.
         const QList<QPair<const char*, QString>> parts = {{"ownership", tr("Ownership")},
@@ -492,8 +528,8 @@ void MAModulePanel::add_context_widgets(const QString& context, const QJsonObjec
         QVector<double> acq, tgt;
         for (const auto& part : parts) {
             const QJsonObject o = payload.value(QLatin1String(part.first)).toObject();
-            if (o.isEmpty())
-                continue;
+            if (!std::isfinite(ma_num(o, "acquirer_pct")) || !std::isfinite(ma_num(o, "target_pct")))
+                continue; // not given for both companies: the result's notes say so
             cats << part.second;
             acq << ma_num(o, "acquirer_pct");
             tgt << ma_num(o, "target_pct");
@@ -774,15 +810,19 @@ void MAModulePanel::on_input_required(const QString& context, const QString& mes
     if (!owns_context(context))
         return;
     const bool shown = pane_ && pane_->view() == context;
+    // Outline the inputs it asked for; the cursor goes there only when it is the sub-tab on screen.
+    int page = -1;
+    flag_inputs(context, missing_inputs, /*focus=*/shown, &page);
+    QString text = message;
+    if (page >= 0 && context_of_tab(page) != context) // the deal of the Pro Forma is entered on the Accretion tab
+        text += QLatin1Char(' ') + tr("The input is on the %1 tab.").arg(tab_title(page));
     if (pane_)
-        pane_->fail(run_ids_.value(context), message, tr("Check the inputs"));
-    // Outline the inputs it asked for; take the user there only when it is the sub-tab on screen.
-    flag_inputs(context, missing_inputs, /*focus=*/shown);
+        pane_->fail(run_ids_.value(context), text, tr("Check the inputs"));
     if (shown)
         status_label_->setText(tr("Input needed"));
 }
 
-int MAModulePanel::flag_inputs(const QString& context, const QStringList& keys, bool focus) {
+int MAModulePanel::flag_inputs(const QString& context, const QStringList& keys, bool focus, int* page_index) {
     // Script parameter -> the panel input that supplies it.
     static const QHash<QString, QHash<QString, QString>> kInputOf = {
         {QStringLiteral("monte_carlo"),
@@ -799,10 +839,18 @@ int MAModulePanel::flag_inputs(const QString& context, const QStringList& keys, 
           {QStringLiteral("acquirer_shares"), QStringLiteral("acq_shares")},
           {QStringLiteral("target_net_income"), QStringLiteral("tgt_net_income")},
           {QStringLiteral("deal_value"), QStringLiteral("deal_value")},
-          {QStringLiteral("cash_pct"), QStringLiteral("cash_pct")}}},
+          {QStringLiteral("cash_pct"), QStringLiteral("cash_pct")},
+          {QStringLiteral("acquirer_ebitda"), QStringLiteral("acq_ebitda")},
+          {QStringLiteral("target_ebitda"), QStringLiteral("tgt_ebitda")}}},
+        {QStringLiteral("contribution"), {{QStringLiteral("target_ebitda"), QStringLiteral("tgt_ebitda")}}},
+        {QStringLiteral("synergy_dcf"),
+         {{QStringLiteral("target_revenue"), QStringLiteral("tgt_revenue")},
+          {QStringLiteral("revenue_synergy_margin"), QStringLiteral("rev_synergy_margin")}}},
         {QStringLiteral("collar"), {{QStringLiteral("target_shares"), QStringLiteral("collar_tgt_shares")}}},
     };
-    const QHash<QString, QString> map = kInputOf.value(context);
+    // The pro forma runs the deal of the Accretion/Dilution tab.
+    const QHash<QString, QString> map =
+        kInputOf.value(context == QLatin1String("pro_forma") ? QStringLiteral("accretion_dilution") : context);
     int found = 0;
     QWidget* first = nullptr;
     for (const QString& key : keys) {
@@ -831,16 +879,15 @@ int MAModulePanel::flag_inputs(const QString& context, const QStringList& keys, 
             QObject::disconnect(*conn);
         });
     }
-    if (focus && first && sub_tabs_) {
-        for (int i = 0; i < sub_tabs_->count(); ++i) {
-            QWidget* page = sub_tabs_->widget(i);
-            if (page && page->isAncestorOf(first)) {
-                sub_tabs_->setCurrentIndex(i);
-                break;
-            }
-        }
+    int index = -1;
+    for (int i = 0; first && sub_tabs_ && i < sub_tabs_->count(); ++i)
+        if (sub_tabs_->widget(i) && sub_tabs_->widget(i)->isAncestorOf(first))
+            index = i;
+    if (page_index)
+        *page_index = index;
+    // Never switches the tab: opening a sub-tab runs its analysis, which would throw the user off it again.
+    if (focus && first && sub_tabs_ && index == sub_tabs_->currentIndex())
         first->setFocus(Qt::OtherFocusReason);
-    }
     return found;
 }
 
@@ -905,6 +952,11 @@ void MAModulePanel::select_view() {
     const bool manual = ma_panel_no_auto(context);
     if (manual)
         configure_preview(context);
+    // The sub-tabs this analysis also reads must be built before its inputs are compared with a remembered result's.
+    const QStringList sources = input_sources(context);
+    for (int i = 0; i < sub_tabs_->count(); ++i)
+        if (sources.contains(context_of_tab(i)))
+            build_sub_tab(sub_tabs_->widget(i));
     pane_->set_loading_text(tr("Computing %1…").arg(tab_title(index)));
     // Before the switch (it decides at once whether the view runs): market data ages, a calculation
     // with the same inputs does not.
@@ -923,6 +975,9 @@ QString MAModulePanel::signature_of(const QString& context) const {
     QString sig;
     if (ui::InputMemory* mem = memories_.value(context))
         sig = mem->signature();
+    for (const QString& source : input_sources(context))
+        if (ui::InputMemory* mem = memories_.value(source))
+            sig += QLatin1Char('|') + mem->signature();
     // The Comparison deal grid sits above the sub-tabs: every Comparison result depends on it.
     if (module_.id == services::ma::ModuleId::Comparison && module_memory_)
         sig += QLatin1Char('|') + module_memory_->signature();
@@ -967,6 +1022,7 @@ void MAModulePanel::remember_run(const QString& context, const QJsonObject& payl
         return;
     QJsonObject keep = ma_fmt::ma_flatten_result(payload);
     keep.insert(QStringLiteral("_as_of"), QDateTime::currentDateTime().toString(Qt::ISODate));
+    keep.insert(QStringLiteral("_currency"), ui::formatting::display_currency()); // its amounts are entered in it
     last_runs_.insert(context, keep);
     // Kept 30 days so the football field still has it after a restart.
     fincept::CacheManager::instance().put(QStringLiteral("ma_analytics:last_run:") + context,
@@ -1013,8 +1069,9 @@ void MAModulePanel::attach_memory(QWidget* page) {
     mem->restore();
     memories_.insert(context, mem);
     connect(mem, &ui::InputMemory::changed, this, [this, context]() {
-        if (pane_ && pane_->view() == context)
-            pane_->set_signature(signature_of(context));
+        const QString view = pane_ ? pane_->view() : QString();
+        if (!view.isEmpty() && (view == context || input_sources(view).contains(context)))
+            pane_->set_signature(signature_of(view));
     });
 }
 
@@ -1093,7 +1150,7 @@ void MAModulePanel::add_lazy_sub_tab(const char* source_label, std::function<voi
         build(page); // the tab on show when the module opens
         return;
     }
-    pending_sub_tabs_.insert(page, std::move(build));
+    pending_sub_tabs_.emplace(page, std::move(build));
     if (!lazy_tabs_wired_) {
         lazy_tabs_wired_ = true;
         connect(sub_tabs_, &QTabWidget::currentChanged, this,
@@ -1131,7 +1188,10 @@ void MAModulePanel::changeEvent(QEvent* event) {
 }
 
 void MAModulePanel::retranslateUi() {
-    // Header label/category come from module_ (data) — not translated here.
+    if (header_title_)
+        header_title_->setText(i18n::catalog_text(module_.label).toUpper());
+    if (header_category_)
+        header_category_->setText(i18n::catalog_text(module_.category).toUpper());
     // Re-apply sub-tab labels from their recorded source strings.
     if (sub_tabs_) {
         for (const auto& pair : sub_tab_sources_) {

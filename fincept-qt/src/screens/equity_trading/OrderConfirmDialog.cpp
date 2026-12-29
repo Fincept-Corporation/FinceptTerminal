@@ -6,6 +6,9 @@
 #include "trading/AccountManager.h"
 #include "trading/BrokerInterface.h"
 #include "trading/BrokerRegistry.h"
+#include "trading/ExitPlans.h"
+#include "trading/TradeSizing.h"
+#include "trading/UnifiedTrading.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
 
@@ -175,15 +178,31 @@ OrderConfirmDialog::OrderConfirmDialog(QWidget* parent, const UnifiedOrder& orde
     // previously invisible here even though it always reaches the broker.
     add_row(tr("Product"), QString::fromLatin1(trading::product_to_broker_str(order.product_type)));
     add_row(tr("Quantity"), equity::format_quantity(order.quantity));
+    if (is_live) {
+        const double most = trading::UnifiedTrading::largest_order(order.symbol, order.exchange);
+        if (const auto pieces = trading::order_pieces(order.quantity, most); pieces.size() > 1)
+            add_row(tr("Sent as"),
+                    tr("%1 orders: %2 takes at most %3 in one")
+                        .arg(pieces.size())
+                        .arg(order.exchange, equity::format_quantity(most)),
+                    ui::colors::WARNING());
+    }
     add_row(tr("Type"), type_str(order.order_type));
     if (needs_limit(order.order_type))
         add_row(tr("Limit price"), px(order.price));
     if (needs_trigger(order.order_type) || order.stop_price > 0)
         add_row(tr("Trigger"), px(order.stop_price));
     if (order.stop_loss > 0)
-        add_row(tr("Stop loss"), px(order.stop_loss), ui::colors::NEGATIVE());
+        add_row(tr("Stop loss"),
+                order.trail > 0 ? tr("%1, following the price at %2").arg(px(order.stop_loss), px(order.trail))
+                                : px(order.stop_loss),
+                ui::colors::NEGATIVE());
     if (order.take_profit > 0)
         add_row(tr("Take profit"), px(order.take_profit), ui::colors::POSITIVE());
+    if ((order.stop_loss > 0 || order.take_profit > 0) && !account_id_.isEmpty())
+        add_row(tr("How"), trading::ExitPlans::means_text(account_id_, order.product_type, order.stop_loss,
+                                                          order.take_profit, order.trail))
+            ->setWordWrap(true);
     add_row(tr("Validity"), order.validity.isEmpty() ? QStringLiteral("DAY") : order.validity);
     if (ref_price > 0)
         add_row(tr("Reference LTP"), px(ref_price));

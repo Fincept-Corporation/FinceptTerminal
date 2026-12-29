@@ -109,9 +109,11 @@ httpx>=0.28.1,<1.0
 #   orjson     — exchange_daemon.py / ws_stream.py
 #   sqlalchemy — agent storage (agno db backends)
 #   pypdf      — PDF knowledge for agents
+#   fastapi    — agno.workflow imports it without requiring it (Agent Studio > WORKFLOWS)
 orjson>=3.9
 sqlalchemy>=2.0
 pypdf>=4.0
+fastapi>=0.115
 
 # Agno Tool Dependencies (free tools - no API keys required)
 ddgs>=6.0.0

@@ -73,6 +73,9 @@ class SymbolDictionary {
     /// Canonical symbol for an upper-case token or full symbol ("AAPL",
     /// "RELIANCE", "RELIANCE.NS", "BTC"); empty when unknown.
     QString resolve(const QString& token) const;
+    /// The symbol news about a company is tagged with, from its listed name
+    /// ("Infosys Limited" -> INFY.NS, "Shell plc" -> SHEL); empty when the name is unknown.
+    QString symbol_for_name(const QString& company_name) const;
     bool is_user_symbol(const QString& base) const { return user_bases_.contains(base); }
     int alias_count() const { return static_cast<int>(aliases_.size() + script_aliases_.size()); }
     int symbol_count() const { return static_cast<int>(symbols_.size()); }

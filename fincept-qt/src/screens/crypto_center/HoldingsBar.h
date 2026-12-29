@@ -18,9 +18,9 @@ namespace fincept::screens {
 /// Persistent identity bar at the top of CryptoCenterScreen, visible across
 /// every tab. Renders SOL · $FNCPT · TOTAL (USD) · feed status · RPC chip.
 ///
-/// Phase 2 §2A.5: TOTAL is the sum across SOL + every priced verified
-/// holding. Tokens whose price hasn't arrived (or which Jupiter doesn't
-/// price) are excluded with a tooltip footnote.
+/// TOTAL is wallet::wallet_worth(): SOL and every priced verified holding.
+/// Tokens without a price and unverified ones are excluded with a tooltip
+/// footnote.
 ///
 /// Subscriptions (visibility-driven, P3 + D3):
 ///   - `wallet:balance:<pubkey>`              owned data feed

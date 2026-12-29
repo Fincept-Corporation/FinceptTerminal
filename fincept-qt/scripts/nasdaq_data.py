@@ -125,7 +125,7 @@ class NASDAQDataAPI:
 
             final_headers = {**default_headers, **(headers or {})}
 
-            async with aiohttp.ClientSession(headers=final_headers) as session:
+            async with aiohttp.ClientSession(headers=final_headers, trust_env=True) as session:
                 async with session.get(url) as response:
                     if response.status == 200:
                         result = await response.json()

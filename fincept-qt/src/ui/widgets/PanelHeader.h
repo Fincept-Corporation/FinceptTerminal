@@ -29,15 +29,48 @@
 
 #include "ui/theme/Theme.h"
 
+#include <QEvent>
 #include <QFontMetrics>
 #include <QHBoxLayout>
+#include <QHelpEvent>
 #include <QLabel>
+#include <QPainter>
 #include <QString>
+#include <QToolTip>
 #include <QWidget>
 
 #include <algorithm>
 
 namespace fincept::ui {
+
+/// The badge: ends in "…" where a narrow header has no room for all of it, and then shows the whole
+/// text on hover, unless it was given a tooltip of its own.
+class PanelHeaderBadge : public QLabel {
+  public:
+    using QLabel::QLabel;
+
+  protected:
+    bool event(QEvent* e) override {
+        if (e->type() == QEvent::ToolTip && toolTip().isEmpty() && is_cut()) {
+            QToolTip::showText(static_cast<QHelpEvent*>(e)->globalPos(), text(), this);
+            return true;
+        }
+        return QLabel::event(e);
+    }
+    void paintEvent(QPaintEvent* e) override {
+        if (!is_cut()) {
+            QLabel::paintEvent(e);
+            return;
+        }
+        QPainter p(this);
+        p.setPen(palette().color(foregroundRole()));
+        p.drawText(contentsRect(), Qt::AlignLeft | Qt::AlignVCenter,
+                   fontMetrics().elidedText(text(), Qt::ElideRight, contentsRect().width()));
+    }
+
+  private:
+    bool is_cut() const { return fontMetrics().horizontalAdvance(text()) > contentsRect().width(); }
+};
 
 class PanelHeader : public QWidget {
   public:
@@ -61,7 +94,7 @@ class PanelHeader : public QWidget {
         title_->setTextFormat(Qt::PlainText);
         row->addWidget(title_, 0, Qt::AlignVCenter);
 
-        badge_ = new QLabel(this);
+        badge_ = new PanelHeaderBadge(this);
         badge_->setObjectName(QStringLiteral("uiPanelHeaderBadge"));
         badge_->setTextFormat(Qt::PlainText);
         badge_->setVisible(false);

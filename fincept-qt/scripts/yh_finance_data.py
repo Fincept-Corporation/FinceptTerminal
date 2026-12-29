@@ -19,7 +19,7 @@ session.mount('http://', adapter)
 def _make_request(endpoint: str, params: Dict = None) -> Any:
     url = f"{BASE_URL}/{endpoint}" if not endpoint.startswith('http') else endpoint
     try:
-        headers = {"User-Agent": "Mozilla/5.0 (compatible; FinceptTerminal/4.0)"}
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; FinceptTerminal/4.5)"}
         response = session.get(url, params=params, headers=headers, timeout=30)
         response.raise_for_status()
         return response.json()

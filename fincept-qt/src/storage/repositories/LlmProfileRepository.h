@@ -33,7 +33,7 @@ struct LlmProfile {
     QString api_key;
     QString base_url;
     double temperature = 0.7;
-    int max_tokens = 4096;
+    int max_tokens = 0; // 0 = no limit set: the model's own applies
     QString system_prompt;
     bool is_default = false;
     QString created_at;
@@ -63,7 +63,7 @@ struct ResolvedLlmProfile {
     QString api_key;
     QString base_url;
     double temperature = 0.7;
-    int max_tokens = 4096;
+    int max_tokens = 0; // 0 = no limit set
     QString system_prompt;
 };
 
@@ -97,6 +97,13 @@ class LlmProfileRepository : public BaseRepository<LlmProfile> {
     /// Mark one profile as the global default (clears all others). A harness
     /// profile is refused (the default also serves the agent runtime).
     Result<void> set_default(const QString& id);
+    /// The user set a provider active in Settings: no profile answers in its place any more. Returns
+    /// the name of the default profile the user had chosen, empty when there was none of theirs.
+    Result<QString> yield_to_active_provider();
+    /// Every new database has a default profile for Fincept, made by migration v010, and the default
+    /// profile goes before the active provider: until yield_to_active_provider() existed, "Save & Set
+    /// Active" had no effect for AI Chat and the agents. Repairs that state once, at startup.
+    Result<void> repair_built_in_default();
 
     // ── Assignment CRUD ───────────────────────────────────────────────────────
 

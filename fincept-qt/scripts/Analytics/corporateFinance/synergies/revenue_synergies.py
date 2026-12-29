@@ -1,7 +1,8 @@
 """Revenue Synergy Analysis
 
 CLI: python revenue_synergies.py calculate <json>   keys synergy_type (cross_sell | market_expansion |
-  pricing_power, inferred from the keys when absent), combined_revenue, synergy_pct, ramp_years, discount_rate.
+  pricing_power, inferred from the keys when absent), combined_revenue, synergy_pct, ramp_years, discount_rate,
+  revenue_synergy_margin (profit margin on the extra sales, fraction - required except for pricing_power).
   Native form: revenue <synergy_type> <json>.
 """
 from typing import Dict, Any, List, Optional
@@ -31,7 +32,10 @@ class RevenueSynergyAnalyzer:
     """Analyze and quantify revenue synergies in M&A transactions"""
 
     def __init__(self, tax_rate: float = 0.25,
-                 synergy_discount_rate: float = 0.15):
+                 synergy_discount_rate: float = 0.15,
+                 profit_margin: float = 1.0):
+        # Part of extra sales that is profit. (Price increases have no extra cost: they do not use it.)
+        self.profit_margin = profit_margin
         self.tax_rate = tax_rate
         self.synergy_discount_rate = synergy_discount_rate
 
@@ -62,8 +66,8 @@ class RevenueSynergyAnalyzer:
                 'year': year,
                 'realization_pct': realization * 100,
                 'revenue_synergy': synergy,
-                'after_tax': synergy * (1 - self.tax_rate),
-                'present_value': pv * (1 - self.tax_rate)
+                'after_tax': synergy * self.profit_margin * (1 - self.tax_rate),
+                'present_value': pv * self.profit_margin * (1 - self.tax_rate)
             })
 
         total_pv = sum(y['present_value'] for y in yearly_synergies)
@@ -105,8 +109,8 @@ class RevenueSynergyAnalyzer:
                 'year': year,
                 'realization_pct': realization * 100,
                 'revenue_synergy': synergy,
-                'after_tax': synergy * (1 - self.tax_rate),
-                'present_value': pv * (1 - self.tax_rate)
+                'after_tax': synergy * self.profit_margin * (1 - self.tax_rate),
+                'present_value': pv * self.profit_margin * (1 - self.tax_rate)
             })
 
         total_pv = sum(y['present_value'] for y in yearly_synergies)
@@ -374,8 +378,20 @@ def _service_argv(argv):
         pct = params.get("synergy_pct")
         if isinstance(pct, (int, float)) and not isinstance(pct, bool):
             params["price_increase"] = pct / 100.0 if pct > 1.0 else pct
+            # The uplift itself was given: no customers lost on top of it unless the caller says so.
+            params.setdefault("volume_elasticity", 0.0)
+            params.setdefault("market_share", 0.0)
     return [argv[0], "revenue", synergy_type, json.dumps(params)]
 # ---- service ABI shim (MAAnalyticsService) END ----
+
+
+def _sales_margin(value):
+    """The profit margin on extra sales, as a fraction. As in synergy_valuation.py it has to be given: taking all
+    of the revenue for profit overstates the synergy by the cost of the goods."""
+    if value is None:
+        raise ValueError("revenue_synergy_margin is required: the profit margin on the extra revenue (0.4 = 40 %)")
+    value = float(value)
+    return value / 100.0 if value > 1.0 else value
 
 
 def main():
@@ -402,7 +418,8 @@ def main():
 
             analyzer = RevenueSynergyAnalyzer(
                 tax_rate=params.get('tax_rate', 0.25),
-                synergy_discount_rate=params.get('discount_rate', 0.15)
+                synergy_discount_rate=params.get('discount_rate', 0.15),
+                profit_margin=1.0 if synergy_type == "pricing_power" else _sales_margin(params.get('revenue_synergy_margin'))
             )
 
             if synergy_type == "cross_sell":
@@ -453,7 +470,8 @@ def main():
             cross_sell_rate = float(sys.argv[6])
             ramp_years = int(sys.argv[7]) if len(sys.argv) > 7 else 3
 
-            analyzer = RevenueSynergyAnalyzer(tax_rate=0.25, synergy_discount_rate=0.15)
+            analyzer = RevenueSynergyAnalyzer(tax_rate=0.25, synergy_discount_rate=0.15,
+                                              profit_margin=_sales_margin(sys.argv[8] if len(sys.argv) > 8 else None))
 
             analysis = analyzer.calculate_cross_sell_synergy(
                 acquirer_customers=acquirer_customers,

@@ -22,6 +22,8 @@ class WorldMapWidget;
 
 namespace fincept::screens {
 
+class GeoBriefingPanel;
+
 /// Shows geopolitical events in a sortable table with category color coding
 /// and an interactive world map plotting event locations.
 class ConflictMonitorPanel : public QWidget {
@@ -73,6 +75,8 @@ class ConflictMonitorPanel : public QWidget {
     void update_stats(const QVector<fincept::services::geo::NewsEvent>& events);
     void update_hotspots(const QVector<fincept::services::geo::NewsEvent>& events);
     void update_map(const QVector<fincept::services::geo::NewsEvent>& events, bool fit_map);
+    /// The table, the briefing while its button is on, or the no-match state.
+    void show_events_page();
 
     // Map
     fincept::ui::WorldMapWidget* map_widget_ = nullptr;
@@ -85,6 +89,8 @@ class ConflictMonitorPanel : public QWidget {
     fincept::ui::AutoLoadPane* events_pane_ = nullptr;
     QStackedWidget* table_stack_ = nullptr; // pane content: 0 table, 1 no-match state
     fincept::ui::EmptyState* no_match_state_ = nullptr;
+    QPushButton* briefing_btn_ = nullptr;
+    GeoBriefingPanel* briefing_ = nullptr;
 
     // Overview tiles
     QLabel* stat_total_ = nullptr;

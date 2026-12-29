@@ -6,8 +6,11 @@
 // (ui/formatting), so the user's locale, grouping, symbol style and compact
 // scheme (Settings > Currency & Number Format) apply here too.
 
+#include "services/options/OptionChainTypes.h"
+#include "services/options/OptionExpiry.h"
 #include "ui/formatting/NumberFormat.h"
 
+#include <QCoreApplication>
 #include <QString>
 
 namespace fincept::screens::fno {
@@ -31,6 +34,26 @@ inline QString fno_free_source() {
 /// the free delayed chain): premiums in US dollars, US tickers, a US rate curve.
 inline bool fno_is_us_source(const QString& broker_id) {
     return broker_id == QLatin1String("databento") || broker_id == fno_free_source();
+}
+
+/// The market whose hours a source's options expire by.
+inline fincept::services::options::ExpiryVenue fno_expiry_venue(const QString& broker_id) {
+    using fincept::services::options::ExpiryVenue;
+    return fno_is_us_source(broker_id) ? ExpiryVenue::US : ExpiryVenue::India;
+}
+
+/// Why a chain shows no change in open interest ("" = it does).
+inline QString fno_oi_change_note(const fincept::services::options::OptionChain& chain) {
+    if (chain.rows.isEmpty() || chain.oi_change_known)
+        return {};
+    if (fno_is_us_source(chain.broker_id))
+        return QCoreApplication::translate("FnoFormat", "This source does not report the change in open interest.");
+    return QCoreApplication::translate("FnoFormat",
+                                       "The change in open interest since the previous close is not known: %1 does not "
+                                       "report it, and this terminal has no closing figures of the previous session "
+                                       "for these contracts. It stores them while a chain is open at the close, or "
+                                       "is opened after it.")
+        .arg(chain.broker_id);
 }
 
 /// The currency an option chain's premiums are quoted in, by its source:

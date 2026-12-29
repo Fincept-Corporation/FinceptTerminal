@@ -1,10 +1,14 @@
 #include "python/PythonWorker.h"
 
+#include "core/i18n/LanguageManager.h"
 #include "core/logging/Logger.h"
-#include "core/process/ProcessTree.h"
+#include "core/market/MarketProfile.h"
+#include "core/net/ProxyConfig.h"
 #include "core/privacy/LogRedact.h"
+#include "core/process/ProcessTree.h"
 #include "python/PythonRunner.h"
 #include "python/PythonSetupManager.h"
+#include "ui/notifications/NotificationService.h" // ToastService
 
 #include <QByteArray>
 #include <QChar>
@@ -29,7 +33,7 @@ constexpr int pw_kStderrTailLines = 60;
 /// A stderr burst longer than this is logged in several entries.
 constexpr int pw_kStderrLogBlockLines = 200;
 /// An unterminated stderr line (progress-bar redraws use '\r') is cut here.
-constexpr qsizetype pw_kStderrMaxLineBytes = 16 * 1024;
+constexpr qsizetype pw_kStderrMaxLineBytes = 16LL * 1024;
 /// Quiet time that ends a stderr burst (one traceback → one log entry).
 constexpr int pw_kStderrBurstMs = 150;
 
@@ -261,6 +265,21 @@ PythonWorker::PythonWorker() {
                     reset_restart_budget(QStringLiteral("Python setup completed"));
                 }
             });
+    connect(&PythonSetupManager::instance(), &PythonSetupManager::health_changed, this,
+            &PythonWorker::on_health_changed);
+    // Also when it found nothing to do: whoever asks for a repair wants another try.
+    connect(&PythonSetupManager::instance(), &PythonSetupManager::repair_finished, this,
+            [this](bool success, const QString& /*message*/) {
+                if (success)
+                    reset_restart_budget(QStringLiteral("Python environment repaired"));
+            });
+    connect(&net::ProxyConfig::instance(), &net::ProxyConfig::environment_changed, this,
+            [this]() { renew(QStringLiteral("Another proxy")); });
+    // The country decides which sources are asked, the language how companies are called.
+    connect(&core::market::MarketProfileStore::instance(), &core::market::MarketProfileStore::profile_changed, this,
+            [this]() { renew(QStringLiteral("Another home market")); });
+    connect(&i18n::LanguageManager::instance(), &i18n::LanguageManager::language_changed, this,
+            [this]() { renew(QStringLiteral("Another language")); });
 }
 
 PythonWorker::~PythonWorker() {
@@ -334,13 +353,13 @@ void PythonWorker::enqueue(Pending p) {
     // 2. Write, queue, or fail on the next event-loop turn — never inline.
     switch (state_) {
         case State::Ready:
-            if (proc_ && proc_->state() == QProcess::Running) {
+            if (proc_ && proc_->state() == QProcess::Running && renew_why_.isEmpty()) {
                 QJsonObject req;
                 req["id"] = id;
                 req["action"] = p.action;
                 req["payload"] = p.payload;
                 p.in_flight_since.start();
-                in_flight_.insert(id, std::move(p));
+                in_flight_.emplace(id, std::move(p));
                 update_sweep_timer();
                 proc_->write(pw_encode_frame(req));
                 return;
@@ -387,6 +406,26 @@ void PythonWorker::retry() {
         return;
     status_probed_ = false; // re-read the setup status once
     reset_restart_budget(QStringLiteral("Explicit retry"));
+}
+
+void PythonWorker::renew(const QString& why) {
+    if (!proc_ || state_ == State::Stopped)
+        return; // the next start has the new environment anyway
+    renew_why_ = why;
+    renew_when_idle();
+}
+
+void PythonWorker::renew_when_idle() {
+    if (renew_why_.isEmpty() || !in_flight_.isEmpty() || !proc_)
+        return;
+    LOG_INFO("PythonWorker", QString("%1 — starting a new daemon").arg(std::exchange(renew_why_, QString())));
+    ready_watchdog_.stop();
+    flush_stderr_log();
+    retire_process();
+    kill_reason_.clear();
+    state_ = State::Idle;
+    ensure_started();
+    update_sweep_timer();
 }
 
 void PythonWorker::stop() {
@@ -445,6 +484,10 @@ void PythonWorker::reset_restart_budget(const QString& why) {
         return;
     restart_count_ = 0;
     backoff_step_ = 0;
+    // A new try: a check that was to explain the last failure is out of date, and should this one
+    // fail too, it is explained again.
+    unexplained_.clear();
+    explain_cap_ = false;
     if (state_ == State::Capped || state_ == State::BackingOff) {
         LOG_INFO("PythonWorker",
                  QString("%1 — restart budget reset (was %2)").arg(why, QLatin1String(state_name(state_))));
@@ -466,6 +509,10 @@ PythonWorker::Blocker PythonWorker::launch_blocker(QString* python_exe, QString*
     // fallback to PythonRunner's system python: it has no yfinance, so every
     // start would die with ModuleNotFoundError and burn the restart budget.
     auto& setup = PythonSetupManager::instance();
+    if (setup.holds_programs()) { // a repair looks at the environment or moves it: it asks for a start afterwards
+        *reason = PythonRunner::python_unavailable_message();
+        return Blocker::SetupRunning;
+    }
     const QString venv_python = setup.python_path(QStringLiteral("venv-numpy2"));
     const bool have_python = QFileInfo::exists(venv_python);
     bool core_ready = setup.is_core_ready();
@@ -516,7 +563,7 @@ void PythonWorker::enter_unavailable(Blocker blocker, const QString& reason) {
     fail_queue_later(reason);
 }
 
-void PythonWorker::enter_capped(const QString& cause) {
+void PythonWorker::enter_capped(const QString& cause, bool never_came_up) {
     state_ = State::Capped;
     capped_reason_ = tr("Market data daemon gave up after %1 restarts: %2").arg(QString::number(kMaxRestarts), cause);
     capped_since_.start();
@@ -524,6 +571,31 @@ void PythonWorker::enter_capped(const QString& cause) {
                                       "the interpreter is re-resolved or the user retries. Last error: %2")
                                   .arg(QString::number(kMaxRestarts), cause));
     fail_queue_later(capped_reason_);
+
+    // A daemon that does not even come up points at its libraries: files deleted or
+    // quarantined, an upgrade that does not fit. The installer's markers do not show that, so
+    // have the environment looked at. The setup manager tells the user about damage;
+    // on_health_changed() about any other cause. Once per cause: a probe start fails the same way.
+    if (!never_came_up || cause == unexplained_)
+        return;
+    unexplained_ = cause;
+    explain_cap_ = true;
+    PythonSetupManager::instance().check_health();
+}
+
+void PythonWorker::on_health_changed() {
+    using State = EnvironmentHealth::State;
+    const State found = PythonSetupManager::instance().health().state;
+    if (!explain_cap_ || found == State::NotChecked || found == State::Checking)
+        return;
+    explain_cap_ = false;
+    if (found == State::Works)
+        fincept::ui::ToastService::instance().post(
+            fincept::ui::ToastService::Severity::Warning,
+            tr("Market data cannot start: %1\nThe Python environment itself works. Restart the terminal, and the "
+               "computer if that does not help.")
+                .arg(unexplained_),
+            QStringLiteral("python-setup"));
 }
 
 void PythonWorker::launch_process(const QString& python_exe, const QString& script_path) {
@@ -573,6 +645,7 @@ void PythonWorker::retire_process() {
         return;
     QProcess* const p = proc_;
     proc_ = nullptr;
+    renew_why_.clear(); // the next one is new
     p->disconnect(this);
     process::kill_tree(p);
     // deleteLater, not delete: we may be inside one of p's own signals.
@@ -611,6 +684,8 @@ void PythonWorker::finish_process_death(quint64 gen, int exit_code, QProcess::Ex
 
     const bool was_ready = state_ == State::Ready;
     QString cause = kill_reason_;
+    if (cause.isEmpty())
+        cause = process::stop_reason(proc_); // by a repair of the environment
     if (cause.isEmpty())
         cause = stderr_cause(/*allow_last_line=*/!was_ready);
     if (cause.isEmpty()) {
@@ -676,7 +751,7 @@ void PythonWorker::handle_daemon_death(const QString& cause) {
     const bool setup_running = PythonSetupManager::instance().is_running();
     if (!setup_running) {
         if (restart_count_ >= kMaxRestarts) {
-            enter_capped(cause);
+            enter_capped(cause, !was_ready);
             return;
         }
         ++restart_count_;
@@ -763,6 +838,7 @@ void PythonWorker::sweep_deadlines() {
     for (Pending& p : expired)
         fail_later(std::move(p), timeout_msg);
     update_sweep_timer();
+    renew_when_idle(); // no reply will come that could do it
 }
 
 void PythonWorker::update_sweep_timer() {
@@ -903,6 +979,8 @@ void PythonWorker::on_frames_decoded(quint64 gen, const QVector<DecodedFrame>& f
             backoff_step_ = 0;
             last_start_failed_ = false;
             last_failure_.clear();
+            unexplained_.clear();
+            explain_cap_ = false;
             LOG_INFO("PythonWorker", QString("Python daemon ready pid=%1 startup_ms=%2")
                                          .arg(f.pid)
                                          .arg(launch_clock_.isValid() ? launch_clock_.elapsed() : -1));
@@ -932,6 +1010,7 @@ void PythonWorker::on_frames_decoded(quint64 gen, const QVector<DecodedFrame>& f
     }
     // The single place the sweep timer needs re-evaluating after replies.
     update_sweep_timer();
+    renew_when_idle();
 }
 
 void PythonWorker::dispatch_queued() {
@@ -947,7 +1026,7 @@ void PythonWorker::dispatch_queued() {
         req["action"] = p.action;
         req["payload"] = p.payload;
         p.in_flight_since.start();
-        in_flight_.insert(id, std::move(p));
+        in_flight_.emplace(id, std::move(p));
         proc_->write(pw_encode_frame(req));
     }
     update_sweep_timer();

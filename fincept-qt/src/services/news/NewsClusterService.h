@@ -16,7 +16,9 @@ struct NewsCluster {
     Sentiment sentiment = Sentiment::NEUTRAL;
     QString category;
     int tier = 4;
-    int64_t latest_sort_ts = 0;
+    int64_t latest_sort_ts = 0; ///< publication time of the latest report
+    /// No report carries a publication time: latest_sort_ts is only when one was first seen.
+    bool undated = false;
     bool is_breaking = false;
 };
 

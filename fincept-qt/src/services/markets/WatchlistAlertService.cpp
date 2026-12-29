@@ -5,6 +5,7 @@
 #include "datahub/DataHubMetaTypes.h"
 #include "services/markets/MarketDataService.h"
 #include "services/notifications/NotificationService.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/notifications/NotificationService.h"
 
@@ -12,12 +13,13 @@
 #include <QTimer>
 
 #include <cmath>
+#include <utility>
 
 namespace fincept::services {
 
 namespace {
 
-constexpr qint64 kWlAlertCooldownSecs = 5 * 60;
+constexpr int kWlAlertReloadMs = 30'000; // the alerts could not be read from the database
 
 QDateTime wl_alert_parse_utc(const QString& iso) {
     if (iso.isEmpty())
@@ -36,6 +38,35 @@ QString wl_alert_price_text(const QString& symbol, const QuoteData& q, double v)
     if (q.price_digits >= 0)
         inst.decimals = q.price_digits;
     return fmt::price(v, inst);
+}
+
+// The figure a kind needs that Yahoo does not supply for every symbol (an index
+// has no volume, a new listing no 200-day average), when `q` came without it.
+// Empty when it is there: a condition without an answer is then a matter of the
+// moment, such as no trade yet today.
+QString wl_alert_missing_figure(const WatchlistAlert& a, const QuoteData& q) {
+    const QString& k = a.kind;
+    const char* text = nullptr;
+    if (k == QLatin1String("volume_spike")) {
+        if (!(q.average_volume > 0))
+            text =
+                QT_TRANSLATE_NOOP("fincept::services::WatchlistAlertService",
+                                  "Yahoo Finance sent no average volume for %1, so this alert is not being checked.");
+    } else if (k == QLatin1String("high_52w")) {
+        if (!(q.fifty_two_week_high > 0))
+            text = QT_TRANSLATE_NOOP("fincept::services::WatchlistAlertService",
+                                     "Yahoo Finance sent no 52-week high for %1, so this alert is not being checked.");
+    } else if (k == QLatin1String("low_52w")) {
+        if (!(q.fifty_two_week_low > 0))
+            text = QT_TRANSLATE_NOOP("fincept::services::WatchlistAlertService",
+                                     "Yahoo Finance sent no 52-week low for %1, so this alert is not being checked.");
+    } else if (WatchlistAlertService::kind_is_ma_cross(k)) {
+        if (!((a.ma_period == 200 ? q.two_hundred_day_average : q.fifty_day_average) > 0))
+            text =
+                QT_TRANSLATE_NOOP("fincept::services::WatchlistAlertService",
+                                  "Yahoo Finance sent no moving average for %1, so this alert is not being checked.");
+    }
+    return text ? WatchlistAlertService::tr(text).arg(a.symbol) : QString();
 }
 
 } // namespace
@@ -71,19 +102,24 @@ QVector<WatchlistAlert> WatchlistAlertService::alerts_for(const QString& symbol)
 void WatchlistAlertService::reload() {
     auto r = WatchlistRepository::instance().list_alerts();
     if (r.is_err()) {
-        LOG_WARN("WatchlistAlerts", "Could not load alerts: " + QString::fromStdString(r.error()));
+        // Until this works no alert is watched, so it is not left at one attempt.
+        LOG_WARN_RL("WatchlistAlerts", QStringLiteral("load"), 10 * 60'000,
+                    logf("Could not load alerts, trying again", {{"error", QString::fromStdString(r.error())}}));
+        QTimer::singleShot(kWlAlertReloadMs, this, [this]() { reload(); });
         return;
     }
     alerts_ = r.value();
-    // Keep the observed state of alerts that still exist (a cross needs it).
+    // Keep what was seen of alerts that still exist (a cross needs it).
     QSet<qint64> ids;
-    for (const auto& a : alerts_)
-        ids.insert(a.id);
-    for (auto it = last_state_.begin(); it != last_state_.end();) {
+    for (const auto& a : alerts_) {
+        if (a.enabled)
+            ids.insert(a.id);
+    }
+    for (auto it = watch_.begin(); it != watch_.end();) {
         if (ids.contains(it.key()))
             ++it;
         else
-            it = last_state_.erase(it);
+            it = watch_.erase(it);
     }
     resubscribe();
     emit alerts_changed();
@@ -91,15 +127,18 @@ void WatchlistAlertService::reload() {
 
 void WatchlistAlertService::resubscribe() {
     QSet<QString> want;
+    const QDateTime now = QDateTime::currentDateTimeUtc();
     for (const auto& a : alerts_) {
-        if (a.enabled)
-            want.insert(a.symbol.toUpper());
+        if (!a.enabled)
+            continue;
+        want.insert(a.symbol.toUpper());
+        if (!watch_.contains(a.id))
+            watch_.insert(a.id, Watch{{}, now, {}});
     }
     auto& hub = datahub::DataHub::instance();
-    for (const QString& sym : subscribed_) {
-        if (!want.contains(sym))
-            hub.unsubscribe(this, MarketDataService::quote_topic(sym));
-    }
+    const QSet<QString> gone = subscribed_ - want;
+    for (const QString& sym : gone)
+        unwatch(sym);
     QStringList fresh;
     for (const QString& sym : want) {
         if (subscribed_.contains(sym))
@@ -109,6 +148,7 @@ void WatchlistAlertService::resubscribe() {
             if (v.canConvert<QuoteData>())
                 on_quote(sym, v.value<QuoteData>());
         });
+        hub.subscribe_errors(this, topic, [this, sym](const QString& error) { on_no_quote(sym, error); });
         fresh << topic;
     }
     subscribed_ = want;
@@ -116,10 +156,21 @@ void WatchlistAlertService::resubscribe() {
         hub.request(fresh);
 }
 
+void WatchlistAlertService::unwatch(const QString& symbol) {
+    if (!subscribed_.remove(symbol))
+        return;
+    auto& hub = datahub::DataHub::instance();
+    hub.unsubscribe(this, MarketDataService::quote_topic(symbol));
+    hub.unsubscribe_errors(this, MarketDataService::quote_topic(symbol));
+}
+
 Result<qint64> WatchlistAlertService::save(const WatchlistAlert& alert) {
     auto r = WatchlistRepository::instance().save_alert(alert);
     if (r.is_ok()) {
-        last_state_.remove(r.value()); // re-armed: judged afresh on the next quote
+        watch_.remove(r.value()); // re-armed: judged afresh
+        // Subscribing anew hands over the quote (or the error) the hub holds now. The
+        // next one can be a weekend away when the market is closed.
+        unwatch(alert.symbol.toUpper());
         reload();
     }
     return r;
@@ -142,6 +193,30 @@ Result<void> WatchlistAlertService::set_enabled(qint64 id, bool enabled) {
         return r.is_ok() ? Result<void>::ok() : Result<void>::err(r.error());
     }
     return Result<void>::err("Unknown alert");
+}
+
+WatchlistAlertService::AlertCheck WatchlistAlertService::check_of(const WatchlistAlert& alert) const {
+    AlertCheck c;
+    c.alert_id = alert.id;
+    c.symbol = alert.symbol;
+    const auto it = watch_.constFind(alert.id);
+    if (it != watch_.constEnd()) {
+        c.checked_at = it->checked_at;
+        c.problem = it->problem;
+    }
+    return c;
+}
+
+QVector<WatchlistAlertService::AlertCheck> WatchlistAlertService::unchecked() const {
+    QVector<AlertCheck> out;
+    for (const auto& a : alerts_) { // ordered by symbol
+        if (!a.enabled)
+            continue;
+        const AlertCheck c = check_of(a);
+        if (!c.problem.isEmpty())
+            out.append(c);
+    }
+    return out;
 }
 
 QStringList WatchlistAlertService::kinds() {
@@ -196,9 +271,9 @@ QString WatchlistAlertService::describe(const WatchlistAlert& a) {
     namespace fmt = fincept::ui::formatting;
     const QString& k = a.kind;
     if (k == QLatin1String("price_above"))
-        return tr("Price at or above %1").arg(fmt::number(a.threshold, fmt::price_decimals(a.threshold)));
+        return tr("Price at or above %1").arg(fmt::price(a.threshold, fmt::instrument_for_symbol(a.symbol)));
     if (k == QLatin1String("price_below"))
-        return tr("Price at or below %1").arg(fmt::number(a.threshold, fmt::price_decimals(a.threshold)));
+        return tr("Price at or below %1").arg(fmt::price(a.threshold, fmt::instrument_for_symbol(a.symbol)));
     if (k == QLatin1String("change_up"))
         return tr("Up %1 on the day").arg(fmt::pct(std::abs(a.threshold), 2, false));
     if (k == QLatin1String("change_down"))
@@ -259,66 +334,102 @@ std::optional<bool> WatchlistAlertService::condition(const WatchlistAlert& a, co
 }
 
 void WatchlistAlertService::on_quote(const QString& symbol, const QuoteData& q) {
-    bool changed = false;
+    if (q.stale) {
+        // An old price kept on screen because Yahoo could not be asked. An alert must
+        // neither go off on it nor take it for a look at the market.
+        namespace fmt = fincept::ui::formatting;
+        on_no_quote(symbol, q.fetched_at > 0
+                                ? tr("Yahoo Finance could not be asked for a new price of %1; the last one is from %2.")
+                                      .arg(symbol, fmt::date_time(q.fetched_at, fmt::DateStyle::Short))
+                                : tr("Yahoo Finance could not be asked for a new price of %1.").arg(symbol));
+        return;
+    }
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    QVector<WatchlistAlert> fired;
+    bool checks = false;
     for (auto& a : alerts_) {
         if (!a.enabled || a.symbol.compare(symbol, Qt::CaseInsensitive) != 0)
             continue;
-        const auto c = condition(a, q);
-        if (!c)
+        Watch& w = watch_[a.id];
+        if (alert_rules::from_earlier_session(w.seen, q))
             continue;
-        const int prev = last_state_.value(a.id, -1);
-        const int now = *c ? 1 : 0;
-        last_state_.insert(a.id, now);
-        bool fire_now = false;
-        if (kind_is_ma_cross(a.kind)) {
-            fire_now = prev == 0 && now == 1; // an observed change of side only
-        } else if (now == 1) {
-            if (prev == 0)
-                fire_now = true;
-            else if (prev == -1)
-                fire_now = !(a.repeat && fired_today(a)); // no repeat on every restart
+        const auto met = condition(a, q);
+        const QString problem = met ? QString() : wl_alert_missing_figure(a, q);
+        if (w.problem != problem) {
+            w.problem = problem;
+            checks = true;
         }
-        if (fire_now && a.repeat) {
-            const QDateTime last = wl_alert_parse_utc(a.last_triggered_at);
-            if (last.isValid() && last.secsTo(QDateTime::currentDateTimeUtc()) < kWlAlertCooldownSecs)
-                fire_now = false;
-        }
-        if (fire_now) {
-            fire(a, q);
-            changed = true;
-        }
+        if (!met)
+            continue;
+        const bool goes_off = alert_rules::goes_off(alert_rules::kind_of(a.kind), a.repeat,
+                                                    wl_alert_parse_utc(a.last_triggered_at), w.seen, *met, q, now);
+        w.checked_at = now;
+        w.seen = {true, *met, q.market_date};
+        if (!goes_off)
+            continue;
+        a.last_triggered_at = now.toString(Qt::ISODate);
+        ++a.trigger_count;
+        if (!a.repeat)
+            a.enabled = false;
+        fired.append(a);
     }
-    if (changed) {
+    // Told after the loop: a slot may save or remove an alert, which reloads alerts_.
+    for (const auto& a : std::as_const(fired)) {
+        if (!a.enabled)
+            watch_.remove(a.id);
+        announce(a, q);
+    }
+    if (!fired.isEmpty()) {
         // A one-shot alert that fired may leave its symbol unwatched. Deferred:
         // this runs inside the hub's delivery for that very topic.
         QTimer::singleShot(0, this, [this]() { resubscribe(); });
         emit alerts_changed();
     }
+    if (checks)
+        emit checks_changed();
 }
 
-void WatchlistAlertService::fire(WatchlistAlert& a, const QuoteData& q) {
-    const QString when = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
-    auto r = WatchlistRepository::instance().mark_alert_triggered(a.id, when, !a.repeat);
-    if (r.is_err())
-        LOG_WARN("WatchlistAlerts", "Could not record a fired alert: " + QString::fromStdString(r.error()));
-    a.last_triggered_at = when;
-    ++a.trigger_count;
-    if (!a.repeat)
-        a.enabled = false;
+void WatchlistAlertService::on_no_quote(const QString& symbol, const QString& reason) {
+    bool changed = false;
+    for (const auto& a : std::as_const(alerts_)) {
+        if (!a.enabled || a.symbol.compare(symbol, Qt::CaseInsensitive) != 0)
+            continue;
+        Watch& w = watch_[a.id];
+        if (w.problem != reason) {
+            w.problem = reason;
+            changed = true;
+        }
+    }
+    if (changed)
+        emit checks_changed();
+}
 
-    const QString msg = tr("%1: %2 — last %3 (%4)")
-                            .arg(a.symbol, describe(a), wl_alert_price_text(a.symbol, q, q.price),
-                                 fincept::ui::formatting::pct(q.change_pct));
+void WatchlistAlertService::announce(const WatchlistAlert& a, const QuoteData& q) {
+    namespace fmt = fincept::ui::formatting;
+    // Yesterday's move told this morning must not read as today's.
+    const QDate earlier = alert_rules::past_session_day(q, QDateTime::currentDateTimeUtc());
+    const QString price = wl_alert_price_text(a.symbol, q, q.price);
+    const QString msg =
+        earlier.isValid() ? tr("%1: %2 — last %3 (%4), as of %5")
+                                .arg(a.symbol, describe(a), price, fmt::pct(q.change_pct), fmt::calendar_date(earlier))
+                          : tr("%1: %2 — last %3 (%4)").arg(a.symbol, describe(a), price, fmt::pct(q.change_pct));
     const QString full = a.note.isEmpty() ? msg : msg + QStringLiteral("\n") + a.note;
 
-    fincept::ui::ToastService::instance().post(fincept::ui::ToastService::Severity::Warning, full,
-                                               QStringLiteral("scan:watchlist-alert:%1").arg(a.id));
+    // Stored by the time send() returns, and only then is a one-shot alert written
+    // off as fired: a crash in between repeats the message instead of losing it.
     notifications::NotificationRequest req;
     req.title = tr("Watchlist alert: %1").arg(a.symbol);
     req.message = full;
     req.level = notifications::NotifLevel::Alert;
     req.trigger = notifications::NotifTrigger::PriceAlert;
     notifications::NotificationService::instance().send(req);
+
+    auto r = WatchlistRepository::instance().mark_alert_triggered(a.id, a.last_triggered_at, !a.repeat);
+    if (r.is_err())
+        LOG_WARN("WatchlistAlerts", "Could not record a fired alert: " + QString::fromStdString(r.error()));
+
+    fincept::ui::ToastService::instance().post(fincept::ui::ToastService::Severity::Warning, full,
+                                               QStringLiteral("scan:watchlist-alert:%1").arg(a.id));
 
     // Not the user's note (free text): the alert, its symbol and the trigger text.
     LOG_INFO("WatchlistAlerts", logf("Watchlist alert fired", {{"alert", a.id}, {"symbol", a.symbol}, {"trigger", msg}}));

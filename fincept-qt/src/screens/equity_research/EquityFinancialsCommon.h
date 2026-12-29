@@ -43,16 +43,24 @@ struct FinBundle {
     bool has_quarters = false;
     qint64 fetched_at = 0; ///< epoch seconds (0 = unknown)
     bool stale = false;    ///< the last-known-good copy replayed while a refresh runs
+    bool waits_for_rate = false; ///< the market value is not in the scores: no exchange rate for it yet
 };
 using FinBundlePtr = std::shared_ptr<const FinBundle>;
 
-/// Builds the bundle (pure; safe on a worker thread). `info` supplies the sector (template,
-/// Altman variant) and, when the listing and reporting currencies agree, the market value.
-FinBundlePtr fin_bundle(const services::equity::FinancialsData& data, const services::equity::StockInfo& info);
+/// What the scores need besides the statements: the sector (template, Altman variant) and the
+/// market value in the statements' currency, at today's exchange rate where the share trades in
+/// another (NaN and why until the rate is here). GUI thread. Financials and Valuation both use it.
+fin_an::Context fin_score_context(const services::equity::FinancialsData& data,
+                                  const services::equity::StockInfo& info);
 
-/// The reporting currency (major ISO code) of the statements: info.financial_currency, else the
-/// quote's major currency; empty when unknown.
-QString fin_reporting_currency(const services::equity::StockInfo& info);
+/// Builds the bundle (pure; safe on a worker thread) with fin_score_context().
+FinBundlePtr fin_bundle(const services::equity::FinancialsData& data, const services::equity::StockInfo& info,
+                        const fin_an::Context& ctx);
+
+/// The reporting currency (major ISO code) of the statements: their own (Petrobras files in
+/// dollars where its profile says reais), else info.financial_currency, else the quote's major
+/// currency; empty when unknown.
+QString fin_reporting_currency(const services::equity::FinancialsData& data, const services::equity::StockInfo& info);
 
 struct FinViewState {
     int basis = kFinAnnual;
@@ -69,6 +77,8 @@ struct FinViewState {
 void fin_choose_scale(FinViewState& vs, const FinBundle& b);
 
 // ── Text ─────────────────────────────────────────────────────────────────────────────────────
+/// Who the statements come from: Yahoo Finance, or the source the script named instead.
+QString fin_source(const services::equity::FinancialsData& data);
 /// A statement cell: |v| / scale with the scale's decimals; negatives per the user's negative
 /// style ("(1,234)" or "-1,234"); "—" for NaN.
 QString fin_amount(double v, const FinViewState& vs);

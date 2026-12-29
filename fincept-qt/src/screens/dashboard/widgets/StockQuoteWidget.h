@@ -77,6 +77,9 @@ class StockQuoteWidget : public BaseWidget {
     ui::TimeSeriesChart* chart_ = nullptr;
     double last_prev_close_ = 0;
     void render_chart(const QVector<services::HistoryPoint>& bars);
+    /// The loaded bars in the chosen range, green or red by what happened within that range.
+    void draw_series();
+    QVector<double> chart_xs_, chart_ys_; ///< what is loaded; epoch ms and price
 
     // Stat cells and their title labels for theme refresh
     QVector<QWidget*> stat_cells_;

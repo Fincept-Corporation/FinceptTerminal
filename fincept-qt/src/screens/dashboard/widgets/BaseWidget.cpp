@@ -2,17 +2,20 @@
 
 #include "core/agent/AgentRiskMarkers.h"
 #include "core/events/EventBus.h"
+#include "core/i18n/MessageTexts.h"
 #include "core/symbol/SymbolContext.h"
 #include "core/symbol/SymbolGroupRegistry.h"
 #include "datahub/DataHub.h"
 #include "screens/dashboard/widgets/LoadingOverlay.h"
 #include "services/backtesting/BacktestingService.h"
+#include "services/markets/MarketDataService.h"
 #include "storage/repositories/WatchlistRepository.h"
 #include "trading/AccountManager.h"
-#include "ui/widgets/ThemeIcon.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
 #include "ui/widgets/GroupBadge.h"
+#include "ui/widgets/ThemeIcon.h"
 
 #include <QAbstractButton>
 #include <QApplication>
@@ -44,6 +47,8 @@ constexpr const char* kBaseWidgetSymbolProp = "fincept_link_symbol";
 constexpr const char* kBaseWidgetScreenProp = "fincept_link_screen";
 // ...and by set_css_cached() to remember the last stylesheet it applied.
 constexpr const char* kBaseWidgetCssProp = "fincept_cached_css";
+// Topics whose value is a QuoteData (MarketDataService::quote_topic()).
+constexpr const char* kBaseWidgetQuoteTopic = "market:quote:";
 
 // Index levels (^GSPC), FX/futures (EURUSD=X, GC=F) and Yahoo crypto pairs
 // (BTC-USD) are not broker-tradable equities — same rule as the Watchlist menu.
@@ -401,7 +406,7 @@ void BaseWidget::set_error(const QString& error) {
     error_shown_ = true;
     topic_error_shown_ = false; // show_topic_failure() sets it back after this call
     if (loading_overlay_)
-        loading_overlay_->set_error(error);
+        loading_overlay_->set_error(i18n::message_text(error));
 }
 
 // ── Producer-error tracking ──────────────────────────────────────────────────
@@ -435,6 +440,8 @@ void BaseWidget::track_topics(const QStringList& topics, bool drive_loading_over
         it = next_set.contains(it.key()) ? std::next(it) : topic_errors_.erase(it);
     for (auto it = valued_topics_.begin(); it != valued_topics_.end();)
         it = next_set.contains(*it) ? std::next(it) : valued_topics_.erase(it);
+    for (auto it = saved_quotes_.begin(); it != saved_quotes_.end();)
+        it = next_set.contains(it.key()) ? std::next(it) : saved_quotes_.erase(it);
 
     tracked_topics_ = next;
     tracked_set_ = next_set;
@@ -457,6 +464,7 @@ void BaseWidget::untrack_topics() {
     tracked_set_.clear();
     topic_errors_.clear();
     valued_topics_.clear();
+    saved_quotes_.clear();
     topic_failure_resolved_ = topic_failure_expected_ = -1;
     topic_retry_pending_ = false;
     update_topic_status_label();
@@ -470,11 +478,58 @@ void BaseWidget::note_topic_value(const QString& topic) {
     const bool had_error = topic_errors_.remove(topic) > 0;
     const bool first_value = !valued_topics_.contains(topic);
     valued_topics_.insert(topic); // pruned to the tracked set by the next track_topics()
+    const bool saved_changed = note_saved_quote(topic);
     if (topic_tracking_quiet_)
         return;
     topic_retry_pending_ = false;
-    if (had_error || first_value || topic_error_shown_)
+    if (had_error || first_value || saved_changed || topic_error_shown_)
         refresh_topic_state();
+}
+
+bool BaseWidget::note_saved_quote(const QString& topic) {
+    qint64 fetched = -1;
+    if (topic.startsWith(QLatin1String(kBaseWidgetQuoteTopic))) {
+        auto& hub = datahub::DataHub::instance();
+        const QVariant v = hub.peek_raw(topic);
+        if (v.canConvert<services::QuoteData>()) {
+            const auto q = v.value<services::QuoteData>();
+            if (q.stale)
+                fetched = services::MarketDataService::quote_fetched_ms(q, hub.last_publish_ms(topic)) / 1000;
+        }
+    }
+    if (saved_quotes_.value(topic, -1) == fetched)
+        return false;
+    if (fetched < 0)
+        saved_quotes_.remove(topic);
+    else
+        saved_quotes_.insert(topic, fetched);
+    return true;
+}
+
+QString BaseWidget::saved_quotes_line() const {
+    qint64 oldest = 0;
+    int saved = 0;
+    int quotes = 0;
+    for (const QString& t : tracked_topics_) {
+        if (!t.startsWith(QLatin1String(kBaseWidgetQuoteTopic)))
+            continue;
+        ++quotes;
+        const auto it = saved_quotes_.constFind(t);
+        if (it == saved_quotes_.constEnd())
+            continue;
+        ++saved;
+        if (*it > 0 && (oldest == 0 || *it < oldest))
+            oldest = *it;
+    }
+    if (saved == 0)
+        return {};
+    const QString from = oldest > 0 ? ui::formatting::date_time(oldest) : tr("an unknown time");
+    if (quotes == 1)
+        return tr("The price is a saved one from %1: the source could not be asked for a newer one.").arg(from);
+    return tr("%1 of %2 prices are saved ones, the oldest from %3: the source could not be asked for newer ones.")
+        .arg(saved)
+        .arg(quotes)
+        .arg(from);
 }
 
 void BaseWidget::note_topic_error(const QString& topic, const QString& error) {
@@ -624,9 +679,16 @@ void BaseWidget::update_topic_status_label() {
     if (!topic_status_label_)
         return;
     const int failed = failed_topic_count();
-    if (failed == 0 || !has_topic_data()) {
+    const QString saved = saved_quotes_line();
+    if ((failed == 0 && saved.isEmpty()) || !has_topic_data()) {
         topic_status_label_->setVisible(false);
         topic_status_label_->setToolTip(QString());
+        return;
+    }
+    if (failed == 0) {
+        topic_status_label_->setText(tr("STALE"));
+        topic_status_label_->setToolTip(saved);
+        topic_status_label_->setVisible(true);
         return;
     }
     int stale = 0; // failed but still showing an older value
@@ -639,6 +701,7 @@ void BaseWidget::update_topic_status_label() {
                                ? tr("Last refresh failed \xe2\x80\x94 showing the last data received.")
                                : tr("Some items could not be loaded.");
     topic_status_label_->setToolTip(header + QLatin1Char('\n') + topic_error_lines(8) + QLatin1Char('\n') +
+                                    (saved.isEmpty() ? QString() : saved + QLatin1Char('\n')) +
                                     tr("Click refresh to retry."));
     topic_status_label_->setVisible(true);
 }

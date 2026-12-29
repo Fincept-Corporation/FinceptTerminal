@@ -13,12 +13,14 @@
 
 #include "core/logging/Logger.h"
 #include "core/market/InstrumentCurrency.h"
+#include "core/market/MarketProfile.h"
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
 #include "services/markets/FxRateService.h"
 #include "services/portfolio/PortfolioValuation.h"
 #include "services/sectors/SectorResolver.h"
 #include "storage/repositories/PortfolioRepository.h"
+#include "storage/repositories/SettingsRepository.h"
 
 #include <QDate>
 #include <QDateTime>
@@ -31,6 +33,8 @@
 namespace fincept::services {
 
 namespace portfolio_service_detail {
+
+constexpr const char* kCostFxBasisKey = "portfolio.cost_fx_basis"; // one choice for every portfolio
 
 /// Trade dates arrive as "YYYY-MM-DD" (dialogs, imports) or as a full ISO
 /// date-time (legacy rows). Empty means "now".
@@ -55,6 +59,21 @@ double qty_epsilon(double held) {
 QString psd_instrument_ccy(const QString& symbol, const QString& base) {
     const QString c = core::market::currency_for_symbol(symbol);
     return c.isEmpty() ? base : c;
+}
+
+/// What the open lots cost, in quoted units of `symbol`. Lots paid for in another currency count at
+/// today's rate; NaN while that rate is not known.
+double psd_quoted_cost(const portfolio::LedgerPosition& p, const QString& symbol) {
+    const QString instr = core::market::currency_for_symbol(symbol);
+    if (instr.isEmpty())
+        return p.cost_local; // the symbol does not tell what it is quoted in: taken as traded
+    const QString to = core::market::major_currency(instr);
+    double cost = 0;
+    for (const auto& lot : p.lots)
+        cost += lot.currency == to
+                    ? lot.cost_local
+                    : lot.cost_local * FxRateService::instance().rate(lot.currency, to).value_or(portfolio::kAbsent);
+    return cost * core::market::minor_unit_divisor(instr);
 }
 
 } // namespace portfolio_service_detail
@@ -123,7 +142,7 @@ void PortfolioService::revalue_pending(bool history_arrived) {
     auto& fx = FxRateService::instance();
     QHash<QString, PendingValuation> ready;
     for (auto it = fx_pending_.begin(); it != fx_pending_.end();) {
-        const QString base = portfolio::base_currency_of(it->portfolio);
+        const QString base = portfolio::base_currency_of(it->job.portfolio);
         bool go = history_arrived && it->waiting_history;
         for (const QString& c : it->waiting_spot)
             go = go || fx.rate(c, base).has_value();
@@ -134,8 +153,8 @@ void PortfolioService::revalue_pending(bool history_arrived) {
             ++it;
         }
     }
-    for (auto it = ready.constBegin(); it != ready.constEnd(); ++it)
-        finalize_summary(it.key(), it->assets, it->portfolio, it->quotes);
+    for (const auto& p : std::as_const(ready))
+        finalize_summary(p.job);
 }
 
 // ── Storage failures ─────────────────────────────────────────────────────────
@@ -211,6 +230,16 @@ void PortfolioService::delete_portfolio(const QString& id) {
     fx_pending_.remove(id);
     auto r = PortfolioRepository::instance().delete_portfolio(id);
     if (r.is_ok()) {
+        // The answer of a history rebuild that is still running finds nothing to write to.
+        ++ledger_revision_[id];
+        history_running_.remove(id);
+        replay_pending_.remove(id);
+        history_retry_at_.remove(id);
+        history_unreadable_.remove(id);
+        history_state_.remove(id);
+        tax_rules_.remove(id);
+        SettingsRepository::instance().remove(portfolio::history_settings_key(id));
+        SettingsRepository::instance().remove(portfolio::tax_rules_key(id));
         emit portfolio_deleted(id);
         load_portfolios();
     } else {
@@ -220,10 +249,11 @@ void PortfolioService::delete_portfolio(const QString& id) {
 
 bool PortfolioService::update_portfolio_settings(const QString& id, const QString& benchmark,
                                                  std::optional<double> risk_free_override, bool track_cash,
-                                                 const QString& lot_method, int long_term_days) {
+                                                 const QString& lot_method, const portfolio::HoldingRule& long_term) {
     const QString spec = benchmark.trimmed();
     if (!spec.isEmpty() && parse_benchmark(spec).isEmpty()) {
-        emit operation_failed(id, tr("Benchmark must be a symbol (SPY) or a blend such as SPY:60,AGG:40."));
+        emit operation_failed(id, core::market::with_home_symbols(
+                                      tr("Benchmark must be a symbol (SPY) or a blend such as SPY:60,AGG:40.")));
         return false;
     }
     if (risk_free_override && (!std::isfinite(*risk_free_override) || *risk_free_override <= -0.05 ||
@@ -232,22 +262,58 @@ bool PortfolioService::update_portfolio_settings(const QString& id, const QStrin
         return false;
     }
     const QString method = portfolio::lot_method_key(portfolio::lot_method_from_key(lot_method));
-    if (long_term_days <= 0 || long_term_days > 36500) {
-        emit operation_failed(id, tr("The long-term holding period must be between 1 and 36500 days."));
+    if (!long_term.valid()) {
+        emit operation_failed(id, tr("The long-term holding period must be at least 1 day or month."));
         return false;
     }
-    auto r = PortfolioRepository::instance().update_portfolio_settings(id, spec, risk_free_override, track_cash,
-                                                                      method, long_term_days);
+    // The column keeps the rule in days for earlier versions of the terminal, as near as days can.
+    constexpr int kNever = 36500;
+    const int in_days = long_term.unit == portfolio::HoldingRule::Unit::Months
+                            ? std::min(kNever, long_term.count * 365 / 12)
+                        : long_term.unit == portfolio::HoldingRule::Unit::Days ? long_term.count
+                                                                               : kNever;
+    portfolio::TaxRules rules = tax_rules(id);
+    rules.long_term = long_term;
+    rules.long_term_chosen = true;
+    if (!save_tax_rules(id, rules))
+        return false;
+    auto r = PortfolioRepository::instance().update_portfolio_settings(id, spec, risk_free_override, track_cash, method,
+                                                                       in_days);
     if (r.is_err()) {
         fail_storage(id, tr("Could not save the settings."), r.error());
         return false;
     }
     invalidate_cache(id);
     analytics_cache_.remove(id);
-    // Cash tracking changes which rows are flows and what NAV is: replay history.
+    ++ledger_revision_[id]; // a summary still waiting for its quotes was started under the old settings
+    // Cash tracking changes which rows are flows and what a stored NAV means: replay history.
+    if (auto p = PortfolioRepository::instance().get_portfolio(id); p.is_ok())
+        note_history_basis(p.value());
     schedule_history_replay(id);
     emit portfolio_settings_changed(id);
     load_portfolios();
+    return true;
+}
+
+portfolio::CostFxBasis PortfolioService::cost_fx_basis() {
+    const auto r = SettingsRepository::instance().get(psd::kCostFxBasisKey);
+    return r.is_ok() ? portfolio::cost_fx_basis_from_string(r.value()) : portfolio::CostFxBasis::PurchaseDate;
+}
+
+bool PortfolioService::set_cost_fx_basis(const QString& portfolio_id, portfolio::CostFxBasis basis) {
+    auto r = SettingsRepository::instance().set(psd::kCostFxBasisKey, portfolio::cost_fx_basis_to_string(basis),
+                                                "portfolio");
+    if (r.is_err()) {
+        fail_storage(portfolio_id, tr("Could not save the settings."), r.error());
+        return false;
+    }
+    {
+        QMutexLocker lock(&cache_mutex_);
+        summary_cache_.clear();
+    }
+    if (auto all = PortfolioRepository::instance().list_portfolios(); all.is_ok())
+        for (const auto& p : all.value())
+            emit portfolio_settings_changed(p.id);
     return true;
 }
 
@@ -299,7 +365,6 @@ bool PortfolioService::record_transaction(const portfolio::Transaction& in, cons
     t.transaction_type = type;
     t.symbol = t.symbol.trimmed().toUpper();
     t.currency = t.currency.trimmed();
-    const QString date_in = t.transaction_date;
     t.transaction_date = psd::normalise_trade_date(t.transaction_date);
     const QString type_label = type.isEmpty() ? tr("Transaction") : type;
 
@@ -389,42 +454,36 @@ bool PortfolioService::record_transaction(const portfolio::Transaction& in, cons
         }
         if (type == tx::kSplit && !have_asset)
             return reject(tr("SPLIT rejected: %1 is not held in this portfolio.").arg(t.symbol));
+        // Enough units today does not mean that they were there on the date of the row, or that
+        // a later sale can spare them.
+        portfolio::Transaction entered = t;
+        entered.id = QStringLiteral("new");
+        entered.created_at = QStringLiteral("9999"); // after everything entered so far
+        const QString why =
+            uncovered_sale_text(t.symbol, held, before, before + QVector<portfolio::Transaction>{entered});
+        if (!why.isEmpty())
+            return reject(tr("%1 rejected: %2").arg(type_label, why));
     }
 
-    auto ins = repo.add_transaction(t);
-    if (ins.is_err()) {
+    // The row and the position it changes are stored together or not at all.
+    const auto stored = repo.atomically([&]() -> Result<void> {
+        auto ins = repo.add_transaction(t);
+        if (ins.is_err())
+            return Result<void>::err(ins.error());
+        t.id = ins.value();
+        if (!position_row)
+            return Result<void>::ok();
+        QHash<QString, AssetHint> hints;
+        hints.insert(t.symbol, AssetHint{broker_symbol, exchange, {}});
+        return reconcile_positions(pid, {t.symbol}, before, hints);
+    });
+    if (stored.is_err())
         return storage_reject(t.symbol.isEmpty() ? tr("Could not record the %1.").arg(type_label)
                                                  : tr("Could not record the %1 of %2.").arg(type_label, t.symbol),
-                              ins.error());
-    }
-    t.id = ins.value();
-
-    if (position_row) {
-        // A brand-new holding needs its row (with the broker pair) before reconciling.
-        if (type == tx::kBuy && !have_asset) {
-            const QString base = [&]() {
-                auto p = repo.get_portfolio(pid);
-                return portfolio::base_currency_of(p.is_ok() ? p.value().currency : QString(), pid);
-            }();
-            const QString instr = psd::psd_instrument_ccy(t.symbol, base);
-            double price_quoted = t.price;
-            if (!t.currency.isEmpty() &&
-                core::market::major_currency(t.currency) == core::market::major_currency(instr))
-                price_quoted = core::market::to_major_units(t.price, t.currency) * core::market::minor_unit_divisor(instr);
-            auto ar = repo.add_asset(pid, t.symbol, t.quantity, price_quoted, t.transaction_date, QString(),
-                                     broker_symbol, exchange);
-            if (ar.is_err())
-                LOG_ERROR("PortfolioSvc", "BUY in the ledger but the position row failed: " +
-                                              QString::fromStdString(ar.error()));
-        } else {
-            reconcile_position(pid, t.symbol, before);
-        }
-    }
+                              stored.error());
 
     invalidate_cache(pid);
-    // A back-dated row changes NAV on days that already have stored snapshots.
-    if (!date_in.trimmed().isEmpty() && d < QDate::currentDate())
-        schedule_history_replay(pid);
+    note_ledger_change(pid, nullptr, &t);
     if (type == tx::kBuy)
         emit asset_added(pid);
     else if (type == tx::kSell)
@@ -438,8 +497,6 @@ bool PortfolioService::record_transaction(const portfolio::Transaction& in, cons
 void PortfolioService::schedule_history_replay(const QString& portfolio_id) {
     if (portfolio_id.isEmpty())
         return;
-    // We are replaying anyway: compute_metrics()' one-shot replay need not start a second one.
-    backfill_attempted_.insert(portfolio_id);
     const bool first = replay_pending_.isEmpty();
     replay_pending_.insert(portfolio_id);
     if (!first)
@@ -447,7 +504,7 @@ void PortfolioService::schedule_history_replay(const QString& portfolio_id) {
     QTimer::singleShot(500, this, [this]() {
         const QSet<QString> pending = std::exchange(replay_pending_, QSet<QString>{});
         for (const QString& pid : pending)
-            backfill_history(pid);
+            ensure_history(pid);
     });
 }
 
@@ -485,11 +542,70 @@ QVector<portfolio::Transaction> PortfolioService::ledger(const QString& portfoli
     return r.is_ok() ? r.value() : QVector<portfolio::Transaction>{};
 }
 
+portfolio::TaxRules PortfolioService::tax_rules_of(const portfolio::Portfolio& p) {
+    auto it = tax_rules_.constFind(p.id);
+    if (it == tax_rules_.constEnd()) {
+        auto stored = SettingsRepository::instance().get(portfolio::tax_rules_key(p.id));
+        if (stored.is_err())
+            return with_home_tax_rules(portfolio::tax_rules_from_json({}, p.long_term_days));
+        it = tax_rules_.insert(p.id, portfolio::tax_rules_from_json(stored.value(), p.long_term_days));
+    }
+    return with_home_tax_rules(*it);
+}
+
+portfolio::TaxRules PortfolioService::with_home_tax_rules(portfolio::TaxRules rules) {
+    const auto& home = core::market::MarketProfileStore::instance().current();
+    // The US rules are the built-in ones; India keeps them too until its user picks another year.
+    if (home.country.isEmpty() || home.country == QLatin1String("US") || home.country == QLatin1String("IN"))
+        return rules;
+    if (!rules.year_chosen) {
+        rules.start_month = home.tax_year_month;
+        rules.start_day = home.tax_year_day;
+    }
+    if (!rules.long_term_chosen)
+        rules.long_term = home.long_term_months > 0
+                              ? portfolio::HoldingRule{portfolio::HoldingRule::Unit::Months, home.long_term_months}
+                              : portfolio::HoldingRule{portfolio::HoldingRule::Unit::None, 0};
+    return rules;
+}
+
+portfolio::TaxRules PortfolioService::tax_rules(const QString& portfolio_id) {
+    auto p = PortfolioRepository::instance().get_portfolio(portfolio_id);
+    return p.is_ok() ? tax_rules_of(p.value()) : portfolio::TaxRules{};
+}
+
+bool PortfolioService::save_tax_rules(const QString& portfolio_id, const portfolio::TaxRules& rules) {
+    auto r = SettingsRepository::instance().set(portfolio::tax_rules_key(portfolio_id),
+                                                portfolio::tax_rules_to_json(rules), "portfolio");
+    if (r.is_err()) {
+        fail_storage(portfolio_id, tr("Could not save the tax rules."), r.error());
+        return false;
+    }
+    tax_rules_.insert(portfolio_id, rules);
+    return true;
+}
+
+void PortfolioService::set_tax_year_start(const QString& portfolio_id, int month, int day) {
+    if (!QDate(2001, month, day).isValid())
+        return;
+    portfolio::TaxRules rules = tax_rules(portfolio_id);
+    rules.start_month = month;
+    rules.start_day = day;
+    rules.year_chosen = true;
+    save_tax_rules(portfolio_id, rules);
+}
+
+QSet<QString> PortfolioService::undated_purchases(const QString& portfolio_id) {
+    const QStringList ids = history_state(portfolio_id).in_kind;
+    return QSet<QString>(ids.begin(), ids.end());
+}
+
 portfolio::LedgerOptions PortfolioService::ledger_options(const portfolio::Portfolio& p,
-                                                          const QHash<QString, QString>& quote_ccy) const {
+                                                          const QHash<QString, QString>& quote_ccy) {
     portfolio::LedgerOptions opt;
     opt.method = portfolio::lot_method_from_key(p.lot_method);
-    opt.long_term_days = p.long_term_days > 0 ? p.long_term_days : 365;
+    opt.long_term = tax_rules_of(p).long_term;
+    opt.undated_lots = undated_purchases(p.id);
     opt.base_currency = portfolio::base_currency_of(p);
     opt.track_cash = p.track_cash;
     const QString base = opt.base_currency;
@@ -498,28 +614,20 @@ portfolio::LedgerOptions PortfolioService::ledger_options(const portfolio::Portf
         return q.isEmpty() ? psd::psd_instrument_ccy(symbol, base) : q;
     };
     // Snapshot of the cached daily FX history: the lambda may run on a worker thread.
-    QHash<QString, QMap<QDate, double>> hist;
+    QHash<QString, portfolio::FxHistorySeries> hist;
     for (auto it = fx_history_.constBegin(); it != fx_history_.constEnd(); ++it)
         if (it.key().endsWith(QLatin1Char('>') + base))
             hist.insert(it.key().section(QLatin1Char('>'), 0, 0), it.value());
     opt.historical_fx = [hist](const QString& ccy, const QDate& date) -> std::optional<double> {
         const auto it = hist.constFind(ccy);
-        if (it == hist.constEnd() || it->isEmpty())
-            return std::nullopt;
-        auto lb = it->upperBound(date); // first > date
-        if (lb == it->constBegin())
-            return std::nullopt;
-        --lb;
-        if (lb.key().daysTo(date) > 5)
-            return std::nullopt;
-        return lb.value();
+        return it == hist.constEnd() ? std::nullopt : portfolio::fx_rate_on(*it, date);
     };
     return opt;
 }
 
 portfolio::LedgerResult PortfolioService::replay_ledger(const QString& portfolio_id,
                                                         std::optional<portfolio::LotMethod> method,
-                                                        int long_term_days) const {
+                                                        std::optional<portfolio::HoldingRule> long_term) {
     auto& repo = PortfolioRepository::instance();
     auto p = repo.get_portfolio(portfolio_id);
     if (p.is_err())
@@ -527,87 +635,208 @@ portfolio::LedgerResult PortfolioService::replay_ledger(const QString& portfolio
     portfolio::LedgerOptions opt = ledger_options(p.value());
     if (method)
         opt.method = *method;
-    if (long_term_days > 0)
-        opt.long_term_days = long_term_days;
+    if (long_term)
+        opt.long_term = *long_term;
     auto txns = repo.get_transactions(portfolio_id, /*limit=*/1000000);
     if (txns.is_err())
         return {};
     return portfolio::replay_ledger(txns.value(), opt);
 }
 
-void PortfolioService::reconcile_position(const QString& portfolio_id, const QString& symbol,
-                                          const QVector<portfolio::Transaction>& before) {
+portfolio::CashReview PortfolioService::cash_review(const QString& portfolio_id) {
+    return portfolio::review_cash(replay_ledger(portfolio_id).cash_moves);
+}
+
+QString PortfolioService::cash_shortfall_note(const QString& portfolio_id) {
+    const auto p = PortfolioRepository::instance().get_portfolio(portfolio_id);
+    if (p.is_err() || !p.value().track_cash || cash_review(portfolio_id).missing.isEmpty())
+        return {};
+    return tr(
+        "This portfolio tracks cash, and more was spent than its ledger shows coming in. What is missing counts as "
+        "borrowed money until it is recorded: Portfolio Settings can add the deposits.");
+}
+
+bool PortfolioService::record_missing_deposits(const QString& portfolio_id) {
+    auto& repo = PortfolioRepository::instance();
+    const auto port = repo.get_portfolio(portfolio_id);
+    const auto ledger = repo.get_transactions(portfolio_id, /*limit=*/1000000);
+    if (port.is_err() || ledger.is_err()) {
+        fail_storage(portfolio_id, tr("Could not read the ledger to add the deposits."),
+                     port.is_err() ? port.error() : ledger.error());
+        return false;
+    }
+    const portfolio::LedgerOptions opt = ledger_options(port.value());
+    const auto cash = portfolio::review_cash(portfolio::replay_ledger(ledger.value(), opt).cash_moves);
+    if (cash.missing.isEmpty())
+        return true;
+    LedgerBatch batch;
+    batch.rows = portfolio::deposit_rows(cash.missing, opt.base_currency);
+    for (auto& t : batch.rows) {
+        t.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        t.portfolio_id = portfolio_id;
+        t.notes = tr("Money for the payments of this day, added in Portfolio Settings");
+    }
+    portfolio::stamp_entry_order(batch.rows, portfolio::history_stamp(QDateTime::currentDateTimeUtc()));
+    const auto stored =
+        repo.atomically([&]() -> Result<void> { return store_rows(portfolio_id, batch, ledger.value()); });
+    if (stored.is_err()) {
+        fail_storage(portfolio_id, tr("Could not add the deposits."), stored.error());
+        return false;
+    }
+    LOG_INFO("PortfolioSvc", QString("%1 missing deposit(s) added to %2").arg(batch.rows.size()).arg(portfolio_id));
+    rows_stored(portfolio_id, batch);
+    load_transactions(portfolio_id, 50);
+    emit ledger_changed(portfolio_id);
+    return true;
+}
+
+QString PortfolioService::uncovered_sale_text(const QString& symbol, double held,
+                                              const QVector<portfolio::Transaction>& before,
+                                              const QVector<portfolio::Transaction>& after) {
+    // Units held before the ledger's first row are not in it: then it cannot tell what was there.
+    const double explained = portfolio::replay_ledger(before, {}).positions.value(symbol).quantity;
+    if (std::abs(explained - held) > psd::qty_epsilon(std::max(explained, held)) * 1e3)
+        return {};
+    const auto sales = portfolio::newly_uncovered_sales(before, after, symbol);
+    if (sales.isEmpty())
+        return {};
+    const auto& s = sales.first();
+    return tr("%1 %2 sold on %3 would exceed the %4 held on that date.")
+        .arg(QString::number(s.quantity, 'g', 12), s.symbol, s.date.toString(Qt::ISODate),
+             QString::number(s.held, 'g', 12));
+}
+
+Result<void> PortfolioService::reconcile_positions(const QString& portfolio_id, const QStringList& symbols,
+                                                   const QVector<portfolio::Transaction>& before,
+                                                   const QHash<QString, AssetHint>& hints) {
     auto& repo = PortfolioRepository::instance();
     auto after_r = repo.get_transactions(portfolio_id, /*limit=*/1000000);
+    if (after_r.is_err())
+        return Result<void>::err(after_r.error());
     auto port_r = repo.get_portfolio(portfolio_id);
-    if (after_r.is_err() || port_r.is_err())
-        return;
+    if (port_r.is_err())
+        return Result<void>::err(port_r.error());
+    auto assets_r = repo.get_assets(portfolio_id);
+    if (assets_r.is_err())
+        return Result<void>::err(assets_r.error());
     const portfolio::Portfolio port = port_r.value();
-    portfolio::LedgerOptions opt = ledger_options(port);
+    const portfolio::LedgerOptions opt = ledger_options(port);
     const auto b_res = portfolio::replay_ledger(before, opt);
     const auto a_res = portfolio::replay_ledger(after_r.value(), opt);
-    const auto b = b_res.positions.value(symbol);
-    const auto a = a_res.positions.value(symbol);
 
-    double cur_qty = 0, cur_avg = 0;
-    bool have_asset = false;
-    if (auto assets = repo.get_assets(portfolio_id); assets.is_ok()) {
-        for (const auto& asset : assets.value()) {
-            if (asset.symbol == symbol) {
-                cur_qty = asset.quantity;
-                cur_avg = asset.avg_buy_price;
-                have_asset = true;
-                break;
-            }
-        }
-    }
+    for (const QString& symbol : symbols) {
+        auto b = b_res.positions.value(symbol);
+        auto a = a_res.positions.value(symbol);
+        const auto asset = std::find_if(assets_r.value().cbegin(), assets_r.value().cend(),
+                                        [&symbol](const portfolio::PortfolioAsset& x) { return x.symbol == symbol; });
+        const bool have_asset = asset != assets_r.value().cend();
+        const double cur_qty = have_asset ? asset->quantity : 0.0, cur_avg = have_asset ? asset->avg_buy_price : 0.0;
 
-    const QString instr = psd::psd_instrument_ccy(symbol, port.currency);
-    const double divisor = core::market::minor_unit_divisor(instr);
-    const bool ledger_explained = std::abs(cur_qty - b.quantity) <= psd::qty_epsilon(std::max(cur_qty, b.quantity)) * 1e3;
-    double new_qty = a.quantity;
-    double new_avg = (a.quantity > 0 && std::isfinite(a.cost_local)) ? a.cost_local / a.quantity * divisor : cur_avg;
-    if (!ledger_explained) {
-        // The position pre-dates its ledger (imported from a broker, or added before
-        // transactions were recorded). Rewriting it from the ledger would drop that
-        // base, so move it by the ledger delta only. A split scales the stored
-        // quantity and average price by its factor; a buy blends its price in.
-        double factor = 1.0;
-        for (const auto& t : after_r.value()) {
-            if (t.transaction_type.toUpper() != portfolio::txn::kSplit || t.symbol != symbol)
-                continue;
-            const bool existed = std::any_of(before.begin(), before.end(), [&t](const auto& o) { return o.id == t.id; });
-            if (!existed && t.quantity > 0)
-                factor *= t.quantity;
-        }
-        const double delta = a.quantity - b.quantity * factor;
-        new_qty = cur_qty * factor + delta;
-        new_avg = factor > 0 ? cur_avg / factor : cur_avg;
-        if (delta > 0 && new_qty > 0 && std::isfinite(a.cost_local) && std::isfinite(b.cost_local)) {
-            const double added_cost_quoted = (a.cost_local - b.cost_local) * divisor;
-            new_avg = (cur_qty * factor * new_avg + added_cost_quoted) / new_qty;
-        }
-        LOG_WARN("PortfolioSvc", QString("%1: position %2 not explained by its ledger (%3) — applied delta only")
-                                     .arg(symbol)
-                                     .arg(cur_qty)
-                                     .arg(b.quantity));
-    }
+        const double paid = a.cost_local;
+        b.cost_local = psd::psd_quoted_cost(b, symbol);
+        a.cost_local = psd::psd_quoted_cost(a, symbol);
+        const auto now = portfolio::position_after({cur_qty, cur_avg}, b, a,
+                                                   portfolio::split_product(after_r.value(), symbol) /
+                                                       portfolio::split_product(before, symbol));
+        const double new_qty = now.quantity;
+        double new_avg = now.average;
+        if (!(new_avg > 0) && a.quantity > 0 && std::isfinite(paid))
+            new_avg = paid / a.quantity; // no rate to the instrument's currency yet: the average as paid
+        if (std::abs(new_qty - a.quantity) > psd::qty_epsilon(std::max(new_qty, a.quantity)) * 1e3)
+            LOG_WARN("PortfolioSvc", QString("%1: %2 of %3 units held are not in the ledger")
+                                         .arg(symbol)
+                                         .arg(new_qty - a.quantity)
+                                         .arg(new_qty));
 
-    if (new_qty <= psd::qty_epsilon(std::max(cur_qty, a.quantity))) {
-        if (have_asset)
-            repo.remove_asset(portfolio_id, symbol);
-    } else if (have_asset) {
-        repo.update_asset(portfolio_id, symbol, new_qty, new_avg);
-    } else {
-        repo.add_asset(portfolio_id, symbol, new_qty, new_avg,
-                       a.first_date.isValid() ? a.first_date.toString(Qt::ISODate) : QString());
+        const AssetHint hint = hints.value(symbol);
+        auto r = Result<void>::ok();
+        if (new_qty <= psd::qty_epsilon(std::max(cur_qty, a.quantity))) {
+            if (have_asset)
+                r = repo.remove_asset(portfolio_id, symbol);
+        } else if (have_asset) {
+            r = repo.update_asset(portfolio_id, symbol, new_qty, new_avg);
+            if (r.is_ok() && !hint.broker_symbol.isEmpty() &&
+                (asset->broker_symbol != hint.broker_symbol || asset->exchange != hint.exchange))
+                r = repo.set_asset_broker(portfolio_id, symbol, hint.broker_symbol, hint.exchange);
+            if (r.is_ok() && asset->sector.isEmpty() && !hint.sector.isEmpty())
+                r = repo.set_asset_sector(portfolio_id, symbol, hint.sector);
+        } else {
+            auto added = repo.add_asset(portfolio_id, symbol, new_qty, new_avg,
+                                        a.first_date.isValid() ? a.first_date.toString(Qt::ISODate) : QString(),
+                                        hint.sector, hint.broker_symbol, hint.exchange);
+            if (added.is_err())
+                r = Result<void>::err(added.error());
+        }
+        if (r.is_err())
+            return r;
     }
+    return Result<void>::ok();
+}
+
+Result<void> PortfolioService::store_rows(const QString& portfolio_id, const LedgerBatch& batch,
+                                          const QVector<portfolio::Transaction>& before) {
+    auto r = PortfolioRepository::instance().insert_transactions(batch.rows);
+    if (r.is_err())
+        return r;
+    QStringList symbols;
+    for (const auto& t : batch.rows)
+        if (!t.symbol.isEmpty() && !symbols.contains(t.symbol) &&
+            portfolio::row_moves_nav(t.transaction_type, /*track_cash=*/false))
+            symbols.append(t.symbol);
+    return reconcile_positions(portfolio_id, symbols, before, batch.hints);
+}
+
+void PortfolioService::rows_stored(const QString& portfolio_id, const LedgerBatch& batch) {
+    note_rows_added(portfolio_id, batch.rows, batch.in_kind);
+    invalidate_cache(portfolio_id);
+    analytics_cache_.remove(portfolio_id);
+    // The sectors that came with the rows are authoritative; the others are looked up.
+    for (auto it = batch.hints.constBegin(); it != batch.hints.constEnd(); ++it)
+        if (!it->sector.isEmpty())
+            SectorResolver::instance().remember(it.key(), it->sector);
+    QStringList unresolved;
+    if (auto assets = PortfolioRepository::instance().get_assets(portfolio_id); assets.is_ok())
+        for (const auto& a : assets.value())
+            if (a.sector.isEmpty())
+                unresolved << a.symbol;
+    if (!unresolved.isEmpty())
+        SectorResolver::instance().prefetch(unresolved);
+}
+
+void PortfolioService::ledger_synced(const QString& portfolio_id, const SyncedRows& rows) {
+    if (auto p = PortfolioRepository::instance().get_portfolio(portfolio_id); p.is_ok())
+        note_history_basis(p.value()); // the base currency may have been changed on the other device
+    for (const auto& c : rows.changed)
+        note_ledger_change(portfolio_id, &c.first, &c.second);
+    for (const auto& t : rows.removed)
+        note_ledger_change(portfolio_id, &t, nullptr);
+    LedgerBatch batch;
+    batch.rows = rows.added;
+    batch.in_kind = rows.in_kind;
+    rows_stored(portfolio_id, batch);
+    emit ledger_changed(portfolio_id);
+    if (rows.fields_changed)
+        load_portfolios();
+}
+
+double PortfolioService::stored_quantity(const QString& portfolio_id, const QString& symbol) {
+    double quantity = 0;
+    if (auto assets = PortfolioRepository::instance().get_assets(portfolio_id); assets.is_ok())
+        for (const auto& a : assets.value())
+            if (a.symbol == symbol)
+                quantity += a.quantity;
+    return quantity;
 }
 
 bool PortfolioService::update_transaction(const QString& portfolio_id, const QString& id, double qty, double price,
                                           const QString& date, const QString& notes) {
     if (!psd::positive_finite(qty) || !std::isfinite(price) || price < 0) {
         emit operation_failed(portfolio_id, tr("Edit rejected: quantity must be > 0 and price ≥ 0."));
+        return false;
+    }
+    const QDate new_date = QDate::fromString(date.trimmed().left(10), Qt::ISODate);
+    if (!new_date.isValid() || new_date > QDate::currentDate().addDays(1)) {
+        emit operation_failed(portfolio_id, tr("Edit rejected: the date must be YYYY-MM-DD and not in the future."));
         return false;
     }
     auto& repo = PortfolioRepository::instance();
@@ -622,19 +851,34 @@ bool PortfolioService::update_transaction(const QString& portfolio_id, const QSt
         emit operation_failed(portfolio_id, tr("Edit rejected: the transaction no longer exists."));
         return false;
     }
-    const QString symbol = it->symbol;
-    const QString type = it->transaction_type.toUpper();
+    const portfolio::Transaction was = *it;
+    portfolio::Transaction is = was;
+    is.quantity = qty;
+    is.price = price;
+    is.transaction_date = date.trimmed();
+    is.notes = notes;
+    const bool position_row = portfolio::row_moves_nav(was.transaction_type, /*track_cash=*/false);
+    if (position_row) {
+        auto after = before;
+        after[std::distance(before.begin(), it)] = is;
+        const QString why = uncovered_sale_text(was.symbol, stored_quantity(portfolio_id, was.symbol), before, after);
+        if (!why.isEmpty()) {
+            fail(portfolio_id, tr("Edit rejected: %1 Correct or delete that sale first.").arg(why));
+            return false;
+        }
+    }
 
-    auto r = repo.update_transaction(id, qty, price, date, notes);
+    const auto r = repo.atomically([&]() -> Result<void> {
+        auto saved = repo.update_transaction(id, is.quantity, is.price, is.transaction_date, is.notes);
+        return saved.is_ok() && position_row ? reconcile_positions(portfolio_id, {was.symbol}, before) : saved;
+    });
     if (r.is_err()) {
         fail_storage(portfolio_id, tr("Could not save the edit."), r.error());
         return false;
     }
-    if (type == portfolio::txn::kBuy || type == portfolio::txn::kSell || type == portfolio::txn::kSplit)
-        reconcile_position(portfolio_id, symbol, before);
 
     invalidate_cache(portfolio_id);
-    schedule_history_replay(portfolio_id); // the stored NAV history was replayed from the old ledger
+    note_ledger_change(portfolio_id, &was, &is); // stored NAVs were replayed from the old ledger
     emit ledger_changed(portfolio_id);
     return true;
 }
@@ -659,16 +903,25 @@ bool PortfolioService::update_transaction_costs(const QString& portfolio_id, con
         emit operation_failed(portfolio_id, tr("Edit rejected: the transaction no longer exists."));
         return false;
     }
-    auto r = repo.update_transaction_costs(id, fees, taxes, currency, fx_rate, lot_id);
+    const portfolio::Transaction was = *it;
+    portfolio::Transaction is = was;
+    is.fees = fees;
+    is.taxes = taxes;
+    is.currency = currency.trimmed();
+    is.fx_rate = fx_rate;
+    is.lot_id = lot_id;
+    const auto r = repo.atomically([&]() -> Result<void> {
+        auto saved = repo.update_transaction_costs(id, is.fees, is.taxes, is.currency, is.fx_rate, is.lot_id);
+        return saved.is_ok() && portfolio::row_moves_nav(was.transaction_type, /*track_cash=*/false)
+                   ? reconcile_positions(portfolio_id, {was.symbol}, before)
+                   : saved;
+    });
     if (r.is_err()) {
         fail_storage(portfolio_id, tr("Could not save the edit."), r.error());
         return false;
     }
-    const QString type = it->transaction_type.toUpper();
-    if (type == portfolio::txn::kBuy || type == portfolio::txn::kSell)
-        reconcile_position(portfolio_id, it->symbol, before);
     invalidate_cache(portfolio_id);
-    schedule_history_replay(portfolio_id);
+    note_ledger_change(portfolio_id, &was, &is);
     emit ledger_changed(portfolio_id);
     return true;
 }
@@ -676,31 +929,39 @@ bool PortfolioService::update_transaction_costs(const QString& portfolio_id, con
 bool PortfolioService::delete_transaction(const QString& id, const QString& portfolio_id) {
     auto& repo = PortfolioRepository::instance();
     auto before_r = repo.get_transactions(portfolio_id, /*limit=*/1000000);
-    QString symbol;
-    QString type;
-    QVector<portfolio::Transaction> before;
-    if (before_r.is_ok()) {
-        before = before_r.value();
-        for (const auto& t : before) {
-            if (t.id == id) {
-                symbol = t.symbol;
-                type = t.transaction_type.toUpper();
-                break;
-            }
+    if (before_r.is_err()) {
+        fail_storage(portfolio_id, tr("Could not delete the transaction."), before_r.error());
+        return false;
+    }
+    const auto before = before_r.value();
+    const auto it = std::find_if(before.begin(), before.end(), [&id](const auto& t) { return t.id == id; });
+    if (it == before.end()) {
+        fail(portfolio_id, tr("Not deleted: the transaction no longer exists."));
+        return false;
+    }
+    const portfolio::Transaction was = *it;
+    const bool position_row = portfolio::row_moves_nav(was.transaction_type, /*track_cash=*/false);
+    if (position_row) {
+        auto after = before;
+        after.removeAt(std::distance(before.begin(), it));
+        const QString why = uncovered_sale_text(was.symbol, stored_quantity(portfolio_id, was.symbol), before, after);
+        if (!why.isEmpty()) {
+            fail(portfolio_id, tr("Not deleted: %1 Correct or delete that sale first.").arg(why));
+            return false;
         }
     }
 
-    auto r = repo.delete_transaction(id);
+    const auto r = repo.atomically([&]() -> Result<void> {
+        auto deleted = repo.delete_transaction(id);
+        return deleted.is_ok() && position_row ? reconcile_positions(portfolio_id, {was.symbol}, before) : deleted;
+    });
     if (r.is_err()) {
         fail_storage(portfolio_id, tr("Could not delete the transaction."), r.error());
         return false;
     }
-    if (!symbol.isEmpty() &&
-        (type == portfolio::txn::kBuy || type == portfolio::txn::kSell || type == portfolio::txn::kSplit))
-        reconcile_position(portfolio_id, symbol, before);
 
     invalidate_cache(portfolio_id);
-    schedule_history_replay(portfolio_id);
+    note_ledger_change(portfolio_id, &was, nullptr);
     emit ledger_changed(portfolio_id);
     return true;
 }

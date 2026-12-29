@@ -79,12 +79,13 @@ QString user_prompt(const MarketSnapshot& market, const AccountView& acct, const
     if (acct.positions.isEmpty())
         s += QStringLiteral("no open positions\n");
     for (const auto& p : acct.positions)
-        s += QStringLiteral("%1 %2 qty %3 @ entry %4 (%5x) | uPnL $%6\n")
+        s += QStringLiteral("%1 %2 qty %3 @ entry %4 (%5x) | uPnL $%6%7\n")
                  .arg(p.side.toUpper(), p.coin)
                  .arg(p.qty, 0, 'g', 8)
                  .arg(p.entry_price, 0, 'g', 8)
                  .arg(p.leverage, 0, 'f', 1)
-                 .arg(acct.upnl.value(p.coin), 0, 'f', 2);
+                 .arg(acct.upnl.value(p.coin), 0, 'f', 2)
+                 .arg(acct.not_current.contains(p.coin) ? QStringLiteral(" (at the last known price)") : QString());
     if (!recent.isEmpty()) {
         s += QStringLiteral("\nYOUR RECENT DECISIONS\n");
         for (const auto& d : recent)

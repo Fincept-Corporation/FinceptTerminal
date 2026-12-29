@@ -39,12 +39,15 @@ class AgentsViewPanel : public QWidget {
     /// false while discovery has not listed it.
     bool select_agent(const QString& agent_id);
     QString selected_agent_id() const;
+    /// Provider and model a run from this panel uses now, as shown under the profile choice.
+    QString run_model_text() const;
 
   public slots:
     void apply_tools_selection(const QStringList& tools);
 
   signals:
     void add_agent_to_team(services::AgentInfo agent);
+    void run_model_changed();
 
   protected:
     void showEvent(QShowEvent* event) override;

@@ -1,10 +1,13 @@
 #include "screens/node_editor/NodeEditorScreen.h"
 
 #include "core/agent/AgentRiskMarkers.h"
+#include "core/i18n/CatalogTexts.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "core/session/ScreenStateManager.h"
 #include "screens/common/CommandRows.h"
 #include "screens/node_editor/NodeEditorCommands.h"
+#include "screens/node_editor/NodeTexts.h"
 #include "screens/node_editor/canvas/EdgeItem.h"
 #include "screens/node_editor/canvas/MiniMap.h"
 #include "screens/node_editor/canvas/NodeCanvas.h"
@@ -16,6 +19,7 @@
 #include "screens/node_editor/toolbar/DeployDialog.h"
 #include "screens/node_editor/toolbar/NodeEditorToolbar.h"
 #include "services/cloud/CloudSyncEngine.h"
+#include "services/portfolio/DemoHoldings.h"
 #include "services/workflow/NodeRegistry.h"
 #include "services/workflow/WorkflowExecutor.h"
 #include "services/workflow/WorkflowService.h"
@@ -44,7 +48,9 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <cmath>
 #include <iterator>
+#include <utility>
 
 namespace fincept::workflow {
 
@@ -664,7 +670,7 @@ void NodeEditorScreen::on_node_drop(const QString& type_id, const QPointF& scene
     NodeDef def;
     def.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     def.type = type_id;
-    def.name = type_def->display_name;
+    def.name = node_name_text(*type_def); // the user's own label from here on
     def.type_version = type_def->version;
     def.x = scene_pos.x();
     def.y = scene_pos.y();
@@ -675,7 +681,7 @@ void NodeEditorScreen::on_node_drop(const QString& type_id, const QPointF& scene
             def.parameters[param.key] = param.default_value;
     }
 
-    push_add_nodes({def}, {}, tr("Add %1").arg(type_def->display_name));
+    push_add_nodes({def}, {}, tr("Add %1").arg(def.name));
 }
 
 void NodeEditorScreen::on_node_selected(const QString& node_id) {
@@ -991,7 +997,7 @@ void NodeEditorScreen::start_run(const QString& from_node_id, bool already_confi
         }
     }
 
-    if (!validate_before_run(will_run))
+    if (!validate_before_run(will_run, from_node_id.isEmpty() ? nullptr : &wf))
         return;
     if (!confirm_run(will_run, from_node_id.isEmpty() ? tr("Execute Workflow") : tr("Execute From Here"),
                      already_confirmed))
@@ -1024,18 +1030,23 @@ void NodeEditorScreen::start_run(const QString& from_node_id, bool already_confi
         WorkflowService::instance().execute_from_node(wf, from_node_id);
 }
 
-bool NodeEditorScreen::validate_before_run(const WorkflowDef& wf) {
+bool NodeEditorScreen::validate_before_run(const WorkflowDef& wf, const WorkflowDef* whole) {
     for (auto* item : scene_->node_items())
         item->set_execution_state("idle");
 
-    const auto issues = WorkflowService::validate(wf);
+    auto issues = WorkflowService::validate(wf, whole);
     if (issues.isEmpty())
         return true;
+    // Problems that stop the run come first; warnings are asked about once there are none.
+    const bool only_warnings = std::all_of(issues.cbegin(), issues.cend(),
+                                           [](const WorkflowService::ValidationIssue& is) { return is.warning; });
+    if (!only_warnings)
+        issues.removeIf([](const WorkflowService::ValidationIssue& is) { return is.warning; });
 
     // Group messages per node and mark each offending node on the canvas.
     QHash<QString, QStringList> per_node;
     QStringList order;
-    for (const auto& is : issues) {
+    for (const auto& is : std::as_const(issues)) {
         if (!per_node.contains(is.node_id))
             order << is.node_id;
         per_node[is.node_id] << is.message;
@@ -1062,6 +1073,23 @@ bool NodeEditorScreen::validate_before_run(const WorkflowDef& wf) {
     QString text = lines.mid(0, shown).join(QLatin1Char('\n'));
     if (lines.size() > shown)
         text += QLatin1Char('\n') + tr("…and %n more", "", static_cast<int>(lines.size()) - shown);
+    if (only_warnings) {
+        QMessageBox box(this);
+        box.setIcon(QMessageBox::Warning);
+        box.setWindowTitle(tr("Check the wiring"));
+        box.setText(tr("Some order nodes will not do what the wiring suggests (outlined in red)."));
+        box.setInformativeText(text);
+        auto* proceed = box.addButton(tr("Run anyway"), QMessageBox::AcceptRole);
+        proceed->setProperty("fincept_agent_risk", "order"); // same kind as EXECUTE
+        box.addButton(QMessageBox::Cancel);
+        box.setDefaultButton(QMessageBox::Cancel); // Enter must not fire it
+        box.exec();
+        const bool go = box.clickedButton() == proceed;
+        LOG_WARN("NodeEditor", QString("%1 wiring warning(s) — user %2")
+                                   .arg(issues.size())
+                                   .arg(go ? QStringLiteral("runs anyway") : QStringLiteral("cancelled")));
+        return go;
+    }
     QMessageBox::warning(this, tr("Workflow not ready"),
                          tr("Fix these before running (offending nodes are outlined in red):\n\n%1").arg(text));
     LOG_WARN("NodeEditor", QString("Run blocked by %1 validation issue(s)").arg(issues.size()));
@@ -1231,11 +1259,38 @@ void NodeEditorScreen::load_template(int idx) {
     properties_->clear();
     auto& reg = NodeRegistry::instance();
 
+    // The templates are written with US samples; elsewhere they open on the user's own market:
+    // the same roles, played by its large caps, its benchmark fund and its sector funds.
+    const auto& home = core::market::MarketProfileStore::instance().current();
+    const bool us_market = home.id == QLatin1String("US") || home.id == QLatin1String("GLOBAL");
+    const auto recast = [&home, us_market](QString text) {
+        if (us_market)
+            return text;
+        // A sector fund is played by a share of that kind of company.
+        text.replace(QStringLiteral("XLK (Tech)"), QStringLiteral("AAPL"));
+        text.replace(QStringLiteral("XLF (Finance)"), QStringLiteral("MSFT"));
+        text.replace(QStringLiteral("XLK"), QStringLiteral("AAPL"));
+        text.replace(QStringLiteral("XLF"), QStringLiteral("MSFT"));
+        text.replace(QStringLiteral("NASDAQ"), home.venues.value(0));
+        text.replace(QStringLiteral("NYSE"), home.venues.value(0));
+        text.replace(QStringLiteral("Order Qty: 10"), QStringLiteral("Order Qty: 100"));
+        text.replace(QStringLiteral("Order Qty: 5"), QStringLiteral("Order Qty: 100"));
+        return text;
+    };
+    const auto localise = [&recast, us_market](const QString& text) {
+        return us_market ? text : core::market::with_home_symbols(recast(text));
+    };
+    // A node's name is the user's label: it is written in the user's language.
+    const auto label = [&recast, us_market](const QString& name) {
+        const QString text = i18n::catalog_text(recast(name));
+        return us_market ? text : core::market::with_home_symbols(text);
+    };
+
     auto make_node = [&](const QString& type, const QString& name, double x, double y) -> NodeDef {
         NodeDef nd;
         nd.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
         nd.type = type;
-        nd.name = name;
+        nd.name = label(name);
         nd.x = x;
         nd.y = y;
         const auto* td = reg.find(type);
@@ -1262,7 +1317,22 @@ void NodeEditorScreen::load_template(int idx) {
     };
 
     // Helper to set params on a node after creation
-    auto set_param = [&](NodeDef& nd, const QString& key, const QJsonValue& val) {
+    auto set_param = [&](NodeDef& nd, const QString& key, const QJsonValue& sample) {
+        QJsonValue val = sample;
+        if (!us_market) {
+            // Orders of 100 shares, the usual lot, against a paper account of the local size.
+            if (key == QLatin1String("quantity"))
+                val = 100;
+            else if (nd.type == QLatin1String("core.set") && key == QLatin1String("value")) {
+                const QString what = nd.parameters.value(QStringLiteral("key")).toString();
+                if (what == QLatin1String("quantity"))
+                    val = QStringLiteral("100");
+                else if (what == QLatin1String("portfolio_value"))
+                    val = QString::number(core::market::default_paper_balance(home.base_currency), 'f', 0);
+            } else if (sample.isString()) {
+                val = localise(sample.toString());
+            }
+        }
         nd.parameters[key] = val;
         auto* item = scene_->find_node(nd.id);
         if (item)
@@ -1278,7 +1348,7 @@ void NodeEditorScreen::load_template(int idx) {
         auto n3 = make_node("output.results_display", "Show Result", 700, 200);
         make_edge(n1.id, "output_main", n2.id, "input_0");
         make_edge(n2.id, "output_main", n3.id, "input_0");
-        toolbar_->set_workflow_name("Hello World");
+        toolbar_->set_workflow_name(i18n::catalog_text("Hello World"));
     } else if (idx == 1) {
         // ── 2. Stock Quote Lookup ──────────────────────────────────
         auto n1 = make_node("trigger.manual", "Start", 100, 200);
@@ -1297,7 +1367,7 @@ void NodeEditorScreen::load_template(int idx) {
         make_edge(n3.id, "output_main", n5.id, "input_1");
         make_edge(n4.id, "output_main", n5.id, "input_2");
         make_edge(n5.id, "output_main", n6.id, "input_0");
-        toolbar_->set_workflow_name("Stock Quote Lookup");
+        toolbar_->set_workflow_name(i18n::catalog_text("Stock Quote Lookup"));
     } else if (idx == 2) {
         // ── 3. Multi-Indicator Scanner ─────────────────────────────
         auto n1 = make_node("trigger.manual", "Start", 100, 250);
@@ -1322,7 +1392,7 @@ void NodeEditorScreen::load_template(int idx) {
         make_edge(n4.id, "output_main", n6.id, "input_1");
         make_edge(n5.id, "output_main", n6.id, "input_2");
         make_edge(n6.id, "output_main", n7.id, "input_0");
-        toolbar_->set_workflow_name("Multi-Indicator Scanner");
+        toolbar_->set_workflow_name(i18n::catalog_text("Multi-Indicator Scanner"));
     } else if (idx == 3) {
         // ── 4. Sector Correlation ──────────────────────────────────
         auto n1 = make_node("trigger.manual", "Start", 100, 200);
@@ -1347,7 +1417,7 @@ void NodeEditorScreen::load_template(int idx) {
         make_edge(n4.id, "output_main", n5.id, "input_2");
         make_edge(n5.id, "output_main", n6.id, "input_0");
         make_edge(n6.id, "output_main", n7.id, "input_0");
-        toolbar_->set_workflow_name("Sector Correlation Analysis");
+        toolbar_->set_workflow_name(i18n::catalog_text("Sector Correlation Analysis"));
     } else if (idx == 4) {
         // ── 5. Economic Dashboard ──────────────────────────────────
         auto n1 = make_node("trigger.manual", "Start", 100, 250);
@@ -1366,13 +1436,22 @@ void NodeEditorScreen::load_template(int idx) {
         make_edge(n3.id, "output_main", n5.id, "input_1");
         make_edge(n4.id, "output_main", n5.id, "input_2");
         make_edge(n5.id, "output_main", n6.id, "input_0");
-        toolbar_->set_workflow_name("Economic Dashboard");
+        toolbar_->set_workflow_name(i18n::catalog_text("Economic Dashboard"));
     } else if (idx == 5) {
         // ── 6. Price Alert Trading ─────────────────────────────────
-        auto n1 = make_node("trigger.price_alert", "AAPL > $200", 100, 200);
+        // The level is a sample a little above a past price of the share (edit it).
+        double level = 200.0;
+        if (!us_market)
+            for (const auto& h : services::portfolio_demo::demo_holdings(home.id))
+                if (home.movers.value(0) == QLatin1String(h.symbol))
+                    level = std::ceil(h.price * 1.1);
+        auto n1 = make_node("trigger.price_alert",
+                            us_market ? QStringLiteral("AAPL > $200")
+                                      : QStringLiteral("%1 > %2").arg(home.movers.value(0)).arg(level, 0, 'f', 0),
+                            100, 200);
         set_param(n1, "symbol", "AAPL");
         set_param(n1, "condition", "above");
-        set_param(n1, "price", 200.0);
+        set_param(n1, "price", level);
         auto n2 = make_node("market.get_quote", "Latest Quote", 400, 200);
         set_param(n2, "symbol", "AAPL");
         // Risk Check sizes the trade from quantity x price against portfolio_value and
@@ -1400,7 +1479,7 @@ void NodeEditorScreen::load_template(int idx) {
         make_edge(n3.id, "output_fail", n5.id, "input_0");
         make_edge(n4.id, "output_main", n6.id, "input_0");
         make_edge(n5.id, "output_main", n7.id, "input_0");
-        toolbar_->set_workflow_name("Price Alert Auto-Trade");
+        toolbar_->set_workflow_name(i18n::catalog_text("Price Alert Auto-Trade"));
     } else if (idx == 6) {
         // ── 7. Mean Reversion Strategy ─────────────────────────────
         auto n1 = make_node("trigger.manual", "Start", 100, 250);
@@ -1445,7 +1524,7 @@ void NodeEditorScreen::load_template(int idx) {
         make_edge(n5.id, "output_fail", n10.id, "input_0");
         make_edge(n6.id, "output_main", n8.id, "input_0");
         make_edge(n7.id, "output_main", n9.id, "input_0");
-        toolbar_->set_workflow_name("Mean Reversion Strategy");
+        toolbar_->set_workflow_name(i18n::catalog_text("Mean Reversion Strategy"));
     } else if (idx == 7) {
         // ── 8. Portfolio Rebalancer ─────────────────────────────────
         // Holdings → optimizer → target weights to review. (The old chain fed the optimizer's
@@ -1462,7 +1541,7 @@ void NodeEditorScreen::load_template(int idx) {
         make_edge(n1.id, "output_main", n2.id, "input_0");
         make_edge(n2.id, "output_main", n3.id, "input_0");
         make_edge(n3.id, "output_main", n4.id, "input_0");
-        toolbar_->set_workflow_name("Portfolio Rebalancer");
+        toolbar_->set_workflow_name(i18n::catalog_text("Portfolio Rebalancer"));
     } else if (idx == 8) {
         // ── 9. Daily Risk Monitor ───────────────────────────────────
         // The Schedule trigger holds the run until 9:30 on the next weekday, then fires once
@@ -1490,7 +1569,7 @@ void NodeEditorScreen::load_template(int idx) {
         make_edge(n4.id, "output_true", n5.id, "input_0");
         make_edge(n4.id, "output_false", n6.id, "input_0");
         make_edge(n3.id, "output_main", n7.id, "input_0");
-        toolbar_->set_workflow_name("Daily Risk Monitor");
+        toolbar_->set_workflow_name(i18n::catalog_text("Daily Risk Monitor"));
     } else if (idx == 9) {
         // ── 10. Pre-Trade Compliance ────────────────────────────────
         // The gates check the order's own figures (they fail closed without them), so the
@@ -1533,7 +1612,7 @@ void NodeEditorScreen::load_template(int idx) {
         make_edge(n4.id, "output_fail", n10.id, "input_0");
         make_edge(n6.id, "output_main", n8.id, "input_0");
         make_edge(n7.id, "output_main", n9.id, "input_0");
-        toolbar_->set_workflow_name("Pre-Trade Compliance");
+        toolbar_->set_workflow_name(i18n::catalog_text("Pre-Trade Compliance"));
     } else if (idx == 10) {
         // ── 11. News Sentiment Pipeline ─────────────────────────────
         auto n1 = make_node("trigger.news_event", "Tech News", 100, 200);
@@ -1563,7 +1642,7 @@ void NodeEditorScreen::load_template(int idx) {
         make_edge(n5.id, "output_false", n7.id, "input_0");
         make_edge(n6.id, "output_main", n8.id, "input_0");
         make_edge(n7.id, "output_main", n9.id, "input_0");
-        toolbar_->set_workflow_name("News Sentiment Pipeline");
+        toolbar_->set_workflow_name(i18n::catalog_text("News Sentiment Pipeline"));
     } else if (idx == 11) {
         // ── 12. AI Research Agent ───────────────────────────────────
         auto n1 = make_node("trigger.manual", "Start Research", 100, 250);
@@ -1595,7 +1674,7 @@ void NodeEditorScreen::load_template(int idx) {
         make_edge(n6.id, "output_main", n8.id, "input_0");
         make_edge(n7.id, "output_main", n8.id, "input_0"); // the agent node has one Context port
         make_edge(n8.id, "output_main", n9.id, "input_0");
-        toolbar_->set_workflow_name("AI Research Agent");
+        toolbar_->set_workflow_name(i18n::catalog_text("AI Research Agent"));
     } else if (idx == 12) {
         // ── 13. Scheduled Report ────────────────────────────────────
         // The Schedule trigger holds the run until 17:00 on the next weekday, then fires once.
@@ -1617,7 +1696,7 @@ void NodeEditorScreen::load_template(int idx) {
         make_edge(n3.id, "output_main", n4.id, "input_1");
         make_edge(n4.id, "output_main", n6.id, "input_0");
         make_edge(n6.id, "output_main", n7.id, "input_0");
-        toolbar_->set_workflow_name("Scheduled Daily Report");
+        toolbar_->set_workflow_name(i18n::catalog_text("Scheduled Daily Report"));
     } else if (idx == 13) {
         // ── 14. Data Export Pipeline ────────────────────────────────
         // A keyless source that returns rows (the old example.com URL always failed). Swap in
@@ -1645,7 +1724,7 @@ void NodeEditorScreen::load_template(int idx) {
         make_edge(n4.id, "output_main", n5.id, "input_0");
         make_edge(n5.id, "output_main", n6.id, "input_0");
         make_edge(n6.id, "output_main", n7.id, "input_0");
-        toolbar_->set_workflow_name("Data Export Pipeline");
+        toolbar_->set_workflow_name(i18n::catalog_text("Data Export Pipeline"));
     } else if (idx == 14) {
         // ── 15. Signal Automation ───────────────────────────────────
         // (Was driven by trigger.webhook, which needs the workflow scheduler and
@@ -1688,7 +1767,7 @@ void NodeEditorScreen::load_template(int idx) {
         make_edge(n4.id, "output_fail", n9.id, "input_0");
         make_edge(n5.id, "output_main", n7.id, "input_0");
         make_edge(n6.id, "output_main", n8.id, "input_0");
-        toolbar_->set_workflow_name("Signal Automation");
+        toolbar_->set_workflow_name(i18n::catalog_text("Signal Automation"));
     }
 
     current_workflow_id_.clear();

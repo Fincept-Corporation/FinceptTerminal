@@ -142,3 +142,13 @@ def periodic_evaluate(params, context, window):
 def sleepy_evaluate(params, context, window):
     time.sleep(context.get('sleep', 0.05))
     return {'returns': np.full(50, 0.001 * params['k'])}
+
+
+def flat_bars_per_window(wf):
+    """Days without any return in every test window of a walk_forward result (its stitched OOS curve)."""
+    eq, win = [r['equity'] for r in wf['oosEquity']], [r.get('window') for r in wf['oosEquity']]
+    flat = {w['window']: 0 for w in wf['windows']}
+    for a, b, w in zip(eq, eq[1:], win[1:]):
+        if w in flat and abs(b / a - 1.0) < 1e-12:
+            flat[w] += 1
+    return list(flat.values())

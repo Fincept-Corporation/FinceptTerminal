@@ -7,7 +7,8 @@
 // with their own liquidity. The view answers: how much is alternative, how quickly could cash be
 // raised, how many times do assets liquid within 90 days cover the unfunded commitments, and what
 // a public-market fall does to all of that — the "denominator effect": listed assets are marked
-// down at once, private NAVs lag (held unchanged), distributions stop and calls continue.
+// down at once, private NAVs lag (held unchanged), distributions stop and calls continue. A call that
+// nothing sellable covers stays unpaid: that shortfall is the figure an investor needs to see.
 
 #include <QHash>
 #include <QString>
@@ -111,39 +112,50 @@ struct StressResult {
     double alternatives = 0;
     double alt_weight_pct = 0;
     double liquid_90d = 0;
-    double unfunded = 0;
+    double unfunded = 0;     ///< still owed to the funds afterwards, unpaid calls included
+    double calls_due = 0;    ///< called in the scenario
+    double calls_unpaid = 0; ///< the part of them that nothing sellable within a day covers
     double cover = std::numeric_limits<double>::quiet_NaN();
 };
 
-/// Listed (non-alternative, daily) assets move by `public_shock_pct`; private NAVs are held; then
-/// `calls_pct` of every unfunded commitment is called and paid from the daily-liquid assets
-/// (raising those funds' NAV by the same amount); no distributions arrive.
+/// Listed (non-alternative, daily) assets move by `public_shock_pct`, alternatives keep their value
+/// (private NAVs lag); then `calls_pct` of every unfunded commitment is called. The calls are paid by
+/// selling listed assets first, then alternatives that can be sold within a day, each pro rata and never
+/// for more than they are worth. What is paid becomes NAV of the funds that called; the rest stays owed.
+/// No distributions arrive. A call moves money and never adds any: the total after it equals the total
+/// after the market move.
 inline StressResult stress(const QVector<Position>& ps, double public_shock_pct, double calls_pct) {
     QVector<Position> s = ps;
-    for (Position& p : s)
-        if (!p.alternative && p.tier == Daily)
-            p.value *= (1.0 + public_shock_pct / 100.0);
-    double calls = 0;
+    const auto is_listed = [](const Position& p) { return !p.alternative && p.tier == Daily; };
+    const auto is_daily_alternative = [](const Position& p) { return p.alternative && p.tier == Daily; };
+    const double called = std::clamp(calls_pct, 0.0, 100.0) / 100.0;
+    double listed = 0, daily_alternatives = 0, due = 0;
     for (Position& p : s) {
-        if (p.unfunded > 0) {
-            const double c = p.unfunded * std::clamp(calls_pct, 0.0, 100.0) / 100.0;
+        if (is_listed(p)) {
+            p.value *= (1.0 + public_shock_pct / 100.0);
+            listed += std::max(0.0, p.value);
+        } else if (is_daily_alternative(p)) {
+            daily_alternatives += std::max(0.0, p.value);
+        }
+        due += std::max(0.0, p.unfunded) * called;
+    }
+    const double from_listed = std::min(due, listed);
+    const double from_alternatives = std::min(due - from_listed, daily_alternatives);
+    const double paid = from_listed + from_alternatives;
+    for (Position& p : s) {
+        if (is_listed(p) && listed > 0)
+            p.value *= 1.0 - from_listed / listed;
+        else if (is_daily_alternative(p) && daily_alternatives > 0)
+            p.value *= 1.0 - from_alternatives / daily_alternatives;
+        if (p.unfunded > 0 && due > 0) {
+            const double c = p.unfunded * called * (paid / due);
             p.unfunded -= c;
             p.value += c;
-            calls += c;
         }
     }
-    // Pay the calls out of daily-liquid, non-alternative assets, pro rata.
-    double liquid = 0;
-    for (const Position& p : s)
-        if (!p.alternative && p.tier == Daily)
-            liquid += std::max(0.0, p.value);
-    if (liquid > 0) {
-        const double keep = std::max(0.0, 1.0 - calls / liquid);
-        for (Position& p : s)
-            if (!p.alternative && p.tier == Daily)
-                p.value *= keep;
-    }
     StressResult r;
+    r.calls_due = due;
+    r.calls_unpaid = due - paid;
     r.public_shock_pct = public_shock_pct;
     r.calls_pct = calls_pct;
     r.total = total_value(s);

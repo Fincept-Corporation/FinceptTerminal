@@ -45,11 +45,14 @@ QVector<SourceItem> to_source_items(const QVector<BrokerHolding>& holdings, cons
     QVector<SourceItem> out;
     out.reserve(holdings.size() + positions.size());
     for (const auto& h : holdings) {
+        const double left = holding_left(h, positions);
+        if (!(left > 0)) // sold today
+            continue;
         SourceItem s;
         s.kind = ItemKind::Holding;
         s.src_symbol = h.symbol;
         s.exchange = h.exchange;
-        s.quantity = h.quantity;
+        s.quantity = left;
         s.avg_price = h.avg_price;
         s.ltp = h.ltp > 0 ? h.ltp : h.avg_price;
         s.currency = venue_currency(h.exchange.isEmpty() ? QStringLiteral("NSE") : h.exchange);
@@ -58,6 +61,8 @@ QVector<SourceItem> to_source_items(const QVector<BrokerHolding>& holdings, cons
     for (const auto& p : positions) {
         if (p.quantity == 0)
             continue; // closed/net-flat intraday legs
+        if (signed_quantity(p) < 0 && product_is_delivery(p.product_type))
+            continue; // a sale out of the holdings: taken off them above
         SourceItem s;
         s.kind = ItemKind::Position;
         s.src_symbol = p.symbol;

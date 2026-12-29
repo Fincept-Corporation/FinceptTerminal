@@ -67,9 +67,16 @@ class VariableAnnuityAnalyzer(AlternativeInvestmentBase):
         # Tax rates
         self.ordinary_tax_rate = getattr(parameters, 'ordinary_tax_rate', Decimal('0.37'))
         self.ltcg_rate = getattr(parameters, 'ltcg_rate', Decimal('0.20'))
+        # Dividends of the index fund the annuity is compared with (taxed every year)
+        self.dividend_yield = getattr(parameters, 'dividend_yield', Decimal('0.02'))
 
         # Age (for RMD and death benefit)
         self.age = getattr(parameters, 'age', 50)
+
+    def _annual_fee_rate(self) -> Decimal:
+        """Everything the contract charges per year, riders included."""
+        return (self.mortality_expense_fee + self.investment_mgmt_fee + self.admin_fee
+                + self.guaranteed_withdrawal_benefit + self.death_benefit_rider)
 
     def total_annual_cost(self) -> Dict[str, Any]:
         """
@@ -110,28 +117,47 @@ class VariableAnnuityAnalyzer(AlternativeInvestmentBase):
         - Index funds already tax-efficient (qualified div + LTCG)
         - VA converts gains to ORDINARY INCOME (higher rate)
         - High fees eat tax deferral benefit
+
+        One premium, cashed in at the end. The annuity pays its fees every year and ordinary income tax on
+        the whole gain at the end. The fund pays capital gains tax on its dividends every year and on the
+        rest of its gain when it is sold; what was taxed as a dividend is not taxed again. A loss gets no
+        tax back in either.
         """
         # The investor's own premium (a fixed 10,000 used to be compared whatever was entered).
         initial = Decimal(str(self.premium)) if self.premium else Decimal('10000')
 
         # Variable Annuity path
-        total_fees = self.mortality_expense_fee + self.investment_mgmt_fee + self.admin_fee
+        total_fees = self._annual_fee_rate()
         va_net_return = gross_return - total_fees
         va_gross_value = initial * ((Decimal('1') + va_net_return) ** years)
-        va_gain = va_gross_value - initial
-        va_tax = va_gain * self.ordinary_tax_rate
+        va_tax = max(Decimal('0'), va_gross_value - initial) * self.ordinary_tax_rate
         va_after_tax = va_gross_value - va_tax
 
-        # Index fund path (taxable account)
-        # Tax drag: ~0.3-0.5% annually for broad index fund
-        tax_drag = Decimal('0.004')  # 0.4% annual drag
+        # Index fund path (taxable account): the dividends left after tax buy more shares and raise the
+        # cost the sale is taxed against
+        tax_drag = self.dividend_yield * self.ltcg_rate
         index_net_return = gross_return - tax_drag
-        index_value_before_tax = initial * ((Decimal('1') + index_net_return) ** years)
-        # Gains already taxed along the way, only final adjustment
-        index_after_tax = index_value_before_tax
+        index_value_before_tax = initial
+        tax_cost = initial
+        for _ in range(years):
+            tax_cost += index_value_before_tax * (self.dividend_yield - tax_drag)
+            index_value_before_tax *= Decimal('1') + index_net_return
+        index_tax = max(Decimal('0'), index_value_before_tax - tax_cost) * self.ltcg_rate
+        index_after_tax = index_value_before_tax - index_tax
 
         # Comparison
-        difference = index_after_tax - va_after_tax
+        lead = abs(index_after_tax - va_after_tax)
+        if lead < Decimal('0.01'):
+            winner = 'Equal'
+            conclusion = 'Both end with the same amount after tax'
+        elif index_after_tax > va_after_tax:
+            winner = 'Index Fund'
+            conclusion = (f'The index fund ends {float(lead):,.0f} ahead: the annuity\'s fees and its ordinary income tax '
+                          'cost more than the deferral saves')
+        else:
+            winner = 'Variable Annuity'
+            conclusion = (f'With these rates the annuity ends {float(lead):,.0f} ahead: the deferral saves more than its '
+                          'fees and its ordinary income tax cost')
 
         return {
             'time_horizon_years': years,
@@ -146,13 +172,19 @@ class VariableAnnuityAnalyzer(AlternativeInvestmentBase):
                 'final_value': float(va_after_tax)
             },
             'index_fund_taxable': {
+                'dividend_yield': float(self.dividend_yield),
                 'annual_tax_drag': float(tax_drag),
                 'net_return': float(index_net_return),
+                'ending_value_before_tax': float(index_value_before_tax),
+                'tax_on_gains': float(index_tax),
+                'tax_rate': float(self.ltcg_rate),
                 'final_value': float(index_after_tax)
             },
-            'winner': 'Index Fund' if index_after_tax > va_after_tax else 'Variable Annuity',
-            'outperformance': float(difference),
-            'analysis_conclusion': 'Index fund beats VA despite "tax deferral" - fees and ordinary income tax kill VA'
+            'winner': winner,
+            'outperformance': float(lead),  # of the winner, after tax
+            'analysis_conclusion': conclusion,
+            'assumptions': ('The index fund is taken without a cost of its own, and the annuity without the extra tax on '
+                            'withdrawals before age 59 and a half.')
         }
 
     def surrender_charge_schedule(self) -> Dict[str, Any]:
@@ -160,13 +192,14 @@ class VariableAnnuityAnalyzer(AlternativeInvestmentBase):
         Generate surrender charge schedule
 
         Key insight: Surrender charges trap your money
-        Typically 7% declining to 0% over 7 years
+        Typically 7% in the first year, declining to 0% after 7 years
         """
         schedule = []
-        decline_per_year = self.initial_surrender_charge / Decimal(str(self.surrender_years))
 
-        for year in range(self.surrender_years + 1):
-            charge_pct = max(Decimal('0'), self.initial_surrender_charge - (decline_per_year * Decimal(str(year))))
+        for year in range(1, self.surrender_years + 2):
+            years_left = self.surrender_years + 1 - year  # the first year is charged in full
+            charge_pct = (self.initial_surrender_charge * Decimal(years_left) / Decimal(self.surrender_years)
+                          if years_left > 0 else Decimal('0'))
             charge_dollars = charge_pct * self.account_value
 
             schedule.append({
@@ -213,7 +246,7 @@ class VariableAnnuityAnalyzer(AlternativeInvestmentBase):
         """
         return {
             'variable_annuity': {
-                'annual_cost': float(self.mortality_expense_fee + self.investment_mgmt_fee + self.admin_fee),
+                'annual_cost': float(self._annual_fee_rate()),
                 'tax_treatment': 'Gains taxed as ordinary income (37% top bracket)',
                 'liquidity': f'Surrender charges for {self.surrender_years} years',
                 'complexity': 'High - riders, subaccounts, fees',
@@ -311,7 +344,7 @@ class VariableAnnuityAnalyzer(AlternativeInvestmentBase):
 
     def calculate_performance(self) -> Dict[str, Any]:
         """Performance metrics"""
-        total_cost = self.mortality_expense_fee + self.investment_mgmt_fee + self.admin_fee
+        total_cost = self._annual_fee_rate()
 
         return {
             'total_annual_cost': float(total_cost),

@@ -1,206 +1,328 @@
 // ModelCatalog.cpp — see header for design rationale.
-//
-// All numbers verified against provider docs on 2026-04-28. Source URLs are
-// in the comment above each entry. When a model isn't listed here we return
-// 0 and the caller falls back to a conservative default.
 
 #include "services/llm/ModelCatalog.h"
 
+#include "services/llm/LlmCost.h"
+
+#include <QLatin1String>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QRegularExpression>
+
+#include <algorithm>
+#include <cmath>
+#include <utility>
 
 namespace fincept::ai_chat {
 
 namespace {
 
-struct CatalogEntry {
-    const char* provider;   // exact match, lowercase
-    const char* model_glob; // case-insensitive glob (* and ? wildcards)
-    int output_cap_tokens;
+struct ModelCatalogEntry {
+    const char* provider;  // lowercase
+    const char* model;     // lowercase, without a date suffix
+    int output_cap_tokens; // 0 = not known, like the next one
+    int context_tokens;
+    ModelFacts::Reads images;
 };
 
-// Sentinel used in the catalog where the provider does not publish a
-// separate output cap (e.g. xAI, Moonshot, Ollama). We pick a generous
-// default that's still below typical context windows so we don't waste
-// budget on chat replies. Callers can override via user-set max_tokens.
-constexpr int kNoPublishedCap = 16384;
+constexpr auto kMcSees = ModelFacts::Reads::Yes;
+constexpr auto kMcTextOnly = ModelFacts::Reads::No;
+constexpr auto kMcNotSaid = ModelFacts::Reads::Unknown;
 
-// First match wins. Order from most-specific to least-specific within each
-// provider. Catch-all for the provider goes last.
-const CatalogEntry kCatalog[] = {
-    // ── OpenAI ──────────────────────────────────────────────────────────
-    // https://developers.openai.com/api/docs/models/<model>
-    {"openai", "gpt-5*", 128000},  // gpt-5 base / 5.2 / 5.4 / 5.5
-    {"openai", "gpt-4.1*", 32768}, // gpt-4.1, gpt-4.1-mini
-    {"openai", "gpt-4o*", 16384},  // gpt-4o, gpt-4o-mini
-    {"openai", "gpt-4-turbo*", 4096},
-    {"openai", "o1-mini*", 65536},
-    {"openai", "o1-pro*", 100000},
-    {"openai", "o1*", 100000}, // o1 base, o1-preview
-    {"openai", "o3-mini*", 100000},
-    {"openai", "o3*", 100000},
-    {"openai", "*", 4096}, // catch-all (chat/legacy)
-
-    // ── Anthropic ───────────────────────────────────────────────────────
+// Figures the providers publish, read on 2026-12-28. No wildcards: a model that is not listed
+// is unknown. Add one only with its numbers from the provider's page.
+const ModelCatalogEntry kModelCatalogTable[] = {
     // https://platform.claude.com/docs/en/docs/about-claude/models/overview
-    // Sync Messages API caps. Batch API beta supports up to 300k via
-    // header `output-300k-2026-03-24` — not used by interactive chat.
-    {"anthropic", "claude-opus-4-7*", 128000},
-    {"anthropic", "claude-opus-4-6*", 128000},
-    {"anthropic", "claude-opus-4*", 64000}, // 4-5 and earlier 4.x
-    {"anthropic", "claude-sonnet-4*", 64000},
-    {"anthropic", "claude-haiku-4*", 64000},
-    {"anthropic", "claude-3-5-sonnet*", 8192}, // legacy
-    {"anthropic", "claude-3-5-haiku*", 8192},
-    {"anthropic", "claude-3-opus*", 4096},
-    {"anthropic", "claude-3*", 4096},
-    {"anthropic", "*", 8192},
+    {"anthropic", "claude-fable-5-2", 128000, 1000000, kMcSees},
+    {"anthropic", "claude-fable-5-1", 128000, 1000000, kMcSees},
+    {"anthropic", "claude-fable-5", 128000, 1000000, kMcSees},
+    {"anthropic", "claude-mythos-5-2", 128000, 1000000, kMcSees},
+    {"anthropic", "claude-mythos-5-1", 128000, 1000000, kMcSees},
+    {"anthropic", "claude-mythos-5", 128000, 1000000, kMcSees},
+    {"anthropic", "claude-opus-5-6", 128000, 1000000, kMcSees},
+    {"anthropic", "claude-opus-5-5", 128000, 1000000, kMcSees},
+    {"anthropic", "claude-opus-5", 128000, 1000000, kMcSees},
+    {"anthropic", "claude-opus-4-8", 128000, 1000000, kMcSees},
+    {"anthropic", "claude-opus-4-7", 128000, 1000000, kMcSees},
+    {"anthropic", "claude-opus-4-6", 128000, 1000000, kMcSees},
+    {"anthropic", "claude-opus-4-5", 64000, 200000, kMcSees},
+    {"anthropic", "claude-opus-4-1", 32000, 200000, kMcSees},
+    {"anthropic", "claude-opus-4", 32000, 200000, kMcSees},
+    {"anthropic", "claude-sonnet-5-6", 128000, 1000000, kMcSees},
+    {"anthropic", "claude-sonnet-5-5", 128000, 1000000, kMcSees},
+    {"anthropic", "claude-sonnet-5", 128000, 1000000, kMcSees},
+    {"anthropic", "claude-sonnet-4-6", 128000, 1000000, kMcSees},
+    {"anthropic", "claude-sonnet-4-5", 64000, 200000, kMcSees},
+    {"anthropic", "claude-sonnet-4", 64000, 200000, kMcSees},
+    {"anthropic", "claude-haiku-5-5", 128000, 1000000, kMcSees},
+    {"anthropic", "claude-haiku-4-5", 64000, 200000, kMcSees},
 
-    // ── Google Gemini ───────────────────────────────────────────────────
-    // https://ai.google.dev/gemini-api/docs/models/<model>
-    // Note: 2.5 series budget is shared between thinking and visible output.
-    {"gemini", "gemini-2.5-pro*", 65536},
-    {"gemini", "gemini-2.5-flash*", 65536},
-    {"gemini", "gemini-2.5*", 65536},
-    {"gemini", "gemini-2.0-flash*", 8192},
-    {"gemini", "gemini-2.0*", 8192},
-    {"gemini", "gemini-1.5*", 8192}, // retired but still works on some keys
-    {"gemini", "*", 8192},
-    // Alias used by some user configs
-    {"google", "gemini-2.5*", 65536},
-    {"google", "gemini-2.0*", 8192},
-    {"google", "*", 8192},
+    // https://developers.openai.com/api/docs/models
+    {"openai", "gpt-6.3-astra", 128000, 1050000, kMcSees},
+    {"openai", "gpt-6.2-astra", 128000, 0, kMcSees},
+    {"openai", "gpt-6.2-sol", 128000, 1050000, kMcSees},
+    {"openai", "gpt-6.1-terra", 128000, 1050000, kMcSees},
+    {"openai", "gpt-6.1-sol", 128000, 0, kMcSees},
+    {"openai", "gpt-6-luna", 128000, 1050000, kMcSees},
+    {"openai", "gpt-5.5", 128000, 0, kMcSees},
+    {"openai", "gpt-5.4", 128000, 0, kMcSees},
+    {"openai", "gpt-5.4-mini", 128000, 0, kMcSees},
+    {"openai", "gpt-5.4-nano", 128000, 0, kMcSees},
+    {"openai", "gpt-5.2", 128000, 0, kMcSees},
+    {"openai", "gpt-5.1", 128000, 0, kMcSees},
+    {"openai", "gpt-4.1", 32768, 0, kMcSees},
+    {"openai", "gpt-4.1-mini", 32768, 0, kMcSees},
+    {"openai", "gpt-4o", 16384, 128000, kMcSees},
+    {"openai", "gpt-4o-mini", 16384, 128000, kMcSees},
 
-    // ── xAI (Grok) ──────────────────────────────────────────────────────
-    // https://docs.x.ai/developers/models
-    // No published per-model output cap — bounded by context. Use a
-    // generous default; user can override.
-    {"xai", "grok-4*", kNoPublishedCap}, // 256k context
-    {"xai", "grok-3*", kNoPublishedCap}, // 131k context
-    {"xai", "grok-2*", kNoPublishedCap},
-    {"xai", "*", kNoPublishedCap},
+    // https://aistudio.google.com/docs/models
+    {"gemini", "gemini-4-carbon", 0, 1000000, kMcSees},
+    {"gemini", "gemini-4-neon", 0, 1000000, kMcSees},
+    {"gemini", "gemini-3.8-flash", 65536, 0, kMcSees},
+    {"gemini", "gemini-3.6-flash", 65536, 0, kMcSees},
+    {"gemini", "gemini-3.5-flash-lite", 65536, 0, kMcSees},
+    {"gemini", "gemini-3.1-pro-preview", 65536, 0, kMcSees},
 
-    // ── Groq ────────────────────────────────────────────────────────────
-    // https://console.groq.com/docs/model/<id>
-    {"groq", "llama-3.3-70b*", 32768},
-    {"groq", "llama-3.1-8b-instant*", 131072}, // ctx==output
-    {"groq", "meta-llama/llama-4-scout*", 8192},
-    {"groq", "meta-llama/llama-4-maverick*", 8192},
-    {"groq", "llama-4*", 8192},
-    {"groq", "gemma2-9b-it*", 8192},
-    {"groq", "deepseek-r1-distill*", 32768}, // shared with reasoning
-    {"groq", "qwen*", 32768},
-    {"groq", "mixtral*", 8192}, // legacy
-    {"groq", "*", 8192},
+    // https://console.groq.com/docs/models, https://console.groq.com/docs/vision
+    {"groq", "openai/gpt-oss-120b", 65536, 0, kMcTextOnly},
+    {"groq", "openai/gpt-oss-20b", 65536, 0, kMcTextOnly},
+    {"groq", "qwen/qwen3.8-27b", 16384, 0, kMcSees},
+    {"groq", "minimaxai/minimax-m2.7", 131072, 0, kMcTextOnly},
 
-    // ── DeepSeek ────────────────────────────────────────────────────────
     // https://api-docs.deepseek.com/quick_start/pricing
-    // V4 generation publishes 384k unified; deepseek-chat / -reasoner now
-    // alias to v4. We cap at 65536 for interactive use — the model can
-    // emit far more but we don't want a chat tab to consume 384k of budget
-    // by accident. User override applies.
-    {"deepseek", "deepseek-v4*", 65536},
-    {"deepseek", "deepseek-reasoner*", 65536},
-    {"deepseek", "deepseek-chat*", 65536},
-    {"deepseek", "*", 16384},
-
-    // ── Moonshot / Kimi ─────────────────────────────────────────────────
-    // https://platform.kimi.ai/docs/pricing/chat-k26.md
-    // No published hard output cap — output bounded by 256k context window
-    // minus prompt. Pick a generous interactive default; thinking variants
-    // get more headroom.
-    {"kimi", "kimi-k2-thinking*", 131072},
-    {"kimi", "kimi-k2.6*", 65536},
-    {"kimi", "kimi-k2.5*", 65536},
-    {"kimi", "kimi-k2-0905*", 65536},
-    {"kimi", "kimi-k2*", 65536},
-    {"kimi", "moonshot-v1-128k*", 100000},
-    {"kimi", "moonshot-v1-32k*", 30000},
-    {"kimi", "moonshot-v1-8k*", 8000},
-    {"kimi", "*", 32768},
-
-    // ── MiniMax ─────────────────────────────────────────────────────────
-    // https://platform.minimax.io/docs/api-reference/text-chat-openai
-    // OpenAI-compat endpoint hard-caps at 2048 for M2.7/M2.5/M2.1; native
-    // v2 endpoint allows higher. We use the conservative number for the
-    // OpenAI-compat path (which is what LlmService talks to).
-    {"minimax", "minimax-m2.7*", 2048},
-    {"minimax", "minimax-m2.5*", 2048},
-    {"minimax", "minimax-m2.1*", 2048},
-    {"minimax", "minimax-m2*", 8192}, // M2 native is higher; OpenAI-compat may clamp
-    {"minimax", "minimax-m1*", 8192},
-    {"minimax", "minimax-text*", 2048},
-    {"minimax", "*", 2048},
-
-    // ── OpenRouter (pass-through) ───────────────────────────────────────
-    // https://openrouter.ai/docs/api/reference/parameters
-    // OpenRouter doesn't impose a global cap — the upstream model's cap
-    // applies. We can't know which provider routes a given OpenRouter
-    // model id without a /api/v1/models lookup, so use a sane default.
-    {"openrouter", "*", kNoPublishedCap},
-
-    // ── Ollama (local) ──────────────────────────────────────────────────
-    // https://docs.ollama.com/api/generate
-    // num_predict default is -1 (unbounded). Effective ceiling is num_ctx,
-    // which defaults to 4096 unless overridden. We send max_tokens via the
-    // OpenAI-compat shim; pick a value that won't overflow num_ctx for a
-    // typical local setup.
-    {"ollama", "*", 4096},
-
-    // ── Astraflow (UCloud — OpenAI-compatible aggregator) ───────────────────
-    // https://astraflow.ucloud-global.com  /  https://astraflow.ucloud.cn
-    // Supports 200+ models; output cap varies by underlying model. Use a
-    // generous default; user can override via max_tokens.
-    {"astraflow", "*", kNoPublishedCap},
-    {"astraflow_cn", "*", kNoPublishedCap},
-
-    // ── AIHubMix (OpenAI-compatible aggregator) ─────────────────────────────
-    // https://aihubmix.com/models — routes 500+ upstream models; per-model cap
-    // varies and we can't know the route from the id, so use a generous default
-    // (user max_tokens still applies).
-    {"aihubmix", "*", kNoPublishedCap},
-
-    // ── Fincept (proxies upstream) ──────────────────────────────────────
-    // Fincept's /research/llm(/async) wraps various upstream models, but the
-    // API itself rejects max_tokens > 8192 with a 422 (research.py
-    // validate_max_tokens). This cap is what resolved_max_tokens() clamps a
-    // user value to — and the value sent when none is set.
-    {"fincept", "*", ModelCatalog::kFinceptMaxOutputTokens},
+    {"deepseek", "deepseek-flash", 393216, 0, kMcNotSaid},
+    {"deepseek", "deepseek-v4-pro", 393216, 0, kMcNotSaid},
 };
 
-// Glob → regex. Supports * (zero-or-more) and ? (single char). Anchored.
-QRegularExpression compile_glob(const QString& glob) {
-    QString rx = "^";
-    for (QChar c : glob) {
-        if (c == '*') {
-            rx += ".*";
-        } else if (c == '?') {
-            rx += '.';
-        } else if (QString(".\\+^$()[]{}|").contains(c)) {
-            rx += '\\';
-            rx += c;
-        } else {
-            rx += c;
-        }
-    }
-    rx += '$';
-    return QRegularExpression(rx, QRegularExpression::CaseInsensitiveOption);
+// Accepted by every Claude model since Claude 4: what an unlisted one is asked for when its
+// real cap could not be read. The field is required, so something has to be sent.
+constexpr int kModelCatalogClaudeFallback = 32000;
+
+// Longest reply asked for when it arrives in one piece: what even a slow model writes within
+// the ten minutes such a request waits (detail::reply_timeout_ms).
+constexpr int kModelCatalogOnePieceLimit = 20000;
+
+QString model_catalog_provider_key(const QString& provider) {
+    const QString p = provider.trimmed().toLower();
+    return p == QLatin1String("google") ? QStringLiteral("gemini") : p;
+}
+
+/// `id` is `name` itself or a dated snapshot of it.
+bool model_catalog_names(const QString& id, QLatin1String name) {
+    if (!id.startsWith(name))
+        return false;
+    if (id.size() == name.size())
+        return true;
+    static const QRegularExpression snapshot(QStringLiteral("^-(?:latest|\\d{8}|\\d{4}-\\d{2}-\\d{2})$"));
+    return snapshot.match(id.mid(name.size())).hasMatch();
+}
+
+/// "claude-opus-4-8" → 4, 8; "claude-sonnet-4-20250514" → 4, 0 (a date is no minor version);
+/// "claude-3-5-sonnet-20241022" → 3, 5; "gemini-3.1-pro-preview" → 3, 1. Nothing when there is none.
+std::optional<std::pair<int, int>> model_catalog_version(const QString& name) {
+    static const QRegularExpression newer(QStringLiteral("^claude-[a-z]+-(\\d{1,2})(?:-(\\d{1,2}))?(?!\\d)"));
+    static const QRegularExpression older(QStringLiteral("^claude-(\\d)(?:-(\\d))?(?=-|$)"));
+    static const QRegularExpression gemini(QStringLiteral("^gemini-(\\d+)(?:\\.(\\d+))?"));
+    for (const QRegularExpression* rx : {&newer, &older, &gemini})
+        if (const QRegularExpressionMatch m = rx->match(name); m.hasMatch())
+            return std::pair<int, int>(m.captured(1).toInt(), m.captured(2).toInt());
+    return std::nullopt;
+}
+
+QMutex g_model_catalog_mutex;
+QHash<QString, ModelFacts>& model_catalog_learned() { // guarded by g_model_catalog_mutex
+    static QHash<QString, ModelFacts> facts;
+    return facts;
+}
+
+QString model_catalog_learned_key(const QString& provider_key, const QString& model_lower) {
+    return provider_key + QLatin1Char('\n') + model_lower;
 }
 
 } // namespace
 
+ModelFacts ModelCatalog::facts(const QString& provider_key, const QString& model) {
+    ModelFacts f;
+    const QString id = model.trimmed().toLower();
+    for (const ModelCatalogEntry& e : kModelCatalogTable) {
+        if (provider_key != QLatin1String(e.provider) || !model_catalog_names(id, QLatin1String(e.model)))
+            continue;
+        f.output_cap = e.output_cap_tokens;
+        f.context_window = e.context_tokens;
+        f.images = e.images;
+        break;
+    }
+    QMutexLocker lock(&g_model_catalog_mutex);
+    const auto it = model_catalog_learned().constFind(model_catalog_learned_key(provider_key, id));
+    if (it != model_catalog_learned().constEnd())
+        f.merge(it.value());
+    return f;
+}
+
 int ModelCatalog::output_cap(const QString& provider, const QString& model) {
-    const QString p = provider.toLower();
+    const QString p = model_catalog_provider_key(provider);
     // An agent harness ("harness:<id>") picks its own output budget: no cap is sent.
     if (p.startsWith(QLatin1String("harness:")))
         return 0;
-    for (const auto& e : kCatalog) {
-        if (p != QString::fromLatin1(e.provider))
-            continue;
-        QRegularExpression rx = compile_glob(QString::fromLatin1(e.model_glob));
-        if (rx.match(model).hasMatch())
-            return e.output_cap_tokens;
+    if (p == QLatin1String("fincept"))
+        return kFinceptMaxOutputTokens; // whatever model answers behind it
+    return facts(p, model).output_cap;
+}
+
+int ModelCatalog::context_window(const QString& provider, const QString& model) {
+    return facts(model_catalog_provider_key(provider), model).context_window;
+}
+
+ModelFacts::Reads ModelCatalog::reads_images(const QString& provider, const QString& model) {
+    const QString p = model_catalog_provider_key(provider);
+    // Every current Claude and Gemini model does. The Fincept service and the harnesses are
+    // given one text.
+    if (p == QLatin1String("anthropic") || p == QLatin1String("gemini"))
+        return ModelFacts::Reads::Yes;
+    if (p == QLatin1String("fincept") || p.startsWith(QLatin1String("harness:")))
+        return ModelFacts::Reads::No;
+    return facts(p, model).images;
+}
+
+ModelFacts::Reads ModelCatalog::reads_pdfs(const QString& provider, const QString& model) {
+    const QString p = model_catalog_provider_key(provider);
+    if (p == QLatin1String("anthropic") || p == QLatin1String("gemini"))
+        return ModelFacts::Reads::Yes;
+    if (p == QLatin1String("openai"))  // https://developers.openai.com/api/docs/guides/file-inputs
+        return reads_images(p, model); // "requires a model that accepts image inputs"
+    if (p == QLatin1String("openrouter"))
+        return facts(p, model).pdfs;
+    return ModelFacts::Reads::No; // the other chat APIs document no file input
+}
+
+qsizetype ModelCatalog::attached_text_limit(const QString& provider, const QString& model) {
+    const QString p = model_catalog_provider_key(provider);
+    // Its server takes 50,000 characters in all, and the instructions and tools need a third.
+    if (p == QLatin1String("fincept"))
+        return 28000;
+    int context = context_window(p, model);
+    if (context <= 0) // Ollama runs a model with 4,096 tokens unless told otherwise; other servers here are small too
+        context = p == QLatin1String("ollama") ? 4096 : ModelPrices::is_local(p) ? 16384 : 128000;
+    // Tables and figures take a token for every three characters or so. What a very large context
+    // would hold on top of 400,000 characters costs more than it helps.
+    return std::clamp(context, 2000, 400000);
+}
+
+void ModelCatalog::learn(const QString& provider, const QHash<QString, ModelFacts>& learned) {
+    const QString p = model_catalog_provider_key(provider);
+    QMutexLocker lock(&g_model_catalog_mutex);
+    for (auto it = learned.constBegin(); it != learned.constEnd(); ++it)
+        model_catalog_learned()[model_catalog_learned_key(p, it.key().trimmed().toLower())].merge(it.value());
+}
+
+int ModelCatalog::reply_limit(const QString& provider, const QString& model, int user_limit, bool streamed) {
+    const QString p = model_catalog_provider_key(provider);
+    if (p.startsWith(QLatin1String("harness:")))
+        return 0;
+    const int cap = output_cap(p, model);
+    if (user_limit > 0)
+        return cap > 0 ? std::min(user_limit, cap) : user_limit;
+
+    if (p == QLatin1String("fincept"))
+        return kFinceptMaxOutputTokens;
+    if (p == QLatin1String("anthropic")) {
+        const int longest = cap > 0 ? cap : kModelCatalogClaudeFallback;
+        return streamed ? longest : std::min(longest, kModelCatalogOnePieceLimit);
     }
+    // Left to itself DeepSeek stops at 8K tokens when the model is not thinking.
+    if (p == QLatin1String("deepseek") && cap > 0)
+        return std::min(cap, 65536);
+    // Gateways: some routes default to 4096 or less, while OpenRouter refuses a request whose
+    // full limit the account's credits would not cover. A moderate number avoids both.
+    if (p == QLatin1String("openrouter") || p == QLatin1String("aihubmix") || p == QLatin1String("astraflow") ||
+        p == QLatin1String("astraflow_cn"))
+        return cap > 0 ? std::min(cap, 16384) : 16384;
     return 0;
+}
+
+bool ModelCatalog::is_openai_family(const QString& model) {
+    const QString m = model.trimmed().toLower();
+    return m.startsWith(QLatin1String("gpt-")) || m.startsWith(QLatin1String("chatgpt")) ||
+           m.startsWith(QLatin1String("o1")) || m.startsWith(QLatin1String("o3")) || m.startsWith(QLatin1String("o4"));
+}
+
+bool ModelCatalog::is_openai_reasoning(const QString& model) {
+    const QString m = ModelPrices::canonical_model(model);
+    static const QRegularExpression o_series(QStringLiteral("^o\\d+(?:-|$)"));
+    static const QRegularExpression gpt(QStringLiteral("^gpt-(\\d+)"));
+    const int generation = gpt.match(m).captured(1).toInt();
+    return o_series.match(m).hasMatch() || (generation >= 5 && generation < 35); // gpt-35: Azure's name for gpt-3.5
+}
+
+std::optional<bool> ModelCatalog::takes_temperature(const QString& provider, const QString& model) {
+    const QString p = model_catalog_provider_key(provider);
+    // Neither the terminal's request to Fincept nor the command line of a harness has a place for one.
+    if (p == QLatin1String("fincept") || p.startsWith(QLatin1String("harness:")))
+        return false;
+    const QString m = ModelPrices::canonical_model(model);
+    const std::optional<std::pair<int, int>> version = model_catalog_version(m);
+    if (m.startsWith(QLatin1String("claude"))) {
+        // https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration
+        // From Claude 4.7 on any value but the default is an error.
+        if (!version)
+            return std::nullopt;
+        return *version < std::pair<int, int>(4, 7);
+    }
+    if (is_openai_reasoning(model))
+        return false;
+    static const QRegularExpression chat_gpt(QStringLiteral("^(?:chatgpt-4|gpt-4|gpt-3\\.5|gpt-35|gpt-oss|gpt-audio)"));
+    if (chat_gpt.match(m).hasMatch())
+        return true;
+    if (m.startsWith(QLatin1String("gemini"))) {
+        // https://aistudio.google.com/docs/text-generation: from 3.5 on ignored without a word, and to be
+        // removed from requests; "keep defaults" for the earlier models of generation 3.
+        if (!version || (*version >= std::pair<int, int>(3, 0) && *version < std::pair<int, int>(3, 5)))
+            return std::nullopt;
+        return *version < std::pair<int, int>(3, 0);
+    }
+    if (p == QLatin1String("minimax")) // fixed at 1
+        return false;
+    if (p == QLatin1String("kimi") && m.startsWith(QLatin1String("kimi-k3"))) // its documentation lists none
+        return false;
+    // OpenRouter leaves out what a model does not know. The others document it for every model.
+    for (const char* takes : {"groq", "deepseek", "xai", "openrouter", "ollama", "lmstudio", "vllm", "llama_cpp",
+                              "mistral", "cohere", "qwen", "zai", "together", "fireworks", "cerebras", "sambanova"})
+        if (p == QLatin1String(takes))
+            return true;
+    return std::nullopt;
+}
+
+std::optional<double> ModelCatalog::temperature_to_send(const QString& provider, const QString& model, double wanted) {
+    if (!(wanted >= 0.0) || !std::isfinite(wanted))
+        return std::nullopt;
+    const double t = std::round(wanted * 100.0) / 100.0; // Settings has two decimals
+    const std::optional<bool> takes = takes_temperature(provider, model);
+    if (takes == false || (!takes && std::abs(t - kUntouchedTemperature) < 1e-9))
+        return std::nullopt;
+    if (ModelPrices::canonical_model(model).startsWith(QLatin1String("claude")))
+        return std::min(t, 1.0);
+    // Where a provider's own scale ends, from its API reference. A higher value is refused.
+    static const QHash<QString, double> ends = {{QStringLiteral("zai"), 1.0},     {QStringLiteral("cohere"), 1.0},
+                                                {QStringLiteral("nvidia"), 1.0},  {QStringLiteral("together"), 1.0},
+                                                {QStringLiteral("mistral"), 1.5}, {QStringLiteral("qwen"), 1.99}};
+    return std::min(t, ends.value(model_catalog_provider_key(provider), 2.0));
+}
+
+void ModelCatalog::set_openai_limit(QJsonObject& body, const QString& provider, const QString& model, int user_limit) {
+    const QString p = model_catalog_provider_key(provider);
+    const QString current = QStringLiteral("max_completion_tokens");
+    const QString older = QStringLiteral("max_tokens");
+    body.remove(current);
+    body.remove(older);
+    // value(), not operator[]: that would add "stream": null, which not every provider accepts.
+    const int limit = reply_limit(p, model, user_limit, body.value(QLatin1String("stream")).toBool());
+    if (limit <= 0)
+        return;
+    const bool openai = p == QLatin1String("openai") || p == QLatin1String("azure") || p == QLatin1String("xai") ||
+                        (p == QLatin1String("aihubmix") && is_openai_family(model)) ||
+                        // OpenRouter translates the older name for the model.
+                        (p != QLatin1String("openrouter") && is_openai_reasoning(model));
+    body.insert(openai ? current : older, limit);
 }
 
 } // namespace fincept::ai_chat

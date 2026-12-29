@@ -18,7 +18,7 @@ adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10, ma
 session.mount('https://', adapter)
 session.mount('http://', adapter)
 session.headers.update({
-    "User-Agent": "FinceptTerminal/4.0 (support@fincept.in)",
+    "User-Agent": "FinceptTerminal/4.5 (support@finceptterminal.ai)",
     "Accept-Language": "en"
 })
 

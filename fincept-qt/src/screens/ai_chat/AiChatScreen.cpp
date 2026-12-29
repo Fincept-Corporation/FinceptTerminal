@@ -13,6 +13,7 @@
 #include "screens/ai_chat/AiChatStartPage.h"
 #include "screens/ai_chat/AiChatStyle.h"
 #include "screens/ai_chat/AiChatTranscript.h"
+#include "services/llm/LlmCostLedger.h"
 #include "services/llm/LlmService.h"
 #include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
@@ -79,6 +80,11 @@ AiChatScreen::AiChatScreen(QWidget* parent) : QWidget(parent) {
             note_symbols_from_tools();
     });
 
+    static bool cleaned = false;
+    if (!cleaned) { // once, before anything can be attached
+        cleaned = true;
+        remove_unused_media();
+    }
     load_pins();
     saved_prompts_ = aichat::load_saved_prompts();
     build_ui();
@@ -105,6 +111,8 @@ void AiChatScreen::showEvent(QShowEvent* e) {
             &AiChatScreen::on_streaming_done, Qt::UniqueConnection);
     connect(&ai_chat::LlmService::instance(), &ai_chat::LlmService::config_changed, this,
             &AiChatScreen::on_provider_changed, Qt::UniqueConnection);
+    connect(&ai_chat::LlmCostLedger::instance(), &ai_chat::LlmCostLedger::changed, this, &AiChatScreen::update_stats,
+            Qt::UniqueConnection);
     connect(&ai_chat::LlmService::instance(), &ai_chat::LlmService::route_notice, this, &AiChatScreen::on_route_notice,
             Qt::UniqueConnection);
     // Rehydrate the linked symbol from SymbolContext on every show: link state is
@@ -387,7 +395,8 @@ QVariantMap AiChatScreen::save_state() const {
         s.insert("scroll", transcript_->following_tail() ? -1 : transcript_->scroll_position());
     QStringList paths;
     for (const auto& f : files_)
-        paths << f.ref;
+        if (QFileInfo(f.ref).isAbsolute()) // not a pasted picture
+            paths << f.ref;
     if (!paths.isEmpty())
         s.insert("attached_files", paths);
     s.insert("sidebar_collapsed", sidebar_collapsed_);

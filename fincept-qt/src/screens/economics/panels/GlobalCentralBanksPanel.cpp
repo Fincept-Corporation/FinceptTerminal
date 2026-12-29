@@ -1,29 +1,21 @@
 // src/screens/economics/panels/GlobalCentralBanksPanel.cpp
-// Global Central Banks — BOE, RBA, Bank of Canada, Riksbank, SNB, Norges Bank.
-// No API key required for any source.
+// Global Central Banks — fourteen central banks, no API key for any of them.
 //
-// Response shapes (all use {success, data:[{date, <value_col>}]} or similar):
-//   BOE:     { success, data:[{date:"02 Jan 1975", <CDID>:value}] }
-//   RBA:     { success, table, data:[{date:"04-Jan-2011", <col>:value}] }
-//   BOC:     { success, series, data:[{date:"2026-02-01", <series_id>:value}] }
-//   Riksbank:{ success, series_id, data:[{date:"2025-03-28", value:2.25}] }
-//   SNB:     { success, cube, data:[{date:"2026-03-16", <col>:value}] }
-//   Norges:  { success, flow, data:[{date:"2026-03-17", <col>:value}] }
+// Every script and command answers in its own shape: CentralBankAnswer.h turns an answer into rows with
+// plain names and units; kBanks says which series a menu entry's title promises.
 #include "screens/economics/panels/GlobalCentralBanksPanel.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
+#include "screens/economics/panels/CentralBankAnswer.h"
 #include "services/economics/EconomicsService.h"
 
 #include <QDate>
 #include <QHBoxLayout>
-#include <QJsonArray>
+#include <QHash>
 #include <QJsonObject>
 #include <QLabel>
 #include <QList>
-#include <QPair>
-#include <QRegularExpression>
-
-#include <utility>
 
 namespace fincept::screens {
 namespace {
@@ -37,6 +29,9 @@ static constexpr const char* kGlobalCentralBanksColor = "#6366F1"; // indigo
 struct CbSeries {
     QString label;
     QString command;
+    QString value_column{}; // code of the series the cards describe; empty: the answer's only one
+    bool all_lines = false; // draw every series in that one's unit (a curve, a corridor)
+    QString value_label{};  // short words for it where the bank's own title is long
 };
 
 struct CbBank {
@@ -53,20 +48,20 @@ static const QList<CbBank> kBanks = {
      {
          {"Bank Rate", "bank_rate"},
          {"SONIA Overnight Rate", "sonia"},
-         {"Exchange Rates (GBP)", "exchange_rates"},
-         {"Monetary Aggregates (M0/M4)", "monetary_aggregates"},
-         {"Quoted Interest Rates", "quoted_rates"},
+         {"Exchange Rates (GBP)", "exchange_rates", "XUDLUSS"},
+         {"Monetary Aggregates (M4, Notes and Coin)", "monetary_aggregates", "LPMAUYN"},
+         {"Quoted Interest Rates", "quoted_rates", "IUMBV34"},
      }},
     {"RBA — Reserve Bank of Australia",
      "rba_data.py",
      "rba",
      {
-         {"Cash Rate (F1)", "cash_rate"},
-         {"Bond Yields (F2)", "bond_yields"},
-         {"Exchange Rates (F11)", "exchange_rates"},
-         {"Inflation / CPI", "inflation"},
-         {"Lending Rates", "lending_rates"},
-         {"Monetary Aggregates", "monetary"},
+         {"Cash Rate (F1)", "cash_rate", "FIRMMCRTD"},
+         {"Bond Yields (F2)", "bond_yields", "FCMYGBAG10D", true},
+         {"Exchange Rates, End of Month (F11)", "exchange_rates", "FXRUSD"},
+         {"Inflation / CPI", "inflation", "GCPIAGYP"},
+         {"Lending Rates", "lending_rates", "FILRHLBVS", false, "Home loan, standard variable, owner-occupier"},
+         {"Monetary Aggregates", "monetary", "DMABMS"},
      }},
     {"BOC — Bank of Canada",
      "boc_data.py",
@@ -83,26 +78,26 @@ static const QList<CbBank> kBanks = {
      "riksbank",
      {
          {"Policy Rate", "policy_rate"},
-         {"Policy + Deposit + Lending", "policy_all"},
-         {"T-Bills (1M-6M)", "tbills"},
-         {"Mortgage Bond Yields", "mortgage"},
+         {"Policy + Deposit + Lending", "policy_all", "SECBREPOEFF", true},
+         {"T-Bills (1M-6M)", "tbills", "SETB3MBENCH", true},
+         {"Mortgage Bond Yields", "mortgage", "SEMB5YCACOMB", true},
      }},
     {"SNB — Swiss National Bank",
      "snb_data.py",
      "snb",
      {
-         {"Policy Rate + SARON", "policy_rate"},
-         {"Bond Yields (Monthly)", "bond_yields"},
-         {"Bond Yields (Daily)", "bond_yields_d"},
-         {"CHF Exchange Rates", "exchange_rates"},
+         {"Policy Rate + SARON", "policy_rate", "LZ", true},
+         {"Bond Yields (Monthly)", "bond_yields", "10J", true},
+         {"Bond Yields (Daily)", "bond_yields_d", "10J0", true},
+         {"CHF Exchange Rates", "exchange_rates", "M0__EUR1"},
      }},
     {"Norges Bank — Norway",
      "norges_bank_data.py",
      "norges",
      {
-         {"Policy Rate Announcements", "policy_rate"},
-         {"Exchange Rates (NOK)", "exchange_rates"},
-         {"NIBOR / Interest Rates", "interest_rates"},
+         {"Policy Rate Announcements", "policy_rate", "KPRA_2", true},
+         {"Exchange Rates (NOK)", "exchange_rates", "B_EUR_NOK_SP_4_0_C"},
+         {"Policy, Lending and Reserve Rate (Daily)", "interest_rates", "B_KPRA_SD_R_2_End of day", true},
      }},
     // ── Central & Eastern Europe, Middle East, SE Asia ───────────────────────
     // These eight connectors ship in scripts/ and are also exposed to the AI
@@ -114,21 +109,21 @@ static const QList<CbBank> kBanks = {
      {
          {"PRIBOR (History)", "pribor_history"},
          {"PRIBOR (Year)", "pribor_year"},
-         {"PRIBOR (Latest)", "pribor"},
-         {"CZEONIA (Year)", "czeonia_year"},
-         {"CZEONIA (Latest)", "czeonia"},
-         {"Exchange Rates (Year)", "exchange_rates_y"},
+         {"PRIBOR (Latest)", "pribor", "THREE_MONTH"},
+         {"CZEONIA (Year)", "czeonia_year", "rate"},
+         {"CZEONIA (Latest)", "czeonia", "rate"},
+         {"Exchange Rates (Year)", "exchange_rates_y", "EUR"},
          {"Exchange Rates (Latest)", "exchange_rates"},
-         {"Monthly Average FX", "monthly_avg"},
-         {"Open Market Operations", "omo"},
+         {"Monthly Average FX", "monthly_avg", "EUR"},
+         {"Open Market Operations", "omo", "marginalRateInPercent"},
          {"Overview", "overview"},
      }},
     {"NBP — National Bank of Poland",
      "nbp_data.py",
      "nbp",
      {
-         {"Exchange Rates (Range)", "range"},
-         {"Major Currencies", "major"},
+         {"Exchange Rates (Range)", "range", "EUR"},
+         {"Major Currencies", "major", "EUR"},
          {"USD/PLN", "usd"},
          {"EUR/PLN", "eur"},
          {"Bid/Ask Spreads", "bid_ask"},
@@ -140,8 +135,8 @@ static const QList<CbBank> kBanks = {
      "mnb_data.py",
      "mnb",
      {
-         {"Exchange Rates (Range)", "range"},
-         {"Major Currencies", "major"},
+         {"Exchange Rates (Range)", "range", "EUR"},
+         {"Major Currencies", "major", "EUR"},
          {"USD/HUF", "usd"},
          {"EUR/HUF", "eur"},
          {"Single Currency", "currency"},
@@ -152,10 +147,10 @@ static const QList<CbBank> kBanks = {
      "bnr_data.py",
      "bnr",
      {
-         {"Exchange Rates (Year)", "year"},
-         {"Exchange Rates (Range)", "range"},
+         {"Exchange Rates (Year)", "year", "EUR"},
+         {"Exchange Rates (Range)", "range", "EUR"},
          {"Single Currency", "currency"},
-         {"Major Currencies", "major"},
+         {"Major Currencies", "major", "EUR"},
          {"Today", "today"},
          {"Overview", "overview"},
      }},
@@ -163,10 +158,10 @@ static const QList<CbBank> kBanks = {
      "hnb_data.py",
      "hnb",
      {
-         {"Exchange Rates (Range)", "range"},
-         {"Single Currency", "currency"},
-         {"USD/EUR", "usd"},
-         {"GBP", "gbp"},
+         {"Exchange Rates (Range)", "range", "USD_mid"},
+         {"Single Currency", "currency", "mid"},
+         {"EUR/USD", "usd", "mid"},
+         {"EUR/GBP", "gbp", "mid"},
          {"Today", "today"},
          {"Overview", "overview"},
      }},
@@ -174,9 +169,9 @@ static const QList<CbBank> kBanks = {
      "tcmb_data.py",
      "tcmb",
      {
-         {"Exchange Rates (Range)", "range"},
-         {"Major Currencies", "major"},
-         {"Single Currency", "currency"},
+         {"Exchange Rates (Range)", "range", "USD"},
+         {"Major Currencies", "major", "USD"},
+         {"Single Currency", "currency", "forex_buying"},
          {"By Date", "date"},
          {"Today", "today"},
          {"Overview", "overview"},
@@ -185,7 +180,7 @@ static const QList<CbBank> kBanks = {
      "boi_data.py",
      "boi",
      {
-         {"All Exchange Rates", "all"},
+         {"All Exchange Rates", "all", "RER_USD_ILS"},
          {"USD/ILS", "usd"},
          {"EUR/ILS", "eur"},
          {"Today", "today"},
@@ -195,11 +190,11 @@ static const QList<CbBank> kBanks = {
      "bnm_data.py",
      "bnm",
      {
-         {"Overnight Policy Rate (OPR)", "opr"},
+         {"Overnight Policy Rate (OPR)", "opr", "new_opr_level"},
          {"Major Currencies", "major"},
          {"ASEAN Currencies", "asean"},
-         {"Single Currency", "currency"},
-         {"Trading Sessions", "sessions"},
+         {"Single Currency", "currency", "middle"},
+         {"Trading Sessions", "sessions", "middle"},
          {"Overview", "overview"},
      }},
 };
@@ -224,8 +219,11 @@ static CbArgKind cb_arg_kind(const QString& script, const QString& command) {
 }
 
 // Interest-rate series are compared in percentage points (a 5.25 → 5.50 hike is +0.25 pp, not
-// "+4.8%"); exchange rates, aggregates and operations are levels. Decided by command.
-static int cb_percent_hint(const QString& command) {
+// "+4.8%"); exchange rates, aggregates and operations are levels. The unit decides; without one, the
+// command.
+static int cb_percent_hint(const QString& units, const QString& command) {
+    if (!units.isEmpty())
+        return econ_table::text_says_percent(units) ? 1 : 0;
     static const QStringList kRateCommands = {
         "bank_rate", "sonia",     "quoted_rates",  "cash_rate",      "bond_yields",
         "lending_rates", "policy_rate", "corra",    "prime",          "policy_all",   "tbills",
@@ -241,164 +239,23 @@ static int cb_percent_hint(const QString& command) {
     return -1;
 }
 
-// ── Flatten helpers ──────────────────────────────────────────────────────────
-
-// Bank responses put their payload under "data" with a "date" key and one or
-// more numeric value columns. We keep all columns as-is.
-//
-// The shape is NOT uniform per script — it varies per COMMAND. Series commands
-// ("year", "range", "currency", "pribor_history") return an array of rows, but
-// point-in-time commands ("today", "date", "overview", "skd") return a single
-// object: e.g. bnr_data.py returns `"data": latest`, cnb_data.py returns
-// `"data": rows[0] if rows else {}`, tcmb_data.py returns `"data": snapshot`.
-// A bare .toArray() silently yields an empty array for all of those, so the
-// panel rendered "no data" for a request that actually succeeded. Normalise
-// both into a row list.
-
-// One member of an "object of objects" payload, reduced to the record it describes: overview
-// members wrap their answer as {"success":..,"data":{..}} (cnb), {"latest":{..}} (nbp), or a
-// single-key holder ({"czeoniaDaily": {..}}, {"operations": [..]}).
-static QJsonObject unwrap_cb_member(QJsonObject m) {
-    for (int depth = 0; depth < 4; ++depth) {
-        if (m.value(QStringLiteral("latest")).isObject()) {
-            m = m.value(QStringLiteral("latest")).toObject();
-            continue;
-        }
-        const QJsonValue inner = m.value(QStringLiteral("data"));
-        if (inner.isObject()) {
-            m = inner.toObject();
-            continue;
-        }
-        if (inner.isArray()) {
-            const QJsonArray a = inner.toArray();
-            if (a.isEmpty() || !a.first().isObject())
-                break;
-            m = a.first().toObject();
-            continue;
-        }
-        if (m.size() == 1) {
-            const QJsonValue only = m.begin().value();
-            if (only.isObject()) {
-                m = only.toObject();
-                continue;
-            }
-            if (only.isArray() && !only.toArray().isEmpty() && only.toArray().first().isObject()) {
-                m = only.toArray().first().toObject();
-                continue;
-            }
-        }
-        break;
-    }
-    return m;
-}
-
-static QStringList cb_value_keys(const QJsonObject& m) {
-    QStringList keys;
-    for (auto it = m.begin(); it != m.end(); ++it)
-        if (it.key() != QLatin1String("success") && it.key() != QLatin1String("count"))
-            keys << it.key();
-    keys.sort();
-    return keys;
-}
-
-static QJsonArray cb_rows_from_members(const QJsonObject& obj) {
-    // Keys that are ISO currency codes name a "currency" column; anything else is a sub-series.
-    static const QRegularExpression kCcy(QStringLiteral("^[A-Z]{3}$"));
-    bool all_ccy = true;
-    for (auto it = obj.begin(); it != obj.end(); ++it)
-        all_ccy = all_ccy && kCcy.match(it.key()).hasMatch();
-    const QString key_col = all_ccy ? QStringLiteral("currency") : QStringLiteral("series");
-
-    QList<QPair<QString, QJsonObject>> members;
-    for (auto it = obj.begin(); it != obj.end(); ++it)
-        members.append({it.key(), unwrap_cb_member(it.value().toObject())});
-
-    // Same record shape for every member (one currency per key): one row per member.
-    bool uniform = true;
-    const QStringList first_keys = members.isEmpty() ? QStringList() : cb_value_keys(members.first().second);
-    for (const auto& m : std::as_const(members))
-        uniform = uniform && cb_value_keys(m.second) == first_keys;
-    if (uniform) {
-        QJsonArray rows;
-        for (const auto& m : std::as_const(members)) {
-            QJsonObject row = m.second;
-            row.remove(QStringLiteral("success"));
-            row.remove(QStringLiteral("count"));
-            row.insert(key_col, m.first);
-            rows.append(row);
-        }
-        return rows;
-    }
-
-    // Unrelated records (FX table next to a policy rate): one row per numeric field —
-    // series / field / value, plus the record's own date when it has one. One header over rows of
-    // different shapes rendered as a table of blanks.
-    static const QStringList kDateKeys = {QStringLiteral("date"), QStringLiteral("validFor"),
-                                          QStringLiteral("tradeDate"), QStringLiteral("effective_date")};
-    QJsonArray rows;
-    for (const auto& m : std::as_const(members)) {
-        QString when;
-        for (const auto& dk : kDateKeys) {
-            when = m.second.value(dk).toString();
-            if (!when.isEmpty())
-                break;
-        }
-        auto add = [&rows, &m, &when, &key_col](const QString& field, const QJsonValue& v) {
-            QJsonObject row;
-            row.insert(key_col, m.first);
-            row.insert(QStringLiteral("field"), field);
-            row.insert(QStringLiteral("value"), v);
-            if (!when.isEmpty())
-                row.insert(QStringLiteral("date"), when);
-            rows.append(row);
-        };
-        for (auto f = m.second.begin(); f != m.second.end(); ++f) {
-            if (f.key() == QLatin1String("count") || f.key() == QLatin1String("year"))
-                continue;
-            if (f.value().isDouble()) {
-                add(f.key(), f.value());
-            } else if (f.value().isObject()) {
-                // One nested level, e.g. bnm kijang_emas {"one_oz": {"buying":..,"selling":..}}.
-                const QJsonObject sub = f.value().toObject();
-                for (auto s = sub.begin(); s != sub.end(); ++s)
-                    if (s.value().isDouble())
-                        add(f.key() + QLatin1Char('.') + s.key(), s.value());
-            }
-        }
-    }
-    return rows;
-}
-
-static QJsonArray extract_cb_rows(const QJsonObject& data) {
-    const QJsonValue payload = data["data"];
-    if (payload.isArray())
-        return payload.toArray();
-    if (payload.isObject()) {
-        const QJsonObject obj = payload.toObject();
-        if (obj.isEmpty())
-            return {};
-        // Some point-in-time payloads nest the real rows one level down
-        // (boi_data.py "overview" → {"data": {"rates": [...]}}). Prefer a
-        // nested array over presenting the wrapper object as a single row.
-        for (auto it = obj.begin(); it != obj.end(); ++it) {
-            if (it.value().isArray() && !it.value().toArray().isEmpty())
-                return it.value().toArray();
-        }
-        // A single wrapper key holding one object (cnb "czeonia" gives {"czeoniaDaily": {...}}):
-        // that object is the row.
-        if (obj.size() == 1 && obj.begin().value().isObject())
-            return QJsonArray{obj.begin().value().toObject()};
-        // Object of objects: keyed by currency (tcmb "today" gives {"USD": {...}, "EUR": {...}}) or by
-        // sub-series ("overview" commands: cnb {"pribor": {"success":..,"data":{..}}, ...}, nbp
-        // {"table_a_today": {"latest": {..}}}, bnm {"exchange_rates": {..}, "opr": {..}}).
-        bool all_objects = true;
-        for (auto it = obj.begin(); it != obj.end(); ++it)
-            all_objects = all_objects && it.value().isObject();
-        if (all_objects)
-            return cb_rows_from_members(obj);
-        return QJsonArray{obj}; // genuine single row
-    }
-    return {};
+/// Words for the plain fields of exchange-rate answers.
+static QHash<QString, QString> cb_field_names() {
+    const QString middle = GlobalCentralBanksPanel::tr("Middle rate");
+    const QString buying = GlobalCentralBanksPanel::tr("Buying rate");
+    const QString selling = GlobalCentralBanksPanel::tr("Selling rate");
+    return {{"mid", middle},
+            {"middle", middle},
+            {"buy", buying},
+            {"buying", buying},
+            {"bid", buying},
+            {"forex_buying", buying},
+            {"sell", selling},
+            {"selling", selling},
+            {"ask", selling},
+            {"forex_selling", selling},
+            {"banknote_buying", GlobalCentralBanksPanel::tr("Buying rate, banknotes")},
+            {"banknote_selling", GlobalCentralBanksPanel::tr("Selling rate, banknotes")}};
 }
 
 // ── Panel ────────────────────────────────────────────────────────────────────
@@ -420,7 +277,7 @@ void GlobalCentralBanksPanel::build_controls(QHBoxLayout* thl) {
 
     bank_combo_ = new QComboBox;
     for (const auto& b : kBanks)
-        bank_combo_->addItem(b.label);
+        add_choice(bank_combo_, b.label);
     bank_combo_->setMinimumHeight(26);
     bank_combo_->setMinimumWidth(230);
 
@@ -449,8 +306,25 @@ void GlobalCentralBanksPanel::build_controls(QHBoxLayout* thl) {
     days_spin_->setToolTip(tr("Look-back window for date-range series"));
     days_spin_->setAccessibleName(tr("Look-back days"));
 
+    // The user's own central bank first, where the panel has it. Its list quotes foreign money: the
+    // dollar, or the euro at the Bank of England.
+    static const QHash<QString, QString> kHomeBanks = {
+        {QStringLiteral("GB"), QStringLiteral("boe")}, {QStringLiteral("AU"), QStringLiteral("rba")},
+        {QStringLiteral("CA"), QStringLiteral("boc")}, {QStringLiteral("TR"), QStringLiteral("tcmb")},
+        {QStringLiteral("MY"), QStringLiteral("bnm")}, {QStringLiteral("SE"), QStringLiteral("riksbank")},
+        {QStringLiteral("CH"), QStringLiteral("snb")}, {QStringLiteral("NO"), QStringLiteral("norges")},
+        {QStringLiteral("CZ"), QStringLiteral("cnb")}, {QStringLiteral("PL"), QStringLiteral("nbp")},
+        {QStringLiteral("HU"), QStringLiteral("mnb")}, {QStringLiteral("RO"), QStringLiteral("bnr")},
+        {QStringLiteral("HR"), QStringLiteral("hnb")}, {QStringLiteral("IL"), QStringLiteral("boi")},
+    };
+    const QString home_bank = kHomeBanks.value(core::market::data_country());
+    int first_bank = 0;
+    for (int i = 0; i < kBanks.size(); ++i)
+        if (!home_bank.isEmpty() && kBanks[i].req_prefix.startsWith(home_bank))
+            first_bank = i;
+    bank_combo_->setCurrentIndex(first_bank);
     // Populate series for the initial bank
-    update_series_for_bank(0);
+    update_series_for_bank(first_bank);
 
     connect(bank_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
             &GlobalCentralBanksPanel::update_series_for_bank);
@@ -475,7 +349,7 @@ void GlobalCentralBanksPanel::update_series_for_bank(int bank_idx) {
         return;
     series_combo_->clear();
     for (const auto& s : kBanks[bank_idx].series)
-        series_combo_->addItem(s.label, s.command);
+        add_choice(series_combo_, s.label, s.command);
     update_arg_controls();
 }
 
@@ -528,35 +402,29 @@ void GlobalCentralBanksPanel::on_fetch() {
         args << d.toString(Qt::ISODate);
     }
 
-    show_loading(tr("Fetching %1: %2…").arg(bank.label, series.label));
-    execute_query(kGlobalCentralBanksSourceId, bank.script, series.command, args,
-                  bank.req_prefix + "_" + series.command);
+    show_loading(tr("Fetching %1: %2…").arg(shown_text(bank.label), shown_text(series.label)));
+    // "<bank>_<command>[:<currency>]": what was asked for, whatever the controls show when it arrives.
+    QString request_id = bank.req_prefix + "_" + series.command;
+    if (kind == CbArgKind::Ccy || kind == CbArgKind::CcyRange)
+        request_id += ":" + ccy;
+    execute_query(kGlobalCentralBanksSourceId, bank.script, series.command, args, request_id);
 }
 
 void GlobalCentralBanksPanel::on_result(const QString& request_id, const services::EconomicsResult& result) {
     if (result.source_id != kGlobalCentralBanksSourceId)
         return;
 
-    // Check this result belongs to one of our banks
-    bool matched = false;
-    int matched_bank = -1;
-    int matched_series = -1;
-    for (int bi = 0; bi < kBanks.size(); ++bi) {
-        const auto& bank = kBanks[bi];
-        if (!request_id.startsWith(bank.req_prefix + "_"))
-            continue;
-        matched = true;
-        matched_bank = bi;
-        const QString cmd = request_id.mid(bank.req_prefix.size() + 1);
-        for (int si = 0; si < bank.series.size(); ++si) {
-            if (bank.series[si].command == cmd) {
-                matched_series = si;
-                break;
+    const QString asked = request_id.section(QLatin1Char(':'), 0, 0);
+    const QString currency = request_id.section(QLatin1Char(':'), 1);
+    const CbBank* bank = nullptr;
+    const CbSeries* series = nullptr;
+    for (const auto& b : kBanks)
+        for (const auto& s : b.series)
+            if (asked == b.req_prefix + "_" + s.command) {
+                bank = &b;
+                series = &s;
             }
-        }
-        break;
-    }
-    if (!matched)
+    if (!series)
         return;
 
     if (!result.success) {
@@ -570,63 +438,48 @@ void GlobalCentralBanksPanel::on_result(const QString& request_id, const service
         return;
     }
 
-    // Pulling the rows out of the connector's answer and keeping those with at least one numeric value
-    // walks every row (the BoE bank rate since 1694 is 13,113): on a worker.
+    // Shaping walks every row (the BoE bank rate has 13,000): on a worker.
     const QJsonObject data = result.data;
-    offload(
-        [data]() {
-            const QJsonArray raw = extract_cb_rows(data);
-            QJsonArray rows;
-            for (const auto& rv : raw) {
-                const QJsonObject r = rv.toObject();
-                bool has_value = false;
-                for (auto it = r.constBegin(); it != r.constEnd(); ++it) {
-                    if (it.key() == QLatin1String("date"))
-                        continue;
-                    if (it.value().isDouble()) {
-                        has_value = true;
-                        break;
-                    }
+    const central_banks::Wanted wanted{series->value_column, series->all_lines, cb_field_names()};
+    offload([data, wanted]() { return central_banks::shape(data, wanted); },
+            [this, data, bank, series, currency](const central_banks::Answer& answer) {
+                if (answer.rows.isEmpty()) {
+                    show_error(answer.missing.isEmpty() ? tr("No data returned") : answer.missing.join("; "));
+                    return;
                 }
-                if (has_value)
-                    rows.append(r);
-            }
-            return rows;
-        },
-        [this, data, matched_bank, matched_series, request_id](const QJsonArray& rows) {
-            if (rows.isEmpty()) {
-                show_error(tr("No data returned"));
-                return;
-            }
+                QString title = bank->label + ": " + series->label;
+                if (!currency.isEmpty())
+                    title += " " + currency;
 
-            const QString bank_name = matched_bank >= 0 ? kBanks[matched_bank].label : "";
-            const QString series_name = (matched_bank >= 0 && matched_series >= 0)
-                                            ? kBanks[matched_bank].series[matched_series].label
-                                            : request_id;
-            const QString title = bank_name + ": " + series_name;
+                SeriesMeta meta;
+                meta.source = bank->label;
+                meta.units = answer.units;
+                meta.frequency = answer.frequency;
+                meta.note = answer.note;
+                meta.percent = cb_percent_hint(answer.units, series->command);
+                meta.value_column = answer.value_column;
+                meta.value_label = series->value_label;
+                meta.chart_columns = answer.chart_columns;
+                // What the connector says about the data's age: an earlier bulletin shown because the one
+                // asked for is not published (tcmb "date"), or a cube the SNB stopped updating. For that
+                // one the panel has a warning of its own, so the bank's dates go to the provenance line.
+                QStringList banner;
+                if (const QString notice = data["notice"].toString(); data["stale"].toBool())
+                    meta.note = notice;
+                else if (!notice.isEmpty())
+                    banner << notice;
+                if (!answer.missing.isEmpty())
+                    banner << tr("Not available: %1").arg(answer.missing.join("; "));
 
-            SeriesMeta meta;
-            meta.source = bank_name;
-            if (matched_bank >= 0 && matched_series >= 0)
-                meta.percent = cb_percent_hint(kBanks[matched_bank].series[matched_series].command);
-            // Some connectors say what the columns are (BoE source note, RBA per-series units/frequency).
-            const QJsonObject series_meta = data["series_metadata"].toObject();
-            if (series_meta.size() == 1) {
-                const QJsonObject m = series_meta.begin().value().toObject();
-                meta.units = m.value("unit").toString();
-                meta.frequency = m.value("frequency").toString();
-            }
-            if (meta.units.isEmpty())
-                meta.units = data["unit"].toString();
-            set_series_meta(meta);
-            display(rows, title);
-            // What the connector says about the data's currency: a cube the SNB stopped updating (snb
-            // "stale"), or an earlier bulletin shown because the asked-for one is not published (tcmb "date").
-            const QString notice = data["notice"].toString();
-            if (!notice.isEmpty())
-                set_banner(notice); // after display(), which clears the banner
-            LOG_DEBUG("GlobalCentralBanksPanel", QString("Displayed %1 rows: %2").arg(rows.size()).arg(title));
-        });
+                set_series_meta(meta);
+                display(answer.rows, title,
+                        QStringList{"date", "currency", "session", "series", "field", answer.value_column} +
+                            answer.chart_columns);
+                if (!banner.isEmpty())
+                    set_banner(banner.join(" · ")); // after display(), which clears the banner
+                LOG_DEBUG("GlobalCentralBanksPanel",
+                          QString("Displayed %1 rows: %2").arg(answer.rows.size()).arg(title));
+            });
 }
 
 // ── i18n ──────────────────────────────────────────────────────────────────────

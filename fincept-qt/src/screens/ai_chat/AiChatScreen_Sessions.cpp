@@ -13,6 +13,7 @@
 #include "screens/ai_chat/AiChatSessionRail.h"
 #include "screens/ai_chat/AiChatStartPage.h"
 #include "screens/ai_chat/AiChatTranscript.h"
+#include "services/llm/LlmCostLedger.h"
 #include "services/llm/LlmService.h"
 #include "services/llm/ModelRouter.h"
 #include "storage/repositories/ChatRepository.h"
@@ -168,13 +169,15 @@ void AiChatScreen::create_new_session() {
     total_tokens_ = 0;
     total_messages_ = 0;
     run_prompt_tokens_ = run_completion_tokens_ = -1;
-    run_cost_usd_ = -1.0;
+    oldest_dollar_answer_ = QDateTime();
     last_answer_ms_ = -1;
     last_answer_at_ = QDateTime();
     last_failed_ = false;
     conv_provider_.clear();
     conv_model_.clear();
     model_notice_dismissed_ = false;
+    history_notice_shown_.clear();
+    saved_notes_.clear();
     last_answer_turn_ = 0;
     streaming_turn_ = 0;
     tool_steps_.clear();
@@ -189,13 +192,15 @@ void AiChatScreen::create_new_session() {
 
 void AiChatScreen::load_messages(const QString& session_id) {
     transcript_->clear();
+    saved_notes_.clear();
     history_.clear();
+    history_notice_shown_.clear();
     conv_provider_.clear();
     conv_model_.clear();
     total_tokens_ = 0;
     total_messages_ = 0;
     run_prompt_tokens_ = run_completion_tokens_ = -1;
-    run_cost_usd_ = -1.0;
+    oldest_dollar_answer_ = QDateTime();
     last_answer_ms_ = -1;
     last_answer_at_ = QDateTime();
     last_failed_ = false;
@@ -250,6 +255,9 @@ void AiChatScreen::load_messages(const QString& session_id) {
             t.provider = msg.provider;
             t.model = msg.model;
             t.tokens = msg.tokens_used;
+            if (aichat::costs_dollars(msg.provider) && t.when.isValid() &&
+                (!oldest_dollar_answer_.isValid() || t.when < oldest_dollar_answer_))
+                oldest_dollar_answer_ = t.when;
             for (const auto& s : std::as_const(steps)) {
                 const QString arg = s.label.section(QStringLiteral(" · "), 1, 1).trimmed().toUpper();
                 if (aichat::looks_like_ticker(arg))
@@ -318,6 +326,7 @@ void AiChatScreen::show_start_page(bool show) {
 void AiChatScreen::on_new_session() {
     if (streaming_)
         return;
+    send_when_read_ = false; // SEND was pressed for the conversation that is being left
     if (overlay_ == Overlay::Sessions)
         close_overlay();
     // An empty conversation is already a new one — don't litter the list with untouched
@@ -334,6 +343,7 @@ void AiChatScreen::on_new_session() {
 void AiChatScreen::on_session_selected(const QString& id) {
     if (streaming_ || id.isEmpty())
         return;
+    send_when_read_ = false; // SEND was pressed for the conversation that is being left
     active_session_id_ = id;
     active_session_title_ = session_title(id);
     model_notice_dismissed_ = false;
@@ -385,11 +395,14 @@ void AiChatScreen::delete_session(const QString& id) {
                               tr("Delete \"%1\" and all of its messages?\n\nThis cannot be undone.").arg(label),
                               QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
         return;
+    const QSet<QString> its_files = media_of_session(id);
     if (auto r = ChatRepository::instance().delete_session(id); r.is_err()) {
         QMessageBox::warning(this, tr("Delete Session"),
                              tr("Could not delete the session: %1").arg(QString::fromStdString(r.error())));
         return;
     }
+    remove_media(its_files);
+    ai_chat::LlmCostLedger::instance().forget_chat(id);
     snippets_.remove(id);
     if (pinned_.remove(id))
         store_pins();
@@ -448,6 +461,7 @@ QString AiChatScreen::conversation_markdown(const QString& session_id) const {
         QVector<aichat::ToolStep> steps;
         if (m.role == QLatin1String("user")) {
             who = tr("You");
+            body = ai_chat::readable_message(m.content);
         } else if (m.role == QLatin1String("assistant")) {
             body = aichat::strip_tool_trailer(m.content, &steps);
             who = tr("AI");

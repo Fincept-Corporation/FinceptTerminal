@@ -3,19 +3,20 @@
 #include "core/market/MarketProfile.h"
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
+#include "services/news/NewsFeedParse.h"
 #include "services/portfolio/PortfolioService.h"
 #include "ui/formatting/DateFormat.h"
 #include "ui/theme/Theme.h"
 
 #include <QComboBox>
 #include <QCoreApplication>
-#include <QPointer>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QFontMetrics>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMouseEvent>
+#include <QPointer>
 #include <QPushButton>
 #include <QUrl>
 #include <QtConcurrent/QtConcurrent>
@@ -101,6 +102,10 @@ QJsonObject NewsWidget::config() const {
 
 void NewsWidget::apply_config(const QJsonObject& cfg) {
     region_filter_ = cfg.value("region").toString();
+    // A fresh tile opens on the user's own region, except where the general feeds are the local ones.
+    const auto& home = core::market::MarketProfileStore::instance().current();
+    if (!cfg.contains(QLatin1String("region")) && home.id != QLatin1String("US") && home.id != QLatin1String("IN"))
+        region_filter_ = home.news_region;
     impact_filter_ = std::clamp(cfg.value("impact").toInt(0), 0, 2);
     mine_only_ = cfg.value("mine").toBool(false);
     fill_regions();
@@ -114,7 +119,10 @@ void NewsWidget::fill_regions() {
     const auto& p = core::market::MarketProfileStore::instance().current();
     QStringList seen;
     if (!p.news_region.isEmpty()) {
-        region_->addItem(tr("%1 feeds").arg(core::market::market_profile_name(p)), p.news_region);
+        QString home = core::market::market_profile_name(p);
+        if (!home.contains(p.news_region, Qt::CaseInsensitive) && p.id != p.news_region)
+            home += QStringLiteral(" · ") + p.news_region; // a region of several countries: "Germany · EU"
+        region_->addItem(tr("%1 feeds").arg(home), p.news_region);
         seen << p.news_region;
     }
     // Every other region the feed actually carries.
@@ -128,7 +136,7 @@ void NewsWidget::fill_regions() {
             regions << r;
     for (const auto& r : regions)
         if (!seen.contains(r))
-            region_->addItem(r == QLatin1String("GLOBAL") ? tr("Global feeds") : r, r);
+            region_->addItem(r == QLatin1String("GLOBAL") ? tr("Global feeds") : services::news_label(r), r);
     const int idx = region_->findData(region_filter_);
     region_->setCurrentIndex(idx >= 0 ? idx : 0);
 
@@ -280,7 +288,8 @@ void NewsWidget::populate(const QVector<services::NewsArticle>& articles) {
         }
         shown.append(&a);
     }
-    std::stable_sort(shown.begin(), shown.end(), [](auto* x, auto* y) { return x->sort_ts > y->sort_ts; });
+    std::stable_sort(shown.begin(), shown.end(),
+                     [](auto* x, auto* y) { return services::news_feed::newer_first(*x, *y); });
 
     // Rows are created inside the list container (styled once, by objectName, from
     // apply_styles()) — no per-widget stylesheet, no reparenting.
@@ -294,7 +303,16 @@ void NewsWidget::populate(const QVector<services::NewsArticle>& articles) {
         return;
     }
 
-    const int time_w = std::max(40, QFontMetrics(ui::fonts::font(-5)).horizontalAdvance(QStringLiteral("00m ago")) + 4);
+    // The age column is as wide as the longest age in it: "vor 11 Min." is longer than "11m ago".
+    const auto age_text = [](const services::NewsArticle& a) {
+        return a.undated       ? QString(QChar(0x2014))
+               : a.sort_ts > 0 ? ui::formatting::relative(qint64(a.sort_ts))
+                               : a.time.left(5);
+    };
+    const QFontMetrics time_fm(ui::fonts::font(-5));
+    int time_w = 40;
+    for (qsizetype i = 0; i < std::min<qsizetype>(shown.size(), kMaxArticles); ++i)
+        time_w = std::max(time_w, time_fm.horizontalAdvance(age_text(*shown[i])) + 4);
     int rendered = 0;
     for (const auto* ap : shown) {
         if (rendered >= kMaxArticles)
@@ -317,12 +335,13 @@ void NewsWidget::populate(const QVector<services::NewsArticle>& articles) {
         sent->setToolTip(bull ? tr("Bullish tone") : bear ? tr("Bearish tone") : tr("Neutral tone"));
         rl->addWidget(sent, 0, Qt::AlignTop);
 
-        auto* time_lbl = new QLabel(article.sort_ts > 0 ? ui::formatting::relative(qint64(article.sort_ts))
-                                                        : article.time.left(5),
-                                    row);
+        // An undated item's time is only when it was first seen: no age.
+        auto* time_lbl = new QLabel(age_text(article), row);
         time_lbl->setObjectName("nwTime");
         time_lbl->setFixedWidth(time_w);
-        if (article.sort_ts > 0)
+        if (article.undated)
+            time_lbl->setToolTip(tr("undated — the feed gives no publication time"));
+        else if (article.sort_ts > 0)
             time_lbl->setToolTip(ui::formatting::date_time(qint64(article.sort_ts)));
         rl->addWidget(time_lbl, 0, Qt::AlignTop);
 
@@ -347,7 +366,7 @@ void NewsWidget::populate(const QVector<services::NewsArticle>& articles) {
         if (!article.source.isEmpty())
             meta << article.source.toHtmlEscaped();
         if (!article.region.isEmpty())
-            meta << article.region.toHtmlEscaped();
+            meta << services::news_label(article.region).toHtmlEscaped();
         auto* meta_lbl = new QLabel(meta.join(QStringLiteral(" · ")), text_col);
         meta_lbl->setObjectName("nwMeta");
         meta_lbl->setTextFormat(Qt::RichText);

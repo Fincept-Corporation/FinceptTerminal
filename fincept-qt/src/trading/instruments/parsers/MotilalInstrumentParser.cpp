@@ -18,33 +18,23 @@ namespace {
 // Public scrip-master + index CSVs per exchange (no auth). Each file has its own
 // header row, so download joins them into one payload with section markers and
 // parse rebuilds a csv::header_index per section.
-const QStringList kScripExchanges = {"NSE", "BSE", "NSEFO", "NSECD", "MCX", "BSEFO"};
-const QStringList kIndexExchanges = {"NSE", "BSE"};
-
 const QString kScripMarker = QStringLiteral("#SCRIP:");
 const QString kIndexMarker = QStringLiteral("#INDEX:");
 
 QByteArray download_motilal(const BrokerCredentials&) {
-    QByteArray combined;
-    for (const QString& ex : kScripExchanges) {
-        const QString url = QString("https://openapi.motilaloswal.com/getscripmastercsv?name=%1").arg(ex);
-        const QByteArray body = http_get_blocking(url, {}, 120000);
-        if (body.isEmpty())
-            continue;
-        combined += (kScripMarker + ex + "\n").toUtf8();
-        combined += body;
-        combined += '\n';
-    }
-    for (const QString& ex : kIndexExchanges) {
-        const QString url = QString("https://openapi.motilaloswal.com/getindexdatacsv?name=%1").arg(ex);
-        const QByteArray body = http_get_blocking(url, {}, 120000);
-        if (body.isEmpty())
-            continue;
-        combined += (kIndexMarker + ex + "\n").toUtf8();
-        combined += body;
-        combined += '\n';
-    }
-    return combined;
+    const auto scrips = [](const char* exchange, bool required) {
+        const QString name = QString::fromLatin1(exchange);
+        return ListFile{kScripMarker + name,
+                        QStringLiteral("https://openapi.motilaloswal.com/getscripmastercsv?name=") + name, required};
+    };
+    const auto indices = [](const char* exchange) {
+        const QString name = QString::fromLatin1(exchange);
+        return ListFile{kIndexMarker + name,
+                        QStringLiteral("https://openapi.motilaloswal.com/getindexdatacsv?name=") + name, false};
+    };
+    return http_get_files_blocking({scrips("NSE", true), scrips("BSE", true), scrips("NSEFO", true),
+                                    scrips("BSEFO", true), scrips("MCX", true), scrips("NSECD", false), indices("NSE"),
+                                    indices("BSE")});
 }
 
 // Motilal exchange code → canonical exchange. Unmapped codes are skipped.
@@ -67,138 +57,78 @@ QString canon_exchange(const QString& raw) {
     return {};
 }
 
-void parse_scrip_row(const QStringList& row, const QHash<QString, int>& idx, QVector<Instrument>& out) {
-    const QString token = csv::field(row, idx, "scripcode");
-    if (token.isEmpty() || token.toLongLong() == 0)
-        return;
-
-    const QString raw_exch = csv::field(row, idx, "exchangename");
-    const QString exch = canon_exchange(raw_exch);
-    if (exch.isEmpty())
-        return;
-
-    const QString brsym = csv::field(row, idx, "scripname");
-    const QString underlying = csv::field(row, idx, "scripshortname").toUpper();
-    const QString instr = csv::field(row, idx, "instrumentname").toUpper();
-    const QString opt = csv::field(row, idx, "optiontype").toUpper();
-
-    const bool is_deriv = (exch == "NFO" || exch == "BFO" || exch == "CDS" || exch == "MCX");
-
-    InstrumentType t;
-    if (opt == "CE")
-        t = InstrumentType::CE;
-    else if (opt == "PE")
-        t = InstrumentType::PE;
-    else if (opt == "XX")
-        t = InstrumentType::FUT;
-    else if (instr.contains("IDX") && (exch == "NSE" || exch == "BSE" || exch == "MCX"))
-        t = InstrumentType::INDEX;
-    else if (is_deriv)
-        t = InstrumentType::FUT;
-    else
-        t = InstrumentType::EQ;
-
-    double strike = csv::field(row, idx, "strikeprice").toDouble();
-    if (strike <= 0.0)
-        strike = 0.0;
-    const double tick = csv::field(row, idx, "ticksize").toDouble();
-
-    // Expiry is embedded in the scrip name string, e.g. "NIFTY 25-Aug-2026 CE".
-    static const QRegularExpression kExpRe(QStringLiteral("\\d{1,2}-[A-Za-z]{3}-\\d{4}"));
-    QString exp_nd;
-    const QRegularExpressionMatch m = kExpRe.match(brsym);
-    if (m.hasMatch())
-        exp_nd = norm::expiry_to_nodash(m.captured(0)); // "25-Aug-2026"
-
+// A share, bond or contract; nothing for spot rates (instrument "COM", "UND…").
+// `bse_tickers`: BSE token → ticker, filled from the cash rows, which come first.
+std::optional<Instrument> parse_scrip(const csv::Row& row, QHash<QString, QString>& bse_tickers) {
     Instrument inst;
-    inst.broker_id = "motilal";
+    inst.brexchange = row.text("exchangename").toUpper();
+    const QString exch = canon_exchange(inst.brexchange);
+    const QString token = row.text("scripcode");
     inst.instrument_token = token.toLongLong();
-    inst.exchange_token = inst.instrument_token;
-    inst.brsymbol = brsym;
-    inst.name = underlying;
-    inst.brexchange = raw_exch.trimmed().toUpper();
-    inst.instrument_type = t;
-    inst.exchange = norm::normalise_exchange(exch, t);
-    inst.strike = strike;
-    inst.lot_size = qMax(1, csv::field(row, idx, "marketlot").toInt());
+    if (exch.isEmpty() || inst.instrument_token <= 0)
+        return std::nullopt;
+    inst.brsymbol = row.text("scripname");
+    inst.lot_size = qMax(1, row.text("marketlot").toInt());
+    // Rounded to three decimals, which currencies need four of.
+    const double tick = exch == "CDS" || exch == "BCD" ? 0.0025 : row.number("ticksize");
     inst.tick_size = tick > 0.0 ? tick : 0.05;
-    inst.expiry = norm::nodash_to_display(exp_nd);
 
-    const QString fallback = (t == InstrumentType::EQ) ? brsym : underlying;
-    inst.symbol = norm::synthesize_symbol(underlying, t, exp_nd, strike, fallback);
-    if (inst.symbol.isEmpty())
-        return;
-    out.append(inst);
+    const QString ticker = row.text("scripshortname").toUpper();
+    const QString option = row.text("optiontype").toUpper(); // for cash rows the series or BSE group
+    if (exch == "NSE" || exch == "BSE") {
+        inst.name = row.text("scripfullname").section('-', 0, -2).toUpper(); // "RELIANCE INDUSTRIES LTD-RELIANCE EQ"
+        norm::complete_cash(inst, exch, ticker, option);
+        if (exch == "BSE")
+            bse_tickers.insert(token, ticker);
+        return inst;
+    }
+    const QString kind = row.text("instrumentname");
+    if (!kind.startsWith("FUT") && !kind.startsWith("OPT"))
+        return std::nullopt;
+    inst.name = ticker;
+    if (exch == "BFO") { // an internal code there: "WIPR" for WIPRO, whose token is given as well
+        static const QHash<QString, QString> kIndices{
+            {"BSX", "SENSEX"}, {"SX50", "SENSEX50"}, {"BKX", "BANKEX"}, {"BIT", "FOCIT"}};
+        inst.name = kIndices.value(ticker, bse_tickers.value(row.text("ultoken"), ticker));
+    }
+    inst.instrument_type = norm::contract_type(option);
+    if (inst.instrument_type != InstrumentType::FUT)
+        inst.strike = row.number("strikeprice");
+    // The expiry column counts from 1980; the name has the date: "NIFTY 25-Aug-2026 CE 7500".
+    static const QRegularExpression kDate(QStringLiteral("\\d{2}-[A-Za-z]{3}-\\d{4}"));
+    norm::complete(inst, exch, norm::expiry_date(kDate.match(inst.brsymbol).captured(0)));
+    return inst;
 }
 
-void parse_index_row(const QString& section_ex, const QStringList& row, const QHash<QString, int>& idx,
-                     QVector<Instrument>& out) {
-    const QString token = csv::field(row, idx, "indexcode");
-    const QString raw_exch = csv::field(row, idx, "exchangename");
-    const QString index_name = csv::field(row, idx, "indexname");
-    if (index_name.isEmpty())
-        return;
-
+std::optional<Instrument> parse_index(const csv::Row& row) {
     Instrument inst;
-    inst.broker_id = "motilal";
-    inst.symbol = norm::normalise_index_symbol(index_name);
-    inst.name = inst.symbol;
-    inst.brsymbol = index_name;
-    inst.brexchange = raw_exch.trimmed().toUpper();
-    inst.exchange = (section_ex == "BSE") ? "BSE_INDEX" : "NSE_INDEX";
+    inst.brexchange = row.text("exchangename").toUpper();
+    inst.brsymbol = row.text("indexname");
+    inst.instrument_token = row.text("indexcode").toLongLong();
+    if (inst.brsymbol.isEmpty())
+        return std::nullopt;
+    if (inst.instrument_token == 0)
+        inst.instrument_token = norm::stable_token(inst.brsymbol);
     inst.instrument_type = InstrumentType::INDEX;
-    inst.lot_size = 1;
-    inst.tick_size = 0.05;
-    const qint64 tok = token.toLongLong();
-    inst.instrument_token = tok != 0 ? tok : norm::stable_token(index_name);
-    inst.exchange_token = inst.instrument_token;
-    if (inst.symbol.isEmpty())
-        return;
-    out.append(inst);
+    norm::complete(inst, inst.brexchange, {}, inst.brsymbol);
+    inst.name = inst.symbol;
+    return inst;
 }
 
 QVector<Instrument> parse_motilal(const QByteArray& payload) {
     QVector<Instrument> out;
-    if (payload.isEmpty())
-        return out;
-
-    const QString text = QString::fromUtf8(payload);
-    const QList<QStringView> lines = QStringView(text).split(u'\n');
-
-    enum class Kind { None, Scrip, Index };
-    Kind kind = Kind::None;
-    QString section_ex;
-    QHash<QString, int> idx;
-    bool want_header = false;
-
-    for (const QStringView lv : lines) {
-        const QString line = lv.trimmed().toString();
-        if (line.isEmpty())
-            continue;
-        if (line.startsWith(kScripMarker)) {
-            kind = Kind::Scrip;
-            section_ex = line.mid(kScripMarker.size());
-            want_header = true; // next line is this file's CSV header
-            continue;
-        }
-        if (line.startsWith(kIndexMarker)) {
-            kind = Kind::Index;
-            section_ex = line.mid(kIndexMarker.size());
-            want_header = true;
-            continue;
-        }
-        if (want_header) {
-            idx = csv::header_index(lv);
-            want_header = false;
-            continue;
-        }
-        const QStringList row = csv::split_csv_line(lv);
-        if (kind == Kind::Scrip)
-            parse_scrip_row(row, idx, out);
-        else if (kind == Kind::Index)
-            parse_index_row(section_ex, row, idx, out);
-    }
-
+    QHash<QString, QString> bse_tickers;
+    const auto add = [&out](std::optional<Instrument> inst) {
+        if (!inst || inst->symbol.isEmpty())
+            return;
+        inst->broker_id = "motilal";
+        inst->exchange_token = inst->instrument_token;
+        out.append(*std::move(inst));
+    };
+    csv::for_each_section_row(payload, kScripMarker,
+                              [&](const QString&, const csv::Row& row) { add(parse_scrip(row, bse_tickers)); });
+    csv::for_each_section_row(payload, kIndexMarker,
+                              [&](const QString&, const csv::Row& row) { add(parse_index(row)); });
     LOG_DEBUG("MotilalSource", QString("Parsed %1 Motilal instruments").arg(out.size()));
     return out;
 }

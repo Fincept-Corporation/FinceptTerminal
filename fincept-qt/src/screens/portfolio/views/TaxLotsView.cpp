@@ -1,7 +1,9 @@
 // src/screens/portfolio/views/TaxLotsView.cpp
 #include "screens/portfolio/views/TaxLotsView.h"
 
+#include "core/i18n/MessageTexts.h"
 #include "screens/portfolio/PortfolioFormat.h"
+#include "screens/portfolio/TaxRulePickers.h"
 #include "services/portfolio/PortfolioService.h"
 #include "ui/charts/BarChart.h"
 #include "ui/charts/ChartExport.h"
@@ -21,7 +23,6 @@
 #include <QMap>
 #include <QMessageBox>
 #include <QPushButton>
-#include <QSpinBox>
 #include <QSplitter>
 #include <QTabWidget>
 #include <QTableWidget>
@@ -99,14 +100,26 @@ TaxLotsView::TaxLotsView(QWidget* parent) : QWidget(parent) {
         if (has_data_)
             render();
     });
-    // A ledger edit changes lots and gains.
-    connect(&services::PortfolioService::instance(), &services::PortfolioService::ledger_changed, this,
-            [this](const QString& pid) {
-                if (has_data_ && pid == summary_.portfolio.id) {
-                    ledger_for_.clear();
-                    recompute();
-                }
-            });
+    // A ledger edit changes lots and gains; so do exchange rates that arrive late.
+    auto& svc = services::PortfolioService::instance();
+    auto replay = [this]() {
+        ledger_for_.clear();
+        recompute();
+    };
+    connect(&svc, &services::PortfolioService::ledger_changed, this, [this, replay](const QString& pid) {
+        if (has_data_ && pid == summary_.portfolio.id)
+            replay();
+    });
+    connect(&svc, &services::PortfolioService::fx_history_loaded, this, [this, replay]() {
+        if (has_data_)
+            replay();
+    });
+    connect(&svc, &services::PortfolioService::portfolio_settings_changed, this, [this, replay](const QString& pid) {
+        if (!has_data_ || pid != summary_.portfolio.id)
+            return;
+        load_choices();
+        replay();
+    });
     // Currency / number format changed: re-format the replayed lots already held.
     ui::formatting::on_format_changed(this, [this]() {
         if (has_data_)
@@ -124,11 +137,15 @@ void TaxLotsView::build_ui() {
 
     auto* bar = new QWidget(this);
     bar->setObjectName("tlBar");
-    auto* h = new QHBoxLayout(bar);
-    h->setContentsMargins(10, 6, 10, 6);
+    auto* rows = new QVBoxLayout(bar);
+    rows->setContentsMargins(10, 6, 10, 6);
+    rows->setSpacing(6);
+    auto* h = new QHBoxLayout;
     h->setSpacing(8);
+    rows->addLayout(h);
     h->addWidget(new QLabel(tr("Relief method:"), bar));
     method_cb_ = new QComboBox(bar);
+    method_cb_->setAccessibleName(tr("Relief method"));
     method_cb_->addItem(tr("FIFO"), static_cast<int>(portfolio::LotMethod::Fifo));
     method_cb_->addItem(tr("LIFO"), static_cast<int>(portfolio::LotMethod::Lifo));
     method_cb_->addItem(tr("HIFO"), static_cast<int>(portfolio::LotMethod::Hifo));
@@ -136,19 +153,26 @@ void TaxLotsView::build_ui() {
     method_cb_->addItem(tr("Specific lot"), static_cast<int>(portfolio::LotMethod::SpecificLot));
     method_cb_->setToolTip(tr("Replays the ledger with this method — a comparison, nothing is saved"));
     h->addWidget(method_cb_);
-    h->addWidget(new QLabel(tr("Long-term after:"), bar));
-    lt_spin_ = new QSpinBox(bar);
-    lt_spin_->setRange(1, 36500);
-    lt_spin_->setSuffix(tr(" days"));
-    h->addWidget(lt_spin_);
-    h->addWidget(new QLabel(tr("Tax year:"), bar));
+    h->addWidget(new QLabel(tr("Long-term after more than:"), bar));
+    rule_ = new pfmt::HoldingRulePicker(bar);
+    h->addWidget(rule_);
+    apply_btn_ = new QPushButton(tr("USE FOR THIS PORTFOLIO"), bar);
+    apply_btn_->setToolTip(tr("Save this method and this rule in the portfolio's settings"));
+    h->addWidget(apply_btn_);
+    h->addStretch(1);
+    h = new QHBoxLayout;
+    h->setSpacing(8);
+    rows->addLayout(h);
+    h->addWidget(new QLabel(tr("Tax year starts on:"), bar));
+    year_start_ = new pfmt::TaxYearPicker(bar);
+    h->addWidget(year_start_);
+    h->addWidget(new QLabel(tr("Show:"), bar));
     year_cb_ = new QComboBox(bar);
+    year_cb_->setAccessibleName(tr("Tax year"));
     h->addWidget(year_cb_);
     h->addStretch(1);
-    apply_btn_ = new QPushButton(tr("USE AS PORTFOLIO METHOD"), bar);
-    apply_btn_->setToolTip(tr("Save this method and threshold in the portfolio's settings"));
-    h->addWidget(apply_btn_);
     export_btn_ = new QPushButton(tr("EXPORT CSV"), bar);
+    export_btn_->setToolTip(tr("The sales of the selected tax year, or everything with all years selected"));
     h->addWidget(export_btn_);
     root->addWidget(bar);
 
@@ -170,6 +194,7 @@ void TaxLotsView::build_ui() {
     open_table_ = tl_table({tr("SYMBOL"), tr("OPENED"), tr("QTY"), tr("UNIT COST"), tr("CCY"), tr("COST"), tr("VALUE"),
                             tr("UNREALISED"), tr("DAYS"), tr("TERM"), tr("FX AT PURCHASE")},
                            this);
+    open_table_->setAccessibleName(tr("Open lots"));
     tabs_->addTab(open_table_, tr("OPEN LOTS"));
 
     auto* realised_page = new QSplitter(Qt::Vertical, this);
@@ -181,30 +206,38 @@ void TaxLotsView::build_ui() {
     realised_table_ = tl_table({tr("SOLD"), tr("SYMBOL"), tr("OPENED"), tr("QTY"), tr("PROCEEDS"), tr("COST"),
                                 tr("GAIN"), tr("GAIN (LOCAL)"), tr("CCY"), tr("DAYS"), tr("TERM")},
                                realised_page);
+    realised_table_->setAccessibleName(tr("Realised gains"));
     realised_page->addWidget(realised_table_);
     realised_page->setStretchFactor(1, 2);
     tabs_->addTab(realised_page, tr("REALISED GAINS"));
     root->addWidget(tabs_, 1);
 
     connect(method_cb_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { recompute(); });
-    connect(lt_spin_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) { recompute(); });
+    rule_->changed = [this]() { recompute(); };
+    year_start_->changed = [this]() {
+        if (!has_data_)
+            return;
+        const QDate d = year_start_->start();
+        services::PortfolioService::instance().set_tax_year_start(summary_.portfolio.id, d.month(), d.day());
+        rules_ = services::PortfolioService::instance().tax_rules(summary_.portfolio.id);
+        fill_years();
+        render();
+    };
     connect(year_cb_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { render_realised(); });
     connect(export_btn_, &QPushButton::clicked, this, &TaxLotsView::export_csv);
     connect(apply_btn_, &QPushButton::clicked, this, [this]() {
-        const auto& p = summary_.portfolio;
+        const portfolio::Portfolio p = summary_.portfolio;
         const QString method = portfolio::lot_method_key(selected_method());
         const auto answer = QMessageBox::question(
             this, tr("Tax-lot Method"),
-            tr("Use %1 with a %2-day long-term threshold for %3?\n\nRealised gains and lots are recomputed from the "
+            tr("Use %1 and this rule for long-term gains for %2?\n\nRealised gains and lots are recomputed from the "
                "ledger; no transaction is changed.")
-                .arg(method)
-                .arg(lt_spin_->value())
-                .arg(p.name),
+                .arg(method, p.name),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
         if (answer != QMessageBox::Yes)
             return;
         services::PortfolioService::instance().update_portfolio_settings(p.id, p.benchmark, p.risk_free_override,
-                                                                         p.track_cash, method, lt_spin_->value());
+                                                                         p.track_cash, method, rule_->rule());
     });
 
     tl_apply_qss(this);
@@ -214,19 +247,49 @@ portfolio::LotMethod TaxLotsView::selected_method() const {
     return static_cast<portfolio::LotMethod>(method_cb_->currentData().toInt());
 }
 
+std::optional<int> TaxLotsView::selected_year() const {
+    const QVariant v = year_cb_->currentData();
+    return v.isValid() ? std::optional<int>(v.toInt()) : std::nullopt;
+}
+
+void TaxLotsView::load_choices() {
+    auto& svc = services::PortfolioService::instance();
+    rules_ = svc.tax_rules(summary_.portfolio.id);
+    const QSignalBlocker block(method_cb_);
+    const int idx =
+        method_cb_->findData(static_cast<int>(portfolio::lot_method_from_key(summary_.portfolio.lot_method)));
+    method_cb_->setCurrentIndex(idx >= 0 ? idx : 0);
+    rule_->set_rule(rules_.long_term);
+    year_start_->set_start(rules_.start_month, rules_.start_day);
+}
+
 void TaxLotsView::set_data(const portfolio::PortfolioSummary& summary, const QString&) {
     const bool new_book = summary.portfolio.id != summary_.portfolio.id;
+    const bool other_method = summary.portfolio.lot_method != summary_.portfolio.lot_method;
     summary_ = summary;
     has_data_ = true;
-    if (new_book) {
-        QSignalBlocker b1(method_cb_);
-        QSignalBlocker b2(lt_spin_);
-        const int idx = method_cb_->findData(static_cast<int>(portfolio::lot_method_from_key(summary.portfolio.lot_method)));
-        method_cb_->setCurrentIndex(idx >= 0 ? idx : 0);
-        lt_spin_->setValue(summary.portfolio.long_term_days > 0 ? summary.portfolio.long_term_days : 365);
+    if (new_book || other_method) {
+        load_choices();
         ledger_for_.clear();
     }
     recompute();
+}
+
+void TaxLotsView::fill_years() {
+    const QSignalBlocker block(year_cb_);
+    const auto keep = selected_year();
+    year_cb_->clear();
+    year_cb_->addItem(tr("All years"));
+    QMap<int, bool> years;
+    for (const auto& r : ledger_.realized)
+        if (r.close_date.isValid())
+            years.insert(portfolio::tax_year_of(rules_, r.close_date), true);
+    for (auto it = years.constEnd(); it != years.constBegin();) {
+        --it;
+        year_cb_->addItem(tr("Tax year %1").arg(portfolio::tax_year_label(rules_, it.key())), it.key());
+    }
+    const int k = keep ? year_cb_->findData(*keep) : 0;
+    year_cb_->setCurrentIndex(k >= 0 ? k : 0);
 }
 
 void TaxLotsView::recompute() {
@@ -235,48 +298,76 @@ void TaxLotsView::recompute() {
     const QString key = QStringLiteral("%1|%2|%3")
                             .arg(summary_.portfolio.id)
                             .arg(static_cast<int>(selected_method()))
-                            .arg(lt_spin_->value());
+                            .arg(portfolio::holding_rule_text(rule_->rule()));
     if (key != ledger_for_) {
         ledger_ = services::PortfolioService::instance().replay_ledger(summary_.portfolio.id, selected_method(),
-                                                                       lt_spin_->value());
+                                                                       rule_->rule());
         ledger_for_ = key;
-        // Tax years present in the realised lots.
-        QSignalBlocker block(year_cb_);
-        const QString keep = year_cb_->currentData().toString();
-        year_cb_->clear();
-        year_cb_->addItem(tr("All years"), QString());
-        QMap<int, bool> years;
-        for (const auto& r : ledger_.realized)
-            if (r.close_date.isValid())
-                years.insert(r.close_date.year(), true);
-        for (auto it = years.constEnd(); it != years.constBegin();) {
-            --it;
-            year_cb_->addItem(QString::number(it.key()), QString::number(it.key()));
-        }
-        const int k = year_cb_->findData(keep);
-        year_cb_->setCurrentIndex(k >= 0 ? k : 0);
+        fill_years();
     }
-    const bool is_setting = portfolio::lot_method_key(selected_method()) ==
-                                portfolio::lot_method_key(portfolio::lot_method_from_key(summary_.portfolio.lot_method)) &&
-                            lt_spin_->value() == summary_.portfolio.long_term_days;
+    const bool is_setting =
+        portfolio::lot_method_key(selected_method()) ==
+            portfolio::lot_method_key(portfolio::lot_method_from_key(summary_.portfolio.lot_method)) &&
+        rule_->rule() == rules_.long_term && rules_.long_term_chosen;
     apply_btn_->setEnabled(!is_setting);
     render();
 }
 
 void TaxLotsView::render() {
-    const QString base = pfmt::base_ccy(summary_);
     QStringList notes;
+    notes << tr("An estimate from your ledger, not tax advice. It does not know exemptions, rates, wash-sale or "
+                "share-pooling rules, nor how a loss may be used.");
+    if (!rules_.year_chosen || !rules_.long_term_chosen) {
+        QStringList assumed;
+        if (!rules_.year_chosen)
+            assumed << (rules_.start_month == 1 && rules_.start_day == 1
+                            ? tr("a tax year that starts on 1 January")
+                            : tr("a tax year that starts on %1")
+                                  .arg(QLocale().toString(QDate(2027, rules_.start_month, rules_.start_day),
+                                                          QStringLiteral("d MMMM"))));
+        if (!rules_.long_term_chosen) {
+            if (rules_.long_term.unit == portfolio::HoldingRule::Unit::None)
+                assumed << tr("no difference between short and long holdings");
+            else
+                assumed << (rules_.long_term.count == 12
+                                ? tr("long-term after more than 12 months")
+                                : tr("long-term after more than %1 months").arg(rules_.long_term.count));
+        }
+        notes << tr("Assumed so far: %1. Pick what applies to you above; it is kept for this portfolio.")
+                     .arg(assumed.join(QStringLiteral(", ")));
+    }
     if (!ledger_.realized_base_complete)
         notes << tr("Some sales have no FX rate for the purchase or sale date: their base-currency gain is unknown "
                     "and left out of the totals.");
-    if (!ledger_.warnings.isEmpty())
-        notes << ledger_.warnings.mid(0, 4);
+    for (const QString& w : ledger_.warnings.mid(0, 4))
+        notes << i18n::message_text(w);
     if (ledger_.warnings.size() > 4)
         notes << tr("… and %1 more ledger notes").arg(ledger_.warnings.size() - 4);
-    notice_->set_notice(notes.isEmpty() ? pfmt::PortfolioNoticeBar::Kind::Hidden : pfmt::PortfolioNoticeBar::Kind::Warning,
+    const bool gaps = !ledger_.realized_base_complete || !ledger_.warnings.isEmpty();
+    notice_->set_notice(gaps ? pfmt::PortfolioNoticeBar::Kind::Warning : pfmt::PortfolioNoticeBar::Kind::Info,
                         notes.join(QLatin1Char('\n')));
     render_open_lots();
     render_realised();
+}
+
+QTableWidgetItem* TaxLotsView::term_item(bool long_term, bool known) const {
+    if (known && rule_->rule().unit != portfolio::HoldingRule::Unit::None)
+        return tl_text(long_term ? tr("LONG") : tr("SHORT"),
+                       QColor(long_term ? ui::colors::INFO() : ui::colors::TEXT_SECONDARY()));
+    auto* it = tl_text(pfmt::dash(), QColor(ui::colors::TEXT_SECONDARY()));
+    it->setToolTip(tr("The rule in use knows no long-term gains."));
+    return if_dated(known, it);
+}
+
+QTableWidgetItem* TaxLotsView::if_dated(bool known, QTableWidgetItem* item) {
+    if (known)
+        return item;
+    delete item;
+    auto* it = tl_num(pfmt::dash(), portfolio::kAbsent, QColor(ui::colors::TEXT_SECONDARY()));
+    it->setToolTip(
+        tr("The purchase date is not known: this position came from a list of holdings. Edit the purchase in "
+           "the transaction list to give it its real date."));
+    return it;
 }
 
 void TaxLotsView::render_open_lots() {
@@ -287,6 +378,7 @@ void TaxLotsView::render_open_lots() {
 
     open_table_->setSortingEnabled(false);
     open_table_->setRowCount(0);
+    const portfolio::HoldingRule rule = rule_->rule();
     double unreal_st = 0, unreal_lt = 0;
     bool unreal_partial = false;
     int lots = 0;
@@ -303,12 +395,12 @@ void TaxLotsView::render_open_lots() {
             const double value = std::isfinite(unit_value) ? lot.quantity * unit_value : portfolio::kAbsent;
             const double unreal = std::isfinite(value) && std::isfinite(lot.cost_base) ? value - lot.cost_base
                                                                                        : portfolio::kAbsent;
-            if (std::isfinite(unreal))
+            if (std::isfinite(unreal) && lot.term_known)
                 (lot.long_term ? unreal_lt : unreal_st) += unreal;
             else
                 unreal_partial = true;
             open_table_->setItem(r, 0, tl_text(lot.symbol, QColor(ui::colors::CYAN())));
-            open_table_->setItem(r, 1, tl_date(lot.open_date));
+            open_table_->setItem(r, 1, if_dated(lot.term_known, tl_date(lot.open_date)));
             open_table_->setItem(r, 2, tl_num(pfmt::qty(lot.quantity), lot.quantity));
             // Cost per unit is a price: in the holding's quote unit (pence stay pence), at price precision.
             const QString qccy = h && !h->price_currency.isEmpty() &&
@@ -321,9 +413,13 @@ void TaxLotsView::render_open_lots() {
             open_table_->setItem(r, 5, tl_num(pfmt::money(lot.cost_base, base), lot.cost_base));
             open_table_->setItem(r, 6, tl_num(pfmt::money(value, base), value));
             open_table_->setItem(r, 7, tl_num(pfmt::smoney(unreal, base), unreal, pfmt::dir_color(unreal)));
-            open_table_->setItem(r, 8, tl_num(QString::number(lot.holding_days), lot.holding_days));
-            open_table_->setItem(r, 9, tl_text(lot.long_term ? tr("LONG") : tr("SHORT"),
-                                               QColor(lot.long_term ? ui::colors::INFO() : ui::colors::TEXT_SECONDARY())));
+            open_table_->setItem(r, 8,
+                                 if_dated(lot.term_known, tl_num(QString::number(lot.holding_days), lot.holding_days)));
+            auto* term = term_item(lot.long_term, lot.term_known);
+            if (const QDate first = portfolio::first_long_term_day(rule, lot.open_date);
+                lot.term_known && !lot.long_term && first.isValid())
+                term->setToolTip(tr("Long-term from %1 on.").arg(pfmt::date(first)));
+            open_table_->setItem(r, 9, term);
             QString fx_text = pfmt::dash();
             if (std::isfinite(lot.fx_rate)) {
                 ui::formatting::InstrumentFmt f;
@@ -343,35 +439,55 @@ void TaxLotsView::render_open_lots() {
         auto* t = kpis_->tile(QString::fromLatin1(key));
         t->set_value(pfmt::smoney(v, base));
         t->set_tone(v > 0 ? ui::StatTile::Tone::Positive : v < 0 ? ui::StatTile::Tone::Negative : ui::StatTile::Tone::Neutral);
-        t->set_sub_label(partial ? tr("partial — some values unknown") : QString());
+        t->set_sub_label(partial ? tr("partial — some values or dates unknown") : QString());
     };
+    if (rule.unit == portfolio::HoldingRule::Unit::None) {
+        no_term_split({"unreal_st", "unreal_lt"});
+        return;
+    }
     set_money("unreal_st", unreal_st, unreal_partial);
     set_money("unreal_lt", unreal_lt, unreal_partial);
 }
 
+void TaxLotsView::no_term_split(const QStringList& tiles) {
+    for (const QString& key : tiles) {
+        auto* t = kpis_->tile(key);
+        t->set_value(pfmt::dash());
+        t->set_tone(ui::StatTile::Tone::Neutral);
+        t->set_sub_label(tr("no such rule"));
+    }
+}
+
 void TaxLotsView::render_realised() {
     const QString base = pfmt::base_ccy(summary_);
-    const QString year = year_cb_->currentData().toString();
+    const auto year = selected_year();
+    const bool split = rule_->rule().unit != portfolio::HoldingRule::Unit::None;
     realised_table_->setSortingEnabled(false);
     realised_table_->setRowCount(0);
-    double total = 0, st = 0, lt = 0;
-    QMap<int, QPair<double, double>> by_year; // year -> (short, long)
+    double total = 0, st = 0, lt = 0, undated = 0;
+    struct YearGain {
+        double st = 0, lt = 0, undated = 0;
+    };
+    QMap<int, YearGain> by_year;
+    bool any_undated = false;
     for (const auto& r : ledger_.realized) {
-        if (std::isfinite(r.gain_base) && r.close_date.isValid()) {
-            auto& y = by_year[r.close_date.year()];
-            (r.long_term ? y.second : y.first) += r.gain_base;
+        const int tax_year = portfolio::tax_year_of(rules_, r.close_date);
+        if (std::isfinite(r.gain_base)) {
+            auto& y = by_year[tax_year];
+            (!r.term_known ? y.undated : r.long_term ? y.lt : y.st) += r.gain_base;
+            any_undated = any_undated || !r.term_known;
         }
-        if (!year.isEmpty() && QString::number(r.close_date.year()) != year)
+        if (year && tax_year != *year)
             continue;
         if (std::isfinite(r.gain_base)) {
             total += r.gain_base;
-            (r.long_term ? lt : st) += r.gain_base;
+            (!r.term_known ? undated : r.long_term ? lt : st) += r.gain_base;
         }
         const int row = realised_table_->rowCount();
         realised_table_->insertRow(row);
         realised_table_->setItem(row, 0, tl_date(r.close_date));
         realised_table_->setItem(row, 1, tl_text(r.symbol, QColor(ui::colors::CYAN())));
-        realised_table_->setItem(row, 2, tl_date(r.open_date));
+        realised_table_->setItem(row, 2, if_dated(r.term_known, tl_date(r.open_date)));
         realised_table_->setItem(row, 3, tl_num(pfmt::qty(r.quantity), r.quantity));
         realised_table_->setItem(row, 4, tl_num(pfmt::money(r.proceeds_base, base), r.proceeds_base));
         realised_table_->setItem(row, 5, tl_num(pfmt::money(r.cost_base, base), r.cost_base));
@@ -379,9 +495,9 @@ void TaxLotsView::render_realised() {
         realised_table_->setItem(row, 7, tl_num(pfmt::smoney(r.gain_local, r.currency), r.gain_local,
                                                 pfmt::dir_color(r.gain_local)));
         realised_table_->setItem(row, 8, tl_text(r.currency, QColor(ui::colors::TEXT_SECONDARY())));
-        realised_table_->setItem(row, 9, tl_num(QString::number(r.holding_days), r.holding_days));
-        realised_table_->setItem(row, 10, tl_text(r.long_term ? tr("LONG") : tr("SHORT"),
-                                                  QColor(r.long_term ? ui::colors::INFO() : ui::colors::TEXT_SECONDARY())));
+        realised_table_->setItem(row, 9,
+                                 if_dated(r.term_known, tl_num(QString::number(r.holding_days), r.holding_days)));
+        realised_table_->setItem(row, 10, term_item(r.long_term, r.term_known));
     }
     realised_table_->setSortingEnabled(true);
     realised_table_->sortByColumn(0, Qt::DescendingOrder);
@@ -389,20 +505,27 @@ void TaxLotsView::render_realised() {
 
     // Realised by tax year, short vs long term (all years, whatever the filter).
     QStringList cats;
-    QVector<double> sv, lv;
+    QVector<double> sv, lv, uv;
     for (auto it = by_year.constBegin(); it != by_year.constEnd(); ++it) {
-        cats << QString::number(it.key());
-        sv << it.value().first;
-        lv << it.value().second;
+        cats << portfolio::tax_year_label(rules_, it.key());
+        sv << (split ? it->st : it->st + it->lt + it->undated);
+        lv << it->lt;
+        uv << it->undated;
     }
     year_chart_->set_categories(cats);
-    year_chart_->set_series({ui::BarSeries{tr("Short-term"), sv, ui::colors::chart_color(0)},
-                             ui::BarSeries{tr("Long-term"), lv, ui::colors::chart_color(1)}});
+    QVector<ui::BarSeries> series{
+        ui::BarSeries{split ? tr("Short-term") : tr("Realised"), sv, ui::colors::chart_color(0)}};
+    if (split) {
+        series.append(ui::BarSeries{tr("Long-term"), lv, ui::colors::chart_color(1)});
+        if (any_undated)
+            series.append(ui::BarSeries{tr("Purchase date unknown"), uv, ui::colors::chart_color(2)});
+    }
+    year_chart_->set_series(series);
     year_chart_->set_value_formatter([base](double v) { return pfmt::money_c(v, base); });
     year_chart_->set_state(cats.isEmpty() ? ui::PaintedChart::Empty : ui::PaintedChart::Ready,
                            tr("No sales recorded yet."));
 
-    const QString span = year.isEmpty() ? tr("all years") : year;
+    const QString span = year ? tr("tax year %1").arg(portfolio::tax_year_label(rules_, *year)) : tr("all years");
     auto set_money = [&](const char* key, double v) {
         auto* t = kpis_->tile(QString::fromLatin1(key));
         t->set_value(pfmt::smoney(v, base));
@@ -410,37 +533,62 @@ void TaxLotsView::render_realised() {
         t->set_sub_label(span);
     };
     set_money("realised", total);
+    if (!split) {
+        no_term_split({"st", "lt"});
+        return;
+    }
     set_money("st", st);
     set_money("lt", lt);
-    kpis_->tile("lt")->set_tooltip_text(tr("Lots held longer than %1 days.").arg(lt_spin_->value()));
+    if (undated != 0)
+        kpis_->tile("realised")
+            ->set_sub_label(tr("%1, %2 without a purchase date").arg(span, pfmt::smoney(undated, base)));
 }
 
 void TaxLotsView::export_csv() {
     const QString base = pfmt::base_ccy(summary_);
-    QStringList headers = {"record", "symbol", "open_date", "close_date", "quantity", "currency", "cost_local",
-                           "proceeds_local", "gain_local", "cost_" + base, "proceeds_" + base, "gain_" + base,
-                           "holding_days", "term", "method"};
+    QStringList headers = {"record",       "symbol",       "open_date",        "close_date",
+                           "quantity",     "currency",     "cost_local",       "proceeds_local",
+                           "gain_local",   "cost_" + base, "proceeds_" + base, "gain_" + base,
+                           "holding_days", "term",         "method",           "tax_year"};
     const QString method = portfolio::lot_method_key(selected_method());
+    const auto year = selected_year();
+    // Without a purchase date the days held are not known either.
+    auto days = [](int held, bool known) { return known ? QString::number(held) : QString(); };
+    auto term = [none = rule_->rule().unit == portfolio::HoldingRule::Unit::None](bool long_term, bool known) {
+        return none        ? QString()
+               : !known    ? QStringLiteral("unknown")
+               : long_term ? QStringLiteral("long")
+                           : QStringLiteral("short");
+    };
     QVector<QStringList> rows;
-    for (auto it = ledger_.positions.constBegin(); it != ledger_.positions.constEnd(); ++it)
-        for (const auto& lot : it->lots)
-            if (lot.quantity > 0)
-                rows.append({"open_lot", lot.symbol, lot.open_date.toString(Qt::ISODate), QString(),
-                             tl_csv(lot.quantity, 8), lot.currency, tl_csv(lot.cost_local), QString(), QString(),
-                             tl_csv(lot.cost_base), QString(), QString(), QString::number(lot.holding_days),
-                             lot.long_term ? "long" : "short", method});
-    for (const auto& r : ledger_.realized)
-        rows.append({"realised", r.symbol, r.open_date.toString(Qt::ISODate), r.close_date.toString(Qt::ISODate),
-                     tl_csv(r.quantity, 8), r.currency, tl_csv(r.cost_local), tl_csv(r.proceeds_local),
-                     tl_csv(r.gain_local), tl_csv(r.cost_base), tl_csv(r.proceeds_base), tl_csv(r.gain_base),
-                     QString::number(r.holding_days), r.long_term ? "long" : "short", method});
+    if (!year)
+        for (auto it = ledger_.positions.constBegin(); it != ledger_.positions.constEnd(); ++it)
+            for (const auto& lot : it->lots)
+                if (lot.quantity > 0)
+                    rows.append({"open_lot", lot.symbol,
+                                 lot.term_known ? lot.open_date.toString(Qt::ISODate) : QString(), QString(),
+                                 tl_csv(lot.quantity, 8), lot.currency, tl_csv(lot.cost_local), QString(), QString(),
+                                 tl_csv(lot.cost_base), QString(), QString(), days(lot.holding_days, lot.term_known),
+                                 term(lot.long_term, lot.term_known), method, QString()});
+    for (const auto& r : ledger_.realized) {
+        const int tax_year = portfolio::tax_year_of(rules_, r.close_date);
+        if (year && tax_year != *year)
+            continue;
+        rows.append({"realised", r.symbol, r.term_known ? r.open_date.toString(Qt::ISODate) : QString(),
+                     r.close_date.toString(Qt::ISODate), tl_csv(r.quantity, 8), r.currency, tl_csv(r.cost_local),
+                     tl_csv(r.proceeds_local), tl_csv(r.gain_local), tl_csv(r.cost_base), tl_csv(r.proceeds_base),
+                     tl_csv(r.gain_base), days(r.holding_days, r.term_known), term(r.long_term, r.term_known), method,
+                     portfolio::tax_year_label(rules_, tax_year)});
+    }
     if (rows.isEmpty()) {
         QMessageBox::information(this, tr("Export"), tr("No lots or realised gains to export."));
         return;
     }
-    ui::ChartExport::save_csv(headers, rows,
-                              QStringLiteral("tax_lots_%1_%2").arg(method, QDate::currentDate().toString(Qt::ISODate)),
-                              this);
+    const QString span = year ? portfolio::tax_year_label(rules_, *year).replace(QLatin1Char('/'), QLatin1Char('-'))
+                              : QStringLiteral("all");
+    ui::ChartExport::save_csv(
+        headers, rows,
+        QStringLiteral("tax_lots_%1_%2_%3").arg(method, span, QDate::currentDate().toString(Qt::ISODate)), this);
 }
 
 void TaxLotsView::changeEvent(QEvent* event) {

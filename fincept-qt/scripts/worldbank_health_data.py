@@ -7,6 +7,7 @@ import sys
 import json
 import os
 import requests
+from datetime import date
 from typing import Dict, Any, Optional, List
 
 import fincept_connector as fc
@@ -26,12 +27,11 @@ def _make_request(endpoint: str, params: Dict = None) -> Any:
         response = session.get(url, params=params, timeout=30)
         response.raise_for_status()
         return response.json()
-    except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}: {str(e)}"}
     except requests.exceptions.RequestException as e:
-        return {"error": f"Request failed: {str(e)}"}
-    except (json.JSONDecodeError, ValueError) as e:
-        return {"error": f"JSON decode error: {str(e)}"}
+        message = fc.request_error("The World Bank", e)
+        return {"error": message, "code": fc.classify_error(message)}
+    except ValueError:
+        return {"error": "The World Bank returned a response that is not JSON", "code": "upstream_down"}
 
 
 def _fetch_indicator(indicator: str, country: str, start_year: int = None, end_year: int = None) -> Any:
@@ -41,7 +41,7 @@ def _fetch_indicator(indicator: str, country: str, start_year: int = None, end_y
     if start_year and end_year:
         date_range = f"{start_year}:{end_year}"
     elif start_year:
-        date_range = str(start_year)
+        date_range = f"{start_year}:{date.today().year}"
     if date_range:
         params["date"] = date_range
     data = _make_request(f"country/{country}/indicator/{indicator}", params=params)
@@ -56,7 +56,10 @@ def _fetch_indicator(indicator: str, country: str, start_year: int = None, end_y
             if isinstance(r, dict):
                 r["date"] = fc.number(r.get("date"))
         return {"indicator": indicator, "country": country, "records": records, "total": meta.get("total", 0)}
-    return {"error": "Unexpected response format", "raw": data}
+    # A code it does not know: [{"message": [{"id", "key", "value"}]}]
+    said = data[0].get("message") if isinstance(data, list) and data and isinstance(data[0], dict) else None
+    text = "; ".join(str(m.get("value") or "") for m in said) if isinstance(said, list) else ""
+    return {"error": f"The World Bank refused {country} / {indicator}: {text or 'unexpected answer'}", "code": "bad_args"}
 
 
 def get_life_expectancy(country: str, start_year: int = None, end_year: int = None) -> Any:
@@ -80,14 +83,14 @@ def get_gini_index(country: str, start_year: int = None, end_year: int = None) -
 
 
 def get_hdi_proxy(country: str, year: int = None) -> Any:
-    """Human Development Index proxy via GNI per capita (constant 2017 PPP$) — NY.GNP.PCAP.PP.KD."""
+    """Human Development Index proxy via GNI per capita (PPP, constant 2021 international $) — NY.GNP.PCAP.PP.KD."""
     start = year
     end = year
     return _fetch_indicator("NY.GNP.PCAP.PP.KD", country, start, end)
 
 
 def get_poverty_headcount(country: str, year: int = None) -> Any:
-    """Poverty headcount ratio at $2.15/day (2017 PPP, % of population) — SI.POV.DDAY."""
+    """Poverty headcount ratio at the international poverty line ($3.00 a day, 2021 PPP; % of population) — SI.POV.DDAY."""
     start = year
     end = year
     return _fetch_indicator("SI.POV.DDAY", country, start, end)
@@ -102,8 +105,8 @@ def main(args=None):
     command = args[0]
     result = {"error": f"Unknown command: {command}"}
     country = args[1] if len(args) > 1 else "WLD"
-    start_year = int(args[2]) if len(args) > 2 else None
-    end_year = int(args[3]) if len(args) > 3 else None
+    start_year = int(args[2]) if len(args) > 2 and args[2] else None
+    end_year = int(args[3]) if len(args) > 3 and args[3] else None
     if command == "life_expectancy":
         result = get_life_expectancy(country, start_year, end_year)
     elif command == "infant_mortality":
@@ -113,10 +116,10 @@ def main(args=None):
     elif command == "gini":
         result = get_gini_index(country, start_year, end_year)
     elif command == "hdi":
-        year = int(args[2]) if len(args) > 2 else None
+        year = int(args[2]) if len(args) > 2 and args[2] else None
         result = get_hdi_proxy(country, year)
     elif command == "poverty":
-        year = int(args[2]) if len(args) > 2 else None
+        year = int(args[2]) if len(args) > 2 and args[2] else None
         result = get_poverty_headcount(country, year)
     print(json.dumps(result))
 

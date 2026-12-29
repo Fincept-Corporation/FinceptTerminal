@@ -1,16 +1,27 @@
 """
 Copernicus Climate Change Service (C3S) Data Fetcher
-Provides ERA5 reanalysis data, seasonal forecasts, climate indicators,
-sea level data, and temperature anomalies via the CDS API.
+The dataset catalogue of the Climate Data Store, and the global 2 m air temperature (ERA5, daily) of
+ECMWF's Climate Pulse with its anomaly against 1991-2020. No key needed.
+
+Commands (without a month: the last complete one):
+  datasets
+  info <dataset_name>
+  temperature [year] [month]
+
+The fields themselves (ERA5 variables, sea level) are delivered only as NetCDF or GRIB files through the
+Data Store's job queue, not as numbers this connector could return.
 """
 import sys
 import json
-import os
+import csv
+import io
 import requests
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any
 
-API_KEY = os.environ.get('COPERNICUS_API_KEY', '')
-BASE_URL = "https://cds.climate.copernicus.eu/api/v2"
+import fincept_connector as fc
+
+BASE_URL = "https://cds.climate.copernicus.eu/api/catalogue/v1"
+PULSE_URL = "https://sites.ecmwf.int/data/climatepulse/data/series/era5_daily_series_2t_global.csv"
 
 session = requests.Session()
 adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=3)
@@ -18,111 +29,70 @@ session.mount('https://', adapter)
 session.mount('http://', adapter)
 
 
-def _make_request(endpoint: str, params: Dict = None) -> Any:
-    url = f"{BASE_URL}/{endpoint}" if not endpoint.startswith('http') else endpoint
-    headers = {}
-    if API_KEY:
-        headers["Authorization"] = f"Bearer {API_KEY}"
+def _get(url: str) -> Any:
+    """The response, or {"error": ...}."""
     try:
-        response = session.get(url, params=params, headers=headers, timeout=30)
+        response = session.get(url, timeout=60)
         response.raise_for_status()
-        return response.json()
-    except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}: {str(e)}"}
+        return response
     except requests.exceptions.RequestException as e:
-        return {"error": f"Request failed: {str(e)}"}
-    except (json.JSONDecodeError, ValueError) as e:
-        return {"error": f"JSON decode error: {str(e)}"}
+        return {"error": fc.request_error("Copernicus", e)}
 
 
-def _check_api_key() -> Optional[Dict]:
-    if not API_KEY:
-        return {"error": "COPERNICUS_API_KEY is not set: save it in Settings > Credentials"}
-    return None
+def _files_only(dataset: str) -> Dict:
+    return {"error": "Copernicus delivers this dataset only as files, through its job queue: download it at "
+                     f"https://cds.climate.copernicus.eu/datasets/{dataset} (free account)", "code": "not_supported"}
+
+
+def _dataset(c: Dict) -> Dict:
+    first, last = ((c.get("extent") or {}).get("temporal") or {}).get("interval", [[None, None]])[0]
+    return {"id": c["id"], "title": c.get("title"), "data_from": (first or "")[:10] or None,
+            "data_to": (last or "")[:10] or None, "updated": (c.get("updated") or "")[:10] or None}
 
 
 def get_datasets() -> Any:
     """Return all publicly available datasets in the Copernicus CDS catalogue."""
-    err = _check_api_key()
-    if err:
-        return err
-    data = _make_request("resources")
-    if isinstance(data, dict) and "error" in data:
-        return data
-    return {"datasets": data}
+    response = _get(f"{BASE_URL}/collections?limit=1000")
+    if isinstance(response, dict):
+        return response
+    rows = [_dataset(c) for c in response.json()["collections"]]
+    return {"datasets": sorted(rows, key=lambda r: r["id"]), "count": len(rows)}
 
 
-def get_era5_monthly(variable: str, year: int, month: int, area: List[float] = None) -> Any:
-    """Return ERA5 monthly averaged reanalysis data for a variable, year, and month."""
-    err = _check_api_key()
-    if err:
-        return err
-    params = {
-        "variable": variable,
-        "year": str(year),
-        "month": str(month).zfill(2),
-        "product_type": "monthly_averaged_reanalysis",
-        "format": "json"
-    }
-    if area:
-        params["area"] = area
-    data = _make_request("resources/reanalysis-era5-single-levels-monthly-means", params=params)
-    if isinstance(data, dict) and "error" in data:
-        return data
-    return {"variable": variable, "year": year, "month": month, "data": data}
-
-
-def get_temperature_anomaly(year: int, month: int) -> Any:
-    """Return global mean surface temperature anomaly for a given year and month."""
-    err = _check_api_key()
-    if err:
-        return err
-    params = {
-        "variable": "2m_temperature",
-        "year": str(year),
-        "month": str(month).zfill(2),
-        "product_type": "monthly_averaged_reanalysis_by_hour_of_day",
-        "format": "json"
-    }
-    data = _make_request("resources/reanalysis-era5-single-levels-monthly-means", params=params)
-    if isinstance(data, dict) and "error" in data:
-        return data
-    return {"year": year, "month": month, "anomaly_data": data}
-
-
-def get_sea_level_indicators(year: int) -> Any:
-    """Return global mean sea level indicators for a given year."""
-    err = _check_api_key()
-    if err:
-        return err
-    params = {"year": str(year), "format": "json"}
-    data = _make_request("resources/sea-level-gridded-data-from-satellite-observations", params=params)
-    if isinstance(data, dict) and "error" in data:
-        return data
-    return {"year": year, "sea_level_data": data}
-
-
-def get_climate_indices(index: str, year: int) -> Any:
-    """Return a climate index (e.g., ENSO, NAO, PDO) for a given year."""
-    err = _check_api_key()
-    if err:
-        return err
-    params = {"climate_index": index, "year": str(year), "format": "json"}
-    data = _make_request("resources/climate-indices", params=params)
-    if isinstance(data, dict) and "error" in data:
-        return data
-    return {"index": index, "year": year, "data": data}
+def get_temperature_anomaly(year: int = 0, month: int = 0) -> Any:
+    """Global mean 2 m air temperature of a month (mean of its days) and its anomaly, with the daily values."""
+    wanted = f"{year}-{month:02d}" if year and month else fc.ago(months=1, fmt="%Y-%m")
+    response = _get(PULSE_URL)
+    if isinstance(response, dict):
+        return response
+    lines = [line for line in response.text.splitlines() if not line.startswith("#")]
+    days = [{"date": r["date"], "temperature_c": fc.number(r["2t"]), "normal_1991_2020_c": fc.number(r["clim_91-20"]),
+             "anomaly_c": fc.number(r["ano_91-20"]), "status": r["status"].lower()}
+            for r in csv.DictReader(io.StringIO("\n".join(lines))) if r["date"].startswith(wanted)]
+    if not days:
+        return {"error": f"Climate Pulse has no days for {wanted}: it covers 1940 to a few days ago", "code": "no_data"}
+    note = {"note": "The month is not over: the mean of the days so far."} if wanted == fc.ago(fmt="%Y-%m") else {}
+    return {"month": wanted, "days": len(days), "unit": "degrees Celsius", **note,
+            "temperature_c": round(sum(d["temperature_c"] for d in days) / len(days), 3),
+            "anomaly_c": round(sum(d["anomaly_c"] for d in days) / len(days), 3),
+            "reference_period": "1991-2020", "source": "ECMWF Climate Pulse, ERA5",
+            "data": days}
 
 
 def get_dataset_info(dataset_name: str) -> Any:
-    """Return metadata and available variables for a specific CDS dataset."""
-    err = _check_api_key()
-    if err:
-        return err
-    data = _make_request(f"resources/{dataset_name}")
-    if isinstance(data, dict) and "error" in data:
-        return data
-    return {"dataset": dataset_name, "info": data}
+    """Return title, description, period covered and keywords of a specific CDS dataset."""
+    response = _get(f"{BASE_URL}/collections/{dataset_name}")
+    if isinstance(response, dict):
+        return response
+    c = response.json()
+    return {"dataset": dataset_name, "info": {**_dataset(c), "description": c.get("description"),
+                                              "keywords": "; ".join(c.get("keywords") or []), "license": c.get("license"),
+                                              "doi": c.get("sci:doi")}}
+
+
+def _arg(args, index, default=None):
+    """One argument; the default when it is missing or empty."""
+    return args[index] if len(args) > index and args[index] else default
 
 
 def main(args=None):
@@ -136,26 +106,16 @@ def main(args=None):
     if command == "datasets":
         result = get_datasets()
     elif command == "era5":
-        if len(args) < 4:
-            result = {"error": "variable, year, month required"}
-        else:
-            variable = args[1]
-            year = int(args[2])
-            month = int(args[3])
-            result = get_era5_monthly(variable, year, month)
+        result = _files_only("reanalysis-era5-single-levels-monthly-means")
     elif command == "temperature":
-        if len(args) < 3:
-            result = {"error": "year and month required"}
-        else:
-            result = get_temperature_anomaly(int(args[1]), int(args[2]))
+        year = int(_arg(args, 1) or 0)
+        month = int(_arg(args, 2) or 0)
+        result = get_temperature_anomaly(year, month)
     elif command == "sea_level":
-        year = int(args[1]) if len(args) > 1 else 2023
-        result = get_sea_level_indicators(year)
+        result = _files_only("satellite-sea-level-global")
     elif command == "indices":
-        if len(args) < 3:
-            result = {"error": "index and year required"}
-        else:
-            result = get_climate_indices(args[1], int(args[2]))
+        result = {"error": "The Copernicus Data Store has no climate index series (ENSO, NAO, PDO): see "
+                           "https://psl.noaa.gov/data/climateindices/list/", "code": "not_supported"}
     elif command == "info":
         dataset_name = args[1] if len(args) > 1 else ""
         if not dataset_name:

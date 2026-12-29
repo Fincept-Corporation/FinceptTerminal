@@ -71,8 +71,10 @@ class NodeEditorScreen : public QWidget, public fincept::screens::IStatefulScree
     bool confirm_run(const WorkflowDef& wf, const QString& action, bool already_confirmed);
 
     /// Pre-run validation: highlights every offending node (red border + tooltip),
-    /// selects the first and explains. Returns true when the workflow may run.
-    bool validate_before_run(const WorkflowDef& wf);
+    /// selects the first and explains. A problem stops the run; wiring warnings (an order
+    /// a gate cannot stop, or that can never run) ask first. Returns true when the workflow
+    /// may run. `whole`: the complete workflow when `wf` is only the part that will run.
+    bool validate_before_run(const WorkflowDef& wf, const WorkflowDef* whole);
 
     /// The canvas as a WorkflowDef carrying this editor's id, name, description and
     /// static_data (execution mode included).

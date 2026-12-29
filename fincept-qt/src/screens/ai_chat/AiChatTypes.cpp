@@ -4,6 +4,7 @@
 
 #include "screens/ai_chat/AiChatTypes.h"
 
+#include "core/market/MarketProfile.h"
 #include "services/harness/HarnessRegistry.h"
 #include "storage/repositories/SettingsRepository.h"
 
@@ -729,117 +730,6 @@ QString format_count(qint64 n) {
     return QStringLiteral("%1M").arg(double(n) / 1000000.0, 0, 'f', 1);
 }
 
-// ── Envelope ──────────────────────────────────────────────────────────────────
-
-QString context_lines(const QVector<Attachment>& context) {
-    QStringList lines;
-    for (const auto& a : context) {
-        switch (a.kind) {
-            case Attachment::Kind::Symbol: {
-                const QString sym = a.ref.isEmpty() ? a.name : a.ref;
-                if (sym.isEmpty())
-                    break;
-                const QString cls = a.detail.isEmpty() ? QStringLiteral("equity") : a.detail;
-                // Prompt text (kept in the history), not UI — deliberately not tr().
-                lines << QStringLiteral("[Context: ") + sym + QStringLiteral(" (") + cls + QStringLiteral(")]");
-                break;
-            }
-            case Attachment::Kind::Portfolio:
-                lines << QStringLiteral("[Context: portfolio \"") + a.name + QStringLiteral("\" (id ") + a.ref +
-                             QStringLiteral(")]");
-                break;
-            case Attachment::Kind::Watchlist:
-                lines << QStringLiteral("[Context: watchlist \"") + a.name + QStringLiteral("\" (id ") + a.ref +
-                             QStringLiteral(")]");
-                break;
-            case Attachment::Kind::File:
-            case Attachment::Kind::Image:
-                break;
-        }
-    }
-    return lines.join(QLatin1Char('\n'));
-}
-
-QString build_user_wire(const QVector<Attachment>& context, const QVector<FilePayload>& files, const QString& typed) {
-    QString text;
-    for (const auto& f : files) {
-        // A silently clipped file reads as the whole file, so the model is told when it is one.
-        const QString header =
-            f.truncated ? QStringLiteral("[Attached file: %1 — truncated to the first %2 characters]")
-                              .arg(f.name, QString::number(kAttachMaxChars)) // one call: "%2" in a name stays
-                        : QStringLiteral("[Attached file: ") + f.name + QStringLiteral("]");
-        text += header + QStringLiteral("\n\n") + f.content + QStringLiteral("\n\n---\n\n");
-    }
-    text += typed;
-    const QString ctx = context_lines(context);
-    if (!ctx.isEmpty())
-        text = ctx + QStringLiteral("\n\n") + text;
-    return text;
-}
-
-UserEnvelope parse_user_wire(const QString& stored) {
-    UserEnvelope env;
-    QString s = stored;
-    // Context lines ("[Context: …]"), one per line, then a blank line.
-    while (s.startsWith(QLatin1String("[Context: "))) {
-        const qsizetype nl = s.indexOf(QLatin1Char('\n'));
-        const QString line = nl < 0 ? s : s.left(nl);
-        if (!line.endsWith(QLatin1Char(']')))
-            break;
-        const QString inner = line.mid(10, line.size() - 11);
-        Attachment a;
-        static const QRegularExpression ref_rx(QStringLiteral("^(portfolio|watchlist) \"(.*)\" \\(id (.*)\\)$"));
-        const auto rm = ref_rx.match(inner);
-        if (rm.hasMatch()) {
-            a.kind = rm.captured(1) == QLatin1String("portfolio") ? Attachment::Kind::Portfolio
-                                                                    : Attachment::Kind::Watchlist;
-            a.name = rm.captured(2);
-            a.ref = rm.captured(3);
-        } else {
-            a.kind = Attachment::Kind::Symbol;
-            const qsizetype paren = inner.lastIndexOf(QStringLiteral(" ("));
-            a.ref = paren > 0 ? inner.left(paren) : inner;
-            a.name = a.ref;
-            a.detail = paren > 0 ? inner.mid(paren + 2).chopped(inner.endsWith(QLatin1Char(')')) ? 1 : 0) : QString();
-        }
-        env.chips.append(a);
-        s = nl < 0 ? QString() : s.mid(nl + 1);
-        while (s.startsWith(QLatin1Char('\n')))
-            s.remove(0, 1);
-    }
-    // Attached files: header, blank line, content, "\n\n---\n\n".
-    static const QString sep = QStringLiteral("\n\n---\n\n");
-    static const QString hdr = QStringLiteral("[Attached file: ");
-    while (s.startsWith(hdr)) {
-        const qsizetype end_hdr = s.indexOf(QStringLiteral("]\n\n"));
-        if (end_hdr < 0)
-            break;
-        const QString head = s.mid(hdr.size(), end_hdr - hdr.size());
-        Attachment a;
-        a.kind = Attachment::Kind::File;
-        const qsizetype trunc = head.indexOf(QStringLiteral(" — truncated to the first "));
-        a.name = trunc > 0 ? head.left(trunc) : head;
-        a.truncated = trunc > 0;
-        const QString rest = s.mid(end_hdr + 3);
-        // The next file's header after a separator; otherwise the LAST separator ends the
-        // final file (its content may contain "---" lines itself).
-        qsizetype cut = rest.indexOf(sep + hdr);
-        if (cut < 0)
-            cut = rest.lastIndexOf(sep);
-        if (cut < 0) {
-            a.bytes = rest.size();
-            env.chips.append(a);
-            s.clear();
-            break;
-        }
-        a.bytes = cut; // characters sent
-        env.chips.append(a);
-        s = rest.mid(cut + sep.size());
-    }
-    env.typed = s;
-    return env;
-}
-
 int estimate_tokens(const QString& text) {
     qint64 cjk = 0, other = 0;
     for (const QChar ch : text) {
@@ -1336,6 +1226,9 @@ QString snippet_of(const QString& role, const QString& stored_content, int max_c
         if (!first.isEmpty())
             break;
     }
+    if (first.isEmpty() && role == QLatin1String("user"))
+        if (const UserEnvelope sent = parse_user_wire(stored_content); !sent.chips.isEmpty())
+            first = sent.chips.last().name; // only a file was sent
     if (first.size() > max_chars)
         first = first.left(std::max(1, max_chars - 1)).trimmed() + QStringLiteral("\u2026");
     return first;
@@ -1392,26 +1285,36 @@ QVector<PromptTemplate> builtin_templates() {
 
 QVector<ExampleCard> example_cards() {
     QVector<ExampleCard> c;
-    auto add = [&c](const char* group, const char* title, const char* prompt) {
-        c.append({ty_tr(group), ty_tr(title), ty_tr(prompt)});
+    // The cards talk about the user's own market: its companies, central bank and currency.
+    const auto& home = core::market::MarketProfileStore::instance().current();
+    const QString market = core::market::market_profile_name(home);
+    const QStringList shares =
+        core::market::home_symbol_list(QStringLiteral("AAPL,MSFT,GOOGL,AMZN,NVDA")).split(QLatin1Char(','));
+    const auto share = [&shares](int i) { return shares.value(i, shares.first()); };
+    auto add = [&c](const char* group, const char* title, const char* prompt, const QString& arg = QString()) {
+        c.append({ty_tr(group), ty_tr(title), arg.isEmpty() ? ty_tr(prompt) : ty_tr(prompt).arg(arg)});
     };
     add(QT_TRANSLATE_NOOP("AiChat", "Markets"), QT_TRANSLATE_NOOP("AiChat", "Top movers"),
-        QT_TRANSLATE_NOOP("AiChat", "Show me today's top market movers across the major US indices and explain the "
-                                    "three biggest moves."));
+        QT_TRANSLATE_NOOP("AiChat", "Show me today's top movers of my home market (%1) and explain the three biggest "
+                                    "moves."),
+        market);
     add(QT_TRANSLATE_NOOP("AiChat", "Markets"), QT_TRANSLATE_NOOP("AiChat", "Sector rotation"),
         QT_TRANSLATE_NOOP("AiChat", "Which sectors outperformed over the last month, and what is driving the rotation?"));
     add(QT_TRANSLATE_NOOP("AiChat", "Markets"), QT_TRANSLATE_NOOP("AiChat", "Volatility check"),
-        QT_TRANSLATE_NOOP("AiChat", "How does current market volatility compare with its one-year range? Include the "
-                                    "VIX and realised volatility."));
+        QT_TRANSLATE_NOOP("AiChat", "How does current market volatility compare with its one-year range? Include %1 "
+                                    "and realised volatility."),
+        home.volatility.value(0, QStringLiteral("^VIX")));
     add(QT_TRANSLATE_NOOP("AiChat", "Company research"), QT_TRANSLATE_NOOP("AiChat", "Valuation snapshot"),
-        QT_TRANSLATE_NOOP("AiChat", "Calculate a valuation snapshot for AAPL: P/E, EV/EBITDA and FCF yield versus its "
-                                    "five-year average and its peers."));
+        QT_TRANSLATE_NOOP("AiChat", "Calculate a valuation snapshot for %1: P/E, EV/EBITDA and FCF yield versus its "
+                                    "five-year average and its peers."),
+        share(0));
     add(QT_TRANSLATE_NOOP("AiChat", "Company research"), QT_TRANSLATE_NOOP("AiChat", "Compare peers"),
-        QT_TRANSLATE_NOOP("AiChat", "Compare MSFT, GOOGL and AMZN on revenue growth, operating margin and cloud "
-                                    "segment performance."));
+        QT_TRANSLATE_NOOP("AiChat", "Compare %1 on revenue growth, operating margin and return on equity."),
+        shares.mid(1, 3).join(QStringLiteral(", ")));
     add(QT_TRANSLATE_NOOP("AiChat", "Company research"), QT_TRANSLATE_NOOP("AiChat", "Earnings recap"),
-        QT_TRANSLATE_NOOP("AiChat", "Summarise NVDA's latest earnings: results versus consensus, guidance and the "
-                                    "market reaction."));
+        QT_TRANSLATE_NOOP("AiChat", "Summarise the latest earnings of %1: results versus consensus, guidance and the "
+                                    "market reaction."),
+        share(4));
     add(QT_TRANSLATE_NOOP("AiChat", "Portfolio"), QT_TRANSLATE_NOOP("AiChat", "Performance review"),
         QT_TRANSLATE_NOOP("AiChat", "Analyse my portfolio's performance this year and attribute it to the largest "
                                     "contributors and detractors."));
@@ -1422,17 +1325,24 @@ QVector<ExampleCard> example_cards() {
         QT_TRANSLATE_NOOP("AiChat", "Suggest how to rebalance my portfolio toward a 60/40 allocation and list the "
                                     "trades it implies."));
     add(QT_TRANSLATE_NOOP("AiChat", "Macro"), QT_TRANSLATE_NOOP("AiChat", "Growth and inflation"),
-        QT_TRANSLATE_NOOP("AiChat", "Summarise the latest GDP and inflation data for the US, the euro area and India."));
+        QT_TRANSLATE_NOOP("AiChat", "Summarise the latest GDP and inflation data of my home market (%1) and of its "
+                                    "largest trading partners."),
+        market);
     add(QT_TRANSLATE_NOOP("AiChat", "Macro"), QT_TRANSLATE_NOOP("AiChat", "Rates outlook"),
-        QT_TRANSLATE_NOOP("AiChat", "What is the market pricing for the Fed's next three meetings, and how has that "
-                                    "changed this month?"));
-    add(QT_TRANSLATE_NOOP("AiChat", "Macro"), QT_TRANSLATE_NOOP("AiChat", "Dollar drivers"),
-        QT_TRANSLATE_NOOP("AiChat", "Explain the main drivers of the US dollar index this quarter."));
+        QT_TRANSLATE_NOOP("AiChat", "What is expected of the next three rate decisions of the %1, and how has that "
+                                    "changed this month?"),
+        home.central_bank.isEmpty() ? QStringLiteral("Federal Reserve") : home.central_bank);
+    add(QT_TRANSLATE_NOOP("AiChat", "Macro"), QT_TRANSLATE_NOOP("AiChat", "Currency drivers"),
+        QT_TRANSLATE_NOOP("AiChat", "Explain the main drivers of %1 this quarter."),
+        home.base_currency == QLatin1String("USD") ? QStringLiteral("US Dollar Index") : home.fx.first().label);
     add(QT_TRANSLATE_NOOP("AiChat", "Code / data"), QT_TRANSLATE_NOOP("AiChat", "Python backtest"),
         QT_TRANSLATE_NOOP("AiChat", "Write a Python script that backtests a 50/200-day moving-average crossover on "
-                                    "SPY with pandas, and explain what it prints."));
+                                    "%1 with pandas, and explain what it prints."),
+        core::market::home_benchmark_symbol());
     add(QT_TRANSLATE_NOOP("AiChat", "Code / data"), QT_TRANSLATE_NOOP("AiChat", "Yield history"),
-        QT_TRANSLATE_NOOP("AiChat", "Show the 10-year Treasury yield for the last five years as a table by quarter."));
+        QT_TRANSLATE_NOOP("AiChat", "Show the 10-year government bond yield of my home market (%1) for the last five "
+                                    "years as a table by quarter."),
+        market);
     add(QT_TRANSLATE_NOOP("AiChat", "Code / data"), QT_TRANSLATE_NOOP("AiChat", "Excel formula"),
         QT_TRANSLATE_NOOP("AiChat", "Write an Excel formula that computes the CAGR between two cells and explain it."));
     return c;

@@ -63,6 +63,12 @@ DbnSearchPage decode_search(const QJsonDocument& response);
 /// and the frequency / unit / seasonal-adjustment / provider labels. `series_id` = "PROV/DS/CODE",
 /// `series_code` names the series when the answer does not.
 DbnObservationsResult decode_observations(const QJsonDocument& response, const QString& series_id,
-                                          const QString& series_code);
+                                          const QString& series_code, const QDate& today = QDate::currentDate());
+
+/// The first period of `point` that is projected rather than reported (IMF World Economic Outlook, AMECO,
+/// OECD Economic Outlook run years ahead); invalid when it holds none. Judged by the data's own date, the
+/// edition in the dataset code or the day DBnomics fetched it: in an edition of April 2025 the year 2025
+/// is a projection, however long ago it ended.
+QDate projected_from(const DbnDataPoint& point, const QDate& today);
 
 } // namespace fincept::services::dbnomics

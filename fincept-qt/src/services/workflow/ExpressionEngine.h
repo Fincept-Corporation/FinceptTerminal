@@ -5,6 +5,8 @@
 #include <QString>
 #include <QStringList>
 
+#include <optional>
+
 namespace fincept::workflow {
 
 /// Evaluates template and conditional expressions in node parameters using a
@@ -14,6 +16,12 @@ namespace fincept::workflow {
 /// arithmetic (+, -, *, /), comparisons, logical && / ||, free function calls
 /// backed by Extensions, and dot-method helpers ($input.prices.sum(),
 /// $input.name.toUpper(), $input.price.round(2)).
+///
+/// Names and text are read as people write them. A field may be called `Adj Close`,
+/// `day-high`, `P/E` or `^NSEI`: what the data has under the name as written counts before
+/// anything is calculated. On the right of == != contains startsWith endsWith, text that is
+/// neither a field nor an expression stands for itself: `symbol == BTC-USD`,
+/// `headline contains rate cut`.
 class ExpressionEngine {
   public:
     /// Evaluate a parameter value. If it starts with "={{" and ends with "}}",
@@ -32,21 +40,37 @@ class ExpressionEngine {
     /// `root`. Missing keys / out-of-range indices yield an undefined QJsonValue.
     static QJsonValue resolve_path(const QJsonValue& root, const QString& path);
 
-    /// Evaluate a boolean condition against `data` (an object, or any value which is
-    /// exposed to the expression as `value`). Accepts an optional "={{ ... }}" wrapper.
+    /// What a condition says about the data. Unknown: the data does not decide it.
+    enum class Truth { False, True, Unknown };
+
+    /// Evaluate a condition against `data` (an object, or any value which is exposed to
+    /// the expression as `value`). Accepts an optional "={{ ... }}" wrapper. Never throws.
     ///
-    /// Supported: parentheses `( )`; unary `!`, `-`, `+`; arithmetic `+ - * /`;
-    /// comparisons (> < >= <= == != and lone `=`) with numeric comparison when both
-    /// sides are numbers (or numeric strings) and exact string comparison otherwise;
-    /// `contains` / `startsWith` / `endsWith` (case-insensitive); `&&` / `||`
-    /// (short-circuiting); free function calls; dot-method helpers; and bare paths
-    /// tested for truthiness. A bare-identifier right-hand side that is not a keyword
-    /// or resolvable path is taken as a bare word (`status == active`).
-    /// Never throws; a malformed expression evaluates to false.
+    /// Supported: parentheses `( )`; unary `!`, `-`, `+`; arithmetic `+ - * /`; == != (and
+    /// lone `=`), numeric when both sides are numbers or numeric text, exact text otherwise;
+    /// > < >= <= on two numbers, two dates or two times of day, never on other text;
+    /// `contains` / `startsWith` / `endsWith` (case-insensitive); `&&` / `||`; free function
+    /// calls; dot-method helpers; and a bare path, tested for truthiness (a missing one is
+    /// false).
+    ///
+    /// A comparison with a missing (or null) value, and a calculation or call that has no
+    /// result, is Unknown and `*why` says what is missing; only a comparison with the word
+    /// null (`price != null`) asks about that. `!`, && and || are three-valued: not unknown is
+    /// unknown, a false clause settles an AND, a true one an OR, whatever else is missing.
+    static Truth evaluate_truth(const QString& expression, const QJsonValue& data, QString* why = nullptr);
+
+    /// True only when the condition is definitely true.
     static bool evaluate_condition(const QString& expression, const QJsonValue& data);
-    /// Same, but sets `*error` and returns false when the expression fails to parse or
-    /// calls an unknown function / passes the wrong number of arguments.
+    /// Same, for a node that branches on the answer: `*error` is set — and the result is
+    /// false — when the expression fails to parse, calls an unknown function / passes the
+    /// wrong number of arguments, or when the data does not decide it. The last used to take
+    /// a branch silently (`price < lower_band` was true with no lower_band in the data).
     static bool evaluate_condition(const QString& expression, const QJsonValue& data, QString* error);
+
+    /// -1, 0 or 1 for two numbers (or numeric strings), two dates or two times of day;
+    /// nullopt when their order is not defined. Never plain text: "123.45" sorts before
+    /// "lower_band", so `price < lower_band` was true whenever the field was missing.
+    static std::optional<int> compare_order(const QJsonValue& a, const QJsonValue& b);
 
     /// Empty when `expression` parses and passes validation; otherwise a diagnostic
     /// naming the expression and the parse/validation error. Used by workflow nodes

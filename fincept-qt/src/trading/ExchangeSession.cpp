@@ -7,6 +7,7 @@
 #include "trading/BrokerRegistry.h"
 #include "trading/ExchangeDaemonPool.h"
 
+#include <QDateTime>
 #include <QElapsedTimer>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -250,30 +251,6 @@ QString ExchangeSession::account_label() const {
     return key.size() > 10 ? tr("API key %1…%2").arg(key.left(4), key.right(4)) : tr("API key ****");
 }
 
-// ── Watch management ───────────────────────────────────────────────────────
-
-void ExchangeSession::watch_symbol(const QString& symbol, const QString& portfolio_id) {
-    QMutexLocker lock(&mutex_);
-    watched_[symbol].insert(portfolio_id);
-}
-
-void ExchangeSession::unwatch_symbol(const QString& symbol, const QString& portfolio_id) {
-    QMutexLocker lock(&mutex_);
-    auto it = watched_.find(symbol);
-    if (it != watched_.end()) {
-        it->remove(portfolio_id);
-        if (it->isEmpty())
-            watched_.erase(it);
-    }
-}
-
-QHash<QString, QSet<QString>> ExchangeSession::snapshot_watched() const {
-    QMutexLocker lock(&mutex_);
-    return watched_;
-}
-
-// ── Callbacks ──────────────────────────────────────────────────────────────
-
 // ── WS lifecycle ───────────────────────────────────────────────────────────
 
 bool ExchangeSession::start_ws(const QString& primary_symbol, const QStringList& all_symbols, bool hub_owned) {
@@ -403,7 +380,7 @@ bool ExchangeSession::start_ws(const QString& primary_symbol, const QStringList&
         LOG_ERROR(kSessionTag,
                   QString("[%1] WS process errorOccurred: %2").arg(exchange_id_).arg(static_cast<int>(err)));
         ws_connected_ = false;
-        emit ws_state_changed(exchange_id_);
+        update_ws_live(true);
     });
     // A clean subprocess exit emits no python "status" line, so ws_connected_
     // would otherwise stay stale (badge stuck on LIVE). Detect the death here,
@@ -415,6 +392,15 @@ bool ExchangeSession::start_ws(const QString& primary_symbol, const QStringList&
 
     ws_last_error_.clear();
     ws_error_fatal_ = false;
+    ws_feed_.reset();
+    ws_lag_ms_ = 0;
+    ws_stalled_since_.clear();
+    if (!ws_feed_timer_) {
+        ws_feed_timer_ = new QTimer(this);
+        ws_feed_timer_->setInterval(StreamFeedState::kCheckMs);
+        connect(ws_feed_timer_, &QTimer::timeout, this, &ExchangeSession::check_ws_feed);
+    }
+    ws_feed_timer_->start();
     ws_process_->start(python_path, args);
     ws_should_run_ = true;
     ws_hub_owned_ = hub_owned;
@@ -435,6 +421,69 @@ QString ExchangeSession::ws_failure_text() const {
     return tr("Live prices from %1 stopped and could not be restarted.").arg(exchange_id_);
 }
 
+QString ExchangeSession::ws_stall_text() const {
+    if (!ws_connected_ || ws_live_)
+        return {};
+    const QString code = ws_feed_.code();
+    if (code == QLatin1String("lost"))
+        return tr("Live prices from %1 stopped at %2: the stream process does not respond.")
+            .arg(exchange_id_, ws_stalled_since_);
+    if (code == QLatin1String("late"))
+        return tr("Live prices from %1 arrive too late to use: this computer cannot keep up.").arg(exchange_id_);
+    if (code == QLatin1String("silent"))
+        return tr("%1 stopped sending prices at %2 although the market is moving. Reconnecting…")
+            .arg(exchange_id_, ws_stalled_since_);
+    if (code == QLatin1String("failing"))
+        return tr("No live prices from %1 since %2: the connection keeps failing. Trying again…")
+            .arg(exchange_id_, ws_stalled_since_);
+    if (code == QLatin1String("no_answer"))
+        return tr("No live prices from %1 since %2 and the exchange does not answer. Check the internet connection.")
+            .arg(exchange_id_, ws_stalled_since_);
+    if (code == QLatin1String("no_market"))
+        return tr("%1 has none of the pairs on the list, so there is nothing to stream.").arg(exchange_id_);
+    return {}; // starting
+}
+
+void ExchangeSession::update_ws_live(bool announce) {
+    const bool live = ws_connected_ && ws_feed_.live();
+    const bool was = ws_live_.exchange(live);
+    if (live != was)
+        announce = true;
+    if (!announce)
+        return;
+    if (live) {
+        ws_stalled_since_.clear();
+    } else if (ws_stalled_since_.isEmpty()) {
+        const int silent_s =
+            ws_feed_.lost() ? StreamFeedState::kLostAfterMs / 1000 : ws_feed_.silent_s(); // since the last price
+        ws_stalled_since_ = QDateTime::currentDateTime().addSecs(-silent_s).toString(QStringLiteral("HH:mm:ss"));
+    }
+    const QString stall = ws_stall_text();
+    LOG_TRANSITION(kSessionTag, QStringLiteral("ws_feed|") + exchange_id_, !stall.isEmpty(),
+                   stall.isEmpty() ? LogLevel::Info : LogLevel::Warn,
+                   stall.isEmpty()
+                       ? logf("Exchange stream is no longer stalled", {{"exchange", exchange_id_}})
+                       : logf("Exchange stream delivers no prices",
+                              {{"exchange", exchange_id_}, {"code", ws_feed_.code()}, {"detail", ws_feed_.detail()}}));
+    emit ws_state_changed(exchange_id_);
+}
+
+void ExchangeSession::check_ws_feed() {
+    // Before "connected" the script loads its markets and sends no reports.
+    if (!ws_process_ || !ws_connected_ || !ws_feed_.known())
+        return;
+    const bool changed = ws_feed_.on_check();
+    if (ws_feed_.hung()) {
+        LOG_WARN(kSessionTag, logf("Exchange stream process hangs, replacing it", {{"exchange", exchange_id_}}));
+        ws_last_error_ = tr("the stream process did not respond");
+        ws_connected_ = false;
+        update_ws_live(true);
+        process::kill_tree(ws_process_); // handle_ws_finished() starts a new one
+        return;
+    }
+    update_ws_live(changed);
+}
+
 bool ExchangeSession::is_ws_active() const {
     return ws_process_ != nullptr && ws_process_->state() != QProcess::NotRunning;
 }
@@ -445,6 +494,8 @@ void ExchangeSession::stop_ws() {
     auto* proc = ws_process_;
     ws_process_ = nullptr;
     ws_connected_ = false;
+    ws_live_ = false; // announced below, once the process is detached
+    ws_feed_timer_->stop();
     ws_should_run_ = false; // deliberate stop — suppress the finished-driven respawn
     ws_hub_owned_ = false;
     proc->disconnect(this);
@@ -459,6 +510,9 @@ void ExchangeSession::stop_ws() {
 
 void ExchangeSession::handle_ws_finished(int exit_code, QProcess::ExitStatus status) {
     ws_connected_ = false;
+    ws_live_ = false; // announced below, after the last output has been read
+    if (ws_feed_timer_)
+        ws_feed_timer_->stop();
     QString last_stderr;
     if (ws_process_) {
         const QString tail = QString::fromUtf8(ws_process_->readAllStandardError()).trimmed();
@@ -485,6 +539,8 @@ void ExchangeSession::handle_ws_finished(int exit_code, QProcess::ExitStatus sta
         }
         ws_process_->deleteLater();
         ws_process_ = nullptr;
+        ws_connected_ = false; // its last lines may have said "connected"
+        ws_live_ = false;
     }
     emit ws_state_changed(exchange_id_);
 
@@ -510,6 +566,7 @@ void ExchangeSession::handle_ws_finished(int exit_code, QProcess::ExitStatus sta
         ws_restart_attempts_ = 0;
 
     if (ws_restart_attempts_ >= kMaxWsRestartAttempts) {
+        ws_should_run_ = false; // no respawn is pending any more: RETRY may start it again
         LOG_ERROR(
             kSessionTag,
             QString("[%1] WS not restarting — gave up after %2 attempts").arg(exchange_id_).arg(ws_restart_attempts_));
@@ -618,11 +675,11 @@ void ExchangeSession::handle_ws_line(const QString& line) {
 
     if (type == "status") {
         const bool connected = msg.value("connected").toBool(false);
-        const bool prev = ws_connected_.exchange(connected);
-        if (connected != prev) {
+        if (connected != ws_connected_) {
+            ws_connected_ = connected;
             LOG_INFO(kSessionTag,
                      QString("[%1] WS status: %2").arg(exchange_id_, connected ? "CONNECTED" : "DISCONNECTED"));
-            emit ws_state_changed(exchange_id_);
+            update_ws_live(true);
         }
         if (!connected) {
             QMutexLocker lock(&mutex_);
@@ -631,11 +688,26 @@ void ExchangeSession::handle_ws_line(const QString& line) {
         return;
     }
 
+    if (type == "feed") {
+        const bool changed = ws_feed_.on_report(msg, QDateTime::currentMSecsSinceEpoch());
+        ws_lag_ms_ = ws_feed_.lag_ms();
+        update_ws_live(changed);
+        return;
+    }
+
     if (type == "error") {
         // Per-symbol / per-channel errors carry a "source" and the stream keeps
-        // running; one without it is the process giving up (see ws_stream.py main()).
-        if (msg.contains("source"))
+        // running (its "feed" reports say whether prices still arrive); one without
+        // it is the process giving up (see ws_stream.py main()).
+        if (msg.contains("source")) {
+            const QString source = msg.value("source").toString();
+            LOG_DEBUG_RL(kSessionTag, QStringLiteral("ws_channel|") + exchange_id_ + QLatin1Char('|') + source, 60000,
+                         logf("Stream channel error", {{"exchange", exchange_id_},
+                                                       {"channel", source},
+                                                       {"symbol", msg.value("symbol").toString()},
+                                                       {"error", msg.value("message").toString().left(200)}}));
             return;
+        }
         ws_last_error_ = msg.value("message").toString();
         const QString code = msg.value("code").toString();
         ws_error_fatal_ = code == QLatin1String("missing_dependency") || code == QLatin1String("unknown_exchange");
@@ -699,12 +771,14 @@ void ExchangeSession::handle_ws_line(const QString& line) {
         // Publish under every symbol shown from this market so consumers (cache,
         // hub topics) key by the symbol they asked for — on Hyperliquid
         // "BTC/USDC:USDC" reaches both "BTC/USDT" and "BTC/USDC:USDC".
+        const qint64 received_ms = QDateTime::currentMSecsSinceEpoch();
         for (const QString& sym : publish_symbols(ticker.symbol)) {
             TickerData t = ticker;
             t.symbol = sym;
             {
                 QMutexLocker lock(&mutex_);
                 price_cache_[sym] = t;
+                price_received_ms_[sym] = received_ms;
             }
             if (publisher_.publish_ticker)
                 publisher_.publish_ticker(exchange_id_, sym, t);
@@ -746,6 +820,8 @@ void ExchangeSession::handle_ws_line(const QString& line) {
         parsed.timestamp = msg.value("timestamp").toVariant().toLongLong();
         if (raw_sym.isEmpty())
             return;
+        const qint64 received_ms = QDateTime::currentMSecsSinceEpoch();
+        const bool current = stream_trade_is_current(parsed.timestamp, received_ms);
 
         for (const QString& sym : publish_symbols(raw_sym)) {
             TradeData td = parsed;
@@ -753,11 +829,13 @@ void ExchangeSession::handle_ws_line(const QString& line) {
             // Fast-path ticker update from trade — on exchanges where watch_ticker
             // is slow (e.g. Kraken spot ~2/15s), trade flow keeps price_cache_
             // current. Publish a synthetic ticker alongside so the hub's
-            // ticker:<pair> topic stays fresh.
+            // ticker:<pair> topic stays fresh. Not from the prints replayed when a
+            // subscription starts: those go to the tape only.
             TickerData fast_ticker;
             bool emit_ticker = false;
-            if (td.price > 0.0) {
+            if (td.price > 0.0 && current) {
                 QMutexLocker lock(&mutex_);
+                price_received_ms_[td.symbol] = received_ms;
                 auto& cached = price_cache_[td.symbol];
                 cached.symbol = td.symbol;
                 cached.last = td.price;
@@ -977,20 +1055,6 @@ QVector<TradeData> ExchangeSession::fetch_trades(const QString& symbol, int limi
     return result;
 }
 
-FundingRateData ExchangeSession::fetch_funding_rate(const QString& symbol) {
-    const auto j = daemon_call("fetch_funding_rate", {{"symbol", symbol}});
-    FundingRateData fr;
-    if (!j.contains("error")) {
-        fr.symbol = j.value("symbol").toString();
-        fr.funding_rate = j.value("funding_rate").toDouble();
-        fr.mark_price = j.value("mark_price").toDouble();
-        fr.index_price = j.value("index_price").toDouble();
-        fr.funding_timestamp = j.value("funding_timestamp").toVariant().toLongLong();
-        fr.next_funding_timestamp = j.value("next_funding_timestamp").toVariant().toLongLong();
-    }
-    return fr;
-}
-
 OpenInterestData ExchangeSession::fetch_open_interest(const QString& symbol) {
     const auto j = daemon_call("fetch_open_interest", {{"symbol", symbol}});
     OpenInterestData oi;
@@ -1015,8 +1079,11 @@ MarkPriceData ExchangeSession::fetch_mark_price(const QString& symbol) {
     return mp;
 }
 
-QJsonObject ExchangeSession::fetch_balance() {
-    return daemon_call("fetch_balance", {});
+QJsonObject ExchangeSession::fetch_balance(const QString& symbol) {
+    QJsonObject args;
+    if (!symbol.isEmpty())
+        args["symbol"] = symbol;
+    return daemon_call("fetch_balance", args);
 }
 
 // Orders: there is deliberately no one-call "place order" here any more. An
@@ -1026,8 +1093,12 @@ QJsonObject ExchangeSession::fetch_balance() {
 // user confirmed that, "place_order" with the confirm_hash, ref_price and
 // account_id — the daemon rebuilds the order and refuses if it differs.
 
-QJsonObject ExchangeSession::cancel_exchange_order(const QString& order_id, const QString& symbol) {
-    return daemon_call("cancel_order", {{"order_id", order_id}, {"symbol", symbol}});
+QJsonObject ExchangeSession::cancel_exchange_order(const QString& order_id, const QString& symbol,
+                                                   const QString& kind) {
+    QJsonObject args{{"order_id", order_id}, {"symbol", symbol}};
+    if (!kind.isEmpty())
+        args["kind"] = kind;
+    return daemon_call("cancel_order", args);
 }
 
 QJsonObject ExchangeSession::fetch_positions_live(const QString& symbol) {
@@ -1068,6 +1139,15 @@ QJsonObject ExchangeSession::set_margin_mode(const QString& symbol, const QStrin
 TickerData ExchangeSession::get_cached_price(const QString& symbol) const {
     QMutexLocker lock(&mutex_);
     return price_cache_.value(symbol);
+}
+
+qint64 ExchangeSession::cached_price_age_ms(const QString& symbol) const {
+    qint64 received_ms = 0;
+    {
+        QMutexLocker lock(&mutex_);
+        received_ms = price_received_ms_.value(symbol, 0);
+    }
+    return stream_price_age_ms(received_ms, QDateTime::currentMSecsSinceEpoch(), ws_lag_ms_.load());
 }
 
 QHash<QString, TickerData> ExchangeSession::snapshot_price_cache() const {

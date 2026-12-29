@@ -14,8 +14,13 @@
 #include <QStringList>
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
+
+namespace fincept::services::options::market {
+struct FreeChain;
+}
 
 namespace fincept {
 
@@ -58,7 +63,7 @@ struct DatabentoFetchParams {
     int dte_max = 365;
     QStringList venues; // Optional OPRA-venue filter
     QString iv_method = "Brent";
-    float spot_override = 0.0f; // 0 = lookup via DataHub::peek
+    float spot_override = 0.0f; // today's price; 0 = not known
 };
 
 // Result of a Databento fetch — emitted via signals
@@ -72,23 +77,25 @@ struct DatabentoOhlcvResult {
 struct DatabentoVolSurfaceResult {
     bool success = false;
     QString error;
-    surface::VolatilitySurfaceData vol;
-    surface::GreeksSurfaceData delta, gamma, vega, theta;
-    surface::SkewSurfaceData skew;
+    /// The quotes of the session's close, analysed like the free delayed chain
+    /// (DerivMarketData). Every option surface is drawn from it.
+    std::shared_ptr<const services::options::market::FreeChain> chain;
 };
 
 struct DatabentoFuturesResult {
     bool success = false;
     QString error;
+    QString note; // the day the prices are from
     surface::CommodityForwardData forward;
     surface::ContangoData contango;
 };
 
-// Generic surface result — carries any strike×expiry or row×col surface
+// Generic surface result — carries any row×col surface; NaN = no value
 struct DatabentoSurfaceResult {
     bool success = false;
     QString error;
-    QString type;                      // e.g. "local_vol", "liquidity", "implied_dividend", etc.
+    QString note;                      // what the figures are: their session or period
+    QString type;                      // e.g. "crack_spread", "stress_test", "yield_curve"
     std::vector<float> x_axis;         // strikes or row labels (numeric)
     std::vector<int> y_axis;           // expirations or col labels
     std::vector<std::string> x_labels; // string labels (if non-numeric)
@@ -116,29 +123,28 @@ class DatabentoService : public QObject {
     void search_symbols(const QString& query, const QString& dataset, std::function<void(QStringList)> cb);
 
     // ── Unified surface fetch ───────────────────────────────────────────────
-    // Routes to the right Python command based on params.chart_type.
-    // Spot for option surfaces is read from DataHub::peek("market:quote:<sym>")
-    // unless params.spot_override > 0. Result arrives through the existing
-    // vol_surface_ready / ohlcv_ready / futures_ready / surface_ready signals
+    // Routes to the right Python command based on params.chart_type. params.end_date is the
+    // session wanted: that one, or the last one before it. Result arrives through the
+    // existing vol_surface_ready / ohlcv_ready / futures_ready / surface_ready signals
     // matching the request's chart family.
     void fetch_with_params(const DatabentoFetchParams& params);
 
-    // Fetch historical OHLCV for a list of symbols (used for correlation, PCA, drawdown, beta)
-    void fetch_ohlcv(const QStringList& symbols, int days = 60);
+    // Fetch historical OHLCV for a list of symbols (used for correlation, PCA, drawdown, beta):
+    // `days` calendar days up to `end` (invalid = up to now)
+    void fetch_ohlcv(const QStringList& symbols, int days = 60, const QDate& end = {});
 
-    // Fetch options chain → vol surface + greeks + skew for one underlying
-    void fetch_options_surface(const QString& symbol, float spot);
+    // The option quotes at the close of one session → every option surface of one underlying.
+    // `spot` (today's price, 0 = not known) only places the strikes when the key has no equity
+    // dataset with that day's close.
+    void fetch_options_surface(const QString& symbol, float spot, const QDate& session = {});
 
     // Fetch futures term structure → commodity forwards + contango
-    void fetch_futures_term_structure(const QStringList& commodities);
+    void fetch_futures_term_structure(const QStringList& commodities, const QDate& session = {});
 
     // ── Extended surface fetches ──────────────────────────────────────────
-    void fetch_local_vol(const QString& symbol, float spot);
-    void fetch_implied_dividend(const QString& symbol, float spot);
-    void fetch_liquidity(const QString& symbol, float spot);
-    void fetch_commodity_vol(const QString& root_symbol);
-    void fetch_crack_spread();
-    void fetch_stress_test(const QStringList& symbols);
+    void fetch_commodity_vol(const QString& root_symbol, const QDate& session = {});
+    void fetch_crack_spread(const QDate& session = {});
+    void fetch_stress_test(const QStringList& symbols, int days, const QDate& end = {});
     // Rates / FX curves. Each fetches raw CME continuous-futures daily settlements (GLBX.MDP3,
     // `futures_data`) and derives the surface here — see DatabentoService.cpp for the method and
     // its approximations. surface_ready carries type "yield_curve" (x_axis = maturity months,
@@ -178,11 +184,6 @@ class DatabentoService : public QObject {
     void fetch_futures_settlements(const QStringList& symbols, int days,
                                    std::function<void(bool ok, const SettlementsBySymbol&, const QString& err)> cb);
 
-    static surface::VolatilitySurfaceData parse_vol_surface(const QJsonObject& j, const std::string& symbol,
-                                                            float spot);
-    static surface::GreeksSurfaceData parse_greek_surface(const QJsonObject& j, const std::string& greek,
-                                                          const std::string& symbol, float spot);
-    static surface::SkewSurfaceData parse_skew(const QJsonObject& j, const std::string& symbol);
     static surface::CommodityForwardData parse_commodity_forward(const QJsonObject& j);
     static surface::ContangoData parse_contango(const QJsonObject& j);
 

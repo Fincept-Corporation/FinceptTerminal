@@ -7,6 +7,7 @@
 
 #include "core/report/ReportLayoutPlan.h"
 #include "screens/report_builder/ReportChartObject.h"
+#include "services/report_builder/ReportDataBinder.h"
 #include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
 
@@ -21,8 +22,8 @@
 #include <QLabel>
 #include <QMimeData>
 #include <QMouseEvent>
-#include <QPainter>
 #include <QPaintEvent>
+#include <QPainter>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -306,6 +307,10 @@ void DocumentCanvas::rebuild_context() {
     ctx_ = rb::make_context(drawn_, meta_, theme_, preview_);
     ctx_.heading_pages = pages;
     ctx_.note_of = preview_ ? nullptr : note_provider_;
+    if (!preview_)
+        ctx_.out_of_date = [meta = meta_](const ReportComponent& c) {
+            return services::ReportDataBinder::is_out_of_date(c, meta);
+        };
     ctx_.chart_object = chart_object_;
     ctx_.number_style = rb::terminal_number_style();
     geom_ = rb::page_geometry(meta_);

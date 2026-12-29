@@ -13,6 +13,11 @@ namespace fincept::services {
 /// directly. Callers pass a `request_id` (typically the current query string)
 /// so they can ignore stale responses without subclassing the service.
 ///
+/// Shares and funds of the user's own country come first, from its exchanges' lists
+/// (ExchangeListings): at once and without a connection. For users in mainland China and
+/// Hong Kong the source of the Chinese prices is asked next to the endpoint: it knows
+/// Chinese names, and answers where the endpoint cannot be reached.
+///
 /// The service is intentionally thin — it is the seam, not the cache. Hot
 /// search-as-you-type widgets should debounce client-side before calling.
 class MarketSearchService : public QObject {
@@ -27,7 +32,8 @@ class MarketSearchService : public QObject {
         QString country;  ///< Optional — ISO/short country code. Empty when not provided.
         /// Yahoo Finance form of the listing (RELIANCE.NS, 0700.HK, BRK-B) — what a yfinance quote
         /// needs; `symbol` is the bare listing code. Taken from the backend's `yf_symbol`, else
-        /// derived from `exchange`/`country`; equals `symbol` when the venue has no Yahoo suffix.
+        /// derived from `exchange`/`country`. Never empty: listings on an exchange the terminal has
+        /// no prices for are left out.
         QString yf_symbol;
     };
 
@@ -39,6 +45,8 @@ class MarketSearchService : public QObject {
     void search(const QString& query, const QString& type, int limit, const QString& request_id);
 
   signals:
+    /// Outside the US and India up to three times for one request, as the sources answer. Each list
+    /// replaces the one before; an empty one is the last. search_failed() only when nothing was found.
     void results_ready(const QString& request_id, const QString& query, const QList<Item>& items);
     void search_failed(const QString& request_id, const QString& query, const QString& reason);
 

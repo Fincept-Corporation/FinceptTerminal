@@ -33,14 +33,13 @@ class DataStreamManager : public QObject, public fincept::datahub::Producer {
     void start_all_active();
     void stop_all();
 
-    // --- Visibility control (P3: timers respect visibility) ---
-    void pause_all();  // Screen hidden — pause all timers
-    void resume_all(); // Screen shown — resume all timers
+    // --- Visibility control (P3) ---
+    void pause_all();  // the trading screen is hidden: stop polling what only it shows
+    void resume_all(); // … and shown again
 
-    // Force an immediate portfolio (positions/holdings/orders/funds) refetch for
-    // one account, bypassing the 5-min poll. No-op if no stream exists for the
-    // account. Used by UI transitions (reopen / account switch / mode toggle) so
-    // the blotter shows fresh broker data right away instead of stale-or-blank.
+    // Fetch positions, holdings, orders and funds of one account now. No-op if no
+    // stream exists for it. For moments after which the old ones are wrong: an order
+    // went out, the account or its mode was switched, the screen opened again.
     void refresh_portfolio(const QString& account_id);
 
     // --- Query ---
@@ -52,13 +51,12 @@ class DataStreamManager : public QObject, public fincept::datahub::Producer {
     void ensure_registered_with_hub();
 
     // --- Shared quote feed (thread-safe; callable from any thread) ---
-    // Give `consumer_id` a live feed of `symbol` on `account_id`: ensures the
-    // account stream is started + subscribed (so the symbol streams and is
-    // published to broker:<id>:<acct>:quote:<symbol>), then forwards every quote
-    // to `cb`. `cb` is invoked on `owner`'s thread (queued). `owner` is the
-    // lifetime guard. All stream/DataHub mutation happens on the main thread.
+    // Give `consumer_id` a feed of `symbol` on `account_id`, live or polled every few
+    // seconds: starts the account's stream if need be and forwards every quote to `cb`,
+    // on `owner`'s thread (queued) and under the name `symbol`. `exchange` says which
+    // listing a bare symbol means. `owner` is the lifetime guard.
     void open_quote_feed(QObject* owner, const QString& consumer_id, const QString& account_id, const QString& symbol,
-                         std::function<void(const BrokerQuote&)> cb);
+                         std::function<void(const BrokerQuote&)> cb, const QString& exchange = {});
     void close_quote_feed(const QString& consumer_id, const QString& account_id);
 
     // fincept::datahub::Producer
@@ -67,43 +65,29 @@ class DataStreamManager : public QObject, public fincept::datahub::Producer {
     int max_requests_per_sec() const override;
 
   signals:
-    // On-demand / one-shot signals — no hub topic exists for these
-    void candles_fetched(const QString& account_id, const QVector<BrokerCandle>& candles);
-    void orderbook_fetched(const QString& account_id, const QVector<QPair<double, double>>& bids,
-                           const QVector<QPair<double, double>>& asks, double spread, double spread_pct,
-                           const QVector<int>& bid_orders, const QVector<int>& ask_orders);
-    void time_sales_fetched(const QString& account_id, const QVector<BrokerTrade>& trades);
-    void latest_trade_fetched(const QString& account_id, const BrokerTrade& trade);
+    // Relays of the streams' own signals (AccountDataStream.h has the contracts). What has
+    // a hub topic is not among them.
     void calendar_fetched(const QString& account_id, const QVector<MarketCalendarDay>& days);
     void clock_fetched(const QString& account_id, const MarketClock& clock);
-    void connection_state_changed(const QString& account_id, ConnectionState state);
+    void live_feed_changed(const QString& account_id, bool connected);
     void token_expired(const QString& account_id);
     // restart_stream() replaced the account's AccountDataStream with a new object.
     // Anything that connected to the old stream's signals must reconnect to
     // stream_for(account_id); its subscriptions were already carried over.
     void stream_restarted(const QString& account_id);
 
-    // Symbol-tagged twins of orderbook_fetched / time_sales_fetched /
-    // latest_trade_fetched (additive — the legacy signals above still fire, first).
-    // The legacy ones carry no symbol, so a late response for the previously
-    // selected symbol was shown under the new one; consumers that connect here can
-    // compare `symbol` with their current selection and drop stale payloads.
     void orderbook_for_symbol(const QString& account_id, const QString& symbol,
                               const QVector<QPair<double, double>>& bids, const QVector<QPair<double, double>>& asks,
                               double spread, double spread_pct, const QVector<int>& bid_orders,
                               const QVector<int>& ask_orders);
     void time_sales_for_symbol(const QString& account_id, const QString& symbol, const QVector<BrokerTrade>& trades);
     void latest_trade_for_symbol(const QString& account_id, const QString& symbol, const BrokerTrade& trade);
-    // Relays of AccountDataStream's tagged chart-history results and of the
-    // on-demand fetch failures (see AccountDataStream for the contract: only the
-    // newest fetch_candles() request is answered; `reason` is user-readable).
     void candles_for_symbol(const QString& account_id, const QString& symbol, const QString& timeframe,
                             const QVector<BrokerCandle>& candles);
     void candles_failed(const QString& account_id, const QString& symbol, const QString& timeframe,
                         const QString& reason);
     void orderbook_failed(const QString& account_id, const QString& symbol, const QString& reason);
     void time_sales_failed(const QString& account_id, const QString& symbol, const QString& reason);
-    // Results of AccountDataStream::fetch_auctions() / fetch_condition_codes().
     void auctions_fetched(const QString& account_id, const QString& symbol, const QVector<BrokerAuction>& auctions);
     void condition_codes_fetched(const QString& account_id, const QMap<QString, QString>& codes);
 
@@ -128,18 +112,22 @@ class DataStreamManager : public QObject, public fincept::datahub::Producer {
     void on_orders_for_hub(const QString& account_id, const QVector<BrokerOrderInfo>& orders);
     void on_funds_for_hub(const QString& account_id, const BrokerFunds& funds);
     void on_quote_for_hub(const QString& account_id, const QString& symbol, const BrokerQuote& quote);
+    void on_channel_failed(const QString& account_id, const QString& channel, const QString& reason);
+    // How often the hub may ask for this account's topics.
+    void set_topic_policies(const AccountDataStream& stream);
+    // Subscribing to broker:<id>:<account>:quote:<symbol> is all it takes to get prices:
+    // the account's stream is asked for the symbol for as long as the topic has listeners.
+    void on_quote_topic(const QString& topic, bool active);
+    void sync_hub_symbols();
+    QHash<QString /*account_id*/, QStringList /*symbols*/> hub_symbols_;
+    QTimer hub_symbols_timer_; // subscriptions come in bursts
 
     bool hub_registered_ = false;
 
     QHash<QString, AccountDataStream*> streams_; // account_id -> stream (parent = this)
 
-    // Open shared quote feeds (Stage 2): consumer_id -> feed handle.
-    struct QuoteFeed {
-        QString account_id;
-        QString topic;
-        QPointer<QObject> owner;
-    };
-    QHash<QString, QuoteFeed> quote_feeds_;
+    // Open shared quote feeds (Stage 2): consumer_id -> its subscriber at the hub (parent = this).
+    QHash<QString, QObject*> quote_feeds_;
 };
 
 } // namespace fincept::trading

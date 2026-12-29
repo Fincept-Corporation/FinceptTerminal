@@ -85,15 +85,15 @@ qint64 tf_slot_ms(const QString& tf) {
     if (tf == QLatin1String("1m"))
         return 60'000;
     if (tf == QLatin1String("5m"))
-        return 5 * 60'000;
+        return 5LL * 60'000;
     if (tf == QLatin1String("15m"))
-        return 15 * 60'000;
+        return 15LL * 60'000;
     if (tf == QLatin1String("1h"))
-        return 60 * 60'000;
+        return 60LL * 60'000;
     if (tf == QLatin1String("1d"))
-        return 24 * 60 * 60'000;
+        return 24LL * 60 * 60'000;
     if (tf == QLatin1String("1w"))
-        return 7 * 24 * 60 * 60'000;
+        return 7LL * 24 * 60 * 60'000;
     return 60'000;
 }
 
@@ -498,7 +498,7 @@ void EquityChart::set_candles(const QVector<trading::BrokerCandle>& candles) {
     synth_candles.reserve(display_count_);
     for (int i = display_start_; i < display_start_ + display_count_ && i < candles_.size(); ++i) {
         const auto& c = candles_[i];
-        synth_candles.append({synth_ts_for(i), c.open, c.high, c.low, c.close, c.volume});
+        synth_candles.append({synth_ts_for(i), c.open, c.high, c.low, c.close, c.volume, c.timestamp});
     }
     overlay_mgr_->set_candles(std::move(synth_candles));
 
@@ -599,6 +599,26 @@ void EquityChart::set_position_line(double price, const QColor& color, const QSt
     lvl.color = color;
     lvl.style = Qt::DashLine;
     pos_line_->set_levels({lvl});
+    overlay_mgr_->reposition_all();
+}
+
+void EquityChart::set_order_lines(const QVector<fincept::ui::ChartOrderLine>& lines) {
+    if (!overlay_mgr_ || (!order_lines_ && lines.isEmpty()))
+        return;
+    if (!order_lines_) {
+        order_lines_ = new fincept::ui::HorizontalLineLayer(QStringLiteral("__orders"), QStringLiteral("Orders"));
+        overlay_mgr_->add_layer(order_lines_);
+    }
+    QVector<fincept::ui::HorizontalLevel> levels;
+    for (const auto& line : lines) {
+        fincept::ui::HorizontalLevel level;
+        level.price = line.price;
+        level.label = line.text;
+        level.color = fincept::ui::order_line_color(line.kind);
+        level.style = Qt::DashLine;
+        levels.append(level);
+    }
+    order_lines_->set_levels(levels);
     overlay_mgr_->reposition_all();
 }
 

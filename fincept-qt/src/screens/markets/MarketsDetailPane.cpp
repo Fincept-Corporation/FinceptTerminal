@@ -4,6 +4,7 @@
 #include "core/market/MarketSessions.h"
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
+#include "screens/common/MoveCheckStrip.h"
 #include "screens/equity_research/EquityResearchLinks.h"
 #include "screens/markets/MarketColumns.h"
 #include "screens/markets/MarketsLogic.h"
@@ -231,6 +232,9 @@ void MarketsDetailPane::build_ui() {
     });
     bl->addWidget(chart_);
 
+    move_check_ = new MoveCheckStrip(body);
+    bl->addWidget(move_check_);
+
     tiles_ = new ui::KpiStrip(body);
     tiles_->set_min_tile_width(ui::metrics::width(150));
     for (const auto& t : kTiles) {
@@ -328,6 +332,7 @@ void MarketsDetailPane::set_symbol(const QString& symbol) {
     perf_error_.clear();
     perf_1m_ = perf_ytd_ = perf_1y_ = perf_vol20_ = std::numeric_limits<double>::quiet_NaN();
     chart_->clear();
+    move_check_->clear();
     stack_->setCurrentIndex(symbol.isEmpty() ? 0 : 1);
     add_btn_->setVisible(!listed_ && !symbol.isEmpty());
     update_header();
@@ -378,7 +383,10 @@ void MarketsDetailPane::update_header() {
     set_tone(price_label_, state == markets_logic::RowState::Ok
                                ? ""
                                : (state == markets_logic::RowState::Closed ? "closed" : "stale"));
-    change_label_->setText(QStringLiteral("%1 (%2)").arg(fmt::price_change(q.change, q.price, inst), fmt::pct(q.change_pct)));
+    change_label_->setText(
+        core::instrument::is_yield(symbol_)
+            ? markets_move_text(symbol_, q)
+            : QStringLiteral("%1 (%2)").arg(fmt::price_change(q.change, q.price, inst), fmt::pct(q.change_pct)));
     const int dir = markets_logic::direction_of(q.change);
     set_tone(change_label_, dir > 0 ? "pos" : (dir < 0 ? "neg" : ""));
 
@@ -422,6 +430,7 @@ void MarketsDetailPane::update_header() {
 
 void MarketsDetailPane::update_quote_tiles() {
     const MarketRow* r = store_ ? store_->row(symbol_) : nullptr;
+    move_check_->set_quote(r ? r->quote : services::QuoteData(), r && r->has_quote && !store_->is_stale(*r));
     auto tile = [this](const char* key) { return tiles_->tile(QString::fromLatin1(key)); };
     const QStringList quote_keys = {"open", "prev", "day", "w52", "vol", "d50", "d200", "mkt"};
     if (!r || !r->has_quote) {
@@ -453,7 +462,10 @@ void MarketsDetailPane::update_quote_tiles() {
                                                  : fmt::placeholder());
     if (mdp_pos(q.fifty_two_week_low) && mdp_pos(q.fifty_two_week_high))
         set("w52", QStringLiteral("%1-%2").arg(price(q.fifty_two_week_low), price(q.fifty_two_week_high)),
-            tr("%1 from high").arg(fmt::pct((q.price / q.fifty_two_week_high - 1.0) * 100.0, 1)));
+            tr("%1 from high")
+                .arg(core::instrument::is_yield(symbol_)
+                         ? fmt::bp((q.price - q.fifty_two_week_high) * 100.0)
+                         : fmt::pct((q.price / q.fifty_two_week_high - 1.0) * 100.0, 1)));
     else
         set("w52", fmt::placeholder());
     // VOLUME: not reported for currency pairs; for an index only when the feed has one.
@@ -506,7 +518,9 @@ void MarketsDetailPane::update_perf_tiles() {
             }
         return;
     }
-    auto pct_tile = [this](const char* key, double v) {
+    const MarketRow* row = store_ ? store_->row(symbol_) : nullptr;
+    const double yield = core::instrument::is_yield(symbol_) && row && row->has_quote ? row->quote.price : 0.0;
+    auto pct_tile = [this, yield](const char* key, double v) {
         auto* t = tiles_->tile(QString::fromLatin1(key));
         if (!t)
             return;
@@ -516,7 +530,8 @@ void MarketsDetailPane::update_perf_tiles() {
             t->set_tone(ui::StatTile::Tone::Neutral);
             return;
         }
-        t->set_value(fmt::pct(v));
+        // A yield's change over a time is told in basis points, like its change today.
+        t->set_value(yield > 0 ? fmt::bp((yield - yield / (1.0 + v / 100.0)) * 100.0) : fmt::pct(v));
         const int d = markets_logic::direction_of(v);
         t->set_tone(d > 0 ? ui::StatTile::Tone::Positive
                           : (d < 0 ? ui::StatTile::Tone::Negative : ui::StatTile::Tone::Neutral));
@@ -565,6 +580,8 @@ void MarketsDetailPane::load_histories() {
         hub.subscribe_errors(this, perf, [this, perf](const QString& err) {
             if (perf != perf_topic_)
                 return;
+            if (perf_state_ != PerfState::Ready) // a later refresh that fails leaves the year on screen
+                move_check_->set_bars({});
             perf_state_ = PerfState::Failed;
             perf_error_ = err;
             update_perf_tiles();
@@ -575,7 +592,7 @@ void MarketsDetailPane::load_histories() {
     // Chart: the preset's series (the same topic as above for 1M..1Y).
     const QString topic = chart_topic_for(preset_);
     if (topic == chart_topic_ && series_ >= 0) {
-        chart_->set_active_preset(preset_);
+        draw_series();
         return;
     }
     if (!chart_topic_.isEmpty() && chart_topic_ != perf_topic_) {
@@ -612,26 +629,38 @@ void MarketsDetailPane::apply_history(const QString& topic, const QVariant& valu
         if (p.timestamp <= 0 || !(p.close > 0))
             continue;
         xs.append(static_cast<double>(p.timestamp) * 1000.0);
-        ys.append(p.close);
+        ys.append(p.as_traded().close);
     }
-    chart_->clear();
-    series_ = -1;
+    chart_xs_ = xs;
+    chart_ys_ = ys;
     if (ys.size() < 2) {
+        chart_->clear();
+        series_ = -1;
         chart_->set_state(ui::ChartState::Empty, tr("No price history for this range"));
         return;
     }
     apply_chart_formatter();
+    draw_series();
+    chart_->set_state(ui::ChartState::Ready);
+}
+
+void MarketsDetailPane::draw_series() {
     ui::TimeSeriesChart::SeriesSpec spec;
     spec.name = core::instrument::display_symbol(symbol_).isEmpty() ? symbol_ : core::instrument::display_symbol(symbol_);
-    spec.xs = xs;
-    spec.ys = ys;
+    spec.xs = chart_xs_;
+    spec.ys = chart_ys_;
     spec.style = ui::TimeSeriesChart::Style::Area;
-    spec.color = ys.last() >= ys.first() ? ui::ChartColorRole::Positive : ui::ChartColorRole::Negative;
-    series_ = chart_->add_series(spec);
-    chart_->set_export_name(spec.name + QLatin1Char('_') + preset_);
-    chart_->set_state(ui::ChartState::Ready);
     const bool own_range = preset_ == QLatin1String("1D") || preset_ == QLatin1String("5D") || preset_ == QLatin1String("5Y");
-    chart_->set_active_preset(own_range ? QString() : preset_);
+    const auto draw = [&](ui::ChartColorRole color) {
+        chart_->clear();
+        spec.color = color;
+        series_ = chart_->add_series(spec);
+        chart_->set_active_preset(own_range ? QString() : preset_);
+    };
+    draw(ui::ChartColorRole::Positive); // where the range begins is known once it is drawn
+    if (!services::rose_since(chart_xs_, chart_ys_, chart_->x_from()))
+        draw(ui::ChartColorRole::Negative);
+    chart_->set_export_name(spec.name + QLatin1Char('_') + preset_);
 }
 
 void MarketsDetailPane::apply_perf(const QVariant& value) {
@@ -648,6 +677,7 @@ void MarketsDetailPane::apply_perf(const QVariant& value) {
     perf_vol20_ = stats.volatility_20d_pct;
     perf_state_ = PerfState::Ready;
     update_perf_tiles();
+    move_check_->set_bars(bars);
 }
 
 void MarketsDetailPane::drop_subscriptions() {

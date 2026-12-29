@@ -19,7 +19,9 @@
 // without an answer): GET /chat/sessions/{uuid} until an assistant message
 // follows the message this turn sent, then adopt it as the run's result. A
 // message the server never received fails at once ("nothing was charged");
-// recovery gives up kRecoveryDeadlineMs after the turn started.
+// recovery gives up kRecoveryDeadlineMs after the turn started. A run resumed after an
+// app quit looks for its answer first; sending the message a second time (a second
+// charge) needs room in the run's credit limit.
 //
 // The turn itself (stream, fallbacks, recovery) is driven by CloudTurnDriver,
 // shared with CloudPlanExecutor; this class maps its outcome onto the run.

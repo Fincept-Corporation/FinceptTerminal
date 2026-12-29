@@ -26,14 +26,6 @@ class MatrixHeatmap;
 
 namespace fincept::screens {
 
-/// Pearson correlations of daily log returns. `series` maps symbol -> daily
-/// bars; only bars within `window_days` calendar days of the latest bar of all
-/// series are used; returns are paired by (UTC) bar date. A pair with fewer than
-/// `min_overlap` common return dates is NaN. Diagonal = 1 where the symbol has data.
-QVector<QVector<double>> watchlist_correlation(const QStringList& symbols,
-                                               const QHash<QString, QVector<services::HistoryPoint>>& series,
-                                               int window_days, int min_overlap = 15);
-
 class WatchlistMapView : public QWidget {
     Q_OBJECT
   public:

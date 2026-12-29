@@ -29,6 +29,8 @@ namespace fincept::screens::quant_gs_helpers {
 inline QWidget* gs_make_card(const QString& label, const QString& value, QWidget* parent,
                              const QString& value_color = {}) {
     auto* card = new QWidget(parent);
+    card->setProperty("quantCard",
+                      QStringList{label, value}); // what a report takes from it (QuantModulePanel_Export.cpp)
     card->setStyleSheet(QString("background:%1; border:1px solid %2; border-radius:3px;")
                             .arg(ui::colors::BG_RAISED(), ui::colors::BORDER_DIM()));
     auto* cvl = new QVBoxLayout(card);
@@ -123,6 +125,7 @@ inline QString format_val(const QJsonValue& val) {
 // foreground colour readable on BG_RAISED: a token or a ui::colors::legible() value.
 inline QLabel* gs_section_header(const QString& text, const QString& accent) {
     auto* lbl = new QLabel(text);
+    lbl->setProperty("quantSection", true); // the title of the tables and charts below it, in a report
     lbl->setStyleSheet(QString("color:%1; font-weight:700; font-size:" + fincept::ui::fonts::px(-4) + "px; letter-spacing:1px;"
                                "padding:6px 10px; background:%2; border-left:3px solid %1;")
                            .arg(accent, ui::colors::BG_RAISED()));

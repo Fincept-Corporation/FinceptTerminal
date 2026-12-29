@@ -2,9 +2,10 @@
 
 #include "screens/agent_config/HarnessRunOptionsWidget.h"
 
+#include "core/market/MarketProfile.h"
 #include "core/process/HostExec.h"
-#include "screens/agent_config/AgentRunCommon.h"
 #include "screens/agent_config/AgentPromptTemplates.h"
+#include "screens/agent_config/AgentRunCommon.h"
 #include "services/coding_agents/CodingAgentTypes.h"
 #include "services/harness/HarnessRegistry.h"
 #include "services/harness/IHarnessAdapter.h"
@@ -316,8 +317,9 @@ void HarnessRunOptionsWidget::retranslate() {
     }
     prompt_lbl_->setText(tr("PROMPT"));
     prompt_edit_->setPlaceholderText(purpose_ == Purpose::Composer
-                                         ? tr("Describe the task — e.g. “Earnings preview for NVDA”. Templates insert a "
-                                              "starting point; <PLACEHOLDERS> are highlighted.")
+                                         ? core::market::with_home_symbols(tr(
+                                               "Describe the task — e.g. “Earnings preview for NVDA”. Templates insert "
+                                               "a starting point; <PLACEHOLDERS> are highlighted."))
                                          : tr("What should the agent do on every run?"));
     rebuild_permissions();
     refresh_capabilities();

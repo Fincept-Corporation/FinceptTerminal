@@ -123,12 +123,15 @@ struct ConditionResult {
     double target_value = 0;
     QString op;
     QString error;
+    bool unknown = false; ///< the data does not decide it (`error` says why): neither met nor not met
+    bool negated = false; ///< stands under a NOT, so the rule wants it not met
 };
 
 struct GroupEvalResult {
-    bool triggered = false;
+    bool triggered = false; ///< definitely true
     QVector<ConditionResult> details;
     QString logic;
+    bool unknown = false; ///< missing data leaves it open; never the case when triggered
 };
 
 // ── Position ────────────────────────────────────────────────────────────────
@@ -149,12 +152,13 @@ inline QString position_side_to_string(PositionSide s) {
 struct AlgoPosition {
     PositionSide side = PositionSide::None;
     double quantity = 0;
-    double entry_price = 0;
+    double entry_price = 0; // average of the entry fills
     int64_t entry_time = 0;
     double unrealized_pnl = 0; // mark-to-market, net of the entry fees already paid
     double highest_since_entry = 0;
     double lowest_since_entry = 0;
-    double entry_fees = 0; // fees of the entry fill (estimated from the cost model for live)
+    double entry_fees = 0;   // fees paid for the quantity still held (live: estimated from the cost model)
+    double realized_pnl = 0; // net P&L of the parts of this position already closed
 };
 
 // One leg of an open multi-leg F&O basket position (P3).
@@ -167,21 +171,26 @@ struct AlgoLegPosition {
     double quantity = 0;      // contracts (lots × lot_size)
     double entry_price = 0;   // premium per contract at entry
     double current_price = 0; // live mark
-    double unrealized_pnl = 0;
+    double unrealized_pnl = 0; // price move only; the fees are deducted on the whole basket
+    double entry_fees = 0;     // fees of the entry fill (estimated from the cost model for live)
 };
 
 // ── Risk ────────────────────────────────────────────────────────────────────
 
 struct RiskState {
-    double daily_pnl = 0;     // realized net P&L of the current trading day
+    double daily_pnl = 0;     // P&L realized on day_key, without what the position had gained or lost before it
     double max_drawdown = 0;  // deepest fall of realized + unrealized P&L from its peak
     double peak_equity = 0;   // running peak of realized + unrealized P&L
     bool paused_by_loss_limit = false;
     int64_t day_start_epoch = 0;
     int day_key = 0;                 // exchange trading date (yyyymmdd) the daily figures belong to
     bool halted_by_drawdown = false; // max-drawdown limit hit: latched until a manual resume
-    int trades_today = 0;            // entries filled on day_key
+    int trades_today = 0;            // positions opened on day_key
+    int orders_today = 0;            // orders filled on day_key: entries, exits and every option leg
     QString halt_reason;
+    // Unrealized P&L the open position already had when day_key began. It was made or lost
+    // on an earlier day, so the daily loss limit leaves it out.
+    double day_start_unrealized = 0;
 };
 
 // ── Trade record ────────────────────────────────────────────────────────────
@@ -228,8 +237,9 @@ struct AlgoMetrics {
     int64_t last_signal_time = 0;
     int64_t last_trade_time = 0;
     double total_fees = 0; // fees deducted from total_pnl (estimated for live)
-    double daily_pnl = 0;  // realized net P&L of the current exchange trading day
-    int trades_today = 0;
+    double daily_pnl = 0;  // P&L realized today, without what the position had gained or lost before today
+    int trades_today = 0;  // positions opened today
+    int orders_today = 0;  // orders filled today
     bool risk_halted = false; // entries halted by a risk limit
     QString halt_reason;
 };
@@ -279,13 +289,28 @@ struct AlgoConditionStatus {
     QString section;     // "entry" | "exit"
     double computed = 0; // current value of the LHS operand
     double target = 0;   // the threshold / RHS value
-    bool met = false;    // did this leaf evaluate true this tick
+    bool met = false;    // the rule has what it wants of this leaf (under a NOT: that it is not true)
+    bool negated = false; // the leaf stands under a NOT
+    bool unknown = false; // the data does not decide it: neither met nor not met, and nothing triggers
+    QString why;          // what is missing when unknown
+};
+
+/// What keeps a running deployment from doing its work. None: it reads prices and may trade.
+enum class AlgoHold {
+    None,
+    MarketClosed, ///< the exchange is closed: rules and stops go on when it opens
+    NoPrice,      ///< it is open, but no usable price arrives: nothing can be checked, stop-loss included
+    History,      ///< the price history is not there yet: rules wait, the stop-loss works
+    Blocked,      ///< no order is sent: a fill or the broker's book does not agree with the deployment
 };
 
 struct AlgoLiveSnapshot {
     QString deployment_id;
     double current_price = 0;
-    int64_t last_update_ms = 0;
+    int64_t last_update_ms = 0; // when the last usable price arrived; 0 = none yet
+    AlgoHold hold = AlgoHold::None;
+    QString hold_reason;          // for the user: what is held back, why, and what ends it
+    bool resume_unblocks = false; // Blocked, and a RESUME ends it (it goes on with what the broker holds)
     AlgoMetrics metrics;
     // Entry rows then exit rows, ALWAYS every leaf of both groups (stable rows).
     // Bar strategies: the values of the last CLOSED-bar evaluation (what the engine

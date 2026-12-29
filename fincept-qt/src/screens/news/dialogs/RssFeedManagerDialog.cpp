@@ -147,7 +147,7 @@ void RssFeedManagerDialog::reload_table() {
         on_item->setTextAlignment(Qt::AlignCenter);
         table_->setItem(i, kColEnabled, on_item);
 
-        auto* type_item = new QTableWidgetItem(r.is_builtin ? (r.is_customized ? "DEF*" : "DEF") : "USR");
+        auto* type_item = new QTableWidgetItem(r.is_builtin ? (r.is_customized ? tr("DEF*") : tr("DEF")) : tr("USR"));
         type_item->setTextAlignment(Qt::AlignCenter);
         type_item->setToolTip(
             r.is_builtin ? (r.is_customized ? tr("Built-in feed with user edits") : tr("Built-in default feed"))
@@ -157,8 +157,8 @@ void RssFeedManagerDialog::reload_table() {
         table_->setItem(i, kColSource, make_item(r.feed.source));
         table_->setItem(i, kColName, make_item(r.feed.name));
         table_->setItem(i, kColUrl, make_item(r.feed.url));
-        table_->setItem(i, kColCategory, make_item(r.feed.category));
-        table_->setItem(i, kColRegion, make_item(r.feed.region));
+        table_->setItem(i, kColCategory, make_item(services::news_label(r.feed.category)));
+        table_->setItem(i, kColRegion, make_item(services::news_label(r.feed.region)));
         auto* tier_item = make_item(QString::number(r.feed.tier));
         tier_item->setTextAlignment(Qt::AlignCenter);
         table_->setItem(i, kColTier, tier_item);
@@ -235,7 +235,7 @@ void RssFeedManagerDialog::on_edit() {
     const int row = selected_row();
     if (row < 0)
         return;
-    const auto& current = rows_[row];
+    const auto current = rows_[row]; // a copy: the dialog runs an event loop
     RssFeedEditDialog dlg(current.feed, /*is_builtin_id=*/current.is_builtin, this);
     if (dlg.exec() != QDialog::Accepted)
         return;

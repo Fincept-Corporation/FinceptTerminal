@@ -2,6 +2,7 @@
 
 #include "core/logging/Logger.h"
 #include "core/telemetry/ClientInfo.h"
+#include "network/http/FreshConnections.h"
 
 #include <QJsonDocument>
 #include <QNetworkReply>
@@ -17,11 +18,14 @@ CloudClient& CloudClient::instance() {
 }
 
 CloudClient::CloudClient() {
-    nam_ = new QNetworkAccessManager(this);
-    // Qt disables the transfer timeout by default: a half-open TCP connection
-    // never emits finished(), so the callback never runs and there is no cancel
-    // path — the only recovery is restarting the app. Matches HttpClient.
-    nam_->setTransferTimeout(std::chrono::seconds{20});
+    net::keep_connections_fresh(this, nam_, [this]() {
+        auto* nam = new QNetworkAccessManager(this);
+        // Qt disables the transfer timeout by default: a half-open TCP connection
+        // never emits finished(), so the callback never runs and there is no cancel
+        // path — the only recovery is restarting the app. Matches HttpClient.
+        nam->setTransferTimeout(std::chrono::seconds{20});
+        return nam;
+    });
 }
 
 void CloudClient::set_credentials(const QString& api_key, const QString& session_token) {

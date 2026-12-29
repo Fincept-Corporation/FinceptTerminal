@@ -1,9 +1,17 @@
 // src/screens/economics/panels/EconPanelBase.cpp
 #include "screens/economics/panels/EconPanelBase.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
+#include "screens/common/PeerComparisonPanel.h"
+#include "screens/common/SeriesInsightView.h"
+#include "screens/economics/panels/EconComparable.h"
 #include "screens/economics/panels/EconPageModel.h"
+#include "screens/economics/panels/EconSeriesContext.h"
 #include "screens/economics/panels/EconTableAnalysis.h"
+#include "services/data_sources/SourceError.h"
+#include "services/economics/CountryGroups.h"
 #include "ui/charts/TimeSeriesChart.h"
 #include "ui/formatting/FormatWidgets.h"
 #include "ui/formatting/NumberFormat.h"
@@ -61,6 +69,9 @@ using econ_table::Gran;
 /// A query input that only filters the result on screen (mark_local_input): not in the signature.
 constexpr const char* kLocalInputProp = "econLocalInput";
 
+/// The English text of a combo or list entry that shows a translation (add_choice).
+constexpr int kEnglishRole = Qt::UserRole + 77;
+
 /// Memory the results pane may keep for the views of one panel (AutoLoadPane::set_memory_budget).
 /// The view on screen is never dropped, and most panels have one view; the panels with a VIEW
 /// selector (Market Models, Fincept Macro) keep every view of a session within this — the largest
@@ -117,18 +128,19 @@ QString signed_fixed(double v, int decimals) {
 }
 
 /// Sets a change card: percentage points for rates, basis points for bp series, relative % for
-/// positive levels, and an absolute difference when either value is ≤ 0 (a relative change of a
-/// balance that crosses zero is meaningless).
-void set_change(QLabel* val, QLabel* sub, double now, double then, bool pct, bool bp, const QString& sub_text) {
+/// positive levels, and an absolute difference for a series that moves by points or when either value
+/// is ≤ 0 (a relative change of a balance that crosses zero is meaningless).
+void set_change(QLabel* val, QLabel* sub, double now, double then, const econ_table::Stats& st,
+                const QString& sub_text) {
     if (!val)
         return;
     double sign = now - then;
     QString text;
-    if (pct) {
+    if (st.pct) {
         text = signed_fixed(now - then, 2) + EconPanelBase::tr(" pp");
-    } else if (bp) {
+    } else if (st.bp) {
         text = signed_fixed(now - then, 1) + EconPanelBase::tr(" bp");
-    } else if (then > 0.0 && now > 0.0) {
+    } else if (then > 0.0 && now > 0.0 && !st.points) {
         sign = (now - then) / then * 100.0;
         text = signed_fixed(sign, 2) + QStringLiteral("%");
     } else {
@@ -159,6 +171,26 @@ QString number_cell(double v, bool groupable) {
     if (a > 0.0 && a < 1e-8)
         return QString::number(v, 'g', 6); // too small for fixed decimals
     return ui::formatting::quantity(v, decimals);
+}
+
+/// "DEU" or "DE" -> "Germany"; empty for any other text. Any thread.
+QString country_of_code(const QString& code) {
+    static const QHash<QString, QString> kIso2 = [] {
+        QHash<QString, QString> m{{QStringLiteral("UVK"), QStringLiteral("XK")},  // the IMF's Kosovo ...
+                                  {QStringLiteral("WBG"), QStringLiteral("PS")}}; // ... and West Bank and Gaza
+        for (char a = 'A'; a <= 'Z'; ++a) {
+            for (char b = 'A'; b <= 'Z'; ++b) {
+                const QString iso2 = QString(QLatin1Char(a)) + QLatin1Char(b);
+                if (const QString iso3 = core::market::iso3_of_country(iso2); !iso3.isEmpty()) {
+                    m.insert(iso3, iso2);
+                    m.insert(iso2, iso2);
+                }
+            }
+        }
+        return m;
+    }();
+    const auto it = kIso2.constFind(code);
+    return it == kIso2.constEnd() ? QString() : core::market::english_country_name(*it);
 }
 
 /// Memory a remembered result holds, for the pane's budget: the analysis' estimate stored in the
@@ -206,13 +238,17 @@ QVariant read_input(QWidget* w) {
             return {};
         // The raw item data (not its string form): findData() compares QVariants, and the int data
         // of e.g. a "10 Years" item would never equal the string "10".
-        return QVariantMap{{QStringLiteral("d"), cb->currentData()}, {QStringLiteral("t"), cb->currentText()}};
+        // The text in English: the choice is still the same one after a language change.
+        const QVariant english = cb->currentData(kEnglishRole);
+        return QVariantMap{{QStringLiteral("d"), cb->currentData()},
+                           {QStringLiteral("t"), english.isValid() ? english.toString() : cb->currentText()}};
     }
     if (auto* lw = qobject_cast<QListWidget*>(w)) {
         const QListWidgetItem* it = lw->currentItem();
         if (!it)
             return {};
-        return QVariantMap{{QStringLiteral("d"), it->data(Qt::UserRole).toString()}, {QStringLiteral("t"), it->text()}};
+        return QVariantMap{{QStringLiteral("d"), it->data(Qt::UserRole).toString()},
+                           {QStringLiteral("t"), EconPanelBase::english_text(it)}};
     }
     if (auto* dt = qobject_cast<QDateTimeEdit*>(w))
         return dt->dateTime().toString(Qt::ISODate);
@@ -237,6 +273,8 @@ bool apply_input(QWidget* w, const QVariant& v) {
         const QString t = m.value(QStringLiteral("t")).toString();
         int idx = usable_item_data(d) ? cb->findData(d) : -1;
         if (idx < 0 && !t.isEmpty())
+            idx = cb->findData(t, kEnglishRole);
+        if (idx < 0 && !t.isEmpty())
             idx = cb->findText(t);
         if (idx >= 0) {
             cb->setCurrentIndex(idx);
@@ -254,7 +292,8 @@ bool apply_input(QWidget* w, const QVariant& v) {
         const QString t = m.value(QStringLiteral("t")).toString();
         for (int i = 0; i < lw->count(); ++i) {
             QListWidgetItem* it = lw->item(i);
-            const bool hit = d.isEmpty() ? it->text() == t : it->data(Qt::UserRole).toString() == d;
+            const bool hit =
+                d.isEmpty() ? EconPanelBase::english_text(it) == t : it->data(Qt::UserRole).toString() == d;
             if (hit) {
                 lw->setCurrentItem(it);
                 lw->scrollToItem(it);
@@ -326,6 +365,12 @@ Failure classify_failure(const QString& raw_in) {
     f.message = plain;
     if (raw.size() > plain.size() + 2)
         f.technical = raw.left(4000);
+    // The text of an HTTP library in plain words, which say more than the panel can guess from it below.
+    const services::datasources::SourceError library = services::datasources::explain_library_error(plain);
+    if (library.code != services::datasources::ErrorCode::None) {
+        f.message = library.message;
+        f.technical = raw.left(4000);
+    }
 
     static const QRegularExpression kEnvKey(
         QStringLiteral("\\b([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_(?:API_KEY|APP_TOKEN|TOKEN|KEY))\\b"));
@@ -378,6 +423,16 @@ Failure classify_failure(const QString& raw_in) {
     else if (low.startsWith(QLatin1String("no data")) || low.contains(QLatin1String("no observations")) ||
              low.contains(QLatin1String("no records")) || low.contains(QLatin1String("returned no data")))
         f.kind = FailKind::NoData;
+    else if (library.code == services::datasources::ErrorCode::UpstreamDown)
+        f.kind = FailKind::UpstreamDown;
+    else if (library.code == services::datasources::ErrorCode::RateLimited)
+        f.kind = FailKind::RateLimited;
+    else if (library.code == services::datasources::ErrorCode::AuthFailed)
+        f.kind = FailKind::AuthFailed;
+    else if (library.code == services::datasources::ErrorCode::NoData)
+        f.kind = FailKind::NoData;
+    else if (library.code == services::datasources::ErrorCode::BadArgs)
+        f.kind = FailKind::BadArgs;
     return f;
 }
 
@@ -397,61 +452,112 @@ QString EconPanelBase::panel_style() const {
                // objectName "econCtrlLabel" and inherit the look from this container
                // stylesheet (parsed once) instead of an inline setStyleSheet per label.
                // %9 is TEXT_SECONDARY — the toolbar is a raised surface, too dark for TEXT_TERTIARY.
-               "QLabel#econCtrlLabel { color:%9; font-size:" + fincept::ui::fonts::px(-5) + "px; font-weight:700;"
+               "QLabel#econCtrlLabel { color:%9; font-size:" + fincept::ui::fonts::px(-5) +
+               "px; font-weight:700;"
                "  background:transparent; }"
-               "QLabel#econCreditHint { color:%9; font-size:" + fincept::ui::fonts::px(-5) + "px; background:transparent; }"
+               "QLabel#econCreditHint { color:%9; font-size:" +
+               fincept::ui::fonts::px(-5) +
+               "px; background:transparent; }"
                "#econToolbar { background:%5; border-bottom:1px solid %6; }"
                "QScrollArea#econCtrlScroll, QWidget#econCtrlHost { background:transparent; border:none; }"
-               "QLabel#econAsOf { color:%9; font-size:" + fincept::ui::fonts::px(-5) + "px; background:transparent; }"
-               "QLabel[econTone=\"ok\"] { color:%19; font-size:" + fincept::ui::fonts::px(-5) + "px; background:transparent; }"
-               "QLabel[econTone=\"warn\"] { color:%17; font-size:" + fincept::ui::fonts::px(-5) + "px; background:transparent; }"
+               "QLabel#econAsOf { color:%9; font-size:" +
+               fincept::ui::fonts::px(-5) +
+               "px; background:transparent; }"
+               "QLabel[econTone=\"ok\"] { color:%19; font-size:" +
+               fincept::ui::fonts::px(-5) +
+               "px; background:transparent; }"
+               "QLabel[econTone=\"warn\"] { color:%17; font-size:" +
+               fincept::ui::fonts::px(-5) +
+               "px; background:transparent; }"
                "#econFetchBtn { background:%1; color:%4; border:none;"
-               "  font-size:" + fincept::ui::fonts::px(-4) + "px; font-weight:700; padding:4px 14px; }"
+               "  font-size:" +
+               fincept::ui::fonts::px(-4) +
+               "px; font-weight:700; padding:4px 14px; }"
                "#econFetchBtn:hover { background:%2; }"
                "#econFetchBtn:disabled { background:%12; color:%8; border:1px solid %6; }"
                "#econCsvBtn { background:transparent; color:%9; border:1px solid %6;"
-               "  font-size:" + fincept::ui::fonts::px(-4) + "px; font-weight:700; padding:4px 10px; }"
+               "  font-size:" +
+               fincept::ui::fonts::px(-4) +
+               "px; font-weight:700; padding:4px 10px; }"
                "#econCsvBtn:hover { color:%10; background:%11; }"
                "#econRetryBtn { background:transparent; color:%1; border:1px solid %1;"
-               "  font-size:" + fincept::ui::fonts::px(-4) + "px; font-weight:700; padding:4px 16px; }"
+               "  font-size:" +
+               fincept::ui::fonts::px(-4) +
+               "px; font-weight:700; padding:4px 16px; }"
                "#econRetryBtn:hover { background:%3; }"
                "#econActionBtn { background:%1; color:%4; border:none;"
-               "  font-size:" + fincept::ui::fonts::px(-4) + "px; font-weight:700; padding:4px 16px; }"
+               "  font-size:" +
+               fincept::ui::fonts::px(-4) +
+               "px; font-weight:700; padding:4px 16px; }"
                "#econActionBtn:hover { background:%2; }"
                "QComboBox, QSpinBox, QDateEdit, QLineEdit {"
                "  background:%7; color:%10; border:1px solid %6;"
-               "  font-size:" + fincept::ui::fonts::px(-3) + "px; padding:2px 6px; }"
+               "  font-size:" +
+               fincept::ui::fonts::px(-3) +
+               "px; padding:2px 6px; }"
                "QComboBox::drop-down, QDateEdit::drop-down { border:none; }"
                "QComboBox QAbstractItemView { background:%5; color:%10;"
                "  border:1px solid %6; }"
-               "QCheckBox { color:%9; font-size:" + fincept::ui::fonts::px(-4) + "px; background:transparent; }"
+               "QCheckBox { color:%9; font-size:" +
+               fincept::ui::fonts::px(-4) +
+               "px; background:transparent; }"
                // QTableView rules also reach the QTableWidgets of panel pages (a subclass).
                "QTableView { background:%7; color:%10; border:none;"
-               "  gridline-color:%6; font-size:" + fincept::ui::fonts::px(-3) + "px; alternate-background-color:%12; }"
+               "  gridline-color:%6; font-size:" +
+               fincept::ui::fonts::px(-3) +
+               "px; alternate-background-color:%12; }"
                "QTableView::item { padding:5px 8px; border-bottom:1px solid %6; }"
                "QTableView::item:selected { background:%3; color:%1; }"
                "QHeaderView::section { background:%5; color:%9; border:none;"
                "  border-bottom:2px solid %6; border-right:1px solid %6;"
-               "  padding:5px 8px; font-size:" + fincept::ui::fonts::px(-4) + "px; font-weight:700; letter-spacing:0.5px; }"
+               "  padding:5px 8px; font-size:" +
+               fincept::ui::fonts::px(-4) +
+               "px; font-weight:700; letter-spacing:0.5px; }"
                "#econCardsRow  { background:%7; border-bottom:1px solid %6; }"
                "#econTitleBar  { background:%12; border-bottom:1px solid %6; }"
                "#econStatCard { background:%12; border:1px solid %6; }"
                "#econStatCard:hover { border-color:%13; }"
-               "#econStatLabel { color:%9; font-size:" + fincept::ui::fonts::px(-6) + "px; font-weight:700;"
+               "#econStatLabel { color:%9; font-size:" +
+               fincept::ui::fonts::px(-6) +
+               "px; font-weight:700;"
                "  letter-spacing:1px; background:transparent; }"
-               "#econStatVal  { color:%1;  font-size:" + fincept::ui::fonts::px(1) + "px; font-weight:700; background:transparent; }"
-               "#econStatPos  { color:%16; font-size:" + fincept::ui::fonts::px(1) + "px; font-weight:700; background:transparent; }"
-               "#econStatNeg  { color:%15; font-size:" + fincept::ui::fonts::px(1) + "px; font-weight:700; background:transparent; }"
-               "#econStatSub  { color:%14; font-size:" + fincept::ui::fonts::px(-5) + "px;  background:transparent; }"
+               "#econStatVal  { color:%1;  font-size:" +
+               fincept::ui::fonts::px(1) +
+               "px; font-weight:700; background:transparent; }"
+               "#econStatPos  { color:%16; font-size:" +
+               fincept::ui::fonts::px(1) +
+               "px; font-weight:700; background:transparent; }"
+               "#econStatNeg  { color:%15; font-size:" +
+               fincept::ui::fonts::px(1) +
+               "px; font-weight:700; background:transparent; }"
+               "#econStatSub  { color:%14; font-size:" +
+               fincept::ui::fonts::px(-5) +
+               "px;  background:transparent; }"
+               "#econStatSub[econTone=\"warn\"] { color:%17; }"
                "#econEmptyPage { background:%7; }"
-               "#econEmptyMsg   { color:%9;  font-size:" + fincept::ui::fonts::px(-1) + "px; background:transparent; }"
-               "#econLoadingMsg { color:%1;  font-size:" + fincept::ui::fonts::px(-1) + "px; background:transparent; }"
-               "#econErrMsg     { color:%18; font-size:" + fincept::ui::fonts::px(-2) + "px; background:transparent; }"
-               "#econTitleLbl { color:%10; font-size:" + fincept::ui::fonts::px(-3) + "px; font-weight:700;"
+               "#econEmptyMsg   { color:%9;  font-size:" +
+               fincept::ui::fonts::px(-1) +
+               "px; background:transparent; }"
+               "#econLoadingMsg { color:%1;  font-size:" +
+               fincept::ui::fonts::px(-1) +
+               "px; background:transparent; }"
+               "#econErrMsg     { color:%18; font-size:" +
+               fincept::ui::fonts::px(-2) +
+               "px; background:transparent; }"
+               "#econTitleLbl { color:%10; font-size:" +
+               fincept::ui::fonts::px(-3) +
+               "px; font-weight:700;"
                "  background:transparent; }"
-               "#econRowCount { color:%14; font-size:" + fincept::ui::fonts::px(-5) + "px; background:transparent; }"
-               "#econMetaLbl  { color:%14; font-size:" + fincept::ui::fonts::px(-5) + "px; background:transparent; }"
-               "#econBannerLbl { color:%17; font-size:" + fincept::ui::fonts::px(-4) + "px; font-weight:700; background:transparent; }"
+               "#econRowCount { color:%14; font-size:" +
+               fincept::ui::fonts::px(-5) +
+               "px; background:transparent; }"
+               "#econMetaLbl  { color:%14; font-size:" +
+               fincept::ui::fonts::px(-5) +
+               "px; background:transparent; }"
+               "#econBannerLbl, #econStoppedLbl { color:%17; font-size:" +
+               fincept::ui::fonts::px(-4) +
+               "px; font-weight:700;"
+               "  background:transparent; }"
                "#econResultsSplit::handle { background:%6; }"
                "QScrollBar:vertical { background:%7; width:5px; }"
                "QScrollBar::handle:vertical { background:%6; min-height:20px; }"
@@ -459,25 +565,25 @@ QString EconPanelBase::panel_style() const {
                "QScrollBar:horizontal { background:%7; height:5px; }"
                "QScrollBar::handle:horizontal { background:%6; min-width:20px; }"
                "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width:0; }")
-        .arg(accent.name())                     // %1: source accent
-        .arg(alpha(accent, 0.75))               // %2: accent fill, hovered
-        .arg(tint(accent, 0.12))                // %3: accent wash (selection, hover)
-        .arg(contrast_text_on(accent).name())   // %4: text on an accent fill
-        .arg(BG_RAISED())      // %5
-        .arg(BORDER_DIM())     // %6
-        .arg(BG_BASE())        // %7
-        .arg(TEXT_TERTIARY())  // %8
-        .arg(TEXT_SECONDARY()) // %9
-        .arg(TEXT_PRIMARY())   // %10
-        .arg(BG_HOVER())       // %11
-        .arg(BG_SURFACE())     // %12
-        .arg(BORDER_BRIGHT())  // %13
-        .arg(TEXT_TERTIARY())  // %14
-        .arg(NEGATIVE())       // %15
-        .arg(POSITIVE())       // %16
-        .arg(WARNING())        // %17
-        .arg(DANGER())         // %18
-        .arg(SUCCESS());       // %19
+        .arg(accent.name())                   // %1: source accent
+        .arg(alpha(accent, 0.75))             // %2: accent fill, hovered
+        .arg(tint(accent, 0.12))              // %3: accent wash (selection, hover)
+        .arg(contrast_text_on(accent).name()) // %4: text on an accent fill
+        .arg(BG_RAISED())                     // %5
+        .arg(BORDER_DIM())                    // %6
+        .arg(BG_BASE())                       // %7
+        .arg(TEXT_TERTIARY())                 // %8
+        .arg(TEXT_SECONDARY())                // %9
+        .arg(TEXT_PRIMARY())                  // %10
+        .arg(BG_HOVER())                      // %11
+        .arg(BG_SURFACE())                    // %12
+        .arg(BORDER_BRIGHT())                 // %13
+        .arg(TEXT_TERTIARY())                 // %14
+        .arg(NEGATIVE())                      // %15
+        .arg(POSITIVE())                      // %16
+        .arg(WARNING())                       // %17
+        .arg(DANGER())                        // %18
+        .arg(SUCCESS());                      // %19
 }
 
 // ── Reusable token-based style helpers ────────────────────────────────────────
@@ -555,6 +661,53 @@ QString EconPanelBase::format_number(double v) {
     if (a >= 1e4)
         return kLoc.toString(v, 'f', v == std::floor(v) ? 0 : 1);
     return QString::number(v, 'g', 6);
+}
+
+QString EconPanelBase::shown_text(const QString& english) {
+    if (english.isEmpty())
+        return english;
+    if (const QString whole = i18n::catalog_text(english); whole != english)
+        return whole;
+    // The codes stay: "USD per 1 EUR", "GBP/USD Spot Rate"
+    static const QRegularExpression kPer(QStringLiteral("^([A-Z]{3}) per (1 )?([A-Z]{3})$"));
+    static const QRegularExpression kPair(QStringLiteral("^([A-Z]{3}/[A-Z]{3}) ([A-Z][a-z].*)$"));
+    if (const auto m = kPer.match(english); m.hasMatch())
+        return tr("%1 per %2", "the price of a currency: USD per 1 EUR")
+            .arg(m.captured(1), m.captured(2) + m.captured(3));
+    if (const auto m = kPair.match(english); m.hasMatch())
+        return m.captured(1) + QLatin1Char(' ') + shown_text(m.captured(2));
+    for (const QString& sep : {QStringLiteral(" — "), QStringLiteral(": "), QStringLiteral(" – ")}) {
+        if (const qsizetype at = english.indexOf(sep); at > 0)
+            return shown_text(english.left(at)) + sep + shown_text(english.mid(at + sep.size()));
+    }
+    // "Bank Rate (%)", "Fixed Investment  [Billions $]"
+    for (const auto& [open, close] :
+         {std::pair{QStringLiteral("  ["), QLatin1Char(']')}, std::pair{QStringLiteral(" ("), QLatin1Char(')')}}) {
+        if (const qsizetype at = english.lastIndexOf(open); at > 0 && english.endsWith(close)) {
+            const qsizetype from = at + open.size();
+            return shown_text(english.left(at)) + open + shown_text(english.mid(from, english.size() - from - 1)) +
+                   close;
+        }
+    }
+    return english;
+}
+
+void EconPanelBase::add_choice(QComboBox* combo, const QString& english, const QVariant& data) {
+    combo->addItem(shown_text(english), data);
+    combo->setItemData(combo->count() - 1, english, econ_pbd::kEnglishRole);
+}
+
+QListWidgetItem* EconPanelBase::add_choice(QListWidget* list, const QString& english, const QVariant& data) {
+    auto* item = new QListWidgetItem(shown_text(english), list);
+    item->setData(Qt::UserRole, data);
+    item->setData(econ_pbd::kEnglishRole, english);
+    item->setToolTip(item->text()); // the side bars are narrow
+    return item;
+}
+
+QString EconPanelBase::english_text(const QListWidgetItem* item) {
+    const QVariant english = item->data(econ_pbd::kEnglishRole);
+    return english.isValid() ? english.toString() : item->text();
 }
 
 QThreadPool* EconPanelBase::worker_pool() {
@@ -761,6 +914,11 @@ void EconPanelBase::build_base_ui(QWidget* container) {
     banner_lbl_->setWordWrap(true);
     banner_lbl_->hide();
     tbvl->addWidget(banner_lbl_);
+    stopped_lbl_ = new QLabel(title_bar_);
+    stopped_lbl_->setObjectName("econStoppedLbl");
+    stopped_lbl_->setWordWrap(true);
+    stopped_lbl_->hide();
+    tbvl->addWidget(stopped_lbl_);
     rvl->addWidget(title_bar_);
 
     // Content stack: 0 = chart + table + pager, >= 1 = subclass pages.
@@ -776,6 +934,7 @@ void EconPanelBase::build_base_ui(QWidget* container) {
     table_ = new QTableView(table_page);
     model_ = new econ_table::EconPageModel(table_);
     model_->set_number_text([](double v, bool groupable) { return econ_pbd::number_cell(v, groupable); });
+    model_->set_shown_text(&EconPanelBase::shown_text);
     model_->set_colors(ui::colors::legible_color(QColor(color_)), QColor(ui::colors::POSITIVE()),
                        QColor(ui::colors::NEGATIVE()));
     table_->setModel(model_);
@@ -839,7 +998,11 @@ void EconPanelBase::build_base_ui(QWidget* container) {
     connect(pager_, &ui::PaginationBar::page_changed, this, [this]() { render_page(); });
     tpl->addWidget(pager_);
 
-    stack_->addWidget(table_page); // index 0
+    // Index 0: the chart and table, and beside them the same series in context.
+    insight_ = new SeriesInsightView(table_page, stack_);
+    stack_->addWidget(insight_);
+    connect(insight_, &SeriesInsightView::page_changed, this, [this]() { apply_stats_visibility(); });
+    connect(stack_, &QStackedWidget::currentChanged, this, [this]() { apply_stats_visibility(); });
     rvl->addWidget(stack_, 1);
 
     pane_->set_content(results);
@@ -924,7 +1087,7 @@ void EconPanelBase::configure_pane() {
     pane_->set_status_label(asof_lbl_);
     pane_->skeleton()->set_shape(pol.shape);
     const QString src = default_source();
-    pane_->set_loading_text(tr("Loading from %1…").arg(src.isEmpty() ? source_id_ : src));
+    pane_->set_loading_text(tr("Loading from %1…").arg(src.isEmpty() ? source_id_ : shown_text(src)));
     pane_->set_timeout(pol.timeout_s);
     pane_->set_auto_delay(250); // users flick through the source badges
     connect(pane_, &ui::AutoLoadPane::notice_action, this, &EconPanelBase::run_query);
@@ -1368,6 +1531,17 @@ void EconPanelBase::show_table() {
     }
 }
 
+int EconPanelBase::add_insight_page(const QString& name, QWidget* page,
+                                    std::function<bool(const QJsonArray& rows)> feed) {
+    const int number = insight_->add_page(name, page);
+    insight_feeds_.append({number, std::move(feed)});
+    return number;
+}
+
+void EconPanelBase::name_insight_page(int page, const QString& name) {
+    insight_->set_page_name(page, name);
+}
+
 int EconPanelBase::add_content_page(QWidget* page) {
     if (!stack_ || !page)
         return -1;
@@ -1485,8 +1659,21 @@ void EconPanelBase::set_stats_visible(bool visible) {
 }
 
 void EconPanelBase::apply_stats_visibility() {
+    const bool shown = stats_allowed_ && analysis_ && analysis_->stats.applicable;
+    const bool insight_page =
+        insight_ && stack_->currentWidget() == insight_ && insight_->page() != SeriesInsightView::kResult;
     if (cards_row_)
-        cards_row_->setVisible(stats_allowed_ && analysis_ && analysis_->stats.applicable);
+        cards_row_->setVisible(shown && !insight_page); // those pages have tiles of their own
+    if (stopped_lbl_)
+        stopped_lbl_->setVisible(shown && analysis_->stats.stopped);
+}
+
+QString EconPanelBase::value_name() const {
+    const QString label = meta_.value_label.trimmed();
+    if (!label.isEmpty() || !analysis_)
+        return shown_text(label);
+    const QString column = analysis_->stats.column;
+    return econ_table::value_keys().contains(column) ? QString() : shown_text(column);
 }
 
 void EconPanelBase::set_series_meta(const SeriesMeta& meta) {
@@ -1524,14 +1711,21 @@ void EconPanelBase::display(const QJsonArray& rows, const QString& title, const 
                      {QStringLiteral("last_updated"), m.last_updated},
                      {QStringLiteral("note"), m.note},
                      {QStringLiteral("percent"), m.percent},
-                     {QStringLiteral("value_column"), m.value_column}};
+                     {QStringLiteral("value_column"), m.value_column},
+                     {QStringLiteral("value_label"), m.value_label},
+                     {QStringLiteral("chart_columns"), QJsonArray::fromStringList(m.chart_columns)},
+                     {QStringLiteral("mixed_units"), m.mixed_units}};
     if (m.stats_cutoff.isValid())
         meta.insert(QStringLiteral("stats_cutoff"), m.stats_cutoff.toString(Qt::ISODate));
+    if (m.requested_to.isValid())
+        meta.insert(QStringLiteral("requested_to"), m.requested_to.toString(Qt::ISODate));
     QJsonObject table{{QStringLiteral("rows"), rows},
                       {QStringLiteral("title"), title},
                       {QStringLiteral("order"), QJsonArray::fromStringList(column_order)},
                       {QStringLiteral("keep"), keep_row_order},
                       {QStringLiteral("meta"), meta}};
+    if (!m.history.isEmpty())
+        table.insert(QStringLiteral("history"), m.history);
     if (retrieved_at_.isValid()) {
         table.insert(QStringLiteral("fetched"), retrieved_at_.toString(Qt::ISODate));
         table.insert(QStringLiteral("cached"), retrieved_from_cache_);
@@ -1566,7 +1760,7 @@ void EconPanelBase::begin_table(const QJsonObject& t) {
         // this title. (A query's own result keeps the previous one dimmed until it is ready.)
         title_ = t.value(QStringLiteral("title")).toString();
         if (title_lbl_)
-            title_lbl_->setText(title_);
+            title_lbl_->setText(shown_text(title_));
         if (row_count_)
             row_count_->setText(tr("%n record(s)", "", static_cast<int>(t.value(QStringLiteral("rows")).toArray().size())));
         analysis_.reset();
@@ -1579,6 +1773,12 @@ void EconPanelBase::begin_table(const QJsonObject& t) {
             chart_->hide();
         }
         chart_series_.clear();
+        if (insight_) {
+            insight_->set_series({});
+            for (const auto& feed : std::as_const(insight_feeds_))
+                insight_->set_page_available(feed.first, false);
+            insight_->set_page_available(compare_page_, false);
+        }
         apply_stats_visibility();
         if (meta_lbl_)
             meta_lbl_->hide();
@@ -1596,11 +1796,16 @@ void EconPanelBase::start_table_analysis(const QJsonObject& table, quint64 live_
         pending_table_drawn_ = false;
     }
     QPointer<EconPanelBase> self(this);
-    (void)QtConcurrent::run(worker_pool(), [table]() {
-        return std::make_shared<const econ_table::Analysis>(econ_table::analyse(table));
-    }).then(this, [self, gen, live_run](std::shared_ptr<const econ_table::Analysis> a) {
+    using Shown = std::pair<std::shared_ptr<const econ_table::Analysis>, std::shared_ptr<const econ_table::Comparable>>;
+    (void)QtConcurrent::run(worker_pool(), [table]() -> Shown {
+        auto a = std::make_shared<const econ_table::Analysis>(econ_table::analyse(table));
+        auto c = std::make_shared<const econ_table::Comparable>(
+            econ_table::comparable(table, *a, &econ_pbd::country_of_code));
+        return {std::move(a), std::move(c)};
+    }).then(this, [self, gen, live_run](const Shown& shown) {
         if (!self)
             return;
+        const auto& a = shown.first;
         EconPanelBase* p = self.data();
         const bool latest = gen == p->table_gen_;
         if (live_run) {
@@ -1612,6 +1817,7 @@ void EconPanelBase::start_table_analysis(const QJsonObject& table, quint64 live_
             p->live_table_pending_ = false;
             if (latest) {
                 p->apply_table(a);
+                p->apply_comparable(shown.second);
                 p->pending_table_drawn_ = true;
                 p->pending_.insert(QStringLiteral("bytes"), static_cast<double>(a->approx_bytes));
             }
@@ -1621,9 +1827,36 @@ void EconPanelBase::start_table_analysis(const QJsonObject& table, quint64 live_
             p->queue_delivery();
             return;
         }
-        if (latest)
+        if (latest) {
             p->apply_table(a);
+            p->apply_comparable(shown.second);
+        }
     });
+}
+
+void EconPanelBase::apply_comparable(const std::shared_ptr<const econ_table::Comparable>& comparable) {
+    const bool on = !comparable->series.isEmpty();
+    if (on && !compare_) {
+        compare_ = new PeerComparisonPanel(insight_);
+        compare_page_ = insight_->add_page(tr("COMPARE"), compare_);
+    }
+    if (on) {
+        // The user's own country is the one to start with.
+        const QString iso2 = core::market::data_country();
+        const QString iso3 = core::market::data_country_iso3();
+        const QString name = core::market::data_country_name();
+        int home = -1;
+        for (int i = 0; i < comparable->ids.size() && home < 0 && comparable->countries; ++i) {
+            if (services::country_groups::is_country(comparable->ids.at(i), iso2, iso3, name))
+                home = i;
+        }
+        services::analytics::PeerList peers = *comparable;
+        for (auto& s : peers.series)
+            s.name = shown_text(s.name);
+        peers.unit = shown_text(peers.unit);
+        compare_->set_peers(peers, home);
+    }
+    insight_->set_page_available(compare_page_, on);
 }
 
 void EconPanelBase::apply_table(const std::shared_ptr<const econ_table::Analysis>& a) {
@@ -1638,7 +1871,11 @@ void EconPanelBase::apply_table(const std::shared_ptr<const econ_table::Analysis
     meta_.note = m.note;
     meta_.percent = m.percent;
     meta_.value_column = m.value_column;
+    meta_.value_label = m.value_label;
     meta_.stats_cutoff = m.stats_cutoff;
+    meta_.requested_to = m.requested_to;
+    meta_.chart_columns = m.chart_columns;
+    meta_.mixed_units = m.mixed_units;
     title_ = a->title;
 
     sort_column_ = a->sort_column;
@@ -1651,7 +1888,15 @@ void EconPanelBase::apply_table(const std::shared_ptr<const econ_table::Analysis
     render_page();
 
     if (title_lbl_)
-        title_lbl_->setText(title_);
+        title_lbl_->setText(shown_text(title_));
+    QVector<services::analytics::ContextSeries> series = econ_table::context_series(*a);
+    for (auto& s : series) {
+        s.name = shown_text(s.name);
+        s.unit = shown_text(s.unit);
+    }
+    insight_->set_series(series);
+    for (const auto& feed : std::as_const(insight_feeds_))
+        insight_->set_page_available(feed.first, feed.second(a->rows));
     apply_stats();
     apply_chart();
     if (row_count_)
@@ -1718,9 +1963,13 @@ void EconPanelBase::apply_stats() {
             l->clear();
     if (stat_change_lbl_)
         stat_change_lbl_->setText(tr("CHG vs PREV"));
+    if (stat_latest_lbl_)
+        stat_latest_lbl_->setText(tr("LATEST"));
+    if (cards_row_)
+        cards_row_->setToolTip({});
     if (yoy_card_)
         yoy_card_->hide();
-    freq_label_ = meta_.frequency.trimmed();
+    freq_label_ = shown_text(meta_.frequency.trimmed());
     if (!analysis_) {
         if (stat_count_)
             stat_count_->setText(QStringLiteral("—"));
@@ -1739,18 +1988,34 @@ void EconPanelBase::apply_stats() {
     const QString suffix = st.pct ? QStringLiteral("%") : (st.bp ? tr(" bp") : QString());
     auto fmt = [&suffix](double v) { return EconPanelBase::format_number(v) + suffix; };
 
+    // Cards over one column of several say which one: "LATEST" alone passes for whatever the title
+    // promises.
+    if (const QString name = value_name(); !name.isEmpty()) {
+        constexpr int kMaxName = 48;
+        const QString shown = name.size() > kMaxName ? name.left(kMaxName - 1) + QStringLiteral("…") : name;
+        if (stat_latest_lbl_)
+            stat_latest_lbl_->setText(tr("LATEST · %1").arg(shown));
+        if (cards_row_)
+            cards_row_->setToolTip(tr("These figures describe: %1").arg(name));
+    }
     if (stat_latest_)
         stat_latest_->setText(fmt(st.latest));
     if (stat_latest_sub_)
         stat_latest_sub_->setText(tr("as of %1").arg(st.latest_label));
-    const QString tag = econ_pbd::change_tag(st.gran);
+    set_label_tone(stat_latest_sub_, st.stopped ? "warn" : "");
+    if (stopped_lbl_)
+        stopped_lbl_->setText(st.stopped ? tr("The latest observation is %1. Newer figures would normally be out by "
+                                              "now: the series may have ended or been replaced.")
+                                               .arg(st.latest_label)
+                                         : QString());
+    // "MoM" is a promise: with a month missing in between, the sub-line alone says against what.
+    const QString tag = st.prev_adjacent ? econ_pbd::change_tag(st.gran) : QString();
     if (stat_change_lbl_)
         stat_change_lbl_->setText(tag.isEmpty() ? tr("CHG vs PREV") : tr("CHG %1").arg(tag));
     if (st.has_prev)
-        econ_pbd::set_change(stat_change_, stat_change_sub_, st.latest, st.prev, st.pct, st.bp,
-                             tr("vs %1").arg(st.prev_label));
+        econ_pbd::set_change(stat_change_, stat_change_sub_, st.latest, st.prev, st, tr("vs %1").arg(st.prev_label));
     if (st.has_yoy) {
-        econ_pbd::set_change(stat_yoy_, stat_yoy_sub_, st.latest, st.yoy, st.pct, st.bp, tr("vs %1").arg(st.yoy_label));
+        econ_pbd::set_change(stat_yoy_, stat_yoy_sub_, st.latest, st.yoy, st, tr("vs %1").arg(st.yoy_label));
         if (yoy_card_)
             yoy_card_->show();
     }
@@ -1788,7 +2053,7 @@ void EconPanelBase::apply_chart() {
     for (int i = 0; i < a.lines.size(); ++i) {
         const econ_table::Line& line = a.lines[i];
         ui::TimeSeriesChart::SeriesSpec spec;
-        spec.name = line.name;
+        spec.name = shown_text(line.name);
         spec.id = line.name;
         // Thinned to the pixel width (min / max per pixel column, extremes kept); a zoom re-thins.
         spec.points = econ_table::decimate(line.points, line.points.first().x(), line.points.last().x(), px);
@@ -1808,8 +2073,14 @@ void EconPanelBase::apply_chart() {
     chart_->set_show_legend(!single);
     // Unrelated scales side by side: offer the =100 / % rebasing chips.
     chart_->set_show_mode_buttons(!single);
-    const QString units = meta_.units.trimmed();
-    chart_->set_title((single && units.isEmpty() ? a.lines.first().name : units).toUpper());
+    // One line of a table with several columns is named, not only its unit.
+    const QString units = shown_text(meta_.units.trimmed());
+    const QString name = single && a.lines.first().name == a.stats.column ? value_name() : QString();
+    chart_->set_title((single && units.isEmpty() && name.isEmpty() ? shown_text(a.lines.first().name)
+                       : name.isEmpty()                            ? units
+                       : units.isEmpty()                           ? name
+                                                                   : name + QStringLiteral(" · ") + units)
+                          .toUpper());
     chart_->set_export_name(source_id_ + QLatin1Char('_') + (title_.isEmpty() ? QStringLiteral("series") : title_));
 
     // Range presets that suit the spacing of the observations.
@@ -1909,14 +2180,14 @@ void EconPanelBase::refresh_provenance() {
     const econ_table::Stats* st = analysis_ ? &analysis_->stats : nullptr;
     QStringList parts;
     if (!meta_.units.trimmed().isEmpty())
-        parts << tr("Units: %1").arg(meta_.units.trimmed());
+        parts << tr("Units: %1").arg(shown_text(meta_.units.trimmed()));
     if (!freq_label_.isEmpty())
         parts << freq_label_;
     if (!meta_.seasonal_adj.trimmed().isEmpty())
-        parts << meta_.seasonal_adj.trimmed();
+        parts << shown_text(meta_.seasonal_adj.trimmed());
     const QString src = meta_.source.trimmed().isEmpty() ? default_source() : meta_.source.trimmed();
     if (!src.isEmpty())
-        parts << tr("Source: %1").arg(src);
+        parts << tr("Source: %1").arg(shown_text(src));
     if (st && st->applicable && !st->latest_label.isEmpty())
         parts << tr("Latest obs: %1").arg(st->latest_label);
     if (!meta_.last_updated.trimmed().isEmpty())
@@ -1925,13 +2196,14 @@ void EconPanelBase::refresh_provenance() {
         const QString when = retrieved_at_.toLocalTime().toString(QStringLiteral("yyyy-MM-dd HH:mm"));
         parts << (retrieved_from_cache_ ? tr("Retrieved %1 (cached)").arg(when) : tr("Retrieved %1").arg(when));
     }
-    if (st && st->applicable && stats_allowed_ && !st->column.isEmpty() &&
-        !econ_table::value_keys().contains(st->column))
-        parts << tr("Cards: %1").arg(st->column);
+    if (st && st->applicable && stats_allowed_ && !value_name().isEmpty())
+        parts << tr("Cards: %1").arg(value_name());
     if (st && st->applicable && st->excluded > 0)
         parts << tr("%n projected period(s) kept out of the cards", "", st->excluded);
+    if (st && st->applicable && st->ahead > 0)
+        parts << tr("%n period(s) dated after today kept out of the cards", "", st->ahead);
     if (!meta_.note.trimmed().isEmpty())
-        parts << meta_.note.trimmed();
+        parts << shown_text(meta_.note.trimmed());
     const QString text = parts.join(QStringLiteral("  ·  "));
     meta_lbl_->setText(text);
     meta_lbl_->setToolTip(text);
@@ -1959,7 +2231,8 @@ void EconPanelBase::export_csv() {
               QString::number(analysis_->rows.size()) + QLatin1Char('\n');
     header += QStringLiteral("# title=") + title_ + QLatin1Char('\n');
     if (!meta_.units.isEmpty() || !freq_label_.isEmpty() || !meta_.seasonal_adj.isEmpty())
-        header += QStringLiteral("# units=") + meta_.units + QStringLiteral("  frequency=") + freq_label_ +
+        header += QStringLiteral("# units=") + meta_.units + QStringLiteral("  frequency=") +
+                  (meta_.frequency.isEmpty() ? freq_label_ : meta_.frequency) +
                   QStringLiteral("  seasonal_adjustment=") + meta_.seasonal_adj + QLatin1Char('\n');
     if (retrieved_at_.isValid())
         header += QStringLiteral("# retrieved=") + retrieved_at_.toString(Qt::ISODate) +
@@ -2134,7 +2407,8 @@ void EconPanelBase::filter_list(QListWidget* list, const QString& text) {
         return;
     for (int i = 0; i < list->count(); ++i) {
         auto* item = list->item(i);
-        item->setHidden(!item->text().contains(text, Qt::CaseInsensitive));
+        item->setHidden(!item->text().contains(text, Qt::CaseInsensitive) &&
+                        !english_text(item).contains(text, Qt::CaseInsensitive));
     }
 }
 
@@ -2147,6 +2421,28 @@ void EconPanelBase::changeEvent(QEvent* event) {
 }
 
 void EconPanelBase::retranslateUi() {
+    if (compare_)
+        insight_->set_page_name(compare_page_, tr("COMPARE"));
+    // Entries of the selectors that show a text of the panel's tables (add_choice)
+    const QList<QComboBox*> combos = findChildren<QComboBox*>();
+    for (QComboBox* combo : combos) {
+        for (int i = 0; i < combo->count(); ++i)
+            if (const QVariant english = combo->itemData(i, econ_pbd::kEnglishRole); english.isValid())
+                combo->setItemText(i, shown_text(english.toString()));
+    }
+    const QList<QListWidget*> lists = findChildren<QListWidget*>();
+    for (QListWidget* list : lists) {
+        for (int i = 0; i < list->count(); ++i) {
+            QListWidgetItem* item = list->item(i);
+            const QVariant english = item->data(econ_pbd::kEnglishRole);
+            if (!english.isValid())
+                continue;
+            const bool same_tip = item->toolTip() == item->text();
+            item->setText(shown_text(english.toString()));
+            if (same_tip)
+                item->setToolTip(item->text());
+        }
+    }
     // Toolbar buttons
     if (fetch_btn_)
         fetch_btn_->setText(tr("FETCH"));
@@ -2159,8 +2455,8 @@ void EconPanelBase::retranslateUi() {
     if (export_act_)
         export_act_->setText(tr("Export CSV…"));
 
-    // Stat-card titles
-    if (stat_latest_lbl_)
+    // Stat-card titles (LATEST: apply_stats() below)
+    if (stat_latest_lbl_ && !analysis_)
         stat_latest_lbl_->setText(tr("LATEST"));
     if (stat_yoy_lbl_)
         stat_yoy_lbl_->setText(tr("YoY"));
@@ -2176,6 +2472,9 @@ void EconPanelBase::retranslateUi() {
     // Card values / change tag / provenance line / chart band carry translated fragments — re-worded
     // from the analysis on screen (nothing is recomputed).
     if (analysis_) {
+        if (title_lbl_)
+            title_lbl_->setText(shown_text(title_));
+        model_->reformat();
         apply_stats();
         apply_chart();
         if (row_count_)

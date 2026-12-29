@@ -83,9 +83,11 @@ QString insights_ai_cost_note() {
 }
 
 QString insights_type_label(const QString& type) {
-    if (type == QLatin1String("opportunities"))
-        return QStringLiteral("OPPS");
-    return type.toUpper();
+    return type == QLatin1String("full")            ? PortfolioInsightsPanel::tr("FULL")
+           : type == QLatin1String("risk")          ? PortfolioInsightsPanel::tr("RISK")
+           : type == QLatin1String("rebalance")     ? PortfolioInsightsPanel::tr("REBALANCE")
+           : type == QLatin1String("opportunities") ? PortfolioInsightsPanel::tr("OPPS")
+                                                    : type.toUpper();
 }
 
 /// Plain one-paragraph message (no traceback) for an error page.
@@ -150,7 +152,7 @@ PortfolioInsightsPanel::PortfolioInsightsPanel(QWidget* parent) : QWidget(parent
         ai_pending_snapshot_ = {};
         header_status_->clear();
         if (r.success && !r.response.trimmed().isEmpty()) {
-            s.markdown = r.response;
+            s.markdown = r.display_text();
             s.as_of = QDateTime::currentDateTimeUtc();
             s.ms = r.execution_time_ms;
             // Kept under the book the run was started for — the user may have switched since.
@@ -202,7 +204,7 @@ PortfolioInsightsPanel::PortfolioInsightsPanel(QWidget* parent) : QWidget(parent
         // (r.response populated) and others via streamed tokens (where
         // r.response may come back empty). Mirror AgentChatPanel's
         // logic: prefer r.response, fall back to accumulated tokens.
-        QString final_text = r.response.trimmed();
+        QString final_text = r.display_text().trimmed();
         if (final_text.isEmpty())
             final_text = agent_streaming_text_.trimmed();
         agent_streaming_text_.clear();
@@ -944,6 +946,8 @@ QString PortfolioInsightsPanel::build_portfolio_context() const {
     lines << QString("Total P&L: %1%  |  Day Change: %2%  |  Positions: %3")
                  .arg(num(summary_.total_unrealized_pnl_percent, 2), num(summary_.total_day_change_percent, 2))
                  .arg(summary_.total_positions);
+    if (summary_.cost_at_spot && pfmt::has_foreign_holdings(summary_))
+        lines << "P&L is measured against cost at today's FX rates: currency moves since the purchases are not in it.";
     lines << "";
     lines << "Holdings:";
     for (const auto& h : summary_.holdings) {
@@ -992,6 +996,8 @@ void PortfolioInsightsPanel::start_ai(quint64 request_id) {
     summary_json["currency"] = summary_.portfolio.currency;
     summary_json["total_market_value"] = summary_.total_market_value;
     summary_json["total_cost_basis"] = summary_.total_cost_basis;
+    summary_json["cost_fx_basis"] =
+        summary_.cost_at_spot ? QStringLiteral("today's FX rates") : QStringLiteral("FX rates of the purchase days");
     summary_json["total_unrealized_pnl"] = summary_.total_unrealized_pnl;
     summary_json["total_unrealized_pnl_percent"] = summary_.total_unrealized_pnl_percent;
     summary_json["total_day_change_percent"] = summary_.total_day_change_percent;

@@ -1,13 +1,24 @@
 """
 Climate TRACE Data Fetcher
-GHG emissions for 350M+ assets globally, country/sector level, 2015-2024.
+GHG emissions for 350M+ assets globally, country/sector level, from 2015, in tonnes.
 No API key required (Climate TRACE API v6).
+
+Commands (without a year: the last complete one; the current year holds the months so far):
+  country <iso3_code> [year]
+  sector <sector_name> [year]
+  asset <asset_id>
+  search [country] [sector] [limit]
+  sectors
+  summary [year]
+  countries
+  asset_types
 """
 import sys
 import json
-import os
 import requests
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any
+
+import fincept_connector as fc
 
 # v4 was removed; v6 is the current public (keyless) API.
 BASE_URL = "https://api.climatetrace.org/v6"
@@ -29,38 +40,50 @@ def _make_request(endpoint: str, params: Dict = None) -> Any:
         response = session.get(url, params=params, timeout=30)
         response.raise_for_status()
         return response.json()
-    except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}: {str(e)}"}
     except requests.exceptions.RequestException as e:
-        return {"error": f"Request failed: {str(e)}"}
-    except (json.JSONDecodeError, ValueError) as e:
-        return {"error": f"JSON decode error: {str(e)}"}
+        return {"error": fc.request_error("Climate TRACE", e)}
+    except ValueError:
+        return {"error": "Climate TRACE returned a response that is not JSON"}
 
 
-def get_country_emissions(country: str, year: int = 2024) -> Any:
+def _last_year() -> int:
+    return int(fc.ago(years=1, fmt="%Y"))
+
+
+def _described(year: int) -> Dict:
+    """What the figures are: every answer carries it."""
+    out = {"unit": "tonnes (co2e_100yr, co2e_20yr: tonnes of CO2 equivalent)"}
+    if year > _last_year():
+        out["note"] = f"{year} is not complete: the sum of the months published so far."
+    return out
+
+
+def get_country_emissions(country: str, year: int = None) -> Any:
     """Get GHG emissions by country and year.
     country: ISO 3166-1 alpha-3 code (e.g. USA, CHN, DEU, IND, GBR).
-    year: 2015-2024.
+    year: 2015 onwards (default: the last complete year).
     """
+    year = year or _last_year()
     params = {"countries": country.upper(), "since": year, "to": year}
     data = _make_request("country/emissions", params=params)
     if isinstance(data, list):
         data = data[0] if data else {}
     if isinstance(data, dict) and "error" not in data:
-        return {"country": country.upper(), "year": year, "emissions": data}
+        return {"country": country.upper(), "year": year, **_described(year), "emissions": data}
     return data
 
 
-def get_sector_emissions(sector: str, year: int = 2024) -> Any:
+def get_sector_emissions(sector: str, year: int = None) -> Any:
     """Get GHG emissions by sector and year.
     sector: agriculture, buildings, electricity-generation, fossil-fuel-operations,
             forestry-and-land-use, manufacturing, mineral-extraction, shipping,
             transportation, waste, oil-and-gas-production, etc.
     """
+    year = year or _last_year()
     params = {"sectors": SECTOR_ALIASES.get(sector, sector), "since": year, "to": year}
     data = _make_request("country/emissions", params=params)
     if isinstance(data, dict) and "error" not in data:
-        return {"sector": sector, "year": year, "emissions": data}
+        return {"sector": sector, "year": year, **_described(year), "emissions": data}
     return data
 
 
@@ -102,12 +125,13 @@ def get_sectors() -> Any:
     return data
 
 
-def get_summary(year: int = 2024) -> Any:
+def get_summary(year: int = None) -> Any:
     """Get global emissions summary for a given year across all countries."""
+    year = year or _last_year()
     params = {"since": year, "to": year}
     data = _make_request("country/emissions", params=params)
     if isinstance(data, dict) and "error" not in data:
-        return {"year": year, "summary": data}
+        return {"year": year, **_described(year), "summary": data}
     return data
 
 
@@ -129,6 +153,11 @@ def get_asset_types() -> Any:
     return data
 
 
+def _arg(args, index, default=None):
+    """One argument; the default when it is missing or empty."""
+    return args[index] if len(args) > index and args[index] else default
+
+
 def main(args=None):
     if args is None:
         args = sys.argv[1:]
@@ -142,13 +171,13 @@ def main(args=None):
         if len(args) < 2:
             result = {"error": "Usage: country <iso3_code> [year] (e.g. country USA 2022)"}
         else:
-            year = int(args[2]) if len(args) > 2 else 2024
+            year = int(_arg(args, 2) or 0)
             result = get_country_emissions(args[1], year)
     elif command == "sector":
         if len(args) < 2:
             result = {"error": "Usage: sector <sector_name> [year]"}
         else:
-            year = int(args[2]) if len(args) > 2 else 2024
+            year = int(_arg(args, 2) or 0)
             result = get_sector_emissions(args[1], year)
     elif command == "asset":
         if len(args) < 2:
@@ -156,14 +185,14 @@ def main(args=None):
         else:
             result = get_asset_emissions(args[1])
     elif command == "search":
-        country = args[1] if len(args) > 1 else None
-        sector = args[2] if len(args) > 2 else None
-        limit = int(args[3]) if len(args) > 3 else 50
+        country = _arg(args, 1)
+        sector = _arg(args, 2)
+        limit = int(_arg(args, 3, 50))
         result = search_assets(country, sector, limit)
     elif command == "sectors":
         result = get_sectors()
     elif command == "summary":
-        year = int(args[1]) if len(args) > 1 else 2024
+        year = int(_arg(args, 1) or 0)
         result = get_summary(year)
     elif command == "countries":
         result = get_country_list()

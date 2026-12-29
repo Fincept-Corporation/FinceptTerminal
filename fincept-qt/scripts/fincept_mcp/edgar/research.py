@@ -240,6 +240,7 @@ def _filings(ticker: str, limit: int) -> Dict[str, Any]:
     filings: List[Dict[str, Any]] = []
     events: List[Dict[str, Any]] = []
     latest: Dict[str, Dict[str, Any]] = {}
+    reports: List[Dict[str, Any]] = []  # every annual and quarterly report: what one is compared with
     insider_count = 0
     is_13f_filer = False
     for r in rows:
@@ -263,6 +264,8 @@ def _filings(ticker: str, limit: int) -> Dict[str, Any]:
         base_form = form.split("/")[0]
         if base_form in ("10-K", "10-Q", "20-F", "40-F", "DEF 14A") and base_form not in latest:
             latest[base_form] = entry
+        if form in ("10-K", "10-K405", "10-Q", "20-F", "40-F", "DEF 14A"):
+            reports.append({k: entry[k] for k in ("form", "filed", "period", "accession", "url")})
         if form in ("8-K", "8-K/A") and len(events) < 25:
             events.append({**entry, "item_labels": _8k_items(entry["items"])})
         if len(filings) < limit:
@@ -285,6 +288,7 @@ def _filings(ticker: str, limit: int) -> Dict[str, Any]:
         "filings": filings,
         "events": events,
         "latest": latest,
+        "reports": reports,
         "total_filings": len(rows),
         "insider_filings": insider_count,
         "edgar_url": f"https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK={cik:010d}",

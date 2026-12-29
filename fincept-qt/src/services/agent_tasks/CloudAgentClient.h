@@ -13,7 +13,8 @@
 // closed() codes: "" (clean end of stream), "stalled", "no_response",
 // "connection_lost" (dropped after the server accepted the turn), "network" (no
 // answer from the server at all), "resume_rejected" (a resume refused before
-// anything ran — send the answer as an ordinary message), "insufficient_credits"
+// anything ran — send the answer as an ordinary message), "gateway" (a gateway
+// answered for the server: it may have taken the turn or not), "insufficient_credits"
 // (402), or the server's X-Error-Code of a refusal ("agent_busy", …).
 //
 // detach() drops the connection without emitting anything. The server keeps

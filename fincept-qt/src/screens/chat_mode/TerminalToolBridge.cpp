@@ -341,7 +341,7 @@ void TerminalToolBridge::register_tools() {
     register_in_flight_ = true;
     QPointer<TerminalToolBridge> self = this;
     ChatModeService::instance().register_terminal_tools(
-        tools_json, "4.0.0", count,
+        tools_json, QCoreApplication::applicationVersion(), count,
         [self, gen](bool ok, ToolRegistration reg, QString err, bool unavailable, int retry_after_s) {
             if (!self)
                 return;

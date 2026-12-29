@@ -1,4 +1,6 @@
 #pragma once
+#include "services/notifications/providers/DeliveryOutcome.h"
+
 #include <QDateTime>
 #include <QObject>
 #include <QString>
@@ -13,7 +15,10 @@ namespace fincept::notifications {
 // ── Enumerations ──────────────────────────────────────────────────────────────
 
 enum class NotifLevel { Info, Warning, Alert, Critical };
-enum class NotifTrigger { Manual, PriceAlert, OrderFill, NewsAlert, WorkflowNode };
+// NewsAlert = headlines the terminal picked by itself (breaking, flash, volume spikes),
+// off until the user turns news alerts on. NewsRule = a monitor or saved news alert the
+// user created: creating it is the opt-in, so it follows its own switch, which is on.
+enum class NotifTrigger { Manual, PriceAlert, OrderFill, NewsAlert, WorkflowNode, NewsRule };
 
 // ── Data structures ───────────────────────────────────────────────────────────
 
@@ -23,13 +28,36 @@ struct NotificationRequest {
     NotifLevel level = NotifLevel::Info;
     NotifTrigger trigger = NotifTrigger::Manual;
     QDateTime timestamp{QDateTime::currentDateTime()};
+    /// The same for every attempt to deliver this notification, so that a service which
+    /// supports it drops the duplicate of a repeated request. Senders leave it empty:
+    /// NotificationService fills it in.
+    QString dedup_key;
+};
+
+enum class DeliveryState {
+    Pending,   ///< not delivered yet: being sent, or waiting for the next attempt
+    Delivered, ///< the service accepted it
+    Failed,    ///< given up; `reason` says why
+};
+
+/// What became of one notification on one external channel.
+struct NotificationDelivery {
+    QString provider_id;   ///< "slack"
+    QString provider_name; ///< "Slack", as it was called when the notification was raised
+    DeliveryState state = DeliveryState::Pending;
+    int attempts = 0;          ///< attempts started so far
+    QString reason;            ///< why the last attempt failed (plain, scrubbed); empty otherwise
+    QDateTime at;              ///< when the last attempt ended; invalid before that
+    QDateTime next_attempt_at; ///< Pending only: when it is tried again; invalid = being sent now
 };
 
 struct NotificationRecord {
-    int id{0};
+    int id{0}; ///< valid for this run of the terminal only
     NotificationRequest request;
     bool read{false};
     QDateTime received_at{QDateTime::currentDateTime()};
+    /// One entry per external channel that was switched on when it was raised.
+    QVector<NotificationDelivery> deliveries;
 };
 
 // ── Provider interface ────────────────────────────────────────────────────────
@@ -56,8 +84,13 @@ class INotificationProvider {
     /// True when the user has enabled this provider in Settings.
     virtual bool is_enabled() const = 0;
 
-    /// Perform the HTTP call to deliver req. Invoke cb with (ok, error_string).
-    virtual void send(const NotificationRequest& req, std::function<void(bool ok, QString error)> cb) = 0;
+    /// Make one attempt to deliver req and answer cb exactly once, on the GUI thread
+    /// (possibly before send() returns). Never repeats a request by itself: an outcome
+    /// marked temporary is tried again by NotificationOutbox.
+    virtual void send(const NotificationRequest& req, DeliveryCallback cb) = 0;
+
+    /// How many notifications may be on their way at the same time.
+    virtual int max_parallel() const { return 4; }
 
     /// Reload credentials from SettingsRepository.
     virtual void load_config() = 0;
@@ -68,27 +101,44 @@ class INotificationProvider {
 
 // ── Service ───────────────────────────────────────────────────────────────────
 
-/// Central notification dispatcher.  Maintains in-process history, dispatches
-/// to all configured+enabled providers, and emits Qt signals for UI layers.
+class NotificationOutbox;
+
+/// Central notification dispatcher: keeps the history (it survives a restart), delivers to
+/// every channel the user switched on, repeats an attempt that failed for a temporary
+/// reason, and tells UI layers what happened. The history and the retry rules live in
+/// NotificationOutbox.
+///
+/// Threads: the object lives on the GUI thread. send() and send_to() may be called from any
+/// thread (they hop over); everything else, and every signal, is GUI thread only.
 class NotificationService : public QObject {
     Q_OBJECT
   public:
     static NotificationService& instance();
 
-    /// Dispatch to all enabled+configured providers that match the trigger filter.
-    /// Always adds to history and emits notification_received regardless of
-    /// external delivery outcome.
+    /// Take up deliveries an earlier run could not finish. Call once at startup, after the
+    /// database is open; without it send() works as usual and the leftovers just wait.
+    void start();
+
+    /// Add to the history and deliver to every enabled provider, unless the user switched
+    /// this trigger off. On the GUI thread the notification is in the database when this
+    /// returns, so it is not lost if the terminal closes before a channel accepted it.
     void send(const NotificationRequest& req);
 
-    /// Deliver to a single named provider — used for Settings "Test Send" button.
+    /// One attempt at a single named provider, not recorded in the history — for the
+    /// Settings "Test Send" button and workflow nodes, which show the answer themselves.
     void send_to(const QString& provider_id, const NotificationRequest& req,
                  std::function<void(bool ok, QString error)> cb);
 
     // ── History ───────────────────────────────────────────────────────────────
+    /// Newest first, at most NotificationOutbox::kMaxRecords, including earlier runs.
+    /// Each record carries the state of its deliveries (NotificationRecord::deliveries).
     const QVector<NotificationRecord>& history() const;
     int unread_count() const;
     void mark_read(int id);
     void mark_all_read();
+    /// Forget the history, here and in the database. Records that still have a delivery
+    /// pending stay until it is settled.
+    void clear_history();
 
     // ── Provider access (for settings page) ──────────────────────────────────
     QVector<INotificationProvider*> providers() const;
@@ -100,15 +150,19 @@ class NotificationService : public QObject {
   signals:
     void notification_received(const fincept::notifications::NotificationRecord& record);
     void unread_count_changed(int count);
+    /// A delivery of record `record_id` moved on: an attempt started, was accepted, failed
+    /// for now (Pending with next_attempt_at) or was given up. history() already has it.
+    void delivery_changed(int record_id, const fincept::notifications::NotificationDelivery& delivery);
+    /// Records left the history through clear_history().
+    void history_cleared();
 
   private:
     explicit NotificationService();
+    ~NotificationService() override;
     void register_providers();
 
     std::vector<std::unique_ptr<INotificationProvider>> providers_;
-    QVector<NotificationRecord> history_;
-    int next_id_{1};
-    int unread_{0};
+    std::unique_ptr<NotificationOutbox> outbox_;
 };
 
 } // namespace fincept::notifications

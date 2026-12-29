@@ -109,6 +109,10 @@ QVariant OptionChainModel::data(const QModelIndex& index, int role) const {
             return tr("Day change %1").arg(ocm_fmt_signed_pct(r.ce_quote.change_pct));
         if (col == ColPeLtp && r.pe_quote.change_pct != 0)
             return tr("Day change %1").arg(ocm_fmt_signed_pct(r.pe_quote.change_pct));
+        if (col == ColCeOiChange || col == ColPeOiChange) {
+            const QString why = fno_oi_change_note(chain_);
+            return why.isEmpty() ? QVariant() : QVariant(why);
+        }
         return {};
     }
 
@@ -139,6 +143,8 @@ QVariant OptionChainModel::data(const QModelIndex& index, int role) const {
             return ocm_fmt_signed_pct(r.pe_quote.oi_change_pct);
         case ColPeOi:
             return ocm_fmt_count(r.pe_quote.oi, ccy);
+        default:
+            break;
     }
     return {};
 }

@@ -33,7 +33,7 @@ if(WIN32 AND CMAKE_HOST_WIN32)
     unset(_fincept_sdk_dirs)
 endif()
 
-project(FinceptTerminal VERSION 4.5.3 LANGUAGES C CXX)
+project(FinceptTerminal VERSION 4.5.4 LANGUAGES C CXX)
 
 # Strip C/C++ flags out of RC invocations — rc.exe only understands /D, /I, /fo.
 if(WIN32)
@@ -876,6 +876,8 @@ set(CORE_SOURCES
     # Exchange sessions / calendars and instrument currency (Qt Core only).
     src/core/market/MarketSessions.cpp
     src/core/market/InstrumentCurrency.cpp
+    src/core/market/Countries.cpp
+    src/core/market/VenueRules.cpp
     src/core/market/MarketProfile.cpp
     # Symbol system core: instrument record, normaliser, venue table, ranking (Qt Core only).
     src/core/instrument/SymbolInput.cpp
@@ -913,11 +915,15 @@ set(CORE_SOURCES
     src/core/process/HostExec.cpp
     src/core/session/SessionManager.cpp
     src/core/session/ScreenStateManager.cpp
+    src/core/i18n/CatalogTexts.cpp
     src/core/i18n/LanguageManager.cpp
+    src/core/i18n/MessageTexts.cpp
     src/core/currency/CurrencyManager.cpp
     src/core/keys/KeyConfigManager.cpp
     src/core/keys/WindowCycler.cpp
     src/core/net/NetSpeedMeter.cpp
+    src/core/net/NetworkWatch.cpp
+    src/core/net/ProxyConfig.cpp
     src/core/symbol/SymbolContext.cpp
     src/core/symbol/SymbolGroupRegistry.cpp
     src/core/symbol/SymbolMime.cpp
@@ -925,6 +931,8 @@ set(CORE_SOURCES
     src/core/components/ComponentCatalog.cpp
     src/core/components/PopularityTracker.cpp
     src/core/crash/CrashHandler.cpp
+    src/core/diagnostics/DiagnosticsBundle.cpp
+    src/core/diagnostics/DiagnosticsFacts.cpp
     src/core/crypto/Totp.cpp
     src/core/window/WindowRegistry.cpp
 )
@@ -983,6 +991,8 @@ set(STORAGE_SOURCES
 
     # Storage manager
     src/storage/StorageManager.cpp
+    src/storage/LocalBackups.cpp
+    src/storage/Retention.cpp
     # Cache + tab sessions
     src/storage/cache/CacheManager.cpp
     src/storage/cache/TabSessionStore.cpp
@@ -1025,6 +1035,8 @@ set(STORAGE_SOURCES
     src/storage/repositories/DataMappingRepository.cpp
     src/storage/repositories/AccountRepository.cpp
     src/storage/repositories/OrderBasketRepository.cpp
+    src/storage/repositories/ExitPlanRepository.cpp
+    src/storage/repositories/SentOrderRepository.cpp
 
     # Workflow migration
     src/storage/sqlite/migrations/v008_workflows.cpp
@@ -1111,6 +1123,34 @@ set(STORAGE_SOURCES
     src/storage/sqlite/migrations/v067_order_latency.cpp
     src/storage/sqlite/migrations/v068_paper_gtt.cpp
     src/storage/repositories/NoteBoardRepository.cpp
+    # Watched screens, saved valuations, calendar reminders.
+    src/storage/sqlite/migrations/v069_research_desk.cpp
+    src/storage/repositories/ResearchDeskRepository.cpp
+    src/services/screener/ScreenWatchService.cpp
+    src/services/equity/CalendarItem.cpp
+    src/services/equity/CalendarReminderService.cpp
+    src/services/equity/CompanyDatesService.cpp
+    src/services/equity/SavedValuation.cpp
+    src/services/equity/ValuationLibrary.cpp
+    src/services/equity/SectorBenchmark.cpp
+    src/services/equity/ValuationWorkbook.cpp
+    src/services/equity/ValuationWorkbook_Xlsx.cpp
+    # Algo deployments: strategy snapshot, paused flag, saved state.
+    src/storage/sqlite/migrations/v072_algo_deployment_state.cpp
+    src/storage/sqlite/migrations/v073_iv_history_expiry.cpp
+    src/storage/sqlite/migrations/v075_trading_desk.cpp
+    # Trade journal: recorded executions, the trades made of them, what they cost.
+    src/storage/sqlite/migrations/v077_trade_journal.cpp
+    src/storage/repositories/TradeJournalRepository.cpp
+    src/services/trade_journal/JournalKeys.cpp
+    src/services/trade_journal/JournalTrades.cpp
+    src/services/trade_journal/JournalExecution.cpp
+    src/services/trade_journal/JournalStats.cpp
+    src/services/trade_journal/JournalFills.cpp
+    src/services/trade_journal/JournalFiles.cpp
+    src/services/trade_journal/TradeJournalService.cpp
+    src/trading/charges/TradeCharges.cpp
+    src/trading/charges/BrokeragePlans.cpp
     # Symbol system WP2: the local instrument index (repository, bundled seed, async service).
     src/storage/repositories/SymbolMasterRepository.cpp
     src/services/instruments/SymbolSeed.cpp
@@ -1134,8 +1174,10 @@ set(STORAGE_SOURCES
 # Python runner
 set(PYTHON_SOURCES
     src/python/PythonEnvRelocation.cpp
+    src/python/PythonEnvRepair.cpp
     src/python/PythonRunner.cpp
     src/python/PythonSetupManager.cpp
+    src/python/PythonSetupManager_Repair.cpp
     src/python/PythonWorker.cpp
 )
 
@@ -1152,6 +1194,13 @@ set(LLM_SERVICE_SOURCES
     src/services/llm/ProviderCatalog.cpp
     # Model-list parse / shaping (pure; runs on a worker for fetch_models)
     src/services/llm/ModelListParse.cpp
+    # The user's portfolio / watchlist, read for a message to a model
+    src/services/llm/OwnDataLoader.cpp
+    # The PDFs and pictures of a chat
+    src/services/llm/ChatMediaStore.cpp
+    src/services/llm/LlmChatMedia.cpp
+    # What the answers cost, per chat and per day
+    src/services/llm/LlmCostLedger.cpp
     # ModelRouter: which model answers each AI feature (rule in ModelRouter.cpp,
     # live singleton in ModelRouter_Live.cpp; Q_OBJECT header found by AUTOMOC),
     # and LlmService's harness route.
@@ -1168,8 +1217,12 @@ set(AI_CHAT_SCREEN_SOURCES
     src/screens/ai_chat/AiChatScreen_Sessions.cpp
     src/screens/ai_chat/AiChatScreen_Messaging.cpp
     src/screens/ai_chat/AiChatScreen_Tools.cpp
+    src/screens/ai_chat/AiChatScreen_Attachments.cpp
     src/screens/ai_chat/AiChatBubble.cpp
     src/screens/ai_chat/AiChatTypes.cpp
+    src/screens/ai_chat/AiChatWire.cpp
+    src/screens/ai_chat/AttachmentPreview.cpp
+    src/screens/ai_chat/AttachmentMenu.cpp
     src/screens/ai_chat/AiChatStyle.cpp
     src/screens/ai_chat/AiChatTranscript.cpp
     src/screens/ai_chat/AiChatTranscript_Blocks.cpp
@@ -1234,12 +1287,15 @@ set(MCP_SOURCES
     src/mcp/core/CoreToolsSelfTest.cpp
     src/mcp/core/ReportTool.cpp
     src/mcp/core/ReportToolBackend.cpp
+    # Not a tool: a screen as text for the terminal's own chat
+    src/mcp/core/ScreenReadout.cpp
 )
 
 # Trading
 set(TRADING_SOURCES
     src/trading/PaperTrading.cpp
     src/trading/PaperTradingSelftest.cpp
+    src/trading/PaperVenueRules.cpp
     src/trading/replication/PortfolioReplicationService.cpp
     src/trading/replication/PortfolioReplicationSelftest.cpp
     src/trading/PaperMarkService.cpp
@@ -1257,7 +1313,10 @@ set(TRADING_SOURCES
     src/trading/OrderValidator.cpp
     src/trading/OrderRiskGate.cpp
     src/trading/LatencyTracker.cpp
-    src/trading/TradingNotificationBridge.cpp
+    src/trading/OrderWatch.cpp
+    src/trading/ExitPlans.cpp
+    src/trading/ExitPlans_Broker.cpp
+    src/trading/ExitPlans_Paper.cpp
     src/trading/AccountManager.cpp
     src/trading/AccountDataStream.cpp
     src/trading/DataStreamManager.cpp
@@ -1278,6 +1337,7 @@ set(TRADING_SOURCES
     src/trading/websocket/FyersWebSocket.cpp
     # Phase 2 broker WebSocket adapters (shared base + per-broker)
     src/trading/websocket/BrokerWebSocketBase.cpp
+    src/trading/websocket/BrokerFeedFactory.cpp
     src/trading/websocket/NorenWebSocket.cpp
     src/trading/websocket/AliceBlueWebSocket.cpp
     src/trading/websocket/ShoonyaWebSocket.cpp
@@ -1302,6 +1362,7 @@ set(TRADING_SOURCES
     src/trading/brokers/fivepaisa/FivePaisaBroker.cpp
     src/trading/brokers/iifl/IIFLBroker.cpp
     src/trading/brokers/motilal/MotilalBroker.cpp
+    src/trading/brokers/NorenBroker.cpp
     src/trading/brokers/shoonya/ShoonyaBroker.cpp
     src/trading/brokers/samco/SamcoBroker.cpp
     src/trading/brokers/flattrade/FlattradeBroker.cpp
@@ -1323,6 +1384,7 @@ set(TRADING_SOURCES
     src/trading/instruments/InstrumentDownload.cpp
     src/trading/instruments/InstrumentRepository.cpp
     src/trading/instruments/ZerodhaInstrumentParser.cpp
+    src/trading/instruments/AngelOneInstrumentParser.cpp
     src/trading/instruments/FyersInstrumentParser.cpp
     src/trading/instruments/GrowwInstrumentParser.cpp
     src/trading/instruments/DhanInstrumentParser.cpp
@@ -1352,6 +1414,9 @@ set(ALGO_ENGINE_SOURCES
     src/algo_engine/IndicatorEngine.cpp
     src/algo_engine/ConditionEvaluator.cpp
     src/algo_engine/PositionManager.cpp
+    src/algo_engine/DeploymentStateStore.cpp
+    src/algo_engine/PublicQuoteFeed.cpp
+    src/algo_engine/PaperBook.cpp
     src/algo_engine/DeploymentRunner.cpp
     src/algo_engine/AlgoEngine.cpp
     src/algo_engine/AlgoEngineProducer.cpp
@@ -1360,6 +1425,7 @@ set(ALGO_ENGINE_SOURCES
     src/algo_engine/ScanMonitor.cpp
     src/algo_engine/RealtimeScanRunner.cpp
     src/algo_engine/UniverseScanSelftest.cpp
+    src/algo_engine/AlgoPaperSelftest.cpp
     src/algo_engine/BacktestEngine.cpp
     src/algo_engine/ExecutionModel.cpp
     src/algo_engine/PerformanceMetrics.cpp
@@ -1390,6 +1456,7 @@ set(SERVICE_SOURCES
     src/services/akshare/AkShareService.cpp
     src/services/akshare/AkShareDecode.cpp
     src/services/alpha_arena/ArenaStore.cpp
+    src/services/alpha_arena/ArenaEvidence.cpp
     src/services/alpha_arena/ArenaIndicators.cpp
     src/services/alpha_arena/ArenaDecisionParser.cpp
     src/services/alpha_arena/PaperExchange.cpp
@@ -1406,25 +1473,38 @@ set(SERVICE_SOURCES
     src/services/alpha_arena/ArenaSelftest.cpp
     src/services/asia_markets/AsiaMarketsService.cpp
     src/services/asia_markets/AsiaMarketsDecode.cpp
+    src/services/crypto/PerpetualsProducer.cpp
     src/services/crypto/TotpService.cpp
     src/services/python_cli/PythonCliService.cpp
     src/services/markets/MarketDataService.cpp
+    src/services/markets/CurrencyStrength.cpp
+    src/services/markets/MarketDataService_Fallback.cpp
     src/services/markets/MarketDataParsing.cpp
+    src/services/markets/MarketFallback.cpp
+    src/services/markets/ProviderQuotes.cpp
     src/services/markets/MarketPerformance.cpp
     src/services/markets/FxRateService.cpp
     src/services/markets/FxRateMath.cpp
     src/services/markets/WatchlistAlertService.cpp
     src/services/markets/RiskCompositeService.cpp
+    src/services/markets/ExchangeListingBook.cpp
+    src/services/markets/ExchangeListings.cpp
     src/services/markets/MarketSearchService.cpp
     src/services/fincept_data/FinceptDataParse.cpp
     src/services/fincept_data/FinceptDataService.cpp
     src/services/options/OptionChainService.cpp
+    src/services/options/ChainMath.cpp
+    src/services/options/StrategyOrders.cpp
     src/services/options/OISnapshotter.cpp
+    src/services/options/HeldContracts.cpp
+    src/services/options/OptionHistory.cpp
     src/services/options/StrategyTemplates.cpp
     src/services/options/OptionPricing.cpp
     src/services/options/StrategyAnalytics.cpp
     src/services/options/DerivativesPricing.cpp
     src/services/options/FiiDiiService.cpp
+    src/services/options/ImpliedDistribution.cpp
+    src/services/options/StressSplit.cpp
     # Derivatives tab (D1-D6): pure pricing / vol / strategy / scenario / rates maths, the
     # free delayed option chain and the free curves service (scripts/derivatives/deriv_market.py).
     src/services/options/OptionModels.cpp
@@ -1434,6 +1514,9 @@ set(SERVICE_SOURCES
     src/services/options/ScenarioMath.cpp
     src/services/options/RatesMath.cpp
     src/services/options/DerivMarketData.cpp
+    src/services/options/ExchangeOptions.cpp
+    src/services/options/ExchangeOptionsService.cpp
+    src/services/options/ChainSurfaces.cpp
     src/services/options/FreeOptionChainService.cpp
     src/services/options/CurveDataService.cpp
     # Derivatives D7 / D8: CDS credit maths, the position book's valuation and its store.
@@ -1448,6 +1531,7 @@ set(SERVICE_SOURCES
     src/services/news/NewsLanguage.cpp
     src/services/news/NewsTickerTagger.cpp
     src/services/news/NewsAnalytics.cpp
+    src/services/news/HeadlineReaction.cpp
     src/services/news/NewsSymbolDirectory.cpp
     src/services/news/NewsService_LiveFeed.cpp
     src/services/news/NewsService_Parsing.cpp
@@ -1455,6 +1539,8 @@ set(SERVICE_SOURCES
     src/services/news/NewsService_Feeds.cpp
     src/services/news/NewsClusterService.cpp
     src/services/news/NewsMonitorService.cpp
+    src/services/news/NewsRuleService.cpp
+    src/services/news/NewsVolumeBaseline.cpp
     src/services/news/NewsNlpService.cpp
     src/services/news/NewsNlpEngine.cpp
     src/services/news/VaderSentiment.cpp
@@ -1475,14 +1561,24 @@ set(SERVICE_SOURCES
     src/services/gov_data/GovDataDecode.cpp
     src/services/equity/EquityResearchService.cpp
     src/services/equity/EquityTechnicalMath.cpp
+    src/services/equity/SurpriseReaction.cpp
+    src/services/equity/ReturnSources.cpp
+    src/services/equity/PriceBehaviour.cpp
+    src/services/equity/IncomeFlow.cpp
+    src/services/equity/CalendarScore.cpp
     src/services/equity/EquityResearchService_Ext.cpp
     src/services/equity/EquityValuationModels.cpp
+    src/services/equity/FairValueRanges.cpp
     src/services/equity/SecFilingsService.cpp
     src/services/equity/EquitySentimentService.cpp
     src/services/equity/MarketSentimentService.cpp
     src/services/equity/MarketSentimentSupport.cpp
     src/services/equity/TechnicalIndicators.cpp
     src/services/ma_analytics/MAAnalyticsService.cpp
+    src/services/analytics/TableCells.cpp
+    src/services/analytics/TableProfile.cpp
+    src/services/alt_investments/AltInsights.cpp
+    src/services/ma_analytics/DealInsights.cpp
     src/services/ma_analytics/MaCaseStore.cpp
     # Company snapshot for a symbol (X5: Yahoo + SEC company facts) and the Alt Investments services.
     src/services/company_snapshot/CompanySnapshotService.cpp
@@ -1495,15 +1591,25 @@ set(SERVICE_SOURCES
     src/services/maritime/PortsCatalog.cpp
     src/services/maritime/GeocodingService.cpp
     src/services/ai_quant_lab/AIQuantLabService.cpp
+    src/services/ai_quant_lab/SeriesCsv.cpp
+    src/services/ai_quant_lab/SignalChurn.cpp
+    src/services/ai_quant_lab/ViewShift.cpp
+    src/services/ai_quant_lab/SeriesFile.cpp
     src/services/backtesting/BacktestingService.cpp
     src/services/backtesting/BacktestBrokerData.cpp
     src/services/backtesting/BacktestRunStore.cpp
     src/services/backtesting/BacktestRunProtocol.cpp
     src/services/backtesting/BacktestRequest.cpp
     src/services/backtesting/BacktestResultModel.cpp
+    src/services/backtesting/RunEvidence.cpp
     src/services/backtesting/BacktestExportText.cpp
     src/services/algo_trading/AlgoTradingService.cpp
     src/services/algo_trading/AlgoMonitorStore.cpp
+    src/services/analytics/GridReading.cpp
+    src/services/analytics/BasketDiversity.cpp
+    src/services/analytics/FlowEvidence.cpp
+    src/services/algo_trading/DeploymentCheck.cpp
+    src/services/algo_trading/TestedRules.cpp
     src/services/algo_trading/AlgoUniverses.cpp
     src/services/algo_trading/AlgoRuleLogic.cpp
     # PortfolioService split; see header comment.
@@ -1512,19 +1618,42 @@ set(SERVICE_SOURCES
     src/services/portfolio/PortfolioPerformance.cpp
     src/services/portfolio/PortfolioValuation.cpp
     src/services/portfolio/PortfolioAllocation.cpp
+    src/services/portfolio/DecisionFacts.cpp
+    src/services/portfolio/BookFundamentals.cpp
     src/services/portfolio/PortfolioService_Summary.cpp
     src/services/portfolio/PortfolioService_Metrics.cpp
     src/services/portfolio/PortfolioService_ImportExport.cpp
     src/services/portfolio/PortfolioAnalyticsService.cpp
+    src/services/portfolio/PortfolioDay.cpp
+    src/services/analytics/CreditOutlook.cpp
+    src/services/geopolitics/EventBrief.cpp
+    src/services/analytics/NormalDay.cpp
+    src/services/analytics/ListDynamics.cpp
+    src/services/analytics/TradeSetStats.cpp
+    src/services/akshare/AkSnapshot.cpp
+    src/services/analytics/SeriesContext.cpp
+    src/services/portfolio/PortfolioDecisions.cpp
+    src/services/analytics/SeriesStats.cpp
+    src/services/analytics/MarketMicro.cpp
+    src/services/analytics/MarketInternals.cpp
     src/services/quantlib/QuantLibClient.cpp
     src/services/quantlib/QuantLibAccess.cpp
+    src/services/quantlib/QuantLibMarketData.cpp
+    src/services/economics/CountryMacro.cpp
     src/services/economics/EconomicsService.cpp
     src/services/economics/EconomicsDecode.cpp
+    src/services/economics/TradeDependence.cpp
     src/services/economics/MacroCalendarService.cpp
     src/services/economics/FinceptMacroService.cpp
+    src/services/analytics/YieldCurveMoves.cpp
+    src/services/analytics/SeriesLinks.cpp
+    src/services/analytics/PeerComparison.cpp
+    src/services/economics/CountryGroups.cpp
     # Fincept API health probe (DataHub producer, system:health) and the
     # dashboard Web Scraper's shared fetch+parse service.
     src/services/connectivity/ConnectivityService.cpp
+    src/services/connectivity/NetworkMonitor.cpp
+    src/services/connectivity/ProxyService.cpp
     src/services/web_scrape/WebScrapeService.cpp
     # Python data-connector catalogue (resources/data_connectors.json) + shared runner/cache.
     src/services/connectors/ConnectorCatalog.cpp
@@ -1604,6 +1733,7 @@ set(SERVICE_SOURCES
     src/services/agent_tasks/RunTemplates.cpp
     src/services/agent_tasks/RunTemplateLibrary.cpp
     src/services/agent_tasks/ScheduleLogic.cpp
+    src/services/agent_tasks/RunEconomics.cpp
     src/services/agent_tasks/TaskRunScheduler.cpp
     src/services/file_manager/FileManagerService.cpp
     src/services/notebooks/NotebookLibraryService.cpp
@@ -1612,10 +1742,12 @@ set(SERVICE_SOURCES
     # Wallet (Phase 1 — Solana wallet identity + balance display)
     src/services/wallet/Ed25519Verifier.cpp
     src/services/wallet/SolanaRpcClient.cpp
+    src/services/wallet/SwapCheck.cpp
     src/services/wallet/LocalWalletBridge.cpp
     src/services/wallet/ConnectWalletDialog.cpp
     src/services/wallet/WalletService.cpp
     src/services/wallet/WalletTypes.cpp
+    src/services/wallet/WalletInsight.cpp
     src/services/wallet/WalletBalanceProducer.cpp
     src/services/wallet/TokenPriceProducer.cpp
     # Wallet (Phase 2 — transaction-signing bridge + PumpPortal swap)
@@ -1639,9 +1771,11 @@ set(SERVICE_SOURCES
     src/services/billing/PlanAccess.cpp
     src/services/sectors/SectorResolver.cpp
     src/services/screener/ScreenerService.cpp
+    src/services/screener/ScreenMap.cpp
     src/services/workflow/NodeRegistry.cpp
     src/services/workflow/WorkflowService.cpp
     src/services/workflow/WorkflowExecutor.cpp
+    src/services/workflow/WorkflowGate.cpp
     src/services/workflow/ExpressionEngine.cpp
 
     src/services/pushpins/PushpinService.cpp
@@ -1669,11 +1803,13 @@ set(SERVICE_SOURCES
     src/services/workflow/WorkflowCache.cpp
     src/services/workflow/Extensions.cpp
     src/services/workflow/adapters/ServiceBridges.cpp
+    src/services/workflow/adapters/WorkflowPaperBook.cpp
     src/services/polymarket/PolymarketService.cpp
     src/services/polymarket/PolymarketWebSocket.cpp
 
     # Prediction Markets — exchange-agnostic abstraction (Polymarket, Kalshi, …)
     src/services/prediction/PredictionExchangeAdapter.cpp
+    src/services/prediction/PredictionEdge.cpp
     src/services/prediction/PredictionExchangeRegistry.cpp
     src/services/prediction/PredictionCredentialStore.cpp
     src/services/prediction/polymarket/PolymarketTypeMap.cpp
@@ -1699,6 +1835,8 @@ set(SERVICE_SOURCES
 
     # Modular notification system — service + 15 providers
     src/services/notifications/NotificationService.cpp
+    # history (kept across restarts) + repeated delivery attempts
+    src/services/notifications/NotificationOutbox.cpp
     src/services/notifications/providers/TelegramProvider.cpp
     src/services/notifications/providers/DiscordProvider.cpp
     src/services/notifications/providers/SlackProvider.cpp
@@ -1746,8 +1884,12 @@ set(UI_SOURCES
     src/ui/widgets/ConfettiOverlay.cpp
     src/ui/widgets/SpeedSparkline.cpp
     src/ui/widgets/PythonSetupChip.cpp
+    src/ui/widgets/DataHealthChip.cpp
+    src/ui/widgets/HealthFix.cpp
+    src/ui/widgets/DiagnosticsDialog.cpp
     src/ui/widgets/PythonSetupBanner.cpp
     src/ui/widgets/LanguageSwitcher.cpp
+    src/ui/widgets/CountryPicker.cpp
     src/ui/widgets/EnterprisePromo.cpp
     src/ui/widgets/PlanHint.cpp
     src/ui/widgets/ProAnalytics.cpp
@@ -1781,6 +1923,8 @@ set(UI_SOURCES
     src/ui/charts/layers/BollingerLayer.cpp
     src/ui/charts/layers/SupportResistanceLayer.cpp
     src/ui/charts/layers/PivotLayer.cpp
+    src/ui/charts/ChartDrawings.cpp
+    src/ui/charts/ChartDrawingStore.cpp
     src/ui/charts/KLineChartWidget.cpp
     # Shared painted chart widgets (theme-driven, HiDPI, hover tooltips).
     src/ui/charts/Treemap.cpp
@@ -1793,6 +1937,11 @@ set(UI_SOURCES
     src/ui/charts/Gauge.cpp
     src/ui/charts/DonutChart.cpp
     src/ui/charts/BarChart.cpp
+    src/ui/charts/ScatterChart.cpp
+    src/ui/charts/RangeRows.cpp
+    src/ui/charts/SankeyChart.cpp
+    src/ui/charts/PriceProfileChart.cpp
+    src/ui/charts/LiquidityMap.cpp
     # Shared time-series chart kit.
     src/ui/charts/ChartAxisTicks.cpp
     src/ui/charts/ChartKit.cpp
@@ -1806,6 +1955,7 @@ set(UI_SOURCES
     src/ui/tables/FlashCellDelegate.cpp
     src/ui/widgets/StatTile.cpp
     src/ui/widgets/KpiStrip.cpp
+    src/ui/widgets/InsightList.cpp
     # Shared dense-screen bars (Notes first; Markets / Code / Backtesting next): command bar, status bar.
     src/ui/widgets/ScreenCommandBar.cpp
     src/ui/widgets/ScreenStatusBar.cpp
@@ -1815,6 +1965,7 @@ set(UI_SOURCES
     # Shared analytics result renderer (QuantLib / M&A / Alt Investments panes).
     src/ui/widgets/ResultLayout.cpp
     src/ui/widgets/ResultView.cpp
+    src/ui/widgets/RunComparison.cpp
     # Editable data grid with paste / CSV import (Alt Investments cash flows, M&A, Report Builder).
     src/ui/widgets/DataGridEditor.cpp
     # Shared two-axis sensitivity grid (X2: DCF, LBO, accretion, real estate, Derivatives scenarios).
@@ -1867,6 +2018,7 @@ set(UI_SOURCES
     src/ui/error/ErrorPipeline.cpp
 
     src/ui/workspace/LayoutOpenDialog.cpp
+    src/ui/workspace/LayoutPrompts.cpp
     src/ui/workspace/LayoutSaveAsDialog.cpp
 
     # In-app notification widgets
@@ -1876,6 +2028,7 @@ set(UI_SOURCES
 
     # Algo Trading visual strategy builder widgets
     src/ui/widgets/algo/BacktestReportPanel.cpp
+    src/ui/widgets/algo/TradeEvidencePanel.cpp
     src/ui/widgets/algo/ExecutionCostPanel.cpp
     src/ui/widgets/algo/RiskManagementPanel.cpp
     src/ui/widgets/algo/SymbolChipInput.cpp
@@ -1903,7 +2056,10 @@ set(SCREEN_SOURCES
     src/screens/settings/GeneralSection.cpp
     src/screens/settings/NotificationsSection.cpp
     src/screens/settings/StorageSection.cpp
+    src/screens/settings/BackupsPanel.cpp
     src/screens/settings/DataSourcesSection.cpp
+    src/screens/settings/MarketSourcesPanel.cpp
+    src/screens/settings/ProxyPanel.cpp
     src/screens/settings/LlmConfigSection.cpp
     src/screens/settings/LlmConfigSection_Providers.cpp
     src/screens/settings/LlmConfigSection_Profiles.cpp
@@ -1922,11 +2078,13 @@ set(SCREEN_SOURCES
     src/screens/support/SupportScreen_Layout.cpp
     src/screens/support/SupportScreen_Actions.cpp
     src/screens/trade_viz/TradeVizScreen.cpp
+    src/screens/trade_viz/TradeDependencePanel.cpp
     # DocsScreen split into pages files; see DocsScreen.cpp header.
     src/screens/docs/DocsScreen.cpp
     src/screens/screener/ScreenerScreen.cpp
     src/screens/screener/ScreenerResultsModel.cpp
     src/screens/screener/ScreenerCriteriaBuilder.cpp
+    src/screens/screener/ScreenerMapView.cpp
     src/screens/docs/DocsScreen_Pages_Intro.cpp
     src/screens/docs/DocsScreen_Pages_Trading.cpp
     src/screens/docs/DocsScreen_Pages_Data.cpp
@@ -1969,9 +2127,11 @@ set(SCREEN_SOURCES
     src/screens/relationship_map/RelationshipGraphModel.cpp
     src/screens/relationship_map/RelationshipGraphLayout.cpp
     src/screens/relationship_map/RelationshipLinkedViews.cpp
+    src/screens/relationship_map/RelationshipFlowView.cpp
     src/screens/relationship_map/RelationshipMapCharts.cpp
     src/services/relationship_map/RelationshipMapService.cpp
     src/services/relationship_map/RelationshipMapParse.cpp
+    src/services/relationship_map/HolderFlows.cpp
     src/services/report_builder/ReportBuilderService.cpp
     src/services/report_builder/ReportBuilderTemplates.cpp
     # Report Builder RB-2 / RB-4 / RB-5: data binder, library, send-to-report inbox, Files sync
@@ -1988,6 +2148,9 @@ set(SCREEN_SOURCES
     src/services/report_builder/ReportAiLlmBackend.cpp
     src/services/report_builder/ReportRegenerator.cpp
     src/services/report_builder/ReportScheduler.cpp
+    src/services/report_builder/ReportDocxWriter.cpp
+    src/services/report_builder/ReportWorkbook.cpp
+    src/services/report_builder/ReportWorkbook_Xlsx.cpp
     src/screens/markets/MarketsScreen.cpp
     src/screens/markets/MarketPanel.cpp
     src/screens/markets/MarketPanelStore.cpp
@@ -2001,6 +2164,7 @@ set(SCREEN_SOURCES
     src/screens/markets/MarketsPulseRibbon.cpp
     src/screens/markets/MarketsDetailPane.cpp
     src/screens/markets/MarketsOverviewViews.cpp
+    src/screens/markets/MarketsTrendView.cpp
     src/screens/markets/MarketsSymbolEntry.cpp
     src/screens/dashboard/DashboardScreen.cpp
     src/screens/dashboard/DashboardToolBar.cpp
@@ -2011,6 +2175,7 @@ set(SCREEN_SOURCES
     src/screens/dashboard/canvas/WidgetTile.cpp
     src/screens/dashboard/canvas/PlaceholderOverlay.cpp
     src/screens/dashboard/canvas/DashboardTemplates.cpp
+    src/screens/dashboard/canvas/GridLayoutCodec.cpp
     src/screens/dashboard/canvas/WidgetRegistry.cpp
     src/screens/dashboard/canvas/AddWidgetDialog.cpp
     src/screens/dashboard/canvas/TemplatePicker.cpp
@@ -2037,6 +2202,10 @@ set(SCREEN_SOURCES
     src/screens/dashboard/widgets/ScreenerWidget.cpp
     src/screens/dashboard/widgets/RiskMetricsWidget.cpp
     src/screens/dashboard/widgets/PortfolioSummaryWidget.cpp
+    src/screens/dashboard/widgets/PortfolioDayView.cpp
+    src/screens/dashboard/widgets/PortfolioDayWidget.cpp
+    src/screens/dashboard/widgets/CurrencyStrengthView.cpp
+    src/screens/dashboard/widgets/CurrencyStrengthWidget.cpp
     src/screens/dashboard/widgets/QuickTradeWidget.cpp
     src/screens/dashboard/widgets/OpenPositionsWidget.cpp
     src/screens/dashboard/widgets/OrderBookMiniWidget.cpp
@@ -2080,6 +2249,7 @@ set(SCREEN_SOURCES
     src/screens/report_builder/ReportAiPanel.cpp
     src/screens/news/NewsScreen.cpp
     src/screens/news/NewsAnalyticsPanel.cpp
+    src/screens/news/NewsReactionView.cpp
     src/screens/news/NewsCommandBar.cpp
     src/screens/news/NewsSidePanel.cpp
     src/screens/news/NewsFeedPanel.cpp
@@ -2103,9 +2273,12 @@ set(SCREEN_SOURCES
     src/screens/crypto_trading/CryptoCredentials.cpp
     src/screens/crypto_trading/CryptoTimeSales.cpp
     src/screens/crypto_trading/CryptoDepthChart.cpp
+    src/screens/crypto_trading/CryptoFlowPanel.cpp
+    src/screens/crypto_trading/CryptoPerpetualsPanel.cpp
     # EquityTradingScreen split; see header comment.
     src/screens/equity_trading/EquityTradingScreen.cpp
     src/screens/equity_trading/EquityTradingScreen_Paper.cpp
+    src/screens/equity_trading/EquityTradingScreen_ChartOrders.cpp
     src/screens/equity_trading/EquitySymbolBox.cpp
     src/screens/equity_trading/EquityQuoteSnapshot.cpp
     src/screens/equity_trading/EquityTradingScreen_Streams.cpp
@@ -2124,12 +2297,29 @@ set(SCREEN_SOURCES
     src/screens/equity_trading/EquityCommandBar.cpp
     src/screens/equity_trading/EquityStyle.cpp
     src/screens/common/PaperBlotterPanel.cpp
+    src/screens/common/RecoveryDialog.cpp
+    src/screens/common/RecoveryStore.cpp
+    src/screens/common/SeriesContextPanel.cpp
+    src/screens/common/TableProfileView.cpp
+    src/screens/common/SeriesInsightView.cpp
+    src/screens/common/SeriesLinksPanel.cpp
+    src/screens/common/PeerComparisonPanel.cpp
+    src/screens/common/MoveCheckStrip.cpp
     src/screens/equity_trading/AccountManagementDialog.cpp
     src/screens/equity_trading/BroadcastOrderDialog.cpp
     src/screens/equity_trading/BasketOrdersDialog.cpp
+    src/screens/equity_trading/ModifyOrderDialog.cpp
+    src/screens/equity_trading/ProtectPositionDialog.cpp
+    src/screens/equity_trading/TriggerOrderDialog.cpp
+    src/screens/equity_trading/TriggerOrdersPanel.cpp
     src/screens/equity_trading/OrderConfirmDialog.cpp
     src/screens/equity_trading/PortfolioReplicationDialog.cpp
     src/screens/portfolio_monitor/PortfolioMonitorScreen.cpp
+    src/screens/trade_journal/JournalKit.cpp
+    src/screens/trade_journal/JournalTradesView.cpp
+    src/screens/trade_journal/JournalCharts.cpp
+    src/screens/trade_journal/JournalDialogs.cpp
+    src/screens/trade_journal/TradeJournalScreen.cpp
     # Feed monitor (reusable across screens)
     src/screens/common/feeds/FeedCardView.cpp
     src/screens/common/feeds/FeedTableView.cpp
@@ -2178,6 +2368,7 @@ set(SCREEN_SOURCES
     src/screens/watchlist/WatchlistView.cpp
     src/screens/watchlist/WatchlistDetailPane.cpp
     src/screens/watchlist/WatchlistAnalyticsViews.cpp
+    src/screens/watchlist/WatchlistInsightsView.cpp
     src/screens/watchlist/WatchlistAlertDialog.cpp
     src/screens/watchlist/WatchlistImportExport.cpp
     src/screens/watchlist/WatchlistScreen_Data.cpp
@@ -2188,6 +2379,10 @@ set(SCREEN_SOURCES
     src/screens/surface_analytics/Surface3DWidget.cpp
     src/screens/surface_analytics/SurfaceTableWidget.cpp
     src/screens/surface_analytics/SurfaceLineWidget.cpp
+    src/screens/surface_analytics/SurfaceReading.cpp
+    src/screens/surface_analytics/SurfaceGridPanel.cpp
+    src/screens/surface_analytics/SurfaceBasketPanel.cpp
+    src/screens/surface_analytics/SurfaceReadView.cpp
     src/screens/surface_analytics/SurfaceControlPanel.cpp
     src/screens/surface_analytics/SurfaceDataInspector.cpp
     # SurfaceAnalyticsScreen is split; see SurfaceAnalyticsScreen.cpp header.
@@ -2213,8 +2408,20 @@ set(SCREEN_SOURCES
 
     # Excel Spreadsheet
     src/screens/excel/ExcelScreen.cpp
+    src/screens/excel/ExcelScreen_Files.cpp
     src/screens/excel/SpreadsheetWidget.cpp
     src/screens/excel/FormulaEngine.cpp
+    src/screens/excel/CsvText.cpp
+    src/screens/excel/SafeFileWrite.cpp
+    src/screens/excel/SheetRecovery.cpp
+    src/screens/excel/SpreadsheetFile.cpp
+    src/screens/excel/XlsxFormat.cpp
+    src/screens/excel/XlsxFormula.cpp
+    src/screens/excel/XlsxPatch.cpp
+    src/screens/excel/XlsxReader.cpp
+    src/screens/excel/XlsxSheetXml.cpp
+    src/screens/excel/XlsxXml.cpp
+    src/screens/excel/XlsxZip.cpp
 
     # Government Data
     src/screens/gov_data/GovDataScreen.cpp
@@ -2235,8 +2442,11 @@ set(SCREEN_SOURCES
     src/screens/derivatives/DerivPricerCompute.cpp
     src/screens/derivatives/DerivChainModel.cpp
     src/screens/derivatives/DerivChainPage.cpp
+    src/screens/derivatives/DerivDensityChart.cpp
+    src/screens/derivatives/DerivOddsPanel.cpp
     src/screens/derivatives/DerivStrategyPage.cpp
     src/screens/derivatives/DerivScenarioPage.cpp
+    src/screens/derivatives/DerivStressPanel.cpp
     src/screens/derivatives/DerivCurvesPage.cpp
     src/screens/derivatives/DerivCreditPage.cpp
     src/screens/derivatives/DerivBookPage.cpp
@@ -2257,7 +2467,9 @@ set(SCREEN_SOURCES
     src/screens/fno/PayoffStripWidget.cpp
     src/screens/fno/TemplateToolbar.cpp
     src/screens/fno/OrderConfirmDialog.cpp
+    src/screens/fno/StrategyOrderFlow.cpp
     src/screens/fno/OISubTab.cpp
+    src/screens/fno/VolatilitySubTab.cpp
     src/screens/fno/MultiStrikeOIChart.cpp
     src/screens/fno/MaxPainChart.cpp
     src/screens/fno/OIBuildupTable.cpp
@@ -2273,10 +2485,14 @@ set(SCREEN_SOURCES
 
     # Asia Markets
     src/screens/asia_markets/AsiaMarketsScreen.cpp
+    src/screens/asia_markets/AsiaAnalysisPage.cpp
+    src/screens/asia_markets/AsiaDatedSeries.cpp
+    src/screens/asia_markets/AsiaSnapshotPanel.cpp
 
     # Geopolitics
     src/screens/geopolitics/GeopoliticsScreen.cpp
     src/screens/geopolitics/ConflictMonitorPanel.cpp
+    src/screens/geopolitics/GeoBriefingPanel.cpp
     src/screens/geopolitics/HDXDataPanel.cpp
     src/screens/geopolitics/RelationshipPanel.cpp
     src/screens/geopolitics/TradeAnalysisPanel.cpp
@@ -2306,11 +2522,15 @@ set(SCREEN_SOURCES
     src/screens/ai_quant_lab/QuantModulePanel_AdvancedDisplays_Factors.cpp
     src/screens/ai_quant_lab/QuantModulePanel_AIMLDisplays.cpp
     src/screens/ai_quant_lab/QuantModulePanel_CoreDisplays.cpp
+    src/screens/ai_quant_lab/SignalChurnView.cpp
+    src/screens/ai_quant_lab/ViewShiftView.cpp
     src/screens/ai_quant_lab/QuantModulePanel_Misc.cpp
     src/screens/ai_quant_lab/QuantModulePanel_HFT.cpp
     src/screens/ai_quant_lab/QuantModulePanel_LiveLearning.cpp
     src/screens/ai_quant_lab/QuantModulePanel_AutoLoad.cpp
     src/screens/ai_quant_lab/QuantModulePanel_Series.cpp
+    src/screens/ai_quant_lab/QuantModulePanel_SeriesOwn.cpp
+    src/screens/ai_quant_lab/QuantModulePanel_Export.cpp
 
     # Backtesting (shell + one file per sub-tab; see the BacktestingScreen.cpp header comment).
     src/screens/backtesting/BacktestingScreen.cpp
@@ -2331,6 +2551,8 @@ set(SCREEN_SOURCES
     src/screens/backtesting/BtWalkForwardView.cpp
     src/screens/backtesting/BtMonteCarloView.cpp
     src/screens/backtesting/BtCompareView.cpp
+    src/screens/backtesting/BtLuckView.cpp
+    src/screens/backtesting/BtRunSetView.cpp
     src/screens/backtesting/BtRunsTab.cpp
     src/screens/backtesting/BtCompareTab.cpp
     src/screens/backtesting/BtResearchTab.cpp
@@ -2354,6 +2576,7 @@ set(SCREEN_SOURCES
     src/screens/algo_trading/AlgoTabKit.cpp
     src/screens/algo_trading/AlertsView.cpp
     src/screens/algo_trading/DeploymentsView.cpp
+    src/screens/algo_trading/DeploymentCheckPanel.cpp
     src/screens/algo_trading/StrategyLibraryView.cpp
     src/screens/algo_trading/ScannerView.cpp
     src/screens/algo_trading/UniverseView.cpp
@@ -2364,6 +2587,8 @@ set(SCREEN_SOURCES
 
     # Economics
     src/screens/economics/EconomicsScreen.cpp
+    src/screens/economics/panels/EconComparable.cpp
+    src/screens/economics/panels/CurveMovesPanel.cpp
     src/screens/economics/panels/EconPanelBase.cpp
     src/screens/economics/panels/EconTableAnalysis.cpp
     src/screens/economics/panels/WorldBankPanel.cpp
@@ -2380,6 +2605,7 @@ set(SCREEN_SOURCES
     src/screens/economics/panels/EconomicCalendarPanel.cpp
     src/screens/economics/panels/BcbPanel.cpp
     src/screens/economics/panels/AkShareChinaPanel.cpp
+    src/screens/economics/panels/CountryPanel.cpp
     src/screens/economics/panels/OnsPanel.cpp
     src/screens/economics/panels/GlobalCentralBanksPanel.cpp
     src/screens/economics/panels/FederalReservePanel.cpp
@@ -2410,6 +2636,8 @@ set(SCREEN_SOURCES
     src/screens/polymarket/PolymarketPriceChart.cpp
     src/screens/polymarket/PolymarketLeaderboard.cpp
     src/screens/polymarket/PolymarketActivityFeed.cpp
+    src/screens/polymarket/PolymarketEdgePanel.cpp
+    src/screens/polymarket/PolymarketOfferChart.cpp
     src/screens/polymarket/PolymarketStatusBar.cpp
     src/screens/polymarket/PredictionAccountDialog.cpp
     src/screens/polymarket/ExchangePresentation.cpp
@@ -2420,6 +2648,7 @@ set(SCREEN_SOURCES
     src/screens/alpha_arena/EquityCurveWidget.cpp
     src/screens/alpha_arena/LeaderboardCards.cpp
     src/screens/alpha_arena/ArenaTabs.cpp
+    src/screens/alpha_arena/ArenaEvidencePanel.cpp
     src/screens/alpha_arena/NewCompetitionWizard.cpp
     src/screens/alpha_arena/panels/LiveModeGateDialog.cpp
 
@@ -2432,6 +2661,7 @@ set(SCREEN_SOURCES
     src/screens/alt_investments/AltWorkbenchKit.cpp
     src/screens/alt_investments/AltPrivateMarketsPanel.cpp
     src/screens/alt_investments/AltRealEstatePanel.cpp
+    src/screens/alt_investments/AltInsightViews.cpp
     src/screens/alt_investments/AltFundAnalyticsPanel.cpp
     src/screens/alt_investments/AltAllocationPanel.cpp
     src/screens/alt_investments/AltDueDiligencePanel.cpp
@@ -2448,6 +2678,7 @@ set(SCREEN_SOURCES
     src/screens/agent_config/AgentRunPanel.cpp
     src/screens/agent_config/AgentTranscriptView.cpp
     src/screens/agent_config/AgentRunsPanel.cpp
+    src/screens/agent_config/AgentRunCostsView.cpp
     src/screens/agent_config/AgentSchedulesPanel.cpp
     src/screens/agent_config/AgentPromptTemplates.cpp
     src/screens/agent_config/AgentRunCommon.cpp
@@ -2457,6 +2688,7 @@ set(SCREEN_SOURCES
 
     # QuantLib Suite — endpoint catalogs split out; see header comment.
     src/screens/quantlib/QuantLibScreen.cpp
+    src/screens/quantlib/QuantLibScreen_Market.cpp
     src/screens/quantlib/QuantLibScreen_Data.cpp
     src/screens/quantlib/QuantLibParamForm.cpp
     src/screens/quantlib/QuantLibResultView.cpp
@@ -2475,6 +2707,7 @@ set(SCREEN_SOURCES
     src/screens/ma_analytics/MAComparisonPanel.cpp
     src/screens/ma_analytics/MaDealsModel.cpp
     src/screens/ma_analytics/MaDealsWorkspace.cpp
+    src/screens/ma_analytics/MaDealInsightViews.cpp
     src/screens/ma_analytics/MaDealGrid.cpp
     src/screens/ma_analytics/MaFootballField.cpp
     src/screens/ma_analytics/MaFootballFieldTab.cpp
@@ -2502,6 +2735,18 @@ set(SCREEN_SOURCES
     src/screens/equity_research/EquityFinancialsStatements.cpp
     src/screens/equity_research/EquityFinancialsRatios.cpp
     src/screens/equity_research/EquityFilingsTab.cpp
+    src/screens/equity_research/EquityExchangeFilings.cpp
+    src/screens/equity_research/EquityFilingReader.cpp
+    src/screens/equity_research/EquitySavedValuations.cpp
+    src/screens/equity_research/EquityFairValuePanel.cpp
+    src/screens/equity_research/EquityReportSource.cpp
+    src/screens/equity_research/EquityStrengthPanel.cpp
+    src/screens/equity_research/EquitySurprisePanel.cpp
+    src/screens/equity_research/EquityReturnSourcesPanel.cpp
+    src/screens/equity_research/EquityPriceBehaviourPanel.cpp
+    src/screens/equity_research/EquityFinancialsCompare.cpp
+    src/screens/equity_research/EquityStatementCompare.cpp
+    src/screens/equity_research/EquityIncomeFlowPanel.cpp
     src/screens/equity_research/EquityResearchLinks.cpp
     src/screens/equity_research/EquityAnalysisTab.cpp
     src/screens/equity_research/EquityValuationTab.h
@@ -2514,6 +2759,11 @@ set(SCREEN_SOURCES
     src/screens/equity_research/EquityOwnershipTab.cpp
     src/screens/calendars/CalendarsScreen.cpp
     src/screens/calendars/CalendarPanel.cpp
+    src/screens/calendars/CalendarActionBar.cpp
+    src/screens/calendars/CalendarScoreboards.cpp
+    src/screens/calendars/CalendarUi.cpp
+    src/screens/calendars/EconWeekPanel.cpp
+    src/screens/calendars/NamesCalendarPanel.cpp
     src/screens/equity_research/EquityNewsTab.cpp
     src/screens/equity_research/EquitySentimentTab.cpp
 
@@ -2522,6 +2772,8 @@ set(SCREEN_SOURCES
     src/screens/portfolio/PortfolioLedgerDialogs.cpp
     src/screens/portfolio/PortfolioScreen_Ledger.cpp
     src/screens/portfolio/views/TaxLotsView.cpp
+    src/screens/portfolio/views/PortfolioDecisionsView.cpp
+    src/screens/portfolio/views/PortfolioFundamentalsView.cpp
     src/screens/portfolio/views/IncomeView.cpp
     src/screens/portfolio/views/StressTestPanel.cpp
     src/screens/portfolio/views/RiskWhatIfPanel.cpp
@@ -2592,6 +2844,8 @@ set(SCREEN_SOURCES
     src/screens/crypto_center/tabs/ActivityTab.cpp
     src/screens/crypto_center/panels/SwapPanel.cpp
     src/screens/crypto_center/panels/HoldingsTable.cpp
+    src/screens/crypto_center/panels/AllocationPanel.cpp
+    src/screens/crypto_center/panels/TokenFlowPanel.cpp
     src/screens/crypto_center/panels/FeeDiscountPanel.cpp
     # Crypto Center — Phase 5 (buyback & burn dashboard)
     src/screens/crypto_center/tabs/RoadmapTab.cpp
@@ -2624,6 +2878,7 @@ set(APP_SOURCES
     src/app/WindowFrame_Actions.cpp
     # DockScreenRouter split; see DockScreenRouter.cpp header.
     src/app/DockScreenRouter.cpp
+    src/app/LeaveTerminal.cpp
     src/app/DockScreenRouter_Navigation.cpp
     src/app/DockScreenRouter_PanelOps.cpp
     src/app/DockScreenRouter_Materialize.cpp
@@ -2667,6 +2922,10 @@ set_source_files_properties(
     src/screens/ai_chat/AiChatComposer.cpp
     src/screens/ai_chat/AiChatStartPage.cpp
     src/screens/ai_chat/ChatBubbleController.cpp
+    src/screens/ai_chat/AiChatWire.cpp
+    src/screens/ai_chat/AttachmentPreview.cpp
+    src/screens/ai_chat/AttachmentMenu.cpp
+    src/screens/ai_chat/AiChatScreen_Attachments.cpp
     src/screens/ai_quant_lab/AIQuantLabScreen.cpp
     src/screens/ai_quant_lab/QuantModulePanel.cpp
     src/screens/ai_quant_lab/QuantModulePanel_Results.cpp
@@ -2686,11 +2945,15 @@ set_source_files_properties(
     src/screens/ai_quant_lab/QuantModulePanel_AdvancedDisplays_Factors.cpp
     src/screens/ai_quant_lab/QuantModulePanel_AIMLDisplays.cpp
     src/screens/ai_quant_lab/QuantModulePanel_CoreDisplays.cpp
+    src/screens/ai_quant_lab/SignalChurnView.cpp
+    src/screens/ai_quant_lab/ViewShiftView.cpp
     src/screens/ai_quant_lab/QuantModulePanel_Misc.cpp
     src/screens/ai_quant_lab/QuantModulePanel_HFT.cpp
     src/screens/ai_quant_lab/QuantModulePanel_LiveLearning.cpp
     src/screens/ai_quant_lab/QuantModulePanel_AutoLoad.cpp
     src/screens/ai_quant_lab/QuantModulePanel_Series.cpp
+    src/screens/ai_quant_lab/QuantModulePanel_SeriesOwn.cpp
+    src/screens/ai_quant_lab/QuantModulePanel_Export.cpp
     src/screens/akshare/AkShareScreen.cpp
     src/screens/algo_trading/AlgoTradingScreen.cpp
     src/screens/algo_trading/DeploymentDashboard.cpp
@@ -2705,6 +2968,7 @@ set_source_files_properties(
     src/screens/algo_trading/AlgoTabKit.cpp
     src/screens/algo_trading/AlertsView.cpp
     src/screens/algo_trading/DeploymentsView.cpp
+    src/screens/algo_trading/DeploymentCheckPanel.cpp
     src/screens/algo_trading/StrategyLibraryView.cpp
     src/screens/algo_trading/ScannerView.cpp
     src/screens/algo_trading/UniverseView.cpp
@@ -2712,6 +2976,7 @@ set_source_files_properties(
     src/screens/alpha_arena/EquityCurveWidget.cpp
     src/screens/alpha_arena/LeaderboardCards.cpp
     src/screens/alpha_arena/ArenaTabs.cpp
+    src/screens/alpha_arena/ArenaEvidencePanel.cpp
     src/screens/alpha_arena/NewCompetitionWizard.cpp
     src/screens/alpha_arena/panels/LiveModeGateDialog.cpp
     src/screens/alt_investments/AltInvestmentsScreen.cpp
@@ -2722,10 +2987,14 @@ set_source_files_properties(
     src/screens/alt_investments/AltWorkbenchKit.cpp
     src/screens/alt_investments/AltPrivateMarketsPanel.cpp
     src/screens/alt_investments/AltRealEstatePanel.cpp
+    src/screens/alt_investments/AltInsightViews.cpp
     src/screens/alt_investments/AltFundAnalyticsPanel.cpp
     src/screens/alt_investments/AltAllocationPanel.cpp
     src/screens/alt_investments/AltDueDiligencePanel.cpp
     src/screens/asia_markets/AsiaMarketsScreen.cpp
+    src/screens/asia_markets/AsiaAnalysisPage.cpp
+    src/screens/asia_markets/AsiaDatedSeries.cpp
+    src/screens/asia_markets/AsiaSnapshotPanel.cpp
     src/screens/auth/ForgotPasswordScreen.cpp
     src/screens/auth/LockScreen.cpp
     src/screens/auth/LoginScreen.cpp
@@ -2749,6 +3018,8 @@ set_source_files_properties(
     src/screens/backtesting/BtWalkForwardView.cpp
     src/screens/backtesting/BtMonteCarloView.cpp
     src/screens/backtesting/BtCompareView.cpp
+    src/screens/backtesting/BtLuckView.cpp
+    src/screens/backtesting/BtRunSetView.cpp
     src/screens/backtesting/BtRunsTab.cpp
     src/screens/backtesting/BtCompareTab.cpp
     src/screens/backtesting/BtResearchTab.cpp
@@ -2765,6 +3036,8 @@ set_source_files_properties(
     # Added 2026-10: kept out of unity batches so adding them does not
     # re-batch (and possibly collide) every later service file.
     src/services/connectivity/ConnectivityService.cpp
+    src/services/connectivity/NetworkMonitor.cpp
+    src/services/connectivity/ProxyService.cpp
     src/services/web_scrape/WebScrapeService.cpp
     src/screens/crypto_trading/CryptoBottomPanel.cpp
     src/screens/crypto_trading/CryptoChart.cpp
@@ -2779,9 +3052,12 @@ set_source_files_properties(
     src/screens/crypto_trading/CryptoTradingScreen_AsyncFetch.cpp
     src/screens/crypto_trading/CryptoWatchlist.cpp
     src/screens/crypto_trading/CryptoDepthChart.cpp
+    src/screens/crypto_trading/CryptoFlowPanel.cpp
+    src/screens/crypto_trading/CryptoPerpetualsPanel.cpp
     # EquityTradingScreen split; see header comment.
     src/screens/equity_trading/EquityTradingScreen.cpp
     src/screens/equity_trading/EquityTradingScreen_Paper.cpp
+    src/screens/equity_trading/EquityTradingScreen_ChartOrders.cpp
     src/screens/equity_trading/EquitySymbolBox.cpp
     src/screens/equity_trading/EquityQuoteSnapshot.cpp
     src/screens/equity_trading/EquityTradingScreen_Streams.cpp
@@ -2800,12 +3076,29 @@ set_source_files_properties(
     src/screens/equity_trading/EquityCommandBar.cpp
     src/screens/equity_trading/EquityStyle.cpp
     src/screens/common/PaperBlotterPanel.cpp
+    src/screens/common/RecoveryDialog.cpp
+    src/screens/common/RecoveryStore.cpp
+    src/screens/common/SeriesContextPanel.cpp
+    src/screens/common/TableProfileView.cpp
+    src/screens/common/SeriesInsightView.cpp
+    src/screens/common/SeriesLinksPanel.cpp
+    src/screens/common/PeerComparisonPanel.cpp
+    src/screens/common/MoveCheckStrip.cpp
     src/screens/equity_trading/AccountManagementDialog.cpp
     src/screens/equity_trading/BroadcastOrderDialog.cpp
     src/screens/equity_trading/BasketOrdersDialog.cpp
+    src/screens/equity_trading/ModifyOrderDialog.cpp
+    src/screens/equity_trading/ProtectPositionDialog.cpp
+    src/screens/equity_trading/TriggerOrderDialog.cpp
+    src/screens/equity_trading/TriggerOrdersPanel.cpp
     src/screens/equity_trading/OrderConfirmDialog.cpp
     src/screens/equity_trading/PortfolioReplicationDialog.cpp
     src/screens/portfolio_monitor/PortfolioMonitorScreen.cpp
+    src/screens/trade_journal/JournalKit.cpp
+    src/screens/trade_journal/JournalTradesView.cpp
+    src/screens/trade_journal/JournalCharts.cpp
+    src/screens/trade_journal/JournalDialogs.cpp
+    src/screens/trade_journal/TradeJournalScreen.cpp
     # Feed monitor (reusable across screens)
     src/screens/common/feeds/FeedCardView.cpp
     src/screens/common/feeds/FeedTableView.cpp
@@ -2845,6 +3138,7 @@ set_source_files_properties(
     src/screens/dashboard/canvas/AddWidgetDialog.cpp
     src/screens/dashboard/canvas/DashboardCanvas.cpp
     src/screens/dashboard/canvas/DashboardTemplates.cpp
+    src/screens/dashboard/canvas/GridLayoutCodec.cpp
     src/screens/dashboard/canvas/PlaceholderOverlay.cpp
     src/screens/dashboard/canvas/TemplatePicker.cpp
     src/screens/dashboard/canvas/WidgetRegistry.cpp
@@ -2856,6 +3150,10 @@ set_source_files_properties(
     src/screens/dashboard/widgets/NewsWidget.cpp
     src/screens/dashboard/widgets/PerformanceWidget.cpp
     src/screens/dashboard/widgets/PortfolioSummaryWidget.cpp
+    src/screens/dashboard/widgets/PortfolioDayView.cpp
+    src/screens/dashboard/widgets/PortfolioDayWidget.cpp
+    src/screens/dashboard/widgets/CurrencyStrengthView.cpp
+    src/screens/dashboard/widgets/CurrencyStrengthWidget.cpp
     src/screens/dashboard/widgets/QuickTradeWidget.cpp
     src/screens/dashboard/widgets/OpenPositionsWidget.cpp
     src/screens/dashboard/widgets/OrderBookMiniWidget.cpp
@@ -2884,6 +3182,7 @@ set_source_files_properties(
     src/screens/screener/ScreenerScreen.cpp
     src/screens/screener/ScreenerResultsModel.cpp
     src/screens/screener/ScreenerCriteriaBuilder.cpp
+    src/screens/screener/ScreenerMapView.cpp
     src/screens/dashboard/widgets/StockQuoteWidget.cpp
     src/screens/dashboard/widgets/TopMoversWidget.cpp
     src/screens/dashboard/widgets/RecentFilesWidget.cpp
@@ -2912,6 +3211,8 @@ set_source_files_properties(
     src/screens/crypto_center/tabs/ActivityTab.cpp
     src/screens/crypto_center/panels/SwapPanel.cpp
     src/screens/crypto_center/panels/HoldingsTable.cpp
+    src/screens/crypto_center/panels/AllocationPanel.cpp
+    src/screens/crypto_center/panels/TokenFlowPanel.cpp
     src/screens/crypto_center/panels/FeeDiscountPanel.cpp
     src/screens/crypto_center/tabs/RoadmapTab.cpp
     src/screens/crypto_center/panels/BuybackBurnPanel.cpp
@@ -2937,8 +3238,11 @@ set_source_files_properties(
     src/screens/derivatives/DerivPricerCompute.cpp
     src/screens/derivatives/DerivChainModel.cpp
     src/screens/derivatives/DerivChainPage.cpp
+    src/screens/derivatives/DerivDensityChart.cpp
+    src/screens/derivatives/DerivOddsPanel.cpp
     src/screens/derivatives/DerivStrategyPage.cpp
     src/screens/derivatives/DerivScenarioPage.cpp
+    src/screens/derivatives/DerivStressPanel.cpp
     src/screens/derivatives/DerivCurvesPage.cpp
     src/screens/derivatives/DerivCreditPage.cpp
     src/screens/derivatives/DerivBookPage.cpp
@@ -2955,7 +3259,9 @@ set_source_files_properties(
     src/screens/fno/PayoffStripWidget.cpp
     src/screens/fno/TemplateToolbar.cpp
     src/screens/fno/OrderConfirmDialog.cpp
+    src/screens/fno/StrategyOrderFlow.cpp
     src/screens/fno/OISubTab.cpp
+    src/screens/fno/VolatilitySubTab.cpp
     src/screens/fno/MultiStrikeOIChart.cpp
     src/screens/fno/MaxPainChart.cpp
     src/screens/fno/OIBuildupTable.cpp
@@ -2966,8 +3272,22 @@ set_source_files_properties(
     src/screens/fno/MultiStraddleChart.cpp
     src/screens/fno/ScreenerSubTab.cpp
     src/screens/economics/EconomicsScreen.cpp
+    src/screens/economics/panels/EconComparable.cpp
+    src/screens/economics/panels/CurveMovesPanel.cpp
     src/screens/equity_research/EquityAnalysisTab.cpp
     src/screens/equity_research/EquityFilingsTab.cpp
+    src/screens/equity_research/EquityExchangeFilings.cpp
+    src/screens/equity_research/EquityFilingReader.cpp
+    src/screens/equity_research/EquitySavedValuations.cpp
+    src/screens/equity_research/EquityFairValuePanel.cpp
+    src/screens/equity_research/EquityReportSource.cpp
+    src/screens/equity_research/EquityStrengthPanel.cpp
+    src/screens/equity_research/EquitySurprisePanel.cpp
+    src/screens/equity_research/EquityReturnSourcesPanel.cpp
+    src/screens/equity_research/EquityPriceBehaviourPanel.cpp
+    src/screens/equity_research/EquityFinancialsCompare.cpp
+    src/screens/equity_research/EquityStatementCompare.cpp
+    src/screens/equity_research/EquityIncomeFlowPanel.cpp
     src/screens/equity_research/EquityFinancialsTab.cpp
     src/screens/equity_research/EquityFinancialsView.cpp
     src/screens/equity_research/EquityFinancialsCommon.cpp
@@ -2986,6 +3306,11 @@ set_source_files_properties(
     src/screens/equity_research/EquityOwnershipTab.cpp
     src/screens/calendars/CalendarsScreen.cpp
     src/screens/calendars/CalendarPanel.cpp
+    src/screens/calendars/CalendarActionBar.cpp
+    src/screens/calendars/CalendarScoreboards.cpp
+    src/screens/calendars/CalendarUi.cpp
+    src/screens/calendars/EconWeekPanel.cpp
+    src/screens/calendars/NamesCalendarPanel.cpp
     src/screens/equity_research/EquityResearchScreen.cpp
     src/screens/equity_research/EquityStatementModel.cpp
     src/screens/equity_research/EquityResearchUi.cpp
@@ -2995,10 +3320,23 @@ set_source_files_properties(
     src/screens/equity_research/EquitySentimentTab.cpp
     src/screens/equity_research/EquityTechnicalsTab.cpp
     src/screens/excel/ExcelScreen.cpp
+    src/screens/excel/ExcelScreen_Files.cpp
     src/screens/excel/SpreadsheetWidget.cpp
     src/screens/excel/FormulaEngine.cpp
+    src/screens/excel/CsvText.cpp
+    src/screens/excel/SafeFileWrite.cpp
+    src/screens/excel/SheetRecovery.cpp
+    src/screens/excel/SpreadsheetFile.cpp
+    src/screens/excel/XlsxFormat.cpp
+    src/screens/excel/XlsxFormula.cpp
+    src/screens/excel/XlsxPatch.cpp
+    src/screens/excel/XlsxReader.cpp
+    src/screens/excel/XlsxSheetXml.cpp
+    src/screens/excel/XlsxXml.cpp
+    src/screens/excel/XlsxZip.cpp
     src/screens/file_manager/FileManagerScreen.cpp
     src/screens/geopolitics/ConflictMonitorPanel.cpp
+    src/screens/geopolitics/GeoBriefingPanel.cpp
     src/screens/geopolitics/GeopoliticsScreen.cpp
     src/screens/geopolitics/HDXDataPanel.cpp
     src/screens/geopolitics/RelationshipPanel.cpp
@@ -3030,6 +3368,7 @@ set_source_files_properties(
     src/screens/ma_analytics/MAComparisonPanel.cpp
     src/screens/ma_analytics/MaDealsModel.cpp
     src/screens/ma_analytics/MaDealsWorkspace.cpp
+    src/screens/ma_analytics/MaDealInsightViews.cpp
     src/screens/ma_analytics/MaDealGrid.cpp
     src/screens/ma_analytics/MaFootballField.cpp
     src/screens/ma_analytics/MaFootballFieldTab.cpp
@@ -3055,6 +3394,7 @@ set_source_files_properties(
     src/screens/markets/MarketsPulseRibbon.cpp
     src/screens/markets/MarketsDetailPane.cpp
     src/screens/markets/MarketsOverviewViews.cpp
+    src/screens/markets/MarketsTrendView.cpp
     src/screens/markets/MarketsSymbolEntry.cpp
     src/screens/mcp_servers/McpServersScreen.cpp
     src/screens/mcp_servers/McpServersScreen_Layout.cpp
@@ -3063,6 +3403,7 @@ set_source_files_properties(
     src/screens/agent_config/AgentRunPanel.cpp
     src/screens/agent_config/AgentTranscriptView.cpp
     src/screens/agent_config/AgentRunsPanel.cpp
+    src/screens/agent_config/AgentRunCostsView.cpp
     src/screens/agent_config/AgentSchedulesPanel.cpp
     src/screens/agent_config/AgentPromptTemplates.cpp
     src/screens/agent_config/AgentRunCommon.cpp
@@ -3076,6 +3417,7 @@ set_source_files_properties(
     src/screens/news/NewsFeedPanel.cpp
     src/screens/news/NewsScreen.cpp
     src/screens/news/NewsAnalyticsPanel.cpp
+    src/screens/news/NewsReactionView.cpp
     src/screens/news/NewsSidePanel.cpp
     src/screens/news/NewsTickerStrip.cpp
     src/screens/news/dialogs/RssFeedManagerDialog.cpp
@@ -3118,6 +3460,8 @@ set_source_files_properties(
     src/screens/portfolio/PortfolioLedgerDialogs.cpp
     src/screens/portfolio/PortfolioScreen_Ledger.cpp
     src/screens/portfolio/views/TaxLotsView.cpp
+    src/screens/portfolio/views/PortfolioDecisionsView.cpp
+    src/screens/portfolio/views/PortfolioFundamentalsView.cpp
     src/screens/portfolio/views/IncomeView.cpp
     src/screens/portfolio/views/StressTestPanel.cpp
     src/screens/portfolio/views/RiskWhatIfPanel.cpp
@@ -3144,6 +3488,7 @@ set_source_files_properties(
     src/screens/relationship_map/RelationshipGraphModel.cpp
     src/screens/relationship_map/RelationshipGraphLayout.cpp
     src/screens/relationship_map/RelationshipLinkedViews.cpp
+    src/screens/relationship_map/RelationshipFlowView.cpp
     src/screens/relationship_map/RelationshipMapCharts.cpp
     src/screens/report_builder/ComponentToolbar.cpp
     src/screens/report_builder/DocumentCanvas.cpp
@@ -3161,6 +3506,8 @@ set_source_files_properties(
     src/screens/settings/AppearanceSection.cpp
     src/screens/settings/CredentialsSection.cpp
     src/screens/settings/DataSourcesSection.cpp
+    src/screens/settings/MarketSourcesPanel.cpp
+    src/screens/settings/ProxyPanel.cpp
     src/screens/settings/DeveloperSection.cpp
     src/screens/settings/GeneralSection.cpp
     src/screens/settings/KeybindingsSection.cpp
@@ -3177,6 +3524,7 @@ set_source_files_properties(
     src/screens/settings/SecuritySection.cpp
     src/screens/settings/SettingsScreen.cpp
     src/screens/settings/StorageSection.cpp
+    src/screens/settings/BackupsPanel.cpp
     src/screens/setup/SetupScreen.cpp
     src/screens/launchpad/LaunchpadScreen.cpp
     src/screens/launchpad/OnboardingTour.cpp
@@ -3193,14 +3541,20 @@ set_source_files_properties(
     src/screens/surface_analytics/SurfaceDataInspector.cpp
     src/screens/surface_analytics/SurfaceDemoData.cpp
     src/screens/surface_analytics/SurfaceLineWidget.cpp
+    src/screens/surface_analytics/SurfaceReading.cpp
+    src/screens/surface_analytics/SurfaceGridPanel.cpp
+    src/screens/surface_analytics/SurfaceBasketPanel.cpp
+    src/screens/surface_analytics/SurfaceReadView.cpp
     src/screens/surface_analytics/SurfaceTableWidget.cpp
     src/screens/trade_viz/TradeVizScreen.cpp
+    src/screens/trade_viz/TradeDependencePanel.cpp
     src/screens/watchlist/WatchlistScreen.cpp
     src/screens/watchlist/WatchlistColumns.cpp
     src/screens/watchlist/WatchlistModel.cpp
     src/screens/watchlist/WatchlistView.cpp
     src/screens/watchlist/WatchlistDetailPane.cpp
     src/screens/watchlist/WatchlistAnalyticsViews.cpp
+    src/screens/watchlist/WatchlistInsightsView.cpp
     src/screens/watchlist/WatchlistAlertDialog.cpp
     src/screens/watchlist/WatchlistImportExport.cpp
     src/screens/watchlist/WatchlistScreen_Data.cpp
@@ -3340,6 +3694,8 @@ set_source_files_properties(
     src/screens/polymarket/PolymarketPriceChart.cpp
     src/screens/polymarket/PolymarketLeaderboard.cpp
     src/screens/polymarket/PolymarketActivityFeed.cpp
+    src/screens/polymarket/PolymarketEdgePanel.cpp
+    src/screens/polymarket/PolymarketOfferChart.cpp
     src/screens/polymarket/PolymarketStatusBar.cpp
     src/screens/polymarket/PredictionAccountDialog.cpp
     src/screens/polymarket/PolymarketOrderBlotter.cpp
@@ -3348,6 +3704,7 @@ set_source_files_properties(
     src/screens/chat_mode/ChatModeService.cpp
     src/screens/chat_mode/TerminalToolBridge.cpp
     src/screens/quantlib/QuantLibScreen.cpp
+    src/screens/quantlib/QuantLibScreen_Market.cpp
     src/screens/quantlib/QuantLibScreen_Data.cpp
     src/screens/quantlib/QuantLibParamForm.cpp
     src/screens/quantlib/QuantLibResultView.cpp
@@ -3416,6 +3773,7 @@ set_source_files_properties(
     src/app/WindowFrame_Layout.cpp
     src/app/WindowFrame_Actions.cpp
     src/app/DockScreenRouter.cpp
+    src/app/LeaveTerminal.cpp
     src/app/DockScreenRouter_Navigation.cpp
     src/app/DockScreenRouter_PanelOps.cpp
     src/app/DockScreenRouter_Materialize.cpp
@@ -3435,6 +3793,7 @@ set_source_files_properties(
 # ODR clashes that masked compile errors in early Phase 5c integration.
 set_source_files_properties(
     src/services/alpha_arena/ArenaStore.cpp
+    src/services/alpha_arena/ArenaEvidence.cpp
     src/services/alpha_arena/ArenaIndicators.cpp
     src/services/alpha_arena/ArenaDecisionParser.cpp
     src/services/alpha_arena/PaperExchange.cpp
@@ -3501,6 +3860,7 @@ set_source_files_properties(
     src/mcp/core/CoreToolsSelfTest.cpp
     src/mcp/core/ReportTool.cpp
     src/mcp/core/ReportToolBackend.cpp
+    src/mcp/core/ScreenReadout.cpp
     src/algo_engine/fno/FnoAlgoSelftest.cpp
     src/algo_engine/fno/FnoLegResolver.cpp
     src/trading/PaperTradingSelftest.cpp
@@ -3546,6 +3906,7 @@ set_source_files_properties(
     # Phase 2 broker WebSocket adapters — each defines file-scope kWsUrl /
     # anonymous-namespace helpers; keep out of unity to avoid ODR clashes
     src/trading/websocket/BrokerWebSocketBase.cpp
+    src/trading/websocket/BrokerFeedFactory.cpp
     src/trading/websocket/NorenWebSocket.cpp
     src/trading/websocket/AliceBlueWebSocket.cpp
     src/trading/websocket/ShoonyaWebSocket.cpp
@@ -3573,6 +3934,11 @@ set_source_files_properties(
     src/services/options/ScenarioMath.cpp
     src/services/options/RatesMath.cpp
     src/services/options/DerivMarketData.cpp
+    src/services/options/ExchangeOptions.cpp
+    src/services/options/ExchangeOptionsService.cpp
+    src/services/options/ChainMath.cpp
+    src/services/options/StrategyOrders.cpp
+    src/services/options/ChainSurfaces.cpp
     src/services/options/FreeOptionChainService.cpp
     src/services/options/CurveDataService.cpp
     src/services/options/CreditMath.cpp
@@ -3665,6 +4031,7 @@ set_source_files_properties(
     src/services/agent_tasks/RunTemplates.cpp
     src/services/agent_tasks/RunTemplateLibrary.cpp
     src/services/agent_tasks/ScheduleLogic.cpp
+    src/services/agent_tasks/RunEconomics.cpp
     src/services/agent_tasks/TaskRunScheduler.cpp
     src/screens/chat_mode/ComposerContextBar.cpp
     src/screens/chat_mode/RunListPanel.cpp
@@ -3695,6 +4062,7 @@ set_source_files_properties(
     src/trading/instruments/InstrumentNormalize.cpp
     src/trading/instruments/InstrumentDecompress.cpp
     src/trading/instruments/InstrumentDownload.cpp
+    src/trading/instruments/AngelOneInstrumentParser.cpp
     src/trading/instruments/InstrumentSources.cpp
     src/trading/instruments/parsers/NorenSymbolParser.cpp
     src/trading/instruments/parsers/ShoonyaInstrumentSource.cpp
@@ -3708,6 +4076,67 @@ set_source_files_properties(
     src/trading/instruments/parsers/AliceBlueInstrumentParser.cpp
     src/trading/instruments/parsers/SamcoInstrumentParser.cpp
     src/trading/instruments/parsers/TradejiniInstrumentParser.cpp
+    PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE
+)
+
+# Insight panels (what the data of a tab says as a whole): their charts and the maths behind them.
+# Their file-scope names are prefixed, but new files that join a
+# batch re-batch every source after them: kept out.
+set_source_files_properties(
+    src/services/analytics/TableCells.cpp
+    src/services/analytics/TableProfile.cpp
+    src/services/analytics/PeerComparison.cpp
+    src/services/economics/CountryGroups.cpp
+    src/services/analytics/GridReading.cpp
+    src/services/analytics/BasketDiversity.cpp
+    src/services/options/ImpliedDistribution.cpp
+    src/services/options/StressSplit.cpp
+    src/services/prediction/PredictionEdge.cpp
+    src/services/analytics/FlowEvidence.cpp
+    src/services/portfolio/DecisionFacts.cpp
+    src/services/portfolio/BookFundamentals.cpp
+    src/services/markets/CurrencyStrength.cpp
+    src/services/portfolio/PortfolioDay.cpp
+    src/services/alt_investments/AltInsights.cpp
+    src/services/ma_analytics/DealInsights.cpp
+    src/services/algo_trading/DeploymentCheck.cpp
+    src/services/algo_trading/TestedRules.cpp
+    src/algo_engine/PaperBook.cpp
+    src/algo_engine/PublicQuoteFeed.cpp
+    src/algo_engine/AlgoPaperSelftest.cpp
+    src/services/screener/ScreenMap.cpp
+    src/services/backtesting/RunEvidence.cpp
+    src/services/equity/SurpriseReaction.cpp
+    src/services/equity/ReturnSources.cpp
+    src/services/equity/FairValueRanges.cpp
+    src/services/analytics/SeriesLinks.cpp
+    src/services/analytics/CreditOutlook.cpp
+    src/services/economics/TradeDependence.cpp
+    src/services/wallet/WalletInsight.cpp
+    src/services/relationship_map/HolderFlows.cpp
+    src/services/geopolitics/EventBrief.cpp
+    src/services/equity/PriceBehaviour.cpp
+    src/services/news/HeadlineReaction.cpp
+    src/services/analytics/YieldCurveMoves.cpp
+    src/services/equity/IncomeFlow.cpp
+    src/services/equity/CalendarScore.cpp
+    src/services/analytics/NormalDay.cpp
+    src/services/analytics/ListDynamics.cpp
+    src/ui/widgets/algo/TradeEvidencePanel.cpp
+    src/services/analytics/TradeSetStats.cpp
+    src/ui/widgets/RunComparison.cpp
+    src/ui/charts/ScatterChart.cpp
+    src/ui/charts/RangeRows.cpp
+    src/ui/charts/SankeyChart.cpp
+    src/ui/charts/PriceProfileChart.cpp
+    src/ui/charts/LiquidityMap.cpp
+    src/ui/widgets/InsightList.cpp
+    src/services/portfolio/PortfolioDecisions.cpp
+    src/services/analytics/SeriesStats.cpp
+    src/services/analytics/MarketMicro.cpp
+    src/services/analytics/MarketInternals.cpp
+    src/services/analytics/SeriesContext.cpp
+    src/services/akshare/AkSnapshot.cpp
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE
 )
 
@@ -3749,6 +4178,9 @@ set_source_files_properties(
     src/services/report_builder/ReportAiLlmBackend.cpp
     src/services/report_builder/ReportRegenerator.cpp
     src/services/report_builder/ReportScheduler.cpp
+    src/services/report_builder/ReportDocxWriter.cpp
+    src/services/report_builder/ReportWorkbook.cpp
+    src/services/report_builder/ReportWorkbook_Xlsx.cpp
     src/core/report/ReportZipWriter.cpp
     src/core/report/ReportOdtWriter.cpp
     src/core/report/ReportMarkdownWriter.cpp
@@ -3780,6 +4212,35 @@ set_source_files_properties(
     src/storage/sqlite/migrations/v067_order_latency.cpp
     src/storage/sqlite/migrations/v068_paper_gtt.cpp
     src/storage/repositories/NoteBoardRepository.cpp
+    src/storage/sqlite/migrations/v069_research_desk.cpp
+    src/storage/repositories/ResearchDeskRepository.cpp
+    src/services/screener/ScreenWatchService.cpp
+    src/services/equity/CalendarItem.cpp
+    src/services/equity/CalendarReminderService.cpp
+    src/services/equity/CompanyDatesService.cpp
+    src/services/equity/SavedValuation.cpp
+    src/services/equity/ValuationLibrary.cpp
+    src/services/equity/SectorBenchmark.cpp
+    src/services/equity/ValuationWorkbook.cpp
+    src/services/equity/ValuationWorkbook_Xlsx.cpp
+    src/services/news/NewsRuleService.cpp
+    src/services/news/NewsVolumeBaseline.cpp
+    src/storage/sqlite/migrations/v072_algo_deployment_state.cpp
+    src/storage/sqlite/migrations/v073_iv_history_expiry.cpp
+    src/storage/sqlite/migrations/v075_trading_desk.cpp
+    # Trade journal: recorded executions, the trades made of them, what they cost.
+    src/storage/sqlite/migrations/v077_trade_journal.cpp
+    src/storage/repositories/TradeJournalRepository.cpp
+    src/services/trade_journal/JournalKeys.cpp
+    src/services/trade_journal/JournalTrades.cpp
+    src/services/trade_journal/JournalExecution.cpp
+    src/services/trade_journal/JournalStats.cpp
+    src/services/trade_journal/JournalFills.cpp
+    src/services/trade_journal/JournalFiles.cpp
+    src/services/trade_journal/TradeJournalService.cpp
+    src/trading/charges/TradeCharges.cpp
+    src/trading/charges/BrokeragePlans.cpp
+    src/algo_engine/DeploymentStateStore.cpp
     src/ui/widgets/ScreenCommandBar.cpp
     src/ui/widgets/ScreenStatusBar.cpp
     # ui::FlowLayout / ui::KeySortProxy (file-scope helpers prefixed ksp_): kept out for the same reason.
@@ -3815,7 +4276,17 @@ set_source_files_properties(
 set_source_files_properties(
     src/services/notifications/providers/DeliveryOutcome.cpp
     src/services/notifications/providers/ProviderHttp.cpp
+    src/services/notifications/NotificationOutbox.cpp
     src/services/llm/ModelListParse.cpp
+    src/services/llm/OwnDataLoader.cpp
+    src/services/ai_quant_lab/SeriesCsv.cpp
+    src/services/ai_quant_lab/SignalChurn.cpp
+    src/services/ai_quant_lab/ViewShift.cpp
+    src/services/ai_quant_lab/SeriesFile.cpp
+    src/services/llm/ChatMediaStore.cpp
+    src/services/llm/LlmChatMedia.cpp
+    src/services/llm/LlmCostLedger.cpp
+    src/services/quantlib/QuantLibMarketData.cpp
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE
 )
 
@@ -4023,16 +4494,27 @@ set(FINCEPT_TS_FILES
     translations/fincept_es_ES.ts
     translations/fincept_fr_FR.ts
     translations/fincept_it_IT.ts
+    translations/fincept_ko_KR.ts
+    translations/fincept_ru_RU.ts
+    translations/fincept_ms_MY.ts
 )
 qt6_add_lrelease(FinceptTerminal
     TS_FILES ${FINCEPT_TS_FILES}
     QM_FILES_OUTPUT_VARIABLE FINCEPT_QM_FILES
+    OPTIONS -removeidentical
 )
-qt6_add_resources(FinceptTerminal "fincept_i18n"
-    PREFIX "/i18n"
-    BASE "${CMAKE_CURRENT_BINARY_DIR}"
-    FILES ${FINCEPT_QM_FILES}
-)
+# One resource per language: rcc writes C++ source, and with all of them in one file (some 100 MB) a
+# compiler runs out of memory. Compiled alone, never in a unity batch (see _FINCEPT_QRC_FILES).
+foreach(_fincept_qm IN LISTS FINCEPT_QM_FILES)
+    get_filename_component(_fincept_lang "${_fincept_qm}" NAME_WE)
+    qt6_add_resources(FinceptTerminal "i18n_${_fincept_lang}"
+        PREFIX "/i18n"
+        BASE "${CMAKE_CURRENT_BINARY_DIR}"
+        FILES "${_fincept_qm}"
+    )
+    set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/.qt/rcc/qrc_i18n_${_fincept_lang}.cpp"
+        PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON SKIP_AUTOGEN ON SKIP_PRECOMPILE_HEADERS ON)
+endforeach()
 
 # ── Optional translator-refresh target (manual) ───────────────────────────────
 # Run with:

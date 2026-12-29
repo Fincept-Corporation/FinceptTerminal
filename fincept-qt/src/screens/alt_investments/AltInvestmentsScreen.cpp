@@ -9,6 +9,7 @@
 #include "screens/alt_investments/AltInvestmentsScreen.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
 #include "core/session/ScreenStateManager.h"
 #include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
@@ -161,8 +162,25 @@ static QString alt_core_tr(const char* s) {
     return QCoreApplication::translate("AltInvestmentsScreen", s);
 }
 
+/// `(US)` after a product of US law or of the US Treasury, for a user in another country.
+static QList<AltCategory> alt_with_us_marked(QList<AltCategory> categories) {
+    static const QStringList kUsOnly = {QStringLiteral("variable-annuities"),
+                                        QStringLiteral("eia"),
+                                        QStringLiteral("tips"),
+                                        QStringLiteral("ibonds"),
+                                        QStringLiteral("stable-value"),
+                                        QStringLiteral("asset-location")};
+    if (core::market::data_country() == QLatin1String("US"))
+        return categories;
+    for (AltCategory& c : categories)
+        for (auto& a : c.analyzers)
+            if (kUsOnly.contains(a.id))
+                a.name = QCoreApplication::translate("AltInvestmentsScreen", "%1 (US)").arg(a.name);
+    return categories;
+}
+
 static QList<AltCategory> build_categories() {
-    return {
+    return alt_with_us_marked({
         {"bonds",
          alt_core_tr("Bonds & Fixed Income"),
          colors::chart_color(0).name(), // category accent (theme chart palette)
@@ -256,7 +274,8 @@ static QList<AltCategory> build_categories() {
          {
              {"covered-calls", alt_core_tr("Covered Call Strategy"),
               alt_core_tr("Tax consequences, opportunity cost, premium income")},
-             {"sri", alt_core_tr("SRI / ESG Funds"), alt_core_tr("Performance vs benchmark, screening and expense costs")},
+             {"sri", alt_core_tr("SRI / ESG Funds"),
+              alt_core_tr("Performance vs benchmark, screening and expense costs")},
              {"asset-location", alt_core_tr("Tax-Efficient Asset Location"),
               alt_core_tr("Optimal account placement, value added, municipal bond decision")},
          }},
@@ -268,7 +287,7 @@ static QList<AltCategory> build_categories() {
              {"digital-assets", alt_core_tr("Cryptocurrency"),
               alt_core_tr("Implied price, supply inflation, volume / market cap")},
          }},
-    };
+    });
 }
 
 // ── Constructor ──────────────────────────────────────────────────────────────
@@ -375,14 +394,33 @@ fincept::ui::result::Unit AltInvestmentsScreen::result_unit_for(const QString& k
     using U = fincept::ui::result::Unit;
     // Keys whose words would mislead the rules below (checked first).
     static const QHash<QString, U> kExact = {
-        {"loan_to_value", U::Fraction},          {"cash_on_cash_year1", U::Fraction},
-        {"annual_debt_service", U::Money},       {"debt_service", U::Money},
-        {"equity_required", U::Money},           {"bond_floor", U::Money},
-        {"cumulative_distributed", U::Money},    {"annual_dividend", U::Money},
-        {"indexed_minus_fixed_over_term", U::Money}, {"gross_value", U::Plain},
-        {"net_value", U::Plain},                 {"dscr", U::Plain},
-        {"dscr_year1", U::Plain},                {"min_dscr", U::Plain},
-        {"gross_rent_multiplier", U::Plain},     {"months", U::Integer},
+        {"loan_to_value", U::Fraction},
+        {"cash_on_cash_year1", U::Fraction},
+        {"annual_debt_service", U::Money},
+        {"debt_service", U::Money},
+        {"equity_required", U::Money},
+        {"bond_floor", U::Money},
+        {"cumulative_distributed", U::Money},
+        {"annual_dividend", U::Money},
+        {"indexed_minus_fixed_over_term", U::Money},
+        {"gross_value", U::Plain},
+        {"net_value", U::Plain},
+        {"dscr", U::Plain},
+        {"dscr_year1", U::Plain},
+        {"min_dscr", U::Plain},
+        {"gross_rent_multiplier", U::Plain},
+        {"months", U::Integer},
+        // A bond far below par yields more than 150%, which the size rule below takes for an amount.
+        {"yield_to_maturity", U::Fraction},
+        {"yield_to_call", U::Fraction},
+        {"credit_spread", U::Fraction},
+        {"spread_over_treasuries", U::Fraction},
+        {"nominal_return", U::Fraction},
+        {"real_return", U::Fraction},
+        {"outperformance", U::Money},
+        {"net_if_surrendered", U::Money},
+        {"final_year_real_payout", U::Money},
+        {"final_purchasing_power", U::Fraction},
     };
     const auto exact = kExact.constFind(key);
     if (exact != kExact.constEnd())

@@ -1,77 +1,81 @@
 #pragma once
-// OrderConfirmDialog — modal preview shown before the F&O Builder dispatches
-// a strategy as paper orders. Renders the leg table, computed premium /
-// max P/L, and an estimated basket margin (fetched async from
-// `IBroker::get_basket_margins` against the chain's broker).
+// OrderConfirmDialog — the one question before the legs of a strategy go out: every leg with its quantity,
+// price and product, the account and whether that is LIVE or PAPER, and the margin the broker asks for.
+// Account, product and kind of price can be changed here; what is confirmed is what the table shows.
 //
-// The dialog is purely presentational: it does NOT place orders. On accept,
-// `BuilderSubTab` reads `legs()` + `basket_margin()` and dispatches via
-// `pt_place_order`. This keeps the dialog reusable for live-trade preview
-// in a later phase without coupling it to the paper engine.
+// It places nothing: StrategyOrderFlow does, with account_id() and terms().
 
-#include "services/options/OptionChainTypes.h"
-#include "trading/TradingTypes.h"
+#include "screens/fno/StrategyTicket.h"
+#include "services/options/StrategyOrders.h"
 
 #include <QDialog>
-#include <QEvent>
-#include <QLabel>
-#include <QPointer>
-#include <QPushButton>
 #include <QString>
-#include <QTableWidget>
 
 #include <optional>
+
+class QComboBox;
+class QLabel;
+class QPushButton;
+class QTableWidget;
 
 namespace fincept::screens::fno {
 
 class OrderConfirmDialog : public QDialog {
     Q_OBJECT
   public:
-    OrderConfirmDialog(const fincept::services::options::Strategy& strategy,
-                       const fincept::services::options::OptionChain& chain, double premium, double max_profit,
-                       double max_loss, QWidget* parent = nullptr);
+    explicit OrderConfirmDialog(const StrategyTicket& ticket, QWidget* parent = nullptr);
 
-    /// Margin returned by the broker. Empty until the async fetch completes;
-    /// the dialog can be accepted without it (the loader times out at 5s).
-    std::optional<fincept::trading::BasketMargin> basket_margin() const { return margin_; }
+    QString account_id() const;
+    fincept::services::options::StrategyTerms terms() const;
+    /// What the broker asks for these legs; nothing before it has answered.
+    const std::optional<fincept::services::options::StrategyMargin>& margin() const { return margin_; }
 
-    const fincept::services::options::Strategy& strategy() const { return strategy_; }
+    /// Is there an account that can trade this broker's contracts?
+    static bool has_account(const QString& broker_id);
+    /// Why `legs` cannot be sent under `terms`, whatever the account; empty = they can.
+    static QString objection_to(const QVector<fincept::services::options::StrategyOrderLeg>& legs,
+                                const fincept::services::options::StrategyTerms& terms);
 
   protected:
     void changeEvent(QEvent* event) override;
 
   private:
-    void setup_ui(double premium, double max_profit, double max_loss);
-    void populate_legs();
-    void start_margin_fetch();
-    void on_margin_loaded(bool ok, fincept::trading::BasketMargin margin, QString error);
-    void retranslateUi();
-    /// Spot line, premium and max P/L from the figures passed in (also on a
-    /// currency / number-format change — nothing is recomputed or fetched).
-    void render_summary();
-    /// The basket-margin cell from margin_, when the broker answered.
+    void setup_ui();
+    void fill_choices();
+    /// Another account, product or kind of price.
+    void on_choice();
+    void render();
+    void render_legs();
     void render_margin();
+    void ask_margin();
+    /// Why the legs cannot be sent as they are; empty = they can.
+    QString objection() const;
 
-    fincept::services::options::Strategy strategy_;
-    fincept::services::options::OptionChain chain_;
-    std::optional<fincept::trading::BasketMargin> margin_;
-    double premium_ = 0.0;
-    double max_profit_ = 0.0;
-    double max_loss_ = 0.0;
-    QString ccy_; ///< the chain's premium currency (FnoFormat.h fno_chain_ccy)
+    StrategyTicket ticket_;
+    std::optional<fincept::services::options::StrategyMargin> margin_;
+    int margin_request_ = 0; ///< answers to an earlier choice are dropped
+    bool margin_waiting_ = false;
 
-    QTableWidget* legs_table_ = nullptr;
+    QLabel* mode_label_ = nullptr;
     QLabel* title_label_ = nullptr;
     QLabel* sub_label_ = nullptr;
-    /// "N of M legs will be placed" — makes preview/submission divergence
-    /// impossible to miss when some legs are toggled off or have zero lots.
-    QLabel* legs_note_ = nullptr;
-    QLabel* lbl_premium_ = nullptr;
-    QLabel* lbl_max_pnl_ = nullptr;
-    QLabel* lbl_margin_ = nullptr;
-    QLabel* key_premium_ = nullptr;
-    QLabel* key_max_pnl_ = nullptr;
-    QLabel* key_margin_ = nullptr;
+    QComboBox* account_combo_ = nullptr;
+    QComboBox* product_combo_ = nullptr;
+    QComboBox* price_combo_ = nullptr;
+    QLabel* account_key_ = nullptr;
+    QLabel* product_key_ = nullptr;
+    QLabel* price_key_ = nullptr;
+    QTableWidget* legs_table_ = nullptr;
+    QLabel* note_label_ = nullptr;
+    QLabel* objection_label_ = nullptr;
+    QLabel* premium_key_ = nullptr;
+    QLabel* premium_value_ = nullptr;
+    QLabel* bounds_key_ = nullptr;
+    QLabel* bounds_value_ = nullptr;
+    QLabel* margin_key_ = nullptr;
+    QLabel* margin_value_ = nullptr;
+    QLabel* funds_key_ = nullptr;
+    QLabel* funds_value_ = nullptr;
     QPushButton* place_btn_ = nullptr;
     QPushButton* cancel_btn_ = nullptr;
 };

@@ -352,5 +352,10 @@ QString default_preset_for(const QString& venue_or_country, bool intraday) {
     return QStringLiteral("none");
 }
 
+CostModel model_or_default(const QJsonObject& stored, const QString& venue_or_country, bool intraday) {
+    return stored.isEmpty() ? preset(default_preset_for(venue_or_country, intraday)).model
+                            : CostModel::from_json(stored);
+}
+
 } // namespace execution
 } // namespace fincept::algo

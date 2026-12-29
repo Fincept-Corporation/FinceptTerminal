@@ -8,6 +8,7 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QThread>
 #include <QTimer>
 #include <QUrl>
 
@@ -15,12 +16,21 @@ namespace fincept::trading {
 
 namespace {
 
+constexpr int kListDownloadLimitMs = 10 * 60 * 1000; // for a server that trickles for ever
+
 // Run one request to completion on a private QNAM and return the raw body.
 QByteArray run_request(const QString& method, const QString& url, const QByteArray& body, const QString& content_type,
-                       const QMap<QString, QString>& headers, int timeout_ms) {
+                       const QMap<QString, QString>& headers, int stall_ms) {
+    const auto* app = QCoreApplication::instance();
+    if (app && QThread::currentThread() == app->thread()) {
+        LOG_ERROR("InstrumentDownload", logf("Blocking download refused on the GUI thread", {{"url", log_url(url)}}));
+        return {};
+    }
+
     auto* nam = new QNetworkAccessManager;
     QNetworkRequest req{QUrl(url)};
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setTransferTimeout(stall_ms);
     for (auto it = headers.constBegin(); it != headers.constEnd(); ++it)
         req.setRawHeader(it.key().toUtf8(), it.value().toUtf8());
 
@@ -34,11 +44,10 @@ QByteArray run_request(const QString& method, const QString& url, const QByteArr
     }
 
     QEventLoop loop;
-    QTimer timer;
-    timer.setSingleShot(true);
     QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
-    QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
-    timer.start(timeout_ms);
+    if (app) // closing the terminal must not wait for a list
+        QObject::connect(app, &QCoreApplication::aboutToQuit, &loop, &QEventLoop::quit);
+    QTimer::singleShot(kListDownloadLimitMs, &loop, &QEventLoop::quit);
     loop.exec();
 
     auto drain = [&]() {
@@ -47,14 +56,12 @@ QByteArray run_request(const QString& method, const QString& url, const QByteArr
         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     };
 
-    if (!timer.isActive()) {
+    if (!reply->isFinished()) {
         reply->abort();
-        LOG_ERROR("InstrumentDownload", logf("Instrument master download timed out",
-                                             {{"url", log_url(url)}, {"timeout_ms", timeout_ms}}));
+        LOG_ERROR("InstrumentDownload", logf("Instrument master download given up", {{"url", log_url(url)}}));
         drain();
         return {};
     }
-    timer.stop();
 
     if (reply->error() != QNetworkReply::NoError) {
         LOG_ERROR("InstrumentDownload", logf("Instrument master download failed",
@@ -73,13 +80,13 @@ QByteArray run_request(const QString& method, const QString& url, const QByteArr
 
 } // namespace
 
-QByteArray http_get_blocking(const QString& url, const QMap<QString, QString>& headers, int timeout_ms) {
-    return run_request("GET", url, {}, {}, headers, timeout_ms);
+QByteArray http_get_blocking(const QString& url, const QMap<QString, QString>& headers, int stall_ms) {
+    return run_request("GET", url, {}, {}, headers, stall_ms);
 }
 
 QByteArray http_post_blocking(const QString& url, const QByteArray& body, const QString& content_type,
-                              const QMap<QString, QString>& headers, int timeout_ms) {
-    return run_request("POST", url, body, content_type, headers, timeout_ms);
+                              const QMap<QString, QString>& headers, int stall_ms) {
+    return run_request("POST", url, body, content_type, headers, stall_ms);
 }
 
 } // namespace fincept::trading

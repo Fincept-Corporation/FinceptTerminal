@@ -7,15 +7,17 @@
 // The script returns null for a value it cannot compute (an Omega ratio with no
 // losing period, a recovery that has not happened); figures go through the
 // *_safe formatters so null reads "—", never 0.
+#include "core/market/MarketProfile.h"
 #include "screens/ai_quant_lab/QuantModulePanel.h"
 #include "screens/ai_quant_lab/QuantModulePanel_AdvancedHelpers.h"
 #include "screens/ai_quant_lab/QuantModulePanel_Common.h"
 #include "screens/ai_quant_lab/QuantModulePanel_GsHelpers.h"
 #include "screens/ai_quant_lab/QuantModulePanel_ResultCharts.h"
 #include "screens/ai_quant_lab/QuantModulePanel_Styles.h"
+#include "screens/ai_quant_lab/QuantResultLogic.h"
+#include "services/ai_quant_lab/AIQuantLabService.h"
 #include "ui/charts/BarChart.h"
 #include "ui/tables/BarCellDelegate.h"
-#include "services/ai_quant_lab/AIQuantLabService.h"
 #include "ui/theme/Theme.h"
 
 #include <QAbstractItemView>
@@ -132,6 +134,7 @@ QWidget* QuantModulePanel::build_gs_quant_panel() {
             QJsonObject params;
             params["returns"] = rets;
             params["risk_free_rate"] = double_inputs_["gs_risk_rf"]->value() / 100.0;
+            params["periods_per_year"] = series_days_per_year("gs_risk_returns");
             AIQuantLabService::instance().gs_risk_metrics(params);
         });
         rvl->addWidget(risk_run);
@@ -186,6 +189,7 @@ QWidget* QuantModulePanel::build_gs_quant_panel() {
             params["returns"] = prets;
             params["benchmark_returns"] = brets;
             params["risk_free_rate"] = double_inputs_["gs_port_rf"]->value() / 100.0;
+            params["periods_per_year"] = series_days_per_year("gs_port_returns");
             AIQuantLabService::instance().gs_portfolio_analytics(params);
         });
         pvl->addWidget(port_run);
@@ -287,8 +291,9 @@ QWidget* QuantModulePanel::build_gs_quant_panel() {
         auto* st_cm = make_double_spin(0, 100, 10, 1, "%", stress);
         double_inputs_["gs_stress_cm"] = st_cm;
         svl->addWidget(build_input_row(tr("Commodity Allocation"), st_cm, stress));
-        auto* st_hint = new QLabel(tr("Applies 9 historical crisis scenarios (2008, COVID-19, Dot-Com, etc.) to the "
-                                      "weighted portfolio. Allocations need not sum to 100% — they will be normalized."),
+        auto* st_hint = new QLabel(tr("Applies 9 fixed shocks in the style of past crises (2008, COVID-19, Dot-Com, "
+                                      "etc.) to the weighted portfolio. Allocations need not sum to 100% — they will "
+                                      "be normalized."),
                                    stress);
         st_hint->setWordWrap(true);
         st_hint->setStyleSheet(QString("color:%1; font-size:" + fincept::ui::fonts::px(-4) + "px;").arg(ui::colors::TEXT_TERTIARY()));
@@ -325,7 +330,8 @@ QWidget* QuantModulePanel::build_gs_quant_panel() {
         combo_inputs_["gs_bt_strategy"] = bt_strat;
         bvl->addWidget(build_input_row(tr("Strategy"), bt_strat, bt));
         auto* bt_ticker = new QLineEdit(bt);
-        bt_ticker->setPlaceholderText(tr("e.g. AAPL — fetched from Yahoo Finance"));
+        bt_ticker->setPlaceholderText(
+            tr("e.g. %1 — fetched from Yahoo Finance").arg(core::market::home_symbol_list(QStringLiteral("AAPL"))));
         bt_ticker->setStyleSheet(input_ss());
         bt_ticker->setText(series_default_symbol());
         text_inputs_["gs_bt_ticker"] = bt_ticker;
@@ -352,7 +358,8 @@ QWidget* QuantModulePanel::build_gs_quant_panel() {
         set_action(bt_run, [this]() {
             const QString tk = text_inputs_["gs_bt_ticker"]->text().trimmed();
             if (tk.isEmpty()) {
-                display_error(tr("Enter a ticker (e.g. AAPL, SPY, MSFT) to fetch price history."));
+                display_error(tr("Enter a ticker (e.g. %1) to fetch price history.")
+                                  .arg(core::market::home_symbol_list(QStringLiteral("AAPL,SPY,MSFT"))));
                 return;
             }
             show_loading(tr("Fetching %1 history from yfinance and running %2 backtest...")
@@ -408,7 +415,7 @@ QWidget* QuantModulePanel::build_gs_quant_panel() {
                  [this](QWidget* cvt, QVBoxLayout* cvvl) {
         auto* cv_tickers = new QLineEdit(cvt);
         cv_tickers->setPlaceholderText(tr("Tickers (comma-separated, >= 2) — daily closes fetched from Yahoo Finance"));
-        cv_tickers->setText(QStringLiteral("AAPL,MSFT,GOOG,TSLA"));
+        cv_tickers->setText(core::market::home_symbol_list(QStringLiteral("AAPL,MSFT,GOOG,TSLA")));
         cv_tickers->setStyleSheet(input_ss());
         text_inputs_["gs_cv_tickers"] = cv_tickers;
         cvvl->addWidget(build_input_row(tr("Tickers"), cv_tickers, cvt));
@@ -450,7 +457,8 @@ QWidget* QuantModulePanel::build_gs_quant_panel() {
             for (const auto& v : parse_csv_strings(text_inputs_["gs_cv_tickers"]->text()))
                 tickers << v.toString().toUpper();
             if (tickers.size() < 2) {
-                display_error(tr("Enter at least 2 tickers (e.g. AAPL,MSFT,GOOG) to fetch price history."));
+                display_error(tr("Enter at least 2 tickers (e.g. %1) to fetch price history.")
+                                  .arg(core::market::home_symbol_list(QStringLiteral("AAPL,MSFT,GOOG"))));
                 return;
             }
             QJsonObject params;
@@ -521,6 +529,10 @@ void QuantModulePanel::display_gs_result(const QString& command, const QJsonObje
     else if (d.contains("n_scenarios"))
         header_text += tr("  |  %1 SCENARIOS").arg(d.value("n_scenarios").toInt());
     results_layout_->addWidget(gs_section_header(header_text, accent));
+    if (command == "risk_metrics" || command == "portfolio_analytics") {
+        if (const QString note = quant_logic::scaled_up_note(d.value("n_observations").toInt()); !note.isEmpty())
+            results_layout_->addWidget(qc_caption(note));
+    }
 
     // ── 1. RISK METRICS ──────────────────────────────────────────────────────
     if (command == "risk_metrics") {
@@ -641,7 +653,7 @@ void QuantModulePanel::display_gs_result(const QString& command, const QJsonObje
 
         QList<QWidget*> moments = {
             gs_make_card(tr("SKEWNESS"), fmt_num_safe(d.value("skewness"), 3), this),
-            gs_make_card(tr("KURTOSIS"), fmt_num_safe(d.value("kurtosis"), 3), this),
+            gs_make_card(tr("KURTOSIS (excess)"), fmt_num_safe(d.value("kurtosis"), 3), this),
             gs_make_card(tr("CALMAR"), fmt_num_safe(d.value("calmar_ratio"), 3), this),
             gs_make_card(tr("MODIGLIANI"), fmt_pct_safe(d.value("modigliani_ratio")), this),
         };
@@ -659,10 +671,13 @@ void QuantModulePanel::display_gs_result(const QString& command, const QJsonObje
         const double strike = d.value("strike").toDouble();
         const QString opt = d.value("option_type").toString().toUpper();
         const double moneyness = d.value("moneyness").toDouble();
-        const QString moneyness_label = moneyness > 1.02 ? tr("ITM") : moneyness < 0.98 ? tr("OTM") : tr("ATM");
+        const auto side = quant_logic::option_moneyness(opt == QLatin1String("PUT"), spot, strike);
+        const QString moneyness_label = side == quant_logic::Moneyness::In    ? tr("ITM")
+                                        : side == quant_logic::Moneyness::Out ? tr("OTM")
+                                                                              : tr("ATM");
 
         // Contract summary strip
-        auto* summary = new QLabel(tr("%1  |  Spot %2  →  Strike %3  |  %4 (%5)  |  Vol %6%  |  T %7y")
+        auto* summary = new QLabel(tr("%1  |  Spot %2  →  Strike %3  |  %4 (spot / strike %5)  |  Vol %6%  |  T %7y")
                                        .arg(opt)
                                        .arg(spot, 0, 'f', 2)
                                        .arg(strike, 0, 'f', 2)
@@ -821,6 +836,15 @@ void QuantModulePanel::display_gs_result(const QString& command, const QJsonObje
                                      "padding:8px 10px; background:%2; border:1px solid %3;")
                                  .arg(ui::colors::TEXT_PRIMARY(), ui::colors::BG_SURFACE(), ui::colors::BORDER_DIM()));
         results_layout_->addWidget(alloc);
+
+        // The script's own caveat ("assumptions"), in the user's language and above the numbers.
+        auto* caveat = gs_section_header(
+            tr("Fixed shocks in the style of past crises, applied to the shares of equity, bonds and commodities you "
+               "entered (bonds as if they all had a duration of 7 years). They do not model what you actually hold, "
+               "how your positions move together, or how likely a scenario is."),
+            ui::colors::WARNING());
+        caveat->setWordWrap(true);
+        results_layout_->addWidget(caveat);
 
         if (scenarios.isEmpty()) {
             display_error(tr("Stress test returned no scenarios."));
@@ -1046,7 +1070,7 @@ void QuantModulePanel::display_gs_result(const QString& command, const QJsonObje
         QList<QWidget*> shape = {
             gs_make_card(tr("SKEWNESS"), fmt_num_safe(d.value("skewness"), 3), this,
                          gs_pos_neg_color(d.value("skewness").toDouble())),
-            gs_make_card(tr("KURTOSIS"), fmt_num_safe(d.value("kurtosis"), 3), this),
+            gs_make_card(tr("KURTOSIS (excess)"), fmt_num_safe(d.value("kurtosis"), 3), this),
             gs_make_card(tr("SEMI-VAR"), fmt_num_safe(d.value("semi_variance"), 4), this),
             gs_make_card(tr("REALIZED VAR"), fmt_num_safe(d.value("realized_variance"), 4), this),
         };

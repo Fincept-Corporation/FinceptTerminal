@@ -69,7 +69,6 @@ class FinceptInternalAdapter : public PredictionExchangeAdapter {
     void fetch_positions() override;
     void fetch_open_orders() override;
     void fetch_user_activity(int limit) override;
-    void place_order(const OrderRequest& req) override;
     void cancel_order(const QString& order_id) override;
     void cancel_all_for_market(const MarketKey& key, const QString& asset_id) override;
 
@@ -80,6 +79,11 @@ class FinceptInternalAdapter : public PredictionExchangeAdapter {
     /// this to surface a "service in demo mode" banner when the endpoint
     /// is missing — distinct from `has_credentials()` which gates trading.
     bool is_demo_mode() const;
+
+  protected:
+    void send_order(const OrderRequest& req) override;
+    void find_order(const PendingOrder& order, std::function<void(const OrderLookup&)> done) override;
+    QString account_key() const override { return id(); }
 
   private:
     /// Resolve the endpoint from SecureStorage. Empty string → demo mode — unless

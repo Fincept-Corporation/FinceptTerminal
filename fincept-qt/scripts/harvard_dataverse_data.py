@@ -9,6 +9,8 @@ import os
 import requests
 from typing import Dict, Any, Optional, List
 
+import fincept_connector as fc
+
 API_KEY = os.environ.get('HARVARD_DATAVERSE_TOKEN', '')
 BASE_URL = "https://dataverse.harvard.edu/api/v1"
 
@@ -48,14 +50,15 @@ def _make_request(endpoint: str, params: Dict = None) -> Any:
     url = f"{BASE_URL}/{endpoint}" if not endpoint.startswith('http') else endpoint
     try:
         response = session.get(url, params=params, timeout=30)
+        # While it is closed, every address leads to the repository's status page.
+        if "support.dataverse.harvard.edu" in response.url:
+            return {"error": "Harvard Dataverse is closed for maintenance - try again later; "
+                             "https://support.dataverse.harvard.edu/status says until when"}
         response.raise_for_status()
         return response.json()
-    except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}: {str(e)}"}
     except requests.exceptions.RequestException as e:
-        return {"error": f"Request failed: {str(e)}"}
-    except (json.JSONDecodeError, ValueError) as e:
-        return {"error": f"JSON decode error: {str(e)}"}
+        return {"error": fc.request_error("Harvard Dataverse", e, "HARVARD_DATAVERSE_TOKEN" if API_KEY else None,
+                                          API_KEY)}
 
 
 def _extract_dataset_item(item: Dict) -> Dict:

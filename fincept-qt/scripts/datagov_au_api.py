@@ -22,6 +22,8 @@ from datetime import datetime
 from typing import Dict, Any, Optional, List
 import time
 
+import fincept_connector as fc
+
 # --- 1. CONFIGURATION ---
 BASE_URL = "https://data.gov.au/data/api/3/action"
 API_KEY = os.environ.get('AUS_DATA_API_KEY')  # Optional API key
@@ -105,46 +107,6 @@ def _make_request(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
             "error": None
         }
 
-    except requests.exceptions.HTTPError as e:
-        return {
-            "data": [],
-            "metadata": {
-                "source": "data.gov.au",
-                "action": action,
-                "parameters": params,
-                "http_status": e.response.status_code if e.response else None,
-                "url": url if 'url' in locals() else f"{BASE_URL}/{action}",
-                "last_updated": datetime.now().isoformat()
-            },
-            "error": f"HTTP Error {e.response.status_code if e.response else 'Unknown'}: {str(e)}"
-        }
-
-    except requests.exceptions.Timeout:
-        return {
-            "data": [],
-            "metadata": {
-                "source": "data.gov.au",
-                "action": action,
-                "parameters": params,
-                "url": f"{BASE_URL}/{action}",
-                "last_updated": datetime.now().isoformat()
-            },
-            "error": "Request timeout - data.gov.au API took too long to respond"
-        }
-
-    except requests.exceptions.ConnectionError:
-        return {
-            "data": [],
-            "metadata": {
-                "source": "data.gov.au",
-                "action": action,
-                "parameters": params,
-                "url": f"{BASE_URL}/{action}",
-                "last_updated": datetime.now().isoformat()
-            },
-            "error": "Connection error - unable to reach data.gov.au API"
-        }
-
     except requests.exceptions.RequestException as e:
         return {
             "data": [],
@@ -152,36 +114,11 @@ def _make_request(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[
                 "source": "data.gov.au",
                 "action": action,
                 "parameters": params,
+                "http_status": getattr(e.response, "status_code", None),
                 "url": f"{BASE_URL}/{action}",
                 "last_updated": datetime.now().isoformat()
             },
-            "error": f"Network error: {str(e)}"
-        }
-
-    except json.JSONDecodeError:
-        return {
-            "data": [],
-            "metadata": {
-                "source": "data.gov.au",
-                "action": action,
-                "parameters": params,
-                "url": url if 'url' in locals() else f"{BASE_URL}/{action}",
-                "last_updated": datetime.now().isoformat()
-            },
-            "error": "Invalid JSON response from data.gov.au API"
-        }
-
-    except Exception as e:
-        return {
-            "data": [],
-            "metadata": {
-                "source": "data.gov.au",
-                "action": action,
-                "parameters": params,
-                "url": f"{BASE_URL}/{action}",
-                "last_updated": datetime.now().isoformat()
-            },
-            "error": f"Unexpected error: {str(e)}"
+            "error": fc.request_error("data.gov.au", e, "AUS_DATA_API_KEY" if API_KEY else None, API_KEY)
         }
 
 # --- 3. CORE FUNCTIONS - MODULAR ENDPOINT GROUPS ---

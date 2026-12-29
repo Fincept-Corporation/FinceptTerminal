@@ -1,8 +1,15 @@
 #include "screens/derivatives/DerivCommon.h"
 
+#include "core/i18n/CatalogTexts.h"
+#include "core/i18n/MessageTexts.h"
+#include "core/market/Countries.h"
+#include "core/market/InstrumentCurrency.h"
+#include "core/market/MarketProfile.h"
+#include "services/options/ExchangeOptionsService.h"
 #include "ui/charts/TimeSeriesChart.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
+#include "ui/widgets/AutoLoadPane.h"
 #include "ui/widgets/FormGridMetrics.h"
 #include "ui/widgets/MnemonicText.h"
 #include "ui/widgets/PanelHeader.h"
@@ -525,6 +532,8 @@ void TrBook::apply() const {
                     c->setItemText(i, text(e.src[i]));
                 break;
             }
+            default:
+                break;
         }
     }
 }
@@ -543,6 +552,113 @@ QString table_tsv(const ChartExport::Table& t) {
         lines << row.join(QLatin1Char('\t'));
     }
     return lines.join(QLatin1Char('\n'));
+}
+
+namespace {
+
+/// `why`: the script's sentence; empty for a market nobody asks.
+ui::EmptyState::Spec dc_uncovered_spec(const QString& why) {
+    const auto tr_ = [](const char* s) {
+        return QCoreApplication::translate("fincept::screens::deriv::DerivMarkets", s);
+    };
+    ui::EmptyState::Spec s;
+    s.glyph = QStringLiteral("◇");
+    s.title = tr_(QT_TRANSLATE_NOOP("fincept::screens::deriv::DerivMarkets", "Options of %1 are not covered yet"))
+                  .arg(core::market::uncovered_option_market());
+    s.message = tr_(QT_TRANSLATE_NOOP("fincept::screens::deriv::DerivMarkets",
+                                      "This page works with the option chains of US stocks, funds and indices (free, "
+                                      "delayed by about 15 minutes)."));
+    if (!why.isEmpty()) {
+        s.note = s.message;
+        s.message = why;
+    }
+    s.primary = tr_(QT_TRANSLATE_NOOP("fincept::screens::deriv::DerivMarkets", "OPEN US OPTIONS"));
+    s.illustration = true;
+    s.illustration_shape = ui::LoadingSkeleton::Shape::Table;
+    return s;
+}
+
+} // namespace
+
+void open_home_options(ui::AutoLoadPane* pane, std::function<void(const QString&)> open) {
+    using services::options::ExchangeOptionsService;
+    namespace ex = services::options::exchange;
+    auto& svc = ExchangeOptionsService::instance();
+    const QString country = ExchangeOptionsService::home_country();
+    if (country.isEmpty()) {
+        pane->set_view_preview(QString(), dc_uncovered_spec(QString()));
+        return;
+    }
+    if (const auto list = svc.underlyings_now(country)) {
+        open(ex::default_underlying(*list));
+        return;
+    }
+    ui::EmptyState::Spec wait;
+    wait.glyph = QStringLiteral("◇");
+    wait.title =
+        QCoreApplication::translate("fincept::screens::deriv::DerivMarkets", "Looking up the listed options of %1…")
+            .arg(core::market::uncovered_option_market());
+    wait.illustration = true;
+    wait.illustration_shape = ui::LoadingSkeleton::Shape::Table;
+    pane->set_view_preview(QString(), wait);
+    svc.underlyings(country, pane, [pane, open](const ExchangeOptionsService::UnderlyingsPtr& list) {
+        if (list->ok())
+            open(ex::default_underlying(*list));
+        else
+            pane->set_view_preview(QString(), dc_uncovered_spec(list->message));
+    });
+}
+
+QString options_coverage_hint(const QString& symbol) {
+    if (!services::options::ExchangeOptionsService::instance().country_of(symbol).isEmpty())
+        return {}; // its own exchange was asked: the answer says it all
+    const QString ccy = core::market::currency_for_symbol(symbol);
+    if (ccy.isEmpty() || ccy == QLatin1String("USD"))
+        return {};
+    return QLatin1Char(' ') + QCoreApplication::translate("fincept::screens::deriv::DerivMarkets",
+                                                          "Only US-listed options are covered here.");
+}
+
+QString data_text(const QString& english) {
+    const QString known = i18n::message_text(english);
+    return known == english ? i18n::catalog_text(english) : known;
+}
+
+QString notes_text(const QStringList& notes) {
+    QStringList out;
+    for (const QString& n : notes)
+        out << data_text(n);
+    return out.join(QLatin1Char(' '));
+}
+
+QString contract_name(const QString& english) {
+    if (const QString known = data_text(english); known != english)
+        return known;
+    const auto tr_ = [](const char* s) {
+        return QCoreApplication::translate("fincept::screens::deriv::DerivMarkets", s);
+    };
+    // "TAIEX options (TXO)": the root stays as it is.
+    const qsizetype root = english.endsWith(QLatin1Char(')')) ? english.lastIndexOf(QLatin1String(" (")) : -1;
+    const QString name = root > 0 ? english.left(root) : english;
+    QString out = data_text(name);
+    if (out == name && name.endsWith(QLatin1String(" options")))
+        out = tr_(QT_TRANSLATE_NOOP("fincept::screens::deriv::DerivMarkets", "%1 options")).arg(name.chopped(8));
+    else if (out == name && name.endsWith(QLatin1String(" futures")))
+        out = tr_(QT_TRANSLATE_NOOP("fincept::screens::deriv::DerivMarkets", "%1 futures")).arg(name.chopped(8));
+    return root > 0 ? out + english.mid(root) : out;
+}
+
+QStringList with_market_currencies(QStringList base) {
+    for (const char* c : {"CNY", "HKD", "SGD", "KRW", "TWD", "IDR", "MYR", "TRY", "BRL", "VND", "RUB"})
+        if (!base.contains(QLatin1String(c)))
+            base.append(QString::fromLatin1(c));
+    return base;
+}
+
+void select_home_currency(QComboBox* box) {
+    const int i = box->findText(core::market::MarketProfileStore::instance().home_currency());
+    if (i >= 0)
+        box->setCurrentIndex(i);
 }
 
 QByteArray png_bytes(const QPixmap& pm) {

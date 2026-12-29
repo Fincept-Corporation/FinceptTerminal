@@ -171,28 +171,4 @@ int qty_freeze_limit(const QString& symbol, const QString& exchange) {
     return limit > 0 ? limit : 0;
 }
 
-bool set_qty_freeze_limit(const QString& symbol, const QString& exchange, int freeze_qty) {
-    if (symbol.isEmpty() || exchange.isEmpty())
-        return false;
-
-    if (freeze_qty <= 0) {
-        auto r =
-            Database::instance().execute("DELETE FROM qty_freeze WHERE symbol=? AND exchange=?", {symbol, exchange});
-        if (r.is_err())
-            LOG_ERROR(kLog, logf("Quantity-freeze limit could not be cleared",
-                                 {{"symbol", symbol}, {"exchange", exchange}, {"error", QString::fromStdString(r.error())}}));
-        return r.is_ok();
-    }
-
-    auto r = Database::instance().execute("INSERT INTO qty_freeze (symbol, exchange, freeze_qty) VALUES (?, ?, ?) "
-                                          "ON CONFLICT(symbol, exchange) DO UPDATE SET freeze_qty=excluded.freeze_qty",
-                                          {symbol, exchange, freeze_qty});
-    if (r.is_err()) {
-        LOG_ERROR(kLog, logf("Quantity-freeze limit could not be saved",
-                             {{"symbol", symbol}, {"exchange", exchange}, {"error", QString::fromStdString(r.error())}}));
-        return false;
-    }
-    return true;
-}
-
 } // namespace fincept::trading

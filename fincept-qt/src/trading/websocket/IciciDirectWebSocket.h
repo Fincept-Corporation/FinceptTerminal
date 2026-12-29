@@ -7,17 +7,17 @@
 //   • auth travels in the Socket.IO CONNECT packet as {"user":id,"token":key}
 //     (not the URL query string),
 //   • subscribe/unsubscribe are Socket.IO emits — 42["join", <tokens>] /
-//     42["leave", <tokens>] — where each token is "<exch>.1!<instrument_token>",
+//     42["leave", <tokens>] — where each token is "<exch>.1!<instrument_token>" for
+//     the quotes and "<exch>.2!<instrument_token>" for the order book,
 //   • ticks arrive on the "stock" event as a POSITIONAL list (not an object).
 //
-// Tokens come from AccountDataStream as numeric ICICI instrument tokens; we map
-// token↔symbol/exchange via InstrumentService ("icicidirect").
+// The quotes token is a listing's feed key; it comes back as the first list item.
 
 #include "trading/websocket/BrokerWebSocketBase.h"
 
 #include <QJsonArray>
-#include <QSet>
 #include <QString>
+#include <QStringList>
 
 namespace fincept {
 class WebSocketClient;
@@ -37,11 +37,10 @@ class IciciDirectWebSocket : public BrokerWebSocketBase {
     void open() override;
     void close() override;
     bool is_connected() const override;
-    void subscribe(const QVector<qint64>& tokens) override;
-    void unsubscribe() override;
-    void unsubscribe(const QVector<qint64>& tokens);
 
   protected:
+    QString feed_key(const fincept::trading::Instrument& inst) const override;
+    void send_feed_request(const QStringList& feed_keys, bool subscribe) override;
     void on_data_stall() override;
 
   private slots:
@@ -53,15 +52,12 @@ class IciciDirectWebSocket : public BrokerWebSocketBase {
     void handle_engineio(const QString& packet);
     void handle_socketio_event(const QString& payload);
     void handle_tick(const QJsonArray& data);
-    void send_join(const QVector<qint64>& tokens);
-    void send_leave(const QVector<qint64>& tokens);
-    QString stock_token_for(qint64 token) const;
+    void handle_book(const QString& key, const Listing& inst, const QJsonArray& rows);
 
     fincept::WebSocketClient* ws_ = nullptr;
     QString user_;
     QString session_key_;
     bool sio_connected_ = false;
-    QSet<qint64> subscribed_tokens_;
 };
 
 } // namespace fincept::trading

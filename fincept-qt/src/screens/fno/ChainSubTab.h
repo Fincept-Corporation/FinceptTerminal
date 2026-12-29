@@ -95,6 +95,9 @@ class ChainSubTab : public QWidget {
     const fincept::services::options::OptionChain& free_chain_shown() const { return free_shown_; }
     /// Switch the picker to the free delayed US chain (the "no broker" route).
     void use_free_source();
+    /// The strategy the user is putting together, in one line under the chain, with the buttons to send it;
+    /// empty hides the line.
+    void set_basket(const QString& text);
 
   signals:
     /// Loading / on screen / not available (reason = the page's title).
@@ -102,6 +105,10 @@ class ChainSubTab : public QWidget {
     /// The free delayed chain now on screen — the other sub-tabs cannot get it from
     /// DataHub. An empty chain when the tab leaves the free source.
     void free_chain_changed(const fincept::services::options::OptionChain& chain);
+    /// The buttons of the strategy line.
+    void basket_trade_requested();
+    void basket_open_requested();
+    void basket_clear_requested();
 
   protected:
     void showEvent(QShowEvent* e) override;
@@ -119,6 +126,8 @@ class ChainSubTab : public QWidget {
 
   private:
     void retranslateUi();
+    void build_basket_bar();
+    void label_basket_bar();
     /// (Re)builds the Broker combo from the accounts; keeps the current selection
     /// when it is still listed (called at construction and on every screen show).
     void refresh_broker_list();
@@ -174,6 +183,10 @@ class ChainSubTab : public QWidget {
     /// The page for a free symbol without a chain ("No listed options for X"), with
     /// BACK TO the last symbol whose chain loaded (still held here and by the service).
     void show_free_failure(const QString& symbol, const QString& status, const QString& message);
+    /// The user's own market has no option chains here: say so, and offer the US ones.
+    void show_not_covered();
+    bool home_options_asked_ = false;
+    QString home_options_why_; ///< why the home exchange's options cannot be had, once it is known
 
     QString current_topic() const;
     /// True when the table currently holds rows belonging to `topic`'s
@@ -201,12 +214,21 @@ class ChainSubTab : public QWidget {
     /// Last underlying whose free chain loaded (sticky, saved with the state as
     /// "free_underlying" — a symbol without listed options is not remembered).
     QString last_free_underlying_;
+    /// The user asked for US options although their own market has none here (saved with the state).
+    bool us_options_ok_ = false;
     /// Free-source symbol strip (hidden on broker / Databento sources).
     QWidget* free_bar_ = nullptr;
     QLabel* free_bar_label_ = nullptr;
     QLabel* free_chips_label_ = nullptr;
     fincept::ui::SymbolSearchBox* free_box_ = nullptr;
     QList<QPushButton*> free_chips_;
+
+    QWidget* basket_bar_ = nullptr; ///< set_basket()
+    QLabel* basket_label_ = nullptr;
+    QPushButton* basket_send_ = nullptr;
+    QPushButton* basket_open_ = nullptr;
+    QPushButton* basket_clear_ = nullptr;
+    QString basket_text_;
 
     /// Topic we're currently subscribed to. Empty when not subscribed.
     QString active_topic_;

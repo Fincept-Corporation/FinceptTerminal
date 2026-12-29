@@ -53,12 +53,15 @@ class SensitivityAnalyzer:
         prices = np.linspace(min_price, max_price, steps)
 
         results = []
+        original = (self.builder.goodwill, self.builder.new_debt, self.builder.new_shares_issued)
+        base_cash = base_price - self.builder.deal_structure.get('stock_consideration', 0)
 
         for price in prices:
-            goodwill_adjustment = price - base_price
-            original_goodwill = self.builder.goodwill
-
-            self.builder.goodwill = original_goodwill + goodwill_adjustment
+            # Paid in the same mix of cash and shares: the cash on hand goes first, the rest is borrowed.
+            ratio = price / base_price if base_price else 1.0
+            self.builder.goodwill = original[0] + price - base_price
+            self.builder.new_debt = max(0.0, base_cash * ratio - self.builder.acquirer.cash)
+            self.builder.new_shares_issued = original[2] * ratio
 
             ad_result = self.builder.calculate_accretion_dilution()
 
@@ -68,7 +71,7 @@ class SensitivityAnalyzer:
                 'accretion_dilution_pct': ad_result['accretion_dilution_pct']
             })
 
-            self.builder.goodwill = original_goodwill
+        self.builder.goodwill, self.builder.new_debt, self.builder.new_shares_issued = original
 
         return {
             'sensitivity_data': results,

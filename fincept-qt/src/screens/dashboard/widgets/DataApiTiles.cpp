@@ -1,12 +1,16 @@
 #include "screens/dashboard/widgets/DataApiTiles.h"
 
 #include "core/agent/AgentRiskMarkers.h"
+#include "core/i18n/MessageTexts.h"
+#include "core/market/Countries.h"
 #include "core/market/MarketProfile.h"
 #include "core/market/MarketSessions.h"
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
 #include "screens/dashboard/widgets/QuoteGrid.h"
 #include "screens/dashboard/widgets/TileBilling.h"
+#include "services/economics/CountryMacro.h"
+#include "services/economics/CountryMacroTopics.h"
 #include "services/fincept_data/FinceptDataService.h"
 #include "services/markets/MarketDataService.h"
 #include "services/portfolio/PortfolioService.h"
@@ -34,6 +38,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 
 namespace fincept::screens::widgets {
 
@@ -329,9 +334,9 @@ YieldCurveWidget::YieldCurveWidget(const QJsonObject& cfg, QWidget* parent)
 QString YieldCurveWidget::curve() const {
     if (!curve_cfg_.isEmpty())
         return curve_cfg_;
-    return core::market::MarketProfileStore::instance().current().rates_curve == QLatin1String("euro-curve")
-               ? QStringLiteral("euro")
-               : QStringLiteral("treasury");
+    if (core::market::MarketProfileStore::instance().current().rates_curve == QLatin1String("euro-curve"))
+        return QStringLiteral("euro");
+    return core::market::data_country() == QLatin1String("US") ? QStringLiteral("treasury") : QStringLiteral("country");
 }
 
 QJsonObject YieldCurveWidget::config() const {
@@ -350,10 +355,86 @@ void YieldCurveWidget::apply_config(const QJsonObject& cfg) {
 
 void YieldCurveWidget::showEvent(QShowEvent* e) {
     DataApiTile::showEvent(e);
+    country_topic_.clear(); // hiding the tile ended the subscription
     load(false);
 }
 
+void YieldCurveWidget::load_country(bool refresh) {
+    const QString country = core::market::data_country();
+    set_title(tr("YIELD CURVE · %1").arg(core::market::english_country_name(country).toUpper()));
+    auto& hub = datahub::DataHub::instance();
+    if (const QString topic = services::country_macro::curve_topic(country); topic != country_topic_) {
+        country_topic_ = topic;
+        hide_empty_state(); // no LOAD offer: this source costs nothing
+        set_loading(!has_data_);
+        hub.subscribe_errors(this, topic, [this](const QString& error) {
+            if (!has_data_)
+                set_error(error);
+        });
+        hub.subscribe<services::EconomicsResult>(this, topic,
+                                                 [this](const services::EconomicsResult& r) { show_country(r); });
+    }
+    if (refresh)
+        hub.request(country_topic_, /*force=*/true);
+}
+
+void YieldCurveWidget::show_country(const services::EconomicsResult& result) {
+    const auto c = services::country_macro::read_curve(result.data);
+    chart_->clear();
+    if (c.now.isEmpty()) {
+        has_data_ = false;
+        for (const char* key : {"10y", "2s10s", "3m10y", "chg"})
+            da_set(kpis_->tile(QString::fromLatin1(key)), da_fmt::placeholder());
+        set_error(!c.problem.isEmpty() ? c.problem : tr("No official yield curve is available for this country."));
+        return;
+    }
+    has_data_ = true;
+    set_loading(false);
+    const auto line = [this](const QString& name, const QVector<QPointF>& points, ui::ChartColorRole role,
+                             bool dashed) {
+        if (points.size() < 2)
+            return;
+        ui::TimeSeriesChart::SeriesSpec s;
+        s.name = name;
+        for (const QPointF& p : points)
+            s.points.append(QPointF(da_x(p.x()), p.y()));
+        s.color = role;
+        s.dashed = dashed;
+        s.rebase = false;
+        chart_->add_series(s);
+    };
+    line(tr("1 year ago"), c.year_ago, ui::ChartColorRole::Muted, true);
+    line(tr("1 month ago"), c.month_ago, ui::ChartColorRole::Info, true);
+    line(c.date.toString(Qt::ISODate), c.now, ui::ChartColorRole::Accent, false);
+    chart_->set_state(ui::TimeSeriesChart::State::Ready);
+    const auto y10 = c.at(10), y2 = c.at(2), y3m = c.at(0.25);
+    const auto spread = [&y10](const std::optional<double>& other) {
+        return y10 && other ? da_fmt::bp((*y10 - *other) * 100.0) : da_fmt::placeholder();
+    };
+    da_set(kpis_->tile("10y"), y10 ? da_fmt::pct(*y10, 2, false) : da_fmt::placeholder());
+    da_set(kpis_->tile("2s10s"), spread(y2), tr("10-year minus 2-year yield"));
+    da_set(kpis_->tile("3m10y"), spread(y3m), tr("10-year minus 3-month yield"));
+    std::optional<double> before;
+    for (const QPointF& p : c.month_ago) {
+        if (std::abs(p.x() - 10) < 0.02)
+            before = p.y();
+    }
+    da_set(kpis_->tile("chg"), spread(before), tr("Change of the 10-year yield over a month"));
+    footer_->setTextFormat(Qt::PlainText);
+    footer_->setText(QStringLiteral("%1 · %2").arg(c.source, c.date.toString(Qt::ISODate)));
+    footer_->setToolTip(i18n::message_text(c.note));
+}
+
 void YieldCurveWidget::load(bool refresh) {
+    if (curve() == QLatin1String("country")) {
+        load_country(refresh);
+        return;
+    }
+    if (!country_topic_.isEmpty()) {
+        datahub::DataHub::instance().unsubscribe(this, country_topic_);
+        datahub::DataHub::instance().unsubscribe_errors(this, country_topic_);
+        country_topic_.clear();
+    }
     const bool euro = curve() == QLatin1String("euro");
     set_title(euro ? tr("YIELD CURVE · EURO AREA AAA") : tr("YIELD CURVE · US TREASURY"));
     auto put_curve = [this](const QString& name, const QVector<QPointF>& pts, ui::ChartColorRole role, bool dashed) {

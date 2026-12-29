@@ -7,6 +7,7 @@
 // size, series ticker, etc.) live in `extras`. Each adapter translates its
 // native structs into these types via its TypeMap translation unit.
 
+#include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -16,6 +17,8 @@
 #include <QVariantList>
 #include <QVariantMap>
 #include <QVector>
+
+#include <limits>
 
 namespace fincept::services::prediction {
 
@@ -116,26 +119,33 @@ struct PredictionTrade {
 
 // ── Account / trading ───────────────────────────────────────────────────────
 
+/// Money in the exchange's settlement currency. Each contract pays 1.00 if its outcome is right. NaN = not known.
 struct PredictionPosition {
     QString asset_id;
     QString market_id;
+    QString title;   // the question
     QString outcome; // resolved outcome name, e.g. "YES" / "NO" / custom.
     double size = 0.0;
     double avg_price = 0.0;
+    double price = std::numeric_limits<double>::quiet_NaN(); // of one contract now
     double realized_pnl = 0.0;
-    double unrealized_pnl = 0.0;
-    double current_value = 0.0;
+    double unrealized_pnl = std::numeric_limits<double>::quiet_NaN();
+    double current_value = std::numeric_limits<double>::quiet_NaN();
+    double fees = 0.0; // paid so far
+    qint64 ends_ms = 0;
+    bool decided = false; // the outcome is known, what it pays has not been collected yet
 };
 
 struct OpenOrder {
     QString order_id;
     QString asset_id;
     QString market_id;
+    QString title; // the question; empty when it could not be looked up
     QString outcome;
     QString side;       // "BUY" | "SELL"
     QString order_type; // "GTC" | "GTD" | "FOK" | "FAK" | "LIMIT" | "MARKET"
     double price = 0.0;
-    double size = 0.0;
+    double size = 0.0; // with what has filled already
     double filled = 0.0;
     QString status; // normalized: "LIVE" | "PARTIAL" | "FILLED" | "CANCELED"
     qint64 created_ms = 0;
@@ -145,6 +155,7 @@ struct OpenOrder {
 struct OrderRequest {
     MarketKey key;
     QString asset_id;
+    QString outcome;    // its name, for the user's eyes
     QString side;       // "BUY" | "SELL"
     QString order_type; // see OpenOrder::order_type
     double price = 0.0;
@@ -155,13 +166,66 @@ struct OrderRequest {
     QString source;          // who placed it (trading::UnifiedOrder::source format) — audit only, never sent
 };
 
+/// What became of an order that was to be sent.
+enum class OrderOutcome {
+    Rejected, ///< refused, or it never left: there is no such order
+    Accepted, ///< the exchange took it — to rest, to fill, or to kill it as its type demands
+    Unknown,  ///< it left, and no answer says what became of it
+};
+
 struct OrderResult {
-    bool ok = false;
+    OrderOutcome outcome = OrderOutcome::Rejected;
+    QString order_id;
+    QString client_order_id;
+    QString status;          // the exchange's word
+    QString error_message;   // why it was refused, or why there is no answer
+    double filled = -1.0;    // < 0 = not reported
+    double remaining = -1.0; // still resting; < 0 = not reported
+    double avg_price = 0.0;  // of the filled part, in the order's own outcome; 0 = not reported
+    double fees = -1.0;      // of the filled part; < 0 = not reported
+    double size = 0.0;       // asked for
+    bool looked_up = false;  // the exchange never answered; it was asked for the order afterwards
+
+    bool accepted() const { return outcome == OrderOutcome::Accepted; }
+};
+
+/// What an exchange says when it is asked for an order.
+struct OrderLookup {
+    enum class State {
+        Failed,   ///< it could not be asked: `error` says why
+        NotThere, ///< it knows no such order
+        Found,
+    };
+    State state = State::Failed;
+    QString error;
     QString order_id;
     QString status;
-    QString error_code;
-    QString error_message;
-    double filled = 0.0;
+    double filled = -1.0;
+    double remaining = -1.0;
+};
+
+/// An order that left and has not been answered for.
+struct PendingOrder {
+    enum class Phase {
+        Sending,     ///< the exchange has not answered yet
+        LookingUp,   ///< no answer came: the exchange is being asked for the order
+        Unconfirmed, ///< it could not be asked: the user has to look
+    };
+    Phase phase = Phase::Sending;
+    OrderRequest request;
+    QString order_id;           ///< the exchange's id, where it is known before the answer (Polymarket)
+    QDateTime sent_at;          ///< UTC
+    QString reason;             ///< why there is no answer, or why the look-up failed
+    bool from_last_run = false; ///< the terminal was closed before the answer, and has not asked since
+};
+
+/// What a market charges for a trade: contracts × rate × (price × (1 - price))^exponent, of whoever takes an
+/// order from the book. An order that rested there first pays `maker_rate` instead.
+struct TradingFee {
+    bool known = false;
+    double rate = 0.0;
+    double maker_rate = 0.0;
+    double exponent = 1.0;
 };
 
 struct AccountBalance {
@@ -207,6 +271,7 @@ Q_DECLARE_METATYPE(fincept::services::prediction::PredictionPosition)
 Q_DECLARE_METATYPE(fincept::services::prediction::OpenOrder)
 Q_DECLARE_METATYPE(fincept::services::prediction::OrderResult)
 Q_DECLARE_METATYPE(fincept::services::prediction::AccountBalance)
+Q_DECLARE_METATYPE(fincept::services::prediction::TradingFee)
 Q_DECLARE_METATYPE(QVector<fincept::services::prediction::PredictionMarket>)
 Q_DECLARE_METATYPE(QVector<fincept::services::prediction::PredictionEvent>)
 Q_DECLARE_METATYPE(QVector<fincept::services::prediction::PredictionTrade>)

@@ -8,6 +8,8 @@
 
 #include <QString>
 
+#include <optional>
+
 namespace fincept::trading {
 
 /// Normalised native fields extracted from one Noren-family master row.
@@ -16,18 +18,16 @@ struct NorenRow {
     QString token;          ///< Numeric token string.
     QString name;           ///< Underlying (the Symbol column).
     QString brsymbol;       ///< Native trading symbol (TradingSymbol column).
-    QString raw_instrument; ///< Instrument column: EQ/BE/INDEX/UNDIND/OPTSTK/…
+    QString raw_instrument; ///< Instrument column: series or group, INDEX/UNDIND, OPTSTK/…
     QString option_type;    ///< XX (future) / CE / PE / "" (cash).
     double strike = 0.0;
     QString expiry_raw; ///< e.g. "30-JUN-2026".
     int lot_size = 1;
     double tick_size = 0.05;
-    bool is_bse_index = false; ///< Manually-injected BSE index (SENSEX/BANKEX).
 };
 
-/// Build a canonical Instrument from a NorenRow. Decides instrument type from
-/// option_type + raw_instrument, synthesises the canonical symbol, and maps the
-/// exchange (adding _INDEX for indices).
-Instrument noren_build(const QString& broker_id, const NorenRow& r);
+/// Build a canonical Instrument from a NorenRow; nothing for a row that is no instrument (both
+/// lists have some).
+std::optional<Instrument> noren_build(const QString& broker_id, const NorenRow& r);
 
 } // namespace fincept::trading

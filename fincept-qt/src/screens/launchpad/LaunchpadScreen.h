@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/identity/Uuid.h"
+
 #include <QMainWindow>
 
 class QLabel;
@@ -50,6 +52,9 @@ class LaunchpadScreen : public QMainWindow {
     void on_new_window();
     void on_switch_profile();
     void on_open_layout();
+    /// Open the layout `id` in new windows. Why it failed is shown to the user; false
+    /// when there is no window then: the Launchpad is back.
+    bool open_layout(const LayoutId& id);
     void on_continue();
     void on_template_picked(const QString& persona_id);
     void refresh_recent_layouts();

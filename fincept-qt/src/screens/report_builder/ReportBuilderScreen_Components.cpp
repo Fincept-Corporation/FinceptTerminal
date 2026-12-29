@@ -370,6 +370,7 @@ void ReportBuilderScreen::refresh_structure() {
     auto& svc = Service::instance();
     const auto comps = svc.components();
     const QVector<int> unseen = svc.unseen_ids();
+    const rep::ReportMetadata meta = svc.metadata();
     const QDateTime now = QDateTime::currentDateTime();
     QVector<ComponentToolbar::StructureItem> items;
     items.reserve(comps.size());
@@ -385,7 +386,8 @@ void ReportBuilderScreen::refresh_structure() {
         else if (c.type == QLatin1String("callout"))
             label += QStringLiteral(" [") + c.config.value(QStringLiteral("style"), QStringLiteral("info")) + QLatin1Char(']');
         const bool bound = rep::is_bound(c);
-        items.append({c.id, label, bound, bound && rep::is_stale(c, now), unseen.contains(c.id)});
+        items.append({c.id, label, bound, bound && services::ReportDataBinder::is_out_of_date(c, meta, now),
+                      unseen.contains(c.id)});
     }
     comp_toolbar_->update_structure(items, selected_id_);
 }
@@ -537,11 +539,12 @@ void ReportBuilderScreen::check_inbox_notice() {
 
 void ReportBuilderScreen::check_stale_notice() {
     const auto comps = Service::instance().components();
+    const rep::ReportMetadata meta = Service::instance().metadata();
     const QDateTime now = QDateTime::currentDateTime();
     int stale = 0;
     QDateTime oldest;
     for (const auto& c : comps) {
-        if (!rep::is_bound(c) || !rep::is_stale(c, now))
+        if (!rep::is_bound(c) || !services::ReportDataBinder::is_out_of_date(c, meta, now))
             continue;
         ++stale;
         const QDateTime t = rep::as_of_of(c);

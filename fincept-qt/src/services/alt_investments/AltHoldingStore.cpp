@@ -145,9 +145,11 @@ void AltHoldingStore::list_fund_positions(QObject* ctx, FundsDone done) {
                 at.insert(p.id, int(out.rows.size()));
                 out.rows << p;
             }
-            // Flows oldest first: the NAV is rolled forward from the latest statement.
-            auto flows = db.execute(
-                QStringLiteral("SELECT fund_id, flow_date, kind, amount FROM alt_fund_flows ORDER BY fund_id, flow_date, id"));
+            // The order AltFundPosition::add_flow needs: oldest first, a day's NAV statement last.
+            auto flows =
+                db.execute(QStringLiteral("SELECT fund_id, flow_date, kind, amount FROM alt_fund_flows "
+                                          "ORDER BY fund_id, flow_date, CASE kind WHEN 'call' THEN 0 WHEN 'fee' THEN 1 "
+                                          "WHEN 'distribution' THEN 2 ELSE 3 END, id"));
             if (flows.is_err()) {
                 out.error = QString::fromStdString(flows.error());
                 return out;
@@ -157,21 +159,7 @@ void AltHoldingStore::list_fund_positions(QObject* ctx, FundsDone done) {
                 const int i = at.value(q.value(0).toString(), -1);
                 if (i < 0)
                     continue;
-                AltFundPosition& p = out.rows[i];
-                const QString kind = q.value(2).toString();
-                const double amount = q.value(3).toDouble();
-                if (kind == QLatin1String("call")) {
-                    p.called += amount;
-                    if (!p.nav_date.isEmpty())
-                        p.nav += amount;
-                } else if (kind == QLatin1String("distribution")) {
-                    p.distributed += amount;
-                    if (!p.nav_date.isEmpty())
-                        p.nav = std::max(0.0, p.nav - amount);
-                } else if (kind == QLatin1String("nav")) {
-                    p.nav = amount;
-                    p.nav_date = q.value(1).toString();
-                }
+                out.rows[i].add_flow(q.value(1).toString(), q.value(2).toString(), q.value(3).toDouble());
             }
             return out;
         },

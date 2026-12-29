@@ -116,6 +116,7 @@ void EconomicCalendarPanel::on_result(const QString& request_id, const services:
     }
 
     // Apply impact filter
+    const int total = static_cast<int>(events.size());
     const int min_impact = filter_combo_->currentData().toInt();
     if (min_impact > 0) {
         QJsonArray filtered;
@@ -131,9 +132,12 @@ void EconomicCalendarPanel::on_result(const QString& request_id, const services:
         return;
     }
 
-    const QString date_str = date_edit_->date().toString("MMM d, yyyy");
-    const int total = result.data["events_count"].toInt(events.size());
-    const QString title = tr("Economic Calendar — %1  (%2 events)").arg(date_str).arg(total);
+    // The day asked for ("calendar_<date>"), not the one in the date field by now.
+    const QString date_str = QDate::fromString(request_id.mid(9), Qt::ISODate).toString("MMM d, yyyy");
+    const QString title =
+        events.size() == total
+            ? tr("Economic Calendar — %1  (%2 events)").arg(date_str).arg(total)
+            : tr("Economic Calendar — %1  (%2 of %3 events)").arg(date_str).arg(events.size()).arg(total);
 
     SeriesMeta meta;
     meta.note = tr("Times in %1 · Forex Factory weekly export: forecast and previous, no actuals")

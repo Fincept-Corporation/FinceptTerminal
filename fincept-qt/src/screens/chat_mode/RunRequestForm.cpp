@@ -683,10 +683,10 @@ void RunRequestForm::Impl::refresh_preview() {
     QStringList notes;
     const QString pname = ctx.value(QStringLiteral("portfolio_name")).toString();
     if (!pname.isEmpty())
-        notes << RunRequestForm::tr("+ the holdings of “%1” as they are when the run starts").arg(pname);
+        notes << RunRequestForm::tr("+ the table of “%1” with its values when the run starts").arg(pname);
     const QString wname = ctx.value(QStringLiteral("watchlist_name")).toString();
     if (!wname.isEmpty())
-        notes << RunRequestForm::tr("+ the symbols of the watchlist “%1”").arg(wname);
+        notes << RunRequestForm::tr("+ the watchlist “%1” with its prices when the run starts").arg(wname);
     if (!notes.isEmpty())
         preview += QStringLiteral("\n\n(") + notes.join(QStringLiteral("; ")) + QLatin1Char(')');
     if (text->toPlainText() != preview) {
@@ -835,7 +835,7 @@ void RunRequestForm::set_template(const QString& template_id) {
     if (!ctx.contains(QStringLiteral("symbol")) || ctx.value(QStringLiteral("symbol")).toString().isEmpty())
         if (!syms.isEmpty())
             ctx.insert(QStringLiteral("symbol"), syms.first().toString());
-    for (const char* k : {"portfolio_id", "portfolio_name"})
+    for (const char* k : {"portfolio_id", "portfolio_name", "watchlist_id", "watchlist_name"})
         if (d_->extra.contains(QLatin1String(k)) && ctx.value(QLatin1String(k)).toString().isEmpty())
             ctx.insert(QLatin1String(k), d_->extra.value(QLatin1String(k)));
     d_->building = true;
@@ -953,12 +953,13 @@ QStringList RunRequestForm::problems() const {
 agt::RunRequest RunRequestForm::request() const {
     agt::RunRequest r;
     const QJsonObject ctx = d_->context();
-    if (d_->tmpl && !d_->edit_btn->isChecked()) {
-        r = agt::request_from_template(*d_->tmpl, ctx);
+    const auto& tmpl = d_->tmpl;
+    if (tmpl && !d_->edit_btn->isChecked()) {
+        r = agt::request_from_template(*tmpl, ctx);
     } else {
         r.prompt = d_->text->toPlainText().trimmed();
         r.template_id = d_->template_id;
-        r.title = d_->tmpl ? d_->tmpl->title : QString(); // a custom task is titled after its first line
+        r.title = tmpl ? tmpl->title : QString(); // a custom task is titled after its first line
         QJsonObject c;
         for (auto it = ctx.constBegin(); it != ctx.constEnd(); ++it)
             if (!(it.value().isString() && it.value().toString().isEmpty()))

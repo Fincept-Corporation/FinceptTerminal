@@ -461,8 +461,7 @@ def OHLCSTX(
         if entry_mask[i] and not in_trade:
             in_trade = True
             entry_price = close_vals[i]
-
-        if in_trade:
+        elif in_trade:  # not on the entry bar: its high / low came before the entry at the close
             # Check stop-loss on low
             if stop_loss is not None and low_vals[i] <= entry_price * (1 - stop_loss):
                 exits[i] = True
@@ -515,9 +514,8 @@ def OHLCSTCX(
         if entry_mask[i] and not in_trade:
             in_trade = True
             entry_price = close_vals[i]
-            peak_price = high_vals[i]
-
-        if in_trade:
+            peak_price = close_vals[i]
+        elif in_trade:  # not on the entry bar: its high / low came before the entry at the close
             peak_price = max(peak_price, high_vals[i])
 
             # Fixed stop-loss

@@ -101,7 +101,8 @@ class WatchlistRepository : public BaseRepository<Watchlist> {
 
     // Alerts (empty / errors when the database lacks the v054 table)
     Result<QVector<WatchlistAlert>> list_alerts();
-    /// Insert (id == 0) or update; returns the alert id.
+    /// Insert (id == 0) or update; returns the alert id. An insert keeps when the alert last
+    /// fired (a deleted alert put back); an update leaves that as stored.
     Result<qint64> save_alert(const WatchlistAlert& a);
     Result<void> remove_alert(qint64 id);
     /// Record a firing: last_triggered_at, trigger_count + 1, and enabled = 0 when `disable`.

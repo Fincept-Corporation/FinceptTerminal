@@ -32,9 +32,11 @@ class AlertsPanel : public QWidget {
   public:
     explicit AlertsPanel(QWidget* parent = nullptr);
 
-    /// The Scanner's "+ CREATE ALERT": the composer takes its rules, symbols and feed.
+    /// The Scanner's "+ CREATE ALERT": the composer takes its rules, symbols and feed. `exchange` =
+    /// where the bare symbols are listed, when their list names it.
     void prefill(const QJsonArray& conditions, const QString& logic, const QStringList& symbols,
-                 const QString& timeframe, const QString& data_source, const QString& account_id);
+                 const QString& exchange, const QString& timeframe, const QString& data_source,
+                 const QString& account_id);
 
   signals:
     /// "OPEN SCANNER" (the screen switches tabs).
@@ -65,9 +67,12 @@ class AlertsPanel : public QWidget {
     /// `done(error)` on the GUI thread while this panel lives.
     void run_write(std::function<QString()> work, std::function<void(const QString&)> done);
     fincept::ScanWatch watch_from_form(const QString& name) const;
+    /// The composer's symbols, and the exchange of the bare ones when it is known.
+    void set_symbols(const QStringList& symbols, const QString& exchange);
 
     AlertsView* view_ = nullptr;
     fincept::ui::algo::SymbolChipInput* symbols_input_ = nullptr;
+    QString exchange_;   // of the list the symbols came from; empty for typed ones
     QString editing_id_; // non-empty when editing an existing watch
     QHash<QString, fincept::ScanWatch> watches_; ///< last read, by id (edit / names / toggles)
     quint64 watches_seq_ = 0;

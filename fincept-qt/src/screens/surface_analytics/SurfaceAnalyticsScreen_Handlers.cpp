@@ -111,6 +111,12 @@ void SurfaceAnalyticsScreen::on_view_line() {
     update_chart();
 }
 
+void SurfaceAnalyticsScreen::on_view_read() {
+    view_mode_ = ViewMode::Read;
+    apply_view_mode_buttons();
+    update_chart();
+}
+
 void SurfaceAnalyticsScreen::on_import_csv() {
     QString path = QFileDialog::getOpenFileName(this, tr("Import Surface CSV"), {}, tr("CSV Files (*.csv)"));
     if (!path.isEmpty())
@@ -118,7 +124,7 @@ void SurfaceAnalyticsScreen::on_import_csv() {
 }
 
 void SurfaceAnalyticsScreen::on_refresh() {
-    // REFRESH used to *always* re-roll SurfaceDemoData's rand() output, so on a
+    // REFRESH used to *always* re-roll SurfaceDemoData's random output, so on a
     // Databento-backed surface it silently replaced real fetched data with new
     // fabricated numbers under an unchanged badge. Route it to a real re-fetch
     // whenever one is possible; only fall back to regenerating sample data for
@@ -129,10 +135,7 @@ void SurfaceAnalyticsScreen::on_refresh() {
         on_fetch_requested();
         return;
     }
-    const bool option_surface = active_chart_ == ChartType::Volatility || active_chart_ == ChartType::DeltaSurface ||
-                                active_chart_ == ChartType::GammaSurface || active_chart_ == ChartType::VegaSurface ||
-                                active_chart_ == ChartType::ThetaSurface || active_chart_ == ChartType::SkewSurface;
-    if (option_surface) {
+    if (is_option_chain_chart(active_chart_)) {
         start_free_chain(true); // the delayed public chain, fetched again now
         return;
     }
@@ -153,6 +156,7 @@ void SurfaceAnalyticsScreen::on_controls_changed() {
 }
 
 void SurfaceAnalyticsScreen::on_control_symbol_changed(const QString& sym) {
+    us_options_ok_ = true; // a US underlying the user picked
     // Follow the new underlying's quote, then rebuild the sample surfaces around it so
     // the chart isn't stale.
     resubscribe_spot();
@@ -186,30 +190,6 @@ void SurfaceAnalyticsScreen::on_fetch_requested() {
         if (data_inspector_) {
             data_inspector_->set_status(tr("No Databento API key configured"), false);
             data_inspector_->set_error(tr("Add a key in Settings → Credentials → Databento."));
-        }
-        return;
-    }
-
-    // Option-surface fetches take the spot as a hard input (strike window around it, IV
-    // solved against it). spot_for() falls back to a 100.0 placeholder when no quote is
-    // known - fine for sample data, but sending it makes e.g. a $600 underlying return
-    // an empty or nonsensical grid that is then labelled as live data. Wait for a quote.
-    const bool spot_dependent =
-        active_chart_ == ChartType::Volatility || active_chart_ == ChartType::DeltaSurface ||
-        active_chart_ == ChartType::GammaSurface || active_chart_ == ChartType::VegaSurface ||
-        active_chart_ == ChartType::ThetaSurface || active_chart_ == ChartType::SkewSurface ||
-        active_chart_ == ChartType::LocalVolSurface || active_chart_ == ChartType::ImpliedDividend ||
-        active_chart_ == ChartType::LiquidityHeatmap;
-    if (spot_dependent && !has_live_spot(control_panel_->state().symbol)) {
-        const QString sym = control_panel_->state().symbol;
-        fincept::datahub::DataHub::instance().request(QString("market:quote:%1").arg(surface_quote_symbol(sym)),
-                                                      /*force*/ true);
-        if (data_inspector_) {
-            data_inspector_->set_status(tr("Waiting for a live %1 quote").arg(sym), false);
-            data_inspector_->set_error(
-                tr("No live spot price for %1 yet, and an option surface can't be built without one. "
-                   "A quote has been requested - press FETCH again in a moment.")
-                    .arg(sym));
         }
         return;
     }
@@ -266,7 +246,7 @@ void SurfaceAnalyticsScreen::on_fetch_requested() {
     p.dte_min = s.dte_min;
     p.dte_max = s.dte_max;
     p.iv_method = s.iv_method;
-    p.spot_override = spot_for(p.symbol);
+    p.spot_override = has_live_spot(p.symbol) ? spot_for(p.symbol) : 0.0f; // never the sample's placeholder
 
     if (data_inspector_)
         data_inspector_->set_status(tr("Fetching %1 …").arg(QString::fromUtf8(chart_type_name(active_chart_))), true);
@@ -426,6 +406,8 @@ void SurfaceAnalyticsScreen::dispatch_csv(const QString& path) {
     }
 
     // Imported data is real data — the surface must stop claiming DEMO.
+    chain_charts_.remove(static_cast<int>(active_chart_)); // the user's numbers now, not the chain's
+    history_charts_.remove(static_cast<int>(active_chart_));
     mark_chart_real(active_chart_);
     update_chart();
     update_metrics();

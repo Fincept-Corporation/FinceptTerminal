@@ -10,6 +10,9 @@
 #include <QTableWidget>
 #include <QWidget>
 
+namespace fincept::services {
+struct EconomicsResult;
+}
 namespace fincept::ui {
 class AutoLoadPane;
 class BarChart;
@@ -23,7 +26,8 @@ namespace fincept::screens {
 /// the macro-shock presets of RISK › STRESS applied to today's book.
 ///
 ///   * PORTFOLIO ECONOMICS OVERVIEW — local, from the summary (class A).
-///   * US MACRO CONDITIONS — five FRED series through EconomicsService, hosted by a
+///   * MACRO CONDITIONS — outside the US the user's own country from its official sources;
+///     in the US five FRED series through EconomicsService, hosted by a
 ///     ui::AutoLoadPane: without a FRED_API_KEY the pane shows the "needs setup"
 ///     page (Settings > Credentials); with one it loads on first show (class B,
 ///     remembered with "as of", refreshed after 6 h) into a KPI strip.
@@ -59,8 +63,14 @@ class EconomicsView : public QWidget {
 
     // FRED pane
     void start_macro(quint64 request_id);
+    /// An answer of country_macro.py in the form render_macro() reads.
+    void on_country_answer(quint64 id, const services::EconomicsResult& result);
+    QString macro_title() const;
     void render_macro(const QJsonValue& payload);
     void prompt_fred_key();
+
+    /// The strip shows this country (ISO alpha-2) from its official sources; "US": five FRED series.
+    const QString macro_country_;
 
     // Section titles/notes
     QLabel* ind_title_ = nullptr;

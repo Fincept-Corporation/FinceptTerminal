@@ -58,9 +58,6 @@ class CustomIndexView : public QWidget {
     /// one when that tab is on screen (otherwise on its next activation).
     void refresh_performance();
 
-    /// Compute current index value from holdings using the given method.
-    double compute_index_value(const CustomIndex& idx) const;
-
     // ── Tab container ─────────────────────────────────────────────────────────
     QTabWidget* tabs_ = nullptr;
     int create_tab_index_ = -1;

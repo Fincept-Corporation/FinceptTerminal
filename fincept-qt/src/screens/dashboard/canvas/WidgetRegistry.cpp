@@ -1,7 +1,6 @@
 ﻿#include "screens/dashboard/canvas/WidgetRegistry.h"
 
 #include "core/market/MarketProfile.h"
-
 #include "screens/dashboard/widgets/AgentErrorsWidget.h"
 #include "screens/dashboard/widgets/AiQuickAskWidget.h"
 #include "screens/dashboard/widgets/AutomationRunsWidget.h"
@@ -10,6 +9,7 @@
 #include "screens/dashboard/widgets/ConnectionHealthWidget.h"
 #include "screens/dashboard/widgets/CryptoTickerWidget.h"
 #include "screens/dashboard/widgets/CryptoWidget.h"
+#include "screens/dashboard/widgets/CurrencyStrengthWidget.h"
 #include "screens/dashboard/widgets/DashboardCandleWidget.h"
 #include "screens/dashboard/widgets/DataApiTiles.h"
 #include "screens/dashboard/widgets/EconomicCalendarWidget.h"
@@ -32,6 +32,7 @@
 #include "screens/dashboard/widgets/OrderBookMiniWidget.h"
 #include "screens/dashboard/widgets/PerformanceWidget.h"
 #include "screens/dashboard/widgets/PolymarketPriceWidget.h"
+#include "screens/dashboard/widgets/PortfolioDayWidget.h"
 #include "screens/dashboard/widgets/PortfolioPerformanceWidget.h"
 #include "screens/dashboard/widgets/PortfolioRiskWidget.h"
 #include "screens/dashboard/widgets/PortfolioSummaryWidget.h"
@@ -137,6 +138,14 @@ WidgetRegistry::WidgetRegistry() {
                                        "Today's move of every major currency against every other, your base "
                                        "currency first"),
                      5, 5, 3, 4, [](const QJsonObject&, QWidget* p) { return new widgets::FxMatrixWidget(p); }});
+
+    register_widget({"currency_strength", QT_TRANSLATE_NOOP("fincept::screens::WidgetRegistry", "Currency Strength"),
+                     QT_TRANSLATE_NOOP("fincept::screens::WidgetRegistry", "Markets"),
+                     QT_TRANSLATE_NOOP("fincept::screens::WidgetRegistry",
+                                       "Which currency is strong and which is weak: the session's move of each against "
+                                       "all the others at once"),
+                     4, 5, 3, 4,
+                     [](const QJsonObject&, QWidget* p) { return new widgets::CurrencyStrengthWidget(p); }});
 
     register_widget({"market_breadth", QT_TRANSLATE_NOOP("fincept::screens::WidgetRegistry", "Breadth (Basket)"),
                      QT_TRANSLATE_NOOP("fincept::screens::WidgetRegistry", "Markets"),
@@ -257,6 +266,14 @@ WidgetRegistry::WidgetRegistry() {
              // constructor applies it.
              return new widgets::PortfolioSummaryWidget(cfg, p);
          }});
+
+    register_widget(
+        {"portfolio_day", QT_TRANSLATE_NOOP("fincept::screens::WidgetRegistry", "What Moved My Portfolio"),
+         QT_TRANSLATE_NOOP("fincept::screens::WidgetRegistry", "Portfolio"),
+         QT_TRANSLATE_NOOP("fincept::screens::WidgetRegistry",
+                           "What each holding added to the day's return of a portfolio, and which holdings could not "
+                           "be counted"),
+         4, 5, 3, 4, [](const QJsonObject& cfg, QWidget* p) { return new widgets::PortfolioDayWidget(cfg, p); }});
 
     // "risk_metrics" was filed under Portfolio but measured the market; it now
     // measures the portfolio, and the market view is "market_risk".

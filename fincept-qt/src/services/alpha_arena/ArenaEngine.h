@@ -101,12 +101,18 @@ class ArenaEngine : public QObject {
     ArenaEngine();
     void run_round();
     void on_snapshot(quint64 epoch, int seq, Result<MarketSnapshot> r);
-    void dispatch_agent(int seq, const AgentRow& agent, const MarketSnapshot& snap, bool is_retry,
-                        const QString& prior_raw, const QString& prior_error);
+    /// Ask one agent for its decision. `first` and `first_error`: the reply that could not be
+    /// read and what was wrong with it, when this is the repair.
+    void dispatch_agent(int seq, const AgentRow& agent, const MarketSnapshot& snap, const ArenaLlmResult& first = {},
+                        const QString& first_error = {});
     void finish_agent(int seq, const AgentRow& agent, const ArenaLlmResult& llm, const QString& sys,
                       const QString& user, bool was_retry);
     void agent_done(int seq);
     void settle_round(int seq);
+    /// Store the agent's equity of now as round `seq`'s point: the curve and the final standings.
+    /// Not when a position has no current price: its value is not known then, and the last settled
+    /// round stands.
+    void save_equity(const QString& agent_id, int seq);
     void record_failure(const AgentRow& agent, const QString& kind);
     bool agent_is_active(const QString& agent_id) const; // CURRENT status in agents_
     void run_marks_tick();                               // between-round live marks

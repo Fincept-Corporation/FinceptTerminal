@@ -46,6 +46,11 @@
     <binary>FinceptTerminal</binary>
   </provides>
   <releases>
+    <release version="4.5.4" date="2026-12-29">
+      <description>
+        <p>Version 4.5.4 — Choose your country, and prices, news, market hours, company figures and statistics follow it; the interface is now available in 14 languages besides English. Connect your own AI model from more than 30 providers or any OpenAI-compatible server. A new Trade Journal records your executions and what your trades earned, and algo strategies run on paper without a broker. Deeper analysis across the tabs, corrected portfolio, risk, technical and backtest figures, daily backups, and a rewritten guide in the Docs tab.</p>
+      </description>
+    </release>
     <release version="4.5.3" date="2026-11-16">
       <description>
         <p>Version 4.5.3 — The terminal now updates itself in place on Windows, macOS and Linux (AppImage, .deb and .rpm): each time it starts it checks for a new release and, when you agree, downloads it, replaces the installation and restarts, keeping your settings and data. Light and dark themes, with adjustable font family and size. Market data loads more reliably.</p>

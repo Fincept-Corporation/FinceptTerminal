@@ -1,8 +1,10 @@
 #include "screens/akshare/AkShareScreen.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "core/logging/Logger.h"
 #include "core/session/ScreenStateManager.h"
 #include "core/symbol/SymbolContext.h"
+#include "screens/asia_markets/AsiaAnalysisPage.h"
 #include "screens/asia_markets/AsiaJsonView.h"
 #include "screens/asia_markets/AsiaResultTable.h"
 #include "screens/asia_markets/AsiaSymbolLinks.h"
@@ -52,77 +54,119 @@ using namespace fincept::ui;
 
 /// The screen stylesheet, built from the active appearance at each call (never cached).
 QString ak_style() {
-    return
-        QString("#akScreen { background: %1; }"
+    return QString("#akScreen { background: %1; }"
 
                    "#akHeader { background: %2; border-bottom: 2px solid %3; }"
-                   "#akHeaderTitle { color: %4; font-size: " + fincept::ui::fonts::px(-2) + "px; font-weight: 700; background: transparent; }"
-                   "#akHeaderSub { color: %5; font-size: " + fincept::ui::fonts::px(-5) + "px; letter-spacing: 0.5px; background: transparent; }"
-                   "#akHeaderBadge { color: %6; font-size: " + fincept::ui::fonts::px(-6) + "px; font-weight: 700; "
+                   "#akHeaderTitle { color: %4; font-size: " +
+                   fincept::ui::fonts::px(-2) +
+                   "px; font-weight: 700; background: transparent; }"
+                   "#akHeaderSub { color: %5; font-size: " +
+                   fincept::ui::fonts::px(-5) +
+                   "px; letter-spacing: 0.5px; background: transparent; }"
+                   "#akHeaderBadge { color: %6; font-size: " +
+                   fincept::ui::fonts::px(-6) +
+                   "px; font-weight: 700; "
                    "  background: %16; padding: 2px 6px; }"
 
                    "#akSourceGrid { background: %1; border-bottom: 1px solid %8; }"
                    "#akSourceBtn { background: %7; color: %5; border: 1px solid %8; "
-                   "  font-size: " + fincept::ui::fonts::px(-5) + "px; font-weight: 700; padding: 6px 4px; text-align: center; }"
+                   "  font-size: " +
+                   fincept::ui::fonts::px(-5) +
+                   "px; font-weight: 700; padding: 6px 4px; text-align: center; }"
                    "#akSourceBtn:hover { color: %4; border-color: %9; }"
                    "#akSourceBtn[active=\"true\"] { background: %15; "
                    "  color: %3; border-color: %3; }"
 
                    "#akEndpointPanel { background: %7; border-right: 1px solid %8; }"
                    "#akSearchInput { background: %1; color: %4; border: 1px solid %8; "
-                   "  padding: 4px 8px; font-size: " + fincept::ui::fonts::px(-3) + "px; }"
+                   "  padding: 4px 8px; font-size: " +
+                   fincept::ui::fonts::px(-3) +
+                   "px; }"
                    "#akSearchInput:focus { border-color: %9; }"
-                   "#akEndpointCount { color: %5; font-size: " + fincept::ui::fonts::px(-5) + "px; font-weight: 700; background: transparent; }"
-                   "#akEndpointList { background: %1; border: none; outline: none; font-size: " + fincept::ui::fonts::px(-3) + "px; }"
+                   "#akEndpointCount { color: %5; font-size: " +
+                   fincept::ui::fonts::px(-5) +
+                   "px; font-weight: 700; background: transparent; }"
+                   "#akEndpointList { background: %1; border: none; outline: none; font-size: " +
+                   fincept::ui::fonts::px(-3) +
+                   "px; }"
                    "#akEndpointList::item { color: %5; padding: 4px 8px; border-bottom: 1px solid %8; }"
                    "#akEndpointList::item:hover { color: %4; background: %10; }"
                    "#akEndpointList::item:selected { color: %3; background: %15; "
                    "  border-left: 2px solid %3; }"
 
                    "#akParamsPanel { background: %7; border-bottom: 1px solid %8; }"
-                   "#akParamLabel { color: %5; font-size: " + fincept::ui::fonts::px(-5) + "px; font-weight: 700; background: transparent; }"
+                   "#akParamLabel { color: %5; font-size: " +
+                   fincept::ui::fonts::px(-5) +
+                   "px; font-weight: 700; background: transparent; }"
                    "#akParamInput { background: %1; color: %4; border: 1px solid %8; "
-                   "  padding: 3px 6px; font-size: " + fincept::ui::fonts::px(-3) + "px; }"
+                   "  padding: 3px 6px; font-size: " +
+                   fincept::ui::fonts::px(-3) +
+                   "px; }"
                    "#akParamInput:focus { border-color: %9; }"
                    "QComboBox { background: %1; color: %4; border: 1px solid %8; "
-                   "  padding: 3px 6px; font-size: " + fincept::ui::fonts::px(-3) + "px; }"
+                   "  padding: 3px 6px; font-size: " +
+                   fincept::ui::fonts::px(-3) +
+                   "px; }"
                    "QComboBox::drop-down { border: none; width: 16px; }"
                    "QComboBox QAbstractItemView { background: %2; color: %4; border: 1px solid %8; "
                    "  selection-background-color: %3; selection-color: %14; }"
 
                    "#akExecBtn { background: %3; color: %14; border: none; padding: 4px 16px; "
-                   "  font-size: " + fincept::ui::fonts::px(-5) + "px; font-weight: 700; }"
+                   "  font-size: " +
+                   fincept::ui::fonts::px(-5) +
+                   "px; font-weight: 700; }"
                    "#akExecBtn:hover { background: %11; }"
                    "#akExecBtn:disabled { background: %7; color: %12; border: 1px solid %8; }"
 
-                   "#akViewToggle { background: %7; color: %5; border: 1px solid %8; "
-                   "  padding: 4px 10px; font-size: " + fincept::ui::fonts::px(-5) + "px; font-weight: 700; }"
-                   "#akViewToggle:hover { color: %4; }"
+                   "#akViewToggle, #akAnalysisBtn { background: %7; color: %5; border: 1px solid %8; "
+                   "  padding: 4px 10px; font-size: " +
+                   fincept::ui::fonts::px(-5) +
+                   "px; font-weight: 700; }"
+                   "#akViewToggle:hover, #akAnalysisBtn:hover { color: %4; }"
+                   "#akAnalysisBtn:checked { color: %3; border-color: %3; }"
 
                    "#akRefreshBtn { background: %7; color: %5; border: 1px solid %8; "
-                   "  padding: 4px 10px; font-size: " + fincept::ui::fonts::px(-5) + "px; font-weight: 700; }"
+                   "  padding: 4px 10px; font-size: " +
+                   fincept::ui::fonts::px(-5) +
+                   "px; font-weight: 700; }"
                    "#akRefreshBtn:hover { color: %4; }"
                    "#akRefreshBtn:disabled { color: %12; }"
 
                    "#akDataPanel { background: %1; }"
                    "#akDataToolbar { background: %2; border-bottom: 1px solid %8; }"
-                   "#akDataStatus { color: %5; font-size: " + fincept::ui::fonts::px(-3) + "px; background: transparent; }"
-                   "#akRecordCount { color: %13; font-size: " + fincept::ui::fonts::px(-5) + "px; font-weight: 700; background: transparent; }"
-                   "#akAsOf { color: %12; font-size: " + fincept::ui::fonts::px(-5) + "px; background: transparent; }"
+                   "#akDataStatus { color: %5; font-size: " +
+                   fincept::ui::fonts::px(-3) +
+                   "px; background: transparent; }"
+                   "#akRecordCount { color: %13; font-size: " +
+                   fincept::ui::fonts::px(-5) +
+                   "px; font-weight: 700; background: transparent; }"
+                   "#akAsOf { color: %12; font-size: " +
+                   fincept::ui::fonts::px(-5) +
+                   "px; background: transparent; }"
 
                    "QTableView { background: %1; color: %4; border: none; gridline-color: %8; "
-                   "  font-size: " + fincept::ui::fonts::px(-3) + "px; }"
+                   "  font-size: " +
+                   fincept::ui::fonts::px(-3) +
+                   "px; }"
                    "QTableView::item { padding: 2px 6px; border-bottom: 1px solid %8; }"
                    "QTableView::item:selected { background: %15; color: %3; }"
                    "QHeaderView::section { background: %2; color: %5; border: none; "
                    "  border-bottom: 1px solid %8; border-right: 1px solid %8; "
-                   "  padding: 4px 6px; font-size: " + fincept::ui::fonts::px(-4) + "px; font-weight: 700; }"
+                   "  padding: 4px 6px; font-size: " +
+                   fincept::ui::fonts::px(-4) +
+                   "px; font-weight: 700; }"
 
-                   "#akJsonView { background: %1; color: %13; border: none; font-size: " + fincept::ui::fonts::px(-3) + "px; }"
+                   "#akJsonView { background: %1; color: %13; border: none; font-size: " +
+                   fincept::ui::fonts::px(-3) +
+                   "px; }"
 
                    "#akStatusBar { background: %2; border-top: 1px solid %8; }"
-                   "#akStatusText { color: %5; font-size: " + fincept::ui::fonts::px(-5) + "px; background: transparent; }"
-                   "#akStatusHighlight { color: %13; font-size: " + fincept::ui::fonts::px(-5) + "px; background: transparent; }"
+                   "#akStatusText { color: %5; font-size: " +
+                   fincept::ui::fonts::px(-5) +
+                   "px; background: transparent; }"
+                   "#akStatusHighlight { color: %13; font-size: " +
+                   fincept::ui::fonts::px(-5) +
+                   "px; background: transparent; }"
 
                    "QScrollBar:vertical { background: %1; width: 6px; }"
                    "QScrollBar::handle:vertical { background: %8; min-height: 20px; }"
@@ -132,21 +176,21 @@ QString ak_style() {
                    "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }"
 
                    "QSplitter::handle { background: %8; }")
-        .arg(colors::BG_BASE())        // %1
-        .arg(colors::BG_RAISED())      // %2
-        .arg(colors::AMBER())          // %3
-        .arg(colors::TEXT_PRIMARY())   // %4
-        .arg(colors::TEXT_SECONDARY()) // %5
-        .arg(colors::SUCCESS())        // %6 "FREE API" badge
-        .arg(colors::BG_SURFACE())     // %7
-        .arg(colors::BORDER_DIM())     // %8
-        .arg(colors::BORDER_BRIGHT())  // %9
-        .arg(colors::BG_HOVER())       // %10
-        .arg(colors::AMBER_DIM())      // %11
-        .arg(colors::TEXT_TERTIARY())  // %12 disabled text, "as of"
-        .arg(colors::CYAN())           // %13
-        .arg(colors::TEXT_ON_ACCENT()) // %14 text on accent fills
-        .arg(colors::ACCENT_BG())      // %15
+        .arg(colors::BG_BASE())                   // %1
+        .arg(colors::BG_RAISED())                 // %2
+        .arg(colors::AMBER())                     // %3
+        .arg(colors::TEXT_PRIMARY())              // %4
+        .arg(colors::TEXT_SECONDARY())            // %5
+        .arg(colors::SUCCESS())                   // %6 "FREE API" badge
+        .arg(colors::BG_SURFACE())                // %7
+        .arg(colors::BORDER_DIM())                // %8
+        .arg(colors::BORDER_BRIGHT())             // %9
+        .arg(colors::BG_HOVER())                  // %10
+        .arg(colors::AMBER_DIM())                 // %11
+        .arg(colors::TEXT_TERTIARY())             // %12 disabled text, "as of"
+        .arg(colors::CYAN())                      // %13
+        .arg(colors::TEXT_ON_ACCENT())            // %14 text on accent fills
+        .arg(colors::ACCENT_BG())                 // %15
         .arg(colors::tint(colors::SUCCESS, 0.2)); // %16
 }
 
@@ -288,6 +332,12 @@ void AkShareScreen::retranslateUi() {
     if (header_badge_)
         header_badge_->setText(tr("FREE API"));
 
+    // Source grid
+    for (int i = 0; i < source_btns_.size(); ++i)
+        source_btns_[i]->setText(source_button_text(sources_[i]));
+    source_cols_ = 0; // other text widths: lay the grid out again
+    reflow_sources();
+
     // Endpoint panel — endpoint_count_ / data_status_ carry data-derived text
     // refreshed on the next source load, so we only re-apply static chrome here.
     if (search_input_)
@@ -306,6 +356,9 @@ void AkShareScreen::retranslateUi() {
         param_symbol_->setPlaceholderText(tr("e.g. 000001"));
     if (param_period_) {
         param_period_->setItemText(0, tr("Default"));
+        param_period_->setItemText(1, tr("daily"));
+        param_period_->setItemText(2, tr("weekly"));
+        param_period_->setItemText(3, tr("monthly"));
         param_period_->setToolTip(tr("Bar size for endpoints that take a daily / weekly / monthly period"));
     }
     if (exec_btn_)
@@ -314,14 +367,20 @@ void AkShareScreen::retranslateUi() {
     // Data panel toolbar
     if (view_toggle_btn_)
         view_toggle_btn_->setText(is_table_view_ ? tr("JSON") : tr("TABLE"));
+    if (analysis_btn_) {
+        analysis_btn_->setText(tr("ANALYSIS"));
+        analysis_btn_->setToolTip(
+            tr("What this table says as a whole: how broad the moves are, or a history in context"));
+    }
     if (refresh_btn_)
         refresh_btn_->setText(tr("REFRESH"));
 
     // Status bar
     if (status_left_)
         status_left_->setText(tr("AKSHARE DATA"));
-    if (status_source_ && active_source_ < 0)
-        status_source_->setText(tr("SOURCE: --"));
+    if (status_source_)
+        status_source_->setText(active_source_ < 0 ? tr("SOURCE: --")
+                                                   : tr("SOURCE: %1").arg(source_name(active_source_).toUpper()));
 }
 
 void AkShareScreen::apply_appearance() {
@@ -389,10 +448,10 @@ void AkShareScreen::setup_ui() {
 QWidget* AkShareScreen::create_header() {
     auto* bar = new QWidget(this);
     bar->setObjectName("akHeader");
-    bar->setMinimumHeight(42);
+    bar->setMinimumHeight(30);
 
     auto* hl = new QHBoxLayout(bar);
-    hl->setContentsMargins(16, 0, 16, 0);
+    hl->setContentsMargins(16, 3, 16, 3);
 
     auto* title_col = new QVBoxLayout;
     title_col->setSpacing(0);
@@ -412,6 +471,16 @@ QWidget* AkShareScreen::create_header() {
     return bar;
 }
 
+QString AkShareScreen::source_name(int index) const {
+    return index >= 0 && index < sources_.size() ? i18n::catalog_text(sources_[index].name) : QString();
+}
+
+QString AkShareScreen::source_button_text(const AkShareSource& source) {
+    // A button reads a single "&" as a keyboard-shortcut marker ("Hot & News").
+    QString text = source.icon + " " + i18n::catalog_text(source.name);
+    return text.replace(QLatin1Char('&'), QLatin1String("&&"));
+}
+
 QWidget* AkShareScreen::create_source_grid() {
     // The buttons are laid out in as many columns as the width allows (reflow_sources()), so the grid
     // wraps instead of forcing the window wider at 1280 px or with a large font.
@@ -422,10 +491,7 @@ QWidget* AkShareScreen::create_source_grid() {
     source_grid_->setSpacing(4);
 
     for (int i = 0; i < sources_.size(); ++i) {
-        // A button reads a single "&" as a keyboard-shortcut marker ("Hot & News").
-        QString text = sources_[i].icon + " " + sources_[i].name;
-        text.replace(QLatin1Char('&'), QLatin1String("&&"));
-        auto* btn = new QPushButton(text, source_grid_host_);
+        auto* btn = new QPushButton(source_button_text(sources_[i]), source_grid_host_);
         btn->setObjectName("akSourceBtn");
         btn->setCursor(Qt::PointingHandCursor);
         btn->setProperty("active", false);
@@ -563,9 +629,9 @@ QWidget* AkShareScreen::create_params_panel() {
     // Item data is the value sent as period=<value>; the first entry sends nothing (endpoint default).
     // The scripts apply it only to endpoints whose `period` is a daily/weekly/monthly bar size.
     param_period_->addItem(tr("Default"), QString());
-    param_period_->addItem(QStringLiteral("daily"), QStringLiteral("daily"));
-    param_period_->addItem(QStringLiteral("weekly"), QStringLiteral("weekly"));
-    param_period_->addItem(QStringLiteral("monthly"), QStringLiteral("monthly"));
+    param_period_->addItem(tr("daily"), QStringLiteral("daily"));
+    param_period_->addItem(tr("weekly"), QStringLiteral("weekly"));
+    param_period_->addItem(tr("monthly"), QStringLiteral("monthly"));
     param_period_->setToolTip(tr("Bar size for endpoints that take a daily / weekly / monthly period"));
 
     // Execute button
@@ -645,6 +711,13 @@ QWidget* AkShareScreen::create_data_panel() {
     view_toggle_btn_->setCursor(Qt::PointingHandCursor);
     connect(view_toggle_btn_, &QPushButton::clicked, this, &AkShareScreen::on_view_toggle);
 
+    analysis_btn_ = new QPushButton(tr("ANALYSIS"));
+    analysis_btn_->setObjectName("akAnalysisBtn");
+    analysis_btn_->setCheckable(true);
+    analysis_btn_->setCursor(Qt::PointingHandCursor);
+    analysis_btn_->setToolTip(tr("What this table says as a whole: how broad the moves are, or a history in context"));
+    connect(analysis_btn_, &QPushButton::toggled, this, &AkShareScreen::show_analysis);
+
     refresh_btn_ = new QPushButton(tr("REFRESH"));
     refresh_btn_->setObjectName("akRefreshBtn");
     refresh_btn_->setCursor(Qt::PointingHandCursor);
@@ -654,6 +727,7 @@ QWidget* AkShareScreen::create_data_panel() {
     tbl->addWidget(data_status_, 1);
     tbl->addWidget(record_count_);
     tbl->addWidget(as_of_label_);
+    tbl->addWidget(analysis_btn_);
     tbl->addWidget(view_toggle_btn_);
     tbl->addWidget(refresh_btn_);
     vl->addWidget(toolbar);
@@ -694,6 +768,21 @@ QWidget* AkShareScreen::create_data_panel() {
 
     view_stack_->addWidget(data_table_);
     view_stack_->addWidget(json_view_);
+    analysis_ = new AsiaAnalysisPage(view_stack_);
+    view_stack_->addWidget(analysis_);
+    // A name on the page leads where its row in the table does.
+    connect(analysis_, &AsiaAnalysisPage::row_clicked, this, [this](int source_row) {
+        const int row = model_->row_of_source(source_row);
+        if (row < 0)
+            return;                  // a new result came between the picture and the click
+        data_table_->selectRow(row); // publishes to the link group
+        const QString yf = yf_symbol_at_row(row);
+        if (yf.isEmpty())
+            return;
+        QMenu menu(this);
+        asia_links::add_symbol_actions(menu, this, analysis_, yf, name_at_row(row));
+        menu.exec(QCursor::pos());
+    });
     pane_->set_content(view_stack_);
 
     pane_->skeleton()->set_shape(LoadingSkeleton::Shape::Table);
@@ -766,7 +855,7 @@ void AkShareScreen::select_source(int index, const QString& endpoint) {
         source_btns_[i]->style()->unpolish(source_btns_[i]);
         source_btns_[i]->style()->polish(source_btns_[i]);
     }
-    status_source_->setText(tr("SOURCE: %1").arg(src.name.toUpper()));
+    status_source_->setText(tr("SOURCE: %1").arg(source_name(index).toUpper()));
     if (!same) {
         const QSignalBlocker block(search_input_);
         search_input_->clear();
@@ -803,8 +892,8 @@ void AkShareScreen::select_endpoint(const QString& endpoint) {
     exec_btn_->setEnabled(have);
     refresh_btn_->setEnabled(have);
     if (active_source_ >= 0) {
-        pane_->set_loading_text(have ? tr("Querying %1 · %2…").arg(sources_[active_source_].name, endpoint)
-                                     : tr("Loading the endpoint list of %1…").arg(sources_[active_source_].name));
+        pane_->set_loading_text(have ? tr("Querying %1 · %2…").arg(source_name(active_source_), endpoint)
+                                     : tr("Loading the endpoint list of %1…").arg(source_name(active_source_)));
     }
     if (!have) {
         data_status_->setText(tr("Loading endpoints…"));
@@ -868,7 +957,16 @@ void AkShareScreen::on_execute() {
     pane_->run();
 }
 
+void AkShareScreen::show_analysis(bool on) {
+    view_stack_->setCurrentWidget(on ? static_cast<QWidget*>(analysis_) : view_stack_->widget(is_table_view_ ? 0 : 1));
+    fincept::ScreenStateManager::instance().notify_changed(this);
+}
+
 void AkShareScreen::on_view_toggle() {
+    {
+        const QSignalBlocker block(analysis_btn_);
+        analysis_btn_->setChecked(false);
+    }
     is_table_view_ = !is_table_view_;
     view_stack_->setCurrentIndex(is_table_view_ ? 0 : 1);
     view_toggle_btn_->setText(is_table_view_ ? tr("JSON") : tr("TABLE"));
@@ -903,15 +1001,13 @@ void AkShareScreen::show_list_state(ListState state, const QString& detail) {
             list_stack_->setCurrentWidget(list_skeleton_);
             return;
         case ListState::Failed:
-            list_state_->apply(EmptyState::error_spec(tr("The endpoint list of %1 did not load.")
-                                                          .arg(active_source_ >= 0 ? sources_[active_source_].name
-                                                                                   : QString()),
-                                                      tr("Could not list endpoints"), tr("RETRY"), detail));
+            list_state_->apply(
+                EmptyState::error_spec(tr("The endpoint list of %1 did not load.").arg(source_name(active_source_)),
+                                       tr("Could not list endpoints"), tr("RETRY"), detail));
             break;
         case ListState::Empty:
             list_state_->apply(EmptyState::no_data_spec(
-                tr("No endpoints"), tr("%1 publishes no endpoints.")
-                                        .arg(active_source_ >= 0 ? sources_[active_source_].name : QString())));
+                tr("No endpoints"), tr("%1 publishes no endpoints.").arg(source_name(active_source_))));
             break;
         case ListState::Filtered:
             list_state_->apply(EmptyState::no_data_spec(tr("No match"),
@@ -1025,7 +1121,7 @@ void AkShareScreen::populate_endpoint_list(const QJsonObject& result) {
         QSet<QString> placed;
         auto categories = data_obj["categories"].toObject();
         for (auto it = categories.begin(); it != categories.end(); ++it) {
-            add_header(it.key());
+            add_header(i18n::catalog_text(it.key()));
 
             // Add endpoints under this category
             if (it.value().isArray()) {
@@ -1079,11 +1175,11 @@ void AkShareScreen::populate_endpoint_list(const QJsonObject& result) {
         show_list_state(ListState::Empty);
         if (waiting_id_ != 0) {
             const quint64 id = std::exchange(waiting_id_, 0);
-            pane_->fail(id, EmptyState::no_data_spec(tr("No endpoints"),
-                                                     tr("%1 publishes no endpoints to query.")
-                                                         .arg(active_source_ >= 0 ? sources_[active_source_].name
-                                                                                  : QString())),
-                        []() {});
+            pane_->fail(
+                id,
+                EmptyState::no_data_spec(tr("No endpoints"),
+                                         tr("%1 publishes no endpoints to query.").arg(source_name(active_source_))),
+                []() {});
         }
         return;
     }
@@ -1357,6 +1453,7 @@ void AkShareScreen::render_result(const QJsonValue& payload) {
     data_status_->setText(status);
     data_status_->setToolTip(status);
 
+    analysis_->set_result(rows, model_->columns(), endpoint);
     json_rows_ = rows;
     json_dirty_ = true;
     ++json_seq_; // a JSON document still being built is for the previous result
@@ -1473,6 +1570,7 @@ QVariantMap AkShareScreen::save_state() const {
         {"endpoint", active_source_ >= 0 ? active_endpoint_ : pending_endpoint_},
         {"search", search_input_ ? search_input_->text() : QString()},
         {"table_view", is_table_view_},
+        {"analysis", analysis_btn_ && analysis_btn_->isChecked()},
     };
     if (param_symbol_)
         state["param_symbol"] = param_symbol_->text();
@@ -1519,6 +1617,8 @@ void AkShareScreen::restore_state(const QVariantMap& state) {
     const bool table_view = state.value("table_view", true).toBool();
     if (table_view != is_table_view_)
         on_view_toggle();
+    if (analysis_btn_)
+        analysis_btn_->setChecked(state.value("analysis", false).toBool());
 
     restored_source_id_ = src_id;
     pending_endpoint_ = endpoint;

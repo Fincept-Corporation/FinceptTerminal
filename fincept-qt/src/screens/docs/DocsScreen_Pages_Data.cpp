@@ -1,9 +1,15 @@
 // src/screens/docs/DocsScreen_Pages_Data.cpp
 //
 // Data-source, geopolitics, and tools/settings docs pages: DBnomics,
-// Economics, AkShare, Gov Data, Geopolitics, Maritime, Polymarket,
-// Alt Investments, Report Builder, Node Editor, Code Editor, Excel, Notes,
-// MCP Servers, Data Mapping, Settings, Profile.
+// Economics, Calendars, AkShare, Gov Data, Asia Markets, Trade Viz, Data
+// Sources, Geopolitics, Maritime, Prediction Markets, Alt Investments,
+// Relationship Map, Report Builder, Node Editor, Code Editor, Excel, Notes,
+// MCP Servers, Data Mapping, File Manager, Agent Config › Runs, Settings,
+// Profile.
+//
+// Every tab, button and number named here is one the screen really has:
+// check the screen before adding a claim, and leave out what may change by
+// itself (counts of datasets, endpoints, …).
 //
 // Part of the partial-class split of DocsScreen.cpp.
 
@@ -20,30 +26,26 @@
 
 namespace fincept::screens {
 
-using fincept::screens::docs_internal::SCROLL_SS;
-
 QWidget* DocsScreen::page_dbnomics() {
     return make_page(
-        tr("DBNOMICS"), tr("Access 100+ data providers with 500K+ economic datasets"),
+        tr("DBNOMICS"), tr("Economic series from central banks and statistical agencies"),
         {
-            {tr("OVERVIEW"), tr("DBnomics provides access to the world's largest open economic database. Browse "
-                                "100+ data providers (IMF, World Bank, OECD, ECB, Fed, etc.) with 500K+ datasets "
-                                "covering macroeconomics, finance, demographics, and trade.")},
-            {tr("KEY FEATURES"), tr("■  Provider browser — 100+ statistical agencies and central banks\n"
-                                    "■  Dataset search — Full-text search across 500K+ datasets\n"
-                                    "■  Series explorer — Browse individual time series with metadata\n"
-                                    "■  Single view — Detailed chart + data table for one series\n"
-                                    "■  Comparison view — 2x2 chart grid comparing multiple series\n"
-                                    "■  CSV export — Download any series for external analysis\n"
-                                    "■  Loading animations and progressive data loading")},
+            {tr("OVERVIEW"), tr("DBnomics is an open database that collects what central banks, statistical agencies "
+                                "and international organisations publish: the IMF, the World Bank, the OECD, the ECB, "
+                                "national offices and many more. Browse it by provider, or search all of it at once.")},
+            {tr("KEY FEATURES"),
+             tr("■  GLOBAL SEARCH, or step by step: PROVIDERS, DATASETS, SERIES\n"
+                "■  SINGLE — chart and table of one series; ADD TO SINGLE VIEW puts several on one chart\n"
+                "■  COMPARE — a grid of charts; + ADD SLOT adds a chart, and each can hold several series\n"
+                "■  Chart types LINE, AREA, BAR and SCATTER; projections are marked as such\n"
+                "■  IN CONTEXT — is the latest value high or low, where is it heading, has it turned\n"
+                "■  TOGETHER — which of the loaded series move together, and which moves first\n"
+                "■  LOAD EXAMPLE SERIES — real GDP growth of your own country\n"
+                "■  EXPORT CSV")},
             {tr("REAL-WORLD USAGE"), tr("■  Macro research: GDP growth, inflation, employment data by country\n"
                                         "■  Central bank analysis: Interest rates, money supply, balance sheets\n"
                                         "■  Trade analysis: Import/export data, trade balances, tariffs\n"
                                         "■  Demographics: Population, labor force, migration data")},
-            {tr("SKILL LEVELS"), tr("BEGINNER: Browse providers, look up US GDP or inflation data\n"
-                                    "INTERMEDIATE: Compare series across countries, export data for analysis\n"
-                                    "ADVANCED: Build macro dashboards, track leading indicators\n"
-                                    "PRO: Integrate DBnomics data into quantitative macro trading models")},
         });
 }
 
@@ -51,66 +53,85 @@ QWidget* DocsScreen::page_economics() {
     return make_page(
         tr("ECONOMICS"), tr("Macroeconomic data and analysis tools"),
         {
-            {tr("OVERVIEW"), tr("The Economics screen provides comprehensive macroeconomic data visualization "
-                                "and analysis tools for tracking economic indicators, central bank policies, "
-                                "and global economic trends.")},
-            {tr("KEY FEATURES"), tr("■  Economic indicators dashboard — GDP, CPI, unemployment, PMI\n"
-                                    "■  Central bank tracker — Fed, ECB, BOJ, BOE rate decisions\n"
-                                    "■  Economic calendar — Upcoming releases with forecasts\n"
-                                    "■  Historical comparisons — Indicator trends over time\n"
-                                    "■  Country comparison — Side-by-side economic profiles")},
+            {tr("OVERVIEW"), tr("Economics is a data explorer over more than 30 official and public sources. Pick a "
+                                "source, then an indicator and a country; the result comes as key figures, a chart and "
+                                "a table.")},
+            {tr("SOURCES"),
+             tr("■  By Country — official sources for 21 countries: an overview, single indicators and the yield "
+                "curve. It opens on your own country\n"
+                "■  International — World Bank, IMF, OECD, Eurostat, BIS, ILO, WTO, UN Comtrade, ADB, UNESCO, Our "
+                "World In Data\n"
+                "■  United States — FRED, Federal Reserve, BLS, BEA, US Census, Fiscal Data, EIA, CFTC, NBER Cycles\n"
+                "■  Europe and other countries — ECB, ONS UK, StatCan, BCB Brazil, AkShare China\n"
+                "■  Central Banks — 14 of them, among others the Bank of England, the Swiss National Bank, the "
+                "Riksbank and the Reserve Bank of Australia\n"
+                "■  Market Models — business cycle, equity risk premium and yield curve analytics (US data)\n"
+                "■  Fincept Macro — central bank rates, sovereign CDS, credit ratings and yield forecasts; uses "
+                "credits")},
+            {tr("KEY FEATURES"),
+             tr("■  Key figures above the data: latest value, change, year on year, minimum, maximum and average\n"
+                "■  COMPARE — several countries on one indicator, when the result holds more than one\n"
+                "■  IN CONTEXT and TOGETHER — is a value unusual, and which series move together\n"
+                "■  Econ Calendar — this week's releases with forecast and previous value; Fincept Macro › Upcoming "
+                "Macro Events looks further ahead\n"
+                "■  CSV export")},
             {tr("REAL-WORLD USAGE"), tr("■  Macro trading: Position ahead of rate decisions\n"
                                         "■  Risk management: Monitor recession indicators\n"
                                         "■  FX trading: Track rate differentials for carry trades\n"
                                         "■  Asset allocation: Shift sectors based on economic cycle")},
-            {tr("SKILL LEVELS"), tr("BEGINNER: Check upcoming economic events, understand key indicators\n"
-                                    "INTERMEDIATE: Track leading vs lagging indicators, spot economic trends\n"
-                                    "ADVANCED: Build economic models, forecast indicator releases\n"
-                                    "PRO: Multi-factor macro models, economic surprise index trading")},
+        });
+}
+
+QWidget* DocsScreen::page_calendars() {
+    return make_page(
+        tr("CALENDARS"), tr("Dates of your companies, and earnings, IPO, split and economic calendars"),
+        {
+            {tr("OVERVIEW"), tr("Calendars shows what is coming up. The first two tabs are free; the others read the "
+                                "Fincept data service, need you to be signed in and load only when you ask.")},
+            {tr("TABS"),
+             tr("■  My names — earnings, ex-dividend days and dividend payments of the companies you hold or watch\n"
+                "■  This week — economic events of the current week by country, with their importance and forecasts\n"
+                "■  Earnings, IPO, Splits and Economic calendar — any dates you choose. The cost in credits is shown "
+                "before you load")},
+            {tr("USAGE"), tr("■  Double-click a symbol to open it in Equity Research\n"
+                             "■  SCOREBOARD sums up what the loaded calendar shows")},
         });
 }
 
 QWidget* DocsScreen::page_akshare() {
-    return make_page(tr("AKSHARE DATA"), tr("Chinese and Asian market data via AkShare"),
-                     {
-                         {tr("OVERVIEW"),
-                          tr("AkShare provides access to Chinese financial market data including A-shares, "
-                             "Hong Kong stocks, Chinese futures, and macro data from Chinese statistical agencies.")},
-                         {tr("KEY FEATURES"), tr("■  A-Share market data — SSE, SZSE listed companies\n"
-                                                 "■  Hong Kong market data — HKEX listings\n"
-                                                 "■  Chinese futures — commodity and financial futures\n"
-                                                 "■  Macro data — NBS statistics, PBOC data\n"
-                                                 "■  Fund data — Mutual funds, ETFs listed in China")},
-                         {tr("REAL-WORLD USAGE"), tr("■  China market exposure: Research A-share opportunities\n"
-                                                     "■  Emerging market analysis: Compare Chinese vs global markets\n"
-                                                     "■  Commodity trading: Track Chinese commodity demand\n"
-                                                     "■  Macro research: Monitor Chinese economic indicators")},
-                         {tr("SKILL LEVELS"), tr("BEGINNER: Browse Chinese market indices and major stocks\n"
-                                                 "INTERMEDIATE: Compare A-share sectors, track PBOC policy\n"
-                                                 "ADVANCED: Chinese commodity-equity correlation analysis\n"
-                                                 "PRO: Cross-market arbitrage between A-shares, H-shares, and ADRs")},
-                     });
+    return make_page(
+        tr("AKSHARE DATA"), tr("Chinese and global market data via AkShare"),
+        {
+            {tr("OVERVIEW"), tr("AkShare Data is an explorer over the AkShare library: Chinese shares, funds, futures "
+                                "and economic data first of all, and also bonds, currencies, energy, crypto, REITs and "
+                                "world economic data.")},
+            {tr("USAGE"), tr("■  Choose one of the 25 sources on the left, then an endpoint, or type in Search "
+                             "endpoints\n"
+                             "■  Fill in SYMBOL, START, END and PERIOD if the endpoint needs them and press EXECUTE\n"
+                             "■  TABLE or JSON shows the result as it came; ANALYSIS says what the table shows as a "
+                             "whole")},
+            {tr("REAL-WORLD USAGE"), tr("■  China market exposure: Research A-share opportunities\n"
+                                        "■  Emerging market analysis: Compare Chinese vs global markets\n"
+                                        "■  Commodity trading: Track Chinese commodity demand\n"
+                                        "■  Macro research: Monitor Chinese economic indicators")},
+        });
 }
 
 QWidget* DocsScreen::page_gov_data() {
     return make_page(
-        tr("GOVERNMENT DATA"), tr("Official government statistical data"),
+        tr("GOVERNMENT DATA"), tr("Open-data portals of governments"),
         {
-            {tr("OVERVIEW"), tr("Access official government data from statistical agencies worldwide including "
-                                "census data, economic surveys, trade statistics, and regulatory filings.")},
-            {tr("KEY FEATURES"), tr("■  Multi-country government data sources\n"
-                                    "■  Census and demographic data\n"
-                                    "■  Trade and commerce statistics\n"
-                                    "■  Regulatory filings and disclosures\n"
-                                    "■  Historical data series with long time horizons")},
-            {tr("REAL-WORLD USAGE"), tr("■  Research: Access primary source economic data\n"
-                                        "■  Policy analysis: Track government spending and fiscal policy\n"
-                                        "■  Demographics: Population and labor force trends\n"
-                                        "■  Trade analysis: Import/export flows by country and sector")},
-            {tr("SKILL LEVELS"), tr("BEGINNER: Browse available datasets, download basic reports\n"
-                                    "INTERMEDIATE: Cross-reference government data with market data\n"
-                                    "ADVANCED: Build predictive models using government leading indicators\n"
-                                    "PRO: Automated policy tracking, fiscal surprise detection")},
+            {tr("OVERVIEW"), tr("Government Data browses the open-data portals of governments. It opens on your own "
+                                "country's portal when there is one. Portals list datasets and files; ↗ OPEN opens a "
+                                "file in the browser. For economic series use Economics or DBnomics.")},
+            {tr("PORTALS"),
+             tr("■  US Treasury — PRICES, AUCTIONS and SUMMARY of bills, notes, bonds, TIPS and floating-rate notes\n"
+                "■  US Congress — BILLS and SUMMARY by Congress and type of bill\n"
+                "■  Canada, Switzerland, France, Hong Kong, Australia, the United Kingdom and openAFRICA — publishers, "
+                "datasets and their files\n"
+                "■  CKAN Portals — eleven more in one list: Argentina, Australia, Chile, Ireland, Italy, Latvia, "
+                "Mexico, the Netherlands, Slovenia, the United Kingdom and Uruguay\n"
+                "■  CSV exports the list on screen")},
         });
 }
 
@@ -120,91 +141,86 @@ QWidget* DocsScreen::page_gov_data() {
 
 QWidget* DocsScreen::page_geopolitics() {
     return make_page(
-        tr("GEOPOLITICS"), tr("Conflict monitoring, HDX data, trade analysis, and relationship mapping"),
+        tr("GEOPOLITICS"), tr("Conflict events, humanitarian data and trade restriction calculators"),
         {
-            {tr("OVERVIEW"), tr("The Geopolitics screen provides a comprehensive view of global geopolitical events "
-                                "with conflict monitoring, humanitarian data (HDX), trade flow analysis, and entity "
-                                "relationship mapping for understanding geopolitical dynamics.")},
-            {tr("KEY FEATURES"), tr("■  Conflict monitor — Active global conflicts with severity tracking\n"
-                                    "■  HDX integration — Humanitarian Data Exchange for crisis data\n"
-                                    "■  Trade analysis — Sanctions, tariffs, trade flow disruptions\n"
-                                    "■  Relationship mapping — Entity relationships and influence networks\n"
-                                    "■  Risk scoring — Country-level geopolitical risk assessments\n"
-                                    "■  AI agent — Geopolitics-specialized analysis agent")},
+            {tr("OVERVIEW"), tr("Geopolitics follows violent and political events around the world on a map and in a "
+                                "list, adds humanitarian datasets, and works out what trade restrictions do to a "
+                                "market.")},
+            {tr("TABS"),
+             tr("■  MONITOR — events with filters for COUNTRY, CITY and CATEGORY; BRIEFING tells what happened near "
+                "shipping lanes, whether the pace is rising and what stands out\n"
+                "■  HDX DATA — conflicts, humanitarian data and datasets of the Humanitarian Data Exchange\n"
+                "■  RELATIONS — the most active countries and kinds of event\n"
+                "■  TRADE — calculators for tariffs, quotas, trading blocs and removed barriers, on the numbers you "
+                "enter")},
+            {tr("WHAT COSTS CREDITS"),
+             tr("Events are loaded when you press LOAD EVENTS, and live statistics when you press LOAD LIVE "
+                "STATISTICS; each button shows its price in credits. BRIEFING and HDX DATA are free. The feed does not "
+                "say how serious an event is, so the screen gives no risk score.")},
             {tr("REAL-WORLD USAGE"), tr("■  Risk management: Monitor geopolitical risks to your portfolio\n"
                                         "■  Commodity trading: Track supply disruptions from conflicts\n"
                                         "■  FX trading: Geopolitical risk premium in currency pricing\n"
                                         "■  ESG investing: Humanitarian impact assessment")},
-            {tr("SKILL LEVELS"), tr("BEGINNER: Monitor the conflict dashboard, understand risk scores\n"
-                                    "INTERMEDIATE: Correlate geopolitical events with market movements\n"
-                                    "ADVANCED: Build geopolitical risk models, trade around events\n"
-                                    "PRO: Multi-factor geopolitical alpha, automated event-driven trading")},
         });
 }
 
 QWidget* DocsScreen::page_maritime() {
     return make_page(
-        tr("MARITIME"), tr("Maritime shipping and trade flow data"),
+        tr("MARITIME"), tr("Vessel positions, ports and shipping lanes on a map"),
         {
-            {tr("OVERVIEW"), tr("The Maritime screen provides shipping and trade flow data for monitoring global "
-                                "supply chains, commodity transport, and maritime trade patterns.")},
-            {tr("KEY FEATURES"), tr("■  Vessel tracking — AIS data for major shipping routes\n"
-                                    "■  Port analytics — Throughput, congestion, wait times\n"
-                                    "■  Trade flows — Commodity shipping volumes by route\n"
-                                    "■  Supply chain indicators — Shipping cost indices\n"
-                                    "■  Geopolitical overlay — Chokepoint risk assessment")},
-            {tr("REAL-WORLD USAGE"), tr("■  Commodity trading: Track oil tanker movements for supply signals\n"
-                                        "■  Supply chain: Monitor port congestion for inflation signals\n"
-                                        "■  Shipping stocks: Analyze Baltic Dry Index and freight rates\n"
-                                        "■  Geopolitical risk: Chokepoint monitoring (Suez, Strait of Hormuz)")},
-            {tr("SKILL LEVELS"), tr("BEGINNER: Browse shipping routes, understand trade flow basics\n"
-                                    "INTERMEDIATE: Track commodity shipments, correlate with futures prices\n"
-                                    "ADVANCED: Build supply chain disruption models\n"
-                                    "PRO: Satellite-verified shipping data for alternative data alpha")},
+            {tr("OVERVIEW"), tr("Maritime shows ships on a live map, by area, by shipping lane or one by one. It gives "
+                                "positions, speed and destination; it has no cargo, freight rates or waiting times.")},
+            {tr("LOADING VESSELS"),
+             tr("■  GLOBAL VIEW, DRAW AREA ON MAP, or one of twelve key lanes such as Hormuz, Suez, Malacca, Panama "
+                "and the Taiwan Strait\n"
+                "■  VESSEL SEARCH — TRACK one ship by its IMO number, with VOYAGE HISTORY\n"
+                "■  Loading positions uses credits; the price is shown before you load. Ports and the marks of "
+                "straits and canals are free")},
+            {tr("READING THE MAP"),
+             tr("■  FLEET INTELLIGENCE — how many ships are loaded, in the region and moving, and their average speed\n"
+                "■  TRADE CORRIDORS — how many of the loaded ships sail between each pair of ports\n"
+                "■  PORTS — the busiest container ports, a search, and the ports in the area on screen")},
         });
 }
 
 QWidget* DocsScreen::page_polymarket() {
     return make_page(
-        tr("POLYMARKET"), tr("Prediction markets and event probability trading"),
+        tr("PREDICTION MARKETS"), tr("Event probabilities and trading on Polymarket and Kalshi"),
         {
-            {tr("OVERVIEW"), tr("The Polymarket screen provides access to prediction market data, allowing you to "
-                                "track event probabilities and trade on real-world outcomes.")},
-            {tr("KEY FEATURES"), tr("■  Event browser — Political, economic, sports, crypto events\n"
-                                    "■  Probability charts — Historical probability movement\n"
-                                    "■  Volume and liquidity data\n"
-                                    "■  Category filtering and search\n"
-                                    "■  Correlation with traditional markets")},
-            {tr("REAL-WORLD USAGE"), tr("■  Election trading: Track political event probabilities\n"
-                                        "■  Hedging: Use prediction markets to hedge event risk\n"
-                                        "■  Sentiment gauge: Market-implied probabilities as sentiment\n"
-                                        "■  Research: Compare prediction market accuracy with polls")},
-            {tr("SKILL LEVELS"), tr("BEGINNER: Browse events, understand probability pricing\n"
-                                    "INTERMEDIATE: Track probability changes, identify momentum\n"
-                                    "ADVANCED: Arbitrage between prediction markets and traditional assets\n"
-                                    "PRO: Build prediction market-enhanced trading models")},
+            {tr("OVERVIEW"), tr("Prediction Markets follows what traders think an event is worth, and trades on it. "
+                                "Choose the exchange at the top: Polymarket, Kalshi, or a demo with sample markets and "
+                                "no trading.")},
+            {tr("KEY FEATURES"),
+             tr("■  Browse trending markets, events, sports and settled markets, with search and categories\n"
+                "■  Each market has OVERVIEW, ORDER BOOK, CHART, TRADE and TRADES; Polymarket adds HOLDERS, COMMENTS "
+                "and RELATED\n"
+                "■  ANALYSIS — the break-even, your edge if you think the odds are different, the stake that follows "
+                "from it and what stands out\n"
+                "■  LEADERBOARD — the most successful traders on Polymarket")},
+            {tr("TRADING"),
+             tr("■  CONNECT with your Polymarket wallet key or your Kalshi API key, then use the TRADE tab\n"
+                "■  These are real orders with real money; there is no paper mode here\n"
+                "■  OPEN ORDERS and POSITIONS are listed below; ACCOUNT HISTORY is available for Kalshi")},
         });
 }
 
 QWidget* DocsScreen::page_alt_investments() {
     return make_page(
-        tr("ALTERNATIVE INVESTMENTS"), tr("Private equity, hedge funds, real assets, and alternatives data"),
+        tr("ALTERNATIVE INVESTMENTS"), tr("Calculators and fund books for private markets, real estate and more"),
         {
-            {tr("OVERVIEW"), tr("The Alternative Investments screen covers non-traditional asset classes including "
-                                "private equity, hedge funds, real estate, commodities, and other alternatives.")},
-            {tr("KEY FEATURES"), tr("■  PE/VC deal flow and fund performance\n"
-                                    "■  Hedge fund strategy tracking\n"
-                                    "■  Real estate market data (REITs, cap rates)\n"
-                                    "■  Commodity index tracking\n"
-                                    "■  Correlation analysis with traditional assets")},
-            {tr("REAL-WORLD USAGE"), tr("■  Portfolio diversification with alternative assets\n"
-                                        "■  Hedge fund replication strategy development\n"
-                                        "■  Real asset allocation for inflation hedging\n"
-                                        "■  Private market opportunity screening")},
-            {tr("SKILL LEVELS"), tr("BEGINNER: Understand alternative asset classes and their role\n"
-                                    "INTERMEDIATE: Analyze REIT performance, commodity correlations\n"
-                                    "ADVANCED: Factor-based alternative investment allocation\n"
-                                    "PRO: Private market deal analysis, hedge fund replication, liquid alternatives")},
+            {tr("OVERVIEW"), tr("Alternative Investments judges what has no daily price: private funds, property, "
+                                "private credit, structured products. The figures are worked out on this computer from "
+                                "what you enter. LIVE DATA fills in yields, futures and quotes from free sources when "
+                                "you ask for it.")},
+            {tr("WORKSPACES"),
+             tr("■  ANALYZERS — calculators in ten asset classes, from bonds and hedge funds to annuities and digital "
+                "assets\n"
+                "■  PRIVATE MARKETS — your funds with IRR, TVPI, DPI, the J-curve, a comparison with public markets "
+                "and the pacing of commitments\n"
+                "■  REAL ESTATE — PRO FORMA for a property you enter, and REIT COMPARISON for listed ones\n"
+                "■  FUND ANALYTICS — the returns of a fund or ticker against a benchmark\n"
+                "■  ALLOCATION & LIQUIDITY — alternatives inside a whole portfolio, unfunded commitments and stress\n"
+                "■  CREDIT & DUE DILIGENCE — loan analytics and checklists you can save")},
         });
 }
 
@@ -213,48 +229,47 @@ QWidget* DocsScreen::page_alt_investments() {
 // ============================================================================
 
 QWidget* DocsScreen::page_report_builder() {
-    return make_page(tr("REPORT BUILDER"), tr("Drag-and-drop financial report creation"),
-                     {
-                         {tr("OVERVIEW"), tr("The Report Builder lets you create professional financial reports with a "
-                                             "drag-and-drop interface. Combine charts, tables, text, and data from any "
-                                             "terminal screen into presentation-ready documents.")},
-                         {tr("KEY FEATURES"), tr("■  Component toolbar — Charts, tables, text blocks, images, headers\n"
-                                                 "■  Drag-and-drop canvas with grid snapping\n"
-                                                 "■  Properties panel — Customize colors, fonts, data sources\n"
-                                                 "■  Multi-page support with page navigation\n"
-                                                 "■  Export to PDF, PNG, or print directly\n"
-                                                 "■  Template library for common report types")},
-                         {tr("REAL-WORLD USAGE"), tr("■  Client reports: Weekly market summary for advisory clients\n"
-                                                     "■  Investment memos: Structured investment thesis documents\n"
-                                                     "■  Risk reports: Portfolio risk metrics for compliance\n"
-                                                     "■  Research reports: Published equity research format")},
-                         {tr("SKILL LEVELS"), tr("BEGINNER: Create a simple one-page report with a chart and text\n"
-                                                 "INTERMEDIATE: Multi-page reports with tables and data binding\n"
-                                                 "ADVANCED: Templated report generation, automated weekly reports\n"
-                                                 "PRO: Branded client deliverables, automated report pipelines")},
-                     });
+    return make_page(
+        tr("REPORT BUILDER"), tr("Financial reports with live data, templates and export"),
+        {
+            {tr("OVERVIEW"), tr("The Report Builder makes documents from blocks: text, tables, charts, pictures and "
+                                "blocks with live data. Several screens, among others Equity Research, Derivatives and "
+                                "M&A Analytics, can send what they show with Add to report.")},
+            {tr("BUILDING A REPORT"),
+             tr("■  Library — all your reports and more than 30 templates; Save as template keeps your own\n"
+                "■  ADD BLOCK adds a block, Up and Down move it; the panel on the right edits its content, style and "
+                "data source\n"
+                "■  Theme, report font, Page setup with watermark, and Variables such as {{symbol}} and {{period}}\n"
+                "■  AI DRAFTING — an executive summary or a title. Nothing changes until you accept it")},
+            {tr("LIVE DATA"),
+             tr("■  Refresh Data updates every live block; offline, blocks keep their last numbers\n"
+                "■  Schedule regeneration exports the report daily, weekly or at each start, while the terminal is "
+                "open")},
+            {tr("EXPORT"), tr("PDF, Word, Excel (tables and chart numbers), OpenDocument, Markdown or a web page.")},
+            {tr("REAL-WORLD USAGE"), tr("■  Client reports: Weekly market summary for advisory clients\n"
+                                        "■  Investment memos: Structured investment thesis documents\n"
+                                        "■  Risk reports: Portfolio risk metrics for compliance\n"
+                                        "■  Research reports: Published equity research format")},
+        });
 }
 
 QWidget* DocsScreen::page_node_editor() {
     return make_page(
         tr("NODE EDITOR"), tr("Visual workflow automation with drag-and-drop nodes"),
         {
-            {tr("OVERVIEW"), tr("The Node Editor provides a visual programming environment for building "
-                                "data processing and trading workflows by connecting nodes.")},
-            {tr("KEY FEATURES"), tr("■  Drag-and-drop node placement\n"
-                                    "■  Data source nodes — Market data, news, economic indicators\n"
-                                    "■  Processing nodes — Filters, transformations, calculations\n"
-                                    "■  Action nodes — Alerts, trades, report generation\n"
-                                    "■  Workflow persistence and sharing\n"
-                                    "■  Real-time execution monitoring")},
-            {tr("REAL-WORLD USAGE"), tr("■  Alert systems: Price crosses MA → send notification\n"
-                                        "■  Data pipelines: Fetch → filter → analyze → report\n"
-                                        "■  Trading automation: Signal → validation → order → monitor\n"
-                                        "■  Research workflows: Data collection → processing → visualization")},
-            {tr("SKILL LEVELS"), tr("BEGINNER: Connect a data source to a simple alert node\n"
-                                    "INTERMEDIATE: Multi-step workflows with conditional branching\n"
-                                    "ADVANCED: Complex trading workflows with risk checks\n"
-                                    "PRO: Production automation pipelines, multi-feed aggregation")},
+            {tr("OVERVIEW"), tr("The Node Editor builds data, analysis and trading workflows by connecting nodes on a "
+                                "canvas. A workflow runs when you start it; there is no background scheduler.")},
+            {tr("KEY FEATURES"),
+             tr("■  TEMPLATES — ready-made workflows to start from\n"
+                "■  Nodes for market data, news and economic data, filters and calculations, alerts, orders and "
+                "reports\n"
+                "■  AI Agent and MCP Tool nodes\n"
+                "■  Safety nodes: Risk Check, Loss Limit, Position Size Limit\n"
+                "■  EXECUTE (Ctrl+Enter) runs the workflow and shows each node's result; STOP ends it\n"
+                "■  IMPORT and EXPORT as JSON files")},
+            {tr("PAPER AND LIVE"),
+             tr("Workflows run on PAPER unless you choose LIVE in SAVE & RUN and type LIVE to confirm. A paper run "
+                "never places a real order.")},
         });
 }
 
@@ -273,8 +288,8 @@ QWidget* DocsScreen::page_code_editor() {
                              "makes your own copy and runs nothing. LIVE DATA marks templates that download market "
                              "data\n"
                              "■  A notebook you had not saved when the terminal closed is offered back with RESTORE")},
-            {tr("LAYOUT"), tr("■  COMMAND BAR — the notebook name (● when unsaved), NEW / OPEN / SAVE ▾ (save as, "
-                              "export as .py or as an HTML page with outputs, close), RUN, RUN ALL, STOP, RESTART, "
+            {tr("LAYOUT"), tr("■  COMMAND BAR — the notebook name (● when unsaved), NEW / OPEN / SAVE, EXPORT (save "
+                              "as, a .py file or an HTML page with outputs, close), RUN, RUN ALL, STOP, RESTART, "
                               "INSERT ▾, find, and the kernel badge: Python version · environment · state (OFF, "
                               "STARTING, IDLE, BUSY, or PYTHON NOT SET UP)\n"
                               "■  RAIL (Ctrl+B) — LIBRARY: recent notebooks, templates by category and your own "
@@ -324,10 +339,10 @@ QWidget* DocsScreen::page_excel() {
     return make_page(
         tr("EXCEL"), tr("Multi-sheet spreadsheet with an Excel-compatible formula engine"),
         {
-            {tr("OVERVIEW"), tr("A workbook of sheets with formulas, imported from or saved to .xlsx and .csv. "
-                                "Formulas follow Excel's rules: operator precedence, error values (#DIV/0!, "
-                                "#VALUE!, #REF!, #NAME?, #N/A) that propagate instead of turning into 0, and "
-                                "references to other sheets (Sheet2!A1, 'My Sheet'!B2:C9).")},
+            {tr("OVERVIEW"), tr("A workbook of sheets with formulas, imported from .xlsx, .xlsm, .csv or .tsv and "
+                                "saved to .xlsx or .csv. Formulas follow Excel's rules: operator precedence, error "
+                                "values (#DIV/0!, #VALUE!, #REF!, #NAME?, #N/A) that propagate instead of turning into "
+                                "0, and references to other sheets (Sheet2!A1, 'My Sheet'!B2:C9).")},
             {tr("FUNCTIONS"), tr("■  Aggregates: SUM, AVERAGE, MIN, MAX, COUNT, COUNTA, MEDIAN, STDEV, VAR, LARGE, "
                                  "SMALL, PRODUCT, SUMPRODUCT, SUMIF, COUNTIF, AVERAGEIF, CORREL\n"
                                  "■  Financial: NPV, IRR, XNPV, XIRR, PMT, PV, FV, NPER, RATE\n"
@@ -344,118 +359,114 @@ QWidget* DocsScreen::page_excel() {
                                "■  The status bar shows SUM / AVG / COUNT of the selection")},
             {tr("FILES"), tr("■  .xlsx import keeps formulas, dates, percentages and number formats; a formula "
                              "the engine cannot evaluate shows the value saved in the file (in italics)\n"
-                             "■  .xlsx export writes numbers, dates and formulas as real cells; Ctrl+S saves an "
-                             "open workbook in place\n"
-                             "■  CSV import detects comma / semicolon / tab; CSV export writes computed values")},
+                             "■  Saving an opened workbook (Ctrl+S) changes only the cells you edited, so its "
+                             "formatting, charts and comments stay; you are warned before anything would be lost\n"
+                             "■  Up to 20,000 rows and 64 columns of a sheet are shown; a longer sheet says so\n"
+                             "■  CSV import detects comma / semicolon / tab; CSV export writes computed values\n"
+                             "■  Changes you had not saved when the terminal closed are offered back")},
         });
 }
 
 QWidget* DocsScreen::page_notes() {
     return make_page(
-        tr("NOTES"), tr("Persistent note-taking for research and trade journals"),
+        tr("NOTES"), tr("Research notes and trade ideas, from the first thought to the review"),
         {
-            {tr("OVERVIEW"), tr("The Notes screen provides a persistent note-taking environment for maintaining "
-                                "research notes, trade journals, and analysis records.")},
-            {tr("KEY FEATURES"), tr("■  Rich text editing\n"
-                                    "■  Multiple note organization\n"
-                                    "■  Persistent storage between sessions\n"
-                                    "■  Search across all notes\n"
-                                    "■  Timestamp tracking for each note")},
+            {tr("OVERVIEW"), tr("Notes keeps your research, trade ideas and reviews. Notes are written in Markdown "
+                                "with WRITE, SPLIT and READ modes, and stay on this computer between sessions.")},
+            {tr("VIEWS"), tr("■  BOARD (Alt+1) — cards in lanes from idea and research to active, review and closed; "
+                             "you can keep several boards\n"
+                             "■  WALL (Alt+2) — every note as a card\n"
+                             "■  LIST (Alt+3) — a table to sort and search")},
+            {tr("KEY FEATURES"), tr("■  Type $AAPL or press + ticker to link a note to a symbol\n"
+                                    "■  TEMPLATE — trade idea, earnings preparation, daily journal, post-trade review, "
+                                    "or your own\n"
+                                    "■  A review date shows the note as DUE until you press MARK REVIEWED\n"
+                                    "■  IMPORT and EXPORT Markdown files")},
             {tr("REAL-WORLD USAGE"), tr("■  Trade journal: Record entry/exit rationale for every trade\n"
                                         "■  Research notes: Document investment theses and analysis\n"
                                         "■  Meeting notes: Record calls with management or analysts\n"
                                         "■  Watchlist notes: Add context to symbols you're tracking")},
-            {tr("SKILL LEVELS"), tr("BEGINNER: Create your first trade journal entry\n"
-                                    "INTERMEDIATE: Organized note system by category (trades, research, ideas)\n"
-                                    "ADVANCED: Systematic trade journaling with performance review\n"
-                                    "PRO: Integrated research workflow with notes linked to positions")},
         });
 }
 
 QWidget* DocsScreen::page_mcp_servers() {
     return make_page(
-        tr("MCP SERVERS"), tr("Model Context Protocol server management"),
+        tr("MCP SERVERS"), tr("Extra tools for the terminal's own AI"),
         {
-            {tr("OVERVIEW"), tr("The MCP Servers screen manages Model Context Protocol servers that extend "
-                                "AI agent capabilities with external tool access and data sources.")},
-            {tr("KEY FEATURES"), tr("■  Server registration and management\n"
-                                    "■  Tool discovery and configuration\n"
-                                    "■  Connection status monitoring\n"
-                                    "■  Custom server integration\n"
-                                    "■  Security and access control")},
-            {tr("REAL-WORLD USAGE"), tr("■  Extend AI agents with custom data sources\n"
-                                        "■  Connect to proprietary APIs and databases\n"
-                                        "■  Add specialized tools for domain-specific analysis\n"
-                                        "■  Build custom research pipelines with external tools")},
-            {tr("SKILL LEVELS"), tr("BEGINNER: Browse available MCP servers, understand the concept\n"
-                                    "INTERMEDIATE: Connect pre-configured MCP servers to agents\n"
-                                    "ADVANCED: Deploy custom MCP servers for proprietary data\n"
-                                    "PRO: Build production MCP infrastructure, multi-server orchestration")},
+            {tr("OVERVIEW"), tr("MCP servers are small programs that give an AI more tools. This screen adds them to "
+                                "the terminal's own AI. To let Claude Code, Codex or another agent work in the "
+                                "terminal, use Settings › AI Agents (MCP) instead.")},
+            {tr("TABS"),
+             tr("■  MARKETPLACE — servers to add with one click: Fetch, Time, Git, SQLite and PostgreSQL. ADD CUSTOM "
+                "MCP SERVER takes any other: a command, its arguments and environment variables\n"
+                "■  INSTALLED — start, stop, RESTART, AUTO-START and LOGS for each server\n"
+                "■  TOOLS — every tool the AI can call; the terminal's own tools can be switched off here")},
+            {tr("SAFETY"), tr("A server is a program that runs on your computer, and the terminal asks before it "
+                              "starts one. Once it runs, the AI can call its tools without asking again: add only "
+                              "servers you trust.")},
         });
 }
 
 QWidget* DocsScreen::page_data_mapping() {
     return make_page(
-        tr("DATA MAPPING"), tr("Turn any JSON API into a standard record (OHLCV, QUOTE, POSITION, …)"),
+        tr("DATA MAPPING"), tr("Turn the rows of any source into typed fields you can export and reuse"),
         {
-            {tr("OVERVIEW"), tr("Data Mapping calls an HTTP API you describe, extracts fields with JSONPath and "
-                                "validates the result against a standard schema. Saved mappings can be run "
-                                "again from the MAPPINGS list; results are stored with a response cache.")},
-            {tr("WORKFLOW"), tr("■  API CONFIG — URL, method, auth, headers, JSON body; TEST API REQUEST fetches a "
-                                "sample response\n"
-                                "■  SCHEMA — OHLCV, QUOTE, TICK, ORDER, POSITION, PORTFOLIO or INSTRUMENT\n"
-                                "■  FIELD MAPPING — double-click a node of the sample response to use its path; "
-                                "optional transform (to_number, unix_to_iso, upper, …) and default\n"
-                                "■  CACHE — reuse a stored result for N seconds instead of calling the API\n"
-                                "■  TEST & SAVE — runs the real engine on the sample and lists what did not map")},
-            {tr("TEMPLATES"), tr("■  Ready-made mappings for CoinGecko, Binance, Kraken, Yahoo, Alpha Vantage, "
-                                 "Twelve Data, Finnhub, CoinMarketCap, Alpaca, Tradier and DBnomics\n"
-                                 "■  Put your API key in AUTH VALUE; {AUTH} in the URL, headers or body is "
-                                 "replaced by it when the request is sent")},
-            {tr("NOTES"), tr("■  The AUTH VALUE is stored unencrypted in the local database — use a scoped key\n"
-                             "■  Requests run only when you press TEST or RUN; there is no scheduler")},
+            {tr("OVERVIEW"), tr("Data Mapping reads rows from a source and turns them into fields with a name, a type "
+                                "and a format, so that data from different places looks the same. A saved mapping can "
+                                "be run again at any time.")},
+            {tr("WORKFLOW"),
+             tr("■  1 · SOURCE — a saved connection, a catalogue connector, a local file (CSV, TSV, JSON, NDJSON, XML, "
+                "Excel, Parquet, Arrow) or an HTTP request. LOAD SOURCE fetches the first rows\n"
+                "■  2 · MAPPING — choose a schema (OHLCV, QUOTE, TICK, ORDER, POSITION, PORTFOLIO, INSTRUMENT, "
+                "TIMESERIES, MACRO or your own) and give each field its source column. AUTO-MATCH does most of it\n"
+                "■  3 · PREVIEW — the mapped rows; cells that failed are marked with the reason\n"
+                "■  RUN maps every row, keeps the output and makes it available to the rest of the terminal")},
+            {tr("NOTES"), tr("■  EXPORT writes CSV, JSON or a SQLite table\n"
+                             "■  Every SAVE keeps a revision; you can bring an older one back\n"
+                             "■  Duplicate rows can be kept, dropped or flagged, and numbers read as 1,234.5 or "
+                             "1.234,5\n"
+                             "■  The key of an HTTP source is kept encrypted on this computer\n"
+                             "■  A source is read only when you press LOAD SOURCE or RUN; there is no scheduler")},
         });
 }
 
 QWidget* DocsScreen::page_data_sources() {
     return make_page(
-        tr("DATA SOURCES"), tr("Data connector command center"),
+        tr("DATA SOURCES"), tr("Connectors and connections in one list"),
         {
-            {tr("OVERVIEW"), tr("Data Sources is where you browse, configure and test the connectors that feed "
-                                "the terminal: market data providers, databases, cloud storage, files, APIs and "
-                                "alternative-data feeds.")},
-            {tr("KEY FEATURES"), tr("■  CATALOG — every built-in Python data connector: add a missing API key "
-                                    "inline, pick a command, run it and view the result as a table or JSON, export "
-                                    "CSV or copy the equivalent AI tool call\n"
-                                    "■  CONNECTORS — searchable catalogue grouped by category, with the fields each "
-                                    "connector needs\n"
-                                    "■  + ADD CONNECTION — configure a connector with your own credentials\n"
-                                    "■  TEST — verify a saved connection before relying on it\n"
-                                    "■  SAVED CONNECTIONS — edit, enable/disable or delete; ENABLE ALL / DISABLE ALL\n"
-                                    "■  IMPORT / EXPORT — move connection definitions between machines")},
-            {tr("CATEGORIES"), tr("■  Market data, alternative data, open banking\n"
-                                  "■  Relational, NoSQL, time-series databases and search / warehouse engines\n"
-                                  "■  Cloud storage and file sources\n"
-                                  "■  API streaming")},
-            {tr("TIPS"), tr("■  Keys for the built-in providers can also be managed in Settings → Credentials")},
+            {tr("OVERVIEW"), tr("Data Sources lists everything the terminal can read from: catalogue connectors, which "
+                                "are ready to run, and connection types for your own databases, files, cloud storage "
+                                "and APIs. Filter the list by kind and category, or show only what works here.")},
+            {tr("CATALOGUE CONNECTORS"),
+             tr("■  Macro and central banks, government statistics, markets, crypto, energy and commodities, shipping, "
+                "news, research and more; most need no key\n"
+                "■  Pick a command, fill in its fields and run it. ADD KEY opens Settings › Credentials when a key is "
+                "missing\n"
+                "■  Results: TABLE, CHART, IN CONTEXT and PROFILE, with export and SEND TO DATA MAPPING")},
+            {tr("YOUR CONNECTIONS"),
+             tr("■  + NEW sets up a connection with your own credentials; TEST checks it\n"
+                "■  BROWSE lists its tables or files, DATA reads rows from them\n"
+                "■  Right-click a connection to edit, enable, disable or delete it\n"
+                "■  Connections can be exported and imported on another computer. Secrets are included only with a "
+                "passphrase")},
         });
 }
 
 QWidget* DocsScreen::page_asia_markets() {
     return make_page(
-        tr("ASIA MARKETS"), tr("398+ stock endpoints for Chinese A/B shares, Hong Kong and US markets"),
+        tr("ASIA MARKETS"), tr("Chinese A and B shares, Hong Kong and US stocks through AKShare"),
         {
             {tr("OVERVIEW"), tr("The Asia Markets terminal is an explorer over the AKShare stock endpoints. Pick a "
                                 "category, choose an endpoint, enter a symbol if it needs one, and press EXECUTE.")},
-            {tr("CATEGORIES"), tr("■  Realtime and Historical quotes\n"
-                                  "■  Financial statements and Holdings\n"
-                                  "■  Fund Flow and Boards (sector / concept boards)\n"
-                                  "■  Margin / HSGT (Stock Connect)\n"
-                                  "■  Hot & News")},
-            {tr("USAGE"), tr("■  Use the endpoint search box to find a function by name\n"
-                             "■  Symbols are entered in the market's own format, e.g. 000001\n"
-                             "■  Results can be shown as a TABLE or as raw JSON; REFRESH re-runs the query\n"
-                             "■  Cached results are marked \"(cached)\"")},
+            {tr("CATEGORIES"), tr("REALTIME, HISTORICAL, FINANCIAL, HOLDERS, FUND FLOW, BOARDS (sectors and concepts), "
+                                  "MARGIN/HSGT (Stock Connect) and HOT & NEWS")},
+            {tr("USAGE"),
+             tr("■  CN A, CN B, HK and US show only the endpoints of that market; the search box finds one "
+                "by name\n"
+                "■  Symbols are entered in the market's own format, e.g. 000001\n"
+                "■  TABLE or JSON shows the result; ANALYSIS shows how broad a move is, the largest moves "
+                "and what stands out\n"
+                "■  Right-click a row to open the company in Equity Research and other screens")},
         });
 }
 
@@ -463,45 +474,61 @@ QWidget* DocsScreen::page_trade_viz() {
     return make_page(
         tr("TRADE VIZ"), tr("Bilateral trade flows as a chord diagram"),
         {
-            {tr("OVERVIEW"), tr("Trade Viz shows a country's annual merchandise trade with its partners as a chord "
-                                "diagram, next to a ranking table of the partners. Values are in USD millions.")},
-            {tr("DATA"), tr("The figures come from UN Comtrade through the Economics service. A small static US "
-                            "snapshot is shown only while the live data for your selection is unavailable.")},
+            {tr("OVERVIEW"), tr("Trade Viz shows a country's annual merchandise trade with its 15 largest partners as "
+                                "a chord diagram, next to a table of the partners. Values are in USD millions. Choose "
+                                "among 24 countries and the years since 2010; it opens on your own country.")},
+            {tr("KEY FEATURES"), tr("■  Dependence — how much of the trade hangs on the five largest partners, surplus "
+                                    "and deficit, what changed and what stands out\n"
+                                    "■  Order by total trade, imports, exports or balance\n"
+                                    "■  Export saves the partner table as CSV")},
+            {tr("DATA"),
+             tr("The figures come from UN Comtrade. Countries report with a delay: when a year is not there "
+                "yet, the screen offers the latest one that is.")},
         });
 }
 
 QWidget* DocsScreen::page_relationship_map() {
     return make_page(
-        tr("RELATIONSHIP MAP"), tr("Corporate intelligence graph for a company"),
+        tr("RELATIONSHIP MAP"), tr("Who owns, runs and competes with a company"),
         {
             {tr("OVERVIEW"), tr("Search for an asset (for example AAPL, Tesla or RELIANCE) and press ANALYZE to build "
                                 "a graph of the company and the entities around it.")},
-            {tr("KEY FEATURES"), tr("■  Peers, institutional holders, mutual funds, insiders, officers and analysts "
-                                    "as connected nodes\n"
-                                    "■  Select a node to see its details (market cap, P/E, ROE, margins, growth, …)\n"
-                                    "■  FILTERS and LEGEND panels to focus on the relationships you care about\n"
-                                    "■  Layouts — FORCE, LAYERED and RADIAL; FIT (or Home) zooms to the whole graph\n"
-                                    "■  A data-quality indicator shows how complete the result is")},
+            {tr("KEY FEATURES"),
+             tr("■  Owners and funds, insiders, management, peers, subsidiaries, and the index and sector it moves "
+                "with; for a fund also its holdings. The SHOW chips switch each kind on and off\n"
+                "■  Six layouts, keys 1 to 6: tiered, hierarchy, radial, force, Sankey and matrix\n"
+                "■  The width of a line can show the share held, its value, its change or the correlation\n"
+                "■  Select a node for its details; TABLES shows the same data as tables and charts\n"
+                "■  EXPORT saves the graph as a picture, or the data as CSV")},
+            {tr("LIMITS"), tr("Subsidiaries come from SEC filings, so only companies that file in the US have them. "
+                              "Customers and suppliers are not available from free sources. The status bar says which "
+                              "sections could not be loaded.")},
         });
 }
 
 QWidget* DocsScreen::page_agent_workbench() {
     return make_page(
-        tr("AGENT CONFIG › RUNS"), tr("Run Claude Code and Codex agents locally, wired to the terminal's tools"),
+        tr("AGENT CONFIG › RUNS"), tr("Run coding agents on this computer with the terminal's tools"),
         {
-            {tr("OVERVIEW"), tr("The Runs area of Agent Config (formerly the Agent Workbench) runs Claude Code or "
-                                "OpenAI Codex CLI agents on this machine as background tasks that use the "
-                                "terminal's own tools over MCP. Runs keep going when the screen is closed. Find it "
-                                "in Agent Config under RUN (Alt+2) and CONNECT (Alt+3).")},
-            {tr("TABS"), tr("■  RUNS — every run of every engine (coding agents, agentic tasks, chat) in one list\n"
-                            "■  NEW RUN — write a task and follow the live transcript\n"
+            {tr("OVERVIEW"),
+             tr("The RUN and CONNECT areas of Agent Config start coding agents on this machine as "
+                "background tasks that use the terminal's own tools. Runs keep going when the screen is "
+                "closed. Claude Code and Codex are supported; Grok Build, Cursor CLI, GitHub Copilot "
+                "CLI, Gemini CLI and Qwen Code are in beta.")},
+            {tr("TABS"), tr("■  RUNS — every run of every engine in one list, with costs by engine and model\n"
+                            "■  NEW RUN — write a task or start from a template, and follow it live\n"
+                            "■  CHAT — talk to an agent\n"
                             "■  SCHEDULES — recurring runs (e.g. a morning brief)\n"
-                            "■  HARNESSES — the coding agents the terminal supports: paths, default models, "
-                            "sign-in\n"
-                            "■  CONNECT — the terminal's MCP server for standalone agents")},
-            {tr("SETUP"), tr("■  Install the Claude Code or Codex CLI; set its path on HARNESSES and the workspace "
-                             "folder under SETTINGS\n"
-                             "■  Agents call the same tools AI Chat uses; actions that change data ask first")},
+                            "■  HARNESSES — the coding agents found on this computer: path, default model, sign-in\n"
+                            "■  CONNECT — the terminal's MCP server for agents you start yourself\n"
+                            "■  SYSTEM — the state of the agent engine")},
+            {tr("STARTING A RUN"),
+             tr("■  Install the agent's command-line program and sign in to it; HARNESSES finds it or takes its path\n"
+                "■  Choose what it may do: read only, write files in its working folder, or full access (off until you "
+                "allow it)\n"
+                "■  Budget, time limit and number of turns can be capped for each run\n"
+                "■  FOLLOW UP continues a finished run; EXPORT .MD saves its transcript\n"
+                "■  Orders, spends and deletions in the terminal ask you first")},
         });
 }
 
@@ -534,34 +561,42 @@ QWidget* DocsScreen::page_settings() {
     return make_page(
         tr("SETTINGS"), tr("Application configuration and preferences"),
         {
-            {tr("OVERVIEW"), tr("The Settings screen provides comprehensive application configuration "
-                                "including display preferences, data sources, LLM configuration, MCP servers, "
-                                "and integration settings.")},
-            {tr("KEY FEATURES"), tr("■  Display preferences — Theme, font size, layout options\n"
-                                    "■  Data configuration — API keys, refresh intervals, cache settings\n"
-                                    "■  LLM Configuration — Model provider, API key, parameters\n"
-                                    "■  MCP Servers — Server management and configuration\n"
-                                    "■  Notification preferences\n"
-                                    "■  Keyboard shortcut customization")},
-            {tr("SECTIONS"), tr("Shell:\n"
-                                "■  General — Language, currency, window behaviour\n"
-                                "■  Appearance — Theme, fonts, density, ticker and chat bubble\n"
-                                "■  Notifications — Alert channels (Telegram, Discord, Slack, email, …)\n"
-                                "■  Keybindings — Rebind every shortcut\n"
-                                "■  Voice — Speech-to-text and text-to-speech\n"
-                                "■  Logging and Developer — Log levels, DataHub inspector, experimental options\n\n"
-                                "Profile:\n"
-                                "■  Profiles — Separate profiles with isolated data\n"
-                                "■  Credentials — API keys for data providers and exchanges\n"
-                                "■  Security — PIN, auto-lock and audit log\n"
-                                "■  Data Sources, LLM Config, MCP Servers — Connectors, AI providers, tool servers\n"
-                                "■  Python Env — Analytics runtime and packages\n"
-                                "■  Storage & Cache — Disk usage and cleanup\n"
-                                "■  Cloud Sync — Backup and sync")},
-            {tr("SKILL LEVELS"), tr("BEGINNER: Set your timezone and preferred market\n"
-                                    "INTERMEDIATE: Configure API keys for data providers and LLM\n"
-                                    "ADVANCED: Fine-tune LLM parameters, set up MCP servers\n"
-                                    "PRO: Full infrastructure configuration, custom integrations")},
+            {tr("LANGUAGE AND COUNTRY"),
+             tr("■  Settings › General › Interface language — English and 14 other languages; the change applies at "
+                "once\n"
+                "■  Settings › General › Country or region — sets the exchange, currency, news, market hours and "
+                "example symbols of every screen. The region list on the Dashboard changes the same setting")},
+            {tr("YOUR OWN AI MODEL"),
+             tr("■  Settings › LLM Config › + Add — more than 30 providers, or any other OpenAI-compatible server by "
+                "its address\n"
+                "■  Models on your own computer work through Ollama, LM Studio, vLLM or llama.cpp\n"
+                "■  Test Connection checks the key; Save & Set Active makes AI Chat and the agents use it")},
+            {tr("CONNECT CLAUDE CODE, CODEX AND OTHER AGENTS"),
+             tr("■  Settings › AI Agents (MCP): press START, choose what agents may do, pick your program under "
+                "CONNECT "
+                "YOUR AGENT and add it\n"
+                "■  Agents work the terminal as you do: open screens, read tables and charts, and run the bundled "
+                "analytics. Orders, money moves, spends and deletions ask you first unless you turn on auto mode\n"
+                "■  The server answers only on this computer and needs an access token")},
+            {tr("SECTIONS"),
+             tr("Shell:\n"
+                "■  General — Window behaviour, country and language\n"
+                "■  Appearance — Theme, fonts, density, ticker and chat bubble\n"
+                "■  Currency & Number Format — Reporting currency, separators and decimals\n"
+                "■  Notifications — Alert channels (Telegram, Discord, Slack, email, …)\n"
+                "■  Keybindings — Change the keys of the terminal's commands\n"
+                "■  Voice — Speech-to-text and text-to-speech\n"
+                "■  Logging and Developer — Log levels, DataHub inspector, experimental options\n\n"
+                "Profile:\n"
+                "■  Profiles — Separate profiles with isolated data\n"
+                "■  Credentials — API keys for data providers and exchanges\n"
+                "■  Security — PIN, auto-lock and audit log\n"
+                "■  Data Sources — Connectors, substitute price sources and the internet proxy\n"
+                "■  LLM Config — AI providers, profiles and the terminal's own AI\n"
+                "■  AI Agents (MCP) and MCP Servers — Outside agents, and extra tools for the terminal's AI\n"
+                "■  Python Env — Analytics runtime and packages\n"
+                "■  Storage & Cache — Disk usage, cleanup and daily backups with restore\n"
+                "■  Cloud Sync — Backup and sync")},
         });
 }
 
@@ -572,9 +607,10 @@ QWidget* DocsScreen::page_profile() {
             {tr("OVERVIEW"), tr("The Profile screen displays your account information, subscription status, "
                                 "usage statistics, and billing history.")},
             {tr("KEY FEATURES"), tr("■  Overview — Account details, edit profile, credit balance and plan\n"
-                                    "■  Usage — 30-day summary, daily usage and your most-used endpoints\n"
-                                    "■  Security — API key (show / copy / regenerate), verification status, "
-                                    "login history\n"
+                                    "■  Usage — 30-day summary, daily usage, your most-used endpoints and how long the "
+                                    "credits last\n"
+                                    "■  Security — API key (show / copy / regenerate), two-factor sign-in with a code "
+                                    "by e-mail, verification status, login history\n"
                                     "■  Billing — Current plan, credit balance and payment history, with UPGRADE "
                                     "TO PRO (free accounts) or MANAGE PLAN (paid) opening Plans & Pricing\n"
                                     "■  Support — Contact details; open tickets from the Support screen\n"
@@ -583,10 +619,6 @@ QWidget* DocsScreen::page_profile() {
                                         "■  Move from Free to Pro ($10/month) when you need more credits\n"
                                         "■  Track API usage to stay within limits\n"
                                         "■  Review past payments in the payment history table")},
-            {tr("SKILL LEVELS"), tr("BEGINNER: Check your account status and plan\n"
-                                    "INTERMEDIATE: Monitor credit usage, plan API call budget\n"
-                                    "ADVANCED: Optimize usage patterns for cost efficiency\n"
-                                    "PRO: Budget credits across workflows using per-endpoint usage")},
         });
 }
 

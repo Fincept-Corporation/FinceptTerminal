@@ -5,7 +5,8 @@
 //   broker:<broker_id>:<account_id>:positions        — TTL 5s
 //   broker:<broker_id>:<account_id>:orders           — TTL 5s
 //   broker:<broker_id>:<account_id>:balance          — TTL 30s
-//   broker:<broker_id>:<account_id>:ticks:<symbol>   — push-only, coalesce 100ms
+//   broker:<broker_id>:<account_id>:holdings         — TTL 30s
+//   broker:<broker_id>:<account_id>:quote:<symbol>   — push-only
 //
 // `<account_id>` defaults to `default` when the caller doesn't have an explicit
 // one — single-account and multi-account code paths use the same format.
@@ -18,8 +19,8 @@ namespace fincept::trading {
 inline constexpr const char* kDefaultAccountId = "default";
 
 /// Build `broker:<broker_id>:<account_id>:<channel>` or, when `sym` is
-/// non-empty, `broker:<broker_id>:<account_id>:<channel>:<sym>` (used by
-/// tick channels). `account_id` falls back to `default` when empty.
+/// non-empty, `broker:<broker_id>:<account_id>:<channel>:<sym>` (the quote
+/// channel). `account_id` falls back to `default` when empty.
 inline QString broker_topic(const QString& broker_id, const QString& account_id, const QString& channel,
                             const QString& sym = QString()) {
     const QString acct = account_id.isEmpty() ? QStringLiteral("default") : account_id;

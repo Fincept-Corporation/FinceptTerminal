@@ -210,7 +210,7 @@ def portfolio_max_drawdown(returns: Series) -> float:
         Maximum drawdown (negative number)
     """
     cum = (1 + returns).cumprod()
-    running_max = cum.cummax()
+    running_max = cum.cummax().clip(lower=1.0)  # the starting capital is a peak too
     drawdown = (cum - running_max) / running_max
     return float(drawdown.min())
 
@@ -226,7 +226,7 @@ def portfolio_drawdown_length(returns: Series) -> int:
         Max drawdown length in periods
     """
     cum = (1 + returns).cumprod()
-    running_max = cum.cummax()
+    running_max = cum.cummax().clip(lower=1.0)
     in_dd = cum < running_max
 
     max_len = 0

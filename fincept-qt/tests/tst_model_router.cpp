@@ -152,6 +152,7 @@ class TestModelRouter : public QObject {
     void feature_not_suitable_never_gets_a_harness();
     void explicit_only_feature_never_defaults_to_a_harness();
     void data_policy_off_until_the_feature_switch();
+    void answer_only_features_use_no_tools();
     void not_enabled_harness_is_explicit_only();
     void default_harness_preferred_over_registration_order();
     void key_less_profile_is_skipped();
@@ -490,6 +491,13 @@ void TestModelRouter::data_policy_off_until_the_feature_switch() {
     // The opposite switch for a plain feature.
     st.harness_default_allowed.insert(QString::fromLatin1(kFeatureAiChat), false);
     QVERIFY(!ModelRouter::resolve_with(st, QString::fromLatin1(kFeatureAiChat)).chain.at(0).is_harness());
+}
+
+void TestModelRouter::answer_only_features_use_no_tools() {
+    for (const char* f : {kFeatureToolPicker, kFeatureQuickAsk, "report_draft"})
+        QVERIFY2(!feature_uses_tools(QString::fromLatin1(f)), f);
+    for (const char* f : {kFeatureAiChat, kFeatureQuickChat, kFeatureChatModeHarness, "not in the table"})
+        QVERIFY2(feature_uses_tools(QString::fromLatin1(f)), f);
 }
 
 void TestModelRouter::not_enabled_harness_is_explicit_only() {

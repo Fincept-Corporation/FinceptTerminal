@@ -19,6 +19,8 @@
 #include "screens/ai_quant_lab/QuantModulePanel_GsHelpers.h"
 #include "screens/ai_quant_lab/QuantModulePanel_ResultCharts.h"
 #include "screens/ai_quant_lab/QuantModulePanel_Styles.h"
+#include "screens/ai_quant_lab/QuantResultLogic.h"
+#include "screens/ai_quant_lab/SignalChurnView.h"
 #include "ui/tables/BarCellDelegate.h"
 #include "ui/theme/Theme.h"
 
@@ -550,6 +552,8 @@ void QuantModulePanel::display_model_library_result(const QString& command, cons
             gs_make_card(tr("TRADING DAYS"), QString::number(m.value("trading_days").toInt()), this),
         };
         results_layout_->addWidget(gs_card_row(row4, this));
+        if (const QString note = quant_logic::scaled_up_note(m.value("trading_days").toInt()); !note.isEmpty())
+            results_layout_->addWidget(qc_caption(note));
 
         // Equity curve: growth of 1 after costs, with the benchmark's growth of 1 when one was
         // given (without one the script back-tests against a flat zero series, which is not
@@ -793,6 +797,11 @@ void QuantModulePanel::display_live_signals_result(const QString& command, const
             finish_table(table);
             results_layout_->addWidget(table);
         }
+        // The same scores over the whole window: does the top of the ranking last?
+        results_layout_->addWidget(gs_section_header(tr("HOW MUCH THE SIGNAL CHURNS"), accent));
+        auto* churn = new SignalChurnView(this);
+        churn->set_result(payload);
+        results_layout_->addWidget(churn);
         const QString note_text = payload.value("note").toString();
         if (!note_text.isEmpty()) {
             auto* note = new QLabel(note_text);

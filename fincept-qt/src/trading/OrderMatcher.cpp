@@ -5,6 +5,8 @@
 
 #include "core/events/EventBus.h"
 #include "core/logging/Logger.h"
+#include "storage/repositories/PaperTradingRepository.h"
+#include "trading/ExitPlans.h"
 #include "trading/PaperTrading.h"
 
 #include <QDateTime>
@@ -309,7 +311,8 @@ void OrderMatcher::check_orders_impl(const QString& symbol, const PriceData& pri
             pt_fill_order(f.order_id, f.fill_price);
 
             auto now_ms = QDateTime::currentMSecsSinceEpoch();
-            OrderFillEvent event{f.order_id, f.order_symbol, f.side, f.order_type, f.fill_price, f.quantity, now_ms};
+            OrderFillEvent event{portfolio_id, f.order_id,   f.order_symbol, f.side,
+                                 f.order_type, f.fill_price, f.quantity,     now_ms};
 
             // Copy callbacks out under lock, invoke outside
             QVector<OrderFillCallback> cbs;
@@ -331,114 +334,24 @@ void OrderMatcher::check_orders_impl(const QString& symbol, const PriceData& pri
                                          {{"portfolio_id", portfolio_id}, {"symbol", symbol}});
         } catch (const std::exception& e) {
             LOG_ERROR("OrderMatcher", QString("Failed to fill order %1: %2").arg(f.order_id, e.what()));
+            // It is still open when the fill could not be saved: the next price tries again.
+            if (const auto order = PaperTradingRepository::instance().get_order(f.order_id); order.is_ok())
+                add_order(order.value());
         }
     }
 }
 
 // ============================================================================
-// SL/TP trigger engine
+// Stops and targets of orders (ExitPlans keeps them)
 // ============================================================================
 
-void OrderMatcher::set_sl_tp(const QString& portfolio_id, const QString& symbol, const QString& order_id,
+void OrderMatcher::set_sl_tp(const QString& portfolio_id, const QString& /*symbol*/, const QString& order_id,
                              double sl_price, double tp_price) {
-    QMutexLocker lock(&sl_tp_mutex_);
-    sl_tp_triggers_.erase(
-        std::remove_if(sl_tp_triggers_.begin(), sl_tp_triggers_.end(),
-                       [&](const SLTPTrigger& t) { return t.portfolio_id == portfolio_id && t.symbol == symbol; }),
-        sl_tp_triggers_.end());
-
-    if (sl_price > 0.0 || tp_price > 0.0) {
-        // Determine position side from existing positions to get correct SL/TP direction
-        QString pos_side;
-        try {
-            const auto positions = pt_get_positions(portfolio_id);
-            for (const auto& pos : positions) {
-                if (pos.symbol == symbol && pos.quantity > 0.0) {
-                    pos_side = pos.side;
-                    break;
-                }
-            }
-        } catch (...) {
-            LOG_WARN("OrderMatcher", "Failed to determine position side for SL/TP trigger on " + symbol);
-        }
-        sl_tp_triggers_.append({portfolio_id, symbol, order_id, pos_side, sl_price, tp_price, false});
-    }
+    ExitPlans::instance().add_paper(portfolio_id, order_id, sl_price, tp_price);
 }
 
 void OrderMatcher::check_sl_tp_triggers(const QString& portfolio_id, const QString& symbol, double current_price) {
-    if (current_price <= 0.0)
-        return;
-
-    // Collect triggers to execute, then release lock before calling external functions
-    struct PendingClose {
-        QString portfolio_id;
-        QString symbol;
-        QString close_side;
-        double quantity;
-        double price;
-        const char* reason;
-    };
-    QVector<PendingClose> to_execute;
-
-    {
-        QMutexLocker lock(&sl_tp_mutex_);
-        for (auto& trigger : sl_tp_triggers_) {
-            if (trigger.triggered)
-                continue;
-            if (trigger.portfolio_id != portfolio_id || trigger.symbol != symbol)
-                continue;
-
-            // Direction-aware SL/TP:
-            // LONG:  SL triggers when price falls (current <= sl), TP when price rises (current >= tp)
-            // SHORT: SL triggers when price rises (current >= sl), TP when price falls (current <= tp)
-            bool is_long = (trigger.position_side != "short"); // default to long if unknown
-            bool hit_sl = false;
-            bool hit_tp = false;
-
-            if (is_long) {
-                hit_sl = (trigger.sl_price > 0.0 && current_price <= trigger.sl_price);
-                hit_tp = (trigger.tp_price > 0.0 && current_price >= trigger.tp_price);
-            } else {
-                hit_sl = (trigger.sl_price > 0.0 && current_price >= trigger.sl_price);
-                hit_tp = (trigger.tp_price > 0.0 && current_price <= trigger.tp_price);
-            }
-
-            if (!hit_sl && !hit_tp)
-                continue;
-
-            trigger.triggered = true;
-            const char* reason = hit_sl ? "SL" : "TP";
-
-            try {
-                const auto positions = pt_get_positions(portfolio_id);
-                for (const auto& pos : positions) {
-                    if (pos.symbol != symbol || pos.quantity <= 0.0)
-                        continue;
-                    QString close_side = (pos.side == "long") ? "sell" : "buy";
-                    to_execute.append({portfolio_id, symbol, close_side, pos.quantity, current_price, reason});
-                    break;
-                }
-            } catch (...) {
-                LOG_WARN("OrderMatcher", "Failed to resolve position for SL/TP close on " + symbol);
-            }
-        }
-
-        sl_tp_triggers_.erase(std::remove_if(sl_tp_triggers_.begin(), sl_tp_triggers_.end(),
-                                             [](const SLTPTrigger& t) { return t.triggered; }),
-                              sl_tp_triggers_.end());
-    }
-
-    // Execute closes OUTSIDE the lock to avoid deadlock with pt_place_order/pt_fill_order
-    for (const auto& close : to_execute) {
-        try {
-            auto close_order = pt_place_order(close.portfolio_id, close.symbol, close.close_side, "market",
-                                              close.quantity, close.price, std::nullopt, true);
-            pt_fill_order(close_order.id, close.price);
-            LOG_INFO("OrderMatcher", QString("%1 triggered on %2").arg(close.reason, close.symbol));
-        } catch (const std::exception& e) {
-            LOG_ERROR("OrderMatcher", QString("SL/TP close failed: %1").arg(e.what()));
-        }
-    }
+    ExitPlans::instance().paper_price(portfolio_id, symbol, current_price);
 }
 
 } // namespace fincept::trading

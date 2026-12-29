@@ -1,6 +1,9 @@
 #include "screens/derivatives/DerivCurvesPage.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
+#include "core/market/MarketProfile.h"
+#include "services/options/ExchangeOptionsService.h"
 #include "ui/charts/BarChart.h"
 #include "ui/charts/TimeSeriesChart.h"
 #include "ui/formatting/NumberFormat.h"
@@ -49,6 +52,7 @@ namespace mk = services::options::market;
 namespace rt = services::options::rates;
 namespace fmt = fincept::ui::formatting;
 using services::options::CurveDataService;
+using services::options::ExchangeOptionsService;
 
 namespace {
 
@@ -99,6 +103,11 @@ const QString kDcpCcy = QStringLiteral("USD");
 /// Nominal maturity of a contract month: its middle (stated on the page).
 QDate dcp_nominal(const QDate& month) {
     return QDate(month.year(), month.month(), 15);
+}
+
+/// The last trading day where the exchange gives it, else the nominal maturity.
+QDate dcp_maturity(const mk::FuturesContract& k) {
+    return k.expiry.isValid() ? k.expiry : dcp_nominal(k.month);
 }
 
 QStandardItem* dcp_cell(const QString& t) {
@@ -347,6 +356,9 @@ QWidget* DerivCurvesPage::build_rates(QWidget* parent) {
     cl->addWidget(ust_note_);
     ust_pane_->set_content(content);
     ust_pane_->set_requirements({ui::Requirement::python()});
+    if (const QString ccy = core::market::MarketProfileStore::instance().home_currency(); ccy != kDcpCcy)
+        ust_pane_->set_notice(tr("These are US dollar rates. A curve for %1 is not available yet.").arg(ccy),
+                              ui::EmptyState::Tone::Info);
     ust_pane_->set_persist_limit(0);
     ust_pane_->set_max_age(6 * 3600);
     ust_pane_->set_timeout(75);
@@ -434,7 +446,12 @@ QWidget* DerivCurvesPage::build_futures(QWidget* parent) {
     add->setToolTip(tr("Save the selected contract month (or the front month) in the position book"));
     connect(add, &QPushButton::clicked, this, [this] { add_selected_future_to_book(selected_future()); });
     rl->addWidget(add);
+    root_memory_ = new QLineEdit(row);
+    root_memory_->hide();
     vl->addWidget(row);
+    fut_home_note_ = make_note(w, QString());
+    fut_home_note_->hide();
+    vl->addWidget(fut_home_note_);
 
     fut_pane_ = new ui::AutoLoadPane(ui::AutoLoadPane::Policy::AutoRun, w);
     auto* content = new QWidget(fut_pane_->content_parent());
@@ -458,7 +475,6 @@ QWidget* DerivCurvesPage::build_futures(QWidget* parent) {
     fut_pane_->set_persist_limit(0);
     fut_pane_->set_max_age(5 * 60);
     fut_pane_->set_timeout(75);
-    fut_pane_->set_loading_text(tr("Loading futures contract months (Yahoo Finance, delayed)…"));
     fut_pane_->skeleton()->set_shape(ui::LoadingSkeleton::Shape::Chart);
     fut_pane_->set_start([this](quint64 id) {
         const QString r = root_->currentData().toString();
@@ -481,13 +497,62 @@ QWidget* DerivCurvesPage::build_futures(QWidget* parent) {
         CurveDataService::instance().cancel(fut_req_);
         fut_req_ = 0;
     });
-    fut_pane_->set_render([this](const QJsonValue&, const QDateTime&, bool) { render_futures(); });
+    fut_pane_->set_render([this](const QJsonValue& payload, const QDateTime&, bool) {
+        // Back on a root seen before: `futures_` still holds the one in between.
+        if (futures_ && futures_->root != payload.toObject().value(QStringLiteral("root")).toString())
+            fut_pane_->invalidate();
+        else
+            render_futures();
+    });
     vl->addWidget(fut_pane_, 1);
 
     memory_->track(QStringLiteral("root"), root_); // applies the remembered root at once
-    connect(root_, &QComboBox::currentIndexChanged, this, [this] { fut_pane_->set_view(root_->currentData().toString()); });
-    fut_pane_->set_view(root_->currentData().toString());
+    memory_->track(QStringLiteral("root_code"), root_memory_);
+    connect(root_, &QComboBox::currentIndexChanged, this, [this] {
+        root_memory_->setText(root_->currentData().toString());
+        show_future_root();
+    });
+    const QString home = ExchangeOptionsService::home_country();
+    const QString chosen = root_memory_->text();
+    if (home.isEmpty() || (!chosen.isEmpty() && !chosen.contains(QLatin1Char(':')))) {
+        show_future_root();
+    } else { // one of the home exchange: its list comes first
+        ui::EmptyState::Spec wait;
+        wait.glyph = QStringLiteral("◇");
+        wait.title = tr("Looking up the listed futures of %1…").arg(core::market::uncovered_option_market());
+        fut_pane_->set_view_preview(QString(), wait);
+        fut_pane_->set_view(QString(), ui::AutoLoadPane::Policy::Manual);
+    }
+    if (!home.isEmpty())
+        ExchangeOptionsService::instance().futures(
+            home, false, this, [this](const ExchangeOptionsService::FuturesPtr& list) { add_home_futures(*list); });
     return w;
+}
+
+void DerivCurvesPage::show_future_root() {
+    const QString root = root_->currentData().toString();
+    fut_pane_->set_loading_text(root.contains(QLatin1Char(':'))
+                                    ? tr("Loading the exchange's contract months…")
+                                    : tr("Loading futures contract months (Yahoo Finance, delayed)…"));
+    fut_pane_->set_view(root, ui::AutoLoadPane::Policy::AutoRun);
+}
+
+void DerivCurvesPage::add_home_futures(const services::options::exchange::FuturesList& list) {
+    if (list.ok()) {
+        QSignalBlocker block(root_);
+        int at = 0;
+        for (const auto& [root, name] : services::options::exchange::futures_roots(list))
+            root_->insertItem(at++, QStringLiteral("%1 · %2").arg(root, contract_name(name)),
+                              list.country + QLatin1Char(':') + root);
+        root_->insertSeparator(at);
+        const QString chosen = root_memory_->text();
+        const int index = chosen.isEmpty() ? 0 : root_->findData(chosen);
+        if (index >= 0)
+            root_->setCurrentIndex(index);
+    }
+    fut_home_note_->setText(data_text(list.message));
+    fut_home_note_->setVisible(!list.message.isEmpty());
+    show_future_root();
 }
 
 // ── Views: KEY-RATE DV01 ─────────────────────────────────────────────────────
@@ -817,7 +882,8 @@ void DerivCurvesPage::set_view(int index) {
         tab_btns_[i]->style()->polish(tab_btns_[i]);
     }
     if (index == kRates && treasury_)
-        status_->setText(tr("%1 · curve of %2").arg(treasury_->source_label, treasury_->date.toString(Qt::ISODate)));
+        status_->setText(
+            tr("%1 · curve of %2").arg(data_text(treasury_->source_label), treasury_->date.toString(Qt::ISODate)));
     else if (index != kFutures || !futures_)
         status_->clear();
     if (index >= kKeyRates) {
@@ -850,7 +916,7 @@ void DerivCurvesPage::refresh() {
                 curve_req_ = 0;
                 if (!r.curve) {
                     status_->setText(tr("Treasury curve unavailable (%1) - the calculators keep the curve on screen.")
-                                         .arg(r.message));
+                                         .arg(data_text(r.message)));
                     return;
                 }
                 treasury_ = r.curve;
@@ -924,7 +990,7 @@ void DerivCurvesPage::ensure_curve() {
         curve_req_ = 0;
         if (!r.curve) {
             status_->setText(tr("Treasury curve unavailable (%1). Open RATES and press REFRESH, or try again later.")
-                                 .arg(r.message));
+                                 .arg(data_text(r.message)));
             return;
         }
         if (!treasury_) {
@@ -1031,36 +1097,55 @@ void DerivCurvesPage::render_futures() {
     const QDate today = QDate::currentDate();
     QVector<QPointF> pts;
     fut_model_->clear();
-    fut_model_->setHorizontalHeaderLabels({tr("CONTRACT"), tr("MONTH"), tr("LAST"), tr("CHANGE"), tr("SPREAD TO NEXT"),
-                                           tr("ROLL YIELD (ANN.)")});
+    const bool foreign = c.foreign();
+    const bool settled = c.contracts.first().settled;
+    QStringList headers = {tr("CONTRACT"), tr("MONTH"),          settled ? tr("SETTLE") : tr("LAST"),
+                           tr("CHANGE"),   tr("SPREAD TO NEXT"), tr("ROLL YIELD (ANN.)")};
+    if (foreign)
+        headers << tr("LAST TRADE") << tr("VOLUME") << tr("OPEN INT.") << tr("EXPIRY");
+    fut_model_->setHorizontalHeaderLabels(headers);
     QVector<double> rolls;
     for (int i = 0; i < c.contracts.size(); ++i) {
         const mk::FuturesContract& k = c.contracts[i];
-        const double months = today.daysTo(dcp_nominal(k.month)) / 30.4375;
+        const double months = today.daysTo(dcp_maturity(k)) / 30.4375;
         pts.append({months, k.last});
         QList<QStandardItem*> row;
         auto* name = new QStandardItem(k.symbol);
         name->setEditable(false);
-        row << name << dcp_cell(k.month.toString(QStringLiteral("MMM yyyy"))) << dcp_cell(num(k.last, 4))
-            << dcp_cell(std::isfinite(k.prev) ? signed_num(k.last - k.prev, 4) : QStringLiteral("—"));
+        QStandardItem* last = dcp_cell(num(k.last, 4));
+        if (k.date.isValid())
+            last->setToolTip((k.settled ? tr("Settlement price of %1") : tr("Last trade day %1"))
+                                 .arg(k.date.toString(QStringLiteral("d MMM yyyy"))));
+        const double change = std::isfinite(k.change) ? k.change : k.last - k.prev;
+        row << name << dcp_cell(k.month.toString(QStringLiteral("MMM yyyy"))) << last
+            << dcp_cell(std::isfinite(change) ? signed_num(change, 4) : QStringLiteral("—"));
         if (i + 1 < c.contracts.size()) {
             const mk::FuturesContract& n = c.contracts[i + 1];
-            const double dt = dcp_nominal(k.month).daysTo(dcp_nominal(n.month)) / 365.0;
-            const double roll = (dt > 0 && k.last > 0 && n.last > 0) ? std::log(k.last / n.last) / dt : std::nan("");
+            const double dt = dcp_maturity(k).daysTo(dcp_maturity(n)) / 365.0;
+            double near_px = 0, next_px = 0;
+            const bool comparable = mk::same_session_prices(k, n, &near_px, &next_px);
+            const double roll =
+                (comparable && dt > 0 && near_px > 0 && next_px > 0) ? std::log(near_px / next_px) / dt : std::nan("");
             rolls.append(roll);
-            row << dcp_cell(signed_num(n.last - k.last, 4))
+            row << dcp_cell(comparable ? signed_num(next_px - near_px, 4) : QStringLiteral("—"))
                 << dcp_cell(std::isfinite(roll) ? fmt::fraction_pct(roll, 2) : QStringLiteral("—"));
         } else {
             row << dcp_cell(QStringLiteral("—")) << dcp_cell(QStringLiteral("—"));
         }
+        if (foreign)
+            row << dcp_cell(std::isfinite(k.traded) ? num(k.traded, 4) : QStringLiteral("—"))
+                << dcp_cell(fmt::quantity(static_cast<double>(k.volume)))
+                << dcp_cell(fmt::quantity(static_cast<double>(k.open_interest)))
+                << dcp_cell(k.expiry.isValid() ? k.expiry.toString(Qt::ISODate) : QStringLiteral("—"));
         fut_model_->appendRow(row);
     }
     fut_chart_->clear();
-    fut_chart_->set_title(tr("%1 FUTURES CURVE").arg(c.name.toUpper()));
+    fut_chart_->set_title(
+        tr("%1 FUTURES CURVE").arg((foreign ? contract_name(c.name) : tr(c.name.toUtf8().constData())).toUpper()));
     fut_chart_->set_time_formatter([](double v) { return DerivCurvesPage::tr("%1 months").arg(num(v, 1)); });
     fut_chart_->set_tick_time_formatter([](double v) { return num(v, 0); });
     ui::TimeSeriesChart::SeriesSpec s;
-    s.name = tr("Last price");
+    s.name = settled ? tr("Settlement price") : tr("Last price");
     s.points = pts;
     s.rebase = false;
     fut_chart_->add_series(s);
@@ -1077,22 +1162,45 @@ void DerivCurvesPage::render_futures() {
     const mk::FuturesContract& back = c.contracts.last();
     tile(tr("FRONT"), num(front.last, 4), front.symbol);
     tile(tr("LAST LISTED"), num(back.last, 4), back.symbol);
-    const double slope = front.last > 0 ? (back.last / front.last - 1.0) : std::nan("");
+    double front_px = 0, back_px = 0;
+    const double slope = mk::same_session_prices(front, back, &front_px, &back_px) && front_px > 0
+                             ? back_px / front_px - 1.0
+                             : std::nan("");
     // A market structure, not a state: shown as plain text.
-    tile(tr("STRUCTURE"), slope > 0 ? tr("Contango") : slope < 0 ? tr("Backwardation") : tr("Flat"),
+    tile(tr("STRUCTURE"),
+         slope > 0              ? tr("Contango")
+         : slope < 0            ? tr("Backwardation")
+         : std::isfinite(slope) ? tr("Flat")
+                                : QStringLiteral("—"),
          tr("back vs front %1").arg(std::isfinite(slope) ? fmt::fraction_pct(slope, 2) : QStringLiteral("—")));
     if (!rolls.isEmpty() && std::isfinite(rolls.first()))
         tile(tr("FRONT ROLL YIELD"), fmt::fraction_pct(rolls.first(), 2), tr("annualised, front → next"));
     if (std::isfinite(c.continuous))
         tile(tr("CONTINUOUS (=F)"), num(c.continuous, 4), tr("Yahoo front contract"));
-    fut_note_->setText(tr("%1 · %2 · delayed. Roll yield = ln(F near / F next) / years between nominal maturities "
-                          "(the middle of each contract month); positive in backwardation. Right-click a month to "
-                          "open it in CARRY or add it to the book. %3")
-                           .arg(c.unit, c.source_label,
-                                c.missing.isEmpty() ? QString()
-                                                    : tr("Months without a price: %1.").arg(c.missing.join(QStringLiteral(", ")))));
+    if (foreign)
+        fut_note_->setText(
+            tr("Prices in %1 · %2 · source: %3, %4. Roll yield = ln(F near / F next) / years between the two expiries "
+               "(the middle of the month where the source gives no day); positive in backwardation. Right-click a "
+               "month "
+               "to open it in CARRY or add it to the book.")
+                .arg(c.currency,
+                     c.multiplier > 0 ? tr("contract size %1").arg(num(c.multiplier, 0))
+                                      : tr("contract size not in the source"),
+                     data_text(c.source_label), ExchangeOptionsService::delay_text(c.delay)));
+    else
+        fut_note_->setText(
+            tr("%1 · %2 · delayed. Roll yield = ln(F near / F next) / years between nominal maturities "
+               "(the middle of each contract month); positive in backwardation. Spreads and rolls compare "
+               "prices of one day, also where a month last traded earlier. Right-click a month to "
+               "open it in CARRY or add it to the book. %3")
+                .arg(data_text(c.unit), data_text(c.source_label),
+                     c.missing.isEmpty()
+                         ? QString()
+                         : tr("Months without a price: %1.").arg(c.missing.join(QStringLiteral(", ")))));
     if (view_ == kFutures)
-        status_->setText(tr("%1 · fetched %2").arg(c.source_label, c.fetched_at.toLocalTime().toString(QStringLiteral("d MMM HH:mm"))));
+        status_->setText(
+            tr("%1 · fetched %2")
+                .arg(data_text(c.source_label), c.fetched_at.toLocalTime().toString(QStringLiteral("d MMM HH:mm"))));
 }
 
 int DerivCurvesPage::selected_future() const {
@@ -1125,16 +1233,24 @@ void DerivCurvesPage::use_future_in_carry(int row) {
     row = std::clamp(row, 0, static_cast<int>(futures_->contracts.size()) - 1);
     const mk::FuturesContract& k = futures_->contracts[row];
     ensure_view(kCarry);
-    const int days = std::max(1, static_cast<int>(QDate::currentDate().daysTo(dcp_nominal(k.month))));
+    const int days = std::max(1, static_cast<int>(QDate::currentDate().daysTo(dcp_maturity(k))));
     {
         QSignalBlocker b1(cy_market_), b2(cy_days_);
         if (k.last > 0)
             cy_market_->setValue(k.last);
         cy_days_->setValue(days);
     }
-    cy_source_->setText(tr("Market price %1 of %2 (%3, delayed); delivery taken as the middle of %4. Type the spot "
-                           "price of the underlying.")
-                            .arg(num(k.last, 4), k.symbol, futures_->source_label, k.month.toString(QStringLiteral("MMM yyyy"))));
+    if (k.expiry.isValid())
+        cy_source_->setText(tr("Market price %1 of %2 (%3, %4); it expires on %5. Type the spot price of the "
+                               "underlying.")
+                                .arg(num(k.last, 4), k.symbol, data_text(futures_->source_label),
+                                     ExchangeOptionsService::delay_text(futures_->delay),
+                                     k.expiry.toString(QStringLiteral("d MMM yyyy"))));
+    else
+        cy_source_->setText(tr("Market price %1 of %2 (%3, delayed); delivery taken as the middle of %4. Type the spot "
+                               "price of the underlying.")
+                                .arg(num(k.last, 4), k.symbol, data_text(futures_->source_label),
+                                     k.month.toString(QStringLiteral("MMM yyyy"))));
     set_view(kCarry);
 }
 
@@ -1145,7 +1261,7 @@ void DerivCurvesPage::add_selected_future_to_book(int row) {
     }
     row = std::clamp(row, 0, static_cast<int>(futures_->contracts.size()) - 1);
     const mk::FuturesContract& k = futures_->contracts[row];
-    emit add_future_to_book(k.symbol, futures_->root, k.last);
+    emit add_future_to_book(k.symbol, futures_->root, k.last, futures_->multiplier, futures_->currency);
     status_->setText(tr("%1 sent to the book at %2.").arg(k.symbol, num(k.last, 4)));
 }
 
@@ -1250,12 +1366,13 @@ void DerivCurvesPage::render_rates() {
     tile(tr("CURVE DATE"), c.date.toString(QStringLiteral("d MMM yyyy")), treasury_stale_ ? tr("saved copy") : tr("latest"));
     if (applied_overrides_ > 0)
         tile(tr("YOUR OVERRIDES"), QString::number(applied_overrides_), tr("tenors edited"));
-    ust_note_->setText(tr("%1 (public domain). Par yields are bootstrapped to continuously compounded zero rates: bills "
-                          "as zero-coupon yields, longer tenors as semi-annual par bonds with linearly interpolated par "
-                          "yields. The Treasury curve stands in for a risk-free curve (no free OIS swap curve exists); "
-                          "swap, FRA, cap, swaption, bond and carry values on this page use it to project and discount "
-                          "(single curve).")
-                           .arg(c.source_label));
+    ust_note_->setText(
+        tr("%1 (public domain). Par yields are bootstrapped to continuously compounded zero rates: bills "
+           "as zero-coupon yields, longer tenors as semi-annual par bonds with linearly interpolated par "
+           "yields. The Treasury curve stands in for a risk-free curve (no free OIS swap curve exists); "
+           "swap, FRA, cap, swaption, bond and carry values on this page use it to project and discount "
+           "(single curve).")
+            .arg(data_text(c.source_label)));
     ovr_note_->setText(applied_overrides_ > 0
                            ? tr("Your overrides on %n tenor(s) are kept when a new Treasury curve arrives. They apply to "
                                 "this page's calculators only; the option pages keep the published curve.",
@@ -1263,7 +1380,7 @@ void DerivCurvesPage::render_rates() {
                            : tr("Double-click a par yield to override it. Overrides apply to this page's calculators only."));
     ovr_reset_->setEnabled(!overrides_.isEmpty());
     if (view_ == kRates)
-        status_->setText(tr("%1 · curve of %2").arg(c.source_label, c.date.toString(Qt::ISODate)));
+        status_->setText(tr("%1 · curve of %2").arg(data_text(c.source_label), c.date.toString(Qt::ISODate)));
     recompute_calculators();
 }
 
@@ -1318,7 +1435,7 @@ void DerivCurvesPage::run_key_rates() {
         kr_cancel_->store(true);
     kr_cancel_ = std::make_shared<std::atomic<bool>>(false);
     const quint64 id = ++kr_req_;
-    const std::vector<double> tenors = eff_tenors_, par = eff_par_;
+    std::vector<double> tenors = eff_tenors_, par = eff_par_;
     const bool bond = kr_instrument_->currentIndex() == 1;
     const double s0 = sw_start_->value(), sT = sw_tenor_->value(), sK = sw_rate_->value() / 100.0;
     const int sF = dcp_freq(sw_freq_);
@@ -1442,8 +1559,8 @@ void DerivCurvesPage::compute_swaption() {
     tile(tr("ANNUITY (PV01)"), money(N * r.annuity * 1e-4, kDcpCcy), tr("per bp of the swap rate, %1 payments").arg(r.payments));
     sv_chart_->clear();
     if (!r.ok) {
-        sv_note_->setText(QString::fromStdString(r.message));
-        sv_chart_->set_state(ui::ChartState::Empty, QString::fromStdString(r.message));
+        sv_note_->setText(data_text(QString::fromStdString(r.message)));
+        sv_chart_->set_state(ui::ChartState::Empty, sv_note_->text());
         return;
     }
     tile(tr("PREMIUM"), money(r.premium, kDcpCcy), tr("%1 of notional").arg(fmt::fraction_pct(r.premium / N, 3, false)));
@@ -1545,7 +1662,8 @@ void DerivCurvesPage::compute_bond() {
         tile(tr("POSITION DV01"), signed_money(-cz.dirty * cz.duration * 1e-4 * face / 100.0, kDcpCcy),
              tr("per +1 bp of yield or spread"));
     } else {
-        tile(tr("Z-SPREAD"), QStringLiteral("—"), QString::fromStdString(z.message), ui::StatTile::Tone::Warning);
+        tile(tr("Z-SPREAD"), QStringLiteral("—"), data_text(QString::fromStdString(z.message)),
+             ui::StatTile::Tone::Warning);
     }
     // Clean price against the Z-spread, ±150 bp around the solved one.
     const double z_mid = z.ok ? z.spread : 0.0;
@@ -1618,7 +1736,7 @@ void DerivCurvesPage::compute_carry() {
     };
     cy_chart_->clear();
     if (!r.ok) {
-        cy_note_->setText(QString::fromStdString(r.message));
+        cy_note_->setText(data_text(QString::fromStdString(r.message)));
         cy_chart_->set_state(ui::ChartState::Empty, cy_note_->text());
         return;
     }
@@ -1836,8 +1954,9 @@ void DerivCurvesPage::changeEvent(QEvent* e) {
 void DerivCurvesPage::retranslate() {
     book_.apply();
     if (root_)
-        for (int i = 0; i < root_->count() && i < static_cast<int>(std::size(kDcpRoots)); ++i)
-            root_->setItemText(i, QStringLiteral("%1 · %2").arg(QLatin1String(kDcpRoots[i].code), tr(kDcpRoots[i].name)));
+        for (const DcpRoot& r : kDcpRoots)
+            root_->setItemText(root_->findData(QString::fromLatin1(r.code)),
+                               QStringLiteral("%1 · %2").arg(QLatin1String(r.code), tr(r.name)));
     update_swaption_units(false);
     render_futures();
     render_rates();

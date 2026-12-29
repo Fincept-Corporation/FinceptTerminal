@@ -47,6 +47,8 @@ struct MarketPanelConfig {
         c.columns = default_market_columns();
         return c;
     }
+
+    bool operator==(const MarketPanelConfig&) const = default;
 };
 
 } // namespace fincept::screens

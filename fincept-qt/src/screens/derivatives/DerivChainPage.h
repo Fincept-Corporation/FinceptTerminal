@@ -1,12 +1,14 @@
 #pragma once
 // DerivChainPage — CHAIN & VOL: the free DELAYED listed-option chain of a US stock,
-// ETF or index (Cboe delayed quotes, Yahoo Finance as fallback), with
+// ETF or index (Cboe delayed quotes, Yahoo Finance as fallback), or of an underlying of
+// another exchange from that exchange's own data, with
 //   * the chain table (calls | strike | puts per expiry, or every contract flat and
 //     sortable — virtualised, 30k contracts scroll freely),
 //   * SMILE per expiry with its raw-SVI fit, fit quality and no-arbitrage flags,
 //   * TERM structure (ATM IV, forward vols) and the expected move per expiry,
 //   * SURFACE heatmap (moneyness × expiry),
-//   * OPEN INTEREST / VOLUME by strike, put/call ratios and max pain.
+//   * OPEN INTEREST / VOLUME by strike, put/call ratios and max pain,
+//   * ODDS: the chances the prices of an expiry give to every price of the underlying.
 // Fetching and all analysis run off the GUI thread (FreeOptionChainService); the
 // page shows the last chain at once with its "as of" time and refreshes it.
 // Contracts go to the PRICER or the STRATEGY page from the table.
@@ -41,6 +43,7 @@ class TimeSeriesChart;
 namespace fincept::screens::deriv {
 
 class DerivChainModel;
+class DerivOddsPanel;
 
 class DerivChainPage : public QWidget {
     Q_OBJECT
@@ -68,6 +71,9 @@ class DerivChainPage : public QWidget {
     void set_symbol(const QString& symbol, bool run);
     void show_chain(const DerivContext::ChainPtr& chain);
     void on_expiry_changed(int row);
+    void take_symbol(const QString& symbol); ///< everywhere but in the pane's view
+    void open_home();                        ///< no underlying yet, in a market outside the US and India
+    void fill_listed();                      ///< the picker of what the home exchange lists
     void set_analysis(int index);
     void update_smile();
     void update_term();
@@ -97,6 +103,7 @@ class DerivChainPage : public QWidget {
     QLineEdit* symbol_memory_ = nullptr; ///< hidden: remembers the symbol through InputMemory
     QLineEdit* expiry_memory_ = nullptr; ///< hidden: remembers the expiry date
     QSpinBox* tab_memory_ = nullptr;     ///< hidden: remembers the analysis tab
+    QComboBox* listed_ = nullptr;        ///< hidden without a list of the home exchange
     QComboBox* source_ = nullptr;
     QPushButton* refresh_ = nullptr;
     QLabel* spot_label_ = nullptr;
@@ -132,6 +139,7 @@ class DerivChainPage : public QWidget {
     ui::KpiStrip* oi_kpis_ = nullptr;
     QComboBox* oi_metric_ = nullptr;
     ui::BarChart* oi_chart_ = nullptr;
+    DerivOddsPanel* odds_ = nullptr;
     QLabel* footer_ = nullptr;
 };
 

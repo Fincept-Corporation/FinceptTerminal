@@ -8,9 +8,12 @@
 //   BtRunController.h     queue / progress / cancel / parse + save off the GUI thread
 #include "screens/backtesting/BacktestingScreen.h"
 
+#include "core/events/EventBus.h"
 #include "core/logging/Logger.h"
 #include "core/symbol/SymbolContext.h"
 #include "core/symbol/SymbolRef.h"
+#include "python/PythonSetupManager.h"
+#include "screens/algo_trading/AlgoDeployDialog.h"
 #include "screens/backtesting/BacktestResultData.h"
 #include "screens/backtesting/BtAnalysisTabs.h"
 #include "screens/backtesting/BtRunViews.h"
@@ -18,6 +21,8 @@
 #include "screens/backtesting/BtTabKit.h"
 #include "screens/backtesting/BtWorkbenchTabs.h"
 #include "screens/common/CommandRows.h"
+#include "services/algo_trading/AlgoTradingService.h"
+#include "services/algo_trading/TestedRules.h"
 #include "services/backtesting/BacktestExportText.h"
 #include "services/backtesting/BacktestRunStore.h"
 #include "services/backtesting/BacktestingService.h"
@@ -64,6 +69,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace fincept::screens {
 
@@ -72,6 +78,10 @@ using namespace fincept::screens::bt;
 namespace fmt = fincept::ui::formatting;
 
 namespace {
+
+// Only a backstop: the Fincept engine stops itself after 15 minutes and says why (its first run over a stock
+// universe downloads several hundred histories), and CANCEL is always there.
+constexpr int kRunTimeoutSec = 16 * 60;
 
 const char* const kTabIds[] = {"overview", "performance", "risk",        "trades", "exposure", "costs",   "optimize",
                                "walk_forward", "monte_carlo", "compare", "assumptions", "runs", "research"};
@@ -210,6 +220,12 @@ BacktestingScreen::BacktestingScreen(QWidget* parent) : QWidget(parent) {
                     on_catalog(provider, data);
             });
     connect(&svc, &BacktestingService::error_occurred, this, &BacktestingScreen::on_catalog_failed);
+    // Python set up or the full library set installed since: strategies that could not run may run now.
+    connect(&python::PythonSetupManager::instance(), &python::PythonSetupManager::setup_complete, this,
+            [this](bool success, const QString&) {
+                if (success && !first_show_)
+                    reload_catalog(true);
+            });
     connect(&svc, &BacktestingService::capabilities_loaded, this,
             [this](const QString& provider, const QJsonObject& caps) {
                 if (engine_caps_.value(provider) == caps)
@@ -231,7 +247,11 @@ BacktestingScreen::BacktestingScreen(QWidget* parent) : QWidget(parent) {
             run_pane_->set_progress(run_request_, p.fraction(), progress_text(p));
         update_run_state();
     });
-    connect(controller_, &BtRunController::state_changed, this, &BacktestingScreen::update_run_state);
+    connect(controller_, &BtRunController::state_changed, this, [this]() {
+        // A run that waits behind another one has not started: its wait does not count.
+        run_pane_->set_timeout(controller_->heavy_busy() ? 0 : kRunTimeoutSec);
+        update_run_state();
+    });
     connect(controller_, &BtRunController::finished, this, [this](quint64 token, const BtBundlePtr& b) {
         if (runs_tab_)
             runs_tab_->refresh();
@@ -280,8 +300,11 @@ BacktestingScreen::BacktestingScreen(QWidget* parent) : QWidget(parent) {
 }
 
 BacktestingScreen::~BacktestingScreen() {
-    if (controller_)
-        controller_->cancel_all();
+    // The panes die in ~QWidget, after this object's parts: a pane with a run going then calls its cancel
+    // function, which would use the controller and labels already deleted.
+    run_pane_->set_cancel({});
+    controller_->disconnect(this);
+    controller_->cancel_all();
 }
 
 void BacktestingScreen::build_ui() {
@@ -322,7 +345,6 @@ void BacktestingScreen::build_ui() {
     splitter_->setObjectName(QStringLiteral("btSplitter"));
     splitter_->setChildrenCollapsible(true);
     setup_ = new BtSetupPanel(memory_, splitter_);
-    setup_->setMinimumWidth(QFontMetrics(font()).averageCharWidth() * 34);
     auto* right = new QWidget(splitter_);
     auto* rv = new QVBoxLayout(right);
     rv->setContentsMargins(0, 0, 0, 0);
@@ -361,6 +383,7 @@ void BacktestingScreen::build_ui() {
                                                               : tr("STRATEGY: %1").arg(setup_->strategy_label().toUpper()));
         schedule_signature();
     });
+    connect(setup_, &BtSetupPanel::reload_requested, this, [this]() { reload_catalog(false); });
     connect(strip_, &BtInputStrip::changed, this, &BacktestingScreen::schedule_signature);
     connect(strip_, &BtInputStrip::symbols_changed, this, [this]() {
         apply_regional_defaults();
@@ -404,6 +427,9 @@ void BacktestingScreen::build_command_bar() {
     bar_->add_action(QStringLiteral("pin"), tr("PIN ★"), QStringLiteral("Ctrl+S"),
                      tr("Pin the active run in RUNS with a label (pinned runs are never dropped)"),
                      ui::ScreenCommandBar::Role::Normal, 40);
+    bar_->add_action(QStringLiteral("paper"), tr("PAPER TRADE…"), QString(),
+                     tr("Trade the active run's strategy on current prices with play money (Algo Trading)"),
+                     ui::ScreenCommandBar::Role::Normal, 45);
     export_menu_ = new QMenu(this);
     connect(export_menu_, &QMenu::aboutToShow, this, [this]() {
         export_menu_->clear();
@@ -441,6 +467,8 @@ void BacktestingScreen::build_command_bar() {
             setup_->open_picker(bar_->action(QStringLiteral("strategy")));
         } else if (id == QLatin1String("pin")) {
             pin_active_run();
+        } else if (id == QLatin1String("paper")) {
+            paper_trade_active_run();
         }
     });
     connect(bar_, &ui::ScreenCommandBar::action_toggled, this, [this](const QString& id, bool on) {
@@ -523,7 +551,7 @@ void BacktestingScreen::build_run_pane() {
     run_pane_->set_requirements({ui::Requirement::python()});
     run_pane_->set_max_age(ui::autoload::kNeverRefresh); // a backtest is deterministic: never re-run by itself
     run_pane_->set_persist_limit(0);                    // the run store is the memory
-    run_pane_->set_timeout(180);
+    run_pane_->set_timeout(kRunTimeoutSec);
     run_pane_->set_status_label(as_of_label_);
     run_pane_->set_loading_text(tr("Preparing the backtest…"));
     run_pane_->skeleton()->set_shape(ui::LoadingSkeleton::Shape::Result);
@@ -551,6 +579,11 @@ void BacktestingScreen::build_run_pane() {
     });
     run_pane_->set_render([this](const QJsonValue& p, const QDateTime&, bool) { render_run_ticket(p); });
     connect(run_pane_, &ui::AutoLoadPane::notice_action, this, [this]() { tabs_->setCurrentIndex(TabAssumptions); });
+    // The last result stays on screen after a failed run: the pane says that it failed, this says why.
+    connect(run_pane_, &ui::AutoLoadPane::refresh_failed, this, [this](const QString& why) {
+        run_failure_ = why;
+        show_result_notice();
+    });
     connect(run_pane_, &ui::AutoLoadPane::state_changed, this, [this]() {
         update_run_state();
         update_ribbon();
@@ -872,6 +905,8 @@ void BacktestingScreen::on_catalog(const QString& provider, const QJsonObject& d
                                                           : tr("STRATEGY: %1").arg(setup_->strategy_label().toUpper()));
     if (!pending_link_strategy_.isEmpty())
         select_linked_strategy(pending_link_strategy_); // a deep link that arrived before the list
+    if (!pending_inputs_strategy_.isEmpty())
+        finish_saved_inputs(std::exchange(pending_inputs_strategy_, QString()), pending_inputs_run_);
     update_signature();
     for (BtAnalysisTab* t : {optimize_tab_, walk_forward_tab_, monte_carlo_tab_})
         if (t)
@@ -891,13 +926,26 @@ void BacktestingScreen::on_catalog(const QString& provider, const QJsonObject& d
 void BacktestingScreen::on_catalog_failed(const QString& context, const QString& message) {
     if (context != QStringLiteral("load_strategies/") + engine_)
         return;
+    if (setup_->catalog_ready())
+        return; // a reload failed: the list on screen stays
     bar_->set_action_text(QStringLiteral("strategy"), tr("STRATEGY: LIST FAILED"));
+    setup_->set_catalog_error(message.left(300));
+    schedule_signature(); // RUN's tooltip says why it is off
     if (pending_start_ && run_pane_->is_current(pending_start_)) {
         const quint64 id = pending_start_;
         pending_start_ = 0;
         run_pane_->fail(id, tr("The strategy list of %1 could not be loaded: %2").arg(engine_label(), message.left(300)),
                         tr("The engine failed"), message);
     }
+}
+
+void BacktestingScreen::reload_catalog(bool fresh) {
+    if (!setup_->catalog_ready()) {
+        bar_->set_action_text(QStringLiteral("strategy"), tr("STRATEGY: LOADING…"));
+        setup_->set_catalog_error({});
+    }
+    BacktestingService::instance().load_capabilities(engine_);
+    BacktestingService::instance().load_strategies(engine_, fresh);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -914,10 +962,14 @@ BtSetup BacktestingScreen::current_setup() const {
     s.interval = strip_->interval();
     s.capital = strip_->capital();
     s.benchmark = strip_->benchmark();
-    const QJsonArray w = property("btHandoffWeights").toJsonArray();
-    if (w.size() == s.symbols.size())
-        s.weights = w;
+    if (!weights_.isEmpty() && s.symbols == weights_symbols_) // other symbols, or another order: not theirs
+        s.weights = weights_;
     return s;
+}
+
+void BacktestingScreen::set_weights(const QJsonArray& weights) {
+    weights_symbols_ = strip_->symbols();
+    weights_ = weights.size() == weights_symbols_.size() ? weights : QJsonArray();
 }
 
 QString BacktestingScreen::setup_problem() const {
@@ -942,6 +994,10 @@ QString BacktestingScreen::setup_currency() const {
 
 BtRunPtr BacktestingScreen::active_run() const {
     return active_ ? active_->run : nullptr;
+}
+
+bool BacktestingScreen::active_run_is_current() const {
+    return active_ && !active_->signature.isEmpty() && active_->signature == backtest_signature();
 }
 
 QString BacktestingScreen::backtest_signature() const {
@@ -1005,7 +1061,7 @@ void BacktestingScreen::apply_portfolio_config(const QJsonObject& config) {
         strip_->set_symbols(syms);
     if (config.contains(QStringLiteral("initialCapital")))
         strip_->set_capital(config.value(QStringLiteral("initialCapital")).toDouble());
-    setProperty("btHandoffWeights", config.value(QStringLiteral("weights")).toArray());
+    set_weights(config.value(QStringLiteral("weights")).toArray());
     LOG_INFO("Backtesting", logf("Hand-off applied", {{"symbols", syms.size()}}));
     if (config.value(QStringLiteral("autoRun")).toBool()) {
         tabs_->setCurrentIndex(TabOverview);
@@ -1022,13 +1078,17 @@ void BacktestingScreen::apply_portfolio_config(const QJsonObject& config) {
 
 void BacktestingScreen::start_run_pane(quint64 id) {
     run_request_ = id;
+    run_failure_.clear(); // the previous run's
+    show_result_notice();
     if (pending_open_id_ > 0) {
         const qint64 sid = pending_open_id_;
         pending_open_id_ = 0;
         run_pane_->set_loading_text(tr("Opening the saved run…"));
+        run_pane_->set_signature(controller_->saved_row(sid).signature()); // that run's inputs, not the setup's
         controller_->load_saved(sid, [this, id](BtBundlePtr b, QString err) {
             if (!run_pane_->is_current(id))
                 return;
+            schedule_signature(); // "Inputs changed" when the setup is another one
             if (b)
                 run_pane_->deliver(id, QJsonObject{{QStringLiteral("key"), b->key}}, b->as_of.toLocalTime());
             else
@@ -1039,6 +1099,8 @@ void BacktestingScreen::start_run_pane(quint64 id) {
     if (!setup_->catalog_ready()) {
         pending_start_ = id;
         run_pane_->set_loading_text(tr("Loading the %1 strategy list…").arg(engine_label()));
+        if (!setup_->catalog_error().isEmpty())
+            reload_catalog(false); // it failed: nobody else asks again
         return;
     }
     const QString problem = setup_problem();
@@ -1050,10 +1112,12 @@ void BacktestingScreen::start_run_pane(quint64 id) {
         controller_->cancel(run_token_);
     const BtSetup s = current_setup();
     const QJsonObject req = build_backtest_request(s);
+    const QString sig = run_signature(engine_, QStringLiteral("backtest"), req);
+    run_pane_->set_signature(sig); // of what is started now, not of the last look at the setup
     QString why;
     run_auto_ = run_pane_->is_automatic_run(id);
-    run_token_ = controller_->start(BtKind::Backtest, engine_, QStringLiteral("backtest"), req,
-                                    run_signature(engine_, QStringLiteral("backtest"), req), setup_currency(), &why);
+    run_token_ =
+        controller_->start(BtKind::Backtest, engine_, QStringLiteral("backtest"), req, sig, setup_currency(), &why);
     if (!run_token_) {
         run_pane_->fail(id, why, tr("Queue full"));
         return;
@@ -1093,22 +1157,8 @@ void BacktestingScreen::set_active(const BtBundlePtr& bundle) {
         return;
     active_ = bundle;
     ++active_generation_;
-    // The result's own caveats on the pane (the pane's "Inputs changed" strip sits above it).
-    const BtRun& r = *bundle->run;
-    QStringList caveats;
-    if (r.synthetic)
-        caveats << tr("SYNTHETIC DATA — no market meaning");
-    if (r.serious_warning_count() > 0)
-        caveats << tr("%n warning(s) affect this result", nullptr, r.serious_warning_count());
-    if (!r.data_disclosures.isEmpty())
-        caveats << tr("derived prices used");
-    if (bundle->label.size() > 0)
-        caveats << tr("pinned: %1").arg(bundle->label);
-    if (caveats.isEmpty())
-        run_pane_->clear_notice();
-    else
-        run_pane_->set_notice(caveats.join(QStringLiteral(" · ")),
-                              r.synthetic ? ui::EmptyState::Tone::Danger : ui::EmptyState::Tone::Warning, tr("VIEW"));
+    run_failure_.clear();
+    show_result_notice();
     update_ribbon();
     update_status_bar();
     update_tab_badges();
@@ -1118,6 +1168,33 @@ void BacktestingScreen::set_active(const BtBundlePtr& bundle) {
             t->refresh();
     if (runs_tab_ && bundle->store_id > 0)
         runs_tab_->select_run(bundle->store_id);
+}
+
+void BacktestingScreen::show_result_notice() {
+    if (!run_failure_.isEmpty()) {
+        run_pane_->set_notice(tr("The last run failed: %1").arg(run_failure_), ui::EmptyState::Tone::Danger);
+        return;
+    }
+    if (!active_ || !active_->run) {
+        run_pane_->clear_notice();
+        return;
+    }
+    // The result's own caveats on the pane (the pane's "Inputs changed" strip sits above it).
+    const BtRun& r = *active_->run;
+    QStringList caveats;
+    if (r.synthetic)
+        caveats << tr("SYNTHETIC DATA — no market meaning");
+    if (r.serious_warning_count() > 0)
+        caveats << tr("%n warning(s) affect this result", nullptr, r.serious_warning_count());
+    if (!r.data_disclosures.isEmpty())
+        caveats << tr("derived prices used");
+    if (active_->label.size() > 0)
+        caveats << tr("pinned: %1").arg(active_->label);
+    if (caveats.isEmpty())
+        run_pane_->clear_notice();
+    else
+        run_pane_->set_notice(caveats.join(QStringLiteral(" · ")),
+                              r.synthetic ? ui::EmptyState::Tone::Danger : ui::EmptyState::Tone::Warning, tr("VIEW"));
 }
 
 void BacktestingScreen::show_active_in_visible_view() {
@@ -1512,9 +1589,22 @@ void BacktestingScreen::cancel_current() {
 // ═════════════════════════════════════════════════════════════════════════════
 
 void BacktestingScreen::open_saved_run(qint64 store_id) {
+    // A saved optimisation / walk-forward / Monte Carlo opens in its own tab: the run views show backtests only.
+    const BtKind kind = bt_kind_of(controller_->saved_row(store_id).command);
+    const int tab = kind == BtKind::Optimize      ? TabOptimize
+                    : kind == BtKind::WalkForward ? TabWalkForward
+                    : kind == BtKind::MonteCarlo  ? TabMonteCarlo
+                                                  : TabOverview;
+    if (first_show_)
+        restored_tab_ = tab; // the first show opens it
+    tabs_->setCurrentIndex(tab);
+    if (BtAnalysisTab* a = analysis_tab(tab)) {
+        a->open_saved(store_id);
+        return;
+    }
     pending_open_id_ = store_id;
-    tabs_->setCurrentIndex(TabOverview);
     run_pane_->run();
+    pending_open_id_ = 0; // taken by start_run_pane(), or nothing started (Python is not set up)
 }
 
 void BacktestingScreen::load_saved_inputs(qint64 store_id, bool run) {
@@ -1534,16 +1624,29 @@ void BacktestingScreen::load_saved_inputs(qint64 store_id, bool run) {
         self->strip_->set_interval(s.interval);
         self->strip_->set_capital(s.capital);
         self->strip_->set_benchmark(s.benchmark, true);
+        self->set_weights(s.weights);
         self->setup_->apply_setup(s);
-        self->notify(tr("Inputs of the saved run loaded into the setup."));
-        if (run) {
-            self->tabs_->setCurrentIndex(TabOverview);
-            if (self->setup_->catalog_ready())
-                self->run_pane_->run();
-            else
-                self->pending_handoff_run_ = true;
+        if (self->setup_->catalog_ready()) {
+            self->finish_saved_inputs(s.strategy_id, run);
+        } else { // on_catalog() finishes it
+            self->pending_inputs_strategy_ = s.strategy_id;
+            self->pending_inputs_run_ = run;
         }
     });
+}
+
+void BacktestingScreen::finish_saved_inputs(const QString& strategy_id, bool run) {
+    const Strategy* s = setup_->strategy();
+    if (!s || s->id != strategy_id) {
+        notify(tr("The strategy of that run (%1) is not in the %2 list: its other inputs were loaded, nothing was run.")
+                   .arg(strategy_id, engine_label()));
+        return;
+    }
+    notify(tr("Inputs of the saved run loaded into the setup."));
+    if (run) {
+        tabs_->setCurrentIndex(TabOverview);
+        run_pane_->run();
+    }
 }
 
 void BacktestingScreen::notify(const QString& text) {
@@ -1572,6 +1675,33 @@ void BacktestingScreen::pin_active_run() {
     notify(label.trimmed().isEmpty() ? tr("Run unpinned.") : tr("Run pinned as \"%1\".").arg(label.trimmed()));
     if (runs_tab_)
         runs_tab_->refresh();
+}
+
+void BacktestingScreen::paper_trade_active_run() {
+    if (!active_ || !active_->run) {
+        notify(tr("Run a backtest first."));
+        return;
+    }
+    // What was tested, not what the setup panel says by now.
+    const BtSetup tested = setup_from_request(active_->request, active_->engine);
+    auto rules = services::algo::from_backtest(tested);
+    if (!rules.why_not.isEmpty()) {
+        QMessageBox::information(this, tr("Paper trade"), rules.why_not);
+        return;
+    }
+    if (active_->run->synthetic)
+        rules.notes << tr("The backtest ran on made-up prices: its result says nothing about this strategy.");
+    else
+        rules.strategy.last_backtest = services::algo::summary_of_run(*active_->run, tested);
+    AlgoDeployDialog dialog(rules.strategy, this);
+    dialog.set_tested(tested.symbols, tested.capital / std::max<qsizetype>(1, tested.symbols.size()), rules.notes);
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+    services::algo::AlgoTradingService::instance().save_strategy(rules.strategy);
+    if (AlgoDeployDialog::start_deployments(this, dialog.deployments(), rules.strategy) > 0)
+        EventBus::instance().publish(
+            QStringLiteral("nav.switch_screen"),
+            QVariantMap{{"screen_id", QStringLiteral("algo_trading")}, {"section", QStringLiteral("dashboard")}});
 }
 
 bool BacktestingScreen::write_file(const QString& suggested, const QString& filter, const QByteArray& bytes) {

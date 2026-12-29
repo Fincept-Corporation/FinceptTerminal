@@ -40,11 +40,46 @@ QString portfolio_repo_text(const QString& s) {
     return s.isNull() ? QStringLiteral("") : s;
 }
 
+/// `rows` as read, newest first. Those stored within one second share their entry time, which is
+/// what the ledger replay orders a day by (a sale would come before the purchase it sells): they
+/// are told apart here, in the order they were stored.
+Result<QVector<portfolio::Transaction>> portfolio_repo_in_entry_order(Result<QVector<portfolio::Transaction>> rows) {
+    if (rows.is_err())
+        return rows;
+    auto& t = rows.value();
+    for (qsizetype first = 0; first < t.size();) {
+        const QString entered = t[first].created_at;
+        qsizetype last = first;
+        while (last + 1 < t.size() && t[last + 1].created_at == entered)
+            ++last;
+        constexpr qsizetype kWholeSeconds = 19; // "yyyy-MM-dd HH:mm:ss"
+        const QString stem = entered.size() == kWholeSeconds ? entered + QLatin1Char('.') : entered;
+        for (qsizetype i = first; last > first && !entered.isEmpty() && i <= last; ++i)
+            t[i].created_at = stem + QStringLiteral("%1").arg(last - i, 6, 10, QLatin1Char('0'));
+        first = last + 1;
+    }
+    return rows;
+}
+
 } // namespace
 
 PortfolioRepository& PortfolioRepository::instance() {
     static PortfolioRepository s;
     return s;
+}
+
+Result<void> PortfolioRepository::atomically(const std::function<Result<void>()>& work) {
+    auto r = db().begin_transaction();
+    if (r.is_err())
+        return r;
+    r = work();
+    if (r.is_ok())
+        r = db().commit();
+    if (r.is_err()) {
+        db().rollback();
+        LOG_ERROR("Repo", "Portfolio change rolled back: " + QString::fromStdString(r.error()).left(300));
+    }
+    return r;
 }
 
 // ── Row mappers ──────────────────────────────────────────────────────────────
@@ -120,6 +155,7 @@ portfolio::PortfolioSnapshot PortfolioRepository::map_snapshot(QSqlQuery& q) {
         q.value(4).toDouble(), // total_pnl
         q.value(5).toDouble(), // total_pnl_percent
         q.value(6).toString(), // snapshot_date
+        q.value(7).toString(), // created_at
     };
 }
 
@@ -135,8 +171,8 @@ Result<portfolio::Portfolio> PortfolioRepository::get_portfolio(const QString& i
 
 Result<QString> PortfolioRepository::create_portfolio(const QString& name, const QString& owner,
                                                       const QString& currency, const QString& description,
-                                                      const QString& broker_account_id) {
-    QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                                                      const QString& broker_account_id, const QString& wanted_id) {
+    const QString id = wanted_id.isEmpty() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : wanted_id;
     auto r = exec_write("INSERT INTO portfolios (id, name, owner, currency, description, broker_account_id) "
                         "VALUES (?, ?, ?, ?, ?, ?)",
                         {id, portfolio_repo_text(name), portfolio_repo_text(owner), portfolio_repo_text(currency),
@@ -248,6 +284,17 @@ Result<void> PortfolioRepository::set_asset_sector(const QString& portfolio_id, 
     return r;
 }
 
+Result<void> PortfolioRepository::set_asset_broker(const QString& portfolio_id, const QString& symbol,
+                                                   const QString& broker_symbol, const QString& exchange) {
+    auto r =
+        exec_write("UPDATE portfolio_assets SET broker_symbol = ?, exchange = ? "
+                   "WHERE portfolio_id = ? AND symbol = ?",
+                   {portfolio_repo_text(broker_symbol), portfolio_repo_text(exchange), portfolio_id, symbol.toUpper()});
+    if (r.is_ok())
+        SyncOutbox::record_unique("portfolio", portfolio_id, "sync");
+    return r;
+}
+
 Result<void> PortfolioRepository::update_asset(const QString& portfolio_id, const QString& symbol, double qty,
                                                double avg_price) {
     auto r = exec_write("UPDATE portfolio_assets SET quantity = ?, avg_buy_price = ?, "
@@ -269,18 +316,18 @@ Result<void> PortfolioRepository::remove_asset(const QString& portfolio_id, cons
 // ── Transactions ─────────────────────────────────────────────────────────────
 
 Result<QVector<portfolio::Transaction>> PortfolioRepository::get_transactions(const QString& portfolio_id, int limit) {
-    return query_list_as<portfolio::Transaction>(
+    return portfolio_repo_in_entry_order(query_list_as<portfolio::Transaction>(
         QString::fromLatin1(kTransactionColumns) +
-            "WHERE portfolio_id = ? ORDER BY transaction_date DESC, created_at DESC LIMIT ?",
-        {portfolio_id, limit}, map_transaction);
+            "WHERE portfolio_id = ? ORDER BY transaction_date DESC, created_at DESC, rowid DESC LIMIT ?",
+        {portfolio_id, limit}, map_transaction));
 }
 
 Result<QVector<portfolio::Transaction>> PortfolioRepository::get_symbol_transactions(const QString& portfolio_id,
                                                                                      const QString& symbol) {
-    return query_list_as<portfolio::Transaction>(QString::fromLatin1(kTransactionColumns) +
-                                                     "WHERE portfolio_id = ? AND symbol = ? "
-                                                     "ORDER BY transaction_date DESC, created_at DESC",
-                                                 {portfolio_id, symbol.toUpper()}, map_transaction);
+    return portfolio_repo_in_entry_order(query_list_as<portfolio::Transaction>(
+        QString::fromLatin1(kTransactionColumns) + "WHERE portfolio_id = ? AND symbol = ? "
+                                                   "ORDER BY transaction_date DESC, created_at DESC, rowid DESC",
+        {portfolio_id, symbol.toUpper()}, map_transaction));
 }
 
 Result<QString> PortfolioRepository::add_transaction(const QString& portfolio_id, const QString& symbol,
@@ -297,12 +344,20 @@ Result<QString> PortfolioRepository::add_transaction(const QString& portfolio_id
     return add_transaction(t);
 }
 
+Result<bool> PortfolioRepository::has_transaction(const QString& id) {
+    auto r = db().execute("SELECT 1 FROM portfolio_transactions WHERE id = ?", {id});
+    if (r.is_err())
+        return Result<bool>::err(r.error());
+    return Result<bool>::ok(r.value().next());
+}
+
 Result<QString> PortfolioRepository::add_transaction(const portfolio::Transaction& t) {
     QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    // The entry time orders the rows of one day: seconds are too coarse for that.
     auto r = exec_write("INSERT INTO portfolio_transactions "
                         "(id, portfolio_id, symbol, transaction_type, quantity, price, total_value, "
-                        " transaction_date, notes, fees, taxes, currency, fx_rate, lot_id) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        " transaction_date, notes, fees, taxes, currency, fx_rate, lot_id, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%d %H:%M:%f', 'now'))",
                         {id, t.portfolio_id, portfolio_repo_text(t.symbol.trimmed().toUpper()),
                          portfolio_repo_text(t.transaction_type.trimmed().toUpper()), t.quantity, t.price,
                          t.quantity * t.price, portfolio_repo_text(t.transaction_date), portfolio_repo_text(t.notes),
@@ -313,6 +368,33 @@ Result<QString> PortfolioRepository::add_transaction(const portfolio::Transactio
         return Result<QString>::err(r.error());
     SyncOutbox::record_unique("portfolio", t.portfolio_id, "sync");
     return Result<QString>::ok(id);
+}
+
+Result<void> PortfolioRepository::insert_transactions(const QVector<portfolio::Transaction>& rows) {
+    QVector<QVariantList> values;
+    QStringList portfolios;
+    values.reserve(rows.size());
+    for (const auto& t : rows) {
+        if (t.id.isEmpty() || t.created_at.isEmpty())
+            return Result<void>::err("a ledger row needs its id and entry time");
+        values.append({t.id, t.portfolio_id, portfolio_repo_text(t.symbol.trimmed().toUpper()),
+                       portfolio_repo_text(t.transaction_type.trimmed().toUpper()), t.quantity, t.price,
+                       t.quantity * t.price, portfolio_repo_text(t.transaction_date), portfolio_repo_text(t.notes),
+                       t.created_at, portfolio_repo_finite_or_zero(t.fees), portfolio_repo_finite_or_zero(t.taxes),
+                       portfolio_repo_text(t.currency.trimmed()), portfolio_repo_finite_or_zero(t.fx_rate),
+                       portfolio_repo_text(t.lot_id)});
+        if (!portfolios.contains(t.portfolio_id))
+            portfolios.append(t.portfolio_id);
+    }
+    auto r = db().execute_many("INSERT INTO portfolio_transactions "
+                               "(id, portfolio_id, symbol, transaction_type, quantity, price, total_value, "
+                               " transaction_date, notes, created_at, fees, taxes, currency, fx_rate, lot_id) "
+                               "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                               values);
+    if (r.is_ok())
+        for (const auto& id : portfolios)
+            SyncOutbox::record_unique("portfolio", id, "sync");
+    return r;
 }
 
 Result<void> PortfolioRepository::update_transaction(const QString& id, double qty, double price, const QString& date,
@@ -373,18 +455,51 @@ Result<void> PortfolioRepository::save_snapshot(const QString& portfolio_id, dou
     return r;
 }
 
+Result<void> PortfolioRepository::replace_snapshots(const QString& portfolio_id,
+                                                    const QVector<portfolio::PortfolioSnapshot>& rows,
+                                                    const QStringList& remove_dates) {
+    QVector<QVariantList> writes, removals;
+    writes.reserve(rows.size());
+    for (const auto& s : rows) {
+        if (!std::isfinite(s.total_value) || !std::isfinite(s.total_cost_basis) || !std::isfinite(s.total_pnl) ||
+            !std::isfinite(s.total_pnl_percent))
+            return Result<void>::err("snapshot values must be finite");
+        writes.append({portfolio_id, s.total_value, s.total_cost_basis, s.total_pnl, s.total_pnl_percent,
+                       portfolio_repo_text(s.snapshot_date)});
+    }
+    removals.reserve(remove_dates.size());
+    for (const auto& d : remove_dates)
+        removals.append({portfolio_id, d});
+    if (writes.isEmpty() && removals.isEmpty())
+        return Result<void>::ok();
+
+    return atomically([&]() -> Result<void> {
+        auto r =
+            db().execute_many("DELETE FROM portfolio_snapshots WHERE portfolio_id = ? AND snapshot_date = ?", removals);
+        if (r.is_ok())
+            r = db().execute_many(
+                "INSERT OR REPLACE INTO portfolio_snapshots "
+                "(portfolio_id, total_value, total_cost_basis, total_pnl, total_pnl_percent, snapshot_date) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                writes);
+        if (r.is_ok())
+            SyncOutbox::record_unique("portfolio", portfolio_id, "sync");
+        return r;
+    });
+}
+
 Result<QVector<portfolio::PortfolioSnapshot>> PortfolioRepository::get_snapshots(const QString& portfolio_id,
                                                                                  int days) {
     if (days <= 0) {
         return query_list_as<portfolio::PortfolioSnapshot>("SELECT id, portfolio_id, total_value, total_cost_basis, "
-                                                           "total_pnl, total_pnl_percent, snapshot_date "
+                                                           "total_pnl, total_pnl_percent, snapshot_date, created_at "
                                                            "FROM portfolio_snapshots WHERE portfolio_id = ? "
                                                            "ORDER BY snapshot_date ASC",
                                                            {portfolio_id}, map_snapshot);
     }
     return query_list_as<portfolio::PortfolioSnapshot>(
         "SELECT id, portfolio_id, total_value, total_cost_basis, total_pnl, "
-        "total_pnl_percent, snapshot_date "
+        "total_pnl_percent, snapshot_date, created_at "
         "FROM portfolio_snapshots WHERE portfolio_id = ? "
         "AND snapshot_date >= date('now', '-' || ? || ' days') "
         "ORDER BY snapshot_date ASC",

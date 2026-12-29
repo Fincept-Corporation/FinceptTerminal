@@ -1,6 +1,7 @@
 ﻿#pragma once
 #include "core/identity/Uuid.h"
 #include "core/layout/LayoutTypes.h"
+#include "core/layout/PanelContents.h"
 #include "screens/ai_chat/AiChatBubble.h"
 
 #include <QMainWindow>
@@ -88,6 +89,12 @@ class WindowFrame : public QMainWindow {
     /// Called by WindowCycler for the Ctrl+Shift+N series of shortcuts.
     void move_to_screen(QScreen* target);
 
+    /// Show the window in front of the others and give it the keyboard. A minimised one
+    /// comes back as it was (maximised, full screen); showNormal() would make it small.
+    void bring_to_front();
+    /// Full screen on or off; off returns to a maximised window if it was one.
+    void toggle_full_screen();
+
     /// Apply / clear Qt::WindowStaysOnTopHint. Handles the Qt requirement
     /// that the window be re-shown after toggling the flag. Persists the
     /// state per-window in SessionManager. Safe to call with the current
@@ -99,25 +106,31 @@ class WindowFrame : public QMainWindow {
     /// suitable for serialisation into a `Workspace`. Walks every panel
     /// the dock router knows about, calls `IStatefulScreen::flush_pending_state`
     /// + `save_state()` on each, packages the per-panel blobs alongside
-    /// the frame's metadata + ADS layout blob.
+    /// the frame's metadata + ADS layout blob. Unfinished work (a chat draft, a
+    /// recovery copy …) is left out: see PanelContents.h.
     ///
     /// The returned FrameLayout is fully self-contained — no aliases into
     /// live Qt widgets. Safe to JSON-serialise immediately.
     layout::FrameLayout capture_layout() const;
 
     /// Phase 6 final: restore this frame from a `FrameLayout`. Inverse of
-    /// `capture_layout()`. For every PanelState in the layout: ensures the
-    /// panel id is registered with the dock router (eager or factory),
-    /// transfers the PanelInstanceId via `DockScreenRouter::adopt_panel_instance`,
-    /// navigates to materialise. Then restores the ADS dock state via
-    /// `CDockManager::restoreState`. Sets focus_mode + always_on_top
-    /// from the layout. Activates the layout's `active_panel`.
+    /// `capture_layout()`. Ensures every panel of the layout is registered with
+    /// the dock router (eager or factory), restores the ADS dock state via
+    /// `CDockManager::restoreState`, then gives each panel its instance id,
+    /// contents (`contents` says which: PanelContents.h) and link group via
+    /// `DockScreenRouter::restore_panel`. Sets focus_mode + always_on_top
+    /// from the layout. Activates the layout's `active_panel`. A layout without a
+    /// dock state (a template) shows its panels in the grid opened panels get.
+    /// `saved_at_unix`: when the layout was written.
     ///
     /// Returns true if the dock state restored cleanly. Returns false if
-    /// the ADS blob was rejected (corrupt / version mismatch) — caller
-    /// (WorkspaceMatcher fallback path) may then try a different variant
-    /// or default layout.
-    bool apply_layout(const layout::FrameLayout& layout);
+    /// the ADS blob was rejected (corrupt / version mismatch); the frame then
+    /// keeps what it shows.
+    bool apply_layout(const layout::FrameLayout& layout, layout::Contents contents = layout::Contents::AsSaved,
+                      qint64 saved_at_unix = 0);
+
+    /// The panel in use and the layout that is open, in the title bar.
+    void update_window_title();
 
     /// Live dock manager (ADS). Exposed for layout capture/thumbnail code
     /// that needs to grab the dock area's pixmap. Nullable during early
@@ -178,8 +191,8 @@ class WindowFrame : public QMainWindow {
     /// internal callers don't change.
     void toggle_chat_mode_action();
 
-    /// Forward `refresh` to whichever panel currently has focus inside this
-    /// frame. No-op if no panel is focused or it doesn't expose `refresh()`.
+    /// Refresh the panel in use (DockScreenRouter::panel_in_use()): through its
+    /// refresh slot, or its own F5 shortcut or button. Says so when it has none.
     void refresh_focused_panel();
 
     /// Open the Phase 6 Component Browser dialog scoped to this frame.
@@ -298,7 +311,8 @@ class WindowFrame : public QMainWindow {
     /// process locks in lockstep with the window that initiated the lock.
     void apply_lock_state(bool locked);
     void on_terminal_unlocked();
-    void update_window_title();
+    /// File ▸ …Layout…: ask what the action needs, run it, show why it failed.
+    void run_layout_command(const QString& action_id);
     /// Show or hide the toolbar/status bar shell (hidden during auth screens).
     void set_shell_visible(bool visible);
     /// Show the auth stack at the given index and hide the privileged shell.

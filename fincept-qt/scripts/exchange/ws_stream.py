@@ -11,8 +11,12 @@ Each line is a JSON object with a "type" field:
   {"type":"orderbook", "symbol":"BTC/USDT", "bids":[[p,a],...], "asks":[[p,a],...], ...}
   {"type":"ohlcv",     "symbol":"BTC/USDT", "timeframe":"1m", "candle":{...}}
   {"type":"trade",     "symbol":"BTC/USDT", "side":"buy", "price":..., "amount":...}
+Sizes and volumes are in base coins, on contract markets too (exchange_client.base_size).
   {"type":"error",     "message":"..."}
   {"type":"status",    "connected":true, "exchange":"binance", "symbols":[...]}
+  {"type":"feed",      "live":true, "code":"live", "detail":"", "silent_s":0, "stale":[], "time_ms":...}
+                       every 5 s and at once when it changes: are prices really arriving
+                       (feed_health.py)? The terminal treats a missing one as a dead stream.
 """
 
 import asyncio
@@ -28,7 +32,13 @@ import traceback
 import warnings
 warnings.filterwarnings("ignore")
 
+from exchange_client import base_levels, base_size, candle_base_volume, coin_volumes
+from feed_health import FeedHealth
+
 MAX_CONSECUTIVE_ERRORS = 10
+
+# Every watcher below reports to it what arrived and what failed.
+_health = FeedHealth()
 
 # Try orjson for ~3-5x faster JSON serialization (C extension).
 try:
@@ -63,9 +73,14 @@ def emit(obj):
 
 # ── Ticker helpers ────────────────────────────────────────────────────────────
 
-def _make_ticker_msg(ticker, last_override=None):
+def _market(exchange, symbol):
+    return (getattr(exchange, "markets", None) or {}).get(symbol)
+
+
+def _make_ticker_msg(exchange, ticker):
     """Build a ticker dict from a ccxt ticker object."""
-    last = last_override if last_override is not None else ticker.get("last")
+    last = ticker.get("last")
+    base_volume, quote_volume = coin_volumes(ticker, _market(exchange, ticker.get("symbol")))
     return {
         "type":         "ticker",
         "symbol":       ticker.get("symbol") or ticker.get("Symbol"),
@@ -78,8 +93,8 @@ def _make_ticker_msg(ticker, last_override=None):
         "close":        ticker.get("close"),
         "change":       ticker.get("change"),
         "percentage":   ticker.get("percentage"),
-        "base_volume":  ticker.get("baseVolume"),
-        "quote_volume": ticker.get("quoteVolume"),
+        "base_volume":  base_volume,
+        "quote_volume": quote_volume,
         "timestamp":    ticker.get("timestamp"),
     }
 
@@ -180,6 +195,21 @@ def safe_ob_limit(exchange_id):
     return strict.get(exchange_id, 10)
 
 
+def book_params(exchange, exchange_id, symbol):
+    """
+    Extra subscription parameters for the order book.
+
+    Hyperliquid pushes its default 20-level book only every 16-18 s (measured), which is
+    no book to trade on; with "fast" it sends 5 levels about twice a second. ccxt has no
+    switch for it but merges `params` into the subscribe message.
+    """
+    if exchange_id != "hyperliquid":
+        return {}
+    market = (getattr(exchange, "markets", None) or {}).get(symbol) or {}
+    coin = market.get("baseName") if market.get("swap") else market.get("id")
+    return {"subscription": {"type": "l2Book", "coin": coin, "fast": True}} if coin else {}
+
+
 # ── Individual watchers ───────────────────────────────────────────────────────
 
 async def watch_ticker(exchange, symbol):
@@ -190,10 +220,12 @@ async def watch_ticker(exchange, symbol):
             ticker = await exchange.watch_ticker(symbol)
             errors = 0
             last = ticker.get("last")
+            _health.data("ticker", symbol, last, ticker.get("bid"), ticker.get("ask"))
             if last and _should_emit_ticker(symbol, last):
-                emit(_make_ticker_msg(ticker))
+                emit(_make_ticker_msg(exchange, ticker))
         except Exception as e:
             errors += 1
+            _health.failed("ticker", symbol, e)
             if errors <= 3:
                 emit({"type": "error", "source": "ticker", "symbol": symbol, "message": str(e)})
             if errors >= MAX_CONSECUTIVE_ERRORS:
@@ -211,15 +243,19 @@ async def watch_orderbook(exchange, exchange_id, symbol, ticker_cache):
     spot pushes ~1 ticker/5s but orderbook updates arrive every ~100ms).
     """
     limit  = safe_ob_limit(exchange_id)
+    params = book_params(exchange, exchange_id, symbol)
+    proven = False
     errors = 0
     while True:
         try:
-            ob     = await exchange.watch_order_book(symbol, limit)
+            ob     = await exchange.watch_order_book(symbol, limit, params)
             errors = 0
-            bids   = [[b[0], b[1]] for b in ob["bids"][:10]]
-            asks   = [[a[0], a[1]] for a in ob["asks"][:10]]
+            proven = True
+            bids   = base_levels(_market(exchange, symbol), ob["bids"], 10)
+            asks   = base_levels(_market(exchange, symbol), ob["asks"], 10)
             best_bid  = bids[0][0] if bids else 0
             best_ask  = asks[0][0] if asks else 0
+            _health.data("orderbook", symbol, bid=best_bid, ask=best_ask)
             spread    = best_ask - best_bid if best_bid and best_ask else 0
             spread_pct = (spread / best_ask * 100) if best_ask else 0
             mid_price = (best_bid + best_ask) / 2 if best_bid and best_ask else 0
@@ -240,6 +276,7 @@ async def watch_orderbook(exchange, exchange_id, symbol, ticker_cache):
             # Merge with the last known ticker fields (high/low/volume etc.)
             if mid_price > 0 and _should_emit_ticker(symbol + ":ob", mid_price):
                 cached = ticker_cache.get(symbol, {})
+                base_volume, quote_volume = coin_volumes(cached, _market(exchange, symbol))
                 emit({
                     "type":         "ticker",
                     "symbol":       symbol,
@@ -252,13 +289,16 @@ async def watch_orderbook(exchange, exchange_id, symbol, ticker_cache):
                     "close":        cached.get("close"),
                     "change":       cached.get("change"),
                     "percentage":   cached.get("percentage"),
-                    "base_volume":  cached.get("baseVolume"),
-                    "quote_volume": cached.get("quoteVolume"),
+                    "base_volume":  base_volume,
+                    "quote_volume": quote_volume,
                     "timestamp":    None,
                 })
 
         except Exception as e:
             errors += 1
+            if not proven:
+                params = {}  # refused before it ever worked: the venue's default book
+            _health.failed("orderbook", symbol, e)
             if errors <= 3:
                 emit({"type": "error", "source": "orderbook", "symbol": symbol, "message": str(e)})
             if errors >= MAX_CONSECUTIVE_ERRORS:
@@ -281,10 +321,12 @@ async def watch_ticker_and_cache(exchange, symbol, ticker_cache):
             # Update cache with latest full ticker data
             ticker_cache[symbol] = ticker
             last = ticker.get("last")
+            _health.data("ticker", symbol, last, ticker.get("bid"), ticker.get("ask"))
             if last and _should_emit_ticker(symbol, last):
-                emit(_make_ticker_msg(ticker))
+                emit(_make_ticker_msg(exchange, ticker))
         except Exception as e:
             errors += 1
+            _health.failed("ticker", symbol, e)
             if errors <= 3:
                 emit({"type": "error", "source": "ticker", "symbol": symbol, "message": str(e)})
             if errors >= MAX_CONSECUTIVE_ERRORS:
@@ -316,6 +358,7 @@ async def watch_ohlcv(exchange, symbol, timeframe="1m"):
         try:
             candles = await exchange.watch_ohlcv(symbol, timeframe)
             errors  = 0
+            _health.data("ohlcv", symbol)
             if candles:
                 c = candles[-1]
                 # Coerce all OHLCV values to float — some exchanges return strings
@@ -337,11 +380,12 @@ async def watch_ohlcv(exchange, symbol, timeframe="1m"):
                             "high":   h,
                             "low":    l,
                             "close":  cl,
-                            "volume": v,
+                            "volume": candle_base_volume(exchange.id, _market(exchange, symbol), v, cl),
                         },
                     })
         except Exception as e:
             errors += 1
+            _health.failed("ohlcv", symbol, e)
             if errors <= 3:
                 emit({"type": "error", "source": "ohlcv", "symbol": symbol, "message": str(e)})
             if errors >= MAX_CONSECUTIVE_ERRORS:
@@ -356,6 +400,7 @@ async def watch_trades_stream(exchange, symbol):
         try:
             trades = await exchange.watch_trades(symbol)
             errors = 0
+            _health.data("trades", symbol, trades[-1].get("price") if trades else None)
             for t in trades:
                 price = t.get("price")
                 if price and _should_emit_ticker(symbol + ":trade", price):
@@ -368,11 +413,12 @@ async def watch_trades_stream(exchange, symbol):
                     "timestamp": t.get("timestamp"),
                     "side":      t.get("side"),
                     "price":     price,
-                    "amount":    t.get("amount"),
+                    "amount":    base_size(_market(exchange, symbol), t.get("amount"), price),
                     "cost":      t.get("cost"),
                 })
         except Exception as e:
             errors += 1
+            _health.failed("trades", symbol, e)
             if errors <= 3:
                 emit({"type": "error", "source": "trades", "symbol": symbol, "message": str(e)})
             if errors >= MAX_CONSECUTIVE_ERRORS:
@@ -393,10 +439,12 @@ async def watch_tickers_batch(exchange, symbols):
             errors  = 0
             for symbol, ticker in tickers.items():
                 last = ticker.get("last")
+                _health.data("tickers", symbol, last, ticker.get("bid"), ticker.get("ask"))
                 if last and _should_emit_ticker(symbol, last):
-                    emit(_make_ticker_msg(ticker))
+                    emit(_make_ticker_msg(exchange, ticker))
         except Exception as e:
             errors += 1
+            _health.failed("tickers", None, e)
             err_str = str(e)
             if errors <= 3:
                 emit({"type": "error", "source": "tickers", "message": err_str})
@@ -468,12 +516,14 @@ async def poll_tickers(exchange, symbols_fn, ticker_cache, interval=TICKER_POLL_
                     t = _fill_daily_change(t)
                     ticker_cache[sym] = t
                     if t.get("last"):
-                        emit(_make_ticker_msg(t))
+                        _health.data("poll", sym, t.get("last"), t.get("bid"), t.get("ask"))
+                        emit(_make_ticker_msg(exchange, t))
             errors = 0
         except asyncio.CancelledError:
             raise
         except Exception as e:
             errors += 1
+            _health.failed("poll", None, e)
             if errors <= 3:
                 emit({"type": "error", "source": "ticker_poll", "message": str(e)})
             if errors >= MAX_CONSECUTIVE_ERRORS:
@@ -490,10 +540,12 @@ async def watch_ticker_individual(exchange, symbol):
             ticker = await exchange.watch_ticker(symbol)
             errors = 0
             last = ticker.get("last")
+            _health.data("tickers", symbol, last, ticker.get("bid"), ticker.get("ask"))
             if last and _should_emit_ticker(symbol, last):
-                emit(_make_ticker_msg(ticker))
+                emit(_make_ticker_msg(exchange, ticker))
         except Exception as e:
             errors += 1
+            _health.failed("tickers", symbol, e)
             if errors <= 3:
                 emit({"type": "error", "source": "ticker_individual",
                       "symbol": symbol, "message": str(e)})
@@ -540,6 +592,82 @@ async def supervise(name, factory):
               "message": f"respawning in {delay}s"})
         await asyncio.sleep(delay)
         delay = min(delay * 2, RESPAWN_MAX_DELAY)
+
+
+# ── Feed health (see feed_health.py) ───────────────────────────────────────────
+
+FEED_CHECK     = 1.0  # seconds between two looks at the channels
+FEED_HEARTBEAT = 5.0  # seconds between two "feed" lines when nothing changes
+
+
+def connection_age(exchange):
+    """Seconds since any of this exchange's sockets carried anything (a message, a
+    ping or a pong); None when there is no connection or ccxt does not say."""
+    newest = None
+    for client in list((getattr(exchange, "clients", None) or {}).values()):
+        for name in ("last_message_at", "lastPong", "connectionEstablished"):
+            at = getattr(client, name, None)
+            if isinstance(at, (int, float)) and (newest is None or at > newest):
+                newest = at
+    return None if newest is None else max(0.0, time.time() - newest / 1000.0)
+
+
+def drop_connections(exchange, reason):
+    """Fail every socket so that the watchers reconnect and subscribe again: the
+    path ccxt itself takes when a ping is not answered."""
+    from ccxt import NetworkError
+    for client in list((getattr(exchange, "clients", None) or {}).values()):
+        try:
+            client.on_error(NetworkError(reason))
+        except Exception as e:
+            sys.stderr.write(f"[ws_stream] could not reset a connection: {e}\n")
+
+
+async def probe_price(exchange, symbol, ticker_cache):
+    """The current price of a silent pair over REST: shown like any other ticker,
+    and it tells a quiet pair from a stream that lost its subscription."""
+    try:
+        ticker = await exchange.fetch_ticker(symbol)
+    except asyncio.CancelledError:
+        _health.probe_failed("cancelled")
+        raise
+    except Exception as e:
+        _health.probe_failed(e)
+        return
+    # bid / ask only count as a move where the stream would have shown it.
+    book = _health.expects_book
+    _health.probe_done(symbol, ticker.get("last"), ticker.get("bid") if book else None,
+                       ticker.get("ask") if book else None)
+    if ticker.get("last"):
+        ticker_cache[symbol] = ticker
+        emit({**_make_ticker_msg(exchange, ticker), "symbol": symbol})
+
+
+async def monitor_feed(exchange, caps, ticker_cache, state):
+    """Tell the terminal whether prices are arriving, ask the exchange when they are
+    not, and reconnect a socket that is up but delivers nothing."""
+    sent, sent_at, probe = None, 0.0, None
+    try:
+        while True:
+            primary = state["primary"]
+            if (not caps["poll_tickers"] and exchange.has.get("fetchTicker")
+                    and (probe is None or probe.done()) and _health.probe_due(primary)):
+                _health.probe_started()
+                probe = asyncio.create_task(probe_price(exchange, primary, ticker_cache))
+            verdict = _health.verdict(primary, connection_age(exchange), watching=state["watching"]())
+            if _health.reconnect_due(primary, verdict):
+                _health.reconnected()
+                emit({"type": "info", "source": "feed", "message": "no data on an open connection, reconnecting"})
+                drop_connections(exchange, "no data on an open connection")
+            now = time.monotonic()
+            shown = {k: v for k, v in verdict.items() if k != "silent_s"}
+            if shown != sent or now - sent_at >= FEED_HEARTBEAT:
+                sent, sent_at = shown, now
+                emit({"type": "feed", **verdict, "time_ms": int(time.time() * 1000)})
+            await asyncio.sleep(FEED_CHECK)
+    finally:
+        if probe is not None and not probe.done():
+            probe.cancel()
 
 
 # ── Primary-symbol task factory ────────────────────────────────────────────────
@@ -664,6 +792,7 @@ async def stdin_command_loop(exchange, exchange_id, caps, ticker_cache, state):
                       "aliases": {resolved: [requested]}})
             # Cancel the old primary tasks and spin up fresh ones at current tf.
             old = state["tasks"]
+            _health.watch(resolved)
             state["tasks"] = make_primary_tasks(
                 exchange, exchange_id, caps, resolved, state["timeframe"], ticker_cache)
             state["primary"] = resolved
@@ -701,6 +830,10 @@ async def main():
     exchange_id    = sys.argv[1]
     primary_symbol = sys.argv[2]
     all_symbols    = sys.argv[2:]
+
+    # Not live until a price has arrived; the terminal shows "connecting" meanwhile.
+    emit({"type": "feed", "live": False, "code": "starting", "detail": "", "silent_s": 0, "stale": [],
+          "time_ms": int(time.time() * 1000)})
 
     # Graceful shutdown on SIGTERM/SIGINT: cancel THIS coroutine so the finally
     # block below tears every watcher down cleanly (cancel + await) before closing
@@ -743,6 +876,7 @@ async def main():
     exchange = exchange_class({
         "enableRateLimit": True,
         "timeout":         10000,
+        "aiohttp_trust_env": True,  # the proxy the terminal is set to
         "options":         {"defaultType": default_type},
     })
     from exchange_client import (load_cached_market_data, save_markets_cache,
@@ -865,6 +999,11 @@ async def main():
 
     watchlist_tasks = []
     stdin_task      = None
+    state["watching"] = lambda: bool(state["tasks"] or watchlist_tasks)
+    _health.expects_book = caps["watch_orderbook"]
+    _health.watch(primary_symbol)
+    monitor_task = asyncio.create_task(supervise(
+        "feed", lambda: monitor_feed(exchange, caps, ticker_cache, state)))
 
     try:
         # Each watcher is wrapped in supervise() so a channel that dies after a
@@ -927,7 +1066,7 @@ async def main():
     finally:
         # Tear down every still-running task (primary + watchlist + stdin) cleanly
         # so there are no "Task was destroyed but it is pending" warnings on shutdown.
-        teardown = list(state["tasks"]) + watchlist_tasks
+        teardown = list(state["tasks"]) + watchlist_tasks + [monitor_task]
         if stdin_task is not None:
             teardown.append(stdin_task)
         await _cancel_tasks(teardown)

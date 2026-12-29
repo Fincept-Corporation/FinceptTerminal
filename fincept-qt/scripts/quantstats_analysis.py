@@ -38,7 +38,6 @@ except ImportError:
     sys.path.append(os.path.dirname(os.path.abspath(__file__)))
     import fincept_json
 
-DEFAULT_RF = 0.04
 ROLLING_WINDOW = 63      # ~3 months of trading days
 MAX_SERIES_POINTS = 300  # charts never need more; keeps the JSON small
 TOP_DRAWDOWNS = 5
@@ -66,7 +65,8 @@ def _series_block(port, bench_r):
     """Cumulative return, drawdown and (when given) the benchmark's cumulative return
     on the portfolio's dates, thinned for charting."""
     cum = (1 + port).cumprod()
-    dd = cum / cum.cummax() - 1.0
+    # The starting capital (1.0) is a peak too: a fall from the first day on is a drawdown.
+    dd = cum / cum.cummax().clip(lower=1.0) - 1.0
     out = {"dates": [], "cumulative": [], "drawdown": []}
     bench_cum = None
     if bench_r is not None:
@@ -127,7 +127,7 @@ def _drawdown_periods(port, top=TOP_DRAWDOWNS):
     """The worst peak-to-trough episodes: peak date, trough date, recovery date (None if
     still under water), depth and length in calendar days."""
     cum = (1 + port).cumprod()
-    peak = cum.cummax()
+    peak = cum.cummax().clip(lower=1.0)
     dd = cum / peak - 1.0
     episodes = []
     in_dd = False
@@ -238,7 +238,7 @@ def series_stats(r, rf_annual, ppy=None):
     sortino = excess_mean / dd * math.sqrt(ppy) if dd > 0 else None
     downside_dev = dd * math.sqrt(ppy)
 
-    peak = cumulative.cummax()
+    peak = cumulative.cummax().clip(lower=1.0)
     drawdown = cumulative / peak - 1.0
     max_dd = float(drawdown.min())
     calmar = ann_return / abs(max_dd) if (max_dd < 0 and ann_return is not None) else None

@@ -9,6 +9,7 @@
 #include "screens/ai_quant_lab/QuantModulePanel_GsHelpers.h"
 #include "screens/ai_quant_lab/QuantModulePanel_ResultCharts.h"
 #include "screens/ai_quant_lab/QuantModulePanel_Styles.h"
+#include "screens/ai_quant_lab/QuantResultLogic.h"
 #include "services/ai_quant_lab/AIQuantLabService.h"
 #include "ui/charts/BarChart.h"
 #include "ui/theme/Theme.h"
@@ -200,6 +201,7 @@ QWidget* QuantModulePanel::build_quant_reporting_panel() {
             }
             QJsonObject params;
             params["returns"] = rets;
+            params["periods_per_year"] = series_days_per_year("rp_cr_rets");
             const QString bench_text = series_text("rp_cr_bench").trimmed();
             if (!bench_text.isEmpty()) {
                 QJsonArray bench;
@@ -269,6 +271,7 @@ QWidget* QuantModulePanel::build_quant_reporting_panel() {
             QJsonObject params;
             params["returns"] = rets;
             params["rolling_window"] = int_inputs_["rp_rk_window"]->value();
+            params["periods_per_year"] = series_days_per_year("rp_rk_rets");
             show_loading(tr("Computing drawdown + rolling vol on %1 obs...").arg(rets.size()));
             AIQuantLabService::instance().reporting_risk_report(params);
         });
@@ -419,6 +422,7 @@ QWidget* QuantModulePanel::build_quant_reporting_panel() {
             params["predictions"] = preds;
             params["returns"] = rets;
             params["n_quantiles"] = int_inputs_["rp_fq_n_quantiles"]->value();
+            params["periods_per_year"] = series_days_per_year("rp_fq_rets");
             show_loading(tr("Bucketing %1 obs into %2 quantiles...")
                              .arg(preds.size())
                              .arg(int_inputs_["rp_fq_n_quantiles"]->value()));
@@ -507,9 +511,11 @@ void QuantModulePanel::display_quant_reporting_result(const QString& command, co
                          gs_pos_neg_color(d.value("ic_mean").toDouble())),
             gs_make_card(tr("ROLLING IC σ"), gs_fmt_num(d.value("ic_std").toDouble(), 4), this),
             gs_make_card(tr("ICIR"), gs_fmt_num(icir, 3), this,
-                         icir >= 0.5 ? ui::colors::POSITIVE()
-                         : icir >= 0 ? ui::colors::WARNING()
-                                     : ui::colors::NEGATIVE()),
+                         // Green only for an IC that is more than chance: overlapping windows give
+                         // random numbers a high ICIR too.
+                         pearson_p < 0.05 && icir >= 0.5 ? ui::colors::POSITIVE()
+                         : icir >= 0                     ? ui::colors::WARNING()
+                                                         : ui::colors::NEGATIVE()),
             gs_make_card(tr("IC VERDICT"), ic_verdict, this, verdict_color(ic_verdict)),
         };
         results_layout_->addWidget(gs_card_row(ic_card, this));
@@ -519,9 +525,9 @@ void QuantModulePanel::display_quant_reporting_result(const QString& command, co
                          gs_pos_neg_color(d.value("rank_ic_mean").toDouble())),
             gs_make_card(tr("RANK IC σ"), gs_fmt_num(d.value("rank_ic_std").toDouble(), 4), this),
             gs_make_card(tr("RANK ICIR"), gs_fmt_num(rank_icir, 3), this,
-                         rank_icir >= 0.5 ? ui::colors::POSITIVE()
-                         : rank_icir >= 0 ? ui::colors::WARNING()
-                                          : ui::colors::NEGATIVE()),
+                         spearman_p < 0.05 && rank_icir >= 0.5 ? ui::colors::POSITIVE()
+                         : rank_icir >= 0                      ? ui::colors::WARNING()
+                                                               : ui::colors::NEGATIVE()),
             gs_make_card(tr("RANK VERDICT"), rank_verdict, this, verdict_color(rank_verdict)),
         };
         results_layout_->addWidget(gs_card_row(rank_card, this));
@@ -529,10 +535,12 @@ void QuantModulePanel::display_quant_reporting_result(const QString& command, co
         QList<QWidget*> hit = {
             gs_make_card(tr("IC POSITIVE %"), QString::number(d.value("ic_positive_pct").toDouble(), 'f', 1) + "%",
                          this,
-                         d.value("ic_positive_pct").toDouble() > 60 ? ui::colors::POSITIVE() : ui::colors::WARNING()),
-            gs_make_card(
-                tr("RANK IC POS %"), QString::number(d.value("rank_ic_positive_pct").toDouble(), 'f', 1) + "%", this,
-                d.value("rank_ic_positive_pct").toDouble() > 60 ? ui::colors::POSITIVE() : ui::colors::WARNING()),
+                         pearson_p < 0.05 && d.value("ic_positive_pct").toDouble() > 60 ? ui::colors::POSITIVE()
+                                                                                        : ui::colors::WARNING()),
+            gs_make_card(tr("RANK IC POS %"), QString::number(d.value("rank_ic_positive_pct").toDouble(), 'f', 1) + "%",
+                         this,
+                         spearman_p < 0.05 && d.value("rank_ic_positive_pct").toDouble() > 60 ? ui::colors::POSITIVE()
+                                                                                              : ui::colors::WARNING()),
             gs_make_card(tr("OBSERVATIONS"), QString::number(d.value("n_observations").toInt()), this),
             gs_make_card(tr("WINDOW SIZE"), tr("%1 obs").arg(d.value("window").toInt()), this),
         };
@@ -664,17 +672,34 @@ void QuantModulePanel::display_quant_reporting_result(const QString& command, co
                 gs_make_card(tr("BENCH TOTAL"),
                              QString::number(d.value("benchmark_total_return_pct").toDouble(), 'f', 2) + "%", this,
                              gs_pos_neg_color(d.value("benchmark_total_return_pct").toDouble())),
-                gs_make_card(tr("ALPHA"), QString::number(d.value("alpha_pct").toDouble(), 'f', 2) + "%", this,
-                             gs_pos_neg_color(d.value("alpha_pct").toDouble())),
+                gs_make_card(tr("EXCESS RETURN"),
+                             QString::number(d.value("excess_return_pct").toDouble(), 'f', 2) + "%", this,
+                             gs_pos_neg_color(d.value("excess_return_pct").toDouble())),
                 gs_make_card(tr("TRACKING ERROR"),
                              QString::number(d.value("tracking_error_pct").toDouble(), 'f', 2) + "%", this),
                 gs_make_card(tr("INFORMATION RATIO"), ratio_text(d.value("information_ratio")), this,
-                             !d.value("information_ratio").isDouble()      ? ui::colors::TEXT_SECONDARY()
+                             !d.value("information_ratio").isDouble()        ? ui::colors::TEXT_SECONDARY()
                              : d.value("information_ratio").toDouble() > 0.5 ? ui::colors::POSITIVE()
                                                                              : ui::colors::WARNING()),
             };
             results_layout_->addWidget(gs_card_row(bench, this));
+            // What is left of the return once the market risk taken is paid for; both are open
+            // when the benchmark never moved.
+            const QJsonValue alpha = d.value("alpha_pct");
+            auto* alpha_card = gs_make_card(tr("ALPHA (PER YEAR)"),
+                                            alpha.isDouble() ? QString::number(alpha.toDouble(), 'f', 2) + "%"
+                                                             : QString::fromUtf8("—"),
+                                            this, gs_pos_neg_color(alpha.toDouble()));
+            alpha_card->setToolTip(
+                tr("The return beyond what this beta alone would have earned with the benchmark. The "
+                   "excess return is only the difference to the benchmark: with a beta above 1 it is "
+                   "positive in any rising market."));
+            results_layout_->addWidget(
+                gs_card_row({gs_make_card(tr("BETA"), ratio_text(d.value("beta")), this), alpha_card}, this));
         }
+
+        if (const QString note = quant_logic::scaled_up_note(d.value("n_observations").toInt()); !note.isEmpty())
+            results_layout_->addWidget(qc_caption(note));
 
         // Cumulative return of the whole curve (growth of 1 -> percent, exact per point), the
         // benchmark dashed beside it, then the latest points newest first. Both curves are
@@ -753,9 +778,9 @@ void QuantModulePanel::display_quant_reporting_result(const QString& command, co
 
         status_label_->setText(tr("%1: total %2%  Sharpe %3  MaxDD %4%")
                                    .arg(d.value("title").toString())
-                                   .arg(total_ret_pct, 0, 'f', 2)
-                                   .arg(sharpe, 0, 'f', 2)
-                                   .arg(mdd_pct, 0, 'f', 2));
+                                   .arg(QString::number(total_ret_pct, 'f', 2),
+                                        has_sharpe ? QString::number(sharpe, 'f', 2) : QString::fromUtf8("—"),
+                                        QString::number(mdd_pct, 'f', 2)));
         return;
     }
 
@@ -1015,6 +1040,9 @@ void QuantModulePanel::display_quant_reporting_result(const QString& command, co
                          ls_sharpe >= 1.0 ? ui::colors::POSITIVE()
                          : ls_sharpe > 0  ? ui::colors::WARNING()
                                           : ui::colors::NEGATIVE()),
+            gs_make_card(tr("L/S p-VALUE"), gs_fmt_num(d.value("long_short_p_value").toDouble(1.0), 4), this,
+                         d.value("long_short_p_value").toDouble(1.0) < 0.05 ? ui::colors::POSITIVE()
+                                                                            : ui::colors::WARNING()),
             gs_make_card(tr("MONOTONIC"), monotone ? tr("YES") : tr("NO"), this,
                          monotone ? ui::colors::POSITIVE() : ui::colors::WARNING()),
             gs_make_card(tr("OBSERVATIONS"), QString::number(d.value("n_observations").toInt()), this),
@@ -1069,7 +1097,8 @@ void QuantModulePanel::display_quant_reporting_result(const QString& command, co
                 table->setItem(i, 3, num_item(QString::number(rm * 100, 'f', 4) + "%", rm, gs_pos_neg_color(rm)));
                 const double rmed = q.value("ret_median").toDouble();
                 table->setItem(i, 4, num_item(QString::number(rmed * 100, 'f', 4) + "%", rmed));
-                add_n(5, q.value("ret_std").toDouble() * 100, 4);
+                const double rsd = q.value("ret_std").toDouble();
+                table->setItem(i, 5, num_item(QString::number(rsd * 100, 'f', 4) + "%", rsd));
                 const double win = q.value("win_rate_pct").toDouble();
                 table->setItem(i, 6, num_item(QString::number(win, 'f', 1) + "%", win));
                 table->setRowHeight(i, row_px(26));

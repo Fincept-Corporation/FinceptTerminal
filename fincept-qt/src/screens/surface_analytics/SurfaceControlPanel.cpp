@@ -336,6 +336,8 @@ void SurfaceControlPanel::build_option_symbol_picker(QWidget* parent, QVBoxLayou
     symbol_box_->set_row_filter([](const fincept::core::instrument::Instrument& inst) -> SymbolSearchBox::RowCheck {
         const QString country = inst.country.trimmed().toUpper();
         const bool suffixed = !inst.symbol.startsWith(QLatin1Char('^')) && inst.symbol.contains(QLatin1Char('.'));
+        if (!fincept::services::options::ExchangeOptionsService::instance().country_of(inst.symbol).isEmpty())
+            return SymbolSearchBox::RowState::Pickable; // its own exchange is asked
         if ((!country.isEmpty() && country != QLatin1String("US")) || suffixed)
             return {SymbolSearchBox::RowState::Disabled, SurfaceControlPanel::tr("no US-listed options")};
         return SymbolSearchBox::RowState::Pickable;
@@ -347,12 +349,13 @@ void SurfaceControlPanel::build_option_symbol_picker(QWidget* parent, QVBoxLayou
     symbol_box_->setAccessibleName(tr("Option underlying"));
     connect(symbol_box_, &SymbolSearchBox::instrument_picked, this,
             [this](const fincept::core::instrument::Instrument& inst) {
-                choose_symbol(surface_us_chain_symbol(inst.symbol.isEmpty() ? inst.display : inst.symbol));
+                choose_symbol(surface_chain_symbol(inst.symbol.isEmpty() ? inst.display : inst.symbol));
             });
     connect(symbol_box_, &SymbolSearchBox::text_committed_raw, this, [this](const QString& text) {
         // Not in the symbol index: tried as a ticker (the chain source decides).
-        const QString sym = surface_us_chain_symbol(text);
-        if (surface_is_us_ticker_text(sym))
+        const QString sym = surface_chain_symbol(text);
+        if (surface_is_us_ticker_text(sym) ||
+            !fincept::services::options::ExchangeOptionsService::instance().country_of(sym).isEmpty())
             choose_symbol(sym);
     });
     layout->addWidget(symbol_box_);
@@ -440,6 +443,8 @@ QGroupBox* SurfaceControlPanel::build_dates_section() {
     };
     build_date_row(tr("Start:"), start_edit_, start_lbl_, state_.start_date);
     build_date_row(tr("End:"), end_edit_, end_lbl_, state_.end_date);
+    end_edit_->setToolTip(
+        tr("Fetched option and futures surfaces are of this one day, or of the last session before it."));
 
     // Lookback presets
     auto* presets = new QHBoxLayout();
@@ -652,7 +657,7 @@ void SurfaceControlPanel::set_capability(ChartType type) {
 
     // Tier badge — when the displayed data is synthetic (demo/refresh with no real
     // fetch) show DEMO regardless of the surface's *capability* tier, otherwise the
-    // rand() sample data reads as live/COMPUTED market data.
+    // random sample data reads as live/COMPUTED market data.
     const SurfaceTier shown_tier = synthetic_ ? SurfaceTier::DEMO : cap.tier;
     QColor bg = tier_color(shown_tier);
     tier_badge_->setText(tier_name(shown_tier));
@@ -1004,6 +1009,9 @@ void SurfaceControlPanel::retranslateUi() {
         start_lbl_->setText(tr("Start:"));
     if (end_lbl_)
         end_lbl_->setText(tr("End:"));
+    if (end_edit_)
+        end_edit_->setToolTip(
+            tr("Fetched option and futures surfaces are of this one day, or of the last session before it."));
     if (strike_window_lbl_)
         strike_window_lbl_->setText(tr("Strike window:"));
     if (dte_min_lbl_)

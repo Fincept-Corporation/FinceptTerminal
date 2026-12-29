@@ -187,7 +187,8 @@ ToolDef make_report_tool() {
     t.description = QStringLiteral(
         "Report Builder reports. action: list_reports | get_report (outline: info, variables, blocks with ids) | "
         "append_blocks (markdown: # headings, pipe tables, ``` code; optional title) | update_block_text (block_id, "
-        "text) | refresh_report_data (live-data blocks) | export_report (format pdf|odt|md|html, optional absolute "
+        "text) | refresh_report_data (live-data blocks) | export_report (format pdf|docx|xlsx|odt|md|html, optional "
+        "absolute "
         "path). report_id from list_reports; 0 = the report open in the Report Builder. Write actions ask the user.");
     t.input_schema = ToolSchemaBuilder()
                          .string("action", "What to do")
@@ -202,7 +203,7 @@ ToolDef make_report_tool() {
                          .string("title", "append_blocks: heading above the content")
                          .integer("block_id", "update_block_text: the block")
                          .string("text", "update_block_text: the new text (Markdown)")
-                         .string("format", "export_report: pdf | odt | md | html")
+                         .string("format", "export_report: pdf | docx | xlsx | odt | md | html")
                          .string("path", "export_report: absolute file path")
                          .build();
     t.default_timeout_ms = 170'000; // an approval (<= 50 s) plus a long export

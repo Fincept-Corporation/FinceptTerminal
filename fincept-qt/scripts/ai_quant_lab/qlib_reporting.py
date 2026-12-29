@@ -31,7 +31,7 @@ import numpy as np
 
 # Optional: scipy for proper rank/Pearson p-values. Falls back to numpy.corrcoef.
 try:
-    from scipy.stats import pearsonr, spearmanr
+    from scipy.stats import pearsonr, spearmanr, t as student_t
     SCIPY_OK = True
 except ImportError:
     SCIPY_OK = False
@@ -126,8 +126,12 @@ def _sample_curve(values, max_points=300):
     return out
 
 
+SIGNIFICANCE = 0.05  # above this p-value a verdict says so instead of grading chance
+
+
 def _correlation(x, y):
-    """Return (pearson_r, pearson_p, spearman_r, spearman_p), p-values 0/1 if scipy missing."""
+    """Return (pearson_r, pearson_p, spearman_r, spearman_p). A constant input has no
+    correlation: r = 0 and p = 1."""
     x_arr = np.asarray(x, dtype=float)
     y_arr = np.asarray(y, dtype=float)
     if SCIPY_OK:
@@ -139,8 +143,8 @@ def _correlation(x, y):
             sr, sp = spearmanr(x_arr, y_arr)
         except Exception:
             sr, sp = float("nan"), 1.0
-        return _safe_float(pr), _safe_float(pp), _safe_float(sr), _safe_float(sp)
-    # Numpy fallback
+        return _safe_float(pr), _safe_float(pp, 1.0), _safe_float(sr), _safe_float(sp, 1.0)
+    # Numpy fallback; p from the normal approximation of the t-statistic
     if x_arr.std() == 0 or y_arr.std() == 0:
         return 0.0, 1.0, 0.0, 1.0
     pr = float(np.corrcoef(x_arr, y_arr)[0, 1])
@@ -148,12 +152,33 @@ def _correlation(x, y):
     rx = np.argsort(np.argsort(x_arr)).astype(float)
     ry = np.argsort(np.argsort(y_arr)).astype(float)
     sr = float(np.corrcoef(rx, ry)[0, 1])
-    return _safe_float(pr), 0.0, _safe_float(sr), 0.0
+
+    def p_of(r):
+        if len(x_arr) < 3:
+            return 1.0
+        return math.erfc(abs(r) * math.sqrt((len(x_arr) - 2) / max(1.0 - r * r, 1e-15) / 2.0))
+
+    return _safe_float(pr), p_of(pr), _safe_float(sr), p_of(sr)
+
+
+def _mean_p_value(x):
+    """Two-sided p-value of "the mean of x is zero" (t-test); 1 when it cannot be computed."""
+    n, sd = len(x), float(np.std(x, ddof=1)) if len(x) > 1 else 0.0
+    if n < 3 or sd <= 0:
+        return 1.0
+    t_stat = abs(float(np.mean(x))) / (sd / math.sqrt(n))
+    return float(2 * student_t.sf(t_stat, n - 1)) if SCIPY_OK else math.erfc(t_stat / math.sqrt(2.0))
 
 
 # ============================================================================
 # OPERATION HANDLERS
 # ============================================================================
+
+def _periods_per_year(data):
+    """Observations in a year: 252 trading days unless the caller knows better (365 for coins)."""
+    ppy = _safe_float(data.get("periods_per_year"), 252.0)
+    return float(ppy) if ppy and 1 <= ppy <= 1e6 else 252.0
+
 
 def op_check_status(_data):
     return {
@@ -221,8 +246,10 @@ def op_ic_analysis(data):
     ic_mean, ic_std, icir, ic_pos_pct = _ir(ic_values)
     rank_ic_mean, rank_ic_std, rank_icir, rank_ic_pos_pct = _ir(rank_ic_values)
 
-    # Verdict heuristic on IR
-    def _verdict(ir):
+    # Verdict heuristic on IR. The rolling windows overlap, so an IR of 0.4 is common for
+    # random numbers too: the whole-sample IC has to be significant first.
+    def _verdict(ir, p_value):
+        if p_value >= SIGNIFICANCE: return "NOT SIGNIFICANT"
         if ir >= 0.75: return "STRONG"
         if ir >= 0.40: return "MODERATE"
         if ir >= 0.10: return "WEAK"
@@ -242,12 +269,12 @@ def op_ic_analysis(data):
         "ic_std": ic_std,
         "icir": icir,
         "ic_positive_pct": ic_pos_pct,
-        "ic_verdict": _verdict(icir),
+        "ic_verdict": _verdict(icir, pp),
         "rank_ic_mean": rank_ic_mean,
         "rank_ic_std": rank_ic_std,
         "rank_icir": rank_icir,
         "rank_ic_positive_pct": rank_ic_pos_pct,
-        "rank_ic_verdict": _verdict(rank_icir),
+        "rank_ic_verdict": _verdict(rank_icir, sp),
         "rolling_series": rolling,
     }
 
@@ -260,12 +287,17 @@ def op_cumulative_returns(data):
       returns           : list[float]  (required, >= 5)
       benchmark_returns : list[float]  (optional, must match length if provided)
       title             : str          (optional, label only)
+      periods_per_year  : number       (default 252; 365 for coins)
 
-    Annualisation (daily returns, 252 trading days a year), one convention throughout:
+    Annualisation (daily returns; 252 below is periods_per_year), one convention throughout:
       annualized return   geometric: (1 + total) ** (252 / n) - 1
       volatility / TE     std of the daily series (population, ddof=0) * sqrt(252)
       Sharpe              mean(daily) * 252 / (std(daily) * sqrt(252))  (no risk-free rate)
       active return       mean(daily excess) * 252   (arithmetic: the IR numerator)
+      excess return       total return minus the benchmark's, over the whole period
+      alpha (Jensen)      annualised: (mean(daily) - beta * mean(benchmark daily)) * 252, no risk-free rate: what the
+                          return is beyond the market risk taken. A portfolio that is twice the benchmark
+                          has an excess return in a rising market and no alpha.
       information ratio   active return / annualised tracking error
     A ratio whose denominator is zero (a constant series, a portfolio identical to its
     benchmark) is undefined and reported as null, never 0.
@@ -273,6 +305,7 @@ def op_cumulative_returns(data):
     rets = _coerce_floats(data.get("returns"), "returns")
     _require_min_length(rets, 5, "returns")
     title = str(data.get("title", "Cumulative Returns"))
+    ppy = _periods_per_year(data)
 
     has_bench = data.get("benchmark_returns") is not None and \
                 len(_coerce_floats(data.get("benchmark_returns"), "benchmark_returns")) > 0
@@ -290,17 +323,17 @@ def op_cumulative_returns(data):
     n = len(arr)
 
     total_return = float(cum[-1] - 1.0)
-    years = max(n / 252.0, 1e-6)
+    years = max(n / ppy, 1e-6)
     ann_return = (1.0 + total_return) ** (1.0 / years) - 1.0 if cum[-1] > 0 else -1.0
     daily_vol = float(arr.std())
-    ann_vol = daily_vol * math.sqrt(252)
-    sharpe = (float(arr.mean()) * 252.0 / ann_vol) if ann_vol > 1e-12 else None
+    ann_vol = daily_vol * math.sqrt(ppy)
+    sharpe = (float(arr.mean()) * ppy / ann_vol) if ann_vol > 1e-12 else None
     win_rate = float((arr > 0).mean() * 100.0)
     best_day = float(arr.max())
     worst_day = float(arr.min())
 
     # Drawdown
-    peak = np.maximum.accumulate(cum)
+    peak = np.maximum(np.maximum.accumulate(cum), 1.0)  # the starting capital is a peak too
     dd = (cum - peak) / peak
     max_dd = float(dd.min())
     # Find max-DD location
@@ -337,19 +370,24 @@ def op_cumulative_returns(data):
         bench_total = float(bench_cum[-1] - 1.0)
         bench_ann = (1.0 + bench_total) ** (1.0 / years) - 1.0 if bench_cum[-1] > 0 else -1.0
         excess = arr - bench_arr
-        te = float(excess.std()) * math.sqrt(252)            # annualised tracking error
-        active_return = float(excess.mean()) * 252.0          # annualised mean excess return
+        te = float(excess.std()) * math.sqrt(ppy)            # annualised tracking error
+        active_return = float(excess.mean()) * ppy          # annualised mean excess return
         # Both sides annualised: mean * 252 over std * sqrt(252). (It used to be
         # mean * sqrt(252) / te, i.e. sqrt(252) times too small.) No tracking error ->
         # the ratio is undefined: null, not 0.
         info_ratio = (active_return / te) if te > 1e-12 else None
+        bench_var = float(bench_arr.var())
+        beta = float(np.mean((arr - arr.mean()) * (bench_arr - bench_arr.mean()))) / bench_var \
+            if bench_var > 1e-24 else None
+        alpha = (float(arr.mean()) - beta * float(bench_arr.mean())) * ppy if beta is not None else None
         payload.update({
             "benchmark_total_return": _safe_float(bench_total),
             "benchmark_total_return_pct": _safe_float(bench_total * 100.0),
             "benchmark_annualized_return_pct": _safe_float(bench_ann * 100.0),
             "benchmark_final_value": _safe_float(bench_cum[-1]),
-            # cumulative excess over the whole period (not annualised)
-            "alpha_pct": _safe_float((total_return - bench_total) * 100.0),
+            "excess_return_pct": _safe_float((total_return - bench_total) * 100.0),
+            "beta": _safe_float(beta, None),
+            "alpha_pct": _safe_float(alpha * 100.0, None) if alpha is not None else None,
             "active_return_annualized_pct": _safe_float(active_return * 100.0),
             "tracking_error_pct": _safe_float(te * 100.0),
             "information_ratio": _safe_float(info_ratio, None),
@@ -366,7 +404,9 @@ def op_risk_report(data):
     Inputs:
       returns       : list[float]  (required, >= 30)
       rolling_window: int          (default 20, in trading days)
+      periods_per_year: number     (default 252; 365 for coins)
     """
+    ppy = _periods_per_year(data)
     rets = _coerce_floats(data.get("returns"), "returns")
     _require_min_length(rets, 30, "returns")
     window = max(5, min(_safe_int(data.get("rolling_window", 20)), len(rets) // 2))
@@ -374,13 +414,13 @@ def op_risk_report(data):
     arr = np.asarray(rets, dtype=float)
     n = len(arr)
     cum = np.cumprod(1.0 + arr)
-    peak = np.maximum.accumulate(cum)
+    peak = np.maximum(np.maximum.accumulate(cum), 1.0)  # the starting capital is a peak too
     dd = (cum - peak) / peak
 
     # Rolling vol via simple loop (matches numpy without pandas dependency for portability)
     rolling_vol = np.full(n, np.nan)
     for i in range(window - 1, n):
-        rolling_vol[i] = float(arr[i - window + 1:i + 1].std()) * math.sqrt(252)
+        rolling_vol[i] = float(arr[i - window + 1:i + 1].std()) * math.sqrt(ppy)
 
     max_dd = float(dd.min())
     trough_idx = int(np.argmin(dd))
@@ -487,7 +527,8 @@ def op_model_performance(data):
         long_short_ret = quantile_rows[-1]["mean_return"] - quantile_rows[0]["mean_return"]
 
     # Verdict
-    def _verdict(ic, ls):
+    def _verdict(ic, ls, p_value):
+        if p_value >= SIGNIFICANCE: return "NOT SIGNIFICANT"
         score = ic + (ls * 5.0)  # heuristic blend
         if score >= 0.30: return "STRONG ALPHA"
         if score >= 0.15: return "MODERATE ALPHA"
@@ -509,7 +550,7 @@ def op_model_performance(data):
         "long_short_spread_bps": _safe_float(long_short_ret * 10000.0),
         "quantile_table": quantile_rows,
         "monotonic": _is_monotonic([q["mean_return"] for q in quantile_rows]) if quantile_rows else False,
-        "verdict": _verdict(sr, long_short_ret),
+        "verdict": _verdict(sr, long_short_ret, sp),
     }
 
 
@@ -530,7 +571,9 @@ def op_factor_quantiles(data):
       predictions : list[float]   (required, >= 20)
       returns     : list[float]   (required, same length)
       n_quantiles : int           (default 5, capped at 10)
+      periods_per_year : number   (default 252; 365 for coins)
     """
+    ppy = _periods_per_year(data)
     preds = _coerce_floats(data.get("predictions"), "predictions")
     rets = _coerce_floats(data.get("returns"), "returns")
     _require_min_length(preds, 20, "predictions")
@@ -566,15 +609,19 @@ def op_factor_quantiles(data):
     spread = quantile_rows[-1]["ret_mean"] - quantile_rows[0]["ret_mean"]
     monotone = _is_monotonic([q["ret_mean"] for q in quantile_rows])
 
-    # Sharpe of long-top / short-bottom equally weighted
-    top_idx = chunks[-1]
-    bot_idx = chunks[0]
-    ls_returns = r_arr[top_idx].mean() - r_arr[bot_idx].mean()
-    ls_std = float(r_arr.std())
-    ls_sharpe = ls_returns / ls_std * math.sqrt(252) if ls_std > 0 else 0.0
+    # Sharpe of the strategy: long on top-bucket days, short on bottom-bucket days, no position
+    # on the others. Its daily returns have to include those flat days: a bucket is held on one
+    # day in n_q, and a Sharpe built from the bucket means alone is sqrt(2 * n_q) too high.
+    ls_daily = np.zeros(n)
+    ls_daily[chunks[-1]] = r_arr[chunks[-1]]
+    ls_daily[chunks[0]] = -r_arr[chunks[0]]
+    ls_std = float(ls_daily.std(ddof=1))
+    ls_sharpe = float(ls_daily.mean()) / ls_std * math.sqrt(ppy) if ls_std > 0 else 0.0
+    ls_p = _mean_p_value(ls_daily)
 
     # Verdict
-    def _verdict(spread, mono):
+    def _verdict(spread, mono, p_value):
+        if p_value >= SIGNIFICANCE: return "NOT SIGNIFICANT"
         if mono and spread > 0.01: return "STRONG MONOTONE"
         if mono: return "MONOTONE — WEAK SPREAD"
         if spread > 0.01: return "STRONG SPREAD — NON-MONOTONE"
@@ -587,8 +634,9 @@ def op_factor_quantiles(data):
         "long_short_spread": _safe_float(spread),
         "long_short_spread_bps": _safe_float(spread * 10000.0),
         "long_short_sharpe_annualized": _safe_float(ls_sharpe),
+        "long_short_p_value": _safe_float(ls_p, 1.0),
         "monotonic": bool(monotone),
-        "verdict": _verdict(spread, monotone),
+        "verdict": _verdict(spread, monotone, ls_p),
         "quantiles": quantile_rows,
     }
 
@@ -653,4 +701,6 @@ def main(args):
 
 
 if __name__ == "__main__":
+    if sys.argv[2:3] == ["--stdin"]:  # the terminal's way: a Windows command line ends at 32,767 characters
+        sys.argv[2] = sys.stdin.read()
     main(sys.argv[1:])

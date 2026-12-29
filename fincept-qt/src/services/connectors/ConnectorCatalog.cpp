@@ -51,6 +51,85 @@ QStringList conn_cat_string_list(const QJsonValue& v) {
     return out;
 }
 
+/// `text` as the country it names in the catalogue's examples, put for the user's own.
+QString conn_cat_country(const QString& text, const ConnectorCatalog::Home& home) {
+    if (text == QLatin1String("US"))
+        return home.country;
+    if (text == QLatin1String("USA"))
+        return home.iso3;
+    if (text == QLatin1String("United States"))
+        return home.name;
+    // A list to compare: the user's country first, the others as they are.
+    QStringList list = text.split(QLatin1Char(','));
+    if (list.size() > 1 && (list.first() == QLatin1String("US") || list.first() == QLatin1String("USA"))) {
+        const QString own = conn_cat_country(list.first(), home);
+        list.removeAll(own);
+        list.prepend(own);
+        return list.join(QLatin1Char(','));
+    }
+    return text;
+}
+
+/// A connector with worldwide data, opened on the user's country and a share of it instead of the US
+/// example. Sources that do not have that country keep the example, whose country the form shows.
+QJsonObject conn_cat_at_home(QJsonObject o, const ConnectorCatalog::Home& home) {
+    if (home.country.isEmpty() || home.country == QLatin1String("US") ||
+        o.value("region").toString(QStringLiteral("Global")) != QLatin1String("Global"))
+        return o;
+    const QString name = o.value("name").toString();
+
+    // Taiwan is missing from the statistics of the UN family.
+    static const QStringList kCountryParams = {QStringLiteral("country"), QStringLiteral("country_code"),
+                                               QStringLiteral("countries"), QStringLiteral("reporter"),
+                                               QStringLiteral("reporting")};
+    if (home.country != QLatin1String("TW")) {
+        QJsonArray commands = o.value("commands").toArray();
+        for (qsizetype i = 0; i < commands.size(); ++i) {
+            QJsonObject command = commands[i].toObject();
+            QJsonArray params = command.value("params").toArray();
+            for (qsizetype k = 0; k < params.size(); ++k) {
+                QJsonObject p = params[k].toObject();
+                if (!kCountryParams.contains(p.value("name").toString()) || p.contains("choices"))
+                    continue;
+                p["default"] = conn_cat_country(p.value("default").toString(), home);
+                params[k] = p;
+            }
+            command["params"] = params;
+            commands[i] = command;
+        }
+        o["commands"] = commands;
+    }
+
+    const auto put = [&o](const char* from, const QString& to) {
+        const auto replace = [&](QJsonArray args) {
+            for (qsizetype i = 0; i < args.size(); ++i)
+                if (args[i].toString() == QLatin1String(from))
+                    args[i] = to;
+            return args;
+        };
+        if (o.contains("default_args"))
+            o["default_args"] = replace(o.value("default_args").toArray());
+        QJsonObject sample = o.value("sample").toObject();
+        if (!sample.isEmpty()) {
+            sample["args"] = replace(sample.value("args").toArray());
+            o["sample"] = sample;
+        }
+    };
+    static const QStringList kAnyCountry = {QStringLiteral("data_imf"), QStringLiteral("data_world_pop"),
+                                            QStringLiteral("data_prs_group"), QStringLiteral("data_paris_agreement")};
+    static const QStringList kOecd = {"AU", "CA", "DE", "ES", "FR", "GB", "IT", "JP", "KR", "TR"};
+    static const QStringList kBis = {"AU", "BR", "CA", "CH", "CN", "GB", "HK", "ID", "IN",
+                                     "JP", "KR", "MX", "MY", "RU", "SA", "TH", "TR", "ZA"};
+    static const QStringList kEuro = {"DE", "FR", "IT", "ES", "NL", "BE", "AT", "PT", "IE", "FI", "GR"};
+    if (kAnyCountry.contains(name) || (name == QLatin1String("data_oecd_health") && kOecd.contains(home.country)))
+        put("USA", home.iso3);
+    else if (name == QLatin1String("data_bis") && (kBis.contains(home.country) || kEuro.contains(home.country)))
+        put("US", kEuro.contains(home.country) ? QStringLiteral("XM") : home.country);
+    else if (name == QLatin1String("data_yfinance") && !home.symbol.isEmpty())
+        put("AAPL", home.symbol);
+    return o;
+}
+
 } // namespace
 
 // ── ConnectorInfo ───────────────────────────────────────────────────────────
@@ -96,6 +175,11 @@ bool ConnectorCatalog::ensure_loaded() {
     if (attempted_)
         return loaded_;
     return load_locked();
+}
+
+void ConnectorCatalog::set_home(const Home& home) {
+    QMutexLocker lock(&mutex_);
+    home_ = home;
 }
 
 bool ConnectorCatalog::reload() {
@@ -150,7 +234,7 @@ bool ConnectorCatalog::parse_locked(const QByteArray& json, const QString& sourc
     const QJsonArray arr = root.value("connectors").toArray();
     list.reserve(arr.size());
     for (const auto& v : arr) {
-        const QJsonObject o = v.toObject();
+        const QJsonObject o = conn_cat_at_home(v.toObject(), home_);
         ConnectorInfo c;
         c.name = o.value("name").toString();
         c.script = o.value("script").toString();
@@ -401,12 +485,14 @@ QStringList ConnectorCatalog::all_env_keys() const {
 
 QString key_requirement_text(const ConnectorInfo& connector) {
     if (connector.env_keys.isEmpty())
-        return QStringLiteral("No API key needed.");
+        return QCoreApplication::translate("ConnectorCatalog", "No API key needed.");
     const QString keys = connector.env_keys.join(QStringLiteral(", "));
-    QString text = connector.key_required ? QStringLiteral("Requires %1.").arg(keys)
-                                          : QStringLiteral("Optional key: %1 (works without it).").arg(keys);
-    if (!connector.key_note.isEmpty())
-        text += QLatin1Char(' ') + connector.key_note;
+    QString text =
+        connector.key_required
+            ? QCoreApplication::translate("ConnectorCatalog", "Requires %1.").arg(keys)
+            : QCoreApplication::translate("ConnectorCatalog", "Optional key: %1 (works without it).").arg(keys);
+    if (!connector.key_note.isEmpty()) // i18n::catalog_text(), which the tests of this file do not link
+        text += QLatin1Char(' ') + QCoreApplication::translate("CatalogTexts", connector.key_note.toUtf8().constData());
     return text;
 }
 

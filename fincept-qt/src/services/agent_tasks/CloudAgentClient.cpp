@@ -5,6 +5,7 @@
 #include "core/logging/Logger.h"
 #include "network/http/HttpClient.h"
 #include "screens/chat_mode/ChatModeService.h"
+#include "services/agent_tasks/CloudStoredTurn.h"
 
 #include <QJsonDocument>
 #include <QJsonValue>
@@ -218,6 +219,11 @@ void CloudAgentClient::on_finished() {
                        ChatModeService::reply_route_missing(status, err_body, code))) {
         const QString server = status == 409 ? HttpClient::error_text_from_body(err_body) : QString();
         close_with(false, status, QStringLiteral("resume_rejected"), server);
+        return;
+    }
+    if (cloud_gateway_answered(status, code, err_body)) {
+        close_with(false, status, QStringLiteral("gateway"),
+                   tr("The Fincept server did not confirm this message (HTTP %1).").arg(status));
         return;
     }
     const QString text = ChatModeService::reply_error_text(status, err_body, net_err, ip_blocked, retry_after);

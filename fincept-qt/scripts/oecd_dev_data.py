@@ -7,6 +7,7 @@ keyless OECD SDMX API (sdmx.oecd.org; the old stats.oecd.org SDMX-JSON service w
 import sys
 import json
 import requests
+from datetime import date
 from typing import Dict, Any
 
 from sdmx_json import flatten, compact
@@ -21,7 +22,7 @@ session = requests.Session()
 adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=3)
 session.mount('https://', adapter)
 session.mount('http://', adapter)
-session.headers.update({"User-Agent": "FinceptTerminal/4.5 (+https://fincept.in)"})
+session.headers.update({"User-Agent": "FinceptTerminal/4.5 (+https://finceptterminal.ai)"})
 
 
 def _code(v: str, default: str) -> str:
@@ -91,8 +92,8 @@ def get_oda_gni(donor: str = "DAC", start_year: str = None) -> Any:
 
 
 def _members(flow: str, key: str, dim: str) -> Any:
-    # (detail=serieskeysonly returns malformed JSON on this API, so read one recent year instead)
-    raw = _query(flow, key, start_year="2023")
+    # (detail=serieskeysonly returns malformed JSON on this API, so read the recent years instead)
+    raw = _query(flow, key, start_year=str(date.today().year - 3))
     if isinstance(raw, dict) and "error" in raw:
         return raw
     seen = {}

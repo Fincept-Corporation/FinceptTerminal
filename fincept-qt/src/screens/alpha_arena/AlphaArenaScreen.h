@@ -6,6 +6,7 @@
 // [equity chart | agent board] over the always-visible panel grid.
 #include "screens/common/ISectionLinked.h"
 #include "screens/common/IStatefulScreen.h"
+#include "services/alpha_arena/ArenaEvidence.h"
 #include "services/alpha_arena/ArenaTypes.h"
 
 #include <QHash>
@@ -20,6 +21,7 @@ class QLabel;
 class QPushButton;
 class QSpinBox;
 class QStackedWidget;
+class QTabWidget;
 class QTimer;
 
 namespace fincept::ui {
@@ -28,6 +30,7 @@ class EmptyState;
 
 namespace fincept::screens::alpha_arena {
 
+class ArenaEvidencePanel;
 class ArenaPanelGrid;
 class EquityCurveWidget;
 class LeaderboardCards;
@@ -65,6 +68,7 @@ class AlphaArenaScreen : public QWidget, public IStatefulScreen, public fincept:
     void refresh_dashboard();   // chart + board + panels (full, per round)
     void update_ticker();       // mids ticker (every marks tick)
     void render_ticker();       // ticker text from last_mids_ / ticker_dir_ (also on theme change)
+    void feed_evidence();       // AGAINST HOLDING, while it is on screen
     void rebuild_board_light(); // board from cached agents + live account_view
     void on_new_competition();
     void on_pause_resume();
@@ -106,7 +110,11 @@ class AlphaArenaScreen : public QWidget, public IStatefulScreen, public fincept:
     QStackedWidget* body_ = nullptr; // 0 = empty state, 1 = dashboard
     fincept::ui::EmptyState* start_state_ = nullptr; // page 0: no competition yet
     QString start_note_;                             // its note (set only when it changes)
+    QTabWidget* chart_tabs_ = nullptr;               // chart_, evidence_
     EquityCurveWidget* chart_ = nullptr;
+    ArenaEvidencePanel* evidence_ = nullptr;
+    QVector<fincept::arena::RoundMarket> evidence_rounds_; // read once each, of evidence_of_
+    QString evidence_of_;
     LeaderboardCards* cards_ = nullptr;
     ArenaPanelGrid* grid_ = nullptr;
 };

@@ -57,7 +57,7 @@ void OnsPanel::build_controls(QHBoxLayout* thl) {
 
     series_combo_ = new QComboBox;
     for (const auto& s : kOnsSeries)
-        series_combo_->addItem(s.label, s.command);
+        add_choice(series_combo_, s.label, s.command);
     series_combo_->setMinimumHeight(26);
     series_combo_->setMinimumWidth(240);
 
@@ -69,7 +69,7 @@ void OnsPanel::on_fetch() {
     const int idx = series_combo_->currentIndex();
     const auto& series = kOnsSeries[idx];
 
-    show_loading(tr("Fetching ONS: %1…").arg(series.label));
+    show_loading(tr("Fetching ONS: %1…").arg(shown_text(series.label)));
     execute_query(kOnsSourceId, kOnsScript, series.command, {},
                   "ons_" + series.command);
 }

@@ -5,6 +5,8 @@
 #include "core/logging/Logger.h"
 #include "services/billing/PlanAccess.h"
 #include "storage/cache/CacheManager.h"
+#include "ui/formatting/DateFormat.h"
+#include "ui/formatting/FormatWidgets.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/AutoLoadGate.h"
 #include "ui/widgets/LoadingOverlay.h"
@@ -17,7 +19,6 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
-#include <QLocale>
 #include <QPushButton>
 #include <QStackedWidget>
 #include <QStyle>
@@ -38,11 +39,6 @@ namespace {
 constexpr int kAlpMaxSlots = 48; // views remembered per pane (LRU)
 const QString kAlpCachePrefix = QStringLiteral("autoload/");
 
-QString alp_when(const QDateTime& as_of) {
-    const QDateTime local = as_of.toLocalTime();
-    return local.date() == QDate::currentDate() ? QLocale().toString(local.time(), QLocale::ShortFormat)
-                                                : QLocale().toString(local, QLocale::ShortFormat);
-}
 
 QString alp_tone_key(EmptyState::Tone tone) {
     switch (tone) {
@@ -346,6 +342,10 @@ AutoLoadPane::AutoLoadPane(Policy policy, QWidget* parent) : QWidget(parent), po
     connect(&AutoLoadGate::instance(), &AutoLoadGate::queue_changed, this, [this]() {
         if (queued_)
             update_footer();
+    });
+    formatting::on_format_changed(this, [this]() { // "as of <time>"
+        update_notice();
+        update_status();
     });
     // Feed mode: fires when the data on screen is due to turn stale (runs only while visible).
     feed_stale_timer_ = new QTimer(this);
@@ -813,7 +813,7 @@ void AutoLoadPane::apply_progress() {
     if (here && any && !current_auto_ && overlay_->isVisibleTo(stack_)) {
         QStringList parts{loading_text_.isEmpty() ? tr("LOADING…") : loading_text_};
         if (progress_fraction_ >= 0)
-            parts << tr("%1 %").arg(int(progress_fraction_ * 20.0 + 0.5) * 5);
+            parts << tr("%1 %").arg(std::lround(progress_fraction_ * 20.0) * 5);
         if (!progress_text_.isEmpty())
             parts << progress_text_;
         const QString caption = parts.join(QStringLiteral(" · "));
@@ -938,7 +938,7 @@ bool AutoLoadPane::inputs_changed() const {
 QString AutoLoadPane::as_of_text(const QDateTime& as_of) {
     if (!as_of.isValid())
         return {};
-    return tr("as of %1").arg(alp_when(as_of));
+    return tr("as of %1").arg(formatting::when(as_of));
 }
 
 // ── Slots (one per view) ─────────────────────────────────────────────────────
@@ -1289,11 +1289,13 @@ void AutoLoadPane::present() {
     if (s.has_result && content_) {
         // A remembered / fresh result: always shown (a missing requirement becomes a notice).
         if (rendered_key_ != key_ || rendered_as_of_ != s.as_of) {
+            // The host may open another view from here, which moves slots_ and `s` with it.
+            const Slot shown = s;
             if (render_)
-                render_(s.payload, s.as_of, s.from_cache);
+                render_(shown.payload, shown.as_of, shown.from_cache);
             rendered_key_ = key_;
-            rendered_as_of_ = s.as_of;
-            emit result_shown(s.as_of, s.from_cache);
+            rendered_as_of_ = shown.as_of;
+            emit result_shown(shown.as_of, shown.from_cache);
         }
         const bool dimmed = running_here && !current_auto_;
         if (!dimmed)
@@ -1575,12 +1577,13 @@ void AutoLoadPane::deliver(quint64 request_id, const QJsonValue& payload, const 
     enforce_memory_budget(key); // the result just made stays; the least recently used go first
     if (key == key_ && content_) {
         overlay_->hide_loading();
+        const QDateTime shown = s.as_of; // `s` may move while the host draws (see present())
         if (render_)
-            render_(s.payload, s.as_of, false);
+            render_(payload, shown, false);
         rendered_key_ = key;
-        rendered_as_of_ = s.as_of;
+        rendered_as_of_ = shown;
         show_page(content_, State::Content);
-        emit result_shown(s.as_of, false);
+        emit result_shown(shown, false);
         update_notice();
         update_status();
     }
@@ -1607,12 +1610,13 @@ void AutoLoadPane::deliver_partial(quint64 request_id, const QJsonValue& payload
     enforce_memory_budget(key); // the running view is pinned anyway
     if (key == key_ && content_) {
         overlay_->hide_loading();
+        const QDateTime shown = s.as_of; // `s` may move while the host draws (see present())
         if (render_)
-            render_(s.payload, s.as_of, false);
+            render_(payload, shown, false);
         rendered_key_ = key;
-        rendered_as_of_ = s.as_of;
+        rendered_as_of_ = shown;
         show_page(content_, State::Content);
-        emit result_shown(s.as_of, false);
+        emit result_shown(shown, false);
         update_notice();
         update_status();
     }
@@ -2013,9 +2017,10 @@ void AutoLoadPane::feed_store(const QJsonValue& payload, const QDateTime& as_of,
     // The next update of data already on screen: draw it and refresh the markers —
     // no requirement check and no page switch per tick.
     if (content_ && stack_->currentWidget() == content_ && rendered_key_ == key_) {
-        if (render_)
-            render_(s.payload, s.as_of, false);
+        const QJsonValue payload = s.payload; // `s` may move while the host draws (see present())
         rendered_as_of_ = s.as_of;
+        if (render_)
+            render_(payload, rendered_as_of_, false);
         feed_after_change();
         return;
     }
@@ -2094,17 +2099,18 @@ void AutoLoadPane::present_feed() {
     switch (d.page) {
         case autoload::FeedPage::Content: {
             bool drawn = false;
-            if (rendered_key_ != key_ || rendered_as_of_ != s.as_of) {
+            const Slot shown = s; // as above: `s` may move while the host draws
+            if (rendered_key_ != key_ || rendered_as_of_ != shown.as_of) {
                 if (render_)
-                    render_(s.payload, s.as_of, s.from_cache);
+                    render_(shown.payload, shown.as_of, shown.from_cache);
                 rendered_key_ = key_;
-                rendered_as_of_ = s.as_of;
+                rendered_as_of_ = shown.as_of;
                 drawn = true;
             }
             const bool newly = stack_->currentWidget() != content_;
             show_page(content_, State::Content);
             if (drawn || newly)
-                emit result_shown(s.as_of, s.from_cache);
+                emit result_shown(shown.as_of, shown.from_cache);
             break;
         }
         case autoload::FeedPage::NeedsSetup:

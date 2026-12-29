@@ -41,7 +41,7 @@ struct MarketRow {
     Load load = Load::Idle;
     bool has_quote = false;
     services::QuoteData quote;
-    qint64 quote_ms = 0;      ///< when the quote was published (wall clock ms)
+    qint64 quote_ms = 0;      ///< when the quote was fetched (wall clock ms), not when it reached the hub
     QString error;            ///< reason of the last failed request; empty = none since the last quote
     qint64 error_ms = 0;
     qint64 requested_ms = 0;  ///< when the outstanding request started (watchdog); 0 = none
@@ -98,9 +98,11 @@ class MarketsQuoteStore : public QObject {
         int failed = 0;
         int loading = 0;
         int timed_out = 0;
-        int up = 0;
+        int up = 0; ///< with down and flat: only what gains when it rises (no yields, VIX, currency pairs)
         int down = 0;
         int flat = 0;
+        int elsewhere = 0;         ///< quotes that are not Yahoo Finance's
+        QStringList other_sources; ///< whose they are
         qint64 newest_quote_ms = 0;
         int max_delay_min = -1;
         bool cycle_running = false;

@@ -14,6 +14,7 @@
 #include "services/report_builder/ReportAiSession.h"
 #include "services/report_builder/ReportBuilderService.h"
 #include "services/report_builder/ReportDataBinder.h"
+#include "services/report_builder/ReportExportMarks.h"
 #include "services/report_builder/ReportScheduler.h"
 #include "ui/theme/Theme.h"
 
@@ -38,9 +39,9 @@
 #include <QStandardItemModel>
 #include <QStandardPaths>
 #include <QStyle>
-#include <QTimeZone>
 #include <QTableView>
 #include <QTimeEdit>
+#include <QTimeZone>
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -106,7 +107,7 @@ QString rbx_default_folder() {
 // ── Exports in every format ─────────────────────────────────────────────────
 
 bool ReportBuilderScreen::confirm_unresolved(const QString& title) {
-    const QStringList names = rep::vars::unresolved_in(Service::instance().snapshot());
+    const QStringList names = services::report_marks::unresolved_names(Service::instance().snapshot());
     if (names.isEmpty())
         return true;
     QStringList refs;
@@ -144,6 +145,12 @@ void ReportBuilderScreen::on_export(ReportExportJob::Format format) {
             break;
         case ReportExportJob::Format::Odt:
             filter = tr("OpenDocument text — opens in Word and LibreOffice (*.odt)");
+            break;
+        case ReportExportJob::Format::Docx:
+            filter = tr("Word document (*.docx)");
+            break;
+        case ReportExportJob::Format::Xlsx:
+            filter = tr("Excel workbook (*.xlsx)");
             break;
         case ReportExportJob::Format::Markdown:
             filter = tr("Markdown (*.md)");
@@ -405,13 +412,13 @@ void ReportBuilderScreen::show_schedule_dialog() {
     auto* fml = new QHBoxLayout(fmt_row);
     fml->setContentsMargins(0, 0, 0, 0);
     QHash<QString, QCheckBox*> formats;
-    for (const auto& f : QVector<QPair<QString, QString>>{{QStringLiteral("pdf"), QStringLiteral("PDF")},
-                                                          {QStringLiteral("odt"), tr("Word (.odt)")},
-                                                          {QStringLiteral("md"), QStringLiteral("Markdown")},
-                                                          {QStringLiteral("html"), QStringLiteral("HTML")}}) {
-        auto* cb = new QCheckBox(f.second, fmt_row);
-        cb->setChecked(s.formats.contains(f.first));
-        formats.insert(f.first, cb);
+    for (const QString& f : sch::known_formats()) {
+        ReportExportJob::Format format;
+        if (!ReportExportJob::format_from_name(f, &format))
+            continue;
+        auto* cb = new QCheckBox(ReportExportJob::display_name(format), fmt_row);
+        cb->setChecked(s.formats.contains(f));
+        formats.insert(f, cb);
         fml->addWidget(cb);
     }
     fml->addStretch();

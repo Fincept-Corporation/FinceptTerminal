@@ -41,19 +41,26 @@ void InstrumentSync::start() {
     if (started_)
         return;
     started_ = true;
-    if (!disabled_)
-        schedule(std::max(0, ops_.first_delay_ms));
+    schedule(std::max(0, ops_.first_delay_ms));
 }
 
 void InstrumentSync::sync_now() {
-    if (disabled_ || running_)
+    if (!is_enabled() || running_)
         return;
     timer_->stop();
     run_cycle();
 }
 
+void InstrumentSync::signed_in() {
+    if (!refused_)
+        return;
+    refused_ = false;
+    if (started_)
+        schedule(0);
+}
+
 void InstrumentSync::schedule(int ms) {
-    if (disabled_)
+    if (!is_enabled())
         return;
     timer_->start(std::max(0, ms));
 }
@@ -69,7 +76,7 @@ void InstrumentSync::disable(const QString& why) {
 }
 
 void InstrumentSync::run_cycle() {
-    if (disabled_ || running_)
+    if (!is_enabled() || running_)
         return;
     if (!ops_.get || !ops_.read_cursor || !ops_.apply_delta) {
         disable(QStringLiteral("no transport"));
@@ -100,7 +107,12 @@ void InstrumentSync::on_reply(const HttpReply& reply) {
         return;
     }
     if (reply.status == 401 || reply.status == 403) {
-        disable(QStringLiteral("the backend refused %1 (HTTP %2)").arg(changes_path()).arg(reply.status));
+        refused_ = true;
+        running_ = false;
+        LOG_INFO(kIsyTag, QStringLiteral("symbol master sync waits for a sign-in: the backend refused %1 (HTTP %2)")
+                              .arg(changes_path())
+                              .arg(reply.status));
+        emit endpoint_unavailable();
         return;
     }
     if (reply.status == 410 && !full_refetch_done_) {

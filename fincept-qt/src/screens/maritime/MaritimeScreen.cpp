@@ -198,11 +198,12 @@ void MaritimeScreen::retranslateUi() {
     if (stat_moving_cap_)
         stat_moving_cap_->setText(tr("MOVING"));
     if (stat_speed_cap_)
-        stat_speed_cap_->setText(tr("AVG SPEED"));
+        stat_speed_cap_->setText(tr("AVG SPEED, MOVING"));
     if (stat_routes_cap_)
         stat_routes_cap_->setText(tr("ROUTES"));
     if (stat_ports_cap_)
         stat_ports_cap_->setText(tr("DEST PORTS"));
+    update_stat_scope();
     if (routes_title_)
         routes_title_->setText(tr("TRADE CORRIDORS"));
     if (routes_table_)

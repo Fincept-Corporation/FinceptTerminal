@@ -2,6 +2,10 @@
 
 #include "screens/data_sources/DataWorkspace.h"
 
+#include "screens/common/SeriesContextPanel.h"
+#include "screens/common/TableProfileView.h"
+#include "screens/data_sources/TableChart.h"
+#include "screens/data_sources/TableSeries.h"
 #include "services/data_mapping/MappingInbox.h"
 #include "services/data_mapping/MappingRunner.h"
 #include "ui/charts/CandleChart.h"
@@ -50,26 +54,9 @@ constexpr int kDwMaxColumnWidth = 320;
 constexpr int kDwReportRows = 200;
 constexpr int kDwTabTable = 0;
 constexpr int kDwTabChart = 1;
-
-/// Epoch ms of a date / timestamp cell: ISO text, or epoch seconds / ms (numbers above 1e8).
-double dw_time_ms(const QJsonValue& v) {
-    if (v.isDouble()) {
-        const double d = v.toDouble();
-        if (!std::isfinite(d) || d < 1e8)
-            return std::numeric_limits<double>::quiet_NaN();
-        return d < 1e11 ? d * 1000.0 : d;
-    }
-    if (!v.isString())
-        return std::numeric_limits<double>::quiet_NaN();
-    const QString s = v.toString().trimmed();
-    QDateTime dt = QDateTime::fromString(s, Qt::ISODate);
-    if (!dt.isValid() && s.size() >= 10) {
-        const QDate d = QDate::fromString(s.left(10), Qt::ISODate);
-        if (d.isValid())
-            dt = QDateTime(d, QTime(0, 0), QTimeZone::UTC);
-    }
-    return dt.isValid() ? static_cast<double>(dt.toMSecsSinceEpoch()) : std::numeric_limits<double>::quiet_NaN();
-}
+constexpr int kDwTabContext = 2;
+constexpr int kDwTabProfile = 3;
+constexpr int kDwMaxLines = 8; ///< more lines than this cannot be told apart
 
 QString dw_default_dir() {
     const QString docs = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
@@ -528,7 +515,10 @@ ResultPane::ResultPane(const QString& report_source, QWidget* parent) : QWidget(
     chart_column_ = new QComboBox(chart_page);
     chart_column_->setSizeAdjustPolicy(QComboBox::AdjustToContents);
     chl->addWidget(chart_column_);
-    chl->addStretch(1);
+    chart_note_ = new QLabel(chart_page);
+    set_look(chart_note_, "muted");
+    chart_note_->setWordWrap(true);
+    chl->addWidget(chart_note_, 1);
     cvl->addLayout(chl);
     chart_stack_ = new QStackedWidget(chart_page);
     line_chart_ = new fincept::ui::TimeSeriesChart(chart_stack_);
@@ -542,6 +532,11 @@ ResultPane::ResultPane(const QString& report_source, QWidget* parent) : QWidget(
     chart_stack_->addWidget(chart_message_);
     cvl->addWidget(chart_stack_, 1);
     tabs_->addTab(chart_page, tr("CHART"));
+    context_ = new fincept::screens::SeriesContextPanel(tabs_);
+    tabs_->addTab(context_, tr("IN CONTEXT"));
+    profile_ = new fincept::screens::TableProfileView(tabs_);
+    tabs_->addTab(profile_, tr("PROFILE"));
+    connect(profile_, &fincept::screens::TableProfileView::cell_clicked, this, &ResultPane::show_cell);
     vl->addWidget(tabs_, 1);
 
     connect(table_pick_, &QComboBox::currentIndexChanged, this, [this](int i) {
@@ -549,6 +544,23 @@ ResultPane::ResultPane(const QString& report_source, QWidget* parent) : QWidget(
             show_table(table_pick_->itemData(i).toInt());
     });
     connect(filter_, &QLineEdit::textChanged, proxy_, &TabularFilterProxy::set_text);
+    // The chart draws the rows the filter leaves; behind the table it waits until it is opened.
+    connect(filter_, &QLineEdit::textChanged, this, [this](const QString&) {
+        chart_stale_ = true;
+        if (tabs_->currentIndex() == kDwTabChart)
+            render_chart();
+        context_stale_ = true;
+        if (tabs_->currentIndex() == kDwTabContext)
+            feed_context();
+    });
+    connect(tabs_, &QTabWidget::currentChanged, this, [this](int tab) {
+        if (tab == kDwTabChart && chart_stale_)
+            render_chart();
+        if (tab == kDwTabContext && context_stale_)
+            feed_context();
+        if (tab == kDwTabProfile && profile_stale_)
+            feed_profile();
+    });
     connect(chart_column_, &QComboBox::currentIndexChanged, this, [this](int) { render_chart(); });
     connect(&fincept::ui::ThemeManager::instance(), &fincept::ui::ThemeManager::theme_changed, model_,
             [this](const fincept::ui::ThemeTokens&) { model_->refresh_colours(); });
@@ -644,8 +656,12 @@ void ResultPane::show_table(int index) {
         QString text = tr("%1 rows × %2 columns").arg(t->row_count()).arg(t->column_count());
         if (result_.truncated)
             text += tr(" · more available at the source");
+        // The newest period in the data, and apart from it when the data was fetched.
+        const QString data_to = result_.meta.value(QStringLiteral("data_to")).toString();
+        if (!data_to.isEmpty())
+            text += tr(" · data to %1").arg(data_to);
         if (result_.as_of.isValid())
-            text += tr(" · as of %1").arg(result_.as_of.toLocalTime().toString(QStringLiteral("d MMM HH:mm")));
+            text += tr(" · fetched %1").arg(result_.as_of.toLocalTime().toString(QStringLiteral("d MMM HH:mm")));
         info_->setText(text);
     } else {
         info_->setText(has_result_ ? tr("Empty result") : tr("No rows yet"));
@@ -655,53 +671,41 @@ void ResultPane::show_table(int index) {
     emit table_changed(t ? t->name : QString());
 }
 
+void ResultPane::feed_profile() {
+    profile_stale_ = false;
+    const ds::DataTable* t = current_table();
+    if (!t) {
+        profile_->set_table({}, 0, [](int, int) { return QVariant(); });
+        return;
+    }
+    profile_->set_table(t->columns, t->row_count(),
+                        [t](int row, int column) { return t->cell(row, column).toVariant(); });
+}
+
+void ResultPane::show_cell(int row, int column) {
+    QModelIndex at = proxy_->mapFromSource(model_->index(row, column));
+    if (!at.isValid()) { // the filter hides it
+        filter_->clear();
+        at = proxy_->mapFromSource(model_->index(row, column));
+    }
+    tabs_->setCurrentIndex(kDwTabTable);
+    view_->setCurrentIndex(at);
+    view_->scrollTo(at, QAbstractItemView::PositionAtCenter);
+}
+
 void ResultPane::update_chart_view() {
+    profile_stale_ = true;
+    if (tabs_->currentIndex() == kDwTabProfile)
+        feed_profile();
     chart_time_col_ = -1;
     chart_value_cols_.clear();
     chart_has_ohlc_ = false;
     const ds::DataTable* t = current_table();
     const int rows = t ? t->row_count() : 0;
-    const int probe = std::min(rows, 50);
-    auto parses_as_time = [&](int c) {
-        int ok = 0, seen = 0;
-        for (int r = 0; r < probe; ++r) {
-            const QJsonValue v = t->cell(r, c);
-            if (v.isNull() || v.isUndefined())
-                continue;
-            ++seen;
-            if (std::isfinite(dw_time_ms(v)))
-                ++ok;
-        }
-        return seen > 0 && ok * 10 >= seen * 9;
-    };
     if (t) {
-        static const QRegularExpression kTimeName(QStringLiteral("date|time|period|^ts$|day"),
-                                                  QRegularExpression::CaseInsensitiveOption);
-        for (int c = 0; c < t->column_count() && chart_time_col_ < 0; ++c) {
-            const ds::ColumnType ty = t->types.value(c);
-            if ((ty == ds::ColumnType::Date || ty == ds::ColumnType::DateTime) && parses_as_time(c))
-                chart_time_col_ = c;
-        }
-        for (int c = 0; c < t->column_count() && chart_time_col_ < 0; ++c)
-            if (kTimeName.match(t->columns.at(c)).hasMatch() && parses_as_time(c))
-                chart_time_col_ = c;
-        if (chart_time_col_ >= 0) {
-            for (int c = 0; c < t->column_count(); ++c) {
-                if (c == chart_time_col_)
-                    continue;
-                int num = 0, seen = 0;
-                for (int r = 0; r < probe; ++r) {
-                    const QJsonValue v = t->cell(r, c);
-                    if (v.isNull() || v.isUndefined())
-                        continue;
-                    ++seen;
-                    if (v.isDouble())
-                        ++num;
-                }
-                if (seen > 0 && num * 10 >= seen * 9)
-                    chart_value_cols_.append(c);
-            }
-        }
+        chart_time_col_ = table_chart::time_column(*t);
+        if (chart_time_col_ >= 0)
+            chart_value_cols_ = table_chart::value_columns(*t, chart_time_col_);
     }
     auto has_col = [&](const char* name) {
         for (int c : chart_value_cols_)
@@ -713,6 +717,15 @@ void ResultPane::update_chart_view() {
     const bool chartable = t && chart_time_col_ >= 0 && !chart_value_cols_.isEmpty() && rows >= 2;
     tabs_->setTabEnabled(kDwTabChart, chartable);
     tabs_->setTabToolTip(kDwTabChart, chartable ? QString() : tr("Needs a date / timestamp column and a numeric column"));
+    tabs_->setTabEnabled(kDwTabContext, chartable);
+    tabs_->setTabToolTip(kDwTabContext, chartable
+                                            ? tr("Is the latest value high or low, where is it heading, has it turned?")
+                                            : tr("Needs a date / timestamp column and a numeric column"));
+    if (!chartable && tabs_->currentIndex() == kDwTabContext)
+        tabs_->setCurrentIndex(kDwTabTable);
+    context_stale_ = true;
+    if (tabs_->currentIndex() == kDwTabContext)
+        feed_context();
     if (!chartable && tabs_->currentIndex() == kDwTabChart)
         tabs_->setCurrentIndex(kDwTabTable);
     {
@@ -721,29 +734,52 @@ void ResultPane::update_chart_view() {
         if (chartable) {
             if (chart_has_ohlc_)
                 chart_column_->addItem(tr("OHLC (candles)"), -1);
-            int preferred = -1;
-            for (int c : chart_value_cols_) {
+            for (int c : chart_value_cols_)
                 chart_column_->addItem(t->columns.at(c), c);
-                if (preferred < 0 && (t->columns.at(c).compare(QLatin1String("close"), Qt::CaseInsensitive) == 0 ||
-                                      t->columns.at(c).compare(QLatin1String("value"), Qt::CaseInsensitive) == 0))
-                    preferred = chart_column_->count() - 1;
-            }
-            chart_column_->setCurrentIndex(chart_has_ohlc_ ? 0 : std::max(0, preferred));
+            chart_column_->setCurrentIndex(
+                chart_has_ohlc_ ? 0
+                                : chart_column_->findData(table_chart::default_value_column(*t, chart_value_cols_)));
         }
     }
     render_chart();
 }
 
+void ResultPane::feed_context() {
+    context_stale_ = false;
+    const ds::DataTable* t = current_table();
+    QVector<int> shown; // the rows the filter leaves
+    shown.reserve(proxy_->rowCount());
+    for (int r = 0; r < proxy_->rowCount(); ++r)
+        shown.append(proxy_->mapToSource(proxy_->index(r, 0)).row());
+    std::sort(shown.begin(), shown.end());
+    const table_series::Found found = t ? table_series::find(*t, shown) : table_series::Found();
+    context_->set_empty_text(
+        found.several_a_day ? tr("More than one value a day: this page compares days, months and years.")
+        : found.ambiguous ? tr("Some dates have more than one figure and no column says why. Type in the row filter to "
+                               "leave one series.")
+                          : tr("No column with two or more dated values in the rows shown."));
+    context_->set_series(found.series);
+}
+
 void ResultPane::render_chart() {
+    chart_stale_ = false;
+    chart_note_->clear();
+    auto show_message = [this](const QString& text) {
+        chart_message_->setText(text);
+        chart_stack_->setCurrentWidget(chart_message_);
+    };
     const ds::DataTable* t = current_table();
     if (!t || chart_time_col_ < 0 || chart_column_->count() == 0) {
-        chart_message_->setText(tr("No date / timestamp column with numeric values in this result."));
-        chart_stack_->setCurrentWidget(chart_message_);
+        show_message(tr("No date / timestamp column with numeric values in this result."));
         return;
     }
-    const int rows = t->row_count();
     const int value_col = chart_column_->currentData().toInt();
     const QString export_name = dw_safe_file_stem(title_);
+    QVector<int> shown; // the rows the filter leaves
+    shown.reserve(proxy_->rowCount());
+    for (int r = 0; r < proxy_->rowCount(); ++r)
+        shown.append(proxy_->mapToSource(proxy_->index(r, 0)).row());
+    std::sort(shown.begin(), shown.end());
     if (value_col < 0) {
         auto col_of = [&](const char* name) {
             for (int c : chart_value_cols_)
@@ -752,12 +788,27 @@ void ResultPane::render_chart() {
             return -1;
         };
         const int o = col_of("open"), h = col_of("high"), l = col_of("low"), c = col_of("close"), v = col_of("volume");
+        // One instrument at a time: the first when the table holds several.
+        const table_chart::Grouping found = table_chart::group_rows(*t, shown, chart_time_col_, c);
+        if (found.groups.isEmpty()) {
+            show_message(found.ambiguous ? tr("Some dates have more than one price and no column says why. Type in "
+                                              "the row filter to leave one series.")
+                                         : tr("No dated prices in the rows shown."));
+            return;
+        }
+        const table_chart::Group& one = found.groups.first();
+        if (found.groups.size() > 1)
+            chart_note_->setText(tr("%1 · the first of %2 series (by %3). Type in the row filter to pick another.")
+                                     .arg(one.name)
+                                     .arg(found.groups.size())
+                                     .arg(found.keys.join(QStringLiteral(", "))));
         QVector<fincept::ui::CandleChart::Bar> bars;
-        bars.reserve(rows);
+        bars.reserve(one.rows.size());
         const double nan = std::numeric_limits<double>::quiet_NaN();
-        for (int r = 0; r < rows; ++r) {
+        const bool period = table_chart::names_a_period(t->columns.at(chart_time_col_));
+        for (const int r : one.rows) {
             fincept::ui::CandleChart::Bar b;
-            b.time_ms = dw_time_ms(t->cell(r, chart_time_col_));
+            b.time_ms = table_chart::time_ms(t->cell(r, chart_time_col_), period);
             b.open = t->cell(r, o).toDouble(nan);
             b.high = t->cell(r, h).toDouble(nan);
             b.low = t->cell(r, l).toDouble(nan);
@@ -769,33 +820,54 @@ void ResultPane::render_chart() {
         std::sort(bars.begin(), bars.end(), [](const auto& a, const auto& b) { return a.time_ms < b.time_ms; });
         candle_chart_->set_bars(bars);
         candle_chart_->set_show_volume(v >= 0);
-        candle_chart_->set_title(title_);
+        candle_chart_->set_title(one.name.isEmpty() ? title_ : QStringLiteral("%1 · %2").arg(title_, one.name));
         candle_chart_->set_export_name(export_name);
         candle_chart_->reset_view();
         chart_stack_->setCurrentWidget(candle_chart_);
         return;
     }
-    fincept::ui::TimeSeriesChart::SeriesSpec spec;
-    spec.name = t->columns.value(value_col);
-    spec.points.reserve(rows);
-    for (int r = 0; r < rows; ++r) {
-        const double x = dw_time_ms(t->cell(r, chart_time_col_));
-        const QJsonValue y = t->cell(r, value_col);
-        if (std::isfinite(x) && y.isDouble())
-            spec.points.append(QPointF(x, y.toDouble()));
+    const table_chart::Grouping found = table_chart::group_rows(*t, shown, chart_time_col_, value_col);
+    if (found.ambiguous) {
+        show_message(tr("Some dates have more than one figure and no column says why, so there is no line to draw. "
+                        "Type in the row filter to leave one series."));
+        return;
     }
-    std::sort(spec.points.begin(), spec.points.end(), [](const QPointF& a, const QPointF& b) { return a.x() < b.x(); });
+    if (found.longest() < 2) {
+        show_message(found.groups.size() > 1 ? tr("One date per series (by %1): nothing to draw as a line.")
+                                                   .arg(found.keys.join(QStringLiteral(", ")))
+                                             : tr("Fewer than two dated values in this column"));
+        return;
+    }
+    const QString column = t->columns.value(value_col);
+    // One axis carries one unit: the unit of the first series that has a line.
+    const auto first = std::find_if(found.groups.cbegin(), found.groups.cend(),
+                                    [](const table_chart::Group& g) { return g.points.size() > 1; });
+    const QString unit = first->unit;
     line_chart_->clear();
-    if (spec.points.size() < 2) {
-        line_chart_->set_state(fincept::ui::TimeSeriesChart::State::Empty, tr("Fewer than two dated values in this column"));
-    } else {
-        line_chart_->set_state(fincept::ui::TimeSeriesChart::State::Ready);
+    line_chart_->set_state(fincept::ui::TimeSeriesChart::State::Ready);
+    int drawn = 0;
+    bool other_units = false;
+    for (const table_chart::Group& g : found.groups) {
+        other_units = other_units || g.unit != unit;
+        if (g.unit != unit || g.points.size() < 2 || drawn >= kDwMaxLines)
+            continue;
+        fincept::ui::TimeSeriesChart::SeriesSpec spec;
+        spec.name = g.name.isEmpty() ? column : g.name;
+        spec.points = g.points; // the chart sorts them by date
         line_chart_->add_series(spec);
-        line_chart_->reset_x_range();
+        ++drawn;
     }
-    line_chart_->set_title(spec.name);
+    line_chart_->reset_x_range();
+    line_chart_->set_title(unit.isEmpty() ? column : QStringLiteral("%1 (%2)").arg(column, unit));
     line_chart_->set_export_name(export_name);
     chart_stack_->setCurrentWidget(line_chart_);
+    if (found.groups.size() > drawn)
+        chart_note_->setText(
+            (other_units ? tr("%1 of %2 series (by %3), those in one unit. Type in the row filter to pick others.")
+                         : tr("%1 of %2 series (by %3). Type in the row filter to pick others."))
+                .arg(drawn)
+                .arg(found.groups.size())
+                .arg(found.keys.join(QStringLiteral(", "))));
 }
 
 void ResultPane::export_csv() {
@@ -861,8 +933,12 @@ fincept::report::ReportPayload ResultPane::report_payload() const {
             row << ds::cell_text(t->cell(r, c));
         pt.rows.append(row);
     }
+    QStringList small_print;
+    if (const QString data_to = result_.meta.value(QStringLiteral("data_to")).toString(); !data_to.isEmpty())
+        small_print << tr("Data to %1").arg(data_to);
     if (t->row_count() > n)
-        pt.note = tr("First %1 of %2 rows").arg(n).arg(t->row_count());
+        small_print << tr("First %1 of %2 rows").arg(n).arg(t->row_count());
+    pt.note = small_print.join(QStringLiteral(" · "));
     p.tables.append(pt);
     return p;
 }

@@ -1,5 +1,6 @@
 #include "screens/ma_analytics/MaResultExport.h"
 
+#include <QCoreApplication>
 #include <QDateTime>
 
 #include <cmath>
@@ -28,8 +29,9 @@ void ma_exp_walk(const res::Block& b, const QString& parent, const res::Options&
             return;
         case res::Kind::Fields: {
             Table t;
-            t.title = title.isEmpty() ? QStringLiteral("Details") : title;
-            t.headers = {QStringLiteral("Item"), QStringLiteral("Value")};
+            t.title = title.isEmpty() ? QCoreApplication::translate("MaResultExport", "Details") : title;
+            t.headers = {QCoreApplication::translate("MaResultExport", "Item"),
+                         QCoreApplication::translate("MaResultExport", "Value")};
             for (const res::Field& f : b.fields)
                 t.rows.append({f.label, res::format_value(f.value, f.unit, o)});
             if (!t.rows.isEmpty())
@@ -76,7 +78,7 @@ void ma_exp_walk(const res::Block& b, const QString& parent, const res::Options&
         case res::Kind::Donut: {
             Table t;
             t.title = title;
-            t.headers << (b.x_title.isEmpty() ? QStringLiteral("Item") : b.x_title);
+            t.headers << (b.x_title.isEmpty() ? QCoreApplication::translate("MaResultExport", "Item") : b.x_title);
             for (const res::Series& s : b.series)
                 t.headers << s.name;
             const bool cats = b.kind != res::Kind::Line;
@@ -143,10 +145,12 @@ QString to_tsv(const QString& title, const Export& e) {
 }
 
 QPair<QStringList, QVector<QStringList>> to_sheet(const Export& e) {
-    QStringList headers{QStringLiteral("Section"), QStringLiteral("Item"), QStringLiteral("Value")};
+    QStringList headers{QCoreApplication::translate("MaResultExport", "Section"),
+                        QCoreApplication::translate("MaResultExport", "Item"),
+                        QCoreApplication::translate("MaResultExport", "Value")};
     QVector<QStringList> rows;
     for (const auto& kv : e.kpis)
-        rows.append({QStringLiteral("Key figures"), kv.first, kv.second});
+        rows.append({QCoreApplication::translate("MaResultExport", "Key figures"), kv.first, kv.second});
     for (const Table& t : e.tables) {
         rows.append(QStringList());
         rows.append({t.title});

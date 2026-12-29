@@ -24,8 +24,10 @@
 #include "services/backtesting/BacktestingTypes.h"
 
 #include <QHash>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QPointer>
+#include <QStringList>
 #include <QVector>
 #include <QWidget>
 
@@ -93,6 +95,7 @@ class BacktestingScreen : public QWidget,
     bool engine_offers(const QString& command) const override;
     bt::BtRunController* controller() const override { return controller_; }
     services::backtest::BtRunPtr active_run() const override;
+    bool active_run_is_current() const override;
     QString setup_currency() const override;
     void apply_params(const QJsonObject& params) override;
     void run_backtest_with(const QJsonObject& params) override;
@@ -145,6 +148,8 @@ class BacktestingScreen : public QWidget,
     void apply_engine_support();
     void on_catalog(const QString& provider, const QJsonObject& data);
     void on_catalog_failed(const QString& context, const QString& message);
+    /// Ask for the engine's strategy list again (it failed, or libraries were installed: `fresh`).
+    void reload_catalog(bool fresh);
     /// A deep link's strategy (id, name or words): selected in the setup once the catalogue is in.
     void select_linked_strategy(const QString& text);
 
@@ -152,6 +157,8 @@ class BacktestingScreen : public QWidget,
     void start_run_pane(quint64 pane_request);
     void render_run_ticket(const QJsonValue& payload);
     void set_active(const bt::BtBundlePtr& bundle);
+    /// The strip over the result: why the last run failed, else the result's own caveats.
+    void show_result_notice();
     void show_active_in_visible_view();
     QString backtest_signature() const;
     void schedule_signature();
@@ -162,6 +169,10 @@ class BacktestingScreen : public QWidget,
     void update_tab_badges();
     void apply_regional_defaults();
     void apply_portfolio_config(const QJsonObject& config);
+    /// Portfolio weights of a hand-off / saved run, valid for exactly the symbols now in the strip.
+    void set_weights(const QJsonArray& weights);
+    /// LOAD INPUTS / RE-RUN once the strategy list is in: the run's strategy must be the selected one.
+    void finish_saved_inputs(const QString& strategy_id, bool run);
 
     // tabs
     void on_tab_changed(int index);
@@ -174,6 +185,8 @@ class BacktestingScreen : public QWidget,
 
     // actions
     void pin_active_run();
+    /// The tested strategy as an Algo Trading deployment in paper mode.
+    void paper_trade_active_run();
     void export_kind(const QString& kind);
     void show_raw_json();
     bool write_file(const QString& suggested, const QString& filter, const QByteArray& bytes);
@@ -227,6 +240,11 @@ class BacktestingScreen : public QWidget,
     qint64 pending_open_id_ = 0;            ///< OPEN of a saved run, delivered through the run pane
     QJsonObject pending_params_run_;        ///< RUN of an optimised set once applied
     bool pending_handoff_run_ = false;
+    QString pending_inputs_strategy_; ///< saved inputs waiting for the strategy list
+    bool pending_inputs_run_ = false;
+    QJsonArray weights_; ///< one per symbol of weights_symbols_
+    QStringList weights_symbols_;
+    QString run_failure_;                   ///< why the last run failed, while an older result is on screen
     QJsonObject pending_restore_payload_;   ///< v1 session state result, migrated into the store
     QString pending_link_strategy_;         ///< deep-linked strategy waiting for the catalogue
     QTimer* signature_timer_ = nullptr;

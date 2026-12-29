@@ -13,10 +13,8 @@
 // holds open positions, it keeps the account's data stream subscribed to those
 // symbols, marks each position to the live quote (coalesced to SQLite, with the
 // repo's zero/garbage-price guard), and drives the OrderMatcher on every tick —
-// regardless of which screen, if any, is visible. It reconciles a broker's quote
-// symbol to the stored position symbol by exact match, falling back to an option
-// (underlying, side, strike) match for brokers whose live spelling differs from
-// the REST/position spelling (the Fyers "…C<strike>" vs "…<strike>CE" case).
+// regardless of which screen, if any, is visible. Intraday positions are squared
+// off and DAY orders expire here too, at the close of their exchange.
 //
 // Screens observe prices_marked()/portfolio_changed() to refresh their blotter;
 // they no longer need to own the marking loop themselves.
@@ -36,6 +34,9 @@ class QTimer;
 
 namespace fincept::services {
 struct QuoteData;
+}
+namespace fincept::core::market {
+struct Venue;
 }
 
 namespace fincept::trading {
@@ -66,7 +67,7 @@ class PaperMarkService : public QObject {
     // (pt_set_symbol_fx, FxRateService), matches resting orders while the venue's
     // regular session is open (pt_match_delayed_quote) and settles intraday
     // positions / expires DAY orders at each venue's own close
-    // (pt_settle_delayed_sessions; venue-settled portfolios only). Independent of
+    // (pt_settle_sessions). Independent of
     // any screen being visible. A broker binding for the same portfolio is
     // suspended while it is tracked here, so the two sources never both mark it.
     //   `to_yahoo` maps a stored position / order symbol to its Yahoo ticker
@@ -131,9 +132,9 @@ class PaperMarkService : public QObject {
     // price currency is taken to be the account's (1.0).
     static double display_fx(const QString& portfolio_id, const QString& symbol, const QString& price_ccy,
                              const QString& account_ccy);
-    // Close (UTC) of the first regular session of `yahoo`'s venue ending after
-    // `after_utc`; invalid for venues that never close (crypto) or are unknown.
-    static QDateTime session_close_after(const QString& yahoo, const QDateTime& after_utc);
+    // Close (UTC) of the venue's first regular session ending after `after_utc`;
+    // invalid for one that never closes (crypto) or is unknown (null).
+    static QDateTime session_close_after(const core::market::Venue* venue, const QDateTime& after_utc);
 
   signals:
     // The given paper portfolio's position prices were just marked to market
@@ -148,21 +149,14 @@ class PaperMarkService : public QObject {
     void on_quote(const QString& account_id, const QString& portfolio_id, const QString& symbol,
                   const BrokerQuote& quote);
     void flush_prices();
+    // Square off intraday positions and expire DAY orders whose session has closed.
+    void settle_sessions();
 
-    // Parsed identity of an option position, for matching a live tick whose
-    // symbol spelling differs from the stored position symbol.
-    struct PosLeg {
-        QString underlying;
-        bool is_call = false;
-        QString symbol; // the stored position symbol (match target)
-    };
     struct Bound {
         QString portfolio_id;
-        QObject* stream = nullptr;    // bound AccountDataStream (detect recreation on re-auth)
-        QMetaObject::Connection conn; // quote_updated → on_quote
-        QSet<QString> symbols;        // currently subscribed on the stream
-        QSet<QString> exact;          // position symbols for O(1) exact match
-        QVector<PosLeg> legs;         // option positions for strike/side match
+        QObject* stream = nullptr;       // bound AccountDataStream (detect recreation on re-auth)
+        QMetaObject::Connection conn;    // quote_updated → on_quote
+        QHash<QString, QString> symbols; // asked of the stream → symbol in the book
     };
 
     QHash<QString, Bound> bound_;                    // account_id → binding
@@ -181,6 +175,7 @@ class PaperMarkService : public QObject {
     QSet<QString> public_subs_;                   // Yahoo tickers subscribed for public tracking
     QHash<QString, PtDelayedQuote> public_quotes_; // Yahoo ticker → newest delayed quote
     QHash<QString, QString> public_ccy_;          // Yahoo ticker → quote currency as reported
+    qint64 settled_ms_ = 0;
     bool started_ = false;
     bool flush_armed_ = false;
     int fill_cb_id_ = -1;

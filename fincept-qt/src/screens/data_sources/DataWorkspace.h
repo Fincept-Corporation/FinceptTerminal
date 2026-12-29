@@ -37,6 +37,11 @@ class CandleChart;
 class TimeSeriesChart;
 } // namespace fincept::ui
 
+namespace fincept::screens {
+class SeriesContextPanel;
+class TableProfileView;
+} // namespace fincept::screens
+
 namespace fincept::screens::datasources {
 
 /// The shared stylesheet (set on the screen root before children are created).
@@ -142,6 +147,12 @@ class ResultPane : public QWidget {
     void show_table(int index);
     void update_chart_view();
     void render_chart();
+    /// The dated columns of the rows shown, for IN CONTEXT.
+    void feed_context();
+    /// The whole table, whatever the filter leaves, for PROFILE.
+    void feed_profile();
+    /// Bring a row (of the table, not of the filtered view) up in TABLE.
+    void show_cell(int row, int column);
     void export_csv();
     void export_json();
     void send_to_mapping();
@@ -167,6 +178,7 @@ class ResultPane : public QWidget {
     TabularTableModel* model_ = nullptr;
     TabularFilterProxy* proxy_ = nullptr;
     QComboBox* chart_column_ = nullptr;
+    QLabel* chart_note_ = nullptr; ///< which series the chart shows when the table holds several
     QStackedWidget* chart_stack_ = nullptr;
     fincept::ui::TimeSeriesChart* line_chart_ = nullptr;
     fincept::ui::CandleChart* candle_chart_ = nullptr;
@@ -174,6 +186,11 @@ class ResultPane : public QWidget {
     int chart_time_col_ = -1;
     QVector<int> chart_value_cols_;
     bool chart_has_ohlc_ = false;
+    bool chart_stale_ = false; ///< the row filter changed while the table was in front
+    fincept::screens::SeriesContextPanel* context_ = nullptr;
+    bool context_stale_ = false; ///< the table or the filter changed while the page was not in front
+    fincept::screens::TableProfileView* profile_ = nullptr;
+    bool profile_stale_ = false; ///< another table came while the page was not in front
 };
 
 } // namespace fincept::screens::datasources

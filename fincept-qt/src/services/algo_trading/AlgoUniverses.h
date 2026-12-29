@@ -28,7 +28,7 @@ struct AlgoUniverse {
     QString id;            ///< "user:<name>", "region:US", "nse:nifty_top20", …
     QString name;          ///< display name (translated for built-ins)
     QString region;        ///< MarketProfile region id ("US", "IN", …) or empty
-    QString exchange_hint; ///< venue of bare symbols ("NSE"); empty when symbols carry suffixes
+    QString exchange_hint; ///< venue of bare symbols ("NSE"); empty when a user's list names none
     QStringList symbols;
     QString source;        ///< where the list comes from (shown as a tooltip)
     bool user = false;

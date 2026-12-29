@@ -2,6 +2,8 @@
 
 #include "screens/dashboard/widgets/DashboardScreens.h"
 #include "screens/dashboard/widgets/RegionPin.h"
+#include "services/markets/FxRateService.h"
+#include "services/screener/ScreenerMoney.h"
 #include "ui/formatting/FormatWidgets.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/tables/DataTable.h"
@@ -23,6 +25,14 @@ using fincept::services::ScreenerQuery;
 using fincept::services::ScreenerService;
 
 enum ScCol { ScSym = 0, ScName, ScLast, ScPct, ScCap, ScMetric, ScCount };
+
+const QString kScCapUnit = QStringLiteral("mcap"); // the catalogue's word for a market value
+
+/// The currencies of the market values in a list.
+services::screener_money::Currencies sc_caps(const services::ScreenerResult& r) {
+    return services::screener_money::currencies_of(r.rows, kScCapUnit,
+                                                   [](const services::ScreenerRow& row) { return row.market_cap; });
+}
 
 struct ScScreen {
     QString id;
@@ -161,6 +171,12 @@ ScreenerWidget::ScreenerWidget(const QJsonObject& cfg, QWidget* parent)
         if (const auto* last = ScreenerService::instance().last_result(pending_key_))
             apply_result(*last);
     });
+    // The rates a list in several currencies is ranked by have arrived.
+    connect(&services::FxRateService::instance(), &services::FxRateService::rates_changed, this, [this]() {
+        const auto* last = has_rows_ ? ScreenerService::instance().last_result(pending_key_) : nullptr;
+        if (last && sc_caps(*last).mixed())
+            apply_result(*last);
+    });
 
     on_theme_changed();
     set_loading(true);
@@ -221,6 +237,14 @@ void ScreenerWidget::showEvent(QShowEvent* e) {
 
 void ScreenerWidget::run(bool force) {
     const auto& p = tile_profile(region_pin_);
+    if (p.screener_regions.isEmpty()) { // Vietnam, Russia: say so, never another market's companies
+        pending_key_.clear();
+        has_rows_ = false;
+        table_->setRowCount(0);
+        footer_->clear();
+        set_error(tr("No screener covers %1 yet.").arg(core::market::market_profile_name(p)));
+        return;
+    }
     auto& svc = ScreenerService::instance();
     pending_key_ = svc.run(sc_query(screen_id_, p), force);
     if (const auto* last = svc.last_result(pending_key_); last && !has_rows_)
@@ -248,6 +272,18 @@ void ScreenerWidget::apply_result(const services::ScreenerResult& r) {
     sc_fmt::CurrencyMix cap_mix;
     for (const auto& row : r.rows)
         cap_mix.add(row.market_cap_currency.isEmpty() ? row.currency : row.market_cap_currency);
+    // ... and is ranked by what they are worth.
+    namespace sm = services::screener_money;
+    const sm::Currencies caps = sc_caps(r);
+    QHash<QString, double> rates;
+    if (caps.mixed()) {
+        const QString common = QStringLiteral("USD"); // a common measure, never shown
+        auto& fx = services::FxRateService::instance();
+        fx.ensure_currencies(caps.codes, common);
+        for (const QString& code : caps.codes)
+            if (const auto rate = fx.rate(code, common))
+                rates.insert(code, *rate);
+    }
 
     table_->setSortingEnabled(false);
     table_->setRowCount(0);
@@ -286,7 +322,8 @@ void ScreenerWidget::apply_result(const services::ScreenerResult& r) {
                                                                                            : ui::colors::NEGATIVE()));
         table_->set_cell_numeric(i, ScLast, std::isfinite(row.price) ? row.price : -1e300);
         table_->set_cell_numeric(i, ScPct, std::isfinite(row.change_pct) ? row.change_pct : -1e300);
-        table_->set_cell_numeric(i, ScCap, std::isfinite(row.market_cap) ? row.market_cap : -1e300);
+        const double cap = sm::sort_value(row.market_cap, sm::currency_of(row, kScCapUnit), caps, rates);
+        table_->set_cell_numeric(i, ScCap, std::isfinite(cap) ? cap : -1e300);
         table_->set_cell_numeric(i, ScMetric, std::isfinite(metric) ? metric : -1e300);
     }
     table_->setSortingEnabled(true);

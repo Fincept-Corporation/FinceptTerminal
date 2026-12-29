@@ -14,7 +14,7 @@ namespace fincept::services::equity {
 struct LoadFailure; // EquityResearchService.h
 
 // Computes the default, keyless Sentiment-tab content by blending free signals:
-//   • News headline sentiment (GNews/yfinance → NewsNlpService, finance-tuned VADER)
+//   • News headline sentiment (GNews/yfinance, finance-tuned VADER; English headlines only, NewsTone.h)
 //   • Price/technical momentum (the Technicals tab's aggregate indicator rating)
 //   • Adanos Market Sentiment — only when an API key is configured
 //
@@ -71,6 +71,7 @@ class EquitySentimentService : public QObject {
     int bullish_ = 0;
     int bearish_ = 0;
     int neutral_ = 0;
+    int not_scored_ = 0;
     QString engine_;
     QVector<ArticleSentiment> articles_;
     QStringList failures_; // "<leg>: <reason>" of the legs that failed in this request

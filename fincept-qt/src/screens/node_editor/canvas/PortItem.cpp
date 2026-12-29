@@ -1,5 +1,6 @@
 #include "screens/node_editor/canvas/PortItem.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "screens/node_editor/canvas/NodeItem.h"
 #include "ui/theme/ThemeManager.h"
 
@@ -14,7 +15,7 @@ PortItem::PortItem(const PortDef& def, NodeItem* parent_node)
     setAcceptHoverEvents(true);
     setCursor(Qt::CrossCursor);
     setZValue(2);
-    setToolTip(def_.label);
+    setToolTip(i18n::catalog_text(def_.label));
 }
 
 QPointF PortItem::scene_center() const {

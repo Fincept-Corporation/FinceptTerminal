@@ -22,9 +22,11 @@
 #pragma once
 
 #include "screens/portfolio/PortfolioTypes.h"
+#include "services/portfolio/PortfolioTaxRules.h"
 
 #include <QDate>
 #include <QHash>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -59,7 +61,8 @@ struct TaxLot {
     double cost_base = kAbsent;   ///< remaining cost in base at the purchase-date FX; NaN when unknown
     double fx_rate = kAbsent;     ///< base units per 1 `currency` on the purchase date; NaN when unknown
     int holding_days = 0;         ///< open_date -> LedgerOptions::as_of
-    bool long_term = false;       ///< holding_days > LedgerOptions::long_term_days
+    bool long_term = false;       ///< under LedgerOptions::long_term, on LedgerOptions::as_of
+    bool term_known = true;       ///< false: one of LedgerOptions::undated_lots
     double unit_cost_local() const { return quantity > 0 ? cost_local / quantity : 0.0; }
 };
 
@@ -79,6 +82,7 @@ struct RealizedLot {
     double gain_base = kAbsent;     ///< NaN when either FX is unknown
     int holding_days = 0;
     bool long_term = false;
+    bool term_known = true; ///< false: one of LedgerOptions::undated_lots
 };
 
 struct LedgerPosition {
@@ -95,7 +99,8 @@ struct LedgerPosition {
     bool realized_base_complete = true;
     double dividends_local = 0; ///< net of withholding / fees
     double dividends_base = 0;  ///< net, known FX only
-    double unmatched_sell_quantity = 0; ///< sold beyond what the ledger held (pre-ledger position)
+    /// Sold beyond what the ledger held (pre-ledger position), in units after the splits that followed.
+    double unmatched_sell_quantity = 0;
 };
 
 /// One external flow for return calculations, in the BASE currency.
@@ -107,9 +112,20 @@ struct ExternalFlow {
     QString txn_id;
 };
 
+/// What one ledger row did to the cash of its currency.
+struct CashMove {
+    QDate date;
+    QString currency;   ///< ISO major
+    double amount = 0;  ///< major units, + = in
+    double fx_rate = 0; ///< the rate the row names, base units per 1 `currency`; 0 = none
+};
+
 struct LedgerOptions {
     LotMethod method = LotMethod::Fifo;
-    int long_term_days = 365;
+    HoldingRule long_term; ///< when a gain counts as long-term
+    /// Ids of BUY rows that do not carry the date of the purchase (a position taken over from a list
+    /// of holdings): whether their gains are short- or long-term is not known.
+    QSet<QString> undated_lots;
     QString base_currency = QStringLiteral("USD"); ///< callers set the portfolio's (portfolio::base_currency_of)
     QDate as_of; ///< holding periods are measured to this date; invalid = today
     /// Quoted currency of an instrument (minor units allowed, "GBp") for rows with an
@@ -127,11 +143,13 @@ struct LedgerResult {
     QHash<QString, LedgerPosition> positions; ///< every symbol seen (closed ones have quantity 0)
     QVector<RealizedLot> realized;            ///< chronological
     QHash<QString, double> cash;              ///< ISO major -> balance, major units
+    QVector<CashMove> cash_moves;             ///< chronological; `cash` is their sum
     QVector<ExternalFlow> flows;              ///< chronological; see external-flow rules in the .cpp
 
     double realized_base = 0;       ///< matched sales with known FX
     double realized_short_base = 0; ///< of which short-term lots
     double realized_long_base = 0;  ///< of which long-term lots
+    double realized_undated_base = 0; ///< of which lots whose term is not known
     bool realized_base_complete = true;
     double dividends_base = 0;   ///< net dividends, known FX
     double withholding_base = 0; ///< taxes withheld on dividends / interest

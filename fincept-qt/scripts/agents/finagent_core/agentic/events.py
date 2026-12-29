@@ -21,6 +21,7 @@ Event kinds:
 import json
 from typing import Any, Dict
 
+from finagent_core.stream_text import print_to_host
 
 EVENT_PREFIX = "AGENTIC_EVENT: "
 
@@ -29,7 +30,7 @@ def emit(kind: str, payload: Dict[str, Any]) -> None:
     """Write one JSONL event line to stdout and flush."""
     line = EVENT_PREFIX + json.dumps({"kind": kind, **payload}, ensure_ascii=False, default=str)
     # Single-shot print/flush keeps line atomicity across worker output.
-    print(line, flush=True)
+    print_to_host(line)
 
 
 def make_emitter():

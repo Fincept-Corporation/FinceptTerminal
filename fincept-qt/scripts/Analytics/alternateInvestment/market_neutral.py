@@ -84,11 +84,11 @@ class MarketNeutralAnalyzer(AlternativeInvestmentBase):
 
         # Calculate beta
         covariance = np.cov(fund_array, market_array)[0, 1]
-        market_variance = np.var(market_array)
+        market_variance = np.var(market_array, ddof=1)  # as np.cov
         beta = covariance / market_variance if market_variance != 0 else 0
 
         # Calculate alpha (Jensen's alpha)
-        rf = float(self.config.RISK_FREE_RATE)
+        rf = float(self.config.RISK_FREE_RATE / Constants.MONTHS_IN_YEAR)  # the returns are monthly
         fund_mean = np.mean(fund_array)
         market_mean = np.mean(market_array)
         alpha = fund_mean - (rf + beta * (market_mean - rf))

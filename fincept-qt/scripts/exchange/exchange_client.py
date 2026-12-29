@@ -5,6 +5,7 @@ Handles exchange instantiation, credential loading, and error normalization.
 Called by C++ python_runner as subprocess — outputs JSON to stdout.
 """
 
+import math
 import os
 import re
 import sys
@@ -60,6 +61,10 @@ def load_cached_market_data(exchange_id: str, allow_stale: bool = False):
 
     `currencies` may be None for a cache written before currencies were stored.
     With allow_stale the TTL is ignored (offline fallback).
+
+    A list written by another ccxt version counts as stale: the structure of a
+    market follows the library (Bitget orders and cancels read a "stock" key
+    that lists saved by older versions do not have).
     """
     path = get_markets_cache_path(exchange_id)
     try:
@@ -69,8 +74,10 @@ def load_cached_market_data(exchange_id: str, allow_stale: bool = False):
                 with open(path, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 if isinstance(data, dict) and data.get("version") == _MARKETS_CACHE_VERSION:
+                    if not allow_stale and data.get("ccxt") != ccxt.__version__:
+                        return None, None
                     return data.get("markets") or None, data.get("currencies") or None
-                if isinstance(data, dict) and data:
+                if allow_stale and isinstance(data, dict) and data:
                     return data, None  # legacy file: a bare markets dict
     except Exception as exc:
         _diag(f"WARNING Markets cache unreadable, reloading from the exchange exchange={exchange_id} "
@@ -93,7 +100,7 @@ def save_markets_cache(exchange_id: str, markets: dict, currencies: dict | None 
     tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"version": _MARKETS_CACHE_VERSION, "markets": markets,
+            json.dump({"version": _MARKETS_CACHE_VERSION, "ccxt": ccxt.__version__, "markets": markets,
                        "currencies": currencies or {}}, f, default=str)
         os.replace(tmp, path)
     except Exception:
@@ -244,6 +251,35 @@ def is_perpetual(m):
 
 def _upper(v):
     return (v or "").upper() if isinstance(v, str) else ""
+
+
+def _compact(text):
+    return re.sub(r"[^A-Z0-9]", "", _upper(text))
+
+
+def search_markets(markets, exchange_id, query, limit=100):
+    """The spot pairs and perpetuals a search for `query` ("btc", "BTC/USDT", "btcusdt") means, the likeliest
+    first: the coin of that name before coins that only contain the text, dollar pairs before others, spot
+    before its perpetual. Only what the ticket can trade: no dated futures, no options, on a perpetuals
+    venue no spot."""
+    wanted = _compact(query)
+    found = []
+    for m in (markets or {}).values():
+        perpetual = is_perpetual(m)
+        spot = market_kind(m) == "spot"
+        if not _active(m) or not (perpetual or (spot and exchange_id not in PERPS_VENUES)):
+            continue
+        base, symbol = _compact(m.get("base")), _compact(m.get("symbol"))
+        if wanted not in symbol:
+            continue
+        quote = _upper(m.get("quote"))
+        found.append(((0 if base == wanted or symbol.startswith(wanted) and wanted.startswith(base) else
+                       1 if base.startswith(wanted) else 2,
+                       PREFERRED_USD_QUOTES.index(quote) if quote in PREFERRED_USD_QUOTES else
+                       50 if quote in USD_QUOTES else 100,
+                       perpetual, len(symbol), symbol), m))
+    found.sort(key=lambda row: row[0])
+    return [m for _rank, m in found[:limit]]
 
 
 def _active(m):
@@ -428,10 +464,76 @@ def order_size_limits(exchange_id, market):
     return mn, mx, min_base
 
 
+# ── Sizes in base coins ─────────────────────────────────────────────────────
+# ccxt hands on what an exchange counts in: contracts on its contract markets. The app shows base coins, the
+# unit of the ticket's quantity: 100 contracts of OKX's BTC perpetual are 1 BTC. Checked against the live
+# books, trades and candles of 13 venues (ccxt 4.5.99): books and trades are in contracts everywhere, candles
+# on these venues; on the others ccxt picks the coin volume.
+CANDLE_VOLUME_IN_CONTRACTS = frozenset({"kucoin", "gate", "mexc", "bitget", "bingx", "coinbase"})
+
+
+def base_size(market, size, price):
+    """`size` as `market` counts it (a book level, a trade, an order) in base coins: a linear contract is
+    worth contractSize coins, an inverse one contractSize units of the quote currency. None when unknown."""
+    size = _num(size)
+    if size is None or not (market or {}).get("contract"):
+        return size
+    size *= _num(market.get("contractSize")) or 1.0
+    if market.get("inverse"):
+        price = _num(price)
+        if not price:
+            return None
+        size /= price
+    return float(f"{size:.12g}")
+
+
+def base_levels(market, levels, limit):
+    """The first `limit` levels of a book side as [price, base coins]."""
+    return [[lv[0], base_size(market, lv[1], lv[0])] for lv in levels[:limit]]
+
+
+def candle_base_volume(exchange_id, market, volume, close):
+    if exchange_id in CANDLE_VOLUME_IN_CONTRACTS:
+        return base_size(market, volume, close)
+    return volume
+
+
+def coin_volumes(ticker, market):
+    """(base, quote) volume of a ticker. For Bybit's coin-margined contracts ccxt has them the wrong way
+    round; the right pair is the one whose ratio is the price."""
+    base, quote = _num(ticker.get("baseVolume")), _num(ticker.get("quoteVolume"))
+    price = _num(ticker.get("last")) or _num(ticker.get("close"))
+    if (market or {}).get("inverse") and base and quote and price:
+        if abs(math.log(base / quote / price)) < abs(math.log(quote / base / price)):
+            return ticker.get("quoteVolume"), ticker.get("baseVolume")
+    return ticker.get("baseVolume"), ticker.get("quoteVolume")
+
+
+def next_funding(rate, now_ms):
+    """When funding is paid next (ms). ccxt puts it into fundingTimestamp on some venues, into
+    nextFundingTimestamp on others, and on OKX the one after it there."""
+    times = [_num(rate.get(k)) for k in ("fundingTimestamp", "nextFundingTimestamp")]
+    ahead = [int(t) for t in times if t and t > now_ms]
+    return min(ahead) if ahead else None
+
+
+def funding_hours(rate):
+    """Hours from one funding payment to the next, None when the venue does not say. ccxt writes "8h", or
+    bare milliseconds for a length it has no name for."""
+    text = str((rate or {}).get("interval") or "")
+    hours = _num(text[:-1]) if text.endswith("h") else (_num(text) or 0) / 3_600_000
+    return hours if hours and hours > 0 else None
+
+
+def open_interest_coins(exchange_id, market, amount, price):
+    """An open interest as the venue counts it, in coins: Bitget gives coins, the others contracts."""
+    return _num(amount) if exchange_id == "bitget" else base_size(market, amount, price)
+
+
 # ── Order rules ─────────────────────────────────────────────────────────────
 # Every combination below was checked against the request ccxt builds for it
-# (scripts/exchange/tests/dry_run_orders.py captures the HTTP request without
-# sending it). Anything not listed is refused before it is sent — never sent in
+# (scripts/exchange/tests/test_account_requests.py captures requests without
+# sending them). Anything not listed is refused before it is sent — never sent in
 # a degraded form.
 
 class OrderRefused(Exception):
@@ -525,6 +627,108 @@ MARKET_SLIPPAGE = "0.02"
 # Margin-mode changes that apply to the whole account, not one market.
 ACCOUNT_WIDE_MARGIN_MODE = frozenset({"bybit"})
 
+# ── Where open orders and positions sit ─────────────────────────────────────
+# On most venues a stop, take-profit or trailing order that has not triggered yet
+# is NOT in the plain open-order list: it has a list and a cancel request of its
+# own. Per (exchange, group), those extra lists as (kind, parameters that read the
+# list, parameters that cancel a row of it). The kind travels with each row to the
+# app and comes back with the cancel. Read from the requests ccxt 4.5.99 builds
+# and from the venues' API references; tests/test_account_requests.py checks them.
+#
+# Not listed, because the plain list holds them and the plain request cancels
+# them: Kraken, Coinbase, Bitfinex, BingX, Hyperliquid, Binance spot, HTX spot
+# stop-limits, Bybit contracts. Not shown at all: OKX iceberg / TWAP / chase
+# orders and KuCoin spot OCO groups (execution strategies, no single trigger).
+_TRIGGER = {"trigger": True}
+_OKX_ALGO = (
+    # Only "conditional" and "oco" may be asked for together (OKX algo order list).
+    ("tpsl", {"trigger": True, "ordType": "conditional,oco"}, _TRIGGER),
+    ("trigger", {"trigger": True, "ordType": "trigger"}, _TRIGGER),
+    ("trailing", {"trailing": True}, {"trailing": True}),
+)
+_CRYPTOCOM_ADVANCED = (("trigger", {"advanced": True}, {"advanced": True}),)
+CONDITIONAL_ORDERS = {
+    ("binance", "contract"): (("trigger", _TRIGGER, _TRIGGER),),            # openAlgoOrders / algoOrder
+    ("okx", "spot"): _OKX_ALGO,                                             # orders-algo-pending / cancel-algos
+    ("okx", "contract"): _OKX_ALGO,
+    ("bybit", "spot"): (("trigger", _TRIGGER, _TRIGGER),                    # orderFilter StopOrder
+                        ("tpsl", {"orderFilter": "tpslOrder"}, {"orderFilter": "tpslOrder"})),
+    ("kucoin", "spot"): (("trigger", _TRIGGER, _TRIGGER),),                 # stop-order
+    ("kucoin", "contract"): (("trigger", _TRIGGER, {}),),                   # stopOrders; the plain cancel takes them
+    ("bitget", "spot"): (("trigger", _TRIGGER, _TRIGGER),),                 # current-plan-order / cancel-plan-order
+    ("bitget", "contract"): (("trigger", _TRIGGER, _TRIGGER),               # planType normal_plan
+                             ("tpsl", {"trigger": True, "planType": "profit_loss"}, _TRIGGER),
+                             ("trailing", {"trailing": True}, {"trailing": True})),   # planType track_plan
+    ("gate", "spot"): (("trigger", _TRIGGER, _TRIGGER),),                   # price_orders
+    ("gate", "contract"): (("trigger", _TRIGGER, _TRIGGER),),
+    ("mexc", "contract"): (("trigger", _TRIGGER, _TRIGGER),),               # planorder
+    ("htx", "contract"): (("trigger", _TRIGGER, _TRIGGER),                  # algo type trigger / tpsl / trailing_stop
+                          ("tpsl", {"stopLossTakeProfit": True}, {"stopLossTakeProfit": True}),
+                          ("trailing", {"trailing": True}, {"trailing": True})),
+    # Crypto.com moved trigger orders to private/advanced/* on 2025-12-17; ccxt has
+    # no method for those paths, so they are called directly (list_open_orders).
+    ("cryptocom", "spot"): _CRYPTOCOM_ADVANCED,
+    ("cryptocom", "contract"): _CRYPTOCOM_ADVANCED,
+}
+# "Unified" accounts of these venues keep every conditional kind in one list.
+UNIFIED_CONDITIONAL_ORDERS = {
+    "bitget": (("trigger", _TRIGGER, _TRIGGER),),                           # unfilled- / cancel-strategy-order(s)
+    "kucoin": (("trigger", {"orderFilter": "ADVANCED"}, {}),),
+}
+# Bitget take-profit / stop-loss plans are cancelled with their own plan type,
+# which each row names ("tpsl:pos_loss").
+_BITGET_PLAN_TYPES = frozenset({"normal_plan", "profit_plan", "loss_plan", "pos_profit", "pos_loss",
+                                "moving_plan", "track_plan"})
+# Rows asked for per open-order request where the venue pages its list (a full
+# page means there may be more). Absent: the venue returns every open order.
+OPEN_ORDER_PAGE = {"okx": 100, "bybit": 50, "kucoin": 200, "bitget": 100, "gate": 100, "mexc": 100,
+                   "htx": 50, "coinbase": 100}
+# A whole-account list needs one request per product on these venues:
+# (scope, group, parameters). parameters None: the venue cannot list that product
+# without a market. Every other venue answers for the whole account at once.
+_ALL_SPOT = ("spot", "spot", {"type": "spot"})
+ORDER_SCOPES = {
+    "binance": (_ALL_SPOT,
+                ("linear", "contract", {"type": "swap", "subType": "linear"}),
+                ("inverse", "contract", {"type": "swap", "subType": "inverse"})),
+    "bybit": (_ALL_SPOT,
+              ("usdt", "contract", {"type": "swap", "subType": "linear", "settleCoin": "USDT"}),
+              ("usdc", "contract", {"type": "swap", "subType": "linear", "settleCoin": "USDC"}),
+              ("inverse", "contract", {"type": "swap", "subType": "inverse"})),
+    "kucoin": (_ALL_SPOT, ("contract", "contract", {"type": "swap"})),
+    "bitget": (_ALL_SPOT,
+               ("usdt", "contract", {"type": "swap", "productType": "USDT-FUTURES"}),
+               ("usdc", "contract", {"type": "swap", "productType": "USDC-FUTURES"}),
+               ("inverse", "contract", {"type": "swap", "productType": "COIN-FUTURES"})),
+    "gate": (_ALL_SPOT,
+             ("usdt", "contract", {"type": "swap", "settle": "usdt"}),
+             ("inverse", "contract", {"type": "swap", "settle": "btc"}),
+             ("dated", "contract", {"type": "future", "settle": "usdt"})),
+    "mexc": (("spot", "spot", None), ("contract", "contract", {"type": "swap"})),
+    "htx": (_ALL_SPOT,
+            ("linear", "contract", {"type": "swap", "subType": "linear"}),
+            ("inverse", "contract", None)),
+    "bingx": (_ALL_SPOT,
+              ("linear", "contract", {"type": "swap", "subType": "linear"}),
+              ("inverse", "contract", {"type": "swap", "subType": "inverse"})),
+}
+POSITION_SCOPES = {
+    "binance": (("linear", {"subType": "linear"}), ("inverse", {"subType": "inverse"})),
+    "bybit": (("usdt", {"type": "swap", "subType": "linear", "settleCoin": "USDT"}),
+              ("usdc", {"type": "swap", "subType": "linear", "settleCoin": "USDC"}),
+              ("inverse", {"type": "swap", "subType": "inverse"})),
+    "bitget": (("usdt", {"productType": "USDT-FUTURES"}),
+               ("usdc", {"productType": "USDC-FUTURES", "marginCoin": "USDC"}),
+               ("inverse", {"productType": "COIN-FUTURES"})),
+    "gate": (("usdt", {"type": "swap", "settle": "usdt"}), ("inverse", {"type": "swap", "settle": "btc"}),
+             ("dated", {"type": "future", "settle": "usdt"})),
+    "htx": (("linear", {"type": "swap", "subType": "linear"}), ("inverse", {"type": "swap", "subType": "inverse"}),
+            ("dated", {"type": "future", "subType": "inverse"})),
+    "bingx": (("linear", {"type": "swap", "subType": "linear"}), ("inverse", {"type": "swap", "subType": "inverse"})),
+}
+# One wallet pays for spot and margins contracts alike on these venues.
+ONE_WALLET_VENUES = frozenset({"okx", "bybit", "cryptocom"})
+
 
 def _features_create_order(ex, market):
     feats = getattr(ex, "features", None) or {}
@@ -541,8 +745,9 @@ def _features_create_order(ex, market):
     return node.get("createOrder") or {}
 
 
-def order_capabilities(ex, exchange_id, market):
-    """What the ticket may send for this market, each refusal with its reason."""
+def order_capabilities(ex, exchange_id, market, closing=False):
+    """What the ticket may send for this market, each refusal with its reason
+    (`closing`: see contract_refusal)."""
     kind = market_kind(market)
     co = _features_create_order(ex, market)
     has = getattr(ex, "has", {}) or {}
@@ -556,7 +761,7 @@ def order_capabilities(ex, exchange_id, market):
             "margin_mode": kind in ("swap", "future") and bool(has.get("setMarginMode")),
             "margin_mode_scope": "account" if exchange_id in ACCOUNT_WIDE_MARGIN_MODE else "market",
             "units": "base"}
-    why = contract_refusal(exchange_id, market)
+    why = contract_refusal(exchange_id, market, closing)
     if exchange_id in PERPS_VENUES and kind == "spot":
         why = (f"{venue} spot tokens are not traded from this terminal (their tickers can "
                f"belong to unrelated coins); use the perpetual")
@@ -583,7 +788,9 @@ def order_capabilities(ex, exchange_id, market):
     caps["sl_tp_reason"] = "" if caps["sl_tp"] else (
         f"stop-loss / take-profit attached to an order is not supported on {where}; place a separate "
         f"STOP order after the entry fills")
-    caps["margin_mode_per_order"] = kind != "spot" and exchange_id in MARGIN_MODE_PER_ORDER
+    # HTX coin-margined orders have no such field (ccxt would send it as a stray one).
+    caps["margin_mode_per_order"] = kind != "spot" and exchange_id in MARGIN_MODE_PER_ORDER \
+        and not (exchange_id == "htx" and bool(market.get("inverse")))
     return caps
 
 
@@ -611,9 +818,13 @@ def stop_params(exchange_id, market, otype, side, stop_text):
     return None
 
 
-def contract_refusal(exchange_id, market):
+def contract_refusal(exchange_id, market, closing=False):
     """Why a base-coin quantity cannot be converted to this market's order size
-    unambiguously (empty when it can)."""
+    unambiguously (empty when it can).
+
+    `closing`: a reduce-only order for the number of contracts the exchange itself
+    reports. Nothing is converted then, so an unconfirmed unit is no obstacle — a
+    coin-margined position must be closable even where opening one is refused."""
     kind = market_kind(market)
     if kind == "spot":
         return ""
@@ -622,6 +833,8 @@ def contract_refusal(exchange_id, market):
     cs = _num(market.get("contractSize"))
     if not cs or cs <= 0:
         return f"{market.get('symbol')}: the exchange reports no contract size, so the order size is unknown"
+    if closing:
+        return ""
     if market.get("inverse"):
         if exchange_id not in INVERSE_CONTRACT_EXCHANGES:
             return (f"{market.get('symbol')} is a coin-margined (inverse) contract; its size unit on "
@@ -676,6 +889,307 @@ def same_client_order_id(exchange_id, sent, reported):
     return a == b
 
 
+def order_has_client_id(exchange_id, sent, order):
+    """Whether `order` (a ccxt order) carries the client order id we sent. Trigger
+    orders keep it in fields ccxt does not map (OKX algoClOrdId, Gate
+    initial.text), so the raw row is searched too — for long text values only,
+    where an accidental match is impossible."""
+    if same_client_order_id(exchange_id, sent, order.get("clientOrderId")):
+        return True
+    info = order.get("info")
+    if not isinstance(info, dict):
+        return False
+    values = list(info.values())
+    for v in list(values):
+        if isinstance(v, dict):
+            values.extend(v.values())
+    return any(isinstance(v, str) and len(v) >= 16 and same_client_order_id(exchange_id, sent, v) for v in values)
+
+
+# ── Requests that read or change the open orders of an account ──────────────
+
+def market_group(market):
+    return "spot" if market_kind(market) == "spot" else "contract"
+
+
+def is_unified_account(ex, exchange_id):
+    """Whether the account uses the venue's unified endpoints. KuCoin is asked
+    (ccxt remembers the answer); Bitget's answer is known after any order or
+    position request, which every caller has made by then."""
+    if exchange_id == "kucoin":
+        return bool(ex.is_uta_enabled())
+    return exchange_id == "bitget" and (getattr(ex, "options", None) or {}).get("uta") is True
+
+
+def conditional_lists(ex, exchange_id, group):
+    if exchange_id in UNIFIED_CONDITIONAL_ORDERS and is_unified_account(ex, exchange_id):
+        return UNIFIED_CONDITIONAL_ORDERS[exchange_id]
+    return CONDITIONAL_ORDERS.get((exchange_id, group)) or ()
+
+
+def open_order_queries(ex, exchange_id, market=None):
+    """Yield every request needed to see all open orders of `market`, or of the
+    whole account (None): {"kind", "scope", "symbol", "params"}. The plain list of
+    a product comes before its conditional lists: ccxt learns from it whether the
+    account is unified (see is_unified_account). params None: not listable."""
+    if market is not None:
+        scopes = (("", market_group(market), {}),)
+        symbol = market["symbol"]
+    else:
+        # Venues with one account-wide list keep the conditional kinds of both groups alike.
+        scopes = ORDER_SCOPES.get(exchange_id) or (("", "contract", {}),)
+        symbol = None
+    for scope, group, base in scopes:
+        yield {"kind": "order", "scope": scope, "symbol": symbol, "params": base}
+        if base is None:
+            continue
+        for kind, params, _cancel in conditional_lists(ex, exchange_id, group):
+            yield {"kind": kind, "scope": scope, "symbol": symbol, "params": {**base, **params}}
+
+
+def list_open_orders(ex, exchange_id, query):
+    """The ccxt orders one query of open_order_queries() returns."""
+    symbol = query["symbol"]
+    params = dict(query["params"])
+    limit = OPEN_ORDER_PAGE.get(exchange_id)
+    if params.pop("advanced", False):
+        reply = ex.request("private/advanced/get-open-orders", ["v1", "private"], "POST",
+                           {"instrument_name": ex.market_id(symbol)} if symbol else {})
+        rows = ((reply or {}).get("result") or {}).get("data") or []
+        return ex.parse_orders(rows, ex.market(symbol) if symbol else None)
+    if exchange_id == "bybit" and symbol is None and params.get("subType") == "inverse":
+        # ccxt adds settleCoin=USDT to every account-wide contract list, which
+        # matches no coin-margined order; Bybit lists them all by category alone.
+        reply = ex.privateGetV5OrderRealtime({"category": "inverse", "limit": limit})
+        rows = ((reply or {}).get("result") or {}).get("list") or []
+        return ex.parse_orders(rows)
+    if exchange_id == "kucoin":
+        params["pageSize"] = limit      # ccxt passes no page size for its contract lists
+        limit = None
+    elif exchange_id == "mexc":
+        limit = None                    # ccxt asks for the maximum (100) unless told otherwise
+    return ex.fetch_open_orders(symbol, None, limit, params)
+
+
+def describe_open_order(exchange_id, kind, order):
+    """`order` plus what the app needs to show and cancel it: "kind" (send it back
+    with cancel_order), "conditional" and "trigger_price"."""
+    info = order.get("info") if isinstance(order.get("info"), dict) else {}
+    trigger = _num(order.get("triggerPrice")) or _num(order.get("stopPrice"))
+    if not trigger and kind != "order":
+        # A plain order may carry these for its attached legs; on a conditional row
+        # they are the trigger itself.
+        for v in (order.get("stopLossPrice"), order.get("takeProfitPrice"), info.get("ref_price"),
+                  info.get("moveTriggerPx"), info.get("activePx")):
+            trigger = trigger or _num(v)
+    tag = kind
+    if exchange_id == "bitget" and kind == "tpsl" and info.get("planType") in _BITGET_PLAN_TYPES:
+        tag = f"tpsl:{info['planType']}"
+    return dict(order, kind=tag, conditional=bool(kind != "order" or trigger), trigger_price=trigger or None)
+
+
+def merge_open_orders(rows):
+    """One row per order. Bybit's plain lists (and maybe KuCoin's unified ones)
+    repeat the conditional orders their own lists return; the conditional row
+    wins, since only its kind cancels the order."""
+    out, at = [], {}
+    for o in rows:
+        key = (o.get("symbol"), str(o.get("id")), o.get("side"), o.get("amount"))
+        if key in at:
+            if out[at[key]]["kind"] == "order":
+                out[at[key]] = o
+            continue
+        at[key] = len(out)
+        out.append(o)
+    return out
+
+
+def cancel_params(ex, exchange_id, market, kind):
+    """ccxt parameters that cancel an open order of `kind` (see
+    describe_open_order), or None when this market has no such kind."""
+    name, _, detail = str(kind or "order").partition(":")
+    if name == "order":
+        return {}
+    for k, _list, cancel in conditional_lists(ex, exchange_id, market_group(market)):
+        if k != name:
+            continue
+        params = dict(cancel)
+        if detail:
+            if exchange_id != "bitget" or detail not in _BITGET_PLAN_TYPES:
+                return None
+            params["planType"] = detail
+        return params
+    return None
+
+
+def cancel_open_order(ex, exchange_id, order_id, symbol, params):
+    """Send one cancel. The ccxt order the venue answered with (often nearly empty)."""
+    params = dict(params)
+    if params.pop("advanced", False):
+        reply = ex.request("private/advanced/cancel-order", ["v1", "private"], "POST", {"order_id": str(order_id)})
+        return ex.parse_order((reply or {}).get("result") or {}, ex.market(symbol))
+    return ex.cancel_order(order_id, symbol, params) or {}
+
+
+def cancel_outcome(ex, exchange_id, market, kind, order):
+    """("accepted" | "rejected" | "unknown", reason) of a cancel the venue answered
+    without an error. Some answer "OK" while the row itself was not cancelled, and
+    ccxt passes that on (HTX contracts even as status "canceled")."""
+    info = order.get("info") if isinstance(order.get("info"), dict) else {}
+    if str(order.get("status") or "").lower() == "rejected":
+        return "rejected", str(info.get("sMsg") or info.get("msg") or f"{exchange_id} refused the cancel")
+    data = info.get("data", info)
+    if exchange_id == "htx" and market is not None and market_group(market) == "contract":
+        # Coin-margined: {"errors": [...], "successes": "77"}. USDT-margined: the
+        # order's own row, which for stop orders has a code of its own.
+        row = data if isinstance(data, dict) else {}
+        errors = [e for e in row.get("errors") or [] if isinstance(e, dict)]
+        if errors:
+            return "rejected", str(errors[0].get("err_msg") or f"htx refused the cancel ({errors[0].get('err_code')})")
+        if row.get("code") is not None and str(row["code"]) != "200":
+            return "rejected", str(row.get("message") or f"htx refused the cancel ({row['code']})")
+        if not any(row.get(k) for k in ("order_id", "algo_id", "successes")):
+            return "unknown", "htx did not confirm the cancel"
+    if exchange_id == "kucoin" and isinstance(data, dict) and data.get("cancelledOrderIds") == []:
+        return "rejected", "kucoin cancelled no order: it is no longer open"
+    if exchange_id == "kraken":
+        result = info.get("result") if isinstance(info.get("result"), dict) else {}
+        if _num(result.get("count")) == 0 and not result.get("pending"):
+            return "rejected", "kraken cancelled no order: it is no longer open"
+    if exchange_id == "bitget" and str(kind or "order") != "order" and not order.get("id") \
+            and market is not None and market_group(market) == "contract" and not is_unified_account(ex, exchange_id):
+        return "rejected", "bitget does not list the order among those it cancelled"
+    return "accepted", ""
+
+
+def order_history_calls(ex, market):
+    """[(ccxt method, params)] that together return the finished orders of a market,
+    filled and cancelled ones: one call where the venue has a list of all states."""
+    has = getattr(ex, "has", {}) or {}
+    if has.get("fetchOrders") is True:
+        if ex.id == "htx" and market.get("linear"):     # listed per margin mode; ccxt asks for cross
+            return [("fetch_orders", {"marginMode": mode}) for mode in ("cross", "isolated")]
+        calls = [("fetch_orders", {})]
+        if ex.id == "bingx":
+            calls.append(("fetch_closed_orders", {}))   # fetch_orders covers its contracts only
+        return calls
+    if has.get("fetchCanceledAndClosedOrders") is True:
+        return [("fetch_canceled_and_closed_orders", {})]
+    calls = [("fetch_closed_orders", {})] if has.get("fetchClosedOrders") else []
+    if has.get("fetchCanceledOrders") is True:
+        calls.append(("fetch_canceled_orders", {}))
+    return calls
+
+
+def position_params(exchange_id, market):
+    """fetch_positions parameters for one market. ccxt takes the product from the
+    symbol on most venues, but not on these: without them the coin-margined
+    position of the symbol asked for is looked up among the USDT ones."""
+    if market_kind(market) == "spot":
+        return {}
+    sub = "inverse" if market.get("inverse") else "linear"
+    product = "future" if market_kind(market) == "future" else "swap"
+    if exchange_id == "binance":
+        return {"subType": sub}
+    if exchange_id == "gate":
+        return {"type": product, "settle": str(market.get("settleId") or market.get("settle") or "").lower()}
+    if exchange_id == "htx":
+        # One list holds every linear contract, dated ones included.
+        return {"type": product if sub == "inverse" else "swap", "subType": sub}
+    if exchange_id == "bingx":
+        return {"type": "swap", "subType": sub}
+    return {}
+
+
+def normalize_position(exchange_id, position):
+    """`position` with what ccxt leaves out for closing it:
+    Bitfinex: "contracts" is empty and the size — in coins, one contract being one
+    coin — sits in "notional"; without a count the position looked closed.
+    Crypto.com: the id of an isolated position. Its close request needs it: without
+    it the cross position of the same market would be closed instead."""
+    if exchange_id == "bitfinex" and position.get("contracts") is None:
+        size = _num(position.get("notional"))
+        return dict(position, contracts=abs(size) if size else 0, contractSize=1, notional=None)
+    if exchange_id == "cryptocom":
+        info = position.get("info") if isinstance(position.get("info"), dict) else {}
+        isolation = str(info.get("isolation_id") or "")
+        if isolation not in ("", "0"):
+            return dict(position, marginMode="isolated", close_args={"isolation_id": isolation})
+    return position
+
+
+def margin_ratio(position):
+    """How much of the margin behind a position its maintenance needs: 1 = it is liquidated. None when the
+    exchange does not say."""
+    ratio = _num(position.get("marginRatio"))
+    if ratio is None:
+        needed, behind = _num(position.get("maintenanceMargin")), _num(position.get("collateral"))
+        if needed and behind and behind > 0:
+            ratio = needed / behind
+    return ratio if ratio and ratio > 0 else None
+
+
+def balance_params(ex, exchange_id, market=None):
+    """(fetch_balance parameters, wallet) for the wallet an order on `market` is paid
+    from. Wallet: "spot", "futures", "futures_coin" (coin-margined) or "account"
+    (one wallet for everything); "" without a market (the venue's default one)."""
+    if exchange_id in ONE_WALLET_VENUES:
+        return {}, "account"
+    if market is None:
+        return {}, ""
+    if market_kind(market) == "spot":
+        # The default type set for Hyperliquid is its perpetuals account.
+        return ({"type": "spot"} if exchange_id == "hyperliquid" else {}), "spot"
+    inverse = bool(market.get("inverse"))
+    wallet = "futures_coin" if inverse else "futures"
+    product = "future" if market_kind(market) == "future" else "swap"
+    settle_id = str(market.get("settleId") or market.get("settle") or "")
+    if exchange_id == "binance":
+        return {"type": "swap", "subType": "inverse" if inverse else "linear"}, wallet
+    if exchange_id == "kucoin":
+        if is_unified_account(ex, exchange_id):
+            return {}, "account"
+        return {"type": "swap", "code": market.get("settle")}, wallet
+    if exchange_id == "gate":
+        return {"type": product, "settle": settle_id.lower()}, wallet
+    if exchange_id == "bitget":
+        # A unified account answers with its one wallet whatever is asked for.
+        products = {"USDT": "USDT-FUTURES", "USDC": "USDC-FUTURES"}
+        return {"type": "swap", "productType": "COIN-FUTURES" if inverse
+                else products.get(market.get("settle"), "USDT-FUTURES")}, wallet
+    if exchange_id == "htx":
+        # ccxt reads "defaultSubType" here; its class default (linear) wins over a "subType".
+        return {"type": product if inverse else "swap", "defaultSubType": "inverse" if inverse else "linear"}, wallet
+    if exchange_id == "bingx":
+        return {"type": "swap", "subType": "inverse" if inverse else "linear"}, wallet
+    if exchange_id == "bitfinex":
+        return {"type": "derivatives"}, wallet
+    if exchange_id == "coinbase":
+        return {"type": "future"}, wallet
+    return {"type": "swap"}, wallet
+
+
+def balance_rows(exchange_id, market, balance):
+    """{currency: {"free", "used", "total"}} of a ccxt balance, empty currencies left
+    out."""
+    rows = {}
+    for currency, total in (balance.get("total") or {}).items():
+        if total and float(total) > 0:
+            rows[currency] = {"free": (balance.get("free") or {}).get(currency, 0),
+                              "used": (balance.get("used") or {}).get(currency, 0), "total": total}
+    if exchange_id == "cryptocom" and market is not None and market_group(market) == "contract":
+        # One wallet, but margin held by positions is not in the per-coin rows; the
+        # account's own figure for new orders is in USD, the contracts' settlement.
+        info = balance.get("info") if isinstance(balance.get("info"), dict) else {}
+        data = (info.get("result") or {}).get("data") or []
+        row = data[0] if data and isinstance(data[0], dict) else {}
+        free = _num(row.get("total_available_balance"))
+        if free is not None and market.get("settle") == "USD":
+            rows["USD"] = {"free": free, "used": _num(row.get("total_initial_margin")),
+                           "total": _num(row.get("total_margin_balance"))}
+    return rows
+
+
 def credential_fingerprint(creds):
     """Same value as ExchangeDaemonPool::credential_fingerprint in the app: the
     first 16 hex chars of SHA-256(api_key|secret|password|wallet|private_key)."""
@@ -724,6 +1238,7 @@ def make_exchange(exchange_id: str, credentials: dict = None,
     config = {
         "enableRateLimit": True,
         "timeout": timeout_ms,
+        "requests_trust_env": True,  # the proxy the terminal is set to
         "options": {"defaultType": get_default_type(exchange_id)},
     }
 

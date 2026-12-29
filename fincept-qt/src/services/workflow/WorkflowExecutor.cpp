@@ -1,10 +1,10 @@
 #include "services/workflow/WorkflowExecutor.h"
 
 #include "core/logging/Logger.h"
-#include "mcp/McpService.h"
 #include "services/workflow/AuditLogger.h"
 #include "services/workflow/ExpressionEngine.h"
 #include "services/workflow/NodeRegistry.h"
+#include "services/workflow/WorkflowGate.h"
 
 #include <QDateTime>
 #include <QJsonArray>
@@ -19,6 +19,7 @@
 #include <atomic>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 
 namespace fincept::workflow {
 
@@ -178,6 +179,14 @@ WorkflowExecutor* WorkflowExecutor::launching_executor() {
     return wf_executor_detail::g_launching_parent;
 }
 
+bool WorkflowExecutor::is_within(const QString& workflow_id) const {
+    for (const WorkflowExecutor* e = this; e; e = e->parent_) {
+        if (e->workflow_.id == workflow_id)
+            return true;
+    }
+    return false;
+}
+
 void WorkflowExecutor::release_run_token() {
     if (run_token_.isEmpty())
         return;
@@ -200,6 +209,7 @@ bool WorkflowExecutor::prepare_run(const WorkflowDef& workflow) {
     in_flight_.clear();
     retries_.clear();
     results_.clear();
+    blocks_.clear();
     node_map_.clear();
     type_cache_.clear();
     in_degree_.clear();
@@ -217,11 +227,13 @@ bool WorkflowExecutor::prepare_run(const WorkflowDef& workflow) {
     WorkflowExecutor* launcher = wf_executor_detail::g_launching_parent;
     if (launcher && launcher != this && launcher->running_) {
         root_ = launcher->root_ ? launcher->root_.data() : launcher;
+        parent_ = launcher;
         depth_ = launcher->depth_ + 1;
         live_allowed_ = launcher->live_allowed_;
         launcher->children_.append(QPointer<WorkflowExecutor>(this));
     } else {
         root_.clear();
+        parent_.clear();
         depth_ = 0;
         live_allowed_ = is_live_mode(workflow);
     }
@@ -248,7 +260,7 @@ bool WorkflowExecutor::prepare_run(const WorkflowDef& workflow) {
 
     build_graph();
 
-    const QStringList cycle = find_cycle(adjacency_);
+    const QStringList cycle = find_cycle(graph_.adjacency);
     if (!cycle.isEmpty()) {
         QStringList names;
         for (const auto& id : cycle)
@@ -273,7 +285,7 @@ void WorkflowExecutor::start_run(const QVector<QString>& order, const QString& a
 
     for (const auto& id : order) {
         int deg = 0;
-        for (const auto& edge : incoming_edges_.value(id)) {
+        for (const auto& edge : graph_.incoming.value(id)) {
             if (exec_set.contains(edge.source_node))
                 ++deg;
         }
@@ -331,7 +343,7 @@ void WorkflowExecutor::execute_from(const WorkflowDef& workflow, const QString& 
     int front = 0;
     while (front < queue.size()) {
         QString current = queue[front++];
-        for (const auto& child : adjacency_.value(current)) {
+        for (const auto& child : graph_.adjacency.value(current)) {
             if (!downstream.contains(child)) {
                 downstream.insert(child);
                 queue.append(child);
@@ -414,7 +426,7 @@ QString WorkflowExecutor::node_label(const QString& node_id) const {
 }
 
 bool WorkflowExecutor::feeds_error_handler(const QString& node_id) const {
-    for (const auto& child : adjacency_.value(node_id)) {
+    for (const auto& child : graph_.adjacency.value(node_id)) {
         auto it = node_map_.constFind(child);
         if (it != node_map_.constEnd() && it->type == QLatin1String("control.error_handler"))
             return true;
@@ -429,104 +441,34 @@ WorkflowExecutor* WorkflowExecutor::budget_owner() {
 // ── Graph construction ─────────────────────────────────────────────────
 
 void WorkflowExecutor::build_graph() {
-    const int n = workflow_.nodes.size();
-    adjacency_.clear();
-    adjacency_.reserve(n);
-    incoming_edges_.clear();
-    incoming_edges_.reserve(n);
-    skipped_roots_.clear();
-
-    // Initialize all nodes
-    for (const auto& nd : workflow_.nodes) {
-        adjacency_[nd.id];
-        incoming_edges_[nd.id];
-    }
-
-    // Drop dangling edges. An edge whose endpoint is not a node of this workflow
-    // (stale import, node type removed, partial sub-workflow) used to make the
-    // phantom node part of the topological order; it was then "launched" as an
-    // unknown node, never released its consumers, and the run hung forever.
-    QVector<EdgeDef> edges;
-    edges.reserve(workflow_.edges.size());
-    for (const auto& ed : workflow_.edges) {
-        if (!node_map_.contains(ed.source_node) || !node_map_.contains(ed.target_node)) {
-            LOG_WARN("Executor", QString("Ignoring edge %1: endpoint is not a node of this workflow").arg(ed.id));
-            continue;
-        }
-        edges.append(ed);
-    }
-
-    // Bridge out disabled nodes. A disabled node does not run, but it must not
-    // sever the graph either: its consumers should receive what the disabled
-    // node would have received (pass-through), and must wait for the disabled
-    // node's producers.
-    for (const auto& nd : workflow_.nodes) {
-        if (!nd.disabled)
-            continue;
-        QVector<EdgeDef> in_edges;
-        QVector<EdgeDef> out_edges;
-        QVector<EdgeDef> rest;
-        rest.reserve(edges.size());
-        for (const auto& ed : edges) {
-            if (ed.source_node == nd.id && ed.target_node == nd.id)
-                continue; // self-loop on a disabled node — drop
-            if (ed.target_node == nd.id)
-                in_edges.append(ed);
-            else if (ed.source_node == nd.id)
-                out_edges.append(ed);
-            else
-                rest.append(ed);
-        }
-        if (in_edges.isEmpty() && !out_edges.isEmpty()) {
-            // A disabled node with nothing feeding it has no data to pass through.
-            // Its consumers must not start from nothing (e.g. a disabled trigger in
-            // front of an order node), so keep it in the graph as a node that
-            // completes as "skipped" — that cascades to everything it feeds.
-            skipped_roots_.insert(nd.id);
-            continue;
-        }
-        for (const auto& in : in_edges) {
-            for (const auto& out : out_edges) {
-                EdgeDef bridged;
-                bridged.id = QString("bridge:%1>%2").arg(in.id, out.id);
-                bridged.source_node = in.source_node;
-                bridged.source_port = in.source_port;
-                bridged.target_node = out.target_node;
-                bridged.target_port = out.target_port;
-                rest.append(bridged);
-            }
-        }
-        edges = std::move(rest);
-    }
-
-    for (const auto& ed : edges) {
-        adjacency_[ed.source_node].append(ed.target_node);
-        incoming_edges_[ed.target_node].append(ed);
-    }
+    graph_ = wf_gate::build_graph(workflow_);
+    for (const QString& id : std::as_const(graph_.dangling))
+        LOG_WARN("Executor", QString("Ignoring edge %1: endpoint is not a node of this workflow").arg(id));
 }
 
 // ── Topological sort (Kahn's algorithm) ────────────────────────────────
 
 QVector<QString> WorkflowExecutor::topological_sort() const {
+    const auto& adjacency = graph_.adjacency;
     QHash<QString, int> in_deg;
-    in_deg.reserve(adjacency_.size());
-    for (auto it = adjacency_.constBegin(); it != adjacency_.constEnd(); ++it)
+    in_deg.reserve(adjacency.size());
+    for (auto it = adjacency.constBegin(); it != adjacency.constEnd(); ++it)
         in_deg[it.key()] = 0;
 
-    for (auto it = adjacency_.constBegin(); it != adjacency_.constEnd(); ++it) {
+    for (auto it = adjacency.constBegin(); it != adjacency.constEnd(); ++it) {
         for (const auto& v : it.value())
             in_deg[v]++;
     }
 
     QVector<QString> queue;
-    queue.reserve(adjacency_.size());
+    queue.reserve(adjacency.size());
     for (auto it = in_deg.constBegin(); it != in_deg.constEnd(); ++it) {
         if (it.value() == 0)
             queue.append(it.key());
     }
 
     QVector<QString> order;
-    order.reserve(adjacency_.size());
+    order.reserve(adjacency.size());
     int front = 0;
     while (front < queue.size()) {
         QString u = queue[front++];
@@ -535,15 +477,14 @@ QVector<QString> WorkflowExecutor::topological_sort() const {
         // edges, or every downstream node keeps a non-zero in-degree and is
         // silently stranded. (build_graph() already bridged disabled nodes out of
         // the edge set; the only disabled nodes that can still have edges are
-        // input-less ones in skipped_roots_, which stay in the order and complete
+        // input-less ones in skipped_roots, which stay in the order and complete
         // as "skipped".)
         auto nd_it = node_map_.constFind(u);
-        const bool disabled =
-            (nd_it != node_map_.constEnd() && nd_it->disabled && !skipped_roots_.contains(u));
+        const bool disabled = (nd_it != node_map_.constEnd() && nd_it->disabled && !graph_.skipped_roots.contains(u));
         if (!disabled)
             order.append(u);
 
-        for (const auto& v : adjacency_.value(u)) {
+        for (const auto& v : adjacency.value(u)) {
             in_deg[v]--;
             if (in_deg[v] == 0)
                 queue.append(v);
@@ -591,7 +532,7 @@ void WorkflowExecutor::settle_without_running(const QString& node_id, const QJso
     completed_count_++;
 
     // Propagate readiness to downstream nodes
-    for (const auto& downstream : adjacency_.value(node_id)) {
+    for (const auto& downstream : graph_.adjacency.value(node_id)) {
         auto deg_it = in_degree_.find(downstream);
         if (deg_it != in_degree_.end() && deg_it.value() > 0)
             deg_it.value()--;
@@ -669,25 +610,43 @@ void WorkflowExecutor::launch_single_node(const QString& node_id) {
     const auto* type_def = type_cache_.value(node_id, nullptr);
 
     // A disabled node with nothing feeding it never runs, and neither may what it feeds.
-    if (skipped_roots_.contains(node_id)) {
+    if (graph_.skipped_roots.contains(node_id)) {
         settle_without_running(node_id, QJsonObject{{"_skipped", true}});
         return;
     }
 
     QVector<QJsonValue> inputs = collect_inputs(node_id);
 
+    // A node that can move money needs EVERY gate in front of it, not any one input: the
+    // rule below only skips a node none of whose inputs delivered, so an order wired to a
+    // quote and to a failed Risk Check went out on the quote alone (WorkflowGate.h).
+    const QString block = wf_gate::block_reason(node_id, graph_, results_, blocks_);
+    if (block.isEmpty()) {
+        blocks_.remove(node_id);
+    } else {
+        blocks_.insert(node_id, block); // carried on to whatever this node feeds
+        if (wf_gate::moves_money(nd, effective_mcp_tool(nd.parameters, inputs))) {
+            LOG_WARN("Executor", QString("'%1' not run: %2").arg(node_label(node_id), block));
+            AuditLogger::instance().log(AuditAction::RiskCheckFailed, workflow_.id, node_id,
+                                        nd.parameters.value(QStringLiteral("symbol")).toString(),
+                                        QString("Not run: %1").arg(block), {}, !live_allowed_);
+            settle_without_running(node_id, QJsonObject{{"_skipped", true}, {"_blocked", true}, {"reason", block}});
+            return;
+        }
+    }
+
     // A sub-workflow's entry nodes receive the parent node's payload (the
     // control.execute_workflow bridge stores it in static_data["parent_input"]).
-    if (incoming_edges_.value(node_id).isEmpty() && workflow_.static_data.contains("parent_input"))
+    if (graph_.incoming.value(node_id).isEmpty() && workflow_.static_data.contains("parent_input"))
         inputs.append(workflow_.static_data.value("parent_input"));
 
     // Skip nodes whose upstream branching filtered out all inputs — or whose
     // upstream was itself skipped / failed-and-continued. Skipping must cascade:
     // a node behind a gate that did not pass (risk check, trading hours, loss
     // limit...) must not run just because the gate node it hangs off was skipped.
-    if (inputs.isEmpty() && !incoming_edges_.value(node_id).isEmpty()) {
+    if (inputs.isEmpty() && !graph_.incoming.value(node_id).isEmpty()) {
         bool has_upstream_results = false;
-        for (const auto& edge : incoming_edges_.value(node_id)) {
+        for (const auto& edge : graph_.incoming.value(node_id)) {
             if (results_.contains(edge.source_node)) {
                 has_upstream_results = true;
                 break;
@@ -749,6 +708,9 @@ void WorkflowExecutor::launch_single_node(const QString& node_id) {
         // Order provenance: the bridges stamp UnifiedOrder::source = "workflow:<id>".
         node_params[QStringLiteral("_workflow_id")] = workflow_.id;
     }
+    // A size gate checks the orders it stands in front of, not only what the payload says.
+    if (nd.type == QLatin1String("safety.risk_check") || nd.type == QLatin1String("safety.position_size_limit"))
+        node_params[QStringLiteral("_orders")] = wf_gate::orders_behind(node_id, graph_);
     if (!refusal.isEmpty()) {
         LOG_WARN("Executor", refusal);
         fail_without_running(node_id, refusal);
@@ -893,7 +855,7 @@ void WorkflowExecutor::on_node_done(const QString& node_id, bool success, const 
     }
 
     // Propagate readiness to downstream nodes
-    for (const auto& downstream : adjacency_.value(node_id)) {
+    for (const auto& downstream : graph_.adjacency.value(node_id)) {
         auto deg_it = in_degree_.find(downstream);
         if (deg_it != in_degree_.end() && deg_it.value() > 0)
             deg_it.value()--;
@@ -1063,7 +1025,7 @@ QVector<QJsonValue> WorkflowExecutor::collect_inputs(const QString& node_id) con
     // happen to be stored. Edges into the same port, and edges whose port is not
     // recorded, keep their stored (creation) order; unmatched ports come last.
     const NodeTypeDef* type_def = type_cache_.value(node_id, nullptr);
-    QVector<EdgeDef> edges = incoming_edges_.value(node_id);
+    QVector<wf_gate::RunEdge> edges = graph_.incoming.value(node_id);
     if (type_def && type_def->inputs.size() > 1 && edges.size() > 1) {
         const int unmatched = type_def->inputs.size();
         auto rank = [&](const EdgeDef& e) {
@@ -1087,83 +1049,31 @@ QVector<QJsonValue> WorkflowExecutor::collect_inputs(const QString& node_id) con
             input_ports.append(input_port_index(type_def, edge.target_port));
         };
 
-        // An upstream node that failed (and was allowed to continue) produced no
-        // data. Only an Error Handler consumes it — as an error record — every other
-        // node treats it as "no input" so it cannot run on a null payload.
-        if (!it->success) {
-            if (is_error_handler) {
-                QJsonObject err;
-                err["_error"] = true;
-                err["error"] = it->error;
-                err["node_id"] = edge.source_node;
-                err["node_name"] = node_label(edge.source_node);
-                deliver(err);
-            }
-            continue;
+        // Port routing (branches, switch, loop, multi-output nodes) lives in WorkflowGate.
+        const wf_gate::Delivery carried =
+            wf_gate::delivery(*it, node_map_.value(edge.source_node).type, edge.source_port);
+        switch (carried.flow) {
+            case wf_gate::Flow::Delivers:
+            case wf_gate::Flow::NothingThrough: // an empty result is still a result to report or export
+                deliver(carried.value);
+                break;
+            case wf_gate::Flow::SourceFailed:
+                // An upstream node that failed (and was allowed to continue) produced no
+                // data. Only an Error Handler consumes it — as an error record — every other
+                // node treats it as "no input" so it cannot run on a null payload.
+                if (is_error_handler) {
+                    QJsonObject err;
+                    err["_error"] = true;
+                    err["error"] = it->error;
+                    err["node_id"] = edge.source_node;
+                    err["node_name"] = node_label(edge.source_node);
+                    deliver(err);
+                }
+                break;
+            case wf_gate::Flow::SourceSkipped:
+            case wf_gate::Flow::OtherBranch:
+                break;
         }
-
-        const QJsonValue& output = it->output;
-
-        // Port-based routing: if upstream output has _branch or _route annotation,
-        // only flow data through the matching source_port.
-        if (output.isObject()) {
-            QJsonObject obj = output.toObject();
-
-            // The upstream node never ran (its branch was not taken, a gate did not
-            // pass, or it is disabled): it has no data to hand on.
-            if (obj.value("_skipped").toBool(false))
-                continue;
-
-            // If/Else branching: _branch = "true" or "false"
-            if (obj.contains("_branch")) {
-                QString branch = obj.value("_branch").toString();
-                bool is_true_port = (edge.source_port == "output_true" || edge.source_port == "output_pass" ||
-                                     edge.source_port == "output_open" || edge.source_port == "output_success");
-                bool is_false_port = (edge.source_port == "output_false" || edge.source_port == "output_fail" ||
-                                      edge.source_port == "output_closed" || edge.source_port == "output_error");
-                if (is_true_port && branch != "true")
-                    continue;
-                if (is_false_port && branch != "false")
-                    continue;
-            }
-
-            // Switch routing: _route = 0, 1, 2
-            if (obj.contains("_route")) {
-                int route = obj.value("_route").toInt(-1);
-                if (edge.source_port == "output_0" && route != 0)
-                    continue;
-                if (edge.source_port == "output_1" && route != 1)
-                    continue;
-                if (edge.source_port == "output_2" && route != 2)
-                    continue;
-            }
-
-            // Loop routing: a "_loop" node (control.loop) splits its two ports —
-            // "output_item" receives the items array, "output_done" the summary.
-            if (obj.contains("_loop")) {
-                if (edge.source_port == "output_item") {
-                    deliver(obj.value("items"));
-                    continue;
-                }
-                if (edge.source_port == "output_done") {
-                    deliver(obj.value("done"));
-                    continue;
-                }
-            }
-
-            // Multi-output data routing: a node with several data ports (e.g.
-            // Compare Datasets: added / removed / changed) packs one value per port
-            // under "_ports"; each edge receives only its own port's value.
-            if (obj.value("_ports").isObject()) {
-                const QJsonObject ports = obj.value("_ports").toObject();
-                if (ports.contains(edge.source_port)) {
-                    deliver(ports.value(edge.source_port));
-                    continue;
-                }
-            }
-        }
-
-        deliver(output);
     }
 
     if (!positional || inputs.isEmpty())

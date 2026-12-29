@@ -16,7 +16,10 @@ from typing import Dict, List, Any, Optional, Union
 import warnings
 warnings.filterwarnings('ignore')
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+_HERE = os.path.dirname(os.path.abspath(__file__))
+for _p in (_HERE, os.path.join(_HERE, '..')):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 import fincept_json
 
 # Nothing below calls into qlib: the strategy configs only NAME qlib classes. Importing
@@ -501,8 +504,9 @@ class StrategyService:
             annual_return = (1 + total_return) ** (252 / len(returns)) - 1
             volatility = returns.std() * np.sqrt(252)
 
-            # Sharpe ratio
-            sharpe = (annual_return - risk_free_rate) / volatility
+            # A ratio whose denominator is zero (returns that do not vary, no loss, no drawdown) is
+            # undefined: null, not a 0 that reads as a bad one.
+            sharpe = float((annual_return - risk_free_rate) / volatility) if volatility > 1e-12 else None
 
             # Maximum drawdown
             cumulative = (1 + returns).cumprod()
@@ -511,26 +515,23 @@ class StrategyService:
             drawdown = (cumulative - running_max) / running_max
             max_drawdown = drawdown.min()
 
-            # Sortino ratio: downside deviation below the (daily) risk-free rate,
-            # sqrt(mean(min(r - rf, 0)^2)) over ALL days, annualised. It used the
-            # std of the negative days only — a dispersion measure that ignores how
-            # often losses happen and inflates/deflates Sortino arbitrarily.
-            rf_daily = risk_free_rate / 252.0
-            shortfall = np.minimum(returns.values - rf_daily, 0.0)
-            downside_std = np.sqrt(np.mean(shortfall ** 2)) * np.sqrt(252)
-            sortino = (annual_return - risk_free_rate) / downside_std if downside_std > 0 else 0
+            # Sortino ratio: against the deviation below the (daily) risk-free rate.
+            from qlib_evaluation import downside_deviation  # here: scipy.stats is slow to load
+            downside_std = downside_deviation(returns, risk_free_rate / 252.0)
+            sortino = float((annual_return - risk_free_rate) / downside_std) if downside_std > 0 else None
 
             # Calmar ratio
-            calmar = annual_return / abs(max_drawdown) if max_drawdown != 0 else 0
+            calmar = float(annual_return / abs(max_drawdown)) if max_drawdown != 0 else None
 
             metrics = {
                 "success": True,
                 "total_return": float(total_return),
                 "annual_return": float(annual_return),
                 "volatility": float(volatility),
-                "sharpe_ratio": float(sharpe),
-                "sortino_ratio": float(sortino),
-                "calmar_ratio": float(calmar),
+                "n_observations": int(len(returns)),
+                "sharpe_ratio": sharpe,
+                "sortino_ratio": sortino,
+                "calmar_ratio": calmar,
                 "max_drawdown": float(max_drawdown),
                 "win_rate": float((returns > 0).sum() / len(returns)),
                 "best_day": float(returns.max()),
@@ -541,19 +542,24 @@ class StrategyService:
             if benchmark_returns is not None:
                 excess_returns = returns - benchmark_returns
                 tracking_error = excess_returns.std() * np.sqrt(252)
-                information_ratio = excess_returns.mean() * 252 / tracking_error if tracking_error > 0 else 0
+                information_ratio = (float(excess_returns.mean() * 252 / tracking_error)
+                                     if tracking_error > 1e-12 else None)
 
                 # Beta and Alpha
                 covariance = returns.cov(benchmark_returns)
                 benchmark_var = benchmark_returns.var()
-                beta = covariance / benchmark_var if benchmark_var > 0 else 0
-                alpha = annual_return - (risk_free_rate + beta * (benchmark_returns.mean() * 252 - risk_free_rate))
+                beta = covariance / benchmark_var if benchmark_var > 1e-24 else None
+                # Jensen's alpha, both returns arithmetic. The compound annual_return is lower
+                # than the arithmetic one by about half the variance: against an arithmetic
+                # benchmark that reads as lost skill, even for a copy of the benchmark.
+                alpha = None if beta is None else returns.mean() * 252 - (
+                    risk_free_rate + beta * (benchmark_returns.mean() * 252 - risk_free_rate))
 
                 metrics.update({
                     "tracking_error": float(tracking_error),
-                    "information_ratio": float(information_ratio),
-                    "beta": float(beta),
-                    "alpha": float(alpha),
+                    "information_ratio": information_ratio,
+                    "beta": None if beta is None else float(beta),
+                    "alpha": None if alpha is None else float(alpha),
                     "excess_return": float(excess_returns.mean() * 252)
                 })
 
@@ -687,4 +693,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[2:3] == ["--stdin"]:  # the terminal's way: a Windows command line ends at 32,767 characters
+        sys.argv[2] = sys.stdin.read()
     main()

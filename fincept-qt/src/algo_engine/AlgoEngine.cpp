@@ -1,17 +1,28 @@
 // src/algo_engine/AlgoEngine.cpp
 #include "algo_engine/AlgoEngine.h"
 
+#include "algo_engine/AlgoProduct.h"
+#include "algo_engine/BrokerFill.h"
+#include "algo_engine/DeploymentStateStore.h"
+#include "algo_engine/PaperBook.h"
+#include "algo_engine/StrategySnapshot.h"
+#include "algo_engine/UnansweredOrder.h"
 #include "algo_engine/fno/FnoExecution.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketSessions.h"
 #include "datahub/DataHub.h"
 #include "storage/sqlite/Database.h"
 #include "trading/AccountManager.h"
 #include "trading/ActionCenter.h"
 #include "trading/BrokerInterface.h"
 #include "trading/DataStreamManager.h"
+#include "trading/MarketDataRequests.h"
 #include "trading/OrderThreadPool.h"
+#include "trading/OrderValidator.h"
 #include "trading/PaperTrading.h"
+#include "trading/TradeSizing.h"
 #include "trading/UnifiedTrading.h"
+#include "trading/instruments/InstrumentService.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -19,10 +30,17 @@
 #include <QJsonDocument>
 #include <QMetaObject>
 #include <QPointer>
+#include <QRegularExpression>
+#include <QSemaphore>
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QUuid>
 #include <QtConcurrent>
+
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include <utility>
 
 namespace fincept::algo {
 
@@ -39,29 +57,16 @@ namespace {
 constexpr int kFillPollFirstDelayMs = 1000;
 constexpr int kFillPollIntervalMs = 2000;
 constexpr int kFillPollAttempts = 15; // ≈ 30 s
-
-enum class FillOutcome { Filled, Dead, Unconfirmed };
-
-struct FillCheck {
-    FillOutcome outcome = FillOutcome::Unconfirmed;
-    double filled_qty = 0;
-    double avg_price = 0;
-    double ordered_qty = 0;
-    QString detail = QStringLiteral("no status reported by the broker yet");
-};
-
-bool algo_status_is_filled(const QString& s) {
-    return s == "filled" || s == "complete" || s == "completed" || s == "executed" || s == "traded";
-}
-
-bool algo_status_is_dead(const QString& s) {
-    return s == "rejected" || s == "cancelled" || s == "canceled" || s == "expired" || s == "lapsed" ||
-           s == "cancelled_amo" || s == "failed";
-}
+// An order that was looked up before, or before a restart: its outcome is known at once or not yet.
+constexpr int kFillLookAgainAttempts = 3;
+// Readings of the order book for an order the broker never answered (UnansweredOrder.h).
+constexpr int kUnansweredPollMs = 4000;
+constexpr int64_t kUnansweredGiveUpMs = 60000;
 
 // BLOCKING (broker round-trips + sleeps): run on blocking_thread_pool() only.
 // Polls the account's order book until every id is terminal or the bound expires.
-QHash<QString, FillCheck> await_broker_fills(const QString& account_id, const QStringList& order_ids) {
+QHash<QString, FillCheck> await_broker_fills(const QString& account_id, const QStringList& order_ids,
+                                             int attempts = kFillPollAttempts) {
     QHash<QString, FillCheck> out;
     for (const auto& id : order_ids)
         out.insert(id, FillCheck{});
@@ -73,7 +78,7 @@ QHash<QString, FillCheck> await_broker_fills(const QString& account_id, const QS
     }
     const auto creds = fincept::trading::AccountManager::instance().load_credentials(account_id);
     QStringList open = order_ids;
-    for (int attempt = 0; attempt < kFillPollAttempts && !open.isEmpty(); ++attempt) {
+    for (int attempt = 0; attempt < attempts && !open.isEmpty(); ++attempt) {
         QThread::msleep(attempt == 0 ? kFillPollFirstDelayMs : kFillPollIntervalMs);
         const auto book = broker->get_orders(creds);
         if (!book.success || !book.data.has_value()) {
@@ -95,22 +100,23 @@ QHash<QString, FillCheck> await_broker_fills(const QString& account_id, const QS
                 fc.detail = QStringLiteral("order not found in the broker order book");
                 continue;
             }
-            const QString st = info->status.trimmed().toLower();
             fc.filled_qty = info->filled_qty;
             fc.avg_price = info->avg_price;
             fc.ordered_qty = info->quantity;
-            if (algo_status_is_filled(st)) {
+            if (order_status_filled(info->status)) {
                 if (fc.filled_qty <= 0)
                     fc.filled_qty = info->quantity; // brokers that report status but not filled_qty
                 fc.outcome = FillOutcome::Filled;
                 fc.detail = info->status;
                 open.removeAt(i);
-            } else if (algo_status_is_dead(st)) {
+            } else if (order_status_dead(info->status)) {
                 fc.outcome = FillOutcome::Dead;
                 fc.detail = info->message.isEmpty() ? info->status : info->status + QStringLiteral(": ") + info->message;
                 open.removeAt(i);
             } else {
                 fc.detail = QStringLiteral("still '%1' at the broker").arg(info->status);
+                if (fc.filled_qty > 0)
+                    fc.detail += QStringLiteral(", %1 of %2 filled so far").arg(fc.filled_qty).arg(fc.ordered_qty);
             }
         }
     }
@@ -127,7 +133,242 @@ QString algo_engine_order_source(const QString& deployment_id, const QString& re
            deployment_id;
 }
 
+// A LIVE deployment on an account that is in PAPER mode, without a paper venue of the broker's
+// own: the terminal's simulator would take the order, and the broker's order book, which
+// confirms the fills, would never know it.
+QString algo_engine_account_refusal(const QString& account_id) {
+    const auto account = fincept::trading::AccountManager::instance().get_account(account_id);
+    if (account.trading_mode != QLatin1String("paper") ||
+        fincept::trading::UnifiedTrading::instance().uses_native_paper(account_id))
+        return {};
+    return AlgoEngine::tr("the account is in PAPER mode, and this deployment is LIVE — nothing was sent. Switch the "
+                          "account to Live, or deploy the strategy in paper mode");
+}
+
+// Why no multi-leg basket may go to this account right now; empty = it may. Semi-Auto accounts
+// require approval for every live order, but a basket approved in the Action Center reports no
+// per-leg order ids: its fills could not be confirmed and it could fill partially. So it is
+// refused whole instead of being sent unapproved.
+QString algo_engine_basket_refusal(const QString& account_id) {
+    const auto& approvals = fincept::trading::ActionCenter::instance();
+    if (approvals.should_queue(account_id, QStringLiteral("basketorder")) ||
+        approvals.should_queue(account_id, QStringLiteral("placeorder")))
+        return QStringLiteral("account is in Semi-Auto (approval required) — multi-leg algo baskets are not sent; "
+                              "switch the account to Auto or deploy in paper");
+    return algo_engine_account_refusal(account_id);
+}
+
+// Why the user's limits for one order refuse `order`, which is to go out in parts; empty when they
+// do not. The hub asks about each part, and would let any quantity through that way.
+QString algo_engine_over_limit(const QString& account_id, const fincept::trading::UnifiedOrder& order) {
+    const auto gate = fincept::trading::OrderValidator::pre_trade_risk(account_id, order, /*broker_routed=*/true);
+    return gate.valid ? QString() : AlgoEngine::tr("Risk check failed: %1").arg(gate.errors.join(QStringLiteral("; ")));
+}
+
+// UnifiedTrading applies an approval mode that was switched on this very moment itself: the
+// order is then a request in the Action Center, not a refusal. Its id, or empty.
+QString algo_engine_approval_id(const QString& message) {
+    static const QRegularExpression queued(QStringLiteral("^Queued for approval \\(Semi-Auto\\) as (\\S+)"));
+    return queued.match(message).captured(1);
+}
+
+// Is a line of the broker's book the contract a deployment holds? Brokers spell a symbol their
+// own way ("RELIANCE-EQ", "NIFTY24MAR22000CE"), and some leave the exchange out.
+bool algo_engine_same_contract(const QString& broker_id, const book::Line& line, const book::Claim& claim) {
+    if (!line.demat) { // demat shares can be sold on either exchange
+        const auto* listed = fincept::core::market::venue_by_code(line.exchange);
+        const auto* wanted = fincept::core::market::venue_by_code(claim.exchange);
+        if (listed && wanted && listed != wanted && listed->country == QLatin1String("IN") &&
+            wanted->country == QLatin1String("IN"))
+            return false; // NSE and BSE positions are not netted with each other
+    }
+    if (fincept::trading::market_symbols_match(line.symbol, claim.symbol))
+        return true;
+    const auto& instruments = fincept::trading::InstrumentService::instance();
+    const auto theirs = instruments.to_brsymbol(claim.symbol, claim.exchange, broker_id);
+    if (theirs && fincept::trading::market_symbols_match(line.symbol, *theirs))
+        return true;
+    const auto ours = instruments.from_brsymbol(line.symbol, line.exchange, broker_id);
+    return ours && fincept::trading::market_symbols_match(*ours, claim.symbol);
+}
+
+// Is an order of the broker's book certainly about another contract than `signal`?
+bool algo_engine_other_contract(const QString& broker_id, bool india, const fincept::trading::BrokerOrderInfo& order,
+                                const AlgoOrderSignal& signal) {
+    const book::Line line{order.symbol, order.exchange, -1, 0, false};
+    const book::Claim claim{{}, signal.symbol, signal.exchange, -1, 0, false};
+    if (order.symbol.trimmed().isEmpty() || algo_engine_same_contract(broker_id, line, claim))
+        return false;
+    // Elsewhere the book repeats the symbol as it was sent. Indian brokers use names of their
+    // own (Paytm even the company's): there only a name the instrument list knows is another one.
+    const auto& instruments = fincept::trading::InstrumentService::instance();
+    return !india || instruments.from_brsymbol(order.symbol, order.exchange, broker_id).has_value() ||
+           instruments.resolve(order.symbol, broker_id, order.exchange).has_value();
+}
+
+// Orders this terminal has recorded a fill for. BLOCKING-free, any thread.
+QSet<QString> algo_engine_recorded_order_ids() {
+    QSet<QString> ids;
+    QSqlQuery q(fincept::Database::instance().connection());
+    if (!q.exec(QStringLiteral("SELECT broker_order_id FROM algo_trades WHERE broker_order_id <> '' "
+                               "AND created_at >= datetime('now', '-3 days')")))
+        LOG_WARN("AlgoEngine", logf("Recorded orders could not be read", {{"error", q.lastError().text()}}));
+    while (q.next())
+        for (const QString& id : orders_of_reference(q.value(0).toString()))
+            ids.insert(id);
+    return ids;
+}
+
+// What the broker's order book says about an order that got no answer.
+struct UnansweredCheck {
+    bool never_accepted = false; // certain: it is not there
+    QString detail;              // otherwise: why it may be
+};
+
+// BLOCKING (order book reads + sleeps): run on blocking_thread_pool() only.
+UnansweredCheck look_for_unanswered_order(const QString& account_id, const AlgoOrderSignal& signal, int64_t sent_ms) {
+    UnansweredCheck out;
+    out.detail = AlgoEngine::tr("the broker did not answer, and its order book could not be read");
+    auto* broker = fincept::trading::AccountManager::instance().broker_for(account_id);
+    if (!broker)
+        return out;
+    const auto creds = fincept::trading::AccountManager::instance().load_credentials(account_id);
+    const QString broker_id = fincept::trading::AccountManager::instance().get_account(account_id).broker_id;
+    const bool india = broker->profile().region == QLatin1String("IN");
+    const QSet<QString> recorded = algo_engine_recorded_order_ids();
+    const int64_t started = QDateTime::currentMSecsSinceEpoch();
+    int clean = 0;
+    for (;;) {
+        QThread::msleep(kUnansweredPollMs);
+        const int64_t now = QDateTime::currentMSecsSinceEpoch();
+        const auto orders = broker->get_orders(creds);
+        if (orders.success && orders.data.has_value()) {
+            const auto* found = unanswered::candidate(
+                *orders.data, signal.side, recorded, [&](const fincept::trading::BrokerOrderInfo& order) {
+                    return algo_engine_other_contract(broker_id, india, order, signal);
+                });
+            if (found) {
+                out.detail =
+                    AlgoEngine::tr("the broker did not answer, and its order book shows order %1 (%2 %3 %4, %5), "
+                                   "which may be this one")
+                        .arg(found->order_id, found->side.toUpper(), QString::number(found->quantity, 'g', 12),
+                             found->symbol, found->status);
+                return out;
+            }
+            ++clean;
+            if (unanswered::never_accepted(clean, now - sent_ms)) {
+                out.never_accepted = true;
+                return out;
+            }
+        } else {
+            clean = 0;
+            out.detail = AlgoEngine::tr("the broker did not answer, and its order book could not be read (%1)")
+                             .arg(orders.error.isEmpty() ? AlgoEngine::tr("no detail") : orders.error);
+        }
+        if (now - started > kUnansweredGiveUpMs)
+            return out;
+    }
+}
+
 } // namespace
+
+struct AlgoEngine::SentOrder {
+    fincept::trading::UnifiedOrderResponse answer; // to the last one that was sent
+    QStringList ids;                               // of what the broker took
+    double quantity = 0;                           // of these
+    bool stopped = false;                          // the user stopped the deployment before the next one
+};
+
+// Ends with the first order that is not accepted. BLOCKING (a round-trip per order): on
+// order_thread_pool().
+AlgoEngine::SentOrder AlgoEngine::send_order(const QString& account_id, const fincept::trading::UnifiedOrder& order,
+                                             const std::atomic<bool>& stopped) {
+    using fincept::trading::UnifiedTrading;
+    SentOrder sent;
+    const double most = UnifiedTrading::largest_order(order.symbol, order.exchange);
+    const auto pieces = fincept::trading::order_pieces(order.quantity, most);
+    if (pieces.size() > 1) {
+        if (const QString refusal = algo_engine_over_limit(account_id, order); !refusal.isEmpty()) {
+            sent.answer.message = refusal;
+            return sent;
+        }
+    }
+    for (const double quantity : pieces) {
+        // The order may have waited for its turn: the user's stop counts until the last moment.
+        if (stopped.load()) {
+            sent.stopped = true;
+            break;
+        }
+        fincept::trading::UnifiedOrder piece = order;
+        piece.quantity = quantity;
+        sent.answer = UnifiedTrading::instance().place_order(account_id, piece);
+        if (!sent.answer.success || sent.answer.order_id.trimmed().isEmpty())
+            break; // without its number nobody can say whether it fills
+        sent.ids << sent.answer.order_id;
+        sent.quantity += quantity;
+    }
+    return sent;
+}
+
+struct AlgoEngine::BookReading {
+    bool ok = false;
+    QString error;
+    QString broker_id;
+    QVector<book::Line> lines;
+    book::Rules rules;
+    int64_t read_ms = 0;
+};
+
+// BLOCKING (one or two broker round-trips): on a pool thread only.
+AlgoEngine::BookReading AlgoEngine::read_broker_book(const QString& account_id, bool with_holdings) {
+    using fincept::trading::AccountManager;
+    using fincept::trading::ProductType;
+    BookReading out;
+    out.read_ms = QDateTime::currentMSecsSinceEpoch();
+    const auto account = AccountManager::instance().get_account(account_id);
+    out.broker_id = account.broker_id;
+    auto* broker = AccountManager::instance().broker_for(account_id);
+    if (!broker) {
+        out.error = QStringLiteral("broker not available");
+        return out;
+    }
+    const auto creds = AccountManager::instance().load_credentials(account_id);
+    auto positions = broker->get_positions(creds);
+    if (!positions.success || !positions.data.has_value()) {
+        QThread::msleep(700); // once more: an exit may be waiting for this
+        positions = broker->get_positions(creds);
+    }
+    if (!positions.success || !positions.data.has_value()) {
+        out.error = positions.error.isEmpty() ? QStringLiteral("no detail") : positions.error;
+        return out;
+    }
+    const bool india = broker->profile().region == QLatin1String("IN");
+    out.rules.per_product = india;
+    out.rules.demat_apart = india;
+    out.rules.demat_products = {static_cast<int>(ProductType::Delivery), static_cast<int>(ProductType::MTF)};
+    for (const auto& p : *positions.data) {
+        if (!std::isfinite(p.quantity) || p.quantity == 0.0)
+            continue;
+        const double qty = std::abs(p.quantity);
+        out.lines.append({p.symbol, p.exchange,
+                          p.product_type.isEmpty() ? -1 : static_cast<int>(broker->product_from_wire(p.product_type)),
+                          fincept::trading::position_is_short(p.side, p.quantity) ? -qty : qty, false});
+    }
+    if (with_holdings && india) {
+        const auto holdings = broker->get_holdings(creds);
+        if (!holdings.success || !holdings.data.has_value()) {
+            out.error = QStringLiteral("holdings: %1")
+                            .arg(holdings.error.isEmpty() ? QStringLiteral("no detail") : holdings.error);
+            return out;
+        }
+        for (const auto& h : *holdings.data)
+            if (std::isfinite(h.quantity) && h.quantity > 0)
+                out.lines.append(
+                    {h.symbol, h.exchange, static_cast<int>(ProductType::Delivery), h.quantity, /*demat=*/true});
+    }
+    out.ok = true;
+    return out;
+}
 
 AlgoEngine& AlgoEngine::instance() {
     static AlgoEngine s;
@@ -156,54 +397,122 @@ AlgoEngine::AlgoEngine() {
     engine_thread_.setObjectName(QStringLiteral("AlgoEngineThread"));
     engine_thread_.start();
     moveToThread(&engine_thread_);
+
+    // While the application still stands: once it is gone no event reaches the engine thread.
+    if (auto* app = QCoreApplication::instance())
+        connect(app, &QCoreApplication::aboutToQuit, this, [this]() { save_and_halt(); }, Qt::DirectConnection);
 }
 
 AlgoEngine::~AlgoEngine() {
-    // Process exit: ask runners to stop but do NOT mark rows stopped in the DB -
-    // recover_orphaned() resumes deployments that were live at shutdown. (stop_all()
-    // marks rows stopped, which is the user's explicit STOP ALL.)
-    {
-        QMutexLocker lock(&mutex_);
-        for (auto* r : std::as_const(runners_)) {
-            r->request_stop();
-            QMetaObject::invokeMethod(r, &DeploymentRunner::stop, Qt::QueuedConnection);
-        }
-    }
+    save_and_halt();
     engine_thread_.quit();
     engine_thread_.wait(5000);
     delete fno_bridge_;
     fno_bridge_ = nullptr;
 }
 
-void AlgoEngine::start_deployment(const services::algo::AlgoDeployment& deployment,
-                                  const services::algo::AlgoStrategy& strategy) {
+void AlgoEngine::save_and_halt() {
+    QVector<DeploymentRunner*> runners;
+    {
+        QMutexLocker lock(&mutex_);
+        for (auto* r : std::as_const(runners_)) {
+            r->request_stop(); // nothing leaves any more, whatever the engine thread is doing
+            runners.append(r);
+        }
+    }
+    // The rows stay 'running': recover_orphaned() goes on with them at the next start. (Only
+    // the user's STOP / STOP ALL marks a row stopped.)
+    if (runners.isEmpty() || !QCoreApplication::instance() || !engine_thread_.isRunning())
+        return;
+    auto done = std::make_shared<QSemaphore>();
+    QMetaObject::invokeMethod(
+        this,
+        [this, done]() {
+            QVector<DeploymentRunner*> registered;
+            {
+                QMutexLocker lock(&mutex_);
+                for (auto* r : std::as_const(runners_))
+                    registered.append(r);
+            }
+            for (auto* r : std::as_const(registered))
+                r->shutdown();
+            done->release();
+        },
+        Qt::QueuedConnection);
+    // Every order and fill has been saved when it happened; this only adds the last few seconds.
+    if (!done->tryAcquire(1, 3000))
+        LOG_WARN("AlgoEngine", "The deployments did not save their last state in time; the previous one stands");
+}
+
+QHash<QString, AlgoLiveSnapshot> AlgoEngine::live_snapshots() const {
+    QMutexLocker lock(&mutex_);
+    return snapshots_;
+}
+
+bool AlgoEngine::start_deployment(const services::algo::AlgoDeployment& deployment,
+                                  const services::algo::AlgoStrategy& strategy, bool paused) {
     QMutexLocker lock(&mutex_);
     if (runners_.contains(deployment.id)) {
         lock.unlock(); // never emit under the (non-recursive) lock — a direct slot would deadlock
         emit error_occurred(deployment.id, QStringLiteral("Deployment already running"));
-        return;
+        return false;
     }
+    lock.unlock();
+
+    // Persist the row BEFORE the runner's queued start() (which UPDATEs status) and before the UI
+    // refreshes the Dashboard — both read/expect this row to exist. Without it the deployment would
+    // trade unseen, and be forgotten with the terminal closed.
+    if (!persist_deployment(deployment)) {
+        emit error_occurred(deployment.id, QStringLiteral("The deployment could not be saved, so it was not started."));
+        return false;
+    }
+    deployment_state::save_strategy(deployment.id, strategy);
+    lock.relock();
 
     auto* runner = new DeploymentRunner(deployment, strategy);
     runner->set_fno_bridge(fno_bridge_);
+    runner->set_start_paused(paused);
     runner->moveToThread(&engine_thread_);
 
     connect(runner, &DeploymentRunner::trade_executed, this, &AlgoEngine::trade_executed);
     connect(runner, &DeploymentRunner::metrics_updated, this, &AlgoEngine::metrics_updated);
     connect(runner, &DeploymentRunner::error_occurred, this, &AlgoEngine::error_occurred);
+    connect(runner, &DeploymentRunner::live_update, this, [this](const QString& id, const AlgoLiveSnapshot& snap) {
+        QMutexLocker lock(&mutex_);
+        if (runners_.contains(id))
+            snapshots_.insert(id, snap);
+    });
     connect(runner, &DeploymentRunner::live_update, this, &AlgoEngine::live_update);
     connect(runner, &DeploymentRunner::order_requested, this, &AlgoEngine::on_order_requested);
+    connect(runner, &DeploymentRunner::book_check_requested, this, &AlgoEngine::on_book_check_requested);
+    connect(runner, &DeploymentRunner::fill_check_requested, this, &AlgoEngine::on_fill_check_requested);
+    connect(runner, &DeploymentRunner::approval_check_requested, this, &AlgoEngine::on_approval_check_requested);
+    connect(runner, &DeploymentRunner::approval_withdrawn, this, &AlgoEngine::on_approval_withdrawn);
     connect(runner, &DeploymentRunner::status_changed, this, [this, runner](const QString& id, const QString& status) {
-        if (status == "stopped" || status == "error") {
+        if (status == "stopping") {
+            // Acknowledged: the watchdog has nothing to wait for. The runner stays until the
+            // live order on its way is settled.
+            QMutexLocker lock(&mutex_);
+            stopping_.remove(id);
+            if (runners_.value(id, nullptr) == runner)
+                settling_.insert(id);
+        } else if (status == "stopped") {
             QMutexLocker lock(&mutex_);
             // Compare by identity: a runner force-detached by verify_stop() is no
             // longer in the map, but it is still THIS object and must be deleted.
             const bool registered = runners_.value(id, nullptr) == runner;
-            if (registered)
+            if (registered) {
                 runners_.remove(id);
+                snapshots_.remove(id);
+                settling_.remove(id);
+            }
+            // (Detached or not: it has just written its last rows.)
+            const bool remove_rows = remove_when_stopped_.remove(id);
             stopping_.remove(id);
             lock.unlock(); // never emit under the (non-recursive) lock — a direct slot would deadlock
             runner->deleteLater();
+            if (remove_rows)
+                delete_deployment_rows(id);
             if (registered)
                 emit deployment_stopped(id);
         }
@@ -224,15 +533,12 @@ void AlgoEngine::start_deployment(const services::algo::AlgoDeployment& deployme
     runners_.insert(deployment.id, runner);
     lock.unlock();
 
-    // Persist the row BEFORE the runner's queued start() (which UPDATEs status) and
-    // before the UI refreshes the Dashboard — both read/expect this row to exist.
-    persist_deployment(deployment);
-
     QMetaObject::invokeMethod(runner, &DeploymentRunner::start, Qt::QueuedConnection);
     emit deployment_started(deployment.id);
     LOG_INFO(
         "AlgoEngine",
         QString("Started deployment %1 for strategy '%2' on %3").arg(deployment.id, strategy.name, deployment.symbol));
+    return true;
 }
 
 AlgoStopResult AlgoEngine::stop_deployment(const QString& deployment_id) {
@@ -245,12 +551,15 @@ AlgoStopResult AlgoEngine::stop_deployment_impl(const QString& deployment_id, co
 
     DeploymentRunner* runner = nullptr;
     bool already_stopping = false;
+    bool settling = false;
     {
         QMutexLocker lock(&mutex_);
         runner = runners_.value(deployment_id, nullptr);
         if (runner) {
             already_stopping = stopping_.contains(deployment_id);
-            stopping_.insert(deployment_id);
+            settling = settling_.contains(deployment_id);
+            if (!settling)
+                stopping_.insert(deployment_id);
             // 1) Kill flag first - effective immediately on the engine thread.
             runner->request_stop();
             res.runner_found = true;
@@ -289,6 +598,10 @@ AlgoStopResult AlgoEngine::stop_deployment_impl(const QString& deployment_id, co
         return res;
     }
 
+    if (settling) {
+        res.note = QStringLiteral("orders blocked; waiting for the outcome of the order on its way");
+        return res;
+    }
     if (already_stopping) {
         res.note = QStringLiteral("stop already in progress");
         return res;
@@ -330,6 +643,7 @@ bool AlgoEngine::mark_stopped_in_db(const QString& deployment_id, const QString&
 void AlgoEngine::verify_stop(const QString& deployment_id) {
     DeploymentRunner* runner = nullptr;
     services::algo::AlgoDeployment d;
+    bool to_be_removed = false;
     {
         QMutexLocker lock(&mutex_);
         if (!stopping_.contains(deployment_id))
@@ -344,8 +658,11 @@ void AlgoEngine::verify_stop(const QString& deployment_id) {
         // Dashboard and active_count() stop reporting it as running. It is deleted
         // when (if) its thread wakes up and finally runs stop().
         d = runner->deployment(); // copied under the lock: the object may be deleted later
+        to_be_removed = remove_when_stopped_.contains(deployment_id);
         runners_.remove(deployment_id);
+        snapshots_.remove(deployment_id);
         stopping_.remove(deployment_id);
+        settling_.remove(deployment_id);
     }
     // Cut its market data from this thread so no further ticks are queued to it.
     trading::DataStreamManager::instance().close_quote_feed(QStringLiteral("algo:") + deployment_id,
@@ -360,6 +677,8 @@ void AlgoEngine::verify_stop(const QString& deployment_id) {
     mark_stopped_in_db(deployment_id, msg);
     LOG_ERROR("AlgoEngine", QString("Deployment %1: %2").arg(deployment_id, msg));
     emit error_occurred(deployment_id, msg);
+    if (to_be_removed) // now, and once more should its thread ever wake up and write
+        delete_deployment_rows(deployment_id);
     emit deployment_stopped(deployment_id);
 }
 
@@ -419,7 +738,7 @@ void AlgoEngine::flatten_and_stop(const QString& deployment_id) {
     {
         QMutexLocker lock(&mutex_);
         runner = runners_.value(deployment_id, nullptr);
-        if (runner && stopping_.contains(deployment_id))
+        if (runner && (stopping_.contains(deployment_id) || settling_.contains(deployment_id)))
             runner = nullptr; // a stop is already in flight: just let it finish
     }
     if (!runner) {
@@ -472,6 +791,17 @@ QStringList AlgoEngine::active_deployment_ids() const {
     return runners_.keys();
 }
 
+QStringList AlgoEngine::live_names() const {
+    QMutexLocker lock(&mutex_);
+    QStringList names;
+    for (const DeploymentRunner* runner : runners_) {
+        if (runner->deployment().is_live())
+            names << runner->deployment().strategy_name + QStringLiteral(" · ") + runner->deployment().symbol;
+    }
+    names.sort();
+    return names;
+}
+
 AlgoMetrics AlgoEngine::metrics(const QString& deployment_id) const {
     QMutexLocker lock(&mutex_);
     auto* runner = runners_.value(deployment_id, nullptr);
@@ -515,22 +845,214 @@ void AlgoEngine::on_approval_rejected(const QString& pending_id, const QString& 
         return;
     LOG_WARN("AlgoEngine",
              QString("Deployment %1: queued order %2 rejected: %3").arg(dep_id, pending_id, reason));
+    if (reason.startsWith(QLatin1String("Execution failed: ")) && unanswered::no_answer(reason)) {
+        // Approved and sent, but the broker never said what became of it: that is no refusal.
+        runner->on_approval_resolved(pending_id, true, QString(), QString());
+        runner->on_order_unanswered(reason);
+        find_unanswered_order(dep_id);
+        return;
+    }
     runner->on_approval_resolved(pending_id, false, QString(), reason);
+}
+
+DeploymentRunner* AlgoEngine::runner_for(const QString& deployment_id) const {
+    QMutexLocker lock(&mutex_);
+    return runners_.value(deployment_id, nullptr);
+}
+
+void AlgoEngine::on_approval_check_requested(const QString& deployment_id, const QString& approval_id) {
+    {
+        // From here on an answer of the user is routed to the deployment again.
+        QMutexLocker lock(&mutex_);
+        approvals_.insert(approval_id, deployment_id);
+    }
+    auto* app = QCoreApplication::instance();
+    if (!app)
+        return;
+    QPointer<AlgoEngine> self = this;
+    QMetaObject::invokeMethod(
+        app,
+        [self, deployment_id, approval_id]() {
+            const auto order = fincept::trading::ActionCenter::instance().get_order(approval_id);
+            const QString status = order ? order->status : QString();
+            const QString order_id = order ? order->broker_order_id : QString();
+            const QString reason = !order                              ? tr("the approval request no longer exists")
+                                   : order->rejection_reason.isEmpty() ? tr("rejected in the Action Center")
+                                                                       : order->rejection_reason;
+            if (!self || status == QLatin1String("pending"))
+                return; // still waiting: the answer comes as for any other request
+            QMetaObject::invokeMethod(
+                self,
+                [self, deployment_id, approval_id, status, order_id, reason]() {
+                    if (!self)
+                        return;
+                    if (status == QLatin1String("approved")) {
+                        self->on_approval_approved(approval_id, order_id);
+                    } else if (status == QLatin1String("approving")) {
+                        // Being sent this moment, and the answer follows - or the terminal closed
+                        // in the middle of it, and none ever comes. Nothing may be sent until then.
+                        if (auto* runner = self->runner_for(deployment_id))
+                            runner->on_order_unconfirmed(
+                                QString(), tr("it was approved, and the terminal closed while it was being sent"));
+                    } else {
+                        self->on_approval_rejected(approval_id, reason);
+                    }
+                },
+                Qt::QueuedConnection);
+        },
+        Qt::QueuedConnection);
+}
+
+void AlgoEngine::on_approval_withdrawn(const QString& approval_id, const QString& reason) {
+    auto* app = QCoreApplication::instance();
+    if (!app)
+        return;
+    QPointer<AlgoEngine> self = this;
+    QMetaObject::invokeMethod(
+        app,
+        [self, approval_id, reason]() {
+            auto& center = fincept::trading::ActionCenter::instance();
+            if (center.get_order(approval_id)) {
+                // Answers with order_rejected - unless the user was faster: then the order is on
+                // its way, and its fill is recorded like any other.
+                center.reject_order(approval_id, reason);
+            } else if (self) {
+                QMetaObject::invokeMethod(
+                    self,
+                    [self, approval_id, reason]() {
+                        if (self)
+                            self->on_approval_rejected(approval_id, reason);
+                    },
+                    Qt::QueuedConnection);
+            }
+        },
+        Qt::QueuedConnection);
+}
+
+// ── The broker's book ───────────────────────────────────────────────────────
+
+bool AlgoEngine::account_holds_delivery(const QString& account_id) const {
+    using fincept::trading::ProductType;
+    QMutexLocker lock(&mutex_);
+    for (const auto* r : std::as_const(runners_)) {
+        if (r->deployment().broker_account_id != account_id)
+            continue;
+        const auto claims = r->claims();
+        if (std::any_of(claims.cbegin(), claims.cend(), [](const book::Claim& c) {
+                return c.product == static_cast<int>(ProductType::Delivery) ||
+                       c.product == static_cast<int>(ProductType::MTF);
+            }))
+            return true;
+    }
+    return false;
+}
+
+book::Verdict AlgoEngine::compare_with_book(const DeploymentRunner& runner, const BookReading& reading) const {
+    book::Verdict verdict;
+    if (reading.ok) {
+        QVector<book::Claim> others;
+        {
+            QMutexLocker lock(&mutex_);
+            for (const auto* r : std::as_const(runners_))
+                if (r != &runner && r->deployment().broker_account_id == runner.deployment().broker_account_id)
+                    others += r->claims();
+        }
+        verdict = book::check(runner.claims(), others, reading.lines, reading.rules,
+                              [&reading](const book::Line& line, const book::Claim& claim) {
+                                  return algo_engine_same_contract(reading.broker_id, line, claim);
+                              });
+    } else {
+        verdict.error = reading.error;
+    }
+    verdict.read_ms = reading.read_ms;
+    return verdict;
+}
+
+QVector<book::Claim> AlgoEngine::paper_claims_beside(const DeploymentRunner& runner,
+                                                     const QString& portfolio_id) const {
+    QVector<DeploymentRunner*> others;
+    {
+        QMutexLocker lock(&mutex_);
+        for (auto* r : std::as_const(runners_))
+            if (r != &runner)
+                others.append(r);
+    }
+    QVector<book::Claim> claims;
+    for (const auto* r : std::as_const(others))
+        if (const auto claim = r->paper_claim(portfolio_id))
+            claims.append(*claim);
+    return claims;
+}
+
+void AlgoEngine::on_book_check_requested(const QString& deployment_id) {
+    const auto* asking = runner_for(deployment_id);
+    if (!asking)
+        return;
+    const QString account_id = asking->deployment().broker_account_id;
+    if (book_reads_.contains(account_id))
+        return; // the reading on its way is compared with this deployment as well
+    book_reads_.insert(account_id);
+    const bool holdings = account_holds_delivery(account_id);
+    QPointer<AlgoEngine> self = this;
+    (void)QtConcurrent::run(&fincept::trading::blocking_thread_pool(), [self, account_id, holdings]() {
+        const BookReading reading = read_broker_book(account_id, holdings);
+        if (!self)
+            return;
+        QMetaObject::invokeMethod(
+            self,
+            [self, account_id, reading]() {
+                if (!self)
+                    return;
+                self->book_reads_.remove(account_id);
+                QVector<DeploymentRunner*> live;
+                {
+                    QMutexLocker lock(&self->mutex_);
+                    for (auto* r : std::as_const(self->runners_))
+                        if (r->deployment().is_live() && r->deployment().broker_account_id == account_id)
+                            live.append(r);
+                }
+                for (auto* r : std::as_const(live))
+                    r->on_book_checked(self->compare_with_book(*r, reading));
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void AlgoEngine::with_verified_exit(const QString& deployment_id, const QString& account_id,
+                                    std::function<void()> send) {
+    const bool holdings = account_holds_delivery(account_id);
+    QPointer<AlgoEngine> self = this;
+    (void)QtConcurrent::run(&fincept::trading::order_thread_pool(),
+                            [self, deployment_id, account_id, holdings, send]() {
+                                const BookReading reading = read_broker_book(account_id, holdings);
+                                if (!self)
+                                    return;
+                                QMetaObject::invokeMethod(
+                                    self,
+                                    [self, deployment_id, reading, send]() {
+                                        auto* runner = self ? self->runner_for(deployment_id) : nullptr;
+                                        if (!runner)
+                                            return;
+                                        if (runner->stop_requested())
+                                            runner->on_order_not_sent(tr("the deployment is being stopped"));
+                                        else if (runner->on_exit_book(self->compare_with_book(*runner, reading)))
+                                            send();
+                                    },
+                                    Qt::QueuedConnection);
+                            });
 }
 
 void AlgoEngine::execute_order(const AlgoOrderSignal& signal) {
     // Last gate before any order leaves the engine: a deployment being stopped (or
     // already gone) places nothing, even if its signal was emitted a moment before
     // the kill flag was set.
-    {
-        QMutexLocker lock(&mutex_);
-        auto* r = runners_.value(signal.deployment_id, nullptr);
-        if (!r || r->stop_requested()) {
-            lock.unlock();
-            LOG_WARN("AlgoEngine", QString("Deployment %1: %2 order DROPPED - deployment is stopping/stopped")
-                                       .arg(signal.deployment_id, signal.reason));
-            return;
-        }
+    auto* runner = runner_for(signal.deployment_id);
+    if (!runner || runner->stop_requested()) {
+        LOG_WARN("AlgoEngine", QString("Deployment %1: %2 order DROPPED - deployment is stopping/stopped")
+                                   .arg(signal.deployment_id, signal.reason));
+        if (runner)
+            runner->on_order_not_sent(tr("the deployment is being stopped"));
+        return;
     }
     // Multi-leg F&O basket → dedicated path (paper portfolio / live broker basket).
     if (!signal.legs.isEmpty()) {
@@ -586,41 +1108,58 @@ void AlgoEngine::execute_order(const AlgoOrderSignal& signal) {
         return;
     }
 
+    // ── Live ────────────────────────────────────────────────────────────────────
+    const QString account_id = signal.account_id;
+    const auto product = algo_order_product(signal.product_type);
+    // Cover / bracket (or an unknown) product needs stop/target legs the engine does not
+    // send; it used to go out silently as a plain intraday (MIS) order — not what the user
+    // deployed. Refuse it instead.
+    const QString refusal =
+        product
+            ? algo_engine_account_refusal(account_id)
+            : QStringLiteral("product type '%1' is not supported for algo orders (use Intraday, Delivery, Margin or "
+                             "MTF) — order NOT sent")
+                  .arg(signal.product_type);
+    if (!refusal.isEmpty()) {
+        LOG_ERROR("AlgoEngine", QString("Deployment %1: %2").arg(dep_id, refusal));
+        runner->on_order_rejected(QString(), refusal);
+        return;
+    }
+
     fincept::trading::UnifiedOrder order;
     order.symbol = signal.symbol;
     order.exchange = signal.exchange;
     order.side = (signal.side == "BUY") ? trading::OrderSide::Buy : trading::OrderSide::Sell;
     order.order_type = trading::OrderType::Market;
     order.quantity = signal.quantity;
+    order.product_type = *product;
     // Provenance + the approval rule (OrderApprovalRule.h): algo:<id> for an entry,
-    // algo_exit:<id> for an exit / stop-loss / flatten. The Semi-Auto gate below still
-    // queues every live order of the deployment, exits included, as before.
+    // algo_exit:<id> for an exit / stop-loss / flatten. The Semi-Auto gate of
+    // send_live_order() still queues every live order of the deployment, exits included.
     order.source = algo_engine_order_source(dep_id, signal.reason);
-    const QString account_id = signal.account_id;
-    if (signal.product_type == "CNC" || signal.product_type == "delivery")
-        order.product_type = trading::ProductType::Delivery;
-    else if (signal.product_type == "NRML" || signal.product_type == "margin")
-        order.product_type = trading::ProductType::Margin;
-    else if (signal.product_type == "mtf" || signal.product_type == "MTF")
-        order.product_type = trading::ProductType::MTF;
-    else if (signal.product_type.isEmpty() || signal.product_type == "intraday" || signal.product_type == "MIS")
-        order.product_type = trading::ProductType::Intraday;
-    else {
-        // Cover / bracket (or an unknown) product needs stop/target legs the engine
-        // does not send; it used to go out silently as a plain intraday (MIS) order —
-        // not what the user deployed. Refuse it instead.
-        const QString why = QStringLiteral("product type '%1' is not supported for algo orders (use Intraday, "
-                                           "Delivery, Margin or MTF) — order NOT sent")
-                                .arg(signal.product_type);
-        LOG_ERROR("AlgoEngine", QString("Deployment %1: %2").arg(dep_id, why));
-        QMutexLocker lock(&mutex_);
-        auto* runner = runners_.value(dep_id, nullptr);
-        lock.unlock();
-        if (runner)
-            runner->on_order_rejected(QString(), why);
+
+    if (signal.reason == QLatin1String("entry_signal")) {
+        send_live_order(dep_id, account_id, order);
         return;
     }
+    with_verified_exit(dep_id, account_id, [self, dep_id, account_id, order]() {
+        if (self)
+            self->send_live_order(dep_id, account_id, order);
+    });
+}
 
+void AlgoEngine::send_live_order(const QString& dep_id, const QString& account_id,
+                                 const fincept::trading::UnifiedOrder& order) {
+    auto* sender = runner_for(dep_id);
+    if (!sender)
+        return;
+    // Asked at the last moment: an exit has waited for the broker's positions, and the user may
+    // have switched the account meanwhile.
+    if (const QString refusal = algo_engine_account_refusal(account_id); !refusal.isEmpty()) {
+        LOG_ERROR("AlgoEngine", QString("Deployment %1: %2").arg(dep_id, refusal));
+        sender->on_order_rejected(QString(), refusal);
+        return;
+    }
     // ── Semi-Auto approval gate ─────────────────────────────────────────────────
     // Every other live-order path opts into this (MCP live tools, workflow order
     // nodes, the equity screen, basket/broadcast dialogs). Without it an account
@@ -628,71 +1167,161 @@ void AlgoEngine::execute_order(const AlgoOrderSignal& signal) {
     // unattended orders on it. Mirrors mcp/tools/LiveTradingTools.cpp and
     // services/workflow/adapters/ServiceBridges.cpp: queue, don't send.
     if (fincept::trading::ActionCenter::instance().should_queue(account_id, QStringLiteral("placeorder"))) {
+        // An approved order goes out as it is, so it must not be larger than the exchange takes in
+        // one. An exit asks again for the rest once this part of it has filled.
+        fincept::trading::UnifiedOrder request = order;
+        const double most = fincept::trading::UnifiedTrading::largest_order(order.symbol, order.exchange);
+        if (most > 0 && order.quantity > most) {
+            if (order.source.startsWith(QLatin1String("algo:"))) {
+                sender->on_order_rejected(QString(),
+                                          tr("%1 takes at most %2 of %3 in one order, and an order that waits "
+                                             "for your approval cannot be split. Deploy a smaller quantity, "
+                                             "or switch the account to Auto.")
+                                              .arg(order.exchange, QString::number(most, 'g', 12), order.symbol));
+                return;
+            }
+            request.quantity = most;
+        }
         const QString pending_id = fincept::trading::ActionCenter::instance().queue_order(
-            account_id, QStringLiteral("placeorder"),
-            fincept::trading::ActionCenter::serialize_unified_order(order));
-
-        QMutexLocker lock(&mutex_);
-        auto* runner = runners_.value(dep_id, nullptr);
+            account_id, QStringLiteral("placeorder"), fincept::trading::ActionCenter::serialize_unified_order(request));
         if (pending_id.isEmpty()) {
-            lock.unlock();
             LOG_ERROR("AlgoEngine",
                       QString("Deployment %1: Semi-Auto queue failed — order dropped (NOT sent)").arg(dep_id));
-            if (runner)
-                runner->on_order_rejected(QString(), QStringLiteral("Semi-Auto: failed to queue for approval"));
+            sender->on_order_rejected(QString(), QStringLiteral("Semi-Auto: failed to queue for approval"));
             emit error_occurred(dep_id, QStringLiteral("Order could not be queued for approval"));
             return;
         }
-        approvals_.insert(pending_id, dep_id);
-        lock.unlock();
-        // Keeps the runner's in-flight guard held until the user acts, so the
-        // deployment cannot stack one approval request per tick.
-        if (runner)
-            runner->on_order_queued_for_approval(pending_id);
-        LOG_WARN("AlgoEngine", QString("Deployment %1: account %2 is in Semi-Auto — order queued for approval (%3)")
-                                   .arg(dep_id, account_id, pending_id));
+        sender->on_order_size(request.quantity);
+        order_queued_for_approval(dep_id, account_id, pending_id);
         return;
     }
 
     // Dedicated order executor (never starved by sleeping jobs on the global pool).
-    (void)QtConcurrent::run(&fincept::trading::order_thread_pool(), [self, dep_id, account_id, order]() {
-        auto response = fincept::trading::UnifiedTrading::instance().place_order(account_id, order);
+    QPointer<AlgoEngine> self = this;
+    (void)QtConcurrent::run(&fincept::trading::order_thread_pool(),
+                            [self, dep_id, account_id, order, stopped = sender->stop_flag()]() {
+                                const SentOrder sent = send_order(account_id, order, *stopped);
+                                if (!self)
+                                    return;
+                                QMetaObject::invokeMethod(
+                                    self,
+                                    [self, dep_id, account_id, asked = order.quantity, sent]() {
+                                        if (self)
+                                            self->on_order_sent(dep_id, account_id, asked, sent);
+                                    },
+                                    Qt::QueuedConnection);
+                            });
+}
 
+void AlgoEngine::on_order_sent(const QString& deployment_id, const QString& account_id, double asked,
+                               const SentOrder& sent) {
+    auto* runner = runner_for(deployment_id);
+    if (!runner)
+        return;
+    const QString& message = sent.answer.message;
+    const QString approval_id = algo_engine_approval_id(message);
+    if (!sent.ids.isEmpty()) {
+        // ACCEPTED, not filled: keep it in flight and confirm the fill (status + average price +
+        // filled qty) from the order book.
+        const QString reference = order_reference(sent.ids);
+        if (sent.quantity >= asked - 1e-9) {
+            runner->on_order_accepted(reference, sent.ids.size() == 1
+                                                     ? message
+                                                     : tr("sent as %1 orders, one would have been too large for the "
+                                                          "exchange")
+                                                           .arg(sent.ids.size()));
+        } else {
+            const QString why =
+                sent.stopped          ? tr("The deployment was stopped before the rest was sent.")
+                : sent.answer.success ? tr("The broker gave no number for the next order: look for it in its order "
+                                           "book, this deployment does not count it.")
+                : unanswered::no_answer(message)
+                    ? tr("The broker did not answer the next order (%1): look for it in its order book, this "
+                         "deployment does not count it.")
+                          .arg(message)
+                    : tr("The next order was refused: %1").arg(message);
+            runner->on_order_sent_in_part(
+                reference, sent.quantity,
+                tr("Only %1 of %2 went out. %3")
+                    .arg(QString::number(sent.quantity, 'g', 12), QString::number(asked, 'g', 12), why));
+            if (!approval_id.isEmpty()) // its fill would belong to nobody
+                on_approval_withdrawn(approval_id, tr("part of an order that has gone out without it"));
+        }
+        confirm_fill(deployment_id, account_id, reference);
+    } else if (sent.stopped) {
+        runner->on_order_not_sent(tr("the deployment was stopped first"));
+    } else if (sent.answer.success) {
+        runner->on_order_accepted(QString(), message);
+        confirm_fill(deployment_id, account_id, QString()); // says that there is nothing to ask for
+    } else if (!approval_id.isEmpty()) {
+        order_queued_for_approval(deployment_id, account_id, approval_id);
+    } else if (unanswered::no_answer(message)) {
+        // Neither accepted nor refused as far as we know. Taken for a refusal, the next signal
+        // would buy a second time.
+        runner->on_order_unanswered(message);
+        find_unanswered_order(deployment_id);
+    } else {
+        runner->on_order_rejected(sent.answer.order_id, message);
+    }
+}
+
+void AlgoEngine::order_queued_for_approval(const QString& deployment_id, const QString& account_id,
+                                           const QString& approval_id) {
+    {
+        QMutexLocker lock(&mutex_);
+        approvals_.insert(approval_id, deployment_id);
+    }
+    // Keeps the runner's in-flight guard held until the user acts, so the
+    // deployment cannot stack one approval request per tick.
+    if (auto* runner = runner_for(deployment_id))
+        runner->on_order_queued_for_approval(approval_id);
+    LOG_WARN("AlgoEngine", QString("Deployment %1: account %2 is in Semi-Auto — order queued for approval (%3)")
+                               .arg(deployment_id, account_id, approval_id));
+}
+
+void AlgoEngine::on_fill_check_requested(const QString& deployment_id, const QString& broker_order_id) {
+    const auto* runner = runner_for(deployment_id);
+    if (!runner)
+        return;
+    if (broker_order_id.isEmpty())
+        find_unanswered_order(deployment_id);
+    else
+        confirm_fill(deployment_id, runner->deployment().broker_account_id, broker_order_id, kFillLookAgainAttempts);
+}
+
+void AlgoEngine::find_unanswered_order(const QString& deployment_id) {
+    const auto* asking = runner_for(deployment_id);
+    const auto order = asking ? asking->in_flight() : std::nullopt;
+    if (!order)
+        return;
+    QPointer<AlgoEngine> self = this;
+    (void)QtConcurrent::run(&fincept::trading::blocking_thread_pool(), [self, deployment_id, signal = order->signal,
+                                                                        sent_ms = order->submitted_ms]() {
+        const UnansweredCheck found = look_for_unanswered_order(signal.account_id, signal, sent_ms);
         if (!self)
             return;
         QMetaObject::invokeMethod(
             self,
-            [self, dep_id, account_id, response]() {
-                if (!self)
-                    return;
-                QMutexLocker lock(&self->mutex_);
-                auto* runner = self->runners_.value(dep_id, nullptr);
-                if (!runner)
-                    return;
-                lock.unlock();
-
-                if (response.success) {
-                    // ACCEPTED, not filled: keep it in flight and confirm the fill
-                    // (status + average price + filled qty) from the order book.
-                    runner->on_order_accepted(response.order_id);
-                    self->confirm_fill(dep_id, account_id, response.order_id);
-                } else {
-                    runner->on_order_rejected(response.order_id, response.message);
-                }
+            [self, deployment_id, sent_ms, found]() {
+                auto* runner = self ? self->runner_for(deployment_id) : nullptr;
+                const auto now_in_flight = runner ? runner->in_flight() : std::nullopt;
+                if (!now_in_flight || now_in_flight->submitted_ms != sent_ms)
+                    return; // settled in another way meanwhile
+                if (found.never_accepted)
+                    runner->on_order_rejected(QString(), tr("the broker did not answer, and its order book does not "
+                                                            "show the order: it never arrived"));
+                else
+                    runner->on_order_unconfirmed(QString(), found.detail);
             },
             Qt::QueuedConnection);
     });
 }
 
-void AlgoEngine::confirm_fill(const QString& deployment_id, const QString& account_id,
-                              const QString& broker_order_id) {
+void AlgoEngine::confirm_fill(const QString& deployment_id, const QString& account_id, const QString& broker_order_id,
+                              int attempts) {
     QPointer<AlgoEngine> self = this;
     auto deliver = [self, deployment_id, broker_order_id](const FillCheck& fc) {
-        if (!self)
-            return;
-        QMutexLocker lock(&self->mutex_);
-        auto* runner = self->runners_.value(deployment_id, nullptr);
-        lock.unlock();
+        auto* runner = self ? self->runner_for(deployment_id) : nullptr;
         if (!runner) {
             LOG_WARN("AlgoEngine", QString("Deployment %1: fill check for order %2 finished after the runner was "
                                            "removed (%3) — verify the position at the broker")
@@ -700,28 +1329,29 @@ void AlgoEngine::confirm_fill(const QString& deployment_id, const QString& accou
             return;
         }
         switch (fc.outcome) {
-        case FillOutcome::Filled:
-            runner->on_order_filled(broker_order_id, fc.avg_price, fc.filled_qty);
-            break;
-        case FillOutcome::Dead:
-            if (fc.filled_qty > 0) {
-                // Partly filled, remainder rejected/cancelled: the filled part is real.
-                LOG_WARN("AlgoEngine", QString("Deployment %1: order %2 partly filled (%3) then %4")
-                                           .arg(deployment_id, broker_order_id)
-                                           .arg(fc.filled_qty)
-                                           .arg(fc.detail));
+            case FillOutcome::Filled:
                 runner->on_order_filled(broker_order_id, fc.avg_price, fc.filled_qty);
-            } else {
-                runner->on_order_rejected(broker_order_id, fc.detail);
-            }
-            break;
-        case FillOutcome::Unconfirmed:
-            runner->on_order_unconfirmed(broker_order_id, fc.detail);
-            break;
+                break;
+            case FillOutcome::Dead:
+                if (fc.filled_qty > 0) {
+                    // Partly filled, remainder rejected/cancelled: the filled part is real.
+                    LOG_WARN("AlgoEngine", QString("Deployment %1: order %2 partly filled (%3) then %4")
+                                               .arg(deployment_id, broker_order_id)
+                                               .arg(fc.filled_qty)
+                                               .arg(fc.detail));
+                    runner->on_order_filled(broker_order_id, fc.avg_price, fc.filled_qty);
+                } else {
+                    runner->on_order_rejected(broker_order_id, fc.detail);
+                }
+                break;
+            case FillOutcome::Unconfirmed:
+                runner->on_order_unconfirmed(broker_order_id, fc.detail);
+                break;
         }
     };
 
-    if (broker_order_id.trimmed().isEmpty()) {
+    const QStringList ids = orders_of_reference(broker_order_id);
+    if (ids.isEmpty()) {
         FillCheck fc;
         fc.detail = QStringLiteral("the broker accepted the order but returned no order id, so its fill cannot be "
                                    "verified");
@@ -729,9 +1359,14 @@ void AlgoEngine::confirm_fill(const QString& deployment_id, const QString& accou
         return;
     }
 
-    (void)QtConcurrent::run(&fincept::trading::blocking_thread_pool(), [self, account_id, broker_order_id, deliver]() {
-        const auto checks = await_broker_fills(account_id, QStringList{broker_order_id});
-        const FillCheck fc = checks.value(broker_order_id);
+    if (attempts <= 0)
+        attempts = kFillPollAttempts;
+    (void)QtConcurrent::run(&fincept::trading::blocking_thread_pool(), [self, account_id, ids, attempts, deliver]() {
+        const auto checks = await_broker_fills(account_id, ids, attempts);
+        QVector<FillCheck> parts;
+        for (const QString& id : ids)
+            parts.append(checks.value(id));
+        const FillCheck fc = combined_fill(parts);
         if (!self)
             return;
         QMetaObject::invokeMethod(self, [deliver, fc]() { deliver(fc); }, Qt::QueuedConnection);
@@ -740,7 +1375,7 @@ void AlgoEngine::confirm_fill(const QString& deployment_id, const QString& accou
 
 QString AlgoEngine::resolve_paper_portfolio_id(const AlgoOrderSignal& signal) {
     // 1) Explicit portfolio stamped on the signal from the deployment.
-    if (!signal.paper_portfolio_id.isEmpty())
+    if (!signal.paper_portfolio_id.isEmpty() && signal.paper_portfolio_id != paper_book::of_account())
         return signal.paper_portfolio_id;
 
     // 2) The deployment account's linked paper portfolio.
@@ -760,6 +1395,15 @@ QString AlgoEngine::resolve_paper_portfolio_id(const AlgoOrderSignal& signal) {
     return created.id;
 }
 
+void AlgoEngine::reject_basket(const QString& deployment_id, int leg_count, const QString& why) {
+    LOG_ERROR("AlgoEngine", QString("Deployment %1: basket NOT sent: %2").arg(deployment_id, why));
+    // The runner waits for one answer per leg: a basket that goes nowhere must say so for each.
+    if (auto* runner = runner_for(deployment_id))
+        for (int i = 0; i < leg_count; ++i)
+            runner->on_leg_rejected(i, why);
+    emit error_occurred(deployment_id, tr("F&O basket not sent: %1").arg(why));
+}
+
 void AlgoEngine::execute_basket(const AlgoOrderSignal& signal) {
     QPointer<AlgoEngine> self = this;
     const QString dep_id = signal.deployment_id;
@@ -771,9 +1415,15 @@ void AlgoEngine::execute_basket(const AlgoOrderSignal& signal) {
     // call place_basket_orders here (it routes by ACCOUNT mode and could fire real
     // orders on a live data account).
     if (signal.mode != QStringLiteral("live")) {
-        const QString portfolio_id = resolve_paper_portfolio_id(signal);
+        QString portfolio_id;
+        QString no_portfolio = tr("there is no paper portfolio to book it in");
+        try {
+            portfolio_id = resolve_paper_portfolio_id(signal);
+        } catch (const std::exception& e) {
+            no_portfolio = tr("its paper portfolio could not be created (%1)").arg(QString::fromUtf8(e.what()));
+        }
         if (portfolio_id.isEmpty()) {
-            LOG_ERROR("AlgoEngine", QString("Deployment %1: PAPER basket: no portfolio").arg(dep_id));
+            reject_basket(dep_id, static_cast<int>(legs.size()), no_portfolio);
             return;
         }
         // Paper audit provenance: algo:<id> for an entry basket, algo_exit:<id> for an exit.
@@ -781,13 +1431,13 @@ void AlgoEngine::execute_basket(const AlgoOrderSignal& signal) {
         QMetaObject::invokeMethod(
             this,
             [self, dep_id, legs, portfolio_id, leg_source]() {
-                if (!self)
-                    return;
-                QMutexLocker lock(&self->mutex_);
-                auto* runner = self->runners_.value(dep_id, nullptr);
+                auto* runner = self ? self->runner_for(dep_id) : nullptr;
                 if (!runner)
                     return;
-                lock.unlock();
+                if (runner->stop_requested()) {
+                    runner->on_order_not_sent(tr("the deployment is being stopped"));
+                    return;
+                }
 
                 // Place each leg; immediate fill at the leg's reference price. If any
                 // leg fails, reverse the already-placed legs (reduce-only) and reject
@@ -858,56 +1508,71 @@ void AlgoEngine::execute_basket(const AlgoOrderSignal& signal) {
     const QString account_id = signal.account_id;
     const bool is_entry = (signal.reason == QLatin1String("entry_signal"));
 
-    // Semi-Auto accounts require approval for every live order. A basket approved
-    // in the Action Center reports no per-leg order ids, so its fills could not be
-    // confirmed and it could fill partially: refuse it whole instead of sending it
-    // unapproved (this path used to bypass the approval queue entirely).
-    if (fincept::trading::ActionCenter::instance().should_queue(account_id, QStringLiteral("basketorder")) ||
-        fincept::trading::ActionCenter::instance().should_queue(account_id, QStringLiteral("placeorder"))) {
-        const QString why = QStringLiteral("account is in Semi-Auto (approval required) — multi-leg algo baskets are "
-                                           "not sent; switch the account to Auto or deploy in paper");
-        QMutexLocker lock(&mutex_);
-        auto* runner = runners_.value(dep_id, nullptr);
-        lock.unlock();
-        LOG_WARN("AlgoEngine", QString("Deployment %1: LIVE basket NOT sent: %2").arg(dep_id, why));
-        if (runner)
-            for (int i = 0; i < legs.size(); ++i)
-                runner->on_leg_rejected(i, why);
-        emit error_occurred(dep_id, QStringLiteral("F&O basket not sent: ") + why);
+    if (const QString refusal = algo_engine_basket_refusal(account_id); !refusal.isEmpty()) {
+        reject_basket(dep_id, static_cast<int>(legs.size()), refusal);
         return;
     }
 
-    fincept::trading::BasketOrderRequest basket = fincept::algo::fno::build_basket_request(legs, signal.product_type);
+    fno::LegBasket basket = fno::build_basket_request(legs, signal.product_type, [](const QString& symbol) {
+        return fincept::trading::UnifiedTrading::largest_order(symbol, algo_basket_exchange());
+    });
     // Provenance + the approval rule (OrderApprovalRule.h): algo:<id> for an entry basket,
     // algo_exit:<id> for an exit basket (a basket leg is never verified reduce-only by the
     // gate, so it is treated like algo:<id> — and Semi-Auto never reaches here, see above).
     const QString leg_source = algo_engine_order_source(dep_id, signal.reason);
-    for (auto& leg : basket.orders)
-        leg.source = leg_source;
+    for (auto& order : basket.request.orders)
+        order.source = leg_source;
 
-    fincept::trading::UnifiedTrading::instance().place_basket_orders(
-        account_id, basket, [self, dep_id, legs, account_id, is_entry](const fincept::trading::BasketOrderResult& res) {
-            if (!self)
-                return;
-            QMetaObject::invokeMethod(
-                self,
-                [self, dep_id, legs, account_id, is_entry, res]() {
-                    if (!self)
-                        return;
-                    self->confirm_basket(dep_id, account_id, is_entry, legs, res);
-                },
-                Qt::QueuedConnection);
-        });
-    LOG_INFO("AlgoEngine",
-             QString("Deployment %1: LIVE basket %2 legs -> account %3").arg(dep_id).arg(legs.size()).arg(account_id));
+    const auto send = [self, dep_id, legs, account_id, is_entry, basket]() {
+        auto* runner = self ? self->runner_for(dep_id) : nullptr;
+        if (!runner)
+            return;
+        // An exit has waited for the broker's positions: the user may have stopped the
+        // deployment or switched the account meanwhile.
+        if (runner->stop_requested()) {
+            runner->on_order_not_sent(tr("the deployment is being stopped"));
+            return;
+        }
+        QString refusal = algo_engine_basket_refusal(account_id);
+        for (int i = 0; i < legs.size() && refusal.isEmpty(); ++i) {
+            if (basket.leg_of_order.count(i) < 2)
+                continue;
+            auto whole = basket.request.orders[basket.leg_of_order.indexOf(i)];
+            whole.quantity = legs[i].quantity;
+            refusal = algo_engine_over_limit(account_id, whole);
+        }
+        if (!refusal.isEmpty()) {
+            self->reject_basket(dep_id, static_cast<int>(legs.size()), refusal);
+            return;
+        }
+        fincept::trading::UnifiedTrading::instance().place_basket_orders(
+            account_id, basket.request,
+            [self, dep_id, legs, account_id, is_entry, basket](const fincept::trading::BasketOrderResult& res) {
+                if (!self)
+                    return;
+                QMetaObject::invokeMethod(
+                    self,
+                    [self, dep_id, legs, account_id, is_entry, basket, res]() {
+                        if (!self)
+                            return;
+                        self->confirm_basket(dep_id, account_id, is_entry, legs, basket, res);
+                    },
+                    Qt::QueuedConnection);
+            });
+        LOG_INFO(
+            "AlgoEngine",
+            QString("Deployment %1: LIVE basket %2 legs -> account %3").arg(dep_id).arg(legs.size()).arg(account_id));
+    };
+    if (is_entry)
+        send();
+    else
+        with_verified_exit(dep_id, account_id, send);
 }
 
 void AlgoEngine::confirm_basket(const QString& deployment_id, const QString& account_id, bool is_entry,
-                                const QVector<AlgoOrderLeg>& legs,
+                                const QVector<AlgoOrderLeg>& legs, const fno::LegBasket& basket,
                                 const fincept::trading::BasketOrderResult& placed) {
-    QMutexLocker lock(&mutex_);
-    auto* runner = runners_.value(deployment_id, nullptr);
-    lock.unlock();
+    auto* runner = runner_for(deployment_id);
     if (!runner) {
         LOG_WARN("AlgoEngine", QString("Deployment %1: basket result arrived after the runner was removed — verify "
                                        "positions at the broker")
@@ -915,26 +1580,48 @@ void AlgoEngine::confirm_basket(const QString& deployment_id, const QString& acc
         return;
     }
 
-    // place_basket_orders reorders (BUY-first) and batches, so map each leg to its
-    // result by symbol rather than by index.
-    QHash<QString, fincept::trading::BasketOrderResult::OrderResult> by_symbol;
-    for (const auto& r : placed.results)
-        by_symbol.insert(r.symbol, r);
-
-    QStringList accepted_ids;
+    // What the broker said to each leg (which may be several orders): order ids, a refusal - or
+    // neither, and then it may have the order.
+    struct SentLeg {
+        QStringList order_ids;
+        QString refusal;
+        QString unknown;
+    };
+    QVector<SentLeg> sent(legs.size());
+    const QVector<int> result_of = fno::match_basket_results(basket.request.orders, placed.results);
+    for (int order = 0; order < result_of.size(); ++order) {
+        SentLeg& s = sent[basket.leg_of_order[order]];
+        if (result_of[order] < 0) {
+            s.unknown = QStringLiteral("no result");
+        } else if (const auto& r = placed.results[result_of[order]]; r.success) {
+            if (r.order_id.isEmpty())
+                s.unknown = QStringLiteral("no order id");
+            else
+                s.order_ids << r.order_id;
+        } else if (unanswered::no_answer(r.error)) {
+            s.unknown = r.error;
+        } else if (s.refusal.isEmpty()) {
+            s.refusal = r.error.isEmpty() ? QStringLiteral("no detail") : r.error;
+        }
+    }
     QStringList refused;
-    for (const auto& leg : legs) {
-        const auto it = by_symbol.constFind(leg.symbol);
-        if (it != by_symbol.constEnd() && it->success && !it->order_id.isEmpty())
-            accepted_ids << it->order_id;
-        else if (it != by_symbol.constEnd() && it->success)
-            accepted_ids << QString(); // accepted without an id — unverifiable
-        else
-            refused << QStringLiteral("%1 (%2)").arg(leg.symbol,
-                                                     it != by_symbol.constEnd() ? it->error : QStringLiteral("no result"));
+    bool nothing_went_out = true;
+    for (int i = 0; i < legs.size(); ++i) {
+        if (!sent[i].refusal.isEmpty())
+            refused << QStringLiteral("%1 (%2)").arg(legs[i].symbol, sent[i].refusal);
+        nothing_went_out = nothing_went_out && sent[i].order_ids.isEmpty() && sent[i].unknown.isEmpty();
     }
 
-    if (accepted_ids.isEmpty()) {
+    if (nothing_went_out) {
+        // Queued for approval instead of refused: one request for the whole basket. Its fills
+        // could not be followed, so nobody may approve it any more.
+        if (const QString approval_id = algo_engine_approval_id(sent.first().refusal); !approval_id.isEmpty()) {
+            const QString why = QStringLiteral("account is in Semi-Auto, and multi-leg algo baskets are not sent on "
+                                               "approval");
+            on_approval_withdrawn(approval_id, why);
+            reject_basket(deployment_id, static_cast<int>(legs.size()), why);
+            return;
+        }
         // Nothing reached the broker: no exposure changed.
         for (int i = 0; i < legs.size(); ++i)
             runner->on_leg_rejected(i, QStringLiteral("basket rejected"));
@@ -946,12 +1633,11 @@ void AlgoEngine::confirm_basket(const QString& deployment_id, const QString& acc
 
     runner->on_order_accepted(QString()); // in flight: confirming fills, not purged as a lost ack
     QPointer<AlgoEngine> self = this;
-    (void)QtConcurrent::run(&fincept::trading::blocking_thread_pool(), [self, deployment_id, account_id, is_entry,
-                                                                        legs, placed, accepted_ids, refused]() {
+    (void)QtConcurrent::run(&fincept::trading::blocking_thread_pool(), [self, deployment_id, account_id, is_entry, legs,
+                                                                        placed, sent, refused]() {
         QStringList ids;
-        for (const auto& id : accepted_ids)
-            if (!id.isEmpty())
-                ids << id;
+        for (const auto& s : sent)
+            ids << s.order_ids;
         const auto checks = await_broker_fills(account_id, ids);
 
         // Classify every leg.
@@ -960,24 +1646,19 @@ void AlgoEngine::confirm_basket(const QString& deployment_id, const QString& acc
         QStringList unknown, short_filled;
         bool all_filled = refused.isEmpty();
         for (int i = 0; i < legs.size(); ++i) {
-            QString oid;
-            bool ok_placed = false;
-            for (const auto& r : placed.results)
-                if (r.symbol == legs[i].symbol) {
-                    oid = r.order_id;
-                    ok_placed = r.success;
-                    break;
-                }
-            if (!ok_placed) {
+            if (!sent[i].unknown.isEmpty()) {
+                // Never answered: the broker may have it, and undoing the other legs would leave
+                // this one open alone.
+                unknown << QStringLiteral("%1 (%2)").arg(legs[i].symbol, sent[i].unknown);
                 all_filled = false;
                 continue;
             }
-            if (oid.isEmpty()) {
-                unknown << QStringLiteral("%1 (no order id)").arg(legs[i].symbol);
-                all_filled = false;
+            if (sent[i].order_ids.isEmpty()) // refused
                 continue;
-            }
-            const FillCheck fc = checks.value(oid);
+            QVector<FillCheck> parts;
+            for (const QString& id : sent[i].order_ids)
+                parts.append(checks.value(id));
+            const FillCheck fc = combined_fill(parts);
             if (fc.outcome == FillOutcome::Unconfirmed) {
                 unknown << QStringLiteral("%1 (%2)").arg(legs[i].symbol, fc.detail);
                 all_filled = false;
@@ -1012,9 +1693,7 @@ void AlgoEngine::confirm_basket(const QString& deployment_id, const QString& acc
              do_unwind, unwind]() {
                 if (!self)
                     return;
-                QMutexLocker lk(&self->mutex_);
-                auto* r = self->runners_.value(deployment_id, nullptr);
-                lk.unlock();
+                auto* r = self->runner_for(deployment_id);
                 if (!r) {
                     LOG_WARN("AlgoEngine", QString("Deployment %1: basket fill check finished after the runner was "
                                                    "removed — verify positions at the broker")
@@ -1064,7 +1743,7 @@ void AlgoEngine::confirm_basket(const QString& deployment_id, const QString& acc
     });
 }
 
-void AlgoEngine::persist_deployment(const services::algo::AlgoDeployment& d) {
+bool AlgoEngine::persist_deployment(const services::algo::AlgoDeployment& d) {
     auto db = fincept::Database::instance().connection();
     QSqlQuery q(db);
     // UPSERT, not INSERT OR REPLACE: recover_orphaned() re-runs start_deployment() — and so
@@ -1090,29 +1769,30 @@ void AlgoEngine::persist_deployment(const services::algo::AlgoDeployment& d) {
         " max_daily_loss=excluded.max_daily_loss, instrument_type=excluded.instrument_type, "
         " underlying=excluded.underlying, status=excluded.status, error_message='', "
         " updated_at=datetime('now')"));
+    const auto text = deployment_state::not_null; // a stock has no underlying, a book of its own no portfolio
     q.addBindValue(d.id);
-    q.addBindValue(d.strategy_id);
-    q.addBindValue(d.strategy_name);
-    q.addBindValue(d.strategy_kind);
-    q.addBindValue(d.symbol);
-    q.addBindValue(d.exchange);
-    q.addBindValue(d.product_type);
-    q.addBindValue(d.mode);
-    q.addBindValue(d.entry_side);
-    q.addBindValue(d.backend);
-    q.addBindValue(d.broker_id);
-    q.addBindValue(d.broker_account_id);
-    q.addBindValue(d.paper_portfolio_id);
-    q.addBindValue(d.timeframe);
+    q.addBindValue(text(d.strategy_id));
+    q.addBindValue(text(d.strategy_name));
+    q.addBindValue(text(d.strategy_kind));
+    q.addBindValue(text(d.symbol));
+    q.addBindValue(text(d.exchange));
+    q.addBindValue(text(d.product_type));
+    q.addBindValue(text(d.mode));
+    q.addBindValue(text(d.entry_side));
+    q.addBindValue(text(d.backend));
+    q.addBindValue(text(d.broker_id));
+    q.addBindValue(text(d.broker_account_id));
+    q.addBindValue(text(d.paper_portfolio_id));
+    q.addBindValue(text(d.timeframe));
     q.addBindValue(d.quantity);
     q.addBindValue(d.max_order_value);
     q.addBindValue(d.max_daily_loss);
-    q.addBindValue(d.instrument_type); // F&O: option|future — drives the multi-leg path on resume
-    q.addBindValue(d.underlying);      // F&O underlying for chain lookup on resume
+    q.addBindValue(text(d.instrument_type)); // F&O: option|future — drives the multi-leg path on resume
+    q.addBindValue(text(d.underlying));      // F&O underlying for chain lookup on resume
     q.addBindValue(QStringLiteral("starting"));
     if (!q.exec()) {
         LOG_ERROR("AlgoEngine", QString("Failed to persist deployment %1: %2").arg(d.id, q.lastError().text()));
-        return;
+        return false;
     }
     LOG_INFO("AlgoEngine", QString("Persisted deployment row %1 (%2/%3 on %4)").arg(d.id, d.mode, d.backend, d.symbol));
     // Risk limits + cost model (v057) in their own statement, so a database that
@@ -1125,6 +1805,7 @@ void AlgoEngine::persist_deployment(const services::algo::AlgoDeployment& d) {
     if (!x.exec())
         LOG_WARN("AlgoEngine", QString("Deployment %1: risk limits / cost model not persisted (schema v057?): %2")
                                    .arg(d.id, x.lastError().text()));
+    return true;
 }
 
 void AlgoEngine::list_deployments() {
@@ -1134,6 +1815,15 @@ void AlgoEngine::list_deployments() {
         QSqlQuery q(db);
         if (!q.exec(QStringLiteral("SELECT * FROM algo_deployments ORDER BY created_at DESC")))
             LOG_WARN("AlgoEngine", logf("Deployments could not be listed", {{"error", q.lastError().text()}}));
+
+        // Paused is no value of the status column (a paused deployment goes on, paused, after a
+        // restart). Best effort: the table came with schema v072.
+        QSet<QString> paused;
+        QSqlQuery pq(db);
+        if (!pq.exec(QStringLiteral("SELECT deployment_id FROM algo_deployment_state WHERE paused = 1")))
+            LOG_WARN("AlgoEngine", logf("Paused deployments could not be read", {{"error", pq.lastError().text()}}));
+        while (pq.next())
+            paused.insert(pq.value(0).toString());
 
         QVector<services::algo::AlgoDeployment> deployments;
         while (q.next()) {
@@ -1153,6 +1843,7 @@ void AlgoEngine::list_deployments() {
             d.underlying = q.value("underlying").toString();
             d.resolved_expiry = q.value("resolved_expiry").toString();
             d.status = q.value("status").toString();
+            d.paused = paused.contains(d.id);
             d.error_message = q.value("error_message").toString();
             d.timeframe = q.value("timeframe").toString();
             d.quantity = q.value("quantity").toDouble();
@@ -1266,21 +1957,37 @@ void AlgoEngine::recover_orphaned() {
     }
 
     for (const auto& d : to_resume) {
-        auto strat = load_strategy(d.strategy_id);
+        const DeploymentStateRow saved = deployment_state::load(d.id);
+        auto strat = strategy_from_json(saved.strategy_json);
+        if (strat.id.isEmpty()) // started by a version that did not keep the rules with it
+            strat = load_strategy(d.strategy_id);
         if (strat.id.isEmpty()) {
+            // Not 'stopped': it did not end as the user wanted, and a position may be open.
+            const QString why = tr("Its strategy no longer exists, so it could not go on after the restart, and "
+                                   "nothing watches a position it may have open.") +
+                                (d.is_live() ? QLatin1Char(' ') + tr("Check the position at the broker.") : QString());
             QSqlQuery u(db);
-            u.prepare(QStringLiteral("UPDATE algo_deployments SET status='stopped', "
-                                     "error_message='Strategy not found on resume' WHERE id=?"));
+            u.prepare(QStringLiteral("UPDATE algo_deployments SET status='error', error_message=?, "
+                                     "updated_at=datetime('now') WHERE id=?"));
+            u.addBindValue(why);
             u.addBindValue(d.id);
-            u.exec();
-            LOG_WARN("AlgoEngine",
-                     QString("Cannot resume deployment %1: strategy %2 missing").arg(d.id, d.strategy_id));
+            if (!u.exec())
+                LOG_ERROR("AlgoEngine", logf("Deployment status could not be saved",
+                                             {{"deployment", d.id}, {"error", u.lastError().text()}}));
+            LOG_ERROR("AlgoEngine",
+                      QString("Cannot resume deployment %1: strategy %2 missing").arg(d.id, d.strategy_id));
+            DeploymentRunner::post_alert(QStringLiteral("Algo '%1': %2").arg(d.strategy_name, why));
             continue;
         }
         LOG_INFO("AlgoEngine",
                  QString("Resuming deployment %1 ('%2' on %3) after restart").arg(d.id, strat.name, d.symbol));
-        start_deployment(d, strat);
+        start_deployment(d, strat, saved.paused);
     }
+}
+
+services::algo::AlgoStrategy AlgoEngine::strategy_of(const QString& deployment_id, const QString& strategy_id) {
+    auto strategy = strategy_from_json(deployment_state::load(deployment_id).strategy_json);
+    return strategy.id.isEmpty() ? load_strategy(strategy_id) : strategy;
 }
 
 bool AlgoEngine::has_active_duplicate(const QString& strategy_id, const QString& symbol, const QString& mode,
@@ -1305,17 +2012,21 @@ bool AlgoEngine::has_active_duplicate(const QString& strategy_id, const QString&
 }
 
 void AlgoEngine::remove_deployment(const QString& deployment_id) {
-    // Stop the runner first if it happens to be live (REMOVE is normally only shown
-    // for already-stopped rows, but guard anyway).
     {
         QMutexLocker lock(&mutex_);
-        if (auto* r = runners_.value(deployment_id, nullptr)) {
-            r->request_stop(); // no order may leave it while the rows are deleted
+        if (!runners_.contains(deployment_id)) {
             lock.unlock();
-            QMetaObject::invokeMethod(r, &DeploymentRunner::stop, Qt::QueuedConnection);
+            delete_deployment_rows(deployment_id);
+            return;
         }
+        remove_when_stopped_.insert(deployment_id);
     }
+    // REMOVE is normally only shown for stopped rows, but one may still wait for the outcome of
+    // its last order. The runner writes until it has stopped: its rows go after that.
+    stop_deployment(deployment_id);
+}
 
+void AlgoEngine::delete_deployment_rows(const QString& deployment_id) {
     auto db = fincept::Database::instance().connection();
     const char* const stmts[] = {
         "DELETE FROM algo_deployments WHERE id = ?",
@@ -1346,6 +2057,7 @@ void AlgoEngine::remove_deployment(const QString& deployment_id) {
                                           {"statement", QString::fromLatin1(sql).section(QLatin1Char(' '), 0, 2)},
                                           {"error", q.lastError().text()}}));
     }
+    deployment_state::remove(deployment_id);
     LOG_INFO("AlgoEngine", QString("Removed deployment %1").arg(deployment_id));
     list_deployments(); // refresh the Dashboard
 }

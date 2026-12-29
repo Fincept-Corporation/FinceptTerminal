@@ -9,10 +9,10 @@
 
 #include "core/logging/Logger.h"
 #include "network/websocket/WebSocketClient.h"
-#include "trading/instruments/InstrumentService.h"
 
 #include <QByteArray>
 #include <QDateTime>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -94,40 +94,34 @@ bool IIFLWebSocket::is_connected() const {
 // Subscription
 // ─────────────────────────────────────────────────────────────────────────────
 
-void IIFLWebSocket::subscribe(const QVector<qint64>& tokens) {
-    QVector<qint64> new_tokens;
-    for (qint64 t : tokens) {
-        if (!subscribed_tokens_.contains(t)) {
-            subscribed_tokens_.insert(t);
-            new_tokens.append(t);
+QString IIFLWebSocket::feed_key(const Instrument& inst) const {
+    static const QHash<QString, QString> kSegments{
+        {QStringLiteral("NSE"), QStringLiteral("1")},  {QStringLiteral("NSE_INDEX"), QStringLiteral("1")},
+        {QStringLiteral("NFO"), QStringLiteral("2")},  {QStringLiteral("CDS"), QStringLiteral("3")},
+        {QStringLiteral("BSE"), QStringLiteral("11")}, {QStringLiteral("BSE_INDEX"), QStringLiteral("11")},
+        {QStringLiteral("BFO"), QStringLiteral("12")}, {QStringLiteral("MCX"), QStringLiteral("51")}};
+    const QString segment = kSegments.value(inst.exchange.toUpper());
+    const QString id = numeric_id(inst);
+    return segment.isEmpty() || id.isEmpty() ? QString() : segment + QLatin1Char('|') + id;
+}
+
+void IIFLWebSocket::send_feed_request(const QStringList& feed_keys, bool subscribe) {
+    for (int start = 0; start < feed_keys.size(); start += kSubscribeBatch) {
+        QJsonArray instruments;
+        QJsonArray contracts; // everything but shares and indices: these have open interest
+        for (const QString& key : feed_keys.mid(start, kSubscribeBatch)) {
+            const int segment = key.section(QLatin1Char('|'), 0, 0).toInt();
+            const QJsonObject inst{{"exchangeSegment", segment},
+                                   {"exchangeInstrumentID", key.section(QLatin1Char('|'), 1)}}; // XTS wants a string
+            instruments.append(inst);
+            if (segment != 1 && segment != 11)
+                contracts.append(inst);
         }
+        http_subscription(instruments, kCodeQuote, subscribe);
+        http_subscription(instruments, kCodeDepth, subscribe);
+        if (!contracts.isEmpty())
+            http_subscription(contracts, kCodeOi, subscribe);
     }
-    if (new_tokens.isEmpty())
-        return;
-    // XTS subscription is an HTTP call; only valid once the SIO channel is up so
-    // the resulting stream has somewhere to land.
-    if (sio_connected_)
-        http_subscription(new_tokens, /*subscribe=*/true);
-}
-
-void IIFLWebSocket::unsubscribe() {
-    if (subscribed_tokens_.isEmpty())
-        return;
-    QVector<qint64> all(subscribed_tokens_.begin(), subscribed_tokens_.end());
-    if (sio_connected_)
-        http_subscription(all, /*subscribe=*/false);
-    subscribed_tokens_.clear();
-    clear_tick_cache();
-}
-
-void IIFLWebSocket::unsubscribe(const QVector<qint64>& tokens) {
-    QVector<qint64> to_remove;
-    for (qint64 t : tokens) {
-        if (subscribed_tokens_.remove(t))
-            to_remove.append(t);
-    }
-    if (!to_remove.isEmpty() && sio_connected_)
-        http_subscription(to_remove, /*subscribe=*/false);
 }
 
 void IIFLWebSocket::on_data_stall() {
@@ -137,48 +131,38 @@ void IIFLWebSocket::on_data_stall() {
     open();
 }
 
-void IIFLWebSocket::http_subscription(const QVector<qint64>& tokens, bool subscribe) {
-    if (tokens.isEmpty())
-        return;
+void IIFLWebSocket::http_subscription(const QJsonArray& instruments, int xts_code, bool subscribe) {
+    const QJsonObject body{{"instruments", instruments}, {"xtsMessageCode", xts_code}};
 
-    QJsonArray instruments;
-    for (qint64 t : tokens) {
-        QJsonObject inst;
-        inst["exchangeSegment"] = segment_for_token(t);
-        // XTS expects the instrument id as a string.
-        inst["exchangeInstrumentID"] = QString::number(t);
-        instruments.append(inst);
-    }
+    QNetworkRequest req{QUrl(QString::fromUtf8(kSubscriptionUrl))};
+    req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+    req.setRawHeader("Authorization", market_token_.toUtf8());
 
-    // Subscribe both Quote (1501) and Depth (1502) so consumers get quotes + book.
-    for (int code : {kCodeQuote, kCodeDepth}) {
-        QJsonObject body;
-        body["instruments"] = instruments;
-        body["xtsMessageCode"] = code;
+    const QByteArray payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
+    QNetworkReply* reply = subscribe ? nam_->post(req, payload) : nam_->sendCustomRequest(req, "PUT", payload);
 
-        QNetworkRequest req{QUrl(QString::fromUtf8(kSubscriptionUrl))};
-        req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
-        req.setRawHeader("Authorization", market_token_.toUtf8());
-
-        const QByteArray payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
-        QNetworkReply* reply = subscribe ? nam_->post(req, payload) : nam_->sendCustomRequest(req, "PUT", payload);
-
-        // `this` as context: Qt auto-disconnects on destruction (safe — see P8).
-        connect(reply, &QNetworkReply::finished, this, [reply, subscribe, code]() {
-            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-            if (reply->error() != QNetworkReply::NoError || status != 200) {
-                LOG_WARN(TAG_IIFL_WS, QString("%1 (code %2) failed: HTTP %3 %4")
-                                          .arg(subscribe ? "Subscribe" : "Unsubscribe")
-                                          .arg(code)
-                                          .arg(status)
-                                          .arg(reply->errorString()));
-            } else {
-                LOG_DEBUG(TAG_IIFL_WS,
-                          QString("%1 ok (xtsCode %2)").arg(subscribe ? "Subscribed" : "Unsubscribed").arg(code));
-            }
-            reply->deleteLater();
-        });
-    }
+    // `this` as context: Qt auto-disconnects on destruction (safe — see P8).
+    connect(reply, &QNetworkReply::finished, this, [reply, subscribe, xts_code]() {
+        reply->deleteLater();
+        const char* what = subscribe ? "Subscribe" : "Unsubscribe";
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (reply->error() == QNetworkReply::NoError && status == 200) {
+            LOG_DEBUG(TAG_IIFL_WS, QString("%1 ok (xtsCode %2)").arg(what).arg(xts_code));
+            return;
+        }
+        // Subscriptions belong to the login, not to the socket: after a reconnect XTS
+        // answers that they are still there.
+        const QByteArray answer = reply->readAll();
+        const QString line = QString("%1 (code %2) failed: HTTP %3 %4 %5")
+                                 .arg(what)
+                                 .arg(xts_code)
+                                 .arg(status)
+                                 .arg(reply->errorString(), QString::fromUtf8(answer.left(200)));
+        if (answer.toLower().contains("already subscribed"))
+            LOG_DEBUG(TAG_IIFL_WS, line);
+        else
+            LOG_WARN(TAG_IIFL_WS, line);
+    });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -229,12 +213,8 @@ void IIFLWebSocket::handle_engineio(const QString& packet) {
                     LOG_DEBUG(TAG_IIFL_WS, "Socket.IO namespace connected");
                     sio_connected_ = true;
                     log_iifl_stream_state(this, true);
+                    resubscribe_all();
                     emit connected();
-                    // (Re)subscribe everything we already wanted.
-                    if (!subscribed_tokens_.isEmpty()) {
-                        QVector<qint64> all(subscribed_tokens_.begin(), subscribed_tokens_.end());
-                        http_subscription(all, /*subscribe=*/true);
-                    }
                     break;
                 case '1': // DISCONNECT
                     LOG_WARN(TAG_IIFL_WS, "Socket.IO namespace disconnected");
@@ -281,14 +261,14 @@ void IIFLWebSocket::handle_socketio_event(const QString& payload) {
 
     // XTS market-data events are named "<code>-json-full" / "<code>-json-partial".
     if (event.contains(QStringLiteral("-json-")))
-        handle_market_data(event, data);
+        handle_market_data(data);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Market-data parsing
 // ─────────────────────────────────────────────────────────────────────────────
 
-void IIFLWebSocket::handle_market_data(const QString& event, const QJsonValue& data) {
+void IIFLWebSocket::handle_market_data(const QJsonValue& data) {
     // The data value may be a JSON object or a JSON string holding an object.
     QJsonObject obj;
     if (data.isObject()) {
@@ -305,30 +285,19 @@ void IIFLWebSocket::handle_market_data(const QString& event, const QJsonValue& d
 
     note_tick();
 
-    const int segment = obj.value("ExchangeSegment").toInt();
-    const qint64 instrument_id = qint64(obj.value("ExchangeInstrumentID").toDouble());
-    const int message_code = obj.contains("MessageCode")
-                                 ? obj.value("MessageCode").toInt()
-                                 : event.section('-', 0, 0).toInt(); // fall back to the event prefix
+    const QString key = QString::number(obj.value("ExchangeSegment").toVariant().toInt()) + QLatin1Char('|') +
+                        QString::number(obj.value("ExchangeInstrumentID").toVariant().toLongLong());
+    const auto inst = listing(key);
+    if (!inst)
+        return;
 
-    const QString key = QString::number(instrument_id);
-
-    // Enrich with the normalised symbol; fall back to the numeric id.
-    QString symbol = key;
-    QString exchange = segment_to_exchange(segment);
-    auto inst = InstrumentService::instance().find_by_token(static_cast<quint32>(instrument_id), "iifl");
-    if (inst.has_value()) {
-        symbol = inst->symbol;
-        if (!inst->exchange.isEmpty())
-            exchange = inst->exchange;
-    }
-
-    // For Depth (1502) the quote fields live under "Touchline"; otherwise root.
-    QJsonObject tl =
-        (message_code == kCodeDepth && obj.value("Touchline").isObject()) ? obj.value("Touchline").toObject() : obj;
+    // The price fields sit in a "Touchline" object or, depending on the message version, at
+    // the root. An open-interest frame has none of them: merge_tick keeps the last ones.
+    const QJsonObject tl = obj.value("Touchline").isObject() ? obj.value("Touchline").toObject() : obj;
 
     BrokerQuote partial;
-    partial.symbol = symbol;
+    partial.symbol = inst->symbol;
+    partial.exchange = inst->exchange;
     partial.ltp = tl.value("LastTradedPrice").toDouble();
     partial.open = tl.value("Open").toDouble();
     partial.high = tl.value("High").toDouble();
@@ -336,87 +305,44 @@ void IIFLWebSocket::handle_market_data(const QString& event, const QJsonValue& d
     partial.close = tl.value("Close").toDouble();
     partial.volume = tl.value("TotalTradedQuantity").toDouble();
     partial.oi = qint64(obj.value("OpenInterest").toDouble());
+    const QJsonObject best_bid = tl.value("BidInfo").toObject();
+    const QJsonObject best_ask = tl.value("AskInfo").toObject();
+    partial.bid = best_bid.value("Price").toDouble();
+    partial.bid_size = best_bid.value("Size").toDouble();
+    partial.ask = best_ask.value("Price").toDouble();
+    partial.ask_size = best_ask.value("Size").toDouble();
     partial.timestamp = QDateTime::currentMSecsSinceEpoch();
 
     // XTS partial frames omit unchanged fields → preserve via merge_tick.
-    BrokerQuote merged = merge_tick(key, partial);
-    emit tick_received(merged);
+    const BrokerQuote merged = merge_tick(key, partial);
+    if (merged.ltp > 0.0)
+        emit tick_received(merged);
 
-    // Depth: "Bids"/"Asks" arrays with Price/Size/TotalOrders entries.
-    if (message_code == kCodeDepth && obj.value("Bids").isArray() && obj.value("Asks").isArray()) {
+    // Depth (1502): "Bids"/"Asks" arrays with Price/Size/TotalOrders entries.
+    if (obj.value("Bids").isArray() && obj.value("Asks").isArray()) {
+        const auto levels = [](const QJsonArray& rows) {
+            QVector<DepthLevel> out;
+            for (const QJsonValue& v : rows) {
+                const QJsonObject row = v.toObject();
+                DepthLevel lvl;
+                lvl.price = row.value("Price").toDouble();
+                lvl.quantity = row.value("Size").toInt();
+                lvl.orders = row.value("TotalOrders").toInt();
+                if (lvl.price > 0.0 && out.size() < 5)
+                    out.append(lvl);
+            }
+            return out;
+        };
         MarketDepth depth;
-        depth.symbol = symbol;
-        depth.exchange = exchange;
+        depth.symbol = inst->symbol;
+        depth.exchange = inst->exchange;
         depth.ltp = merged.ltp;
         depth.volume = merged.volume;
         depth.oi = double(merged.oi);
-
-        const QJsonArray bids = obj.value("Bids").toArray();
-        const QJsonArray asks = obj.value("Asks").toArray();
-        for (int i = 0; i < bids.size() && depth.bids.size() < 5; ++i) {
-            const QJsonObject b = bids.at(i).toObject();
-            DepthLevel lvl;
-            lvl.price = b.value("Price").toDouble();
-            lvl.quantity = b.value("Size").toInt();
-            lvl.orders = b.value("TotalOrders").toInt();
-            depth.bids.append(lvl);
-        }
-        for (int i = 0; i < asks.size() && depth.asks.size() < 5; ++i) {
-            const QJsonObject a = asks.at(i).toObject();
-            DepthLevel lvl;
-            lvl.price = a.value("Price").toDouble();
-            lvl.quantity = a.value("Size").toInt();
-            lvl.orders = a.value("TotalOrders").toInt();
-            depth.asks.append(lvl);
-        }
+        depth.bids = levels(obj.value("Bids").toArray());
+        depth.asks = levels(obj.value("Asks").toArray());
         emit depth_received(depth);
     }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Exchange segment mapping (IiflExchangeMapper)
-// ─────────────────────────────────────────────────────────────────────────────
-
-int IIFLWebSocket::xts_segment(const QString& exchange) {
-    if (exchange == "NFO" || exchange == "NSEFO")
-        return 2;
-    if (exchange == "BSE" || exchange == "BSECM" || exchange == "BSE_INDEX")
-        return 11;
-    if (exchange == "BFO" || exchange == "BSEFO")
-        return 12;
-    if (exchange == "MCX" || exchange == "MCXFO")
-        return 51;
-    if (exchange == "CDS" || exchange == "NSECD")
-        return 3;
-    return 1; // NSE / NSECM / NSE_INDEX
-}
-
-QString IIFLWebSocket::segment_to_exchange(int segment) {
-    switch (segment) {
-        case 2:
-            return QStringLiteral("NFO");
-        case 3:
-            return QStringLiteral("CDS");
-        case 11:
-            return QStringLiteral("BSE");
-        case 12:
-            return QStringLiteral("BFO");
-        case 51:
-            return QStringLiteral("MCX");
-        default:
-            return QStringLiteral("NSE");
-    }
-}
-
-int IIFLWebSocket::segment_for_token(qint64 token) const {
-    QString exchange = default_exchange_;
-    auto inst = InstrumentService::instance().find_by_token(static_cast<quint32>(token), "iifl");
-    if (inst.has_value()) {
-        const QString& ex = inst->brexchange.isEmpty() ? inst->exchange : inst->brexchange;
-        if (!ex.isEmpty())
-            exchange = ex;
-    }
-    return xts_segment(exchange);
 }
 
 } // namespace fincept::trading

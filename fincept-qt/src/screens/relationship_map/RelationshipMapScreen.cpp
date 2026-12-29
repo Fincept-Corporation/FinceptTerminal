@@ -6,9 +6,10 @@
 
 #include "core/agent/AgentRiskMarkers.h"
 #include "core/events/EventBus.h"
-#include "core/report/ReportBlocks.h"
 #include "core/instrument/VenueSymbols.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
+#include "core/report/ReportBlocks.h"
 #include "core/session/ScreenStateManager.h"
 #include "core/symbol/SymbolContext.h"
 #include "screens/portfolio/PortfolioTypes.h"
@@ -38,9 +39,9 @@
 #include <QApplication>
 #include <QBuffer>
 #include <QCoreApplication>
-#include <QImage>
 #include <QFontMetrics>
 #include <QHBoxLayout>
+#include <QImage>
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
@@ -70,9 +71,11 @@ namespace fmt = fincept::ui::formatting;
 
 namespace {
 
-/// The opening company when there is no last ticker, no linked symbol and no company in
-/// the user's watchlists (owner decision: a liquid, well-covered default).
-const char* const kRmscrDefaultTicker = "AAPL";
+/// The opening company when there is no last ticker, no linked symbol and no company in the
+/// user's watchlists: the best known large cap of their market (a liquid, well-covered one).
+QString rmscr_default_ticker() {
+    return core::market::default_symbol(core::market::MarketProfileStore::instance().current());
+}
 /// A map older than this is refreshed quietly when shown again.
 constexpr int kRmscrMaxAgeSec = 24 * 3600;
 /// relationship_map.py has its own 45 s budget; the pane gives up after this.
@@ -767,7 +770,6 @@ void RelationshipMapScreen::build_command_bar() {
 void RelationshipMapScreen::build_ribbon() {
     ribbon_ = new ui::KpiStrip(this);
     ribbon_->setObjectName(QStringLiteral("relmapRibbon"));
-    ribbon_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
     ribbon_->set_spacing(1);
     ribbon_->set_max_columns(10);
     ribbon_->set_min_tile_width(rmscr_text_width(9, -3));
@@ -912,7 +914,7 @@ void RelationshipMapScreen::start_with_default_ticker(quint64 pane_request) {
             [self, pane_request, found]() {
                 if (!self || !self->graph_pane_->is_current(pane_request) || !self->requested_ticker_.isEmpty())
                     return; // cancelled (screen hidden) or superseded meanwhile
-                const QString ticker = found.isEmpty() ? QString::fromLatin1(kRmscrDefaultTicker) : found;
+                const QString ticker = found.isEmpty() ? rmscr_default_ticker() : found;
                 self->requested_ticker_ = ticker;
                 self->history_ = {ticker};
                 self->history_pos_ = 0;
@@ -1296,15 +1298,19 @@ void RelationshipMapScreen::update_ribbon() {
             const double net = s.buy_value - s.sell_value;
             const QString v = (net > 0 ? QStringLiteral("▲") : (net < 0 ? QStringLiteral("▼") : QString())) +
                               amount_text(std::abs(net), s.currency);
-            set("net_ins", v, tr("open market · %1 buys · %2 sells").arg(s.purchases_count).arg(s.sales_count),
-                net > 0 ? Tone::Positive : (net < 0 ? Tone::Negative : Tone::Neutral), section::kInsiders,
-                tr("NET INSIDER 6M"));
+            QString sub = tr("open market");
+            if (s.open_buys >= 0 && s.open_sells >= 0)
+                sub = tr("open market · %1 buys · %2 sells").arg(s.open_buys).arg(s.open_sells);
+            if (s.open_unpriced > 0)
+                sub += QStringLiteral(" · ") + tr("%1 without an amount").arg(s.open_unpriced);
+            set("net_ins", v, sub, net > 0 ? Tone::Positive : (net < 0 ? Tone::Negative : Tone::Neutral),
+                section::kInsiders, tr("NET INSIDER 6M"));
         } else if (s.present && (s.purchases_count > 0 || s.sales_count > 0 || s.net_shares != 0)) {
             const QString v = (s.net_shares > 0 ? QStringLiteral("▲") : (s.net_shares < 0 ? QStringLiteral("▼") : QString())) +
                               fmt::compact(std::abs(s.net_shares));
-            set("net_ins", v, tr("shares incl. awards · %1 buys · %2 sells").arg(s.purchases_count).arg(s.sales_count),
-                s.net_shares > 0 ? Tone::Positive : (s.net_shares < 0 ? Tone::Negative : Tone::Neutral),
-                section::kInsiders, tr("NET INSIDER 6M"));
+            // No colour: shares received as an award or by an option are no vote of confidence.
+            set("net_ins", v, tr("shares · %1 bought or awarded · %2 sales").arg(s.purchases_count).arg(s.sales_count),
+                Tone::Neutral, section::kInsiders, tr("NET INSIDER 6M"));
         } else {
             set("net_ins", QString(), tr("shares"), Tone::Neutral, section::kInsiders, tr("NET INSIDER 6M"));
         }

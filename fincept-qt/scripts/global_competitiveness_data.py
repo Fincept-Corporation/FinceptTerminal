@@ -7,6 +7,7 @@ import json
 import os
 import requests
 import fincept_connector as fc
+import worldbank_data
 from typing import Dict, Any, Optional, List
 
 BASE_URL = "https://api.worldbank.org/v2/en/indicator"
@@ -63,44 +64,44 @@ def _make_request(endpoint: str, params: Dict = None) -> Any:
     return {"indicator": ind.get("value"), "code": ind.get("id"), "count": len(rows), "data": rows}
 
 
-def _fetch_indicator(indicator_code: str, country: str, year: int) -> Any:
+def _fetch_indicator(indicator_code: str, country: str, year: Optional[int] = None) -> Any:
+    """The value of a year; without one the latest value there is."""
     url = f"https://api.worldbank.org/v2/country/{country}/indicator/{indicator_code}"
-    params = {"date": str(year), "format": "json", "source": INDICATOR_SOURCE.get(indicator_code, 2)}
+    params = {"format": "json", "source": INDICATOR_SOURCE.get(indicator_code, 2)}
+    params.update({"date": str(year)} if year else {"mrnev": 1})
     return _make_request(url, params=params)
 
 
-def get_infrastructure_score(country: str = "US", year: int = 2022) -> Any:
+def get_infrastructure_score(country: str = "US", year: Optional[int] = None) -> Any:
     return _fetch_indicator(COMPETITIVENESS_INDICATORS["infrastructure"], country, year)
 
 
-def get_technology_readiness(country: str = "US", year: int = 2022) -> Any:
+def get_technology_readiness(country: str = "US", year: Optional[int] = None) -> Any:
     return _fetch_indicator(COMPETITIVENESS_INDICATORS["technology_readiness"], country, year)
 
 
-def get_market_efficiency(country: str = "US", year: int = 2022) -> Any:
+def get_market_efficiency(country: str = "US", year: Optional[int] = None) -> Any:
     return _fetch_indicator(COMPETITIVENESS_INDICATORS["market_efficiency"], country, year)
 
 
-def get_institutions_score(country: str = "US", year: int = 2022) -> Any:
+def get_institutions_score(country: str = "US", year: Optional[int] = None) -> Any:
     return _fetch_indicator(COMPETITIVENESS_INDICATORS["institutions"], country, year)
 
 
-def get_innovation_score(country: str = "US", year: int = 2022) -> Any:
+def get_innovation_score(country: str = "US", year: Optional[int] = None) -> Any:
     return _fetch_indicator(COMPETITIVENESS_INDICATORS["innovation"], country, year)
 
 
-def get_rankings(indicator: str = "technology_readiness", year: int = 2022) -> Any:
+def get_rankings(indicator: str = "technology_readiness", year: Optional[int] = None) -> Any:
     indicator_code = COMPETITIVENESS_INDICATORS.get(indicator)
     if indicator_code is None:
         return {"error": f"Unknown indicator '{indicator}' - choose one of: "
                          f"{', '.join(COMPETITIVENESS_INDICATORS)}"}
-    url = f"https://api.worldbank.org/v2/country/all/indicator/{indicator_code}"
-    params = {"date": str(year), "format": "json", "per_page": 400,
-              "source": INDICATOR_SOURCE.get(indicator_code, 2)}
-    result = _make_request(url, params=params)
-    if isinstance(result, dict) and isinstance(result.get("data"), list):
-        result["data"].sort(key=lambda r: r["value"], reverse=True)  # aggregates (World, regions) included
-    return result
+    result = worldbank_data.rank_countries(indicator_code, year, INDICATOR_SOURCE.get(indicator_code, 2))
+    if result["error"]:
+        return {"error": f"World Bank API: {result['error']}"}
+    return {"indicator": result["name"], "code": indicator_code, "year": result["year"],
+            "count": len(result["data"]), "data": result["data"]}
 
 
 def main(args=None):
@@ -111,32 +112,32 @@ def main(args=None):
         return
     command = args[0]
     result = {"error": f"Unknown command: {command}"}
-    if len(args) > 2 and not args[2].isdigit():
+    if len(args) > 2 and args[2] and not args[2].isdigit():
         print(json.dumps({"error": f"year must be a number, got '{args[2]}'"}))
         return
     if command == "infrastructure":
         country = args[1] if len(args) > 1 else "US"
-        year = int(args[2]) if len(args) > 2 else 2022
+        year = int(args[2]) if len(args) > 2 and args[2] else None
         result = get_infrastructure_score(country, year)
     elif command == "technology":
         country = args[1] if len(args) > 1 else "US"
-        year = int(args[2]) if len(args) > 2 else 2022
+        year = int(args[2]) if len(args) > 2 and args[2] else None
         result = get_technology_readiness(country, year)
     elif command == "market":
         country = args[1] if len(args) > 1 else "US"
-        year = int(args[2]) if len(args) > 2 else 2022
+        year = int(args[2]) if len(args) > 2 and args[2] else None
         result = get_market_efficiency(country, year)
     elif command == "institutions":
         country = args[1] if len(args) > 1 else "US"
-        year = int(args[2]) if len(args) > 2 else 2022
+        year = int(args[2]) if len(args) > 2 and args[2] else None
         result = get_institutions_score(country, year)
     elif command == "innovation":
         country = args[1] if len(args) > 1 else "US"
-        year = int(args[2]) if len(args) > 2 else 2022
+        year = int(args[2]) if len(args) > 2 and args[2] else None
         result = get_innovation_score(country, year)
     elif command == "rankings":
         indicator = args[1] if len(args) > 1 else "technology_readiness"
-        year = int(args[2]) if len(args) > 2 else 2022
+        year = int(args[2]) if len(args) > 2 and args[2] else None
         result = get_rankings(indicator, year)
     print(json.dumps(result))
 

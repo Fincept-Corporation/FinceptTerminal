@@ -35,6 +35,7 @@
 #include <optional>
 
 using fincept::trading::BasketOrderRequest;
+using fincept::trading::BrokerHolding;
 using fincept::trading::BrokerPosition;
 using fincept::trading::OrderSide;
 using fincept::trading::OrderType;
@@ -164,12 +165,13 @@ class TstOrderValidator : public QObject {
     void rejects_missing_or_blank_symbol();
     void rejects_missing_exchange();
     void rejects_unknown_exchange();
-    void exchange_whitelist_spot_checks();
+    void any_exchange_code_is_accepted();
     void exchange_match_is_case_insensitive_but_not_whitespace_tolerant();
     void rejects_non_positive_quantity();
     void price_required_only_for_limit_family();
     void trigger_required_only_for_stop_family();
     void stop_loss_limit_requires_both_price_and_trigger();
+    void stop_and_target_belong_on_their_sides();
     void errors_accumulate();
     void rejects_non_finite_numbers();
 
@@ -222,6 +224,8 @@ class TstOrderValidator : public QObject {
     void context_reference_price_precedence();
     void context_funds_and_day_pnl();
     void context_funds_and_position_currencies();
+    void context_day_pnl_is_todays();
+    void context_selling_held_shares_reduces();
     void context_reduces_position_rules();
 
     // parse / serialize_risk_settings() — the settings-table shape
@@ -270,35 +274,26 @@ void TstOrderValidator::rejects_missing_exchange() {
 
 void TstOrderValidator::rejects_unknown_exchange() {
     UnifiedOrder o = good_order();
-    o.exchange = QStringLiteral("NOTANEXCHANGE");
-    const auto r = OrderValidator::validate(o);
+    o.exchange = QStringLiteral("NOT AN EXCHANGE");
+    auto r = OrderValidator::validate(o);
     QVERIFY(!r.valid);
-    QVERIFY(has_error(r, QStringLiteral("Invalid exchange: NOTANEXCHANGE")));
+    QVERIFY(has_error(r, QStringLiteral("Invalid exchange: NOT AN EXCHANGE")));
+
+    // An index has a price but nothing to buy.
+    o.symbol = QStringLiteral("NIFTY");
+    o.exchange = QStringLiteral("NSE_INDEX");
+    r = OrderValidator::validate(o);
+    QVERIFY(!r.valid);
+    QVERIFY(has_error(r, QStringLiteral("NIFTY is an index")));
 }
 
-void TstOrderValidator::exchange_whitelist_spot_checks() {
-    // India
-    QVERIFY(OrderValidator::is_valid_exchange(QStringLiteral("NSE")));
-    QVERIFY(OrderValidator::is_valid_exchange(QStringLiteral("BSE")));
-    QVERIFY(OrderValidator::is_valid_exchange(QStringLiteral("NFO")));
-    QVERIFY(OrderValidator::is_valid_exchange(QStringLiteral("BFO")));
-    QVERIFY(OrderValidator::is_valid_exchange(QStringLiteral("MCX")));
-    QVERIFY(OrderValidator::is_valid_exchange(QStringLiteral("CDS")));
-    QVERIFY(OrderValidator::is_valid_exchange(QStringLiteral("NSE_INDEX")));
-    // US / global
-    QVERIFY(OrderValidator::is_valid_exchange(QStringLiteral("NYSE")));
-    QVERIFY(OrderValidator::is_valid_exchange(QStringLiteral("NASDAQ")));
-    QVERIFY(OrderValidator::is_valid_exchange(QStringLiteral("LSE")));
-    QVERIFY(OrderValidator::is_valid_exchange(QStringLiteral("XETRA")));
-    // crypto / forex
-    QVERIFY(OrderValidator::is_valid_exchange(QStringLiteral("CRYPTO")));
-    QVERIFY(OrderValidator::is_valid_exchange(QStringLiteral("FOREX")));
-
-    // Not on the list.
-    QVERIFY(!OrderValidator::is_valid_exchange(QString()));
-    QVERIFY(!OrderValidator::is_valid_exchange(QStringLiteral("BINANCE")));
-    QVERIFY(!OrderValidator::is_valid_exchange(QStringLiteral("NSEINDEX")));
-    QVERIFY(!OrderValidator::is_valid_exchange(QStringLiteral("N")));
+void TstOrderValidator::any_exchange_code_is_accepted() {
+    // Which exchanges exist is the broker's to say: a position on one that a list here forgot
+    // could not be closed.
+    for (const char* code : {"NSE", "BFO", "NCO", "NASDAQ", "XETRA", "CRYPTO", "B3", "IBIS2", "LSEETF", "XNAS"})
+        QVERIFY2(OrderValidator::is_valid_exchange(QLatin1String(code)), code);
+    for (const char* text : {"", "N", "NS E", "NSE:", "3B", "A-VERY-LONG-EXCHANGE"})
+        QVERIFY2(!OrderValidator::is_valid_exchange(QLatin1String(text)), text);
 }
 
 void TstOrderValidator::exchange_match_is_case_insensitive_but_not_whitespace_tolerant() {
@@ -320,6 +315,11 @@ void TstOrderValidator::exchange_match_is_case_insensitive_but_not_whitespace_to
 
 void TstOrderValidator::rejects_non_positive_quantity() {
     UnifiedOrder o = good_order();
+    o.quantity = 10.5; // an Indian exchange trades whole numbers; the rest was cut off silently
+    QVERIFY(has_error(OrderValidator::validate(o), QStringLiteral("Quantity must be a whole number on NSE")));
+    o.exchange = QStringLiteral("NASDAQ");
+    QVERIFY(OrderValidator::validate(o).valid);
+    o = good_order();
     o.quantity = 0;
     auto r = OrderValidator::validate(o);
     QVERIFY(!r.valid);
@@ -331,6 +331,7 @@ void TstOrderValidator::rejects_non_positive_quantity() {
     QVERIFY(has_error(r, QStringLiteral("Quantity must be a positive number")));
 
     // Fractional quantities are permitted (crypto / fractional shares).
+    o.exchange = QStringLiteral("NASDAQ");
     o.quantity = 0.5;
     r = OrderValidator::validate(o);
     QVERIFY2(r.valid, qPrintable(joined(r)));
@@ -412,10 +413,35 @@ void TstOrderValidator::stop_loss_limit_requires_both_price_and_trigger() {
     QVERIFY2(r.valid, qPrintable(joined(r)));
 }
 
+void TstOrderValidator::stop_and_target_belong_on_their_sides() {
+    const auto valid = [](OrderSide side, double limit, double stop, double target, double trail = 0) {
+        UnifiedOrder o = good_order();
+        o.side = side;
+        o.order_type = limit > 0 ? OrderType::Limit : OrderType::Market;
+        o.price = limit;
+        o.stop_loss = stop;
+        o.take_profit = target;
+        o.trail = trail;
+        return OrderValidator::validate(o).valid;
+    };
+    QVERIFY(valid(OrderSide::Buy, 100, 95, 110));
+    QVERIFY(!valid(OrderSide::Buy, 100, 105, 0)); // it would sell at once what has just been bought
+    QVERIFY(!valid(OrderSide::Buy, 100, 0, 99));
+    QVERIFY(valid(OrderSide::Sell, 100, 105, 90));
+    QVERIFY(!valid(OrderSide::Sell, 100, 95, 0));
+    QVERIFY(valid(OrderSide::Buy, 0, 95, 110)); // a market order: they can only be compared with each other
+    QVERIFY(!valid(OrderSide::Buy, 0, 110, 95));
+    QVERIFY(!valid(OrderSide::Buy, 100, -1, 0));
+    QVERIFY(!valid(OrderSide::Buy, 100, kNaN, 0));
+    QVERIFY(valid(OrderSide::Buy, 100, 95, 0, 5)); // the stop follows the price
+    QVERIFY(!valid(OrderSide::Buy, 100, 0, 110, 5));
+    QVERIFY(!valid(OrderSide::Buy, 100, 95, 0, kInf));
+}
+
 void TstOrderValidator::errors_accumulate() {
     UnifiedOrder o;
     o.symbol.clear();
-    o.exchange = QStringLiteral("NOPE");
+    o.exchange = QStringLiteral("NO:PE");
     o.order_type = OrderType::Limit;
     o.quantity = 0;
     o.price = 0;
@@ -424,7 +450,7 @@ void TstOrderValidator::errors_accumulate() {
     QVERIFY(!r.valid);
     QCOMPARE(r.errors.size(), qsizetype(4));
     QVERIFY(has_error(r, QStringLiteral("Symbol is required")));
-    QVERIFY(has_error(r, QStringLiteral("Invalid exchange: NOPE")));
+    QVERIFY(has_error(r, QStringLiteral("Invalid exchange: NO:PE")));
     QVERIFY(has_error(r, QStringLiteral("Quantity must be a positive number")));
     QVERIFY(has_error(r, QStringLiteral("Price is required")));
 }
@@ -491,10 +517,14 @@ void TstOrderValidator::smart_validates_symbol_and_exchange() {
     QVERIFY(has_error(r, QStringLiteral("Exchange is required")));
 
     o = good_smart();
-    o.exchange = QStringLiteral("NOPE");
+    o.exchange = QStringLiteral("NO:PE");
     r = OrderValidator::validate_smart(o);
     QVERIFY(!r.valid);
-    QVERIFY(has_error(r, QStringLiteral("Invalid exchange: NOPE")));
+    QVERIFY(has_error(r, QStringLiteral("Invalid exchange: NO:PE")));
+
+    // Flattening on an index makes no sense either.
+    o.exchange = QStringLiteral("NSE_INDEX");
+    QVERIFY(!OrderValidator::validate_smart(o).valid);
 }
 
 void TstOrderValidator::smart_price_and_trigger_rules_match_validate() {
@@ -1374,6 +1404,60 @@ void TstOrderValidator::context_funds_and_day_pnl() {
     QCOMPARE(c.day_pnl, 0.0);
 }
 
+void TstOrderValidator::context_day_pnl_is_todays() {
+    // Carried from an earlier day, 5,000 down since entry but 200 up since yesterday's close.
+    BrokerPosition carried = position(QStringLiteral("NIFTY28DEC26FUT"), 50, QString(), QStringLiteral("NRML"),
+                                      QStringLiteral("NFO"), -5000.0, 25004.0);
+    RiskSnapshot snap;
+    snap.positions_known = true;
+    snap.positions = {carried};
+    const auto today = [&snap] { return OrderValidator::build_risk_context(good_order(), true, &snap).day_pnl; };
+    QCOMPARE(today(), -5000.0); // previous close not known yet: rather too much than too little
+    snap.prev_close.insert(QStringLiteral("NFO:NIFTY28DEC26FUT"), 25000.0);
+    QCOMPARE(today(), 200.0);
+    snap.positions[0].quantity = -50; // the same as a short
+    QCOMPARE(today(), -200.0);
+    snap.positions[0].day_pnl = 325.0; // the broker's own figure wins
+    QCOMPARE(today(), 325.0);
+
+    // 25 carried at a close of 100, 10 bought at 102, 15 sold at 105, now 104:
+    // 20 held x 104 + 1,575 - 1,020 - 25 x 100 = 135.
+    QCOMPARE(fincept::trading::day_result(1020, 1575, 20, 104, 25, 100), 135.0);
+}
+
+void TstOrderValidator::context_selling_held_shares_reduces() {
+    BrokerHolding held;
+    held.symbol = QStringLiteral("RELIANCE");
+    held.exchange = QStringLiteral("NSE");
+    held.quantity = 10;
+    RiskSnapshot snap;
+    snap.holdings = {held};
+    UnifiedOrder sell = good_order();
+    sell.side = OrderSide::Sell;
+    sell.quantity = 10;
+    const auto reduces = [&snap](const UnifiedOrder& o) {
+        return OrderValidator::build_risk_context(o, true, &snap).reduces_position;
+    };
+    QVERIFY(!reduces(sell)); // intraday: a new short
+    sell.product_type = ProductType::Delivery;
+    QVERIFY(reduces(sell));
+    sell.exchange = QStringLiteral("BSE"); // the same shares
+    QVERIFY(reduces(sell));
+    sell.quantity = 11;
+    QVERIFY(!reduces(sell));
+    sell.quantity = 5;
+    sell.side = OrderSide::Buy;
+    QVERIFY(!reduces(sell));
+
+    snap.holdings[0].symbol = QStringLiteral("AAPL"); // a broker without products
+    snap.holdings[0].exchange = QStringLiteral("NASDAQ");
+    sell.symbol = QStringLiteral("AAPL");
+    sell.exchange = QStringLiteral("NASDAQ");
+    sell.side = OrderSide::Sell;
+    sell.product_type = ProductType::Intraday;
+    QVERIFY(reduces(sell));
+}
+
 void TstOrderValidator::context_funds_and_position_currencies() {
     RiskSnapshot snap;
     snap.funds_known = true;
@@ -1451,6 +1535,16 @@ void TstOrderValidator::context_reduces_position_rules() {
     QVERIFY(reduces(buy, {position(sym, -10)}));
     QVERIFY(!reduces(sell, {position(sym, -10)}));
     QVERIFY(reduces(buy, {position(sym, 10, QStringLiteral("SELL"))}));
+
+    // How much of the order closes something: the rest of it opens a position.
+    const auto closes = [&snap](const UnifiedOrder& o, const QVector<BrokerPosition>& ps) {
+        snap.positions = ps;
+        return OrderValidator::build_risk_context(o, true, &snap).closes;
+    };
+    QCOMPARE(closes(sell, {position(sym, 4)}), 4.0);
+    QCOMPARE(closes(sell, {position(sym, 25)}), 10.0);
+    QCOMPARE(closes(sell, {position(sym, -4)}), 0.0);
+    QCOMPARE(closes(buy, {position(sym, -4)}), 4.0);
 
     // Flat, other symbol, symbol spelled with spaces / lower case.
     QVERIFY(!reduces(sell, {position(sym, 0)}));

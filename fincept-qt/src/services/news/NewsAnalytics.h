@@ -7,6 +7,7 @@
 // Plain value types only (no NewsArticle), so the logic is unit-testable with
 // Qt Core alone. Thread-safe: no shared mutable state.
 
+#include <QHash>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -107,6 +108,15 @@ struct TrendRow {
 /// mentioned first (ties: larger increase, then most recent), at most `max_rows`.
 QVector<TrendRow> trending(const QVector<TrendInput>& inputs, qint64 now, qint64 window, int max_rows,
                            int min_count = 2, int spark_buckets = 8);
+
+struct Folded {
+    QVector<TrendRow> rows; ///< per group: current, scored and mean_score; most mentioned first
+    int covered = 0;        ///< mentions whose group is known
+    int total = 0;          ///< all mentions
+};
+/// Mentions by key added up by the keys' group (tickers by their sector). A key without a group is
+/// in no row, but in `total`.
+Folded fold(const QVector<TrendRow>& rows, const QHash<QString, QString>& group_of);
 
 /// Relative change of `current` against `previous` in percent; NaN when there
 /// was nothing before (a new topic).

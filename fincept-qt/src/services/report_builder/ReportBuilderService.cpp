@@ -1208,6 +1208,9 @@ void ReportBuilderService::start_library_write(quint64 generation) {
                 if (generation == library_generation_)
                     emit library_save_failed(out.error);
             }
+            c = chains_.find(generation); // a listener may have opened another report
+            if (c == chains_.end())
+                return;
             if (c->has_next)
                 start_library_write(generation);
             else if (generation != library_generation_)

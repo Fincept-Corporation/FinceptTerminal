@@ -8,7 +8,29 @@ from typing import Dict, Any, Optional, List
 import logging
 import os
 
+from finagent_core.model_facts import (
+    is_official_endpoint,
+    is_openai_reasoning,
+    normalize_provider,
+    reply_limit,
+    temperature_to_send,
+)
+
 logger = logging.getLogger(__name__)
+
+# The Anthropic SDK refuses a reply that does not stream when writing it may take
+# more than ten minutes (3600 s per 128000 tokens), unless the client names its
+# own timeout.
+_ANTHROPIC_SDK_TOKENS_PER_S = 128000 / 3600
+_ANTHROPIC_SDK_WAIT_S = 600
+
+# Providers with an OpenAI-compatible API are asked through this class: the same
+# address, key and request as the terminal's own chat, and no package of theirs.
+_OPENAI_CHAT = "agno.models.openai.OpenAIChat"
+
+# Sent where there is no key. Without one the OpenAI client takes OPENAI_API_KEY from
+# the environment: the user's OpenAI key would go to another company's server.
+_NO_KEY = "not-needed"
 
 
 class ModelsRegistry:
@@ -17,44 +39,47 @@ class ModelsRegistry:
     Handles API key management and model instantiation.
     """
 
-    # Model providers and their configurations
+    # Model providers and their configurations. Providers retire models: the ids
+    # of the providers the terminal offers were in their documentation in December
+    # 2026. The default only serves a caller that names no model.
     MODEL_CATALOG = {
         # OpenAI & Compatible
         "openai": {
             "class": "agno.models.openai.OpenAIChat",
-            "models": ["gpt-4o", "gpt-4o-mini", "gpt-4-turbo", "gpt-4", "gpt-3.5-turbo", "o1", "o1-mini", "o1-preview"],
+            "models": ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.1-terra", "gpt-6-luna"],
             "api_key_env": "OPENAI_API_KEY",
-            "default_model": "gpt-4o-mini",
+            "default_model": "gpt-6.2-sol",
         },
         "azure": {
-            "class": "agno.models.azure.AzureOpenAI",
-            "models": ["gpt-4o", "gpt-4-turbo", "gpt-4", "gpt-35-turbo"],
+            # The v1 API at the user's own address; a model is a deployment they named.
+            "class": _OPENAI_CHAT,
+            "models": [],
             "api_key_env": "AZURE_OPENAI_API_KEY",
-            "default_model": "gpt-4o",
+            "default_model": None,
         },
 
         # Anthropic
         "anthropic": {
             "class": "agno.models.anthropic.Claude",
-            "models": ["claude-sonnet-4-5-20250514", "claude-opus-4-5", "claude-3-5-sonnet-20241022", "claude-3-haiku-20240307"],
+            "models": ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5", "claude-fable-5-2", "claude-opus-5-5"],
             "api_key_env": "ANTHROPIC_API_KEY",
-            "default_model": "claude-sonnet-4-5-20250514",
+            "default_model": "claude-opus-5-6",
         },
 
         # Google
         "google": {
             "class": "agno.models.google.Gemini",
-            "models": ["gemini-2.0-flash", "gemini-2.5-flash", "gemini-2.5-pro", "gemini-1.5-pro", "gemini-1.5-flash"],
+            "models": ["gemini-3.8-flash", "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-3.5-flash-lite"],
             "api_key_env": "GOOGLE_API_KEY",
-            "default_model": "gemini-2.0-flash",
+            "default_model": "gemini-3.8-flash",
         },
         "vertexai": {
             "class": "agno.models.google.Gemini",
             # agno 2.x has no VertexAI class: Vertex AI is Gemini(vertexai=True).
             "init_kwargs": {"vertexai": True},
-            "models": ["gemini-1.5-pro", "gemini-1.5-flash"],
+            "models": ["gemini-3.8-flash", "gemini-4-carbon"],
             "api_key_env": "GOOGLE_APPLICATION_CREDENTIALS",
-            "default_model": "gemini-1.5-pro",
+            "default_model": "gemini-3.8-flash",
         },
 
         # Meta / Llama
@@ -68,9 +93,9 @@ class ModelsRegistry:
         # Groq (Fast inference)
         "groq": {
             "class": "agno.models.groq.Groq",
-            "models": ["llama-3.3-70b-versatile", "llama-3.1-70b-versatile", "mixtral-8x7b-32768", "gemma2-9b-it"],
+            "models": ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"],
             "api_key_env": "GROQ_API_KEY",
-            "default_model": "llama-3.3-70b-versatile",
+            "default_model": "openai/gpt-oss-120b",
         },
 
         # Local Models
@@ -104,73 +129,77 @@ class ModelsRegistry:
         # DeepSeek
         "deepseek": {
             "class": "agno.models.deepseek.DeepSeek",
-            "models": ["deepseek-chat", "deepseek-coder", "deepseek-reasoner"],
+            "models": ["deepseek-flash", "deepseek-v4-pro"],
             "api_key_env": "DEEPSEEK_API_KEY",
-            "default_model": "deepseek-chat",
+            "default_model": "deepseek-flash",
         },
 
         # Mistral
         "mistral": {
-            "class": "agno.models.mistral.MistralChat",
-            "models": ["mistral-large-latest", "mistral-medium-latest", "mistral-small-latest", "codestral-latest"],
+            "class": _OPENAI_CHAT,
+            "models": ["mistral-large-latest", "mistral-5-flash", "mistral-small-latest", "mistral-5-nano"],
             "api_key_env": "MISTRAL_API_KEY",
             "default_model": "mistral-large-latest",
+            "base_url": "https://api.mistral.ai/v1",
         },
 
         # Cohere
         "cohere": {
-            "class": "agno.models.cohere.Cohere",
-            "models": ["command-r-plus", "command-r", "command-light"],
+            "class": _OPENAI_CHAT,
+            "models": ["command-a-plus-05-2026", "command-a-reasoning-08-2025", "command-a-03-2025",
+                       "command-r7b-12-2024"],
             "api_key_env": "COHERE_API_KEY",
-            "default_model": "command-r-plus",
+            "default_model": "command-a-plus-05-2026",
+            "base_url": "https://api.cohere.ai/compatibility/v1",
         },
 
         # xAI (Grok)
         "xai": {
             "class": "agno.models.xai.xAI",
-            "models": ["grok-2", "grok-2-mini", "grok-beta"],
+            "models": ["grok-4.7", "grok-4.6", "grok-4.5", "grok-4.3"],
             "api_key_env": "XAI_API_KEY",
-            "default_model": "grok-2",
+            "default_model": "grok-4.7",
         },
 
         # Perplexity
         "perplexity": {
             "class": "agno.models.perplexity.Perplexity",
-            "models": ["llama-3.1-sonar-large-128k-online", "llama-3.1-sonar-small-128k-online"],
+            "models": ["sonar-pro", "sonar", "sonar-reasoning-pro", "sonar-deep-research"],
             "api_key_env": "PERPLEXITY_API_KEY",
-            "default_model": "llama-3.1-sonar-large-128k-online",
+            "default_model": "sonar-pro",
         },
 
         # Together AI
         "together": {
             "class": "agno.models.together.Together",
-            "models": ["meta-llama/Llama-3.3-70B-Instruct-Turbo", "mistralai/Mixtral-8x22B-Instruct-v0.1"],
+            "models": ["zai-org/GLM-5.3", "deepseek-ai/DeepSeek-V4.1-Flash", "MiniMaxAI/MiniMax-M3.1-Flash"],
             "api_key_env": "TOGETHER_API_KEY",
-            "default_model": "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+            "default_model": "zai-org/GLM-5.3",
         },
 
         # Fireworks
         "fireworks": {
             "class": "agno.models.fireworks.Fireworks",
-            "models": ["accounts/fireworks/models/llama-v3p1-405b-instruct"],
+            "models": ["accounts/fireworks/models/kimi-k3", "accounts/fireworks/models/glm-5p3",
+                       "accounts/fireworks/models/glm-5p3-flash"],
             "api_key_env": "FIREWORKS_API_KEY",
-            "default_model": "accounts/fireworks/models/llama-v3p1-405b-instruct",
+            "default_model": "accounts/fireworks/models/kimi-k3",
         },
 
         # Nvidia
         "nvidia": {
             "class": "agno.models.nvidia.Nvidia",
-            "models": ["meta/llama-3.1-405b-instruct", "nvidia/nemotron-4-340b-instruct"],
+            "models": ["nvidia/nemotron-3-ultra-550b-a55b", "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-flash"],
             "api_key_env": "NVIDIA_API_KEY",
-            "default_model": "meta/llama-3.1-405b-instruct",
+            "default_model": "nvidia/nemotron-3-ultra-550b-a55b",
         },
 
         # AWS Bedrock
         "aws": {
             "class": "agno.models.aws.AwsBedrock",
-            "models": ["anthropic.claude-3-5-sonnet-20241022-v2:0", "amazon.titan-text-express-v1"],
+            "models": ["global.anthropic.claude-opus-5-6", "amazon.nova-pro-v1:0"],
             "api_key_env": "AWS_ACCESS_KEY_ID",
-            "default_model": "anthropic.claude-3-5-sonnet-20241022-v2:0",
+            "default_model": "global.anthropic.claude-opus-5-6",
         },
 
         # IBM
@@ -183,34 +212,36 @@ class ModelsRegistry:
 
         # Cerebras
         "cerebras": {
-            "class": "agno.models.cerebras.Cerebras",
-            "models": ["llama3.1-70b", "llama3.1-8b"],
+            "class": _OPENAI_CHAT,
+            "models": ["gpt-oss-120b", "qwen-3.8-27b"],
             "api_key_env": "CEREBRAS_API_KEY",
-            "default_model": "llama3.1-70b",
+            "default_model": "gpt-oss-120b",
+            "base_url": "https://api.cerebras.ai/v1",
         },
 
         # SambaNova
         "sambanova": {
             "class": "agno.models.sambanova.Sambanova",
-            "models": ["Meta-Llama-3.1-405B-Instruct"],
+            "models": ["gpt-oss-120b", "MiniMax-M3.1-Flash", "GLM-5.3"],
             "api_key_env": "SAMBANOVA_API_KEY",
-            "default_model": "Meta-Llama-3.1-405B-Instruct",
+            "default_model": "gpt-oss-120b",
         },
 
         # HuggingFace
         "huggingface": {
-            "class": "agno.models.huggingface.HuggingFace",
-            "models": [],
-            "api_key_env": "HUGGINGFACE_API_KEY",
-            "default_model": None,
+            "class": _OPENAI_CHAT,
+            "models": ["zai-org/GLM-5.4", "openai/gpt-oss-120b"],
+            "api_key_env": "HF_TOKEN",
+            "default_model": "zai-org/GLM-5.4",
+            "base_url": "https://router.huggingface.co/v1",
         },
 
         # OpenRouter (Multi-provider)
         "openrouter": {
             "class": "agno.models.openrouter.OpenRouter",
-            "models": ["anthropic/claude-sonnet-4-5", "openai/gpt-4o", "google/gemini-2.0-flash"],
+            "models": ["anthropic/claude-sonnet-5.6", "openai/gpt-6.2-sol", "google/gemini-3.8-flash"],
             "api_key_env": "OPENROUTER_API_KEY",
-            "default_model": "anthropic/claude-sonnet-4-5",
+            "default_model": "anthropic/claude-sonnet-5.6",
         },
 
         # Portkey (Multi-provider)
@@ -224,9 +255,9 @@ class ModelsRegistry:
         # DeepInfra
         "deepinfra": {
             "class": "agno.models.deepinfra.DeepInfra",
-            "models": ["meta-llama/Llama-3.3-70B-Instruct"],
+            "models": ["zai-org/GLM-5.4", "deepseek-ai/DeepSeek-V4.1-Flash"],
             "api_key_env": "DEEPINFRA_API_KEY",
-            "default_model": "meta-llama/Llama-3.3-70B-Instruct",
+            "default_model": "zai-org/GLM-5.4",
         },
 
         # Nebius
@@ -256,9 +287,9 @@ class ModelsRegistry:
         # DashScope (Alibaba)
         "dashscope": {
             "class": "agno.models.dashscope.DashScope",
-            "models": ["qwen-max", "qwen-plus", "qwen-turbo"],
+            "models": ["qwen3.7-plus", "qwen4-max", "qwen3.8-flash"],
             "api_key_env": "DASHSCOPE_API_KEY",
-            "default_model": "qwen-max",
+            "default_model": "qwen3.7-plus",
         },
 
         # InternLM
@@ -281,6 +312,22 @@ class ModelsRegistry:
 
     _loaded_models: Dict[str, Any] = {}
 
+    @staticmethod
+    def _reply_limit_field(provider: str, model_id: Optional[str], official: bool) -> str:
+        """The constructor field that carries the reply limit for this provider's class."""
+        if provider in ("google", "vertexai"):
+            return "max_output_tokens"
+        if provider in ("meta", "azure"):  # its class has no max_tokens; OpenAI's models at Azure refuse it
+            return "max_completion_tokens"
+        if provider == "openrouter":  # translates it for the model; the class sends 1024 unless told
+            return "max_tokens"
+        # OpenAI's reasoning models refuse max_tokens, behind a gateway too. OpenAI and
+        # xAI have replaced it for every model; another OpenAI-compatible server may
+        # only know the old name.
+        if is_openai_reasoning(model_id) or provider == "xai" or (provider == "openai" and official):
+            return "max_completion_tokens"
+        return "max_tokens"
+
     @classmethod
     def create_model(
         cls,
@@ -298,7 +345,9 @@ class ModelsRegistry:
             model_id: Specific model ID (uses default if not provided)
             api_key: Direct API key
             api_keys: Dict of API keys
-            **kwargs: Additional arguments (temperature, max_tokens, etc.)
+            **kwargs: Additional arguments. `temperature` and `max_tokens` are
+                the user's settings (None = not set); model_facts decides what of
+                them the model can be sent.
 
         Returns:
             Model instance
@@ -306,23 +355,15 @@ class ModelsRegistry:
         Raises:
             ValueError: If provider not found or API key missing
         """
-        provider_lower = provider.lower()
-
-        # Normalise provider aliases so users can configure "gemini" in Settings
-        # (which is the UI label) and still get the correct Agno Gemini class.
-        _PROVIDER_ALIASES = {
-            "gemini": "google",
-            "claude": "anthropic",
-            "gpt": "openai",
-        }
-        provider_lower = _PROVIDER_ALIASES.get(provider_lower, provider_lower)
+        # "gemini" is the label in Settings; the Agno class is catalogued as "google".
+        provider_lower = normalize_provider(provider)
 
         if provider_lower not in cls.MODEL_CATALOG:
             # Unknown provider - treat as OpenAI-compatible with custom base_url
             # This supports custom endpoints like "fincept", "local-llm", etc.
             logger.info(f"Unknown provider '{provider}', treating as OpenAI-compatible endpoint")
             config = {
-                "class": "agno.models.openai.OpenAIChat",
+                "class": _OPENAI_CHAT,
                 "models": [],
                 "api_key_env": f"{provider.upper()}_API_KEY",
                 "default_model": model_id,
@@ -355,6 +396,9 @@ class ModelsRegistry:
         # Check if API key is required
         if config.get("api_key_env") and not final_api_key:
             logger.warning(f"No API key found for {provider}. Expected: {config['api_key_env']}")
+        speaks_openai = config["class"] == _OPENAI_CHAT and provider_lower != "openai"
+        if not final_api_key and (speaks_openai or provider_lower == "vllm"):
+            final_api_key = _NO_KEY
 
         try:
             # Dynamic import (the probe turns a missing package into a reason
@@ -374,9 +418,7 @@ class ModelsRegistry:
 
             # Providers whose SDK constructors do NOT accept base_url
             NO_BASE_URL_PROVIDERS = {
-                "google", "vertexai", "anthropic", "aws", "ibm",
-                "cohere", "meta", "cerebras", "sambanova", "nebius",
-                "internlm", "dashscope", "siliconflow",
+                "google", "vertexai", "anthropic", "aws", "ibm", "meta",
             }
 
             # Providers whose SDK constructor names the endpoint `host` rather than
@@ -392,8 +434,27 @@ class ModelsRegistry:
             effective_base_url = (
                 kwarg_base_url
                 or (api_keys or {}).get(base_url_key)
+                or (api_keys or {}).get(f"{provider_lower}_base_url")
                 or config.get("base_url")
             )
+            if speaks_openai:
+                # Without an address OpenAIChat talks to api.openai.com, and without a
+                # model it asks for OpenAI's: this provider's key would go to OpenAI.
+                if not effective_base_url:
+                    raise ValueError(f"no base URL is set for provider '{provider}'. "
+                                     f"Enter it in Settings > LLM Configuration.")
+                if not final_model_id:
+                    raise ValueError(f"no model is chosen for provider '{provider}'. "
+                                     f"Choose one in Settings > LLM Configuration.")
+
+            asked_temperature = kwargs.pop("temperature", None)
+            asked_limit = kwargs.pop("max_tokens", None)
+            other_limit = kwargs.pop("max_completion_tokens", None)
+            if asked_limit is None:
+                asked_limit = other_limit
+            official = is_official_endpoint(provider_lower, effective_base_url)
+            if official and provider_lower in NO_BASE_URL_PROVIDERS:
+                effective_base_url = None  # the provider's own address: its own class knows it
 
             # If a custom base_url is set for a provider that normally doesn't
             # accept one (e.g. anthropic with a MiniMax/OpenRouter-compatible
@@ -427,12 +488,12 @@ class ModelsRegistry:
                 }
                 oai_kwargs = {"id": final_model_id, "base_url": _cleaned_base_url,
                               "role_map": _STANDARD_ROLE_MAP}
-                if final_api_key:
-                    oai_kwargs["api_key"] = final_api_key
-                if "temperature" in kwargs:
-                    oai_kwargs["temperature"] = kwargs.pop("temperature")
-                if "max_tokens" in kwargs:
-                    oai_kwargs["max_tokens"] = kwargs.pop("max_tokens")
+                oai_kwargs["api_key"] = final_api_key or _NO_KEY
+                # What answers there is known by the model's name only, not by the
+                # provider the user filed it under.
+                oai_kwargs["temperature"] = temperature_to_send(None, final_model_id, asked_temperature)
+                oai_kwargs[cls._reply_limit_field("", final_model_id, False)] = reply_limit(
+                    None, final_model_id, asked_limit)
                 logger.info(
                     f"Provider '{provider}' has custom base_url → redirecting to "
                     f"OpenAIChat(base_url={_cleaned_base_url}, id={final_model_id})"
@@ -446,38 +507,32 @@ class ModelsRegistry:
                     else:
                         model_kwargs["base_url"] = effective_base_url
 
-            # Add optional parameters with provider-specific name mapping
-            # Google Gemini uses max_output_tokens instead of max_tokens
-            USES_MAX_OUTPUT_TOKENS = {"google", "vertexai"}
+            # Temperature and reply limit, under the name this provider's class has
+            temperature = temperature_to_send(provider_lower, final_model_id, asked_temperature)
+            limit = reply_limit(provider_lower, final_model_id, asked_limit)
 
             if provider_lower in HOST_NOT_BASE_URL_PROVIDERS:
                 # Ollama's constructor has no temperature/max_tokens fields — sampling
                 # params ride in an `options` dict (num_predict is its max-tokens key).
                 # Passing them top-level raises "unexpected keyword argument 'temperature'".
                 ollama_options = dict(model_kwargs.pop("options", {}) or {})
-                temp = kwargs.pop("temperature", None)
-                if temp is not None:
-                    ollama_options["temperature"] = temp
-                max_tok = kwargs.pop("max_tokens", None)
-                if max_tok is not None:
-                    ollama_options["num_predict"] = max_tok
-                max_ctok = kwargs.pop("max_completion_tokens", None)
-                if max_ctok is not None:
-                    ollama_options.setdefault("num_predict", max_ctok)
+                if temperature is not None:
+                    ollama_options["temperature"] = temperature
+                if limit is not None:
+                    ollama_options["num_predict"] = limit
                 if ollama_options:
                     model_kwargs["options"] = ollama_options
             else:
-                if "temperature" in kwargs:
-                    model_kwargs["temperature"] = kwargs.pop("temperature")
-                if "max_tokens" in kwargs:
-                    max_tok = kwargs.pop("max_tokens")
-                    if max_tok is not None:
-                        if provider_lower in USES_MAX_OUTPUT_TOKENS:
-                            model_kwargs["max_output_tokens"] = max_tok
-                        else:
-                            model_kwargs["max_tokens"] = max_tok
-                if "max_completion_tokens" in kwargs:
-                    model_kwargs["max_completion_tokens"] = kwargs.pop("max_completion_tokens")
+                if temperature is not None:
+                    model_kwargs["temperature"] = temperature
+                if limit is not None:
+                    model_kwargs[cls._reply_limit_field(provider_lower, final_model_id, official)] = limit
+                elif provider_lower == "perplexity":
+                    model_kwargs["max_tokens"] = None  # the class asks for 1024 tokens unless told not to
+                if provider_lower == "anthropic" and limit:
+                    needed_s = limit / _ANTHROPIC_SDK_TOKENS_PER_S
+                    if needed_s > _ANTHROPIC_SDK_WAIT_S:
+                        model_kwargs["timeout"] = needed_s
 
             # Add remaining kwargs (filter out None values)
             for k, v in kwargs.items():

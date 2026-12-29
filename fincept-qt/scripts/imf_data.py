@@ -17,7 +17,7 @@ DATA_ACCEPT = "application/vnd.sdmx.data+json;version=2.0.0"
 STRUCT_ACCEPT = "application/vnd.sdmx.structure+json;version=1.0.0"
 
 session = requests.Session()
-session.headers.update({"User-Agent": "FinceptTerminal/4.5 (+https://fincept.in)"})
+session.headers.update({"User-Agent": "FinceptTerminal/4.5 (+https://finceptterminal.ai)"})
 
 # ISO-2 / common names -> ISO-3 (the IMF APIs key countries by ISO-3).
 ISO2_TO_ISO3 = {

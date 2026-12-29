@@ -1,394 +1,183 @@
 #include "trading/brokers/alpaca/AlpacaWebSocket.h"
 
 #include "core/logging/Logger.h"
-#include "network/websocket/WebSocketClient.h"
-#include "trading/AccountManager.h"
-#include "trading/BrokerRegistry.h"
 
 #include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QPointer>
-#include <QtConcurrent>
 
 namespace fincept::trading {
-
 namespace {
-QString compact_json(const QJsonObject& obj) {
-    return QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+
+constexpr const char* kAlpacaWsTag = "AlpacaWS";
+constexpr const char* kAlpacaWsUrl = "wss://stream.data.alpaca.markets/v2/iex";
+// A request over the plan's symbol limit (30 on the free one) is refused as a whole, so ask
+// for few at a time: the ones that fit then still stream.
+constexpr int kAlpacaSymbolsPerRequest = 10;
+
+// Stream state in the log, once per change: WARN when the stream drops, DEBUG for every
+// further drop while it stays down, silent reset once it is up again.
+void log_alpaca_stream_state(const void* stream, bool up) {
+    const QString key = QStringLiteral("stream@") + QString::number(reinterpret_cast<quintptr>(stream), 16);
+    if (up) {
+        if (Logger::instance().transition_possible(0))
+            Logger::instance().transition(kAlpacaWsTag, key, 0);
+    } else if (Logger::instance().transition(kAlpacaWsTag, key, 1)) {
+        LOG_WARN(kAlpacaWsTag, "Alpaca WS disconnected");
+    } else {
+        LOG_DEBUG(kAlpacaWsTag, "Alpaca WS still disconnected");
+    }
 }
+
+// "2026-12-28T15:30:00.123456789Z"
+qint64 alpaca_time_ms(const QJsonValue& value) {
+    const QDateTime time = QDateTime::fromString(value.toString().left(19) + QLatin1Char('Z'), Qt::ISODate);
+    return time.isValid() ? time.toMSecsSinceEpoch() : 0;
+}
+
+BrokerTrade alpaca_trade(const QJsonObject& m, const QString& symbol) {
+    BrokerTrade trade;
+    trade.symbol = symbol;
+    trade.price = m.value("p").toDouble();
+    trade.size = m.value("s").toDouble();
+    trade.exchange = m.value("x").toString();
+    trade.timestamp = m.value("t").toString();
+    trade.tape = m.value("z").toString();
+    const QJsonArray conditions = m.value("c").toArray();
+    for (const QJsonValue& code : conditions)
+        trade.conditions.append(code.toString());
+    return trade;
+}
+
 } // namespace
 
-// ── Construction ────────────────────────────────────────────────────────────
-
 AlpacaWebSocket::AlpacaWebSocket(const QString& api_key, const QString& api_secret, QObject* parent)
-    : QObject(parent), api_key_(api_key), api_secret_(api_secret) {
-    ws_ = new fincept::WebSocketClient(this);
-    connect(ws_, &fincept::WebSocketClient::connected, this, &AlpacaWebSocket::on_ws_connected);
-    connect(ws_, &fincept::WebSocketClient::disconnected, this, &AlpacaWebSocket::on_ws_disconnected);
-    connect(ws_, &fincept::WebSocketClient::message_received, this, &AlpacaWebSocket::on_ws_message);
-    connect(ws_, &fincept::WebSocketClient::error_occurred, this, &AlpacaWebSocket::on_ws_error);
-
-    heartbeat_timer_ = new QTimer(this);
-    heartbeat_timer_->setSingleShot(true);
-    heartbeat_timer_->setInterval(HEARTBEAT_TIMEOUT_MS);
-    connect(heartbeat_timer_, &QTimer::timeout, this, &AlpacaWebSocket::on_heartbeat_timeout);
-
-    clock_timer_ = new QTimer(this);
-    clock_timer_->setInterval(CLOCK_CHECK_INTERVAL_MS);
-    connect(clock_timer_, &QTimer::timeout, this, &AlpacaWebSocket::on_clock_check);
+    : BrokerWebSocketBase(parent), api_key_(api_key), api_secret_(api_secret), ws_(new WebSocketClient(this)) {
+    connect(ws_, &WebSocketClient::connected, this,
+            [this]() { send_json({{"action", "auth"}, {"key", api_key_}, {"secret", api_secret_}}); });
+    connect(ws_, &WebSocketClient::disconnected, this, [this]() {
+        signed_in_ = false;
+        log_alpaca_stream_state(this, false);
+        emit disconnected();
+    });
+    connect(ws_, &WebSocketClient::message_received, this, &AlpacaWebSocket::on_message);
+    connect(ws_, &WebSocketClient::error_occurred, this, &AlpacaWebSocket::error_occurred);
 }
-
-AlpacaWebSocket::~AlpacaWebSocket() {
-    close();
-}
-
-// ── Public API ──────────────────────────────────────────────────────────────
 
 void AlpacaWebSocket::open() {
-    LOG_DEBUG(kTag, "Checking market clock before connecting...");
-
-    QPointer<AlpacaWebSocket> self = this;
-    const QString api_key = api_key_;
-    const QString api_secret = api_secret_;
-
-    (void)QtConcurrent::run([self, api_key, api_secret]() {
-        auto* broker = BrokerRegistry::instance().get("alpaca");
-        if (!broker)
-            return;
-
-        BrokerCredentials creds;
-        creds.broker_id = "alpaca";
-        creds.api_key = api_key;
-        creds.api_secret = api_secret;
-
-        auto result = broker->get_clock(creds);
-        QMetaObject::invokeMethod(
-            self,
-            [self, result]() {
-                if (!self)
-                    return;
-
-                bool should_connect = true;
-                if (result.success && result.data) {
-                    const auto& clock = *result.data;
-                    if (!clock.is_open) {
-                        LOG_DEBUG(kTag, QString("Market is closed. Next open: %1").arg(clock.next_open));
-                        should_connect = false;
-                        emit self->market_closed();
-                    }
-                }
-
-                if (should_connect) {
-                    LOG_DEBUG(kTag, QString("Connecting to %1").arg(kWsUrl));
-                    self->ws_->connect_to(QString::fromLatin1(kWsUrl));
-                }
-
-                self->clock_timer_->start();
-            },
-            Qt::QueuedConnection);
-    });
+    ws_->connect_to(QString::fromLatin1(kAlpacaWsUrl));
+    start_health_check();
 }
 
 void AlpacaWebSocket::close() {
-    if (heartbeat_timer_)
-        heartbeat_timer_->stop();
-    if (clock_timer_)
-        clock_timer_->stop();
-    authenticated_ = false;
-    if (ws_)
-        ws_->disconnect();
-    if (connected_.exchange(false))
-        emit disconnected();
+    stop_health_check();
+    signed_in_ = false;
+    ws_->disconnect();
 }
 
-void AlpacaWebSocket::subscribe(const QStringList& symbols) {
-    for (const auto& s : symbols) {
-        if (!subscribed_symbols_.contains(s))
-            subscribed_symbols_.append(s);
-    }
-    if (authenticated_)
-        send_subscribe(symbols);
+bool AlpacaWebSocket::is_connected() const {
+    return signed_in_ && ws_->is_connected();
 }
 
-void AlpacaWebSocket::unsubscribe(const QStringList& symbols) {
-    for (const auto& s : symbols)
-        subscribed_symbols_.removeAll(s);
-    if (authenticated_)
-        send_unsubscribe(symbols);
+void AlpacaWebSocket::on_data_stall() {
+    LOG_WARN(kAlpacaWsTag, "Data stall — forcing reconnect");
+    ws_->disconnect();
+    open();
 }
 
-void AlpacaWebSocket::set_subscriptions(const QStringList& symbols) {
-    if (authenticated_ && !subscribed_symbols_.isEmpty())
-        send_unsubscribe(subscribed_symbols_);
-    subscribed_symbols_ = symbols;
-    if (authenticated_)
-        send_subscribe(symbols);
+// Crypto pairs ("BTC/USD") and option contracts are on streams of their own.
+QString AlpacaWebSocket::feed_key(const Instrument& inst) const {
+    const QString symbol = inst.symbol.toUpper();
+    return symbol.contains(QLatin1Char('/')) || symbol.size() > 12 ? QString() : symbol;
 }
 
-// ── WebSocketClient callbacks ───────────────────────────────────────────────
-
-void AlpacaWebSocket::on_ws_connected() {
-    LOG_DEBUG(kTag, "WebSocket connected, sending auth...");
-    heartbeat_timer_->start();
-    send_auth();
+void AlpacaWebSocket::send_json(const QJsonObject& message) {
+    ws_->send(QString::fromUtf8(QJsonDocument(message).toJson(QJsonDocument::Compact)));
 }
 
-void AlpacaWebSocket::on_ws_disconnected() {
-    // Per drop, including every failed reconnect attempt; AccountDataStream writes the
-    // once-per-state-change "Alpaca WS disconnected" line.
-    LOG_DEBUG(kTag, "WebSocket disconnected");
-    heartbeat_timer_->stop();
-    authenticated_ = false;
-    if (connected_.exchange(false))
-        emit disconnected();
-}
-
-void AlpacaWebSocket::on_ws_error(const QString& error) {
-    LOG_ERROR(kTag, "WebSocket error: " + error);
-    emit error_occurred(error);
-}
-
-void AlpacaWebSocket::on_heartbeat_timeout() {
-    // Can repeat every 15 s on a quiet stream: at most one line every 5 minutes.
-    LOG_WARN_RL(kTag, QStringLiteral("heartbeat_timeout"), 300000,
-                QStringLiteral("No messages received in 15s — forcing reconnect"));
-    if (ws_)
-        ws_->disconnect();
-}
-
-void AlpacaWebSocket::on_clock_check() {
-    QPointer<AlpacaWebSocket> self = this;
-    const QString api_key = api_key_;
-    const QString api_secret = api_secret_;
-
-    (void)QtConcurrent::run([self, api_key, api_secret]() {
-        auto* broker = BrokerRegistry::instance().get("alpaca");
-        if (!broker)
-            return;
-
-        BrokerCredentials creds;
-        creds.broker_id = "alpaca";
-        creds.api_key = api_key;
-        creds.api_secret = api_secret;
-
-        auto result = broker->get_clock(creds);
-        QMetaObject::invokeMethod(
-            self,
-            [self, result]() {
-                if (!self)
-                    return;
-                if (!result.success || !result.data)
-                    return;
-
-                const auto& clock = *result.data;
-                if (clock.is_open && !self->connected_.load()) {
-                    LOG_DEBUG(kTag, "Market opened — connecting WebSocket");
-                    self->ws_->connect_to(QString::fromLatin1(kWsUrl));
-                } else if (!clock.is_open && self->connected_.load()) {
-                    LOG_DEBUG(kTag, "Market closed — disconnecting WebSocket");
-                    self->close();
-                    self->clock_timer_->start();
-                    emit self->market_closed();
-                }
-            },
-            Qt::QueuedConnection);
-    });
-}
-
-// ── Protocol messages ───────────────────────────────────────────────────────
-
-void AlpacaWebSocket::send_auth() {
-    QJsonObject msg;
-    msg["action"] = QStringLiteral("auth");
-    msg["key"] = api_key_;
-    msg["secret"] = api_secret_;
-    ws_->send(compact_json(msg));
-}
-
-void AlpacaWebSocket::send_subscribe(const QStringList& symbols) {
-    if (symbols.isEmpty())
-        return;
-
-    QJsonArray syms;
-    for (const auto& s : symbols)
-        syms.append(s);
-
-    QJsonObject msg;
-    msg["action"] = QStringLiteral("subscribe");
-    msg["trades"] = syms;
-    msg["quotes"] = syms;
-    msg["bars"] = syms;
-
-    LOG_DEBUG(kTag, QString("Subscribing to %1 symbols").arg(symbols.size()));
-    ws_->send(compact_json(msg));
-}
-
-void AlpacaWebSocket::send_unsubscribe(const QStringList& symbols) {
-    if (symbols.isEmpty())
-        return;
-
-    QJsonArray syms;
-    for (const auto& s : symbols)
-        syms.append(s);
-
-    QJsonObject msg;
-    msg["action"] = QStringLiteral("unsubscribe");
-    msg["trades"] = syms;
-    msg["quotes"] = syms;
-    msg["bars"] = syms;
-
-    ws_->send(compact_json(msg));
-}
-
-// ── Message parsing ─────────────────────────────────────────────────────────
-
-void AlpacaWebSocket::on_ws_message(const QString& message) {
-    if (heartbeat_timer_)
-        heartbeat_timer_->start();
-
-    QJsonParseError err;
-    const auto doc = QJsonDocument::fromJson(message.toUtf8(), &err);
-    if (err.error != QJsonParseError::NoError)
-        return;
-
-    if (!doc.isArray())
-        return;
-
-    const auto arr = doc.array();
-    for (const auto& val : arr) {
-        if (!val.isObject())
-            continue;
-        handle_message(val.toObject());
+void AlpacaWebSocket::send_feed_request(const QStringList& feed_keys, bool subscribe) {
+    QStringList keys = feed_keys;
+    if (keys.removeOne(depth_key()))
+        keys.prepend(depth_key()); // the share on screen first, in case not all of them fit
+    for (qsizetype at = 0; at < keys.size(); at += kAlpacaSymbolsPerRequest) {
+        const QJsonArray symbols = QJsonArray::fromStringList(keys.mid(at, kAlpacaSymbolsPerRequest));
+        send_json({{"action", subscribe ? "subscribe" : "unsubscribe"},
+                   {"trades", symbols},
+                   {"quotes", symbols},
+                   {"dailyBars", symbols}});
     }
 }
 
-void AlpacaWebSocket::handle_message(const QJsonObject& msg) {
-    const QString type = msg.value("T").toString();
-
-    if (type == QLatin1String("success"))
-        handle_success(msg);
-    else if (type == QLatin1String("error"))
-        handle_error(msg);
-    else if (type == QLatin1String("subscription"))
-        handle_subscription(msg);
-    else if (type == QLatin1String("t"))
-        handle_trade(msg);
-    else if (type == QLatin1String("q"))
-        handle_quote(msg);
-    else if (type == QLatin1String("b"))
-        handle_bar(msg);
-}
-
-void AlpacaWebSocket::handle_success(const QJsonObject& msg) {
-    const QString m = msg.value("msg").toString();
-    if (m == QLatin1String("connected")) {
-        LOG_DEBUG(kTag, "Server acknowledged connection");
-    } else if (m == QLatin1String("authenticated")) {
-        LOG_DEBUG(kTag, "Authentication successful");
-        authenticated_ = true;
-        if (!connected_.exchange(true))
+void AlpacaWebSocket::on_message(const QString& text) {
+    const QJsonArray messages = QJsonDocument::fromJson(text.toUtf8()).array();
+    for (const QJsonValue& value : messages) {
+        const QJsonObject m = value.toObject();
+        const QString type = m.value("T").toString();
+        if (type == QLatin1String("success")) {
+            if (m.value("msg").toString() != QLatin1String("authenticated"))
+                continue; // "connected" comes first
+            signed_in_ = true;
+            limit_reported_ = false;
+            resubscribe_all();
+            log_alpaca_stream_state(this, true);
             emit connected();
-        if (!subscribed_symbols_.isEmpty())
-            send_subscribe(subscribed_symbols_);
+            continue;
+        }
+        if (type == QLatin1String("error")) {
+            on_error(m.value("code").toInt(), m.value("msg").toString());
+            continue;
+        }
+
+        BrokerQuote change;
+        if (type == QLatin1String("t")) {
+            change.ltp = m.value("p").toDouble();
+            change.timestamp = alpaca_time_ms(m.value("t"));
+        } else if (type == QLatin1String("q")) {
+            change.bid = m.value("bp").toDouble();
+            change.ask = m.value("ap").toDouble();
+            change.bid_size = m.value("bs").toDouble();
+            change.ask_size = m.value("as").toDouble();
+        } else if (type == QLatin1String("d")) {
+            change.open = m.value("o").toDouble();
+            change.high = m.value("h").toDouble();
+            change.low = m.value("l").toDouble();
+            change.volume = m.value("v").toDouble();
+        } else {
+            continue; // the list of subscriptions, …
+        }
+        const QString key = m.value("S").toString();
+        const auto wanted = listing(key);
+        if (!wanted)
+            continue;
+        note_tick();
+        change.symbol = wanted->symbol;
+        change.exchange = wanted->exchange;
+        emit tick_received(merge_tick(key, change));
+        if (type == QLatin1String("t") && wants_depth(key))
+            emit trade_received(alpaca_trade(m, wanted->symbol));
     }
 }
 
-void AlpacaWebSocket::handle_error(const QJsonObject& msg) {
-    const int code = msg.value("code").toInt();
-    const QString err_msg = msg.value("msg").toString();
-    // One line per error frame, by kind.
-    if (code == 402) {
-        LOG_ERROR(kTag, logf("Alpaca stream authentication failed, invalid credentials",
-                             {{"code", code}, {"error", err_msg}}));
-        emit error_occurred("Authentication failed: " + err_msg);
-    } else if (code == 406) {
-        LOG_WARN(kTag, logf("Alpaca stream connection limit exceeded, another session may be active",
-                            {{"code", code}, {"error", err_msg}}));
-        emit error_occurred("Connection limit exceeded");
-    } else {
-        LOG_ERROR(kTag, logf("Alpaca stream error", {{"code", code}, {"error", err_msg}}));
-        emit error_occurred(QString("Error %1: %2").arg(code).arg(err_msg));
+void AlpacaWebSocket::on_error(int code, const QString& text) {
+    LOG_WARN(kAlpacaWsTag, logf("Alpaca stream error", {{"code", code}, {"error", text}}));
+    switch (code) {
+        case 402: // the keys are wrong or for the other environment; trying again cannot help
+            close();
+            emit error_occurred(tr("Alpaca refused the live-data sign-in: %1").arg(text));
+            break;
+        case 405:
+            if (!limit_reported_)
+                emit error_occurred(tr("Your Alpaca plan streams no more symbols at once. The others are polled."));
+            limit_reported_ = true;
+            break;
+        case 406:
+            emit error_occurred(tr("Alpaca allows one live-data connection, and another program is using it."));
+            break;
+        default:
+            emit error_occurred(tr("Alpaca live data: %1").arg(text));
+            break;
     }
-}
-
-void AlpacaWebSocket::handle_subscription(const QJsonObject& msg) {
-    const auto trades = msg.value("trades").toArray();
-    const auto quotes = msg.value("quotes").toArray();
-    const auto bars = msg.value("bars").toArray();
-    LOG_DEBUG(kTag, QString("Subscribed — trades: %1, quotes: %2, bars: %3")
-                        .arg(trades.size())
-                        .arg(quotes.size())
-                        .arg(bars.size()));
-}
-
-void AlpacaWebSocket::handle_trade(const QJsonObject& msg) {
-    BrokerTrade trade;
-    trade.symbol = msg.value("S").toString();
-    trade.price = msg.value("p").toDouble();
-    trade.size = msg.value("s").toDouble();
-    trade.exchange = msg.value("x").toString();
-    trade.timestamp = msg.value("t").toString();
-    trade.tape = msg.value("z").toString();
-
-    const auto conditions = msg.value("c").toArray();
-    for (const auto& c : conditions)
-        trade.conditions.append(c.toString());
-
-    if (trade.price <= 0.0)
-        return;
-    emit trade_received(trade);
-}
-
-void AlpacaWebSocket::handle_quote(const QJsonObject& msg) {
-    const QString symbol = msg.value("S").toString();
-    const double bid = msg.value("bp").toDouble();
-    const double ask = msg.value("ap").toDouble();
-    const double bid_size = msg.value("bs").toDouble();
-    const double ask_size = msg.value("as").toDouble();
-    const int64_t ts = parse_rfc3339_to_ms(msg.value("t").toString());
-
-    BrokerQuote q;
-    q.symbol = symbol;
-    q.bid = bid;
-    q.ask = ask;
-    q.bid_size = bid_size;
-    q.ask_size = ask_size;
-    q.timestamp = ts;
-
-    if (bid > 0.0 && ask > 0.0)
-        q.ltp = (bid + ask) / 2.0;
-
-    emit tick_received(q);
-}
-
-void AlpacaWebSocket::handle_bar(const QJsonObject& msg) {
-    const QString symbol = msg.value("S").toString();
-
-    BrokerCandle candle;
-    candle.open = msg.value("o").toDouble();
-    candle.high = msg.value("h").toDouble();
-    candle.low = msg.value("l").toDouble();
-    candle.close = msg.value("c").toDouble();
-    candle.volume = msg.value("v").toDouble();
-    candle.timestamp = parse_rfc3339_to_ms(msg.value("t").toString());
-
-    if (candle.open <= 0.0)
-        return;
-    emit bar_received(symbol, candle);
-}
-
-// ── Helpers ─────────────────────────────────────────────────────────────────
-
-int64_t AlpacaWebSocket::parse_rfc3339_to_ms(const QString& ts) {
-    if (ts.isEmpty())
-        return 0;
-    const auto dt = QDateTime::fromString(ts, Qt::ISODateWithMs);
-    if (dt.isValid())
-        return dt.toMSecsSinceEpoch();
-    const auto dt2 = QDateTime::fromString(ts, Qt::ISODate);
-    return dt2.isValid() ? dt2.toMSecsSinceEpoch() : 0;
 }
 
 } // namespace fincept::trading

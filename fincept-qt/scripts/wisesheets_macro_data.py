@@ -9,9 +9,11 @@ import html
 import requests
 from typing import Any, List, Dict
 
+import fincept_connector as fc
+
 FRED_CSV = "https://fred.stlouisfed.org/graph/fredgraph.csv"
 MULTPL = "https://www.multpl.com"
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; FinceptTerminal/4.5; +https://fincept.in)"}
+HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; FinceptTerminal/4.5; +https://finceptterminal.ai)"}
 
 session = requests.Session()
 adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=3)
@@ -34,7 +36,7 @@ def _fred(series_id: str, start_year: int = None, end_year: int = None) -> Any:
         r = session.get(FRED_CSV, params={"id": series_id}, timeout=30)
         r.raise_for_status()
     except requests.exceptions.RequestException as e:
-        return {"error": f"Request failed: {str(e)}"}
+        return {"error": fc.request_error("FRED", e)}
     lines = r.text.strip().splitlines()
     if not lines or "," not in lines[0]:
         return {"error": f"Unexpected FRED response for {series_id}"}
@@ -57,7 +59,7 @@ def _multpl(slug: str, start_year: int = None, end_year: int = None) -> Any:
         r = session.get(f"{MULTPL}/{slug}/table/by-year", timeout=30)
         r.raise_for_status()
     except requests.exceptions.RequestException as e:
-        return {"error": f"Request failed: {str(e)}"}
+        return {"error": fc.request_error("multpl.com", e)}
     rows = []
     for d, v in re.findall(r"<td>\s*([A-Z][a-z]{2} \d{1,2}, \d{4})\s*</td>\s*<td>(.*?)</td>", r.text, re.S):
         txt = html.unescape(re.sub(r"<[^>]+>", "", v)).strip().replace(",", "").replace("%", "")
@@ -105,11 +107,11 @@ def get_sp500_historical(start_year: int = None, end_year: int = None) -> Any:
     pe = _multpl("s-p-500-pe-ratio", start_year, end_year)
     if isinstance(prices, dict):
         return prices
-    pe_map = {r["date"][:4]: r["value"] for r in pe} if isinstance(pe, list) else {}
+    pe_map = {r["date"]: r["value"] for r in pe} if isinstance(pe, list) else {}
     rows: List[Dict] = []
     prev = None
     for r in prices:
-        row = {"date": r["date"], "price": r["value"], "pe_ratio": pe_map.get(r["date"][:4])}
+        row = {"date": r["date"], "price": r["value"], "pe_ratio": pe_map.get(r["date"])}
         if prev:
             row["change_pct"] = round((r["value"] / prev - 1) * 100, 2)
         prev = r["value"]
@@ -128,9 +130,12 @@ def get_gdp_historical(start_year: int = None, end_year: int = None) -> Any:
 def get_inflation_historical(start_year: int = None, end_year: int = None) -> Any:
     rows = _fred("CPIAUCSL")
     if isinstance(rows, list):
-        for i, r in enumerate(rows):
-            if i >= 12:
-                r["yoy_pct"] = round((r["value"] / rows[i - 12]["value"] - 1) * 100, 2)
+        # By date, not by position: the index has no figure for October 2025.
+        level = {r["date"]: r["value"] for r in rows}
+        for r in rows:
+            year_ago = level.get(f"{int(r['date'][:4]) - 1}{r['date'][4:]}")
+            if year_ago:
+                r["yoy_pct"] = round((r["value"] / year_ago - 1) * 100, 2)
         rows = [r for r in rows if _in_range(r["date"], start_year, end_year)]
     return _wrap("US CPI, all urban consumers (CPIAUCSL)", "index 1982-84=100", "FRED", rows)
 

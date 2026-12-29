@@ -44,7 +44,8 @@ struct CloudTurnRequest {
     int profile_id = 0;    ///< investment profile (0 = none)
     bool as_answer = false; ///< /chat/agent/stream/resume (falls back to a new message when nothing waits)
     /// Resuming after an app quit: adopt the stored answer to `text` if the server
-    /// finished it meanwhile, otherwise send `text` again.
+    /// finished it meanwhile. While the server may still be working on it, wait for that
+    /// answer; send `text` only when the server never got it, or has given it up.
     bool check_stored_first = false;
     int step = 0; ///< run step the turn's streamed text is filed under (text callbacks)
 };

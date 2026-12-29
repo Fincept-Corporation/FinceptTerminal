@@ -22,9 +22,60 @@ namespace fincept::screens {
 
 using namespace fincept::services::ma;
 
+namespace {
+/// A line of plain text at the top of a sub-tab: what it does with which inputs.
+QLabel* ma_merger_hint(const QString& text, QWidget* parent) {
+    auto* hint = new QLabel(text, parent);
+    hint->setWordWrap(true);
+    hint->setStyleSheet(QString("color:%1; font-size:%2px; font-family:%3;")
+                            .arg(ui::colors::TEXT_SECONDARY())
+                            .arg(ui::fonts::SMALL.get())
+                            .arg(ui::fonts::DATA_FAMILY));
+    return hint;
+}
+} // namespace
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // MODULE 2: MERGER ANALYSIS
 // ═══════════════════════════════════════════════════════════════════════════════
+
+QJsonObject MAModulePanel::merger_deal_params() const {
+    const auto value = [this](const char* name) {
+        const QDoubleSpinBox* spin = double_inputs_.value(QString::fromLatin1(name), nullptr);
+        return spin ? spin->value() : 0.0;
+    };
+    QJsonObject acquirer;
+    acquirer["revenue"] = value("acq_revenue");
+    acquirer["ebitda"] = value("acq_ebitda");
+    acquirer["net_income"] = value("acq_net_income");
+    acquirer["shares"] = value("acq_shares");
+    if (value("acq_share_price") > 0)
+        acquirer["share_price"] = value("acq_share_price");
+    QJsonObject target;
+    target["revenue"] = value("tgt_revenue");
+    target["net_income"] = value("tgt_net_income");
+    if (value("tgt_ebitda") > 0)
+        target["ebitda"] = value("tgt_ebitda");
+
+    QJsonObject params;
+    params["acquirer"] = acquirer;
+    params["target"] = target;
+    params["deal_value"] = value("deal_value");
+    params["premium"] = value("deal_premium") / 100.0;
+    params["cash_pct"] = value("cash_pct") / 100.0;
+    params["cash_from_balance_sheet"] = value("acq_cash_on_hand");
+    params["cost_of_debt"] = value("acq_cost_of_debt") / 100.0;
+    params["cash_yield"] = value("acq_cash_yield") / 100.0;
+    params["tax_rate"] = value("acq_tax_rate") / 100.0;
+    params["synergies"] = value("acq_synergies");
+    params["synergy_phase"] = QJsonArray{value("acq_syn_phase_1") / 100.0, value("acq_syn_phase_2") / 100.0,
+                                         value("acq_syn_phase_3") / 100.0};
+    params["integration_costs_y1"] = value("acq_integration_y1");
+    params["integration_costs_y2"] = value("acq_integration_y2");
+    params["amortization"] = value("acq_amortization");
+    params["earnings_growth"] = value("acq_earnings_growth") / 100.0;
+    return params;
+}
 
 QWidget* MAModulePanel::build_merger_panel() {
     auto* w = new QWidget(this);
@@ -82,6 +133,14 @@ QWidget* MAModulePanel::build_merger_panel() {
         double_inputs_["tgt_revenue"] = tgt_rev;
         ad_vl->addWidget(build_input_row(tr("Revenue") + " ($)", tgt_rev, ad));
 
+        // Optional: no figure of this tab needs it, the combined EBITDA of the Pro Forma and Contribution tabs does.
+        auto* tgt_ebitda = make_double_spin(0, 1e15, 0, 0, "", ad);
+        tgt_ebitda->setSpecialValueText(tr("not set"));
+        tgt_ebitda->setToolTip(
+            tr("Used by the Pro Forma, Contribution and Synergies tabs; left out there when not set"));
+        double_inputs_["tgt_ebitda"] = tgt_ebitda;
+        ad_vl->addWidget(build_input_row(tr("EBITDA") + " ($)", tgt_ebitda, ad));
+
         auto* tgt_ni = make_double_spin(-1e15, 1e15, 40e6, 0, "", ad);
         double_inputs_["tgt_net_income"] = tgt_ni;
         ad_vl->addWidget(build_input_row(tr("Net Income") + " ($)", tgt_ni, ad));
@@ -118,7 +177,7 @@ QWidget* MAModulePanel::build_merger_panel() {
         yield->setToolTip(tr("Pre-tax interest the acquirer's cash was earning (given up when it is spent)"));
         double_inputs_["acq_cash_yield"] = yield;
         ad_vl->addWidget(build_input_row(tr("Interest Earned on Cash"), yield, ad));
-        auto* tax = make_double_spin(0, 60, 21, 1, "%", ad);
+        auto* tax = make_double_spin(0, 60, ma_home_tax_pct(), 1, "%", ad);
         double_inputs_["acq_tax_rate"] = tax;
         ad_vl->addWidget(build_input_row(tr("Tax Rate"), tax, ad));
 
@@ -155,35 +214,7 @@ QWidget* MAModulePanel::build_merger_panel() {
         auto* ad_run = make_run_button(tr("RUN ACCRETION/DILUTION"), ad);
         connect(ad_run, &QPushButton::clicked, this, [this]() {
             status_label_->setText(tr("Running Accretion/Dilution..."));
-            QJsonObject params;
-            QJsonObject acquirer;
-            acquirer["revenue"] = double_inputs_["acq_revenue"]->value();
-            acquirer["ebitda"] = double_inputs_["acq_ebitda"]->value();
-            acquirer["net_income"] = double_inputs_["acq_net_income"]->value();
-            acquirer["shares"] = double_inputs_["acq_shares"]->value();
-            if (double_inputs_["acq_share_price"]->value() > 0)
-                acquirer["share_price"] = double_inputs_["acq_share_price"]->value();
-            params["acquirer"] = acquirer;
-            QJsonObject target;
-            target["revenue"] = double_inputs_["tgt_revenue"]->value();
-            target["net_income"] = double_inputs_["tgt_net_income"]->value();
-            params["target"] = target;
-            params["deal_value"] = double_inputs_["deal_value"]->value();
-            params["premium"] = double_inputs_["deal_premium"]->value() / 100.0;
-            params["cash_pct"] = double_inputs_["cash_pct"]->value() / 100.0;
-            params["cash_from_balance_sheet"] = double_inputs_["acq_cash_on_hand"]->value();
-            params["cost_of_debt"] = double_inputs_["acq_cost_of_debt"]->value() / 100.0;
-            params["cash_yield"] = double_inputs_["acq_cash_yield"]->value() / 100.0;
-            params["tax_rate"] = double_inputs_["acq_tax_rate"]->value() / 100.0;
-            params["synergies"] = double_inputs_["acq_synergies"]->value();
-            params["synergy_phase"] = QJsonArray{double_inputs_["acq_syn_phase_1"]->value() / 100.0,
-                                                 double_inputs_["acq_syn_phase_2"]->value() / 100.0,
-                                                 double_inputs_["acq_syn_phase_3"]->value() / 100.0};
-            params["integration_costs_y1"] = double_inputs_["acq_integration_y1"]->value();
-            params["integration_costs_y2"] = double_inputs_["acq_integration_y2"]->value();
-            params["amortization"] = double_inputs_["acq_amortization"]->value();
-            params["earnings_growth"] = double_inputs_["acq_earnings_growth"]->value() / 100.0;
-            MAAnalyticsService::instance().calculate_accretion_dilution(params);
+            MAAnalyticsService::instance().calculate_accretion_dilution(merger_deal_params());
         });
         ad_vl->addWidget(ad_run);
         ad_vl->addStretch();
@@ -195,9 +226,21 @@ QWidget* MAModulePanel::build_merger_panel() {
         syn_vl->setContentsMargins(12, 12, 12, 12);
         syn_vl->setSpacing(8);
 
+        syn_vl->addWidget(ma_merger_hint(tr("The percentages apply to the target's revenue and costs of the "
+                                            "Accretion/Dilution tab; its tax rate is used too."),
+                                         syn));
+
         auto* rev_syn = make_double_spin(0, 100, 5, 1, "%", syn);
+        rev_syn->setToolTip(tr("Extra yearly sales once fully reached, as a share of the target's revenue"));
         double_inputs_["rev_synergy_pct"] = rev_syn;
         syn_vl->addWidget(build_input_row(tr("Revenue Synergy %"), rev_syn, syn));
+
+        // Extra sales have costs of their own: only this part of them is a gain.
+        auto* rev_margin = make_double_spin(0, 100, 20, 1, "%", syn);
+        rev_margin->setToolTip(
+            tr("Profit before tax left from each unit of extra sales, after the cost of serving it"));
+        double_inputs_["rev_synergy_margin"] = rev_margin;
+        syn_vl->addWidget(build_input_row(tr("Margin on Extra Sales"), rev_margin, syn));
 
         auto* cost_syn = make_double_spin(0, 100, 10, 1, "%", syn);
         double_inputs_["cost_synergy_pct"] = cost_syn;
@@ -216,11 +259,17 @@ QWidget* MAModulePanel::build_merger_panel() {
             status_label_->setText(tr("Valuing Synergies..."));
             QJsonObject params;
             params["revenue_synergy_pct"] = double_inputs_["rev_synergy_pct"]->value() / 100.0;
+            params["revenue_synergy_margin"] = double_inputs_["rev_synergy_margin"]->value() / 100.0;
             params["cost_synergy_pct"] = double_inputs_["cost_synergy_pct"]->value() / 100.0;
             params["integration_cost"] = double_inputs_["integration_cost"]->value();
             params["discount_rate"] = double_inputs_["synergy_discount"]->value() / 100.0;
-            // The synergy percentages need a base to apply to: the target's revenue from the Accretion/Dilution tab.
-            params["target_revenue"] = double_inputs_["tgt_revenue"]->value();
+            // The synergy percentages need a base to apply to: the target's figures from the Accretion/Dilution tab.
+            const QJsonObject deal = merger_deal_params();
+            const QJsonObject target = deal["target"].toObject();
+            params["target_revenue"] = target["revenue"];
+            if (target.contains("ebitda"))
+                params["target_ebitda"] = target["ebitda"];
+            params["tax_rate"] = deal["tax_rate"];
             MAAnalyticsService::instance().value_synergies_dcf(params);
         });
         syn_vl->addWidget(syn_run);
@@ -233,34 +282,26 @@ QWidget* MAModulePanel::build_merger_panel() {
         pf_vl->setContentsMargins(12, 12, 12, 12);
         pf_vl->setSpacing(8);
 
+        pf_vl->addWidget(ma_merger_hint(tr("Projects the deal of the Accretion/Dilution tab: its companies, terms, "
+                                           "financing and synergies."),
+                                        pf));
+
         auto* pf_years = make_int_spin(1, 10, 3, pf);
         int_inputs_["pf_years"] = pf_years;
         pf_vl->addWidget(build_input_row(tr("Years to Project"), pf_years, pf));
 
         auto* pf_rev_g = make_double_spin(-50, 200, 8, 1, "%", pf);
+        pf_rev_g->setToolTip(tr("Yearly growth of both companies after year 1; margins stay the same, so profit grows "
+                                "at this rate too"));
         double_inputs_["pf_rev_growth"] = pf_rev_g;
         pf_vl->addWidget(build_input_row(tr("Revenue Growth"), pf_rev_g, pf));
 
         auto* pf_run = make_run_button(tr("BUILD PRO FORMA"), pf);
         connect(pf_run, &QPushButton::clicked, this, [this]() {
             status_label_->setText(tr("Building Pro Forma..."));
-            QJsonObject params;
+            QJsonObject params = merger_deal_params();
             params["years"] = int_inputs_["pf_years"]->value();
             params["revenue_growth"] = double_inputs_["pf_rev_growth"]->value() / 100.0;
-            // Re-use the acquirer/target and deal-term inputs from the accretion tab; without them the script
-            // assumes its own price, cash mix and share count.
-            params["deal_value"] = double_inputs_["deal_value"]->value();
-            params["cash_pct"] = double_inputs_["cash_pct"]->value() / 100.0;
-            QJsonObject acquirer;
-            acquirer["revenue"] = double_inputs_["acq_revenue"]->value();
-            acquirer["ebitda"] = double_inputs_["acq_ebitda"]->value();
-            acquirer["net_income"] = double_inputs_["acq_net_income"]->value();
-            acquirer["shares"] = double_inputs_["acq_shares"]->value();
-            params["acquirer"] = acquirer;
-            QJsonObject target;
-            target["revenue"] = double_inputs_["tgt_revenue"]->value();
-            target["net_income"] = double_inputs_["tgt_net_income"]->value();
-            params["target"] = target;
             MAAnalyticsService::instance().build_pro_forma(params);
         });
         pf_vl->addWidget(pf_run);
@@ -317,13 +358,8 @@ QWidget* MAModulePanel::build_merger_panel() {
         contrib_vl->setContentsMargins(12, 12, 12, 12);
         contrib_vl->setSpacing(8);
 
-        auto* contrib_hint = new QLabel(tr("Calculates each party's % contribution to the combined entity."), contrib);
-        contrib_hint->setWordWrap(true);
-        contrib_hint->setStyleSheet(QString("color:%1; font-size:%2px; font-family:%3;")
-                                        .arg(ui::colors::TEXT_SECONDARY())
-                                        .arg(ui::fonts::SMALL.get())
-                                        .arg(ui::fonts::DATA_FAMILY));
-        contrib_vl->addWidget(contrib_hint);
+        contrib_vl->addWidget(
+            ma_merger_hint(tr("Calculates each party's % contribution to the combined entity."), contrib));
 
         auto* contrib_own = make_double_spin(1, 100, 70, 1, "%", contrib);
         double_inputs_["contrib_ownership"] = contrib_own;
@@ -332,16 +368,10 @@ QWidget* MAModulePanel::build_merger_panel() {
         auto* contrib_run = make_run_button(tr("ANALYZE CONTRIBUTION"), contrib);
         connect(contrib_run, &QPushButton::clicked, this, [this]() {
             status_label_->setText(tr("Analyzing Contribution..."));
+            const QJsonObject deal = merger_deal_params();
             QJsonObject params;
-            QJsonObject acquirer;
-            acquirer["revenue"] = double_inputs_["acq_revenue"]->value();
-            acquirer["ebitda"] = double_inputs_["acq_ebitda"]->value();
-            acquirer["net_income"] = double_inputs_["acq_net_income"]->value();
-            params["acquirer"] = acquirer;
-            QJsonObject target;
-            target["revenue"] = double_inputs_["tgt_revenue"]->value();
-            target["net_income"] = double_inputs_["tgt_net_income"]->value();
-            params["target"] = target;
+            params["acquirer"] = deal["acquirer"];
+            params["target"] = deal["target"];
             // The script's ownership_split is the TARGET shareholders' share of the combined company.
             params["ownership_split"] = 1.0 - double_inputs_["contrib_ownership"]->value() / 100.0;
             MAAnalyticsService::instance().analyze_contribution(params);
@@ -430,6 +460,10 @@ QWidget* MAModulePanel::build_merger_panel() {
         double_inputs_["earn_probability"] = earn_prob;
         earn_vl->addWidget(build_input_row(tr("Achievement Probability"), earn_prob, earn));
 
+        auto* earn_rate = make_double_spin(0, 100, 10, 1, "%", earn);
+        double_inputs_["earn_discount_rate"] = earn_rate;
+        earn_vl->addWidget(build_input_row(tr("Discount Rate (per year)"), earn_rate, earn));
+
         auto* earn_run = make_run_button(tr("VALUE EARNOUT"), earn);
         connect(earn_run, &QPushButton::clicked, this, [this]() {
             status_label_->setText(tr("Valuing Earnout..."));
@@ -440,6 +474,7 @@ QWidget* MAModulePanel::build_merger_panel() {
             params["revenue_threshold"] = double_inputs_["earn_threshold"]->value();
             params["period"] = int_inputs_["earn_period"]->value();
             params["probability"] = double_inputs_["earn_probability"]->value() / 100.0;
+            params["discount_rate"] = double_inputs_["earn_discount_rate"]->value() / 100.0;
             MAAnalyticsService::instance().value_earnout(params);
         });
         earn_vl->addWidget(earn_run);
@@ -528,7 +563,9 @@ QWidget* MAModulePanel::build_merger_panel() {
         cvr_vl->setSpacing(8);
 
         auto* cvr_type = new QComboBox(cvr);
-        cvr_type->addItems({"milestone", "revenue", "regulatory"});
+        cvr_type->addItem(tr("milestone"), QStringLiteral("milestone"));
+        cvr_type->addItem(tr("revenue"), QStringLiteral("revenue"));
+        cvr_type->addItem(tr("regulatory"), QStringLiteral("regulatory"));
         cvr_type->setStyleSheet(QString("QComboBox { background:%1; color:%2; border:1px solid %3;"
                                         "font-family:%4; font-size:%5px; padding:4px 6px; }")
                                     .arg(ui::colors::BG_RAISED(), ui::colors::TEXT_PRIMARY(), ui::colors::BORDER_MED())
@@ -549,14 +586,19 @@ QWidget* MAModulePanel::build_merger_panel() {
         int_inputs_["cvr_expiry"] = cvr_expiry;
         cvr_vl->addWidget(build_input_row(tr("Expiry (yrs)"), cvr_expiry, cvr));
 
+        auto* cvr_rate = make_double_spin(0, 100, 12, 1, "%", cvr);
+        double_inputs_["cvr_discount_rate"] = cvr_rate;
+        cvr_vl->addWidget(build_input_row(tr("Discount Rate (per year)"), cvr_rate, cvr));
+
         auto* cvr_run = make_run_button(tr("VALUE CVR"), cvr);
         connect(cvr_run, &QPushButton::clicked, this, [this]() {
             status_label_->setText(tr("Valuing CVR..."));
             QJsonObject params;
-            params["type"] = combo_inputs_["cvr_type"]->currentText();
+            params["type"] = combo_inputs_["cvr_type"]->currentData().toString();
             params["max_payout"] = double_inputs_["cvr_max_payout"]->value();
             params["probability"] = double_inputs_["cvr_probability"]->value() / 100.0;
             params["expiry_years"] = int_inputs_["cvr_expiry"]->value();
+            params["discount_rate"] = double_inputs_["cvr_discount_rate"]->value() / 100.0;
             MAAnalyticsService::instance().value_cvr(params);
         });
         cvr_vl->addWidget(cvr_run);

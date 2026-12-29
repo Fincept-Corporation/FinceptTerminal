@@ -1,7 +1,7 @@
 #pragma once
-// Aggregator for the broker instrument sources added by the unified cross-broker
-// search work. Called once from InstrumentService alongside the original
-// first-party (zerodha/angelone/groww/fyers/dhan/icicidirect) registrations.
 namespace fincept::trading {
-void register_extra_instrument_sources();
-}
+
+/// Register every broker's instrument list with SymbolResolver. Repeating it does nothing.
+void register_instrument_sources();
+
+} // namespace fincept::trading

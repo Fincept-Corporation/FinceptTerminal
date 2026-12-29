@@ -28,7 +28,7 @@ if sys.platform == "win32":
 BLS_API_URL = "https://api.bls.gov/publicAPI/v2/timeseries/data/"
 BLS_FTP_BASE = "https://download.bls.gov/pub/time.series/"
 # download.bls.gov refuses anonymous user agents; BLS asks for a contact address in it.
-BLS_FILE_HEADERS = {"User-Agent": "Fincept-Terminal (support@fincept.in)"}
+BLS_FILE_HEADERS = {"User-Agent": "Fincept-Terminal (support@finceptterminal.ai)"}
 SEARCH_RESULT_LIMIT = 500
 
 # Survey Categories (from OpenBB constants)
@@ -206,7 +206,7 @@ class BLSDataAPI:
                                   data: Optional[str] = None) -> Dict[str, Any]:
         """Make async HTTP request with error handling"""
         try:
-            async with aiohttp.ClientSession(headers=headers) as session:
+            async with aiohttp.ClientSession(headers=headers, trust_env=True) as session:
                 if method.upper() == "GET":
                     async with session.get(url) as response:
                         if response.status == 200:

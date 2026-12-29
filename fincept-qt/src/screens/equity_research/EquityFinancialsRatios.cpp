@@ -556,16 +556,11 @@ void FinRatiosPage::fill_score(ScoreCard& card, const fin_an::Score& s, bool pio
     QString zone;
     const char* tone = "dim";
     if (ok) {
-        if (s.id == QLatin1String("piotroski")) {
-            zone = s.zone == fin_an::Zone::Safe ? tr("STRONG") : s.zone == fin_an::Zone::Distress ? tr("WEAK") : tr("MIXED");
-        } else if (s.id == QLatin1String("beneish")) {
-            zone = s.zone == fin_an::Zone::Safe       ? tr("UNLIKELY MANIPULATOR")
-                   : s.zone == fin_an::Zone::Distress ? tr("FLAG: LIKELY MANIPULATOR")
-                                                      : tr("GREY ZONE");
-        } else {
-            zone = fin_an::zone_text(s.zone).toUpper();
-        }
-        tone = s.zone == fin_an::Zone::Safe ? "ok" : s.zone == fin_an::Zone::Distress ? "danger" : "warn";
+        zone = fin_an::zone_label(s);
+        tone = s.zone == fin_an::Zone::Safe       ? "ok"
+               : s.zone == fin_an::Zone::Distress ? "danger"
+               : s.zone == fin_an::Zone::Grey     ? "warn"
+                                                  : "dim";
     }
     card.zone->setText(zone);
     card.zone->setVisible(ok);
@@ -722,17 +717,27 @@ void FinPeersPage::render() {
         double (*get)(const services::equity::PeerData&);
         bool percent;
         bool higher_better;
+        bool quarter = false; ///< the latest quarter against the same one a year before, not twelve months
     };
     static const Def kDefs[] = {
-        {QT_TRANSLATE_NOOP("EquityFinancials", "Gross margin"), [](const services::equity::PeerData& p) { return p.gross_margin; }, true, true},
-        {QT_TRANSLATE_NOOP("EquityFinancials", "Operating margin"), [](const services::equity::PeerData& p) { return p.operating_margin; }, true, true},
-        {QT_TRANSLATE_NOOP("EquityFinancials", "Net margin"), [](const services::equity::PeerData& p) { return p.profit_margin; }, true, true},
-        {QT_TRANSLATE_NOOP("EquityFinancials", "Revenue growth"), [](const services::equity::PeerData& p) { return p.revenue_growth; }, true, true},
-        {QT_TRANSLATE_NOOP("EquityFinancials", "Earnings growth"), [](const services::equity::PeerData& p) { return p.earnings_growth; }, true, true},
-        {QT_TRANSLATE_NOOP("EquityFinancials", "Return on equity"), [](const services::equity::PeerData& p) { return p.roe; }, true, true},
-        {QT_TRANSLATE_NOOP("EquityFinancials", "Return on assets"), [](const services::equity::PeerData& p) { return p.roa; }, true, true},
-        {QT_TRANSLATE_NOOP("EquityFinancials", "Debt ÷ equity"), [](const services::equity::PeerData& p) { return p.debt_to_equity / 100.0; }, false, false},
-        {QT_TRANSLATE_NOOP("EquityFinancials", "Current ratio"), [](const services::equity::PeerData& p) { return p.current_ratio; }, false, true},
+        {QT_TRANSLATE_NOOP("EquityFinancials", "Gross margin"),
+         [](const services::equity::PeerData& p) { return p.gross_margin; }, true, true},
+        {QT_TRANSLATE_NOOP("EquityFinancials", "Operating margin"),
+         [](const services::equity::PeerData& p) { return p.operating_margin; }, true, true},
+        {QT_TRANSLATE_NOOP("EquityFinancials", "Net margin"),
+         [](const services::equity::PeerData& p) { return p.profit_margin; }, true, true},
+        {QT_TRANSLATE_NOOP("EquityFinancials", "Revenue growth (qtr YoY)"),
+         [](const services::equity::PeerData& p) { return p.revenue_growth; }, true, true, true},
+        {QT_TRANSLATE_NOOP("EquityFinancials", "Earnings growth (qtr YoY)"),
+         [](const services::equity::PeerData& p) { return p.earnings_growth; }, true, true, true},
+        {QT_TRANSLATE_NOOP("EquityFinancials", "Return on equity"),
+         [](const services::equity::PeerData& p) { return p.roe; }, true, true},
+        {QT_TRANSLATE_NOOP("EquityFinancials", "Return on assets"),
+         [](const services::equity::PeerData& p) { return p.roa; }, true, true},
+        {QT_TRANSLATE_NOOP("EquityFinancials", "Debt ÷ equity"),
+         [](const services::equity::PeerData& p) { return p.debt_to_equity / 100.0; }, false, false},
+        {QT_TRANSLATE_NOOP("EquityFinancials", "Current ratio"),
+         [](const services::equity::PeerData& p) { return p.current_ratio; }, false, true},
     };
     // Yahoo leaves a missing ratio at 0: zero is "not reported" here.
     auto usable = [](double v) { return std::isfinite(v) && v != 0.0; };
@@ -761,10 +766,12 @@ void FinPeersPage::render() {
         const fin_an::Unit u = d.percent ? fin_an::Unit::Percent : fin_an::Unit::Multiple;
         r.value_text = fin_value(v, u, {});
         r.median_text = fin_value(r.median, u, {});
-        r.tip = tr("%1 of %2 peers report it · range %3 – %4 · trailing figures from Yahoo Finance for every company")
-                    .arg(vals.size())
-                    .arg(others.size())
-                    .arg(fin_value(r.lo, u, {}), fin_value(r.hi, u, {}));
+        r.tip =
+            tr("%1 of %2 peers report it · range %3 – %4 · %5 from Yahoo Finance for every company")
+                .arg(vals.size())
+                .arg(others.size())
+                .arg(fin_value(r.lo, u, {}), fin_value(r.hi, u, {}),
+                     d.quarter ? tr("the latest quarter against the same one a year before") : tr("trailing figures"));
         rows.append(r);
         if (summary.size() < 3)
             summary << tr("%1 %2 vs median %3").arg(r.label, r.value_text, r.median_text);
@@ -782,10 +789,12 @@ void FinPeersPage::render() {
         bullets_->set_summary(summary.join(QStringLiteral("; ")));
         bullets_->setMinimumHeight(bullets_->sizeHint().height());
     }
-    note_->setText(tr("Peers: %1. Trailing-twelve-month ratios from Yahoo Finance for this company and its peers alike "
-                      "(so they may differ slightly from the statement-based figures on the other sections). Band = "
-                      "peer range, darker band = middle half, tick = median.")
-                       .arg(names.join(QStringLiteral(", "))));
+    note_->setText(
+        tr("Peers: %1. Trailing-twelve-month ratios, and growth of the latest quarter over the same one a year "
+           "before, from Yahoo Finance for this company and its peers alike "
+           "(so they may differ slightly from the statement-based figures on the other sections). Band = "
+           "peer range, darker band = middle half, tick = median.")
+            .arg(names.join(QStringLiteral(", "))));
 }
 
 } // namespace fincept::screens

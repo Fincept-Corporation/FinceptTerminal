@@ -136,7 +136,7 @@ class MNBWrapper:
         if not text or text.strip() in ("", "N/A"):
             return None
         try:
-            return round(float(text.strip().replace(",", ".")), 6) / unit
+            return round(float(text.strip().replace(",", ".")) / unit, 8)
         except ValueError:
             return None
 
@@ -233,10 +233,22 @@ class MNBWrapper:
         """Historical rates for a single currency vs HUF."""
         if start_date is None:
             start_date = (date.today() - timedelta(days=90)).isoformat()
-        result = self.get_range(start_date, end_date, [currency.upper()])
-        if result.get("success"):
-            result["currency"] = currency.upper()
-            result["note"]     = f"HUF per 1 {currency.upper()}"
+        currency = currency.upper()
+        result = self.get_range(start_date, end_date, [currency])
+        if not result.get("success"):
+            return result
+        if not any(currency in row for row in result["data"]):
+            # The bank answers an unknown code with the dates alone
+            known = sorted(self.get_today().get("rates") or {})
+            if known and currency not in known:
+                error, code = (f"The Hungarian central bank has no rate for {currency}. It has: {', '.join(known)}",
+                               "bad_args")
+            else:
+                error, code = (f"The Hungarian central bank published no {currency} rate from {start_date} to "
+                               f"{result['end_date']}", "no_data")
+            return {**MNBError(f"currency/{currency}", error).to_dict(), "code": code}
+        result["currency"] = currency
+        result["note"]     = f"HUF per 1 {currency}"
         return result
 
     def get_usd_huf(self, start_date: Optional[str] = None,

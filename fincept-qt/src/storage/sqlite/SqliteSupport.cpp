@@ -4,10 +4,12 @@
 #include "core/privacy/LogRedact.h"
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QSqlQuery>
 #include <QStorageInfo>
+#include <QThread>
 #include <QVariant>
 
 namespace fincept::db {
@@ -491,6 +493,69 @@ Result<void> backup_to(QSqlDatabase& db, const QString& path, SqlErrorKind* kind
     LOG_INFO(kSupportTag, QString("Database backed up db=%1 backup=%2 size=\"%3\"")
                               .arg(support_label(db), privacy::redact_home(path), support_mb(QFileInfo(path).size())));
     return Result<void>::ok();
+}
+
+FileUse file_use(QSqlDatabase& db) {
+    FileUse use;
+    const qint64 page = support_scalar(db, QStringLiteral("PRAGMA page_size")).toLongLong();
+    const qint64 pages = support_scalar(db, QStringLiteral("PRAGMA page_count")).toLongLong();
+    use.free = support_scalar(db, QStringLiteral("PRAGMA freelist_count")).toLongLong() * page;
+    use.live = qMax<qint64>(0, pages * page - use.free);
+    use.shrinks = support_scalar(db, QStringLiteral("PRAGMA auto_vacuum")).toInt() == 2; // INCREMENTAL
+    return use;
+}
+
+void prepare_new_file(QSqlDatabase& db) {
+    if (support_scalar(db, QStringLiteral("PRAGMA page_count")).toInt() == 0)
+        support_pragma(db, QStringLiteral("PRAGMA auto_vacuum = INCREMENTAL"));
+}
+
+bool rewrite_if_worth(QSqlDatabase& db, qint64 min_free) {
+    constexpr qint64 kMaxLive = 512LL * 1024 * 1024;
+    const FileUse use = file_use(db);
+    if (use.shrinks || use.free < min_free || use.free < use.live / 3 || use.live > kMaxLive)
+        return false;
+    // The rows are written twice: to a temporary file and, through the -wal, back.
+    const QStorageInfo storage(QFileInfo(db.databaseName()).absolutePath());
+    if (storage.isValid() && storage.isReady() && storage.bytesAvailable() < 2 * use.live + min_free)
+        return false;
+    QElapsedTimer t;
+    t.start();
+    support_pragma(db, QStringLiteral("PRAGMA auto_vacuum = INCREMENTAL"));
+    QSqlQuery q(db);
+    if (!q.exec(QStringLiteral("VACUUM"))) {
+        LOG_WARN(
+            kSupportTag,
+            QString("The unused space of %1 could not be given back: %2").arg(support_label(db), q.lastError().text()));
+        return false;
+    }
+    checkpoint_truncate(db);
+    LOG_INFO(kSupportTag, QString("Database rewritten db=%1 freed=\"%2\" size=\"%3\" duration_ms=%4")
+                              .arg(support_label(db), support_mb(use.free), support_mb(use.live))
+                              .arg(t.elapsed()));
+    return true;
+}
+
+qint64 shrink(QSqlDatabase& db, qint64 keep, const std::function<bool()>& stop) {
+    constexpr int kPages = 256;
+    const FileUse before = file_use(db);
+    if (!before.shrinks)
+        return 0;
+    FileUse now = before;
+    while (now.free > keep && !stop()) {
+        QSqlQuery q(db);
+        if (!q.exec(QStringLiteral("PRAGMA incremental_vacuum(%1)").arg(kPages)))
+            break;         // busy: another time
+        while (q.next()) { // one row per page; it does nothing beyond what is fetched
+        }
+        const qint64 free = support_scalar(db, QStringLiteral("PRAGMA freelist_count")).toLongLong() *
+                            support_scalar(db, QStringLiteral("PRAGMA page_size")).toLongLong();
+        if (free >= now.free)
+            break;
+        now.free = free;
+        QThread::msleep(5);
+    }
+    return before.free - now.free;
 }
 
 bool has_fts5(QSqlDatabase& db) {

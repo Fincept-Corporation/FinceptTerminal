@@ -9,6 +9,8 @@
 // ThemeManager::appearance_settled (a stylesheet only when its text changed).
 #pragma once
 
+#include "core/report/ReportBlocks.h"
+
 #include <QFrame>
 #include <QHash>
 #include <QPointer>
@@ -140,5 +142,10 @@ QString csv_number(double v);
 /// user cancelled or the write failed (a message box says why).
 bool export_csv(QWidget* parent, const QString& suggested_name, const QStringList& headers,
                 const QVector<QStringList>& rows);
+
+/// The rows and columns of a table that are on show, as they read on screen: for "Add to report".
+/// Row headings, when shown, are the first column; a column without any text (an in-cell chart) is
+/// left out.
+report::PayloadTable report_table(const QTableView* table, const QString& title, const QString& note = {});
 
 } // namespace fincept::screens::er_ui

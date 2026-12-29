@@ -8,12 +8,13 @@
 #include "core/config/EditionIdentity.h"
 #include "core/logging/LogSettings.h"
 #include "core/logging/Logger.h"
+#include "screens/settings/SettingsRowHelpers.h"
+#include "screens/settings/SettingsStyles.h"
 #include "services/harness/HarnessRegistry.h"
 #include "storage/sqlite/Database.h"
 #include "storage/sqlite/migrations/MigrationRunner.h"
-#include "screens/settings/SettingsRowHelpers.h"
-#include "screens/settings/SettingsStyles.h"
 #include "ui/theme/Theme.h"
+#include "ui/widgets/DiagnosticsDialog.h"
 #include "ui/widgets/MnemonicText.h"
 
 #include <QApplication>
@@ -270,8 +271,7 @@ void LoggingSection::build_ui() {
     diag_title_->setStyleSheet(sub_title_ss());
     vl->addWidget(diag_title_);
 
-    diag_desc_ = new QLabel(tr("Copies a summary of this installation and the last 200 warnings and errors, "
-                               "with file paths, addresses, keys and tokens removed, for a support request."));
+    diag_desc_ = new QLabel(diagnostics_note());
     diag_desc_->setStyleSheet(label_ss());
     diag_desc_->setWordWrap(true);
     vl->addWidget(diag_desc_);
@@ -289,7 +289,16 @@ void LoggingSection::build_ui() {
         });
         LOG_INFO("Settings", "Diagnostics copied to the clipboard");
     });
-    vl->addWidget(copy_diag_btn_);
+    save_diag_btn_ = new QPushButton(tr("Save Diagnostics…"));
+    save_diag_btn_->setStyleSheet(btn_secondary_ss());
+    save_diag_btn_->setMinimumSize(180, 30);
+    save_diag_btn_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    connect(save_diag_btn_, &QPushButton::clicked, this, [this]() { ui::DiagnosticsDialog::show_now(this); });
+    auto* diag_row = new QHBoxLayout;
+    diag_row->addWidget(copy_diag_btn_);
+    diag_row->addWidget(save_diag_btn_);
+    diag_row->addStretch();
+    vl->addLayout(diag_row);
 
     retranslateUi(); // fills the override notice
     vl->addStretch();
@@ -334,10 +343,11 @@ void LoggingSection::retranslateUi() {
     if (diag_title_)
         diag_title_->setText(tr("Diagnostics"));
     if (diag_desc_)
-        diag_desc_->setText(tr("Copies a summary of this installation and the last 200 warnings and errors, "
-                               "with file paths, addresses, keys and tokens removed, for a support request."));
+        diag_desc_->setText(diagnostics_note());
     if (copy_diag_btn_)
         copy_diag_btn_->setText(tr("Copy Diagnostics (Redacted)"));
+    if (save_diag_btn_)
+        save_diag_btn_->setText(tr("Save Diagnostics…"));
     if (override_lbl_) {
         const QString active = Logger::instance().level_overrides();
         override_lbl_->setText(active.isEmpty()
@@ -359,6 +369,13 @@ void LoggingSection::retranslateUi() {
                 del_btn->setText(tr("Remove"));
         }
     }
+}
+
+QString LoggingSection::diagnostics_note() {
+    return tr(
+        "For a support request, with file paths, addresses, keys and tokens removed. Copy takes a summary of this "
+        "installation and the last 200 warnings and errors. Save puts the logs, your settings and notes about "
+        "crashes into one file; you see everything before it is saved.");
 }
 
 QString LoggingSection::diagnostics_text() const {

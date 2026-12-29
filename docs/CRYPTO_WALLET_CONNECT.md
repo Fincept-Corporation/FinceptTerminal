@@ -1,4 +1,4 @@
-# Connect your wallet — Crypto Center
+# Connect a Solana wallet: Phantom, Solflare, Backpack, Ledger
 
 The **Crypto Center** is where Fincept Terminal reads your $FNCPT identity. It shows your public address, SOL balance, $FNCPT balance, and live USD value. **Your private keys never touch the terminal.**
 

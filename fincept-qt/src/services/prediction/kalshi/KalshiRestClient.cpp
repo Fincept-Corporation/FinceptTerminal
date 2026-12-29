@@ -1,5 +1,6 @@
 #include "services/prediction/kalshi/KalshiRestClient.h"
 
+#include "core/config/Brand.h"
 #include "core/logging/Logger.h"
 
 #include <QDateTime>
@@ -49,6 +50,12 @@ static double str_or_num(const QJsonValue& v) {
     return v.toDouble();
 }
 
+/// Whether the taker of a public trade sold YES, which is buying NO. `taker_side` is announced to go.
+static bool kalshi_taker_sold(const QJsonObject& trade) {
+    const QString side = trade.value("taker_outcome_side").toString(trade.value("taker_side").toString());
+    return side.compare(QLatin1String("no"), Qt::CaseInsensitive) == 0;
+}
+
 // ── Market mapping ──────────────────────────────────────────────────────────
 
 static pr::PredictionMarket parse_market(const QJsonObject& obj) {
@@ -78,8 +85,10 @@ static pr::PredictionMarket parse_market(const QJsonObject& obj) {
     // compare case-insensitively since casing has varied across API versions.
     const QString status = obj.value("status").toString().toLower();
     m.active = (status == QStringLiteral("open") || status == QStringLiteral("active"));
-    m.closed = (status == QStringLiteral("closed") || status == QStringLiteral("settled") ||
-                status == QStringLiteral("finalized") || status == QStringLiteral("determined"));
+    static const QStringList kEnded = {QStringLiteral("closed"),    QStringLiteral("settled"),
+                                       QStringLiteral("finalized"), QStringLiteral("determined"),
+                                       QStringLiteral("disputed"),  QStringLiteral("amended")};
+    m.closed = kEnded.contains(status);
 
     pr::Outcome yes;
     yes.name = QStringLiteral("Yes");
@@ -104,6 +113,7 @@ static pr::PredictionMarket parse_market(const QJsonObject& obj) {
     m.extras.insert(QStringLiteral("yes_ask_dollars"), str_or_num(obj.value("yes_ask_dollars")));
     m.extras.insert(QStringLiteral("no_ask_dollars"), str_or_num(obj.value("no_ask_dollars")));
     m.extras.insert(QStringLiteral("open_time"), obj.value("open_time").toString());
+    m.extras.insert(QStringLiteral("fee_waiver_until"), obj.value("fee_waiver_expiration_time").toString());
     m.extras.insert(QStringLiteral("last_price_dollars"), str_or_num(obj.value("last_price_dollars")));
     m.extras.insert(QStringLiteral("volume_24h_fp"), fp_to_double(obj.value("volume_24h_fp")));
     m.extras.insert(QStringLiteral("can_close_early"), obj.value("can_close_early").toBool());
@@ -134,6 +144,12 @@ static pr::PredictionEvent parse_event(const QJsonObject& obj) {
     e.closed = (status == QStringLiteral("closed") || status == QStringLiteral("settled"));
 
     const QString series = obj.value("series_ticker").toString();
+    e.extras.insert(QStringLiteral("series_ticker"), series);
+    if (const QJsonValue one = obj.value("mutually_exclusive"); one.isBool())
+        e.extras.insert(QStringLiteral("mutually_exclusive"), one.toBool());
+    // An event may have its own fees; without these the series' apply.
+    e.extras.insert(QStringLiteral("fee_type_override"), obj.value("fee_type_override").toVariant());
+    e.extras.insert(QStringLiteral("fee_multiplier_override"), obj.value("fee_multiplier_override").toVariant());
     const auto mk_arr = obj.value("markets").toArray();
     e.markets.reserve(mk_arr.size());
     for (const auto& v : mk_arr) {
@@ -186,7 +202,7 @@ QString KalshiRestClient::absolute_url(const QString& path) const {
 
 void KalshiRestClient::get_json(const QString& path, JsonCallback on_success, const QString& error_ctx) {
     QNetworkRequest req{QUrl(absolute_url(path))};
-    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("FinceptTerminal/4.0"));
+    req.setHeader(QNetworkRequest::UserAgentHeader, brand::user_agent());
     auto* reply = nam_->get(req);
     QPointer<KalshiRestClient> self = this;
     connect(reply, &QNetworkReply::finished, this, [self, reply, on_success, error_ctx]() {
@@ -202,7 +218,7 @@ void KalshiRestClient::get_json(const QString& path, JsonCallback on_success, co
         // A large answer (the series list is several MB) took over 2 s to parse here, on the GUI
         // thread, and froze the window while Kalshi loaded. Parse big payloads on a pool thread
         // and deliver the document back on this object's thread; small ones stay inline.
-        constexpr qsizetype kParseOffThreadBytes = 256 * 1024;
+        constexpr qsizetype kParseOffThreadBytes = 256LL * 1024;
         if (data.size() >= kParseOffThreadBytes) {
             QThreadPool::globalInstance()->start([self, data, on_success, error_ctx]() {
                 QJsonParseError perr;
@@ -314,7 +330,7 @@ void KalshiRestClient::fetch_markets_by_tickers(const QStringList& tickers, Mark
     u.setQuery(q);
 
     QNetworkRequest req{u};
-    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("FinceptTerminal/4.0"));
+    req.setHeader(QNetworkRequest::UserAgentHeader, brand::user_agent());
     // get_json() sets no timeout; a stalled socket would pin the hub topic until its refresh_timeout.
     req.setTransferTimeout(15000);
     auto* reply = nam_->get(req);
@@ -376,7 +392,7 @@ void KalshiRestClient::fetch_open_series_markets(const QString& series_ticker, i
     u.setQuery(q);
 
     QNetworkRequest req{u};
-    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("FinceptTerminal/4.0"));
+    req.setHeader(QNetworkRequest::UserAgentHeader, brand::user_agent());
     req.setTransferTimeout(15000);
     auto* reply = nam_->get(req);
     connect(reply, &QNetworkReply::finished, this,
@@ -636,10 +652,7 @@ void KalshiRestClient::fetch_market_trades(const QString& ticker, int limit, con
                 const auto o = v.toObject();
                 pr::PredictionTrade t;
                 t.asset_id = o.value("ticker").toString() + QStringLiteral(":yes");
-                // taker_side is "yes"/"no"; map to BUY/SELL for the
-                // unified shape. YES-taker = BUY of YES; NO-taker = SELL.
-                const QString ts_side = o.value("taker_side").toString().toLower();
-                t.side = (ts_side == QStringLiteral("no")) ? QStringLiteral("SELL") : QStringLiteral("BUY");
+                t.side = kalshi_taker_sold(o) ? QStringLiteral("SELL") : QStringLiteral("BUY");
                 t.outcome = QStringLiteral("Yes"); // price and side are both in YES terms
                 t.price = str_or_num(o.value("yes_price_dollars"));
                 t.size = fp_to_double(o.value("count_fp"));
@@ -659,8 +672,7 @@ void KalshiRestClient::fetch_market_trades(const QString& ticker, int limit, con
 static pr::PredictionTrade parse_trade(const QJsonObject& o) {
     pr::PredictionTrade t;
     t.asset_id = o.value("ticker").toString() + QStringLiteral(":yes");
-    const QString ts_side = o.value("taker_side").toString().toLower();
-    t.side = (ts_side == QStringLiteral("no")) ? QStringLiteral("SELL") : QStringLiteral("BUY");
+    t.side = kalshi_taker_sold(o) ? QStringLiteral("SELL") : QStringLiteral("BUY");
     t.outcome = QStringLiteral("Yes"); // price and side are both in YES terms
     t.price = str_or_num(o.value("yes_price_dollars"));
     t.size = fp_to_double(o.value("count_fp"));

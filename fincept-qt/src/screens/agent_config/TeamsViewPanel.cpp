@@ -397,7 +397,7 @@ void TeamsViewPanel::setup_connections() {
         run_btn_->setEnabled(true);
         run_btn_->setText(tr("RUN TEAM"));
         if (r.success) {
-            agent_result::show_markdown(result_display_, r.response);
+            agent_result::show_markdown(result_display_, r.display_text());
             set_exec_status(exec_status_, tr("Completed in %1").arg(agent_result::duration(r.execution_time_ms)),
                             ui::colors::SUCCESS());
             log_display_->append(QString("[DONE] Team completed (%1)").arg(agent_result::duration(r.execution_time_ms)));
@@ -434,7 +434,7 @@ void TeamsViewPanel::setup_connections() {
         run_btn_->setEnabled(true);
         run_btn_->setText(tr("RUN TEAM"));
         if (r.success) {
-            agent_result::show_markdown(result_display_, r.response);
+            agent_result::show_markdown(result_display_, r.display_text());
             set_exec_status(exec_status_, tr("Completed in %1").arg(agent_result::duration(r.execution_time_ms)),
                             ui::colors::SUCCESS());
             log_display_->append(QString("[DONE] Team completed (%1)").arg(agent_result::duration(r.execution_time_ms)));
@@ -627,6 +627,7 @@ void TeamsViewPanel::run_team() {
     QJsonArray members;
     for (const auto& m : team_members_) {
         QJsonObject member;
+        member["agent_id"] = m.id;
         member["name"] = m.name;
         member["role"] = m.description;
 
@@ -661,8 +662,13 @@ void TeamsViewPanel::run_team() {
                 ta.append(t);
             member["tools"] = ta;
         }
-        if (fresh_config.contains("instructions"))
-            member["instructions"] = fresh_config["instructions"];
+        // Its access to the terminal's tools and MCP servers is the one it has alone.
+        for (const char* key : {"instructions", "terminal_tools_enabled", "allow_destructive_tools",
+                                "include_external_mcp", "tools_dry_run", "tool_filter", "mcp_server_ids"}) {
+            const QLatin1StringView k(key);
+            if (fresh_config.contains(k))
+                member[k] = fresh_config[k];
+        }
         members.append(member);
         log_display_->append(QString("  [MEMBER] %1").arg(m.name));
     }

@@ -8,9 +8,10 @@ Input (stdin JSON):
     "method":         "max_sharpe",             # see STRATEGIES below
     "returns_method": "mean_historical",        # mean_historical | ema | capm | james_stein
     "risk_model":     "sample_covariance",      # sample_covariance | ledoit_wolf | semicovariance | exponential
-    "risk_free_rate": 0.04,                     # annual, fraction; optional, default 0.04
+    "risk_free_rate": 0.04,                     # annual, fraction; absent = 0, and a warning says so
     "period": "1y",                             # history window: 6mo|1y|2y|3y|5y|10y
-    "base_currency": "USD",                     # prices converted into it (FX risk included)
+    "base_currency": "USD",                     # prices converted into it (FX risk included);
+                                                #   absent = USD, and a warning says so
     "currencies": {"VOD.L": "GBp"},             # quoted currency per symbol (else from the suffix)
     "benchmark": "SPY",                         # its trading days are the observation calendar
     "periods_per_year": 252,                    # else measured from that calendar
@@ -22,6 +23,9 @@ Input (stdin JSON):
   not converge is flagged in "warnings" (and its weights are the best point found).
   Frontier points whose solve failed are dropped ("frontier_failed" counts them).
   Values that cannot be computed are null (never 0).
+  max_sharpe / black_litterman: when no allowed mix is expected to beat the risk-free
+  rate the Sharpe ratio cannot rank portfolios, and the minimum-volatility weights are
+  returned instead ("strategy_used", and "fallback" in the comparison rows, say so).
 
 Output (stdout JSON):
   {
@@ -29,7 +33,9 @@ Output (stdout JSON):
     "expected_annual_return": 0.142,
     "annual_volatility":      0.178,
     "sharpe_ratio":           1.25,
-    "strategy":               "max_sharpe",
+    "strategy":               "max_sharpe",          # the method asked for
+    "strategy_used":          "max_sharpe",          # "min_volatility" when it fell back
+    "risk_free_rate": 0.04, "risk_free_known": true,
     "frontier": [                                    # 40 points on efficient frontier
       {"volatility": 0.10, "return": 0.06, "sharpe": 0.20},
       ...
@@ -41,9 +47,11 @@ Output (stdout JSON):
       "hrp":             {...},
       "equal_weight":    {...}
     },
-    "current":   {"return": ..., "volatility": ..., "sharpe": ...},   # today's weights, same model
+    "current":   {"return": ..., "volatility": ..., "sharpe": ...},   # today's weights on the frontier's returns
+    "current_on_result_returns": {...},   # today's weights on the returns behind the headline figures
+                                          #   (differs from "current" for black_litterman: posterior returns)
     "assets":    {"AAPL": {"return": ..., "volatility": ...}, ...},  # each holding on its own
-    "implied_returns":   {...},   # Black-Litterman equilibrium prior (current weights)
+    "implied_returns":   {...},   # Black-Litterman equilibrium prior: rf + delta*Sigma*w (current weights)
     "posterior_returns": {...},   # prior blended with the historical-return views
     "returns_model": "...", "risk_model": "...", "periods_per_year": 252.0
   }
@@ -115,6 +123,11 @@ def fetch_returns(symbols, period="1y", base="USD", currencies=None, benchmark="
     rets = rets[rets.index >= start]
     rets = rets[rets.notna().any(axis=1)].fillna(0.0)
     bl = mk["bench_level"]
+    if bl is not None and len(rets):
+        # On the benchmark's days, which `ppy` counts: a coin moves on 365 days a year, and 365 daily means
+        # annualised by 252 understate the return and the risk of every holding beside it.
+        cal = bl.index[bl.index >= rets.index[0]]
+        rets = pd.DataFrame({s: pm.compound_onto(rets[s], cal) for s in available}).reindex(cal).fillna(0.0)
     ppy = pm.calendar_periods_per_year(bl.index) if bl is not None else pm.calendar_periods_per_year(rets.index)
     return rets, ppy, warnings
 
@@ -203,7 +216,7 @@ def risk_model_cov(returns_df, method, rf_daily):
     return returns_df.cov().values                  # sample_covariance
 
 
-def build_params(returns_df, returns_method="mean_historical", risk_model="sample_covariance", rf=0.04, ppy=None):
+def build_params(returns_df, returns_method="mean_historical", risk_model="sample_covariance", rf=0.0, ppy=None):
     """Return (mean_returns_annual, cov_annual, n, periods_per_year) from a returns DataFrame."""
     if not ppy:
         ppy = periods_per_year(returns_df.index)
@@ -255,9 +268,11 @@ def hrp_weights(cov):
 
 
 def black_litterman_returns(mean_ret, cov, w_mkt, rf, delta=None):
-    """Posterior expected returns. Prior: market-implied equilibrium pi = delta*Sigma*w_mkt
-    (w_mkt = the caller's current weights). Views: the chosen historical-return estimate,
-    one absolute view per asset with He-Litterman confidence Omega = diag(tau*Sigma).
+    """Posterior expected returns. Prior: market-implied equilibrium pi = rf + delta*Sigma*w_mkt
+    (w_mkt = the caller's current weights). delta*Sigma*w is the EXCESS return at which w_mkt
+    is the max-Sharpe portfolio; the views and the Sharpe ratio are on total returns, so the
+    risk-free rate is added back. Views: the chosen historical-return estimate, one absolute
+    view per asset with He-Litterman confidence Omega = diag(tau*Sigma).
     Returns (pi, posterior, delta)."""
     n = len(mean_ret)
     if delta is None:
@@ -266,7 +281,7 @@ def black_litterman_returns(mean_ret, cov, w_mkt, rf, delta=None):
         port_var = float(w_mkt @ cov @ w_mkt)
         delta = (port_ret - rf) / port_var if port_var > 0 else 2.5
         delta = float(min(5.0, max(1.0, delta)))
-    pi = delta * cov @ w_mkt
+    pi = rf + delta * cov @ w_mkt
     tau_sigma = BL_TAU * cov
     omega = np.diag(np.clip(np.diag(tau_sigma), 1e-12, None))
     p = np.eye(n)
@@ -281,10 +296,54 @@ def black_litterman_returns(mean_ret, cov, w_mkt, rf, delta=None):
     return pi, posterior, delta
 
 
-def run_strategy(strategy, mean_ret, cov, n, extra=None, rf=0.04):
+def best_return(mu, w0, bounds, constraints):
+    """(weights, annual return) of the highest expected return the bounds and caps allow.
+    (None, highest single expected return) when the solve fails: no mix can beat that one."""
+    from scipy.optimize import minimize
+
+    mu = np.asarray(mu, dtype=float)
+    res = minimize(lambda w: -float(np.dot(w, mu)), w0, method="SLSQP", bounds=bounds, constraints=constraints,
+                   options={"ftol": 1e-12, "maxiter": 1000})
+    if res.success:
+        return res.x, float(np.dot(res.x, mu))
+    return None, float(np.max(mu))
+
+
+def solve_max_sharpe(mu, port_vol, rf, w0, bounds, constraints):
+    """Highest (w·mu − rf) / σ(w) the bounds and caps allow: (solver result, fallback, best return).
+
+    The ratio ranks portfolios only while their expected return beats the risk-free rate:
+    below it more volatility makes it LESS negative, so a maximiser walks to the riskiest
+    holding. When no allowed mix beats the rate, the minimum-volatility portfolio is
+    returned with fallback = "min_volatility". Otherwise the solve starts from a mix that
+    does beat it, where the ratio has a single maximum."""
+    from scipy.optimize import minimize
+
+    mu = np.asarray(mu, dtype=float)
+    options = {"ftol": 1e-9, "maxiter": 1000}
+
+    def excess(w):
+        return float(np.dot(w, mu)) - rf
+
+    def neg_sharpe(w):
+        v = port_vol(w)
+        return -excess(w) / v if v > 1e-10 else 0.0
+
+    top_w, top_ret = best_return(mu, w0, bounds, constraints)
+    if top_ret > rf + 1e-9:
+        start = w0 if excess(w0) > 0 or top_w is None else top_w
+        res = minimize(neg_sharpe, start, method="SLSQP", bounds=bounds, constraints=constraints, options=options)
+        if excess(res.x) > 0:
+            return res, None, top_ret
+    res = minimize(port_vol, w0, method="SLSQP", bounds=bounds, constraints=constraints, options=options)
+    return res, "min_volatility", top_ret
+
+
+def run_strategy(strategy, mean_ret, cov, n, extra=None, rf=0.0):
     """
     Returns dict: {weights, return, volatility, sharpe} or {error}.
-    weights is a numpy array of length n.
+    weights is a numpy array of length n. max_sharpe / black_litterman add
+    fallback = "min_volatility" (and best_return) when no mix beats the risk-free rate.
     """
     if extra is None:
         extra = {}
@@ -298,15 +357,16 @@ def run_strategy(strategy, mean_ret, cov, n, extra=None, rf=0.04):
 
     def port_ret(w):  return float(np.dot(w, mean_ret))
     def port_vol(w):  return float(np.sqrt(max(np.dot(w, np.dot(cov, w)), 0.0)))
-    def neg_sharpe(w):
-        r, v = port_ret(w), port_vol(w)
-        return -(r - RF) / v if v > 1e-10 else 0.0
 
     try:
         if strategy in ("max_sharpe", "max_return_adj"):
-            res = minimize(neg_sharpe, w0, method="SLSQP",
-                           bounds=bounds, constraints=constraints,
-                           options={"ftol": 1e-9, "maxiter": 1000})
+            res, fallback, top_ret = solve_max_sharpe(mean_ret, port_vol, RF, w0, bounds, constraints)
+            out = _build_result(res.x, mean_ret, cov, strategy, RF)
+            out["converged"] = bool(getattr(res, "success", False))
+            out["solver_message"] = str(getattr(res, "message", ""))
+            if fallback:
+                out.update(fallback=fallback, best_return=top_ret)
+            return out
 
         elif strategy == "min_volatility":
             res = minimize(port_vol, w0, method="SLSQP",
@@ -388,19 +448,14 @@ def run_strategy(strategy, mean_ret, cov, n, extra=None, rf=0.04):
             # equal-weight equilibrium, which alone just reproduces the prior.
             mu_bl = extra.get("bl_returns")
             if mu_bl is None:
-                mu_bl = 2.5 * np.dot(cov, w0)
+                mu_bl = RF + 2.5 * np.dot(cov, w0)
             mu_bl = np.asarray(mu_bl, dtype=float)
-
-            def neg_bl_sharpe(w):
-                r = float(np.dot(w, mu_bl))
-                v = port_vol(w)
-                return -(r - RF) / v if v > 1e-10 else 0.0
-            res = minimize(neg_bl_sharpe, w0, method="SLSQP",
-                           bounds=bounds, constraints=constraints,
-                           options={"ftol": 1e-9, "maxiter": 1000})
+            res, fallback, top_ret = solve_max_sharpe(mu_bl, port_vol, RF, w0, bounds, constraints)
             out = _build_result(res.x, mu_bl, cov, strategy, RF)
             out["converged"] = bool(getattr(res, "success", False))
             out["solver_message"] = str(getattr(res, "message", ""))
+            if fallback:
+                out.update(fallback=fallback, best_return=top_ret)
             return out
 
         else:
@@ -442,7 +497,7 @@ def _with_caps_note(result, w, extra):
     return result
 
 
-def _build_result(weights, mean_ret, cov, strategy, rf=0.04):
+def _build_result(weights, mean_ret, cov, strategy, rf=0.0):
     RF   = rf
     w    = np.clip(weights, 0.0, 1.0)
     s    = w.sum()
@@ -456,7 +511,7 @@ def _build_result(weights, mean_ret, cov, strategy, rf=0.04):
 
 # ── Efficient frontier ────────────────────────────────────────────────────────
 
-def build_frontier(mean_ret, cov, n, num_points=40, rf=0.04, bounds=None, ineq=None):
+def build_frontier(mean_ret, cov, n, num_points=40, rf=0.0, bounds=None, ineq=None):
     """(points, failed): {volatility, return, sharpe} for every target whose solve
     CONVERGED (a failed solve is not a frontier point), and how many failed."""
     from scipy.optimize import minimize
@@ -600,18 +655,27 @@ def main():
     raw_method = str(params.get("method", "max_sharpe")).lower().replace("-", "_")
     strategy   = method_map.get(raw_method, raw_method)
 
+    # An unknown rate or currency is reported, never replaced by a plausible number.
+    input_notes = []
+    rf_known = params.get("risk_free_rate") is not None
     try:
-        rf = float(params.get("risk_free_rate", 0.04))
+        rf = float(params["risk_free_rate"]) if rf_known else 0.0
     except (TypeError, ValueError):
         rf = float("nan")
     if not math.isfinite(rf) or not -0.5 < rf < 1.0:
         print(json.dumps({"error": "risk_free_rate must be an annual fraction between -0.5 and 1 (e.g. 0.04)"}))
         return
+    if not rf_known:
+        input_notes.append("The risk-free rate of the base currency is not known: 0% is used, so Sharpe ratios are "
+                           "too high if cash earns more than that. A rate can be set in the portfolio settings.")
 
     period = str(params.get("period") or "1y").strip().lower()
     if period not in ALLOWED_PERIODS:
         period = "1y"
-    base = str(params.get("base_currency") or "USD").strip().upper() or "USD"
+    base = str(params.get("base_currency") or "").strip().upper()
+    if not base:
+        base = "USD"
+        input_notes.append("No base currency was given: returns are measured in US dollars.")
     currencies = {str(k).strip().upper(): str(v) for k, v in (params.get("currencies") or {}).items()}
     try:
         returns_df, ppy_cal, warnings = fetch_returns(symbols, period, base, currencies,
@@ -624,6 +688,7 @@ def main():
     if returns_df is None:
         print(json.dumps({"error": "No price data for any symbol"}))
         return
+    warnings = input_notes + warnings
     available = list(returns_df.columns)
     if len(returns_df) < 20:
         print(json.dumps({"error": f"Insufficient shared price history ({len(returns_df)} days since the youngest "
@@ -675,6 +740,11 @@ def main():
     if not primary.get("converged", True):
         warnings.append(f"{strategy}: the optimiser did not converge ({primary.get('solver_message')}) — "
                         "the weights are its best point, not an optimum")
+    if primary.get("fallback"):
+        what = "a Black-Litterman" if strategy == "black_litterman" else "an expected"
+        warnings.append(f"No allowed mix of these holdings has {what} return above the risk-free rate "
+                        f"(best {primary['best_return']:.2%}, risk-free {rf:.2%}). The Sharpe ratio would then "
+                        "favour the riskiest holding, so the minimum-volatility weights are shown instead.")
     if primary.get("caps_violated"):
         warnings.append(f"{strategy} is rule-based: its weights do not honour the position / sector caps")
     if primary.get("target_note"):
@@ -704,6 +774,8 @@ def main():
                     "sharpe":     r["sharpe"],
                     "converged":  r.get("converged", True),
                 }
+                if r.get("fallback"):
+                    comparison[cs]["fallback"] = r["fallback"]
         except Exception:
             pass
 
@@ -729,10 +801,14 @@ def main():
     posterior_returns = {available[i]: float(bl_posterior[i]) for i in range(n)}
     assets = {available[i]: {"return": float(mean_ret[i]), "volatility": float(np.sqrt(max(cov[i, i], 0.0)))}
               for i in range(n)}
-    current = None
+    current = current_on_result = None
     if have_cur:
-        cur = _build_result(w_cur, mean_ret, cov, "current", rf)
-        current = {"return": cur["return"], "volatility": cur["volatility"], "sharpe": cur["sharpe"]}
+        def _headline(mu):
+            r = _build_result(w_cur, mu, cov, "current", rf)
+            return {"return": r["return"], "volatility": r["volatility"], "sharpe": r["sharpe"]}
+        current = _headline(mean_ret)
+        # The headline return of a B-L run is on the posterior: today's mix must be too.
+        current_on_result = _headline(bl_posterior) if strategy == "black_litterman" else current
 
     output = {
         "weights":                weights_dict,
@@ -742,7 +818,9 @@ def main():
         "converged":              primary.get("converged", True),
         "solver_message":         primary.get("solver_message", ""),
         "risk_free_rate":         rf,
+        "risk_free_known":        rf_known,
         "strategy":               strategy,
+        "strategy_used":          primary.get("fallback") or strategy,
         "symbols":                available,
         "symbols_missing":        [s for s in symbols if s not in available],
         "frontier":               frontier,
@@ -768,6 +846,7 @@ def main():
     }
     if current is not None:
         output["current"] = current
+        output["current_on_result_returns"] = current_on_result
 
     print(json.dumps(convert_numpy(output)))
 

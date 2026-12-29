@@ -1,49 +1,22 @@
 // src/services/equity/EquityValuationModels.h
 //
-// Pure, synchronous valuation and scoring models for the Equity Research Valuation tab.
-// Inputs are the annual statements EquityResearchService already loaded, so nothing here
-// touches the network and every figure can be traced to a statement line.
+// Pure, synchronous valuation models for the Equity Research Valuation tab. Inputs are the
+// annual statements EquityResearchService already loaded, so nothing here touches the network
+// and every figure can be traced to a statement line. The quality scores (Piotroski, Altman,
+// Beneish) are computed in one place only: EquityFinancialsAnalytics.h, yearly_scores().
 //
-// Why local: the tab used to POST these to the QuantLib API with request bodies that did
-// not match the endpoints' models (DCF expects an `fcff` array + `wacc`; Piotroski/Beneish
-// expect nested statements), so DCF, Piotroski and Beneish always failed — and the API's
-// Beneish endpoint drops cash flow, which biases TATA towards "manipulator".
+// Why local: the tab used to POST the DCF to the QuantLib API with a request body that did not
+// match the endpoint's model (it expects an `fcff` array + `wacc`), so it always failed.
 #pragma once
 
 #include "services/equity/EquityResearchModels.h"
 
-#include <QPair>
 #include <QString>
 #include <QVector>
 
 #include <cmath>
 
 namespace fincept::services::equity::valuation {
-
-/// One fiscal year of statement lines (NaN = the filing does not report the line).
-struct FiscalYear {
-    QString period; ///< fiscal year end, "YYYY-MM-DD"
-    double revenue = std::nan("");
-    double gross_profit = std::nan("");
-    double ebit = std::nan("");
-    double net_income = std::nan("");
-    double sga = std::nan("");
-    double depreciation = std::nan("");
-    double operating_cash_flow = std::nan("");
-    double total_assets = std::nan("");
-    double total_liabilities = std::nan("");
-    double current_assets = std::nan("");
-    double current_liabilities = std::nan("");
-    double retained_earnings = std::nan("");
-    double long_term_debt = std::nan("");
-    double receivables = std::nan("");
-    double net_ppe = std::nan("");
-    double shares = std::nan(""); ///< ordinary shares outstanding at year end
-};
-
-/// Fiscal years newest first, the three statements matched by period-end DATE (not by
-/// column index — yfinance does not guarantee the statements carry the same periods).
-QVector<FiscalYear> fiscal_years(const FinancialsData& fd);
 
 // ── DCF ──────────────────────────────────────────────────────────────────────────
 struct DcfInputs {
@@ -60,7 +33,7 @@ struct DcfInputs {
     /// Unlevered: `fcf` is free cash flow to the FIRM and `discount` the WACC, so the
     /// present value is the enterprise value; equity = EV − net debt − minority interest.
     bool unlevered = false;
-    double net_debt = 0.0; ///< total debt − cash (unlevered only; negative = net cash)
+    double net_debt = 0.0; ///< total debt − cash (unlevered only; negative = net cash, NaN = unknown: no result)
     double minority = 0.0; ///< minority interest / non-controlling stakes (unlevered only)
 };
 
@@ -127,46 +100,24 @@ ResidualIncomeResult residual_income(const ResidualIncomeInputs& in);
 /// NaN when no growth in [-50%, +100%] reaches the price (or the inputs are invalid).
 double implied_growth(const DcfInputs& in, double price);
 
-// ── Altman Z (1968, public manufacturers) ────────────────────────────────────────
-struct AltmanResult {
-    bool ok = false;
-    QString missing; ///< which input was absent when !ok
-    double z = 0.0;
-    double x1 = 0.0, x2 = 0.0, x3 = 0.0, x4 = 0.0, x5 = 0.0;
-    /// Z'' (Altman 1995, non-manufacturers / emerging markets): drops the sales-turnover
-    /// term that penalises asset-light firms and uses BOOK equity, so it needs no price.
-    bool z2_ok = false;
-    double z2 = 0.0;
-    double x4_book = 0.0; ///< book equity / total liabilities
-};
-/// Z = 1.2·WC/TA + 1.4·RE/TA + 3.3·EBIT/TA + 0.6·MVE/TL + 1.0·Sales/TA.
-/// Z'' = 6.56·WC/TA + 3.26·RE/TA + 6.72·EBIT/TA + 1.05·BookEquity/TL.
-/// `market_cap` must be in the statements' currency (Z only; Z'' is computed without it).
-AltmanResult altman_z(const FiscalYear& fy, double market_cap);
-/// Z'' zones: safe above 2.60, distress below 1.10.
-constexpr double kAltmanZ2Safe = 2.60;
-constexpr double kAltmanZ2Distress = 1.10;
+/// The price at which the company would trade at `target` times EBITDA (or revenue) instead of
+/// its own multiple `own`, with debt, cash and minority interest as they are: enterprise value
+/// moves with the multiple, and the whole change falls on the market cap. Scaling the price by
+/// target / own instead is only right for a company without net debt. `market_cap` and
+/// `enterprise_value` in one currency, `price` in any. 0 when the debt would take all of it;
+/// NaN when an input is missing or a multiple is not positive.
+double price_at_ev_multiple(double price, double market_cap, double enterprise_value, double own, double target);
 
-// ── Piotroski F (2000) ──────────────────────────────────────────────────────────
-struct PiotroskiResult {
-    bool ok = false;
-    QString missing;
-    int score = 0;           ///< tests passed
-    int tests_available = 0; ///< tests whose inputs were reported (max 9)
-    QVector<QPair<QString, int>> tests; ///< test name → 1 pass, 0 fail, -1 not computable
-};
-PiotroskiResult piotroski_f(const FiscalYear& cur, const FiscalYear& prev);
+// ── Country risk premium ────────────────────────────────────────────────────────
+/// Approximate country risk premium (percent): the sovereign default spread of the country's
+/// rating bucket. A starting point the analyst is expected to check and edit. NaN when the
+/// country is not on file.
+double country_risk_premium_pct(const QString& country);
 
-// ── Beneish M (1999, 8 variables) ───────────────────────────────────────────────
-struct BeneishResult {
-    bool ok = false;
-    QString missing;
-    double m = 0.0;
-    int imputed = 0; ///< indices set to the neutral 1.0 because an input was not reported
-    QVector<QPair<QString, double>> components;
-};
-/// Beneish (1999) cut-off for the 8-variable model: M > −1.78 flags likely manipulation.
-constexpr double kBeneishThreshold = -1.78;
-BeneishResult beneish_m(const FiscalYear& cur, const FiscalYear& prev);
+/// The part of it that comes on top of a risk-free rate in `rate_currency` (major ISO code).
+/// A local 10-year government yield already pays for that government's default risk (an Indian
+/// company on the rupee yield: nothing to add); the dollar and Bund yields do not (the same
+/// company reporting in dollars, an Italian one on the Bund: all of it). NaN when not on file.
+double country_premium_over_rate_pct(const QString& country, const QString& rate_currency);
 
 } // namespace fincept::services::equity::valuation

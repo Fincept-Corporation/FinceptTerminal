@@ -2,8 +2,8 @@
 // FormatSettingsPanel — "Currency & Number Format": every FormatSettings value
 // the user can change (display currency, symbol style / position / spacing,
 // negative style, number locale and grouping, decimals, compact scheme, minor
-// units, codes in mixed columns, FX stale threshold, FX P&L split, per-currency
-// symbols and decimals) with a live preview row.
+// units, codes in mixed columns, time zone and clock, FX stale threshold, FX
+// P&L split, per-currency symbols and decimals) with a live preview row.
 //
 // Self-contained and reusable: a plain QWidget with no scroll area, page title
 // or outer frame (the host supplies those); depends on nothing in
@@ -66,7 +66,7 @@ class FormatSettingsPanel : public QWidget {
     void showEvent(QShowEvent* event) override;
 
   private slots:
-    /// Back to the defaults (the time zone and clock are kept: not on this panel).
+    /// Every setting of the panel back to its default.
     void reset_settings();
     /// Opens the "Add custom code" dialog.
     void add_custom_code();
@@ -76,6 +76,7 @@ class FormatSettingsPanel : public QWidget {
     QLabel* add_row(QGridLayout* grid, const QString& label, QWidget* control, const QString& hint = {});
     void build_currency_section(QVBoxLayout* root);
     void build_numbers_section(QVBoxLayout* root);
+    void build_time_section(QVBoxLayout* root);
     void build_fx_section(QVBoxLayout* root);
     void build_overrides_section(QVBoxLayout* root);
     void ensure_built();
@@ -112,6 +113,8 @@ class FormatSettingsPanel : public QWidget {
     QSpinBox* fixed_decimals_ = nullptr;
     QTimer* decimals_debounce_ = nullptr;
     QComboBox* compact_ = nullptr;
+    QComboBox* time_zone_ = nullptr;
+    QComboBox* clock_ = nullptr;
     QSpinBox* stale_minutes_ = nullptr;
     QTimer* stale_debounce_ = nullptr;
     QCheckBox* fx_pnl_split_ = nullptr;

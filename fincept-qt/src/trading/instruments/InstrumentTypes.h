@@ -49,6 +49,7 @@ struct Instrument {
     QString expiry;              // "28-MAR-24" or ""
     double strike = 0.0;         // Option strike, 0 for others
     int lot_size = 1;
+    int freeze_quantity = 0; // about the most the exchange takes in one order; 0 = the list does not say
     InstrumentType instrument_type = InstrumentType::UNKNOWN;
     double tick_size = 0.05;
     QString broker_id;    // "zerodha", "angelone", etc.

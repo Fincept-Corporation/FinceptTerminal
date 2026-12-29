@@ -1,5 +1,6 @@
 // src/screens/ma_analytics/MAModulePanel.h
 #pragma once
+#include "core/market/MarketProfile.h"
 #include "services/company_snapshot/CompanySnapshotService.h"
 #include "services/ma_analytics/MAAnalyticsService.h"
 #include "services/ma_analytics/MAAnalyticsTypes.h"
@@ -54,6 +55,13 @@ using fincept::services::ma::MAAnalyticsService;
 
 class MaDealsWorkspace;
 class MaDealGrid;
+
+/// The corporate tax rate a valuation starts with: the one of the user's country (MarketProfile), or
+/// 21 % (US) in a region without one.
+inline double ma_home_tax_pct() {
+    const double tax = core::market::MarketProfileStore::instance().current().corporate_tax_pct;
+    return tax > 0 ? tax : 21.0;
+}
 
 /// Renders the input form + results area for a single M&A module.
 /// Each module has sub-tabs (methods), input fields, a Run button, and result display.
@@ -144,8 +152,9 @@ class MAModulePanel : public QWidget {
     /// True when `context` is one of this module's analyses.
     bool owns_context(const QString& context) const;
     /// Outline the panel inputs behind the script parameter `keys` of `context` (WARNING) until edited;
-    /// `focus` also switches to their sub-tab and focuses the first one. Returns the inputs found.
-    int flag_inputs(const QString& context, const QStringList& keys, bool focus);
+    /// `focus` also puts the cursor into the first one when it is on the sub-tab on screen. Returns the inputs
+    /// found; `page_index` receives the sub-tab of the first (-1 = none found).
+    int flag_inputs(const QString& context, const QStringList& keys, bool focus, int* page_index = nullptr);
     /// A "needs_data" reply: nothing was computed; say what data is needed and offer what fills it.
     void display_needs_data(const QJsonObject& needs);
 
@@ -198,6 +207,9 @@ class MAModulePanel : public QWidget {
     QHash<QString, QDoubleSpinBox*> double_inputs_;
     QHash<QString, QSpinBox*> int_inputs_;
     QHash<QString, QComboBox*> combo_inputs_;
+    /// Every input of the Accretion/Dilution tab as script parameters. All runs that describe that deal start from it,
+    /// so the same deal cannot be sent in two versions.
+    QJsonObject merger_deal_params() const;
 
     // Deal Database module only (built by build_deals_panel).
     MaDealsWorkspace* deals_ws_ = nullptr;
@@ -209,8 +221,12 @@ class MAModulePanel : public QWidget {
     bool grid_deals(MaDealGrid* grid, QJsonArray* out, bool allow_empty);
     /// Inputs of the module itself (company symbols, the Comparison grid), not of one sub-tab.
     fincept::ui::InputMemory* module_memory_ = nullptr;
-    /// The signature a remembered result of `context` must match: its sub-tab inputs (+ module inputs).
+    /// The signature a remembered result of `context` must match: its sub-tab inputs, those of its input_sources()
+    /// (+ module inputs).
     QString signature_of(const QString& context) const;
+    /// The other analyses whose sub-tab inputs the run of `context` also reads (the deal of the Accretion/Dilution
+    /// tab, the debt of the LBO Returns tab, every method of All Methods): part of what its result is computed from.
+    static QStringList input_sources(const QString& context);
     void attach_module_memory();
 
     // ── MA-4: start from a ticker (MaCompanyPrefill.cpp) ─────────────────────

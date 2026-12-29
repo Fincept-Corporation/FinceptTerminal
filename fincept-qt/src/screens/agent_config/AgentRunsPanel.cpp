@@ -4,6 +4,7 @@
 
 #include "core/logging/Logger.h"
 #include "screens/agent_config/AgentRunCommon.h"
+#include "screens/agent_config/AgentRunCostsView.h"
 #include "services/agent_tasks/TaskRunService.h"
 #include "services/agents/AgentService.h"
 #include "services/coding_agents/CodingAgentService.h"
@@ -170,7 +171,7 @@ QVariant AgentRunsTableModel::data(const QModelIndex& index, int role) const {
                            ? QDateTime::fromMSecsSinceEpoch(r.when_ms()).toString(QStringLiteral("yyyy-MM-dd HH:mm"))
                            : QStringLiteral("—");
             case ColDuration:
-                return r.started_ms > 0 ? awb_duration(r.duration_ms(now)) : QStringLiteral("—");
+                return r.has_duration() ? awb_duration(r.duration_ms(now)) : QStringLiteral("—");
             case ColTokens:
                 if (r.tokens_in > 0 || r.tokens_out > 0) {
                     if (r.tokens_out < 0)
@@ -180,10 +181,7 @@ QVariant AgentRunsTableModel::data(const QModelIndex& index, int role) const {
                 }
                 return QStringLiteral("—");
             case ColCost:
-                if (r.cost < 0)
-                    return QStringLiteral("—");
-                return r.cost_in_credits ? tr("%1 cr").arg(r.cost, 0, 'f', 2)
-                                         : QStringLiteral("$%1").arg(r.cost, 0, 'f', 4);
+                return r.cost < 0 ? QStringLiteral("—") : ar::cost_text(r);
             case ColSchedule:
                 return r.origin.isEmpty() ? QStringLiteral("—") : r.origin;
             default:
@@ -233,6 +231,16 @@ QVariant AgentRunsTableModel::data(const QModelIndex& index, int role) const {
             return r.search.left(800);
         if (col == ColStatus && !r.error.isEmpty())
             return r.error.left(800);
+        if (col == ColDuration && r.has_duration())
+            return r.worked_ms >= 0 ? tr("Time it worked. Pauses and waiting for you are not counted.")
+                                    : tr("From its start to its end, waiting included.");
+        if (col == ColCost && r.cost_partial)
+            return r.cost_in_credits
+                       ? tr("At least this much: the server did not report the cost of every turn.")
+                       : tr("The price of a model this run used is not known (Fincept credits, a gateway or your own "
+                            "server).");
+        if (col == ColCost && r.cost < 0)
+            return tr("Not reported.");
         if (col == ColEngine) {
             switch (r.engine) {
                 case ar::Engine::Harness:
@@ -314,6 +322,13 @@ ar::RunRow AgentRunsTableModel::chat_row(const QString& id, bool* ok) const {
     if (r->credits_spent > 0) {
         row.cost = r->credits_spent;
         row.cost_in_credits = true;
+        row.cost_partial = r->credits_unreported > 0;
+    }
+    if (r->started_at_ms > 0 || r->active_ms > 0) {
+        // The finished stretches here; the one under way keeps counting in duration_ms().
+        row.working_since_ms = agent_tasks::holds_slot(r->status) ? r->active_since_ms : 0;
+        row.worked_ms = agent_tasks::run_active_ms(*r, row.working_since_ms > 0 ? row.working_since_ms
+                                                                                : QDateTime::currentMSecsSinceEpoch());
     }
     return row;
 }
@@ -339,15 +354,15 @@ ar::RunRow AgentRunsTableModel::agentic_row(const QJsonObject& t) const {
     row.error = t.value(QStringLiteral("error")).toString();
     row.created_ms = ar::parse_task_time_ms(t.value(QStringLiteral("created_at")).toVariant().toString());
     row.started_ms = row.created_ms;
-    if (ar::is_finished_status(row.status))
+    // A task that is paused or asks something stands still since its last change; its clock too.
+    if (ar::is_finished_status(row.status) || row.status == QLatin1String("paused") ||
+        row.status == QLatin1String("waiting"))
         row.finished_ms = ar::parse_task_time_ms(t.value(QStringLiteral("updated_at")).toVariant().toString());
     const QJsonObject budget = t.value(QStringLiteral("budget")).toObject();
     const double tokens = budget.value(QStringLiteral("tokens_used")).toDouble(-1);
     if (tokens > 0)
         row.tokens_in = static_cast<qint64>(tokens);
-    const double cost = budget.value(QStringLiteral("cost_used")).toDouble(-1);
-    if (cost >= 0 && budget.contains(QStringLiteral("cost_used")))
-        row.cost = cost;
+    ar::set_agentic_cost(row, budget);
     return row;
 }
 
@@ -511,6 +526,19 @@ void AgentRunsFilterProxy::set_filter(const ar::RunFilter& filter) {
     invalidateFilter();
 }
 
+bool AgentRunsFilterProxy::lessThan(const QModelIndex& left, const QModelIndex& right) const {
+    if (left.column() == AgentRunsTableModel::ColCost) {
+        const auto* model = qobject_cast<const AgentRunsTableModel*>(sourceModel());
+        const ar::RunRow* a =
+            model ? model->row_by_key(left.data(AgentRunsTableModel::kRunKeyRole).toString()) : nullptr;
+        const ar::RunRow* b =
+            model ? model->row_by_key(right.data(AgentRunsTableModel::kRunKeyRole).toString()) : nullptr;
+        if (a && b)
+            return ar::cheaper(*a, *b);
+    }
+    return QSortFilterProxyModel::lessThan(left, right);
+}
+
 bool AgentRunsFilterProxy::filterAcceptsRow(int source_row, const QModelIndex& source_parent) const {
     const auto* model = qobject_cast<const AgentRunsTableModel*>(sourceModel());
     if (!model)
@@ -625,10 +653,24 @@ AgentRunsPanel::AgentRunsPanel(QWidget* parent) : QWidget(parent) {
             services::AgentService::instance().list_tasks(QString(), kAgenticListLimit);
         }
     });
+    costs_btn_ = new QPushButton(this);
+    costs_btn_->setObjectName(QStringLiteral("awbBtn"));
+    costs_btn_->setCheckable(true);
+    connect(costs_btn_, &QPushButton::toggled, this, [this](bool on) {
+        costs_btn_->setText(on ? tr("LIST") : tr("COSTS"));
+        // The buttons that act on selected runs go with the list: nobody deletes what is out of sight.
+        for (QPushButton* b : {open_btn_, delete_btn_, clear_btn_})
+            b->setVisible(!on);
+        stack_->setVisible(!on);
+        hint_lbl_->setVisible(!on);
+        costs_->setVisible(on);
+        feed_costs();
+    });
     actions->addWidget(open_btn_);
     actions->addWidget(delete_btn_);
     actions->addWidget(clear_btn_);
     actions->addWidget(refresh_btn_);
+    actions->addWidget(costs_btn_);
     actions->addStretch(1);
     // Agentic Mode's own tools (were on the AGENTIC tab).
     schedule_task_btn_ = new QPushButton(this);
@@ -727,6 +769,9 @@ AgentRunsPanel::AgentRunsPanel(QWidget* parent) : QWidget(parent) {
     ev->addStretch(2);
     stack_->addWidget(empty);
     v->addWidget(stack_, 1);
+    costs_ = new AgentRunCostsView(this);
+    costs_->setVisible(false);
+    v->addWidget(costs_, 1);
 
     hint_lbl_ = new QLabel(this);
     hint_lbl_->setObjectName(QStringLiteral("awbHint"));
@@ -807,6 +852,8 @@ void AgentRunsPanel::retranslate() {
     clear_btn_->setText(tr("CLEAR FINISHED"));
     clear_btn_->setToolTip(tr("Delete every finished harness run and its transcript (working folders stay on disk)"));
     refresh_btn_->setText(tr("REFRESH"));
+    costs_btn_->setText(costs_btn_->isChecked() ? tr("LIST") : tr("COSTS"));
+    costs_btn_->setToolTip(tr("What the listed runs cost and how often they succeed, by engine and model"));
     schedule_task_btn_->setText(tr("SCHEDULE TASK…"));
     schedule_task_btn_->setToolTip(tr("A recurring agentic task (\"every 30m\", \"daily 09:30\" …)"));
     task_schedules_btn_->setText(tr("TASK SCHEDULES…"));
@@ -982,9 +1029,22 @@ void AgentRunsPanel::request_agentic_refresh() {
         agentic_timer_->start();
 }
 
+void AgentRunsPanel::feed_costs() {
+    if (!costs_ || !costs_btn_->isChecked())
+        return;
+    QVector<agent_runs::RunRow> rows;
+    for (int i = 0; i < proxy_->rowCount(); ++i) {
+        const QString key = proxy_->index(i, 0).data(AgentRunsTableModel::kRunKeyRole).toString();
+        if (const agent_runs::RunRow* row = model_->row_by_key(key))
+            rows.append(*row);
+    }
+    costs_->set_runs(rows);
+}
+
 void AgentRunsPanel::update_count() {
     if (!count_lbl_ || !proxy_)
         return;
+    feed_costs();
     const int shown = proxy_->rowCount();
     const int total = model_->rowCount();
     count_lbl_->setText(tr("%1 of %2 runs").arg(shown).arg(total));

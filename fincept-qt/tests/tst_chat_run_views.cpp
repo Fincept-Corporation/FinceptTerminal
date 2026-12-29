@@ -89,6 +89,9 @@ class TestChatRunViews : public QObject {
     void compose_inlines_context_and_attachment();
     void compose_truncates_a_long_attachment();
     void compose_keeps_within_the_prompt_limit();
+    void compose_sends_the_users_tables();
+    void tables_leave_room_for_the_message();
+    void what_was_sent_reads_as_one_line();
 
     // ── WP5 / WP6 ────────────────────────────────────────────────────────────
     void paused_run_clock_stands_still();
@@ -572,6 +575,78 @@ void TestChatRunViews::compose_keeps_within_the_prompt_limit() {
     QVERIFY(p.text.size() <= kRunPromptMaxChars);
     QVERIFY(p.attachment_truncated);
     QVERIFY(p.attachment_chars_sent > 27000);
+}
+
+void TestChatRunViews::compose_sends_the_users_tables() {
+    ComposerContextData c;
+    c.portfolio_id = QStringLiteral("p1");
+    c.portfolio_name = QStringLiteral("Growth");
+    c.portfolio_table = QStringLiteral("Portfolio “Growth”\n\n| Symbol |\n|---|\n| AAPL |");
+    c.watchlist_id = QStringLiteral("w1");
+    c.watchlist_name = QStringLiteral("Tech");
+    c.watchlist_table = QStringLiteral("Watchlist “Tech”\n\n| Symbol |\n|---|\n| MSFT |");
+    c.attachment_name = QStringLiteral("notes.txt");
+    c.attachment_text = QStringLiteral("body");
+    const QString p = compose_run_prompt(QStringLiteral("Trim it?"), c).text;
+    QCOMPARE(p, QStringLiteral("Trim it?\n\nContext from the terminal:\n- Portfolio: Growth\n- Watchlist: Tech\n\n"
+                               "<<<\n%1\n>>>\n\n<<<\n%2\n>>>\n\nAttached text \"notes.txt\":\n<<<\nbody\n>>>")
+                    .arg(c.portfolio_table, c.watchlist_table));
+
+    // Read back from the stored conversation: what was typed, and everything that went with it.
+    const SplitPrompt split = split_composed_prompt(p);
+    QCOMPARE(split.text, QStringLiteral("Trim it?"));
+    QVERIFY(split.context.contains(c.portfolio_table) && split.context.contains(c.watchlist_table));
+    QCOMPARE(sent_with_line(split.context),
+             QStringLiteral("Portfolio: Growth · Watchlist: Tech · Attached text \"notes.txt\""));
+
+    // Not read (yet): the name goes alone.
+    c.portfolio_table.clear();
+    c.watchlist_table.clear();
+    c.attachment_text.clear();
+    QVERIFY(compose_run_prompt(QStringLiteral("x"), c).text.endsWith(QStringLiteral("- Watchlist: Tech")));
+}
+
+void TestChatRunViews::tables_leave_room_for_the_message() {
+    QCOMPARE(own_table_budget(0, 0, 100000), 0);
+    const QString longest(kChatMessageMaxChars, QLatin1Char('u'));
+    for (const int tables : {1, 2}) {
+        const int each = own_table_budget(0, tables, 100000);
+        QVERIFY(each >= 12000);
+        ComposerContextData c;
+        c.portfolio_id = c.portfolio_name = QStringLiteral("p");
+        c.portfolio_table = QString(each, QLatin1Char('t'));
+        if (tables == 2) {
+            c.watchlist_id = c.watchlist_name = QStringLiteral("w");
+            c.watchlist_table = QString(each, QLatin1Char('t'));
+        }
+        QVERIFY(compose_run_prompt(longest, c).text.size() <= kRunPromptMaxChars);
+    }
+    // Beside the largest attachment, with an ordinary message: nothing is cut.
+    ComposerContextData c;
+    c.portfolio_id = c.portfolio_name = QStringLiteral("p");
+    c.portfolio_table = QString(own_table_budget(32000, 1, 100000), QLatin1Char('t'));
+    c.attachment_text = QString(32000, QLatin1Char('a'));
+    const ComposedPrompt p = compose_run_prompt(QString(5000, QLatin1Char('u')), c);
+    QVERIFY(p.text.size() <= kRunPromptMaxChars);
+    QVERIFY(!p.attachment_truncated);
+    // A small local model, and never nothing.
+    QCOMPARE(own_table_budget(0, 1, 4096), 4096);
+    QCOMPARE(own_table_budget(0, 2, 2000), 1500);
+}
+
+void TestChatRunViews::what_was_sent_reads_as_one_line() {
+    QCOMPARE(sent_with_line(QString()), QString());
+    QCOMPARE(sent_with_line(QStringLiteral("Context from the terminal:\n- Symbols: AAPL, MSFT")),
+             QStringLiteral("Symbols: AAPL, MSFT"));
+    // Marks inside an attached text do not bring its content into the line.
+    QCOMPARE(sent_with_line(QStringLiteral("Attached text \"a.md\":\n<<<\nsecret\n>>>\nmore <<<\nx\n>>>")),
+             QStringLiteral("Attached text \"a.md\""));
+    // A block without its end mark (a message cut by an older version) shows no content either.
+    QCOMPARE(sent_with_line(QStringLiteral("Context from the terminal:\n- Portfolio: P\n\n<<<\nrows")),
+             QStringLiteral("Portfolio: P"));
+    QCOMPARE(sent_with_line(QStringLiteral("Context from the terminal:\n- Symbols: ") + QString(500, QLatin1Char('A')))
+                 .size(),
+             200);
 }
 
 void TestChatRunViews::paused_run_clock_stands_still() {

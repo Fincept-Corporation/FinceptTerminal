@@ -1,6 +1,7 @@
 // NewsSignalDetector.cpp — see the header for what is detected and why it is C++.
 #include "services/news/NewsSignalDetector.h"
 
+#include <QCoreApplication>
 #include <QHash>
 #include <QSet>
 #include <QStringView>
@@ -99,7 +100,8 @@ int severity_rank(const QString& severity) {
 
 } // namespace news_signal_detector_detail
 
-QVector<CorrelationSignal> detect_news_signals(const QVector<NewsSignalInput>& items, qint64 now_secs) {
+QVector<CorrelationSignal> detect_news_signals(const QVector<NewsSignalInput>& items, qint64 now_secs,
+                                               const QHash<QString, qint64>& known_since) {
     using namespace news_signal_detector_detail;
 
     const qint64 hour_ago = now_secs - 3600;
@@ -113,10 +115,12 @@ QVector<CorrelationSignal> detect_news_signals(const QVector<NewsSignalInput>& i
 
     for (const auto& item : items) {
         const QString category = item.category.isEmpty() ? QStringLiteral("GENERAL") : item.category;
-        if (item.sort_ts >= hour_ago)
-            recent_counts.add(category);
-        else if (item.sort_ts >= two_hours_ago)
-            older_counts.add(category);
+        if (!item.undated && known_since.value(item.source, now_secs) <= two_hours_ago) {
+            if (item.sort_ts >= hour_ago)
+                recent_counts.add(category);
+            else if (item.sort_ts >= two_hours_ago)
+                older_counts.add(category);
+        }
 
         const QString headline = item.headline.toLower();
         const QString key = headline.left(50);
@@ -144,11 +148,12 @@ QVector<CorrelationSignal> detect_news_signals(const QVector<NewsSignalInput>& i
             CorrelationSignal s;
             s.type = QStringLiteral("velocity_spike");
             s.category = cat;
-            s.detail = QStringLiteral("%1: %2 articles in 1h vs %3 in prior hour (%4x)")
-                           .arg(cat)
-                           .arg(recent)
-                           .arg(older_actual)
-                           .arg(ratio, 0, 'f', 1);
+            s.detail =
+                QCoreApplication::translate("NewsSignalDetector", "%1: %2 articles in 1h vs %3 in prior hour (%4x)")
+                    .arg(cat)
+                    .arg(recent)
+                    .arg(older_actual)
+                    .arg(ratio, 0, 'f', 1);
             s.severity = ratio >= 5.0 ? QStringLiteral("high") : QStringLiteral("medium");
             s.value = std::round(ratio * 10.0) / 10.0;
             out.append(s);
@@ -164,7 +169,9 @@ QVector<CorrelationSignal> detect_news_signals(const QVector<NewsSignalInput>& i
         sorted.sort(Qt::CaseInsensitive);
         CorrelationSignal s;
         s.type = QStringLiteral("triangulation");
-        s.detail = QStringLiteral("'%1...' reported by %2 sources").arg(key.left(40)).arg(sources.size());
+        s.detail = QCoreApplication::translate("NewsSignalDetector", "'%1...' reported by %2 sources")
+                       .arg(key.left(40))
+                       .arg(sources.size());
         s.severity = QStringLiteral("medium");
         s.sources = sorted.mid(0, 5);
         s.value = sources.size();
@@ -192,7 +199,9 @@ QVector<CorrelationSignal> detect_news_signals(const QVector<NewsSignalInput>& i
         CorrelationSignal s;
         s.type = QStringLiteral("keyword_spike");
         s.category = kw_category;
-        s.detail = QStringLiteral("'%1' mentioned %2 times in current feed").arg(kw).arg(count);
+        s.detail = QCoreApplication::translate("NewsSignalDetector", "'%1' mentioned %2 times in current feed")
+                       .arg(kw)
+                       .arg(count);
         s.severity = count >= 10 ? QStringLiteral("high") : QStringLiteral("medium");
         s.value = count;
         out.append(s);
@@ -205,7 +214,8 @@ QVector<CorrelationSignal> detect_news_signals(const QVector<NewsSignalInput>& i
     if (conflict_count >= 10) {
         CorrelationSignal s;
         s.type = QStringLiteral("hotspot_escalation");
-        s.detail = QStringLiteral("%1 conflict-related mentions in feed").arg(conflict_count);
+        s.detail = QCoreApplication::translate("NewsSignalDetector", "%1 conflict-related mentions in feed")
+                       .arg(conflict_count);
         s.severity = conflict_count >= 20 ? QStringLiteral("critical") : QStringLiteral("high");
         s.value = conflict_count;
         out.append(s);
@@ -218,7 +228,7 @@ QVector<CorrelationSignal> detect_news_signals(const QVector<NewsSignalInput>& i
     if (mil_count >= 8) {
         CorrelationSignal s;
         s.type = QStringLiteral("military_surge");
-        s.detail = QStringLiteral("%1 military-related mentions").arg(mil_count);
+        s.detail = QCoreApplication::translate("NewsSignalDetector", "%1 military-related mentions").arg(mil_count);
         s.severity = QStringLiteral("high");
         s.value = mil_count;
         out.append(s);

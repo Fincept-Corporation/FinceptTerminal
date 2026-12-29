@@ -125,6 +125,26 @@ class TestBacktestProtocol : public QObject {
         QCOMPARE(o.symbol, QStringLiteral("ZZZZ"));
     }
 
+    void missing_library_shows_where_to_install_it() {
+        const QByteArray out =
+            "{\"success\":false,\"error\":\"The Python library \\\"bt\\\" is not installed (No module "
+            "named 'bt').\",\"errorCode\":\"MISSING_PACKAGE\"}";
+        // PythonRunner's error text: its own install sentence ...
+        const QString install =
+            QStringLiteral("This feature needs the Python library \"bt\". Install it from Settings.");
+        const BtOutcome o = classify_run_output(false, 0, install, out);
+        QCOMPARE(o.kind, BtOutcome::Kind::Failed);
+        QCOMPARE(o.error_code, QStringLiteral("MISSING_PACKAGE"));
+        QCOMPARE(o.message, install);
+        QVERIFY(o.technical.contains(QStringLiteral("No module named 'bt'")));
+        // ... or the engine's sentence, when it had nothing to add.
+        const QString same = QStringLiteral("The Python library \"bt\" is not installed (No module named 'bt').");
+        QCOMPARE(classify_run_output(false, 0, same, out).message, same);
+        // Any other failure keeps the engine's sentence.
+        const QByteArray data = "{\"success\":false,\"error\":\"No symbol ZZZZ.\",\"errorCode\":\"DATA\"}";
+        QCOMPARE(classify_run_output(false, 0, install, data).message, QStringLiteral("No symbol ZZZZ."));
+    }
+
     void cooperative_cancel_is_cancelled_not_failed() {
         const QByteArray out = "{\"success\":false,\"error\":\"Cancelled by user\",\"errorCode\":\"CANCELLED\",\"cancelled\":true}";
         const BtOutcome o = classify_run_output(false, 3, QStringLiteral("Cancelled by user"), out);

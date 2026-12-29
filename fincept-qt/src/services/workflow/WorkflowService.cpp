@@ -5,6 +5,8 @@
 #include "services/workflow/ExpressionEngine.h"
 #include "services/workflow/NodeRegistry.h"
 #include "services/workflow/WorkflowExecutor.h"
+#include "services/workflow/WorkflowGate.h"
+#include "services/workflow/adapters/TradingBridgeLogic.h"
 #include "storage/repositories/WorkflowRepository.h"
 #include "storage/sqlite/Database.h"
 #include "trading/AccountManager.h"
@@ -267,6 +269,14 @@ QString order_detail(const NodeDef& nd) {
         detail += QStringLiteral("  %1").arg(side.toUpper());
     if (!qty.isEmpty())
         detail += QStringLiteral(" x%1").arg(qty);
+    const auto level = [&nd, &detail](const char* key, const QString& text) {
+        const double v = nd.parameters.value(QLatin1String(key)).toVariant().toDouble();
+        if (v > 0)
+            detail += QStringLiteral("  ") + text.arg(ExpressionEngine::value_to_string(v));
+    };
+    level("stop_loss", WorkflowService::tr("stop loss %1"));
+    level("trail", WorkflowService::tr("trailing at %1"));
+    level("take_profit", WorkflowService::tr("take profit %1"));
     return detail;
 }
 
@@ -367,7 +377,7 @@ QStringList WorkflowService::simulated_live_rows(const WorkflowDef& wf) {
     return rows;
 }
 
-QVector<WorkflowService::ValidationIssue> WorkflowService::validate(const WorkflowDef& wf) {
+QVector<WorkflowService::ValidationIssue> WorkflowService::validate(const WorkflowDef& wf, const WorkflowDef* whole) {
     using wf_service_detail::param_number;
     using wf_service_detail::param_or;
 
@@ -443,6 +453,15 @@ QVector<WorkflowService::ValidationIssue> WorkflowService::validate(const Workfl
                 issues.append({nd.id, tr("Mode is '%1' — it must be paper or live.").arg(mode)});
         }
 
+        // The optional stop loss and take profit of an order that is entered at `entry` (0 = at the market).
+        const auto exit_levels = [&](double entry) {
+            const bool buy = nd.parameters.value(QStringLiteral("side")).toString() != QLatin1String("sell");
+            const QString problem = bridge_logic::exit_levels_problem(
+                buy, entry, param_or(nd, "stop_loss", 0), param_or(nd, "take_profit", 0), param_or(nd, "trail", 0));
+            if (!problem.isEmpty())
+                issues.append({nd.id, problem});
+        };
+
         if (nd.type == QLatin1String("trading.place_order")) {
             if (param_or(nd, "quantity", 0) <= 0)
                 issues.append({nd.id, tr("Quantity must be greater than 0.")});
@@ -456,6 +475,7 @@ QVector<WorkflowService::ValidationIssue> WorkflowService::validate(const Workfl
             // A stop order's trigger: without it paper always failed and live sent trigger 0.
             if (is_stop && param_or(nd, "stop_price", 0) <= 0)
                 issues.append({nd.id, tr("A %1 order needs a Trigger Price greater than 0.").arg(ot)});
+            exit_levels(needs_limit ? param_or(nd, "price", 0) : is_stop ? param_or(nd, "stop_price", 0) : 0);
         } else if (nd.type == QLatin1String("trading.bracket_order")) {
             const double qty = param_or(nd, "quantity", 0);
             const double entry = param_or(nd, "entry_price", 0);
@@ -477,12 +497,13 @@ QVector<WorkflowService::ValidationIssue> WorkflowService::validate(const Workfl
                 issues.append({nd.id, tr("Total quantity must be greater than 0.")});
             if (param_or(nd, "tranches", 1) < 1)
                 issues.append({nd.id, tr("Tranches must be at least 1.")});
+            exit_levels(0);
         } else if (nd.type == QLatin1String("trading.trailing_stop")) {
             if (param_or(nd, "trail_value", 0) <= 0)
                 issues.append({nd.id, tr("Trail value must be greater than 0.")});
         } else if (nd.type == QLatin1String("control.if_else") || nd.type == QLatin1String("utility.assert_node")) {
-            // Syntax the condition evaluator cannot read (arithmetic, '!', parentheses,
-            // function calls) used to make the condition silently false at run time.
+            // A condition the evaluator cannot read would only stop the run when it gets to
+            // this node, after the nodes before it have done their work.
             const QString syntax = ExpressionEngine::condition_syntax_error(
                 nd.parameters.value(QStringLiteral("condition")).toString());
             if (!syntax.isEmpty())
@@ -501,6 +522,14 @@ QVector<WorkflowService::ValidationIssue> WorkflowService::validate(const Workfl
         for (const auto& id : cycle)
             issues.append({id, msg});
     }
+
+    QSet<QString> run_only;
+    if (whole) {
+        for (const auto& nd : wf.nodes)
+            run_only.insert(nd.id);
+    }
+    for (const auto& w : wf_gate::wiring_issues(wf_gate::build_graph(whole ? *whole : wf), run_only))
+        issues.append({w.node_id, w.message, true});
     return issues;
 }
 

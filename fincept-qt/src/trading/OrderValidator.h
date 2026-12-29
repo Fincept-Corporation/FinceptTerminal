@@ -41,6 +41,9 @@ class OrderValidator {
     static ValidationResult validate_smart(const SmartOrder& order);
     static ValidationResult validate_basket(const BasketOrderRequest& basket);
 
+    /// Does it look like an exchange code ("NSE", "XNAS", "IBIS2")? Which ones exist is the
+    /// broker's to say: a list here can only be too short, and an exit order for a position on an
+    /// exchange that is missing from it would be refused.
     static bool is_valid_exchange(const QString& exchange);
 
     // ── Pre-trade risk gate ─────────────────────────────────────────────────
@@ -94,8 +97,9 @@ class OrderValidator {
         double ref_price = 0.0;        // limit / trigger / last price; 0 = unknown
         double buying_power = 0.0;     // available funds; <= 0 = unknown
         bool day_pnl_known = false;
-        double day_pnl = 0.0;          // sum of today's position P&L
+        double day_pnl = 0.0;          // today's result of all positions, what was closed today included
         bool reduces_position = false; // order only shrinks an existing same-product position
+        double closes = 0.0;           // of the order: what goes against that position or shares held
 
         /// Currency ref_price is quoted in ("GBp", "USD", "USDT"). Empty = unknown,
         /// taken to be the account's currency (documented fallback: a broker that
@@ -150,7 +154,10 @@ class OrderValidator {
         /// funds' currency, else the account's (the documented fallback).
         QStringList position_currencies;
         bool positions_known = false;
-        QHash<QString, double> ltp; // symbol (upper-cased) -> last price
+        QVector<BrokerHolding> holdings;
+        // Last price and previous close by "EXCHANGE:SYMBOL", or by the symbol alone, upper-cased
+        QHash<QString, double> ltp;
+        QHash<QString, double> prev_close;
     };
 
     /// PURE: the RiskContext for `order` from an account snapshot (nullptr = nothing
@@ -158,7 +165,7 @@ class OrderValidator {
     /// SL trigger, else order.price, else the snapshot LTP, else the position LTP.
     /// The order "reduces" only when it is the closing side of an open position in
     /// the SAME symbol, exchange (when both are known) and product, and is no larger
-    /// than that position. funds_currency is copied; day P&L is also split by each
+    /// than that position, or sells shares that are held. funds_currency is copied; day P&L is also split by each
     /// position's currency (day_pnl_by_currency) when any row reports one.
     static RiskContext build_risk_context(const UnifiedOrder& order, bool broker_routed,
                                           const RiskSnapshot* snapshot);
@@ -191,16 +198,19 @@ class OrderValidator {
     /// `currency`: what the broker reported the funds in; empty = the account's.
     static void note_funds(const QString& account_id, double available_balance, const QString& currency);
     static void note_positions(const QString& account_id, const QVector<BrokerPosition>& positions);
+    /// Of `order`: what would close a position or sell shares the account is known to hold.
+    static double closing_quantity(const QString& account_id, const UnifiedOrder& order);
     /// `pnl_currencies`: parallel to `positions`, the currency of each row's P&L
     /// (empty entries = the funds' / account's currency).
     static void note_positions(const QString& account_id, const QVector<BrokerPosition>& positions,
                                const QStringList& pnl_currencies);
-    static void note_quote(const QString& account_id, const QString& symbol, double ltp);
+    static void note_holdings(const QString& account_id, const QVector<BrokerHolding>& holdings);
+    static void note_quote(const QString& account_id, const BrokerQuote& quote);
 
   private:
     static bool requires_price(OrderType type);
     static bool requires_trigger_price(OrderType type);
-    static const QSet<QString>& valid_exchanges();
+    static QStringList instrument_errors(const QString& symbol, const QString& exchange, double quantity);
 };
 
 } // namespace fincept::trading

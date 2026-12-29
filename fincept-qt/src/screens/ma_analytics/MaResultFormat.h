@@ -11,7 +11,8 @@
 
 namespace fincept::screens::ma_fmt {
 
-/// Result-layout rules for the analysis `context` (units, KPIs, hidden / consumed keys, matrix axes).
+/// Result-layout rules for the analysis `context` (units, KPIs, hidden / consumed keys, matrix axes). Amounts are in
+/// `intrinsic`, else in the currency the result names itself ("currency"), else in the display currency.
 fincept::ui::result::Options ma_result_options(const QString& context, const QJsonObject& payload,
                                                const QString& intrinsic);
 /// An M&A amount, abbreviated per the user's compact scheme; `intrinsic` pins the currency (empty = display ccy).

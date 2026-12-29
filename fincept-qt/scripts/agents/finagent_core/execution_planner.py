@@ -314,8 +314,11 @@ class ExecutionPlanner:
         self,
         api_keys: Optional[Dict[str, str]] = None,
         model_config: Optional[Dict[str, Any]] = None,
+        run_config: Optional[Dict[str, Any]] = None,
     ):
         self.api_keys = api_keys or {}
+        # This run's config: agent steps use its access to the terminal's tools.
+        self.run_config = run_config or {}
         # Resolved LLM (provider/model/key) applied to agent steps that do not
         # name their own model. None keeps the old behaviour (provider guessed
         # from api_keys inside CoreAgent).
@@ -373,11 +376,14 @@ class ExecutionPlanner:
                 result = self._execute_step(step, plan)
 
                 if step.status == StepStatus.FAILED:
-                    plan.status = StepStatus.FAILED
                     break
 
+        # From the steps, not from this run: a reloaded plan can already hold a
+        # failed step, and a parallel step completes even when its child failed.
         if plan.is_complete():
             plan.status = StepStatus.COMPLETED
+        elif plan.has_failed():
+            plan.status = StepStatus.FAILED
 
         return plan.to_dict()
 
@@ -405,6 +411,9 @@ class ExecutionPlanner:
     def _execute_step(self, step: PlanStep, plan: ExecutionPlan) -> Any:
         """Execute a single step based on its type"""
         step.status = StepStatus.RUNNING
+        # A step that runs again must not keep the outcome of its previous run.
+        step.result = None
+        step.error = None
 
         try:
             if step.step_type == StepType.AGENT:
@@ -438,18 +447,29 @@ class ExecutionPlanner:
         """Execute an agent step"""
         from finagent_core.core_agent import CoreAgent
 
+        from finagent_core.run_context import earlier_results, with_terminal_access
+
         query = step.config.get("query", "")
-        agent_config = step.config.get("agent_config", {})
+        # Copies — never mutate the plan's own step config.
+        agent_config = with_terminal_access(step.config.get("agent_config") or {}, self.run_config)
         if self.model_config and not agent_config.get("model"):
-            # Copy — never mutate the plan's own step config.
-            agent_config = {**agent_config, "model": self.model_config}
+            agent_config["model"] = self.model_config
 
         # Interpolate context into query
+        asked = query
         query = self._interpolate(query, plan.context)
         if not str(query).strip():
             # A blank query would burn an LLM call on nothing; fail the step with
             # a message the planner UI shows next to it.
             raise ValueError("agent step has no query")
+
+        # The results this step depends on. They only used to reach it through a
+        # "{step_1_result}" placeholder, which no plan contains: "analyze the
+        # collected data" was answered without any data.
+        needed = [s for s in self._inputs_of(step, plan) if f"{{{s.id}_result}}" not in str(asked)]
+        if needed:
+            query = (f"{query}\n\nResults of the earlier steps this one builds on:\n\n"
+                     f"{earlier_results([(s.name, s.result) for s in needed])}")
 
         agent = CoreAgent(api_keys=self.api_keys)
         response = agent.run(query, agent_config)
@@ -457,6 +477,26 @@ class ExecutionPlanner:
         # FAILED with that error instead of COMPLETED with the error as result.
         from finagent_core.run_errors import content_or_raise
         return content_or_raise(response, agent.get_response_content)
+
+    @staticmethod
+    def _inputs_of(step: PlanStep, plan: ExecutionPlan) -> List[PlanStep]:
+        """The steps whose results `step` builds on: its dependencies, with the
+        steps behind a checkpoint, branch or parallel group in place of those."""
+        inputs: List[PlanStep] = []
+        seen = {step.id}
+        waiting = list(step.dependencies)
+        while waiting:
+            step_id = waiting.pop(0)
+            source = plan.get_step(step_id)
+            if source is None or step_id in seen:
+                continue
+            seen.add(step_id)
+            if source.step_type in (StepType.AGENT, StepType.TOOL):
+                if source.status == StepStatus.COMPLETED and source.result not in (None, ""):
+                    inputs.append(source)
+            else:
+                waiting.extend([*(source.config.get("parallel_steps") or []), *source.dependencies])
+        return inputs
 
     def _execute_tool_step(self, step: PlanStep, plan: ExecutionPlan) -> Any:
         """Execute a tool step"""
@@ -474,8 +514,24 @@ class ExecutionPlanner:
         if not tools:
             raise ValueError(f"Tool not found: {tool_name}")
 
-        tool = tools[0]
-        return tool.run(**tool_args) if hasattr(tool, 'run') else str(tool)
+        return self._call_tool(tools[0], tool_name, tool_args)
+
+    @staticmethod
+    def _call_tool(tool: Any, tool_name: str, tool_args: Dict[str, Any]) -> Any:
+        """Call a registry tool. A toolkit holds several functions: `function` in the
+        step's arguments names the one to call. (A toolkit's description used to be
+        returned as the result of the step.)"""
+        functions = getattr(tool, "functions", None)
+        if not functions:
+            if callable(getattr(tool, "run", None)):
+                return tool.run(**tool_args)
+            raise ValueError(f"Tool '{tool_name}' cannot be called from a plan step")
+        args = dict(tool_args)
+        name = args.pop("function", None) or (next(iter(functions)) if len(functions) == 1 else None)
+        if name not in functions:
+            raise ValueError(f"Tool '{tool_name}' needs 'function' in its arguments, one of: "
+                             f"{', '.join(functions)}")
+        return functions[name].entrypoint(**args)
 
     def _execute_condition_step(self, step: PlanStep, plan: ExecutionPlan) -> str:
         """Execute a condition step and return the chosen branch"""
@@ -664,8 +720,9 @@ The plan must follow this exact JSON schema:
 
 Rules:
 - step_type must be one of: agent, tool, checkpoint
-- tools can include: yfinance, duckduckgo, calculator, edgar, fred, worldbank
-- dependencies is a list of step IDs that must complete before this step
+- tools can include: yfinance, duckduckgo, calculator, edgar, trafilatura
+- dependencies is a list of step IDs that must complete before this step. A step sees the results
+  of the steps in this list and of no others, so list every step whose result it needs
 - Set reasoning=true for analysis/synthesis steps that require deep thinking
 - Keep steps focused — each step should do one clear thing
 - Use parallel steps (empty dependencies) for independent data fetching
@@ -673,7 +730,8 @@ Rules:
 - Return ONLY valid JSON, no markdown fences, no extra text"""
 
 
-def generate_dynamic_plan(query: str, api_keys: Dict[str, str] = None, caller_config: Dict[str, Any] = None) -> Dict[str, Any]:
+def generate_dynamic_plan(query: str, api_keys: Dict[str, str] = None, caller_config: Dict[str, Any] = None,
+                          on_run: Optional[Callable[[str, Any], None]] = None) -> Dict[str, Any]:
     """
     Use an LLM to dynamically generate an execution plan from a natural language query.
     Returns an ExecutionPlan dict ready for display and execution.
@@ -683,6 +741,9 @@ def generate_dynamic_plan(query: str, api_keys: Dict[str, str] = None, caller_co
     canned "Stock Analysis: AAPL" plan reported as success, whatever was asked.
     When the model answers but not with a usable plan, the result is a
     single-step plan that runs the request as asked, flagged with a `warning`.
+
+    `on_run(prompt, run)` gets the model's answer whether the plan is usable or
+    not, for a caller that counts what the call cost.
     """
     import time, re as _re
     from finagent_core.run_errors import run_error_text, explain_llm_error
@@ -721,6 +782,8 @@ def generate_dynamic_plan(query: str, api_keys: Dict[str, str] = None, caller_co
     run_err = run_error_text(response)
     if run_err:
         return {"success": False, "error": run_err, "error_kind": "model_unavailable"}
+    if on_run:
+        on_run(prompt, response)
     raw = agent.get_response_content(response) or ""
 
     try:
@@ -826,7 +889,8 @@ def execute_plan(
     """Execute a plan from dict.
 
     `config` is the optional caller config; its `model` block (the user's
-    resolved LLM) is applied to every agent step that does not carry its own.
+    resolved LLM) is applied to every agent step that does not carry its own,
+    and its access to the terminal's tools to all of them.
     """
     # Reconstruct plan from dict
     plan = ExecutionPlan(
@@ -849,18 +913,24 @@ def execute_plan(
                 "error": (f"Step '{step_dict.get('name', step_dict.get('id', '?'))}' has an invalid type "
                           f"{step_dict.get('step_type')!r} (valid: {valid})"),
             }
+        status = StepStatus(step_dict.get("status", "pending"))
         step = PlanStep(
             id=step_dict["id"],
             name=step_dict["name"],
             step_type=step_type,
             config=step_dict.get("config", {}),
             dependencies=step_dict.get("dependencies", []),
-            status=StepStatus(step_dict.get("status", "pending"))
+            status=status,
+            # Finished steps are not run again, so their outcome has to come
+            # from the saved plan. Any other status has no outcome yet.
+            result=step_dict.get("result") if status == StepStatus.COMPLETED else None,
+            error=step_dict.get("error") if status == StepStatus.FAILED else None,
         )
         plan.add_step(step)
 
     model_config = (config or {}).get("model") if isinstance(config, dict) else None
-    planner = ExecutionPlanner(api_keys=api_keys, model_config=model_config)
+    planner = ExecutionPlanner(api_keys=api_keys, model_config=model_config,
+                               run_config=config if isinstance(config, dict) else None)
     return planner.execute_plan(plan)
 
 

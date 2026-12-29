@@ -4,6 +4,8 @@
 #include "datahub/DataHubMetaTypes.h"
 #include "screens/dashboard/widgets/DashboardFormat.h"
 #include "trading/TradingTypes.h"
+#include "ui/formatting/DateFormat.h"
+#include "ui/formatting/FormatWidgets.h"
 #include "ui/theme/Theme.h"
 
 #include <QComboBox>
@@ -48,6 +50,7 @@ TradeTapeWidget::TradeTapeWidget(const QJsonObject& cfg, QWidget* parent) : Base
             return; // showEvent() subscribes; never keep a hidden tile subscribed
         hub_resubscribe();
     });
+    ui::formatting::on_format_changed(this, [this]() { render_all(); });
 
     set_configurable(true);
     apply_styles();
@@ -169,7 +172,7 @@ void TradeTapeWidget::fill_row(int row, const Trade& t, const QColor& buy, const
         return item;
     };
     const QColor& col = (t.side.compare("buy", Qt::CaseInsensitive) == 0) ? buy : sell;
-    cell(0)->setText(t.when.toString("HH:mm:ss"));
+    cell(0)->setText(ui::formatting::time(t.when, true));
     QTableWidgetItem* px = cell(1);
     // Shared dashboard price format: a sub-dollar coin printed "0.12" / "0.00".
     px->setText(dash_fmt::price(t.price, pair_));

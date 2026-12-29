@@ -468,13 +468,17 @@ void QuantModulePanel::display_cfa_result(const QString& command, const QJsonObj
         const int train_n = meta.value("train_size").toInt();
         const int test_n = meta.value("test_size").toInt();
         const int n_feat = meta.value("n_features").toInt();
-        // Classification: accuracy of always predicting the test window's most common class.
-        const QJsonValue baseline = meta.value("majority_class_accuracy");
+        // What a model has to beat. Classification: accuracy of always predicting the test window's
+        // most common class. Regression on a series: the error of repeating the last value.
+        const QJsonValue baseline = is_reg ? meta.value("last_value_rmse") : meta.value("majority_class_accuracy");
+        bool any_beats = false;
+        for (const auto& v : value_obj)
+            any_beats = any_beats || v.toObject().value("beats_baseline").toBool();
 
         QList<QWidget*> top = {
             gs_make_card(tr("PROBLEM"), problem.toUpper(), this),
             gs_make_card(tr("BEST ALGORITHM"), best.isEmpty() ? QStringLiteral("—") : best, this,
-                         ui::colors::POSITIVE()),
+                         any_beats ? ui::colors::POSITIVE() : ui::colors::WARNING()),
             gs_make_card(tr("FEATURES"), QString::number(n_feat), this),
             gs_make_card(tr("TRAIN / TEST"), QString("%1 / %2").arg(train_n).arg(test_n), this),
         };
@@ -484,14 +488,34 @@ void QuantModulePanel::display_cfa_result(const QString& command, const QJsonObj
                                 "of the test window. A classifier has learned something only if its accuracy "
                                 "beats this."));
             top.append(card);
+        } else if (baseline.isDouble()) {
+            auto* card = gs_make_card(tr("BASELINE RMSE"), fmt_num_safe(baseline, 4), this);
+            card->setToolTip(tr("The error of repeating the last value on the same test window (its R² there: %1). A "
+                                "model has learned something only if its error is lower.")
+                                 .arg(fmt_num_safe(meta.value("last_value_r2"), 4)));
+            top.append(card);
         }
         results_layout_->addWidget(gs_card_row(top, this));
+        if (baseline.isDouble() && !best.isEmpty() && !any_beats) {
+            auto* note = gs_section_header(
+                is_reg ? tr("No model beats repeating the last value by more than chance. The R² is high because a "
+                            "price stays close to the one before it, not because the model predicts.")
+                       : tr("No model beats always predicting the most common class by more than chance."),
+                ui::colors::WARNING());
+            note->setWordWrap(true);
+            results_layout_->addWidget(note);
+        }
 
         // Per-algorithm metrics table
         QStringList headers = is_reg ? QStringList{tr("Algorithm"), tr("MSE"), tr("RMSE"), tr("R²")}
                                      : QStringList{tr("Algorithm"), tr("Accuracy"), tr("Precision"), tr("Recall")};
         QStringList score_keys =
             is_reg ? QStringList{"mse", "rmse", "r2_score"} : QStringList{"accuracy", "precision", "recall"};
+        const bool vs_last = is_reg && baseline.isDouble();
+        if (vs_last) {
+            headers.append(tr("vs last value"));
+            score_keys.append(QStringLiteral("skill_vs_last_value"));
+        }
 
         QList<QPair<QString, QJsonObject>> rows;
         for (auto it = value_obj.begin(); it != value_obj.end(); ++it) {
@@ -524,15 +548,28 @@ void QuantModulePanel::display_cfa_result(const QString& command, const QJsonObj
                     for (int c = 0; c < score_keys.size(); ++c) {
                         const QJsonValue raw = metrics.value(score_keys[c]);
                         const double v = raw.toDouble();
-                        auto* it = new QTableWidgetItem(fmt_num_safe(raw, 4));
+                        const bool skill = score_keys[c] == QLatin1String("skill_vs_last_value");
+                        auto* it =
+                            new QTableWidgetItem(!skill           ? fmt_num_safe(raw, 4)
+                                                 : raw.isDouble() ? QStringLiteral("%1%2%")
+                                                                        .arg(v > 0 ? QStringLiteral("+") : QString())
+                                                                        .arg(v * 100.0, 0, 'f', 1)
+                                                                  : QStringLiteral("—"));
                         it->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-                        // R² and accuracy: green if good. A null (non-finite in the script) reads
-                        // "—" and is not coloured.
-                        const bool scored = raw.isDouble() && (score_keys[c] == "r2_score" || score_keys[c] == "accuracy");
-                        if (scored && v > 0.5)
-                            it->setForeground(QColor(ui::colors::POSITIVE()));
-                        else if (scored && v < 0)
-                            it->setForeground(QColor(ui::colors::NEGATIVE()));
+                        if (skill)
+                            it->setToolTip(tr("How much smaller the squared error is than that of repeating the last "
+                                              "value. Negative: the model is worse. Green: better by more than "
+                                              "chance."));
+                        // Green only for the figure that is compared with the baseline, and only when it
+                        // beats it by more than chance: a high R² or accuracy alone proves nothing. A null
+                        // (non-finite in the script) reads "—" and is not coloured.
+                        const bool compared = skill || score_keys[c] == QLatin1String("accuracy");
+                        if (compared && raw.isDouble()) {
+                            if (metrics.value("beats_baseline").toBool())
+                                it->setForeground(QColor(ui::colors::POSITIVE()));
+                            else if (skill ? v < 0 : (baseline.isDouble() && v < baseline.toDouble()))
+                                it->setForeground(QColor(ui::colors::NEGATIVE()));
+                        }
                         table->setItem(r, c + 1, it);
                     }
                 }
@@ -541,8 +578,9 @@ void QuantModulePanel::display_cfa_result(const QString& command, const QJsonObj
             results_layout_->addWidget(table);
         }
         QString status = tr("Supervised %1: best=%2 (%3 algos)").arg(problem).arg(best).arg(rows.size());
-        if (!is_reg && baseline.isDouble())
-            status += tr("  ·  baseline %1").arg(fmt_num_safe(baseline, 4));
+        if (baseline.isDouble())
+            status += is_reg ? tr("  ·  last value: RMSE %1").arg(fmt_num_safe(baseline, 4))
+                             : tr("  ·  baseline %1").arg(fmt_num_safe(baseline, 4));
         status_label_->setText(status);
         rendered = true;
     }
@@ -699,6 +737,12 @@ void QuantModulePanel::display_cfa_result(const QString& command, const QJsonObj
         const QJsonValue final_val = meta.value("final_val_score");
         const int n_train = meta.value("train_size").toInt();
         const int n_holdout = meta.value("holdout_size").toInt();
+        // The same scores for repeating the last value (series only): the level of a price series is
+        // easy to "predict", so a score is good only when it is better than these.
+        const QJsonValue last_cv = meta.value("last_value_cv_score");
+        const QJsonValue last_holdout = meta.value("last_value_holdout_score");
+        const bool vs_last = last_cv.isDouble() && last_holdout.isDouble();
+        const bool beats_last = meta.value("beats_baseline").toBool();
 
         auto* model_card = gs_make_card(tr("MODEL"), model, this);
         if (!requested.isEmpty() && !model_run.isEmpty())
@@ -710,7 +754,8 @@ void QuantModulePanel::display_cfa_result(const QString& command, const QJsonObj
             gs_make_card(tr("CV FOLDS"), QString::number(folds), this),
             gs_make_card(tr("MEAN CV ± σ"), QString("%1 ± %2").arg(fmt_num_safe(mean_cv, 4), fmt_num_safe(std_cv, 4)),
                          this,
-                         !mean_cv.isDouble()          ? ui::colors::TEXT_SECONDARY()
+                         !mean_cv.isDouble()        ? ui::colors::TEXT_SECONDARY()
+                         : vs_last                  ? (beats_last ? ui::colors::SUCCESS() : ui::colors::WARNING())
                          : mean_cv.toDouble() > 0.5 ? ui::colors::SUCCESS()
                          : mean_cv.toDouble() > 0   ? ui::colors::WARNING()
                                                     : ui::colors::DANGER()),
@@ -720,17 +765,36 @@ void QuantModulePanel::display_cfa_result(const QString& command, const QJsonObj
         QList<QWidget*> overfit_cards = {
             gs_make_card(tr("FINAL TRAIN"), fmt_num_safe(final_train, 4), this),
             gs_make_card(tr("FINAL HOLD-OUT"), fmt_num_safe(final_val, 4), this,
-                         !final_val.isDouble()          ? ui::colors::TEXT_SECONDARY()
+                         !final_val.isDouble()        ? ui::colors::TEXT_SECONDARY()
+                         : vs_last                    ? (beats_last ? ui::colors::SUCCESS() : ui::colors::WARNING())
                          : final_val.toDouble() > 0.5 ? ui::colors::SUCCESS()
                                                       : ui::colors::WARNING()),
             gs_make_card(tr("OVERFIT GAP"), fmt_num_safe(overfit, 4), this,
-                         !overfit.isDouble()                ? ui::colors::TEXT_SECONDARY()
+                         !overfit.isDouble()              ? ui::colors::TEXT_SECONDARY()
                          : overfit.toDouble() > threshold ? ui::colors::DANGER()
                                                           : ui::colors::SUCCESS()),
             gs_make_card(tr("OVERFITTING"), is_overfit ? tr("YES") : tr("NO"), this,
                          is_overfit ? ui::colors::DANGER() : ui::colors::SUCCESS()),
         };
         results_layout_->addWidget(gs_card_row(overfit_cards, this));
+
+        if (vs_last) {
+            QList<QWidget*> last_cards = {
+                gs_make_card(tr("LAST VALUE · MEAN CV"), fmt_num_safe(last_cv, 4), this),
+                gs_make_card(tr("LAST VALUE · HOLD-OUT"), fmt_num_safe(last_holdout, 4), this),
+                gs_make_card(tr("BEATS LAST VALUE"), beats_last ? tr("YES") : tr("NO"), this,
+                             beats_last ? ui::colors::SUCCESS() : ui::colors::WARNING()),
+            };
+            results_layout_->addWidget(gs_card_row(last_cards, this));
+            if (!beats_last) {
+                auto* note = gs_section_header(tr("On the hold-out the model does not beat repeating the last value by "
+                                                  "more than chance. The R² is high because a price stays close to the "
+                                                  "one before it, not because the model predicts."),
+                                               ui::colors::WARNING());
+                note->setWordWrap(true);
+                results_layout_->addWidget(note);
+            }
+        }
 
         auto score_cell = [](const QJsonValue& v) {
             auto* it = new QTableWidgetItem(fmt_num_safe(v, 4));

@@ -476,6 +476,29 @@ def recent_period_ends(months=(3, 6, 9, 12), count=4, fmt="%Y%m%d"):
     return out
 
 
+def days_ago(days=0, fmt="%Y%m%d"):
+    """The day `days` before today (China time)."""
+    from datetime import timedelta
+
+    return (china_today() - timedelta(days=days)).strftime(fmt)
+
+
+def last_session(fmt="%Y%m%d"):
+    """The weekday before today: the newest one that is certainly over."""
+    return next(d for d in recent_weekdays(2, fmt) if d != china_today().strftime(fmt))
+
+
+def last_filed_period(fmt="%Y%m%d"):
+    """The newest quarter end whose reports are all due by now (30 April, 31 August, 31 October)."""
+    from datetime import date
+
+    today = china_today()
+    for (month, day), end in (((10, 31), (9, 30)), ((8, 31), (6, 30)), ((4, 30), (3, 31))):
+        if today > date(today.year, month, day):
+            return date(today.year, *end).strftime(fmt)
+    return date(today.year - 1, 9, 30).strftime(fmt)
+
+
 _DATE_COLUMNS = ("日期", "date", "交易日期", "净值日期", "公告日期", "变动日期", "实施方案公告日期", "除权日", "时间")
 
 

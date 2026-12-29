@@ -75,7 +75,7 @@ class ConvertibleBondAnalyzer(AlternativeInvestmentBase):
             market_yield: Market yield for comparable non-convertible bond
 
         Returns:
-            Straight bond value
+            Straight bond value without accrued coupon, as the bond itself is quoted
         """
         annual_coupon = self.coupon_rate * self.face_value
         # The maturity arrives as a Decimal from the form (range() needs an int: the old loop failed
@@ -92,11 +92,12 @@ class ConvertibleBondAnalyzer(AlternativeInvestmentBase):
         while t > 0:
             pv_coupons += annual_coupon / (base ** t)
             t -= Decimal('1')
+        accrued = annual_coupon * -t  # t: when the coupon before the next one was paid
 
         # Present value of principal
         pv_principal = self.face_value / (base ** maturity)
 
-        return pv_coupons + pv_principal
+        return pv_coupons + pv_principal - accrued
 
     def calculate_conversion_premium(self, stock_price: Optional[Decimal] = None) -> Dict[str, Any]:
         """

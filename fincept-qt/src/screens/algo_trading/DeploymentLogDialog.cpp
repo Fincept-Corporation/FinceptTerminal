@@ -2,6 +2,8 @@
 #include "screens/algo_trading/DeploymentLogDialog.h"
 
 #include "algo_engine/PerformanceMetrics.h"
+#include "screens/algo_trading/DeploymentsView.h"
+#include "services/algo_trading/AlgoRoundTrips.h"
 #include "ui/charts/ChartExport.h"
 #include "ui/charts/TimeSeriesChart.h"
 #include "ui/formatting/DateFormat.h"
@@ -10,9 +12,9 @@
 #include "ui/tables/NumericTableWidgetItem.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/KpiStrip.h"
+#include "ui/widgets/MnemonicText.h"
 #include "ui/widgets/StatTile.h"
 #include "ui/widgets/ThemeHelpers.h"
-#include "ui/widgets/MnemonicText.h"
 
 #include <QDateTime>
 #include <QDialogButtonBox>
@@ -26,6 +28,7 @@
 #include <QVBoxLayout>
 #include <QtConcurrent>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -36,6 +39,18 @@ namespace perf = fincept::algo::perf;
 using fincept::services::algo::AlgoEquityPoint;
 using fincept::services::algo::AlgoEventRow;
 using fincept::services::algo::AlgoTradeRow;
+
+namespace {
+
+/// Fills listed in the table. The statistics and the export cover all of them.
+constexpr int kDepLogMaxFills = 1000;
+
+/// "850 ms", "42 s": a paper order may wait minutes for the next price.
+QString dep_log_wait(qint64 ms) {
+    return ms < 10000 ? DeploymentLogDialog::tr("%1 ms").arg(ms) : DeploymentLogDialog::tr("%1 s").arg(ms / 1000);
+}
+
+} // namespace
 
 DeploymentLogDialog::DeploymentLogDialog(const services::algo::AlgoDeployment& deployment, const QString& currency,
                                          QWidget* parent)
@@ -83,9 +98,12 @@ DeploymentLogDialog::DeploymentLogDialog(const services::algo::AlgoDeployment& d
             ui::ChartExport::install_table_context_menu(t, export_name);
         return t;
     };
-    fills_ = make_table({tr("Time"), tr("Side"), tr("Qty"), tr("Price"), tr("Signal px"), tr("Slippage"), tr("Fees"),
-                         tr("Net P&L"), tr("Reason"), tr("Latency"), tr("Order id")},
+    fills_ = make_table({tr("Time"), tr("Side"), tr("Qty"), tr("Price"), tr("Signal px"),
+                         dep_.is_live() ? tr("Slippage") : tr("Slippage (sim.)"), tr("Fees"), tr("Net P&L"),
+                         tr("Reason"), dep_.is_live() ? tr("Latency") : tr("Waited"), tr("Order id")},
                         QString());
+    fills_->horizontalHeaderItem(5)->setToolTip(slippage_note());
+    fills_->horizontalHeaderItem(9)->setToolTip(latency_note());
     {
         // Right-click export of the fills: plain numbers + a currency column, like the button.
         ui::ChartExport::MenuSpec spec;
@@ -121,6 +139,19 @@ DeploymentLogDialog::DeploymentLogDialog(const services::algo::AlgoDeployment& d
     load();
 }
 
+QString DeploymentLogDialog::slippage_note() const {
+    return dep_.is_live()
+               ? tr("Fill price against the signal's price (positive = worse).")
+               : tr("Paper: an assumption, not a measurement. An order fills at the next price, moved against "
+                    "you by the cost model's slippage; an option leg at the last price of its chain. The "
+                    "market may give you a worse price.");
+}
+
+QString DeploymentLogDialog::latency_note() const {
+    return dep_.is_live() ? tr("Time from the signal to the confirmed fill.")
+                          : tr("Paper: how long the order waited for the next price. No broker is involved.");
+}
+
 QString DeploymentLogDialog::money(double v, bool signed_value) const {
     return signed_value ? fmt::signed_money(v, currency_) : fmt::money(v, currency_);
 }
@@ -128,23 +159,24 @@ QString DeploymentLogDialog::money(double v, bool signed_value) const {
 void DeploymentLogDialog::fills_export(QStringList* headers, QVector<QStringList>* rows) const {
     // Machine-readable (R11): C-locale numbers without grouping or symbol, ISO 8601 UTC
     // times, and the ISO code of the price / fee / P&L columns in its own column.
-    *headers = {QStringLiteral("time_utc"),  QStringLiteral("side"),         QStringLiteral("leg_symbol"),
-                QStringLiteral("quantity"),  QStringLiteral("price"),        QStringLiteral("signal_price"),
-                QStringLiteral("slippage_bp"), QStringLiteral("fees"),       QStringLiteral("net_pnl"),
-                QStringLiteral("currency"),  QStringLiteral("reason"),       QStringLiteral("latency_ms"),
-                QStringLiteral("order_id")};
+    *headers = {QStringLiteral("time_utc"),    QStringLiteral("side"),   QStringLiteral("leg_symbol"),
+                QStringLiteral("quantity"),    QStringLiteral("price"),  QStringLiteral("signal_price"),
+                QStringLiteral("slippage_bp"), QStringLiteral("fees"),   QStringLiteral("net_pnl"),
+                QStringLiteral("currency"),    QStringLiteral("reason"), QStringLiteral("latency_ms"),
+                QStringLiteral("order_id"),    QStringLiteral("mode")};
     rows->clear();
     rows->reserve(trades_.size());
     for (const auto& t : trades_) {
         const double slip = t.ref_price > 0 ? (t.price - t.ref_price) / t.ref_price * 10000.0 *
                                                   (t.side == QLatin1String("BUY") ? 1 : -1)
                                             : std::numeric_limits<double>::quiet_NaN();
-        rows->append({QDateTime::fromMSecsSinceEpoch(t.t_ms, QTimeZone(QTimeZone::UTC)).toString(Qt::ISODate),
-                      t.side, t.leg_symbol, fmt::export_number(t.quantity), fmt::export_number(t.price),
+        rows->append({QDateTime::fromMSecsSinceEpoch(t.t_ms, QTimeZone(QTimeZone::UTC)).toString(Qt::ISODate), t.side,
+                      t.leg_symbol, fmt::export_number(t.quantity), fmt::export_number(t.price),
                       t.ref_price > 0 ? fmt::export_number(t.ref_price) : QString(), fmt::export_number(slip, 2),
                       fmt::export_number(t.fees), t.is_exit() ? fmt::export_number(t.pnl) : QString(),
                       fmt::export_money(t.price, currency_).currency, t.reason,
-                      t.latency_ms > 0 ? QString::number(t.latency_ms) : QString(), t.broker_order_id});
+                      t.latency_ms > 0 ? QString::number(t.latency_ms) : QString(), t.broker_order_id,
+                      t.mode.isEmpty() ? dep_.mode : t.mode});
     }
 }
 
@@ -152,7 +184,7 @@ void DeploymentLogDialog::load() {
     QPointer<DeploymentLogDialog> self = this;
     const QString id = dep_.id;
     (void)QtConcurrent::run([self, id]() {
-        const auto trades = services::algo::monitor_store::trades(id);
+        const auto trades = services::algo::monitor_store::trades(id, -1);
         const auto events = services::algo::monitor_store::events(id);
         const auto curves = services::algo::monitor_store::equity_curves({id}, 0, 5000);
         const auto equity = curves.value(id);
@@ -175,7 +207,6 @@ void DeploymentLogDialog::populate(const QVector<AlgoTradeRow>& trades, const QV
     }
     loaded_ = true;
     // ── Statistics (same definitions as the backtest report) ────────────────
-    QVector<perf::ClosedTrade> closed;
     double slip_bps_sum = 0;
     int slip_n = 0;
     qint64 latency_sum = 0;
@@ -192,16 +223,9 @@ void DeploymentLogDialog::populate(const QVector<AlgoTradeRow>& trades, const QV
             latency_sum += t.latency_ms;
             ++latency_n;
         }
-        if (t.is_exit() && t.leg_symbol.isEmpty()) {
-            perf::ClosedTrade c;
-            c.exit_ms = t.t_ms;
-            c.net_pnl = t.pnl;
-            c.gross_pnl = t.gross_pnl;
-            c.fees = t.fees;
-            closed.append(c);
-        }
     }
-    const auto ts = perf::trade_stats(closed);
+    const auto ts = perf::trade_stats(services::algo::round_trips(trades, dep_.position_qty == 0));
+    const bool has_trades = ts.trades > 0; // without one there is no rate, not a rate of zero
     QVector<perf::Point> curve;
     curve.reserve(equity.size());
     for (const auto& p : equity)
@@ -230,13 +254,18 @@ void DeploymentLogDialog::populate(const QVector<AlgoTradeRow>& trades, const QV
             v.append(p.v);
         pnl_tile->set_sparkline(v, 0.0);
     }
-    tile(tr("CLOSED TRADES"), QString::number(ts.trades), ui::StatTile::Tone::Neutral)
+    tile(tr("CLOSED TRADES"), QString::number(ts.trades), ui::StatTile::Tone::Neutral,
+         tr("From the first entry until nothing is left open: an exit in several fills, or an option strategy with all "
+            "its legs, is one trade."))
         ->set_sub_label(tr("%1 W / %2 L").arg(ts.wins).arg(ts.losses));
-    tile(tr("WIN RATE"), fmt::pct(ts.win_rate_pct, 1, false), ui::StatTile::Tone::Neutral);
-    tile(tr("PROFIT FACTOR"),
-         ts.profit_factor_infinite ? QString::fromUtf8("∞") : fmt::number(ts.profit_factor, 2),
+    tile(tr("WIN RATE"), has_trades ? fmt::pct(ts.win_rate_pct, 1, false) : fmt::placeholder(),
          ui::StatTile::Tone::Neutral);
-    tile(tr("EXPECTANCY"), money(ts.expectancy, true),
+    tile(tr("PROFIT FACTOR"),
+         !has_trades                 ? fmt::placeholder()
+         : ts.profit_factor_infinite ? QString::fromUtf8("∞")
+                                     : fmt::number(ts.profit_factor, 2),
+         ui::StatTile::Tone::Neutral);
+    tile(tr("EXPECTANCY"), has_trades ? money(ts.expectancy, true) : fmt::placeholder(),
          ts.expectancy > 0   ? ui::StatTile::Tone::Positive
          : ts.expectancy < 0 ? ui::StatTile::Tone::Negative
                              : ui::StatTile::Tone::Neutral,
@@ -246,10 +275,12 @@ void DeploymentLogDialog::populate(const QVector<AlgoTradeRow>& trades, const QV
     tile(dep_.is_live() ? tr("FEES (EST.)") : tr("FEES"), money(fees), ui::StatTile::Tone::Neutral,
          dep_.is_live() ? tr("Estimated from the deployment's cost model — brokers do not report fees with fills.")
                         : tr("Charged by the paper simulator per the strategy's cost model."));
-    tile(tr("SLIPPAGE"), slip_n > 0 ? tr("%1 bp").arg(fmt::number(slip_bps_sum / slip_n, 1)) : fmt::placeholder(),
-         ui::StatTile::Tone::Neutral, tr("Average fill price against the signal's reference price (positive = worse)."));
-    tile(tr("LATENCY"), latency_n > 0 ? tr("%1 ms").arg(latency_sum / latency_n) : fmt::placeholder(),
-         ui::StatTile::Tone::Neutral, tr("Average time from signal to confirmed fill."));
+    tile(dep_.is_live() ? tr("SLIPPAGE") : tr("SLIPPAGE (SIM.)"),
+         slip_n > 0 ? tr("%1 bp").arg(fmt::number(slip_bps_sum / slip_n, 1)) : fmt::placeholder(),
+         ui::StatTile::Tone::Neutral, tr("Average of all fills. %1").arg(slippage_note()));
+    tile(dep_.is_live() ? tr("LATENCY") : tr("WAITED"),
+         latency_n > 0 ? dep_log_wait(latency_sum / latency_n) : fmt::placeholder(), ui::StatTile::Tone::Neutral,
+         tr("Average of all fills. %1").arg(latency_note()));
 
     // ── P&L chart ────────────────────────────────────────────────────────────
     chart_->clear();
@@ -304,10 +335,11 @@ void DeploymentLogDialog::populate(const QVector<AlgoTradeRow>& trades, const QV
             hi->setText(currency_.isEmpty() ? title : fmt::header(title, currency_));
     }
     fills_->setSortingEnabled(false);
-    fills_->setRowCount(trades.size());
+    const int listed = std::min(static_cast<int>(trades.size()), kDepLogMaxFills);
+    fills_->setRowCount(listed);
     const QColor up(ui::colors::POSITIVE());
     const QColor down(ui::colors::NEGATIVE());
-    for (int i = 0; i < trades.size(); ++i) {
+    for (int i = 0; i < listed; ++i) {
         const auto& t = trades[i];
         const fmt::InstrumentFmt inst = fmt::instrument_for_symbol(t.leg_symbol.isEmpty() ? sym : t.leg_symbol, currency_);
         auto num = [&](int col, const QString& text, double v, bool color = false) {
@@ -331,8 +363,8 @@ void DeploymentLogDialog::populate(const QVector<AlgoTradeRow>& trades, const QV
         num(5, t.ref_price > 0 ? tr("%1 bp").arg(fmt::number(slip, 1)) : fmt::placeholder(), slip);
         num(6, money(t.fees), t.fees);
         num(7, t.is_exit() ? money(t.pnl, true) : fmt::placeholder(), t.pnl, t.is_exit());
-        txt(8, t.reason);
-        num(9, t.latency_ms > 0 ? tr("%1 ms").arg(t.latency_ms) : fmt::placeholder(), static_cast<double>(t.latency_ms));
+        txt(8, DeploymentsView::fill_reason(t.reason));
+        num(9, t.latency_ms > 0 ? dep_log_wait(t.latency_ms) : fmt::placeholder(), static_cast<double>(t.latency_ms));
         txt(10, t.broker_order_id);
     }
     fills_->setSortingEnabled(true);
@@ -357,10 +389,14 @@ void DeploymentLogDialog::populate(const QVector<AlgoTradeRow>& trades, const QV
     events_->setSortingEnabled(true);
     events_->resizeColumnsToContents();
 
-    status_->setText(trades.isEmpty() && events.isEmpty() && equity.isEmpty()
-                         ? tr("Nothing recorded for this deployment yet.")
-                         : tr("%1 fills · %2 log lines · %3 P&L snapshots").arg(trades.size()).arg(events.size()).arg(
-                               equity.size()));
+    QString status =
+        trades.isEmpty() && events.isEmpty() && equity.isEmpty()
+            ? tr("Nothing recorded for this deployment yet.")
+            : tr("%1 fills · %2 log lines · %3 P&L snapshots").arg(trades.size()).arg(events.size()).arg(equity.size());
+    if (listed < trades.size())
+        status += QStringLiteral(" · ") +
+                  tr("the newest %1 fills are listed; the statistics and the export cover all of them").arg(listed);
+    status_->setText(status);
 }
 
 } // namespace fincept::screens

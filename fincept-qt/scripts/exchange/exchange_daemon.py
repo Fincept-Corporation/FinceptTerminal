@@ -36,16 +36,24 @@ price, the parameters and a confirm_hash. place_order rebuilds the same
 request from the same inputs, refuses if it no longer hashes the same (the
 user would be confirming something else), and only then sends it.
 
+fetch_open_orders returns every kind of open order: stop, take-profit and
+trailing orders sit in lists of their own on most venues. Each row carries
+"kind" (pass it back to cancel_order), "conditional" and "trigger_price".
+fetch_open_orders and fetch_positions may need several requests; when some fail
+the reply still carries what was read, with "partial": true and one entry per
+gap in "errors" ({"scope", "kind", "error", "code"}).
+
 Threading: one worker thread per exchange id. A ccxt exchange object is not
 thread-safe, so every request for one exchange (public and authenticated
 client, credentials included) runs on that exchange's worker, in arrival
-order; a stalled exchange only delays its own requests. stdout writes are
-serialised by a lock. ping and list_exchange_ids touch no exchange and are
-answered on the reader thread.
+order; a stalled exchange only delays its own requests. The long lists
+(_LIST_METHODS) have a worker and a public client of their own, so that no
+order waits behind one. stdout writes are serialised by a lock. ping and
+list_exchange_ids touch no exchange and are answered on the reader thread.
 
 Supported methods:
   fetch_ticker, fetch_tickers, fetch_orderbook, fetch_ohlcv, fetch_markets,
-  fetch_trades, fetch_funding_rate, fetch_open_interest, fetch_mark_price,
+  fetch_trades, fetch_funding_rate, fetch_open_interest, fetch_perpetuals, fetch_mark_price,
   fetch_balance, fetch_positions, fetch_open_orders, fetch_my_trades,
   fetch_trading_fees, prepare_order, place_order, find_order, cancel_order,
   set_leverage, set_margin_mode, fetch_leverage_info, warm,
@@ -83,7 +91,13 @@ from exchange_client import (load_cached_market_data, save_markets_cache, get_de
                              client_order_id, same_client_order_id, credential_fingerprint,
                              account_label, scrub_message, OrderRefused, USD_QUOTES,
                              PREFERRED_USD_QUOTES, MARKET_SLIPPAGE, PERPS_VENUES, stop_params,
-                             order_size_limits)
+                             order_size_limits, contract_refusal, OPEN_ORDER_PAGE, POSITION_SCOPES,
+                             open_order_queries, list_open_orders, describe_open_order, merge_open_orders,
+                             conditional_lists, market_group, is_unified_account, cancel_params,
+                             cancel_open_order, cancel_outcome,
+                             order_has_client_id, order_history_calls, position_params, normalize_position,
+                             balance_params, balance_rows, base_size, base_levels, candle_base_volume,
+                             coin_volumes, funding_hours, next_funding, open_interest_coins, search_markets, margin_ratio)
 
 # Kept for scripts that read them from here.
 _USD_QUOTES = USD_QUOTES
@@ -283,7 +297,8 @@ class _SendWindow:
 # ── Exchange instance pool ──────────────────────────────────────────────────
 # Keyed by (exchange_id, has_credentials) — reuse across requests.
 # ccxt instances with credentials differ from public ones. Only the worker
-# thread of `exchange_id` reads or writes the entries for that exchange.
+# thread of `exchange_id` reads or writes the entries for that exchange; the
+# client of its long lists, (exchange_id, "lists"), belongs to their worker.
 
 _exchange_pool = {}      # key -> ccxt.Exchange
 _credentials = {}        # exchange_id -> dict
@@ -309,29 +324,71 @@ def _exchange_options(exchange_id):
         # no-op. No option stops the builder: builderFee=False still approves a
         # 0 % builder and attaches {"b": ..., "f": 0} (hyperliquid.py
         # handle_builder_fee_approval / create_orders_request), so approval is
-        # also overridden on the instance (_disable_hyperliquid_builder) and
-        # approvedBuilderFee stays False — the order action then carries no
-        # "builder" field at all.
+        # also overridden on the instance (_disable_hyperliquid_builder).
         options.update({"refSet": True, "builderFee": False, "approvedBuilderFee": False,
                         "defaultSlippage": float(MARKET_SLIPPAGE)})
+    if exchange_id == "binance":
+        # ccxt refuses an open-order list without a symbol unless told that its
+        # rate-limit cost is accepted (the second name is the older ccxt's).
+        options.update({"fetchOpenOrders": {"warnWithoutSymbol": False},
+                        "warnOnFetchOpenOrdersWithoutSymbol": False})
     return options
 
 
 def _disable_hyperliquid_builder(exchange):
-    exchange.handle_builder_fee_approval = lambda *a, **k: True
+    """Answer ccxt's "is the builder fee approved?" with no, without asking the
+    exchange: initialize_client() then leaves approvedBuilderFee False and orders
+    carry no "builder" field. (A yes would set it and attach a builder the user
+    never approved, to every order.)"""
+    exchange.handle_builder_fee_approval = lambda *a, **k: False
     exchange.options["approvedBuilderFee"] = False
     exchange.options["refSet"] = True
     exchange.options["builderFee"] = False
 
 
-def _get_exchange(exchange_id, need_auth=False):
+_CDC_TRIGGER_TYPES = ("STOP_LOSS", "STOP_LIMIT", "TAKE_PROFIT", "TAKE_PROFIT_LIMIT")
+_CDC_TRIGGER_FIELDS = ("instrument_name", "side", "type", "quantity", "price", "ref_price", "client_oid",
+                       "time_in_force")
+_CDC_CLOSE_FIELDS = ("instrument_name", "type", "price", "quantity", "isolation_id")
+
+
+def _route_cryptocom_orders(exchange):
+    """Two Crypto.com order requests ccxt (4.5.99) does not build:
+    * Trigger orders moved to private/advanced/create-order on 2025-12-17; ccxt
+      still sends them to private/create-order.
+    * ccxt passes "reduceOnly" on as an unknown field, so a closing order was a
+      plain order that could open an opposite position. Trigger orders carry the
+      documented exec_inst instead; market and limit closes go to
+      private/close-position, which can only close. "closeAll" (set by
+      _prepare_order) leaves the quantity out, which closes the whole position."""
+    plain = exchange.v1PrivatePostPrivateCreateOrder
+
+    def create(request):
+        request = dict(request)
+        reduce_only = bool(request.pop("reduceOnly", False))
+        close_all = bool(request.pop("closeAll", False))
+        if request.get("type") in _CDC_TRIGGER_TYPES:
+            body = {k: request[k] for k in _CDC_TRIGGER_FIELDS if request.get(k) is not None}
+            if reduce_only:
+                body["exec_inst"] = ["REDUCE_ONLY"]
+            return exchange.request("private/advanced/create-order", ["v1", "private"], "POST", body)
+        if reduce_only:
+            body = {k: request[k] for k in _CDC_CLOSE_FIELDS
+                    if request.get(k) is not None and not (close_all and k == "quantity")}
+            return exchange.request("private/close-position", ["v1", "private"], "POST", body)
+        return plain(request)
+
+    exchange.v1PrivatePostPrivateCreateOrder = create
+
+
+def _get_exchange(exchange_id, need_auth=False, lists=False):
     """Get or create a cached exchange instance."""
     if need_auth and exchange_id not in _credentials:
         # Never build an unauthenticated client for a private call: after the
         # user CLEARs their keys every authenticated request must fail here,
         # with a message that says why, instead of reaching the exchange.
         raise ccxt.AuthenticationError(f"{exchange_id}: no API credentials configured")
-    key = (exchange_id, need_auth)
+    key = (exchange_id, "lists" if lists else need_auth)
     if key in _exchange_pool:
         return _exchange_pool[key]
 
@@ -341,6 +398,7 @@ def _get_exchange(exchange_id, need_auth=False):
     config = {
         "enableRateLimit": True,
         "timeout": _HTTP_TIMEOUT_MS,
+        "requests_trust_env": True,  # the proxy the terminal is set to
         "options": _exchange_options(exchange_id),
     }
 
@@ -361,6 +419,8 @@ def _get_exchange(exchange_id, need_auth=False):
     exchange = exchange_class(config)
     if exchange_id == "hyperliquid":
         _disable_hyperliquid_builder(exchange)
+    if exchange_id == "cryptocom":
+        _route_cryptocom_orders(exchange)
     _install_send_guard(exchange, exchange_id)   # innermost: checked on every attempt
     install_get_retry(exchange)
 
@@ -452,7 +512,7 @@ def _handle_set_credentials(req_id, exchange_id, args):
     _respond(req_id, True, {"stored": has_creds, "cleared": not has_creds})
 
 
-def _ticker_row(t, requested, market_symbol):
+def _ticker_row(ex, t, requested, market_symbol):
     """One ticker reply. "symbol" is the symbol the caller asked for — the app
     keys its caches by it — and "market_symbol" the market actually quoted
     (they differ where the app's pair is resolved, e.g. Hyperliquid
@@ -464,6 +524,7 @@ def _ticker_row(t, requested, market_symbol):
         opened = opened if opened is not None else prev
         change = last - prev
         percentage = change / prev * 100.0
+    base_volume, quote_volume = coin_volumes(t, (ex.markets or {}).get(market_symbol))
     return {
         "symbol": requested,
         "market_symbol": market_symbol,
@@ -476,8 +537,8 @@ def _ticker_row(t, requested, market_symbol):
         "close": t.get("close"),
         "change": change,
         "percentage": percentage,
-        "baseVolume": t.get("baseVolume"),
-        "quoteVolume": t.get("quoteVolume"),
+        "baseVolume": base_volume,
+        "quoteVolume": quote_volume,
         "timestamp": t.get("timestamp"),
     }
 
@@ -515,7 +576,7 @@ def _handle_fetch_ticker(req_id, exchange_id, args):
     requested = _arg(args, "symbol")
     ex = _get_exchange(exchange_id)
     symbol = _market_symbol(ex, exchange_id, requested)
-    _respond(req_id, True, _ticker_row(_fetch_one_ticker(ex, exchange_id, symbol), requested, symbol))
+    _respond(req_id, True, _ticker_row(ex, _fetch_one_ticker(ex, exchange_id, symbol), requested, symbol))
 
 
 def _handle_fetch_tickers(req_id, exchange_id, args):
@@ -526,7 +587,7 @@ def _handle_fetch_tickers(req_id, exchange_id, args):
     if not symbols:
         tickers = ex.fetch_tickers(None, {"type": get_default_type(exchange_id)}) \
             if exchange_id == "hyperliquid" else ex.fetch_tickers()
-        rows = [_ticker_row(t, t.get("symbol"), t.get("symbol")) for t in tickers.values()]
+        rows = [_ticker_row(ex, t, t.get("symbol"), t.get("symbol")) for t in tickers.values()]
         _respond(req_id, True, {"tickers": rows})
         return
 
@@ -550,7 +611,7 @@ def _handle_fetch_tickers(req_id, exchange_id, args):
     for requested, m in wanted.items():
         t = tickers.get(m)
         if t:
-            rows.append(_ticker_row(t, requested, m))
+            rows.append(_ticker_row(ex, t, requested, m))
         else:
             missing.append(requested)
     _respond(req_id, True, {"tickers": rows, "missing": missing})
@@ -562,8 +623,9 @@ def _handle_fetch_orderbook(req_id, exchange_id, args):
     symbol = _market_symbol(ex, exchange_id, requested)
     limit = int(args.get("limit") or 20)
     ob = ex.fetch_order_book(symbol, limit)
-    bids = [[b[0], b[1]] for b in ob.get("bids", [])[:limit]]
-    asks = [[a[0], a[1]] for a in ob.get("asks", [])[:limit]]
+    market = (ex.markets or {}).get(symbol)
+    bids = base_levels(market, ob.get("bids", []), limit)
+    asks = base_levels(market, ob.get("asks", []), limit)
     best_bid = bids[0][0] if bids else 0
     best_ask = asks[0][0] if asks else 0
     spread = best_ask - best_bid if best_bid and best_ask else 0
@@ -584,11 +646,12 @@ def _handle_fetch_ohlcv(req_id, exchange_id, args):
     timeframe = args.get("timeframe", "1h")
     limit = args.get("limit", 100)
     candles_raw = ex.fetch_ohlcv(symbol, timeframe, limit=limit)
+    market = (ex.markets or {}).get(symbol)
     candles = []
     for c in candles_raw:
         candles.append({
             "timestamp": c[0], "open": c[1], "high": c[2],
-            "low": c[3], "close": c[4], "volume": c[5],
+            "low": c[3], "close": c[4], "volume": candle_base_volume(exchange_id, market, c[5], c[4]),
         })
     _respond(req_id, True, {"candles": candles, "market_symbol": symbol})
 
@@ -646,23 +709,15 @@ def _handle_fetch_markets(req_id, exchange_id, args):
         _respond(req_id, True, {"resolutions": out})
         return
 
+    limit = int(args.get("limit") or 0)  # 0 = no limit
+    if (args.get("query") or "").strip():
+        found = search_markets(ex.markets, exchange_id, args["query"], limit or None)
+    else:
+        found = [m for m in ex.markets.values() if m.get("active", True)]
     market_type = args.get("type")
-    query       = (args.get("query") or "").upper().strip()  # server-side filter
-    limit       = int(args.get("limit") or 0)                # 0 = no limit
-    markets = []
-    for sym, m in ex.markets.items():
-        if market_type and m.get("type") != market_type:
-            continue
-        if not m.get("active", True):
-            continue
-        if query:
-            sym_upper  = (m.get("symbol") or "").upper()
-            base_upper = (m.get("base") or "").upper()
-            if query not in sym_upper and query not in base_upper:
-                continue
-        markets.append(_market_row(m))
-        if limit and len(markets) >= limit:
-            break
+    markets = [_market_row(m) for m in found if not market_type or m.get("type") == market_type]
+    if limit:
+        markets = markets[:limit]
     _respond(req_id, True, {"markets": markets, "count": len(markets)})
 
 
@@ -681,12 +736,13 @@ def _handle_fetch_trades(req_id, exchange_id, args):
     symbol = _market_symbol(ex, exchange_id, requested)
     limit = int(args.get("limit") or 50)
     trades = ex.fetch_trades(symbol, limit=limit)
+    market = (ex.markets or {}).get(symbol)
     result = []
     for t in trades:
         result.append({
             "id": t.get("id"), "symbol": requested,
             "side": t.get("side"), "price": t.get("price"),
-            "amount": t.get("amount"), "cost": t.get("cost"),
+            "amount": base_size(market, t.get("amount"), t.get("price")), "cost": t.get("cost"),
             "timestamp": t.get("timestamp"),
         })
     _respond(req_id, True, {"trades": result})
@@ -730,14 +786,49 @@ def _handle_fetch_funding_rate(req_id, exchange_id, args):
         return
     symbol = _contract_symbol(ex, exchange_id, args)
     fr = ex.fetch_funding_rate(symbol)
-    _respond(req_id, True, {
+    if funding_hours(fr) is None:
+        inverse = ((ex.markets or {}).get(symbol) or {}).get("inverse")
+        fr = _filled(fr, _listed_funding(ex, exchange_id, {"subType": "inverse" if inverse else "linear"}).get(symbol))
+    _respond(req_id, True, _funding_row(fr))
+
+
+def _funding_row(fr):
+    return {
         "symbol": fr.get("symbol"),
         "funding_rate": fr.get("fundingRate"),
+        "funding_hours": funding_hours(fr),   # None: the venue does not say how often it pays
         "mark_price": fr.get("markPrice"),
         "index_price": fr.get("indexPrice"),
         "funding_timestamp": fr.get("fundingTimestamp"),
-        "next_funding_timestamp": fr.get("nextFundingTimestamp"),
-    })
+        "next_funding_timestamp": next_funding(fr, time.time() * 1000),
+    }
+
+
+def _filled(row, other):
+    """`row` with what it lacks taken from `other`."""
+    return {**(other or {}), **{k: v for k, v in row.items() if v is not None}}
+
+
+_funding_lists = {}   # (exchange, params) -> (good until ms, {symbol: rate})
+
+
+def _listed_funding(ex, exchange_id, params):
+    """The venue's list of how often each contract pays, for those whose rates leave it out (Binance, and
+    Bitget's list). Kept until one of the contracts has paid, an hour at most."""
+    if not ex.has.get("fetchFundingIntervals"):
+        return {}
+    key, now = (exchange_id, str(sorted(params.items()))), time.time() * 1000
+    until, listed = _funding_lists.get(key, (0, {}))
+    if now < until:
+        return listed
+    try:
+        listed = ex.fetch_funding_intervals(None, dict(params))
+    except ccxt.BaseError as e:   # the rates themselves are there: without it they are shown per payment
+        _diag(f"{exchange_id}: funding intervals not read: {_classify_error(e)}")
+        return {}
+    ahead = [t for t in (next_funding(r, now) for r in listed.values()) if t]
+    _funding_lists[key] = (min(ahead + [now + 3_600_000]), listed)
+    return listed
 
 
 def _to_float(v):
@@ -748,31 +839,105 @@ def _to_float(v):
     return f if math.isfinite(f) and f > 0 else None
 
 
+# Where a ticker carries the open interest. Gate and MEXC give it nowhere else.
+_TICKER_OPEN_INTEREST = {"hyperliquid": ("openInterest",), "kucoin": ("openInterest",), "bybit": ("openInterest",),
+                         "bitget": ("holdingAmount", "openInterest"), "gate": ("total_size",), "mexc": ("holdVol",)}
+
+
+def _ticker_open_interest(exchange_id, ticker):
+    info = ticker.get("info") if isinstance(ticker.get("info"), dict) else {}
+    return next((v for v in (_to_float(info.get(k)) for k in _TICKER_OPEN_INTEREST.get(exchange_id, ())) if v), None)
+
+
+def _coins_and_money(exchange_id, market, amount, value, price):
+    """An open interest in coins and in the quote currency, whichever of the two the venue gives."""
+    coins = open_interest_coins(exchange_id, market, amount, price)
+    if value is None and coins and price:
+        value = coins * price
+    if value is None and amount and market.get("inverse") and exchange_id != "bitget":
+        value = amount * (_to_float(market.get("contractSize")) or 1.0)  # an inverse contract is so much money
+    if coins is None and value and price:
+        coins = value / price
+    return coins, value
+
+
 def _handle_fetch_open_interest(req_id, exchange_id, args):
     ex = _get_exchange(exchange_id)
-    if not _require_cap(req_id, ex, 'fetchOpenInterest', exchange_id):
+    by_ticker = not ex.has.get("fetchOpenInterest") and exchange_id in _TICKER_OPEN_INTEREST
+    if not by_ticker and not _require_cap(req_id, ex, 'fetchOpenInterest', exchange_id):
         return
     symbol = _contract_symbol(ex, exchange_id, args)
-    oi = ex.fetch_open_interest(symbol)
-    # ccxt 4.x reports openInterestAmount (contracts / base) and
-    # openInterestValue (quote); the old "openInterest" key does not exist.
-    amount = oi.get("openInterestAmount")
-    if amount is None:
-        amount = oi.get("openInterest")
-    value = oi.get("openInterestValue")
-    if value is None and amount is not None:
-        # Hyperliquid gives only the amount; its raw payload carries the mark.
+    market = (ex.markets or {}).get(symbol) or {}
+    # ccxt 4.x reports openInterestAmount (contracts) and openInterestValue (quote),
+    # most venues only one of them. The app shows coins and money.
+    if by_ticker and market.get("contract"):
+        ticker = _fetch_one_ticker(ex, exchange_id, symbol)
+        mark = _to_float(ticker.get("last"))
+        oi = {"symbol": symbol, "timestamp": ticker.get("timestamp"),
+              "openInterestAmount": _ticker_open_interest(exchange_id, ticker)}
+    else:
+        oi = {} if by_ticker else ex.fetch_open_interest(symbol)
         info = oi.get("info") if isinstance(oi.get("info"), dict) else {}
         mark = _to_float(info.get("markPx")) or _to_float(info.get("markPrice"))
-        amount_f = _to_float(amount)
-        if mark and amount_f:
-            value = amount_f * mark
+    amount, value = _coins_and_money(exchange_id, market, _to_float(oi.get("openInterestAmount")),
+                                     _to_float(oi.get("openInterestValue")), mark)
     _respond(req_id, True, {
         "symbol": oi.get("symbol"),
         "open_interest": amount,
         "open_interest_value": value,
         "timestamp": oi.get("timestamp"),
     })
+
+
+# One request per kind of contract, where the venue keeps them apart.
+_PERPETUAL_LISTS = {
+    "binance": ({"subType": "linear"}, {"subType": "inverse"}),
+    "bybit": ({"type": "swap", "subType": "linear"}, {"type": "swap", "subType": "inverse"}),
+    "bingx": ({"subType": "linear"}, {"subType": "inverse"}),
+    "bitget": ({"productType": "USDT-FUTURES"}, {"productType": "USDC-FUTURES"}, {"productType": "COIN-FUTURES"}),
+    "gate": ({"settle": "usdt"}, {"settle": "btc"}),
+}
+
+
+def _handle_fetch_perpetuals(req_id, exchange_id, args):
+    """Every live perpetual of the venue: funding, open interest, price and volume. A list that fails leaves the
+    others standing and is named in "errors"."""
+    ex = _get_exchange(exchange_id, lists=True)
+    if exchange_id == "htx":   # ccxt says it can, and then only for the few coin-margined ones
+        _respond(req_id, False, error="htx does not list the funding of all its contracts", code="NOT_SUPPORTED")
+        return
+    if not _require_cap(req_id, ex, "fetchFundingRates", exchange_id):
+        return
+    live = {s: m for s, m in (ex.markets or {}).items() if m.get("swap") and m.get("active") is not False}
+    named = list(live) if exchange_id == "bitfinex" else None   # it answers only for contracts named
+    rows, errors, first = [], [], None
+    for params in _PERPETUAL_LISTS.get(exchange_id, ({},)):
+        try:
+            rates = ex.fetch_funding_rates(named, dict(params))
+            tickers = ex.fetch_tickers(named, {"type": "swap", **params})
+            interest = ex.fetch_open_interests(named) \
+                if exchange_id not in _TICKER_OPEN_INTEREST and ex.has.get("fetchOpenInterests") else {}
+        except Exception as e:
+            first = first or e
+            errors.append(_read_error(exchange_id, (*params.values(), "")[-2 if params else 0], "perpetuals", e))
+            continue
+        listed = _listed_funding(ex, exchange_id, params)
+        for symbol, rate in rates.items():
+            if symbol not in live:
+                continue
+            ticker, oi = tickers.get(symbol) or {}, interest.get(symbol) or {}
+            row = _funding_row(_filled(rate, listed.get(symbol)))
+            quoted = _ticker_row(ex, ticker, symbol, symbol)
+            price = _to_float(row["mark_price"]) or _to_float(quoted["last"])
+            coins, money = _coins_and_money(
+                exchange_id, live[symbol], _ticker_open_interest(exchange_id, ticker) or _to_float(oi.get("openInterestAmount")),
+                _to_float(oi.get("openInterestValue")), price)
+            row.update(mark_price=price, percentage=quoted["percentage"], quote_volume=quoted["quoteVolume"],
+                       open_interest=coins, open_interest_value=money)
+            rows.append(row)
+    if first is not None and not rows:
+        raise first
+    _respond(req_id, True, {"perpetuals": rows, "exchange": exchange_id, "partial": bool(errors), "errors": errors})
 
 
 def _handle_list_exchange_ids(req_id, exchange_id, args):
@@ -782,18 +947,18 @@ def _handle_list_exchange_ids(req_id, exchange_id, args):
 # ── Authenticated handlers ──────────────────────────────────────────────────
 
 def _handle_fetch_balance(req_id, exchange_id, args):
+    """Non-zero balances. With "symbol": of the wallet an order on that market is
+    paid from (contracts are margined from a separate wallet on most venues);
+    "wallet" in the reply names it (see exchange_client.balance_params)."""
     ex = _get_exchange(exchange_id, need_auth=True)
-    bal = ex.fetch_balance()
-    # Filter out zero balances
-    non_zero = {}
-    for currency, data in bal.get("total", {}).items():
-        if data and float(data) > 0:
-            non_zero[currency] = {
-                "free": bal.get("free", {}).get(currency, 0),
-                "used": bal.get("used", {}).get(currency, 0),
-                "total": data,
-            }
-    _respond(req_id, True, {"balances": non_zero, "exchange": exchange_id})
+    symbol = _market_symbol(ex, exchange_id, args.get("symbol"))
+    market = ex.markets[symbol] if symbol else None
+    params, wallet = balance_params(ex, exchange_id, market)
+    bal = ex.fetch_balance(params) or {}
+    if wallet and is_unified_account(ex, exchange_id):
+        wallet = "account"
+    _respond(req_id, True, {"balances": balance_rows(exchange_id, market, bal), "exchange": exchange_id,
+                            "wallet": wallet, "symbol": symbol or None})
 
 
 def _handle_warm(req_id, exchange_id, args):
@@ -900,7 +1065,9 @@ def _prepare_order(ex, exchange_id, args, ref_price=None):
     symbol = res["symbol"]
     m = ex.markets[symbol]
     kind = market_kind(m)
-    caps = order_capabilities(ex, exchange_id, m)
+    # Closing the number of contracts the exchange reports needs no unit conversion.
+    closing = reduce_only and unit == "contracts"
+    caps = order_capabilities(ex, exchange_id, m, closing)
     if not caps["orders"]:
         raise OrderRefused(caps["orders_reason"])
     if otype == "stop" and not caps["stop"]:
@@ -920,6 +1087,10 @@ def _prepare_order(ex, exchange_id, args, ref_price=None):
         raise OrderRefused("reduce-only applies to contracts, not to spot markets")
     if unit == "contracts" and kind == "spot":
         raise OrderRefused("a spot order is sized in coins, not contracts")
+    if reduce_only and exchange_id == "coinbase" and otype != "market":
+        # ccxt turns every reduce-only order into a request to close at market now.
+        raise OrderRefused("on coinbase a reduce-only order closes at the market price at once; choose MARKET, "
+                           "or place the order without reduce-only")
 
     price_s = _price_on_grid(ex, symbol, args.get("price"), "limit price") \
         if otype in ("limit", "stop_limit") else None
@@ -986,6 +1157,10 @@ def _prepare_order(ex, exchange_id, args, ref_price=None):
         base_amount = amount_f
         notional = amount_f * size_px
         notional_ccy = m.get("quote")
+    elif closing and contract_refusal(exchange_id, m):
+        # What one contract is worth is not certain here: no coin amount and no
+        # value is stated rather than a wrong one.
+        base_amount = notional = notional_ccy = None
     elif m.get("inverse"):
         notional = amount_f * cs
         notional_ccy = m.get("quote")
@@ -1005,15 +1180,21 @@ def _prepare_order(ex, exchange_id, args, ref_price=None):
     unit_label = "contracts" if kind != "spot" else m.get("base")
     min_amt, max_amt, _min_base = order_size_limits(exchange_id, m)
     if min_amt and amount_f < min_amt * (1 - 1e-9):
-        raise OrderRefused(f"{_fmt(amount_f)} {unit_label} is below the exchange minimum of "
-                           f"{_fmt(min_amt)} {unit_label} for {symbol}")
+        text = (f"{_fmt(amount_f)} {unit_label} is below the exchange minimum of {_fmt(min_amt)} {unit_label} "
+                f"for {symbol}")
+        if not reduce_only:
+            raise OrderRefused(text)
+        warnings.append(text + "; the exchange may refuse to close it")   # some exempt closing orders
     if max_amt and amount_f > max_amt * (1 + 1e-9):
         raise OrderRefused(f"{_fmt(amount_f)} {unit_label} is above the exchange maximum of "
                            f"{_fmt(max_amt)} {unit_label} for {symbol}")
-    if desc["min_cost"] and notional < desc["min_cost"] * (1 - 1e-9):
-        raise OrderRefused(f"order value {_fmt(notional)} {notional_ccy} is below the exchange minimum of "
-                           f"{_fmt(desc['min_cost'])} {notional_ccy} for {symbol}")
-    if desc["max_cost"] and notional > desc["max_cost"] * (1 + 1e-9):
+    if desc["min_cost"] and notional is not None and notional < desc["min_cost"] * (1 - 1e-9):
+        text = (f"order value {_fmt(notional)} {notional_ccy} is below the exchange minimum of "
+                f"{_fmt(desc['min_cost'])} {notional_ccy} for {symbol}")
+        if not reduce_only:
+            raise OrderRefused(text)
+        warnings.append(text + "; the exchange may refuse to close it")
+    if desc["max_cost"] and notional is not None and notional > desc["max_cost"] * (1 + 1e-9):
         raise OrderRefused(f"order value {_fmt(notional)} {notional_ccy} is above the exchange maximum of "
                            f"{_fmt(desc['max_cost'])} {notional_ccy} for {symbol}")
 
@@ -1050,12 +1231,25 @@ def _prepare_order(ex, exchange_id, args, ref_price=None):
         # ccxt sends 1x unless told — send the leverage the ticket shows.
         # (Unified-account orders carry none.)
         params["leverage"] = leverage_sent = _leverage_arg(args, "kucoin futures orders carry a leverage")
+    if exchange_id == "htx" and m.get("inverse"):
+        # ccxt refuses these without an offset and would send a leverage of 1x.
+        params["offset"] = "close" if reduce_only else "open"
+        params["leverage"] = leverage_sent = _leverage_arg(args, "htx coin-margined orders carry a leverage")
     if sl_s is not None:
         params["stopLoss"] = _sltp_leg(exchange_id, sl_s)
     if tp_s is not None:
         params["takeProfit"] = _sltp_leg(exchange_id, tp_s)
     if reduce_only:
         params["reduceOnly"] = True
+        if exchange_id == "coinbase":
+            # The close request reads "size"; ccxt passes the amount under another
+            # name, which would close the whole position whatever its size.
+            params["size"] = amount_s
+        if exchange_id == "cryptocom":
+            if closing and args.get("whole_position"):
+                params["closeAll"] = True
+            if args.get("isolation_id"):
+                params["isolation_id"] = str(args["isolation_id"])
     market_bound = None
     spend = None
     if ccxt_type == "market" and exchange_id == "hyperliquid":
@@ -1077,8 +1271,14 @@ def _prepare_order(ex, exchange_id, args, ref_price=None):
         # ccxt copies the cloid onto the stop-loss / take-profit legs, giving
         # three orders one cloid; send none rather than risk the legs failing.
         cid_key = cid = None
+    if exchange_id == "cryptocom" and reduce_only and stop_s is None:
+        cid_key = cid = None    # private/close-position takes no client id
     if cid_key:
         params[cid_key] = cid
+        if exchange_id == "okx" and stop_s is not None:
+            # OKX's own field for a stop order's client id; ccxt sends only the
+            # deprecated one, and an unconfirmed order is looked up by this id.
+            params["algoClOrdId"] = cid
 
     create = {"symbol": symbol, "type": ccxt_type, "side": side, "amount": amount_s,
               "price": order_price, "params": params}
@@ -1218,47 +1418,137 @@ def _handle_place_order(req_id, exchange_id, args):
     _respond(req_id, True, reply)
 
 
+def _read_error(exchange_id, scope, kind, exc):
+    return {"scope": scope, "kind": kind, "code": _classify_error(exc),
+            "error": scrub_message(exc, _credentials.get(exchange_id))}
+
+
+def _read_open_orders(ex, exchange_id, symbol, stop_at=None):
+    """Every open order of `symbol` (None: of the account): (rows, errors, truncated,
+    first exception, requests answered). One list that fails hides nothing the others
+    returned. `stop_at(row)` true ends the search early with that row last."""
+    market = ex.markets[symbol] if symbol else None
+    rows, errors, truncated, first, answered, denied = [], [], False, None, 0, set()
+    queries = open_order_queries(ex, exchange_id, market)
+    while True:
+        scope = kind = ""
+        try:
+            query = next(queries, None)
+            if query is None:
+                break
+            scope, kind = query["scope"], query["kind"]
+            if query["params"] is None:
+                errors.append({"scope": scope, "kind": kind, "code": "NOT_LISTABLE",
+                               "error": f"{exchange_id} lists these open orders only market by market"})
+                continue
+            if scope in denied:
+                continue    # the key may not read this product: one line is enough
+            found = list_open_orders(ex, exchange_id, query)
+        except Exception as e:
+            first = first or e
+            errors.append(_read_error(exchange_id, scope, kind, e))
+            if isinstance(e, ccxt.AuthenticationError):
+                denied.add(scope)
+            continue
+        answered += 1
+        page = OPEN_ORDER_PAGE.get(exchange_id)
+        truncated = truncated or bool(page and len(found) >= page)
+        for order in found:
+            rows.append(describe_open_order(exchange_id, kind, order))
+            if stop_at and stop_at(rows[-1]):
+                return rows, errors, truncated, first, answered
+    return merge_open_orders(rows), errors, truncated, first, answered
+
+
+def _found_order(where, client_id, order):
+    return {"found": True, "where": where, "client_order_id": client_id,
+            "order": {"id": order.get("id"), "status": order.get("status"), "symbol": order.get("symbol"),
+                      "side": order.get("side"), "amount": order.get("amount"), "filled": order.get("filled"),
+                      "price": order.get("price"), "kind": order.get("kind") or "order",
+                      "trigger_price": order.get("trigger_price")}}
+
+
 def _handle_find_order(req_id, exchange_id, args):
     """Look an order up by the client order id derived from the ticket's token
-    (after an unknown outcome). Read-only; never re-sends anything."""
+    (after an unknown outcome). Read-only; never re-sends anything. "complete" is
+    false when a list could not be read: "not found" then proves nothing."""
     ex = _get_exchange(exchange_id, need_auth=True)
     symbol = _exact_symbol(ex, exchange_id, _arg(args, "symbol"))
     m = ex.markets[symbol]
     _, cid = client_order_id(exchange_id, m, _arg(args, "client_order_token"))
-    if cid is None:
+    if cid is None or ("client_order_id" in args and args["client_order_id"] in (None, "")):
         _respond(req_id, True, {"found": False, "supported": False,
-                                "reason": f"{exchange_id} orders carry no client order id here"})
+                                "reason": f"{exchange_id} orders of this type carry no client order id"})
         return
+
+    def ours(order):
+        return order_has_client_id(exchange_id, cid, order)
+
     searched = []
-    for label, fetch in (("open", lambda: ex.fetch_open_orders(symbol)),
-                         ("closed", lambda: ex.fetch_closed_orders(symbol, None, 50)
-                          if ex.has.get("fetchClosedOrders") else None)):
-        try:
-            orders = fetch()
-        except ccxt.NotSupported:
-            orders = None
-        if orders is None:
-            continue
-        searched.append(label)
-        for o in orders:
-            if same_client_order_id(exchange_id, cid, o.get("clientOrderId")):
-                _respond(req_id, True, {"found": True, "where": label, "client_order_id": cid,
-                                        "order": {"id": o.get("id"), "status": o.get("status"),
-                                                  "symbol": o.get("symbol"), "side": o.get("side"),
-                                                  "amount": o.get("amount"), "filled": o.get("filled"),
-                                                  "price": o.get("price")}})
+    with _SendWindow(ex, _ACCOUNT_CHANGE_HEADROOM_S):
+        rows, errors, truncated, first, answered = _read_open_orders(ex, exchange_id, symbol, stop_at=ours)
+        if rows and ours(rows[-1]):
+            _respond(req_id, True, _found_order("open", cid, rows[-1]))
+            return
+        if answered:
+            searched.append("open")
+        for call, params in order_history_calls(ex, m):
+            try:
+                orders = getattr(ex, call)(symbol, None, 50, dict(params))
+            except ccxt.NotSupported:
+                continue
+            except Exception as e:
+                first = first or e
+                errors.append(_read_error(exchange_id, "", "history", e))
+                continue
+            searched.append("closed")
+            hit = next((o for o in orders or [] if ours(o)), None)
+            if hit:
+                _respond(req_id, True, _found_order("closed", cid, hit))
                 return
-    _respond(req_id, True, {"found": False, "supported": True, "client_order_id": cid, "searched": searched})
+    if first is not None and not searched:
+        raise first
+    _respond(req_id, True, {"found": False, "supported": True, "client_order_id": cid,
+                            "searched": sorted(set(searched)), "errors": errors,
+                            "complete": not errors and not truncated and "closed" in searched})
 
 
 def _handle_cancel_order(req_id, exchange_id, args):
+    """Cancel one open order. "kind" (from the order's row) picks the request for its
+    list; without it (the scripts) the plain cancel is tried first, then the ones
+    for conditional orders."""
     order_id = _arg(args, "order_id")
     ex = _get_exchange(exchange_id, need_auth=True)
     symbol = args.get("symbol")
     if symbol:
         symbol = _exact_symbol(ex, exchange_id, symbol)
-    with _SendWindow(ex, _ACCOUNT_CHANGE_HEADROOM_S):
-        result = ex.cancel_order(order_id, symbol) or {}
+    m = ex.markets[symbol] if symbol else None
+    kind = args.get("kind")
+    if kind:
+        params = cancel_params(ex, exchange_id, m, kind) if m else ({} if kind == "order" else None)
+        if params is None:
+            raise OrderRefused(f"{exchange_id} has no {str(kind).split(':')[0]} orders on "
+                               f"{symbol or 'an unnamed market'}; nothing was sent")
+        attempts = [(kind, params)]
+    else:
+        attempts = [("order", {})]
+        for k, _list, cancel in (conditional_lists(ex, exchange_id, market_group(m)) if m else ()):
+            if cancel not in [p for _k, p in attempts]:
+                attempts.append((k, dict(cancel)))
+    result, first = None, None
+    for kind, params in attempts:
+        try:
+            with _SendWindow(ex, _ACCOUNT_CHANGE_HEADROOM_S):
+                result = cancel_open_order(ex, exchange_id, order_id, symbol, params)
+            break
+        except ccxt.InvalidOrder as e:      # not in this list (or not cancellable): nothing was done
+            first = first or e
+    if result is None:
+        raise first
+    outcome, why = cancel_outcome(ex, exchange_id, m, kind, result)
+    if outcome != "accepted":
+        _respond(req_id, False, error=why, code="NOT_CANCELLED", extra={"outcome": outcome, "sent": True})
+        return
     status = result.get("status")
     _respond(req_id, True, {
         "outcome": "accepted",
@@ -1275,18 +1565,46 @@ def _handle_fetch_positions(req_id, exchange_id, args):
     if not _require_cap(req_id, ex, 'fetchPositions', exchange_id):
         return
     symbol = _market_symbol(ex, exchange_id, args.get("symbol"))
-    positions = ex.fetch_positions([symbol] if symbol else None)
+    if symbol:
+        queries = (("", position_params(exchange_id, ex.markets[symbol])),)
+    else:
+        # The whole account: linear and coin-margined contracts and every settle
+        # currency, which most venues answer one at a time.
+        queries = POSITION_SCOPES.get(exchange_id) or (("", {}),)
+    positions, errors, failures = [], [], []
+    with _SendWindow(ex, _ACCOUNT_CHANGE_HEADROOM_S):
+        for scope, params in queries:
+            try:
+                positions += ex.fetch_positions([symbol] if symbol else None, dict(params)) or []
+            except Exception as e:
+                failures.append(e)
+                errors.append(_read_error(exchange_id, scope, "position", e))
+    if len(failures) == len(queries):
+        raise next((e for e in failures if not isinstance(e, ccxt.NotSupported)), failures[0])
     # ccxt uses None for an unknown field: `abs(p.get("contracts", 0))` raised
     # TypeError on a present-but-None value and blanked the whole Positions tab.
-    result = [p for p in positions if abs(p.get("contracts") or 0) > 0]
-    _respond(req_id, True, {"positions": result, "exchange": exchange_id})
+    result = [p for p in (normalize_position(exchange_id, p) for p in positions)
+              if abs(p.get("contracts") or 0) > 0]
+    for p in result:
+        p["base_amount"] = base_size((ex.markets or {}).get(p.get("symbol")), p.get("contracts"),
+                                     p.get("markPrice") or p.get("entryPrice"))
+        p["margin_ratio"] = margin_ratio(p)
+    _respond(req_id, True, {"positions": result, "exchange": exchange_id,
+                            "partial": bool(errors), "errors": errors})
 
 
 def _handle_fetch_open_orders(req_id, exchange_id, args):
     ex = _get_exchange(exchange_id, need_auth=True)
     symbol = _market_symbol(ex, exchange_id, args.get("symbol"))
-    orders = ex.fetch_open_orders(symbol)
-    _respond(req_id, True, {"orders": orders, "exchange": exchange_id})
+    with _SendWindow(ex, _ACCOUNT_CHANGE_HEADROOM_S):
+        orders, errors, truncated, first, answered = _read_open_orders(ex, exchange_id, symbol)
+    if first is not None and not answered:
+        raise first
+    for row in orders:  # the size as the ticket and the book show it, next to the exchange's own
+        row["base_amount"] = base_size(ex.markets.get(row.get("symbol")), row.get("amount"),
+                                       row.get("price") or row.get("trigger_price"))
+    _respond(req_id, True, {"orders": orders, "exchange": exchange_id,
+                            "partial": bool(errors), "truncated": truncated, "errors": errors})
 
 
 def _handle_fetch_mark_price(req_id, exchange_id, args):
@@ -1305,19 +1623,22 @@ def _handle_fetch_mark_price(req_id, exchange_id, args):
         _respond(req_id, False, error=f"Mark price not available: {e}", code="NOT_SUPPORTED")
 
 
-def _trade_row(t):
+def _trade_row(ex, t):
     # ccxt sets "fee": None on many venues (and fee["cost"] / ["currency"] may be
     # None too): `t.get("fee", {}).get(...)` raised AttributeError and the whole
     # MY TRADES fetch failed.
     fee = t.get("fee") or {}
+    base = base_size((ex.markets or {}).get(t.get("symbol")), t.get("amount"), t.get("price"))
     return {
         "id": t.get("id"),
         "order": t.get("order"),
         "symbol": t.get("symbol"),
         "side": t.get("side"),
         "price": t.get("price"),
-        "amount": t.get("amount"),
-        "cost": t.get("cost"),
+        "amount": t.get("amount"),              # as the exchange counts: contracts on contract markets
+        "base_amount": base,
+        "cost": t.get("cost"),                  # an inverse contract's is in coins
+        "quote_cost": base * t["price"] if base and t.get("price") else t.get("cost"),
         "fee": fee.get("cost") or 0,
         "fee_currency": fee.get("currency") or "",
         "timestamp": t.get("timestamp"),
@@ -1330,7 +1651,7 @@ def _handle_fetch_my_trades(req_id, exchange_id, args):
     limit = int(args.get("limit", 50))
     trades = ex.fetch_my_trades(symbol, limit=limit)
     _respond(req_id, True, {
-        "trades": [_trade_row(t) for t in trades],
+        "trades": [_trade_row(ex, t) for t in trades],
         "count": len(trades),
     })
 
@@ -1483,6 +1804,7 @@ _METHODS = {
     "fetch_markets": _handle_fetch_markets,
     "fetch_trades": _handle_fetch_trades,
     "fetch_funding_rate": _handle_fetch_funding_rate,
+    "fetch_perpetuals": _handle_fetch_perpetuals,
     "fetch_open_interest": _handle_fetch_open_interest,
     "list_exchange_ids": _handle_list_exchange_ids,
     "fetch_balance": _handle_fetch_balance,
@@ -1500,6 +1822,9 @@ _METHODS = {
     "set_leverage": _handle_set_leverage,
     "set_margin_mode": _handle_set_margin_mode,
 }
+
+# Several long lists in one request: on a worker of their own (see the module docstring).
+_LIST_METHODS = {"fetch_perpetuals"}
 
 # Answered on the reader thread: they touch no exchange instance.
 _INLINE_METHODS = {"ping", "list_exchange_ids"}
@@ -1621,7 +1946,7 @@ class _ExchangeWorker:
                 _diag(f"worker error: {e}")
 
 
-_workers = {}  # exchange_id -> _ExchangeWorker; reader thread only
+_workers = {}  # exchange_id, or that and " lists" -> _ExchangeWorker; reader thread only
 _stdin_closed = threading.Event()
 
 
@@ -1666,7 +1991,8 @@ def _dispatch(line, received):
         if exchange_id not in ccxt.exchanges:
             _respond(req_id, False, error=f"Unknown exchange: {exchange_id}", code="INVALID_ARGS")
             return
-        _worker_for(exchange_id).queue.put((req_id, handler, method, exchange_id, args, expires_at))
+        worker = f"{exchange_id} lists" if method in _LIST_METHODS else exchange_id
+        _worker_for(worker).queue.put((req_id, handler, method, exchange_id, args, expires_at))
 
     except json.JSONDecodeError as e:
         _respond(req_id or "__parse_error__", False,

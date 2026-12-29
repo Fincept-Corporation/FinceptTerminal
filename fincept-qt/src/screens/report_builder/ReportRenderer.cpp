@@ -196,7 +196,8 @@ void rr_provenance(QTextCursor& cursor, const ReportComponent& c, const RenderCo
     BlockNote note;
     if (!ctx.for_export && ctx.note_of)
         note = ctx.note_of(c.id);
-    const bool stale = !ctx.for_export && rep::is_stale(c, QDateTime::currentDateTime()) && as_of.isValid();
+    const bool stale = !ctx.for_export && as_of.isValid() &&
+                       (ctx.out_of_date ? ctx.out_of_date(c) : rep::is_stale(c, QDateTime::currentDateTime()));
     if ((!as_of.isValid() && source.isEmpty() && note.kind == BlockNote::Kind::None) || role == QLatin1String("provenance"))
         return;
     QString line;
@@ -1080,7 +1081,9 @@ void write_component(QTextCursor& cursor, const ReportComponent& comp_in, const 
             tint.setAlphaF(0.28f);
             QTextCharFormat f;
             f.setBackground(tint);
-            f.setToolTip(QStringLiteral("%1 has no value — set it in Variables (left panel). It will print as typed.")
+            f.setToolTip(QCoreApplication::translate(
+                             "fincept::screens::ReportRenderer",
+                             "%1 has no value — set it in Variables (left panel). It will print as typed.")
                              .arg(hit.selectedText()));
             mark.mergeCharFormat(f);
             from = hit.selectionEnd();
@@ -1098,13 +1101,14 @@ void paint_page_furniture(QPainter* painter, const RenderContext& ctx, const Pag
         QString center = header ? m.header_center : m.footer_center;
         QString right = header ? m.header_right : m.footer_right;
         auto tokens = [&](QString s) {
+            s = rep::vars::expand(s, ctx.vars); // first: "{{title}}" also contains "{title}"
             s.replace(QStringLiteral("{page}"), QString::number(page_no));
             s.replace(QStringLiteral("{total}"), QString::number(total_pages));
             s.replace(QStringLiteral("{title}"), ctx.vars.value(QStringLiteral("title"), m.title));
             s.replace(QStringLiteral("{date}"), m.date);
-            s.replace(QStringLiteral("{author}"), m.author);
-            s.replace(QStringLiteral("{company}"), m.company);
-            return rep::vars::expand(s, ctx.vars);
+            s.replace(QStringLiteral("{author}"), ctx.vars.value(QStringLiteral("author"), m.author));
+            s.replace(QStringLiteral("{company}"), ctx.vars.value(QStringLiteral("company"), m.company));
+            return s;
         };
         left = tokens(left);
         center = tokens(center);

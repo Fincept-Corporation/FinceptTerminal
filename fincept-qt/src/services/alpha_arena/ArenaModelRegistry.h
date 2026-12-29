@@ -38,6 +38,7 @@ struct ArenaModelOption {
 };
 struct ArenaCredentials {
     QString api_key, base_url;
+    int max_tokens = 0; // the reply limit the user set for this model; 0 = none
 };
 
 // All methods are GUI-thread-only (the singleton settings repositories are

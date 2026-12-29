@@ -16,6 +16,7 @@ namespace fincept::screens::fin_an {
 namespace {
 
 using services::equity::FinancialsData;
+namespace income = services::equity::income;
 using fin_model::Column;
 using fin_model::Statement;
 
@@ -51,6 +52,20 @@ QString fa_missing(const QString& what) {
 QString fa_not_positive(const QString& what) {
     return FaText::tr("n/a — %1 is zero or negative").arg(what);
 }
+/// Which revenue it is when the statement names no total; empty when it does.
+QString fa_revenue_note(income::RevenueKind kind) {
+    if (kind == income::RevenueKind::Operating)
+        return FaText::tr("operating revenue: the source names no total revenue, and one-off gains are not in it");
+    if (kind == income::RevenueKind::Parts)
+        return FaText::tr("net interest income plus non-interest income: the source names no total revenue");
+    return {};
+}
+QString fa_revenue_name(income::RevenueKind kind, const QString& total) {
+    return kind == income::RevenueKind::Operating ? FaText::tr("Operating revenue") : total;
+}
+QString fa_join(const QString& a, const QString& b) {
+    return a.isEmpty() || b.isEmpty() ? a + b : a + QStringLiteral("; ") + b;
+}
 QString fa_end_balance_note() {
     return FaText::tr("on the period-end balance — the previous balance sheet is not on file");
 }
@@ -81,6 +96,8 @@ double fa_bal(const QJsonObject& b, const QString& id) {
         return fa_get(b, {"Total Liabilities Net Minority Interest"});
     if (id == QLatin1String("equity"))
         return fa_get(b, {"Stockholders Equity", "Common Stock Equity"});
+    if (id == QLatin1String("common_equity"))
+        return fin_model::common_equity(b);
     if (id == QLatin1String("total_equity")) {
         const double t = fa_get(b, {"Total Equity Gross Minority Interest"});
         if (fa_ok(t))
@@ -180,11 +197,35 @@ double fa_bal(const QJsonObject& b, const QString& id) {
 }
 
 const char* const kFaBalanceIds[] = {
-    "total_assets", "current_assets", "current_liabilities", "total_liabilities", "equity",       "total_equity",
-    "cash",         "cash_sti",       "receivables",         "receivables_total", "inventory",    "ppe",
-    "intangibles",  "payables",       "payables_accrued",    "short_debt",        "long_debt",    "total_debt",
-    "retained_earnings", "working_capital", "tangible_book", "shares_out",        "lt_investments", "sti",
-    "deposits",     "loans",          "securities",          "invested_capital",
+    "total_assets",
+    "current_assets",
+    "current_liabilities",
+    "total_liabilities",
+    "equity",
+    "total_equity",
+    "cash",
+    "cash_sti",
+    "receivables",
+    "receivables_total",
+    "inventory",
+    "ppe",
+    "intangibles",
+    "payables",
+    "payables_accrued",
+    "short_debt",
+    "long_debt",
+    "total_debt",
+    "retained_earnings",
+    "working_capital",
+    "tangible_book",
+    "shares_out",
+    "lt_investments",
+    "sti",
+    "deposits",
+    "loans",
+    "securities",
+    "invested_capital",
+    "common_equity",
 };
 
 // ── Income / cash-flow lines ─────────────────────────────────────────────────────────────────
@@ -192,7 +233,7 @@ const char* const kFaBalanceIds[] = {
 double fa_flow(const QJsonObject& inc, const QJsonObject& cf, const QString& id) {
     // Income statement
     if (id == QLatin1String("revenue"))
-        return fa_get(inc, {"Total Revenue", "Operating Revenue"});
+        return income::revenue(inc).amount;
     if (id == QLatin1String("cogs"))
         return fa_get(inc, {"Cost Of Revenue", "Reconciled Cost Of Revenue"});
     if (id == QLatin1String("gross_profit")) {
@@ -257,24 +298,12 @@ double fa_flow(const QJsonObject& inc, const QJsonObject& cf, const QString& id)
         const double r = fa_flow(inc, cf, QStringLiteral("revenue")), n = fa_flow(inc, cf, QStringLiteral("nii"));
         return fa_ok(r) && fa_ok(n) ? r - n : kNaN;
     }
-    if (id == QLatin1String("non_interest_expense")) {
-        const double x = fa_get(inc, {"Non Interest Expense"});
-        if (fa_ok(x))
-            return x;
-        const double sga = fa_get(inc, {"Selling General And Administration"});
-        if (!fa_ok(sga))
-            return kNaN;
-        double sum = sga;
-        for (const char* k : {"Occupancy And Equipment", "Professional Expense And Contract Services Expense",
-                              "Other Non Interest Expense"}) {
-            const double v = fa_get(inc, {k});
-            if (fa_ok(v))
-                sum += v;
-        }
-        return sum;
-    }
-    if (id == QLatin1String("provisions"))
-        return fa_get(inc, {"Credit Losses Provision", "Provision For Doubtful Accounts"});
+    if (id == QLatin1String("non_interest_expense"))
+        return income::bank_costs(inc);
+    if (id == QLatin1String("provisions")) // > 0 = a cost
+        return income::credit_losses(inc).cost;
+    if (id == QLatin1String("one_off"))
+        return fa_get(inc, {"Special Income Charges"});
     if (id == QLatin1String("total_expenses"))
         return fa_get(inc, {"Total Expenses"});
     // Cash flow
@@ -295,6 +324,8 @@ double fa_flow(const QJsonObject& inc, const QJsonObject& cf, const QString& id)
         return fa_get(cf, {"Purchase Of Business", "Net Business Purchase And Sale"});
     if (id == QLatin1String("dividends"))
         return fa_get(cf, {"Cash Dividends Paid", "Common Stock Dividend Paid"});
+    if (id == QLatin1String("dividends_common")) // positive, unlike the cash-flow lines
+        return fin_model::common_dividends(cf, inc);
     if (id == QLatin1String("buybacks"))
         return fa_get(cf, {"Repurchase Of Capital Stock", "Common Stock Payments"});
     if (id == QLatin1String("net_debt_flow")) {
@@ -327,13 +358,48 @@ double fa_flow(const QJsonObject& inc, const QJsonObject& cf, const QString& id)
 }
 
 const char* const kFaFlowIds[] = {
-    "revenue",        "cogs",          "gross_profit",  "rnd",           "sga",           "operating_income",
-    "ebit",           "da",            "ebitda",        "interest_expense", "interest_income", "pretax",
-    "tax",            "tax_rate_calc", "net_income",    "net_income_total", "ni_cont",     "eps_diluted",
-    "shares_diluted", "nii",           "non_interest_income", "non_interest_expense", "provisions", "total_expenses",
-    "cfo",            "capex",         "fcf",           "sbc",           "acquisitions",  "dividends",
-    "buybacks",       "net_debt_flow", "share_issued",  "begin_cash",    "end_cash",      "change_in_cash",
-    "fx_effect",      "cfi",           "cff",           "change_wc",
+    "revenue",
+    "cogs",
+    "gross_profit",
+    "rnd",
+    "sga",
+    "operating_income",
+    "ebit",
+    "da",
+    "ebitda",
+    "interest_expense",
+    "interest_income",
+    "pretax",
+    "tax",
+    "tax_rate_calc",
+    "net_income",
+    "net_income_total",
+    "ni_cont",
+    "eps_diluted",
+    "shares_diluted",
+    "nii",
+    "non_interest_income",
+    "non_interest_expense",
+    "provisions",
+    "one_off",
+    "total_expenses",
+    "cfo",
+    "capex",
+    "fcf",
+    "sbc",
+    "acquisitions",
+    "dividends",
+    "buybacks",
+    "net_debt_flow",
+    "share_issued",
+    "begin_cash",
+    "end_cash",
+    "change_in_cash",
+    "fx_effect",
+    "cfi",
+    "cff",
+    "change_wc",
+    "dividends_common",
 };
 
 // ── The frame of one period basis ────────────────────────────────────────────────────────────
@@ -454,11 +520,25 @@ struct FaBuild {
         return a.metrics.last();
     }
 
+    /// num ÷ revenue. The note says why there is none, or which revenue it is when it is not the total.
+    double of_revenue(double num, const char* id, const QString& name, int i, QString& note) const {
+        const double v = ratio(num, L("revenue", i), name, FaText::tr("revenue"), note);
+        const QString why = a.line(QLatin1String(fa_ok(v) ? "revenue" : id)).note_at(i);
+        if (!why.isEmpty())
+            note = why;
+        return v;
+    }
+
     /// YoY of a line against the same period a year earlier.
     double yoy_line(const char* id, int i, QString& note) const {
         const int k = f.periods[i].year_ago;
         if (k < 0) {
             note = FaText::tr("n/a — no period a year earlier on file");
+            return kNaN;
+        }
+        if (QLatin1String(id) == QLatin1String("revenue") && fa_ok(L(id, i)) && fa_ok(L(id, k)) &&
+            a.revenue_kind.value(i) != a.revenue_kind.value(k)) {
+            note = FaText::tr("n/a — the source names another kind of revenue for the year before");
             return kNaN;
         }
         const double cur = L(id, i), prev = L(id, k);
@@ -481,10 +561,8 @@ void fa_metrics(FaBuild& b) {
     const QString kNetIncome = FaText::tr("net income");
 
     // Margins: x ÷ revenue (revenue > 0).
-    auto margin = [&b, kRevenue](const char* line, const QString& name) {
-        return [&b, line, name, kRevenue](int i, QString& note) {
-            return FaBuild::ratio(b.L(line, i), b.L("revenue", i), name, kRevenue, note);
-        };
+    auto margin = [&b](const char* line, const QString& name) {
+        return [&b, line, name](int i, QString& note) { return b.of_revenue(b.L(line, i), line, name, i, note); };
     };
 
     const QString prof = FaText::tr("PROFITABILITY");
@@ -528,12 +606,13 @@ void fa_metrics(FaBuild& b) {
 
     // RETURNS (average balances, annualised flows)
     const QString ret = FaText::tr("RETURNS");
-    const QString kAvgEquity = FaText::tr("average equity");
+    const QString kAvgEquity = FaText::tr("average common equity");
     const QString kAvgAssets = FaText::tr("average total assets");
     b.add(ret, "roe", FaText::tr("Return on equity"), U::Percent,
-          FaText::tr("Net income ÷ average shareholders' equity (annualised)"), true, true, [&b, kAvgEquity, kNetIncome](int i, QString& note) {
+          FaText::tr("Net income to common ÷ average common equity (annualised)"), true, true,
+          [&b, kAvgEquity, kNetIncome](int i, QString& note) {
               QString cav;
-              const double eq = b.avg("equity", i, cav);
+              const double eq = b.avg("common_equity", i, cav);
               const double v = FaBuild::ratio(b.L("net_income", i) * b.annualiser(i), eq, kNetIncome, kAvgEquity, note);
               if (fa_ok(v))
                   note = cav;
@@ -600,13 +679,14 @@ void fa_metrics(FaBuild& b) {
               const double ta = b.avg("total_assets", i, cav);
               const double v = FaBuild::ratio(b.L("revenue", i) * b.annualiser(i), ta, kRevenue, kAvgAssets, note);
               if (fa_ok(v))
-                  note = cav;
+                  note = fa_join(cav, b.a.line(QStringLiteral("revenue")).note_at(i));
               return v;
           });
     b.add(dup, "equity_multiplier", FaText::tr("Equity multiplier"), U::Multiple,
-          FaText::tr("Average total assets ÷ average equity"), false, true, [&b, kAvgAssets, kAvgEquity](int i, QString& note) {
+          FaText::tr("Average total assets ÷ average common equity"), false, true,
+          [&b, kAvgAssets, kAvgEquity](int i, QString& note) {
               QString cav;
-              const double ta = b.avg("total_assets", i, cav), eq = b.avg("equity", i, cav);
+              const double ta = b.avg("total_assets", i, cav), eq = b.avg("common_equity", i, cav);
               const double v = FaBuild::ratio(ta, eq, kAvgAssets, kAvgEquity, note);
               if (fa_ok(v))
                   note = cav;
@@ -912,9 +992,12 @@ void fa_metrics(FaBuild& b) {
                   note = fa_missing(FaText::tr("diluted EPS"));
               return v;
           });
-    b.add(ps, "revenue_ps", FaText::tr("Revenue per share"), U::PerShare, FaText::tr("Revenue ÷ diluted average shares"),
-          true, false, [&b, kRevenue, kShares](int i, QString& note) {
-              return FaBuild::ratio(b.L("revenue", i), b.L("shares_diluted", i), kRevenue, kShares, note);
+    b.add(ps, "revenue_ps", FaText::tr("Revenue per share"), U::PerShare,
+          FaText::tr("Revenue ÷ diluted average shares"), true, false, [&b, kRevenue, kShares](int i, QString& note) {
+              const double v = FaBuild::ratio(b.L("revenue", i), b.L("shares_diluted", i), kRevenue, kShares, note);
+              if (fa_ok(v))
+                  note = b.a.line(QStringLiteral("revenue")).note_at(i);
+              return v;
           });
     if (!fin)
         b.add(ps, "fcf_ps", FaText::tr("FCF per share"), U::PerShare, FaText::tr("Free cash flow ÷ diluted average shares"),
@@ -922,14 +1005,14 @@ void fa_metrics(FaBuild& b) {
                   return FaBuild::ratio(b.L("fcf", i), b.L("shares_diluted", i), FaText::tr("free cash flow"), kShares, note);
               });
     b.add(ps, "bvps", FaText::tr("Book value per share"), U::PerShare,
-          FaText::tr("Shareholders' equity ÷ shares outstanding (period end)"), true, false, [&b](int i, QString& note) {
-              return FaBuild::ratio(b.L("equity", i), b.L("shares_out", i), FaText::tr("equity"),
+          FaText::tr("Common equity ÷ shares outstanding (period end)"), true, false, [&b](int i, QString& note) {
+              return FaBuild::ratio(b.L("common_equity", i), b.L("shares_out", i), FaText::tr("common equity"),
                                     FaText::tr("shares outstanding"), note, false);
           });
     b.add(ps, "dps", FaText::tr("Dividends per share (cash paid)"), U::PerShare,
-          FaText::tr("|Cash dividends paid| ÷ diluted average shares"), true, false, [&b, kShares](int i, QString& note) {
-              const double d = b.L("dividends", i);
-              return FaBuild::ratio(fa_ok(d) ? std::fabs(d) : kNaN, b.L("shares_diluted", i), FaText::tr("dividends paid"),
+          FaText::tr("Dividends paid on ordinary shares ÷ diluted average shares"), true, false,
+          [&b, kShares](int i, QString& note) {
+              return FaBuild::ratio(b.L("dividends_common", i), b.L("shares_diluted", i), FaText::tr("dividends paid"),
                                     kShares, note);
           });
     b.add(ps, "shares_diluted", FaText::tr("Diluted average shares"), U::Shares,
@@ -967,28 +1050,32 @@ void fa_metrics(FaBuild& b) {
                   note = fa_missing(FaText::tr("share buybacks"));
               return fa_ok(d) ? std::fabs(d) : kNaN;
           });
-    b.add(cr, "payout_ratio", FaText::tr("Dividend payout"), U::Percent, FaText::tr("|Cash dividends paid| ÷ net income"),
-          false, false, [&b, kNetIncome](int i, QString& note) {
-              const double d = b.L("dividends", i);
-              return FaBuild::ratio(fa_ok(d) ? std::fabs(d) : kNaN, b.L("net_income", i), FaText::tr("dividends paid"),
+    // Net income to common is what is left after the preferred dividends, so a payout of it
+    // counts the ordinary ones only; free cash flow is before both.
+    b.add(cr, "payout_ratio", FaText::tr("Dividend payout"), U::Percent,
+          FaText::tr("Dividends paid on ordinary shares ÷ net income to common"), false, false,
+          [&b, kNetIncome](int i, QString& note) {
+              return FaBuild::ratio(b.L("dividends_common", i), b.L("net_income", i), FaText::tr("dividends paid"),
                                     kNetIncome, note);
           });
-    auto total_return = [&b](int i) {
-        const double d = b.L("dividends", i), r = b.L("buybacks", i);
+    auto total_return = [&b](int i, const char* dividends) {
+        const double d = b.L(dividends, i), r = b.L("buybacks", i);
         if (!fa_ok(d) && !fa_ok(r))
             return kNaN;
         return (fa_ok(d) ? std::fabs(d) : 0.0) + (fa_ok(r) ? std::fabs(r) : 0.0);
     };
     b.add(cr, "total_payout_ni", FaText::tr("Dividends + buybacks ÷ NI"), U::Percent,
-          FaText::tr("(|Dividends| + |buybacks|) ÷ net income"), false, false, [&b, total_return, kNetIncome](int i, QString& note) {
-              return FaBuild::ratio(total_return(i), b.L("net_income", i), FaText::tr("dividends and buybacks"), kNetIncome,
-                                    note);
+          FaText::tr("(Dividends on ordinary shares + |buybacks|) ÷ net income to common"), false, false,
+          [&b, total_return, kNetIncome](int i, QString& note) {
+              return FaBuild::ratio(total_return(i, "dividends_common"), b.L("net_income", i),
+                                    FaText::tr("dividends and buybacks"), kNetIncome, note);
           });
     if (!fin)
         b.add(cr, "total_payout_fcf", FaText::tr("Dividends + buybacks ÷ FCF"), U::Percent,
-              FaText::tr("(|Dividends| + |buybacks|) ÷ free cash flow"), false, false, [&b, total_return](int i, QString& note) {
-                  return FaBuild::ratio(total_return(i), b.L("fcf", i), FaText::tr("dividends and buybacks"),
-                                        FaText::tr("free cash flow"), note);
+              FaText::tr("(|Dividends| + |buybacks|) ÷ free cash flow"), false, false,
+              [&b, total_return](int i, QString& note) {
+                  return FaBuild::ratio(total_return(i, "dividends"), b.L("fcf", i),
+                                        FaText::tr("dividends and buybacks"), FaText::tr("free cash flow"), note);
               });
 }
 
@@ -1245,15 +1332,18 @@ Score fa_piotroski(const FaYear& t, const FaYear& p, bool financial) {
         return s;
     }
     s.value = s.passed;
-    s.safe = 7.0;
-    s.distress = 3.0;
-    s.zone = s.passed >= 7 ? Zone::Safe : s.passed <= 3 ? Zone::Distress : Zone::Grey;
+    s.zone = s.available < kFewestFTests   ? Zone::NotAvailable
+             : s.available - s.passed <= 1 ? Zone::Safe
+             : s.passed <= 2               ? Zone::Distress
+                                           : Zone::Grey;
     if (s.available < 9)
         s.note = FaText::tr("%1 of 9 tests computable").arg(s.available);
     return s;
 }
 
-Score fa_altman(const FaYear& t, Template tmpl, const Context& ctx) {
+enum class FaAltman { Fitting, Z, Zpp };
+
+Score fa_altman(const FaYear& t, Template tmpl, const Context& ctx, FaAltman which) {
     Score s;
     s.id = QStringLiteral("altman");
     s.label = FaText::tr("Altman Z-score");
@@ -1269,7 +1359,10 @@ Score fa_altman(const FaYear& t, Template tmpl, const Context& ctx) {
         mfg_sector = mfg_sector || ctx.sector.compare(QLatin1String(m), Qt::CaseInsensitive) == 0;
     const double inv = fa_ybal(t, "inventory");
     const bool manufacturer = mfg_sector && fa_ok(inv) && inv > 0.0;
-    const bool original = manufacturer && fa_ok(ctx.market_cap) && ctx.market_cap > 0.0;
+    const bool has_cap = fa_ok(ctx.market_cap) && ctx.market_cap > 0.0;
+    const QString no_cap =
+        ctx.market_cap_note.isEmpty() ? FaText::tr("market value not available") : ctx.market_cap_note;
+    const bool original = which == FaAltman::Z || (which == FaAltman::Fitting && manufacturer && has_cap);
 
     const double ta = fa_ybal(t, "total_assets"), tl = fa_ybal(t, "total_liabilities");
     const double wc = fa_ybal(t, "working_capital"), re = fa_ybal(t, "retained_earnings");
@@ -1307,11 +1400,12 @@ Score fa_altman(const FaYear& t, Template tmpl, const Context& ctx) {
         s.formula = FaText::tr("Z'' = 6.56·X1 + 3.26·X2 + 6.72·X3 + 1.05·X4 (book equity); safe above 2.60, distress below 1.10");
         s.safe = 2.60;
         s.distress = 1.10;
-        if (manufacturer && !(fa_ok(ctx.market_cap) && ctx.market_cap > 0.0))
-            s.variant += QStringLiteral(" — ") +
-                         (ctx.market_cap_note.isEmpty() ? FaText::tr("market value not available") : ctx.market_cap_note);
-        else if (!manufacturer)
-            s.variant += QStringLiteral(" — ") + FaText::tr("not a manufacturer");
+        if (which == FaAltman::Fitting)
+            s.variant += QStringLiteral(" — ") + (manufacturer ? no_cap : FaText::tr("not a manufacturer"));
+    }
+    if (original && !has_cap) {
+        s.note = FaText::tr("n/a — %1").arg(no_cap);
+        return s;
     }
     static const double kZ[] = {1.2, 1.4, 3.3, 0.6, 1.0};
     static const double kZpp[] = {6.56, 3.26, 6.72, 1.05};
@@ -1455,54 +1549,85 @@ Score fa_beneish(const FaYear& t, const FaYear& p, Template tmpl) {
 }
 
 void fa_scores(Analysis& a, const FinancialsData& fd, const Context& ctx) {
-    const FaFrame f = fa_frame(fd, Period::Annual, a.fy_end_month);
-    // Latest fiscal year with revenue and total assets, and the year before it.
-    int t = -1;
-    for (int i = static_cast<int>(f.periods.size()) - 1; i >= 0; --i)
-        if (fa_ok(fa_flow(f.inc[i], f.cf[i], QStringLiteral("revenue"))) &&
-            fa_ok(fa_bal(f.bal[i], QStringLiteral("total_assets")))) {
-            t = i;
-            break;
-        }
-    auto year = [&f](int i) {
-        FaYear y;
-        y.inc = f.inc[i];
-        y.cf = f.cf[i];
-        y.bal = f.bal[i];
-        y.bal_prev = f.bal_prev[i];
-        y.has_prev = f.has_prev[i];
-        y.label = f.periods[i].label;
-        return y;
-    };
+    const QVector<YearScores> years = yearly_scores(fd, ctx);
+    if (!years.isEmpty()) {
+        a.piotroski = years.first().piotroski;
+        a.altman = years.first().altman;
+        a.beneish = years.first().beneish;
+        return;
+    }
     const QString need_two = FaText::tr("n/a — two fiscal years of statements are needed");
-    if (t < 0) {
-        a.piotroski.id = QStringLiteral("piotroski");
-        a.piotroski.label = FaText::tr("Piotroski F-score");
-        a.piotroski.note = need_two;
-        a.altman.id = QStringLiteral("altman");
-        a.altman.label = FaText::tr("Altman Z-score");
-        a.altman.note = FaText::tr("n/a — no annual balance sheet");
-        a.beneish.id = QStringLiteral("beneish");
-        a.beneish.label = FaText::tr("Beneish M-score");
-        a.beneish.note = need_two;
-        return;
+    a.piotroski.id = QStringLiteral("piotroski");
+    a.piotroski.label = FaText::tr("Piotroski F-score");
+    a.piotroski.note = need_two;
+    a.altman.id = QStringLiteral("altman");
+    a.altman.label = FaText::tr("Altman Z-score");
+    a.altman.note = FaText::tr("n/a — no annual balance sheet");
+    a.beneish.id = QStringLiteral("beneish");
+    a.beneish.label = FaText::tr("Beneish M-score");
+    a.beneish.note = need_two;
+}
+
+/// fcf_cum: see the definitions in the header.
+Series fa_running_total(const Analysis& a, const FinancialsData& fd, const QString& id) {
+    const Series flow = a.line(id);
+    Series out = Series::filled(a.count());
+    double total = 0.0;
+    bool any = false;
+    QStringList without;
+    const auto add = [&](double v, const QString& label) {
+        if (fa_ok(v)) {
+            total += v;
+            any = true;
+        } else if (any) {
+            without << label;
+        }
+    };
+    const auto put = [&](int i, double v) {
+        out.v[i] = v;
+        if (!without.isEmpty())
+            out.note[i] = FaText::tr("without %1, which is not reported").arg(without.join(QStringLiteral(", ")));
+    };
+    if (a.basis != Period::Ttm) {
+        for (int i = 0; i < a.count(); ++i) {
+            add(flow.at(i), a.periods[i].label);
+            if (any)
+                put(i, total);
+        }
+        return out;
     }
-    const FaYear yt = year(t);
-    a.altman = fa_altman(yt, a.tmpl, ctx);
-    const int p = f.periods[t].year_ago;
-    if (p < 0) {
-        a.piotroski = fa_piotroski(yt, FaYear{}, a.financial());
-        a.piotroski.value = kNaN;
-        a.piotroski.zone = Zone::NotAvailable;
-        a.piotroski.note = need_two;
-        a.beneish.id = QStringLiteral("beneish");
-        a.beneish.label = FaText::tr("Beneish M-score");
-        a.beneish.note = need_two;
-        return;
+    const FaFrame years = fa_frame(fd, Period::Annual, a.fy_end_month);
+    const FaFrame quarters = fa_frame(fd, Period::Quarterly, a.fy_end_month);
+    QDate year_end; // of the last fiscal year in the total
+    for (int i = 0; i < a.count(); ++i) {
+        const QDate end = a.periods[i].end;
+        const bool fiscal_year = std::any_of(years.periods.cbegin(), years.periods.cend(),
+                                             [&end](const PeriodInfo& y) { return qAbs(y.end.daysTo(end)) <= 12; });
+        if (fiscal_year) {
+            add(flow.at(i), a.periods[i].label);
+            year_end = end;
+            if (any)
+                put(i, total);
+            continue;
+        }
+        if (!any || !year_end.isValid())
+            continue;
+        double since = 0.0;
+        int found = 0;
+        for (int q = 0; q < quarters.periods.size(); ++q) {
+            const QDate qe = quarters.periods[q].end;
+            if (qe <= year_end.addDays(10) || qe > end.addDays(10))
+                continue;
+            since += fa_flow(quarters.inc[q], quarters.cf[q], id); // NaN: not reported
+            ++found;
+        }
+        const int needed = static_cast<int>(std::lround(year_end.daysTo(end) / 91.3));
+        if (found == needed && fa_ok(since))
+            put(i, total + since);
+        else
+            out.note[i] = FaText::tr("n/a — not every quarter since the last fiscal year is on file");
     }
-    const FaYear yp = year(p);
-    a.piotroski = fa_piotroski(yt, yp, a.financial());
-    a.beneish = fa_beneish(yt, yp, a.tmpl);
+    return out;
 }
 
 } // namespace
@@ -1643,18 +1768,78 @@ double cagr(const QVector<double>& v, const QVector<PeriodInfo>& periods, int la
     return std::pow(v[hi] / v[lo], 1.0 / years) - 1.0;
 }
 
-QString zone_text(Zone zone) {
-    switch (zone) {
-        case Zone::Safe:
-            return FaText::tr("Safe");
-        case Zone::Grey:
-            return FaText::tr("Grey zone");
-        case Zone::Distress:
-            return FaText::tr("Distress");
-        case Zone::NotAvailable:
-        default:
-            return FaText::tr("n/a");
+QString zone_label(const Score& s) {
+    if (s.id == QLatin1String("piotroski")) {
+        switch (s.zone) {
+            case Zone::Safe:
+                return FaText::tr("STRONG");
+            case Zone::Grey:
+                return FaText::tr("AVERAGE");
+            case Zone::Distress:
+                return FaText::tr("WEAK");
+            case Zone::NotAvailable:
+                break;
+        }
+        return s.available > 0 ? FaText::tr("TOO FEW TESTS") : FaText::tr("N/A");
     }
+    const bool beneish = s.id == QLatin1String("beneish");
+    switch (s.zone) {
+        case Zone::Safe:
+            return beneish ? FaText::tr("UNLIKELY MANIPULATOR") : FaText::tr("SAFE");
+        case Zone::Grey:
+            return FaText::tr("GREY ZONE");
+        case Zone::Distress:
+            return beneish ? FaText::tr("FLAG: LIKELY MANIPULATOR") : FaText::tr("DISTRESS");
+        case Zone::NotAvailable:
+            break;
+    }
+    return FaText::tr("N/A");
+}
+
+QVector<YearScores> yearly_scores(const FinancialsData& fd, const Context& ctx) {
+    const Template tmpl = fin_model::detect_template(fd, ctx.sector, ctx.industry);
+    const FaFrame f = fa_frame(fd, Period::Annual, fin_model::fiscal_year_end_month(fd));
+    const auto year = [&f](int i) {
+        FaYear y;
+        y.inc = f.inc[i];
+        y.cf = f.cf[i];
+        y.bal = f.bal[i];
+        y.bal_prev = f.bal_prev[i];
+        y.has_prev = f.has_prev[i];
+        y.label = f.periods[i].label;
+        return y;
+    };
+    QVector<YearScores> out;
+    Context at = ctx;
+    for (int i = static_cast<int>(f.periods.size()) - 1; i >= 0; --i) {
+        const FaYear t = year(i);
+        if (!fa_ok(fa_yflow(t, "revenue")) || !fa_ok(fa_ybal(t, "total_assets")))
+            continue;
+        YearScores y;
+        y.end = f.periods[i].end;
+        y.label = t.label;
+        y.altman = fa_altman(t, tmpl, at, FaAltman::Fitting);
+        y.altman_z = fa_altman(t, tmpl, at, FaAltman::Z);
+        y.altman_zpp = fa_altman(t, tmpl, at, FaAltman::Zpp);
+        const int before = f.periods[i].year_ago;
+        const FaYear p = before >= 0 ? year(before) : FaYear{};
+        y.piotroski = fa_piotroski(t, p, tmpl != Template::Industrial);
+        if (before >= 0) {
+            y.beneish = fa_beneish(t, p, tmpl);
+        } else {
+            const QString need_two = FaText::tr("n/a — two fiscal years of statements are needed");
+            y.piotroski.value = kNaN;
+            y.piotroski.zone = Zone::NotAvailable;
+            y.piotroski.note = need_two;
+            y.beneish.id = QStringLiteral("beneish");
+            y.beneish.label = FaText::tr("Beneish M-score");
+            y.beneish.note = need_two;
+        }
+        out.append(y);
+        at.market_cap = kNaN;
+        at.market_cap_note = FaText::tr("only today's market value is known");
+    }
+    return out;
 }
 
 Analysis analyse(const FinancialsData& fd, Period basis, const Context& ctx) {
@@ -1679,6 +1864,21 @@ Analysis analyse(const FinancialsData& fd, Period basis, const Context& ctx) {
             s.v[i] = fa_bal(f.bal[i], QLatin1String(id));
         a.lines.insert(QLatin1String(id), s);
     }
+    // What a statement leaves open is said wherever a figure rests on it.
+    a.revenue_kind.resize(n);
+    for (int i = 0; i < n; ++i) {
+        a.revenue_kind[i] = income::revenue(f.inc[i]).kind;
+        a.lines[QStringLiteral("revenue")].note[i] = fa_revenue_note(a.revenue_kind[i]);
+        if (a.tmpl != Template::Bank)
+            continue;
+        if (!fa_ok(a.lines[QStringLiteral("non_interest_expense")].at(i)) &&
+            fa_ok(fa_get(f.inc[i], {"Selling General And Administration"})))
+            a.lines[QStringLiteral("non_interest_expense")].note[i] =
+                FaText::tr("n/a — the source names only some of the costs");
+        if (!fa_ok(a.lines[QStringLiteral("provisions")].at(i)) && income::credit_losses(f.inc[i]).filed)
+            a.lines[QStringLiteral("provisions")].note[i] =
+                FaText::tr("n/a — the statement does not tell whether the provision was charged or released");
+    }
     // Beginning cash of a summed TTM column = ending cash − the year's change when the
     // statement carries no usable opening position.
     {
@@ -1689,6 +1889,7 @@ Analysis analyse(const FinancialsData& fd, Period basis, const Context& ctx) {
             if (!fa_ok(bc.v[i]) && fa_ok(ec.at(i)) && fa_ok(ch.at(i)))
                 bc.v[i] = ec.at(i) - ch.at(i);
     }
+    a.lines.insert(QStringLiteral("fcf_cum"), fa_running_total(a, fd, QStringLiteral("fcf")));
 
     FaBuild b{a, f};
     fa_metrics(b);
@@ -1717,38 +1918,64 @@ QVector<Step> income_waterfall(const Analysis& a, int p) {
         return out;
     const double pretax = L("pretax"), tax = L("tax");
     const double tiny = std::fabs(rev) * 0.0005;
+    const auto same = [tiny](double x, double y) { return fa_ok(x) && fa_ok(y) && std::fabs(x - y) <= tiny; };
+    const income::RevenueKind kind = a.revenue_kind.value(p);
     double level = rev;
 
     if (a.tmpl == Template::Bank) {
         const double ii = L("interest_income"), ie = L("interest_expense"), nii = L("nii");
-        if (fa_ok(ii) && fa_ok(ie) && fa_ok(nii)) {
+        const QString name = fa_revenue_name(kind, FaText::tr("Total revenue"));
+        // What is above the revenue is drawn only where it leads there.
+        if (same(ii - ie, nii) && same(nii + L("non_interest_income"), rev)) {
             step("interest_income", FaText::tr("Interest income"), ii, Step::Kind::Start);
             step("interest_expense", FaText::tr("Interest expense"), -ie, Step::Kind::Delta);
             step("nii", FaText::tr("Net interest income"), nii, Step::Kind::Subtotal);
             step("non_interest_income", FaText::tr("Non-interest income"), rev - nii, Step::Kind::Delta);
-            step("revenue", FaText::tr("Total revenue"), rev, Step::Kind::Subtotal);
+            step("revenue", name, rev, Step::Kind::Subtotal);
         } else {
-            step("revenue", FaText::tr("Total revenue"), rev, Step::Kind::Start);
+            step("revenue", name, rev, Step::Kind::Start);
         }
-        const double nie = L("non_interest_expense"), prov = L("provisions");
-        if (fa_ok(nie)) {
-            step("non_interest_expense", FaText::tr("Non-interest expense"), -nie, Step::Kind::Delta);
-            level -= nie;
+        const double costs = L("non_interest_expense"), losses = L("provisions"), one_off = L("one_off");
+        if (fa_ok(costs)) {
+            step("non_interest_expense", FaText::tr("Non-interest expense"), -costs, Step::Kind::Delta);
+            level -= costs;
         }
-        if (fa_ok(prov) && prov != 0.0) {
-            step("provisions", FaText::tr("Credit-loss provisions"), -prov, Step::Kind::Delta);
-            level -= prov;
+        if (fa_ok(losses) && losses != 0.0) {
+            step("provisions",
+                 losses > 0.0 ? FaText::tr("Credit-loss provisions") : FaText::tr("Credit-loss provisions released"),
+                 -losses, Step::Kind::Delta);
+            level -= losses;
         }
         if (fa_ok(pretax)) {
             const double other = pretax - level;
-            if (std::fabs(other) > tiny)
-                step("other", fa_ok(prov) ? FaText::tr("Other items") : FaText::tr("Provisions & other"), other,
-                     Step::Kind::Delta);
+            if (std::fabs(other) > tiny) {
+                const bool one_offs = fa_ok(one_off) && std::fabs(one_off) > tiny;
+                QString what, why;
+                if (!fa_ok(costs)) {
+                    what = FaText::tr("Costs, provisions & other");
+                    why = FaText::tr("The source does not name all running costs of this bank.");
+                } else if (fa_ok(losses)) {
+                    what = one_offs && same(other, one_off) ? FaText::tr("One-off items") : FaText::tr("Other items");
+                } else {
+                    what = one_offs ? FaText::tr("Provisions, one-offs & other") : FaText::tr("Provisions & other");
+                    why =
+                        a.line(QStringLiteral("provisions")).note_at(p).isEmpty()
+                            ? FaText::tr("The statement names no provision for credit losses: this is what revenue and "
+                                         "running costs leave open up to pretax income.")
+                            : FaText::tr("A provision is filed, but the statement does not tell whether it was charged "
+                                         "or released.");
+                    if (one_offs)
+                        why += QLatin1Char(' ') + FaText::tr("One-off items are filed; they can be in here or in the "
+                                                             "costs.");
+                }
+                step("other", what, other, Step::Kind::Delta);
+                out.last().note = why;
+            }
             step("pretax", FaText::tr("Pretax income"), pretax, Step::Kind::Subtotal);
             level = pretax;
         }
     } else if (a.tmpl == Template::Insurer) {
-        step("revenue", FaText::tr("Total revenue"), rev, Step::Kind::Start);
+        step("revenue", fa_revenue_name(kind, FaText::tr("Total revenue")), rev, Step::Kind::Start);
         const double te = L("total_expenses");
         if (fa_ok(te)) {
             step("total_expenses", FaText::tr("Benefits, claims & expenses"), -te, Step::Kind::Delta);
@@ -1762,7 +1989,7 @@ QVector<Step> income_waterfall(const Analysis& a, int p) {
             level = pretax;
         }
     } else {
-        step("revenue", FaText::tr("Revenue"), rev, Step::Kind::Start);
+        step("revenue", fa_revenue_name(kind, FaText::tr("Revenue")), rev, Step::Kind::Start);
         const double cogs = L("cogs"), gp = L("gross_profit");
         if (fa_ok(cogs) || fa_ok(gp)) {
             const double g = fa_ok(gp) ? gp : rev - cogs;
@@ -1932,6 +2159,11 @@ QVector<Kpi> kpis(const Analysis& a, int p) {
             if (m && m->averaged)
                 k.tooltip += QStringLiteral(" · ") + FaText::tr("average balances");
         }
+        const bool revenue = k.id == QLatin1String("revenue");
+        if (revenue && a.operating_revenue(p)) {
+            k.label = FaText::tr("OPERATING REVENUE");
+            k.tooltip = FaText::tr("Operating revenue");
+        }
         k.value = s.at(p);
         if (!fa_ok(k.value)) {
             k.note = s.note_at(p).isEmpty() ? fa_missing(k.label.toLower()) : s.note_at(p);
@@ -1939,7 +2171,7 @@ QVector<Kpi> kpis(const Analysis& a, int p) {
             k.note = s.note_at(p);
         }
         const int ya = a.periods[p].year_ago;
-        k.prior = s.at(ya);
+        k.prior = revenue && a.revenue_kind.value(ya) != a.revenue_kind.value(p) ? kNaN : s.at(ya);
         if (fa_ok(k.value) && fa_ok(k.prior)) {
             if (k.unit == Unit::Money || k.unit == Unit::PerShare) {
                 QString why;

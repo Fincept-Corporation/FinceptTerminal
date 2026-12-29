@@ -77,13 +77,14 @@ REFERENCE_URLS = {
     "EB10":              f"{BASE_URL_FILES}/EB10.json",
 }
 
-# Common UN country codes for convenience
+# Reporter codes, as in Reporters.json. They are not always the ISO number: India is 699 (356 is India
+# until 1974), Italy 380, Norway 579.
 COUNTRY_CODES = {
     "USA": 842, "CHN": 156, "DEU": 276, "JPN": 392, "GBR": 826,
-    "FRA": 251, "IND": 356, "ITA": 381, "CAN": 124, "KOR": 410,
+    "FRA": 251, "IND": 699, "ITA": 380, "CAN": 124, "KOR": 410,
     "RUS": 643, "AUS": 36,  "BRA": 76,  "ESP": 724, "MEX": 484,
     "IDN": 360, "NLD": 528, "SAU": 682, "TUR": 792, "CHE": 757,
-    "POL": 616, "BEL": 56,  "SWE": 752, "ARG": 32,  "NOR": 578,
+    "POL": 616, "BEL": 56,  "SWE": 752, "ARG": 32,  "NOR": 579,
     "ARE": 784, "THA": 764, "ZAF": 710, "MYS": 458, "SGP": 702,
     "DNK": 208, "EGY": 818, "PHL": 608, "CHL": 152, "VNM": 704,
     "BGD": 50,  "NGA": 566, "PAK": 586, "IRN": 364, "ISR": 376,
@@ -170,7 +171,9 @@ class UNComtradeWrapper:
             if response.status_code == 401:
                 return ComtradeError(url, "Unauthorized — invalid or missing subscription key.", 401).to_dict()
             if response.status_code == 429:
-                return ComtradeError(url, "Rate limit exceeded. 500 calls/day limit reached.", 429).to_dict()
+                return ComtradeError(url, "UN Comtrade is rate-limiting requests (HTTP 429): " + (
+                    "the key's 500 calls a day may be used up. Try again later." if self.subscription_key else
+                    "without a key it answers one request every few seconds. Wait a moment and try again."), 429).to_dict()
             if response.status_code == 403:
                 return ComtradeError(url, "Forbidden — subscription key may be expired or insufficient.", 403).to_dict()
 
@@ -281,6 +284,9 @@ class UNComtradeWrapper:
             result["period"] = period
             result["cmd_code"] = cmd_code
             result["flow_code"] = flow_code
+            if isinstance(result["data"], list) and len(result["data"]) >= max_records:
+                result["truncated"] = True
+                result["note"] = f"Only the first {max_records} records: there may be more"
         return result
 
     def get_tariffline_data(
@@ -999,7 +1005,7 @@ def main():
             "success": False,
             "error": "No command provided",
             "available_commands": [
-                "trade_data <reporter_code> <period> [flow_code] [cmd_code] [freq_code] [cl_code] [max_records]",
+                "trade_data <reporter_code> <period> [flow_code] [cmd_code] [freq_code] [cl_code] [max_records] [partner_code]",
                 "tariffline <reporter_code> <period> [flow_code] [cmd_code]",
                 "trade_balance <reporter_code> <period> [cmd_code]",
                 "bilateral <reporter_code> <partner_code> <period> [cmd_code]",
@@ -1041,7 +1047,7 @@ def main():
     try:
         if command == "trade_data":
             if len(sys.argv) < 4:
-                print(json.dumps({"success": False, "error": "Usage: un_comtrade_data.py trade_data <reporter_code> <period> [flow_code] [cmd_code] [freq_code] [cl_code] [max_records]"}))
+                print(json.dumps({"success": False, "error": "Usage: un_comtrade_data.py trade_data <reporter_code> <period> [flow_code] [cmd_code] [freq_code] [cl_code] [max_records] [partner_code]"}))
                 sys.exit(1)
             reporter_code = sys.argv[2]
             period        = sys.argv[3]
@@ -1050,9 +1056,16 @@ def main():
             freq_code     = sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] else "A"
             cl_code       = sys.argv[7] if len(sys.argv) > 7 and sys.argv[7] else "HS"
             max_records   = int(sys.argv[8]) if len(sys.argv) > 8 and sys.argv[8] else 500
+            partner_code  = sys.argv[9] if len(sys.argv) > 9 and sys.argv[9] else None  # 0 = the world total
+            if reporter_code == "0":
+                print(json.dumps({"success": False, "code": "bad_args",
+                                  "error": "The world does not report trade: choose a country as the reporter "
+                                           "(partner_code 0 is its trade with the world)"}))
+                sys.exit(1)
             result = wrapper.get_trade_data(
                 reporter_code=reporter_code, period=period, flow_code=flow_code,
                 cmd_code=cmd_code, freq_code=freq_code, cl_code=cl_code, max_records=max_records,
+                partner_code=partner_code,
             )
             print(json.dumps(result, indent=2))
 

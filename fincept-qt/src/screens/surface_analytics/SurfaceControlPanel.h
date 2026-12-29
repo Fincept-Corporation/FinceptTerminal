@@ -61,7 +61,7 @@ class SurfaceControlPanel : public QWidget {
     void set_capability(ChartType type);
     /// Mark the currently-displayed data as synthetic (demo) or real (fetched). When
     /// synthetic, the tier badge shows DEMO regardless of the surface's capability tier,
-    /// so rand() sample data never reads as live/COMPUTED market data.
+    /// so random sample data never reads as live/COMPUTED market data.
     void mark_synthetic(bool on);
 
     // Push min/max/mean/median/std/skew/kurt of the active surface's z matrix.

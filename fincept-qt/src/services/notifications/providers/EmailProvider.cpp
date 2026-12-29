@@ -1,8 +1,10 @@
 ﻿#include "services/notifications/providers/EmailProvider.h"
 
+#include "core/logging/LogRedact.h"
 #include "python/PythonRunner.h"
 #include "services/notifications/providers/ProviderHttp.h"
 
+#include <QCoreApplication>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QStringList>
@@ -61,9 +63,9 @@ QString EmailProvider::build_endpoint() const {
     return candidate;
 }
 
-void EmailProvider::send(const NotificationRequest& req, std::function<void(bool, QString)> cb) {
+void EmailProvider::send(const NotificationRequest& req, DeliveryCallback cb) {
     if (!is_configured()) {
-        cb(false, "Not configured");
+        cb(not_configured());
         return;
     }
 
@@ -74,10 +76,11 @@ void EmailProvider::send(const NotificationRequest& req, std::function<void(bool
     if (uses_http_relay())
         send_relay(subject, text, std::move(cb));
     else
-        send_smtp(subject, text, std::move(cb));
+        send_smtp(subject, text, req.dedup_key, std::move(cb));
 }
 
-void EmailProvider::send_smtp(const QString& subject, const QString& text, std::function<void(bool, QString)> cb) {
+void EmailProvider::send_smtp(const QString& subject, const QString& text, const QString& dedup_key,
+                              DeliveryCallback cb) {
     // Real SMTP through scripts/notify_smtp.py (smtplib: implicit TLS on 465,
     // STARTTLS otherwise; it refuses to send the password over a connection
     // that stays unencrypted unless the server is on this machine).
@@ -90,6 +93,10 @@ void EmailProvider::send_smtp(const QString& subject, const QString& text, std::
     job["to"] = to_addr_.trimmed();
     job["subject"] = subject;
     job["body"] = text;
+    // A repeated attempt carries the same Message-ID, so a mailbox that already got the
+    // first one can tell that it is the same mail.
+    if (!dedup_key.isEmpty())
+        job["message_id"] = QStringLiteral("<%1@fincept-terminal>").arg(dedup_key);
 
     python::PythonRunner::RunOptions opts;
     // Connect + TLS + login + send, each bounded by the script's own 30 s timeout.
@@ -100,17 +107,25 @@ void EmailProvider::send_smtp(const QString& subject, const QString& text, std::
     opts.credential_allowlist = QStringList{};
 
     python::PythonRunner::instance().run_with_options(
-        QStringLiteral("notify_smtp.py"), {}, opts, [cb](python::PythonResult r) {
-            if (r.success) {
-                cb(true, {});
-                return;
+        QStringLiteral("notify_smtp.py"), {}, opts, [cb = std::move(cb)](python::PythonResult r) {
+            DeliveryOutcome o;
+            o.delivered = r.success;
+            if (!r.success) {
+                // The script says whether its failure may pass (server busy or unreachable).
+                // Without its answer the mail was never judged: Python is still being set
+                // up, or the run was stopped after its time limit.
+                const QJsonObject answer = QJsonDocument::fromJson(r.output.toUtf8()).object();
+                o.temporary =
+                    !answer.contains(QLatin1String("error")) || answer.value(QLatin1String("temporary")).toBool();
+                o.reason = log_scrub(r.error.simplified()).left(kMaxDeliveryReasonChars);
+                if (o.reason.isEmpty())
+                    o.reason = QCoreApplication::translate("NotificationDelivery", "The email could not be sent");
             }
-            const QString err = r.error.trimmed();
-            cb(false, err.isEmpty() ? QStringLiteral("The email could not be sent") : err);
+            cb(o);
         });
 }
 
-void EmailProvider::send_relay(const QString& subject, const QString& text, std::function<void(bool, QString)> cb) {
+void EmailProvider::send_relay(const QString& subject, const QString& text, DeliveryCallback cb) {
     // POST to the configured SMTP-over-HTTP relay endpoint.
     // Expected API: POST <url> with JSON {to, from, subject, body, auth}
     //
@@ -121,8 +136,10 @@ void EmailProvider::send_relay(const QString& subject, const QString& text, std:
     // (a relay running on the user's own machine, where there is no network to sniff).
     const QString url = build_endpoint();
     if (url.isEmpty()) {
-        cb(false, "Refusing to send the SMTP password over an unencrypted connection. "
-                  "Use an https:// relay endpoint (or a relay on 127.0.0.1).");
+        DeliveryOutcome refused;
+        refused.reason = QStringLiteral("Refusing to send the SMTP password over an unencrypted connection. "
+                                        "Use an https:// relay endpoint (or a relay on 127.0.0.1).");
+        cb(refused);
         return;
     }
 

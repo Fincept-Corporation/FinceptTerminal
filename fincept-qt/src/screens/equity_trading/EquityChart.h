@@ -3,6 +3,7 @@
 // Upgraded from QPainter to share overlay infrastructure with CryptoChart.
 
 #include "trading/TradingTypes.h"
+#include "ui/charts/ChartOrderLine.h"
 #include "ui/charts/ChartOverlayManager.h"
 #include "ui/charts/TimeAxisNavigator.h"
 
@@ -48,6 +49,8 @@ class EquityChart : public QWidget {
     // Draw/clear a dashed horizontal line at an open position's entry price.
     void set_position_line(double price, const QColor& color, const QString& label);
     void clear_position_line();
+    // Working orders, stops and targets. This chart only shows them: nothing can be dragged here.
+    void set_order_lines(const QVector<fincept::ui::ChartOrderLine>& lines);
 
     QString current_timeframe() const;
     fincept::ui::ChartOverlayManager* overlay_manager() const { return overlay_mgr_; }
@@ -145,6 +148,7 @@ class EquityChart : public QWidget {
     fincept::ui::ChartOverlayManager* overlay_mgr_ = nullptr;
     fincept::ui::IndicatorPicker* indicator_picker_ = nullptr;
     fincept::ui::HorizontalLineLayer* pos_line_ = nullptr; // open-position entry line
+    fincept::ui::HorizontalLineLayer* order_lines_ = nullptr;
 
     friend class HoverEquityChartView;
 };

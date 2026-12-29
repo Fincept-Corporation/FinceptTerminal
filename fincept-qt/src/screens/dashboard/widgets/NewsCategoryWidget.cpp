@@ -3,6 +3,8 @@
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
 #include "services/news/NewsService.h"
+#include "ui/formatting/DateFormat.h"
+#include "ui/formatting/FormatWidgets.h"
 #include "ui/theme/Theme.h"
 
 #include <QComboBox>
@@ -68,6 +70,11 @@ NewsCategoryWidget::NewsCategoryWidget(const QJsonObject& cfg, QWidget* parent)
             set_loading(true);
         datahub::DataHub::instance().request(QStringLiteral("news:category:") + category_, /*force=*/true);
     });
+    ui::formatting::on_format_changed(this, [this]() { // the headlines' times
+        const QVariant snap = datahub::DataHub::instance().peek_raw(QStringLiteral("news:category:") + category_);
+        if (snap.isValid())
+            on_articles(snap);
+    });
 
     set_configurable(true);
     apply_styles();
@@ -88,7 +95,7 @@ void NewsCategoryWidget::apply_config(const QJsonObject& cfg) {
     if (category_.isEmpty())
         category_ = QStringLiteral("MARKETS");
     max_rows_ = qBound(3, cfg.value("max_rows").toInt(12), 50);
-    badge_->setText(category_);
+    badge_->setText(services::news_label(category_));
     list_->clear();
     // Show the loading overlay until the first delivery for this category —
     // the list used to sit blank (indistinguishable from "broken") while the
@@ -140,7 +147,10 @@ void NewsCategoryWidget::on_articles(const QVariant& v) {
     int n = std::min<int>(max_rows_, articles.size());
     for (int i = 0; i < n; ++i) {
         const auto& a = articles[i];
-        const QString time = (a.sort_ts > 0) ? QDateTime::fromSecsSinceEpoch(a.sort_ts).toString("HH:mm") : a.time;
+        // An undated item's time is only when it was first seen.
+        const QString time = a.undated       ? tr("undated")
+                             : a.sort_ts > 0 ? ui::formatting::when(QDateTime::fromSecsSinceEpoch(a.sort_ts))
+                                             : a.time;
         const QString line = QString("[%1]  %2").arg(time, a.headline);
         auto* item = new QListWidgetItem(line, list_);
         item->setToolTip(a.summary.isEmpty() ? a.headline : a.summary);
@@ -163,10 +173,11 @@ QDialog* NewsCategoryWidget::make_config_dialog(QWidget* parent) {
     // A fixed list of the categories the news service actually publishes — free
     // text let the user type a key that never matches a topic.
     auto* combo = new QComboBox(dlg);
-    combo->addItems(kNewsCategories);
+    for (const QString& c : kNewsCategories)
+        combo->addItem(services::news_label(c), c);
     if (!kNewsCategories.contains(category_))
-        combo->addItem(category_); // keep an unusual saved key selectable
-    combo->setCurrentText(category_);
+        combo->addItem(services::news_label(category_), category_); // keep an unusual saved key selectable
+    combo->setCurrentIndex(combo->findData(category_));
     form->addRow(tr("Category"), combo);
 
     auto* spin = new QSpinBox(dlg);
@@ -179,7 +190,7 @@ QDialog* NewsCategoryWidget::make_config_dialog(QWidget* parent) {
 
     connect(buttons, &QDialogButtonBox::accepted, dlg, [this, dlg, combo, spin]() {
         QJsonObject cfg;
-        cfg.insert("category", combo->currentText().trimmed().toUpper());
+        cfg.insert("category", combo->currentData().toString());
         cfg.insert("max_rows", spin->value());
         apply_config(cfg);
         emit config_changed(cfg);
@@ -205,6 +216,7 @@ void NewsCategoryWidget::apply_styles() {
 void NewsCategoryWidget::retranslateUi() {
     BaseWidget::retranslateUi();
     set_title(tr("NEWS — CATEGORY"));
+    badge_->setText(services::news_label(category_));
     // Re-render from the hub — but only while subscribed. This used to call
     // hub_resubscribe() unconditionally, so a language switch made every hidden
     // tile subscribe (and stay subscribed until its next hide).

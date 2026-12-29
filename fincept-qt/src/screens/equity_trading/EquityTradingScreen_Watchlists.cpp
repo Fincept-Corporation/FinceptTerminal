@@ -20,7 +20,6 @@
 #include "trading/AccountManager.h"
 #include "trading/DataStreamManager.h"
 #include "trading/instruments/InstrumentService.h"
-#include "trading/websocket/FyersTickTypes.h"
 
 #include <QPair>
 #include <QVector>
@@ -252,40 +251,13 @@ void EquityTradingScreen::apply_active_watchlist(bool resubscribe) {
 
     auto* stream = trading::DataStreamManager::instance().stream_for(focused_account_id_);
     if (stream) {
-        stream->subscribe_symbols(QStringLiteral("equity:watchlist"), stream_symbols());
+        point_stream_at_screen(*stream);
         if (!public_mode_)
             stream->fetch_orderbook(selected_symbol_);
     }
     // Public fallback: quote the new symbol set from Yahoo instead.
     if (public_mode_)
         push_public_targets();
-
-    // (Re)bind the F&O option-position price router to the focused stream — but
-    // only while an option is actually held. Fyers' live HSM tick spells an
-    // option differently from its REST position symbol, so option ticks never
-    // arrive on the per-symbol quote topics; route_option_quote reconciles them
-    // by (underlying, strike, side). Keeping the binding off when no option is
-    // held avoids a per-tick parse on the equity hot path. See route_option_quote.
-    if (opt_quote_conn_) {
-        QObject::disconnect(opt_quote_conn_);
-        opt_quote_conn_ = {};
-    }
-    if (stream) {
-        bool has_option = false;
-        for (const auto& s : position_symbols_)
-            if (trading::fyers_parse_option(s).valid) {
-                has_option = true;
-                break;
-            }
-        if (has_option)
-            opt_quote_conn_ = connect(stream, &trading::AccountDataStream::quote_updated, this,
-                                      &EquityTradingScreen::route_option_quote);
-        LOG_DEBUG(WL_TAG, QString("opt route bind: has_option=%1 stream=%2 conn=%3 pos=[%4]")
-                               .arg(has_option ? "Y" : "N")
-                               .arg(stream ? "Y" : "N")
-                               .arg(opt_quote_conn_ ? "Y" : "N")
-                               .arg(position_symbols_.join(',')));
-    }
 
     if (isVisible() && hub_active_)
         hub_subscribe_streaming(); // re-point quote topics at the new symbol set

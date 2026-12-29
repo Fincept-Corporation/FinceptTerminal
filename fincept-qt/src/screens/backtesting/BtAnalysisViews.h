@@ -68,6 +68,7 @@ struct BtCmpMetricRow;
 struct BtCmpDiffRow;
 class BtAnalysisReflow;
 class BtAnalysisNotices;
+class BtRunSetView;
 
 // ── OPTIMISE ────────────────────────────────────────────────────────────────
 
@@ -346,6 +347,9 @@ class BtCompareView : public QWidget {
     BtPanel equity_panel_;
     ui::TimeSeriesChart* equity_ = nullptr;
     QLabel* equity_note_ = nullptr;
+
+    BtPanel set_panel_;
+    BtRunSetView* set_ = nullptr;
 
     BtPanel metrics_panel_;
     QTableView* metrics_view_ = nullptr;

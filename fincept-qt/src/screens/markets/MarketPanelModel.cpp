@@ -4,6 +4,7 @@
 #include "core/market/MarketSessions.h"
 #include "core/symbol/SymbolGroupRegistry.h"
 #include "screens/markets/MarketColumns.h"
+#include "screens/markets/MarketsStyle.h"
 #include "services/markets/FxRateService.h"
 #include "ui/formatting/DateFormat.h"
 #include "ui/formatting/FormatWidgets.h"
@@ -353,7 +354,9 @@ QString MarketPanelModel::row_tooltip(const QString& symbol, const MarketRow* r)
                                                      : QTimeZone(r->quote.exchange_timezone.toUtf8())));
             break;
         case RowState::Stale:
-            lines << tr("Stale: last refreshed %1.").arg(fmt::relative(r->quote_ms / 1000));
+            lines << (r->quote.stale ? tr("A saved price from %1: the source could not be asked for a newer one.")
+                                     : tr("Stale: last refreshed %1."))
+                         .arg(fmt::relative(r->quote_ms / 1000));
             break;
         case RowState::FailedOld:
             lines << tr("Last refresh failed - showing the last quote.\n%1\n%2").arg(r->error, mpm_retry_line(r->error));
@@ -504,7 +507,7 @@ QVariant MarketPanelModel::data(const QModelIndex& index, int role) const {
             case mcols::Change:
                 return fmt::price_change(q.change, q.price, mpm_inst(sym, q));
             case mcols::ChangePct:
-                return fmt::pct(q.change_pct);
+                return markets_move_text(sym, q);
             case mcols::Spark:
                 return r->spark_state == MarketRow::Spark::Failed ? fmt::placeholder() : QString();
             case mcols::DayRange:
@@ -547,7 +550,7 @@ QVariant MarketPanelModel::data(const QModelIndex& index, int role) const {
             case mcols::Change:
                 return q.change;
             case mcols::ChangePct:
-                return q.change_pct;
+                return markets_logic::move_of(sym, q.change, q.change_pct);
             case mcols::Volume:
                 return q.volume > 0.0 ? QVariant(q.volume) : QVariant();
             case mcols::RelVolume:

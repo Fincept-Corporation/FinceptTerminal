@@ -81,7 +81,11 @@ class Database {
 
     // Transaction support (per-thread — operates on the calling thread's connection).
     Result<void> begin_transaction();
+    /// A commit that fails (disk full, a broken constraint) is rolled back before this
+    /// returns the error. Left open, the transaction would swallow every later write of
+    /// this thread and take them with it at exit, and no other one could begin.
     Result<void> commit();
+    /// Fine to call after a failed commit(): there is nothing left to undo then.
     Result<void> rollback();
 
     /// The owning (main-thread) connection object.

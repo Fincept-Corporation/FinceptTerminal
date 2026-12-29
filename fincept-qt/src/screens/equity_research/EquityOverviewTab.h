@@ -8,12 +8,14 @@
 // bars, and the key-statistics panels — every amount labelled with its currency.
 #pragma once
 
+#include "screens/equity_research/EquityReportSource.h"
 #include "services/equity/EquityResearchModels.h"
 #include "services/equity/EquityTechnicalMath.h"
 
 #include <QHash>
 #include <QLabel>
 #include <QMap>
+#include <QPair>
 #include <QPushButton>
 #include <QSet>
 #include <QStringList>
@@ -42,11 +44,15 @@ class StatusStrip;
 class Segmented;
 } // namespace er_ui
 
-class EquityOverviewTab : public QWidget {
+class EquityReturnSourcesPanel;
+
+class EquityOverviewTab : public QWidget, public er_ui::ReportSource {
     Q_OBJECT
   public:
     explicit EquityOverviewTab(QWidget* parent = nullptr);
     void set_symbol(const QString& symbol);
+    /// The company, its price of the last year, its returns and the key statistics.
+    report::ReportPayload report_payload() const override;
 
   protected:
     void changeEvent(QEvent* event) override;
@@ -74,6 +80,7 @@ class EquityOverviewTab : public QWidget {
     void render_company();
     void render_ranges();
     void render_returns();
+    void feed_sources();
 
     // Chart
     void rebuild_chart();
@@ -116,6 +123,7 @@ class EquityOverviewTab : public QWidget {
     QLabel* dates_lbl_ = nullptr;
     QLabel* rec_badge_ = nullptr;
     ui::KpiStrip* returns_ = nullptr;
+    EquityReturnSourcesPanel* sources_ = nullptr;
     ui::TimeSeriesChart* chart_ = nullptr;
     ui::CandleChart* candles_ = nullptr;
     QStackedWidget* chart_stack_ = nullptr;
@@ -130,6 +138,7 @@ class EquityOverviewTab : public QWidget {
     QLabel* targets_note_ = nullptr;
     QLabel* desc_lbl_ = nullptr;
     QHash<QString, QLabel*> stats_; ///< stat key → value label
+    QVector<QPair<QLabel*, QLabel*>> stat_rows_; ///< name and value, in the order on screen
     QHash<QLabel*, const char*> i18n_; ///< static label → source text
     ui::LoadingOverlay* loading_overlay_ = nullptr;
 };

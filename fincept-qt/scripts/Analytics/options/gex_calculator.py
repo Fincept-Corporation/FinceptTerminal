@@ -237,6 +237,13 @@ def _resolve_time_to_expiry(args: Dict[str, Any]) -> float:
         dte = _to_float(dte, 0.0)
         if dte > 0:
             return dte / 365.0
+    expiry = str(args.get("expiry") or "").strip()
+    for fmt in ("%d%b%y", "%d%b%Y", "%d-%b-%Y", "%Y-%m-%d"):
+        try:
+            days = (datetime.strptime(expiry, fmt).date() - datetime.now().date()).days
+        except ValueError:
+            continue
+        return max(days, 0.5) / 365.0
     # Default: ~1 trading week, avoids div-by-zero in the model.
     return 7.0 / 365.0
 

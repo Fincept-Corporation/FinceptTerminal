@@ -9,7 +9,7 @@
 // came-from-approval):
 //   came from an approved queue entry ................................. place
 //   empty / ticket / basket / split / smart / replication / kill_switch /
-//     auto_square_off / session_close ................................ place (any mode)
+//     auto_square_off / session_close / exit_plan .................... place (any mode)
 //   workflow_exit / algo_exit, reduce-only verified (yes) ............. place (any mode)
 //   agent / workflow / algo / script / unknown kind, and
 //     workflow_exit / algo_exit not verified (no / unknown):
@@ -45,7 +45,8 @@ class TestOrderApprovalRule : public QObject {
                 QStringLiteral("replication"),
                 QStringLiteral("kill_switch"),
                 QStringLiteral("auto_square_off"),
-                QStringLiteral("session_close")};
+                QStringLiteral("session_close"),
+                QStringLiteral("exit_plan:12")}; // the stop or target of an order that was agreed to
     }
     static QStringList automated_sources() {
         return {QStringLiteral("agent:claude_code"), QStringLiteral("agent:unknown"),

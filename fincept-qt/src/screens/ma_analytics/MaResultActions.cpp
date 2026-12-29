@@ -2,10 +2,10 @@
 // the result already on screen (the pane's payload, formatted by the same rules as the view, plus the sensitivity
 // grids and charts drawn for it); nothing is recomputed. The report payload carries the KPIs, the tables, images
 // of the grids / charts and an echo of the inputs behind the result.
-#include "screens/ma_analytics/MAModulePanel.h"
-
+#include "core/i18n/CatalogTexts.h"
 #include "core/logging/Logger.h"
 #include "core/report/ReportBlocks.h"
+#include "screens/ma_analytics/MAModulePanel.h"
 #include "screens/ma_analytics/MaDealGrid.h"
 #include "screens/ma_analytics/MaResultExport.h"
 #include "screens/ma_analytics/MaResultFormat.h"
@@ -98,7 +98,8 @@ void MAModulePanel::build_result_actions(QWidget* parent) {
 
 QString MAModulePanel::result_title() const {
     const QString tab = (sub_tabs_ && pane_) ? tab_title(sub_tabs_->currentIndex()) : QString();
-    return tab.isEmpty() ? module_.label : module_.label + QStringLiteral(" · ") + tab;
+    const QString module = i18n::catalog_text(module_.label);
+    return tab.isEmpty() ? module : module + QStringLiteral(" · ") + tab;
 }
 
 void MAModulePanel::update_result_actions() {

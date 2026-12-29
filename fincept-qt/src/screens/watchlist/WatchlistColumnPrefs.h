@@ -25,7 +25,7 @@ struct WatchlistLayout {
     Qt::SortOrder sort_order = Qt::AscendingOrder;
     QString grouping = QStringLiteral("none");
     QStringList collapsed;      ///< group keys the user collapsed
-    QString view = QStringLiteral("table"); ///< "table" | "map" | "correlation"
+    QString view = QStringLiteral("table"); ///< "table" | "map" | "correlation" | "insights"
     bool detail_visible = true;
     QString map_size = QStringLiteral("cap");      ///< heatmap: "cap" | "equal"
     QString map_horizon = QStringLiteral("1d");    ///< heatmap colour: "1d" | "1w" | "1m" | "3m" | "ytd" | "1y"

@@ -19,6 +19,7 @@
 
 #include "core/agent/AgentRiskMarkers.h"
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
 #include "services/billing/PlanAccess.h"
 #include "ui/widgets/EnterprisePromo.h"
 #include "ui/widgets/PlanHint.h"
@@ -429,10 +430,11 @@ void FinceptMacroPanel::update_controls_for_view() {
     country_lbl_->setVisible(country_text);
     country_edit_->setVisible(country_text);
     if (v == QLatin1String("country")) {
-        country_edit_->setPlaceholderText(tr("e.g. united-states"));
+        country_edit_->setPlaceholderText(
+            tr("e.g. %1").arg(core::market::data_country_name().toLower().replace(QLatin1Char(' '), QLatin1Char('-'))));
         country_edit_->setToolTip(tr("Country slug (lower-case, hyphenated). Empty = all countries"));
     } else if (v == QLatin1String("events")) {
-        country_edit_->setPlaceholderText(tr("e.g. US"));
+        country_edit_->setPlaceholderText(tr("e.g. %1").arg(core::market::data_country()));
         country_edit_->setToolTip(tr("ISO country code (US, DE, JP, GB, …). Empty = all countries"));
     } else {
         country_edit_->setPlaceholderText(tr("e.g. Germany"));
@@ -585,6 +587,10 @@ void FinceptMacroPanel::run_query(bool force) {
     }
 
     pending_view_ = view;
+    // The answer is titled by what was asked for, not by what the selectors show when it lands.
+    pending_ceic_country_ = ceic_country_combo_->currentData().toString();
+    pending_ceic_country_name_ = ceic_country_combo_->currentText();
+    pending_ceic_indicator_ = ceic_indicator_combo_->currentData().toString();
     pending_request_id_ = QStringLiteral("fm_%1_%2").arg(view).arg(++request_seq_);
     mark_query_pending(); // answered through FinceptMacroService, not EconomicsService
     show_loading(force ? tr("Refreshing %1 from Fincept…").arg(tr(def->label))
@@ -877,15 +883,15 @@ void FinceptMacroPanel::show_view_result(const services::FinceptMacroResult& r) 
                                     {cols[6], o.value(QStringLiteral("series_id"))}});
         }
         meta.source = tr("CEIC via Fincept");
-        title = tr("CEIC catalogue — %1").arg(ceic_country_combo_->currentText());
+        title = tr("CEIC catalogue — %1").arg(pending_ceic_country_name_);
         const int total = r.payload.value(QStringLiteral("total_count")).toInt(static_cast<int>(r.rows.size()));
         if (total > r.rows.size())
             banners << tr("Showing %1 of %2 indicators — add a CATEGORY filter to narrow the list.")
                            .arg(r.rows.size())
                            .arg(total);
     } else if (view == QLatin1String("ceic")) {
-        const QString country = ceic_country_combo_->currentData().toString();
-        const QString indicator = ceic_indicator_combo_->currentData().toString();
+        const QString country = pending_ceic_country_;
+        const QString indicator = pending_ceic_indicator_;
         meta.source = tr("CEIC via Fincept");
         if (indicator.isEmpty()) {
             // latest_only: one row per series — a cross-section of the country's latest readings.
@@ -940,11 +946,13 @@ void FinceptMacroPanel::show_view_result(const services::FinceptMacroResult& r) 
                 meta.note = tr("Units not included in CEIC series rows — open the CEIC Indicator Catalogue view for "
                                "this country to label them");
             const int total = r.payload.value(QStringLiteral("total_count")).toInt(static_cast<int>(r.rows.size()));
-            if (total > r.rows.size())
+            if (total > r.rows.size()) {
+                stats = false; // the last row is not the latest value
                 banners << tr("Showing the OLDEST %1 of %2 observations (the API returns oldest first) — raise the "
                               "first YEAR to include the latest.")
                                .arg(r.rows.size())
                                .arg(total);
+            }
         }
     }
 

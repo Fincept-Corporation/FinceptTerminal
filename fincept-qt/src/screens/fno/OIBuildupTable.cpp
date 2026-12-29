@@ -1,5 +1,6 @@
 #include "screens/fno/OIBuildupTable.h"
 
+#include "screens/fno/FnoFormat.h"
 #include "ui/formatting/FormatWidgets.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
@@ -84,12 +85,29 @@ QString OIBuildupModel::class_str(Buildup b) {
     }
 }
 
-QColor OIBuildupModel::class_color(Buildup b) {
+QString OIBuildupModel::meaning(Buildup b, bool put) {
     switch (b) {
         case Buildup::LongBuildup:
-            return QColor(colors::POSITIVE());
+            return put ? tr("New buyers of puts: bearish for the underlying.")
+                       : tr("New buyers of calls: bullish for the underlying.");
         case Buildup::ShortBuildup:
-            return QColor(colors::NEGATIVE());
+            return put ? tr("New sellers of puts: bullish for the underlying.")
+                       : tr("New sellers of calls: bearish for the underlying.");
+        case Buildup::ShortCovering:
+            return tr("Sellers buy back and leave.");
+        case Buildup::LongUnwinding:
+            return tr("Buyers sell and leave.");
+        default:
+            return {};
+    }
+}
+
+QColor OIBuildupModel::class_color(Buildup b, bool put) {
+    switch (b) {
+        case Buildup::LongBuildup:
+            return QColor(put ? colors::NEGATIVE() : colors::POSITIVE());
+        case Buildup::ShortBuildup:
+            return QColor(put ? colors::POSITIVE() : colors::NEGATIVE());
         case Buildup::ShortCovering:
             return QColor(colors::AMBER());
         case Buildup::LongUnwinding:
@@ -121,6 +139,8 @@ QVariant OIBuildupModel::data(const QModelIndex& index, int role) const {
                 return r.pe_quote.change_pct;
             case ColPeOiChgPct:
                 return r.pe_quote.oi_change_pct;
+            default:
+                break;
         }
         return {};
     }
@@ -132,9 +152,9 @@ QVariant OIBuildupModel::data(const QModelIndex& index, int role) const {
     if (role == Qt::ForegroundRole) {
         switch (col) {
             case ColCeClass:
-                return class_color(classify(r.ce_quote.change_pct, r.ce_quote.oi_change_pct));
+                return class_color(classify(r.ce_quote.change_pct, r.ce_quote.oi_change_pct), false);
             case ColPeClass:
-                return class_color(classify(r.pe_quote.change_pct, r.pe_quote.oi_change_pct));
+                return class_color(classify(r.pe_quote.change_pct, r.pe_quote.oi_change_pct), true);
             case ColCeChgPct:
                 return color_for_pct(r.ce_quote.change_pct);
             case ColCeOiChgPct:
@@ -143,9 +163,21 @@ QVariant OIBuildupModel::data(const QModelIndex& index, int role) const {
                 return color_for_pct(r.pe_quote.change_pct);
             case ColPeOiChgPct:
                 return color_for_pct(r.pe_quote.oi_change_pct);
+            default:
+                break;
         }
         if (col == ColStrike && r.is_atm)
             return QColor(colors::AMBER());
+    }
+    // Why there is no action and no ΔOI: "—" alone would read as "nothing happened".
+    if (role == Qt::ToolTipRole &&
+        (col == ColCeClass || col == ColCeOiChgPct || col == ColPeClass || col == ColPeOiChgPct)) {
+        QString why = fno_oi_change_note(chain_);
+        if (why.isEmpty() && col == ColCeClass)
+            why = meaning(classify(r.ce_quote.change_pct, r.ce_quote.oi_change_pct), false);
+        else if (why.isEmpty() && col == ColPeClass)
+            why = meaning(classify(r.pe_quote.change_pct, r.pe_quote.oi_change_pct), true);
+        return why.isEmpty() ? QVariant() : QVariant(why);
     }
     if (role != Qt::DisplayRole)
         return {};
@@ -165,6 +197,8 @@ QVariant OIBuildupModel::data(const QModelIndex& index, int role) const {
             return oib_fmt_signed_pct(r.pe_quote.change_pct);
         case ColPeOiChgPct:
             return oib_fmt_signed_pct(r.pe_quote.oi_change_pct);
+        default:
+            break;
     }
     return {};
 }

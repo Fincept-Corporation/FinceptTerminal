@@ -251,7 +251,7 @@ int arl_operand_lookback(const QString& ind, const QJsonObject& params) {
     if (ind == QLatin1String("ICHIMOKU"))
         return std::max({p("tenkan", 9), p("kijun", 26), p("senkou", 52)}) + p("kijun", 26);
     if (ind == QLatin1String("VOL_WIN_CHG"))
-        return p("window", 10) + 1;
+        return 2 * p("window", 10); // this window against the one before it
     if (ind == QLatin1String("OBV"))
         return 2;
     return 1; // prices, volume, VWAP

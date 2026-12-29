@@ -6,7 +6,9 @@
 //   * a price chart with news markers when the feed is filtered to one symbol,
 //   * trending tickers / entities: mentions vs the previous window, tone, price
 //     change, a mention sparkline,
-//   * tone heatmap by category, region or sector.
+//   * tone heatmap by category, region or sector,
+//   * REACTION, in place of all of these: what the symbol's price did after each headline, and
+//     whether chance explains it (NewsReactionView).
 // Everything shown is computed by the screen's filter worker
 // (NewsAnalyticsSnapshot); the panel only subscribes to market quotes / price
 // history for what it displays, and only while visible.
@@ -15,6 +17,7 @@
 
 #include <QHash>
 #include <QPair>
+#include <QPointF>
 #include <QSet>
 #include <QString>
 #include <QVector>
@@ -36,6 +39,8 @@ class HeatmapGrid;
 
 namespace fincept::screens {
 
+class NewsReactionView;
+
 /// What the analytics panel shows, computed off the GUI thread.
 struct NewsAnalyticsSnapshot {
     qint64 from = 0;   ///< unix seconds — span of the time filter (not the selected window)
@@ -45,14 +50,17 @@ struct NewsAnalyticsSnapshot {
     QVector<services::news_analytics::TrendRow> tickers;   ///< current vs previous half of the span
     QVector<services::news_analytics::TrendRow> categories; ///< whole span (current = count)
     QVector<services::news_analytics::TrendRow> regions;
-    int total = 0;  ///< articles in the span
-    int scored = 0; ///< of which tone-scored
+    QVector<services::news_analytics::TrendRow> mentioned; ///< every ticker, whole span (current = count)
+    int total = 0;                                         ///< articles in the span
+    int scored = 0;                                        ///< of which tone-scored
+    int undated = 0; ///< of which without a publication time: in the counts, not on the timeline
     /// Active symbol filter (Yahoo form) and its articles (ts, headline, tone).
     QString symbol;
     struct Mark {
         qint64 ts = 0;
         QString headline;
         double tone = std::numeric_limits<double>::quiet_NaN();
+        QString event_type{};
     };
     QVector<Mark> symbol_news;
 };
@@ -96,7 +104,11 @@ class NewsAnalyticsPanel : public QWidget {
     void refresh_all();
     void retranslate();
     void rebuild_timeline();
+    /// Said where counts of different times are compared.
+    static QString incomplete_past();
     void rebuild_price_chart();
+    /// The price line held, with a marker per headline about the symbol.
+    void draw_price_chart();
     void rebuild_trending();
     /// The trending table at its current width: the name column stretches and
     /// elides, the numbers keep their width, and the least important columns
@@ -104,6 +116,10 @@ class NewsAnalyticsPanel : public QWidget {
     /// article detail open) instead of being cut off at the edge.
     void fit_trend_columns();
     void rebuild_heatmap();
+    /// The headlines of the symbol / the trending names, for the REACTION page.
+    void feed_reaction_headlines();
+    void feed_reaction_names();
+    void show_reaction(bool on);
     void subscribe_market();
     void on_quote(const QString& symbol, double change_pct);
 
@@ -112,6 +128,8 @@ class NewsAnalyticsPanel : public QWidget {
     QHash<QString, QString> sectors_;
     QHash<QString, double> quote_change_; // symbol -> % change
     QSet<QString> subscribed_;            // quote / history topics held
+    QString price_symbol_;                // whose price line is held
+    QVector<QPointF> price_points_;
     bool built_ = false;
     bool visible_ = false;
     bool applying_range_ = false;
@@ -125,7 +143,10 @@ class NewsAnalyticsPanel : public QWidget {
     QPushButton* window_clear_ = nullptr;
     QLabel* scored_label_ = nullptr;
     QVector<QPushButton*> heat_btns_;
+    QLabel* heat_note_ = nullptr; ///< how much of the mentions the sectors cover
     QVector<QPushButton*> trend_btns_;
+    QPushButton* reaction_btn_ = nullptr;
+    NewsReactionView* reaction_ = nullptr;
     QSplitter* body_ = nullptr;
     ui::TimeSeriesChart* price_chart_ = nullptr;
     ui::TimeSeriesChart* timeline_ = nullptr;

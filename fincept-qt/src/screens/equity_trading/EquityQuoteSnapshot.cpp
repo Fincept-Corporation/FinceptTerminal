@@ -1,6 +1,7 @@
 // EquityQuoteSnapshot.cpp — see header.
 #include "screens/equity_trading/EquityQuoteSnapshot.h"
 
+#include "services/markets/MarketSources.h"
 #include "ui/formatting/FormatWidgets.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
@@ -312,6 +313,7 @@ void EquityQuoteSnapshot::set_quote(const QString& title, const services::QuoteD
         asof += (asof.isEmpty() ? QString() : QStringLiteral(" \xC2\xB7 ")) + tr("delayed %1 min").arg(q.exchange_delay_min);
     else if (q.exchange_delay_min == 0)
         asof += (asof.isEmpty() ? QString() : QStringLiteral(" \xC2\xB7 ")) + tr("real-time feed");
+    asof += (asof.isEmpty() ? QString() : QStringLiteral(" \xC2\xB7 ")) + services::quote_source_text(q);
     if (received_ms > 0)
         asof += (asof.isEmpty() ? QString() : QStringLiteral(" \xC2\xB7 ")) +
                 tr("updated %1").arg(QDateTime::fromMSecsSinceEpoch(received_ms).toString(QStringLiteral("HH:mm:ss")));

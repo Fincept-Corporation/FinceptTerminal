@@ -1,6 +1,7 @@
 #pragma once
 
 #include "screens/node_editor/NodeEditorTypes.h"
+#include "services/workflow/WorkflowGate.h"
 
 #include <QHash>
 #include <QObject>
@@ -20,6 +21,8 @@ namespace fincept::workflow {
 /// live-trading MCP tools) are refused, and a sub-workflow started from this run
 /// inherits the run's mode — its own saved mode is ignored. In LIVE an order node
 /// still needs its own Mode set to "live" to reach the broker (double opt-in).
+/// In both modes a node that can move money runs only when every gate in front of it
+/// let the data through (WorkflowGate.h).
 class WorkflowExecutor : public QObject {
     Q_OBJECT
   public:
@@ -72,6 +75,9 @@ class WorkflowExecutor : public QObject {
     /// once the run's executor has been destroyed (a finished, stopped or abandoned run).
     static WorkflowExecutor* launching_executor();
 
+    /// True when this run is of the workflow `workflow_id`, or was started by one that is.
+    bool is_within(const QString& workflow_id) const;
+
     /// Start executing a workflow. Non-blocking — progress via signals.
     void execute(const WorkflowDef& workflow);
 
@@ -104,9 +110,9 @@ class WorkflowExecutor : public QObject {
     /// Seed the in-degree map for `order` and start launching.
     void start_run(const QVector<QString>& order, const QString& audit_note);
 
-    /// Build adjacency list from edges. Dangling edges (endpoint is not a node of
-    /// this workflow) are dropped, and disabled nodes are bridged out so their
-    /// inputs flow straight through to their consumers.
+    /// The graph this run works on (wf_gate::build_graph): dangling edges are dropped,
+    /// and disabled nodes are bridged out so their inputs flow straight through to
+    /// their consumers.
     void build_graph();
 
     /// Finish before anything ran (cycle / nothing executable) — still emits
@@ -179,14 +185,15 @@ class WorkflowExecutor : public QObject {
     int depth_ = 0;
     int launches_ = 0; // node launches counted on the top-level executor
     QPointer<WorkflowExecutor> root_;
+    QPointer<WorkflowExecutor> parent_;
     QVector<QPointer<WorkflowExecutor>> children_;
     QString hard_abort_reason_; // set when the step budget ran out — ignores continue-on-fail
     QString run_token_;         // see is_run_active()
 
-    // Graph: node_id -> list of downstream node_ids
-    QHash<QString, QVector<QString>> adjacency_;
-    // Edge lookup: target_node_id -> list of edges pointing to it
-    QHash<QString, QVector<EdgeDef>> incoming_edges_;
+    wf_gate::RunGraph graph_;
+    // Node id -> why the data that reached it was not let through by every gate above it
+    // (wf_gate::block_reason). Filled as the nodes are launched.
+    QHash<QString, QString> blocks_;
 
     // Parallel execution state
     QHash<QString, int> in_degree_; // remaining unfinished dependencies (-1 = launched)
@@ -198,8 +205,7 @@ class WorkflowExecutor : public QObject {
     // (set only when a failing node — not the user — triggered the stop).
     QString first_failure_;
     QString abort_reason_;
-    QSet<QString> in_flight_; // ids of nodes launched but not yet reported back
-    QSet<QString> skipped_roots_; // disabled nodes with no inputs — complete as "skipped", never run
+    QSet<QString> in_flight_;     // ids of nodes launched but not yet reported back
     QHash<QString, int> retries_; // node id -> retries already made in this run
 
     // Node data

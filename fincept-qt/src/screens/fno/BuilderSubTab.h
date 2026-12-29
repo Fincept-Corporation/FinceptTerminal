@@ -12,6 +12,8 @@
 #include "screens/common/IStatefulScreen.h"
 #include "screens/fno/FnoChainState.h"
 #include "services/options/OptionChainTypes.h"
+#include "services/options/StrategyAnalytics.h"
+#include "services/options/StrategyOrders.h"
 #include "services/options/StrategyTemplates.h"
 
 #include <QEvent>
@@ -32,6 +34,7 @@ namespace fincept::screens::fno {
 class BuilderAnalyticsRibbon;
 class LegEditorTable;
 class PayoffStripWidget;
+class StrategyOrderFlow;
 class TemplateToolbar;
 
 class BuilderSubTab : public QWidget {
@@ -57,9 +60,17 @@ class BuilderSubTab : public QWidget {
     /// empty chain when the Chain tab left it.
     void set_external_chain(const fincept::services::options::OptionChain& chain);
 
+    /// Confirms and sends all active legs, on paper or live.
+    void trade_all();
+    void clear_legs();
+    /// The user's strategy in one line for the Chain tab ("3 legs, ₹4,200 to pay"); empty without one.
+    QString basket_text() const;
+
   signals:
     /// OPEN CHAIN on this tab's page.
     void open_chain_requested();
+    /// basket_text() reads differently now.
+    void basket_changed(const QString& text);
 
   protected:
     void showEvent(QShowEvent* e) override;
@@ -72,7 +83,6 @@ class BuilderSubTab : public QWidget {
     void on_legs_changed();
     void on_save_clicked();
     void on_load_clicked();
-    void on_trade_clicked();
 
   private:
     void setup_ui();
@@ -88,11 +98,17 @@ class BuilderSubTab : public QWidget {
     void update_body();
     /// Rate the payoff and POP are priced with: the chain's market (US or India).
     double rate_for_chain() const;
+    /// How the payoff is computed: the chain's spot, rate, volatility, market hours and time.
+    fincept::services::options::analytics::PayoffComputeOptions payoff_options() const;
     /// Footer PCR / OI readouts and the ribbon's currency from last_chain_ (a new
     /// chain, or a currency / number-format change — nothing is fetched again).
     void render_chain_footer();
     void refresh_analytics();
     fincept::services::options::Strategy current_strategy() const;
+    /// The active ones of `legs` as orders at the prices of the chain on screen. Returns what is wrong with
+    /// them, one line each; empty = nothing.
+    QString order_legs(const QVector<fincept::services::options::StrategyLeg>& legs,
+                       QVector<fincept::services::options::StrategyOrderLeg>& orders) const;
     void update_trade_button_state();
 
     BuilderAnalyticsRibbon* ribbon_ = nullptr;
@@ -102,6 +118,8 @@ class BuilderSubTab : public QWidget {
     QPushButton* save_btn_ = nullptr;
     QToolButton* load_btn_ = nullptr;
     QPushButton* trade_btn_ = nullptr;
+    StrategyOrderFlow* orders_ = nullptr; ///< confirms and sends TRADE ALL
+    QString told_basket_;                 ///< the text of the last basket_changed()
     QSpinBox* days_to_target_spin_ = nullptr;
     QLabel* pcr_label_ = nullptr;
     QLabel* ce_oi_label_ = nullptr;
@@ -119,7 +137,7 @@ class BuilderSubTab : public QWidget {
     /// P3: chain publishes keep arriving while the Builder tab is hidden (the
     /// service signal is connected for the widget's lifetime). Cache the
     /// snapshot but defer the payoff/POP/Greeks recompute until the tab is
-    /// actually visible — compute_pop alone samples 1001 points per publish.
+    /// actually visible.
     bool is_visible_ = false;
     bool analytics_dirty_ = false;
 

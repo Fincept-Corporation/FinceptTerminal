@@ -2,6 +2,9 @@
 // FreeOptionChainService — the free, DELAYED listed-option chain for the Derivatives
 // tab: Cboe's public delayed-quote feed, Yahoo Finance as the fallback, fetched by
 // scripts/derivatives/deriv_market.py. No broker, no key, nothing paid.
+// Options of an exchange outside the US and India ("^TWII", "SAP.DE") come from that exchange's own
+// free data through scripts/derivatives/exchange_options.py, in the same shape:
+// ExchangeOptionsService::country_of() decides, FreeChain::country says so.
 //
 //   * The script runs as a child process (PythonRunner) with a 90 s time-out, an
 //     output cap and a cancel token. Its reply (up to ~2 MB for SPX) is parsed and
@@ -45,7 +48,7 @@ class FreeOptionChainService : public QObject {
     static FreeOptionChainService& instance();
 
     /// Chain of `symbol` (Yahoo-style "^SPX" or plain "SPY"). `source`: "auto" (Cboe,
-    /// Yahoo fallback), "cboe" or "yahoo". A memory copy younger than 5 minutes is
+    /// Yahoo fallback), "cboe" or "yahoo"; only for the US feeds. A memory copy younger than 5 minutes is
     /// returned (Stage::Memory) unless `force`.
     quint64 fetch(const QString& symbol, const QString& source, bool force, QObject* ctx, Callback cb);
     void cancel(quint64 request_id);
@@ -63,7 +66,7 @@ class FreeOptionChainService : public QObject {
     FreeOptionChainService();
     void deliver(quint64 id, const Reply& r, bool final_reply);
     void store(const QString& key, const ChainPtr& c, bool fresh);
-    void run_script(quint64 id, const QString& symbol, const QString& source);
+    void run_script(quint64 id, const QString& symbol, const QString& source, const QString& country);
 
     struct Pending {
         std::shared_ptr<std::atomic<bool>> cancel;

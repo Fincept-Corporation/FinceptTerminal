@@ -269,8 +269,8 @@ inline QString db_time(const QDateTime& utc) {
     return utc.toUTC().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
 }
 
-/// Compact age for the list: "now", "12m", "5h", "3d", "Nov 4", "Nov 4, 2024".
-inline QString relative_time(qint64 then_ms, qint64 now_ms) {
+/// Compact age for the list: "now", "12m", "5h", "3d", "Nov 4", "Nov 4, 2024" (dates in `zone`).
+inline QString relative_time(qint64 then_ms, qint64 now_ms, const QTimeZone& zone = QTimeZone(QTimeZone::LocalTime)) {
     if (then_ms <= 0)
         return {};
     const qint64 secs = std::max<qint64>(0, (now_ms - then_ms) / 1000);
@@ -282,8 +282,8 @@ inline QString relative_time(qint64 then_ms, qint64 now_ms) {
         return QString::number(secs / 3600) + QLatin1Char('h');
     if (secs < 7 * 86400)
         return QString::number(secs / 86400) + QLatin1Char('d');
-    const QDateTime then = QDateTime::fromMSecsSinceEpoch(then_ms).toLocalTime();
-    const QDateTime now = QDateTime::fromMSecsSinceEpoch(now_ms).toLocalTime();
+    const QDateTime then = QDateTime::fromMSecsSinceEpoch(then_ms, zone);
+    const QDateTime now = QDateTime::fromMSecsSinceEpoch(now_ms, zone);
     return then.date().year() == now.date().year() ? then.toString(QStringLiteral("MMM d"))
                                                    : then.toString(QStringLiteral("MMM d, yyyy"));
 }

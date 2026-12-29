@@ -269,6 +269,11 @@ class ToolsRegistry:
     # ask for Tavily, a paid search the terminal does not ship.
     TOOL_FALLBACKS: Dict[str, Tuple[str, str]] = {
         "tavily": ("duckduckgo", "web search: using DuckDuckGo because Tavily is not configured"),
+        "openbb": ("yfinance", "market data: using Yahoo Finance because OpenBB is not configured"),
+        "financial_datasets": ("yfinance", "market data: using Yahoo Finance because Financial Datasets "
+                                           "is not configured"),
+        "newspaper": ("trafilatura", "web pages: using Trafilatura because Newspaper is not installed"),
+        "firecrawl": ("trafilatura", "web pages: using Trafilatura because Firecrawl is not configured"),
     }
 
     @classmethod

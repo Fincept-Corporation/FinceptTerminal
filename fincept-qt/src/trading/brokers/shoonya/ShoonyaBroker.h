@@ -1,23 +1,19 @@
 #pragma once
-#include "trading/BrokerInterface.h"
-#include "trading/adapter/BrokerEnumMap.h"
-#include "trading/brokers/BrokerHttp.h"
+// Shoonya's API (https://shoonya.com/api-documentation), on the Noren platform. One signs in on
+// Shoonya's own page and brings the code it ends with; the session lasts 24 hours. It answers only
+// the internet address registered with the client ID.
+
+#include "trading/brokers/NorenBroker.h"
 
 namespace fincept::trading {
 
-// Credential packing:
-//   ApiKey    = uid (User ID)
-//   ApiSecret = api_secret (used only to build SHA256 appkey, never sent raw)
-//   AuthCode  = "vendor_code:::totp"  (vendor code + 6-digit TOTP)
-//
-// All requests: application/x-www-form-urlencoded
-// Body: jData=<JSON>&jKey=<susertoken>  (login: jData=<JSON> only)
-
-class ShoonyaBroker : public IBroker {
+class ShoonyaBroker : public NorenBroker {
   public:
+    ShoonyaBroker();
+
     BrokerId id() const override { return BrokerId::Shoonya; }
     const char* name() const override { return "Shoonya"; }
-    const char* base_url() const override { return "https://api.shoonya.com/NorenWClientTP"; }
+    const char* base_url() const override { return "https://api.shoonya.com/NorenWClientAPI"; }
     const char* ws_adapter_name() const override { return "shoonya"; }
 
     BrokerProfile profile() const override {
@@ -28,62 +24,41 @@ class ShoonyaBroker : public IBroker {
             .currency = "INR",
             .credential_fields =
                 {
-                    {CredentialField::ApiKey, "USER ID", "Enter User ID...", false},
-                    {CredentialField::ApiSecret, "API SECRET", "Enter API Secret...", true},
-                    {CredentialField::AuthCode, "VENDOR:::TOTP", "vendor_code:::6-digit TOTP", false},
+                    {CredentialField::ApiKey, "CLIENT ID", "On shoonya.com under your profile, API Key Generation",
+                     false},
+                    {CredentialField::ApiSecret, "SECRET CODE", "Shown next to the client ID", true},
+                    {CredentialField::AuthCode, "LOGIN CODE",
+                     "Sign in at api.shoonya.com/OAuthlogin/authorize/oauth?client_id=<client ID>, paste the address "
+                     "you end at",
+                     false},
                 },
-            .exchanges = {"NSE", "BSE", "NFO", "BFO", "MCX", "CDS", "NCDEX"},
+            .exchanges = {"NSE", "BSE", "NFO", "BFO", "MCX", "CDS"},
             .product_types =
                 {
-                    {"Intraday (I)", ProductType::Intraday},
-                    {"Delivery (C)", ProductType::Delivery},
-                    {"Margin (M)", ProductType::Margin},
+                    {"Intraday (MIS)", ProductType::Intraday},
+                    {"Delivery (CNC)", ProductType::Delivery},
+                    {"Margin (NRML)", ProductType::Margin},
                 },
             .supports_intraday = true,
             .supports_bracket_order = false,
             .supports_cover_order = false,
+            .validities = {"DAY", "IOC"},
+            .after_market_orders = true,
+            .trigger_orders = true,
+            .market_orders_as_limit = true,
             .has_native_paper = false,
             .default_paper_balance = 1000000.0,
-            .default_watchlist = {"HDFCBANK", "ICICIBANK", "SBIN", "TCS", "INFY", "RELIANCE", "TATAMOTORS",
-                                  "BAJFINANCE", "HINDUNILVR", "ITC"},
+            .default_watchlist = {"HDFCBANK", "ICICIBANK", "SBIN", "TCS", "INFY", "RELIANCE", "LT", "BAJFINANCE",
+                                  "HINDUNILVR", "ITC"},
             .default_symbol = "RELIANCE",
             .default_exchange = "NSE",
-            .brokerage_info = "Zero brokerage",
+            .brokerage_info = "₹5/order or 0.03%, delivery free",
         };
     }
 
+    // `auth_code`: the code, or the whole address the login page ends at
     TokenExchangeResponse exchange_token(const QString& api_key, const QString& api_secret,
                                          const QString& auth_code) override;
-    OrderPlaceResponse place_order(const BrokerCredentials& creds, const UnifiedOrder& order) override;
-    ApiResponse<QJsonObject> modify_order(const BrokerCredentials& creds, const QString& order_id,
-                                          const QJsonObject& mods) override;
-    ApiResponse<QJsonObject> cancel_order(const BrokerCredentials& creds, const QString& order_id) override;
-    ApiResponse<QVector<BrokerOrderInfo>> get_orders(const BrokerCredentials& creds) override;
-    ApiResponse<QJsonObject> get_trade_book(const BrokerCredentials& creds) override;
-    ApiResponse<QVector<BrokerPosition>> get_positions(const BrokerCredentials& creds) override;
-    ApiResponse<QVector<BrokerHolding>> get_holdings(const BrokerCredentials& creds) override;
-    ApiResponse<BrokerFunds> get_funds(const BrokerCredentials& creds) override;
-    ApiResponse<QVector<BrokerQuote>> get_quotes(const BrokerCredentials& creds,
-                                                 const QVector<QString>& symbols) override;
-    ApiResponse<QVector<BrokerCandle>> get_history(const BrokerCredentials& creds, const QString& symbol,
-                                                   const QString& resolution, const QString& from_date,
-                                                   const QString& to_date) override;
-
-    static bool is_token_expired(const BrokerHttpResponse& resp);
-    static QString checked_error(const BrokerHttpResponse& resp, const QString& fallback);
-
-  protected:
-    // Shoonya uses no auth header — token is passed as jKey form field
-    QMap<QString, QString> auth_headers(const BrokerCredentials& creds) const override;
-
-  private:
-    static const BrokerEnumMap<QString>& sh_enum_map();
-    static QString sh_status(const QString& s);
-
-    // Build form body: jData=<json>&jKey=<token>
-    static QByteArray make_body(const QJsonObject& jdata, const QString& token);
-    // Build form body for login (no jKey)
-    static QByteArray make_login_body(const QJsonObject& jdata);
 };
 
 } // namespace fincept::trading

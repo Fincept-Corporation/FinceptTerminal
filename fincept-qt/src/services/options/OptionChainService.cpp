@@ -2,13 +2,15 @@
 
 #include "core/logging/Logger.h"
 #include "core/market/MarketHours.h"
+#include "core/market/MarketSessions.h"
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
 #include "datahub/TopicPolicy.h"
 #include "python/PythonRunner.h"
 #include "services/databento/DatabentoService.h"
-#include "services/options/OptionPricing.h"
+#include "services/options/ChainMath.h"
 #include "storage/repositories/IvHistoryRepository.h"
+#include "storage/repositories/OISnapshotsRepository.h"
 #include "storage/repositories/SettingsRepository.h"
 #include "trading/AccountDataStream.h"
 #include "trading/AccountManager.h"
@@ -16,20 +18,27 @@
 #include "trading/BrokerRegistry.h"
 #include "trading/DataStreamManager.h"
 #include "trading/brokers/BrokerHttp.h"
+#include "trading/brokers/fyers/FyersBroker.h"
 #include "trading/instruments/InstrumentService.h"
+#include "ui/formatting/DateFormat.h"
 
 #include <QDate>
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QMap>
 #include <QMetaObject>
 #include <QPointer>
+#include <QSet>
+#include <QUrl>
 #include <QtConcurrent/QtConcurrent>
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
+#include <optional>
+#include <utility>
 
 namespace fincept::services::options {
 
@@ -43,29 +52,34 @@ using fincept::trading::InstrumentType;
 
 namespace {
 
-constexpr int kMaxRequestsPerSec = 5;       // chain refresh cap (REST batch heavy)
-constexpr int kChainTtlMs = 300'000;        // 5 min — chain freshness window
-constexpr int kChainMinIntervalMs = 60'000; // 1 min floor between consecutive refreshes per topic
-constexpr int kChainCoalesceMs = 250;       // collapse rapid republishes (e.g. WS Phase 3)
-constexpr int kChainTimeoutMs = 30'000;
+constexpr int kMaxRequestsPerSec = 5;        // chain refresh cap (REST batch heavy)
+constexpr int kOcsPollMs = 10'000;           // a chain on screen in trading hours is fetched this often
+constexpr int kOcsMinIntervalMs = 5'000;     // floor between two fetches of one chain
+constexpr int kOcsTimeoutMs = 90'000;        // a broker asked contract by contract honestly needs this long
+constexpr int kOcsClosedPollMs = 1'800'000;  // at most, while the market is closed
+constexpr int kOcsDatabentoPollMs = 300'000; // daily closes, billed per request
+constexpr int kChainCoalesceMs = 250;        // collapse rapid republishes
+
+constexpr int kOcsTermPollMs = 60'000; // volatility by expiry
+constexpr int kOcsTermExpiries = 10;
 
 constexpr int kAtmIvTtlMs = 5'000;
 constexpr int kAtmIvMinIntervalMs = 3'000;
 
-// WS-first streaming: a chain is considered "live" while a tick arrived within
-// kWsStaleMs; past that the REST poll resumes as the fallback. The WS feed
-// covers ATM ± kWsWindowStrikes strikes per side (≈31 strikes ≈ 62 option legs).
-constexpr int kWsStaleMs = 12'000;
-constexpr int kWsWindowStrikes = 15;
+// Live feed: ATM ± kOcsLiveStrikes strikes per side (≈31 strikes ≈ 62 option legs).
+constexpr int kOcsLiveStrikes = 15;
+constexpr int kOcsLivePublishMs = 2'000; // the chain is recomputed from its ticks this often
+constexpr int kOcsLiveGapMs = 12'000;    // no tick for this long: fetch again
+constexpr int kOcsLiveResyncMs = 60'000; // the strikes that are not streamed
 
 const QString kChainPrefix = QStringLiteral("option:chain:");
 const QString kTickPrefix = QStringLiteral("option:tick:");
 const QString kAtmIvPrefix = QStringLiteral("option:atm_iv:");
+const QString kOcsTermPrefix = QStringLiteral("option:term:");
 const QString kPcrPrefix = QStringLiteral("fno:pcr:");
 const QString kMaxPainPrefix = QStringLiteral("fno:max_pain:");
 
-constexpr int kIvPersistMinGapMs = 60'000;     // iv_history_daily upsert floor, per underlying
-constexpr int kGreeksThrottleMs = 500;         // per-strike Greeks recompute floor
+constexpr int kIvPersistMinGapMs = 60'000;     // IV history upsert floor, per chain
 constexpr int kPerLegTickCoalesceMs = 100;     // option:tick coalesce window
 constexpr double kDefaultRiskFreeRate = 0.067; // RBI 91-day T-bill ballpark
 constexpr double kUSRiskFreeRate = 0.043;      // US 3-month T-bill ballpark
@@ -73,15 +87,76 @@ constexpr double kUSRiskFreeRate = 0.043;      // US 3-month T-bill ballpark
 const QString kDatabentoBrokerId = QStringLiteral("databento");
 const QString kDatabentoScript = QStringLiteral("databento_fno_chain.py");
 
-QString cache_key(const QString& broker, const QString& underlying) {
-    return broker + "|" + underlying;
+/// The broker account whose keys fetch the chain: the active one, else the first.
+/// Via AccountManager (keys are account.{uuid}.*), not IBroker::load_credentials
+/// (which looks for broker.{id}.*).
+BrokerCredentials ocs_credentials(const QString& broker_id) {
+    auto& manager = fincept::trading::AccountManager::instance();
+    const auto accounts = manager.list_accounts(broker_id);
+    BrokerCredentials creds;
+    for (const auto& acct : accounts) {
+        if (acct.is_active) {
+            creds = manager.load_credentials(acct.account_id);
+            break;
+        }
+    }
+    if (creds.access_token.isEmpty() && !accounts.isEmpty())
+        creds = manager.load_credentials(accounts.first().account_id);
+    return creds;
 }
 
-// Canonical per-leg routing key: strike (2dp) + side. Format-independent so the
-// REST chain and the live WS feed agree regardless of how each spells the option
-// symbol (options-chain-v3 vs the HSM brsymbol differ — e.g. "...CE" vs "...C").
-QString opt_leg_key(double strike, bool is_call) {
-    return QString::number(strike, 'f', 2) + (is_call ? QLatin1Char('C') : QLatin1Char('P'));
+UnderlyingKind ocs_underlying_kind(const QString& broker_id, const QString& underlying) {
+    return OptionChainService::underlying_symbol(broker_id, underlying).contains(QLatin1String("_INDEX:"))
+               ? UnderlyingKind::Index
+               : UnderlyingKind::Stock;
+}
+
+/// The segment whose `underlying` options are shown: NSE's, or BSE's for what only BSE lists.
+QString ocs_exchange(const QString& broker_id, const QString& underlying) {
+    const QString nse = QStringLiteral("NFO"), bse = QStringLiteral("BFO");
+    const auto& lists = InstrumentService::instance();
+    return lists.list_expiries(broker_id, underlying, nse).isEmpty() &&
+                   !lists.list_expiries(broker_id, underlying, bse).isEmpty()
+               ? bse
+               : nse;
+}
+
+const core::market::Venue* ocs_nse() {
+    return core::market::venue_by_code(QStringLiteral("NSE"));
+}
+
+/// The time quotes an Indian broker sent at `now_ms` are from: that moment while NSE
+/// trades, else the end of its last session.
+qint64 ocs_india_quote_time(qint64 now_ms) {
+    const auto* nse = ocs_nse();
+    if (!nse || core::market::nse_fo_market_open())
+        return now_ms;
+    const QDateTime now = QDateTime::fromMSecsSinceEpoch(now_ms, QTimeZone::UTC);
+    QDate day = now.toTimeZone(india_time_zone()).date();
+    for (int i = 0; i < 21; ++i, day = day.addDays(-1)) {
+        const QDateTime close = core::market::session_close_utc(*nse, day);
+        if (close.isValid() && close <= now)
+            return close.toMSecsSinceEpoch();
+    }
+    return now_ms;
+}
+
+/// Milliseconds until NSE opens; 0 when the calendar does not say.
+qint64 ocs_ms_to_open() {
+    const auto* nse = ocs_nse();
+    if (!nse)
+        return 0;
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    QDateTime at = now;
+    for (int i = 0; i < 8; ++i) { // closed -> pre-open -> open, over a weekend
+        const auto st = core::market::session_status(*nse, at);
+        if (!st.next_change_utc.isValid() || st.next_change_utc <= at)
+            return 0;
+        if (st.next_state == core::market::SessionState::Open)
+            return std::max<qint64>(0, now.msecsTo(st.next_change_utc));
+        at = st.next_change_utc;
+    }
+    return 0;
 }
 
 // A script payload reports failure with `error: true` or a non-empty `error` string
@@ -105,50 +180,6 @@ bool opt_chain_json_error(const QJsonObject& j, QString& msg) {
     return true;
 }
 
-// Parse a Fyers F&O brsymbol (e.g. "NIFTY09JUN26C22650") into strike + call/put.
-// The strike is the trailing digit run; the char immediately before it is C/P.
-bool parse_fyers_opt_symbol(const QString& sym, double& strike, bool& is_call) {
-    int i = int(sym.size()) - 1;
-    while (i >= 0 && sym.at(i).isDigit())
-        --i;
-    if (i < 0 || i == int(sym.size()) - 1)
-        return false; // no trailing strike digits
-    const QChar cp = sym.at(i);
-    if (cp != QLatin1Char('C') && cp != QLatin1Char('P'))
-        return false;
-    bool ok = false;
-    strike = QStringView(sym).mid(i + 1).toDouble(&ok);
-    is_call = (cp == QLatin1Char('C'));
-    return ok;
-}
-
-constexpr double kChainLegMinT = 1.0 / 365.0; // one calendar day — expiry-day legs
-constexpr double kChainLegMaxIv = 5.0;        // 500%: past this a solve is noise, not a vol
-
-struct ChainLegGreeks {
-    double iv = 0;       // decimal
-    OptionGreeks greeks; // greeks.valid == false → no usable IV for this leg
-};
-
-/// IV from the leg's market price, then BSM Greeks at that IV (OptionGreeks units:
-/// theta per calendar day, vega per 1.00 σ, rho per 1.00 r). A leg is invalid when
-/// its price, spot or strike is not positive, the price is outside the no-arbitrage
-/// bounds, or the IV is not in (0, 500%] — an IV of exactly 0 (a price with no time
-/// value left) has degenerate Greeks (gamma = 0/0).
-ChainLegGreeks chain_leg_greeks(double S, double K, double t, double r, double q, bool is_call, double price) {
-    ChainLegGreeks out;
-    t = std::max(t, kChainLegMinT);
-    if (!(price > 0) || !(S > 0) || !(K > 0))
-        return out;
-    const pricing::ImpliedVol iv = pricing::bsm_implied_vol(price, S, K, t, r, q, is_call);
-    if (iv.status != pricing::IvStatus::Ok || !(iv.sigma > 0) || iv.sigma > kChainLegMaxIv)
-        return out;
-    const pricing::BsmGreeks g = pricing::bsm_greeks(is_call, S, K, t, r, iv.sigma, q);
-    out.iv = iv.sigma;
-    out.greeks = {g.delta, g.gamma, g.theta, g.vega, g.rho, true};
-    return out;
-}
-
 } // namespace
 
 OptionChainService& OptionChainService::instance() {
@@ -156,7 +187,14 @@ OptionChainService& OptionChainService::instance() {
     return s;
 }
 
-OptionChainService::OptionChainService() = default;
+OptionChainService::OptionChainService() {
+    live_timer_.setInterval(kOcsLivePublishMs);
+    connect(&live_timer_, &QTimer::timeout, this, &OptionChainService::publish_live_feeds);
+}
+
+ExpiryVenue OptionChainService::expiry_venue(const QString& broker_id) {
+    return broker_id == kDatabentoBrokerId ? ExpiryVenue::US : ExpiryVenue::India;
+}
 
 void OptionChainService::ensure_registered_with_hub() {
     if (hub_registered_)
@@ -165,12 +203,19 @@ void OptionChainService::ensure_registered_with_hub() {
     hub.register_producer(this);
 
     fincept::datahub::TopicPolicy chain_pol;
-    chain_pol.ttl_ms = kChainTtlMs;
-    chain_pol.min_interval_ms = kChainMinIntervalMs;
+    chain_pol.ttl_ms = kOcsPollMs; // each publish says how long it really stays good
+    chain_pol.min_interval_ms = kOcsMinIntervalMs;
     chain_pol.coalesce_within_ms = kChainCoalesceMs;
-    chain_pol.refresh_timeout_ms = kChainTimeoutMs;
+    chain_pol.refresh_timeout_ms = kOcsTimeoutMs;
     chain_pol.pause_when_inactive = true; // chain ticks are heavy; pause when window inactive
     hub.set_policy_pattern(QStringLiteral("option:chain:*"), chain_pol);
+
+    fincept::datahub::TopicPolicy term_pol;
+    term_pol.ttl_ms = kOcsTermPollMs;
+    term_pol.min_interval_ms = kOcsTermPollMs / 2;
+    term_pol.refresh_timeout_ms = kOcsTimeoutMs;
+    term_pol.pause_when_inactive = true;
+    hub.set_policy_pattern(kOcsTermPrefix + QLatin1Char('*'), term_pol);
 
     // ATM IV is push-only — it's republished as a side effect of every chain
     // Greeks enrichment. The TTL/min_interval are advisory for stale-warn UI.
@@ -187,22 +232,25 @@ void OptionChainService::ensure_registered_with_hub() {
     hub.set_policy_pattern(QStringLiteral("fno:pcr:*"), derived_pol);
     hub.set_policy_pattern(QStringLiteral("fno:max_pain:*"), derived_pol);
 
-    // Per-leg ticks — push-only fan-out during chain refresh. Phase 3 source
-    // is the chain producer; broker-WS-driven publishes will replace it
-    // without changing subscribers.
+    // Per-leg ticks — push-only: with every snapshot, and with every live tick.
     fincept::datahub::TopicPolicy tick_pol;
     tick_pol.push_only = true;
     tick_pol.coalesce_within_ms = kPerLegTickCoalesceMs;
     hub.set_policy_pattern(QStringLiteral("option:tick:*"), tick_pol);
 
+    // The last panel showing a chain went away: stop streaming it.
+    connect(&hub, &fincept::datahub::DataHub::topic_idle, this, &OptionChainService::stop_live_feed);
+
     hub_registered_ = true;
     LOG_DEBUG("OptionChain",
-              "Registered with DataHub (option:chain:*, option:tick:*, option:atm_iv:*, fno:pcr:*, fno:max_pain:*)");
+              "Registered with DataHub (option:chain:*, option:term:*, option:tick:*, option:atm_iv:*, fno:pcr:*, "
+              "fno:max_pain:*)");
 }
 
 QStringList OptionChainService::topic_patterns() const {
     return {
         QStringLiteral("option:chain:*"),
+        QStringLiteral("option:term:*"),
         QStringLiteral("option:atm_iv:*"),
     };
 }
@@ -222,36 +270,12 @@ void OptionChainService::refresh(const QStringList& topics) {
                 fincept::datahub::DataHub::instance().publish_error(topic, "malformed topic");
                 continue;
             }
-            // WS-first: while a fresh native WebSocket feed drives this chain,
-            // stand the REST poll down. on_ws_quote keeps last_chain_ current,
-            // so re-publishing it clears in_flight + warms the TTL (the hub
-            // scheduler won't re-poll for another TTL window) without a broker
-            // round-trip. PCR / max-pain are recomputed from the live OI.
-            if (ws_feed_fresh(topic) &&
-                chain_topic(last_chain_.broker_id, last_chain_.underlying, last_chain_.expiry) == topic) {
-                double tce = 0, tpe = 0;
-                last_chain_.pcr = compute_pcr(last_chain_.rows, tce, tpe);
-                last_chain_.total_ce_oi = tce;
-                last_chain_.total_pe_oi = tpe;
-                last_chain_.max_pain = compute_max_pain(last_chain_.rows);
-                // The quotes in last_chain_ are live (WS-patched), so stamp the snapshot
-                // with "now". Left at the original REST time, OISnapshotter (which
-                // buckets samples by chain.timestamp_ms) kept overwriting one stale
-                // minute, and the header's freshness label read STALE on a live feed.
-                last_chain_.timestamp_ms = QDateTime::currentMSecsSinceEpoch();
-                auto& hub = fincept::datahub::DataHub::instance();
-                hub.publish(topic, QVariant::fromValue(last_chain_));
-                hub.publish(kPcrPrefix + broker + ":" + underlying + ":" + expiry,
-                            QVariant::fromValue(last_chain_.pcr));
-                hub.publish(kMaxPainPrefix + broker + ":" + underlying + ":" + expiry,
-                            QVariant::fromValue(last_chain_.max_pain));
-                // Signal consumers (Builder / OI / Screener) were only ever told about
-                // REST assemblies, so on a WS-driven chain their LTP/P&L froze.
-                emit chain_published(last_chain_);
-                continue;
-            }
             in_flight_[topic] = true;
             refresh_chain(broker, underlying, expiry);
+        } else if (topic.startsWith(kOcsTermPrefix)) {
+            in_flight_[topic] = true;
+            const QString series = topic.mid(kOcsTermPrefix.size());
+            refresh_term(topic, series.section(QLatin1Char(':'), 0, 0), series.section(QLatin1Char(':'), 1));
         } else if (topic.startsWith(kAtmIvPrefix)) {
             // ATM IV is push-only — derived from the chain's ATM CE/PE IV when
             // Greeks enrichment runs on a refresh. The hub policy marks it
@@ -267,16 +291,37 @@ QString OptionChainService::chain_topic(const QString& broker_id, const QString&
     return kChainPrefix + broker_id + ":" + underlying + ":" + expiry;
 }
 
-QStringList OptionChainService::list_underlyings(const QString& broker_id) const {
+QString OptionChainService::term_topic(const QString& broker_id, const QString& underlying) {
+    return kOcsTermPrefix + broker_id + QLatin1Char(':') + underlying;
+}
+
+QStringList OptionChainService::list_underlyings(const QString& broker_id, bool with_bse) const {
     if (broker_id == kDatabentoBrokerId)
         return databento_underlyings();
-    return InstrumentService::instance().list_underlyings(broker_id, QStringLiteral("NFO"));
+    QStringList names = InstrumentService::instance().list_underlyings(broker_id, QStringLiteral("NFO"));
+    if (with_bse) {
+        names += InstrumentService::instance().list_underlyings(broker_id, QStringLiteral("BFO"));
+        names.removeDuplicates();
+        names.sort();
+    }
+    return names;
+}
+
+QString OptionChainService::underlying_symbol(const QString& broker_id, const QString& underlying) {
+    static const QSet<QString> kNseIndices = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"};
+    static const QSet<QString> kBseIndices = {"SENSEX", "BANKEX", "SENSEX50"};
+    if (kBseIndices.contains(underlying))
+        return QStringLiteral("BSE_INDEX:") + underlying;
+    const bool is_index = kNseIndices.contains(underlying) ||
+                          InstrumentService::instance().find(underlying, QStringLiteral("NSE_INDEX"), broker_id);
+    return (is_index ? QStringLiteral("NSE_INDEX:") : QStringLiteral("NSE:")) + underlying;
 }
 
 QStringList OptionChainService::list_expiries(const QString& broker_id, const QString& underlying) const {
     if (broker_id == kDatabentoBrokerId)
-        return databento_expiry_cache_.value(underlying);
-    return InstrumentService::instance().list_expiries(broker_id, underlying, QStringLiteral("NFO"));
+        return databento_expiry_day_ == QDate::currentDate() ? databento_expiry_cache_.value(underlying)
+                                                             : QStringList{};
+    return InstrumentService::instance().list_expiries(broker_id, underlying, ocs_exchange(broker_id, underlying));
 }
 
 QStringList OptionChainService::databento_underlyings() {
@@ -290,6 +335,10 @@ QStringList OptionChainService::databento_underlyings() {
 }
 
 void OptionChainService::list_databento_expiries(const QString& underlying, std::function<void(QStringList)> callback) {
+    if (databento_expiry_day_ != QDate::currentDate()) {
+        databento_expiry_cache_.clear();
+        databento_expiry_day_ = QDate::currentDate();
+    }
     if (databento_expiry_cache_.contains(underlying)) {
         callback(databento_expiry_cache_.value(underlying));
         return;
@@ -348,12 +397,11 @@ bool OptionChainService::parse_chain_topic(const QString& topic, QString& broker
     return !broker.isEmpty() && !underlying.isEmpty() && !expiry.isEmpty();
 }
 
-double OptionChainService::resolve_spot(const QString& broker_id, const QString& underlying) {
-    const QString key = cache_key(broker_id, underlying);
-    auto it = spot_cache_.find(key);
-    if (it != spot_cache_.end())
-        return *it;
-    return 0.0; // populated during refresh_chain when underlying quote is fetched
+void OptionChainService::fail_chain(const QString& topic, const QString& reason) {
+    LOG_TRANSITION("OptionChain", topic, 1, LogLevel::Warn,
+                   logf("Option chain not available", {{"topic", topic}, {"error", reason}}));
+    fincept::datahub::DataHub::instance().publish_error(topic, reason);
+    emit chain_failed(topic, reason);
 }
 
 void OptionChainService::refresh_chain(const QString& broker_id, const QString& underlying, const QString& expiry) {
@@ -370,203 +418,227 @@ void OptionChainService::refresh_chain(const QString& broker_id, const QString& 
     LOG_DEBUG("OptionChain", QString("refresh_chain: broker='%1' underlying='%2' expiry='%3' topic='%4'")
                                  .arg(broker_id, underlying, expiry, topic));
 
-    auto& reg = BrokerRegistry::instance();
-    IBroker* broker = reg.get(broker_id);
+    IBroker* broker = BrokerRegistry::instance().get(broker_id);
     if (!broker) {
-        LOG_ERROR("OptionChain", logf("Option chain refresh failed, broker not registered",
-                                      {{"broker", broker_id}, {"topic", topic}}));
         in_flight_.remove(topic);
-        fincept::datahub::DataHub::instance().publish_error(topic, "broker not registered: " + broker_id);
+        fail_chain(topic, tr("%1 is not a broker this terminal knows.").arg(broker_id));
         return;
     }
 
-    QVector<Instrument> instruments =
-        InstrumentService::instance().find_options_for_underlying(broker_id, underlying, expiry, "NFO");
-    LOG_DEBUG("OptionChain",
-              QString("refresh_chain: find_options_for_underlying → %1 instruments").arg(instruments.size()));
+    const QString exchange = ocs_exchange(broker_id, underlying);
+    const QVector<Instrument> instruments =
+        InstrumentService::instance().find_options_for_underlying(broker_id, underlying, expiry, exchange);
     if (instruments.isEmpty()) {
         in_flight_.remove(topic);
-        fincept::datahub::DataHub::instance().publish_error(topic,
-                                                            "no instruments cached for " + underlying + " / " + expiry);
+        fail_chain(topic,
+                   tr("The contract list of %1 has no %2 options expiring %3.").arg(broker_id, underlying, expiry));
         return;
     }
 
-    // Build the symbol list for batched get_quotes. Underlying spot quote is
-    // appended last so we can pull it out by index.
+    // One batched request: every option of the expiry, its future (a stand-in for the
+    // underlying) and the underlying itself. Each quote comes back under the string it was
+    // asked by, so that string is the key.
+    const auto quote_key = [](const Instrument& i) { return i.brexchange + QLatin1Char(':') + i.brsymbol; };
     QStringList quote_syms;
-    for (const auto& inst : instruments) {
-        if (inst.instrument_type == InstrumentType::CE || inst.instrument_type == InstrumentType::PE)
-            quote_syms.append(inst.brexchange + ":" + inst.brsymbol);
-    }
-    // Nearest FUT as spot price fallback — works across all brokers since
-    // it uses brexchange:brsymbol (the broker's native symbol format).
     QString fut_sym;
+    int contracts = 0;
     for (const auto& inst : instruments) {
-        if (inst.instrument_type == InstrumentType::FUT) {
-            fut_sym = inst.brexchange + ":" + inst.brsymbol;
+        if (inst.instrument_type == InstrumentType::CE || inst.instrument_type == InstrumentType::PE) {
+            quote_syms.append(quote_key(inst));
+            ++contracts;
+        } else if (inst.instrument_type == InstrumentType::FUT && fut_sym.isEmpty()) {
+            fut_sym = quote_key(inst);
             quote_syms.append(fut_sym);
-            break;
         }
     }
-    // Underlying spot — index symbols use NSE_INDEX exchange (Zerodha) or
-    // appropriate per-broker mapping. Phase 1 assumes NSE for stocks and
-    // NSE_INDEX for the four indices. Brokers that use different index
-    // formats (e.g. Fyers: NSE:NIFTY50-INDEX) will miss this and fall
-    // back to the FUT price above.
-    static const QSet<QString> kIndexNames = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"};
-    const bool is_index = kIndexNames.contains(underlying);
-    const QString underlying_sym = is_index ? "NSE_INDEX:" + underlying : "NSE:" + underlying;
+    const QString underlying_sym = underlying_symbol(broker_id, underlying);
     quote_syms.append(underlying_sym);
 
-    // Load credentials via AccountManager (keys are account.{uuid}.*),
-    // not IBroker::load_credentials (which looks for broker.{id}.*).
-    BrokerCredentials creds;
-    auto accounts = fincept::trading::AccountManager::instance().list_accounts(broker_id);
-    for (const auto& acct : accounts) {
-        if (acct.is_active) {
-            creds = fincept::trading::AccountManager::instance().load_credentials(acct.account_id);
-            break;
-        }
-    }
-    if (creds.access_token.isEmpty() && !accounts.isEmpty())
-        creds = fincept::trading::AccountManager::instance().load_credentials(accounts.first().account_id);
-
+    const BrokerCredentials creds = ocs_credentials(broker_id);
     QPointer<OptionChainService> self = this;
-    (void)QtConcurrent::run([self, broker, creds, quote_syms, instruments, broker_id, underlying, expiry, topic,
-                             underlying_sym, fut_sym]() {
-        // Run on worker thread — broker REST calls block (BrokerHttp uses
-        // QEventLoop internally per the broker_http_blocking memory).
+    (void)QtConcurrent::run([self, broker, creds, quote_syms, quote_key, instruments, contracts, broker_id, underlying,
+                             expiry, exchange, topic, underlying_sym, fut_sym]() {
+        // Worker thread — broker REST calls block (BrokerHttp uses a QEventLoop internally).
+        QElapsedTimer took;
+        took.start();
         auto resp = broker->get_quotes(creds, QVector<QString>(quote_syms.begin(), quote_syms.end()));
+        const qint64 fetch_ms = took.elapsed();
         if (!self)
             return;
         QMetaObject::invokeMethod(
             self.data(),
-            [self, resp, instruments, broker_id, underlying, expiry, topic, underlying_sym, fut_sym]() {
+            [self, resp, fetch_ms, quote_key, instruments, contracts, broker_id, underlying, expiry, exchange, topic,
+             underlying_sym, fut_sym]() {
                 if (!self)
                     return;
                 self->in_flight_.remove(topic);
-
                 if (!resp.success || !resp.data.has_value()) {
-                    LOG_TRANSITION("OptionChain", topic, 1, LogLevel::Warn,
-                                   logf("Option chain quotes failed", {{"topic", topic}, {"error", resp.error}}));
-                    fincept::datahub::DataHub::instance().publish_error(topic, resp.error);
-                    emit self->chain_failed(topic, resp.error);
+                    self->fail_chain(topic,
+                                     resp.error.isEmpty() ? tr("%1 sent no quotes.").arg(broker_id) : resp.error);
                     return;
                 }
 
-                LOG_TRANSITION("OptionChain", topic, 0, LogLevel::Info,
-                               logf("Option chain quotes recovered", {{"topic", topic}}));
-                LOG_DEBUG("OptionChain",
-                          QString("get_quotes returned %1 quotes for %2").arg(resp.data->size()).arg(topic));
-
-                // Build a quick lookup from "EXCH:brsymbol" → BrokerQuote.
                 QHash<QString, BrokerQuote> by_sym;
                 by_sym.reserve(resp.data->size());
-                for (const auto& q : *resp.data) {
+                for (const auto& q : *resp.data)
                     by_sym.insert(q.symbol, q);
-                }
-
-                // Pull underlying spot (+ day change) — index symbol first, FUT fallback
-                double spot = 0, spot_chg = 0, spot_chg_pct = 0;
-                if (auto it = by_sym.find(underlying_sym); it != by_sym.end()) {
-                    spot = it->ltp;
-                    spot_chg = it->change;
-                    spot_chg_pct = it->change_pct;
-                }
-                if (spot <= 0 && !fut_sym.isEmpty()) {
-                    if (auto it = by_sym.find(fut_sym); it != by_sym.end()) {
-                        spot = it->ltp;
-                        spot_chg = it->change;
-                        spot_chg_pct = it->change_pct;
-                    }
-                }
-                LOG_DEBUG("OptionChain",
-                          QString("spot=%1 (underlying_sym='%2', fut_sym='%3')").arg(spot).arg(underlying_sym, fut_sym));
-                if (spot > 0)
-                    self->spot_cache_.insert(cache_key(broker_id, underlying), spot);
-
-                // Group CE/PE by strike
-                struct Pair {
-                    Instrument ce;
-                    Instrument pe;
-                    bool has_ce = false, has_pe = false;
-                };
-                QMap<double, Pair> by_strike;
-                for (const auto& inst : instruments) {
-                    if (inst.instrument_type == InstrumentType::CE) {
-                        by_strike[inst.strike].ce = inst;
-                        by_strike[inst.strike].has_ce = true;
-                    } else if (inst.instrument_type == InstrumentType::PE) {
-                        by_strike[inst.strike].pe = inst;
-                        by_strike[inst.strike].has_pe = true;
-                    }
-                }
 
                 OptionChain chain;
                 chain.broker_id = broker_id;
                 chain.underlying = underlying;
                 chain.expiry = expiry;
-                chain.spot = spot;
-                chain.spot_change = spot_chg;
-                chain.spot_change_pct = spot_chg_pct;
-                chain.kind = (underlying == "NIFTY" || underlying == "BANKNIFTY" || underlying == "FINNIFTY" ||
-                              underlying == "MIDCPNIFTY")
-                                 ? UnderlyingKind::Index
-                                 : UnderlyingKind::Stock;
-                chain.timestamp_ms = QDateTime::currentMSecsSinceEpoch();
-                chain.rows.reserve(by_strike.size());
+                chain.exchange = exchange;
+                chain.kind = ocs_underlying_kind(broker_id, underlying);
+                chain.timestamp_ms = ocs_india_quote_time(QDateTime::currentMSecsSinceEpoch());
 
-                for (auto sit = by_strike.constBegin(); sit != by_strike.constEnd(); ++sit) {
-                    OptionChainRow row;
-                    row.strike = sit.key();
-                    if (sit->has_ce) {
-                        row.ce_token = sit->ce.instrument_token;
-                        row.ce_symbol = sit->ce.symbol;
-                        row.lot_size = sit->ce.lot_size;
-                        const QString k = sit->ce.brexchange + ":" + sit->ce.brsymbol;
-                        if (auto qit = by_sym.find(k); qit != by_sym.end())
-                            row.ce_quote = *qit;
-                    }
-                    if (sit->has_pe) {
-                        row.pe_token = sit->pe.instrument_token;
-                        row.pe_symbol = sit->pe.symbol;
-                        if (row.lot_size == 0)
-                            row.lot_size = sit->pe.lot_size;
-                        const QString k = sit->pe.brexchange + ":" + sit->pe.brsymbol;
-                        if (auto qit = by_sym.find(k); qit != by_sym.end())
-                            row.pe_quote = *qit;
-                    }
-                    chain.rows.append(row);
+                const BrokerQuote spot = by_sym.value(underlying_sym);
+                const BrokerQuote future = fut_sym.isEmpty() ? BrokerQuote{} : by_sym.value(fut_sym);
+                if (spot.ltp > 0) {
+                    chain.spot = spot.ltp;
+                    chain.spot_change = spot.change;
+                    chain.spot_change_pct = spot.change_pct;
+                } else if (const auto years =
+                               option_years_left(expiry, ExpiryVenue::India,
+                                                 QDateTime::fromMSecsSinceEpoch(chain.timestamp_ms, QTimeZone::UTC));
+                           future.ltp > 0 && years) {
+                    // The future of the same expiry is above the spot by the financing cost.
+                    chain.spot = future.ltp * std::exp(-self->risk_free_rate() * *years);
+                    chain.note = tr("%1 gave no price for %2 itself. The level shown is implied by its %3 future.")
+                                     .arg(broker_id, underlying, expiry);
+                } else {
+                    chain.note = tr("%1 gave no price for %2 itself, so the at-the-money strike, implied volatility "
+                                    "and Greeks cannot be computed.")
+                                     .arg(broker_id, underlying);
                 }
 
-                chain.atm_strike = compute_atm(chain.rows, spot);
-                chain.pcr = compute_pcr(chain.rows, chain.total_ce_oi, chain.total_pe_oi);
-                chain.max_pain = compute_max_pain(chain.rows);
-                for (auto& row : chain.rows)
-                    row.is_atm = (std::abs(row.strike - chain.atm_strike) < 1e-6);
+                QMap<double, OptionChainRow> by_strike;
+                for (const auto& inst : instruments) {
+                    const bool is_call = inst.instrument_type == InstrumentType::CE;
+                    if (!is_call && inst.instrument_type != InstrumentType::PE)
+                        continue;
+                    OptionChainRow& row = by_strike[inst.strike];
+                    row.strike = inst.strike;
+                    if (row.lot_size == 0)
+                        row.lot_size = inst.lot_size;
+                    (is_call ? row.ce_token : row.pe_token) = inst.instrument_token;
+                    (is_call ? row.ce_symbol : row.pe_symbol) = inst.symbol;
+                    (is_call ? row.ce_quote : row.pe_quote) = by_sym.value(quote_key(inst));
+                }
+                chain.rows = QVector<OptionChainRow>(by_strike.cbegin(), by_strike.cend());
 
-                // First publish — Greeks/IV are zero. enrich_with_greeks() below
-                // fills them in and republishes the same topic with populated
-                // rows; the hub coalesce window collapses the two publishes.
+                if (chain_math::quoted_legs(chain) == 0) {
+                    self->fail_chain(topic, tr("%1 returned no price for any of the %2 contracts of %3 %4.")
+                                                .arg(broker_id)
+                                                .arg(contracts)
+                                                .arg(underlying, expiry));
+                    return;
+                }
+                self->adopt_snapshot(chain, topic, fetch_ms);
+            },
+            Qt::QueuedConnection);
+    });
+}
 
-                // Publish chain + derived stats. Hub fans out to subscribers.
+void OptionChainService::refresh_term(const QString& topic, const QString& broker_id, const QString& underlying) {
+    IBroker* broker = BrokerRegistry::instance().get(broker_id);
+    const QDateTime at =
+        QDateTime::fromMSecsSinceEpoch(ocs_india_quote_time(QDateTime::currentMSecsSinceEpoch()), QTimeZone::UTC);
+    const QString exchange = ocs_exchange(broker_id, underlying);
+    QMap<QDate, QVector<Instrument>> series; // by expiry
+    for (const QString& expiry : list_expiries(broker_id, underlying)) {
+        if (option_years_left(expiry, ExpiryVenue::India, at).value_or(0) > 0)
+            series.insert(parse_option_expiry(expiry), InstrumentService::instance().find_options_for_underlying(
+                                                           broker_id, underlying, expiry, exchange));
+    }
+    if (!broker || series.isEmpty()) {
+        in_flight_.remove(topic);
+        fincept::datahub::DataHub::instance().publish_error(
+            topic, tr("%1 has no volatility by expiry for %2.").arg(broker_id, underlying));
+        return;
+    }
+
+    const BrokerCredentials creds = ocs_credentials(broker_id);
+    const QString own = underlying_symbol(broker_id, underlying);
+    QPointer<OptionChainService> self = this;
+    (void)QtConcurrent::run([self, topic, broker, creds, own, series, at, broker_id, underlying]() {
+        struct Pair {
+            VolatilityTerm::Point point;
+            QString call, put;
+        };
+        QElapsedTimer took;
+        took.start();
+        const auto level = broker->get_quotes(creds, {own});
+        QString problem = level.error;
+        VolatilityTerm term;
+        term.timestamp_ms = at.toMSecsSinceEpoch();
+        if (level.success && level.data && !level.data->isEmpty())
+            term.spot = level.data->first().ltp;
+        QVector<Pair> pairs;
+        QVector<QString> asked;
+        QHash<QString, BrokerQuote> quotes;
+        if (term.spot > 0) {
+            for (auto it = series.cbegin(); it != series.cend() && pairs.size() < kOcsTermExpiries; ++it) {
+                QMap<double, Pair> strikes;
+                for (const Instrument& i : it.value()) {
+                    const QString key = i.brexchange + QLatin1Char(':') + i.brsymbol;
+                    if (i.instrument_type == InstrumentType::CE)
+                        strikes[i.strike].call = key;
+                    else if (i.instrument_type == InstrumentType::PE)
+                        strikes[i.strike].put = key;
+                }
+                Pair nearest;
+                for (auto s = strikes.cbegin(); s != strikes.cend(); ++s) {
+                    if (!s->call.isEmpty() && !s->put.isEmpty() &&
+                        (nearest.call.isEmpty() ||
+                         std::abs(s.key() - term.spot) < std::abs(nearest.point.strike - term.spot))) {
+                        nearest = *s;
+                        nearest.point.strike = s.key();
+                    }
+                }
+                if (nearest.call.isEmpty())
+                    continue;
+                nearest.point.expiry = it.key();
+                nearest.point.days = at.msecsTo(option_expiry_moment(it.key(), ExpiryVenue::India)) / 86'400'000.0;
+                asked << nearest.call << nearest.put;
+                pairs.append(nearest);
+            }
+            const auto r = broker->get_quotes(creds, asked);
+            problem = r.error;
+            for (const BrokerQuote& q : r.data.value_or(QVector<BrokerQuote>{}))
+                quotes.insert(q.symbol, q);
+        }
+        const qint64 fetch_ms = took.elapsed();
+        if (!self)
+            return;
+        QMetaObject::invokeMethod(
+            self.data(),
+            [self, topic, term, pairs, quotes, problem, fetch_ms, broker_id, underlying]() mutable {
+                if (!self)
+                    return;
+                self->in_flight_.remove(topic);
+                const double rate = self->risk_free_rate_for(broker_id);
+                for (const Pair& p : std::as_const(pairs)) {
+                    const auto iv = [&](const QString& key, bool is_call) {
+                        return chain_math::value_leg(term.spot, p.point.strike, p.point.days / 365.0, rate, 0, is_call,
+                                                     chain_math::leg_price(quotes.value(key)))
+                            .iv;
+                    };
+                    const double call = iv(p.call, true), put = iv(p.put, false);
+                    if (call > 0 && put > 0) { // one alone carries the whole error of the forward price
+                        term.points.append(p.point);
+                        term.points.last().atm_iv = (call + put) / 2;
+                    }
+                }
                 auto& hub = fincept::datahub::DataHub::instance();
-                hub.publish(topic, QVariant::fromValue(chain));
-                hub.publish(kPcrPrefix + broker_id + ":" + underlying + ":" + expiry, QVariant::fromValue(chain.pcr));
-                hub.publish(kMaxPainPrefix + broker_id + ":" + underlying + ":" + expiry,
-                            QVariant::fromValue(chain.max_pain));
-                self->publish_per_leg_ticks(chain);
-                self->last_chain_ = chain;
-                emit self->chain_published(chain);
-                LOG_DEBUG("OptionChain", QString("Published %1 strikes for %2/%3/%4 (spot=%5, ATM=%6, PCR=%7)")
-                                            .arg(chain.rows.size())
-                                            .arg(broker_id, underlying, expiry)
-                                            .arg(spot, 0, 'f', 2)
-                                            .arg(chain.atm_strike, 0, 'f', 2)
-                                            .arg(chain.pcr, 0, 'f', 3));
-
-                // Greeks/IV enrichment — republishes the enriched chain.
-                self->enrich_with_greeks(chain, topic);
+                if (term.points.isEmpty()) {
+                    hub.publish_error(
+                        topic, problem.isEmpty()
+                                   ? tr("%1 sent no prices of %2 options at the money.").arg(broker_id, underlying)
+                                   : problem);
+                    return;
+                }
+                hub.publish(topic, QVariant::fromValue(term),
+                            std::max(self->good_for(broker_id, fetch_ms), std::chrono::milliseconds(kOcsTermPollMs)));
             },
             Qt::QueuedConnection);
     });
@@ -581,7 +653,7 @@ void OptionChainService::refresh_chain_databento(const QString& underlying, cons
     auto& db_svc = fincept::DatabentoService::instance();
     if (!db_svc.has_api_key()) {
         in_flight_.remove(topic);
-        fincept::datahub::DataHub::instance().publish_error(topic, "No Databento API key configured");
+        fail_chain(topic, tr("No Databento API key configured"));
         return;
     }
 
@@ -604,21 +676,19 @@ void OptionChainService::refresh_chain_databento(const QString& underlying, cons
             self->in_flight_.remove(topic);
 
             if (!result.success) {
-                fincept::datahub::DataHub::instance().publish_error(topic, result.error);
-                emit self->chain_failed(topic, result.error);
+                self->fail_chain(topic, result.error);
                 return;
             }
 
             QJsonParseError err;
             auto doc = QJsonDocument::fromJson(result.output.toUtf8(), &err);
             if (err.error != QJsonParseError::NoError || !doc.isObject()) {
-                fincept::datahub::DataHub::instance().publish_error(topic, "JSON parse error: " + err.errorString());
+                self->fail_chain(topic, tr("The Databento reply could not be read: %1").arg(err.errorString()));
                 return;
             }
             auto j = doc.object();
             if (QString msg; opt_chain_json_error(j, msg)) {
-                fincept::datahub::DataHub::instance().publish_error(topic, msg);
-                emit self->chain_failed(topic, msg);
+                self->fail_chain(topic, msg);
                 return;
             }
 
@@ -631,7 +701,27 @@ void OptionChainService::refresh_chain_databento(const QString& underlying, cons
             chain.expiry = expiry;
             chain.spot = spot;
             chain.kind = UnderlyingKind::Stock;
-            chain.timestamp_ms = QDateTime::currentMSecsSinceEpoch();
+            // Daily closing prices: from the close of the day the script names.
+            const QDate session = QDate::fromString(j[QStringLiteral("session_date")].toString(), Qt::ISODate);
+            if (!session.isValid()) {
+                self->fail_chain(topic, tr("The Databento reply does not say which session its prices are from."));
+                return;
+            }
+            chain.timestamp_ms = option_expiry_moment(session, ExpiryVenue::US).toMSecsSinceEpoch();
+            chain.note =
+                tr("Closing prices of %1, not live quotes.").arg(fincept::ui::formatting::calendar_date(session));
+            const int listed = j[QStringLiteral("contracts_listed")].toInt();
+            const int loaded = j[QStringLiteral("contracts_loaded")].toInt();
+            if (loaded < listed)
+                chain.note += QLatin1Char(' ') + tr("Only the %1 of %2 contracts closest to the underlying's price are "
+                                                    "loaded.")
+                                                     .arg(loaded)
+                                                     .arg(listed);
+            if (spot <= 0)
+                chain.note +=
+                    QLatin1Char(' ') + tr("Databento gave no price for %1 itself, so the at-the-money strike, "
+                                          "implied volatility and Greeks cannot be computed.")
+                                           .arg(underlying);
             chain.rows.reserve(rows_arr.size());
 
             for (const auto& rv : rows_arr) {
@@ -661,48 +751,18 @@ void OptionChainService::refresh_chain_databento(const QString& underlying, cons
                 chain.rows.append(row);
             }
 
-            if (spot > 0)
-                self->spot_cache_.insert(cache_key(kDatabentoBrokerId, underlying), spot);
-
-            chain.atm_strike = compute_atm(chain.rows, spot);
-            chain.pcr = compute_pcr(chain.rows, chain.total_ce_oi, chain.total_pe_oi);
-            chain.max_pain = compute_max_pain(chain.rows);
-            for (auto& row : chain.rows)
-                row.is_atm = (std::abs(row.strike - chain.atm_strike) < 1e-6);
-            // No open interest from the feed (statistics schema unavailable): PCR is
-            // already 0 ("--"), but max pain over all-zero OI is an arbitrary strike —
-            // report it as unavailable (0 → "--") instead of a confident number.
-            const bool oi_available = j.value(QStringLiteral("oi_available")).toBool(true) &&
-                                      (chain.total_ce_oi + chain.total_pe_oi) > 0;
-            if (!oi_available) {
-                chain.max_pain = 0;
-                chain.pcr = 0;
-                LOG_WARN("OptionChain", QString("Databento %1/%2: no open interest available — PCR / max pain "
-                                                "shown as unavailable")
-                                            .arg(underlying, expiry));
-            }
-
-            auto& hub = fincept::datahub::DataHub::instance();
-            hub.publish(topic, QVariant::fromValue(chain));
-            hub.publish(kPcrPrefix + kDatabentoBrokerId + ":" + underlying + ":" + expiry,
-                        QVariant::fromValue(chain.pcr));
-            hub.publish(kMaxPainPrefix + kDatabentoBrokerId + ":" + underlying + ":" + expiry,
-                        QVariant::fromValue(chain.max_pain));
-            self->publish_per_leg_ticks(chain);
-            self->last_chain_ = chain;
-            emit self->chain_published(chain);
-            LOG_DEBUG("OptionChain", QString("Published %1 strikes from Databento for %2/%3 (spot=%4, ATM=%5)")
-                                        .arg(chain.rows.size())
-                                        .arg(underlying, expiry)
-                                        .arg(spot, 0, 'f', 2)
-                                        .arg(chain.atm_strike, 0, 'f', 2));
-
-            self->enrich_with_greeks(chain, topic);
+            // Without open interest (statistics schema not licensed) PCR and max pain stay
+            // unavailable: there is none to compute them from.
+            if (!j.value(QStringLiteral("oi_available")).toBool(true))
+                chain.note += QLatin1Char(' ') + tr("No open interest is available for this session.");
+            self->adopt_snapshot(chain, topic, 0);
         });
 }
 
 // ── Fyers option chain via /data/options-chain-v3 ─────────────────────────────
-// Single REST call returns OI, Greeks, IV, volume, spot, expiries — no Python.
+// The whole chain with its open interest and the underlying in a single REST call. Its own
+// IV and Greeks are not used: ticks move the prices between two calls, and one chain must
+// not mix two sources (or two moments) of them.
 
 void OptionChainService::refresh_chain_fyers(const QString& broker_id, const QString& underlying,
                                              const QString& expiry) {
@@ -711,48 +771,23 @@ void OptionChainService::refresh_chain_fyers(const QString& broker_id, const QSt
 
     // Map underlying to Fyers API symbol
     static const QHash<QString, QString> kIndexMap = {
-        {"NIFTY", "NSE:NIFTY50-INDEX"},
-        {"BANKNIFTY", "NSE:NIFTYBANK-INDEX"},
-        {"FINNIFTY", "NSE:FINNIFTY-INDEX"},
-        {"MIDCPNIFTY", "NSE:MIDCPNIFTY-INDEX"},
+        {"NIFTY", "NSE:NIFTY50-INDEX"},         {"BANKNIFTY", "NSE:NIFTYBANK-INDEX"},
+        {"FINNIFTY", "NSE:FINNIFTY-INDEX"},     {"MIDCPNIFTY", "NSE:MIDCPNIFTY-INDEX"},
+        {"NIFTYNXT50", "NSE:NIFTYNXT50-INDEX"}, {"SENSEX", "BSE:SENSEX-INDEX"},
+        {"BANKEX", "BSE:BANKEX-INDEX"},
     };
     QString api_sym = kIndexMap.value(underlying);
-    if (api_sym.isEmpty())
-        api_sym = "NSE:" + underlying + "-EQ";
-
-    // Convert expiry "26-MAY-26" → unix timestamp for the API
-    qint64 expiry_ts = 0;
-    if (expiry.length() >= 9 && expiry[2] == QLatin1Char('-') && expiry[6] == QLatin1Char('-')) {
-        static const QHash<QString, int> kMon = {
-            {"JAN", 1}, {"FEB", 2}, {"MAR", 3}, {"APR", 4},  {"MAY", 5},  {"JUN", 6},
-            {"JUL", 7}, {"AUG", 8}, {"SEP", 9}, {"OCT", 10}, {"NOV", 11}, {"DEC", 12},
-        };
-        int day = QStringView(expiry).left(2).toInt();
-        int month = kMon.value(expiry.mid(3, 3).toUpper(), 0);
-        int year = 2000 + QStringView(expiry).mid(7, 2).toInt();
-        if (month > 0) {
-            QDateTime dt(QDate(year, month, day), QTime(15, 30), QTimeZone::UTC);
-            constexpr int kIstOffset = 5 * 3600 + 30 * 60;
-            expiry_ts = dt.toSecsSinceEpoch() - kIstOffset;
-        }
+    if (api_sym.isEmpty()) {
+        const auto own = InstrumentService::instance().resolve(underlying_symbol(broker_id, underlying), broker_id);
+        api_sym = own ? own->brexchange + ":" + own->brsymbol : "NSE:" + underlying + "-EQ";
     }
 
-    // Load credentials via AccountManager
-    BrokerCredentials creds;
-    auto accounts = fincept::trading::AccountManager::instance().list_accounts(broker_id);
-    for (const auto& acct : accounts) {
-        if (acct.is_active) {
-            creds = fincept::trading::AccountManager::instance().load_credentials(acct.account_id);
-            break;
-        }
-    }
-    if (creds.access_token.isEmpty() && !accounts.isEmpty())
-        creds = fincept::trading::AccountManager::instance().load_credentials(accounts.first().account_id);
-
-    QString url =
-        QString("https://api-t1.fyers.in/data/options-chain-v3?symbol=%1&strikecount=50&greeks=1").arg(api_sym);
-    if (expiry_ts > 0)
-        url += QString("&timestamp=%1").arg(expiry_ts);
+    const BrokerCredentials creds = ocs_credentials(broker_id);
+    QString url = QString("https://api-t1.fyers.in/data/options-chain-v3?symbol=%1&strikecount=50")
+                      .arg(QString::fromLatin1(QUrl::toPercentEncoding(api_sym))); // "NSE:M&M-EQ"
+    // The API names an expiry by the unix time trading in it ends.
+    if (const QDateTime end = option_expiry_moment(parse_option_expiry(expiry), ExpiryVenue::India); end.isValid())
+        url += QString("&timestamp=%1").arg(end.toSecsSinceEpoch());
 
     QPointer<OptionChainService> self = this;
     (void)QtConcurrent::run([self, creds, url, broker_id, underlying, expiry, topic]() {
@@ -762,41 +797,36 @@ void OptionChainService::refresh_chain_fyers(const QString& broker_id, const QSt
             {"Accept", "application/json"},
             {"version", "3"},
         };
-        auto resp = fincept::trading::BrokerHttp::instance().get(url, headers);
+        QElapsedTimer took;
+        fincept::trading::BrokerHttpResponse resp;
+        resp.error = QStringLiteral("Fyers answers only so many questions about prices. Try again in a minute.");
+        if (fincept::trading::FyersBroker().wait_for_prices(creds)) { // it blocks an account that asks too fast
+            took.start();
+            resp = fincept::trading::BrokerHttp::instance().get(url, headers);
+        }
+        const qint64 fetch_ms = took.elapsed();
         if (!self)
             return;
 
         QMetaObject::invokeMethod(
             self.data(),
-            [self, resp, broker_id, underlying, expiry, topic]() {
+            [self, resp, fetch_ms, broker_id, underlying, expiry, topic]() {
                 if (!self)
                     return;
                 self->in_flight_.remove(topic);
 
                 if (!resp.success || resp.json.value("s").toString() != "ok") {
-                    const QString err = resp.success ? resp.json.value("message").toString("API error") : resp.error;
-                    LOG_TRANSITION("OptionChain", topic, 1, LogLevel::Warn,
-                                   logf("Option chain quotes failed", {{"topic", topic}, {"error", err}}));
-                    fincept::datahub::DataHub::instance().publish_error(topic, err);
-                    emit self->chain_failed(topic, err);
+                    self->fail_chain(topic,
+                                     resp.success ? resp.json.value("message").toString(tr("API error")) : resp.error);
                     return;
                 }
 
                 auto data = resp.json.value("data").toObject();
                 auto arr = data.value("optionsChain").toArray();
-                LOG_TRANSITION("OptionChain", topic, 0, LogLevel::Info,
-                               logf("Option chain quotes recovered", {{"topic", topic}}));
                 LOG_DEBUG("OptionChain", QString("Fyers option chain: %1 entries").arg(arr.size()));
 
                 double spot = 0, spot_chg = 0, spot_chg_pct = 0;
-                static const QSet<QString> kIdx = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"};
-
-                // Group by strike: CE + PE
-                struct StrikePair {
-                    OptionChainRow row;
-                    bool has_ce = false, has_pe = false;
-                };
-                QMap<double, StrikePair> by_strike;
+                QMap<double, OptionChainRow> by_strike;
 
                 for (const auto& v : arr) {
                     auto o = v.toObject();
@@ -821,34 +851,14 @@ void OptionChainService::refresh_chain_fyers(const QString& broker_id, const QSt
                     q.oi = qint64(o.value("oi").toDouble());
                     q.oi_change_pct = o.value("oichp").toDouble();
 
-                    auto greeks_obj = o.value("greeks").toObject();
-                    OptionGreeks greeks;
-                    greeks.delta = greeks_obj.value("delta").toDouble();
-                    greeks.gamma = greeks_obj.value("gamma").toDouble();
-                    greeks.theta = greeks_obj.value("theta").toDouble();
-                    greeks.vega = greeks_obj.value("vega").toDouble();
-                    greeks.valid = true;
-                    double iv = greeks_obj.value("iv").toDouble() / 100.0; // API returns %, we store decimal
-
-                    qint64 token = qint64(o.value("fyToken").toString().toLongLong());
-
-                    auto& pair = by_strike[strike];
-                    pair.row.strike = strike;
-                    if (opt_type == "CE") {
-                        pair.has_ce = true;
-                        pair.row.ce_quote = q;
-                        pair.row.ce_token = token;
-                        pair.row.ce_symbol = q.symbol;
-                        pair.row.ce_greeks = greeks;
-                        pair.row.ce_iv = iv;
-                    } else if (opt_type == "PE") {
-                        pair.has_pe = true;
-                        pair.row.pe_quote = q;
-                        pair.row.pe_token = token;
-                        pair.row.pe_symbol = q.symbol;
-                        pair.row.pe_greeks = greeks;
-                        pair.row.pe_iv = iv;
-                    }
+                    const bool is_call = opt_type == QLatin1String("CE");
+                    if (!is_call && opt_type != QLatin1String("PE"))
+                        continue;
+                    OptionChainRow& row = by_strike[strike];
+                    row.strike = strike;
+                    (is_call ? row.ce_quote : row.pe_quote) = q;
+                    (is_call ? row.ce_token : row.pe_token) = o.value("fyToken").toString().toLongLong();
+                    (is_call ? row.ce_symbol : row.pe_symbol) = q.symbol;
                 }
 
                 OptionChain chain;
@@ -858,43 +868,27 @@ void OptionChainService::refresh_chain_fyers(const QString& broker_id, const QSt
                 chain.spot = spot;
                 chain.spot_change = spot_chg;
                 chain.spot_change_pct = spot_chg_pct;
-                chain.kind = kIdx.contains(underlying) ? UnderlyingKind::Index : UnderlyingKind::Stock;
-                chain.timestamp_ms = QDateTime::currentMSecsSinceEpoch();
-                chain.rows.reserve(by_strike.size());
-
-                for (auto it = by_strike.constBegin(); it != by_strike.constEnd(); ++it)
-                    chain.rows.append(it->row);
-
-                // OptionGreeks::vega is "per 1.00 σ" (enrich_with_greeks' convention,
-                // which the Builder ribbon divides by 100 for display). Vendors normally
-                // quote vega per 1% vol, so decide the unit from magnitude instead of
-                // assuming: BSM vega per 1.00 σ is S·φ(d1)·√t, and a quoted value far
-                // below that (< 1/10th — the two conventions differ by 100×) is per-1%.
-                if (spot > 0) {
-                    const double r_fyers = self->risk_free_rate();
-                    const double t_fyers = OptionChainService::compute_t_years(expiry);
-                    auto norm_vega = [&](double strike, double iv, OptionGreeks& g) {
-                        if (!g.valid || g.vega <= 0 || iv <= 0 || strike <= 0)
-                            return;
-                        const double sd = iv * std::sqrt(t_fyers);
-                        const double d1 = (std::log(spot / strike) + (r_fyers + 0.5 * iv * iv) * t_fyers) / sd;
-                        constexpr double kSqrt2Pi = 2.5066282746310002;
-                        const double per_unit = spot * std::exp(-0.5 * d1 * d1) / kSqrt2Pi * std::sqrt(t_fyers);
-                        if (per_unit > 0 && g.vega < per_unit / 10.0)
-                            g.vega *= 100.0;
-                    };
-                    for (auto& row : chain.rows) {
-                        norm_vega(row.strike, row.ce_iv, row.ce_greeks);
-                        norm_vega(row.strike, row.pe_iv, row.pe_greeks);
-                    }
+                chain.exchange = ocs_exchange(broker_id, underlying);
+                chain.kind = ocs_underlying_kind(broker_id, underlying);
+                chain.timestamp_ms = ocs_india_quote_time(QDateTime::currentMSecsSinceEpoch());
+                chain.rows = QVector<OptionChainRow>(by_strike.cbegin(), by_strike.cend());
+                if (chain_math::quoted_legs(chain) == 0) {
+                    self->fail_chain(
+                        topic,
+                        tr("%1 returned no price for any contract of %2 %3.").arg(broker_id, underlying, expiry));
+                    return;
                 }
+                if (spot <= 0)
+                    chain.note = tr("%1 gave no price for %2 itself, so the at-the-money strike, implied volatility "
+                                    "and Greeks cannot be computed.")
+                                     .arg(broker_id, underlying);
 
                 // options-chain-v3 omits lot size — backfill from the instrument
-                // master (all NFO legs of an underlying share one lot) so the chain,
+                // master (all legs of an underlying and expiry share one lot) so the chain,
                 // strategy builder, and right-click order path all have it.
                 int lot_size = 0;
                 for (const auto& in : InstrumentService::instance().find_options_for_underlying(
-                         broker_id, underlying, expiry, QStringLiteral("NFO"))) {
+                         broker_id, underlying, expiry, chain.exchange)) {
                     if (in.lot_size > 0) {
                         lot_size = in.lot_size;
                         break;
@@ -904,69 +898,99 @@ void OptionChainService::refresh_chain_fyers(const QString& broker_id, const QSt
                     for (auto& row : chain.rows)
                         row.lot_size = lot_size;
 
-                chain.atm_strike = compute_atm(chain.rows, spot);
-                chain.pcr = compute_pcr(chain.rows, chain.total_ce_oi, chain.total_pe_oi);
-                chain.max_pain = compute_max_pain(chain.rows);
-                for (auto& row : chain.rows)
-                    row.is_atm = (std::abs(row.strike - chain.atm_strike) < 1e-6);
-
-                if (spot > 0)
-                    self->spot_cache_.insert(cache_key(broker_id, underlying), spot);
-
-                auto& hub = fincept::datahub::DataHub::instance();
-                hub.publish(topic, QVariant::fromValue(chain));
-                hub.publish(kPcrPrefix + broker_id + ":" + underlying + ":" + expiry, QVariant::fromValue(chain.pcr));
-                hub.publish(kMaxPainPrefix + broker_id + ":" + underlying + ":" + expiry,
-                            QVariant::fromValue(chain.max_pain));
-                self->publish_per_leg_ticks(chain);
-                self->publish_atm_iv(chain);
-                self->last_chain_ = chain;
-                emit self->chain_published(chain);
-
-                // Hand off to the live WS feed (Fyers + market open + connected).
-                // While it stays fresh this REST path is suppressed in refresh().
-                self->maybe_start_ws_stream(chain, topic);
-
-                LOG_DEBUG("OptionChain", QString("Fyers chain: %1 strikes, spot=%2, ATM=%3, PCR=%4, OI CE=%5 PE=%6")
-                                            .arg(chain.rows.size())
-                                            .arg(spot, 0, 'f', 2)
-                                            .arg(chain.atm_strike, 0, 'f', 0)
-                                            .arg(chain.pcr, 0, 'f', 3)
-                                            .arg(chain.total_ce_oi, 0, 'f', 0)
-                                            .arg(chain.total_pe_oi, 0, 'f', 0));
+                self->adopt_snapshot(chain, topic, fetch_ms);
             },
             Qt::QueuedConnection);
     });
 }
 
-double OptionChainService::compute_atm(const QVector<OptionChainRow>& rows, double spot) {
-    if (rows.isEmpty() || spot <= 0)
-        return 0;
-    double best_strike = rows.first().strike;
-    double best_diff = std::abs(best_strike - spot);
-    for (const auto& r : rows) {
-        const double d = std::abs(r.strike - spot);
-        if (d < best_diff) {
-            best_diff = d;
-            best_strike = r.strike;
+// ── Completing and publishing a chain ─────────────────────────────────────────
+
+void OptionChainService::price_chain(OptionChain& chain) {
+    // Time to expiry from the moment the quotes are from, not from now: a chain looked at
+    // in the evening still holds the closing prices of 15:30.
+    const QDateTime at = QDateTime::fromMSecsSinceEpoch(chain.timestamp_ms, QTimeZone::UTC);
+    const auto years = option_years_left(chain.expiry, expiry_venue(chain.broker_id), at);
+    // q = 0: no dividend forecasts for indices and stocks here.
+    chain_math::price(chain, years.value_or(0.0), risk_free_rate_for(chain.broker_id));
+}
+
+void OptionChainService::adopt_snapshot(OptionChain chain, const QString& topic, qint64 fetch_ms) {
+    LOG_TRANSITION("OptionChain", topic, 0, LogLevel::Info, logf("Option chain available again", {{"topic", topic}}));
+    const QHash<qint64, double> oi_bases = chain_math::oi_bases(chain, previous_close_oi(chain));
+    chain_math::apply_oi_bases(chain, oi_bases);
+    chain.oi_change_known = !oi_bases.isEmpty();
+    price_chain(chain);
+    LOG_DEBUG("OptionChain", QString("Snapshot %1: %2 strikes, spot=%3, ATM=%4, PCR=%5 (%6 ms)")
+                                 .arg(topic)
+                                 .arg(chain.rows.size())
+                                 .arg(chain.spot, 0, 'f', 2)
+                                 .arg(chain.atm_strike, 0, 'f', 2)
+                                 .arg(chain.pcr, 0, 'f', 3)
+                                 .arg(fetch_ms));
+    publish_chain(chain, topic, good_for(chain.broker_id, fetch_ms));
+    publish_per_leg_ticks(chain);
+    start_live_feed(chain, topic, oi_bases);
+}
+
+void OptionChainService::publish_chain(const OptionChain& chain, const QString& topic, std::chrono::milliseconds ttl) {
+    last_chain_ = chain;
+    auto& hub = fincept::datahub::DataHub::instance();
+    const QString series = chain.broker_id + ":" + chain.underlying + ":" + chain.expiry;
+    hub.publish(topic, QVariant::fromValue(chain), ttl);
+    hub.publish(kPcrPrefix + series, QVariant::fromValue(chain.pcr));
+    hub.publish(kMaxPainPrefix + series, QVariant::fromValue(chain.max_pain));
+    publish_atm_iv(chain);
+    emit chain_published(chain);
+}
+
+std::chrono::milliseconds OptionChainService::good_for(const QString& broker_id, qint64 fetch_ms) const {
+    using std::chrono::milliseconds;
+    if (broker_id == kDatabentoBrokerId)
+        return milliseconds(kOcsDatabentoPollMs);
+    // A broker that is asked contract by contract is busy with it for a while: chains take
+    // at most a third of its time.
+    if (core::market::nse_fo_market_open())
+        return milliseconds(std::max<qint64>(kOcsPollMs, 3 * fetch_ms));
+    const qint64 to_open = ocs_ms_to_open();
+    return milliseconds(to_open > 0 ? std::clamp<qint64>(to_open, kOcsPollMs, kOcsClosedPollMs) : kOcsClosedPollMs);
+}
+
+QHash<qint64, qint64> OptionChainService::previous_close_oi(const OptionChain& chain) {
+    const auto* nse = ocs_nse();
+    if (!nse || expiry_venue(chain.broker_id) != ExpiryVenue::India)
+        return {};
+    const auto is_trading_day = [nse](QDate d) { return core::market::is_trading_day(*nse, d); };
+    const QDateTime at = QDateTime::fromMSecsSinceEpoch(chain.timestamp_ms, QTimeZone::UTC);
+    const QDate session = india_session_date(at, is_trading_day);
+    const auto span = previous_close_span(at, is_trading_day);
+    if (!span)
+        return {};
+    if (session != oi_close_session_) {
+        oi_close_.clear();
+        oi_close_session_ = session;
+    }
+    QVector<qint64> unknown;
+    const auto need = [&](qint64 token, const BrokerQuote& q) {
+        if (token != 0 && q.oi_change_pct == 0 && !oi_close_.contains(token))
+            unknown.append(token);
+    };
+    for (const auto& row : chain.rows) {
+        need(row.ce_token, row.ce_quote);
+        need(row.pe_token, row.pe_quote);
+    }
+    if (!unknown.isEmpty()) {
+        auto stored = fincept::OISnapshotsRepository::instance().last_oi(unknown, span->from, span->to);
+        if (stored.is_err()) {
+            LOG_DEBUG("OptionChain",
+                      QString("Previous open interest not readable: %1").arg(QString::fromStdString(stored.error())));
+            return oi_close_;
         }
+        for (const qint64 token : std::as_const(unknown))
+            oi_close_.insert(token, stored.value().value(token, 0));
     }
-    return best_strike;
+    return oi_close_;
 }
-
-double OptionChainService::compute_pcr(const QVector<OptionChainRow>& rows, double& total_ce_oi, double& total_pe_oi) {
-    total_ce_oi = 0;
-    total_pe_oi = 0;
-    for (const auto& r : rows) {
-        total_ce_oi += double(r.ce_quote.oi);
-        total_pe_oi += double(r.pe_quote.oi);
-    }
-    if (total_ce_oi <= 0)
-        return 0;
-    return total_pe_oi / total_ce_oi;
-}
-
-// ── Phase 3 — Greeks/IV enrichment, ATM IV, per-leg ticks ──────────────────
 
 double OptionChainService::risk_free_rate() {
     if (risk_free_rate_loaded_)
@@ -987,27 +1011,6 @@ double OptionChainService::risk_free_rate() {
 
 double OptionChainService::risk_free_rate_for(const QString& broker_id) {
     return broker_id == kDatabentoBrokerId ? kUSRiskFreeRate : risk_free_rate();
-}
-
-double OptionChainService::compute_t_years(const QString& expiry) {
-    QDate exp = QDate::fromString(expiry, "dd-MMM-yy");
-    if (!exp.isValid())
-        exp = QDate::fromString(expiry, "yyyy-MM-dd");
-    if (!exp.isValid())
-        return 1.0 / 365.0;
-    const QDate today = QDate::currentDate();
-    const int days = today.daysTo(exp);
-    if (days <= 0)
-        return 1.0 / 365.0; // expiry day or past — clamp to one day
-    return double(days) / 365.0;
-}
-
-void OptionChainService::commit_enriched_chain(const OptionChain& enriched) {
-    if (last_chain_.broker_id != enriched.broker_id || last_chain_.underlying != enriched.underlying ||
-        last_chain_.expiry != enriched.expiry || last_chain_.timestamp_ms != enriched.timestamp_ms)
-        return; // a different series / snapshot is current — leave it alone
-    last_chain_ = enriched;
-    emit chain_published(last_chain_);
 }
 
 void OptionChainService::publish_per_leg_ticks(const OptionChain& chain) {
@@ -1036,37 +1039,29 @@ void OptionChainService::pin_contracts(const QString& topic, const QStringList& 
     else
         pinned_contracts_[topic] = symbols;
 
-    // If this is the currently-streamed topic, re-arm the stream so the newly
-    // pinned symbols are subscribed immediately without waiting for next REST refresh.
-    if (!ws_topic_.isEmpty() && ws_topic_ == topic && !last_chain_.rows.isEmpty()) {
-        maybe_start_ws_stream(last_chain_, topic);
-    } else {
-        LOG_DEBUG("OptionChain", QString("pin_contracts: stored %1 pin(s) for %2 (applies at next WS refresh)")
-                                     .arg(symbols.size())
-                                     .arg(topic));
+    // A chain that is being streamed takes the new pins at once.
+    if (const auto it = feeds_.constFind(topic); it != feeds_.constEnd()) {
+        const OptionChain current = it->chain;
+        const QHash<qint64, double> oi_bases = it->oi_bases;
+        start_live_feed(current, topic, oi_bases);
     }
 }
 
-// ── WS-first live streaming ────────────────────────────────────────────────
+// ── Live feed ───────────────────────────────────────────────────────────────
 
-bool OptionChainService::ws_feed_fresh(const QString& topic) const {
-    return !ws_topic_.isEmpty() && topic == ws_topic_ && ws_last_tick_ms_ > 0 &&
-           (QDateTime::currentMSecsSinceEpoch() - ws_last_tick_ms_) < kWsStaleMs;
-}
-
-void OptionChainService::maybe_start_ws_stream(const OptionChain& chain, const QString& topic) {
+void OptionChainService::start_live_feed(const OptionChain& chain, const QString& topic,
+                                         const QHash<qint64, double>& oi_bases) {
+    using fincept::trading::AccountDataStream;
     using fincept::trading::AccountManager;
     using fincept::trading::ConnectionState;
     using fincept::trading::DataStreamManager;
 
-    // Only Fyers exposes a native option WebSocket feed in this build; every
-    // other broker (and Databento) keeps the REST path. Market must be open and
-    // an account connected, else fall back to REST.
-    if (chain.broker_id != QLatin1String("fyers") || !fincept::core::market::nse_fo_market_open()) {
-        stop_ws_stream();
+    // Snapshots only: US closing prices, a closed market, no connected account, or a broker
+    // without a live feed (or one whose socket is down right now — the next snapshot asks again).
+    if (expiry_venue(chain.broker_id) != ExpiryVenue::India || !core::market::nse_fo_market_open()) {
+        stop_live_feed(topic);
         return;
     }
-
     QString account_id;
     for (const auto& acct : AccountManager::instance().list_accounts(chain.broker_id)) {
         if (AccountManager::instance().connection_state(acct.account_id) == ConnectionState::Connected) {
@@ -1074,341 +1069,190 @@ void OptionChainService::maybe_start_ws_stream(const OptionChain& chain, const Q
             break;
         }
     }
-    if (account_id.isEmpty()) {
-        stop_ws_stream(); // not connected → REST fallback
+    auto& streams = DataStreamManager::instance();
+    AccountDataStream* stream = nullptr;
+    if (!account_id.isEmpty()) {
+        streams.start_stream(account_id); // idempotent: creates + starts, or resumes
+        stream = streams.stream_for(account_id);
+    }
+    if (!stream || !stream->live_feed_connected()) {
+        stop_live_feed(topic);
         return;
     }
 
-    // ATM ± window. Find the ATM row, take kWsWindowStrikes either side.
-    int atm_idx = 0;
-    double best = std::numeric_limits<double>::max();
-    for (int i = 0; i < chain.rows.size(); ++i) {
-        const double d = std::abs(chain.rows[i].strike - chain.atm_strike);
-        if (d < best) {
-            best = d;
-            atm_idx = i;
+    LiveFeed feed;
+    const auto previous = feeds_.constFind(topic);
+    if (previous != feeds_.constEnd() && previous->account_id == account_id) {
+        feed.last_tick_ms = previous->last_tick_ms;
+        feed.last_spot_ms = previous->last_spot_ms;
+    } else if (previous != feeds_.constEnd()) {
+        stop_live_feed(topic); // another account now: release the old one's symbols
+    }
+    feed.account_id = account_id;
+    feed.chain = chain;
+    feed.oi_bases = oi_bases;
+    feed.fetched_ms = QDateTime::currentMSecsSinceEpoch();
+    if (chain.spot > 0 && chain.spot_change != 0)
+        feed.spot_previous_close = chain.spot - chain.spot_change;
+
+    // Ticks come back under exactly the string that was subscribed.
+    QStringList symbols;
+    const auto add_leg = [&](int row, bool is_call, const QString& name) {
+        const OptionChainRow& r = chain.rows.at(row);
+        const QString& symbol = is_call ? r.ce_symbol : r.pe_symbol;
+        if (symbol.isEmpty() || (is_call ? r.ce_token : r.pe_token) == 0)
+            return;
+        const QString key = !name.isEmpty()                     ? name
+                            : symbol.contains(QLatin1Char(':')) ? symbol
+                                                                : chain.exchange + QLatin1Char(':') + symbol;
+        if (!feed.legs.contains(key)) {
+            feed.legs.insert(key, {row, is_call});
+            symbols.append(key);
         }
+    };
+    int atm = 0;
+    for (int i = 1; i < chain.rows.size(); ++i) {
+        if (std::abs(chain.rows[i].strike - chain.atm_strike) < std::abs(chain.rows[atm].strike - chain.atm_strike))
+            atm = i;
     }
-    const int lo = std::max(0, atm_idx - kWsWindowStrikes);
-    const int hi = std::min(int(chain.rows.size()) - 1, atm_idx + kWsWindowStrikes);
-
-    auto fyers_sym = [](const QString& s) { return s.contains(QLatin1Char(':')) ? s : QStringLiteral("NSE:") + s; };
-
-    // Key the routing map by (strike, side) — see opt_leg_key. The WS subscribe
-    // still uses the broker symbol; only the tick→row match is format-agnostic.
-    QHash<QString, qint64> sym_token;
-    QStringList sub_syms;
-    for (int i = lo; i <= hi; ++i) {
-        const auto& r = chain.rows[i];
-        if (r.ce_token != 0 && !r.ce_symbol.isEmpty()) {
-            sub_syms.append(fyers_sym(r.ce_symbol));
-            sym_token.insert(opt_leg_key(r.strike, true), r.ce_token);
+    if (chain.atm_strike <= 0)
+        atm = int(chain.rows.size()) / 2; // no spot: the middle of the ladder
+    const int last = std::min(int(chain.rows.size()) - 1, atm + kOcsLiveStrikes);
+    for (int i = std::max(0, atm - kOcsLiveStrikes); i <= last; ++i) {
+        add_leg(i, true, {});
+        add_leg(i, false, {});
+    }
+    for (const QString& pin : pinned_contracts_.value(topic)) {
+        if (pin.isEmpty() || symbols.contains(pin))
+            continue;
+        const QString bare = pin.section(QLatin1Char(':'), -1);
+        bool in_chain = false;
+        for (int i = 0; i < chain.rows.size() && !in_chain; ++i) {
+            const bool ce = chain.rows[i].ce_symbol.section(QLatin1Char(':'), -1) == bare;
+            const bool pe = chain.rows[i].pe_symbol.section(QLatin1Char(':'), -1) == bare;
+            if (ce || pe) {
+                add_leg(i, ce, pin);
+                in_chain = true;
+            }
         }
-        if (r.pe_token != 0 && !r.pe_symbol.isEmpty()) {
-            sub_syms.append(fyers_sym(r.pe_symbol));
-            sym_token.insert(opt_leg_key(r.strike, false), r.pe_token);
-        }
+        if (!in_chain)
+            symbols.append(pin); // still streamed for whoever pinned it
     }
-    if (sub_syms.isEmpty()) {
-        stop_ws_stream();
-        return;
-    }
+    feed.spot_symbol = underlying_symbol(chain.broker_id, chain.underlying);
+    symbols.append(feed.spot_symbol);
 
-    // Union in any extra symbols pinned by the algo engine (e.g. specific legs
-    // for an active deployment). When nothing is pinned, sub_syms is unchanged.
-    const QStringList& pins = pinned_contracts_.value(topic);
-    for (const QString& pin : pins) {
-        if (!pin.isEmpty() && !sub_syms.contains(pin))
-            sub_syms.append(pin);
-    }
-
-    ws_topic_ = topic;
-    ws_account_id_ = account_id;
-    ws_sym_token_ = sym_token;
-
-    auto& dsm = DataStreamManager::instance();
-    dsm.start_stream(account_id); // idempotent: creates+starts or resume()s
-    auto* stream = dsm.stream_for(account_id);
-    if (!stream) {
-        stop_ws_stream();
-        return;
-    }
-
-    // One persistent binding to the account's quote feed; on_ws_quote filters
-    // by ws_account_id_ + ws_sym_token_. Rebind to the (possibly new) stream.
-    if (ws_quote_conn_)
-        disconnect(ws_quote_conn_);
-    ws_quote_conn_ =
-        connect(stream, &fincept::trading::AccountDataStream::quote_updated, this, &OptionChainService::on_ws_quote);
-
-    // Tear the feed down when the chain topic loses its last subscriber (the
-    // Chain tab was hidden or switched to another expiry/underlying).
-    if (!ws_idle_conn_) {
-        QPointer<OptionChainService> self = this;
-        ws_idle_conn_ = connect(&fincept::datahub::DataHub::instance(), &fincept::datahub::DataHub::topic_idle, this,
-                                [self](const QString& t) {
-                                    if (self && t == self->ws_topic_)
-                                        self->stop_ws_stream();
-                                });
-    }
-
-    // Pushes immediately if the socket is already connected (it is, when the
-    // equity feed is live); otherwise the WS connect handler picks up the union.
-    stream->subscribe_symbols(QStringLiteral("fno:chain"), sub_syms);
-    LOG_INFO("OptionChain", QString("WS stream armed: %1 legs for %2 (acct=%3, ATM=%4)")
-                                .arg(sub_syms.size())
-                                .arg(topic, account_id)
-                                .arg(chain.atm_strike, 0, 'f', 0));
+    const bool is_new = !feeds_.contains(topic);
+    feeds_.insert(topic, feed);
+    connect(stream, &AccountDataStream::quote_updated, this, &OptionChainService::on_live_quote, Qt::UniqueConnection);
+    stream->subscribe_symbols(topic, symbols); // replaces this chain's earlier set
+    if (!live_timer_.isActive())
+        live_timer_.start();
+    if (is_new)
+        LOG_INFO("OptionChain",
+                 logf("Live option chain started",
+                      {{"topic", topic}, {"account", log_mask(account_id)}, {"symbols", symbols.size()}}));
 }
 
-void OptionChainService::on_ws_quote(const QString& account_id, const QString& symbol,
-                                     const fincept::trading::BrokerQuote& quote) {
-    if (account_id != ws_account_id_)
+void OptionChainService::stop_live_feed(const QString& topic) {
+    const auto it = feeds_.constFind(topic);
+    if (it == feeds_.constEnd())
         return;
-    // Match the live WS symbol to a chain leg by (strike, side). Equity-watchlist
-    // ticks (e.g. "RELIANCE") don't parse as options and are skipped here.
-    double k_strike = 0;
-    bool k_call = false;
-    if (!parse_fyers_opt_symbol(symbol, k_strike, k_call))
-        return;
-    auto it = ws_sym_token_.constFind(opt_leg_key(k_strike, k_call));
-    if (it == ws_sym_token_.constEnd()) {
-        static qint64 s_last_unmatched_ms = 0;
-        const qint64 t_now = QDateTime::currentMSecsSinceEpoch();
-        if (t_now - s_last_unmatched_ms > 5'000) {
-            s_last_unmatched_ms = t_now;
-            LOG_DEBUG("OptionChain", QString("WS tick unmatched: %1 (strike=%2 %3) not in window")
-                                         .arg(symbol)
-                                         .arg(k_strike, 0, 'f', 0)
-                                         .arg(k_call ? "CE" : "PE"));
-        }
-        return;
-    }
-    const qint64 token = it.value();
+    const QString account_id = it->account_id;
+    feeds_.erase(it);
+    if (feeds_.isEmpty())
+        live_timer_.stop();
+    if (auto* stream = fincept::trading::DataStreamManager::instance().stream_for(account_id))
+        stream->unsubscribe_consumer(topic);
+    LOG_INFO("OptionChain", logf("Live option chain stopped", {{"topic", topic}}));
+}
 
-    // Merge into last_chain_ so the suppressed-REST re-publish stays live.
-    // The Fyers `sf` tick has no prev-day OI baseline, so carry the seed's
-    // oi_change_pct forward; keep the last known OI if a lite tick omitted it.
-    fincept::trading::BrokerQuote q = quote;
-    bool matched = false;
-    for (auto& row : last_chain_.rows) {
-        if (row.ce_token == token) {
-            q.oi_change_pct = row.ce_quote.oi_change_pct;
-            if (q.oi == 0)
-                q.oi = row.ce_quote.oi;
-            row.ce_quote = q;
-            matched = true;
-            break;
-        }
-        if (row.pe_token == token) {
-            q.oi_change_pct = row.pe_quote.oi_change_pct;
-            if (q.oi == 0)
-                q.oi = row.pe_quote.oi;
-            row.pe_quote = q;
-            matched = true;
-            break;
-        }
-    }
-    if (!matched)
-        return;
-
+void OptionChainService::on_live_quote(const QString& account_id, const QString& symbol, const BrokerQuote& quote) {
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    // Throttled liveness log — confirms WS→chain routing without per-tick spam.
-    static qint64 s_last_ws_log_ms = 0;
-    if (now - s_last_ws_log_ms > 5'000) {
-        s_last_ws_log_ms = now;
-        LOG_DEBUG(
-            "OptionChain",
-            QString("WS tick live: %1 ltp=%2 oi=%3 → token %4").arg(symbol).arg(q.ltp, 0, 'f', 2).arg(q.oi).arg(token));
+    for (auto it = feeds_.begin(); it != feeds_.end(); ++it) {
+        LiveFeed& feed = it.value();
+        if (feed.account_id != account_id)
+            continue;
+        if (symbol == feed.spot_symbol) {
+            if (quote.ltp <= 0)
+                continue;
+            feed.chain.spot = quote.ltp;
+            feed.chain.note.clear(); // it said the underlying had no price
+            if (quote.change != 0 || quote.change_pct != 0) {
+                feed.chain.spot_change = quote.change;
+                feed.chain.spot_change_pct = quote.change_pct;
+            } else if (feed.spot_previous_close > 0) {
+                feed.chain.spot_change = quote.ltp - feed.spot_previous_close;
+                feed.chain.spot_change_pct = 100.0 * feed.chain.spot_change / feed.spot_previous_close;
+            }
+            feed.last_spot_ms = now;
+        } else if (const auto leg = feed.legs.constFind(symbol); leg != feed.legs.constEnd()) {
+            if (quote.ltp <= 0 && quote.bid <= 0 && quote.ask <= 0 && quote.oi <= 0)
+                continue;
+            OptionChainRow& row = feed.chain.rows[leg->row];
+            const qint64 token = leg->is_call ? row.ce_token : row.pe_token;
+            BrokerQuote& held = leg->is_call ? row.ce_quote : row.pe_quote;
+            held = chain_math::merge_tick(held, quote);
+            held.oi_change_pct = chain_math::oi_change_pct(held.oi, feed.oi_bases.value(token, 0));
+            // Straight to the table cell: OptionChainModel::update_leg_quote.
+            fincept::datahub::DataHub::instance().publish(
+                kTickPrefix + feed.chain.broker_id + ":" + QString::number(token), QVariant::fromValue(held));
+        } else {
+            continue;
+        }
+        feed.last_tick_ms = now;
+        feed.changed = true;
     }
-    ws_last_tick_ms_ = now;
-
-    // Fast path to the table: per-leg tick → OptionChainModel::update_leg_quote.
-    const QString t = kTickPrefix + last_chain_.broker_id + ":" + QString::number(token);
-    fincept::datahub::DataHub::instance().publish(t, QVariant::fromValue(q));
 }
 
-void OptionChainService::stop_ws_stream() {
-    if (ws_topic_.isEmpty())
-        return;
-    if (!ws_account_id_.isEmpty()) {
-        if (auto* stream = fincept::trading::DataStreamManager::instance().stream_for(ws_account_id_))
-            stream->unsubscribe_consumer(QStringLiteral("fno:chain"));
+void OptionChainService::publish_live_feeds() {
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const bool open = core::market::nse_fo_market_open();
+    const QStringList topics = feeds_.keys(); // a subscriber may end a feed while it is told
+    for (const QString& topic : topics) {
+        if (!open) {
+            stop_live_feed(topic); // the hub's next fetch brings the closing prices
+            continue;
+        }
+        const auto it = feeds_.find(topic);
+        if (it == feeds_.end() || !it->changed)
+            continue;
+        it->changed = false;
+        it->chain.timestamp_ms = it->last_tick_ms;
+        price_chain(it->chain);
+        // The hub fetches when this publish runs out: when the ticks stop, and once a minute
+        // for the strikes that are not streamed. Without a live price of the underlying its
+        // level is only as good as the last snapshot, so those keep their usual pace.
+        const bool spot_live = now - it->last_spot_ms < kOcsLiveGapMs;
+        const qint64 due = it->fetched_ms + (spot_live ? kOcsLiveResyncMs : kOcsPollMs) - now;
+        const OptionChain current = it->chain;
+        publish_chain(current, topic, std::chrono::milliseconds(std::clamp<qint64>(due, 500, kOcsLiveGapMs)));
     }
-    if (ws_quote_conn_) {
-        disconnect(ws_quote_conn_);
-        ws_quote_conn_ = {};
-    }
-    LOG_INFO("OptionChain", QString("WS stream stopped: %1").arg(ws_topic_));
-    ws_topic_.clear();
-    ws_account_id_.clear();
-    ws_sym_token_.clear();
-    ws_last_tick_ms_ = 0;
 }
 
 void OptionChainService::publish_atm_iv(const OptionChain& chain) {
-    if (chain.atm_strike <= 0)
+    const double atm_iv = chain_math::atm_iv(chain);
+    if (!(atm_iv > 0))
         return;
-    double atm_ce_iv = 0, atm_pe_iv = 0;
-    int hits = 0;
-    for (const auto& row : chain.rows) {
-        if (!row.is_atm)
-            continue;
-        if (row.ce_iv > 0) {
-            atm_ce_iv = row.ce_iv;
-            ++hits;
-        }
-        if (row.pe_iv > 0) {
-            atm_pe_iv = row.pe_iv;
-            ++hits;
-        }
-        break;
-    }
-    if (hits == 0)
-        return;
-    double atm_iv;
-    if (atm_ce_iv > 0 && atm_pe_iv > 0)
-        atm_iv = 0.5 * (atm_ce_iv + atm_pe_iv);
-    else
-        atm_iv = atm_ce_iv > 0 ? atm_ce_iv : atm_pe_iv;
-    const QString iv_topic = kAtmIvPrefix + chain.broker_id + ":" + chain.underlying;
-    fincept::datahub::DataHub::instance().publish(iv_topic, QVariant::fromValue(atm_iv));
+    fincept::datahub::DataHub::instance().publish(kAtmIvPrefix + chain.broker_id + ":" + chain.underlying,
+                                                  QVariant::fromValue(atm_iv));
 
-    // Persist the latest ATM IV for the day — IV percentile pill reads
-    // back the trailing 90-day window from this table. Idempotent UPSERT
-    // keyed on (underlying, today) so the last refresh of the day wins.
-    // P1: this runs on every chain publish (seconds apart, UI thread) and the upsert is a
-    // synchronous SQLite write — at most once a minute per underlying is plenty for a
-    // daily series, and the last write of the day still wins.
+    // The day's value of this expiry, for the IV percentile. A synchronous SQLite write on
+    // the UI thread for a daily series: once a minute per chain is plenty, the last one stays.
+    const QString topic = chain_topic(chain.broker_id, chain.underlying, chain.expiry);
     const qint64 now_ms = QDateTime::currentMSecsSinceEpoch();
-    if (atm_iv > 0 && now_ms - iv_persist_ms_.value(chain.underlying, 0) >= kIvPersistMinGapMs) {
-        iv_persist_ms_[chain.underlying] = now_ms;
-        const QString today = QDate::currentDate().toString(Qt::ISODate);
-        auto r = fincept::IvHistoryRepository::instance().upsert(chain.underlying, today, atm_iv);
-        if (r.is_err()) {
-            LOG_DEBUG("OptionChain", QString("iv_history upsert failed: %1").arg(QString::fromStdString(r.error())));
-        }
-    }
-
-    LOG_DEBUG("OptionChain", QString("Published ATM IV %1=%2 (CE=%3 PE=%4)")
-                                 .arg(chain.underlying)
-                                 .arg(atm_iv, 0, 'f', 4)
-                                 .arg(atm_ce_iv, 0, 'f', 4)
-                                 .arg(atm_pe_iv, 0, 'f', 4));
-}
-
-void OptionChainService::enrich_with_greeks(const OptionChain& chain, const QString& topic) {
-    if (chain.rows.isEmpty() || chain.spot <= 0)
+    if (now_ms - iv_persist_ms_.value(topic, 0) < kIvPersistMinGapMs)
         return;
-
-    const double r = risk_free_rate_for(chain.broker_id);
-    const double t = compute_t_years(chain.expiry);
-    // q=0 for indices and stocks v1 (no per-stock dividend lookup yet).
-    const double q = 0.0;
-    const qint64 now_ms = QDateTime::currentMSecsSinceEpoch();
-
-    // Solve each leg that is due (outside the per-token throttle and priced), caching
-    // the valid results; an invalid solve leaves the leg's earlier cached value alone.
-    int recomputed = 0;
-    int solved = 0;
-    auto solve_leg = [&](qint64 token, double strike, const fincept::trading::BrokerQuote& quote, bool is_call) {
-        if (token == 0)
-            return;
-        const qint64 last = last_greeks_compute_ms_.value(token, 0);
-        if (now_ms - last < kGreeksThrottleMs && (greeks_cache_.contains(token) || iv_cache_.contains(token)))
-            return; // throttled — cached values are applied below
-        // Pick mid price when both bid/ask are present, else LTP. Skip when
-        // we have no usable price — the IV solve would just fail.
-        double price = 0;
-        if (quote.bid > 0 && quote.ask > 0)
-            price = 0.5 * (quote.bid + quote.ask);
-        else if (quote.ltp > 0)
-            price = quote.ltp;
-        if (price <= 0)
-            return;
-        last_greeks_compute_ms_[token] = now_ms;
-        ++recomputed;
-        const ChainLegGreeks leg = chain_leg_greeks(chain.spot, strike, t, r, q, is_call, price);
-        if (!leg.greeks.valid)
-            return;
-        greeks_cache_.insert(token, leg.greeks);
-        iv_cache_.insert(token, leg.iv);
-        ++solved;
-    };
-
-    for (const auto& row : chain.rows) {
-        solve_leg(row.ce_token, row.strike, row.ce_quote, /*is_call*/ true);
-        solve_leg(row.pe_token, row.strike, row.pe_quote, /*is_call*/ false);
-    }
-
-    // Fully throttled with nothing cached yet: nothing to add to what is published.
-    if (recomputed == 0 && iv_cache_.isEmpty() && greeks_cache_.isEmpty())
-        return;
-
-    // Apply the caches to a working copy and republish (also when every leg was
-    // throttled, so the cached Greeks + ATM IV side effect still go out).
-    OptionChain enriched = chain;
-    for (auto& row : enriched.rows) {
-        if (row.ce_token != 0) {
-            if (auto it = iv_cache_.constFind(row.ce_token); it != iv_cache_.constEnd())
-                row.ce_iv = it.value();
-            if (auto it = greeks_cache_.constFind(row.ce_token); it != greeks_cache_.constEnd())
-                row.ce_greeks = it.value();
-        }
-        if (row.pe_token != 0) {
-            if (auto it = iv_cache_.constFind(row.pe_token); it != iv_cache_.constEnd())
-                row.pe_iv = it.value();
-            if (auto it = greeks_cache_.constFind(row.pe_token); it != greeks_cache_.constEnd())
-                row.pe_greeks = it.value();
-        }
-    }
-    fincept::datahub::DataHub::instance().publish(topic, QVariant::fromValue(enriched));
-    publish_atm_iv(enriched);
-    commit_enriched_chain(enriched);
-    LOG_DEBUG(
-        "OptionChain",
-        QString("Greeks: %1 of %2 recomputed legs solved; republished %3").arg(solved).arg(recomputed).arg(topic));
-}
-
-double OptionChainService::compute_max_pain(const QVector<OptionChainRow>& rows) {
-    // Max pain = strike that minimises total cash payout to OTM option holders
-    // at expiry. For each candidate strike S*, sum:
-    //   CE pain = sum over strikes K < S* of (S* - K) × CE_OI(K)
-    //   PE pain = sum over strikes K > S* of (K - S*) × PE_OI(K)
-    // Total pain = CE pain + PE pain. The strike with minimum total pain is
-    // the one option writers would prefer the underlying to settle at.
-    if (rows.isEmpty())
-        return 0;
-    // No open interest at all (pre-open, or a provider that omits OI) makes every
-    // candidate's pain 0, so the "minimum" was simply the first — lowest — strike,
-    // shown as a confident Max Pain. There is no answer; report none (the header
-    // renders a dash for 0).
-    bool any_oi = false;
-    for (const auto& r : rows) {
-        if (r.ce_quote.oi > 0 || r.pe_quote.oi > 0) {
-            any_oi = true;
-            break;
-        }
-    }
-    if (!any_oi)
-        return 0;
-    double best_strike = rows.first().strike;
-    double best_pain = std::numeric_limits<double>::infinity();
-    for (const auto& candidate : rows) {
-        double pain = 0;
-        const double S = candidate.strike;
-        for (const auto& r : rows) {
-            if (r.strike < S)
-                pain += (S - r.strike) * double(r.ce_quote.oi);
-            else if (r.strike > S)
-                pain += (r.strike - S) * double(r.pe_quote.oi);
-        }
-        if (pain < best_pain) {
-            best_pain = pain;
-            best_strike = S;
-        }
-    }
-    return best_strike;
+    const ExpiryVenue venue = expiry_venue(chain.broker_id);
+    const QDateTime at = QDateTime::fromMSecsSinceEpoch(chain.timestamp_ms, QTimeZone::UTC);
+    const double days_left = option_years_left(chain.expiry, venue, at).value_or(0.0) * 365.0;
+    if (days_left < 1.0 / 24.0)
+        return; // in the last hour the figure is mostly the bid / ask spread
+    iv_persist_ms_[topic] = now_ms;
+    const auto r = fincept::IvHistoryRepository::instance().upsert(
+        {chain.underlying, parse_option_expiry(chain.expiry).toString(Qt::ISODate),
+         at.toTimeZone(expiry_time_zone(venue)).date().toString(Qt::ISODate), days_left, atm_iv});
+    if (r.is_err())
+        LOG_DEBUG("OptionChain", QString("IV history not written: %1").arg(QString::fromStdString(r.error())));
 }
 
 } // namespace fincept::services::options

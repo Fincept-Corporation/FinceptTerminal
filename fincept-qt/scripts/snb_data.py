@@ -11,9 +11,10 @@ API Reference:
 Data URL pattern:
   GET https://data.snb.ch/api/cube/{cube_id}/data/csv/{lang}
     lang:      en | de | fr | it
-    startDate: YYYY-MM  (or YYYY for annual)
-    endDate:   YYYY-MM
+    fromDate:  YYYY, YYYY-MM or YYYY-MM-DD, for cubes of any frequency
+    toDate:    the same (other names, such as startDate, are ignored without an error)
     dimSel:    D0(code1,code2),D1(code3)  — filter specific dimension values
+    Without dates a cube answers with its latest observations only.
 
 Dimensions URL (for discovering series codes):
   GET https://data.snb.ch/api/cube/{cube_id}/dimensions/{lang}
@@ -35,9 +36,12 @@ import sys
 import json
 import io
 import csv
+import re
 import requests
 import traceback
-from typing import Dict, Any, List, Optional
+
+import fincept_connector as fc
+from typing import Dict, Any, List, Optional, Tuple
 from datetime import datetime, timezone
 
 
@@ -46,45 +50,59 @@ DEFAULT_LANG    = "en"
 DEFAULT_TIMEOUT = 30
 
 # ---------------------------------------------------------------------------
-# Verified SNB Cube catalogue  (tested 2026-02)
+# SNB cube catalogue. The codes and their meaning are those of the /dimensions endpoint. "unit" is
+# the unit of the values; "other_units" names codes of the cube that are measured differently.
 # ---------------------------------------------------------------------------
 
 CUBES = {
     # --- Monetary policy / interest rates ---
     "snbgwdzid":  {"name": "SNB Policy Rate & Money Market Rates (daily)",
-                   "category": "monetary_policy", "freq": "daily",
-                   "series": "LZ=Policy rate; SARON=SARON rate; ENG=Repo rate; ZIGBL=Sight deposit rate"},
+                   "category": "monetary_policy", "freq": "daily", "unit": "%",
+                   "other_units": {"ZIABP": "discount in basis points", "FREI": "threshold as a factor"},
+                   "series": "LZ=SNB policy rate; SARON=SARON at the close of the trading day; "
+                             "ENG=Special rate (liquidity-shortage financing facility); "
+                             "ZIGBL/ZIG=Interest on sight deposits up to/above the threshold"},
     "zimoma":     {"name": "Money Market Reference Rates — Monthly",
-                   "category": "interest_rates",  "freq": "monthly",
-                   "series": "SARON=SARON; 1TGT=1M target; EG3M=3M Euromarket; EG6M=6M; EG12M=12M"},
+                   "category": "interest_rates",  "freq": "monthly", "unit": "%",
+                   "series": "SARON=SARON; 1TGT=Call money rate (tomorrow next); EG3M=Confederation money "
+                             "market debt register claims, 3 months; SOFR, SONIA, ESTR, TONA, EURIBOR"},
     "rendoblid":  {"name": "Confederation Bond Yields — Daily",
-                   "category": "interest_rates",  "freq": "daily",
-                   "series": "1J-30J = 1Y to 30Y maturity"},
+                   "category": "interest_rates",  "freq": "daily", "unit": "%",
+                   "series": "1J-9J, 10J0, 15J, 20J, 30J=Confederation, 1 to 30 years; 10J1=German "
+                             "government, 10 years; E, K, P, GK, IKH, AAA, AA, A=other CHF borrowers, 8 years"},
     "rendoblim":  {"name": "Confederation Bond Yields — Monthly",
-                   "category": "interest_rates",  "freq": "monthly",
-                   "series": "1J-30J = 1Y to 30Y maturity"},
+                   "category": "interest_rates",  "freq": "monthly", "unit": "%",
+                   "series": "1J-10J, 15J, 20J, 30J=Confederation, 1 to 30 years"},
     "snbiprogq":  {"name": "SNB Conditional Inflation Forecast — Quarterly",
                    "category": "inflation",        "freq": "quarterly",
-                   "series": "Inflation forecasts from past MPAs"},
+                   "unit": "% change from the same quarter of the previous year",
+                   "series": "D0: the monetary policy assessment; D1: BI=observed inflation, P=forecast"},
     # --- Exchange rates ---
     "devkua":     {"name": "CHF Exchange Rates — Annual",
-                   "category": "exchange_rates",   "freq": "annual",
-                   "series": "EUR1, USD1, JPY100, GBP1, CNY1, CAD1, AUD1, etc."},
+                   "category": "exchange_rates",   "freq": "annual", "unit": "CHF",
+                   "series": "CHF per 1 or per 100 units: EUR1, USD1, JPY100, GBP1, CNY100, CAD1, AUD1, etc."},
     "devkum":     {"name": "CHF Exchange Rates — Monthly",
-                   "category": "exchange_rates",   "freq": "monthly",
-                   "series": "D0: M0=monthly avg / M1=end-of-month; D1: EUR1,USD1,JPY100,GBP1,CNY1..."},
+                   "category": "exchange_rates",   "freq": "monthly", "unit": "CHF",
+                   "series": "D0: M0=monthly average / M1=end of month; D1: CHF per 1 or per 100 units "
+                             "(EUR1, USD1, JPY100, GBP1, CNY100...)"},
     # --- Monetary aggregates ---
     "snbmonagg":  {"name": "Monetary Aggregates M1, M2, M3",
-                   "category": "monetary",         "freq": "monthly",
-                   "series": "D0: B=level/VV=YoY change; D1: GM1,GM2,GM3,ET,S0,S1,S2"},
+                   "category": "monetary",         "freq": "monthly", "unit": "CHF million",
+                   "other_units": {"VV": "changes in %"},
+                   "series": "D0: B=level/VV=change from the same month of the previous year; D1: GM1, GM2, "
+                             "GM3=M1, M2, M3; B=currency; S0=sight deposits; ET=transaction accounts; "
+                             "S1=savings deposits; T=time deposits"},
     # --- External / reserves ---
     "snbimfra":   {"name": "Foreign Exchange Reserves (IMF template)",
-                   "category": "external",         "freq": "monthly",
-                   "series": "T0=total reserves; T1=foreign currency; T2=gold; T3=SDR"},
-    # --- Bonds / capital market ---
-    "capcollvf":  {"name": "Capital Market — Bond Issues",
+                   "category": "external",         "freq": "monthly", "unit": "million",
+                   "other_units": {"GF": "gold weight in thousand fine ounces"},
+                   "series": "D0: T0=total; T1=official reserve assets; T2=foreign currency reserves; "
+                             "T7=gold; 3SSZR=SDRs; D1: T0=in CHF, T1=in USD"},
+    # --- Capital market ---
+    "capcollvf":  {"name": "Collective Investment Schemes — Assets and Liabilities",
                    "category": "capital_market",   "freq": "quarterly",
-                   "series": "Domestic and foreign bond issues by sector"},
+                   "series": "D0: I=total, DS=towards Switzerland; D1: VT=total assets, NT=net assets, "
+                             "T0=investments, AB=shares, O=bonds, G=money market instruments"},
 }
 
 # Convenience groups
@@ -153,9 +171,9 @@ class SNBWrapper:
         url    = f"{BASE_URL}/cube/{cube_id}/data/csv/{self.lang}"
         params: Dict[str, str] = {}
         if start_date:
-            params["startDate"] = start_date
+            params["fromDate"] = start_date
         if end_date:
-            params["endDate"] = end_date
+            params["toDate"] = end_date
         if dim_sel:
             params["dimSel"] = dim_sel
         resp = self.session.get(url, params=params, timeout=DEFAULT_TIMEOUT)
@@ -168,6 +186,79 @@ class SNBWrapper:
         resp = self.session.get(url, timeout=DEFAULT_TIMEOUT)
         resp.raise_for_status()
         return resp.json()
+
+    @staticmethod
+    def _labels(dimension: Dict[str, Any], codes: List[str], fx: bool) -> Dict[str, str]:
+        """
+        {code: name} from one dimension of a cube, whose items form a tree of headings. A name is the
+        item's own text, with as many of its headings as it takes to tell the codes apart; a bare
+        "3-month" always gets its heading, and "Total" is named by it.
+        """
+        paths: Dict[str, List[str]] = {}
+
+        def walk(items: Any, above: List[str]) -> None:
+            for item in items or []:
+                path = above + [" ".join(str(item.get("name") or "").split())]
+                walk(item.get("dimensionItems"), path)
+                if item.get("id") is not None:
+                    paths[str(item["id"])] = path
+
+        walk(dimension.get("dimensionItems"), [])
+        used: Dict[str, List[str]] = {}
+        for code in codes:
+            path = paths.get(code) or [code]
+            quote = re.search(r"\b([A-Z]{3}) (\d+)$", path[-1]) if fx else None
+            if quote:  # "Japan – JPY 100"
+                path = [f"CHF per {quote.group(2)} {quote.group(1)}"]
+            elif len(path) > 1 and path[-1] == "Total":
+                path = path[:-1]
+            used[code] = path
+        depth = {code: 2 if len(path) > 1 and re.match(r"\d+[ -](day|week|month|year)s?$", path[-1]) else 1
+                 for code, path in used.items()}
+        while True:
+            names = {code: ", ".join(path[-depth[code]:]) for code, path in used.items()}
+            texts = list(names.values())
+            twice = [c for c in names if texts.count(names[c]) > 1 and depth[c] < len(used[c])]
+            if not twice:
+                return names
+            for code in twice:
+                depth[code] += 1
+
+    @classmethod
+    def _series_names(cls, dimensions: Dict[str, Any], keys: List[str],
+                      fx: bool = False) -> Tuple[Dict[str, str], List[str]]:
+        """
+        Plain names for the columns ("M0__USD1" is "CHF per 1 USD"), and apart from them the texts of
+        the dimensions that are the same for every column ("Monthly average").
+        """
+        dims  = dimensions.get("dimensions") or []
+        parts = {key: key.split("__") for key in keys}
+        if not dims or not keys or any(len(p) != len(dims) for p in parts.values()):
+            return {}, []
+        codes   = [list(dict.fromkeys(p[i] for p in parts.values())) for i in range(len(dims))]
+        labels  = [cls._labels(dim, codes[i], fx) for i, dim in enumerate(dims)]
+        varying = [i for i in range(len(dims)) if len(codes[i]) > 1] or [len(dims) - 1]
+        names   = {key: ", ".join(labels[i][p[i]] for i in varying) for key, p in parts.items()}
+        return names, [labels[i][codes[i][0]] for i in range(len(dims)) if i not in varying]
+
+    def _describe(self, cube_id: str, keys: List[str]) -> Dict[str, Any]:
+        """Names, unit and shared description of the columns; without names if the lookup fails."""
+        info = CUBES.get(cube_id, {})
+        out: Dict[str, Any] = {}
+        if info.get("unit"):
+            codes = {code for key in keys for code in key.split("__")}
+            out["unit"] = "; ".join([info["unit"]] + [text for code, text in info.get("other_units", {}).items()
+                                                      if code in codes])
+        try:
+            names, shared = self._series_names(self._get_dimensions(cube_id), keys,
+                                               info.get("category") == "exchange_rates")
+        except (requests.exceptions.RequestException, ValueError):
+            names, shared = {}, []
+        if names:
+            out["series_names"] = names
+        if shared:
+            out["note"] = ", ".join(shared)
+        return out
 
     def _parse_csv(self, text: str) -> Dict[str, Any]:
         """
@@ -242,11 +333,29 @@ class SNBWrapper:
         }
 
     @staticmethod
-    def _staleness(rows: List[Dict[str, Any]], freq: str, pub_date: str) -> Dict[str, Any]:
+    def _period_end(text: str) -> Optional[datetime]:
+        """First day after the period "2026-12-24", "2026-12", "2026-Q4" or "2026" (a day itself)."""
+        try:
+            if len(text) >= 10:
+                return datetime.strptime(text[:10], "%Y-%m-%d")
+            if len(text) == 7:
+                year = int(text[:4])
+                month = 3 * int(text[6]) if text[5] == "Q" else int(text[5:7])
+                return datetime(year + (month == 12), 1 if month == 12 else month + 1, 1)
+            if len(text) == 4:
+                return datetime(int(text) + 1, 1, 1)
+        except ValueError:
+            pass
+        return None
+
+    @classmethod
+    def _staleness(cls, rows: List[Dict[str, Any]], freq: str, pub_date: str,
+                   end_date: Optional[str] = None) -> Dict[str, Any]:
         """
         Flag a cube whose newest observation is far older than its frequency allows. The SNB stopped
         updating some cubes (rendoblid / rendoblim end in July 2025, last published 2025-09-01)
-        while still serving them, so the panel would present year-old yields as current.
+        while still serving them, so the panel would present year-old yields as current. A request for
+        a past range is measured against the end of that range.
         """
         latest = ""
         for row in rows:
@@ -254,22 +363,13 @@ class SNBWrapper:
                 d = str(row.get("date", ""))
                 if d > latest:
                     latest = d
-        if not latest:
+        end = cls._period_end(latest)
+        if end is None:
             return {}
-        try:
-            if len(latest) >= 10:
-                end = datetime.strptime(latest[:10], "%Y-%m-%d")
-            elif len(latest) == 7:
-                y, m = int(latest[:4]), int(latest[5:7])
-                end = datetime(y + (m == 12), 1 if m == 12 else m + 1, 1)  # first day after the month
-            elif len(latest) == 4:
-                end = datetime(int(latest) + 1, 1, 1)
-            else:
-                return {}
-        except ValueError:
-            return {}
+        asked = cls._period_end((end_date or "").strip())
+        until = min(datetime.now(), asked) if asked else datetime.now()
         max_age = {"daily": 30, "monthly": 120, "quarterly": 200, "annual": 550}.get(freq, 120)
-        age_days = (datetime.now() - end).days
+        age_days = (until - end).days
         if age_days <= max_age:
             return {}
         notice = f"Latest SNB observation is {latest}"
@@ -285,9 +385,10 @@ class SNBWrapper:
             text   = self._fetch_csv(cube_id, start_date, end_date, dim_sel)
             parsed = self._parse_csv(text)
             info   = CUBES.get(cube_id, {})
-            stale  = self._staleness(parsed["data"], info.get("freq", ""), parsed["publishing_date"])
+            stale  = self._staleness(parsed["data"], info.get("freq", ""), parsed["publishing_date"], end_date)
             return {
                 **stale,
+                **self._describe(cube_id, parsed["series"]),
                 "success":         True,
                 "cube":            cube_id,
                 "cube_name":       info.get("name", cube_id),
@@ -302,9 +403,9 @@ class SNBWrapper:
                 "url":             f"{BASE_URL}/cube/{cube_id}/data/csv/{self.lang}",
                 "timestamp":       int(datetime.now(timezone.utc).timestamp()),
             }
-        except requests.exceptions.HTTPError as e:
+        except requests.exceptions.RequestException as e:
             sc = e.response.status_code if e.response is not None else None
-            return SNBError(cube_id, str(e), sc).to_dict()
+            return SNBError(cube_id, fc.request_error("The Swiss National Bank", e), sc).to_dict()
         except Exception as e:
             return SNBError(cube_id, str(e)).to_dict()
 
@@ -314,21 +415,22 @@ class SNBWrapper:
 
     def get_policy_rate(self, start_date: Optional[str] = None,
                         end_date: Optional[str] = None) -> Dict[str, Any]:
-        """SNB policy rate, SARON, and sight deposit rate (cube: snbgwdzid)."""
-        return self._fetch_cube("snbgwdzid", start_date, end_date,
+        """SNB policy rate, SARON, special rate and sight deposit rate (cube: snbgwdzid), one year by
+        default: without a start this daily cube answers with its last few days only."""
+        return self._fetch_cube("snbgwdzid", start_date or (None if end_date else fc.ago(years=1)), end_date,
                                 dim_sel="D0(LZ,SARON,ENG,ZIGBL)")
 
     def get_money_market_rates(self, start_date: Optional[str] = None,
                                end_date: Optional[str] = None) -> Dict[str, Any]:
         """SARON and money market reference rates — monthly (cube: zimoma)."""
         return self._fetch_cube("zimoma", start_date, end_date,
-                                dim_sel="D0(SARON,EG3M,EG6M,EG12M,1TGT)")
+                                dim_sel="D0(SARON,1TGT,EG3M)")
 
     def get_bond_yields_daily(self, start_date: Optional[str] = None,
                               end_date: Optional[str] = None) -> Dict[str, Any]:
         """Swiss Confederation bond yields — daily (cube: rendoblid)."""
         return self._fetch_cube("rendoblid", start_date, end_date,
-                                dim_sel="D0(2J,5J,10J,20J,30J)")
+                                dim_sel="D0(2J,5J,10J0,20J,30J)")
 
     def get_bond_yields_monthly(self, start_date: Optional[str] = None,
                                 end_date: Optional[str] = None) -> Dict[str, Any]:
@@ -340,7 +442,7 @@ class SNBWrapper:
                                    end_date: Optional[str] = None) -> Dict[str, Any]:
         """CHF exchange rates vs major currencies — monthly averages (cube: devkum)."""
         return self._fetch_cube("devkum", start_date, end_date,
-                                dim_sel="D0(M0),D1(EUR1,USD1,JPY100,GBP1,CNY1,CAD1,AUD1,SEK1,NOK1)")
+                                dim_sel="D0(M0),D1(EUR1,USD1,JPY100,GBP1,CNY100,CAD1,AUD1,SEK100,NOK100)")
 
     def get_exchange_rates_annual(self, start_date: Optional[str] = None,
                                   end_date: Optional[str] = None) -> Dict[str, Any]:
@@ -383,6 +485,8 @@ class SNBWrapper:
                 "success": r.get("success"),
                 "count":   r.get("count"),
                 "latest":  r.get("data", [{}])[-1] if r.get("data") else None,
+                "unit":    r.get("unit"),
+                "series_names": r.get("series_names"),
             }
         return {
             "success":   True,
@@ -403,9 +507,9 @@ class SNBWrapper:
             data = self._get_dimensions(cube_id)
             return {"success": True, "cube": cube_id, "data": data,
                     "source": "Swiss National Bank"}
-        except requests.exceptions.HTTPError as e:
+        except requests.exceptions.RequestException as e:
             sc = e.response.status_code if e.response is not None else None
-            return SNBError(cube_id, str(e), sc).to_dict()
+            return SNBError(cube_id, fc.request_error("The Swiss National Bank", e), sc).to_dict()
         except Exception as e:
             return SNBError(cube_id, str(e)).to_dict()
 
@@ -436,11 +540,11 @@ class SNBWrapper:
 
 COMMANDS = {
     "policy_rate":      "[start] [end]              — SNB policy rate + SARON",
-    "saron":            "[start] [end]              — Money market reference rates",
+    "saron":            "[start] [end]              — Money market reference rates (monthly)",
     "bond_yields":      "[start] [end]              — Confederation bond yields (monthly)",
     "bond_yields_d":    "[start] [end]              — Confederation bond yields (daily)",
-    "exchange_rates":   "[start] [end]              — CHF monthly FX rates",
-    "exchange_rates_a": "[start] [end]              — CHF annual FX rates",
+    "exchange_rates":   "[start] [end]              — CHF per foreign currency, monthly averages",
+    "exchange_rates_a": "[start] [end]              — CHF per foreign currency, annual averages",
     "monetary":         "[start] [end]              — M1/M2/M3 aggregates",
     "monetary_full":    "[start] [end]              — All monetary aggregate components",
     "fx_reserves":      "[start] [end]              — Foreign exchange reserves",

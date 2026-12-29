@@ -3,6 +3,7 @@
 
 #include "core/currency/Currency.h"
 #include "core/market/InstrumentCurrency.h"
+#include "core/market/MarketProfile.h"
 #include "core/market/MarketSessions.h"
 #include "ui/formatting/FormatSettings.h"
 #include "ui/formatting/NumberFormat.h"
@@ -137,10 +138,10 @@ QString default_benchmark_for(const QString& symbol) {
     return bt_index_for_venue(core::market::venue_for_symbol(symbol.trimmed()));
 }
 
-QString default_symbol_for_locale() {
-    const QString cc = QLocale::territoryToCode(fmt::FormatSettings::instance().locale().territory());
-    const QString idx = cc.isEmpty() ? QString() : bt_index_for_venue(core::market::venue_by_code(cc));
-    return idx.isEmpty() ? QStringLiteral("SPY") : idx;
+QString default_symbol_for_market() {
+    const auto& home = core::market::MarketProfileStore::instance().current();
+    const QString idx = bt_index_for_venue(core::market::venue_by_code(home.venues.value(0)));
+    return idx.isEmpty() ? home.benchmark_etf : idx;
 }
 
 namespace {

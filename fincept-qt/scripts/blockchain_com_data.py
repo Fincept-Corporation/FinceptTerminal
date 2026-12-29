@@ -9,6 +9,8 @@ import os
 import requests
 from typing import Dict, Any, Optional, List
 
+import fincept_connector as fc
+
 BASE_URL = "https://api.blockchain.info"
 
 session = requests.Session()
@@ -33,10 +35,8 @@ def _make_request(endpoint: str, params: Dict = None) -> Any:
             return json.loads(text)
         except (json.JSONDecodeError, ValueError):
             return {"value": text}
-    except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}: {str(e)}"}
     except requests.exceptions.RequestException as e:
-        return {"error": f"Request failed: {str(e)}"}
+        return {"error": fc.request_error("Blockchain.com", e)}
 
 
 def get_stats() -> Any:

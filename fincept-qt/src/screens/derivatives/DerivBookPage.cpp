@@ -1,12 +1,20 @@
 #include "screens/derivatives/DerivBookPage.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
+#include "core/market/MarketProfile.h"
+#include "core/market/MarketSessions.h"
 #include "datahub/DataHub.h"
 #include "services/markets/MarketDataService.h"
+#include "services/options/BookSettlement.h"
 #include "services/options/CurveDataService.h"
 #include "services/options/DerivBookStore.h"
+#include "services/options/ExchangeOptionsService.h"
 #include "services/options/FreeOptionChainService.h"
+#include "services/options/HeldContracts.h"
+#include "services/options/OptionExpiry.h"
 #include "ui/charts/BarChart.h"
+#include "ui/charts/TimeSeriesChart.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
@@ -34,6 +42,7 @@
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
+#include <QScrollBar>
 #include <QSortFilterProxyModel>
 #include <QSpinBox>
 #include <QSplitter>
@@ -55,14 +64,54 @@ namespace mk = services::options::market;
 namespace fmt = fincept::ui::formatting;
 using services::options::CurveDataService;
 using services::options::DerivBookStore;
+using services::options::ExchangeOptionsService;
 using services::options::FreeOptionChainService;
 
 namespace {
 
 constexpr const char* kDbpCtx = "fincept::screens::deriv::DerivBookPage";
 
+/// Where a new position starts: on the chain at hand; else a share of the user's own market, and an
+/// option on SPY or, elsewhere, on the first index of the home exchange (an empty box without one).
+void dbp_fill_new(bk::BookPosition& p, const DerivContext* ctx) {
+    const bool option = p.kind == QLatin1String("option");
+    if (!option && p.kind != QLatin1String("stock"))
+        return;
+    auto& store = core::market::MarketProfileStore::instance();
+    if (ctx && ctx->chain()) {
+        const auto chain = ctx->chain();
+        p.underlying = chain->symbol;
+        if (chain->foreign()) {
+            p.currency = chain->currency;
+            if (option)
+                p.multiplier = chain->contract_size();
+        }
+    } else if (option && core::market::uncovered_option_market().isEmpty()) {
+        p.underlying = QStringLiteral("SPY");
+    } else {
+        p.underlying = option ? QString() : core::market::default_symbol(store.current());
+        p.currency = store.home_currency();
+        const QString home = ExchangeOptionsService::home_country();
+        if (const auto list = option ? ExchangeOptionsService::instance().underlyings_now(home) : nullptr) {
+            p.underlying = services::options::exchange::default_underlying(*list);
+            for (const auto& u : list->rows)
+                if (u.symbol == p.underlying && u.multiplier > 0)
+                    p.multiplier = u.multiplier;
+        }
+    }
+}
+
 QString dbp_tr(const char* s) {
     return QCoreApplication::translate(kDbpCtx, s);
+}
+
+/// The underlying of swaps, "USD rates": saved in English, shown in the user's language.
+QString dbp_rates_name(const QString& currency) {
+    return dbp_tr("%1 rates").arg(currency.toUpper());
+}
+
+QString dbp_exposure_label(const bk::Exposure& e) {
+    return e.key.startsWith(QLatin1String("RATES:")) ? dbp_rates_name(e.currency) : e.label;
 }
 
 QString dbp_dash() {
@@ -73,14 +122,38 @@ QString dbp_date(const QDate& d) {
     return d.isValid() ? d.toString(QStringLiteral("d MMM yy")) : dbp_dash();
 }
 
-/// What a position needs fetched: "C:<key>" a chain, "Q:<key>" a spot quote, "F:<root>" futures months.
+/// The date in New York, where the chains of this page trade: an option is not over because it is already
+/// tomorrow in Mumbai.
+QDate dbp_today() {
+    using services::options::ExpiryVenue;
+    return QDateTime::currentDateTimeUtc().toTimeZone(services::options::expiry_time_zone(ExpiryVenue::US)).date();
+}
+
+bool dbp_us_session(const QDate& d) {
+    const core::market::Venue* nyse = core::market::venue_by_code(QStringLiteral("NYSE"));
+    return nyse && core::market::is_trading_day(*nyse, d);
+}
+
+bool dbp_expired(const bk::BookLeg& l) {
+    return l.is_option() && l.expiry.isValid() && l.expiry < dbp_today();
+}
+
+/// Whether the leg waits for the closing price of its last day.
+bool dbp_wants_close(const bk::BookPosition& p, const bk::BookLeg& l) {
+    return dbp_expired(l) && !(l.settle_spot > 0) &&
+           !bk::may_settle_in_the_morning(bk::underlying_key(p.underlying), l.expiry, dbp_us_session);
+}
+
+/// What a position needs fetched: "C:<key>" a chain, "Q:<key>" a spot quote, "F:<root>" futures months,
+/// "H:<key>" the closing prices that expired options settled at.
 QStringList dbp_items(const bk::BookPosition& p) {
     QStringList out;
-    bool option = false, stock = false, future = false;
+    bool option = false, stock = false, future = false, close = false;
     for (const bk::BookLeg& l : p.legs) {
-        option = option || l.is_option();
+        option = option || (l.is_option() && !dbp_expired(l));
         stock = stock || l.type == bk::LegType::Stock;
         future = future || l.type == bk::LegType::Future;
+        close = close || dbp_wants_close(p, l);
     }
     const QString key = bk::underlying_key(p.underlying);
     if (key.isEmpty())
@@ -91,6 +164,8 @@ QStringList dbp_items(const bk::BookPosition& p) {
         out << QStringLiteral("Q:") + key;
     if (future)
         out << QStringLiteral("F:") + key;
+    if (close)
+        out << QStringLiteral("H:") + key;
     return out;
 }
 
@@ -120,6 +195,28 @@ QStandardItem* dbp_cell(const QString& text, double sort_value = std::nan("")) {
         it->setData(sort_value, Qt::UserRole);
     it->setEditable(false);
     return it;
+}
+
+/// Books that are not saved ones: what the accounts hold.
+const QLatin1String kDbpLive("@live");
+const QLatin1String kDbpPaper("@paper");
+
+/// Refills a detail table in place: prices of held positions come every second, and neither the order the user
+/// sorted by nor the scroll position may jump then.
+void dbp_refill(QStandardItemModel* model, const QStringList& headers, const QList<QList<QStandardItem*>>& rows) {
+    auto* table = qobject_cast<QTableView*>(model->parent());
+    const int scrolled = table ? table->verticalScrollBar()->value() : 0;
+    model->setRowCount(0);
+    model->setColumnCount(static_cast<int>(headers.size()));
+    model->setHorizontalHeaderLabels(headers);
+    for (const auto& row : rows)
+        model->appendRow(row);
+    if (!table)
+        return;
+    const int by = table->horizontalHeader()->sortIndicatorSection();
+    if (by >= 0 && by < headers.size())
+        model->sort(by, table->horizontalHeader()->sortIndicatorOrder());
+    table->verticalScrollBar()->setValue(scrolled);
 }
 
 QStandardItem* dbp_text_cell(const QString& text) {
@@ -273,6 +370,14 @@ class DbpEditDialog : public QDialog {
         legs_note_ = make_note(this, QString());
         vl->addWidget(legs_note_);
 
+        settle_box_ = new QWidget(this);
+        settle_grid_ = new QGridLayout(settle_box_);
+        settle_grid_->setContentsMargins(0, 0, 0, 0);
+        settle_grid_->setHorizontalSpacing(10);
+        settle_grid_->setVerticalSpacing(4);
+        vl->addWidget(settle_box_);
+        QObject::connect(opt_expiry_, &QDateEdit::dateChanged, this, [this] { show_settle(); });
+
         notes_ = new QPlainTextEdit(p.notes, this);
         notes_->setPlaceholderText(dbp_tr("Notes (optional)"));
         notes_->setMaximumHeight(fm.height() * 4 + 12);
@@ -340,6 +445,47 @@ class DbpEditDialog : public QDialog {
             legs_note_->setText(dbp_tr("Legs (edit them on the STRATEGY page and add the strategy again):") +
                                 QLatin1Char('\n') + lines.join(QLatin1Char('\n')));
         }
+        show_settle();
+    }
+
+    /// One field per expiry date that has passed: the price of the underlying the options settled at.
+    void show_settle() {
+        QMap<QDate, double> wanted;
+        const int k = kind_->currentIndex();
+        if (k == 0 || k == 4)
+            for (const bk::BookLeg& l : in_.legs)
+                if (dbp_expired(l) && (k == 4 || l.expiry == opt_expiry_->date()))
+                    wanted.insert(l.expiry, l.settle_spot);
+        if (k == 0 && opt_expiry_->date() < dbp_today() && !wanted.contains(opt_expiry_->date()))
+            wanted.insert(opt_expiry_->date(), 0.0);
+        settle_box_->setVisible(!wanted.isEmpty());
+        if (wanted.keys() == settle_.keys())
+            return;
+        settle_.clear();
+        qDeleteAll(settle_box_->findChildren<QWidget*>(Qt::FindDirectChildrenOnly));
+        int at = 0;
+        for (auto it = wanted.cbegin(); it != wanted.cend(); ++it, ++at) {
+            QDoubleSpinBox* spin = make_spin(settle_box_, it.value(), 0, 1e9, 4);
+            spin->setSpecialValueText(dbp_tr("not known"));
+            const QString caption = dbp_tr("UNDERLYING WHEN IT EXPIRED, %1").arg(dbp_date(it.key()));
+            spin->setAccessibleName(caption);
+            spin->setToolTip(
+                dbp_tr("Left at \u201Cnot known\u201D, the close of that day is filled in. Type the price yourself "
+                       "for index options that settled in the morning (monthly SPX, NDX and RUT; VIX), and "
+                       "after a stock split since then."));
+            add_field(settle_grid_, at / 2, at % 2, caption, spin);
+            settle_.insert(it.key(), spin);
+        }
+    }
+
+    /// The typed settlement prices into the legs. One of another underlying does not count for this one.
+    void take_settle(bk::BookPosition& p) const {
+        const bool same = bk::underlying_key(p.underlying) == bk::underlying_key(in_.underlying);
+        for (bk::BookLeg& l : p.legs) {
+            const QDoubleSpinBox* spin = l.is_option() ? settle_.value(l.expiry) : nullptr;
+            const double typed = spin ? spin->value() : 0.0;
+            l.settle_spot = same || std::fabs(typed - l.settle_spot) > 1e-9 ? typed : 0.0;
+        }
     }
 
     void use_chain_mid() {
@@ -351,6 +497,11 @@ class DbpEditDialog : public QDialog {
         auto fill = [this](const services::options::FreeOptionChainService::ChainPtr& c) {
             if (!c || !c->ok())
                 return false;
+            if (c->foreign()) {
+                currency_->setText(c->currency);
+                if (c->multiplier > 0)
+                    opt_mult_->setValue(c->multiplier);
+            }
             const QDate d = opt_expiry_->date();
             for (int e = 0; e < c->expiries.size(); ++e) {
                 if (c->expiries[e].date != d)
@@ -360,8 +511,12 @@ class DbpEditDialog : public QDialog {
                     opt_price_->setValue(mid);
                     if (iv > 0)
                         opt_iv_->setValue(iv * 100.0);
-                    mid_status_->setText(dbp_tr("Mid %1, IV %2 (%3, delayed)")
-                                             .arg(fmt::number(mid, 2), vol_pct(iv), c->source_label));
+                    mid_status_->setText(c->foreign()
+                                             ? dbp_tr("Price %1, IV %2 (%3, %4)")
+                                                   .arg(fmt::number(mid, 2), vol_pct(iv), data_text(c->source_label),
+                                                        ExchangeOptionsService::delay_text(*c))
+                                             : dbp_tr("Mid %1, IV %2 (%3, delayed)")
+                                                   .arg(fmt::number(mid, 2), vol_pct(iv), data_text(c->source_label)));
                     return true;
                 }
                 mid_status_->setText(dbp_tr("The chain has no quote for this strike on that expiry."));
@@ -384,7 +539,7 @@ class DbpEditDialog : public QDialog {
                                  return; // wait for the fresh chain
                              self->mid_btn_->setEnabled(true);
                              if (r.stage == services::options::FreeOptionChainService::Stage::Failed) {
-                                 self->mid_status_->setText(r.message);
+                                 self->mid_status_->setText(data_text(r.message));
                                  return;
                              }
                              fill(r.chain);
@@ -461,6 +616,7 @@ class DbpEditDialog : public QDialog {
             if (p.legs.isEmpty())
                 return fail(dbp_tr("This strategy has no legs."));
         }
+        take_settle(p);
         out_ = p;
         accept();
     }
@@ -501,6 +657,9 @@ class DbpEditDialog : public QDialog {
     QComboBox* sw_side_ = nullptr;
     QDoubleSpinBox* sw_pv_ = nullptr;
     QLabel* legs_note_ = nullptr;
+    QWidget* settle_box_ = nullptr;
+    QGridLayout* settle_grid_ = nullptr;
+    QMap<QDate, QDoubleSpinBox*> settle_; ///< by expiry date
     QPlainTextEdit* notes_ = nullptr;
     QLabel* error_ = nullptr;
 };
@@ -557,14 +716,27 @@ QString DerivBookModel::source_text(bk::MarkSource s) {
     switch (s) {
         case bk::MarkSource::ChainMid: return tr("chain mid");
         case bk::MarkSource::ModelChainIv: return tr("model at chain IV");
+        case bk::MarkSource::Held:
+            return tr("account's own price");
+        case bk::MarkSource::HeldNoGreeks:
+            return tr("account's own price, no Greeks");
         case bk::MarkSource::ModelEntryIv: return tr("model at entry IV");
-        case bk::MarkSource::Intrinsic: return tr("expired: intrinsic");
+        case bk::MarkSource::Intrinsic:
+            return tr("expired: value at expiry");
+        case bk::MarkSource::Unsettled:
+            return tr("expired: price at expiry not known");
         case bk::MarkSource::Spot: return tr("spot");
         case bk::MarkSource::FuturesLast: return tr("futures last");
         case bk::MarkSource::Curve: return tr("Treasury curve");
         case bk::MarkSource::Entry: return tr("entry price (no market data)");
     }
     return {};
+}
+
+QString DerivBookModel::source_text(const bk::LegResult& leg) {
+    if (leg.source == bk::MarkSource::Intrinsic)
+        return tr("expired with the underlying at %1").arg(fmt::number(leg.spot, 2));
+    return source_text(leg.source);
 }
 
 QString DerivBookModel::kind_text(const QString& kind) {
@@ -634,8 +806,13 @@ QVariant DerivBookModel::data(const QModelIndex& index, int role) const {
             return p.notes;
         if (c == kMarked && r) {
             QStringList parts;
-            for (int i = 0; i < r->legs.size(); ++i)
-                parts << tr("Leg %1: %2").arg(i + 1).arg(source_text(r->legs[i].source));
+            bool unsettled = false;
+            for (int i = 0; i < r->legs.size(); ++i) {
+                parts << tr("Leg %1: %2").arg(i + 1).arg(source_text(r->legs[i]));
+                unsettled = unsettled || r->legs[i].source == bk::MarkSource::Unsettled;
+            }
+            if (unsettled)
+                parts << tr("Edit the position to enter the price at expiry. The totals leave it out until then.");
             return parts.join(QLatin1Char('\n'));
         }
         return {};
@@ -654,7 +831,8 @@ QVariant DerivBookModel::data(const QModelIndex& index, int role) const {
         case kKind:
             return kind_text(p.kind);
         case kUnderlying:
-            return p.underlying;
+            return p.underlying == p.currency.toUpper() + QStringLiteral(" rates") ? dbp_rates_name(p.currency)
+                                                                                   : p.underlying;
         case kDetail:
             return detail_text(p);
         case kEntry: {
@@ -700,7 +878,7 @@ QVariant DerivBookModel::data(const QModelIndex& index, int role) const {
                     return QVariant(1e300);
                 return r && r->all_expired ? tr("expired") : dbp_dash();
             }
-            const qint64 days = QDate::currentDate().daysTo(r->nearest_expiry);
+            const qint64 days = dbp_today().daysTo(r->nearest_expiry);
             if (sort)
                 return QVariant(static_cast<double>(days));
             return tr("%1 (%2 d)").arg(dbp_date(r->nearest_expiry)).arg(days);
@@ -708,8 +886,12 @@ QVariant DerivBookModel::data(const QModelIndex& index, int role) const {
         case kMarked: {
             if (!r)
                 return sort ? QVariant(QString()) : QVariant(tr("not valued yet"));
-            QString s = r->legs.size() == 1 ? source_text(r->legs.first().source)
-                                             : (r->stale ? tr("partly at entry prices") : tr("market data"));
+            const bool unsettled = std::any_of(r->legs.cbegin(), r->legs.cend(), [](const bk::LegResult& l) {
+                return l.source == bk::MarkSource::Unsettled;
+            });
+            QString s = r->legs.size() == 1 ? source_text(r->legs.first())
+                        : unsettled         ? source_text(bk::MarkSource::Unsettled)
+                                            : (r->stale ? tr("partly at entry prices") : tr("market data"));
             if (r->as_of.isValid())
                 s += tr(" · %1").arg(r->as_of.toLocalTime().toString(QStringLiteral("d MMM HH:mm")));
             return s;
@@ -730,8 +912,10 @@ QVariant DerivBookModel::headerData(int section, Qt::Orientation orientation, in
             case kMark: return tr("Current mark per share / unit");
             case kValue: return tr("Market value; futures: open P&L (marked to market daily); swaps: present value");
             case kDelta: return tr("Delta in units of the underlying (shares)");
-            case kDollarDelta: return tr("Delta × spot");
-            case kDollarGamma: return tr("Change of dollar delta for a 1% move of the underlying");
+            case kDollarDelta:
+                return tr("Delta × price of the underlying, in the position's currency");
+            case kDollarGamma:
+                return tr("Change of the cash delta for a 1% move of the underlying");
             case kVega: return tr("Value change for +1 volatility point");
             case kTheta: return tr("Value change for one calendar day");
             case kRho: return tr("Value change for +1% of rates (swaps: DV01 × 100)");
@@ -751,9 +935,11 @@ QVariant DerivBookModel::headerData(int section, Qt::Orientation orientation, in
         case kValue: return tr("MKT VALUE");
         case kPnl: return tr("P&L");
         case kDelta: return tr("DELTA");
-        case kDollarDelta: return tr("$ DELTA");
+        case kDollarDelta:
+            return tr("CASH DELTA");
         case kGamma: return tr("GAMMA");
-        case kDollarGamma: return tr("$ GAMMA 1%");
+        case kDollarGamma:
+            return tr("CASH GAMMA 1%");
         case kVega: return tr("VEGA");
         case kTheta: return tr("THETA/DAY");
         case kRho: return tr("RHO 1%");
@@ -812,9 +998,13 @@ void DerivBookPage::build() {
             reload_positions();
             return;
         }
+        if (shows_held()) {
+            book_combo_->setCurrentIndex(book_combo_->findData(QString()));
+            return;
+        }
         bk::BookPosition p;
         p.kind = QStringLiteral("option");
-        p.underlying = ctx_ && ctx_->chain() ? ctx_->chain()->symbol : QStringLiteral("SPY");
+        dbp_fill_new(p, ctx_);
         p.book = book_combo_->currentData().toString();
         edit_position(p, true);
     });
@@ -865,20 +1055,40 @@ void DerivBookPage::build() {
     memory_->restore();
     // Connected after the restore: restoring must not start anything.
     connect(book_combo_, &QComboBox::currentIndexChanged, this, [this] {
+        const bool was_held = held_->running();
         book_memory_->setText(book_combo_->currentData().toString());
+        cancel_marking();
+        held_->stop();
+        if (was_held || shows_held()) { // other positions at prices from elsewhere
+            positions_.clear();
+            market_ = {};
+            failures_.clear();
+            fetched_at_.clear();
+            loaded_ = false;
+        }
         model_->set_positions({});
         show_state();
         reload_positions();
+        if (isVisible())
+            tick_->start();
     });
     connect(&DerivBookStore::instance(), &DerivBookStore::positions_changed, this, [this] {
-        if (loaded_ && !loading_ && isVisible())
+        if (loaded_ && !loading_ && isVisible() && !shows_held())
             reload_positions();
     });
+    held_ = new services::options::HeldContracts(this);
+    connect(held_, &services::options::HeldContracts::positions_changed, this, &DerivBookPage::apply_held);
+    connect(held_, &services::options::HeldContracts::prices_changed, this, [this] {
+        market_ = held_->market();
+        revalue();
+    });
     connect(&CurveDataService::instance(), &CurveDataService::treasury_updated, this, [this] {
+        if (shows_held())
+            return;
         ensure_curve();
         schedule_revalue();
     });
-    set_detail_view(std::clamp(detail_memory_->value(), 0, 2));
+    set_detail_view(std::clamp(detail_memory_->value(), 0, 3));
     retranslate();
     states_->setCurrentIndex(0);
 }
@@ -893,7 +1103,10 @@ QWidget* DerivBookPage::build_toolbar() {
     book_.label(cap, QT_TR_NOOP("BOOK"));
     hl->addWidget(cap);
     book_combo_ = new QComboBox(bar);
+    book_combo_->addItem(tr("Live positions"), kDbpLive);
+    book_combo_->addItem(tr("Paper positions"), kDbpPaper);
     book_combo_->addItem(tr("All books"), QString());
+    book_combo_->setCurrentIndex(2);
     book_combo_->setMinimumContentsLength(14);
     book_combo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     cap->setBuddy(book_combo_);
@@ -921,7 +1134,7 @@ QWidget* DerivBookPage::build_toolbar() {
     book_memory_ = new QLineEdit(bar);
     book_memory_->hide();
     detail_memory_ = new QSpinBox(bar);
-    detail_memory_->setRange(0, 2);
+    detail_memory_->setRange(0, 3);
     detail_memory_->hide();
     exposure_metric_memory_ = new QSpinBox(bar);
     exposure_metric_memory_->setRange(0, 3);
@@ -944,8 +1157,7 @@ void DerivBookPage::add_menu(QMenu* menu) {
             bk::BookPosition p;
             p.kind = kind;
             p.book = book_combo_->currentData().toString();
-            if (kind == QLatin1String("option") || kind == QLatin1String("stock"))
-                p.underlying = ctx_ && ctx_->chain() ? ctx_->chain()->symbol : QStringLiteral("SPY");
+            dbp_fill_new(p, ctx_);
             if (kind == QLatin1String("option") && ctx_ && ctx_->chain() && ctx_->chain()->ok()) {
                 bk::BookLeg l;
                 l.strike = std::round(ctx_->chain()->spot);
@@ -976,6 +1188,8 @@ QWidget* DerivBookPage::build_table(QWidget* parent) {
     table_->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(table_, &QWidget::customContextMenuRequested, this, &DerivBookPage::row_menu);
     connect(table_, &QAbstractItemView::doubleClicked, this, [this](const QModelIndex& index) {
+        if (shows_held())
+            return;
         if (const bk::BookPosition* p = model_->position(proxy_->mapToSource(index).row()))
             edit_position(*p, false);
     });
@@ -1011,8 +1225,8 @@ QWidget* DerivBookPage::build_detail(QWidget* parent) {
     tl->setContentsMargins(0, 0, 4, 0);
     tl->setSpacing(2);
     static const char* const kTabs[] = {QT_TR_NOOP("EXPOSURE BY UNDERLYING"), QT_TR_NOOP("EXPIRY LADDER"),
-                                        QT_TR_NOOP("LEGS OF THE SELECTED POSITION")};
-    for (int i = 0; i < 3; ++i) {
+                                        QT_TR_NOOP("LEGS OF THE SELECTED POSITION"), QT_TR_NOOP("WHAT IF")};
+    for (int i = 0; i < 4; ++i) {
         auto* b = new QPushButton(ui::literal_ampersands(tr(kTabs[i])), tabs);
         b->setObjectName(QStringLiteral("derivSubBtn"));
         b->setCursor(Qt::PointingHandCursor);
@@ -1024,7 +1238,7 @@ QWidget* DerivBookPage::build_detail(QWidget* parent) {
     tl->addStretch(1);
     vl->addWidget(tabs);
     detail_ = new QStackedWidget(w);
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         auto* holder = new QWidget(detail_);
         auto* hl = new QVBoxLayout(holder);
         hl->setContentsMargins(0, 0, 0, 0);
@@ -1053,7 +1267,10 @@ QWidget* DerivBookPage::ensure_detail_view(int index) {
     sm->setSortRole(Qt::UserRole);
     table->setModel(sm);
     table->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
-    if (index == 2) {
+    if (index == 3) {
+        what_if_model_ = sm;
+        build_what_if(view, table);
+    } else if (index == 2) {
         auto* col = new QVBoxLayout;
         col->setSpacing(4);
         legs_caption_ = new QLabel(view);
@@ -1068,8 +1285,8 @@ QWidget* DerivBookPage::ensure_detail_view(int index) {
         auto* rl = new QVBoxLayout(right);
         rl->setContentsMargins(0, 0, 0, 0);
         rl->setSpacing(4);
-        auto* metric = make_combo(right, {tr("Dollar delta"), tr("Vega"), tr("Theta per day"), tr("Market value")});
-        book_.combo(metric, {QT_TR_NOOP("Dollar delta"), QT_TR_NOOP("Vega"), QT_TR_NOOP("Theta per day"),
+        auto* metric = make_combo(right, {tr("Cash delta"), tr("Vega"), tr("Theta per day"), tr("Market value")});
+        book_.combo(metric, {QT_TR_NOOP("Cash delta"), QT_TR_NOOP("Vega"), QT_TR_NOOP("Theta per day"),
                              QT_TR_NOOP("Market value")});
         QSpinBox* remembered = index == 0 ? exposure_metric_memory_ : ladder_metric_memory_;
         metric->setCurrentIndex(std::clamp(remembered->value(), 0, 3));
@@ -1097,6 +1314,49 @@ QWidget* DerivBookPage::ensure_detail_view(int index) {
     return view;
 }
 
+void DerivBookPage::build_what_if(QWidget* view, QTableView* table) {
+    auto* left = new QVBoxLayout;
+    left->setSpacing(4);
+    auto* row = new QHBoxLayout;
+    row->setSpacing(8);
+    const auto labelled = [&](const char* source, QWidget* field, const char* tip) {
+        auto* label = new QLabel(tr(source), view);
+        label->setObjectName(QStringLiteral("derivLabel"));
+        label->setBuddy(field);
+        book_.label(label, source);
+        book_.tooltip(field, tip);
+        field->setAccessibleName(tr(source));
+        row->addWidget(label);
+        row->addWidget(field);
+    };
+    move_spot_ = make_spin(view, -5.0, -90.0, 300.0, 1, QStringLiteral(" %"));
+    move_vol_ = make_spin(view, 5.0, -100.0, 300.0, 1);
+    move_days_ = make_int_spin(view, 0, 0, 3650);
+    labelled(QT_TR_NOOP("ALL PRICES"), move_spot_, QT_TR_NOOP("Every underlying moves by this much"));
+    labelled(QT_TR_NOOP("VOLATILITY POINTS"), move_vol_,
+             QT_TR_NOOP("Added to the implied volatility of every option: from 14% to 19% is 5 points"));
+    labelled(QT_TR_NOOP("DAYS LATER"), move_days_, QT_TR_NOOP("Calendar days that pass until then"));
+    row->addStretch(1);
+    left->addLayout(row);
+    left->addWidget(table, 1);
+    auto* hl = static_cast<QHBoxLayout*>(view->layout());
+    hl->addLayout(left, 3);
+    auto* right = new QVBoxLayout;
+    right->setSpacing(4);
+    payoff_of_ = new QComboBox(view);
+    payoff_of_->setAccessibleName(tr("Underlying of the payoff"));
+    right->addWidget(payoff_of_);
+    payoff_chart_ = make_xy_chart(view, tr("PROFIT / LOSS"), QString(), {});
+    right->addWidget(payoff_chart_, 1);
+    payoff_note_ = make_note(view, QString());
+    right->addWidget(payoff_note_);
+    hl->addLayout(right, 2);
+    for (QDoubleSpinBox* spin : {move_spot_, move_vol_})
+        connect(spin, &QDoubleSpinBox::valueChanged, this, &DerivBookPage::update_what_if);
+    connect(move_days_, &QSpinBox::valueChanged, this, &DerivBookPage::update_what_if);
+    connect(payoff_of_, &QComboBox::currentIndexChanged, this, &DerivBookPage::update_what_if);
+}
+
 void DerivBookPage::set_detail_view(int index) {
     ensure_detail_view(index);
     detail_->setCurrentIndex(index);
@@ -1111,8 +1371,38 @@ void DerivBookPage::set_detail_view(int index) {
 
 // ── Loading / saving ─────────────────────────────────────────────────────────
 
+bool DerivBookPage::shows_held() const {
+    return book_memory_ && (book_memory_->text() == kDbpLive || book_memory_->text() == kDbpPaper);
+}
+
+void DerivBookPage::open_held() {
+    using Kind = services::options::HeldContracts::Kind;
+    loading_ = false;
+    load_error_.clear();
+    if (isVisible() && !held_->running())
+        held_->start(book_memory_->text() == kDbpLive ? Kind::Live : Kind::Paper);
+    show_state();
+}
+
+void DerivBookPage::apply_held() {
+    if (!shows_held())
+        return;
+    loaded_ = held_->answered() || !held_->positions().isEmpty();
+    positions_ = held_->positions();
+    market_ = held_->market();
+    model_->set_positions(positions_);
+    revalue();
+    show_state();
+    update_status();
+}
+
 void DerivBookPage::showEvent(QShowEvent* e) {
     QWidget::showEvent(e);
+    if (shows_held()) {
+        reload_books();
+        open_held();
+        return;
+    }
     if (!loaded_ && !loading_) {
         reload_positions();
     } else if (loaded_) {
@@ -1125,6 +1415,7 @@ void DerivBookPage::showEvent(QShowEvent* e) {
 void DerivBookPage::hideEvent(QHideEvent* e) {
     // Nothing refreshes while the page is not in view.
     cancel_marking();
+    held_->stop();
     QWidget::hideEvent(e);
 }
 
@@ -1135,23 +1426,32 @@ void DerivBookPage::reload_books() {
         books_ = books;
         const QString keep = book_memory_->text();
         QSignalBlocker block(book_combo_);
-        while (book_combo_->count() > 1)
-            book_combo_->removeItem(1);
+        const int all = book_combo_->findData(QString());
+        while (book_combo_->count() > all + 1)
+            book_combo_->removeItem(all + 1);
         for (const QString& b : books)
             book_combo_->addItem(b, b);
-        const int at = keep.isEmpty() ? 0 : book_combo_->findData(keep);
-        book_combo_->setCurrentIndex(std::max(0, at));
+        const int at = book_combo_->findData(keep);
+        book_combo_->setCurrentIndex(at >= 0 ? at : all);
     });
 }
 
 void DerivBookPage::reload_positions() {
+    add_btn_->setVisible(!shows_held());
+    if (shows_held()) {
+        reload_books();
+        open_held();
+        return;
+    }
     loading_ = true;
     if (!loaded_)
         states_->setCurrentIndex(0);
     reload_books();
     const QString book = book_memory_->text();
     DerivBookStore::instance().load_positions(
-        book, this, [this](const QVector<bk::BookPosition>& rows, const QString& error) {
+        book, this, [this, book](const QVector<bk::BookPosition>& rows, const QString& error) {
+            if (book != book_memory_->text())
+                return; // another book was chosen meanwhile
             loading_ = false;
             loaded_ = error.isEmpty();
             load_error_ = error;
@@ -1186,6 +1486,31 @@ void DerivBookPage::reload_positions() {
 }
 
 void DerivBookPage::show_state() {
+    const bool held = shows_held();
+    skeleton_->set_message(held ? tr("Reading your accounts…") : tr("Opening the position book…"));
+    if (held && positions_.isEmpty()) {
+        if (held_->accounts() > 0 && !held_->answered()) {
+            states_->setCurrentIndex(0);
+            return;
+        }
+        empty_is_error_ = false;
+        const bool live = book_memory_->text() == kDbpLive;
+        const QStringList problems = held_->problems();
+        ui::EmptyState::Spec s = ui::EmptyState::no_data_spec(
+            held_->accounts() == 0 ? (live ? tr("No broker account") : tr("No paper account"))
+                                   : tr("No open options or futures"),
+            held_->accounts() == 0
+                ? tr("This page follows the options and futures of the accounts added under Equity Trading › Accounts.")
+                : tr("Options and futures appear here as soon as an account holds some, with the shares under them, "
+                     "their Greeks and what a move of the market would do."),
+            tr("SHOW MY SAVED BOOKS"));
+        if (!problems.isEmpty())
+            s.technical = problems.join(QLatin1Char('\n'));
+        empty_->apply(s);
+        states_->setCurrentIndex(2);
+        update_status();
+        return;
+    }
     if (loading_ && !loaded_) {
         states_->setCurrentIndex(0);
         return;
@@ -1215,6 +1540,8 @@ void DerivBookPage::show_state() {
 }
 
 void DerivBookPage::add_draft(const bk::BookPosition& draft) {
+    if (shows_held()) // it goes to a saved book: show them
+        book_combo_->setCurrentIndex(book_combo_->findData(QString()));
     if (!loaded_) {
         draft_ = draft;
         pending_draft_ = true;
@@ -1345,6 +1672,8 @@ void DerivBookPage::pump() {
         fetch_option_key(key, force);
     else if (in_flight_.startsWith(QLatin1String("Q:")))
         fetch_quote_keys({key});
+    else if (in_flight_.startsWith(QLatin1String("H:")))
+        fetch_expiry_closes(key);
     else
         fetch_future_root(key, force);
 }
@@ -1475,6 +1804,114 @@ void DerivBookPage::fetch_quote_keys(const QStringList& keys) {
         finish_if_done();
 }
 
+void DerivBookPage::fetch_expiry_closes(const QString& key) {
+    const QString item = in_flight_;
+    QString symbol;
+    QDate oldest;
+    for (const bk::BookPosition& p : model_->positions()) {
+        if (bk::underlying_key(p.underlying) != key)
+            continue;
+        symbol = p.underlying.trimmed();
+        for (const bk::BookLeg& l : p.legs)
+            if (dbp_wants_close(p, l) && (!oldest.isValid() || l.expiry < oldest))
+                oldest = l.expiry;
+    }
+    if (!oldest.isValid()) { // settled or deleted since it was queued
+        in_flight_.clear();
+        pump();
+        return;
+    }
+    // The daily bars name an index with a caret; the chains know it without one, too.
+    static const QStringList kIndices = {QStringLiteral("SPX"), QStringLiteral("XSP"), QStringLiteral("NDX"),
+                                         QStringLiteral("RUT"), QStringLiteral("DJX"), QStringLiteral("OEX"),
+                                         QStringLiteral("XEO"), QStringLiteral("MRUT")};
+    if (key == QLatin1String("SPX"))
+        symbol = QStringLiteral("^GSPC");
+    else if (kIndices.contains(key))
+        symbol = QLatin1Char('^') + key;
+    const qint64 days = oldest.daysTo(dbp_today()) + 10; // and the session before a holiday
+    const QString period = days < 28    ? QStringLiteral("1mo")
+                           : days < 88  ? QStringLiteral("3mo")
+                           : days < 360 ? QStringLiteral("1y")
+                                        : QStringLiteral("max");
+    const QString topic = services::MarketDataService::history_topic(symbol, period, QStringLiteral("1d"));
+    const core::market::Venue* venue = core::market::venue_for_symbol(symbol);
+    const QTimeZone zone = venue ? core::market::venue_timezone(*venue) : QTimeZone(QTimeZone::UTC);
+
+    auto* guard = new QObject(this);
+    const auto finish = [this, guard, item, topic]() {
+        auto& h = datahub::DataHub::instance();
+        h.unsubscribe(guard, topic);
+        h.unsubscribe_errors(guard, topic);
+        guard->deleteLater();
+        if (in_flight_ != item)
+            return;
+        in_flight_.clear();
+        update_status();
+        pump();
+    };
+    auto& hub = datahub::DataHub::instance();
+    auto answered = std::make_shared<bool>(false);
+    hub.subscribe(guard, topic, [this, key, zone, finish, answered](const QVariant& v) {
+        if (*answered || !v.canConvert<QVector<services::HistoryPoint>>())
+            return;
+        *answered = true;
+        QVector<bk::DayClose> closes;
+        for (const services::HistoryPoint& b : v.value<QVector<services::HistoryPoint>>())
+            closes.append({QDateTime::fromSecsSinceEpoch(b.timestamp, zone).date(), b.as_traded().close});
+        settle_expired(key, closes);
+        finish();
+    });
+    if (*answered)
+        return;
+    hub.subscribe_errors(guard, topic, [this, key, finish, answered](const QString& error) {
+        if (*answered)
+            return;
+        *answered = true;
+        failures_.insert(QStringLiteral("H:") + key, error);
+        finish();
+    });
+}
+
+void DerivBookPage::settle_expired(const QString& key, const QVector<bk::DayClose>& closes) {
+    QStringList missing;
+    QVector<bk::BookPosition> changed;
+    for (bk::BookPosition p : model_->positions()) {
+        if (bk::underlying_key(p.underlying) != key)
+            continue;
+        bool found = false;
+        for (bk::BookLeg& l : p.legs) {
+            if (!dbp_wants_close(p, l))
+                continue;
+            l.settle_spot = bk::close_on(closes, bk::last_session(l.expiry, dbp_us_session));
+            if (l.settle_spot > 0)
+                found = true;
+            else if (const QString day = dbp_date(l.expiry); !missing.contains(day))
+                missing << day;
+        }
+        if (found)
+            changed << p;
+    }
+    if (missing.isEmpty())
+        failures_.remove(QStringLiteral("H:") + key);
+    else
+        failures_.insert(QStringLiteral("H:") + key,
+                         tr("no closing price for %1").arg(missing.join(QStringLiteral(", "))));
+    // Kept with the leg: what it settled at does not change any more.
+    for (const bk::BookPosition& p : changed)
+        DerivBookStore::instance().save_position(p, this, [this](const bk::BookPosition& saved, const QString& error) {
+            if (!error.isEmpty()) {
+                status_->setText(error);
+                return;
+            }
+            for (bk::BookPosition& x : positions_)
+                if (x.id == saved.id)
+                    x = saved;
+            model_->set_positions(positions_);
+            schedule_revalue();
+        });
+}
+
 void DerivBookPage::fetch_future_root(const QString& root, bool force) {
     const QString item = in_flight_;
     future_req_ = CurveDataService::instance().futures_curve(
@@ -1533,7 +1970,7 @@ void DerivBookPage::ensure_curve() {
 }
 
 void DerivBookPage::on_tick() {
-    if (!isVisible() || !loaded_)
+    if (!isVisible() || !loaded_ || shows_held()) // held positions are fed by their accounts
         return;
     // Only the rows in view, only what was not fetched in the last kFreshSeconds, at most kMaxPerTick.
     const QDateTime now = QDateTime::currentDateTimeUtc();
@@ -1554,6 +1991,10 @@ void DerivBookPage::on_tick() {
 }
 
 void DerivBookPage::refresh() {
+    if (shows_held()) {
+        held_->refresh();
+        return;
+    }
     if (!loaded_) {
         reload_positions();
         return;
@@ -1585,7 +2026,7 @@ void DerivBookPage::schedule_revalue() {
 void DerivBookPage::revalue() {
     const QVector<bk::BookPosition> rows = model_->positions();
     bk::MarketView m = market_;
-    m.today = QDate::currentDate();
+    m.today = dbp_today();
     const quint64 id = ++value_id_;
     if (value_cancel_)
         value_cancel_->store(true);
@@ -1619,18 +2060,21 @@ void DerivBookPage::apply_values(const QVector<bk::PositionResult>& results, con
 }
 
 void DerivBookPage::update_kpis() {
-    kpis_->clear();
+    if (kpis_->count() > 0 && kpis_->tile(0)->label() != tr("POSITIONS"))
+        kpis_->clear(); // another language
+    int next = 0;
     const bk::Exposure& t = summary_.total;
     const bool one = summary_.currencies.size() == 1;
     const QString ccy = one ? summary_.currencies.first() : QString();
-    auto tile = [this](const QString& label, const QString& value, const QString& sub, double sign = 0) {
-        ui::StatTile* s = kpis_->add_tile(label);
+    auto tile = [this, &next](const QString& label, const QString& value, const QString& sub, double sign = 0) {
+        ui::StatTile* s = next < kpis_->count() ? kpis_->tile(next) : kpis_->add_tile(label);
+        ++next;
         s->set_value(value);
         s->set_compact(true);
-        if (!sub.isEmpty())
-            s->set_sub_label(sub);
-        if (sign != 0)
-            s->set_tone(sign > 0 ? ui::StatTile::Tone::Positive : ui::StatTile::Tone::Negative);
+        s->set_sub_label(sub);
+        s->set_tone(sign > 0   ? ui::StatTile::Tone::Positive
+                    : sign < 0 ? ui::StatTile::Tone::Negative
+                               : ui::StatTile::Tone::Neutral);
         return s;
     };
     auto m = [&](double v) { return one ? fmt::money(v, ccy, fmt::Compact::None, 0) : tr("mixed currencies"); };
@@ -1638,8 +2082,8 @@ void DerivBookPage::update_kpis() {
     tile(tr("POSITIONS"), QString::number(t.positions), tr("%1 underlyings").arg(summary_.by_underlying.size()));
     tile(tr("MARKET VALUE"), m(t.value), tr("futures: open P&L"));
     tile(tr("P&L SINCE ENTRY"), sm(t.pnl), QString(), one ? t.pnl : 0.0);
-    tile(tr("$ DELTA"), sm(t.dollar_delta), tr("delta × spot"));
-    tile(tr("$ GAMMA"), sm(t.dollar_gamma), tr("per 1% move"));
+    tile(tr("CASH DELTA"), sm(t.dollar_delta), tr("delta × spot"));
+    tile(tr("CASH GAMMA"), sm(t.dollar_gamma), tr("per 1% move"));
     tile(tr("VEGA"), sm(t.vega), tr("per vol point"));
     tile(tr("THETA"), sm(t.theta), tr("per day"));
     tile(tr("RHO"), sm(t.rho), tr("per 1% rates"));
@@ -1648,48 +2092,68 @@ void DerivBookPage::update_kpis() {
         if (const bk::PositionResult* res = model_->result(r); res && res->as_of.isValid() &&
                                                                (!oldest.isValid() || res->as_of < oldest))
             oldest = res->as_of;
-    ui::StatTile* marks = tile(tr("MARKS AS OF"),
-                               oldest.isValid() ? oldest.toLocalTime().toString(QStringLiteral("d MMM HH:mm")) : dbp_dash(),
-                               summary_.stale > 0 ? tr("%1 at entry price").arg(summary_.stale) : tr("delayed data"));
-    marks->set_tooltip_text(tr("The oldest market time behind the marks on screen. Quotes are delayed (about 15 minutes "
-                               "for Cboe; Yahoo Finance varies)."));
+    ui::StatTile* marks = tile(
+        tr("MARKS AS OF"), oldest.isValid() ? oldest.toLocalTime().toString(QStringLiteral("d MMM HH:mm")) : dbp_dash(),
+        summary_.stale > 0 ? (shows_held() ? tr("%1 without Greeks").arg(summary_.stale)
+                                           : tr("%1 without market data").arg(summary_.stale))
+        : shows_held()     ? tr("the accounts' prices")
+                           : tr("delayed data"));
+    marks->set_tooltip_text(shows_held()
+                                ? tr("The oldest price on screen. Outside trading hours it is the last close.")
+                                : tr("The oldest market time behind the marks on screen. Quotes are delayed (about 15 "
+                                     "minutes for Cboe; Yahoo Finance varies)."));
     if (summary_.stale > 0)
         marks->set_tone(ui::StatTile::Tone::Warning);
-    note_->setText(tr("Options are marked at the delayed chain's mid, else Black-Scholes-Merton at the chain's IV "
-                      "for that strike, else at the IV recorded at entry (European approximation of American "
-                      "contracts); stock at the spot; futures at the contract's last price (value = open P&L); swaps off "
-                      "the U.S. Treasury curve (a proxy: no free OIS curve exists). Greeks are position totals. Totals "
-                      "%1. Marks refresh only while this page is in view: up to %2 underlyings a minute for the rows on "
-                      "screen.")
-                       .arg(one ? tr("are in %1").arg(ccy) : tr("mix currencies and are not meaningful"))
-                       .arg(kMaxPerTick));
+    if (shows_held()) {
+        note_->setText(
+            tr("Read-only: what your accounts hold, at their own prices. An option's volatility is the one its price "
+               "implies (Black-Scholes-Merton with the price of the underlying, no dividends; Black 1976 on the future "
+               "for commodities and currencies). Shares count where the same account holds options or futures on them. "
+               "Greeks are totals of the position; totals %1.")
+                .arg(one ? tr("are in %1").arg(ccy) : tr("mix currencies and are not meaningful")));
+        return;
+    }
+    note_->setText(
+        tr("Options are marked at the delayed chain's mid, else Black-Scholes-Merton at the chain's IV "
+           "for that strike, else at the IV recorded at entry (European approximation of American "
+           "contracts); once expired, at their value with the underlying's close of that day; stock at the spot; "
+           "futures at the contract's last price (value = open P&L); swaps off "
+           "the U.S. Treasury curve (a proxy: no free OIS curve exists). Greeks are position totals. Totals "
+           "%1. Marks refresh only while this page is in view: up to %2 underlyings a minute for the rows on "
+           "screen.")
+            .arg(one ? tr("are in %1").arg(ccy) : tr("mix currencies and are not meaningful"))
+            .arg(kMaxPerTick));
 }
 
 void DerivBookPage::update_detail() {
     const int view = detail_ ? detail_->currentIndex() : 0;
     const QString ccy = summary_.currencies.size() == 1 ? summary_.currencies.first() : QString();
-    if (view == 0 && exposure_model_) {
-        exposure_model_->clear();
-        exposure_model_->setHorizontalHeaderLabels({tr("UNDERLYING"), tr("POSITIONS"), tr("MKT VALUE"), tr("P&L"),
-                                                    tr("DELTA"), tr("$ DELTA"), tr("$ GAMMA 1%"), tr("VEGA"),
-                                                    tr("THETA/DAY"), tr("RHO 1%")});
+    if (view == 3) {
+        update_what_if();
+    } else if (view == 0 && exposure_model_) {
+        QList<QList<QStandardItem*>> table;
         QStringList cats;
         QVector<double> vals;
         const int metric = exposure_metric_->currentIndex();
         for (const bk::Exposure& e : summary_.by_underlying) {
             const QString c = e.currency;
             const bool rates = e.key.startsWith(QLatin1String("RATES:"));
-            exposure_model_->appendRow({dbp_text_cell(e.label), dbp_cell(QString::number(e.positions), e.positions),
-                                        dbp_cell(fmt::money(e.value, c), e.value), dbp_cell(fmt::signed_money(e.pnl, c), e.pnl),
-                                        dbp_cell(rates ? dbp_dash() : fmt::number(e.delta, 1), e.delta),
-                                        dbp_cell(fmt::signed_money(e.dollar_delta, c, fmt::Compact::None, 0), e.dollar_delta),
-                                        dbp_cell(fmt::signed_money(e.dollar_gamma, c, fmt::Compact::None, 0), e.dollar_gamma),
-                                        dbp_cell(fmt::signed_money(e.vega, c), e.vega),
-                                        dbp_cell(fmt::signed_money(e.theta, c), e.theta),
-                                        dbp_cell(fmt::signed_money(e.rho, c), e.rho)});
-            cats << e.label;
+            table.append({dbp_text_cell(dbp_exposure_label(e)), dbp_cell(QString::number(e.positions), e.positions),
+                          dbp_cell(fmt::money(e.value, c), e.value), dbp_cell(fmt::signed_money(e.pnl, c), e.pnl),
+                          dbp_cell(rates ? dbp_dash() : fmt::number(e.delta, 1), e.delta),
+                          dbp_cell(fmt::signed_money(e.dollar_delta, c, fmt::Compact::None, 0), e.dollar_delta),
+                          dbp_cell(rates ? dbp_dash() : fmt::number(e.gamma, 3), e.gamma),
+                          dbp_cell(fmt::signed_money(e.dollar_gamma, c, fmt::Compact::None, 0), e.dollar_gamma),
+                          dbp_cell(fmt::signed_money(e.vega, c), e.vega),
+                          dbp_cell(fmt::signed_money(e.theta, c), e.theta),
+                          dbp_cell(fmt::signed_money(e.rho, c), e.rho)});
+            cats << dbp_exposure_label(e);
             vals << (metric == 0 ? e.dollar_delta : metric == 1 ? e.vega : metric == 2 ? e.theta : e.value);
         }
+        dbp_refill(exposure_model_,
+                   {tr("UNDERLYING"), tr("POSITIONS"), tr("MKT VALUE"), tr("P&L"), tr("DELTA"), tr("CASH DELTA"),
+                    tr("GAMMA"), tr("CASH GAMMA 1%"), tr("VEGA"), tr("THETA/DAY"), tr("RHO 1%")},
+                   table);
         exposure_chart_->set_data(cats, vals, exposure_metric_->currentText());
         exposure_chart_->set_value_formatter([ccy](double v) { return fmt::compact(v, fmt::Compact::FromSettings, ccy); });
         exposure_chart_->set_state(cats.isEmpty() ? ui::PaintedChart::Empty : ui::PaintedChart::Ready,
@@ -1698,21 +2162,24 @@ void DerivBookPage::update_detail() {
         static const char* const kBuckets[] = {QT_TR_NOOP("Expired"),   QT_TR_NOOP("≤ 7 days"),    QT_TR_NOOP("8–30 days"),
                                                QT_TR_NOOP("31–90 days"), QT_TR_NOOP("91–180 days"), QT_TR_NOOP("181–365 days"),
                                                QT_TR_NOOP("> 1 year")};
-        ladder_model_->clear();
-        ladder_model_->setHorizontalHeaderLabels({tr("EXPIRY"), tr("DAYS"), tr("BUCKET"), tr("LEGS"), tr("MKT VALUE"),
-                                                  tr("$ DELTA"), tr("GAMMA"), tr("VEGA"), tr("THETA/DAY")});
+        QList<QList<QStandardItem*>> table;
         QVector<double> by_bucket(bk::kExpiryBuckets, 0.0);
         const int metric = ladder_metric_->currentIndex();
         for (const bk::LadderRow& l : summary_.ladder) {
-            ladder_model_->appendRow({dbp_cell(dbp_date(l.expiry), l.expiry.toJulianDay()), dbp_cell(QString::number(l.days), l.days),
-                                      dbp_text_cell(tr(kBuckets[std::clamp(l.bucket, 0, bk::kExpiryBuckets - 1)])),
-                                      dbp_cell(QString::number(l.legs), l.legs), dbp_cell(fmt::money(l.value, ccy), l.value),
-                                      dbp_cell(fmt::signed_money(l.dollar_delta, ccy, fmt::Compact::None, 0), l.dollar_delta),
-                                      dbp_cell(fmt::number(l.gamma, 3), l.gamma), dbp_cell(fmt::signed_money(l.vega, ccy), l.vega),
-                                      dbp_cell(fmt::signed_money(l.theta, ccy), l.theta)});
+            table.append(
+                {dbp_cell(dbp_date(l.expiry), l.expiry.toJulianDay()), dbp_cell(QString::number(l.days), l.days),
+                 dbp_text_cell(tr(kBuckets[std::clamp(l.bucket, 0, bk::kExpiryBuckets - 1)])),
+                 dbp_cell(QString::number(l.legs), l.legs), dbp_cell(fmt::money(l.value, ccy), l.value),
+                 dbp_cell(fmt::signed_money(l.dollar_delta, ccy, fmt::Compact::None, 0), l.dollar_delta),
+                 dbp_cell(fmt::signed_money(l.dollar_gamma, ccy, fmt::Compact::None, 0), l.dollar_gamma),
+                 dbp_cell(fmt::signed_money(l.vega, ccy), l.vega), dbp_cell(fmt::signed_money(l.theta, ccy), l.theta)});
             by_bucket[std::clamp(l.bucket, 0, bk::kExpiryBuckets - 1)] +=
                 metric == 0 ? l.dollar_delta : metric == 1 ? l.vega : metric == 2 ? l.theta : l.value;
         }
+        dbp_refill(ladder_model_,
+                   {tr("EXPIRY"), tr("DAYS"), tr("BUCKET"), tr("LEGS"), tr("MKT VALUE"), tr("CASH DELTA"),
+                    tr("CASH GAMMA 1%"), tr("VEGA"), tr("THETA/DAY")},
+                   table);
         QStringList cats;
         for (const char* b : kBuckets)
             cats << tr(b);
@@ -1721,16 +2188,17 @@ void DerivBookPage::update_detail() {
         ladder_chart_->set_state(summary_.ladder.isEmpty() ? ui::PaintedChart::Empty : ui::PaintedChart::Ready,
                                  tr("No options or futures with an expiry"));
     } else if (view == 2 && legs_model_) {
-        legs_model_->clear();
-        legs_model_->setHorizontalHeaderLabels({tr("TYPE"), tr("QTY"), tr("STRIKE"), tr("EXPIRY"), tr("ENTRY"), tr("MARK"),
-                                                tr("IV"), tr("MARKED FROM"), tr("VALUE"), tr("P&L"), tr("DELTA"), tr("VEGA"),
-                                                tr("THETA/DAY")});
+        const QStringList headers{tr("TYPE"),  tr("QTY"),  tr("STRIKE"),      tr("EXPIRY"), tr("ENTRY"),
+                                  tr("MARK"),  tr("IV"),   tr("MARKED FROM"), tr("VALUE"),  tr("P&L"),
+                                  tr("DELTA"), tr("VEGA"), tr("THETA/DAY")};
+        QList<QList<QStandardItem*>> table;
         const QModelIndex cur = table_->currentIndex();
         const int row = cur.isValid() ? proxy_->mapToSource(cur).row() : -1;
         const bk::BookPosition* p = model_->position(row);
         const bk::PositionResult* r = model_->result(row);
         if (!p) {
             legs_caption_->setText(tr("Select a position above to see its legs."));
+            dbp_refill(legs_model_, headers, {});
             return;
         }
         legs_caption_->setText(tr("%1 · %2 · multiplier %3")
@@ -1743,24 +2211,149 @@ void DerivBookPage::update_detail() {
             const bk::LegResult* lr = r && i < r->legs.size() ? &r->legs[i] : nullptr;
             const QString c = p->currency;
             auto opt = [&](double v, const QString& t) { return lr && std::isfinite(v) ? dbp_cell(t, v) : dbp_cell(dbp_dash()); };
-            legs_model_->appendRow({dbp_text_cell(tr(kTypes[static_cast<int>(l.type)])),
-                                    dbp_cell(fmt::signed_number(l.type == bk::LegType::Swap ? l.notional : l.quantity, 0)),
-                                    dbp_cell(l.is_option() ? fmt::number(l.strike, 2) : dbp_dash()),
-                                    dbp_cell(l.type == bk::LegType::Swap
-                                                 ? tr("%1 y + %2 y").arg(fmt::number(l.swap_start, 2), fmt::number(l.swap_tenor, 2))
-                                                 : dbp_date(l.expiry)),
-                                    dbp_cell(l.type == bk::LegType::Swap ? fmt::fraction_pct(l.swap_rate, 3, false)
-                                                                         : fmt::number(l.entry_price, 2)),
-                                    opt(lr ? lr->mark : std::nan(""), lr ? fmt::number(lr->mark, 2) : QString()),
-                                    opt(lr ? lr->iv : std::nan(""), lr ? vol_pct(lr->iv, 1) : QString()),
-                                    dbp_text_cell(lr ? DerivBookModel::source_text(lr->source) : tr("not valued yet")),
-                                    opt(lr ? lr->value : std::nan(""), lr ? fmt::money(lr->value, c) : QString()),
-                                    opt(lr ? lr->pnl : std::nan(""), lr ? fmt::signed_money(lr->pnl, c) : QString()),
-                                    opt(lr ? lr->delta : std::nan(""), lr ? fmt::number(lr->delta, 1) : QString()),
-                                    opt(lr ? lr->vega : std::nan(""), lr ? fmt::signed_money(lr->vega, c) : QString()),
-                                    opt(lr ? lr->theta : std::nan(""), lr ? fmt::signed_money(lr->theta, c) : QString())});
+            table.append(
+                {dbp_text_cell(tr(kTypes[static_cast<int>(l.type)])),
+                 dbp_cell(fmt::signed_number(l.type == bk::LegType::Swap ? l.notional : l.quantity, 0)),
+                 dbp_cell(l.is_option() ? fmt::number(l.strike, 2) : dbp_dash()),
+                 dbp_cell(l.type == bk::LegType::Swap
+                              ? tr("%1 y + %2 y").arg(fmt::number(l.swap_start, 2), fmt::number(l.swap_tenor, 2))
+                              : dbp_date(l.expiry)),
+                 dbp_cell(l.type == bk::LegType::Swap ? fmt::fraction_pct(l.swap_rate, 3, false)
+                                                      : fmt::number(l.entry_price, 2)),
+                 opt(lr ? lr->mark : std::nan(""), lr ? fmt::number(lr->mark, 2) : QString()),
+                 opt(lr ? lr->iv : std::nan(""), lr ? vol_pct(lr->iv, 1) : QString()),
+                 dbp_text_cell(lr ? DerivBookModel::source_text(*lr) : tr("not valued yet")),
+                 opt(lr ? lr->value : std::nan(""), lr ? fmt::money(lr->value, c) : QString()),
+                 opt(lr ? lr->pnl : std::nan(""), lr ? fmt::signed_money(lr->pnl, c) : QString()),
+                 opt(lr ? lr->delta : std::nan(""), lr ? fmt::number(lr->delta, 1) : QString()),
+                 opt(lr ? lr->vega : std::nan(""), lr ? fmt::signed_money(lr->vega, c) : QString()),
+                 opt(lr ? lr->theta : std::nan(""), lr ? fmt::signed_money(lr->theta, c) : QString())});
+        }
+        dbp_refill(legs_model_, headers, table);
+    }
+}
+
+void DerivBookPage::update_what_if() {
+    if (!what_if_model_)
+        return;
+    const bk::Move move{move_spot_->value(), move_vol_->value(), double(move_days_->value())};
+    const QVector<bk::BookPosition>& rows = model_->positions();
+    QVector<bk::PositionResult> results;
+    struct Side {
+        double before = 0, after = 0, delta = 0, cash = 0;
+        double spot = std::nan("");
+        int unknown = 0;
+    };
+    QHash<QString, Side> by_key;
+    Side all;
+    for (int i = 0; i < rows.size(); ++i) {
+        const bk::PositionResult* r = model_->result(i);
+        results.append(r ? *r : bk::PositionResult());
+        if (!r)
+            continue;
+        const bk::Moved now = bk::after_move(rows[i], *r, {});
+        const bk::Moved then = bk::after_move(rows[i], *r, move);
+        for (Side* side : {&by_key[r->key], &all}) {
+            side->before += now.pnl;
+            side->after += then.pnl;
+            side->delta += then.delta;
+            side->cash += then.dollar_delta;
+            side->unknown += then.unknown;
+            if (!std::isfinite(side->spot))
+                side->spot = r->total.spot;
         }
     }
+
+    QList<QList<QStandardItem*>> table;
+    const auto add = [&](const QString& name, const Side& s, const QString& c, bool priced) {
+        const auto price = [&](double v) {
+            return priced && std::isfinite(v) ? dbp_cell(fmt::number(v, 2), v) : dbp_cell(dbp_dash());
+        };
+        table.append({dbp_text_cell(name), price(s.spot), price(s.spot * (1.0 + move.spot_pct / 100.0)),
+                      dbp_cell(fmt::signed_money(s.before, c), s.before),
+                      dbp_cell(fmt::signed_money(s.after, c), s.after),
+                      dbp_cell(fmt::signed_money(s.after - s.before, c), s.after - s.before),
+                      priced ? dbp_cell(fmt::number(s.delta, 1), s.delta) : dbp_cell(dbp_dash()),
+                      dbp_cell(fmt::signed_money(s.cash, c, fmt::Compact::None, 0), s.cash)});
+    };
+    for (const bk::Exposure& e : summary_.by_underlying)
+        add(dbp_exposure_label(e), by_key.value(e.key), e.currency, !e.key.startsWith(QLatin1String("RATES:")));
+    if (summary_.by_underlying.size() > 1 && summary_.currencies.size() == 1)
+        add(tr("ALL"), all, summary_.currencies.first(), false);
+    dbp_refill(what_if_model_,
+               {tr("UNDERLYING"), tr("PRICE"), tr("PRICE THEN"), tr("P&L"), tr("P&L THEN"), tr("CHANGE"),
+                tr("DELTA THEN"), tr("CASH DELTA THEN")},
+               table);
+
+    // The underlyings to draw, keeping the user's choice.
+    QStringList keys;
+    for (const bk::Exposure& e : summary_.by_underlying)
+        if (!e.key.startsWith(QLatin1String("RATES:")))
+            keys << e.key;
+    QStringList shown;
+    for (int i = 0; i < payoff_of_->count(); ++i)
+        shown << payoff_of_->itemData(i).toString();
+    if (QStringList(keys).size() != shown.size() ||
+        QSet<QString>(keys.cbegin(), keys.cend()) != QSet<QString>(shown.cbegin(), shown.cend())) {
+        const QSignalBlocker block(payoff_of_);
+        const QString keep = payoff_of_->currentData().toString();
+        payoff_of_->clear();
+        for (const bk::Exposure& e : summary_.by_underlying)
+            if (keys.contains(e.key))
+                payoff_of_->addItem(dbp_exposure_label(e), e.key);
+        payoff_of_->setCurrentIndex(std::max(0, payoff_of_->findData(keep)));
+    }
+
+    const QString key = payoff_of_->currentData().toString();
+    const bk::PayoffLines lines = bk::payoff_lines(rows, results, key);
+    payoff_chart_->clear();
+    if (lines.underlying.isEmpty()) {
+        payoff_chart_->set_state(ui::ChartState::Empty,
+                                 rows.isEmpty() ? tr("No positions to show") : tr("The underlying has no price yet."));
+        payoff_note_->clear();
+        return;
+    }
+    QVector<QPointF> today, end;
+    for (int i = 0; i < lines.underlying.size(); ++i) {
+        today.append({lines.underlying[i], lines.today[i]});
+        end.append({lines.underlying[i], lines.first_end[i]});
+    }
+    payoff_chart_->set_value_formatter(ui::TimeSeriesChart::Axis::Left, [](double v) { return fmt::compact(v); });
+    payoff_chart_->set_time_formatter(
+        [](double v) { return DerivBookPage::tr("Underlying at %1").arg(fmt::number(v, 2)); });
+    payoff_chart_->set_tick_time_formatter([](double v) { return fmt::number(v, 0); });
+    if (lines.days > 0) {
+        ui::TimeSeriesChart::SeriesSpec a;
+        a.name = tr("At the first expiry");
+        a.points = end;
+        a.rebase = false;
+        a.style = ui::TimeSeriesChart::Style::Baseline;
+        a.baseline = 0.0;
+        payoff_chart_->add_series(a);
+    }
+    ui::TimeSeriesChart::SeriesSpec b;
+    b.name = tr("Today");
+    b.points = today;
+    b.dashed = lines.days > 0;
+    b.rebase = false;
+    payoff_chart_->add_series(b);
+    payoff_chart_->add_hline(0.0, QString(), ui::ChartColorRole::Muted);
+    payoff_chart_->add_price_marker(lines.spot, by_key.value(key).before, ui::ChartMarkerKind::Custom, tr("Now"),
+                                    tr("Now %1").arg(fmt::number(lines.spot, 2)));
+    payoff_chart_->set_state(ui::ChartState::Ready);
+    QStringList notes;
+    if (lines.days > 0) {
+        QStringList zero;
+        for (const double price : lines.breakevens)
+            zero << fmt::number(price, 2);
+        notes << (zero.isEmpty()
+                      ? tr("First expiry in %1 days: no breakeven in this range.").arg(fmt::number(lines.days, 1))
+                      : tr("First expiry in %1 days, breakeven at %2.")
+                            .arg(fmt::number(lines.days, 1), zero.join(QStringLiteral(" · "))));
+    }
+    if (all.unknown > 0)
+        notes << tr("%1 leg(s) without a price or a volatility are left out.").arg(all.unknown);
+    payoff_note_->setText(notes.join(QLatin1Char(' ')));
 }
 
 void DerivBookPage::update_status() {
@@ -1774,7 +2367,8 @@ void DerivBookPage::update_status() {
     if (!failures_.isEmpty()) {
         QStringList names;
         for (auto it = failures_.constBegin(); it != failures_.constEnd(); ++it)
-            names << it.key();
+            names << it.key().section(QLatin1Char(':'), -1); // without the kind ("F:", "H:")
+        names.removeDuplicates();
         QDateTime last;
         for (int r = 0; r < model_->rowCount(); ++r)
             if (const bk::PositionResult* res = model_->result(r); res && res->as_of.isValid() &&
@@ -1786,13 +2380,18 @@ void DerivBookPage::update_status() {
                                  : tr("Could not refresh marks for %1 - carried at entry prices")
                                        .arg(names.join(QStringLiteral(", "))));
     }
-    if (parts.isEmpty() && valued_at_.isValid())
+    if (shows_held()) {
+        parts = held_->problems();
+        if (valued_at_.isValid() && !positions_.isEmpty())
+            parts.prepend(tr("Valued %1").arg(valued_at_.toString(QStringLiteral("HH:mm:ss"))));
+    } else if (parts.isEmpty() && valued_at_.isValid()) {
         parts << tr("Valued %1 · delayed data").arg(valued_at_.toString(QStringLiteral("HH:mm:ss")));
+    }
     status_->setText(parts.join(QStringLiteral(" · ")));
     if (!failures_.isEmpty()) {
         QStringList lines;
         for (auto it = failures_.constBegin(); it != failures_.constEnd(); ++it)
-            lines << it.key() + QStringLiteral(": ") + it.value();
+            lines << it.key().section(QLatin1Char(':'), -1) + QStringLiteral(": ") + data_text(it.value());
         status_->setToolTip(lines.join(QLatin1Char('\n')));
     } else {
         status_->setToolTip(QString());
@@ -1810,24 +2409,31 @@ void DerivBookPage::row_menu(const QPoint& pos) {
         bool options = false, single_option = p.legs.size() == 1 && p.legs.first().is_option();
         for (const bk::BookLeg& l : p.legs)
             options = options || l.is_option();
-        menu.addAction(tr("Edit…"), this, [this, p] { edit_position(p, false); });
-        menu.addAction(tr("Duplicate"), this, [this, p] {
-            bk::BookPosition c = p;
-            c.id.clear();
-            c.created_at = 0;
-            c.name = (p.name.isEmpty() ? DerivBookModel::detail_text(p) : p.name) + tr(" (copy)");
-            save_position(c);
-        });
-        menu.addAction(tr("Delete…"), this, [this, p] {
-            const QString name = p.name.isEmpty() ? DerivBookModel::detail_text(p) : p.name;
-            if (QMessageBox::question(this, tr("Delete position"), tr("Delete “%1” from the book?").arg(name)) ==
-                QMessageBox::Yes)
-                delete_position(p.id);
-        });
-        menu.actions().constLast()->setProperty("fincept_agent_risk", "delete"); // agents: deletes the position from the book
-        menu.addSeparator();
+        const bool held = shows_held();
+        if (!held) {
+            menu.addAction(tr("Edit…"), this, [this, p] { edit_position(p, false); });
+            menu.addAction(tr("Duplicate"), this, [this, p] {
+                bk::BookPosition c = p;
+                c.id.clear();
+                c.created_at = 0;
+                c.name = (p.name.isEmpty() ? DerivBookModel::detail_text(p) : p.name) + tr(" (copy)");
+                save_position(c);
+            });
+            menu.addAction(tr("Delete…"), this, [this, p] {
+                const QString name = p.name.isEmpty() ? DerivBookModel::detail_text(p) : p.name;
+                if (QMessageBox::question(this, tr("Delete position"), tr("Delete “%1” from the book?").arg(name)) ==
+                    QMessageBox::Yes)
+                    delete_position(p.id);
+            });
+            menu.actions().constLast()->setProperty("fincept_agent_risk",
+                                                    "delete"); // agents: deletes the position from the book
+            menu.addSeparator();
+        }
+        // STRATEGY and PRICER work on the free US chains.
+        const bool us = !held || p.currency == QLatin1String("USD");
         if (options) {
-            menu.addAction(tr("Open in STRATEGY"), this, [this, p] { open_in_strategy(p); });
+            if (us)
+                menu.addAction(tr("Open in STRATEGY"), this, [this, p] { open_in_strategy(p); });
             menu.addAction(tr("Run SCENARIOS on this position"), this,
                            [this, p] { open_in_scenarios({p}, p.name.isEmpty() ? DerivBookModel::detail_text(p) : p.name); });
             const QString key = bk::underlying_key(p.underlying);
@@ -1840,7 +2446,7 @@ void DerivBookPage::row_menu(const QPoint& pos) {
                 menu.addAction(tr("Run SCENARIOS on every %1 position (%2)").arg(p.underlying).arg(same.size()), this,
                                [this, same, p] { open_in_scenarios(same, tr("Book: every %1 position").arg(p.underlying)); });
         }
-        if (single_option)
+        if (single_option && us)
             menu.addAction(tr("Price in PRICER"), this, [this, p] { price_in_pricer(p); });
         menu.addSeparator();
     }
@@ -1866,11 +2472,17 @@ void DerivBookPage::open_in_scenarios(const QVector<bk::BookPosition>& positions
     pos.symbol = positions.first().underlying;
     pos.currency = positions.first().currency;
     pos.multiplier = 100;
-    const QDate today = QDate::currentDate();
+    for (const bk::BookPosition& p : positions)
+        if (p.kind != QLatin1String("stock") && p.multiplier > 0) {
+            pos.multiplier = p.multiplier;
+            break;
+        }
+    const QDate today = dbp_today();
     const bk::UnderlyingQuote q = market_.underlyings.value(bk::underlying_key(pos.symbol));
     double iv_sum = 0;
     int iv_n = 0;
     int skipped = 0;
+    bool has_rate = false;
     double spot = std::isfinite(q.spot) ? q.spot : (q.chain ? q.chain->spot : std::nan(""));
     for (const bk::BookPosition& p : positions) {
         const int row = model_->row_of(p.id);
@@ -1890,10 +2502,15 @@ void DerivBookPage::open_in_scenarios(const QVector<bk::BookPosition>& positions
             if (b.is_option()) {
                 v.leg.quantity *= p.multiplier / pos.multiplier; // one spec multiplier for every position
                 v.expiry_label = b.expiry.toString(Qt::ISODate);
-                if (r && i < r->legs.size() && std::isfinite(r->legs[i].iv) && r->legs[i].iv > 0)
+                if (r && i < r->legs.size() && std::isfinite(r->legs[i].iv) && r->legs[i].iv > 0) {
                     v.leg.iv = r->legs[i].iv; // the marking IV
-                if (v.leg.expiry_years <= 0)
-                    continue; // expired: nothing left to stress
+                    v.leg.expiry_years = r->legs[i].years;
+                    pos.market.r = r->legs[i].rate; // without a chain: what it was marked with
+                    pos.market.q = r->legs[i].carry;
+                    has_rate = true;
+                }
+                if (dbp_expired(b))
+                    continue; // nothing left to stress
                 iv_sum += v.leg.iv;
                 ++iv_n;
             }
@@ -1908,15 +2525,27 @@ void DerivBookPage::open_in_scenarios(const QVector<bk::BookPosition>& positions
         return;
     }
     pos.market.spot = spot;
-    pos.market.r = CurveDataService::instance().rate_for(0.25, 0.04);
-    pos.market.q = 0;
+    if (!has_rate) {
+        pos.market.r = CurveDataService::instance().rate_for(0.25, 0.04);
+        pos.market.q = 0;
+    }
+    pos.atm_iv = iv_n > 0 ? iv_sum / iv_n : 0.2;
     if (q.chain && !q.chain->expiries.isEmpty()) {
-        const mk::FreeExpiry& x = q.chain->expiries.first();
-        pos.market.r = x.rate;
-        pos.market.q = x.carry_q;
-        pos.atm_iv = x.smile.atm_iv > 0 ? x.smile.atm_iv : (iv_n > 0 ? iv_sum / iv_n : 0.2);
-    } else {
-        pos.atm_iv = iv_n > 0 ? iv_sum / iv_n : 0.2;
+        pos.market.terms = bk::carry_terms(*q.chain);
+        // The cone and the note speak of the position's first expiry, not of the first one listed.
+        st::Spec all;
+        for (const LegView& v : pos.legs)
+            all.legs.push_back(v.leg);
+        const double first = st::first_expiry(all);
+        const st::Term term = st::term_between(pos.market, 0.0, first);
+        pos.market.r = term.r;
+        pos.market.q = term.q;
+        const auto x = std::min_element(q.chain->expiries.cbegin(), q.chain->expiries.cend(),
+                                        [first](const mk::FreeExpiry& a, const mk::FreeExpiry& b) {
+                                            return std::fabs(a.years - first) < std::fabs(b.years - first);
+                                        });
+        if (x->smile.atm_iv > 0)
+            pos.atm_iv = x->smile.atm_iv;
     }
     pos.valid = true;
     ctx_->set_book_position(pos);
@@ -1937,16 +2566,18 @@ void DerivBookPage::price_in_pricer(const bk::BookPosition& p) {
     c.strike = l.strike;
     c.is_call = l.type == bk::LegType::Call;
     c.spot = r && std::isfinite(r->total.spot) ? r->total.spot : (q.chain ? q.chain->spot : l.strike);
-    c.years = r && r->total.years > 0 ? r->total.years : std::max(bk::years_to(QDate::currentDate(), l.expiry), 1.0 / 365.0);
+    c.years = r && r->total.years > 0 ? r->total.years : std::max(bk::years_to(dbp_today(), l.expiry), 1.0 / 365.0);
     c.iv = r && std::isfinite(r->total.iv) ? r->total.iv : (l.entry_iv > 0 ? l.entry_iv : 0.2);
     c.mid = r && std::isfinite(r->total.mark) ? r->total.mark : l.entry_price;
     c.rate = CurveDataService::instance().rate_for(c.years, 0.04);
-    if (q.chain)
+    if (q.chain) {
+        c.european = q.chain->european();
         for (const mk::FreeExpiry& x : q.chain->expiries)
             if (x.date == l.expiry) {
                 c.rate = x.rate;
                 c.q = x.carry_q;
             }
+    }
     emit ctx_->price_contract_requested(c);
 }
 
@@ -1968,6 +2599,8 @@ ui::ChartExport::Table DerivBookPage::export_table() const {
 QPixmap DerivBookPage::export_image() const {
     if (detail_ && detail_->currentIndex() == 1 && ladder_chart_)
         return ui::ChartExport::grab(ladder_chart_);
+    if (detail_ && detail_->currentIndex() == 3 && payoff_chart_)
+        return payoff_chart_->render_image();
     if (exposure_chart_)
         return ui::ChartExport::grab(exposure_chart_);
     return ui::ChartExport::grab(table_);
@@ -2003,10 +2636,12 @@ report::ReportPayload DerivBookPage::report_payload() const {
     p.tables.append(pos);
     report::PayloadTable ex;
     ex.title = tr("Exposure by underlying");
-    ex.columns = {tr("Underlying"), tr("Positions"), tr("Market value"), tr("P&L"), tr("$ delta"), tr("Vega"), tr("Theta/day")};
+    ex.columns = {tr("Underlying"), tr("Positions"), tr("Market value"), tr("P&L"),
+                  tr("Cash delta"), tr("Vega"),      tr("Theta/day")};
     for (const bk::Exposure& e : summary_.by_underlying)
-        ex.rows.append({e.label, QString::number(e.positions), fmt::money(e.value, e.currency),
-                        fmt::signed_money(e.pnl, e.currency), fmt::signed_money(e.dollar_delta, e.currency, fmt::Compact::None, 0),
+        ex.rows.append({dbp_exposure_label(e), QString::number(e.positions), fmt::money(e.value, e.currency),
+                        fmt::signed_money(e.pnl, e.currency),
+                        fmt::signed_money(e.dollar_delta, e.currency, fmt::Compact::None, 0),
                         fmt::signed_money(e.vega, e.currency), fmt::signed_money(e.theta, e.currency)});
     p.tables.append(ex);
     if (exposure_chart_) {
@@ -2016,7 +2651,9 @@ report::ReportPayload DerivBookPage::report_payload() const {
         if (!ch.image.isEmpty())
             p.charts.append(ch);
     }
-    p.inputs = {{tr("Book"), book}, {tr("Data"), tr("Free delayed quotes (Cboe / Yahoo Finance), U.S. Treasury curve")}};
+    p.inputs = {{tr("Book"), book},
+                {tr("Data"), shows_held() ? tr("Prices of the accounts that hold the positions")
+                                          : tr("Free delayed quotes (Cboe / Yahoo Finance), U.S. Treasury curve")}};
     p.notes = note_->text();
     return p;
 }
@@ -2031,15 +2668,16 @@ void DerivBookPage::changeEvent(QEvent* e) {
 
 void DerivBookPage::retranslate() {
     book_.apply();
-    if (book_combo_->count() > 0)
-        book_combo_->setItemText(0, tr("All books"));
+    for (const auto& [id, text] :
+         {std::pair{QString(kDbpLive), tr("Live positions")}, std::pair{QString(kDbpPaper), tr("Paper positions")},
+          std::pair{QString(), tr("All books")}})
+        book_combo_->setItemText(book_combo_->findData(id), text);
     if (add_btn_->menu()) {
         add_btn_->menu()->clear();
         add_menu(add_btn_->menu());
     }
-    skeleton_->set_message(tr("Opening the position book…"));
     emit model_->headerDataChanged(Qt::Horizontal, 0, DerivBookModel::kCols - 1);
-    if (loaded_) {
+    if (loaded_ || shows_held()) {
         show_state();
         update_kpis();
         update_detail();

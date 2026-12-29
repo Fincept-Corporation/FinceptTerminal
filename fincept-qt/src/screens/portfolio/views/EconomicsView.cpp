@@ -1,9 +1,13 @@
 // src/screens/portfolio/views/EconomicsView.cpp
 #include "screens/portfolio/views/EconomicsView.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
 #include "screens/portfolio/PortfolioFormat.h"
 #include "screens/portfolio/PortfolioStress.h"
+#include "services/economics/CountryMacro.h"
+#include "services/economics/CountryMacroTopics.h"
 #include "services/economics/EconomicsService.h"
 #include "services/portfolio/PortfolioClassify.h"
 #include "services/portfolio/PortfolioService.h"
@@ -44,6 +48,7 @@ namespace fincept::screens {
 
 // Correlates our EconomicsService::execute() call with its result_ready signal.
 static const QString kEconViewMacroRequestId = QStringLiteral("portfolio_macro");
+static const QString kEconViewCountryRequestId = QStringLiteral("portfolio_country");
 // Remembered FRED result (CacheManager, via the pane) and how long it stays fresh.
 static const QString kEconViewMacroCacheKey = QStringLiteral("portfolio/economics/fred_macro");
 constexpr int kEconViewMacroTtlDays = 7;
@@ -112,7 +117,18 @@ const MacroSeries kMacroSeries[] = {
     {"DCOILWTICO", QT_TRANSLATE_NOOP("fincept::screens::EconomicsView", "WTI CRUDE"),
      QT_TRANSLATE_NOOP("fincept::screens::EconomicsView", "WTI Crude Oil, per barrel"), MacroKind::UsdPrice},
 };
-constexpr int kMacroSeriesCount = static_cast<int>(sizeof(kMacroSeries) / sizeof(kMacroSeries[0]));
+// The same strip for another country: indicators of country_macro.py.
+const MacroSeries kMacroIndicators[] = {
+    {"policy_rate", "", "", MacroKind::Rate},  {"gov10y", "", "", MacroKind::Rate},
+    {"cpi_yoy", "", "", MacroKind::Rate},      {"gdp_yoy", "", "", MacroKind::Rate},
+    {"unemployment", "", "", MacroKind::Rate},
+};
+
+QVector<MacroSeries> econ_macro_series(const QString& country) {
+    if (country == QLatin1String("US"))
+        return QVector<MacroSeries>(std::begin(kMacroSeries), std::end(kMacroSeries));
+    return QVector<MacroSeries>(std::begin(kMacroIndicators), std::end(kMacroIndicators));
+}
 
 QString econ_tr(const char* s) {
     return QCoreApplication::translate("fincept::screens::EconomicsView", s);
@@ -151,7 +167,7 @@ const MacroPreset kMacroPresets[] = {
 };
 } // namespace
 
-EconomicsView::EconomicsView(QWidget* parent) : QWidget(parent) {
+EconomicsView::EconomicsView(QWidget* parent) : QWidget(parent), macro_country_(core::market::data_country()) {
     setStyleSheet(econ_view_qss()); // before any child exists
     build_ui();
     // Table items carry their colours: refill them once the new appearance has settled
@@ -173,11 +189,16 @@ EconomicsView::EconomicsView(QWidget* parent) : QWidget(parent) {
     // request the pane no longer waits for (left the view, superseded) is dropped.
     connect(&services::EconomicsService::instance(), &services::EconomicsService::result_ready, this,
             [this](const QString& request_id, const services::EconomicsResult& res) {
-                if (request_id != kEconViewMacroRequestId || macro_pending_id_ == 0)
+                if ((request_id != kEconViewMacroRequestId && request_id != kEconViewCountryRequestId) ||
+                    macro_pending_id_ == 0)
                     return;
                 const quint64 id = std::exchange(macro_pending_id_, 0);
                 if (!macro_pane_ || !macro_pane_->is_current(id))
                     return;
+                if (request_id == kEconViewCountryRequestId) {
+                    on_country_answer(id, res);
+                    return;
+                }
                 if (!res.success) {
                     const QString why = econ_plain_error(res.error);
                     LOG_WARN("EconomicsView", logf("FRED macro fetch failed", {{"error", why}}));
@@ -343,10 +364,12 @@ QWidget* EconomicsView::build_macro_section(QWidget* parent) {
     auto* head = new QHBoxLayout;
     head->setContentsMargins(0, 0, 0, 0);
     head->setSpacing(8);
-    macro_title_ = new QLabel(tr("US MACRO CONDITIONS  (LIVE · FRED)"), section);
+    const bool us = macro_country_ == QLatin1String("US");
+    macro_title_ = new QLabel(macro_title(), section);
     macro_title_->setObjectName(QStringLiteral("econTitle"));
-    macro_title_->setToolTip(tr("United States series from FRED (Federal Reserve Bank of St. Louis). They describe the "
-                                "US economy whatever this portfolio's base currency."));
+    if (us)
+        macro_title_->setToolTip(tr("United States series from FRED (Federal Reserve Bank of St. Louis). They describe "
+                                    "the US economy whatever this portfolio's base currency."));
     head->addWidget(macro_title_);
     macro_status_ = new QLabel(section);
     macro_status_->setObjectName(QStringLiteral("econStatus"));
@@ -364,23 +387,29 @@ QWidget* EconomicsView::build_macro_section(QWidget* parent) {
     macro_refresh_btn_ = new QPushButton(tr("REFRESH"), section);
     macro_refresh_btn_->setObjectName(QStringLiteral("econLink"));
     macro_refresh_btn_->setCursor(Qt::PointingHandCursor);
-    macro_refresh_btn_->setToolTip(tr("Fetch the latest observations from FRED"));
+    macro_refresh_btn_->setToolTip(tr("Fetch the latest observations"));
     head->addWidget(macro_refresh_btn_);
     sl->addLayout(head);
 
     macro_pane_ = new ui::AutoLoadPane(ui::AutoLoadPane::Policy::AutoRun, section);
     macro_strip_ = new ui::KpiStrip(macro_pane_->content_parent());
-    for (const auto& m : kMacroSeries) {
-        auto* t = macro_strip_->add_tile(QString::fromLatin1(m.id), econ_tr(m.label));
-        t->set_tooltip_text(econ_tr(m.name));
+    for (const auto& m : econ_macro_series(macro_country_)) {
+        const QString id = QString::fromLatin1(m.id);
+        auto* t =
+            macro_strip_->add_tile(id, us ? econ_tr(m.label) : services::country_macro::indicator_title(id).toUpper());
+        if (us)
+            t->set_tooltip_text(econ_tr(m.name));
     }
     macro_pane_->set_content(macro_strip_);
     macro_pane_->skeleton()->set_shape(ui::LoadingSkeleton::Shape::Cards);
-    macro_pane_->set_loading_text(tr("Loading 5 US macro series from FRED…"));
-    macro_pane_->set_cache_key(kEconViewMacroCacheKey, kEconViewMacroTtlDays);
+    macro_pane_->set_loading_text(us ? tr("Loading 5 US macro series from FRED…") : tr("Asking the official sources…"));
+    macro_pane_->set_cache_key(us ? kEconViewMacroCacheKey : kEconViewMacroCacheKey + QLatin1Char('/') + macro_country_,
+                               kEconViewMacroTtlDays);
     macro_pane_->set_max_age(kEconViewMacroMaxAgeS);
     macro_pane_->set_timeout(90);
-    macro_pane_->set_requirements({ui::Requirement::api_key(QStringLiteral("FRED_API_KEY"), QStringLiteral("FRED"))});
+    if (us)
+        macro_pane_->set_requirements(
+            {ui::Requirement::api_key(QStringLiteral("FRED_API_KEY"), QStringLiteral("FRED"))});
     macro_pane_->set_status_label(macro_status_);
     macro_pane_->set_start([this](quint64 id) { start_macro(id); });
     macro_pane_->set_cancel([this](quint64 id) {
@@ -403,8 +432,56 @@ QWidget* EconomicsView::build_macro_section(QWidget* parent) {
     return section;
 }
 
+QString EconomicsView::macro_title() const {
+    if (macro_country_ == QLatin1String("US"))
+        return tr("US MACRO CONDITIONS  (LIVE · FRED)");
+    return tr("MACRO CONDITIONS · %1").arg(core::market::english_country_name(macro_country_).toUpper());
+}
+
+void EconomicsView::on_country_answer(quint64 id, const services::EconomicsResult& result) {
+    const auto snapshot = services::country_macro::read_snapshot(result.data);
+    if (!result.success || snapshot.indicators.isEmpty()) {
+        const QString why =
+            result.success ? result.data.value(QLatin1String("message")).toString() : econ_plain_error(result.error);
+        macro_pane_->fail(id, why.isEmpty() ? tr("No official source answered for this country.") : why);
+        return;
+    }
+    QJsonObject series;
+    for (const auto& m : kMacroIndicators) {
+        const QString key = QString::fromLatin1(m.id);
+        const auto* i = snapshot.find(key);
+        if (!i) {
+            series.insert(key, QJsonObject{{QStringLiteral("error"), snapshot.missing.value(key)}});
+            continue;
+        }
+        QJsonArray spark;
+        double prior = std::nan("");
+        for (const auto& [day, value] : i->history) {
+            if (day > i->date.addYears(-2))
+                spark.append(value);
+            if (day <= i->date.addMonths(-1))
+                prior = value;
+        }
+        QJsonObject s{{QStringLiteral("value"), i->value},
+                      {QStringLiteral("date"), i->date.toString(Qt::ISODate)},
+                      {QStringLiteral("source"), i->source},
+                      {QStringLiteral("spark"), spark}};
+        if (std::isfinite(prior) && (i->frequency == QLatin1String("D") || i->frequency == QLatin1String("M")))
+            s.insert(QStringLiteral("prior"), prior);
+        series.insert(key, s);
+    }
+    const QDateTime at = result.fetched_at.isValid() ? result.fetched_at : QDateTime::currentDateTimeUtc();
+    macro_pane_->deliver(id, QJsonObject{{QStringLiteral("series"), series}}, at);
+}
+
 void EconomicsView::start_macro(quint64 request_id) {
     macro_pending_id_ = request_id;
+    if (macro_country_ != QLatin1String("US")) {
+        services::EconomicsService::instance().execute(
+            QStringLiteral("country"), QLatin1String(services::country_macro::kCountryMacroScript),
+            QStringLiteral("snapshot"), {macro_country_}, kEconViewCountryRequestId);
+        return;
+    }
     // The last ~120 days, so the latest observation, the one a month earlier and a
     // sparkline come in one call.
     QStringList args;
@@ -429,7 +506,9 @@ void EconomicsView::start_macro(quint64 request_id) {
 void EconomicsView::render_macro(const QJsonValue& payload) {
     const QJsonObject series = payload.toObject().value(QStringLiteral("series")).toObject();
     int got = 0;
-    for (const auto& m : kMacroSeries) {
+    const bool us = macro_country_ == QLatin1String("US");
+    const QVector<MacroSeries> shown = econ_macro_series(macro_country_);
+    for (const auto& m : shown) {
         ui::StatTile* t = macro_strip_->tile(QString::fromLatin1(m.id));
         if (!t)
             continue;
@@ -438,10 +517,14 @@ void EconomicsView::render_macro(const QJsonValue& payload) {
             t->set_value(QString());
             t->set_sub_label(QString());
             t->clear_sparkline();
-            t->set_state(ui::StatTile::State::Error, s.value(QStringLiteral("error")).toString(tr("Not returned by FRED")));
+            t->set_state(
+                ui::StatTile::State::Error,
+                s.value(QStringLiteral("error")).toString(us ? tr("Not returned by FRED") : tr("Not available")));
             continue;
         }
         ++got;
+        if (!us)
+            t->set_tooltip_text(s.value(QStringLiteral("source")).toString());
         const double v = s.value(QStringLiteral("value")).toDouble();
         switch (m.kind) {
             case MacroKind::Rate:
@@ -479,11 +562,11 @@ void EconomicsView::render_macro(const QJsonValue& payload) {
             t->clear_sparkline();
         t->set_state(ui::StatTile::State::Normal);
     }
-    if (got < kMacroSeriesCount)
+    if (us && got < shown.size())
         macro_pane_->set_notice(tr("%1 of %2 series loaded — FRED returned nothing for the others (hover a tile "
                                    "for the reason).")
                                     .arg(got)
-                                    .arg(kMacroSeriesCount),
+                                    .arg(shown.size()),
                                 ui::EmptyState::Tone::Warning, tr("RETRY"));
     else
         macro_pane_->clear_notice();
@@ -712,7 +795,7 @@ void EconomicsView::retranslateUi() {
     if (ind_note_)
         ind_note_->setText(tr("Per-holding contribution to portfolio value, P&L, and risk"));
     if (macro_title_)
-        macro_title_->setText(tr("US MACRO CONDITIONS  (LIVE · FRED)"));
+        macro_title_->setText(macro_title());
     if (macro_key_btn_)
         macro_key_btn_->setText(tr("PASTE FRED KEY HERE"));
     if (macro_refresh_btn_)
@@ -749,7 +832,7 @@ void EconomicsView::retranslateUi() {
 // screen and called every non-US stock "Other").
 static QString econ_sector_of(const portfolio::HoldingWithQuote& h) {
     if (!h.sector.isEmpty())
-        return h.sector;
+        return i18n::catalog_text(h.sector);
     const auto ac = portfolio::classify_asset(h.symbol, h.quote_type, h.name);
     if (ac.cls == portfolio::AssetClass::Equity && !ac.fund)
         return QCoreApplication::translate("fincept::screens::EconomicsView", "Unclassified");

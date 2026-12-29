@@ -150,6 +150,12 @@ def _safe_int(v, default=0):
 # OPERATION HANDLERS
 # ============================================================================
 
+def _periods_per_year(data):
+    """Observations in a year: 252 trading days unless the caller knows better (365 for coins)."""
+    ppy = _safe_float(data.get("periods_per_year"))
+    return ppy if ppy and ppy >= 1 else 252
+
+
 def op_risk_metrics(data):
     """Comprehensive risk metrics: volatility, VaR, CVaR, drawdown, ratios."""
     from gs_quant_wrapper import ts_risk_measures as risk
@@ -160,17 +166,18 @@ def op_risk_metrics(data):
     dates = data.get("dates")
     ret = _series_from_list(returns_list, dates, "returns")
 
-    vol = risk.volatility(ret)
+    ppy = _periods_per_year(data)
+    vol = risk.volatility(ret, periods_per_year=ppy)
     dd = risk.max_drawdown(ret)
-    sharpe = risk.sharpe_ratio(ret, risk_free_rate)
-    sortino_val = risk.sortino_ratio(ret, risk_free_rate)
-    calmar_val = risk.calmar_ratio(ret)
+    sharpe = risk.sharpe_ratio(ret, risk_free_rate, ppy)
+    sortino_val = risk.sortino_ratio(ret, risk_free_rate, ppy)
+    calmar_val = risk.calmar_ratio(ret, ppy)
     omega_val = risk.omega_ratio(ret)
     var_95 = risk.value_at_risk(ret, 0.95)
     var_99 = risk.value_at_risk(ret, 0.99)
-    dside = risk.downside_risk(ret)
+    dside = risk.downside_risk(ret, periods_per_year=ppy)
     daily_r = risk.daily_risk(ret)
-    annual_r = risk.annual_risk(ret)
+    annual_r = risk.annual_risk(ret, periods_per_year=ppy)
     dl = risk.drawdown_length(ret)
     rec = risk.recovery_periods(ret)
 
@@ -230,6 +237,7 @@ def op_portfolio_analytics(data):
 
     risk_free_rate = _safe_float(data.get("risk_free_rate"), 0.0)
     dates = data.get("dates")
+    ppy = _periods_per_year(data)
 
     port_ret = _series_from_list(returns_list, dates, "portfolio")
     bench_ret = _series_from_list(benchmark_list, dates, "benchmark")
@@ -237,24 +245,24 @@ def op_portfolio_analytics(data):
     result = {
         "n_observations": len(port_ret),
         "pnl_final": _safe_float(port.portfolio_pnl(port_ret, 1.0).iloc[-1]),
-        "alpha": _safe_float(port.portfolio_alpha(port_ret, bench_ret, risk_free_rate)),
-        "annual_risk": _safe_float(port.portfolio_annual_risk(port_ret)),
-        "sharpe_ratio": _safe_float(port.portfolio_sharpe_ratio(port_ret, risk_free_rate)),
-        "sortino_ratio": _safe_float(port.portfolio_sortino_ratio(port_ret, risk_free_rate)),
-        "calmar_ratio": _safe_float(port.portfolio_calmar_ratio(port_ret)),
-        "treynor_measure": _safe_float(port.portfolio_treynor_measure(port_ret, bench_ret, risk_free_rate)),
-        "modigliani_ratio": _safe_float(port.portfolio_modigliani_ratio(port_ret, bench_ret, risk_free_rate)),
+        "alpha": _safe_float(port.portfolio_alpha(port_ret, bench_ret, risk_free_rate, ppy)),
+        "annual_risk": _safe_float(port.portfolio_annual_risk(port_ret, ppy)),
+        "sharpe_ratio": _safe_float(port.portfolio_sharpe_ratio(port_ret, risk_free_rate, ppy)),
+        "sortino_ratio": _safe_float(port.portfolio_sortino_ratio(port_ret, risk_free_rate, ppy)),
+        "calmar_ratio": _safe_float(port.portfolio_calmar_ratio(port_ret, ppy)),
+        "treynor_measure": _safe_float(port.portfolio_treynor_measure(port_ret, bench_ret, risk_free_rate, ppy)),
+        "modigliani_ratio": _safe_float(port.portfolio_modigliani_ratio(port_ret, bench_ret, risk_free_rate, ppy)),
         "max_drawdown": _safe_float(port.portfolio_max_drawdown(port_ret)),
         "drawdown_length": _safe_int(port.portfolio_drawdown_length(port_ret)),
-        "tracking_error": _safe_float(port.portfolio_tracking_error(port_ret, bench_ret)),
-        "information_ratio": _safe_float(port.portfolio_information_ratio(port_ret, bench_ret)),
+        "tracking_error": _safe_float(port.portfolio_tracking_error(port_ret, bench_ret, ppy)),
+        "information_ratio": _safe_float(port.portfolio_information_ratio(port_ret, bench_ret, ppy)),
         "hit_rate": _safe_float(port.portfolio_hit_rate(port_ret)),
         "r_squared": _safe_float(port.portfolio_r_squared(port_ret, bench_ret)),
         "skewness": _safe_float(port.portfolio_skewness(port_ret)),
         "kurtosis": _safe_float(port.portfolio_kurtosis(port_ret)),
-        "jensen_alpha": _safe_float(port.portfolio_jensen_alpha(port_ret, bench_ret, risk_free_rate)),
-        "jensen_alpha_bull": _safe_float(port.portfolio_jensen_alpha_bull(port_ret, bench_ret, risk_free_rate)),
-        "jensen_alpha_bear": _safe_float(port.portfolio_jensen_alpha_bear(port_ret, bench_ret, risk_free_rate)),
+        "jensen_alpha": _safe_float(port.portfolio_jensen_alpha(port_ret, bench_ret, risk_free_rate, ppy)),
+        "jensen_alpha_bull": _safe_float(port.portfolio_jensen_alpha_bull(port_ret, bench_ret, risk_free_rate, ppy)),
+        "jensen_alpha_bear": _safe_float(port.portfolio_jensen_alpha_bear(port_ret, bench_ret, risk_free_rate, ppy)),
     }
 
     capture = port.portfolio_capture_ratio(port_ret, bench_ret)
@@ -328,11 +336,13 @@ def op_var_analysis(data):
 
     # Real signatures (verified via inspect):
     # calculate_parametric_var(portfolio_value, returns, confidence_level)
-    # calculate_historical_var(portfolio_value, returns, confidence_level)
+    # calculate_historical_var(portfolio_value, returns, confidence_level, window)
     # calculate_monte_carlo_var(portfolio_value, mean_return, std_return, confidence_level)
     # calculate_cvar(portfolio_value, returns, confidence_level)
+    # All four on the same observations. The historical method defaults to the last 252: beside a
+    # CVaR of the whole series that could show an average tail loss below the VaR.
     parametric = risk.calculate_parametric_var(position_value, ret, confidence)
-    historical = risk.calculate_historical_var(position_value, ret, confidence)
+    historical = risk.calculate_historical_var(position_value, ret, confidence, window=len(ret))
     mc = risk.calculate_monte_carlo_var(position_value, float(ret.mean()),
                                         float(ret.std()), confidence)
     cvar = risk.calculate_cvar(position_value, ret, confidence)
@@ -429,14 +439,14 @@ def op_stress_test(data):
 
 
 def _bt_buy_and_hold(prices, capital, commission):
-    """Buy on day 0, hold to end. Returns (portfolio_series, trades_count)."""
+    """Buy on day 0, hold to end. Returns (portfolio_series, trades_count, profit of each round trip)."""
     px = prices.iloc[:, 0]  # use first column
     initial_price = float(px.iloc[0])
     fee = capital * commission
     invested = capital - fee
     shares = invested / initial_price
     series = (shares * px).rename("portfolio_value")
-    return series, 1
+    return series, 1, [float(series.iloc[-1]) - capital]
 
 
 def _bt_momentum(prices, capital, commission, lookback):
@@ -459,6 +469,7 @@ def _bt_momentum(prices, capital, commission, lookback):
     shares = 0.0
     values = []
     trades = 0
+    trips, staked = [], 0.0  # profit of every round trip; one still open at the end at its last value
     for i in range(n):
         row = px.iloc[i]
         if i >= lookback + 1:
@@ -471,15 +482,19 @@ def _bt_momentum(prices, capital, commission, lookback):
             if target != held:
                 if held is not None:
                     cash += shares * float(row[held]) * (1 - commission)
+                    trips.append(cash - staked)
                     shares, held = 0.0, None
                     trades += 1
                 if target is not None and float(row[target]) > 0:
+                    staked = cash
                     shares = cash * (1 - commission) / float(row[target])
                     cash, held = 0.0, target
                     trades += 1
         mv = shares * float(row[held]) if held is not None else 0.0
         values.append((px.index[i], cash + mv))
-    return pd.Series(dict(values), name="portfolio_value"), trades
+    if held is not None:
+        trips.append(values[-1][1] - staked)
+    return pd.Series(dict(values), name="portfolio_value"), trades, trips
 
 
 def _bt_mean_reversion(prices, capital, commission, window):
@@ -491,6 +506,7 @@ def _bt_mean_reversion(prices, capital, commission, window):
     shares = 0.0
     values = []
     trades = 0
+    trips, staked = [], 0.0  # as in _bt_momentum
     for i in range(len(px)):
         date = px.index[i]
         price = float(px.iloc[i])
@@ -498,16 +514,20 @@ def _bt_mean_reversion(prices, capital, commission, window):
             lower = ma.iloc[i] - sd.iloc[i]
             upper = ma.iloc[i] + sd.iloc[i]
             if shares == 0 and price < lower and cash > 0:
+                staked = cash
                 spend = cash * (1 - commission)
                 shares = spend / price
                 cash = 0.0
                 trades += 1
             elif shares > 0 and price > upper:
                 cash = shares * price * (1 - commission)
+                trips.append(cash - staked)
                 shares = 0.0
                 trades += 1
         values.append((date, cash + shares * price))
-    return pd.Series(dict(values), name="portfolio_value"), trades
+    if shares > 0:
+        trips.append(values[-1][1] - staked)
+    return pd.Series(dict(values), name="portfolio_value"), trades, trips
 
 
 def _bt_rebalancing(prices, capital, commission, weights, freq_days=21):
@@ -552,30 +572,34 @@ def _bt_rebalancing(prices, capital, commission, weights, freq_days=21):
             cash = book_after - sum(w[c] * book_after for c in tradable)
         mv = sum(shares[c] * float(row[c]) for c in cols if not math.isnan(row[c]))
         values.append((date, cash + mv))
-    return pd.Series(dict(values), name="portfolio_value"), trades
+    return pd.Series(dict(values), name="portfolio_value"), trades, []  # adjusts one position: no round trips
 
 
-def _curve_metrics(curve, initial_capital):
-    """Compute summary metrics from an equity curve series."""
+def _curve_metrics(curve, initial_capital, trips):
+    """Compute summary metrics from an equity curve series and the profit of every round trip."""
     if len(curve) < 2:
         return {}
     final_value = float(curve.iloc[-1])
     total_return = final_value / initial_capital - 1.0
     daily_rets = curve.pct_change(fill_method=None).dropna()
     n_days = len(curve)
-    years = max(n_days / 252.0, 1e-6)
+    # A market that also trades on Saturdays has 365 days a year.
+    ppy = 365.0 if sum(d.weekday() == 5 for d in curve.index) * 14 > n_days else 252.0
+    years = max(n_days / ppy, 1e-6)
     annualized_return = (1.0 + total_return) ** (1.0 / years) - 1.0 if final_value > 0 else -1.0
-    vol = float(daily_rets.std() * math.sqrt(252)) if len(daily_rets) > 1 else None
-    sharpe = (float(daily_rets.mean() / daily_rets.std() * math.sqrt(252))
+    vol = float(daily_rets.std() * math.sqrt(ppy)) if len(daily_rets) > 1 else None
+    sharpe = (float(daily_rets.mean() / daily_rets.std() * math.sqrt(ppy))
               if len(daily_rets) > 1 and daily_rets.std() > 0 else None)
     # Drawdown
-    peak = curve.cummax()
+    peak = curve.cummax().clip(lower=initial_capital)
     dd = (curve - peak) / peak
     max_dd = float(dd.min())
     # Best / worst day
     best = float(daily_rets.max()) if len(daily_rets) else None
     worst = float(daily_rets.min()) if len(daily_rets) else None
-    win_rate = float((daily_rets > 0).mean() * 100) if len(daily_rets) else None
+    # Of the trades, not of the days: a day in cash is not a lost one.
+    win_rate = sum(p > 0 for p in trips) / len(trips) * 100 if trips else None
+    days_up = float((daily_rets > 0).mean() * 100) if len(daily_rets) else None
     return {
         "final_value": _safe_float(final_value),
         "total_return": _safe_float(total_return),
@@ -586,6 +610,7 @@ def _curve_metrics(curve, initial_capital):
         "best_day": _safe_float(best),
         "worst_day": _safe_float(worst),
         "win_rate_pct": _safe_float(win_rate),
+        "days_up_pct": _safe_float(days_up),
         "n_days": int(n_days),
     }
 
@@ -649,13 +674,13 @@ def op_backtest(data):
         ticker = single_df.columns[0]
 
     if strategy == "buy_and_hold":
-        curve, trades_count = _bt_buy_and_hold(single_df, initial_capital, commission)
+        curve, trades_count, trips = _bt_buy_and_hold(single_df, initial_capital, commission)
         active = [ticker]
     elif strategy == "momentum":
-        curve, trades_count = _bt_momentum(df, initial_capital, commission, lookback)
+        curve, trades_count, trips = _bt_momentum(df, initial_capital, commission, lookback)
         active = list(df.columns)
     elif strategy == "mean_reversion":
-        curve, trades_count = _bt_mean_reversion(single_df, initial_capital, commission, lookback)
+        curve, trades_count, trips = _bt_mean_reversion(single_df, initial_capital, commission, lookback)
         active = [ticker]
     elif strategy == "rebalancing":
         weights = data.get("weights")
@@ -663,7 +688,7 @@ def op_backtest(data):
             n = len(df.columns)
             weights = {col: 1.0 / n for col in df.columns}
         rebal_days = _safe_int(data.get("rebalance_days", 21))
-        curve, trades_count = _bt_rebalancing(df, initial_capital, commission, weights, rebal_days)
+        curve, trades_count, trips = _bt_rebalancing(df, initial_capital, commission, weights, rebal_days)
         active = list(df.columns)
     else:
         raise ValidationError(
@@ -681,7 +706,7 @@ def op_backtest(data):
         equity_curve.append({"date": str(curve.index[-1])[:10],
                              "value": _safe_float(curve.iloc[-1])})
 
-    metrics = _curve_metrics(curve, initial_capital)
+    metrics = _curve_metrics(curve, initial_capital, trips)
     metrics["initial_capital"] = _safe_float(initial_capital)
     metrics["num_trades"] = int(trades_count)
 
@@ -973,4 +998,6 @@ def main(args):
 
 
 if __name__ == "__main__":
+    if sys.argv[2:3] == ["--stdin"]:  # the terminal's way: a Windows command line ends at 32,767 characters
+        sys.argv[2] = sys.stdin.read()
     main(sys.argv[1:])

@@ -88,7 +88,7 @@ void MacroCalendarService::ensure_registered_with_hub() {
     // open up to 12 credits an hour. The widget's ⟳ still fetches on demand.
     policy.ttl_ms = 15 * 60 * 1000;
     policy.min_interval_ms = 5 * 60 * 1000;
-    policy.refresh_timeout_ms = 30 * 1000;
+    policy.refresh_timeout_ms = 60 * 1000; // HttpClient: 20 s without a byte, twice after a renewed sign-in
     hub.set_policy(QString::fromLatin1(kMacroCalTopic), policy);
 
     // What lifts a refusal backoff: a new sign-in / key, or credits again.

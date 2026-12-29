@@ -54,16 +54,20 @@ void BroadcastOrderDialog::setup_ui() {
     const QString type_str = order_type_str(order_.order_type);
     // The limit in the exchange's quote currency (venue table; a segment it does not
     // list gets no unit rather than a guessed one).
-    const QString px_text =
-        order_.price > 0
-            ? fmt::price_with_symbol(order_.price,
-                                     fmt::instrument_for_symbol(order_.symbol, exchange_currency(order_.exchange)))
-            : tr("MKT");
-    auto* info = new QLabel(QString("%1  %2  x%3  %4  @ %5")
-                                .arg(side_str, order_.symbol)
-                                .arg(format_quantity(order_.quantity))
-                                .arg(type_str)
-                                .arg(px_text));
+    const auto px = [this](double price) {
+        return fmt::price_with_symbol(price,
+                                      fmt::instrument_for_symbol(order_.symbol, exchange_currency(order_.exchange)));
+    };
+    QString text = QString("%1  %2  x%3  %4  @ %5")
+                       .arg(side_str, order_.symbol, format_quantity(order_.quantity), type_str,
+                            order_.price > 0 ? px(order_.price) : tr("MKT"));
+    if (order_.stop_price > 0)
+        text += QStringLiteral("  ") + tr("trigger %1").arg(px(order_.stop_price));
+    if (order_.stop_loss > 0)
+        text += QStringLiteral("\n") + tr("Stop loss %1").arg(px(order_.stop_loss));
+    if (order_.take_profit > 0)
+        text += QStringLiteral("\n") + tr("Take profit %1").arg(px(order_.take_profit));
+    auto* info = new QLabel(text);
     info->setObjectName("orderInfo");
     root->addWidget(info);
 

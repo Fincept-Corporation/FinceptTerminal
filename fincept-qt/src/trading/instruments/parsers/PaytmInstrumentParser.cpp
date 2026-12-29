@@ -21,84 +21,44 @@ QByteArray download_paytm(const BrokerCredentials&) {
 
 QVector<Instrument> parse_paytm(const QByteArray& payload) {
     QVector<Instrument> out;
-    if (payload.isEmpty())
-        return out;
-
-    const QString text = QString::fromUtf8(payload);
-    const QList<QStringView> lines = QStringView(text).split(u'\n');
-    if (lines.isEmpty())
-        return out;
-
-    const QHash<QString, int> idx = csv::header_index(lines.first());
-    for (int i = 1; i < lines.size(); ++i) {
-        const QString line = lines[i].trimmed().toString();
-        if (line.isEmpty())
-            continue;
-        const QStringList row = csv::split_csv_line(line);
-
-        const QString token = csv::field(row, idx, "security_id");
-        if (token.isEmpty())
-            continue;
-        const QString brsym = csv::field(row, idx, "symbol");
-        const QString name = csv::field(row, idx, "name");
-        const QString raw_exch = csv::field(row, idx, "exchange").toUpper(); // "NSE"/"BSE"
-        const QString itf = csv::field(row, idx, "instrument_type").toUpper();
-
-        InstrumentType t;
-        QString canon_exch;
-        if (itf == "ES" || itf == "ETF") {
-            t = InstrumentType::EQ;
-            canon_exch = raw_exch;
-        } else if (itf == "I") {
-            t = InstrumentType::INDEX;
-            canon_exch = (raw_exch == "BSE") ? "BSE_INDEX" : "NSE_INDEX";
-        } else if (itf == "FUTIDX" || itf == "FUTSTK") {
-            t = InstrumentType::FUT;
-            canon_exch = (raw_exch == "BSE") ? "BFO" : "NFO";
-        } else if (itf == "OPTIDX" || itf == "OPTSTK") {
-            canon_exch = (raw_exch == "BSE") ? "BFO" : "NFO";
-            const QString name_up = name.toUpper();
-            if (name_up.contains("PUT"))
-                t = InstrumentType::PE;
-            else
-                t = InstrumentType::CE; // CALL or default
-        } else {
-            continue;
-        }
-
-        const QString base = name.split(' ').value(0).toUpper();
-
+    csv::for_each_row(payload, [&out](const csv::Row& row) {
+        const QString raw_exch = row.text("exchange").toUpper(); // "NSE"/"BSE", also for derivatives
+        const QString type = row.text("instrument_type").toUpper();
         Instrument inst;
         inst.broker_id = "paytm";
-        inst.broker_token = token;
-        inst.instrument_token = token.toLongLong();
+        inst.broker_token = row.text("security_id");
+        inst.instrument_token = inst.broker_token.toLongLong();
         inst.exchange_token = inst.instrument_token;
-        inst.brsymbol = brsym;
-        inst.name = base;
+        inst.brsymbol = row.text("symbol");
         inst.brexchange = raw_exch;
-        inst.instrument_type = t;
-        inst.exchange = norm::normalise_exchange(canon_exch, t);
-        inst.strike = csv::field(row, idx, "strike_price").toDouble();
-        inst.lot_size = qMax(1, csv::field(row, idx, "lot_size").toInt());
-        const double tick = csv::field(row, idx, "tick_size").toDouble();
+        inst.name = row.text("name").toUpper();
+        inst.lot_size = qMax(1, row.text("lot_size").toInt());
+        inst.freeze_quantity = row.text("freeze_quantity").toInt();
+        const double tick = row.number("tick_size") / 100.0; // paise
         inst.tick_size = tick > 0.0 ? tick : 0.05;
+        if (inst.instrument_token <= 0)
+            return;
 
-        const QString exp_nd = norm::expiry_to_nodash(csv::field(row, idx, "expiry_date")); // "YYYY-MM-DD HH:MM:SS"
-        inst.expiry = norm::nodash_to_display(exp_nd);
-
-        QString fallback;
-        if (t == InstrumentType::EQ)
-            fallback = brsym;
-        else if (t == InstrumentType::INDEX)
-            fallback = name;
-        else
-            fallback = base;
-        inst.symbol = norm::synthesize_symbol(base, t, exp_nd, inst.strike, fallback);
-        if (inst.symbol.isEmpty())
-            continue;
-        out.append(inst);
-    }
-
+        if (type == "ES" || type == "ETF") {
+            norm::complete_cash(inst, raw_exch, inst.brsymbol, row.text("series"));
+        } else if (type == "I") {
+            inst.instrument_type = InstrumentType::INDEX;
+            inst.brsymbol = inst.name; // the list leaves an index's symbol empty
+            norm::complete(inst, raw_exch, {}, inst.name);
+        } else if (type.startsWith("FUT") || type.startsWith("OPT")) {
+            // "BAJAJ-AUTO-Dec2026-6000-CE", "FOCIT-Dec2026-FUT"
+            inst.instrument_type = norm::contract_type(inst.brsymbol.section('-', -1).toUpper());
+            const bool future = inst.instrument_type == InstrumentType::FUT;
+            if (!future)
+                inst.strike = row.number("strike_price");
+            inst.name = inst.brsymbol.section('-', 0, future ? -3 : -4).toUpper();
+            norm::complete(inst, raw_exch == "BSE" ? "BFO" : "NFO", norm::expiry_date(row.text("expiry_date")));
+        } else {
+            return;
+        }
+        if (!inst.symbol.isEmpty())
+            out.append(inst);
+    });
     LOG_DEBUG("PaytmSource", QString("Parsed %1 Paytm instruments").arg(out.size()));
     return out;
 }

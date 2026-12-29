@@ -9,6 +9,8 @@
 #include <QString>
 #include <QVector>
 
+#include <algorithm>
+#include <cmath>
 #include <functional>
 
 namespace fincept::services::alt {
@@ -31,12 +33,36 @@ struct AltFundPosition {
     QString currency;
     double commitment = 0;
     double called = 0;
+    double fees = 0; ///< fees paid in
     double distributed = 0;
     /// Latest NAV statement rolled forward with the calls and distributions dated after it
     /// (NAV + calls since - distributions since); 0 when the fund has no NAV statement.
     double nav = 0;
     QString nav_date; ///< date of the latest NAV statement ("" = none)
-    double unfunded() const { return commitment > called ? commitment - called : 0.0; }
+
+    /// Commitment not used yet: calls and fees both use it up, as on the PRIVATE MARKETS tab.
+    double unfunded() const { return std::max(0.0, commitment - called - fees); }
+
+    /// Adds one ledger row by the rules of private_markets.py (valuation_state). Rows arrive oldest first,
+    /// a NAV statement after the other rows of its day (it contains them). A fee is paid in but buys no
+    /// assets, so it leaves the NAV as it is.
+    void add_flow(const QString& date, const QString& kind, double amount) {
+        const double a = std::fabs(amount);
+        if (kind == QLatin1String("call")) {
+            called += a;
+            if (!nav_date.isEmpty())
+                nav += a;
+        } else if (kind == QLatin1String("fee")) {
+            fees += a;
+        } else if (kind == QLatin1String("distribution")) {
+            distributed += a;
+            if (!nav_date.isEmpty())
+                nav = std::max(0.0, nav - a);
+        } else if (kind == QLatin1String("nav")) {
+            nav = a;
+            nav_date = date;
+        }
+    }
 };
 
 class AltHoldingStore {

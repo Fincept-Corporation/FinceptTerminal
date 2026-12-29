@@ -2,6 +2,7 @@
 
 #include "core/components/ComponentCatalog.h"
 #include "core/components/PopularityTracker.h"
+#include "core/i18n/CatalogTexts.h"
 #include "ui/components/ComponentCard.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/ThemeHelpers.h"
@@ -26,10 +27,11 @@ bool matches_query(const ComponentMeta& m, const QString& query) {
     if (query.isEmpty())
         return true;
     const QString q = query.toLower();
-    if (m.title.toLower().contains(q))
-        return true;
-    if (m.description.toLower().contains(q))
-        return true;
+    for (const QString& text :
+         {m.title, m.description, i18n::catalog_text(m.title), i18n::catalog_text(m.description)}) {
+        if (text.toLower().contains(q))
+            return true;
+    }
     if (m.id.toLower().contains(q))
         return true;
     for (const QString& tag : m.tags) {
@@ -119,7 +121,7 @@ void ComponentBrowserDialog::build_ui() {
     auto* all_item = new QListWidgetItem(tr("All"), category_list_);
     all_item->setData(Qt::UserRole, QString());
     for (const QString& c : ComponentCatalog::instance().categories()) {
-        auto* item = new QListWidgetItem(c, category_list_);
+        auto* item = new QListWidgetItem(i18n::catalog_text(c), category_list_);
         item->setData(Qt::UserRole, c);
     }
     category_list_->setCurrentRow(0);

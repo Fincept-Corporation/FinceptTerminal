@@ -1,19 +1,30 @@
 #include "screens/screener/ScreenerScreen.h"
 
 #include "core/events/EventBus.h"
+#include "core/i18n/CatalogTexts.h"
+#include "core/i18n/MessageTexts.h"
+#include "core/market/InstrumentCurrency.h"
+#include "core/market/MarketProfile.h"
 #include "core/session/ScreenStateManager.h"
 #include "core/symbol/SymbolContext.h"
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
 #include "screens/common/CommandRows.h"
+#include "screens/equity_research/EquityResearchUi.h"
 #include "screens/screener/ScreenerCriteriaBuilder.h"
+#include "screens/screener/ScreenerMapView.h"
 #include "screens/screener/ScreenerResultsModel.h"
+#include "services/markets/FxRateService.h"
+#include "services/screener/ScreenWatchService.h"
+#include "services/screener/ScreenerService.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
 #include "ui/widgets/EmptyState.h"
 #include "ui/widgets/KeySortProxy.h"
 #include "ui/widgets/LoadingSkeleton.h"
+#include "ui/widgets/report/AddToReportButton.h"
 
 #include <QApplication>
 #include <QClipboard>
@@ -61,13 +72,23 @@ namespace fincept::screens {
 
 namespace {
 
-// The screen's original view: a fixed large-cap basket streamed from `market:quote:<sym>`.
-const QStringList kScreenerBasket = {
-    "AAPL", "MSFT", "GOOGL", "AMZN", "NVDA", "META", "TSLA", "NFLX", "AMD",   "INTC", "AVGO", "ORCL", "CRM",
-    "ADBE", "CSCO", "QCOM",  "TXN",  "JPM",  "GS",   "BAC",  "WFC",  "MS",    "C",    "BRK-B", "V",    "MA",
-    "AXP",  "PYPL", "WMT",   "COST", "TGT",  "HD",   "LOW",  "NKE",  "MCD",   "SBUX", "AMGN", "PFE",  "JNJ",
-    "MRK",  "ABBV", "LLY",   "UNH",  "XOM",  "CVX",  "SLB",  "COP",  "NEE",   "DUK",  "SO",   "CAT",  "GE",
-    "HON",  "RTX",  "BA",    "DE",   "PLTR", "COIN", "SOFI", "SNAP", "UBER",  "ABNB", "SHOP", "SQ"};
+// The live view: a fixed large-cap basket streamed from `market:quote:<sym>`. The 64 US large caps
+// of the screen's original view in the US, elsewhere the best known shares of the user's market.
+const QStringList kScreenerUsBasket = {
+    "AAPL", "MSFT", "GOOGL", "AMZN", "NVDA", "META", "TSLA", "NFLX", "AMD",  "INTC", "AVGO",  "ORCL", "CRM",
+    "ADBE", "CSCO", "QCOM",  "TXN",  "JPM",  "GS",   "BAC",  "WFC",  "MS",   "C",    "BRK-B", "V",    "MA",
+    "AXP",  "PYPL", "WMT",   "COST", "TGT",  "HD",   "LOW",  "NKE",  "MCD",  "SBUX", "AMGN",  "PFE",  "JNJ",
+    "MRK",  "ABBV", "LLY",   "UNH",  "XOM",  "CVX",  "SLB",  "COP",  "NEE",  "DUK",  "SO",    "CAT",  "GE",
+    "HON",  "RTX",  "BA",    "DE",   "PLTR", "COIN", "SOFI", "SNAP", "UBER", "ABNB", "SHOP",  "SQ"};
+
+bool scr_us_market() {
+    const QString id = core::market::MarketProfileStore::instance().current_id();
+    return id == QLatin1String("US") || id == QLatin1String("GLOBAL");
+}
+
+QStringList scr_basket() {
+    return scr_us_market() ? kScreenerUsBasket : core::market::MarketProfileStore::instance().current().movers;
+}
 
 const QString kBasketView = QStringLiteral("basket");
 const QString kCustomView = QStringLiteral("custom");
@@ -77,6 +98,7 @@ const QString kDefaultPredefined = QStringLiteral("most_actives");
 constexpr int kPageSizes[] = {25, 50, 100, 250};
 constexpr int kDefaultPageSize = 100;
 constexpr int kNameColumnMaxWidth = 260;
+constexpr int kDailySchedule = -1; ///< item data of the schedule picker; its other items are hours, 0 = off
 
 /// Identity of a screen regardless of paging / page size: a refresh or page turn of the same
 /// screen keeps the user's column sort; a different screen resets to Yahoo's ranking.
@@ -90,6 +112,24 @@ QString screen_identity(const services::ScreenerQuery& q) {
 QString thousands(qint64 v) {
     // The user's grouping marks (Settings > Formatting), as the result cells.
     return fincept::ui::formatting::number(static_cast<double>(v), 0);
+}
+
+/// Criteria as the script words them ("Market Cap >= 2B AND P/E (TTM) 0 to 20"), with the field names in the
+/// user's language.
+QString scr_criteria_text(const QString& english) {
+    const QJsonArray fields = services::ScreenerService::instance().catalog().value("fields").toArray();
+    QStringList parts = english.split(QStringLiteral(" AND "));
+    for (QString& part : parts) {
+        QString name;
+        for (const auto& v : fields) {
+            const QString label = v.toObject().value("label").toString();
+            if (label.size() > name.size() && part.startsWith(label + QLatin1Char(' ')))
+                name = label;
+        }
+        if (!name.isEmpty())
+            part.replace(0, name.size(), i18n::catalog_text(name));
+    }
+    return parts.join(QStringLiteral(" AND "));
 }
 
 /// CSV cell for text. Cells starting with = + - @ are executed as formulas by spreadsheet apps,
@@ -127,6 +167,15 @@ ScreenerScreen::ScreenerScreen(QWidget* parent) : QWidget(parent) {
     connect(&svc, &services::ScreenerService::catalog_ready, this, &ScreenerScreen::on_catalog_ready);
     connect(&svc, &services::ScreenerService::catalog_failed, this, &ScreenerScreen::on_catalog_failed);
     connect(&svc, &services::ScreenerService::saved_screens_changed, this, &ScreenerScreen::rebuild_tree);
+    connect(&services::ScreenWatchService::instance(), &services::ScreenWatchService::changed, this,
+            [this](const QString& name) {
+                for (QTreeWidgetItemIterator it(tree_); *it; ++it)
+                    if ((*it)->data(0, Qt::UserRole).toString().compare(kSavedPrefix + name, Qt::CaseInsensitive) == 0)
+                        (*it)->setText(0, saved_screen_label(name));
+                update_watch_bar();
+            });
+    connect(&services::FxRateService::instance(), &services::FxRateService::rates_changed, this,
+            &ScreenerScreen::update_rates);
     // Once an appearance change has settled (never inside theme_changed): the sheet (set only
     // when its text changed), the font-sized row height, and the tree, whose group headers
     // carry their colour as an item brush.
@@ -183,6 +232,7 @@ void ScreenerScreen::build_ui() {
     connect(search_, &QLineEdit::textChanged, this, [this](const QString& text) {
         proxy_->setFilterFixedString(text.trimmed());
         update_count_label();
+        feed_map();
         notify_state_changed();
     });
     auto* clear_search = new QShortcut(QKeySequence(Qt::Key_Escape), search_);
@@ -220,6 +270,11 @@ void ScreenerScreen::build_ui() {
     connect(run_btn_, &QPushButton::clicked, this, [this]() { run_current(false); });
     connect(save_btn_, &QPushButton::clicked, this, &ScreenerScreen::save_screen);
     connect(export_btn_, &QPushButton::clicked, this, &ScreenerScreen::export_csv);
+    connect(map_btn_, &QPushButton::toggled, this, [this](bool) {
+        if (stack_->currentWidget() == table_ || stack_->currentWidget() == map_page_)
+            stack_->setCurrentWidget(results_page());
+        notify_state_changed();
+    });
     connect(watch_menu_, &QMenu::aboutToShow, this, [this]() {
         const auto items = selected_symbols();
         if (items.isEmpty()) {
@@ -246,6 +301,8 @@ void ScreenerScreen::build_ui() {
     // after a refresh, following the group) is fenced by selecting_ so it never re-publishes.
     connect(table_->selectionModel(), &QItemSelectionModel::currentRowChanged, this,
             [this](const QModelIndex& current, const QModelIndex&) {
+                if (map_page_)
+                    map_page_->set_selected(symbol_at(current));
                 if (selecting_ || link_group_ == SymbolGroup::None)
                     return;
                 const QString sym = symbol_at(current);
@@ -342,6 +399,14 @@ QWidget* ScreenerScreen::build_results_panel() {
         w->setCursor(Qt::PointingHandCursor);
         h->addWidget(w);
     }
+    auto* report = new ui::AddToReportButton(QStringLiteral("Screener"), bar);
+    report->set_show_result(false); // no room here: a toast says how it went
+    report->set_payload_provider([this]() { return report_payload(); });
+    h->addWidget(report);
+    map_btn_ = new QPushButton(bar);
+    map_btn_->setCheckable(true);
+    map_btn_->setCursor(Qt::PointingHandCursor);
+    h->addWidget(map_btn_);
     h->addStretch(1);
     page_size_lbl_ = new QLabel(bar);
     page_size_lbl_->setObjectName("screenerPageLabel");
@@ -364,6 +429,7 @@ QWidget* ScreenerScreen::build_results_panel() {
     h->addWidget(page_lbl_);
     h->addWidget(next_btn_);
     v->addWidget(bar);
+    v->addWidget(build_watch_bar(panel));
 
     stack_ = new QStackedWidget(panel);
     model_ = new ScreenerResultsModel(this);
@@ -435,7 +501,10 @@ void ScreenerScreen::apply_styles() {
         "QTreeWidget#screenerTree::item:selected { background: {accent_bg}; color: {amber}; }"
         "QScrollArea#screenerBuilderScroll, #screenerBuilder { background: {bg_surface}; border: none; }"
         "#screenerCriterionRow { background: {bg_raised}; border: 1px solid {border_dim}; }"
-        "#screenerToolbar { background: {bg_surface}; border-bottom: 1px solid {border_dim}; }"
+        "#screenerToolbar, #screenerWatchBar { background: {bg_surface}; border-bottom: 1px solid {border_dim}; }"
+        "#screenerWatchText { color: {text2}; }"
+        "#screenerWatchText[news=\"true\"] { color: {amber}; }"
+        "#screenerWatchText[warn=\"true\"] { color: {warn}; }"
         "#screenerScreen QLineEdit { background: {bg_raised}; color: {text}; border: 1px solid {border_med};"
         " padding: 3px 6px; }"
         "#screenerScreen QLineEdit:focus { border-color: {amber}; }"
@@ -448,6 +517,7 @@ void ScreenerScreen::apply_styles() {
         "#screenerScreen QPushButton { background: {bg_raised}; color: {text}; border: 1px solid {border_med};"
         " padding: 4px 12px; font-weight: 700; letter-spacing: 1px; }"
         "#screenerScreen QPushButton:hover { border-color: {amber}; }"
+        "#screenerScreen QPushButton:checked { color: {amber}; border-color: {amber}; }"
         "#screenerScreen QPushButton:disabled { color: {text_dim}; border-color: {border_dim}; }"
         "#screenerScreen QPushButton#screenerPrimaryBtn { background: {amber}; color: {on_amber};"
         " border: 1px solid {amber}; }"
@@ -521,6 +591,9 @@ void ScreenerScreen::retranslate() {
     save_btn_->setToolTip(tr("Save the builder's criteria under a name"));
     export_btn_->setText(tr("EXPORT CSV"));
     export_btn_->setToolTip(tr("Export the rows on screen (filtered, in display order) with raw values"));
+    map_btn_->setText(tr("MAP"));
+    map_btn_->setToolTip(
+        tr("Show the rows on a map of two metrics, and how each compares with the others on every criterion"));
     watch_btn_->setText(tr("ADD TO WATCHLIST"));
     watch_btn_->setToolTip(tr("Add the selected rows to a watchlist"));
     page_size_lbl_->setText(tr("Rows"));
@@ -544,6 +617,7 @@ void ScreenerScreen::retranslate() {
         set_status(tr("Pick a screen on the left or build one, then press RUN."));
     if (stack_->currentWidget() == skeleton_page_ && skeleton_page_->message().isEmpty())
         skeleton_page_->set_message(tr("Loading the screener…"));
+    retranslate_watch_bar();
     rebuild_tree();
     subtitle_lbl_->setText(active_title());
 }
@@ -603,12 +677,12 @@ void ScreenerScreen::on_catalog_ready() {
 void ScreenerScreen::on_catalog_failed(const QString& error) {
     if (!catalog_requested_ || builder_->has_catalog())
         return;
-    catalog_lbl_->setText(tr("Screener fields unavailable: %1").arg(error));
+    catalog_lbl_->setText(tr("Screener fields unavailable: %1").arg(i18n::message_text(error)));
     catalog_lbl_->show();
     catalog_retry_btn_->show();
     if (source_ == Source::None) {
         show_failure(tr("The screener could not start"), error);
-        set_status(tr("Screener unavailable: %1").arg(error), {}, true);
+        set_status(tr("Screener unavailable: %1").arg(i18n::message_text(error)), {}, true);
     }
 }
 
@@ -638,8 +712,11 @@ void ScreenerScreen::rebuild_tree() {
     };
 
     QTreeWidgetItem* live = add_group(tr("LIVE"));
-    add_item(live, tr("US Large-Cap Basket"), kBasketView,
-             tr("%1 US large caps with streaming quotes (the screener's original view)").arg(kScreenerBasket.size()));
+    if (scr_us_market())
+        add_item(live, tr("US Large-Cap Basket"), kBasketView,
+                 tr("%1 US large caps with streaming quotes (the screener's original view)").arg(scr_basket().size()));
+    else
+        add_item(live, basket_title(), kBasketView, tr("%1 large caps with streaming quotes").arg(scr_basket().size()));
 
     const auto& svc = services::ScreenerService::instance();
     if (svc.has_catalog()) {
@@ -648,9 +725,10 @@ void ScreenerScreen::rebuild_tree() {
             const QJsonObject p = v.toObject();
             const QString group = p.value("group").toString();
             if (!groups.contains(group))
-                groups.insert(group, add_group(group.toUpper()));
-            add_item(groups.value(group), p.value("title").toString(), kPredefinedPrefix + p.value("id").toString(),
-                     p.value("description").toString());
+                groups.insert(group, add_group(i18n::catalog_text(group).toUpper()));
+            add_item(groups.value(group), i18n::catalog_text(p.value("title").toString()),
+                     kPredefinedPrefix + p.value("id").toString(),
+                     i18n::message_text(p.value("description").toString()));
         }
         QTreeWidgetItem* saved = add_group(tr("SAVED SCREENS"));
         const auto list = svc.saved_screens();
@@ -660,11 +738,155 @@ void ScreenerScreen::rebuild_tree() {
             add_item(saved, tr("None yet: build a screen, then SAVE"), QString(), QString());
         } else {
             for (const auto& s : list.value())
-                add_item(saved, s.name, kSavedPrefix + s.name, tr("Saved %1 UTC").arg(s.saved_at));
+                add_item(saved, saved_screen_label(s.name), kSavedPrefix + s.name, tr("Saved %1 UTC").arg(s.saved_at));
         }
     }
     tree_->expandAll();
     select_tree_view(keep);
+}
+
+// ── Watched screens ───────────────────────────────────────────────────────────
+
+QWidget* ScreenerScreen::build_watch_bar(QWidget* parent) {
+    watch_bar_ = new QWidget(parent);
+    watch_bar_->setObjectName("screenerWatchBar");
+    auto* h = new QHBoxLayout(watch_bar_);
+    h->setContentsMargins(10, 5, 10, 5);
+    h->setSpacing(8);
+    schedule_lbl_ = new QLabel(watch_bar_);
+    schedule_lbl_->setObjectName("screenerPageLabel");
+    schedule_ = new QComboBox(watch_bar_);
+    schedule_->addItem(QString(), 0);
+    schedule_->addItem(QString(), kDailySchedule);
+    for (int hours : {1, 2, 4, 8})
+        schedule_->addItem(QString(), hours);
+    schedule_lbl_->setBuddy(schedule_);
+    watch_lbl_ = new QLabel(watch_bar_);
+    watch_lbl_->setObjectName("screenerWatchText");
+    watch_lbl_->setTextFormat(Qt::PlainText);
+    watch_lbl_->setWordWrap(true);
+    seen_btn_ = new QPushButton(watch_bar_);
+    h->addWidget(schedule_lbl_);
+    h->addWidget(schedule_);
+    h->addWidget(watch_lbl_, 1);
+    h->addWidget(seen_btn_);
+    watch_bar_->hide();
+    connect(schedule_, &QComboBox::activated, this, [this](int) { on_schedule_picked(); });
+    connect(seen_btn_, &QPushButton::clicked, this,
+            [this]() { services::ScreenWatchService::instance().mark_seen(shown_saved_screen()); });
+    return watch_bar_;
+}
+
+void ScreenerScreen::retranslate_watch_bar() {
+    schedule_lbl_->setText(tr("Tell me what is new"));
+    schedule_->setAccessibleName(tr("How often this saved screen is checked"));
+    schedule_->setToolTip(tr("The screen is run again on this schedule while the terminal is open, also when no "
+                             "Screener is. New matches and those that dropped out are sent to your notifications."));
+    for (int i = 0; i < schedule_->count(); ++i) {
+        const int value = schedule_->itemData(i).toInt();
+        schedule_->setItemText(i, value == 0                ? tr("Off")
+                                  : value == kDailySchedule ? tr("Daily, after the close")
+                                  : value == 1              ? tr("Every hour")
+                                                            : tr("Every %1 hours").arg(value));
+    }
+    seen_btn_->setText(tr("MARK AS SEEN"));
+    seen_btn_->setToolTip(tr("Count new matches from now on"));
+    update_watch_bar();
+}
+
+QString ScreenerScreen::shown_saved_screen() const {
+    return source_ == Source::Custom && !custom_modified_ ? saved_name_ : QString();
+}
+
+QString ScreenerScreen::since_name(qint64 epoch_secs) {
+    namespace fmt = ui::formatting;
+    const QDate day = fmt::to_display_zone(QDateTime::fromSecsSinceEpoch(epoch_secs)).date();
+    const qint64 days = day.daysTo(fmt::to_display_zone(QDateTime::currentDateTime()).date());
+    if (days <= 0)
+        return fmt::time(epoch_secs);
+    return days < 7 ? QLocale().dayName(day.dayOfWeek()) : fmt::calendar_date(day);
+}
+
+QString ScreenerScreen::saved_screen_label(const QString& name) {
+    const auto watch = services::ScreenWatchService::instance().status(name);
+    const auto added = watch ? watch->since_seen.added.size() : 0;
+    return added > 0 ? tr("%1  (%2 new)").arg(name, thousands(static_cast<int>(added))) : name;
+}
+
+void ScreenerScreen::update_watch_bar() {
+    const QString name = shown_saved_screen();
+    watch_bar_->setVisible(!name.isEmpty());
+    if (name.isEmpty()) {
+        model_->set_new_symbols({}, {});
+        return;
+    }
+    using services::screen_watch::Mode;
+    namespace fmt = ui::formatting;
+    const auto status = services::ScreenWatchService::instance().status(name);
+    const auto w = status.value_or(services::ScreenWatchService::Status{});
+    const bool on = w.schedule.mode != Mode::Off;
+    schedule_->setCurrentIndex(std::max(0, schedule_->findData(!on                              ? 0
+                                                               : w.schedule.mode == Mode::Daily ? kDailySchedule
+                                                                                                : w.schedule.hours)));
+
+    const auto symbols = [](const services::screen_watch::Matches& list) {
+        QStringList out;
+        for (const auto& m : list.first(std::min<qsizetype>(list.size(), 8)))
+            out << m.symbol;
+        return out.join(QStringLiteral(", ")) + (list.size() > 8 ? QStringLiteral("…") : QString());
+    };
+    const auto& change = w.since_seen;
+    const auto count = [](const services::screen_watch::Matches& list) {
+        return thousands(static_cast<int>(list.size()));
+    };
+    QStringList parts;
+    if (w.matches_at > 0 && change.any()) {
+        if (!change.added.isEmpty())
+            parts << tr("%1 new since %2: %3").arg(count(change.added), since_name(w.seen_at), symbols(change.added));
+        if (!change.dropped.isEmpty())
+            parts << tr("%1 dropped out: %2").arg(count(change.dropped), symbols(change.dropped));
+    } else if (w.matches_at > 0) {
+        parts << tr("Nothing new since %1 (%2 matches)").arg(since_name(w.seen_at), thousands(w.matches));
+    } else if (!on) {
+        parts << tr("Off: this screen only runs when you open it.");
+    }
+    if (w.running)
+        parts << tr("checking now…");
+    else if (on && !w.error.isEmpty())
+        parts << tr("the last check brought nothing: %1").arg(i18n::message_text(w.error));
+    else if (w.matches_at > 0)
+        parts << tr("checked %1").arg(fmt::date_time(w.matches_at));
+    if (on && !w.running && w.next.isValid())
+        parts << (w.next <= QDateTime::currentDateTimeUtc() ? tr("next check within a minute")
+                                                            : tr("next check %1").arg(fmt::date_time(w.next)));
+    watch_lbl_->setText(parts.join(QStringLiteral("  ·  ")));
+    const bool warn = on && !w.running && !w.error.isEmpty();
+    if (watch_lbl_->property("news").toBool() != change.any() || watch_lbl_->property("warn").toBool() != warn) {
+        watch_lbl_->setProperty("news", change.any());
+        watch_lbl_->setProperty("warn", warn);
+        repolish(watch_lbl_);
+    }
+    seen_btn_->setVisible(change.any());
+
+    QSet<QString> fresh;
+    for (const auto& m : change.added)
+        fresh.insert(m.symbol);
+    model_->set_new_symbols(fresh,
+                            fresh.isEmpty() ? QString() : tr("New on this screen since %1").arg(since_name(w.seen_at)));
+}
+
+void ScreenerScreen::on_schedule_picked() {
+    using services::screen_watch::Mode;
+    const int value = schedule_->currentData().toInt();
+    const services::screen_watch::Schedule schedule{value == 0                ? Mode::Off
+                                                    : value == kDailySchedule ? Mode::Daily
+                                                                              : Mode::Hours,
+                                                    value > 0 ? value : 0};
+    const auto r = services::ScreenWatchService::instance().set_schedule(shown_saved_screen(), schedule);
+    if (r.is_err()) {
+        set_status(tr("The schedule could not be saved: %1").arg(QString::fromStdString(r.error())), {}, true);
+        update_watch_bar();
+    }
 }
 
 void ScreenerScreen::select_tree_view(const QString& id) {
@@ -725,16 +947,21 @@ QString ScreenerScreen::view_id() const {
     return {};
 }
 
+QString ScreenerScreen::basket_title() const {
+    return tr("%1 large caps (live quotes)")
+        .arg(core::market::market_profile_name(core::market::MarketProfileStore::instance().current()));
+}
+
 QString ScreenerScreen::active_title() const {
     switch (source_) {
         case Source::Basket:
-            return tr("US Large-Cap Basket (live quotes)");
+            return scr_us_market() ? tr("US Large-Cap Basket (live quotes)") : basket_title();
         case Source::Predefined: {
             for (const auto& v : services::ScreenerService::instance().catalog().value("predefined").toArray()) {
                 const QJsonObject p = v.toObject();
                 if (p.value("id").toString() == predefined_id_)
-                    return p.value("title").toString() + QStringLiteral("  ·  ") +
-                           p.value("description").toString();
+                    return i18n::catalog_text(p.value("title").toString()) + QStringLiteral("  ·  ") +
+                           i18n::message_text(p.value("description").toString());
             }
             return predefined_id_;
         }
@@ -809,7 +1036,7 @@ void ScreenerScreen::activate_view(const QString& id) {
     notify_state_changed();
 }
 
-void ScreenerScreen::run_current(bool force) {
+void ScreenerScreen::run_current(bool force, const QDateTime& since) {
     if (source_ == Source::Basket) {
         refresh_basket();
         return;
@@ -842,7 +1069,8 @@ void ScreenerScreen::run_current(bool force) {
         shown_screen_.clear();
         show_loading(tr("Running %1…").arg(active_title()));
     }
-    pending_key_ = services::ScreenerService::instance().run(q, force);
+    run_since_ = since;
+    pending_key_ = services::ScreenerService::instance().run(q, force || since.isValid(), since);
     set_running(true);
     set_status(tr("Running %1...").arg(active_title()));
     subtitle_lbl_->setText(active_title());
@@ -857,7 +1085,7 @@ void ScreenerScreen::change_page(int direction) {
     if (next < 0 || (direction > 0 && next >= shown_.total))
         return;
     offset_ = next;
-    run_current(false);
+    run_current(false, run_since_);
 }
 
 void ScreenerScreen::on_results_ready(const services::ScreenerResult& r) {
@@ -882,7 +1110,7 @@ void ScreenerScreen::on_run_failed(const QString& key, const QString& error) {
     shown_screen_.clear();
     shown_ = services::ScreenerResult{};
     show_failure(tr("The screen could not be run"), error);
-    set_status(tr("Screen failed: %1").arg(error), {}, true);
+    set_status(tr("Screen failed: %1").arg(i18n::message_text(error)), {}, true);
     update_actions();
 }
 
@@ -892,9 +1120,17 @@ void ScreenerScreen::show_result(const services::ScreenerResult& r, const QStrin
     const QString keep_symbol = current_symbol().symbol;
 
     model_->set_result(r.rows, r.columns);
+    update_rates();
+    // Yahoo's ranking until a header click, except that it ranks amounts by the bare number, yen
+    // above dollars: such a page is sorted by value.
+    const int ranked_by = model_->column_of(r.sort_field);
+    const bool bare_ranking = model_->is_mixed(ranked_by);
+    if (!same_screen || proxy_->sortColumn() < 0) {
+        const Qt::SortOrder order = r.sort_asc || !bare_ranking ? Qt::AscendingOrder : Qt::DescendingOrder;
+        table_->horizontalHeader()->setSortIndicator(bare_ranking ? ranked_by : -1, order);
+        proxy_->sort(bare_ranking ? ranked_by : -1, order);
+    }
     if (!same_screen) {
-        table_->horizontalHeader()->setSortIndicator(-1, Qt::AscendingOrder);
-        proxy_->sort(-1, Qt::AscendingOrder); // Yahoo's ranking first; header clicks re-sort locally
         table_->resizeColumnsToContents();
         if (table_->columnWidth(ScreenerResultsModel::ColName) > kNameColumnMaxWidth)
             table_->setColumnWidth(ScreenerResultsModel::ColName, kNameColumnMaxWidth);
@@ -904,6 +1140,8 @@ void ScreenerScreen::show_result(const services::ScreenerResult& r, const QStrin
     shown_ = r;
     showing_result_ = true;
     offset_ = r.offset;
+    if (!run_since_.isValid())
+        run_since_ = r.fetched_at;
     if (!keep_symbol.isEmpty())
         select_symbol(keep_symbol);
 
@@ -923,8 +1161,9 @@ void ScreenerScreen::show_result(const services::ScreenerResult& r, const QStrin
                            .arg(active_title()),
                        EmptyAction::Retry);
     } else {
-        stack_->setCurrentWidget(table_);
+        stack_->setCurrentWidget(results_page());
     }
+    update_watch_bar();
 
     QStringList parts;
     if (!r.rows.isEmpty())
@@ -939,36 +1178,60 @@ void ScreenerScreen::show_result(const services::ScreenerResult& r, const QStrin
             quotes += QLatin1Char(' ') + tr("(exchange delay up to %1 min)").arg(r.max_delay_min);
         parts << quotes;
     }
-    const QDateTime fetched = r.fetched_at.toLocalTime();
-    const qint64 age_s = r.fetched_at.secsTo(QDateTime::currentDateTimeUtc());
-    parts << (age_s >= 5 ? tr("fetched %1, cached (F5 re-fetches)").arg(fetched.toString(QStringLiteral("HH:mm:ss")))
-                         : tr("fetched %1").arg(fetched.toString(QStringLiteral("HH:mm:ss"))));
+    if (bare_ranking && !r.rows.isEmpty())
+        parts << tr("ranked by Yahoo on the bare number, whatever the currency");
+    const QString fetched = r.fetched_at.toLocalTime().toString(QStringLiteral("HH:mm:ss"));
+    parts << (r.kept ? tr("fetched %1, cached (F5 re-fetches)").arg(fetched) : tr("fetched %1").arg(fetched));
     parts << r.source;
     QString text = parts.join(QStringLiteral("  ·  "));
     bool warn = false;
     if (!failure.isEmpty()) {
-        text = tr("Refresh failed (%1); showing the last good result.").arg(failure) + QStringLiteral("  ·  ") + text;
+        text = tr("Refresh failed (%1); showing the last good result.").arg(i18n::message_text(failure)) +
+               QStringLiteral("  ·  ") + text;
         warn = true;
     }
-    if (!r.warnings.isEmpty()) {
-        text += QStringLiteral("  ·  ") + r.warnings.join(QLatin1Char(' '));
+    QStringList warnings;
+    for (const QString& w : r.warnings)
+        warnings << i18n::message_text(w);
+    if (!warnings.isEmpty()) {
+        text += QStringLiteral("  ·  ") + warnings.join(QLatin1Char(' '));
         warn = true;
     }
     QStringList tip;
     if (!r.description.isEmpty())
-        tip << r.description;
+        tip << i18n::message_text(r.description);
     if (!r.criteria_text.isEmpty())
-        tip << tr("Criteria: %1").arg(r.criteria_text);
+        tip << tr("Criteria: %1").arg(scr_criteria_text(r.criteria_text));
     if (!r.criteria_note.isEmpty())
-        tip << r.criteria_note;
-    tip << r.warnings;
+        tip << i18n::message_text(r.criteria_note);
+    if (bare_ranking)
+        tip << tr(
+            "Yahoo sorts all matches by the bare number, whatever its currency, and cuts the pages from that order: "
+            "companies in yen or won come before larger ones in dollars. Within a page this column sorts by what "
+            "the figures are worth at today's exchange rates, but other pages can hold larger companies.");
+    tip << warnings;
     set_status(text, tip.join(QStringLiteral("\n\n")), warn);
 
     subtitle_lbl_->setText(source_ == Source::Custom && !r.criteria_text.isEmpty()
-                               ? active_title() + QStringLiteral("  ·  ") + r.criteria_text
+                               ? active_title() + QStringLiteral("  ·  ") + scr_criteria_text(r.criteria_text)
                                : active_title());
     update_actions();
     update_count_label();
+}
+
+void ScreenerScreen::update_rates() {
+    QHash<QString, double> rates;
+    const QStringList codes = model_->currencies_to_compare();
+    if (!codes.isEmpty()) {
+        // A common measure to rank by, never shown: every rate is held against the dollar.
+        const QString common = QStringLiteral("USD");
+        auto& fx = services::FxRateService::instance();
+        fx.ensure_currencies(codes, common);
+        for (const QString& code : codes)
+            if (const auto rate = fx.rate(code, common))
+                rates.insert(code, *rate);
+    }
+    model_->set_rates(rates);
 }
 
 void ScreenerScreen::show_loading(const QString& caption) {
@@ -1050,6 +1313,7 @@ void ScreenerScreen::update_actions() {
     const bool idle = pending_key_.isEmpty();
     save_btn_->setEnabled(source_ == Source::Custom && builder_->has_catalog());
     export_btn_->setEnabled(has_rows);
+    map_btn_->setEnabled(has_rows && showing_result_); // the live basket has no criteria to compare on
     watch_btn_->setEnabled(has_rows);
 
     const bool pageable = source_ == Source::Predefined || source_ == Source::Custom;
@@ -1058,6 +1322,7 @@ void ScreenerScreen::update_actions() {
                        static_cast<QWidget*>(page_lbl_)})
         w->setVisible(pageable);
     const int rows = static_cast<int>(shown_.rows.size());
+    update_watch_bar();
     prev_btn_->setEnabled(pageable && showing_result_ && idle && offset_ > 0);
     next_btn_->setEnabled(pageable && showing_result_ && idle && offset_ + rows < shown_.total);
     page_lbl_->setText(showing_result_ && rows > 0 ? QStringLiteral("%1-%2 / %3")
@@ -1140,6 +1405,7 @@ void ScreenerScreen::save_screen() {
     }
     saved_name_ = name;
     custom_modified_ = false;
+    update_actions();
     select_tree_view(view_id()); // saved_screens_changed already rebuilt the list
     subtitle_lbl_->setText(active_title());
     set_status(tr("Saved screen \"%1\".").arg(name));
@@ -1156,6 +1422,7 @@ QVariantMap ScreenerScreen::save_state() const {
                  QString::fromUtf8(QJsonDocument(builder_json_).toJson(QJsonDocument::Compact)));
     m.insert(QStringLiteral("page_size"), page_size_->currentData().toInt());
     m.insert(QStringLiteral("search"), search_->text());
+    m.insert(QStringLiteral("map"), map_btn_->isChecked());
     return m;
 }
 
@@ -1175,6 +1442,10 @@ void ScreenerScreen::apply_state(const QVariantMap& state) {
     {
         const QSignalBlocker block(search_);
         search_->setText(state.value(QStringLiteral("search")).toString());
+    }
+    {
+        const QSignalBlocker block(map_btn_);
+        map_btn_->setChecked(state.value(QStringLiteral("map")).toBool());
     }
     proxy_->setFilterFixedString(search_->text().trimmed());
 
@@ -1198,8 +1469,15 @@ void ScreenerScreen::apply_state(const QVariantMap& state) {
     }
     if (view == kCustomView && builder_json_.isEmpty())
         view.clear();
-    if (view.isEmpty())
-        view = kPredefinedPrefix + kDefaultPredefined;
+    if (view.isEmpty()) {
+        // Yahoo's ready-made screens are American: elsewhere the first view is the market's own
+        // large caps, from the builder's default or, without a screener for it, from live quotes.
+        if (scr_us_market())
+            view = kPredefinedPrefix + kDefaultPredefined;
+        else
+            view = core::market::MarketProfileStore::instance().current().screener_regions.isEmpty() ? kBasketView
+                                                                                                     : kCustomView;
+    }
 
     if (view == kCustomView) {
         source_ = Source::Custom;
@@ -1219,7 +1497,7 @@ void ScreenerScreen::apply_state(const QVariantMap& state) {
 void ScreenerScreen::hub_subscribe_all() {
     auto& hub = datahub::DataHub::instance();
     basket_failed_.clear();
-    for (const auto& sym : kScreenerBasket) {
+    for (const auto& sym : scr_basket()) {
         const QString topic = QStringLiteral("market:quote:") + sym;
         hub.subscribe(this, topic, [this, sym](const QVariant& v) {
             if (!v.canConvert<services::QuoteData>())
@@ -1239,7 +1517,7 @@ void ScreenerScreen::hub_subscribe_all() {
     // Company names (the quote feed only carries the ticker). Cached on disk by the service: the
     // first callback is synchronous with what is cached, the second lands after the lookup.
     QPointer<ScreenerScreen> self = this;
-    services::MarketDataService::instance().resolve_names(kScreenerBasket, [self](const QHash<QString, QString>& m) {
+    services::MarketDataService::instance().resolve_names(scr_basket(), [self](const QHash<QString, QString>& m) {
         if (!self || m.isEmpty())
             return;
         bool changed = false;
@@ -1273,9 +1551,10 @@ void ScreenerScreen::schedule_basket_rebuild() {
 }
 
 void ScreenerScreen::rebuild_basket() {
+    const QStringList basket = scr_basket();
     QVector<services::ScreenerRow> rows;
-    rows.reserve(kScreenerBasket.size());
-    for (const auto& sym : kScreenerBasket) {
+    rows.reserve(basket.size());
+    for (const auto& sym : basket) {
         const auto it = basket_quotes_.constFind(sym);
         if (it == basket_quotes_.constEnd())
             continue;
@@ -1289,19 +1568,20 @@ void ScreenerScreen::rebuild_basket() {
         r.change = has_price ? q.change : services::ScreenerRow::kMissing;
         r.change_pct = has_price ? q.change_pct : services::ScreenerRow::kMissing;
         r.volume = q.volume > 0.0 ? q.volume : services::ScreenerRow::kMissing;
-        // The quote's own currency; the basket is US large caps, so USD when a quote omits it.
-        r.currency = q.currency.isEmpty() ? QStringLiteral("USD") : q.currency;
+        // The quote's own currency, else the one of the listing.
+        r.currency = q.currency.isEmpty() ? core::market::currency_for_symbol(sym) : q.currency;
         r.market_cap_currency = r.currency;
         rows.append(r);
     }
     const QString keep_symbol = current_symbol().symbol;
     model_->set_result(rows, {});
+    update_rates();
     if (!keep_symbol.isEmpty() && !table_->currentIndex().isValid())
         select_symbol(keep_symbol);
 
     const int failed = static_cast<int>(basket_failed_.size());
     if (rows.isEmpty()) {
-        const bool all_failed = failed >= kScreenerBasket.size();
+        const bool all_failed = failed >= basket.size();
         if (all_failed)
             show_failure(tr("Quotes are unavailable right now"),
                          tr("None of the basket's symbols could be quoted. Check your connection, then try again."));
@@ -1310,7 +1590,7 @@ void ScreenerScreen::rebuild_basket() {
     } else {
         stack_->setCurrentWidget(table_);
     }
-    QString text = tr("%1 of %2 symbols quoted").arg(rows.size()).arg(kScreenerBasket.size());
+    QString text = tr("%1 of %2 symbols quoted").arg(rows.size()).arg(basket.size());
     if (failed > 0)
         text += QStringLiteral("  ·  ") + tr("%1 unavailable").arg(failed);
     text += QStringLiteral("  ·  ") + tr("live quotes via DataHub (Yahoo Finance, exchange-delayed)");
@@ -1323,11 +1603,12 @@ void ScreenerScreen::rebuild_basket() {
 
 void ScreenerScreen::refresh_basket() {
     QStringList topics;
-    topics.reserve(kScreenerBasket.size());
-    for (const auto& sym : kScreenerBasket)
+    const QStringList basket = scr_basket();
+    topics.reserve(basket.size());
+    for (const auto& sym : basket)
         topics.append(QStringLiteral("market:quote:") + sym);
     datahub::DataHub::instance().request(topics, /*force=*/true); // user-triggered: bypass min_interval
-    set_status(tr("Requesting fresh quotes for %1 symbols...").arg(kScreenerBasket.size()));
+    set_status(tr("Requesting fresh quotes for %1 symbols...").arg(basket.size()));
 }
 
 // ── Row actions ───────────────────────────────────────────────────────────────
@@ -1364,6 +1645,41 @@ void ScreenerScreen::select_symbol(const QString& symbol) {
             return;
         }
     }
+}
+
+QWidget* ScreenerScreen::results_page() {
+    if (!map_btn_->isChecked() || !showing_result_)
+        return table_;
+    if (!map_page_) {
+        map_page_ = new ScreenerMapView(stack_);
+        stack_->addWidget(map_page_);
+        connect(map_page_, &ScreenerMapView::symbol_selected, this, [this](const QString& symbol) {
+            select_symbol(symbol);
+            if (link_group_ != SymbolGroup::None) // a user pick, as a click in the table
+                SymbolContext::instance().set_group_symbol(link_group_, SymbolRef::equity(symbol), this);
+        });
+        connect(map_page_, &ScreenerMapView::symbol_activated, this,
+                [this](const QString& symbol) { open_symbol_in(QStringLiteral("equity_research"), symbol); });
+    }
+    feed_map();
+    return map_page_;
+}
+
+void ScreenerScreen::feed_map() {
+    if (!map_page_ || !map_btn_->isChecked() || !showing_result_)
+        return;
+    QHash<QString, int> at;
+    for (int i = 0; i < shown_.rows.size(); ++i)
+        at.insert(shown_.rows.at(i).symbol, i);
+    QVector<services::ScreenerRow> rows;
+    rows.reserve(proxy_->rowCount());
+    for (int r = 0; r < proxy_->rowCount(); ++r) {
+        const int i = at.value(symbol_at(proxy_->index(r, ScreenerResultsModel::ColSymbol)), -1);
+        if (i >= 0)
+            rows.append(shown_.rows.at(i));
+    }
+    map_page_->set_result(rows, shown_);
+    map_page_->set_selected(current_symbol().symbol);
 }
 
 SymbolRef ScreenerScreen::current_symbol() const {
@@ -1465,6 +1781,27 @@ void ScreenerScreen::add_to_watchlist(const QString& watchlist_id, const QString
     set_status(text, {}, rep.failed > 0);
 }
 
+report::ReportPayload ScreenerScreen::report_payload() const {
+    if (!table_ || proxy_->rowCount() == 0)
+        return {};
+    report::ReportPayload p;
+    p.title = tr("Screen: %1")
+                  .arg(source_ == Source::Basket || shown_.title.isEmpty() ? active_title()
+                                                                           : i18n::catalog_text(shown_.title));
+    report::PayloadTable matches = er_ui::report_table(table_, {});
+    if (source_ != Source::Basket) {
+        p.as_of = shown_.as_of > 0 ? QDateTime::fromSecsSinceEpoch(shown_.as_of) : shown_.fetched_at;
+        matches.note = tr("%1 of %2 matches.").arg(proxy_->rowCount()).arg(shown_.total);
+        if (!shown_.criteria_text.isEmpty())
+            p.inputs << qMakePair(
+                tr("Criteria"),
+                scr_criteria_text(shown_.criteria_text).replace(QLatin1Char('\n'), QStringLiteral("; ")));
+        p.notes = shown_.source;
+    }
+    p.tables << matches;
+    return p;
+}
+
 void ScreenerScreen::export_csv() {
     if (proxy_->rowCount() == 0)
         return;
@@ -1496,6 +1833,8 @@ void ScreenerScreen::export_csv() {
         out << "; matches=" << shown_.total << "; offset=" << shown_.offset;
         if (!shown_.criteria_text.isEmpty())
             out << "; criteria=" << QString(shown_.criteria_text).replace(QLatin1Char('\n'), QLatin1Char(' '));
+        out << "; currencies=prices in Currency, market cap and dividends per share in Market Cap Currency, figures of "
+               "the accounts in Reporting Currency";
     }
     out << "\n";
 
@@ -1678,9 +2017,11 @@ QList<command::CommandItem> scr_command_rows() {
         for (const QString& w : QString::fromLatin1(r.keywords).split(QLatin1Char(','), Qt::SkipEmptyParts))
             keywords.append(w.trimmed());
         keywords << QStringLiteral("screener") << QStringLiteral("stock screen");
-        out.append(rows::section(QStringLiteral("screener"), QString::fromLatin1(r.section),
-                                 QCoreApplication::translate("fincept::screens::ScreenerScreen", r.title), keywords,
-                                 where));
+        QString title = QCoreApplication::translate("fincept::screens::ScreenerScreen", r.title);
+        if (!scr_us_market()) // the ready-made screens cover US shares only: say it where it is not obvious
+            title = QLatin1String(r.section) == kBasketView ? ScreenerScreen::tr("Large caps of your market, live")
+                                                            : ScreenerScreen::tr("%1 (US)").arg(title);
+        out.append(rows::section(QStringLiteral("screener"), QString::fromLatin1(r.section), title, keywords, where));
     }
     return out;
 }

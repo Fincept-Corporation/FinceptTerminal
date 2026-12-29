@@ -1,5 +1,6 @@
 #include "ui/charts/ChartIndicators.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -41,41 +42,30 @@ QVector<double> ema(const QVector<double>& values, int period) {
     return out;
 }
 
-QVector<double> vwap(const QVector<double>& highs, const QVector<double>& lows, const QVector<double>& closes,
-                     const QVector<double>& volumes) {
+VwapResult vwap(const QVector<double>& highs, const QVector<double>& lows, const QVector<double>& closes,
+                const QVector<double>& volumes, const QVector<int>& sessions) {
     const int n = closes.size();
-    QVector<double> out(n, std::numeric_limits<double>::quiet_NaN());
-    if (n == 0)
+    VwapResult out;
+    out.price.resize(n, std::numeric_limits<double>::quiet_NaN());
+    out.deviation = out.price;
+    if (sessions.size() != n)
         return out;
 
-    double cum_tp_vol = 0;
-    double cum_vol = 0;
-
+    double volume = 0, mean = 0, squares = 0;
     for (int i = 0; i < n; ++i) {
-        const double tp = (highs[i] + lows[i] + closes[i]) / 3.0;
-        cum_tp_vol += tp * volumes[i];
-        cum_vol += volumes[i];
-        out[i] = (cum_vol > 0) ? cum_tp_vol / cum_vol : std::numeric_limits<double>::quiet_NaN();
-    }
-    return out;
-}
-
-QVector<double> vwap_std_dev(const QVector<double>& highs, const QVector<double>& lows, const QVector<double>& closes,
-                             const QVector<double>& volumes, const QVector<double>& vwap_values) {
-    const int n = closes.size();
-    QVector<double> out(n, std::numeric_limits<double>::quiet_NaN());
-    if (n == 0)
-        return out;
-
-    double cum_vol = 0;
-    double cum_sq_diff_vol = 0;
-
-    for (int i = 0; i < n; ++i) {
-        const double tp = (highs[i] + lows[i] + closes[i]) / 3.0;
-        cum_vol += volumes[i];
-        const double diff = tp - vwap_values[i];
-        cum_sq_diff_vol += diff * diff * volumes[i];
-        out[i] = (cum_vol > 0) ? std::sqrt(cum_sq_diff_vol / cum_vol) : 0.0;
+        if (i > 0 && sessions[i] != sessions[i - 1])
+            volume = mean = squares = 0;
+        if (volumes[i] > 0) {
+            // Weighted mean and variance in one pass, without the difference of two large sums.
+            const double from_mean = (highs[i] + lows[i] + closes[i]) / 3.0 - mean;
+            volume += volumes[i];
+            mean += from_mean * volumes[i] / volume;
+            squares += volumes[i] * from_mean * from_mean * (1.0 - volumes[i] / volume);
+        }
+        if (volume > 0) {
+            out.price[i] = mean;
+            out.deviation[i] = std::sqrt(squares / volume);
+        }
     }
     return out;
 }
@@ -98,6 +88,21 @@ BollingerResult bollinger(const QVector<double>& closes, int period, double num_
         result.lower[i] = result.middle[i] - num_std * sd;
     }
     return result;
+}
+
+std::optional<DayRange> previous_day(const QVector<int64_t>& days, const QVector<double>& highs,
+                                     const QVector<double>& lows, const QVector<double>& closes) {
+    std::optional<DayRange> out;
+    qsizetype i = days.size() - 1;
+    while (i >= 0 && days[i] >= days.last())
+        --i;
+    for (const int64_t day = i >= 0 ? days[i] : 0; i >= 0 && days[i] == day; --i) {
+        if (!out)
+            out = DayRange{highs[i], lows[i], closes[i]};
+        out->high = std::max(out->high, highs[i]);
+        out->low = std::min(out->low, lows[i]);
+    }
+    return out;
 }
 
 PivotResult pivot_points(double high, double low, double close, PivotType type) {

@@ -425,7 +425,8 @@ class EfficientFrontierAnalysis:
             self.expected_returns,
             self.cov_matrix,
             self.parameters.num_frontier_points,
-            self._bounds()
+            self._bounds(),
+            self.parameters.risk_free_rate
         )
 
         max_sharpe_result = OptimizationEngine.maximum_sharpe_portfolio(
@@ -760,6 +761,8 @@ def cmd_calculate_portfolio_metrics(params):
         if isinstance(close, pd.Series):
             close = close.to_frame(name=all_tickers[0])
 
+        if "SPY" in close.columns:  # one calendar: a coin beside a share would lose every Monday
+            close = close.ffill()[close["SPY"].notna()]
         returns_all = close.pct_change(fill_method=None).dropna()
         if returns_all.empty:
             return {"error": "Insufficient return data after computing returns"}
@@ -943,7 +946,8 @@ def cmd_pme_analysis(params):
             return {"error": "the symbols with price data all have zero weight"}
         wa = wa / wa.sum()
 
-        rets = close[list(dict.fromkeys(avail + [benchmark]))].pct_change(fill_method=None).dropna()
+        rets = (close[list(dict.fromkeys(avail + [benchmark]))].ffill()[close[benchmark].notna()]
+                .pct_change(fill_method=None).dropna())
         port_returns = rets[avail] @ wa
         bench_returns = rets[benchmark]
         n_days = len(rets)

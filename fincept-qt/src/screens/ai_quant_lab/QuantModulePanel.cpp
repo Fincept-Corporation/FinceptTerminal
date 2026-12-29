@@ -7,11 +7,13 @@
 #include "screens/ai_quant_lab/QuantModulePanel.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "screens/ai_quant_lab/QuantModulePanel_Common.h"
 #include "screens/ai_quant_lab/QuantModulePanel_GsHelpers.h"
 #include "screens/ai_quant_lab/QuantModulePanel_Styles.h"
 #include "services/ai_quant_lab/AIQuantLabService.h"
 #include "services/file_manager/FileManagerService.h"
+#include "services/llm/ProviderCatalog.h"
 #include "storage/repositories/LlmProfileRepository.h"
 #include "ui/formatting/FormatWidgets.h"
 #include "ui/formatting/NumberFormat.h"
@@ -26,8 +28,8 @@
 #include <QAreaSeries>
 #include <QChart>
 #include <QChartView>
-#include <QDateTime>
 #include <QDate>
+#include <QDateTime>
 #include <QDateTimeAxis>
 #include <QDesktopServices>
 #include <QElapsedTimer>
@@ -43,8 +45,8 @@
 #include <QJsonParseError>
 #include <QKeySequence>
 #include <QLegend>
-#include <QLocale>
 #include <QLineSeries>
+#include <QLocale>
 #include <QPen>
 #include <QPlainTextEdit>
 #include <QPointer>
@@ -431,10 +433,19 @@ QWidget* make_qlib_dataset_bar(QWidget* panel, const QString& module_id, const Q
                          u.value("id").toString());
             uni->setItemData(uni->count() - 1, u.value("description").toString(), Qt::ToolTipRole);
         }
-        uni->setCurrentIndex(std::max(0, uni->findData(state->default_build.value("universe").toString())));
+        // The ready-made universes are American: elsewhere the form starts on the user's own large caps.
+        const QString home = core::market::MarketProfileStore::instance().current_id();
+        const bool us_market = home == QLatin1String("US") || home == QLatin1String("GLOBAL");
+        const int custom = uni->findData(QStringLiteral("custom"));
+        uni->setCurrentIndex(!us_market && custom >= 0
+                                 ? custom
+                                 : std::max(0, uni->findData(state->default_build.value("universe").toString())));
         auto* tickers = new QLineEdit(form);
+        if (!us_market)
+            tickers->setText(core::market::MarketProfileStore::instance().current().movers.join(QLatin1Char(',')));
         tickers->setStyleSheet(input_ss());
-        tickers->setPlaceholderText(QuantModulePanel::tr("Yahoo symbols, e.g. AAPL,MSFT,BRK-B"));
+        tickers->setPlaceholderText(QuantModulePanel::tr("Yahoo symbols, e.g. %1")
+                                        .arg(core::market::home_symbol_list(QStringLiteral("AAPL,MSFT,BRK-B"))));
         tickers->setAccessibleName(QuantModulePanel::tr("Custom tickers"));
         tickers->setVisible(uni->currentData().toString() == QLatin1String("custom"));
         auto* from_lbl = new QLabel(QuantModulePanel::tr("From"), form);
@@ -462,17 +473,21 @@ QWidget* make_qlib_dataset_bar(QWidget* panel, const QString& module_id, const Q
         });
         QObject::connect(build, &QPushButton::clicked, form, [uni, tickers, start, module_id, hooks]() {
             const QString universe = uni->currentData().toString();
-            QJsonObject params{{"universe", universe},
-                               {"start_date", start->date().toString(Qt::ISODate)},
-                               {"region", QStringLiteral("us")}};
+            QJsonObject params{
+                {"universe", universe},
+                {"start_date", start->date().toString(Qt::ISODate)},
+                // Qlib knows two rule sets; the mainland one has price limits and lots of 100.
+                {"region", core::market::MarketProfileStore::instance().current_id() == QLatin1String("CN")
+                               ? QStringLiteral("cn")
+                               : QStringLiteral("us")}};
             if (universe == QLatin1String("custom")) {
                 static const QRegularExpression seps(QStringLiteral("[,;\\s]+"));
                 QJsonArray list;
                 for (const QString& t : tickers->text().split(seps, Qt::SkipEmptyParts))
                     list.append(t.trimmed().toUpper());
                 if (list.isEmpty()) {
-                    hooks.show_error(QuantModulePanel::tr("Enter the Yahoo symbols of the custom universe, e.g. "
-                                                          "AAPL,MSFT,BRK-B."));
+                    hooks.show_error(QuantModulePanel::tr("Enter the Yahoo symbols of the custom universe, e.g. %1.")
+                                         .arg(core::market::home_symbol_list(QStringLiteral("AAPL,MSFT,BRK-B"))));
                     return;
                 }
                 params["tickers"] = list;
@@ -755,11 +770,18 @@ QWidget* QuantModulePanel::build_llm_picker(QWidget* parent, QComboBox** out_com
             combo->addItem(QString("%1  [%2 / %3]").arg(p.name, p.provider, p.model_id), p.id);
         }
     }
-    if (combo->count() == 0)
-        combo->addItem(tr("No LLM profiles — configure in Settings → LLM Config"), QVariant());
-
     // Pre-select the global default if present
     auto resolved = LlmProfileRepository::instance().resolve_for_context("ai_quant_lab");
+    // Without one the provider set active in Settings answers: it is no profile, so it has no id.
+    if (resolved.profile_id.isEmpty() && !resolved.provider.isEmpty())
+        combo->insertItem(
+            0,
+            QString("%1  [%2]")
+                .arg(fincept::ai_chat::ProviderCatalog::display_name(resolved.provider), resolved.model_id),
+            QString());
+    if (combo->count() == 0)
+        combo->addItem(tr("No LLM profiles — configure in Settings → LLM Config"), QVariant());
+    combo->setCurrentIndex(0);
     if (!resolved.profile_id.isEmpty()) {
         int idx = combo->findData(resolved.profile_id);
         if (idx >= 0)
@@ -774,22 +796,28 @@ QWidget* QuantModulePanel::build_llm_picker(QWidget* parent, QComboBox** out_com
 QJsonObject QuantModulePanel::llm_config_from_combo(QComboBox* combo) const {
     if (!combo)
         return {};
-    QString profile_id = combo->currentData().toString();
-    if (profile_id.isEmpty())
-        return {};
-
-    // resolve_for_context() takes the context id, not a profile id — the combo
-    // already holds a concrete profile id, so read it directly.
-    auto result = LlmProfileRepository::instance().get_profile(profile_id);
-    if (!result.is_ok())
-        return {};
-
-    const auto& p = result.value();
+    const QString profile_id = combo->currentData().toString();
+    ResolvedLlmProfile p;
+    if (profile_id.isEmpty()) {
+        p = LlmProfileRepository::instance().resolve_for_context("ai_quant_lab"); // the active provider
+        if (p.provider.isEmpty())
+            return {};
+    } else {
+        // resolve_for_context() takes the context id, not a profile id — the combo
+        // already holds a concrete profile id, so read it directly.
+        const auto result = LlmProfileRepository::instance().get_profile(profile_id);
+        if (!result.is_ok())
+            return {};
+        p.provider = result.value().provider;
+        p.api_key = result.value().api_key;
+        p.model_id = result.value().model_id;
+        p.base_url = result.value().base_url;
+    }
     QJsonObject cfg;
     cfg["llm_provider"] = p.provider;
     cfg["llm_api_key"] = p.api_key;
     cfg["llm_model"] = p.model_id;
-    cfg["llm_base_url"] = p.base_url;
+    cfg["llm_base_url"] = fincept::ai_chat::ProviderCatalog::sdk_base_url(p.provider, p.base_url);
     return cfg;
 }
 
@@ -1138,7 +1166,9 @@ QWidget* QuantModulePanel::build_generic_panel() {
 
     // JSON params
     auto* params_edit = new QTextEdit(w);
-    params_edit->setPlaceholderText(tr("JSON parameters (optional)\ne.g. {\"ticker\":\"AAPL\"}"));
+    params_edit->setPlaceholderText(
+        tr("JSON parameters (optional)\ne.g. %1")
+            .arg(QStringLiteral("{\"ticker\":\"%1\"}").arg(core::market::home_symbol_list(QStringLiteral("AAPL")))));
     params_edit->setMaximumHeight(100);
     params_edit->setStyleSheet(QString("QTextEdit { background:%1; color:%2; border:1px solid %3;"
                                        "font-family:%4; font-size:%5px; padding:6px; }")
@@ -1161,8 +1191,8 @@ QWidget* QuantModulePanel::build_generic_panel() {
             QJsonParseError perr{};
             const auto doc = QJsonDocument::fromJson(json_text.toUtf8(), &perr);
             if (perr.error != QJsonParseError::NoError || !doc.isObject()) {
-                display_error(tr("JSON parameters must be an object like {\"ticker\":\"AAPL\"} — %1")
-                                  .arg(perr.errorString()));
+                display_error(
+                    tr("JSON parameters must be an object like {\"name\":\"value\"} — %1").arg(perr.errorString()));
                 return;
             }
             params = doc.object();

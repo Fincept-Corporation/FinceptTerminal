@@ -82,12 +82,9 @@ ads::CDockWidget* DockScreenRouter::create_dock_widget(const QString& id) {
     // through duplicate_panel() which calls create_dock_widget with a
     // synthetic `<base>#dup<N>` id — each gets its own UUID.
     if (!instance_ids_.contains(id)) {
-        WindowId frame_id; // null if the router's parent isn't a WindowFrame
         int win_id = 0;
-        if (auto* frame = qobject_cast<WindowFrame*>(parent())) {
-            frame_id = frame->frame_uuid();
+        if (auto* frame = qobject_cast<WindowFrame*>(parent()))
             win_id = frame->window_id();
-        }
 
         // Derive the instance id DETERMINISTICALLY from window+dock id rather
         // than a fresh random uuid. The dock id is stable across restarts (the
@@ -98,20 +95,12 @@ ads::CDockWidget* DockScreenRouter::create_dock_widget(const QString& id) {
         // (FNO underlying/expiry, equity symbol/watchlist, …) was written under
         // an id that never matched on the next run and was effectively lost.
         // window id is included so the same dock id in two windows stays unique.
-        const PanelInstanceId panel_uuid = PanelInstanceId::from_name(QStringLiteral("w%1:%2").arg(win_id).arg(id));
-        instance_ids_.insert(id, panel_uuid);
-
-        // Strip any "#dup<N>" suffix from the type id so two watchlists
-        // share a type_id of "watchlist" while having distinct instance_ids.
-        QString type_id = id;
-        const int dup_idx = type_id.indexOf("#dup");
-        if (dup_idx > 0)
-            type_id = type_id.left(dup_idx);
-
-        auto* handle = new PanelHandle(panel_uuid, type_id, title_for_id(type_id), frame_id);
-        handle->set_dock_widget(dw);
-        handle->set_state(PanelHandle::State::Active); // dock widget is created
-        PanelRegistry::instance().register_panel(handle);
+        // A layout can have given that id to a panel of another window (restore_panel):
+        // this one then gets an id of its own instead of sharing its stored contents.
+        PanelInstanceId panel_uuid = PanelInstanceId::from_name(QStringLiteral("w%1:%2").arg(win_id).arg(id));
+        if (PanelRegistry::instance().find(panel_uuid))
+            panel_uuid = PanelInstanceId::generate();
+        set_panel_instance(id, panel_uuid, dw);
     }
 
     // Screen widgets must allow shrinking so ADS can create side-by-side splits.
@@ -174,6 +163,7 @@ ads::CDockWidget* DockScreenRouter::create_dock_widget(const QString& id) {
             lbl->setProperty("dock_id", id);
         }
     }
+    dw->installEventFilter(this); // clicks nothing in the panel takes: see eventFilter()
 
     // Restore a previously saved custom title (user may have renamed this tab).
     const QString saved_title = load_tab_title(id);
@@ -206,9 +196,40 @@ ads::CDockWidget* DockScreenRouter::create_dock_widget(const QString& id) {
         }
     });
 
+    // The panel in use was closed: the window title, the tab highlight and commands move
+    // on to one that is still open. Queued, so an open that replaces it comes first.
+    connect(dw, &ads::CDockWidget::viewToggled, this, [this, id](bool open) {
+        if (open || id != current_id_ || suppress_visibility_materialize_)
+            return;
+        QMetaObject::invokeMethod(
+            this,
+            [this, id]() {
+                if (id == current_id_)
+                    set_current_panel(panel_in_use());
+            },
+            Qt::QueuedConnection);
+    });
+
     // dock_widgets_[id] was registered earlier (before wrap_with_group_badge)
     // so attach_group_badge_to_tab could resolve the tab during construction.
     return dw;
+}
+
+void DockScreenRouter::set_panel_instance(const QString& id, PanelInstanceId uuid, ads::CDockWidget* dw) {
+    const PanelInstanceId before = instance_ids_.value(id);
+    if (!before.is_null() && before != uuid)
+        PanelRegistry::instance().unregister_panel(before);
+    instance_ids_.insert(id, uuid);
+
+    WindowId frame_id; // null if the router's parent isn't a WindowFrame
+    if (auto* frame = qobject_cast<WindowFrame*>(parent()))
+        frame_id = frame->frame_uuid();
+    // Two watchlists share a type_id of "watchlist" while having distinct instance ids.
+    const QString type_id = dock_instance::base_type(id);
+    auto* handle = new PanelHandle(uuid, type_id, title_for_id(type_id), frame_id);
+    handle->set_dock_widget(dw);
+    handle->set_state(PanelHandle::State::Active); // dock widget is created
+    PanelRegistry::instance().register_panel(handle);
 }
 
 void DockScreenRouter::prepare_dock_widget(const QString& id) {
@@ -540,6 +561,7 @@ void DockScreenRouter::discard_panel(const QString& id) {
     group_linked_.remove(id);
     group_badges_.remove(id);
     pending_link_groups_.remove(id);
+    waiting_contents_.remove(id);
     QWidget* screen = screens_.take(id);
     if (id.contains(QLatin1String("#dup")))
         factories_.remove(id);

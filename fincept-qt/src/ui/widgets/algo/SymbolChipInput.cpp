@@ -1,6 +1,7 @@
 // src/ui/widgets/algo/SymbolChipInput.cpp
 #include "ui/widgets/algo/SymbolChipInput.h"
 
+#include "core/market/MarketSessions.h"
 #include "services/markets/MarketDataService.h"
 #include "trading/AccountManager.h"
 #include "trading/instruments/InstrumentNormalize.h"
@@ -61,14 +62,17 @@ void sym_chip_render_price(QLabel* lbl, const QString& symbol) {
     lbl->setText(QStringLiteral("%1  %2").arg(symbol, price));
 }
 
-// Show only canonical alphabetic exchanges (NSE/BSE/NFO…); hide broker numeric
-// segment codes that would otherwise render as a meaningless "· 1".
+// Show exchanges by name (NSE, IDX, XETRA, …); hide broker numeric segment codes that would
+// otherwise render as a meaningless "· 1", and the US ones, which a bare ticker means anyway.
 QString sym_chip_pretty_exchange(const QString& ex) {
     const QString e = ex.trimmed().toUpper();
     if (e.endsWith(QStringLiteral("_INDEX")))
         return e.left(e.size() - 6) + QStringLiteral(" IDX");
-    static const QStringList known = {"NSE", "BSE", "NFO", "BFO", "MCX", "CDS", "BCD", "NCDEX"};
-    return known.contains(e) ? e : QString();
+    static const QStringList known = {"NFO", "BFO", "MCX", "CDS", "BCD", "NCDEX"};
+    if (known.contains(e))
+        return e;
+    const auto* venue = core::market::venue_by_code(e);
+    return venue && venue->country != QLatin1String("US") ? e : QString();
 }
 } // namespace
 

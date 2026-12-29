@@ -1,12 +1,13 @@
 #include "screens/fno/MultiStrikeOIChart.h"
 
+#include "screens/fno/FnoFormat.h"
 #include "ui/theme/Theme.h"
 
 #include <QBarCategoryAxis>
 #include <QBarSet>
+#include <QCategoryAxis>
 #include <QChart>
 #include <QHorizontalBarSeries>
-#include <QValueAxis>
 
 #include <algorithm>
 #include <cmath>
@@ -55,8 +56,8 @@ MultiStrikeOIChart::MultiStrikeOIChart(QWidget* parent) : QChartView(parent) {
     chart_->addSeries(pe_series_);
 
     axis_y_ = new QBarCategoryAxis();
-    axis_x_ = new QValueAxis();
-    axis_x_->setLabelFormat("%.0f");
+    axis_x_ = new QCategoryAxis();
+    axis_x_->setLabelsPosition(QCategoryAxis::AxisLabelsPositionOnValue);
 
     chart_->addAxis(axis_y_, Qt::AlignLeft);
     chart_->addAxis(axis_x_, Qt::AlignBottom);
@@ -108,26 +109,30 @@ void MultiStrikeOIChart::set_chain(const OptionChain& chain) {
     QStringList categories;
     categories.reserve(hi - lo + 1);
     double max_oi = 0;
-    // Walk top-down so the highest strike sits at the top of the chart
-    // (Sensibull convention).
-    for (int i = hi; i >= lo; --i) {
+    // The first category is drawn at the bottom: the highest strike ends up on top.
+    for (int i = lo; i <= hi; ++i) {
         const OptionChainRow& row = chain.rows[i];
         const QString cat = fincept::services::options::format_strike(row.strike);
         categories.append(cat);
         const double ce = double(row.ce_quote.oi);
         const double pe = double(row.pe_quote.oi);
-        // Negate CE so it renders to the left of zero.
+        // Calls grow to the left of zero, puts to the right.
         ce_set_->append(-ce);
         pe_set_->append(pe);
         max_oi = std::max({max_oi, ce, pe});
     }
     axis_y_->clear();
     axis_y_->append(categories);
-    if (max_oi > 0) {
-        const double pad = max_oi * 0.05;
-        axis_x_->setRange(-(max_oi + pad), max_oi + pad);
-    } else {
-        axis_x_->setRange(-1, 1);
+    const double side = max_oi > 0 ? max_oi : 1.0;
+    const QStringList old_labels = axis_x_->categoriesLabels();
+    for (const QString& label : old_labels)
+        axis_x_->remove(label);
+    axis_x_->setRange(-1.05 * side, 1.05 * side);
+    // Both sides count open interest upwards from zero. An axis wants every label once: the space.
+    const QString ccy = fno_chain_ccy(chain.broker_id);
+    for (const double share : {-1.0, -0.5, 0.0, 0.5, 1.0}) {
+        const QString text = fno_fmt_oi(qint64(std::fabs(share) * max_oi), ccy);
+        axis_x_->append(share < 0 ? text + QLatin1Char(' ') : text, share * side);
     }
 }
 

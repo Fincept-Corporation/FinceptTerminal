@@ -2,6 +2,7 @@
 #include "screens/alt_investments/AltRealEstatePanel.h"
 
 #include "core/instrument/Instrument.h"
+#include "screens/alt_investments/AltInsightViews.h"
 #include "screens/alt_investments/AltPanels.h"
 #include "services/alt_investments/AltInvestmentsService.h"
 #include "services/instruments/InstrumentResolver.h"
@@ -296,6 +297,9 @@ QWidget* AltRealEstatePanel::build_proforma_page(QWidget* parent) {
     pf_chart_->set_show_legend(true);
     pf_chart_->setMinimumHeight(220);
     bl->addWidget(pf_chart_);
+    bl->addWidget(alt_wb_label(tr("OCCUPANCY NEEDED TO BREAK EVEN, BY YEAR"), "altWbSection", body));
+    pf_occupancy_ = new OccupancyView(body);
+    bl->addWidget(pf_occupancy_);
     pf_sens_ = new ui::SensitivityTable(body);
     pf_sens_->set_export_name(QStringLiteral("property_irr_sensitivity"));
     bl->addWidget(pf_sens_);
@@ -337,7 +341,8 @@ QWidget* AltRealEstatePanel::build_proforma_page(QWidget* parent) {
     connect(pf_actions_.image, &QPushButton::clicked, this,
             [this]() { ui::ChartExport::save_png(pf_pane_->content(), QStringLiteral("property_proforma")); });
     pf_actions_.report->set_payload_provider([this]() {
-        report::ReportPayload p = alt_wb_payload(pf_export_, {{tr("Cash flow to equity"), pf_chart_}});
+        report::ReportPayload p = alt_wb_payload(
+            pf_export_, {{tr("Cash flow to equity"), pf_chart_}, {tr("Break-even occupancy"), pf_occupancy_}});
         if (!pf_sens_->is_empty()) {
             report::PayloadTable t;
             t.title = tr("Levered IRR: exit cap x rent growth");
@@ -397,7 +402,8 @@ void AltRealEstatePanel::render_proforma(const QJsonValue& payload) {
     const QJsonObject d = payload.toObject();
     const QJsonObject s = d.value(QStringLiteral("summary")).toObject();
     const QString ccy; // amounts in the user's display currency
-    auto money = [&ccy](double v) { return alt_wb_money(v, ccy); };
+    // By value: the chart keeps this for later paints.
+    auto money = [ccy](double v) { return alt_wb_money(v, ccy); };
     auto num = [&s](const char* k) { return alt_wb_num(s.value(QLatin1String(k))); };
     alt_re_set(pf_kpis_, "lirr", alt_wb_pct(num("levered_irr")), tr("on %1 equity").arg(money(num("equity"))));
     alt_re_set(pf_kpis_, "uirr", alt_wb_pct(num("unlevered_irr")));
@@ -459,6 +465,7 @@ void AltRealEstatePanel::render_proforma(const QJsonValue& payload) {
     b.values = exit_eq;
     pf_chart_->set_series({a, b});
     pf_chart_->set_value_formatter([money](double v) { return money(v); });
+    pf_occupancy_->set_plan(fincept::services::alt::occupancy_plan(d));
 
     const QStringList headers = {tr("Year"),   tr("Rent + other"), tr("Vacancy"), tr("EGI"),
                                  tr("Opex + mgmt"), tr("NOI"),      tr("Capex"),   tr("Debt service"),
@@ -559,8 +566,8 @@ QWidget* AltRealEstatePanel::build_reit_page(QWidget* parent) {
 
     using ui::DataGridColumn;
     auto ffo = DataGridColumn::number(QStringLiteral("ffo"), tr("FFO / SHARE (OPTIONAL)"), 2, /*required=*/false);
-    ffo.tooltip = tr("Funds from operations per share from the REIT's own report (annual). Yahoo Finance does not "
-                     "provide FFO; P/FFO is shown only where you enter it.");
+    ffo.tooltip = tr("Funds from operations per share from the REIT's own report (annual), in the unit of its price "
+                     "(pence for London). Yahoo Finance does not provide FFO; P/FFO is shown only where you enter it.");
     reit_grid_ = new ui::DataGridEditor({DataGridColumn::text(QStringLiteral("ticker"), tr("TICKER"), true), ffo}, top);
     reit_grid_->set_max_rows(kAltReMaxReits);
     reit_grid_->set_visible_rows(5);
@@ -611,7 +618,8 @@ QWidget* AltRealEstatePanel::build_reit_page(QWidget* parent) {
 
     reit_pane_->skeleton()->set_shape(ui::LoadingSkeleton::Shape::Table);
     reit_pane_->set_loading_text(tr("Loading REIT data from Yahoo Finance…"));
-    reit_pane_->set_cache_key(QStringLiteral("alt_investments/re_reits"), 30);
+    // "v2": rows kept from before mixed pence with pounds and counted one share class only.
+    reit_pane_->set_cache_key(QStringLiteral("alt_investments/re_reits/v2"), 30);
     reit_pane_->set_max_age(ui::autoload::kDefaultMaxAgeSeconds);
     reit_pane_->set_status_label(reit_actions_.status);
     reit_pane_->set_timeout(120);
@@ -745,20 +753,25 @@ void AltRealEstatePanel::render_reits(const QJsonValue& payload) {
             tones << tone;
             continue;
         }
-        const QString ccy = r.value(QStringLiteral("currency")).toString();
+        // Prices are as quoted ("GBp": pence), amounts in the major currency (pounds).
+        ui::formatting::InstrumentFmt quote;
+        quote.currency = r.value(QStringLiteral("currency")).toString();
+        auto per_share = [&quote](double v) {
+            return std::isfinite(v) ? ui::formatting::price_with_symbol(v, quote) : QStringLiteral("-");
+        };
         auto n = [&r](const char* k) { return alt_wb_num(r.value(QLatin1String(k))); };
         const double tr1 = n("total_return_1y");
         QStringList line{t,
                          r.value(QStringLiteral("name")).toString(),
-                         alt_wb_money(n("price"), ccy, false),
+                         per_share(n("price")),
                          alt_wb_pct(n("dividend_yield")),
-                         alt_wb_money(n("market_cap"), ccy),
+                         alt_wb_money(n("market_cap"), r.value(QStringLiteral("amount_currency")).toString()),
                          alt_wb_multiple(n("debt_to_equity")),
                          alt_wb_multiple(n("price_to_book")),
                          alt_wb_multiple(n("net_debt_to_ebitda"), 1),
                          alt_wb_pct(tr1, 1, true)};
         if (any_ffo)
-            line << alt_wb_money(n("ffo_per_share"), ccy, false) << alt_wb_multiple(n("p_ffo"), 1);
+            line << per_share(n("ffo_per_share")) << alt_wb_multiple(n("p_ffo"), 1);
         QStringList tone(line.size());
         tone[8] = std::isfinite(tr1) ? QString() : QStringLiteral("dim");
         rows << line;

@@ -3,7 +3,6 @@
 #include "services/notifications/providers/ProviderHttp.h"
 
 #include <QJsonObject>
-#include <QUuid>
 
 #include <utility>
 
@@ -17,9 +16,9 @@ void PagerDutyProvider::save_fields(SettingsRepository& r, const QString& cat) {
     set_secret(r, cat + ".routing_key", routing_key_, cat);
 }
 
-void PagerDutyProvider::send(const NotificationRequest& req, std::function<void(bool, QString)> cb) {
+void PagerDutyProvider::send(const NotificationRequest& req, DeliveryCallback cb) {
     if (!is_configured()) {
-        cb(false, "Not configured");
+        cb(not_configured());
         return;
     }
 
@@ -49,7 +48,8 @@ void PagerDutyProvider::send(const NotificationRequest& req, std::function<void(
     QJsonObject body;
     body["routing_key"] = routing_key_;
     body["event_action"] = "trigger";
-    body["dedup_key"] = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    // One incident per notification, however many attempts it takes.
+    body["dedup_key"] = req.dedup_key;
     body["payload"] = payload;
 
     // Events API v2: 202 {"status":"success"}; any other status text is a failure.

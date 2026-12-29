@@ -8,6 +8,7 @@
 // to come back looking like a result (a GMV of ARR / 15%, a combined ratio that
 // was the Efficiency Ratio field).
 
+#include "core/i18n/CatalogTexts.h"
 #include "screens/ma_analytics/MAModulePanel.h"
 #include "services/ma_analytics/MAAnalyticsService.h"
 #include "ui/theme/Theme.h"
@@ -186,7 +187,7 @@ QWidget* MAModulePanel::build_industry_panel() {
 
         auto* sector_combo = new QComboBox(tab);
         for (const MaSector& s : sectors)
-            sector_combo->addItem(QString::fromLatin1(s.id));
+            sector_combo->addItem(i18n::catalog_text(QString::fromLatin1(s.id)), QString::fromLatin1(s.id));
         sector_combo->setStyleSheet(combo_style);
         combo_inputs_[prefix + "_sector"] = sector_combo;
         tvl->addWidget(build_input_row(tr("Sector"), sector_combo, tab));

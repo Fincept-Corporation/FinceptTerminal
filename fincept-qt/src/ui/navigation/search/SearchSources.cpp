@@ -59,6 +59,7 @@ QString ss_action_subtitle(const ActionDef& def) {
         {"panel.refresh", QT_TRANSLATE_NOOP("CommandBar", "Reloads the focused panel")},
         {"terminal.lock_now", QT_TRANSLATE_NOOP("CommandBar", "Locks the terminal; your PIN unlocks it")},
         {"help.replay_tour", QT_TRANSLATE_NOOP("CommandBar", "Shows the short tour of the terminal again")},
+        {"help.diagnostics", QT_TRANSLATE_NOOP("CommandBar", "Puts logs and versions, without secrets, into one file")},
         {"billing.plans", QT_TRANSLATE_NOOP("CommandBar", "Opens Plans & Pricing")},
         {"help.enterprise", QT_TRANSLATE_NOOP("CommandBar", "About Fincept Terminal Enterprise")},
         {"cmdbar.toggle", QT_TRANSLATE_NOOP("CommandBar", "Shows the command line at the bottom of the window")},
@@ -68,7 +69,7 @@ QString ss_action_subtitle(const ActionDef& def) {
         {"panel.tear_off", QT_TRANSLATE_NOOP("CommandBar", "Moves the focused panel into its own window")},
         {"link.clear_group", QT_TRANSLATE_NOOP("CommandBar", "Stops linking the focused panel's symbol")},
         {"window.new_on_next_monitor", QT_TRANSLATE_NOOP("CommandBar", "Opens a new window on the next monitor")},
-        {"layout.new", QT_TRANSLATE_NOOP("CommandBar", "Starts a new saved layout")},
+        {"layout.new", QT_TRANSLATE_NOOP("CommandBar", "Starts a new layout from the Dashboard alone")},
     };
     const auto it = kSubtitles.constFind(def.id);
     if (it != kSubtitles.constEnd())
@@ -218,12 +219,12 @@ QList<cmd::CommandItem> ss_load_gui_rows() {
             cmd::CommandItem it = ss_saved_row(QStringLiteral("saved.layout.") + e.id.to_string(), e.name, ss_tr("Layout"),
                                                ss_tr("Restores the panels saved as %1").arg(e.name), QString(), QString(),
                                                {QStringLiteral("layout"), QStringLiteral("workspace")});
-            const QString name = e.name;
-            it.run = [name](const cmd::CommandContext& ctx) {
+            const QString id = e.id.to_string();
+            it.run = [id](const cmd::CommandContext& ctx) {
                 actions::Ctx a;
                 a.window = qobject_cast<QWidget*>(ctx.window.data());
                 QString error;
-                if (!actions::invoke_action(a, QStringLiteral("layout.switch"), {{QStringLiteral("name"), name}}, &error))
+                if (!actions::invoke_action(a, QStringLiteral("layout.switch"), {{QStringLiteral("name"), id}}, &error))
                     ToastService::instance().post(ToastService::Severity::Warning, error, QStringLiteral("search"));
             };
             rows.append(it);

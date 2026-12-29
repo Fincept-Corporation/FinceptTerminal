@@ -2,11 +2,16 @@
 #include "screens/portfolio/views/PortfolioOptimizationView.h"
 
 #include "core/events/EventBus.h"
+#include "core/i18n/MessageTexts.h"
+#include "core/market/MarketSessions.h"
+#include "screens/portfolio/PortfolioFormat.h"
 #include "screens/portfolio/PortfolioSectorPanel.h"
 #include "screens/portfolio/PortfolioSharedRun.h"
 #include "screens/portfolio/PortfolioStress.h"
 #include "services/backtesting/BacktestingService.h"
 #include "services/portfolio/PortfolioAnalyticsService.h"
+#include "services/portfolio/PortfolioPerformance.h"
+#include "services/portfolio/PortfolioRebalance.h"
 #include "services/portfolio/PortfolioService.h"
 #include "ui/charts/BarChart.h"
 #include "ui/charts/MatrixHeatmap.h"
@@ -29,6 +34,7 @@
 #include <QSplitter>
 #include <QTimeZone>
 #include <QToolTip>
+
 #include <functional>
 #include <limits>
 #include <memory>
@@ -163,6 +169,38 @@ QSet<QString> opt_priced(const QJsonObject& root) {
     return priced;
 }
 
+/// Shares trade in whole units; coins and fund units do not. A fractional position says so itself.
+bool opt_whole_units(const portfolio::HoldingWithQuote& h) {
+    if (h.quantity != std::floor(h.quantity))
+        return false;
+    const QString type = h.quote_type.toUpper();
+    if (type == QLatin1String("CRYPTOCURRENCY") || type == QLatin1String("MUTUALFUND"))
+        return false;
+    const auto* venue = core::market::venue_for_symbol(h.symbol);
+    return !venue || !venue->is_24x7();
+}
+
+/// The trades that move the book, as valued now, to the weights of an optimiser payload.
+portfolio::RebalancePlan opt_rebalance(const portfolio::PortfolioSummary& s, const QJsonObject& root) {
+    const QSet<QString> priced = opt_priced(root);
+    QHash<QString, double> target;
+    const QJsonObject weights = root.value(QStringLiteral("weights")).toObject();
+    for (auto it = weights.begin(); it != weights.end(); ++it)
+        if (it.value().isDouble() && (priced.isEmpty() || priced.contains(it.key())))
+            target.insert(it.key(), it.value().toDouble());
+    QVector<portfolio::RebalancePosition> book;
+    book.reserve(s.holdings.size());
+    for (const auto& h : s.holdings) {
+        portfolio::RebalancePosition p;
+        p.symbol = h.symbol;
+        p.quantity = h.quantity;
+        p.market_value = h.valued() ? h.market_value : portfolio::kAbsent;
+        p.whole_units = opt_whole_units(h);
+        book.append(p);
+    }
+    return portfolio::plan_rebalance(book, target);
+}
+
 /// The five strategies every run compares (keys of the payload's "comparison").
 struct OptStrategyRow {
     const char* key;
@@ -186,23 +224,31 @@ constexpr int kOptStrategyCount = static_cast<int>(sizeof(kOptStrategies) / size
 
 /// Display name of the payload's "strategy" key.
 QString opt_strategy_name(const QString& key) {
-    static const QHash<QString, QString> names = {
-        {QStringLiteral("max_sharpe"), QStringLiteral("Max Sharpe")},
-        {QStringLiteral("min_volatility"), QStringLiteral("Min Volatility")},
-        {QStringLiteral("risk_parity"), QStringLiteral("Risk Parity")},
-        {QStringLiteral("max_return"), QStringLiteral("Max Return")},
-        {QStringLiteral("equal_weight"), QStringLiteral("Equal Weight")},
-        {QStringLiteral("hrp"), QStringLiteral("HRP")},
-        {QStringLiteral("target_return"), QStringLiteral("Target Return")},
-        {QStringLiteral("black_litterman"), QStringLiteral("B-L Model")},
+    static const QHash<QString, const char*> names = {
+        {QStringLiteral("max_sharpe"), "Max Sharpe"},
+        {QStringLiteral("min_volatility"), "Min Volatility"},
+        {QStringLiteral("risk_parity"), "Risk Parity"},
+        {QStringLiteral("max_return"), QT_TRANSLATE_NOOP("fincept::screens::PortfolioOptimizationView", "Max Return")},
+        {QStringLiteral("equal_weight"), "Equal Weight"},
+        {QStringLiteral("hrp"), "HRP"},
+        {QStringLiteral("target_return"),
+         QT_TRANSLATE_NOOP("fincept::screens::PortfolioOptimizationView", "Target Return")},
+        {QStringLiteral("black_litterman"),
+         QT_TRANSLATE_NOOP("fincept::screens::PortfolioOptimizationView", "B-L Model")},
     };
-    return names.value(key, key);
+    const char* name = names.value(key, nullptr);
+    return name ? PortfolioOptimizationView::tr(name) : key;
+}
+
+/// The English text of the chosen method, returns or risk model: what the script gets.
+QString opt_choice(const QComboBox* cb) {
+    return cb ? cb->currentData().toString() : QString();
 }
 
 /// Keeps what the BACKTEST tab draws from a provider result (the full result,
 /// with trades and logs, is ~10x larger and would not be remembered).
 QJsonObject opt_backtest_payload(const QJsonObject& data, bool optimal, int years, const QString& start,
-                                 const QString& end) {
+                                 const QString& end, const QString& fitted_from) {
     QJsonObject p;
     p.insert(QStringLiteral("performance"), data.value(QStringLiteral("performance")).toObject());
     QJsonArray eq;
@@ -216,13 +262,29 @@ QJsonObject opt_backtest_payload(const QJsonObject& data, bool optimal, int year
     }
     p.insert(QStringLiteral("equity"), eq);
     p.insert(QStringLiteral("synthetic"), data.value(QStringLiteral("usingSyntheticData")).toBool(false));
+    QJsonArray warnings; // severity "info" is routine (one closed trade per holding, ...)
+    for (const auto& v : data.value(QStringLiteral("warnings")).toArray()) {
+        const QJsonObject o = v.toObject();
+        const QString code = o.value(QStringLiteral("code")).toString();
+        // The currency note is written here, for the whole book, whatever the provider saw.
+        if (o.value(QStringLiteral("severity")).toString() == QLatin1String("info") ||
+            code == QLatin1String("MIXED_CURRENCY"))
+            continue;
+        if (!o.value(QStringLiteral("message")).toString().isEmpty())
+            warnings.append(o.value(QStringLiteral("message")));
+    }
+    p.insert(QStringLiteral("warnings"), warnings);
     p.insert(QStringLiteral("source"), data.value(QStringLiteral("dataSource")).toString());
     p.insert(QStringLiteral("optimal"), optimal);
     p.insert(QStringLiteral("years"), years);
     p.insert(QStringLiteral("start"), start);
     p.insert(QStringLiteral("end"), end);
+    p.insert(QStringLiteral("fitted_from"), fitted_from);
     return p;
 }
+
+/// Fewer trading days than this before the optimiser's own prices say nothing about its weights.
+constexpr int kOptMinUnseenDays = 20;
 
 } // namespace
 
@@ -348,7 +410,8 @@ ui::AutoLoadPane* PortfolioOptimizationView::make_result_body(ResultTab tab, QWi
     body->addWidget(empty);
     body->setCurrentWidget(pane);
 
-    pane->set_cache_key(QStringLiteral("portfolio/opt"), kPortfolioResultTtlDays);
+    // "v2": results of earlier versions were measured in US dollars whatever the base currency.
+    pane->set_cache_key(QStringLiteral("portfolio/opt/v2"), kPortfolioResultTtlDays);
     pane->set_max_age(kPortfolioScriptMaxAgeS);
     pane->set_timeout(150);
     pane->set_requirements({ui::Requirement::python()});
@@ -385,21 +448,23 @@ QWidget* PortfolioOptimizationView::build_optimize_tab() {
         row->addWidget(label_slot);
         auto* cb = new QComboBox(w);
         cb->setObjectName(QStringLiteral("poCombo"));
-        cb->addItems(items);
+        for (const QString& item : items)
+            cb->addItem(tr(item.toUtf8().constData()), item);
         cb->setMinimumHeight(24);
         row->addWidget(cb);
         return cb;
     };
 
-    // Method/returns/risk-model items are sent to Python — keep them in English: they
-    // are the analytics service contract and part of the remembered inputs.
+    // Method/returns/risk-model items are sent to Python in English (opt_choice()): that is
+    // the analytics service contract and part of the remembered inputs. Shown translated.
     method_cb_ = add_combo(row1, tr("METHOD:"), method_field_label_,
                            {"Max Sharpe", "Min Volatility", "Risk Parity", "Max Return", "Equal Weight", "HRP",
                             "Target Return", "B-L Model"});
     returns_cb_ = add_combo(row1, tr("RETURNS:"), returns_field_label_,
-                            {"Mean Historical", "EMA", "CAPM", "James-Stein"});
-    risk_model_cb_ = add_combo(row1, tr("RISK MODEL:"), risk_model_field_label_,
-                               {"Sample Covariance", "Ledoit-Wolf", "Semicovariance", "Exponential"});
+                            {QT_TR_NOOP("Mean Historical"), "EMA", "CAPM", "James-Stein"});
+    risk_model_cb_ = add_combo(
+        row1, tr("RISK MODEL:"), risk_model_field_label_,
+        {QT_TR_NOOP("Sample Covariance"), "Ledoit-Wolf", QT_TR_NOOP("Semicovariance"), QT_TR_NOOP("Exponential")});
 
     // Target Return needs a target — the script supports one ("target_return").
     // Only visible for that method.
@@ -418,8 +483,8 @@ QWidget* PortfolioOptimizationView::build_optimize_tab() {
     row1->addStretch(1);
     target_ret_label_->setVisible(false);
     target_ret_spin_->setVisible(false);
-    connect(method_cb_, &QComboBox::currentTextChanged, this, [this](const QString& m) {
-        const bool is_target = (m == QLatin1String("Target Return"));
+    connect(method_cb_, &QComboBox::currentIndexChanged, this, [this](int) {
+        const bool is_target = opt_choice(method_cb_) == QLatin1String("Target Return");
         target_ret_label_->setVisible(is_target);
         target_ret_spin_->setVisible(is_target);
     });
@@ -503,7 +568,9 @@ QWidget* PortfolioOptimizationView::build_optimize_tab() {
     result_table_->setHorizontalHeaderLabels({tr("SYMBOL"), tr("CURRENT WT%"), tr("OPTIMAL WT%"), tr("CHANGE"),
                                               tr("ACTION"), tr("TRADE QTY"), tr("TRADE VALUE")});
     result_table_->setToolTip(tr("TRADE QTY / VALUE: what moves the book from current to optimal weights at today's "
-                                 "prices and NAV (before costs and taxes)."));
+                                 "prices and exchange rates, before costs and taxes. Weights are shares of the "
+                                 "holdings; cash is not included."));
+    result_table_->setAccessibleName(tr("Trades that reach the optimal weights"));
     opt_style_table(result_table_);
     cl->addWidget(result_table_, 1);
     pane->set_content(content);
@@ -684,17 +751,9 @@ QWidget* PortfolioOptimizationView::build_backtest_tab() {
     open_terminal_btn_->setObjectName(QStringLiteral("poAction"));
     open_terminal_btn_->setCursor(Qt::PointingHandCursor);
     connect(open_terminal_btn_, &QPushButton::clicked, this, [this]() {
-        if (summary_.holdings.isEmpty())
+        const QJsonObject config = portfolio_backtest_config(summary_);
+        if (config.isEmpty())
             return;
-        QJsonArray symbols, weights;
-        for (const auto& h : summary_.holdings) {
-            symbols.append(h.symbol);
-            weights.append(h.weight / 100.0);
-        }
-        QJsonObject config;
-        config["symbols"] = symbols;
-        config["weights"] = weights;
-        config["initialCapital"] = summary_.total_market_value;
         fincept::services::backtest::BacktestingService::instance().set_pending_portfolio_config(config);
         fincept::EventBus::instance().publish("nav.switch_screen", {{"screen_id", QString("backtesting")}});
     });
@@ -716,7 +775,7 @@ QWidget* PortfolioOptimizationView::build_backtest_tab() {
 
     backtest_pane_->skeleton()->set_shape(ui::LoadingSkeleton::Shape::Result);
     backtest_pane_->skeleton()->set_kpi_count(4);
-    backtest_pane_->set_cache_key(QStringLiteral("portfolio/opt_backtest"), kPortfolioResultTtlDays);
+    backtest_pane_->set_cache_key(QStringLiteral("portfolio/opt_backtest/v2"), kPortfolioResultTtlDays);
     backtest_pane_->set_persist_limit(512 * 1024);
     backtest_pane_->set_max_age(kPortfolioScriptMaxAgeS);
     backtest_pane_->set_timeout(180);
@@ -779,8 +838,8 @@ QWidget* PortfolioOptimizationView::build_backtest_tab() {
                 const BacktestRun run = it.value();
                 backtest_runs_.erase(it);
                 if (backtest_pane_)
-                    backtest_pane_->deliver(run.request_id,
-                                            opt_backtest_payload(data, run.optimal, run.years, run.start, run.end));
+                    backtest_pane_->deliver(run.request_id, opt_backtest_payload(data, run.optimal, run.years,
+                                                                                 run.start, run.end, run.fitted_from));
             });
     connect(&svc, &fincept::services::backtest::BacktestingService::run_failed, this,
             [this](quint64 run_id, const QString& /*context*/, const QString& message) {
@@ -861,10 +920,11 @@ QWidget* PortfolioOptimizationView::build_black_litterman_tab() {
     layout->setSpacing(6);
     layout->addLayout(make_tab_header(w, bl_title_, tr("BLACK-LITTERMAN MODEL"), kBlTab));
 
-    bl_body_ = new QLabel(tr("IMPLIED = equilibrium returns at which your current mix would be optimal "
-                             "(π = δ·Σ·w). POSTERIOR = π blended with the historical-return views "
-                             "(Ω = diag(τΣ), τ = 0.05). Select 'B-L Model' as the METHOD to optimise on the posterior."),
-                          w);
+    bl_body_ =
+        new QLabel(tr("IMPLIED = the yearly returns at which your current mix would be optimal "
+                      "(π = risk-free rate + δ·Σ·w). POSTERIOR = π blended with the historical-return views "
+                      "(Ω = diag(τΣ), τ = 0.05). Select 'B-L Model' as the METHOD to optimise on the posterior."),
+                   w);
     bl_body_->setObjectName(QStringLiteral("poNote"));
     bl_body_->setWordWrap(true);
     layout->addWidget(bl_body_);
@@ -964,7 +1024,8 @@ void PortfolioOptimizationView::set_data(const portfolio::PortfolioSummary& summ
     // The panes remember a result per portfolio + holdings (a trade = a new key and a
     // new default run; a price tick is not part of it).
     const QString key = portfolio_run_key(summary_);
-    if (key != run_key_) {
+    const bool same_book = key == run_key_;
+    if (!same_book) {
         run_key_ = key;
         // Optimal weights belong to the result of the previous key; the backtest
         // starts again from the current weights.
@@ -983,13 +1044,22 @@ void PortfolioOptimizationView::set_data(const portfolio::PortfolioSummary& summ
     {
         const bool has_holdings = !summary_.holdings.isEmpty();
         const QString why = has_holdings ? QString() : tr("Add a position first");
-        for (QPushButton* b : {run_btn_, backtest_current_btn_, open_terminal_btn_}) {
+        for (QPushButton* b : {run_btn_, backtest_current_btn_}) {
             if (!b)
                 continue;
             b->setEnabled(has_holdings);
             b->setToolTip(why);
         }
+        if (open_terminal_btn_) {
+            // The hand-off carries weights: it needs at least one position with a value.
+            const bool ready = !portfolio_backtest_config(summary_).isEmpty();
+            open_terminal_btn_->setEnabled(ready);
+            open_terminal_btn_->setToolTip(ready ? QString() : has_holdings ? tr("Waiting for prices") : why);
+        }
     }
+    // Same holdings, new prices: the trade list is stated at today's prices.
+    if (same_book && !rendered_[kOptimizeTab].isEmpty())
+        render_optimize(rendered_[kOptimizeTab]);
     update_allocation();
     update_stress(); // stress test runs off current holdings — no optimization needed
 }
@@ -1014,7 +1084,7 @@ void PortfolioOptimizationView::set_analytics(const portfolio::MarketAnalytics& 
 void PortfolioOptimizationView::set_target_return(double annual_return) {
     if (annual_return <= 0.0 || !method_cb_ || !target_ret_spin_)
         return;
-    const int idx = method_cb_->findText(QStringLiteral("Target Return"));
+    const int idx = method_cb_->findData(QStringLiteral("Target Return"));
     if (idx < 0)
         return;
     method_cb_->setCurrentIndex(idx);
@@ -1059,6 +1129,9 @@ void PortfolioOptimizationView::retranslateUi() {
         returns_field_label_->setText(tr("RETURNS:"));
     if (risk_model_field_label_)
         risk_model_field_label_->setText(tr("RISK MODEL:"));
+    for (QComboBox* cb : {method_cb_, returns_cb_, risk_model_cb_})
+        for (int i = 0; cb && i < cb->count(); ++i)
+            cb->setItemText(i, tr(cb->itemData(i).toString().toUtf8().constData()));
     if (target_ret_label_)
         target_ret_label_->setText(tr("TARGET RETURN:"));
     if (max_w_label_)
@@ -1117,8 +1190,8 @@ void PortfolioOptimizationView::retranslateUi() {
         bl_title_->setText(tr("BLACK-LITTERMAN MODEL"));
     if (bl_body_)
         bl_body_->setText(
-            tr("IMPLIED = equilibrium returns at which your current mix would be optimal "
-               "(π = δ·Σ·w). POSTERIOR = π blended with the historical-return views "
+            tr("IMPLIED = the yearly returns at which your current mix would be optimal "
+               "(π = risk-free rate + δ·Σ·w). POSTERIOR = π blended with the historical-return views "
                "(Ω = diag(τΣ), τ = 0.05). Select 'B-L Model' as the METHOD to optimise on the posterior."));
     if (backtest_history_label_)
         backtest_history_label_->setText(tr("HISTORY:"));
@@ -1143,10 +1216,10 @@ void PortfolioOptimizationView::retranslateUi() {
 
 QString PortfolioOptimizationView::optimizer_signature() const {
     QVariantMap in;
-    in.insert(QStringLiteral("method"), method_cb_ ? method_cb_->currentText() : QString());
-    in.insert(QStringLiteral("returns"), returns_cb_ ? returns_cb_->currentText() : QString());
-    in.insert(QStringLiteral("risk_model"), risk_model_cb_ ? risk_model_cb_->currentText() : QString());
-    if (method_cb_ && method_cb_->currentText() == QLatin1String("Target Return") && target_ret_spin_)
+    in.insert(QStringLiteral("method"), opt_choice(method_cb_));
+    in.insert(QStringLiteral("returns"), opt_choice(returns_cb_));
+    in.insert(QStringLiteral("risk_model"), opt_choice(risk_model_cb_));
+    if (opt_choice(method_cb_) == QLatin1String("Target Return") && target_ret_spin_)
         in.insert(QStringLiteral("target"), target_ret_spin_->value());
     in.insert(QStringLiteral("max_wt"), max_w_spin_ ? max_w_spin_->value() : 100.0);
     in.insert(QStringLiteral("min_wt"), min_w_spin_ ? min_w_spin_->value() : 0.0);
@@ -1180,22 +1253,15 @@ QString PortfolioOptimizationView::optimizer_args(QString* why) const {
     QJsonObject args;
     args["symbols"] = symbols_arr;
     args["weights"] = weights_arr;
-    args["method"] = method_cb_->currentText().toLower().replace(" ", "_");
-    args["returns_method"] = returns_cb_->currentText().toLower().replace(" ", "_");
-    args["risk_model"] = risk_model_cb_->currentText().toLower().replace(" ", "_");
-    if (method_cb_->currentText() == QLatin1String("Target Return"))
+    args["method"] = opt_choice(method_cb_).toLower().replace(" ", "_");
+    args["returns_method"] = opt_choice(returns_cb_).toLower().replace(" ", "_");
+    args["risk_model"] = opt_choice(risk_model_cb_).toLower().replace(" ", "_");
+    if (opt_choice(method_cb_) == QLatin1String("Target Return"))
         args["target_return"] = target_ret_spin_->value() / 100.0; // fraction, as the script expects
     if (max_w_spin_ && max_w_spin_->value() < 100.0)
         args["max_weight"] = max_w_spin_->value() / 100.0;
     if (min_w_spin_ && min_w_spin_->value() > 0.0)
         args["min_weight"] = min_w_spin_->value() / 100.0;
-    // The portfolio's own risk-free rate (base currency, override honoured). An unknown
-    // rate is left out — the script then uses 0 and says so — instead of inventing one.
-    {
-        const auto rf = services::PortfolioService::instance().risk_free_for(summary_.portfolio);
-        if (rf.known)
-            args["risk_free_rate"] = rf.rate;
-    }
     return QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Compact));
 }
 
@@ -1210,7 +1276,8 @@ void PortfolioOptimizationView::launch_optimizer(quint64 run_id) {
     // The reply may in principle arrive before optimize_weights() returns.
     auto answered = std::make_shared<bool>(false);
     const services::AnalyticsRequest req = PortfolioAnalyticsService::instance().optimize_weights(
-        args, [self, run_id, answered](const AnalyticsResult& r) {
+        args,
+        [self, run_id, answered](const AnalyticsResult& r) {
             *answered = true;
             if (!self)
                 return;
@@ -1222,7 +1289,10 @@ void PortfolioOptimizationView::launch_optimizer(quint64 run_id) {
                 return;
             }
             self->shared_->finish(run_id, r.data);
-        });
+        },
+        // Base currency, quoted currencies, benchmark calendar and the portfolio's own risk-free
+        // rate. An unknown rate is left out: the script then uses 0 and says so.
+        services::PortfolioService::instance().analytics_context(summary_));
     if (!*answered)
         opt_requests_.insert(run_id, req);
 }
@@ -1231,11 +1301,20 @@ void PortfolioOptimizationView::render_tab(ResultTab tab, const QJsonObject& roo
     rendered_[tab] = root;
     // Any result on screen feeds BACKTEST OPTIMAL WEIGHTS (whichever tab showed it).
     const QJsonObject weights = root.value(QStringLiteral("weights")).toObject();
+    if (!weights.isEmpty()) // equal weights are the one mix that is not computed from prices
+        last_opt_fitted_from_ = root.value(QStringLiteral("strategy_used")).toString() == QLatin1String("equal_weight")
+                                    ? QString()
+                                    : root.value(QStringLiteral("history_start")).toString();
     if (!weights.isEmpty() && weights != last_opt_weights_) {
         last_opt_weights_ = weights;
         if (backtest_optimal_btn_) {
             backtest_optimal_btn_->setEnabled(!summary_.holdings.isEmpty());
-            backtest_optimal_btn_->setToolTip(QString());
+            backtest_optimal_btn_->setToolTip(last_opt_fitted_from_.isEmpty()
+                                                  ? QString()
+                                                  : tr("The optimiser computed these weights from prices since %1. "
+                                                       "Choose a history that starts earlier "
+                                                       "to see them on days it did not use.")
+                                                        .arg(pfmt::date(last_opt_fitted_from_)));
         }
         if (backtest_optimal_)
             apply_backtest_view(); // the optimal backtest now stands for other weights
@@ -1265,76 +1344,80 @@ void PortfolioOptimizationView::render_tab(ResultTab tab, const QJsonObject& roo
 }
 
 void PortfolioOptimizationView::render_optimize(const QJsonObject& root) {
-    const auto opt_weights = root["weights"].toObject();
     const double ret = root["expected_annual_return"].toDouble();
     const double vol = root["annual_volatility"].toDouble();
     const double sharpe = root["sharpe_ratio"].toDouble();
-    const QJsonObject cur = root["current"].toObject();
+    // Today's mix on the same expected returns as the result (Black-Litterman has its own).
+    const QJsonObject cur = root.contains("current_on_result_returns") ? root["current_on_result_returns"].toObject()
+                                                                       : root["current"].toObject();
 
-    // Symbols the optimizer actually had price history for. The script drops the
-    // rest, so their "optimal" weight would silently fall back to the current one
-    // and the column would no longer add up to 100%.
-    const QSet<QString> priced = opt_priced(root);
+    // Trades in base-currency money: cash is not in the weights, a foreign holding is worth its
+    // converted value, and holdings the optimiser could not see keep their place.
+    const portfolio::RebalancePlan plan = opt_rebalance(summary_, root);
     QStringList excluded;
-    double turnover = 0.0;
+    QStringList unvalued;
 
     // ── Trades table ──────────────────────────────────────────────────────────
     result_table_->setUpdatesEnabled(false);
-    result_table_->setRowCount(static_cast<int>(summary_.holdings.size()));
-    for (int row = 0; row < static_cast<int>(summary_.holdings.size()); ++row) {
+    result_table_->setRowCount(static_cast<int>(plan.lines.size()));
+    for (int row = 0; row < static_cast<int>(plan.lines.size()); ++row) {
+        const auto& line = plan.lines[row];
         const auto& h = summary_.holdings[row];
-        const double cw = h.weight;
-        const bool no_data = !priced.isEmpty() && !priced.contains(h.symbol);
+        using Action = portfolio::RebalanceAction;
 
         result_table_->setRowHeight(row, opt_row_height(28));
 
-        auto set = [&](int col, const QString& text, const char* color = nullptr) {
+        auto set = [&](int col, const QString& text, const char* color = nullptr, const QString& tip = {}) {
             auto* item = new QTableWidgetItem(text);
             item->setTextAlignment(col == 0 ? (Qt::AlignLeft | Qt::AlignVCenter) : (Qt::AlignRight | Qt::AlignVCenter));
             if (color)
                 item->setForeground(QColor(color));
+            if (!tip.isEmpty())
+                item->setToolTip(tip);
             result_table_->setItem(row, col, item);
         };
+        const QString dash = ui::formatting::placeholder();
 
         set(0, h.symbol, ui::colors::CYAN);
+        if (line.action == Action::NotValued) {
+            unvalued.append(h.symbol);
+            const QString why = tr("No price or exchange rate yet: this holding has no weight and is not traded.");
+            for (int col : {1, 2, 3, 5, 6})
+                set(col, dash, ui::colors::TEXT_TERTIARY, why);
+            set(4, tr("NOT PRICED"), ui::colors::TEXT_TERTIARY, why);
+            continue;
+        }
+        const double cw = line.current_weight * 100.0;
+        const double ow = line.target_weight * 100.0;
         set(1, ui::formatting::pct(cw, 1, false));
-
-        if (no_data) {
+        if (line.action == Action::NoHistory) {
             excluded.append(h.symbol);
-            set(2, tr("n/a"), ui::colors::TEXT_TERTIARY);
-            set(3, QStringLiteral("--"), ui::colors::TEXT_TERTIARY);
-            set(4, tr("NO DATA"), ui::colors::TEXT_TERTIARY);
-            set(5, QStringLiteral("--"), ui::colors::TEXT_TERTIARY);
-            set(6, QStringLiteral("--"), ui::colors::TEXT_TERTIARY);
+            const QString why = tr("The optimiser has no price history for this holding: it keeps today's weight.");
+            set(2, ui::formatting::pct(ow, 1, false), ui::colors::TEXT_TERTIARY, why);
+            set(3, dash, ui::colors::TEXT_TERTIARY, why);
+            set(4, tr("KEPT"), ui::colors::TEXT_TERTIARY, why);
+            set(5, dash, ui::colors::TEXT_TERTIARY, why);
+            set(6, dash, ui::colors::TEXT_TERTIARY, why);
             continue;
         }
 
-        const double ow = opt_weights.value(h.symbol).toDouble(cw / 100.0) * 100.0;
         const double ch = ow - cw;
-        if (std::isfinite(ch))
-            turnover += std::abs(ch) / 2.0;
         set(2, ui::formatting::pct(ow, 1, false), ui::colors::AMBER);
         set(3, ui::formatting::pct(ch, 1), ch >= 0.0 ? ui::colors::POSITIVE : ui::colors::NEGATIVE);
-
-        const QString action = std::abs(ch) < 0.5 ? tr("HOLD") : ch > 0.0 ? tr("INCREASE") : tr("DECREASE");
-        const char* ac = std::abs(ch) < 0.5 ? ui::colors::TEXT_TERTIARY
-                         : ch > 0.0         ? ui::colors::POSITIVE
-                                            : ui::colors::NEGATIVE;
-        set(4, action, ac);
-
-        // The trade that gets there: Δweight × NAV, in shares at the last price. Whole
-        // shares for whole-share positions; fractional (crypto, funds) otherwise.
-        const double trade_value = ch / 100.0 * summary_.total_market_value;
-        if (std::abs(ch) >= 0.5 && h.current_price > 0.0) {
-            const bool whole = h.quantity == std::floor(h.quantity);
-            double qty = trade_value / h.current_price;
-            if (whole)
-                qty = std::round(qty);
-            set(5, ui::formatting::signed_number(qty, whole ? 0 : 4), ac);
-            set(6, ui::formatting::signed_money(trade_value, currency_, ui::formatting::Compact::None, 0), ac);
+        if (line.action == Action::Buy || line.action == Action::Sell) {
+            const bool buy = line.action == Action::Buy;
+            const char* ac = buy ? ui::colors::POSITIVE : ui::colors::NEGATIVE;
+            set(4, buy ? tr("INCREASE") : tr("DECREASE"), ac);
+            set(5, ui::formatting::signed_number(line.quantity, line.quantity == std::floor(line.quantity) ? 0 : 4),
+                ac);
+            set(6, ui::formatting::signed_money(line.value, currency_, ui::formatting::Compact::None, 0), ac);
         } else {
-            set(5, QStringLiteral("--"), ui::colors::TEXT_TERTIARY);
-            set(6, QStringLiteral("--"), ui::colors::TEXT_TERTIARY);
+            const QString why = line.action == Action::BelowOneUnit
+                                    ? tr("The change is worth less than half a share.")
+                                    : tr("The change is smaller than half a percentage point.");
+            set(4, tr("HOLD"), ui::colors::TEXT_TERTIARY, why);
+            set(5, dash, ui::colors::TEXT_TERTIARY, why);
+            set(6, dash, ui::colors::TEXT_TERTIARY, why);
         }
     }
     result_table_->setUpdatesEnabled(true);
@@ -1353,7 +1436,8 @@ void PortfolioOptimizationView::render_optimize(const QJsonObject& root) {
         t_vol->set_value(ui::formatting::pct(vol * 100.0, 1, false));
         auto* t_sh = opt_kpis_->tile(QStringLiteral("sharpe"));
         t_sh->set_state(ui::StatTile::State::Normal);
-        t_sh->set_value(ui::formatting::number(sharpe, 2));
+        t_sh->set_value(root["sharpe_ratio"].isDouble() ? ui::formatting::number(sharpe, 2)
+                                                        : ui::formatting::placeholder());
         if (have_cur) {
             const double d_ret = (ret - cur_ret) * 100.0;
             const double d_vol = (vol - cur_vol) * 100.0;
@@ -1372,14 +1456,20 @@ void PortfolioOptimizationView::render_optimize(const QJsonObject& root) {
         }
         auto* t_to = opt_kpis_->tile(QStringLiteral("turnover"));
         t_to->set_state(ui::StatTile::State::Normal);
-        t_to->set_value(ui::formatting::pct(turnover, 1, false));
-        t_to->set_sub_label(tr("of the book trades to get there"));
+        t_to->set_value(ui::formatting::pct(plan.turnover * 100.0, 1, false));
+        t_to->set_sub_label(tr("of the holdings trades to get there"));
     }
 
     // ── Caption: what produced it ─────────────────────────────────────────────
     if (opt_caption_) {
         QStringList parts;
-        parts << opt_strategy_name(root["strategy"].toString());
+        const QString asked = root["strategy"].toString();
+        const QString used = root["strategy_used"].toString(asked);
+        parts << (used == asked ? opt_strategy_name(asked)
+                                : tr("%1 → %2 used").arg(opt_strategy_name(asked), opt_strategy_name(used)));
+        const QString base = root["base_currency"].toString();
+        if (!base.isEmpty())
+            parts << tr("returns in %1").arg(base);
         const QString models = root["returns_model"].toString();
         if (!models.isEmpty())
             parts << tr("%1 returns").arg(models) << tr("%1 risk").arg(root["risk_model"].toString());
@@ -1406,7 +1496,15 @@ void PortfolioOptimizationView::render_optimize(const QJsonObject& root) {
                          .arg(ui::formatting::pct(target * 100.0, 1, false));
     }
     if (!excluded.isEmpty())
-        notes << tr("No price history, left out: %1").arg(excluded.join(QStringLiteral(", ")));
+        notes << tr("No price history: %1. These holdings (%2 of the total) keep today's weight, and the optimised "
+                    "weights share the rest.")
+                     .arg(excluded.join(QStringLiteral(", ")), ui::formatting::pct(plan.kept_weight * 100.0, 1, false));
+    if (!unvalued.isEmpty())
+        notes << tr("No price or exchange rate yet, not part of the weights: %1.")
+                     .arg(unvalued.join(QStringLiteral(", ")));
+    if (summary_.cash_in_nav && std::isfinite(summary_.cash_value) && std::abs(summary_.cash_value) >= 0.005)
+        notes << tr("Cash (%1) is not part of the weights and is not invested by these trades.")
+                     .arg(ui::formatting::money(summary_.cash_value, currency_));
     const bool converged = !root.contains("converged") || root["converged"].toBool(true);
     if (!converged)
         notes << tr("The solver did not converge%1 — treat these weights with caution.")
@@ -1414,7 +1512,7 @@ void PortfolioOptimizationView::render_optimize(const QJsonObject& root) {
                               ? QString()
                               : QStringLiteral(" (%1)").arg(root["solver_message"].toString()));
     for (const auto& w : root["warnings"].toArray())
-        notes << w.toString();
+        notes << i18n::message_text(w.toString());
     if (opt_warn_) {
         QStringList lines;
         for (const QString& n : notes)
@@ -1443,10 +1541,14 @@ void PortfolioOptimizationView::update_allocation() {
     // Eight hues of the portfolio category palette, in this donut's order.
     constexpr int kHueOrder[] = {0, 1, 2, 4, 3, 9, 5, 8};
 
+    // Valued holdings by weight, then the others: a NaN weight can be neither sorted nor drawn.
     auto sorted = summary_.holdings;
-    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.weight > b.weight; });
+    const auto has_weight = [](const portfolio::HoldingWithQuote& h) { return h.valued() && std::isfinite(h.weight); };
+    const auto first_unvalued = std::stable_partition(sorted.begin(), sorted.end(), has_weight);
+    std::sort(sorted.begin(), first_unvalued, [](const auto& a, const auto& b) { return a.weight > b.weight; });
+    const int n_valued = static_cast<int>(std::distance(sorted.begin(), first_unvalued));
 
-    for (int i = 0; i < static_cast<int>(sorted.size()); ++i) {
+    for (int i = 0; i < n_valued; ++i) {
         auto* slice = series->append(sorted[i].symbol, sorted[i].weight);
         slice->setColor(PortfolioSectorPanel::sector_color(kHueOrder[i % 8]));
         slice->setBorderColor(QColor(ui::colors::BG_BASE()));
@@ -1456,7 +1558,7 @@ void PortfolioOptimizationView::update_allocation() {
 
     alloc_table_->setUpdatesEnabled(false);
     alloc_table_->setRowCount(static_cast<int>(sorted.size()));
-    const double eq_w = 100.0 / static_cast<double>(summary_.holdings.size());
+    const double eq_w = n_valued > 0 ? 100.0 / static_cast<double>(n_valued) : 0.0;
 
     for (int r = 0; r < static_cast<int>(sorted.size()); ++r) {
         const auto& h = sorted[r];
@@ -1472,6 +1574,11 @@ void PortfolioOptimizationView::update_allocation() {
         };
 
         set(0, h.symbol, ui::colors::CYAN);
+        if (r >= n_valued) {
+            for (int col : {1, 2, 3})
+                set(col, ui::formatting::placeholder(), ui::colors::TEXT_TERTIARY);
+            continue;
+        }
         set(1, ui::formatting::pct(h.weight, 1, false), ui::colors::AMBER);
         set(2, ui::formatting::money(h.market_value, currency_));
         set(3, ui::formatting::pct(diff, 1), diff >= 0.0 ? ui::colors::POSITIVE : ui::colors::NEGATIVE);
@@ -1536,7 +1643,8 @@ void PortfolioOptimizationView::update_frontier(const QJsonObject& root) {
     opt_series->setColor(QColor(ui::colors::POSITIVE()));
     opt_series->setMarkerSize(10);
 
-    double max_sharpe = -1e9;
+    // Below the risk-free rate the ratio favours the riskiest point: no marker then.
+    double max_sharpe = 0.0;
     double opt_x = 0.0, opt_y = 0.0;
 
     double min_x = 1e9, max_x = 0.0, min_y = 1e9, max_y = 0.0;
@@ -1545,7 +1653,7 @@ void PortfolioOptimizationView::update_frontier(const QJsonObject& root) {
         const auto obj = v.toObject();
         const double x = obj["volatility"].toDouble() * 100.0;
         const double y = obj["return"].toDouble() * 100.0;
-        const double s = obj["sharpe"].toDouble();
+        const double s = obj["sharpe"].toDouble(); // null = undefined: never the maximum
         frontier_series->append(x, y);
         if (s > max_sharpe) {
             max_sharpe = s;
@@ -1558,10 +1666,18 @@ void PortfolioOptimizationView::update_frontier(const QJsonObject& root) {
         max_y = std::max(max_y, y);
     }
 
-    opt_series->append(opt_x, opt_y);
+    const bool has_max_sharpe = max_sharpe > 0.0;
+    if (has_max_sharpe)
+        opt_series->append(opt_x, opt_y);
+    chart->setTitleBrush(QColor(ui::colors::TEXT_SECONDARY()));
+    chart->setTitle(has_max_sharpe ? QString()
+                                   : tr("No mix on this curve is expected to beat the risk-free rate, so there is no "
+                                        "Max Sharpe point."));
 
     chart->addSeries(frontier_series);
     chart->addSeries(opt_series);
+    for (auto* m : chart->legend()->markers(opt_series))
+        m->setVisible(has_max_sharpe);
 
     // Today's mix and each holding on its own, on the same axes — the distance from the
     // "Current" marker to the curve is what optimizing buys.
@@ -1673,7 +1789,7 @@ void PortfolioOptimizationView::update_strategies(const QJsonObject& root) {
         const auto obj = comparison.value(QLatin1String(row.key)).toObject();
         const double ret = obj["return"].toDouble() * 100.0;
         const double vol = obj["volatility"].toDouble() * 100.0;
-        const double sharpe = obj["sharpe"].toDouble();
+        const double sharpe = obj["sharpe"].toDouble(std::numeric_limits<double>::quiet_NaN());
 
         auto set = [&](int col, const QString& text, const char* color = nullptr) {
             auto* item = new QTableWidgetItem(text);
@@ -1689,7 +1805,10 @@ void PortfolioOptimizationView::update_strategies(const QJsonObject& root) {
         set(1, obj.isEmpty() ? QStringLiteral("--") : ui::formatting::pct(ret, 1, false), ui::colors::TEXT_PRIMARY);
         set(2, obj.isEmpty() ? QStringLiteral("--") : ui::formatting::pct(vol, 1, false), ui::colors::TEXT_PRIMARY);
         set(3, obj.isEmpty() ? QStringLiteral("--") : ui::formatting::number(sharpe, 2), ui::colors::CYAN);
-        set(4, tr(row.desc), ui::colors::TEXT_TERTIARY);
+        set(4,
+            obj.contains("fallback") ? tr("No mix is expected to beat the risk-free rate: minimum volatility shown")
+                                     : tr(row.desc),
+            ui::colors::TEXT_TERTIARY);
 
         cats << label;
         rets << (obj.isEmpty() ? std::numeric_limits<double>::quiet_NaN() : ret);
@@ -1711,6 +1830,9 @@ void PortfolioOptimizationView::update_strategies(const QJsonObject& root) {
 void PortfolioOptimizationView::update_compare(const QJsonObject& root) {
     const QJsonObject comparison = root["comparison"].toObject();
     const QSet<QString> priced = opt_priced(root);
+    // Holdings the optimiser could not see keep their weight; every method shares the rest.
+    const portfolio::RebalancePlan plan = opt_rebalance(summary_, root);
+    const double optimised_share = 1.0 - plan.kept_weight;
 
     static const struct {
         const char* key;
@@ -1727,8 +1849,12 @@ void PortfolioOptimizationView::update_compare(const QJsonObject& root) {
     QStringList method_labels;
     headers << tr("SYMBOL");
     for (int c = 0; c < n_methods; ++c) {
-        headers << tr(kCols[c].label);
-        method_labels << tr(kCols[c].label);
+        // Max Sharpe has no answer when nothing beats the risk-free rate: the column then holds
+        // the minimum-volatility weights and says so.
+        const bool fell_back = comparison.value(QLatin1String(kCols[c].key)).toObject().contains("fallback");
+        const QString label = fell_back ? tr("%1 → MIN VOL").arg(tr(kCols[c].label)) : tr(kCols[c].label);
+        headers << label;
+        method_labels << label;
     }
     QStringList row_labels;
     QVector<QVector<double>> matrix;
@@ -1748,17 +1874,22 @@ void PortfolioOptimizationView::update_compare(const QJsonObject& root) {
         compare_table_->setItem(r, 0, sym_item);
 
         // No price history: the optimizer left it out, so a "0.0%" would read as a real
-        // zero allocation.
+        // zero allocation. It keeps today's weight (greyed), and "--" when it has none.
         const bool no_data = !priced.isEmpty() && !priced.contains(sym);
+        const double kept = plan.lines[r].current_weight * 100.0;
         QVector<double> mrow;
         for (int c = 0; c < n_methods; ++c) {
             const auto obj = comparison.value(QLatin1String(kCols[c].key)).toObject();
-            const bool blank = obj.isEmpty() || no_data;
-            const double w = blank ? 0.0 : obj["weights"].toObject().value(sym).toDouble() * 100.0;
+            const bool blank = obj.isEmpty() || (no_data && !std::isfinite(kept));
+            const double w = blank     ? 0.0
+                             : no_data ? kept
+                                       : obj["weights"].toObject().value(sym).toDouble() * optimised_share * 100.0;
 
             auto* item = new QTableWidgetItem(blank ? QStringLiteral("--") : ui::formatting::pct(w, 1, false));
             item->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-            item->setForeground(QColor(blank ? ui::colors::TEXT_TERTIARY() : ui::colors::AMBER()));
+            item->setForeground(QColor(blank || no_data ? ui::colors::TEXT_TERTIARY() : ui::colors::AMBER()));
+            if (no_data)
+                item->setToolTip(tr("The optimiser has no price history for this holding: it keeps today's weight."));
             compare_table_->setItem(r, 1 + c, item);
             mrow << (blank ? std::numeric_limits<double>::quiet_NaN() : w);
         }
@@ -1892,7 +2023,7 @@ void PortfolioOptimizationView::update_stress() {
 // B-L method was the one run, the final column is the Black-Litterman allocation.
 void PortfolioOptimizationView::update_black_litterman(const QJsonObject& root) {
     const auto implied = root["implied_returns"].toObject();
-    const auto opt_weights = root["weights"].toObject();
+    const portfolio::RebalancePlan plan = opt_rebalance(summary_, root);
     const QSet<QString> priced = opt_priced(root);
     if (!bl_table_)
         return;
@@ -1925,7 +2056,7 @@ void PortfolioOptimizationView::update_black_litterman(const QJsonObject& root) 
             continue;
         }
         const double imp = implied.value(h.symbol).toDouble() * 100.0;
-        const double ow = opt_weights.value(h.symbol).toDouble(h.weight / 100.0) * 100.0;
+        const double ow = plan.lines[r].target_weight * 100.0; // same base as the CURRENT WT column
         set(1, ui::formatting::pct(imp, 1), imp >= 0 ? ui::colors::POSITIVE : ui::colors::NEGATIVE);
         if (posterior.contains(h.symbol)) {
             const double post = posterior.value(h.symbol).toDouble() * 100.0;
@@ -1970,6 +2101,11 @@ void PortfolioOptimizationView::run_backtest(bool optimal) {
 
 void PortfolioOptimizationView::start_backtest(quint64 request_id) {
     QJsonArray symbols, weights;
+    double capital = 0.0; // value today of the holdings that are replayed (cash is not)
+    QHash<QString, double> value_of;
+    for (const auto& h : summary_.holdings)
+        if (h.valued() && std::isfinite(h.market_value))
+            value_of.insert(h.symbol, h.market_value);
     if (backtest_optimal_) {
         // The optimizer's own numbers (not the table text).
         for (auto it = last_opt_weights_.begin(); it != last_opt_weights_.end(); ++it) {
@@ -1979,12 +2115,15 @@ void PortfolioOptimizationView::start_backtest(quint64 request_id) {
             symbols.append(it.key());
             weights.append(w);
         }
+        for (auto it = last_opt_weights_.begin(); it != last_opt_weights_.end(); ++it)
+            capital += value_of.value(it.key()); // what is optimised is re-split, not added to
     } else {
         for (const auto& h : summary_.holdings) {
             if (!h.valued() || !std::isfinite(h.weight))
                 continue; // an unvalued position has no weight to replay
             symbols.append(h.symbol);
             weights.append(h.weight / 100.0);
+            capital += value_of.value(h.symbol);
         }
     }
     if (symbols.isEmpty()) {
@@ -2003,13 +2142,14 @@ void PortfolioOptimizationView::start_backtest(quint64 request_id) {
     run.years = years;
     run.start = QDate::currentDate().addYears(-years).toString(Qt::ISODate);
     run.end = QDate::currentDate().addDays(-1).toString(Qt::ISODate);
+    run.fitted_from = backtest_optimal_ ? last_opt_fitted_from_ : QString();
 
     QJsonObject args;
     args["symbols"] = symbols;
     args["weights"] = weights;
     args["startDate"] = run.start;
     args["endDate"] = run.end;
-    args["initialCapital"] = summary_.total_market_value > 0 ? summary_.total_market_value : 100000.0;
+    args["initialCapital"] = capital > 0 ? capital : 100000.0;
     QJsonObject strategy;
     strategy["type"] = "buy_and_hold";
     strategy["params"] = QJsonObject{};
@@ -2035,6 +2175,7 @@ void PortfolioOptimizationView::cancel_backtest(quint64 request_id) {
 void PortfolioOptimizationView::render_backtest(const QJsonObject& payload) {
     backtest_rendered_ = payload;
     const QJsonObject perf = payload.value(QStringLiteral("performance")).toObject();
+    const QDate fitted = pfmt::iso_date(payload.value(QStringLiteral("fitted_from")).toString());
 
     if (backtest_caption_) {
         const bool optimal = payload.value(QStringLiteral("optimal")).toBool();
@@ -2051,12 +2192,44 @@ void PortfolioOptimizationView::render_backtest(const QJsonObject& payload) {
         backtest_caption_->setText(text);
     }
     if (backtest_warn_) {
-        const bool synthetic = payload.value(QStringLiteral("synthetic")).toBool();
-        backtest_warn_->setText(synthetic ? QStringLiteral("⚠ ") +
-                                                tr("Prices could not be downloaded — this run used synthetic data "
-                                                   "and does not describe your portfolio.")
-                                          : QString());
-        backtest_warn_->setVisible(synthetic);
+        QStringList lines;
+        if (payload.value(QStringLiteral("synthetic")).toBool())
+            lines << tr("Prices could not be downloaded — this run used synthetic data and does not describe your "
+                        "portfolio.");
+        if (pfmt::has_foreign_holdings(summary_))
+            lines << tr("Each holding is replayed in its own trading currency: gains and losses from exchange rates "
+                        "against %1 are not in these figures.")
+                         .arg(pfmt::base_ccy(summary_));
+        for (const auto& w : payload.value(QStringLiteral("warnings")).toArray())
+            lines << i18n::message_text(w.toString());
+        if (fitted.isValid()) {
+            // The days the optimiser did not use are the only ones that can speak for its weights.
+            QStringList days;
+            QVector<double> levels;
+            for (const auto& v : payload.value(QStringLiteral("equity")).toArray()) {
+                const QJsonObject o = v.toObject();
+                if (pfmt::iso_date(o.value(QStringLiteral("date")).toString()) >= fitted)
+                    break;
+                days << o.value(QStringLiteral("date")).toString();
+                levels << o.value(QStringLiteral("equity")).toDouble();
+            }
+            const auto unseen = portfolio::level_stats(days, levels, {}, 0.0, 252.0);
+            const QString told =
+                tr("The optimiser computed these weights from prices since %1 (shaded). A good result on "
+                   "those days is no evidence: the weights were chosen to fit them.")
+                    .arg(pfmt::date(fitted));
+            lines << told + QLatin1Char(' ') +
+                         (unseen && levels.size() > kOptMinUnseenDays
+                              ? tr("On the days before, from %1 to %2, they returned %3 with a deepest fall of %4.")
+                                    .arg(pfmt::date(unseen->start), pfmt::date(unseen->end),
+                                         ui::formatting::fraction_pct(unseen->total_return, 2, true),
+                                         ui::formatting::fraction_pct(unseen->max_drawdown, 2, true))
+                              : tr("This backtest holds no other days: choose a longer history to see some."));
+        }
+        for (QString& line : lines)
+            line.prepend(QStringLiteral("⚠ "));
+        backtest_warn_->setText(lines.join(QLatin1Char('\n')));
+        backtest_warn_->setVisible(!lines.isEmpty());
     }
 
     if (backtest_kpis_) {
@@ -2139,6 +2312,13 @@ void PortfolioOptimizationView::render_backtest(const QJsonObject& payload) {
     backtest_chart_->add_series(ds);
     backtest_chart_->set_value_formatter(ui::TimeSeriesChart::Axis::Left,
                                          [](double v) { return ui::formatting::pct(v, 0); }, 1);
+    if (fitted.isValid() && !eq.isEmpty()) {
+        const double since = static_cast<double>(QDateTime(fitted, QTime(0, 0), QTimeZone::UTC).toMSecsSinceEpoch());
+        if (since < eq.last().x())
+            backtest_chart_->add_band(std::max(since, eq.first().x()), eq.last().x(),
+                                      ui::TimeSeriesChart::ColorRole::Warning,
+                                      tr("Weights computed from these prices"));
+    }
     backtest_chart_->set_state(eq.isEmpty() ? ui::TimeSeriesChart::State::Empty : ui::TimeSeriesChart::State::Ready,
                                tr("The run returned no equity curve."));
     backtest_chart_->reset_x_range();

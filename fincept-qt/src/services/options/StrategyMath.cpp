@@ -25,20 +25,41 @@ double sm_horizon(const Spec& spec) {
     return first_expiry(spec);
 }
 
-/// Exact-zero bisection of f on [a, b] where f(a)·f(b) < 0.
-template <typename F>
-double sm_bisect(F&& f, double a, double b, double fa) {
+/// Sign of a P&L. Below a millionth it is zero: what is left of premiums that cancel out.
+int sm_sign(double pnl) {
+    constexpr double kZero = 1e-6;
+    return pnl > kZero ? 1 : pnl < -kZero ? -1 : 0;
+}
+
+/// Rate and carry added up from now to `T`, in straight lines between the expiries.
+struct Accrued {
+    double r = 0;
+    double q = 0;
+};
+Accrued sm_accrued(const Market& m, double T) {
+    if (m.terms.empty())
+        return {m.r * T, m.q * T};
+    double t0 = 0;
+    Accrued before;
+    for (const Term& x : m.terms) {
+        const Accrued here{x.r * x.years, x.q * x.years};
+        if (T <= x.years) {
+            const double w = x.years > t0 ? (T - t0) / (x.years - t0) : 1.0;
+            return {before.r + w * (here.r - before.r), before.q + w * (here.q - before.q)};
+        }
+        t0 = x.years;
+        before = here;
+    }
+    // Past the last expiry it goes on as it did up to there.
+    return {before.r + m.terms.back().r * (T - t0), before.q + m.terms.back().q * (T - t0)};
+}
+
+/// Where `holds` stops being true between a (it is) and b (it is not).
+template <typename P>
+double sm_edge(P&& holds, double a, double b) {
     for (int i = 0; i < 80; ++i) {
         const double c = 0.5 * (a + b);
-        const double fc = f(c);
-        if (fc == 0)
-            return c;
-        if ((fc < 0) == (fa < 0)) {
-            a = c;
-            fa = fc;
-        } else {
-            b = c;
-        }
+        (holds(c) ? a : b) = c;
     }
     return 0.5 * (a + b);
 }
@@ -49,11 +70,21 @@ double leg_units(const Leg& leg, double multiplier) {
     return sm_is_option(leg) ? leg.quantity * multiplier : leg.quantity;
 }
 
-double leg_value(const Leg& leg, double S, double t, double r, double q, double vol_shift) {
+Term term_between(const Market& m, double t, double T) {
+    const double tau = T - t;
+    if (!(tau > 1e-9))
+        return {0, m.r, m.q};
+    const Accrued to = sm_accrued(m, T), from = sm_accrued(m, std::max(t, 0.0));
+    return {tau, (to.r - from.r) / tau, (to.q - from.q) / tau};
+}
+
+double leg_value(const Leg& leg, const Market& m, double S, double t, double vol_shift, double rate_shift) {
     if (leg.kind == LegKind::Underlying)
         return S;
     const bool call = leg.kind == LegKind::Call;
     const double tau = leg.expiry_years - t;
+    const Term term = term_between(m, t, leg.expiry_years);
+    const double r = term.r + rate_shift, q = term.q;
     if (tau <= 1e-9 || !(S > 0)) {
         if (!(S > 0)) // the underlying at zero: calls are worthless, puts worth the discounted strike
             return call ? 0.0 : leg.strike * std::exp(-r * std::max(tau, 0.0));
@@ -88,7 +119,7 @@ double pnl_at(const Spec& spec, const Market& m, double S, double t, double vol_
     double pnl = 0;
     for (const Leg& l : spec.legs)
         if (l.active)
-            pnl += leg_units(l, spec.multiplier) * (leg_value(l, S, t, m.r, m.q, vol_shift) - l.entry_price);
+            pnl += leg_units(l, spec.multiplier) * (leg_value(l, m, S, t, vol_shift) - l.entry_price);
     return pnl;
 }
 
@@ -96,7 +127,7 @@ double position_value(const Spec& spec, const Market& m, double S, double t, dou
     double v = 0;
     for (const Leg& l : spec.legs)
         if (l.active)
-            v += leg_units(l, spec.multiplier) * leg_value(l, S, t, m.r + rate_shift, m.q, vol_shift);
+            v += leg_units(l, spec.multiplier) * leg_value(l, m, S, t, vol_shift, rate_shift);
     return v;
 }
 
@@ -121,25 +152,43 @@ std::vector<double> breakevens(const Spec& spec, const Market& m, double s_lo, d
     if (!(s_hi > s_lo))
         return out;
     const double h = sm_horizon(spec);
-    auto f = [&](double S) { return pnl_at(spec, m, S, h); };
+    auto sign_at = [&](double S) { return sm_sign(pnl_at(spec, m, S, h)); };
     constexpr int kSamples = 2000;
-    double prev_s = s_lo;
-    double prev_f = f(s_lo);
-    if (prev_f == 0)
-        out.push_back(s_lo);
-    for (int i = 1; i <= kSamples; ++i) {
-        const double S = s_lo + (s_hi - s_lo) * i / kSamples;
-        const double v = f(S);
-        if (v == 0) {
-            if (out.empty() || std::fabs(out.back() - S) > 1e-9)
+    std::vector<double> grid;
+    grid.reserve(kSamples + 1 + spec.legs.size());
+    for (int i = 0; i <= kSamples; ++i)
+        grid.push_back(s_lo + (s_hi - s_lo) * i / kSamples);
+    for (const Leg& l : spec.legs)
+        if (l.active && sm_is_option(l) && l.strike > s_lo && l.strike < s_hi)
+            grid.push_back(l.strike); // the payoff bends here: between two grid points it does not turn
+    std::sort(grid.begin(), grid.end());
+    int before = sign_at(grid.front());
+    for (size_t i = 1; i < grid.size(); ++i) {
+        const int after = sign_at(grid[i]);
+        if (after != before) {
+            const double S = sm_edge([&](double x) { return sign_at(x) == before; }, grid[i - 1], grid[i]);
+            if (out.empty() || S - out.back() > 1e-4) // one crossing on a grid point: reached and left
                 out.push_back(S);
-        } else if (prev_f != 0 && (v < 0) != (prev_f < 0)) {
-            out.push_back(sm_bisect(f, prev_s, S, prev_f));
         }
-        prev_s = S;
-        prev_f = v;
+        before = after;
     }
     return out;
+}
+
+std::vector<double> breakevens(const Spec& spec, const Market& m) {
+    double hi = std::max(m.spot, 1e-9);
+    for (const Leg& l : spec.legs)
+        if (l.active && sm_is_option(l))
+            hi = std::max(hi, l.strike);
+    hi *= 2.0;
+    // Past the last strike the P&L runs (nearly) straight: follow it while it heads for zero.
+    const double h = sm_horizon(spec);
+    for (int i = 0; i < 40; ++i, hi *= 2.0) {
+        const double v = pnl_at(spec, m, hi, h);
+        if (sm_sign(v) * sm_sign(pnl_at(spec, m, 2.0 * hi, h) - v) >= 0)
+            break;
+    }
+    return breakevens(spec, m, 0.0, hi);
 }
 
 Extremes extremes(const Spec& spec, const Market& m) {
@@ -194,38 +243,32 @@ Probability probability_of_profit(const Spec& spec, const Market& m, double sigm
     if (!(h > 0) || !(sigma > 0) || !(m.spot > 0))
         return out;
     const double sd = sigma * std::sqrt(h);
-    const double mu = std::log(m.spot) + (m.r - m.q - 0.5 * sigma * sigma) * h;
+    const Term term = term_between(m, 0.0, h);
+    const double mu = std::log(m.spot) + (term.r - term.q - 0.5 * sigma * sigma) * h;
     auto spot_at = [&](double z) { return std::exp(mu + sd * z); };
-    auto f = [&](double z) { return pnl_at(spec, m, spot_at(z), h); };
+    auto density_pnl = [&](double z) { return pnl_at(spec, m, spot_at(z), h) * kInvSqrt2Pi * std::exp(-0.5 * z * z); };
     constexpr int kSamples = 1600;
-    constexpr double kZ = 8.0;
-    double prev_z = -kZ;
-    double prev_f = f(prev_z);
-    double seg_start = -kZ;
-    bool positive = prev_f > 0;
-    double pop = 0;
-    double expected = 0;
-    double prev_density_val = prev_f * kInvSqrt2Pi * std::exp(-0.5 * prev_z * prev_z);
+    constexpr double kZ = 8.0; // the tails beyond ±8σ carry ~1e-15 probability
     const double dz = 2 * kZ / kSamples;
+    double expected = 0;
+    double prev = density_pnl(-kZ);
     for (int i = 1; i <= kSamples; ++i) {
-        const double z = -kZ + dz * i;
-        const double v = f(z);
-        const double dens_val = v * kInvSqrt2Pi * std::exp(-0.5 * z * z);
-        expected += 0.5 * (prev_density_val + dens_val) * dz; // trapezoid
-        prev_density_val = dens_val;
-        if ((v > 0) != positive) {
-            const double root = sm_bisect(f, prev_z, z, prev_f);
-            if (positive)
-                pop += sm_cdf(root) - sm_cdf(seg_start);
-            seg_start = root;
-            positive = v > 0;
-        }
-        prev_z = z;
-        prev_f = v;
+        const double now = density_pnl(-kZ + dz * i);
+        expected += 0.5 * (prev + now) * dz; // trapezoid
+        prev = now;
     }
-    if (positive)
-        pop += sm_cdf(kZ) - sm_cdf(seg_start);
-    // The tails beyond ±8σ carry ~1e-15 probability: decided by their sign at ±8σ.
+    // The mass between two breakevens belongs to the profit when the P&L between them is one.
+    const std::vector<double> edges = breakevens(spec, m);
+    auto below = [&](double S) { return S > 0 ? sm_cdf((std::log(S) - mu) / sd) : 0.0; };
+    double pop = 0;
+    double lo = 0;
+    for (size_t i = 0; i <= edges.size(); ++i) {
+        const bool last = i == edges.size();
+        const double hi = last ? 2.0 * std::max(lo, m.spot) : edges[i];
+        if (sm_sign(pnl_at(spec, m, 0.5 * (lo + hi), h)) > 0)
+            pop += (last ? 1.0 : below(hi)) - below(lo);
+        lo = hi;
+    }
     out.pop = std::clamp(pop, 0.0, 1.0);
     out.expected_pnl = expected;
     out.valid = std::isfinite(out.pop);
@@ -244,8 +287,9 @@ PositionGreeks greeks(const Spec& spec, const Market& m) {
         }
         if (!(l.expiry_years > 0) || !(m.spot > 0))
             continue;
-        const models::Greeks lg = models::bsm_full(l.kind == LegKind::Call, m.spot, l.strike, l.expiry_years, m.r,
-                                                   m.q, std::max(l.iv, 1e-4));
+        const Term term = term_between(m, 0.0, l.expiry_years);
+        const models::Greeks lg = models::bsm_full(l.kind == LegKind::Call, m.spot, l.strike, l.expiry_years, term.r,
+                                                   term.q, std::max(l.iv, 1e-4));
         if (!lg.valid)
             continue;
         g.delta += u * lg.delta;

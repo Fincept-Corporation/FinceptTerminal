@@ -3,6 +3,8 @@
 
 #include "core/market/MarketSessions.h"
 
+#include "core/market/MarketHolidayTables.h"
+
 #include <QCoreApplication>
 #include <QFile>
 #include <QHash>
@@ -15,6 +17,7 @@
 #include <QVector>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <iterator>
@@ -90,195 +93,989 @@ constexpr VenueKind kMsEq = VenueKind::Equity;
 // Monday-Friday on 2026-01-05 with a short Friday; UAE trades Mon-Fri since 2022).
 const MsVenueSpec kMsVenues[] = {
     // ── Americas ──
-    {"NYSE", "XNYS", QT_TRANSLATE_NOOP("MarketSessions", "New York Stock Exchange"), "US", "America/New_York", "USD",
-     "US", "", "NYSE XNYS NYQ NYSEAMERICAN AMEX XASE ASE ARCA NYSEARCA ARCX PCX BATS BZX CBOE XCBO US USA OTC PNK",
-     kMsEq, ms_hours(ms_hm(4, 0), ms_hm(9, 30), ms_hm(16, 0), ms_hm(20, 0)), kMsSatSun, 252, {}, {}},
-    {"NASDAQ", "XNAS", QT_TRANSLATE_NOOP("MarketSessions", "Nasdaq"), "US", "America/New_York", "USD", "US", "",
-     "NASDAQ XNAS NMS NGM NCM NAS NASDAQGS NASDAQGM NASDAQCM NSDQ", kMsEq,
-     ms_hours(ms_hm(4, 0), ms_hm(9, 30), ms_hm(16, 0), ms_hm(20, 0)), kMsSatSun, 252, {}, {}},
+    {"NYSE",
+     "XNYS",
+     QT_TRANSLATE_NOOP("MarketSessions", "New York Stock Exchange"),
+     "US",
+     "America/New_York",
+     "USD",
+     "US",
+     "",
+     "NYSE XNYS NYQ NYSEAMERICAN AMEX XASE ASE ARCA NYSEARCA ARCX PCX BATS BZX CBOE XCBO US USA OTC PNK",
+     kMsEq,
+     ms_hours(ms_hm(4, 0), ms_hm(9, 30), ms_hm(16, 0), ms_hm(20, 0)),
+     kMsSatSun,
+     252,
+     {},
+     {}},
+    {"NASDAQ",
+     "XNAS",
+     QT_TRANSLATE_NOOP("MarketSessions", "Nasdaq"),
+     "US",
+     "America/New_York",
+     "USD",
+     "US",
+     "",
+     "NASDAQ XNAS NMS NGM NCM NAS NASDAQGS NASDAQGM NASDAQCM NSDQ",
+     kMsEq,
+     ms_hours(ms_hm(4, 0), ms_hm(9, 30), ms_hm(16, 0), ms_hm(20, 0)),
+     kMsSatSun,
+     252,
+     {},
+     {}},
     // Globex: Sun-Fri 17:00-16:00 CT; the session belongs to the day it closes.
-    {"CME", "XCME", QT_TRANSLATE_NOOP("MarketSessions", "CME Globex"), "US", "America/Chicago", "USD", "CME", "",
-     "CME XCME GLOBEX CBOT XCBT CBT NYMEX XNYM NYM COMEX XCEC CMX", VenueKind::Futures,
-     ms_hours(ms_hm(17, 0) - 1440, ms_hm(17, 0) - 1440, ms_hm(16, 0), ms_hm(16, 0)), kMsSatSun, 252, {}, {}},
-    {"TSX", "XTSE", QT_TRANSLATE_NOOP("MarketSessions", "Toronto Stock Exchange"), "CA", "America/Toronto", "CAD",
-     "TSX", "TO", "TSX XTSE TOR CA", kMsEq, ms_hours(ms_hm(7, 0), ms_hm(9, 30), ms_hm(16, 0), ms_hm(17, 0)), kMsSatSun,
-     250, {}, {}},
-    {"TSXV", "XTSX", QT_TRANSLATE_NOOP("MarketSessions", "TSX Venture Exchange"), "CA", "America/Toronto", "CAD",
-     "TSX", "V", "TSXV XTSX CVE VAN", kMsEq, ms_hours(ms_hm(7, 0), ms_hm(9, 30), ms_hm(16, 0), ms_hm(16, 0)),
-     kMsSatSun, 250, {}, {}},
-    {"CSE", "XCNQ", QT_TRANSLATE_NOOP("MarketSessions", "Canadian Securities Exchange"), "CA", "America/Toronto",
-     "CAD", "TSX", "CN", "CSE XCNQ CNQ", kMsEq, ms_hours(ms_hm(9, 30), ms_hm(9, 30), ms_hm(16, 0), ms_hm(16, 0)),
-     kMsSatSun, 250, {}, {}},
-    {"CBOE_CA", "NEOE", QT_TRANSLATE_NOOP("MarketSessions", "Cboe Canada"), "CA", "America/Toronto", "CAD", "TSX",
-     "NE", "CBOE_CA NEOE NEO", kMsEq, ms_hours(ms_hm(9, 30), ms_hm(9, 30), ms_hm(16, 0), ms_hm(16, 0)), kMsSatSun,
-     250, {}, {}},
+    {"CME",
+     "XCME",
+     QT_TRANSLATE_NOOP("MarketSessions", "CME Globex"),
+     "US",
+     "America/Chicago",
+     "USD",
+     "CME",
+     "",
+     "CME XCME GLOBEX CBOT XCBT CBT NYMEX XNYM NYM COMEX XCEC CMX",
+     VenueKind::Futures,
+     ms_hours(ms_hm(17, 0) - 1440, ms_hm(17, 0) - 1440, ms_hm(16, 0), ms_hm(16, 0)),
+     kMsSatSun,
+     252,
+     {},
+     {}},
+    {"TSX",
+     "XTSE",
+     QT_TRANSLATE_NOOP("MarketSessions", "Toronto Stock Exchange"),
+     "CA",
+     "America/Toronto",
+     "CAD",
+     "TSX",
+     "TO",
+     "TSX XTSE TOR CA",
+     kMsEq,
+     ms_hours(ms_hm(7, 0), ms_hm(9, 30), ms_hm(16, 0), ms_hm(17, 0)),
+     kMsSatSun,
+     250,
+     {},
+     {}},
+    {"TSXV",
+     "XTSX",
+     QT_TRANSLATE_NOOP("MarketSessions", "TSX Venture Exchange"),
+     "CA",
+     "America/Toronto",
+     "CAD",
+     "TSX",
+     "V",
+     "TSXV XTSX CVE VAN",
+     kMsEq,
+     ms_hours(ms_hm(7, 0), ms_hm(9, 30), ms_hm(16, 0), ms_hm(16, 0)),
+     kMsSatSun,
+     250,
+     {},
+     {}},
+    {"CSE",
+     "XCNQ",
+     QT_TRANSLATE_NOOP("MarketSessions", "Canadian Securities Exchange"),
+     "CA",
+     "America/Toronto",
+     "CAD",
+     "TSX",
+     "CN",
+     "CSE XCNQ CNQ",
+     kMsEq,
+     ms_hours(ms_hm(9, 30), ms_hm(9, 30), ms_hm(16, 0), ms_hm(16, 0)),
+     kMsSatSun,
+     250,
+     {},
+     {}},
+    {"CBOE_CA",
+     "NEOE",
+     QT_TRANSLATE_NOOP("MarketSessions", "Cboe Canada"),
+     "CA",
+     "America/Toronto",
+     "CAD",
+     "TSX",
+     "NE",
+     "CBOE_CA NEOE NEO",
+     kMsEq,
+     ms_hours(ms_hm(9, 30), ms_hm(9, 30), ms_hm(16, 0), ms_hm(16, 0)),
+     kMsSatSun,
+     250,
+     {},
+     {}},
     // B3: 10:00-18:00 BRT (closing call included); 10:00-17:00 while the US is on DST.
-    {"B3", "BVMF", QT_TRANSLATE_NOOP("MarketSessions", "B3 (Brasil Bolsa Balcao)"), "BR", "America/Sao_Paulo",
-     "BRL", "B3", "SA", "B3 BVMF SAO BOVESPA BMFBOVESPA BR", kMsEq,
-     ms_hours(ms_hm(10, 0), ms_hm(10, 0), ms_hm(18, 0), ms_hm(18, 0)), kMsSatSun, 248, {}, {0, -60}},
+    {"B3",
+     "BVMF",
+     QT_TRANSLATE_NOOP("MarketSessions", "B3 (Brasil Bolsa Balcao)"),
+     "BR",
+     "America/Sao_Paulo",
+     "BRL",
+     "B3",
+     "SA",
+     "B3 BVMF SAO BOVESPA BMFBOVESPA BR",
+     kMsEq,
+     ms_hours(ms_hm(10, 0), ms_hm(10, 0), ms_hm(18, 0), ms_hm(18, 0)),
+     kMsSatSun,
+     248,
+     {},
+     {0, -60}},
     // BMV: 08:30-15:00 Mexico City; 07:30-14:00 while the US is on DST (stays aligned to New York).
-    {"BMV", "XMEX", QT_TRANSLATE_NOOP("MarketSessions", "Bolsa Mexicana de Valores"), "MX", "America/Mexico_City",
-     "MXN", "BMV", "MX", "BMV XMEX MEX MX", kMsEq, ms_hours(ms_hm(8, 30), ms_hm(8, 30), ms_hm(15, 0), ms_hm(15, 0)),
-     kMsSatSun, 250, {}, {-60, -60}},
+    {"BMV",
+     "XMEX",
+     QT_TRANSLATE_NOOP("MarketSessions", "Bolsa Mexicana de Valores"),
+     "MX",
+     "America/Mexico_City",
+     "MXN",
+     "BMV",
+     "MX",
+     "BMV XMEX MEX MX",
+     kMsEq,
+     ms_hours(ms_hm(8, 30), ms_hm(8, 30), ms_hm(15, 0), ms_hm(15, 0)),
+     kMsSatSun,
+     250,
+     {},
+     {-60, -60}},
 
     // ── Europe ──
-    {"LSE", "XLON", QT_TRANSLATE_NOOP("MarketSessions", "London Stock Exchange"), "GB", "Europe/London", "GBp", "UK",
-     "L IL", "LSE XLON LON IOB UK GB", kMsEq, ms_hours(ms_hm(7, 50), ms_hm(8, 0), ms_hm(16, 30), ms_hm(16, 40)), kMsSatSun,
-     252, {}, {}},
-    {"XETRA", "XETR", QT_TRANSLATE_NOOP("MarketSessions", "Xetra"), "DE", "Europe/Berlin", "EUR", "DE", "DE",
-     "XETRA XETR GER ETR DE", kMsEq, ms_hours(ms_hm(9, 0), ms_hm(9, 0), ms_hm(17, 30), ms_hm(17, 35)), kMsSatSun, 252,
-     {}, {}},
-    {"FRA", "XFRA", QT_TRANSLATE_NOOP("MarketSessions", "Frankfurt Stock Exchange"), "DE", "Europe/Berlin", "EUR",
-     "DE", "F", "FRA XFRA FWB FRANKFURT", kMsEq, ms_hours(ms_hm(8, 0), ms_hm(8, 0), ms_hm(22, 0), ms_hm(22, 0)),
-     kMsSatSun, 252, {}, {}},
-    {"BER", "XBER", QT_TRANSLATE_NOOP("MarketSessions", "Berlin Stock Exchange"), "DE", "Europe/Berlin", "EUR", "DE",
-     "BE", "BER XBER", kMsEq, ms_hours(ms_hm(8, 0), ms_hm(8, 0), ms_hm(22, 0), ms_hm(22, 0)), kMsSatSun, 252, {},
+    {"LSE",
+     "XLON",
+     QT_TRANSLATE_NOOP("MarketSessions", "London Stock Exchange"),
+     "GB",
+     "Europe/London",
+     "GBp",
+     "UK",
+     "L IL",
+     "LSE XLON LON IOB UK GB",
+     kMsEq,
+     ms_hours(ms_hm(7, 50), ms_hm(8, 0), ms_hm(16, 30), ms_hm(16, 40)),
+     kMsSatSun,
+     252,
+     {},
      {}},
-    {"DUS", "XDUS", QT_TRANSLATE_NOOP("MarketSessions", "Dusseldorf Stock Exchange"), "DE", "Europe/Berlin", "EUR",
-     "DE", "DU", "DUS XDUS", kMsEq, ms_hours(ms_hm(8, 0), ms_hm(8, 0), ms_hm(22, 0), ms_hm(22, 0)), kMsSatSun, 252,
-     {}, {}},
-    {"HAM", "XHAM", QT_TRANSLATE_NOOP("MarketSessions", "Hamburg Stock Exchange"), "DE", "Europe/Berlin", "EUR", "DE",
-     "HM", "HAM XHAM", kMsEq, ms_hours(ms_hm(8, 0), ms_hm(8, 0), ms_hm(22, 0), ms_hm(22, 0)), kMsSatSun, 252, {},
+    {"XETRA",
+     "XETR",
+     QT_TRANSLATE_NOOP("MarketSessions", "Xetra"),
+     "DE",
+     "Europe/Berlin",
+     "EUR",
+     "DE",
+     "DE",
+     "XETRA XETR GER ETR DE",
+     kMsEq,
+     ms_hours(ms_hm(9, 0), ms_hm(9, 0), ms_hm(17, 30), ms_hm(17, 35)),
+     kMsSatSun,
+     252,
+     {},
      {}},
-    {"HAN", "XHAN", QT_TRANSLATE_NOOP("MarketSessions", "Hannover Stock Exchange"), "DE", "Europe/Berlin", "EUR",
-     "DE", "HA", "HAN XHAN", kMsEq, ms_hours(ms_hm(8, 0), ms_hm(8, 0), ms_hm(22, 0), ms_hm(22, 0)), kMsSatSun, 252,
-     {}, {}},
-    {"MUN", "XMUN", QT_TRANSLATE_NOOP("MarketSessions", "Munich Stock Exchange"), "DE", "Europe/Berlin", "EUR", "DE",
-     "MU", "MUN XMUN", kMsEq, ms_hours(ms_hm(8, 0), ms_hm(8, 0), ms_hm(22, 0), ms_hm(22, 0)), kMsSatSun, 252, {},
+    {"FRA",
+     "XFRA",
+     QT_TRANSLATE_NOOP("MarketSessions", "Frankfurt Stock Exchange"),
+     "DE",
+     "Europe/Berlin",
+     "EUR",
+     "DE",
+     "F",
+     "FRA XFRA FWB FRANKFURT",
+     kMsEq,
+     ms_hours(ms_hm(8, 0), ms_hm(8, 0), ms_hm(22, 0), ms_hm(22, 0)),
+     kMsSatSun,
+     252,
+     {},
      {}},
-    {"STU", "XSTU", QT_TRANSLATE_NOOP("MarketSessions", "Stuttgart Stock Exchange"), "DE", "Europe/Berlin", "EUR",
-     "DE", "SG", "STU XSTU", kMsEq, ms_hours(ms_hm(8, 0), ms_hm(8, 0), ms_hm(22, 0), ms_hm(22, 0)), kMsSatSun, 252,
-     {}, {}},
-    {"VIE", "XWBO", QT_TRANSLATE_NOOP("MarketSessions", "Vienna Stock Exchange"), "AT", "Europe/Vienna", "EUR", "VIE",
-     "VI", "VIE XWBO WBAG", kMsEq, ms_hours(ms_hm(9, 0), ms_hm(9, 0), ms_hm(17, 30), ms_hm(17, 35)), kMsSatSun, 250,
-     {}, {}},
-    {"PARIS", "XPAR", QT_TRANSLATE_NOOP("MarketSessions", "Euronext Paris"), "FR", "Europe/Paris", "EUR", "EURONEXT",
-     "PA", "PARIS XPAR PAR EPA ENXTPA EURONEXT FR", kMsEq,
-     ms_hours(ms_hm(9, 0), ms_hm(9, 0), ms_hm(17, 30), ms_hm(17, 40)), kMsSatSun, 255, {}, {}},
-    {"AMSTERDAM", "XAMS", QT_TRANSLATE_NOOP("MarketSessions", "Euronext Amsterdam"), "NL", "Europe/Amsterdam", "EUR",
-     "EURONEXT", "AS", "AMSTERDAM XAMS AMS AEX ENXTAM NL", kMsEq,
-     ms_hours(ms_hm(9, 0), ms_hm(9, 0), ms_hm(17, 30), ms_hm(17, 40)), kMsSatSun, 255, {}, {}},
-    {"BRUSSELS", "XBRU", QT_TRANSLATE_NOOP("MarketSessions", "Euronext Brussels"), "BE", "Europe/Brussels", "EUR",
-     "EURONEXT", "BR", "BRUSSELS XBRU BRU EBR ENXTBR", kMsEq,
-     ms_hours(ms_hm(9, 0), ms_hm(9, 0), ms_hm(17, 30), ms_hm(17, 40)), kMsSatSun, 255, {}, {}},
-    {"LISBON", "XLIS", QT_TRANSLATE_NOOP("MarketSessions", "Euronext Lisbon"), "PT", "Europe/Lisbon", "EUR",
-     "EURONEXT_PT", "LS", "LISBON XLIS LIS ELI ENXTLS", kMsEq,
-     ms_hours(ms_hm(8, 0), ms_hm(8, 0), ms_hm(16, 30), ms_hm(16, 40)), kMsSatSun, 255, {}, {}},
-    {"DUBLIN", "XDUB", QT_TRANSLATE_NOOP("MarketSessions", "Euronext Dublin"), "IE", "Europe/Dublin", "EUR", "DUBLIN",
-     "IR", "DUBLIN XDUB DUB ISE", kMsEq, ms_hours(ms_hm(8, 0), ms_hm(8, 0), ms_hm(16, 30), ms_hm(16, 35)), kMsSatSun,
-     252, {}, {}},
-    {"OSLO", "XOSL", QT_TRANSLATE_NOOP("MarketSessions", "Euronext Oslo Bors"), "NO", "Europe/Oslo", "NOK", "OSLO",
-     "OL", "OSLO XOSL OSL OSE", kMsEq, ms_hours(ms_hm(9, 0), ms_hm(9, 0), ms_hm(16, 20), ms_hm(16, 25)), kMsSatSun,
-     249, {}, {}},
-    {"MILAN", "XMIL", QT_TRANSLATE_NOOP("MarketSessions", "Euronext Milan (Borsa Italiana)"), "IT", "Europe/Rome",
-     "EUR", "MILAN", "MI", "MILAN XMIL MIL BIT MTA BORSAITALIANA IT", kMsEq,
-     ms_hours(ms_hm(9, 0), ms_hm(9, 0), ms_hm(17, 30), ms_hm(17, 35)), kMsSatSun, 252, {}, {}},
-    {"SIX", "XSWX", QT_TRANSLATE_NOOP("MarketSessions", "SIX Swiss Exchange"), "CH", "Europe/Zurich", "CHF", "SIX",
-     "SW VX", "SIX XSWX XVTX VTX EBS SWX CH", kMsEq, ms_hours(ms_hm(9, 0), ms_hm(9, 0), ms_hm(17, 30), ms_hm(17, 30)),
-     kMsSatSun, 250, {}, {}},
-    {"BME", "XMAD", QT_TRANSLATE_NOOP("MarketSessions", "BME Spanish Exchanges"), "ES", "Europe/Madrid", "EUR", "BME",
-     "MC", "BME XMAD MCE MAD SIBE ES", kMsEq, ms_hours(ms_hm(8, 30), ms_hm(9, 0), ms_hm(17, 30), ms_hm(17, 35)),
-     kMsSatSun, 254, {}, {}},
-    {"STOCKHOLM", "XSTO", QT_TRANSLATE_NOOP("MarketSessions", "Nasdaq Stockholm"), "SE", "Europe/Stockholm", "SEK",
-     "STOCKHOLM", "ST", "STOCKHOLM XSTO STO OMX OMXS SE", kMsEq,
-     ms_hours(ms_hm(9, 0), ms_hm(9, 0), ms_hm(17, 30), ms_hm(17, 30)), kMsSatSun, 250, {}, {}},
-    {"HELSINKI", "XHEL", QT_TRANSLATE_NOOP("MarketSessions", "Nasdaq Helsinki"), "FI", "Europe/Helsinki", "EUR",
-     "HELSINKI", "HE", "HELSINKI XHEL HEL OMXH", kMsEq,
-     ms_hours(ms_hm(10, 0), ms_hm(10, 0), ms_hm(18, 30), ms_hm(18, 30)), kMsSatSun, 250, {}, {}},
-    {"COPENHAGEN", "XCSE", QT_TRANSLATE_NOOP("MarketSessions", "Nasdaq Copenhagen"), "DK", "Europe/Copenhagen",
-     "DKK", "COPENHAGEN", "CO", "COPENHAGEN XCSE CPH OMXC", kMsEq,
-     ms_hours(ms_hm(9, 0), ms_hm(9, 0), ms_hm(17, 0), ms_hm(17, 0)), kMsSatSun, 249, {}, {}},
-    {"ICELAND", "XICE", QT_TRANSLATE_NOOP("MarketSessions", "Nasdaq Iceland"), "IS", "Atlantic/Reykjavik", "ISK",
-     "ICELAND", "IC", "ICELAND XICE OMXI", kMsEq, ms_hours(ms_hm(9, 30), ms_hm(9, 30), ms_hm(15, 30), ms_hm(15, 30)),
-     kMsSatSun, 248, {}, {}},
-    {"WARSAW", "XWAR", QT_TRANSLATE_NOOP("MarketSessions", "Warsaw Stock Exchange"), "PL", "Europe/Warsaw", "PLN",
-     "WARSAW", "WA", "WARSAW XWAR WSE GPW", kMsEq, ms_hours(ms_hm(8, 30), ms_hm(9, 0), ms_hm(17, 0), ms_hm(17, 5)),
-     kMsSatSun, 251, {}, {}},
-    {"ISTANBUL", "XIST", QT_TRANSLATE_NOOP("MarketSessions", "Borsa Istanbul"), "TR", "Europe/Istanbul", "TRY",
-     "ISTANBUL", "IS", "ISTANBUL XIST BIST IST", kMsEq,
-     ms_hours(ms_hm(9, 40), ms_hm(10, 0), ms_hm(18, 0), ms_hm(18, 10)), kMsSatSun, 250, {}, {}},
+    {"BER",
+     "XBER",
+     QT_TRANSLATE_NOOP("MarketSessions", "Berlin Stock Exchange"),
+     "DE",
+     "Europe/Berlin",
+     "EUR",
+     "DE",
+     "BE",
+     "BER XBER",
+     kMsEq,
+     ms_hours(ms_hm(8, 0), ms_hm(8, 0), ms_hm(22, 0), ms_hm(22, 0)),
+     kMsSatSun,
+     252,
+     {},
+     {}},
+    {"DUS",
+     "XDUS",
+     QT_TRANSLATE_NOOP("MarketSessions", "Dusseldorf Stock Exchange"),
+     "DE",
+     "Europe/Berlin",
+     "EUR",
+     "DE",
+     "DU",
+     "DUS XDUS",
+     kMsEq,
+     ms_hours(ms_hm(8, 0), ms_hm(8, 0), ms_hm(22, 0), ms_hm(22, 0)),
+     kMsSatSun,
+     252,
+     {},
+     {}},
+    {"HAM",
+     "XHAM",
+     QT_TRANSLATE_NOOP("MarketSessions", "Hamburg Stock Exchange"),
+     "DE",
+     "Europe/Berlin",
+     "EUR",
+     "DE",
+     "HM",
+     "HAM XHAM",
+     kMsEq,
+     ms_hours(ms_hm(8, 0), ms_hm(8, 0), ms_hm(22, 0), ms_hm(22, 0)),
+     kMsSatSun,
+     252,
+     {},
+     {}},
+    {"HAN",
+     "XHAN",
+     QT_TRANSLATE_NOOP("MarketSessions", "Hannover Stock Exchange"),
+     "DE",
+     "Europe/Berlin",
+     "EUR",
+     "DE",
+     "HA",
+     "HAN XHAN",
+     kMsEq,
+     ms_hours(ms_hm(8, 0), ms_hm(8, 0), ms_hm(22, 0), ms_hm(22, 0)),
+     kMsSatSun,
+     252,
+     {},
+     {}},
+    {"MUN",
+     "XMUN",
+     QT_TRANSLATE_NOOP("MarketSessions", "Munich Stock Exchange"),
+     "DE",
+     "Europe/Berlin",
+     "EUR",
+     "DE",
+     "MU",
+     "MUN XMUN",
+     kMsEq,
+     ms_hours(ms_hm(8, 0), ms_hm(8, 0), ms_hm(22, 0), ms_hm(22, 0)),
+     kMsSatSun,
+     252,
+     {},
+     {}},
+    {"STU",
+     "XSTU",
+     QT_TRANSLATE_NOOP("MarketSessions", "Stuttgart Stock Exchange"),
+     "DE",
+     "Europe/Berlin",
+     "EUR",
+     "DE",
+     "SG",
+     "STU XSTU",
+     kMsEq,
+     ms_hours(ms_hm(8, 0), ms_hm(8, 0), ms_hm(22, 0), ms_hm(22, 0)),
+     kMsSatSun,
+     252,
+     {},
+     {}},
+    {"VIE",
+     "XWBO",
+     QT_TRANSLATE_NOOP("MarketSessions", "Vienna Stock Exchange"),
+     "AT",
+     "Europe/Vienna",
+     "EUR",
+     "VIE",
+     "VI",
+     "VIE XWBO WBAG",
+     kMsEq,
+     ms_hours(ms_hm(9, 0), ms_hm(9, 0), ms_hm(17, 30), ms_hm(17, 35)),
+     kMsSatSun,
+     250,
+     {},
+     {}},
+    {"PARIS",
+     "XPAR",
+     QT_TRANSLATE_NOOP("MarketSessions", "Euronext Paris"),
+     "FR",
+     "Europe/Paris",
+     "EUR",
+     "EURONEXT",
+     "PA",
+     "PARIS XPAR PAR EPA ENXTPA EURONEXT FR",
+     kMsEq,
+     ms_hours(ms_hm(9, 0), ms_hm(9, 0), ms_hm(17, 30), ms_hm(17, 40)),
+     kMsSatSun,
+     255,
+     {},
+     {}},
+    {"AMSTERDAM",
+     "XAMS",
+     QT_TRANSLATE_NOOP("MarketSessions", "Euronext Amsterdam"),
+     "NL",
+     "Europe/Amsterdam",
+     "EUR",
+     "EURONEXT",
+     "AS",
+     "AMSTERDAM XAMS AMS AEX ENXTAM NL",
+     kMsEq,
+     ms_hours(ms_hm(9, 0), ms_hm(9, 0), ms_hm(17, 30), ms_hm(17, 40)),
+     kMsSatSun,
+     255,
+     {},
+     {}},
+    {"BRUSSELS",
+     "XBRU",
+     QT_TRANSLATE_NOOP("MarketSessions", "Euronext Brussels"),
+     "BE",
+     "Europe/Brussels",
+     "EUR",
+     "EURONEXT",
+     "BR",
+     "BRUSSELS XBRU BRU EBR ENXTBR",
+     kMsEq,
+     ms_hours(ms_hm(9, 0), ms_hm(9, 0), ms_hm(17, 30), ms_hm(17, 40)),
+     kMsSatSun,
+     255,
+     {},
+     {}},
+    {"LISBON",
+     "XLIS",
+     QT_TRANSLATE_NOOP("MarketSessions", "Euronext Lisbon"),
+     "PT",
+     "Europe/Lisbon",
+     "EUR",
+     "EURONEXT_PT",
+     "LS",
+     "LISBON XLIS LIS ELI ENXTLS",
+     kMsEq,
+     ms_hours(ms_hm(8, 0), ms_hm(8, 0), ms_hm(16, 30), ms_hm(16, 40)),
+     kMsSatSun,
+     255,
+     {},
+     {}},
+    {"DUBLIN",
+     "XDUB",
+     QT_TRANSLATE_NOOP("MarketSessions", "Euronext Dublin"),
+     "IE",
+     "Europe/Dublin",
+     "EUR",
+     "DUBLIN",
+     "IR",
+     "DUBLIN XDUB DUB ISE",
+     kMsEq,
+     ms_hours(ms_hm(8, 0), ms_hm(8, 0), ms_hm(16, 30), ms_hm(16, 35)),
+     kMsSatSun,
+     252,
+     {},
+     {}},
+    {"OSLO",
+     "XOSL",
+     QT_TRANSLATE_NOOP("MarketSessions", "Euronext Oslo Bors"),
+     "NO",
+     "Europe/Oslo",
+     "NOK",
+     "OSLO",
+     "OL",
+     "OSLO XOSL OSL OSE",
+     kMsEq,
+     ms_hours(ms_hm(9, 0), ms_hm(9, 0), ms_hm(16, 20), ms_hm(16, 25)),
+     kMsSatSun,
+     249,
+     {},
+     {}},
+    {"MILAN",
+     "XMIL",
+     QT_TRANSLATE_NOOP("MarketSessions", "Euronext Milan (Borsa Italiana)"),
+     "IT",
+     "Europe/Rome",
+     "EUR",
+     "MILAN",
+     "MI",
+     "MILAN XMIL MIL BIT MTA BORSAITALIANA IT",
+     kMsEq,
+     ms_hours(ms_hm(9, 0), ms_hm(9, 0), ms_hm(17, 30), ms_hm(17, 35)),
+     kMsSatSun,
+     252,
+     {},
+     {}},
+    {"SIX",
+     "XSWX",
+     QT_TRANSLATE_NOOP("MarketSessions", "SIX Swiss Exchange"),
+     "CH",
+     "Europe/Zurich",
+     "CHF",
+     "SIX",
+     "SW VX",
+     "SIX XSWX XVTX VTX EBS SWX CH",
+     kMsEq,
+     ms_hours(ms_hm(9, 0), ms_hm(9, 0), ms_hm(17, 30), ms_hm(17, 30)),
+     kMsSatSun,
+     250,
+     {},
+     {}},
+    {"BME",
+     "XMAD",
+     QT_TRANSLATE_NOOP("MarketSessions", "BME Spanish Exchanges"),
+     "ES",
+     "Europe/Madrid",
+     "EUR",
+     "BME",
+     "MC",
+     "BME XMAD MCE MAD SIBE ES",
+     kMsEq,
+     ms_hours(ms_hm(8, 30), ms_hm(9, 0), ms_hm(17, 30), ms_hm(17, 35)),
+     kMsSatSun,
+     254,
+     {},
+     {}},
+    {"STOCKHOLM",
+     "XSTO",
+     QT_TRANSLATE_NOOP("MarketSessions", "Nasdaq Stockholm"),
+     "SE",
+     "Europe/Stockholm",
+     "SEK",
+     "STOCKHOLM",
+     "ST",
+     "STOCKHOLM XSTO STO OMX OMXS SE",
+     kMsEq,
+     ms_hours(ms_hm(9, 0), ms_hm(9, 0), ms_hm(17, 30), ms_hm(17, 30)),
+     kMsSatSun,
+     250,
+     {},
+     {}},
+    {"HELSINKI",
+     "XHEL",
+     QT_TRANSLATE_NOOP("MarketSessions", "Nasdaq Helsinki"),
+     "FI",
+     "Europe/Helsinki",
+     "EUR",
+     "HELSINKI",
+     "HE",
+     "HELSINKI XHEL HEL OMXH",
+     kMsEq,
+     ms_hours(ms_hm(10, 0), ms_hm(10, 0), ms_hm(18, 30), ms_hm(18, 30)),
+     kMsSatSun,
+     250,
+     {},
+     {}},
+    {"COPENHAGEN",
+     "XCSE",
+     QT_TRANSLATE_NOOP("MarketSessions", "Nasdaq Copenhagen"),
+     "DK",
+     "Europe/Copenhagen",
+     "DKK",
+     "COPENHAGEN",
+     "CO",
+     "COPENHAGEN XCSE CPH OMXC",
+     kMsEq,
+     ms_hours(ms_hm(9, 0), ms_hm(9, 0), ms_hm(17, 0), ms_hm(17, 0)),
+     kMsSatSun,
+     249,
+     {},
+     {}},
+    {"ICELAND",
+     "XICE",
+     QT_TRANSLATE_NOOP("MarketSessions", "Nasdaq Iceland"),
+     "IS",
+     "Atlantic/Reykjavik",
+     "ISK",
+     "ICELAND",
+     "IC",
+     "ICELAND XICE OMXI",
+     kMsEq,
+     ms_hours(ms_hm(9, 30), ms_hm(9, 30), ms_hm(15, 30), ms_hm(15, 30)),
+     kMsSatSun,
+     248,
+     {},
+     {}},
+    {"WARSAW",
+     "XWAR",
+     QT_TRANSLATE_NOOP("MarketSessions", "Warsaw Stock Exchange"),
+     "PL",
+     "Europe/Warsaw",
+     "PLN",
+     "WARSAW",
+     "WA",
+     "WARSAW XWAR WSE GPW",
+     kMsEq,
+     ms_hours(ms_hm(8, 30), ms_hm(9, 0), ms_hm(17, 0), ms_hm(17, 5)),
+     kMsSatSun,
+     251,
+     {},
+     {}},
+    {"ISTANBUL",
+     "XIST",
+     QT_TRANSLATE_NOOP("MarketSessions", "Borsa Istanbul"),
+     "TR",
+     "Europe/Istanbul",
+     "TRY",
+     "ISTANBUL",
+     "IS",
+     "ISTANBUL XIST BIST IST",
+     kMsEq,
+     ms_hours(ms_hm(9, 40), ms_hm(10, 0), ms_hm(18, 0), ms_hm(18, 10)),
+     kMsSatSun,
+     250,
+     {},
+     {}},
+    // MOEX: morning session from 06:50, main session 10:00-18:50, evening session until 23:50. The short
+    // Saturday and Sunday sessions are not modelled. "MCX", Yahoo's old code for Moscow, is India's MCX here.
+    {"MOEX",
+     "MISX",
+     QT_TRANSLATE_NOOP("MarketSessions", "Moscow Exchange"),
+     "RU",
+     "Europe/Moscow",
+     "RUB",
+     "MOEX",
+     "ME",
+     "MOEX MISX MICEX RTSX RU",
+     kMsEq,
+     ms_hours(ms_hm(6, 50), ms_hm(10, 0), ms_hm(18, 50), ms_hm(23, 50)),
+     kMsSatSun,
+     252,
+     {},
+     {}},
 
     // ── Middle East & Africa ──
-    {"JSE", "XJSE", QT_TRANSLATE_NOOP("MarketSessions", "Johannesburg Stock Exchange"), "ZA", "Africa/Johannesburg",
-     "ZAc", "JSE", "JO", "JSE XJSE JNB ZA", kMsEq, ms_hours(ms_hm(8, 30), ms_hm(9, 0), ms_hm(17, 0), ms_hm(17, 0)),
-     kMsSatSun, 250, {}, {}},
-    {"TADAWUL", "XSAU", QT_TRANSLATE_NOOP("MarketSessions", "Saudi Exchange (Tadawul)"), "SA", "Asia/Riyadh", "SAR",
-     "TADAWUL", "SR", "TADAWUL XSAU SAU TASI", kMsEq,
-     ms_hours(ms_hm(9, 30), ms_hm(10, 0), ms_hm(15, 0), ms_hm(15, 20)), kMsFriSat, 247, {}, {}},
-    {"DFM", "XDFM", QT_TRANSLATE_NOOP("MarketSessions", "Dubai Financial Market"), "AE", "Asia/Dubai", "AED", "DFM",
-     "AE", "DFM XDFM", kMsEq, ms_hours(ms_hm(9, 30), ms_hm(10, 0), ms_hm(15, 0), ms_hm(15, 0)), kMsSatSun, 250, {},
+    {"JSE",
+     "XJSE",
+     QT_TRANSLATE_NOOP("MarketSessions", "Johannesburg Stock Exchange"),
+     "ZA",
+     "Africa/Johannesburg",
+     "ZAc",
+     "JSE",
+     "JO",
+     "JSE XJSE JNB ZA",
+     kMsEq,
+     ms_hours(ms_hm(8, 30), ms_hm(9, 0), ms_hm(17, 0), ms_hm(17, 0)),
+     kMsSatSun,
+     250,
+     {},
      {}},
-    {"ADX", "XADS", QT_TRANSLATE_NOOP("MarketSessions", "Abu Dhabi Securities Exchange"), "AE", "Asia/Dubai", "AED",
-     "ADX", "", "ADX XADS", kMsEq, ms_hours(ms_hm(9, 30), ms_hm(10, 0), ms_hm(15, 0), ms_hm(15, 0)), kMsSatSun, 250,
-     {}, {}},
+    {"TADAWUL",
+     "XSAU",
+     QT_TRANSLATE_NOOP("MarketSessions", "Saudi Exchange (Tadawul)"),
+     "SA",
+     "Asia/Riyadh",
+     "SAR",
+     "TADAWUL",
+     "SR",
+     "TADAWUL XSAU SAU TASI",
+     kMsEq,
+     ms_hours(ms_hm(9, 30), ms_hm(10, 0), ms_hm(15, 0), ms_hm(15, 20)),
+     kMsFriSat,
+     247,
+     {},
+     {}},
+    {"DFM",
+     "XDFM",
+     QT_TRANSLATE_NOOP("MarketSessions", "Dubai Financial Market"),
+     "AE",
+     "Asia/Dubai",
+     "AED",
+     "DFM",
+     "AE",
+     "DFM XDFM",
+     kMsEq,
+     ms_hours(ms_hm(9, 30), ms_hm(10, 0), ms_hm(15, 0), ms_hm(15, 0)),
+     kMsSatSun,
+     250,
+     {},
+     {}},
+    {"ADX",
+     "XADS",
+     QT_TRANSLATE_NOOP("MarketSessions", "Abu Dhabi Securities Exchange"),
+     "AE",
+     "Asia/Dubai",
+     "AED",
+     "ADX",
+     "",
+     "ADX XADS",
+     kMsEq,
+     ms_hours(ms_hm(9, 30), ms_hm(10, 0), ms_hm(15, 0), ms_hm(15, 0)),
+     kMsSatSun,
+     250,
+     {},
+     {}},
     // TASE: Monday-Friday since 2026-01-05; Friday closes at 13:50.
-    {"TASE", "XTAE", QT_TRANSLATE_NOOP("MarketSessions", "Tel Aviv Stock Exchange"), "IL", "Asia/Jerusalem", "ILA",
-     "TASE", "TA", "TASE XTAE TLV IL", kMsEq, ms_hours(ms_hm(10, 0), ms_hm(10, 0), ms_hm(17, 25), ms_hm(17, 25)),
-     kMsSatSun, 248, {5, ms_hm(13, 50), -1, -1}, {}},
+    {"TASE",
+     "XTAE",
+     QT_TRANSLATE_NOOP("MarketSessions", "Tel Aviv Stock Exchange"),
+     "IL",
+     "Asia/Jerusalem",
+     "ILA",
+     "TASE",
+     "TA",
+     "TASE XTAE TLV IL",
+     kMsEq,
+     ms_hours(ms_hm(10, 0), ms_hm(10, 0), ms_hm(17, 25), ms_hm(17, 25)),
+     kMsSatSun,
+     248,
+     {5, ms_hm(13, 50), -1, -1},
+     {}},
 
     // ── Asia-Pacific ──
-    {"NSE", "XNSE", QT_TRANSLATE_NOOP("MarketSessions", "National Stock Exchange of India"), "IN", "Asia/Kolkata",
-     "INR", "IN", "NS", "NSE XNSE NSI NSE_EQ NSE_INDEX NFO NSE_FO IN", kMsEq,
-     ms_hours(ms_hm(9, 0), ms_hm(9, 15), ms_hm(15, 30), ms_hm(16, 0)), kMsSatSun, 248, {}, {}},
-    {"BSE", "XBOM", QT_TRANSLATE_NOOP("MarketSessions", "BSE (Bombay Stock Exchange)"), "IN", "Asia/Kolkata", "INR",
-     "IN", "BO", "BSE XBOM BOM BSE_EQ BSE_INDEX BFO BSE_FO", kMsEq,
-     ms_hours(ms_hm(9, 0), ms_hm(9, 15), ms_hm(15, 30), ms_hm(16, 0)), kMsSatSun, 248, {}, {}},
-    {"SGX", "XSES", QT_TRANSLATE_NOOP("MarketSessions", "Singapore Exchange"), "SG", "Asia/Singapore", "SGD", "SGX",
-     "SI", "SGX XSES SES SG", kMsEq,
-     ms_hours_lunch(ms_hm(8, 30), ms_hm(9, 0), ms_hm(12, 0), ms_hm(13, 0), ms_hm(17, 0), ms_hm(17, 16)), kMsSatSun,
-     252, {}, {}},
-    {"HKEX", "XHKG", QT_TRANSLATE_NOOP("MarketSessions", "Hong Kong Exchanges and Clearing"), "HK", "Asia/Hong_Kong",
-     "HKD", "HK", "HK", "HKEX XHKG HKG SEHK HK", kMsEq,
-     ms_hours_lunch(ms_hm(9, 0), ms_hm(9, 30), ms_hm(12, 0), ms_hm(13, 0), ms_hm(16, 0), ms_hm(16, 10)), kMsSatSun,
-     247, {}, {}},
-    {"SSE", "XSHG", QT_TRANSLATE_NOOP("MarketSessions", "Shanghai Stock Exchange"), "CN", "Asia/Shanghai", "CNY", "CN",
-     "SS", "SSE XSHG SHH SHA CN", kMsEq,
-     ms_hours_lunch(ms_hm(9, 15), ms_hm(9, 30), ms_hm(11, 30), ms_hm(13, 0), ms_hm(15, 0), ms_hm(15, 0)), kMsSatSun,
-     242, {}, {}},
-    {"SZSE", "XSHE", QT_TRANSLATE_NOOP("MarketSessions", "Shenzhen Stock Exchange"), "CN", "Asia/Shanghai", "CNY", "CN",
-     "SZ", "SZSE XSHE SHZ SHE", kMsEq,
-     ms_hours_lunch(ms_hm(9, 15), ms_hm(9, 30), ms_hm(11, 30), ms_hm(13, 0), ms_hm(15, 0), ms_hm(15, 0)), kMsSatSun,
-     242, {}, {}},
-    // TSE: afternoon session runs to 15:30 since 2024-11-05.
-    {"TSE", "XTKS", QT_TRANSLATE_NOOP("MarketSessions", "Tokyo Stock Exchange"), "JP", "Asia/Tokyo", "JPY", "JP", "T",
-     "TSE XTKS XJPX JPX TYO JP", kMsEq,
-     ms_hours_lunch(ms_hm(9, 0), ms_hm(9, 0), ms_hm(11, 30), ms_hm(12, 30), ms_hm(15, 30), ms_hm(15, 30)),
-     kMsSatSun, 245, {}, {}},
-    {"KRX", "XKRX", QT_TRANSLATE_NOOP("MarketSessions", "Korea Exchange"), "KR", "Asia/Seoul", "KRW", "KRX", "KS KQ",
-     "KRX XKRX KSC KOE KOSPI KOSDAQ KR", kMsEq, ms_hours(ms_hm(8, 30), ms_hm(9, 0), ms_hm(15, 30), ms_hm(18, 0)),
-     kMsSatSun, 246, {}, {}},
-    {"TWSE", "XTAI", QT_TRANSLATE_NOOP("MarketSessions", "Taiwan Stock Exchange"), "TW", "Asia/Taipei", "TWD", "TW",
-     "TW", "TWSE XTAI TAI TW", kMsEq, ms_hours(ms_hm(8, 30), ms_hm(9, 0), ms_hm(13, 30), ms_hm(14, 30)), kMsSatSun, 245,
-     {}, {}},
-    {"TPEX", "ROCO", QT_TRANSLATE_NOOP("MarketSessions", "Taipei Exchange"), "TW", "Asia/Taipei", "TWD", "TW", "TWO",
-     "TPEX ROCO TWO", kMsEq, ms_hours(ms_hm(8, 30), ms_hm(9, 0), ms_hm(13, 30), ms_hm(14, 30)), kMsSatSun, 245, {},
+    {"NSE",
+     "XNSE",
+     QT_TRANSLATE_NOOP("MarketSessions", "National Stock Exchange of India"),
+     "IN",
+     "Asia/Kolkata",
+     "INR",
+     "IN",
+     "NS",
+     "NSE XNSE NSI NSE_EQ NSE_INDEX IN",
+     kMsEq,
+     ms_hours(ms_hm(9, 0), ms_hm(9, 15), ms_hm(15, 30), ms_hm(16, 0)),
+     kMsSatSun,
+     248,
+     {},
      {}},
-    {"ASX", "XASX", QT_TRANSLATE_NOOP("MarketSessions", "Australian Securities Exchange"), "AU", "Australia/Sydney",
-     "AUD", "ASX", "AX", "ASX XASX AU", kMsEq, ms_hours(ms_hm(7, 0), ms_hm(10, 0), ms_hm(16, 0), ms_hm(16, 12)),
-     kMsSatSun, 253, {}, {}},
-    {"NZX", "XNZE", QT_TRANSLATE_NOOP("MarketSessions", "NZX"), "NZ", "Pacific/Auckland", "NZD", "NZX", "NZ",
-     "NZX XNZE NZE NZ", kMsEq, ms_hours(ms_hm(8, 0), ms_hm(10, 0), ms_hm(16, 45), ms_hm(17, 0)), kMsSatSun, 251, {}, {}},
+    {"BSE",
+     "XBOM",
+     QT_TRANSLATE_NOOP("MarketSessions", "BSE (Bombay Stock Exchange)"),
+     "IN",
+     "Asia/Kolkata",
+     "INR",
+     "IN",
+     "BO",
+     "BSE XBOM BOM BSE_EQ BSE_INDEX",
+     kMsEq,
+     ms_hours(ms_hm(9, 0), ms_hm(9, 15), ms_hm(15, 30), ms_hm(16, 0)),
+     kMsSatSun,
+     248,
+     {},
+     {}},
+    // Index and share derivatives close later than the shares: see kMsEarlierCloses.
+    {"NFO",
+     "",
+     QT_TRANSLATE_NOOP("MarketSessions", "NSE derivatives"),
+     "IN",
+     "Asia/Kolkata",
+     "INR",
+     "IN",
+     "",
+     "NFO NSE_FO",
+     VenueKind::Futures,
+     ms_hours(ms_hm(9, 0), ms_hm(9, 15), ms_hm(15, 45), ms_hm(15, 45)),
+     kMsSatSun,
+     248,
+     {},
+     {}},
+    {"BFO",
+     "",
+     QT_TRANSLATE_NOOP("MarketSessions", "BSE derivatives"),
+     "IN",
+     "Asia/Kolkata",
+     "INR",
+     "IN",
+     "",
+     "BFO BSE_FO",
+     VenueKind::Futures,
+     ms_hours(ms_hm(9, 0), ms_hm(9, 15), ms_hm(15, 45), ms_hm(15, 45)),
+     kMsSatSun,
+     248,
+     {},
+     {}},
+    {"CDS",
+     "",
+     QT_TRANSLATE_NOOP("MarketSessions", "Currency derivatives (NSE, BSE)"),
+     "IN",
+     "Asia/Kolkata",
+     "INR",
+     "IN",
+     "",
+     "CDS NSE_CD BCD BCD_FO",
+     VenueKind::Futures,
+     ms_hours(ms_hm(9, 0), ms_hm(9, 0), ms_hm(17, 0), ms_hm(17, 0)),
+     kMsSatSun,
+     248,
+     {},
+     {}},
+    // MCX: until 23:55, or 23:30 while the US is on DST. On most stock-exchange holidays it opens for
+    // the evening session only, so it has its own calendar (without built-in holidays).
+    {"MCX",
+     "XIMC",
+     QT_TRANSLATE_NOOP("MarketSessions", "Multi Commodity Exchange of India"),
+     "IN",
+     "Asia/Kolkata",
+     "INR",
+     "MCX",
+     "",
+     "MCX XIMC MCX_FO",
+     VenueKind::Futures,
+     ms_hours(ms_hm(9, 0), ms_hm(9, 0), ms_hm(23, 55), ms_hm(23, 55)),
+     kMsSatSun,
+     255,
+     {},
+     {0, -25}},
+    {"SGX",
+     "XSES",
+     QT_TRANSLATE_NOOP("MarketSessions", "Singapore Exchange"),
+     "SG",
+     "Asia/Singapore",
+     "SGD",
+     "SGX",
+     "SI",
+     "SGX XSES SES SG",
+     kMsEq,
+     ms_hours_lunch(ms_hm(8, 30), ms_hm(9, 0), ms_hm(12, 0), ms_hm(13, 0), ms_hm(17, 0), ms_hm(17, 16)),
+     kMsSatSun,
+     252,
+     {},
+     {}},
+    {"HKEX",
+     "XHKG",
+     QT_TRANSLATE_NOOP("MarketSessions", "Hong Kong Exchanges and Clearing"),
+     "HK",
+     "Asia/Hong_Kong",
+     "HKD",
+     "HK",
+     "HK",
+     "HKEX XHKG HKG SEHK HK",
+     kMsEq,
+     ms_hours_lunch(ms_hm(9, 0), ms_hm(9, 30), ms_hm(12, 0), ms_hm(13, 0), ms_hm(16, 0), ms_hm(16, 10)),
+     kMsSatSun,
+     247,
+     {},
+     {}},
+    {"SSE",
+     "XSHG",
+     QT_TRANSLATE_NOOP("MarketSessions", "Shanghai Stock Exchange"),
+     "CN",
+     "Asia/Shanghai",
+     "CNY",
+     "CN",
+     "SS",
+     "SSE XSHG SHH SHA CN",
+     kMsEq,
+     ms_hours_lunch(ms_hm(9, 15), ms_hm(9, 30), ms_hm(11, 30), ms_hm(13, 0), ms_hm(15, 0), ms_hm(15, 0)),
+     kMsSatSun,
+     242,
+     {},
+     {}},
+    {"SZSE",
+     "XSHE",
+     QT_TRANSLATE_NOOP("MarketSessions", "Shenzhen Stock Exchange"),
+     "CN",
+     "Asia/Shanghai",
+     "CNY",
+     "CN",
+     "SZ",
+     "SZSE XSHE SHZ SHE",
+     kMsEq,
+     ms_hours_lunch(ms_hm(9, 15), ms_hm(9, 30), ms_hm(11, 30), ms_hm(13, 0), ms_hm(15, 0), ms_hm(15, 0)),
+     kMsSatSun,
+     242,
+     {},
+     {}},
+    // TSE: afternoon session runs to 15:30 since 2024-11-05.
+    {"TSE",
+     "XTKS",
+     QT_TRANSLATE_NOOP("MarketSessions", "Tokyo Stock Exchange"),
+     "JP",
+     "Asia/Tokyo",
+     "JPY",
+     "JP",
+     "T",
+     "TSE XTKS XJPX JPX TYO JP",
+     kMsEq,
+     ms_hours_lunch(ms_hm(9, 0), ms_hm(9, 0), ms_hm(11, 30), ms_hm(12, 30), ms_hm(15, 30), ms_hm(15, 30)),
+     kMsSatSun,
+     245,
+     {},
+     {}},
+    // KRX: after-market until 20:00 since 2026-09-14 (it ended at 18:00 before).
+    {"KRX",
+     "XKRX",
+     QT_TRANSLATE_NOOP("MarketSessions", "Korea Exchange"),
+     "KR",
+     "Asia/Seoul",
+     "KRW",
+     "KRX",
+     "KS KQ",
+     "KRX XKRX KSC KOE KOSPI KOSDAQ KR",
+     kMsEq,
+     ms_hours(ms_hm(8, 30), ms_hm(9, 0), ms_hm(15, 30), ms_hm(20, 0)),
+     kMsSatSun,
+     246,
+     {},
+     {}},
+    {"TWSE",
+     "XTAI",
+     QT_TRANSLATE_NOOP("MarketSessions", "Taiwan Stock Exchange"),
+     "TW",
+     "Asia/Taipei",
+     "TWD",
+     "TW",
+     "TW",
+     "TWSE XTAI TAI TW",
+     kMsEq,
+     ms_hours(ms_hm(8, 30), ms_hm(9, 0), ms_hm(13, 30), ms_hm(14, 30)),
+     kMsSatSun,
+     245,
+     {},
+     {}},
+    {"TPEX",
+     "ROCO",
+     QT_TRANSLATE_NOOP("MarketSessions", "Taipei Exchange"),
+     "TW",
+     "Asia/Taipei",
+     "TWD",
+     "TW",
+     "TWO",
+     "TPEX ROCO TWO",
+     kMsEq,
+     ms_hours(ms_hm(8, 30), ms_hm(9, 0), ms_hm(13, 30), ms_hm(14, 30)),
+     kMsSatSun,
+     245,
+     {},
+     {}},
+    {"ASX",
+     "XASX",
+     QT_TRANSLATE_NOOP("MarketSessions", "Australian Securities Exchange"),
+     "AU",
+     "Australia/Sydney",
+     "AUD",
+     "ASX",
+     "AX",
+     "ASX XASX AU",
+     kMsEq,
+     ms_hours(ms_hm(7, 0), ms_hm(10, 0), ms_hm(16, 0), ms_hm(16, 12)),
+     kMsSatSun,
+     253,
+     {},
+     {}},
+    {"NZX",
+     "XNZE",
+     QT_TRANSLATE_NOOP("MarketSessions", "NZX"),
+     "NZ",
+     "Pacific/Auckland",
+     "NZD",
+     "NZX",
+     "NZ",
+     "NZX XNZE NZE NZ",
+     kMsEq,
+     ms_hours(ms_hm(8, 0), ms_hm(10, 0), ms_hm(16, 45), ms_hm(17, 0)),
+     kMsSatSun,
+     251,
+     {},
+     {}},
     // IDX: Friday's midday break is 11:30-14:00 instead of 12:00-13:30.
-    {"IDX", "XIDX", QT_TRANSLATE_NOOP("MarketSessions", "Indonesia Stock Exchange"), "ID", "Asia/Jakarta", "IDR",
-     "IDX", "JK", "IDX XIDX JKT", kMsEq,
-     ms_hours_lunch(ms_hm(8, 45), ms_hm(9, 0), ms_hm(12, 0), ms_hm(13, 30), ms_hm(16, 0), ms_hm(16, 15)), kMsSatSun,
-     242, {5, -1, ms_hm(11, 30), ms_hm(14, 0)}, {}},
-    {"SET", "XBKK", QT_TRANSLATE_NOOP("MarketSessions", "Stock Exchange of Thailand"), "TH", "Asia/Bangkok", "THB",
-     "SET", "BK", "SET XBKK BKK", kMsEq,
+    {"IDX",
+     "XIDX",
+     QT_TRANSLATE_NOOP("MarketSessions", "Indonesia Stock Exchange"),
+     "ID",
+     "Asia/Jakarta",
+     "IDR",
+     "IDX",
+     "JK",
+     "IDX XIDX JKT",
+     kMsEq,
+     ms_hours_lunch(ms_hm(8, 45), ms_hm(9, 0), ms_hm(12, 0), ms_hm(13, 30), ms_hm(16, 0), ms_hm(16, 15)),
+     kMsSatSun,
+     242,
+     {5, -1, ms_hm(11, 30), ms_hm(14, 0)},
+     {}},
+    {"SET",
+     "XBKK",
+     QT_TRANSLATE_NOOP("MarketSessions", "Stock Exchange of Thailand"),
+     "TH",
+     "Asia/Bangkok",
+     "THB",
+     "SET",
+     "BK",
+     "SET XBKK BKK",
+     kMsEq,
      ms_hours_lunch(ms_hm(9, 30), ms_hm(10, 0), ms_hm(12, 30), ms_hm(14, 30), ms_hm(16, 30), ms_hm(16, 40)),
-     kMsSatSun, 243, {}, {}},
-    {"MYX", "XKLS", QT_TRANSLATE_NOOP("MarketSessions", "Bursa Malaysia"), "MY", "Asia/Kuala_Lumpur", "MYR", "MYX",
-     "KL", "MYX XKLS KLS BURSA KLSE", kMsEq,
-     ms_hours_lunch(ms_hm(8, 30), ms_hm(9, 0), ms_hm(12, 30), ms_hm(14, 30), ms_hm(17, 0), ms_hm(17, 0)), kMsSatSun,
-     246, {}, {}},
+     kMsSatSun,
+     243,
+     {},
+     {}},
+    {"MYX",
+     "XKLS",
+     QT_TRANSLATE_NOOP("MarketSessions", "Bursa Malaysia"),
+     "MY",
+     "Asia/Kuala_Lumpur",
+     "MYR",
+     "MYX",
+     "KL",
+     "MYX XKLS KLS BURSA KLSE",
+     kMsEq,
+     ms_hours_lunch(ms_hm(8, 30), ms_hm(9, 0), ms_hm(12, 30), ms_hm(14, 30), ms_hm(17, 0), ms_hm(17, 0)),
+     kMsSatSun,
+     246,
+     {},
+     {}},
+    // Vietnam: HOSE opens with an auction (09:00-09:15); both exchanges close with one (14:30-14:45) and fill
+    // at the closing price until 15:00. UPCoM trades continuously until 15:00.
+    {"HOSE",
+     "XSTC",
+     QT_TRANSLATE_NOOP("MarketSessions", "Ho Chi Minh City Stock Exchange"),
+     "VN",
+     "Asia/Ho_Chi_Minh",
+     "VND",
+     "HOSE",
+     "VN",
+     "HOSE XSTC HSX VSE VN",
+     kMsEq,
+     ms_hours_lunch(ms_hm(9, 0), ms_hm(9, 15), ms_hm(11, 30), ms_hm(13, 0), ms_hm(14, 45), ms_hm(15, 0)),
+     kMsSatSun,
+     248,
+     {},
+     {}},
+    {"HNX",
+     "HSTC",
+     QT_TRANSLATE_NOOP("MarketSessions", "Hanoi Stock Exchange"),
+     "VN",
+     "Asia/Ho_Chi_Minh",
+     "VND",
+     "HOSE",
+     "",
+     "HNX HSTC",
+     kMsEq,
+     ms_hours_lunch(ms_hm(9, 0), ms_hm(9, 0), ms_hm(11, 30), ms_hm(13, 0), ms_hm(14, 45), ms_hm(15, 0)),
+     kMsSatSun,
+     248,
+     {},
+     {}},
+    {"UPCOM",
+     "",
+     QT_TRANSLATE_NOOP("MarketSessions", "UPCoM (Hanoi)"),
+     "VN",
+     "Asia/Ho_Chi_Minh",
+     "VND",
+     "HOSE",
+     "",
+     "UPCOM",
+     kMsEq,
+     ms_hours_lunch(ms_hm(9, 0), ms_hm(9, 0), ms_hm(11, 30), ms_hm(13, 0), ms_hm(15, 0), ms_hm(15, 0)),
+     kMsSatSun,
+     248,
+     {},
+     {}},
 
     // ── Round-the-clock pseudo-venues ──
     // FX: Sunday 17:00 to Friday 17:00 New York; the value date rolls at 17:00 NY.
-    {"FX", "", QT_TRANSLATE_NOOP("MarketSessions", "Foreign Exchange (24x5)"), "", "America/New_York", "", "FX", "",
-     "FX FOREX CCY CURRENCY", VenueKind::Fx,
-     ms_hours(ms_hm(17, 0) - 1440, ms_hm(17, 0) - 1440, ms_hm(17, 0), ms_hm(17, 0)), kMsSatSun, 260, {}, {}},
-    {"CRYPTO", "", QT_TRANSLATE_NOOP("MarketSessions", "Crypto (24x7)"), "", "UTC", "", "CRYPTO", "", "CRYPTO CCC",
-     VenueKind::Crypto, ms_hours(0, 0, 1440, 1440), kMsEveryDay, 365, {}, {}},
+    {"FX",
+     "",
+     QT_TRANSLATE_NOOP("MarketSessions", "Foreign Exchange (24x5)"),
+     "",
+     "America/New_York",
+     "",
+     "FX",
+     "",
+     "FX FOREX CCY CURRENCY",
+     VenueKind::Fx,
+     ms_hours(ms_hm(17, 0) - 1440, ms_hm(17, 0) - 1440, ms_hm(17, 0), ms_hm(17, 0)),
+     kMsSatSun,
+     260,
+     {},
+     {}},
+    {"CRYPTO",
+     "",
+     QT_TRANSLATE_NOOP("MarketSessions", "Crypto (24x7)"),
+     "",
+     "UTC",
+     "",
+     "CRYPTO",
+     "",
+     "CRYPTO CCC",
+     VenueKind::Crypto,
+     ms_hours(0, 0, 1440, 1440),
+     kMsEveryDay,
+     365,
+     {},
+     {}},
 };
 
 // Yahoo index tickers (without '^') -> venue id. Suffixed indices (^SET.BK,
@@ -289,28 +1086,39 @@ struct MsIndexSpec {
 };
 
 const MsIndexSpec kMsIndices[] = {
-    {"GSPC", "NYSE"},     {"SPX", "NYSE"},       {"DJI", "NYSE"},      {"DJT", "NYSE"},      {"DJU", "NYSE"},
-    {"NYA", "NYSE"},      {"XAX", "NYSE"},       {"RUT", "NYSE"},      {"RUA", "NYSE"},      {"RUI", "NYSE"},
-    {"VIX", "NYSE"},      {"VVIX", "NYSE"},      {"OEX", "NYSE"},      {"MID", "NYSE"},      {"SP400", "NYSE"},
-    {"SP600", "NYSE"},    {"W5000", "NYSE"},     {"XOI", "NYSE"},      {"HGX", "NYSE"},      {"BKX", "NYSE"},
-    {"XAU", "NYSE"},      {"TNX", "NYSE"},       {"IRX", "NYSE"},      {"FVX", "NYSE"},      {"TYX", "NYSE"},
-    {"SPXEW", "NYSE"},    {"IXIC", "NASDAQ"},    {"NDX", "NASDAQ"},    {"VXN", "NASDAQ"},    {"SOX", "NASDAQ"},
-    {"NBI", "NASDAQ"},    {"GSPTSE", "TSX"},     {"BVSP", "B3"},       {"MXX", "BMV"},       {"FTSE", "LSE"},
-    {"FTMC", "LSE"},      {"FTAS", "LSE"},       {"FTAI", "LSE"},      {"GDAXI", "XETRA"},   {"MDAXI", "XETRA"},
-    {"TECDAX", "XETRA"},  {"SDAXI", "XETRA"},    {"STOXX50E", "XETRA"}, {"STOXX", "XETRA"},  {"SX5E", "XETRA"},
-    {"FCHI", "PARIS"},    {"SBF120", "PARIS"},   {"AEX", "AMSTERDAM"}, {"AMX", "AMSTERDAM"}, {"BFX", "BRUSSELS"},
-    {"PSI20", "LISBON"},  {"ISEQ", "DUBLIN"},    {"OSEAX", "OSLO"},    {"OBX", "OSLO"},      {"FTSEMIB", "MILAN"},
-    {"SSMI", "SIX"},      {"SSHI", "SIX"},       {"SLI", "SIX"},       {"IBEX", "BME"},      {"OMX", "STOCKHOLM"},
-    {"OMXSPI", "STOCKHOLM"}, {"OMXH25", "HELSINKI"}, {"OMXHPI", "HELSINKI"}, {"OMXC25", "COPENHAGEN"},
-    {"OMXC20", "COPENHAGEN"}, {"ATX", "VIE"},    {"WIG20", "WARSAW"},  {"XU100", "ISTANBUL"}, {"TA125", "TASE"},
-    {"TASI", "TADAWUL"},  {"NSEI", "NSE"},       {"NSEBANK", "NSE"},   {"CNXIT", "NSE"},     {"INDIAVIX", "NSE"},
-    {"NSMIDCP", "NSE"},   {"CNX100", "NSE"},     {"CNX200", "NSE"},    {"CNXAUTO", "NSE"},   {"CNXFMCG", "NSE"},
-    {"CNXPHARMA", "NSE"}, {"CNXMETAL", "NSE"},   {"CNXREALTY", "NSE"}, {"CNXENERGY", "NSE"}, {"CNXINFRA", "NSE"},
-    {"CNXPSUBANK", "NSE"}, {"CRSLDX", "NSE"},    {"NSEMDCP50", "NSE"}, {"BSESN", "BSE"},     {"BSE500", "BSE"},
-    {"STI", "SGX"},       {"HSI", "HKEX"},       {"HSCE", "HKEX"},     {"HSCC", "HKEX"},     {"SSEC", "SSE"},
-    {"N225", "TSE"},      {"TOPX", "TSE"},       {"KS11", "KRX"},      {"KQ11", "KRX"},      {"KS200", "KRX"},
-    {"TWII", "TWSE"},     {"AXJO", "ASX"},       {"AORD", "ASX"},      {"AXKO", "ASX"},      {"NZ50", "NZX"},
-    {"JKSE", "IDX"},      {"KLSE", "MYX"},       {"SET", "SET"},
+    {"GSPC", "NYSE"},         {"SPX", "NYSE"},        {"DJI", "NYSE"},        {"DJT", "NYSE"},
+    {"DJU", "NYSE"},          {"NYA", "NYSE"},        {"XAX", "NYSE"},        {"RUT", "NYSE"},
+    {"RUA", "NYSE"},          {"RUI", "NYSE"},        {"VIX", "NYSE"},        {"VVIX", "NYSE"},
+    {"OEX", "NYSE"},          {"MID", "NYSE"},        {"SP400", "NYSE"},      {"SP600", "NYSE"},
+    {"W5000", "NYSE"},        {"XOI", "NYSE"},        {"HGX", "NYSE"},        {"BKX", "NYSE"},
+    {"XAU", "NYSE"},          {"TNX", "NYSE"},        {"IRX", "NYSE"},        {"FVX", "NYSE"},
+    {"TYX", "NYSE"},          {"SPXEW", "NYSE"},      {"IXIC", "NASDAQ"},     {"NDX", "NASDAQ"},
+    {"VXN", "NASDAQ"},        {"SOX", "NASDAQ"},      {"NBI", "NASDAQ"},      {"GSPTSE", "TSX"},
+    {"BVSP", "B3"},           {"MXX", "BMV"},         {"FTSE", "LSE"},        {"FTMC", "LSE"},
+    {"FTAS", "LSE"},          {"FTAI", "LSE"},        {"GDAXI", "XETRA"},     {"MDAXI", "XETRA"},
+    {"TECDAX", "XETRA"},      {"SDAXI", "XETRA"},     {"STOXX50E", "XETRA"},  {"STOXX", "XETRA"},
+    {"SX5E", "XETRA"},        {"FCHI", "PARIS"},      {"SBF120", "PARIS"},    {"AEX", "AMSTERDAM"},
+    {"AMX", "AMSTERDAM"},     {"BFX", "BRUSSELS"},    {"PSI20", "LISBON"},    {"ISEQ", "DUBLIN"},
+    {"OSEAX", "OSLO"},        {"OBX", "OSLO"},        {"FTSEMIB", "MILAN"},   {"SSMI", "SIX"},
+    {"SSHI", "SIX"},          {"SLI", "SIX"},         {"IBEX", "BME"},        {"OMX", "STOCKHOLM"},
+    {"OMXSPI", "STOCKHOLM"},  {"OMXH25", "HELSINKI"}, {"OMXHPI", "HELSINKI"}, {"OMXC25", "COPENHAGEN"},
+    {"OMXC20", "COPENHAGEN"}, {"ATX", "VIE"},         {"WIG20", "WARSAW"},    {"XU100", "ISTANBUL"},
+    {"TA125", "TASE"},        {"TASI", "TADAWUL"},    {"NSEI", "NSE"},        {"NSEBANK", "NSE"},
+    {"CNXIT", "NSE"},         {"INDIAVIX", "NSE"},    {"NSMIDCP", "NSE"},     {"CNX100", "NSE"},
+    {"CNX200", "NSE"},        {"CNXAUTO", "NSE"},     {"CNXFMCG", "NSE"},     {"CNXPHARMA", "NSE"},
+    {"CNXMETAL", "NSE"},      {"CNXREALTY", "NSE"},   {"CNXENERGY", "NSE"},   {"CNXINFRA", "NSE"},
+    {"CNXPSUBANK", "NSE"},    {"CRSLDX", "NSE"},      {"NSEMDCP50", "NSE"},   {"BSESN", "BSE"},
+    {"BSE500", "BSE"},        {"STI", "SGX"},         {"HSI", "HKEX"},        {"HSCE", "HKEX"},
+    {"HSCC", "HKEX"},         {"SSEC", "SSE"},        {"N225", "TSE"},        {"TOPX", "TSE"},
+    {"KS11", "KRX"},          {"KQ11", "KRX"},        {"KS200", "KRX"},       {"TWII", "TWSE"},
+    {"AXJO", "ASX"},          {"AORD", "ASX"},        {"AXKO", "ASX"},        {"NZ50", "NZX"},
+    {"JKSE", "IDX"},          {"KLSE", "MYX"},        {"SET", "SET"},         {"JKLQ45", "IDX"},
+    {"JKII", "IDX"},          {"IBX50", "B3"},        {"XU030", "ISTANBUL"},  {"CN20", "PARIS"},
+    {"TWOII", "TPEX"},        {"VNINDEX", "HOSE"},    {"HSNF", "HKEX"},       {"HSNU", "HKEX"},
+    {"HSNP", "HKEX"},         {"HSNC", "HKEX"},       {"AXVI", "ASX"},        {"AXFJ", "ASX"},
+    {"AXMJ", "ASX"},          {"AXHJ", "ASX"},        {"AXDJ", "ASX"},        {"AXNJ", "ASX"},
+    {"AXPJ", "ASX"},          {"AXEJ", "ASX"},        {"AXSJ", "ASX"},        {"AXTJ", "ASX"},
+    {"AXIJ", "ASX"},          {"AXUJ", "ASX"},        {"IMOEX", "MOEX"},      {"RTSI", "MOEX"},
 };
 
 struct MsRegistry {
@@ -432,6 +1240,19 @@ void ms_add_early_close(MsCalendar& c, QDate d, int close_min, const char* name)
     c.days.insert(d, e);
 }
 
+// A trading day with other hours: a later open, or both times moved. close_min -1 = regular close.
+void ms_add_hours(MsCalendar& c, QDate d, int open_min, int close_min, const char* name) {
+    if (c.days.contains(d))
+        return;
+    MsDayEntry e;
+    e.closed = false;
+    e.open_min = open_min;
+    e.close_min = close_min;
+    e.name = QString::fromLatin1(name);
+    e.translatable = true;
+    c.days.insert(d, e);
+}
+
 // Anonymous Gregorian computus.
 QDate ms_easter_sunday(int y) {
     const int a = y % 19;
@@ -463,6 +1284,41 @@ QDate ms_last_weekday(int y, int month, int weekday) {
     const QDate last(y, month, first.daysInMonth());
     const int offset = (last.dayOfWeek() - weekday + 7) % 7;
     return last.addDays(-offset);
+}
+
+// Christmas Day and Boxing Day; on a weekend both move to the next weekdays (London, Toronto, Sydney).
+void ms_add_christmas(MsCalendar& c, int y) {
+    const QDate xmas(y, 12, 25);
+    const char* kXmas = QT_TRANSLATE_NOOP("MarketSessions", "Christmas Day");
+    const char* kBoxing = QT_TRANSLATE_NOOP("MarketSessions", "Boxing Day");
+    switch (xmas.dayOfWeek()) {
+        case 5: // Fri: Boxing Day (Sat) moves to Monday
+            ms_add_closed(c, xmas, kXmas);
+            ms_add_closed(c, QDate(y, 12, 28), kBoxing);
+            break;
+        case 6: // Sat: both move to Mon / Tue
+            ms_add_closed(c, QDate(y, 12, 27), kXmas);
+            ms_add_closed(c, QDate(y, 12, 28), kBoxing);
+            break;
+        case 7: // Sun: Boxing Day Monday, Christmas substitute Tuesday
+            ms_add_closed(c, QDate(y, 12, 26), kBoxing);
+            ms_add_closed(c, QDate(y, 12, 27), kXmas);
+            break;
+        default:
+            ms_add_closed(c, xmas, kXmas);
+            ms_add_closed(c, QDate(y, 12, 26), kBoxing);
+            break;
+    }
+}
+
+// `d`, or the Monday after it when it falls on a weekend.
+QDate ms_weekend_to_monday(QDate d) {
+    return d.dayOfWeek() <= 5 ? d : d.addDays(8 - d.dayOfWeek());
+}
+
+// `d`, or the Friday before it when it falls on a weekend.
+QDate ms_weekend_to_friday(QDate d) {
+    return d.dayOfWeek() <= 5 ? d : d.addDays(5 - d.dayOfWeek());
 }
 
 // US federal observance: Saturday -> Friday, Sunday -> Monday.
@@ -541,27 +1397,7 @@ void ms_build_uk(MsCalendar& c, int y) {
     }
     ms_add_closed(c, ms_last_weekday(y, 8, 1), QT_TRANSLATE_NOOP("MarketSessions", "Summer Bank Holiday"));
 
-    const QDate xmas(y, 12, 25);
-    const char* kXmas = QT_TRANSLATE_NOOP("MarketSessions", "Christmas Day");
-    const char* kBoxing = QT_TRANSLATE_NOOP("MarketSessions", "Boxing Day");
-    switch (xmas.dayOfWeek()) {
-        case 5: // Fri: Boxing Day (Sat) moves to Monday
-            ms_add_closed(c, xmas, kXmas);
-            ms_add_closed(c, QDate(y, 12, 28), kBoxing);
-            break;
-        case 6: // Sat: both move to Mon / Tue
-            ms_add_closed(c, QDate(y, 12, 27), kXmas);
-            ms_add_closed(c, QDate(y, 12, 28), kBoxing);
-            break;
-        case 7: // Sun: Boxing Day Monday, Christmas substitute Tuesday
-            ms_add_closed(c, QDate(y, 12, 26), kBoxing);
-            ms_add_closed(c, QDate(y, 12, 27), kXmas);
-            break;
-        default:
-            ms_add_closed(c, xmas, kXmas);
-            ms_add_closed(c, QDate(y, 12, 26), kBoxing);
-            break;
-    }
+    ms_add_christmas(c, y);
 
     if (y == 2011)
         ms_add_closed(c, QDate(2011, 4, 29), QT_TRANSLATE_NOOP("MarketSessions", "Royal Wedding"));
@@ -605,6 +1441,72 @@ void ms_build_euronext(MsCalendar& c, int y, int early_close) {
     ms_add_closed(c, QDate(y, 12, 26), QT_TRANSLATE_NOOP("MarketSessions", "Boxing Day"));
     ms_add_early_close(c, QDate(y, 12, 24), early_close, QT_TRANSLATE_NOOP("MarketSessions", "Christmas Eve"));
     ms_add_early_close(c, QDate(y, 12, 31), early_close, QT_TRANSLATE_NOOP("MarketSessions", "New Year's Eve"));
+}
+
+// Toronto (TSX, TSX Venture, CSE, Cboe Canada). Reproduces every closure from 2016 to 2026.
+void ms_build_ca(MsCalendar& c, int y) {
+    const QDate may24(y, 5, 24);
+    ms_add_closed(c, ms_weekend_to_monday(QDate(y, 1, 1)), QT_TRANSLATE_NOOP("MarketSessions", "New Year's Day"));
+    ms_add_closed(c, ms_nth_weekday(y, 2, 1, 3), QT_TRANSLATE_NOOP("MarketSessions", "Family Day"));
+    ms_add_closed(c, ms_easter_sunday(y).addDays(-2), QT_TRANSLATE_NOOP("MarketSessions", "Good Friday"));
+    ms_add_closed(c, may24.addDays(1 - may24.dayOfWeek()), QT_TRANSLATE_NOOP("MarketSessions", "Victoria Day"));
+    ms_add_closed(c, ms_weekend_to_monday(QDate(y, 7, 1)), QT_TRANSLATE_NOOP("MarketSessions", "Canada Day"));
+    ms_add_closed(c, ms_nth_weekday(y, 8, 1, 1), QT_TRANSLATE_NOOP("MarketSessions", "Civic Holiday"));
+    ms_add_closed(c, ms_nth_weekday(y, 9, 1, 1), QT_TRANSLATE_NOOP("MarketSessions", "Labour Day"));
+    ms_add_closed(c, ms_nth_weekday(y, 10, 1, 2), QT_TRANSLATE_NOOP("MarketSessions", "Thanksgiving Day"));
+    ms_add_christmas(c, y);
+    if (QDate(y, 12, 24).dayOfWeek() <= 5)
+        ms_add_early_close(c, QDate(y, 12, 24), ms_hm(13, 0), QT_TRANSLATE_NOOP("MarketSessions", "Christmas Eve"));
+}
+
+// Australian Securities Exchange. Reproduces every closure from 2016 to 2026. Anzac Day has no
+// substitute. The last trading days before Christmas and New Year end at 14:10.
+void ms_build_au(MsCalendar& c, int y) {
+    const QDate easter = ms_easter_sunday(y);
+    ms_add_closed(c, ms_weekend_to_monday(QDate(y, 1, 1)), QT_TRANSLATE_NOOP("MarketSessions", "New Year's Day"));
+    ms_add_closed(c, ms_weekend_to_monday(QDate(y, 1, 26)), QT_TRANSLATE_NOOP("MarketSessions", "Australia Day"));
+    ms_add_closed(c, easter.addDays(-2), QT_TRANSLATE_NOOP("MarketSessions", "Good Friday"));
+    ms_add_closed(c, easter.addDays(1), QT_TRANSLATE_NOOP("MarketSessions", "Easter Monday"));
+    ms_add_closed(c, QDate(y, 4, 25), QT_TRANSLATE_NOOP("MarketSessions", "Anzac Day"));
+    ms_add_closed(c, ms_nth_weekday(y, 6, 1, 2), QT_TRANSLATE_NOOP("MarketSessions", "King's Birthday"));
+    ms_add_christmas(c, y);
+    if (y == 2022)
+        ms_add_closed(c, QDate(2022, 9, 22), QT_TRANSLATE_NOOP("MarketSessions", "National Day of Mourning"));
+    ms_add_early_close(c, ms_weekend_to_friday(QDate(y, 12, 24)), ms_hm(14, 10),
+                       QT_TRANSLATE_NOOP("MarketSessions", "Christmas Eve"));
+    ms_add_early_close(c, ms_weekend_to_friday(QDate(y, 12, 31)), ms_hm(14, 10),
+                       QT_TRANSLATE_NOOP("MarketSessions", "New Year's Eve"));
+}
+
+// B3, since 2022 (before that also Sao Paulo's own holidays). Closed on the last weekday of the year;
+// Ash Wednesday starts at 13:00.
+void ms_build_br(MsCalendar& c, int y) {
+    const QDate easter = ms_easter_sunday(y);
+    ms_add_closed(c, QDate(y, 1, 1), QT_TRANSLATE_NOOP("MarketSessions", "New Year's Day"));
+    ms_add_closed(c, easter.addDays(-48), QT_TRANSLATE_NOOP("MarketSessions", "Carnival"));
+    ms_add_closed(c, easter.addDays(-47), QT_TRANSLATE_NOOP("MarketSessions", "Carnival"));
+    ms_add_hours(c, easter.addDays(-46), ms_hm(13, 0), -1, QT_TRANSLATE_NOOP("MarketSessions", "Ash Wednesday"));
+    ms_add_closed(c, easter.addDays(-2), QT_TRANSLATE_NOOP("MarketSessions", "Good Friday"));
+    ms_add_closed(c, QDate(y, 4, 21), QT_TRANSLATE_NOOP("MarketSessions", "Tiradentes Day"));
+    ms_add_closed(c, QDate(y, 5, 1), QT_TRANSLATE_NOOP("MarketSessions", "Labour Day"));
+    ms_add_closed(c, easter.addDays(60), QT_TRANSLATE_NOOP("MarketSessions", "Corpus Christi"));
+    ms_add_closed(c, QDate(y, 9, 7), QT_TRANSLATE_NOOP("MarketSessions", "Independence Day"));
+    ms_add_closed(c, QDate(y, 10, 12), QT_TRANSLATE_NOOP("MarketSessions", "Our Lady of Aparecida"));
+    ms_add_closed(c, QDate(y, 11, 2), QT_TRANSLATE_NOOP("MarketSessions", "All Souls' Day"));
+    ms_add_closed(c, QDate(y, 11, 15), QT_TRANSLATE_NOOP("MarketSessions", "Republic Day"));
+    if (y >= 2024)
+        ms_add_closed(c, QDate(y, 11, 20), QT_TRANSLATE_NOOP("MarketSessions", "Black Consciousness Day"));
+    ms_add_closed(c, QDate(y, 12, 24), QT_TRANSLATE_NOOP("MarketSessions", "Christmas Eve"));
+    ms_add_closed(c, QDate(y, 12, 25), QT_TRANSLATE_NOOP("MarketSessions", "Christmas Day"));
+    ms_add_closed(c, ms_weekend_to_friday(QDate(y, 12, 31)), QT_TRANSLATE_NOOP("MarketSessions", "New Year's Eve"));
+}
+
+// Borsa Italiana's own calendar, which ended in 2026: Euronext's days plus 15 August, 24 and 31 December.
+void ms_build_it(MsCalendar& c, int y) {
+    ms_build_euronext(c, y, ms_hm(14, 5));
+    ms_add_closed(c, QDate(y, 8, 15), QT_TRANSLATE_NOOP("MarketSessions", "Assumption Day"));
+    ms_add_closed(c, QDate(y, 12, 24), QT_TRANSLATE_NOOP("MarketSessions", "Christmas Eve"));
+    ms_add_closed(c, QDate(y, 12, 31), QT_TRANSLATE_NOOP("MarketSessions", "New Year's Eve"));
 }
 
 // Tokyo Stock Exchange: Japanese national holidays (current law, valid from
@@ -669,16 +1571,12 @@ void ms_build_jp(MsCalendar& c, int y) {
     ms_add_closed(c, QDate(y, 12, 31), QT_TRANSLATE_NOOP("MarketSessions", "Market Holiday"));
 }
 
-// Published lists (exchange circulars / government gazettes). close_min -1 = closed.
-struct MsFixedDay {
-    int y;
-    int m;
-    int d;
-    int close_min;
-    const char* name;
-};
+// Published lists (exchange circulars / government gazettes). close_min -1 = closed. India, Hong Kong
+// and mainland China are below, the other tables in MarketHolidayTables.h.
+using MsFixedDay = holiday_tables::FixedDay;
 
-// NSE / BSE 2026 (NSE circular, plus the 15 Jan Maharashtra civic-poll closure).
+// NSE / BSE 2026 (NSE circular, plus the 15 Jan Maharashtra civic-poll closure) and 2027 (NSE
+// circular 173/2026; the time of the Muhurat session on 29 October is announced later).
 const MsFixedDay kMsIndia[] = {
     {2026, 1, 15, -1, QT_TRANSLATE_NOOP("MarketSessions", "Municipal Corporation Elections (Maharashtra)")},
     {2026, 1, 26, -1, QT_TRANSLATE_NOOP("MarketSessions", "Republic Day")},
@@ -696,8 +1594,18 @@ const MsFixedDay kMsIndia[] = {
     {2026, 11, 10, -1, QT_TRANSLATE_NOOP("MarketSessions", "Diwali Balipratipada")},
     {2026, 11, 24, -1, QT_TRANSLATE_NOOP("MarketSessions", "Prakash Gurpurb Sri Guru Nanak Dev")},
     {2026, 12, 25, -1, QT_TRANSLATE_NOOP("MarketSessions", "Christmas")},
+    {2027, 1, 26, -1, QT_TRANSLATE_NOOP("MarketSessions", "Republic Day")},
+    {2027, 3, 10, -1, QT_TRANSLATE_NOOP("MarketSessions", "Id-Ul-Fitr")},
+    {2027, 3, 22, -1, QT_TRANSLATE_NOOP("MarketSessions", "Holi")},
+    {2027, 3, 26, -1, QT_TRANSLATE_NOOP("MarketSessions", "Good Friday")},
+    {2027, 4, 14, -1, QT_TRANSLATE_NOOP("MarketSessions", "Dr. Baba Saheb Ambedkar Jayanti")},
+    {2027, 4, 15, -1, QT_TRANSLATE_NOOP("MarketSessions", "Shri Ram Navami")},
+    {2027, 4, 19, -1, QT_TRANSLATE_NOOP("MarketSessions", "Shri Mahavir Jayanti")},
+    {2027, 5, 17, -1, QT_TRANSLATE_NOOP("MarketSessions", "Bakri Id")},
+    {2027, 6, 16, -1, QT_TRANSLATE_NOOP("MarketSessions", "Muharram")},
+    {2027, 10, 29, -1, QT_TRANSLATE_NOOP("MarketSessions", "Diwali Laxmi Pujan")},
 };
-const int kMsIndiaYears[] = {2026};
+const int kMsIndiaYears[] = {2026, 2027};
 
 // HKEX 2026 (HKSAR gazette + HKEX half-day circular) and 2027 (gazette;
 // half days on the eves of Lunar New Year, Christmas and New Year are HKEX's
@@ -786,8 +1694,10 @@ const int kMsChinaYears[] = {2026, 2027};
 template <std::size_t N, std::size_t Y>
 void ms_add_fixed(MsCalendar& c, const MsFixedDay (&days)[N], const int (&years)[Y]) {
     for (const MsFixedDay& d : days) {
-        if (d.close_min < 0)
+        if (d.close_min == holiday_tables::kClosed)
             ms_add_closed(c, QDate(d.y, d.m, d.d), d.name);
+        else if (d.open_min >= 0)
+            ms_add_hours(c, QDate(d.y, d.m, d.d), d.open_min, std::max(d.close_min, -1), d.name);
         else
             ms_add_early_close(c, QDate(d.y, d.m, d.d), d.close_min, d.name);
     }
@@ -832,6 +1742,40 @@ MsCalendarMap ms_builtin_calendars() {
     ms_add_fixed(m[QStringLiteral("IN")], kMsIndia, kMsIndiaYears);
     ms_add_fixed(m[QStringLiteral("HK")], kMsHongKong, kMsHongKongYears);
     ms_add_fixed(m[QStringLiteral("CN")], kMsChina, kMsChinaYears);
+
+    MsCalendar& ca = m[QStringLiteral("TSX")];
+    MsCalendar& au = m[QStringLiteral("ASX")];
+    for (int y = 2016; y <= kMsRuleLastYear; ++y) {
+        ms_build_ca(ca, y);
+        ca.full_years.insert(y);
+        ms_build_au(au, y);
+        au.full_years.insert(y);
+    }
+    MsCalendar& br = m[QStringLiteral("B3")];
+    MsCalendar& es = m[QStringLiteral("BME")];
+    for (int y = 2022; y <= kMsRuleLastYear; ++y) {
+        ms_build_br(br, y);
+        br.full_years.insert(y);
+        ms_build_euronext(es, y, ms_hm(14, 0)); // Madrid keeps Euronext's days, half days end at 14:00
+        es.full_years.insert(y);
+    }
+    // Milan joined Euronext's calendar for 2027; the years after that are not published yet.
+    MsCalendar& it = m[QStringLiteral("MILAN")];
+    for (int y = 2016; y <= 2027; ++y) {
+        if (y <= 2026)
+            ms_build_it(it, y);
+        else
+            ms_build_euronext(it, y, ms_hm(14, 5));
+        it.full_years.insert(y);
+    }
+    ms_add_fixed(m[QStringLiteral("ISTANBUL")], holiday_tables::kIstanbul, holiday_tables::kYears);
+    ms_add_fixed(m[QStringLiteral("SGX")], holiday_tables::kSingapore, holiday_tables::kYears);
+    ms_add_fixed(m[QStringLiteral("KRX")], holiday_tables::kKorea, holiday_tables::kYears);
+    ms_add_fixed(m[QStringLiteral("TW")], holiday_tables::kTaiwan, holiday_tables::kYears);
+    ms_add_fixed(m[QStringLiteral("IDX")], holiday_tables::kIndonesia, holiday_tables::kYears);
+    ms_add_fixed(m[QStringLiteral("HOSE")], holiday_tables::kVietnam, holiday_tables::kYears);
+    ms_add_fixed(m[QStringLiteral("MYX")], holiday_tables::kMalaysia, holiday_tables::kYears);
+    ms_add_fixed(m[QStringLiteral("MOEX")], holiday_tables::kMoscow, holiday_tables::kYears);
     return m;
 }
 
@@ -1047,7 +1991,7 @@ const Venue* venue_for_symbol(const QString& symbol, const QString& exchange_hin
         return hinted;
     }
     // A bare symbol is a US listing — unless the caller named an exchange we do
-    // not model (MCX, ...): then it is unknown, not NYSE.
+    // not model (NCDEX, ...): then it is unknown, not NYSE.
     return hint.isEmpty() ? ms_venue_by_id("NYSE") : hinted;
 }
 
@@ -1111,6 +2055,32 @@ QDate trading_date(const Venue& venue, const QDateTime& utc) {
     return local.date();
 }
 
+namespace {
+
+/// Closing times that applied before the ones in kMsVenues, oldest first.
+struct MsEarlierClose {
+    const char* venue;
+    QDate before; ///< the first day it no longer applied
+    int close_min;
+};
+const std::array<MsEarlierClose, 4> kMsEarlierCloses{{
+    // The closing auction for shares brought 15:40 in August 2026; its review (SEBI, 15 October 2026) 15:45.
+    {"NFO", QDate(2026, 8, 3), ms_hm(15, 30)},
+    {"NFO", QDate(2026, 12, 7), ms_hm(15, 40)},
+    {"BFO", QDate(2026, 8, 3), ms_hm(15, 30)},
+    {"BFO", QDate(2026, 12, 7), ms_hm(15, 40)},
+}};
+
+} // namespace
+
+QDateTime contract_last_trade_utc(const Venue& venue, QDate expiry, bool on_index) {
+    const QDateTime close = session_close_utc(venue, expiry);
+    if (!close.isValid() || !on_index || expiry < QDate(2026, 12, 7) ||
+        (venue.id != QLatin1String("NFO") && venue.id != QLatin1String("BFO")))
+        return close;
+    return std::min(close, ms_local_to_utc(venue, expiry, ms_hm(15, 30)));
+}
+
 DaySchedule day_schedule(const Venue& v, QDate date) {
     DaySchedule s;
     s.date = date;
@@ -1123,6 +2093,13 @@ DaySchedule day_schedule(const Venue& v, QDate date) {
     int lunch_end = v.lunch_end_min;
     int close = v.close_min;
     int post = v.post_close_min;
+    for (const MsEarlierClose& c : kMsEarlierCloses) {
+        if (date < c.before && v.id == QLatin1String(c.venue)) {
+            post += c.close_min - close;
+            close = c.close_min;
+            break;
+        }
+    }
 
     if (v.alt_weekday != 0 && v.alt_weekday == date.dayOfWeek()) {
         if (v.alt_close_min >= 0) {

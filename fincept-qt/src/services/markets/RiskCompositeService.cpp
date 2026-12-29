@@ -108,7 +108,8 @@ QString RiskCompositeService::methodology() {
                   "• Risk FX — 20-day return of AUD/JPY\n"
                   "• Copper / gold — 20-day return of the copper-to-gold ratio\n"
                   "Score = 50 + 25 × average z (0 = deep risk-off, 100 = strong risk-on), from daily closes. "
-                  "No score is shown unless all five inputs are available.");
+                  "No score is shown unless all five inputs are available. Shares, volatility and credit are "
+                  "those of the US: there is no such score for other markets yet.");
 }
 
 void RiskCompositeService::attach(QObject* consumer) {

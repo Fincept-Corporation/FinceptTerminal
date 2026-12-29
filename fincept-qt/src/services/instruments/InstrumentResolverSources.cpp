@@ -2,13 +2,16 @@
 // services: the resolver's remote sources (backend /symbols/search with the
 // /market/search fallback through HttpClient — BackendSymbolSearch,
 // Yahoo search / validation through the yfinance Python command), its recent-pick
-// store (AppConfig, per profile), the user's home country (market region), and the
-// production InstrumentSync. Registered for InstrumentResolver::instance() at static
+// store (AppConfig, per profile), the user's home country (market region) with the
+// lists of its exchanges (ExchangeListings) next to the index, and the production
+// InstrumentSync. Registered for InstrumentResolver::instance() at static
 // initialisation. File-scope names carry an isrs_ / kIsrs prefix (unity builds).
 
+#include "auth/AuthManager.h"
 #include "core/config/AppConfig.h"
 #include "core/config/ProfileManager.h"
 #include "core/instrument/SymbolInput.h"
+#include "core/instrument/VenueSymbols.h"
 #include "core/market/MarketProfile.h"
 #include "network/http/HttpClient.h"
 #include "python/PythonRunner.h"
@@ -16,6 +19,8 @@
 #include "services/instruments/InstrumentIndex.h"
 #include "services/instruments/InstrumentResolver.h"
 #include "services/instruments/InstrumentSync.h"
+#include "services/markets/ExchangeListings.h"
+#include "services/markets/HanSimplified.h"
 
 #include <QCoreApplication>
 #include <QJsonArray>
@@ -23,6 +28,7 @@
 #include <QUrl>
 
 #include <algorithm>
+#include <utility>
 
 namespace fincept::services {
 
@@ -51,11 +57,26 @@ bool isrs_python_unreachable(const QJsonObject& obj) {
            code == QLatin1String("unknown") || code == QLatin1String("timeout");
 }
 
-/// The user's home country (market region); empty for the euro area or none.
+/// The user's home country (ISO-2), also when it has no market profile; empty when unknown.
 QString isrs_home_country() {
-    const auto& profile = core::market::MarketProfileStore::instance().current();
-    const QString first = profile.countries.value(0).trimmed().toUpper();
-    return first == QLatin1String("EU") ? QString() : first; // the euro area is not one country
+    return core::market::MarketProfileStore::instance().home_country();
+}
+
+/// A share or fund of the user's country as its exchange lists it. The aliases let the ranking find
+/// the local name, and names in simplified characters or with letters it keeps apart (ı, đ).
+ci::RankedInstrument isrs_listed(const ExchangeListing& l) {
+    ci::RankedInstrument r;
+    r.instrument = ci::instrument_skeleton(l.symbol);
+    r.instrument.name = l.name.isEmpty() ? l.name_local : l.name;
+    r.instrument.isin = l.isin;
+    if (l.kind == QLatin1String("fund"))
+        r.instrument.asset_class = ci::AssetClass::Etf;
+    if (!l.name_local.isEmpty())
+        r.instrument.aliases.append(l.name_local);
+    for (const QString& name : {l.name, l.name_local})
+        if (const QString folded = fold_listing_name(name); folded != ci::normalize_name(name))
+            r.instrument.aliases.append(folded);
+    return r;
 }
 
 /// The session's backend search source (/symbols/search, else /market/search) over HttpClient.
@@ -86,6 +107,18 @@ BackendSymbolSearch& isrs_backend() {
 ResolverSources isrs_production_sources() {
     ResolverSources s = index_resolver_sources();
 
+    s.local_search = [index = std::move(s.local_search)](const ResolverSources::LocalQuery& q, QObject* context,
+                                                         ResolverSources::LocalSearchDone done) {
+        return index(q, context,
+                     [text = q.parsed.cleaned, limit = q.limit,
+                      done = std::move(done)](const QVector<ci::RankedInstrument>& hits, const QString& error) {
+                         QVector<ci::RankedInstrument> all = hits;
+                         for (const ListingHit& hit : ExchangeListings::instance().search(text, limit))
+                             all.push_back(isrs_listed(hit.listing));
+                         done(all, error);
+                     });
+    };
+
     s.backend_search = [](const QString& query, int limit, QObject* context, ResolverSources::RemoteDone done) {
         isrs_backend().search(query, limit, context, std::move(done));
     };
@@ -94,9 +127,10 @@ ResolverSources isrs_production_sources() {
         QPointer<QObject> ctx(context);
         const QString upper = query.trimmed().toUpper();
         const QString isin = ci::is_valid_isin(upper) ? upper : QString();
+        const QString asked = han_simplified(query); // Chinese names are kept in simplified characters there
         python::PythonRunner::instance().run(
-            QStringLiteral("yfinance_data.py"), {QStringLiteral("search"), query, QString::number(limit)},
-            [ctx, isin, done = std::move(done)](python::PythonResult r) {
+            QStringLiteral("yfinance_data.py"), {QStringLiteral("search"), asked, QString::number(limit)},
+            [ctx, isin, query, asked, done = std::move(done)](python::PythonResult r) {
                 if (!ctx)
                     return;
                 const QJsonObject obj = isrs_python_json(r);
@@ -104,6 +138,9 @@ ResolverSources isrs_production_sources() {
                 if (obj.contains(QStringLiteral("results")) && !obj.contains(QStringLiteral("error"))) {
                     rep.ok = true;
                     rep.rows = instruments_from_yahoo_search(obj, isin);
+                    if (asked != query)
+                        for (ci::Instrument& row : rep.rows) // the ranking compares with what was typed
+                            row.aliases.append(QString(row.name).replace(asked, query));
                 } else {
                     rep.unreachable = isrs_python_unreachable(obj);
                     rep.ok = !rep.unreachable; // the search ran and matched nothing
@@ -217,6 +254,16 @@ InstrumentSync& InstrumentSync::instance() {
         auto* sync = new InstrumentSync(std::move(ops));
         if (QCoreApplication* app = QCoreApplication::instance(); app && sync->thread() != app->thread())
             sync->moveToThread(app->thread());
+        // Only from signed out to signed in: a profile refresh emits this too, and must
+        // not ask again a backend that refuses the account.
+        auto& account = auth::AuthManager::instance();
+        QObject::connect(&account, &auth::AuthManager::auth_state_changed, sync,
+                         [sync, before = account.is_authenticated()]() mutable {
+                             const bool now = auth::AuthManager::instance().is_authenticated();
+                             if (now && !before)
+                                 sync->signed_in();
+                             before = now;
+                         });
         return sync;
     }();
     return *s;

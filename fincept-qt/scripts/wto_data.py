@@ -190,7 +190,7 @@ class WTODataWrapper:
             params['page'] = page
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(trust_env=True) as session:
                 result = await self.fetch_data(session, f"{self.qr_url}/members", params)
                 return {
                     "success": True,
@@ -212,7 +212,7 @@ class WTODataWrapper:
             params['page'] = page
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(trust_env=True) as session:
                 result = await self.fetch_data(session, f"{self.qr_url}/products", params)
                 return {
                     "success": True,
@@ -234,7 +234,7 @@ class WTODataWrapper:
             params['page'] = page
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(trust_env=True) as session:
                 result = await self.fetch_data(session, f"{self.qr_url}/notifications", params)
                 return {
                     "success": True,
@@ -248,7 +248,7 @@ class WTODataWrapper:
     async def get_qr_details(self, qr_id: int) -> Dict:
         """Get QR details by ID"""
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(trust_env=True) as session:
                 result = await self.fetch_data(session, f"{self.qr_url}/qrs/{qr_id}")
                 return {
                     "success": True,
@@ -278,7 +278,7 @@ class WTODataWrapper:
             params['page'] = page
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(trust_env=True) as session:
                 result = await self.fetch_data(session, f"{self.qr_url}/qrs", params)
                 return {
                     "success": True,
@@ -292,7 +292,7 @@ class WTODataWrapper:
     async def get_qr_hs_versions(self) -> Dict:
         """Get QR HS versions"""
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(trust_env=True) as session:
                 result = await self.fetch_data(session, f"{self.qr_url}/hs-versions")
                 return {
                     "success": True,
@@ -310,7 +310,7 @@ class WTODataWrapper:
         params = {'language': str(language)}
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(trust_env=True) as session:
                 result = await self.fetch_data(session, f"{self.eping_url}/members", params)
                 return {
                     "success": True,
@@ -351,7 +351,7 @@ class WTODataWrapper:
             params['pageSize'] = page_size
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(trust_env=True) as session:
                 result = await self.fetch_data(session, f"{self.eping_url}/notifications/search", params)
                 return {
                     "success": True,
@@ -369,7 +369,7 @@ class WTODataWrapper:
         params = {'lang': str(language)}
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(trust_env=True) as session:
                 result = await self.fetch_data(session, f"{self.timeseries_url}/topics", params)
                 return {
                     "success": True,
@@ -399,7 +399,7 @@ class WTODataWrapper:
             params['frq'] = frequency
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(trust_env=True) as session:
                 result = await self.fetch_data(session, f"{self.timeseries_url}/indicators", params)
                 return {
                     "success": True,
@@ -434,7 +434,7 @@ class WTODataWrapper:
                 'lang': str(language),
                 'meta': str(include_metadata).lower()
             }
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(trust_env=True) as session:
                 result = await self.fetch_data(session, f"{self.timeseries_url}/data", params)
                 return {
                     "success": True,
@@ -458,7 +458,7 @@ class WTODataWrapper:
                 'pc': products,
                 'spc': str(include_sub_products).lower()
             }
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(trust_env=True) as session:
                 result = await self.fetch_data(session, f"{self.timeseries_url}/data_count", params)
                 return {
                     "success": True,
@@ -484,7 +484,7 @@ class WTODataWrapper:
             params['gp'] = groups
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(trust_env=True) as session:
                 result = await self.fetch_data(session, f"{self.timeseries_url}/reporters", params)
                 return {
                     "success": True,
@@ -510,7 +510,7 @@ class WTODataWrapper:
             params['gp'] = groups
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(trust_env=True) as session:
                 result = await self.fetch_data(session, f"{self.timeseries_url}/partners", params)
                 return {
                     "success": True,
@@ -530,7 +530,7 @@ class WTODataWrapper:
             params['countries[]'] = countries
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(trust_env=True) as session:
                 result = await self.fetch_data(session, f"{self.tfad_url}/transparency/procedures_contacts_single_window", params)
                 return {
                     "success": True,
@@ -691,10 +691,13 @@ class WTODataWrapper:
             return {"success": False, "error": str(e)}
 
     async def get_trade_statistics_analysis(self, indicator: str = "TP_A_0010",
-                                           reporter: str = "US", years: str = "2020-2023") -> Dict:
-        """Get trade statistics analysis"""
+                                           reporter: str = "US", years: Optional[str] = None) -> Dict:
+        """Get trade statistics analysis (without years: the last five complete ones)"""
         try:
             results = {}
+            if not years:
+                this_year = datetime.now().year
+                years = f"{this_year - 5}-{this_year - 1}"
 
             # Get data for specified indicator and period
             trade_data = await self.get_timeseries_data(
@@ -976,7 +979,7 @@ def main():
             result = asyncio.run(wrapper.get_trade_statistics_analysis(
                 args.get("indicator", "TP_A_0010"),
                 args.get("reporter", "US"),
-                args.get("years", "2020-2023")
+                args.get("years")
             ))
 
         elif command == "comprehensive_analysis":

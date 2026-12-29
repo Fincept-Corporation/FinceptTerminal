@@ -377,6 +377,17 @@ def test_walk_forward_reoptimises_every_window():
     assert len(d['oosEquity']) == w1['testBars'] + w2['testBars']
 
 
+def test_the_engines_own_test_programs_are_not_listed():
+    data = call('get_strategies', {'includeUnsupported': True})['data']
+    names = {r['name'] for c in data['strategies'].values() for r in c}
+    assert not [n for n in names if 'Regression' in n
+                and n not in ('RegressionChannelAlgorithm', 'ScikitLearnLinearRegressionAlgorithm')]
+    assert 'OrderTicketAssignmentDemoAlgorithm' not in names
+    # Strategies, and none of them waits for scipy.
+    assert {'RegressionChannelAlgorithm', 'RiskParityPortfolioAlgorithm', 'MeanVarianceOptimizationFrameworkAlgorithm',
+            'GasAndCrudeOilEnergyCorrelationAlpha'} <= names
+
+
 def test_catalogue_rows_counts_and_capabilities():
     data = call('get_strategies', {'includeUnsupported': True})['data']
     rows = [r for c in data['strategies'].values() for r in c]
@@ -409,6 +420,32 @@ def test_data_and_input_errors():
     assert e1['errorCode'] == 'INPUT'
     e2 = call('run_backtest', req(BH, symbols=('QQQ',), start='2019-01-01', end='2019-03-01'))
     assert e2['errorCode'] == 'INPUT' and 'Enter SPY as the symbol' in e2['error']
+
+
+def test_missing_library_has_its_own_code(monkeypatch):
+    """A strategy importing a library that is not installed: MISSING_PACKAGE (the host then says where to install
+    it), not ENGINE."""
+    import fe_engine as E
+    msg = "The strategy's code raised ModuleNotFoundError: No module named 'scipy' (X.py line 1, in initialize())"
+    monkeypatch.setattr(E.runner(), 'execute_strategy', lambda *a, **k: {'success': False, 'error': msg})
+    r = call('run_backtest', req(BH))
+    assert r['errorCode'] == 'MISSING_PACKAGE' and r['error'] == msg
+
+
+def test_eta_leaves_out_a_bar_that_downloaded(monkeypatch):
+    import datetime
+    import fe_engine as E
+    clock = [1000.0]
+    monkeypatch.setattr(E.time, 'monotonic', lambda: clock[0])
+    on_bar, st = E._run_progress({})
+    day = datetime.date(2024, 1, 2)
+    on_bar(0, 750, day, False)
+    clock[0] += 400.0                    # bar 2 downloads a stock universe
+    on_bar(1, 750, day, False)
+    for i in range(2, 52):
+        clock[0] += 0.1
+        on_bar(i, 750, day, False)
+    assert st['p'].eta() == pytest.approx(5.0 / 52 * 698, rel=1e-6)      # 5 s for the 50 bars, not 405 s
 
 
 def _provider(cmd, payload, env_extra=None):

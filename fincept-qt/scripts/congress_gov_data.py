@@ -306,6 +306,8 @@ class CongressGovWrapper:
             limit = 250  # Max per request
             offset = 0
             total_fetched = 0
+            matching = None  # how many the API says there are
+            stopped = None
 
             while True:
                 # Build URL for pagination
@@ -330,6 +332,7 @@ class CongressGovWrapper:
                 if "error" in result:
                     if total_fetched == 0:
                         return CongressGovError.from_result('congress_bills', result).to_dict()
+                    stopped = str(result["error"])
                     break
 
                 data = result.get('data', {})
@@ -361,21 +364,27 @@ class CongressGovWrapper:
                 # Check if we have all bills
                 pagination = data.get('pagination', {})
                 count = pagination.get('count', 0)
+                matching = count or matching
 
                 if total_fetched >= count or len(bills) < limit:
                     break
 
                 offset += limit
 
-            return {
+            answer = {
                 "success": True,
                 "endpoint": "congress_bills",
                 "congress": congress,
                 "bill_type": bill_type,
-                "total_bills": len(all_bills),
+                "total_bills": max(matching or 0, len(all_bills)),
+                "returned_bills": len(all_bills),
                 "bills": all_bills,
                 "timestamp": int(datetime.now().timestamp())
             }
+            if stopped:
+                answer["note"] = (f"Only the {len(all_bills)} most recently updated bills: "
+                                  f"reading the rest failed ({stopped})")
+            return answer
 
         except Exception as e:
             return CongressGovError('congress_bills', str(e)).to_dict()
@@ -787,13 +796,13 @@ class CongressGovWrapper:
                             first_failure = bills_result
                         result["bill_types"][bill_type] = {
                             "error": bills_result.get("error", "Unknown error"),
-                            "count": 0
+                            "count": None  # not known, which is not the same as no bills
                         }
 
                 except Exception as e:
                     result["bill_types"][bill_type] = {
                         "error": str(e),
-                        "count": 0
+                        "count": None
                     }
 
             # Every type failed: that is an error (bad key, outage), not eight counts of 0.
@@ -804,6 +813,9 @@ class CongressGovWrapper:
                 return CongressGovError('bill_summary', per_type[0].get("error", "Unknown error")).to_dict()
 
             result["total_bills"] = total_bills
+            missing = [t for t, v in result["bill_types"].items() if "error" in v]
+            if missing:
+                result["note"] = "No answer for " + ", ".join(missing) + ": the total does not include them."
             return result
 
         except Exception as e:

@@ -2,6 +2,7 @@
 // ArenaStore — all SQLite access for the Alpha Arena rewrite (arena_* tables).
 
 #include "core/result/Result.h"
+#include "services/alpha_arena/ArenaEvidence.h"
 #include "services/alpha_arena/ArenaTypes.h"
 #include "storage/repositories/BaseRepository.h"
 
@@ -14,6 +15,13 @@ struct HitlPendingRow {
     int round_seq = 0;
     double size_usd = 0, leverage = 1;
     qint64 ts = 0;
+};
+
+/// What an agent's filled orders add up to, USD.
+struct OrderTotals {
+    double fees = 0;
+    double traded = 0;
+    int orders = 0;
 };
 
 class ArenaStore : public BaseRepository<CompetitionRow> {
@@ -40,6 +48,12 @@ class ArenaStore : public BaseRepository<CompetitionRow> {
     Result<void> insert_round(const QString& competition_id, int seq, qint64 started_at, const QString& snapshot_json);
     Result<void> complete_round(const QString& competition_id, int seq, qint64 completed_at, const QString& status);
     Result<int> last_round_seq(const QString& competition_id);
+    /// Mid price per coin of the newest stored round; empty before the first one.
+    Result<QHash<QString, double>> last_round_mids(const QString& competition_id);
+    /// The stored market of every round after `after_seq`, oldest first.
+    Result<QVector<RoundMarket>> round_markets(const QString& competition_id, int after_seq);
+    /// agent_id → fees and order values, without the rejected orders.
+    Result<QHash<QString, OrderTotals>> order_totals(const QString& competition_id);
     Result<QString> insert_decision(DecisionRow d); // fills id+ts, returns id
     Result<QVector<DecisionRow>> recent_decisions(const QString& competition_id, const QString& agent_id, int limit);
     /// Newest decisions across all agents (for the MODEL CHAT feed). agent_id empty = all.

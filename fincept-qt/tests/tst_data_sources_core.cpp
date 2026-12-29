@@ -256,6 +256,51 @@ class TestDataSourcesCore : public QObject {
         QCOMPARE(error_from_http_status(503, "x").code, ErrorCode::UpstreamDown);
         QCOMPARE(error_code_from_name(error_code_name(ErrorCode::NotSupported)), ErrorCode::NotSupported);
     }
+    void library_errors_in_plain_words() {
+        const auto said = [](const char* text) {
+            const SourceError e = explain_library_error(QString::fromUtf8(text));
+            return error_code_name(e.code) + "|" + e.message;
+        };
+        // requests: the host instead of the URL; what the source itself adds is kept.
+        QCOMPARE(
+            said("404 Client Error: Not Found - Brak danych for url: https://api.nbp.pl/api/rates/a/abc/?format=json"),
+            "no_data|api.nbp.pl: not found (HTTP 404) - check the symbol / parameters: Brak danych");
+        QCOMPARE(said("Request failed: 503 Server Error:  for url: https://x.io/a?api_key=***"),
+                 "upstream_down|x.io is down or overloaded (HTTP 503) - try again later");
+        QCOMPARE(said("HTTP 400: 400 Client Error: Bad Request"), "bad_args|The data source returned HTTP 400");
+        QCOMPARE(said("HTTP 429"),
+                 "rate_limited|The data source is rate-limiting requests (HTTP 429) - wait a minute and "
+                 "try again");
+        // A lead-in that says what failed stays.
+        QCOMPARE(said("GDP: 403 Client Error: Forbidden for url: https://x.io/gdp"),
+                 "upstream_down|GDP: x.io refused access (HTTP 403) - it may block this network; try again later");
+        QCOMPARE(said("HTTP Error 500: <html>Oops</html>"),
+                 "upstream_down|The data source is down or overloaded (HTTP 500) - try again later");
+        QCOMPARE(said("HTTPSConnectionPool(host='x.io', port=443): Read timed out. (read timeout=30)"),
+                 "upstream_down|x.io did not answer in time - it may be down or overloaded; try again later");
+        QCOMPARE(
+            said("Network error: HTTPSConnectionPool(host='x.io', port=443): Max retries exceeded with url: /a (Caused "
+                 "by NameResolutionError(\"Failed to resolve 'x.io' ([Errno 11001] getaddrinfo failed)\"))"),
+            "upstream_down|Could not connect to x.io - check the internet connection or try again later");
+        QCOMPARE(
+            said(
+                "HTTPSConnectionPool(host='x.io', port=443): Max retries exceeded with url: / (Caused by "
+                "SSLError(SSLCertVerificationError(1, '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed')))"),
+            "upstream_down|Could not connect to x.io: its certificate was not accepted - try again later or from "
+            "another network");
+        QCOMPARE(said("('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))"),
+                 "upstream_down|The data source closed the connection before it had answered - try again later");
+        QCOMPARE(
+            said("<urlopen error [Errno 11001] getaddrinfo failed>"),
+            "upstream_down|Could not connect to the data source - check the internet connection or try again later");
+        QCOMPARE(said("JSON decode error: Expecting value: line 1 column 1 (char 0)"),
+                 "upstream_down|The data source sent an answer that is not JSON - it may be down; try again later");
+        // The user's own input, and what a script says itself.
+        QCOMPARE(said("Invalid JSON payload: Expecting value: line 1 column 1 (char 0)"), "|");
+        QCOMPARE(said("The ECB is down or overloaded (HTTP 503) - try again later"), "|");
+        QCOMPARE(said("No observations for 404"), "|");
+        QCOMPARE(said(""), "|");
+    }
     void redaction() {
         const QString s = redact_secrets("GET https://u:p4ss@h.io/a?api_key=SECRET123&x=1 Authorization: Bearer abcdef123456 "
                                          "and the raw SECRET123",

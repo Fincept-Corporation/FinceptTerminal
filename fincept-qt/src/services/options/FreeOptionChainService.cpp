@@ -4,6 +4,7 @@
 #include "core/logging/Logger.h"
 #include "python/PythonRunner.h"
 #include "services/options/CurveDataService.h"
+#include "services/options/ExchangeOptionsService.h"
 
 #include <QDir>
 #include <QFile>
@@ -20,10 +21,11 @@ namespace {
 
 constexpr int kFreshSeconds = 5 * 60;
 constexpr int kKeepSymbols = 6;
-constexpr int kTimeoutMs = 90 * 1000;
+constexpr int kFreeChainTimeoutMs = 90 * 1000;
 constexpr qint64 kMaxOutputBytes = 64LL * 1024 * 1024;
 constexpr double kFallbackRate = 0.04; ///< used only when no Treasury curve was ever loaded
 const char* const kChainScript = "derivatives/deriv_market.py";
+const char* const kFocsExchangeScript = "derivatives/exchange_options.py";
 
 QThreadPool* focs_pool() {
     static QThreadPool* pool = [] {
@@ -44,8 +46,11 @@ QString focs_path(const QString& key) {
 /// Parse + analyse off the GUI thread.
 std::shared_ptr<market::FreeChain> focs_build(const QByteArray& bytes, const rates::ZeroCurve& curve) {
     auto c = std::make_shared<market::FreeChain>(market::parse_free_chain(bytes));
-    if (c->ok())
-        market::analyse_chain(*c, curve, kFallbackRate);
+    if (!c->ok())
+        return c;
+    if (c->foreign())
+        exchange::set_clock(*c);
+    market::analyse_chain(*c, curve, kFallbackRate);
     return c;
 }
 
@@ -129,7 +134,7 @@ quint64 FreeOptionChainService::fetch(const QString& symbol, const QString& sour
         QMetaObject::invokeMethod(this, [this, id, r]() { deliver(id, r, true); }, Qt::QueuedConnection);
         return id;
     }
-    const rates::ZeroCurve curve = CurveDataService::instance().zero_curve_now();
+    rates::ZeroCurve curve = CurveDataService::instance().zero_curve_now();
     if (hit == memory_.constEnd()) {
         // Nothing in memory: the saved copy first (read and analysed off the GUI thread).
         const QString path = focs_path(key);
@@ -155,25 +160,29 @@ quint64 FreeOptionChainService::fetch(const QString& symbol, const QString& sour
                 Qt::QueuedConnection);
         });
     }
-    run_script(id, symbol, source);
+    run_script(id, symbol, source, ExchangeOptionsService::instance().country_of(symbol));
     return id;
 }
 
-void FreeOptionChainService::run_script(quint64 id, const QString& symbol, const QString& source) {
+void FreeOptionChainService::run_script(quint64 id, const QString& symbol, const QString& source,
+                                        const QString& country) {
     const auto it = pending_.find(id);
     if (it == pending_.end())
         return;
     python::PythonRunner::RunOptions opts;
-    opts.timeout_ms = kTimeoutMs;
+    opts.timeout_ms = kFreeChainTimeoutMs;
     opts.cancel_token = it->cancel;
     opts.max_output_bytes = kMaxOutputBytes;
     const QString key = key_of(symbol);
     const QString src = source.isEmpty() ? QStringLiteral("auto") : source;
-    QStringList args = {QStringLiteral("chain"), symbol.trimmed(), QStringLiteral("--source"), src,
-                        QStringLiteral("--max-expiries"), QStringLiteral("12")};
-    LOG_INFO("Derivatives", QStringLiteral("Fetching delayed option chain %1 (%2)").arg(key, src));
+    QStringList args = {QStringLiteral("chain"), symbol.trimmed()};
+    if (country.isEmpty())
+        args << QStringLiteral("--source") << src << QStringLiteral("--max-expiries") << QStringLiteral("12");
+    LOG_INFO("Derivatives",
+             QStringLiteral("Fetching delayed option chain %1 (%2)").arg(key, country.isEmpty() ? src : country));
     python::PythonRunner::instance().run_with_options(
-        QString::fromLatin1(kChainScript), args, opts, [this, id, key](python::PythonResult res) {
+        QString::fromLatin1(country.isEmpty() ? kChainScript : kFocsExchangeScript), args, opts,
+        [this, id, key](python::PythonResult res) {
             if (!pending_.contains(id))
                 return;
             if (!res.success) {
@@ -187,8 +196,8 @@ void FreeOptionChainService::run_script(quint64 id, const QString& symbol, const
                 return;
             }
             const QString out = res.output;
-            const rates::ZeroCurve curve = CurveDataService::instance().zero_curve_now();
-            (void)QtConcurrent::run(focs_pool(), [this, id, key, out, curve]() {
+            rates::ZeroCurve curve = CurveDataService::instance().zero_curve_now();
+            (void)QtConcurrent::run(focs_pool(), [this, id, key, out, curve = std::move(curve)]() {
                 const QByteArray bytes = out.toUtf8();
                 auto c = focs_build(bytes, curve);
                 if (c->ok()) {

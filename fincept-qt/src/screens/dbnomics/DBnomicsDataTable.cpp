@@ -203,21 +203,27 @@ void DBnomicsDataTable::set_data(const QVector<services::DbnDataPoint>& series) 
         total_periods = static_cast<int>(distinct.size());
     }
     total_periods = std::max(total_periods, shown_periods);
+    const QStringList units = services::dbn_units(series);
     // Be explicit that the table is truncated, and say what the numbers are (unit / frequency /
     // seasonal adjustment as DBnomics reports them for the series).
     if (header_label_) {
         QString text = total_periods > shown_periods
                            ? tr("OBSERVATION DATA — LATEST %1 OF %2 PERIODS").arg(shown_periods).arg(total_periods)
                            : tr("OBSERVATION DATA — %1 PERIODS").arg(total_periods);
+        QStringList facts;
         if (series.size() == 1) {
             const auto& dp = series.first();
-            QStringList facts;
             for (const QString& f : {dp.unit, dp.frequency, dp.seasonal})
                 if (!f.isEmpty())
                     facts << f;
-            if (!facts.isEmpty())
-                text += QStringLiteral("  ·  ") + facts.join(QStringLiteral(" · ")).toUpper();
+        } else if (units.size() == 1) {
+            facts << units.first();
+        } else {
+            facts << tr("units differ, see the column headers");
         }
+        facts.removeAll(QString());
+        if (!facts.isEmpty())
+            text += QStringLiteral("  ·  ") + facts.join(QStringLiteral(" · ")).toUpper();
         header_label_->setText(text);
         header_label_->setToolTip(text);
     }
@@ -235,6 +241,9 @@ void DBnomicsDataTable::set_data(const QVector<services::DbnDataPoint>& series) 
         QString short_name = dp.series_name;
         if (short_name.length() > 20)
             short_name = short_name.left(17) + "...";
+        // Percent next to dollars: each column says what it holds.
+        if (units.size() > 1)
+            short_name += QLatin1Char('\n') + (dp.unit.isEmpty() ? tr("unit not stated") : dp.unit.left(24));
         headers << short_name;
     }
     table_->setHorizontalHeaderLabels(headers);
@@ -244,7 +253,8 @@ void DBnomicsDataTable::set_data(const QVector<services::DbnDataPoint>& series) 
     for (int s = 0; s < series.size(); ++s) {
         if (auto* h = table_->horizontalHeaderItem(s + 1)) {
             h->setForeground(series[s].color);
-            h->setToolTip(series[s].series_name);
+            h->setToolTip(series[s].unit.isEmpty() ? series[s].series_name
+                                                   : series[s].series_name + QLatin1Char('\n') + series[s].unit);
         }
     }
 
@@ -302,14 +312,22 @@ void DBnomicsDataTable::set_data(const QVector<services::DbnDataPoint>& series) 
                 const bool up = moved && v > prev;
                 if (moved)
                     txt += up ? QStringLiteral(" ▲") : QStringLiteral(" ▼");
+                const QDate& ahead = series[s].projected_from;
+                const bool projected = ahead.isValid() && series_obs[at].start >= ahead;
+                if (projected)
+                    txt += QLatin1Char(' ') + tr("proj.");
                 cell = new QTableWidgetItem(txt);
+                QStringList tips;
+                if (projected)
+                    tips << tr("A projection of the source, not a reported figure");
                 if (moved) {
                     cell->setForeground(up ? up_color : down_color);
-                    cell->setToolTip(tr("Change vs previous observation: %1")
-                                         .arg(ui::formatting::signed_number(v - prev, a >= 100.0 ? 2 : 4)));
+                    tips << tr("Change vs previous observation: %1")
+                                .arg(ui::formatting::signed_number(v - prev, a >= 100.0 ? 2 : 4));
                 } else {
                     cell->setForeground(flat_color);
                 }
+                cell->setToolTip(tips.join(QLatin1Char('\n')));
             } else {
                 cell = new QTableWidgetItem(ui::formatting::placeholder());
                 cell->setForeground(QColor(ui::colors::TEXT_TERTIARY()));

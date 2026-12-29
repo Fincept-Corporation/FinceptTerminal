@@ -60,8 +60,19 @@ const QHash<QString, QHash<QString, MaUnit>>& ma_unit_exceptions() {
         {QStringLiteral("lbo_model"), kLbo},
         {QStringLiteral("lbo_sensitivity"), kLbo},
         {QStringLiteral("precedent_txns"), {{QStringLiteral("target_valuation.valuations"), MaUnit::Money}}},
+        {QStringLiteral("trading_comps"),
+         {{QStringLiteral("target_valuation.valuations"), MaUnit::Money},
+          {QStringLiteral("P/B"), MaUnit::Multiple},
+          {QStringLiteral("P/S"), MaUnit::Multiple},
+          {QStringLiteral("target_valuation.multiples_used.price_book"), MaUnit::Multiple},
+          {QStringLiteral("target_valuation.multiples_used.price_sales"), MaUnit::Multiple},
+          {QStringLiteral("summary_statistics.detailed_stats.price_book"), MaUnit::Multiple},
+          {QStringLiteral("summary_statistics.detailed_stats.price_sales"), MaUnit::Multiple},
+          {QStringLiteral("pb_count"), MaUnit::Integer},
+          {QStringLiteral("ps_count"), MaUnit::Integer}}},
         {QStringLiteral("pro_forma"),
          {{QStringLiteral("revenue_growth"), MaUnit::Fraction},
+          {QStringLiteral("pro_forma_shares"), MaUnit::Plain},
           {QStringLiteral("sg_a"), MaUnit::Money},
           {QStringLiteral("r_d"), MaUnit::Money},
           {QStringLiteral("standalone_vs_proforma.standalone_combined"), MaUnit::Money},
@@ -87,8 +98,12 @@ const QHash<QString, QHash<QString, MaUnit>>& ma_unit_exceptions() {
           {QStringLiteral("p95"), MaUnit::Money}}},
         // The deal comparator works in $M as entered ("68700"): plain numbers, no symbol.
         {QStringLiteral("compare_deals"),
-         {{QStringLiteral("deal_value"), MaUnit::Plain}, {QStringLiteral("avg_deal_value"), MaUnit::Plain}}},
-        {QStringLiteral("rank_deals"), {{QStringLiteral("deal_value"), MaUnit::Plain}}},
+         {{QStringLiteral("deal_value"), MaUnit::Plain},
+          {QStringLiteral("avg_deal_value"), MaUnit::Plain},
+          {QStringLiteral("synergies"), MaUnit::Plain},
+          {QStringLiteral("total_synergies"), MaUnit::Plain}}},
+        {QStringLiteral("rank_deals"),
+         {{QStringLiteral("deal_value"), MaUnit::Plain}, {QStringLiteral("synergies"), MaUnit::Plain}}},
         {QStringLiteral("industry_deals"),
          {{QStringLiteral("total_value"), MaUnit::Plain}, {QStringLiteral("avg_deal_value"), MaUnit::Plain}}},
         {QStringLiteral("payment_structures"),
@@ -198,11 +213,16 @@ QStringList ma_kpi_paths(const QString& context, const QJsonObject& payload) {
         {"precedent_txns",
          {"target_valuation.valuations.blended_median", "target_valuation.valuations.ev_revenue_median",
           "target_valuation.valuations.ev_ebitda_median", "comp_count"}},
+        {"trading_comps",
+         {"target_valuation.valuations.blended_median", "target_valuation.valuations.ev_revenue_median",
+          "target_valuation.valuations.ev_ebitda_median", "comp_count"}},
         {"accretion_dilution",
          {"accretion_dilution.accretion_dilution_pct", "accretion_dilution.pro_forma_eps",
           "accretion_dilution.standalone_eps", "breakeven_synergies", "max_premium_eps_neutral_pct",
           "deal_overview.acquirer_ownership_pct"}},
-        {"pro_forma", {"pro_forma.revenue", "pro_forma.ebitda", "pro_forma.net_income", "pro_forma.eps", "year"}},
+        {"pro_forma",
+         {"pro_forma.revenue", "pro_forma.ebitda", "pro_forma.net_income", "pro_forma.eps",
+          "pro_forma.accretion_dilution_pct", "year"}},
         {"sources_uses", {"total_sources", "total_uses", "imbalance", "balanced", "funding_shortfall"}},
         {"synergy_dcf", {"total_synergy_value", "explicit_forecast_pv", "terminal_value_pv", "terminal_value_pct"}},
         {"payment_structure",
@@ -218,11 +238,11 @@ QStringList ma_kpi_paths(const QString& context, const QJsonObject& payload) {
         {"vc_method",
          {"post_money_valuation", "pre_money_valuation", "investor_ownership_pct", "investor_irr",
           "investor_return_multiple"}},
-        {"first_chicago", {"valuation", "expected_present_value", "discount_rate"}},
+        {"first_chicago", {"expected_present_value", "discount_rate"}},
         {"risk_factor", {"final_valuation", "base_valuation", "total_adjustment", "adjustment_pct"}},
         {"startup_comprehensive",
          {"recommendation.suggested_valuation", "valuation_summary.min", "valuation_summary.median",
-          "valuation_summary.max", "recommendation.confidence"}},
+          "valuation_summary.max", "valuation_summary.high_low_multiple"}},
         // The range check (formerly "fairness opinion"; the context id is kept so saved inputs survive).
         {"fairness_opinion",
          {"offer_price", "weighted_valuation_range.low", "weighted_valuation_range.high", "position_in_range",
@@ -262,7 +282,9 @@ fincept::ui::result::Options ma_result_options(const QString& context, const QJs
                                                const QString& intrinsic) {
     fincept::ui::result::Options o;
     o.unit_for = [context](const QString& path, const QString& key, double v) { return ma_unit(context, path, key, v); };
-    o.money_format = [intrinsic](double v) { return ma_money_text(v, intrinsic); };
+    // Trading comps say in which currency the target was valued: its own when no rate to the display one was known.
+    const QString ccy = intrinsic.isEmpty() ? payload.value(QStringLiteral("currency")).toString() : intrinsic;
+    o.money_format = [ccy](double v) { return ma_money_text(v, ccy); };
     // samples: drawn as the Monte Carlo histogram; missing_inputs / needs_data: handled by the panel.
     o.hidden = {QStringLiteral("success"), QStringLiteral("command"), QStringLiteral("samples"),
                 QStringLiteral("missing_inputs"), QStringLiteral("needs_data")};
@@ -273,6 +295,13 @@ fincept::ui::result::Options ma_result_options(const QString& context, const QJs
     o.matrix_axes.insert(QStringLiteral("moic_matrix"),
                          {QStringLiteral("entry_multiple_range"), QStringLiteral("exit_multiple_range")});
     o.x_keys << QStringLiteral("acquirer_price"); // collar scenarios
+    // The ranking chart draws the figure the deals are ranked by. Results remembered from before the script named
+    // it carry only the criterion, whose name is the figure's (except "premium").
+    QString rank_figure = payload.value(QStringLiteral("ranking_figure")).toString();
+    if (rank_figure.isEmpty())
+        rank_figure = payload.value(QStringLiteral("ranking_criteria")).toString();
+    if (rank_figure.isEmpty() || rank_figure == QLatin1String("premium"))
+        rank_figure = QStringLiteral("premium_1day");
     o.bar_columns = {{QStringLiteral("factor_assessments"),
                       context == QLatin1String("scorecard") ? QStringLiteral("weight") : QStringLiteral("value")},
                      {QStringLiteral("risk_assessments"), QStringLiteral("adjustment")},
@@ -281,7 +310,7 @@ fincept::ui::result::Options ma_result_options(const QString& context, const QJs
                      {QStringLiteral("premiums"), QStringLiteral("premium_pct")},
                      {QStringLiteral("by_industry"), QStringLiteral("avg_premium")},
                      {QStringLiteral("stats_by_type"), QStringLiteral("avg_premium")},
-                     {QStringLiteral("rankings"), QStringLiteral("premium_1day")}};
+                     {QStringLiteral("rankings"), rank_figure}};
     // The sensitivity grid is the answer; the full base-case model stays one click away.
     o.collapsed_paths.insert(QStringLiteral("base_case"));
     if (context == QLatin1String("contribution")) {
@@ -302,6 +331,14 @@ fincept::ui::result::Options ma_result_options(const QString& context, const QJs
         o.hidden.insert(QStringLiteral("kind"));          // EPS bridge step type (the chart shows it)
     } else if (context == QLatin1String("football_field")) {
         o.consumed.insert(QStringLiteral("markers"));
+    } else if (context == QLatin1String("rank_deals")) {
+        // The grid's deals have no id; synergy_value repeats synergies under its older name.
+        for (const char* k : {"deal_id", "synergy_value", "ranking_figure"})
+            o.hidden.insert(QString::fromLatin1(k));
+    } else if (context == QLatin1String("lbo_model")) {
+        // Exit EBITDA (rows) x exit multiple (columns): named, because a square grid cannot be matched by size.
+        o.matrix_axes.insert(QStringLiteral("matrix"),
+                             {QStringLiteral("ebitda_variations"), QStringLiteral("multiple_variations")});
     }
     return o;
 }

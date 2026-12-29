@@ -3,6 +3,7 @@
 
 #include "algo_engine/AlgoEngine.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "screens/algo_trading/AlgoDeployDialog.h"
 #include "screens/algo_trading/StrategyBuilderPanel.h"
 #include "screens/algo_trading/StrategyLibraryView.h"
@@ -194,7 +195,7 @@ void StrategyListPanel::prompt_backtest(const AlgoStrategy& strategy) {
     if (last_symbol.isEmpty())
         last_symbol = StrategyBuilderPanel::default_backtest_symbol();
     auto* symbol = new QLineEdit(last_symbol, &dlg);
-    symbol->setPlaceholderText(tr("e.g. AAPL, RELIANCE.NS, VOD.L, BTC-USD"));
+    symbol->setPlaceholderText(core::market::symbol_hint(3));
     symbol->setAccessibleName(tr("Symbol"));
     const QDate today = QDate::currentDate();
     // Default range sized to the strategy's timeframe (daily needs years for
@@ -254,20 +255,8 @@ void StrategyListPanel::deploy(const AlgoStrategy& strategy) {
     AlgoDeployDialog dialog(strategy, this);
     if (dialog.exec() != QDialog::Accepted)
         return;
-    auto deployment = dialog.result();
-    // Same duplicate check as the Builder's deploy.
-    if (fincept::algo::AlgoEngine::instance().has_active_duplicate(deployment.strategy_id, deployment.symbol,
-                                                                    deployment.mode, deployment.entry_side)) {
-        const auto btn = QMessageBox::question(
-            this, tr("Already deployed"),
-            tr("An identical deployment is already running:\n\n%1 · %2 · %3 · %4\n\nDeploy another copy anyway?")
-                .arg(deployment.strategy_name, deployment.symbol, deployment.mode.toUpper(), deployment.entry_side),
-            QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
-        if (btn != QMessageBox::Yes)
-            return;
-    }
-    fincept::algo::AlgoEngine::instance().start_deployment(deployment, strategy);
-    LOG_INFO("AlgoTrading", QString("Deploy requested: %1 on %2").arg(strategy.name, deployment.symbol));
+    if (AlgoDeployDialog::start_deployments(this, dialog.deployments(), strategy) == 0)
+        return;
     emit deployed(); // AlgoTradingScreen jumps to the Dashboard
 }
 

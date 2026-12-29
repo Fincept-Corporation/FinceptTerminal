@@ -889,4 +889,6 @@ def main():
 
 
 if __name__ == '__main__':
+    if sys.argv[2:3] == ["--stdin"]:  # the terminal's way: a Windows command line ends at 32,767 characters
+        sys.argv[2] = sys.stdin.read()
     main()

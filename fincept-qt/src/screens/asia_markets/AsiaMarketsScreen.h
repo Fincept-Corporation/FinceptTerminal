@@ -39,6 +39,8 @@ struct QueryResult;
 
 namespace fincept::screens {
 
+class AsiaAnalysisPage;
+
 /// Stock category descriptor for the Asia Markets explorer. The endpoint list (and its
 /// count) comes from the script's own `get_all_endpoints` at runtime; a hard-coded count
 /// here drifted from the scripts and was never read.
@@ -97,6 +99,7 @@ class AsiaMarketsScreen : public QWidget, public IStatefulScreen, public fincept
     void on_search_changed(const QString& text);
     void on_execute();
     void on_view_toggle();
+    void show_analysis(bool on);
     void on_refresh();
 
   private:
@@ -126,6 +129,8 @@ class AsiaMarketsScreen : public QWidget, public IStatefulScreen, public fincept
     void highlight_endpoint(const QString& endpoint);
     /// The endpoint names of a get_all_endpoints answer, in list order (categories, then OTHER).
     static QStringList endpoint_names(const QJsonObject& result);
+    /// The category's name in the user's language ("" for none).
+    QString category_name(int index) const;
     /// Header subtitle: the real endpoint count of what is loaded (all categories once all are known).
     void update_header_count();
 
@@ -202,10 +207,12 @@ class AsiaMarketsScreen : public QWidget, public IStatefulScreen, public fincept
     QTableView* data_table_ = nullptr;
     asia_links::ResultModel* model_ = nullptr;
     QPlainTextEdit* json_view_ = nullptr;
+    AsiaAnalysisPage* analysis_ = nullptr;
     QJsonArray json_rows_;
     bool json_dirty_ = false;
     quint64 json_seq_ = 0; // the JSON document build whose answer is still wanted (built off the GUI thread)
     QPushButton* view_toggle_btn_ = nullptr;
+    QPushButton* analysis_btn_ = nullptr;
     QPushButton* exec_btn_ = nullptr;
     QPushButton* refresh_btn_ = nullptr; // (cached for retranslateUi)
     QLabel* data_status_ = nullptr;

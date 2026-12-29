@@ -10,7 +10,8 @@
 //
 //   came from an approved queue entry .................................. PLACE
 //   source kind is not automated (empty, ticket, basket, split, smart,
-//     replication, kill_switch, auto_square_off, session_close) ......... PLACE
+//     replication, kill_switch, auto_square_off, session_close,
+//     exit_plan: the stop / target of an entry that was placed) ......... PLACE
 //   exit kind (workflow_exit, algo_exit) that the entry point itself
 //     verified reduce-only at submission (ReduceOnly::Yes), any mode ..... PLACE
 //   automated kind (agent, workflow, algo, script, an exit kind NOT
@@ -51,8 +52,16 @@ inline const char* route_name(Route r) {
 
 /// Kinds a person creates at a screen, or the terminal's own risk-reducing jobs.
 inline bool is_attended_kind(const QString& kind) {
-    static const char* const kAttended[] = {"",            "ticket",      "basket",          "split",        "smart",
-                                            "replication", "kill_switch", "auto_square_off", "session_close"};
+    static const char* const kAttended[] = {"",
+                                            "ticket",
+                                            "basket",
+                                            "split",
+                                            "smart",
+                                            "replication",
+                                            "kill_switch",
+                                            "auto_square_off",
+                                            "session_close",
+                                            "exit_plan"};
     for (const char* k : kAttended)
         if (kind == QLatin1String(k))
             return true;

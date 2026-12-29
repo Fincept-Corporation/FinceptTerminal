@@ -259,7 +259,8 @@ class PersonaRuntime:
             logger.warning(f"[{agent_id}] {w}")
         return runtime
 
-    def run(self, query: str, session_id: Optional[str] = None, stream: bool = False) -> Any:
+    def run(self, query: str, session_id: Optional[str] = None, stream: bool = False,
+            stream_events: bool = False) -> Any:
         run_kwargs = {"input": query}
         if session_id:
             run_kwargs["session_id"] = session_id
@@ -269,6 +270,8 @@ class PersonaRuntime:
             run_kwargs["user_id"] = self.user_id
         if stream:
             run_kwargs["stream"] = True
+            if stream_events:  # tool calls as well as text
+                run_kwargs["stream_events"] = True
         return self.agno_agent.run(**run_kwargs)
 
     def close(self) -> None:

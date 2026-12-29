@@ -21,6 +21,7 @@
 #include "screens/ai_quant_lab/QuantModulePanel_GsHelpers.h"
 #include "screens/ai_quant_lab/QuantModulePanel_ResultCharts.h"
 #include "screens/ai_quant_lab/QuantModulePanel_Styles.h"
+#include "screens/ai_quant_lab/QuantResultLogic.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/EmptyState.h"
 
@@ -622,15 +623,26 @@ void QuantModulePanel::display_meta_learning_result(const QString& command, cons
         results_layout_->addWidget(table);
     };
 
+    // Ahead of the baseline is a verdict only when luck does not explain it; the reason says which.
+    const auto verdict_card = [this](quant_logic::Lead lead, const QString& real, const QString& none) {
+        return gs_make_card(tr("VERDICT"), quant_logic::lead_text(lead, real, none), this,
+                            lead == quant_logic::Lead::Real ? ui::colors::SUCCESS() : ui::colors::WARNING());
+    };
+    const auto add_reason = [this](quant_logic::Lead lead, const QJsonObject& test) {
+        if (const QString why = quant_logic::lead_reason(lead, test); !why.isEmpty())
+            results_layout_->addWidget(qc_caption(why));
+    };
+
     if (command == "run_selection") {
         const QString best = payload.value("best_model").toString();
         const QString task = payload.value("task_type").toString();
         const bool is_classification = task == QLatin1String("classification");
         const auto ranking = payload.value("ranking").toArray();
         const QJsonObject base = payload.value("baseline").toObject();
-        const bool beats = payload.value("beats_baseline").toBool();
         const QJsonValue best_score = ranking.isEmpty() ? QJsonValue() : ranking.first().toObject().value("score");
         const QJsonValue base_score = base.value(is_classification ? "accuracy" : "r2_score");
+        const QJsonObject test = payload.value("baseline_test").toObject();
+        const auto lead = quant_logic::lead_of(test, best_score, base_score);
 
         QList<QWidget*> top = {
             gs_make_card(tr("BEST MODEL"), best.isEmpty() ? QString::fromUtf8("—") : best, this),
@@ -638,10 +650,10 @@ void QuantModulePanel::display_meta_learning_result(const QString& command, cons
                          score_text(best_score, is_classification), this),
             gs_make_card(is_classification ? tr("BASELINE ACCURACY") : tr("BASELINE R²"),
                          score_text(base_score, is_classification), this),
-            gs_make_card(tr("VERDICT"), beats ? tr("BEATS BASELINE") : tr("NO EDGE"), this,
-                         beats ? ui::colors::SUCCESS() : ui::colors::WARNING()),
+            verdict_card(lead, tr("BEATS BASELINE"), tr("NO EDGE")),
         };
         results_layout_->addWidget(gs_card_row(top, this));
+        add_reason(lead, test);
         add_data_block(payload.value("data").toObject());
 
         if (!ranking.isEmpty()) {
@@ -674,7 +686,8 @@ void QuantModulePanel::display_meta_learning_result(const QString& command, cons
         const QJsonValue score = payload.value("score");
         const QJsonValue best_member = payload.value("best_member_score");
         const QJsonValue base_score = base.value(is_classification ? "accuracy" : "r2_score");
-        const bool beats_members = payload.value("beats_best_member").toBool();
+        const QJsonObject test = payload.value("member_test").toObject();
+        const auto lead = quant_logic::lead_of(test, score, best_member);
 
         QList<QWidget*> top = {
             gs_make_card(tr("ENSEMBLE ID"), payload.value("ensemble_id").toString(), this),
@@ -688,10 +701,10 @@ void QuantModulePanel::display_meta_learning_result(const QString& command, cons
                          score_text(score, is_classification), this),
             gs_make_card(tr("BEST MEMBER"), score_text(best_member, is_classification), this),
             gs_make_card(tr("BASELINE"), score_text(base_score, is_classification), this),
-            gs_make_card(tr("VERDICT"), beats_members ? tr("BEATS ITS MEMBERS") : tr("NO GAIN OVER BEST MEMBER"),
-                         this, beats_members ? ui::colors::SUCCESS() : ui::colors::WARNING()),
+            verdict_card(lead, tr("BEATS ITS MEMBERS"), tr("NO GAIN OVER BEST MEMBER")),
         };
         results_layout_->addWidget(gs_card_row(scores, this));
+        add_reason(lead, test);
         add_data_block(payload.value("data").toObject());
 
         // Members (their own hold-out scores) and the fitted ensemble, on the same hold-out window.
@@ -716,7 +729,8 @@ void QuantModulePanel::display_meta_learning_result(const QString& command, cons
         const QJsonObject base = payload.value("baseline").toObject();
         const QJsonValue hold_score = hold.value(is_classification ? "accuracy" : "r2_score");
         const QJsonValue base_score = base.value(is_classification ? "accuracy" : "r2_score");
-        const bool beats = hold_score.isDouble() && base_score.isDouble() && hold_score.toDouble() > base_score.toDouble();
+        const QJsonObject test = payload.value("baseline_test").toObject();
+        const auto lead = quant_logic::lead_of(test, hold_score, base_score);
 
         QList<QWidget*> top = {
             gs_make_card(tr("MODEL"), payload.value("model_id").toString(), this),
@@ -734,11 +748,11 @@ void QuantModulePanel::display_meta_learning_result(const QString& command, cons
             gs_make_card(is_classification ? tr("HOLD-OUT ACCURACY") : tr("HOLD-OUT R²"),
                          score_text(hold_score, is_classification), this),
             gs_make_card(tr("BASELINE"), score_text(base_score, is_classification), this),
-            gs_make_card(tr("VERDICT"), beats ? tr("BEATS BASELINE") : tr("NO EDGE"), this,
-                         beats ? ui::colors::SUCCESS() : ui::colors::WARNING()),
+            verdict_card(lead, tr("BEATS BASELINE"), tr("NO EDGE")),
             gs_make_card(tr("MODEL KEY"), payload.value("model_key").toString(QStringLiteral("—")), this),
         };
         results_layout_->addWidget(gs_card_row(holdout, this));
+        add_reason(lead, test);
         add_data_block(payload.value("data").toObject());
 
         // Tuned model vs the naive baseline on the hold-out window.

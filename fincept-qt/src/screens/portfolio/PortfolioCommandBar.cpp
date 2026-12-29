@@ -28,7 +28,9 @@ struct DetailBtnDef {
 // PortfolioCommandBar context; runtime tr() in build_detail_tabs() resolves it.
 static const DetailBtnDef kDetailButtons[] = {
     {QT_TRANSLATE_NOOP("fincept::screens::PortfolioCommandBar", "SECTORS"), portfolio::DetailView::AnalyticsSectors},
+    {QT_TRANSLATE_NOOP("fincept::screens::PortfolioCommandBar", "FUNDAMENTALS"), portfolio::DetailView::Fundamentals},
     {QT_TRANSLATE_NOOP("fincept::screens::PortfolioCommandBar", "PERF/RISK"), portfolio::DetailView::PerfRisk},
+    {QT_TRANSLATE_NOOP("fincept::screens::PortfolioCommandBar", "DECISIONS"), portfolio::DetailView::Decisions},
     {QT_TRANSLATE_NOOP("fincept::screens::PortfolioCommandBar", "OPTIMIZE"), portfolio::DetailView::Optimization},
     {QT_TRANSLATE_NOOP("fincept::screens::PortfolioCommandBar", "QUANTSTATS"), portfolio::DetailView::QuantStats},
     {QT_TRANSLATE_NOOP("fincept::screens::PortfolioCommandBar", "REPORTS"), portfolio::DetailView::ReportsPme},

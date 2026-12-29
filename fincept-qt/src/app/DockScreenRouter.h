@@ -1,6 +1,7 @@
 #pragma once
 #include "app/ScreenAliases.h"
 #include "core/identity/Uuid.h"
+#include "core/layout/PanelContents.h"
 #include "core/symbol/SymbolGroup.h"
 
 #include <QHash>
@@ -96,8 +97,26 @@ class DockScreenRouter : public QObject {
     /// Close current panel and open `secondary` in its place (full area).
     void replace_screen(const QString& primary, const QString& secondary);
 
-    /// Returns the currently focused/active screen id.
+    /// The panel used last: opened, clicked, or given the keyboard. It may be closed by
+    /// now; panel_in_use() answers "which panel does this command mean?".
     QString current_screen_id() const { return current_id_; }
+
+    /// The open panel the user works in, for everything that acts on "this panel" (F5,
+    /// link to group, tear off, layouts): the one used last, else the one holding the
+    /// keyboard, else one on screen. Empty when nothing is open.
+    QString panel_in_use() const;
+
+    /// The dock id of the panel `w` is in (a dialog belongs to the panel that opened it),
+    /// or empty when it is in none of this window's panels.
+    QString panel_holding(const QWidget* w) const;
+
+    /// The user works in the panel `id` from now on. Announced by screen_changed().
+    void set_current_panel(const QString& id);
+
+    /// Put the panel's symbol link on `group` (None: unlink), as the user asked: a group
+    /// that has a symbol gives it to the panel, an empty one gets the panel's. False when
+    /// the screen of `id` has no symbol to link.
+    bool link_panel(const QString& id, SymbolGroup group);
 
     /// Pre-create CDockWidgets (with placeholder content) for ALL registered
     /// factories. Required before calling CDockManager::restoreState() since
@@ -150,7 +169,8 @@ class DockScreenRouter : public QObject {
 
     /// Cycle focus between all currently-open dock widgets in this manager.
     /// Wraps at either end. No-op if fewer than 2 panels are open.
-    /// `forward = true` moves to the next panel in open order; false moves back.
+    /// `forward = true` moves to the next panel, area by area and tab by tab;
+    /// false moves back.
     void cycle_focused_panel(bool forward);
 
     /// Duplicate an open dock widget into a new tab. Only works for screens
@@ -209,6 +229,10 @@ class DockScreenRouter : public QObject {
     /// …) is on disk before shutdown. Returns the number of screens flushed.
     int flush_all_screen_states();
 
+    /// Asks every built screen whether the window may close (IStatefulScreen::confirm_close()).
+    /// False as soon as one of them wants it to stay open. Shows the screens' own questions.
+    bool confirm_close();
+
     /// Phase 5: tear off a panel into a brand-new WindowFrame. Spawns the
     /// new frame on the next available monitor (mirrors the
     /// new-window-on-next-monitor placement policy). Then performs a
@@ -261,17 +285,28 @@ class DockScreenRouter : public QObject {
     /// user-facing reason on failure.
     bool move_panel_to_frame(const QString& id, DockScreenRouter* target, QString* error = nullptr);
 
-    /// Phase 5 helper: adopt a (string id, PanelInstanceId) pair from
-    /// another router. Updates the existing PanelHandle's frame_id to
-    /// point at this router's owning frame so PanelRegistry::find_by_frame
-    /// returns correct results. Called by move_panel_to_frame on the
-    /// target side; not generally useful elsewhere.
-    void adopt_panel_instance(const QString& id, PanelInstanceId instance_id);
+    // ── Restoring a layout (WindowFrame::apply_layout) ────────────────────────
 
-    /// Link group saved with a layout for a panel that is not materialised yet.
-    /// Applied when the screen is built (before the default-group rule), so a
-    /// restored layout keeps its colour links across restarts.
-    void set_pending_link_group(const QString& id, SymbolGroup group);
+    /// Forget what an earlier layout left for panels that were never opened.
+    void begin_layout();
+
+    /// The panel `id` goes on as the panel `saved` of a layout written at `saved_at`:
+    /// under its instance id, with its link group and the contents `wanted` picks
+    /// (PanelContents.h). A screen that is not built yet gets them when it is. An
+    /// instance id another open panel has is not taken over; the contents are shown all
+    /// the same.
+    void restore_panel(const QString& id, const layout::PanelState& saved, layout::Contents wanted,
+                       const QDateTime& saved_at);
+
+    /// Open exactly these panels, in the grid new panels get. For a layout that names its
+    /// panels but holds no arrangement (a template). Builds no screen.
+    void show_only(const QStringList& ids);
+
+    /// What a panel whose screen is not built yet will show; nothing when unknown.
+    layout::PanelContents waiting_contents(const QString& id) const { return waiting_contents_.value(id); }
+
+    /// The link group of the panel `id`, built or not.
+    SymbolGroup link_group(const QString& id) const;
 
     /// Phase 4b: PanelInstanceId for the panel registered under string id.
     /// Returns null UUID if the id isn't known. The router maintains a
@@ -286,9 +321,9 @@ class DockScreenRouter : public QObject {
     /// for `id` without invoking the screen factory. Used by
     /// `WindowFrame::apply_layout` so `CDockManager::restoreState` can match
     /// dock widgets by objectName before each panel's heavy screen widget
-    /// is constructed. The instance UUID is minted normally; callers that
-    /// want to adopt a saved UUID should call `adopt_panel_instance` after
-    /// this returns. Idempotent: a no-op if `id` is already registered.
+    /// is constructed. The instance UUID is minted normally; restore_panel()
+    /// gives the panel its saved one. Idempotent: a no-op if `id` is already
+    /// registered.
     void prepare_dock_widget(const QString& id);
 
     /// Pre-create shells (prepare_dock_widget) for every duplicated panel
@@ -374,6 +409,15 @@ class DockScreenRouter : public QObject {
     void discard_panel(const QString& id);
 
     ads::CDockWidget* create_dock_widget(const QString& id);
+    /// Record `uuid` as the instance id of `id` and announce the panel under it.
+    void set_panel_instance(const QString& id, PanelInstanceId uuid, ads::CDockWidget* dw);
+    /// Show `contents` in the screen of `id` (built) and store them as its own. False when
+    /// they are none of this version of the screen.
+    bool show_contents(const QString& id, const layout::PanelContents& contents);
+    /// Link the built panel `id` to `group`, badge included. No symbol changes hands.
+    void set_panel_group(const QString& id, SymbolGroup group);
+    /// Every open panel, area by area and tab by tab.
+    QList<ads::CDockWidget*> open_panels() const;
     /// Shells for `ids`, tabbed hidden into one parking area (see ensure_all_registered).
     void register_hidden(const QStringList& ids);
     /// Build the screen of `id` (or return the one already built). nullptr when
@@ -413,8 +457,11 @@ class DockScreenRouter : public QObject {
     // routed back. Held as raw pointer since lifetime matches the wrapped
     // QWidget in screens_, which we already manage.
     QHash<QString, IGroupLinked*> group_linked_;
-    QHash<QString, SymbolGroup> pending_link_groups_; // from a restored layout
     QHash<QString, QPointer<ui::GroupBadge>> group_badges_;
+
+    // What a restored layout says about panels whose screens are not built yet.
+    QHash<QString, SymbolGroup> pending_link_groups_;
+    QHash<QString, layout::PanelContents> waiting_contents_;
 
     void on_group_symbol_changed_external(fincept::SymbolGroup g, const fincept::SymbolRef& ref, QObject* source);
     /// Apply theme colors directly to all CDockAreaTitleBar and CDockWidgetTab

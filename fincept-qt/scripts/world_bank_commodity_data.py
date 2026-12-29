@@ -18,7 +18,7 @@ COMMODITY_PAGE = "https://www.worldbank.org/en/research/commodity-markets"
 FALLBACK_XLSX = ("https://thedocs.worldbank.org/en/doc/74e8be41ceb20fa0da750cda2f6b9e4e-0050012026/"
                  "related/CMO-Historical-Data-Monthly.xlsx")
 CACHE_TTL_SEC = 12 * 3600
-HEADERS = {"User-Agent": "Mozilla/5.0 (FinceptTerminal/4.5; +https://fincept.in)"}
+HEADERS = {"User-Agent": "Mozilla/5.0 (FinceptTerminal/4.5; +https://finceptterminal.ai)"}
 
 # Friendly keys -> Pink Sheet column titles (matched case-insensitively, ignoring '**').
 COMMODITIES = {

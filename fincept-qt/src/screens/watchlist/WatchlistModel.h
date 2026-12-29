@@ -79,6 +79,7 @@ struct WatchlistRowState {
     int alerts_active = 0;
     int alerts_total = 0;
     bool alert_fired_today = false;
+    bool alert_not_checked = false; ///< one that is on cannot be checked now
     QString alerts_tip;
 
     QString display_name() const;
@@ -141,7 +142,8 @@ class WatchlistModel : public QAbstractItemModel {
     void set_spark(const QString& sym, const QVector<double>& values);
     void set_names(const QHash<QString, QString>& names);
     void set_stock_fields(const QString& sym, const QString& notes, const QString& group);
-    void set_alert_summary(const QString& sym, int active, int total, bool fired_today, const QString& tip);
+    void set_alert_summary(const QString& sym, int active, int total, bool fired_today, bool not_checked,
+                           const QString& tip);
     void clear_alert_summaries();
     void set_display_currency(const QString& ccy);
     QString display_currency() const { return display_ccy_; }

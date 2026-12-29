@@ -1,15 +1,22 @@
 #pragma once
+// Alice Blue's ANT API (https://ant.aliceblueonline.com/productdocumentation/). It allows 10 orders and
+// 5 price calls a second, and 300 calls of either kind a minute. The user signs in once a day on its
+// site; the address that ends at carries the code for the day's session.
+
 #include "trading/BrokerInterface.h"
-#include "trading/adapter/BrokerEnumMap.h"
-#include "trading/brokers/BrokerHttp.h"
+
+#include <QHash>
+#include <QMap>
 
 namespace fincept::trading {
+
+struct Instrument;
 
 class AliceBlueBroker : public IBroker {
   public:
     BrokerId id() const override { return BrokerId::AliceBlue; }
     const char* name() const override { return "AliceBlue"; }
-    const char* base_url() const override { return "https://a3.aliceblueonline.com"; }
+    const char* base_url() const override { return "https://a3.aliceblueonline.com/open-api/od"; }
     const char* ws_adapter_name() const override { return "aliceblue"; }
 
     BrokerProfile profile() const override {
@@ -20,42 +27,45 @@ class AliceBlueBroker : public IBroker {
             .currency = "INR",
             .credential_fields =
                 {
-                    {CredentialField::ApiKey, "USER ID", "Enter User ID...", false},
-                    {CredentialField::ApiSecret, "API SECRET", "Enter API Secret...", true},
-                    {CredentialField::AuthCode, "AUTH CODE", "Enter Auth/Request Token...", false},
+                    {CredentialField::ApiKey, "USER ID", "Your Alice Blue client id", false},
+                    {CredentialField::ApiSecret, "API SECRET", "From a3.aliceblueonline.com, My Apps", true},
+                    {CredentialField::AuthCode, "AUTH CODE",
+                     "Sign in at ant.aliceblueonline.com/?appcode=(your app code), paste the address it ends at",
+                     false},
                 },
-            // AliceBlue ANT supports NSE/BSE equity + NFO/BFO/CDS derivatives +
-            // MCX commodities. NCDEX is not on the supported list. Its INDICES
-            // master is data-only (index instruments load as NSE_INDEX/BSE_INDEX)
-            // and an index cannot be ordered, so it is not an order exchange.
             .exchanges = {"NSE", "BSE", "NFO", "BFO", "CDS", "MCX"},
             .product_types =
                 {
-                    {"Intraday (INTRADAY)", ProductType::Intraday},
-                    {"Delivery (LONGTERM)", ProductType::Delivery},
-                    {"Margin (MTF)", ProductType::Margin},
+                    {"Intraday (MIS)", ProductType::Intraday},
+                    {"Delivery (CNC)", ProductType::Delivery},
+                    {"Margin (NRML)", ProductType::Margin},
+                    {"MTF (Margin Trading Facility)", ProductType::MTF},
                 },
             .supports_intraday = true,
             .supports_bracket_order = false,
             .supports_cover_order = false,
+            .validities = {"DAY", "IOC"},
+            .after_market_orders = true,
+            .trigger_orders = true, // not for intraday: one would still be there the next day
             .has_native_paper = false,
             .default_paper_balance = 1000000.0,
-            .default_watchlist = {"HDFCBANK", "ICICIBANK", "SBIN", "TCS", "INFY", "RELIANCE", "TATAMOTORS",
-                                  "BAJFINANCE", "HINDUNILVR", "ITC"},
+            .default_watchlist = {"HDFCBANK", "ICICIBANK", "SBIN", "TCS", "INFY", "RELIANCE", "TATASTEEL", "BAJFINANCE",
+                                  "HINDUNILVR", "ITC"},
             .default_symbol = "RELIANCE",
             .default_exchange = "NSE",
-            .brokerage_info = "\u20B915/order flat",
+            .brokerage_info = "\u20B920/order at most; delivery 2.5%, intraday and futures 0.05% if lower",
         };
     }
 
+    // `api_key`: the client id; `auth_code`: the code, or the address with it (and the client id)
     TokenExchangeResponse exchange_token(const QString& api_key, const QString& api_secret,
                                          const QString& auth_code) override;
+
     OrderPlaceResponse place_order(const BrokerCredentials& creds, const UnifiedOrder& order) override;
-    ApiResponse<QJsonObject> modify_order(const BrokerCredentials& creds, const QString& order_id,
-                                          const QJsonObject& mods) override;
+    OrderPlaceResponse change_order(const BrokerCredentials& creds, const OrderChange& change) override;
     ApiResponse<QJsonObject> cancel_order(const BrokerCredentials& creds, const QString& order_id) override;
     ApiResponse<QVector<BrokerOrderInfo>> get_orders(const BrokerCredentials& creds) override;
-    ApiResponse<QJsonObject> get_trade_book(const BrokerCredentials& creds) override;
+    ApiResponse<QVector<BrokerFill>> get_fills(const BrokerCredentials& creds) override;
     ApiResponse<QVector<BrokerPosition>> get_positions(const BrokerCredentials& creds) override;
     ApiResponse<QVector<BrokerHolding>> get_holdings(const BrokerCredentials& creds) override;
     ApiResponse<BrokerFunds> get_funds(const BrokerCredentials& creds) override;
@@ -64,16 +74,38 @@ class AliceBlueBroker : public IBroker {
     ApiResponse<QVector<BrokerCandle>> get_history(const BrokerCredentials& creds, const QString& symbol,
                                                    const QString& resolution, const QString& from_date,
                                                    const QString& to_date) override;
+    ApiResponse<OrderMargin> get_order_margins(const BrokerCredentials& creds, const UnifiedOrder& order) override;
 
-    static bool is_token_expired(const BrokerHttpResponse& resp);
-    static QString checked_error(const BrokerHttpResponse& resp, const QString& fallback);
+    // Trigger orders of one trigger; its API has no pairs
+    GttPlaceResponse gtt_place(const BrokerCredentials& creds, const GttOrder& order) override;
+    ApiResponse<GttOrder> gtt_get(const BrokerCredentials& creds, const QString& gtt_id) override;
+    ApiResponse<QVector<GttOrder>> gtt_list(const BrokerCredentials& creds) override;
+    ApiResponse<GttOrder> gtt_modify(const BrokerCredentials& creds, const QString& gtt_id,
+                                     const GttOrder& updated) override;
+    ApiResponse<QJsonObject> gtt_cancel(const BrokerCredentials& creds, const QString& gtt_id) override;
 
   protected:
     QMap<QString, QString> auth_headers(const BrokerCredentials& creds) const override;
 
   private:
-    static const BrokerEnumMap<QString>& ab_enum_map();
-    static QString ab_resolution(const QString& resolution);
+    // "result" of an answer, or why there is none. Without a body it is a GET request
+    ApiResponse<QJsonArray> ask(const BrokerCredentials& creds, const QString& path, const QJsonValue& body = {}) const;
+    // A book or a list; its "none found for this user" is an empty one
+    ApiResponse<QJsonArray> rows(const BrokerCredentials& creds, const QString& path) const;
+    // The entry about the one order a call is for, which may carry a refusal of its own
+    ApiResponse<QJsonObject> ask_about_order(const BrokerCredentials& creds, const QString& path,
+                                             const QJsonValue& body) const;
+    // The same with `terms` of an order in the first of the `products` it accepts
+    ApiResponse<QJsonObject> ask_in_product(const BrokerCredentials& creds, const QString& path, QJsonObject terms,
+                                            const QStringList& products) const;
+
+    using Tokens = QMap<QString, QStringList>; // by exchange, as its price calls name it
+    // "NSE|22" → {ltp, close, …}; what has no price is missing
+    ApiResponse<QHash<QString, QJsonObject>> prices(const BrokerCredentials& creds, const Tokens& tokens) const;
+
+    // What a trigger order says of itself, or why there can be none
+    ApiResponse<QJsonObject> trigger_terms(const BrokerCredentials& creds, const Instrument& listing,
+                                           const GttOrder& order) const;
 };
 
 } // namespace fincept::trading

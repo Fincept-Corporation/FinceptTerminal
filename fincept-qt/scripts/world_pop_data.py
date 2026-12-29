@@ -17,7 +17,7 @@ BASE_URL = "https://hub.worldpop.org/rest/data"
 SERVICE = "WorldPop"
 
 session = fc.http_session()
-session.headers.update({"User-Agent": "Mozilla/5.0 (FinceptTerminal; +https://fincept.in)",
+session.headers.update({"User-Agent": "Mozilla/5.0 (FinceptTerminal; +https://finceptterminal.ai)",
                         "Accept": "application/json"})
 
 # <project alias>/<dataset alias> paths of the catalogue (GET /rest/data and /rest/data/<project>)

@@ -215,7 +215,9 @@ class BaseWidget : public QFrame {
     //     tooltip;
     //   * on watchdog expiry with no data, shows the recorded reasons instead
     //     of the generic "No data yet";
-    //   * forgets a topic's error when a value arrives (note_topic_value()).
+    //   * forgets a topic's error when a value arrives (note_topic_value());
+    //   * marks the tile "STALE" while a quote it shows is a saved one, handed
+    //     out because the source could not be asked for a newer one.
     // Errors are kept until a value arrives, also across hide/show.
 
     /// Declare the hub topics this tile's content comes from and subscribe their
@@ -394,6 +396,10 @@ class BaseWidget : public QFrame {
     /// Recorded errors grouped by reason, one line per reason ("AAPL, MSFT: …"),
     /// at most `max_groups` lines. A single tracked topic gives the bare reason.
     QString topic_error_lines(int max_groups) const;
+    /// Whether `topic`'s latest value is a saved quote. True when that changed.
+    bool note_saved_quote(const QString& topic);
+    /// How many of the quotes shown are saved ones and from when; empty when none is.
+    QString saved_quotes_line() const;
 
   private:
     QWidget* title_bar_ = nullptr;
@@ -422,6 +428,7 @@ class BaseWidget : public QFrame {
     QSet<QString> tracked_set_;             ///< same, for lookups
     QHash<QString, QString> topic_errors_;  ///< topic -> reason, until its next value
     QSet<QString> valued_topics_;           ///< topics that delivered a value
+    QHash<QString, qint64> saved_quotes_;   ///< quote topic -> when its saved quote was fetched, epoch s
     bool topic_drive_loading_ = false;      ///< track_topics(…, true)
     bool topic_error_shown_ = false;        ///< the overlay shows show_topic_failure()
     bool topic_tracking_quiet_ = false;     ///< inside track_topics(): defer refresh_topic_state()

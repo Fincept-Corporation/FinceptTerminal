@@ -2,6 +2,7 @@
 #pragma once
 #include "screens/equity_research/EquityDataTab.h"
 #include "services/fincept_data/FinceptDataModels.h"
+#include "services/options/FreeOptionChainService.h"
 
 class QComboBox;
 
@@ -16,9 +17,10 @@ namespace er_ui {
 class Segmented;
 }
 
-
 /// OPTIONS — the listed options chain of the research symbol from the Fincept
-/// /data API (Cboe delayed quotes with Greeks; Yahoo Finance fallback without).
+/// /data API, which names the source of each answer (with Greeks or, from some sources, without).
+/// A share of another exchange ("2330.TW") shows that exchange's own chain instead
+/// (FreeOptionChainService, free, the whole chain at once), with IV and Greeks computed here.
 ///
 /// One expiration at a time, calls | strike | puts around the money: the chain is
 /// asked with `strikes_around_atm` (±10 strikes by default) and paged (100
@@ -39,12 +41,17 @@ class EquityOptionsTab : public EquityDataTab {
     bool apply_remembered(const services::fincept_data::DataResult& r) override;
     /// The strike band: a remembered chain is per symbol and band.
     QString remember_variant() const override;
+    /// True where the chain comes from the listing's own exchange.
+    bool free_of_charge() const override;
     /// Only a first page is kept (a later page alone is not the tab's view).
     bool rememberable(const services::fincept_data::DataResult& r) const override;
 
   private:
     void build_ui();
     void load_page(int page, bool refresh);
+    void load_exchange_chain(bool refresh);
+    /// The chosen expiration and strike band of exchange_chain_.
+    void show_exchange_chain();
     void apply_answer(const services::fincept_data::DataResult& r, bool append);
     void populate_expirations();
     void populate_underlying(const services::fincept_data::DataResult& r);
@@ -72,6 +79,8 @@ class EquityOptionsTab : public EquityDataTab {
 
     QString expiration_;     ///< asked for; empty = the nearest (the server picks)
     int strikes_ = 10;       ///< strikes below and above the spot
+    services::options::FreeOptionChainService::ChainPtr exchange_chain_; ///< null for the /data API's chains
+    quint64 exchange_req_ = 0;
     services::fincept_data::OptionChain chain_; ///< pages loaded so far for chain_.expiration
     services::fincept_data::Pagination pagination_;
     services::fincept_data::DataResult last_answer_;

@@ -1,47 +1,75 @@
 // src/ui/notifications/DesktopNotifier.h
 #pragma once
-#include <QObject>
-#include <QString>
+#include "ui/notifications/PopupQueue.h"
 
+#include <QElapsedTimer>
+#include <QHash>
+#include <QObject>
+#include <QPointer>
+#include <QString>
+#include <QTimer>
+
+class QAction;
 class QSystemTrayIcon;
-class QWidget;
-class QLabel;
-class QTimer;
+
+namespace fincept::notifications {
+struct NotificationRecord;
+}
 
 namespace fincept::ui {
 
-/// Cross-platform native desktop notifications, backed by QSystemTrayIcon.
-/// Qt maps showMessage() to the platform's native channel:
+class NotifToast;
+
+/// Tells the user what just happened, whichever screen they are on: with a pop-up over the
+/// terminal window in use (NotifToast) and, where there is a system tray, with a message of
+/// the operating system. Qt maps the latter to the platform's own channel:
 ///   Windows → toast / balloon, macOS → Notification Center, Linux → libnotify.
-/// Listens to ToastService::posted so every in-app toast (alerts, errors, …)
-/// also raises a real OS notification — this is the connection that was missing,
-/// which is why fired alerts were silent. Singleton; GUI thread only.
+///
+/// It listens to ToastService::posted (short messages of the terminal) and to
+/// NotificationService::notification_received (the bell: alerts, orders, workflows; it follows
+/// the switches in Settings › Notifications). PopupQueue has the rules: nothing on screen is
+/// replaced, and an event that comes through both is told once.
+/// Singleton; GUI thread only.
 class DesktopNotifier : public QObject {
     Q_OBJECT
   public:
     static DesktopNotifier& instance();
 
-    /// Create the tray icon + wire ToastService. Call once at startup on the GUI
-    /// thread, after the app/window icon is set. No-op if already initialised or
-    /// no system tray is available.
+    /// Start listening and create the tray icon. Call once at startup on the GUI thread,
+    /// after the app/window icon is set.
     void init();
 
-    /// Raise a native OS notification immediately. `severity` is a
-    /// ToastService::Severity cast to int.
+    /// Tell something that is in neither service: a message of the operating system or,
+    /// where there is none, a pop-up. `severity` is a ToastService::Severity cast to int.
     void notify(const QString& title, const QString& body, int severity = 0);
 
   private:
     DesktopNotifier() = default;
     Q_DISABLE_COPY(DesktopNotifier)
 
-    /// Self-rendered in-app toast that stays visible ~20s (native OS banners
-    /// auto-dismiss in a few seconds and ignore the duration hint on macOS).
-    void show_inapp(const QString& title, const QString& body, int severity);
+    void create_tray();
+    void retranslate_tray();
+    void on_notification(const notifications::NotificationRecord& record);
+
+    void tell(const PopupMessage& message);
+    /// False when the operating system shows no messages of ours.
+    bool show_os_message(const QString& title, const QString& body, int severity);
+
+    /// Take down what has been up long enough and show what waits for a place.
+    void update_popups();
+    /// False when the next message has no room yet.
+    bool show_next_popup(qint64 now);
+    void close_popup(int id);
 
     QSystemTrayIcon* tray_ = nullptr;
-    QWidget* toast_ = nullptr;
-    QLabel* toast_lbl_ = nullptr;
-    QTimer* toast_timer_ = nullptr;
+    QAction* tray_show_ = nullptr;
+    QAction* tray_quit_ = nullptr;
+
+    PopupQueue queue_;
+    QHash<int, QPointer<NotifToast>> popups_; ///< on screen, by their id in queue_
+    QElapsedTimer clock_;
+    QTimer popup_timer_;
+    bool listening_ = false;
 };
 
 } // namespace fincept::ui

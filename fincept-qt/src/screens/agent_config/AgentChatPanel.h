@@ -5,6 +5,8 @@
 #include <QComboBox>
 #include <QEvent>
 #include <QFrame>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QLabel>
 #include <QPointer>
 #include <QPushButton>
@@ -70,6 +72,8 @@ class AgentChatPanel : public QWidget {
     AnsweringModel answering_model() const;
     void set_model_pill_style(const QString& css); ///< applies only when the text changes
     void send_message();
+    /// Run last_query_ with `config` and the turns so far (each run is a new process).
+    void run_with_history(QJsonObject config);
 
     // ── UI ─────────────────────────────────────────────────────────────────────
     // Header
@@ -114,6 +118,8 @@ class AgentChatPanel : public QWidget {
     bool data_loaded_ = false;
     int typing_step_ = 0;
     QString last_query_;
+    QString last_text_;  ///< last_query_ as typed, without the portfolio context
+    QJsonArray history_; ///< answered turns [{role, content}], newest last
     QString pending_request_id_;
     QString streaming_text_;
     QString model_pill_css_; ///< last stylesheet set on hdr_model_lbl_

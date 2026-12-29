@@ -13,7 +13,7 @@ class WhatsAppProvider final : public BaseProvider {
         return !account_sid_.isEmpty() && !auth_token_.isEmpty() && !from_number_.isEmpty() && !to_number_.isEmpty();
     }
 
-    void send(const NotificationRequest& req, std::function<void(bool, QString)> cb) override;
+    void send(const NotificationRequest& req, DeliveryCallback cb) override;
 
   protected:
     void load_fields(SettingsRepository& r, const QString& cat) override;

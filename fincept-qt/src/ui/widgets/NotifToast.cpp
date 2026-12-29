@@ -1,188 +1,120 @@
 #include "ui/widgets/NotifToast.h"
 
+#include "core/i18n/MessageTexts.h"
+#include "ui/notifications/NotificationService.h" // ToastService::Severity
 #include "ui/theme/Theme.h"
-#include "ui/theme/ThemeManager.h"
 #include "ui/widgets/ThemeHelpers.h"
 
+#include <QEnterEvent>
 #include <QHBoxLayout>
-#include <QPainter>
-#include <QPropertyAnimation>
-#include <QShowEvent>
+#include <QLabel>
+#include <QMouseEvent>
 #include <QVBoxLayout>
 
 namespace fincept::ui {
 
-using namespace fincept::notifications;
+namespace {
 
-NotifToast::NotifToast(QWidget* parent) : QWidget(parent, Qt::ToolTip | Qt::FramelessWindowHint) {
-    setAttribute(Qt::WA_TranslucentBackground);
+constexpr int kNotifToastWidth = 360; ///< at the default font size
+constexpr int kNotifToastTitleLines = 2;
+constexpr int kNotifToastTitleChars = 120;
+constexpr int kNotifToastTextLines = 6;
+constexpr int kNotifToastTextChars = 420;
+
+/// Status colours, never the price-direction ones.
+QString notif_toast_accent(int severity) {
+    switch (static_cast<ToastService::Severity>(severity)) {
+        case ToastService::Severity::Success:
+            return colors::SUCCESS();
+        case ToastService::Severity::Warning:
+            return colors::WARNING();
+        case ToastService::Severity::Error:
+            return colors::DANGER();
+        case ToastService::Severity::Info:
+            break;
+    }
+    return colors::CYAN();
+}
+
+} // namespace
+
+int NotifToast::card_width() {
+    return metrics::width(kNotifToastWidth);
+}
+
+NotifToast::NotifToast(const PopupMessage& message, const QString& time_text)
+    : QFrame(nullptr, Qt::ToolTip | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint) {
     setAttribute(Qt::WA_ShowWithoutActivating);
-    setFixedSize(metrics::width(TOAST_W), metrics::width(TOAST_H));
-    hide();
+    setObjectName(QStringLiteral("notifToast"));
+    setCursor(Qt::PointingHandCursor);
+    setAccessibleName(message.title);
+    setAccessibleDescription(message.text);
 
-    // ── Layout ────────────────────────────────────────────────────────────────
-    auto* outer = new QHBoxLayout(this);
-    outer->setContentsMargins(12, 10, 12, 10);
-    outer->setSpacing(10);
+    const QString title = popup_excerpt(message.title, kNotifToastTitleLines, kNotifToastTitleChars);
+    const QString text = popup_excerpt(message.text, kNotifToastTextLines, kNotifToastTextChars);
+    if (title != message.title.trimmed() || text != message.text.trimmed())
+        setToolTip(message.title + QLatin1Char('\n') + message.text);
 
-    level_dot_ = new QLabel("●");
-    level_dot_->setFixedSize(metrics::width(10), metrics::width(10));
-    level_dot_->setStyleSheet("background: transparent; font-size: " + fincept::ui::fonts::px(-4) + "px;");
-    outer->addWidget(level_dot_, 0, Qt::AlignTop | Qt::AlignHCenter);
+    // Plain text throughout: titles and texts can come from the web or from a workflow.
+    const auto label = [this](const QString& content, const char* name) {
+        auto* l = new QLabel(this);
+        l->setObjectName(QLatin1String(name));
+        l->setTextFormat(Qt::PlainText);
+        l->setText(i18n::message_text(content));
+        return l;
+    };
+    auto* title_label = label(title, "notifToastTitle");
+    title_label->setWordWrap(true);
+    auto* time_label = label(time_text, "notifToastTime");
 
-    auto* text_col = new QWidget;
-    text_col->setStyleSheet("background: transparent;");
-    auto* tvl = new QVBoxLayout(text_col);
-    tvl->setContentsMargins(0, 0, 0, 0);
-    tvl->setSpacing(2);
-
-    title_lbl_ = new QLabel;
-    title_lbl_->setStyleSheet(QString("color: %1; font-size: " + fincept::ui::fonts::px(-1) + "px; font-weight: bold; background: transparent;")
-                                  .arg(colors::TEXT_PRIMARY.get()));
-    title_lbl_->setWordWrap(false);
-    tvl->addWidget(title_lbl_);
-
-    msg_lbl_ = new QLabel;
-    msg_lbl_->setStyleSheet(
-        QString("color: %1; font-size: " + fincept::ui::fonts::px(-2) + "px; background: transparent;").arg(colors::TEXT_SECONDARY.get()));
-    msg_lbl_->setWordWrap(true);
-    tvl->addWidget(msg_lbl_);
-
-    outer->addWidget(text_col, 1);
-
-    time_lbl_ = new QLabel;
-    time_lbl_->setStyleSheet(
-        QString("color: %1; font-size: " + fincept::ui::fonts::px(-4) + "px; background: transparent;").arg(colors::TEXT_TERTIARY.get()));
-    time_lbl_->setAlignment(Qt::AlignTop | Qt::AlignRight);
-    outer->addWidget(time_lbl_, 0, Qt::AlignTop);
-
-    // ── Timers & animation (P3: start only in showEvent) ─────────────────────
-    auto_dismiss_ = new QTimer(this);
-    auto_dismiss_->setSingleShot(true);
-    auto_dismiss_->setInterval(AUTO_DISMISS_MS);
-    connect(auto_dismiss_, &QTimer::timeout, this, &NotifToast::dismiss);
-
-    slide_anim_ = new QPropertyAnimation(this, "pos", this);
-    slide_anim_->setDuration(ANIM_MS);
-    slide_anim_->setEasingCurve(QEasingCurve::OutCubic);
-}
-
-// ── Slot ──────────────────────────────────────────────────────────────────────
-
-void NotifToast::show_notification(const NotificationRecord& record) {
-    current_level_ = record.request.level;
-    apply_size(); // the font may have changed since the last toast
-
-    const QString dot_color = [&]() -> QString {
-        switch (current_level_) {
-            case NotifLevel::Warning:
-                return colors::WARNING.get();
-            case NotifLevel::Alert:
-                return colors::AMBER.get();
-            case NotifLevel::Critical:
-                return colors::DANGER.get();
-            default:
-                return colors::CYAN.get();
-        }
-    }();
-
-    level_dot_->setStyleSheet(QString("color: %1; background: transparent; font-size: " + fincept::ui::fonts::px(-4) + "px;").arg(dot_color));
-
-    title_lbl_->setText(record.request.title.left(50));
-    msg_lbl_->setText(record.request.message.left(80));
-    time_lbl_->setText(record.request.timestamp.toString("hh:mm:ss"));
-
-    reposition();
-    show();
-    raise();
-}
-
-// ── Events ────────────────────────────────────────────────────────────────────
-
-void NotifToast::showEvent(QShowEvent* e) {
-    QWidget::showEvent(e);
-    // Slide in from right
-    if (parentWidget()) {
-        const QPoint hidden_pos(parentWidget()->width(), y());
-        const QPoint shown_pos(parentWidget()->width() - width() - MARGIN, y());
-        slide_anim_->setStartValue(hidden_pos);
-        slide_anim_->setEndValue(shown_pos);
-        slide_anim_->start();
+    auto* lay = new QVBoxLayout(this);
+    lay->setContentsMargins(14, 10, 12, 12);
+    lay->setSpacing(4);
+    auto* head = new QHBoxLayout;
+    head->setSpacing(10);
+    head->addWidget(title_label, 1);
+    head->addWidget(time_label, 0, Qt::AlignTop);
+    lay->addLayout(head);
+    if (!text.isEmpty()) {
+        auto* text_label = label(text, "notifToastText");
+        text_label->setWordWrap(true);
+        lay->addWidget(text_label);
     }
-    auto_dismiss_->start();
+
+    const QString accent = notif_toast_accent(message.severity);
+    setStyleSheet(
+        QStringLiteral("#notifToast { background:%1; border:1px solid %2; border-left:3px solid %3; }"
+                       "#notifToastTitle { color:%3; font-size:%4px; font-weight:700; background:transparent; }"
+                       "#notifToastText { color:%5; font-size:%6px; background:transparent; }"
+                       "#notifToastTime { color:%7; font-size:%8px; background:transparent; }")
+            .arg(colors::BG_SURFACE(), colors::BORDER_MED(), accent, fonts::px(-1), colors::TEXT_PRIMARY(),
+                 fonts::px(-2), colors::TEXT_SECONDARY(), fonts::px(-3)));
+
+    // As tall as its text at this width, before anybody asks where it fits.
+    ensurePolished();
+    for (QLabel* l : findChildren<QLabel*>())
+        l->ensurePolished();
+    const int width = card_width();
+    setFixedSize(width, lay->totalHeightForWidth(width));
 }
 
-void NotifToast::hideEvent(QHideEvent* e) {
-    QWidget::hideEvent(e);
-    auto_dismiss_->stop();
-    slide_anim_->stop();
+void NotifToast::enterEvent(QEnterEvent* e) {
+    QFrame::enterEvent(e);
+    emit hovered(true);
 }
 
-void NotifToast::resizeEvent(QResizeEvent* e) {
-    QWidget::resizeEvent(e);
-    reposition();
+void NotifToast::leaveEvent(QEvent* e) {
+    QFrame::leaveEvent(e);
+    emit hovered(false);
 }
 
-void NotifToast::paintEvent(QPaintEvent*) {
-    QPainter p(this);
-    p.setRenderHint(QPainter::Antialiasing);
-
-    const QString border_color = [&]() -> QString {
-        switch (current_level_) {
-            case NotifLevel::Warning:
-                return colors::WARNING.get();
-            case NotifLevel::Alert:
-                return colors::AMBER.get();
-            case NotifLevel::Critical:
-                return colors::DANGER.get();
-            default:
-                return colors::CYAN.get();
-        }
-    }();
-
-    // Background
-    p.setPen(Qt::NoPen);
-    p.setBrush(QColor(colors::BG_SURFACE.get()));
-    p.drawRoundedRect(rect(), 6, 6);
-
-    // Left accent bar
-    p.setBrush(QColor(border_color));
-    p.drawRoundedRect(0, 0, 3, height(), 2, 2);
-
-    // Border
-    p.setBrush(Qt::NoBrush);
-    p.setPen(QPen(QColor(colors::BORDER_MED.get()), 1));
-    p.drawRoundedRect(rect().adjusted(0, 0, -1, -1), 6, 6);
-}
-
-// ── Private ───────────────────────────────────────────────────────────────────
-
-void NotifToast::apply_size() {
-    setFixedSize(metrics::width(TOAST_W), metrics::width(TOAST_H));
-    if (level_dot_)
-        level_dot_->setFixedSize(metrics::width(10), metrics::width(10));
-}
-
-void NotifToast::reposition() {
-    if (!parentWidget())
-        return;
-    const int x = parentWidget()->width() - width() - MARGIN;
-    const int y = MARGIN;
-    move(x, y);
-}
-
-void NotifToast::dismiss() {
-    if (!parentWidget()) {
-        hide();
+void NotifToast::mouseReleaseEvent(QMouseEvent* e) {
+    if (e->button() == Qt::LeftButton && rect().contains(e->position().toPoint())) {
+        e->accept();
+        emit clicked();
         return;
     }
-    // Slide back out to the right
-    const QPoint shown_pos(parentWidget()->width() - width() - MARGIN, y());
-    const QPoint hidden_pos(parentWidget()->width() + 10, y());
-    slide_anim_->setStartValue(shown_pos);
-    slide_anim_->setEndValue(hidden_pos);
-    connect(slide_anim_, &QPropertyAnimation::finished, this, &NotifToast::hide, Qt::SingleShotConnection);
-    slide_anim_->start();
+    QFrame::mouseReleaseEvent(e);
 }
 
 } // namespace fincept::ui

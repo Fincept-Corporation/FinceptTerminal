@@ -20,9 +20,9 @@ void MattermostProvider::save_fields(SettingsRepository& r, const QString& cat) 
     r.set(cat + ".username", username_, cat);
 }
 
-void MattermostProvider::send(const NotificationRequest& req, std::function<void(bool, QString)> cb) {
+void MattermostProvider::send(const NotificationRequest& req, DeliveryCallback cb) {
     if (!is_configured()) {
-        cb(false, "Not configured");
+        cb(not_configured());
         return;
     }
 

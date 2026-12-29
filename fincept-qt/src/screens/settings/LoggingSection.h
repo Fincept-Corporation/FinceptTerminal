@@ -33,6 +33,7 @@ class LoggingSection : public QWidget {
     /// already scrubbed (no paths, addresses, keys or tokens). GUI thread;
     /// reads only in-memory state.
     QString diagnostics_text() const;
+    static QString diagnostics_note();
 
     QComboBox* log_global_level_ = nullptr;
     QWidget* log_tag_list_ = nullptr; // VBox container for tag rows
@@ -57,6 +58,7 @@ class LoggingSection : public QWidget {
     QLabel* diag_title_ = nullptr;
     QLabel* diag_desc_ = nullptr;
     QPushButton* copy_diag_btn_ = nullptr;
+    QPushButton* save_diag_btn_ = nullptr;
 };
 
 } // namespace fincept::screens

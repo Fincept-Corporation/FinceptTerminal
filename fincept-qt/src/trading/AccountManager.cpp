@@ -85,8 +85,10 @@ void AccountManager::load_from_db() {
         return;
     }
     QMutexLocker lock(&mutex_);
-    for (auto& a : r.value())
-        accounts_.insert(a.account_id, std::move(a));
+    for (auto& a : r.value()) {
+        const QString id = a.account_id;
+        accounts_.emplace(id, std::move(a));
+    }
     LOG_DEBUG("AccountManager", QString("Loaded %1 broker accounts from DB").arg(accounts_.size()));
 
     // Restore a *tentative* connection state from the persisted token-expiry
@@ -397,6 +399,7 @@ void AccountManager::remove_account(const QString& account_id) {
             return;
         account = it.value();
         accounts_.erase(it);
+        market_data_problems_.remove(account_id);
     }
 
     // Remove credentials from SecureStorage
@@ -836,10 +839,31 @@ void AccountManager::set_connection_state(const QString& account_id, ConnectionS
         auto it = accounts_.find(account_id);
         if (it == accounts_.end())
             return;
-        it->state = state;
-        it->error_message = error;
+        const QString problem = market_data_problems_.value(account_id);
+        const bool no_prices = state == ConnectionState::Connected && !problem.isEmpty();
+        it->state = no_prices ? ConnectionState::Error : state;
+        it->error_message = no_prices ? problem : error;
+        state = it->state;
     }
     emit connection_state_changed(account_id, state);
+}
+
+void AccountManager::set_market_data_problem(const QString& account_id, const QString& why) {
+    {
+        QMutexLocker lock(&mutex_);
+        const auto it = accounts_.constFind(account_id);
+        const QString known = market_data_problems_.value(account_id);
+        if (it == accounts_.cend() || known == why)
+            return;
+        if (why.isEmpty())
+            market_data_problems_.remove(account_id);
+        else
+            market_data_problems_.insert(account_id, why);
+        const bool shows_it = it->state == ConnectionState::Error && !known.isEmpty() && it->error_message == known;
+        if (it->state != ConnectionState::Connected && !shows_it)
+            return; // signed out or failing for another reason: that is what the user should see
+    }
+    set_connection_state(account_id, ConnectionState::Connected);
 }
 
 ConnectionState AccountManager::connection_state(const QString& account_id) const {
@@ -1101,7 +1125,8 @@ void AccountManager::validate_all_sessions() {
                             self->clear_session(o.account_id); // drop the dead token from storage
                         else if (o.has_new_creds)
                             self->save_credentials(o.account_id, o.new_creds);
-                        self->set_connection_state(o.account_id, o.state, o.error);
+                        if (o.state != self->connection_state(o.account_id) || !o.error.isEmpty())
+                            self->set_connection_state(o.account_id, o.state, o.error);
                     }
                     self->sweeping_.store(false);
                 }

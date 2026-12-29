@@ -11,6 +11,8 @@
 #include <QSqlError>
 #include <QString>
 
+#include <functional>
+
 namespace fincept::db {
 
 /// What went wrong, independent of the driver's wording. Derived from the SQLite
@@ -94,6 +96,30 @@ void checkpoint_truncate(QSqlDatabase& db);
 /// May take seconds on a large database: call it off the GUI thread when you can,
 /// using that thread's own connection (Database::connection()).
 Result<void> backup_to(QSqlDatabase& db, const QString& path, SqlErrorKind* kind = nullptr);
+
+/// How a database file is used, in bytes. Freed pages stay in the file for later rows
+/// unless it `shrinks`: then shrink() can hand them back to the file system.
+struct FileUse {
+    qint64 live = 0;
+    qint64 free = 0;
+    bool shrinks = false;
+};
+FileUse file_use(QSqlDatabase& db);
+
+/// Makes an empty, new file one that shrinks. No effect on any other: call it before the
+/// first write.
+void prepare_new_file(QSqlDatabase& db);
+
+/// An older file becomes one that shrinks only by being written anew (VACUUM). Does that
+/// when it is worth the wait: at least `min_free` bytes and a quarter of the file are free,
+/// the rest can be written in a few seconds, and the disk has room for it. True when it was
+/// done. For the owning connection at start, before anybody else uses the file.
+bool rewrite_if_worth(QSqlDatabase& db, qint64 min_free = 64LL * 1024 * 1024);
+
+/// Hands free pages back to the file system, all but `keep` bytes that the next rows will
+/// want. Holds the write lock for some milliseconds at a time; `stop` is asked in between.
+/// Returns the bytes handed back; 0 for a file that does not shrink.
+qint64 shrink(QSqlDatabase& db, qint64 keep, const std::function<bool()>& stop);
 
 /// True when the SQLite library behind `db` has the FTS5 extension. Probes with a
 /// TEMP virtual table, so the database file itself is never written.

@@ -13,6 +13,8 @@
 #include "screens/ai_quant_lab/QuantModulePanel_GsHelpers.h"
 #include "screens/ai_quant_lab/QuantModulePanel_ResultCharts.h"
 #include "screens/ai_quant_lab/QuantModulePanel_Styles.h"
+#include "screens/ai_quant_lab/QuantResultLogic.h"
+#include "screens/ai_quant_lab/ViewShiftView.h"
 #include "ui/theme/Theme.h"
 
 #include <QAbstractItemView>
@@ -89,17 +91,22 @@ void QuantModulePanel::display_advanced_models_result(const QString& command, co
                                                          .arg(data.value("test_sequences").toInt())
                                                          .arg(data.value("horizon").toInt()),
                                                      accent));
-        const bool beats = payload.value("beats_baseline").toBool();
+        // Lower is better here, so the ratio is read from the other side: 1 against it.
+        const QJsonObject test = payload.value("baseline_test").toObject();
+        const auto lead = quant_logic::lead_of(test, 1.0, ratio);
+        const bool beats = lead == quant_logic::Lead::Real;
         QList<QWidget*> scores = {
             gs_make_card(tr("RMSE"), fmt_pct_safe(hold.value("rmse")), this),
             gs_make_card(tr("BASELINE RMSE"), fmt_pct_safe(base.value("rmse")), this),
             gs_make_card(tr("MSE / BASELINE"), fmt_num_safe(ratio, 3), this,
                          ratio.isDouble() ? (beats ? ui::colors::SUCCESS() : ui::colors::WARNING())
                                           : ui::colors::TEXT_SECONDARY()),
-            gs_make_card(tr("VERDICT"), beats ? tr("BEATS BASELINE") : tr("NO EDGE"), this,
+            gs_make_card(tr("VERDICT"), quant_logic::lead_text(lead, tr("BEATS BASELINE"), tr("NO EDGE")), this,
                          beats ? ui::colors::SUCCESS() : ui::colors::WARNING()),
         };
         results_layout_->addWidget(gs_card_row(scores, this));
+        if (const QString why = quant_logic::lead_reason(lead, test); !why.isEmpty())
+            results_layout_->addWidget(qc_caption(why));
         QList<QWidget*> direction = {
             gs_make_card(tr("DIRECTION HIT RATE"), fmt_pct_safe(hold.value("directional_accuracy"), 1), this),
             gs_make_card(tr("BASELINE HIT RATE"), fmt_pct_safe(base.value("directional_accuracy"), 1), this),
@@ -560,6 +567,10 @@ void QuantModulePanel::display_portfolio_opt_result(const QString& command, cons
             gs_make_card(tr("METHOD"), "BL", this),
         };
         results_layout_->addWidget(gs_card_row(bl, this));
+        results_layout_->addWidget(gs_section_header(tr("WHAT THE VIEWS CHANGED"), accent));
+        auto* shift = new ViewShiftView(this);
+        shift->set_result(payload);
+        results_layout_->addWidget(shift);
     }
 
     if (!weights.isEmpty()) {

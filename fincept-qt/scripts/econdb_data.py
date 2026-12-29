@@ -123,7 +123,7 @@ async def create_temp_token() -> str:
     """Create a temporary API token from EconDB"""
     url = f"{ECONDB_BASE_URL}/user/create_token/?reset=0"
     try:
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(trust_env=True) as session:
             async with session.get(url, timeout=10) as response:
                 if response.status == 200:
                     data = await response.json()
@@ -135,7 +135,7 @@ async def create_temp_token() -> str:
 async def make_econdb_request(url: str, token: Optional[str] = None) -> Dict:
     """Make async request to EconDB API"""
     try:
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(trust_env=True) as session:
             # Add token to URL if provided
             request_url = f"{url}&token={token}" if token and "?" in url else url
             async with session.get(request_url, timeout=20) as response:

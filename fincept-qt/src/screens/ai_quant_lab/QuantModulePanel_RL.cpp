@@ -3,6 +3,7 @@
 // RL Trading panel — train RL agents (PPO/DQN/A2C/SAC/TD3) on yfinance data
 // with live progress + log console. Extracted from QuantModulePanel.cpp to keep
 // that file maintainable.
+#include "core/market/MarketProfile.h"
 #include "screens/ai_quant_lab/QuantModulePanel.h"
 #include "screens/ai_quant_lab/QuantModulePanel_Common.h"
 #include "screens/ai_quant_lab/QuantModulePanel_GsHelpers.h"
@@ -15,11 +16,11 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPlainTextEdit>
-#include <QTabWidget>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QString>
+#include <QTabWidget>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -81,7 +82,8 @@ QWidget* QuantModulePanel::build_rl_trading_panel() {
         tl->addWidget(build_input_row(tr("RL Algorithm"), algo, page));
 
         auto* ticker = new QLineEdit(page);
-        ticker->setPlaceholderText(tr("e.g. AAPL — daily bars fetched from Yahoo Finance"));
+        ticker->setPlaceholderText(tr("e.g. %1 — daily bars fetched from Yahoo Finance")
+                                       .arg(core::market::home_symbol_list(QStringLiteral("AAPL"))));
         ticker->setText(series_default_symbol()); // the user's first watchlist symbol, else SPY
         ticker->setStyleSheet(input_ss());
         text_inputs_["rl_ticker"] = ticker;
@@ -108,7 +110,8 @@ QWidget* QuantModulePanel::build_rl_trading_panel() {
             // inside yfinance with an opaque traceback instead of here.
             const QString tk = text_inputs_["rl_ticker"]->text().trimmed().toUpper();
             if (tk.isEmpty()) {
-                display_error(tr("Enter a ticker (e.g. AAPL, SPY, MSFT) before training."));
+                display_error(tr("Enter a ticker (e.g. %1) before training.")
+                                  .arg(core::market::home_symbol_list(QStringLiteral("AAPL,SPY,MSFT"))));
                 return;
             }
             if (rl_log_console_ && rl_progress_bar_ && rl_progress_stats_) {

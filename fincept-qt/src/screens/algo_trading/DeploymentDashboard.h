@@ -62,12 +62,17 @@ class DeploymentDashboard : public QWidget {
     void apply_equity(const QHash<QString, QVector<fincept::services::algo::AlgoEquityPoint>>& curves);
     /// Fills + log of the selected deployment (worker thread; debounced on selection changes).
     void load_history(const QString& deployment_id);
+    /// VS BACKTEST: its fills against the strategy's saved backtest summary.
+    void push_check(const QString& deployment_id, const QVector<fincept::services::algo::AlgoTradeRow>& fills,
+                    const QJsonObject& backtest);
     void push_conditions(const QString& deployment_id);
     void on_selection(const QString& deployment_id);
     void toggle_pause(const QString& deployment_id);
+    void request_resume(const QString& deployment_id);
     void request_stop(const QString& deployment_id);
     void request_remove(const QString& deployment_id);
     void request_stop_all();
+    void deploy_again(const QString& deployment_id);
     void open_log(const QString& deployment_id);
     const fincept::services::algo::AlgoDeployment* find(const QString& deployment_id) const;
     bool has_position(const QString& deployment_id) const;
@@ -85,6 +90,8 @@ class DeploymentDashboard : public QWidget {
     // A confirmed STOP the engine has not reported "stopped" for yet: the row says STOPPING…
     // instead of RUNNING, and a second stop is blocked.
     QSet<QString> stop_pending_;
+    QSet<QString> settling_;       ///< stopped, but its last live order is still on its way
+    QHash<QString, qint64> heard_; ///< last sign of life of each running deployment (epoch ms)
     QTimer* age_timer_ = nullptr;
     QTimer* equity_timer_ = nullptr;
     QTimer* history_timer_ = nullptr;

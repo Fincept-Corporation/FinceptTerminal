@@ -21,6 +21,9 @@ class QPushButton;
 
 namespace fincept::screens {
 
+namespace pfmt {
+class PortfolioNoticeBar;
+}
 class PortfolioCommandBar;
 class PortfolioStatsRibbon;
 class PortfolioStatusBar;
@@ -40,7 +43,8 @@ class PortfolioScreen : public QWidget, public IStatefulScreen, public IGroupLin
   public:
     explicit PortfolioScreen(QWidget* parent = nullptr);
 
-    /// ISectionLinked — the detail tabs "sectors" "perf_risk" "optimization" "quantstats" "reports"
+    /// ISectionLinked — the detail tabs "sectors" "fundamentals" "perf_risk" "decisions" "optimization"
+    /// "quantstats" "reports"
     /// "indices" "risk" "tax_lots" "income" "planning" "economics", "positions" (the main view),
     /// "new" (the CREATE NEW dialog; nothing is created without its OK) and "portfolio:<id>" (selects
     /// it as the list does). focus = a held symbol: that holding is selected.
@@ -120,6 +124,13 @@ class PortfolioScreen : public QWidget, public IStatefulScreen, public IGroupLin
     void open_cash_dialog();
     void open_split_dialog();
     void open_settings_dialog();
+    /// Import a file and tell what came of it. A list of holdings that overlaps with the portfolio
+    /// needs an answer first: the same account, or another one?
+    void run_import(const QString& file_path, portfolio::ImportMode mode, const QString& target_id,
+                    portfolio::HoldingsSource source = portfolio::HoldingsSource::Unknown);
+    /// A split the market made and the ledger does not have: says so above the content, with the
+    /// choice to record it or to state that the units include it already.
+    void update_split_notice();
     /// Market info (sector, country, 52-week range, yield) for the blotter / income views.
     void refresh_allocation();
     /// The FFN view, created (and added to the content stack) on first use.
@@ -134,6 +145,9 @@ class PortfolioScreen : public QWidget, public IStatefulScreen, public IGroupLin
     PortfolioCommandBar* command_bar_ = nullptr;
     PortfolioStatsRibbon* stats_ribbon_ = nullptr;
     PortfolioStatusBar* status_bar_ = nullptr;
+    pfmt::PortfolioNoticeBar* split_notice_ = nullptr;
+    QPushButton* record_split_btn_ = nullptr;
+    QPushButton* settle_split_btn_ = nullptr;
     QStackedWidget* content_stack_ = nullptr;
 
     // Content pages

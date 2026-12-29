@@ -2,6 +2,7 @@
 #include "screens/relationship_map/RelationshipGraphScene.h"
 
 #include "screens/relationship_map/RelationshipMapFormat.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/LoadingSkeleton.h"
@@ -117,7 +118,8 @@ QStringList rgs_columns(RelGroup g) {
         case RelGroup::Sectors:
             return {RelationshipGraphScene::tr("WEIGHT"), RelationshipGraphScene::tr("VALUE"), QString()};
         case RelGroup::Correlated:
-            return {RelationshipGraphScene::tr("ρ 1Y"), RelationshipGraphScene::tr("β"), RelationshipGraphScene::tr("1Y RET")};
+            return {RelationshipGraphScene::tr("ρ 1Y"), RelationshipGraphScene::tr("β"),
+                    RelationshipGraphScene::tr("RETURN")};
         case RelGroup::Subsidiaries:
             return {QString(), QString(), RelationshipGraphScene::tr("JURISDICTION")};
         case RelGroup::SupplyChain:
@@ -730,7 +732,8 @@ class RgsNodeItem : public QGraphicsItem {
         const double cell_h = lfm.height() + sfm.height() + 4;
         for (int i = 0; i < center_.stat_labels.size() && i < 6; ++i) {
             const double cx = r.left() + pad + (i % 3) * cell_w;
-            const double cy = y + (i / 3) * cell_h;
+            const int row = i / 3;
+            const double cy = y + row * cell_h;
             p->setFont(lf);
             p->setPen(QColor(colors::TEXT_TERTIARY()));
             p->drawText(QRectF(cx, cy, cell_w - 6, lfm.height()), Qt::AlignLeft | Qt::AlignVCenter, center_.stat_labels[i]);
@@ -1132,11 +1135,15 @@ QString rgs_summary(const RelGraphGroup& g, const RelationshipData& d) {
         case RelGroup::Sectors:
             parts << RelationshipGraphScene::tr("%1 sectors").arg(g.total_rows);
             break;
-        case RelGroup::Correlated:
-            parts << RelationshipGraphScene::tr("daily returns %1").arg(d.correlation.window.isEmpty()
-                                                                             ? QStringLiteral("1y")
-                                                                             : d.correlation.window);
+        case RelGroup::Correlated: {
+            // A company listed since: its peers and the index are measured from the same day.
+            const QDate from = d.correlation.short_history_from(d.company.ticker);
+            parts << (from.isValid()
+                          ? RelationshipGraphScene::tr("daily returns since %1").arg(fmt::calendar_date(from))
+                          : RelationshipGraphScene::tr("daily returns %1")
+                                .arg(d.correlation.window.isEmpty() ? QStringLiteral("1y") : d.correlation.window));
             break;
+        }
         case RelGroup::Subsidiaries:
             parts << RelationshipGraphScene::tr("%1 of %2").arg(shown_real).arg(g.total_rows);
             if (!d.subsidiaries_filing.form.isEmpty())

@@ -1,11 +1,16 @@
 // src/algo_engine/fno/FnoExecution.cpp
 #include "algo_engine/fno/FnoExecution.h"
 
+#include "algo_engine/AlgoLegJson.h"
+#include "algo_engine/AlgoProduct.h"
 #include "algo_engine/fno/FnoLegResolver.h"
+#include "trading/TradeSizing.h"
 
 #include <QJsonObject>
 
 #include <algorithm>
+#include <numeric>
+#include <utility>
 
 namespace fincept::algo::fno {
 
@@ -23,7 +28,7 @@ namespace fincept::algo::fno {
 //      "20YY" for years 00-99.
 //
 // Approach: convert "DD-MMM-YY" → "DD-MMM-20YY" and parse with "dd-MMM-yyyy".
-static QDate parse_expiry_date(const QString& s) {
+QDate expiry_date(const QString& s) {
     // Expected format: "DD-MMM-YY" (length 9, e.g. "26-JUN-25").
     if (s.length() >= 9 && s[2] == QChar('-') && s[6] == QChar('-')) {
         const QString day = s.left(2);
@@ -65,7 +70,7 @@ QString resolve_expiry(const QString& mode, const QString& value, const QStringL
     QVector<DateStr> future;
     future.reserve(available_expiries.size());
     for (const QString& e : available_expiries) {
-        const QDate d = parse_expiry_date(e);
+        const QDate d = expiry_date(e);
         if (d.isValid() && d >= today)
             future.append({d, e});
     }
@@ -126,7 +131,7 @@ QVector<fincept::algo::AlgoOrderLeg> resolve_entry_legs(const fincept::services:
     const QVector<AlgoFnoLeg> leg_rules = fno_legs_from_json(strategy_legs);
     if (leg_rules.isEmpty()) {
         if (error)
-            *error = QStringLiteral("the strategy has no F&O legs");
+            *error = FnoLegResolver::tr("the strategy has no F&O legs");
         return {};
     }
     const QVector<ResolvedLeg> resolved = FnoLegResolver::resolve(leg_rules, chain);
@@ -138,9 +143,8 @@ QVector<fincept::algo::AlgoOrderLeg> resolve_entry_legs(const fincept::services:
     auto refuse = [&](int i, const QString& why) -> QVector<AlgoOrderLeg> {
         if (error) {
             const AlgoFnoLeg& rule = leg_rules[i];
-            *error = QStringLiteral("leg %1 (%2 %3 %4) cannot be resolved: %5")
-                         .arg(i + 1)
-                         .arg(rule.side, rule.kind, rule.strike_mode, why);
+            *error = FnoLegResolver::tr("leg %1 (%2 %3 %4): %5")
+                         .arg(QString::number(i + 1), rule.side, rule.kind, rule.strike_mode, why);
         }
         return {};
     };
@@ -151,7 +155,9 @@ QVector<fincept::algo::AlgoOrderLeg> resolve_entry_legs(const fincept::services:
     for (int i = 0; i < resolved.size(); ++i) {
         const ResolvedLeg& rl = resolved[i];
         if (!rl.valid)
-            return refuse(i, rl.error.isEmpty() ? QStringLiteral("no matching contract") : rl.error);
+            return refuse(i, rl.error);
+        if (rl.lots <= 0)
+            return refuse(i, FnoLegResolver::tr("%1 lots").arg(rl.lots));
 
         const bool is_call = (rl.kind == QLatin1String("CE"));
 
@@ -165,9 +171,9 @@ QVector<fincept::algo::AlgoOrderLeg> resolve_entry_legs(const fincept::services:
             }
         }
         if (!row)
-            return refuse(i, QStringLiteral("contract not found in the option chain"));
+            return refuse(i, FnoLegResolver::tr("the option chain has no contract %1").arg(rl.symbol));
         if (row->lot_size <= 0)
-            return refuse(i, QStringLiteral("lot size unknown for %1").arg(rl.symbol));
+            return refuse(i, FnoLegResolver::tr("the lot size of %1 is unknown").arg(rl.symbol));
 
         AlgoOrderLeg leg;
         leg.symbol = rl.symbol;
@@ -177,7 +183,21 @@ QVector<fincept::algo::AlgoOrderLeg> resolve_entry_legs(const fincept::services:
         leg.price = is_call ? row->ce_quote.ltp : row->pe_quote.ltp;
         leg.is_call = is_call;
         leg.strike = rl.strike;
-        out.append(leg);
+        // Neither the order-value limit nor the stop-loss works from a premium nobody knows.
+        if (!(leg.price > 0))
+            return refuse(i, FnoLegResolver::tr("the option chain has no price of %1").arg(rl.symbol));
+
+        // Two rules may end on one contract (ATM and delta 0.5, say). The position in it is one,
+        // so there is one order for it - and none when the rules contradict each other.
+        const auto same = std::find_if(out.begin(), out.end(), [&leg](const AlgoOrderLeg& other) {
+            return other.instrument_token == leg.instrument_token;
+        });
+        if (same == out.end())
+            out.append(leg);
+        else if (same->side == leg.side)
+            same->quantity += leg.quantity;
+        else
+            return refuse(i, FnoLegResolver::tr("another leg trades %1 the other way round").arg(rl.symbol));
     }
 
     return out;
@@ -211,29 +231,58 @@ QVector<fincept::algo::AlgoOrderLeg> build_exit_legs(const QVector<fincept::algo
 // build_basket_request
 // ---------------------------------------------------------------------------
 
-fincept::trading::BasketOrderRequest build_basket_request(const QVector<fincept::algo::AlgoOrderLeg>& legs,
-                                                          const QString& product_type) {
+LegBasket build_basket_request(const QVector<fincept::algo::AlgoOrderLeg>& legs, const QString& product_type,
+                               const std::function<double(const QString& symbol)>& largest) {
     using namespace fincept::trading;
 
-    const ProductType product = (product_type == QLatin1String("CNC") || product_type == QLatin1String("delivery"))
-                                    ? ProductType::Delivery
-                                    : ProductType::Margin; // F&O baskets are margin/NRML
+    const ProductType product = fincept::algo::algo_basket_product(product_type);
 
-    BasketOrderRequest basket;
-    basket.strategy_name = QStringLiteral("algo_fno_basket");
-    basket.orders.reserve(legs.size());
-    for (const auto& leg : legs) {
+    LegBasket basket;
+    basket.request.strategy_name = QStringLiteral("algo_fno_basket");
+    // An entry sells no option whose cover was refused, and an exit keeps the cover of a short leg
+    // that could not be bought back.
+    basket.request.legs_belong_together = true;
+    for (int leg = 0; leg < legs.size(); ++leg) {
         UnifiedOrder o;
-        o.symbol = leg.symbol;
-        o.exchange = QStringLiteral("NFO");
-        o.side = (leg.side == QLatin1String("BUY")) ? OrderSide::Buy : OrderSide::Sell;
+        o.symbol = legs[leg].symbol;
+        o.exchange = fincept::algo::algo_basket_exchange();
+        o.side = (legs[leg].side == QLatin1String("BUY")) ? OrderSide::Buy : OrderSide::Sell;
         o.order_type = OrderType::Market;
-        o.quantity = leg.quantity;
         o.price = 0; // market
         o.product_type = product;
-        basket.orders.append(o);
+        const auto pieces = order_pieces(legs[leg].quantity, largest ? largest(o.symbol) : 0);
+        for (const double quantity : pieces) {
+            o.quantity = quantity;
+            basket.request.orders.append(o);
+            basket.leg_of_order.append(leg);
+        }
     }
     return basket;
+}
+
+// ---------------------------------------------------------------------------
+// match_basket_results
+// ---------------------------------------------------------------------------
+
+QVector<int> match_basket_results(const QVector<fincept::trading::UnifiedOrder>& orders,
+                                  const QVector<fincept::trading::BasketOrderResult::OrderResult>& results) {
+    QVector<int> sent(orders.size());
+    std::iota(sent.begin(), sent.end(), 0);
+    std::stable_partition(sent.begin(), sent.end(),
+                          [&orders](int i) { return orders[i].side == fincept::trading::OrderSide::Buy; });
+
+    QVector<int> result_of(orders.size(), -1);
+    QVector<bool> taken(results.size(), false);
+    for (const int order : std::as_const(sent)) {
+        for (int r = 0; r < results.size(); ++r) {
+            if (taken[r] || results[r].symbol != orders[order].symbol)
+                continue;
+            result_of[order] = r;
+            taken[r] = true;
+            break;
+        }
+    }
+    return result_of;
 }
 
 // ---------------------------------------------------------------------------
@@ -241,40 +290,11 @@ fincept::trading::BasketOrderRequest build_basket_request(const QVector<fincept:
 // ---------------------------------------------------------------------------
 
 QJsonArray leg_positions_to_json(const QVector<fincept::algo::AlgoLegPosition>& legs) {
-    QJsonArray arr;
-    for (const auto& l : legs) {
-        QJsonObject o;
-        o["symbol"] = l.symbol;
-        o["token"] = static_cast<double>(l.instrument_token);
-        o["is_call"] = l.is_call;
-        o["strike"] = l.strike;
-        o["side_sign"] = l.side_sign;
-        o["quantity"] = l.quantity;
-        o["entry_price"] = l.entry_price;
-        arr.append(o);
-    }
-    return arr;
+    return fincept::algo::algo_legs_to_json(legs);
 }
 
 QVector<fincept::algo::AlgoLegPosition> leg_positions_from_json(const QJsonArray& arr) {
-    using fincept::algo::AlgoLegPosition;
-    QVector<AlgoLegPosition> out;
-    out.reserve(arr.size());
-    for (const auto& v : arr) {
-        const QJsonObject o = v.toObject();
-        AlgoLegPosition l;
-        l.symbol = o.value("symbol").toString();
-        l.instrument_token = static_cast<qint64>(o.value("token").toDouble());
-        l.is_call = o.value("is_call").toBool();
-        l.strike = o.value("strike").toDouble();
-        l.side_sign = o.value("side_sign").toInt();
-        l.quantity = o.value("quantity").toDouble();
-        l.entry_price = o.value("entry_price").toDouble();
-        l.current_price = l.entry_price; // re-marked on the next tick
-        l.unrealized_pnl = 0;
-        out.append(l);
-    }
-    return out;
+    return fincept::algo::algo_legs_from_json(arr);
 }
 
 // ---------------------------------------------------------------------------

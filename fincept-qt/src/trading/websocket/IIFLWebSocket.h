@@ -27,17 +27,16 @@
 // marketdata login) and passes them to the constructor, so this adapter does
 // not perform the login itself.
 //
-// Subscribe contract: tokens are exchangeInstrumentIDs. The exchangeSegment is
-// resolved per token from InstrumentService (brexchange → XTS segment code);
-// tokens with no mapping default to set_default_exchange().
+// A listing's feed key is "<exchangeSegment>|<exchangeInstrumentID>" ("1|2885"); every
+// frame repeats both.
 
 #include "trading/websocket/BrokerWebSocketBase.h"
 
-#include <QHash>
-#include <QSet>
 #include <QString>
-#include <QVector>
+#include <QStringList>
 
+class QJsonArray;
+class QJsonValue;
 class QNetworkAccessManager;
 
 namespace fincept {
@@ -59,17 +58,9 @@ class IIFLWebSocket : public BrokerWebSocketBase {
     void close() override;
     bool is_connected() const override;
 
-    /// Subscribe by exchangeInstrumentID. Subscribes Quote (1501) + Depth (1502)
-    /// so consumers receive both a quote stream and the order book.
-    void subscribe(const QVector<qint64>& tokens) override;
-
-    void unsubscribe() override;
-    void unsubscribe(const QVector<qint64>& tokens);
-
-    /// Default exchange used when a token has no InstrumentService mapping.
-    void set_default_exchange(const QString& exchange) { default_exchange_ = exchange; }
-
   protected:
+    QString feed_key(const fincept::trading::Instrument& inst) const override;
+    void send_feed_request(const QStringList& feed_keys, bool subscribe) override;
     void on_data_stall() override;
 
   private slots:
@@ -82,31 +73,22 @@ class IIFLWebSocket : public BrokerWebSocketBase {
     void handle_engineio(const QString& packet);
     void handle_socketio_event(const QString& payload); // payload after the "42" prefix
 
-    // HTTP subscription (POST = subscribe, PUT = unsubscribe).
-    void http_subscription(const QVector<qint64>& tokens, bool subscribe);
-
-    // Map Fincept/broker exchange → XTS exchangeSegment code.
-    static int xts_segment(const QString& exchange);
-    // Map XTS exchangeSegment code → normalised exchange string.
-    static QString segment_to_exchange(int segment);
-
-    int segment_for_token(qint64 token) const;
+    // HTTP subscription (POST = subscribe, PUT = unsubscribe) to one kind of data.
+    void http_subscription(const QJsonArray& instruments, int xts_code, bool subscribe);
 
     // Parse one XTS market-data JSON object and emit tick/depth.
-    void handle_market_data(const QString& event, const class QJsonValue& data);
+    void handle_market_data(const QJsonValue& data);
 
     QString market_token_;
     QString user_id_;
-    QString default_exchange_ = "NSE";
 
     WebSocketClient* ws_ = nullptr;
     QNetworkAccessManager* nam_ = nullptr; // dedicated NAM for the per-request Authorization header
     bool sio_connected_ = false;
 
-    QSet<qint64> subscribed_tokens_;
+    static constexpr int kSubscribeBatch = 50; // instruments XTS takes in one request
 
     // XTS message codes.
-    static constexpr int kCodeLtp = 1512;
     static constexpr int kCodeQuote = 1501;
     static constexpr int kCodeDepth = 1502;
     static constexpr int kCodeOi = 1510;

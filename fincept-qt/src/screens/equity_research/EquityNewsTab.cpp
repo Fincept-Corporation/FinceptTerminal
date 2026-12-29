@@ -3,9 +3,11 @@
 
 #include "core/events/EventBus.h"
 #include "services/equity/EquityResearchService.h"
+#include "services/equity/NewsTone.h"
 #include "services/news/NewsService.h"
 #include "ui/theme/Theme.h"
 
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -251,26 +253,20 @@ void EquityNewsTab::populate(const QVector<services::equity::NewsArticle>& artic
 
     // Aggregate tone: counts and the mean score of the headlines on screen.
     if (tone_label_) {
-        int bull = 0, bear = 0, flat = 0;
-        double sum = 0.0;
-        for (const auto& a : articles) {
-            sum += a.sentiment_score;
-            if (a.sentiment == QLatin1String("BULLISH"))
-                ++bull;
-            else if (a.sentiment == QLatin1String("BEARISH"))
-                ++bear;
-            else
-                ++flat;
-        }
-        const double mean = articles.isEmpty() ? 0.0 : sum / articles.size();
-        tone_label_->setText(articles.isEmpty() ? QString()
-                                                : tr("TONE %1%2   ▲%3  ▼%4  •%5")
-                                                      .arg(mean >= 0 ? "+" : "")
-                                                      .arg(QString::number(mean, 'f', 2))
-                                                      .arg(bull)
-                                                      .arg(bear)
-                                                      .arg(flat));
+        const auto tone = services::equity::news_tone(articles, QDateTime::currentSecsSinceEpoch());
+        QString text;
+        if (tone.scored() > 0)
+            text = tr("TONE %1%2   ▲%3  ▼%4  •%5")
+                       .arg(tone.mean >= 0 ? "+" : "")
+                       .arg(QString::number(tone.mean, 'f', 2))
+                       .arg(tone.bullish)
+                       .arg(tone.bearish)
+                       .arg(tone.neutral);
+        if (tone.not_scored > 0)
+            text += (text.isEmpty() ? QString() : QStringLiteral("   ")) + tr("%1 not scored").arg(tone.not_scored);
+        tone_label_->setText(text);
         tone_label_->setToolTip(tr("Mean finance-tuned VADER score of the headlines below (-1 bearish … +1 bullish). "
+                                   "Only English headlines are scored; the others are not counted as neutral. "
                                    "The Sentiment tab blends this with price momentum, weighting recent news more."));
     }
 
@@ -327,6 +323,12 @@ void EquityNewsTab::populate(const QVector<services::equity::NewsArticle>& artic
                                       : art.sentiment == QLatin1String("BEARISH") ? QStringLiteral("bear")
                                                                                   : QStringLiteral("flat"));
             tone->setToolTip(tr("Headline tone (finance-tuned VADER), -1 bearish … +1 bullish"));
+            meta_hl->addWidget(tone);
+        } else if (!art.scored) {
+            auto* tone = new QLabel(tr("NOT SCORED"));
+            tone->setObjectName(QStringLiteral("newsTone"));
+            tone->setProperty("tone", QStringLiteral("flat"));
+            tone->setToolTip(tr("The tone model reads English only"));
             meta_hl->addWidget(tone);
         }
         text_col->addLayout(meta_hl);

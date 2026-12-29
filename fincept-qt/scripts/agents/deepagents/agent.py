@@ -173,7 +173,7 @@ def create_agent(
     interrupt_on = config.get("interrupt_on",  {"execute": True, "write_file": True})
     debug        = config.get("debug",         False)
 
-    # Resolve model via library utility (handles str format like "openai:gpt-4o" too)
+    # Resolve model via library utility (handles str format like "openai:gpt-6.2-sol" too)
     resolved_model = resolve_model(model)
 
     # Backend

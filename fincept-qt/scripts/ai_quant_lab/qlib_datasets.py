@@ -1084,6 +1084,8 @@ def run_command(command: str, params: Dict[str, Any]) -> Dict[str, Any]:
 if __name__ == "__main__":
     sys.path.insert(0, str(HERE.parent))
     import fincept_json
+    if sys.argv[2:3] == ["--stdin"]:  # the terminal's way: a Windows command line ends at 32,767 characters
+        sys.argv[2] = sys.stdin.read()
     _cmd = sys.argv[1] if len(sys.argv) > 1 else "dataset_info"
     _params = json.loads(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].strip() else {}
     _fd = os.dup(1)

@@ -30,7 +30,7 @@ namespace fincept::services {
 struct RegenerateRequest {
     qint64 report_id = 0;    ///< library id; 0 = the report open in the Report Builder
     bool refresh_data = true;
-    QStringList formats;     ///< "pdf" | "odt" | "md" | "html"
+    QStringList formats;     ///< names of ReportExportJob::format_from_name(): "pdf", "docx", …
     QString folder;          ///< files are named "<title> <yyyy-MM-dd>.<ext>" in it …
     QString explicit_path;   ///< … unless one exact path is given (single format)
     QString trigger;         ///< scheduled | missed | start | manual | mcp

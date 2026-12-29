@@ -23,7 +23,7 @@ class EmptyState;
 namespace fincept::screens {
 
 /// Comprehensive in-app documentation browser for all terminal features.
-/// Organized by category with skill-level guidance (Beginner → Pro).
+/// Organized by category, one page for each screen.
 class DocsScreen : public QWidget, public ISectionLinked {
     Q_OBJECT
   public:
@@ -76,6 +76,7 @@ class DocsScreen : public QWidget, public ISectionLinked {
 
     // ── Content page builders ────────────────────────────────────────────────
     QWidget* page_welcome();
+    QWidget* page_whats_new();
     QWidget* page_getting_started();
     QWidget* page_keyboard_shortcuts();
 
@@ -94,6 +95,7 @@ class DocsScreen : public QWidget, public ISectionLinked {
     QWidget* page_paper_trading();
     QWidget* page_algo_trading();
     QWidget* page_backtesting();
+    QWidget* page_trade_journal();
 
     // Research & Analytics
     QWidget* page_equity_research();
@@ -113,6 +115,7 @@ class DocsScreen : public QWidget, public ISectionLinked {
     // Data Sources
     QWidget* page_dbnomics();
     QWidget* page_economics();
+    QWidget* page_calendars();
     QWidget* page_akshare();
     QWidget* page_gov_data();
     QWidget* page_data_sources();

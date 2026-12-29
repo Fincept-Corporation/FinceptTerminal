@@ -803,14 +803,7 @@ QWidget* PricingScreen::build_enterprise_card() {
     vl->addWidget(rule);
     vl->addSpacing(14);
 
-    const QStringList features = {
-        tr("Proprietary and private datasets with deeper point-in-time history"),
-        tr("Multi-agent AI research — AI credits included, private dataroom"),
-        tr("41 modules across six research desks"),
-        tr("SSO/SAML, audit logs and role-based access"),
-        tr("SLA-backed priority support"),
-    };
-    for (const QString& f : features) {
+    for (const QString& f : ent::selling_point_titles()) {
         auto* feat = new QLabel(pricing_bullet() + f, card);
         feat->setObjectName("planFeature");
         feat->setWordWrap(true);

@@ -15,6 +15,7 @@
 namespace fincept::ui {
 class BarChart;
 class EmptyState;
+class InsightList;
 class LoadingSkeleton;
 } // namespace fincept::ui
 
@@ -112,6 +113,7 @@ class ProfileScreen : public QWidget, public ISectionLinked {
     QTableWidget* usg_daily_table_ = nullptr;
     fincept::ui::BarChart* usg_daily_chart_ = nullptr; // credits per day, the 30-day series
     QTableWidget* usg_endpoint_table_ = nullptr;
+    fincept::ui::InsightList* usg_outlook_ = nullptr; // how long the credits last
 
     // Billing
     QLabel* bill_plan_ = nullptr;

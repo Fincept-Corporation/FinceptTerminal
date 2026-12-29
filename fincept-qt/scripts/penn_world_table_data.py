@@ -1,207 +1,143 @@
 """
 Penn World Tables Data Fetcher
 Fetches national accounts, productivity, and living standards data from the Penn World
-Tables (PWT 10.x) for 183 countries from 1950 to 2019.
+Table for 185 countries from 1950 (no key required). Read from the official workbook on
+DataverseNL; the edition and the definitions of the variables come from the workbook itself.
 """
 import sys
 import json
 import os
+import re
+from typing import Dict, Any, List
+
 import requests
-from typing import Dict, Any, Optional, List
 
-API_KEY = os.environ.get('PWT_API_KEY', '')
-BASE_URL = "https://dataverse.nl/api/v1"
+import fincept_connector as fc
+import fincept_json
 
-session = requests.Session()
-adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=3)
-session.mount('https://', adapter)
-session.mount('http://', adapter)
+BASE_URL = "https://dataverse.nl/api"
+PWT_DATASET_DOI = "doi:10.34894/FABVLR"  # version 11.0
+DATASET_PAGE = f"https://dataverse.nl/dataset.xhtml?persistentId={PWT_DATASET_DOI}"
 
-PWT_DATASET_DOI = "doi:10.34894/QT5BCC"
-PWT_DATAVERSE = "https://dataverse.nl"
+# The variables of the workbook (their definitions are read from it)
+PWT_VARIABLES = ("rgdpe", "rgdpo", "pop", "emp", "avh", "hc", "ccon", "cda", "cgdpe", "cgdpo", "cn", "ck", "ctfp",
+                 "cwtfp", "rgdpna", "rconna", "rdana", "rnna", "rkna", "rtfpna", "rwtfpna", "labsh", "irr", "delta",
+                 "xr", "pl_con", "pl_da", "pl_gdpo", "i_cig", "i_xm", "i_xr", "i_outlier", "i_irr", "cor_exp",
+                 "csh_c", "csh_i", "csh_g", "csh_x", "csh_m", "csh_r", "pl_c", "pl_i", "pl_g", "pl_x", "pl_m",
+                 "pl_n", "pl_k")
 
-PWT_INDICATORS = {
-    "rgdpe": "Expenditure-side real GDP (PPP, millions 2017 USD)",
-    "rgdpo": "Output-side real GDP (PPP, millions 2017 USD)",
-    "pop": "Population (millions)",
-    "emp": "Employment (millions)",
-    "avh": "Average annual hours worked per worker",
-    "hc": "Human capital index",
-    "ccon": "Real consumption (millions 2017 USD)",
-    "cda": "Real domestic absorption (millions 2017 USD)",
-    "cgdpe": "Expenditure-side real GDP per capita (2017 USD)",
-    "cgdpo": "Output-side real GDP per capita (2017 USD)",
-    "cn": "Capital stock (millions 2017 USD)",
-    "ck": "Capital services (millions 2017 USD)",
-    "ctfp": "TFP relative to USA (output-side)",
-    "cwtfp": "Welfare-relevant TFP",
-    "rgdpna": "Real GDP at constant 2017 national prices (millions)",
-    "rconna": "Real consumption at constant 2017 national prices",
-    "rdana": "Real domestic absorption at constant 2017 national prices",
-    "rnna": "Capital stock at constant 2017 national prices",
-    "rkna": "Capital services at constant 2017 national prices",
-    "rtfpna": "TFP at constant national prices (2017=1)",
-    "labsh": "Share of labour compensation in GDP",
-    "irr": "Real internal rate of return",
-    "delta": "Average depreciation rate of capital stock",
-    "xr": "Exchange rate (LCU to USD)",
-    "pl_con": "Price level of consumption",
-    "pl_da": "Price level of domestic absorption",
-    "pl_gdpo": "Price level of output-side GDP",
-    "i_cig": "Investment-consumption-government shares",
-    "i_xm": "Export-import shares",
-    "i_outlier": "Outlier flag",
-    "i_irr": "IRR flag",
-    "cor_exp": "Correlation with expenditure-side data",
-    "statcap": "Statistical capacity indicator",
-    "csh_c": "Share of household consumption in GDP",
-    "csh_i": "Share of gross capital formation in GDP",
-    "csh_g": "Share of government consumption in GDP",
-    "csh_x": "Share of merchandise exports in GDP",
-    "csh_m": "Share of merchandise imports in GDP",
-    "csh_r": "Share of residual trade in GDP",
-    "pl_c": "Price level of consumption (USA=1)",
-    "pl_i": "Price level of capital formation",
-    "pl_g": "Price level of government consumption",
-    "pl_x": "Price level of exports",
-    "pl_m": "Price level of imports",
-    "pl_n": "Price level of capital stock",
-    "pl_k": "Price level of capital services",
-}
-
-PWT_COUNTRIES = {
-    "USA": "United States", "GBR": "United Kingdom", "DEU": "Germany",
-    "FRA": "France", "JPN": "Japan", "CHN": "China", "IND": "India",
-    "BRA": "Brazil", "RUS": "Russia", "CAN": "Canada", "AUS": "Australia",
-    "KOR": "South Korea", "ESP": "Spain", "ITA": "Italy", "MEX": "Mexico",
-    "IDN": "Indonesia", "NLD": "Netherlands", "SAU": "Saudi Arabia",
-    "CHE": "Switzerland", "SWE": "Sweden", "NOR": "Norway", "DNK": "Denmark",
-    "FIN": "Finland", "BEL": "Belgium", "AUT": "Austria", "POL": "Poland",
-    "TUR": "Turkey", "ZAF": "South Africa", "ARG": "Argentina", "NGA": "Nigeria",
-    "EGY": "Egypt", "SGP": "Singapore", "HKG": "Hong Kong", "TWN": "Taiwan",
-    "MYS": "Malaysia", "THA": "Thailand", "PHL": "Philippines", "VNM": "Vietnam",
-    "BGD": "Bangladesh", "PAK": "Pakistan",
-}
+session = fc.http_session()
 
 
-def _make_request(endpoint: str, params: Dict = None) -> Any:
-    url = f"{BASE_URL}/{endpoint}" if not endpoint.startswith('http') else endpoint
+def _workbook_path() -> str:
+    """The downloaded workbook. An edition never changes, so it is downloaded once."""
+    import fincept_paths
+    path = str(fincept_paths.cache_file("penn_world_table", PWT_DATASET_DOI.rsplit("/", 1)[-1] + ".xlsx"))
+    if os.path.exists(path):
+        return path
+    listing = session.get(f"{BASE_URL}/datasets/:persistentId/", params={"persistentId": PWT_DATASET_DOI}, timeout=30)
+    listing.raise_for_status()
+    files = listing.json()["data"]["latestVersion"]["files"]
+    file_id = next(f["dataFile"]["id"] for f in files if re.fullmatch(r"pwt\d+\.xlsx", f["label"]))
+    response = session.get(f"{BASE_URL}/access/datafile/{file_id}", timeout=120)
+    response.raise_for_status()
+    if not response.content.startswith(b"PK"):
+        raise ValueError("the download is not an .xlsx workbook")
+    with open(path + ".part", "wb") as f:
+        f.write(response.content)
+    os.replace(path + ".part", path)
+    return path
+
+
+def _load() -> Dict[str, Any]:
+    """{"dataset": edition, "legend": {variable: definition}, "rows": [{variable: value}]}, or {"error": ...}."""
+    import openpyxl
     try:
-        response = session.get(url, params=params, timeout=30)
-        response.raise_for_status()
-        return response.json()
-    except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}: {str(e)}"}
+        book = openpyxl.load_workbook(_workbook_path(), read_only=True, data_only=True)
+        try:
+            edition = next(book["Info"].iter_rows(values_only=True))[0]
+            table = book["Data"].iter_rows(values_only=True)
+            head = next(table)
+            legend = {r[0]: " ".join(str(r[1]).split()) for r in book["Legend"].iter_rows(values_only=True)
+                      if r and len(r) > 1 and r[1] and r[0] in head[4:]}  # after country, currency and year
+            rows = []
+            for r in table:
+                if not r or not r[0]:
+                    break  # the sheet goes on with a million empty rows
+                rows.append(dict(zip(head, r)))
+        finally:
+            book.close()
     except requests.exceptions.RequestException as e:
-        return {"error": f"Request failed: {str(e)}"}
-    except (json.JSONDecodeError, ValueError) as e:
-        return {"error": f"JSON decode error: {str(e)}"}
+        message = fc.request_error("DataverseNL", e)
+        return {"error": message, "code": fc.classify_error(message)}
+    except (StopIteration, KeyError, ValueError, OSError) as e:
+        return {"error": f"Could not read the Penn World Table workbook ({e}). Open it at {DATASET_PAGE}"}
+    return {"dataset": str(edition), "legend": legend, "rows": rows}
 
 
-def _fetch_pwt_csv() -> Dict:
-    csv_url = f"{PWT_DATAVERSE}/api/access/datafile/:persistentId?persistentId={PWT_DATASET_DOI}"
-    try:
-        response = session.get(csv_url, timeout=60)
-        if response.status_code == 200:
-            return {"status": "available", "url": csv_url}
-        return {"error": f"HTTP {response.status_code}"}
-    except requests.exceptions.RequestException as e:
-        return {"error": f"Request failed: {str(e)}"}
+def _table(country: str, variables: List[str], start_year: int, end_year: int = None) -> Dict[str, Any]:
+    """The variables of one country (ISO code or name), one row per year."""
+    book = _load()
+    if "error" in book:
+        return book
+    want = country.strip().lower()
+    own = [r for r in book["rows"] if want in (str(r["countrycode"]).lower(), str(r["country"]).lower())]
+    if not own:
+        return {"error": f"The Penn World Table has no country {country!r}: use its three-letter code, such as USA",
+                "code": "bad_args"}
+    rows = [{"year": r["year"], **{v: r.get(v) for v in variables}} for r in own
+            if r["year"] >= start_year and (not end_year or r["year"] <= end_year)
+            and any(r.get(v) is not None for v in variables)]
+    if not rows:
+        return {"error": f"No Penn World Table data for {own[0]['country']} in this period", "code": "no_data"}
+    return {"country": own[0]["countrycode"], "country_name": own[0]["country"], "start_year": rows[0]["year"],
+            "end_year": rows[-1]["year"], "definitions": {v: book["legend"].get(v, v) for v in variables},
+            "dataset": book["dataset"], "access_url": DATASET_PAGE, "data": rows}
 
 
-def get_pwt_data(country: str, indicator: str, start_year: int = 1960, end_year: int = 2019) -> Dict:
-    return {
-        "country": country,
-        "indicator": indicator,
-        "indicator_description": PWT_INDICATORS.get(indicator, "Unknown indicator"),
-        "start_year": start_year,
-        "end_year": end_year,
-        "dataset": "Penn World Tables 10.01",
-        "doi": PWT_DATASET_DOI,
-        "access_url": f"{PWT_DATAVERSE}/dataset.xhtml?persistentId={PWT_DATASET_DOI}",
-        "download_url": f"https://www.rug.nl/ggdc/docs/pwt1001.xlsx",
-        "note": "PWT data is available as Excel/Stata download. Use the download_url to access full dataset.",
-        "available_indicators": list(PWT_INDICATORS.keys()),
-        "available_countries": list(PWT_COUNTRIES.keys()),
-    }
+def get_pwt_data(country: str, indicator: str, start_year: int = 1960, end_year: int = None) -> Dict:
+    if indicator not in PWT_VARIABLES:
+        return {"error": f"Unknown indicator {indicator!r}. Choose one of: {', '.join(PWT_VARIABLES)}", "code": "bad_args"}
+    out = _table(country, [indicator], start_year, end_year)
+    if "error" not in out:
+        out.update({"indicator": indicator, "indicator_description": out.pop("definitions")[indicator]})
+        out["data"] = [{"year": r["year"], "value": r[indicator]} for r in out["data"]]
+    return out
 
 
-def get_gdp_data(country: str, start_year: int = 1960, end_year: int = 2019) -> Dict:
-    return {
-        "country": country,
-        "country_name": PWT_COUNTRIES.get(country, country),
-        "gdp_indicators": {
-            "rgdpe": PWT_INDICATORS["rgdpe"],
-            "rgdpo": PWT_INDICATORS["rgdpo"],
-            "cgdpe": PWT_INDICATORS["cgdpe"],
-            "cgdpo": PWT_INDICATORS["cgdpo"],
-            "rgdpna": PWT_INDICATORS["rgdpna"],
-        },
-        "start_year": start_year,
-        "end_year": end_year,
-        "dataset": "Penn World Tables 10.01",
-        "download_url": "https://www.rug.nl/ggdc/docs/pwt1001.xlsx",
-        "note": "Download full dataset for time-series analysis.",
-        "unit": "Millions of 2017 USD (PPP adjusted)",
-    }
+def get_gdp_data(country: str, start_year: int = 1960, end_year: int = None) -> Dict:
+    return _table(country, ["rgdpe", "rgdpo", "cgdpe", "cgdpo", "rgdpna", "pop"], start_year, end_year)
 
 
-def get_productivity(country: str, start_year: int = 1960, end_year: int = 2019) -> Dict:
-    return {
-        "country": country,
-        "country_name": PWT_COUNTRIES.get(country, country),
-        "productivity_indicators": {
-            "ctfp": PWT_INDICATORS["ctfp"],
-            "cwtfp": PWT_INDICATORS["cwtfp"],
-            "rtfpna": PWT_INDICATORS["rtfpna"],
-            "hc": PWT_INDICATORS["hc"],
-            "labsh": PWT_INDICATORS["labsh"],
-            "avh": PWT_INDICATORS["avh"],
-        },
-        "start_year": start_year,
-        "end_year": end_year,
-        "dataset": "Penn World Tables 10.01",
-        "download_url": "https://www.rug.nl/ggdc/docs/pwt1001.xlsx",
-    }
+def get_productivity(country: str, start_year: int = 1960, end_year: int = None) -> Dict:
+    return _table(country, ["ctfp", "cwtfp", "rtfpna", "hc", "labsh", "avh"], start_year, end_year)
 
 
-def get_trade_openness(country: str, start_year: int = 1960, end_year: int = 2019) -> Dict:
-    return {
-        "country": country,
-        "country_name": PWT_COUNTRIES.get(country, country),
-        "trade_indicators": {
-            "csh_x": PWT_INDICATORS["csh_x"],
-            "csh_m": PWT_INDICATORS["csh_m"],
-            "csh_r": PWT_INDICATORS["csh_r"],
-            "pl_x": PWT_INDICATORS["pl_x"],
-            "pl_m": PWT_INDICATORS["pl_m"],
-        },
-        "start_year": start_year,
-        "end_year": end_year,
-        "dataset": "Penn World Tables 10.01",
-        "download_url": "https://www.rug.nl/ggdc/docs/pwt1001.xlsx",
-    }
+def get_trade_openness(country: str, start_year: int = 1960, end_year: int = None) -> Dict:
+    return _table(country, ["csh_x", "csh_m", "csh_r", "pl_x", "pl_m"], start_year, end_year)
 
 
 def get_available_indicators() -> Dict:
-    return {
-        "total_indicators": len(PWT_INDICATORS),
-        "indicators": PWT_INDICATORS,
-        "dataset_version": "PWT 10.01",
-        "time_coverage": "1950-2019",
-        "country_coverage": "183 countries",
-        "reference_year": "2017 USD (PPP)",
-    }
+    book = _load()
+    if "error" in book:
+        return book
+    return {"total_indicators": len(book["legend"]), "dataset": book["dataset"],
+            "indicators": [{"indicator": k, "definition": v} for k, v in book["legend"].items()]}
 
 
 def get_countries() -> Dict:
-    return {
-        "total_countries": len(PWT_COUNTRIES),
-        "countries": PWT_COUNTRIES,
-        "dataset": "Penn World Tables 10.01",
-        "note": "PWT covers 183 countries. Shown here are commonly used economies.",
-        "full_list_url": "https://www.rug.nl/ggdc/productivity/pwt/",
-    }
+    book = _load()
+    if "error" in book:
+        return book
+    years: Dict[str, List[int]] = {}
+    names = {}
+    for r in book["rows"]:
+        if r.get("rgdpe") is not None:
+            years.setdefault(r["countrycode"], []).append(r["year"])
+            names[r["countrycode"]] = r["country"]
+    return {"total_countries": len(names), "dataset": book["dataset"],
+            "countries": [{"code": c, "country": names[c], "first_year": min(y), "last_year": max(y)}
+                          for c, y in years.items()]}
 
 
 def main(args=None):
@@ -215,29 +151,29 @@ def main(args=None):
     if command == "data":
         country = args[1] if len(args) > 1 else "USA"
         indicator = args[2] if len(args) > 2 else "rgdpe"
-        start_year = int(args[3]) if len(args) > 3 else 1960
-        end_year = int(args[4]) if len(args) > 4 else 2019
+        start_year = int(args[3]) if len(args) > 3 and args[3] else 1960
+        end_year = int(args[4]) if len(args) > 4 and args[4] else None
         result = get_pwt_data(country, indicator, start_year, end_year)
     elif command == "gdp":
         country = args[1] if len(args) > 1 else "USA"
-        start_year = int(args[2]) if len(args) > 2 else 1960
-        end_year = int(args[3]) if len(args) > 3 else 2019
+        start_year = int(args[2]) if len(args) > 2 and args[2] else 1960
+        end_year = int(args[3]) if len(args) > 3 and args[3] else None
         result = get_gdp_data(country, start_year, end_year)
     elif command == "productivity":
         country = args[1] if len(args) > 1 else "USA"
-        start_year = int(args[2]) if len(args) > 2 else 1960
-        end_year = int(args[3]) if len(args) > 3 else 2019
+        start_year = int(args[2]) if len(args) > 2 and args[2] else 1960
+        end_year = int(args[3]) if len(args) > 3 and args[3] else None
         result = get_productivity(country, start_year, end_year)
     elif command == "trade":
         country = args[1] if len(args) > 1 else "USA"
-        start_year = int(args[2]) if len(args) > 2 else 1960
-        end_year = int(args[3]) if len(args) > 3 else 2019
+        start_year = int(args[2]) if len(args) > 2 and args[2] else 1960
+        end_year = int(args[3]) if len(args) > 3 and args[3] else None
         result = get_trade_openness(country, start_year, end_year)
     elif command == "indicators":
         result = get_available_indicators()
     elif command == "countries":
         result = get_countries()
-    print(json.dumps(result))
+    print(fincept_json.dumps(result))
 
 
 if __name__ == "__main__":

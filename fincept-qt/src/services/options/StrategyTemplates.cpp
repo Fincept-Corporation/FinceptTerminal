@@ -219,7 +219,7 @@ QVector<StrategyTemplate> build_catalog() {
         "call_butterfly",
         "Call Butterfly",
         StrategyCategory::Others,
-        "Buy 1 OTM call, sell 2 ATM calls, buy 1 OTM call further out.",
+        "Buy 1 ITM call, sell 2 ATM calls, buy 1 OTM call.",
         "Pinpoint neutral — max profit if price expires at ATM, capped risk.",
         {{InstrumentType::CE, -1, +1}, {InstrumentType::CE, 0, -2}, {InstrumentType::CE, +1, +1}},
         true,

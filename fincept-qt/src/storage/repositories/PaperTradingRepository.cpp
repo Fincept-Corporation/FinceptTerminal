@@ -50,6 +50,8 @@ PtOrder PaperTradingRepository::map_order(QSqlQuery& q) {
     o.filled_at = q.value(13).isNull() ? std::nullopt : std::optional<QString>(q.value(13).toString());
     o.product = q.value(14).toString();
     o.exchange = q.value(15).toString();
+    o.leverage = q.value(16).toDouble();
+    o.worth = q.value(17).toDouble();
     return o;
 }
 
@@ -72,6 +74,8 @@ PtPosition PaperTradingRepository::map_position(QSqlQuery& q) {
     // 15:30 auto-square wrongly close pre-existing positions.
     p.product = q.value(12).toString().isEmpty() ? QStringLiteral("CNC") : q.value(12).toString();
     p.held_margin = q.value(13).toDouble();
+    p.exchange = q.value(14).toString();
+    p.worth = q.value(15).toDouble();
     return p;
 }
 
@@ -95,14 +99,13 @@ PtTrade PaperTradingRepository::map_trade(QSqlQuery& q) {
 static const char* kPortfolioCols =
     "id, name, initial_balance, balance, currency, leverage, margin_mode, fee_rate, exchange, created_at";
 
-// product/exchange were in the v001 schema but never read/written before v040.
 static const char* kOrderCols = "id, portfolio_id, symbol, side, order_type, quantity, price, stop_price, "
-                                "filled_qty, avg_price, status, reduce_only, created_at, filled_at, product, exchange";
+                                "filled_qty, avg_price, status, reduce_only, created_at, filled_at, product, exchange, "
+                                "leverage, worth";
 
-// product/held_margin added in v040.
 static const char* kPositionCols = "id, portfolio_id, symbol, side, quantity, entry_price, current_price, "
                                    "unrealized_pnl, realized_pnl, leverage, liquidation_price, opened_at, "
-                                   "product, held_margin";
+                                   "product, held_margin, exchange, worth";
 
 static const char* kTradeCols = "id, portfolio_id, order_id, symbol, side, price, quantity, fee, pnl, timestamp";
 
@@ -174,13 +177,13 @@ Result<void> PaperTradingRepository::delete_portfolio(const QString& id) {
 
 Result<void> PaperTradingRepository::insert_order(const PtOrder& o) {
     return exec_write("INSERT INTO pt_orders (id, portfolio_id, symbol, side, order_type, quantity, "
-                      "price, stop_price, filled_qty, avg_price, status, reduce_only, created_at, product, exchange) "
-                      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                      "price, stop_price, filled_qty, avg_price, status, reduce_only, created_at, product, exchange, "
+                      "leverage, worth) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                       {o.id, o.portfolio_id, o.symbol, o.side, o.order_type, o.quantity,
                        o.price.has_value() ? QVariant(o.price.value()) : QVariant(),
                        o.stop_price.has_value() ? QVariant(o.stop_price.value()) : QVariant(), o.filled_qty,
                        o.avg_price.has_value() ? QVariant(o.avg_price.value()) : QVariant(), o.status,
-                       o.reduce_only ? 1 : 0, o.created_at, o.product, o.exchange});
+                       o.reduce_only ? 1 : 0, o.created_at, o.product, o.exchange, o.leverage, o.worth});
 }
 
 Result<PtOrder> PaperTradingRepository::get_order(const QString& id) {
@@ -264,12 +267,12 @@ Result<void> PaperTradingRepository::cancel_all_orders(const QString& portfolio_
 Result<void> PaperTradingRepository::insert_position(const PtPosition& p) {
     return exec_write("INSERT INTO pt_positions (id, portfolio_id, symbol, side, quantity, entry_price, "
                       "current_price, unrealized_pnl, realized_pnl, leverage, liquidation_price, opened_at, "
-                      "product, held_margin) "
-                      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                      "product, held_margin, exchange, worth) "
+                      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                       {p.id, p.portfolio_id, p.symbol, p.side, p.quantity, p.entry_price, p.current_price,
                        p.unrealized_pnl, p.realized_pnl, p.leverage,
                        p.liquidation_price.has_value() ? QVariant(p.liquidation_price.value()) : QVariant(),
-                       p.opened_at, p.product, p.held_margin});
+                       p.opened_at, p.product, p.held_margin, p.exchange, p.worth});
 }
 
 Result<PtPosition> PaperTradingRepository::get_position(const QString& id) {
@@ -296,10 +299,13 @@ Result<QVector<PtPosition>> PaperTradingRepository::get_positions(const QString&
 }
 
 std::optional<PtPosition> PaperTradingRepository::find_position(const QString& portfolio_id, const QString& symbol,
-                                                                const QString& side) {
-    auto r = db().execute(
-        QString("SELECT %1 FROM pt_positions WHERE portfolio_id = ? AND symbol = ? AND side = ?").arg(kPositionCols),
-        {portfolio_id, symbol, side});
+                                                                const QString& side, const QString& product) {
+    const QString any = product.isNull() ? QStringLiteral("") : product; // a null text would be bound as NULL
+    // A row without a product is a delivery position (map_position).
+    auto r = db().execute(QString("SELECT %1 FROM pt_positions WHERE portfolio_id = ? AND symbol = ? AND side = ? "
+                                  "AND (? = '' OR COALESCE(NULLIF(product, ''), 'CNC') = ? COLLATE NOCASE)")
+                              .arg(kPositionCols),
+                          {portfolio_id, symbol, side, any, any});
     if (r.is_err())
         return std::nullopt;
     auto& q = r.value();
@@ -317,7 +323,7 @@ Result<void> PaperTradingRepository::update_position(const QString& id, double q
     // never surface a phantom full-notional P&L).
     return exec_write("UPDATE pt_positions SET quantity = ?, entry_price = ?, "
                       "unrealized_pnl = CASE WHEN current_price > 0 THEN "
-                      "(CASE WHEN side = 'long' THEN (current_price - ?) * ? ELSE (? - current_price) * ? END) "
+                      "(CASE WHEN side = 'long' THEN (current_price - ?) * ? ELSE (? - current_price) * ? END) * worth "
                       "ELSE unrealized_pnl END "
                       "WHERE id = ?",
                       {quantity, entry_price, entry_price, quantity, entry_price, quantity, id});
@@ -335,16 +341,36 @@ Result<void> PaperTradingRepository::update_position_price(const QString& portfo
         return Result<void>::ok();
 
     // Update current_price AND recompute unrealized_pnl atomically
-    // long: (price - entry) * qty,  short: (entry - price) * qty
+    // long: (price - entry) * qty * worth,  short: (entry - price) * qty * worth
     return exec_write("UPDATE pt_positions SET current_price = ?, "
-                      "unrealized_pnl = CASE WHEN side = 'long' THEN (? - entry_price) * quantity "
-                      "ELSE (entry_price - ?) * quantity END "
+                      "unrealized_pnl = CASE WHEN side = 'long' THEN (? - entry_price) * quantity * worth "
+                      "ELSE (entry_price - ?) * quantity * worth END "
                       "WHERE portfolio_id = ? AND symbol = ?",
                       {price, price, price, portfolio_id, symbol});
 }
 
 Result<void> PaperTradingRepository::add_realized_pnl(const QString& id, double pnl) {
     return exec_write("UPDATE pt_positions SET realized_pnl = realized_pnl + ? WHERE id = ?", {pnl, id});
+}
+
+Result<void> PaperTradingRepository::set_liquidation_price(const QString& id, double price) {
+    return exec_write("UPDATE pt_positions SET liquidation_price = ? WHERE id = ?", {price, id});
+}
+
+QVector<PtPosition> PaperTradingRepository::positions_to_liquidate(const QString& portfolio_id, const QString& symbol,
+                                                                   double price) {
+    auto r = db().execute(QString("SELECT %1 FROM pt_positions WHERE portfolio_id = ? AND symbol = ? "
+                                  "AND liquidation_price > 0 AND ((side = 'long' AND ? <= liquidation_price) "
+                                  "OR (side = 'short' AND ? >= liquidation_price))")
+                              .arg(kPositionCols),
+                          {portfolio_id, symbol, price, price});
+    QVector<PtPosition> result;
+    if (r.is_err())
+        return result;
+    auto& q = r.value();
+    while (q.next())
+        result.append(map_position(q));
+    return result;
 }
 
 Result<void> PaperTradingRepository::set_position_margin(const QString& id, double held_margin) {
@@ -397,16 +423,17 @@ Result<void> PaperTradingRepository::delete_all_margin_blocks(const QString& por
 
 Result<void> PaperTradingRepository::insert_trade(const PtTrade& t) {
     return exec_write(
-        "INSERT INTO pt_trades (id, portfolio_id, order_id, symbol, side, price, quantity, fee, pnl, timestamp) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        {t.id, t.portfolio_id, t.order_id, t.symbol, t.side, t.price, t.quantity, t.fee, t.pnl, t.timestamp});
+        "INSERT INTO pt_trades (id, portfolio_id, order_id, symbol, side, price, quantity, fee, pnl, timestamp, value) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        {t.id, t.portfolio_id, t.order_id, t.symbol, t.side, t.price, t.quantity, t.fee, t.pnl, t.timestamp, t.value});
 }
 
 Result<QVector<PtTrade>> PaperTradingRepository::get_trades(const QString& portfolio_id, int64_t limit) {
-    auto r = db().execute(QString("SELECT %1 FROM pt_trades WHERE portfolio_id = ? ORDER BY timestamp DESC LIMIT %2")
-                              .arg(kTradeCols)
-                              .arg(limit),
-                          {portfolio_id});
+    auto r = db().execute(
+        QString("SELECT %1 FROM pt_trades WHERE portfolio_id = ? ORDER BY timestamp DESC, rowid DESC LIMIT %2")
+            .arg(kTradeCols)
+            .arg(limit),
+        {portfolio_id});
     if (r.is_err())
         return Result<QVector<PtTrade>>::err(r.error());
     QVector<PtTrade> result;
@@ -419,7 +446,7 @@ Result<QVector<PtTrade>> PaperTradingRepository::get_trades(const QString& portf
 Result<QVector<PtTrade>> PaperTradingRepository::get_trades_between(const QString& portfolio_id,
                                                                     const QString& from_iso, const QString& to_iso) {
     auto r = db().execute(QString("SELECT %1 FROM pt_trades WHERE portfolio_id = ? AND timestamp >= ? "
-                                  "AND timestamp < ? ORDER BY timestamp DESC")
+                                  "AND timestamp < ? ORDER BY timestamp DESC, rowid DESC")
                               .arg(kTradeCols),
                           {portfolio_id, from_iso, to_iso});
     if (r.is_err())
@@ -437,25 +464,21 @@ Result<void> PaperTradingRepository::delete_all_trades(const QString& portfolio_
 
 // ── Stats ────────────────────────────────────────────────────────────────────
 
-Result<PtStats> PaperTradingRepository::get_stats(const QString& portfolio_id) {
-    // today_pnl uses an IST (+330 min) day boundary so "today" matches the Indian
-    // trading session regardless of the machine's local timezone. timestamp is a
-    // naive UTC ISO string, so datetime() parses it and the +330 shift gives IST.
+Result<PtStats> PaperTradingRepository::get_stats(const QString& portfolio_id, const QString& today_from_iso) {
     auto r = db().execute("SELECT "
-                          "  COALESCE(SUM(pnl), 0),"                                   // 0 realized
-                          "  COUNT(*),"                                                // 1 fills
-                          "  SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END),"                // 2 winners
-                          "  SUM(CASE WHEN pnl < 0 THEN 1 ELSE 0 END),"                // 3 losers
-                          "  COALESCE(MAX(pnl), 0),"                                   // 4 max win
-                          "  COALESCE(MIN(pnl), 0),"                                   // 5 max loss
-                          "  COALESCE(SUM(CASE WHEN pnl > 0 THEN pnl ELSE 0 END), 0)," // 6 gross+
-                          "  COALESCE(SUM(CASE WHEN pnl < 0 THEN pnl ELSE 0 END), 0)," // 7 gross-
-                          "  COALESCE(SUM(fee), 0),"                                   // 8 fees
-                          "  COALESCE(SUM(price * quantity), 0),"                      // 9 turnover
-                          "  COALESCE(SUM(CASE WHEN date(datetime(timestamp, '+330 minutes')) "
-                          "    = date(datetime('now', '+330 minutes')) THEN pnl ELSE 0 END), 0)" // 10 today
+                          "  COALESCE(SUM(pnl), 0),"                                                      // 0 realized
+                          "  COUNT(*),"                                                                   // 1 fills
+                          "  SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END),"                                   // 2 winners
+                          "  SUM(CASE WHEN pnl < 0 THEN 1 ELSE 0 END),"                                   // 3 losers
+                          "  COALESCE(MAX(pnl), 0),"                                                      // 4 max win
+                          "  COALESCE(MIN(pnl), 0),"                                                      // 5 max loss
+                          "  COALESCE(SUM(CASE WHEN pnl > 0 THEN pnl ELSE 0 END), 0),"                    // 6 gross+
+                          "  COALESCE(SUM(CASE WHEN pnl < 0 THEN pnl ELSE 0 END), 0),"                    // 7 gross-
+                          "  COALESCE(SUM(fee), 0),"                                                      // 8 fees
+                          "  COALESCE(SUM(CASE WHEN value > 0 THEN value ELSE price * quantity END), 0)," // 9 turnover
+                          "  COALESCE(SUM(CASE WHEN timestamp >= ? THEN pnl ELSE 0 END), 0)"              // 10 today
                           " FROM pt_trades WHERE portfolio_id = ?",
-                          {portfolio_id});
+                          {today_from_iso, portfolio_id});
 
     if (r.is_err())
         return Result<PtStats>::err(r.error());
@@ -484,8 +507,7 @@ Result<PtStats> PaperTradingRepository::get_stats(const QString& portfolio_id) {
     s.avg_win = s.winning_trades > 0 ? s.gross_profit / static_cast<double>(s.winning_trades) : 0.0;
     s.avg_loss = s.losing_trades > 0 ? s.gross_loss / static_cast<double>(s.losing_trades) : 0.0;
     const double gross_loss_abs = s.gross_loss < 0 ? -s.gross_loss : s.gross_loss;
-    s.profit_factor =
-        gross_loss_abs > 0 ? s.gross_profit / gross_loss_abs : (s.gross_profit > 0 ? s.gross_profit : 0.0);
+    s.profit_factor = gross_loss_abs > 0 ? s.gross_profit / gross_loss_abs : 0.0; // 0: nothing lost yet
     return Result<PtStats>::ok(s);
 }
 

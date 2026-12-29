@@ -1,8 +1,9 @@
 #include "screens/node_editor/canvas/NodeItem.h"
-#include "ui/theme/Theme.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "screens/node_editor/canvas/EdgeItem.h"
 #include "screens/node_editor/canvas/PortItem.h"
+#include "ui/theme/Theme.h"
 #include "ui/theme/ThemeManager.h"
 
 #include <QAction>
@@ -188,15 +189,16 @@ void NodeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem*, QWidget
 
         for (int i = 0; i < type_def_.inputs.size(); ++i) {
             qreal y = kHeaderHeight + kPortPadding + i * kPortSpacing;
-            cp.drawText(QRectF(14, y - kPortSpacing / 2, label_w, kPortSpacing), Qt::AlignVCenter | Qt::AlignLeft,
-                        port_fm.elidedText(type_def_.inputs[i].label, Qt::ElideRight, (int)label_w));
+            cp.drawText(
+                QRectF(14, y - kPortSpacing / 2, label_w, kPortSpacing), Qt::AlignVCenter | Qt::AlignLeft,
+                port_fm.elidedText(i18n::catalog_text(type_def_.inputs[i].label), Qt::ElideRight, (int)label_w));
         }
 
         for (int i = 0; i < type_def_.outputs.size(); ++i) {
             qreal y = kHeaderHeight + kPortPadding + i * kPortSpacing;
-            cp.drawText(QRectF(kWidth / 2 + 6, y - kPortSpacing / 2, label_w, kPortSpacing),
-                        Qt::AlignVCenter | Qt::AlignRight,
-                        port_fm.elidedText(type_def_.outputs[i].label, Qt::ElideRight, (int)label_w));
+            cp.drawText(
+                QRectF(kWidth / 2 + 6, y - kPortSpacing / 2, label_w, kPortSpacing), Qt::AlignVCenter | Qt::AlignRight,
+                port_fm.elidedText(i18n::catalog_text(type_def_.outputs[i].label), Qt::ElideRight, (int)label_w));
         }
 
         // ── Execution state indicator ──────────────────────────────

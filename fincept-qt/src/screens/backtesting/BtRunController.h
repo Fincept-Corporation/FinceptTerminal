@@ -97,6 +97,8 @@ class BtRunController : public QObject {
     /// The newest saved run of `command` (+ engine / strategy) — a one-row query, GUI thread.
     services::backtest::SavedRun latest_saved(const QString& command, const QString& engine = {},
                                               const QString& strategy = {}) const;
+    /// One saved run without its payload (id 0 when it does not exist) — a one-row query, GUI thread.
+    services::backtest::SavedRun saved_row(qint64 store_id) const;
 
   signals:
     /// Queue / running set changed (buttons, status text).

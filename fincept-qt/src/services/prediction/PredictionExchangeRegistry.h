@@ -42,6 +42,9 @@ class PredictionExchangeRegistry : public QObject {
     PredictionExchangeRegistry();
     ~PredictionExchangeRegistry() override;
 
+    /// Tells the user about an order of the last run that nobody answered for.
+    void tell_unanswered(const QString& id);
+
     struct Entry {
         QString id;
         std::unique_ptr<PredictionExchangeAdapter> adapter;

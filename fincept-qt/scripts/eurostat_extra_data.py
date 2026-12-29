@@ -9,6 +9,8 @@ import os
 import requests
 from typing import Dict, Any, Optional, List
 
+import fincept_connector as fc
+
 API_KEY = os.environ.get('EUROSTAT_API_KEY', '')
 BASE_URL = "https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data"
 
@@ -28,12 +30,29 @@ def _make_request(endpoint: str, params: Dict = None) -> Any:
         response = session.get(url, params=params, timeout=30)
         response.raise_for_status()
         return _with_rows(response.json())
-    except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}: {str(e)}"}
     except requests.exceptions.RequestException as e:
-        return {"error": f"Request failed: {str(e)}"}
-    except (json.JSONDecodeError, ValueError) as e:
-        return {"error": f"JSON decode error: {str(e)}"}
+        message = fc.request_error("Eurostat", e)
+        return {"error": message, "code": fc.classify_error(message)}
+    except ValueError:
+        return {"error": "Eurostat returned a response that is not JSON", "code": "upstream_down"}
+
+
+# "EA" = the euro area as it is now. Eurostat names it after its members (EA21: with Bulgaria, from 2026),
+# and some datasets only have the moving "EA".
+EURO_AREA = ("EA21", "EA", "EA20")
+
+
+def _request_geo(endpoint: str, params: Dict, geo: str = "geo") -> Any:
+    """_make_request() for one country or area; an answer without observations is an error."""
+    code = params[geo].upper()
+    for name in EURO_AREA if code == "EA" else (code,):
+        result = _make_request(endpoint, {**params, geo: name})
+        if "error" in result or result.get("data"):
+            return result
+    if code.startswith("EA"):
+        return {"error": "Eurostat has no total for the euro area in this dataset: choose EU27 or a country",
+                "code": "no_data"}
+    return {"error": f"Eurostat has no data for {code} in this dataset", "code": "no_data"}
 
 
 def _with_rows(doc: Any) -> Any:
@@ -88,17 +107,21 @@ STS_INDEX_UNIT = "I21"
 
 def get_industrial_production(country: str = "DE", nace: str = "B-D", freq: str = "M") -> Any:
     params = {"geo": country.upper(), "nace_r2": nace, "s_adj": "SCA", "unit": STS_INDEX_UNIT}
-    return _make_request("STS_INPR_M" if freq == "M" else "STS_INPR_Q", params)
+    return _request_geo("STS_INPR_M" if freq == "M" else "STS_INPR_Q", params)
 
 
 def get_retail_trade(country: str = "DE", freq: str = "M") -> Any:
     params = {"geo": country.upper(), "s_adj": "SCA", "unit": STS_INDEX_UNIT, "nace_r2": "G47"}
-    return _make_request("STS_TRTU_M" if freq == "M" else "STS_TRTU_Q", params)
+    return _request_geo("STS_TRTU_M" if freq == "M" else "STS_TRTU_Q", params)
+
+
+# Gross available energy = primary production + recovered products + imports - exports + stock change
+ENERGY_BALANCE = ["PPRD", "RCV_RCY", "IMP", "EXP", "STK_CHG", "GAE", "FC_E"]
 
 
 def get_energy_balance(country: str = "DE", product: str = "TOTAL", freq: str = "A") -> Any:
-    params = {"geo": country.upper(), "nrg_bal": "PPRD", "siec": product, "unit": "GWH"}
-    return _make_request("nrg_bal_c", params)
+    params = {"geo": country.upper(), "nrg_bal": ENERGY_BALANCE, "siec": product, "unit": "GWH"}
+    return _request_geo("nrg_bal_c", params)
 
 
 # DS-059341 is a Comext dataset: it is served by the Comext API, not the dissemination API above
@@ -116,7 +139,7 @@ def get_trade_in_goods(country: str = "DE", partner: str = "US", product: str = 
         "freq": "M",
         "indicators": "VALUE_EUR",
     }
-    result = _make_request(f"{COMEXT_URL}/DS-059341", params)
+    result = _request_geo(f"{COMEXT_URL}/DS-059341", params, "reporter")
     if isinstance(result, dict) and "error" not in result and result.get("label"):
         direction = "exports to" if flow_code == "2" else "imports from"
         result["label"] = f"{result['label']} - {direction} {partner.upper()}, value in EUR"
@@ -124,13 +147,15 @@ def get_trade_in_goods(country: str = "DE", partner: str = "US", product: str = 
 
 
 def get_construction_output(country: str = "DE", freq: str = "M") -> Any:
-    params = {"geo": country.upper(), "s_adj": "SCA", "unit": STS_INDEX_UNIT}
-    return _make_request("STS_COPR_M" if freq == "M" else "STS_COPR_Q", params)
+    # F = all construction; without it the answer mixes its parts and an industry-wide total
+    params = {"geo": country.upper(), "s_adj": "SCA", "unit": STS_INDEX_UNIT, "nace_r2": "F"}
+    return _request_geo("STS_COPR_M" if freq == "M" else "STS_COPR_Q", params)
 
 
 def get_tourism_stats(country: str = "DE", freq: str = "M") -> Any:
-    params = {"geo": country.upper(), "c_resid": "TOTAL", "unit": "NR"}
-    return _make_request("tour_occ_nim", params)
+    # I551-I553 = every kind of tourist accommodation; its parts would come as rows of their own
+    params = {"geo": country.upper(), "c_resid": "TOTAL", "unit": "NR", "nace_r2": "I551-I553"}
+    return _request_geo("tour_occ_nim", params)
 
 
 def main(args=None):

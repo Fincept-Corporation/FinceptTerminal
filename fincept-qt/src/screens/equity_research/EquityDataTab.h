@@ -66,6 +66,9 @@ class EquityDataTab : public QWidget {
     virtual QString not_found_text(const services::fincept_data::DataError& e) const;
     /// Re-apply translated texts (headers, captions) and re-render cached data.
     virtual void retranslate() {}
+    /// symbol()'s data on this tab costs nothing (an exchange's own public data): loaded at once and
+    /// never offered as a billed LOAD.
+    virtual bool free_of_charge() const { return false; }
     /// Render a remembered answer (an earlier successful load of this tab and symbol,
     /// see the billing rule above) exactly as a fresh one. False: cannot (the tab then
     /// offers LOAD instead).

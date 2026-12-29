@@ -17,22 +17,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from utils import fetch_ohlcv, json_response, output_json, parse_args
-
-
-def compute_rsi(close, period=14):
-    """Compute RSI for a close price series."""
-    deltas = np.diff(close)
-    gains = np.where(deltas > 0, deltas, 0)
-    losses = np.where(deltas < 0, -deltas, 0)
-
-    avg_gain = pd.Series(gains).rolling(period).mean().values
-    avg_loss = pd.Series(losses).rolling(period).mean().values
-
-    rs = avg_gain / (avg_loss + 1e-8)
-    rsi = 100 - (100 / (1 + rs))
-    # Pad to match original length
-    return np.concatenate([[50.0], rsi])
+from utils import fetch_ohlcv, json_response, output_json, parse_args, wilder_rsi
 
 
 def compute_macd_hist(close, fast=12, slow=26, signal=9):
@@ -70,7 +55,7 @@ def run_backtest(symbol, start_date, end_date, initial_capital=100000.0,
 
     # Compute indicators
     ma = pd.Series(close).rolling(ma_period).mean().values
-    rsi = compute_rsi(close)
+    rsi = wilder_rsi(close)
     macd_hist = compute_macd_hist(close, fast=macd_fast, slow=macd_slow, signal=macd_signal)
 
     # Backtest state

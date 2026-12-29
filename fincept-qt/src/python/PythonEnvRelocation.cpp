@@ -4,6 +4,7 @@
 #include "core/privacy/LogRedact.h"
 
 #include <QDateTime>
+#include <QDeadlineTimer>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -107,9 +108,8 @@ bool same_path(const QString& a, const QString& b) {
 /// (old + ".community") is never matched again: rewriting twice is a no-op.
 class PrefixRewriter {
   public:
-    PrefixRewriter(const QStringList& old_prefixes, const QString& new_root) {
-        new_fwd_ = QDir::fromNativeSeparators(new_root);
-        new_back_ = new_fwd_;
+    PrefixRewriter(const QStringList& old_prefixes, const QString& new_root)
+        : new_fwd_(QDir::fromNativeSeparators(new_root)), new_back_(new_fwd_) {
         new_back_.replace(QLatin1Char('/'), QLatin1Char('\\'));
         for (const QString& p : old_prefixes) {
             QStringList parts = QDir::fromNativeSeparators(p).split(QLatin1Char('/'));
@@ -354,16 +354,6 @@ const char* const kVerifyCode = "import importlib, sys\n"
                                 "print('FINCEPT-VERIFY-BASE ' + sys.base_prefix)\n"
                                 "print('FINCEPT-VERIFY ' + ('OK' if not bad else 'MISSING ' + '; '.join(bad)))\n";
 
-/// The modules every installed venv must import. venv-numpy2 carries the
-/// essentials (resources/requirements-numpy2-core.txt, by import name).
-QStringList essentials_for(const QString& venv) {
-    if (venv == QLatin1String("venv-numpy2"))
-        return {QStringLiteral("numpy"),    QStringLiteral("pandas"),     QStringLiteral("yfinance"),
-                QStringLiteral("requests"), QStringLiteral("websockets"), QStringLiteral("bs4"),
-                QStringLiteral("certifi"),  QStringLiteral("curl_cffi")};
-    return {QStringLiteral("numpy")};
-}
-
 bool under(const QString& path, const QString& dir) {
     QString p = QFileInfo(path).canonicalFilePath();
     QString d = QFileInfo(dir).canonicalFilePath();
@@ -372,25 +362,29 @@ bool under(const QString& path, const QString& dir) {
     return p.compare(d, kPathCase) == 0 || p.startsWith(d + QLatin1Char('/'), kPathCase);
 }
 
-VenvVerdict verify_venv(const QString& root, const QString& venv) {
-    VenvVerdict v;
-    v.venv = venv;
-    const QString dir = root + QLatin1Char('/') + venv;
-    if (!QFileInfo(dir).isDir())
-        return v; // Absent
-    const QString python = venv_python(dir);
-    if (!QFileInfo::exists(python)) {
-        v.state = VenvVerdict::Broken;
-        v.detail = QStringLiteral("its interpreter %1 does not resolve").arg(QDir::toNativeSeparators(python));
-        return v;
+/// waitForFinished() that a raised `stop` ends early.
+bool wait_finished(QProcess& proc, int timeout_ms, const std::atomic<bool>* stop) {
+    const QDeadlineTimer deadline(timeout_ms);
+    while (!proc.waitForFinished(100)) {
+        if (proc.state() == QProcess::NotRunning)
+            return true;
+        if (deadline.hasExpired() || (stop && stop->load()))
+            return false;
     }
+    return true;
+}
+
+/// Runs kVerifyCode on `modules`. False with the reason in `problem` when the
+/// interpreter does not get to its verdict; else its output is in `out`.
+bool run_verify_code(const QString& python, const QString& work_dir, const QStringList& modules,
+                     const std::atomic<bool>* stop, QString* out, QString* problem) {
     QProcess proc;
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     for (const char* key : {"PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONSTARTUP", "PYTHONUSERBASE"})
         env.remove(QString::fromLatin1(key));
     proc.setProcessEnvironment(env);
     proc.setProcessChannelMode(QProcess::MergedChannels);
-    proc.setWorkingDirectory(root);
+    proc.setWorkingDirectory(work_dir);
 #ifdef Q_OS_WIN
     proc.setCreateProcessArgumentsModifier(
         [](QProcess::CreateProcessArguments* cpa) { cpa->flags |= 0x08000000; }); // CREATE_NO_WINDOW
@@ -398,34 +392,79 @@ VenvVerdict verify_venv(const QString& root, const QString& venv) {
     // -I: no user site, no PYTHON* variables; -B: writes no bytecode into the venv.
     proc.start(python, QStringList{QStringLiteral("-I"), QStringLiteral("-B"), QStringLiteral("-c"),
                                    QString::fromLatin1(kVerifyCode)} +
-                           essentials_for(venv));
+                           modules);
     if (!proc.waitForStarted(kVerifyStartMs)) {
-        v.state = VenvVerdict::Broken;
-        v.detail = QStringLiteral("its interpreter did not start (%1)").arg(proc.errorString());
-        return v;
+        *problem = QStringLiteral("its interpreter did not start (%1)").arg(proc.errorString());
+        return false;
     }
-    if (!proc.waitForFinished(kVerifyTimeoutMs)) {
+    if (!wait_finished(proc, kVerifyTimeoutMs, stop)) {
         proc.kill();
         proc.waitForFinished(3000);
-        v.state = VenvVerdict::Broken;
-        v.detail = QStringLiteral("importing the essentials did not finish in %1 s").arg(kVerifyTimeoutMs / 1000);
+        *problem = QStringLiteral("importing the essentials did not finish in %1 s").arg(kVerifyTimeoutMs / 1000);
+        return false;
+    }
+    *out = QString::fromUtf8(proc.readAll());
+    if (proc.exitStatus() != QProcess::NormalExit || !out->contains(QLatin1String("FINCEPT-VERIFY "))) {
+        *problem = QStringLiteral("its interpreter failed: %1").arg(out->right(300).simplified());
+        return false;
+    }
+    return true;
+}
+
+/// What kVerifyCode said: "OK" or "MISSING <module> (<error>); …".
+QString verify_answer(const QString& out) {
+    return out.mid(out.lastIndexOf(QLatin1String("FINCEPT-VERIFY ")) + 15).section(QLatin1Char('\n'), 0, 0).trimmed();
+}
+
+} // namespace
+
+/// venv-numpy2 carries the essentials (resources/requirements-numpy2-core.txt, by import name).
+QStringList essentials_for(const QString& venv) {
+    if (venv == QLatin1String("venv-numpy2"))
+        return {QStringLiteral("numpy"),    QStringLiteral("pandas"),     QStringLiteral("yfinance"),
+                QStringLiteral("requests"), QStringLiteral("websockets"), QStringLiteral("bs4"),
+                QStringLiteral("certifi"),  QStringLiteral("curl_cffi")};
+    return {QStringLiteral("numpy")};
+}
+
+QString interpreter_problem(const QString& python, const std::atomic<bool>* stop) {
+    if (!QFileInfo::exists(python))
+        return QStringLiteral("its interpreter is missing");
+    // The parts of the standard library that come as separate files and that the scripts use.
+    const QStringList modules = {QStringLiteral("ssl"),     QStringLiteral("sqlite3"), QStringLiteral("ctypes"),
+                                 QStringLiteral("hashlib"), QStringLiteral("zlib"),    QStringLiteral("bz2"),
+                                 QStringLiteral("lzma"),    QStringLiteral("socket"),  QStringLiteral("asyncio"),
+                                 QStringLiteral("decimal"), QStringLiteral("json"),    QStringLiteral("unicodedata")};
+    QString out;
+    QString problem;
+    if (!run_verify_code(python, QFileInfo(python).absolutePath(), modules, stop, &out, &problem))
+        return problem;
+    const QString answer = verify_answer(out);
+    return answer == QLatin1String("OK") ? QString() : answer.mid(8).left(400);
+}
+
+VenvVerdict verify(const QString& root, const QString& venv, const std::atomic<bool>* stop) {
+    VenvVerdict v;
+    v.venv = venv;
+    const QString dir = root + QLatin1Char('/') + venv;
+    if (!QFileInfo(dir).isDir())
+        return v; // Absent
+    v.state = VenvVerdict::Broken;
+    const QString python = venv_python(dir);
+    if (!QFileInfo::exists(python)) {
+        v.detail = QStringLiteral("its interpreter %1 does not resolve").arg(QDir::toNativeSeparators(python));
         return v;
     }
-    const QString out = QString::fromUtf8(proc.readAll());
-    const qsizetype at = out.lastIndexOf(QLatin1String("FINCEPT-VERIFY "));
-    if (proc.exitStatus() != QProcess::NormalExit || at < 0) {
-        v.state = VenvVerdict::Broken;
-        v.detail = QStringLiteral("its interpreter failed: %1").arg(out.right(300).simplified());
+    QString out;
+    if (!run_verify_code(python, root, essentials_for(venv), stop, &out, &v.detail))
         return v;
-    }
     const qsizetype base_at = out.indexOf(QLatin1String("FINCEPT-VERIFY-BASE "));
     const QString base = base_at < 0 ? QString() : out.mid(base_at + 20).section(QLatin1Char('\n'), 0, 0).trimmed();
     if (!base.isEmpty() && !under(base, root + QStringLiteral("/python"))) {
-        v.state = VenvVerdict::Broken;
         v.detail = QStringLiteral("it still runs an interpreter outside the data root (%1)").arg(base);
         return v;
     }
-    const QString verdict = out.mid(at + 15).section(QLatin1Char('\n'), 0, 0).trimmed();
+    const QString verdict = verify_answer(out);
     if (verdict == QLatin1String("OK")) {
         v.state = VenvVerdict::Ok;
         v.detail = QStringLiteral("imports %1").arg(essentials_for(venv).join(QLatin1String(", ")));
@@ -435,8 +474,6 @@ VenvVerdict verify_venv(const QString& root, const QString& venv) {
     }
     return v;
 }
-
-} // namespace
 
 QString RelocationReport::summary() const {
     if (old_prefixes.isEmpty())
@@ -496,7 +533,7 @@ QList<VenvVerdict> verify_and_prepare(const QString& root) {
     QList<VenvVerdict> out;
     bool repair = false;
     for (const char* name : kVenvNames) {
-        VenvVerdict v = verify_venv(root, QLatin1String(name));
+        VenvVerdict v = verify(root, QLatin1String(name));
         if (v.state == VenvVerdict::Broken) {
             // Unusable as it is: out of the way, so the background repair builds
             // a fresh one; its files are removed off the GUI thread.

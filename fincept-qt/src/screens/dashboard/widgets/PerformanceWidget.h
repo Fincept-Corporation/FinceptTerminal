@@ -14,9 +14,9 @@ namespace fincept::screens::widgets {
 /// id now shows the portfolio — see PortfolioPerformanceWidget).
 ///
 /// One row per index of the user's MarketProfile region (or the tile's own list):
-/// 1D from the live quote, 1W / 1M / YTD / 1Y from the shared daily history
-/// (`MarketDataService::performance_history_topic`, compute_performance()), each
-/// cell shaded on the theme's diverging scale. Periods drop out as the tile narrows.
+/// 1D from the live quote, 1W / 1M / YTD / 1Y from the shared daily history up to
+/// that quote (`MarketDataService::performance_history_topic`, compute_performance()),
+/// each cell shaded on the theme's diverging scale. Periods drop out as the tile narrows.
 class PerformanceWidget : public BaseWidget {
     Q_OBJECT
   public:
@@ -39,6 +39,8 @@ class PerformanceWidget : public BaseWidget {
     void refresh_data();
     void hub_subscribe_all();
     void render();
+    /// The longer periods run to the live price: worked out again with every quote.
+    void update_stats(const QString& symbol);
     void update_columns();
     void update_title();
 
@@ -49,6 +51,7 @@ class PerformanceWidget : public BaseWidget {
     QString region_pin_; ///< config "market_region" (RegionPin.h); "" = follow the selector
     QString list_label_; ///< config "list_label": a template's named list ("Asia-Pacific")
     QHash<QString, services::QuoteData> quotes_;
+    QHash<QString, QVector<services::HistoryPoint>> bars_;
     QHash<QString, services::PerformanceStats> stats_;
     bool hub_active_ = false;
 };

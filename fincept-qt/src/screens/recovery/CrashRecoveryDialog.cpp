@@ -1,11 +1,13 @@
 #include "screens/recovery/CrashRecoveryDialog.h"
-#include "ui/theme/Theme.h"
 
 #include "core/layout/LayoutTypes.h"
 #include "core/layout/WorkspaceShell.h"
 #include "core/logging/Logger.h"
 #include "storage/workspace/CrashRecovery.h"
 #include "storage/workspace/WorkspaceSnapshotRing.h"
+#include "ui/formatting/DateFormat.h"
+#include "ui/theme/Theme.h"
+#include "ui/widgets/DiagnosticsDialog.h"
 
 #include <QDateTime>
 #include <QHBoxLayout>
@@ -38,6 +40,8 @@ CrashRecoveryDialog::CrashRecoveryDialog(fincept::CrashRecovery* recovery, fince
     build_ui();
     apply_styles();
     populate_snapshots();
+    if (!entries_.isEmpty())
+        last_session_id_ = entries_.constFirst().snapshot_id;
 }
 
 void CrashRecoveryDialog::build_ui() {
@@ -72,11 +76,25 @@ void CrashRecoveryDialog::build_ui() {
     bl->setContentsMargins(20, 16, 20, 16);
     bl->setSpacing(12);
 
+    // Why the last session ended, as far as it is known, and what helps to find out more.
+    auto* reason_row = new QHBoxLayout;
+    reason_row->setSpacing(12);
+    reason_ = new QLabel(reason_text(), body);
+    reason_->setObjectName(QStringLiteral("recoveryReason"));
+    reason_->setWordWrap(true);
+    reason_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    reason_row->addWidget(reason_, 1);
+    diagnostics_button_ = new QPushButton(tr("SAVE DIAGNOSTICS"), body);
+    diagnostics_button_->setObjectName(QStringLiteral("recoverySecondaryButton"));
+    diagnostics_button_->setAutoDefault(false);
+    connect(diagnostics_button_, &QPushButton::clicked, this, [this]() { ui::DiagnosticsDialog(this).exec(); });
+    reason_row->addWidget(diagnostics_button_, 0, Qt::AlignTop);
+    bl->addLayout(reason_row);
+
     explainer_ = new QLabel(body);
     explainer_->setObjectName(QStringLiteral("recoveryExplainer"));
     explainer_->setWordWrap(true);
-    explainer_->setText(tr("Pick a snapshot to restore your workspace, or skip to start fresh. "
-                           "Skipping does not delete the snapshots."));
+    explainer_->setText(explainer_text());
     bl->addWidget(explainer_);
 
     // Section header above the list — column labels, terminal-style.
@@ -153,6 +171,19 @@ void CrashRecoveryDialog::build_ui() {
     root->addWidget(action_bar);
 }
 
+QString CrashRecoveryDialog::explainer_text() {
+    return tr("Pick a session to bring back its windows and panels, or skip to start with only the Dashboard. "
+              "The last session is then kept: you find it in File > Open Layout….");
+}
+
+QString CrashRecoveryDialog::reason_text() {
+    const QString crash = ui::last_crash_text();
+    return crash.isEmpty()
+               ? tr("The last session did not close properly and left no note about the reason. The computer "
+                    "may have been switched off, or the system may have ended the terminal.")
+               : crash;
+}
+
 void CrashRecoveryDialog::changeEvent(QEvent* event) {
     if (event->type() == QEvent::LanguageChange)
         retranslateUi();
@@ -165,9 +196,12 @@ void CrashRecoveryDialog::retranslateUi() {
         heading_->setText(tr("RECOVER PREVIOUS SESSION"));
     if (badge_)
         badge_->setText(tr("UNCLEAN SHUTDOWN DETECTED"));
+    if (reason_)
+        reason_->setText(reason_text());
+    if (diagnostics_button_)
+        diagnostics_button_->setText(tr("SAVE DIAGNOSTICS"));
     if (explainer_)
-        explainer_->setText(tr("Pick a snapshot to restore your workspace, or skip to start fresh. "
-                               "Skipping does not delete the snapshots."));
+        explainer_->setText(explainer_text());
     if (col_name_)
         col_name_->setText(tr("SESSION"));
     if (col_meta_)
@@ -194,8 +228,7 @@ void CrashRecoveryDialog::apply_styles() {
     // children inherit without per-widget styling. The dialog can run before
     // any WindowFrame exists; the theme tokens are readable from the start and
     // the theme's stylesheet pass keeps this sheet current afterwards.
-    setStyleSheet(
-        QString(R"(
+    setStyleSheet(QString(R"(
         QDialog#CrashRecoveryDialog {
             background: %1;
             color: %2;
@@ -208,14 +241,16 @@ void CrashRecoveryDialog::apply_styles() {
         }
         QLabel#recoveryHeading {
             color: %2;
-            font-size: )" + fincept::ui::fonts::px(-1) + R"(px;
+            font-size: )" +
+                          fincept::ui::fonts::px(-1) + R"(px;
             font-weight: 700;
             letter-spacing: 1.5px;
         }
         QLabel#recoveryBadge {
             color: %11;
             background: %8;
-            font-size: )" + fincept::ui::fonts::px(-5) + R"(px;
+            font-size: )" +
+                          fincept::ui::fonts::px(-5) + R"(px;
             font-weight: 700;
             letter-spacing: 1px;
             padding: 3px 8px;
@@ -225,7 +260,15 @@ void CrashRecoveryDialog::apply_styles() {
         QWidget#recoveryBody { background: %1; }
         QLabel#recoveryExplainer {
             color: %3;
-            font-size: )" + fincept::ui::fonts::px(-3) + R"(px;
+            font-size: )" +
+                          fincept::ui::fonts::px(-3) + R"(px;
+            padding: 0 2px;
+        }
+
+        QLabel#recoveryReason {
+            color: %2;
+            font-size: )" +
+                          fincept::ui::fonts::px(-3) + R"(px;
             padding: 0 2px;
         }
 
@@ -237,7 +280,8 @@ void CrashRecoveryDialog::apply_styles() {
         }
         QLabel#recoveryColLabel {
             color: %3;
-            font-size: )" + fincept::ui::fonts::px(-5) + R"(px;
+            font-size: )" +
+                          fincept::ui::fonts::px(-5) + R"(px;
             font-weight: 700;
             letter-spacing: 1px;
             background: transparent;
@@ -246,7 +290,8 @@ void CrashRecoveryDialog::apply_styles() {
         /* Empty state */
         QLabel#recoveryEmptyLabel {
             color: %4;
-            font-size: )" + fincept::ui::fonts::px(-3) + R"(px;
+            font-size: )" +
+                          fincept::ui::fonts::px(-3) + R"(px;
             font-weight: 700;
             letter-spacing: 1px;
             background: %5;
@@ -288,7 +333,8 @@ void CrashRecoveryDialog::apply_styles() {
         QWidget#recoveryRow { background: transparent; }
         QLabel#recoveryRowName {
             color: %2;
-            font-size: )" + fincept::ui::fonts::px(-2) + R"(px;
+            font-size: )" +
+                          fincept::ui::fonts::px(-2) + R"(px;
             font-weight: 600;
             background: transparent;
         }
@@ -296,20 +342,23 @@ void CrashRecoveryDialog::apply_styles() {
             color: %3;
             background: %7;
             padding: 1px 6px;
-            font-size: )" + fincept::ui::fonts::px(-6) + R"(px;
+            font-size: )" +
+                          fincept::ui::fonts::px(-6) + R"(px;
             font-weight: 700;
             letter-spacing: 1px;
         }
         QLabel#recoveryRowRel {
             color: %8;
-            font-size: )" + fincept::ui::fonts::px(-4) + R"(px;
+            font-size: )" +
+                          fincept::ui::fonts::px(-4) + R"(px;
             font-weight: 700;
             letter-spacing: 0.5px;
             background: transparent;
         }
         QLabel#recoveryRowAbs {
             color: %4;
-            font-size: )" + fincept::ui::fonts::px(-4) + R"(px;
+            font-size: )" +
+                          fincept::ui::fonts::px(-4) + R"(px;
             background: transparent;
         }
 
@@ -324,7 +373,8 @@ void CrashRecoveryDialog::apply_styles() {
             min-height: 30px;
             min-width: 90px;
             padding: 0 16px;
-            font-size: )" + fincept::ui::fonts::px(-4) + R"(px;
+            font-size: )" +
+                          fincept::ui::fonts::px(-4) + R"(px;
             font-weight: 700;
             letter-spacing: 1px;
             border-radius: 0;
@@ -387,10 +437,10 @@ void CrashRecoveryDialog::apply_styles() {
             height: 0;
         }
     )")
-            .arg(ui::colors::BG_BASE(), ui::colors::TEXT_PRIMARY(), ui::colors::TEXT_SECONDARY(),
-                 ui::colors::TEXT_TERTIARY(), ui::colors::BG_SURFACE(), ui::colors::BORDER_MED(),
-                 ui::colors::BG_RAISED(), ui::colors::AMBER(), ui::colors::AMBER_DIM(), ui::colors::NEGATIVE(),
-                 ui::colors::TEXT_ON_ACCENT(), ui::colors::NEGATIVE_BG()));
+                      .arg(ui::colors::BG_BASE(), ui::colors::TEXT_PRIMARY(), ui::colors::TEXT_SECONDARY(),
+                           ui::colors::TEXT_TERTIARY(), ui::colors::BG_SURFACE(), ui::colors::BORDER_MED(),
+                           ui::colors::BG_RAISED(), ui::colors::AMBER(), ui::colors::AMBER_DIM(),
+                           ui::colors::NEGATIVE(), ui::colors::TEXT_ON_ACCENT(), ui::colors::NEGATIVE_BG()));
 }
 
 void CrashRecoveryDialog::populate_snapshots() {
@@ -485,10 +535,7 @@ void CrashRecoveryDialog::populate_snapshots() {
 QString CrashRecoveryDialog::format_timestamp(qint64 unix_ms) const {
     if (unix_ms <= 0)
         return tr("(unknown time)");
-    const auto dt = QDateTime::fromMSecsSinceEpoch(unix_ms);
-    // Date format string stays English-keyed — Qt picks up the locale's month
-    // abbreviations from QLocale::system() when rendering.
-    return dt.toLocalTime().toString(QStringLiteral("MMM d, yyyy  h:mm AP"));
+    return ui::formatting::date_time(QDateTime::fromMSecsSinceEpoch(unix_ms));
 }
 
 QString CrashRecoveryDialog::format_relative(qint64 unix_ms) const {
@@ -535,8 +582,7 @@ QString CrashRecoveryDialog::display_name(const fincept::WorkspaceSnapshotRing::
     // snapshot has a recognisable identifier. Users can override via Rename.
     if (e.created_at_ms <= 0)
         return tr("Session #%1").arg(e.snapshot_id);
-    const auto dt = QDateTime::fromMSecsSinceEpoch(e.created_at_ms);
-    return tr("Session — %1").arg(dt.toLocalTime().toString(QStringLiteral("MMM d, h:mm AP")));
+    return tr("Session — %1").arg(ui::formatting::date_time(QDateTime::fromMSecsSinceEpoch(e.created_at_ms)));
 }
 
 void CrashRecoveryDialog::on_selection_changed() {
@@ -610,7 +656,10 @@ void CrashRecoveryDialog::on_restore_clicked() {
                                .arg(ws.name.isEmpty() ? QStringLiteral("(unnamed)") : ws.name)
                                .arg(ws.frames.size()));
 
-    const int applied = layout::WorkspaceShell::apply(ws);
+    // The last session goes on where it was left, as after a normal close. An older one is
+    // wanted as it was then.
+    const int applied = layout::WorkspaceShell::apply(ws, id == last_session_id_ ? layout::Contents::Latest
+                                                                                 : layout::Contents::AsSaved);
     LOG_INFO(kRecoveryTag, QString("WorkspaceShell::apply returned %1/%2 frames").arg(applied).arg(ws.frames.size()));
 
     if (applied == 0) {
@@ -631,9 +680,21 @@ void CrashRecoveryDialog::on_restore_clicked() {
 }
 
 void CrashRecoveryDialog::on_skip_clicked() {
+    reject();
+}
+
+void CrashRecoveryDialog::reject() {
     LOG_INFO(kRecoveryTag, "User skipped crash recovery dialog");
     restored_ = false;
-    reject();
+    const auto kept = layout::WorkspaceShell::start_fresh();
+    if (kept.is_err()) {
+        LOG_ERROR(kRecoveryTag, QString("Last session could not be kept, it is restored instead: %1")
+                                    .arg(log_scrub(QString::fromStdString(kept.error()))));
+        QMessageBox::warning(this, tr("The last session opens as usual"),
+                             tr("It could not be kept for later, so the terminal does not start without it.\n\n%1")
+                                 .arg(QString::fromStdString(kept.error())));
+    }
+    QDialog::reject();
 }
 
 void CrashRecoveryDialog::on_rename_clicked() {

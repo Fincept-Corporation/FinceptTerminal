@@ -8,9 +8,15 @@
 
 #include "core/process/HostExec.h"
 
+#include <QDir>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QObject>
 #include <QProcess>
+#include <QThread>
 #include <QVariant>
+
+#include <utility>
 
 #ifdef Q_OS_WIN
 #    include <windows.h>
@@ -22,7 +28,6 @@
 #    include <chrono>
 #    include <mutex>
 #    include <thread>
-#    include <utility>
 #    include <vector>
 
 #    include <signal.h>
@@ -160,6 +165,21 @@ void reap_group(qint64 group, bool leader_reaped) {
 /// own_tree() already connected its started handler to this QProcess.
 constexpr const char kHookedProperty[] = "_fincept_tree_hooked";
 constexpr const char kHandleName[] = "_fincept_process_tree";
+constexpr const char kStopReasonProperty[] = "_fincept_tree_stop_reason";
+
+class TreeHandle;
+
+/// Every tree there is, for running_from(). Never destroyed: a QProcess that a static object
+/// owns goes after this file's statics.
+struct LiveTrees {
+    QMutex mutex;
+    QList<TreeHandle*> handles;
+};
+
+LiveTrees& live_trees() {
+    static LiveTrees* const live = new LiveTrees;
+    return *live;
+}
 
 /// The tree of the current run, owned by its QProcess (a child object), so a
 /// QProcess deleted without release_tree() takes its leftovers with it.
@@ -167,8 +187,18 @@ constexpr const char kHandleName[] = "_fincept_process_tree";
 /// POSIX: the group is sent SIGTERM, then SIGKILL (reap_group).
 class TreeHandle final : public QObject {
   public:
-    explicit TreeHandle(QProcess* owner) : QObject(owner) { setObjectName(QLatin1String(kHandleName)); }
+    explicit TreeHandle(QProcess* owner) : QObject(owner) {
+        setObjectName(QLatin1String(kHandleName));
+        LiveTrees& live = live_trees();
+        const QMutexLocker lock(&live.mutex);
+        live.handles.append(this);
+    }
     ~TreeHandle() override {
+        {
+            LiveTrees& live = live_trees();
+            const QMutexLocker lock(&live.mutex);
+            live.handles.removeOne(this);
+        }
 #ifdef Q_OS_WIN
         close_job(job);
 #else
@@ -197,6 +227,7 @@ TreeHandle* handle_of(const QProcess* proc) {
 
 /// QProcess::started of a process prepared by own_tree().
 void adopt_tree(QProcess* proc) {
+    proc->setProperty(kStopReasonProperty, QVariant()); // of an earlier run
     TreeHandle* h = handle_of(proc);
     if (h) {
         // A previous run of the same QProcess that was never released: its leftovers go.
@@ -337,6 +368,38 @@ void release_tree(QProcess* proc) {
 bool tree_owned(const QProcess* proc) {
     const TreeHandle* h = handle_of(proc);
     return h && h->owned && proc->state() != QProcess::NotRunning;
+}
+
+QList<QProcess*> running_from(const QString& dir) {
+#ifdef Q_OS_WIN
+    constexpr Qt::CaseSensitivity path_case = Qt::CaseInsensitive;
+#else
+    constexpr Qt::CaseSensitivity path_case = Qt::CaseSensitive;
+#endif
+    const QString under = QDir::cleanPath(QDir::fromNativeSeparators(dir)) + QLatin1Char('/');
+    QList<QProcess*> out;
+    LiveTrees& live = live_trees();
+    const QMutexLocker lock(&live.mutex); // a handle of another thread stays alive while it is held
+    for (const TreeHandle* h : std::as_const(live.handles)) {
+        if (h->thread() != QThread::currentThread())
+            continue;
+        auto* proc = qobject_cast<QProcess*>(h->parent());
+        if (proc && proc->state() != QProcess::NotRunning &&
+            QDir::cleanPath(QDir::fromNativeSeparators(proc->program())).startsWith(under, path_case))
+            out << proc;
+    }
+    return out;
+}
+
+void stop_tree(QProcess* proc, const QString& reason) {
+    if (!proc)
+        return;
+    proc->setProperty(kStopReasonProperty, reason);
+    kill_tree(proc);
+}
+
+QString stop_reason(const QProcess* proc) {
+    return proc ? proc->property(kStopReasonProperty).toString() : QString();
 }
 
 // ── Primitives ──────────────────────────────────────────────────────────────

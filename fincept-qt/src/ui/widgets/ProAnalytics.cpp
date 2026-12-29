@@ -4,6 +4,7 @@
 #include "auth/AuthTypes.h"
 #include "core/agent/AgentRiskMarkers.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "network/http/HttpClient.h"
 #include "services/billing/PlanAccess.h"
 #include "ui/theme/Theme.h"
@@ -614,8 +615,9 @@ ProAnalyticsDialog::ProAnalyticsDialog(pro::Kind kind, QWidget* parent) : QDialo
         add_label(tr("SYMBOL"));
         symbol_edit_ = new QLineEdit(bar);
         symbol_edit_->setObjectName(QStringLiteral("proAnalyticsSymbol"));
-        symbol_edit_->setPlaceholderText(kind_ == pro::Kind::OptionsPositioning ? tr("US stock, ETF or index root — SPY")
-                                                                                 : tr("Any symbol — MSFT"));
+        symbol_edit_->setPlaceholderText(kind_ == pro::Kind::OptionsPositioning
+                                             ? tr("US stock, ETF or index root — SPY")
+                                             : core::market::with_home_symbols(tr("Any symbol — MSFT")));
         symbol_edit_->setMaximumWidth(metrics::width(260));
         symbol_edit_->setAccessibleName(tr("Symbol for the report"));
         bl->addWidget(symbol_edit_);
@@ -623,7 +625,9 @@ ProAnalyticsDialog::ProAnalyticsDialog(pro::Kind kind, QWidget* parent) : QDialo
         add_label(tr("HOLDINGS"));
         symbol_edit_ = new QLineEdit(bar);
         symbol_edit_->setObjectName(QStringLiteral("proAnalyticsHoldings"));
-        symbol_edit_->setPlaceholderText(tr("Comma-separated symbols, up to %1 — AAPL, MSFT, KO").arg(kProAnalyticsMaxHoldings));
+        symbol_edit_->setPlaceholderText(
+            core::market::with_home_symbols(tr("Comma-separated symbols, up to %1 — AAPL, MSFT, KO"))
+                .arg(kProAnalyticsMaxHoldings));
         symbol_edit_->setAccessibleName(tr("Holdings for the report, comma-separated"));
         bl->addWidget(symbol_edit_, 3);
         add_label(tr("WEIGHTS"));

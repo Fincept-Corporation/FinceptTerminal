@@ -46,80 +46,63 @@ def _make_request(endpoint: str, params: Dict = None) -> Any:
         return {"error": f"JSON decode error: {str(e)}"}
 
 
-def get_debt_to_penny(start_date: str = None, end_date: str = None) -> Any:
-    params = {"fields": "record_date,tot_pub_debt_out_amt,intragov_hold_amt,debt_held_public_amt", "sort": "-record_date", "page[size]": "365"}
-    filters = []
+MAX_PAGE_SIZE = 10000  # the most rows FiscalData puts on one page
+
+
+def _get_dataset(endpoint: str, params: Dict, start_date: str = None, end_date: str = None, condition: str = None) -> Any:
+    """
+    Rows of a dataset, newest first: the latest ones, or the whole period when a date is given.
+
+    FiscalData reads conditions from `filter` only and ignores any other parameter name without an error.
+    """
+    filters = [condition] if condition else []
     if start_date:
         filters.append(f"record_date:gte:{start_date}")
     if end_date:
         filters.append(f"record_date:lte:{end_date}")
     if filters:
-        params["filters"] = ",".join(filters)
-    return _make_request("v2/accounting/od/debt_to_penny", params)
+        params["filter"] = ",".join(filters)
+    params["sort"] = "-record_date"
+    if start_date or end_date:
+        params["page[size]"] = str(MAX_PAGE_SIZE)
+    body = _make_request(endpoint, params)
+    if start_date or end_date:
+        for page in range(2, ((body.get("meta") or {}).get("total-pages") or 1) + 1):
+            more = _make_request(endpoint, {**params, "page[number]": str(page)})
+            if "error" in more:
+                return more
+            body["data"].extend(more.get("data") or [])
+            body["meta"]["count"] = len(body["data"])
+    if body.get("data") == []:
+        return {"error": "No data for these inputs", "code": "no_data"}
+    return body
+
+
+def get_debt_to_penny(start_date: str = None, end_date: str = None) -> Any:
+    params = {"fields": "record_date,tot_pub_debt_out_amt,intragov_hold_amt,debt_held_public_amt", "page[size]": "365"}
+    return _get_dataset("v2/accounting/od/debt_to_penny", params, start_date, end_date)
 
 
 def get_interest_rates(security_type: str = "Treasury Bills", start_date: str = None, end_date: str = None) -> Any:
-    params = {
-        "fields": "record_date,security_desc,avg_interest_rate_amt,src_line_nbr",
-        "sort": "-record_date",
-        "page[size]": "500",
-        "filters": f"security_desc:eq:{security_type}",
-    }
-    if start_date:
-        params["filters"] += f",record_date:gte:{start_date}"
-    if end_date:
-        params["filters"] += f",record_date:lte:{end_date}"
-    return _make_request("v2/accounting/od/avg_interest_rates", params)
+    params = {"fields": "record_date,security_desc,avg_interest_rate_amt,src_line_nbr", "page[size]": "500"}
+    return _get_dataset("v2/accounting/od/avg_interest_rates", params, start_date, end_date,
+                        f"security_desc:eq:{security_type}")
 
 
 def get_exchange_rates(country_currency: str = None, start_date: str = None, end_date: str = None) -> Any:
-    params = {
-        "fields": "record_date,country,currency,exchange_rate,effective_date",
-        "sort": "-record_date",
-        "page[size]": "500",
-    }
-    filters = []
-    if country_currency:
-        filters.append(f"country_currency_desc:eq:{country_currency}")
-    if start_date:
-        filters.append(f"record_date:gte:{start_date}")
-    if end_date:
-        filters.append(f"record_date:lte:{end_date}")
-    if filters:
-        params["filters"] = ",".join(filters)
-    return _make_request("v1/accounting/od/rates_of_exchange", params)
+    params = {"fields": "record_date,country,currency,exchange_rate,effective_date", "page[size]": "500"}
+    return _get_dataset("v1/accounting/od/rates_of_exchange", params, start_date, end_date,
+                        f"country_currency_desc:eq:{country_currency}" if country_currency else None)
 
 
 def get_avg_interest_rates(start_date: str = None, end_date: str = None) -> Any:
-    params = {
-        "fields": "record_date,security_desc,avg_interest_rate_amt",
-        "sort": "-record_date",
-        "page[size]": "500",
-    }
-    filters = []
-    if start_date:
-        filters.append(f"record_date:gte:{start_date}")
-    if end_date:
-        filters.append(f"record_date:lte:{end_date}")
-    if filters:
-        params["filters"] = ",".join(filters)
-    return _make_request("v2/accounting/od/avg_interest_rates", params)
+    params = {"fields": "record_date,security_desc,avg_interest_rate_amt", "page[size]": "500"}
+    return _get_dataset("v2/accounting/od/avg_interest_rates", params, start_date, end_date)
 
 
 def get_record_debt(start_date: str = None, end_date: str = None) -> Any:
-    params = {
-        "fields": "record_date,debt_catg,close_today_bal,close_today_mil_amt",
-        "sort": "-record_date",
-        "page[size]": "500",
-    }
-    filters = []
-    if start_date:
-        filters.append(f"record_date:gte:{start_date}")
-    if end_date:
-        filters.append(f"record_date:lte:{end_date}")
-    if filters:
-        params["filters"] = ",".join(filters)
-    return _make_request("v1/accounting/od/record_setting_auction", params)
+    """Records of Treasury auctions by security: lowest and highest rate, largest offering, highest bid-to-cover."""
+    return _get_dataset("v2/accounting/od/record_setting_auction", {"page[size]": "500"}, start_date, end_date)
 
 
 def main(args=None):

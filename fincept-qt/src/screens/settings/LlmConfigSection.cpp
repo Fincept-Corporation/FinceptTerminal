@@ -199,8 +199,8 @@ void LlmConfigSection::retranslateUi() {
         provider_edit_->setPlaceholderText(tr("e.g. openai"));
     if (model_combo_ && model_combo_->lineEdit())
         model_combo_->lineEdit()->setPlaceholderText(tr("Select or type model..."));
-    if (base_url_edit_)
-        base_url_edit_->setPlaceholderText(tr("Optional — leave empty for default"));
+    if (provider_edit_ && provider_edit_->text().trimmed().toLower() != QLatin1String("fincept"))
+        show_provider_access(provider_edit_->text());
 
     if (fetch_btn_)
         fetch_btn_->setText(tr("Fetch"));

@@ -466,7 +466,7 @@ void SymbolSearchBox::show_rows(QVector<SymbolRow> rows, const QString& for_text
     }
     if (cur < 0 && !rows.isEmpty())
         cur = 0;
-    const ci::ParsedInput p = ci::parse_symbol_input(for_text, opts_.venue_hint);
+    const ci::ParsedInput p = ci::parse_symbol_input(for_text, opts_.venue_hint, resolver()->effective_home(opts_));
     QString code_q;
     switch (p.kind) {
         case ci::InputKind::Ticker:

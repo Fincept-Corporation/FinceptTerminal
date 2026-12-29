@@ -176,6 +176,10 @@ void EquityDataTab::retranslate_frame() {
         return;
     }
     refresh_btn_->setText(tr("⟳ REFRESH"));
+    if (free_of_charge()) {
+        refresh_btn_->setToolTip(tr("Load this data again."));
+        return;
+    }
     refresh_btn_->setToolTip(tr("Ask for newer data. Each data call is billed like a /market call; while the source "
                                 "has nothing newer the answer comes from this terminal's copy, free."));
 }
@@ -196,6 +200,7 @@ void EquityDataTab::set_symbol(const QString& symbol) {
     header_->show();
     body_->show();
     refresh_btn_->show();
+    refresh_btn_->setProperty("fincept_agent_risk", free_of_charge() ? QVariant() : QVariant(QStringLiteral("spend")));
     clear_view();
     show_remembered_or_offer(); // billed: never a request by itself (see the header)
 }
@@ -203,6 +208,12 @@ void EquityDataTab::set_symbol(const QString& symbol) {
 // ── Remembered answers / LOAD offer ──────────────────────────────────────────
 
 void EquityDataTab::show_remembered_or_offer() {
+    if (free_of_charge()) {
+        offering_ = false;
+        retranslate_frame();
+        request(/*refresh=*/false);
+        return;
+    }
     // A plan that includes market data at no credit cost loads by itself, as a free tab would.
     const auto& access = billing::PlanAccess::instance();
     if (access.has_table() && access.included(QStringLiteral("market_data"))) {
@@ -439,7 +450,7 @@ void EquityDataTab::update_freshness() {
         repolish(fresh_label_);
     }
     QStringList tip;
-    if (last_ok_.meta.as_of.isValid())
+    if (last_ok_.meta.as_of.isValid() && !free_of_charge())
         tip << tr("Fetched from the source at %1 (your time).")
                    .arg(last_ok_.meta.as_of.toLocalTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")));
     if (last_ok_.meta.max_age_seconds > 0)

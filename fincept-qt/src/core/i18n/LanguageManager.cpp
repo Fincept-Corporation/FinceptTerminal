@@ -29,7 +29,8 @@ LanguageManager& LanguageManager::instance() {
 QStringList LanguageManager::supported_languages() {
     return {QStringLiteral("en"),    QStringLiteral("zh_CN"), QStringLiteral("zh_HK"), QStringLiteral("zh_TW"),
             QStringLiteral("id_ID"), QStringLiteral("vi_VN"), QStringLiteral("tr_TR"), QStringLiteral("de_DE"),
-            QStringLiteral("pt_BR"), QStringLiteral("es_ES"), QStringLiteral("fr_FR"), QStringLiteral("it_IT")};
+            QStringLiteral("pt_BR"), QStringLiteral("es_ES"), QStringLiteral("fr_FR"), QStringLiteral("it_IT"),
+            QStringLiteral("ko_KR"), QStringLiteral("ru_RU"), QStringLiteral("ms_MY")};
 }
 
 QString LanguageManager::native_name(const QString& code) {
@@ -61,6 +62,12 @@ QString LanguageManager::native_name(const QString& code) {
                                  "ais"); // Français
     if (code == QLatin1String("it_IT"))
         return QStringLiteral("Italiano");
+    if (code == QLatin1String("ko_KR"))
+        return QString::fromUtf8("\xed\x95\x9c\xea\xb5\xad\xec\x96\xb4"); // 한국어
+    if (code == QLatin1String("ru_RU"))
+        return QString::fromUtf8("\xd0\xa0\xd1\x83\xd1\x81\xd1\x81\xd0\xba\xd0\xb8\xd0\xb9"); // Русский
+    if (code == QLatin1String("ms_MY"))
+        return QStringLiteral("Bahasa Melayu");
     return code;
 }
 

@@ -1,11 +1,16 @@
 // src/screens/calendars/CalendarPanel.cpp
 #include "screens/calendars/CalendarPanel.h"
 
-#include "core/events/EventBus.h"
+#include "core/market/MarketSessions.h"
+#include "screens/calendars/CalendarActionBar.h"
+#include "screens/calendars/CalendarScoreboards.h"
+#include "screens/calendars/CalendarUi.h"
 #include "screens/equity_research/EquityResearchFormat.h"
 #include "services/billing/PlanAccess.h"
+#include "services/equity/CalendarReminderService.h"
 #include "services/fincept_data/FinceptDataParse.h"
 #include "services/fincept_data/FinceptDataService.h"
+#include "services/news/NewsSymbolDirectory.h"
 #include "ui/tables/NumericTableWidgetItem.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/AutoLoadPane.h"
@@ -13,7 +18,9 @@
 #include "ui/widgets/LoadingSkeleton.h"
 #include "ui/widgets/Requirements.h"
 
+#include <QCheckBox>
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QDateEdit>
 #include <QDateTime>
 #include <QEvent>
@@ -23,6 +30,8 @@
 #include <QHeaderView>
 #include <QJsonObject>
 #include <QLineEdit>
+#include <QRegularExpression>
+#include <QSet>
 #include <QSignalBlocker>
 #include <QStackedWidget>
 #include <QStyle>
@@ -32,6 +41,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 
 namespace fincept::screens {
 
@@ -43,15 +53,11 @@ constexpr int kPageSize = 50;      ///< events per page (the server's default; m
 constexpr int kDefaultDays = 7;    ///< default range: today .. today + 7 days
 constexpr int kAgeTickMs = 30 * 1000;
 constexpr int kSymbolRole = Qt::UserRole + 1;
+constexpr int kEventRole = Qt::UserRole + 2; ///< first column: index into the page's events
 
 void repolish(QWidget* w) {
     w->style()->unpolish(w);
     w->style()->polish(w);
-}
-
-/// Table row height: 24px at the default font size, growing with the user's font.
-int calendar_row_height() {
-    return std::max(24, QFontMetrics(ui::fonts::font(-3)).height() + 8);
 }
 
 QString num(double v, int decimals = 2) {
@@ -90,6 +96,50 @@ QTableWidgetItem* when_item(const QDateTime& utc, bool with_time) {
     return item;
 }
 
+/// The time column of an earnings event shows a clock time, not "before open" and the like.
+bool has_clock_time(const fd::CalendarEvent& e) {
+    return e.when.isValid() && e.timing != QLatin1String("BMO") && e.timing != QLatin1String("AMC") &&
+           e.timing != QLatin1String("TNS");
+}
+
+/// Date cell of an earnings event: the same day as the local time beside it, or — without a
+/// clock time — the trading day at the company's own exchange (08:00 in Sydney is the evening
+/// before in UTC). A stamp of midnight UTC is a bare date.
+QTableWidgetItem* earnings_day_item(const fd::CalendarEvent& e) {
+    auto* item = when_item(e.when, false);
+    if (has_clock_time(e))
+        item->setText(e.when.toLocalTime().date().toString(Qt::ISODate));
+    else if (e.when.isValid() && e.when.toUTC().time() != QTime(0, 0))
+        if (const auto* venue = core::market::venue_for_symbol(e.symbol))
+            item->setText(e.when.toTimeZone(venue->tz).date().toString(Qt::ISODate));
+    return item;
+}
+
+/// The report an earnings event stands for ("Q3 2027 Earnings Announcement"), in the user's
+/// language. Any other text of the source is shown as it is.
+QString report_name(const QString& event) {
+    static const QRegularExpression quarter(QStringLiteral("^(Q[1-4] \\d{4}) Earnings Announcement$"));
+    const QRegularExpressionMatch m = quarter.match(event);
+    return m.hasMatch() ? QCoreApplication::translate("fincept::screens::CalendarPanel", "%1 Earnings Announcement")
+                              .arg(m.captured(1))
+                        : event;
+}
+
+/// The state of an offering as the source names it, in the user's language.
+QString offering_state(const QString& deal_type) {
+    static constexpr const char* kStates[] = {
+        QT_TRANSLATE_NOOP("fincept::screens::CalendarPanel", "Expected"),
+        QT_TRANSLATE_NOOP("fincept::screens::CalendarPanel", "Priced"),
+        QT_TRANSLATE_NOOP("fincept::screens::CalendarPanel", "Filed"),
+        QT_TRANSLATE_NOOP("fincept::screens::CalendarPanel", "Amended"),
+        QT_TRANSLATE_NOOP("fincept::screens::CalendarPanel", "Withdrawn"),
+    };
+    for (const char* state : kStates)
+        if (deal_type == QLatin1String(state))
+            return QCoreApplication::translate("fincept::screens::CalendarPanel", state);
+    return deal_type;
+}
+
 QColor sign_color(double v) {
     if (!fd::has(v) || v == 0.0)
         return QColor(ui::colors::TEXT_TERTIARY());
@@ -105,14 +155,22 @@ enum class ColumnFit {
 
 ColumnFit column_fit(fd::CalendarKind kind, int column) {
     switch (kind) {
-    case fd::CalendarKind::Earnings: // DATE TIME SYMBOL COMPANY EVENT | EPS EST. EPS ACTUAL SURPRISE MARKET CAP
-        return column == 3 || column == 4 ? ColumnFit::Fill : column >= 5 ? ColumnFit::Number : ColumnFit::Content;
-    case fd::CalendarKind::Ipos: // DATE SYMBOL COMPANY EXCHANGE | PRICE RANGE OFFER PRICE SHARES | STATUS FILED AMENDED
-        return column == 2 ? ColumnFit::Fill : (column >= 4 && column <= 6) ? ColumnFit::Number : ColumnFit::Content;
-    case fd::CalendarKind::Splits: // PAYABLE SYMBOL COMPANY | RATIO | OPTIONABLE
-        return column == 2 ? ColumnFit::Fill : column == 3 ? ColumnFit::Number : ColumnFit::Content;
-    case fd::CalendarKind::Economic: // TIME REGION EVENT PERIOD | ACTUAL CONSENSUS PRIOR REVISED FROM
-        return column == 2 ? ColumnFit::Fill : column >= 4 ? ColumnFit::Number : ColumnFit::Content;
+        // (the last column of each is REMINDER)
+        case fd::CalendarKind::Earnings: // DATE TIME SYMBOL COMPANY EVENT | EPS EST. EPS ACTUAL SURPRISE MARKET CAP
+            return column == 3 || column == 4   ? ColumnFit::Fill
+                   : column >= 5 && column <= 8 ? ColumnFit::Number
+                                                : ColumnFit::Content;
+        case fd::CalendarKind::Ipos: // DATE SYMBOL COMPANY EXCHANGE | PRICE RANGE OFFER PRICE SHARES | STATUS FILED
+                                     // AMENDED
+            return column == 2                    ? ColumnFit::Fill
+                   : (column >= 4 && column <= 6) ? ColumnFit::Number
+                                                  : ColumnFit::Content;
+        case fd::CalendarKind::Splits: // PAYABLE SYMBOL COMPANY | RATIO | OPTIONABLE
+            return column == 2 ? ColumnFit::Fill : column == 3 ? ColumnFit::Number : ColumnFit::Content;
+        case fd::CalendarKind::Economic: // TIME REGION EVENT PERIOD | ACTUAL CONSENSUS PRIOR REVISED FROM
+            return column == 2                    ? ColumnFit::Fill
+                   : (column >= 4 && column <= 7) ? ColumnFit::Number
+                                                  : ColumnFit::Content;
     }
     return ColumnFit::Content;
 }
@@ -218,7 +276,7 @@ CalendarPanel::CalendarPanel(fd::CalendarKind kind, QWidget* parent) : QWidget(p
     // the user's sort) and re-fit the row height and column widths once the new
     // theme / font has settled (never inside theme_changed: the fit asks for size hints).
     connect(&ui::ThemeManager::instance(), &ui::ThemeManager::appearance_settled, this, [this]() {
-        table_->verticalHeader()->setDefaultSectionSize(calendar_row_height());
+        table_->verticalHeader()->setDefaultSectionSize(calendar_ui::row_height());
         if (!has_data_)
             return;
         const int column = sort_column_;
@@ -228,8 +286,17 @@ CalendarPanel::CalendarPanel(fd::CalendarKind kind, QWidget* parent) : QWidget(p
             table_->horizontalHeader()->setSortIndicatorShown(true);
             table_->horizontalHeader()->setSortIndicator(column, order);
             table_->sortItems(column, order);
+            apply_filter(); // hidden rows stay where they were, not with their events
         }
     });
+    connect(&services::equity::CalendarReminderService::instance(), &services::equity::CalendarReminderService::changed,
+            this, &CalendarPanel::fill_reminders);
+    if (mine_check_)
+        connect(&services::NewsSymbolDirectory::instance(), &services::NewsSymbolDirectory::dictionary_changed, this,
+                [this]() {
+                    if (mine_check_->isChecked())
+                        apply_filter();
+                });
 }
 
 CalendarPanel::~CalendarPanel() {
@@ -281,33 +348,7 @@ void CalendarPanel::apply_plan_access() {
 }
 
 void CalendarPanel::build_ui() {
-    setStyleSheet(
-        QString("#calendarPanel { background:%1; }"
-                "QFrame#calCtrl { background:%2; border:1px solid %3; }"
-                "QLabel { background:transparent; border:0; }"
-                "QLabel#calCaption { color:%4; font-size:" + fincept::ui::fonts::px(-4) + "px; font-weight:700; letter-spacing:1px; }"
-                "QLabel#calFresh, QLabel#calPage { color:%5; font-size:" + fincept::ui::fonts::px(-4) + "px; }"
-                "QLabel#calFresh[tone=\"stale\"] { color:%6; }"
-                "QLabel#calMessage { color:%4; font-size:" + fincept::ui::fonts::px(-2) + "px; padding:10px 6px; }"
-                "QLabel#calMessage[tone=\"warn\"] { color:%6; }"
-                "QLabel#calMessage[tone=\"error\"] { color:%7; }"
-                "QPushButton#calButton { background:transparent; color:%8; border:1px solid %9; padding:3px 12px;"
-                " font-size:" + fincept::ui::fonts::px(-4) + "px; font-weight:700; letter-spacing:0.5px; }"
-                "QPushButton#calButton:hover { background:%8; color:%12; }"
-                "QPushButton#calButton:disabled { color:%5; border-color:%3; }"
-                "QDateEdit, QLineEdit, QComboBox { background:%10; color:%11; border:1px solid %3; padding:2px 6px;"
-                " font-size:" + fincept::ui::fonts::px(-3) + "px; }"
-                "QLineEdit:focus, QDateEdit:focus { border-color:%8; }"
-                "QTableWidget { background:%2; alternate-background-color:%1; gridline-color:%3; color:%11; border:0;"
-                " font-size:" + fincept::ui::fonts::px(-3) + "px; }"
-                "QHeaderView::section { background:%10; color:%4; font-size:" + fincept::ui::fonts::px(-5) + "px; font-weight:700; padding:5px 4px;"
-                " border:0; border-bottom:1px solid %3; letter-spacing:1px; }"
-                "QTableWidget::item { padding:2px 6px; }")
-            .arg(ui::colors::BG_BASE(), ui::colors::BG_SURFACE(), ui::colors::BORDER_DIM(), ui::colors::TEXT_SECONDARY(),
-                 ui::colors::TEXT_TERTIARY(), ui::colors::WARNING(), ui::colors::DANGER(), ui::colors::AMBER(),
-                 ui::colors::AMBER_DIM())
-            .arg(ui::colors::BG_RAISED(), ui::colors::TEXT_PRIMARY(), ui::colors::TEXT_ON_ACCENT()));
-
+    // The look comes from calendar_ui::stylesheet(), set on the screen.
     auto* vl = new QVBoxLayout(this);
     vl->setContentsMargins(12, 12, 12, 12);
     vl->setSpacing(8);
@@ -415,23 +456,23 @@ void CalendarPanel::build_pane() {
 
     // ── Table ────────────────────────────────────────────────────────────────
     table_ = new QTableWidget(result_stack_);
-    table_->setAlternatingRowColors(true);
-    table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    table_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    table_->setWordWrap(false);
-    table_->verticalHeader()->setDefaultSectionSize(calendar_row_height());
-    table_->verticalHeader()->hide();
     // Column widths are set per column in apply_column_fit(): the text columns fill
     // the width, the rest stay compact. (Stretching the last section parked all the
     // spare width in one numeric column.)
-    table_->horizontalHeader()->setStretchLastSection(false);
-    table_->horizontalHeader()->setMinimumSectionSize(48);
-    table_->horizontalHeader()->setHighlightSections(false);
-    table_->horizontalHeader()->setSectionsClickable(true);
+    calendar_ui::prepare_table(table_);
     // Rows stay in the server's order (by time, or by market cap) until a header is clicked.
     connect(table_->horizontalHeader(), &QHeaderView::sectionClicked, this, &CalendarPanel::sort_by);
     connect(table_, &QTableWidget::cellDoubleClicked, this, [this](int row, int) { open_symbol_at(row); });
     result_stack_->addWidget(table_);
+    if (kind_ == fd::CalendarKind::Earnings) {
+        earnings_board_ = new EarningsScoreboard(result_stack_);
+        result_stack_->addWidget(earnings_board_);
+        connect(earnings_board_, &EarningsScoreboard::symbol_activated, this,
+                [](const QString& symbol) { calendar_ui::open_symbol(symbol); });
+    } else if (kind_ == fd::CalendarKind::Economic) {
+        release_board_ = new ReleaseScoreboard(result_stack_);
+        result_stack_->addWidget(release_board_);
+    }
     rl->addWidget(result_stack_, 1);
 
     // ── Pager ────────────────────────────────────────────────────────────────
@@ -467,6 +508,45 @@ void CalendarPanel::build_pane() {
     pl->addWidget(prev_btn_);
     pl->addWidget(next_btn_);
     rl->addWidget(pager_);
+
+    // ── Filters of the page on screen, reminders, export ─────────────────────
+    actions_ = new CalendarActionBar(
+        table_,
+        [this](int row) -> std::optional<services::equity::CalendarItem> {
+            const int at = event_at(row);
+            if (at < 0)
+                return std::nullopt;
+            const auto item = item_of(data_.events.at(at));
+            return item.day.isValid() ? std::optional(item) : std::nullopt;
+        },
+        [this]() {
+            static constexpr const char* kNames[] = {QT_TR_NOOP("Earnings, %1"), QT_TR_NOOP("IPOs, %1"),
+                                                     QT_TR_NOOP("Share splits, %1"), QT_TR_NOOP("Economic events, %1")};
+            return tr(kNames[static_cast<int>(kind_)]).arg(calendar_ui::days_text(q_start_, q_end_));
+        },
+        result);
+    if (fd::calendar_supports_symbol(kind_)) {
+        mine_check_ = new QCheckBox(actions_);
+        actions_->filters()->addWidget(mine_check_);
+        connect(mine_check_, &QCheckBox::toggled, this, [this](bool on) {
+            if (on && !services::NewsSymbolDirectory::instance().loaded())
+                services::NewsSymbolDirectory::instance().request_reload();
+            apply_filter();
+        });
+    } else {
+        region_combo_ = new QComboBox(actions_);
+        actions_->filters()->addWidget(region_combo_);
+        connect(region_combo_, &QComboBox::currentIndexChanged, this, &CalendarPanel::apply_filter);
+    }
+    if (earnings_board_ || release_board_) {
+        board_btn_ = new QPushButton(actions_);
+        board_btn_->setObjectName(QStringLiteral("calButton"));
+        board_btn_->setCheckable(true);
+        board_btn_->setCursor(Qt::PointingHandCursor);
+        actions_->filters()->insertWidget(0, board_btn_);
+        connect(board_btn_, &QPushButton::toggled, this, &CalendarPanel::show_result_page);
+    }
+    rl->addWidget(actions_);
     pane_->set_content(result);
     vl->addWidget(pane_, 1);
 
@@ -507,16 +587,16 @@ void CalendarPanel::build_pane() {
 QStringList CalendarPanel::headers() const {
     switch (kind_) {
     case fd::CalendarKind::Earnings:
-        return {tr("DATE"), tr("TIME"), tr("SYMBOL"), tr("COMPANY"), tr("EVENT"), tr("EPS EST."), tr("EPS ACTUAL"),
-                tr("SURPRISE"), tr("MARKET CAP")};
+        return {tr("DATE"),     tr("TIME"),       tr("SYMBOL"),   tr("COMPANY"),    tr("EVENT"),
+                tr("EPS EST."), tr("EPS ACTUAL"), tr("SURPRISE"), tr("MARKET CAP"), tr("REMINDER")};
     case fd::CalendarKind::Ipos:
-        return {tr("DATE"), tr("SYMBOL"), tr("COMPANY"), tr("EXCHANGE"), tr("PRICE RANGE"), tr("OFFER PRICE"),
-                tr("SHARES"), tr("STATUS"), tr("FILED"), tr("AMENDED")};
+        return {tr("DATE"),   tr("SYMBOL"), tr("COMPANY"), tr("EXCHANGE"), tr("PRICE RANGE"), tr("OFFER PRICE"),
+                tr("SHARES"), tr("STATUS"), tr("FILED"),   tr("AMENDED"),  tr("REMINDER")};
     case fd::CalendarKind::Splits:
-        return {tr("PAYABLE"), tr("SYMBOL"), tr("COMPANY"), tr("RATIO"), tr("OPTIONABLE")};
+        return {tr("PAYABLE"), tr("SYMBOL"), tr("COMPANY"), tr("RATIO"), tr("OPTIONABLE"), tr("REMINDER")};
     case fd::CalendarKind::Economic:
-        return {tr("TIME (LOCAL)"), tr("REGION"), tr("EVENT"),  tr("PERIOD"),
-                tr("ACTUAL"),       tr("CONSENSUS"), tr("PRIOR"), tr("REVISED FROM")};
+        return {tr("TIME (LOCAL)"), tr("REGION"), tr("EVENT"),        tr("PERIOD"),  tr("ACTUAL"),
+                tr("CONSENSUS"),    tr("PRIOR"),  tr("REVISED FROM"), tr("REMINDER")};
     }
     return {};
 }
@@ -556,6 +636,20 @@ void CalendarPanel::retranslate() {
                                 "has nothing newer the answer comes from this terminal's copy, free."));
     prev_btn_->setText(tr("◀ PREV"));
     next_btn_->setText(tr("NEXT ▶"));
+    if (mine_check_) {
+        mine_check_->setText(tr("Only my names"));
+        mine_check_->setToolTip(tr("Of the page that is loaded, only the companies you hold or watch. The My names tab "
+                                   "has all their days, free."));
+    }
+    if (board_btn_) {
+        board_btn_->setText(board_btn_->isChecked() ? tr("TABLE") : tr("SCOREBOARD"));
+        board_btn_->setToolTip(tr("What the loaded page says as a whole: results against what was expected. Free."));
+    }
+    if (region_combo_) {
+        region_combo_->setAccessibleName(tr("Country"));
+        region_combo_->setToolTip(tr("Of the page that is loaded, only this country's events"));
+        fill_regions();
+    }
     table_->setToolTip(symbol_column() >= 0 ? tr("Double-click a row to open its symbol in Equity Research · click a "
                                                  "header to sort this page")
                                             : tr("Click a header to sort this page"));
@@ -779,6 +873,8 @@ void CalendarPanel::render_payload(const QJsonValue& payload, bool from_cache) {
     const QJsonObject q = o.value(QStringLiteral("q")).toObject();
     q_start_ = QDate::fromString(q.value(QStringLiteral("start")).toString(), Qt::ISODate);
     q_end_ = QDate::fromString(q.value(QStringLiteral("end")).toString(), Qt::ISODate);
+    shown_from_ = q_start_;
+    shown_to_ = q_end_;
     q_symbol_ = q.value(QStringLiteral("symbol")).toString();
     q_sort_ = q.value(QStringLiteral("sort")).toString();
     remembered_ = from_cache;
@@ -794,7 +890,7 @@ void CalendarPanel::render_payload(const QJsonValue& payload, bool from_cache) {
     if (data_.events.isEmpty())
         show_no_events();
     else
-        result_stack_->setCurrentWidget(table_);
+        show_result_page();
     update_pager();
     update_freshness();
     if (isVisible())
@@ -962,7 +1058,7 @@ QString CalendarPanel::timing_text(const fd::CalendarEvent& e) const {
         return tr("After close");
     if (e.timing == QLatin1String("TNS"))
         return tr("Not supplied");
-    if (e.when.isValid())
+    if (has_clock_time(e))
         return e.when.toLocalTime().toString(QStringLiteral("HH:mm"));
     return e.timing;
 }
@@ -996,13 +1092,13 @@ void CalendarPanel::populate() {
         const auto& e = data_.events[r];
         switch (kind_) {
         case fd::CalendarKind::Earnings: {
-            table_->setItem(r, 0, when_item(e.when, false));
+            table_->setItem(r, 0, earnings_day_item(e));
             auto* timing = text_item(timing_text(e));
             timing->setToolTip(e.timing);
             table_->setItem(r, 1, timing);
             table_->setItem(r, 2, symbol_cell(e.symbol));
             table_->setItem(r, 3, text_item(e.company));
-            table_->setItem(r, 4, text_item(e.event));
+            table_->setItem(r, 4, text_item(report_name(e.event)));
             table_->setItem(r, 5, number_item(e.eps_estimate, num(e.eps_estimate)));
             table_->setItem(r, 6, number_item(e.eps_actual, num(e.eps_actual)));
             table_->setItem(r, 7, number_item(e.eps_surprise_pct,
@@ -1033,7 +1129,7 @@ void CalendarPanel::populate() {
             table_->setItem(r, 5, number_item(e.offer_price, fd::has(e.offer_price) ? num(e.offer_price) + ccy
                                                                                      : equity_fmt::dash()));
             table_->setItem(r, 6, number_item(e.shares, fd::has(e.shares) ? equity_fmt::large(e.shares) : equity_fmt::dash()));
-            table_->setItem(r, 7, text_item(e.deal_type));
+            table_->setItem(r, 7, text_item(offering_state(e.deal_type)));
             table_->setItem(r, 8, when_item(e.filing_date, false));
             table_->setItem(r, 9, when_item(e.amended_date, false));
             break;
@@ -1070,9 +1166,167 @@ void CalendarPanel::populate() {
             break;
         }
         }
+        table_->item(r, 0)->setData(kEventRole, r);
+        table_->setItem(r, table_->columnCount() - 1, new QTableWidgetItem);
     }
+    fill_reminders();
+    fill_regions();
     apply_column_fit();
     table_->setUpdatesEnabled(true);
+    apply_filter();
+}
+
+// ── Filters and reminders of the page on screen ──────────────────────────────
+
+int CalendarPanel::event_at(int row) const {
+    const auto* item = table_->item(row, 0);
+    const QVariant at = item ? item->data(kEventRole) : QVariant();
+    return at.isValid() && at.toInt() < data_.events.size() ? at.toInt() : -1;
+}
+
+services::equity::CalendarItem CalendarPanel::item_of(const fd::CalendarEvent& e) const {
+    services::equity::CalendarItem i;
+    i.symbol = e.symbol;
+    i.key = e.symbol;
+    i.day = e.when.isValid() ? e.when.toUTC().date() : QDate();
+    const QString who = e.company.isEmpty()  ? e.symbol
+                        : e.symbol.isEmpty() ? e.company
+                                             : tr("%1 (%2)").arg(e.company, e.symbol);
+    switch (kind_) {
+        case fd::CalendarKind::Earnings:
+            i.kind = QStringLiteral("earnings");
+            i.title = tr("%1: earnings").arg(who);
+            i.details = timing_text(e);
+            if (has_clock_time(e)) {
+                i.at = e.when;
+                i.day = e.when.toLocalTime().date();
+            } else if (const auto* venue = core::market::venue_for_symbol(e.symbol);
+                       venue && e.when.isValid() && e.when.toUTC().time() != QTime(0, 0)) {
+                i.day = e.when.toTimeZone(venue->tz).date(); // as in the table
+            }
+            break;
+        case fd::CalendarKind::Ipos:
+            i.kind = QStringLiteral("ipo");
+            i.title = tr("%1: first day of trading").arg(who);
+            i.details = e.exchange;
+            break;
+        case fd::CalendarKind::Splits:
+            i.kind = QStringLiteral("split");
+            i.title = tr("%1: share split").arg(who);
+            if (fd::has(e.new_shares) && fd::has(e.old_shares))
+                i.details =
+                    tr("%1-for-%2").arg(QString::number(e.new_shares, 'g', 6), QString::number(e.old_shares, 'g', 6));
+            break;
+        case fd::CalendarKind::Economic:
+            i.kind = QStringLiteral("economic");
+            i.key = QStringList{e.region, e.event, e.period}.join(QLatin1Char('|'));
+            i.title = tr("%1: %2").arg(e.region, e.period.isEmpty() ? e.event : tr("%1 (%2)").arg(e.event, e.period));
+            i.at = e.when;
+            i.day = e.when.isValid() ? e.when.toLocalTime().date() : QDate();
+            if (fd::has(e.consensus))
+                i.details = tr("Consensus %1").arg(num(e.consensus));
+            break;
+    }
+    return i;
+}
+
+void CalendarPanel::fill_reminders() {
+    const int column = table_->columnCount() - 1;
+    for (int r = 0; r < table_->rowCount(); ++r)
+        if (const int at = event_at(r); at >= 0)
+            if (auto* item = table_->item(r, column))
+                item->setText(calendar_ui::reminder_text(item_of(data_.events.at(at))));
+}
+
+void CalendarPanel::fill_regions() {
+    if (!region_combo_)
+        return;
+    QStringList regions;
+    for (const auto& e : data_.events)
+        if (!e.region.isEmpty() && !regions.contains(e.region))
+            regions << e.region;
+    regions.sort();
+    const QSignalBlocker block(region_combo_);
+    const QString chosen = wanted_region_.isEmpty() ? region_combo_->currentData().toString() : wanted_region_;
+    region_combo_->clear();
+    region_combo_->addItem(tr("All countries"), QString());
+    for (const QString& r : std::as_const(regions))
+        region_combo_->addItem(r, r);
+    // Chosen before, but not on this page: it stays, and the page says it has none of it.
+    if (!chosen.isEmpty() && region_combo_->findData(chosen) < 0)
+        region_combo_->addItem(chosen, chosen);
+    region_combo_->setCurrentIndex(std::max(0, region_combo_->findData(chosen)));
+    if (has_data_)
+        wanted_region_.clear();
+}
+
+void CalendarPanel::apply_filter() {
+    const bool mine = mine_check_ && mine_check_->isChecked();
+    const QString region = region_combo_ ? region_combo_->currentData().toString() : QString();
+    QSet<QString> names;
+    if (mine) {
+        const QStringList mine_all = services::NewsSymbolDirectory::instance().user_symbols();
+        names = QSet<QString>(mine_all.cbegin(), mine_all.cend());
+    }
+    int shown = 0;
+    for (int r = 0; r < table_->rowCount(); ++r) {
+        const int at = event_at(r);
+        const bool keep = at >= 0 && (!mine || names.contains(data_.events.at(at).symbol.toUpper())) &&
+                          (region.isEmpty() || data_.events.at(at).region == region);
+        table_->setRowHidden(r, !keep);
+        shown += keep;
+    }
+    actions_->set_note((mine || !region.isEmpty()) && has_data_
+                           ? tr("%1 of the %2 events on this page").arg(shown).arg(data_.events.size())
+                           : QString());
+    actions_->update_buttons();
+    feed_board();
+}
+
+void CalendarPanel::show_result_page() {
+    const bool board = board_btn_ && board_btn_->isChecked();
+    if (board_btn_)
+        board_btn_->setText(board ? tr("TABLE") : tr("SCOREBOARD"));
+    if (!has_data_ || data_.events.isEmpty())
+        return; // the page that says so stays
+    feed_board();
+    QWidget* const page = !board            ? static_cast<QWidget*>(table_)
+                          : earnings_board_ ? static_cast<QWidget*>(earnings_board_)
+                                            : static_cast<QWidget*>(release_board_);
+    result_stack_->setCurrentWidget(page);
+}
+
+void CalendarPanel::feed_board() {
+    if (!has_data_ || !board_btn_ || !board_btn_->isChecked())
+        return;
+    CalendarPageInfo page;
+    page.from = shown_from_;
+    page.to = shown_to_;
+    page.events = static_cast<int>(data_.events.size());
+    page.total = pagination_.present ? pagination_.total : page.events;
+    page.filter = mine_check_ && mine_check_->isChecked() ? mine_check_->text()
+                  : region_combo_                         ? region_combo_->currentData().toString()
+                                                          : QString();
+    QVector<int> shown;
+    for (int r = 0; r < table_->rowCount(); ++r)
+        if (const int at = event_at(r); at >= 0 && !table_->isRowHidden(r))
+            shown.append(at);
+    std::sort(shown.begin(), shown.end()); // the source's order, however the table is sorted
+    if (earnings_board_) {
+        QVector<services::equity::ReportRow> rows;
+        for (int at : std::as_const(shown)) {
+            const auto& e = data_.events.at(at);
+            rows.append({e.symbol, e.company, item_of(e).day, e.eps_estimate, e.eps_actual, e.eps_surprise_pct});
+        }
+        earnings_board_->set_reports(rows, page);
+    } else if (release_board_) {
+        QVector<services::equity::ReleaseRow> rows;
+        for (int at : std::as_const(shown)) {
+            const auto& e = data_.events.at(at);
+            rows.append({e.region, e.event, e.period, e.when, e.actual, e.consensus, e.prior, e.revised_from});
+        }
+        release_board_->set_releases(rows, page);
+    }
 }
 
 void CalendarPanel::apply_column_fit() {
@@ -1104,6 +1358,7 @@ void CalendarPanel::sort_by(int column) {
     table_->horizontalHeader()->setSortIndicatorShown(true);
     table_->horizontalHeader()->setSortIndicator(column, sort_order_);
     table_->sortItems(column, sort_order_);
+    apply_filter(); // hidden rows stay where they were, not with their events
 }
 
 void CalendarPanel::update_pager() {
@@ -1151,14 +1406,7 @@ void CalendarPanel::open_symbol_at(int row) {
     if (col < 0)
         return;
     const QTableWidgetItem* item = table_->item(row, col);
-    const QString sym = item ? item->data(kSymbolRole).toString().trimmed() : QString();
-    if (sym.isEmpty())
-        return;
-    // nav.open_symbol navigates first (constructing Equity Research if needed), then
-    // hands the symbol over through IGroupLinked — the same path Markets / Watchlist use.
-    EventBus::instance().publish(QStringLiteral("nav.open_symbol"),
-                                 {{QStringLiteral("screen_id"), QStringLiteral("equity_research")},
-                                  {QStringLiteral("symbol"), sym}});
+    calendar_ui::open_symbol(item ? item->data(kSymbolRole).toString().trimmed() : QString());
 }
 
 // ── State + events ───────────────────────────────────────────────────────────
@@ -1169,6 +1417,15 @@ QVariantMap CalendarPanel::save_state() const {
         s.insert(QStringLiteral("symbol"), symbol_edit_->text().trimmed());
     if (sort_combo_)
         s.insert(QStringLiteral("sort"), sort_combo_->currentData().toString());
+    if (mine_check_ && mine_check_->isChecked())
+        s.insert(QStringLiteral("mine"), true);
+    if (region_combo_) {
+        const QString region = wanted_region_.isEmpty() ? region_combo_->currentData().toString() : wanted_region_;
+        if (!region.isEmpty())
+            s.insert(QStringLiteral("region"), region);
+    }
+    if (board_btn_ && board_btn_->isChecked())
+        s.insert(QStringLiteral("scoreboard"), true);
     return s;
 }
 
@@ -1181,6 +1438,15 @@ void CalendarPanel::restore_state(const QVariantMap& state) {
         if (idx >= 0)
             sort_combo_->setCurrentIndex(idx);
     }
+    if (mine_check_)
+        mine_check_->setChecked(state.value(QStringLiteral("mine")).toBool());
+    if (region_combo_) {
+        wanted_region_ = state.value(QStringLiteral("region")).toString();
+        fill_regions();
+        apply_filter();
+    }
+    if (board_btn_)
+        board_btn_->setChecked(state.value(QStringLiteral("scoreboard")).toBool());
 }
 
 void CalendarPanel::showEvent(QShowEvent* event) {

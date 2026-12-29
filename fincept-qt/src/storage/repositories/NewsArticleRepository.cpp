@@ -145,13 +145,8 @@ NewsArticle NewsArticleRepository::map_row(QSqlQuery& q) {
         for (const auto& v : arr)
             a.tickers << v.toString();
     }
-    // Rows read without the v058 columns: tone unknown (sentiment_scored stays
-    // false), so a stored BULLISH label is never averaged in as +0.5.
-    return a;
-}
-
-NewsArticle NewsArticleRepository::map_row_ext(QSqlQuery& q) {
-    NewsArticle a = map_row(q);
+    // NULL: tone unknown (sentiment_scored stays false), so a stored BULLISH
+    // label is never averaged in as +0.5.
     const QVariant score = q.value(18);
     if (!score.isNull()) {
         a.sentiment_score = score.toDouble();
@@ -171,27 +166,42 @@ NewsArticle NewsArticleRepository::map_row_ext(QSqlQuery& q) {
         for (const auto& v : QJsonDocument::fromJson(unv_json.toUtf8()).array())
             a.unverified_tickers << v.toString();
     }
+    a.undated = q.value(22).toInt() == 1;
     return a;
+}
+
+bool NewsArticleRepository::has_column(const char* name) const {
+    auto info = db().execute("PRAGMA table_info(news_articles)", {});
+    if (info.is_err())
+        return false;
+    auto& q = info.value();
+    while (q.next())
+        if (q.value(1).toString() == QLatin1String(name))
+            return true;
+    return false;
 }
 
 bool NewsArticleRepository::has_analytics_columns() const {
     const int known = analytics_columns_.load(std::memory_order_relaxed);
     if (known >= 0)
         return known == 1;
-    bool present = false;
-    auto info = db().execute("PRAGMA table_info(news_articles)", {});
-    if (info.is_ok()) {
-        auto& q = info.value();
-        while (q.next()) {
-            if (q.value(1).toString() == QLatin1String("ticker_conf")) {
-                present = true;
-                break;
-            }
-        }
-    }
+    const bool present = has_column("ticker_conf");
     if (present) // a later migration run can still add them — only cache "yes"
         analytics_columns_.store(1, std::memory_order_relaxed);
     return present;
+}
+
+bool NewsArticleRepository::has_undated_column() const {
+    if (undated_column_.load(std::memory_order_relaxed))
+        return true;
+    if (!has_analytics_columns())
+        return false;
+    // Migration v069 adds it; a profile that had run v069 before it did gets the column here.
+    if (!has_column("undated") && exec_raw("ALTER TABLE news_articles ADD COLUMN undated INTEGER").is_err() &&
+        !has_column("undated"))
+        return false;
+    undated_column_.store(true, std::memory_order_relaxed);
+    return true;
 }
 
 QString NewsArticleRepository::select_columns(const QString& alias) const {
@@ -204,9 +214,10 @@ QString NewsArticleRepository::select_columns(const QString& alias) const {
     QStringList cols;
     for (const char* c : base_cols)
         cols << prefix + QLatin1String(c);
-    if (has_analytics_columns())
-        for (const char* c : ext_cols)
-            cols << prefix + QLatin1String(c);
+    const bool ext = has_analytics_columns();
+    for (const char* c : ext_cols)
+        cols << (ext ? prefix + QLatin1String(c) : QStringLiteral("NULL"));
+    cols << (has_undated_column() ? prefix + QStringLiteral("undated") : QStringLiteral("NULL"));
     return cols.join(QStringLiteral(", "));
 }
 
@@ -232,6 +243,7 @@ Result<void> NewsArticleRepository::upsert_batch(const QVector<NewsArticle>& art
         return Result<void>::ok();
 
     const bool ext = has_analytics_columns();
+    const bool dating = has_undated_column();
     auto& database = db();
     auto bt = database.begin_transaction();
     if (bt.is_err())
@@ -242,22 +254,30 @@ Result<void> NewsArticleRepository::upsert_batch(const QVector<NewsArticle>& art
     // once from the fresh copy: tone, tags, language, impact and threat — the
     // old guesser's tickers and the all-"en" language stamp are replaced. The
     // WHERE keeps every other conflict a no-op, so the FTS update trigger does
-    // not fire on each refresh.
+    // not fire on each refresh. An article without a publication time gets one
+    // from a copy that has it, and never loses one; a row from before `undated`
+    // existed (NULL) takes the word of the next copy.
     const QString sql =
-        ext ? QStringLiteral(
-                  "INSERT INTO news_articles "
-                  "(id, headline, summary, source, region, category, link, sort_ts, "
-                  " priority, sentiment, impact, tickers, tier, lang, "
-                  " threat_level, threat_cat, threat_conf, source_flag, "
-                  " sentiment_score, event_type, ticker_conf, unverified_tickers) "
-                  "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
-                  "ON CONFLICT(id) DO UPDATE SET "
-                  " sentiment = excluded.sentiment, sentiment_score = excluded.sentiment_score, "
-                  " impact = excluded.impact, tickers = excluded.tickers, lang = excluded.lang, "
-                  " threat_level = excluded.threat_level, threat_cat = excluded.threat_cat, "
-                  " threat_conf = excluded.threat_conf, event_type = excluded.event_type, "
-                  " ticker_conf = excluded.ticker_conf, unverified_tickers = excluded.unverified_tickers "
-                  "WHERE COALESCE(news_articles.ticker_conf, '') = ''")
+        ext ? QStringLiteral("INSERT INTO news_articles "
+                             "(id, headline, summary, source, region, category, link, sort_ts, "
+                             " priority, sentiment, impact, tickers, tier, lang, "
+                             " threat_level, threat_cat, threat_conf, source_flag, "
+                             " sentiment_score, event_type, ticker_conf, unverified_tickers%1) "
+                             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?%2) "
+                             "ON CONFLICT(id) DO UPDATE SET "
+                             " sentiment = excluded.sentiment, sentiment_score = excluded.sentiment_score, "
+                             " impact = excluded.impact, tickers = excluded.tickers, lang = excluded.lang, "
+                             " threat_level = excluded.threat_level, threat_cat = excluded.threat_cat, "
+                             " threat_conf = excluded.threat_conf, event_type = excluded.event_type, "
+                             " ticker_conf = excluded.ticker_conf, unverified_tickers = excluded.unverified_tickers%3 "
+                             "WHERE COALESCE(news_articles.ticker_conf, '') = ''%4")
+                  .arg(dating ? QStringLiteral(", undated") : QString(), dating ? QStringLiteral(",?") : QString(),
+                       dating
+                           ? QStringLiteral(", sort_ts = CASE WHEN news_articles.undated = 1 AND excluded.undated = 0 "
+                                            "THEN excluded.sort_ts ELSE news_articles.sort_ts END, "
+                                            "undated = MIN(COALESCE(news_articles.undated, 1), excluded.undated)")
+                           : QString(),
+                       dating ? QStringLiteral(" OR COALESCE(news_articles.undated, 2) > excluded.undated") : QString())
             : QStringLiteral("INSERT OR IGNORE INTO news_articles "
                              "(id, headline, summary, source, region, category, link, sort_ts, "
                              " priority, sentiment, impact, tickers, tier, lang, "
@@ -292,6 +312,8 @@ Result<void> NewsArticleRepository::upsert_batch(const QVector<NewsArticle>& art
                                                                                       : QVector<double>(a.tickers.size(), 0.0))
                    << nar_json_strings(a.unverified_tickers);
         }
+        if (dating)
+            params << (a.undated ? 1 : 0);
         auto r = database.execute(sql, params);
         if (r.is_ok())
             ++written;
@@ -309,19 +331,31 @@ Result<void> NewsArticleRepository::upsert_batch(const QVector<NewsArticle>& art
 
 // ── load_recent ──────────────────────────────────────────────────────────────
 
+Result<QVector<NewsArticle>> NewsArticleRepository::list_newest(const QString& where, const QVariantList& params,
+                                                                int limit) const {
+    // Two statements, so that a long range still walks the index on sort_ts and
+    // stops at the limit.
+    const bool dating = has_undated_column();
+    const QString sql = QStringLiteral("SELECT %1 FROM news_articles WHERE (%2)%3 ORDER BY sort_ts DESC LIMIT ?");
+    const QString cols = select_columns();
+    auto dated = query_list(sql.arg(cols, where, dating ? QStringLiteral(" AND undated IS NOT 1") : QString()),
+                            params + QVariantList{limit}, map_row);
+    if (!dating || dated.is_err() || dated.value().size() >= limit)
+        return dated;
+    const int room = limit - static_cast<int>(dated.value().size());
+    auto undated =
+        query_list(sql.arg(cols, where, QStringLiteral(" AND undated = 1")), params + QVariantList{room}, map_row);
+    if (undated.is_err())
+        return undated;
+    return Result<QVector<NewsArticle>>::ok(dated.value() + undated.value());
+}
+
 Result<QVector<NewsArticle>> NewsArticleRepository::load_recent(int64_t since_ts, const QString& category,
                                                                 int limit) const {
-    const bool ext = has_analytics_columns();
-    const QString cols = select_columns();
-    if (category.isEmpty()) {
-        return query_list(QStringLiteral("SELECT %1 FROM news_articles WHERE sort_ts >= ? ORDER BY sort_ts DESC LIMIT ?")
-                              .arg(cols),
-                          {static_cast<qint64>(since_ts), limit}, ext ? map_row_ext : map_row);
-    }
-    return query_list(
-        QStringLiteral("SELECT %1 FROM news_articles WHERE sort_ts >= ? AND category = ? ORDER BY sort_ts DESC LIMIT ?")
-            .arg(cols),
-        {static_cast<qint64>(since_ts), category, limit}, ext ? map_row_ext : map_row);
+    if (category.isEmpty())
+        return list_newest(QStringLiteral("sort_ts >= ?"), {static_cast<qint64>(since_ts)}, limit);
+    return list_newest(QStringLiteral("sort_ts >= ? AND category = ?"), {static_cast<qint64>(since_ts), category},
+                       limit);
 }
 
 // ── count ────────────────────────────────────────────────────────────────────
@@ -342,19 +376,7 @@ Result<void> NewsArticleRepository::prune_older_than(int64_t cutoff_ts) {
     // (there is no migration), so prune can run before it exists: ask the schema
     // rather than assuming, and fall back to the plain delete (no column = nothing
     // can have been bookmarked yet).
-    bool has_saved_column = false;
-    { // scoped: the PRAGMA statement must be finished before the DELETE runs
-        auto info = db().execute("PRAGMA table_info(news_articles)", {});
-        if (info.is_ok()) {
-            auto& q = info.value();
-            while (q.next()) {
-                if (q.value(1).toString() == QLatin1String("saved")) {
-                    has_saved_column = true;
-                    break;
-                }
-            }
-        }
-    }
+    const bool has_saved_column = has_column("saved");
     if (has_saved_column) {
         return exec_write("DELETE FROM news_articles WHERE sort_ts < ? AND COALESCE(saved, 0) = 0",
                           {static_cast<qint64>(cutoff_ts)});
@@ -365,20 +387,7 @@ Result<void> NewsArticleRepository::prune_older_than(int64_t cutoff_ts) {
 // ── ensure_seen_column ───────────────────────────────────────────────────────
 
 void NewsArticleRepository::ensure_seen_column() {
-    // ALTER TABLE IF NOT EXISTS is not supported in older SQLite — use a
-    // pragma to check if the column already exists before adding it.
-    auto r = db().execute("PRAGMA table_info(news_articles)", {});
-    if (r.is_err())
-        return;
-    auto& q = r.value();
-    bool has_seen_at = false;
-    while (q.next()) {
-        if (q.value(1).toString() == "seen_at") {
-            has_seen_at = true;
-            break;
-        }
-    }
-    if (!has_seen_at)
+    if (!has_column("seen_at"))
         exec_raw("ALTER TABLE news_articles ADD COLUMN seen_at INTEGER");
 }
 
@@ -392,18 +401,7 @@ Result<void> NewsArticleRepository::mark_seen(const QString& id) {
 // ── ensure_saved_column ───────────────────────────────────────────────────────
 
 void NewsArticleRepository::ensure_saved_column() {
-    auto r = db().execute("PRAGMA table_info(news_articles)", {});
-    if (r.is_err())
-        return;
-    auto& q = r.value();
-    bool has_saved = false;
-    while (q.next()) {
-        if (q.value(1).toString() == "saved") {
-            has_saved = true;
-            break;
-        }
-    }
-    if (!has_saved)
+    if (!has_column("saved"))
         exec_raw("ALTER TABLE news_articles ADD COLUMN saved INTEGER DEFAULT 0");
 }
 
@@ -428,9 +426,7 @@ Result<bool> NewsArticleRepository::toggle_saved(const QString& id) {
 // ── load_saved ────────────────────────────────────────────────────────────────
 
 Result<QVector<fincept::services::NewsArticle>> NewsArticleRepository::load_saved(int limit) const {
-    return query_list(
-        QStringLiteral("SELECT %1 FROM news_articles WHERE saved = 1 ORDER BY sort_ts DESC LIMIT ?").arg(select_columns()),
-        {limit}, has_analytics_columns() ? map_row_ext : map_row);
+    return list_newest(QStringLiteral("saved = 1"), {}, limit);
 }
 
 Result<bool> NewsArticleRepository::is_saved(const QString& id) const {
@@ -451,11 +447,13 @@ int NewsArticleRepository::saved_count() const {
 
 Result<QVector<NewsVolumeRow>> NewsArticleRepository::hourly_counts(int64_t from, int64_t to) const {
     const bool ext = has_analytics_columns();
+    const QString dated = has_undated_column() ? QStringLiteral("AND undated IS NOT 1 ") : QString();
     const QString sql =
         ext ? QStringLiteral("SELECT (sort_ts / 3600) * 3600 AS h, COALESCE(category, ''), COALESCE(region, ''), "
                              "COALESCE(lang, ''), COUNT(*), SUM(CASE WHEN sentiment_score IS NULL THEN 0 ELSE 1 END), "
                              "SUM(COALESCE(sentiment_score, 0)) FROM news_articles WHERE sort_ts >= ? AND sort_ts < ? "
-                             "GROUP BY h, 2, 3, 4")
+                             "%1GROUP BY h, 2, 3, 4")
+                  .arg(dated)
             : QStringLiteral("SELECT (sort_ts / 3600) * 3600 AS h, COALESCE(category, ''), COALESCE(region, ''), "
                              "COALESCE(lang, ''), COUNT(*), 0, 0 FROM news_articles WHERE sort_ts >= ? AND sort_ts < ? "
                              "GROUP BY h, 2, 3, 4");
@@ -519,8 +517,6 @@ Result<QVector<fincept::services::NewsArticle>> NewsArticleRepository::search_ft
     QString safe = query;
     safe.replace('"', ' ');
 
-    const bool ext = has_analytics_columns();
-    const auto mapper = ext ? map_row_ext : map_row;
     // Try FTS5 path first
     const QString fts_sql =
         since_ts > 0 ? QStringLiteral("SELECT %1 FROM news_fts f JOIN news_articles a ON a.id = f.id"
@@ -541,28 +537,30 @@ Result<QVector<fincept::services::NewsArticle>> NewsArticleRepository::search_ft
         QVector<fincept::services::NewsArticle> result;
         auto& q = r.value();
         while (q.next())
-            result.append(mapper(q));
+            result.append(map_row(q));
         return Result<QVector<fincept::services::NewsArticle>>::ok(std::move(result));
     }
 
     // Fallback: LIKE scan (FTS table may not exist on old DB)
     LOG_WARN("NewsArticleRepo", "FTS5 unavailable, falling back to LIKE scan");
     const QString like = "%" + query + "%";
-    const QString like_sql =
-        since_ts > 0 ? QStringLiteral("SELECT %1 FROM news_articles WHERE (headline LIKE ? OR summary LIKE ?) "
-                                      "AND sort_ts >= ? ORDER BY sort_ts DESC LIMIT ?")
-                           .arg(select_columns())
-                     : QStringLiteral("SELECT %1 FROM news_articles WHERE headline LIKE ? OR summary LIKE ? "
-                                      "ORDER BY sort_ts DESC LIMIT ?")
-                           .arg(select_columns());
-
-    QVariantList like_params;
-    like_params << like << like;
     if (since_ts > 0)
-        like_params << static_cast<qint64>(since_ts);
-    like_params << limit;
+        return list_newest(QStringLiteral("(headline LIKE ? OR summary LIKE ?) AND sort_ts >= ?"),
+                           {like, like, static_cast<qint64>(since_ts)}, limit);
+    return list_newest(QStringLiteral("headline LIKE ? OR summary LIKE ?"), {like, like}, limit);
+}
 
-    return query_list(like_sql, like_params, mapper);
+// ── recent_ids ────────────────────────────────────────────────────────────────
+
+Result<QHash<QString, qint64>> NewsArticleRepository::recent_ids(int64_t since_ts) const {
+    auto r = db().execute("SELECT id, sort_ts FROM news_articles WHERE sort_ts >= ?", {static_cast<qint64>(since_ts)});
+    if (r.is_err())
+        return Result<QHash<QString, qint64>>::err(r.error());
+    QHash<QString, qint64> ids;
+    auto& q = r.value();
+    while (q.next())
+        ids.insert(q.value(0).toString(), q.value(1).toLongLong());
+    return Result<QHash<QString, qint64>>::ok(std::move(ids));
 }
 
 // ── load_seen_ids ─────────────────────────────────────────────────────────────

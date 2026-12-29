@@ -5,9 +5,10 @@
 // 2026-11-16 (yfinance 0.2.66, recent daily bars): every suffix marked covered,
 // every index symbol, every futures root and every crypto Yahoo base quoted.
 // Venues marked kVsNoYahoo returned no data for their large caps (ADX, PSE .PS,
-// Beijing .BJ, Nairobi .NR, Moscow .ME, Tunis, Berlin .BE) or could not be
-// verified (Casablanca, Caracas, Luxembourg, Belgrade, Bratislava, Cyprus,
-// Dhaka, Lagos, HNX / UPCoM, Nordic Growth Market).
+// Nairobi .NR, Tunis, Berlin .BE) or could not be verified (Casablanca, Caracas,
+// Luxembourg, Belgrade, Bratislava, Cyprus, Dhaka, Lagos, HNX / UPCoM, Nordic
+// Growth Market). Moscow .ME and Beijing .BJ are not at Yahoo either, but
+// scripts/local_prices.py has their prices under these symbols.
 
 #include "core/instrument/VenueSymbols.h"
 
@@ -123,7 +124,7 @@ const VsMarketSpec kVsMarkets[] = {
     {"TALLINN", "TALLINN", "XTAL", "EE", "EUR", "TL", kVsL, 0, "", "TALLINN XTAL", "OMXTSE", "TAL"},
     {"RIGA", "RIGA", "XRIS", "LV", "EUR", "RG", kVsL, 0, "", "RIGA XRIS", "OMXRSE", "RIS"},
     {"VILNIUS", "VILNIUS", "XLIT", "LT", "EUR", "VS", kVsL, 0, "", "VILNIUS XLIT", "OMXVSE", "LIT"},
-    {"MOEX", "MOEX", "MISX", "RU", "RUB", "ME", kVsL, kVsNoYahoo, "", "MOEX MISX", "RUS MOEX", ""},
+    {"MOEX", "MOEX", "MISX", "RU", "RUB", "ME", kVsL, 0, "", "MOEX MISX", "RUS MOEX", ""},
     {"LUXSE", "LUXSE", "XLUX", "LU", "EUR", "", kVsL, kVsNoYahoo, "", "LUXSE XLUX", "LUXSE", ""},
     {"BELEX", "BELEX", "XBEL", "RS", "RSD", "", kVsL, kVsNoYahoo, "", "BELEX XBEL", "BELEX", ""},
     {"BSSE", "BSSE", "XBRA", "SK", "EUR", "", kVsL, kVsNoYahoo, "", "BSSE XBRA", "BSSE", ""},
@@ -133,8 +134,8 @@ const VsMarketSpec kVsMarkets[] = {
     {"TADAWUL", "TADAWUL", "XSAU", "SA", "", "SR", kVsL, 0, "", "TADAWUL XSAU", "TADAWUL", "SAU"},
     {"DFM", "DFM", "XDFM", "AE", "", "AE", kVsL, 0, "", "DFM XDFM", "DFM", "DFM"},
     {"ADX", "ADX", "XADS", "AE", "", "", kVsL, kVsNoYahoo, "", "ADX XADS", "ADX", ""},
-    {"NASDAQ_DUBAI", "NASDAQ_DUBAI", "DIFX", "AE", "USD", "", kVsL, kVsNoYahoo, "", "NASDAQ_DUBAI DIFX",
-     "NASDAQDUBAI", ""},
+    {"NASDAQ_DUBAI", "NASDAQ_DUBAI", "DIFX", "AE", "USD", "", kVsL, kVsNoYahoo, "", "NASDAQ_DUBAI DIFX", "NASDAQDUBAI",
+     ""},
     {"TASE", "TASE", "XTAE", "IL", "", "TA", kVsL, 0, "", "TASE XTAE TLV", "TASE", "TLV"},
     {"QSE", "QSE", "DSMD", "QA", "QAR", "QA", kVsL, 0, "", "QSE DSMD", "QSE", "DOH"},
     {"BOURSA_KUWAIT", "BOURSA_KUWAIT", "XKUW", "KW", "KWF", "KW", kVsL, 0, "", "BOURSA_KUWAIT XKUW", "KSE", "KUW"},
@@ -155,15 +156,14 @@ const VsMarketSpec kVsMarkets[] = {
     {"BCD", "BSE", "", "IN", "INR", "", VenueRole::Derivatives, kVsNoYahoo, "BCD", "BCD BSE_CD", "", ""},
     {"MCX", "MCX", "XIMC", "IN", "INR", "", VenueRole::Derivatives, kVsNoYahoo, "MCX", "MCX XIMC MCX_FO", "MCX", ""},
     {"MCX_INDEX", "MCX", "", "IN", "", "", VenueRole::Derivatives, kVsNoYahoo, "MCX_INDEX", "MCX_INDEX", "", ""},
-    {"NCDEX", "NCDEX", "XNCD", "IN", "INR", "", VenueRole::Derivatives, kVsNoYahoo, "NCDEX", "NCDEX XNCD", "NCDEX",
-     ""},
+    {"NCDEX", "NCDEX", "XNCD", "IN", "INR", "", VenueRole::Derivatives, kVsNoYahoo, "NCDEX", "NCDEX XNCD", "NCDEX", ""},
     {"EUREX", "EUREX", "XEUR", "DE", "EUR", "", VenueRole::Derivatives, kVsNoYahoo, "", "EUREX XEUR", "EUREX", ""},
     // ── Asia-Pacific ──
     {"SGX", "SGX", "XSES", "SG", "", "SI", kVsL, 0, "", "SGX XSES SES", "SGX", "SES"},
     {"HKEX", "HKEX", "XHKG", "HK", "", "HK", kVsL, kVsHkPad, "", "HKEX XHKG HKG SEHK", "HKEX", "HKG"},
     {"SSE", "SSE", "XSHG", "CN", "", "SS", kVsL, kVsPad6, "", "SSE XSHG SHH SHA", "SSE", "SHH"},
     {"SZSE", "SZSE", "XSHE", "CN", "", "SZ", kVsL, kVsPad6, "", "SZSE XSHE SHZ SHE", "SZSE", "SHZ"},
-    {"BJSE", "BJSE", "BJSE", "CN", "CNY", "BJ", kVsL, kVsNoYahoo | kVsPad6, "", "BJSE", "BJSE", ""},
+    {"BJSE", "BJSE", "BJSE", "CN", "CNY", "BJ", kVsL, kVsPad6, "", "BJSE", "BJSE", ""},
     {"TSE", "TSE", "XTKS", "JP", "", "T", kVsL, 0, "", "TSE XTKS XJPX JPX TYO", "TSE", "JPX OSA TYO"},
     {"KOSPI", "KRX", "XKRX", "KR", "", "KS", kVsL, kVsPad6, "", "KOSPI KRX XKRX KSC", "KRX", "KSC"},
     {"KOSDAQ", "KRX", "XKOS", "KR", "", "KQ", kVsL, kVsPad6, "", "KOSDAQ XKOS KOE", "", "KOE"},
@@ -176,7 +176,8 @@ const VsMarketSpec kVsMarkets[] = {
     {"MYX", "MYX", "XKLS", "MY", "", "KL", kVsL, 0, "", "MYX XKLS KLS KLSE BURSA", "MYX", "KLS"},
     {"PSE", "PSE", "XPHS", "PH", "PHP", "PS", kVsL, kVsNoYahoo, "", "PSE XPHS", "PSE", ""},
     {"HOSE", "HOSE", "XSTC", "VN", "VND", "VN", kVsL, 0, "", "HOSE XSTC HSX", "HOSE", "VSE"},
-    {"HNX", "HNX", "HSTC", "VN", "VND", "", kVsL, kVsNoYahoo, "", "HNX HSTC UPCOM", "HNX UPCOM", ""},
+    {"HNX", "HNX", "HSTC", "VN", "VND", "", kVsL, kVsNoYahoo, "", "HNX HSTC", "HNX", ""},
+    {"UPCOM", "UPCOM", "", "VN", "VND", "", kVsL, kVsNoYahoo, "", "UPCOM", "UPCOM", ""},
     {"PSX", "PSX", "XKAR", "PK", "PKR", "KA", kVsL, 0, "", "PSX XKAR", "PSX", "KAR"},
     {"CSE_LK", "CSE_LK", "XCOL", "LK", "LKR", "CM", kVsL, kVsDotDash, "", "CSE_LK XCOL", "CSELK", "CSE"},
     {"DSE_BD", "DSE_BD", "XDHA", "BD", "BDT", "", kVsL, kVsNoYahoo, "", "DSE_BD XDHA", "DSEBD", ""},
@@ -852,9 +853,9 @@ VsRegistry vs_build() {
     }
 
     // Every MarketSessions suffix maps to the same venue here, and every MarketSessions
-    // venue has a primary entry.
+    // venue has a primary entry; a contract segment (NFO) has one of its own under its key.
     for (const mkt::Venue& mv : mkt::all_venues()) {
-        if (!reg.primary_by_venue.contains(mv.id))
+        if (!reg.primary_by_venue.contains(mv.id) && !reg.by_key.contains(mv.id))
             reg.problems << QStringLiteral("MarketSessions venue %1 has no entry").arg(mv.id);
         for (const QString& sfx : mv.suffixes) {
             const int vi = reg.by_suffix.value(sfx, -1);

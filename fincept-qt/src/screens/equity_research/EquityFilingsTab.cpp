@@ -1,9 +1,13 @@
 // src/screens/equity_research/EquityFilingsTab.cpp
 #include "screens/equity_research/EquityFilingsTab.h"
-#include "screens/equity_research/EquityResearchLinks.h"
 
 #include "core/events/EventBus.h"
+#include "core/i18n/CatalogTexts.h"
+#include "screens/equity_research/EquityExchangeFilings.h"
+#include "screens/equity_research/EquityFilingReader.h"
 #include "screens/equity_research/EquityResearchFormat.h"
+#include "screens/equity_research/EquityResearchLinks.h"
+#include "services/equity/FilingCompare.h"
 #include "ui/formatting/FormatWidgets.h"
 #include "ui/tables/NumericTableWidgetItem.h"
 #include "ui/theme/Theme.h"
@@ -18,6 +22,7 @@
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QItemSelectionModel>
 #include <QLabel>
 #include <QMenu>
 #include <QPushButton>
@@ -199,35 +204,73 @@ void EquityFilingsTab::build_ui() {
     setObjectName(QStringLiteral("equityFilingsTab"));
     // One stylesheet for the tab; every widget below is styled by objectName / "tone".
     setStyleSheet(
-        QString(
-            "#equityFilingsTab, QWidget#filingsContent { background:%1; }"
-            "QFrame#filingsHeader { background:%2; border:0; border-bottom:2px solid %3; }"
-            "QLabel { background:transparent; border:0; }"
-            "QLabel#filingsTitle { color:%3; font-size:" + fincept::ui::fonts::px(-3) + "px; font-weight:700; letter-spacing:2px; }"
-            "QLabel#filingsCompany { color:%4; font-size:" + fincept::ui::fonts::px(-3) + "px; }"
-            "QLabel#filingsLatest { color:%5; font-size:" + fincept::ui::fonts::px(-4) + "px; }"
-            "QPushButton#filingsBtn { background:transparent; color:%5; border:1px solid %6; padding:3px 10px;"
-            " font-size:" + fincept::ui::fonts::px(-4) + "px; font-weight:700; }"
-            "QPushButton#filingsBtn:hover { color:%3; border-color:%3; }"
-            "QFrame#filingsPanel { background:%2; border:1px solid %6; }"
-            "QLabel#filingsPanelTitle { color:%3; font-size:" + fincept::ui::fonts::px(-3) + "px; font-weight:700; letter-spacing:1px; }"
-            "QLabel#filingsMeta { color:%7; font-size:" + fincept::ui::fonts::px(-4) + "px; }"
-            "QLabel#filingsMeta[tone=\"stale\"] { color:%8; }"
-            "QLabel#filingsStatus { color:%5; font-size:" + fincept::ui::fonts::px(-3) + "px; padding:8px 0; }"
-            "QLabel#filingsStatus[tone=\"error\"] { color:%9; }"
-            "QLabel#filingsSummary { color:%4; font-size:" + fincept::ui::fonts::px(-3) + "px; }"
-            "QLabel#filingsBuy { color:%10; font-size:" + fincept::ui::fonts::px(-3) + "px; font-weight:600; }"
-            "QLabel#filingsSell { color:%9; font-size:" + fincept::ui::fonts::px(-3) + "px; font-weight:600; }"
-            "QLabel#filingsNote { color:%7; font-size:" + fincept::ui::fonts::px(-4) + "px; }"
-            "QLabel#filingsNotice { color:%5; font-size:" + fincept::ui::fonts::px(-2) + "px; padding:32px; }"
-            "QComboBox#filingsFilter { background:%11; color:%4; border:1px solid %6; padding:2px 6px; font-size:" + fincept::ui::fonts::px(-3) + "px; }"
-            "QTableWidget { background:%2; alternate-background-color:%1; color:%4; border:0; font-size:" + fincept::ui::fonts::px(-3) + "px; }"
-            "QTableWidget::item { padding:0 6px; }"
-            "QTableWidget::item:selected { background:%11; color:%4; }"
-            "QHeaderView::section { background:%11; color:%5; font-size:" + fincept::ui::fonts::px(-4) + "px; font-weight:700; padding:4px 6px; border:0;"
-            " border-bottom:1px solid %6; }"
-            "QSplitter::handle { background:%6; }"
-            "QScrollArea#filingsScroll { background:transparent; border:0; }")
+        QString("#equityFilingsTab, QWidget#filingsContent { background:%1; }"
+                "QFrame#filingsHeader { background:%2; border:0; border-bottom:2px solid %3; }"
+                "QLabel { background:transparent; border:0; }"
+                "QLabel#filingsTitle { color:%3; font-size:" +
+                fincept::ui::fonts::px(-3) +
+                "px; font-weight:700; letter-spacing:2px; }"
+                "QLabel#filingsCompany { color:%4; font-size:" +
+                fincept::ui::fonts::px(-3) +
+                "px; }"
+                "QLabel#filingsLatest { color:%5; font-size:" +
+                fincept::ui::fonts::px(-4) +
+                "px; }"
+                "QPushButton#filingsBtn { background:transparent; color:%5; border:1px solid %6; padding:3px 10px;"
+                " font-size:" +
+                fincept::ui::fonts::px(-4) +
+                "px; font-weight:700; }"
+                "QPushButton#filingsBtn:hover { color:%3; border-color:%3; }"
+                "QFrame#filingsPanel { background:%2; border:1px solid %6; }"
+                "QLabel#filingsPanelTitle { color:%3; font-size:" +
+                fincept::ui::fonts::px(-3) +
+                "px; font-weight:700; letter-spacing:1px; }"
+                "QLabel#filingsMeta { color:%7; font-size:" +
+                fincept::ui::fonts::px(-4) +
+                "px; }"
+                "QLabel#filingsMeta[tone=\"stale\"] { color:%8; }"
+                "QLabel#filingsStatus { color:%5; font-size:" +
+                fincept::ui::fonts::px(-3) +
+                "px; padding:8px 0; }"
+                "QLabel#filingsStatus[tone=\"error\"] { color:%9; }"
+                "QLabel#filingsSummary { color:%4; font-size:" +
+                fincept::ui::fonts::px(-3) +
+                "px; }"
+                "QLabel#filingsBuy { color:%10; font-size:" +
+                fincept::ui::fonts::px(-3) +
+                "px; font-weight:600; }"
+                "QLabel#filingsSell { color:%9; font-size:" +
+                fincept::ui::fonts::px(-3) +
+                "px; font-weight:600; }"
+                "QLabel#filingsNote { color:%7; font-size:" +
+                fincept::ui::fonts::px(-4) +
+                "px; }"
+                "QLabel#filingsNotice { color:%5; font-size:" +
+                fincept::ui::fonts::px(-2) +
+                "px; padding:32px; }"
+                "QComboBox#filingsFilter { background:%11; color:%4; border:1px solid %6; padding:2px 6px; font-size:" +
+                fincept::ui::fonts::px(-3) +
+                "px; }"
+                "QTableWidget { background:%2; alternate-background-color:%1; color:%4; border:0; font-size:" +
+                fincept::ui::fonts::px(-3) +
+                "px; }"
+                "QTableWidget::item { padding:0 6px; }"
+                "QTableWidget::item:selected { background:%11; color:%4; }"
+                "QHeaderView::section { background:%11; color:%5; font-size:" +
+                fincept::ui::fonts::px(-4) +
+                "px; font-weight:700; padding:4px 6px; border:0;"
+                " border-bottom:1px solid %6; }"
+                "QListWidget#filingItems, QTextBrowser#filingText { background:%2; color:%4; border:1px solid %6; }"
+                "QListWidget#filingItems::item { padding:4px 6px; }"
+                "QListWidget#filingItems::item:selected { background:%11; }"
+                "QLineEdit#filingFind { background:%11; color:%4; border:1px solid %6; padding:3px 6px; }"
+                "QLineEdit#filingFind:focus { border-color:%3; }"
+                "#filingReader QToolButton { background:transparent; color:%5; border:1px solid %6; padding:3px 6px; }"
+                "#filingReader QToolButton:hover { color:%3; border-color:%3; }"
+                "#filingReader QToolButton:disabled { color:%7; }"
+                "#filingReader QCheckBox { color:%5; }"
+                "QSplitter::handle { background:%6; }"
+                "QScrollArea#filingsScroll { background:transparent; border:0; }")
             .arg(ui::colors::BG_BASE(), ui::colors::BG_SURFACE(), ui::colors::AMBER(), ui::colors::TEXT_PRIMARY(),
                  ui::colors::TEXT_SECONDARY(), ui::colors::BORDER_DIM(), ui::colors::TEXT_TERTIARY(),
                  ui::colors::WARNING(), ui::colors::NEGATIVE())
@@ -309,7 +352,7 @@ QWidget* EquityFilingsTab::build_header() {
     latest_lbl_ = new QLabel(hdr);
     latest_lbl_->setObjectName(QStringLiteral("filingsLatest"));
     latest_lbl_->setTextFormat(Qt::RichText);
-    connect(latest_lbl_, &QLabel::linkActivated, this, &EquityFilingsTab::open_url);
+    connect(latest_lbl_, &QLabel::linkActivated, this, [this](const QString& url) { read_filing(url); });
     hl->addWidget(latest_lbl_);
 
     edgar_btn_ = new QPushButton(tr("EDGAR ↗"), hdr);
@@ -387,6 +430,13 @@ QWidget* EquityFilingsTab::build_filings_body() {
                              tr("Ownership (13D/13G/13F)"), tr("Other")});
     connect(filter_combo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) { apply_filings_filter(); });
     row->addWidget(filter_combo_);
+    read_btn_ = new QPushButton(tr("READ"), w);
+    read_btn_->setObjectName(QStringLiteral("filingsBtn"));
+    read_btn_->setCursor(Qt::PointingHandCursor);
+    read_btn_->setToolTip(tr("Read the selected filing here: its items, a search, and what changed in a year"));
+    read_btn_->setEnabled(false);
+    connect(read_btn_, &QPushButton::clicked, this, [this]() { read_filing(selected_filing()); });
+    row->addWidget(read_btn_);
     row->addStretch();
     filings_count_lbl_ = new QLabel(w);
     filings_count_lbl_->setObjectName(QStringLiteral("filingsNote"));
@@ -397,11 +447,13 @@ QWidget* EquityFilingsTab::build_filings_body() {
     filings_table_->setColumnCount(4);
     filings_table_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
     filings_table_->setSortingEnabled(true);
-    filings_table_->setToolTip(tr("Double-click to open the filing on sec.gov · right-click for more"));
+    filings_table_->setToolTip(tr("Double-click to read the filing here · right-click for more"));
     connect(filings_table_, &QTableWidget::cellDoubleClicked, this, [this](int r, int) {
         if (auto* it = filings_table_->item(r, 0))
-            open_url(it->data(kUrlRole).toString());
+            read_filing(it->data(kUrlRole).toString());
     });
+    connect(filings_table_, &QTableWidget::itemSelectionChanged, this,
+            [this]() { read_btn_->setEnabled(EquityFilingReader::can_read(selected_filing())); });
     connect(filings_table_, &QWidget::customContextMenuRequested, this,
             [this](const QPoint& pos) { show_link_menu(filings_table_, pos); });
     vl->addWidget(filings_table_, 1);
@@ -436,10 +488,10 @@ QWidget* EquityFilingsTab::build_events_body() {
     events_table_->setColumnCount(2);
     events_table_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
     events_table_->setMinimumHeight(8 * 22 + 30);
-    events_table_->setToolTip(tr("Double-click to open the 8-K on sec.gov"));
+    events_table_->setToolTip(tr("Double-click to read the 8-K here"));
     connect(events_table_, &QTableWidget::cellDoubleClicked, this, [this](int r, int) {
         if (auto* it = events_table_->item(r, 0))
-            open_url(it->data(kUrlRole).toString());
+            read_filing(it->data(kUrlRole).toString());
     });
     connect(events_table_, &QWidget::customContextMenuRequested, this,
             [this](const QPoint& pos) { show_link_menu(events_table_, pos); });
@@ -535,6 +587,7 @@ void EquityFilingsTab::set_symbol(const QString& symbol) {
     const QString sym = symbol.trimmed().toUpper();
     if (sym.isEmpty() || sym == current_symbol_)
         return;
+    close_reader();
     current_symbol_ = sym;
     filings_data_ = financials_data_ = insiders_data_ = holders_data_ = QJsonObject();
     edgar_url_.clear();
@@ -547,8 +600,24 @@ void EquityFilingsTab::set_symbol(const QString& symbol) {
 
     QString reason;
     sec_eligible_ = services::equity::SecFilingsService::is_us_listing(sym, &reason);
+    at_exchange_ = !sec_eligible_ && EquityExchangeFilings::covers(sym);
     company_lbl_->setText(sym);
-    refresh_btn_->setEnabled(sec_eligible_);
+    refresh_btn_->setEnabled(sec_eligible_ || at_exchange_);
+    update_header();
+    if (at_exchange_ && !exchange_) {
+        exchange_ = new EquityExchangeFilings(this);
+        connect(exchange_, &EquityExchangeFilings::link_requested, this, &EquityFilingsTab::open_url);
+        static_cast<QVBoxLayout*>(layout())->addWidget(exchange_, 1);
+    }
+    if (at_exchange_) {
+        body_splitter_->setVisible(false);
+        notice_lbl_->setVisible(false);
+        exchange_->set_symbol(sym); // first: showing it asks for the symbol it holds
+        exchange_->setVisible(true);
+        return;
+    }
+    if (exchange_)
+        exchange_->setVisible(false);
     if (!sec_eligible_) {
         body_splitter_->setVisible(false);
         // A non-US listing: point at its home regulator and exchange (the links were only
@@ -567,6 +636,10 @@ void EquityFilingsTab::set_symbol(const QString& symbol) {
 }
 
 void EquityFilingsTab::request_all(bool force) {
+    if (at_exchange_) {
+        exchange_->refresh();
+        return;
+    }
     if (current_symbol_.isEmpty() || !sec_eligible_)
         return;
     for (SecSection s : {SecSection::Filings, SecSection::Financials, SecSection::Insiders, SecSection::Holders})
@@ -750,7 +823,7 @@ void EquityFilingsTab::render_filings(const QJsonObject& d) {
                           f.value(QStringLiteral("filed")).toString().toHtmlEscaped());
     }
     latest_lbl_->setText(links.isEmpty() ? QString() : tr("LATEST: %1").arg(links.join(QStringLiteral("  "))));
-    latest_lbl_->setToolTip(tr("Open the latest annual/quarterly report or proxy on sec.gov"));
+    latest_lbl_->setToolTip(tr("Read the latest annual or quarterly report, or the proxy statement"));
 
     apply_filings_filter();
 
@@ -764,7 +837,7 @@ void EquityFilingsTab::render_filings(const QJsonObject& d) {
         for (const auto& it : e.value(QStringLiteral("item_labels")).toArray()) {
             const QJsonObject o = it.toObject();
             codes << o.value(QStringLiteral("code")).toString();
-            labels << o.value(QStringLiteral("label")).toString();
+            labels << i18n::catalog_text(o.value(QStringLiteral("label")).toString());
         }
         auto* date_item = text_item(e.value(QStringLiteral("filed")).toString());
         date_item->setData(kUrlRole, e.value(QStringLiteral("url")).toString());
@@ -957,7 +1030,8 @@ void EquityFilingsTab::render_insiders(const QJsonObject& d) {
     for (auto it = oc.constBegin(); it != oc.constEnd(); ++it)
         other << QStringLiteral("%1 %2 (%3)")
                      .arg(it.value().toObject().value(QStringLiteral("count")).toInt())
-                     .arg(it.value().toObject().value(QStringLiteral("label")).toString(), it.key());
+                     .arg(i18n::catalog_text(it.value().toObject().value(QStringLiteral("label")).toString()),
+                          it.key());
     if (!other.isEmpty())
         notes << tr("Not trading decisions: %1.").arg(other.join(QStringLiteral(", ")));
     if (win.value(QStringLiteral("filings_failed")).toInt() > 0)
@@ -974,9 +1048,10 @@ void EquityFilingsTab::render_insiders(const QJsonObject& d) {
         date->setData(kUrlRole, t.value(QStringLiteral("url")).toString());
         ins_table_->setItem(r, 0, date);
         ins_table_->setItem(r, 1, text_item(t.value(QStringLiteral("insider")).toString()));
-        ins_table_->setItem(r, 2, text_item(t.value(QStringLiteral("role")).toString()));
+        ins_table_->setItem(r, 2, text_item(i18n::catalog_text(t.value(QStringLiteral("role")).toString())));
         const QString code = t.value(QStringLiteral("code")).toString();
-        QString tip = t.value(QStringLiteral("code_label")).toString() + QStringLiteral(" (") + code + QLatin1Char(')');
+        QString tip = i18n::catalog_text(t.value(QStringLiteral("code_label")).toString()) + QStringLiteral(" (") +
+                      code + QLatin1Char(')');
         if (t.value(QStringLiteral("plan_10b5_1")).toBool())
             tip += tr(" · under a Rule 10b5-1 plan");
         auto* code_item = text_item(txn_short(code), tip);
@@ -1091,6 +1166,50 @@ void EquityFilingsTab::open_url(const QString& url) {
     QDesktopServices::openUrl(u);
 }
 
+QString EquityFilingsTab::selected_filing() const {
+    const auto rows =
+        filings_table_->selectionModel() ? filings_table_->selectionModel()->selectedRows() : QModelIndexList();
+    const auto* it = rows.isEmpty() ? nullptr : filings_table_->item(rows.first().row(), 0);
+    return it ? it->data(kUrlRole).toString() : QString();
+}
+
+QJsonObject EquityFilingsTab::filing_at(const QString& url) const {
+    for (const char* list : {"filings", "events", "reports"})
+        for (const auto& v : filings_data_.value(QLatin1String(list)).toArray())
+            if (v.toObject().value(QStringLiteral("url")).toString() == url)
+                return v.toObject();
+    for (const auto& v : filings_data_.value(QStringLiteral("latest")).toObject())
+        if (v.toObject().value(QStringLiteral("url")).toString() == url)
+            return v.toObject();
+    return {};
+}
+
+void EquityFilingsTab::read_filing(const QString& url, bool compare) {
+    const QJsonObject filing = filing_at(url);
+    if (filing.isEmpty() || !EquityFilingReader::can_read(url)) {
+        open_url(url);
+        return;
+    }
+    if (!reader_) {
+        reader_ = new EquityFilingReader(this);
+        connect(reader_, &EquityFilingReader::closed, this, &EquityFilingsTab::close_reader);
+        connect(reader_, &EquityFilingReader::link_requested, this, &EquityFilingsTab::open_url);
+        layout()->addWidget(reader_);
+    }
+    body_splitter_->setVisible(false);
+    reader_->setVisible(true);
+    const QJsonObject before =
+        services::equity::year_before(filings_data_.value(QStringLiteral("reports")).toArray(), url);
+    reader_->open(current_symbol_, filing, before, compare);
+}
+
+void EquityFilingsTab::close_reader() {
+    if (!reader_ || reader_->isHidden())
+        return;
+    reader_->setVisible(false);
+    body_splitter_->setVisible(sec_eligible_);
+}
+
 void EquityFilingsTab::show_link_menu(QTableWidget* table, const QPoint& pos) {
     auto* item = table->itemAt(pos);
     if (!item)
@@ -1103,6 +1222,14 @@ void EquityFilingsTab::show_link_menu(QTableWidget* table, const QPoint& pos) {
     if (url.isEmpty() && index_url.isEmpty())
         return;
     QMenu menu(this);
+    if (EquityFilingReader::can_read(url) && !filing_at(url).isEmpty()) {
+        connect(menu.addAction(tr("Read here")), &QAction::triggered, this, [this, url]() { read_filing(url); });
+        const QJsonArray reports = filings_data_.value(QStringLiteral("reports")).toArray();
+        if (!services::equity::year_before(reports, url).isEmpty())
+            connect(menu.addAction(tr("What changed in a year")), &QAction::triggered, this,
+                    [this, url]() { read_filing(url, /*compare=*/true); });
+        menu.addSeparator();
+    }
     if (!url.isEmpty())
         connect(menu.addAction(tr("Open document on sec.gov")), &QAction::triggered, this, [this, url]() { open_url(url); });
     if (!index_url.isEmpty())
@@ -1125,10 +1252,18 @@ void EquityFilingsTab::changeEvent(QEvent* e) {
     QWidget::changeEvent(e);
 }
 
+void EquityFilingsTab::update_header() {
+    title_lbl_->setText(at_exchange_ ? tr("COMPANY FILINGS") : tr("SEC FILINGS"));
+    edgar_btn_->setVisible(!at_exchange_);
+    refresh_btn_->setToolTip(at_exchange_ ? tr("Ask the exchange again")
+                                          : tr("Re-fetch every panel from SEC EDGAR, bypassing the cache"));
+}
+
 void EquityFilingsTab::retranslateUi() {
-    title_lbl_->setText(tr("SEC FILINGS"));
+    update_header();
     edgar_btn_->setText(tr("EDGAR ↗"));
     refresh_btn_->setText(tr("REFRESH"));
+    read_btn_->setText(tr("READ"));
     for (auto& sec : sections_) {
         if (sec.title && sec.title_key)
             sec.title->setText(tr(sec.title_key));

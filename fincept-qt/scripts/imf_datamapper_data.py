@@ -144,6 +144,7 @@ def main(args=None):
     command = args[0]
     result = {"error": f"Unknown command: {command}"}
 
+    home = os.environ.get("FINCEPT_HOME_ISO3") or "USA"  # when no country is named
     if command == "indicators":
         result = get_indicators()
     elif command == "datasets":
@@ -156,16 +157,16 @@ def main(args=None):
         # DataMapper country codes are ISO 3166 alpha-3 ("USA"); an unknown code such as "US"
         # makes it answer with every country.
         indicator = args[1] if len(args) > 1 else "NGDP_RPCH"
-        country = args[2] if len(args) > 2 else "USA"
+        country = args[2] if len(args) > 2 else home
         start_year = args[3] if len(args) > 3 else None
         end_year = args[4] if len(args) > 4 else None
         result = get_weo_data(indicator, country, start_year, end_year)
     elif command == "fiscal":
         indicator = args[1] if len(args) > 1 else "gross_debt"
-        country = args[2] if len(args) > 2 else "USA"
+        country = args[2] if len(args) > 2 else home
         result = get_fiscal_data(indicator, country)
     elif command == "fsi":
-        country = args[1] if len(args) > 1 else "USA"
+        country = args[1] if len(args) > 1 else home
         result = get_financial_soundness(country)
 
     print(json.dumps(result))

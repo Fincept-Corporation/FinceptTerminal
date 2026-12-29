@@ -37,6 +37,56 @@ def _qlib_installed() -> bool:
     return importlib.util.find_spec("qlib") is not None
 
 
+def downside_deviation(returns, target: float = 0.0, periods: int = 252) -> float:
+    """Annualised downside deviation: sqrt(mean(min(r - target, 0)^2)) over ALL periods.
+
+    The standard deviation of the losing days alone measures how much the losses differ from each
+    other: equal losses give 0, whatever their size and however many there are.
+    """
+    shortfall = np.minimum(np.asarray(returns, dtype=float) - target, 0.0)
+    return float(np.sqrt(np.mean(shortfall ** 2)) * np.sqrt(periods)) if shortfall.size else 0.0
+
+
+# Fewer independent stretches than this cannot tell skill from luck.
+MIN_INDEPENDENT = 10
+CHANCE_LEVEL = 0.05
+
+
+def beats_by_more_than_chance(gains, horizon: int = 1, tried: int = 1) -> Dict[str, Any]:
+    """Is a forecast better than a reference, beyond what chance explains?
+
+    gains: loss of the reference minus loss of the forecast, one per hold-out row, in time order.
+
+    One-sided Diebold-Mariano test with the small-sample correction of Harvey, Leybourne and
+    Newbold. A label looks `horizon` rows ahead, so rows closer than that share days and their gains
+    are correlated. The best of `tried` forecasts had that many chances: its p-value counts them
+    (Bonferroni). Without both, the best of four models fed with noise "beats" the mean of a year of
+    5-day returns four times out of five.
+
+    p_value is None when the hold-out holds fewer than MIN_INDEPENDENT stretches of `horizon` rows.
+    """
+    g = np.asarray(gains, dtype=float)
+    n, h, tried = len(g), max(1, int(horizon)), max(1, int(tried))
+    out = {"better": False, "p_value": None, "level": CHANCE_LEVEL, "rows": n, "horizon": h, "tried": tried,
+           "rows_needed": MIN_INDEPENDENT * h}
+    if n < out["rows_needed"] or not np.all(np.isfinite(g)):
+        return out
+    mean = float(np.mean(g))
+    d = g - mean
+    covariances = [float(d[k:] @ d[:n - k]) / n for k in range(h)]
+    variance = covariances[0] + 2.0 * sum(covariances[1:])
+    if variance <= 0:  # possible for this sum in a small sample: weigh the distant ones less
+        variance = covariances[0] + 2.0 * sum((1 - k / h) * c for k, c in enumerate(covariances) if k)
+    if variance <= 1e-30:  # the same gain on every row
+        p = 0.0 if mean > 0 else 1.0
+    else:
+        correction = (n + 1 - 2 * h + h * (h - 1) / n) / n
+        p = float(stats.t.sf(mean / np.sqrt(variance / n) * np.sqrt(correction), n - 1))
+    out["p_value"] = min(1.0, p * tried)
+    out["better"] = bool(out["p_value"] < CHANCE_LEVEL)
+    return out
+
+
 class EvaluationService:
     """
     Comprehensive evaluation service for factors and models.
@@ -246,6 +296,14 @@ class EvaluationService:
 
         Orientation: a predictive factor has returns that INCREASE from Q1 to Q<n>,
         so the long-short leg is top bucket minus bottom bucket.
+
+        spread                  mean return on top-bucket days minus that on bottom-bucket days
+        long_short_mean_return  mean DAILY return of the strategy: long on top days, short on
+                                bottom days, no position on the others (= spread / buckets)
+        long_short_sharpe,      from the same daily returns, flat days included. The bucket
+        quantile sharpe         means alone leave out that a bucket is held on one day in
+                                `quantiles`: a long-short Sharpe built from them is
+                                sqrt(2 * quantiles) too high, 3.2 times at five buckets.
         """
         try:
             x, y = self._paired(factor_values, returns)
@@ -255,32 +313,36 @@ class EvaluationService:
                 return {"success": False,
                         "error": f"Quantile analysis needs at least {quantiles * 4} observations "
                                  f"for {quantiles} buckets (got {n})"}
-            labels = pd.qcut(pd.Series(x).rank(method="first"), q=quantiles, labels=False)
+            labels = pd.qcut(pd.Series(x).rank(method="first"), q=quantiles, labels=False).values
+
+            def daily_sharpe(daily: np.ndarray) -> float:
+                sd_daily = float(np.std(daily, ddof=1))
+                return float(np.mean(daily) / sd_daily * np.sqrt(252)) if sd_daily > 0 else 0.0
+
             stats_by_q = {}
             means = []
             for q in range(quantiles):
-                vals = y[(labels == q).values]
+                vals = y[labels == q]
                 if len(vals) == 0:
                     continue
                 sd = float(np.std(vals))
                 stats_by_q[f"Q{q + 1}"] = {
                     "mean_return": float(np.mean(vals)),
                     "std_return": sd,
-                    "sharpe": float(np.mean(vals) / sd * np.sqrt(252)) if sd > 0 else 0.0,
+                    "sharpe": daily_sharpe(np.where(labels == q, y, 0.0)),
                     "win_rate": float(np.mean(vals > 0)),
                     "observations": int(len(vals)),
                 }
                 means.append(float(np.mean(vals)))
-            top = y[(labels == quantiles - 1).values]
-            bottom = y[(labels == 0).values]
-            spread = float(np.mean(top) - np.mean(bottom))
-            pooled = float(np.sqrt((np.var(top) + np.var(bottom)) / 2))
+            top, bottom = labels == quantiles - 1, labels == 0
+            spread = float(np.mean(y[top]) - np.mean(y[bottom]))
+            long_short = np.where(top, y, np.where(bottom, -y, 0.0))
             steps = len(means) - 1
             return {
                 "success": True,
                 "quantile_stats": stats_by_q,
-                "long_short_mean_return": spread,
-                "long_short_sharpe": float(spread / pooled * np.sqrt(252)) if pooled > 0 else 0.0,
+                "long_short_mean_return": float(np.mean(long_short)),
+                "long_short_sharpe": daily_sharpe(long_short),
                 "monotonicity": float(sum(1 for i in range(steps) if means[i + 1] > means[i]) / steps)
                                 if steps > 0 else 0.0,
                 "spread": spread,
@@ -443,10 +505,7 @@ class EvaluationService:
             # Volatility
             volatility = returns.std() * np.sqrt(252)
 
-            # Downside deviation (target 0): sqrt(mean(min(r, 0)^2)) over ALL
-            # observations, annualised. The std of the negative subset measured
-            # dispersion among losing days, not downside risk.
-            downside_deviation = np.sqrt(np.mean(np.minimum(returns.values, 0.0) ** 2)) * np.sqrt(252)
+            downside = downside_deviation(returns)
 
             # Value at Risk (VaR)
             var = returns.quantile(1 - confidence_level)
@@ -482,7 +541,7 @@ class EvaluationService:
             metrics = {
                 "success": True,
                 "volatility": float(volatility),
-                "downside_deviation": float(downside_deviation),
+                "downside_deviation": downside,
                 "var_95": float(var),
                 "cvar_95": float(cvar),
                 "max_drawdown": float(max_drawdown),
@@ -728,8 +787,7 @@ class EvaluationService:
 
             # Overall score (0-100)
             score = self._calculate_factor_score(ic_metrics, quantile_analysis, turnover)
-            report["overall_score"] = score
-            report["rating"] = self._get_factor_rating(score)
+            self._rate(report, score, ic_metrics)
 
             return {
                 "success": True,
@@ -764,10 +822,22 @@ class EvaluationService:
             possible += 40.0
             earned += min(abs(quantile_analysis.get("long_short_sharpe", 0)) * 10, 20)
             earned += quantile_analysis.get("monotonicity", 0) * 20
-        score = min(earned / possible * 100.0, 100.0)
+        self._rate(report, min(earned / possible * 100.0, 100.0), ic_metrics)
+        return {"success": True, "report": report}
+
+    # Chance earns points too: on a year of random numbers one factor in seven to one in four
+    # still reaches "Good" (60). A factor whose IC may be chance is therefore not rated above
+    # "Poor", which leaves the 5% that pass the test by luck.
+    UNPROVEN_SCORE = 39.0
+
+    def _rate(self, report: Dict[str, Any], score: float, ic_metrics: Dict[str, Any]) -> None:
+        """Write overall_score, rating and rating_limited (held down by an insignificant IC)."""
+        limited = score > self.UNPROVEN_SCORE and not ic_metrics.get("is_significant", False)
+        if limited:
+            score = self.UNPROVEN_SCORE
         report["overall_score"] = score
         report["rating"] = self._get_factor_rating(score)
-        return {"success": True, "report": report}
+        report["rating_limited"] = limited
 
     def _calculate_factor_score(self,
                                 ic_metrics: Dict,
@@ -901,4 +971,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[2:3] == ["--stdin"]:  # the terminal's way: a Windows command line ends at 32,767 characters
+        sys.argv[2] = sys.stdin.read()
     main()

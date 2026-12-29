@@ -32,6 +32,10 @@ using namespace fincept::services::backtest;
 
 namespace {
 
+// Only a backstop: the engines stop themselves first and say why (the Fincept engine after 45 minutes,
+// PythonRunner after 60), and CANCEL is always there.
+constexpr int kAnalysisTimeoutSec = 50 * 60;
+
 int bt_at_decimals(double step) {
     if (!(step > 0) || step >= 1)
         return 0;
@@ -332,6 +336,11 @@ BtAnalysisTab::BtAnalysisTab(BtHost* host, BtKind kind, QWidget* parent) : QWidg
         pane_->cancel();
         emit running_changed(false);
     });
+    connect(ctl, &BtRunController::state_changed, this, &BtAnalysisTab::update_timeout);
+    // The last result stays on screen after a failed run: the pane says that it failed, this says why.
+    connect(pane_, &ui::AutoLoadPane::refresh_failed, this, [this](const QString& why) {
+        pane_->set_notice(tr("The last run failed: %1").arg(why), ui::EmptyState::Tone::Danger);
+    });
     connect(run_btn_, &QPushButton::clicked, this, &BtAnalysisTab::run);
     connect(pane_, &ui::AutoLoadPane::notice_action, this, &BtAnalysisTab::run);
     connect(this, &BtAnalysisTab::running_changed, this, [this](bool running) {
@@ -357,8 +366,9 @@ QString BtAnalysisTab::run_text() const {
 }
 
 BtAnalysisTab::~BtAnalysisTab() {
-    if (token_ && host_)
-        host_->controller()->cancel(token_);
+    // Tabs die in the screen's ~QWidget, after the screen's own parts (host_ and its controller, which has
+    // cancelled every run by then): the pane, which outlives this body, must not call back into them.
+    pane_->set_cancel({});
 }
 
 void BtAnalysisTab::add_field(const QString& caption, QWidget* editor, const QString& tooltip) {
@@ -384,17 +394,23 @@ void BtAnalysisTab::add_field(const QString& caption, QWidget* editor, const QSt
 void BtAnalysisTab::refresh() {
     if (!host_)
         return;
-    pane_->set_timeout(timeout_seconds());
+    update_timeout();
     const BtSetup s = host_->current_setup();
     const QString view = s.engine + QLatin1Char('/') + s.strategy_id;
     if (view != view_key_) {
         view_key_ = view;
+        pane_->clear_notice(); // it was about the view being left
         pane_->set_view_preview(view, preview_spec(s));
         pane_->set_view(view);
     } else {
         pane_->set_view_preview(view, preview_spec(s));
     }
     settings_changed();
+}
+
+void BtAnalysisTab::update_timeout() {
+    // A run that waits behind another one has not started: its wait does not count.
+    pane_->set_timeout(host_->controller()->heavy_busy() ? 0 : kAnalysisTimeoutSec);
 }
 
 void BtAnalysisTab::settings_changed() {
@@ -439,6 +455,12 @@ void BtAnalysisTab::cancel() {
         pane_->cancel();
 }
 
+void BtAnalysisTab::open_saved(qint64 store_id) {
+    pending_open_id_ = store_id;
+    pane_->run();
+    pending_open_id_ = 0; // taken by start(), or nothing started (Python is not set up)
+}
+
 bool BtAnalysisTab::is_running() const {
     return token_ != 0;
 }
@@ -448,6 +470,24 @@ void BtAnalysisTab::start(quint64 pane_request) {
     if (token_)
         host_->controller()->cancel(token_);
     token_ = 0;
+    pane_->clear_notice(); // the previous run's failure
+    if (pending_open_id_ > 0) {
+        const SavedRun row = host_->controller()->saved_row(pending_open_id_);
+        pane_->set_signature(row.signature()); // the result is that run's, not the current setup's
+        pane_->set_loading_text(tr("Opening the saved run…"));
+        QPointer<BtAnalysisTab> self = this;
+        host_->controller()->load_saved(pending_open_id_, [self, pane_request](BtBundlePtr b, QString err) {
+            if (!self || !self->pane_->is_current(pane_request))
+                return;
+            if (b)
+                self->pane_->deliver(pane_request, QJsonObject{{QStringLiteral("key"), b->key}},
+                                     b->as_of.toLocalTime());
+            else
+                self->pane_->fail(pane_request, err, tr("Could not open the run"));
+            self->settings_changed(); // "Inputs changed" when the setup is another one
+        });
+        return;
+    }
     QString problem = host_->setup_problem();
     if (problem.isEmpty())
         problem = prerequisite_problem();
@@ -458,6 +498,7 @@ void BtAnalysisTab::start(quint64 pane_request) {
     const BtSetup s = host_->current_setup();
     const QJsonObject req = build_request(s);
     const QString sig = run_signature(s.engine, bt_command_of(kind_), req);
+    pane_->set_signature(sig); // of what is started now, not of the last look at the setup
     QString why;
     token_ = host_->controller()->start(kind_, s.engine, bt_command_of(kind_), req, sig, host_->setup_currency(), &why);
     if (!token_) {
@@ -763,7 +804,7 @@ void BtMonteCarloTab::render(const BtBundlePtr& b) {
 
 QString BtMonteCarloTab::work_note(const BtSetup&) const {
     const QString m = method_->currentData().toString();
-    const BtRunPtr run = host_->active_run();
+    const BtRunPtr run = host_->active_run_is_current() ? host_->active_run() : nullptr;
     QString what;
     if (m.startsWith(QLatin1String("trade")))
         what = run ? tr("resamples the %n closed trade(s) of the backtest", nullptr, run->closed_trades())
@@ -791,8 +832,9 @@ ui::EmptyState::Spec BtMonteCarloTab::preview_spec(const BtSetup& s) const {
 }
 
 QString BtMonteCarloTab::prerequisite_problem() const {
+    // Known only when the backtest on screen is this setup's; the engine checks its own run otherwise.
     const QString m = method_->currentData().toString();
-    const BtRunPtr run = host_->active_run();
+    const BtRunPtr run = host_->active_run_is_current() ? host_->active_run() : nullptr;
     if (m.startsWith(QLatin1String("trade")) && run && run->closed_trades() < 10)
         return tr("Needs at least 10 closed trades; this run has %1 — use RETURN BOOTSTRAP or BLOCK BOOTSTRAP.")
             .arg(run->closed_trades());

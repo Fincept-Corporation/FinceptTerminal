@@ -107,6 +107,7 @@ struct AlgoDeployment {
     QString broker_account_id;          // AccountManager id; empty for paper or single-account brokers
     QString paper_portfolio_id;         // PtPortfolio id (paper backend only)
     QString status;                     // pending | starting | running | stopped | error | crashed
+    bool paused = false;                // running, but paused by the user (kept across restarts)
     QString timeframe;
     double quantity = 1.0;
     double max_order_value = 0; // 0 = no limit

@@ -262,7 +262,7 @@ Match match(const Query& q, const Prepared& row) {
         m.quality = 300 + crk_coverage(typed, static_cast<int>(row.title_compact.size()));
         for (const QString& qw : q.words) {
             for (int i = 0; i < row.title_words.size(); ++i) {
-                if (row.title_words[i].startsWith(qw) && i < row.title_spans.size()) {
+                if (i < row.title_spans.size() && row.title_words[i].startsWith(qw)) {
                     m.highlight.append({row.title_spans[i].start,
                                         std::min(row.title_spans[i].length, static_cast<int>(qw.size()))});
                     break;
@@ -355,7 +355,7 @@ qint64 score(const Match& m, int usage, int priority) {
         return 0;
     const int prio = std::clamp(priority, -100, 100);
     return static_cast<qint64>(m.tier) * kTierWidth + std::clamp(m.quality, 0, 999) +
-           std::clamp(usage, 0, kMaxUsageBoost) + 1000 + prio * 10;
+           std::clamp(usage, 0, kMaxUsageBoost) + 1000 + 10LL * prio;
 }
 
 } // namespace fincept::command::rank

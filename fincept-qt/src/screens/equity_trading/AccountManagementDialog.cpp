@@ -6,6 +6,7 @@
 #include "trading/BrokerRegistry.h"
 #include "trading/OrderValidator.h"
 #include "trading/auth/RedirectServer.h"
+#include "trading/brokers/BrokerTokenUtil.h"
 #include "trading/brokers/fyers/FyersBroker.h"
 #include "trading/brokers/metaapi/MetaApiBroker.h"
 #include "trading/brokers/zerodha/ZerodhaBroker.h"
@@ -15,10 +16,10 @@
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
-#include <QDesktopServices>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QInputDialog>
@@ -114,39 +115,38 @@ struct CredSubField {
 // plain profile-driven form. Keys MUST match pack_custom_credentials() below.
 static QVector<CredSubField> custom_cred_fields(const QString& broker_id) {
     if (broker_id == QLatin1String("fivepaisa"))
-        return {{"app_key", QObject::tr("APP KEY"), false},
-                {"user_id", QObject::tr("USER ID"), false},
-                {"client_id", QObject::tr("CLIENT ID"), false},
-                {"app_secret", QObject::tr("APP SECRET (EncryKey)"), true},
-                {"email", QObject::tr("EMAIL"), false},
-                {"pin", QObject::tr("PIN"), true},
-                {"totp", QObject::tr("TOTP (current 6-digit code)"), true}};
+        return {
+            {"app_key", QObject::tr("APP KEY"), false},
+            {"user_id", QObject::tr("USER ID"), false},
+            {"client_id", QObject::tr("CLIENT CODE"), false},
+            {"app_secret", QObject::tr("ENCRYPTION KEY"), true},
+            {"email", QObject::tr("E-MAIL (may stay empty), or the address after signing in on 5paisa's page"), false},
+            {"pin", QObject::tr("PIN"), true},
+            {"totp", QObject::tr("TOTP SECRET (signs in by itself) OR CODE"), true}};
     if (broker_id == QLatin1String("iifl"))
         return {{"trade_app_key", QObject::tr("INTERACTIVE APP KEY"), false},
                 {"trade_secret", QObject::tr("INTERACTIVE SECRET KEY"), true},
-                {"market_app_key", QObject::tr("MARKET-DATA APP KEY"), false},
-                {"market_secret", QObject::tr("MARKET-DATA SECRET KEY"), true}};
+                {"market_app_key", QObject::tr("BINARY MARKETDATA APP KEY"), false},
+                {"market_secret", QObject::tr("BINARY MARKETDATA SECRET KEY"), true},
+                {"access_token", QObject::tr("ACCESS TOKEN (only if IIFL asks you to sign in on its site)"), false}};
     if (broker_id == QLatin1String("kotak"))
         return {{"portal_token", QObject::tr("ACCESS TOKEN (from Kotak Neo portal)"), true},
                 {"mobile", QObject::tr("MOBILE NUMBER (10-digit or +91…)"), false},
                 {"ucc", QObject::tr("UCC (Client ID)"), false},
                 {"mpin", QObject::tr("MPIN"), true},
-                {"totp_secret", QObject::tr("TOTP SECRET (Base32)"), true}};
+                {"totp_secret", QObject::tr("TOTP SETUP KEY (signs in by itself) OR CODE"), true}};
     if (broker_id == QLatin1String("flattrade"))
         return {{"uid", QObject::tr("CLIENT ID (UID)"), false},
                 {"apikey", QObject::tr("API KEY"), true},
                 {"api_secret", QObject::tr("API SECRET"), true},
                 {"request_code", QObject::tr("REQUEST CODE (from web login)"), false}};
-    if (broker_id == QLatin1String("shoonya"))
-        return {{"uid", QObject::tr("USER ID"), false},
-                {"password", QObject::tr("PASSWORD"), true},
-                {"vendor_code", QObject::tr("VENDOR CODE"), false},
-                {"totp", QObject::tr("TOTP (current 6-digit code)"), true}};
     if (broker_id == QLatin1String("motilal"))
-        return {{"userid", QObject::tr("USER ID / API KEY"), false},
+        return {{"api_key", QObject::tr("API KEY"), false},
+                {"secret_key", QObject::tr("API SECRET KEY"), true},
+                {"client", QObject::tr("CLIENT CODE (login ID)"), false},
                 {"password", QObject::tr("PASSWORD"), true},
-                {"dob", QObject::tr("DATE OF BIRTH (DD/MM/YYYY)"), false},
-                {"totp", QObject::tr("TOTP (current 6-digit code, if enabled)"), true}};
+                {"second", QObject::tr("PAN OR DATE OF BIRTH (DD/MM/YYYY)"), false},
+                {"totp", QObject::tr("TOTP SECRET KEY (signs in by itself) OR CODE"), true}};
     // MT5 via the TickerAll hosted bridge. Not a delimiter-packing broker: it
     // needs the MT5 SERVER name, which has no CredentialField of its own, so the
     // plain profile form cannot render it. MT4 solved the same problem with a
@@ -171,6 +171,7 @@ static ExchangeArgs pack_custom_credentials(const QString& broker_id, const QMap
     } else if (broker_id == QLatin1String("iifl")) {
         a.api_key = v.value("trade_app_key") + S + v.value("trade_secret");
         a.api_secret = v.value("market_app_key") + S + v.value("market_secret");
+        a.auth_code = v.value("access_token");
     } else if (broker_id == QLatin1String("kotak")) {
         a.api_key = v.value("portal_token") + QStringLiteral("|||") + v.value("mobile") + QStringLiteral("|||") +
                     v.value("ucc");
@@ -180,14 +181,10 @@ static ExchangeArgs pack_custom_credentials(const QString& broker_id, const QMap
         a.api_key = v.value("uid") + S + v.value("apikey");
         a.api_secret = v.value("api_secret");
         a.auth_code = v.value("request_code");
-    } else if (broker_id == QLatin1String("shoonya")) {
-        a.api_key = v.value("uid");
-        a.api_secret = v.value("password");
-        a.auth_code = v.value("vendor_code") + S + v.value("totp");
     } else if (broker_id == QLatin1String("motilal")) {
-        a.api_key = v.value("userid");
-        a.api_secret = v.value("password");
-        a.auth_code = v.value("dob") + S + v.value("totp");
+        a.api_key = v.value("api_key") + S + v.value("client");
+        a.api_secret = v.value("password") + S + v.value("secret_key");
+        a.auth_code = v.value("second") + S + v.value("totp");
     } else if (broker_id == QLatin1String("metatrader5")) {
         // TickerAllBroker::exchange_token() parses auth_code as JSON
         // {"login","password","server"} — same contract as MetaApiBroker's MT4
@@ -1762,7 +1759,7 @@ void AccountManagementDialog::build_fyers_form() {
     };
     add_step(tr("1. Create an API app at <a href='https://myapi.fyers.in/dashboard/'>myapi.fyers.in/dashboard</a>."));
     add_step(tr("2. Set <b>Redirect URL</b> to <b>http://127.0.0.1:5011/</b> in app settings."));
-    add_step(tr("3. Note your <b>Client ID</b> (e.g. ABCXYZ-100) and <b>Secret Key</b>."));
+    add_step(tr("3. Note your <b>Client ID</b> (e.g. ABCXYZ-200) and <b>Secret Key</b>."));
     f_setup_panel_->setVisible(false);
     v->addWidget(f_setup_panel_);
 
@@ -1789,7 +1786,7 @@ void AccountManagementDialog::build_fyers_form() {
         }
     };
 
-    add_labeled_field(v, tr("CLIENT ID"), f_client_id_, tr("e.g. ABCXYZ-100"), tr("from myapi.fyers.in -> My Apps"),
+    add_labeled_field(v, tr("CLIENT ID"), f_client_id_, tr("e.g. ABCXYZ-200"), tr("from myapi.fyers.in -> My Apps"),
                       false);
     add_labeled_field(v, tr("SECRET KEY"), f_api_secret_, tr("Enter Secret Key..."),
                       tr("shown once during app creation - regenerate if lost"), true);
@@ -2010,10 +2007,8 @@ void AccountManagementDialog::fyers_exchange_and_store_token_async(const QString
                     creds.refresh_token = result.refresh_token;
                     if (!result.user_id.isEmpty())
                         creds.user_id = result.user_id;
-                    // Fyers tokens expire in 24h from issuance
-                    QJsonObject extra = QJsonDocument::fromJson(creds.additional_data.toUtf8()).object();
-                    extra[QStringLiteral("token_expires_at")] = QDateTime::currentSecsSinceEpoch() + 86400;
-                    creds.additional_data = QString::fromUtf8(QJsonDocument(extra).toJson(QJsonDocument::Compact));
+                    creds.additional_data = trading::with_token_expiry(
+                        creds.additional_data, trading::token_expires_at_of(result.additional_data));
                     am.save_credentials(acct, creds);
                     am.set_connection_state(acct, ConnectionState::Connected, {});
                     self->f_status_->setText(
@@ -2133,9 +2128,8 @@ void AccountManagementDialog::build_mt4_form() {
     // Region combo
     v->addWidget(make_field_label(tr("REGION")));
     mt4_region_ = new QComboBox;
-    mt4_region_->addItem(tr("New York"), "new-york-server");
-    mt4_region_->addItem(tr("London"), "london-server");
-    mt4_region_->addItem(tr("Singapore"), "singapore-server");
+    mt4_region_->addItem(tr("New York"), "new-york");
+    mt4_region_->addItem(tr("London"), "london");
     v->addWidget(mt4_region_);
 
     // Account type combo

@@ -440,14 +440,16 @@ QJsonObject GovDataCongressPanel::shape(View view, const QJsonObject& data, cons
                                         {"action", gov::text(b.value("latest_action"))},
                                         {"date", date.left(10)}});
             }
-            return gov::list_payload(QStringLiteral("bills"), rows);
+            // The script reads one page; "total_bills" is how many the Congress has.
+            return gov::list_payload(QStringLiteral("bills"), rows, gov::integer(data.value("total_bills"), -1));
         }
         case SummaryView: {
             QJsonArray rows;
             const QJsonObject types = data.value("bill_types").toObject();
             for (auto it = types.begin(); it != types.end(); ++it)
-                rows.append(QJsonObject{{"type", it.key()},
-                                        {"count", gov::integer(it.value().toObject().value("count"), 0)}});
+                rows.append(
+                    QJsonObject{{"type", it.key()},
+                                {"count", gov::integer(it.value().toObject().value("count"), -1)}}); // -1: no answer
             return gov::list_payload(QStringLiteral("summary"), rows);
         }
         case BillDetail: {
@@ -502,7 +504,11 @@ void GovDataCongressPanel::render(const QJsonValue& payload) {
     if (kind == QLatin1String("bills")) {
         populate_bills(rows);
         content_stack_->setCurrentWidget(bills_table_);
-        info_label_->setText(tr("%1 bills").arg(fmt::quantity(rows.size())));
+        const int total = p.value("total").toInt();
+        info_label_->setText(
+            total > rows.size()
+                ? tr("Latest %1 of %2 bills, by last update").arg(fmt::quantity(rows.size()), fmt::quantity(total))
+                : tr("%1 bills").arg(fmt::quantity(rows.size())));
         bills_table_->setToolTip(tr("Double-click a bill for its detail"));
     } else {
         populate_summary(p);
@@ -538,7 +544,8 @@ void GovDataCongressPanel::populate_summary(const QJsonObject& payload) {
         auto* name_item = new QTableWidgetItem(r.value("type").toString().toUpper());
         name_item->setForeground(accent);
         summary_table_->setItem(row, 0, name_item);
-        auto* count_item = new QTableWidgetItem(fmt::quantity(r.value("count").toInt()));
+        const int count = r.value("count").toInt(-1);
+        auto* count_item = new QTableWidgetItem(count < 0 ? fmt::placeholder() : fmt::quantity(count));
         count_item->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
         summary_table_->setItem(row, 1, count_item);
     }

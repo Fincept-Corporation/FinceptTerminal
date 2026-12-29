@@ -3,26 +3,62 @@ Federal Reserve Data Fetcher
 Modular, fault-tolerant wrapper for Federal Reserve Economic Data
 Based on OpenBB Federal Reserve provider with comprehensive endpoints
 Each endpoint works independently with isolated error handling
+
+Sources: NY Fed Markets API (EFFR, SOFR, OBFR, SOMA), Treasury.gov (par yield curve), and the XML files
+of the Fed's H.15 and H.6 releases. The Fed closes its Data Download Program in 2027 (prepared packages
+on 31 March, the whole tool on 1 July); the release files stay.
 """
 
 import sys
+import csv
+import io
 import json
 import math
+import zipfile
 import requests
-import pandas as pd
-from datetime import datetime, timedelta
-from typing import Dict, Any, Optional, List, Union
-from io import BytesIO
+from bisect import bisect_right
+from datetime import date, datetime, timedelta
+from typing import Dict, Any, Iterable, Optional, List, Tuple
+from xml.etree import ElementTree
 
 # Federal Reserve API Endpoints
 FED_BASE_URL = "https://www.federalreserve.gov"
 NY_FED_API_URL = "https://markets.newyorkfed.org/api"
 
-# Maturity constants for Treasury data
-TREASURY_MATURITIES = [
-    "month_1", "month_3", "month_6", "year_1", "year_2",
-    "year_3", "year_5", "year_7", "year_10", "year_20", "year_30"
-]
+# Treasury par yields: maturity -> (column of Treasury.gov's file, series of the Fed's H.15 release)
+UST_SERIES = {
+    "month_1": ("1 Mo", "RIFLGFCM01_N.B"),
+    "month_3": ("3 Mo", "RIFLGFCM03_N.B"),
+    "month_6": ("6 Mo", "RIFLGFCM06_N.B"),
+    "year_1": ("1 Yr", "RIFLGFCY01_N.B"),
+    "year_2": ("2 Yr", "RIFLGFCY02_N.B"),
+    "year_3": ("3 Yr", "RIFLGFCY03_N.B"),
+    "year_5": ("5 Yr", "RIFLGFCY05_N.B"),
+    "year_7": ("7 Yr", "RIFLGFCY07_N.B"),
+    "year_10": ("10 Yr", "RIFLGFCY10_N.B"),
+    "year_20": ("20 Yr", "RIFLGFCY20_N.B"),
+    "year_30": ("30 Yr", "RIFLGFCY30_N.B"),
+}
+TREASURY_MATURITIES = list(UST_SERIES)
+
+# One calendar year per file. Used from 2009: the older files lack yields H.15 has (the 30-year from
+# February 2002 to February 2006, the 3-month on three days of December 2008).
+TREASURY_GOV_CSV = ("https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+                    "daily-treasury-rates.csv/{year}/all")
+TREASURY_GOV_FIRST_YEAR = 2009
+TREASURY_GOV_MAX_YEARS = 5
+TREASURY_GOV_SOURCE = "U.S. Treasury, daily par yield curve"
+H15_SOURCE = "Federal Reserve, H.15 release"
+H6_SOURCE = "Federal Reserve, H.6 release"
+
+# NY Fed reference rates: our key -> the API's field, in percent
+REFERENCE_RATE_FIELDS = {
+    "rate": "percentRate",
+    "percentile_1": "percentPercentile1",
+    "percentile_25": "percentPercentile25",
+    "percentile_75": "percentPercentile75",
+    "percentile_99": "percentPercentile99",
+}
 
 # Money supply measures
 MONEY_MEASURES = {
@@ -57,6 +93,35 @@ class FederalReserveError:
             "status_code": self.status_code,
             "timestamp": self.timestamp
         }
+
+class SourceError(Exception):
+    """A source did not deliver; the message says which and why."""
+
+
+def _number(value: Any) -> Optional[float]:
+    """A published figure; None for a blank, "NA" or "ND" cell. Zero is a figure."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _percent(value: Any) -> Optional[float]:
+    """A rate published in percent, as a decimal."""
+    number = _number(value)
+    return None if number is None else number / 100
+
+
+def _day(text: str) -> date:
+    """A date argument: YYYY-MM-DD (YYYY-MM and YYYY mean the first day)."""
+    for fmt in ("%Y-%m-%d", "%Y-%m", "%Y"):
+        try:
+            return datetime.strptime(str(text).strip(), fmt).date()
+        except ValueError:
+            continue
+    raise ValueError(f"{text!r} is not a date; use YYYY-MM-DD")
+
 
 class FederalReserveWrapper:
     """Modular Federal Reserve API wrapper with fault tolerance"""
@@ -96,154 +161,158 @@ class FederalReserveWrapper:
         except Exception as e:
             return {"error": f"Unexpected error: {e}", "general_error": True, "status_code": None}
 
-    # ===== FEDERAL FUNDS RATE ENDPOINT =====
+    # ===== NY FED REFERENCE RATES =====
+
+    def _reference_rate(self, endpoint: str, path: str, title: str, fields: Dict[str, str], start_date: str,
+                        end_date: Optional[str], revisions: bool = False) -> Dict[str, Any]:
+        """An NY Fed reference rate, newest first. `fields`: our key -> the API's field in percent."""
+        if not end_date:
+            end_date = datetime.now().strftime("%Y-%m-%d")
+
+        result = self._make_request(f"{self.ny_fed_url}/rates/{path}/search.json",
+                                    {"startDate": start_date, "endDate": end_date})
+        if "error" in result:
+            return FederalReserveError(endpoint, result['error'], result.get('status_code')).to_dict()
+        if result.get("format") != "json":
+            return FederalReserveError(endpoint, 'Invalid response format').to_dict()
+
+        ref_rates = (result.get("data") or {}).get("refRates", [])
+        if not ref_rates:
+            return FederalReserveError(endpoint, f'No {title} data found').to_dict()
+
+        processed_data = []
+        for rate_data in ref_rates:
+            row = {"date": rate_data.get("effectiveDate")}
+            row.update({key: _percent(rate_data.get(name)) for key, name in fields.items()})
+            row["volume"] = _number(rate_data.get("volumeInBillions"))
+            if revisions:
+                row["revision_indicator"] = rate_data.get("revisionIndicator")
+            processed_data.append(row)
+
+        return {
+            "success": True,
+            "endpoint": endpoint,
+            "data": processed_data,
+            "parameters": {
+                "start_date": start_date,
+                "end_date": end_date
+            },
+            "source": "Federal Reserve Bank of New York",
+            "total_records": len(processed_data),
+            "timestamp": int(datetime.now().timestamp())
+        }
 
     def get_federal_funds_rate(self, start_date: Optional[str] = None, end_date: Optional[str] = None) -> Dict[str, Any]:
         """Get Federal Funds Rate data from NY Fed"""
         try:
-            # Set default dates
-            if not start_date:
-                start_date = "2016-03-01"
-            if not end_date:
-                end_date = datetime.now().strftime("%Y-%m-%d")
-
-            url = f"{self.ny_fed_url}/rates/unsecured/effr/search.json"
-            params = {
-                "startDate": start_date,
-                "endDate": end_date
-            }
-
-            result = self._make_request(url, params)
-
-            if "error" in result:
-                return FederalReserveError('federal_funds_rate', result['error'], result.get('status_code')).to_dict()
-
-            if result.get("format") == "json":
-                data = result.get("data", {})
-                ref_rates = data.get("refRates", [])
-
-                if not ref_rates:
-                    return FederalReserveError('federal_funds_rate', 'No federal funds rate data found').to_dict()
-
-                # Process the data
-                processed_data = []
-                for rate_data in ref_rates:
-                    processed_data.append({
-                        "date": rate_data.get("effectiveDate"),
-                        "rate": float(rate_data.get("percentRate", 0)) / 100 if rate_data.get("percentRate") else None,
-                        "target_range_upper": float(rate_data.get("targetRateTo", 0)) / 100 if rate_data.get("targetRateTo") else None,
-                        "target_range_lower": float(rate_data.get("targetRateFrom", 0)) / 100 if rate_data.get("targetRateFrom") else None,
-                        "percentile_1": float(rate_data.get("percentPercentile1", 0)) / 100 if rate_data.get("percentPercentile1") else None,
-                        "percentile_25": float(rate_data.get("percentPercentile25", 0)) / 100 if rate_data.get("percentPercentile25") else None,
-                        "percentile_75": float(rate_data.get("percentPercentile75", 0)) / 100 if rate_data.get("percentPercentile75") else None,
-                        "percentile_99": float(rate_data.get("percentPercentile99", 0)) / 100 if rate_data.get("percentPercentile99") else None,
-                        "volume": float(rate_data.get("volumeInBillions", 0)) if rate_data.get("volumeInBillions") else None,
-                        "intraday_low": float(rate_data.get("intraDayLow", 0)) / 100 if rate_data.get("intraDayLow") else None,
-                        "intraday_high": float(rate_data.get("intraDayHigh", 0)) / 100 if rate_data.get("intraDayHigh") else None,
-                        "standard_deviation": float(rate_data.get("stdDeviation", 0)) / 100 if rate_data.get("stdDeviation") else None,
-                        "revision_indicator": rate_data.get("revisionIndicator")
-                    })
-
-                return {
-                    "success": True,
-                    "endpoint": "federal_funds_rate",
-                    "data": processed_data,
-                    "parameters": {
-                        "start_date": start_date,
-                        "end_date": end_date
-                    },
-                    "total_records": len(processed_data),
-                    "timestamp": int(datetime.now().timestamp())
-                }
-
-            else:
-                return FederalReserveError('federal_funds_rate', 'Invalid response format').to_dict()
-
+            fields = {**REFERENCE_RATE_FIELDS, "target_range_upper": "targetRateTo", "target_range_lower": "targetRateFrom",
+                      "intraday_low": "intraDayLow", "intraday_high": "intraDayHigh", "standard_deviation": "stdDeviation"}
+            return self._reference_rate('federal_funds_rate', "unsecured/effr", 'federal funds rate', fields,
+                                        start_date or "2016-03-01", end_date, revisions=True)
         except Exception as e:
             return FederalReserveError('federal_funds_rate', str(e)).to_dict()
-
-    # ===== SOFR RATE ENDPOINT =====
 
     def get_sofr_rate(self, start_date: Optional[str] = None, end_date: Optional[str] = None) -> Dict[str, Any]:
         """Get Secured Overnight Financing Rate (SOFR) data"""
         try:
-            # Set default dates
-            if not start_date:
-                start_date = "2018-04-02"  # SOFR start date
-            if not end_date:
-                end_date = datetime.now().strftime("%Y-%m-%d")
-
-            url = f"{self.ny_fed_url}/rates/secured/sofr/search.json"
-            params = {
-                "startDate": start_date,
-                "endDate": end_date
-            }
-
-            result = self._make_request(url, params)
-
-            if "error" in result:
-                return FederalReserveError('sofr_rate', result['error'], result.get('status_code')).to_dict()
-
-            if result.get("format") == "json":
-                data = result.get("data", {})
-                ref_rates = data.get("refRates", [])
-
-                if not ref_rates:
-                    return FederalReserveError('sofr_rate', 'No SOFR data found').to_dict()
-
-                # Process the data
-                processed_data = []
-                for rate_data in ref_rates:
-                    def safe_float_convert(value):
-                        """Safely convert to float, handling 'NA' and None values"""
-                        if not value or value == "NA" or value == "''":
-                            return None
-                        try:
-                            return float(value) / 100 if float(value) != 0 else 0
-                        except (ValueError, TypeError):
-                            return None
-
-                    def safe_volume_convert(value):
-                        """Safely convert volume to float"""
-                        if not value or value == "NA" or value == "''":
-                            return None
-                        try:
-                            return float(value)
-                        except (ValueError, TypeError):
-                            return None
-
-                    processed_data.append({
-                        "date": rate_data.get("effectiveDate"),
-                        "rate": safe_float_convert(rate_data.get("percentRate")),
-                        "percentile_1": safe_float_convert(rate_data.get("percentPercentile1")),
-                        "percentile_25": safe_float_convert(rate_data.get("percentPercentile25")),
-                        "percentile_75": safe_float_convert(rate_data.get("percentPercentile75")),
-                        "percentile_99": safe_float_convert(rate_data.get("percentPercentile99")),
-                        "volume": safe_volume_convert(rate_data.get("volumeInBillions"))
-                    })
-
-                return {
-                    "success": True,
-                    "endpoint": "sofr_rate",
-                    "data": processed_data,
-                    "parameters": {
-                        "start_date": start_date,
-                        "end_date": end_date
-                    },
-                    "total_records": len(processed_data),
-                    "timestamp": int(datetime.now().timestamp())
-                }
-
-            else:
-                return FederalReserveError('sofr_rate', 'Invalid response format').to_dict()
-
+            return self._reference_rate('sofr_rate', "secured/sofr", 'SOFR', REFERENCE_RATE_FIELDS,
+                                        start_date or "2018-04-02", end_date)  # SOFR start date
         except Exception as e:
             return FederalReserveError('sofr_rate', str(e)).to_dict()
+
+    # ===== PUBLISHED FILES =====
+
+    def _release_file(self, release: str, series: Dict[str, str]) -> Dict[str, Dict[str, str]]:
+        """
+        {period: {our key: figure as published}} from the XML file of a Fed statistical release.
+        `series`: the release's series name -> our key.
+        """
+        code = release.replace(".", "")
+        result = self._make_request(f"{self.base_url}/releases/{code.lower()}/data/FRB_{code.lower()}_xml.zip", timeout=60)
+        if "error" in result:
+            raise SourceError(f"Federal Reserve {release} release: {result['error']}")
+        values: Dict[str, Dict[str, str]] = {}
+        try:
+            with zipfile.ZipFile(io.BytesIO(result["data"])) as archive, archive.open(f"{code}_data.xml") as fh:
+                key = None
+                for event, node in ElementTree.iterparse(fh, events=("start", "end")):
+                    tag = node.tag.rsplit("}", 1)[-1]
+                    if tag == "Series":
+                        key = series.get(node.get("SERIES_NAME")) if event == "start" else None
+                    if event == "end":
+                        # OBS_STATUS "A" is a figure; "ND" marks a day without one.
+                        if tag == "Obs" and key and node.get("OBS_STATUS") == "A":
+                            values.setdefault(node.get("TIME_PERIOD"), {})[key] = node.get("OBS_VALUE")
+                        node.clear()
+        except (zipfile.BadZipFile, KeyError, ElementTree.ParseError) as e:
+            raise SourceError(f"Federal Reserve {release} release: unexpected file ({e})")
+        if not values:
+            raise SourceError(f"Federal Reserve {release} release: the file has none of the expected series")
+        return values
+
+    def _treasury_gov_year(self, year: int) -> Dict[str, Dict[str, Optional[float]]]:
+        """{date: {maturity: rate}} for one calendar year of Treasury.gov's daily par yield curve."""
+        result = self._make_request(TREASURY_GOV_CSV.format(year=year),
+                                    {"type": "daily_treasury_yield_curve", "field_tdr_date_value": year,
+                                     "page": "", "_format": "csv"})
+        if result.get("not_found"):
+            return {}  # a new year has no file before its first business day
+        if "error" in result:
+            raise SourceError(f"Treasury.gov: {result['error']}")
+        if result.get("format") != "binary":
+            raise SourceError("Treasury.gov: unexpected answer")
+        rows = list(csv.reader(io.StringIO(result["data"].decode("utf-8-sig", "replace"))))
+        header = [cell.strip() for cell in rows[0]] if rows else []
+        if header[:1] != ["Date"] or "10 Yr" not in header:
+            raise SourceError("Treasury.gov: unexpected answer")
+        position = {maturity: header.index(column) for maturity, (column, _) in UST_SERIES.items() if column in header}
+        curves = {}
+        for row in rows[1:]:
+            if len(row) == len(header):
+                day = datetime.strptime(row[0].strip(), "%m/%d/%Y").strftime("%Y-%m-%d")
+                curves[day] = {m: _percent(row[position[m]]) if m in position else None for m in TREASURY_MATURITIES}
+        return curves
+
+    def _ust_yields(self, years: Iterable[int]) -> Tuple[Dict[str, Dict[str, Optional[float]]], str]:
+        """
+        Treasury par yields by date for at least the given calendar years, and their source.
+
+        Treasury.gov publishes them the same evening. The Fed's H.15 file repeats the same figures a
+        business day or two later, complete since 1962: it serves older dates and long spans, and stands
+        in when Treasury.gov fails.
+        """
+        wanted = sorted({year for year in years if year <= date.today().year})
+        problem = ""
+        if wanted and wanted[0] >= TREASURY_GOV_FIRST_YEAR and len(wanted) <= TREASURY_GOV_MAX_YEARS:
+            try:
+                curves: Dict[str, Dict[str, Optional[float]]] = {}
+                for year in wanted:
+                    curves.update(self._treasury_gov_year(year))
+                if curves:
+                    return curves, TREASURY_GOV_SOURCE
+                problem = "Treasury.gov: no yields for this period"
+            except SourceError as e:
+                problem = str(e)
+        try:
+            raw = self._release_file("H.15", {name: maturity for maturity, (_, name) in UST_SERIES.items()})
+        except SourceError as e:
+            raise SourceError(f"{problem}; {e}" if problem else str(e))
+        curves = {day: {m: _percent(values.get(m)) for m in TREASURY_MATURITIES} for day, values in raw.items()}
+        if problem or not wanted or wanted[-1] != date.today().year:
+            return curves, H15_SOURCE
+        # A long span up to today: the days H.15 does not have yet come from Treasury.gov.
+        try:
+            last = max(curves)
+            newest = {day: curve for day, curve in self._treasury_gov_year(wanted[-1]).items() if day > last}
+        except SourceError:
+            newest = {}
+        curves.update(newest)
+        return curves, f"{H15_SOURCE}; {TREASURY_GOV_SOURCE}" if newest else H15_SOURCE
 
     # ===== TREASURY RATES ENDPOINT =====
 
     def get_treasury_rates(self, start_date: Optional[str] = None, end_date: Optional[str] = None) -> Dict[str, Any]:
-        """Get Treasury rates data (H.15 release)"""
+        """Get daily Treasury par yields (constant maturity) as decimals, oldest first"""
         try:
             # Set default dates
             if not start_date:
@@ -251,54 +320,28 @@ class FederalReserveWrapper:
             if not end_date:
                 end_date = datetime.now().strftime("%Y-%m-%d")
 
-            url = (
-                f"{self.base_url}/datadownload/Output.aspx?"
-                "rel=H15&series=bf17364827e38702b42a58cf8eaa3f78&lastobs=&"
-                "from=&to=&filetype=csv&label=include&layout=seriescolumn&type=package"
-            )
+            start, end = _day(start_date), _day(end_date)
+            curves, source = self._ust_yields(range(start.year, end.year + 1))
+            processed_data = [
+                {"date": day, **curves[day]} for day in sorted(curves)
+                if start.isoformat() <= day <= end.isoformat() and any(r is not None for r in curves[day].values())
+            ]
+            if not processed_data:
+                return FederalReserveError('treasury_rates',
+                                           f'No Treasury yields between {start_date} and {end_date}').to_dict()
 
-            result = self._make_request(url)
-
-            if "error" in result:
-                return FederalReserveError('treasury_rates', result['error'], result.get('status_code')).to_dict()
-
-            if result.get("format") == "binary":
-                # Parse CSV data
-                df = pd.read_csv(BytesIO(result["data"]), header=5, index_col=None, parse_dates=True)
-                df.columns = ["date"] + TREASURY_MATURITIES
-                df = df.set_index("date").replace("ND", pd.NA)
-                df = df.dropna(axis=0, how="all").reset_index()
-
-                # Filter by date range
-                df["date"] = pd.to_datetime(df["date"])
-                start_dt = pd.to_datetime(start_date)
-                end_dt = pd.to_datetime(end_date)
-                df = df[(df["date"] >= start_dt) & (df["date"] <= end_dt)]
-
-                # Convert percentages to decimal
-                for maturity in TREASURY_MATURITIES:
-                    df[maturity] = pd.to_numeric(df[maturity], errors='coerce') / 100
-
-                # Convert to list of dictionaries
-                df = df.fillna("N/A").replace("N/A", None)
-                # Convert Timestamp objects to strings
-                df["date"] = df["date"].dt.strftime("%Y-%m-%d")
-                processed_data = df.to_dict(orient="records")
-
-                return {
-                    "success": True,
-                    "endpoint": "treasury_rates",
-                    "data": processed_data,
-                    "parameters": {
-                        "start_date": start_date,
-                        "end_date": end_date
-                    },
-                    "total_records": len(processed_data),
-                    "timestamp": int(datetime.now().timestamp())
-                }
-
-            else:
-                return FederalReserveError('treasury_rates', 'Invalid response format').to_dict()
+            return {
+                "success": True,
+                "endpoint": "treasury_rates",
+                "data": processed_data,
+                "parameters": {
+                    "start_date": start_date,
+                    "end_date": end_date
+                },
+                "source": source,
+                "total_records": len(processed_data),
+                "timestamp": int(datetime.now().timestamp())
+            }
 
         except Exception as e:
             return FederalReserveError('treasury_rates', str(e)).to_dict()
@@ -306,82 +349,67 @@ class FederalReserveWrapper:
     # ===== YIELD CURVE ENDPOINT =====
 
     def get_yield_curve(self, date: Optional[str] = None) -> Dict[str, Any]:
-        """Get yield curve data for specific date(s)"""
+        """Get yield curve data for specific date(s): the curve of each date, or of the last business day before it"""
         try:
             if not date:
                 # Default to latest available date
                 date = datetime.now().strftime("%Y-%m-%d")
 
-            url = (
-                f"{self.base_url}/datadownload/Output.aspx?"
-                "rel=H15&series=bf17364827e38702b42a58cf8eaa3f78&lastobs=&"
-                "from=&to=&filetype=csv&label=include&layout=seriescolumn&type=package"
-            )
+            today = datetime.now().date()
+            days = [min(_day(d), today) for d in date.split(",") if d.strip()]
+            # Early in January the last business day before a date lies in the year before.
+            curves, source = self._ust_yields({y for d in days for y in (d.year, (d - timedelta(days=10)).year)})
+            known = sorted(day for day in curves if any(r is not None for r in curves[day].values()))
+            positions = [bisect_right(known, d.isoformat()) for d in days]
+            nearest = sorted({known[p - 1] for p in positions if p})
+            if not nearest:
+                return FederalReserveError('yield_curve', 'No valid dates found').to_dict()
 
-            result = self._make_request(url)
+            processed_data = [
+                {"date": day, "maturity": maturity, "rate": curves[day][maturity]}
+                for day in nearest for maturity in sorted(TREASURY_MATURITIES)
+            ]
 
-            if "error" in result:
-                return FederalReserveError('yield_curve', result['error'], result.get('status_code')).to_dict()
-
-            if result.get("format") == "binary":
-                # Parse CSV data
-                df = pd.read_csv(BytesIO(result["data"]), header=5, index_col=None, parse_dates=True)
-                df.columns = ["date"] + TREASURY_MATURITIES
-                df = df.set_index("date").replace("ND", pd.NA)
-                df = df.dropna(axis=0, how="all")
-
-                # Handle multiple dates
-                dates = [d.strip() for d in date.split(",")]
-                df.index = pd.to_datetime(df.index)
-
-                # Find nearest dates in data
-                nearest_dates = []
-                for target_date in dates:
-                    try:
-                        target_dt = pd.to_datetime(target_date)
-                        nearest = df.index.asof(target_dt)
-                        if nearest is not pd.NaT:
-                            nearest_dates.append(nearest)
-                    except:
-                        continue
-
-                if not nearest_dates:
-                    return FederalReserveError('yield_curve', 'No valid dates found').to_dict()
-
-                df = df[df.index.isin(nearest_dates)]
-                df = df.fillna("N/A").replace("N/A", None)
-
-                # Flatten the data
-                flattened_data = df.reset_index().melt(
-                    id_vars="date", var_name="maturity", value_name="rate"
-                )
-                flattened_data = flattened_data.sort_values(["date", "maturity"])
-                flattened_data["rate"] = pd.to_numeric(flattened_data["rate"], errors='coerce') / 100
-                flattened_data["date"] = flattened_data["date"].dt.strftime("%Y-%m-%d")
-
-                processed_data = flattened_data.to_dict(orient="records")
-
-                return {
-                    "success": True,
-                    "endpoint": "yield_curve",
-                    "data": processed_data,
-                    "parameters": {
-                        "date": date
-                    },
-                    "total_records": len(processed_data),
-                    "timestamp": int(datetime.now().timestamp())
-                }
-
-            else:
-                return FederalReserveError('yield_curve', 'Invalid response format').to_dict()
+            return {
+                "success": True,
+                "endpoint": "yield_curve",
+                "data": processed_data,
+                "parameters": {
+                    "date": date
+                },
+                "source": source,
+                "total_records": len(processed_data),
+                "timestamp": int(datetime.now().timestamp())
+            }
 
         except Exception as e:
             return FederalReserveError('yield_curve', str(e)).to_dict()
 
     # ===== MONEY MEASURES ENDPOINT =====
 
-    def get_money_measures(self, start_date: Optional[str] = None, end_date: Optional[str] = None, adjusted: bool = False) -> Dict[str, Any]:
-        """Get Money Supply Measures (M1, M2) data"""
+    def _h6_values(self) -> Dict[str, Dict[str, str]]:
+        """{period: {series: figure}} of the H.6 release, USD billions. "M2" is seasonally adjusted, "M2_N" is not."""
+        names = [f"{measure}{suffix}" for measure in MONEY_MEASURES for suffix in ("", "_N")]
+        try:
+            return self._release_file("H.6", {f"{name}.M": name for name in names})
+        except SourceError as release_error:
+            # The Data Download Program serves the same figures until it closes.
+            result = self._make_request(
+                f"{self.base_url}/datadownload/Output.aspx?rel=H6&series=798e2796917702a5f8423426ba7e6b42"
+                "&lastobs=&from=&to=&filetype=csv&label=include&layout=seriescolumn&type=package"
+            )
+            rows = []
+            if "error" not in result and result.get("format") == "binary":
+                rows = list(csv.reader(io.StringIO(result["data"].decode("utf-8-sig", "replace"))))
+            start = next((i for i, row in enumerate(rows) if row[:1] == ["Time Period"]), None)
+            if start is None or any(f"{name}.M" not in rows[start] for name in names):
+                raise release_error
+            position = {name: rows[start].index(f"{name}.M") for name in names}
+            return {row[0]: {name: row[i] for name, i in position.items()}
+                    for row in rows[start + 1:] if len(row) == len(rows[start])}
+
+    def get_money_measures(self, start_date: Optional[str] = None, end_date: Optional[str] = None, adjusted: bool = True) -> Dict[str, Any]:
+        """Get Money Supply Measures (M1, M2) data, USD billions; seasonally adjusted unless adjusted is False"""
         try:
             # Set default dates
             if not start_date:
@@ -389,58 +417,33 @@ class FederalReserveWrapper:
             if not end_date:
                 end_date = datetime.now().strftime("%Y-%m-%d")
 
-            url = (
-                f"{self.base_url}/datadownload/Output.aspx?rel=H6&series=798e2796917702a5f8423426ba7e6b42"
-                "&lastobs=&from=&to=&filetype=csv&label=include&layout=seriescolumn&type=package"
-            )
+            first, last = _day(start_date).isoformat(), _day(end_date).isoformat()
+            suffix = "" if adjusted else "_N"
+            processed_data = []
+            for period, values in sorted(self._h6_values().items()):
+                month = f"{period[:7]}-01"
+                if first <= month <= last:
+                    row = {name: _number(values.get(measure + suffix)) for measure, name in MONEY_MEASURES.items()}
+                    processed_data.append({"month": month, **row})
+            if not processed_data:
+                return FederalReserveError('money_measures',
+                                           f'No money supply figures between {start_date} and {end_date}').to_dict()
 
-            result = self._make_request(url)
-
-            if "error" in result:
-                return FederalReserveError('money_measures', result['error'], result.get('status_code')).to_dict()
-
-            if result.get("format") == "binary":
-                # Parse CSV data
-                df = pd.read_csv(BytesIO(result["data"]), header=5, index_col=None, parse_dates=True)
-
-                # Select relevant columns
-                suffix = "_N" if adjusted else ""
-                columns_to_get = ["Time Period"] + [col + f"{suffix}.M" for col in MONEY_MEASURES.keys()]
-                df = df[columns_to_get]
-                df.columns = ["month"] + list(MONEY_MEASURES.values())
-                df = df.replace("ND", None)
-                df["month"] = pd.to_datetime(df["month"])
-
-                # Filter by date range
-                start_dt = pd.to_datetime(start_date)
-                end_dt = pd.to_datetime(end_date)
-                df = df[(df["month"] >= start_dt) & (df["month"] <= end_dt)]
-                df = df.set_index("month")
-
-                # Convert numeric values
-                df = df.applymap(lambda x: float(x) if x != "-" and x is not None else x)
-                df = df.reset_index(drop=False)
-
-                # Convert to list of dictionaries
-                # Convert Timestamp objects to strings
-                df["month"] = df["month"].dt.strftime("%Y-%m-%d")
-                processed_data = df.to_dict(orient="records")
-
-                return {
-                    "success": True,
-                    "endpoint": "money_measures",
-                    "data": processed_data,
-                    "parameters": {
-                        "start_date": start_date,
-                        "end_date": end_date,
-                        "adjusted": adjusted
-                    },
-                    "total_records": len(processed_data),
-                    "timestamp": int(datetime.now().timestamp())
-                }
-
-            else:
-                return FederalReserveError('money_measures', 'Invalid response format').to_dict()
+            return {
+                "success": True,
+                "endpoint": "money_measures",
+                "data": processed_data,
+                "parameters": {
+                    "start_date": start_date,
+                    "end_date": end_date,
+                    "adjusted": adjusted
+                },
+                "seasonally_adjusted": adjusted,
+                "unit": "USD billions",
+                "source": H6_SOURCE,
+                "total_records": len(processed_data),
+                "timestamp": int(datetime.now().timestamp())
+            }
 
         except Exception as e:
             return FederalReserveError('money_measures', str(e)).to_dict()
@@ -548,20 +551,8 @@ class FederalReserveWrapper:
             if not end_date:
                 end_date = datetime.now().strftime("%Y-%m-%d")
 
-            # This would use the NY Fed API - simplified implementation for now
-            return {
-                "success": True,
-                "endpoint": "overnight_bank_funding_rate",
-                "data": {
-                    "message": "Overnight Bank Funding Rate - requires NY Fed API implementation",
-                    "note": "This endpoint requires the full NY Fed API implementation"
-                },
-                "parameters": {
-                    "start_date": start_date,
-                    "end_date": end_date
-                },
-                "timestamp": int(datetime.now().timestamp())
-            }
+            return self._reference_rate('overnight_bank_funding_rate', "unsecured/obfr", 'overnight bank funding rate',
+                                        REFERENCE_RATE_FIELDS, start_date, end_date)
 
         except Exception as e:
             return FederalReserveError('overnight_bank_funding_rate', str(e)).to_dict()
@@ -719,7 +710,7 @@ def main():
         elif command == "money_measures":
             start_date = sys.argv[2] if len(sys.argv) > 2 else None
             end_date = sys.argv[3] if len(sys.argv) > 3 else None
-            adjusted = sys.argv[4].lower() == "true" if len(sys.argv) > 4 else False
+            adjusted = sys.argv[4].lower() == "true" if len(sys.argv) > 4 else True
             result = wrapper.get_money_measures(start_date, end_date, adjusted)
             print(json.dumps(_json_safe(result), indent=2, allow_nan=False))
 

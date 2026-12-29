@@ -2,11 +2,13 @@
 
 #include "core/config/AppPaths.h"
 #include "core/config/AppSettings.h"
+#include "core/market/MarketProfile.h"
 #include "core/report/ReportChartSpec.h"
 #include "core/report/ReportTableCodec.h"
 #include "core/report/ReportTableFormat.h"
 #include "services/file_manager/FileManagerService.h"
 #include "services/portfolio/PortfolioService.h"
+#include "services/report_builder/ReportBuilderService.h"
 #include "services/report_builder/ReportDataBinder.h"
 #include "services/report_builder/ReportLibrary.h"
 #include "storage/repositories/WatchlistRepository.h"
@@ -17,9 +19,6 @@
 
 #include <QApplication>
 #include <QCheckBox>
-#include <QMenu>
-#include <QToolButton>
-#include <QtConcurrent/QtConcurrent>
 #include <QClipboard>
 #include <QComboBox>
 #include <QDateTime>
@@ -36,6 +35,7 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMimeData>
 #include <QPushButton>
 #include <QScrollArea>
@@ -47,8 +47,10 @@
 #include <QTableWidget>
 #include <QTextEdit>
 #include <QTimer>
+#include <QToolButton>
 #include <QUuid>
 #include <QVBoxLayout>
+#include <QtConcurrent/QtConcurrent>
 
 #include <algorithm>
 
@@ -90,41 +92,42 @@ struct PpSource {
 };
 
 QVector<PpSource> pp_sources_for(const QString& type) {
-    auto T = [](const char* s) { return PropertiesPanel::tr(s); };
-    const PpSource none{QString(), T("None — typed by hand")};
+    const PpSource none{QString(), PropertiesPanel::tr("None — typed by hand")};
     if (type == QLatin1String("market_data"))
-        return {{QStringLiteral("quote"), T("Quote")}};
+        return {{QStringLiteral("quote"), PropertiesPanel::tr("Quote")}};
     if (type == QLatin1String("stats_block"))
         return {none,
-                {QStringLiteral("info"), T("Key statistics")},
-                {QStringLiteral("quote"), T("Quote")},
-                {QStringLiteral("quotes"), T("Quotes list")},
-                {QStringLiteral("watchlist"), T("Watchlist quotes")},
-                {QStringLiteral("portfolio:summary"), T("Portfolio performance")}};
+                {QStringLiteral("info"), PropertiesPanel::tr("Key statistics")},
+                {QStringLiteral("quote"), PropertiesPanel::tr("Quote")},
+                {QStringLiteral("quotes"), PropertiesPanel::tr("Quotes list")},
+                {QStringLiteral("watchlist"), PropertiesPanel::tr("Watchlist quotes")},
+                {QStringLiteral("portfolio:summary"), PropertiesPanel::tr("Portfolio performance")}};
     if (type == QLatin1String("table"))
         return {none,
-                {QStringLiteral("financials"), T("Financial statement")},
-                {QStringLiteral("peers"), T("Peer comparison")},
-                {QStringLiteral("news"), T("News for a symbol")},
-                {QStringLiteral("quotes"), T("Quotes list")},
-                {QStringLiteral("watchlist"), T("Watchlist quotes")},
-                {QStringLiteral("econ_calendar"), T("Economic calendar")},
-                {QStringLiteral("info"), T("Key statistics")},
-                {QStringLiteral("portfolio:holdings"), T("Portfolio holdings")}};
+                {QStringLiteral("financials"), PropertiesPanel::tr("Financial statement")},
+                {QStringLiteral("peers"), PropertiesPanel::tr("Peer comparison")},
+                {QStringLiteral("news"), PropertiesPanel::tr("News for a symbol")},
+                {QStringLiteral("quotes"), PropertiesPanel::tr("Quotes list")},
+                {QStringLiteral("watchlist"), PropertiesPanel::tr("Watchlist quotes")},
+                {QStringLiteral("econ_calendar"), PropertiesPanel::tr("Economic calendar")},
+                {QStringLiteral("info"), PropertiesPanel::tr("Key statistics")},
+                {QStringLiteral("portfolio:holdings"), PropertiesPanel::tr("Portfolio holdings")}};
     if (type == QLatin1String("chart"))
         return {none,
-                {QStringLiteral("history"), T("Price history")},
-                {QStringLiteral("financials"), T("Financial statement items (bars)")},
-                {QStringLiteral("portfolio:allocation"), T("Portfolio allocation")}};
+                {QStringLiteral("history"), PropertiesPanel::tr("Price history")},
+                {QStringLiteral("financials"), PropertiesPanel::tr("Financial statement items (bars)")},
+                {QStringLiteral("portfolio:allocation"), PropertiesPanel::tr("Portfolio allocation")}};
     if (type == QLatin1String("sparkline"))
-        return {none, {QStringLiteral("history"), T("Price history")}, {QStringLiteral("quote"), T("Quote")}};
+        return {none,
+                {QStringLiteral("history"), PropertiesPanel::tr("Price history")},
+                {QStringLiteral("quote"), PropertiesPanel::tr("Quote")}};
     if (type == QLatin1String("list"))
         return {none,
-                {QStringLiteral("headlines"), T("Market headlines")},
-                {QStringLiteral("news"), T("News for a symbol")},
-                {QStringLiteral("quotes"), T("Quotes list")},
-                {QStringLiteral("watchlist"), T("Watchlist quotes")},
-                {QStringLiteral("econ_calendar"), T("Economic calendar")}};
+                {QStringLiteral("headlines"), PropertiesPanel::tr("Market headlines")},
+                {QStringLiteral("news"), PropertiesPanel::tr("News for a symbol")},
+                {QStringLiteral("quotes"), PropertiesPanel::tr("Quotes list")},
+                {QStringLiteral("watchlist"), PropertiesPanel::tr("Watchlist quotes")},
+                {QStringLiteral("econ_calendar"), PropertiesPanel::tr("Economic calendar")}};
     return {};
 }
 
@@ -624,7 +627,7 @@ void PropertiesPanel::build_editor(const ReportComponent& c) {
                     QVector<QStringList> rows;
                     int total = 0;
                     if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
-                        rows = rep::table::parse(QString::fromUtf8(f.read(8 * 1024 * 1024)));
+                        rows = rep::table::parse(QString::fromUtf8(f.read(8LL * 1024 * 1024)));
                         total = static_cast<int>(rows.size());
                         rows = rows.mid(0, 200);
                     }
@@ -762,7 +765,8 @@ void PropertiesPanel::build_editor(const ReportComponent& c) {
         }
     } else if (type == QLatin1String("sparkline")) {
         add_label(tr("Label"));
-        line_editor(QStringLiteral("title"), c.config.value(QStringLiteral("title")), tr("e.g. AAPL"));
+        line_editor(QStringLiteral("title"), c.config.value(QStringLiteral("title")),
+                    core::market::with_home_symbols(tr("e.g. AAPL")));
         if (!bound) {
             add_label(tr("Current value"));
             line_editor(QStringLiteral("current"), c.config.value(QStringLiteral("current")));
@@ -1654,7 +1658,7 @@ void PropertiesPanel::update_data_status() {
     } else if (!as_of.isValid()) {
         data_status_->setText(tr("Not fetched yet — press REFRESH."));
         pp_set_role(data_status_, "hint");
-    } else if (rep::is_stale(last_component_, QDateTime::currentDateTime())) {
+    } else if (Binder::is_out_of_date(last_component_, services::ReportBuilderService::instance().metadata())) {
         data_status_->setText(tr("Out of date — data as of %1").arg(when));
         pp_set_role(data_status_, "warn");
     } else {

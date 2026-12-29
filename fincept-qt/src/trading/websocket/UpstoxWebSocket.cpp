@@ -14,7 +14,6 @@
 #include "core/logging/Logger.h"
 #include "network/websocket/WebSocketClient.h"
 #include "trading/brokers/BrokerHttp.h"
-#include "trading/instruments/InstrumentService.h"
 
 #include <QByteArray>
 #include <QDateTime>
@@ -24,6 +23,7 @@
 #include <QMap>
 #include <QMetaObject>
 #include <QPointer>
+#include <QRandomGenerator>
 #include <QUuid>
 #include <QtConcurrent/QtConcurrent>
 
@@ -458,6 +458,8 @@ UpstoxWebSocket::UpstoxWebSocket(const QString& access_token, QObject* parent)
     connect(ws_, &WebSocketClient::binary_message_received, this, &UpstoxWebSocket::on_binary_message);
     connect(ws_, &WebSocketClient::message_received, this, &UpstoxWebSocket::on_text_message);
     connect(ws_, &WebSocketClient::error_occurred, this, &UpstoxWebSocket::error_occurred);
+    reopen_timer_.setSingleShot(true);
+    connect(&reopen_timer_, &QTimer::timeout, this, &UpstoxWebSocket::open);
 }
 
 UpstoxWebSocket::~UpstoxWebSocket() = default;
@@ -467,6 +469,8 @@ UpstoxWebSocket::~UpstoxWebSocket() = default;
 // ─────────────────────────────────────────────────────────────────────────────
 
 void UpstoxWebSocket::open() {
+    wanted_ = true;
+    reopen_timer_.stop();
     if (connecting_) {
         LOG_DEBUG(TAG_UPSTOX_WS, "open() ignored — authorize already in flight");
         return;
@@ -477,92 +481,49 @@ void UpstoxWebSocket::open() {
     // The authorize REST call (BrokerHttp) is synchronous, so run it on a worker
     // thread and connect on the UI thread (P1 / P8: never block UI, QPointer guard).
     QPointer<UpstoxWebSocket> self = this;
-    (void)QtConcurrent::run([self]() {
-        if (!self)
-            return;
-        QString url = self->fetch_ws_url();
+    (void)QtConcurrent::run([self, token = access_token_]() {
+        const FeedAddress address = fetch_feed_address(token);
         if (!self)
             return;
         QMetaObject::invokeMethod(
             self,
-            [self, url]() {
+            [self, address]() {
                 if (!self)
                     return;
                 self->connecting_ = false;
-                if (url.isEmpty()) {
-                    // fetch_ws_url() already wrote the ERROR line with the cause.
-                    LOG_DEBUG(TAG_UPSTOX_WS, "Failed to obtain WS URL from authorize endpoint");
-                    emit self->error_occurred(QStringLiteral("Upstox feed authorize failed"));
+                if (!self->wanted_)
+                    return; // closed in the meantime
+                if (address.url.isEmpty()) {
+                    // An expired login stays expired; anything else is worth another try.
+                    if (!address.error.startsWith(QLatin1String("[TOKEN_EXPIRED]")))
+                        self->schedule_reopen();
+                    emit self->error_occurred(address.error);
                     return;
                 }
-                self->ws_url_ = url;
                 LOG_DEBUG(TAG_UPSTOX_WS, "Connecting to authorized feed URI");
-                self->ws_->connect_to(url);
+                self->ws_->connect_to(address.url);
                 self->start_health_check();
             },
             Qt::QueuedConnection);
     });
 }
 
+void UpstoxWebSocket::schedule_reopen() {
+    if (!wanted_ || connecting_ || reopen_timer_.isActive())
+        return;
+    reopen_timer_.start(ws_policy::reconnect_delay_ms(reopen_attempts_, QRandomGenerator::global()->generateDouble()));
+    ++reopen_attempts_;
+}
+
 void UpstoxWebSocket::close() {
+    wanted_ = false;
+    reopen_timer_.stop();
     stop_health_check();
     ws_->disconnect();
 }
 
 bool UpstoxWebSocket::is_connected() const {
     return ws_->is_connected();
-}
-
-void UpstoxWebSocket::subscribe(const QStringList& instrument_keys, const QString& mode) {
-    QStringList fresh;
-    for (const QString& key : instrument_keys) {
-        if (key.isEmpty())
-            continue;
-        if (!subscriptions_.contains(key)) {
-            subscriptions_.insert(key, mode);
-            fresh.append(key);
-        }
-    }
-    if (!fresh.isEmpty() && is_connected())
-        send_subscription(fresh, QStringLiteral("sub"), mode);
-}
-
-void UpstoxWebSocket::subscribe(const QVector<qint64>& tokens) {
-    // Resolve each numeric token to an Upstox instrument key ("SEGMENT|TOKEN").
-    auto& svc = InstrumentService::instance();
-    QStringList keys;
-    for (qint64 token : tokens) {
-        auto inst = svc.find_by_token(static_cast<quint32>(token), "upstox");
-        if (inst.has_value()) {
-            // Build SEGMENT|TOKEN. brexchange is the Upstox segment (NSE_EQ, …);
-            // fall back to NSE_EQ when missing.
-            QString seg = inst->brexchange.isEmpty() ? QStringLiteral("NSE_EQ") : inst->brexchange;
-            keys.append(seg + "|" + QString::number(token));
-        } else {
-            LOG_WARN(TAG_UPSTOX_WS, QString("No instrument for token %1 — skipping subscribe").arg(token));
-        }
-    }
-    if (!keys.isEmpty())
-        subscribe(keys, QStringLiteral("full"));
-}
-
-void UpstoxWebSocket::unsubscribe() {
-    if (subscriptions_.isEmpty())
-        return;
-    if (is_connected())
-        send_subscription(subscriptions_.keys(), QStringLiteral("unsub"), QString());
-    subscriptions_.clear();
-    clear_tick_cache();
-}
-
-void UpstoxWebSocket::unsubscribe(const QStringList& instrument_keys) {
-    QStringList removed;
-    for (const QString& key : instrument_keys) {
-        if (subscriptions_.remove(key))
-            removed.append(key);
-    }
-    if (!removed.isEmpty() && is_connected())
-        send_subscription(removed, QStringLiteral("unsub"), QString());
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -588,10 +549,15 @@ void UpstoxWebSocket::on_connected() {
 
 void UpstoxWebSocket::on_disconnected() {
     log_upstox_stream_state(this, false);
+    // The socket client would keep trying an address that has been used up, until the
+    // server's refusals made it give up for the day.
+    ws_->stop_reconnect();
+    schedule_reopen();
     emit disconnected();
 }
 
 void UpstoxWebSocket::on_binary_message(const QByteArray& data) {
+    reopen_attempts_ = 0;
     parse_feed_response(data);
 }
 
@@ -615,71 +581,54 @@ void UpstoxWebSocket::on_text_message(const QString& msg) {
 // REST authorize
 // ─────────────────────────────────────────────────────────────────────────────
 
-QString UpstoxWebSocket::fetch_ws_url() const {
+UpstoxWebSocket::FeedAddress UpstoxWebSocket::fetch_feed_address(const QString& access_token) {
     QMap<QString, QString> headers;
     headers["Accept"] = "application/json";
-    headers["Authorization"] = "Bearer " + access_token_;
+    headers["Authorization"] = "Bearer " + access_token;
 
+    FeedAddress out;
     BrokerHttpResponse resp = BrokerHttp::instance().get(kAuthEndpoint, headers);
-    if (!resp.success) {
-        LOG_ERROR(TAG_UPSTOX_WS,
-                  logf("Upstox feed authorize failed", {{"status", resp.status_code}, {"error", resp.error}}));
-        return QString();
-    }
     // { "status":"success", "data": { "authorized_redirect_uri": "wss://..." } }
-    const QString uri = resp.json.value("data").toObject().value("authorized_redirect_uri").toString();
-    if (uri.isEmpty())
-        LOG_ERROR(TAG_UPSTOX_WS, logf("Upstox feed authorize failed",
-                                      {{"status", resp.status_code}, {"reason", "authorized_redirect_uri missing"}}));
-    return uri;
+    if (resp.success)
+        out.url = resp.json.value("data").toObject().value("authorized_redirect_uri").toString();
+    if (!out.url.isEmpty())
+        return out;
+
+    out.error = resp.status_code == 401 ? QStringLiteral("[TOKEN_EXPIRED] Upstox refused the login for the live feed")
+                                        : QStringLiteral("Upstox feed authorize failed");
+    const QString reason = resp.success ? QStringLiteral("authorized_redirect_uri missing") : resp.error;
+    LOG_WARN_RL(TAG_UPSTOX_WS, QStringLiteral("authorize|") + QString::number(resp.status_code), 300000,
+                logf("Upstox feed authorize failed", {{"status", resp.status_code}, {"reason", reason}}));
+    return out;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Wire senders
 // ─────────────────────────────────────────────────────────────────────────────
 
-void UpstoxWebSocket::send_subscription(const QStringList& instrument_keys, const QString& method,
-                                        const QString& mode) {
-    if (instrument_keys.isEmpty())
-        return;
-
-    const int total = static_cast<int>(instrument_keys.size());
+void UpstoxWebSocket::send_feed_request(const QStringList& feed_keys, bool subscribe) {
+    const int total = static_cast<int>(feed_keys.size());
     for (int start = 0; start < total; start += kSubscribeBatch) {
         QJsonArray keys;
         const int stop = std::min(start + kSubscribeBatch, total);
         for (int i = start; i < stop; ++i)
-            keys.append(instrument_keys[i]);
+            keys.append(feed_keys[i]);
 
         QJsonObject data;
         data["instrumentKeys"] = keys;
-        if (method == QLatin1String("sub") && !mode.isEmpty())
-            data["mode"] = mode;
+        if (subscribe)
+            data["mode"] = QStringLiteral("full"); // last price, OHLC and the 5-level book
 
         QJsonObject envelope;
         // guid: first 20 hex chars of a UUID (matches the python client).
         envelope["guid"] = QUuid::createUuid().toString(QUuid::Id128).left(20);
-        envelope["method"] = method;
+        envelope["method"] = subscribe ? QStringLiteral("sub") : QStringLiteral("unsub");
         envelope["data"] = data;
 
         // Upstox expects the JSON sent as a BINARY frame.
         ws_->send_binary(QJsonDocument(envelope).toJson(QJsonDocument::Compact));
     }
-    LOG_DEBUG(TAG_UPSTOX_WS, QString("%1 %2 instrument(s)%3")
-                                 .arg(method == QLatin1String("sub") ? "Subscribed" : "Unsubscribed")
-                                 .arg(instrument_keys.size())
-                                 .arg(mode.isEmpty() ? QString() : QString(" (%1)").arg(mode)));
-}
-
-void UpstoxWebSocket::resubscribe_all() {
-    if (subscriptions_.isEmpty())
-        return;
-    // Group instrument keys by requested mode so each mode collapses to one
-    // (or a few, batched) subscribe frame.
-    QMap<QString, QStringList> by_mode;
-    for (auto it = subscriptions_.cbegin(); it != subscriptions_.cend(); ++it)
-        by_mode[it.value()].append(it.key());
-    for (auto it = by_mode.cbegin(); it != by_mode.cend(); ++it)
-        send_subscription(it.value(), QStringLiteral("sub"), it.key());
+    LOG_DEBUG(TAG_UPSTOX_WS, QString("%1 %2 instrument(s)").arg(subscribe ? "Subscribed" : "Unsubscribed").arg(total));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -725,20 +674,19 @@ void UpstoxWebSocket::parse_feed_response(const QByteArray& data) {
                     break;
                 }
             }
-            if (have_feed && !instrument_key.isEmpty()) {
+            const auto inst = listing(instrument_key);
+            if (have_feed && inst) {
                 ++feed_count;
                 // current_ts may not have been parsed yet (field order in the
                 // wire is type → feeds → currentTs), so we defer the emit until
                 // after the full pass. To keep things simple we emit inline and
                 // fall back to "now" when currentTs is still 0; the merge cache
                 // preserves a sensible timestamp regardless.
-                QString symbol, exchange;
-                enrich_symbol(instrument_key, symbol, exchange);
-
                 note_tick();
 
                 BrokerQuote partial;
-                partial.symbol = symbol;
+                partial.symbol = inst->symbol;
+                partial.exchange = inst->exchange;
                 partial.ltp = feed.ltpc.ltp;
                 partial.close = feed.ltpc.cp;
                 partial.oi = static_cast<qint64>(feed.oi);
@@ -746,26 +694,17 @@ void UpstoxWebSocket::parse_feed_response(const QByteArray& data) {
                 partial.timestamp = feed.ltpc.ltt != 0 ? feed.ltpc.ltt : current_ts;
 
                 if (feed.hasFullFeed) {
-                    // Prefer the 1d OHLC bucket; fall back to the first bucket.
-                    const PbOhlc* chosen = nullptr;
+                    // Only the day's bucket: the others are single minutes, and a bucket's
+                    // close is today's price, not the previous close (that is ltpc.cp).
                     for (const auto& o : feed.ohlc) {
-                        if (o.interval == QLatin1String("1d")) {
-                            chosen = &o;
-                            break;
-                        }
-                    }
-                    if (!chosen && !feed.ohlc.empty())
-                        chosen = &feed.ohlc.front();
-                    if (chosen) {
-                        partial.open = chosen->open;
-                        partial.high = chosen->high;
-                        partial.low = chosen->low;
-                        if (partial.close == 0)
-                            partial.close = chosen->close;
+                        if (o.interval != QLatin1String("1d"))
+                            continue;
+                        partial.open = o.open;
+                        partial.high = o.high;
+                        partial.low = o.low;
                         if (partial.volume == 0)
-                            partial.volume = static_cast<double>(chosen->vol);
-                        if (partial.timestamp == 0)
-                            partial.timestamp = chosen->ts;
+                            partial.volume = static_cast<double>(o.vol);
+                        break;
                     }
                     // Top-of-book bid/ask from the first ladder level.
                     if (!feed.bidAsk.empty()) {
@@ -785,8 +724,8 @@ void UpstoxWebSocket::parse_feed_response(const QByteArray& data) {
                 // Emit depth when a ladder is present (full mode).
                 if (!feed.bidAsk.empty()) {
                     MarketDepth depth;
-                    depth.symbol = symbol;
-                    depth.exchange = exchange;
+                    depth.symbol = inst->symbol;
+                    depth.exchange = inst->exchange;
                     depth.ltp = merged.ltp;
                     depth.volume = merged.volume;
                     depth.oi = static_cast<double>(merged.oi);
@@ -821,41 +760,6 @@ void UpstoxWebSocket::parse_feed_response(const QByteArray& data) {
 
     if (feed_count == 0)
         LOG_DEBUG(TAG_UPSTOX_WS, "FeedResponse with no decodable feeds (control/market-info frame)");
-}
-
-void UpstoxWebSocket::enrich_symbol(const QString& instrument_key, QString& symbol, QString& exchange) const {
-    // instrument_key = "SEGMENT|TOKEN" (e.g. "NSE_EQ|256265" or "NSE_EQ|INE002A01018").
-    symbol = instrument_key;
-    exchange.clear();
-
-    const int bar = instrument_key.indexOf('|');
-    if (bar < 0)
-        return;
-    const QString seg = instrument_key.left(bar);
-    const QString token_part = instrument_key.mid(bar + 1);
-
-    // Canonical exchange from the Upstox segment.
-    static const QMap<QString, QString> seg_map = {
-        {"NSE_EQ", "NSE"}, {"BSE_EQ", "BSE"}, {"NSE_FO", "NFO"},          {"BSE_FO", "BFO"},
-        {"NSE_CD", "CDS"}, {"MCX_FO", "MCX"}, {"NSE_INDEX", "NSE_INDEX"}, {"BSE_INDEX", "BSE_INDEX"},
-    };
-    exchange = seg_map.value(seg, seg);
-
-    // Try to resolve the display symbol via InstrumentService when the token
-    // part is numeric (an instrument_token).
-    bool numeric = false;
-    const qlonglong token = token_part.toLongLong(&numeric);
-    if (numeric) {
-        auto inst = InstrumentService::instance().find_by_token(static_cast<quint32>(token), "upstox");
-        if (inst.has_value()) {
-            symbol = inst->symbol;
-            if (!inst->exchange.isEmpty())
-                exchange = inst->exchange;
-            return;
-        }
-    }
-    // Non-numeric token part is usually the symbol/ISIN already.
-    symbol = token_part;
 }
 
 } // namespace fincept::trading

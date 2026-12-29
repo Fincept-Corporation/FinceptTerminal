@@ -507,8 +507,17 @@ class AdvancedQuantAnalyzer(BaseCalculator):
                                      X: Union[np.ndarray, pd.DataFrame],
                                      y: Union[np.ndarray, pd.Series],
                                      problem_type: str = 'regression',
-                                     algorithms: List[str] = ['ridge', 'random_forest']) -> Dict[str, Any]:
-        """Comprehensive supervised learning analysis."""
+                                     algorithms: List[str] = ['ridge', 'random_forest'],
+                                     last_value: Optional[np.ndarray] = None) -> Dict[str, Any]:
+        """Comprehensive supervised learning analysis.
+
+        last_value: for a regression on the level of a series, its value before each y. Prices
+        stay near where they were, so any model of them has a high R2 (0.8 on a random walk);
+        what counts is whether it beats repeating the last value. Every algorithm then gets
+          skill_vs_last_value  1 - its squared error / that of the last value
+          beats_baseline       better by more than chance (one-sided t-test, 5% for all models together)
+        Classification compares with always predicting the most common class in the same way.
+        """
         # Validate inputs
         if isinstance(X, pd.DataFrame):
             X = X.values
@@ -520,6 +529,8 @@ class AdvancedQuantAnalyzer(BaseCalculator):
 
         if len(X) != len(y):
             raise DataValidationError(f"Length mismatch: X({len(X)}) vs y({len(y)})", "data")
+        if last_value is not None and len(last_value) != len(y):
+            raise DataValidationError(f"Length mismatch: last_value({len(last_value)}) vs y({len(y)})", "data")
 
         if problem_type not in ['regression', 'classification']:
             raise DataValidationError(f"Invalid problem_type: {problem_type}", "problem_type")
@@ -589,10 +600,26 @@ class AdvancedQuantAnalyzer(BaseCalculator):
             'best_algorithm': best_algorithm,
             'n_failed': sum(1 for v in results.values() if 'error' in v),
         }
+        ran = [v for v in results.values() if 'error' not in v]
         if problem_type == 'classification':
             classes, counts = np.unique(y_test, return_counts=True)
             # Accuracy of always predicting the most common test class - the bar a classifier must beat.
             metadata['majority_class_accuracy'] = float(counts.max() / counts.sum()) if len(counts) else None
+            if len(counts):
+                majority_right = (y_test == classes[counts.argmax()]).astype(float)
+                for v in ran:
+                    right = (y_test == np.asarray(v['predictions'])).astype(float)
+                    v['beats_baseline'] = self._better_than_chance(right - majority_right, len(ran))
+        elif last_value is not None:
+            last_test = np.asarray(last_value, dtype=float)[-len(y_test):]
+            last_error = (y_test - last_test) ** 2
+            last_mse = float(last_error.mean())
+            metadata['last_value_rmse'] = float(np.sqrt(last_mse))
+            metadata['last_value_r2'] = float(r2_score(y_test, last_test))
+            for v in ran:
+                error = (y_test - np.asarray(v['predictions'], dtype=float)) ** 2
+                v['skill_vs_last_value'] = float(1.0 - error.mean() / last_mse) if last_mse > 0 else None
+                v['beats_baseline'] = self._better_than_chance(last_error - error, len(ran))
 
         return self._create_result_dict(
             value=results,
@@ -605,6 +632,17 @@ class AdvancedQuantAnalyzer(BaseCalculator):
             },
             metadata=metadata
         )
+
+    @staticmethod
+    def _better_than_chance(gains: np.ndarray, tried: int = 1) -> bool:
+        """Is the mean gain per observation above zero (one-sided t-test, 5%)? With `tried` models
+        compared on the same window that is 5% for all of them together (Bonferroni): of five
+        models without skill one would otherwise pass in up to a quarter of the cases."""
+        n = len(gains)
+        spread = float(np.std(gains, ddof=1)) if n > 1 else 0.0
+        if spread <= 0:
+            return False
+        return bool(np.mean(gains) / (spread / np.sqrt(n)) > stats.t.ppf(1 - 0.05 / max(1, tried), n - 1))
 
     @staticmethod
     def _estimator_name(model) -> str:
@@ -804,7 +842,8 @@ class AdvancedQuantAnalyzer(BaseCalculator):
                                    cv_folds: int = 5,
                                    problem_type: Optional[str] = None,
                                    holdout_fraction: float = 0.2,
-                                   overfitting_threshold: float = 0.1) -> Dict[str, Any]:
+                                   overfitting_threshold: float = 0.1,
+                                   last_value: Optional[np.ndarray] = None) -> Dict[str, Any]:
         """Time-ordered model evaluation: walk-forward CV, a learning curve and a hold-out check.
 
         * cv_scores: TimeSeriesSplit(cv_folds) over the whole sample - every fold is scored on
@@ -816,6 +855,9 @@ class AdvancedQuantAnalyzer(BaseCalculator):
           is_overfitting = final_train_score - final_val_score > overfitting_threshold.
         problem_type: 'regression' / 'classification'; when None it is classification only if y
         is integer-valued with at most 5 distinct classes.
+        last_value: for the level of a series, its value before each y (see
+        supervised_learning_analysis). Adds the R2 of repeating it on the same folds and the same
+        hold-out, and beats_baseline for the hold-out.
         """
         from sklearn.model_selection import TimeSeriesSplit, cross_val_score
         from sklearn.metrics import r2_score, accuracy_score
@@ -830,6 +872,8 @@ class AdvancedQuantAnalyzer(BaseCalculator):
             X = X.reshape(-1, 1)
         if len(X) != len(y):
             raise DataValidationError(f"Length mismatch: X({len(X)}) vs y({len(y)})", "data")
+        if last_value is not None and len(last_value) != len(y):
+            raise DataValidationError(f"Length mismatch: last_value({len(last_value)}) vs y({len(y)})", "data")
 
         # Determine problem type
         if problem_type is None:
@@ -891,6 +935,17 @@ class AdvancedQuantAnalyzer(BaseCalculator):
         overfitting_score = final_train_score - final_val_score
         is_overfitting = bool(overfitting_score > overfitting_threshold)
 
+        baseline = {}
+        if last_value is not None and problem_type == 'regression':
+            last = np.asarray(last_value, dtype=float)
+            folds = TimeSeriesSplit(n_splits=cv_folds).split(X)
+            gains = (y_val - last[n_train:]) ** 2 - (y_val - model.predict(X_val)) ** 2
+            baseline = {
+                'last_value_cv_score': float(np.mean([r2_score(y[test], last[test]) for _, test in folds])),
+                'last_value_holdout_score': float(r2_score(y_val, last[n_train:])),
+                'beats_baseline': self._better_than_chance(gains),
+            }
+
         return self._create_result_dict(
             value={
                 'cv_scores': cv_scores.tolist(),
@@ -916,7 +971,8 @@ class AdvancedQuantAnalyzer(BaseCalculator):
                 'final_train_score': final_train_score,
                 'final_val_score': final_val_score,
                 'train_size': n_train,
-                'holdout_size': n_holdout
+                'holdout_size': n_holdout,
+                **baseline
             }
         )
 

@@ -19,76 +19,38 @@ QByteArray download_samco(const BrokerCredentials&) {
     return http_get_blocking("https://developers.stocknote.com/doc/ScripMaster.csv");
 }
 
-// Samco MFO is the MCX F&O exchange code → canonical MCX. Others pass through.
-QString canon_exchange(const QString& raw) {
-    const QString e = raw.trimmed().toUpper();
-    if (e == "MFO")
-        return "MCX";
-    return e;
-}
-
 QVector<Instrument> parse_samco(const QByteArray& payload) {
     QVector<Instrument> out;
-    if (payload.isEmpty())
-        return out;
-
-    const QString text = QString::fromUtf8(payload);
-    const QList<QStringView> lines = QStringView(text).split(u'\n');
-    if (lines.isEmpty())
-        return out;
-
-    const QHash<QString, int> idx = csv::header_index(lines.first());
-    for (int i = 1; i < lines.size(); ++i) {
-        const QString line = lines[i].trimmed().toString();
-        if (line.isEmpty())
-            continue;
-        const QStringList row = csv::split_csv_line(line);
-
-        const QString token = csv::field(row, idx, "symbolCode"); // "758960_NSE"
-        if (token.isEmpty())
-            continue;
-        const QString raw_exch = csv::field(row, idx, "exchange");
-        const QString exch = canon_exchange(raw_exch);
-        const QString brsym = csv::field(row, idx, "tradingSymbol");
-        const QString name = csv::field(row, idx, "name");
-
-        const bool is_deriv = (exch == "NFO" || exch == "BFO" || exch == "CDS" || exch == "MCX");
-        const QString bsym_up = brsym.toUpper();
-
-        InstrumentType t;
-        if (!is_deriv)
-            t = InstrumentType::EQ;
-        else if (bsym_up.endsWith("CE"))
-            t = InstrumentType::CE;
-        else if (bsym_up.endsWith("PE"))
-            t = InstrumentType::PE;
-        else
-            t = InstrumentType::FUT;
-
+    csv::for_each_row(payload, [&out](const csv::Row& row) {
         Instrument inst;
         inst.broker_id = "samco";
-        inst.broker_token = token;
-        inst.instrument_token = norm::stable_token(token);
+        inst.broker_token = row.text("symbolCode"); // "758960_NSE"
+        inst.instrument_token = norm::stable_token(inst.broker_token);
         inst.exchange_token = inst.instrument_token;
-        inst.brsymbol = brsym;
-        inst.name = name.toUpper();
-        inst.brexchange = raw_exch.trimmed().toUpper();
-        inst.instrument_type = t;
-        inst.exchange = norm::normalise_exchange(exch, t);
-        inst.strike = csv::field(row, idx, "strikePrice").toDouble();
-        inst.lot_size = qMax(1, csv::field(row, idx, "lotSize").toInt());
-        const double tick = csv::field(row, idx, "tickSize").toDouble();
+        inst.brsymbol = row.text("tradingSymbol");
+        inst.name = row.text("name").toUpper();
+        inst.brexchange = row.text("exchange").toUpper();
+        if (inst.broker_token.isEmpty() || inst.brsymbol.isEmpty())
+            return;
+        inst.lot_size = qMax(1, row.text("lotSize").toInt());
+        const double tick = row.number("tickSize");
         inst.tick_size = tick > 0.0 ? tick : 0.05;
 
-        const QString exp_nd = norm::expiry_to_nodash(csv::field(row, idx, "expiryDate")); // DD/MM/YY
-        inst.expiry = norm::nodash_to_display(exp_nd);
-
-        const QString fallback = (t == InstrumentType::EQ) ? brsym : name;
-        inst.symbol = norm::synthesize_symbol(inst.name, t, exp_nd, inst.strike, fallback);
-        if (inst.symbol.isEmpty())
-            continue;
+        if (inst.brexchange == "NSE" || inst.brexchange == "BSE") {
+            norm::complete_cash(inst, inst.brexchange, inst.brsymbol);
+        } else {
+            const QString kind = row.text("instrument"); // OPTSTK, FUTIDX, …; for BSE SO, IO, SF, IF
+            const bool option = kind.startsWith('O') || kind.endsWith('O');
+            inst.instrument_type = norm::contract_type(option ? inst.brsymbol.right(2).toUpper() : QString());
+            if (option)
+                inst.strike = row.number("strikePrice");
+            norm::complete(inst, inst.brexchange == "MFO" ? "MCX" : inst.brexchange,
+                           norm::expiry_date(row.text("expiryDate")));
+        }
         out.append(inst);
-    }
+    });
+    if (out.isEmpty())
+        return out;
 
     // Indices are not in the CSV — inject the tradeable ones. brsymbol is the
     // exact name Samco's indexQuote API expects; symbol is canonical.

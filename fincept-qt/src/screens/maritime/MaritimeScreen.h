@@ -160,6 +160,8 @@ class MaritimeScreen : public QWidget, public IStatefulScreen, public fincept::s
     bool remembered_vessels(const QString& view, QJsonValue* payload, QDateTime* as_of);
     /// Fill table, map, corridors and fleet figures from an area page.
     void apply_vessels_page(services::maritime::VesselsPage page, bool global_sample);
+    /// Says under the tiles which ships they describe.
+    void update_stat_scope();
     fincept::ui::AutoLoadPane* vessels_pane_ = nullptr;
     QLabel* vessels_asof_lbl_ = nullptr; // map toolbar: "as of 14:02" (kept by the pane)
     quint64 vessels_request_id_ = 0;     // the pane run the outstanding request answers
@@ -194,6 +196,11 @@ class MaritimeScreen : public QWidget, public IStatefulScreen, public fincept::s
     QLabel* stat_speed_ = nullptr;     // AVG SPEED — mean speed of moving vessels
     QLabel* stat_routes_ = nullptr;
     QLabel* stat_ports_ = nullptr;
+    enum class StatScope { Area, Shapes, WorldSpread };
+    StatScope stat_scope_ = StatScope::Area;
+    int stat_loaded_ = 0;
+    int stat_region_total_ = 0;
+    QLabel* stat_scope_lbl_ = nullptr;
 
     // Center
     fincept::ui::WorldMapWidget* map_widget_ = nullptr;

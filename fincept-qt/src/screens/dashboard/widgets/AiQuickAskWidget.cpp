@@ -288,6 +288,9 @@ void AiQuickAskWidget::on_finished(const ai_chat::LlmResponse& response) {
     QString text = stream_buffer_.trimmed().isEmpty() ? response.content : stream_buffer_;
     if (text.trimmed().isEmpty())
         text = tr("*The model returned an empty answer.*");
+    else if (ai_chat::reply_is_partial(response.ended))
+        text = ai_chat::mark_cut_off(text) + QStringLiteral("\n\n") +
+               ai_chat::reply_end_notice(response.ended, response.stop_reason, response.output_limit);
     // Final render as Markdown; raw HTML in model output is not interpreted.
     answer_->document()->setMarkdown(
         text, QTextDocument::MarkdownFeatures(QTextDocument::MarkdownDialectGitHub | QTextDocument::MarkdownNoHTML));

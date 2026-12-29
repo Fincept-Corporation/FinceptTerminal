@@ -1,6 +1,9 @@
 #include "screens/derivatives/DerivStrategyPage.h"
 
+#include "core/market/Countries.h"
+#include "services/options/BookMath.h"
 #include "services/options/DerivBookStore.h"
+#include "services/options/ExchangeOptionsService.h"
 #include "services/options/OptionModels.h"
 #include "services/options/StrategyMath.h"
 #include "ui/charts/TimeSeriesChart.h"
@@ -45,11 +48,12 @@ namespace md = services::options::models;
 namespace fmt = fincept::ui::formatting;
 namespace bk = services::options::book;
 using services::options::DerivBookStore;
+using services::options::ExchangeOptionsService;
 using services::options::FreeOptionChainService;
 
 namespace {
 
-constexpr double kMultiplier = 100.0;
+constexpr double kMultiplier = 100.0; ///< of the US contracts, until a chain says otherwise
 
 bool dsp_broad_index(const QString& sym) {
     static const QStringList kIndex = {"SPX", "XSP", "NDX", "RUT", "MRUT", "VIX", "DJX", "OEX", "XEO"};
@@ -189,13 +193,18 @@ QVariant DerivLegsModel::data(const QModelIndex& index, int role) const {
             return QString();
         }
         case kDelta: {
-            const double units = st::leg_units(l, kMultiplier);
+            const double units = st::leg_units(l, chain_ ? chain_->contract_size() : kMultiplier);
             if (!option)
                 return fmt::number(units, 0);
             if (!(spot_ > 0) || !(l.expiry_years > 0))
                 return QString();
-            const md::Greeks g = md::bsm_full(l.kind == st::LegKind::Call, spot_, l.strike, l.expiry_years, r_, q_,
-                                              std::max(l.iv, 1e-4));
+            // The rate and carry of the leg's own expiry, as in the DELTA tile. Those of the nearest one
+            // (r_, q_) can be far off: hours before it expires, a cent in its forward is a carry of many percent.
+            const mk::FreeExpiry* x = chain_ && l.expiry_index >= 0 && l.expiry_index < chain_->expiries.size()
+                                          ? &chain_->expiries[l.expiry_index]
+                                          : nullptr;
+            const md::Greeks g = md::bsm_full(l.kind == st::LegKind::Call, spot_, l.strike, l.expiry_years,
+                                              x ? x->rate : r_, x ? x->carry_q : q_, std::max(l.iv, 1e-4));
             return g.valid ? fmt::number(units * g.delta, 1) : QString();
         }
         default:
@@ -310,6 +319,8 @@ void DerivStrategyPage::build() {
         symbol_ = symbol_memory_->text().trimmed();
     else if (ctx_ && ctx_->chain())
         symbol_ = ctx_->chain()->symbol;
+    else if (!core::market::uncovered_option_market().isEmpty())
+        symbol_.clear(); // no US ticker stands for the user's market: the page says so first
     symbol_memory_->setText(symbol_);
     sym_box_->set_text(symbol_);
     const QString tid = template_memory_->text().isEmpty() ? QStringLiteral("iron_condor") : template_memory_->text();
@@ -327,7 +338,25 @@ void DerivStrategyPage::build() {
     connect(&DerivBookStore::instance(), &DerivBookStore::strategies_changed, this, &DerivStrategyPage::reload_saved);
     reload_saved();
     retranslate();
-    pane_->set_view(FreeOptionChainService::key_of(symbol_));
+    pane_->set_view(FreeOptionChainService::key_of(symbol_),
+                    symbol_.isEmpty() ? ui::AutoLoadPane::Policy::Manual : ui::AutoLoadPane::Policy::AutoRun);
+    if (symbol_.isEmpty())
+        open_home();
+}
+
+void DerivStrategyPage::take_symbol(const QString& symbol) {
+    symbol_ = symbol;
+    symbol_memory_->setText(symbol_);
+    sym_box_->set_text(symbol_);
+}
+
+void DerivStrategyPage::open_home() {
+    open_home_options(pane_, [this](const QString& symbol) {
+        if (!symbol_.isEmpty()) // picked meanwhile
+            return;
+        take_symbol(symbol);
+        pane_->set_view(FreeOptionChainService::key_of(symbol_), ui::AutoLoadPane::Policy::AutoRun);
+    });
 }
 
 QWidget* DerivStrategyPage::build_controls(QWidget* parent) {
@@ -363,7 +392,7 @@ QWidget* DerivStrategyPage::build_controls(QWidget* parent) {
         legs_->set_legs({});
         save_legs();
         chain_.reset();
-        pane_->set_view(FreeOptionChainService::key_of(s));
+        pane_->set_view(FreeOptionChainService::key_of(s), ui::AutoLoadPane::Policy::AutoRun);
         pane_->run();
     });
     QLabel* l = add_field(g, 0, 0, tr("UNDERLYING"), sym_box_, 2);
@@ -398,7 +427,7 @@ QWidget* DerivStrategyPage::build_controls(QWidget* parent) {
         const auto& all = st::templates();
         const int i = template_->currentIndex();
         if (i >= 0 && i < static_cast<int>(all.size()))
-            template_->setToolTip(QString::fromStdString(all[i].outlook));
+            template_->setToolTip(data_text(QString::fromStdString(all[i].outlook)));
     });
 
     auto* sec = make_section(card.frame, tr("LEGS"));
@@ -553,6 +582,8 @@ QWidget* DerivStrategyPage::build_analysis(QWidget* parent) {
     pane_->skeleton()->set_shape(ui::LoadingSkeleton::Shape::Chart);
     pane_->set_status_label(status_);
     pane_->set_start([this](quint64 id) {
+        if (symbol_.isEmpty()) // OPEN US OPTIONS, in a market the terminal has no chains for
+            take_symbol(QStringLiteral("SPY"));
         const QString sym = symbol_;
         const quint64 sid = FreeOptionChainService::instance().fetch(
             sym, QStringLiteral("auto"), false, this, [this, id, sym](const FreeOptionChainService::Reply& r) {
@@ -560,7 +591,9 @@ QWidget* DerivStrategyPage::build_analysis(QWidget* parent) {
                     return;
                 if (r.stage == FreeOptionChainService::Stage::Failed) {
                     service_ids_.remove(id);
-                    pane_->fail(id, r.message, r.status == QLatin1String("no_options") ? tr("No listed options") : QString());
+                    const bool unlisted = r.status == QLatin1String("no_options");
+                    pane_->fail(id, unlisted ? r.message + options_coverage_hint(sym) : r.message,
+                                unlisted ? tr("No listed options") : QString());
                     return;
                 }
                 on_chain(r.chain);
@@ -599,7 +632,9 @@ void DerivStrategyPage::on_chain(const DerivContext::ChainPtr& chain) {
     const mk::FreeExpiry* x0 = chain->expiries.isEmpty() ? nullptr : &chain->expiries.first();
     legs_->set_chain(chain);
     legs_->set_market(chain->spot, x0 ? x0->rate : 0.04, x0 ? x0->carry_q : 0.0);
-    chain_status_->setText(tr("%1 %2 · %3 · delayed").arg(chain->symbol, num(chain->spot, 2), chain->source_label));
+    chain_status_->setText(QStringLiteral("%1 %2 · %3 · %4")
+                               .arg(chain->symbol, num(chain->spot, 2), data_text(chain->source_label),
+                                    ExchangeOptionsService::delay_text(*chain)));
     fill_expiries();
     if (first) {
         restore_legs();
@@ -661,9 +696,9 @@ void DerivStrategyPage::apply_template() {
     acc.quote = [c](int ei, double k, bool call, double* mid, double* iv) { return mk::find_quote(*c, ei, k, call, mid, iv); };
     std::string err;
     const std::vector<st::Leg> legs =
-        st::instantiate(all[ti], acc, e, c->spot, width_->value(), qty_->value(), kMultiplier, &err);
+        st::instantiate(all[ti], acc, e, c->spot, width_->value(), qty_->value(), multiplier(), &err);
     if (legs.empty()) {
-        status_->setText(tr("Cannot build this template here: %1.").arg(QString::fromStdString(err)));
+        status_->setText(tr("Cannot build this template here: %1.").arg(data_text(QString::fromStdString(err))));
         return;
     }
     QVector<LegView> views;
@@ -688,7 +723,7 @@ void DerivStrategyPage::add_leg(int kind) {
     LegView v;
     if (kind == 2) {
         v.leg.kind = st::LegKind::Underlying;
-        v.leg.quantity = kMultiplier;
+        v.leg.quantity = multiplier();
         v.leg.entry_price = chain_->spot;
     } else {
         const int e = std::max(0, expiry_->currentData().toInt());
@@ -720,7 +755,7 @@ void DerivStrategyPage::add_legs(const QVector<LegView>& legs) {
         sym_box_->set_text(symbol_);
         legs_->set_legs({});
         chain_.reset();
-        pane_->set_view(FreeOptionChainService::key_of(symbol_));
+        pane_->set_view(FreeOptionChainService::key_of(symbol_), ui::AutoLoadPane::Policy::AutoRun);
         on_chain(ctx_->chain());
         legs_->set_legs({});
     } else if (!chain_ && ctx_ && ctx_->chain()) {
@@ -889,7 +924,7 @@ void DerivStrategyPage::save_as() {
     s.underlying = chain_ ? chain_->symbol : symbol_;
     s.template_id = template_->currentData().toString();
     s.currency = ccy();
-    s.multiplier = kMultiplier;
+    s.multiplier = multiplier();
     s.legs = legs;
     status_->setText(tr("Saving…"));
     DerivBookStore::instance().save_strategy(s, this, [this](const bk::SavedStrategy& saved, const QString& error) {
@@ -957,7 +992,7 @@ void DerivStrategyPage::add_to_book() {
     p.name = name_memory_->text().isEmpty() ? template_->currentText() : name_memory_->text();
     p.underlying = chain_ ? chain_->symbol : symbol_;
     p.currency = ccy();
-    p.multiplier = p.kind == QLatin1String("stock") ? 1.0 : kMultiplier;
+    p.multiplier = p.kind == QLatin1String("stock") ? 1.0 : multiplier();
     p.entry_date = QDate::currentDate();
     p.legs = legs;
     emit ctx_->book_add_requested(p);
@@ -967,7 +1002,7 @@ void DerivStrategyPage::add_to_book() {
 
 st::Spec DerivStrategyPage::spec() const {
     st::Spec s;
-    s.multiplier = kMultiplier;
+    s.multiplier = multiplier();
     for (const LegView& v : legs_->legs())
         s.legs.push_back(v.leg);
     return s;
@@ -977,15 +1012,11 @@ st::Market DerivStrategyPage::market() const {
     st::Market m;
     if (!chain_ || chain_->expiries.isEmpty())
         return m;
-    // Rate and carry of the position's first expiry.
-    const double h = st::first_expiry(spec());
-    const mk::FreeExpiry* best = &chain_->expiries.first();
-    for (const mk::FreeExpiry& x : chain_->expiries)
-        if (std::fabs(x.years - h) < std::fabs(best->years - h))
-            best = &x;
     m.spot = chain_->spot;
-    m.r = best->rate;
-    m.q = best->carry_q;
+    m.terms = bk::carry_terms(*chain_);
+    const st::Term first = st::term_between(m, 0.0, st::first_expiry(spec()));
+    m.r = first.r;
+    m.q = first.q;
     return m;
 }
 
@@ -1002,6 +1033,10 @@ double DerivStrategyPage::horizon_vol() const {
 
 QString DerivStrategyPage::ccy() const {
     return chain_ ? chain_->currency : QStringLiteral("USD");
+}
+
+double DerivStrategyPage::multiplier() const {
+    return chain_ ? chain_->contract_size() : kMultiplier;
 }
 
 void DerivStrategyPage::recompute() {
@@ -1037,7 +1072,7 @@ void DerivStrategyPage::recompute() {
             hi = std::max(hi, l.strike * 1.1);
         }
     const auto curve = st::payoff_curve(s, m, lo, hi, 241, t_target);
-    const auto bes = st::breakevens(s, m, lo, hi);
+    const auto bes = st::breakevens(s, m);
     const st::Extremes ex = st::extremes(s, m);
     const st::Probability pop = st::probability_of_profit(s, m, sig);
     const st::PositionGreeks g = st::greeks(s, m);
@@ -1072,9 +1107,16 @@ void DerivStrategyPage::recompute() {
     tile(kpis_, tr("EXPECTED P&L"), pop.valid ? signed_money(pop.expected_pnl, c) : QStringLiteral("—"),
          tr("same measure"), true);
     ui::StatTile* mt = tile(kpis_, tr("MARGIN (ESTIMATE)"), money(mg.requirement, c), tr("rule-based, not your broker's"), true);
+    // Shares add a second rule: "defined risk: maximum loss at expiry; stock at 50 % (Reg-T initial)".
+    const QLatin1String shares("stock at 50 % (Reg-T initial)");
+    QString method = QString::fromStdString(mg.method);
+    if (method.endsWith(QLatin1String("; ") + shares))
+        method = data_text(method.chopped(shares.size() + 2)) + QLatin1String("; ") + data_text(shares);
+    else
+        method = data_text(method);
     mt->set_tooltip_text(tr("Estimate from Reg-T / Cboe strategy-based rules (%1). Your broker's or the exchange's "
                             "margin can differ.")
-                             .arg(QString::fromStdString(mg.method)));
+                             .arg(method));
     tile(greek_kpis_, tr("DELTA"), num(g.delta, 1), tr("shares"), true);
     tile(greek_kpis_, tr("DOLLAR DELTA"), money(g.dollar_delta, c), QString(), true);
     tile(greek_kpis_, tr("GAMMA"), num(g.gamma, 3), tr("shares per 1.0 spot"), true);
@@ -1109,13 +1151,15 @@ void DerivStrategyPage::recompute() {
     chart_->add_price_marker(m.spot, st::pnl_at(s, m, m.spot, t_target), ui::ChartMarkerKind::Custom, tr("Spot"),
                              tr("Spot %1").arg(num(m.spot, 2)));
     for (double b : bes)
-        chart_->add_price_marker(b, 0.0, ui::ChartMarkerKind::Custom, tr("BE"), tr("Breakeven %1").arg(num(b, 2)));
+        if (b >= lo && b <= hi)
+            chart_->add_price_marker(b, 0.0, ui::ChartMarkerKind::Custom, tr("BE"), tr("Breakeven %1").arg(num(b, 2)));
     chart_->set_state(ui::ChartState::Ready);
     note_->setText(tr("Model: Black-Scholes-Merton per leg at its own IV (European approximation of American "
-                      "contracts), rate %1, carry %2, multiplier %3. \"At the first expiry\" values later legs with "
+                      "contracts) and at the rate and carry the chain implies for its own expiry (%1 and %2 to the "
+                      "first), multiplier %3. \"At the first expiry\" values later legs with "
                       "the model. Probability of profit: the underlying lognormal under the risk-neutral drift with "
                       "the expiry's ATM IV. Margin: %4 — an estimate, not a broker's figure.")
-                       .arg(vol_pct(m.r), vol_pct(m.q), num(kMultiplier, 0), QString::fromStdString(mg.method)));
+                       .arg(vol_pct(m.r), vol_pct(m.q), num(multiplier(), 0), method));
     // Share the position with SCENARIOS.
     if (ctx_) {
         DerivContext::Position p;
@@ -1124,7 +1168,7 @@ void DerivStrategyPage::recompute() {
         p.currency = c;
         p.legs = legs_->legs();
         p.market = m;
-        p.multiplier = kMultiplier;
+        p.multiplier = multiplier();
         p.atm_iv = sig;
         p.valid = true;
         ctx_->set_position(p);
@@ -1132,7 +1176,9 @@ void DerivStrategyPage::recompute() {
 }
 
 void DerivStrategyPage::refresh() {
-    if (pane_)
+    if (symbol_.isEmpty())
+        open_home();
+    else if (pane_)
         pane_->run();
 }
 
@@ -1191,8 +1237,10 @@ report::ReportPayload DerivStrategyPage::report_payload() const {
     }
     p.inputs = {{tr("Underlying"), chain_ ? chain_->symbol : symbol_},
                 {tr("Spot"), chain_ ? num(chain_->spot, 2) : QStringLiteral("—")},
-                {tr("Source"), chain_ ? chain_->source_label + tr(" (delayed)") : QString()},
-                {tr("Multiplier"), num(kMultiplier, 0)}};
+                {tr("Source"), chain_ ? QStringLiteral("%1 (%2)").arg(data_text(chain_->source_label),
+                                                                      ExchangeOptionsService::delay_text(*chain_))
+                                      : QString()},
+                {tr("Multiplier"), num(multiplier(), 0)}};
     p.notes = note_ ? note_->text() : QString();
     return p;
 }
@@ -1210,7 +1258,9 @@ void DerivStrategyPage::retranslate() {
     const auto& all = st::templates();
     for (int i = 0; i < template_->count() && i < static_cast<int>(all.size()); ++i)
         template_->setItemText(i, dsp_template_name(all[i].id, all[i].name));
-    sym_box_->set_placeholder(tr("Underlying: US stock, ETF or index"));
+    sym_box_->set_placeholder(ExchangeOptionsService::home_country().isEmpty()
+                                  ? tr("Underlying: US stock, ETF or index")
+                                  : tr("Underlying: stock, ETF or index"));
     if (chain_) {
         fill_expiries();
         recompute();

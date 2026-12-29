@@ -36,7 +36,8 @@ ShockResult evaluate(const strategy::Spec& spec, const strategy::Market& m, cons
         const double tau = l.expiry_years - t;
         if (tau <= 0 || !(S > 0))
             continue;
-        const auto g = models::bsm_full(l.kind == strategy::LegKind::Call, S, l.strike, tau, m.r + dr, m.q,
+        const strategy::Term term = strategy::term_between(m, t, l.expiry_years);
+        const auto g = models::bsm_full(l.kind == strategy::LegKind::Call, S, l.strike, tau, term.r + dr, term.q,
                                         std::max(l.iv + dv, 1e-4));
         if (!g.valid)
             continue;
@@ -75,7 +76,7 @@ Grid pnl_grid(const strategy::Spec& spec, const strategy::Market& m, const std::
 std::vector<double> symmetric_axis(double range, int steps) {
     steps = std::clamp(steps, 1, 50);
     std::vector<double> v;
-    v.reserve(static_cast<size_t>(2 * steps + 1));
+    v.reserve(2 * static_cast<size_t>(steps) + 1);
     for (int i = -steps; i <= steps; ++i)
         v.push_back(range * i / steps);
     return v;
@@ -98,15 +99,16 @@ const std::vector<Preset>& stress_presets() {
     return kPresets;
 }
 
-Cone probability_cone(double spot, double r, double q, double sigma, double max_days, int n) {
+Cone probability_cone(const strategy::Market& m, double sigma, double max_days, int n) {
     Cone c;
     n = std::max(n, 2);
-    if (!(spot > 0) || !(sigma > 0) || !(max_days > 0))
+    if (!(m.spot > 0) || !(sigma > 0) || !(max_days > 0))
         return c;
     for (int i = 0; i < n; ++i) {
         const double d = max_days * i / (n - 1);
         const double t = d / 365.0;
-        const double mu = std::log(spot) + (r - q - 0.5 * sigma * sigma) * t;
+        const strategy::Term term = strategy::term_between(m, 0.0, t);
+        const double mu = std::log(m.spot) + (term.r - term.q - 0.5 * sigma * sigma) * t;
         const double sd = sigma * std::sqrt(t);
         c.days.push_back(d);
         c.p2.push_back(std::exp(mu - kZ2 * sd));

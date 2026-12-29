@@ -8,12 +8,12 @@
 //
 // Part of the partial-class split of EquityTradingScreen.cpp.
 
+#include "core/events/EventBus.h"
 #include "core/instrument/VenueSymbols.h"
 #include "core/logging/Logger.h"
 #include "core/market/InstrumentCurrency.h"
 #include "core/market/MarketProfile.h"
 #include "core/market/MarketSessions.h"
-#include "core/events/EventBus.h"
 #include "screens/equity_trading/EquityBottomPanel.h"
 #include "screens/equity_trading/EquityChartPanel.h"
 #include "screens/equity_trading/EquityCommandBar.h"
@@ -25,15 +25,19 @@
 #include "screens/equity_trading/EquityWatchlist.h"
 #include "screens/equity_trading/EquityWorkspace.h"
 #include "screens/equity_trading/OrderConfirmDialog.h"
+#include "screens/equity_trading/TriggerOrdersPanel.h"
 #include "services/markets/FxRateService.h"
+#include "services/markets/MarketSources.h"
+#include "services/markets/WatchlistAlertService.h"
 #include "storage/repositories/SettingsRepository.h"
-#include "storage/repositories/WatchlistRepository.h"
 #include "trading/AccountManager.h"
 #include "trading/BrokerRegistry.h"
-#include "trading/OrderMatcher.h"
+#include "trading/DataStreamManager.h"
+#include "trading/ExitPlans.h"
 #include "trading/OrderSourceCapture.h"
 #include "trading/PaperMarkService.h"
 #include "trading/PaperTrading.h"
+#include "trading/PaperVenueRules.h"
 #include "ui/formatting/FormatWidgets.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
@@ -44,8 +48,8 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
-#include <QFormLayout>
 #include <QFontMetrics>
+#include <QFormLayout>
 #include <QLabel>
 #include <QMessageBox>
 #include <QPushButton>
@@ -68,13 +72,33 @@ namespace fmt = fincept::ui::formatting;
 namespace {
 const char* const eqpp_kTag = "EquityTrading";
 
-// A canonical symbol to open the built-in account on, by the user's region.
-QString eqpp_default_symbol(const QString& region) {
-    static const QHash<QString, QString> k = {
-        {"IN", "RELIANCE.NS"}, {"UK", "SHEL.L"},    {"EU", "SAP.DE"},     {"JP", "7203.T"},  {"CN", "0700.HK"},
-        {"AU", "BHP.AX"},      {"CA", "RY.TO"},     {"KR", "005930.KS"},  {"BR", "PETR4.SA"}, {"US", "AAPL"},
-    };
-    return k.value(region, QStringLiteral("AAPL"));
+/// Lot of the share: the exchange's own figure where it is known (Hong Kong: per share).
+services::TradingMeta eqpp_meta(const ci::Instrument& inst, double price) {
+    services::TradingMeta tm = eq_trading_meta(inst);
+    const mk::Listing share = paper_venue::listing_of(inst.symbol, inst.venue);
+    // Where single shares are taken as well (Toronto), the round lot is not a rule for the ticket.
+    const bool strict = share.lot > 0 || mk::quantity_fits(share, true, 1, 0, price) == mk::OrderFit::Refused;
+    if (const auto lot = strict ? mk::board_lot(share, price) : std::nullopt) {
+        tm.lot_size = lot->step;
+        tm.lot_known = true;
+    }
+    return tm;
+}
+
+/// The venue whose taxes and fees the simulator books; empty when they are not known.
+QString eqpp_cost_venue(const ci::Instrument& inst, double price) {
+    paper_venue::Fill sale;
+    sale.symbol = inst.symbol;
+    sale.exchange = inst.venue;
+    sale.buy = false;
+    sale.quantity = 1;
+    sale.price = price > 0 ? price : 1;
+    return paper_venue::costs(sale, {}, QDateTime::currentDateTimeUtc()) ? inst.venue : QString();
+}
+
+// A canonical symbol to open the built-in account on: the best known share of the user's market.
+QString eqpp_default_symbol() {
+    return mk::default_symbol(mk::MarketProfileStore::instance().current());
 }
 
 QString eqpp_age(qint64 ms) {
@@ -106,12 +130,7 @@ QString EquityTradingScreen::base_currency() const {
 }
 
 double EquityTradingScreen::default_paper_balance(const QString& currency) {
-    static const QHash<QString, double> k = {
-        {"INR", 1'000'000.0},   {"JPY", 10'000'000.0}, {"KRW", 100'000'000.0}, {"CNY", 1'000'000.0},
-        {"HKD", 1'000'000.0},   {"IDR", 1'000'000'000.0}, {"BRL", 500'000.0},  {"ZAR", 1'000'000.0},
-        {"TWD", 3'000'000.0},   {"THB", 3'000'000.0},
-    };
-    return k.value(currency.toUpper(), 100'000.0);
+    return mk::default_paper_balance(currency);
 }
 
 QString EquityTradingScreen::ensure_builtin_account() {
@@ -157,6 +176,9 @@ void EquityTradingScreen::focus_builtin_account() {
     row_block_reason_.clear();
 
     bottom_panel_->set_account_id(id);
+    working_orders_.clear(); // of the account before
+    trigger_panel_->set_account(id);
+    bottom_panel_->set_extra_tab_visible(trigger_panel_, true);
     focused_is_us_market_ = false;
     bottom_panel_->set_us_market_tabs_visible(false);
     order_entry_->set_builtin_mode(true, account_currency_);
@@ -180,7 +202,7 @@ void EquityTradingScreen::focus_builtin_account() {
     // The symbol last viewed on this account, else a large listing of the user's market.
     QString sym = builtin_selected_symbol_;
     if (sym.isEmpty())
-        sym = eqpp_default_symbol(mk::MarketProfileStore::instance().current_id());
+        sym = eqpp_default_symbol();
     auto inst = eq_instrument_for_stored(sym, QString());
     if (inst.symbol.isEmpty())
         inst = eq_instrument_for_stored(QStringLiteral("AAPL"), QString());
@@ -423,10 +445,12 @@ void EquityTradingScreen::place_simulated_order(const UnifiedOrder& order, bool 
             QString when = q.printed_ms > 0 ? QDateTime::fromMSecsSinceEpoch(q.printed_ms).toString(QStringLiteral("ddd HH:mm"))
                                             : tr("unknown time");
             price_note = detail.exchange_delay_min > 0
-                             ? tr("Price source: Yahoo Finance public data, delayed %1 min \xC2\xB7 last trade %2 (local time).")
+                             ? tr("Price source: %1, delayed %2 min \xC2\xB7 last trade %3 (local time).")
+                                   .arg(services::quote_source_name(detail))
                                    .arg(detail.exchange_delay_min)
                                    .arg(when)
-                             : tr("Price source: Yahoo Finance public data \xC2\xB7 last trade %1 (local time).").arg(when);
+                             : tr("Price source: %1 \xC2\xB7 last trade %2 (local time).")
+                                   .arg(services::quote_source_name(detail), when);
         }
         const double ref_px = req.price.value_or(q.price);
         QString cash_note;
@@ -460,7 +484,7 @@ void EquityTradingScreen::place_simulated_order(const UnifiedOrder& order, bool 
     const PtSimResult res = pt_submit_delayed_order(req, q, now);
     if (res.outcome != PtSimOutcome::Rejected && !res.order.id.isEmpty() &&
         (order.stop_loss > 0.0 || order.take_profit > 0.0))
-        OrderMatcher::instance().set_sl_tp(pid, order.symbol, res.order.id, order.stop_loss, order.take_profit);
+        ExitPlans::instance().add_paper(pid, res.order.id, order.stop_loss, order.take_profit, order.trail);
     // The order is audited by the paper engine (Order accepted / filled / rejected).
     LOG_DEBUG(eqpp_kTag, QString("Simulated %1 %2 x%3 (%4): %5")
                              .arg(req.side, order.symbol)
@@ -567,6 +591,7 @@ void EquityTradingScreen::sync_public_paper_tracking() {
     try {
         ccy = pt_get_portfolio(pid).currency;
     } catch (...) {
+        LOG_WARN(eqpp_kTag, "No currency for the public paper portfolio " + pid);
     }
     // Broker paper positions are stored with broker symbols: map them through their
     // exchange, the same way the public feed does for the watchlist.
@@ -728,8 +753,9 @@ void EquityTradingScreen::apply_selected_instrument_ui() {
     order_entry_->set_exchange(canonical_mode() ? inst.venue : selected_exchange_);
     order_entry_->set_symbol_display(display_of(selected_symbol_));
     if (canonical_mode()) {
-        const auto tm = eq_trading_meta(inst);
+        const auto tm = eqpp_meta(inst, detail.price);
         order_entry_->set_instrument_meta(ccy, detail.price_digits, tm.lot_size, tm.lot_known);
+        order_entry_->set_simulated_costs(eqpp_cost_venue(inst, detail.price));
     }
     order_entry_->set_trade_block(
         broker_block_reason(selected_symbol_).isEmpty()
@@ -758,8 +784,10 @@ void EquityTradingScreen::apply_quote_detail(const QString& symbol) {
         }
         order_entry_->set_price_source(true, q.exchange_delay_min, q.market_time > 0 ? q.market_time * 1000 : 0, tz,
                                        kPtDelayedQuoteMaxAgeMs);
-        const auto tm = eq_trading_meta(instrument_of(symbol));
+        const auto inst = instrument_of(symbol);
+        const auto tm = eqpp_meta(inst, q.price);
         order_entry_->set_instrument_meta(q.currency, q.price_digits, tm.lot_size, tm.lot_known);
+        order_entry_->set_simulated_costs(eqpp_cost_venue(inst, q.price));
     }
 }
 
@@ -866,9 +894,19 @@ void EquityTradingScreen::update_status_bar() {
                                   .arg(total));
     } else {
         const QString broker = feed_state_.broker_name.isEmpty() ? tr("broker") : feed_state_.broker_name;
-        status_bar_->set_item(QStringLiteral("source"), tr("\xE2\x97\x8F %1 \xC2\xB7 LIVE FEED").arg(broker.toUpper()),
-                              SB::Tone::Ok);
-        status_bar_->set_tooltip(QStringLiteral("source"), tr("Prices and depth from the %1 live feed").arg(broker));
+        const auto* stream = DataStreamManager::instance().stream_for(focused_account_id_);
+        const bool live_feed = stream && stream->live_feed_connected();
+        const QString down = stream ? stream->live_feed_problem() : QString();
+        status_bar_->set_item(
+            QStringLiteral("source"),
+            (live_feed ? tr("\xE2\x97\x8F %1 \xC2\xB7 LIVE FEED") : tr("\xE2\x97\x8F %1 \xC2\xB7 EVERY FEW SECONDS"))
+                .arg(broker.toUpper()),
+            down.isEmpty() ? SB::Tone::Ok : SB::Tone::Warn);
+        status_bar_->set_tooltip(
+            QStringLiteral("source"),
+            live_feed        ? tr("Prices and depth from the %1 live feed").arg(broker)
+            : down.isEmpty() ? tr("%1 has no live feed: prices are fetched every 3 to 10 seconds.").arg(broker)
+                             : tr("%1\n\nUntil it is back, prices are fetched every 3 to 10 seconds.").arg(down));
         status_bar_->set_item_visible(QStringLiteral("fresh"), false);
     }
     // ── Account + currency (PAPER / LIVE in words and the state tone) ──
@@ -1023,7 +1061,7 @@ void EquityTradingScreen::on_watchlist_alert(const QString& symbol) {
     a.kind = kind->currentData().toString();
     a.threshold = level->value();
     a.enabled = true;
-    const auto r = fincept::WatchlistRepository::instance().save_alert(a);
+    const auto r = fincept::services::WatchlistAlertService::instance().save(a);
     order_entry_->show_status_message(r.is_ok() ? tr("Alert saved for %1").arg(display_of(symbol))
                                                 : tr("Could not save the alert"),
                                       r.is_ok());

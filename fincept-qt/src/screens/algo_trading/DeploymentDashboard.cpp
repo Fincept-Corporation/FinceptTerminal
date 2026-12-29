@@ -2,10 +2,12 @@
 #include "screens/algo_trading/DeploymentDashboard.h"
 
 #include "algo_engine/AlgoEngine.h"
-#include "algo_engine/AlgoMarket.h"
 #include "algo_engine/RiskLimits.h"
 #include "core/agent/AgentRiskMarkers.h"
+#include "core/instrument/VenueSymbols.h"
 #include "core/logging/Logger.h"
+#include "screens/algo_trading/AlgoDeployDialog.h"
+#include "screens/algo_trading/DeploymentCheckPanel.h"
 #include "screens/algo_trading/DeploymentLogDialog.h"
 #include "screens/algo_trading/DeploymentsView.h"
 #include "services/algo_trading/AlgoTradingService.h"
@@ -32,6 +34,7 @@
 
 #include <cmath>
 #include <iterator>
+#include <limits>
 
 namespace {
 
@@ -101,6 +104,7 @@ DeploymentDashboard::DeploymentDashboard(QWidget* parent) : QWidget(parent) {
     remove_btn->setProperty("fincept_agent_risk", "delete");
     // PAUSE carries no marker; RESUME (paused) is `order` — dd_mark_pause_toggle().
     dd_mark_pause_toggle(view_->pause_button(), false);
+    view_->resume_button()->setProperty("fincept_agent_risk", "order");
 
     connect(view_, &DeploymentsView::refresh_requested, this, [this]() {
         algo_ns::AlgoEngine::instance().list_deployments();
@@ -111,9 +115,11 @@ DeploymentDashboard::DeploymentDashboard(QWidget* parent) : QWidget(parent) {
     connect(view_, &DeploymentsView::selection_changed, this, &DeploymentDashboard::on_selection);
     connect(view_, &DeploymentsView::log_requested, this, &DeploymentDashboard::open_log);
     connect(view_, &DeploymentsView::pause_toggle_requested, this, &DeploymentDashboard::toggle_pause);
+    connect(view_, &DeploymentsView::resume_requested, this, &DeploymentDashboard::request_resume);
     connect(view_, &DeploymentsView::stop_requested, this, &DeploymentDashboard::request_stop);
     connect(view_, &DeploymentsView::remove_requested, this, &DeploymentDashboard::request_remove);
     connect(view_, &DeploymentsView::stop_all_requested, this, &DeploymentDashboard::request_stop_all);
+    connect(view_, &DeploymentsView::deploy_again_requested, this, &DeploymentDashboard::deploy_again);
     connect(view_, &DeploymentsView::open_strategies_requested, this, &DeploymentDashboard::open_strategies_requested);
     connect(view_, &DeploymentsView::open_builder_requested, this, &DeploymentDashboard::open_builder_requested);
 
@@ -142,16 +148,28 @@ void DeploymentDashboard::connect_service() {
         LOG_INFO("AlgoTrading", QString("Deployment stopped: %1").arg(id));
         algo_ns::AlgoEngine::instance().list_deployments();
     });
-    // Pause / resume are in-process states (the DB row stays 'running').
+    // The runners' own word. In the database a paused deployment is 'running' and one that waits
+    // for the outcome of its last order is 'stopped' already.
     connect(&engine, &algo_ns::AlgoEngine::deployment_state_changed, this,
             [this](const QString& id, const QString& status) {
                 if (status == QLatin1String("paused"))
                     paused_.insert(id);
                 else
                     paused_.remove(id);
+                if (status == QLatin1String("stopping"))
+                    settling_.insert(id);
+                else
+                    settling_.remove(id);
                 pause_pending_.remove(id);
+                heard_.insert(id, QDateTime::currentMSecsSinceEpoch());
                 push_rows();
             });
+    // What the runners reported before this screen existed.
+    const auto snapshots = engine.live_snapshots();
+    for (auto it = snapshots.cbegin(); it != snapshots.cend(); ++it) {
+        live_.insert(it.key(), it.value());
+        heard_.insert(it.key(), QDateTime::currentMSecsSinceEpoch());
+    }
     connect(&engine, &algo_ns::AlgoEngine::error_occurred, this, &DeploymentDashboard::on_error);
     connect(&AlgoTradingService::instance(), &AlgoTradingService::error_occurred, this, &DeploymentDashboard::on_error);
 
@@ -256,10 +274,11 @@ void DeploymentDashboard::push_rows() {
         r.side = d.entry_side.isEmpty() ? QStringLiteral("BUY") : d.entry_side;
         r.status = d.status;
         r.currency = currency_for(d);
-        const bool active = d.status == QLatin1String("running") || d.status == QLatin1String("starting");
-        r.paused = active && paused_.contains(d.id);
+        r.paused = r.active() && paused_.contains(d.id);
         r.pause_pending = pause_pending_.contains(d.id);
         r.stop_pending = stop_pending_.contains(d.id);
+        r.settling = settling_.contains(d.id);
+        r.heard_ms = heard_.value(d.id);
         // Figures: the live snapshot is fresher than the DB poll.
         r.ltp = d.current_price;
         r.net_pnl = d.total_pnl + d.unrealized_pnl;
@@ -291,6 +310,9 @@ void DeploymentDashboard::push_rows() {
             r.pos_entry = m.current_position_entry;
             r.risk_halted = m.risk_halted;
             r.halt_reason = m.halt_reason;
+            r.hold = snap.hold;
+            r.hold_reason = snap.hold_reason;
+            r.resume_unblocks = snap.resume_unblocks;
             r.last_update_ms = snap.last_update_ms;
             r.last_signal_ms = m.last_signal_time;
         }
@@ -300,6 +322,9 @@ void DeploymentDashboard::push_rows() {
         r.broker_id = d.broker_id;
         r.broker_connected = !d.broker_account_id.isEmpty() &&
                              accts.connection_state(d.broker_account_id) == fincept::trading::ConnectionState::Connected;
+        r.public_prices = fincept::trading::is_builtin_paper_account(d.broker_account_id);
+        // Option baskets are always booked in one.
+        r.paper_account = !d.is_live() && (!d.paper_portfolio_id.isEmpty() || d.symbol.isEmpty());
         r.quantity = d.quantity;
         r.max_order_value = d.max_order_value;
         r.max_daily_loss = d.max_daily_loss;
@@ -328,7 +353,7 @@ void DeploymentDashboard::update_summary(const QVector<AlgoDeployment>& deployme
     double wins = 0;
     for (const auto& d0 : deployments) {
         AlgoDeployment d = d0;
-        int today_trades = 0;
+        int filled_today = 0;
         if (live_.contains(d.id)) { // fresher than the DB poll
             const auto& m = live_.value(d.id).metrics;
             d.total_pnl = m.total_pnl;
@@ -339,14 +364,14 @@ void DeploymentDashboard::update_summary(const QVector<AlgoDeployment>& deployme
             d.risk_halted = m.risk_halted;
             d.daily_pnl = m.daily_pnl;
             d.position_qty = m.current_position_qty;
-            today_trades = m.trades_today;
+            filled_today = m.orders_today;
         }
         const bool running = (d.status == "running" || d.status == "starting");
         if (running) {
             ++active;
             if (d.is_live())
                 ++active_live;
-            orders_today += today_trades;
+            orders_today += filled_today;
         }
         if (d.risk_halted && running)
             ++halted;
@@ -527,18 +552,64 @@ void DeploymentDashboard::load_history(const QString& id) {
     if (id.isEmpty())
         return;
     const int seq = ++history_seq_;
+    const auto* deployment = find(id);
+    const QString strategy_id = deployment ? deployment->strategy_id : QString();
     QPointer<DeploymentDashboard> self = this;
-    (void)QtConcurrent::run([self, id, seq]() {
-        const auto trades = monitor_store::trades(id, 500);
-        const auto events = monitor_store::events(id, 500);
+    (void)QtConcurrent::run([self, id, seq, strategy_id]() {
+        const auto trades = monitor_store::trades(id, DeploymentsView::kHistoryLimit);
+        const auto events = monitor_store::events(id, DeploymentsView::kHistoryLimit);
+        const QJsonObject backtest = monitor_store::last_backtest(strategy_id);
         QMetaObject::invokeMethod(
             qApp,
-            [self, id, seq, trades, events]() {
-                if (self && seq == self->history_seq_ && id == self->history_for_)
-                    self->view_->set_history(id, trades, events, false);
+            [self, id, seq, trades, events, backtest]() {
+                if (!self || seq != self->history_seq_ || id != self->history_for_)
+                    return;
+                self->view_->set_history(id, trades, events, false);
+                self->push_check(id, trades, backtest);
             },
             Qt::QueuedConnection);
     });
+}
+
+void DeploymentDashboard::push_check(const QString& id, const QVector<fincept::services::algo::AlgoTradeRow>& fills,
+                                     const QJsonObject& backtest) {
+    const auto* d = find(id);
+    if (!d)
+        return;
+    constexpr double unknown = std::numeric_limits<double>::quiet_NaN();
+    constexpr double day_ms = 86'400'000.0;
+    const auto market = [](const QString& symbol, const QString& timeframe) {
+        return QStringLiteral("%1 %2").arg(core::instrument::display_symbol(symbol), timeframe);
+    };
+    DeploymentCheckData c;
+    c.input.fills = fills;
+    c.input.flat = d->position_qty == 0;
+    c.input.paper = d->mode != QLatin1String("live");
+    c.input.assumed_slippage = d->cost_model.value(QStringLiteral("slippage_bps")).toDouble(unknown);
+    c.input.same_instrument = d->instrument_type.isEmpty() || d->instrument_type == QLatin1String("equity");
+    c.runs_on = market(d->symbol.isEmpty() ? d->underlying : d->symbol, d->timeframe);
+    // When there are more fills than were read, the time counts from the oldest of them.
+    const bool all = fills.size() < DeploymentsView::kHistoryLimit;
+    const qint64 from = all ? dash_started_ms(d->created_at) : fills.last().t_ms;
+    const bool running = d->status == QLatin1String("running") || d->status == QLatin1String("starting");
+    const qint64 until = running ? QDateTime::currentMSecsSinceEpoch() : dash_started_ms(d->updated_at);
+    if (from > 0 && until > from)
+        c.input.days = static_cast<double>(until - from) / day_ms;
+    if (!backtest.isEmpty()) {
+        auto& b = c.input.backtest;
+        b.trades = backtest.value(QStringLiteral("total_trades")).toInt();
+        b.wins =
+            static_cast<int>(std::lround(backtest.value(QStringLiteral("win_rate")).toDouble() / 100.0 * b.trades));
+        b.average = backtest.value(QStringLiteral("trade_avg_pct")).toDouble(unknown);
+        b.sd = backtest.value(QStringLiteral("trade_sd_pct")).toDouble(unknown);
+        c.tested_from = static_cast<qint64>(backtest.value(QStringLiteral("start_time")).toDouble());
+        c.tested_to = static_cast<qint64>(backtest.value(QStringLiteral("end_time")).toDouble());
+        if (c.tested_from > 0 && c.tested_to > c.tested_from)
+            b.days = static_cast<double>(c.tested_to - c.tested_from) / day_ms;
+        c.tested_on = market(backtest.value(QStringLiteral("symbol")).toString(),
+                             backtest.value(QStringLiteral("timeframe")).toString());
+    }
+    view_->set_check(id, c);
 }
 
 void DeploymentDashboard::push_conditions(const QString& id) {
@@ -560,6 +631,9 @@ void DeploymentDashboard::push_conditions(const QString& id) {
             r.computed = c.computed;
             r.target = c.target;
             r.met = c.met;
+            r.negated = c.negated;
+            r.unknown = c.unknown;
+            r.why = c.why;
             r.executed = c.section == QLatin1String("entry") && in_position;
             rows.append(r);
         }
@@ -581,12 +655,21 @@ void DeploymentDashboard::on_deployments_loaded(QVector<AlgoDeployment> deployme
     for (const auto& d : deployments)
         new_ids << d.id;
     // A confirmed STOP is done once the engine reports the row as no longer running.
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
     for (const auto& d : deployments) {
         const bool active = d.status == QLatin1String("running") || d.status == QLatin1String("starting");
         if (!active) {
             stop_pending_.remove(d.id);
             paused_.remove(d.id);
             pause_pending_.remove(d.id);
+            heard_.remove(d.id);
+        } else {
+            // Later changes come as signals; an older list must not undo them.
+            if (d.paused && !old_ids.contains(d.id))
+                paused_.insert(d.id);
+            // From here on its runner has to be heard. A row without one is not running.
+            if (!heard_.contains(d.id))
+                heard_.insert(d.id, now);
         }
     }
     for (auto it = stop_pending_.begin(); it != stop_pending_.end();)
@@ -605,6 +688,7 @@ void DeploymentDashboard::on_deployments_loaded(QVector<AlgoDeployment> deployme
 
 void DeploymentDashboard::on_live_update(const QString& deployment_id, const fincept::algo::AlgoLiveSnapshot& snap) {
     live_.insert(deployment_id, snap);
+    heard_.insert(deployment_id, QDateTime::currentMSecsSinceEpoch());
     if (!snap.note.isEmpty()) {
         QStringList& lines = activity_[deployment_id];
         lines.prepend(QStringLiteral("%1  %2").arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss")), snap.note));
@@ -649,12 +733,54 @@ void DeploymentDashboard::toggle_pause(const QString& dep_id) {
     push_rows();
 }
 
+void DeploymentDashboard::request_resume(const QString& dep_id) {
+    const AlgoDeployment* d = find(dep_id);
+    const DeploymentsViewRow* row = view_->row(dep_id);
+    if (!d || !row || !row->can_resume_trading() || pause_pending_.contains(dep_id))
+        return;
+    QStringList why;
+    if (row->resume_unblocks)
+        why << row->hold_reason;
+    if (row->risk_halted)
+        why << (row->halt_reason == QLatin1String("max_drawdown_limit")
+                    ? tr("It was halted by its maximum drawdown. The drawdown is counted from here again.")
+                    : tr("It was halted by its daily loss limit. It may lose that much again today."));
+    QMessageBox box(
+        d->is_live() ? QMessageBox::Warning : QMessageBox::Question, tr("Resume deployment"),
+        tr("Let \"%1\" on %2 trade again?").arg(d->strategy_name, d->symbol.isEmpty() ? d->underlying : d->symbol) +
+            QStringLiteral("\n\n") + why.join(QStringLiteral("\n\n")),
+        QMessageBox::Yes | QMessageBox::Cancel, this);
+    box.setDefaultButton(QMessageBox::Cancel);
+    if (QAbstractButton* yes = box.button(QMessageBox::Yes))
+        yes->setProperty("fincept_agent_risk", "order"); // as RESUME
+    if (box.exec() != QMessageBox::Yes)
+        return;
+    algo_ns::AlgoEngine::instance().resume_deployment(dep_id);
+    pause_pending_.insert(dep_id); // cleared by deployment_state_changed
+    push_rows();
+}
+
 void DeploymentDashboard::request_stop(const QString& dep_id) {
     const AlgoDeployment* found = find(dep_id);
     if (!found || stop_pending_.contains(dep_id))
         return; // gone, or a stop is already on its way
     const AlgoDeployment d = *found;
     const bool live = d.is_live();
+    if (d.status != QLatin1String("running") && d.status != QLatin1String("starting")) {
+        // It failed. Nothing runs, but the next start of the terminal would try it again.
+        QMessageBox box(QMessageBox::Question, tr("Stop deployment"),
+                        tr("\"%1\" is not running now, but it is started again with the terminal. Stop it for good?")
+                                .arg(d.strategy_name) +
+                            (d.position_qty != 0 && live
+                                 ? QStringLiteral("\n\n") + tr("Its open position stays at the broker: close it "
+                                                               "there.")
+                                 : QString()),
+                        QMessageBox::Yes | QMessageBox::Cancel, this);
+        box.setDefaultButton(QMessageBox::Cancel);
+        if (box.exec() == QMessageBox::Yes)
+            algo_ns::AlgoEngine::instance().stop_deployment(dep_id);
+        return;
+    }
     const auto limits = algo_ns::DeploymentRiskLimits::from_json(d.risk_limits);
     const bool has_pos = has_position(dep_id);
 
@@ -718,6 +844,10 @@ void DeploymentDashboard::request_remove(const QString& dep_id) {
                            "broker.")
                       : tr("It still records an open position of %1. Removing it does not close that position."))
                     .arg(fmt::quantity(position_qty));
+    if (settling_.contains(dep_id))
+        text +=
+            QStringLiteral("\n\n") + tr("The outcome of its last order is not known yet. The record goes once it is, "
+                                        "or after a few minutes.");
     auto* box = new QMessageBox(QMessageBox::Warning, tr("Remove deployment"), text, QMessageBox::NoButton, this);
     box->setAttribute(Qt::WA_DeleteOnClose);
     auto* confirm = box->addButton(tr("Remove deployment"), QMessageBox::DestructiveRole);
@@ -766,6 +896,31 @@ void DeploymentDashboard::request_stop_all() {
     push_rows();
     algo_ns::AlgoEngine::instance().stop_all();
     LOG_INFO("AlgoTrading", "Stop all deployments requested");
+}
+
+void DeploymentDashboard::deploy_again(const QString& dep_id) {
+    const AlgoDeployment* found = find(dep_id);
+    if (!found)
+        return;
+    const AlgoDeployment earlier = *found; // the list may be reloaded while the dialog is open
+    auto strategy = algo_ns::AlgoEngine::instance().strategy_of(earlier.id, earlier.strategy_id);
+    if (strategy.id.isEmpty()) {
+        QMessageBox::warning(this, tr("Deploy"), tr("The rules of this deployment are not stored any more."));
+        return;
+    }
+    strategy.last_backtest = monitor_store::last_backtest(strategy.id);
+    AlgoDeployDialog dialog(strategy, this);
+    if (strategy.instrument_type != QLatin1String("equity")) {
+        const auto legs = algo_ns::fno::fno_legs_from_json(strategy.legs);
+        dialog.set_fno_context(
+            strategy.instrument_type, earlier.underlying,
+            legs.isEmpty() ? QString()
+                           : (legs.first().expiry_mode + QLatin1Char(' ') + legs.first().expiry_value).trimmed(),
+            legs);
+    }
+    dialog.set_terms_of(earlier);
+    if (dialog.exec() == QDialog::Accepted)
+        AlgoDeployDialog::start_deployments(this, dialog.deployments(), strategy);
 }
 
 void DeploymentDashboard::open_log(const QString& deployment_id) {

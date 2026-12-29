@@ -333,12 +333,15 @@ QWidget* DerivativesScreen::ensure_page(int index) {
                             emit ctx_->book_add_requested(p);
                         });
                 connect(curves_, &DerivCurvesPage::add_future_to_book, this,
-                        [this](const QString& contract, const QString& root, double price) {
+                        [this](const QString& contract, const QString& root, double price, double contract_size,
+                               const QString& currency) {
                             bk::BookPosition p;
                             p.kind = QStringLiteral("future");
                             p.underlying = root;
-                            const double size = ds_contract_size(root);
+                            const double size = contract_size > 0 ? contract_size : ds_contract_size(root);
                             p.multiplier = size > 0 ? size : 1.0;
+                            if (!currency.isEmpty())
+                                p.currency = currency;
                             p.entry_date = QDate::currentDate();
                             bk::BookLeg l;
                             l.type = bk::LegType::Future;
@@ -547,7 +550,10 @@ bool DerivativesScreen::open_section(const QString& section, const QString& focu
         return false;
     int instrument = -1;
     if (sep >= 0) {
-        if (page != kPricer || (instrument = ds_pricer_instrument(sub)) < 0)
+        if (page != kPricer)
+            return false;
+        instrument = ds_pricer_instrument(sub);
+        if (instrument < 0)
             return false;
     }
     show_page(page);

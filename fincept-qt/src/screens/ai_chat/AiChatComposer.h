@@ -81,9 +81,9 @@ class AicComposer : public QFrame {
     void attach_file_requested();
     /// Files dropped or pasted (absolute paths).
     void files_dropped(const QStringList& paths);
-    /// A dropped / pasted image or image file: refused (text-only chat) — the host says so.
-    void image_rejected(const QString& name);
-    /// "@" mention: a resolved symbol, or a portfolio / watchlist reference.
+    /// A picture from the clipboard (a screenshot).
+    void picture_pasted(const QImage& picture);
+    /// "@" mention or ATTACH: a resolved symbol, a portfolio, a watchlist or an open screen.
     void context_attach_requested(const fincept::screens::aichat::Attachment& item);
     /// × on a chip.
     void chip_removed(const fincept::screens::aichat::Attachment& item);
@@ -118,6 +118,7 @@ class AicComposer : public QFrame {
     void update_send_button();
     void open_prompt_menu();
     void open_mention_menu();
+    void open_attach_menu();
 
     // ── private (AiChatComposer.cpp) ─────────────────────────────────────────
     bool stopping_ = false;

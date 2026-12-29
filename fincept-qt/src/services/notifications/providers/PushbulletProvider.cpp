@@ -18,9 +18,9 @@ void PushbulletProvider::save_fields(SettingsRepository& r, const QString& cat) 
     r.set(cat + ".channel_tag", channel_tag_, cat);
 }
 
-void PushbulletProvider::send(const NotificationRequest& req, std::function<void(bool, QString)> cb) {
+void PushbulletProvider::send(const NotificationRequest& req, DeliveryCallback cb) {
     if (!is_configured()) {
-        cb(false, "Not configured");
+        cb(not_configured());
         return;
     }
 
@@ -32,6 +32,8 @@ void PushbulletProvider::send(const NotificationRequest& req, std::function<void
     body["body"] = req.message;
     if (!channel_tag_.isEmpty())
         body["channel_tag"] = channel_tag_;
+    // A second push with the same guid returns the first one instead of a duplicate.
+    body["guid"] = req.dedup_key;
 
     // A push object on success; {"error":{"message":…}} is a failure.
     DeliveryRequest request;

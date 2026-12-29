@@ -5,6 +5,7 @@
 #include "core/events/EventBus.h"
 #include "datahub/DataHub.h"
 #include "trading/BrokerRegistry.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/formatting/FormatWidgets.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
@@ -66,11 +67,7 @@ QDateTime auto_runs_parse_utc(const QString& text) {
 }
 
 QString auto_runs_format_time(const QDateTime& local) {
-    if (!local.isValid())
-        return QStringLiteral("--");
-    if (local.date() == QDate::currentDate())
-        return local.toString(QStringLiteral("HH:mm:ss"));
-    return local.toString(QStringLiteral("yyyy-MM-dd HH:mm"));
+    return local.isValid() ? ui::formatting::when(local, true) : QStringLiteral("--");
 }
 
 // Deployment P&L is in the broker's own currency; no broker → the display currency.
@@ -419,7 +416,8 @@ void AutomationRunsWidget::render() {
                 tip << r.note;
         }
         if (r.last_run.isValid())
-            tip << tr("Last activity: %1").arg(r.last_run.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")));
+            tip << tr("Last activity: %1")
+                       .arg(ui::formatting::date_time(r.last_run, ui::formatting::DateStyle::Medium, true));
         tip << (algo ? open_algo : open_workflow);
         const QString tooltip = tip.join(QLatin1Char('\n'));
 

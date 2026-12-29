@@ -1,6 +1,7 @@
 #include "screens/news/NewsScreen.h"
 
 #include "core/events/EventBus.h"
+#include "core/i18n/CatalogTexts.h"
 #include "core/instrument/VenueSymbols.h"
 #include "core/keys/KeyConfigManager.h"
 #include "core/logging/Logger.h"
@@ -21,9 +22,11 @@
 #include "services/news/NewsCorrelationService.h"
 #include "services/news/NewsFeedParse.h"
 #include "services/news/NewsNlpService.h"
+#include "services/news/NewsRuleService.h"
 #include "services/news/NewsSymbolDirectory.h"
 #include "services/notifications/NotificationService.h"
 #include "services/portfolio/PortfolioService.h"
+#include "services/sectors/SectorResolver.h"
 #include "storage/repositories/NewsArticleRepository.h"
 #include "storage/repositories/SettingsRepository.h"
 #include "ui/formatting/DateFormat.h"
@@ -114,22 +117,6 @@ static const QHash<QString, QString>& news_category_codes() {
         {"NRG", "ENERGY"},  {"CRPT", "CRYPTO"},   {"GEO", "GEOPOLITICS"}, {"DEF", "DEFENSE"},
     };
     return codes;
-}
-
-/// Region filter value -> the feed regions it covers.
-static bool news_region_matches(const QString& filter, const QString& region) {
-    if (filter.isEmpty() || filter == QLatin1String("ALL"))
-        return true;
-    QString r = region.toUpper();
-    if (r == QLatin1String("ME")) // older user feeds
-        r = QStringLiteral("MENA");
-    if (filter == QLatin1String("EUROPE"))
-        return r == QLatin1String("EU") || r == QLatin1String("UK");
-    if (filter == QLatin1String("ASIA-PAC"))
-        return r == QLatin1String("ASIA") || r == QLatin1String("CHINA") || r == QLatin1String("JAPAN") ||
-               r == QLatin1String("KOREA") || r == QLatin1String("INDIA") || r == QLatin1String("SEA") ||
-               r == QLatin1String("ANZ");
-    return r == filter;
 }
 
 /// The market-data key of a linked / dropped symbol, in the Yahoo form the tagger
@@ -603,6 +590,12 @@ void NewsScreen::connect_signals() {
     connect(&services::NewsService::instance(), &services::NewsService::feed_health_changed, this,
             &NewsScreen::update_feed_health_badge);
 
+    // Monitors edited here or brought by the cloud sync.
+    connect(&services::NewsMonitorService::instance(), &services::NewsMonitorService::monitors_changed, this, [this]() {
+        if (visible_)
+            update_monitors();
+    });
+
     // Watchlists (for the MY filter) come from the symbol directory.
     connect(&services::NewsSymbolDirectory::instance(), &services::NewsSymbolDirectory::dictionary_changed, this,
             [this]() {
@@ -951,7 +944,7 @@ void NewsScreen::showEvent(QShowEvent* e) {
 
     if (first_show_) {
         first_show_ = false;
-        load_saved_searches();
+        services::NewsRuleService::instance().start(); // normally running since launch
         refresh_volume_baseline(/*force=*/true);
 
         // Seen / saved columns + restore run on a worker (Database hands out a
@@ -1340,6 +1333,7 @@ void NewsScreen::on_article_clicked(const services::NewsArticle& article) {
     }
 
     // Check monitor matches for this article
+    const auto text = services::news_rules::SearchText::of_article(article.headline, article.summary);
     auto monitors = services::NewsMonitorService::instance().get_monitors();
     QVector<QPair<services::NewsMonitor, QStringList>> article_matches;
     for (const auto& monitor : monitors) {
@@ -1347,7 +1341,7 @@ void NewsScreen::on_article_clicked(const services::NewsArticle& article) {
             continue;
         QStringList matched_kws;
         for (const auto& k : monitor.keywords) {
-            if (article.headline.contains(k, Qt::CaseInsensitive) || article.summary.contains(k, Qt::CaseInsensitive))
+            if (services::news_rules::Phrase(k).found_in(text))
                 matched_kws.append(k);
         }
         if (!matched_kws.isEmpty())
@@ -1410,17 +1404,14 @@ void NewsScreen::on_sidebar_article_clicked(const services::NewsArticle& article
 
 void NewsScreen::on_monitor_added(const QString& label, const QStringList& keywords) {
     services::NewsMonitorService::instance().add_monitor(label, keywords);
-    update_monitors();
 }
 
 void NewsScreen::on_monitor_toggled(const QString& id) {
     services::NewsMonitorService::instance().toggle_monitor(id);
-    update_monitors();
 }
 
 void NewsScreen::on_monitor_deleted(const QString& id) {
     services::NewsMonitorService::instance().delete_monitor(id);
-    update_monitors();
 }
 
 void NewsScreen::on_analyze_requested(const QString& url) {
@@ -1559,7 +1550,7 @@ void NewsScreen::update_feed_health_badge() {
         if (h.consecutive_failures == 0)
             ++ok;
         else
-            failing << tr("%1 — %2").arg(names.value(h.feed_id, h.feed_id), h.last_error);
+            failing << tr("%1 — %2").arg(names.value(h.feed_id, h.feed_id), i18n::catalog_text(h.last_error));
     }
     if (known == 0) {
         command_bar_->update_feed_health(0, 0, 0, {});
@@ -1607,9 +1598,10 @@ void NewsScreen::show_feed_health() {
             status = tr("failed %n time(s)", "", h.consecutive_failures);
         else
             status = tr("OK");
-        table->add_row({f.name, f.region, f.lang.toUpper(), status,
+        table->add_row({f.name, services::news_label(f.region), f.lang.toUpper(), status,
                         h.last_ok_at > 0 ? QString::number(h.last_count) : QStringLiteral("—"),
-                        h.last_ok_at > 0 ? fmt::relative(h.last_ok_at) : QStringLiteral("—"), h.last_error});
+                        h.last_ok_at > 0 ? fmt::relative(h.last_ok_at) : QStringLiteral("—"),
+                        i18n::catalog_text(h.last_error)});
         const int row = table->rowCount() - 1;
         if (health.contains(f.id))
             table->set_cell_color(row, 3, h.consecutive_failures == 0 ? ui::colors::SUCCESS() : ui::colors::DANGER());
@@ -1639,10 +1631,7 @@ void NewsScreen::fold_into_stored() {
     namespace nf = services::news_feed;
     stored_articles_ = nf::merge_sorted_unique(all_articles_, stored_articles_);
     const qint64 cutoff = QDateTime::currentSecsSinceEpoch() - kStoredWindowSec;
-    // Canonical order is newest first: everything after the first too-old row goes.
-    const auto first_old = std::find_if(stored_articles_.cbegin(), stored_articles_.cend(),
-                                        [cutoff](const services::NewsArticle& a) { return a.sort_ts < cutoff; });
-    stored_articles_.resize(std::distance(stored_articles_.cbegin(), first_old));
+    stored_articles_.removeIf([cutoff](const services::NewsArticle& a) { return a.sort_ts < cutoff; });
     all_articles_.clear();
 }
 
@@ -1837,6 +1826,7 @@ void NewsScreen::apply_filters_async() {
         const int64_t cutoff = now_s - window_sec;
 
         const NewsSymbolMatcher my_matcher(my_symbols);
+        const QStringList variant_categories = services::news_rules::coverage_categories(variant);
 
         // Pass 1: every filter except the timeline window (the analytics show
         // the whole range, with the window highlighted by the zoom).
@@ -1859,22 +1849,12 @@ void NewsScreen::apply_filters_async() {
                 ++rejected_lang;
                 continue;
             }
-            if (!news_region_matches(region_filter, a.region)) {
+            if (!services::news_rules::region_matches(region_filter, a.region)) {
                 ++rejected_region;
                 continue;
             }
             // Variant filter
-            if (variant == "FINANCE" && a.category != "MARKETS" && a.category != "EARNINGS" &&
-                a.category != "ECONOMIC" && a.category != "REGULATORY") {
-                ++rejected_variant;
-                continue;
-            }
-            if (variant == "CRYPTO" && a.category != "CRYPTO" && a.category != "TECH") {
-                ++rejected_variant;
-                continue;
-            }
-            if (variant == "MACRO" && a.category != "ECONOMIC" && a.category != "REGULATORY" &&
-                a.category != "GEOPOLITICS" && a.category != "ENERGY") {
+            if (!variant_categories.isEmpty() && !variant_categories.contains(a.category)) {
                 ++rejected_variant;
                 continue;
             }
@@ -1955,16 +1935,24 @@ void NewsScreen::apply_filters_async() {
             snap.bucket = na::bucket_seconds_for_span(window_sec);
             QVector<na::Sample> samples;
             samples.reserve(in_range.size());
-            QVector<na::TrendInput> ticker_in;
+            QVector<na::TrendInput> ticker_in, mention_in;
             QVector<na::TrendInput> cat_in;
             QVector<na::TrendInput> region_in;
             for (const auto& a : std::as_const(in_range)) {
                 const int tone = a.sentiment == services::Sentiment::BULLISH   ? 1
                                  : a.sentiment == services::Sentiment::BEARISH ? -1
                                                                                : 0;
-                samples.append({a.sort_ts, a.sentiment_score, a.sentiment_scored, a.sentiment_scored ? tone : 0});
-                if (!a.tickers.isEmpty())
-                    ticker_in.append({a.sort_ts, a.tickers, a.sentiment_score, a.sentiment_scored});
+                // An undated article's time is only when it was first seen: it counts in the range,
+                // but it says nothing about when in it.
+                if (a.undated)
+                    ++snap.undated;
+                else
+                    samples.append({a.sort_ts, a.sentiment_score, a.sentiment_scored, a.sentiment_scored ? tone : 0});
+                if (!a.tickers.isEmpty()) {
+                    mention_in.append({a.sort_ts, a.tickers, a.sentiment_score, a.sentiment_scored});
+                    if (!a.undated)
+                        ticker_in.append(mention_in.last());
+                }
                 cat_in.append({a.sort_ts, {a.category}, a.sentiment_score, a.sentiment_scored});
                 region_in.append({a.sort_ts, {a.region}, a.sentiment_score, a.sentiment_scored});
                 ++snap.total;
@@ -1974,21 +1962,24 @@ void NewsScreen::apply_filters_async() {
             snap.series = na::bucketize(samples, cutoff, now_s, snap.bucket);
             // Tickers: the second half of the range against the first half.
             snap.tickers = na::trending(ticker_in, now_s, window_sec / 2, 15, 2);
+            // Every ticker over the whole range, for the sectors.
+            snap.mentioned = na::trending(mention_in, now_s, window_sec, 0, 1);
             // Categories / regions: the whole range (current = count over the range).
             snap.categories = na::trending(cat_in, now_s, window_sec, 30, 1);
             snap.regions = na::trending(region_in, now_s, window_sec, 30, 1);
             if (symbol_mode && !out->symbol_fallback) {
                 snap.symbol = chart_symbol;
                 for (const auto& a : std::as_const(in_range))
-                    snap.symbol_news.append({a.sort_ts, a.headline,
-                                             a.sentiment_scored ? a.sentiment_score
-                                                                : std::numeric_limits<double>::quiet_NaN()});
+                    if (!a.undated)
+                        snap.symbol_news.append(
+                            {a.sort_ts, a.headline,
+                             a.sentiment_scored ? a.sentiment_score : std::numeric_limits<double>::quiet_NaN(),
+                             a.event_type});
             }
-            for (const auto& r : std::as_const(snap.tickers)) {
-                out->top_symbols.append(r.key);
-                if (out->top_symbols.size() >= 20)
-                    break;
-            }
+            for (const auto* rows : {&snap.tickers, &snap.mentioned})
+                for (const auto& r : *rows)
+                    if (out->top_symbols.size() < 20 && !out->top_symbols.contains(r.key))
+                        out->top_symbols.append(r.key);
         }
 
         // Pass 2: the timeline window.
@@ -2081,7 +2072,8 @@ void NewsScreen::apply_filters_async() {
                 ++m.bullish;
             else if (a.sentiment == services::Sentiment::BEARISH)
                 ++m.bearish;
-            m.latest_ts = std::max<int64_t>(m.latest_ts, a.sort_ts);
+            if (!a.undated)
+                m.latest_ts = std::max<int64_t>(m.latest_ts, a.sort_ts);
         };
         auto finish = [](QHash<QString, NewsTickerMention>& by_sym, int min_count, int max_rows) {
             QVector<NewsTickerMention> res;
@@ -2222,7 +2214,8 @@ void NewsScreen::update_ui_from_filtered(const std::shared_ptr<const NewsFilterR
             QStringList failing;
             for (const auto& h : services::NewsService::instance().feed_health())
                 if (h.consecutive_failures > 0)
-                    failing << QStringLiteral("%1: %2").arg(h.name.isEmpty() ? h.feed_id : h.name, h.last_error);
+                    failing << QStringLiteral("%1: %2").arg(h.name.isEmpty() ? h.feed_id : h.name,
+                                                            i18n::catalog_text(h.last_error));
             failing.sort();
             QString detail = failing.mid(0, 8).join(QStringLiteral(" · "));
             if (failing.size() > 8)
@@ -2263,6 +2256,11 @@ void NewsScreen::update_ui_from_filtered(const std::shared_ptr<const NewsFilterR
     side_panel_->update_holdings_mentions(with_earnings(result->holding_mentions));
 
     // Analytics
+    // Sectors looked up before, here or for a portfolio; new ones only for the most mentioned.
+    for (const auto& r : std::as_const(result->analytics.mentioned))
+        if (!sectors_.contains(r.key))
+            if (const QString known = services::SectorResolver::instance().known_sector(r.key); !known.isEmpty())
+                sectors_.insert(r.key, known);
     analytics_panel_->set_snapshot(result->analytics);
     analytics_panel_->set_sectors(sectors_);
     analytics_panel_->set_window(window_from_, window_to_);
@@ -2349,17 +2347,17 @@ void NewsScreen::run_enrichment_now() {
     const int gen = enrichment_generation_.fetch_add(1, std::memory_order_relaxed) + 1;
     QPointer<NewsScreen> self = this;
     QHash<QString, qint64> ts_by_id;
-    for (const auto& a : subset)
+    qint64 oldest = now;
+    for (const auto& a : subset) {
+        if (a.undated)
+            continue; // no time to put it in one half of the span or the other
         ts_by_id.insert(a.id, a.sort_ts);
+        oldest = std::min<qint64>(oldest, a.sort_ts);
+    }
     QHash<QString, QPair<double, bool>> tone_by_id;
     for (const auto& a : subset)
         tone_by_id.insert(a.id, {a.sentiment_score, a.sentiment_scored});
-    const qint64 span = std::max<qint64>(3600, now - (subset.isEmpty() ? now : [&subset]() {
-                                                     qint64 lo = subset.first().sort_ts;
-                                                     for (const auto& a : subset)
-                                                         lo = std::min<qint64>(lo, a.sort_ts);
-                                                     return lo;
-                                                 }()));
+    const qint64 span = std::max<qint64>(3600, now - oldest);
 
     // NER + places -> entities / locations sections, feed-row geo marks, the
     // per-article cache the detail panel reads, trending entities, and the
@@ -2386,7 +2384,7 @@ void NewsScreen::run_enrichment_now() {
                 QStringList keys = e.organizations + e.people;
                 for (const auto& c : e.countries)
                     keys << c.first;
-                if (keys.isEmpty())
+                if (keys.isEmpty() || !ts_by_id.contains(e.id))
                     continue;
                 const auto tone = tone_by_id.value(e.id);
                 inputs.append({ts_by_id.value(e.id), keys, tone.first, tone.second});
@@ -2405,10 +2403,10 @@ void NewsScreen::run_enrichment_now() {
             self->maybe_fetch_predictions();
         });
 
-    // Correlation signals — computed in-process (synchronous).
+    // Correlation signals — over the whole list: its first articles may all be from this hour.
     services::NewsCorrelationService::instance().detect_signals(
-        subset, [self](bool ok, QVector<services::CorrelationSignal> sigs) {
-            if (self && ok)
+        filtered_articles_, [self, gen](bool ok, QVector<services::CorrelationSignal> sigs) {
+            if (self && ok && gen == self->enrichment_generation_.load(std::memory_order_relaxed))
                 self->side_panel_->update_signals(sigs);
         });
 }
@@ -2443,39 +2441,6 @@ void NewsScreen::update_monitors() {
     for (auto it = matches.begin(); it != matches.end(); ++it)
         total_alerts += it.value().size();
     command_bar_->update_monitor_summary(monitors.size(), total_alerts);
-
-    // Notifications
-    auto& repo = fincept::SettingsRepository::instance();
-    auto get_bool = [&](const QString& key, bool def) -> bool {
-        auto r = repo.get(key);
-        return r.is_ok() && !r.value().isEmpty() ? (r.value() == "1") : def;
-    };
-    if (get_bool("notifications.news_monitors", true)) {
-        using namespace fincept::notifications;
-        const int64_t notify_now = QDateTime::currentSecsSinceEpoch();
-        for (const auto& monitor : monitors) {
-            if (!monitor.enabled)
-                continue;
-            const auto& articles = matches.value(monitor.id);
-            for (const auto& article : articles) {
-                if (article.undated || notify_now - article.sort_ts > kNewsNotifyMaxAgeSec)
-                    continue; // stale (or of unknown age): already in the feed when we started
-                const QString dedup_key = monitor.id + ":" + article.id;
-                if (notified_monitors_.contains(dedup_key))
-                    continue;
-                if (notified_monitors_.size() > kNewsNotifiedSetCap)
-                    notified_monitors_.clear();
-                notified_monitors_.insert(dedup_key);
-
-                NotificationRequest req;
-                req.title = tr("WATCH \"%1\": %2").arg(monitor.label, article.headline.left(70));
-                req.message = article.summary.isEmpty() ? article.source : article.summary.left(160);
-                req.level = NotifLevel::Warning;
-                req.trigger = NotifTrigger::NewsAlert;
-                NotificationService::instance().send(req);
-            }
-        }
-    }
 }
 
 void NewsScreen::refresh_volume_baseline(bool force) {
@@ -2485,40 +2450,16 @@ void NewsScreen::refresh_volume_baseline(bool force) {
     baseline_loading_ = true;
     QPointer<NewsScreen> self = this;
     (void)QtConcurrent::run([self, now]() {
-        // Observed hours of the last 7 days (an "all" row exists for every hour a
-        // fetch saw), excluding the hour being judged. A category without a row
-        // in an observed hour had no articles then: zero.
-        auto& repo = fincept::NewsAnalyticsRepository::instance();
-        const qint64 hour_now = now - (now % 3600);
-        const qint64 since = hour_now - 7LL * 86400;
-        QSet<qint64> observed;
-        if (auto all = repo.load_volume(since, QStringLiteral("all")); all.is_ok())
-            for (const auto& r : all.value())
-                if (r.hour_ts < hour_now - 3600)
-                    observed.insert(r.hour_ts);
-        QHash<QString, QHash<qint64, int>> per_cat;
-        if (auto cat = repo.load_volume(since, QStringLiteral("cat")); cat.is_ok())
-            for (const auto& r : cat.value())
-                per_cat[r.key][r.hour_ts] = r.count;
-        QHash<QString, na::Baseline> baselines;
-        for (auto it = per_cat.cbegin(); it != per_cat.cend(); ++it) {
-            QVector<int> counts;
-            counts.reserve(observed.size());
-            for (const qint64 h : std::as_const(observed))
-                counts.append(it.value().value(h, 0));
-            baselines.insert(it.key(), na::baseline_of(counts));
-        }
-        const int n = static_cast<int>(observed.size());
+        const auto baselines = services::NewsVolumeBaselines::load(now);
         if (!self)
             return;
         QMetaObject::invokeMethod(
             self,
-            [self, baselines, n, now]() {
+            [self, baselines, now]() {
                 if (!self)
                     return;
                 self->baseline_loading_ = false;
                 self->baselines_ = baselines;
-                self->baseline_observed_hours_ = n;
                 self->baseline_loaded_at_ = now;
                 self->compute_deviations();
             },
@@ -2528,32 +2469,20 @@ void NewsScreen::refresh_volume_baseline(bool force) {
 
 void NewsScreen::compute_deviations() {
     const int64_t now = QDateTime::currentSecsSinceEpoch();
-    const int64_t hour_ago = now - 3600;
 
     // Last-hour volume per category across the WHOLE feed (not the UI filter, so
-    // picking a category does not change the "normal" level).
-    QMap<QString, int> current_counts;
-    for (const auto& a : std::as_const(all_articles_)) {
-        if (a.sort_ts >= hour_ago && !a.undated) // an undated item's time is only when we first saw it
-            current_counts[a.category]++;
-    }
-
-    // Judged against the persisted hourly history (news_volume_hourly), which
-    // survives restarts — the in-memory hourly samples it replaces needed 24
-    // hours of uninterrupted runtime and were lost on every restart.
+    // picking a category does not change the "normal" level), judged against the
+    // persisted hourly history (news_volume_hourly), which survives restarts.
     QVector<QPair<QString, double>> deviations;
     if (!loading_) { // a half-loaded list is not comparable to the baseline
-        for (auto it = current_counts.cbegin(); it != current_counts.cend(); ++it) {
-            const double z = na::zscore(it.value(), baselines_.value(it.key()), kBaselineMinHours, 0.5);
-            if (!std::isnan(z) && z >= 3.0)
-                deviations.append({it.key(), z});
-        }
+        for (const auto& entry : baselines_.z_scores(all_articles_, now))
+            if (entry.second >= 3.0)
+                deviations.append(entry);
     }
-    std::sort(deviations.begin(), deviations.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
     last_deviations_ = deviations;
 
     side_panel_->update_deviations(deviations);
-    side_panel_->update_baseline_status(baseline_observed_hours_, kBaselineMinHours);
+    side_panel_->update_baseline_status(baselines_.observed_hours, services::NewsVolumeBaselines::kMinHours);
     command_bar_->update_deviations(deviations); // intel strip
 
     auto& repo = fincept::SettingsRepository::instance();
@@ -2578,10 +2507,10 @@ void NewsScreen::compute_deviations() {
             notified_deviations_.insert(category);
 
             NotificationRequest req;
-            req.title = tr("DEVIATION: %1 news spike").arg(category);
+            req.title = tr("DEVIATION: %1 news spike").arg(services::news_label(category));
             req.message = tr("Unusual volume detected (z-score: %1). More %2 articles than normal.")
                               .arg(z_score, 0, 'f', 1)
-                              .arg(category);
+                              .arg(services::news_label(category));
             req.level = z_score >= 5.0 ? NotifLevel::Critical : NotifLevel::Warning;
             req.trigger = NotifTrigger::NewsAlert;
             NotificationService::instance().send(req);
@@ -2615,7 +2544,6 @@ void NewsScreen::compute_deviations() {
         }
     }
 
-    check_saved_alerts(deviations);
     refresh_volume_baseline(); // no-op unless the cached baselines are stale
 }
 
@@ -2637,6 +2565,7 @@ void NewsScreen::subscribe_ticker_info(const QStringList& symbols) {
             bool changed = false;
             if (!info.sector.isEmpty() && sectors_.value(sym) != info.sector) {
                 sectors_.insert(sym, info.sector);
+                services::SectorResolver::instance().learn(sym, info.sector, info.industry);
                 changed = true;
             }
             int days = -1;
@@ -2733,33 +2662,17 @@ void NewsScreen::apply_filter_state(const QVariantMap& state) {
     apply_filters_async();
 }
 
-void NewsScreen::load_saved_searches() {
-    QPointer<NewsScreen> self = this;
-    (void)QtConcurrent::run([self]() {
-        auto r = fincept::NewsAnalyticsRepository::instance().list_saved_searches();
-        QVector<fincept::NewsSavedSearchRow> rows;
-        if (r.is_ok())
-            rows = r.value();
-        if (!self)
-            return;
-        QMetaObject::invokeMethod(
-            self,
-            [self, rows]() {
-                if (self)
-                    self->saved_searches_ = rows;
-            },
-            Qt::QueuedConnection);
-    });
-}
-
 void NewsScreen::show_saved_menu() {
     QMenu menu(this);
-    if (saved_searches_.isEmpty()) {
+    const auto saved = services::NewsRuleService::instance().saved_searches();
+    bool any_alert = false;
+    if (saved.isEmpty()) {
         menu.addAction(tr("No saved searches yet"))->setEnabled(false);
     } else {
-        for (const auto& row : std::as_const(saved_searches_)) {
+        for (const auto& row : saved) {
             const QJsonObject alert = QJsonDocument::fromJson(row.alert_json.toUtf8()).object();
             const bool alerting = alert.value("enabled").toBool();
+            any_alert = any_alert || alerting;
             QMenu* sub = menu.addMenu(alerting ? row.name + QStringLiteral("  ") + tr("(alert)") : row.name);
             connect(sub->addAction(tr("Apply")), &QAction::triggered, this, [this, row]() { apply_saved_search(row); });
             connect(sub->addAction(tr("Delete")), &QAction::triggered, this,
@@ -2768,6 +2681,9 @@ void NewsScreen::show_saved_menu() {
         }
     }
     menu.addSeparator();
+    if (any_alert && !services::NewsRuleService::notifications_on())
+        connect(menu.addAction(tr("News alert notifications are off. Turn them on")), &QAction::triggered, this,
+                []() { services::NewsRuleService::turn_notifications_on(); });
     connect(menu.addAction(tr("Save current search…")), &QAction::triggered, this, &NewsScreen::save_current_search);
     auto* anchor = command_bar_->saved_button();
     menu.exec(anchor && anchor->isVisible() ? anchor->mapToGlobal(QPoint(0, anchor->height())) : QCursor::pos());
@@ -2785,11 +2701,42 @@ void NewsScreen::save_current_search() {
     auto* form = new QFormLayout(&dlg);
     auto* name = new QLineEdit(&dlg);
     const QString narrowing = symbol_context_.isEmpty() ? search_query_ : symbol_context_;
-    name->setText(narrowing.isEmpty() ? tr("%1 · %2").arg(active_category_, time_range_) : narrowing);
+    name->setText(
+        narrowing.isEmpty()
+            ? tr("%1 · %2").arg(services::news_label(news_category_codes().value(active_category_, active_category_)),
+                                time_range_)
+            : narrowing);
     form->addRow(tr("Name"), name);
 
     auto* alert_on = new QCheckBox(tr("Notify me about new matching articles"), &dlg);
     form->addRow(QString(), alert_on);
+    // What the alert covers beyond the fields below, and whether it can reach the user at all.
+    const QString alert_category = active_category_ == QLatin1String("ALL")
+                                       ? QString()
+                                       : news_category_codes().value(active_category_, active_category_);
+    const QString alert_coverage = active_variant_ == QLatin1String("FULL") ? QString() : active_variant_;
+    const QString alert_region = active_region_ == QLatin1String("ALL") ? QString() : active_region_;
+    const QString alert_language = active_lang_ == QLatin1String("ALL") ? QString() : active_lang_;
+    QStringList limits;
+    if (!alert_category.isEmpty())
+        limits << tr("category %1").arg(services::news_label(alert_category));
+    else if (!alert_coverage.isEmpty())
+        limits << tr("coverage %1").arg(services::news_label(alert_coverage));
+    if (!alert_region.isEmpty())
+        limits << tr("region %1").arg(services::news_label(alert_region));
+    if (!alert_language.isEmpty())
+        limits << tr("language %1").arg(alert_language.toUpper());
+    QStringList about{
+        tr("News is checked about every 10 minutes while the terminal runs, also when this tab is closed.")};
+    if (!limits.isEmpty())
+        about << tr("Only articles that pass the filters set now: %1.").arg(limits.join(QStringLiteral(", ")));
+    if (!services::NewsRuleService::notifications_on())
+        about << tr("News alert notifications are switched off in Settings. Saving this alert switches them on.");
+    auto* alert_note = new QLabel(about.join(QLatin1Char('\n')), &dlg);
+    alert_note->setWordWrap(true);
+    alert_note->hide();
+    form->addRow(QString(), alert_note);
+    connect(alert_on, &QCheckBox::toggled, alert_note, &QLabel::setVisible);
     // The shared picker: the alert stores the picked instrument's market-data
     // symbol (the form the tagger writes on articles), never typed text.
     auto* symbol = new ui::SymbolSearchBox(&dlg);
@@ -2804,7 +2751,7 @@ void NewsScreen::save_current_search() {
     symbol_note->hide();
     form->addRow(QString(), symbol_note);
     auto* keyword = new QLineEdit(&dlg);
-    keyword->setPlaceholderText(tr("word or phrase in the headline (optional)"));
+    keyword->setPlaceholderText(tr("whole word or phrase in the headline or summary (optional)"));
     keyword->setText(search_query_);
     form->addRow(tr("Keyword"), keyword);
     auto* tone_rule = new QComboBox(&dlg);
@@ -2849,14 +2796,30 @@ void NewsScreen::save_current_search() {
     ql->addWidget(new QLabel(tr("to"), q_row));
     ql->addWidget(quiet_to);
     form->addRow(tr("Quiet"), q_row);
+    auto* missing_note = new QLabel(&dlg);
+    missing_note->setWordWrap(true);
+    missing_note->hide();
+    form->addRow(QString(), missing_note);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dlg);
     QPushButton* save_btn = buttons->button(QDialogButtonBox::Save);
     // Save: a picked instrument (or the untouched current narrowing) saves at
     // once; typed text is first resolved asynchronously — an unambiguous hit is
     // saved in its canonical form, anything else asks for a pick from the list.
     connect(buttons, &QDialogButtonBox::accepted, &dlg,
-            [&dlg, symbol, symbol_note, save_btn, prefilled = symbol_context_]() {
+            [&dlg, name, alert_on, keyword, tone_rule, volume_on, missing_note, symbol, symbol_note, save_btn,
+             narrowed = !limits.isEmpty(), prefilled = symbol_context_]() {
                 const QString text = symbol->text().trimmed();
+                QString missing;
+                if (name->text().trimmed().isEmpty())
+                    missing = tr("Give the search a name.");
+                else if (alert_on->isChecked() && !narrowed && text.isEmpty() && keyword->text().trimmed().isEmpty() &&
+                         tone_rule->currentData().toString().isEmpty() && !volume_on->isChecked())
+                    missing = tr("This alert would report every article. Add a ticker, a keyword, a tone or a volume "
+                                 "spike, or set a category, region or language filter first.");
+                missing_note->setText(missing);
+                missing_note->setVisible(!missing.isEmpty());
+                if (!missing.isEmpty())
+                    return;
                 if (text.isEmpty() || symbol->current_instrument().is_valid() ||
                     text.compare(prefilled, Qt::CaseInsensitive) == 0) {
                     dlg.accept();
@@ -2883,18 +2846,24 @@ void NewsScreen::save_current_search() {
             });
     connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
     form->addRow(buttons);
-    if (dlg.exec() != QDialog::Accepted || name->text().trimmed().isEmpty())
+    if (dlg.exec() != QDialog::Accepted)
         return;
 
     QJsonObject alert;
     alert["enabled"] = alert_on->isChecked();
     const auto picked = symbol->current_instrument();
-    alert["symbol"] = picked.is_valid() && !picked.symbol.isEmpty() ? picked.symbol
-                                                                     : symbol->text().trimmed().toUpper();
+    const bool was_picked = picked.is_valid() && !picked.symbol.isEmpty();
+    alert["symbol"] = was_picked ? picked.symbol : symbol->text().trimmed().toUpper();
+    if (was_picked && !picked.name.isEmpty())
+        alert["symbol_name"] = picked.name; // articles are tagged with one listing per company
     alert["keyword"] = keyword->text().trimmed();
-    alert["category"] = active_category_ == QLatin1String("ALL")
-                            ? QString()
-                            : news_category_codes().value(active_category_, active_category_);
+    alert["category"] = alert_category;
+    if (!alert_coverage.isEmpty())
+        alert["coverage"] = alert_coverage;
+    if (!alert_region.isEmpty())
+        alert["region"] = alert_region;
+    if (!alert_language.isEmpty())
+        alert["language"] = alert_language;
     if (!tone_rule->currentData().toString().isEmpty()) {
         alert["tone_rule"] = tone_rule->currentData().toString();
         alert["tone"] = tone_value->value();
@@ -2911,12 +2880,9 @@ void NewsScreen::save_current_search() {
     row.state_json = QString::fromUtf8(QJsonDocument(QJsonObject::fromVariantMap(current_filter_state())).toJson(
         QJsonDocument::Compact));
     row.alert_json = QString::fromUtf8(QJsonDocument(alert).toJson(QJsonDocument::Compact));
-    saved_searches_.append(row);
-    (void)QtConcurrent::run([row]() {
-        auto r = fincept::NewsAnalyticsRepository::instance().save_saved_search(row);
-        if (r.is_err())
-            LOG_WARN("NewsScreen", "Saving a news search failed: " + QString::fromStdString(r.error()));
-    });
+    if (alert_on->isChecked() && !services::NewsRuleService::notifications_on())
+        services::NewsRuleService::turn_notifications_on(); // announced in the dialog
+    services::NewsRuleService::instance().save_search(row);
 }
 
 void NewsScreen::apply_saved_search(const fincept::NewsSavedSearchRow& row) {
@@ -2939,7 +2905,8 @@ bool NewsScreen::open_section(const QString& section, const QString& focus) {
     if (want.startsWith(QLatin1String("search:"), Qt::CaseInsensitive))
         want = want.mid(7).trimmed();
     if (!want.isEmpty()) {
-        for (const auto& row : std::as_const(saved_searches_))
+        const auto saved = services::NewsRuleService::instance().saved_searches();
+        for (const auto& row : saved)
             if (row.id == want || row.name.compare(want, Qt::CaseInsensitive) == 0) {
                 apply_saved_search(row);
                 break;
@@ -2953,97 +2920,7 @@ bool NewsScreen::open_section(const QString& section, const QString& focus) {
 }
 
 void NewsScreen::delete_saved_search(const QString& id) {
-    saved_searches_.erase(std::remove_if(saved_searches_.begin(), saved_searches_.end(),
-                                         [&id](const auto& r) { return r.id == id; }),
-                          saved_searches_.end());
-    (void)QtConcurrent::run([id]() { (void)fincept::NewsAnalyticsRepository::instance().remove_saved_search(id); });
-}
-
-void NewsScreen::check_saved_alerts(const QVector<QPair<QString, double>>& deviations) {
-    if (saved_searches_.isEmpty())
-        return;
-    using namespace fincept::notifications;
-    const qint64 now = QDateTime::currentSecsSinceEpoch();
-    const int hour = QTime::currentTime().hour();
-    for (const auto& row : std::as_const(saved_searches_)) {
-        const QJsonObject alert = QJsonDocument::fromJson(row.alert_json.toUtf8()).object();
-        if (!alert.value("enabled").toBool())
-            continue;
-        if (alert.contains("quiet_from")) {
-            const int from = alert.value("quiet_from").toInt();
-            const int to = alert.value("quiet_to").toInt();
-            const bool quiet = from <= to ? (hour >= from && hour < to) : (hour >= from || hour < to);
-            if (quiet)
-                continue;
-        }
-        const QString symbol = alert.value("symbol").toString();
-        const QString keyword = alert.value("keyword").toString();
-        const QString category = alert.value("category").toString();
-        const QString tone_rule = alert.value("tone_rule").toString();
-        const double tone = alert.value("tone").toDouble();
-
-        // Volume spike rule: the category (or any) spiking at the threshold.
-        if (alert.contains("volume_z")) {
-            const double zmin = alert.value("volume_z").toDouble(3.0);
-            for (const auto& [cat, z] : deviations) {
-                if (z < zmin || (!category.isEmpty() && cat != category))
-                    continue;
-                const QString key = row.id + QStringLiteral(":vol:") + cat + QLatin1Char(':') +
-                                    QString::number(now / 3600);
-                if (notified_alerts_.contains(key))
-                    continue;
-                notified_alerts_.insert(key);
-                NotificationRequest req;
-                req.title = tr("ALERT \"%1\": %2 news spike").arg(row.name, cat);
-                req.message = tr("Last-hour volume is %1 standard deviations above the baseline.")
-                                  .arg(z, 0, 'f', 1);
-                req.level = NotifLevel::Warning;
-                req.trigger = NotifTrigger::NewsAlert;
-                NotificationService::instance().send(req);
-            }
-            if (symbol.isEmpty() && keyword.isEmpty() && tone_rule.isEmpty())
-                continue; // a pure volume alert
-        }
-
-        const QString symbol_base = news_symbol_base(symbol);
-        for (const auto& a : std::as_const(all_articles_)) {
-            if (a.undated || now - a.sort_ts > kNewsNotifyMaxAgeSec)
-                continue;
-            if (!category.isEmpty() && a.category != category)
-                continue;
-            if (!symbol.isEmpty()) {
-                bool hit = false;
-                for (const auto& t : a.tickers)
-                    hit = hit || t.compare(symbol, Qt::CaseInsensitive) == 0 ||
-                          news_symbol_base(t).compare(symbol_base, Qt::CaseInsensitive) == 0;
-                if (!hit)
-                    continue;
-            }
-            if (!keyword.isEmpty() && !a.headline.contains(keyword, Qt::CaseInsensitive) &&
-                !a.summary.contains(keyword, Qt::CaseInsensitive))
-                continue;
-            if (!tone_rule.isEmpty()) {
-                if (!a.sentiment_scored)
-                    continue; // never alert on a tone that was not measured
-                if (tone_rule == QLatin1String("below") ? a.sentiment_score > tone : a.sentiment_score < tone)
-                    continue;
-            }
-            const QString key = row.id + QLatin1Char(':') + a.id;
-            if (notified_alerts_.contains(key))
-                continue;
-            if (notified_alerts_.size() > kNewsNotifiedSetCap)
-                notified_alerts_.clear();
-            notified_alerts_.insert(key);
-            NotificationRequest req;
-            req.title = tr("ALERT \"%1\": %2").arg(row.name, a.headline.left(70));
-            req.message = a.sentiment_scored
-                              ? tr("%1 · tone %2").arg(a.source, QString::number(a.sentiment_score, 'f', 2))
-                              : a.source;
-            req.level = NotifLevel::Warning;
-            req.trigger = NotifTrigger::NewsAlert;
-            NotificationService::instance().send(req);
-        }
-    }
+    services::NewsRuleService::instance().remove_search(id);
 }
 
 // ── IStatefulScreen ─────────────────────────────────────────────────────────

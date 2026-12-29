@@ -112,6 +112,9 @@ CostPreset preset(const QString& id);
 /// Preset that best fits a MarketSessions venue id / country ("NSE", "IN", "LSE",
 /// "CRYPTO", ...); "none" when there is no approximation for it.
 QString default_preset_for(const QString& venue_or_country, bool intraday);
+/// The stored cost model of a strategy or deployment; where none was chosen (`stored` is empty)
+/// the venue's preset, in the backtest and in a deployment alike.
+CostModel model_or_default(const QJsonObject& stored, const QString& venue_or_country, bool intraday);
 
 } // namespace execution
 } // namespace fincept::algo

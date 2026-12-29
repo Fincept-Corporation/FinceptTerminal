@@ -6,6 +6,7 @@
 #include "auth/InactivityGuard.h"
 #include "core/actions/ActionRegistry.h"
 #include "core/config/AppConfig.h"
+#include "core/config/Brand.h"
 #include "core/keys/WindowCycler.h"
 #include "core/logging/Logger.h"
 #include "ui/theme/Theme.h"
@@ -18,6 +19,7 @@
 #include <QFontMetrics>
 #include <QFrame>
 #include <QGraphicsOpacityEffect>
+#include <QGridLayout>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHideEvent>
@@ -253,9 +255,10 @@ void ent_partnership_texts(QPushButton* btn) {
     if (!btn)
         return;
     btn->setText(QCoreApplication::translate("EnterprisePromo", "Partnership enquiry"));
-    btn->setToolTip(QCoreApplication::translate("EnterprisePromo", "E-mail support@fincept.in about a partnership"));
+    btn->setToolTip(
+        QCoreApplication::translate("EnterprisePromo", "E-mail %1 about a partnership").arg(brand::kSupportEmail));
     btn->setAccessibleName(
-        QCoreApplication::translate("EnterprisePromo", "Partnership enquiry: e-mail support@fincept.in"));
+        QCoreApplication::translate("EnterprisePromo", "Partnership enquiry: e-mail %1").arg(brand::kSupportEmail));
 }
 
 /// A promo button on a locked screen: never focusable (typing and Enter stay
@@ -286,6 +289,9 @@ QString comparison_url() {
 QString signup_url() {
     return QStringLiteral("https://finceptterminal.ai/enterprise/signup");
 }
+QString contact_url() {
+    return QStringLiteral("https://finceptterminal.ai/contact");
+}
 QString meeting_url() {
     // The owner's existing scheduling page; its slug is set in Calendly.
     return QStringLiteral("https://calendly.com/nikultilak/fincept-terminal-demo");
@@ -294,7 +300,7 @@ QString meeting_url() {
 QString partnership_mailto() {
     QUrl url;
     url.setScheme(QStringLiteral("mailto"));
-    url.setPath(QStringLiteral("support@fincept.in"));
+    url.setPath(brand::kSupportEmail);
     QUrlQuery query;
     query.addQueryItem(QStringLiteral("subject"),
                        QStringLiteral("Fincept Terminal ") + QChar(0x2014) + QStringLiteral(" partnership enquiry"));
@@ -302,16 +308,83 @@ QString partnership_mailto() {
     return url.toString(QUrl::FullyEncoded);
 }
 
+QVector<SellingPoint> selling_points() {
+    return {
+        {QCoreApplication::translate("EnterprisePromo", "DATA"),
+         QCoreApplication::translate("EnterprisePromo", "Private datasets and point-in-time history"),
+         QCoreApplication::translate("EnterprisePromo",
+                                     "Data the public feeds do not carry, and figures as they stood on a past date, "
+                                     "before any revision: what an honest backtest needs.")},
+        {QCoreApplication::translate("EnterprisePromo", "AI RESEARCH"),
+         QCoreApplication::translate("EnterprisePromo", "Agent teams that plan, delegate and cite"),
+         QCoreApplication::translate("EnterprisePromo",
+                                     "Specialist agents split the work, read live prices and filings, and return a "
+                                     "note with its sources. AI credits come with every plan; agent teams start at "
+                                     "Exclusive+.")},
+        {QCoreApplication::translate("EnterprisePromo", "TRADING"),
+         QCoreApplication::translate("EnterprisePromo", "More brokers, more order types, live strategies"),
+         QCoreApplication::translate("EnterprisePromo",
+                                     "Bracket, one-cancels-other and sliced orders, and strategies that run against "
+                                     "live markets. Broker links and live orders depend on the plan.")},
+        {QCoreApplication::translate("EnterprisePromo", "ANYWHERE"),
+         QCoreApplication::translate("EnterprisePromo", "Desktop and browser, workflows that keep running"),
+         QCoreApplication::translate("EnterprisePromo",
+                                     "The same account in the desktop app and in the browser, and scheduled workflows "
+                                     "that keep running while your computer is off.")},
+        {QCoreApplication::translate("EnterprisePromo", "BUILT FOR FIRMS"),
+         QCoreApplication::translate("EnterprisePromo", "Priority support and a commercial licence"),
+         QCoreApplication::translate("EnterprisePromo",
+                                     "New features as soon as they are ready, your reports ahead of the public queue, "
+                                     "and a licence without copyleft.")},
+    };
+}
+
+QStringList selling_point_titles() {
+    QStringList titles;
+    for (const SellingPoint& p : selling_points())
+        titles.append(p.title);
+    return titles;
+}
+
+QString pitch_line() {
+    return QCoreApplication::translate("EnterprisePromo",
+                                       "The private edition for funds, family offices and research desks: private "
+                                       "datasets, agent teams, desktop and browser, priority support.");
+}
+
+QVector<EditionRow> edition_rows() {
+    return {
+        {QCoreApplication::translate("EnterprisePromo", "Data"),
+         QCoreApplication::translate("EnterprisePromo", "Public sources and your own keys"),
+         QCoreApplication::translate("EnterprisePromo", "Private datasets, point-in-time history")},
+        {QCoreApplication::translate("EnterprisePromo", "AI research"),
+         QCoreApplication::translate("EnterprisePromo", "Your own key or Fincept credits"),
+         QCoreApplication::translate("EnterprisePromo", "Credits in every plan, agent teams from Exclusive+")},
+        {QCoreApplication::translate("EnterprisePromo", "Runs on"),
+         QCoreApplication::translate("EnterprisePromo", "Desktop app"),
+         QCoreApplication::translate("EnterprisePromo", "Desktop app and browser")},
+        {QCoreApplication::translate("EnterprisePromo", "Workflows"),
+         QCoreApplication::translate("EnterprisePromo", "While this terminal is open"),
+         QCoreApplication::translate("EnterprisePromo", "Also while your computer is off")},
+        {QCoreApplication::translate("EnterprisePromo", "New features"),
+         QCoreApplication::translate("EnterprisePromo", "Monthly release"),
+         QCoreApplication::translate("EnterprisePromo", "As soon as they are ready")},
+        {QCoreApplication::translate("EnterprisePromo", "Support"),
+         QCoreApplication::translate("EnterprisePromo", "Community and tickets"),
+         QCoreApplication::translate("EnterprisePromo", "Priority support")},
+        {QCoreApplication::translate("EnterprisePromo", "Licence"), QStringLiteral("AGPL-3.0"),
+         QCoreApplication::translate("EnterprisePromo", "Commercial, no copyleft")},
+    };
+}
+
 QString url_with_ref(const QString& base, const QString& placement) {
     if (placement.trimmed().isEmpty())
         return base;
     QUrl url(base);
-    // Fincept's own pages only: its domain, and the one it had until 2026-12.
+    // Fincept's own pages only.
     const QString host = url.host().toLower();
-    const auto below = [&host](QLatin1String domain) {
-        return host == domain || host.endsWith(QLatin1Char('.') + QString(domain));
-    };
-    if (!url.isValid() || !(below(QLatin1String("finceptterminal.ai")) || below(QLatin1String("fincept.in"))))
+    if (!url.isValid() ||
+        !(host == QLatin1String("finceptterminal.ai") || host.endsWith(QLatin1String(".finceptterminal.ai"))))
         return base;
     QUrlQuery query(url);
     query.removeAllQueryItems(QStringLiteral("ref"));
@@ -499,17 +572,27 @@ UpgradeDialog::UpgradeDialog(QWidget* parent, const QString& placement)
     root->addWidget(pitch_label_);
     root->addSpacing(16);
 
-    // Feature rows — filled by retranslateUi() in declaration order.
-    for (int i = 0; i < 5; ++i) {
-        auto* row = new QLabel;
-        row->setObjectName("upgradeFeature");
-        row->setWordWrap(true);
-        feature_labels_.append(row);
-        root->addWidget(row);
-        root->addSpacing(7);
+    // This edition beside Enterprise — filled by retranslateUi(), row by row.
+    auto* table = new QGridLayout;
+    table->setContentsMargins(0, 0, 0, 0);
+    table->setSpacing(0);
+    table->setColumnStretch(0, 2);
+    table->setColumnStretch(1, 4);
+    table->setColumnStretch(2, 5);
+    const int table_rows = static_cast<int>(enterprise::edition_rows().size()) + 1; // + column heads
+    for (int r = 0; r < table_rows; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            auto* cell = new QLabel;
+            cell->setObjectName(r == 0 ? QStringLiteral("upgradeHead") : QStringLiteral("upgradeCell"));
+            cell->setProperty("col", c);
+            cell->setWordWrap(c > 0); // topics stay on one line
+            cell->setIndent(0);       // flush with the title above the table
+            edition_cells_.append(cell);
+            table->addWidget(cell, r, c);
+        }
     }
-
-    root->addSpacing(8);
+    root->addLayout(table);
+    root->addSpacing(14);
     pricing_label_ = new QLabel;
     pricing_label_->setObjectName("upgradePricing");
     pricing_label_->setTextFormat(Qt::RichText);
@@ -579,13 +662,35 @@ UpgradeDialog::UpgradeDialog(QWidget* parent, const QString& placement)
 void UpgradeDialog::refresh_theme() {
     setStyleSheet(QString("#upgradeDialog{background:%1;border:1px solid %2;}"
                           "QLabel{background:transparent;}"
-                          "#upgradeKicker{color:%3;font-weight:700;letter-spacing:1.5px;font-size:" + fincept::ui::fonts::px(-3) + "px;}"
-                          "#upgradeTitle{color:%4;font-size:" + fincept::ui::fonts::px(6) + "px;font-weight:700;}"
-                          "#upgradePitch{color:%5;font-size:" + fincept::ui::fonts::px(-1) + "px;}"
-                          "#upgradeFeature{color:%4;font-size:" + fincept::ui::fonts::px(-2) + "px;}"
-                          "#upgradePricing{color:%5;font-size:" + fincept::ui::fonts::px(-2) + "px;}"
-                          "#upgradeNote{color:%6;font-size:" + fincept::ui::fonts::px(-3) + "px;}"
-                          "#upgradeDontRemind{color:%5;font-size:" + fincept::ui::fonts::px(-3) + "px;background:transparent;}"
+                          "#upgradeKicker{color:%3;font-weight:700;letter-spacing:1.5px;font-size:" +
+                          fincept::ui::fonts::px(-3) +
+                          "px;}"
+                          "#upgradeTitle{color:%4;font-size:" +
+                          fincept::ui::fonts::px(6) +
+                          "px;font-weight:700;}"
+                          "#upgradePitch{color:%5;font-size:" +
+                          fincept::ui::fonts::px(-1) +
+                          "px;}"
+                          "#upgradeHead{color:%5;font-size:" +
+                          fincept::ui::fonts::px(-3) +
+                          "px;font-weight:700;"
+                          "  letter-spacing:0.5px;padding:5px 10px;border-bottom:1px solid %7;}"
+                          "#upgradeCell{color:%5;font-size:" +
+                          fincept::ui::fonts::px(-2) +
+                          "px;padding:5px 10px;"
+                          "  border-bottom:1px solid %10;}"
+                          "#upgradeHead[col=\"0\"],#upgradeCell[col=\"0\"]{padding-left:0;}"
+                          "#upgradeHead[col=\"2\"]{color:%3;background:%11;}"
+                          "#upgradeCell[col=\"2\"]{color:%4;background:%11;}"
+                          "#upgradePricing{color:%5;font-size:" +
+                          fincept::ui::fonts::px(-2) +
+                          "px;}"
+                          "#upgradeNote{color:%6;font-size:" +
+                          fincept::ui::fonts::px(-3) +
+                          "px;}"
+                          "#upgradeDontRemind{color:%5;font-size:" +
+                          fincept::ui::fonts::px(-3) +
+                          "px;background:transparent;}"
                           "QPushButton#upgradeGhost{background:transparent;color:%5;border:1px solid %7;"
                           "  padding:7px 16px;font-weight:700;}"
                           "QPushButton#upgradeGhost:hover{color:%3;border-color:%3;}"
@@ -595,7 +700,8 @@ void UpgradeDialog::refresh_theme() {
                           "QPushButton#upgradePrimary:pressed{background:%9;border-color:%9;color:%8;}")
                       .arg(colors::BG_SURFACE(), colors::BORDER_MED(), colors::AMBER(), colors::TEXT_PRIMARY(),
                            colors::TEXT_SECONDARY(), colors::TEXT_TERTIARY(), colors::BORDER_MED(),
-                           colors::TEXT_ON_ACCENT(), colors::AMBER_DIM()));
+                           colors::TEXT_ON_ACCENT(), colors::AMBER_DIM())
+                      .arg(colors::BORDER_DIM(), colors::BG_RAISED()));
     retranslateUi(); // the pricing link carries an inline colour
 }
 
@@ -612,18 +718,14 @@ void UpgradeDialog::retranslateUi() {
     if (title_label_)
         title_label_->setText(tr("Fincept Terminal Enterprise"));
     if (pitch_label_)
-        pitch_label_->setText(tr("You are running the free, open-source edition. Enterprise is the private, "
-                                 "closed-source edition the team develops daily — built for funds, family "
-                                 "offices and research desks."));
+        pitch_label_->setText(tr("The private edition the team develops daily, built for funds, family offices and "
+                                 "research desks. You are running the free, open-source edition."));
 
-    if (feature_labels_.size() == 5) {
-        const QString b = ent_bullet();
-        feature_labels_[0]->setText(b + tr("Proprietary and private datasets with deeper point-in-time history"));
-        feature_labels_[1]->setText(b + tr("Multi-agent AI research with AI credits included, plus a private dataroom"));
-        feature_labels_[2]->setText(b + tr("41 modules across six research desks"));
-        feature_labels_[3]->setText(b + tr("SSO/SAML, audit logs and role-based access control"));
-        feature_labels_[4]->setText(b + tr("SLA-backed priority support"));
-    }
+    QStringList cells = {QString(), tr("THIS EDITION"), tr("ENTERPRISE")};
+    for (const enterprise::EditionRow& row : enterprise::edition_rows())
+        cells << row.topic << row.open_source << row.enterprise;
+    for (int i = 0; i < edition_cells_.size() && i < cells.size(); ++i)
+        edition_cells_[i]->setText(cells.at(i));
 
     if (pricing_label_) {
         const QString url = enterprise::url_with_ref(enterprise::pricing_url(), placement_);
@@ -759,7 +861,7 @@ EnterpriseShowcase::EnterpriseShowcase(QWidget* parent) : QWidget(parent) {
     auto* nav = new QHBoxLayout;
     nav->setContentsMargins(0, 0, 0, 0);
     nav->setSpacing(6);
-    const int slide_count = static_cast<int>(slides().size());
+    const int slide_count = static_cast<int>(enterprise::selling_points().size());
     for (int i = 0; i < slide_count; ++i) {
         auto* dot = new QPushButton(this);
         dot->setObjectName("entShowcaseDot");
@@ -824,32 +926,16 @@ void EnterpriseShowcase::set_placement(const QString& placement) {
     placement_ = placement.trimmed().isEmpty() ? QStringLiteral("setup") : placement.trimmed();
 }
 
-QVector<EnterpriseShowcase::Slide> EnterpriseShowcase::slides() const {
-    return {
-        {tr("DATA"), tr("Proprietary and private datasets"),
-         tr("Deeper point-in-time history and data you won't find in public feeds — research you can defend.")},
-        {tr("MULTI-AGENT RESEARCH"), tr("Agents that plan, delegate and cite"),
-         tr("Multi-agent AI research with AI credits included, plus a private dataroom for your own documents.")},
-        {tr("RESEARCH DESKS"), tr("41 modules across six desks"),
-         tr("Research, quant, portfolio, markets and macro workflows, organised the way a firm actually works.")},
-        {tr("CONTROLS"), tr("SSO, audit logs and an SLA"),
-         tr("SSO/SAML, role-based access and full audit trails, backed by SLA priority support.")},
-        {tr("BUILT FOR FIRMS"), tr("The private edition, developed daily"),
-         tr("Closed-source and built for funds, family offices and research desks — a separate product with its "
-            "own accounts.")},
-    };
-}
-
 void EnterpriseShowcase::show_slide(int index, bool animate) {
-    const QVector<Slide> all = slides();
+    const QVector<enterprise::SellingPoint> all = enterprise::selling_points();
     if (all.isEmpty())
         return;
     const int n = static_cast<int>(all.size());
     current_ = ((index % n) + n) % n;
-    const Slide& s = all.at(current_);
+    const enterprise::SellingPoint& s = all.at(current_);
     kicker_->setText(s.kicker);
     title_->setText(s.title);
-    body_->setText(s.body);
+    body_->setText(s.detail);
     index_->setText(QStringLiteral("%1 / %2").arg(current_ + 1, 2, 10, QLatin1Char('0')).arg(n, 2, 10,
                                                                                                QLatin1Char('0')));
     for (int i = 0; i < dots_.size(); ++i) {
@@ -887,7 +973,8 @@ void EnterpriseShowcase::changeEvent(QEvent* event) {
 }
 
 void EnterpriseShowcase::retranslateUi() {
-    header_->setText(tr("FINCEPT TERMINAL ENTERPRISE · PRIVATE EDITION"));
+    // Two lines by design: on one, the narrow column broke it in mid-phrase.
+    header_->setText(tr("PRIVATE EDITION") + QStringLiteral("\nFINCEPT TERMINAL ENTERPRISE"));
     primary_btn_->setText(tr("SEE ENTERPRISE ↗"));
     primary_btn_->setToolTip(enterprise::site_url());
     enterprise::set_fitting_text(meeting_btn_, tr("DISCUSS CUSTOM REQUIREMENTS"), tr("CUSTOM REQUIREMENTS"));
@@ -947,7 +1034,7 @@ EnterpriseLockPromo::EnterpriseLockPromo(Form form, QWidget* parent) : QWidget(p
         rotate_timer_ = new QTimer(this);
         rotate_timer_->setInterval(kEntLockStripRotateMs);
         connect(rotate_timer_, &QTimer::timeout, this, [this]() {
-            const QStringList points = strip_points();
+            const QStringList points = enterprise::selling_point_titles();
             if (points.isEmpty())
                 return;
             current_ = (current_ + 1) % static_cast<int>(points.size());
@@ -992,7 +1079,7 @@ void EnterpriseLockPromo::build_panel() {
     root->addWidget(rule);
     root->addSpacing(14);
 
-    const int point_count = static_cast<int>(panel_points().size());
+    const int point_count = static_cast<int>(enterprise::selling_points().size());
     for (int i = 0; i < point_count; ++i) {
         auto* point = new QLabel(this);
         point->setObjectName("entLockPoint");
@@ -1079,28 +1166,6 @@ int EnterpriseLockPromo::panel_max_width() {
     return std::max(panel_min_width(), text);
 }
 
-QStringList EnterpriseLockPromo::panel_points() const {
-    // Same claims as the Enterprise dialog — generic, nothing about the user.
-    return {
-        tr("Proprietary and private datasets with deeper point-in-time history"),
-        tr("Multi-agent AI research with AI credits included, plus a private dataroom"),
-        tr("41 modules across six research desks"),
-        tr("SSO/SAML, audit logs and role-based access control"),
-        tr("SLA-backed priority support"),
-    };
-}
-
-QStringList EnterpriseLockPromo::strip_points() const {
-    // The showcase's slide titles: short enough for one line.
-    return {
-        tr("Proprietary and private datasets"),
-        tr("Agents that plan, delegate and cite"),
-        tr("41 modules across six desks"),
-        tr("SSO, audit logs and an SLA"),
-        tr("The private edition, developed daily"),
-    };
-}
-
 void EnterpriseLockPromo::retranslateUi() {
     setAccessibleName(tr("Fincept Terminal Enterprise"));
     const QString meeting_tip = tr("Book a meeting to talk through custom requirements or a partnership");
@@ -1112,7 +1177,7 @@ void EnterpriseLockPromo::retranslateUi() {
         kicker_->setText(tr("PRIVATE EDITION"));
         headline_->setText(tr("Fincept Terminal Enterprise"));
         pitch_->setText(tr("The private, closed-source edition — built for funds, family offices and research desks."));
-        const QStringList points = panel_points();
+        const QStringList points = enterprise::selling_point_titles();
         const QString bullet = ent_bullet();
         for (int i = 0; i < point_labels_.size() && i < points.size(); ++i)
             point_labels_[i]->setText(bullet + points.at(i));
@@ -1124,7 +1189,7 @@ void EnterpriseLockPromo::retranslateUi() {
         kicker_->setText(tr("ENTERPRISE"));
         primary_btn_->setText(tr("SEE ENTERPRISE ↗"));
         meeting_btn_->setText(tr("DISCUSS CUSTOM REQUIREMENTS"));
-        const QStringList points = strip_points();
+        const QStringList points = enterprise::selling_point_titles();
         if (!points.isEmpty()) {
             current_ = current_ % static_cast<int>(points.size());
             point_text_ = points.at(current_);

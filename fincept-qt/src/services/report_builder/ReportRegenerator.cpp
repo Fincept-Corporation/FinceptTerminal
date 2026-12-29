@@ -8,6 +8,7 @@
 #include "screens/report_builder/ReportExportJob.h"
 #include "services/report_builder/ReportBuilderService.h"
 #include "services/report_builder/ReportDataBinder.h"
+#include "services/report_builder/ReportExportMarks.h"
 #include "services/report_builder/ReportLibrary.h"
 
 #include <QCoreApplication>
@@ -157,7 +158,7 @@ void ReportRegenerator::save_copy_then_export() {
 
 void ReportRegenerator::export_next() {
     if (export_index_ == 0) {
-        const QStringList unresolved = rep::vars::unresolved_in(doc_);
+        const QStringList unresolved = report_marks::unresolved_names(doc_);
         if (!unresolved.isEmpty()) {
             QStringList refs;
             for (const QString& n : unresolved)

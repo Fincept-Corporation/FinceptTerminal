@@ -5,7 +5,12 @@
 #include "services/markets/MarketDataService.h"
 #include "services/portfolio/PortfolioAllocation.h"
 #include "services/portfolio/PortfolioAnalyticsService.h"
+#include "services/portfolio/PortfolioCash.h"
+#include "services/portfolio/PortfolioFxHistory.h"
+#include "services/portfolio/PortfolioHistory.h"
+#include "services/portfolio/PortfolioLedgerRules.h"
 #include "services/portfolio/PortfolioLots.h"
+#include "services/portfolio/PortfolioTaxRules.h"
 
 #include <QDate>
 #include <QDateTime>
@@ -13,14 +18,15 @@
 #include <QMap>
 #include <QMutex>
 #include <QObject>
+#include <QPair>
 #include <QPointer>
 #include <QSet>
 #include <QTimer>
 
 #include <optional>
 
-namespace fincept {
-struct CustomIndex; // storage/repositories/CustomIndexRepository.h
+namespace fincept::portfolio {
+enum class CostFxBasis; // services/portfolio/PortfolioValuation.h
 }
 
 namespace fincept::services {
@@ -49,11 +55,29 @@ class PortfolioService : public QObject {
     /// Analytics settings (v055). `benchmark`: '' = default for the base currency,
     /// one Yahoo symbol, or a blend "SPY:60,AGG:40". `risk_free_override`: annual
     /// fraction, nullopt = automatic. `lot_method`: FIFO / LIFO / HIFO / AVERAGE /
-    /// SPECIFIC. `long_term_days` > 0. Returns false (and emits operation_failed) on
-    /// invalid input. Emits portfolio_settings_changed and invalidates every cache.
+    /// SPECIFIC. `long_term`: the user's rule for long-term gains. Returns false (and emits
+    /// operation_failed) on invalid input. Emits portfolio_settings_changed and invalidates
+    /// every cache.
     bool update_portfolio_settings(const QString& id, const QString& benchmark,
-                                   std::optional<double> risk_free_override, bool track_cash,
-                                   const QString& lot_method, int long_term_days);
+                                   std::optional<double> risk_free_override, bool track_cash, const QString& lot_method,
+                                   const portfolio::HoldingRule& long_term);
+
+    /// How the unrealised P&L of open holdings is shown in every portfolio: against their cost at
+    /// the purchase days' FX rates, or at today's. Tax lots, realised gains, reports and stored
+    /// daily values always use the purchase days' rates.
+    static portfolio::CostFxBasis cost_fx_basis();
+    /// Keeps the choice and has every portfolio valued again. False (operation_failed for
+    /// `portfolio_id`) when it could not be saved.
+    bool set_cost_fx_basis(const QString& portfolio_id, portfolio::CostFxBasis basis);
+
+    /// The tax year and the long-term rule of a portfolio: what the user picked, else the
+    /// assumed ones (TaxRules::*_chosen says which). GUI thread.
+    portfolio::TaxRules tax_rules(const QString& portfolio_id);
+    /// Keeps the first day of the tax year. It only sorts gains into years: nothing is recomputed.
+    void set_tax_year_start(const QString& portfolio_id, int month, int day);
+    /// Purchases (transaction ids) that stand for a position taken over from a list of holdings:
+    /// their real date is not known.
+    QSet<QString> undated_purchases(const QString& portfolio_id);
 
     // ── Summary (assets + live quotes) ───────────────────────────────────────
     void load_summary(const QString& portfolio_id);
@@ -76,7 +100,8 @@ class PortfolioService : public QObject {
 
     /// Any ledger row (see namespace portfolio::txn for each type's conventions),
     /// with fees, taxes, currency and trade-date FX. BUY / SELL / SPLIT also update
-    /// the stored position (SELL refuses an over-sell); a DIVIDEND with quantity <= 0
+    /// the stored position, in the same database transaction. A SELL of more than is
+    /// held, today or on its own date, is refused; a DIVIDEND with quantity <= 0
     /// gets the quantity held at the start of its date (the ex-date) from the ledger.
     /// `t.portfolio_id` is required; `t.id` is ignored. Returns false (and emits
     /// operation_failed) when rejected. `broker_symbol` / `exchange` as for add_asset().
@@ -96,7 +121,8 @@ class PortfolioService : public QObject {
     /// Full ledger, newest first (local SQLite read — for exports/edits).
     QVector<portfolio::Transaction> ledger(const QString& portfolio_id) const;
     /// Edits a ledger row and re-derives that symbol's position from the
-    /// ledger, so holdings and history can no longer disagree.
+    /// ledger, so holdings and history can no longer disagree. Refused, like the
+    /// deletion of a row, when a sale would be left with fewer units than it sold.
     bool update_transaction(const QString& portfolio_id, const QString& id, double qty, double price,
                             const QString& date, const QString& notes = {});
     /// Edits the v055 cost fields of a row (fees, taxes, currency, trade FX, lot id).
@@ -106,11 +132,18 @@ class PortfolioService : public QObject {
 
     /// Replays the ledger: open tax lots, realised gains (short / long term), cash
     /// balances, income, fees and external flows, in the base currency. `method` /
-    /// `long_term_days` default to the portfolio's settings. Synchronous SQLite read +
+    /// `long_term` default to the portfolio's settings. Synchronous SQLite read +
     /// pure computation (milliseconds for thousands of rows).
     portfolio::LedgerResult replay_ledger(const QString& portfolio_id,
                                           std::optional<portfolio::LotMethod> method = std::nullopt,
-                                          int long_term_days = -1) const;
+                                          std::optional<portfolio::HoldingRule> long_term = std::nullopt);
+
+    /// The cash the ledger leaves, whether or not it is tracked, and the money it spends without
+    /// showing it coming in. Reads like replay_ledger().
+    portfolio::CashReview cash_review(const QString& portfolio_id);
+    /// Records that money as deposits, each dated on the day it was needed. False (and
+    /// operation_failed) when they could not be stored: then none was.
+    bool record_missing_deposits(const QString& portfolio_id);
 
     // ── Dividend ──────────────────────────────────────────────────────────────
     /// `qty` is used only when the ledger cannot tell the quantity held at the start
@@ -145,7 +178,9 @@ class PortfolioService : public QObject {
     /// Historical-window replay: the CURRENT book (weights, base currency) through
     /// the market moves of [start, end] (YYYY-MM-DD). Callback data =
     /// {"return", "pnl_fraction", "max_drawdown", "coverage", "holdings": {SYM: {"return",
-    /// "contribution"}}, "missing": [...], "benchmark_return", ...}. Cancellable as what_if().
+    /// "price_return", "contribution"}}, "missing": [...], "benchmark_return", ...}. Every return
+    /// counts dividends as reinvested, except `price_return`: what the price alone did, for a caller
+    /// that adds the booked dividends itself. Cancellable as what_if().
     AnalyticsRequest historical_stress(const portfolio::PortfolioSummary& summary, const QString& start,
                                        const QString& end, AnalyticsCallback cb);
 
@@ -241,31 +276,84 @@ class PortfolioService : public QObject {
     /// AND the holdings-snapshot shape ({name, holdings[]}). The whole file is
     /// validated before anything is written; a rejected file reports every
     /// problem found (row-by-row) instead of a generic "unsupported format".
-    void import_json(const QString& file_path, portfolio::ImportMode mode, const QString& merge_target_id = {});
+    /// Merging adds only what the portfolio does not have yet (PortfolioLedgerRules.h):
+    /// the same file imported again changes nothing. `source` says whose holdings a
+    /// holdings snapshot shows; Unknown answers with ImportResult::overlap when the
+    /// portfolio holds some of them with other figures. Emits import_complete().
+    void import_json(const QString& file_path, portfolio::ImportMode mode, const QString& merge_target_id = {},
+                     portfolio::HoldingsSource source = portfolio::HoldingsSource::Unknown);
+
+    /// Record the positions of a list (a broker account). New ones become purchases as of
+    /// today unless their date is known; for symbols held already see HoldingsSource. All
+    /// of it is stored, or nothing.
+    portfolio::HoldingsImport import_holdings(const QString& portfolio_id, const QVector<portfolio::HoldingRow>& rows,
+                                              portfolio::HoldingsSource source = portfolio::HoldingsSource::Unknown);
 
     // ── Snapshots (performance history) ─────────────────────────────────────
-    /// `days` <= 0 loads the whole history.
+    /// `days` <= 0 loads the whole history. Rows that no longer describe the book
+    /// (PortfolioHistory.h) are left out.
     void load_snapshots(const QString& portfolio_id, int days = 365);
 
-    /// Reconstruct daily NAV in the base currency by replaying the ledger over
-    /// split-adjusted-back (raw) closes, daily FX closes and recorded splits /
-    /// dividends / cash (scripts/portfolio_metrics.py nav_replay), and upsert one
-    /// row per trading day. Days on which a held position has no price are not
-    /// written. Emits history_backfilled(portfolio_id, point_count).
-    void backfill_history(const QString& portfolio_id, const QString& period = "1y");
+    /// Rebuild the daily NAVs when that is due: never done, a session has closed
+    /// since, or the ledger, the base currency or the cash setting changed. Otherwise,
+    /// while a rebuild runs, and for a while after a failed one, nothing happens.
+    /// Runs after every valuation, so days on which the terminal was closed fill in
+    /// and a value stored during a session becomes that day's close.
+    void ensure_history(const QString& portfolio_id) { replay_history(portfolio_id, /*force=*/false); }
+
+    /// The same, now and whether or not it is due (the user asked). Replays the ledger
+    /// over split-adjusted-back (raw) closes, daily FX closes and recorded splits /
+    /// dividends / cash (scripts/portfolio_metrics.py nav_replay) and stores one row per
+    /// trading day, in one transaction. A day on which a held position has no price
+    /// keeps what is stored; a row of a day on which nothing was held is removed.
+    /// Emits history_backfilled(portfolio_id, changed rows).
+    void backfill_history(const QString& portfolio_id, const QString& = {}) {
+        replay_history(portfolio_id, /*force=*/true);
+    }
+
+    /// Splits in the market data that the ledger does not account for: the holding (kind
+    /// "missing"), or part of its purchases ("mixed"), is in old units, or the recorded
+    /// factor differs ("factor"). As of the last rebuild; GUI thread.
+    QVector<portfolio::SplitFinding> split_findings(const QString& portfolio_id) {
+        return history_state(portfolio_id).splits;
+    }
+    /// The user's answer to a finding: the quantity is right as it is (a "missing" split is
+    /// already included in it). The history is rebuilt accordingly. To record the split
+    /// instead, call record_split().
+    void settle_split(const QString& portfolio_id, const portfolio::SplitFinding& finding);
 
     // ── Cache control ────────────────────────────────────────────────────────
     void invalidate_cache(const QString& portfolio_id);
 
-    // ── Custom indices ───────────────────────────────────────────────────────
-    /// Current level of @p idx given the live prices in @p summary. NaN when a
-    /// constituent has no live price (the level is unknown — it is not recorded).
-    /// "Price Weighted", "Equal Weighted", "Geometric Mean" and "Portfolio Weighted"
-    /// (= creation weights × price relatives) are computed; any other stored method
-    /// name (legacy Market Cap / Float / Fundamental / Modified / Factor / Risk
-    /// Parity / Capped) is computed as Portfolio Weighted.
-    static double compute_custom_index_value(const fincept::CustomIndex& idx,
-                                             const portfolio::PortfolioSummary& summary);
+    // ── Cloud sync (services/cloud/PortfolioCloudAdapter) ────────────────────
+    /// What the ledger does not hold about a position.
+    struct AssetHint {
+        QString broker_symbol;
+        QString exchange;
+        QString sector;
+    };
+    /// Moves the positions of `symbols` by what a sync has just written to the ledger, which was
+    /// `before` until then. For use in the same PortfolioRepository::atomically() block.
+    Result<void> positions_from_ledger(const QString& portfolio_id, const QStringList& symbols,
+                                       const QVector<portfolio::Transaction>& before,
+                                       const QHash<QString, AssetHint>& hints) {
+        return reconcile_positions(portfolio_id, symbols, before, hints);
+    }
+    /// What a sync has done to a portfolio. The rows were accepted where they were entered; here they
+    /// are not checked again, but the stored history, the caches and the open views must follow.
+    struct SyncedRows {
+        QVector<portfolio::Transaction> added;
+        QVector<QPair<portfolio::Transaction, portfolio::Transaction>> changed; ///< before, after
+        QVector<portfolio::Transaction> removed;
+        QStringList in_kind;         ///< of the added ones, those that stand for a position taken over
+        bool fields_changed = false; ///< the portfolio is new here, or has another name, currency …
+    };
+    /// After that block was committed.
+    void ledger_synced(const QString& portfolio_id, const SyncedRows& rows);
+    /// The stored daily values that still describe the book, oldest first; `days` <= 0: all.
+    QVector<portfolio::PortfolioSnapshot> daily_values(const QString& portfolio_id, int days = 0);
+    /// Stores daily values another device computed from the same ledger.
+    Result<void> add_daily_values(const QString& portfolio_id, const QVector<portfolio::PortfolioSnapshot>& rows);
 
     // ── Storage failures ─────────────────────────────────────────────────────
     /// Translated, user-facing text for a failed database call: `action` (what the
@@ -322,13 +410,14 @@ class PortfolioService : public QObject {
 
     void market_analytics_loaded(QString portfolio_id, bool ok, QString error);
 
-    /// Fired when backfill_history finishes. point_count is the number of
-    /// trading days written (0 on failure).
+    /// Fired when a history rebuild finishes. point_count is the number of stored
+    /// days that changed (0 when none did, or on failure).
     void history_backfilled(QString portfolio_id, int point_count);
-    /// The NAV replay found corporate actions / data issues worth showing:
-    /// splits in Yahoo's data that the ledger does not record ("VOD.L 1:10 split on
-    /// 2024-05-02 not recorded"), symbols without price history, skipped days.
-    void history_notes(QString portfolio_id, QStringList notes);
+    /// split_findings() changed.
+    void split_findings_changed(QString portfolio_id);
+    /// Daily exchange rates arrived: figures worked out with fx_on() or replay_ledger() may
+    /// have been without them.
+    void fx_history_loaded();
 
     /// market:info for some holdings arrived — call allocation() again.
     void allocation_updated(QString portfolio_id);
@@ -342,49 +431,84 @@ class PortfolioService : public QObject {
     /// fail() for a failed repository call: storage_failure_text(action, raw) + raw as details.
     void fail_storage(const QString& portfolio_id, const QString& action, const std::string& raw);
 
-    void build_summary(const QString& portfolio_id, const QVector<portfolio::PortfolioAsset>& assets,
-                       const portfolio::Portfolio& portfolio);
+    /// What a summary is built from.
+    struct SummaryJob {
+        QString portfolio_id;
+        QVector<portfolio::PortfolioAsset> assets;
+        portfolio::Portfolio portfolio;
+        quint64 revision = 0;             ///< ledger_revision_ when the holdings were read
+        QHash<QString, QuoteData> quotes; ///< by the asset's canonical (yfinance) symbol
+    };
+    /// The holdings were traded while their quotes were on the way: starts over with the new ones.
+    bool restart_if_outdated(const SummaryJob& job);
 
-    /// Common "I have quotes, build the summary and emit" path used by both
-    /// the broker and yfinance routes. quote_map is keyed by the asset's
-    /// canonical (yfinance) `symbol` field.
-    void finalize_summary(const QString& portfolio_id, const QVector<portfolio::PortfolioAsset>& assets,
-                          const portfolio::Portfolio& portfolio, const QHash<QString, QuoteData>& quote_map);
-    /// Second half of finalize_summary, on the GUI thread once the worker has read and
-    /// replayed the ledger: value the book, cache / snapshot it, emit summary_loaded.
-    void finish_summary(const QString& portfolio_id, const QVector<portfolio::PortfolioAsset>& assets,
-                        const portfolio::Portfolio& portfolio, const QHash<QString, QuoteData>& quote_map,
-                        const portfolio::LedgerOptions& opt, const QVector<portfolio::Transaction>& txns,
-                        const portfolio::LedgerResult& ledger);
+    /// Quotes from the linked broker when there is one; false: ask the market-data service.
+    bool try_broker_quotes(const SummaryJob& job);
+    /// Asks the market-data service for every holding without a price, then finalize_summary().
+    void complete_quotes(const SummaryJob& job);
+    /// All quotes are in: read and replay the ledger on a worker, then finish_summary().
+    void finalize_summary(const SummaryJob& job);
+    /// On the GUI thread: value the book, cache / snapshot it, emit summary_loaded.
+    void finish_summary(const SummaryJob& job, const portfolio::LedgerOptions& opt,
+                        const QVector<portfolio::Transaction>& txns, const portfolio::LedgerResult& ledger);
     QHash<QString, quint64> summary_seq_; ///< latest finalize_summary request per portfolio
 
-    /// Persist today's level for every custom index built on this portfolio.
-    void record_custom_index_values(const portfolio::PortfolioSummary& summary);
+    /// Persist the level of `day` (YYYY-MM-DD) for every custom index built on this portfolio
+    /// (PortfolioIndexLevel.h). A split that has become known since corrects what was recorded.
+    void record_custom_index_values(const portfolio::PortfolioSummary& summary,
+                                    const QVector<portfolio::Transaction>& ledger, const QString& day);
 
     void publish_market_analytics(const portfolio::MarketAnalytics& a);
 
     /// Load the last known-good risk-free rates from settings (once per process).
     void ensure_risk_free_loaded() const;
 
-    /// Re-derive @p symbol's position (quantity + average cost incl. fees) from the
-    /// ledger after a ledger row changed. Only applied when the ledger explained the
-    /// position before the change; otherwise the quantity delta is applied so
-    /// positions that pre-date their transactions survive.
-    void reconcile_position(const QString& portfolio_id, const QString& symbol,
+    /// Rows to store together, ids and entry times set.
+    struct LedgerBatch {
+        QVector<portfolio::Transaction> rows;
+        QStringList in_kind;             ///< ids of BUYs that stand for a position taken over
+        QHash<QString, AssetHint> hints; ///< by symbol
+    };
+    /// Re-derive the positions of `symbols` (quantity + average cost incl. fees) from the
+    /// ledger, which was `before` until now. Only where the ledger explained the position
+    /// before the change; otherwise the quantity delta is applied so positions that
+    /// pre-date their transactions survive. Like store_rows(), for use in atomically().
+    Result<void> reconcile_positions(const QString& portfolio_id, const QStringList& symbols,
+                                     const QVector<portfolio::Transaction>& before,
+                                     const QHash<QString, AssetHint>& hints = {});
+    Result<void> store_rows(const QString& portfolio_id, const LedgerBatch& batch,
                             const QVector<portfolio::Transaction>& before);
-
-    bool try_broker_quotes(const QString& portfolio_id, const QVector<portfolio::PortfolioAsset>& assets,
-                           const portfolio::Portfolio& portfolio);
+    /// After store_rows() was committed: history marks, caches, sectors.
+    void rows_stored(const QString& portfolio_id, const LedgerBatch& batch);
+    /// What to tell the user after an import into a book that tracks cash, when its purchases cost
+    /// more than was ever paid in (translated); empty when there is nothing to tell.
+    QString cash_shortfall_note(const QString& portfolio_id);
+    /// Why the ledger must not go from `before` to `after` (translated), empty when it may: a sale
+    /// of `symbol` would exceed the units held on its date. `held`: the stored position.
+    static QString uncovered_sale_text(const QString& symbol, double held,
+                                       const QVector<portfolio::Transaction>& before,
+                                       const QVector<portfolio::Transaction>& after);
+    static double stored_quantity(const QString& portfolio_id, const QString& symbol);
+    /// The purchases a list of holdings makes in a portfolio with these assets and this ledger, and
+    /// in `out` the counts and texts for everything else.
+    static LedgerBatch holdings_batch(const QString& portfolio_id, const QVector<portfolio::Transaction>& listed,
+                                      const QVector<portfolio::PortfolioAsset>& assets,
+                                      const QVector<portfolio::Transaction>& ledger, portfolio::HoldingsSource source,
+                                      portfolio::HoldingsImport& out);
 
     /// Base per 1 major unit of `ccy` on `date` from the cached daily history
-    /// (forward-filled at most 5 days). Requests the history when missing.
+    /// (forward-filled at most 5 days).
     std::optional<double> historical_fx(const QString& ccy, const QString& base, const QDate& date) const;
-    /// Ask FxRateService for daily history of each currency the ledger needs.
-    void request_fx_history(const QString& portfolio_id, const QStringList& ccys, const QString& base,
-                            const QDate& from);
-    /// Ledger options for `p` (method, base, historical FX lookup).
+    /// Ask FxRateService for the daily rates in `needs` (by currency) that are not loaded yet.
+    void request_fx_history(const QHash<QString, portfolio::FxSpan>& needs, const QString& base);
+    /// Ledger options for `p` (method, tax rules, base, historical FX lookup).
     portfolio::LedgerOptions ledger_options(const portfolio::Portfolio& p,
-                                            const QHash<QString, QString>& quote_ccy = {}) const;
+                                            const QHash<QString, QString>& quote_ccy = {});
+    portfolio::TaxRules tax_rules_of(const portfolio::Portfolio& p);
+    /// What the user has not picked, as the tax office of the home country has it.
+    static portfolio::TaxRules with_home_tax_rules(portfolio::TaxRules rules);
+    bool save_tax_rules(const QString& portfolio_id, const portfolio::TaxRules& rules);
+    QHash<QString, portfolio::TaxRules> tax_rules_; ///< read from the settings once
 
     // ── Summary cache (P11) ──────────────────────────────────────────────────
     struct CachedSummary {
@@ -398,9 +522,7 @@ class PortfolioService : public QObject {
     /// Inputs of a summary that was incomplete for want of FX (spot or history):
     /// re-valued without a new quote fetch when the rates land.
     struct PendingValuation {
-        QVector<portfolio::PortfolioAsset> assets;
-        portfolio::Portfolio portfolio;
-        QHash<QString, QuoteData> quotes;
+        SummaryJob job;
         QStringList waiting_spot; ///< major currencies without a spot rate to base
         bool waiting_history = false; ///< a daily FX history request is in flight
     };
@@ -413,9 +535,8 @@ class PortfolioService : public QObject {
     QString load_failure_message_;  ///< see load_failure_message()
     QString load_failure_details_;
 
-    /// "CCY>BASE" -> date -> base per 1 CCY (daily closes, forward-filled by FxRateService).
-    QHash<QString, QMap<QDate, double>> fx_history_;
-    QSet<QString> fx_history_requested_;
+    QHash<QString, portfolio::FxHistorySeries> fx_history_; ///< "CCY>BASE" -> daily closes
+    QSet<QString> fx_history_requested_;                    ///< asked for, not answered yet
 
     // ── Risk-free rates (annual fraction) by base currency ──────────────────
     mutable QHash<QString, QPair<double, QString>> rf_by_ccy_; // ccy -> (rate, source)
@@ -444,12 +565,33 @@ class PortfolioService : public QObject {
     // ── Sector-resolved refresh debounce ─────────────────────────────────────
     QSet<QString> sector_refresh_pending_;
 
-    // ── Backfill state ───────────────────────────────────────────────────────
-    QSet<QString> backfill_attempted_;
-
-    /// Replay the NAV history after a back-dated / edited ledger row. Debounced and
-    /// collapsed per portfolio.
+    // ── NAV history (PortfolioHistory.h) ─────────────────────────────────────
+    /// Read from the settings once per process; the reference is short-lived (hash value).
+    portfolio::HistoryState& history_state(const QString& portfolio_id);
+    void save_history_state(const QString& portfolio_id);
+    /// A ledger row was changed from `was` to `is` (null: it is new / deleted). Stored NAVs from the
+    /// earlier of its dates on are out of date until they are rewritten; the rebuild is scheduled.
+    void note_ledger_change(const QString& portfolio_id, const portfolio::Transaction* was,
+                            const portfolio::Transaction* is);
+    /// Many new rows; `in_kind`: see HistoryState.
+    void note_rows_added(const QString& portfolio_id, const QVector<portfolio::Transaction>& rows,
+                         const QStringList& in_kind);
+    /// NAVs are stored in `p`'s base currency and cash setting from now on.
+    void note_history_basis(const portfolio::Portfolio& p);
+    /// ensure_history() shortly; collapses a burst of ledger changes into one rebuild.
     void schedule_history_replay(const QString& portfolio_id);
+    void replay_history(const QString& portfolio_id, bool force);
+    void finish_history_replay(const QString& portfolio_id, quint64 revision, const QString& started,
+                               const QDate& last_close, const QDateTime& close_utc, const AnalyticsResult& r);
+    /// What the reader of the figures must know about the stored history. `gaps`: holdings the
+    /// ledger does not explain; `left_out`: stored days that no longer describe the book.
+    QStringList history_notes(const QString& portfolio_id, const QVector<portfolio::LedgerGap>& gaps, int left_out);
+
+    QHash<QString, portfolio::HistoryState> history_state_;
+    QSet<QString> history_unreadable_;        ///< state could not be read: never written over
+    QHash<QString, quint64> ledger_revision_; ///< counts changes of holdings and settings, to notice one meanwhile
+    QSet<QString> history_running_;
+    QHash<QString, QDateTime> history_retry_at_; ///< no automatic attempt before this time
     QSet<QString> replay_pending_;
 };
 

@@ -113,6 +113,8 @@ class PendingOrdersPanel : public QWidget {
     QLabel* ttl_caption_ = nullptr;
     QSpinBox* ttl_spin_ = nullptr;     // approval window (minutes), persisted by ActionCenter
     QPushButton* kill_btn_ = nullptr;  // kill switch
+    QPushButton* lock_btn_ = nullptr;  // trading lock on / off
+    void show_lock();
     QTimer* countdown_timer_ = nullptr; // 1 Hz Expires-column refresh, runs only while shown
 };
 

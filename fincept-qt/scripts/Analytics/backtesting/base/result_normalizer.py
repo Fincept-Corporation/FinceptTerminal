@@ -691,6 +691,8 @@ def normalize_backtest(data: Dict[str, Any], request: Dict[str, Any], ohlc: Opti
                          'missingBars': p.get('missingBars'), 'source': p.get('source', 'yahoo'),
                          'cacheAsOf': p.get('cacheAsOf'), 'loadedBy': p.get('loadedBy', 'engine' if identity is None
                                                                           else 'price_store')})
+    from base.broker_bars import adjustment, combined_source
+    source = 'synthetic' if synthetic else combined_source([p['source'] for p in sym_prov])
     strat = request.get('strategy') if isinstance(request.get('strategy'), dict) else {}
     run_id = str(uuid.uuid4())
     old_id = data.get('id')
@@ -706,9 +708,8 @@ def normalize_backtest(data: Dict[str, Any], request: Dict[str, Any], ohlc: Opti
         'pythonVersion': platform.python_version(), 'runId': run_id,
         'startedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(_PROCESS_T0)),
         'durationMs': int((time.time() - _PROCESS_T0) * 1000),
-        'dataSource': ('synthetic' if synthetic else (f"broker:{request.get('brokerDataSource')}"
-                                                      if request.get('brokerDataSource') else 'yahoo')),
-        'adjustment': 'split+dividend', 'interval': str(request.get('interval') or '1d'), 'bars': n,
+        'dataSource': source, 'adjustment': adjustment(source),
+        'interval': str(request.get('interval') or '1d'), 'bars': n,
         'firstBar': dates[0], 'lastBar': dates[-1], 'requestedStart': req_start, 'requestedEnd': req_end,
         'warmupBars': data.get('warmupBars'), 'seed': request.get('seed'),
         'strategy': {'type': strat.get('type'), 'name': strat.get('name')},

@@ -3,6 +3,7 @@
 
 #include "core/events/EventBus.h"
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "services/agents/AgentService.h"
 #include "services/llm/LlmService.h"
 #include "services/llm/ProviderCatalog.h"
@@ -93,6 +94,9 @@ static void agent_chat_fit_height(QTextEdit* body) {
 // can re-render the HTML (its colours are inline).
 static constexpr const char* kAgentChatMarkdownProp = "agent_md";
 
+/// Turns sent along with a question: the last three questions and answers.
+static constexpr int kAgentChatHistoryMessages = 6;
+
 // Composer height: the text's height, between one line of the input font and
 // about five lines.
 static void agent_chat_fit_input(QTextEdit* edit) {
@@ -154,11 +158,11 @@ void AgentChatPanel::build_ui() {
 
     // ── Header ────────────────────────────────────────────────────────────────
     auto* header = new QWidget(this);
-    header->setMinimumHeight(52);
+    header->setMinimumHeight(30);
     header->setStyleSheet(
         QString("background:%1;border-bottom:1px solid %2;").arg(col::BG_RAISED(), col::BORDER_DIM()));
     auto* hl = new QHBoxLayout(header);
-    hl->setContentsMargins(14, 0, 12, 0);
+    hl->setContentsMargins(14, 3, 12, 3);
     hl->setSpacing(10);
 
     header_title_ = new QLabel(tr("AGENT CHAT"));
@@ -393,13 +397,14 @@ void AgentChatPanel::build_ui() {
     struct Chip {
         const char* label;
         const char* color;
-        const char* query;
+        QString query;
     };
     const Chip chips[] = {
-        {"Markets", col::CYAN, "Show today's top market movers"},
-        {"Portfolio", col::SUCCESS, "Analyze my portfolio performance"},
-        {"Analytics", col::AMBER, "Calculate valuation for AAPL"},
-        {"Risk", col::DANGER, "Run risk analysis on my portfolio"},
+        {QT_TR_NOOP("Markets"), col::CYAN, tr("Show today's top market movers")},
+        {QT_TR_NOOP("Portfolio"), col::SUCCESS, tr("Analyze my portfolio performance")},
+        {QT_TR_NOOP("Analytics"), col::AMBER,
+         tr("Calculate valuation for %1").arg(core::market::home_symbol_list(QStringLiteral("AAPL")))},
+        {QT_TR_NOOP("Risk"), col::DANGER, tr("Run risk analysis on my portfolio")},
     };
     for (const auto& c : chips) {
         auto* btn = new QPushButton(tr(c.label));
@@ -408,7 +413,7 @@ void AgentChatPanel::build_ui() {
                                    "padding:6px 14px;font-size:" + fincept::ui::fonts::px(-4) + "px;font-weight:600;border-radius:4px;}"
                                    "QPushButton:hover{background:%4;}")
                                .arg(col::BG_RAISED(), c.color, col::BORDER_MED(), col::BG_HOVER()));
-        const QString q = tr(c.query);
+        const QString q = c.query;
         connect(btn, &QPushButton::clicked, this, [this, q]() {
             input_edit_->setPlainText(q);
             send_message();
@@ -651,7 +656,7 @@ void AgentChatPanel::setup_connections() {
                 streaming_bubble_widget_->setPlainText(tr("Error: %1").arg(r.error));
             } else {
                 // Replace streamed plain-text tokens with fully rendered markdown HTML.
-                const QString final_text = r.response.isEmpty() ? streaming_text_ : r.response;
+                const QString final_text = r.response.isEmpty() ? streaming_text_ : r.display_text();
                 // Height follows the re-rendered text (agent_chat_fit_height).
                 if (!final_text.trimmed().isEmpty()) {
                     streaming_bubble_widget_->setProperty(kAgentChatMarkdownProp, final_text);
@@ -661,11 +666,18 @@ void AgentChatPanel::setup_connections() {
             streaming_bubble_widget_->setReadOnly(true);
             streaming_bubble_widget_ = nullptr;
         } else if (r.success && !r.response.isEmpty()) {
-            add_assistant_bubble(r.response);
+            add_assistant_bubble(r.display_text());
         } else if (!r.success) {
             add_system_bubble(stopped ? tr("Stopped.") : tr("Error: %1").arg(r.error));
         }
 
+        if (r.success) {
+            history_.append(QJsonObject{{"role", "user"}, {"content", last_text_}});
+            history_.append(
+                QJsonObject{{"role", "assistant"}, {"content", r.response.isEmpty() ? streaming_text_ : r.response}});
+            while (history_.size() > kAgentChatHistoryMessages)
+                history_.removeFirst();
+        }
         streaming_text_.clear();
         if (r.success) {
             status_label_->setText(tr("Response received (%1ms)").arg(r.execution_time_ms));
@@ -700,10 +712,10 @@ void AgentChatPanel::setup_connections() {
             QJsonObject run_cfg = r.config;
             if (!r.agent_id.isEmpty() && !run_cfg.contains("agent_id"))
                 run_cfg["agent_id"] = r.agent_id;
-            pending_request_id_ = services::AgentService::instance().run_agent_streaming(last_query_, run_cfg);
+            run_with_history(run_cfg);
         } else {
             add_system_bubble(tr("Auto-routing failed — using default agent."));
-            pending_request_id_ = services::AgentService::instance().run_agent_streaming(last_query_, {});
+            run_with_history({});
         }
     });
 
@@ -745,11 +757,11 @@ void AgentChatPanel::showEvent(QShowEvent* event) {
 
 AgentChatPanel::AnsweringModel AgentChatPanel::answering_model() const {
     AnsweringModel m;
-    auto& llm = ai_chat::LlmService::instance();
-    const auto use_global = [&m, &llm]() {
-        if (llm.is_configured()) {
-            m.provider = llm.active_provider();
-            m.model = llm.active_model();
+    const auto use_global = [&m]() {
+        const ResolvedLlmProfile model = ai_chat::LlmService::instance().agent_model();
+        if (!ai_chat::ProviderCatalog::is_blocked(model.provider, model.base_url)) {
+            m.provider = model.provider;
+            m.model = model.model_id;
             m.ok = true;
         }
     };
@@ -842,16 +854,21 @@ void AgentChatPanel::update_llm_status() {
 
 // ── send_message ─────────────────────────────────────────────────────────────
 
+void AgentChatPanel::run_with_history(QJsonObject config) {
+    if (!history_.isEmpty())
+        config["history"] = history_;
+    pending_request_id_ = services::AgentService::instance().run_agent_streaming(last_query_, config);
+}
+
 void AgentChatPanel::send_message() {
     const QString text = input_edit_->toPlainText().trimmed();
     if (text.isEmpty() || executing_)
         return;
 
     // Guard: something must answer. A saved agent with its own LLM profile can
-    // answer even when no global provider is set (AgentService embeds its model);
-    // a background task resolves on its own side, so it keeps the global check.
-    auto& llm = ai_chat::LlmService::instance();
-    if (run_as_task_ ? !llm.is_configured() : !answering_model().ok) {
+    // answer even when no global provider is set (AgentService embeds its model,
+    // for a background task too).
+    if (!answering_model().ok) {
         add_system_bubble(tr("No LLM provider configured. Go to Settings > LLM Configuration to set one up."));
         return;
     }
@@ -866,6 +883,7 @@ void AgentChatPanel::send_message() {
 
     // Build enriched query: prepend portfolio context if one is selected
     const QString pf_ctx = build_portfolio_context();
+    last_text_ = text;
     last_query_ = pf_ctx.isEmpty() ? text : QString("%1\n\nUser question: %2").arg(pf_ctx, text);
 
     // Show which portfolio is active in the status bar
@@ -904,7 +922,7 @@ void AgentChatPanel::send_message() {
         QJsonObject config;
         if (!agent_id.isEmpty())
             config["agent_id"] = agent_id;
-        pending_request_id_ = services::AgentService::instance().run_agent_streaming(last_query_, config);
+        run_with_history(config);
     }
 }
 
@@ -1231,6 +1249,7 @@ void AgentChatPanel::clear_chat() {
     // Null streaming refs before deleting widgets
     streaming_bubble_widget_ = nullptr;
     streaming_text_.clear();
+    history_ = {};
     show_typing(false);
     set_executing(false);
 

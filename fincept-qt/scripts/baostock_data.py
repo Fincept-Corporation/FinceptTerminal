@@ -12,6 +12,8 @@ import time
 from datetime import datetime
 from typing import Any, Dict, List
 
+import fincept_connector as fc
+
 try:
     import baostock as bs
     import pandas as pd
@@ -20,7 +22,9 @@ except ImportError as e:
         json.dumps(
             {
                 "success": False,
-                "error": f"Missing dependency: {e}",
+                "error": f"BaoStock needs the Python package {e.name!r}, which is not installed: open "
+                         "Settings > Python Env and press Install Missing",
+                "code": "not_supported",
                 "data": [],
             },
             ensure_ascii=True,
@@ -31,6 +35,18 @@ except ImportError as e:
 
 def _now_ts() -> int:
     return int(datetime.now().timestamp())
+
+
+def _report_period(year: str, quarter: str, today: str = "") -> tuple:
+    """(year, quarter) of a financial report. Without a year: the newest one every company must have
+    filed (deadlines: end of April, August and October); a year alone means its annual report."""
+    if year:
+        return year, quarter or "4"
+    this_year, month = (int(x) for x in (today or fc.ago())[:7].split("-"))
+    for from_month, newest in ((11, "3"), (9, "2"), (5, "1")):
+        if month >= from_month:
+            return str(this_year), newest
+    return str(this_year - 1), "3"
 
 
 class BaoStockWrapper:
@@ -65,7 +81,8 @@ class BaoStockWrapper:
                 df[col] = df[col].astype(str)
         df = df.replace([float("inf"), float("-inf")], None)
         df = df.where(pd.notna(df), None)
-        return df.to_dict(orient="records")
+        # BaoStock hands every figure over as text.
+        return fc.numeric_columns(df.to_dict(orient="records"))
 
     def _query_to_df(self, rs) -> pd.DataFrame:
         if rs.error_code != "0":
@@ -134,10 +151,13 @@ class BaoStockWrapper:
         return self._query_safe(bs.query_stock_basic, code=code, code_name=code_name)
 
     def get_trade_dates(
-        self, start_date: str = "2024-01-01", end_date: str = "2024-12-31"
+        self, start_date: str = "", end_date: str = ""
     ) -> Dict[str, Any]:
+        """Without dates: this year."""
         return self._query_safe(
-            bs.query_trade_dates, start_date=start_date, end_date=end_date
+            bs.query_trade_dates,
+            start_date=start_date or fc.ago(fmt="%Y-01-01"),
+            end_date=end_date or fc.ago(fmt="%Y-12-31"),
         )
 
     def get_hs300_stocks(self, date: str = "") -> Dict[str, Any]:
@@ -156,52 +176,59 @@ class BaoStockWrapper:
         return self._query_safe(bs.query_stock_industry, code="", date=date)
 
     def get_stock_profit_data(
-        self, code: str, year: str = "2024", quarter: str = "4"
+        self, code: str, year: str = "", quarter: str = ""
     ) -> Dict[str, Any]:
+        year, quarter = _report_period(year, quarter)
         return self._query_safe(
             bs.query_profit_data, code=code, year=year, quarter=quarter
         )
 
     def get_stock_growth_data(
-        self, code: str, year: str = "2024", quarter: str = "4"
+        self, code: str, year: str = "", quarter: str = ""
     ) -> Dict[str, Any]:
+        year, quarter = _report_period(year, quarter)
         return self._query_safe(
             bs.query_growth_data, code=code, year=year, quarter=quarter
         )
 
     def get_stock_balance_data(
-        self, code: str, year: str = "2024", quarter: str = "4"
+        self, code: str, year: str = "", quarter: str = ""
     ) -> Dict[str, Any]:
+        year, quarter = _report_period(year, quarter)
         return self._query_safe(
             bs.query_balance_data, code=code, year=year, quarter=quarter
         )
 
     def get_stock_cash_flow_data(
-        self, code: str, year: str = "2024", quarter: str = "4"
+        self, code: str, year: str = "", quarter: str = ""
     ) -> Dict[str, Any]:
+        year, quarter = _report_period(year, quarter)
         return self._query_safe(
             bs.query_cash_flow_data, code=code, year=year, quarter=quarter
         )
 
     def get_stock_dupont_data(
-        self, code: str, year: str = "2024", quarter: str = "4"
+        self, code: str, year: str = "", quarter: str = ""
     ) -> Dict[str, Any]:
+        year, quarter = _report_period(year, quarter)
         return self._query_safe(
             bs.query_dupont_data, code=code, year=year, quarter=quarter
         )
 
     def get_stock_operation_data(
-        self, code: str, year: str = "2024", quarter: str = "4"
+        self, code: str, year: str = "", quarter: str = ""
     ) -> Dict[str, Any]:
+        year, quarter = _report_period(year, quarter)
         return self._query_safe(
             bs.query_operation_data, code=code, year=year, quarter=quarter
         )
 
     def get_stock_dividend_data(
-        self, code: str, year: str = "2024", year_type: str = "report"
+        self, code: str, year: str = "", year_type: str = "report"
     ) -> Dict[str, Any]:
+        """Without a year: the dividends for last year's results."""
         return self._query_safe(
-            bs.query_dividend_data, code=code, year=year, yearType=year_type
+            bs.query_dividend_data, code=code, year=year or fc.ago(years=1, fmt="%Y"), yearType=year_type or "report"
         )
 
     def get_stock_adjust_factor(
@@ -237,11 +264,12 @@ class BaoStockWrapper:
     def get_stock_k_data(
         self,
         code: str,
-        start_date: str = "2024-01-01",
-        end_date: str = "2024-12-31",
+        start_date: str = "",
+        end_date: str = "",
         frequency: str = "d",
         adjustflag: str = "3",
     ) -> Dict[str, Any]:
+        """Without dates: the last twelve months."""
         fields = (
             "date,code,open,high,low,close,preclose,volume,amount,adjustflag,"
             "turn,tradestatus,pctChg,isST"
@@ -250,10 +278,10 @@ class BaoStockWrapper:
             bs.query_history_k_data_plus,
             code=code,
             fields=fields,
-            start_date=start_date,
-            end_date=end_date,
-            frequency=frequency,
-            adjustflag=adjustflag,
+            start_date=start_date or fc.ago(years=1),
+            end_date=end_date or fc.ago(),
+            frequency=frequency or "d",
+            adjustflag=adjustflag or "3",
         )
 
     def get_deposit_rate_data(

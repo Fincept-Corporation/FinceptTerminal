@@ -87,6 +87,10 @@ class ReportDataBinder : public QObject {
     /// The recipe a block is fetched with: its binding with the report's {{variables}}
     /// expanded (a block bound to {{symbol}} follows the variable).
     static report::Binding effective_binding(const report::ReportComponent& comp, const report::ReportMetadata& meta);
+    /// The block's data is older than its source allows and newer data exists: a price block is
+    /// not out of date because a night or a weekend has passed (ReportMarketTime.h).
+    static bool is_out_of_date(const report::ReportComponent& comp, const report::ReportMetadata& meta,
+                               const QDateTime& now = QDateTime::currentDateTime());
 
     BlockState state(int component_id) const { return states_.value(component_id); }
     bool busy() const { return !jobs_.isEmpty(); }
@@ -117,6 +121,8 @@ class ReportDataBinder : public QObject {
         QObject* scope = nullptr; ///< owns this run's subscriptions, connections and timer
         bool running = false;
         bool settled = false;
+        /// An older value the hub already held, under its own time: used when the refresh fails.
+        BindFetchResult held;
     };
     using JobPtr = std::shared_ptr<Job>;
 
@@ -129,6 +135,15 @@ class ReportDataBinder : public QObject {
     void set_state(int component_id, State s, const QString& message = {});
     void note_batch_done(int component_id, bool ok);
     int timeout_ms(const report::Binding& b) const;
+
+    /// Settle with what was held before the refresh, else with the failure.
+    void settle_failed(const JobPtr& job, const QString& why);
+    /// One hub topic for a job: asks for a new value and shapes it with the time it was
+    /// published. The hub replays the value it holds first; that one answers only when it is
+    /// younger than `replay_ms`.
+    template <typename T>
+    void run_topic(const JobPtr& job, const QString& topic, qint64 replay_ms,
+                   std::function<BindFetchResult(const T&, const QDateTime& published)> shape);
 
     // Sources (each settles the job exactly once: result, error or timeout).
     void run_quote(const JobPtr& job);

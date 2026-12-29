@@ -1,20 +1,19 @@
 // src/screens/equity_research/EquityOptionsTab.cpp
 #include "screens/equity_research/EquityOptionsTab.h"
 
+#include "screens/equity_research/EquityExchangeChain.h"
+#include "screens/equity_research/EquityResearchFormat.h"
 #include "screens/equity_research/EquityResearchUi.h"
+#include "services/fincept_data/FinceptDataParse.h"
+#include "services/fincept_data/FinceptDataService.h"
+#include "services/options/ExchangeOptionsService.h"
 #include "ui/charts/BarChart.h"
 #include "ui/charts/TimeSeriesChart.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/tables/BarCellDelegate.h"
-#include "ui/widgets/ThemeHelpers.h"
-
-#include <cmath>
-
-#include "screens/equity_research/EquityResearchFormat.h"
-#include "services/fincept_data/FinceptDataParse.h"
-#include "services/fincept_data/FinceptDataService.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/ProAnalytics.h"
+#include "ui/widgets/ThemeHelpers.h"
 
 #include <QComboBox>
 #include <QDate>
@@ -25,9 +24,15 @@
 #include <QTimer>
 #include <QVBoxLayout>
 
+#include <algorithm>
+#include <cmath>
+#include <utility>
+
 namespace fincept::screens {
 
 namespace fd = services::fincept_data;
+using services::options::ExchangeOptionsService;
+using services::options::FreeOptionChainService;
 
 namespace equity_options_tab_detail {
 
@@ -55,6 +60,8 @@ EquityOptionsTab::EquityOptionsTab(QWidget* parent) : EquityDataTab(QStringLiter
 }
 
 EquityOptionsTab::~EquityOptionsTab() {
+    if (exchange_req_)
+        FreeOptionChainService::instance().cancel(exchange_req_);
     // The combo boxes outlive this class's members during QWidget teardown (children are
     // deleted later): make sure no model-driven index change can reach a handler here.
     if (expiry_combo_)
@@ -174,8 +181,11 @@ void EquityOptionsTab::build_ui() {
 }
 
 QStringList EquityOptionsTab::headers() const {
-    const QString delta = tr("Δ"), gamma = tr("Γ"), theta = tr("Θ"), vega = tr("VEGA"), iv = tr("IV"),
-                  oi = tr("OI"), vol = tr("VOL"), bid = tr("BID"), ask = tr("ASK"), last = tr("LAST");
+    const QString delta = tr("Δ"), gamma = tr("Γ"), theta = tr("Θ"), vega = tr("VEGA"), iv = tr("IV"), oi = tr("OI"),
+                  vol = tr("VOL"), bid = tr("BID"), ask = tr("ASK"),
+                  last = exchange_chain_ && exchange_chain_->basis == services::options::market::PriceBasis::Settlement
+                             ? tr("SETTLE")
+                             : tr("LAST");
     return {delta, gamma, theta, vega, iv,  oi,  vol, bid,   ask,   last, tr("STRIKE"),
             last,  bid,   ask,   vol,  oi,  iv,  delta, gamma, theta, vega};
 }
@@ -209,10 +219,8 @@ QString EquityOptionsTab::loading_text() const {
 }
 
 QString EquityOptionsTab::not_found_text(const fd::DataError& e) const {
-    // "No options on 'AAPL' expire on 2026-11-21" is about the expiration, not the symbol.
-    if (e.message.contains(QLatin1String("expire on"), Qt::CaseInsensitive))
-        return e.message;
-    return tr("No listed options for %1.").arg(symbol());
+    // The service says what is missing and why: the symbol, the expiration, or the source itself.
+    return e.message.isEmpty() ? tr("No listed options for %1.").arg(symbol()) : e.message;
 }
 
 void EquityOptionsTab::clear_view() {
@@ -220,6 +228,12 @@ void EquityOptionsTab::clear_view() {
     pagination_ = {};
     last_answer_ = {};
     expiration_.clear();
+    exchange_chain_.reset();
+    if (exchange_req_)
+        FreeOptionChainService::instance().cancel(std::exchange(exchange_req_, 0));
+    const QVariant risk = free_of_charge() ? QVariant() : QVariant(QStringLiteral("spend"));
+    expiry_combo_->setProperty("fincept_agent_risk", risk);
+    strikes_combo_->setProperty("fincept_agent_risk", risk);
     {
         const QSignalBlocker block(expiry_combo_);
         expiry_combo_->clear();
@@ -245,10 +259,61 @@ QString EquityOptionsTab::remember_variant() const {
 }
 
 bool EquityOptionsTab::rememberable(const fd::DataResult& r) const {
-    return r.meta.pagination.page <= 1;
+    return r.meta.pagination.page <= 1 && !free_of_charge();
+}
+
+bool EquityOptionsTab::free_of_charge() const {
+    return !symbol().isEmpty() && !ExchangeOptionsService::instance().country_of(symbol()).isEmpty();
+}
+
+void EquityOptionsTab::load_exchange_chain(bool refresh) {
+    if (exchange_chain_ && !refresh) {
+        show_exchange_chain();
+        return;
+    }
+    const quint64 token = start_request();
+    auto& svc = FreeOptionChainService::instance();
+    if (exchange_req_)
+        svc.cancel(exchange_req_);
+    exchange_req_ = svc.fetch(
+        symbol(), QStringLiteral("auto"), refresh, this, [this, token](const FreeOptionChainService::Reply& r) {
+            if (r.stage == FreeOptionChainService::Stage::Saved)
+                return; // the new one follows within seconds
+            exchange_req_ = 0;
+            if (!is_current(token))
+                return;
+            fd::DataResult answer;
+            if (!r.chain) {
+                answer.error.kind = fd::ErrorKind::NotFound; // the sentence says why
+                answer.error.message = r.message;
+                finish(answer);
+                return;
+            }
+            exchange_chain_ = r.chain;
+            const QDateTime now = QDateTime::currentDateTimeUtc();
+            answer.meta.source_name = r.chain->source_label;
+            answer.meta.as_of = r.chain->quote_time.isValid() ? r.chain->quote_time : r.chain->fetched_at;
+            answer.meta.age_seconds = static_cast<int>(std::max<qint64>(0, answer.meta.as_of.secsTo(now)));
+            answer.received_ms = now.toMSecsSinceEpoch();
+            last_answer_ = answer;
+            finish(answer);
+            show_exchange_chain();
+        });
+}
+
+void EquityOptionsTab::show_exchange_chain() {
+    chain_ = exchange_chain_view(*exchange_chain_, expiration_, strikes_);
+    populate_expirations();
+    populate_underlying(last_answer_);
+    populate_table();
+    update_footer();
 }
 
 void EquityOptionsTab::load_page(int page, bool refresh) {
+    if (free_of_charge()) {
+        load_exchange_chain(refresh);
+        return;
+    }
     const quint64 token = start_request();
     const bool append = page > 1;
     // Later pages pin the expiration the first page answered for (the "nearest" one can roll).
@@ -316,6 +381,20 @@ void EquityOptionsTab::populate_underlying(const fd::DataResult& r) {
     underlying_label_->setText(html);
 
     QStringList feed;
+    if (exchange_chain_) {
+        const auto& c = *exchange_chain_;
+        feed << c.delay << services::options::exchange::quote_clock(c) << ExchangeOptionsService::price_text(c);
+        feed.removeAll(QString());
+        feed_label_->setText(feed.join(QStringLiteral(" · ")));
+        QStringList tip{tr("Prices: %1. IV and Greeks are computed here.").arg(c.source_label)};
+        if (c.multiplier > 0)
+            tip << tr("Contract size %1").arg(num(c.multiplier, 0));
+        if (c.spot_from_options)
+            tip << tr("The underlying's price is what calls and puts imply: the exchange's data has none.");
+        tip += c.notes;
+        feed_label_->setToolTip(tip.join(QLatin1Char('\n')));
+        return;
+    }
     if (r.meta.delayed_minutes > 0)
         feed << tr("%1-MIN DELAYED").arg(r.meta.delayed_minutes);
     if (!r.meta.source_time.isEmpty())
@@ -325,10 +404,11 @@ void EquityOptionsTab::populate_underlying(const fd::DataResult& r) {
     if (!chain_.greeks_available)
         feed << tr("no Greeks from this source");
     feed_label_->setText(feed.join(QStringLiteral(" · ")));
-    feed_label_->setToolTip(chain_.greeks_available
-                                ? tr("Cboe delayed quotes with implied volatility and Greeks")
-                                : tr("Cboe does not list this underlying; the fallback source (Yahoo Finance) has no "
-                                     "Greeks and serves one expiration per request"));
+    // Whose quotes these are is the service's to say; it changes with what the sources allow.
+    const QString source = r.meta.source_name.isEmpty() ? r.meta.source : r.meta.source_name;
+    feed_label_->setToolTip(source.isEmpty()          ? QString()
+                            : chain_.greeks_available ? tr("Quotes, implied volatility and Greeks: %1").arg(source)
+                                                      : tr("Quotes: %1. This source gives no Greeks.").arg(source));
 }
 
 void EquityOptionsTab::populate_table() {
@@ -543,7 +623,11 @@ void EquityOptionsTab::update_analytics() {
         }
     }
     if (fd::has(max_pain) && (call_oi > 0 || put_oi > 0))
-        parts << tr("<b>Max pain</b> %1 (within the loaded strikes)").arg(num(max_pain, 2));
+        parts << tr("<b>Max pain</b> %1").arg(num(max_pain, 2));
+    if (!parts.isEmpty())
+        parts << tr("(put/call and max pain: of the %1 strikes loaded, %2 to %3)")
+                     .arg(rows.size())
+                     .arg(num(rows.first().strike, 2), num(rows.last().strike, 2));
     const int atm = fd::at_the_money_row(rows, spot);
     if (atm >= 0 && fd::has(spot) && spot > 0) {
         const fd::OptionContract* c = rows[atm].call >= 0 ? &chain_.contracts[rows[atm].call] : nullptr;
@@ -565,7 +649,9 @@ void EquityOptionsTab::update_analytics() {
         if (fd::has(atm_iv))
             parts << tr("<b>ATM IV</b> %1").arg(ou::fraction_pct(atm_iv, 1, false));
     }
-    parts << tr("IV term structure needs one request per expiration (credit-metered) — pick expirations above to compare");
+    if (!exchange_chain_)
+        parts << tr(
+            "IV term structure needs one request per expiration (credit-metered) — pick expirations above to compare");
     analytics_label_->setText(parts.join(QStringLiteral(" · ")));
 }
 

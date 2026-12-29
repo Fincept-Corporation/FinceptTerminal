@@ -12,12 +12,16 @@ Model (year y = 1..3, all amounts in the user's currency, rates as fractions):
 NI_y grows from the supplied net income at the supplied earnings growth (0 = flat). Pre-tax effects are taxed at the
 supplied rate whatever their sign (the usual simplification: a loss is assumed to shield other income).
 
+project() continues the same model to a pro forma income statement of up to 10 years (merger_model.py pro_forma), so
+its year 1 is the year 1 of the accretion headline.
+
 Nothing is assumed silently: a figure the model needs and the caller did not give is reported in `missing_inputs`
 (and the run fails with that message); every rule used is listed under `assumptions`.
 """
 from typing import Any, Dict, List, Optional, Tuple
 
 _YEARS = 3
+_MAX_PROJECTION_YEARS = 10
 
 
 def _num(d: Dict[str, Any], *keys, default=None) -> Optional[float]:
@@ -86,12 +90,14 @@ def normalize(p: Dict[str, Any]) -> Dict[str, Any]:
                  _num(p, "integration_costs_y2", default=0.0), _num(p, "integration_costs_y3", default=0.0)]
     integ = [float(x or 0.0) for x in integ[:_YEARS]] + [0.0] * max(0, _YEARS - len(integ))
 
-    cash_cons = price * cash_pct
     cash_used = _num(p, "cash_from_balance_sheet", "acquirer_cash_used", default=0.0)
-    cash_used = min(max(cash_used, 0.0), cash_cons)
+    cash_used = max(cash_used, 0.0)  # what is available; _year() caps it at each cell's own cash part
     return {
         "acq_ni": acq_ni, "acq_shares": acq_shares, "acq_price": acq_price or 0.0, "tgt_ni": tgt_ni,
-        "acq_revenue": _num(acq, "revenue"), "tgt_revenue": _num(tgt, "revenue"),
+        "acq_revenue": _num(acq, "revenue", default=_num(p, "acquirer_revenue")),
+        "tgt_revenue": _num(tgt, "revenue", default=_num(p, "target_revenue")),
+        "acq_ebitda": _num(acq, "ebitda", default=_num(p, "acquirer_ebitda")),
+        "tgt_ebitda": _num(tgt, "ebitda", default=_num(p, "target_ebitda")),
         "price": price, "premium": _num(p, "premium"), "cash_pct": cash_pct,
         "cash_used": cash_used,
         "cost_of_debt": _num(p, "cost_of_debt", "debt_interest_rate", default=0.0),
@@ -106,7 +112,8 @@ def normalize(p: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _year(x: Dict[str, Any], y: int, price: float, cash_pct: float, synergies: float) -> Dict[str, float]:
-    """Year y (1-based) of the deal at `price`, `cash_pct`, run-rate `synergies`."""
+    """Year y (1-based) of the deal at `price`, `cash_pct`, run-rate `synergies`. The inputs cover three years: later
+    ones keep the year-3 share of the synergies and have no integration costs."""
     t = x["tax_rate"]
     acq_ni = x["acq_ni"] * (1.0 + x["acq_growth"]) ** (y - 1)
     tgt_ni = x["tgt_ni"] * (1.0 + x["tgt_growth"]) ** (y - 1)
@@ -115,8 +122,8 @@ def _year(x: Dict[str, Any], y: int, price: float, cash_pct: float, synergies: f
     new_debt = cash_cons - cash_used
     stock = price - cash_cons
     new_shares = stock / x["acq_price"] if stock > 0 else 0.0
-    syn = synergies * x["phase"][y - 1]
-    integ = x["integration"][y - 1]
+    syn = synergies * x["phase"][min(y, _YEARS) - 1]
+    integ = x["integration"][y - 1] if y <= _YEARS else 0.0
     amort = x["amortization"]
     interest = new_debt * x["cost_of_debt"]
     forgone = cash_used * x["cash_yield"]
@@ -297,4 +304,94 @@ def analyze(p: Dict[str, Any]) -> Dict[str, Any]:
                         "only."]
     if be is None:
         out.setdefault("notes", []).append("Breakeven synergies need some synergies realised in year 1.")
+    return out
+
+
+def _both(a: Optional[float], b: Optional[float]) -> Optional[float]:
+    """Sum of the two companies' figures; None unless both were given (half a sum is not the combined figure)."""
+    return None if a is None or b is None else a + b
+
+
+def _standalone_vs_pro_forma(standalone: float, pro_forma: float) -> Dict[str, Optional[float]]:
+    diff = pro_forma - standalone
+    return {"standalone_combined": standalone, "pro_forma": pro_forma, "difference": diff,
+            "difference_pct": diff / abs(standalone) * 100.0 if standalone else None}
+
+
+def project(p: Dict[str, Any]) -> Dict[str, Any]:
+    """Pro forma income statement of years 1..`years` (at most 10) with the inputs of the accretion analysis.
+
+    `revenue_growth` (fraction a year) grows revenue, EBITDA and net income of both companies after year 1, that is
+    with their margins unchanged. EBITDA needs both companies' EBITDA; without it the figure is left out and named in
+    `missing_inputs`, never estimated from revenue.
+    """
+    x = normalize(p)
+    years = int(min(max(_num(p, "years", "year", default=1.0), 1.0), float(_MAX_PROJECTION_YEARS)))
+    growth = _num(p, "revenue_growth", default=0.0)
+    if growth <= -1.0:
+        raise ValueError("The yearly revenue growth must be above -100%.")
+    x = dict(x, acq_growth=growth, tgt_growth=growth)
+    revenue = _both(x["acq_revenue"], x["tgt_revenue"])
+    ebitda = _both(x["acq_ebitda"], x["tgt_ebitda"])
+
+    rows = []
+    for y in range(1, years + 1):
+        yr = _year(x, y, x["price"], x["cash_pct"], x["synergies"])
+        scale = (1.0 + growth) ** (y - 1)
+        row = {"year": y}
+        if revenue is not None:
+            row["revenue"] = revenue * scale
+        if ebitda is not None:
+            row["ebitda"] = ebitda * scale + yr["synergies_realized"] - yr["integration_costs"]
+            if revenue:
+                row["ebitda_margin_pct"] = row["ebitda"] / row["revenue"] * 100.0
+        row.update({k: yr[k] for k in ("synergies_realized", "integration_costs", "amortization",
+                                       "interest_on_new_debt", "interest_forgone_on_cash")})
+        row["net_income"] = yr["pro_forma_net_income"]
+        if revenue:
+            row["net_margin_pct"] = row["net_income"] / row["revenue"] * 100.0
+        row["pro_forma_shares"] = yr["pro_forma_shares"]
+        row["eps"] = yr["pro_forma_eps"]
+        row["standalone_eps"] = yr["standalone_eps"]
+        row["accretion_dilution_pct"] = yr["accretion_dilution_pct"]
+        rows.append(row)
+
+    first = rows[0]
+    comparison = {"net_income": _standalone_vs_pro_forma(x["acq_ni"] + x["tgt_ni"], first["net_income"])}
+    if revenue is not None:
+        comparison["revenue"] = _standalone_vs_pro_forma(revenue, first["revenue"])
+    if ebitda is not None:
+        comparison["ebitda"] = _standalone_vs_pro_forma(ebitda, first["ebitda"])
+
+    assumptions = ["Year 1 uses the figures and deal terms of the accretion/dilution analysis, so its EPS is the same."]
+    if years > 1:
+        assumptions.append("After year 1 revenue and profit of both companies grow %.1f%% a year with unchanged "
+                           "margins." % (growth * 100.0))
+        assumptions.append("New debt is not repaid, the new intangibles are amortised every year, synergies stay at "
+                           "their year-3 level after year 3 and integration costs end with year 3.")
+    if ebitda is not None:
+        assumptions.append("EBITDA includes the synergies realised and is after integration costs.")
+    out = {
+        "pro_forma": dict(rows[-1]),
+        "year": years,
+        "revenue_growth": growth,
+        "projections": rows,
+        "standalone_vs_proforma": comparison,
+        "assumptions": assumptions,
+    }
+    notes, missing = [], []
+    if ebitda is None:
+        missing = [k for k, v in (("acquirer_ebitda", x["acq_ebitda"]), ("target_ebitda", x["tgt_ebitda"])) if v is None]
+        who = {"acquirer_ebitda": "the acquirer's", "target_ebitda": "the target's"}
+        notes.append("Combined EBITDA is not shown: it needs %s EBITDA." % " and ".join(who[k] for k in missing))
+    earnings_growth = _num(p, "earnings_growth")
+    if years > 1 and earnings_growth is not None and abs(earnings_growth - growth) > 1e-9:
+        notes.append("The accretion/dilution analysis grows earnings %.1f%% a year instead of %.1f%%: its years 2 and 3 "
+                     "differ from these." % (earnings_growth * 100.0, growth * 100.0))
+    if first["accretion_dilution_pct"] is None:
+        notes.append("The acquirer's standalone EPS is zero or negative, so accretion has no percentage.")
+    if notes:
+        out["notes"] = notes
+    if missing:
+        out["missing_inputs"] = missing
     return out

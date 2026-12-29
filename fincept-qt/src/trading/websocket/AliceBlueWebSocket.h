@@ -17,7 +17,7 @@ namespace fincept::trading {
 /// Usage:
 ///   auto* ws = new AliceBlueWebSocket(client_id, jwt, this);
 ///   connect(ws, &AliceBlueWebSocket::tick_received, this, &MyWidget::on_tick);
-///   ws->subscribe({"NSE|22", "NSE|2885"});
+///   ws->set_instruments(listings);
 ///   ws->open();
 class AliceBlueWebSocket : public NorenWebSocket {
     Q_OBJECT

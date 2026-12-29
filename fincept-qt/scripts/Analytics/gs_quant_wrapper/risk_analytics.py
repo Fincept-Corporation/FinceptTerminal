@@ -720,8 +720,9 @@ class RiskAnalytics:
         dividend_yield: float = 0.0
     ) -> float:
         """
-        Calculate color - d(gamma)/d(time)
-        Third order Greek measuring gamma decay
+        Calculate color - change in gamma as a calendar day passes
+        Third order Greek measuring gamma decay (same time convention as theta / charm / veta:
+        positive for an at-the-money option, whose gamma grows towards expiry).
         """
         r = risk_free_rate if risk_free_rate is not None else self.config.risk_free_rate
         d1 = self._calculate_d1(spot, strike, time_to_expiry, volatility, r, dividend_yield)
@@ -731,7 +732,8 @@ class RiskAnalytics:
 
         term1 = 2 * (r - dividend_yield) * time_to_expiry - d2 * volatility * np.sqrt(time_to_expiry)
 
-        color = -np.exp(-dividend_yield * time_to_expiry) * pdf_d1 / \
+        # d(gamma)/d(time to expiry) is minus this; time passing shortens the time to expiry.
+        color = np.exp(-dividend_yield * time_to_expiry) * pdf_d1 / \
                 (2 * spot * time_to_expiry * volatility * np.sqrt(time_to_expiry)) * \
                 (2 * dividend_yield * time_to_expiry + 1 + d1 * term1 / \
                  (volatility * np.sqrt(time_to_expiry)))
@@ -1557,7 +1559,7 @@ class RiskAnalytics:
         # Risk Metrics
         vol = returns.std() * np.sqrt(self.config.annualization_factor)
         cumulative = (1 + returns).cumprod()
-        running_max = cumulative.cummax()
+        running_max = cumulative.cummax().clip(lower=1.0)
         drawdown = (cumulative - running_max) / running_max
 
         report['risk_metrics'] = {
@@ -1592,26 +1594,23 @@ class RiskAnalytics:
 
         return report
 
-    def _calculate_sortino(self, returns: pd.Series, target: float = 0) -> float:
-        """Calculate Sortino ratio"""
-        excess = returns - target / self.config.annualization_factor
-        downside = returns[returns < target / self.config.annualization_factor]
-        downside_std = downside.std() * np.sqrt(self.config.annualization_factor)
+    def _calculate_sortino(self, returns: pd.Series, target: float = 0) -> Optional[float]:
+        """Sortino ratio on the downside deviation, the shortfall below the target over ALL days
+        (the spread of the losing days alone is 0 when all losses are equal). None without a loss."""
+        periods = self.config.annualization_factor
+        excess = returns - target / periods
+        downside = float(np.sqrt(np.mean(np.minimum(excess, 0.0) ** 2)) * np.sqrt(periods))
+        return float(excess.mean() * periods / downside) if downside > 0 else None
 
-        if downside_std == 0:
-            return 0.0
-
-        return float(excess.mean() * self.config.annualization_factor / downside_std)
-
-    def _calculate_calmar(self, returns: pd.Series) -> float:
-        """Calculate Calmar ratio"""
+    def _calculate_calmar(self, returns: pd.Series) -> Optional[float]:
+        """Calmar ratio; None without a drawdown to divide by."""
         cumulative = (1 + returns).cumprod()
-        running_max = cumulative.cummax()
+        running_max = cumulative.cummax().clip(lower=1.0)
         drawdown = (cumulative - running_max) / running_max
         max_dd = abs(drawdown.min())
 
         if max_dd == 0:
-            return 0.0
+            return None
 
         annual_return = returns.mean() * self.config.annualization_factor
         return float(annual_return / max_dd)

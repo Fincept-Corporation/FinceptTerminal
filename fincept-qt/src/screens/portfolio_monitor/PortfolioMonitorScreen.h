@@ -87,13 +87,8 @@ class PortfolioMonitorScreen : public QWidget {
     void rebuild_tree(QTreeWidget* tree, const QVector<trading::AggRow>& rows, bool holdings,
                       QHash<QString, QTreeWidgetItem*>& index);
     void fill_parent(QTreeWidgetItem* item, const trading::AggRow& row, bool holdings);
-    void confirm_exit_child(const QString& account_id, const QString& broker_label, const QString& symbol,
-                            const QString& exchange, const QString& product, double qty);
-    /// LIVE holdings EXIT: a delivery holding is not in the broker's positions book, so
-    /// close_position() answers "Position not found" — sell it with a delivery MARKET order.
-    void confirm_sell_holding(const QString& account_id, const QString& broker_label, const QString& symbol,
-                              const QString& exchange, double qty);
-    void confirm_exit_symbol(const QString& symbol, const QString& exchange, bool holdings, int n_accounts);
+    /// Asks, then closes every line of `row`: positions by their product, holdings with delivery sales.
+    void confirm_exit(const trading::AggRow& row, bool holdings);
     /// Right-click on a row: "Open in …" (nav.open_symbol), copy, CSV export.
     void show_row_menu(QTreeWidget* tree, bool holdings, const QPoint& pos);
     void export_csv(bool holdings);
@@ -113,6 +108,7 @@ class PortfolioMonitorScreen : public QWidget {
     QLabel* sum_holdings_pnl_ = nullptr;
     QLabel* sum_return_ = nullptr;
     QLabel* sum_accounts_ = nullptr;
+    QLabel* sum_note_ = nullptr; // what the totals leave out
     QLabel* toast_ = nullptr;
 
     QTabWidget* tabs_ = nullptr;
@@ -122,7 +118,7 @@ class PortfolioMonitorScreen : public QWidget {
     TreePage hold_page_;
     QTimer* await_timer_ = nullptr;
 
-    // "symbol|exchange" → parent item, for in-place tick patching
+    // "symbol|exchange|currency" → parent item, for in-place tick patching
     QHash<QString, QTreeWidgetItem*> pos_index_;
     QHash<QString, QTreeWidgetItem*> hold_index_;
 

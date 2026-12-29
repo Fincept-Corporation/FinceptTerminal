@@ -42,9 +42,9 @@ class NewsCorrelationService : public QObject {
 
     static NewsCorrelationService& instance();
 
-    /// Detect correlation signals over `articles` (synchronous; the callback runs
-    /// before this returns).
-    void detect_signals(const QVector<NewsArticle>& articles, const SignalsCallback& cb);
+    /// Detect correlation signals over `articles` on a worker thread; the callback
+    /// runs later on this service's (GUI) thread. Call it there, too.
+    void detect_signals(const QVector<NewsArticle>& articles, SignalsCallback cb);
 
     /// Prediction-market odds (Manifold, play money). Served from cache when fresh.
     void fetch_predictions(PredictionCallback cb);

@@ -5,6 +5,8 @@
 #include "core/logging/Logger.h"
 #include "storage/repositories/ScanEventRepository.h"
 #include "storage/repositories/ScanWatchRepository.h"
+#include "ui/formatting/DateFormat.h"
+#include "ui/formatting/FormatWidgets.h"
 #include "ui/theme/Theme.h"
 
 #include <QAbstractItemView>
@@ -31,11 +33,6 @@ constexpr int kScanAlertsRowHeight = 22;
 constexpr const char* kScanAlertsTestDetail = "test fire";
 constexpr const char* kScanAlertsTestSymbol = "TEST";
 
-QString scanalerts_time_text(qint64 ms) {
-    const QDateTime when = QDateTime::fromMSecsSinceEpoch(ms);
-    return when.date() == QDate::currentDate() ? when.toString(QStringLiteral("HH:mm:ss"))
-                                               : when.toString(QStringLiteral("dd MMM HH:mm"));
-}
 
 /// A row to open Algo Trading for instead of a symbol: a test fire, or no symbol at all.
 bool scanalerts_opens_screen(const QString& symbol, const QString& detail) {
@@ -102,6 +99,7 @@ ScanAlertsWidget::ScanAlertsWidget(const QJsonObject& /*cfg*/, QWidget* parent)
 
     // Title-bar refresh re-reads the persisted history.
     connect(this, &BaseWidget::refresh_requested, this, [this]() { reload_history(); });
+    ui::formatting::on_format_changed(this, [this]() { render(); });
 
     ScanAlertsWidget::retranslateUi(); // qualified: no dynamic dispatch inside a constructor
     apply_styles();
@@ -209,8 +207,8 @@ void ScanAlertsWidget::render() {
         const Alert& a = alerts_[i];
         const bool opens_screen = scanalerts_opens_screen(a.symbol, a.detail);
         const QString name = watch_name(a.watch_id);
-        const QString fired =
-            QDateTime::fromMSecsSinceEpoch(a.fired_at).toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+        const QDateTime fired_at = QDateTime::fromMSecsSinceEpoch(a.fired_at);
+        const QString fired = ui::formatting::date_time(fired_at, ui::formatting::DateStyle::Medium, true);
 
         QStringList tip{tr("%1 — %2").arg(a.symbol, a.detail)};
         if (!name.isEmpty())
@@ -221,7 +219,7 @@ void ScanAlertsWidget::render() {
         const QString tooltip = tip.join(QLatin1Char('\n'));
 
         QTableWidgetItem* time = scanalerts_cell(table_, i, kScanAlertsColTime);
-        time->setText(scanalerts_time_text(a.fired_at));
+        time->setText(ui::formatting::when(fired_at, true));
         time->setForeground(secondary);
         time->setToolTip(tooltip);
 

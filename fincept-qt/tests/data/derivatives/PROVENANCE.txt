@@ -21,3 +21,12 @@ parser reads), trimmed so the tests stay small:
 Values are delayed market data as published by the sources at that time; they are used only
 as parser and analytics inputs. Re-record with the same commands and the trim tool if the
 script's output format changes.
+
+Fixtures for tests/tst_exchange_options.cpp, recorded on 2026-12-28 with
+scripts/derivatives/exchange_options.py (Taiwan Futures Exchange OpenAPI, Open Government
+Data Licence of Taiwan; end of day of 2026-12-24):
+
+  twii_chain_taifex_sample.json    `exchange_options.py chain ^TWII`, trimmed to 3 expiries and
+                                   strikes within +/-12 % of the index that are multiples of 400.
+  taiwan_underlyings_sample.json   `underlyings TW`, 4 rows, a share first.
+  taiwan_futures_sample.json       `futures TW`, the roots TX, MTX and GDF.

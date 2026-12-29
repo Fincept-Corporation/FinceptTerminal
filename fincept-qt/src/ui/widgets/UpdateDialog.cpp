@@ -2,6 +2,7 @@
 
 #include "app/WindowFrame.h"
 #include "core/logging/Logger.h"
+#include "core/process/HostExec.h"
 #include "core/window/WindowRegistry.h"
 #include "services/updater/UpdateService.h"
 #include "ui/notifications/NotificationService.h"
@@ -600,6 +601,8 @@ void UpdateDialog::render() {
     const UpdateStage stage = svc.stage();
     const QString installed = udlg_app_version();
     const QString latest = svc.latest_version();
+    // The Flatpak cannot replace itself: the system's software installer does it, and the user restarts.
+    const bool in_flatpak = process::host::in_flatpak();
 
     QString title;
     QString body;
@@ -670,8 +673,10 @@ void UpdateDialog::render() {
                 secondary = Action::Close;
                 secondary_text = tr("Later");
                 if (svc.can_self_update() && svc.info().has_asset()) {
-                    note = tr("The update installs over this installation. Your settings and data are kept, "
-                              "and the terminal restarts by itself.");
+                    note = in_flatpak ? tr("Your system's software installer finishes the update. Your settings and "
+                                           "data are kept. When it is done, close the terminal and open it again.")
+                                      : tr("The update installs over this installation. Your settings and data are "
+                                           "kept, and the terminal restarts by itself.");
                     primary = Action::UpdateNow;
                     primary_text = tr("Update now");
                 } else {
@@ -687,8 +692,10 @@ void UpdateDialog::render() {
             }
             case UpdateStage::Downloading:
                 title = tr("Downloading update");
-                body = tr("Downloading Fincept Terminal %1. The terminal restarts by itself once the update is "
-                          "installed.")
+                body = (in_flatpak ? tr("Downloading Fincept Terminal %1. Your system's software installer opens when "
+                                        "the download is ready.")
+                                   : tr("Downloading Fincept Terminal %1. The terminal restarts by itself once the "
+                                        "update is installed."))
                            .arg(latest);
                 show_progress = true;
                 show_status = true;
@@ -704,9 +711,10 @@ void UpdateDialog::render() {
                 break;
             case UpdateStage::Installing:
                 title = tr("Installing update");
-                body = tr("Installing Fincept Terminal %1. Please wait — the terminal restarts by itself when it "
-                          "is done.")
-                           .arg(latest);
+                body = in_flatpak ? tr("Opening your system's software installer…")
+                                  : tr("Installing Fincept Terminal %1. Please wait — the terminal restarts by itself "
+                                       "when it is done.")
+                                        .arg(latest);
                 show_progress = true;
                 show_status = true;
                 break;

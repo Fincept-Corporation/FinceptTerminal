@@ -22,6 +22,9 @@
 # version Flatpak (`flatpak list`), software centres and the .deb's
 # metadata report for a build of this tree.
 #
+# RULE 3: the What's New page of the in-app Docs tab (page_whats_new) names the
+# current version, so a release never ships with the last one's notes.
+#
 # EXEMPT: the Flathub-form Flatpak manifest. Its main source pins the last
 # release tag that builds in the sandbox, which lags this version by design (a
 # commit cannot pin its own hash), so rule 1 would fail it on every version
@@ -107,6 +110,13 @@ PY
         echo "AppStream ${f#"$ROOT"/}: newest <release> is ${newest}"
     fi
 done < <(find "$PKG_DIR" -type f \( -name '*.metainfo.xml' -o -name '*.appdata.xml' \))
+
+# RULE 3 — the What's New page of the Docs tab.
+WHATS_NEW="${ROOT}/fincept-qt/src/screens/docs/DocsScreen_Pages_Intro.cpp"
+if ! grep -Fq "arg(QStringLiteral(\"${VERSION}\"))" "$WHATS_NEW"; then
+    echo "::error::${WHATS_NEW#"$ROOT"/}: page_whats_new() is not about ${VERSION} — rewrite its text for this version and set the version there"
+    DRIFT=1
+fi
 
 if [ "$DRIFT" -ne 0 ]; then
     echo "::error::packaging metadata is out of sync with CMakeLists.txt (${VERSION}). Update the files listed above."

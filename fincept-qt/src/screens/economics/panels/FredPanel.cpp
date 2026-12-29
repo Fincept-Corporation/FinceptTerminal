@@ -40,7 +40,7 @@ void FredPanel::build_controls(QHBoxLayout* thl) {
 
     preset_combo_ = new QComboBox;
     for (const auto& p : fred_presets())
-        preset_combo_->addItem(p.label, p.series_id);
+        add_choice(preset_combo_, p.label, p.series_id);
     preset_combo_->setMinimumHeight(26);
     preset_combo_->setMinimumWidth(200);
     connect(preset_combo_, &QComboBox::currentIndexChanged, this, [this](int idx) {

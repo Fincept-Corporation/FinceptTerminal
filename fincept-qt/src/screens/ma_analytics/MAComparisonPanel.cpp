@@ -71,7 +71,11 @@ QWidget* MAModulePanel::build_comparison_panel() {
         rank_vl->setSpacing(8);
 
         auto* rank_criteria = new QComboBox(rank);
-        rank_criteria->addItems({"premium", "deal_value", "ev_revenue", "ev_ebitda", "synergies"});
+        rank_criteria->addItem(tr("Premium"), QStringLiteral("premium"));
+        rank_criteria->addItem(tr("Deal value"), QStringLiteral("deal_value"));
+        rank_criteria->addItem(tr("EV / Revenue"), QStringLiteral("ev_revenue"));
+        rank_criteria->addItem(tr("EV / EBITDA"), QStringLiteral("ev_ebitda"));
+        rank_criteria->addItem(tr("Synergies"), QStringLiteral("synergies"));
         rank_criteria->setStyleSheet(QString("QComboBox { background:%1; color:%2; border:1px solid %3;"
                                              "font-family:%4; font-size:%5px; padding:4px 6px; }")
                                          .arg(ui::colors::BG_RAISED(), ui::colors::TEXT_PRIMARY(), ui::colors::BORDER_MED())
@@ -88,7 +92,7 @@ QWidget* MAModulePanel::build_comparison_panel() {
             status_label_->setText(tr("Ranking Deals..."));
             QJsonObject params;
             params["deals"] = deals;
-            params["criteria"] = combo_inputs_["rank_criteria"]->currentText();
+            params["criteria"] = combo_inputs_["rank_criteria"]->currentData().toString();
             MAAnalyticsService::instance().rank_deals(params);
         });
         rank_vl->addWidget(rank_run);

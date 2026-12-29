@@ -10,6 +10,7 @@
 // default columns).
 
 #include <QHash>
+#include <QJsonObject>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -54,11 +55,14 @@ namespace monitor_store {
 QHash<QString, QVector<AlgoEquityPoint>> equity_curves(const QStringList& deployment_ids, qint64 since_ms,
                                                        int max_points = 1500);
 
-/// Fills of one deployment, newest first.
+/// Fills of one deployment, newest first; `limit` < 0 = all of them.
 QVector<AlgoTradeRow> trades(const QString& deployment_id, int limit = 1000);
 
 /// Log lines of one deployment, newest first.
 QVector<AlgoEventRow> events(const QString& deployment_id, int limit = 1000);
+
+/// The summary of a strategy's last backtest (AlgoTradingService::backtest_summary); empty = none.
+QJsonObject last_backtest(const QString& strategy_id);
 
 } // namespace monitor_store
 } // namespace fincept::services::algo

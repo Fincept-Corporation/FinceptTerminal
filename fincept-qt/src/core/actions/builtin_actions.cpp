@@ -9,11 +9,8 @@
 #include "core/keys/KeyConfigManager.h"
 #include "core/keys/WindowCycler.h"
 #include "core/layout/LayoutCatalog.h"
-#include "core/layout/LayoutTypes.h"
-#include "core/layout/WorkspaceMatcher.h"
 #include "core/layout/WorkspaceShell.h"
 #include "core/logging/Logger.h"
-#include "core/symbol/IGroupLinked.h"
 #include "core/symbol/SymbolContext.h"
 #include "core/symbol/SymbolGroup.h"
 #include "core/symbol/SymbolGroupRegistry.h"
@@ -21,15 +18,22 @@
 #include "core/window/WindowRegistry.h"
 #include "screens/launchpad/OnboardingTour.h"
 #include "ui/navigation/CommandBar.h"
+#include "ui/notifications/NotificationService.h"
+#include "ui/widgets/DiagnosticsDialog.h"
 #include "ui/widgets/EnterprisePromo.h"
+#include "ui/workspace/LayoutPrompts.h"
 
 #include <QApplication>
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QPixmap>
 #include <QScreen>
+
+#include <DockWidget.h>
 
 namespace fincept::actions {
 
@@ -73,10 +77,7 @@ Result<void> handler_toggle_chat(const CommandContext& ctx) {
 Result<void> handler_fullscreen(const CommandContext& ctx) {
     if (!ctx.focused_frame)
         return Result<void>::ok();
-    if (ctx.focused_frame->isFullScreen())
-        ctx.focused_frame->showNormal();
-    else
-        ctx.focused_frame->showFullScreen();
+    ctx.focused_frame->toggle_full_screen();
     return Result<void>::ok();
 }
 
@@ -154,105 +155,120 @@ Result<void> handler_toggle_debug_overlay(const CommandContext& ctx) {
 }
 
 // ── Phase 6: layout.* actions ───────────────────────────────────────────────
+//
+// The File menu, the palette, the command bar, search and AI agents all end up here, so
+// this is where a command says what it did (a toast) or why not (its error, which every
+// one of them shows).
 
-Result<void> handler_layout_save(const CommandContext& ctx) {
-    const QString name = ctx.args.value(QStringLiteral("name")).toString().trimmed();
-    if (name.isEmpty())
-        return Result<void>::err("Missing 'name' argument");
+class LayoutCommands {
+    Q_DECLARE_TR_FUNCTIONS(fincept::actions::LayoutCommands)
+  public:
+    static Result<void> fail(const QString& reason) { return Result<void>::err(reason.toStdString()); }
 
-    // Phase 6 final: capture the live shell state via WorkspaceShell.
-    // If a layout with the same name already exists, preserve its UUID +
-    // variant history so the save is "add a new variant / refresh the
-    // frame snapshot," not a name collision.
-    layout::Workspace prev;
-    bool has_prev = false;
-    LayoutId existing_id = LayoutCatalog::instance().find_by_name(name);
-    if (!existing_id.is_null()) {
-        auto load_r = LayoutCatalog::instance().load_workspace(existing_id);
-        if (load_r.is_ok()) {
-            prev = load_r.value();
-            has_prev = true;
-        }
+    static void tell(const QString& message) {
+        ui::ToastService::instance().post(ui::ToastService::Severity::Success, message, QStringLiteral("layout"));
     }
-    layout::Workspace w = layout::WorkspaceShell::capture(name, "user", has_prev ? &prev : nullptr);
 
-    auto r = LayoutCatalog::instance().save_workspace(w);
-    if (r.is_err())
-        return Result<void>::err(r.error());
-    LOG_INFO("BuiltinActions", QString("layout.save: '%1' saved as %2 (%3 frames, %4 variants)")
-                                   .arg(name, r.value().to_string())
-                                   .arg(w.frames.size())
-                                   .arg(w.variants.size()));
-    return Result<void>::ok();
-}
+    /// The layout an argument means: its name, or its id.
+    static LayoutId find(const QString& name_or_id) {
+        const LayoutId id = LayoutCatalog::instance().find_by_name(name_or_id);
+        return id.is_null() ? LayoutId::from_string(name_or_id) : id;
+    }
 
-Result<void> handler_layout_save_as(const CommandContext& ctx) {
-    return handler_layout_save(ctx); // identical for v1; UI will distinguish
-}
+    static QString no_such_layout(const QString& name) { return tr("There is no layout named \"%1\".").arg(name); }
 
-Result<void> handler_layout_switch(const CommandContext& ctx) {
-    const QString name_or_id = ctx.args.value(QStringLiteral("name")).toString().trimmed();
-    if (name_or_id.isEmpty())
-        return Result<void>::err("Missing 'name' argument");
-    LayoutId id = LayoutCatalog::instance().find_by_name(name_or_id);
-    if (id.is_null())
-        id = LayoutId::from_string(name_or_id);
-    if (id.is_null())
-        return Result<void>::err(("No layout named " + name_or_id).toStdString());
+    /// False when `name` belongs to a layout other than `own` that the user wants to keep.
+    /// Not asked again after a dialog that did ("replace").
+    static bool may_replace(const CommandContext& ctx, const QString& name, const LayoutId& own) {
+        const LayoutId same = LayoutCatalog::instance().find_by_name(name);
+        return same.is_null() || same == own || ctx.args.value(QStringLiteral("replace")).toBool() ||
+               ui::LayoutPrompts::confirm_replace(name, ctx.focused_frame);
+    }
 
-    auto r = LayoutCatalog::instance().load_workspace(id);
-    if (r.is_err())
-        return Result<void>::err(r.error());
+    static QString kept(const QString& name) {
+        return tr("Nothing was saved: the layout \"%1\" stays as it was.").arg(name);
+    }
 
-    // Phase 6 final: actually apply the workspace to live frames.
-    const int applied = layout::WorkspaceShell::apply(r.value());
-    LOG_INFO("BuiltinActions", QString("layout.switch: '%1' applied (%2/%3 frames restored)")
-                                   .arg(r.value().name)
-                                   .arg(applied)
-                                   .arg(r.value().frames.size()));
-    return Result<void>::ok();
-}
+    static Result<void> saved(const Result<LayoutId>& done) {
+        if (done.is_err())
+            return Result<void>::err(done.error());
+        LOG_INFO(kBuiltinTag, QString("Layout saved id=%1").arg(done.value().to_string()));
+        tell(tr("Layout \"%1\" saved.").arg(layout::WorkspaceShell::current_name()));
+        return Result<void>::ok();
+    }
 
-Result<void> handler_layout_new(const CommandContext& ctx) {
-    // "New" = save the current state under a fresh name, blank Workspace.
-    layout::Workspace w;
-    w.name = ctx.args.value(QStringLiteral("name")).toString().trimmed();
-    if (w.name.isEmpty())
-        w.name = QStringLiteral("New Layout");
-    w.kind = "user";
-    w.created_at_unix = QDateTime::currentSecsSinceEpoch();
-    w.updated_at_unix = w.created_at_unix;
-    auto r = LayoutCatalog::instance().save_workspace(w);
-    if (r.is_err())
-        return Result<void>::err(r.error());
-    return Result<void>::ok();
-}
+    static Result<void> save_as(const CommandContext& ctx) {
+        const QString name = ctx.args.value(QStringLiteral("name")).toString().trimmed();
+        if (name.isEmpty())
+            return fail(tr("Give the layout a name: layout save_as <name>."));
+        if (!may_replace(ctx, name, layout::WorkspaceShell::current_id()))
+            return fail(kept(name));
+        return saved(layout::WorkspaceShell::save_as(name));
+    }
 
-Result<void> handler_layout_export(const CommandContext& ctx) {
-    const QString name = ctx.args.value(QStringLiteral("name")).toString().trimmed();
-    const QString path = ctx.args.value(QStringLiteral("path")).toString().trimmed();
-    if (name.isEmpty() || path.isEmpty())
-        return Result<void>::err("layout.export needs 'name' and 'path' arguments");
-    LayoutId id = LayoutCatalog::instance().find_by_name(name);
-    if (id.is_null())
-        return Result<void>::err(("No layout named " + name).toStdString());
-    auto r = LayoutCatalog::instance().export_to(id, path);
-    if (r.is_err())
-        return Result<void>::err(r.error());
-    LOG_INFO("BuiltinActions", QString("layout.export: '%1' → %2").arg(name, path));
-    return Result<void>::ok();
-}
+    static Result<void> save(const CommandContext& ctx) {
+        if (!ctx.args.value(QStringLiteral("name")).toString().trimmed().isEmpty())
+            return save_as(ctx); // "layout save Morning"
+        if (layout::WorkspaceShell::current_id().is_null())
+            return fail(tr("No layout is open yet. Give it a name: layout save <name>."));
+        return saved(layout::WorkspaceShell::save_current());
+    }
 
-Result<void> handler_layout_import(const CommandContext& ctx) {
-    const QString path = ctx.args.value(QStringLiteral("path")).toString().trimmed();
-    if (path.isEmpty())
-        return Result<void>::err("layout.import needs 'path' argument");
-    auto r = LayoutCatalog::instance().import_from(path);
-    if (r.is_err())
-        return Result<void>::err(r.error());
-    LOG_INFO("BuiltinActions", QString("layout.import: %1 → uuid %2").arg(path, r.value().to_string()));
-    return Result<void>::ok();
-}
+    static Result<void> open(const CommandContext& ctx) {
+        const QString name = ctx.args.value(QStringLiteral("name")).toString().trimmed();
+        if (name.isEmpty())
+            return fail(tr("Name the layout to open: layout switch <name>."));
+        const LayoutId id = find(name);
+        return id.is_null() ? fail(no_such_layout(name)) : layout::WorkspaceShell::open(id);
+    }
+
+    static Result<void> start_new(const CommandContext& ctx) {
+        const QString name = ctx.args.value(QStringLiteral("name")).toString().trimmed();
+        if (name.isEmpty())
+            return fail(tr("Give the layout a name: layout new <name>."));
+        auto* router = ctx.focused_frame ? ctx.focused_frame->dock_router() : nullptr;
+        if (!router)
+            return fail(tr("Open a window first."));
+        if (!may_replace(ctx, name, {}))
+            return fail(kept(name));
+        const auto kept_now =
+            layout::WorkspaceShell::keep_arrangement(tr("Windows before the new layout \"%1\"").arg(name));
+        if (kept_now.is_err())
+            return fail(tr("The panels open now could not be kept, so nothing was changed. %1")
+                            .arg(QString::fromStdString(kept_now.error())));
+        router->navigate(QStringLiteral("dashboard"), /*exclusive=*/true);
+        return saved(layout::WorkspaceShell::save_as(name));
+    }
+
+    static Result<void> export_file(const CommandContext& ctx) {
+        const QString name = ctx.args.value(QStringLiteral("name")).toString().trimmed();
+        const QString path = ctx.args.value(QStringLiteral("path")).toString().trimmed();
+        if (name.isEmpty() || path.isEmpty())
+            return fail(tr("Name the layout and the file: layout export <name> <file>."));
+        const LayoutId id = find(name);
+        if (id.is_null())
+            return fail(no_such_layout(name));
+        const auto r = LayoutCatalog::instance().export_to(id, path);
+        if (r.is_err())
+            return Result<void>::err(r.error());
+        LOG_INFO(kBuiltinTag, QString("Layout exported id=%1").arg(id.to_string()));
+        tell(tr("Layout exported to %1.").arg(QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath())));
+        return Result<void>::ok();
+    }
+
+    static Result<void> import_file(const CommandContext& ctx) {
+        const QString path = ctx.args.value(QStringLiteral("path")).toString().trimmed();
+        if (path.isEmpty())
+            return fail(tr("Name the file to import: layout import <file>."));
+        const auto r = LayoutCatalog::instance().import_from(path);
+        if (r.is_err())
+            return Result<void>::err(r.error());
+        LOG_INFO(kBuiltinTag, QString("Layout imported id=%1").arg(r.value().to_string()));
+        const auto entry = LayoutCatalog::instance().find(r.value());
+        tell(tr("Imported as \"%1\". Open it from File > Open Layout….").arg(entry ? entry->name : path));
+        return Result<void>::ok();
+    }
+};
 
 Result<void> handler_layout_tile_2x2(const CommandContext& ctx) {
     // Decision 5.5: tile current frame's panels into a 2x2 grid across the
@@ -313,17 +329,7 @@ Result<void> handler_debug_stress(const CommandContext& ctx) {
 // ── Phase 5: tear-off + move-to-window ──────────────────────────────────────
 
 QString focused_panel_id_(WindowFrame* frame) {
-    // Resolve the panel id of whichever dock widget is currently focused
-    // in the frame. The router's current_screen_id is the most-recently-
-    // navigated panel which usually matches focus, but ADS lets the user
-    // click another panel to focus it without going through navigate().
-    // Fall back to current_screen_id if no focused dock widget.
-    if (!frame || !frame->dock_router())
-        return {};
-    // Reach into the router via its public dock_widgets_ accessor — none
-    // exists, so we use current_screen_id as the v1 approximation. A future
-    // helper on DockScreenRouter could expose the focused panel id directly.
-    return frame->dock_router()->current_screen_id();
+    return frame && frame->dock_router() ? frame->dock_router()->panel_in_use() : QString();
 }
 
 Result<void> handler_tear_off(const CommandContext& ctx) {
@@ -335,8 +341,10 @@ Result<void> handler_tear_off(const CommandContext& ctx) {
     const QString id = focused_panel_id_(ctx.focused_frame);
     if (id.isEmpty())
         return Result<void>::err("No focused panel to tear off");
-    return router->tear_off_to_new_frame(id) ? Result<void>::ok()
-                                             : Result<void>::err("tear_off_to_new_frame returned false");
+    QString error;
+    if (!router->tear_off_to_new_frame(id, &error) && !error.isEmpty()) // empty: no monitor was picked
+        return Result<void>::err(error.toStdString());
+    return Result<void>::ok();
 }
 
 // ── Phase 7 polish: link.* actions ──────────────────────────────────────────
@@ -347,17 +355,18 @@ Result<void> handler_tear_off(const CommandContext& ctx) {
 // surfaces (Phase 9) can reach them too. Parameter slots designed so a
 // command like `link group red` resolves to set_group(SymbolGroup::A) etc.
 
-IGroupLinked* focused_linked_(const CommandContext& ctx) {
+/// Link the panel in use to `g` (None: unlink it).
+Result<void> link_focused_panel_(const CommandContext& ctx, SymbolGroup g) {
     if (!ctx.focused_frame || ctx.focused_frame->is_locked() || !ctx.focused_frame->dock_router())
-        return nullptr;
+        return Result<void>::err("No panel is open");
     auto* router = ctx.focused_frame->dock_router();
-    const QString id = router->current_screen_id();
+    const QString id = router->panel_in_use();
     if (id.isEmpty())
-        return nullptr;
-    auto* dw = router->find_dock_widget(id);
-    if (!dw || !dw->widget())
-        return nullptr;
-    return dynamic_cast<IGroupLinked*>(dw->widget());
+        return Result<void>::err("No panel is open");
+    if (!router->link_panel(id, g))
+        return Result<void>::err(
+            QString("%1 has no symbol to link").arg(router->find_dock_widget(id)->windowTitle()).toStdString());
+    return Result<void>::ok();
 }
 
 SymbolGroup parse_group_arg_(const QVariant& v) {
@@ -377,37 +386,16 @@ SymbolGroup parse_group_arg_(const QVariant& v) {
 }
 
 Result<void> handler_link_set_group(const CommandContext& ctx) {
-    auto* linked = focused_linked_(ctx);
-    if (!linked)
-        return Result<void>::err("Focused panel does not support linking");
     const SymbolGroup g = parse_group_arg_(ctx.args.value(QStringLiteral("group")));
     if (g == SymbolGroup::None)
         return Result<void>::err("Missing or invalid 'group' argument (expect A..J)");
     if (!SymbolGroupRegistry::instance().enabled(g))
         return Result<void>::err(QString("Group %1 is disabled").arg(symbol_group_letter(g)).toStdString());
-
-    linked->set_group(g);
-    dock_router_link_defaults::mark_user_configured_links();
-    // Mirror the right-click flow: if the group already has a symbol, push it
-    // immediately; otherwise seed the group from the panel's current symbol.
-    const SymbolRef group_sym = SymbolContext::instance().group_symbol(g);
-    if (group_sym.is_valid()) {
-        linked->on_group_symbol_changed(group_sym);
-    } else {
-        const SymbolRef own = linked->current_symbol();
-        if (own.is_valid())
-            SymbolContext::instance().set_group_symbol(g, own, dynamic_cast<QObject*>(linked));
-    }
-    return Result<void>::ok();
+    return link_focused_panel_(ctx, g);
 }
 
 Result<void> handler_link_clear_group(const CommandContext& ctx) {
-    auto* linked = focused_linked_(ctx);
-    if (!linked)
-        return Result<void>::err("Focused panel does not support linking");
-    linked->set_group(SymbolGroup::None);
-    dock_router_link_defaults::mark_user_configured_links();
-    return Result<void>::ok();
+    return link_focused_panel_(ctx, SymbolGroup::None);
 }
 
 Result<void> handler_link_publish_to_group(const CommandContext& ctx) {
@@ -457,9 +445,10 @@ Result<void> handler_move_to_frame(const CommandContext& ctx) {
     if (!target_frame->dock_router())
         return Result<void>::err("Target frame has no dock router");
 
-    return router->move_panel_to_frame(id, target_frame->dock_router())
-               ? Result<void>::ok()
-               : Result<void>::err("move_panel_to_frame returned false");
+    QString error;
+    if (!router->move_panel_to_frame(id, target_frame->dock_router(), &error))
+        return Result<void>::err(error.isEmpty() ? "The panel could not be moved" : error.toStdString());
+    return Result<void>::ok();
 }
 
 Result<void> handler_focus_window_n(int n, const CommandContext&) {
@@ -506,6 +495,16 @@ Result<void> handler_billing_plans(const CommandContext& ctx) {
     if (!ctx.focused_frame || ctx.focused_frame->is_locked())
         return Result<void>::ok(); // inert
     ctx.focused_frame->show_pricing();
+    return Result<void>::ok();
+}
+
+Result<void> handler_help_diagnostics(const CommandContext& ctx) {
+    QWidget* parent = ctx.focused_frame;
+    if (!parent)
+        parent = WindowCycler::instance().focused_frame();
+    if (auto* frame = qobject_cast<WindowFrame*>(parent); frame && frame->is_locked())
+        return Result<void>::ok(); // never over the lock screen
+    fincept::ui::DiagnosticsDialog::show_now(parent);
     return Result<void>::ok();
 }
 
@@ -647,8 +646,9 @@ void register_builtins() {
         {"save layout", "save workspace"},
         QKeySequence(),
         /*predicate*/ {},
-        &handler_layout_save,
-        {ParameterSlot{"name", "Layout name", "string", true, "", {}}},
+        &LayoutCommands::save,
+        // Without a name: the open layout.
+        {ParameterSlot{"name", "Layout name", "string", false, "", {}, /*takes_rest*/ true}},
     });
 
     register_one(ActionDef{
@@ -658,8 +658,8 @@ void register_builtins() {
         {"save as", "save workspace as"},
         QKeySequence(),
         /*predicate*/ {},
-        &handler_layout_save_as,
-        {ParameterSlot{"name", "Layout name", "string", true, "", {}}},
+        &LayoutCommands::save_as,
+        {ParameterSlot{"name", "Layout name", "string", true, "", {}, /*takes_rest*/ true}},
     });
 
     register_one(ActionDef{
@@ -669,8 +669,8 @@ void register_builtins() {
         {"switch layout", "load layout"},
         QKeySequence(),
         /*predicate*/ {},
-        &handler_layout_switch,
-        {ParameterSlot{"name", "Layout name or UUID", "string", true, "layout_name", {}}},
+        &LayoutCommands::open,
+        {ParameterSlot{"name", "Layout name or UUID", "string", true, "layout_name", {}, /*takes_rest*/ true}},
     });
 
     register_one(ActionDef{
@@ -679,9 +679,9 @@ void register_builtins() {
         "Layout",
         {"new layout"},
         QKeySequence(),
-        /*predicate*/ {},
-        &handler_layout_new,
-        {ParameterSlot{"name", "Layout name", "string", false, "", "New Layout"}},
+        require_unlocked_frame(),
+        &LayoutCommands::start_new,
+        {ParameterSlot{"name", "Layout name", "string", true, "", {}, /*takes_rest*/ true}},
     });
 
     register_one(ActionDef{
@@ -691,10 +691,10 @@ void register_builtins() {
         {"export layout"},
         QKeySequence(),
         /*predicate*/ {},
-        &handler_layout_export,
+        &LayoutCommands::export_file,
         {
             ParameterSlot{"name", "Layout name", "string", true, "layout_name", {}},
-            ParameterSlot{"path", "Export path", "string", true, "", {}},
+            ParameterSlot{"path", "Export path", "string", true, "", {}, /*takes_rest*/ true},
         },
     });
 
@@ -705,8 +705,8 @@ void register_builtins() {
         {"import layout"},
         QKeySequence(),
         /*predicate*/ {},
-        &handler_layout_import,
-        {ParameterSlot{"path", "Import path", "string", true, "", {}}},
+        &LayoutCommands::import_file,
+        {ParameterSlot{"path", "Import path", "string", true, "", {}, /*takes_rest*/ true}},
     });
 
     register_one(ActionDef{
@@ -1001,6 +1001,17 @@ void register_builtins() {
         QKeySequence{}, // no default hotkey — discoverable via palette
         /*predicate*/ {},
         &handler_replay_tour,
+        {},
+    });
+
+    register_one(ActionDef{
+        "help.diagnostics",
+        "Save Diagnostics",
+        "Help",
+        {"diagnostics", "support", "logs", "report a problem", "crash", "bug"},
+        QKeySequence{},
+        /*predicate*/ {},
+        &handler_help_diagnostics,
         {},
     });
 

@@ -16,9 +16,11 @@
 
 #include "services/equity/EquityResearchModels.h"
 #include "services/markets/FxRateService.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/formatting/NumberFormat.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QString>
 
 #include <cmath>
@@ -166,6 +168,31 @@ struct Listing {
 
 inline Listing listing_of(const services::equity::StockInfo& info) {
     return Listing{info.currency, info.financial_currency};
+}
+
+/// Currency of the analysts' EPS (EarningsEvent::eps_actual / eps_estimate, est_eps_avg): as
+/// the source names it, else the one currency the quote and the accounts share. Empty when
+/// neither says — TSMC's analysts estimate in dollars per ADR, its accounts are in Taiwan
+/// dollars per share, and the figures alone do not tell which.
+inline QString analyst_eps_currency(const services::equity::EquityEvents& e) {
+    if (!e.eps_currency.isEmpty())
+        return uf::major_currency(e.eps_currency);
+    const Listing listing{e.currency, e.financial_currency};
+    return listing.same_currency() ? listing.quote_major() : QString();
+}
+
+/// An EPS with its currency ("$4.60"); a bare number when the currency is not known.
+inline QString eps(double v, const QString& currency_code) {
+    return missing(v) ? dash() : price(v, currency_code, 2);
+}
+
+/// When a price traded: the time today, date and time before that. Empty when unknown.
+inline QString price_time(qint64 epoch_secs) {
+    if (epoch_secs <= 0)
+        return {};
+    const bool today = uf::to_display_zone(QDateTime::fromSecsSinceEpoch(epoch_secs)).date() ==
+                       uf::to_display_zone(QDateTime::currentDateTime()).date();
+    return today ? uf::time(epoch_secs) : uf::date_time(epoch_secs);
 }
 
 /// Analyst consensus from Yahoo's recommendation key — the one mapping the header bar's REC

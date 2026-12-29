@@ -3,8 +3,8 @@
 // OVERVIEW sub-tab (spec 2.6): notice strip · equity vs benchmark with a drawdown pane, the top-5
 // drawdowns as bands and entry / exit markers · snapshot panels · monthly mini heat map, top drawdowns
 // and last trades. Built once; show_run() only refills.
+#include "screens/backtesting/BtLuckView.h"
 #include "screens/backtesting/BtRunViews.h"
-
 #include "ui/charts/ChartExport.h"
 #include "ui/charts/MonthlyReturnsHeatmap.h"
 #include "ui/charts/TimeSeriesChart.h"
@@ -502,6 +502,11 @@ BtOverviewView::BtOverviewView(BtSelection* selection, QWidget* parent) : BtRunV
     lp.body->addWidget(last_table_, 1);
     bottom_panels_.append(lp);
 
+    // ── Skill or luck ──
+    luck_panel_ = make_panel(tr("SKILL OR LUCK"), content_);
+    luck_ = new BtLuckView(luck_panel_.body_widget);
+    luck_panel_.body->addWidget(luck_);
+
     // ── Cross-highlight ──
     if (selection_) {
         connect(selection_, &BtSelection::time_range_selected, this, [this](double a, double b, QObject* origin) {
@@ -591,6 +596,8 @@ void BtOverviewView::relayout(int width, bool force) {
             grid_->setColumnStretch(0, 1);
         }
         grid_->setRowStretch(0, 1);
+        grid_->removeWidget(luck_panel_.frame);
+        grid_->addWidget(luck_panel_.frame, 3, 0, 1, wide ? 2 : 1);
         layout_mode_ = mode;
     }
 
@@ -671,6 +678,7 @@ void BtOverviewView::render() {
     render_chart();
     render_snapshot();
     render_bottom();
+    luck_->show_run(run_);
 }
 
 void BtOverviewView::render_notice() {

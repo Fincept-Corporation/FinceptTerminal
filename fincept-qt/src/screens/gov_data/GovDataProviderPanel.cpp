@@ -2,6 +2,7 @@
 #include "screens/gov_data/GovDataProviderPanel.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
 #include "services/gov_data/GovDataService.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
@@ -549,6 +550,10 @@ void GovDataProviderPanel::build_ui() {
         // activated = user picks only; populate_portals() fills the list without triggering a load.
         connect(portal_combo_, &QComboBox::activated, this, &GovDataProviderPanel::on_portal_changed);
         phl->addWidget(portal_combo_);
+        portal_note_ = new QLabel(portal_bar);
+        portal_note_->setObjectName("govPortalLabel");
+        portal_note_->hide();
+        phl->addWidget(portal_note_);
         phl->addStretch(1);
         root->addWidget(portal_bar);
     }
@@ -1250,10 +1255,18 @@ void GovDataProviderPanel::populate_portals(const QJsonArray& portals) {
     }
     if (portal_combo_->count() == 0)
         return;
-    // Keep the user's portal across a reload of the list; else the script's default; else the first.
-    int idx = portal_.isEmpty() ? -1 : portal_combo_->findData(portal_);
+    // Keep the user's portal across a reload of the list; else the one of their country; else the
+    // script's default; else the first.
+    const QString country = core::market::data_country();
+    const int home = portal_combo_->findData(country == QLatin1String("GB") ? QStringLiteral("uk") : country.toLower());
+    int idx = portal_.isEmpty() ? home : portal_combo_->findData(portal_);
     if (idx < 0)
         idx = default_index >= 0 ? default_index : 0;
+    bool covered = home >= 0; // here, or by a provider of its own in the list on the left
+    for (const auto& p : services::GovDataService::providers())
+        covered = covered || p.flag == country;
+    portal_note_->setText(tr("No government data portal of %1 is covered yet.").arg(core::market::data_country_name()));
+    portal_note_->setVisible(!covered);
     portal_combo_->setCurrentIndex(idx);
     portal_combo_->setEnabled(true);
     portal_ = portal_combo_->itemData(idx).toString();

@@ -96,6 +96,8 @@ class AgenticTasksPanel : public QWidget {
     /// Status pill next to the meta line.
     void set_status_pill(const QString& status);
     void render_budget(const QJsonObject& budget);
+    /// Empty meter: another task is shown, and its budget arrives with its next event.
+    void reset_budget();
     void render_question(const QString& question);
     void clear_question();
     /// Rate-limited refresh_list(): task events arrive in bursts and every list

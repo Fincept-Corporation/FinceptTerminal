@@ -1,5 +1,6 @@
 #include "SurfaceLineWidget.h"
 
+#include "SurfaceScale.h"
 #include "ui/theme/Theme.h"
 
 #include <QFontMetrics>
@@ -112,9 +113,11 @@ void SurfaceLineWidget::paintEvent(QPaintEvent* /*event*/) {
     // Margins fit the text: 60 / 30 / 20 / 40 px at the default font size.
     const QFontMetrics fm(p.font());
     const int lh = fm.height();
+    const int decimals = surface_decimals((y_max_ - y_min_) / 4.0, 2);
     int y_label_w = 0;
     for (int i = 0; i <= 4; ++i)
-        y_label_w = std::max(y_label_w, fm.horizontalAdvance(QString::number(y_min_ + i / 4.0f * (y_max_ - y_min_), 'f', 2)));
+        y_label_w = std::max(
+            y_label_w, fm.horizontalAdvance(QString::number(y_min_ + i / 4.0f * (y_max_ - y_min_), 'f', decimals)));
     const int left = std::max(60, y_label_w + lh + 10);
     const int top = std::max(30, lh + 12);
     const int bottom = std::max(40, 2 * lh + 8);
@@ -135,7 +138,7 @@ void SurfaceLineWidget::paintEvent(QPaintEvent* /*event*/) {
         p.drawLine(QPointF(plot.left(), py), QPointF(plot.right(), py));
         p.setPen(QColor(colors::TEXT_DIM()));
         p.drawText(QRectF(0, py - lh / 2.0, left - 5, lh), Qt::AlignRight | Qt::AlignVCenter,
-                   QString::number(v, 'f', 2));
+                   QString::number(v, 'f', decimals));
     }
 
     // ── X tick labels ───────────────────────────────────────────────────────
@@ -166,23 +169,29 @@ void SurfaceLineWidget::paintEvent(QPaintEvent* /*event*/) {
         if (s.x_values.empty() || s.y_values.size() != s.x_values.size())
             continue;
         const QColor col = series_color(s);
+        // A point without a value breaks the line: joining its neighbours would draw one.
         QPainterPath path;
+        bool pen_down = false;
         for (size_t i = 0; i < s.x_values.size(); ++i) {
-            QPointF pt = data_to_pixel(s.x_values[i], s.y_values[i], plot);
-            if (i == 0)
-                path.moveTo(pt);
-            else
+            if (!std::isfinite(s.y_values[i])) {
+                pen_down = false;
+                continue;
+            }
+            const QPointF pt = data_to_pixel(s.x_values[i], s.y_values[i], plot);
+            if (pen_down)
                 path.lineTo(pt);
+            else
+                path.moveTo(pt);
+            pen_down = true;
         }
         p.setPen(QPen(col, 2));
         p.drawPath(path);
 
         // Markers at each point
         p.setBrush(col);
-        for (size_t i = 0; i < s.x_values.size(); ++i) {
-            QPointF pt = data_to_pixel(s.x_values[i], s.y_values[i], plot);
-            p.drawEllipse(pt, 2.5, 2.5);
-        }
+        for (size_t i = 0; i < s.x_values.size(); ++i)
+            if (std::isfinite(s.y_values[i]))
+                p.drawEllipse(data_to_pixel(s.x_values[i], s.y_values[i], plot), 2.5, 2.5);
         p.setBrush(Qt::NoBrush);
     }
 

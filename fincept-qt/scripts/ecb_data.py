@@ -123,7 +123,7 @@ class ECBDataWrapper:
     async def get_currency_reference_rates(self) -> Dict:
         """Get daily currency reference rates from ECB"""
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(trust_env=True) as session:
                 xml_data = await self.fetch_data(session, self.fx_url)
 
                 # Parse XML
@@ -165,7 +165,7 @@ class ECBDataWrapper:
         on `date` (YYYY-MM-DD) — the last observation on or before it, since the ECB publishes
         curves on TARGET business days only."""
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(trust_env=True) as session:
                 # Get data for each maturity
                 tasks = []
                 for maturity in self.maturities:

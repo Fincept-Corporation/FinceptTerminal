@@ -211,8 +211,8 @@ void DockScreenRouter::navigate(const QString& id, bool exclusive) {
         // tab new panels into the *focused* dock area when one exists, and
         // create a fresh central area otherwise. The user can split panels
         // into a side-by-side layout via ADS drag-drop on the tab bar (the
-        // existing right-click "Float Panel" / "Tear off into new window"
-        // entries also remain). The pre-Phase-4 hard-coded
+        // existing right-click "Tear off into new window" entry also
+        // remains). The pre-Phase-4 hard-coded
         // "right-of-TL → below-TL → right-of-BL" cycle was a v1
         // simplification; this is the cleaner Fincept-grade behaviour
         // (everything tabs into centre by default; user splits explicitly).
@@ -222,8 +222,8 @@ void DockScreenRouter::navigate(const QString& id, bool exclusive) {
         // 2→left|right, 3→full-width bottom, 4→2x2, 5+→tab into bottom-right).
         const auto opened = manager_->openedDockAreas();
         ads::CDockAreaWidget* target = nullptr;
-        if (auto* focused = manager_->focusedDockWidget()) {
-            target = focused->dockAreaWidget();
+        if (auto* used = dock_widgets_.value(panel_in_use(), nullptr); used && used != dw) {
+            target = used->dockAreaWidget();
         }
         if (!target && !opened.isEmpty()) {
             target = opened.last();
@@ -302,11 +302,11 @@ void DockScreenRouter::tab_into(const QString& id) {
         return;
     }
 
-    // Find the focused/active dock area to tab into.
-    // Prefer the focused widget's area; fall back to the first open area.
+    // Find the focused/active dock area to tab into: the one of the panel in
+    // use; fall back to the first open area.
     ads::CDockAreaWidget* target_area = nullptr;
-    if (auto* focused = manager_->focusedDockWidget())
-        target_area = focused->dockAreaWidget();
+    if (auto* used = dock_widgets_.value(panel_in_use(), nullptr); used && used != dw)
+        target_area = used->dockAreaWidget();
     if (!target_area) {
         const auto opened = manager_->openedDockAreas();
         if (!opened.isEmpty())

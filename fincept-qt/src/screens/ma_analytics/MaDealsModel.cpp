@@ -1,6 +1,7 @@
 // src/screens/ma_analytics/MaDealsModel.cpp
 #include "screens/ma_analytics/MaDealsModel.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
 
@@ -25,6 +26,11 @@ double ma_model_number(const QJsonObject& row, const QString& key) {
             return d;
     }
     return std::nan("");
+}
+
+/// Fields holding one of the fixed English choices (stored in English, shown in the user's language).
+bool ma_model_catalogued(const QString& key) {
+    return key == QLatin1String("industry") || key == QLatin1String("deal_status");
 }
 
 bool ma_model_verified(const QJsonObject& row) {
@@ -138,7 +144,7 @@ QString MaDealsModel::display_text(int row, int column) const {
     }
     const QJsonValue v = r.value(c.key);
     if (v.isString())
-        return v.toString();
+        return ma_model_catalogued(c.key) ? i18n::catalog_text(v.toString()) : v.toString();
     if (v.isDouble())
         return QString::number(v.toDouble(), 'g', 12);
     return {};

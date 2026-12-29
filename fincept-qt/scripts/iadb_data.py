@@ -31,7 +31,7 @@ class _StdlibTLSAdapter(requests.adapters.HTTPAdapter):
 
 session = fc.http_session()
 session.mount('https://', _StdlibTLSAdapter(max_retries=session.get_adapter('https://').max_retries))
-session.headers.update({"User-Agent": "Mozilla/5.0 (FinceptTerminal/4.5; +https://fincept.in)",
+session.headers.update({"User-Agent": "Mozilla/5.0 (FinceptTerminal/4.5; +https://finceptterminal.ai)",
                         "Accept": "application/json"})
 
 

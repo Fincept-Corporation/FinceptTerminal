@@ -3,20 +3,23 @@
 #include "services/report_builder/ReportDataBinder.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/MarketProfile.h"
 #include "core/report/ReportTableCodec.h"
+#include "core/report/ReportVariables.h"
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
-#include "services/equity/EquityResearchService.h"
-#include "services/markets/MarketDataService.h"
-#include "services/news/NewsService.h"
-#include "core/report/ReportVariables.h"
 #include "services/connectors/ConnectorArgs.h"
 #include "services/connectors/ConnectorCatalog.h"
 #include "services/connectors/ConnectorService.h"
+#include "services/equity/EquityResearchService.h"
+#include "services/markets/MarketDataService.h"
+#include "services/markets/MarketSources.h"
+#include "services/news/NewsService.h"
 #include "services/portfolio/PortfolioService.h"
 #include "services/report_builder/ReportBuilderService.h"
 #include "services/report_builder/ReportEconCalendar.h"
 #include "services/report_builder/ReportLibrary.h"
+#include "services/report_builder/ReportMarketTime.h"
 #include "storage/repositories/WatchlistRepository.h"
 
 #include <QCoreApplication>
@@ -44,6 +47,9 @@ constexpr int kRdbMaxConcurrent = 4;
 constexpr int kRdbMaxChartPoints = 180;
 constexpr int kRdbMaxCandles = 260;
 constexpr int kRdbMaxStatementRows = 40;
+// A value the hub published this recently answers a refresh; an older one is refreshed first.
+constexpr qint64 kRdbQuoteReplayMs = 60LL * 1000;
+constexpr qint64 kRdbInfoReplayMs = 15LL * 60 * 1000;
 
 const QString& rdb_dash() {
     static const QString d = QStringLiteral("—");
@@ -128,7 +134,7 @@ QString rdb_stat_line(const QString& label, const QString& value) {
 BindFetchResult rdb_shape_quote(const QuoteData& q, const QString& block_type, const QString& sym) {
     BindFetchResult r;
     r.ok = true;
-    r.source_label = QStringLiteral("Yahoo Finance");
+    r.source_label = quote_source_name(q);
     r.as_of = q.market_time > 0 ? QDateTime::fromSecsSinceEpoch(q.market_time) : QDateTime::currentDateTime();
     const QString name = q.name.isEmpty() ? sym : q.name;
     const QString ccy = q.currency;
@@ -177,10 +183,22 @@ BindFetchResult rdb_shape_quote(const QuoteData& q, const QString& block_type, c
 // ── Quotes (batch) ──────────────────────────────────────────────────────────
 
 QStringList rdb_universe(const QString& u) {
+    // Outside the US the user's own indices and currency lead.
+    const auto& home = core::market::MarketProfileStore::instance().current();
+    const bool us_market = home.id == QLatin1String("US") || home.id == QLatin1String("GLOBAL");
+    const auto local_first = [us_market](const QStringList& local, QStringList world) {
+        if (!us_market)
+            world = local + world;
+        world.removeDuplicates();
+        return world;
+    };
     if (u == QLatin1String("indices"))
-        return {"^GSPC", "^IXIC", "^DJI", "^RUT", "^STOXX50E", "^FTSE", "^GDAXI", "^N225", "^HSI", "^NSEI"};
+        return local_first(
+            core::market::profile_symbols(home.indices).mid(0, 3),
+            {"^GSPC", "^IXIC", "^DJI", "^RUT", "^STOXX50E", "^FTSE", "^GDAXI", "^N225", "^HSI", "^NSEI"});
     if (u == QLatin1String("macro"))
-        return {"^TNX", "^VIX", "DX-Y.NYB", "EURUSD=X", "USDJPY=X", "GBPUSD=X", "GC=F", "CL=F", "BTC-USD"};
+        return local_first(core::market::profile_symbols(home.fx).mid(0, 2) + home.volatility.mid(0, 1),
+                           {"^TNX", "^VIX", "DX-Y.NYB", "EURUSD=X", "USDJPY=X", "GBPUSD=X", "GC=F", "CL=F", "BTC-USD"});
     if (u == QLatin1String("movers"))
         return MarketDataService::mover_symbols();
     if (u == QLatin1String("crypto"))
@@ -192,7 +210,12 @@ BindFetchResult rdb_shape_quotes(QVector<QuoteData> quotes, const QStringList& a
                                  const QString& block_type) {
     BindFetchResult r;
     r.ok = true;
-    r.source_label = QStringLiteral("Yahoo Finance");
+    QStringList sources;
+    for (const QuoteData& q : quotes) {
+        if (!sources.contains(quote_source_name(q)))
+            sources << quote_source_name(q);
+    }
+    r.source_label = sources.join(QStringLiteral(", "));
     r.as_of = QDateTime::currentDateTime();
     QSet<QString> got;
     for (const QuoteData& q : quotes)
@@ -259,11 +282,12 @@ BindFetchResult rdb_shape_quotes(QVector<QuoteData> quotes, const QStringList& a
 
 // ── Info (key statistics) ──────────────────────────────────────────────────
 
-BindFetchResult rdb_shape_info(const InfoData& i, const QString& block_type, const QString& sym) {
+BindFetchResult rdb_shape_info(const InfoData& i, const QString& block_type, const QString& sym,
+                               const QDateTime& fetched) {
     BindFetchResult r;
     r.ok = true;
     r.source_label = QStringLiteral("Yahoo Finance");
-    r.as_of = QDateTime::currentDateTime();
+    r.as_of = fetched;
     const QString ccy = i.currency;
     QVector<QPair<QString, QString>> rows;
     auto add = [&rows](const QString& label, const QString& value) {
@@ -292,7 +316,8 @@ BindFetchResult rdb_shape_info(const InfoData& i, const QString& block_type, con
     add(rdb_tr("Operating margin"), rdb_has(i.operating_margin) ? rdb_pct_of_fraction(i.operating_margin) : QString());
     add(rdb_tr("Profit margin"), rdb_has(i.profit_margin) && i.profit_margin != 0 ? rdb_pct_of_fraction(i.profit_margin) : QString());
     add(rdb_tr("ROE"), rdb_has(i.roe) && i.roe != 0 ? rdb_pct_of_fraction(i.roe) : QString());
-    add(rdb_tr("Revenue growth (YoY)"), rdb_has(i.revenue_growth) ? rdb_pct_of_fraction(i.revenue_growth) : QString());
+    add(rdb_tr("Revenue growth (qtr YoY)"),
+        rdb_has(i.revenue_growth) ? rdb_pct_of_fraction(i.revenue_growth) : QString());
     add(rdb_tr("Debt/Equity"), rdb_has(i.debt_to_equity) && i.debt_to_equity != 0 ? rdb_fixed(i.debt_to_equity / 100.0) + QLatin1Char('x') : QString());
     add(rdb_tr("Analyst target"), rdb_has(i.target_mean_price) ? rdb_price(i.target_mean_price) : QString());
     if (i.earnings_date.isValid())
@@ -326,32 +351,8 @@ BindFetchResult rdb_shape_info(const InfoData& i, const QString& block_type, con
 struct RdbSeries {
     QString symbol;
     QVector<HistoryPoint> points;
+    QString source{}; ///< by name
 };
-
-bool rdb_intraday(const QString& interval) {
-    return interval.endsWith(QLatin1Char('m')) || interval.endsWith(QLatin1Char('h'));
-}
-
-QString rdb_label(qint64 ts, const QString& interval, const QString& range) {
-    const QDateTime dt = QDateTime::fromSecsSinceEpoch(ts);
-    if (rdb_intraday(interval))
-        return dt.toString(QStringLiteral("d MMM HH:mm"));
-    if (range == QLatin1String("2y") || range == QLatin1String("5y") || range == QLatin1String("10y") ||
-        range == QLatin1String("max"))
-        return dt.toString(QStringLiteral("MMM yy"));
-    return dt.toString(QStringLiteral("d MMM"));
-}
-
-QString rdb_key(qint64 ts, const QString& interval) {
-    const QDateTime dt = QDateTime::fromSecsSinceEpoch(ts);
-    return rdb_intraday(interval) ? QString::number(ts) : dt.toString(QStringLiteral("yyyy-MM-dd"));
-}
-
-// The chart's calendar x axis (config "dates"): a day, or the minute for intraday bars.
-QString rdb_iso(qint64 ts, const QString& interval) {
-    const QDateTime dt = QDateTime::fromSecsSinceEpoch(ts);
-    return rdb_intraday(interval) ? dt.toString(QStringLiteral("yyyy-MM-ddTHH:mm")) : dt.toString(QStringLiteral("yyyy-MM-dd"));
-}
 
 QVector<int> rdb_sample_indices(int n, int max_points) {
     QVector<int> idx;
@@ -368,11 +369,16 @@ QVector<int> rdb_sample_indices(int n, int max_points) {
 BindFetchResult rdb_shape_history(const QVector<RdbSeries>& all, const QStringList& failed, const rep::Binding& b,
                                   const QString& block_type) {
     BindFetchResult r;
-    r.source_label = QStringLiteral("Yahoo Finance");
     QVector<RdbSeries> series;
-    for (const RdbSeries& s : all)
-        if (!s.points.isEmpty())
-            series.append(s);
+    QStringList sources;
+    for (const RdbSeries& s : all) {
+        if (s.points.isEmpty())
+            continue;
+        series.append(s);
+        if (!s.source.isEmpty() && !sources.contains(s.source))
+            sources << s.source;
+    }
+    r.source_label = sources.isEmpty() ? QStringLiteral("Yahoo Finance") : sources.join(QStringLiteral(", "));
     if (series.isEmpty())
         return rdb_fail(failed.isEmpty() ? rdb_tr("no price history returned")
                                          : rdb_tr("no price history for %1").arg(failed.join(QStringLiteral(", "))));
@@ -381,10 +387,12 @@ BindFetchResult rdb_shape_history(const QVector<RdbSeries>& all, const QStringLi
     const QString range = b.param("range", QStringLiteral("6mo"));
     const QString mode = b.param("mode", QStringLiteral("price"));
     const QString chart = b.param("chart");
-    qint64 last_ts = 0;
-    for (const RdbSeries& s : series)
-        last_ts = std::max(last_ts, s.points.last().timestamp);
-    r.as_of = QDateTime::fromSecsSinceEpoch(last_ts);
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    for (const RdbSeries& s : series) {
+        const QDateTime at = report_time::bar_price_time(s.symbol, s.points.last().timestamp, interval, now);
+        if (!r.as_of.isValid() || at > r.as_of)
+            r.as_of = at;
+    }
     QStringList names;
     for (const RdbSeries& s : series)
         names << s.symbol;
@@ -399,11 +407,11 @@ BindFetchResult rdb_shape_history(const QVector<RdbSeries>& all, const QStringLi
         const QVector<int> idx = rdb_sample_indices(first.points.size(), 60);
         QStringList vals;
         for (int i : idx)
-            vals << QString::number(first.points[i].close, 'g', 10);
-        const double a = first.points.first().close;
+            vals << QString::number(first.points[i].as_traded().close, 'g', 10);
+        const double a = first.points.first().close; // the change counts dividends, the line and the price do not
         const double z = first.points.last().close;
         r.patch.insert(QStringLiteral("data"), vals.join(QLatin1Char(',')));
-        r.patch.insert(QStringLiteral("current"), rdb_price(z));
+        r.patch.insert(QStringLiteral("current"), rdb_price(first.points.last().as_traded().close));
         r.patch.insert(QStringLiteral("change_pct"), a != 0 ? rdb_signed((z / a - 1.0) * 100.0) : QString());
         r.suggested_title = first.symbol;
         return r;
@@ -415,8 +423,9 @@ BindFetchResult rdb_shape_history(const QVector<RdbSeries>& all, const QStringLi
         grid.append(head);
         const QVector<int> idx = rdb_sample_indices(first.points.size(), 60);
         for (int i : idx) {
-            QStringList row{QDateTime::fromSecsSinceEpoch(first.points[i].timestamp).toString(QStringLiteral("yyyy-MM-dd"))};
-            row << rdb_price(first.points[i].close);
+            QStringList row{
+                report_time::bar_iso(first.points[i].timestamp, interval).replace(QLatin1Char('T'), QLatin1Char(' '))};
+            row << rdb_price(first.points[i].as_traded().close);
             grid.append(row);
         }
         r.patch.insert(QStringLiteral("csv"), rep::table::encode(grid));
@@ -431,11 +440,11 @@ BindFetchResult rdb_shape_history(const QVector<RdbSeries>& all, const QStringLi
         QStringList labels, closes, dates, volume;
         bool any_volume = false;
         for (int i = from; i < n; ++i) {
-            const HistoryPoint& p = first.points[i];
+            const HistoryPoint p = first.points[i].as_traded();
             ohlc.append(QJsonArray{p.open, p.high, p.low, p.close});
-            labels << rdb_label(p.timestamp, interval, range);
+            labels << report_time::bar_label(p.timestamp, interval, range);
             closes << QString::number(p.close, 'g', 10);
-            dates << rdb_iso(p.timestamp, interval);
+            dates << report_time::bar_iso(p.timestamp, interval);
             volume << QString::number(p.volume);
             any_volume = any_volume || p.volume > 0;
         }
@@ -457,9 +466,9 @@ BindFetchResult rdb_shape_history(const QVector<RdbSeries>& all, const QStringLi
         const QVector<int> idx = rdb_sample_indices(first.points.size(), kRdbMaxChartPoints);
         QStringList vals, labels, dates;
         for (int i : idx) {
-            vals << QString::number(first.points[i].close, 'g', 10);
-            labels << rdb_label(first.points[i].timestamp, interval, range);
-            dates << rdb_iso(first.points[i].timestamp, interval);
+            vals << QString::number(first.points[i].as_traded().close, 'g', 10);
+            labels << report_time::bar_label(first.points[i].timestamp, interval, range);
+            dates << report_time::bar_iso(first.points[i].timestamp, interval);
         }
         r.patch.insert(QStringLiteral("data"), vals.join(QLatin1Char(',')));
         r.patch.insert(QStringLiteral("labels"), rep::table::encode_list(labels));
@@ -476,17 +485,17 @@ BindFetchResult rdb_shape_history(const QVector<RdbSeries>& all, const QStringLi
     QVector<QHash<QString, double>> by_key(series.size());
     for (int s = 0; s < series.size(); ++s) {
         for (const HistoryPoint& p : series[s].points) {
-            const QString k = rdb_key(p.timestamp, interval);
+            const QString k = report_time::bar_key(p.timestamp, interval);
             key_ts.insert(k, p.timestamp);
-            by_key[s].insert(k, p.close);
+            by_key[s].insert(k, mode == QLatin1String("price") ? p.as_traded().close : p.close);
         }
     }
     const QStringList keys = key_ts.keys();
     const QVector<int> idx = rdb_sample_indices(keys.size(), kRdbMaxChartPoints);
     QStringList labels, dates;
     for (int i : idx) {
-        labels << rdb_label(key_ts.value(keys[i]), interval, range);
-        dates << rdb_iso(key_ts.value(keys[i]), interval);
+        labels << report_time::bar_label(key_ts.value(keys[i]), interval, range);
+        dates << report_time::bar_iso(key_ts.value(keys[i]), interval);
     }
     r.patch.insert(QStringLiteral("dates"), dates.join(QLatin1Char(',')));
     QJsonArray arr;
@@ -631,6 +640,7 @@ BindFetchResult rdb_shape_financials(const equity::FinancialsData& d, const rep:
     }
     if (kept == 0)
         return rdb_fail(rdb_tr("no statement data for %1").arg(d.symbol));
+    const QString money = d.currency.isEmpty() ? rdb_tr("the reporting currency") : d.currency;
     BindFetchResult r;
     r.ok = true;
     r.source_label = QStringLiteral("Yahoo Finance");
@@ -659,7 +669,9 @@ BindFetchResult rdb_shape_financials(const equity::FinancialsData& d, const rep:
         QJsonArray arr;
         QStringList names;
         for (const QString& want : items) {
-            const QString item = find_item(want);
+            QString item = find_item(want);
+            if (item.isEmpty() && want.compare(QLatin1String("Total Revenue"), Qt::CaseInsensitive) == 0)
+                item = find_item(QStringLiteral("Operating Revenue")); // all Yahoo sends for many companies
             if (item.isEmpty())
                 continue;
             const double div = per_share(item) ? 1.0 : scale;
@@ -693,7 +705,8 @@ BindFetchResult rdb_shape_financials(const equity::FinancialsData& d, const rep:
         r.patch.insert(QStringLiteral("data"), first_vals.join(QLatin1Char(',')));
         r.patch.insert(QStringLiteral("ohlc"), QString());
         r.patch.insert(QStringLiteral("dates"), QString());
-        r.patch.insert(QStringLiteral("caption"), rdb_tr("Values in %1 of the reporting currency; per-share figures unscaled.").arg(unit));
+        r.patch.insert(QStringLiteral("caption"),
+                       rdb_tr("Values in %1 of %2; per-share figures unscaled.").arg(unit, money));
         r.suggested_title = QStringLiteral("%1 — %2 (%3)").arg(d.symbol, names.join(QStringLiteral(", ")),
                                                              quarterly ? rdb_tr("quarterly") : rdb_tr("annual"));
         return r;
@@ -702,7 +715,7 @@ BindFetchResult rdb_shape_financials(const equity::FinancialsData& d, const rep:
     r.patch.insert(QStringLiteral("csv"), rep::table::encode(grid));
     r.patch.insert(QStringLiteral("rows"), QString::number(grid.size()));
     r.patch.insert(QStringLiteral("cols"), QString::number(head.size()));
-    QString note = rdb_tr("Values in %1 of the reporting currency; negatives in brackets; per-share figures unscaled.").arg(unit);
+    QString note = rdb_tr("Values in %1 of %2; negatives in brackets; per-share figures unscaled.").arg(unit, money);
     if (total > kept)
         note += QLatin1Char(' ') + rdb_tr("Showing the first %1 of %2 line items.").arg(kept).arg(total);
     if (d.stale)
@@ -724,12 +737,13 @@ BindFetchResult rdb_shape_peers(const QVector<equity::PeerData>& peers, const QS
         const bool bs = b.symbol.compare(sym, Qt::CaseInsensitive) == 0;
         if (as != bs)
             return as;
-        return a.market_cap > b.market_cap;
+        return a.market_cap_usd > b.market_cap_usd; // the caps themselves are in several currencies
     });
     auto ratio = [](double v) { return v != 0 && rdb_has(v) ? QString::number(v, 'f', 1) : rdb_dash(); };
     auto frac = [](double v) { return v != 0 && rdb_has(v) ? rdb_pct_of_fraction(v, 1) : rdb_dash(); };
     QVector<QStringList> grid{{rdb_tr("Symbol"), rdb_tr("Name"), rdb_tr("Price"), rdb_tr("Mkt cap"), rdb_tr("P/E"),
-                               rdb_tr("Fwd P/E"), rdb_tr("P/B"), rdb_tr("Net margin"), rdb_tr("ROE"), rdb_tr("Rev growth")}};
+                               rdb_tr("Fwd P/E"), rdb_tr("P/B"), rdb_tr("Net margin"), rdb_tr("ROE"),
+                               rdb_tr("Rev growth (qtr YoY)")}};
     for (const auto& p : rows)
         grid.append({p.symbol, p.name, p.price > 0 ? rdb_price(p.price) : rdb_dash(),
                      p.market_cap > 0 ? rdb_compact(p.market_cap) : rdb_dash(), ratio(p.pe_ratio), ratio(p.forward_pe),
@@ -953,6 +967,16 @@ rep::Binding ReportDataBinder::effective_binding(const rep::ReportComponent& com
     return rep::vars::expand_binding(rep::binding_of(comp), rep::vars::context(meta));
 }
 
+bool ReportDataBinder::is_out_of_date(const rep::ReportComponent& comp, const rep::ReportMetadata& meta,
+                                      const QDateTime& now) {
+    if (!rep::is_stale(comp, now))
+        return false;
+    const rep::Binding b = effective_binding(comp, meta);
+    const QString universe = b.param("universe");
+    return report_time::price_block_out_of_date(b, universe.isEmpty() ? b.symbols() : rdb_universe(universe),
+                                                rep::as_of_of(comp), now);
+}
+
 ReportDataBinder::BindPatch ReportDataBinder::make_patch(const rep::ReportComponent& comp,
                                                          const rep::Binding& fetched_with, const BindFetchResult& r) {
     BindPatch out;
@@ -1080,7 +1104,7 @@ void ReportDataBinder::pump() {
             queue_.removeAt(i);
             continue;
         }
-        // EquityResearchService::peers_loaded carries no symbol: one peer fetch at a time.
+        // Two peer fetches for one company would answer each other's failure: one at a time.
         if (job->binding.source == QLatin1String(rep::source::kPeers)) {
             if (peers_running) {
                 ++i;
@@ -1101,8 +1125,8 @@ void ReportDataBinder::start(const JobPtr& job) {
         set_state(cid, State::Loading);
     const quint64 id = job->id;
     const int limit_ms = timeout_ms(job->binding);
-    QTimer::singleShot(limit_ms, job->scope, [this, id, limit_ms]() {
-        settle(id, rdb_fail(rdb_tr("no answer from the data source within %1 s").arg(limit_ms / 1000)));
+    QTimer::singleShot(limit_ms, job->scope, [this, job, limit_ms]() {
+        settle_failed(job, rdb_tr("no answer from the data source within %1 s").arg(limit_ms / 1000));
     });
     const QString& s = job->binding.source;
     if (s == QLatin1String(rep::source::kQuote))
@@ -1265,21 +1289,38 @@ void ReportDataBinder::note_batch_done(int cid, bool ok) {
 
 // ── Sources ─────────────────────────────────────────────────────────────────
 
+void ReportDataBinder::settle_failed(const JobPtr& job, const QString& why) {
+    settle(job->id, job->held.ok ? job->held : rdb_fail(why));
+}
+
+template <typename T>
+void ReportDataBinder::run_topic(const JobPtr& job, const QString& topic, qint64 replay_ms,
+                                 std::function<BindFetchResult(const T&, const QDateTime&)> shape) {
+    // The scope object holds these slots and settle() deletes it, so the job they keep alive
+    // goes with it.
+    auto& hub = datahub::DataHub::instance();
+    hub.subscribe<T>(job->scope, topic, [this, job, topic, replay_ms, shape](const T& value) {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        const qint64 published = datahub::DataHub::instance().last_publish_ms(topic);
+        const BindFetchResult r = shape(value, QDateTime::fromMSecsSinceEpoch(published > 0 ? published : now));
+        if (published > 0 && now - published > replay_ms)
+            job->held = r;
+        else
+            settle(job->id, r);
+    });
+    hub.subscribe_errors(job->scope, topic, [this, job](const QString& err) { settle_failed(job, err); });
+    // A user who presses Refresh wants a value taken now, not a cached one.
+    hub.request(topic, /*force=*/true);
+}
+
 void ReportDataBinder::run_quote(const JobPtr& job) {
     const QString sym = job->binding.symbol().trimmed().toUpper();
-    const QString topic = MarketDataService::quote_topic(sym);
-    const quint64 id = job->id;
     const QString type = job->block_type;
-    auto& hub = datahub::DataHub::instance();
-    hub.subscribe<QuoteData>(job->scope, topic, [this, id, type, sym](const QuoteData& q) {
-        if (q.price > 0)
-            settle(id, rdb_shape_quote(q, type, sym));
-        else
-            settle(id, rdb_fail(rdb_tr("no price in the quote for %1").arg(sym)));
-    });
-    hub.subscribe_errors(job->scope, topic, [this, id](const QString& err) { settle(id, rdb_fail(err)); });
-    // A user who presses Refresh wants a quote taken now, not a cached one.
-    hub.request(topic, /*force=*/true);
+    run_topic<QuoteData>(job, MarketDataService::quote_topic(sym), kRdbQuoteReplayMs,
+                         [type, sym](const QuoteData& q, const QDateTime&) {
+                             return q.price > 0 ? rdb_shape_quote(q, type, sym)
+                                                : rdb_fail(rdb_tr("no price in the quote for %1").arg(sym));
+                         });
 }
 
 void ReportDataBinder::run_quotes(const JobPtr& job) {
@@ -1366,14 +1407,11 @@ void ReportDataBinder::run_watchlist(const JobPtr& job) {
 
 void ReportDataBinder::run_info(const JobPtr& job) {
     const QString sym = job->binding.symbol().trimmed().toUpper();
-    const QString topic = MarketDataService::info_topic(sym);
-    const quint64 id = job->id;
     const QString type = job->block_type;
-    auto& hub = datahub::DataHub::instance();
-    hub.subscribe<InfoData>(job->scope, topic,
-                            [this, id, type, sym](const InfoData& info) { settle(id, rdb_shape_info(info, type, sym)); });
-    hub.subscribe_errors(job->scope, topic, [this, id](const QString& err) { settle(id, rdb_fail(err)); });
-    hub.request(topic, /*force=*/true);
+    run_topic<InfoData>(job, MarketDataService::info_topic(sym), kRdbInfoReplayMs,
+                        [type, sym](const InfoData& info, const QDateTime& fetched) {
+                            return rdb_shape_info(info, type, sym, fetched);
+                        });
 }
 
 void ReportDataBinder::run_history(const JobPtr& job) {
@@ -1412,16 +1450,17 @@ void ReportDataBinder::run_history(const JobPtr& job) {
         const QString sym = st->series[i].symbol;
         const QString topic = MarketDataService::history_topic(sym, range, interval);
         auto done_flag = std::make_shared<bool>(false);
-        hub.subscribe<QVector<HistoryPoint>>(job->scope, topic,
-                                             [st, i, done_flag, finish_one, sym](const QVector<HistoryPoint>& pts) {
-                                                 if (*done_flag)
-                                                     return;
-                                                 *done_flag = true;
-                                                 st->series[i].points = pts;
-                                                 if (pts.isEmpty())
-                                                     st->failed << sym;
-                                                 finish_one();
-                                             });
+        hub.subscribe<QVector<HistoryPoint>>(
+            job->scope, topic, [st, i, done_flag, finish_one, sym, topic](const QVector<HistoryPoint>& pts) {
+                if (*done_flag)
+                    return;
+                *done_flag = true;
+                st->series[i].points = pts;
+                st->series[i].source = MarketDataService::instance().series_source(topic);
+                if (pts.isEmpty())
+                    st->failed << sym;
+                finish_one();
+            });
         hub.subscribe_errors(job->scope, topic, [st, done_flag, finish_one, sym](const QString&) {
             if (*done_flag)
                 return;
@@ -1492,12 +1531,9 @@ void ReportDataBinder::run_peers(const JobPtr& job) {
                 equity::EquityResearchService::instance().fetch_peers(sym, peers);
             });
     connect(&eq, &equity::EquityResearchService::peers_loaded, job->scope,
-            [this, id, sym, asked](const QVector<equity::PeerData>& peers) {
-                if (asked->isEmpty())
-                    return;
-                for (const auto& p : peers) // only the answer to our own request
-                    if (!asked->contains(p.symbol.toUpper()))
-                        return;
+            [this, id, sym, asked](const QVector<equity::PeerData>& peers, const QStringList& requested) {
+                if (asked->isEmpty() || QSet<QString>(requested.cbegin(), requested.cend()) != *asked)
+                    return; // the research tabs ask for lists of their own
                 settle(id, rdb_shape_peers(peers, sym));
             });
     connect(&eq, &equity::EquityResearchService::load_failed, job->scope,
@@ -1554,7 +1590,7 @@ void ReportDataBinder::run_headlines(const JobPtr& job) {
                 }
                 QVector<std::tuple<qint64, QString, QString>> items;
                 for (const auto& a : NewsService::brief_articles(articles, count))
-                    items.append({a.sort_ts, a.source, a.headline.trimmed()});
+                    items.append({a.undated ? 0 : a.sort_ts, a.source, a.headline.trimmed()});
                 settle(id, rdb_shape_lines(items, type, rdb_tr("News feeds"), rdb_tr("Headlines")));
             },
             Qt::QueuedConnection);

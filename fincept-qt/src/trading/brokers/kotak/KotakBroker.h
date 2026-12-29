@@ -1,7 +1,16 @@
 #pragma once
+// Kotak Neo's Trade API (https://github.com/Kotak-Neo/Kotak-Neo/tree/main/docs). One signs in with
+// the access token of the API dashboard, a TOTP code and the MPIN; the answer names the server that
+// all other questions go to. Prices and history need the access token only. Orders are taken from
+// the internet address registered at Kotak only, and none at the market: Kotak itself gives a market
+// order a limit, a stop-market order gets its here (MarketProtection.h).
+//
+// BrokerCredentials: api_key = "access token|||mobile number|||client code", api_secret = the MPIN,
+// access_token = "session token:::session id:::server:::access token:::data centre" (the instrument
+// list and the live feed read it, too), user_id = the client code, additional_data = JSON
+// {token_expires_at, totp_secret, feed_url}, the last being where live prices come from.
+
 #include "trading/BrokerInterface.h"
-#include "trading/adapter/BrokerEnumMap.h"
-#include "trading/brokers/BrokerHttp.h"
 
 namespace fincept::trading {
 
@@ -9,7 +18,7 @@ class KotakBroker : public IBroker {
   public:
     BrokerId id() const override { return BrokerId::Kotak; }
     const char* name() const override { return "Kotak"; }
-    const char* base_url() const override { return "https://mis.kotaksecurities.com"; }
+    const char* base_url() const override { return "https://mis.kotaksecurities.com"; } // of the sign-in
     const char* ws_adapter_name() const override { return "kotak"; }
 
     BrokerProfile profile() const override {
@@ -20,44 +29,46 @@ class KotakBroker : public IBroker {
             .currency = "INR",
             .credential_fields =
                 {
-                    {CredentialField::ClientCode, "UCC (CLIENT ID)", "Enter UCC / login ID...", false},
-                    {CredentialField::ApiKey, "MOBILE NUMBER", "Enter mobile e.g. +919876543210...", false},
-                    {CredentialField::ApiSecret, "MPIN", "Enter 6-digit MPIN...", true},
-                    {CredentialField::AuthCode, "TOTP SECRET", "Enter base32 TOTP secret...", false},
+                    {CredentialField::ApiKey, "ACCESS TOKEN", "access token|||mobile number|||client code", false},
+                    {CredentialField::ApiSecret, "MPIN", "The six digits you confirm orders with", true},
+                    {CredentialField::AuthCode, "TOTP", "The setup key (signs in by itself) or a code", true},
                 },
-            .exchanges = {"NSE", "BSE", "NFO", "BFO", "CDS", "MCX"},
+            .exchanges = {"NSE", "BSE", "NFO", "BFO", "MCX"},
             .product_types =
                 {
                     {"Intraday (MIS)", ProductType::Intraday},
                     {"Delivery (CNC)", ProductType::Delivery},
                     {"Margin (NRML)", ProductType::Margin},
+                    {"Margin trading (MTF)", ProductType::MTF},
                 },
             .supports_intraday = true,
             .supports_bracket_order = false,
             .supports_cover_order = false,
+            .validities = {"DAY", "IOC"},
+            .after_market_orders = true,
+            .market_orders_as_limit = true,
             .has_native_paper = false,
             .default_paper_balance = 1000000.0,
-            .default_watchlist = {"HDFCBANK", "ICICIBANK", "SBIN", "TCS", "INFY", "RELIANCE", "TATAMOTORS",
-                                  "BAJFINANCE", "HINDUNILVR", "ITC"},
+            .default_watchlist = {"HDFCBANK", "ICICIBANK", "SBIN", "TCS", "INFY", "RELIANCE", "LT", "BAJFINANCE",
+                                  "HINDUNILVR", "ITC"},
             .default_symbol = "RELIANCE",
             .default_exchange = "NSE",
-            .brokerage_info = "\u20B920/order or 0.025%",
+            .brokerage_info = "\u20B90 on API orders with a Trade Free plan",
         };
     }
 
+    // `auth_code`: the six digits a TOTP app shows now, or the setup key behind them, with which the
+    // terminal signs in anew every day.
     TokenExchangeResponse exchange_token(const QString& api_key, const QString& api_secret,
                                          const QString& auth_code) override;
-
-    // Portal token + MPIN + TOTP secret are persisted — daily session re-mintable.
     bool supports_silent_refresh() const override { return true; }
     TokenExchangeResponse refresh_session(const BrokerCredentials& creds) override;
 
     OrderPlaceResponse place_order(const BrokerCredentials& creds, const UnifiedOrder& order) override;
-    ApiResponse<QJsonObject> modify_order(const BrokerCredentials& creds, const QString& order_id,
-                                          const QJsonObject& mods) override;
+    OrderPlaceResponse change_order(const BrokerCredentials& creds, const OrderChange& change) override;
     ApiResponse<QJsonObject> cancel_order(const BrokerCredentials& creds, const QString& order_id) override;
     ApiResponse<QVector<BrokerOrderInfo>> get_orders(const BrokerCredentials& creds) override;
-    ApiResponse<QJsonObject> get_trade_book(const BrokerCredentials& creds) override;
+    ApiResponse<QVector<BrokerFill>> get_fills(const BrokerCredentials& creds) override;
     ApiResponse<QVector<BrokerPosition>> get_positions(const BrokerCredentials& creds) override;
     ApiResponse<QVector<BrokerHolding>> get_holdings(const BrokerCredentials& creds) override;
     ApiResponse<BrokerFunds> get_funds(const BrokerCredentials& creds) override;
@@ -68,39 +79,25 @@ class KotakBroker : public IBroker {
     ApiResponse<QVector<BrokerCandle>> get_history(const BrokerCredentials& creds, const QString& symbol,
                                                    const QString& resolution, const QString& from_date,
                                                    const QString& to_date) override;
-
-    // --- Margin Calculator --- POST {base_url}/quick/user/check-margin (native, single order)
     ApiResponse<OrderMargin> get_order_margins(const BrokerCredentials& creds, const UnifiedOrder& order) override;
-
-    static bool is_token_expired(const BrokerHttpResponse& resp);
-    static QString checked_error(const BrokerHttpResponse& resp, const QString& fallback);
 
   protected:
     QMap<QString, QString> auth_headers(const BrokerCredentials& creds) const override;
 
   private:
-    // Packed token: "trading_token:::trading_sid:::base_url:::access_token:::server_id"
-    // server_id (hsServerId / dataCenter) is required as ?sId= on every PROD call to
-    // route to the correct data-centre cluster. 4-part packs from older sessions
-    // remain readable (server_id will be empty).
-    struct TokenParts {
-        QString trading_token;
-        QString trading_sid;
-        QString base_url;
-        QString access_token;
-        QString server_id;
-        bool valid = false;
-    };
-    static TokenParts unpack(const QString& packed);
-    static QString kotak_exchange(const QString& exchange);
-    static const BrokerEnumMap<QString>& kotak_enum_map();
-    static QString lookup_psymbol(const QString& symbol, const QString& exchange, const QString& broker_id);
-    static QString generate_totp(const QString& base32_secret);
-    // Build form-encoded params for /quick/* endpoints from a JSON object —
-    // the current SDK posts plain form fields (no `jData=` wrapper).
-    static QMap<QString, QString> jobj_to_form(const QJsonObject& obj);
-    // Build a /quick/* URL with the ?sId= routing param when a server_id is known.
-    static QString with_sid(const QString& base_path, const TokenParts& p);
+    // One question about the account: the answer, or why there is none. `fields` go as "jData".
+    ApiResponse<QJsonObject> ask(const BrokerCredentials& creds, const QString& path,
+                                 const QJsonObject& fields = {}) const;
+    // The same about the market, which goes by the access token
+    ApiResponse<QJsonValue> ask_market(const BrokerCredentials& creds, const QString& path) const;
+    ApiResponse<QVector<QJsonObject>> rows(const BrokerCredentials& creds, const QString& path) const;
+    // By its number or by the reference it was sent with
+    ApiResponse<QJsonObject> order_row(const BrokerCredentials& creds, const QString& order) const;
+    // Changes or cancels the order of `row`
+    ApiResponse<QJsonObject> act_on(const BrokerCredentials& creds, const QJsonObject& row, const QString& path,
+                                    QJsonObject fields) const;
+    // The quotes of "nse_cm|2885", "nse_cm|Nifty 50", …; what has none is left out
+    ApiResponse<QHash<QString, QJsonObject>> quotes_of(const BrokerCredentials& creds, QStringList keys) const;
 };
 
 } // namespace fincept::trading

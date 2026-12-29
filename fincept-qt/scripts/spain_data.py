@@ -12,6 +12,8 @@ from typing import Dict, Any, List, Optional
 from datetime import datetime
 import urllib.parse
 
+import fincept_connector as fc
+
 # Configuration
 BASE_URL = "https://datos.gob.es/apidata/"
 TIMEOUT = 30
@@ -205,6 +207,9 @@ def _make_request(endpoint: str, params: Optional[Dict[str, Any]] = None) -> Dic
         params['_format'] = 'json'
 
         response = requests.get(url, params=params, headers=headers, timeout=TIMEOUT)
+        # The portal's maintenance page comes with a status of its own (HTTP 900)
+        if "mantenimiento" in response.text[:200000].lower() and "json" not in response.headers.get("Content-Type", ""):
+            return {"error": "datos.gob.es is closed for maintenance - try again later"}
         response.raise_for_status()
 
         data = response.json()
@@ -231,14 +236,8 @@ def _make_request(endpoint: str, params: Optional[Dict[str, Any]] = None) -> Dic
             "error": None
         }
 
-    except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP Error {e.response.status_code}: {e.response.text}"}
-    except requests.exceptions.Timeout:
-        return {"error": "Request timeout"}
-    except requests.exceptions.ConnectionError:
-        return {"error": "Connection error"}
-    except json.JSONDecodeError:
-        return {"error": "Invalid JSON response"}
+    except requests.exceptions.RequestException as e:
+        return {"error": fc.request_error("datos.gob.es", e)}
     except Exception as e:
         return {"error": f"Unexpected error: {str(e)}"}
 

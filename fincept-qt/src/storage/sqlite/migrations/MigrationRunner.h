@@ -213,6 +213,11 @@ void register_migration_v065(); // Derivatives position book + saved strategies
 void register_migration_v066(); // Notes board: status / order / review rows, named boards, wall layout
 void register_migration_v067(); // Order/data latency tracking logs (LatencyTracker persistence)
 void register_migration_v068(); // Paper trading GTT (Good-Till-Triggered) orders
+void register_migration_v069(); // Watched screens, saved valuations, calendar reminders
+void register_migration_v072(); // Algo deployments: strategy snapshot, paused flag, saved state
+void register_migration_v073(); // ATM IV history per expiry; wrong values of iv_history_daily removed
+void register_migration_v075(); // Stops and targets, paper leverage, fresh instrument lists
+void register_migration_v077(); // Trade journal: recorded executions, notes on trades
 
 /// The FTS5 search index over news_articles (news_fts plus its three sync
 /// triggers). v013 creates it when the SQLite library has FTS5 and skips it

@@ -21,8 +21,10 @@
 #include <QMimeData>
 #include <QPointer>
 #include <QRegularExpression>
+#include <QSet>
 #include <QShortcut>
 #include <QStackedWidget>
+#include <QStyledItemDelegate>
 #include <QUndoCommand>
 #include <QUndoStack>
 #include <QVBoxLayout>
@@ -31,6 +33,7 @@
 #include <climits>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <vector>
 
 namespace fincept::screens {
@@ -117,6 +120,29 @@ QVector<QStringList> ssw_parse_tsv(const QString& text) {
     return rows;
 }
 
+// Line edits cut their text at 32,767 characters unless told otherwise: opening a cell with a longer
+// text and pressing Enter would lose the end of it.
+class SheetCellDelegate final : public QStyledItemDelegate {
+  public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+    QWidget* createEditor(QWidget* parent, const QStyleOptionViewItem& option,
+                          const QModelIndex& index) const override {
+        QWidget* editor = QStyledItemDelegate::createEditor(parent, option, index);
+        if (auto* line = qobject_cast<QLineEdit*>(editor))
+            line->setMaxLength(std::numeric_limits<int>::max());
+        return editor;
+    }
+};
+
+// Why the grid shows what the file stored instead of calculating a formula itself.
+fe::Value ssw_not_calculated(const fe::Compiled& compiled) {
+    return fe::Value::err(fe::errors::name(),
+                          compiled.program
+                              ? SpreadsheetWidget::tr("Array formulas, data tables and formulas over rows that were "
+                                                      "not loaded are only calculated by Excel")
+                              : compiled.error);
+}
+
 } // namespace
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -178,15 +204,22 @@ class SheetStructureCommand : public QUndoCommand {
         rewrites_.clear();
 
         // 1. Remember what a delete is about to destroy.
-        if (count_ < 0 && removed_.isEmpty()) {
-            const int n = -count_;
+        if (count_ < 0) {
+            removed_.clear();
             const int other = rows ? t->columnCount() : t->rowCount();
-            for (int k = 0; k < n; ++k) {
-                QStringList line;
-                for (int j = 0; j < other; ++j)
-                    line << (rows ? sheet_->cell_text(at_ + k, j) : sheet_->cell_text(j, at_ + k));
-                removed_ << line;
+            for (int k = 0; k < -count_; ++k) {
+                for (int j = 0; j < other; ++j) {
+                    const int r = rows ? at_ + k : j;
+                    const int c = rows ? j : at_ + k;
+                    const auto* it = dynamic_cast<const SpreadsheetItem*>(t->item(r, c));
+                    if (it && !it->raw_text().isEmpty())
+                        removed_.append({r, c, it->raw_text(), it->note_ptr()});
+                }
             }
+            removed_places_ = places().remove(at_, -count_);
+            removed_version_ = sheet_->file_version_;
+        } else {
+            places().insert(at_, count_);
         }
 
         // 2. Move every reference to this sheet, in every sheet of the workbook
@@ -207,7 +240,7 @@ class SheetStructureCommand : public QUndoCommand {
                     if (!changed)
                         continue;
                     rewrites_.push_back({QPointer<SpreadsheetWidget>(s), r, c, it->raw_text(), next});
-                    s->write_raw(r, c, next);
+                    s->rewrite_formula(r, c, next);
                 }
             }
         }
@@ -233,28 +266,58 @@ class SheetStructureCommand : public QUndoCommand {
         if (count_ > 0) {
             for (int k = 0; k < count_; ++k)
                 rows ? t->removeRow(at_) : t->removeColumn(at_);
+            places().remove(at_, count_);
         } else {
             for (int k = 0; k < -count_; ++k)
                 rows ? t->insertRow(at_) : t->insertColumn(at_);
-            for (int k = 0; k < removed_.size(); ++k) {
-                const QStringList& line = removed_[k];
-                for (int j = 0; j < line.size(); ++j) {
-                    if (line[j].isEmpty())
-                        continue;
-                    rows ? sheet_->write_raw(at_ + k, j, line[j]) : sheet_->write_raw(j, at_ + k, line[j]);
-                }
+            for (const Removed& cell : removed_) {
+                sheet_->write_raw(cell.row, cell.col, cell.text);
+                if (auto* it = dynamic_cast<SpreadsheetItem*>(t->item(cell.row, cell.col)))
+                    it->set_note(cell.note);
             }
+            if (removed_version_ != sheet_->file_version_)
+                removed_places_.fill(-1); // the file has been saved without them since
+            places().put_back(at_, removed_places_);
         }
+        // This sheet is as the command left it. The other sheets have undo lists of their own and may
+        // have been edited since: put back only what is still as it was, and move the rest along.
+        const QString target = sheet_->sheet_name();
+        QHash<const SpreadsheetWidget*, QSet<qint64>> restored;
         for (qsizetype i = rewrites_.size() - 1; i >= 0; --i) {
             const Rewrite& rw = rewrites_[i];
-            if (rw.sheet)
-                rw.sheet->write_raw(rw.row, rw.col, rw.before);
+            if (!rw.sheet || rw.sheet->cell_text(rw.row, rw.col) != rw.after)
+                continue;
+            rw.sheet->rewrite_formula(rw.row, rw.col, rw.before);
+            restored[rw.sheet].insert(sheet_cell_key(rw.row, rw.col));
+        }
+        for (SpreadsheetWidget* s : sheet_->workbook_sheets()) {
+            if (s == sheet_)
+                continue;
+            const QSet<qint64> done = restored.value(s);
+            for (int r = 0; r < s->table_->rowCount(); ++r) {
+                for (int c = 0; c < s->table_->columnCount(); ++c) {
+                    const auto* it = dynamic_cast<const SpreadsheetItem*>(s->table_->item(r, c));
+                    if (!it || !it->is_formula() || done.contains(sheet_cell_key(r, c)))
+                        continue;
+                    bool changed = false;
+                    const QString next = fe::adjust_for_structure(it->raw_text(), s->sheet_name(), target, axis_, at_,
+                                                                  -count_, &changed);
+                    if (changed)
+                        s->rewrite_formula(r, c, next);
+                }
+            }
         }
         set_applying(false);
         finish();
     }
 
   private:
+    struct Removed {
+        int row = 0;
+        int col = 0;
+        QString text;
+        SheetCellNotePtr note;
+    };
     struct Rewrite {
         QPointer<SpreadsheetWidget> sheet;
         int row = 0;
@@ -262,6 +325,8 @@ class SheetStructureCommand : public QUndoCommand {
         QString before;
         QString after;
     };
+
+    FilePlaces& places() { return axis_ == fe::Axis::Rows ? sheet_->file_rows_ : sheet_->file_cols_; }
 
     void set_applying(bool on) {
         for (SpreadsheetWidget* s : sheet_->workbook_sheets())
@@ -281,7 +346,9 @@ class SheetStructureCommand : public QUndoCommand {
     fe::Axis axis_;
     int at_ = 0;
     int count_ = 0; // > 0 insert, < 0 delete
-    QVector<QStringList> removed_;
+    QVector<Removed> removed_;
+    QVector<int> removed_places_;
+    int removed_version_ = 0;
     QVector<Rewrite> rewrites_;
 };
 
@@ -300,15 +367,24 @@ QTableWidgetItem* SpreadsheetItem::clone() const {
 void SpreadsheetItem::setData(int role, const QVariant& value) {
     if (role == Qt::EditRole || role == Qt::DisplayRole) {
         const QString text = value.toString();
-        if (text != raw_text_) {
-            prev_raw_text_ = raw_text_;
-            raw_text_ = text;
-            compiled_.reset();
-            import_cached_.clear(); // the file's stored value no longer describes this cell
-            ssw_bump_generation();
-        }
+        if (text == raw_text_)
+            return; // Enter without typing: no edit, nothing to undo or to save
+        prev_raw_text_ = raw_text_;
+        raw_text_ = text;
+        compiled_.reset();
+        ssw_bump_generation();
     }
     QTableWidgetItem::setData(role, value);
+}
+
+bool SpreadsheetItem::shows_stored_value(const formula::Value& v) const {
+    const SheetCellNote* n = is_formula() && v.is_error() && v.text == fe::errors::name() ? note() : nullptr;
+    return n && n->has_cached;
+}
+
+formula::Value SpreadsheetItem::stored_value() const {
+    const SheetCellNote* n = note();
+    return !n || n->cached.isEmpty() ? fe::Value::str(QString()) : fe::literal_value(n->cached);
 }
 
 const formula::Compiled& SpreadsheetItem::compiled() const {
@@ -332,17 +408,18 @@ QVariant SpreadsheetItem::data(int role) const {
             return fe::Value::str(raw_text_);
         return owner->evaluate_item(this);
     };
-    auto shows_import_cache = [this, formula](const fe::Value& v) {
-        return formula && v.is_error() && v.text == fe::errors::name() && !import_cached_.isEmpty();
-    };
 
     switch (role) {
         case Qt::DisplayRole: {
-            if (!formula) // a leading apostrophe marks text; it is not shown (as in Excel)
-                return raw_text_.startsWith(QLatin1Char('\'')) ? raw_text_.mid(1) : raw_text_;
+            // A leading apostrophe marks text; it is not shown (as in Excel).
+            auto shown = [](const QString& t) { return t.startsWith(QLatin1Char('\'')) ? t.mid(1) : t; };
+            if (!formula) {
+                const SheetCellNote* n = note();
+                return n && !n->shown.isEmpty() ? n->shown : shown(raw_text_);
+            }
             const fe::Value v = current_value();
-            if (shows_import_cache(v))
-                return import_cached_;
+            if (shows_stored_value(v))
+                return note()->shown.isEmpty() ? shown(note()->cached) : note()->shown;
             // MIN/MAX of a date column is a date, shown the way the date cells are.
             if (v.is_number() && owner && owner->result_is_date(this))
                 return fe::serial_date_text(v.number);
@@ -351,9 +428,11 @@ QVariant SpreadsheetItem::data(int role) const {
         case Qt::TextAlignmentRole: {
             if (raw_text_.isEmpty())
                 break;
-            const fe::Value v = current_value();
+            fe::Value v = current_value();
+            if (shows_stored_value(v))
+                v = stored_value();
             Qt::Alignment h = Qt::AlignLeft;
-            if (v.is_number() || shows_import_cache(v))
+            if (v.is_number())
                 h = Qt::AlignRight;
             else if (v.is_bool() || v.is_error())
                 h = Qt::AlignHCenter;
@@ -363,7 +442,7 @@ QVariant SpreadsheetItem::data(int role) const {
             if (!formula && !raw_text_.startsWith(QLatin1Char('#')))
                 break;
             const fe::Value v = current_value();
-            if (shows_import_cache(v))
+            if (shows_stored_value(v))
                 return QColor(colors::TEXT_SECONDARY());
             if (v.is_error())
                 return QColor(colors::DANGER()); // an error must never read like a number
@@ -376,9 +455,8 @@ QVariant SpreadsheetItem::data(int role) const {
         }
         case Qt::FontRole: {
             // An imported value standing in for an unsupported formula is italic.
-            if (formula && !import_cached_.isEmpty() && owner) {
-                const fe::Value v = current_value();
-                if (shows_import_cache(v)) {
+            if (formula && note() && owner) {
+                if (shows_stored_value(current_value())) {
                     QFont f = tableWidget()->font();
                     f.setItalic(true);
                     return f;
@@ -452,12 +530,9 @@ fe::Value SpreadsheetWidget::literal_or_cached(const SpreadsheetWidget* sheet, i
     if (!it->is_formula())
         return fe::literal_value(it->raw_text_);
     if (it->cached_gen_ == g_ssw_generation) {
-        const fe::Value& v = it->cached_value_;
         // An imported workbook's stored value stands in for a formula the
         // engine cannot evaluate, for dependents as well as for display.
-        if (v.is_error() && v.text == fe::errors::name() && !it->import_cached_.isEmpty())
-            return fe::literal_value(it->import_cached_);
-        return v;
+        return it->shows_stored_value(it->cached_value_) ? it->stored_value() : it->cached_value_;
     }
     // Only reachable inside a reference cycle (dependencies are evaluated first).
     return fe::Value::err(fe::errors::cycle(), QStringLiteral("Circular reference"));
@@ -467,7 +542,17 @@ fe::Value SpreadsheetWidget::literal_or_cached(const SpreadsheetWidget* sheet, i
 // (=A1+1 filled down a column) is evaluated without recursing, so it cannot
 // overflow the stack; a cycle yields #CYCLE! instead of hanging.
 fe::Value SpreadsheetWidget::evaluate_item(const SpreadsheetItem* root) const {
-    if (root->cached_gen_ == g_ssw_generation)
+    // An array formula is one formula for several cells, and a total over rows that are not here
+    // would come out too low: such a formula keeps the value the file stored.
+    auto left_to_file = [](const SpreadsheetItem* item) {
+        const SheetCellNote* n = item->note();
+        if (!n || !n->stored_only)
+            return false;
+        item->cached_value_ = ssw_not_calculated(item->compiled());
+        item->cached_gen_ = g_ssw_generation;
+        return true;
+    };
+    if (root->cached_gen_ == g_ssw_generation || left_to_file(root))
         return root->cached_value_;
 
     // Local class: shares this member function's access to the widget internals.
@@ -537,7 +622,7 @@ fe::Value SpreadsheetWidget::evaluate_item(const SpreadsheetItem* root) const {
                     }
                     const auto* dep = dynamic_cast<const SpreadsheetItem*>(dep_sheet->table_->item(f.r, f.c));
                     ++f.c;
-                    if (!dep || !dep->is_formula() || dep->cached_gen_ == g_ssw_generation)
+                    if (!dep || !dep->is_formula() || dep->cached_gen_ == g_ssw_generation || left_to_file(dep))
                         continue;
                     if (dep->on_stack_) {
                         f.cycle = true;
@@ -577,7 +662,7 @@ QString SpreadsheetWidget::cell_tooltip(const SpreadsheetItem* item) const {
     QString tip = item->raw_text_;
     const fe::Value v = evaluate_item(item);
     if (v.is_error()) {
-        if (v.text == fe::errors::name() && !item->import_cached_.isEmpty()) {
+        if (item->shows_stored_value(v)) {
             tip += QLatin1Char('\n') +
                    tr("The built-in engine can't evaluate this formula (%1). Showing the value saved in the file — "
                       "it will not update when its inputs change.")
@@ -643,9 +728,7 @@ fe::Value SpreadsheetWidget::value_at(int row, int col) const {
     if (!it->is_formula())
         return fe::literal_value(it->raw_text_);
     const fe::Value v = evaluate_item(it);
-    if (v.is_error() && v.text == fe::errors::name() && !it->import_cached_.isEmpty())
-        return fe::literal_value(it->import_cached_);
-    return v;
+    return it->shows_stored_value(v) ? it->stored_value() : v;
 }
 
 QString SpreadsheetWidget::display_value(int row, int col) const {
@@ -713,6 +796,7 @@ void SpreadsheetWidget::build_ui(int rows, int cols) {
 
     formula_bar_ = new QLineEdit(formula_row);
     formula_bar_->setObjectName("sswFormulaBar");
+    formula_bar_->setMaxLength(std::numeric_limits<int>::max()); // as in SheetCellDelegate
     formula_bar_->setToolTip(tr("Type a value or a formula starting with = and press Enter.\n"
                                 "Functions: %1")
                                  .arg(fe::supported_functions().join(QStringLiteral(", "))));
@@ -727,6 +811,7 @@ void SpreadsheetWidget::build_ui(int rows, int cols) {
     // Cells are created lazily; the prototype makes every implicitly created
     // cell a formula-aware SpreadsheetItem rather than a plain one.
     table_->setItemPrototype(new SpreadsheetItem());
+    table_->setItemDelegate(new SheetCellDelegate(table_));
     setup_headers(cols);
 
     table_->setSelectionMode(QAbstractItemView::ExtendedSelection);
@@ -863,7 +948,80 @@ QVector<QVector<QString>> SpreadsheetWidget::get_used_data() const {
     return cells;
 }
 
-void SpreadsheetWidget::set_data(const QVector<QVector<QString>>& cells, const QHash<qint64, QString>& cached) {
+SheetState SpreadsheetWidget::state() const {
+    SheetState s;
+    s.name = sheet_name_;
+    s.cells = get_used_data();
+    s.source = file_sheet_;
+    s.rows = file_rows_;
+    s.cols = file_cols_;
+    for (int r = 0; r < s.cells.size(); ++r) {
+        for (int c = 0; c < s.cells[r].size(); ++c) {
+            const auto* item = dynamic_cast<const SpreadsheetItem*>(table_->item(r, c));
+            const SheetCellNote* n = item ? item->note() : nullptr;
+            if (!n)
+                continue;
+            const qint64 key = sheet_cell_key(r, c);
+            if (n->has_cached)
+                s.notes.cached.insert(key, n->cached);
+            if (!n->shown.isEmpty())
+                s.notes.shown.insert(key, n->shown);
+            if (n->stored_only)
+                s.notes.stored_only.insert(key);
+        }
+    }
+    return s;
+}
+
+xlsx::GridSheet SpreadsheetWidget::snapshot() const {
+    const SheetState now = state();
+    xlsx::GridSheet s;
+    s.name = now.name;
+    s.source = now.source;
+    s.columns_moved = now.cols.moved();
+    s.moved = s.columns_moved || now.rows.moved();
+    s.cells = now.cells;
+    s.stored_only = now.notes.stored_only;
+    for (int r = 0; r < s.cells.size(); ++r) {
+        for (int c = 0; c < s.cells[r].size(); ++c) {
+            if (!s.cells[r][c].startsWith(QLatin1Char('=')))
+                continue;
+            const auto* item = dynamic_cast<const SpreadsheetItem*>(table_->item(r, c));
+            if (!item)
+                continue;
+            const qint64 key = sheet_cell_key(r, c);
+            const fe::Value v = evaluate_item(item);
+            if (item->shows_stored_value(v))
+                s.stand_ins.insert(key, item->note()->cached);
+            else
+                s.results.insert(key, v);
+            if (v.is_number() && result_is_date(item))
+                s.dates.insert(key);
+        }
+    }
+    return s;
+}
+
+void SpreadsheetWidget::set_file_sheet(int source, const FilePlaces& rows, const FilePlaces& cols) {
+    file_sheet_ = source;
+    file_rows_ = rows;
+    file_cols_ = cols;
+    ++file_version_;
+}
+
+void SpreadsheetWidget::finish_editing() {
+    const QWidget* focus = QApplication::focusWidget();
+    if (focus == formula_bar_ && table_->currentRow() >= 0 && table_->currentColumn() >= 0)
+        set_cell(table_->currentRow(), table_->currentColumn(), formula_bar_->text());
+    else if (focus && focus != table_ && table_->isAncestorOf(focus))
+        table_->setFocus(); // the cell editor hands its text over when it loses the focus
+}
+
+void SpreadsheetWidget::set_state(const SheetState& state) {
+    const QVector<QVector<QString>>& cells = state.cells;
+    const SheetImportNotes& notes = state.notes;
+    sheet_name_ = state.name;
+    set_file_sheet(state.source, state.rows, state.cols);
     table_->blockSignals(true);
 
     int rows = static_cast<int>(cells.size());
@@ -889,9 +1047,17 @@ void SpreadsheetWidget::set_data(const QVector<QVector<QString>>& cells, const Q
             if (src_row[c].isEmpty())
                 continue;
             auto* item = new SpreadsheetItem(src_row[c]);
-            const auto hit = cached.constFind(cache_key(r, c));
-            if (hit != cached.constEnd())
-                item->set_import_cached(hit.value());
+            const qint64 key = sheet_cell_key(r, c);
+            const auto cached = notes.cached.constFind(key);
+            SheetCellNote note{src_row[c],
+                               cached != notes.cached.constEnd(),
+                               {},
+                               notes.shown.value(key),
+                               notes.stored_only.contains(key)};
+            if (note.has_cached)
+                note.cached = *cached;
+            if (note.has_cached || note.stored_only || !note.shown.isEmpty())
+                item->set_note(std::make_shared<const SheetCellNote>(std::move(note)));
             table_->setItem(r, c, item);
         }
     }
@@ -900,13 +1066,14 @@ void SpreadsheetWidget::set_data(const QVector<QVector<QString>>& cells, const Q
     ssw_bump_generation();
     // A wholesale replace has no meaningful per-cell undo.
     undo_stack_->clear();
-    autofit_columns(cells);
+    autofit_columns(state);
     recalculate();
 }
 
 // Size columns to their content, measured from the source text with the
 // table's own font (resizeColumnsToContents() would evaluate every formula).
-void SpreadsheetWidget::autofit_columns(const QVector<QVector<QString>>& cells) {
+void SpreadsheetWidget::autofit_columns(const SheetState& state) {
+    const QVector<QVector<QString>>& cells = state.cells;
     constexpr int kMinWidth = 64;
     constexpr int kMaxWidth = 340; // past this, wrapping/scrolling beats widening
     constexpr int kPadding = 18;
@@ -927,7 +1094,9 @@ void SpreadsheetWidget::autofit_columns(const QVector<QVector<QString>>& cells) 
             const QString& text = cells[r][c];
             if (text.trimmed().isEmpty())
                 continue;
-            const int w = text.startsWith(QLatin1Char('=')) ? formula_width : fm.horizontalAdvance(text);
+            const int w = text.startsWith(QLatin1Char('='))
+                              ? formula_width
+                              : fm.horizontalAdvance(state.notes.shown.value(sheet_cell_key(r, c), text));
             width = std::max(width, w + kPadding);
         }
         table_->setColumnWidth(c, std::clamp(width, kMinWidth, kMaxWidth));
@@ -972,6 +1141,19 @@ void SpreadsheetWidget::write_raw(int row, int col, const QString& text) {
     grow_column_for(col, text);
 }
 
+void SpreadsheetWidget::rewrite_formula(int row, int col, const QString& text) {
+    auto* item = dynamic_cast<SpreadsheetItem*>(table_->item(row, col));
+    std::shared_ptr<SheetCellNote> moved;
+    // A formula that lost what it refers to is another formula.
+    if (item && item->note() && !text.contains(fe::errors::ref())) {
+        moved = std::make_shared<SheetCellNote>(*item->note());
+        moved->text = text;
+    }
+    write_raw(row, col, text);
+    if (moved)
+        item->set_note(moved);
+}
+
 void SpreadsheetWidget::apply_edits(const QVector<CellEdit>& edits, const QString& label) {
     QVector<CellEdit> real;
     real.reserve(edits.size());
@@ -1002,7 +1184,7 @@ void SpreadsheetWidget::set_sheet_name(const QString& name) {
                 const QString next = fe::rename_sheet_references(it->raw_text(), old, name, &changed);
                 if (changed) {
                     s->applying_command_ = true;
-                    s->write_raw(r, c, next);
+                    s->rewrite_formula(r, c, next);
                     s->applying_command_ = false;
                 }
             }

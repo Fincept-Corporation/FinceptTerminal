@@ -625,12 +625,13 @@ def _svc_dcf_inputs(p):
     if ebit is None:
         ebitda = _svc_num(p, "ebitda")
         revenue = _svc_num(p, "revenue", default=0.0)
-        # EBIT is not supplied: approximate from EBITDA (85%) or assume a 15% operating margin.
-        ebit = ebitda * 0.85 if ebitda else revenue * 0.15
+        dep = _svc_num(p, "depreciation")
+        # EBIT is not supplied: EBITDA less depreciation, else approximate it (85% of EBITDA, or a 15% margin).
+        ebit = (ebitda - dep if dep is not None else ebitda * 0.85) if ebitda else revenue * 0.15
     tax = _svc_num(p, "tax_rate", default=0.21)
     net_debt = _svc_num(p, "net_debt", default=0.0)
     debt = _svc_num(p, "debt", "total_debt", default=max(net_debt, 0.0))
-    cash = _svc_num(p, "cash", default=max(-net_debt, 0.0))
+    cash = _svc_num(p, "cash", default=max(debt - net_debt, 0.0) if "net_debt" in p else 0.0)
     equity = _svc_num(p, "market_cap", "market_value_equity", default=None)
     if not equity:
         equity = max(ebit, 1.0) * 15.0  # no market cap supplied: assume ~15x EBIT

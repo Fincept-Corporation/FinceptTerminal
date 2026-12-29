@@ -1,9 +1,14 @@
 #include "screens/fno/FnoHeaderBar.h"
 
 #include "core/events/EventBus.h"
+#include "core/i18n/MessageTexts.h"
+#include "core/market/MarketHours.h"
 #include "screens/fno/FnoChainState.h"
 #include "screens/fno/FnoFormat.h"
+#include "services/options/ChainMath.h"
+#include "services/options/OptionExpiry.h"
 #include "storage/repositories/IvHistoryRepository.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/formatting/FormatWidgets.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
@@ -18,11 +23,9 @@
 #include <QShowEvent>
 #include <QSignalBlocker>
 #include <QStyle>
+#include <QTimeZone>
 #include <QTimer>
 #include <QVBoxLayout>
-
-#include <algorithm>
-#include <cmath>
 
 namespace fincept::screens::fno {
 
@@ -346,90 +349,83 @@ void FnoHeaderBar::render_chain() {
     lbl_ce_oi_->setText(fno_fmt_oi(qint64(chain.total_ce_oi), ccy));
     lbl_pe_oi_->setText(fno_fmt_oi(qint64(chain.total_pe_oi), ccy));
 
-    // ── IV Pctile pill ────────────────────────────────────────────────────
-    // Compute today's ATM IV from the chain's ATM row, then percentile-rank
-    // it against the trailing 90-day history in `iv_history_daily`. Needs
-    // ≥30 days of accumulated data — empty/dim until then.
-    //
-    // P1/P11: get_window() is a synchronous SQLite read and this function runs
-    // on every chain publish (seconds apart, on the UI thread). The percentile
-    // only changes when the day rolls or the underlying changes, so the result
-    // is memoised on (underlying, date) and the query runs once per day.
-    //
-    // A DELAYED chain (the free Cboe feed) has no IV history: the daily ATM IV is
-    // recorded only from chains published by a live source, so the pill reads "—"
-    // and says why — never "…0/30", which would suggest a history that never builds.
-    if (lbl_iv_pctile_ && !delayed_source_.isEmpty()) {
-        const QString why = tr("IV percentile ranks today's at-the-money IV against this terminal's own daily IV "
-                               "history, which is recorded from a live broker chain. The free delayed feed has no IV "
-                               "history, so there is no percentile for %1.")
-                                .arg(chain.underlying.isEmpty() ? tr("this chain") : chain.underlying);
-        lbl_iv_pctile_->setText(QStringLiteral("—"));
+    render_iv_percentile();
+
+    last_chain_ts_ms_ = chain.timestamp_ms;
+    refresh_error_.clear();
+    update_freshness();
+}
+
+void FnoHeaderBar::set_refresh_error(const QString& error) {
+    refresh_error_ = error;
+    update_freshness();
+}
+
+void FnoHeaderBar::render_iv_percentile() {
+    namespace opt = fincept::services::options;
+    if (!lbl_iv_pctile_)
+        return;
+    const OptionChain& chain = last_chain_;
+    const auto show = [this](const QString& text, const QString& why) {
+        lbl_iv_pctile_->setText(text);
         lbl_iv_pctile_->setToolTip(why);
         if (key_iv_pctile_)
             key_iv_pctile_->setToolTip(why);
-    } else if (lbl_iv_pctile_) {
-        if (key_iv_pctile_)
-            key_iv_pctile_->setToolTip(QString());
-        double atm_iv = 0;
-        for (const auto& row : chain.rows) {
-            if (!row.is_atm)
-                continue;
-            if (row.ce_iv > 0 && row.pe_iv > 0)
-                atm_iv = 0.5 * (row.ce_iv + row.pe_iv);
-            else if (row.ce_iv > 0)
-                atm_iv = row.ce_iv;
-            else
-                atm_iv = row.pe_iv;
-            break;
-        }
-        if (atm_iv > 0 && !chain.underlying.isEmpty()) {
-            const QDate today = QDate::currentDate();
-            const QString key = chain.underlying + QLatin1Char('|') + today.toString(Qt::ISODate);
-            if (key != iv_pctile_cache_key_) {
-                iv_pctile_cache_key_ = key;
-                iv_pctile_hist_days_ = -1;
-                iv_pctile_value_ = 0.0;
-                iv_pctile_atm_iv_ = atm_iv;
-                const QString since = today.addDays(-90).toString(Qt::ISODate);
-                auto r = fincept::IvHistoryRepository::instance().get_window(chain.underlying, since);
-                if (r.is_ok()) {
-                    const auto& hist = r.value();
-                    iv_pctile_hist_days_ = int(hist.size());
-                    if (hist.size() >= 30) {
-                        int below = 0;
-                        for (const auto& row : hist)
-                            if (row.atm_iv < atm_iv)
-                                ++below;
-                        iv_pctile_value_ = 100.0 * double(below) / double(hist.size());
-                    }
-                }
-            }
-            QString text;
-            QString tip;
-            if (iv_pctile_hist_days_ < 0) {
-                text = QStringLiteral("—");
-            } else if (iv_pctile_hist_days_ >= 30) {
-                text = fmt::pct(iv_pctile_value_, 0, false);
-                tip = tr("Current ATM IV %1 ranks at %2th percentile of %3 days of history.")
-                          .arg(fmt::pct(iv_pctile_atm_iv_ * 100.0, 1, false), fmt::number(iv_pctile_value_, 0))
-                          .arg(iv_pctile_hist_days_);
-            } else {
-                // Not enough history yet — show accumulation progress instead
-                // of a blank dash so it's clear it's building, not broken.
-                text = tr("…%1/30").arg(iv_pctile_hist_days_);
-                tip = tr("Building IV history — %1 of 30 days needed for a percentile.").arg(iv_pctile_hist_days_);
-            }
-            lbl_iv_pctile_->setText(text);
-            lbl_iv_pctile_->setToolTip(tip);
-        } else {
-            lbl_iv_pctile_->setText("—");
-            lbl_iv_pctile_->setToolTip(QString());
+    };
+    // A DELAYED chain (the free Cboe feed) has no IV history: the daily ATM IV is
+    // recorded only from chains published by a live source — "—" with the reason, never
+    // "…0/30", which would suggest a history that never builds.
+    if (!delayed_source_.isEmpty()) {
+        show(QStringLiteral("—"),
+             tr("IV percentile ranks today's at-the-money IV against this terminal's own daily IV "
+                "history, which is recorded from a live broker chain. The free delayed feed has no "
+                "IV history, so there is no percentile for %1.")
+                 .arg(chain.underlying.isEmpty() ? tr("this chain") : chain.underlying));
+        return;
+    }
+    const auto venue = fno_expiry_venue(chain.broker_id);
+    const QDateTime at = QDateTime::fromMSecsSinceEpoch(chain.timestamp_ms, QTimeZone::UTC);
+    const double days_left = opt::option_years_left(chain.expiry, venue, at).value_or(0.0) * 365.0;
+    const double iv = opt::chain_math::atm_iv(chain);
+    if (!(iv > 0) || !(days_left > 0) || chain.underlying.isEmpty()) {
+        show(QStringLiteral("—"),
+             chain.note.isEmpty() ? tr("This chain has no at-the-money implied volatility now.") : chain.note);
+        return;
+    }
+    const QDate today = at.toTimeZone(opt::expiry_time_zone(venue)).date();
+    if (const QString key = chain.underlying + QLatin1Char('|') + today.toString(Qt::ISODate); key != iv_history_key_) {
+        iv_history_key_ = key;
+        iv_history_.clear();
+        const auto rows = fincept::IvHistoryRepository::instance().get_window(chain.underlying,
+                                                                              today.addYears(-1).toString(Qt::ISODate));
+        iv_history_read_ = rows.is_ok();
+        if (rows.is_ok()) {
+            for (const auto& r : rows.value())
+                iv_history_.append({QDate::fromString(r.date_iso, Qt::ISODate), r.days_left, r.atm_iv});
         }
     }
-
-    last_chain_ts_ms_ = chain.timestamp_ms;
-    update_freshness();
+    if (!iv_history_read_) {
+        show(QStringLiteral("—"), tr("The IV history could not be read."));
+        return;
+    }
+    const QVector<double> earlier = opt::comparable_ivs(iv_history_, days_left, today);
+    const QString iv_text = fmt::pct(iv * 100.0, 1, false);
+    const QString days_text = fmt::number(days_left, days_left < 10 ? 1 : 0);
+    if (earlier.size() < opt::kIvPercentileMinDays) {
+        // Show how far the history has come instead of a blank dash: building, not broken.
+        show(tr("…%1/%2").arg(earlier.size()).arg(opt::kIvPercentileMinDays),
+             tr("At-the-money IV %1 with %2 days to expiry. Its percentile needs %3 earlier days on which an expiry "
+                "about as far away was open in this terminal; there are %4 so far.")
+                 .arg(iv_text, days_text)
+                 .arg(opt::kIvPercentileMinDays)
+                 .arg(earlier.size()));
+        return;
+    }
+    const double rank = opt::iv_percentile(earlier, iv);
+    show(fmt::pct(rank, 0, false), tr("At-the-money IV %1 with %2 days to expiry is above %3 of the %4 earlier days on "
+                                      "which an expiry about as far away was recorded (the last 12 months).")
+                                       .arg(iv_text, days_text, fmt::pct(rank, 0, false))
+                                       .arg(earlier.size()));
 }
 
 void FnoHeaderBar::update_freshness() {
@@ -449,7 +445,7 @@ void FnoHeaderBar::update_freshness() {
         const QString text = tr("DELAYED · as of %1").arg(when);
         const QString tip = tr("Delayed quotes from %1 (about 15 minutes behind the market), as of %2. "
                                "Free source — no broker or key needed. REFRESH fetches a newer copy.")
-                                .arg(delayed_source_, QLocale().toString(at, QLocale::LongFormat));
+                                .arg(i18n::message_text(delayed_source_), QLocale().toString(at, QLocale::LongFormat));
         if (lbl_status_->text() != text)
             lbl_status_->setText(text);
         if (lbl_status_->toolTip() != tip)
@@ -460,9 +456,11 @@ void FnoHeaderBar::update_freshness() {
             lbl_status_->setStyleSheet(sheet);
         return;
     }
-    const qint64 age_ms = QDateTime::currentMSecsSinceEpoch() - last_chain_ts_ms_;
-    const qint64 age_s = age_ms / 1000;
-    const QString stamp = QDateTime::fromMSecsSinceEpoch(last_chain_ts_ms_).toString("hh:mm:ss");
+    const QDateTime at = QDateTime::fromMSecsSinceEpoch(last_chain_ts_ms_);
+    const qint64 age_s = at.secsTo(QDateTime::currentDateTime());
+    const QString stamp = at.toString("hh:mm:ss");
+    const bool closing_prices = fno_is_us_source(last_chain_.broker_id) || // Databento: daily closes
+                                !fincept::core::market::nse_fo_market_open();
 
     // Thresholds: an option quote is meaningfully stale within ~15 s during
     // market hours and outright unusable past a minute. The label never claims
@@ -470,16 +468,29 @@ void FnoHeaderBar::update_freshness() {
     QString colour = colors::TEXT_SECONDARY();
     QString text = tr("Updated %1").arg(stamp);
     QString tip = tr("Last chain snapshot at %1 (%2 s ago).").arg(stamp).arg(age_s);
-    if (age_s >= 60) {
+    if (closing_prices) {
+        text = tr("CLOSED · as of %1").arg(fmt::date_time(at, fmt::DateStyle::Short));
+        tip = tr("The market is closed: these are the prices of the session that ended %1.")
+                  .arg(fmt::date_time(at, fmt::DateStyle::Long));
+    } else if (age_s >= 60) {
         colour = colors::NEGATIVE();
         text = tr("STALE · %1 (%2m old)").arg(stamp).arg(age_s / 60);
-        tip = tr("No chain update for %1 seconds. The market may be closed, or the feed may be down — "
-                 "press REFRESH to re-request.")
+        tip = tr("No chain update for %1 seconds although the market is open. The broker may not answer — press "
+                 "REFRESH to ask again.")
                   .arg(age_s);
     } else if (age_s >= 15) {
         colour = colors::AMBER();
         text = tr("Updated %1 (%2s)").arg(stamp).arg(age_s);
     }
+    if (!last_chain_.note.isEmpty()) {
+        // Part of the chain is missing or not what it seems: the reason is one hover away.
+        if (!closing_prices)
+            colour = colors::AMBER();
+        text = tr("%1 · see note").arg(text);
+        tip = last_chain_.note + QLatin1Char('\n') + tip;
+    }
+    if (!refresh_error_.isEmpty())
+        tip += QLatin1Char('\n') + tr("The last refresh failed: %1").arg(i18n::message_text(refresh_error_));
     // P7: this runs once a second while the tab is visible — only touch the
     // widget when something actually changed, so we don't reparse the sheet or
     // schedule a repaint on every tick.

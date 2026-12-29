@@ -565,6 +565,17 @@ QString SymbolDictionary::resolve(const QString& token) const {
     return it != base_to_symbol_.constEnd() ? it.value() : QString();
 }
 
+QString SymbolDictionary::symbol_for_name(const QString& company_name) const {
+    const QString clean = normalize_company_name(company_name);
+    if (nt_has_non_latin(clean)) {
+        for (const auto& alias : script_aliases_)
+            if (alias.first == clean)
+                return alias.second;
+        return {};
+    }
+    return aliases_.value(nt_normalize_alias(clean)).symbol;
+}
+
 // ── Tagging ──────────────────────────────────────────────────────────────────
 
 QVector<TickerTag> tag(const QString& headline, const QString& summary, const SymbolDictionary& dict,

@@ -223,6 +223,7 @@ void AiChatScreen::build_status_bar() {
     status_->add_item(QStringLiteral("tools"), SB::Segment::Left, QString(), SB::Tone::Dim, 40);
     status_->add_item(QStringLiteral("tokens"), SB::Segment::Right, QString(), SB::Tone::Normal, 80);
     status_->add_item(QStringLiteral("cost"), SB::Segment::Right, QString(), SB::Tone::Normal, 60);
+    status_->add_item(QStringLiteral("today"), SB::Segment::Right, QString(), SB::Tone::Dim, 45);
     status_->add_item(QStringLiteral("last"), SB::Segment::Right, QString(), SB::Tone::Dim, 50);
     status_->add_item(QStringLiteral("asof"), SB::Segment::Right, QString(), SB::Tone::Dim, 30);
     status_->set_clock(true, /*seconds=*/false);
@@ -298,14 +299,13 @@ void AiChatScreen::wire_children() {
     connect(composer_, &AicComposer::regenerate_requested, this, &AiChatScreen::on_regenerate);
     connect(composer_, &AicComposer::attach_file_requested, this, &AiChatScreen::pick_files);
     connect(composer_, &AicComposer::files_dropped, this, &AiChatScreen::add_files);
-    connect(composer_, &AicComposer::image_rejected, this, [this](const QString& name) {
-        status_->show_notice(tr("%1 was not attached: images can't be sent — this chat sends text only.").arg(name),
-                             QString(), {}, 6000, SB::Tone::Warn);
-    });
+    connect(composer_, &AicComposer::picture_pasted, this, &AiChatScreen::attach_picture);
     connect(composer_, &AicComposer::context_attach_requested, this, &AiChatScreen::add_context);
     connect(composer_, &AicComposer::chip_removed, this, &AiChatScreen::remove_context);
-    connect(composer_, &AicComposer::text_changed, this,
-            [this]() { ScreenStateManager::instance().notify_changed(this); });
+    connect(composer_, &AicComposer::text_changed, this, [this]() {
+        send_when_read_ = false; // the message is being changed: SEND has to be pressed again
+        ScreenStateManager::instance().notify_changed(this);
+    });
 
     // Context rail
     connect(context_rail_, &AicContextRail::linked_attach_toggled, this, [this](bool attached) {
@@ -313,6 +313,10 @@ void AiChatScreen::wire_children() {
         refresh_context_ui();
     });
     connect(context_rail_, &AicContextRail::detach_requested, this, &AiChatScreen::remove_context);
+    connect(context_rail_, &AicContextRail::view_requested, this, &AiChatScreen::view_attachment);
+    connect(context_rail_, &AicContextRail::as_text_toggled, this, &AiChatScreen::toggle_as_text);
+    connect(context_rail_, &AicContextRail::update_requested, this,
+            [this](const Attachment& item) { read_own_data(item, /*fresh=*/true); });
     connect(context_rail_, &AicContextRail::add_symbol_requested, this, &AiChatScreen::pick_symbol);
     connect(context_rail_, &AicContextRail::add_file_requested, this, &AiChatScreen::pick_files);
     connect(context_rail_, &AicContextRail::add_reference_requested, this, &AiChatScreen::add_context);

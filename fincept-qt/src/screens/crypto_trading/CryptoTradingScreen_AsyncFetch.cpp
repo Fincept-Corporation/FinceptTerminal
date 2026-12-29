@@ -13,10 +13,10 @@
 #include "screens/crypto_trading/CryptoCredentials.h"
 #include "screens/crypto_trading/CryptoOrderBook.h"
 #include "screens/crypto_trading/CryptoOrderEntry.h"
+#include "screens/crypto_trading/CryptoOrderListing.h"
 #include "screens/crypto_trading/CryptoTickerBar.h"
 #include "screens/crypto_trading/CryptoTradingScreen.h"
 #include "screens/crypto_trading/CryptoWatchlist.h"
-#include "trading/ExchangeService.h"
 #include "trading/ExchangeSession.h"
 #include "trading/ExchangeSessionManager.h"
 #include "trading/OrderMatcher.h"
@@ -37,6 +37,8 @@
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QtConcurrent/QtConcurrent>
+
+#include <cmath>
 
 namespace fincept::screens {
 
@@ -74,6 +76,7 @@ void CryptoTradingScreen::async_fetch_candles(const QString& symbol, const QStri
 
                 if (!candles.isEmpty()) {
                     self->chart_->set_candles(candles);
+                    self->bottom_panel_->set_flow_candles(candles, true);
                     self->chart_symbol_ = symbol + QLatin1Char('|') + timeframe;
                     return;
                 }
@@ -143,7 +146,7 @@ void CryptoTradingScreen::async_fetch_live_positions() {
         // then returns early on every tick and LIVE data never updates again.
         QJsonObject result;
         try {
-            result = ExchangeSessionManager::instance().session(ex)->fetch_positions_live(symbol);
+            result = ExchangeSessionManager::instance().session(ex)->fetch_positions_live(); // the whole account
         } catch (...) {
             LOG_WARN("CryptoTrading", "fetch_positions_live threw");
             // Without an "error" key the panel kept whatever rows it had (paper ones
@@ -152,18 +155,46 @@ void CryptoTradingScreen::async_fetch_live_positions() {
         }
         QMetaObject::invokeMethod(
             self,
-            [self, result, ex]() {
+            [self, result, ex, symbol]() {
                 if (!self)
                     return;
-                if (self->trading_mode_ != crypto::TradingMode::Live || self->exchange_id_ != ex) {
-                    self->live_inflight_.fetch_sub(1); // PAPER or another venue now — drop the rows
-                    return;
-                }
-                if (result.contains("positions"))
-                    self->bottom_panel_->set_live_positions(result.value("positions").toArray());
-                else if (result.contains("error"))
-                    self->bottom_panel_->set_live_positions_unavailable(result.value("error").toString());
                 self->live_inflight_.fetch_sub(1);
+                if (self->trading_mode_ != crypto::TradingMode::Live || self->exchange_id_ != ex)
+                    return; // PAPER or another venue now — drop the rows
+                if (result.contains("positions")) {
+                    const QJsonArray rows = result.value("positions").toArray();
+                    const QStringList gaps = crypto::listing_gaps(result, ex.toUpper());
+                    self->bottom_panel_->set_live_positions(rows, gaps);
+                    // The ticket sizes a reduce-only order from the position. Not in a
+                    // coin-margined market: its contracts are worth dollars, not coins.
+                    if (self->market_.symbol == symbol && self->market_.is_contract() && !self->market_.inverse) {
+                        double long_qty = 0.0;
+                        double short_qty = 0.0;
+                        bool found = false;
+                        bool known = true;
+                        for (const auto& v : rows) {
+                            const QJsonObject p = v.toObject();
+                            if (p.value("symbol").toString() != symbol)
+                                continue;
+                            found = true;
+                            const double own_size = p.value("contractSize").toDouble();
+                            const double csize = own_size > 0.0 ? own_size : self->market_.contract_size;
+                            const QString side = p.value("side").toString();
+                            const double coins = std::abs(p.value("contracts").toDouble()) * csize;
+                            if (side == QLatin1String("long"))
+                                long_qty += coins;
+                            else if (side == QLatin1String("short"))
+                                short_qty += coins;
+                            known = known && csize > 0.0 &&
+                                    (side == QLatin1String("long") || side == QLatin1String("short"));
+                        }
+                        // No row says "none" only when every list has answered.
+                        if (known && (found || gaps.isEmpty()))
+                            self->order_entry_->set_held(long_qty, short_qty);
+                    }
+                } else if (result.contains("error")) {
+                    self->bottom_panel_->set_live_positions_unavailable(result.value("error").toString());
+                }
             },
             Qt::QueuedConnection);
     });
@@ -173,30 +204,51 @@ void CryptoTradingScreen::async_fetch_live_orders() {
     QPointer<CryptoTradingScreen> self = this;
     const QString symbol = market_.valid() ? market_.symbol : selected_symbol_; // snapshot on the UI thread
     const QString ex = exchange_id_;
-    (void)QtConcurrent::run([self, symbol, ex]() {
+    const QString account = ex + QLatin1Char('|') + session()->account_id();
+    if (account_orders_.account != account)
+        account_orders_ = AccountOrders{account, {}, {}, 0}; // never one account's orders under another
+    const bool whole = QDateTime::currentMSecsSinceEpoch() - account_orders_.at_ms >= kAccountOrdersMs;
+    (void)QtConcurrent::run([self, symbol, ex, account, whole]() {
         if (!self)
             return;
-        QJsonObject result;
+        QJsonObject own, all;
         try {
-            result = ExchangeSessionManager::instance().session(ex)->fetch_open_orders_live(symbol);
+            auto* s = ExchangeSessionManager::instance().session(ex);
+            own = s->fetch_open_orders_live(symbol);
+            if (whole)
+                all = s->fetch_open_orders_live();
         } catch (...) {
             LOG_WARN("CryptoTrading", "fetch_open_orders_live threw");
-            result = QJsonObject{{QStringLiteral("error"), QStringLiteral("open-orders request failed")}};
+            own = QJsonObject{{QStringLiteral("error"), QStringLiteral("open-orders request failed")}};
         }
         QMetaObject::invokeMethod(
             self,
-            [self, result, ex]() {
+            [self, own, all, ex, symbol, account]() {
                 if (!self)
                     return;
-                if (self->trading_mode_ != crypto::TradingMode::Live || self->exchange_id_ != ex) {
-                    self->live_inflight_.fetch_sub(1); // PAPER or another venue now — drop the rows
-                    return;
-                }
-                if (result.contains("orders"))
-                    self->bottom_panel_->set_live_orders(result.value("orders").toArray());
-                else if (result.contains("error"))
-                    self->bottom_panel_->set_live_orders_unavailable(result.value("error").toString());
                 self->live_inflight_.fetch_sub(1);
+                if (self->trading_mode_ != crypto::TradingMode::Live || self->exchange_id_ != ex ||
+                    self->account_orders_.account != account)
+                    return; // PAPER, another venue or other keys now — drop the rows
+                AccountOrders& known = self->account_orders_;
+                if (!all.isEmpty()) {
+                    known.at_ms = QDateTime::currentMSecsSinceEpoch();
+                    if (all.contains("orders")) {
+                        known.rows = all.value("orders").toArray();
+                        known.gaps = crypto::listing_gaps(all, ex.toUpper());
+                    } else {
+                        known.gaps = {
+                            tr("The orders in other markets could not be read: %1").arg(all.value("error").toString())};
+                    }
+                }
+                if (own.contains("orders")) {
+                    QStringList gaps = crypto::listing_gaps(own, ex.toUpper()) + known.gaps;
+                    gaps.removeDuplicates();
+                    self->bottom_panel_->set_live_orders(
+                        crypto::rows_with_elsewhere(own.value("orders").toArray(), known.rows, symbol), gaps);
+                } else if (own.contains("error")) {
+                    self->bottom_panel_->set_live_orders_unavailable(own.value("error").toString());
+                }
             },
             Qt::QueuedConnection);
     });
@@ -215,13 +267,16 @@ void CryptoTradingScreen::async_fetch_live_balance() {
     QString quote = crypto::pair_quote_ccy(selected_symbol_); // "BTC/USDC:USDC" -> "USDC"
     if (market_.valid())
         quote = market_.is_contract() && !market_.settle.isEmpty() ? market_.settle : market_.quote;
+    // The market decides which wallet pays: most exchanges keep futures money apart from
+    // spot money. Not resolved yet: the exchange's default wallet.
+    const QString market = market_.valid() ? market_.symbol : QString();
     const QString ex = exchange_id_;
-    (void)QtConcurrent::run([self, quote, ex]() {
+    (void)QtConcurrent::run([self, quote, market, ex]() {
         if (!self)
             return;
         QJsonObject result;
         try {
-            result = ExchangeSessionManager::instance().session(ex)->fetch_balance();
+            result = ExchangeSessionManager::instance().session(ex)->fetch_balance(market);
         } catch (...) {
             // Must still post back: `live_inflight_` is only decremented on the
             // UI thread, and if it never reaches zero `refresh_live_data()`
@@ -231,20 +286,28 @@ void CryptoTradingScreen::async_fetch_live_balance() {
         }
         QMetaObject::invokeMethod(
             self,
-            [self, result, quote, ex]() {
+            [self, result, quote, market, ex]() {
                 if (!self)
                     return;
-                if (self->trading_mode_ != crypto::TradingMode::Live || self->exchange_id_ != ex) {
-                    // Back in PAPER: a late live balance must not overwrite the
-                    // ticket's paper balance.
-                    self->live_inflight_.fetch_sub(1);
+                self->live_inflight_.fetch_sub(1);
+                // Back in PAPER, or on another market: a late balance must not overwrite the
+                // paper one, nor pass one wallet's money off as another's.
+                if (self->trading_mode_ != crypto::TradingMode::Live || self->exchange_id_ != ex ||
+                    market != (self->market_.valid() ? self->market_.symbol : QString()))
                     return;
-                }
+                const auto unavailable = [&self](const QString& reason) {
+                    self->bottom_panel_->set_balance_unavailable(reason);
+                    // One failed poll does not take the last balance off the ticket; a
+                    // minute without an answer does.
+                    if (!self->order_entry_->has_balance() ||
+                        QDateTime::currentMSecsSinceEpoch() - self->live_balance_at_ms_ > 60000)
+                        self->order_entry_->set_balance_unavailable(tr("Balance unavailable: %1").arg(reason));
+                };
                 // A daemon/bridge failure (e.g. bad API key) returns an "error"
                 // key or simply omits the balance keys — both would otherwise
                 // decode to 0.0 and render a misleading $0.00 that looks exactly
                 // like a genuinely empty account. Surface an explicit unavailable
-                // state instead, and leave the order-entry balance untouched.
+                // state instead.
                 // The daemon's fetch_balance returns {"balances": {CCY: {free, used,
                 // total}}} (non-zero currencies only); this reader only knew the
                 // legacy {"total": {CCY: x}, "free": {...}, "used": {...}} shape, so
@@ -252,8 +315,7 @@ void CryptoTradingScreen::async_fetch_live_balance() {
                 // and the live balance never reached the ticket. Accept both.
                 const bool daemon_shape = result.contains("balances");
                 if (result.contains("error") || (!daemon_shape && !result.contains("total"))) {
-                    self->bottom_panel_->set_balance_unavailable(
-                        result.value("error").toString(QStringLiteral("no data")));
+                    unavailable(result.value("error").toString(tr("no data")));
                 } else {
                     QJsonObject totals;
                     QJsonObject frees;
@@ -275,8 +337,13 @@ void CryptoTradingScreen::async_fetch_live_balance() {
                     // funded in USDC on a USDT-quoted pair still shows — labelled
                     // with the currency it is actually held in (USDC is not USDT:
                     // the ticket converts it with a real rate before comparing).
+                    // Not in a futures wallet: its contracts are paid in the settlement
+                    // currency only, so without any there is nothing to trade with.
+                    const QString wallet = result.value("wallet").toString();
+                    const bool futures_wallet =
+                        wallet == QLatin1String("futures") || wallet == QLatin1String("futures_coin");
                     QString ccy = quote;
-                    if (ccy.isEmpty() || !totals.contains(ccy)) {
+                    if (!futures_wallet && (ccy.isEmpty() || !totals.contains(ccy))) {
                         for (const QString& alt : {QStringLiteral("USDT"), QStringLiteral("USDC"),
                                                    QStringLiteral("USD"), QStringLiteral("BUSD")}) {
                             if (totals.contains(alt)) {
@@ -285,13 +352,20 @@ void CryptoTradingScreen::async_fetch_live_balance() {
                             }
                         }
                     }
+                    if (totals.contains(ccy) && !frees.value(ccy).isDouble()) {
+                        unavailable(tr("the exchange reports no free amount of %1").arg(ccy));
+                        return;
+                    }
                     const double total = totals.value(ccy).toDouble();
                     const double free = frees.value(ccy).toDouble();
                     const double used = useds.value(ccy).toDouble();
-                    self->bottom_panel_->set_live_balance(free, total, used, ccy);
-                    self->order_entry_->set_balance(free, ccy);
+                    self->bottom_panel_->set_live_balance(free, total, used, ccy, crypto::wallet_text(wallet));
+                    self->live_balance_at_ms_ = QDateTime::currentMSecsSinceEpoch();
+                    self->order_entry_->set_balance(free, ccy, wallet);
+                    // A spot sale is paid with the coins themselves.
+                    if (self->market_.valid() && !self->market_.is_contract())
+                        self->order_entry_->set_held(frees.value(self->market_.base).toDouble(), 0.0);
                 }
-                self->live_inflight_.fetch_sub(1);
             },
             Qt::QueuedConnection);
     });
@@ -356,6 +430,12 @@ void CryptoTradingScreen::async_fetch_trading_fees() {
                 if (!self || self->exchange_id_ != ex || self->selected_symbol_ != pair)
                     return;
                 self->bottom_panel_->update_fees(result);
+                // LIVE: the ticket estimates (and leaves room for) this fee. PAPER has its own.
+                if (self->trading_mode_ == crypto::TradingMode::Live && result.value("taker").isDouble())
+                    self->order_entry_->set_fee_rate(result.value("taker").toDouble(),
+                                                     result.value("source").toString() == QLatin1String("market")
+                                                         ? tr("the exchange's published schedule")
+                                                         : tr("your account's own"));
             },
             Qt::QueuedConnection);
     });
@@ -639,8 +719,11 @@ void CryptoTradingScreen::async_fetch_market_limits() {
                 self->bottom_panel_->set_scope_market(r.valid() && r.match == QLatin1String("exact") ? r.symbol
                                                                                                     : QString());
                 self->update_futures_visibility();
-                if (self->trading_mode_ == crypto::TradingMode::Live)
+                if (self->trading_mode_ == crypto::TradingMode::Live) {
                     self->async_fetch_leverage_info();
+                    self->refresh_live_data();     // this market's own wallet, orders and position
+                    self->maybe_fetch_fees(false); // and its taker fee, for the ticket
+                }
             },
             Qt::QueuedConnection);
     });
@@ -650,12 +733,12 @@ void CryptoTradingScreen::reconcile_after_unconfirmed() {
     // live_inflight_ makes refresh_live_data() skip while an earlier round is
     // still out, so the delayed rounds are the ones that reliably land; the
     // daemon may complete the request a few seconds after the caller gave up.
-    refresh_live_data();
+    refresh_live_account();
     QPointer<CryptoTradingScreen> self = this;
     for (const int delay_ms : {3000, 10000}) {
         QTimer::singleShot(delay_ms, this, [self]() {
             if (self)
-                self->refresh_live_data();
+                self->refresh_live_account();
         });
     }
 }

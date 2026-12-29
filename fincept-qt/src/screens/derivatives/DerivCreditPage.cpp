@@ -414,8 +414,12 @@ QWidget* DerivCreditPage::build_inputs(QWidget* parent) {
     side_ = make_combo(pw, {tr("Buy protection"), tr("Sell protection")});
     book_.combo(side_, {QT_TR_NOOP("Buy protection"), QT_TR_NOOP("Sell protection")});
     notional_ = make_spin(pw, 10e6, 1.0, 1e12, 0);
-    ccy_ = make_combo(pw, {QStringLiteral("USD"), QStringLiteral("EUR"), QStringLiteral("GBP"), QStringLiteral("JPY"),
-                           QStringLiteral("CHF"), QStringLiteral("CAD"), QStringLiteral("AUD"), QStringLiteral("INR")});
+    ccy_ = make_combo(pw, with_market_currencies({QStringLiteral("USD"), QStringLiteral("EUR"), QStringLiteral("GBP"),
+                                                  QStringLiteral("JPY"), QStringLiteral("CHF"), QStringLiteral("CAD"),
+                                                  QStringLiteral("AUD"), QStringLiteral("INR")}));
+    select_home_currency(ccy_);
+    if (ccy_->currentText() != QLatin1String("USD"))
+        discount_->setCurrentIndex(1); // the Treasury curve discounts dollars
     maturity_ = make_spin(pw, 5.0, 0.1, 30.0, 2);
     coupon_ = make_spin(pw, 100.0, 0.0, 10000.0, 1);
     coupon_->setToolTip(tr("Running coupon in basis points (standard contracts pay 100 or 500 bp)"));
@@ -696,9 +700,10 @@ void DerivCreditPage::update_discount_label() {
         return;
     }
     if (auto c = svc.treasury_now(); c && c->ok()) {
-        discount_label_->setText(tr("Discounting: U.S. Treasury curve of %1, bootstrapped to zero rates (a proxy for the "
-                                    "risk-free curve; %2).")
-                                     .arg(c->date.toString(Qt::ISODate), c->source_label));
+        discount_label_->setText(
+            tr("Discounting: U.S. Treasury curve of %1, bootstrapped to zero rates (a proxy for the "
+               "risk-free curve; %2).")
+                .arg(c->date.toString(Qt::ISODate), data_text(c->source_label)));
         return;
     }
     discount_label_->setText(tr("The Treasury curve is not loaded yet - discounting at the flat %1 until it arrives.")

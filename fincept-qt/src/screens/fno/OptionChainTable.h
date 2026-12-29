@@ -25,9 +25,9 @@ class OptionChainTable : public QTableView {
     void set_orders_enabled(bool enabled, const QString& reason = QString());
 
   signals:
-    /// Emitted when the user left-clicks a CE or PE LTP cell (or picks
-    /// "Add to Builder") — used by the strategy builder (Phase 5) to add a
-    /// leg. `is_call=true` means CE side. `lots` is +1 (buy).
+    /// Emitted when the user left-clicks a CE or PE LTP cell, or picks one of the
+    /// "Add to strategy" entries — used by the strategy builder to add a
+    /// leg. `is_call=true` means CE side. `lots` is +1 (buy) or -1 (sell).
     void leg_clicked(qint64 token, double strike, bool is_call, int lots);
 
     /// Emitted when the user picks Buy/Sell from a leg's right-click menu.

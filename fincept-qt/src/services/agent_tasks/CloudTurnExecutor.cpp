@@ -47,6 +47,8 @@ struct CloudTurnExecutor::Turn {
     QString run_id;
     CloudTurnRequest request;          ///< what the turn sends (session, text, mode, profile, as_answer)
     CloudTurnDriver* driver = nullptr; ///< child of the executor; release(), never delete
+    double max_credits = 0;            ///< the run's credit limit (0 = none)
+    double spent_credits = 0;          ///< before this start; turns without a bill at the nominal price
     bool done = false;                 ///< finished() / waiting() reported for this turn
     bool waiting = false;              ///< parked on a question (WaitingInput)
 };
@@ -107,6 +109,8 @@ void CloudTurnExecutor::start(const TaskRun& run, const QVector<RunStep>& steps)
     t->request.text = run.prompt;
     t->request.as_answer = run.context.value(QLatin1String(kCtxAnswerToPause)).toBool();
     t->request.step = 0;
+    t->max_credits = run.budget.max_credits;
+    t->spent_credits = run.credits_spent + run.credits_unreported * kCloudTurnCredits;
     const QString run_id = run.id;
 
     // A resume of a run this executor already started once (an app quit caught it).
@@ -120,7 +124,8 @@ void CloudTurnExecutor::start(const TaskRun& run, const QVector<RunStep>& steps)
     }
     emit step_changed(run_id, 0, StepStatus::Running, {});
 
-    if (!(t = turn(run_id)))
+    t = turn(run_id);
+    if (!t)
         return; // cancelled from a slot meanwhile
     if (!t->request.session_uuid.isEmpty()) {
         begin(t, resumed);
@@ -146,14 +151,16 @@ void CloudTurnExecutor::start(const TaskRun& run, const QVector<RunStep>& steps)
             d["session_uuid"] = s.uuid;
             d["verbose"] = true;
             emit self->event(run_id, ctx_event(RunEventKind::Status, tr("Conversation created"), {}, d));
-            if ((t = self->turn(run_id)))
+            t = self->turn(run_id);
+            if (t)
                 self->begin(t, false);
         });
 }
 
 void CloudTurnExecutor::begin(Turn* t, bool resend_after_check) {
     // resend_after_check: resuming a run the app quit caught — the driver adopts a
-    // reply the server stored meanwhile, otherwise sends the message again.
+    // reply the server stored meanwhile, and sends the message again only when the
+    // server cannot be working on it any more.
     CloudTurnRequest request = t->request;
     request.check_stored_first = resend_after_check;
     t->driver->start(request);
@@ -178,7 +185,8 @@ void CloudTurnExecutor::answer(const QString& run_id, const QString& text) {
     t->request.as_answer = true;
     t->waiting = false;
     emit step_changed(run_id, 0, StepStatus::Running, {});
-    if (!(t = turn(run_id)))
+    t = turn(run_id);
+    if (!t)
         return;
     t->done = false;
     begin(t, false);
@@ -188,6 +196,22 @@ void CloudTurnExecutor::answer(const QString& run_id, const QString& text) {
 
 void CloudTurnExecutor::cloud_turn_event(const QString& run_id, const RunEvent& e) {
     emit event(run_id, e);
+    const Turn* t = turn(run_id);
+    if (!t || t->done || t->max_credits <= 0 || !e.data.value(QStringLiteral("resending")).toBool())
+        return;
+    // The first send counts as charged; the second one is made only if both fit the run's limit.
+    if (t->spent_credits + 2 * kCloudTurnCredits <= t->max_credits + 1e-9)
+        return;
+    const QString reason =
+        tr("Credit budget reached: the server took this message without storing an answer and may have charged it. "
+           "Sending it again costs about %1 more credits, which does not fit this run's limit of %2. Retry the run to "
+           "send it anyway.")
+            .arg(QString::number(kCloudTurnCredits, 'g', 10), QString::number(t->max_credits, 'g', 10));
+    drop_turn(run_id); // a released turn sends nothing
+    RunEvent stop = ctx_event(RunEventKind::Status, tr("Budget reached — the message is not sent again"), reason);
+    stop.is_error = true;
+    emit event(run_id, stop);
+    emit finished(run_id, RunStatus::BudgetStopped, {}, reason);
 }
 
 void CloudTurnExecutor::cloud_turn_text(const QString& run_id, int step, const QString& chunk) {

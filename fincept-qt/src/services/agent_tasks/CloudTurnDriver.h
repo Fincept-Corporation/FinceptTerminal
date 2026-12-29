@@ -7,13 +7,15 @@
 //   start()   streams /chat/agent/stream, or /…/resume for an answer, falling back
 //             to an ordinary message when the server says nothing is waiting.
 //             With check_stored_first it first looks for an answer the server
-//             stored while the terminal was closed, and sends only if none.
+//             stored while the terminal was closed. A message the server holds is not
+//             sent a second time while it may still be answered: the server would
+//             answer, and charge, both (CloudStoredTurn.h).
 //   detach()  the server cannot be stopped: the stream is dropped, then the answer
 //             the server stores is recovered (it is still charged). Again while
 //             recovering: stop waiting (outcome Stopped).
 //
-// Recovery (detach, lost connection, 150 s without data, a stream that ended
-// without an answer): GET /chat/sessions/{uuid} until an assistant message follows
+// Recovery (detach, lost connection, 150 s without data, a gateway's error page, a
+// stream that ended without an answer): GET /chat/sessions/{uuid} until an assistant message follows
 // the message this turn sent, then adopt it. A message the server never received
 // fails at once ("nothing was charged"); recovery gives up
 // kCloudRecoveryDeadlineMs after the turn started.
@@ -48,22 +50,23 @@ class CloudTurnDriver final : public QObject, public ICloudTurn {
     bool recovering() const override { return recovering_; }
     bool is_open() const override;
 
-    /// Index of the assistant message that answers the user message `sent`, -1
-    /// when none yet; `sent_found` says whether `sent` is in the conversation.
-    static int find_answer(const QVector<chat_mode::ChatMessage>& messages, const QString& sent, bool* sent_found);
-
   private:
     void reset_turn();
     void send(bool as_answer);
     void on_sse(const QString& name, const QJsonObject& data);
     void on_closed(bool clean, int http_status, const QString& code, const QString& message);
     void report_usage();
+    /// The server took a turn whose bill never reached the terminal: count the turn (once per
+    /// send) and mark its credits as not reported, so budgets do not take it for free.
+    void report_unbilled(const QString& title, QJsonObject data = {});
     void complete();
     void fail(const QString& message, const QString& code, bool error_reported);
     void stop(const QString& text, const QString& message);
     void begin_recovery(const QString& reason, bool by_user);
     void schedule_lookup(int delay_ms);
     void lookup();
+    /// Send a resumed message; `server_had_it`: a first send was taken and never answered.
+    void resend(bool server_had_it);
     void adopt(const chat_mode::ChatMessage& message);
 
     ICloudTurnListener* listener_;
@@ -80,7 +83,10 @@ class CloudTurnDriver final : public QObject, public ICloudTurn {
     bool detached_by_user_ = false;
     bool lookup_in_flight_ = false;
     int lookups_ = 0;
-    bool resend_if_unanswered_ = false; ///< check_stored_first: send when nothing was stored
+    bool arrived_ = false;              ///< a lookup found this message in the conversation
+    bool resend_if_unanswered_ = false; ///< check_stored_first: send once the server cannot be working on it
+    bool told_waiting_ = false;         ///< ... and the transcript says why it is not sent yet
+    bool unbilled_reported_ = false;    ///< report_unbilled() ran for this send
     bool released_ = false;
 };
 

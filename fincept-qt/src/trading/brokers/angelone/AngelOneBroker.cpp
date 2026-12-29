@@ -1,1346 +1,882 @@
-// AngelOneBroker — Angel One Smart API v2 implementation
-// Auth flow: API Key + MPIN + base32 TOTP secret → auto-generate 6-digit TOTP → login
-// Tokens stored in BrokerCredentials:
-//   access_token    = JWT for REST calls
-//   refresh_token   = JWT refresh token
-//   user_id         = client code / user ID
-//   additional_data = JSON: { "feed_token": "...", "client_code": "..." }
+// AngelOneBroker — Angel One's SmartAPI, https://smartapi.angelone.in/docs
+//
+// BrokerCredentials: access_token = JWT, user_id = client code, additional_data = JSON
+// {feed_token, client_code, totp_secret, token_expires_at}.
 
 #include "trading/brokers/angelone/AngelOneBroker.h"
 
 #include "core/crypto/Totp.h"
 #include "core/logging/Logger.h"
-#include "trading/adapter/BrokerEnumMap.h"
+#include "trading/brokers/BrokerClientOrderId.h"
 #include "trading/brokers/BrokerHttp.h"
-#include "trading/brokers/BrokerModifyFields.h"
+#include "trading/brokers/BrokerListing.h"
 #include "trading/brokers/BrokerTokenUtil.h"
-#include "trading/instruments/InstrumentService.h"
+#include "trading/brokers/LostAnswer.h"
+#include "trading/brokers/MarketProtection.h"
+#include "trading/brokers/angelone/BrokerBars.h"
+#include "trading/websocket/BrokerWebSocketBase.h"
 
-#include <QDate>
 #include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMutexLocker>
 #include <QNetworkInterface>
-#include <QRegularExpression>
+#include <QThread>
 
 #include <algorithm>
-#include <cmath>
 
 namespace fincept::trading {
+namespace {
 
-static constexpr const char* TAG_AO = "AngelOneBroker";
-static const QString BASE_AO = "https://apiconnect.angelone.in";
+constexpr const char* kAngelTag = "AngelOneBroker";
+const QString kAngelId = QStringLiteral("angelone");
+const QString kAngelName = QStringLiteral("Angel One");
+const QString kAngelOrders = QStringLiteral("/rest/secure/angelbroking/order/v1/");
+const QString kAngelGtt = QStringLiteral("/rest/secure/angelbroking/gtt/v1/");
+constexpr unsigned long kAngelPauseMs = 1000;
 
-// SmartAPI requires real-looking client-context headers on every request. The
-// previous stub (127.0.0.1 / 00:00:00:00:00:00) is associated with intermittent
-// AB1010 / AB1050 throttle/auth errors. Resolve once at first call and cache.
-struct ClientContext {
-    QString local_ip;
-    QString public_ip;
-    QString mac;
-};
+// Its numbers come as text in one answer and as numbers in the next.
+double angel_num(const QJsonObject& row, const char* key) {
+    return row.value(QLatin1String(key)).toVariant().toDouble();
+}
 
-static const ClientContext& client_context() {
-    static const ClientContext ctx = []() {
-        ClientContext c;
-        for (const QNetworkInterface& iface : QNetworkInterface::allInterfaces()) {
-            const auto flags = iface.flags();
+QString angel_text(const QJsonObject& row, const char* key) {
+    return row.value(QLatin1String(key)).toVariant().toString().trimmed();
+}
+
+QString angel_error_code(const QJsonObject& answer) {
+    const QString code = answer.value("errorcode").toString();
+    return code.isEmpty() ? answer.value("errorCode").toString() : code;
+}
+
+// "status" in most answers, "success" in some; true or "true".
+bool angel_ok(const BrokerHttpResponse& resp) {
+    return resp.success &&
+           (resp.json.value("status").toVariant().toBool() || resp.json.value("success").toVariant().toBool());
+}
+
+// Its gateway turns calls above the per-second limits away with HTTP 403 and plain text.
+bool angel_too_many_calls(const BrokerHttpResponse& resp) {
+    return resp.status_code == 429 ||
+           (resp.status_code == 403 && resp.raw_body.contains(QLatin1String("exceeding"), Qt::CaseInsensitive));
+}
+
+QString angel_reason(const BrokerHttpResponse& resp) {
+    if (angel_too_many_calls(resp))
+        return kAngelName + ": too many requests at once. Try again in a few seconds.";
+    const QString code = angel_error_code(resp.json);
+    QString text = resp.json.value("message").toString().trimmed();
+    if (text.isEmpty())
+        text = resp.error.isEmpty() ? kAngelName + " gave no readable answer: outcome unknown." : resp.error;
+    return code.isEmpty() ? text : text + " (" + code + ')';
+}
+
+// The same for a call under a session. HTTP 403 alone does not say that one is over: too many
+// calls and orders from an unregistered address (AG7002) end that way too.
+QString angel_error(const BrokerHttpResponse& resp) {
+    static const QSet<QString> kSessionOver{"AG8001", "AG8002", "AG8003", "AB1010", "AB1011"};
+    const QString code = angel_error_code(resp.json);
+    const bool over = kSessionOver.contains(code) || (code.isEmpty() && resp.status_code == 401) ||
+                      resp.json.value("error_type").toString() == QLatin1String("TokenException");
+    return over ? QStringLiteral("[TOKEN_EXPIRED] ") + angel_reason(resp) : http_failure(resp, angel_reason(resp));
+}
+
+// SmartAPI wants to know the machine behind every call.
+QMap<QString, QString> angel_headers(const QString& api_key) {
+    static const QMap<QString, QString> kMachine = [] {
+        QString address = QStringLiteral("192.168.1.1"); // it refuses a loopback address
+        QString mac = QStringLiteral("00:1A:2B:3C:4D:5E");
+        for (const QNetworkInterface& card : QNetworkInterface::allInterfaces()) {
+            const auto flags = card.flags();
             if (!flags.testFlag(QNetworkInterface::IsUp) || flags.testFlag(QNetworkInterface::IsLoopBack))
                 continue;
-            if (c.mac.isEmpty()) {
-                const QString hw = iface.hardwareAddress();
-                if (!hw.isEmpty() && hw != "00:00:00:00:00:00")
-                    c.mac = hw;
-            }
-            if (c.local_ip.isEmpty()) {
-                for (const QNetworkAddressEntry& entry : iface.addressEntries()) {
-                    const auto addr = entry.ip();
-                    if (addr.protocol() == QAbstractSocket::IPv4Protocol && !addr.isLoopback()) {
-                        c.local_ip = addr.toString();
-                        break;
-                    }
-                }
-            }
-            if (!c.mac.isEmpty() && !c.local_ip.isEmpty())
-                break;
+            const auto entries = card.addressEntries();
+            const auto ipv4 = std::find_if(entries.cbegin(), entries.cend(), [](const QNetworkAddressEntry& entry) {
+                return entry.ip().protocol() == QAbstractSocket::IPv4Protocol;
+            });
+            if (ipv4 == entries.cend() || card.hardwareAddress().isEmpty())
+                continue;
+            address = ipv4->ip().toString();
+            mac = card.hardwareAddress();
+            break;
         }
-        if (c.local_ip.isEmpty())
-            c.local_ip = "192.168.1.1"; // last-resort placeholder; SmartAPI accepts non-loopback addrs
-        if (c.mac.isEmpty())
-            c.mac = "00:1A:2B:3C:4D:5E";
-        // Public IP discovery would require an external probe (api.ipify.org);
-        // sending the LAN IP here is what most retail SDKs do and SmartAPI accepts it.
-        c.public_ip = c.local_ip;
-        return c;
+        return QMap<QString, QString>{
+            {"X-UserType", "USER"},         {"X-SourceID", "WEB"}, {"X-ClientLocalIP", address},
+            {"X-ClientPublicIP", address},  {"X-MACAddress", mac}, {"Content-Type", "application/json"},
+            {"Accept", "application/json"},
+        };
     }();
-    return ctx;
+    QMap<QString, QString> headers = kMachine;
+    headers.insert("X-PrivateKey", api_key);
+    return headers;
 }
 
-// SmartAPI sends the same kind of field as a JSON string on one endpoint and as a
-// JSON number on another (e.g. getAllHolding / getOrderBook prices are numbers,
-// getPosition / getRMS are strings). QJsonValue::toString() on a number is "", so
-// `.toString().toDouble()` silently reads 0 whenever the broker sends a number.
-// Accept both.
-static double ao_json_num(const QJsonValue& v) {
-    if (v.isDouble())
-        return v.toDouble();
-    if (v.isString())
-        return v.toString().toDouble();
-    return 0.0;
+// The code of this half minute, or `secret` itself when it already is one.
+QString angel_one_time_code(const QString& secret) {
+    if (secret.length() == 6 && secret.toUInt() > 0)
+        return secret;
+    return crypto::generate_totp(secret, QDateTime::currentSecsSinceEpoch(), crypto::Base32Mode::SkipInvalid).code;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// TOTP Generation (RFC 6238, SHA-1, 30-second window, 6 digits) — core/crypto/Totp
-// ─────────────────────────────────────────────────────────────────────────────
-
-QString AngelOneBroker::generate_totp(const QString& base32_secret) {
-    // If already a 6-digit numeric code, pass through (manual entry fallback)
-    if (base32_secret.length() == 6 && base32_secret.toUInt() > 0)
-        return base32_secret;
-
-    // SkipInvalid: decode the secret exactly as this login always has (non-Base32 characters dropped).
-    const QString code = fincept::crypto::generate_totp(base32_secret, QDateTime::currentSecsSinceEpoch(),
-                                                        fincept::crypto::Base32Mode::SkipInvalid)
-                             .code;
-    if (code.isEmpty())
-        LOG_WARN(TAG_AO, "TOTP: invalid base32 secret");
-    return code;
+// A session lasts until midnight in India, or as long as its token says if that is less.
+qint64 angel_session_end(const QString& jwt) {
+    const QByteArray claims = QByteArray::fromBase64(jwt.section('.', 1, 1).toLatin1(), QByteArray::Base64UrlEncoding);
+    const qint64 token_end = QJsonDocument::fromJson(claims).object().value("exp").toInteger();
+    const qint64 midnight = next_ist_flush_epoch(0, 0);
+    return token_end > 0 ? std::min(token_end, midnight) : midnight;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Symbol token lookup
-// Delegates entirely to InstrumentService which downloads the master contract
-// asynchronously in ws_init() via refresh("angelone", creds).
-// ensure_token_cache() was removed — it caused deadlocks by doing a blocking
-// 8MB HTTP download on QtConcurrent worker threads via BrokerHttp.
-// ─────────────────────────────────────────────────────────────────────────────
+bool angel_is_stop(OrderType type) {
+    return type == OrderType::StopLoss || type == OrderType::StopLossLimit;
+}
 
-QString AngelOneBroker::lookup_token(const QString& symbol, const QString& exchange) {
-    // Use the shared InstrumentService cache (populated asynchronously by ws_init).
-    // Never call ensure_token_cache() here — that does a blocking 8MB HTTP download
-    // on whatever thread calls this (often a QtConcurrent worker), causing deadlock
-    // or severe UI stalls on first use.
-    auto svc_token = InstrumentService::instance().instrument_token(symbol, exchange, "angelone");
-    if (svc_token.has_value() && svc_token.value() > 0)
-        return QString::number(svc_token.value());
+bool angel_has_limit(OrderType type) {
+    return type == OrderType::Limit || type == OrderType::StopLossLimit;
+}
 
-    // Try stripping -EQ/-BE suffix (AngelOne stores "RELIANCE-EQ" but callers pass "RELIANCE")
-    const QString stripped = symbol.toUpper().remove(QRegularExpression("(-EQ|-BE)$"));
-    if (stripped != symbol.toUpper()) {
-        auto svc_token2 = InstrumentService::instance().instrument_token(stripped, exchange, "angelone");
-        if (svc_token2.has_value() && svc_token2.value() > 0)
-            return QString::number(svc_token2.value());
+QString angel_order_type(OrderType type) {
+    switch (type) {
+        case OrderType::Market:
+            return QStringLiteral("MARKET");
+        case OrderType::Limit:
+            return QStringLiteral("LIMIT");
+        case OrderType::StopLoss:
+            return QStringLiteral("STOPLOSS_MARKET");
+        case OrderType::StopLossLimit:
+            return QStringLiteral("STOPLOSS_LIMIT");
     }
-
-    // InstrumentService cache not yet loaded — caller must wait for refresh_done signal
-    // Quote polls ask again every few seconds: one line per symbol every 5 minutes.
-    LOG_WARN_RL(TAG_AO, exchange + QLatin1Char(':') + symbol, 300000,
-                logf("Instrument token not found, instrument list may not be loaded yet",
-                     {{"exchange", exchange}, {"symbol", symbol}}));
     return {};
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Mapping helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-// SmartAPI v2 enums: order/product wire values + transaction sides.
-// CoverOrder/BracketOrder are not natively supported and downgrade to INTRADAY
-// at the product level; the variety string is derived separately by ao_variety.
-const BrokerEnumMap<QString>& AngelOneBroker::ao_enum_map() {
-    static const auto m = [] {
-        BrokerEnumMap<QString> x;
-        x.set(OrderType::Market, "MARKET");
-        x.set(OrderType::Limit, "LIMIT");
-        x.set(OrderType::StopLoss, "STOPLOSS_MARKET");
-        x.set(OrderType::StopLossLimit, "STOPLOSS_LIMIT");
-        x.set(OrderSide::Buy, "BUY");
-        x.set(OrderSide::Sell, "SELL");
-        x.set(ProductType::Intraday, "INTRADAY");
-        x.set(ProductType::Delivery, "DELIVERY");
-        x.set(ProductType::Margin, "CARRYFORWARD");
-        x.set(ProductType::MTF, "MARGIN");
-        x.set(ProductType::CoverOrder, "INTRADAY");
-        x.set(ProductType::BracketOrder, "INTRADAY");
-        return x;
-    }();
-    return m;
+// Empty for what it has no product for (bracket orders are blocked for API keys).
+QString angel_product(ProductType product) {
+    switch (product) {
+        case ProductType::Intraday:
+            return QStringLiteral("INTRADAY");
+        case ProductType::Delivery:
+            return QStringLiteral("DELIVERY");
+        case ProductType::Margin:
+            return QStringLiteral("CARRYFORWARD");
+        case ProductType::MTF:
+            return QStringLiteral("MARGIN");
+        case ProductType::CoverOrder:
+        case ProductType::BracketOrder:
+            break;
+    }
+    return {};
 }
+
+QString angel_order_state(const QString& word, double filled) {
+    static const QHash<QString, QString> kOwnWords{
+        {"open pending", "pending"},
+        {"validation pending", "pending"},
+        {"put order req received", "pending"},
+        {"after market order req received", "pending"},
+        {"modify after market order req received", "pending"},
+        {"cancelled after market order", "cancelled"},
+    };
+    const QString state = kOwnWords.value(word.toLower(), order_state(word));
+    return state == QLatin1String("open") && filled > 0 ? QStringLiteral("partial") : state;
+}
+
+ListingName angel_app_name(const QJsonObject& row) {
+    return app_name(angel_text(row, "tradingsymbol"), angel_text(row, "exchange"), kAngelId,
+                    angel_text(row, "symboltoken").toLongLong());
+}
+
+} // namespace
 
 ProductType AngelOneBroker::product_from_wire(const QString& wire_product) const {
-    // Angel One's "MARGIN" is its MTF product (see ao_enum_map: MTF -> "MARGIN"),
-    // whereas Dhan/Fyers use "MARGIN" for NRML — so it cannot live in the shared
-    // product_from_broker_str(). Closing an MTF position as CARRYFORWARD would
-    // open a second position instead of flattening it.
     if (wire_product.trimmed().compare(QLatin1String("MARGIN"), Qt::CaseInsensitive) == 0)
         return ProductType::MTF;
-    return product_from_broker_str(wire_product); // DELIVERY / CARRYFORWARD / INTRADAY
+    return product_from_broker_str(wire_product);
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Price precision
-// SmartAPI (https://smartapi.angelbroking.com/docs/Orders) takes price /
-// triggerprice / stoploss as decimal STRINGS; the payload format is unchanged here,
-// only the number of decimals. A fixed 2 dp rounded currency-derivative prices:
-// NSE/BSE currency futures & options tick in ₹0.0025 (NSE Currency Derivatives
-// contract specifications), so a confirmed 83.1275 limit went out as "83.13".
-// The decimals now come from the instrument's own tick (Angel master tick_size,
-// parsed in InstrumentService), never fewer than 2, with a 4 dp floor for
-// CDS/BCD when the master is not loaded.
-// ─────────────────────────────────────────────────────────────────────────────
-
-int AngelOneBroker::price_decimals_for(const QString& symbol, const QString& exchange) {
-    const QString ex = exchange.trimmed().toUpper();
-    int dp = (ex == QLatin1String("CDS") || ex == QLatin1String("BCD")) ? 4 : 2;
-    auto inst = InstrumentService::instance().find(symbol, ex, QStringLiteral("angelone"));
-    if (inst.has_value() && inst->tick_size > 0.0)
-        dp = std::max(dp, decimals_for_tick(inst->tick_size));
-    return std::min(dp, 6);
-}
-
-QString AngelOneBroker::ao_variety(OrderType t, bool amo) {
-    if (amo)
-        return "AMO";
-    if (t == OrderType::StopLoss || t == OrderType::StopLossLimit)
-        return "STOPLOSS";
-    return "NORMAL";
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Auth headers
-// additional_data stores JSON: { "feed_token": "...", "client_code": "..." }
-// ─────────────────────────────────────────────────────────────────────────────
 
 QMap<QString, QString> AngelOneBroker::auth_headers(const BrokerCredentials& creds) const {
-    const auto& ctx = client_context();
-    return {
-        {"Authorization", "Bearer " + creds.access_token},
-        {"X-PrivateKey", creds.api_key},
-        {"X-UserType", "USER"},
-        {"X-SourceID", "WEB"},
-        {"X-ClientLocalIP", ctx.local_ip},
-        {"X-ClientPublicIP", ctx.public_ip},
-        {"X-MACAddress", ctx.mac},
-        {"Content-Type", "application/json"},
-        {"Accept", "application/json"},
-    };
+    QMap<QString, QString> headers = angel_headers(creds.api_key);
+    headers.insert("Authorization", "Bearer " + creds.access_token);
+    return headers;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// exchange_token — login with API key + MPIN + TOTP secret
-// auth_code = base32 TOTP secret (auto-generates 6-digit code internally)
-// ─────────────────────────────────────────────────────────────────────────────
+ApiResponse<QJsonValue> AngelOneBroker::ask(const BrokerCredentials& creds, const QString& path,
+                                            const QJsonObject& body) const {
+    const auto send = [&] {
+        auto& http = BrokerHttp::instance();
+        const QString url = QLatin1String(base_url()) + path;
+        return body.isEmpty() ? http.get(url, auth_headers(creds)) : http.post_json(url, body, auth_headers(creds));
+    };
+    BrokerHttpResponse resp = send();
+    if (angel_too_many_calls(resp)) { // turned away at the door, so asking again does nothing twice
+        QThread::msleep(kAngelPauseMs);
+        resp = send();
+    }
+    if (!angel_ok(resp))
+        return {false, std::nullopt, angel_error(resp)};
+    return {true, resp.json.value("data")};
+}
+
+ApiResponse<QJsonArray> AngelOneBroker::book(const BrokerCredentials& creds, const QString& path,
+                                             const char* none) const {
+    const auto answer = ask(creds, path);
+    if (answer.success || answer.error.endsWith(QLatin1Char('(') + QLatin1String(none) + QLatin1Char(')')))
+        return {true, answer.data.value_or(QJsonValue()).toArray()};
+    return {false, std::nullopt, answer.error};
+}
+
+// ── Session ─────────────────────────────────────────────────────────────────
 
 TokenExchangeResponse AngelOneBroker::exchange_token(const QString& api_key, const QString& api_secret,
                                                      const QString& auth_code) {
-    TokenExchangeResponse result;
+    const QJsonObject login = QJsonDocument::fromJson(auth_code.toUtf8()).object(); // packed by the dialog
+    const QString client_code = login.value("client_code").toString().trimmed();
+    const QString totp_secret = login.value("totp_secret").toString().trimmed();
+    if (client_code.isEmpty())
+        return {.success = false, .error = "Enter the client code you sign in to Angel One with."};
+    const QString one_time_code = angel_one_time_code(totp_secret);
+    if (one_time_code.isEmpty())
+        return {.success = false, .error = "The TOTP secret is not one: copy the key shown with the QR code."};
 
-    // auth_code is JSON: {"client_code":"R1234","totp_secret":"BASE32..."}
-    // packed by EquityCredentials when ClientCode field is present
-    QString client_code;
-    QString totp_secret = auth_code;
-
-    auto doc = QJsonDocument::fromJson(auth_code.toUtf8());
-    if (doc.isObject()) {
-        auto obj = doc.object();
-        client_code = obj.value("client_code").toString();
-        totp_secret = obj.value("totp_secret").toString();
+    const auto resp = BrokerHttp::instance().post_json(
+        QLatin1String(base_url()) + QStringLiteral("/rest/auth/angelbroking/user/v1/loginByPassword"),
+        {{"clientcode", client_code}, {"password", api_secret}, {"totp", one_time_code}}, angel_headers(api_key));
+    const QJsonObject session = resp.json.value("data").toObject();
+    const QString jwt = session.value("jwtToken").toString();
+    if (!angel_ok(resp) || jwt.isEmpty()) {
+        const QString reason = angel_reason(resp);
+        LOG_ERROR(kAngelTag, logf("Broker sign-in failed", {{"broker", kAngelId}, {"error", reason}}));
+        return {.success = false, .error = reason};
     }
-    if (client_code.isEmpty()) {
-        result.error = "Client code is required. Please enter your Angel One login ID.";
-        return result;
-    }
-
-    QString totp_code = generate_totp(totp_secret);
-    if (totp_code.isEmpty()) {
-        result.error = "Failed to generate TOTP. Check your TOTP secret.";
-        return result;
-    }
-    LOG_DEBUG(TAG_AO, logf("Generated TOTP for login", {{"account", log_mask(client_code)}}));
-
-    // Login headers — X-PrivateKey = API key (from developer console)
-    const auto& ctx = client_context();
-    QMap<QString, QString> login_headers = {
-        {"X-PrivateKey", api_key},
-        {"X-UserType", "USER"},
-        {"X-SourceID", "WEB"},
-        {"X-ClientLocalIP", ctx.local_ip},
-        {"X-ClientPublicIP", ctx.public_ip},
-        {"X-MACAddress", ctx.mac},
-        {"Content-Type", "application/json"},
-        {"Accept", "application/json"},
-    };
-
-    QJsonObject payload{
-        {"clientcode", client_code}, // login ID
-        {"password", api_secret},    // MPIN
-        {"totp", totp_code},         // auto-generated 6-digit code
-    };
-
-    auto resp = BrokerHttp::instance().post_json(BASE_AO + "/rest/auth/angelbroking/user/v1/loginByPassword", payload,
-                                                 login_headers);
-
-    if (!resp.success) {
-        result.error = checked_error(resp, "Login failed");
-        LOG_ERROR(TAG_AO, "Login failed: " + result.error);
-        return result;
-    }
-
-    auto data = resp.json.value("data").toObject();
-    if (!resp.json.value("status").toBool()) {
-        result.error = checked_error(resp, "Login failed");
-        LOG_ERROR(TAG_AO, "Login rejected: " + result.error);
-        return result;
-    }
-
-    result.success = true;
-    result.access_token = data.value("jwtToken").toString();
-    result.refresh_token = data.value("refreshToken").toString();
-    result.user_id = client_code; // use client_code as stable login ID
-
-    // Pack feed_token, client_code, totp_secret into additional_data JSON.
-    // Angel One's JWT access token is short-lived (~2.5h); the live sweep
-    // silent-relogins (TOTP) before/at expiry to keep the session alive.
-    QJsonObject extra{
-        {"feed_token", data.value("feedToken").toString()},
+    const QJsonObject extra{
+        {"feed_token", session.value("feedToken").toString()},
         {"client_code", client_code},
-        {"totp_secret", totp_secret}, // persist so UI can pre-fill & token refresh can re-login
-        {"token_expires_at", static_cast<double>(rolling_expiry_epoch(2.5))},
+        {"totp_secret", totp_secret},
+        {"token_expires_at", angel_session_end(jwt)},
     };
-    result.additional_data = QString::fromUtf8(QJsonDocument(extra).toJson(QJsonDocument::Compact));
-
-    LOG_INFO(TAG_AO, logf("Broker sign-in succeeded", {{"broker", "angelone"}, {"account", log_mask(result.user_id)}}));
-    return result;
+    LOG_INFO(kAngelTag, logf("Broker sign-in succeeded", {{"broker", kAngelId}, {"account", log_mask(client_code)}}));
+    return {.success = true,
+            .access_token = jwt,
+            .refresh_token = session.value("refreshToken").toString(),
+            .user_id = client_code,
+            .additional_data = QString::fromUtf8(QJsonDocument(extra).toJson(QJsonDocument::Compact))};
 }
 
-// Silent refresh = replay the TOTP login from stored credentials (api_key,
-// MPIN, client_code, totp_secret). Yields a brand-new JWT with a fresh expiry.
 TokenExchangeResponse AngelOneBroker::refresh_session(const BrokerCredentials& creds) {
     const auto extra = QJsonDocument::fromJson(creds.additional_data.toUtf8()).object();
-    const QString client_code = extra.value("client_code").toString();
-    const QString totp_secret = extra.value("totp_secret").toString();
-    if (client_code.isEmpty() || totp_secret.isEmpty()) {
-        return {.success = false, .error = "Angel One silent refresh requires stored client code and TOTP secret"};
-    }
-    const QJsonObject auth{{"client_code", client_code}, {"totp_secret", totp_secret}};
+    const QJsonObject login{{"client_code", extra.value("client_code")}, {"totp_secret", extra.value("totp_secret")}};
     return exchange_token(creds.api_key, creds.api_secret,
-                          QString::fromUtf8(QJsonDocument(auth).toJson(QJsonDocument::Compact)));
+                          QString::fromUtf8(QJsonDocument(login).toJson(QJsonDocument::Compact)));
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Refresh JWT pair using stored refresh_token
-// POST /rest/auth/angelbroking/jwt/v1/generateTokens { refreshToken }
-// On success returns new jwtToken + refreshToken + feedToken (sometimes).
-// Callers should swap creds.access_token / refresh_token on success.
-// ─────────────────────────────────────────────────────────────────────────────
-
-TokenExchangeResponse AngelOneBroker::refresh_token(const BrokerCredentials& creds) {
-    TokenExchangeResponse result;
-    if (creds.refresh_token.isEmpty()) {
-        result.error = "refresh_token: no stored refresh token";
-        return result;
-    }
-    const auto& ctx = client_context();
-    QMap<QString, QString> headers = {
-        {"X-PrivateKey", creds.api_key},
-        {"X-UserType", "USER"},
-        {"X-SourceID", "WEB"},
-        {"X-ClientLocalIP", ctx.local_ip},
-        {"X-ClientPublicIP", ctx.public_ip},
-        {"X-MACAddress", ctx.mac},
-        {"Content-Type", "application/json"},
-        {"Accept", "application/json"},
-        {"Authorization", "Bearer " + creds.access_token},
-    };
-    QJsonObject body{{"refreshToken", creds.refresh_token}};
-    auto resp =
-        BrokerHttp::instance().post_json(BASE_AO + "/rest/auth/angelbroking/jwt/v1/generateTokens", body, headers);
-    if (!resp.success) {
-        result.error = checked_error(resp, "refresh_token: network error");
-        return result;
-    }
-    if (!resp.json.value("status").toBool()) {
-        result.error = checked_error(resp, "refresh_token: rejected");
-        return result;
-    }
-    const auto d = resp.json.value("data").toObject();
-    result.success = true;
-    result.access_token = d.value("jwtToken").toString();
-    result.refresh_token = d.value("refreshToken").toString();
-    if (result.refresh_token.isEmpty())
-        result.refresh_token = creds.refresh_token; // some responses omit it
-    result.user_id = creds.user_id;
-    // Preserve additional_data (feed_token + client_code + totp_secret).
-    result.additional_data = creds.additional_data;
-    LOG_INFO(TAG_AO, logf("Broker session refreshed", {{"broker", "angelone"}, {"account", log_mask(result.user_id)}}));
-    return result;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Place Order
-// ─────────────────────────────────────────────────────────────────────────────
+// ── Orders ──────────────────────────────────────────────────────────────────
 
 OrderPlaceResponse AngelOneBroker::place_order(const BrokerCredentials& creds, const UnifiedOrder& order) {
-    // ao_enum_map() folds CoverOrder/BracketOrder into plain INTRADAY and ao_variety() never
-    // emits ROBO, so these would go out as an ordinary order without the stop-loss / target
-    // legs the caller asked for. Refuse rather than silently downgrade.
-    if (order.product_type == ProductType::BracketOrder || order.product_type == ProductType::CoverOrder)
-        return {false, "", "Angel One: Bracket/Cover orders are not supported — place a regular order instead"};
+    const auto listing = broker_listing(order.symbol, order.exchange, kAngelId);
+    if (!listing)
+        return {false, {}, no_listing_reason(order.symbol, order.exchange, kAngelId, kAngelName)};
+    if (listing->instrument_type == InstrumentType::INDEX)
+        return {false, {}, listing->symbol + " is an index. Trade its futures or options."};
+    const QString product = angel_product(order.product_type);
+    if (product.isEmpty())
+        return {false, {}, "Angel One takes no bracket or cover orders from an API. Place a regular order instead."};
+    const QString validity = order.validity.isEmpty() ? QStringLiteral("DAY") : order.validity.toUpper();
+    if (validity != QLatin1String("DAY") && validity != QLatin1String("IOC"))
+        return {false, {}, "Angel One takes DAY and IOC orders, not " + validity + '.'};
+    const bool commodity = listing->exchange == QLatin1String("MCX") || listing->exchange == QLatin1String("NCO");
+    if (commodity && validity == QLatin1String("IOC"))
+        return {false, {}, "Angel One takes no IOC orders for commodities."};
+    // It decides by the clock whether an order is an after-market one.
+    if (order.amo && broker_prices_move(listing->exchange, QDateTime::currentDateTimeUtc()))
+        return {false, {}, "The market is open: Angel One would send an after-market order to the exchange at once."};
 
-    QString token = lookup_token(order.symbol, order.exchange);
-    const int px_dp = price_decimals_for(order.symbol, order.exchange);
-
-    QJsonObject payload{
-        {"variety", ao_variety(order.order_type, order.amo)},
-        {"tradingsymbol", order.symbol},
-        {"symboltoken", token},
-        {"transactiontype", ao_enum_map().side_or(order.side, "BUY")},
-        {"exchange", order.exchange},
-        {"ordertype", ao_enum_map().order_type_or(order.order_type, "MARKET")},
-        {"producttype", ao_enum_map().product_or(order.product_type, "INTRADAY")},
-        {"duration", order.validity.isEmpty() ? "DAY" : order.validity},
-        {"price", QString::number(order.price, 'f', px_dp)},
-        {"triggerprice", QString::number(order.stop_price, 'f', px_dp)},
-        {"quantity", QString::number(static_cast<int>(order.quantity))},
-        {"squareoff", "0"},
-        {"stoploss", order.stop_loss > 0 ? QString::number(order.stop_loss, 'f', px_dp) : "0"},
-        {"disclosedquantity", "0"},
+    const QString tag = client_order_ref_for(order, 19); // it takes fewer than 20 characters
+    const QJsonObject body{
+        {"variety", angel_is_stop(order.order_type) ? "STOPLOSS" : "NORMAL"},
+        {"tradingsymbol", listing->brsymbol},
+        {"symboltoken", QString::number(listing->instrument_token)},
+        {"transactiontype", order.side == OrderSide::Buy ? "BUY" : "SELL"},
+        {"exchange", listing->brexchange},
+        {"ordertype", angel_order_type(order.order_type)},
+        {"producttype", product},
+        {"duration", validity},
+        {"price", angel_has_limit(order.order_type) ? tick_price_text(order.price, listing->tick_size) : "0"},
+        {"triggerprice", angel_is_stop(order.order_type) ? tick_price_text(order.stop_price, listing->tick_size) : "0"},
+        {"squareoff", "0"}, // these two are for bracket orders
+        {"stoploss", "0"},
+        {"quantity", QString::number(qRound64(order.quantity))},
+        {"ordertag", tag},
     };
-
-    auto resp = BrokerHttp::instance().post_json(BASE_AO + "/rest/secure/angelbroking/order/v1/placeOrder", payload,
-                                                 auth_headers(creds));
-
-    OrderPlaceResponse result;
-    if (!resp.success || !resp.json.value("status").toBool()) {
-        result.error = checked_error(resp, "Order placement failed");
-        return result;
+    const auto answer = ask(creds, kAngelOrders + "placeOrder", body);
+    QString order_id = angel_text(answer.data.value_or(QJsonValue()).toObject(), "orderid");
+    // No answer in time says nothing about the order, and Angel One does not refuse a second one
+    // with the same tag: look whether the first is there.
+    if (order_id.isEmpty() && (answer.success || answer_lost(answer.error))) {
+        const QJsonArray orders = book(creds, kAngelOrders + "getOrderBook", "AB1013").data.value_or(QJsonArray());
+        for (const QJsonValue& row : orders) {
+            if (angel_text(row.toObject(), "ordertag") == tag)
+                order_id = angel_text(row.toObject(), "orderid");
+        }
     }
-    result.success = true;
-    result.order_id = resp.json.value("data").toObject().value("orderid").toString();
-    return result;
+    if (order_id.isEmpty())
+        return {false,
+                {},
+                answer.success ? "Angel One gave no number for the order: outcome unknown. Look in the order book."
+                               : answer.error};
+    return {true, order_id};
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Modify Order
-// ─────────────────────────────────────────────────────────────────────────────
+OrderPlaceResponse AngelOneBroker::change_order(const BrokerCredentials& creds, const OrderChange& change) {
+    const auto refuse = [&change](const QString& why) { return OrderPlaceResponse{false, change.now.order_id, why}; };
+    const auto listing = broker_listing(change.now.symbol, change.now.exchange, kAngelId);
+    if (!listing)
+        return refuse(no_listing_reason(change.now.symbol, change.now.exchange, kAngelId, kAngelName));
+    // Whether the quantity then means the whole order or its open part, Angel One does not say.
+    if (change.now.filled_qty > 0)
+        return refuse("This order is partly filled. Cancel what is left of it and place a new one.");
 
-ApiResponse<QJsonObject> AngelOneBroker::modify_order(const BrokerCredentials& creds, const QString& order_id,
-                                                      const QJsonObject& mods) {
-    int64_t ts = QDateTime::currentSecsSinceEpoch();
+    const QJsonObject body{
+        {"variety", variety_of(creds, change.now.order_id)},
+        {"orderid", change.now.order_id},
+        {"ordertype", angel_order_type(change.type)},
+        {"producttype", change.now.product_type},
+        {"duration", "DAY"}, // an IOC order does not rest
+        {"price", angel_has_limit(change.type) ? tick_price_text(change.price, listing->tick_size) : "0"},
+        {"quantity", QString::number(qRound64(change.quantity))},
+        {"tradingsymbol", listing->brsymbol},
+        {"symboltoken", QString::number(listing->instrument_token)},
+        {"exchange", listing->brexchange},
+        {"triggerprice", angel_is_stop(change.type) ? tick_price_text(change.stop_price, listing->tick_size) : "0"},
+    };
+    const auto answer = ask(creds, kAngelOrders + "modifyOrder", body);
+    if (!answer.success || !answer.data)
+        return refuse(answer.error);
+    QString order_id = angel_text(answer.data->toObject(), "orderid");
+    if (order_id.isEmpty())
+        order_id = change.now.order_id;
 
-    // SmartAPI modifyOrder takes the order's full identity — variety, orderid, ordertype,
-    // producttype, duration, price, quantity, tradingsymbol, symboltoken, exchange — not
-    // just the changed fields. The terminal's modify callers send only {quantity, price}
-    // (plus side/symbol/exchange/... under other spellings), so recover the rest from the
-    // resting order in the order book and overlay the requested changes.
-    QJsonObject resting;
-    {
-        auto ob = BrokerHttp::instance().get(BASE_AO + "/rest/secure/angelbroking/order/v1/getOrderBook",
-                                             auth_headers(creds));
-        if (ob.success && ob.json.value("status").toBool())
-            for (const auto& v : ob.json.value("data").toArray()) {
-                const auto o = v.toObject();
-                if (o.value("orderid").toString() == order_id) {
-                    resting = o;
-                    break;
-                }
-            }
+    // Its users report changes of stop orders that were answered with "SUCCESS" and not made, and
+    // its documentation does not say whether a stop order can become a plain one: look.
+    const auto type_now = order_type_from_str(change.now.order_type);
+    if (type_now && angel_is_stop(*type_now) != angel_is_stop(change.type)) {
+        QThread::msleep(kAngelPauseMs);
+        const QJsonArray orders = book(creds, kAngelOrders + "getOrderBook", "AB1013").data.value_or(QJsonArray());
+        for (const QJsonValue& row : orders) {
+            const auto type = order_type_from_str(angel_text(row.toObject(), "ordertype"));
+            if (angel_text(row.toObject(), "orderid") == order_id && type &&
+                angel_is_stop(*type) != angel_is_stop(change.type))
+                return refuse("Angel One left this order as it was. Cancel it and place a new one instead.");
+        }
     }
-
-    QJsonObject payload;
-    if (resting.isEmpty()) {
-        // Order not found / book unreadable: keep the legacy pass-through (variety defaults to NORMAL).
-        payload = mods;
-        if (!payload.contains("variety"))
-            payload["variety"] = QStringLiteral("NORMAL");
-    } else {
-        // Caller-supplied Angel-native values win; the resting order fills every gap.
-        auto pick = [&mods, &resting](const char* key) {
-            const QString m = mods.value(QLatin1String(key)).toVariant().toString().trimmed();
-            return m.isEmpty() ? resting.value(QLatin1String(key)).toVariant().toString().trimmed() : m;
-        };
-        const QString variety = pick("variety");
-        payload["variety"] = variety.isEmpty() ? QStringLiteral("NORMAL") : variety;
-        payload["ordertype"] = pick("ordertype");
-        payload["producttype"] = pick("producttype");
-        const QString duration = pick("duration");
-        payload["duration"] = duration.isEmpty() ? QStringLiteral("DAY") : duration;
-        payload["tradingsymbol"] = pick("tradingsymbol");
-        payload["symboltoken"] = pick("symboltoken");
-        payload["exchange"] = pick("exchange");
-        // The order book's tradingsymbol is Angel's own; price_decimals_for() falls
-        // back to the exchange's floor (4 dp on CDS/BCD) when the master lookup misses.
-        const int px_dp = price_decimals_for(pick("tradingsymbol"), pick("exchange"));
-
-        const double price = modify_fields::has_any(mods, modify_fields::kPrice)
-                                 ? modify_fields::number(mods, modify_fields::kPrice)
-                                 : ao_json_num(resting.value("price"));
-        payload["price"] = QString::number(price, 'f', px_dp);
-        const double qty = modify_fields::has_any(mods, modify_fields::kQuantity)
-                               ? modify_fields::number(mods, modify_fields::kQuantity)
-                               : ao_json_num(resting.value("quantity"));
-        payload["quantity"] = QString::number(static_cast<int>(qty));
-        // Stop-loss orders keep their trigger; a plain limit/market order has none to send.
-        const double trigger = modify_fields::has_any(mods, modify_fields::kTrigger)
-                                   ? modify_fields::number(mods, modify_fields::kTrigger)
-                                   : ao_json_num(resting.value("triggerprice"));
-        if (trigger > 0.0)
-            payload["triggerprice"] = QString::number(trigger, 'f', px_dp);
-    }
-    payload["orderid"] = order_id;
-
-    auto resp = BrokerHttp::instance().post_json(BASE_AO + "/rest/secure/angelbroking/order/v1/modifyOrder", payload,
-                                                 auth_headers(creds));
-
-    if (!resp.success || !resp.json.value("status").toBool())
-        return {false, std::nullopt, checked_error(resp, "Modify failed"), ts};
-    return {true, resp.json, "", ts};
+    return {true, order_id};
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Cancel Order
-// ─────────────────────────────────────────────────────────────────────────────
 
 ApiResponse<QJsonObject> AngelOneBroker::cancel_order(const BrokerCredentials& creds, const QString& order_id) {
-    int64_t ts = QDateTime::currentSecsSinceEpoch();
-    // SL/AMO orders were placed under variety STOPLOSS/AMO; a hardcoded NORMAL
-    // cancel is rejected by SmartAPI. Recover the real variety from the order
-    // book, falling back to NORMAL if the fetch fails or the order isn't found.
-    QString variety = QStringLiteral("NORMAL");
-    {
-        auto ob = BrokerHttp::instance().get(BASE_AO + "/rest/secure/angelbroking/order/v1/getOrderBook",
-                                             auth_headers(creds));
-        if (ob.success && ob.json.value("status").toBool())
-            for (const auto& v : ob.json.value("data").toArray()) {
-                const auto o = v.toObject();
-                if (o.value("orderid").toString() == order_id) {
-                    const QString vr = o.value("variety").toString();
-                    if (!vr.isEmpty())
-                        variety = vr;
-                    break;
-                }
-            }
-    }
-    QJsonObject payload{{"variety", variety}, {"orderid", order_id}};
-
-    auto resp = BrokerHttp::instance().post_json(BASE_AO + "/rest/secure/angelbroking/order/v1/cancelOrder", payload,
-                                                 auth_headers(creds));
-
-    if (!resp.success || !resp.json.value("status").toBool())
-        return {false, std::nullopt, checked_error(resp, "Cancel failed"), ts};
-    return {true, resp.json, "", ts};
+    const auto answer =
+        ask(creds, kAngelOrders + "cancelOrder", {{"variety", variety_of(creds, order_id)}, {"orderid", order_id}});
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
+    return {true, answer.data->toObject()};
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Get Orders
-// ─────────────────────────────────────────────────────────────────────────────
+void AngelOneBroker::remember_varieties(const QJsonArray& orders) {
+    QMutexLocker lock(&varieties_mutex_);
+    if (varieties_.size() > 5000) // of days gone by
+        varieties_.clear();
+    for (const QJsonValue& row : orders)
+        varieties_.insert(angel_text(row.toObject(), "orderid"), angel_text(row.toObject(), "variety"));
+}
 
-static QString map_ao_status(const QString& s) {
-    QString ls = s.toLower();
-    if (ls == "complete")
-        return "filled";
-    if (ls == "open" || ls == "open pending")
-        return "open";
-    if (ls == "cancelled")
-        return "cancelled";
-    if (ls == "rejected")
-        return "rejected";
-    if (ls == "trigger pending")
-        return "trigger_pending";
-    if (ls == "validation pending" || ls == "put order req received")
-        return "pending";
-    return ls;
+QString AngelOneBroker::variety_of(const BrokerCredentials& creds, const QString& order_id) {
+    const auto known = [this, &order_id] {
+        QMutexLocker lock(&varieties_mutex_);
+        return varieties_.value(order_id);
+    };
+    if (known().isEmpty())
+        remember_varieties(book(creds, kAngelOrders + "getOrderBook", "AB1013").data.value_or(QJsonArray()));
+    const QString variety = known();
+    return variety.isEmpty() ? QStringLiteral("NORMAL") : variety;
 }
 
 ApiResponse<QVector<BrokerOrderInfo>> AngelOneBroker::get_orders(const BrokerCredentials& creds) {
-    int64_t ts = QDateTime::currentSecsSinceEpoch();
-    auto resp =
-        BrokerHttp::instance().get(BASE_AO + "/rest/secure/angelbroking/order/v1/getOrderBook", auth_headers(creds));
-
-    if (!resp.success || !resp.json.value("status").toBool())
-        return {false, std::nullopt, checked_error(resp, "get_orders failed"), ts};
-
+    const auto rows = book(creds, kAngelOrders + "getOrderBook", "AB1013");
+    if (!rows.success)
+        return {false, std::nullopt, rows.error};
+    remember_varieties(*rows.data);
     QVector<BrokerOrderInfo> orders;
-    auto arr = resp.json.value("data").toArray();
-    for (const auto& v : arr) {
-        auto o = v.toObject();
+    for (const QJsonValue& row : *rows.data) {
+        const QJsonObject o = row.toObject();
+        const ListingName name = angel_app_name(o);
+        const QString type = angel_text(o, "ordertype");
+        const auto known_type = order_type_from_str(type);
         BrokerOrderInfo info;
-        info.order_id = o.value("orderid").toString();
-        info.symbol = o.value("tradingsymbol").toString();
-        info.exchange = o.value("exchange").toString();
-        info.side = o.value("transactiontype").toString().toLower();
-        info.order_type = o.value("ordertype").toString();
-        info.product_type = o.value("producttype").toString();
-        info.quantity = ao_json_num(o.value("quantity"));
-        info.price = ao_json_num(o.value("price"));
-        info.trigger_price = ao_json_num(o.value("triggerprice"));
-        info.filled_qty = ao_json_num(o.value("filledshares"));
-        info.avg_price = ao_json_num(o.value("averageprice"));
-        info.status = map_ao_status(o.value("status").toString());
-        info.timestamp = o.value("updatetime").toString(); // OpenAlgo: updatetime not orderentryTime
-        info.message = o.value("text").toString();
+        info.order_id = angel_text(o, "orderid");
+        info.exchange_order_id = angel_text(o, "exchangeorderid");
+        info.symbol = name.symbol;
+        info.exchange = name.exchange;
+        info.side = angel_text(o, "transactiontype").toLower();
+        info.order_type = known_type ? QLatin1String(order_type_str(*known_type)) : type;
+        info.product_type = angel_text(o, "producttype");
+        info.quantity = angel_num(o, "quantity");
+        info.price = angel_num(o, "price");
+        info.trigger_price = info.stop_price = angel_num(o, "triggerprice");
+        info.filled_qty = angel_num(o, "filledshares");
+        info.avg_price = angel_num(o, "averageprice");
+        info.status = angel_order_state(angel_text(o, "status"), info.filled_qty);
+        info.timestamp = ist_iso_time(angel_text(o, "updatetime"), QStringLiteral("dd-MMM-yyyy HH:mm:ss"));
+        info.message = angel_text(o, "text");
         orders.append(info);
     }
-    return {true, orders, "", ts};
+    return {true, orders};
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Get Trade Book
-// ─────────────────────────────────────────────────────────────────────────────
-
-ApiResponse<QJsonObject> AngelOneBroker::get_trade_book(const BrokerCredentials& creds) {
-    int64_t ts = QDateTime::currentSecsSinceEpoch();
-    auto resp =
-        BrokerHttp::instance().get(BASE_AO + "/rest/secure/angelbroking/order/v1/getTradeBook", auth_headers(creds));
-
-    if (!resp.success || !resp.json.value("status").toBool())
-        return {false, std::nullopt, checked_error(resp, "get_trade_book failed"), ts};
-    return {true, resp.json, "", ts};
+ApiResponse<QVector<BrokerFill>> AngelOneBroker::get_fills(const BrokerCredentials& creds) {
+    const auto rows = book(creds, kAngelOrders + "getTradeBook", "AB1014");
+    if (!rows.success)
+        return {false, std::nullopt, rows.error};
+    // Today's trades, with nothing but the time of day.
+    const QString today =
+        QDateTime::currentDateTimeUtc().toTimeZone(ist_zone()).date().toString(QStringLiteral("yyyy-MM-dd "));
+    QVector<BrokerFill> fills;
+    for (const QJsonValue& row : *rows.data) {
+        const QJsonObject o = row.toObject();
+        const auto side = order_side_from_str(angel_text(o, "transactiontype"));
+        if (!side)
+            continue;
+        const ListingName name = angel_app_name(o);
+        BrokerFill fill;
+        fill.fill_id = angel_text(o, "fillid");
+        fill.order_id = angel_text(o, "orderid");
+        fill.symbol = name.symbol;
+        fill.exchange = name.exchange;
+        fill.product_type = angel_text(o, "producttype");
+        fill.side = *side;
+        fill.quantity = angel_num(o, "fillsize");
+        fill.price = angel_num(o, "fillprice");
+        fill.timestamp = ist_iso_time(today + angel_text(o, "filltime"), QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+        fills.append(fill);
+    }
+    return {true, fills};
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Get Positions
-// ─────────────────────────────────────────────────────────────────────────────
+// ── Portfolio ───────────────────────────────────────────────────────────────
 
 ApiResponse<QVector<BrokerPosition>> AngelOneBroker::get_positions(const BrokerCredentials& creds) {
-    int64_t ts = QDateTime::currentSecsSinceEpoch();
-    auto resp =
-        BrokerHttp::instance().get(BASE_AO + "/rest/secure/angelbroking/order/v1/getPosition", auth_headers(creds));
-
-    if (!resp.success || !resp.json.value("status").toBool())
-        return {false, std::nullopt, checked_error(resp, "get_positions failed"), ts};
-
+    const auto rows = book(creds, kAngelOrders + "getPosition", "AB1016");
+    if (!rows.success)
+        return {false, std::nullopt, rows.error};
+    // Where one unit of quantity is one unit of price; a currency or commodity lot is not.
+    static const QSet<QString> kPlainUnits{"NSE", "BSE", "NFO", "BFO"};
     QVector<BrokerPosition> positions;
-    auto arr = resp.json.value("data").toArray();
-    for (const auto& v : arr) {
-        auto p = v.toObject();
-        double qty = ao_json_num(p.value("netqty"));
-        if (qty == 0)
-            continue; // skip flat positions
-
-        BrokerPosition pos;
-        pos.symbol = p.value("tradingsymbol").toString();
-        pos.exchange = p.value("exchange").toString();
-        pos.product_type = p.value("producttype").toString();
-        pos.quantity = qty;
-        pos.avg_price = ao_json_num(p.value("avgnetprice")); // OpenAlgo: avgnetprice
-        pos.ltp = ao_json_num(p.value("ltp"));
-        // unrealised = floating P&L on the open position; pnl/realised = booked.
-        // day_pnl is the intraday mark-to-market, surfaced by SmartAPI as `unrealised`.
-        const double unreal = ao_json_num(p.value("unrealised"));
-        const double real = ao_json_num(p.value("realised"));
-        pos.pnl = unreal + real;
-        pos.day_pnl = unreal != 0.0 ? unreal : ao_json_num(p.value("pnl"));
-        pos.side = qty >= 0 ? "buy" : "sell";
-        if (pos.avg_price > 0)
-            pos.pnl_pct = (pos.ltp - pos.avg_price) / pos.avg_price * 100.0 * (qty >= 0 ? 1 : -1);
-        positions.append(pos);
+    for (const QJsonValue& row : *rows.data) {
+        const QJsonObject o = row.toObject();
+        BrokerPosition p;
+        p.quantity = angel_num(o, "netqty");
+        p.pnl = angel_num(o, "pnl"); // of what is open and what was closed
+        if (p.quantity == 0 && p.pnl == 0)
+            continue;
+        const ListingName name = angel_app_name(o);
+        p.symbol = name.symbol;
+        p.exchange = name.exchange;
+        p.product_type = angel_text(o, "producttype");
+        p.avg_price = angel_num(o, "avgnetprice");
+        p.ltp = angel_num(o, "ltp");
+        if (kPlainUnits.contains(p.exchange))
+            p.multiplier = 1; // its own "multiplier" is -1 for everything
+        p.side = p.quantity > 0 ? "LONG" : p.quantity < 0 ? "SHORT" : "";
+        if (p.quantity != 0 && p.avg_price > 0 && p.ltp > 0)
+            p.pnl_pct = (p.ltp - p.avg_price) / p.avg_price * (p.quantity > 0 ? 100.0 : -100.0);
+        const double carried = angel_num(o, "cfbuyqty") - angel_num(o, "cfsellqty");
+        const double close = angel_num(o, "close");
+        const bool priced = p.quantity == 0 || p.ltp > 0; // else today's result is not known, which is not zero
+        if (carried == 0 && priced)
+            p.day_pnl = p.pnl;
+        else if (carried != 0 && priced && kPlainUnits.contains(p.exchange) && close > 0)
+            p.day_pnl =
+                day_result(angel_num(o, "buyamount"), angel_num(o, "sellamount"), p.quantity, p.ltp, carried, close);
+        positions.append(p);
     }
-    return {true, positions, "", ts};
+    return {true, positions};
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Get Holdings
-// ─────────────────────────────────────────────────────────────────────────────
 
 ApiResponse<QVector<BrokerHolding>> AngelOneBroker::get_holdings(const BrokerCredentials& creds) {
-    int64_t ts = QDateTime::currentSecsSinceEpoch();
-    auto resp = BrokerHttp::instance().get(BASE_AO + "/rest/secure/angelbroking/portfolio/v1/getAllHolding",
-                                           auth_headers(creds));
-
-    if (!resp.success || !resp.json.value("status").toBool())
-        return {false, std::nullopt, checked_error(resp, "get_holdings failed"), ts};
-
+    const auto answer = ask(creds, "/rest/secure/angelbroking/portfolio/v1/getAllHolding");
+    if (!answer.success && !answer.error.endsWith(QLatin1String("(AB1015)"))) // "Holding not found"
+        return {false, std::nullopt, answer.error};
+    const QJsonArray rows = answer.data.value_or(QJsonValue()).toObject().value("holdings").toArray();
     QVector<BrokerHolding> holdings;
-    auto arr = resp.json.value("data").toObject().value("holdings").toArray();
-    for (const auto& v : arr) {
-        auto h = v.toObject();
-        BrokerHolding hold;
-        hold.symbol = h.value("tradingsymbol").toString();
-        hold.exchange = h.value("exchange").toString();
-        hold.quantity = ao_json_num(h.value("quantity"));
-        hold.avg_price = ao_json_num(h.value("averageprice"));
-        hold.ltp = ao_json_num(h.value("ltp"));
-        hold.invested_value = hold.quantity * hold.avg_price;
-        hold.current_value = hold.quantity * hold.ltp;
-        // Use API-provided pnl fields directly (more accurate than computed)
-        hold.pnl = ao_json_num(h.value("profitandloss"));
-        hold.pnl_pct = ao_json_num(h.value("pnlpercentage"));
-        if (hold.pnl == 0 && hold.invested_value > 0) {
-            hold.pnl = hold.current_value - hold.invested_value;
-            hold.pnl_pct = hold.pnl / hold.invested_value * 100.0;
+    for (const QJsonValue& row : rows) {
+        const QJsonObject o = row.toObject();
+        const ListingName name = angel_app_name(o);
+        BrokerHolding h;
+        h.symbol = name.symbol;
+        h.exchange = name.exchange;
+        // Yesterday's purchases are in it, and what was sold today (smartapi.angelone.in forum, 11509).
+        h.quantity = angel_num(o, "quantity");
+        h.avg_price = angel_num(o, "averageprice");
+        h.ltp = angel_num(o, "ltp");
+        h.prev_close = angel_num(o, "close");
+        h.invested_value = h.quantity * h.avg_price;
+        h.current_value = h.quantity * h.ltp;
+        if (h.ltp > 0 && h.invested_value > 0) { // shares that were given have no cost price
+            h.pnl = h.current_value - h.invested_value;
+            h.pnl_pct = h.pnl / h.invested_value * 100.0;
         }
-        holdings.append(hold);
+        holdings.append(h);
     }
-    return {true, holdings, "", ts};
+    return {true, holdings};
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Get Funds (RMS)
-// ─────────────────────────────────────────────────────────────────────────────
 
 ApiResponse<BrokerFunds> AngelOneBroker::get_funds(const BrokerCredentials& creds) {
-    int64_t ts = QDateTime::currentSecsSinceEpoch();
-    auto resp = BrokerHttp::instance().get(BASE_AO + "/rest/secure/angelbroking/user/v1/getRMS", auth_headers(creds));
-
-    if (!resp.success || !resp.json.value("status").toBool())
-        return {false, std::nullopt, checked_error(resp, "get_funds failed"), ts};
-
-    auto d = resp.json.value("data").toObject();
+    const auto answer = ask(creds, "/rest/secure/angelbroking/user/v1/getRMS");
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
+    const QJsonObject o = answer.data->toObject();
     BrokerFunds funds;
-    // getRMS: `net` is the authoritative net cash balance; `availablecash` is
-    // free cash before considering used margin; `utiliseddebits` and friends
-    // are debit components, not additive to total. Compute used = sum of debits.
-    funds.available_balance = ao_json_num(d.value("availablecash"));
-    funds.used_margin = ao_json_num(d.value("utiliseddebits")) + ao_json_num(d.value("utilisedspan")) +
-                        ao_json_num(d.value("utilisedoptionpremium")) + ao_json_num(d.value("utilisedholdingsales")) +
-                        ao_json_num(d.value("utilisedexposure"));
-    const double net = ao_json_num(d.value("net"));
-    funds.total_balance = net > 0 ? net : (funds.available_balance + funds.used_margin);
-    funds.collateral = ao_json_num(d.value("collateral"));
-    funds.raw_data = d;
-    return {true, funds, "", ts};
+    // "availablecash" is what is left to trade with: cash and pledged margin, less what is in use.
+    // "utiliseddebits" is all of that, of which the other "utilised…" fields are parts.
+    funds.available_balance = angel_num(o, "availablecash");
+    funds.used_margin = angel_num(o, "utiliseddebits");
+    funds.total_balance = funds.available_balance + funds.used_margin;
+    funds.collateral = angel_num(o, "collateral");
+    funds.raw_data = o;
+    return {true, funds};
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Get Quotes — batch LTP via /quote/ endpoint
-// AngelOne quote API requires exchange + symboltoken, not just symbol name
-// Modes: LTP=1, QUOTE=2, SNAP_QUOTE=3
-// ─────────────────────────────────────────────────────────────────────────────
+// ── Prices ──────────────────────────────────────────────────────────────────
+
+ApiResponse<QHash<QString, QJsonObject>> AngelOneBroker::full_quotes(const BrokerCredentials& creds,
+                                                                     const QVector<Instrument>& listings) const {
+    constexpr qsizetype kBatch = 50; // Angel One takes no more at once
+    QHash<QString, QJsonObject> out;
+    for (qsizetype at = 0; at < listings.size(); at += kBatch) {
+        QHash<QString, QJsonArray> tokens; // exchange → numbers there
+        for (const Instrument& listing : listings.mid(at, kBatch))
+            tokens[listing.brexchange].append(QString::number(listing.instrument_token));
+        QJsonObject by_exchange;
+        for (auto it = tokens.cbegin(); it != tokens.cend(); ++it)
+            by_exchange.insert(it.key(), it.value());
+        const auto answer = ask(creds, "/rest/secure/angelbroking/market/v1/quote",
+                                {{"mode", "FULL"}, {"exchangeTokens", by_exchange}});
+        if (!answer.success)
+            return {false, std::nullopt, answer.error};
+        const QJsonArray rows = answer.data->toObject().value("fetched").toArray();
+        for (const QJsonValue& row : rows) {
+            const QJsonObject o = row.toObject();
+            out.insert(angel_text(o, "exchange") + QLatin1Char('|') + angel_text(o, "symbolToken"), o);
+        }
+    }
+    return {true, out};
+}
+
+static QString angel_quote_key(const Instrument& listing) {
+    return listing.brexchange + QLatin1Char('|') + QString::number(listing.instrument_token);
+}
+
+static QVector<DepthLevel> angel_levels(const QJsonObject& quote, const char* side) {
+    QVector<DepthLevel> levels;
+    const QJsonArray rows = quote.value("depth").toObject().value(QLatin1String(side)).toArray();
+    for (const QJsonValue& row : rows) {
+        const QJsonObject o = row.toObject();
+        if (const double price = o.value("price").toDouble(); price > 0)
+            levels.append({price, o.value("quantity").toInt(), o.value("orders").toInt()});
+    }
+    return levels;
+}
 
 ApiResponse<QVector<BrokerQuote>> AngelOneBroker::get_quotes(const BrokerCredentials& creds,
                                                              const QVector<QString>& symbols) {
-    int64_t ts = QDateTime::currentSecsSinceEpoch();
-
-    // Group by exchange (default NSE)
-    QMap<QString, QJsonArray> by_exchange;
-    for (const auto& sym : symbols) {
-        // sym may be "NSE:RELIANCE" or just "RELIANCE"
-        QString exchange = "NSE", name = sym;
-        if (sym.contains(':')) {
-            exchange = sym.section(':', 0, 0);
-            name = sym.section(':', 1);
-        }
-        QString token = lookup_token(name, exchange);
-        if (token.isEmpty())
-            continue;
-        by_exchange[exchange].append(token);
-    }
-
-    if (by_exchange.isEmpty())
-        return {false, std::nullopt, "No valid symbol tokens found", ts};
-
-    // Build exchangeTokens as flat object: { "NSE": ["2885", "3045"], "BSE": [...] }
-    // This matches the Angel One Smart API v2 spec
-    QJsonObject exchange_tokens;
-    for (auto it = by_exchange.constBegin(); it != by_exchange.constEnd(); ++it) {
-        exchange_tokens[it.key()] = it.value();
-    }
-
-    QJsonObject payload{
-        {"mode", "FULL"},
-        {"exchangeTokens", exchange_tokens},
-    };
-
-    auto resp = BrokerHttp::instance().post_json(BASE_AO + "/rest/secure/angelbroking/market/v1/quote", payload,
-                                                 auth_headers(creds));
-
-    if (!resp.success || !resp.json.value("status").toBool())
-        return {false, std::nullopt, checked_error(resp, "get_quotes failed"), ts};
+    const QVector<QuoteTarget> targets = quote_targets(symbols, kAngelId);
+    QVector<Instrument> listings;
+    for (const QuoteTarget& t : targets)
+        listings.append(t.listing);
+    const auto answers = full_quotes(creds, listings);
+    if (!answers.success)
+        return {false, std::nullopt, answers.error};
 
     QVector<BrokerQuote> quotes;
-    auto fetched = resp.json.value("data").toObject().value("fetched").toArray();
-    for (const auto& v : fetched) {
-        auto q = v.toObject();
-        BrokerQuote quote;
-        // Strip -EQ/-BE suffix so symbol matches watchlist entries (e.g. "RELIANCE-EQ" → "RELIANCE")
-        {
-            QString sym = q.value("tradingSymbol").toString();
-            int dash = sym.lastIndexOf('-');
-            if (dash > 0)
-                sym = sym.left(dash);
-            quote.symbol = sym;
-        }
-        // All numeric fields come as JSON numbers (not strings) in FULL quote mode
-        quote.ltp = q.value("ltp").toDouble();
-        quote.open = q.value("open").toDouble();
-        quote.high = q.value("high").toDouble();
-        quote.low = q.value("low").toDouble();
-        quote.close = q.value("close").toDouble();
-        quote.volume = q.value("tradeVolume").toDouble();
-        // Use API-provided change fields directly
-        quote.change = q.value("netChange").toDouble();
-        quote.change_pct = q.value("percentChange").toDouble();
-        // bid/ask from depth (may be 0 after market close)
-        auto depth = q.value("depth").toObject();
-        auto buy_arr = depth.value("buy").toArray();
-        auto sell_arr = depth.value("sell").toArray();
-        // Find first non-zero bid/ask
-        for (const auto& b : buy_arr) {
-            auto obj = b.toObject();
-            double p = obj.value("price").toDouble();
-            if (p > 0) {
-                quote.bid = p;
-                quote.bid_size = obj.value("quantity").toDouble();
-                break;
-            }
-        }
-        for (const auto& s : sell_arr) {
-            auto obj = s.toObject();
-            double p = obj.value("price").toDouble();
-            if (p > 0) {
-                quote.ask = p;
-                quote.ask_size = obj.value("quantity").toDouble();
-                break;
-            }
-        }
-        quote.timestamp = ts;
-        quotes.append(quote);
-    }
-    return {true, quotes, "", ts};
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// get_multi_quotes — batch quote with explicit exchange per symbol
-// AngelOne quote endpoint accepts exchangeTokens grouped by exchange.
-// Max 50 tokens per request; split into batches if needed.
-// ─────────────────────────────────────────────────────────────────────────────
-
-ApiResponse<QVector<BrokerQuote>> AngelOneBroker::get_multi_quotes(const BrokerCredentials& creds,
-                                                                   const QVector<QPair<QString, QString>>& symbols) {
-    int64_t ts = QDateTime::currentSecsSinceEpoch();
-
-    // Resolve all tokens and group by exchange
-    struct TokenEntry {
-        QString exchange;
-        QString token;
-        QString original_symbol;
-    };
-    QVector<TokenEntry> entries;
-    entries.reserve(symbols.size());
-
-    for (const auto& [sym, exch] : symbols) {
-        QString exchange = exch.isEmpty() ? QStringLiteral("NSE") : exch;
-        QString token = lookup_token(sym, exchange);
-        if (token.isEmpty()) {
-            // lookup_token() already wrote the (rate-limited) WARN for this symbol.
-            LOG_DEBUG(TAG_AO, logf("Quote skipped, no instrument token", {{"exchange", exchange}, {"symbol", sym}}));
+    for (const QuoteTarget& t : targets) {
+        const QJsonObject o = answers.data->value(angel_quote_key(t.listing));
+        if (o.isEmpty())
             continue;
+        BrokerQuote quote;
+        quote.ltp = o.value("ltp").toDouble();
+        quote.open = o.value("open").toDouble();
+        quote.high = o.value("high").toDouble();
+        quote.low = o.value("low").toDouble();
+        quote.close = o.value("close").toDouble(); // of the previous session
+        quote.volume = o.value("tradeVolume").toDouble();
+        quote.oi = o.value("opnInterest").toInteger();
+        const QVector<DepthLevel> bids = angel_levels(o, "buy");
+        const QVector<DepthLevel> asks = angel_levels(o, "sell");
+        if (!bids.isEmpty()) {
+            quote.bid = bids.first().price;
+            quote.bid_size = bids.first().quantity;
         }
-        entries.append({exchange, token, sym});
+        if (!asks.isEmpty()) {
+            quote.ask = asks.first().price;
+            quote.ask_size = asks.first().quantity;
+        }
+        QDateTime traded = // "28-Dec-2026 15:29:59"
+            QLocale::c().toDateTime(o.value("exchTradeTime").toString(), QStringLiteral("dd-MMM-yyyy HH:mm:ss"));
+        traded.setTimeZone(ist_zone());
+        if (traded.isValid())
+            quote.timestamp = traded.toMSecsSinceEpoch();
+        quotes.append(t.named(quote));
     }
-
-    if (entries.isEmpty())
-        return {false, std::nullopt, "No valid symbol tokens found", ts};
-
-    QVector<BrokerQuote> all_quotes;
-    const auto headers = auth_headers(creds);
-
-    // Batch in groups of 50 (AngelOne API limit)
-    static constexpr int BATCH_SIZE = 50;
-    for (int offset = 0; offset < entries.size(); offset += BATCH_SIZE) {
-        int end = qMin(offset + BATCH_SIZE, entries.size());
-
-        // Group this batch by exchange
-        QMap<QString, QJsonArray> by_exchange;
-        for (int i = offset; i < end; ++i)
-            by_exchange[entries[i].exchange].append(entries[i].token);
-
-        QJsonObject exchange_tokens;
-        for (auto it = by_exchange.constBegin(); it != by_exchange.constEnd(); ++it)
-            exchange_tokens[it.key()] = it.value();
-
-        QJsonObject payload{
-            {"mode", "FULL"},
-            {"exchangeTokens", exchange_tokens},
-        };
-
-        auto resp =
-            BrokerHttp::instance().post_json(BASE_AO + "/rest/secure/angelbroking/market/v1/quote", payload, headers);
-
-        if (!resp.success || !resp.json.value("status").toBool()) {
-            QString err = checked_error(resp, "get_multi_quotes batch failed");
-            LOG_ERROR(TAG_AO, err);
-            // If first batch fails, return error; otherwise return partial results
-            if (all_quotes.isEmpty())
-                return {false, std::nullopt, err, ts};
-            break;
-        }
-
-        auto fetched = resp.json.value("data").toObject().value("fetched").toArray();
-        for (const auto& v : fetched) {
-            auto q = v.toObject();
-            BrokerQuote quote;
-            // Strip -EQ/-BE suffix so symbol matches caller's input
-            {
-                QString sym = q.value("tradingSymbol").toString();
-                int dash = sym.lastIndexOf('-');
-                if (dash > 0)
-                    sym = sym.left(dash);
-                quote.symbol = sym;
-            }
-            quote.ltp = q.value("ltp").toDouble();
-            quote.open = q.value("open").toDouble();
-            quote.high = q.value("high").toDouble();
-            quote.low = q.value("low").toDouble();
-            quote.close = q.value("close").toDouble();
-            quote.volume = q.value("tradeVolume").toDouble();
-            quote.change = q.value("netChange").toDouble();
-            quote.change_pct = q.value("percentChange").toDouble();
-            // bid/ask from depth
-            auto depth = q.value("depth").toObject();
-            auto buy_arr = depth.value("buy").toArray();
-            auto sell_arr = depth.value("sell").toArray();
-            for (const auto& b : buy_arr) {
-                auto obj = b.toObject();
-                double p = obj.value("price").toDouble();
-                if (p > 0) {
-                    quote.bid = p;
-                    quote.bid_size = obj.value("quantity").toDouble();
-                    break;
-                }
-            }
-            for (const auto& s : sell_arr) {
-                auto obj = s.toObject();
-                double p = obj.value("price").toDouble();
-                if (p > 0) {
-                    quote.ask = p;
-                    quote.ask_size = obj.value("quantity").toDouble();
-                    break;
-                }
-            }
-            quote.timestamp = ts;
-            all_quotes.append(quote);
-        }
-    }
-
-    return {true, all_quotes, "", ts};
+    return {true, quotes};
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// get_market_depth — Level 2 bid/ask via FULL quote mode
-// AngelOne returns best5BuyData / best5SellData + totalBuyQty / totalSellQty
-// ─────────────────────────────────────────────────────────────────────────────
 
 ApiResponse<MarketDepth> AngelOneBroker::get_market_depth(const BrokerCredentials& creds, const QString& symbol,
                                                           const QString& exchange) {
-    int64_t ts = QDateTime::currentSecsSinceEpoch();
-
-    QString exch = exchange.isEmpty() ? QStringLiteral("NSE") : exchange;
-    QString token = lookup_token(symbol, exch);
-    if (token.isEmpty())
-        return {false, std::nullopt, "Symbol token not found for depth: " + exch + ":" + symbol, ts};
-
-    QJsonObject exchange_tokens;
-    exchange_tokens[exch] = QJsonArray{token};
-
-    QJsonObject payload{
-        {"mode", "FULL"},
-        {"exchangeTokens", exchange_tokens},
-    };
-
-    auto resp = BrokerHttp::instance().post_json(BASE_AO + "/rest/secure/angelbroking/market/v1/quote", payload,
-                                                 auth_headers(creds));
-
-    if (!resp.success || !resp.json.value("status").toBool())
-        return {false, std::nullopt, checked_error(resp, "get_market_depth failed"), ts};
-
-    auto fetched = resp.json.value("data").toObject().value("fetched").toArray();
-    if (fetched.isEmpty())
-        return {false, std::nullopt, "No data returned for depth: " + exch + ":" + symbol, ts};
-
-    auto q = fetched[0].toObject();
-    MarketDepth md;
-    md.symbol = symbol;
-    md.exchange = exch;
-    md.ltp = q.value("ltp").toDouble();
-    md.volume = q.value("tradeVolume").toDouble();
-
-    // Parse depth arrays — AngelOne returns best5BuyData / best5SellData
-    // Each entry: { price, quantity, orders }
-    auto depth = q.value("depth").toObject();
-    auto buy_arr = depth.value("buy").toArray();
-    auto sell_arr = depth.value("sell").toArray();
-
-    // Also check for totalBuyQty / totalSellQty at top level
-    // (used for aggregate display; individual levels come from depth arrays)
-
-    for (const auto& b : buy_arr) {
-        auto obj = b.toObject();
-        DepthLevel level;
-        level.price = obj.value("price").toDouble();
-        level.quantity = static_cast<int>(obj.value("quantity").toDouble());
-        level.orders = static_cast<int>(obj.value("orders").toDouble());
-        md.bids.append(level);
-    }
-
-    for (const auto& s : sell_arr) {
-        auto obj = s.toObject();
-        DepthLevel level;
-        level.price = obj.value("price").toDouble();
-        level.quantity = static_cast<int>(obj.value("quantity").toDouble());
-        level.orders = static_cast<int>(obj.value("orders").toDouble());
-        md.asks.append(level);
-    }
-
-    return {true, md, "", ts};
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Get History (OHLCV candles)
-// resolution: "1m","3m","5m","10m","15m","30m","1h","1d"
-// ─────────────────────────────────────────────────────────────────────────────
-
-static QString map_resolution(const QString& res) {
-    if (res == "1m" || res == "1")
-        return "ONE_MINUTE";
-    if (res == "3m" || res == "3")
-        return "THREE_MINUTE";
-    if (res == "5m" || res == "5")
-        return "FIVE_MINUTE";
-    if (res == "10m" || res == "10")
-        return "TEN_MINUTE";
-    if (res == "15m" || res == "15")
-        return "FIFTEEN_MINUTE";
-    if (res == "30m" || res == "30")
-        return "THIRTY_MINUTE";
-    if (res == "1h" || res == "60")
-        return "ONE_HOUR";
-    if (res == "1d" || res == "D")
-        return "ONE_DAY";
-    if (res == "1w" || res == "W")
-        return "ONE_DAY"; // AngelOne has no weekly; use daily
-    return "ONE_DAY";
+    const auto listing = broker_listing(symbol, exchange, kAngelId);
+    if (!listing)
+        return {false, std::nullopt, no_listing_reason(symbol, exchange, kAngelId, kAngelName)};
+    const auto answers = full_quotes(creds, {*listing});
+    if (!answers.success || !answers.data)
+        return {false, std::nullopt, answers.error};
+    const QJsonObject o = answers.data->value(angel_quote_key(*listing));
+    if (o.isEmpty())
+        return {false, std::nullopt, "Angel One gave no order book for " + symbol};
+    MarketDepth depth;
+    depth.symbol = listing->symbol;
+    depth.exchange = listing->exchange;
+    depth.bids = angel_levels(o, "buy");
+    depth.asks = angel_levels(o, "sell");
+    depth.ltp = o.value("ltp").toDouble();
+    depth.volume = o.value("tradeVolume").toDouble();
+    depth.oi = o.value("opnInterest").toDouble();
+    return {true, depth};
 }
 
 ApiResponse<QVector<BrokerCandle>> AngelOneBroker::get_history(const BrokerCredentials& creds, const QString& symbol,
                                                                const QString& resolution, const QString& from_date,
                                                                const QString& to_date) {
-    int64_t ts = QDateTime::currentSecsSinceEpoch();
-
-    // symbol may be "NSE:RELIANCE" or just "RELIANCE"
-    QString exchange = "NSE", name = symbol;
-    if (symbol.contains(':')) {
-        exchange = symbol.section(':', 0, 0);
-        name = symbol.section(':', 1);
-    }
-
-    QString token = lookup_token(name, exchange);
-    if (token.isEmpty())
-        return {false, std::nullopt, "Symbol token not found for: " + symbol, ts};
-
-    // SmartAPI getCandleData requires fromdate/todate as "yyyy-MM-dd HH:mm".
-    // Pass through if already in that form; otherwise append session open/close
-    // to a bare "yyyy-MM-dd" date so Angel does not reject the request.
-    auto normalize_dt = [](const QString& s, const QString& def) -> QString {
-        if (QDateTime::fromString(s, "yyyy-MM-dd HH:mm").isValid())
-            return s;
-        QDate d = QDate::fromString(s, "yyyy-MM-dd");
-        if (d.isValid())
-            return d.toString("yyyy-MM-dd") + " " + def;
-        return s;
+    static const QHash<QString, const char*> kIntervals{
+        {"1", "ONE_MINUTE"},      {"3", "THREE_MINUTE"},   {"5", "FIVE_MINUTE"}, {"10", "TEN_MINUTE"},
+        {"15", "FIFTEEN_MINUTE"}, {"30", "THIRTY_MINUTE"}, {"60", "ONE_HOUR"},   {"D", "ONE_DAY"},
     };
-    const QString from_norm = normalize_dt(from_date, "09:15");
-    const QString to_norm = normalize_dt(to_date, "15:30");
+    static const QHash<QString, int> kDaysPerRequest{{"1", 30},   {"3", 60},   {"5", 100},  {"10", 100},
+                                                     {"15", 200}, {"30", 200}, {"60", 400}, {"D", 2000}};
+    const auto listing = broker_listing(symbol, {}, kAngelId);
+    if (!listing)
+        return {false, std::nullopt, no_listing_reason(symbol, {}, kAngelId, kAngelName)};
 
-    const QString interval = map_resolution(resolution);
-
-    // SmartAPI getCandleData caps the number of days per request, by interval.
-    // Larger ranges must be split into consecutive sub-windows and merged.
-    auto cap_days_for_interval = [](const QString& iv) -> int {
-        if (iv == "ONE_MINUTE")
-            return 30;
-        if (iv == "THREE_MINUTE")
-            return 60;
-        if (iv == "FIVE_MINUTE")
-            return 100;
-        if (iv == "TEN_MINUTE")
-            return 100;
-        if (iv == "FIFTEEN_MINUTE")
-            return 200;
-        if (iv == "THIRTY_MINUTE")
-            return 200;
-        if (iv == "ONE_HOUR")
-            return 400;
-        if (iv == "ONE_DAY")
-            return 2000;
-        return 2000;
-    };
-    const int cap_days = cap_days_for_interval(interval);
-
-    // POST + parse a single date window. `ok` reports request success so the
-    // caller can distinguish a first-window failure (hard error) from a later
-    // failure after data has already been collected (partial result).
-    auto fetch_window = [&](const QString& win_from, const QString& win_to, QVector<BrokerCandle>& out,
-                            bool& ok) -> QString {
-        QJsonObject payload{
-            {"exchange", exchange}, {"symboltoken", token},
-            {"interval", interval}, {"fromdate", win_from}, // "YYYY-MM-DD HH:MM"
-            {"todate", win_to},
-        };
-
-        auto resp = BrokerHttp::instance().post_json(BASE_AO + "/rest/secure/angelbroking/historical/v1/getCandleData",
-                                                     payload, auth_headers(creds));
-
-        if (!resp.success || !resp.json.value("status").toBool()) {
-            ok = false;
-            return checked_error(resp, "get_history failed");
-        }
-        ok = true;
-
-        // data is array of [timestamp, open, high, low, close, volume]
-        auto arr = resp.json.value("data").toArray();
-        for (const auto& v : arr) {
-            auto row = v.toArray();
-            if (row.size() < 6)
-                continue;
-            BrokerCandle c;
-            // AngelOne returns ISO 8601: "2025-03-03T00:00:00+05:30"
-            QString dt_str = row[0].toString();
-            QDateTime dt = QDateTime::fromString(dt_str, Qt::ISODate);
-            if (!dt.isValid())
-                dt = QDateTime::fromString(dt_str, "yyyy-MM-dd HH:mm");
-            if (!dt.isValid())
-                dt = QDateTime::fromString(dt_str, "yyyy-MM-ddTHH:mm:ss");
-            c.timestamp = dt.toMSecsSinceEpoch();
-            // AngelOne returns OHLCV as numbers (not strings)
-            c.open = row[1].toDouble();
-            c.high = row[2].toDouble();
-            c.low = row[3].toDouble();
-            c.close = row[4].toDouble();
-            c.volume = row[5].toDouble();
-            out.append(c);
+    const auto fetch = [&](const QString& size, const QDateTime& from, const QDateTime& to,
+                           QVector<BrokerCandle>& bars) -> QString {
+        const auto answer = ask(creds, "/rest/secure/angelbroking/historical/v1/getCandleData",
+                                {{"exchange", listing->brexchange},
+                                 {"symboltoken", QString::number(listing->instrument_token)},
+                                 {"interval", kIntervals.value(size)},
+                                 {"fromdate", from.toString(QStringLiteral("yyyy-MM-dd HH:mm"))},
+                                 {"todate", to.toString(QStringLiteral("yyyy-MM-dd HH:mm"))}});
+        if (!answer.success)
+            return answer.error;
+        const QJsonArray rows = answer.data->toArray(); // [time, open, high, low, close, volume]
+        for (const QJsonValue& row : rows) {
+            const QJsonArray bar = row.toArray();
+            const QDateTime time = QDateTime::fromString(bar.at(0).toString(), Qt::ISODate);
+            if (time.isValid())
+                bars.append({time.toMSecsSinceEpoch(), bar.at(1).toDouble(), bar.at(2).toDouble(), bar.at(3).toDouble(),
+                             bar.at(4).toDouble(), bar.at(5).toDouble()});
         }
         return {};
     };
+    return fetch_bars({kAngelName, resolution, from_date, to_date, listing->exchange}, kDaysPerRequest, fetch);
+}
 
-    // Parse the normalized bounds back to QDateTime to measure the span. If
-    // either fails to parse, fall back to the original single-request behavior.
-    const QDateTime from_dt = QDateTime::fromString(from_norm, "yyyy-MM-dd HH:mm");
-    const QDateTime to_dt = QDateTime::fromString(to_norm, "yyyy-MM-dd HH:mm");
-    const bool bounds_ok = from_dt.isValid() && to_dt.isValid() && from_dt <= to_dt;
-    const qint64 span_days = bounds_ok ? from_dt.date().daysTo(to_dt.date()) : 0;
+// ── Margin calculator ───────────────────────────────────────────────────────
 
-    QVector<BrokerCandle> candles;
-
-    if (!bounds_ok || span_days <= cap_days) {
-        // Single request — identical to the original behavior.
-        bool ok = false;
-        QString err = fetch_window(from_norm, to_norm, candles, ok);
-        if (!ok)
-            return {false, std::nullopt, err, ts};
-        return {true, candles, "", ts};
+ApiResponse<QJsonObject> AngelOneBroker::margin_of(const BrokerCredentials& creds,
+                                                   const QVector<UnifiedOrder>& orders) const {
+    if (orders.isEmpty() || orders.size() > 50)
+        return {false, std::nullopt, "Angel One works out the margin of 1 to 50 orders at a time."};
+    QJsonArray legs;
+    for (const UnifiedOrder& order : orders) {
+        const auto listing = broker_listing(order.symbol, order.exchange, kAngelId);
+        if (!listing)
+            return {false, std::nullopt, no_listing_reason(order.symbol, order.exchange, kAngelId, kAngelName)};
+        legs.append(QJsonObject{
+            {"exchange", listing->brexchange},
+            {"qty", qRound64(order.quantity)},
+            {"price", angel_has_limit(order.order_type) ? order.price : 0.0},
+            {"productType", angel_product(order.product_type)},
+            {"token", QString::number(listing->instrument_token)},
+            {"tradeType", order.side == OrderSide::Buy ? "BUY" : "SELL"},
+            {"orderType", angel_order_type(order.order_type)},
+        });
     }
-
-    // Chunked: walk consecutive <=cap-day windows from `from_dt` to `to_dt`.
-    constexpr int MAX_ITERATIONS = 60;
-    QDateTime win_start = from_dt;
-    bool any_data = false;
-    for (int iter = 0; iter < MAX_ITERATIONS && win_start <= to_dt; ++iter) {
-        QDateTime win_end = win_start.addDays(cap_days);
-        if (win_end > to_dt)
-            win_end = to_dt;
-
-        bool ok = false;
-        QString err =
-            fetch_window(win_start.toString("yyyy-MM-dd HH:mm"), win_end.toString("yyyy-MM-dd HH:mm"), candles, ok);
-        if (!ok) {
-            if (!any_data)
-                return {false, std::nullopt, err, ts}; // first-window failure → hard error
-            break;                                     // later failure → return what we have
-        }
-        any_data = true;
-
-        if (win_end >= to_dt)
-            break;
-        // Advance one day past this window's end to avoid re-requesting the boundary day.
-        win_start = win_end.addDays(1);
-    }
-
-    // Sort ascending by timestamp and drop duplicate timestamps from window overlap.
-    std::sort(candles.begin(), candles.end(),
-              [](const BrokerCandle& a, const BrokerCandle& b) { return a.timestamp < b.timestamp; });
-    candles.erase(std::unique(candles.begin(), candles.end(),
-                              [](const BrokerCandle& a, const BrokerCandle& b) { return a.timestamp == b.timestamp; }),
-                  candles.end());
-
-    return {true, candles, "", ts};
-}
-
-// ============================================================================
-// Margin Calculator
-// Endpoint: POST /rest/secure/angelbroking/margin/v1/batch
-// ============================================================================
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Token expiry detection + unified error helper
-// Angel One returns status:false with message "Invalid Token" / "Access Token is expired"
-// or HTTP 401 on expired sessions.
-// ─────────────────────────────────────────────────────────────────────────────
-
-bool AngelOneBroker::is_token_expired(const BrokerHttpResponse& resp) {
-    if (resp.status_code == 401)
-        return true;
-    const QString msg = resp.json.value("message").toString().toLower();
-    if (msg.contains("invalid token") || msg.contains("access token is expired") || msg.contains("token expired") ||
-        msg.contains("session expired"))
-        return true;
-    // errorCode AB1010 = invalid/expired token per Angel One Smart API docs. The envelope
-    // spells the key "errorcode" (lower-case) on most endpoints, "errorCode" on others —
-    // read either. AG8001 invalid token / AG8002 token expired / AG8003 token missing are
-    // the SmartAPI session-token codes; none of them can be a transient or rate-limit error.
-    QString code = resp.json.value("errorcode").toString();
-    if (code.isEmpty())
-        code = resp.json.value("errorCode").toString();
-    if (code == "AB1010" || code == "AB1011" || code == "AG8001" || code == "AG8002" || code == "AG8003")
-        return true;
-    return false;
-}
-
-QString AngelOneBroker::checked_error(const BrokerHttpResponse& resp, const QString& fallback) {
-    QString msg = resp.json.value("message").toString();
-    if (msg.isEmpty())
-        msg = resp.error.isEmpty() ? fallback : resp.error;
-    if (is_token_expired(resp))
-        return "[TOKEN_EXPIRED] " + msg;
-    return msg;
-}
-
-static double read_num_any(const QJsonObject& o, const QStringList& keys) {
-    for (const auto& k : keys) {
-        if (!o.contains(k))
-            continue;
-        const auto v = o.value(k);
-        if (v.isDouble())
-            return v.toDouble();
-        if (v.isString())
-            return v.toString().toDouble();
-    }
-    return 0.0;
-}
-
-static OrderMargin parse_margin_for_order(const UnifiedOrder& o, const QJsonObject& data) {
-    const auto comps = data.value("marginComponents").toObject();
-
-    OrderMargin r;
-    r.symbol = o.symbol;
-    r.exchange = o.exchange;
-    r.side = (o.side == OrderSide::Buy) ? "BUY" : "SELL";
-    r.quantity = o.quantity;
-    r.price = o.price;
-
-    r.total = read_num_any(data, {"totalMarginRequired", "total", "margin"});
-    r.var_margin = read_num_any(comps, {"spanMargin", "varMargin", "var"});
-    r.elm = read_num_any(comps, {"elmMargin", "exposureMargin", "elm"});
-    r.additional = read_num_any(comps, {"additionalMargin", "additional"});
-    r.bo_margin = read_num_any(comps, {"boMargin", "bo"});
-    r.cash = read_num_any(comps, {"cash"});
-    r.pnl = read_num_any(comps, {"pnl"});
-
-    const double notional = o.price * o.quantity;
-    if (notional > 0.0 && r.total > 0.0)
-        r.leverage = r.total / notional;
-    return r;
+    const auto answer = ask(creds, "/rest/secure/angelbroking/margin/v1/batch", {{"positions", legs}});
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
+    return {true, answer.data->toObject()};
 }
 
 ApiResponse<OrderMargin> AngelOneBroker::get_order_margins(const BrokerCredentials& creds, const UnifiedOrder& order) {
-    const int64_t ts = QDateTime::currentSecsSinceEpoch();
-
-    QString token = lookup_token(order.symbol, order.exchange);
-    if (token.isEmpty())
-        return {false, std::nullopt, "Symbol token not found for margin: " + order.exchange + ":" + order.symbol, ts};
-
-    QJsonObject leg{
-        {"exchange", order.exchange},
-        {"qty", int(order.quantity)},
-        {"price", order.price},
-        {"productType", ao_enum_map().product_or(order.product_type, "INTRADAY")},
-        {"token", token},
-        {"tradeType", ao_enum_map().side_or(order.side, "BUY")},
-        {"orderType", ao_enum_map().order_type_or(order.order_type, "MARKET")},
-    };
-
-    QJsonObject payload{{"positions", QJsonArray{leg}}};
-    auto resp = BrokerHttp::instance().post_json(BASE_AO + "/rest/secure/angelbroking/margin/v1/batch", payload,
-                                                 auth_headers(creds));
-
-    if (!resp.success || !resp.json.value("status").toBool())
-        return {false, std::nullopt, checked_error(resp, "Margin calculation failed"), ts};
-
-    auto data = resp.json.value("data").toObject();
-    return {true, parse_margin_for_order(order, data), "", ts};
+    const auto answer = margin_of(creds, {order});
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
+    OrderMargin margin;
+    margin.symbol = order.symbol;
+    margin.exchange = order.exchange;
+    margin.side = order.side == OrderSide::Buy ? "BUY" : "SELL";
+    margin.quantity = order.quantity;
+    margin.price = order.price;
+    margin.total = angel_num(*answer.data, "totalMarginRequired");
+    margin.var_margin = angel_num(answer.data->value("marginComponents").toObject(), "spanMargin");
+    if (margin.total > 0)
+        margin.leverage = order.price * order.quantity / margin.total;
+    return {true, margin};
 }
 
 ApiResponse<BasketMargin> AngelOneBroker::get_basket_margins(const BrokerCredentials& creds,
                                                              const QVector<UnifiedOrder>& orders) {
-    const int64_t ts = QDateTime::currentSecsSinceEpoch();
-    if (orders.isEmpty())
-        return {false, std::nullopt, "No orders provided for basket margin calculation", ts};
-
-    QJsonArray legs;
-    for (const auto& o : orders) {
-        QString token = lookup_token(o.symbol, o.exchange);
-        if (token.isEmpty())
-            return {false, std::nullopt, "Symbol token not found for margin: " + o.exchange + ":" + o.symbol, ts};
-
-        legs.append(QJsonObject{
-            {"exchange", o.exchange},
-            {"qty", int(o.quantity)},
-            {"price", o.price},
-            {"productType", ao_enum_map().product_or(o.product_type, "INTRADAY")},
-            {"token", token},
-            {"tradeType", ao_enum_map().side_or(o.side, "BUY")},
-            {"orderType", ao_enum_map().order_type_or(o.order_type, "MARKET")},
-        });
-    }
-
-    QJsonObject payload{{"positions", legs}};
-    auto resp = BrokerHttp::instance().post_json(BASE_AO + "/rest/secure/angelbroking/margin/v1/batch", payload,
-                                                 auth_headers(creds));
-
-    if (!resp.success || !resp.json.value("status").toBool())
-        return {false, std::nullopt, checked_error(resp, "Basket margin calculation failed"), ts};
-
-    auto data = resp.json.value("data").toObject();
-
-    BasketMargin bm;
-    bm.initial_margin = read_num_any(data, {"totalMarginRequired", "total", "margin"});
-    bm.final_margin = bm.initial_margin;
-
-    // Angel's batch endpoint returns aggregate components; mirror those into per-order
-    // entries so the UI still has one row per requested leg.
-    bm.orders.reserve(orders.size());
-    for (const auto& o : orders) {
-        OrderMargin m = parse_margin_for_order(o, data);
-        if (orders.size() > 1) {
-            // Keep aggregate only at basket level for multi-order requests.
-            m.total = 0.0;
-            m.var_margin = 0.0;
-            m.elm = 0.0;
-            m.additional = 0.0;
-            m.bo_margin = 0.0;
-            m.cash = 0.0;
-            m.pnl = 0.0;
-            m.leverage = 0.0;
-        }
-        bm.orders.append(std::move(m));
-    }
-
-    return {true, bm, "", ts};
+    const auto answer = margin_of(creds, orders);
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
+    BasketMargin basket; // one total for all, what the legs save each other taken off
+    basket.final_margin = angel_num(*answer.data, "totalMarginRequired");
+    basket.initial_margin =
+        basket.final_margin + angel_num(answer.data->value("marginComponents").toObject(), "marginBenefit");
+    return {true, basket};
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// lookup_token_int — public helper used by AngelOneWebSocket subscriptions
-// ─────────────────────────────────────────────────────────────────────────────
+// ── GTT ─────────────────────────────────────────────────────────────────────
 
-quint32 AngelOneBroker::lookup_token_int(const QString& symbol, const QString& exchange) {
-    QString tok = lookup_token(symbol, exchange);
-    if (tok.isEmpty())
-        return 0;
-    bool ok = false;
-    quint32 v = tok.toUInt(&ok);
-    return ok ? v : 0;
+// Why Angel One has no such rule; empty when it does.
+static QString angel_gtt_problem(const GttOrder& order) {
+    if (order.type == GttOrderType::OCO || order.triggers.size() != 1)
+        return QStringLiteral("Angel One's GTT orders have one trigger. It has no pair that cancels each other.");
+    const GttTrigger& trigger = order.triggers.first();
+    if (trigger.order_type != OrderType::Limit || !(trigger.limit_price > 0))
+        return QStringLiteral("Angel One's GTT orders are limit orders: enter a limit price.");
+    if (trigger.product != ProductType::Delivery && trigger.product != ProductType::MTF)
+        return QStringLiteral("Angel One takes GTT orders for delivery and MTF only.");
+    return {};
+}
+
+static QJsonObject angel_gtt_terms(const GttTrigger& trigger, const Instrument& listing) {
+    return {
+        {"symboltoken", QString::number(listing.instrument_token)},
+        {"exchange", listing.brexchange},
+        {"price", tick_price_text(trigger.limit_price, listing.tick_size)},
+        {"triggerprice", tick_price_text(trigger.trigger_price, listing.tick_size)},
+        {"qty", QString::number(qRound64(trigger.quantity))},
+        {"disclosedqty", "0"},
+        {"timeperiod", 365}, // days
+    };
+}
+
+static GttOrder angel_gtt_order(const QJsonObject& rule, ProductType product) {
+    static const QHash<QString, QString> kStates{
+        {"NEW", "active"}, {"ACTIVE", "active"}, {"SENTTOEXCHANGE", "triggered"}, {"CANCELLED", "cancelled"}};
+    const ListingName name = angel_app_name(rule);
+    const QString state = angel_text(rule, "status").toUpper();
+    GttTrigger trigger;
+    trigger.trigger_price = angel_num(rule, "triggerprice");
+    trigger.limit_price = angel_num(rule, "price");
+    trigger.quantity = angel_num(rule, "qty");
+    trigger.side = order_side_from_str(angel_text(rule, "transactiontype")).value_or(OrderSide::Buy);
+    trigger.product = product;
+    GttOrder order;
+    order.gtt_id = angel_text(rule, "id");
+    order.symbol = name.symbol;
+    order.exchange = name.exchange;
+    order.status = kStates.value(state, QStringLiteral("active")); // one still waiting can be cancelled
+    order.created_at = angel_text(rule, "createddate");
+    order.updated_at = angel_text(rule, "updateddate");
+    order.triggers.append(trigger);
+    return order;
+}
+
+GttPlaceResponse AngelOneBroker::gtt_place(const BrokerCredentials& creds, const GttOrder& order) {
+    if (const QString problem = angel_gtt_problem(order); !problem.isEmpty())
+        return {false, {}, problem};
+    const auto listing = broker_listing(order.symbol, order.exchange, kAngelId);
+    if (!listing)
+        return {false, {}, no_listing_reason(order.symbol, order.exchange, kAngelId, kAngelName)};
+    if (listing->exchange != QLatin1String("NSE") && listing->exchange != QLatin1String("BSE"))
+        return {false, {}, "Angel One takes GTT orders for shares on NSE and BSE only."};
+    const GttTrigger& trigger = order.triggers.first();
+    QJsonObject body = angel_gtt_terms(trigger, *listing);
+    body["tradingsymbol"] = listing->brsymbol;
+    body["transactiontype"] = trigger.side == OrderSide::Buy ? "BUY" : "SELL";
+    body["producttype"] = angel_product(trigger.product);
+    const auto answer = ask(creds, kAngelGtt + "createRule", body);
+    if (!answer.success || !answer.data)
+        return {false, {}, answer.error};
+    const QString id = angel_text(answer.data->toObject(), "id");
+    if (id.isEmpty())
+        return {false, {}, "Angel One gave no number for the trigger order: outcome unknown. Look in its app."};
+    return {true, id, {}};
+}
+
+ApiResponse<GttOrder> AngelOneBroker::gtt_get(const BrokerCredentials& creds, const QString& gtt_id) {
+    const auto answer = ask(creds, kAngelGtt + "ruleDetails", {{"id", gtt_id}});
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
+    QJsonObject rule = answer.data->toObject();
+    rule["id"] = gtt_id; // its answer leaves this out
+    return {true, angel_gtt_order(rule, product_from_wire(angel_text(rule, "producttype")))};
+}
+
+ApiResponse<QVector<GttOrder>> AngelOneBroker::gtt_list(const BrokerCredentials& creds) {
+    constexpr int kPage = 10;
+    QVector<GttOrder> orders;
+    for (int page = 1; page <= 100; ++page) {
+        const auto answer =
+            ask(creds, kAngelGtt + "ruleList",
+                {{"status", QJsonArray{"NEW", "ACTIVE", "SENTTOEXCHANGE"}}, {"page", page}, {"count", kPage}});
+        if (!answer.success || !answer.data)
+            return {false, std::nullopt, answer.error};
+        // A list; its documentation shows a single rule.
+        const QJsonArray rules = answer.data->isObject() ? QJsonArray{*answer.data} : answer.data->toArray();
+        for (const QJsonValue& rule : rules)
+            orders.append(
+                angel_gtt_order(rule.toObject(), product_from_wire(angel_text(rule.toObject(), "producttype"))));
+        if (rules.size() < kPage)
+            break;
+    }
+    return {true, orders};
+}
+
+ApiResponse<GttOrder> AngelOneBroker::gtt_modify(const BrokerCredentials& creds, const QString& gtt_id,
+                                                 const GttOrder& updated) {
+    if (const QString problem = angel_gtt_problem(updated); !problem.isEmpty())
+        return {false, std::nullopt, problem};
+    const auto now = gtt_get(creds, gtt_id);
+    if (!now.success || !now.data)
+        return now;
+    const GttTrigger& is = now.data->triggers.first();
+    const GttTrigger& will_be = updated.triggers.first();
+    if (now.data->symbol != updated.symbol || now.data->exchange != updated.exchange || is.side != will_be.side ||
+        is.product != will_be.product)
+        return {false, std::nullopt, "Angel One changes the prices and the quantity of a GTT order, nothing else."};
+    const auto listing = broker_listing(updated.symbol, updated.exchange, kAngelId);
+    if (!listing)
+        return {false, std::nullopt, no_listing_reason(updated.symbol, updated.exchange, kAngelId, kAngelName)};
+    QJsonObject body = angel_gtt_terms(will_be, *listing);
+    body["id"] = gtt_id;
+    const auto answer = ask(creds, kAngelGtt + "modifyRule", body);
+    if (!answer.success)
+        return {false, std::nullopt, answer.error};
+    GttOrder order = updated;
+    order.gtt_id = gtt_id;
+    order.status = now.data->status;
+    order.created_at = now.data->created_at;
+    return {true, order};
+}
+
+ApiResponse<QJsonObject> AngelOneBroker::gtt_cancel(const BrokerCredentials& creds, const QString& gtt_id) {
+    const auto rule = ask(creds, kAngelGtt + "ruleDetails", {{"id", gtt_id}}); // for the two below
+    if (!rule.success || !rule.data)
+        return {false, std::nullopt, rule.error};
+    const auto answer = ask(creds, kAngelGtt + "cancelRule",
+                            {{"id", gtt_id},
+                             {"symboltoken", angel_text(rule.data->toObject(), "symboltoken")},
+                             {"exchange", angel_text(rule.data->toObject(), "exchange")}});
+    if (!answer.success || !answer.data)
+        return {false, std::nullopt, answer.error};
+    return {true, answer.data->toObject()};
 }
 
 } // namespace fincept::trading

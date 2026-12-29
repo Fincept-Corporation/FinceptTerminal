@@ -222,11 +222,13 @@ bool OptionsStrategyBuilder::to_basket_order(const OptionsStrategy& strategy, Pr
     BasketOrderRequest request;
     request.strategy_name = strategy.name;
 
-    // SELL legs first (collect premium → reduce margin), BUY legs second.
+    request.legs_belong_together = true; // no option is sold when its cover was refused
+
+    // In the order they are sent: buys first, they are the cover of what is sold.
     // stable_partition preserves the relative order within each group.
     QVector<OptionsLeg> sorted = strategy.legs;
     std::stable_partition(sorted.begin(), sorted.end(),
-                          [](const OptionsLeg& leg) { return leg.side == OrderSide::Sell; });
+                          [](const OptionsLeg& leg) { return leg.side == OrderSide::Buy; });
 
     request.orders.reserve(sorted.size());
     // Resolve EVERY leg before building anything: one unresolved leg refuses the

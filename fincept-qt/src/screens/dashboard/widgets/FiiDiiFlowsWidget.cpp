@@ -1,8 +1,10 @@
 #include "screens/dashboard/widgets/FiiDiiFlowsWidget.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/MarketSessions.h"
 #include "datahub/DataHub.h"
 #include "screens/dashboard/widgets/DashboardFormat.h"
+#include "screens/dashboard/widgets/FiiDiiWindow.h"
 #include "ui/theme/Theme.h"
 
 #include <QDate>
@@ -396,20 +398,20 @@ void FiiDiiFlowsWidget::on_error(const QString& error) {
 // ── Rendering ───────────────────────────────────────────────────────────────
 
 void FiiDiiFlowsWidget::render() {
-    const int total = static_cast<int>(all_days_.size());
-    const int n = std::min(days_, total);
-    const QVector<FiiDiiDay> window = all_days_.mid(total - n); // ascending, last n sessions
+    const FiiDiiWindow last = fii_dii_window(all_days_, days_, [](const QDate& d) {
+        const core::market::Venue* nse = core::market::venue_by_code(QStringLiteral("NSE"));
+        return nse && core::market::is_trading_day(*nse, d);
+    });
+    const QVector<FiiDiiDay>& window = last.days;
+    const int n = static_cast<int>(window.size());
 
-    double fii_sum = 0;
-    double dii_sum = 0;
-    for (const FiiDiiDay& d : window) {
-        fii_sum += d.fii_net;
-        dii_sum += d.dii_net;
-    }
-    fii_value_->setText(n > 0 ? fii_flows_signed(fii_sum, 0) : QStringLiteral("--"));
-    dii_value_->setText(n > 0 ? fii_flows_signed(dii_sum, 0) : QStringLiteral("--"));
-    fii_flows_set_prop(fii_value_, kFiiFlowsToneProp, QString::fromLatin1(fii_flows_tone(n > 0 ? fii_sum : 0.0)));
-    fii_flows_set_prop(dii_value_, kFiiFlowsToneProp, QString::fromLatin1(fii_flows_tone(n > 0 ? dii_sum : 0.0)));
+    // The captions say how many sessions the totals cover: fewer than asked for when one is missing.
+    fii_caption_->setText(n > 0 ? tr("FII %n-DAY", "net flow over that many sessions", last.summed) : tr("FII NET"));
+    dii_caption_->setText(n > 0 ? tr("DII %n-DAY", "net flow over that many sessions", last.summed) : tr("DII NET"));
+    fii_value_->setText(n > 0 ? fii_flows_signed(last.fii, 0) : QStringLiteral("--"));
+    dii_value_->setText(n > 0 ? fii_flows_signed(last.dii, 0) : QStringLiteral("--"));
+    fii_flows_set_prop(fii_value_, kFiiFlowsToneProp, QString::fromLatin1(fii_flows_tone(n > 0 ? last.fii : 0.0)));
+    fii_flows_set_prop(dii_value_, kFiiFlowsToneProp, QString::fromLatin1(fii_flows_tone(n > 0 ? last.dii : 0.0)));
 
     chart_->set_days(window);
 
@@ -419,7 +421,7 @@ void FiiDiiFlowsWidget::render() {
     for (int r = 0; r < n; ++r) {
         const FiiDiiDay& d = window.at(n - 1 - r);
         auto* date = new QTableWidgetItem(fii_flows_short_date(d.date_iso));
-        date->setToolTip(d.date_iso);
+        date->setToolTip(std::isfinite(d.fii_net) ? d.date_iso : tr("%1: not stored").arg(d.date_iso));
         date->setTextAlignment(Qt::AlignLeft | Qt::AlignVCenter);
         table_->setItem(r, 0, date);
         auto* fii = new QTableWidgetItem(fii_flows_signed(d.fii_net, 2));
@@ -433,10 +435,21 @@ void FiiDiiFlowsWidget::render() {
     }
     table_->setUpdatesEnabled(true);
 
-    QString footer;
+    QString footer, why;
     if (n > 0) {
-        footer = tr("Total of last %n session(s) · net = buy − sell, ₹ Cr · as of %1", nullptr, n)
+        footer = tr("Total of last %n session(s) · net = buy − sell, ₹ Cr · as of %1", nullptr, last.summed)
                      .arg(fii_flows_short_date(window.last().date_iso));
+        if (!last.missing.isEmpty()) {
+            QStringList dates;
+            for (const QDate& d : last.missing)
+                dates << fii_flows_short_date(d.toString(Qt::ISODate));
+            footer += QStringLiteral(" · ") +
+                      (dates.size() <= 3 ? tr("missing: %1").arg(dates.join(QStringLiteral(", ")))
+                                         : tr("%1 of the last %2 sessions are missing").arg(dates.size()).arg(days_));
+            why = tr("Not stored: %1.\nNSE publishes only its last session, so a day on which the terminal did not ask "
+                     "stays empty. The totals cover the sessions after the last missing one.")
+                      .arg(dates.join(QStringLiteral(", ")));
+        }
         chart_->setAccessibleDescription(tr("Latest %1: FII net %2 Cr, DII net %3 Cr")
                                              .arg(window.last().date_iso, fii_flows_signed(window.last().fii_net, 2),
                                                   fii_flows_signed(window.last().dii_net, 2)));
@@ -446,15 +459,14 @@ void FiiDiiFlowsWidget::render() {
     if (refresh_failed_)
         footer += (footer.isEmpty() ? QString() : QStringLiteral(" · ")) + tr("REFRESH FAILED — cached data shown");
     footer_label_->setText(footer);
+    footer_label_->setToolTip(why);
     fii_flows_set_prop(footer_label_, kFiiFlowsStaleProp,
                        refresh_failed_ ? QStringLiteral("true") : QStringLiteral("false"));
 }
 
 void FiiDiiFlowsWidget::apply_texts() {
-    fii_caption_->setText(tr("FII NET"));
-    fii_caption_->setToolTip(tr("Foreign institutional investors — net buy (+) / sell (−) over the window, ₹ Cr"));
-    dii_caption_->setText(tr("DII NET"));
-    dii_caption_->setToolTip(tr("Domestic institutional investors — net buy (+) / sell (−) over the window, ₹ Cr"));
+    fii_caption_->setToolTip(tr("Foreign institutional investors — net buy (+) / sell (−) over these sessions, ₹ Cr"));
+    dii_caption_->setToolTip(tr("Domestic institutional investors — net buy (+) / sell (−) over these sessions, ₹ Cr"));
     table_->setHorizontalHeaderLabels({tr("DATE"), tr("FII NET"), tr("DII NET")});
     for (int c = 1; c < 3; ++c) {
         if (auto* item = table_->horizontalHeaderItem(c))

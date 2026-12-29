@@ -4,7 +4,9 @@
 #include "trading/UnifiedPortfolioService.h"
 
 #include "core/logging/Logger.h"
-
+#include "core/market/InstrumentCurrency.h"
+#include "core/market/MarketSessions.h"
+#include "services/markets/FxRateService.h"
 #include "trading/AccountDataStream.h"
 #include "trading/AccountManager.h"
 #include "trading/BrokerRegistry.h"
@@ -14,23 +16,33 @@
 #include "trading/PaperMarkService.h"
 #include "trading/PaperTrading.h"
 #include "trading/UnifiedTrading.h"
+#include "trading/instruments/ContractWorth.h"
+#include "ui/formatting/FormatSettings.h"
 
-#include <QMap>
 #include <QPointer>
 #include <QSet>
 #include <QTimer>
 #include <QtConcurrent/QtConcurrent>
 
+#include <algorithm>
 #include <cmath>
 
 namespace fincept::trading {
 
 namespace {
-// EquityBottomPanel convention: side carries the sign for brokers that report
-// unsigned quantity; brokers that already sign the quantity (Dhan netQty) pass
-// through unchanged because -|q| == q for q < 0.
-double signed_qty(const QString& side, double qty) {
-    return side.startsWith(QLatin1Char('s'), Qt::CaseInsensitive) ? -std::fabs(qty) : qty;
+constexpr const char* kMonitorConsumer = "portfolio:monitor";
+
+QString pt_find_currency(const QString& portfolio_id) {
+    try {
+        return pt_get_portfolio(portfolio_id).currency;
+    } catch (const std::exception&) { // no such book
+        return {};
+    }
+}
+
+// The name a row's price is asked for and arrives under: RELIANCE on BSE is not RELIANCE on NSE.
+QString row_quote_name(const AggRow& row) {
+    return row.exchange.isEmpty() ? row.symbol : row.exchange + QLatin1Char(':') + row.symbol;
 }
 } // namespace
 
@@ -47,6 +59,28 @@ UnifiedPortfolioService::UnifiedPortfolioService(QObject* parent) : QObject(pare
         recompute_summary();
         emit summary_changed();
     });
+
+    connect(&PaperMarkService::instance(), &PaperMarkService::prices_marked, this,
+            &UnifiedPortfolioService::on_paper_book);
+    connect(&PaperMarkService::instance(), &PaperMarkService::portfolio_changed, this,
+            &UnifiedPortfolioService::on_paper_book);
+    connect(&services::FxRateService::instance(), &services::FxRateService::rates_changed, this, [this]() {
+        if (shown_)
+            schedule_summary();
+    });
+
+    connect(&AccountManager::instance(), &AccountManager::connection_state_changed, this,
+            [this](const QString& account_id, ConnectionState state) {
+                auto it = accts_.find(account_id);
+                if (it == accts_.end())
+                    return;
+                const bool live = state == ConnectionState::Connected || state == ConnectionState::Connecting;
+                if (it->live != live) {
+                    it->live = live;
+                    schedule_summary();
+                    emit accounts_changed();
+                }
+            });
 
     // A token refresh swaps the account's stream for a new object; re-wire so a
     // visible monitor keeps receiving updates. Only accounts that are currently
@@ -72,6 +106,7 @@ void UnifiedPortfolioService::activate() {
     auto& mgr = AccountManager::instance();
     auto& dsm = DataStreamManager::instance();
     bool set_changed = false;
+    shown_ = true;
     QSet<QString> seen; // account_ids kept this pass — anything else is pruned below
 
     for (const auto& acct : mgr.active_accounts()) {
@@ -79,18 +114,17 @@ void UnifiedPortfolioService::activate() {
         if (!broker)
             continue;
         const auto profile = broker->profile();
-        if (QString(profile.currency) != aggregate_currency())
-            continue; // user-confirmed scope: INR brokers only for now (no FX in this merge)
-
         Acct& a = accts_[acct.account_id];
         seen.insert(acct.account_id);
         if (a.label.isEmpty()) {
             a.label = QString("%1 — %2").arg(profile.display_name, acct.display_name);
             a.broker_id = acct.broker_id;
             a.default_exchange = profile.default_exchange;
+            a.currency = profile.currency;
             set_changed = true;
         }
         a.paper_portfolio_id = acct.paper_portfolio_id; // may be set after account creation
+        a.trades_live = acct.trading_mode == QLatin1String("live");
         a.live = acct.state == ConnectionState::Connected || acct.state == ConnectionState::Connecting;
 
         dsm.start_stream(acct.account_id);
@@ -104,6 +138,18 @@ void UnifiedPortfolioService::activate() {
         }
     }
 
+    // The built-in paper account has no broker and no stream; PaperMarkService prices it.
+    if (const BrokerAccount own = mgr.get_account(QString::fromLatin1(kBuiltinPaperAccountId));
+        !own.paper_portfolio_id.isEmpty()) {
+        seen.insert(own.account_id);
+        Acct& a = accts_[own.account_id];
+        set_changed = set_changed || a.label.isEmpty();
+        a.label = own.display_name;
+        a.paper_portfolio_id = own.paper_portfolio_id;
+        a.currency = pt_find_currency(own.paper_portfolio_id);
+        a.live = true;
+    }
+
     // Prune accounts that were removed/deactivated or fell out of scope — else
     // their cached positions/holdings linger in accts_ and keep polluting the
     // merged INVESTED/CURRENT/P&L totals (and EXIT on the phantom row fails with
@@ -111,8 +157,10 @@ void UnifiedPortfolioService::activate() {
     // stale stream first so a late tick can't re-insert the entry.
     for (auto it = accts_.begin(); it != accts_.end();) {
         if (!seen.contains(it.key())) {
-            if (auto* stream = dsm.stream_for(it.key()))
+            if (auto* stream = dsm.stream_for(it.key())) {
                 QObject::disconnect(stream, nullptr, this, nullptr);
+                stream->unsubscribe_consumer(QString::fromLatin1(kMonitorConsumer));
+            }
             it = accts_.erase(it);
             set_changed = true;
         } else {
@@ -120,12 +168,7 @@ void UnifiedPortfolioService::activate() {
         }
     }
 
-    if (mode_ == Mode::Paper)
-        rebuild_paper();
-    else {
-        rebuild_positions();
-        rebuild_holdings();
-    }
+    rebuild_all();
     schedule_summary();
     if (set_changed)
         emit accounts_changed();
@@ -136,14 +179,47 @@ void UnifiedPortfolioService::set_mode(Mode mode) {
     if (mode_ == mode)
         return;
     mode_ = mode;
-    if (mode_ == Mode::Paper)
-        rebuild_paper();
-    else {
-        rebuild_positions();
-        rebuild_holdings();
-    }
+    rebuild_all();
     schedule_summary();
     emit_all_changed();
+}
+
+void UnifiedPortfolioService::rebuild_all() {
+    if (mode_ == Mode::Paper) {
+        rebuild_paper();
+        return;
+    }
+    rebuild_positions();
+    rebuild_holdings();
+}
+
+void UnifiedPortfolioService::on_paper_book(const QString& portfolio_id) {
+    if (!shown_ || mode_ != Mode::Paper || std::none_of(accts_.cbegin(), accts_.cend(), [&](const Acct& a) {
+            return a.paper_portfolio_id == portfolio_id;
+        }))
+        return;
+    const QVector<AggRow> positions = positions_, holdings = holdings_;
+    rebuild_paper();
+    schedule_summary();
+    // New prices only: the screen writes them into its rows; else it builds them again.
+    const auto same_lines = [](const QVector<AggRow>& a, const QVector<AggRow>& b) {
+        return std::equal(a.cbegin(), a.cend(), b.cbegin(), b.cend(), [](const AggRow& x, const AggRow& y) {
+            return x.symbol == y.symbol && x.exchange == y.exchange &&
+                   std::equal(x.children.cbegin(), x.children.cend(), y.children.cbegin(), y.children.cend(),
+                              [](const AggChild& c, const AggChild& d) {
+                                  return c.account_id == d.account_id && c.product == d.product && c.qty == d.qty &&
+                                         c.avg_price == d.avg_price;
+                              });
+        });
+    };
+    if (!same_lines(positions, positions_) || !same_lines(holdings, holdings_)) {
+        emit_all_changed();
+        return;
+    }
+    for (const AggRow& row : positions)
+        emit position_patched(row.symbol);
+    for (const AggRow& row : holdings)
+        emit holding_patched(row.symbol);
 }
 
 void UnifiedPortfolioService::emit_all_changed() {
@@ -153,12 +229,15 @@ void UnifiedPortfolioService::emit_all_changed() {
 
 void UnifiedPortfolioService::deactivate() {
     summary_debounce_->stop();
+    shown_ = false;
     auto& dsm = DataStreamManager::instance();
     for (auto it = accts_.begin(); it != accts_.end(); ++it) {
         if (!it->wired)
             continue;
-        if (auto* stream = dsm.stream_for(it.key()))
+        if (auto* stream = dsm.stream_for(it.key())) {
             QObject::disconnect(stream, nullptr, this, nullptr);
+            stream->unsubscribe_consumer(QString::fromLatin1(kMonitorConsumer));
+        }
         it->wired = false;
         it->wired_stream.clear();
     }
@@ -181,18 +260,28 @@ void UnifiedPortfolioService::connect_stream(const QString& account_id) {
     connect(stream, &AccountDataStream::positions_updated, this, &UnifiedPortfolioService::ingest_positions);
     connect(stream, &AccountDataStream::holdings_updated, this, &UnifiedPortfolioService::ingest_holdings);
     connect(stream, &AccountDataStream::quote_updated, this, &UnifiedPortfolioService::ingest_quote);
-    connect(stream, &AccountDataStream::connection_state_changed, this,
-            [this](const QString& acct_id, ConnectionState state) {
-                auto it = accts_.find(acct_id);
-                if (it == accts_.end())
-                    return;
-                const bool live = state == ConnectionState::Connected || state == ConnectionState::Connecting;
-                if (it->live != live) {
-                    it->live = live;
-                    schedule_summary();
-                    emit accounts_changed();
-                }
-            });
+}
+
+bool UnifiedPortfolioService::in_view(const Acct& account) const {
+    return mode_ == Mode::Paper ? !account.paper_portfolio_id.isEmpty() : account.trades_live;
+}
+
+void UnifiedPortfolioService::subscribe_rows() {
+    QHash<QString, QStringList> wanted; // account → its rows
+    for (const QVector<AggRow>* rows : {&positions_, &holdings_}) {
+        for (const AggRow& row : *rows) {
+            for (const AggChild& c : row.children)
+                wanted[c.account_id].append(row_quote_name(row));
+        }
+    }
+    for (auto it = accts_.cbegin(); it != accts_.cend(); ++it) {
+        auto* stream = it->wired ? DataStreamManager::instance().stream_for(it.key()) : nullptr;
+        if (!stream)
+            continue;
+        QStringList names = wanted.value(it.key());
+        names.removeDuplicates();
+        stream->subscribe_symbols(QString::fromLatin1(kMonitorConsumer), names);
+    }
 }
 
 void UnifiedPortfolioService::refresh_all() {
@@ -205,15 +294,20 @@ void UnifiedPortfolioService::refresh_all() {
         return;
     }
     auto& dsm = DataStreamManager::instance();
-    for (auto it = accts_.constBegin(); it != accts_.constEnd(); ++it)
-        dsm.refresh_portfolio(it.key());
+    for (auto it = accts_.constBegin(); it != accts_.constEnd(); ++it) {
+        if (in_view(*it))
+            dsm.refresh_portfolio(it.key());
+    }
 }
 
 QVector<UnifiedPortfolioService::AccountInfo> UnifiedPortfolioService::accounts() const {
     QVector<AccountInfo> out;
     out.reserve(accts_.size());
-    for (auto it = accts_.constBegin(); it != accts_.constEnd(); ++it)
-        out.append({it.key(), it->label, it->broker_id, it->default_exchange, it->paper_portfolio_id, it->live});
+    for (auto it = accts_.constBegin(); it != accts_.constEnd(); ++it) {
+        if (in_view(*it))
+            out.append({it.key(), it->label, it->broker_id, it->default_exchange, it->currency, it->paper_portfolio_id,
+                        it->live});
+    }
     std::sort(out.begin(), out.end(), [](const AccountInfo& x, const AccountInfo& y) { return x.label < y.label; });
     return out;
 }
@@ -223,7 +317,7 @@ QVector<UnifiedPortfolioService::AccountInfo> UnifiedPortfolioService::accounts(
 void UnifiedPortfolioService::ingest_positions(const QString& account_id, const QVector<BrokerPosition>& positions) {
     auto it = accts_.find(account_id);
     if (it == accts_.end())
-        return; // not a tracked (INR) account
+        return; // not a tracked account
     it->positions = positions;
     if (mode_ != Mode::Live)
         return; // cache for later; paper view must never blend live rows
@@ -250,205 +344,133 @@ void UnifiedPortfolioService::ingest_quote(const QString& account_id, const QStr
     if (!accts_.contains(account_id) || quote.ltp <= 0.0)
         return;
 
-    // Paper rows belong to the local engine, not to the broker whose feed the
-    // tick arrived on — any tracked account's quote for the symbol marks them.
-    const bool match_any_account = mode_ == Mode::Paper;
+    if (quote.close > 0.0)
+        prev_close_.insert(symbol, quote.close);
 
-    auto patch = [&](QVector<AggRow>& rows, bool holdings) -> bool {
+    // A paper row is marked by the simulator (on_paper_book()), from the same prices.
+    if (mode_ == Mode::Paper)
+        return;
+
+    QString patched; // the row's own symbol
+    const auto patch = [&](QVector<AggRow>& rows) {
         for (AggRow& row : rows) {
-            if (row.symbol != symbol)
+            if (row_quote_name(row) != symbol)
                 continue;
             bool touched = false;
-            double pnl_sum = 0, day_sum = 0, current_sum = 0;
             for (AggChild& c : row.children) {
-                if (match_any_account || c.account_id == account_id) {
-                    c.ltp = quote.ltp;
-                    const double sq = signed_qty(c.side, c.qty);
-                    c.pnl = (quote.ltp - c.avg_price) * sq;
-                    if (holdings) {
-                        if (quote.close > 0.0)
-                            c.prev_close = quote.close;
-                        c.current = quote.ltp * c.qty;
-                        c.day_pnl = c.prev_close > 0.0 ? (quote.ltp - c.prev_close) * c.qty : c.day_pnl;
-                    }
+                if (c.account_id == account_id) {
+                    merge::mark(c, quote.ltp, quote.close);
                     touched = true;
                 }
-                pnl_sum += c.pnl;
-                day_sum += c.day_pnl;
-                current_sum += c.current;
             }
             if (touched) {
-                row.ltp = quote.ltp;
-                row.pnl = pnl_sum;
-                row.day_pnl = day_sum;
-                if (holdings)
-                    row.current = current_sum;
+                patched = row.symbol;
+                merge::settle(row);
+                row.ltp = quote.ltp; // the newest one, also where another account's line is behind
+                return true;
             }
-            return touched;
         }
         return false;
     };
 
-    if (patch(positions_, /*holdings=*/false)) {
+    if (patch(positions_)) {
         schedule_summary();
-        emit position_patched(symbol);
+        emit position_patched(patched);
     }
-    if (patch(holdings_, /*holdings=*/true)) {
+    if (patch(holdings_)) {
         schedule_summary();
-        emit holding_patched(symbol);
+        emit holding_patched(patched);
     }
 }
 
 // ── Merge ────────────────────────────────────────────────────────────────────
 
 void UnifiedPortfolioService::rebuild_positions() {
-    // QMap keeps rows sorted by symbol for a stable display order.
-    QMap<QPair<QString, QString>, AggRow> merged;
+    PortfolioRows rows;
     for (auto it = accts_.constBegin(); it != accts_.constEnd(); ++it) {
+        if (!in_view(*it))
+            continue;
         for (const BrokerPosition& p : it->positions) {
             if (p.quantity == 0.0)
                 continue;
-            AggRow& row = merged[{p.symbol, p.exchange}];
-            row.symbol = p.symbol;
-            row.exchange = p.exchange;
-            AggChild c;
-            c.account_id = it.key();
-            c.broker_label = it->label;
-            c.product = p.product_type;
-            c.side = p.side;
-            c.qty = p.quantity;
-            c.avg_price = p.avg_price;
-            c.ltp = p.ltp;
-            c.pnl = p.pnl != 0.0 ? p.pnl : (p.ltp > 0.0 ? (p.ltp - p.avg_price) * signed_qty(p.side, p.quantity) : 0.0);
-            c.day_pnl = p.day_pnl;
-            row.children.append(c);
+            AggRow named;
+            named.symbol = p.symbol;
+            named.exchange = p.exchange;
+            AggChild line = merge::line_of(p, prev_close_.value(row_quote_name(named)));
+            line.account_id = it.key();
+            line.broker_label = it->label;
+            rows.add(p.symbol, p.exchange, it->currency, line);
         }
     }
-
-    positions_.clear();
-    positions_.reserve(merged.size());
-    for (AggRow& row : merged) {
-        double abs_qty = 0;
-        for (const AggChild& c : row.children) {
-            const double sq = signed_qty(c.side, c.qty);
-            row.total_qty += sq;
-            row.w_avg_price += c.avg_price * std::fabs(sq);
-            abs_qty += std::fabs(sq);
-            row.pnl += c.pnl;
-            row.day_pnl += c.day_pnl;
-            if (c.ltp > 0.0)
-                row.ltp = c.ltp;
-        }
-        row.w_avg_price = abs_qty > 0.0 ? row.w_avg_price / abs_qty : 0.0;
-        positions_.append(row);
-    }
+    positions_ = rows.rows();
+    subscribe_rows();
 }
 
 void UnifiedPortfolioService::rebuild_holdings() {
-    QMap<QPair<QString, QString>, AggRow> merged;
+    PortfolioRows rows;
     for (auto it = accts_.constBegin(); it != accts_.constEnd(); ++it) {
-        for (const BrokerHolding& h : it->holdings) {
+        if (!in_view(*it))
+            continue;
+        for (BrokerHolding h : it->holdings) {
             if (h.quantity == 0.0)
                 continue;
-            AggRow& row = merged[{h.symbol, h.exchange}];
-            row.symbol = h.symbol;
-            row.exchange = h.exchange;
-            AggChild c;
-            c.account_id = it.key();
-            c.broker_label = it->label;
-            c.product = QStringLiteral("CNC");
-            c.qty = h.quantity;
-            c.avg_price = h.avg_price;
-            c.ltp = h.ltp;
-            c.prev_close = h.prev_close;
-            c.invested = h.invested_value > 0.0 ? h.invested_value : h.quantity * h.avg_price;
-            c.current = h.current_value > 0.0 ? h.current_value : (h.ltp > 0.0 ? h.quantity * h.ltp : 0.0);
-            c.pnl = h.pnl != 0.0 ? h.pnl : c.current - c.invested;
-            c.day_pnl = h.prev_close > 0.0 && h.ltp > 0.0 ? (h.ltp - h.prev_close) * h.quantity : 0.0;
-            row.children.append(c);
+            if (const double left = holding_left(h, it->positions); left < h.quantity) { // the rest was sold today
+                if (!(left > 0.0))
+                    continue;
+                const double share = left / h.quantity;
+                h.quantity = left;
+                h.invested_value *= share;
+                h.current_value *= share;
+                h.pnl *= share;
+            }
+            AggChild line = merge::line_of(h);
+            line.account_id = it.key();
+            line.broker_label = it->label;
+            rows.add(h.symbol, h.exchange, it->currency, line);
         }
     }
-
-    holdings_.clear();
-    holdings_.reserve(merged.size());
-    for (AggRow& row : merged) {
-        double abs_qty = 0;
-        for (const AggChild& c : row.children) {
-            row.total_qty += c.qty;
-            row.w_avg_price += c.avg_price * std::fabs(c.qty);
-            abs_qty += std::fabs(c.qty);
-            row.pnl += c.pnl;
-            row.day_pnl += c.day_pnl;
-            row.invested += c.invested;
-            row.current += c.current;
-            if (c.ltp > 0.0)
-                row.ltp = c.ltp;
-        }
-        row.w_avg_price = abs_qty > 0.0 ? row.w_avg_price / abs_qty : 0.0;
-        holdings_.append(row);
-    }
+    holdings_ = rows.rows();
+    subscribe_rows();
 }
 
-// Paper model: every account's pt_* portfolio, CNC rows → holdings (matching the
-// equity tab's storage model: ALL paper exposure lives in pt_positions tagged by
-// product), MIS/NRML rows → positions. Reads fresh from the engine each time.
+// Paper model: every account's pt_* portfolio, delivery rows → holdings (all paper exposure lives in
+// pt_positions tagged by product), the others → positions. Reads fresh from the engine each time.
+// Money is in the currency of the price, pence as pounds.
 void UnifiedPortfolioService::rebuild_paper() {
-    QMap<QPair<QString, QString>, AggRow> pos_merged;
-    QMap<QPair<QString, QString>, AggRow> hold_merged;
-
+    namespace mk = fincept::core::market;
+    PortfolioRows positions, holdings;
     for (auto it = accts_.constBegin(); it != accts_.constEnd(); ++it) {
         if (it->paper_portfolio_id.isEmpty())
             continue;
         for (const PtPosition& p : pt_get_positions(it->paper_portfolio_id)) {
             if (p.quantity == 0.0)
                 continue;
-            const bool is_holding = p.product.compare(QLatin1String("CNC"), Qt::CaseInsensitive) == 0;
-            // Paper symbols are stored bare; exchange isn't carried on the row, so
-            // group by symbol only (empty exchange) — consistent across accounts.
-            AggRow& row = (is_holding ? hold_merged : pos_merged)[{p.symbol, QString()}];
+            const mk::Venue* venue = mk::venue_by_code(p.exchange);
+            const QString quoted = venue && !venue->currency.isEmpty() ? venue->currency : it->currency;
+            const double scale = 1.0 / mk::minor_unit_divisor(quoted);
+            BrokerPosition row;
             row.symbol = p.symbol;
-
-            AggChild c;
-            c.account_id = it.key();
-            c.broker_label = it->label + QStringLiteral(" (paper)");
-            c.product = p.product;
-            c.side = p.side.toUpper();
-            c.qty = p.quantity;
-            c.avg_price = p.entry_price;
-            c.ltp = p.current_price;
-            c.pnl = p.unrealized_pnl;
-            c.day_pnl = 0.0; // paper engine doesn't track prev-close day P&L
-            if (is_holding) {
-                c.invested = p.quantity * p.entry_price;
-                c.current = p.current_price > 0.0 ? p.quantity * p.current_price : 0.0;
-            }
-            row.children.append(c);
+            row.exchange = p.exchange;
+            row.product_type = p.product;
+            row.side = p.side.toUpper();
+            row.quantity = p.quantity;
+            row.avg_price = p.entry_price;
+            row.ltp = p.current_price;
+            row.multiplier = p.worth * scale;
+            row.pnl = p.unrealized_pnl * scale;
+            AggRow named;
+            named.symbol = p.symbol;
+            named.exchange = p.exchange;
+            AggChild line = merge::line_of(row, prev_close_.value(row_quote_name(named)));
+            line.account_id = it.key();
+            line.broker_label = it->label + QStringLiteral(" (paper)");
+            (product_is_delivery(p.product) ? holdings : positions)
+                .add(p.symbol, p.exchange, mk::major_currency(quoted), line);
         }
     }
-
-    auto finalize = [](QMap<QPair<QString, QString>, AggRow>& merged, QVector<AggRow>& out) {
-        out.clear();
-        out.reserve(merged.size());
-        for (AggRow& row : merged) {
-            double abs_qty = 0;
-            for (const AggChild& c : row.children) {
-                const double sq = signed_qty(c.side, c.qty);
-                row.total_qty += sq;
-                row.w_avg_price += c.avg_price * std::fabs(sq);
-                abs_qty += std::fabs(sq);
-                row.pnl += c.pnl;
-                row.day_pnl += c.day_pnl;
-                row.invested += c.invested;
-                row.current += c.current;
-                if (c.ltp > 0.0)
-                    row.ltp = c.ltp;
-            }
-            row.w_avg_price = abs_qty > 0.0 ? row.w_avg_price / abs_qty : 0.0;
-            out.append(row);
-        }
-    };
-    finalize(pos_merged, positions_);
-    finalize(hold_merged, holdings_);
+    positions_ = positions.rows();
+    holdings_ = holdings.rows();
+    subscribe_rows();
 }
 
 void UnifiedPortfolioService::schedule_summary() {
@@ -460,21 +482,52 @@ void UnifiedPortfolioService::schedule_summary() {
 }
 
 void UnifiedPortfolioService::recompute_summary() {
+    auto& fx = services::FxRateService::instance();
+    QString home; // the accounts' currency, when it is one
+    for (const Acct& account : std::as_const(accts_)) {
+        if (in_view(account) && !account.currency.isEmpty())
+            home = home.isEmpty() || home == account.currency
+                       ? account.currency
+                       : ui::formatting::FormatSettings::instance().display_currency();
+    }
+    if (home.isEmpty())
+        home = ui::formatting::FormatSettings::instance().display_currency();
     PortfolioSummary s;
-    for (const AggRow& r : positions_) {
-        s.positions_pnl += r.pnl;
-        s.positions_day_pnl += r.day_pnl;
+    s.currency = summary_currency(positions_, holdings_, home);
+    const auto convert = [&](double amount, const QString& currency) -> std::optional<double> {
+        if (currency.isEmpty() || currency == s.currency)
+            return amount;
+        const auto converted = fx.convert(amount, currency, s.currency);
+        if (!converted)
+            fx.ensure({{currency, s.currency}}); // rates_changed() follows
+        return converted;
+    };
+    for (const AggRow& r : positions_)
+        add_to_summary(s, r, false, convert);
+    for (const AggRow& r : holdings_)
+        add_to_summary(s, r, true, convert);
+    for (const Acct& account : std::as_const(accts_)) {
+        if (!in_view(account))
+            continue;
+        ++s.accounts_total;
+        s.accounts_live += account.live ? 1 : 0;
+        // Closed today: no row any more, but part of the day.
+        double closed = 0, closed_day = 0;
+        if (mode_ == Mode::Paper) {
+            closed = closed_day = pt_get_stats(account.paper_portfolio_id).today_pnl;
+        } else {
+            for (const BrokerPosition& p : account.positions) {
+                if (p.quantity == 0.0) {
+                    closed += p.pnl;
+                    closed_day += position_day_result(p, 0.0).value_or(0.0);
+                }
+            }
+        }
+        const double rate = convert(1.0, account.currency).value_or(0.0);
+        s.unconverted += rate == 0.0 && closed != 0.0 ? 1 : 0;
+        s.positions_pnl += closed * rate;
+        s.positions_day_pnl += closed_day * rate;
     }
-    for (const AggRow& r : holdings_) {
-        s.holdings_pnl += r.pnl;
-        s.holdings_day_pnl += r.day_pnl;
-        s.invested += r.invested;
-        s.current += r.current;
-    }
-    s.return_pct = s.invested > 0.0 ? (s.current - s.invested) / s.invested * 100.0 : 0.0;
-    s.accounts_total = accts_.size();
-    for (auto it = accts_.constBegin(); it != accts_.constEnd(); ++it)
-        s.accounts_live += it->live ? 1 : 0;
     summary_ = s;
 }
 
@@ -484,6 +537,17 @@ void UnifiedPortfolioService::recompute_summary() {
 // engine synchronously (SQLite — the same main-thread path the equity tab uses).
 
 namespace {
+// Why an order of the LIVE view must not go out: UnifiedTrading routes by the account's own
+// mode, so for an account switched to PAPER meanwhile it would trade the paper book and report
+// success for a position that is still open at the broker. Empty = go ahead. Any thread.
+QString live_refusal(const QString& account_id) {
+    const BrokerAccount account = AccountManager::instance().get_account(account_id);
+    if (account.trading_mode == QLatin1String("live"))
+        return {};
+    return UnifiedPortfolioService::tr("%1 is set to PAPER, so nothing was sent to the broker.")
+        .arg(account.display_name.isEmpty() ? account_id : account.display_name);
+}
+
 // Close one paper position: reduce-only opposite market order filled at the
 // position's marked price. Returns true on success, fills `err` otherwise.
 bool close_paper_position(const QString& portfolio_id, const QString& symbol, const QString& product, QString* err) {
@@ -500,14 +564,14 @@ bool close_paper_position(const QString& portfolio_id, const QString& symbol, co
             p.side.startsWith(QLatin1Char('s'), Qt::CaseInsensitive) ? QStringLiteral("buy") : QStringLiteral("sell");
         // Realized P&L is booked at the symbol's FX factor: the exit rule, never 1:1
         // (main thread: no wait — a missing rate refuses with the reason).
-        if (QString fx_why; !PaperMarkService::prepare_close_fx(portfolio_id, p.symbol, QString(), 0, &fx_why)) {
+        if (QString fx_why; !PaperMarkService::prepare_close_fx(portfolio_id, p.symbol, p.exchange, 0, &fx_why)) {
             if (err)
                 *err = fx_why;
             return false;
         }
         try {
             auto order = pt_place_order(portfolio_id, p.symbol, side, QStringLiteral("market"), p.quantity, px,
-                                        std::nullopt, /*reduce_only=*/true, QString(), p.product);
+                                        std::nullopt, /*reduce_only=*/true, p.exchange, p.product);
             pt_fill_order(order.id, px);
             return true;
         } catch (const std::exception& e) {
@@ -527,93 +591,65 @@ bool close_paper_position(const QString& portfolio_id, const QString& symbol, co
 }
 } // namespace
 
-void UnifiedPortfolioService::exit_child(const QString& account_id, const QString& symbol, const QString& exchange,
-                                         const QString& product) {
-    if (mode_ == Mode::Paper) {
-        const QString pid = accts_.value(account_id).paper_portfolio_id;
-        QString err;
-        const bool ok = close_paper_position(pid, symbol, product, &err);
-        emit action_finished(ok, ok ? QString("Squared off %1 (paper)").arg(symbol) : err);
-        refresh_all();
-        return;
-    }
-    QPointer<UnifiedPortfolioService> self(this);
-    auto future = QtConcurrent::run(&order_thread_pool(), [self, account_id, symbol, exchange, product]() {
-        auto r = UnifiedTrading::instance().close_position(account_id, symbol, exchange, product);
-        const bool ok = r.success;
-        const QString msg =
-            ok ? QString("Squared off %1").arg(symbol) : QString("Exit %1 failed: %2").arg(symbol, r.error);
-        QMetaObject::invokeMethod(
-            self,
-            [self, ok, msg]() {
-                if (!self)
-                    return;
-                emit self->action_finished(ok, msg);
-                self->refresh_all();
-            },
-            Qt::QueuedConnection);
-    });
-    Q_UNUSED(future)
+void UnifiedPortfolioService::exit_child(const AggRow& row, const AggChild& line, bool holding) {
+    AggRow one = row;
+    one.children = {line};
+    exit_row(one, holding);
 }
 
-void UnifiedPortfolioService::exit_symbol(const QString& symbol, const QString& exchange, bool from_holdings) {
-    // Snapshot the children on the main thread before hopping to the worker.
-    QVector<AggChild> children;
-    const QVector<AggRow>& rows = from_holdings ? holdings_ : positions_;
-    for (const AggRow& r : rows)
-        if (r.symbol == symbol && r.exchange == exchange)
-            children = r.children;
-    if (children.isEmpty()) {
-        emit action_finished(false, QString("No rows found for %1").arg(symbol));
+void UnifiedPortfolioService::exit_row(const AggRow& row, bool holding) {
+    if (row.children.isEmpty())
         return;
-    }
-
+    const auto report = [symbol = row.symbol](int done, const QStringList& errors) {
+        return errors.isEmpty() ? tr("Closed %1 in %n account(s)", nullptr, done).arg(symbol)
+               : done == 0
+                   ? tr("%1 was not closed: %2").arg(symbol, errors.join(QStringLiteral("; ")))
+                   : tr("%1 closed in %n account(s); %2", nullptr, done).arg(symbol, errors.join(QStringLiteral("; ")));
+    };
     if (mode_ == Mode::Paper) {
-        int ok_count = 0;
+        int done = 0;
         QStringList errors;
-        for (const AggChild& c : children) {
+        for (const AggChild& c : row.children) {
             QString err;
-            if (close_paper_position(accts_.value(c.account_id).paper_portfolio_id, symbol, c.product, &err))
-                ++ok_count;
+            if (close_paper_position(accts_.value(c.account_id).paper_portfolio_id, row.symbol, c.product, &err))
+                ++done;
             else
                 errors << err;
         }
-        const bool all_ok = errors.isEmpty();
-        emit action_finished(
-            all_ok,
-            all_ok
-                ? QString("Squared off %1 across %2 paper account(s)").arg(symbol).arg(ok_count)
-                : QString("%1 of %2 squared off; %3").arg(ok_count).arg(int(children.size())).arg(errors.join("; ")));
+        emit action_finished(errors.isEmpty(), report(done, errors));
         refresh_all();
         return;
     }
 
     QPointer<UnifiedPortfolioService> self(this);
-    auto future = QtConcurrent::run(&order_thread_pool(), [self, symbol, exchange, children]() {
-        int ok_count = 0;
+    (void)QtConcurrent::run(&order_thread_pool(), [self, row, holding, report]() {
+        int done = 0;
         QStringList errors;
-        for (const AggChild& c : children) {
-            auto r = UnifiedTrading::instance().close_position(c.account_id, symbol, exchange, c.product);
-            if (r.success)
-                ++ok_count;
+        for (const AggChild& c : row.children) {
+            QString error = live_refusal(c.account_id);
+            if (error.isEmpty()) {
+                auto& trading = UnifiedTrading::instance();
+                const auto r = holding ? trading.close_holding(c.account_id, row.symbol, row.exchange, c.qty)
+                                       : trading.close_position(c.account_id, row.symbol, row.exchange, c.product);
+                if (!r.success)
+                    error = r.error.isEmpty() ? tr("the broker gave no reason") : r.error;
+            }
+            if (error.isEmpty())
+                ++done;
             else
-                errors << QString("%1: %2").arg(c.broker_label, r.error);
+                errors << c.broker_label + QStringLiteral(": ") + error;
         }
-        const bool all_ok = errors.isEmpty();
-        const QString msg =
-            all_ok ? QString("Squared off %1 across %2 account(s)").arg(symbol).arg(ok_count)
-                   : QString("%1 of %2 squared off; %3").arg(ok_count).arg(int(children.size())).arg(errors.join("; "));
+        const QString message = report(done, errors);
         QMetaObject::invokeMethod(
             self,
-            [self, all_ok, msg]() {
+            [self, ok = errors.isEmpty(), message]() {
                 if (!self)
                     return;
-                emit self->action_finished(all_ok, msg);
+                emit self->action_finished(ok, message);
                 self->refresh_all();
             },
             Qt::QueuedConnection);
     });
-    Q_UNUSED(future)
 }
 
 void UnifiedPortfolioService::square_off_all_positions() {
@@ -624,8 +660,8 @@ void UnifiedPortfolioService::square_off_all_positions() {
             if (it->paper_portfolio_id.isEmpty())
                 continue;
             for (const PtPosition& p : pt_get_positions(it->paper_portfolio_id)) {
-                if (p.quantity == 0.0 || p.product.compare(QLatin1String("CNC"), Qt::CaseInsensitive) == 0)
-                    continue; // intraday/NRML only, like the live close_all
+                if (p.quantity == 0.0 || product_is_delivery(p.product))
+                    continue; // as on the live side: delivery stays
                 QString err;
                 if (close_paper_position(it->paper_portfolio_id, p.symbol, p.product, &err))
                     ++closed;
@@ -640,13 +676,21 @@ void UnifiedPortfolioService::square_off_all_positions() {
         return;
     }
 
-    const QStringList ids = accts_.keys();
+    QStringList ids;
+    for (auto it = accts_.cbegin(); it != accts_.cend(); ++it) {
+        if (in_view(*it))
+            ids << it.key();
+    }
     QPointer<UnifiedPortfolioService> self(this);
     auto future = QtConcurrent::run(&order_thread_pool(), [self, ids]() {
         int closed = 0;
         QStringList errors;
         for (const QString& id : ids) {
-            auto r = UnifiedTrading::instance().close_all_positions(id);
+            if (const QString refusal = live_refusal(id); !refusal.isEmpty()) {
+                errors << refusal;
+                continue;
+            }
+            auto r = UnifiedTrading::instance().close_all_positions(id, UnifiedTrading::Positions::NotDelivery);
             if (r.success && r.data) {
                 closed += r.data->closed_symbols.size();
                 for (const auto& f : r.data->failed)
@@ -688,7 +732,7 @@ void UnifiedPortfolioService::place_new_order(const QString& account_id, const U
         double px = order.price;
         if (is_market) {
             if (auto* stream = DataStreamManager::instance().stream_for(account_id))
-                px = stream->cached_quote(order.symbol).ltp;
+                px = stream->cached_quote(order.exchange + QLatin1Char(':') + order.symbol).ltp;
             if (px <= 0.0) {
                 LOG_AUDIT("Orders", "Order rejected",
                           {{"venue", "paper"}, {"account", log_mask(account_id)}, {"mode", "paper"},
@@ -698,13 +742,19 @@ void UnifiedPortfolioService::place_new_order(const QString& account_id, const U
                 return;
             }
         }
-        const QString product = order.product_type == ProductType::Delivery ? QStringLiteral("CNC")
-                                : order.product_type == ProductType::Margin ? QStringLiteral("NRML")
-                                                                            : QStringLiteral("MIS");
+        const QString product = product_to_broker_str(order.product_type);
         // Cash is booked in the paper book's currency at the symbol's FX factor: a
         // symbol priced in another currency needs a real rate first — never 1:1.
         if (QString fx_why; !PaperMarkService::prepare_symbol_fx(pid, order.symbol, order.exchange, &fx_why)) {
             emit action_finished(false, fx_why);
+            return;
+        }
+        if (const auto worth = contract_worth(accts_.value(account_id).broker_id, order.exchange, order.symbol)) {
+            pt_set_contract_worth(pid, order.symbol, *worth);
+        } else {
+            emit action_finished(
+                false,
+                tr("The contract size of %1 is not known, so its result cannot be simulated.").arg(order.symbol));
             return;
         }
         try {
@@ -732,7 +782,9 @@ void UnifiedPortfolioService::place_new_order(const QString& account_id, const U
 
     QPointer<UnifiedPortfolioService> self(this);
     auto future = QtConcurrent::run(&order_thread_pool(), [self, account_id, order]() {
-        auto r = UnifiedTrading::instance().place_order(account_id, order);
+        const QString refusal = live_refusal(account_id);
+        const UnifiedOrderResponse r = refusal.isEmpty() ? UnifiedTrading::instance().place_order(account_id, order)
+                                                         : UnifiedOrderResponse{false, "", refusal, "live"};
         const QString msg = r.success ? QString("Order placed: %1 (%2)").arg(order.symbol, r.order_id)
                                       : QString("Order failed for %1: %2").arg(order.symbol, r.message);
         QMetaObject::invokeMethod(
@@ -752,10 +804,10 @@ void UnifiedPortfolioService::place_new_order(const QString& account_id, const U
 
 void UnifiedPortfolioService::test_register_account(const QString& account_id, const QString& label,
                                                     const QString& currency) {
-    if (currency != aggregate_currency())
-        return; // mirrors the activate() filter — non-INR accounts are excluded
     Acct& a = accts_[account_id];
     a.label = label;
+    a.currency = currency;
+    a.trades_live = true;
     a.live = true;
     a.wired = true; // no real stream in tests
 }

@@ -21,7 +21,7 @@ namespace {
 constexpr qint64 kFlashMs = 1200;         // tick flash fade (the Watchlist constant)
 constexpr int kFlashTickMs = 60;
 constexpr int kStageWaitMs = 5000;         // a stage starts when the previous resolved, or after this
-constexpr qint64 kOffMinAgeMs = 5 * 60'000; // OFF: one cycle on show when the data is older than this
+constexpr qint64 kOffMinAgeMs = 5LL * 60'000; // OFF: one cycle on show when the data is older than this
 constexpr int kAgeTickMs = 30'000;         // re-evaluate staleness / "as of" while visible
 constexpr int kResortMinMs = 5000;         // LIVE: sorted panels re-sort at most this often
 constexpr qint64 kQuoteTtlMs = 30'000;     // the market:quote:* policy TTL
@@ -113,7 +113,7 @@ void MarketsQuoteStore::warm_start(MarketRow& r) {
             if (q.price > 0.0) {
                 r.quote = q;
                 r.has_quote = true;
-                r.quote_ms = pub;
+                r.quote_ms = services::MarketDataService::quote_fetched_ms(q, pub);
                 if (r.load != MarketRow::Load::Loading)
                     r.load = MarketRow::Load::Ok;
                 if (!q.name.trimmed().isEmpty() && q.name != r.symbol)
@@ -158,6 +158,9 @@ const MarketRow* MarketsQuoteStore::row(const QString& symbol) const {
 }
 
 markets_logic::RowState MarketsQuoteStore::row_state(const MarketRow& r) const {
+    // A saved quote stands in for one the source could not be asked for: old, whatever its session says.
+    if (r.has_quote && r.error.isEmpty() && r.quote.stale)
+        return markets_logic::RowState::Stale;
     return markets_logic::row_state(r.has_quote, !r.error.isEmpty(),
                                     markets_logic::session_from_state(r.quote.market_state), mqs_now(), r.quote_ms,
                                     interval_ms_);
@@ -306,8 +309,10 @@ void MarketsQuoteStore::on_quote(const QString& symbol, const QVariant& value) {
     qint64 pub = datahub::DataHub::instance().last_publish_ms(mqs_quote_topic(symbol));
     if (pub <= 0)
         pub = now;
+    const qint64 fetched = services::MarketDataService::quote_fetched_ms(q, pub);
     // The same publish reaches both the live and the panel owner: apply it once.
-    const bool duplicate = r.has_quote && r.quote_ms == pub && r.error.isEmpty() && r.quote.price == q.price;
+    const bool duplicate = r.has_quote && r.quote_ms == fetched && r.error.isEmpty() && r.quote.price == q.price &&
+                           r.quote.stale == q.stale;
     if (!duplicate) {
         // Flash on a price move — not on the first fill, not for a closed / extended session.
         const auto session = markets_logic::session_from_state(q.market_state);
@@ -321,7 +326,7 @@ void MarketsQuoteStore::on_quote(const QString& symbol, const QVariant& value) {
         }
         r.quote = q;
         r.has_quote = true;
-        r.quote_ms = pub;
+        r.quote_ms = fetched;
         if (!q.name.trimmed().isEmpty() && q.name != symbol)
             r.name = q.name.trimmed();
         r.cls = core::instrument::asset_class_of(symbol, q.quote_type);
@@ -734,16 +739,14 @@ MarketsQuoteStore::Coverage MarketsQuoteStore::coverage() const {
             continue;
         if (r->has_quote) {
             ++c.priced;
-            switch (markets_logic::direction_of(r->quote.change)) {
-                case 1:
-                    ++c.up;
-                    break;
-                case -1:
-                    ++c.down;
-                    break;
-                default:
-                    ++c.flat;
-                    break;
+            if (core::instrument::rise_is_gain(s, r->cls)) {
+                const int direction = markets_logic::direction_of(r->quote.change);
+                ++(direction > 0 ? c.up : direction < 0 ? c.down : c.flat);
+            }
+            if (!r->quote.source.isEmpty()) {
+                ++c.elsewhere;
+                if (!c.other_sources.contains(r->quote.source))
+                    c.other_sources << r->quote.source;
             }
             c.newest_quote_ms = std::max(c.newest_quote_ms, r->quote_ms);
             c.max_delay_min = std::max(c.max_delay_min, r->quote.exchange_delay_min);

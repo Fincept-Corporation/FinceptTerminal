@@ -62,6 +62,7 @@ inline constexpr const char* kErrorBlock = "aicError";        // QFrame: inline 
 inline constexpr const char* kPill = "aicPill";               // QPushButton: "↓ NEW" pill
 inline constexpr const char* kCard = "aicCard";               // QPushButton: start-page example card
 inline constexpr const char* kStartPage = "aicStartPage";     // start page root (BG_BASE)
+inline constexpr const char* kPreview = "aicPreview";         // QTextBrowser: the text of an attachment
 
 // ── Rhythm / metrics ─────────────────────────────────────────────────────────
 inline constexpr int kUnit = 4;

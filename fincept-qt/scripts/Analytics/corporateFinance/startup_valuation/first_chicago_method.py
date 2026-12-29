@@ -32,18 +32,18 @@ class FirstChicagoMethod:
                           discount_rate: Optional[float] = None) -> float:
         """Discount future value to present"""
 
-        rate = discount_rate or self.discount_rate
+        rate = self.discount_rate if discount_rate is None else discount_rate
         return future_value / ((1 + rate) ** years)
 
     def calculate_expected_value(self, scenarios: List[Scenario],
                                 discount_rate: Optional[float] = None) -> Dict[str, Any]:
         """Calculate probability-weighted expected value"""
 
-        rate = discount_rate or self.discount_rate
+        rate = self.discount_rate if discount_rate is None else discount_rate
 
         total_probability = sum(s.probability for s in scenarios)
         if abs(total_probability - 1.0) > 0.01:
-            raise ValueError(f"Probabilities must sum to 1.0, got {total_probability}")
+            raise ValueError(f"The probabilities of the scenarios add up to {total_probability:.0%}, not to 100%")
 
         scenario_details = []
         weighted_pv_sum = 0
@@ -69,7 +69,9 @@ class FirstChicagoMethod:
             'scenarios': scenario_details,
             'discount_rate': rate * 100,
             'expected_present_value': weighted_pv_sum,
-            'valuation': weighted_pv_sum
+            'valuation': weighted_pv_sum,
+            'notes': ["Value today of the exit values. New money raised now is part of it (post-money): deduct it for "
+                      "the value before the round."]
         }
 
     def three_scenario_valuation(self, best_case: Dict[str, Any],
@@ -215,7 +217,7 @@ def _service_argv(argv):
         s.setdefault("name", _SVC_NAMES[i] if i < len(_SVC_NAMES) else "Scenario %d" % (i + 1))
         s.setdefault("exit_year", int(p.get("years_to_exit", 5)))
         named.append(s)
-    return [argv[0], "first_chicago", json.dumps(named)]
+    return [argv[0], "first_chicago", json.dumps({"scenarios": named, "discount_rate": p.get("discount_rate")})]
 # ---- service ABI shim (MAAnalyticsService) END ----
 
 
@@ -237,6 +239,10 @@ def main():
                 raise ValueError("Scenarios required")
             raw = json.loads(sys.argv[2])
             fc = FirstChicagoMethod()
+            if isinstance(raw, dict) and isinstance(raw.get("scenarios"), list):
+                if raw.get("discount_rate") is not None:
+                    fc.discount_rate = float(raw["discount_rate"])
+                raw = raw["scenarios"]
 
             # Accept either a flat list [{name, probability, exit_year, exit_value, description}, ...]
             # or the legacy dict {best_case: {...}, base_case: {...}, worst_case: {...}}

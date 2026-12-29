@@ -9,7 +9,7 @@
 //                        through ReportInbox, one undo step                         (approval)
 //   update_block_text    replace one text-type block's text — one undo step         (approval)
 //   refresh_report_data  refresh every live-data block from the terminal's sources  (approval)
-//   export_report        write PDF / .odt / Markdown / HTML to a file                (approval)
+//   export_report        write PDF / Word / Excel / .odt / Markdown / HTML to a file (approval)
 // Write actions ask the user first through the approval dialog every other write tool uses
 // (CoreApproval), with a description of exactly what will change; a refusal changes nothing.
 // Results are capped (≈16 KB). report_id 0 / absent = the report open in the Report Builder.

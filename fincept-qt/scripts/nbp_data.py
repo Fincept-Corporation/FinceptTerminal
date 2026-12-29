@@ -188,6 +188,10 @@ class NBPWrapper:
         except Exception as e:
             return NBPError(label, str(e)).to_dict()
 
+    @staticmethod
+    def _note(table: str) -> str:
+        return "PLN per 1 unit of foreign currency" + (", bid and ask" if table.upper() == "C" else "")
+
     def _flatten_table(self, raw: Any) -> Dict[str, Any]:
         """Flatten NBP table response to list of {date, code: rate} rows."""
         if isinstance(raw, dict):
@@ -255,6 +259,7 @@ class NBPWrapper:
                 "table":     table,
                 "data":      rows,
                 "count":     len(rows),
+                "note":      self._note(table),
                 "source":    "National Bank of Poland",
                 "timestamp": int(datetime.now(timezone.utc).timestamp()),
             }
@@ -286,6 +291,7 @@ class NBPWrapper:
                 "end_date":   end_date,
                 "data":       rows,
                 "count":      len(rows),
+                "note":       self._note(table),
                 "source":     "National Bank of Poland",
                 "timestamp":  int(datetime.now(timezone.utc).timestamp()),
             }
@@ -294,6 +300,21 @@ class NBPWrapper:
             return NBPError(f"tables/{table}/{start_date}/{end_date}", str(e), sc).to_dict()
         except Exception as e:
             return NBPError(f"tables/{table}/{start_date}/{end_date}", str(e)).to_dict()
+
+    def _no_rates(self, code: str, table: str) -> Dict[str, Any]:
+        """Why NBP answered 404 for one currency: a code it does not have, or no rates in the period."""
+        known: List[str] = []
+        try:
+            for entry in self._get(f"exchangerates/tables/{table}/"):
+                known += sorted(r["code"] for r in entry.get("rates", []))
+        except (requests.exceptions.RequestException, KeyError):
+            pass  # the period is the likelier reason
+        if known and code.upper() not in known:
+            error, why = (f"The National Bank of Poland has no rate for {code.upper()} in table {table}. It has: "
+                          f"{', '.join(known)}", "bad_args")
+        else:
+            error, why = f"No data: NBP published no {code.upper()} rates in this range", "no_data"
+        return {**NBPError(f"rates/{table}/{code}", error, 404).to_dict(), "code": why}
 
     def get_currency_rate(self, code: str, start_date: Optional[str] = None,
                           end_date: Optional[str] = None,
@@ -317,8 +338,7 @@ class NBPWrapper:
                         else:
                             raw["rates"] = raw.get("rates", []) + part.get("rates", [])
                 if raw is None:
-                    return NBPError(f"rates/{table}/{code}", "No data: NBP published no rates in this range",
-                                    404).to_dict()
+                    return self._no_rates(code, table)
             elif start_date:
                 # single date
                 path = f"exchangerates/rates/{table}/{code}/{start_date}/"
@@ -334,12 +354,14 @@ class NBPWrapper:
                 "table":       table,
                 "data":        rows,
                 "count":       len(rows),
-                "note":        "Rates expressed as PLN per 1 unit of foreign currency",
+                "note":        f"PLN per 1 {code.upper()}",
                 "source":      "National Bank of Poland",
                 "timestamp":   int(datetime.now(timezone.utc).timestamp()),
             }
         except requests.exceptions.HTTPError as e:
             sc = e.response.status_code if e.response is not None else None
+            if sc == 404:
+                return self._no_rates(code, table)
             return NBPError(f"rates/{table}/{code}", str(e), sc).to_dict()
         except Exception as e:
             return NBPError(f"rates/{table}/{code}", str(e)).to_dict()
@@ -360,10 +382,11 @@ class NBPWrapper:
         """Last N observations for major currencies vs PLN."""
         try:
             today = _warsaw_today()
-            end   = today.isoformat()
-            start = (today - timedelta(days=last_n * 2)).isoformat()  # buffer for weekends
-            raw   = self._get(f"exchangerates/tables/A/{start}/{end}/")
-            rows  = self._flatten_table(raw)
+            start = today - timedelta(days=last_n * 2 + 7)  # buffer for weekends and holidays
+            raw: List[Any] = []
+            for s, e in _windows(start.isoformat(), today.isoformat(), 93):
+                raw += self._get_or_none(f"exchangerates/tables/A/{s}/{e}/") or []
+            rows  = self._flatten_table(raw)[-last_n:]
             # Filter to major currencies only
             filtered = []
             for row in rows:
@@ -375,7 +398,7 @@ class NBPWrapper:
             return {
                 "success":    True,
                 "currencies": MAJOR_CURRENCIES,
-                "data":       filtered[-last_n:],
+                "data":       filtered,
                 "count":      len(filtered),
                 "note":       "PLN per 1 unit of foreign currency",
                 "source":     "National Bank of Poland",
@@ -413,6 +436,10 @@ class NBPWrapper:
                         latest[f"{row['currency']}_bid"] = row.get("bid")
                         latest[f"{row['currency']}_ask"] = row.get("ask")
             results[name] = {"success": r.get("success"), "count": r.get("count"), "latest": latest}
+            if not r.get("success"):
+                results[name]["error"] = r.get("error")
+        if not any(part["success"] for part in results.values()):
+            return NBPError("overview", str(results["table_a_today"]["error"])).to_dict()
         return {
             "success":   True,
             "data":      results,

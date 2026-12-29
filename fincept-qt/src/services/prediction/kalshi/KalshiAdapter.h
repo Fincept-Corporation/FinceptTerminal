@@ -46,6 +46,7 @@ class KalshiAdapter : public fincept::services::prediction::PredictionExchangeAd
     void fetch_order_book(const QString& asset_id) override;
     void fetch_price_history(const QString& asset_id, const QString& interval, int fidelity) override;
     void fetch_recent_trades(const fincept::services::prediction::MarketKey& key, int limit) override;
+    void fetch_trading_fee(const fincept::services::prediction::PredictionMarket& market) override;
 
     // WebSocket
     void subscribe_market(const QStringList& asset_ids) override;
@@ -59,7 +60,6 @@ class KalshiAdapter : public fincept::services::prediction::PredictionExchangeAd
     void fetch_positions() override;
     void fetch_open_orders() override;
     void fetch_user_activity(int limit) override;
-    void place_order(const fincept::services::prediction::OrderRequest& req) override;
     void cancel_order(const QString& order_id) override;
     void cancel_all_for_market(const fincept::services::prediction::MarketKey& key, const QString& asset_id) override;
 
@@ -94,15 +94,12 @@ class KalshiAdapter : public fincept::services::prediction::PredictionExchangeAd
 
     // ── Kalshi-specific trading (pass through to Python bridge) ─────────
 
-    /// POST /portfolio/orders/{order_id}/amend.
-    /// price_cents 1-99. `side` is the resting side ("yes" or "no") — the
-    /// caller passes the order's current side so we target the right price
-    /// field.
-    void amend_order(const QString& order_id, const QString& side, int price_cents,
-                     const QString& client_order_id = QString());
+    /// A new limit price for a resting order: price_cents 1-99, of `side` ("yes" or "no").
+    /// Result arrives on order_amended.
+    void amend_order(const QString& order_id, const QString& side, int price_cents);
     /// GET /portfolio/orders/{order_id}. Result arrives on single_order_ready.
     void fetch_order(const QString& order_id);
-    /// DELETE /portfolio/orders/batched. Result arrives on orders_batch_cancelled.
+    /// Cancels many orders in one request. Result arrives on orders_batch_cancelled.
     void cancel_orders_batch(const QStringList& order_ids);
 
     // ── Kalshi-specific account history (signed, Python bridge) ─────────
@@ -143,7 +140,8 @@ class KalshiAdapter : public fincept::services::prediction::PredictionExchangeAd
                                  const QString& next_cursor);
 
     void order_amended(const QString& order_id, bool ok, const QString& error);
-    void single_order_ready(const QJsonObject& order);
+    void single_order_ready(const fincept::services::prediction::OpenOrder& order);
+    /// `order_ids` are the cancelled ones; `ok` = none was left out, else `error` says how many and why.
     void orders_batch_cancelled(const QStringList& order_ids, bool ok, const QString& error);
 
     /// One page of account history. `kind` is history_settlements() /
@@ -153,16 +151,26 @@ class KalshiAdapter : public fincept::services::prediction::PredictionExchangeAd
     void account_history_ready(const QString& kind, const QVariantList& rows, const QString& request_cursor,
                                const QString& next_cursor);
 
+  protected:
+    void send_order(const fincept::services::prediction::OrderRequest& req) override;
+    void find_order(const fincept::services::prediction::PendingOrder& order,
+                    std::function<void(const fincept::services::prediction::OrderLookup&)> done) override;
+    QString new_client_order_id(const fincept::services::prediction::OrderRequest& req) const override;
+    QString account_key() const override;
+
   private:
     void run_history(const QString& kind, const QString& command, const QString& cursor, int limit);
     void wire();
     void stub_unsupported(const QString& ctx);
 
+    /// A failed command: what to tell the user, the bridge's reply (may be empty), and for place_order
+    /// whether the order had left.
+    using FailureHandler = std::function<void(const QString& message, const QJsonObject& reply, bool sending)>;
     /// Run a command against prediction_kalshi.py with the stored creds
     /// merged into `extra`. Invokes `on_ok` with the parsed JSON on
-    /// success; emits error_occurred() on failure.
+    /// success, `on_fail` on failure (without one, error_occurred() is emitted).
     void run_py(const QString& command, const QJsonObject& extra, std::function<void(const QJsonObject&)> on_ok,
-                const QString& ctx);
+                const QString& ctx, FailureHandler on_fail = {});
     QJsonObject creds_to_json() const;
 
     /// Kalshi asset IDs look like "TICKER:yes" / "TICKER:no". Split into
@@ -194,6 +202,15 @@ class KalshiAdapter : public fincept::services::prediction::PredictionExchangeAd
 
     // Market ticker → open_time (unix seconds). Start of the ALL chart range.
     QHash<QString, qint64> open_ts_by_market_;
+
+    // Order id → market ticker, of every order listed or placed. A cancel has to name the
+    // market: without it Kalshi may look for the order on another matching engine.
+    QHash<QString, QString> ticker_by_order_;
+
+    // The market whose fee was asked for last: its event is read first (it may have its own fees),
+    // then, if it has none, its series.
+    fincept::services::prediction::PredictionMarket fee_market_;
+    QString fee_series_;
 
     // Cached /series/{ticker} responses. Keyed by series ticker. Populated
     // via fetch_series_detail; repeat fetches hit the cache.

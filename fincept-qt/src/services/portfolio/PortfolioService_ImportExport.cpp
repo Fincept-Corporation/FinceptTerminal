@@ -1,35 +1,28 @@
 // src/services/portfolio/PortfolioService_ImportExport.cpp
 //
-// CSV / JSON export and JSON import (with the various ImportMode resolutions).
+// CSV / JSON export, JSON import (with the various ImportMode resolutions) and the import of
+// a list of holdings. What an import adds to a ledger that has rows already is decided in
+// PortfolioLedgerRules.h.
 //
 // Part of the partial-class split of PortfolioService.cpp.
 
 #include "core/logging/Logger.h"
 #include "core/market/InstrumentCurrency.h"
-#include "python/PythonRunner.h"
 #include "services/portfolio/PortfolioService.h"
-#include "services/sectors/SectorResolver.h"
+#include "services/portfolio/PortfolioValuation.h"
 #include "storage/repositories/PortfolioRepository.h"
-#include "storage/repositories/SettingsRepository.h"
-#include "trading/AccountManager.h"
-#include "trading/BrokerInterface.h"
-#include "trading/BrokerRegistry.h"
 #include "ui/formatting/NumberFormat.h"
 
 #include <QDate>
 #include <QDateTime>
-#include <QDir>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QMutexLocker>
-#include <QStandardPaths>
-#include <QtConcurrent>
+#include <QUuid>
 
 #include <algorithm>
 #include <cmath>
-#include <numeric>
 #include <optional>
 
 namespace fincept::services {
@@ -68,15 +61,24 @@ void PortfolioService::export_csv(const QString& portfolio_id, const QString& fi
     out << "# Exported: " << QDateTime::currentDateTimeUtc().toString(Qt::ISODate) << "\n\n";
 
     // Holdings section. AvgBuyPrice / CostBasis are in the instrument's quoted
-    // currency (Currency, minor units kept: "GBp"), not the base currency.
+    // currency (Currency, minor units kept: "GBp"), not the base currency; for one
+    // that was paid for in another currency, in that one.
     out << "## HOLDINGS\n";
     out << "Symbol,Quantity,AvgBuyPrice,CostBasis,Currency\n";
+    const portfolio::LedgerResult ledger = replay_ledger(portfolio_id);
     for (const auto& a : assets_r.value()) {
         QString qccy = core::market::currency_for_symbol(a.symbol, a.exchange);
         if (qccy.isEmpty())
             qccy = p.currency;
-        out << a.symbol << "," << num(a.quantity) << "," << num(a.avg_buy_price) << ","
-            << num(a.quantity * a.avg_buy_price) << "," << qccy << "\n";
+        double average = a.avg_buy_price;
+        const portfolio::LedgerPosition bought = ledger.positions.value(a.symbol.toUpper());
+        if (!bought.mixed_currency && bought.quantity > 0 && portfolio::same_amount(bought.quantity, a.quantity) &&
+            bought.currency != core::market::major_currency(qccy)) {
+            average = bought.cost_local / bought.quantity;
+            qccy = bought.currency;
+        }
+        out << a.symbol << "," << num(a.quantity) << "," << num(average) << "," << num(a.quantity * average) << ","
+            << qccy << "\n";
     }
 
     // Transactions section
@@ -110,7 +112,9 @@ void PortfolioService::export_json(const QString& portfolio_id, const QString& f
 
     auto& p = portfolio_r.value();
     QJsonObject root;
-    root["format_version"] = "1.1"; // 1.1: fees / taxes / currency / fx_rate / lot_id per row, cash row types
+    // 1.1: fees / taxes / currency / fx_rate / lot_id per row, cash row types. 1.2: the row's id, so
+    // that importing it again finds the row, and in_kind. Rows are listed newest first.
+    root["format_version"] = "1.2";
     root["portfolio_name"] = p.name;
     root["owner"] = p.owner;
     root["currency"] = p.currency;
@@ -118,8 +122,12 @@ void PortfolioService::export_json(const QString& portfolio_id, const QString& f
 
     QJsonArray txn_arr;
     if (txns_r.is_ok()) {
+        const QStringList in_kind = history_state(portfolio_id).in_kind;
         for (const auto& t : txns_r.value()) {
             QJsonObject obj;
+            obj["id"] = t.id;
+            if (in_kind.contains(t.id))
+                obj["in_kind"] = true;
             obj["date"] = t.transaction_date;
             obj["symbol"] = t.symbol;
             obj["type"] = t.transaction_type;
@@ -156,20 +164,6 @@ void PortfolioService::export_json(const QString& portfolio_id, const QString& f
 }
 
 namespace portfolio_import_detail {
-
-struct ImportRow {
-    QString date; // YYYY-MM-DD
-    QString symbol;
-    QString type; // any portfolio::txn type
-    double quantity = 0;
-    double price = 0;
-    QString notes;
-    QString sector;
-    double fees = 0;
-    double taxes = 0;
-    QString currency;
-    double fx_rate = 0;
-};
 
 /// First present key among @p keys, as a JSON value.
 QJsonValue first_of(const QJsonObject& o, std::initializer_list<const char*> keys) {
@@ -213,28 +207,192 @@ QString describe(const QJsonValue& v) {
     return QStringLiteral("null");
 }
 
+/// Whether the trades of `symbol` in `rows` (oldest first), on top of `held` units, never sell
+/// more than there are.
+bool covered_from(const QVector<portfolio::Transaction>& rows, const QString& symbol, double held) {
+    for (const auto& t : rows) {
+        if (t.symbol != symbol)
+            continue;
+        if (t.transaction_type == portfolio::txn::kBuy)
+            held += t.quantity;
+        else if (t.transaction_type == portfolio::txn::kSplit)
+            held *= t.quantity;
+        else if (t.transaction_type == portfolio::txn::kSell)
+            held -= t.quantity;
+        if (held < -1e-9 * std::max(1.0, t.quantity))
+            return false;
+    }
+    return true;
+}
+
+QString amount_text(double v) {
+    return QString::number(v, 'g', 12);
+}
+
 } // namespace portfolio_import_detail
 
-void PortfolioService::import_json(const QString& file_path, portfolio::ImportMode mode,
-                                   const QString& merge_target_id) {
-    namespace pimp = portfolio_import_detail;
-    QFile file(file_path);
-    if (!file.open(QIODevice::ReadOnly)) {
-        emit import_complete({"", "", 0, {tr("Cannot open file: %1").arg(file_path)}, {}});
-        return;
+namespace pimp = portfolio_import_detail;
+
+PortfolioService::LedgerBatch PortfolioService::holdings_batch(const QString& portfolio_id,
+                                                               const QVector<portfolio::Transaction>& listed,
+                                                               const QVector<portfolio::PortfolioAsset>& assets,
+                                                               const QVector<portfolio::Transaction>& ledger,
+                                                               portfolio::HoldingsSource source,
+                                                               portfolio::HoldingsImport& out) {
+    using Kind = portfolio::HoldingFinding::Kind;
+    LedgerBatch batch;
+    const portfolio::HoldingsPlan plan = portfolio::plan_holdings(listed, assets, ledger, source);
+    for (const auto& f : plan.findings) {
+        const QString held = pimp::amount_text(f.held), stated = pimp::amount_text(f.stated);
+        switch (f.kind) {
+            case Kind::AlreadyHeld:
+                out.overlap << tr("%1: %2 held here, %3 in the list").arg(f.symbol, held, stated);
+                break;
+            case Kind::Fewer:
+                out.notes
+                    << tr("%1 was not changed: the list shows %2, this portfolio %3. Record the sale with its date "
+                          "and price.")
+                           .arg(f.symbol, stated, held);
+                break;
+            case Kind::Split:
+                out.notes
+                    << tr("%1 was not changed: the list shows %2 at the same total cost, this portfolio %3. That "
+                          "looks like a split or a bonus issue with %4 new units for each old one: record it as a "
+                          "split.")
+                           .arg(f.symbol, stated, held, QString::number(f.stated / f.held, 'g', 6));
+                break;
+            case Kind::Unclear:
+                out.notes
+                    << tr("%1 was not changed: the list shows %2, this portfolio %3, and the average prices do not "
+                          "tell what was paid for the difference. Record the trades themselves.")
+                           .arg(f.symbol, stated, held);
+                break;
+        }
     }
+    if (!out.overlap.isEmpty())
+        return batch;
+    out.unchanged = plan.unchanged;
+    const QString today = QDate::currentDate().toString(Qt::ISODate);
+    QSet<QString> added;
+    for (const auto& b : plan.buys) {
+        portfolio::Transaction t = b.row;
+        t.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        t.portfolio_id = portfolio_id;
+        if (t.transaction_date.isEmpty()) {
+            t.transaction_date = today;
+            batch.in_kind << t.id;
+            if (t.notes.isEmpty())
+                t.notes = tr("From a list of holdings: the purchase date is not known");
+        }
+        if (b.derived) {
+            ++out.increased;
+            out.notes
+                << tr("%1: %2 more were recorded as bought at %3, worked out from the two average prices. Correct "
+                      "the price and the date if you know the trade.")
+                       .arg(t.symbol, pimp::amount_text(t.quantity), QString::number(t.price, 'g', 8));
+        } else {
+            added.insert(t.symbol);
+        }
+        batch.rows.append(t);
+    }
+    out.added = static_cast<int>(added.size());
+    if (!batch.in_kind.isEmpty())
+        out.notes << tr(
+            "The list does not say when %n position(s) were bought. They are recorded as of today, so holding "
+            "periods and returns count from today until you enter the real dates.",
+            "", static_cast<int>(batch.in_kind.size()));
+    portfolio::stamp_entry_order(batch.rows, portfolio::history_stamp(QDateTime::currentDateTimeUtc()));
+    return batch;
+}
+
+portfolio::HoldingsImport PortfolioService::import_holdings(const QString& portfolio_id,
+                                                            const QVector<portfolio::HoldingRow>& rows,
+                                                            portfolio::HoldingsSource source) {
+    portfolio::HoldingsImport out;
+    auto& repo = PortfolioRepository::instance();
+    const auto assets = repo.get_assets(portfolio_id);
+    const auto ledger = repo.get_transactions(portfolio_id, /*limit=*/1000000);
+    if (assets.is_err() || ledger.is_err()) {
+        out.details = QString::fromStdString(assets.is_err() ? assets.error() : ledger.error());
+        out.error = storage_failure_text(tr("The holdings could not be recorded."), out.details);
+        return out;
+    }
+    QVector<portfolio::Transaction> listed;
+    QHash<QString, AssetHint> hints;
+    for (const auto& r : rows) {
+        portfolio::Transaction t;
+        t.symbol = r.symbol.trimmed().toUpper();
+        if (t.symbol.isEmpty())
+            continue;
+        if (!std::isfinite(r.quantity) || r.quantity <= 0 || !std::isfinite(r.avg_price) || r.avg_price <= 0) {
+            out.notes << tr("%1 was left out: the list has no quantity or no average price for it.").arg(t.symbol);
+            continue;
+        }
+        const QDate d = QDate::fromString(r.date.trimmed().left(10), Qt::ISODate);
+        t.transaction_type = portfolio::txn::kBuy;
+        t.quantity = r.quantity;
+        t.price = r.avg_price;
+        t.transaction_date = d.isValid() && d <= QDate::currentDate() ? d.toString(Qt::ISODate) : QString();
+        t.currency = r.currency.trimmed();
+        listed.append(t);
+        if (!r.broker_symbol.isEmpty())
+            hints.insert(t.symbol, AssetHint{r.broker_symbol, r.exchange, {}});
+    }
+    LedgerBatch batch = holdings_batch(portfolio_id, listed, assets.value(), ledger.value(), source, out);
+    if (!out.overlap.isEmpty())
+        return out;
+    batch.hints = hints;
+    const auto stored = repo.atomically([&]() -> Result<void> {
+        auto r = store_rows(portfolio_id, batch, ledger.value());
+        // Positions that were as listed may still lack the broker's own ticker, which its quotes need.
+        for (const auto& a : assets.value()) {
+            const AssetHint hint = hints.value(a.symbol);
+            if (r.is_ok() && a.broker_symbol.isEmpty() && !hint.broker_symbol.isEmpty())
+                r = repo.set_asset_broker(portfolio_id, a.symbol, hint.broker_symbol, hint.exchange);
+        }
+        return r;
+    });
+    if (stored.is_err()) {
+        out = {};
+        out.details = QString::fromStdString(stored.error());
+        out.error = storage_failure_text(tr("The holdings could not be recorded."), out.details);
+        return out;
+    }
+    LOG_INFO("PortfolioSvc", QString("Holdings list into %1: %2 new, %3 increased, %4 unchanged, %5 note(s)")
+                                 .arg(portfolio_id)
+                                 .arg(out.added)
+                                 .arg(out.increased)
+                                 .arg(out.unchanged)
+                                 .arg(out.notes.size()));
+    if (!batch.rows.isEmpty()) {
+        rows_stored(portfolio_id, batch);
+        if (const QString note = cash_shortfall_note(portfolio_id); !note.isEmpty())
+            out.notes << note;
+        emit asset_added(portfolio_id);
+        emit ledger_changed(portfolio_id);
+    }
+    return out;
+}
+
+void PortfolioService::import_json(const QString& file_path, portfolio::ImportMode mode, const QString& merge_target_id,
+                                   portfolio::HoldingsSource source) {
+    auto refuse = [this](const QString& name, const QStringList& errors, const QString& details = {}) {
+        portfolio::ImportResult r;
+        r.portfolio_name = name;
+        r.errors = errors;
+        r.details = details;
+        emit import_complete(r);
+    };
+    QFile file(file_path);
+    if (!file.open(QIODevice::ReadOnly))
+        return refuse({}, {tr("Cannot open file: %1").arg(file_path)});
     QJsonParseError parse_err;
     const auto doc = QJsonDocument::fromJson(file.readAll(), &parse_err);
     file.close();
-    if (doc.isNull()) {
-        emit import_complete(
-            {"", "", 0, {tr("Not valid JSON: %1 (at byte %2)").arg(parse_err.errorString()).arg(parse_err.offset)}, {}});
-        return;
-    }
-    if (!doc.isObject()) {
-        emit import_complete({"", "", 0, {tr("The file must contain a JSON object at the top level, not an array.")}, {}});
-        return;
-    }
+    if (doc.isNull())
+        return refuse({}, {tr("Not valid JSON: %1 (at byte %2)").arg(parse_err.errorString()).arg(parse_err.offset)});
+    if (!doc.isObject())
+        return refuse({}, {tr("The file must contain a JSON object at the top level, not an array.")});
     const auto root = doc.object();
 
     // ── Shape detection ─────────────────────────────────────────────────────
@@ -242,10 +400,11 @@ void PortfolioService::import_json(const QString& file_path, portfolio::ImportMo
     //   export   : {"portfolio_name", "currency", "transactions": [{date,symbol,type,quantity,price,notes?}]}
     //   holdings : {"name", "currency", "holdings": [{symbol, quantity, avg_cost, date?, sector?}]}
     // Keys are interchangeable (portfolio_name|name; quantity|qty|shares;
-    // price|avg_cost|avg_buy_price|cost). Each holding becomes a BUY.
+    // price|avg_cost|avg_buy_price|cost). Each holding the portfolio does not have becomes a BUY.
+    const bool merge = mode == portfolio::ImportMode::Merge;
     QStringList problems;
     const QString name = pimp::first_of(root, {"portfolio_name", "name"}).toString().trimmed();
-    if (mode == portfolio::ImportMode::New && name.isEmpty())
+    if (!merge && name.isEmpty())
         problems << tr("'portfolio_name' (or 'name') is missing or empty.");
     const QString owner = root.value("owner").toString();
     // A file that names no currency creates the portfolio in the user's display currency (what
@@ -279,8 +438,8 @@ void PortfolioService::import_json(const QString& file_path, portfolio::ImportMo
 
     // ── Row validation (nothing is written until the whole file passes) ─────
     const QDate today = QDate::currentDate();
-    QVector<pimp::ImportRow> rows;
-    QStringList skipped;
+    QVector<portfolio::Transaction> rows;
+    QStringList in_kind; // the file's ids of rows that stand for a position taken over
     rows.reserve(rows_json.size());
     for (int i = 0; i < rows_json.size(); ++i) {
         const QJsonValue rv = rows_json.at(i);
@@ -289,43 +448,43 @@ void PortfolioService::import_json(const QString& file_path, portfolio::ImportMo
             continue;
         }
         const auto o = rv.toObject();
-        pimp::ImportRow row;
+        portfolio::Transaction row;
         row.symbol = o.value("symbol").toString().trimmed().toUpper();
         const QString where = QStringLiteral("%1[%2]%3")
                                   .arg(arr_name)
                                   .arg(i)
                                   .arg(row.symbol.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(row.symbol));
 
-        row.type = has_txns ? o.value("type").toString().trimmed().toUpper() : QStringLiteral("BUY");
-        if (!portfolio::txn::is_valid_type(row.type)) {
+        row.transaction_type = has_txns ? o.value("type").toString().trimmed().toUpper() : portfolio::txn::kBuy;
+        const bool split_row = row.transaction_type == portfolio::txn::kSplit;
+        if (!portfolio::txn::is_valid_type(row.transaction_type)) {
             problems << tr("%1: 'type' must be one of %2 (got %3).")
                             .arg(where, portfolio::txn::all_types().join(QStringLiteral(", ")),
                                  pimp::describe(o.value("type")));
             continue;
         }
-        const bool cash_row = portfolio::txn::is_cash_only(row.type);
+        const bool cash_row = portfolio::txn::is_cash_only(row.transaction_type);
         if (row.symbol.isEmpty() && !cash_row)
             problems << tr("%1: 'symbol' is missing.").arg(where);
 
         // Cash rows carry an amount; SPLIT a factor (new units per old unit).
-        const QJsonValue qv = cash_row ? pimp::first_of(o, {"amount", "quantity", "total_value", "value"})
-                                       : row.type == QLatin1String("SPLIT")
-                                             ? pimp::first_of(o, {"ratio", "factor", "split_ratio", "quantity"})
-                                             : pimp::first_of(o, {"quantity", "qty", "shares", "units"});
+        const QJsonValue qv = cash_row    ? pimp::first_of(o, {"amount", "quantity", "total_value", "value"})
+                              : split_row ? pimp::first_of(o, {"ratio", "factor", "split_ratio", "quantity"})
+                                          : pimp::first_of(o, {"quantity", "qty", "shares", "units"});
         const auto qty = pimp::to_number(qv);
         if (!qty || *qty <= 0)
             problems << tr("%1: %2 must be a number > 0 (got %3).")
                             .arg(where,
-                                 cash_row ? QStringLiteral("amount")
-                                          : (row.type == QLatin1String("SPLIT") ? QStringLiteral("ratio")
-                                                                                 : QStringLiteral("quantity")),
+                                 cash_row    ? QStringLiteral("amount")
+                                 : split_row ? QStringLiteral("ratio")
+                                             : QStringLiteral("quantity"),
                                  pimp::describe(qv));
         else
             row.quantity = *qty;
 
         if (cash_row) {
             row.price = 1.0;
-        } else if (row.type == QLatin1String("SPLIT")) {
+        } else if (split_row) {
             row.price = 0.0;
         } else {
             const QJsonValue pv = has_txns ? pimp::first_of(o, {"price", "amount_per_share"})
@@ -352,13 +511,16 @@ void PortfolioService::import_json(const QString& file_path, portfolio::ImportMo
                 *target = *n;
         }
         row.currency = o.value("currency").toString().trimmed();
+        if (!row.currency.isEmpty() &&
+            (core::market::major_currency(row.currency).size() != 3 ||
+             !std::all_of(row.currency.begin(), row.currency.end(), [](QChar c) { return c.isLetter(); })))
+            problems << tr("%1: '%2' is not a currency code.").arg(where, row.currency.left(20));
 
         const QJsonValue dv = pimp::first_of(o, {"date", "purchase_date", "first_purchase_date", "trade_date"});
         if (dv.isUndefined() || dv.toString().trimmed().isEmpty()) {
             if (has_txns)
                 problems << tr("%1: 'date' (YYYY-MM-DD) is missing.").arg(where);
-            else
-                row.date = today.toString(Qt::ISODate); // undated holding: treated as bought today
+            // A holding without a date stays without one: see holdings_batch().
         } else {
             const QDate d = QDate::fromString(dv.toString().trimmed().left(10), Qt::ISODate);
             if (!d.isValid())
@@ -366,66 +528,133 @@ void PortfolioService::import_json(const QString& file_path, portfolio::ImportMo
             else if (d > today)
                 problems << tr("%1: date %2 is in the future.").arg(where, d.toString(Qt::ISODate));
             else
-                row.date = d.toString(Qt::ISODate);
+                row.transaction_date = d.toString(Qt::ISODate);
         }
         row.notes = o.value("notes").toString();
-        row.sector = o.value("sector").toString().trimmed();
-        if (!row.symbol.isEmpty() && !row.sector.isEmpty() && !sector_hints.contains(row.symbol))
-            sector_hints.insert(row.symbol, row.sector);
+        row.id = o.value("id").toString().trimmed();
+        row.lot_id = o.value("lot_id").toString().trimmed();
+        if (o.value("in_kind").toBool() && !row.id.isEmpty())
+            in_kind << row.id;
+        const QString sector = o.value("sector").toString().trimmed();
+        if (!row.symbol.isEmpty() && !sector.isEmpty() && !sector_hints.contains(row.symbol))
+            sector_hints.insert(row.symbol, sector);
         rows.append(row);
     }
 
+    // ── The portfolio it goes into ──────────────────────────────────────────
     auto& repo = PortfolioRepository::instance();
-    QString target_id;
-    if (mode == portfolio::ImportMode::Merge) {
-        target_id = merge_target_id;
-        if (target_id.isEmpty())
-            problems << tr("No portfolio selected to merge into.");
+    const QString target_id = merge ? merge_target_id : QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QString base = currency;
+    QVector<portfolio::Transaction> ledger;
+    QVector<portfolio::PortfolioAsset> assets;
+    if (merge && target_id.isEmpty()) {
+        problems << tr("No portfolio selected to merge into.");
+    } else if (merge) {
+        const auto port = repo.get_portfolio(target_id);
+        const auto assets_r = repo.get_assets(target_id);
+        const auto ledger_r = repo.get_transactions(target_id, /*limit=*/1000000);
+        if (port.is_err() || assets_r.is_err() || ledger_r.is_err()) {
+            const QString raw = QString::fromStdString(port.is_err()       ? port.error()
+                                                       : assets_r.is_err() ? assets_r.error()
+                                                                           : ledger_r.error());
+            LOG_ERROR("PortfolioSvc", "Import: the portfolio could not be read: " + raw);
+            return refuse(name, {storage_failure_text(tr("The portfolio to merge into could not be read."), raw)}, raw);
+        }
+        base = portfolio::base_currency_of(port.value());
+        assets = assets_r.value();
+        ledger = ledger_r.value();
     }
 
-    // Chronological replay: exports are newest-first, and replaying a SELL
-    // before the BUY that funded it would reject it. Ties: BUY first.
-    // A SPLIT is effective at the open of its date; a deposit funds that day's buys.
-    std::stable_sort(rows.begin(), rows.end(), [](const pimp::ImportRow& a, const pimp::ImportRow& b) {
-        if (a.date != b.date)
-            return a.date < b.date;
-        auto rank = [](const QString& t) {
-            if (t == QLatin1String("SPLIT"))
-                return 0;
-            if (t == QLatin1String("DEPOSIT"))
-                return 1;
-            return t == QLatin1String("BUY") ? 2 : 3;
+    // ── What the file adds to it ────────────────────────────────────────────
+    LedgerBatch batch;
+    int already_there = 0;
+    QStringList notes;
+    // The file's own base currency: what its cash rows are in, and what its FX rates convert into.
+    const QString file_base = currency_json.isUndefined() ? base : currency;
+    if (problems.isEmpty() && file_base != base) {
+        bool rates = false;
+        for (auto& r : rows) {
+            if (r.currency.isEmpty() && portfolio::txn::is_cash_only(r.transaction_type))
+                r.currency = file_base;
+            rates = rates || r.fx_rate > 0;
+            r.fx_rate = 0;
+        }
+        if (rates)
+            notes
+                << tr("The exchange rates in the file convert into %1, this portfolio is in %2: the daily rates of the "
+                      "trade dates are used instead.")
+                       .arg(file_base, base);
+    }
+    if (problems.isEmpty() && !has_txns) {
+        portfolio::HoldingsImport holdings;
+        batch = holdings_batch(target_id, rows, assets, ledger, source, holdings);
+        if (!holdings.overlap.isEmpty()) {
+            portfolio::ImportResult r;
+            r.portfolio_id = target_id;
+            r.portfolio_name = name;
+            r.overlap = holdings.overlap;
+            emit import_complete(r);
+            return;
+        }
+        already_there = holdings.unchanged;
+        notes << holdings.notes;
+    } else if (problems.isEmpty()) {
+        // Oldest first, rows of one day as they were entered: exports list the newest first, also
+        // where all rows are of one day and the dates do not show it.
+        const QDate first = portfolio::ledger_row_date(rows.first()), last = portfolio::ledger_row_date(rows.last());
+        if (first > last || (first == last && root.contains("format_version")))
+            std::reverse(rows.begin(), rows.end());
+        std::stable_sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+            return portfolio::ledger_row_date(a) < portfolio::ledger_row_date(b);
+        });
+
+        portfolio::ImportPlan plan = portfolio::plan_import(rows, ledger, target_id, base);
+        const QString stamp = portfolio::history_stamp(QDateTime::currentDateTimeUtc());
+        const auto uncovered = portfolio::order_for_ledger(plan.add, ledger, stamp);
+        const auto held_now = portfolio::replay_ledger(ledger, {}).positions;
+        QHash<QString, double> stored;
+        for (const auto& a : assets)
+            stored[a.symbol] += a.quantity;
+        // Positions that are not in the ledger with all of their units: it cannot tell what was
+        // held on a date, only today's quantity can.
+        auto outside_ledger = [&](const QString& symbol) {
+            const double in_ledger = held_now.value(symbol).quantity, held = stored.value(symbol);
+            return std::abs(in_ledger - held) > 1e-6 * std::max({1e-3, in_ledger, held});
         };
-        return rank(a.type) < rank(b.type);
-    });
-
-    // Simulate the positions so an over-sell is caught before anything is written.
-    if (problems.isEmpty()) {
-        QHash<QString, double> held;
-        if (!target_id.isEmpty()) {
-            if (auto assets = repo.get_assets(target_id); assets.is_ok())
-                for (const auto& a : assets.value())
-                    held[a.symbol] = a.quantity;
+        for (const auto& s : uncovered)
+            if (!outside_ledger(s.symbol) || !pimp::covered_from(plan.add, s.symbol, stored.value(s.symbol)))
+                problems << tr("SELL %1 %2 on %3 exceeds the %4 held at that date.")
+                                .arg(pimp::amount_text(s.quantity), s.symbol, s.date.toString(Qt::ISODate),
+                                     pimp::amount_text(s.held));
+        for (const auto& t : std::as_const(plan.add)) {
+            if (t.transaction_type != portfolio::txn::kSplit || outside_ledger(t.symbol))
+                continue;
+            const QDate d = portfolio::ledger_row_date(t);
+            const double here = portfolio::quantity_held_before(ledger, t.symbol, d);
+            if (here > 0)
+                notes << tr("The split of %1 on %2 also applies to the %3 units this portfolio held then: they become "
+                            "%4. "
+                            "Delete it if they already were in new units.")
+                             .arg(t.symbol, d.toString(Qt::ISODate), pimp::amount_text(here),
+                                  pimp::amount_text(here * t.quantity));
+            else if (!(portfolio::quantity_held_before(plan.add + ledger, t.symbol, d) > 0))
+                problems << tr("SPLIT %1 on %2: nothing held at that date.").arg(t.symbol, d.toString(Qt::ISODate));
         }
-        for (const auto& r : rows) {
-            if (r.type == QLatin1String("BUY")) {
-                held[r.symbol] += r.quantity;
-            } else if (r.type == QLatin1String("SPLIT")) {
-                if (held.value(r.symbol, 0.0) <= 0)
-                    problems << tr("SPLIT %1 on %2: nothing held at that date.").arg(r.symbol, r.date);
-                else
-                    held[r.symbol] *= r.quantity;
-            } else if (r.type == QLatin1String("SELL")) {
-                const double h = held.value(r.symbol, 0.0);
-                if (r.quantity > h + std::max(1e-9, h * 1e-9))
-                    problems << tr("SELL %1 %2 on %3 exceeds the %4 held at that date.")
-                                    .arg(QString::number(r.quantity, 'g', 12), r.symbol, r.date,
-                                         QString::number(h, 'g', 12));
-                else
-                    held[r.symbol] = std::max(0.0, h - r.quantity);
-            }
-        }
+        already_there = plan.already_there;
+        if (plan.edited > 0)
+            notes << tr("%n row(s) of the file read differently in the portfolio: the portfolio's version was kept.",
+                        "", plan.edited);
+        if (plan.lost_lots > 0)
+            notes << tr("%n sale(s) name a purchase that is neither in the file nor in the portfolio: they are matched "
+                        "first in, first out.",
+                        "", plan.lost_lots);
+        for (const QString& id : std::as_const(in_kind))
+            if (const QString own = plan.ids.value(id); !own.isEmpty())
+                batch.in_kind << own;
+        batch.rows = plan.add;
     }
+    for (auto it = sector_hints.constBegin(); it != sector_hints.constEnd(); ++it)
+        batch.hints.insert(it.key(), AssetHint{{}, {}, it.value()});
 
     if (!problems.isEmpty()) {
         constexpr int kMaxShown = 15;
@@ -435,125 +664,47 @@ void PortfolioService::import_json(const QString& file_path, portfolio::ImportMo
         shown.prepend(tr("Nothing was imported — %n problem(s) found:", "", static_cast<int>(problems.size())));
         LOG_ERROR("PortfolioSvc",
                   QString("Import rejected: %1 problem(s), first: %2").arg(problems.size()).arg(problems.first()));
-        emit import_complete({"", name, 0, shown, {}});
-        return;
+        return refuse(name, shown);
     }
 
-    if (mode == portfolio::ImportMode::New) {
-        auto r = repo.create_portfolio(name, owner, currency);
-        if (r.is_err()) {
-            const QString raw = QString::fromStdString(r.error());
-            LOG_ERROR("PortfolioSvc", "Import: create_portfolio failed: " + raw);
-            emit import_complete(
-                {"", name, 0, {storage_failure_text(tr("Could not create the portfolio \"%1\".").arg(name), raw)}, raw});
-            return;
+    // ── Store it, all or nothing ────────────────────────────────────────────
+    if (!merge || !batch.rows.isEmpty()) {
+        const auto stored = repo.atomically([&]() -> Result<void> {
+            if (!merge) {
+                auto created = repo.create_portfolio(name, owner, currency, {}, {}, target_id);
+                if (created.is_err())
+                    return Result<void>::err(created.error());
+            }
+            return store_rows(target_id, batch, ledger);
+        });
+        if (stored.is_err()) {
+            const QString raw = QString::fromStdString(stored.error());
+            const QString action =
+                merge ? tr("The file could not be imported.") : tr("Could not create the portfolio \"%1\".").arg(name);
+            LOG_ERROR("PortfolioSvc", "Import failed: " + raw);
+            return refuse(name, {storage_failure_text(action, raw)}, raw);
         }
-        target_id = r.value();
+        rows_stored(target_id, batch); // also has the NAV history rebuilt, so the realised figures have data
+        if (const QString note = cash_shortfall_note(target_id); !note.isEmpty())
+            notes << note;
+        load_portfolios();
     }
 
-    int replayed = 0;
-    QStringList errors = skipped;
-    QStringList raw_errors; // database reasons: details only, never the visible text
-    bool schema_failure = false;
-    const auto db_error = [&](const QString& type, const QString& symbol, const std::string& raw) {
-        const QString reason = QString::fromStdString(raw);
-        schema_failure = schema_failure || is_schema_failure(reason);
-        raw_errors << QStringLiteral("%1 %2: %3").arg(type, symbol, reason);
-        errors << tr("%1 %2: not saved — the database refused the row.").arg(type, symbol);
-    };
-    for (const auto& r : rows) {
-        if (r.type == QLatin1String("BUY")) {
-            auto ar = repo.add_asset(target_id, r.symbol, r.quantity, r.price, r.date, sector_hints.value(r.symbol));
-            if (ar.is_err()) {
-                db_error(r.type, r.symbol, ar.error());
-                continue;
-            }
-        } else if (r.type == QLatin1String("SELL")) {
-            auto assets = repo.get_assets(target_id);
-            bool sold = false;
-            if (assets.is_ok()) {
-                for (const auto& a : assets.value()) {
-                    if (a.symbol != r.symbol)
-                        continue;
-                    const double remaining = a.quantity - r.quantity;
-                    if (remaining <= std::max(1e-9, a.quantity * 1e-9))
-                        repo.remove_asset(target_id, r.symbol);
-                    else
-                        repo.update_asset(target_id, r.symbol, remaining, a.avg_buy_price);
-                    sold = true;
-                    break;
-                }
-            }
-            if (!sold) {
-                errors << QStringLiteral("SELL %1: position not found").arg(r.symbol);
-                continue;
-            }
-        } else if (r.type == QLatin1String("SPLIT")) {
-            bool split = false;
-            if (auto assets = repo.get_assets(target_id); assets.is_ok()) {
-                for (const auto& a : assets.value()) {
-                    if (a.symbol != r.symbol)
-                        continue;
-                    repo.update_asset(target_id, r.symbol, a.quantity * r.quantity, a.avg_buy_price / r.quantity);
-                    split = true;
-                    break;
-                }
-            }
-            if (!split) {
-                errors << QStringLiteral("SPLIT %1: position not found").arg(r.symbol);
-                continue;
-            }
-        }
-        portfolio::Transaction row;
-        row.portfolio_id = target_id;
-        row.symbol = r.symbol;
-        row.transaction_type = r.type;
-        row.quantity = r.quantity;
-        row.price = r.price;
-        row.transaction_date = r.date;
-        row.notes = r.notes;
-        row.fees = r.fees;
-        row.taxes = r.taxes;
-        row.currency = r.currency;
-        row.fx_rate = r.fx_rate;
-        auto tr_r = repo.add_transaction(row);
-        if (tr_r.is_err())
-            db_error(r.type, r.symbol, tr_r.error());
-        else
-            ++replayed;
-    }
-    if (!raw_errors.isEmpty()) {
-        LOG_ERROR("PortfolioSvc", "Import: " + raw_errors.join(QStringLiteral("; ")));
-        if (schema_failure)
-            errors.prepend(storage_failure_text({}, raw_errors.first()));
-    }
-
-    // Seed SectorResolver with the file's authoritative sectors and resolve the rest.
-    for (auto it = sector_hints.constBegin(); it != sector_hints.constEnd(); ++it)
-        SectorResolver::instance().remember(it.key(), it.value());
-    QStringList unresolved;
-    if (auto assets = repo.get_assets(target_id); assets.is_ok()) {
-        for (const auto& a : assets.value())
-            if (a.sector.isEmpty())
-                unresolved << a.symbol;
-    }
-    if (!unresolved.isEmpty())
-        SectorResolver::instance().prefetch(unresolved);
-
-    invalidate_cache(target_id);
-    analytics_cache_.remove(target_id);
-    load_portfolios();
-
-    emit import_complete({target_id, name, replayed, errors, raw_errors.join(QLatin1Char('\n'))});
-    LOG_INFO("PortfolioSvc", QString("Imported %1 rows (%2) into %3, %4 note(s)")
-                                 .arg(replayed)
+    LOG_INFO("PortfolioSvc", QString("Imported %1 rows (%2) into %3, %4 already there, %5 note(s)")
+                                 .arg(batch.rows.size())
                                  .arg(has_txns ? "transactions" : "holdings")
                                  .arg(target_id)
-                                 .arg(errors.size()));
-
-    // Reconstruct NAV history from the imported ledger so the realised
-    // figures have data immediately.
-    backfill_history(target_id);
+                                 .arg(already_there)
+                                 .arg(notes.size()));
+    portfolio::ImportResult r;
+    r.portfolio_id = target_id;
+    r.portfolio_name = name;
+    r.transactions_replayed = static_cast<int>(batch.rows.size());
+    r.already_there = already_there;
+    r.notes = notes;
+    emit import_complete(r);
+    if (merge && !batch.rows.isEmpty())
+        emit ledger_changed(target_id);
 }
 
 } // namespace fincept::services

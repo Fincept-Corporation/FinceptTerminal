@@ -6,7 +6,11 @@
 //    separate product with its own accounts and billing. Every in-app mention
 //    (toolbar, status bar, dialog, dashboard strip, setup showcase, pricing
 //    card, lock screen, About/Help/Contact/Login/Settings/Launchpad, AI chat)
-//    reads its copy and URLs from here.
+//    reads its copy and URLs from here: selling_points(), pitch_line() and
+//    edition_rows() are the only lists of what Enterprise offers. Claim only
+//    what the website says is offered today (its FAQ rules out single sign-on,
+//    SAML, audit logs and role-based access), and name no figure that this
+//    monthly build would keep showing after the website changed it.
 //    In-app copy never quotes Enterprise prices: the app ships monthly while
 //    the price list lives on the website, so surfaces link to pricing_url().
 //    The team offers meetings about custom requirements and partnerships, not
@@ -41,14 +45,37 @@ QString site_url();
 QString pricing_url();
 QString comparison_url();
 QString signup_url();
+QString contact_url();
 /// Booking page for a meeting about custom requirements or a partnership.
 /// The team does not give product demos: label it "DISCUSS CUSTOM
 /// REQUIREMENTS" (never "demo") and give it a plain-sentence tooltip, not this
 /// URL (the scheduling page's own slug still reads "demo").
 QString meeting_url();
-/// "mailto:" link to support@fincept.in with the subject
+/// "mailto:" link to the support address (core/config/Brand.h) with the subject
 /// "Fincept Terminal — partnership enquiry" filled in.
 QString partnership_mailto();
+
+/// What Enterprise offers over this edition, strongest first. `title` stands
+/// alone on one line (lock screen, pricing card, About); `detail` is one or two
+/// sentences below it (setup showcase).
+struct SellingPoint {
+    QString kicker;
+    QString title;
+    QString detail;
+};
+QVector<SellingPoint> selling_points();
+QStringList selling_point_titles();
+
+/// One sentence on what Enterprise is and for whom.
+QString pitch_line();
+
+/// This edition beside Enterprise, one row per topic (the Enterprise dialog).
+struct EditionRow {
+    QString topic;
+    QString open_source;
+    QString enterprise;
+};
+QVector<EditionRow> edition_rows();
 
 /// `base` tagged with `ref=terminal-<placement>` so the website can attribute
 /// visits to an in-app placement (toolbar, statusbar, popup, dashboard,
@@ -62,7 +89,7 @@ QString url_with_ref(const QString& base, const QString& placement);
 void open_url(const QString& url);
 
 /// Quiet underlined text button "Partnership enquiry" that opens an e-mail to
-/// support@fincept.in (partnership_mailto()). Styled once from the theme
+/// the support address (partnership_mailto()). Styled once from the theme
 /// tokens; the central re-style pass carries it through theme / font changes.
 QPushButton* make_partnership_link(QWidget* parent = nullptr);
 
@@ -111,7 +138,8 @@ void open_plans(QWidget* origin = nullptr);
 
 } // namespace billing
 
-/// "Fincept Terminal Enterprise" dialog. Opened on demand (toolbar ENTERPRISE
+/// "Fincept Terminal Enterprise" dialog: what it is and this edition beside it
+/// in one small table. Opened on demand (toolbar ENTERPRISE
 /// button, Help menu, command palette → "enterprise") and, at most every 72 hours or
 /// once per new release, as a reminder scheduled after sign-in/unlock.
 class UpgradeDialog : public QDialog {
@@ -146,7 +174,7 @@ class UpgradeDialog : public QDialog {
     QLabel* title_label_ = nullptr;
     QLabel* kicker_label_ = nullptr;
     QLabel* pitch_label_ = nullptr;
-    QList<QLabel*> feature_labels_;
+    QList<QLabel*> edition_cells_; ///< three per row: topic, this edition, Enterprise
     QLabel* pricing_label_ = nullptr;
     QLabel* oss_note_label_ = nullptr;
     QCheckBox* dont_remind_check_ = nullptr;
@@ -156,7 +184,7 @@ class UpgradeDialog : public QDialog {
 };
 
 /// Self-contained Enterprise showcase: header, an auto-rotating carousel of
-/// five slides (data, multi-agent research, desks, controls, built for firms)
+/// the selling points (one slide each)
 /// with dot indicators, SEE ENTERPRISE / DISCUSS CUSTOM REQUIREMENTS actions
 /// (stacked: the meeting label is long) and a partnership e-mail link. Rotates
 /// every ~7 s only while visible. Designed for ~400×600 (the first-run setup
@@ -175,12 +203,6 @@ class EnterpriseShowcase : public QWidget {
     void changeEvent(QEvent* event) override;
 
   private:
-    struct Slide {
-        QString kicker;
-        QString title;
-        QString body;
-    };
-    QVector<Slide> slides() const;
     void retranslateUi();
     void refresh_theme();
     void show_slide(int index, bool animate);
@@ -243,8 +265,6 @@ class EnterpriseLockPromo : public QWidget {
     /// Strip: show the meeting link only when it fits, elide the point to the
     /// room left. No-op for the Panel.
     void fit_strip();
-    QStringList panel_points() const;
-    QStringList strip_points() const;
 
     Form form_;
     int current_ = 0;

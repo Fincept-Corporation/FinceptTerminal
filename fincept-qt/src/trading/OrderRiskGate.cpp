@@ -158,6 +158,10 @@ OrderValidator::ValidationResult OrderValidator::pre_trade_risk(const QString& a
     // is converted only into an explicitly chosen limits currency.
     ctx.account_currency = orgate_account_currency(account_id, broker_routed);
     ctx.price_currency = orgate_price_currency(order);
+    // The stop or target of a fill that has just happened: the position it closes may not be in the
+    // snapshot yet, and a limit that kept it back would leave the position without protection.
+    if (order_source_kind(order.source) == QLatin1String("exit_plan"))
+        ctx.reduces_position = true;
     ctx.fx = &orgate_fx;
     ctx.money_text = &orgate_money_text;
 
@@ -175,6 +179,12 @@ OrderValidator::ValidationResult OrderValidator::pre_trade_risk(const QString& a
                    {"price", order.price},
                    {"reason", r.errors.join("; ")}});
     return r;
+}
+
+double OrderValidator::closing_quantity(const QString& account_id, const UnifiedOrder& order) {
+    QMutexLocker lock(&orgate_snapshot_mutex());
+    const auto it = orgate_snapshots().constFind(account_id);
+    return it == orgate_snapshots().constEnd() ? 0.0 : build_risk_context(order, true, &it.value()).closes;
 }
 
 void OrderValidator::note_funds(const QString& account_id, double available_balance) {
@@ -206,11 +216,26 @@ void OrderValidator::note_positions(const QString& account_id, const QVector<Bro
     snap.positions_known = true;
 }
 
-void OrderValidator::note_quote(const QString& account_id, const QString& symbol, double ltp) {
-    if (account_id.isEmpty() || symbol.isEmpty() || !(ltp > 0.0) || !std::isfinite(ltp))
+void OrderValidator::note_holdings(const QString& account_id, const QVector<BrokerHolding>& holdings) {
+    if (account_id.isEmpty())
         return;
     QMutexLocker lock(&orgate_snapshot_mutex());
-    orgate_snapshots()[account_id].ltp.insert(symbol.trimmed().toUpper(), ltp);
+    orgate_snapshots()[account_id].holdings = holdings;
+}
+
+void OrderValidator::note_quote(const QString& account_id, const BrokerQuote& quote) {
+    if (account_id.isEmpty() || quote.symbol.isEmpty() || !(quote.ltp > 0.0) || !std::isfinite(quote.ltp))
+        return;
+    // Subscribers spell a symbol "RELIANCE", "NSE:RELIANCE" or "NSE:RELIANCE:2885".
+    const QStringList parts = quote.symbol.trimmed().toUpper().split(QLatin1Char(':'));
+    const QString name = parts.size() > 1 ? parts.at(1) : parts.at(0);
+    const QString exchange = quote.exchange.isEmpty() && parts.size() > 1 ? parts.at(0) : quote.exchange;
+    const QString key = exchange.isEmpty() ? name : exchange + QLatin1Char(':') + name;
+    QMutexLocker lock(&orgate_snapshot_mutex());
+    auto& snap = orgate_snapshots()[account_id];
+    snap.ltp.insert(key, quote.ltp);
+    if (quote.close > 0.0 && std::isfinite(quote.close))
+        snap.prev_close.insert(key, quote.close);
 }
 
 } // namespace fincept::trading

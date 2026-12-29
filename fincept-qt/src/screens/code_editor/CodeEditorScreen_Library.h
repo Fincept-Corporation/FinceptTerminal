@@ -70,7 +70,8 @@ class NotebookStartView : public QWidget {
     Q_OBJECT
   public:
     explicit NotebookStartView(QWidget* parent = nullptr);
-    void refresh(const QVector<RecentNotebook>& recent, const QDateTime& recovery_saved_at);
+    /// `kept`: notebooks with unsaved changes in the recovery store, the newest from `newest`.
+    void refresh(const QVector<RecentNotebook>& recent, int kept, const QDateTime& newest);
 
   signals:
     void new_requested();
@@ -106,6 +107,7 @@ class NotebookStartView : public QWidget {
     QVector<QWidget*> card_widgets_;
     QLabel* keys_ = nullptr;
     int columns_ = 0;
+    int kept_ = 0;
     QDateTime recovery_at_;
 };
 

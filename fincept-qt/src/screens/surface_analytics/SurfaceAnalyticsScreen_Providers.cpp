@@ -15,37 +15,40 @@
 #include "SurfaceLineWidget.h"
 #include "SurfaceTableWidget.h"
 #include "core/logging/Logger.h"
+#include "core/market/Countries.h"
 #include "core/session/ScreenStateManager.h"
 #include "datahub/DataHub.h"
 #include "datahub/DataHubMetaTypes.h"
 #include "services/markets/MarketDataService.h"
+#include "services/options/ChainSurfaces.h"
+#include "services/options/CurveDataService.h"
 #include "services/options/DerivMarketData.h"
 #include "services/options/FreeOptionChainService.h"
 #include "services/options/OptionPricing.h"
+#include "ui/formatting/DateFormat.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/AutoLoadGate.h"
 #include "ui/widgets/EmptyState.h"
 
+#include <QCoreApplication>
+#include <QDate>
+#include <QDateTime>
 #include <QFileDialog>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMap>
+#include <QPointer>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStringList>
-#include <QVBoxLayout>
-#include <QVariant>
-
-#include <QCoreApplication>
-#include <QDate>
-#include <QDateTime>
-#include <QMap>
-#include <QPointer>
 #include <QStyle>
 #include <QTimeZone>
 #include <QTimer>
+#include <QVBoxLayout>
+#include <QVariant>
 
 #include <algorithm>
 #include <cmath>
@@ -354,6 +357,12 @@ void SurfaceAnalyticsScreen::apply_risk_surfaces(const fincept::DatabentoOhlcvRe
     const size_t nret = in.rets[0].size();
     const std::vector<int> windows = {5, 10, 21, 63, 126, 252};
     QStringList computed;
+    history_names_.clear();
+    history_returns_.clear();
+    for (size_t a = 0; a < n; ++a) {
+        history_names_.append(QString::fromStdString(in.assets[a]));
+        history_returns_.append(QVector<double>(in.rets[a].begin(), in.rets[a].end()));
+    }
 
     // ── Drawdown: max peak-to-trough % inside each trailing window ───────────
     drawdown_data_ = {};
@@ -366,6 +375,7 @@ void SurfaceAnalyticsScreen::apply_risk_surfaces(const fincept::DatabentoOhlcvRe
         drawdown_data_.z.push_back(std::move(row));
     }
     real_data_charts_.insert(static_cast<int>(ChartType::Drawdown));
+    history_charts_.insert(static_cast<int>(ChartType::Drawdown));
     computed << QStringLiteral("Drawdown");
 
     // ── Beta vs SPY over each trailing horizon ───────────────────────────────
@@ -384,6 +394,7 @@ void SurfaceAnalyticsScreen::apply_risk_surfaces(const fincept::DatabentoOhlcvRe
             beta_data_.z.push_back(std::move(row));
         }
         real_data_charts_.insert(static_cast<int>(ChartType::BetaSurface));
+        history_charts_.insert(static_cast<int>(ChartType::BetaSurface));
         computed << QStringLiteral("Beta");
     }
 
@@ -425,6 +436,7 @@ void SurfaceAnalyticsScreen::apply_risk_surfaces(const fincept::DatabentoOhlcvRe
             var_data_.z.push_back(std::move(row));
         }
         real_data_charts_.insert(static_cast<int>(ChartType::VaR));
+        history_charts_.insert(static_cast<int>(ChartType::VaR));
         computed << QStringLiteral("VaR");
     }
 
@@ -446,6 +458,7 @@ void SurfaceAnalyticsScreen::apply_risk_surfaces(const fincept::DatabentoOhlcvRe
                 flat.push_back(float(corr[i][j]));
         corr_data_.z.push_back(std::move(flat)); // one slice: the whole fetched window
         real_data_charts_.insert(static_cast<int>(ChartType::Correlation));
+        history_charts_.insert(static_cast<int>(ChartType::Correlation));
         computed << QStringLiteral("Correlation");
 
         std::vector<double> evals;
@@ -475,6 +488,7 @@ void SurfaceAnalyticsScreen::apply_risk_surfaces(const fincept::DatabentoOhlcvRe
             pca_data_.z.push_back(std::move(row));
         }
         real_data_charts_.insert(static_cast<int>(ChartType::PCA));
+        history_charts_.insert(static_cast<int>(ChartType::PCA));
         computed << QStringLiteral("PCA");
     }
 
@@ -505,114 +519,39 @@ void SurfaceAnalyticsScreen::apply_risk_surfaces(const fincept::DatabentoOhlcvRe
 }
 
 void SurfaceAnalyticsScreen::on_vol_surface_received(const fincept::DatabentoVolSurfaceResult& r) {
-    if (data_inspector_)
-        data_inspector_->set_status(r.success ? tr("Vol surface loaded") : tr("Vol fetch failed"), r.success);
-    if (!r.success) {
-        if (data_inspector_)
+    if (!r.success || !r.chain) {
+        if (data_inspector_) {
+            data_inspector_->set_status(tr("Option quotes fetch failed"), false);
             data_inspector_->set_error(r.error);
+        }
         update_chart();
         return;
     }
-
-    QString sym = current_symbol_or_default();
-    std::string sym_std = sym.toStdString();
-    float spot = spot_for(sym);
-
-    // SAFETY: the DEMO badge may only be cleared for grids that were genuinely
-    // replaced. A "successful" response can still carry an empty grid for some
-    // (or every) surface — clearing the badge unconditionally would relabel
-    // untouched rand() sample data as live market data.
-    bool replaced_active = false;
-    auto note_replaced = [&](ChartType t) {
-        real_data_charts_.insert(static_cast<int>(t));
-        if (active_chart_ == t)
-            replaced_active = true;
-    };
-    // The panel's Strike window / DTE range, applied to the fetched chain.
-    const auto& cs = control_panel_->state();
-    bool window_skipped = false;
-    auto window = [&](auto& grid) {
-        if (!apply_chain_window(grid, spot, cs.strike_window_pct, cs.dte_min, cs.dte_max))
-            window_skipped = true;
-    };
-
-    if (!r.vol.z.empty()) {
-        vol_data_ = r.vol;
-        vol_data_.underlying = sym_std;
-        vol_data_.spot_price = spot;
-        window(vol_data_);
-        note_replaced(ChartType::Volatility);
-    }
-    if (!r.delta.z.empty()) {
-        delta_data_ = r.delta;
-        delta_data_.underlying = sym_std;
-        delta_data_.spot_price = spot;
-        window(delta_data_);
-        note_replaced(ChartType::DeltaSurface);
-    }
-    if (!r.gamma.z.empty()) {
-        gamma_data_ = r.gamma;
-        gamma_data_.underlying = sym_std;
-        gamma_data_.spot_price = spot;
-        window(gamma_data_);
-        note_replaced(ChartType::GammaSurface);
-    }
-    if (!r.vega.z.empty()) {
-        vega_data_ = r.vega;
-        vega_data_.underlying = sym_std;
-        vega_data_.spot_price = spot;
-        window(vega_data_);
-        note_replaced(ChartType::VegaSurface);
-    }
-    if (!r.theta.z.empty()) {
-        theta_data_ = r.theta;
-        theta_data_.underlying = sym_std;
-        theta_data_.spot_price = spot;
-        window(theta_data_);
-        note_replaced(ChartType::ThetaSurface);
-    }
-    if (!r.skew.z.empty()) {
-        skew_data_ = r.skew;
-        skew_data_.underlying = sym_std;
-        if (!apply_dte_window(skew_data_, cs.dte_min, cs.dte_max))
-            window_skipped = true;
-        note_replaced(ChartType::SkewSurface);
-    }
-    sync_synthetic_badge();
-    if (window_skipped && data_inspector_)
-        data_inspector_->set_status(
-            tr("Strike window / DTE range matched no listed contract on some surfaces — showing their full chain."),
-            true);
-    if (!replaced_active && data_inspector_)
-        data_inspector_->set_error(
-            tr("The response carried no grid for the surface on screen — it is still showing sample data."));
-
-    if (data_inspector_) {
-        QStringList headers = {"strike", "expiration", "iv"};
-        QVector<QStringList> rows;
-        // The grid is z[expiry][strike]: indexing it z[strike][expiry] paired each
-        // strike with another strike's vol.
-        for (size_t i = 0; i < vol_data_.strikes.size(); ++i) {
-            for (size_t j = 0; j < vol_data_.expirations.size(); ++j) {
-                if (j < vol_data_.z.size() && i < vol_data_.z[j].size()) {
-                    rows.push_back({QString::number(vol_data_.strikes[i], 'f', 2),
-                                    QString::number(vol_data_.expirations[j]),
-                                    QString::number(vol_data_.z[j][i], 'f', 4)});
-                }
-            }
-        }
-        data_inspector_->show_table("vol_surface", headers, rows);
-    }
-
-    update_chart();
-    update_metrics();
-    update_inspector_lineage();
+    // The underlying may have changed while the request ran.
+    if (r.chain->symbol.compare(surface_us_chain_symbol(current_symbol_or_default()), Qt::CaseInsensitive) != 0)
+        return;
+    // A delayed chain still on its way must not replace the one asked for.
+    if (free_req_ != 0)
+        fincept::services::options::FreeOptionChainService::instance().cancel(std::exchange(free_req_, 0));
+    free_loading_symbol_.clear();
+    release_free_gate();
+    apply_option_chain(r.chain);
+    if (!data_inspector_ || option_chain_ != r.chain)
+        return;
+    QStringList headers = {"strike", "expiration", "iv"};
+    QVector<QStringList> rows;
+    for (size_t i = 0; i < vol_data_.strikes.size(); ++i)
+        for (size_t j = 0; j < vol_data_.expirations.size() && j < vol_data_.z.size(); ++j)
+            if (i < vol_data_.z[j].size())
+                rows.push_back({QString::number(vol_data_.strikes[i], 'f', 2),
+                                QString::number(vol_data_.expirations[j]), QString::number(vol_data_.z[j][i], 'f', 4)});
+    data_inspector_->show_table("vol_surface", headers, rows);
 }
 
 void SurfaceAnalyticsScreen::on_ohlcv_received(const fincept::DatabentoOhlcvResult& r) {
     // The raw bars go to the inspector's table. The DEMO badge is only ever lowered by
     // apply_risk_surfaces() below, and only for the surfaces it actually computed from
-    // those bars — everything it does not touch is still rand() sample data.
+    // those bars — everything it does not touch is still random sample data.
     if (data_inspector_) {
         data_inspector_->set_status(r.success ? tr("OHLCV loaded") : tr("OHLCV fetch failed"), r.success);
         if (!r.success)
@@ -642,7 +581,7 @@ void SurfaceAnalyticsScreen::on_ohlcv_received(const fincept::DatabentoOhlcvResu
 
 void SurfaceAnalyticsScreen::on_futures_received(const fincept::DatabentoFuturesResult& r) {
     if (data_inspector_) {
-        data_inspector_->set_status(r.success ? tr("Futures curve loaded") : tr("Futures fetch failed"), r.success);
+        data_inspector_->set_status(r.success ? r.note : tr("Futures fetch failed"), r.success);
         if (!r.success)
             data_inspector_->set_error(r.error);
     }
@@ -666,7 +605,10 @@ void SurfaceAnalyticsScreen::on_futures_received(const fincept::DatabentoFutures
 
 void SurfaceAnalyticsScreen::on_surface_received(const fincept::DatabentoSurfaceResult& r) {
     if (data_inspector_) {
-        data_inspector_->set_status(r.success ? tr("Surface loaded") : tr("Surface fetch failed"), r.success);
+        data_inspector_->set_status(!r.success         ? tr("Surface fetch failed")
+                                    : r.note.isEmpty() ? tr("Surface loaded")
+                                                       : r.note,
+                                    r.success);
         if (!r.success)
             data_inspector_->set_error(r.error);
     }
@@ -675,57 +617,23 @@ void SurfaceAnalyticsScreen::on_surface_received(const fincept::DatabentoSurface
         return;
     }
     const auto& type = r.type;
-    QString sym = current_symbol_or_default();
-    std::string sym_std = sym.toStdString();
-    float spot = spot_for(sym);
 
     // Track which surface (if any) this payload actually replaced. `type` can be
     // a value we don't handle, or arrive with an empty grid — in either case
     // nothing on screen changed and the DEMO badge must stay on.
     ChartType replaced = active_chart_;
     bool did_replace = false;
-    // The panel's Strike window / DTE range, applied to option-chain grids.
-    const auto& cs = control_panel_->state();
-    auto window = [&](auto& grid) {
-        if (!apply_chain_window(grid, spot, cs.strike_window_pct, cs.dte_min, cs.dte_max) && data_inspector_)
-            data_inspector_->set_status(
-                tr("Strike window / DTE range matched no listed contract — showing the full chain."), true);
-    };
-    if (type == "local_vol" && !r.z.empty()) {
-        local_vol_data_.strikes.assign(r.x_axis.begin(), r.x_axis.end());
-        local_vol_data_.expirations.assign(r.y_axis.begin(), r.y_axis.end());
-        local_vol_data_.z = r.z;
-        local_vol_data_.underlying = sym_std;
-        local_vol_data_.spot_price = spot;
-        window(local_vol_data_);
-        replaced = ChartType::LocalVolSurface;
-        did_replace = true;
-    } else if (type == "implied_dividend" && !r.z.empty()) {
-        impl_div_data_.strikes.assign(r.x_axis.begin(), r.x_axis.end());
-        impl_div_data_.expirations.assign(r.y_axis.begin(), r.y_axis.end());
-        impl_div_data_.z = r.z;
-        impl_div_data_.underlying = sym_std;
-        window(impl_div_data_);
-        replaced = ChartType::ImpliedDividend;
-        did_replace = true;
-    } else if (type == "liquidity" && !r.z.empty()) {
-        liquidity_data_.strikes.assign(r.x_axis.begin(), r.x_axis.end());
-        liquidity_data_.expirations.assign(r.y_axis.begin(), r.y_axis.end());
-        liquidity_data_.z = r.z;
-        liquidity_data_.underlying = sym_std;
-        window(liquidity_data_);
-        replaced = ChartType::LiquidityHeatmap;
-        did_replace = true;
-    } else if (type == "commodity_vol" && !r.z.empty()) {
+    if (type == "commodity_vol" && !r.z.empty()) {
         cmdty_vol_data_.strikes.assign(r.x_axis.begin(), r.x_axis.end());
         cmdty_vol_data_.expirations.assign(r.y_axis.begin(), r.y_axis.end());
         cmdty_vol_data_.z = r.z;
-        cmdty_vol_data_.commodity = sym_std;
+        cmdty_vol_data_.commodity = current_symbol_or_default().toStdString();
         replaced = ChartType::CommodityVol;
         did_replace = true;
     } else if (type == "crack_spread" && !r.z.empty()) {
         crack_data_.spread_types = r.x_labels;
         crack_data_.contract_months.assign(r.y_axis.begin(), r.y_axis.end());
+        crack_data_.month_labels = r.y_labels;
         crack_data_.z = r.z;
         replaced = ChartType::CrackSpread;
         did_replace = true;
@@ -809,77 +717,32 @@ namespace {
 
 namespace sa_mkt = fincept::services::options::market;
 
-bool sa_free_is_option_chart(ChartType t) {
-    return t == ChartType::Volatility || t == ChartType::DeltaSurface || t == ChartType::GammaSurface ||
-           t == ChartType::VegaSurface || t == ChartType::ThetaSurface || t == ChartType::SkewSurface;
-}
-
-/// The chain's implied-vol grid (moneyness K/F rows × expiries, SVI where it fits,
-/// else the market smile — computed by analyse_chain), restricted to 2..730-day
-/// expiries with at least four points, thinned to ten spread across the term, and
-/// gap-filled per expiry (linear inside, flat at the wings) so every surface view
-/// gets a complete grid. iv[col][row] is decimal.
+/// The chain's implied volatilities at 80 … 120 % of the spot in steps of 2.5 %, for up to ten expiries of
+/// 2 … 730 days with at least four quoted cells, spread across the term.
 struct SaFreeGrid {
-    std::vector<double> moneyness;
-    std::vector<int> cols; ///< expiry indices into chain.expiries
-    std::vector<std::vector<double>> iv;
+    QVector<double> strikes;
+    std::vector<int> cols;  ///< indices into chain.expiries
+    sa_mkt::SurfaceGrid iv; ///< [strike][expiry of the chain], decimal
 };
 
-SaFreeGrid sa_free_build_grid(const sa_mkt::FreeChain& c) {
+SaFreeGrid sa_free_build_grid(const sa_mkt::FreeChain& c, double spot) {
     SaFreeGrid g;
-    const int rows = c.surface_moneyness.size();
-    if (rows < 3 || c.surface_iv.size() != rows)
-        return g;
+    for (double m : sa_mkt::surface_rows())
+        g.strikes.append(std::round(m * spot * 100.0) / 100.0);
+    g.iv = sa_mkt::implied_vol_grid(c, g.strikes);
     std::vector<int> cols;
     for (int e = 0; e < c.expiries.size(); ++e) {
         const auto& x = c.expiries[e];
-        if (x.days < 2 || x.days > 730)
-            continue;
-        int valid = 0;
-        for (int r = 0; r < rows; ++r)
-            if (e < c.surface_iv[r].size() && std::isfinite(c.surface_iv[r][e]))
-                ++valid;
-        if (valid >= 4)
+        const auto quoted = std::count_if(g.iv.cbegin(), g.iv.cend(),
+                                          [e](const QVector<double>& row) { return std::isfinite(row[e]); });
+        if (x.days >= 2 && x.days <= 730 && quoted >= 4)
             cols.push_back(e);
     }
-    constexpr int kMaxCols = 10;
-    if ((int)cols.size() > kMaxCols) {
-        std::vector<int> thin;
-        for (int i = 0; i < kMaxCols; ++i) {
-            const int pick = cols[(size_t)std::lround(double(i) * double(cols.size() - 1) / double(kMaxCols - 1))];
-            if (thin.empty() || thin.back() != pick)
-                thin.push_back(pick);
-        }
-        cols = thin;
-    }
-    for (double m : c.surface_moneyness)
-        g.moneyness.push_back(m);
-    for (int e : cols) {
-        std::vector<double> col(rows, std::numeric_limits<double>::quiet_NaN());
-        for (int r = 0; r < rows; ++r)
-            if (e < c.surface_iv[r].size())
-                col[r] = c.surface_iv[r][e];
-        // Gaps: linear between known points, flat beyond the outermost ones.
-        int prev = -1;
-        for (int r = 0; r < rows; ++r) {
-            if (!std::isfinite(col[r]))
-                continue;
-            if (prev < 0) {
-                for (int k = 0; k < r; ++k)
-                    col[k] = col[r];
-            } else if (r - prev > 1) {
-                for (int k = prev + 1; k < r; ++k)
-                    col[k] = col[prev] + (col[r] - col[prev]) * double(k - prev) / double(r - prev);
-            }
-            prev = r;
-        }
-        if (prev < 0)
-            continue;
-        for (int k = prev + 1; k < rows; ++k)
-            col[k] = col[prev];
-        g.cols.push_back(e);
-        g.iv.push_back(std::move(col));
-    }
+    constexpr size_t kMaxCols = 10;
+    for (size_t i = 0; i < std::min(kMaxCols, cols.size()); ++i)
+        g.cols.push_back(cols.size() <= kMaxCols
+                             ? cols[i]
+                             : cols[size_t(std::lround(double(i) * double(cols.size() - 1) / double(kMaxCols - 1)))]);
     return g;
 }
 
@@ -898,11 +761,13 @@ void SurfaceAnalyticsScreen::schedule_free_chain() {
 void SurfaceAnalyticsScreen::maybe_load_free_chain() {
     // Only the visible screen, only an option surface still on the sample, once per
     // symbol (a failure is not retried automatically; REFRESH retries).
-    if (!isVisible() || !sa_free_is_option_chart(active_chart_) ||
+    if (!isVisible() || !is_option_chain_chart(active_chart_) ||
         real_data_charts_.contains(static_cast<int>(active_chart_)))
         return;
-    const QString sym = surface_us_chain_symbol(current_symbol_or_default());
+    const QString sym = surface_chain_symbol(current_symbol_or_default());
     if (sym.isEmpty() || sym == free_loading_symbol_ || free_failure_applies())
+        return;
+    if (show_not_covered_page())
         return;
     start_free_chain(false);
 }
@@ -917,7 +782,7 @@ void SurfaceAnalyticsScreen::start_free_chain(bool user_run) {
     namespace opt = fincept::services::options;
     // The plain US ticker the chain lists ("^GSPC" -> "SPX"), as Derivatives and F&O
     // pass it: one cache entry per symbol across the three.
-    const QString sym = surface_us_chain_symbol(current_symbol_or_default());
+    const QString sym = surface_chain_symbol(current_symbol_or_default());
     if (sym.isEmpty())
         return;
     if (free_req_ != 0) {
@@ -937,7 +802,40 @@ void SurfaceAnalyticsScreen::start_free_chain(bool user_run) {
         data_inspector_->set_status(tr("Loading the delayed %1 option chain…").arg(sym), true);
 
     QPointer<SurfaceAnalyticsScreen> self(this);
-    auto begin = [self, sym, user_run]() {
+    const auto on_reply = [self, sym](const opt::FreeOptionChainService::Reply& r) {
+        if (!self || self->free_loading_symbol_ != sym)
+            return;
+        using Stage = opt::FreeOptionChainService::Stage;
+        const bool final_reply = r.stage != Stage::Saved;
+        if (r.chain && r.chain->ok()) {
+            self->apply_option_chain(r.chain);
+        } else if (final_reply && !self->chain_charts_.contains(static_cast<int>(self->active_chart_))) {
+            const QString why = r.chain && !r.chain->message.isEmpty() ? r.chain->message
+                                : !r.message.isEmpty()                 ? r.message
+                                                                       : tr("the delayed quote feed answered nothing");
+            self->free_failed_symbol_ = sym;
+            self->free_failed_message_ = why;
+            self->free_failed_status_ = r.chain && !r.chain->status.isEmpty() ? r.chain->status : r.status;
+            LOG_WARN(
+                "SurfaceAnalytics",
+                QString("Delayed option chain unavailable symbol=%1 status=%2 error=\"%3\"").arg(sym, r.status, why));
+            if (self->data_inspector_) {
+                self->data_inspector_->set_status(tr("Delayed option chain unavailable"), false);
+                self->data_inspector_->set_error(why);
+            }
+            self->update_chart(); // the "No listed options for X" page
+        } else if (final_reply && r.stage == Stage::Failed && self->data_inspector_) {
+            // A saved copy is on screen: it stays, the refresh failed.
+            self->data_inspector_->set_status(tr("Refresh failed — showing the saved chain"), false);
+        }
+        if (final_reply) {
+            self->free_req_ = 0;
+            self->free_loading_symbol_.clear();
+            self->release_free_gate();
+            self->update_source_banner();
+        }
+    };
+    auto begin = [self, sym, user_run, on_reply]() {
         if (!self)
             return;
         self->free_queued_ = false;
@@ -946,40 +844,21 @@ void SurfaceAnalyticsScreen::start_free_chain(bool user_run) {
             self->release_free_gate();
             return;
         }
-        self->free_req_ = opt::FreeOptionChainService::instance().fetch(
-            sym, QStringLiteral("auto"), user_run, self.data(), [self, sym](const opt::FreeOptionChainService::Reply& r) {
-                if (!self || self->free_loading_symbol_ != sym)
-                    return;
-                using Stage = opt::FreeOptionChainService::Stage;
-                const bool final_reply = r.stage != Stage::Saved;
-                if (r.chain && r.chain->ok()) {
-                    self->apply_free_chain(r.chain);
-                } else if (final_reply && !self->free_charts_.contains(static_cast<int>(self->active_chart_))) {
-                    const QString why = r.chain && !r.chain->message.isEmpty() ? r.chain->message
-                                        : !r.message.isEmpty()                 ? r.message
-                                                                               : tr("the delayed quote feed answered nothing");
-                    self->free_failed_symbol_ = sym;
-                    self->free_failed_message_ = why;
-                    self->free_failed_status_ = r.chain && !r.chain->status.isEmpty() ? r.chain->status : r.status;
-                    LOG_WARN("SurfaceAnalytics",
-                             QString("Delayed option chain unavailable symbol=%1 status=%2 error=\"%3\"")
-                                 .arg(sym, r.status, why));
-                    if (self->data_inspector_) {
-                        self->data_inspector_->set_status(tr("Delayed option chain unavailable"), false);
-                        self->data_inspector_->set_error(why);
-                    }
-                    self->update_chart(); // the "No listed options for X" page
-                } else if (final_reply && r.stage == Stage::Failed && self->data_inspector_) {
-                    // A saved copy is on screen: it stays, the refresh failed.
-                    self->data_inspector_->set_status(tr("Refresh failed — showing the saved chain"), false);
-                }
-                if (final_reply) {
-                    self->free_req_ = 0;
-                    self->free_loading_symbol_.clear();
-                    self->release_free_gate();
-                    self->update_source_banner();
-                }
-            });
+        const auto load = [self, sym, user_run, on_reply]() {
+            if (self && self->free_loading_symbol_ == sym)
+                self->free_req_ = opt::FreeOptionChainService::instance().fetch(sym, QStringLiteral("auto"), user_run,
+                                                                                self.data(), on_reply);
+        };
+        // Implied dividends are what is left of the forward after interest: they need the Treasury
+        // curve before the chain is analysed (a saved one will do). The other surfaces do not wait.
+        auto& curves = opt::CurveDataService::instance();
+        const bool wait = !curves.treasury_now() && self->active_chart_ == ChartType::ImpliedDividend;
+        curves.treasury_curve(false, self.data(), [wait, load](const opt::CurveDataService::TreasuryReply&) {
+            if (wait)
+                load();
+        });
+        if (!wait)
+            load();
     };
     if (user_run) {
         begin(); // REFRESH: the user's run never waits for the gate
@@ -994,12 +873,21 @@ void SurfaceAnalyticsScreen::start_free_chain(bool user_run) {
         free_queued_ = true;
 }
 
-void SurfaceAnalyticsScreen::apply_free_chain(const std::shared_ptr<const sa_mkt::FreeChain>& chain) {
+void SurfaceAnalyticsScreen::apply_option_chain(const std::shared_ptr<const sa_mkt::FreeChain>& chain) {
     namespace pricing = fincept::services::options::pricing;
     if (!chain || !chain->ok())
         return;
-    const SaFreeGrid g = sa_free_build_grid(*chain);
+    const bool databento = chain->source == QLatin1String("databento");
     const double spot = std::isfinite(chain->spot) && chain->spot > 0 ? chain->spot : 0.0;
+    const SaFreeGrid g = sa_free_build_grid(*chain, spot);
+    if ((g.cols.empty() || spot <= 0.0) && databento) {
+        if (data_inspector_) {
+            data_inspector_->set_status(tr("Option quotes too thin"), false);
+            data_inspector_->set_error(
+                tr("No expiry of %1 has enough quoted strikes at that close to draw a surface.").arg(chain->symbol));
+        }
+        return; // what is on screen stays
+    }
     if (g.cols.empty() || spot <= 0.0) {
         free_failed_symbol_ = chain->symbol.toUpper();
         free_failed_message_ = tr("the chain has no expiry with enough quoted strikes to draw a surface");
@@ -1014,9 +902,7 @@ void SurfaceAnalyticsScreen::apply_free_chain(const std::shared_ptr<const sa_mkt
     const std::string sym = chain->symbol.toStdString();
     const float spot_f = float(spot);
 
-    std::vector<float> strikes;
-    for (double m : g.moneyness)
-        strikes.push_back(float(std::round(m * spot * 100.0) / 100.0));
+    const std::vector<float> strikes(g.strikes.begin(), g.strikes.end());
     std::vector<int> dtes;
     for (int e : g.cols)
         dtes.push_back(std::max(1, chain->expiries[e].days));
@@ -1024,10 +910,19 @@ void SurfaceAnalyticsScreen::apply_free_chain(const std::shared_ptr<const sa_mkt
     VolatilitySurfaceData vol;
     GreeksSurfaceData dl, gm, vg, th;
     SkewSurfaceData sk;
-    vol.strikes = dl.strikes = gm.strikes = vg.strikes = th.strikes = strikes;
+    LocalVolData lv;
+    LiquidityData lq;
+    ImpliedDividendData dv;
+    vol.strikes = dl.strikes = gm.strikes = vg.strikes = th.strikes = lv.strikes = lq.strikes = strikes;
     vol.expirations = dl.expirations = gm.expirations = vg.expirations = th.expirations = sk.expirations = dtes;
+    lv.expirations = lq.expirations = dv.expirations = dtes;
     vol.underlying = dl.underlying = gm.underlying = vg.underlying = th.underlying = sk.underlying = sym;
-    vol.spot_price = dl.spot_price = gm.spot_price = vg.spot_price = th.spot_price = spot_f;
+    lv.underlying = lq.underlying = dv.underlying = sym;
+    vol.spot_price = dl.spot_price = gm.spot_price = vg.spot_price = th.spot_price = lv.spot_price = spot_f;
+    const sa_mkt::SurfaceGrid local = sa_mkt::local_vol_grid(*chain, g.strikes); // [strike][expiry]
+    const sa_mkt::SurfaceGrid spread = sa_mkt::spread_grid(*chain, g.strikes);
+    const sa_mkt::DividendGrid dividends = sa_mkt::implied_dividends(*chain);
+    dv.strikes.assign(dividends.strikes.begin(), dividends.strikes.end());
     dl.greek_name = "Delta";
     gm.greek_name = "Gamma";
     vg.greek_name = "Vega";
@@ -1039,32 +934,29 @@ void SurfaceAnalyticsScreen::apply_free_chain(const std::shared_ptr<const sa_mkt
         const double t = x.years > 0 ? x.years : std::max(1, x.days) / 365.0;
         const double r = std::isfinite(x.rate) ? x.rate : 0.0;
         const double q = std::isfinite(x.carry_q) ? x.carry_q : 0.0;
-        std::vector<float> v_row, d_row, g_row, vg_row, th_row;
-        std::vector<double> call_delta;
-        for (size_t i = 0; i < strikes.size(); ++i) {
-            const double sigma = std::max(1e-4, g.iv[c][i]);
-            const auto gk = pricing::bsm_greeks(true, spot, double(strikes[i]), t, r, sigma, q);
+        std::vector<float> v_row, d_row, g_row, vg_row, th_row, lv_row, lq_row, dv_row;
+        for (int i = 0; i < local.size(); ++i) {
+            lv_row.push_back(float(local[i][g.cols[c]] * 100.0));
+            lq_row.push_back(float(spread[i][g.cols[c]]));
+        }
+        for (const auto& by_expiry : dividends.value)
+            dv_row.push_back(float(by_expiry[g.cols[c]]));
+        lv.z.push_back(std::move(lv_row));
+        lq.z.push_back(std::move(lq_row));
+        dv.z.push_back(std::move(dv_row));
+        for (int i = 0; i < g.strikes.size(); ++i) {
+            const double sigma = g.iv[i][g.cols[c]]; // NaN where nothing is quoted: no Greeks either
+            const auto gk = pricing::bsm_greeks(true, spot, g.strikes[i], t, r, sigma, q);
             v_row.push_back(float(sigma * 100.0)); // percent, as every surface view expects
             d_row.push_back(float(gk.delta));
             g_row.push_back(float(gk.gamma));
             vg_row.push_back(float(gk.vega / 100.0)); // per vol point
             th_row.push_back(float(gk.theta));        // per calendar day
-            call_delta.push_back(gk.delta);
         }
-        // Skew: implied vol at the strike whose call delta is nearest each bucket.
+        const sa_mkt::SmileCurve smile(*chain, g.cols[c]);
         std::vector<float> s_row;
-        for (float bucket : sk.deltas) {
-            size_t best = 0;
-            double best_gap = std::numeric_limits<double>::max();
-            for (size_t i = 0; i < call_delta.size(); ++i) {
-                const double gap = std::fabs(call_delta[i] - double(bucket) / 100.0);
-                if (gap < best_gap) {
-                    best_gap = gap;
-                    best = i;
-                }
-            }
-            s_row.push_back(float(g.iv[c][best] * 100.0));
-        }
+        for (float call_delta : sk.deltas)
+            s_row.push_back(float(smile.at_call_delta(double(call_delta) / 100.0) * 100.0));
         vol.z.push_back(std::move(v_row));
         dl.z.push_back(std::move(d_row));
         gm.z.push_back(std::move(g_row));
@@ -1082,8 +974,16 @@ void SurfaceAnalyticsScreen::apply_free_chain(const std::shared_ptr<const sa_mkt
         apply_chain_window(gm, spot_f, cs.strike_window_pct, cs.dte_min, cs.dte_max);
         apply_chain_window(vg, spot_f, cs.strike_window_pct, cs.dte_min, cs.dte_max);
         apply_chain_window(th, spot_f, cs.strike_window_pct, cs.dte_min, cs.dte_max);
+        apply_chain_window(lv, spot_f, cs.strike_window_pct, cs.dte_min, cs.dte_max);
+        apply_chain_window(lq, spot_f, cs.strike_window_pct, cs.dte_min, cs.dte_max);
+        apply_chain_window(dv, spot_f, cs.strike_window_pct, cs.dte_min, cs.dte_max);
         apply_dte_window(sk, cs.dte_min, cs.dte_max);
     }
+    // The last three can come out empty (no expiry with a good fit, no two-sided market, no
+    // Treasury curve): the banner says why; sample values never stand in for a loaded chain.
+    local_vol_data_ = std::move(lv);
+    liquidity_data_ = std::move(lq);
+    impl_div_data_ = std::move(dv);
     vol_data_ = std::move(vol);
     delta_data_ = std::move(dl);
     gamma_data_ = std::move(gm);
@@ -1091,22 +991,24 @@ void SurfaceAnalyticsScreen::apply_free_chain(const std::shared_ptr<const sa_mkt
     theta_data_ = std::move(th);
     skew_data_ = std::move(sk);
 
-    free_chain_ = chain;
-    for (ChartType t : {ChartType::Volatility, ChartType::DeltaSurface, ChartType::GammaSurface,
-                        ChartType::VegaSurface, ChartType::ThetaSurface, ChartType::SkewSurface}) {
+    option_chain_ = chain;
+    for (ChartType t : {ChartType::Volatility, ChartType::DeltaSurface, ChartType::GammaSurface, ChartType::VegaSurface,
+                        ChartType::ThetaSurface, ChartType::SkewSurface, ChartType::LocalVolSurface,
+                        ChartType::LiquidityHeatmap, ChartType::ImpliedDividend}) {
         real_data_charts_.insert(static_cast<int>(t));
-        free_charts_.insert(static_cast<int>(t));
+        chain_charts_.insert(static_cast<int>(t));
     }
-    if (control_panel_)
+    if (control_panel_ && !databento) // Databento's is the close of a past session
         control_panel_->set_spot(spot);
     // The underlying the "no listed options" page offers to go BACK TO.
-    free_good_symbol_ = surface_us_chain_symbol(current_symbol_or_default());
+    free_good_symbol_ = surface_chain_symbol(current_symbol_or_default());
     sync_synthetic_badge();
     update_chart();
     update_metrics();
     update_inspector_lineage();
     if (data_inspector_)
-        data_inspector_->set_status(tr("Delayed %1 chain: %2 expiries × %3 strikes from %4")
+        data_inspector_->set_status((databento ? tr("%1 at the close: %2 expiries × %3 strikes from %4")
+                                               : tr("Delayed %1 chain: %2 expiries × %3 strikes from %4"))
                                         .arg(chain->symbol)
                                         .arg(g.cols.size())
                                         .arg(strikes.size())
@@ -1120,18 +1022,45 @@ void SurfaceAnalyticsScreen::update_source_banner() {
     const int active = static_cast<int>(active_chart_);
     QString tone;
     QString text;
-    if (free_chain_ && free_charts_.contains(active)) {
-        const QDateTime at = free_chain_->quote_time.isValid() ? free_chain_->quote_time : free_chain_->fetched_at;
+    if (option_chain_ && chain_charts_.contains(active)) {
+        const QDateTime at =
+            option_chain_->quote_time.isValid() ? option_chain_->quote_time : option_chain_->fetched_at;
         tone = QStringLiteral("delayed");
-        text = tr("DELAYED — %1 option chain from %2, quotes as of %3. Free public data, about 15 minutes behind the "
-                  "market; FETCH loads Databento.")
-                   .arg(free_chain_->symbol,
-                        free_chain_->source_label.isEmpty() ? tr("public delayed quotes") : free_chain_->source_label,
-                        at.toLocalTime().toString(QStringLiteral("d MMM HH:mm")));
+        if (option_chain_->source == QLatin1String("databento")) {
+            const QDate session = at.toTimeZone(QTimeZone("America/New_York")).date();
+            text = tr("CLOSING QUOTES — %1 options from %2 at the close of %3, not live.")
+                       .arg(option_chain_->symbol, option_chain_->source_label, formatting::calendar_date(session));
+            for (const QString& note : option_chain_->notes)
+                text += QLatin1Char(' ') + note;
+        } else if (option_chain_->foreign()) {
+            using fincept::services::options::ExchangeOptionsService;
+            text = tr("%1 option chain from %2: %3, %4. Volatilities computed here from %5.")
+                       .arg(option_chain_->symbol, option_chain_->source_label, option_chain_->delay,
+                            fincept::services::options::exchange::quote_clock(*option_chain_),
+                            ExchangeOptionsService::price_text(*option_chain_));
+        } else {
+            text = tr("DELAYED — %1 option chain from %2, quotes as of %3. Free public data, about 15 minutes behind "
+                      "the market; FETCH loads Databento.")
+                       .arg(option_chain_->symbol,
+                            option_chain_->source_label.isEmpty() ? tr("public delayed quotes")
+                                                                  : option_chain_->source_label,
+                            at.toLocalTime().toString(QStringLiteral("d MMM HH:mm")));
+        }
+        text += QLatin1Char(' ') + tr("Fitted between the quoted strikes, blank outside them.");
+        const auto* z = active_z_grid();
+        const bool empty = !z || std::all_of(z->begin(), z->end(), [](const std::vector<float>& row) {
+            return std::none_of(row.begin(), row.end(), [](float v) { return std::isfinite(v); });
+        });
+        if (empty)
+            text += QLatin1Char(' ') +
+                    (active_chart_ == ChartType::ImpliedDividend && !option_chain_->rates_known
+                         ? tr("Dividends cannot be told from interest without the Treasury curve, which was not loaded "
+                              "when the chain came: REFRESH tries again.")
+                         : tr("It has too few two-sided quotes for this surface."));
     } else if (real_data_charts_.contains(active)) {
         demo_banner_->setVisible(false); // fetched (Databento) or imported data: no caveat
         return;
-    } else if (sa_free_is_option_chart(active_chart_) && !free_loading_symbol_.isEmpty()) {
+    } else if (is_option_chain_chart(active_chart_) && !free_loading_symbol_.isEmpty()) {
         tone = QStringLiteral("loading");
         text = free_queued_ ? tr("Queued — the delayed %1 option chain loads after the other loads running now; the "
                                  "sample surface stays until it arrives.")
@@ -1146,7 +1075,7 @@ void SurfaceAnalyticsScreen::update_source_banner() {
         tone = QStringLiteral("sample");
         const auto& cap = capability_for(active_chart_);
         text = tr("SAMPLE DATA — synthetic values, not a live market surface. Do not trade or quote from this.");
-        if (sa_free_is_option_chart(active_chart_) && !free_failed_symbol_.isEmpty())
+        if (is_option_chain_chart(active_chart_) && !free_failed_symbol_.isEmpty())
             text += QLatin1Char(' ') + tr("No free delayed chain for %1 (%2) — REFRESH retries.")
                                            .arg(free_failed_symbol_, free_failed_message_);
         if (cap.tier != SurfaceTier::DEMO && !DatabentoService::instance().has_api_key())
@@ -1163,18 +1092,66 @@ void SurfaceAnalyticsScreen::update_source_banner() {
 
 bool SurfaceAnalyticsScreen::free_failure_applies() const {
     namespace opt = fincept::services::options;
-    if (free_failed_symbol_.isEmpty() || !sa_free_is_option_chart(active_chart_) ||
+    if (free_failed_symbol_.isEmpty() || !is_option_chain_chart(active_chart_) ||
         real_data_charts_.contains(static_cast<int>(active_chart_)))
         return false;
     return opt::FreeOptionChainService::key_of(free_failed_symbol_) ==
            opt::FreeOptionChainService::key_of(surface_us_chain_symbol(current_symbol_or_default()));
 }
 
+bool SurfaceAnalyticsScreen::show_not_covered_page() {
+    if (us_options_ok_ || !chain_state_ || !view_stack_ || !is_option_chain_chart(active_chart_) ||
+        real_data_charts_.contains(static_cast<int>(active_chart_)) ||
+        core::market::uncovered_option_market().isEmpty())
+        return false;
+    using fincept::services::options::ExchangeOptionsService;
+    const QString home = ExchangeOptionsService::home_country();
+    const bool wait = !home.isEmpty() && home_options_why_.isEmpty();
+    if (wait && !home_options_asked_) {
+        home_options_asked_ = true;
+        ExchangeOptionsService::instance().underlyings(
+            home, this, [this](const ExchangeOptionsService::UnderlyingsPtr& list) {
+                home_options_asked_ = false;
+                if (us_options_ok_ || !control_panel_)
+                    return; // an underlying was picked meanwhile
+                if (!list->ok()) {
+                    home_options_why_ = list->message;
+                    update_chart();
+                    return;
+                }
+                applying_group_symbol_ = true; // a default, nothing the linked group should follow
+                control_panel_->choose_symbol(fincept::services::options::exchange::default_underlying(*list));
+                applying_group_symbol_ = false;
+            });
+    }
+    chain_state_back_ = current_symbol_or_default(); // primary_clicked opens it
+    fincept::ui::EmptyState::Spec s;
+    s.glyph = QStringLiteral("◇");
+    if (wait) {
+        s.title = tr("Looking up the listed options of %1…").arg(core::market::uncovered_option_market());
+    } else {
+        s.title = tr("Options of %1 are not covered yet").arg(core::market::uncovered_option_market());
+        s.message = tr("These surfaces are drawn from the option chains of US stocks, funds and indices (free, delayed "
+                       "by about 15 minutes).");
+        if (!home_options_why_.isEmpty()) {
+            s.note = s.message;
+            s.message = home_options_why_;
+        }
+        s.primary = tr("OPEN US OPTIONS");
+    }
+    s.illustration = true;
+    s.illustration_shape = fincept::ui::LoadingSkeleton::Shape::Chart;
+    chain_state_->apply(s);
+    if (view_stack_->currentWidget() != chain_state_)
+        view_stack_->setCurrentWidget(chain_state_);
+    return true;
+}
+
 bool SurfaceAnalyticsScreen::show_free_failure_page() {
     namespace opt = fincept::services::options;
     if (!chain_state_ || !view_stack_ || !free_failure_applies())
         return false;
-    const QString sym = surface_us_chain_symbol(current_symbol_or_default());
+    const QString sym = surface_chain_symbol(current_symbol_or_default());
     const QString key = opt::FreeOptionChainService::key_of(sym);
     const bool unlisted = free_failed_status_ == QLatin1String("no_options") ||
                           free_failed_status_ == QLatin1String("bad_symbol");
@@ -1187,7 +1164,10 @@ bool SurfaceAnalyticsScreen::show_free_failure_page() {
     fincept::ui::EmptyState::Spec s;
     s.glyph = QStringLiteral("◇");
     s.glyph_tone = unlisted || thin ? fincept::ui::EmptyState::Tone::Warning : fincept::ui::EmptyState::Tone::Danger;
-    if (unlisted) {
+    if (!thin && !opt::ExchangeOptionsService::instance().country_of(sym).isEmpty()) {
+        s.title = tr("No option chain for %1").arg(sym);
+        s.message = free_failed_message_; // the exchange's answer in a sentence
+    } else if (unlisted) {
         s.title = tr("No listed options for %1").arg(sym);
         s.message = tr("The free delayed feed (Cboe, Yahoo Finance as the fallback) has no option chain for %1, so "
                        "there is no surface to draw. Options trade on US-listed stocks, ETFs and indices.")

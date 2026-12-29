@@ -1,7 +1,9 @@
 // src/screens/equity_research/EquityFinancialsCommon.cpp
 #include "screens/equity_research/EquityFinancialsCommon.h"
 
+#include "core/market/InstrumentCurrency.h"
 #include "screens/equity_research/EquityResearchUi.h"
+#include "services/markets/FxRateService.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/theme/Theme.h"
 #include "ui/widgets/PanelHeader.h"
@@ -36,7 +38,29 @@ fin_model::Statement fcm_statement(int st) {
 
 } // namespace
 
-FinBundlePtr fin_bundle(const services::equity::FinancialsData& data, const services::equity::StockInfo& info) {
+fin_an::Context fin_score_context(const services::equity::FinancialsData& data,
+                                  const services::equity::StockInfo& info) {
+    fin_an::Context ctx;
+    ctx.sector = info.sector;
+    ctx.industry = info.industry;
+    if (!(info.market_cap > 0.0)) {
+        ctx.market_cap_note = FcmText::tr("market value not available");
+        return ctx;
+    }
+    // Yahoo gives the market value in the quote's major currency: a London price in pence is no obstacle.
+    const QString quoted = core::market::major_currency(info.currency);
+    const QString filed = fin_reporting_currency(data, info);
+    if (quoted.isEmpty() || filed.isEmpty() || filed == quoted)
+        ctx.market_cap = info.market_cap;
+    else if (const auto rate = services::FxRateService::instance().rate(quoted, filed)) // asks for a missing one
+        ctx.market_cap = info.market_cap * *rate;
+    else
+        ctx.market_cap_note = FcmText::tr("no %1→%2 exchange rate for the market value").arg(quoted, filed);
+    return ctx;
+}
+
+FinBundlePtr fin_bundle(const services::equity::FinancialsData& data, const services::equity::StockInfo& info,
+                        const fin_an::Context& ctx) {
     auto b = std::make_shared<FinBundle>();
     b->symbol = data.symbol;
     b->data = data;
@@ -44,20 +68,8 @@ FinBundlePtr fin_bundle(const services::equity::FinancialsData& data, const serv
     b->fetched_at = data.fetched_at;
     b->stale = data.stale;
     b->has_quarters = !data.q_income.isEmpty() || !data.q_balance.isEmpty() || !data.q_cash_flow.isEmpty();
+    b->waits_for_rate = info.market_cap > 0.0 && !std::isfinite(ctx.market_cap);
 
-    fin_an::Context ctx;
-    ctx.sector = info.sector;
-    ctx.industry = info.industry;
-    // The market value enters Altman's X4 only when it is in the reporting currency: the listing
-    // trades in the currency it reports in (an ADR in USD reporting TWD does not).
-    if (info.market_cap > 0.0) {
-        if (info.financial_currency.isEmpty() || info.financial_currency == info.currency)
-            ctx.market_cap = info.market_cap;
-        else
-            ctx.market_cap_note = FcmText::tr("quoted in %1, reports in %2").arg(info.currency, info.financial_currency);
-    } else {
-        ctx.market_cap_note = FcmText::tr("market value not available");
-    }
     for (int basis = 0; basis < 3; ++basis) {
         b->an[basis] = fin_an::analyse(data, fcm_period(basis), ctx);
         for (int st = 0; st < 3; ++st) {
@@ -68,11 +80,10 @@ FinBundlePtr fin_bundle(const services::equity::FinancialsData& data, const serv
     return b;
 }
 
-QString fin_reporting_currency(const services::equity::StockInfo& info) {
-    if (!info.financial_currency.isEmpty())
-        return fcm_fmt::major_currency(info.financial_currency);
-    if (!info.currency.isEmpty())
-        return fcm_fmt::major_currency(info.currency);
+QString fin_reporting_currency(const services::equity::FinancialsData& data, const services::equity::StockInfo& info) {
+    for (const QString& code : {data.currency, info.financial_currency, info.currency})
+        if (!code.isEmpty())
+            return core::market::major_currency(code);
     return {};
 }
 
@@ -91,6 +102,11 @@ void fin_choose_scale(FinViewState& vs, const FinBundle& b) {
         vs.scale = 1e7;
         vs.scale_word = FcmText::tr("crore");
         vs.decimals = max_abs / 1e7 >= 1000.0 ? 0 : 1;
+    } else if (fcm_fmt::resolve_compact(fcm_fmt::Compact::FromSettings, vs.ccy) == fcm_fmt::Compact::Myriad &&
+               max_abs >= 1e8) {
+        vs.scale = 1e8;
+        vs.scale_word = fcm_fmt::scale_unit(fcm_fmt::Scale::HundredMillion);
+        vs.decimals = max_abs / 1e8 >= 1000.0 ? 0 : 2;
     } else if (max_abs >= 1e11) {
         vs.scale = 1e9;
         vs.scale_word = FcmText::tr("billions");
@@ -108,6 +124,10 @@ void fin_choose_scale(FinViewState& vs, const FinBundle& b) {
         vs.scale_word = FcmText::tr("units");
         vs.decimals = 0;
     }
+}
+
+QString fin_source(const services::equity::FinancialsData& data) {
+    return data.source.isEmpty() ? FcmText::tr("Yahoo Finance") : data.source;
 }
 
 QString fin_amount(double v, const FinViewState& vs) {

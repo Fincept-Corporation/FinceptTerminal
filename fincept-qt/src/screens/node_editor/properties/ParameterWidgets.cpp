@@ -1,5 +1,6 @@
 #include "screens/node_editor/properties/ParameterWidgets.h"
 
+#include "core/i18n/CatalogTexts.h"
 #include "mcp/McpService.h"
 #include "services/agents/AgentService.h"
 #include "services/agents/AgentTypes.h"
@@ -63,7 +64,7 @@ QWidget* ParameterWidgetFactory::create(const ParamDef& param, const QJsonValue&
     layout->setSpacing(4);
 
     // Label
-    auto* label = new QLabel(param.label + (param.required ? " *" : ""));
+    auto* label = new QLabel(i18n::catalog_text(param.label) + (param.required ? " *" : ""));
     label->setStyleSheet(label_style());
     layout->addWidget(label);
 
@@ -72,7 +73,7 @@ QWidget* ParameterWidgetFactory::create(const ParamDef& param, const QJsonValue&
     if (param.type == "string" || param.type == "expression") {
         auto* edit = new QLineEdit;
         edit->setText(current_value.toString(param.default_value.toString()));
-        edit->setPlaceholderText(param.placeholder);
+        edit->setPlaceholderText(i18n::catalog_text(param.placeholder));
         edit->setStyleSheet(QString("QLineEdit { %1 } QLineEdit:focus { border: 1px solid %2; }")
                                 .arg(input_style(), ui::colors::AMBER()));
         layout->addWidget(edit);
@@ -95,7 +96,7 @@ QWidget* ParameterWidgetFactory::create(const ParamDef& param, const QJsonValue&
         QObject::connect(spin, &QDoubleSpinBox::valueChanged, container,
                          [key, on_change](double v) { on_change(key, QJsonValue(v)); });
     } else if (param.type == "boolean") {
-        auto* check = new QCheckBox(param.label);
+        auto* check = new QCheckBox(i18n::catalog_text(param.label));
         check->setChecked(current_value.toBool(param.default_value.toBool()));
         check->setStyleSheet(QString("QCheckBox { color: %1; font-size: " + fincept::ui::fonts::px(-2) + "px; }"
                                      "QCheckBox::indicator {"
@@ -113,16 +114,18 @@ QWidget* ParameterWidgetFactory::create(const ParamDef& param, const QJsonValue&
                          [key, on_change](bool checked) { on_change(key, QJsonValue(checked)); });
     } else if (param.type == "select") {
         auto* combo = new QComboBox;
-        combo->addItems(param.options);
+        for (const QString& option : param.options)
+            combo->addItem(i18n::catalog_text(option), option); // the data is the value
         // A saved value that is not one of the options (an imported "LIVE", a broker
         // that was renamed) used to leave the combo on its FIRST item while the node
         // kept — and ran with — the hidden value. Show the real value instead.
         const QString current_text = current_value.toVariant().toString().isEmpty()
                                          ? param.default_value.toVariant().toString()
                                          : current_value.toVariant().toString();
-        if (!current_text.isEmpty() && combo->findText(current_text) < 0)
-            combo->addItem(current_text);
-        combo->setCurrentText(current_text);
+        if (!current_text.isEmpty() && combo->findData(current_text) < 0)
+            combo->addItem(current_text, current_text);
+        if (const int at = combo->findData(current_text); at >= 0)
+            combo->setCurrentIndex(at);
         combo->setStyleSheet(QString("QComboBox { %1 }"
                                      "QComboBox::drop-down {"
                                      "  background: %2; border: 1px solid %2; width: 18px;"
@@ -135,8 +138,8 @@ QWidget* ParameterWidgetFactory::create(const ParamDef& param, const QJsonValue&
                                       ui::colors::TEXT_PRIMARY(), ui::colors::AMBER(), ui::colors::TEXT_ON_ACCENT()));
         layout->addWidget(combo);
 
-        QObject::connect(combo, &QComboBox::currentTextChanged, container,
-                         [key, on_change](const QString& text) { on_change(key, QJsonValue(text)); });
+        QObject::connect(combo, &QComboBox::currentIndexChanged, container,
+                         [key, on_change, combo](int) { on_change(key, QJsonValue(combo->currentData().toString())); });
     } else if (param.type == "code" || param.type == "json") {
         auto* text_edit = new QPlainTextEdit;
         if (param.type == "json") {
@@ -150,7 +153,7 @@ QWidget* ParameterWidgetFactory::create(const ParamDef& param, const QJsonValue&
         } else {
             text_edit->setPlainText(current_value.toString(param.default_value.toString()));
         }
-        text_edit->setPlaceholderText(param.placeholder);
+        text_edit->setPlaceholderText(i18n::catalog_text(param.placeholder));
         text_edit->setMinimumHeight(80);
         text_edit->setMaximumHeight(200);
         const QString ok_style = QString("QPlainTextEdit { %1 }"
@@ -220,9 +223,10 @@ QWidget* ParameterWidgetFactory::create(const ParamDef& param, const QJsonValue&
             QStringList stars;
             for (const QString& e : allowed_exts)
                 stars << "*." + e;
-            dialog_filter = allowed_exts.join("/").toUpper() + " Files (" + stars.join(" ") + ");;All Files (*)";
+            dialog_filter = QCoreApplication::translate("ParameterWidgetFactory", "%1 Files (%2);;All Files (*)")
+                                .arg(allowed_exts.join("/").toUpper(), stars.join(" "));
         } else {
-            dialog_filter = "All Files (*)";
+            dialog_filter = QCoreApplication::translate("ParameterWidgetFactory", "All Files (*)");
         }
 
         // Populate combo from managed files; select_path forces selection after import

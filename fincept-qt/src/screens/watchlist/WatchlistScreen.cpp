@@ -14,6 +14,7 @@
 #include "screens/watchlist/WatchlistAnalyticsViews.h"
 #include "screens/watchlist/WatchlistColumns.h"
 #include "screens/watchlist/WatchlistDetailPane.h"
+#include "screens/watchlist/WatchlistInsightsView.h"
 #include "screens/watchlist/WatchlistScreenInternal.h"
 #include "screens/watchlist/WatchlistView.h"
 #include "services/cloud/CloudSyncEngine.h"
@@ -316,6 +317,8 @@ WatchlistScreen::WatchlistScreen(QWidget* parent) : QWidget(parent) {
             refresh_map_view();
         else if (view_stack_->currentWidget() == corr_view_)
             refresh_correlation_view();
+        else
+            refresh_insights_view();
     });
     feedback_timer_ = make_timer(7000, true);
     connect(feedback_timer_, &QTimer::timeout, this, &WatchlistScreen::clear_feedback);
@@ -383,6 +386,7 @@ WatchlistScreen::WatchlistScreen(QWidget* parent) : QWidget(parent) {
     auto& alerts = services::WatchlistAlertService::instance();
     connect(&alerts, &services::WatchlistAlertService::alerts_changed, this,
             &WatchlistScreen::refresh_alert_summaries);
+    connect(&alerts, &services::WatchlistAlertService::checks_changed, this, &WatchlistScreen::refresh_alert_summaries);
     connect(&alerts, &services::WatchlistAlertService::alert_fired, this,
             [this](qint64, const QString& symbol, const QString& message) {
                 if (isVisible() && model_->state(symbol))
@@ -450,6 +454,12 @@ void WatchlistScreen::build_ui() {
     splitter_->addWidget(build_main_panel());
     detail_ = new WatchlistDetailPane(splitter_);
     detail_->set_model(model_);
+    detail_->set_year_source([this](const QString& sym) -> std::optional<QVector<services::HistoryPoint>> {
+        const auto it = history_.constFind(sym);
+        if (it != history_.constEnd())
+            return it.value();
+        return history_failed_.contains(sym) ? std::make_optional(QVector<services::HistoryPoint>()) : std::nullopt;
+    });
     splitter_->addWidget(detail_);
     splitter_->setStretchFactor(0, 0);
     splitter_->setStretchFactor(1, 1);
@@ -552,9 +562,11 @@ QWidget* WatchlistScreen::build_top_bar() {
     view_table_btn_ = view_btn(QStringLiteral("table"));
     view_map_btn_ = view_btn(QStringLiteral("map"));
     view_corr_btn_ = view_btn(QStringLiteral("correlation"));
+    view_insights_btn_ = view_btn(QStringLiteral("insights"));
     tl->addWidget(view_table_btn_);
     tl->addWidget(view_map_btn_);
     tl->addWidget(view_corr_btn_);
+    tl->addWidget(view_insights_btn_);
     tl->addSpacing(6);
 
     detail_btn_ = new QPushButton(top_bar_);
@@ -562,6 +574,10 @@ QWidget* WatchlistScreen::build_top_bar() {
     detail_btn_->setCursor(Qt::PointingHandCursor);
     connect(detail_btn_, &QPushButton::toggled, this, [this](bool on) { set_detail_visible(on); });
     tl->addWidget(detail_btn_);
+
+    alerts_btn_ = new QPushButton(top_bar_);
+    connect(alerts_btn_, &QPushButton::clicked, this, &WatchlistScreen::open_all_alerts);
+    tl->addWidget(alerts_btn_);
 
     refresh_btn_ = new QPushButton(top_bar_);
     connect(refresh_btn_, &QPushButton::clicked, this, &WatchlistScreen::on_refresh);
@@ -941,7 +957,8 @@ void WatchlistScreen::refresh_theme() {
     wls_set_css(stock_count_, QStringLiteral("color:%1; font-size:%2px; background:transparent;")
                                   .arg(colors::TEXT_SECONDARY())
                                   .arg(fonts::px(-2)));
-    for (QPushButton* b : {view_table_btn_, view_map_btn_, view_corr_btn_, detail_btn_, refresh_btn_, list_menu_btn_})
+    for (QPushButton* b : {view_table_btn_, view_map_btn_, view_corr_btn_, view_insights_btn_, detail_btn_, alerts_btn_,
+                           refresh_btn_, list_menu_btn_})
         wls_set_css(b, wls_std_btn_style());
 
     wls_set_css(add_bar_, wls_add_bar_css());
@@ -984,6 +1001,7 @@ void WatchlistScreen::style_view_buttons() {
     view_table_btn_->setChecked(view == QLatin1String("table"));
     view_map_btn_->setChecked(view == QLatin1String("map"));
     view_corr_btn_->setChecked(view == QLatin1String("correlation"));
+    view_insights_btn_->setChecked(view == QLatin1String("insights"));
 }
 
 // ── Lifecycle ────────────────────────────────────────────────────────────────
@@ -1033,15 +1051,20 @@ void WatchlistScreen::retranslateUi() {
     view_map_btn_->setToolTip(tr("Market map: size by market cap, colour by performance"));
     view_corr_btn_->setText(tr("CORRELATION"));
     view_corr_btn_->setToolTip(tr("Correlation matrix of daily returns"));
+    view_insights_btn_->setText(tr("INSIGHTS"));
+    view_insights_btn_->setToolTip(
+        tr("Which names lead, which moves are out of the ordinary, how diversified the list is"));
     detail_btn_->setText(tr("DETAIL"));
     detail_btn_->setToolTip(tr("Show the chart, key figures and headlines of the selected row"));
+    update_alerts_button();
     refresh_btn_->setText(tr("REFRESH"));
     refresh_btn_->setToolTip(tr("Refresh quotes (F5 / Ctrl+R)"));
     list_menu_btn_->setText(tr("LIST ▾"));
     list_menu_btn_->setToolTip(tr("Import, export, duplicate, merge, backtest or delete this list"));
 
     add_label_->setText(tr("ADD:"));
-    add_input_->setPlaceholderText(tr("Tickers, e.g. AAPL, RELIANCE, VOD.L, EURUSD=X — or type a name and pick a match (Ctrl+N)"));
+    add_input_->setPlaceholderText(core::market::with_home_symbols(
+        tr("Tickers, e.g. AAPL, RELIANCE, VOD.L, EURUSD=X — or type a name and pick a match (Ctrl+N)")));
     add_btn_->setText(tr("ADD"));
     remove_btn_->setText(tr("REMOVE"));
     remove_btn_->setToolTip(tr("Remove the selected rows (Delete); undo from the message bar"));
@@ -1227,6 +1250,8 @@ void WatchlistScreen::set_view_mode(const QString& view, bool user) {
         page = map_view_;
     else if (view == QLatin1String("correlation"))
         page = corr_view_;
+    else if (view == QLatin1String("insights"))
+        page = insights_page();
     else
         v = QStringLiteral("table");
     view_stack_->setCurrentWidget(page);
@@ -1237,6 +1262,8 @@ void WatchlistScreen::set_view_mode(const QString& view, bool user) {
         refresh_map_view();
     else if (page == corr_view_)
         refresh_correlation_view();
+    else
+        refresh_insights_view();
     if (user)
         layout_edited();
 }
@@ -1401,7 +1428,8 @@ bool WatchlistScreen::open_section(const QString& section, const QString& focus)
         select_focus_later();
         return true;
     }
-    if (lower == QLatin1String("table") || lower == QLatin1String("map") || lower == QLatin1String("correlation")) {
+    if (lower == QLatin1String("table") || lower == QLatin1String("map") || lower == QLatin1String("correlation") ||
+        lower == QLatin1String("insights")) {
         set_view_mode(lower); // the view button's click
         select_focus_later();
         return true;
@@ -1409,6 +1437,10 @@ bool WatchlistScreen::open_section(const QString& section, const QString& focus)
     if (lower == QLatin1String("new")) {
         // The + button's name dialog (modal): after the link has landed; only its OK creates a list.
         QMetaObject::invokeMethod(this, [this]() { on_add_watchlist(); }, Qt::QueuedConnection);
+        return true;
+    }
+    if (lower == QLatin1String("all_alerts")) {
+        QMetaObject::invokeMethod(this, [this]() { open_all_alerts(); }, Qt::QueuedConnection);
         return true;
     }
     if (lower == QLatin1String("alerts")) {
@@ -1458,17 +1490,26 @@ QList<command::CommandItem> wl_command_rows() {
     const QString where = WatchlistScreen::tr("Watchlist");
     const QString screen = QStringLiteral("watchlist");
     return {
-        rows::section(screen, QStringLiteral("table"), WatchlistScreen::tr("Quote table"),
-                      {QStringLiteral("table"), QStringLiteral("quotes"), QStringLiteral("list view"),
-                       QStringLiteral("columns")},
-                      where),
-        rows::section(screen, QStringLiteral("map"), WatchlistScreen::tr("Market map"),
-                      {QStringLiteral("map"), QStringLiteral("treemap"), QStringLiteral("heatmap"),
-                       QStringLiteral("heat map")},
-                      where),
+        rows::section(
+            screen, QStringLiteral("table"), WatchlistScreen::tr("Quote table"),
+            {QStringLiteral("table"), QStringLiteral("quotes"), QStringLiteral("list view"), QStringLiteral("columns")},
+            where),
+        rows::section(
+            screen, QStringLiteral("map"), WatchlistScreen::tr("Market map"),
+            {QStringLiteral("map"), QStringLiteral("treemap"), QStringLiteral("heatmap"), QStringLiteral("heat map")},
+            where),
         rows::section(screen, QStringLiteral("correlation"), WatchlistScreen::tr("Correlation matrix"),
                       {QStringLiteral("correlation"), QStringLiteral("correlations"), QStringLiteral("matrix"),
                        QStringLiteral("diversification")},
+                      where),
+        rows::section(screen, QStringLiteral("insights"), WatchlistScreen::tr("List insights"),
+                      {QStringLiteral("insights"), QStringLiteral("leaders"), QStringLiteral("laggards"),
+                       QStringLiteral("rotation"), QStringLiteral("unusual moves"),
+                       QStringLiteral("independent names")},
+                      where),
+        rows::section(screen, QStringLiteral("all_alerts"), WatchlistScreen::tr("All price alerts"),
+                      {QStringLiteral("alerts"), QStringLiteral("price alerts"), QStringLiteral("my alerts"),
+                       QStringLiteral("alert list")},
                       where),
     };
 }

@@ -558,7 +558,7 @@ void NewsSidePanel::update_deviations(const QVector<QPair<QString, double>>& dev
         hl->setContentsMargins(0, 0, 0, 0);
         hl->setSpacing(4);
 
-        auto* cat_label = new QLabel(category, this);
+        auto* cat_label = new QLabel(services::news_label(category), this);
         cat_label->setObjectName("newsDeviationCategory");
         hl->addWidget(cat_label);
 
@@ -655,9 +655,12 @@ void NewsSidePanel::update_signals(const QVector<services::CorrelationSignal>& s
     for (int i = 0; i < std::min(8, static_cast<int>(sigs.size())); ++i) {
         const auto& sig = sigs[i];
         // "critical" is red, everything else amber (rules in the screen's sheet).
-        auto* lbl = new NewsElidedLabel(sig.detail, this);
+        QString detail = sig.detail;
+        if (!sig.category.isEmpty() && detail.startsWith(sig.category + QLatin1Char(':')))
+            detail.replace(0, sig.category.size(), services::news_label(sig.category));
+        auto* lbl = new NewsElidedLabel(detail, this);
         lbl->setObjectName(sig.severity == QLatin1String("critical") ? "newsSignalCritical" : "newsSignalWarn");
-        lbl->setToolTip(QString("[%1] %2").arg(sig.severity.toUpper(), sig.detail));
+        lbl->setToolTip(QString("[%1] %2").arg(services::news_label(sig.severity.toUpper()), detail));
         signals_layout_->addWidget(lbl);
     }
 }
@@ -713,7 +716,7 @@ void NewsSidePanel::render_saved() {
         auto* btn = new NewsElidedButton(a.headline, this);
         btn->setObjectName("newsTopStoryBtn");
         btn->setToolTip(a.headline + "\n" + a.source + QStringLiteral(" · ") +
-                        ui::formatting::date_time(static_cast<qint64>(a.sort_ts)));
+                        (a.undated ? tr("undated") : ui::formatting::date_time(static_cast<qint64>(a.sort_ts))));
         btn->setFlat(true);
         btn->setCursor(Qt::PointingHandCursor);
         connect(btn, &QPushButton::clicked, this, [this, a]() { emit article_clicked(a); });

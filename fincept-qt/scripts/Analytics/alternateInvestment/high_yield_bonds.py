@@ -12,7 +12,9 @@ from config import (
     MarketData, CashFlow, Performance, AssetParameters, AssetClass,
     Constants, Config
 )
-from base_analytics import AlternativeInvestmentBase, FinancialMath
+from base_analytics import (
+    AlternativeInvestmentBase, FinancialMath, CORPORATE_DEFAULT_5Y, CORPORATE_DEFAULT_SOURCE, YIELD_CONVENTION
+)
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +55,7 @@ class HighYieldBondAnalyzer(AlternativeInvestmentBase):
         self.face_value = parameters.acquisition_price if hasattr(parameters, 'acquisition_price') else Decimal('1000')
         self.coupon_rate = parameters.coupon_rate if hasattr(parameters, 'coupon_rate') else Decimal('0.08')
         self.current_price = parameters.current_market_value if hasattr(parameters, 'current_market_value') else self.face_value
-        self.credit_rating = parameters.credit_rating if hasattr(parameters, 'credit_rating') else 'BB'
+        self.credit_rating = parameters.credit_rating if hasattr(parameters, 'credit_rating') else None
         self.maturity_years = parameters.maturity_years if hasattr(parameters, 'maturity_years') else 5
         self.sector = parameters.sector if hasattr(parameters, 'sector') else 'Industrial'
 
@@ -69,18 +71,10 @@ class HighYieldBondAnalyzer(AlternativeInvestmentBase):
         CFA: YTM = IRR of bond's cash flows
 
         Returns:
-            Yield to maturity
+            Yield to maturity (YIELD_CONVENTION)
         """
-        annual_coupon = self.coupon_rate * self.face_value
-        years = Decimal(str(self.maturity_years))
-
-        # Approximate YTM formula
-        # YTM ≈ [C + (F - P) / n] / [(F + P) / 2]
-        numerator = annual_coupon + (self.face_value - self.current_price) / years
-        denominator = (self.face_value + self.current_price) / Decimal('2')
-
-        ytm = numerator / denominator if denominator > 0 else Decimal('0')
-        return ytm
+        return FinancialMath.redemption_yield(self.current_price, self.coupon_rate * self.face_value,
+                                              self.face_value, self.maturity_years)
 
     def calculate_yield_spread(self, treasury_yield: Decimal) -> Dict[str, Any]:
         """
@@ -108,60 +102,58 @@ class HighYieldBondAnalyzer(AlternativeInvestmentBase):
             'CC': (1500, 3000)
         }
 
-        expected_range = typical_spreads.get(self.credit_rating, (200, 500))
-
-        return {
+        result = {
             'yield_to_maturity': float(ytm),
             'treasury_yield': float(treasury_yield),
             'credit_spread': float(credit_spread),
             'spread_basis_points': float(spread_bps),
-            'typical_spread_range_bps': expected_range,
-            'spread_assessment': 'Wide' if spread_bps > expected_range[1] else
-                                'Narrow' if spread_bps < expected_range[0] else 'Normal'
+            'yield_convention': YIELD_CONVENTION
         }
+        expected_range = typical_spreads.get(self.credit_rating)
+        if expected_range:
+            result['typical_spread_range_bps'] = expected_range
+            result['spread_assessment'] = ('Wide' if spread_bps > expected_range[1] else
+                                           'Narrow' if spread_bps < expected_range[0] else 'Normal')
+        return result
 
-    def estimate_default_probability(self, historical_default_rates: Dict[str, Decimal] = None) -> Dict[str, Any]:
+    def estimate_default_probability(self, historical_default_rates: Dict[str, Decimal] = None,
+                                     recovery_rate: Decimal = None) -> Dict[str, Any]:
         """
         Estimate probability of default based on credit rating
 
         CFA: Historical default rates by rating
 
         Args:
-            historical_default_rates: Custom default rates (optional)
+            historical_default_rates: Custom five-year default rates by rating (optional)
+            recovery_rate: Share of face value recovered in a default (default: 40 %, what credit default
+                swaps assume for senior unsecured debt)
 
         Returns:
-            Default probability analysis
+            Default probability analysis over five years
+
+        Raises:
+            ValueError: when there is no default rate for the rating
         """
-        # Historical cumulative default rates (5-year average from Moody's/S&P)
-        default_rates = historical_default_rates or {
-            'AAA': Decimal('0.0001'),
-            'AA': Decimal('0.0005'),
-            'A': Decimal('0.0015'),
-            'BBB': Decimal('0.0050'),
-            'BB': Decimal('0.0250'),
-            'B': Decimal('0.0800'),
-            'CCC': Decimal('0.2500'),
-            'CC': Decimal('0.4000'),
-            'C': Decimal('0.6000')
-        }
+        default_rates = historical_default_rates or CORPORATE_DEFAULT_5Y
+        if not self.credit_rating:
+            raise ValueError('A default probability needs the credit rating of the bond')
+        if self.credit_rating == CreditRating.D.value:
+            raise ValueError('A bond rated D is already in default: what counts is how much is recovered')
+        if self.credit_rating not in default_rates:
+            raise ValueError(f'No default rate for the credit rating {self.credit_rating}. '
+                             f'Use one of: {", ".join(default_rates)}')
 
-        default_prob = default_rates.get(self.credit_rating, Decimal('0.10'))
+        default_prob = default_rates[self.credit_rating]
         survival_prob = Decimal('1') - default_prob
-
-        # Expected recovery rate (% of face value recovered in default)
-        recovery_rates = {
-            'Senior Secured': Decimal('0.65'),
-            'Senior Unsecured': Decimal('0.50'),
-            'Subordinated': Decimal('0.35'),
-            'Junior Subordinated': Decimal('0.25')
-        }
-        recovery_rate = recovery_rates.get('Senior Unsecured', Decimal('0.50'))
+        if recovery_rate is None:
+            recovery_rate = Decimal('0.40')
 
         # Expected loss
         expected_loss = default_prob * (Decimal('1') - recovery_rate)
 
-        return {
+        result = {
             'credit_rating': self.credit_rating,
+            'horizon_years': 5,
             'default_probability_5yr': float(default_prob),
             'survival_probability': float(survival_prob),
             'expected_recovery_rate': float(recovery_rate),
@@ -170,6 +162,9 @@ class HighYieldBondAnalyzer(AlternativeInvestmentBase):
                          'High' if default_prob > 0.05 else
                          'Moderate' if default_prob > 0.01 else 'Low'
         }
+        if not historical_default_rates:
+            result['default_rate_source'] = CORPORATE_DEFAULT_SOURCE
+        return result
 
     def equity_risk_analysis(self, equity_returns: List[Decimal]) -> Dict[str, Any]:
         """
@@ -210,7 +205,7 @@ class HighYieldBondAnalyzer(AlternativeInvestmentBase):
 
         # Calculate equity beta
         covariance = np.cov(bond_array, equity_array)[0, 1]
-        equity_variance = np.var(equity_array)
+        equity_variance = np.var(equity_array, ddof=1)  # as np.cov
         beta = covariance / equity_variance if equity_variance > 0 else 0
 
         return {
@@ -452,8 +447,11 @@ class HighYieldBondAnalyzer(AlternativeInvestmentBase):
             All key metrics
         """
         ytm = self.calculate_yield_to_maturity()
-        rating_tier = self.get_rating_tier()
-        default_analysis = self.estimate_default_probability()
+        rating_tier = self.get_rating_tier() if self.credit_rating else None
+        try:
+            default_analysis = self.estimate_default_probability()
+        except ValueError as e:
+            default_analysis = {'note': str(e)}
 
         return {
             'security_type': 'High-Yield (Junk) Bond',
@@ -463,6 +461,7 @@ class HighYieldBondAnalyzer(AlternativeInvestmentBase):
             'current_price': float(self.current_price),
             'coupon_rate': float(self.coupon_rate),
             'yield_to_maturity': float(ytm),
+            'yield_convention': YIELD_CONVENTION,
             'maturity_years': self.maturity_years,
             'default_analysis': default_analysis,
             'analysis_category': 'FLAWED',

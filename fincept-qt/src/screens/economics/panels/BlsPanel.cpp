@@ -92,7 +92,7 @@ void BlsPanel::build_controls(QHBoxLayout* thl) {
 
     preset_combo_ = new QComboBox;
     for (const auto& p : kBlsPresets)
-        preset_combo_->addItem(p.label, p.command + "|" + p.series_id);
+        add_choice(preset_combo_, p.label, p.command + "|" + p.series_id);
     preset_combo_->setMinimumHeight(26);
     preset_combo_->setMinimumWidth(240);
 
@@ -139,7 +139,7 @@ void BlsPanel::on_fetch() {
     }
 
     const auto& preset = kBlsPresets[idx];
-    show_loading(tr("Fetching BLS: %1…").arg(preset.label));
+    show_loading(tr("Fetching BLS: %1…").arg(shown_text(preset.label)));
 
     if (preset.command == "get_series") {
         const QString sid = series_input_->text().trimmed().toUpper();

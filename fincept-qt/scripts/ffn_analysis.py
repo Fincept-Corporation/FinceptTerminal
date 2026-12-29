@@ -10,6 +10,9 @@ Input (stdin JSON):
      "benchmark": "SPY",               # its trading days are the calendar of the book-level figures
      "periods_per_year": 252}          # else measured from that calendar
 
+`book` (the current weights) and `benchmark` cover the same days and are measured by the same
+code, so they can be compared line by line.
+
 Definitions (shared with portfolio_metrics.py): volatility = stdev of daily returns ×
 √(observations per year of THAT series' own calendar); Sharpe = (mean − rf/period) /
 stdev × √ppy (arithmetic, not CAGR-based); annualised return = calendar CAGR over
@@ -94,34 +97,45 @@ def _dict_series(s):
     return {idx.strftime("%Y-%m-%d"): float(v) for idx, v in s.items() if v is not None and math.isfinite(float(v))}
 
 
-def portfolio_stats(rets_df, weights_arr, ppy):
-    """Book stats for weights on daily returns (union calendar, closed market = 0)."""
+def level_stats(level, ppy):
+    """What a daily level did from its first to its last day: one rule for the book, the other
+    allocations and the benchmark."""
+    import portfolio_metrics as pm
+
+    vol, sharpe, sortino = pm.sharpe_sortino(level.pct_change(fill_method=None).dropna(), RISK_FREE_RATE, ppy)
+    return {
+        "total_return": float(level.iloc[-1] / level.iloc[0] - 1),
+        "cagr": _cagr(level.iloc[-1] / level.iloc[0], level.index),
+        "cagr_note": _cagr_note(level.index),
+        "volatility": vol,
+        "sharpe": sharpe,
+        "sortino": sortino,
+        "max_drawdown": float((level / level.cummax() - 1.0).min()),
+    }
+
+
+def portfolio_stats(rets_df, weights_arr, ppy, base_day, calendar=None):
+    """Book stats for weights on daily returns (closed market = 0), from the close of `base_day`, the day
+    before the first return. With a `calendar` there is one observation for each of its days: a weekend's
+    crypto move belongs to Monday, or 365 observations a year would be annualised as 252."""
+    import pandas as pd
     import portfolio_metrics as pm
 
     w = np.array(weights_arr, dtype=float)
     w = w / w.sum()
     port = (rets_df.fillna(0.0) * w).sum(axis=1)
     port = port[rets_df.notna().any(axis=1)]
-    cum = (1 + port).cumprod()
-    total_ret = float(cum.iloc[-1] - 1)
-    vol, sharpe, sortino = pm.sharpe_sortino(port, RISK_FREE_RATE, ppy)
-    max_dd = float((cum / cum.cummax() - 1.0).min())
-    return {
-        "total_return": total_ret,
-        "cagr": _cagr(cum.iloc[-1], port.index),
-        "cagr_note": _cagr_note(port.index),
-        "volatility": vol,
-        "sharpe": sharpe,
-        "sortino": sortino,
-        "max_drawdown": max_dd,
-    }
+    if calendar is not None:
+        port = pm.compound_onto(port, calendar).reindex(calendar).fillna(0.0)
+    return level_stats(pd.concat([pd.Series({base_day: 1.0}), (1 + port).cumprod()]), ppy)
 
 
 def compute_ffn(symbols, weights, period, base, currencies, bench, ppy_in):
     import pandas as pd
     import portfolio_metrics as pm
 
-    mk = pm.load_market(symbols, currencies, base, bench or pm.GLOBAL_BENCHMARK, period)
+    bench = bench or pm.GLOBAL_BENCHMARK
+    mk = pm.load_market(symbols, currencies, base, bench, period)
     closes = mk["closes_base"]
     result = {}
     for sym in symbols:
@@ -181,23 +195,38 @@ def compute_ffn(symbols, weights, period, base, currencies, bench, ppy_in):
                 rolling_out[f"{s1}_{s2}"] = _dict_series(rc)
     result["rolling_corr"] = rolling_out
 
-    # Allocation alternatives: from the date every holding has prices, union calendar
+    # The book and the benchmark: from the date every holding has prices, union calendar
     # (a market holiday is a zero-return day for that line, not a deleted day).
+    start = max(closes[s].index[1] for s in valid_syms)
+    ret_df = pd.DataFrame({s: closes[s].pct_change(fill_method=None) for s in valid_syms}).sort_index()
+    base_day = ret_df.index[ret_df.index < start].max()
+    ret_df = ret_df[ret_df.index >= start]
+    bench_level = mk["bench_level"]
+    calendar = None
+    if bench_level is not None and bench_level.index[0] <= base_day:
+        ppy = ppy_in or pm.calendar_periods_per_year(bench_level.index)
+        bench_level = pd.concat([bench_level[bench_level.index <= base_day].tail(1),
+                                 bench_level[(bench_level.index > base_day) & (bench_level.index <= ret_df.index[-1])]])
+        calendar = bench_level.index[1:]
+    else:  # nothing to compare with, and no calendar of its own
+        ppy = pm.calendar_periods_per_year(ret_df.index)
+    n = len(valid_syms)
+    equal_w = {s: round(1.0 / n, 6) for s in valid_syms}
+    cur = np.array([weights.get(s, 0.0) for s in valid_syms], dtype=float)
+    current_w = {s: round(float(cur[i] / cur.sum()), 6) for i, s in enumerate(valid_syms)} \
+        if cur.sum() > 0 else dict(equal_w)
+    if len(ret_df) >= 30:
+        result["book"] = portfolio_stats(ret_df, [current_w[s] for s in valid_syms], ppy, base_day, calendar)
+        if calendar is not None:
+            result["benchmark"] = dict(level_stats(bench_level, ppy), symbol=bench)
+        else:
+            mk["warnings"].append(f"{bench} has no history for the days of this book: no comparison")
+
+    # Allocation alternatives, on the same days.
     opt_out = {}
-    if len(valid_syms) >= 2:
-        start = max(closes[s].index[1] for s in valid_syms if len(closes[s]) > 1)
-        ret_df = pd.DataFrame({s: closes[s].pct_change(fill_method=None) for s in valid_syms}).sort_index()
-        ret_df = ret_df[ret_df.index >= start]
-        bench_level = mk["bench_level"]
-        ppy = ppy_in or (pm.calendar_periods_per_year(bench_level.index) if bench_level is not None
-                         else pm.calendar_periods_per_year(ret_df.index))
-        n = len(valid_syms)
+    if n >= 2:
         if len(ret_df) >= 30:
             filled = ret_df.fillna(0.0)
-            equal_w = {s: round(1.0 / n, 6) for s in valid_syms}
-            cur = np.array([weights.get(s, 0.0) for s in valid_syms], dtype=float)
-            current_w = {s: round(float(cur[i] / cur.sum()), 6) for i, s in enumerate(valid_syms)} \
-                if cur.sum() > 0 else dict(equal_w)
             notes = []
             erc_w = None
             try:
@@ -221,14 +250,16 @@ def compute_ffn(symbols, weights, period, base, currencies, bench, ppy_in):
                 if wd is None:
                     continue
                 try:
-                    stats[name] = portfolio_stats(ret_df, [wd.get(s, 0.0) for s in valid_syms], ppy)
+                    stats[name] = portfolio_stats(ret_df, [wd.get(s, 0.0) for s in valid_syms], ppy, base_day,
+                                                  calendar)
                 except Exception as e:
                     print(f"[ffn_analysis] stats for {name} failed: {e}", file=sys.stderr)
             opt_out = {"erc": erc_w, "inv_vol": inv_vol_w, "equal": equal_w, "current": current_w, "stats": stats,
                        "start": ret_df.index[0].strftime("%Y-%m-%d"), "periods_per_year": ppy, "notes": notes}
     result["optimization"] = opt_out
     result["meta"] = {"base_currency": base, "period": period, "risk_free_rate": RISK_FREE_RATE,
-                      "cagr_min_span_days": CAGR_MIN_SPAN_DAYS,
+                      "benchmark": bench, "start": base_day.strftime("%Y-%m-%d"),
+                      "end": ret_df.index[-1].strftime("%Y-%m-%d"), "cagr_min_span_days": CAGR_MIN_SPAN_DAYS,
                       "warnings": mk["warnings"], "symbols_missing": [s for s in symbols if s not in result]}
     return result
 

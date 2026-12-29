@@ -2,6 +2,14 @@
 Numbeo Data Fetcher
 Numbeo: Cost of living, quality of life, crime, healthcare,
 property prices by city/country (free key required via NUMBEO_API_KEY).
+
+Commands:
+  cost_of_living [city] [currency=USD]
+  quality_of_life [city]
+  crime [city]
+  healthcare [city]
+  property [city]
+  cpi [city] [year]     (without a year: last year)
 """
 import sys
 import json
@@ -68,9 +76,14 @@ def get_property_prices(city: str = "New York, NY") -> Any:
     return _make_request("indices", params)  # property_price_to_income_ratio, mortgage/rent indices
 
 
-def get_historical_cpi(city: str = "New York, NY", year: int = 2023) -> Any:
-    params = {"query": city, "year": year}
+def get_historical_cpi(city: str = "New York, NY", year: int = None) -> Any:
+    params = {"query": city, "year": year or int(fc.ago(years=1, fmt="%Y"))}
     return _make_request("historical_city_prices", params)
+
+
+def _arg(args, index, default=None):
+    """One argument; the default when it is missing or empty."""
+    return args[index] if len(args) > index and args[index] else default
 
 
 def main(args=None):
@@ -98,8 +111,8 @@ def main(args=None):
         city = args[1] if len(args) > 1 else "New York, NY"
         result = get_property_prices(city)
     elif command == "cpi":
-        city = args[1] if len(args) > 1 else "New York, NY"
-        year = int(args[2]) if len(args) > 2 else 2023
+        city = _arg(args, 1, "New York, NY")
+        year = int(_arg(args, 2) or 0)
         result = get_historical_cpi(city, year)
     print(fincept_json.dumps(result))
 

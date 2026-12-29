@@ -1,6 +1,8 @@
 #include "screens/markets/MarketsPulseRibbon.h"
 
+#include "core/instrument/QuoteMeaning.h"
 #include "core/instrument/VenueSymbols.h"
+#include "core/market/MarketProfile.h"
 #include "screens/markets/MarketsLogic.h"
 #include "screens/markets/MarketsQuoteStore.h"
 #include "screens/markets/MarketsStyle.h"
@@ -20,6 +22,7 @@
 #include <QTimeZone>
 
 #include <cmath>
+#include <utility>
 
 namespace fincept::screens {
 
@@ -27,24 +30,52 @@ namespace fmt = fincept::ui::formatting;
 
 namespace {
 
-/// The tiles, in priority order (the rightmost drop first when narrow). Canonical
-/// market-data symbols; labels translated at use.
 struct PulseDef {
-    const char* symbol;
-    const char* label;
+    QString symbol;
+    QString label;
 };
-constexpr PulseDef kPulse[] = {
-    {"^GSPC", QT_TRANSLATE_NOOP("MarketsPulseRibbon", "S&P 500")},
-    {"^NDX", QT_TRANSLATE_NOOP("MarketsPulseRibbon", "NASDAQ 100")},
-    {"^DJI", QT_TRANSLATE_NOOP("MarketsPulseRibbon", "DOW")},
-    {"^RUT", QT_TRANSLATE_NOOP("MarketsPulseRibbon", "RUSSELL 2K")},
-    {"^VIX", QT_TRANSLATE_NOOP("MarketsPulseRibbon", "VIX")},
-    {"^TNX", QT_TRANSLATE_NOOP("MarketsPulseRibbon", "US 10Y")},
-    {"DX-Y.NYB", QT_TRANSLATE_NOOP("MarketsPulseRibbon", "DOLLAR")},
-    {"GC=F", QT_TRANSLATE_NOOP("MarketsPulseRibbon", "GOLD")},
-    {"CL=F", QT_TRANSLATE_NOOP("MarketsPulseRibbon", "WTI")},
-    {"BTC-USD", QT_TRANSLATE_NOOP("MarketsPulseRibbon", "BITCOIN")},
+
+/// The tiles, in priority order (the rightmost drop first when narrow): the leading indices, the
+/// volatility gauge and the currency of the user's market, and the references every market watches.
+/// Canonical market-data symbols; labels translated at use.
+QVector<PulseDef> mpr_defs() {
+    const auto& home = core::market::MarketProfileStore::instance().current();
+    QVector<PulseDef> out;
+    if (home.id == QLatin1String("US") || home.id == QLatin1String("GLOBAL")) {
+        out = {{QStringLiteral("^GSPC"), QStringLiteral("S&P 500")},
+               {QStringLiteral("^NDX"), QStringLiteral("NASDAQ 100")},
+               {QStringLiteral("^DJI"), QStringLiteral("DOW")},
+               {QStringLiteral("^RUT"), QStringLiteral("RUSSELL 2K")},
+               {QStringLiteral("^VIX"), QStringLiteral("VIX")},
+               {QStringLiteral("^TNX"), QStringLiteral("US 10Y")},
+               {QStringLiteral("DX-Y.NYB"), QStringLiteral("DOLLAR")}};
+    } else {
+        for (const auto& i : home.indices.mid(0, 4))
+            out.append({i.symbol, i.label.toUpper()});
+        const QString gauge = home.volatility.value(0, QStringLiteral("^VIX"));
+        out.append({gauge, gauge == QLatin1String("^VIX") ? QStringLiteral("VIX") : QStringLiteral("VOLATILITY")});
+        out.append({home.fx.first().symbol, home.fx.first().label});
+        out.append({QStringLiteral("^TNX"), QStringLiteral("US 10Y")});
+    }
+    out += {{QStringLiteral("GC=F"), QStringLiteral("GOLD")},
+            {QStringLiteral("CL=F"), QStringLiteral("WTI")},
+            {QStringLiteral("BTC-USD"), QStringLiteral("BITCOIN")}};
+    return out;
+}
+
+/// Marks the labels above for translation; index names and currency pairs are proper names.
+[[maybe_unused]] const char* const kMprLabels[] = {
+    QT_TRANSLATE_NOOP("MarketsPulseRibbon", "S&P 500"),    QT_TRANSLATE_NOOP("MarketsPulseRibbon", "NASDAQ 100"),
+    QT_TRANSLATE_NOOP("MarketsPulseRibbon", "DOW"),        QT_TRANSLATE_NOOP("MarketsPulseRibbon", "RUSSELL 2K"),
+    QT_TRANSLATE_NOOP("MarketsPulseRibbon", "VIX"),        QT_TRANSLATE_NOOP("MarketsPulseRibbon", "US 10Y"),
+    QT_TRANSLATE_NOOP("MarketsPulseRibbon", "DOLLAR"),     QT_TRANSLATE_NOOP("MarketsPulseRibbon", "GOLD"),
+    QT_TRANSLATE_NOOP("MarketsPulseRibbon", "WTI"),        QT_TRANSLATE_NOOP("MarketsPulseRibbon", "BITCOIN"),
+    QT_TRANSLATE_NOOP("MarketsPulseRibbon", "VOLATILITY"),
 };
+
+QString mpr_label(const QString& english) {
+    return QCoreApplication::translate("MarketsPulseRibbon", english.toUtf8().constData());
+}
 
 constexpr int kTileSpacing = 6;
 
@@ -63,23 +94,7 @@ MarketsPulseRibbon::MarketsPulseRibbon(MarketsQuoteStore* store, QWidget* parent
     auto* row = new QHBoxLayout(this);
     row->setContentsMargins(8, 6, 8, 6);
     row->setSpacing(kTileSpacing);
-    for (const auto& d : kPulse) {
-        Tile t;
-        t.symbol = QString::fromLatin1(d.symbol);
-        t.label = d.label;
-        t.tile = new ui::StatTile(QCoreApplication::translate("MarketsPulseRibbon", d.label), this);
-        t.tile->set_compact(true);
-        t.tile->set_clickable(true);
-        // Width comes from the ribbon (equal stretch); the visible count guarantees each
-        // shown tile at least ui::metrics::width(124) (apply_visible_count).
-        t.tile->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-        t.tile->set_state(ui::StatTile::State::Loading);
-        t.tile->installEventFilter(this);
-        const QString sym = t.symbol;
-        connect(t.tile, &ui::StatTile::clicked, this, [this, sym]() { emit symbol_selected(sym); });
-        row->addWidget(t.tile, 1);
-        tiles_.append(t);
-    }
+    build_tiles();
     if (store_) {
         connect(store_, &MarketsQuoteStore::rows_changed, this, &MarketsPulseRibbon::update_tiles);
         // Age alone can make a tile stale: re-evaluated with the coverage tick.
@@ -91,11 +106,48 @@ MarketsPulseRibbon::MarketsPulseRibbon(MarketsQuoteStore* store, QWidget* parent
     }
     for (int i = 0; i < tiles_.size(); ++i)
         update_tile(i);
+    // Another market: its own indices, gauge and currency lead.
+    connect(&core::market::MarketProfileStore::instance(), &core::market::MarketProfileStore::profile_changed, this,
+            [this](const QString&) {
+                build_tiles();
+                apply_visible_count();
+                for (int i = 0; i < tiles_.size(); ++i)
+                    update_tile(i);
+                emit symbols_changed();
+            });
     // Currency / number / clock format changed: re-render every tile from the store's rows.
     fmt::on_format_changed(this, [this]() {
         for (int i = 0; i < tiles_.size(); ++i)
             update_tile(i);
     });
+}
+
+void MarketsPulseRibbon::build_tiles() {
+    for (const Tile& t : std::as_const(tiles_)) {
+        layout()->removeWidget(t.tile);
+        t.tile->hide();
+        t.tile->deleteLater();
+    }
+    tiles_.clear();
+    shown_ = -1;
+    for (const PulseDef& d : mpr_defs()) {
+        Tile t;
+        t.symbol = d.symbol;
+        t.label = d.label;
+        t.tile = new ui::StatTile(mpr_label(d.label), this);
+        t.tile->set_compact(true);
+        t.tile->set_clickable(true);
+        // Width comes from the ribbon (equal stretch); the visible count guarantees each
+        // shown tile at least ui::metrics::width(124) (apply_visible_count).
+        t.tile->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        t.tile->set_state(ui::StatTile::State::Loading);
+        t.tile->installEventFilter(this);
+        const QString sym = t.symbol;
+        connect(t.tile, &ui::StatTile::clicked, this, [this, sym]() { emit symbol_selected(sym); });
+        layout()->addWidget(t.tile);
+        static_cast<QHBoxLayout*>(layout())->setStretchFactor(t.tile, 1);
+        tiles_.append(t);
+    }
 }
 
 QStringList MarketsPulseRibbon::symbols() const {
@@ -137,9 +189,12 @@ void MarketsPulseRibbon::update_tile(int index) {
     const int dir = markets_logic::direction_of(q.change);
     const QString arrow = dir > 0 ? QString::fromUtf8("\xe2\x96\xb2") // ▲
                                   : (dir < 0 ? QString::fromUtf8("\xe2\x96\xbc") : QStringLiteral("=")); // ▼
-    t.tile->set_sub_label(QStringLiteral("%1 %2   %3")
-                              .arg(arrow, fmt::pct(std::abs(q.change_pct), 2, false),
-                                   fmt::price_change(q.change, q.price, inst)));
+    if (core::instrument::is_yield(t.symbol))
+        t.tile->set_sub_label(QStringLiteral("%1 %2").arg(arrow, fmt::bp(std::abs(q.change) * 100.0, 1, false)));
+    else
+        t.tile->set_sub_label(
+            QStringLiteral("%1 %2   %3")
+                .arg(arrow, fmt::pct(std::abs(q.change_pct), 2, false), fmt::price_change(q.change, q.price, inst)));
     // Direction for every tile (VIX and yields too): price direction, not good / bad.
     t.tile->set_tone(dir > 0 ? ui::StatTile::Tone::Positive
                              : (dir < 0 ? ui::StatTile::Tone::Negative : ui::StatTile::Tone::Neutral));
@@ -173,8 +228,9 @@ void MarketsPulseRibbon::update_tile(int index) {
     if (!r->error.isEmpty())
         t.tile->set_state(ui::StatTile::State::Stale, r->error);
     // A closed market's quote is kept for its session, not re-published every 30 s: old
-    // but still current is not stale.
-    else if (age > markets_logic::kStaleFloorMs && !services::MarketDataService::quote_is_current(t.symbol))
+    // but still current is not stale. A saved quote is, however lately it was saved.
+    else if (r->quote.stale ||
+             (age > markets_logic::kStaleFloorMs && !services::MarketDataService::quote_is_current(t.symbol)))
         t.tile->set_state(ui::StatTile::State::Stale,
                           tr("last refreshed %1").arg(fmt::relative(r->quote_ms / 1000)));
     else
@@ -225,7 +281,7 @@ void MarketsPulseRibbon::changeEvent(QEvent* e) {
 
 void MarketsPulseRibbon::retranslate() {
     for (int i = 0; i < tiles_.size(); ++i) {
-        tiles_[i].tile->set_label(QCoreApplication::translate("MarketsPulseRibbon", tiles_[i].label));
+        tiles_[i].tile->set_label(mpr_label(tiles_[i].label));
         update_tile(i);
     }
 }

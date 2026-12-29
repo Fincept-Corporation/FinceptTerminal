@@ -29,6 +29,8 @@ class KeySortProxy;
 
 namespace fincept::ui::algo {
 
+class TradeEvidencePanel;
+
 /// Renders a BacktestEngine result in the Algo tab's dense style (object names of the Algo kit's
 /// root stylesheet; no setStyleSheet):
 ///
@@ -98,6 +100,7 @@ class BacktestReportPanel : public QWidget {
     QWidget* build_costs_page(QWidget* parent);
     QWidget* build_assumptions_page(QWidget* parent);
     QWidget* build_distribution_page(QWidget* parent);
+    TradeEvidencePanel* evidence_ = nullptr;
     void show_state(const QString& title, const QString& detail, bool busy, bool error);
     void apply_idle_spec();
     void render_result();
@@ -107,6 +110,7 @@ class BacktestReportPanel : public QWidget {
     void populate_price();
     void populate_monthly();
     void populate_distribution();
+    void populate_evidence();
     void populate_trades();
     void populate_costs();
     void populate_assumptions();

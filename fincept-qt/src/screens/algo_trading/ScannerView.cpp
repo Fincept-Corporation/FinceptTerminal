@@ -54,19 +54,9 @@ QString scv_tr(const char* text, const char* disambiguation = nullptr, int n = -
     return QCoreApplication::translate("fincept::screens::ScannerView", text, disambiguation, n);
 }
 
-/// "RSI < 30", "MACD.histogram > 0" — the rule as the scan reports it.
+/// The rule as written; a scan remembered from an older version only has the indicator's name.
 QString scv_rule_text(const QJsonObject& c) {
-    const QString fld = c.value(QStringLiteral("field")).toString();
-    const QString op = c.value(QStringLiteral("operator")).toString();
-    QString rhs;
-    if (op != QLatin1String("rising") && op != QLatin1String("falling"))
-        rhs = fmt::number(c.value(QStringLiteral("value")).toDouble(), 2);
-    QString opt = op;
-    opt.replace(QLatin1Char('_'), QLatin1Char(' '));
-    return QStringLiteral("%1%2 %3 %4")
-        .arg(c.value(QStringLiteral("indicator")).toString(),
-             fld.isEmpty() || fld == QLatin1String("value") ? QString() : QLatin1Char('.') + fld, opt, rhs)
-        .trimmed();
+    return c.value(QStringLiteral("text")).toString(c.value(QStringLiteral("indicator")).toString());
 }
 
 QString scv_value_text(double v) {
@@ -82,6 +72,7 @@ struct ScannerView::Row {
         QString text;
         bool met = false;
         double value = kScvNaN;
+        double against = kScvNaN; ///< the other side of "Close > SMA(50)", on this symbol
         QString error;
         QString reason;
     };
@@ -528,6 +519,8 @@ void ScannerView::set_scan(const QJsonObject& payload, const std::function<QStri
             rule.met = c.value(QStringLiteral("met")).toBool();
             const QJsonValue computed = c.value(QStringLiteral("computed"));
             rule.value = computed.isDouble() ? computed.toDouble() : kScvNaN;
+            if (c.value(QStringLiteral("value_moves")).toBool())
+                rule.against = c.value(QStringLiteral("value")).toDouble(kScvNaN);
             rule.error = c.value(QStringLiteral("error")).toString();
             rule.reason = c.value(QStringLiteral("bias_reason")).toString();
             if (rule.met && !rule.reason.isEmpty())
@@ -648,9 +641,12 @@ void ScannerView::update_detail_values() {
         text->setObjectName(QStringLiteral("algoKey"));
         text->setWordWrap(true);
         text->setToolTip(rule.reason);
-        auto* value = new QLabel(std::isfinite(rule.value) ? scv_value_text(rule.value)
-                                                           : (rule.error.isEmpty() ? fmt::placeholder() : rule.error),
-                                 line);
+        QString value_text = rule.error.isEmpty() ? fmt::placeholder() : rule.error;
+        if (std::isfinite(rule.value))
+            value_text = std::isfinite(rule.against)
+                             ? scv_tr("%1 vs %2").arg(scv_value_text(rule.value), scv_value_text(rule.against))
+                             : scv_value_text(rule.value);
+        auto* value = new QLabel(value_text, line);
         value->setObjectName(QStringLiteral("algoValue"));
         value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         value->setToolTip(scv_tr("The value the rule was evaluated on"));

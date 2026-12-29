@@ -1,8 +1,9 @@
 #include "screens/crypto_center/tabs/ActivityTab.h"
-#include "screens/crypto_center/CryptoCenterText.h"
 
 #include "core/logging/Logger.h"
 #include "datahub/DataHub.h"
+#include "screens/crypto_center/CryptoCenterText.h"
+#include "screens/crypto_center/panels/TokenFlowPanel.h"
 #include "services/wallet/WalletService.h"
 #include "services/wallet/WalletTypes.h"
 #include "storage/secure/SecureStorage.h"
@@ -165,13 +166,16 @@ void ActivityTab::build_ui() {
     table_->setShowGrid(false);
     table_->setAlternatingRowColors(false);
     table_->setSortingEnabled(false);
-    root->addWidget(table_, 1);
+    root->addWidget(table_, 3);
 
     // Footer hint
     footer_ = new QLabel(tr("No transactions yet."), this);
     footer_->setObjectName(QStringLiteral("activityTabFooter"));
     footer_->setWordWrap(true);
     root->addWidget(footer_);
+
+    flows_ = new panels::TokenFlowPanel(this);
+    root->addWidget(flows_, 2);
 
     connect(filter_all_, &QPushButton::clicked, this, &ActivityTab::on_filter_changed);
     connect(filter_swap_, &QPushButton::clicked, this, &ActivityTab::on_filter_changed);
@@ -253,13 +257,15 @@ void ActivityTab::on_wallet_disconnected() {
 void ActivityTab::refresh_subscription() {
     auto& hub = fincept::datahub::DataHub::instance();
     if (!current_topic_.isEmpty()) {
-        hub.unsubscribe(this, current_topic_);
+        hub.unsubscribe(this); // the list and the balance
         current_topic_.clear();
     }
     if (current_pubkey_.isEmpty())
         return;
     current_topic_ = QStringLiteral("wallet:activity:%1").arg(current_pubkey_);
     hub.subscribe(this, current_topic_, [this](const QVariant& v) { on_activity_update(v); });
+    hub.subscribe(this, QStringLiteral("wallet:balance:%1").arg(current_pubkey_),
+                  [this](const QVariant&) { update_flows(); });
     // force=false: a tab switch must not re-hit Helius/RPC while the cached feed is fresh.
     hub.request(current_topic_, /*force=*/false);
 }
@@ -270,7 +276,28 @@ void ActivityTab::on_activity_update(const QVariant& v) {
         has_data_ = true;
         fetch_error_.clear();
         rebuild_table();
+        update_flows();
     }
+}
+
+void ActivityTab::update_flows() {
+    if (latest_.isEmpty())
+        return; // hidden, see update_view_state()
+    // The last known values, as the bar above shows them: a price that is being refreshed is still a price.
+    auto& hub = fincept::datahub::DataHub::instance();
+    const auto balance =
+        hub.peek_raw(QStringLiteral("wallet:balance:%1").arg(current_pubkey_)).value<fincept::wallet::WalletBalance>();
+    QHash<QString, double> price_usd;
+    const auto look_up = [&hub, &price_usd](const QString& mint) {
+        const auto price =
+            hub.peek_raw(QStringLiteral("market:price:token:%1").arg(mint)).value<fincept::wallet::TokenPrice>();
+        if (price.valid)
+            price_usd.insert(mint, price.usd);
+    };
+    look_up(QString::fromLatin1(fincept::wallet::kWrappedSolMint));
+    for (const auto& token : balance.tokens)
+        look_up(token.mint);
+    flows_->set_activity(latest_, fincept::wallet::tokens_now(balance, price_usd));
 }
 
 void ActivityTab::on_topic_error(const QString& topic, const QString& error) {
@@ -331,6 +358,7 @@ void ActivityTab::update_view_state(int filtered_rows) {
     footer_->setVisible(show_table);
     // The filter chips only mean something over a list of transactions.
     const bool chips = has_data_ && !latest_.isEmpty();
+    flows_->setVisible(chips);
     for (QPushButton* b : {filter_all_, filter_swap_, filter_send_, filter_receive_, filter_other_}) {
         if (b)
             b->setVisible(chips);

@@ -2,6 +2,7 @@
 #include "screens/algo_trading/AlertsView.h"
 
 #include "core/agent/AgentRiskMarkers.h"
+#include "core/market/MarketProfile.h"
 #include "services/algo_trading/AlgoTradingTypes.h"
 #include "ui/formatting/DateFormat.h"
 #include "ui/formatting/NumberFormat.h"
@@ -165,7 +166,11 @@ void AlertsView::build_ui() {
                 case kAvColRule:
                     return r.rule_text;
                 case kAvColStatus:
-                    return r.status.toUpper();
+                    return r.note.isEmpty() ? r.status.toUpper()
+                                            : QStringLiteral("%1 %2/%3")
+                                                  .arg(r.status.toUpper())
+                                                  .arg(r.symbols_decided)
+                                                  .arg(r.symbols_checked);
                 case kAvColOn:
                     return r.active ? AlertsView::tr("ON") : AlertsView::tr("OFF");
                 case kAvColPoll:
@@ -205,6 +210,8 @@ void AlertsView::build_ui() {
             return {};
         }
         if (role == Qt::ForegroundRole) {
+            if (col == kAvColStatus && !r.note.isEmpty() && av_status_tone(r.status) != kit::Tone::Danger)
+                return kit::tone_color(kit::Tone::Warn);
             if (col == kAvColStatus)
                 return kit::tone_color(av_status_tone(r.status));
             if (col == kAvColOn)
@@ -214,6 +221,8 @@ void AlertsView::build_ui() {
         if (role == Qt::ToolTipRole) {
             if (col == kAvColRule || col == kAvColSymbols)
                 return col == kAvColRule ? r.rule_text : r.symbols_text;
+            if (col == kAvColStatus)
+                return r.note;
             if (col == kAvColOn)
                 return r.active ? AlertsView::tr("Watching: checked on every poll")
                                 : AlertsView::tr("Disabled: not checked until it is enabled again");
@@ -430,13 +439,19 @@ QWidget* AlertsView::build_composer(QWidget* parent) {
     slot_l->setContentsMargins(0, 0, 0, 0);
     slot_l->setSpacing(0);
     sh->addWidget(symbols_slot_, 1);
-    // nifty50_symbols() holds the 20 largest NIFTY constituents, not all 50.
+    // Quick lists of the user's market: in India the 20 largest NIFTY constituents (nifty50_symbols()
+    // does not hold all 50) and the BANK NIFTY, elsewhere the market's best known large caps.
     nifty_btn_ = kit::make_tool_button(QString(), QString(), sym_row);
     bank_btn_ = kit::make_tool_button(QString(), QString(), sym_row);
-    connect(nifty_btn_, &QPushButton::clicked, this,
-            [this]() { emit quick_symbols_requested(services::algo::nifty50_symbols()); });
+    connect(nifty_btn_, &QPushButton::clicked, this, [this]() {
+        const auto& home = core::market::MarketProfileStore::instance().current();
+        emit quick_symbols_requested(home.id == QLatin1String("IN") ? services::algo::nifty50_symbols() : home.movers,
+                                     home.venues.value(0));
+    });
+    connect(&core::market::MarketProfileStore::instance(), &core::market::MarketProfileStore::profile_changed, this,
+            [this](const QString&) { label_quick_lists(); });
     connect(bank_btn_, &QPushButton::clicked, this,
-            [this]() { emit quick_symbols_requested(services::algo::bank_nifty_symbols()); });
+            [this]() { emit quick_symbols_requested(services::algo::bank_nifty_symbols(), QStringLiteral("NSE")); });
     sh->addWidget(nifty_btn_, 0, Qt::AlignTop);
     sh->addWidget(bank_btn_, 0, Qt::AlignTop);
     v->addWidget(sym_row);
@@ -457,6 +472,17 @@ QWidget* AlertsView::build_composer(QWidget* parent) {
     QWidget::setTabOrder(account_combo_, interval_spin_);
     QWidget::setTabOrder(interval_spin_, providers_check_);
     return cp.frame;
+}
+
+void AlertsView::label_quick_lists() {
+    const auto& home = core::market::MarketProfileStore::instance().current();
+    const bool india = home.id == QLatin1String("IN");
+    nifty_btn_->setText(india ? tr("NIFTY TOP 20") : tr("LARGE CAPS"));
+    nifty_btn_->setToolTip(india ? tr("The 20 largest NIFTY 50 constituents")
+                                 : tr("Large caps of %1").arg(core::market::market_profile_name(home)));
+    bank_btn_->setText(tr("BANK NIFTY"));
+    bank_btn_->setToolTip(tr("The BANK NIFTY constituents"));
+    bank_btn_->setVisible(india);
 }
 
 void AlertsView::retranslate() {
@@ -511,10 +537,7 @@ void AlertsView::retranslate() {
     providers_check_->setText(tr("PROVIDERS"));
     providers_check_->setToolTip(tr("Also send the alert to your external notification providers"));
     providers_check_->setAccessibleName(tr("Send to external providers"));
-    nifty_btn_->setText(tr("NIFTY TOP 20"));
-    nifty_btn_->setToolTip(tr("The 20 largest NIFTY 50 constituents"));
-    bank_btn_->setText(tr("BANK NIFTY"));
-    bank_btn_->setToolTip(tr("The BANK NIFTY constituents"));
+    label_quick_lists();
     update_row_actions();
     if (watches_stack_->currentIndex() == kAvPageState)
         show_watches_page();

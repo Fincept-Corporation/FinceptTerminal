@@ -2,8 +2,8 @@
 #include "screens/portfolio/views/CustomIndexView.h"
 
 #include "core/logging/Logger.h"
+#include "core/market/InstrumentCurrency.h"
 #include "screens/portfolio/PortfolioFormat.h"
-#include "services/portfolio/PortfolioService.h"
 #include "ui/charts/TimeSeriesChart.h"
 #include "ui/formatting/DateFormat.h"
 #include "ui/formatting/FormatWidgets.h"
@@ -26,24 +26,25 @@
 
 namespace fincept::screens {
 
-// Method keys (English) — used as canonical identifiers in storage and the
-// compute_index_value switch. Display strings are looked up via tr() so the
+// Method keys (English) — used as canonical identifiers in storage and by
+// portfolio::custom_index_level(). Display strings are looked up via tr() so the
 // combo box label is localised while the persisted method name stays stable.
-// Only the behaviours PortfolioService::compute_custom_index_value() actually
-// implements are offered. The seven names it used to list (Market Cap Weighted,
+// Only the behaviours custom_index_level() actually implements are offered.
+// The seven names it used to list (Market Cap Weighted,
 // Float Adjusted, Fundamental Weighted, Modified Market Cap, Factor Weighted,
 // Risk Parity, Capped Weighted) all computed the same portfolio-weighted index;
 // indices already stored under them still compute through that fallback.
 static const QStringList kMethods = {
-    "Price Weighted",
-    "Portfolio Weighted",
-    "Equal Weighted",
-    "Geometric Mean",
+    QT_TRANSLATE_NOOP("fincept::screens::CustomIndexView", "Price Weighted"),
+    QT_TRANSLATE_NOOP("fincept::screens::CustomIndexView", "Portfolio Weighted"),
+    QT_TRANSLATE_NOOP("fincept::screens::CustomIndexView", "Equal Weighted"),
+    QT_TRANSLATE_NOOP("fincept::screens::CustomIndexView", "Geometric Mean"),
 };
 
 static QStringList method_descriptions() {
     return {
-        QObject::tr("Dow Jones style — sum of prices / divisor"),
+        QObject::tr("One share of each: the sum of the prices against that of the first day (other currencies at that "
+                    "day's rate)"),
         QObject::tr("Weighted by each holding's portfolio weight when the index was created"),
         QObject::tr("Equal weight per constituent (1/N)"),
         QObject::tr("Geometric average of price relatives"),
@@ -506,8 +507,21 @@ void CustomIndexView::create_index() {
         return;
     }
 
+    auto refuse = [this](const QString& why) {
+        create_status_->setText(why);
+        create_status_->setStyleSheet(
+            QString("color:%1; font-size:" + fincept::ui::fonts::px(-5) + "px;").arg(ui::colors::NEGATIVE()));
+        create_status_->show();
+    };
+    if (std::any_of(loaded_indices_.cbegin(), loaded_indices_.cend(),
+                    [&name](const CustomIndex& i) { return i.name == name; })) {
+        refuse(tr("There is already an index named \"%1\".").arg(name));
+        return;
+    }
+
     // Collect checked constituents
     QVector<CustomIndexConstituent> constituents;
+    QStringList unpriced;
     for (int r = 0; r < const_table_->rowCount(); ++r) {
         const auto* chk = const_table_->item(r, 0);
         if (!chk || chk->checkState() != Qt::Checked)
@@ -520,20 +534,29 @@ void CustomIndexView::create_index() {
         // Find matching holding
         for (const auto& h : summary_.holdings) {
             if (h.symbol == symbol) {
+                if (!h.valued() || !(h.current_price > 0) || !(h.quantity > 0)) {
+                    unpriced << h.symbol;
+                    break;
+                }
                 CustomIndexConstituent c;
                 c.symbol = h.symbol;
                 c.weight = h.weight;
                 c.price_at_create = h.current_price;
+                c.fx_at_create = h.market_value / (h.quantity * h.current_price);
                 constituents.append(c);
                 break;
             }
         }
     }
 
+    if (!unpriced.isEmpty()) {
+        refuse(tr("There is no price or no exchange rate for %1 right now, and an index is measured from its first "
+                  "day. Untick it, or try again later.")
+                   .arg(unpriced.join(QStringLiteral(", "))));
+        return;
+    }
     if (constituents.isEmpty()) {
-        create_status_->setText(tr("Select at least one constituent."));
-        create_status_->setStyleSheet(QString("color:%1; font-size:" + fincept::ui::fonts::px(-5) + "px;").arg(ui::colors::NEGATIVE()));
-        create_status_->show();
+        refuse(tr("Select at least one constituent."));
         return;
     }
 
@@ -549,20 +572,17 @@ void CustomIndexView::create_index() {
     if (result.is_err()) {
         const QString msg = QString::fromStdString(result.error());
         LOG_ERROR("CustomIndex", "Failed to create index: " + msg);
-        create_status_->setText(tr("Error: %1").arg(msg));
-        create_status_->setStyleSheet(QString("color:%1; font-size:" + fincept::ui::fonts::px(-5) + "px;").arg(ui::colors::NEGATIVE()));
-        create_status_->show();
+        refuse(tr("Error: %1").arg(msg));
         return;
     }
 
     LOG_INFO("CustomIndex",
              QString("Created index '%1' (%2) with %3 constituents").arg(name, idx.method).arg(constituents.size()));
 
-    // Save initial value
+    // It starts at its base value.
     const QString index_id = result.value();
-    const double current_val = compute_index_value(idx);
     const QString today = QDateTime::currentDateTime().toString("yyyy-MM-dd");
-    CustomIndexRepository::instance().save_value(index_id, today, current_val);
+    CustomIndexRepository::instance().save_value(index_id, today, base);
 
     create_status_->setText(tr("Index '%1' created successfully.").arg(name));
     create_status_->setStyleSheet(QString("color:%1; font-size:" + fincept::ui::fonts::px(-5) + "px;").arg(ui::colors::POSITIVE()));
@@ -621,6 +641,19 @@ void CustomIndexView::render_index_list() {
         // portfolio weight — say so rather than repeat a name that promised more.
         set_item(1, kMethods.contains(idx.method) ? tr(idx.method.toUtf8().constData())
                                                   : tr("Portfolio Weighted (%1)").arg(idx.method));
+        QStringList currencies;
+        if (idx.method == QLatin1String("Price Weighted"))
+            for (const auto& c : idx.constituents)
+                if (const QString ccy = core::market::currency_for_symbol(c.symbol);
+                    !(c.fx_at_create > 0) && !ccy.isEmpty() && !currencies.contains(ccy))
+                    currencies << ccy;
+        if (currencies.size() > 1) {
+            set_item(1, tr("Price Weighted (mixed currencies)"));
+            index_list_table_->item(r, 1)->setToolTip(
+                tr("This index adds up prices in %1 as they are, so the one with the largest numbers dominates it. "
+                   "Create it again to have them converted.")
+                    .arg(currencies.join(QStringLiteral(", "))));
+        }
         set_item(2, ui::formatting::number(base, 2));
         set_item(3, current_val > 0.0 ? ui::formatting::number(current_val, 2) : ui::formatting::placeholder());
         set_item(4, current_val > 0.0 ? ui::formatting::pct(change_pct, 2) : ui::formatting::placeholder(),
@@ -813,15 +846,6 @@ void CustomIndexView::retranslateUi() {
         perf_title_->setText(tr("PERFORMANCE — %1").arg(last_perf_index_name_));
     else if (perf_title_)
         perf_title_->setText(tr("INDEX PERFORMANCE"));
-}
-
-// ── Index value computation ───────────────────────────────────────────────────
-
-double CustomIndexView::compute_index_value(const CustomIndex& idx) const {
-    // The maths lives in PortfolioService so the per-refresh recorder (which
-    // keeps the index history growing even when this view is closed) and the
-    // creation path always agree on the level.
-    return services::PortfolioService::compute_custom_index_value(idx, summary_);
 }
 
 } // namespace fincept::screens

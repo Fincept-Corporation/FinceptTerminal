@@ -47,6 +47,7 @@ struct ParameterSlot {
     bool required = true;
     QString suggestion_source; ///< Empty = no suggestions (free-form input).
     QVariant default_value;
+    bool takes_rest = false; ///< The last one only: all words typed from here on ("layout save Morning view").
 };
 
 /// Predicate evaluated before showing / invoking an action.

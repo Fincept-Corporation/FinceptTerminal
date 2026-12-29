@@ -1,12 +1,23 @@
 """
 Australian Bureau of Statistics Data Fetcher
 ABS Data API (SDMX, keyless): Australian GDP, CPI, labour force, merchandise exports, population and any of the ~1,200 ABS dataflows.
+
+Commands (periods: 2024-Q1 for quarters, 2024-01 for months):
+  dataflows [search]
+  dataflow [dataflow_id]
+  data [dataflow_id] [key] [start_period] [end_period]
+  gdp [state] [frequency] [start] [end]
+  cpi [product_group] [state] [start] [end]
+  labour [state] [sex] [start] [end]
+  trade [product] [partner] [start] [end]
+  population [state] [start] [end]
 """
 import sys
 import json
 import requests
 from typing import Dict, Any
 
+import fincept_connector as fc
 from sdmx_json import flatten, compact
 
 # The ABS Data API lives at data.api.abs.gov.au/rest (the old api.data.abs.gov.au host is gone).
@@ -26,7 +37,7 @@ session = requests.Session()
 adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=3)
 session.mount('https://', adapter)
 session.mount('http://', adapter)
-session.headers.update({"User-Agent": "FinceptTerminal/4.5 (+https://fincept.in)"})
+session.headers.update({"User-Agent": "FinceptTerminal/4.5 (+https://finceptterminal.ai)"})
 
 
 def _make_request(endpoint: str, params: Dict = None, accept: str = DATA_ACCEPT) -> Any:
@@ -37,12 +48,10 @@ def _make_request(endpoint: str, params: Dict = None, accept: str = DATA_ACCEPT)
             return {"error": "No data for this query (HTTP 404) — check the dataflow id, key and period range"}
         response.raise_for_status()
         return response.json()
-    except requests.exceptions.HTTPError as e:
-        return {"error": f"HTTP {e.response.status_code}: {e.response.text[:200] or str(e)}"}
     except requests.exceptions.RequestException as e:
-        return {"error": f"Request failed: {str(e)}"}
-    except (json.JSONDecodeError, ValueError) as e:
-        return {"error": f"JSON decode error: {str(e)}"}
+        return {"error": fc.request_error("The Australian Bureau of Statistics", e)}
+    except ValueError:
+        return {"error": "The Australian Bureau of Statistics returned a response that is not JSON"}
 
 
 def _series(dataflow_id: str, key: str, params: Dict, meta: Dict) -> Any:
@@ -100,54 +109,64 @@ def get_data(dataflow_id: str, key: str = "all", start_period: str = None, end_p
     return _series(dataflow_id, key, params, {})
 
 
-def get_gdp(state: str = "AUS", frequency: str = "Q", start: str = "2020-Q1", end: str = None) -> Any:
+def _quarter(years: int) -> str:
+    """The first quarter of the year `years` ago: a start that moves with the calendar."""
+    return fc.ago(years=years, fmt="%Y") + "-Q1"
+
+
+def get_gdp(state: str = "AUS", frequency: str = "Q", start: str = None, end: str = None) -> Any:
     # ANA_AGG key: MEASURE.DATA_ITEM.TSEST.REGION.FREQ — M1 = chain volume, GPM = GDP, 20 = seasonally adjusted
-    params = {"startPeriod": start}
+    params = {"startPeriod": start or _quarter(6)}
     if end:
         params["endPeriod"] = end
     return _series(ABS_DATAFLOWS["gdp"], f"M1+M2.GPM.20.{state}.{frequency}", params,
                    {"indicator": "GDP, chain volume measures (seasonally adjusted)"})
 
 
-def get_cpi(product_group: str = "10001", state: str = "50", start: str = "2020-Q1", end: str = None) -> Any:
+def get_cpi(product_group: str = "10001", state: str = "50", start: str = None, end: str = None) -> Any:
     # CPI key: MEASURE.INDEX.TSEST.REGION.FREQ — 1 = index numbers, 3 = % change from a year ago;
     # INDEX 10001 = All groups CPI; REGION 50 = weighted average of eight capital cities
     if product_group == "1":  # legacy default
         product_group = "10001"
-    params = {"startPeriod": start}
+    params = {"startPeriod": start or _quarter(6)}
     if end:
         params["endPeriod"] = end
     return _series(ABS_DATAFLOWS["cpi"], f"1+3.{product_group}.10.{state}.Q", params,
                    {"indicator": "Consumer Price Index"})
 
 
-def get_labour(state: str = "AUS", sex: str = "3", start: str = "2020-01", end: str = None) -> Any:
+def get_labour(state: str = "AUS", sex: str = "3", start: str = None, end: str = None) -> Any:
     # LF key: MEASURE.SEX.AGE.TSEST.REGION.FREQ — M3 employed, M13 unemployment rate, M12 participation rate
-    params = {"startPeriod": start}
+    params = {"startPeriod": start or fc.ago(years=6, fmt="%Y-%m")}
     if end:
         params["endPeriod"] = end
     return _series(ABS_DATAFLOWS["labour"], f"M3+M13+M12.{sex}.1599.20.{state}.M", params,
                    {"indicator": "Labour force (seasonally adjusted)"})
 
 
-def get_trade(product: str = "TOT", partner: str = "TOT", start: str = "2024-01", end: str = None) -> Any:
+def get_trade(product: str = "TOT", partner: str = "TOT", start: str = None, end: str = None) -> Any:
     # MERCH_EXP key: COMMODITY_SITC.COUNTRY_DEST.STATE_ORIGIN.FREQ (values in AUD thousands)
     product = "TOT" if product in ("all", "") else product
     partner = "TOT" if partner in ("all", "") else partner
-    params = {"startPeriod": start}
+    params = {"startPeriod": start or fc.ago(years=2, fmt="%Y-%m")}
     if end:
         params["endPeriod"] = end
     return _series(ABS_DATAFLOWS["trade"], f"{product}.{partner}.TOT.M", params,
                    {"indicator": "Merchandise exports (AUD thousands)"})
 
 
-def get_population(state: str = "AUS", start: str = "2015-Q1", end: str = None) -> Any:
+def get_population(state: str = "AUS", start: str = None, end: str = None) -> Any:
     # ERP_Q key: MEASURE.SEX.AGE.REGION.FREQ
-    params = {"startPeriod": start}
+    params = {"startPeriod": start or _quarter(10)}
     if end:
         params["endPeriod"] = end
     return _series(ABS_DATAFLOWS["population"], f"1.3.TOT.{state}.Q", params,
                    {"indicator": "Estimated resident population"})
+
+
+def _arg(args, index, default=None):
+    """One argument; the default when it is missing or empty."""
+    return args[index] if len(args) > index and args[index] else default
 
 
 def main(args=None):
@@ -159,45 +178,45 @@ def main(args=None):
     command = args[0]
     result = {"error": f"Unknown command: {command}"}
     if command == "dataflows":
-        search = args[1] if len(args) > 1 else None
+        search = _arg(args, 1)
         result = get_dataflows(search)
     elif command == "dataflow":
-        dataflow_id = args[1] if len(args) > 1 else "ANA_AGG"
+        dataflow_id = _arg(args, 1, "ANA_AGG")
         result = get_dataflow(dataflow_id)
     elif command == "data":
-        dataflow_id = args[1] if len(args) > 1 else "ANA_AGG"
-        key = args[2] if len(args) > 2 else "all"
-        start_period = args[3] if len(args) > 3 else None
-        end_period = args[4] if len(args) > 4 else None
+        dataflow_id = _arg(args, 1, "ANA_AGG")
+        key = _arg(args, 2, "all")
+        start_period = _arg(args, 3)
+        end_period = _arg(args, 4)
         result = get_data(dataflow_id, key, start_period, end_period)
     elif command == "gdp":
-        state = args[1] if len(args) > 1 else "AUS"
-        frequency = args[2] if len(args) > 2 else "Q"
-        start = args[3] if len(args) > 3 else "2020-Q1"
-        end = args[4] if len(args) > 4 else None
+        state = _arg(args, 1, "AUS")
+        frequency = _arg(args, 2, "Q")
+        start = _arg(args, 3)
+        end = _arg(args, 4)
         result = get_gdp(state, frequency, start, end)
     elif command == "cpi":
-        product_group = args[1] if len(args) > 1 else "10001"
-        state = args[2] if len(args) > 2 else "50"
-        start = args[3] if len(args) > 3 else "2020-Q1"
-        end = args[4] if len(args) > 4 else None
+        product_group = _arg(args, 1, "10001")
+        state = _arg(args, 2, "50")
+        start = _arg(args, 3)
+        end = _arg(args, 4)
         result = get_cpi(product_group, state, start, end)
     elif command == "labour":
-        state = args[1] if len(args) > 1 else "AUS"
-        sex = args[2] if len(args) > 2 else "3"
-        start = args[3] if len(args) > 3 else "2020-01"
-        end = args[4] if len(args) > 4 else None
+        state = _arg(args, 1, "AUS")
+        sex = _arg(args, 2, "3")
+        start = _arg(args, 3)
+        end = _arg(args, 4)
         result = get_labour(state, sex, start, end)
     elif command == "trade":
-        product = args[1] if len(args) > 1 else "TOT"
-        partner = args[2] if len(args) > 2 else "TOT"
-        start = args[3] if len(args) > 3 else "2024-01"
-        end = args[4] if len(args) > 4 else None
+        product = _arg(args, 1, "TOT")
+        partner = _arg(args, 2, "TOT")
+        start = _arg(args, 3)
+        end = _arg(args, 4)
         result = get_trade(product, partner, start, end)
     elif command == "population":
-        state = args[1] if len(args) > 1 else "AUS"
-        start = args[2] if len(args) > 2 else "2015-Q1"
-        end = args[3] if len(args) > 3 else None
+        state = _arg(args, 1, "AUS")
+        start = _arg(args, 2)
+        end = _arg(args, 3)
         result = get_population(state, start, end)
     print(json.dumps(result))
 

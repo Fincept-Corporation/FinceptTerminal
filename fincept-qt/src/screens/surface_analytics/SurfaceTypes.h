@@ -283,6 +283,7 @@ struct CommodityForwardData {
     std::vector<std::vector<float>> z;
 };
 
+/// Realised volatility of futures: columns = contract number (1 = front), rows = trading days.
 struct CommodityVolData {
     std::vector<float> strikes;
     std::vector<int> expirations;
@@ -294,6 +295,7 @@ struct CrackSpreadData {
     std::vector<std::string> spread_types;
     std::vector<int> contract_months;
     std::vector<std::vector<float>> z;
+    std::vector<std::string> month_labels; ///< fetched data: delivery months ("Feb 27")
 };
 
 struct ContangoData {

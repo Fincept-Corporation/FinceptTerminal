@@ -1,10 +1,11 @@
 #include "screens/node_editor/properties/ExecutionResultsPanel.h"
 
+#include "core/i18n/MessageTexts.h"
+#include "screens/node_editor/properties/ResultPresentation.h"
 #include "ui/charts/CandleChart.h"
 #include "ui/charts/DonutChart.h"
 #include "ui/charts/MatrixHeatmap.h"
 #include "ui/charts/TimeSeriesChart.h"
-#include "ui/formatting/DateFormat.h"
 #include "ui/formatting/NumberFormat.h"
 #include "ui/markdown/MarkdownRenderer.h"
 #include "ui/tables/DataTable.h"
@@ -16,7 +17,6 @@
 
 #include <QClipboard>
 #include <QCoreApplication>
-#include <QDateTime>
 #include <QFrame>
 #include <QGuiApplication>
 #include <QHBoxLayout>
@@ -29,7 +29,6 @@
 #include <QStyle>
 #include <QTableWidgetItem>
 #include <QTextBrowser>
-#include <QTimeZone>
 #include <QTimer>
 
 #include <algorithm>
@@ -74,6 +73,161 @@ QString erp_value(const QJsonValue& v) {
 
 QString erp_tr(const char* text) {
     return QCoreApplication::translate("ExecutionResultsPanel", text);
+}
+
+// The field names most nodes answer with, as headings, for lupdate only; any other name shows as it is.
+[[maybe_unused]] const char* const kErpHeadingTexts[] = {
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "SYMBOL"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "NAME"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "TITLE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "HEADLINE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "SUMMARY"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "PUBLISHED"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "AUTHOR"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "SOURCE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "PROVIDER"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "CATEGORY"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "DESCRIPTION"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "MESSAGE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "NOTE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "REASON"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "STATUS"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "STATE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "MODE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "TYPE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "VALUE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "COUNT"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "DATA"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "RESULT"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "RESULTS"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "ITEMS"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "METHOD"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "OPERATION"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "FREQUENCY"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "DATE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "TIME"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "TIMESTAMP"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "DATETIME"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "TIMEZONE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "LOCAL TIME"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "START DATE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "END DATE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "SESSION"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "HOLIDAY"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "PRICE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "OPEN"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "HIGH"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "LOW"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "CLOSE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "LAST"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "BID"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "ASK"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "MID"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "SPREAD"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "VOLUME"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "PREVIOUS CLOSE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "CHANGE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "CHANGE %"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "CURRENCY"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "EXCHANGE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "MARKET CAP"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "SECTOR"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "INDUSTRY"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "COUNTRY"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "BROKER"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "SIDE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "QUANTITY"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "FILLED QTY"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "PRODUCT"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "PRODUCT TYPE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "ORDER ID"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "ORDER TYPE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "FILL PRICE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "AVG PRICE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "ENTRY PRICE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "EXIT PRICE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "STOP PRICE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "LIMIT PRICE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "CURRENT PRICE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "STOP LOSS"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "TAKE PROFIT"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "TRAIL"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "CURRENT VALUE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "INVESTED VALUE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "PNL"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "PNL %"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "REALIZED PNL"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "UNREALIZED PNL"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "TOTAL BALANCE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "AVAILABLE BALANCE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "USED MARGIN"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "COLLATERAL"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "HOLDINGS"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "HOLDINGS VALUE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "INITIAL CAPITAL"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "FINAL CAPITAL"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "TOTAL RETURN"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "ANNUALIZED RETURN"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "ANNUALIZED VOLATILITY"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "EXPECTED ANNUAL RETURN"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "ANNUAL VOLATILITY"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "VOLATILITY"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "RISK FREE RATE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "MAX DRAWDOWN"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "CURRENT DRAWDOWN"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "DRAWDOWN DURATION"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "SHARPE RATIO"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "SORTINO RATIO"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "CALMAR RATIO"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "PROFIT FACTOR"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "WIN RATE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "LOSS RATE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "EXPECTANCY"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "TOTAL TRADES"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "WINNING TRADES"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "LOSING TRADES"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "TRADES"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "METRICS"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "STRATEGY"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "BENCHMARK"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "CONFIDENCE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "HORIZON DAYS"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "SIMULATIONS"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "START PRICE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "MEAN FINAL"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "MEDIAN FINAL"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "PROB PROFIT"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "DATA POINTS"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "OBSERVATIONS"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "CORRELATION"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "HEDGE RATIO"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "WEIGHT"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "WEIGHTS"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "INDICATOR"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "SIGNAL"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "REGIME"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "THRESHOLD"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "CONDITION"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "STRIKE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "EXPIRY"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "CALLS"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "PUTS"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "OPEN INTEREST"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "IMPLIED VOLATILITY"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "FILINGS"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "FILING TYPE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "ARTICLES"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "KEYWORDS"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "TOTAL REVENUE"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "NET INCOME"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "GROSS MARGIN"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "EARNINGS GROWTH"),
+    QT_TRANSLATE_NOOP("ExecutionResultsPanel", "REVENUE GROWTH"),
+};
+
+// A field name as a heading: "change_percent" -> "CHANGE %", in the user's language.
+QString erp_heading(const QString& key) {
+    return erp_tr(result_heading(key).toUtf8().constData());
 }
 
 QLabel* erp_label(const QString& text, const char* object_name) {
@@ -134,141 +288,12 @@ QWidget* erp_make_card(const QString& state, const QString& badge_text, const QS
 // series), correlation matrices as a MatrixHeatmap, weights as a DonutChart, an
 // agent's answer as Markdown, gates as a PASS / FAIL badge. Anything else falls
 // back to a key / value table. The raw JSON stays one click away (RAW).
-
-enum class ErpUnit { Plain, Fraction, Percent, Ratio, Price, Money, Volume, Count, Time };
+// What a number is (a fraction, a price ...) is known to OutputUnits.h only.
 
 constexpr int kErpMaxRows = 200;    // rows shown per table ("showing N of M")
 constexpr int kErpMaxColumns = 14;  // columns shown per row table
 constexpr int kErpChartHeight = 180;
 constexpr int kErpRawChars = 20000; // RAW view text cap
-
-// "change_percent" / "changePercent" -> "changepercent"
-QString erp_norm_key(const QString& key) {
-    QString k = key.toLower();
-    k.remove(QLatin1Char('_'));
-    return k;
-}
-
-bool erp_is_time_key(const QString& key) {
-    const QString k = erp_norm_key(key);
-    return k == QLatin1String("timestamp") || k == QLatin1String("time") || k == QLatin1String("date") ||
-           k == QLatin1String("datetime") || k.endsWith(QLatin1String("date")) || k == QLatin1String("published");
-}
-
-ErpUnit erp_unit_for(const QString& key) {
-    const QString k = erp_norm_key(key);
-    static const QSet<QString> kFraction = {
-        QStringLiteral("totalreturn"),   QStringLiteral("annualizedreturn"),    QStringLiteral("volatility"),
-        QStringLiteral("annualizedvolatility"), QStringLiteral("maxdrawdown"), QStringLiteral("var"),
-        QStringLiteral("cvar"),          QStringLiteral("meandailyreturn"),     QStringLiteral("probprofit"),
-        QStringLiteral("drawdown"),      QStringLiteral("weight"),              QStringLiteral("confidence"),
-        QStringLiteral("riskfreerate"),  QStringLiteral("winrate"),
-    };
-    if (kFraction.contains(k))
-        return ErpUnit::Fraction;
-    if (k.endsWith(QLatin1String("pct")) || k.endsWith(QLatin1String("percent")))
-        return ErpUnit::Percent;
-    if (k.contains(QLatin1String("sharpe")) || k.contains(QLatin1String("sortino")) ||
-        k.contains(QLatin1String("calmar")) || k.endsWith(QLatin1String("ratio")) || k.contains(QLatin1String("zscore")) ||
-        k == QLatin1String("beta") || k == QLatin1String("alpha") || k.contains(QLatin1String("correlation")) ||
-        k == QLatin1String("profitfactor"))
-        return ErpUnit::Ratio;
-    if (k.contains(QLatin1String("volume")))
-        return ErpUnit::Volume;
-    if (erp_is_time_key(key))
-        return ErpUnit::Time;
-    if (k == QLatin1String("count") || k.endsWith(QLatin1String("count")) || k == QLatin1String("datapoints") ||
-        k == QLatin1String("observations") || k == QLatin1String("simulations") || k == QLatin1String("horizondays") ||
-        k == QLatin1String("quantity") || k == QLatin1String("qty") || k == QLatin1String("shares") ||
-        k.endsWith(QLatin1String("trades")) || k.startsWith(QLatin1String("trades")))
-        return ErpUnit::Count;
-    if (k == QLatin1String("price") || k.endsWith(QLatin1String("price")) || k == QLatin1String("close") ||
-        k == QLatin1String("open") || k == QLatin1String("high") || k == QLatin1String("low") ||
-        k == QLatin1String("ltp") || k == QLatin1String("last") || k == QLatin1String("bid") ||
-        k == QLatin1String("ask") || k == QLatin1String("mid") || k.endsWith(QLatin1String("final")))
-        return ErpUnit::Price;
-    if (k.contains(QLatin1String("pnl")) || k.contains(QLatin1String("balance")) || k.contains(QLatin1String("capital")) ||
-        k.contains(QLatin1String("margin")) || k.endsWith(QLatin1String("value")) || k == QLatin1String("change"))
-        return ErpUnit::Money;
-    return ErpUnit::Plain;
-}
-
-// Values whose sign is good / bad news get gain / loss colouring.
-bool erp_is_signed_key(const QString& key) {
-    const QString k = erp_norm_key(key);
-    return k.contains(QLatin1String("pnl")) || k.contains(QLatin1String("return")) || k.startsWith(QLatin1String("change"));
-}
-
-QString erp_time_text(double v) {
-    if (!std::isfinite(v) || v <= 0)
-        return ui::formatting::placeholder();
-    const qint64 secs = v < 1e11 ? static_cast<qint64>(v) : static_cast<qint64>(v / 1000.0);
-    return ui::formatting::date_time(secs, ui::formatting::DateStyle::Short);
-}
-
-QString erp_format_number(const QString& key, double v) {
-    namespace fmt = ui::formatting;
-    if (!std::isfinite(v))
-        return fmt::placeholder();
-    const bool sign = erp_is_signed_key(key);
-    switch (erp_unit_for(key)) {
-        case ErpUnit::Fraction:
-            return fmt::fraction_pct(v, 2, sign);
-        case ErpUnit::Percent:
-            return fmt::pct(v, 2, sign);
-        case ErpUnit::Ratio:
-            return fmt::number(v, 2);
-        case ErpUnit::Volume:
-            return fmt::volume(v);
-        case ErpUnit::Count:
-            return fmt::quantity(v);
-        case ErpUnit::Time:
-            return erp_time_text(v);
-        case ErpUnit::Price:
-            return fmt::price(v);
-        case ErpUnit::Money:
-            return sign ? fmt::signed_number(v, 2) : fmt::number(v, 2);
-        case ErpUnit::Plain:
-            break;
-    }
-    if (v == std::floor(v) && std::abs(v) < 1e15)
-        return fmt::number(v, 0);
-    return fmt::number(v, std::abs(v) < 1.0 ? 4 : 2);
-}
-
-// "change_percent" -> "CHANGE %", "sharpeRatio" -> "SHARPE RATIO".
-QString erp_heading(const QString& key) {
-    QString out;
-    for (int i = 0; i < key.size(); ++i) {
-        const QChar c = key[i];
-        if (c == QLatin1Char('_')) {
-            out += QLatin1Char(' ');
-        } else {
-            if (c.isUpper() && i > 0 && key[i - 1].isLower())
-                out += QLatin1Char(' ');
-            out += c;
-        }
-    }
-    out = out.toUpper();
-    out.replace(QLatin1String(" PERCENT"), QLatin1String(" %"));
-    out.replace(QLatin1String(" PCT"), QLatin1String(" %"));
-    return out;
-}
-
-QString erp_scalar_text(const QString& key, const QJsonValue& v) {
-    if (v.isDouble())
-        return erp_format_number(key, v.toDouble());
-    if (v.isBool())
-        return v.toBool() ? erp_tr("Yes") : erp_tr("No");
-    if (v.isString())
-        return v.toString();
-    if (v.isNull() || v.isUndefined())
-        return ui::formatting::placeholder();
-    QString s = erp_value(v);
-    if (s.size() > 160)
-        s = s.left(160) + QStringLiteral("…");
-    return s;
-}
 
 QColor erp_sign_color(double v) {
     if (v > 0)
@@ -278,12 +303,6 @@ QColor erp_sign_color(double v) {
     return QColor(ui::colors::TEXT_PRIMARY());
 }
 
-// Keys that are executor / node bookkeeping, never shown.
-bool erp_is_hidden_key(const QString& key) {
-    return key.startsWith(QLatin1Char('_')) || key == QLatin1String("display") || key == QLatin1String("node_type") ||
-           key == QLatin1String("success");
-}
-
 // A table sized to its rows (the run log scrolls; the table only up to a cap).
 void erp_fit_table_height(ui::DataTable* table, int rows) {
     const int row_h = table->verticalHeader()->defaultSectionSize();
@@ -291,15 +310,16 @@ void erp_fit_table_height(ui::DataTable* table, int rows) {
     table->setFixedHeight(qMin(row_h * 9 + head_h + 4, head_h + row_h * qMax(1, rows) + 4));
 }
 
-QTableWidgetItem* erp_cell(const QString& key, const QJsonValue& v) {
+// `table`: the key of the object the value lies in; `row`: what that object says about its prices.
+QTableWidgetItem* erp_cell(const QString& key, const QJsonValue& v, const QString& table, const ResultRow& row) {
     if (v.isDouble()) {
         const double d = v.toDouble();
-        auto* item = new ui::NumericTableWidgetItem(erp_format_number(key, d), d);
+        auto* item = new ui::NumericTableWidgetItem(result_number(key, d, table, row), d);
         item->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        item->setForeground(erp_is_signed_key(key) ? erp_sign_color(d) : QColor(ui::colors::TEXT_PRIMARY()));
+        item->setForeground(result_is_signed(key, table) ? erp_sign_color(d) : QColor(ui::colors::TEXT_PRIMARY()));
         return item;
     }
-    auto* item = new QTableWidgetItem(erp_scalar_text(key, v));
+    auto* item = new QTableWidgetItem(result_text(key, v, table, row));
     item->setForeground(QColor(v.isNull() || v.isUndefined() ? ui::colors::TEXT_TERTIARY() : ui::colors::TEXT_PRIMARY()));
     if (v.isString() && v.toString().size() > 60)
         item->setToolTip(v.toString().left(2000));
@@ -307,7 +327,8 @@ QTableWidgetItem* erp_cell(const QString& key, const QJsonValue& v) {
 }
 
 // Two-column FIELD / VALUE table for scalars that are not headline numbers.
-QWidget* erp_fields_table(const QJsonObject& obj, const QStringList& keys) {
+QWidget* erp_fields_table(const QJsonObject& obj, const QStringList& keys, const QString& name = {}) {
+    const ResultRow row = result_row(obj);
     auto* table = new ui::DataTable;
     table->set_headers({erp_tr("FIELD"), erp_tr("VALUE")});
     table->setRowCount(keys.size());
@@ -315,7 +336,7 @@ QWidget* erp_fields_table(const QJsonObject& obj, const QStringList& keys) {
         auto* k = new QTableWidgetItem(erp_heading(keys[r]));
         k->setForeground(QColor(ui::colors::TEXT_SECONDARY()));
         table->setItem(r, 0, k);
-        table->setItem(r, 1, erp_cell(keys[r], obj.value(keys[r])));
+        table->setItem(r, 1, erp_cell(keys[r], obj.value(keys[r]), name, row));
     }
     table->resizeColumnToContents(0);
     erp_fit_table_height(table, keys.size());
@@ -325,30 +346,16 @@ QWidget* erp_fields_table(const QJsonObject& obj, const QStringList& keys) {
 ui::KpiStrip* erp_kpi_strip(const QJsonObject& obj, const QStringList& keys, const QHash<QString, QString>& labels = {}) {
     auto* strip = new ui::KpiStrip;
     strip->set_max_columns(6);
+    const ResultRow row = result_row(obj);
     for (const QString& key : keys) {
         const QJsonValue v = obj.value(key);
         auto* tile = strip->add_tile(key, labels.value(key, erp_heading(key)));
         tile->set_compact(true);
-        tile->set_value(erp_scalar_text(key, v));
-        if (v.isDouble() && erp_is_signed_key(key) && v.toDouble() != 0.0)
+        tile->set_value(result_text(key, v, {}, row));
+        if (v.isDouble() && result_is_signed(key) && v.toDouble() != 0.0)
             tile->set_tone(v.toDouble() > 0 ? ui::StatTile::Tone::Positive : ui::StatTile::Tone::Negative);
     }
     return strip;
-}
-
-double erp_time_ms(const QJsonValue& v) {
-    if (v.isDouble()) {
-        const double d = v.toDouble();
-        return d < 1e11 ? d * 1000.0 : d;
-    }
-    if (v.isString()) {
-        QDateTime dt = QDateTime::fromString(v.toString(), Qt::ISODate);
-        if (!dt.isValid())
-            dt = QDateTime(QDate::fromString(v.toString().left(10), Qt::ISODate), QTime(0, 0), QTimeZone::UTC);
-        if (dt.isValid())
-            return static_cast<double>(dt.toMSecsSinceEpoch());
-    }
-    return std::numeric_limits<double>::quiet_NaN();
 }
 
 // Columns of a row set: time first, then labels, OHLC in order, the rest, volume last.
@@ -359,12 +366,12 @@ QStringList erp_row_columns(const QJsonArray& rows) {
             continue;
         const QJsonObject o = rows[i].toObject();
         for (auto it = o.constBegin(); it != o.constEnd(); ++it)
-            if (!keys.contains(it.key()) && !erp_is_hidden_key(it.key()))
+            if (!keys.contains(it.key()) && !result_key_is_hidden(it.key()))
                 keys << it.key();
     }
     auto rank = [](const QString& k) {
-        const QString n = erp_norm_key(k);
-        if (erp_is_time_key(k))
+        const QString n = output_units_detail::flat(k);
+        if (is_time_key(k))
             return 0;
         if (n == QLatin1String("symbol") || n == QLatin1String("name") || n == QLatin1String("headline") ||
             n == QLatin1String("title"))
@@ -389,7 +396,7 @@ QStringList erp_row_columns(const QJsonArray& rows) {
 
 QString erp_find_key(const QStringList& keys, const char* norm_name) {
     for (const QString& k : keys)
-        if (erp_norm_key(k) == QLatin1String(norm_name))
+        if (output_units_detail::flat(k) == QLatin1String(norm_name))
             return k;
     return {};
 }
@@ -399,7 +406,7 @@ QString erp_find_key(const QStringList& keys, const char* norm_name) {
 QWidget* erp_series_chart(const QJsonArray& rows, const QStringList& columns, const QStringList& series_hint) {
     QString time_key;
     for (const QString& c : columns)
-        if (erp_is_time_key(c)) {
+        if (is_time_key(c)) {
             time_key = c;
             break;
         }
@@ -414,7 +421,7 @@ QWidget* erp_series_chart(const QJsonArray& rows, const QStringList& columns, co
         for (const QJsonValue& rv : rows) {
             const QJsonObject r = rv.toObject();
             ui::CandleChart::Bar b;
-            b.time_ms = erp_time_ms(r.value(time_key));
+            b.time_ms = result_time_ms(time_key, r.value(time_key));
             b.open = r.value(o).toDouble(std::numeric_limits<double>::quiet_NaN());
             b.high = r.value(h).toDouble(std::numeric_limits<double>::quiet_NaN());
             b.low = r.value(l).toDouble(std::numeric_limits<double>::quiet_NaN());
@@ -434,26 +441,11 @@ QWidget* erp_series_chart(const QJsonArray& rows, const QStringList& columns, co
         return chart;
     }
 
-    // Line chart: the hinted columns (an indicator's own), else close / value / the first number.
+    // Line chart: the hinted columns (an indicator's own), else the one that makes a history.
     QStringList plot = series_hint;
-    if (plot.isEmpty()) {
-        for (const char* pref : {"close", "value", "price"}) {
-            const QString k = erp_find_key(columns, pref);
-            if (!k.isEmpty()) {
-                plot << k;
-                break;
-            }
-        }
-    }
-    if (plot.isEmpty()) {
-        for (const QString& k : columns) {
-            if (k != time_key && rows.first().toObject().value(k).isDouble()) {
-                plot << k;
-                break;
-            }
-        }
-    }
     if (plot.isEmpty())
+        plot << series_column(rows, columns, time_key);
+    if (plot.first().isEmpty())
         return nullptr;
 
     auto* chart = new ui::TimeSeriesChart;
@@ -464,7 +456,7 @@ QWidget* erp_series_chart(const QJsonArray& rows, const QStringList& columns, co
         spec.name = erp_heading(key);
         for (const QJsonValue& rv : rows) {
             const QJsonObject r = rv.toObject();
-            const double x = erp_time_ms(r.value(time_key));
+            const double x = result_time_ms(time_key, r.value(time_key));
             const QJsonValue y = r.value(key);
             if (std::isfinite(x) && y.isDouble())
                 spec.points.append(QPointF(x, y.toDouble()));
@@ -478,12 +470,41 @@ QWidget* erp_series_chart(const QJsonArray& rows, const QStringList& columns, co
         delete chart;
         return nullptr;
     }
+    if (plot.size() == 1)
+        chart->set_value_formatter(ui::TimeSeriesChart::Axis::Left,
+                                   [key = plot.first(), row = result_row(rows.first().toObject())](double v) {
+                                       return result_number(key, v, {}, row);
+                                   });
     chart->setFixedHeight(kErpChartHeight);
     return chart;
 }
 
-// A row set: optional chart, then a sortable table capped at kErpMaxRows.
-QWidget* erp_render_rows(const QJsonArray& rows, const QStringList& series_hint = {}) {
+// Trades are no price history: worth a line is what they made together. `trades_total`: how many
+// there are when `rows` holds only the first of them. nullptr when the rows are not trades.
+QWidget* erp_trades_chart(const QJsonArray& rows, int trades_total) {
+    const QVector<QPointF> points = closed_trades_curve(rows);
+    if (points.isEmpty())
+        return nullptr;
+    auto* chart = new ui::TimeSeriesChart;
+    chart->set_show_mode_buttons(false);
+    ui::TimeSeriesChart::SeriesSpec spec;
+    spec.name =
+        trades_total > rows.size()
+            ? erp_tr("Profit and loss, added up over the first %1 of %2 trades").arg(rows.size()).arg(trades_total)
+            : erp_tr("Profit and loss, added up trade by trade");
+    spec.points = points;
+    spec.style = ui::TimeSeriesChart::Style::Baseline;
+    spec.baseline = 0.0;
+    chart->add_series(spec);
+    chart->set_value_formatter(ui::TimeSeriesChart::Axis::Left,
+                               [](double v) { return result_number(QStringLiteral("pnl"), v); });
+    chart->setFixedHeight(kErpChartHeight);
+    return chart;
+}
+
+// A row set: optional chart, then a sortable table capped at kErpMaxRows. `rows_total` as for
+// erp_trades_chart().
+QWidget* erp_render_rows(const QJsonArray& rows, const QStringList& series_hint = {}, int rows_total = 0) {
     auto* box = new QWidget;
     auto* vl = new QVBoxLayout(box);
     vl->setContentsMargins(0, 0, 0, 0);
@@ -494,7 +515,10 @@ QWidget* erp_render_rows(const QJsonArray& rows, const QStringList& series_hint 
         vl->addWidget(erp_label(erp_tr("No rows"), "resultDim"));
         return box;
     }
-    if (QWidget* chart = erp_series_chart(rows, columns, series_hint))
+    QWidget* chart = erp_trades_chart(rows, rows_total);
+    if (!chart)
+        chart = erp_series_chart(rows, columns, series_hint);
+    if (chart)
         vl->addWidget(chart);
 
     const int total = static_cast<int>(rows.size());
@@ -506,12 +530,13 @@ QWidget* erp_render_rows(const QJsonArray& rows, const QStringList& series_hint 
     table->set_headers(headers);
     table->setRowCount(shown);
     // Newest first for time series (rows arrive oldest first).
-    const bool time_first = erp_is_time_key(columns.first());
+    const bool time_first = is_time_key(columns.first());
     for (int r = 0; r < shown; ++r) {
         const int src = time_first ? total - 1 - r : r;
         const QJsonObject row = rows[src].toObject();
+        const ResultRow prices = result_row(row);
         for (int c = 0; c < columns.size(); ++c)
-            table->setItem(r, c, erp_cell(columns[c], row.value(columns[c])));
+            table->setItem(r, c, erp_cell(columns[c], row.value(columns[c]), {}, prices));
     }
     table->setSortingEnabled(true);
     table->resizeColumnsToContents();
@@ -531,7 +556,8 @@ QLabel* erp_section_title(const QString& text) {
     return l;
 }
 
-QWidget* erp_render_object(const QJsonObject& obj, const QString& node_type, int depth);
+// `table`: the key `obj` was found under.
+QWidget* erp_render_object(const QJsonObject& obj, const QString& node_type, int depth, const QString& table = {});
 
 // Any JSON value as a widget (never blank).
 QWidget* erp_render_value(const QJsonValue& v, const QString& node_type, int depth) {
@@ -563,7 +589,7 @@ QWidget* erp_render_value(const QJsonValue& v, const QString& node_type, int dep
         // A list of scalars / mixed values: one per line.
         QStringList lines;
         for (int i = 0; i < arr.size() && i < 50; ++i)
-            lines << QStringLiteral("• ") + erp_scalar_text(QString(), arr[i]);
+            lines << QStringLiteral("• ") + result_text(QString(), arr[i]);
         if (arr.size() > 50)
             lines << erp_tr("… %1 more").arg(arr.size() - 50);
         auto* l = erp_label(lines.join(QLatin1Char('\n')), "resultValue");
@@ -573,7 +599,7 @@ QWidget* erp_render_value(const QJsonValue& v, const QString& node_type, int dep
     }
     if (v.isNull() || v.isUndefined())
         return erp_label(erp_tr("No output"), "resultDim");
-    auto* l = erp_label(erp_scalar_text(QString(), v), "resultValue");
+    auto* l = erp_label(result_text(QString(), v), "resultValue");
     l->setWordWrap(true);
     l->setTextInteractionFlags(Qt::TextSelectableByMouse);
     return l;
@@ -582,15 +608,18 @@ QWidget* erp_render_value(const QJsonValue& v, const QString& node_type, int dep
 // Headline keys per node type (in display order); others pick the first numbers.
 QStringList erp_kpi_keys(const QString& node_type, const QJsonObject& obj) {
     static const QHash<QString, QStringList> kByType = {
-        {QStringLiteral("market.get_quote"),
-         {"price", "change", "change_percent", "volume", "high", "low"}},
+        {QStringLiteral("market.get_quote"), {"price", "change", "change_percent", "volume", "high", "low"}},
         {QStringLiteral("analytics.performance_metrics"),
          {"total_return", "annualized_return", "volatility", "max_drawdown", "sharpe_ratio", "sortino_ratio"}},
-        {QStringLiteral("analytics.risk_analysis"), {"var", "cvar", "annualized_volatility", "confidence", "horizon_days"}},
-        {QStringLiteral("analytics.sharpe_ratio"), {"value", "annualized_return", "annualized_volatility", "max_drawdown"}},
+        {QStringLiteral("analytics.risk_analysis"),
+         {"var", "cvar", "annualized_volatility", "confidence", "horizon_days"}},
+        {QStringLiteral("analytics.sharpe_ratio"),
+         {"value", "annualized_return", "annualized_volatility", "max_drawdown"}},
         {QStringLiteral("analytics.monte_carlo"), {"start_price", "median_final", "p5", "p95", "prob_profit"}},
         {QStringLiteral("analytics.backtest"),
          {"totalReturn", "annualizedReturn", "sharpeRatio", "maxDrawdown", "winRate", "totalTrades"}},
+        {QStringLiteral("analytics.portfolio_optimization"),
+         {"expected_annual_return", "annual_volatility", "sharpe_ratio", "risk_free_rate"}},
         {QStringLiteral("trading.place_order"), {"status", "side", "quantity", "fill_price", "mode"}},
     };
     QStringList keys;
@@ -600,12 +629,12 @@ QStringList erp_kpi_keys(const QString& node_type, const QJsonObject& obj) {
     if (!keys.isEmpty())
         return keys;
     for (auto it = obj.constBegin(); it != obj.constEnd() && keys.size() < 6; ++it)
-        if (it.value().isDouble() && !erp_is_hidden_key(it.key()) && !erp_is_time_key(it.key()))
+        if (it.value().isDouble() && !result_key_is_hidden(it.key()) && !is_time_key(it.key()))
             keys << it.key();
     return keys;
 }
 
-QWidget* erp_render_object(const QJsonObject& obj_in, const QString& node_type, int depth) {
+QWidget* erp_render_object(const QJsonObject& obj_in, const QString& node_type, int depth, const QString& table) {
     auto* box = new QWidget;
     auto* vl = new QVBoxLayout(box);
     vl->setContentsMargins(0, 0, 0, 0);
@@ -614,12 +643,13 @@ QWidget* erp_render_object(const QJsonObject& obj_in, const QString& node_type, 
     QJsonObject obj = obj_in;
     QSet<QString> consumed;
     for (auto it = obj.constBegin(); it != obj.constEnd(); ++it)
-        if (erp_is_hidden_key(it.key()))
+        if (result_key_is_hidden(it.key()))
             consumed.insert(it.key());
 
     // Results Display: its data under its label (label / data / display are bookkeeping).
     if (node_type == QLatin1String("output.results_display") && obj.contains(QStringLiteral("data"))) {
-        auto* card = new ui::Card(obj.value(QStringLiteral("label")).toString(erp_tr("Output")));
+        const QString label = obj.value(QStringLiteral("label")).toString(QStringLiteral("Output"));
+        auto* card = new ui::Card(label == QLatin1String("Output") ? erp_tr("Output") : label);
         card->content_layout()->addWidget(erp_render_value(obj.value(QStringLiteral("data")), QString(), depth));
         vl->addWidget(card);
         return box;
@@ -671,9 +701,9 @@ QWidget* erp_render_object(const QJsonObject& obj_in, const QString& node_type, 
             QStringList reasons;
             if (list)
                 for (const QJsonValue& r : f.value().toArray())
-                    reasons << QStringLiteral("• ") + r.toString();
+                    reasons << QStringLiteral("• ") + i18n::message_text(r.toString());
             else
-                reasons << QStringLiteral("• ") + f.value().toString();
+                reasons << QStringLiteral("• ") + i18n::message_text(f.value().toString());
             auto* why = erp_label(reasons.join(QLatin1Char('\n')), "resultError");
             why->setWordWrap(true);
             vl->addWidget(why);
@@ -726,7 +756,7 @@ QWidget* erp_render_object(const QJsonObject& obj_in, const QString& node_type, 
         wt->setRowCount(wkeys.size());
         for (int r = 0; r < wkeys.size(); ++r) {
             wt->setItem(r, 0, new QTableWidgetItem(wkeys[r]));
-            wt->setItem(r, 1, erp_cell(QStringLiteral("weight"), w.value(wkeys[r])));
+            wt->setItem(r, 1, erp_cell(QStringLiteral("weight"), w.value(wkeys[r]), {}, {}));
         }
         wt->setSortingEnabled(true);
         erp_fit_table_height(wt, wkeys.size());
@@ -774,21 +804,23 @@ QWidget* erp_render_object(const QJsonObject& obj_in, const QString& node_type, 
             }
             vl->addWidget(erp_section_title(erp_heading(key)));
             const QStringList hint = key == QLatin1String("data") ? indicator_cols : QStringList();
-            vl->addWidget(arr.first().isObject() ? erp_render_rows(arr, hint) : erp_render_value(arr, {}, depth + 1));
+            const int total = obj.value(key + QLatin1String("_total")).toInt();
+            vl->addWidget(arr.first().isObject() ? erp_render_rows(arr, hint, total)
+                                                 : erp_render_value(arr, {}, depth + 1));
         } else if (v.isObject()) {
             if (depth >= 2) {
-                scalars << key; // deep nesting: compact text in the table
+                scalars << key; // deep nesting: one line of text in the table
                 continue;
             }
             vl->addWidget(erp_section_title(erp_heading(key)));
-            vl->addWidget(erp_render_object(v.toObject(), {}, depth + 1));
+            vl->addWidget(erp_render_object(v.toObject(), {}, depth + 1, key));
         } else {
             scalars << key;
         }
     }
     scalars.removeIf([&](const QString& k) { return consumed.contains(k); });
     if (!scalars.isEmpty())
-        vl->addWidget(erp_fields_table(obj, scalars));
+        vl->addWidget(erp_fields_table(obj, scalars, table));
 
     if (vl->count() == 0)
         vl->addWidget(erp_label(erp_tr("No output"), "resultDim"));
@@ -843,7 +875,8 @@ QWidget* erp_result_card(const NodeExecutionResult& result, const QString& node_
     auto* vl = qobject_cast<QVBoxLayout*>(card->layout());
 
     if (!ok) {
-        auto* err = erp_label(result.error.isEmpty() ? erp_tr("Unknown error") : result.error, "resultError");
+        auto* err = erp_label(result.error.isEmpty() ? erp_tr("Unknown error") : i18n::message_text(result.error),
+                              "resultError");
         err->setWordWrap(true);
         err->setTextInteractionFlags(Qt::TextSelectableByMouse);
         vl->addWidget(err);
@@ -851,10 +884,14 @@ QWidget* erp_result_card(const NodeExecutionResult& result, const QString& node_
     }
 
     if (skipped) {
-        // A node may say why it stopped the flow (a Price Alert whose condition is not met).
-        const QString reason = result.output.toObject().value("reason").toString();
+        // A node may say why it stopped the flow (a Price Alert whose condition is not met), and
+        // the executor why it held an order back (a gate in front of it did not pass).
+        const QJsonObject out = result.output.toObject();
+        const QString reason = i18n::message_text(out.value("reason").toString());
+        const bool blocked = out.value("_blocked").toBool(false);
         auto* val = erp_label(reason.isEmpty() ? erp_tr("Did not run — an upstream branch or gate did not let data "
                                                         "through")
+                              : blocked        ? erp_tr("Not run — %1").arg(reason)
                                                : erp_tr("Not triggered — %1").arg(reason),
                               "resultDim");
         val->setWordWrap(true);
@@ -1137,6 +1174,8 @@ void ExecutionResultsPanel::add_node_result(const NodeExecutionResult& result, c
         }
     } else if (!skipped) {
         copy_buffer_ += erp_value(result.output) + "\n";
+    } else if (const QString why = result.output.toObject().value("reason").toString(); !why.isEmpty()) {
+        copy_buffer_ += why + "\n";
     }
     copy_buffer_ += "\n";
 
@@ -1216,12 +1255,12 @@ void ExecutionResultsPanel::refresh_status_label() {
             state = QStringLiteral("failed");
             break;
         case RunState::Failed:
-            text = tr("FAILED  %1").arg(last_failure_.left(160));
+            text = tr("FAILED  %1").arg(i18n::message_text(last_failure_).left(160));
             state = QStringLiteral("failed");
             break;
     }
     status_label_->setText(text);
-    status_label_->setToolTip(run_state_ == RunState::Failed ? last_failure_ : QString());
+    status_label_->setToolTip(run_state_ == RunState::Failed ? i18n::message_text(last_failure_) : QString());
     status_label_->setProperty("state", state);
     erp_repolish(status_label_);
 }

@@ -65,7 +65,7 @@ MarketsCommandBar::MarketsCommandBar(QWidget* parent) : QWidget(parent) {
     row_->setContentsMargins(12, 0, 10, 0);
     row_->setSpacing(8);
 
-    // View switch (exclusive): PANELS / HEATMAP / MOVERS.
+    // View switch (exclusive): PANELS / HEATMAP / MOVERS / TREND.
     views_ = new QButtonGroup(this);
     views_->setExclusive(true);
     auto make_view = [&](View v) {
@@ -80,6 +80,7 @@ MarketsCommandBar::MarketsCommandBar(QWidget* parent) : QWidget(parent) {
     panels_btn_ = make_view(View::Panels);
     heatmap_btn_ = make_view(View::Heatmap);
     movers_btn_ = make_view(View::Movers);
+    trend_btn_ = make_view(View::Trend);
     panels_btn_->setChecked(true);
     connect(views_, &QButtonGroup::idClicked, this, [this](int id) { emit view_selected(static_cast<View>(id)); });
 
@@ -215,7 +216,10 @@ void MarketsCommandBar::show_overflow_menu() {
         const struct {
             QPushButton* btn;
             View view;
-        } views[] = {{panels_btn_, View::Panels}, {heatmap_btn_, View::Heatmap}, {movers_btn_, View::Movers}};
+        } views[] = {{panels_btn_, View::Panels},
+                     {heatmap_btn_, View::Heatmap},
+                     {movers_btn_, View::Movers},
+                     {trend_btn_, View::Trend}};
         for (const auto& v : views) {
             QAction* a = menu.addAction(v.btn->text());
             a->setCheckable(true);
@@ -262,7 +266,7 @@ void MarketsCommandBar::apply_collapse() {
     if (collapse == collapsed_)
         return;
     collapsed_ = collapse;
-    for (QPushButton* b : {panels_btn_, heatmap_btn_, movers_btn_})
+    for (QPushButton* b : {panels_btn_, heatmap_btn_, movers_btn_, trend_btn_})
         b->setVisible(!collapse);
 }
 
@@ -285,9 +289,11 @@ void MarketsCommandBar::retranslate() {
     panels_btn_->setText(tr("PANELS"));
     heatmap_btn_->setText(tr("HEATMAP"));
     movers_btn_->setText(tr("MOVERS"));
+    trend_btn_->setText(tr("TREND"));
     panels_btn_->setToolTip(tr("Market panels (Alt+1)"));
     heatmap_btn_->setToolTip(tr("Heatmap of every panel symbol (Alt+2)"));
     movers_btn_->setToolTip(tr("Top gainers, losers and most extended among your panel symbols (Alt+3)"));
+    trend_btn_->setToolTip(tr("Where your panel symbols stand against their averages and yearly range (Alt+4)"));
     layout_btn_->setText(tr("LAYOUT"));
     layout_btn_->setToolTip(tr("Add, reset or resize panels"));
     detail_btn_->setText(tr("DETAIL"));

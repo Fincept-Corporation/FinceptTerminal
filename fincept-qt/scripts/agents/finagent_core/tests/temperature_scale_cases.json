@@ -1,0 +1,15 @@
+[
+  {"provider": "zai", "model": "glm-5.4", "wanted": 1.6, "sent": 1.0},
+  {"provider": "cohere", "model": "command-a-plus-05-2026", "wanted": 1.2, "sent": 1.0},
+  {"provider": "together", "model": "zai-org/GLM-5.3", "wanted": 1.2, "sent": 1.0},
+  {"provider": "nvidia", "model": "nvidia/nemotron-3-ultra-550b-a55b", "wanted": 1.5, "sent": 1.0},
+  {"provider": "mistral", "model": "mistral-large-latest", "wanted": 2.0, "sent": 1.5},
+  {"provider": "qwen", "model": "qwen4-max", "wanted": 2.0, "sent": 1.99},
+  {"provider": "cerebras", "model": "gpt-oss-120b", "wanted": 2.0, "sent": 2.0},
+  {"provider": "lmstudio", "model": "anything", "wanted": 0.7, "sent": 0.7},
+  {"provider": "novita", "model": "zai-org/glm-5.4", "wanted": 0.7, "sent": null},
+  {"provider": "novita", "model": "zai-org/glm-5.4", "wanted": 0.2, "sent": 0.2},
+  {"provider": "azure", "model": "gpt-6.2-sol", "wanted": 0.2, "sent": null},
+  {"provider": "my-server", "model": "claude-opus-4-6", "wanted": 1.4, "sent": 1.0},
+  {"provider": "my-server", "model": "somebodys-model", "wanted": 0.7, "sent": null}
+]

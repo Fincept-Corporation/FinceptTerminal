@@ -26,6 +26,8 @@
 #include <QString>
 #include <QStringList>
 
+#include <atomic>
+
 namespace fincept::python::relocation {
 
 /// Venv folders under the data root (PythonSetupManager's kPsmVenv*).
@@ -66,6 +68,18 @@ struct VenvVerdict {
     State state = Absent;
     QString detail;
 };
+
+/// The modules every installed venv must import.
+QStringList essentials_for(const QString& venv);
+
+/// Run one venv's interpreter (isolated, no bytecode written) and import the
+/// essentials. Changes nothing. Blocks, up to two minutes for a cold start under
+/// an antivirus; raising `stop` ends it at once (the verdict then means nothing).
+VenvVerdict verify(const QString& root, const QString& venv, const std::atomic<bool>* stop = nullptr);
+
+/// Why the managed CPython itself does not run or lacks parts of its standard
+/// library; empty when it is fine. Blocks like verify().
+QString interpreter_problem(const QString& python, const std::atomic<bool>* stop = nullptr);
 
 /// Run every venv's interpreter under `root` (isolated, no bytecode written)
 /// and import the essentials. A venv whose interpreter does not run is moved

@@ -91,7 +91,10 @@ class DataHub : public QObject {
     // filtering inside the hub. The `owner` lifetime contract is identical
     // to the data subscribe API: auto-cleanup on destroyed().
 
-    /// Receive `publish_error()` events for a single concrete topic.
+    /// Receive the failed refreshes of a single concrete topic: every
+    /// `publish_error()`, and one call when the producer does not answer
+    /// within the policy's `refresh_timeout_ms` ("No answer from the data
+    /// source within 30 s").
     ///
     /// If the topic is currently in error state (its last refresh failed and
     /// nothing has been published since), `slot` also receives that current
@@ -104,7 +107,7 @@ class DataHub : public QObject {
     QMetaObject::Connection subscribe_errors(QObject* owner, const QString& topic,
                                              std::function<void(const QString& error)> slot);
 
-    /// Receive `publish_error()` events for every topic matching `pattern`.
+    /// Receive the failed refreshes of every topic matching `pattern`.
     /// Like `subscribe_errors()`, replays the current error of every
     /// already-known matching topic that is in error state.
     QMetaObject::Connection
@@ -137,6 +140,12 @@ class DataHub : public QObject {
     /// non-forced `request()`, nor a new subscriber's cold-start fetch will
     /// re-request the topic. A successful `publish()` or a user-initiated
     /// `request(..., force=true)` resets it.
+    ///
+    /// A producer that answers with neither `publish()` nor this within
+    /// `refresh_timeout_ms` has failed the refresh just the same: the hub
+    /// reports it through the same path, once. An answer that comes later
+    /// still counts — a value lands and clears the error; an error replaces
+    /// the reason without a second step up the ladder.
     void publish_error(const QString& topic, const QString& error);
 
     /// As above, with a producer hint for errors that will not clear by
@@ -183,7 +192,7 @@ class DataHub : public QObject {
     QVariant peek(const QString& topic) const;
 
     /// Read the cached value without TTL check. Intended for diagnostic
-    /// callers (DataHubTools MCP tool, stats inspector) and for fallbacks
+    /// callers (stats inspector) and for fallbacks
     /// that prefer stale data over a blank screen. Returns an invalid
     /// QVariant if the topic has no cached value at all.
     QVariant peek_raw(const QString& topic) const;
@@ -237,6 +246,22 @@ class DataHub : public QObject {
 
     QVector<TopicStats> stats() const;
 
+    /// Whether anybody subscribes to exactly this topic, shown or hidden. Cheap; any thread.
+    bool has_subscribers(const QString& topic) const;
+
+    // ── Without a connection ────────────────────────────────────────────────
+
+    /// There is no internet connection. Refreshes go on, since some sources do not
+    /// need one, but a refresh that fails is told as `reason` ("No internet connection
+    /// since 10:42") instead of in each producer's own words, and is not tried again
+    /// for five minutes. Values on screen stay. Ends with resume(). Any thread.
+    void set_offline(const QString& reason);
+
+    /// Online again: whatever failed is refreshed with the next pass, without waiting
+    /// out its backoff or the age of its last value. The hub does the same by itself
+    /// after the computer slept. Any thread.
+    void resume();
+
     /// Diagnostic: list the QObject owners currently subscribed to `topic`.
     /// Pointers are raw (not QPointer) — only safe to use for identity
     /// comparison, logging, or `QObject::objectName()` lookup on the GUI
@@ -253,8 +278,9 @@ class DataHub : public QObject {
 
     /// Test hook: drive the scheduler manually. Normally the internal
     /// QTimer fires this at 1 s intervals. Exposed so unit tests don't
-    /// have to spin the event loop for seconds.
-    void tick_scheduler();
+    /// have to spin the event loop for seconds. `slept_ms`: as if the
+    /// computer had slept that long since the last pass.
+    void tick_scheduler(qint64 slept_ms = 0);
 
     /// Tune the request-coalesce window (default 100ms). Larger windows
     /// merge more bursts into one producer dispatch at the cost of
@@ -267,11 +293,11 @@ class DataHub : public QObject {
     void topic_updated(const QString& topic, const QVariant& value);
     void topic_idle(const QString& topic);
     void topic_active(const QString& topic);
-    /// Emitted when a producer reports a refresh failure (via
-    /// `publish_error`) or when the scheduler times out a stuck in_flight
-    /// topic. `error` is a short diagnostic string ("http 429",
-    /// "refresh_timeout", ...). The topic's cached value is unchanged —
-    /// subscribers still see the last good value if any.
+    /// Emitted once per failed refresh: a producer reported it
+    /// (`publish_error`) or did not answer within `refresh_timeout_ms`.
+    /// `error` is the text the `subscribe_errors()` slots get, meant for the
+    /// user. The topic's cached value is unchanged — subscribers still see the
+    /// last good value if any.
     void topic_error(const QString& topic, const QString& error);
 
   private:
@@ -302,7 +328,11 @@ class DataHub : public QObject {
         // Error backoff — see publish_error(). Both reset on a successful
         // publish and on a user-initiated request(force=true).
         int error_streak = 0;      ///< consecutive failures (publish_error or refresh timeout)
+        /// The hub wrote the last refresh off as unanswered and nothing has
+        /// been published, reported or asked for since.
+        bool refresh_timed_out = false;
         qint64 retry_after_ms = 0; ///< no automatic refetch before this wall-clock ms
+        bool due = false;          ///< refresh with the next pass, however fresh the value (resume())
         // Coalesce state — non-zero policy.coalesce_within_ms only.
         bool coalesce_pending = false; ///< a deferred publish is armed
         QVariant coalesce_latest;      ///< most recent value inside window
@@ -324,7 +354,27 @@ class DataHub : public QObject {
         bool is_pattern = false;
     };
 
+    /// One failed refresh on its way to everybody who listens.
+    struct FailureNotice {
+        QString topic;
+        QString error;
+        QVector<ErrorSub> targets;
+        bool was_failing = false;    ///< the topic was in error state before
+        bool reason_changed = false; ///< ... or `error` differs from that one
+        int streak = 0;
+        qint64 delay_ms = 0; ///< until the next automatic refetch
+        QString own_words{}; ///< the producer's error, when `error` is the lost connection
+    };
+
     // ── Helpers ─────────────────────────────────────────────────────────────
+    /// The two halves every failed refresh goes through, reported by its
+    /// producer or timed out by the scheduler: note_failure() writes the
+    /// topic's error state and backoff and snapshots the listeners (caller
+    /// holds mutex_); deliver_failure() calls them, logs and emits topic_error
+    /// (hub thread, mutex_ released).
+    FailureNotice note_failure(const QString& topic, TopicState& st, QString error, qint64 now, qint64 retry_hint_ms,
+                               bool timed_out);
+    void deliver_failure(const FailureNotice& n);
     void deliver_initial_value(QObject* owner, const QString& topic, const std::function<void(const QVariant&)>& slot);
     /// Error-side counterpart of deliver_initial_value(): queue the current
     /// error of each topic in `errors` (topic -> (error, last_error_ms)) to
@@ -404,6 +454,11 @@ class DataHub : public QObject {
 
     // ── State ───────────────────────────────────────────────────────────────
     mutable QMutex mutex_;
+    QString offline_reason_;  ///< set_offline(); empty = online
+    qint64 last_pass_ms_ = 0; ///< the scheduler's last pass
+    /// Clears backoffs and marks what failed as due; `requests_lost`: also what is
+    /// still being waited for. How many topics that were. Caller holds mutex_.
+    int start_over(bool requests_lost);
 
     // subscriptions_[topic] -> vector of concrete-topic subs
     QHash<QString, QVector<Subscription>> subscriptions_;

@@ -1,9 +1,11 @@
 #pragma once
+#include "core/report/ReportBlocks.h"
 #include "core/symbol/IGroupLinked.h"
 #include "screens/common/ISectionLinked.h"
 #include "screens/common/IStatefulScreen.h"
 #include "services/equity/EquityResearchModels.h"
 
+#include <QElapsedTimer>
 #include <QHash>
 #include <QHideEvent>
 #include <QLabel>
@@ -62,7 +64,7 @@ class EquityResearchScreen : public QWidget, public IStatefulScreen, public IGro
 
     /// ISectionLinked — a tab by its key (overview financials filings analysis technicals peers news
     /// sentiment valuation dividends earnings options analyst ownership; also "tab:<key>"), and
-    /// "financials/<part>" (overview | income | balance | cashflow | ratios | peers; or the part as
+    /// "financials/<part>" (overview | income | balance | cashflow | ratios | peers | compare; or the part as
     /// focus). The tab's own switch: it loads the symbol on screen as a click would.
     bool open_section(const QString& section, const QString& focus) override;
 
@@ -86,12 +88,19 @@ class EquityResearchScreen : public QWidget, public IStatefulScreen, public IGro
   private:
     void build_ui();
     QWidget* build_title_bar();
+    /// The sub-tab on screen, for "Add to report".
+    report::ReportPayload report_payload() const;
     QWidget* build_quote_bar();
     void update_quote_bar(const services::equity::QuoteData& q);
     /// The translated VOL / H-L fields of the quote bar (also re-applied on a language switch).
     void update_quote_details(const services::equity::QuoteData& q);
     /// MKT CAP / REC from the instrument's info (also re-applied on a language switch).
     void update_info_labels(const services::equity::StockInfo& info);
+    /// The profile's market cap and multiples at the price of `q`, in the quote bar and in the
+    /// Valuation tab.
+    void follow_price(const services::equity::QuoteData& q);
+    /// A screen left open on one symbol asks for its profile again after an hour.
+    void refresh_old_profile();
     /// Blank every quote-bar field that belongs to the previous symbol (change, volume,
     /// H/L, market cap, recommendation) while the new symbol's data is in flight.
     void reset_quote_bar();
@@ -129,8 +138,11 @@ class EquityResearchScreen : public QWidget, public IStatefulScreen, public IGro
     /// "OPEN IN ▾": the active symbol to Equity Trading / News / Backtesting / a watchlist.
     void show_open_in_menu(QWidget* anchor);
     void retranslateUi();
+    /// The prices of an Indian listing from a connected broker, beside the poll of every 30 s.
     void hub_subscribe_broker_quote();
     void hub_unsubscribe_broker_quote();
+    /// Hand the newest price of the stream to the whole screen.
+    void tell_stream_quote();
     // Show the BUY/SELL buttons only when a usable broker (paper, or live + connected)
     // trades the market the current symbol is listed on.
     void update_trade_buttons();
@@ -151,6 +163,7 @@ class EquityResearchScreen : public QWidget, public IStatefulScreen, public IGro
     QLabel* sym_label_ = nullptr;
     QLabel* price_label_ = nullptr;
     QLabel* change_label_ = nullptr;
+    QLabel* time_label_ = nullptr; ///< when the price traded; empty when the source does not say
     QLabel* vol_label_ = nullptr;
     QLabel* hl_label_ = nullptr;
     QLabel* mktcap_label_ = nullptr;
@@ -192,11 +205,16 @@ class EquityResearchScreen : public QWidget, public IStatefulScreen, public IGro
     services::equity::QuoteData last_quote_;
     // Last info for the current symbol — MKT CAP / REC are re-rendered from it on a language
     // switch instead of being blanked until the symbol is reloaded.
-    services::equity::StockInfo last_info_;
+    services::equity::StockInfo last_info_; ///< at the price of last_quote_
+    QElapsedTimer profile_age_;             ///< since last_info_ arrived
+    QElapsedTimer model_fed_;               ///< since the Valuation tab was last handed a price
     // Last statements for the current symbol: handed to the Valuation tab when it is built
     // after they arrived (it is built on first show — see LazyTab).
     services::equity::FinancialsData last_financials_;
     bool hub_broker_active_ = false;
+    QTimer* stream_timer_ = nullptr;           ///< a stream ticks many times a second, the screen once
+    services::equity::QuoteData stream_quote_; ///< the newest price not told yet
+    QElapsedTimer stream_heard_;               ///< since the broker last sent a price
 
     // ── Symbol resolution state ──────────────────────────────────────────────
     quint64 load_seq_ = 0;       ///< bumped by every load_symbol(); a resolve answer must match it

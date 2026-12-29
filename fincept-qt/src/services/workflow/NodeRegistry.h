@@ -23,8 +23,12 @@ class NodeRegistry {
   private:
     NodeRegistry();
     void register_builtin_nodes();
+    /// The user's own market in the presets of the nodes: exchange, broker, sample symbols, benchmark
+    /// and screener country. Runs once and after every change of the region.
+    void apply_home_market();
 
     QHash<QString, NodeTypeDef> registry_;
+    QHash<QString, QJsonValue> written_defaults_; ///< "type/param" -> the preset as registered
 };
 
 } // namespace fincept::workflow

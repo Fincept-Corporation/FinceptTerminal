@@ -1,1532 +1,1187 @@
+// GrowwBroker — Groww's trading API, https://groww.in/trade-api/docs/curl
+//
+// BrokerCredentials: access_token = the day's token, additional_data = JSON {token_expires_at}.
+
 #include "trading/brokers/groww/GrowwBroker.h"
 
+#include "core/crypto/Totp.h"
+#include "core/logging/Logger.h"
 #include "trading/brokers/BrokerClientOrderId.h"
 #include "trading/brokers/BrokerHttp.h"
+#include "trading/brokers/BrokerListing.h"
 #include "trading/brokers/BrokerTokenUtil.h"
+#include "trading/brokers/LostAnswer.h"
+#include "trading/brokers/MarketProtection.h"
+#include "trading/brokers/angelone/BrokerBars.h"
+#include "trading/instruments/InstrumentNormalize.h"
+#include "trading/websocket/BrokerWebSocketBase.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLocale>
+#include <QMutexLocker>
+#include <QRegularExpression>
+#include <QThread>
 #include <QUrl>
 #include <QUrlQuery>
-#include <QUuid>
 
 #include <algorithm>
 
 namespace fincept::trading {
+namespace {
 
-static int64_t now_ts() {
-    return QDateTime::currentSecsSinceEpoch();
+constexpr const char* kGrowwTag = "GrowwBroker";
+const QString kGrowwId = QStringLiteral("groww");
+const QString kGrowwName = QStringLiteral("Groww");
+const QString kGrowwShares = QStringLiteral("CASH"); // and indices
+const QString kGrowwDerivatives = QStringLiteral("FNO");
+const QString kGrowwUser = QStringLiteral("/v1/user/detail");
+const QString kGrowwSmart = QStringLiteral("/v1/order-advance/");
+constexpr int kGrowwOrderPage = 100; // it gives no more at once
+constexpr int kGrowwTradePage = 50;
+constexpr int kGrowwNamesPerCall = 50;
+
+double groww_num(const QJsonObject& row, const char* key) {
+    return row.value(QLatin1String(key)).toVariant().toDouble(); // some of its prices are text
 }
 
-// Groww reports the plain exchange (NSE/BSE) on orders and positions of the FNO segment.
-// Map it to the terminal's derivative exchange code (NFO/BFO), which groww_exchange() /
-// groww_segment() turn back into {NSE|BSE, FNO} when an order is sent.
-static QString groww_derivative_exchange(const QString& exchange) {
-    if (exchange == QLatin1String("NSE"))
-        return QStringLiteral("NFO");
-    if (exchange == QLatin1String("BSE"))
-        return QStringLiteral("BFO");
-    return exchange;
+QString groww_text(const QJsonObject& row, const char* key) {
+    return row.value(QLatin1String(key)).toVariant().toString().trimmed();
 }
 
-// ============================================================================
-// Helpers
-// ============================================================================
-
-bool GrowwBroker::is_token_expired(const BrokerHttpResponse& resp) {
-    if (resp.status_code == 401 || resp.status_code == 403)
-        return true;
-    // GA005 = insufficient authorization (token expired / invalid).
-    // See Groww error taxonomy — GA001 invalid input, GA006 business reject (funds), etc.
-    if (error_code(resp) == QLatin1String("GA005"))
-        return true;
-    return false;
+QString groww_path(const QString& path, const QUrlQuery& query) {
+    return path + QLatin1Char('?') + query.toString(QUrl::FullyEncoded);
 }
 
-static QString groww_error_text(const BrokerHttpResponse& resp, const QString& fallback) {
-    if (!resp.json.isEmpty()) {
-        // Preferred Groww shape: { status: "FAILURE", error: { code: "GA00x", message: "..." } }
-        QJsonValue err_v = resp.json["error"];
-        if (err_v.isObject()) {
-            QJsonObject e = err_v.toObject();
-            QString msg = e["message"].toString();
-            QString code = e["code"].toString();
-            if (!msg.isEmpty() && !code.isEmpty())
-                return QString("[%1] %2").arg(code, msg);
-            if (!msg.isEmpty())
-                return msg;
-        }
+bool groww_ok(const BrokerHttpResponse& resp) {
+    return resp.success && resp.json.value("status").toString() == QLatin1String("SUCCESS");
+}
 
-        QString msg = resp.json["message"].toString();
-        if (!msg.isEmpty())
-            return msg;
-        if (err_v.isString())
-            return err_v.toString();
-        QString status = resp.json["status"].toString();
-        if (!status.isEmpty() && status != "SUCCESS")
-            return QString("Groww error: status=%1").arg(status);
+QString groww_error_code(const BrokerHttpResponse& resp) {
+    return resp.json.value("error").toObject().value("code").toString();
+}
+
+QString groww_reason(const BrokerHttpResponse& resp) {
+    if (resp.status_code == 429)
+        return kGrowwName + ": too many requests at once. Try again in a minute.";
+    const QString code = groww_error_code(resp);
+    QString text = resp.json.value("error").toObject().value("message").toString().trimmed();
+    if (text.isEmpty())
+        text = resp.json.value("message").toString().trimmed();
+    if (text.isEmpty())
+        text = resp.error.isEmpty() ? kGrowwName + " gave no readable answer: outcome unknown." : resp.error;
+    return code.isEmpty() ? text : text + " (" + code + ')';
+}
+
+// Turned away as a user: the session is over, or the account may not do this.
+bool groww_not_allowed(const BrokerHttpResponse& resp) {
+    return resp.status_code == 401 || resp.status_code == 403 || groww_error_code(resp) == QLatin1String("GA005");
+}
+
+QString groww_segment(const QString& exchange) {
+    if (exchange == QLatin1String("NFO") || exchange == QLatin1String("BFO"))
+        return kGrowwDerivatives;
+    if (exchange == QLatin1String("MCX") || exchange == QLatin1String("NCO"))
+        return QStringLiteral("COMMODITY");
+    return kGrowwShares;
+}
+
+// "NSE_RELIANCE", as its price lists name an instrument
+QString groww_key(const Instrument& listing) {
+    return listing.brexchange + QLatin1Char('_') + listing.brsymbol;
+}
+
+// "NSE-WIPRO", "NSE-NIFTY-30Sep25-FUT", "NSE-NIFTY-30Sep25-24650-CE", as its history does
+QString groww_long_name(const Instrument& listing) {
+    if (listing.expiry.isEmpty())
+        return listing.brexchange + QLatin1Char('-') + listing.brsymbol;
+    const QString expiry = QLocale::c().toString(norm::expiry_date(listing.expiry), QStringLiteral("ddMMMyy"));
+    const QString strike =
+        listing.instrument_type == InstrumentType::FUT ? QString() : norm::format_strike(listing.strike) + '-';
+    return listing.brexchange + '-' + listing.name + '-' + expiry + '-' + strike +
+           instrument_type_str(listing.instrument_type);
+}
+
+// Its answers call the exchange of a derivative "NSE" or "BSE" too.
+ListingName groww_app_name(const QJsonObject& row, const QString& segment) {
+    const QString exchange = groww_text(row, "exchange");
+    return app_name(groww_text(row, "trading_symbol"), segment == kGrowwDerivatives ? exchange + "_FNO" : exchange,
+                    kGrowwId);
+}
+
+// Seconds since 1970, or "2025-09-24T10:30:00" on India's clock.
+QDateTime groww_time(const QJsonValue& value) {
+    if (value.isDouble())
+        return QDateTime::fromSecsSinceEpoch(value.toInteger(), ist_zone());
+    QDateTime time = QDateTime::fromString(value.toString().trimmed().replace(' ', 'T'), Qt::ISODate);
+    if (time.timeSpec() == Qt::LocalTime)
+        time.setTimeZone(ist_zone());
+    return time;
+}
+
+QString groww_iso_time(const QJsonObject& row, const char* key) {
+    const QDateTime time = groww_time(row.value(QLatin1String(key)));
+    return time.isValid() ? time.toString(Qt::ISODate) : QString();
+}
+
+// {"open": 149.5, …} or, as documented, a text: "{open: 149.50,high: 150.50,low: 148.50,close: 149.50}"
+void groww_put_day(BrokerQuote& quote, const QJsonValue& ohlc) {
+    const QString text = ohlc.isString()
+                             ? ohlc.toString()
+                             : QString::fromUtf8(QJsonDocument(ohlc.toObject()).toJson(QJsonDocument::Compact));
+    static const QRegularExpression kPrice(QStringLiteral("(open|high|low|close)\"?\\s*:\\s*([\\d.]+)"));
+    for (auto it = kPrice.globalMatch(text); it.hasNext();) {
+        const QRegularExpressionMatch match = it.next();
+        const QString name = match.captured(1);
+        double& price = name == QLatin1String("open")   ? quote.open
+                        : name == QLatin1String("high") ? quote.high
+                        : name == QLatin1String("low")  ? quote.low
+                                                        : quote.close; // of the previous session
+        price = match.captured(2).toDouble();
     }
-    if (!resp.error.isEmpty())
-        return resp.error;
-    if (!resp.raw_body.isEmpty())
-        return resp.raw_body.left(200);
-    return fallback;
 }
 
-// Every caller tests `!resp.success` BEFORE `is_token_expired()`, and BrokerHttp reports
-// HTTP 401/403 as !success — so the "[TOKEN_EXPIRED]" literal those callers return after
-// the check was only reachable for a 2xx GA005 and a real 401 surfaced as plain text.
-// The marker is what IBroker::validate_session / AccountDataStream classify on (silent
-// re-mint of the daily token, "session expired" prompt), so tag it here.
-QString GrowwBroker::checked_error(const BrokerHttpResponse& resp, const QString& fallback) {
-    const QString msg = groww_error_text(resp, fallback);
-    return is_token_expired(resp) ? QStringLiteral("[TOKEN_EXPIRED] ") + msg : msg;
+bool groww_is_stop(OrderType type) {
+    return type == OrderType::StopLoss || type == OrderType::StopLossLimit;
 }
 
-QString GrowwBroker::error_code(const BrokerHttpResponse& resp) {
-    if (resp.json.isEmpty())
-        return {};
-    QJsonValue err_v = resp.json["error"];
-    if (err_v.isObject())
-        return err_v.toObject()["code"].toString();
+bool groww_has_limit(OrderType type) {
+    return type == OrderType::Limit || type == OrderType::StopLossLimit;
+}
+
+QString groww_order_type(OrderType type) {
+    switch (type) {
+        case OrderType::Market:
+            return QStringLiteral("MARKET");
+        case OrderType::Limit:
+            return QStringLiteral("LIMIT");
+        case OrderType::StopLoss:
+            return QStringLiteral("SL_M");
+        case OrderType::StopLossLimit:
+            return QStringLiteral("SL");
+    }
     return {};
 }
 
-bool GrowwBroker::is_rate_limited(const BrokerHttpResponse& resp) {
-    // Groww surfaces rate-limit breaches via HTTP 429 without a GA code in the body.
-    return resp.status_code == 429;
-}
-
-// exchange as sent to Groww order endpoints (NSE/BSE for CASH; NSE/BSE for FNO)
-QString GrowwBroker::groww_exchange(const QString& exchange) {
-    if (exchange == "NFO")
-        return "NSE";
-    if (exchange == "BFO")
-        return "BSE";
-    return exchange; // NSE, BSE as-is
-}
-
-// segment: CASH for equities, FNO for derivatives
-QString GrowwBroker::groww_segment(const QString& exchange) {
-    if (exchange == "NFO" || exchange == "BFO")
-        return "FNO";
-    return "CASH";
-}
-
-const BrokerEnumMap<QString>& GrowwBroker::groww_enum_map() {
-    static const auto m = [] {
-        BrokerEnumMap<QString> x;
-        x.set(OrderType::Market, "MARKET");
-        x.set(OrderType::Limit, "LIMIT");
-        x.set(OrderType::StopLoss, "STOP_LOSS_MARKET");     // SL-M: trigger only, market fill
-        x.set(OrderType::StopLossLimit, "STOP_LOSS_LIMIT"); // SL:   trigger + limit price
-        x.set(ProductType::Intraday, "MIS");
-        x.set(ProductType::Delivery, "CNC");
-        x.set(ProductType::Margin, "NRML");
-        return x;
-    }();
-    return m;
-}
-
-// resolution string → interval_in_minutes for Groww historical API
-int GrowwBroker::resolution_to_minutes(const QString& resolution) {
-    return history_interval_minutes(resolution);
-}
-
-// Groww /v1/historical/candles accepts 1, 2, 3, 5, 10, 15, 30, 60 minute bars plus
-// 1440 (1D), 10080 (1W) and 43200 (1M). Windows are capped per interval:
-// ≤5m → 30d, 10–30m → 90d, ≥1h → 180d.
-int GrowwBroker::history_interval_minutes(const QString& resolution) {
-    const QString r = resolution.toLower();
-    if (r == "1" || r == "1m" || r == "1min")
-        return 1;
-    if (r == "2" || r == "2m" || r == "2min")
-        return 2;
-    if (r == "3" || r == "3m" || r == "3min")
-        return 3;
-    if (r == "5" || r == "5m" || r == "5min")
-        return 5;
-    if (r == "10" || r == "10m" || r == "10min")
-        return 10;
-    if (r == "15" || r == "15m" || r == "15min")
-        return 15;
-    if (r == "30" || r == "30m" || r == "30min")
-        return 30;
-    if (r == "60" || r == "1h" || r == "1hour")
-        return 60;
-    if (r == "240" || r == "4h" || r == "4hours")
-        return 240;
-    if (r == "d" || r == "1d" || r == "day" || r == "1day")
-        return 1440;
-    if (r == "w" || r == "1w" || r == "week" || r == "1week")
-        return 10080;
-    if (r == "1month")
-        return 43200;
-    return 1;
-}
-
-// Groww /v1/historical/candles takes a string candle_interval token, NOT a number.
-// Token enum per docs (full-word SINGULAR): 1minute, 2minute, 3minute, 5minute,
-// 10minute, 15minute, 30minute, 1hour, 4hour, 1day, 1week, 1month.
-QString GrowwBroker::history_interval_token(const QString& resolution) {
-    switch (history_interval_minutes(resolution)) {
-        case 1:
-            return "1minute";
-        case 2:
-            return "2minute";
-        case 3:
-            return "3minute";
-        case 5:
-            return "5minute";
-        case 10:
-            return "10minute";
-        case 15:
-            return "15minute";
-        case 30:
-            return "30minute";
-        case 60:
-            return "1hour";
-        case 240:
-            return "4hour";
-        case 1440:
-            return "1day";
-        case 10080:
-            return "1week";
-        case 43200:
-            return "1month";
-        default:
-            return "1minute";
+// Empty for what it has no product for.
+QString groww_product(ProductType product) {
+    switch (product) {
+        case ProductType::Intraday:
+            return QStringLiteral("MIS");
+        case ProductType::Delivery:
+            return QStringLiteral("CNC");
+        case ProductType::Margin:
+            return QStringLiteral("NRML");
+        case ProductType::MTF:
+        case ProductType::CoverOrder:
+        case ProductType::BracketOrder:
+            break;
     }
+    return {};
 }
 
-// ============================================================================
-// Auth headers — Bearer access_token
-// ============================================================================
+QString groww_side(OrderSide side) {
+    return side == OrderSide::Buy ? QStringLiteral("BUY") : QStringLiteral("SELL");
+}
+
+double groww_price(double price, const Instrument& listing) {
+    return tick_price_text(price, listing.tick_size).toDouble();
+}
+
+// Why Groww trades no such thing through its API; empty when it does.
+QString groww_trade_problem(const Instrument& listing, ProductType product) {
+    if (listing.instrument_type == InstrumentType::INDEX)
+        return listing.symbol + QStringLiteral(" is an index. Trade its futures or options.");
+    if (groww_segment(listing.exchange) == QLatin1String("COMMODITY"))
+        return QStringLiteral("Groww's API trades shares, futures and options of NSE and BSE, but no commodities.");
+    if (groww_product(product).isEmpty())
+        return QStringLiteral("Groww's API takes MIS, CNC and NRML orders, but no MTF, bracket or cover orders.");
+    // The series of a bond can share one name, and an order says nothing but that.
+    if (InstrumentService::instance().from_brsymbol(listing.brsymbol, listing.brexchange, kGrowwId) != listing.symbol)
+        return "Groww calls several securities " + listing.brsymbol + ". Trade this one in its own app.";
+    return {};
+}
+
+QJsonObject groww_order_terms(const Instrument& listing, const UnifiedOrder& order) {
+    QJsonObject terms{
+        {"trading_symbol", listing.brsymbol},
+        {"quantity", qRound64(order.quantity)},
+        {"exchange", listing.brexchange},
+        {"segment", groww_segment(listing.exchange)},
+        {"product", groww_product(order.product_type)},
+        {"order_type", groww_order_type(order.order_type)},
+        {"transaction_type", groww_side(order.side)},
+    };
+    if (groww_has_limit(order.order_type))
+        terms["price"] = groww_price(order.price, listing);
+    return terms;
+}
+
+QString groww_order_state(const QJsonObject& order) {
+    static const QHash<QString, QString> kOwnWords{
+        {"NEW", "pending"}, {"FAILED", "rejected"}, {"DELIVERY_AWAITED", "filled"}};
+    const QString word = groww_text(order, "order_status").toUpper();
+    const QString state = kOwnWords.value(word, order_state(word));
+    if (state != QLatin1String("open"))
+        return state;
+    if (groww_text(order, "amo_status") == QLatin1String("PARKED")) // until the market opens
+        return QStringLiteral("pending");
+    return groww_num(order, "filled_quantity") > 0 ? QStringLiteral("partial") : state;
+}
+
+// The secret of a TOTP token is Base32; that of an API key is not.
+bool groww_is_totp_secret(const QString& secret) {
+    static const QRegularExpression kBase32(QStringLiteral("^[A-Z2-7]{16,}=*$"));
+    return kBase32.match(secret).hasMatch();
+}
+
+} // namespace
 
 QMap<QString, QString> GrowwBroker::auth_headers(const BrokerCredentials& creds) const {
-    return {
-        {"Authorization", "Bearer " + creds.access_token},
-        {"Content-Type", "application/json"},
-        {"Accept", "application/json"},
-        {"X-API-VERSION", "1.0"},
-    };
+    return {{"Authorization", "Bearer " + creds.access_token}, {"X-API-VERSION", "1.0"}};
 }
 
-// ============================================================================
-// Phase 2: exchange_token
-// Checksum = SHA256(api_secret + timestamp_string), hex-encoded
-// POST https://api.groww.in/v1/token/api/access
-// Headers: Authorization: Bearer {api_key}   (api_key used as bearer before auth)
-// Body: { key_type: "approval", checksum: "...", timestamp: "1234567890" }
-// Response: { "token": "eyJ..." }
-// ============================================================================
+ApiResponse<QJsonObject> GrowwBroker::ask(const BrokerCredentials& creds, const char* method, const QString& path,
+                                          const QJsonValue& body) const {
+    const auto send = [&](const QString& verb, const QString& where, const QByteArray& bytes) {
+        return BrokerHttp::instance().send(
+            verb, QLatin1String(base_url()) + where, bytes,
+            verb == QLatin1String("GET") ? QString() : QStringLiteral("application/json"), auth_headers(creds));
+    };
+    const QByteArray bytes = body.isArray()    ? QJsonDocument(body.toArray()).toJson(QJsonDocument::Compact)
+                             : body.isObject() ? QJsonDocument(body.toObject()).toJson(QJsonDocument::Compact)
+                                               : QByteArray();
+    BrokerHttpResponse resp = send(QLatin1String(method), path, bytes);
+    for (int pause = 1; resp.status_code == 429 && pause <= 2; ++pause) { // turned away, not carried out
+        QThread::sleep(pause);
+        resp = send(QLatin1String(method), path, bytes);
+    }
+    if (groww_ok(resp))
+        return {true, resp.json.value("payload").toObject()};
+
+    // The same answer means that the session is over and that the account may not do this one thing
+    // (trade a segment it has not enabled). Its own details it may always see.
+    const bool over =
+        resp.status_code == 401 ||
+        (groww_not_allowed(resp) && (path == kGrowwUser || groww_not_allowed(send("GET", kGrowwUser, {}))));
+    return {false, std::nullopt,
+            over ? "[TOKEN_EXPIRED] " + groww_reason(resp) : http_failure(resp, groww_reason(resp))};
+}
+
+bool GrowwBroker::nothing_there(const BrokerCredentials& creds, const QString& segment, const QString& error) const {
+    if (error.endsWith(QLatin1String("(GA004)"))) // "Requested entity does not exist"
+        return true;
+    if (segment != kGrowwDerivatives || error.startsWith(QLatin1String("[TOKEN_EXPIRED]")))
+        return false;
+    const auto user = ask(creds, "GET", kGrowwUser);
+    return user.success && user.data && !user.data->value("active_segments").toArray().contains(kGrowwDerivatives);
+}
+
+ApiResponse<GrowwBroker::Rows> GrowwBroker::book(const BrokerCredentials& creds, const char* path, const char* list,
+                                                 int page) const {
+    Rows rows;
+    for (const QString& segment : {kGrowwShares, kGrowwDerivatives}) {
+        for (int at = 0; at < 200; ++at) {
+            const auto answer = ask(creds, "GET",
+                                    groww_path(QLatin1String(path), {{"segment", segment},
+                                                                     {"page", QString::number(at)},
+                                                                     {"page_size", QString::number(page)}}));
+            if (!answer.success && nothing_there(creds, segment, answer.error))
+                break;
+            if (!answer.success || !answer.data)
+                return {false, std::nullopt, answer.error};
+            const QJsonArray batch = answer.data->value(QLatin1String(list)).toArray();
+            for (const QJsonValue& row : batch)
+                rows.append({segment, row.toObject()});
+            if (batch.size() < page)
+                break;
+        }
+    }
+    return {true, rows};
+}
+
+void GrowwBroker::remember_place(const QString& id, const QString& place) {
+    QMutexLocker lock(&mutex_);
+    if (places_.size() > 5000) // of days gone by
+        places_.clear();
+    places_.insert(id, place);
+}
+
+QString GrowwBroker::place_of(const QString& id) const {
+    QMutexLocker lock(&mutex_);
+    return places_.value(id);
+}
+
+// ── Session ─────────────────────────────────────────────────────────────────
 
 TokenExchangeResponse GrowwBroker::exchange_token(const QString& api_key, const QString& api_secret,
                                                   const QString& /*auth_code*/) {
-    QString timestamp = QString::number(QDateTime::currentSecsSinceEpoch());
-
-    // SHA256(api_secret + timestamp) — hex digest
-    QByteArray data = (api_secret + timestamp).toUtf8();
-    QString checksum = QString(QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex());
-
-    QJsonObject body;
-    body["key_type"] = "approval";
-    body["checksum"] = checksum;
-    body["timestamp"] = timestamp;
-
-    QMap<QString, QString> headers = {
-        {"Authorization", "Bearer " + api_key},
-        {"Content-Type", "application/json"},
-        {"Accept", "application/json"},
-    };
-
-    auto resp = BrokerHttp::instance().post_json("https://api.groww.in/v1/token/api/access", body, headers);
-
-    // Login errors are bad credentials, not an expired session — no [TOKEN_EXPIRED] tag.
-    if (!resp.success)
-        return {.success = false, .error = groww_error_text(resp, "Network error")};
-
-    QString token = resp.json["token"].toString();
-    if (token.isEmpty())
-        return {.success = false, .error = groww_error_text(resp, "No token in response")};
-
-    // Groww daily access tokens are minted purely from the api_key + api_secret
-    // (checksum flow) — both are stored, so the session can be silently
-    // re-minted without any user interaction.
-    const QString extra = with_token_expiry({}, next_ist_flush_epoch(6, 0));
-    return {.success = true, .access_token = token, .additional_data = extra};
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    const QString secret = api_secret.simplified().remove(' ');
+    const bool by_totp = groww_is_totp_secret(secret);
+    QJsonObject login;
+    if (by_totp) {
+        login = {{"key_type", "totp"}, {"totp", crypto::generate_totp(secret, now).code}};
+    } else {
+        const QString stamp = QString::number(now);
+        const QByteArray checksum = QCryptographicHash::hash((secret + stamp).toUtf8(), QCryptographicHash::Sha256);
+        login = {{"key_type", "approval"}, {"checksum", QString::fromLatin1(checksum.toHex())}, {"timestamp", stamp}};
+    }
+    BrokerCredentials key;
+    key.access_token = api_key.trimmed();
+    const auto resp =
+        BrokerHttp::instance().post_json(QLatin1String(base_url()) + "/v1/token/api/access", login, auth_headers(key));
+    const QString token = resp.json.value("token").toString();
+    if (token.isEmpty() || !resp.json.value("isActive").toBool(true)) {
+        QString reason =
+            token.isEmpty() ? groww_reason(resp) : QStringLiteral("Groww gave a token that is not active.");
+        const bool refused = resp.status_code >= 200 && resp.status_code < 500 && resp.status_code != 429;
+        if (refused && !by_totp)
+            reason += QStringLiteral(" Check the key and its secret, and that it is approved for today at "
+                                     "groww.in/trade-api/api-keys.");
+        LOG_ERROR(kGrowwTag, logf("Broker sign-in failed", {{"broker", kGrowwId}, {"error", reason}}));
+        return {.success = false, .error = reason};
+    }
+    LOG_INFO(kGrowwTag, logf("Broker sign-in succeeded", {{"broker", kGrowwId}}));
+    return {
+        .success = true, .access_token = token, .additional_data = with_token_expiry({}, next_ist_flush_epoch(6, 0))};
 }
 
-// Silent refresh = re-mint the daily token from the stored api_key + api_secret.
 TokenExchangeResponse GrowwBroker::refresh_session(const BrokerCredentials& creds) {
-    if (creds.api_key.isEmpty() || creds.api_secret.isEmpty())
-        return {.success = false, .error = "Groww silent refresh requires stored API key and secret"};
-    return exchange_token(creds.api_key, creds.api_secret, QString());
+    return exchange_token(creds.api_key, creds.api_secret, {});
 }
 
-// ============================================================================
-// Phase 3: Order operations
-// ============================================================================
+// ── Orders ──────────────────────────────────────────────────────────────────
 
 OrderPlaceResponse GrowwBroker::place_order(const BrokerCredentials& creds, const UnifiedOrder& order) {
-    auto hdrs = auth_headers(creds);
+    const auto listing = broker_listing(order.symbol, order.exchange, kGrowwId);
+    if (!listing)
+        return {false, {}, no_listing_reason(order.symbol, order.exchange, kGrowwId, kGrowwName)};
+    if (const QString problem = groww_trade_problem(*listing, order.product_type); !problem.isEmpty())
+        return {false, {}, problem};
+    if (!order.validity.isEmpty() && order.validity.toUpper() != QLatin1String("DAY"))
+        return {false, {}, "Groww's API takes DAY orders, not " + order.validity.toUpper() + '.'};
+    // It decides by the clock whether an order is an after-market one.
+    if (order.amo && broker_prices_move(listing->exchange, QDateTime::currentDateTimeUtc()))
+        return {false, {}, "The market is open: Groww would send an after-market order to the exchange at once."};
 
-    QJsonObject body;
-    body["trading_symbol"] = order.symbol;
-    body["quantity"] = order.quantity;
+    const QString reference = client_order_ref_for(order, 20);
+    QJsonObject body = groww_order_terms(*listing, order);
     body["validity"] = "DAY";
-    body["exchange"] = groww_exchange(order.exchange);
-    body["segment"] = groww_segment(order.exchange);
-    body["product"] = groww_enum_map().product_or(order.product_type, "CNC");
-    body["order_type"] = groww_enum_map().order_type_or(order.order_type, "MARKET");
-    body["transaction_type"] = (order.side == OrderSide::Buy) ? "BUY" : "SELL";
-    // Stable per order intent (UnifiedOrder::client_order_id) so a retry after an 8s
-    // client-side timeout carries the same reference and Groww can reject it as a
-    // duplicate (see BrokerClientOrderId.h). Groww requires 8-20 alphanumeric chars.
-    body["order_reference_id"] = client_order_ref_for(order, 20);
+    body["order_reference_id"] = reference;
+    if (groww_is_stop(order.order_type))
+        body["trigger_price"] = groww_price(order.stop_price, *listing);
+    const auto answer = ask(creds, "POST", "/v1/order/create", body);
 
-    if (order.order_type != OrderType::Market)
-        body["price"] = order.price;
-    if (order.order_type == OrderType::StopLoss || order.order_type == OrderType::StopLossLimit)
-        body["trigger_price"] = order.stop_price;
-
-    auto resp = BrokerHttp::instance().post_json("https://api.groww.in/v1/order/create", body, hdrs);
-
-    if (!resp.success)
-        return {false, "", checked_error(resp, "Network error")};
-
-    if (is_token_expired(resp))
-        return {false, "", "[TOKEN_EXPIRED]"};
-
-    QJsonObject payload = resp.json["payload"].toObject();
-    // Groww returns `groww_order_id` (their canonical ID); fall back to
-    // `order_reference_id` (exchange-side) then plain `order_id` for older deployments.
-    QString order_id = payload["groww_order_id"].toString();
+    const QString segment = groww_segment(listing->exchange);
+    QJsonObject placed = answer.data.value_or(QJsonObject());
+    // No answer in time says nothing about the order, and "duplicate order reference id" (GA007)
+    // says that an earlier try with this reference got through: look for it.
+    if (answer.success ? groww_text(placed, "groww_order_id").isEmpty()
+                       : answer_lost(answer.error) || answer.error.endsWith(QLatin1String("(GA007)")))
+        placed = ask(creds, "GET", groww_path("/v1/order/status/reference/" + reference, {{"segment", segment}}))
+                     .data.value_or(QJsonObject());
+    const QString order_id = groww_text(placed, "groww_order_id");
     if (order_id.isEmpty())
-        order_id = payload["order_reference_id"].toString();
-    if (order_id.isEmpty())
-        order_id = payload["order_id"].toString();
-    if (order_id.isEmpty())
-        return {false, "", checked_error(resp, "No order_id in response")};
-
-    return {true, order_id, ""};
+        return {false,
+                {},
+                answer.success ? "Groww gave no number for the order: outcome unknown. Look in the order book."
+                               : answer.error};
+    remember_place(order_id, segment);
+    if (groww_order_state(placed) == QLatin1String("rejected")) {
+        const QString remark = groww_text(placed, "remark");
+        return {false, order_id, remark.isEmpty() ? QStringLiteral("Groww rejected the order.") : remark};
+    }
+    return {true, order_id};
 }
 
-ApiResponse<QJsonObject> GrowwBroker::modify_order(const BrokerCredentials& creds, const QString& order_id,
-                                                   const QJsonObject& mods) {
-    int64_t ts = now_ts();
-    auto hdrs = auth_headers(creds);
-
-    // Groww requires groww_order_id + order_type + segment in the body.
-    // Caller may pass segment/exchange in the mods JSON; default to CASH when absent.
-    QString segment = mods.value("segment").toString();
-    if (segment.isEmpty()) {
-        QString exchange = mods.value("exchange").toString();
-        segment = groww_segment(exchange.isEmpty() ? QStringLiteral("NSE") : exchange);
+OrderPlaceResponse GrowwBroker::change_order(const BrokerCredentials& creds, const OrderChange& change) {
+    const auto refuse = [&change](const QString& why) { return OrderPlaceResponse{false, change.now.order_id, why}; };
+    const auto listing = broker_listing(change.now.symbol, change.now.exchange, kGrowwId);
+    if (!listing)
+        return refuse(no_listing_reason(change.now.symbol, change.now.exchange, kGrowwId, kGrowwName));
+    QJsonObject body{
+        {"groww_order_id", change.now.order_id},
+        {"segment", groww_segment(listing->exchange)},
+        {"order_type", groww_order_type(change.type)},
+    };
+    if (change.quantity != change.now.quantity) {
+        // Whether it would mean the whole order or its open part, Groww does not say.
+        if (change.now.filled_qty > 0)
+            return refuse("This order is partly filled: its quantity cannot be changed. Cancel what is left of it and "
+                          "place a new one.");
+        body["quantity"] = qRound64(change.quantity);
     }
-
-    QJsonObject body;
-    body["groww_order_id"] = order_id;
-    body["segment"] = segment;
-    // Only forward order_type when caller passes it. Defaulting to "LIMIT"
-    // would silently flip a MARKET order to LIMIT on a price-only modify.
-    if (mods.contains("order_type"))
-        body["order_type"] = mods["order_type"].toString();
-    if (mods.contains("quantity"))
-        body["quantity"] = mods["quantity"];
-    if (mods.contains("price"))
-        body["price"] = mods["price"];
-    if (mods.contains("trigger_price"))
-        body["trigger_price"] = mods["trigger_price"];
-
-    auto resp = BrokerHttp::instance().post_json("https://api.groww.in/v1/order/modify", body, hdrs);
-
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Network error"), ts};
-    if (is_token_expired(resp))
-        return {false, std::nullopt, "[TOKEN_EXPIRED]", ts};
-
-    QString status = resp.json["status"].toString();
-    if (status != "SUCCESS")
-        return {false, std::nullopt, checked_error(resp, "Modify failed"), ts};
-
-    return {true, resp.json, "", ts};
+    if (groww_has_limit(change.type))
+        body["price"] = groww_price(change.price, *listing);
+    if (groww_is_stop(change.type))
+        body["trigger_price"] = groww_price(change.stop_price, *listing);
+    const auto answer = ask(creds, "POST", "/v1/order/modify", body);
+    if (!answer.success)
+        return refuse(answer.error);
+    const QString order_id = groww_text(*answer.data, "groww_order_id");
+    return {true, order_id.isEmpty() ? change.now.order_id : order_id};
 }
 
 ApiResponse<QJsonObject> GrowwBroker::cancel_order(const BrokerCredentials& creds, const QString& order_id) {
-    int64_t ts = now_ts();
-    auto hdrs = auth_headers(creds);
-
-    // Groww requires groww_order_id + segment. IBroker::cancel_order has no segment,
-    // so try CASH first; if the order isn't found there, retry on FNO.
-    auto do_cancel = [&](const QString& segment) {
-        QJsonObject body;
-        body["groww_order_id"] = order_id;
-        body["segment"] = segment;
-        return BrokerHttp::instance().post_json("https://api.groww.in/v1/order/cancel", body, hdrs);
-    };
-
-    auto resp = do_cancel(QStringLiteral("CASH"));
-    // Retry on FNO if CASH cancel didn't succeed. BrokerHttp marks 4xx as
-    // success=false, so the previous `success && !SUCCESS` form never
-    // triggered the FNO retry; widen to "anything not a SUCCESS response".
-    const bool cash_ok = resp.success && resp.json["status"].toString() == "SUCCESS";
-    if (!cash_ok)
-        resp = do_cancel(QStringLiteral("FNO"));
-
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Network error"), ts};
-    if (is_token_expired(resp))
-        return {false, std::nullopt, "[TOKEN_EXPIRED]", ts};
-
-    QString status = resp.json["status"].toString();
-    if (status != "SUCCESS")
-        return {false, std::nullopt, checked_error(resp, "Cancel failed"), ts};
-
-    return {true, resp.json, "", ts};
+    if (place_of(order_id).isEmpty()) {
+        if (const auto orders = order_book(creds); !orders.success)
+            return {false, std::nullopt, orders.error};
+    }
+    const QString segment = place_of(order_id);
+    if (segment.isEmpty())
+        return {false, std::nullopt, "Groww's order book has no order " + order_id + '.'};
+    return ask(creds, "POST", "/v1/order/cancel", QJsonObject{{"segment", segment}, {"groww_order_id", order_id}});
 }
 
-// ============================================================================
-// Phase 4: Read operations
-// ============================================================================
+ApiResponse<GrowwBroker::Rows> GrowwBroker::order_book(const BrokerCredentials& creds) {
+    const auto rows = book(creds, "/v1/order/list", "order_list", kGrowwOrderPage);
+    for (const auto& row : rows.data.value_or(Rows()))
+        remember_place(groww_text(row.second, "groww_order_id"), row.first);
+    return rows;
+}
 
 ApiResponse<QVector<BrokerOrderInfo>> GrowwBroker::get_orders(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-    auto hdrs = auth_headers(creds);
+    const auto rows = order_book(creds);
+    if (!rows.success)
+        return {false, std::nullopt, rows.error};
     QVector<BrokerOrderInfo> orders;
-
-    auto parse_status = [](const QString& s) -> QString {
-        if (s == "COMPLETED" || s == "EXECUTED" || s == "DELIVERY_AWAITED")
-            return "filled";
-        if (s == "OPEN" || s == "NEW" || s == "ACKED" || s == "APPROVED")
-            return "open";
-        if (s == "CANCELLED" || s == "CANCELLATION_REQUESTED")
-            return "cancelled";
-        if (s == "REJECTED" || s == "FAILED")
-            return "rejected";
-        if (s == "TRIGGER_PENDING" || s == "MODIFICATION_REQUESTED")
-            return "pending";
-        return "open";
-    };
-
-    auto fetch_segment = [&](const QString& segment, QString* error_out) -> bool {
-        constexpr int PAGE_SIZE = 25; // Groww API max per page
-        int page = 0;
-        while (true) {
-            QString url = QString("https://api.groww.in/v1/order/list?segment=%1&page=%2&page_size=%3")
-                              .arg(segment)
-                              .arg(page)
-                              .arg(PAGE_SIZE);
-            auto resp = BrokerHttp::instance().get(url, hdrs);
-            if (!resp.success || is_token_expired(resp)) {
-                if (error_out)
-                    *error_out = checked_error(resp, "Network error");
-                return false;
-            }
-
-            QJsonObject payload = resp.json["payload"].toObject();
-            QJsonArray list = payload["order_list"].toArray();
-            for (const auto& item : list) {
-                QJsonObject o = item.toObject();
-                BrokerOrderInfo info;
-                // Groww canonical id is groww_order_id; fall back for legacy responses.
-                info.order_id = o["groww_order_id"].toString();
-                if (info.order_id.isEmpty())
-                    info.order_id = o["order_id"].toString();
-                info.symbol = o["trading_symbol"].toString();
-                // The response reports the plain exchange (NSE/BSE) for both segments. The
-                // terminal's convention — and what place_order / modify_order derive the
-                // segment from — is NFO/BFO for derivatives, so a modify hydrated from this
-                // row would otherwise be sent to the CASH segment.
-                info.exchange = o["exchange"].toString();
-                if (segment == QLatin1String("FNO"))
-                    info.exchange = groww_derivative_exchange(info.exchange);
-                info.quantity = o["quantity"].toInt();
-                info.filled_qty = o["filled_quantity"].toInt();
-                info.price = o["price"].toDouble();
-                info.avg_price = o["average_fill_price"].toDouble();
-                info.trigger_price = o["trigger_price"].toDouble();
-                // Doc-canonical status field is `order_status`; older endpoints used `status`.
-                QString raw_status = o["order_status"].toString();
-                if (raw_status.isEmpty())
-                    raw_status = o["status"].toString();
-                info.status = parse_status(raw_status);
-                info.side = (o["transaction_type"].toString() == "BUY") ? "buy" : "sell";
-                info.order_type = o["order_type"].toString();
-                info.product_type = o["product"].toString();
-                // Spec: created_at (ISO8601). Fallback: legacy order_time.
-                info.timestamp = o["created_at"].toString();
-                if (info.timestamp.isEmpty())
-                    info.timestamp = o["order_time"].toString();
-                orders.append(info);
-            }
-            if (list.size() < PAGE_SIZE)
-                break; // last page
-            ++page;
-        } // while
-        return true;
-    };
-
-    // CASH is the primary book: a failure there (expired token, network) must surface instead
-    // of masquerading as "no orders" — an unreadable book also made cancel_all_orders report
-    // success with nothing cancelled. FNO is best-effort: accounts without F&O enabled reject it.
-    QString cash_error;
-    if (!fetch_segment("CASH", &cash_error))
-        return {false, std::nullopt, cash_error, ts};
-    fetch_segment("FNO", nullptr);
-
-    return {true, orders, "", ts};
+    for (const auto& row : *rows.data) {
+        const QJsonObject& o = row.second;
+        const ListingName name = groww_app_name(o, row.first);
+        const QString type = groww_text(o, "order_type");
+        const auto known_type = order_type_from_str(type);
+        BrokerOrderInfo info;
+        info.order_id = groww_text(o, "groww_order_id");
+        info.symbol = name.symbol;
+        info.exchange = name.exchange;
+        info.side = groww_text(o, "transaction_type").toLower();
+        info.order_type = known_type ? QLatin1String(order_type_str(*known_type)) : type;
+        info.product_type = groww_text(o, "product");
+        info.quantity = groww_num(o, "quantity");
+        info.price = groww_num(o, "price");
+        info.trigger_price = info.stop_price = groww_num(o, "trigger_price");
+        info.filled_qty = groww_num(o, "filled_quantity");
+        info.avg_price = groww_num(o, "average_fill_price");
+        info.status = groww_order_state(o);
+        info.timestamp = groww_iso_time(o, "created_at");
+        info.message = groww_text(o, "remark");
+        orders.append(info);
+    }
+    return {true, orders};
 }
 
-ApiResponse<QJsonObject> GrowwBroker::get_trade_book(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-    auto hdrs = auth_headers(creds);
-
-    // Groww has no global trade book — trades are fetched per order via
-    // GET /v1/order/trades/{groww_order_id}?segment=...&page=0&page_size=50.
-    // Aggregate trades across filled orders in both segments into a single payload.
-    QJsonArray all_trades;
-
-    auto fetch_segment_trades = [&](const QString& segment) {
-        constexpr int PAGE_SIZE = 25;
-        int page = 0;
-        while (true) {
-            QString list_url = QString("https://api.groww.in/v1/order/list?segment=%1&page=%2&page_size=%3")
-                                   .arg(segment)
-                                   .arg(page)
-                                   .arg(PAGE_SIZE);
-            auto list_resp = BrokerHttp::instance().get(list_url, hdrs);
-            if (!list_resp.success || is_token_expired(list_resp))
-                return;
-
-            QJsonArray orders = list_resp.json["payload"].toObject()["order_list"].toArray();
-            for (const auto& it : orders) {
-                QJsonObject o = it.toObject();
-                // Doc-canonical field is `order_status` (see get_orders); `status` is the legacy spelling.
-                QString status = o["order_status"].toString();
-                if (status.isEmpty())
-                    status = o["status"].toString();
-                if (o["filled_quantity"].toInt() == 0 && status != "COMPLETED" && status != "EXECUTED")
-                    continue;
-
-                QString oid = o["groww_order_id"].toString();
-                if (oid.isEmpty())
-                    oid = o["order_id"].toString();
-                if (oid.isEmpty())
-                    continue;
-
-                QString trades_url =
-                    QString("https://api.groww.in/v1/order/trades/%1?segment=%2&page=0&page_size=50").arg(oid, segment);
-                auto tr = BrokerHttp::instance().get(trades_url, hdrs);
-                if (!tr.success || is_token_expired(tr))
-                    continue;
-
-                QJsonArray tlist = tr.json["payload"].toObject()["trade_list"].toArray();
-                for (const auto& t : tlist)
-                    all_trades.append(t);
-            }
-            if (orders.size() < PAGE_SIZE)
-                break;
-            ++page;
+ApiResponse<QVector<BrokerFill>> GrowwBroker::fills_of(const BrokerCredentials& creds, const QString& segment,
+                                                       const QJsonObject& order) {
+    const QString order_id = groww_text(order, "groww_order_id");
+    {
+        QMutexLocker lock(&mutex_);
+        double known = 0;
+        const QVector<BrokerFill> fills = fills_.value(order_id);
+        for (const BrokerFill& fill : fills)
+            known += fill.quantity;
+        if (known == groww_num(order, "filled_quantity"))
+            return {true, fills};
+    }
+    QVector<BrokerFill> fills;
+    for (int page = 0; page < 200; ++page) {
+        const auto answer =
+            ask(creds, "GET",
+                groww_path("/v1/order/trades/" + order_id, {{"segment", segment},
+                                                            {"page", QString::number(page)},
+                                                            {"page_size", QString::number(kGrowwTradePage)}}));
+        if (!answer.success)
+            return {false, std::nullopt, answer.error};
+        const QJsonArray batch = answer.data->value("trade_list").toArray();
+        for (const QJsonValue& row : batch) {
+            const QJsonObject t = row.toObject();
+            const auto side = order_side_from_str(groww_text(t, "transaction_type"));
+            if (!side)
+                continue;
+            const ListingName name = groww_app_name(t, segment);
+            BrokerFill fill;
+            fill.fill_id = groww_text(t, "groww_trade_id");
+            fill.order_id = order_id;
+            fill.symbol = name.symbol;
+            fill.exchange = name.exchange;
+            fill.product_type = groww_text(t, "product");
+            fill.side = *side;
+            fill.quantity = groww_num(t, "quantity");
+            fill.price = groww_num(t, "price");
+            fill.timestamp = groww_iso_time(t, "trade_date_time");
+            fills.append(fill);
         }
-    };
-
-    fetch_segment_trades(QStringLiteral("CASH"));
-    fetch_segment_trades(QStringLiteral("FNO"));
-
-    QJsonObject result;
-    QJsonObject payload;
-    payload["trade_list"] = all_trades;
-    result["status"] = "SUCCESS";
-    result["payload"] = payload;
-    return {true, result, "", ts};
+        if (batch.size() < kGrowwTradePage)
+            break;
+    }
+    QMutexLocker lock(&mutex_);
+    if (fills_.size() > 5000)
+        fills_.clear();
+    fills_.insert(order_id, fills);
+    return {true, fills};
 }
+
+ApiResponse<QVector<BrokerFill>> GrowwBroker::get_fills(const BrokerCredentials& creds) {
+    const auto rows = order_book(creds);
+    if (!rows.success)
+        return {false, std::nullopt, rows.error};
+    QVector<BrokerFill> fills;
+    for (const auto& row : *rows.data) {
+        if (!(groww_num(row.second, "filled_quantity") > 0))
+            continue;
+        const auto of_order = fills_of(creds, row.first, row.second);
+        if (!of_order.success)
+            return of_order;
+        fills += *of_order.data;
+    }
+    return {true, fills};
+}
+
+// ── Portfolio ───────────────────────────────────────────────────────────────
 
 ApiResponse<QVector<BrokerPosition>> GrowwBroker::get_positions(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-    auto hdrs = auth_headers(creds);
-    QVector<BrokerPosition> positions;
-    QMap<QString, QVector<SymbolRef>> refs_by_segment; // for LTP hydration below
-
-    auto fetch_segment = [&](const QString& segment) -> bool {
-        QString url = QString("https://api.groww.in/v1/positions/user?segment=%1").arg(segment);
-        auto resp = BrokerHttp::instance().get(url, hdrs);
-        if (!resp.success)
-            return false;
-        if (is_token_expired(resp))
-            return false;
-
-        // Positions live under payload.positions per Groww docs.
-        QJsonValue payload_v = resp.json["payload"];
-        QJsonArray list = payload_v.isObject() ? payload_v.toObject()["positions"].toArray() : payload_v.toArray();
-        for (const auto& item : list) {
-            QJsonObject p = item.toObject();
-
-            // Net open quantity = credit (buy) - debit (sell). Prefer the API's
-            // explicit `quantity` if present; otherwise derive from credit/debit.
-            int qty = 0;
-            if (p.contains("quantity") && !p["quantity"].isNull()) {
-                qty = p["quantity"].toInt();
-            } else {
-                int credit = p["credit_quantity"].toInt();
-                int debit = p["debit_quantity"].toInt();
-                qty = credit - debit;
-            }
-            if (qty == 0)
-                continue;
-
-            // avg_price preference: net_price → credit_price (for long) → debit_price (for short)
-            double avg = p["net_price"].toDouble();
-            if (avg == 0.0)
-                avg = (qty > 0) ? p["credit_price"].toDouble() : p["debit_price"].toDouble();
-
-            BrokerPosition pos;
-            pos.symbol = p["trading_symbol"].toString();
-            // NSE/BSE on both segments; derivatives are NFO/BFO app-wide (see get_orders). Without
-            // it a "close position" order for an F&O row is sent on the CASH segment.
-            pos.exchange = p["exchange"].toString();
-            if (segment == QLatin1String("FNO"))
-                pos.exchange = groww_derivative_exchange(pos.exchange);
-            pos.quantity = qty;
-            pos.avg_price = avg;
-            pos.ltp = 0.0; // Not returned by positions endpoint — hydrated below via /live-data/ltp.
-            pos.pnl = p["realised_pnl"].toDouble();
-            pos.product_type = p["product"].toString();
-            pos.pnl_pct = 0.0;
-            // credit - debit carries the sign, but PortfolioReplicationService
-            // takes fabs() of quantity and reads direction from `side` alone —
-            // leaving it empty replicated every short as a long and inverted
-            // its P&L.
-            pos.side = qty > 0 ? "LONG" : "SHORT";
-
-            SymbolRef ref;
-            ref.orig = pos.symbol;
-            ref.exchange = pos.exchange.isEmpty() ? QStringLiteral("NSE") : pos.exchange;
-            ref.trading_symbol = pos.symbol;
-            ref.segment = segment;
-            ref.exchange_symbol = groww_exchange(ref.exchange) + "_" + ref.trading_symbol;
-            refs_by_segment[segment].append(ref);
-            positions.append(pos);
-        }
-        return true;
-    };
-
-    fetch_segment("CASH");
-    fetch_segment("FNO");
-
-    // Hydrate LTP — the positions endpoint returns no price, which left value/P&L
-    // silently 0. Batch via the existing /v1/live-data/ltp plumbing (≤50/call).
-    QVector<BrokerQuote> ltp_quotes;
-    for (auto it = refs_by_segment.constBegin(); it != refs_by_segment.constEnd(); ++it)
-        fetch_ltp_batch(creds, it.key(), it.value(), ltp_quotes);
-    for (auto& pos : positions) {
-        for (const auto& q : ltp_quotes) {
-            if (q.symbol != pos.symbol || q.ltp <= 0.0)
-                continue;
-            pos.ltp = q.ltp;
-            if (pos.avg_price > 0.0)
-                pos.pnl_pct = ((pos.ltp - pos.avg_price) / pos.avg_price) * 100.0;
-            // realised_pnl (above) misses the open MTM — add the unrealised leg.
-            pos.pnl += (pos.ltp - pos.avg_price) * pos.quantity;
-            break;
-        }
+    Rows rows;
+    for (const QString& segment : {kGrowwShares, kGrowwDerivatives}) {
+        const auto answer = ask(creds, "GET", groww_path("/v1/positions/user", {{"segment", segment}}));
+        if (!answer.success && !nothing_there(creds, segment, answer.error))
+            return {false, std::nullopt, answer.error};
+        const QJsonArray list = answer.data.value_or(QJsonObject()).value("positions").toArray();
+        for (const QJsonValue& row : list)
+            rows.append({segment, row.toObject()});
     }
 
-    return {true, positions, "", ts};
+    QVector<BrokerPosition> positions;
+    QStringList keys; // of the open ones; empty for the others
+    Names names;
+    for (const auto& row : std::as_const(rows)) {
+        const QJsonObject& o = row.second;
+        BrokerPosition p;
+        p.quantity = groww_num(o, "quantity");
+        p.pnl = groww_num(o, "realised_pnl"); // of what was closed
+        if (p.quantity == 0 && p.pnl == 0)
+            continue;
+        const double bought = groww_num(o, "credit_quantity") + groww_num(o, "carry_forward_credit_quantity");
+        const double sold = groww_num(o, "debit_quantity") + groww_num(o, "carry_forward_debit_quantity");
+        if (bought - sold == -p.quantity) // a short position whose quantity came without its sign
+            p.quantity = bought - sold;
+        const ListingName name = groww_app_name(o, row.first);
+        p.symbol = name.symbol;
+        p.exchange = name.exchange;
+        p.product_type = groww_text(o, "product");
+        p.avg_price = groww_num(o, "net_price");
+        p.multiplier = 1; // shares and pieces of contracts
+        p.side = p.quantity > 0 ? "LONG" : p.quantity < 0 ? "SHORT" : "";
+        // Nothing came in from yesterday: all of the result is today's.
+        if (groww_num(o, "net_carry_forward_quantity") == 0 && groww_num(o, "carry_forward_credit_quantity") == 0 &&
+            groww_num(o, "carry_forward_debit_quantity") == 0)
+            p.day_pnl = p.pnl;
+        positions.append(p);
+        keys.append(p.quantity == 0 ? QString() : groww_text(o, "exchange") + '_' + groww_text(o, "trading_symbol"));
+        if (!keys.last().isEmpty())
+            names[row.first].append(keys.last());
+    }
+
+    // The last prices come separately. Without them a position shows what was booked, and no price.
+    const auto prices = live_data(creds, "ltp", names);
+    if (!prices.success)
+        LOG_WARN(kGrowwTag, logf("No last prices for the positions", {{"broker", kGrowwId}, {"error", prices.error}}));
+    for (qsizetype i = 0; i < positions.size(); ++i) {
+        BrokerPosition& p = positions[i];
+        if (p.quantity == 0)
+            continue;
+        p.ltp = prices.data.value_or(QJsonObject()).value(keys.at(i)).toDouble();
+        if (!(p.ltp > 0 && p.avg_price > 0)) {
+            p.day_pnl.reset();
+            continue;
+        }
+        const double open = (p.ltp - p.avg_price) * p.quantity;
+        p.pnl += open;
+        p.pnl_pct = (p.ltp - p.avg_price) / p.avg_price * (p.quantity > 0 ? 100.0 : -100.0);
+        if (p.day_pnl)
+            p.day_pnl = p.pnl;
+    }
+    return {true, positions};
 }
 
 ApiResponse<QVector<BrokerHolding>> GrowwBroker::get_holdings(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-    auto hdrs = auth_headers(creds);
+    const auto answer = ask(creds, "GET", "/v1/holdings/user");
+    if (!answer.success && !nothing_there(creds, kGrowwShares, answer.error))
+        return {false, std::nullopt, answer.error};
+    const QJsonArray rows = answer.data.value_or(QJsonObject()).value("holdings").toArray();
 
-    auto resp = BrokerHttp::instance().get("https://api.groww.in/v1/holdings/user", hdrs);
-
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Network error"), ts};
-    if (is_token_expired(resp))
-        return {false, std::nullopt, "[TOKEN_EXPIRED]", ts};
-
-    QJsonArray arr = resp.json["payload"].toObject()["holdings"].toArray();
+    // They come without an exchange: the one that lists the share, NSE before BSE.
     QVector<BrokerHolding> holdings;
-    holdings.reserve(arr.size());
-
-    for (const auto& item : arr) {
-        QJsonObject h = item.toObject();
-        BrokerHolding holding;
-        holding.symbol = h["trading_symbol"].toString();
-        // exchange is not in the Groww holdings response; NSE is the DP default for equity holdings.
-        holding.exchange = h.contains("exchange") ? h["exchange"].toString() : QStringLiteral("NSE");
-        holding.quantity = h["quantity"].toInt();
-        holding.avg_price = h["average_price"].toDouble();
-        holding.invested_value = holding.quantity * holding.avg_price;
-        holding.ltp = 0.0; // Not returned by holdings endpoint — hydrated below via /live-data/ltp.
-        holding.current_value = 0.0;
-        holding.pnl = 0.0;
-        holding.pnl_pct = 0.0;
-        holdings.append(holding);
+    QStringList keys;
+    Names names;
+    for (const QJsonValue& row : rows) {
+        const QJsonObject o = row.toObject();
+        const QString share = groww_text(o, "trading_symbol");
+        const auto listing = broker_listing(share, {}, kGrowwId);
+        BrokerHolding h;
+        h.symbol = listing ? listing->symbol : share;
+        h.exchange = listing ? listing->exchange : QStringLiteral("NSE");
+        h.quantity = groww_num(o, "quantity"); // T1 and pledged ones included; of today's sales, it says nothing
+        h.avg_price = groww_num(o, "average_price");
+        h.invested_value = h.quantity * h.avg_price;
+        holdings.append(h);
+        keys.append(listing ? groww_key(*listing) : QString());
+        if (listing)
+            names[kGrowwShares].append(keys.last());
     }
-
-    // Hydrate LTP and derive value/P&L — previously left 0, so holdings views
-    // without a live-quote subscription showed ₹0 for real positions. Demat
-    // holdings are equities → CASH segment; batch via /v1/live-data/ltp.
-    QVector<SymbolRef> refs;
-    refs.reserve(holdings.size());
-    for (const auto& h : holdings) {
-        SymbolRef ref;
-        ref.orig = h.symbol;
-        ref.exchange = h.exchange;
-        ref.trading_symbol = h.symbol;
-        ref.segment = QStringLiteral("CASH");
-        ref.exchange_symbol = groww_exchange(ref.exchange) + "_" + ref.trading_symbol;
-        refs.append(ref);
-    }
-    QVector<BrokerQuote> ltp_quotes;
-    fetch_ltp_batch(creds, QStringLiteral("CASH"), refs, ltp_quotes);
-    for (auto& holding : holdings) {
-        for (const auto& q : ltp_quotes) {
-            if (q.symbol != holding.symbol || q.ltp <= 0.0)
-                continue;
-            holding.ltp = q.ltp;
-            holding.current_value = holding.quantity * q.ltp;
-            holding.pnl = holding.current_value - holding.invested_value;
-            if (holding.invested_value > 0.0)
-                holding.pnl_pct = (holding.pnl / holding.invested_value) * 100.0;
-            break;
+    const auto prices = live_data(creds, "ltp", names);
+    if (!prices.success)
+        LOG_WARN(kGrowwTag, logf("No last prices for the holdings", {{"broker", kGrowwId}, {"error", prices.error}}));
+    for (qsizetype i = 0; i < holdings.size(); ++i) {
+        BrokerHolding& h = holdings[i];
+        h.ltp = prices.data.value_or(QJsonObject()).value(keys.at(i)).toDouble();
+        h.current_value = h.quantity * h.ltp;
+        if (h.ltp > 0 && h.invested_value > 0) { // shares that were given have no cost price
+            h.pnl = h.current_value - h.invested_value;
+            h.pnl_pct = h.pnl / h.invested_value * 100.0;
         }
     }
-
-    return {true, holdings, "", ts};
+    return {true, holdings};
 }
 
 ApiResponse<BrokerFunds> GrowwBroker::get_funds(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-    auto hdrs = auth_headers(creds);
-
-    auto resp = BrokerHttp::instance().get("https://api.groww.in/v1/margins/detail/user", hdrs);
-
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Network error"), ts};
-    if (is_token_expired(resp))
-        return {false, std::nullopt, "[TOKEN_EXPIRED]", ts};
-
-    QJsonObject payload = resp.json["payload"].toObject();
-    // Spec shape: top-level has clear_cash, net_margin_used, adhoc_margin, payin_amount.
-    // Collateral can live at top level as `collateral_available` (older deployments)
-    // OR nested under `equity_margin_details.collateral_available` / `collateral`
-    // (current docs). Try both.
-    double clear_cash = payload["clear_cash"].toDouble();
-    double used = payload["net_margin_used"].toDouble();
-    double collateral = payload["collateral_available"].toDouble();
-    if (collateral == 0.0) {
-        const QJsonObject eq = payload["equity_margin_details"].toObject();
-        collateral = eq["collateral_available"].toDouble();
-        if (collateral == 0.0)
-            collateral = eq["collateral"].toDouble();
-    }
-
+    const auto answer = ask(creds, "GET", "/v1/margins/detail/user");
+    if (!answer.success)
+        return {false, std::nullopt, answer.error};
+    const QJsonObject& o = *answer.data;
     BrokerFunds funds;
-    funds.available_balance = clear_cash + collateral;
-    funds.used_margin = used;
+    funds.collateral = groww_num(o, "collateral_available");
+    funds.available_balance = groww_num(o, "clear_cash") + funds.collateral;
+    funds.used_margin = groww_num(o, "net_margin_used");
     funds.total_balance = funds.available_balance + funds.used_margin;
-    funds.collateral = collateral;
-    funds.raw_data = payload;
-
-    return {true, funds, "", ts};
+    funds.raw_data = o;
+    return {true, funds};
 }
 
-GrowwBroker::SymbolRef GrowwBroker::split_symbol(const QString& sym) {
-    SymbolRef r;
-    r.orig = sym;
-    r.exchange = QStringLiteral("NSE");
-    r.trading_symbol = sym;
-    const int colon = sym.indexOf(':');
-    if (colon != -1) {
-        r.exchange = sym.left(colon);
-        r.trading_symbol = sym.mid(colon + 1);
-    }
-    r.segment = groww_segment(r.exchange);
-    r.exchange_symbol = groww_exchange(r.exchange) + "_" + r.trading_symbol;
-    return r;
-}
+// ── Prices ──────────────────────────────────────────────────────────────────
 
-bool GrowwBroker::fetch_ltp_batch(const BrokerCredentials& creds, const QString& segment,
-                                  const QVector<SymbolRef>& refs, QVector<BrokerQuote>& out) {
-    if (refs.isEmpty())
-        return true;
-    auto hdrs = auth_headers(creds);
-
-    // Groww accepts up to 50 symbols per call — chunk accordingly.
-    constexpr int BATCH = 50;
-    for (int start = 0; start < refs.size(); start += BATCH) {
-        const int end = std::min<int>(start + BATCH, refs.size());
-
-        QStringList syms;
-        syms.reserve(end - start);
-        for (int i = start; i < end; ++i)
-            syms << refs[i].exchange_symbol;
-
-        // exchange_symbols is a repeatable query param: ?exchange_symbols=NSE_A&exchange_symbols=NSE_B
-        QUrl url(QStringLiteral("https://api.groww.in/v1/live-data/ltp"));
-        QUrlQuery q;
-        q.addQueryItem(QStringLiteral("segment"), segment);
-        for (const auto& s : syms)
-            q.addQueryItem(QStringLiteral("exchange_symbols"), s);
-        url.setQuery(q);
-
-        auto resp = BrokerHttp::instance().get(url.toString(), hdrs);
-        if (!resp.success)
-            return false;
-        if (is_token_expired(resp))
-            return false;
-
-        // Response shape: payload.ltp is a map { "NSE_RELIANCE": 2850.5, ... }
-        QJsonObject payload = resp.json["payload"].toObject();
-        QJsonObject ltp_map = payload["ltp"].toObject();
-        if (ltp_map.isEmpty())
-            ltp_map = payload; // some variants return the map directly
-
-        for (int i = start; i < end; ++i) {
-            const auto& ref = refs[i];
-            if (!ltp_map.contains(ref.exchange_symbol))
-                continue;
-            double ltp = ltp_map.value(ref.exchange_symbol).toDouble();
-
-            // upsert by orig symbol
-            int idx = -1;
-            for (int k = 0; k < out.size(); ++k) {
-                if (out[k].symbol == ref.orig) {
-                    idx = k;
-                    break;
-                }
+ApiResponse<QJsonObject> GrowwBroker::live_data(const BrokerCredentials& creds, const char* what,
+                                                const Names& names) const {
+    QJsonObject values;
+    QString error;
+    for (auto it = names.cbegin(); it != names.cend(); ++it) {
+        for (qsizetype at = 0; at < it->size(); at += kGrowwNamesPerCall) {
+            const auto answer = ask(
+                creds, "GET",
+                groww_path(QStringLiteral("/v1/live-data/") + what,
+                           {{"segment", it.key()}, {"exchange_symbols", it->mid(at, kGrowwNamesPerCall).join(',')}}));
+            if (!answer.success || !answer.data) {
+                error = answer.error;
+                if (error.startsWith(QLatin1String("[TOKEN_EXPIRED]")))
+                    return answer;
+                continue; // the others may still have an answer
             }
-            if (idx == -1) {
-                BrokerQuote bq;
-                bq.symbol = ref.orig;
-                bq.ltp = ltp;
-                out.append(bq);
-            } else {
-                out[idx].ltp = ltp;
+            for (auto value = answer.data->begin(); value != answer.data->end(); ++value)
+                values.insert(value.key(), value.value());
+        }
+    }
+    if (values.isEmpty() && !error.isEmpty())
+        return {false, std::nullopt, error};
+    return {true, values};
+}
+
+QHash<QString, QJsonObject> GrowwBroker::chain_quotes(const BrokerCredentials& creds,
+                                                      const QVector<QuoteTarget>& targets) const {
+    constexpr int kWorthIt = 5;                // contracts of one expiry
+    QMap<QPair<QString, QString>, int> chains; // (exchange, path) → contracts asked for
+    for (const QuoteTarget& t : targets) {
+        const InstrumentType type = t.listing.instrument_type;
+        if ((type != InstrumentType::CE && type != InstrumentType::PE) ||
+            groww_segment(t.listing.exchange) != kGrowwDerivatives)
+            continue;
+        const QString path = "/v1/option-chain/exchange/" + t.listing.brexchange + "/underlying/" +
+                             QString::fromLatin1(QUrl::toPercentEncoding(t.listing.name));
+        const QString expiry = norm::expiry_date(t.listing.expiry).toString(Qt::ISODate);
+        ++chains[{t.listing.brexchange, groww_path(path, {{"expiry_date", expiry}})}];
+    }
+    QHash<QString, QJsonObject> contracts;
+    for (auto it = chains.cbegin(); it != chains.cend(); ++it) {
+        if (it.value() < kWorthIt)
+            continue;
+        const QJsonObject strikes =
+            ask(creds, "GET", it.key().second).data.value_or(QJsonObject()).value("strikes").toObject();
+        for (const QJsonValue& strike : strikes) {
+            for (const char* side : {"CE", "PE"}) {
+                const QJsonObject contract = strike.toObject().value(QLatin1String(side)).toObject();
+                contracts.insert(it.key().first + '_' + groww_text(contract, "trading_symbol"), contract);
             }
         }
     }
-    return true;
+    return contracts;
 }
 
-bool GrowwBroker::fetch_ohlc_batch(const BrokerCredentials& creds, const QString& segment,
-                                   const QVector<SymbolRef>& refs, QVector<BrokerQuote>& out) {
-    if (refs.isEmpty())
-        return true;
-    auto hdrs = auth_headers(creds);
-
-    constexpr int BATCH = 50;
-    for (int start = 0; start < refs.size(); start += BATCH) {
-        const int end = std::min<int>(start + BATCH, refs.size());
-
-        QUrl url(QStringLiteral("https://api.groww.in/v1/live-data/ohlc"));
-        QUrlQuery q;
-        q.addQueryItem(QStringLiteral("segment"), segment);
-        for (int i = start; i < end; ++i)
-            q.addQueryItem(QStringLiteral("exchange_symbols"), refs[i].exchange_symbol);
-        url.setQuery(q);
-
-        auto resp = BrokerHttp::instance().get(url.toString(), hdrs);
-        if (!resp.success)
-            return false;
-        if (is_token_expired(resp))
-            return false;
-
-        // Response shape: payload.ohlc is a map { "NSE_RELIANCE": {open,high,low,close,...}, ... }
-        QJsonObject payload = resp.json["payload"].toObject();
-        QJsonObject ohlc_map = payload["ohlc"].toObject();
-        if (ohlc_map.isEmpty())
-            ohlc_map = payload;
-
-        for (int i = start; i < end; ++i) {
-            const auto& ref = refs[i];
-            if (!ohlc_map.contains(ref.exchange_symbol))
-                continue;
-            QJsonObject ohlc = ohlc_map.value(ref.exchange_symbol).toObject();
-
-            int idx = -1;
-            for (int k = 0; k < out.size(); ++k) {
-                if (out[k].symbol == ref.orig) {
-                    idx = k;
-                    break;
-                }
-            }
-            BrokerQuote* q_ptr = nullptr;
-            if (idx == -1) {
-                BrokerQuote bq;
-                bq.symbol = ref.orig;
-                out.append(bq);
-                q_ptr = &out.last();
-            } else {
-                q_ptr = &out[idx];
-            }
-            q_ptr->open = ohlc["open"].toDouble();
-            q_ptr->high = ohlc["high"].toDouble();
-            q_ptr->low = ohlc["low"].toDouble();
-            q_ptr->close = ohlc["close"].toDouble();
-            if (ohlc.contains("volume"))
-                q_ptr->volume = ohlc["volume"].toDouble();
-        }
-    }
-    return true;
+ApiResponse<QJsonObject> GrowwBroker::full_quote(const BrokerCredentials& creds, const Instrument& listing) const {
+    return ask(creds, "GET",
+               groww_path("/v1/live-data/quote", {{"exchange", listing.brexchange},
+                                                  {"segment", groww_segment(listing.exchange)},
+                                                  {"trading_symbol", listing.brsymbol}}));
 }
 
 ApiResponse<QVector<BrokerQuote>> GrowwBroker::get_quotes(const BrokerCredentials& creds,
                                                           const QVector<QString>& symbols) {
-    int64_t ts = now_ts();
+    const QVector<QuoteTarget> targets = quote_targets(symbols, kGrowwId);
+    // The full quote (bid, ask, volume, open interest) is one symbol a call. For several there are
+    // last prices and the day's range, and for the options of an expiry its option chain.
+    if (targets.size() == 1) {
+        const auto answer = full_quote(creds, targets.first().listing);
+        if (!answer.success)
+            return {false, std::nullopt, answer.error};
+        const QJsonObject& o = *answer.data;
+        BrokerQuote quote;
+        quote.ltp = groww_num(o, "last_price");
+        groww_put_day(quote, o.value("ohlc"));
+        if (const double change = groww_num(o, "day_change"); change != 0)
+            quote.close = quote.ltp - change;
+        quote.volume = groww_num(o, "volume");
+        quote.oi = qRound64(groww_num(o, "open_interest"));
+        quote.bid = groww_num(o, "bid_price");
+        quote.bid_size = groww_num(o, "bid_quantity");
+        quote.ask = groww_num(o, "offer_price");
+        quote.ask_size = groww_num(o, "offer_quantity");
+        quote.timestamp = o.value("last_trade_time").toInteger();
+        QVector<BrokerQuote> quotes;
+        if (quote.ltp > 0)
+            quotes.append(targets.first().named(quote));
+        return {true, quotes};
+    }
+
+    const QHash<QString, QJsonObject> contracts = chain_quotes(creds, targets);
+    Names all, unpriced;
+    for (const QuoteTarget& t : targets) {
+        const QString segment = groww_segment(t.listing.exchange);
+        all[segment].append(groww_key(t.listing));
+        if (!(groww_num(contracts.value(groww_key(t.listing)), "ltp") > 0))
+            unpriced[segment].append(groww_key(t.listing));
+    }
+    const auto prices = live_data(creds, "ltp", unpriced);
+    if (!prices.success && contracts.isEmpty())
+        return {false, std::nullopt, prices.error};
+    const QJsonObject last = prices.data.value_or(QJsonObject());
+    const QJsonObject days = live_data(creds, "ohlc", all).data.value_or(QJsonObject());
     QVector<BrokerQuote> quotes;
-
-    // Single-symbol path: the /live-data/quote endpoint returns the full snapshot
-    // (ltp + ohlc + volume + bid/ask). Prefer it when only one symbol is requested.
-    if (symbols.size() == 1) {
-        auto hdrs = auth_headers(creds);
-        const auto ref = split_symbol(symbols.first());
-        // trading_symbol is percent-encoded: "M&M" / "M&MFIN" would otherwise end the parameter at '&'.
-        QString url = QString("https://api.groww.in/v1/live-data/quote"
-                              "?exchange=%1&segment=%2&trading_symbol=%3")
-                          .arg(groww_exchange(ref.exchange), ref.segment,
-                               QString::fromUtf8(QUrl::toPercentEncoding(ref.trading_symbol)));
-        auto resp = BrokerHttp::instance().get(url, hdrs);
-        if (!resp.success)
-            return {false, std::nullopt, checked_error(resp, "Network error"), ts};
-        if (is_token_expired(resp))
-            return {false, std::nullopt, "[TOKEN_EXPIRED]", ts};
-
-        QJsonObject payload = resp.json["payload"].toObject();
-        QJsonObject ohlc = payload["ohlc"].toObject();
-
-        BrokerQuote q;
-        q.symbol = ref.orig;
-        q.ltp = payload["last_price"].toDouble();
-        q.open = ohlc["open"].toDouble();
-        q.high = ohlc["high"].toDouble();
-        q.low = ohlc["low"].toDouble();
-        q.close = ohlc["close"].toDouble();
-        q.volume = payload["volume"].toDouble();
-        quotes.append(q);
-        return {true, quotes, "", ts};
+    for (const QuoteTarget& t : targets) {
+        const QString key = groww_key(t.listing);
+        const QJsonObject contract = contracts.value(key);
+        BrokerQuote quote;
+        quote.ltp = last.contains(key) ? last.value(key).toDouble() : groww_num(contract, "ltp");
+        if (!(quote.ltp > 0))
+            continue;
+        quote.volume = groww_num(contract, "volume");
+        quote.oi = qRound64(groww_num(contract, "open_interest"));
+        groww_put_day(quote, days.value(key));
+        quotes.append(t.named(quote));
     }
+    return {true, quotes};
+}
 
-    // Batch path: group symbols by segment (CASH/FNO are separate buckets on Groww's
-    // /live-data/ltp and /live-data/ohlc), then issue at most 2 RPCs per segment
-    // (ltp + ohlc) per 50-symbol chunk. Drops N per-symbol calls to O(1) per 50.
-    QMap<QString, QVector<SymbolRef>> by_segment;
-    for (const QString& sym : symbols) {
-        auto ref = split_symbol(sym);
-        by_segment[ref.segment].append(ref);
-    }
-
-    for (auto it = by_segment.constBegin(); it != by_segment.constEnd(); ++it) {
-        if (!fetch_ltp_batch(creds, it.key(), it.value(), quotes))
-            continue; // best-effort — partial batch still returns what succeeded
-        fetch_ohlc_batch(creds, it.key(), it.value(), quotes);
-    }
-
-    return {true, quotes, "", ts};
+ApiResponse<MarketDepth> GrowwBroker::get_market_depth(const BrokerCredentials& creds, const QString& symbol,
+                                                       const QString& exchange) {
+    const auto listing = broker_listing(symbol, exchange, kGrowwId);
+    if (!listing)
+        return {false, std::nullopt, no_listing_reason(symbol, exchange, kGrowwId, kGrowwName)};
+    const auto answer = full_quote(creds, *listing);
+    if (!answer.success)
+        return {false, std::nullopt, answer.error};
+    const QJsonObject& quote = *answer.data;
+    const auto side = [&quote](const char* name) {
+        QVector<DepthLevel> levels;
+        const QJsonArray rows = quote.value("depth").toObject().value(QLatin1String(name)).toArray();
+        for (const QJsonValue& row : rows) {
+            const QJsonObject o = row.toObject();
+            if (const double price = groww_num(o, "price"); price > 0)
+                levels.append({price, o.value("quantity").toInt(), o.value("orders").toInt()});
+        }
+        return levels;
+    };
+    MarketDepth depth;
+    depth.symbol = listing->symbol;
+    depth.exchange = listing->exchange;
+    depth.bids = side("buy");
+    depth.asks = side("sell");
+    depth.ltp = groww_num(quote, "last_price");
+    depth.volume = groww_num(quote, "volume");
+    depth.oi = groww_num(quote, "open_interest");
+    return {true, depth};
 }
 
 ApiResponse<QVector<BrokerCandle>> GrowwBroker::get_history(const BrokerCredentials& creds, const QString& symbol,
                                                             const QString& resolution, const QString& from_date,
                                                             const QString& to_date) {
-    int64_t ts = now_ts();
-    auto hdrs = auth_headers(creds);
+    // Groww's bars of 2, 10 and 30 minutes, of an hour and of four start on the full hour, so the
+    // first one of a day has the minutes before the opening in it. These start with the market, and
+    // the longer ones are made of them.
+    static const QHash<QString, int> kDaysPerRequest{{"1", 30}, {"3", 30}, {"5", 30}, {"15", 90}, {"D", 1000}};
+    const auto listing = broker_listing(symbol, {}, kGrowwId);
+    if (!listing)
+        return {false, std::nullopt, no_listing_reason(symbol, {}, kGrowwId, kGrowwName)};
+    const int opens = day_opens_at(listing->exchange);
 
-    QString exchange = "NSE";
-    QString trading_symbol = symbol;
-    int colon = symbol.indexOf(':');
-    if (colon != -1) {
-        exchange = symbol.left(colon);
-        trading_symbol = symbol.mid(colon + 1);
-    }
+    const auto fetch = [&](const QString& size, const QDateTime& from, const QDateTime& to,
+                           QVector<BrokerCandle>& bars) -> QString {
+        const bool days = size == QLatin1String("D");
+        QUrlQuery span{{"exchange", listing->brexchange},
+                       {"segment", groww_segment(listing->exchange)},
+                       {"start_time", from.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"))},
+                       {"end_time", to.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"))}};
+        QUrlQuery old = span;
+        old.addQueryItem("trading_symbol", listing->brsymbol);
+        old.addQueryItem("interval_in_minutes", "1440");
+        span.addQueryItem("groww_symbol", groww_long_name(*listing));
+        span.addQueryItem("candle_interval", days ? "1day" : size + "minute");
 
-    QString segment = groww_segment(exchange);
-    QString ex = groww_exchange(exchange);
-    const QString interval_token = history_interval_token(resolution);
+        // Groww means to close this older address, but the daily bars of the other one lack most of
+        // their opening prices.
+        ApiResponse<QJsonObject> answer;
+        if (days)
+            answer = ask(creds, "GET", groww_path("/v1/historical/candle/range", old));
+        if (!answer.success && !answer.error.startsWith(QLatin1String("[TOKEN_EXPIRED]")))
+            answer = ask(creds, "GET", groww_path("/v1/historical/candles", span));
+        if (!answer.success)
+            return answer.error;
 
-    // Groww /v1/historical/candles is the current endpoint (replaces /candle/range).
-    // Expects datetime format "YYYY-MM-DD HH:MM:SS"; callers pass bare dates, so pin
-    // to the NSE session window.
-    //
-    // groww_symbol is "EXCHANGE-TRADINGSYMBOL" (e.g. "NSE-WIPRO"); for options the
-    // suffix is the option-contract code (e.g. "NSE-NIFTY-30Sep25-24650-CE"). The
-    // hyphen prefix is required — passing the bare trading symbol returns 4xx.
-    const QString groww_symbol = ex + "-" + trading_symbol;
-
-    // Groww caps the queryable window per request by interval. Resolve the cap (in
-    // days) from the interval-minutes bucket so large ranges can be chunked into
-    // consecutive sub-windows and stitched back together.
-    //   ≤5m → 30d, 10/15/30m → 90d, ≥1h (incl. day/week/month) → 180d.
-    const int interval_minutes = history_interval_minutes(resolution);
-    int window_cap_days;
-    if (interval_minutes <= 5)
-        window_cap_days = 30;
-    else if (interval_minutes <= 30)
-        window_cap_days = 90;
-    else
-        window_cap_days = 180;
-
-    // One-window fetch + parse. Returns the BrokerHttpResponse so the caller can
-    // distinguish a hard failure (network / token) from a successful-but-empty
-    // window, and appends parsed candles into `out`. Only start_time/end_time vary
-    // between windows; the 09:15:00 / 15:30:00 session suffixes are preserved.
-    auto fetch_window = [&](const QString& win_from, const QString& win_to,
-                            QVector<BrokerCandle>& out) -> BrokerHttpResponse {
-        const QString start_time = win_from + " 09:15:00";
-        const QString end_time = win_to + " 15:30:00";
-
-        QUrl qurl(QStringLiteral("https://api.groww.in/v1/historical/candles"));
-        QUrlQuery qq;
-        qq.addQueryItem(QStringLiteral("exchange"), ex);
-        qq.addQueryItem(QStringLiteral("segment"), segment);
-        qq.addQueryItem(QStringLiteral("groww_symbol"), groww_symbol);
-        qq.addQueryItem(QStringLiteral("start_time"), start_time);
-        qq.addQueryItem(QStringLiteral("end_time"), end_time);
-        qq.addQueryItem(QStringLiteral("candle_interval"), interval_token);
-        qurl.setQuery(qq);
-
-        auto resp = BrokerHttp::instance().get(qurl.toString(), hdrs);
-        if (!resp.success || is_token_expired(resp))
-            return resp;
-
-        const QJsonArray candles = resp.json["payload"].toObject()["candles"].toArray();
-        out.reserve(out.size() + candles.size());
-        for (const auto& item : candles) {
-            QJsonArray c = item.toArray();
-            if (c.size() < 6)
+        const QJsonArray rows = answer.data->value("candles").toArray(); // [time, open, high, low, close, volume, …]
+        for (const QJsonValue& row : rows) {
+            const QJsonArray bar = row.toArray();
+            const QDateTime time = groww_time(bar.at(0)).toTimeZone(ist_zone());
+            if (!time.isValid())
                 continue;
-            BrokerCandle candle;
-            // [timestamp_ms, open, high, low, close, volume]
-            candle.timestamp = static_cast<int64_t>(c[0].toDouble());
-            candle.open = c[1].toDouble();
-            candle.high = c[2].toDouble();
-            candle.low = c[3].toDouble();
-            candle.close = c[4].toDouble();
-            candle.volume = c[5].toDouble();
-            out.append(candle);
+            if (bar.at(1).isNull() && days)
+                return QStringLiteral("Groww gave daily bars without their opening prices.");
+            const bool early = !days && time.time().msecsSinceStartOfDay() / 60'000 < opens;
+            if (early || bar.at(1).isNull()) // of the auction before the market opens
+                continue;
+            const QDateTime start = days ? QDateTime(time.date(), QTime(0, 0), ist_zone()) : time;
+            bars.append({start.toMSecsSinceEpoch(), bar.at(1).toDouble(), bar.at(2).toDouble(), bar.at(3).toDouble(),
+                         bar.at(4).toDouble(), bar.at(5).toDouble()});
         }
-        return resp;
+        return {};
     };
-
-    const QDate from = QDate::fromString(from_date, QStringLiteral("yyyy-MM-dd"));
-    const QDate to = QDate::fromString(to_date, QStringLiteral("yyyy-MM-dd"));
-
-    QVector<BrokerCandle> result;
-
-    // Single-request path: when the dates don't parse (defensive) or the span fits
-    // within the cap, issue exactly one GET — behaviour is unchanged from before.
-    if (!from.isValid() || !to.isValid() || from.daysTo(to) <= window_cap_days) {
-        auto resp = fetch_window(from_date, to_date, result);
-        if (!resp.success)
-            return {false, std::nullopt, checked_error(resp, "Network error"), ts};
-        if (is_token_expired(resp))
-            return {false, std::nullopt, "[TOKEN_EXPIRED]", ts};
-        return {true, result, "", ts};
-    }
-
-    // Chunked path: walk consecutive ≤cap-day sub-windows. The first window's
-    // failure is fatal (mirrors the single-request behaviour); a later failure once
-    // we already have data breaks the loop and returns the partial series.
-    constexpr int kMaxIterations = 60;
-    QDate win_start = from;
-    int iterations = 0;
-    bool first = true;
-    while (win_start <= to && iterations < kMaxIterations) {
-        QDate win_end = win_start.addDays(window_cap_days);
-        if (win_end > to)
-            win_end = to;
-
-        auto resp = fetch_window(win_start.toString(QStringLiteral("yyyy-MM-dd")),
-                                 win_end.toString(QStringLiteral("yyyy-MM-dd")), result);
-        const bool failed = !resp.success || is_token_expired(resp);
-        if (failed) {
-            if (first) {
-                if (is_token_expired(resp))
-                    return {false, std::nullopt, "[TOKEN_EXPIRED]", ts};
-                return {false, std::nullopt, checked_error(resp, "Network error"), ts};
-            }
-            break; // partial data already collected — return what we have
-        }
-
-        first = false;
-        // Advance past this window. Sub-windows are half-open against the day-cap so
-        // adjacent windows don't re-request the same boundary day (dedupe still guards
-        // overlap from the inclusive session suffixes).
-        win_start = win_end.addDays(1);
-        ++iterations;
-    }
-
-    // Sort ascending by timestamp and drop duplicate bars (windows can overlap at
-    // their boundaries / on retried days).
-    std::sort(result.begin(), result.end(),
-              [](const BrokerCandle& a, const BrokerCandle& b) { return a.timestamp < b.timestamp; });
-    result.erase(std::unique(result.begin(), result.end(),
-                             [](const BrokerCandle& a, const BrokerCandle& b) { return a.timestamp == b.timestamp; }),
-                 result.end());
-
-    return {true, result, "", ts};
+    return fetch_bars({kGrowwName, resolution, from_date, to_date, listing->exchange}, kDaysPerRequest, fetch);
 }
 
-// ============================================================================
-// Batch multi-quotes — get_multi_quotes
-// Uses the existing batch helpers (fetch_ltp_batch + fetch_ohlc_batch) which
-// call /v1/live-data/ltp and /v1/live-data/ohlc (max 50 per call per segment).
-// ============================================================================
+// ── Margin calculator ───────────────────────────────────────────────────────
 
-ApiResponse<QVector<BrokerQuote>> GrowwBroker::get_multi_quotes(const BrokerCredentials& creds,
-                                                                const QVector<QPair<QString, QString>>& symbols) {
-    int64_t ts = now_ts();
-
-    if (symbols.isEmpty())
-        return {false, std::nullopt, "No symbols", ts};
-
-    // Convert QPair<symbol,exchange> to SymbolRef, using the exchange from the pair.
-    // Group by segment for batching.
-    QMap<QString, QVector<SymbolRef>> by_segment;
-    for (const auto& [sym, exch] : symbols) {
-        SymbolRef ref;
-        ref.orig = sym;
-        ref.exchange = exch.isEmpty() ? QStringLiteral("NSE") : exch;
-        ref.trading_symbol = sym;
-        // If sym has "NSE:RELIANCE" format, split it
-        const int colon = sym.indexOf(':');
-        if (colon != -1) {
-            ref.exchange = sym.left(colon);
-            ref.trading_symbol = sym.mid(colon + 1);
-        } else if (!exch.isEmpty()) {
-            ref.exchange = exch;
-        }
-        ref.segment = groww_segment(ref.exchange);
-        ref.exchange_symbol = groww_exchange(ref.exchange) + "_" + ref.trading_symbol;
-        by_segment[ref.segment].append(ref);
+ApiResponse<OrderMargin> GrowwBroker::margin_of(const BrokerCredentials& creds,
+                                                const QVector<UnifiedOrder>& orders) const {
+    // It nets a basket of derivatives; shares it takes one order at a time.
+    QVector<QPair<QString, QJsonArray>> requests;
+    QJsonArray derivatives;
+    for (const UnifiedOrder& order : orders) {
+        const auto listing = broker_listing(order.symbol, order.exchange, kGrowwId);
+        if (!listing)
+            return {false, std::nullopt, no_listing_reason(order.symbol, order.exchange, kGrowwId, kGrowwName)};
+        if (const QString problem = groww_trade_problem(*listing, order.product_type); !problem.isEmpty())
+            return {false, std::nullopt, problem};
+        const QJsonObject terms = groww_order_terms(*listing, order);
+        if (groww_segment(listing->exchange) == kGrowwDerivatives)
+            derivatives.append(terms);
+        else
+            requests.append({kGrowwShares, QJsonArray{terms}});
     }
+    if (!derivatives.isEmpty())
+        requests.append({kGrowwDerivatives, derivatives});
 
-    QVector<BrokerQuote> quotes;
-    for (auto it = by_segment.constBegin(); it != by_segment.constEnd(); ++it) {
-        if (!fetch_ltp_batch(creds, it.key(), it.value(), quotes))
-            continue; // best-effort — partial batch still returns what succeeded
-        fetch_ohlc_batch(creds, it.key(), it.value(), quotes);
+    OrderMargin sum;
+    for (const auto& request : std::as_const(requests)) {
+        const auto answer =
+            ask(creds, "POST", groww_path("/v1/margins/detail/orders", {{"segment", request.first}}), request.second);
+        if (!answer.success)
+            return {false, std::nullopt, answer.error};
+        const QJsonObject& o = *answer.data;
+        sum.total += groww_num(o, "total_requirement");
+        sum.var_margin += groww_num(o, "span_required");
+        sum.elm += groww_num(o, "exposure_required");
+        sum.additional += groww_num(o, "option_buy_premium");
+        sum.cash += groww_num(o, "cash_cnc_margin_required") + groww_num(o, "cash_mis_margin_required");
     }
-
-    return {true, quotes, "", ts};
-}
-
-// ============================================================================
-// Market depth — GET /v1/live-data/quote includes bid/ask depth
-// The /quote endpoint returns: payload.depth.buy[] and payload.depth.sell[]
-// Each level: { price, quantity, orders }
-// ============================================================================
-
-ApiResponse<MarketDepth> GrowwBroker::get_market_depth(const BrokerCredentials& creds, const QString& symbol,
-                                                       const QString& exchange) {
-    int64_t ts = now_ts();
-    auto hdrs = auth_headers(creds);
-
-    QString exch = exchange.isEmpty() ? QStringLiteral("NSE") : exchange;
-    QString trading_symbol = symbol;
-    const int colon = symbol.indexOf(':');
-    if (colon != -1) {
-        exch = symbol.left(colon);
-        trading_symbol = symbol.mid(colon + 1);
-    }
-
-    QString url = QString("https://api.groww.in/v1/live-data/quote"
-                          "?exchange=%1&segment=%2&trading_symbol=%3")
-                      .arg(groww_exchange(exch), groww_segment(exch),
-                           QString::fromUtf8(QUrl::toPercentEncoding(trading_symbol)));
-    auto resp = BrokerHttp::instance().get(url, hdrs);
-
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Network error"), ts};
-    if (is_token_expired(resp))
-        return {false, std::nullopt, "[TOKEN_EXPIRED]", ts};
-
-    QJsonObject payload = resp.json["payload"].toObject();
-
-    MarketDepth depth;
-    depth.symbol = symbol;
-    depth.exchange = exch;
-    depth.ltp = payload["last_price"].toDouble();
-    depth.volume = payload["volume"].toDouble();
-    depth.oi = payload["oi"].toDouble();
-
-    // Parse depth levels — Groww returns { depth: { buy: [...], sell: [...] } }
-    QJsonObject depth_obj = payload["depth"].toObject();
-    QJsonArray buy_levels = depth_obj["buy"].toArray();
-    QJsonArray sell_levels = depth_obj["sell"].toArray();
-
-    for (const auto& v : buy_levels) {
-        QJsonObject lvl = v.toObject();
-        DepthLevel dl;
-        dl.price = lvl["price"].toDouble();
-        dl.quantity = lvl["quantity"].toInt();
-        dl.orders = lvl["orders"].toInt();
-        depth.bids.append(dl);
-    }
-
-    for (const auto& v : sell_levels) {
-        QJsonObject lvl = v.toObject();
-        DepthLevel dl;
-        dl.price = lvl["price"].toDouble();
-        dl.quantity = lvl["quantity"].toInt();
-        dl.orders = lvl["orders"].toInt();
-        depth.asks.append(dl);
-    }
-
-    return {true, depth, "", ts};
-}
-
-// ============================================================================
-// Pre-trade margin calculator  — POST /v1/margins/detail/orders?segment=...
-// ============================================================================
-
-QJsonObject GrowwBroker::order_to_margin_row(const UnifiedOrder& order) {
-    QJsonObject row;
-    row["trading_symbol"] = order.symbol;
-    row["quantity"] = order.quantity;
-    row["exchange"] = groww_exchange(order.exchange);
-    row["product"] = groww_enum_map().product_or(order.product_type, "CNC");
-    row["order_type"] = groww_enum_map().order_type_or(order.order_type, "MARKET");
-    row["transaction_type"] = (order.side == OrderSide::Buy) ? "BUY" : "SELL";
-    // Margin API wants the price for LIMIT/SL-L orders; MARKET can be omitted.
-    if (order.order_type != OrderType::Market)
-        row["price"] = order.price;
-    if (order.order_type == OrderType::StopLoss || order.order_type == OrderType::StopLossLimit)
-        row["trigger_price"] = order.stop_price;
-    return row;
+    return {true, sum};
 }
 
 ApiResponse<OrderMargin> GrowwBroker::get_order_margins(const BrokerCredentials& creds, const UnifiedOrder& order) {
-    int64_t ts = now_ts();
-    auto hdrs = auth_headers(creds);
-
-    const QString segment = groww_segment(order.exchange);
-    QJsonArray arr;
-    arr.append(order_to_margin_row(order));
-
-    QString url = QString("https://api.groww.in/v1/margins/detail/orders?segment=%1").arg(segment);
-    auto resp = BrokerHttp::instance().post_json_array(url, arr, hdrs);
-
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Network error"), ts};
-    if (is_token_expired(resp))
-        return {false, std::nullopt, "[TOKEN_EXPIRED]", ts};
-    if (resp.json["status"].toString() != "SUCCESS")
-        return {false, std::nullopt, checked_error(resp, "Margin calc failed"), ts};
-
-    // Response payload shape varies by segment; common fields:
-    //   total_requirement, exposure_required, span_required, option_buy_premium,
-    //   brokerage_and_charges, cash_cnc_margin_required, cash_mis_margin_required
-    QJsonObject payload = resp.json["payload"].toObject();
-    OrderMargin m;
-    m.symbol = order.symbol;
-    m.exchange = order.exchange;
-    m.side = (order.side == OrderSide::Buy) ? "BUY" : "SELL";
-    m.quantity = order.quantity;
-    m.price = order.price;
-    m.total = payload["total_requirement"].toDouble();
-    m.var_margin = payload["span_required"].toDouble(); // closest analogue for F&O; 0 for cash
-    m.elm = payload["exposure_required"].toDouble();
-    m.additional = payload["option_buy_premium"].toDouble();
-    m.cash = payload.contains("cash_cnc_margin_required") ? payload["cash_cnc_margin_required"].toDouble()
-                                                          : payload["cash_mis_margin_required"].toDouble();
-    m.bo_margin = 0.0; // Groww has no bracket orders
-    m.pnl = 0.0;
-    if (m.total > 0 && order.price > 0 && order.quantity > 0)
-        m.leverage = (order.price * order.quantity) / m.total;
-    return {true, m, "", ts};
+    auto margin = margin_of(creds, {order});
+    if (!margin.success || !margin.data)
+        return margin;
+    margin.data->symbol = order.symbol;
+    margin.data->exchange = order.exchange;
+    margin.data->side = groww_side(order.side);
+    margin.data->quantity = order.quantity;
+    margin.data->price = order.price;
+    if (margin.data->total > 0)
+        margin.data->leverage = order.price * order.quantity / margin.data->total;
+    return margin;
 }
 
 ApiResponse<BasketMargin> GrowwBroker::get_basket_margins(const BrokerCredentials& creds,
                                                           const QVector<UnifiedOrder>& orders) {
-    int64_t ts = now_ts();
-    if (orders.isEmpty())
-        return {true, BasketMargin{}, "", ts};
+    const auto margin = margin_of(creds, orders);
+    if (!margin.success || !margin.data)
+        return {false, std::nullopt, margin.error};
+    BasketMargin basket; // it says only what is needed after netting
+    basket.initial_margin = basket.final_margin = margin.data->total;
+    return {true, basket};
+}
 
-    auto hdrs = auth_headers(creds);
-    // Groww scopes margin calls by segment (query param). Group legs by segment and
-    // issue one RPC per bucket; aggregate totals client-side.
-    QMap<QString, QVector<UnifiedOrder>> by_segment;
-    for (const auto& o : orders)
-        by_segment[groww_segment(o.exchange)].append(o);
+// ── Smart orders ────────────────────────────────────────────────────────────
 
-    BasketMargin result;
-    for (auto it = by_segment.constBegin(); it != by_segment.constEnd(); ++it) {
-        QJsonArray arr;
-        for (const auto& o : it.value())
-            arr.append(order_to_margin_row(o));
+static GttOrder groww_smart_order(const QJsonObject& o, const QString& place) {
+    static const QHash<QString, QString> kStates{
+        {"ACTIVE", "active"},       {"COMPLETED", "triggered"}, {"TRIGGERED", "triggered"}, {"EXECUTED", "triggered"},
+        {"CANCELLED", "cancelled"}, {"EXPIRED", "expired"},     {"REJECTED", "rejected"},   {"FAILED", "rejected"}};
+    const ListingName name = groww_app_name(o, place.section('/', 0, 0));
+    GttOrder order;
+    order.gtt_id = groww_text(o, "smart_order_id");
+    order.symbol = name.symbol;
+    order.exchange = name.exchange;
+    order.status = kStates.value(groww_text(o, "status").toUpper(), QStringLiteral("active"));
+    order.created_at = groww_iso_time(o, "created_at");
+    order.updated_at = groww_iso_time(o, "updated_at");
+    GttTrigger leg;
+    leg.quantity = groww_num(o, "quantity");
+    leg.product = product_from_broker_str(groww_text(o, "product_type"));
+    const auto add = [&order, &leg](const QJsonObject& terms, double trigger) {
+        leg.trigger_price = trigger;
+        leg.limit_price = groww_num(terms, "price");
+        leg.order_type = leg.limit_price > 0 ? OrderType::Limit : OrderType::Market;
+        order.triggers.append(leg);
+    };
+    if (place.endsWith(QLatin1String("OCO"))) {
+        order.type = GttOrderType::OCO;
+        const QJsonObject stop = o.value("stop_loss").toObject();
+        const QJsonObject target = o.value("target").toObject();
+        // Its answer leaves out the side: whoever sells has the target above the stop.
+        const double stop_at = groww_num(stop, "trigger_price"), target_at = groww_num(target, "trigger_price");
+        leg.side = target_at > stop_at ? OrderSide::Sell : OrderSide::Buy;
+        add(stop, stop_at);
+        add(target, target_at);
+    } else {
+        const QJsonObject terms = o.value("order").toObject();
+        leg.side = order_side_from_str(groww_text(terms, "transaction_type")).value_or(OrderSide::Buy);
+        add(terms, groww_num(o, "trigger_price"));
+    }
+    return order;
+}
 
-        QString url = QString("https://api.groww.in/v1/margins/detail/orders?segment=%1").arg(it.key());
-        QJsonDocument doc(arr);
-        auto resp = BrokerHttp::instance().post_raw(url, doc.toJson(QJsonDocument::Compact), hdrs);
+static QJsonValue groww_price_text(double price, const Instrument& listing) {
+    return price > 0 ? QJsonValue(tick_price_text(price, listing.tick_size)) : QJsonValue();
+}
 
-        if (!resp.success)
-            return {false, std::nullopt, checked_error(resp, "Network error"), ts};
-        if (is_token_expired(resp))
-            return {false, std::nullopt, "[TOKEN_EXPIRED]", ts};
-        if (resp.json["status"].toString() != "SUCCESS")
-            return {false, std::nullopt, checked_error(resp, "Basket margin failed"), ts};
-
-        QJsonObject payload = resp.json["payload"].toObject();
-        const double total = payload["total_requirement"].toDouble();
-        // Groww returns the netted total for the whole segment basket in one shot.
-        result.initial_margin += total;
-        result.final_margin += total; // no pre/post netting split in Groww response
-
-        // Per-order rows aren't broken out by Groww; emit a best-effort synthetic row.
-        for (const auto& o : it.value()) {
-            OrderMargin m;
-            m.symbol = o.symbol;
-            m.exchange = o.exchange;
-            m.side = (o.side == OrderSide::Buy) ? "BUY" : "SELL";
-            m.quantity = o.quantity;
-            m.price = o.price;
-            m.total = 0.0; // unknown per-leg — only the segment total is returned
-            result.orders.append(m);
+ApiResponse<QJsonObject> GrowwBroker::trigger_terms(const BrokerCredentials& creds, const GttOrder& order) const {
+    const auto refuse = [](const QString& why) { return ApiResponse<QJsonObject>{false, std::nullopt, why}; };
+    const auto listing = broker_listing(order.symbol, order.exchange, kGrowwId);
+    if (!listing)
+        return refuse(no_listing_reason(order.symbol, order.exchange, kGrowwId, kGrowwName));
+    const bool pair = order.type == GttOrderType::OCO;
+    if (order.triggers.size() != (pair ? 2 : 1))
+        return refuse("Groww's trigger orders have one trigger, or a stop and a target.");
+    const GttTrigger& first = order.triggers.first();
+    if (const QString problem = groww_trade_problem(*listing, first.product); !problem.isEmpty())
+        return refuse(problem);
+    QJsonObject body{
+        {"smart_order_type", pair ? "OCO" : "GTT"},
+        {"segment", groww_segment(listing->exchange)},
+        {"trading_symbol", listing->brsymbol},
+        {"exchange", listing->brexchange},
+        {"quantity", qRound64(first.quantity)},
+        {"product_type", groww_product(first.product)},
+        {"duration", "DAY"},
+    };
+    if (!pair) {
+        double last = order.last_price;
+        if (!(last > 0)) {
+            const Names name{{groww_segment(listing->exchange), {groww_key(*listing)}}};
+            last = live_data(creds, "ltp", name).data.value_or(QJsonObject()).value(groww_key(*listing)).toDouble();
         }
+        if (!(last > 0))
+            return refuse("Groww gave no last price for " + listing->symbol +
+                          ", which tells it from which side the trigger is reached.");
+        body["trigger_price"] = groww_price_text(first.trigger_price, *listing);
+        body["trigger_direction"] = first.trigger_price > last ? "UP" : "DOWN";
+        body["order"] = QJsonObject{{"order_type", first.limit_price > 0 ? "LIMIT" : "MARKET"},
+                                    {"price", groww_price_text(first.limit_price, *listing)},
+                                    {"transaction_type", groww_side(first.side)}};
+        return {true, body};
     }
-    return {true, result, "", ts};
-}
 
-// ============================================================================
-// User profile — GET /v1/user/detail
-// Groww exposes only: vendor_user_id, ucc, nse_enabled, bse_enabled,
-// ddpi_enabled, active_segments. No name / email over the trade API.
-// ============================================================================
-
-ApiResponse<QJsonObject> GrowwBroker::get_profile(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-    auto hdrs = auth_headers(creds);
-
-    auto resp = BrokerHttp::instance().get("https://api.groww.in/v1/user/detail", hdrs);
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Network error"), ts};
-    if (is_token_expired(resp))
-        return {false, std::nullopt, "[TOKEN_EXPIRED]", ts};
-    if (resp.json["status"].toString() != "SUCCESS")
-        return {false, std::nullopt, checked_error(resp, "Profile fetch failed"), ts};
-
-    return {true, resp.json["payload"].toObject(), "", ts};
-}
-
-// ============================================================================
-// Smart Orders (GTT / OCO) — /v1/order-advance/*
-// Groww has no iceberg/slice — slicing must be done client-side. These hooks
-// expose GTT + OCO through the standard IBroker::gtt_* interface.
-// ============================================================================
-
-// Build the body for Groww Smart Orders. The current spec uses:
-//   transaction_type / quantity / net_position_quantity at the top level,
-//   product_type (not "product"), duration (DAY/IOC),
-//   For OCO: nested `target` and `stop_loss` objects each with `trigger_price`
-//   and optional `price` (limit). Previously the impl used `order`/`secondary_order`
-//   with a `product` key which Smart Orders rejects.
-QJsonObject GrowwBroker::gtt_to_advance_body(const GttOrder& g, bool is_create) {
-    QJsonObject body;
-    if (is_create)
-        body["reference_id"] = g.gtt_id.isEmpty() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : g.gtt_id;
-    body["smart_order_type"] = (g.type == GttOrderType::OCO) ? "OCO" : "GTT";
-    body["segment"] = groww_segment(g.exchange);
-    body["exchange"] = groww_exchange(g.exchange);
-    body["trading_symbol"] = g.symbol;
-
-    if (g.triggers.isEmpty())
-        return body;
-
-    const GttTrigger& t0 = g.triggers.first();
-    body["transaction_type"] = (t0.side == OrderSide::Buy) ? "BUY" : "SELL";
-    body["net_position_quantity"] = t0.quantity;
-    body["quantity"] = t0.quantity;
-    body["product_type"] = groww_enum_map().product_or(t0.product, "CNC");
-    body["order_type"] = groww_enum_map().order_type_or(t0.order_type, "MARKET");
-    body["duration"] = "DAY";
-
-    if (g.type == GttOrderType::OCO && g.triggers.size() > 1) {
-        const GttTrigger& t1 = g.triggers.at(1);
-        // Convention: triggers[0] = target leg (higher price for long),
-        // triggers[1] = stop-loss leg. Callers should order them this way;
-        // we don't second-guess the prices.
-        QJsonObject target;
-        target["trigger_price"] = t0.trigger_price;
-        if (t0.limit_price > 0)
-            target["price"] = t0.limit_price;
-        body["target"] = target;
-
-        QJsonObject stop;
-        stop["trigger_price"] = t1.trigger_price;
-        if (t1.limit_price > 0)
-            stop["price"] = t1.limit_price;
-        body["stop_loss"] = stop;
-    } else {
-        // Single GTT: flat trigger_price + optional price (limit).
-        body["trigger_price"] = t0.trigger_price;
-        if (t0.limit_price > 0)
-            body["price"] = t0.limit_price;
-    }
-    return body;
-}
-
-GttOrder GrowwBroker::parse_advance_to_gtt(const QJsonObject& payload) {
-    GttOrder g;
-    g.gtt_id = payload["smart_order_id"].toString();
-    if (g.gtt_id.isEmpty())
-        g.gtt_id = payload["reference_id"].toString();
-    g.symbol = payload["trading_symbol"].toString();
-    g.exchange = payload.contains("exchange") ? payload["exchange"].toString() : QStringLiteral("NSE");
-    g.type = (payload["smart_order_type"].toString() == "OCO") ? GttOrderType::OCO : GttOrderType::Single;
-    g.status = payload["status"].toString().toLower();
-    g.created_at = payload["created_at"].toString();
-    g.updated_at = payload["updated_at"].toString();
-
-    const QString tx = payload["transaction_type"].toString();
-    const auto side = (tx == "BUY") ? OrderSide::Buy : OrderSide::Sell;
-    const double qty = payload["quantity"].toDouble(payload["net_position_quantity"].toDouble());
-
-    if (g.type == GttOrderType::OCO) {
-        // OCO: target + stop_loss nested objects.
-        const QJsonObject target = payload["target"].toObject();
-        const QJsonObject stop = payload["stop_loss"].toObject();
-        GttTrigger t0;
-        t0.trigger_price = target["trigger_price"].toDouble();
-        t0.limit_price = target["price"].toDouble();
-        t0.quantity = qty;
-        t0.side = side;
-        g.triggers.append(t0);
-        GttTrigger t1;
-        t1.trigger_price = stop["trigger_price"].toDouble();
-        t1.limit_price = stop["price"].toDouble();
-        t1.quantity = qty;
-        t1.side = side;
-        g.triggers.append(t1);
-    } else {
-        GttTrigger t0;
-        t0.trigger_price = payload["trigger_price"].toDouble();
-        t0.limit_price = payload["price"].toDouble();
-        t0.quantity = qty;
-        t0.side = side;
-        g.triggers.append(t0);
-    }
-    return g;
+    const bool shares = groww_segment(listing->exchange) == kGrowwShares;
+    if (first.product != (shares ? ProductType::Intraday : ProductType::Margin))
+        return refuse("Groww links a stop and a target only for intraday shares (MIS) and for NRML derivatives.");
+    // Whoever sells has the target above the stop.
+    const bool selling = first.side == OrderSide::Sell;
+    const bool first_is_target = (first.trigger_price > order.triggers.last().trigger_price) == selling;
+    const GttTrigger& target = first_is_target ? first : order.triggers.last();
+    const GttTrigger& stop = first_is_target ? order.triggers.last() : first;
+    body["transaction_type"] = groww_side(first.side);
+    body["target"] = QJsonObject{{"trigger_price", groww_price_text(target.trigger_price, *listing)},
+                                 {"order_type", target.limit_price > 0 ? "LIMIT" : "MARKET"},
+                                 {"price", groww_price_text(target.limit_price, *listing)}};
+    body["stop_loss"] = QJsonObject{{"trigger_price", groww_price_text(stop.trigger_price, *listing)},
+                                    {"order_type", stop.limit_price > 0 ? "SL" : "SL_M"},
+                                    {"price", groww_price_text(stop.limit_price, *listing)}};
+    return {true, body};
 }
 
 GttPlaceResponse GrowwBroker::gtt_place(const BrokerCredentials& creds, const GttOrder& order) {
-    auto hdrs = auth_headers(creds);
-    QJsonObject body = gtt_to_advance_body(order, /*is_create=*/true);
-
-    auto resp = BrokerHttp::instance().post_json("https://api.groww.in/v1/order-advance/create", body, hdrs);
-    if (!resp.success)
-        return {false, "", checked_error(resp, "Network error")};
-    if (is_token_expired(resp))
-        return {false, "", "[TOKEN_EXPIRED]"};
-    if (resp.json["status"].toString() != "SUCCESS")
-        return {false, "", checked_error(resp, "GTT create failed")};
-
-    QJsonObject payload = resp.json["payload"].toObject();
-    QString id = payload["smart_order_id"].toString();
+    auto terms = trigger_terms(creds, order);
+    if (!terms.success)
+        return {false, {}, terms.error};
+    QJsonObject& body = *terms.data;
+    body["reference_id"] = make_client_order_ref(20);
+    if (order.type == GttOrderType::OCO) {
+        // Groww takes a pair for an open position only, and wants to hear its size.
+        const auto positions = get_positions(creds);
+        if (!positions.success)
+            return {false, {}, positions.error};
+        const ListingName name = groww_app_name(body, body.value("segment").toString());
+        double net = 0;
+        for (const BrokerPosition& p : *positions.data) {
+            if (p.symbol == name.symbol && p.exchange == name.exchange &&
+                product_from_wire(p.product_type) == order.triggers.first().product)
+                net += p.quantity;
+        }
+        const double closes = order.triggers.first().quantity;
+        if ((order.triggers.first().side == OrderSide::Sell ? net : -net) < closes)
+            return {false, {}, "Groww links a stop and a target only for an open position of at least their quantity."};
+        body["net_position_quantity"] = qRound64(net);
+    }
+    const auto answer = ask(creds, "POST", kGrowwSmart + "create", body);
+    if (!answer.success)
+        return {false, {}, answer.error};
+    const QString id = groww_text(*answer.data, "smart_order_id");
     if (id.isEmpty())
-        id = payload["reference_id"].toString();
-    return {true, id, ""};
+        return {false, {}, "Groww gave no number for the trigger order: outcome unknown. Look in its app."};
+    remember_place(id, body.value("segment").toString() + '/' + body.value("smart_order_type").toString());
+    return {true, id, {}};
+}
+
+static const QStringList& groww_smart_places() {
+    static const QStringList kPlaces{"CASH/GTT", "FNO/GTT", "CASH/OCO", "FNO/OCO"};
+    return kPlaces;
 }
 
 ApiResponse<GttOrder> GrowwBroker::gtt_get(const BrokerCredentials& creds, const QString& gtt_id) {
-    int64_t ts = now_ts();
-    auto hdrs = auth_headers(creds);
-
-    // Groww needs segment + smart_order_type in the path. Caller only passed the id,
-    // so try both (CASH/GTT, CASH/OCO, FNO/GTT, FNO/OCO). Stop at the first match.
-    const QStringList segs = {"CASH", "FNO"};
-    const QStringList types = {"GTT", "OCO"};
-    for (const auto& seg : segs) {
-        for (const auto& type : types) {
-            QString url =
-                QString("https://api.groww.in/v1/order-advance/status/%1/%2/internal/%3").arg(seg, type, gtt_id);
-            auto resp = BrokerHttp::instance().get(url, hdrs);
-            if (!resp.success || is_token_expired(resp))
-                continue;
-            if (resp.json["status"].toString() != "SUCCESS")
-                continue;
-            QJsonObject payload = resp.json["payload"].toObject();
-            if (payload.isEmpty())
-                continue;
-            return {true, parse_advance_to_gtt(payload), "", ts};
+    const QString known = place_of(gtt_id);
+    QString error;
+    for (const QString& place : known.isEmpty() ? groww_smart_places() : QStringList{known}) {
+        const auto answer = ask(creds, "GET", kGrowwSmart + "status/" + place + "/internal/" + gtt_id);
+        if (answer.success && answer.data && !answer.data->isEmpty()) {
+            remember_place(gtt_id, place);
+            GttOrder order = groww_smart_order(*answer.data, place);
+            order.gtt_id = gtt_id;
+            return {true, order};
         }
+        error = answer.success ? "Groww has no trigger order " + gtt_id + '.' : answer.error;
+        if (error.startsWith(QLatin1String("[TOKEN_EXPIRED]")))
+            break;
     }
-    return {false, std::nullopt, "GTT not found", ts};
+    return {false, std::nullopt, error};
 }
 
 ApiResponse<QVector<GttOrder>> GrowwBroker::gtt_list(const BrokerCredentials& creds) {
-    int64_t ts = now_ts();
-    auto hdrs = auth_headers(creds);
-
-    QVector<GttOrder> out;
-    const QStringList segs = {"CASH", "FNO"};
-    const QStringList types = {"GTT", "OCO"};
-    for (const auto& seg : segs) {
-        for (const auto& type : types) {
-            QString url = QString("https://api.groww.in/v1/order-advance/list?segment=%1"
-                                  "&smart_order_type=%2&page=0&page_size=100")
-                              .arg(seg, type);
-            auto resp = BrokerHttp::instance().get(url, hdrs);
-            if (!resp.success || is_token_expired(resp))
-                continue;
-            if (resp.json["status"].toString() != "SUCCESS")
-                continue;
-            QJsonArray list = resp.json["payload"].toObject()["smart_order_list"].toArray();
-            for (const auto& v : list) {
-                QJsonObject o = v.toObject();
-                if (!o.isEmpty())
-                    out.append(parse_advance_to_gtt(o));
+    // Groww lists the orders of a month at most, and one waits for up to a year. So this asks for
+    // four weeks at a time, and no more for those before the oldest order that still waits: new
+    // ones are never that old.
+    constexpr int kDays = 28, kPage = 50;
+    const qint64 now = QDateTime::currentDateTimeUtc().toTimeZone(ist_zone()).date().toJulianDay() / kDays;
+    QVector<GttOrder> orders;
+    for (const QString& place : groww_smart_places()) {
+        const QString key = creds.api_key + place;
+        qint64 oldest = now - 13;
+        {
+            QMutexLocker lock(&mutex_);
+            oldest = oldest_waiting_.value(key, oldest);
+        }
+        qint64 found = now;
+        for (qint64 weeks = oldest; weeks <= now; ++weeks) {
+            const QDate from = QDate::fromJulianDay(weeks * kDays);
+            for (int page = 0; page < 200; ++page) {
+                const auto answer =
+                    ask(creds, "GET",
+                        groww_path(kGrowwSmart + "list",
+                                   {{"segment", place.section('/', 0, 0)},
+                                    {"smart_order_type", place.section('/', 1, 1)},
+                                    {"status", "ACTIVE"},
+                                    {"page", QString::number(page)},
+                                    {"page_size", QString::number(kPage)},
+                                    {"start_date_time", from.toString(Qt::ISODate) + "T00:00:00"},
+                                    {"end_date_time", from.addDays(kDays - 1).toString(Qt::ISODate) + "T23:59:59"}}));
+                if (!answer.success && !nothing_there(creds, place.section('/', 0, 0), answer.error))
+                    return {false, std::nullopt, answer.error};
+                const QJsonArray batch = answer.data.value_or(QJsonObject()).value("orders").toArray();
+                for (const QJsonValue& row : batch) {
+                    orders.append(groww_smart_order(row.toObject(), place));
+                    remember_place(orders.last().gtt_id, place);
+                    found = std::min(found, weeks);
+                }
+                if (batch.size() < kPage)
+                    break;
             }
         }
+        QMutexLocker lock(&mutex_);
+        oldest_waiting_.insert(key, found);
     }
-    return {true, out, "", ts};
+    return {true, orders};
 }
 
 ApiResponse<GttOrder> GrowwBroker::gtt_modify(const BrokerCredentials& creds, const QString& gtt_id,
                                               const GttOrder& updated) {
-    int64_t ts = now_ts();
-    auto hdrs = auth_headers(creds);
-    QJsonObject body = gtt_to_advance_body(updated, /*is_create=*/false);
-
-    QString url = QString("https://api.groww.in/v1/order-advance/modify/%1").arg(gtt_id);
-    auto resp = BrokerHttp::instance().put_json(url, body, hdrs);
-    if (!resp.success)
-        return {false, std::nullopt, checked_error(resp, "Network error"), ts};
-    if (is_token_expired(resp))
-        return {false, std::nullopt, "[TOKEN_EXPIRED]", ts};
-    if (resp.json["status"].toString() != "SUCCESS")
-        return {false, std::nullopt, checked_error(resp, "GTT modify failed"), ts};
-
-    // Server echoes the updated smart order; re-parse so callers see the canonical state.
-    return {true, parse_advance_to_gtt(resp.json["payload"].toObject()), "", ts};
+    const auto now = gtt_get(creds, gtt_id);
+    if (!now.success)
+        return now;
+    auto terms = trigger_terms(creds, updated);
+    if (!terms.success)
+        return {false, std::nullopt, terms.error};
+    const GttTrigger& is = now.data->triggers.first();
+    const GttTrigger& will_be = updated.triggers.first();
+    const bool pair = updated.type == GttOrderType::OCO;
+    if (now.data->symbol != updated.symbol || now.data->exchange != updated.exchange ||
+        now.data->type != updated.type || is.side != will_be.side || is.product != will_be.product)
+        return {false, std::nullopt, "Groww changes the prices and the quantity of a trigger order, nothing else."};
+    QJsonObject& body = *terms.data;
+    if (pair) {
+        QVector<double> limits_now, limits;
+        for (const GttTrigger& leg : now.data->triggers)
+            limits_now.append(leg.limit_price);
+        for (const GttTrigger& leg : updated.triggers)
+            limits.append(leg.limit_price);
+        std::sort(limits_now.begin(), limits_now.end());
+        std::sort(limits.begin(), limits.end());
+        if (limits_now != limits)
+            return {false, std::nullopt,
+                    "Groww changes the triggers and the quantity of a stop with a target, but not their limit prices. "
+                    "Cancel them and place new ones."};
+        for (const char* leg : {"target", "stop_loss"})
+            body[QLatin1String(leg)] =
+                QJsonObject{{"trigger_price", body.value(QLatin1String(leg)).toObject().value("trigger_price")}};
+        body.remove("transaction_type");
+    } else {
+        body.remove("product_type");
+        body.remove("duration");
+    }
+    body.remove("trading_symbol");
+    body.remove("exchange");
+    const auto answer = ask(creds, "PUT", kGrowwSmart + "modify/" + gtt_id, body);
+    if (!answer.success)
+        return {false, std::nullopt, answer.error};
+    GttOrder order = updated;
+    order.gtt_id = gtt_id;
+    order.status = now.data->status;
+    order.created_at = now.data->created_at;
+    return {true, order};
 }
 
 ApiResponse<QJsonObject> GrowwBroker::gtt_cancel(const BrokerCredentials& creds, const QString& gtt_id) {
-    int64_t ts = now_ts();
-    auto hdrs = auth_headers(creds);
-
-    // Cancel endpoint needs segment + type in the path. Walk the 4-way grid as in gtt_get.
-    const QStringList segs = {"CASH", "FNO"};
-    const QStringList types = {"GTT", "OCO"};
-    BrokerHttpResponse last;
-    for (const auto& seg : segs) {
-        for (const auto& type : types) {
-            QString url = QString("https://api.groww.in/v1/order-advance/cancel/%1/%2/%3").arg(seg, type, gtt_id);
-            last = BrokerHttp::instance().post_json(url, QJsonObject{}, hdrs);
-            if (!last.success)
-                continue;
-            if (is_token_expired(last))
-                return {false, std::nullopt, "[TOKEN_EXPIRED]", ts};
-            if (last.json["status"].toString() == "SUCCESS")
-                return {true, last.json, "", ts};
-        }
+    if (place_of(gtt_id).isEmpty()) {
+        if (const auto order = gtt_get(creds, gtt_id); !order.success)
+            return {false, std::nullopt, order.error};
     }
-    return {false, std::nullopt, checked_error(last, "GTT cancel failed"), ts};
+    return ask(creds, "POST", kGrowwSmart + "cancel/" + place_of(gtt_id) + '/' + gtt_id);
 }
 
 } // namespace fincept::trading

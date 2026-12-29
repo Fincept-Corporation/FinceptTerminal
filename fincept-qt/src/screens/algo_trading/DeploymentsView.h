@@ -18,6 +18,7 @@
 
 #include "algo_engine/AlgoEngineTypes.h"
 #include "screens/algo_trading/AlgoTabKit.h"
+#include "screens/algo_trading/DeploymentStatus.h"
 #include "services/algo_trading/AlgoMonitorStore.h"
 #include "ui/tables/LiveTableModel.h"
 
@@ -51,20 +52,14 @@ namespace fincept::screens {
 
 /// One deployment as the table and the detail pane show it (live snapshot merged in by the
 /// controller).
-struct DeploymentsViewRow {
+struct DeploymentsViewRow : DeploymentStatus {
     QString id;
     QString strategy;
     QString symbol; ///< symbol, or the F&O underlying
     QString timeframe;
     QString mode;   ///< paper | live
     QString side;   ///< BUY | SELL (entry side)
-    QString status; ///< engine row: pending | starting | running | stopped | error | crashed
     QString currency; ///< quote currency; empty = unknown (no unit printed)
-    bool paused = false;
-    bool pause_pending = false;
-    bool stop_pending = false;
-    bool risk_halted = false;
-    QString halt_reason;
     double ltp = 0;
     double net_pnl = 0; ///< realized + unrealized, net of fees
     double unrealized = 0;
@@ -72,24 +67,27 @@ struct DeploymentsViewRow {
     double fees = 0;
     double max_dd = 0;
     double win_rate = 0;
-    int trades = 0;
-    int trades_today = 0;
-    double pos_qty = 0;
+    int trades = 0;       ///< closed
+    int trades_today = 0; ///< positions opened today
     QString pos_side;
     double pos_entry = 0;
-    qint64 last_update_ms = 0; ///< last live snapshot (0 = none yet)
+    qint64 last_update_ms = 0; ///< last price that arrived (0 = none yet)
     qint64 last_signal_ms = 0;
     qint64 started_ms = 0;
     QVector<double> spark; ///< net P&L history (30 days)
     QString alert;         ///< error / unmanaged-position text; empty = none
     QString broker_id;
     bool broker_connected = false;
+    bool public_prices = false; ///< the terminal's own paper account, no broker
+    bool paper_account = false; ///< its trades are booked in a paper account
     double quantity = 0;
     double max_order_value = 0;
     double max_daily_loss = 0;
     QJsonObject risk_limits;
-    bool active() const { return status == QLatin1String("running") || status == QLatin1String("starting"); }
 };
+
+class DeploymentCheckPanel;
+struct DeploymentCheckData;
 
 /// One condition row of the detail's CONDITIONS page.
 struct DeploymentsCondRow {
@@ -100,6 +98,9 @@ struct DeploymentsCondRow {
     double computed = 0;
     double target = 0;
     bool met = false;
+    bool negated = false;  ///< under a NOT: met = the comparison is not true
+    bool unknown = false;  ///< the data does not decide it
+    QString why;           ///< what is missing when unknown
     bool executed = false; ///< an entry rule of an open position (it fired)
 };
 
@@ -110,12 +111,17 @@ class DeploymentsView : public QWidget {
 
     enum class Page { Loading, Empty, Table };
 
+    /// Fills and log lines the controller reads for the detail; as many of them = there may be more.
+    static constexpr int kHistoryLimit = 500;
+
     ui::KpiStrip* ribbon() const { return ribbon_; }
     ui::ScreenStatusBar* status_bar() const { return status_bar_; }
     QPushButton* stop_all_button() const { return stop_all_btn_; }
     QPushButton* pause_button() const { return pause_btn_; }
+    QPushButton* resume_button() const { return resume_btn_; }
     QPushButton* stop_button() const { return stop_btn_; }
     QPushButton* remove_button() const { return remove_btn_; }
+    QPushButton* again_button() const { return again_btn_; }
 
     void set_page(Page page);
     /// Every deployment (upsert: selection, scroll and sort survive live ticks); the first row
@@ -123,7 +129,7 @@ class DeploymentsView : public QWidget {
     void set_rows(const QVector<DeploymentsViewRow>& rows);
     QString selected_id() const;
     const DeploymentsViewRow* row(const QString& id) const;
-    /// Once a second while shown: ages ("updated 3 s ago", NO DATA) repaint.
+    /// Once a second while shown: ages ("updated 3 s ago", NO ANSWER) repaint.
     void tick();
 
     /// P&L histories (30 days) of every deployment: the EQUITY page draws the selected one or all.
@@ -131,17 +137,26 @@ class DeploymentsView : public QWidget {
     /// Fills and the signal / order / risk log of `id` (loading = a read is under way).
     void set_history(const QString& id, const QVector<services::algo::AlgoTradeRow>& trades,
                      const QVector<services::algo::AlgoEventRow>& events, bool loading);
+    /// VS BACKTEST of `id`, whose history was set just before.
+    void set_check(const QString& id, const DeploymentCheckData& data);
     /// Live rule status of `id` and its last activity lines.
     void set_conditions(const QString& id, const QVector<DeploymentsCondRow>& rows, qint64 as_of_ms,
                         const QStringList& activity);
+
+    /// Why a fill was made, for the user ("stop_loss" -> "Stop-loss").
+    static QString fill_reason(const QString& code);
 
   signals:
     void selection_changed(const QString& id);
     void refresh_requested();
     void log_requested(const QString& id);
     void pause_toggle_requested(const QString& id);
+    /// RESUME of a deployment that is halted or held back, not paused.
+    void resume_requested(const QString& id);
     void stop_requested(const QString& id);
     void remove_requested(const QString& id);
+    /// The deploy dialog with the terms of this deployment.
+    void deploy_again_requested(const QString& id);
     void stop_all_requested();
     void open_strategies_requested();
     void open_builder_requested();
@@ -156,6 +171,7 @@ class DeploymentsView : public QWidget {
     void build_ui();
     QWidget* build_detail(QWidget* parent);
     void retranslate();
+    void set_fill_headers();
     void render_detail();
     void render_equity();
     void set_kv(const QString& key, const QString& value, algo_kit::Tone tone = algo_kit::Tone::None,
@@ -192,8 +208,10 @@ class DeploymentsView : public QWidget {
     QHash<QString, QLabel*> kv_keys_;
     QHash<QString, QLabel*> kv_values_;
     QPushButton* pause_btn_ = nullptr;
+    QPushButton* resume_btn_ = nullptr;
     QPushButton* stop_btn_ = nullptr;
     QPushButton* remove_btn_ = nullptr;
+    QPushButton* again_btn_ = nullptr;
     QPushButton* log_btn_ = nullptr;
     QTabBar* tabs_ = nullptr;
     QStackedWidget* tab_pages_ = nullptr;
@@ -222,9 +240,12 @@ class DeploymentsView : public QWidget {
     // RISK
     QHash<QString, QLabel*> risk_values_;
     QHash<QString, QLabel*> risk_keys_;
+    // VS BACKTEST
+    DeploymentCheckPanel* check_ = nullptr;
 
     QString detail_ccy_;    ///< currency of the deployment the detail shows
     QString detail_symbol_; ///< its symbol (price decimals)
+    bool detail_live_ = false;
 };
 
 } // namespace fincept::screens

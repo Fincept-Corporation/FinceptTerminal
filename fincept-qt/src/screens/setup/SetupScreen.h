@@ -39,6 +39,7 @@ class NetSpeedMeter;
 }
 
 namespace fincept::ui {
+class CountryPicker;
 class SpeedSparkline;
 }
 
@@ -102,6 +103,9 @@ class SetupScreen : public QWidget {
 
     QLabel* title_lbl_ = nullptr;
     QLabel* subtitle_lbl_ = nullptr;
+    QLabel* country_lbl_ = nullptr;
+    QLabel* country_note_lbl_ = nullptr;
+    fincept::ui::CountryPicker* country_picker_ = nullptr; ///< proposed from the system, stored on launch
     QProgressBar* overall_bar_ = nullptr;
     QLabel* overall_pct_lbl_ = nullptr;
     QLabel* elapsed_lbl_ = nullptr;

@@ -320,10 +320,10 @@ void MappingRunner::export_sqlite(const ds::DataTable& table, const QString& pat
                         ok = q.exec();
                     }
                 }
-                if (ok) {
-                    db.commit();
-                } else {
-                    err = ds::SourceError::make(ds::ErrorCode::Unknown, mr_tr("SQLite export failed: %1").arg(q.lastError().text()));
+                // A failed commit (disk full, the file locked by another program) loses every row.
+                if (!ok || !db.commit()) {
+                    const QString why = (ok ? db.lastError() : q.lastError()).text();
+                    err = ds::SourceError::make(ds::ErrorCode::Unknown, mr_tr("SQLite export failed: %1").arg(why));
                     db.rollback();
                 }
                 q = QSqlQuery();

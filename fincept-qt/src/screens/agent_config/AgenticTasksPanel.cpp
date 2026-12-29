@@ -3,6 +3,7 @@
 
 #include "core/logging/Logger.h"
 #include "screens/agent_config/AgentResultFormat.h"
+#include "services/agent_tasks/LocalAgentPort.h"
 #include "services/agents/AgentService.h"
 #include "ui/formatting/DateFormat.h"
 #include "ui/markdown/MarkdownRenderer.h"
@@ -592,6 +593,8 @@ void AgenticTasksPanel::set_detail_only(bool on) {
 void AgenticTasksPanel::open_task(const QString& task_id, const QJsonObject& row) {
     if (task_id.isEmpty())
         return;
+    if (task_id != selected_task_id_)
+        reset_budget();
     selected_task_id_ = task_id;
     if (!row.isEmpty())
         render_task_detail(row);
@@ -630,7 +633,10 @@ void AgenticTasksPanel::on_filter_changed(int) {
 void AgenticTasksPanel::on_task_selected(QListWidgetItem* item) {
     if (!item)
         return;
-    selected_task_id_ = item->data(kTaskIdRole).toString();
+    const QString task_id = item->data(kTaskIdRole).toString();
+    if (task_id != selected_task_id_)
+        reset_budget();
+    selected_task_id_ = task_id;
     QJsonObject task = item->data(kTaskJsonRole).toJsonObject();
     render_task_detail(task);
     // Also re-fetch to get the freshest plan / steps state.
@@ -723,15 +729,31 @@ void AgenticTasksPanel::render_budget(const QJsonObject& budget) {
     budget_wall_bar_->setValue(wall_pct);
     budget_steps_bar_->setValue(steps_pct);
 
-    budget_label_->setText(QString("BUDGET  ·  tokens %1/%2  ·  $%3/$%4  ·  %5s/%6s  ·  steps %7/%8")
-                               .arg(QString::number(budget.value("tokens_used").toInt()),
-                                    QString::number(budget.value("max_tokens").toInt()),
-                                    QString::number(budget.value("cost_used").toDouble(), 'f', 2),
-                                    QString::number(budget.value("max_cost_usd").toDouble(), 'f', 2),
-                                    QString::number(budget.value("wall_s").toInt()),
-                                    QString::number(budget.value("max_wall_s").toInt()),
-                                    QString::number(budget.value("steps_used").toInt()),
-                                    QString::number(budget.value("max_steps").toInt())));
+    budget_label_->setText(
+        tr("BUDGET  ·  tokens %1/%2  ·  %3  ·  %4s/%5s  ·  steps %6/%7")
+            .arg(QString::number(budget.value("tokens_used").toInt()),
+                 QString::number(budget.value("max_tokens").toInt()), agent_tasks::local_agent_cost_text(budget),
+                 QString::number(budget.value("wall_s").toInt()), QString::number(budget.value("max_wall_s").toInt()),
+                 QString::number(budget.value("steps_used").toInt()),
+                 QString::number(budget.value("max_steps").toInt())));
+    const QString cost_tip =
+        budget.value("cost_known").toBool(true)
+            ? tr("All model calls of this task so far, at the provider's list price.")
+            : tr("The price of a model this task uses is not known (Fincept credits, a gateway or your own server), "
+                 "so the $%1 cost cap cannot be checked fully. The token, time and step limits still apply.")
+                  .arg(QString::number(budget.value("max_cost_usd").toDouble(), 'f', 2));
+    for (QWidget* w : {static_cast<QWidget*>(budget_label_), static_cast<QWidget*>(budget_cost_label_),
+                       static_cast<QWidget*>(budget_cost_bar_)})
+        w->setToolTip(cost_tip);
+}
+
+void AgenticTasksPanel::reset_budget() {
+    budget_label_->setText(tr("BUDGET"));
+    for (QProgressBar* bar : {budget_tokens_bar_, budget_cost_bar_, budget_wall_bar_, budget_steps_bar_})
+        bar->setValue(0);
+    for (QWidget* w : {static_cast<QWidget*>(budget_label_), static_cast<QWidget*>(budget_cost_label_),
+                       static_cast<QWidget*>(budget_cost_bar_)})
+        w->setToolTip({});
 }
 
 void AgenticTasksPanel::render_question(const QString& question) {
@@ -899,8 +921,13 @@ void AgenticTasksPanel::apply_task_event(const QString& task_id, const QJsonObje
     } else if (kind == "cancelled") {
         log_line(tr("Cancelled"), QStringLiteral("warn"));
     } else if (kind == "budget_stop") {
-        log_line(tr("Budget stop: breached %1 — task aborted").arg(event.value("breach").toString()),
-                 QStringLiteral("error"));
+        const QString breach = event.value("breach").toString();
+        log_line(
+            breach == QLatin1String("cost")
+                ? tr("Budget stop: the cost cap is reached (%1). RESUME goes on with a new one; SETTINGS changes it.")
+                      .arg(agent_tasks::local_agent_cost_text(event.value("budget").toObject()))
+                : tr("Budget stop: breached %1 — task aborted").arg(breach),
+            QStringLiteral("error"));
     } else if (kind == "done") {
         clear_question();
         log_line(tr("Done"), QStringLiteral("done"));

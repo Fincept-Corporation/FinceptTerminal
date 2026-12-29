@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 # safe_call: one akshare call -> {success, data, columns, count} or a plain-English error.
 # run_endpoint_table: the CLI (get_all_endpoints / <endpoint> [field=value ...]) printing one
 # JSON line through fincept_json (NaN -> null) with akshare's own prints kept off stdout.
-from akshare_screen_args import china_today, run_endpoint_table, safe_call
+from akshare_screen_args import china_today, days_ago, last_session, run_endpoint_table, safe_call
 
 try:
     import akshare as ak
@@ -41,18 +41,18 @@ def get_stock_margin_sse(start_date="", end_date=""):
     start, end = _window(start_date, end_date, 90)
     return safe_call(ak.stock_margin_sse, start_date=start, end_date=end)
 
-def get_stock_margin_detail_sse(date="20240101"):
+def get_stock_margin_detail_sse(date=last_session()):
     """Get SSE margin trading detail"""
     return safe_call(ak.stock_margin_detail_sse, date=date)
 
 
 # ==================== MARGIN TRADING SZSE ====================
 
-def get_stock_margin_szse(date="20240101"):
+def get_stock_margin_szse(date=last_session()):
     """Get SZSE margin trading data"""
     return safe_call(ak.stock_margin_szse, date=date)
 
-def get_stock_margin_detail_szse(date="20240101"):
+def get_stock_margin_detail_szse(date=last_session()):
     """Get SZSE margin trading detail"""
     return safe_call(ak.stock_margin_detail_szse, date=date)
 
@@ -94,7 +94,7 @@ def get_stock_hsgt_hold_stock_em(market="北向", indicator="今日排行"):
     """Get HSGT stock holdings (EastMoney)"""
     return safe_call(ak.stock_hsgt_hold_stock_em, market=market, indicator=indicator)
 
-def get_stock_hsgt_stock_statistics_em(symbol="北向持股", start_date="20240101", end_date="20241231"):
+def get_stock_hsgt_stock_statistics_em(symbol="北向持股", start_date=days_ago(100), end_date=days_ago()):
     """Get HSGT stock statistics (EastMoney)"""
     return safe_call(ak.stock_hsgt_stock_statistics_em, symbol=symbol, start_date=start_date, end_date=end_date)
 
@@ -108,7 +108,7 @@ def get_stock_hsgt_individual_em(symbol="000001"):
     """Get HSGT individual stock (EastMoney)"""
     return safe_call(ak.stock_hsgt_individual_em, symbol=symbol)
 
-def get_stock_hsgt_individual_detail_em(symbol="000001", start_date="20240101", end_date="20241231"):
+def get_stock_hsgt_individual_detail_em(symbol="000001", start_date=days_ago(100), end_date=days_ago()):
     """Get HSGT individual stock detail (EastMoney)"""
     return safe_call(ak.stock_hsgt_individual_detail_em, symbol=symbol, start_date=start_date, end_date=end_date)
 

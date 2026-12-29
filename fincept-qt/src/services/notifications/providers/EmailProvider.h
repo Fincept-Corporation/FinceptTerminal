@@ -19,7 +19,11 @@ class EmailProvider final : public BaseProvider {
     QString icon() const override { return ""; }
     bool is_configured() const override { return !smtp_host_.isEmpty() && !to_addr_.isEmpty(); }
 
-    void send(const NotificationRequest& req, std::function<void(bool, QString)> cb) override;
+    void send(const NotificationRequest& req, DeliveryCallback cb) override;
+
+    /// Every mail is a Python process, and only a few may run at once: a burst of alerts to
+    /// a slow mail server must not hold up everything else that needs one.
+    int max_parallel() const override { return 1; }
 
     /// True when smtp_host_ is an http:// or https:// URL (relay mode).
     bool uses_http_relay() const;
@@ -45,8 +49,8 @@ class EmailProvider final : public BaseProvider {
     QString from_addr_;
 
   private:
-    void send_smtp(const QString& subject, const QString& text, std::function<void(bool, QString)> cb);
-    void send_relay(const QString& subject, const QString& text, std::function<void(bool, QString)> cb);
+    void send_smtp(const QString& subject, const QString& text, const QString& dedup_key, DeliveryCallback cb);
+    void send_relay(const QString& subject, const QString& text, DeliveryCallback cb);
 };
 
 } // namespace fincept::notifications

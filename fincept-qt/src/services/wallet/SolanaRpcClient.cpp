@@ -128,7 +128,7 @@ void SolanaRpcClient::post_rpc(const QString& method, const QJsonObject& params_
     if (endpoint_.isEmpty()) {
         // The stored RPC setting could not be read (resolve_endpoint): fail without
         // sending, asynchronously like every other outcome.
-        const std::string err = (endpoint_error_.isEmpty() ? tr("No Solana RPC endpoint.") : endpoint_error_).toStdString();
+        std::string err = (endpoint_error_.isEmpty() ? tr("No Solana RPC endpoint.") : endpoint_error_).toStdString();
         QMetaObject::invokeMethod(
             this, [callback = std::move(callback), err]() { callback(Result<QJsonObject>::err(err)); },
             Qt::QueuedConnection);
@@ -480,14 +480,15 @@ void SolanaRpcClient::get_signatures_for_address(const QString& address_b58, int
     });
 }
 
-void SolanaRpcClient::simulate_transaction(const QString& tx_base64, SimulateTransactionCallback callback,
-                                           bool replace_recent_blockhash) {
+void SolanaRpcClient::simulate_transaction(const QString& tx_base64, const QString& wallet_b58,
+                                           SimulateTransactionCallback callback, bool replace_recent_blockhash) {
     // simulateTransaction takes the encoded tx as a positional arg, with an
     // options object as the second positional arg. We pass:
     //   - encoding: base64                         (matches PumpPortal's output)
     //   - sigVerify: false                          (tx is unsigned)
     //   - replaceRecentBlockhash: caller-controlled (see header docs)
     //   - commitment: confirmed
+    //   - innerInstructions, accounts: what the programs do inside, and whose the wallet is afterwards
     //
     // MITM gate path uses replace=true (logic-only check); freshness gate
     // path uses replace=false (catches stale blockhash via BlockhashNotFound).
@@ -496,6 +497,9 @@ void SolanaRpcClient::simulate_transaction(const QString& tx_base64, SimulateTra
     opts[QStringLiteral("sigVerify")] = false;
     opts[QStringLiteral("replaceRecentBlockhash")] = replace_recent_blockhash;
     opts[QStringLiteral("commitment")] = QStringLiteral("confirmed");
+    opts[QStringLiteral("innerInstructions")] = true;
+    opts[QStringLiteral("accounts")] = QJsonObject{{QStringLiteral("encoding"), QStringLiteral("base64")},
+                                                   {QStringLiteral("addresses"), QJsonArray{wallet_b58}}};
 
     QJsonObject params;
     params[QStringLiteral("__array")] = QJsonArray{tx_base64, opts};
@@ -520,6 +524,7 @@ void SolanaRpcClient::simulate_transaction(const QString& tx_base64, SimulateTra
         const auto value = value_v.toObject();
 
         SimulationResult sr;
+        sr.value = value;
         const auto err_v = value.value(QStringLiteral("err"));
         if (err_v.isNull() || err_v.isUndefined()) {
             sr.ok = true;

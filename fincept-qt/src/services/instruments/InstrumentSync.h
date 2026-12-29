@@ -5,12 +5,12 @@
 //   InstrumentIndex::read_sync_cursor -> GET /symbols/changes?since=<cursor>&limit=N
 //     -> InstrumentIndex::apply_master_delta -> (has_more ? next page : wait 24 h)
 //
-// The endpoint is not on the live API yet. The first 404 switches the sync off for the
-// session, silently (one INFO log line, endpoint_unavailable() once, no user-visible
-// error); when the backend ships the route nothing here changes — the next start-up
-// syncs. 401 / 403 also stop it for the session (a signed-out user). 410 (cursor too
-// old) re-fetches from the beginning once. Network / server errors back off (5 min,
-// 30 min, 2 h, then the normal interval) and are logged, never shown.
+// A backend without the endpoint (404) switches the sync off for the session, silently
+// (one INFO log line, endpoint_unavailable(), no user-visible error). The endpoint needs a
+// signed-in user: 401 / 403 stop the sync until signed_in(), so that whoever signs in
+// after the first attempt still gets it in this session. 410 (cursor too old) re-fetches
+// from the beginning once. Network / server errors back off (5 min, 30 min, 2 h, then the
+// normal interval) and are logged, never shown.
 //
 // start() also starts the InstrumentIndex (seed + broker-master import), so the
 // deferred start-up chain in main.cpp needs one call. The production instance (HTTP
@@ -61,10 +61,14 @@ class InstrumentSync : public QObject {
 
     /// Idempotent: starts the index and schedules the first run after Ops::first_delay_ms.
     void start();
-    /// Run one sync now (no-op while running or after the endpoint was found missing).
+    /// Run one sync now (no-op while running, after the endpoint was found missing, or
+    /// while it is refused).
     void sync_now();
+    /// The user has signed in: a sync that was refused before is tried again. No-op
+    /// otherwise.
+    void signed_in();
 
-    bool is_enabled() const { return !disabled_; }
+    bool is_enabled() const { return !disabled_ && !refused_; }
     bool is_running() const { return running_; }
     /// Path of the changes endpoint.
     static QString changes_path() { return QStringLiteral("/symbols/changes"); }
@@ -72,7 +76,8 @@ class InstrumentSync : public QObject {
   signals:
     /// One run ended: pages applied and the stored cursor ("" when nothing was applied).
     void sync_finished(int pages, const QString& cursor);
-    /// The backend does not serve the endpoint (404) or refuses it (401 / 403); emitted once.
+    /// The backend does not serve the endpoint (404), or refuses it (401 / 403) until
+    /// somebody signs in.
     void endpoint_unavailable();
 
   private:
@@ -87,7 +92,8 @@ class InstrumentSync : public QObject {
     QTimer* timer_ = nullptr;
     bool started_ = false;
     bool running_ = false;
-    bool disabled_ = false;
+    bool disabled_ = false; ///< for the rest of the session
+    bool refused_ = false;  ///< until signed_in()
     bool full_refetch_done_ = false;
     int failures_ = 0;
     int pages_ = 0;
